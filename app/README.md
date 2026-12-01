@@ -303,7 +303,7 @@ CLI 管理器只需要 Python 标准库；可以使用 `uv run --no-project --py
 
 运行状态、便携工具和安装日志均位于目标项目 `logs/manager/`；该目录被 Git 忽略。Electron
 在上述 APP 数据目录保存项目选择与按内容哈希隔离的管理后端缓存，不移动用户项目。`auto_start` 为管理服务启动时运行
-Anelf，不代表操作系统开机自启。
+Anelf，不代表操作系统开机自启；源码方式的登录自启见[运维文档](../docs/operations.md)。
 
 ## 构建与发布
 

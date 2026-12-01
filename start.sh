@@ -87,6 +87,9 @@ echo ""
 # ── 崩溃守护 ─────────────────────────────────────────────────────────
 # 崩溃退出码（128+信号号）自动重新拉起；SIGKILL=137 / SIGTERM=143 属
 # 外部主动终止（含 restart.sh 替换），不自动重启。SIGBUS 编号平台不同。
+#
+# 脚本退出码是与外层守护（launchd 等）的契约：主动停止与崩溃保护上限为 0，
+# 其余异常退出码原样返回，由外层决定是否重试。
 if [ "$(uname -s)" = "Linux" ]; then
     CRASH_CODES="132 133 134 135 136 139"
     SIGBUS_CODE=135
@@ -117,10 +120,38 @@ _write_crash_state() {
 }
 
 CRASH_COUNT=0
+_app_pid=""
+_TERMINATED=0
+# 外层守护（launchd）与 stop.sh 只保证通知到守护本身：收到终止信号立即转给应用，
+# 应用优雅关停后不再拉起，并以 0 退出表示主动停止而非故障。
+# 后台子进程默认忽略 SIGINT/SIGQUIT，终端的 Ctrl+C / Ctrl+\ 也经这里转成终止信号。
+_terminate() {
+    _TERMINATED=1
+    [ -n "$_app_pid" ] && kill -TERM "$_app_pid" 2>/dev/null
+}
+trap _terminate TERM INT QUIT
+
 while true; do
+    if [ "$_TERMINATED" -eq 1 ]; then
+        echo ""
+        echo "  [停止] 守护收到终止信号，不再拉起"
+        break
+    fi
     START_TS=$(date +%s)
-    "${RUN_CMD[@]}" "${ANELF_LAUNCH_ENTRY:-launch.py}" "$@"
+    # <&0：非交互 shell 会把后台子进程的标准输入接到 /dev/null，终端交互频道需要原样保留
+    "${RUN_CMD[@]}" "${ANELF_LAUNCH_ENTRY:-launch.py}" "$@" <&0 &
+    _app_pid=$!
+    [ "$_TERMINATED" -eq 1 ] && _terminate   # 信号恰在启动窗口到达：补发给刚起的应用
+    wait "$_app_pid"
     EXIT_CODE=$?
+    # wait 被信号陷阱打断时应用通常还在关停：继续等它给出真正的退出码
+    if [ "$EXIT_CODE" -gt 128 ] && kill -0 "$_app_pid" 2>/dev/null; then
+        wait "$_app_pid"
+        EXIT_CODE=$?
+    fi
+    _app_pid=""
+    # 应用退出前收到过终止信号：不按它的退出码处置，交由循环顶部统一收尾
+    [ "$_TERMINATED" -eq 1 ] && continue
 
     if [ $EXIT_CODE -eq 42 ]; then
         echo ""
@@ -153,6 +184,7 @@ while true; do
             echo ""
             echo "  [!] 崩溃保护：连续 $CRASH_COUNT 次崩溃（${SIG_NAME:-退出码 $EXIT_CODE}），停止自动拉起"
             echo "      崩溃状态已写入 logs/crash_state.json，请排查后手动启动"
+            # 以 0 退出等待人工排查，不让外层守护无限重试
             break
         fi
         BACKOFF=$((5 * CRASH_COUNT))
@@ -180,6 +212,11 @@ while true; do
     if [ $EXIT_CODE -ne 0 ]; then
         echo ""
         echo "  [!] 服务异常退出，错误码: $EXIT_CODE"
+        # 守护放弃：交由外层守护决定是否重试
+        exit "$EXIT_CODE"
     fi
     break
 done
+
+# 走到这里都是主动停止（Ctrl+C、终止信号、外部结束），不算守护故障
+exit 0

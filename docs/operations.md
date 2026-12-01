@@ -12,6 +12,7 @@ Electron APP、本机 Web 管理、环境安装和发布流程见[启动器说�
 | 单实例守卫 | `core/instance_guard.py` + stop.sh / restart.sh | `logs/anelf.pid.lock` 操作系统文件锁防止同一检出双写；存活旧 PID（含升级前实例）拒绝接管，不发终止信号。POSIX 用 `bash stop.sh` 先核实双方项目归属，再依次向守护与应用发 SIGTERM，不能等守护退出才通知应用；共用默认 600s 等待预算，`ANELF_STOP_TIMEOUT_SECONDS` 可调，每 5s 输出等待 PID，超时失败但不强杀。restart.sh 只在停止成功后启动；锁文件不手工删除 |
 | 重启看门狗 | `entities/devops/service.py` | 排定关停后 90s 检查，存在 `Lifecycle.shutdown_blockers()` 时每 30s 告警并继续等；只有全部关键资源关闭后才允许 `os._exit(42)` 处理残留非守护线程。关停请求发出后才布防；会话与主调度器也属于必须收尾的关键资源 |
 | 崩溃守护与通报 | `start.sh`/`start.bat` 守护循环 + `core/crash_report.py` + crash_recovery | 致命信号退出（SIGSEGV 等，退出码 128+n；SIGKILL/SIGTERM 不重启）自动退避重启（5×次数秒，上限 60s），崩溃状态落盘 `logs/crash_state.json`，连续 5 次崩溃停止拉起防崩溃循环（稳定运行 ≥600s 后崩溃重置计数）；重启后 crash_recovery 消费崩溃状态并关联 macOS .ips 生成崩溃上下文——有回复检查点随中断元消息注入对应会话，无检查点经 PushHub 写全局通知并唤醒一轮思维；状态标记 reported 只通报一次。AI 详情查询走 devops `get_crash_report` 工具 / 面板 `/crash-info` |
+| 登录自启（macOS） | `scripts/launch_agent.sh` + `~/Library/LaunchAgents/com.anelf.agent.plist` | 用户级 LaunchAgent：登录时由 launchd 拉起 `start.sh`，只在 `start.sh` 以非零退出后按 30s 间隔重试。`start.sh` 的退出码即契约：应用异常退出码原样返回（交外层重试），Ctrl+C、终止信号、外部结束与崩溃保护上限均为 0（保持停止，等人工处理）。守护收到 TERM/INT/QUIT 立即转给应用并等它关停，`./stop.sh` 仍是真停止（本次登录内不再拉起），登出与关机走优雅关停，`ExitTimeOut` 120s 内不强杀。`PATH` 取自执行 `install` 时的终端环境，工具位置变化后重新 `install`；仅登录后启动，不提供开机未登录即起 |
 | 重启交接闭环 | `entities/devops/service.py`（交接落盘 + 宿主重启）+ RestartHandoffWatcher provider | AI 调 restart_app 等可传 `message` 给重启后的自己留言；交接（owner scope / 回复路由 / 留言）落盘 `<data_dir>/restart_handoff.json`（拒绝不写，已排定重复调用仅在留言非空时更新）；成功受理后立即请求宿主关停，由 `on_quiesce` 封闭主调度并通过 `InterruptRegistry` 中断全部在途回复/反思，不等待模型主动 end_reply；执行记录和检查点收尾完成后才释放存储。bootstrap 末尾 provider 消费交接（读即删只消费一次；超 1h TTL 仅清理不投递），延迟 5s 推送「重启成功 + 留言」并唤醒一轮思维。Web/API 重启与手动停止共用上述中断与安全收尾路径，仅不写 AI 交接 |
 | 关停预算与存储保护 | `core/lifecycle.py` + `core/application.py` | 先同步触发 `on_quiesce` 封闭工作入口，再前置钩子和逆序清理；关停不新建记忆模型提取，持久化进度交后续心跳恢复。各组件记录开始与结束耗时。默认 45s 总预算只裁剪普通组件；`critical_cleanup=True` 的存储即使预算耗尽或外层取消仍等待关闭，失败则保留进程、依赖及实例锁并告警。Cognee 候选工作进程树可撤回并有界回收，不等同于强杀宿主；原生库仍须正常关闭。重复 SIGINT/SIGTERM 不升级强杀；后置解锁只在关键存储全部关闭后执行 |
 | Web 绑定 fail-fast | `web/server.py::WebServerService._serve` | uvicorn 绑定失败不苟活——检测 `server.started` 请求优雅关停，半活实例（Agent 在跑而 WebUI 不可达）不再存活 |
@@ -20,6 +21,14 @@ Electron APP、本机 Web 管理、环境安装和发布流程见[启动器说�
 
 同步工具关停时等待工作线程退出，避免先关闭其使用的存储；不会继续发起下一轮 LLM。
 构建工具在请求重启前再次检查会话停止信号，已中断的构建完成后不会重新拉起服务。
+
+macOS 登录自启的登记、查询与撤销：
+
+```bash
+scripts/launch_agent.sh install     # 生成并加载 plist；已加载时等同重启服务
+scripts/launch_agent.sh status
+scripts/launch_agent.sh uninstall   # 停止任务并删除 plist，应用优雅关停
+```
 
 ## 组件凭据中心（core/provider_keys.py + config/provider_keys.json）
 

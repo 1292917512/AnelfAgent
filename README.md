@@ -123,6 +123,7 @@ Cognee 知识图谱依赖随项目安装，集成默认启用；配置相应聊�
 - `start.sh` / `start.bat` 提供崩溃守护；连续致命崩溃达到上限会停止重启，避免无限循环。
 - 实例锁拒绝同一检出的重复接管，保护正在写入的数据。先正常停止旧实例，再启动新实例。
 - 前台运行用 `Ctrl+C` 正常停止；Windows 可用 `start.bat stop / restart / update / status`，macOS / Linux 对应 `./start.sh` 子命令。旧 `stop.sh` / `restart.sh` 保留兼容。
+- macOS 可用 `scripts/launch_agent.sh install` 登记为登录自启的守护进程：launchd 登录时拉起 `start.sh`，守护失败退出后定时重试，详见[运维文档](docs/operations.md)。
 - AI 重启工具要求进程由启动脚本守护拉起；直接运行 `launch.py` 的实例需手动重启。重启留言可在恢复后交还 AI 接续。
 - 拉取版本后用 `uv sync --locked` 同步依赖；前端资源变更后执行 `npm ci`、`npm run build`。模块更新与核心升级采用不同路径，见下方热更新表。
 
