@@ -481,7 +481,17 @@ def test_download_source_covers_python_packages_and_node_without_changing_system
     monkeypatch.setattr(environment, "tool", lambda name: name)
     monkeypatch.setattr(environment, "_existing_python", lambda version: "existing-python")
     commands: list[list[str]] = []
-    monkeypatch.setattr(environment, "run", lambda args, **kwargs: commands.append(args))
+    commit = "a" * 40
+    pinned = f"sample @ git+https://example.org/repo@{commit}#subdirectory=lib ; python_version >= '3.11'\n"
+    floating = f"other @ git+https://example.org/repo@main#subdirectory=lib@{commit}\n"
+    registry = "wheel==1 \\\n    --hash=sha256:" + "b" * 64 + "\n"
+
+    def record(args: list[str], **kwargs: object) -> None:
+        commands.append(args)
+        if args[1] == "export":
+            Path(args[-1]).write_text(registry + pinned + floating, encoding="utf-8")
+
+    monkeypatch.setattr(environment, "run", record)
     environment.sync()
     assert not any(args[1:3] == ["python", "install"] for args in commands)
     env = environment.environ()
@@ -490,9 +500,13 @@ def test_download_source_covers_python_packages_and_node_without_changing_system
         assert "npmmirror.com" in env["UV_PYTHON_INSTALL_MIRROR"]
         assert env["npm_config_registry"] == "https://registry.npmmirror.com"
         assert commands[0][1:5] == ["export", "--locked", "--no-dev", "--no-emit-project"]
-        install = next(args for args in commands if args[1:3] == ["pip", "install"])
-        assert "--require-hashes" in install and "--no-deps" in install and "--no-config" in install
-        assert "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple" in install
+        packages, vcs = [args for args in commands if args[1:3] == ["pip", "install"]]
+        assert "--require-hashes" in packages and "--require-hashes" not in vcs
+        assert Path(packages[-1]).read_text(encoding="utf-8") == registry + floating
+        assert Path(vcs[-1]).read_text(encoding="utf-8") == pinned
+        for install in (packages, vcs):
+            assert "--no-deps" in install and "--no-config" in install
+            assert "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple" in install
     else:
         assert commands[0] == ["uv", "sync", "--locked", "--inexact", "--no-dev", "--python", "existing-python"]
         assert env["npm_config_registry"] == "https://registry.npmjs.org"

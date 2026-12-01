@@ -28,6 +28,28 @@ from app.settings import DOWNLOADS, PROXY_VARIABLES, Layout, download_profile
 from app.uv_progress import UvProgress
 
 _HEADERS = {"User-Agent": "AnelfAgent/1", "Accept": "application/json"}
+_PINNED_GIT_REQUIREMENT = re.compile(
+    r"[\w.-]+(?:\[[\w.,-]+\])?\s+@\s+git\+[^#?;\s]+@(?:[0-9a-f]{40}|[0-9a-f]{64})"
+    r"(?:#[^;\s]*)?(?:\s*;.+)?", re.ASCII | re.IGNORECASE,
+)
+
+
+def _mirror_requirements(exported: Path) -> tuple[Path, Path | None]:
+    """按 uv 导出的完整 Git 提交拆分安装清单，其余条目均由 uv 强制检查文件哈希。"""
+    packages: list[str] = []
+    commits: list[str] = []
+    for line in exported.read_text(encoding="utf-8").splitlines(keepends=True):
+        if _PINNED_GIT_REQUIREMENT.fullmatch(line.strip()):
+            commits.append(line)
+        else:
+            packages.append(line)
+    if not commits:
+        return exported, None
+    hashed = exported.with_name("locked-packages.txt")
+    git = exported.with_name("locked-git.txt")
+    hashed.write_text("".join(packages), encoding="utf-8")
+    git.write_text("".join(commits), encoding="utf-8")
+    return hashed, git
 
 
 def fetch(url: str, operation: Operation | None = None) -> bytes:
@@ -437,12 +459,16 @@ class Environment:
             # uv sync 使用锁内的绝对 URL；导出锁定版本及哈希，让 uv pip 选择镜像且不改锁。
             requirements = self.layout.state / "locked-requirements.txt"
             self.run([uv, "export", "--locked", "--no-dev", "--no-emit-project", "--output-file", str(requirements)])
+            hashed, git = _mirror_requirements(requirements)
             if not self.layout.python.exists():
                 self.run([uv, "venv", "--python", python or version, str(self.layout.root / ".venv")])
             # 覆盖规则已体现在锁中；再次发现项目配置会替换导出的固定版本，导致哈希失配。
-            self.run([uv, "pip", "install", "--no-config", "--python", str(self.layout.python), "--require-hashes", "--no-deps",
-                      "--default-index", profile["pypi"], "-r", str(requirements)],
+            install = [uv, "pip", "install", "--no-config", "--python", str(self.layout.python), "--no-deps",
+                       "--default-index", profile["pypi"]]
+            self.run([*install, "--require-hashes", "-r", str(hashed)],
                      timeout=1800, report_uv=True, isolated_index=True)
+            if git is not None:
+                self.run([*install, "-r", str(git)], timeout=1800, report_uv=True, isolated_index=True)
         frontend = self.layout.root / "web" / "frontend"
         self.operation.stage("frontend_install")
         self.run([npm, "ci", "--no-audit", "--no-fund"], cwd=frontend)
