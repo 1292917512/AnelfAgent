@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import aiosqlite
 
 from agent.runtime.volumes import ensure_volume_modules
+from agent.storage.note_volume import note_members
 from core.file_utils import atomic_write_text, walk_files
 from core.log import log
 from core.sqlite_utils import online_sqlite_backup
@@ -104,14 +105,6 @@ def _resolved_path(volume_id: str) -> Path:
     return Path(get_volume_registry().resolve_path(volume_id))
 
 
-def _notes_members(root: Path) -> List[Path]:
-    """便签树成员：根级 *.md + events/ + groups/ + profile_backups/（数据根其余内容不属便签卷）。"""
-    members = sorted(p for p in root.glob("*.md") if p.is_file())
-    for sub in ("events", "groups", "profile_backups"):
-        members.extend(walk_files(root / sub))
-    return members
-
-
 def _members_size(members: List[Path]) -> int:
     total = 0
     for path in members:
@@ -129,7 +122,7 @@ async def _volume_size_bytes(volume_id: str, kind: VolumeKind, path: Path) -> in
     descriptor = _descriptor(volume_id)
     if descriptor.observe_size is not None:
         return await descriptor.observe_size(path)
-    members = _notes_members if kind is VolumeKind.NOTES_TREE else walk_files
+    members = note_members if kind is VolumeKind.NOTES_TREE else walk_files
     return await asyncio.to_thread(lambda: _members_size(members(path)))
 
 
@@ -543,7 +536,7 @@ async def _archive_tree(
         state["phase"] = "scanning"
         # 文件清单也必须在静默窗口内生成，避免引用已被下一次发布替换的快照。
         select = descriptor.backup_members or (
-            _notes_members if descriptor.kind is VolumeKind.NOTES_TREE else walk_files
+            note_members if descriptor.kind is VolumeKind.NOTES_TREE else walk_files
         )
         members = select(source)
         state.update(phase="tree_archive", total=sum(p.stat().st_size for p in members),
@@ -704,7 +697,7 @@ async def _run_relocate(volume_id: str, target_dir: Path, state: Dict[str, Any])
         state["phase"] = "tree_copy"
         def _copy() -> List[Path]:
             # 静默窗口内枚举，避免扫描后发布切换导致成员过期。
-            members = (_notes_members if descriptor.kind is VolumeKind.NOTES_TREE else walk_files)(source)
+            members = (note_members if descriptor.kind is VolumeKind.NOTES_TREE else walk_files)(source)
             state["total"] = len(members)
             dest.mkdir(parents=True, exist_ok=True)
             for index, path in enumerate(members):

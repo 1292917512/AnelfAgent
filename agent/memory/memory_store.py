@@ -16,6 +16,7 @@ import json
 import math
 import time
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional
 
 import aiosqlite
@@ -57,7 +58,6 @@ from .tag_query import TagQuery
 
 def default_memory_db_path() -> str:
     """派生记忆库默认路径：主库 stem + "_memory"（历史布局）。"""
-    from pathlib import Path
 
     from core.storage_volume import main_sqlite_path
 
@@ -95,7 +95,7 @@ class MemoryStore(BaseEntity):
         "domains": ["memories", "file_index", "graph", "cognee_queue"],
     }
 
-    def __init__(self, db_path: Optional[str] = None) -> None:
+    def __init__(self, db_path: Optional[str] = None, *, notes_root: Path | None = None) -> None:
         from core.storage_volume import get_volume_registry
 
         from .graph import GraphStore
@@ -104,7 +104,12 @@ class MemoryStore(BaseEntity):
         get_volume_registry().mark_active("memory", self._db_path)
         self._conn = MemoryConnectionManager(self._db_path)
         self._cognee = CogneeSyncQueue(self._conn)
-        self._files = FileIndexStore(self._conn)
+        # 独立数据库快照可离线检索；运行实例核对自己配置的便签原件。
+        if notes_root is None and db_path is None:
+            from .notes import get_memory_dir
+            notes_root = get_memory_dir()
+        self.notes_root = notes_root.resolve() if notes_root is not None else None
+        self._files = FileIndexStore(self._conn, self.notes_root)
         self._tool_errors = ToolErrorTracker(self._conn)
         self._search = SearchEngine(self._conn, self._files)
         self.graph = GraphStore(self._conn, self._cognee)

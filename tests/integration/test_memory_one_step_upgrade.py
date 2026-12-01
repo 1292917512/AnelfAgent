@@ -36,8 +36,11 @@ async def _exercise(root: Path, mode: str) -> None:
     from agent.memory import notes
     from agent.memory.auto_capture import AutoCapturePipeline, CaptureOutcome
     from agent.memory.capture_state import CaptureBatch, CaptureItem, CaptureJournal, CaptureState
+    from agent.memory.embedding import Embedder
     from agent.memory.memory_store import MemoryStore
+    from agent.memory.memory_sync import sync_files
     from agent.memory.memory_types import MemoryEntry, MemoryType
+    from agent.memory.memory_utils import hash_text
     from agent.memory.provenance import capture_origin
     from agent.storage.sqlite_backend import SqliteBackend
     from core.storage_volume import get_volume_registry
@@ -48,6 +51,8 @@ async def _exercise(root: Path, mode: str) -> None:
     main, store = SqliteBackend(), MemoryStore()
     journal = CaptureJournal(store)
     path = "memory/owner.md"
+    topic_key = "memory/projects/alpha/guide.md"
+    topic = notes.resolve_memory_file(topic_key)
     checkpoint = root / "proof.json"
     scope = "group:qq:42"
 
@@ -60,6 +65,7 @@ async def _exercise(root: Path, mode: str) -> None:
         volumes = [Path(main.db_path).resolve(), Path(store._db_path).resolve(), notes.get_memory_dir().resolve()]
         assert all(p.is_relative_to(root) for p in volumes)
         if mode == "seed":
+            store.set_cognee_projection_enabled(True)
             row = entry("sunflower original")
             row.embedding = [0.1, 0.9]
             row.metadata = {"sensitivity": "secret"}
@@ -72,10 +78,22 @@ async def _exercise(root: Path, mode: str) -> None:
                                  items=[CaptureItem(content="captured first"), CaptureItem(content="captured second")])
             saved = entry("captured first")
             saved.metadata = capture_origin("group_qq:42", messages, capture_key=batch.item_key(scope, 0))
-            await store.add(saved)
+            reference = await store.add(saved)
             await journal.save(scope, CaptureState(last_msg_id=1, counted_msg_id=3, batch=batch))
             notes.write_memory_file(path, "owner's note\n")
+            topic.parent.mkdir(parents=True)
+            topic_text = f"# Release\nprojectalias links to mem:{reference}\n"
+            topic.write_bytes(topic_text.replace("\n", "\r\n").encode())
+            await store.put_cached_embedding(hash_text(topic_text), [0.1, 0.9])
+            await sync_files(store, Embedder(), volumes[2], uploads_dir=root / "uploads")
+            assert (await store.get_index_status())["chunks_with_embedding"] >= 1
+            assert (await store.get_cognee_sync_status())["pending"] > 0
+            from services.volume_ops import _archive_tree
+            await _archive_tree(get_volume_registry().get("notes"), volumes[2], root / "previous-notes.tar.gz", {})
             proof = {"id": mid, "paths": [str(v) for v in volumes],
+                     "reference": reference, "topic_revision": notes.read_note_snapshot(topic_key)[1],
+                     "topic_sha": hashlib.sha256(topic.read_bytes()).hexdigest(),
+                     "index": _fingerprints(volumes[1], {"files": "*", "chunks": "*", "embedding_cache": "*"}),
                      "messages": _fingerprints(volumes[0], {"conversation_messages": "*"}),
                      "memory": _fingerprints(volumes[1], {"memories": "*", "capture_cursors": "*", "memory_audit": "*"})}
             checkpoint.write_text(json.dumps(proof), encoding="utf-8")
@@ -83,8 +101,29 @@ async def _exercise(root: Path, mode: str) -> None:
 
         proof = json.loads(checkpoint.read_text(encoding="utf-8"))
         assert proof["paths"] == [str(v) for v in volumes]
+        restored = root / "restored-notes"
+        if not restored.exists():
+            from agent.storage.volume_restore import _swap_tree
+            sibling = restored / "projects" / "alpha" / "added-after-backup.md"
+            sibling.parent.mkdir(parents=True)
+            sibling.write_bytes(b"post-backup note")
+            _swap_tree(root / "previous-notes.tar.gz", restored, whole_replace=False)
+            assert (restored / "owner.md").read_bytes() == b"owner's note\n"
+            assert sibling.read_bytes() == b"post-backup note"
         assert proof["messages"] == _fingerprints(volumes[0], {"conversation_messages": "*"})
         assert notes.read_note_snapshot(path)[0] == "owner's note\n"
+        assert hashlib.sha256(topic.read_bytes()).hexdigest() == proof["topic_sha"]
+        assert notes.read_note_snapshot(topic_key)[1] == proof["topic_revision"]
+        queue = await store.get_cognee_sync_status()
+        stats = await sync_files(store, Embedder(), volumes[2], uploads_dir=root / "uploads")
+        assert stats == {"synced": 0, "unchanged": 2, "failed": 0, "removed": 0, "chunks": 0}
+        assert proof["index"] == _fingerprints(volumes[1], {key: "*" for key in proof["index"]})
+        from agent.memory.note_navigation import resolve_note_links
+        hits = await store.search_unified("projectalias")
+        assert hits and hits[0].path == topic_key
+        linked = await resolve_note_links(store, hits, "group_qq:42")
+        assert [item.id for item in linked] == [f"mem:{proof['reference']}"]
+        assert await store.get_cognee_sync_status() == queue
         assert (await store.search_fts("sunflower"))[0][0].id == proof["id"]
         assert (await store.get(proof["id"])).metadata["sensitivity"] == "secret"
         state = await journal.load(scope)

@@ -36,6 +36,7 @@ from .memory_types import (
     MemoryType,
     RetrievalPlan,
 )
+from .note_navigation import recheck_note_hits, resolve_note_links
 from .passages import PassageQuery
 from .probe import deep_probe_hub
 from .probe_render import RecallDelta
@@ -826,6 +827,8 @@ class MemoryRetriever:
             _lane(q, i == 0) for i, q in enumerate(planned_queries)
         ))
         results = self.merge_consensus(list(lanes), limit=limit * 2)
+        results = await recheck_note_hits(self._store, results)
+        results += await resolve_note_links(self._store, results, entity_scope)
         timings["search_ms"] = round((_time.perf_counter() - t0) * 1000, 1)
 
         # 3) 关系邻域 + 遗忘层（并行，与 recall 工具同口径）
@@ -989,6 +992,8 @@ class MemoryRetriever:
             return []
 
         from core.sanitizer import sanitize_for_context
+        results = await recheck_note_hits(self._store, results)
+        results = [*results, *(await resolve_note_links(self._store, results, scope))]
         facts: list[RecallDelta] = []
         pinned_lines: list[str] = []
         mem_lines: list[str] = []

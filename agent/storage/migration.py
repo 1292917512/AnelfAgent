@@ -15,6 +15,8 @@ from pydantic import BaseModel
 from core.config import ConfigManager
 from core.file_utils import atomic_write_text, walk_files
 
+from .note_volume import note_members
+
 _lock = RLock()
 
 
@@ -91,11 +93,8 @@ def finalize_pending_migration(assign_volume: Callable[[str, str], None]) -> Non
         if source.is_file():
             _copy_file(source, target)
         else:
-            files = walk_files(source, ("-wal", "-shm"))
-            if job.notes_only:
-                files = [path for path in files if (
-                    path.parent == source and path.suffix == ".md"
-                ) or path.relative_to(source).parts[0] in ("events", "groups", "profile_backups")]
+            files = ([path for path in note_members(source) if not path.name.endswith(("-wal", "-shm"))]
+                     if job.notes_only else walk_files(source, ("-wal", "-shm")))
             current = {path.relative_to(source).as_posix() for path in files}
             # 先记下本次可能写入的文件，失败重试也能清理已从源删除的旧副本。
             owned = set(job.files) | current

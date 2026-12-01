@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 import aiosqlite
@@ -21,6 +22,7 @@ from core.log import log
 from core.text_passage import select_passage
 
 from ..memory_utils import pack_embedding, rank_embedding_blobs, unpack_embedding
+from ..note_navigation import current_note_chunks, note_passage
 from ._shared import (
     build_fts_query,
     escape_like,
@@ -31,14 +33,29 @@ from .connection import MemoryConnectionManager, fetch_count
 from .tokenizer import tokenize_for_index, tokenize_for_query
 
 
-def _passages(results: list[Dict[str, Any]], query: str) -> list[Dict[str, Any]]:
+def _passages(results: list[Dict[str, Any]], query: str, notes_root: Path | None) -> list[Dict[str, Any]]:
     """为最终文件候选选择证据窗口，并保留原始块范围供完整读取。"""
     terms = tokenize_for_query(query)
+    passages = {}
+    if notes_root is not None:
+        for item in results:
+            if item["path"].startswith("memory/"):
+                passage, anchor = note_passage(item["snippet"], terms, item["start_line"])
+                passages[item["id"]] = passage
+                item["note_anchor"] = anchor
+                item["note_end"] = item["start_line"] + item["snippet"].count("\n", 0, max(passage.start, passage.end - 1))
+        results = current_note_chunks(notes_root, results)
     for result in results:
         text = result["snippet"]
-        passage = select_passage(text, terms)
         origin = result["start_line"]
+        passage = passages.get(result["id"]) or select_passage(text, terms)
+        result.pop("note_anchor", None)
+        result.pop("note_end", None)
+        section = result.pop("note_section", {})
+        if section:
+            result["note_references"] = tuple(section.pop("note_references"))
         result["provenance"] = {
+            **section,
             "chunk_start_line": origin,
             "chunk_end_line": result["end_line"],
             "truncated": passage.start > 0 or passage.end < len(text),
@@ -52,8 +69,9 @@ def _passages(results: list[Dict[str, Any]], query: str) -> list[Dict[str, Any]]
 class FileIndexStore:
     """文件索引、chunks 双轨检索与 embedding 缓存。"""
 
-    def __init__(self, conn: MemoryConnectionManager) -> None:
+    def __init__(self, conn: MemoryConnectionManager, notes_root: Path | None = None) -> None:
         self._conn = conn
+        self._notes_root = notes_root
 
     # ------------------------------------------------------------------
     # 文件索引 CRUD
@@ -169,7 +187,7 @@ class FileIndexStore:
         if self._conn.vec_available and self._conn.vec_dims is not None:
             try:
                 results = await self._search_chunks_vector_vec(query_vec, limit, min_score)
-                return _passages(results, query)
+                return await asyncio.to_thread(_passages, results, query, self._notes_root)
             except Exception as exc:
                 log(f"chunks vec 检索失败，降级全表扫描: {exc}", "WARNING")
 
@@ -193,7 +211,7 @@ class FileIndexStore:
                 merged = merged[:limit]
 
         merged.sort(key=lambda x: x["score"], reverse=True)
-        return _passages(merged[:limit], query)
+        return await asyncio.to_thread(_passages, merged[:limit], query, self._notes_root)
 
     async def _fetch_chunks_vector_batch(
         self, last_id: str, batch_size: int,
@@ -288,7 +306,7 @@ class FileIndexStore:
                 (fts_query, limit),
             )
             rows = await cursor.fetchall()
-            return _passages([
+            return await asyncio.to_thread(_passages, [
                 {
                     "id": r["id"], "path": r["path"], "start_line": r["start_line"],
                     "end_line": r["end_line"], "snippet": r["text"],
@@ -297,7 +315,7 @@ class FileIndexStore:
                     "source": "file",
                 }
                 for r in rows
-            ], query)
+            ], query, self._notes_root)
         except Exception as exc:
             log(f"文件全文检索失败，降级文本匹配: {exc}", "DEBUG", tag="记忆")
             return await self._search_chunks_like(query, limit)
@@ -315,14 +333,14 @@ class FileIndexStore:
             params,
         )
         rows = await cursor.fetchall()
-        return _passages([
+        return await asyncio.to_thread(_passages, [
             {
                 "id": r["id"], "path": r["path"], "start_line": r["start_line"],
                 "end_line": r["end_line"], "snippet": r["text"],
                 "score": 0.5, "source": "file",
             }
             for r in rows
-        ], query)
+        ], query, self._notes_root)
 
     async def get_index_status(self) -> Dict[str, Any]:
         """返回文件索引的统计信息。"""

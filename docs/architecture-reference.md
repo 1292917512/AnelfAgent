@@ -279,7 +279,8 @@ default_path 保持测试隔离）；同族库路径均由 `main_sqlite_path()`�
   新备份恢复校验 SHA-256，旧备份仍需结构校验；暂存校验和在启动时再核验。
   标记损坏、产物缺失或交换失败会阻止打开存储，不按「目标存在」假定成功；暂存产物保留到标记确认消费后。
 - 恢复前副本：SQLite 主文件及 WAL/SHM/journal 一并保留在 `.pre-restore-*` 目录；树归档只接受常规
-  文件/目录，拒绝链接和越界路径；便签归档限根级 Markdown 与 events/groups/profile_backups。
+  文件/目录，拒绝链接和越界路径；便签归档包含根级 Markdown、events/groups/profile_backups
+  以及 projects/topics 内的 Markdown，两个专题目录按文件恢复。
   目标旁准备候选目录后交换，便签覆盖失败回滚本次已安装条目；旧副本最多保留三份。
 - 外部 SQL 为表数据转移通道，不代替保留索引/约束/触发器的原生卷备份：`SqlTransferClient` 做 DDL
   方言翻译，导出在稳定读事务中按游标流式传输（支持非正 rowid 和 WITHOUT ROWID 表），导出登记

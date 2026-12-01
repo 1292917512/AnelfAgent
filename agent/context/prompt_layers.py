@@ -155,25 +155,29 @@ prompt_cache_manager = PromptCacheManager()
 
 @dataclass
 class _FileCacheEntry:
-    """文件缓存条目：mtime_ns + size 做 O(1) 变更检测。"""
+    """层内容及其所有输入文件的标识。"""
 
-    mtime_ns: int = 0
-    size: int = -1  # -1 表示文件不存在
-    content: str = ""
+    signature: tuple[tuple[int, ...], ...]
+    content: str
+
+
+def _file_stamp(path: Path) -> tuple[int, ...]:
+    try:
+        st = os.stat(path)
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    except OSError:
+        return ()
 
 
 class FileLayerCache:
-    """基于文件 mtime+size 的 O(1) 快检缓存。
-
-    文件未变时跳过 I/O，直接返回缓存内容；
-    文件变化或首次访问时调用 loader 重新构建。
-    """
+    """按各输入文件的身份、大小和时间戳缓存层内容。命中时仅读取文件元数据。"""
 
     def __init__(self) -> None:
         self._entries: Dict[str, _FileCacheEntry] = {}
 
-    def get_or_load(self, path: Path, loader: Callable[[], str]) -> Tuple[str, bool]:
-        """获取文件型层内容，mtime+size 未变时直接命中。
+    def get_or_load(self, path: Path, loader: Callable[[], str], *,
+                    dependencies: tuple[Path, ...] = ()) -> Tuple[str, bool]:
+        """获取文件型层内容，所有输入文件的标识均相同时直接命中。
 
         缓存键包含 loader 标识：同一路径可被不同 loader 构建出不同内容
         （如 stable guide 与 dynamic notes 共用 notes 目录），必须分别缓存。
@@ -181,23 +185,19 @@ class FileLayerCache:
         Args:
             path: 用于 stat 检测的文件/目录路径。
             loader: 文件变化时调用的构建函数。
+            dependencies: 同时参与该层构建的其他文件。
 
         Returns:
             (内容, 是否命中缓存)。
         """
         key = f"{path}::{getattr(loader, '__qualname__', repr(loader))}"
-        try:
-            st = os.stat(path)
-            mtime_ns, size = st.st_mtime_ns, st.st_size
-        except OSError:
-            mtime_ns, size = 0, -1
-
+        signature = tuple(_file_stamp(p) for p in (path, *dependencies))
         entry = self._entries.get(key)
-        if entry is not None and entry.mtime_ns == mtime_ns and entry.size == size:
+        if entry is not None and entry.signature == signature:
             return entry.content, True
 
         content = loader()
-        self._entries[key] = _FileCacheEntry(mtime_ns=mtime_ns, size=size, content=content)
+        self._entries[key] = _FileCacheEntry(signature, content)
         return content, False
 
     def invalidate(self, path: Optional[Path] = None) -> None:

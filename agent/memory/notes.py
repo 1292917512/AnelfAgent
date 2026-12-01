@@ -7,7 +7,7 @@ Model Experience（read_memory_file 常驻 always）:
 - 模型看到什么：所有会话的 tools 数组常驻 read_memory_file（recall 的 file 来源
   标注可直接作为其 file_path，描述中已说明行号后缀剥离规则；支持 offset/limit
   窗口分段与 tail_lines 取尾部，超大文件全量读取被拒时模型有明确的分段出路）
-- token 影响：schema 常驻增加约 +140 token（随 tools 前缀缓存命中）
+- token 影响：读取 schema 约 140 token，写入说明另含一条专题索引提示（随 tools 前缀缓存命中）
 - 缓存影响：升级部署后 tools 数组变化一次属预期，此后字节稳定不破前缀
 """
 
@@ -32,6 +32,7 @@ from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import activate_group, deferred_tool
 
 from .memory_utils import list_memory_md_files
+from .note_directory import note_directory
 
 EntityRegistry.register_group_order("notes", 12)
 
@@ -41,6 +42,11 @@ _memory_dir: Optional[Path] = None
 def get_notes_path() -> Path:
     """获取主便签文件路径（memory/memory.md）。"""
     return get_memory_dir() / "memory.md"
+
+
+def get_skills_note_path() -> Path:
+    """附入主便签静态指南的常用工作流文件。"""
+    return get_memory_dir() / "skills.md"
 
 
 def get_memory_dir() -> Path:
@@ -67,7 +73,7 @@ def _register_volume() -> None:
     register_volume(VolumeDescriptor(
         volume_id="notes",
         name="便签记忆",
-        description="Markdown 便签树（memory.md / events / groups / 画像备份；路径即数据根，不可独立迁移）",
+        description="Markdown 便签树（根级便签、事件、群、画像备份与 projects/topics 专题便签；路径即数据根）",
         kind=VolumeKind.NOTES_TREE,
         default_path=_default_notes_root,
     ))
@@ -79,9 +85,10 @@ _register_volume()
 def load_notes_content() -> str:
     """读取主便签文件内容，文件不存在返回空字符串。"""
     p = get_notes_path()
-    if p.exists():
+    try:
         return p.read_text(encoding="utf-8")
-    return ""
+    except FileNotFoundError:
+        return ""
 
 
 def save_notes_content(content: str) -> None:
@@ -454,7 +461,7 @@ async def _resync_single_file(file_path: Path) -> None:
             return
         from agent.memory.memory_sync import index_single_file
         rel_path = f"memory/{file_path.resolve().relative_to(get_memory_dir().resolve()).as_posix()}"
-        await index_single_file(store, embedder, file_path, rel_path)
+        await index_single_file(store, embedder, file_path, rel_path, remove_missing=True)
     except Exception as e:
         from core.log import log as _log
         _log(f"文件索引增量同步失败: {e}", "DEBUG", tag="思维")
@@ -579,6 +586,7 @@ def delete_memory_file(file_path: str, *, expected_revision: str | None = None) 
         if not target.exists():
             return False
         target.unlink()
+    _schedule_file_resync(target)
     return True
 
 
@@ -901,27 +909,6 @@ _NOTES_EMPTY_HINT = (
 )
 
 
-def _build_file_index() -> str:
-    """生成其他 MD 便签文件的索引摘要，让 AI 知道有哪些记忆文件可查阅。"""
-    try:
-        files = list_all_memory_files()
-    except Exception as exc:
-        log(f"便签文件索引构建失败: {exc}", "DEBUG", tag="记忆")
-        return ""
-    if not files:
-        return ""
-    lines = ["[可用便签文件] 使用 view_memory_outline 查看结构，read_section 读取章节"]
-    for f in files:
-        path = f.get("path", "")
-        if path.endswith("memory.md") or path.endswith("heartbeat.md"):
-            continue
-        line_count = f.get("lines", "?")
-        lines.append(f"  - {path} ({line_count} 行)")
-    return "\n".join(lines) if len(lines) > 1 else ""
-
-
-
-
 def build_static_guide() -> str:
     """构建静态指南内容（归入 stable 层，对话内冻结）。
 
@@ -935,10 +922,10 @@ def build_static_guide() -> str:
     static_part, _ = _split_at_status_heading(content)
     static_part = static_part.strip()
     # skills.md 工作流手册
-    skills_path = get_memory_dir() / "skills.md"
-    skills_text = ""
-    if skills_path.exists():
-        skills_text = skills_path.read_text(encoding="utf-8").strip()
+    try:
+        skills_text = get_skills_note_path().read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        skills_text = ""
     parts = [p for p in (static_part, skills_text) if p]
     return "\n\n".join(parts)
 
@@ -994,7 +981,7 @@ def build_heartbeat_status_block() -> str:
 
 def build_file_index_block() -> str:
     """构建文件索引 + 生命周期提示（归入 context 层）。"""
-    file_index = _build_file_index()
+    file_index = note_directory(get_memory_dir())
     if not file_index:
         return ""
     from core.config import get_config_int
@@ -1221,6 +1208,7 @@ async def _tool_read_memory_file(
     group="notes", tags=["always", "core", "heartbeat"], source="mind.notes",
     description=(
         "写入或编辑 MD 便签文件（完整覆写）。文件不存在时自动创建。"
+        "专题便签按标题分节，已有的长期事实可用检索或写入返回的 mem:ID 引用，便于核对当前版本。"
         "需要整体修改时，先用 read_memory_file 获取 content 字段（原始内容），在其基础上修改后写回。"
         "不要将 view 字段（带行号前缀的内容）写入文件。"
     ),

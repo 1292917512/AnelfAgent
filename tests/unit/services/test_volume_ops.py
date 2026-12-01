@@ -206,6 +206,9 @@ class TestNotesTree:
         (root / "memory.md").write_text("v1", encoding="utf-8")
         (root / "events").mkdir()
         (root / "events" / "2026-08-20.md").write_text("evt1", encoding="utf-8")
+        topic = root / "projects" / "alpha" / "release.md"
+        topic.parent.mkdir(parents=True)
+        topic.write_bytes(b"# Release\r\nsee mem:12\r\n")
         (root / "unrelated_dir").mkdir()
         (root / "unrelated_dir" / "keep.txt").write_text("keep", encoding="utf-8")
 
@@ -217,6 +220,9 @@ class TestNotesTree:
         (root / "memory.md").write_text("v2", encoding="utf-8")
         (root / "extra.md").write_text("extra", encoding="utf-8")
         (root / "events" / "2026-08-20.md").unlink()
+        topic.write_text("newer draft", encoding="utf-8")
+        (topic.parent / "settings.json").write_bytes(b"unrelated")
+        (topic.parent / "later.md").write_bytes(b"added after backup")
 
         bid = ops.list_backups("testnotes")[0]["backup_id"]
         ops.restore_backup("testnotes", bid)
@@ -228,9 +234,13 @@ class TestNotesTree:
         # 覆盖仅限备份涵盖条目：无关目录原样保留，备份未涵盖的新文件保留
         assert (root / "unrelated_dir" / "keep.txt").read_text(encoding="utf-8") == "keep"
         assert (root / "extra.md").exists()
+        assert topic.read_bytes() == b"# Release\r\nsee mem:12\r\n"
+        assert (topic.parent / "settings.json").read_bytes() == b"unrelated"
+        assert (topic.parent / "later.md").read_bytes() == b"added after backup"
         previous = list(root.parent.glob(f"{root.name}.pre-restore-*"))
         assert len(previous) == 1
         assert (previous[0] / "memory.md").read_text() == "v2"
+        assert (previous[0] / topic.relative_to(root)).read_text() == "newer draft"
 
     async def test_cognee_tree_whole_replace(self, sandbox):
         root = Path(sandbox.get("testnotes").default_path())
@@ -513,7 +523,8 @@ async def test_restore_rejects_corrupted_content_and_wrong_manifest(sandbox):
     assert ops.list_backups("testvol") == []
 
 
-@pytest.mark.parametrize("name", ["../outside.md", "data/agent.sqlite3", "cognee/system/db"])
+@pytest.mark.parametrize("name", ["../outside.md", "data/agent.sqlite3", "cognee/system/db",
+                                  "projects/run/config.json", "cognee/original/file.md"])
 def test_notes_restore_rejects_out_of_scope_members(sandbox, tmp_path, name):
     archive = tmp_path / "unsafe.tgz"
     with tarfile.open(archive, "w:gz") as tar:
@@ -628,29 +639,32 @@ def test_sqlite_restore_failure_rolls_back_all_original_files(sandbox, tmp_path,
     assert not wal.exists()
 
 
-def test_notes_restore_failure_rolls_back_previously_installed_members(sandbox, tmp_path, monkeypatch):
+@pytest.mark.parametrize("directory", ["", "topics/nested"])
+def test_notes_restore_failure_rolls_back_previously_installed_members(sandbox, tmp_path, monkeypatch, directory):
     target = Path(sandbox.get("testnotes").default_path())
     target.mkdir()
+    parent = target / directory
+    parent.mkdir(parents=True, exist_ok=True)
     for name in ("a.md", "b.md"):
-        (target / name).write_text("old")
+        (parent / name).write_text("old")
     archive = tmp_path / "notes.tgz"
     with tarfile.open(archive, "w:gz") as tar:
         for name in ("a.md", "b.md"):
-            entry = tarfile.TarInfo(name)
+            entry = tarfile.TarInfo((Path(directory) / name).as_posix())
             entry.size = 3
             tar.addfile(entry, io.BytesIO(b"new"))
     rename = Path.rename
 
     def fail_second(path, destination):
-        if ".restore-" in path.parent.name and path.name == "b.md":
+        if any(".restore-" in part for part in path.parts) and path.name == "b.md":
             raise OSError("second rename failed")
         return rename(path, destination)
 
     monkeypatch.setattr(Path, "rename", fail_second)
     with pytest.raises(OSError):
         volume_restore._swap_tree(archive, target, whole_replace=False)
-    assert (target / "a.md").read_text() == "old"
-    assert (target / "b.md").read_text() == "old"
+    assert (parent / "a.md").read_text() == "old"
+    assert (parent / "b.md").read_text() == "old"
     assert archive.exists()
 
 

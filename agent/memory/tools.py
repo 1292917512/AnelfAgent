@@ -532,6 +532,8 @@ async def recall(
         if min_score > 0:
             results = [r for r in results if r.score >= min_score]
 
+        from .note_navigation import recheck_note_hits, resolve_note_links
+        results = await recheck_note_hits(store, results)
         mem_ids = [int(r.id.split(":")[1]) for r in results if r.source == "memory" and r.id.startswith("mem:")]
         if mem_ids:
             await store.record_access(mem_ids)
@@ -561,6 +563,16 @@ async def recall(
             related_items = await _recall_associations_deep(results, mem_ids)
         else:
             related_items = await _recall_associations(results, mem_ids)
+
+        if not hard_tags:
+            links = await resolve_note_links(store, results, consumer_scope)
+            if links:
+                linked_ids = {item.id for item in links}
+                related_items = [
+                    *({**format_recall_result(item), "related": True, "hop": "note"} for item in links),
+                    *(item for item in related_items if item["id"] not in linked_ids),
+                ][:6 if is_deep else 3]
+                deep_probe_hub.record(consumer_scope, results=links)
 
         # 深度召回追加关系网络邻域：查询涉及的实体在图谱中的已知关系
         relations: list[str] = []

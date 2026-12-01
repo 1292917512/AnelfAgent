@@ -72,7 +72,14 @@ async def archive_event_note(note: notes.ExpiredEventNote, memory: MemoryHost, *
                 origin = MemoryOrigin(kind="event_note", scope="_global", file_path=note.path,
                                       file_revision=revision, part=index, capture_key=key)
                 await _store_distilled_event(memory, note.date, summary, origin)
-    return await asyncio.to_thread(notes.archive_event_file, note, revision)
+    archived = await asyncio.to_thread(notes.archive_event_file, note, revision)
+    if archived and memory.memory_store is not None:
+        from .memory_sync import index_single_file
+        try:
+            await index_single_file(memory.memory_store, memory.embedder, note.abs_path, note.path, remove_missing=True)
+        except Exception as exc:
+            log(f"日期便签已归档，索引等待周期同步 {note.path}: {exc}", "WARNING", tag="记忆")
+    return archived
 
 
 async def _distill_event_note(reflect: _Reflect, note_date: str, content: str) -> str | None:

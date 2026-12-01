@@ -36,6 +36,32 @@ def test_note_keys_cannot_leave_the_memory_namespace(tmp_path, monkeypatch, key)
         notes.resolve_memory_file(key)
 
 
+def test_directory_tracks_nested_changes_and_bounds_large_catalog(memory_dir):
+    from agent.memory.note_directory import note_directory
+    group = memory_dir / "groups"
+    group.mkdir()
+    (memory_dir / "memory.md").touch()
+    (memory_dir / "heartbeat.md").touch()
+    assert not note_directory(memory_dir)
+    path = group / "design-memory.md"
+    path.write_text("old", encoding="utf-8")
+    visible = note_directory(memory_dir)
+    assert "memory/groups/design-memory.md" in visible
+    assert "memory/memory.md" not in visible and "memory/heartbeat.md" not in visible
+    path.write_text("more\nlines", encoding="utf-8")
+    assert note_directory(memory_dir) == visible
+    path.rename(group / "new.md")
+    rendered = note_directory(memory_dir)
+    assert "new.md" in rendered and "design-memory" not in rendered
+    (group / "new.md").unlink()
+    assert note_directory(memory_dir) == ""
+    for index in range(200):
+        (group / f"topic-{index}.md").touch()
+    rendered = note_directory(memory_dir)
+    assert len(rendered) <= 1600 and "200 份便签" in rendered and "list_memory_files" in rendered
+    assert len(notes.list_all_memory_files()) == 202
+
+
 @pytest.mark.parametrize("key", ["memory/../STRATEGY.md", "workspace/README.md"])
 async def test_read_rejects_project_paths_with_file_tool_guidance(memory_dir: Path, key: str) -> None:
     result = json.loads(await notes._tool_read_memory_file(key))

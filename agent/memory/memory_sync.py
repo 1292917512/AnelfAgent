@@ -143,10 +143,22 @@ async def index_single_file(
     rel_path: str,
     *,
     force: bool = False,
+    remove_missing: bool = False,
 ) -> int:
-    """索引已支持的文档；未变化返回 0，读取或写入失败向调用方报告。"""
+    """更新单文件索引。变更通知可指定 remove_missing 清除已消失原件的分块。"""
     async with file_index_lock(file_path):
-        stat, content = await asyncio.to_thread(_read_indexable_content, file_path)
+        try:
+            stat, content = await asyncio.to_thread(_read_indexable_content, file_path)
+        except FileNotFoundError:
+            if not remove_missing:
+                raise
+            # 只清理已消失的原件。读取期间同名重建时，在同一索引锁内改为处理新文件。
+            try:
+                file_path.stat()
+            except FileNotFoundError:
+                await store.delete_file(rel_path)
+                return 0
+            stat, content = await asyncio.to_thread(_read_indexable_content, file_path)
 
         file_hash = hash_text(f"v{_CHUNKER_VERSION}:{content}")
         if not force:

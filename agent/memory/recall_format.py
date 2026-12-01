@@ -139,6 +139,8 @@ async def format_memory_line(
             tail_parts.append(f"{time_str} 记")
     # 时间语义：超期 state/episode 标注过去时，状态类信息防"现在时"误述
     prov = provenance or {}
+    if prov.get("via_note"):
+        tail_parts.append(f"由便签 {prov['via_note']} 引用")
     if source == "cognee_graph":
         tail_parts.append("图谱综合·非原话")
     if prov.get("conflicts"):
@@ -173,6 +175,12 @@ async def format_memory_line(
 def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
     """手动召回与关联结果共用的紧凑出处契约。"""
     reference = result.memory_reference()
+    if result.source == "file":
+        provenance = {"attribution": "file"}
+        if heading := result.provenance.get("note_heading"):
+            provenance["note_heading"] = heading
+    else:
+        provenance = visible_provenance(result.provenance)
     return {
         **({"memory_id": int(reference.split(":", 1)[1])} if reference else {}),
         "evidence_kind": "graph_synthesis" if result.source == "cognee_graph" else
@@ -181,8 +189,7 @@ def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
         "id": result.memory_reference() or result.id, "source": result.source,
         "content": excerpt(result.snippet, 300), "type": result.memory_type or "",
         "tags": result.tags, "score": round(result.score, 3),
-        "provenance": ({"attribution": "file"} if result.source == "file"
-                       else visible_provenance(result.provenance)),
+        "provenance": provenance,
         **({"time": format_memory_time(result.timestamp)} if result.timestamp else {}),
         **({"sensitivity": result.sensitivity} if result.sensitivity != "normal" else {}),
         **({"path": result.path, "start_line": result.start_line, "end_line": result.end_line}

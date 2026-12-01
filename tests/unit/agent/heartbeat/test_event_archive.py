@@ -23,11 +23,14 @@ def archive(store, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("archive_first_part", [False, True])
 async def test_partial_distillation_retries_only_uncommitted_material(archive, store, archive_first_part):
+    from agent.memory.memory_sync import index_single_file
     path = "memory/events/2001-01-01.md"
     notes.write_memory_file(path, "first line\n" * 760 + "important tail")
+    await index_single_file(store, archive.memory.embedder, notes.resolve_memory_file(path), path)
     archive.mind.reflect.side_effect = ["- lasting fact one", ""]
     await archive._archive_expired_events()
     assert notes.resolve_memory_file(path).exists()
+    assert await store.get_file(path)
     first, = await store.list_recent()
     if archive_first_part:
         assert await store.archive_memory(first.id)
@@ -44,7 +47,8 @@ async def test_partial_distillation_retries_only_uncommitted_material(archive, s
     assert len(records) == 2
     assert {entry.metadata["origins"][0]["part"] for entry in records} == {1, 2}
     assert len({entry.metadata["origins"][0]["file_revision"] for entry in records}) == 1
-    archive._resync_file_index.assert_awaited_once()
+    assert await store.get_file(path) is None
+    archive._resync_file_index.assert_not_awaited()
 
 
 async def test_archive_preserves_concurrent_append_incomplete_reply_and_missing_store(archive):

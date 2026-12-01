@@ -980,7 +980,7 @@ class HeartbeatEngine:
         from agent.memory.event_archive import archive_event_note
         from core.config import get_config_bool, get_config_int
 
-        deleted = await asyncio.to_thread(notes_mod.finish_interrupted_event_archives)
+        recovered = await asyncio.to_thread(notes_mod.finish_interrupted_event_archives)
         retention = get_config_int("notes_events_retention_days", 30)
         expired = notes_mod.list_expired_events(retention)
         # 移动维护窗口，让连续失败的最老便签也给后续文件留出处理机会。
@@ -991,17 +991,16 @@ class HeartbeatEngine:
             try:
                 if not await archive_event_note(note, self.memory, reflect=self.mind.reflect if distill else None):
                     continue
-                deleted = True
                 hb_log.append_entry(f"[事件归档] {note.date}: 文件已删除")
                 log(f"过期日期便签已归档: {note.path}", tag="心跳")
             except Exception as exc:
                 log(f"日期便签归档失败 {note.path}: {exc}", "WARNING", tag="心跳")
 
-        if deleted:
+        if recovered:
             await self._resync_file_index()
 
     async def _resync_file_index(self) -> None:
-        """增量同步文件索引：周期维护与归档删除后共用（hash 比对，未变文件零写入）。"""
+        """周期维护及认领恢复后核对索引，普通日期归档只更新对应路径。"""
         store = self.memory.memory_store
         if not store:
             return

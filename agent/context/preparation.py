@@ -7,6 +7,7 @@ Token：无关长状态仅留概览，相关状态摘录受字符预算约束；
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -21,8 +22,8 @@ from agent.memory.notes import (
     build_memory_status_block,
     build_notes_empty_hint,
     build_static_guide,
-    get_memory_dir,
     get_notes_path,
+    get_skills_note_path,
 )
 from agent.memory.passages import PassageQuery
 from core.activity import EVENT_ACTIVITY_CONTEXT
@@ -76,7 +77,9 @@ class ContextPreparation:
             prompt_cache_manager,
         )
         notes_path = get_notes_path()
-        static_guide, _ = self._file_cache.get_or_load(notes_path, build_static_guide)
+        static_guide, _ = self._file_cache.get_or_load(
+            notes_path, build_static_guide, dependencies=(get_skills_note_path(),),
+        )
         persona_hash = prompt_cache_manager.compute_hash(
             *persona_parts, static_guide, _env_info_block(),
         )
@@ -99,7 +102,7 @@ class ContextPreparation:
             context_parts = [p for p in (permanent_text,) if p]
         else:
             dynamic_notes, _ = self._file_cache.get_or_load(notes_path, build_dynamic_notes)
-            file_index, _ = self._file_cache.get_or_load(get_memory_dir(), build_file_index_block)
+            file_index = await asyncio.to_thread(build_file_index_block)
             # 记忆状态区块（心跳维护，周期性变化）不入 context 层，尾部动态区独立注入
             status_text, _ = self._file_cache.get_or_load(notes_path, build_memory_status_block)
             # 心跳与任务态势区块同族处理（AUTO:heartbeat-status，尾部动态区独立注入）

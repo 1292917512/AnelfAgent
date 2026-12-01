@@ -692,6 +692,8 @@ class SearchEngine:
                         snippet=ch.get("snippet", ""),
                         score=final,
                         source="file",
+                        note_signature=ch.get("note_signature"),
+                        note_references=ch.get("note_references", ()),
                         provenance=ch.get("provenance", {}),
                     )
                 )

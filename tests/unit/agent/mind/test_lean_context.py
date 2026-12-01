@@ -20,7 +20,7 @@ class _FileCache:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    def get_or_load(self, path: str, build):  # noqa: ANN001, ANN202
+    def get_or_load(self, path: str, build, *, dependencies=()):  # noqa: ANN001, ANN202
         self.calls.append(getattr(build, "__name__", str(build)))
         return ("罐头", False)
 
@@ -49,9 +49,28 @@ def _fake_mind(pins_text: str = "") -> SN:
 
 
 class TestLeanLayeredPrompts:
-    async def test_lean_context_keeps_only_pins(self) -> None:
+    async def test_skills_note_refreshes_static_guide_without_editing_main_note(self, tmp_path, monkeypatch):
+        from agent.context.prompt_layers import FileLayerCache
+        from agent.memory import notes
+        monkeypatch.setattr(notes, "_memory_dir", tmp_path)
+        notes.get_notes_path().write_text("# guide", encoding="utf-8")
+        mind = _fake_mind()
+        prepare = mind.context.preparation
+        prepare._file_cache = FileLayerCache()
+        mind.context.build_persona_block = lambda parts, guide: guide
+        for version in ("first guide", "other guide"):
+            notes.write_note_snapshot("memory/skills.md", version)
+            result = await prepare.build_layers(["人格"], "scope", "models", "", lean=True)
+            assert version in result[0]
+        notes.get_skills_note_path().unlink()
+        result = await prepare.build_layers(["人格"], "scope", "models", "", lean=True)
+        assert result[0] == "# guide"
+
+    async def test_lean_context_keeps_only_pins(self, monkeypatch) -> None:
         """lean：context 层只含永久记忆块，不读便签/文件索引/状态区块。"""
         mind = _fake_mind("[系统注入·永久记忆] 语音教导")
+        monkeypatch.setattr("agent.context.preparation.build_file_index_block",
+                            lambda: pytest.fail("lean context scanned the note directory"))
         (_, _, context_text, _, _, _, status_text, heartbeat_text) = (
             await mind.context.preparation.build_layers(
                 ["人格"], "user_lean:test", "models", "[系统注入·永久记忆] 语音教导", lean=True,
@@ -62,7 +81,6 @@ class TestLeanLayeredPrompts:
         assert heartbeat_text == ""
         # 便签/索引/状态均未加载（静态指南属 stable 人设块，正常加载）
         assert "build_dynamic_notes" not in mind.context.preparation._file_cache.calls
-        assert "build_file_index_block" not in mind.context.preparation._file_cache.calls
         assert "build_memory_status_block" not in mind.context.preparation._file_cache.calls
         assert "build_heartbeat_status_block" not in mind.context.preparation._file_cache.calls
 
@@ -76,14 +94,17 @@ class TestLeanLayeredPrompts:
         assert status_text == ""
         assert heartbeat_text == ""
 
-    async def test_full_mode_loads_notes_and_status(self) -> None:
+    async def test_full_mode_loads_notes_and_status(self, tmp_path, monkeypatch) -> None:
         """非 lean：便签/索引/状态正常加载（回归保护）。"""
         mind = _fake_mind()
+        from agent.memory import notes
+        monkeypatch.setattr(notes, "_memory_dir", tmp_path)
+        (tmp_path / "project.md").write_text("guide", encoding="utf-8")
         (_, _, context_text, _, _, _, status_text, heartbeat_text) = (
             await mind.context.preparation.build_layers(["人格"], "user_lean:test", "models", "", lean=False)
         )
         assert "build_dynamic_notes" in mind.context.preparation._file_cache.calls
-        assert "build_file_index_block" in mind.context.preparation._file_cache.calls
+        assert "memory/project.md" in context_text
         assert status_text == "罐头"
         assert heartbeat_text == "罐头"
         assert context_text  # 空便签提示或内容拼接，非空

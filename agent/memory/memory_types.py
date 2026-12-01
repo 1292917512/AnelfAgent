@@ -84,6 +84,10 @@ class MemorySearchResult(BaseModel):
     """原始 MemoryType 值（仅 memory 来源有值）。"""
     version: int | None = Field(default=None, exclude=True)
     """本地记忆搜索命中时的版本，供管理界面提交所见修订。"""
+    note_signature: tuple[int, int, int, int, int] | None = Field(default=None, exclude=True)
+    """本次命中原件的文件标识，仅供融合、重排后的修订复核。"""
+    note_references: tuple[int, ...] = Field(default=(), exclude=True)
+    """便签小节的未授权候选指针，解析并检查披露范围后才作为关联结果返回。"""
     tags: List[str] = Field(default_factory=list)
     timestamp: float = 0.0
     """记忆写入时间（Unix 秒，仅 memory 来源有值）。"""

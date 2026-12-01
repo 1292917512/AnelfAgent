@@ -11,7 +11,7 @@ init_storage（最早的存储节点，任何连接打开前）调用
   并清除旧库遗留的 ``-wal``/``-shm`` 侧文件（防止旧 WAL 回放进新库）
 - COGNEE_TREE：整树替换（解包 → 现树改名保留 → 就位）
 - NOTES_TREE：选择性覆盖（便签树路径即数据根，仅覆盖备份涵盖的
-  条目：根级 *.md + events/ + groups/ + profile_backups/，
+  条目：根级 Markdown、专属树及 projects/topics 内有备份的 Markdown，
   data/ cognee/ backups/ 等无关条目原样保留）
 """
 
@@ -29,6 +29,8 @@ from typing import Any, Callable, Dict, List, Optional
 from core.file_utils import atomic_write_text
 from core.log import log
 from core.storage_volume import VolumeKind, get_volume_registry
+
+from .note_volume import TOPIC_DIRECTORIES, is_note_member
 
 PENDING_RESTORE_MARKER = ".pending-restore.json"
 _PRE_RESTORE_KEEP = 3  # 每卷保留的 pre-restore 安全副本数
@@ -240,10 +242,7 @@ def validate_archive(
                     or "\\" in member.name or ":" in member.name
                     or not (member.isfile() or member.isdir())):
                 raise ValueError(f"不安全的归档成员: {member.name}")
-            if notes_only and not (
-                path.parts[0] in {"events", "groups", "profile_backups"}
-                or (len(path.parts) == 1 and path.suffix == ".md" and member.isfile())
-            ):
+            if notes_only and not is_note_member(path, directory=member.isdir()):
                 raise ValueError(f"归档超出便签卷范围: {member.name}")
             if member.isfile():
                 stream = tar.extractfile(member)
@@ -300,11 +299,34 @@ def _swap_tree(staged: Path, target: Path, *, whole_replace: bool) -> None:
     previous = target.with_name(f"{target.name}{ts}")
     previous.mkdir()
     installed: list[Path] = []
+    displaced: list[tuple[Path, Path]] = []
+    created_dirs: list[Path] = []
     try:
-        for item in sorted(extracted.iterdir()):
-            dest = target / item.name
-            if dest.exists():
-                dest.rename(previous / item.name)
+        members = []
+        for top in sorted(extracted.iterdir()):
+            if top.name in TOPIC_DIRECTORIES:
+                members.extend(sorted(path for path in top.rglob("*") if path.is_file()))
+            else:
+                members.append(top)
+        for item in members:
+            relative = item.relative_to(extracted)
+            dest = target / relative
+            if len(relative.parts) > 1:
+                parent = target
+                for part in relative.parts[:-1]:
+                    parent = parent / part
+                    if parent.resolve() != target.resolve() / parent.relative_to(target) or parent.is_symlink():
+                        raise ValueError(f"便签恢复目录已重定向: {parent}")
+                    if not parent.exists():
+                        parent.mkdir()
+                        created_dirs.append(parent)
+                if dest.is_dir() or dest.is_symlink():
+                    raise ValueError(f"便签恢复目标不是普通文件: {relative}")
+            if dest.exists() or dest.is_symlink():
+                backup = previous / relative
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                dest.rename(backup)
+                displaced.append((backup, dest))
             item.rename(dest)
             installed.append(dest)
     except BaseException:
@@ -313,8 +335,10 @@ def _swap_tree(staged: Path, target: Path, *, whole_replace: bool) -> None:
                 shutil.rmtree(dest)
             else:
                 dest.unlink()
-        for old in previous.iterdir():
-            old.rename(target / old.name)
+        for old, dest in reversed(displaced):
+            old.rename(dest)
+        for directory in reversed(created_dirs):
+            directory.rmdir()
         raise
     finally:
         shutil.rmtree(extracted)

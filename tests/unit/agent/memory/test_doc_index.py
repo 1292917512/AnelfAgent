@@ -223,6 +223,70 @@ async def test_failed_file_replacement_preserves_previous_index(store, memory_di
     assert not await store.search_chunks_fts("更新")
 
 
+async def test_live_notes_validate_chunks_and_follow_only_current_section_evidence(tmp_path, monkeypatch):
+    from agent.memory import notes, tools
+    from agent.memory.memory_retriever import MemoryRetriever
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+    from agent.memory.note_navigation import resolve_note_links
+    from core.conversation_scope import bind_scope, reset_scope
+    from services.memory import MemoryService
+
+    root = tmp_path / "notes"
+    store = MemoryStore(str(tmp_path / "live.sqlite3"), notes_root=root)
+    monkeypatch.setattr(notes, "_memory_dir", root)
+    pending = []
+    monkeypatch.setattr(notes, "_schedule_file_resync", pending.append)
+    embedder = Embedder()
+    key = "memory/projects/guide.md"
+    path = notes.resolve_memory_file(key)
+    tools.memory_tools_port.set(tools.MemoryToolDeps(store, None))
+    token = bind_scope("user_qq:42")
+    try:
+        async def fact(text, sensitivity="normal"):
+            return await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content=text,
+                                               tags=["user:qq:42"], metadata={"sensitivity": sensitivity}))
+
+        current, old = await fact("window on Wednesday"), await fact("outdated schedule")
+        private, retired = await fact("private home address", "private"), await fact("retired answer")
+        await store.merge_into_keep(current, [old])
+        await store.archive_memory(retired)
+        note = (f"# Other\nDifferent topic mem:{retired}\n## Launch\nmercuryalias\n"
+                + ("detail heading stays valid\n" * 110)
+                + f"windows mem:{old} mem:{current} mem:{private} mem:{retired}\n"
+                + "## Another\notherkey\n```text\nmem:99999\n```\n")
+        revision = notes.write_note_snapshot(key, note)
+        await index_single_file(store, embedder, path, key)
+        hits = await store.search_unified("mercuryalias")
+        assert len(hits) == 1 and hits[0].provenance["note_heading"] == "## Launch"
+        assert hits[0].provenance["chunk_end_line"] < note[:note.index("windows mem:")].count("\n") + 1
+        assert not await store.search_unified("mercuryalias", require_tags=["type:fact"])
+        assert [r.id for r in await resolve_note_links(store, hits, "group_qq:42")] == [f"mem:{current}"]
+        allowed = await resolve_note_links(store, hits, "user_qq:42")
+        assert [r.id for r in allowed] == [f"mem:{current}", f"mem:{private}"]
+        assert all(r.provenance["via_note"] == f"{key}:3" for r in allowed)
+        other_hits = await store.search_unified("otherkey")
+        assert other_hits and not await resolve_note_links(store, other_hits, "user_qq:42")
+        retriever = MemoryRetriever(store, embedder)
+        messages = await retriever._format_unified_results(hits, scope="group_qq:42")
+        assert "window on Wednesday" in str(messages) and "private home address" not in str(messages)
+        import json
+        manual = json.loads(await tools.recall("mercuryalias"))
+        assert [item["id"] for item in manual["related"] if item.get("hop") == "note"] == [r.id for r in allowed]
+        assert notes.read_note_snapshot(key) == (note, revision)
+        assert MemoryService.delete_memory_file(key, revision)
+        assert pending[-1] == path and await store.get_file(key)
+        assert not await store.search_unified("mercuryalias")
+        assert not await retriever._format_unified_results(hits, scope="user_qq:42")
+        path.write_text("replacementkey", encoding="utf-8")
+        assert not await store.search_unified("mercuryalias")
+        await index_single_file(store, embedder, path, key)
+        assert (await store.search_unified("replacementkey"))[0].path == key
+    finally:
+        reset_scope(token)
+        tools.memory_tools_port.unbind()
+        await store.close()
+
+
 async def test_document_preparation_does_not_block_event_loop(store, memory_dir, monkeypatch) -> None:
     from agent.memory import memory_sync
 
@@ -243,6 +307,34 @@ async def test_document_preparation_does_not_block_event_loop(store, memory_dir,
     finally:
         release.set()
     assert await task > 0
+
+
+async def test_deleted_note_resync_preserves_recreation_and_removes_orphan(store, memory_dir, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent.memory import notes
+    from agent.runtime import singleton
+
+    path = memory_dir / "note.md"
+    key = "memory/note.md"
+    runtime = SimpleNamespace(memory_store=store, embedder=Embedder())
+    monkeypatch.setattr(singleton, "require_runtime", lambda: runtime)
+    monkeypatch.setattr(notes, "_memory_dir", memory_dir)
+    notifications = []
+    monkeypatch.setattr(notes, "_schedule_file_resync", notifications.append)
+    await notes._resync_single_file(path)
+    _, original_revision = notes.read_note_snapshot(key)
+    with pytest.raises(notes.NoteConflict):
+        notes.delete_memory_file(key, expected_revision="stale")
+    assert await store.get_file(key) and not notifications
+    assert notes.delete_memory_file(key, expected_revision=original_revision)
+    notes.write_note_snapshot(key, "replacement")
+    for changed in reversed(notifications):
+        await notes._resync_single_file(changed)
+    assert await _chunk_texts(store, key) == ["replacement"]
+    assert notes.delete_memory_file(key)
+    await notes._resync_single_file(notifications[-1])
+    assert await store.get_file(key) is None and not await store.search_chunks_fts("replacement")
 
 
 async def test_slow_snapshot_cannot_replace_newer_same_size_note(store, memory_dir, monkeypatch) -> None:
