@@ -92,6 +92,7 @@ def _edge_json(edge: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "id": edge["id"],
         "triple": format_triple(edge),
+        "sensitivity": edge["sensitivity"],
         "subject": edge["subject"],
         "predicate": edge["predicate"],
         "object": edge["object"],

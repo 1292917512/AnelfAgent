@@ -147,7 +147,10 @@ async def format_memory_line(
     if origins:
         origin = origins[-1]
         kind = "对话提炼·材料" if origin.kind == "conversation_summary" else "AI记录于"
-        attribution = kind + tag_label("scope", origin.scope)
+        attribution = (f"便签提炼·{origin.file_path} §{origin.part}" if origin.kind == "event_note"
+                       else kind + tag_label("scope", origin.scope))
+        if origin.quote and origin.message_ids:
+            attribution += f" 行#{origin.message_ids[0]}"
         if origin.started_at:
             attribution += " " + format_memory_time(origin.started_at)
             if origin.ended_at and format_memory_time(origin.ended_at) != format_memory_time(origin.started_at):

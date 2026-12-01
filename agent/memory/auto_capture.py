@@ -13,11 +13,11 @@
 游标、冻结材料与提取结果按 scope 持久化，重启恢复已保存进度；关停取消不消耗失败额度。
 
 发言者归属：消息行渲染时从元数据标签确定性提取身份（称呼[uid:xxx]），
-提取输出的 speaker 字段经批次内真实 uid 集合校验后挂为 user:{adapter}:{uid}
+提取输出的 speaker 字段经所引新消息的连续原句和真实 uid 校验后挂为 user:{adapter}:{uid}
 记忆标签。材料会话、消息 ID 和时间窗口由系统另行保存；标签是提炼出的
 归属线索，不把摘要当作逐字原话（读取侧见 recall_format）。
 
-Model Experience：内部提取器收到完整新消息、有限旧背景和真实发言者标记；
+Model Experience：内部提取器收到编号的新消息、有限旧背景和真实发言者；同一次提取每条事实最多附 200 字原句；
 平台事件单独标明，AI 自述不得作为执行证据；可选既有主题词表只帮助复用标签，不改变事实归属。
 Token：每批最多 12 条、通常不超过 12000 字符；单条超长消息保持完整，词表默认最多 80 词。
 缓存：内部辅助调用，不改变主对话稳定前缀；已保存结果恢复时不重复提取。
@@ -26,6 +26,7 @@ Token：每批最多 12 条、通常不超过 12000 字符；单条超长消息�
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -40,11 +41,11 @@ from core.tags import tag_label
 
 from .capture_state import CaptureBatch, CaptureItem, CaptureJournal, CaptureOutcome, CaptureState
 from .dedup import (
-    apply_update,
+    RetainedDuplicate,
+    commit_dedup_target,
     gather_dedup_candidates,
     judge_write,
     light_llm,
-    retain_duplicate_origin,
 )
 from .memory_types import MemoryEntry, MemoryType
 from .ports import CaptureSource, MemoryHost
@@ -83,6 +84,8 @@ importance 仅决定记忆的重要程度与留存优先级，不代表内容已
 {tag_vocab}
 ## 输出格式（只输出 JSON 数组，没有值得提取的内容时输出 []）
 [{"content": "一两句话的记忆内容（用称呼写明主体是谁，禁止「用户」「有人」这类模糊指代）",
+   "source_index": 新对话中直接支持此条目的行号（从 0 开始），
+   "quote": "该行正文中直接支持事实的短原句，保留否定与条件，最多 200 字；多行综合无法定位时省略引用",
    "speaker": "该信息发言者的 uid（取自消息行的 [uid:xxx]；AI 说的或无法确定时省略）",
    "type": "fact" 或 "event",
    "topic": "主题词（一两个字）",
@@ -376,7 +379,7 @@ class AutoCapturePipeline:
             key = batch.item_key(scope_key, batch.next_item)
             if not await journal.has_item(key):
                 stored += await self._store_item(
-                    scope_key, [*batch.background, *messages], batch.items[batch.next_item], key
+                    scope_key, messages, batch.items[batch.next_item], key, background=batch.background
                 )
             batch.next_item += 1
             await journal.save(scope_key, state)
@@ -412,7 +415,7 @@ class AutoCapturePipeline:
             content = strip_message_meta_tags(msg["content"])
             return f"[{day}] {who}: {truncate_middle(content, 2000) if background else content}"
 
-        lines = [render(msg) for msg in messages]
+        lines = [f"#{index} {render(msg)}" for index, msg in enumerate(messages)]
         previous = "\n".join(render(msg, background=True) for msg in background)
         limit = max(1, get_config_int("memory_auto_capture_max_per_batch", 6))
         prompt = (
@@ -448,6 +451,8 @@ class AutoCapturePipeline:
         messages: list[dict[str, Any]],
         item: CaptureItem,
         key: str,
+        *,
+        background: list[dict[str, Any]] | None = None,
     ) -> int:
         """保存一个提取结果及其出处；写入失败交由批次检查点处理。"""
         store = self._journal.store
@@ -455,7 +460,21 @@ class AutoCapturePipeline:
         adapter, sep, base_id = scope_id.partition(":")
         scope = build_entity_scope(scope_type, adapter if sep else "", base_id if sep else adapter)
         _, adapter, _, _ = parse_entity_scope(scope)
-        metadata = capture_origin(scope, messages, capture_key=key)
+        from core.tags import strip_message_meta_tags
+
+        cited = messages[item.source_index] if item.source_index is not None and item.source_index < len(messages) else None
+        verified_speaker = ""
+        cited_speaker = _extract_speaker(cited["content"])[1] if cited and cited["role"] == "user" else ""
+        if (cited and item.quote and cited["role"] in ("user", "assistant")
+                and (not item.speaker or item.speaker == cited_speaker)
+                and type(cited.get("id")) is int and cited["id"] > 0
+                and item.quote in strip_message_meta_tags(cited["content"])):
+            metadata = capture_origin(scope, [cited], capture_key=key)
+            metadata["origins"][0].update(quote=item.quote, role=cited["role"],
+                                         message_hash=hashlib.sha256(cited["content"].encode()).hexdigest())
+            verified_speaker = cited_speaker
+        else:
+            metadata = capture_origin(scope, [*(background or []), *messages], capture_key=key)
         if item.sensitivity != "normal":
             metadata["sensitivity"] = item.sensitivity
         if item.type == "event":
@@ -466,8 +485,7 @@ class AutoCapturePipeline:
         tags = [scope_key, f"type:{item.type}"]
         if item.topic:
             tags.append(f"topic:{item.topic}")
-        speakers = {_extract_speaker(m["content"])[1] for m in messages if m["role"] == "user"}
-        if item.speaker and item.speaker in speakers and adapter:
+        if item.speaker and item.speaker == verified_speaker and adapter:
             speaker_tag = f"user:{adapter}:{item.speaker}"
             if speaker_tag not in tags:
                 tags.append(speaker_tag)
@@ -482,25 +500,13 @@ class AutoCapturePipeline:
             )
         candidates = await gather_dedup_candidates(store, self._memory.embedder, item.content)
         decision = await judge_write(item.content, candidates, tags=tags)
-        action = decision.get("action", "store")
-        from . import metrics
-
-        metrics.incr(f"write.dedup_llm_{action}")
-        if action == "skip" and decision.get("target_id"):
-            if await retain_duplicate_origin(store, int(decision["target_id"]), metadata):
-                return 0
-        if action == "update" and decision.get("target_id"):
-            updated = await apply_update(
-                store,
-                int(decision["target_id"]),
-                str(decision.get("content") or item.content),
-                tags,
-                actor="auto_capture",
-                metadata=metadata,
-                expected_version=decision.get("expected_version"),
-            )
-            if updated is not None:
-                return 1
+        committed = await commit_dedup_target(
+            store, decision, item.content, tags, actor="auto_capture", metadata=metadata,
+        )
+        if isinstance(committed, RetainedDuplicate):
+            return 0
+        if committed is not None:
+            return 1
         await store.add(
             MemoryEntry(
                 memory_type=MemoryType.EPISODIC if item.type == "event" else MemoryType.SEMANTIC,

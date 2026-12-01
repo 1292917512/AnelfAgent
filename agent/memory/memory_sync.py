@@ -10,13 +10,14 @@ import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
+from weakref import WeakValueDictionary
 
 from core.log import log
 
 from .doc_extract import extract_document_text
 from .embedding import Embedder
 from .memory_store import MemoryStore
-from .memory_utils import hash_text, list_indexable_files, pack_embedding
+from .memory_utils import hash_text, is_indexable_file, list_indexable_files, pack_embedding
 
 # 分块参数（参考 OpenClaw 默认值）
 DEFAULT_CHUNK_TOKENS = 400
@@ -27,6 +28,14 @@ _CHUNKER_VERSION = 2
 
 _tiktoken_encoder: Any = None
 _tiktoken_failed = False
+
+
+_index_locks: WeakValueDictionary[Path, asyncio.Lock] = WeakValueDictionary()
+
+
+def file_index_lock(path: Path) -> asyncio.Lock:
+    """索引快照、发布与清扫共享的路径锁，空闲路径不占常驻内存。"""
+    return _index_locks.setdefault(path.resolve(), asyncio.Lock())
 
 
 def _get_encoder() -> Any:
@@ -134,50 +143,52 @@ async def index_single_file(
     rel_path: str,
     *,
     force: bool = False,
-    known_hash: Optional[str] = None,
 ) -> int:
     """索引已支持的文档；未变化返回 0，读取或写入失败向调用方报告。"""
-    stat, content = await asyncio.to_thread(_read_indexable_content, file_path)
+    async with file_index_lock(file_path):
+        stat, content = await asyncio.to_thread(_read_indexable_content, file_path)
 
-    file_hash = hash_text(f"v{_CHUNKER_VERSION}:{content}")
-    if not force:
-        if known_hash is None:
+        file_hash = hash_text(f"v{_CHUNKER_VERSION}:{content}")
+        if not force:
             existing = await store.get_file(rel_path)
-            known_hash = existing["hash"] if existing else None
-        if known_hash == file_hash:
+            if existing and existing["hash"] == file_hash:
+                return 0
+
+        chunks = await asyncio.to_thread(chunk_markdown, content)
+        if not chunks:
             return 0
 
-    chunks = await asyncio.to_thread(chunk_markdown, content)
-    if not chunks:
-        return 0
+        chunk_dicts: list[Dict[str, Any]] = []
+        now_ns = int(time.time() * 1e9)
+        cached_embeddings = await store.get_cached_embeddings([ch["hash"] for ch in chunks])
 
-    chunk_dicts: list[Dict[str, Any]] = []
-    now_ns = int(time.time() * 1e9)
-    cached_embeddings = await store.get_cached_embeddings([ch["hash"] for ch in chunks])
+        for ch in chunks:
+            chunk_id = f"{rel_path}:{ch['start_line']}-{ch['end_line']}"
+            embedding_blob: Optional[bytes] = None
 
-    for ch in chunks:
-        chunk_id = f"{rel_path}:{ch['start_line']}-{ch['end_line']}"
-        embedding_blob: Optional[bytes] = None
+            # 只命中缓存即落库；未命中的留 NULL，由后台 EmbeddingWorker 批量补全
+            cached = cached_embeddings.get(ch["hash"])
+            if cached:
+                embedding_blob = pack_embedding(cached)
 
-        # 只命中缓存即落库；未命中的留 NULL，由后台 EmbeddingWorker 批量补全
-        cached = cached_embeddings.get(ch["hash"])
-        if cached:
-            embedding_blob = pack_embedding(cached)
+            chunk_dicts.append({
+                "id": chunk_id,
+                "path": rel_path,
+                "start_line": ch["start_line"],
+                "end_line": ch["end_line"],
+                "hash": ch["hash"],
+                "text": ch["text"],
+                "embedding": embedding_blob,
+                "updated_ns": now_ns,
+            })
 
-        chunk_dicts.append({
-            "id": chunk_id,
-            "path": rel_path,
-            "start_line": ch["start_line"],
-            "end_line": ch["end_line"],
-            "hash": ch["hash"],
-            "text": ch["text"],
-            "embedding": embedding_blob,
-            "updated_ns": now_ns,
-        })
-
-    written = await store.replace_file_index(rel_path, file_hash, stat.st_mtime_ns, stat.st_size, chunk_dicts)
-    log(f"📄 索引文件: {rel_path} → {written} chunks", tag="思维")
-    return written
+        current = file_path.stat()
+        if (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (
+                current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns):
+            raise OSError(f"索引准备期间文件发生变化: {file_path.name}")
+        written = await store.replace_file_index(rel_path, file_hash, stat.st_mtime_ns, stat.st_size, chunk_dicts)
+        log(f"📄 索引文件: {rel_path} → {written} chunks", tag="思维")
+        return written
 
 
 async def sync_files(
@@ -203,12 +214,10 @@ async def sync_files(
 
     for file_path, rel_path in files:
         current_paths.add(rel_path)
-        existing = indexed_files.get(rel_path)
         try:
             written = await index_single_file(
                 store, embedder, file_path, rel_path,
                 force=force,
-                known_hash=existing["hash"] if existing else None,
             )
         except Exception as exc:
             stats["failed"] += 1
@@ -222,7 +231,14 @@ async def sync_files(
 
     for old_path in indexed_files:
         if old_path not in current_paths:
-            await store.delete_file(old_path)
+            prefix, _, relative = old_path.partition("/")
+            root = memory_dir if prefix == "memory" else uploads_dir
+            disk = root / relative
+            async with file_index_lock(disk):
+                if ((prefix == "memory" and is_indexable_file(disk, memory_dir)) or
+                        (prefix == "uploads" and is_indexable_file(disk, uploads_dir / "docs", document=True))):
+                    continue
+                await store.delete_file(old_path)
             stats["removed"] += 1
             log(f"🗑️ 移除索引: {old_path}", tag="思维")
 

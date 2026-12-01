@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.memory.memory_types import GOAL_SOURCE
+from agent.memory.notes import NoteConflict as NoteConflict
 from agent.memory.profiles import ProfileWriter
 from agent.memory.provenance import visible_provenance
 from agent.planning import goals as goal_ops
@@ -474,16 +475,6 @@ class MemoryService:
     # ==================================================================
 
     @staticmethod
-    def read_notes() -> str:
-        from agent.memory.notes import load_notes_content
-        return load_notes_content()
-
-    @staticmethod
-    def write_notes(content: str) -> None:
-        from agent.memory.notes import save_notes_content
-        save_notes_content(content)
-
-    @staticmethod
     def get_notes_path() -> str:
         from agent.memory.notes import get_notes_path
         return str(get_notes_path())
@@ -508,22 +499,23 @@ class MemoryService:
         return list_all_memory_files()
 
     @staticmethod
-    def read_memory_file(file_path: str) -> str:
-        from agent.memory.notes import read_memory_file
-        return read_memory_file(file_path)
+    def read_memory_file(file_path: str) -> dict[str, str]:
+        from agent.memory.notes import read_note_snapshot
+        content, revision = read_note_snapshot(file_path)
+        return {"content": content, "revision": revision}
 
     @staticmethod
-    def write_memory_file(file_path: str, content: str) -> int:
-        from agent.memory.notes import write_memory_file
-        return write_memory_file(file_path, content)
+    def write_memory_file(file_path: str, content: str, revision: str) -> str:
+        from agent.memory.notes import write_note_snapshot
+        return write_note_snapshot(file_path, content, expected_revision=revision)
 
     @staticmethod
-    def delete_memory_file(file_path: str) -> bool:
+    def delete_memory_file(file_path: str, revision: str) -> bool:
         """删除指定 MD 便签文件。主便签 memory.md 不允许删除。"""
         from agent.memory.notes import delete_memory_file, get_notes_path, resolve_memory_file
         if resolve_memory_file(file_path) == get_notes_path().resolve():
             raise ValueError("主便签不允许删除")
-        return delete_memory_file(file_path)
+        return delete_memory_file(file_path, expected_revision=revision)
 
     # ==================================================================
     # 文件索引状态
@@ -575,9 +567,11 @@ class MemoryService:
 
         docs_dir = _docs_dir()
         docs_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = f"{int(time.time() * 1000)}_{Path(filename).name}"
+        from core.file_utils import atomic_write_bytes
+
+        safe_name = f"{time.time_ns()}_{Path(filename).name}"
         dest = docs_dir / safe_name
-        dest.write_bytes(content)
+        atomic_write_bytes(dest, content)
 
         rel_key = f"{_DOC_PREFIX}{safe_name}"
         from agent.memory.memory_sync import index_single_file
@@ -626,13 +620,18 @@ class MemoryService:
             return {"error": "记忆系统未初始化"}
         if not path.startswith(_DOC_PREFIX) or ".." in path:
             return {"error": "非法文档路径"}
-        await store.delete_file(path)
-        from core.path import ConfigPaths, project_root
-        disk = Path(project_root()) / ConfigPaths.UPLOAD_DIR / path[len("uploads/"):]
-        try:
-            disk.unlink(missing_ok=True)
-        except Exception as exc:
-            log(f"文档磁盘删除失败 [{disk}]: {exc}", "WARNING")
+        from agent.memory.memory_sync import file_index_lock
+        docs_dir = _docs_dir().resolve()
+        disk = (docs_dir / path[len(_DOC_PREFIX):]).resolve()
+        if not disk.is_relative_to(docs_dir) or disk == docs_dir:
+            return {"error": "非法文档路径"}
+        async with file_index_lock(disk):
+            try:
+                disk.unlink(missing_ok=True)
+            except OSError as exc:
+                log(f"文档磁盘删除失败 [{disk}]: {exc}", "WARNING")
+                return {"error": "文档删除失败"}
+            await store.delete_file(path)
         return {"ok": True}
 
     async def get_health_status(self) -> Dict[str, Any]:

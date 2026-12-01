@@ -39,6 +39,7 @@ from ._shared import (
     row_to_entry,
     temporal_weight,
     time_decay,
+    tombstone_disclosure,
 )
 from .connection import MemoryConnectionManager, fetch_count
 from .file_index import FileIndexStore
@@ -830,7 +831,7 @@ class SearchEngine:
         db = await self._conn.get_db()
         conditions = " OR ".join(r"gist LIKE ? ESCAPE '\'" for _ in keywords)
         cursor = await db.execute(
-            "SELECT id, memory_id, type, gist, tags_json, purge_reason, purged_at_ns "
+            "SELECT memory_id, type, gist, tags_json, purge_reason, purged_at_ns, sensitivity "
             f"FROM memories_tombstone WHERE {conditions} "
             "ORDER BY purged_at_ns DESC LIMIT 100",
             [f"%{escape_like(kw)}%" for kw in keywords],
@@ -849,12 +850,10 @@ class SearchEngine:
                 pass
             results.append(
                 {
-                    "id": int(row["id"]),
+                    "id": int(row["memory_id"]),
                     "memory_id": int(row["memory_id"]),
                     "type": str(row["type"]),
-                    "gist": gist,
-                    "tags": tags,
-                    "reason": str(row["purge_reason"] or ""),
+                    **tombstone_disclosure(row["sensitivity"], gist, tags, str(row["purge_reason"] or "")),
                     "purged_at": int(row["purged_at_ns"]) / 1e9,
                     "score": matched / len(keywords) * 0.3,
                 }
@@ -898,12 +897,12 @@ class SearchEngine:
                 resolved.append(fresh)
         return resolved
 
-    async def has_duplicate_content(
+    async def find_duplicate_content(
         self, content: str, *, tags: list[str]
-    ) -> bool:
+    ) -> MemoryEntry | None:
         """只拦截正文与完整标签集合均相同的重复；近似文本交给语义裁决。"""
         results = await self.search_fts(content, limit=5)
-        return any(entry.content == content and set(entry.tags) == set(tags) for entry, _ in results)
+        return next((entry for entry, _ in results if entry.content == content and set(entry.tags) == set(tags)), None)
 
 
 # ------------------------------------------------------------------

@@ -301,3 +301,17 @@ async def test_retention_uses_registered_config_and_environment_without_changing
     await profiles.recover()
     assert await profiles.operations.timeline() == []
     assert (await profiles.read("user", "qq:1"))["personality"] == "当前事实"
+
+async def test_recall_uses_primary_profile_kind_across_sessions_even_with_stale_mirror(profiles, store):
+    from agent.memory.memory_retriever import MemoryRetriever
+
+    await write(profiles, "private user profile")
+    await write(profiles, "different group profile", scope_type="group")
+    await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="secret ordinary note",
+                                tags=["user:qq:2"], metadata={"sensitivity": "secret"}))
+    await profiles.sqlite.set_alias(scope_type="user", scope_id="other:alias",
+                                   primary_scope_type="user", primary_scope_id="qq:1")
+    retriever = MemoryRetriever(store, None, profile_reader=profiles.read)
+    messages = await retriever._load_entity_profiles(["user_qq:1#window", "user_other:alias", "user_qq:2"])
+    assert len(messages) == 1 and "private user profile" in messages[0]["content"]
+    assert "different group" not in messages[0]["content"] and "secret ordinary" not in messages[0]["content"]

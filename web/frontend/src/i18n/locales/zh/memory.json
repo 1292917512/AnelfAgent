@@ -124,6 +124,9 @@
   "mainNote": "主便签",
   "selectFile": "选择文件",
   "clickToEdit": "点击左侧文件进行编辑",
+  "noteConflict": "文件已在别处变更。请对照磁盘上的最新正文后编辑草稿。",
+  "noteEmpty": "当前文件为空或已移除",
+  "noteUseRevision": "使用所示版本继续编辑",
   "noteGroups": {
     "knowledge": "知识便签",
     "groups": "群组便签",
@@ -631,6 +634,10 @@
     "sourceCogneeChunk": "cognee 片段",
     "sourceCogneeGraph": "cognee 图谱",
     "relations": "关系网络",
+    "purged": "仅余墓碑",
+    "restorable": "可恢复归档",
+    "eventNote": "日期便签提炼",
+    "gistWithheld": "梗概因隐私级别或缺少披露依据而收起",
     "forgotten": "遗忘层（似曾相识）",
     "empty": "无召回结果（库为空或查询无命中）",
     "overview": "摘要综合"

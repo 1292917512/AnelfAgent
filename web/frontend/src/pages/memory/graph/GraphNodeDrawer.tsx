@@ -150,6 +150,9 @@ export function GraphNodeDrawer({
                       </button>
                     </span>
                   </div>
+                  {edge.source_memory_id && <div className="mt-1 text-xs text-muted">
+                    mem:{edge.source_memory_id}{edge.sensitivity && edge.sensitivity !== "normal" && ` · ${t("memory:recall.private")}`}
+                  </div>}
                   {edge.evidence && <div className="mt-1 text-xs text-muted">{edge.evidence}</div>}
                 </div>
               ))}

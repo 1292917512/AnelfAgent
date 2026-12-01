@@ -243,3 +243,46 @@ async def test_document_preparation_does_not_block_event_loop(store, memory_dir,
     finally:
         release.set()
     assert await task > 0
+
+
+async def test_slow_snapshot_cannot_replace_newer_same_size_note(store, memory_dir, monkeypatch) -> None:
+    path, key = memory_dir / "note.md", "memory/note.md"
+    path.write_text("original", encoding="utf-8")
+    paused, resume = asyncio.Event(), asyncio.Event()
+    lookup = store.get_cached_embeddings
+
+    async def pause_first(hashes):
+        if not paused.is_set():
+            paused.set()
+            await resume.wait()
+        return await lookup(hashes)
+
+    monkeypatch.setattr(store, "get_cached_embeddings", pause_first)
+    first = asyncio.create_task(index_single_file(store, Embedder(), path, key))
+    try:
+        await asyncio.wait_for(paused.wait(), 5)
+        from core.file_utils import atomic_write_text
+        atomic_write_text(path, "modified")
+        second = asyncio.create_task(index_single_file(store, Embedder(), path, key))
+    finally:
+        resume.set()
+    with pytest.raises(OSError, match="变化"):
+        await first
+    assert await second == 1
+    assert await _chunk_texts(store, key) == ["modified"]
+    assert not await store.search_chunks_fts("original")
+
+
+async def test_stale_scan_prunes_unsupported_file_and_preserves_recreated_note(store, memory_dir, uploads, monkeypatch):
+    from agent.memory import memory_sync
+
+    key, path = "memory/note.md", memory_dir / "note.md"
+    await index_single_file(store, Embedder(), path, key)
+    invalid = uploads / "elsewhere.txt"
+    invalid.write_text("outside docs", encoding="utf-8")
+    await index_single_file(store, Embedder(), invalid, "uploads/elsewhere.txt")
+    monkeypatch.setattr(memory_sync, "list_indexable_files", lambda *_: [])
+    result = await sync_files(store, Embedder(), memory_dir, uploads_dir=uploads)
+    assert result["removed"] == 1 and await store.get_file(key)
+    assert await store.get_file("uploads/elsewhere.txt") is None
+    assert invalid.exists()

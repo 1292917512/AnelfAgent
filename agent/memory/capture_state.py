@@ -30,6 +30,8 @@ class CaptureItem(BaseModel):
     content: str = Field(min_length=4)
     type: Literal["fact", "event"] = "fact"
     speaker: str = ""
+    source_index: int | None = Field(default=None, strict=True, ge=0)
+    quote: str = Field(default="", max_length=200)
     topic: str = ""
     importance: float = Field(default=0.6, ge=0.3, le=1, allow_inf_nan=False)
     sensitivity: Literal["normal", "private", "secret"] = "normal"
@@ -105,13 +107,4 @@ class CaptureJournal:
 
     async def has_item(self, key: str) -> bool:
         """活跃或归档条目保留过本次写入出处时，不再执行该写入。"""
-        db = await self.store._get_db()
-        cursor = await db.execute(
-            "SELECT 1 FROM memories, json_each(memories.metadata_json, '$.origins') AS origin "
-            "WHERE json_extract(origin.value, '$.capture_key')=? "
-            "UNION ALL SELECT 1 FROM memories_archive, "
-            "json_each(memories_archive.metadata_json, '$.origins') AS origin "
-            "WHERE json_extract(origin.value, '$.capture_key')=? LIMIT 1",
-            (key, key),
-        )
-        return await cursor.fetchone() is not None
+        return await self.store.has_capture_origin(key)

@@ -13,7 +13,7 @@ import type {
   GraphNode,
   GraphNodeDetail,
   MemoryDocument,
-  MemoryFileInfo,
+  MemoryFileInfo, NoteSnapshot,
   MemoryIndexSyncResult,
   ProbeStatus,
   UnifiedTag,
@@ -123,8 +123,8 @@ export const memoryApi = {
     params: { memory_id: memoryId, before_id: beforeId },
   }),
   notes: {
-    read: () => api.get<{ content: string; path: string }>("/memory/notes"),
-    write: (content: string) => api.put("/memory/notes", { content }),
+    read: () => api.get<NoteSnapshot & { path: string }>("/memory/notes"),
+    write: (content: string, expected_revision: string) => api.put<{ revision: string }>("/memory/notes", { content, expected_revision }),
   },
   rules: {
     get: () => api.get<{ content: string }>("/memory/rules"),
@@ -132,9 +132,9 @@ export const memoryApi = {
   },
   files: {
     list: () => api.get<MemoryFileInfo[]>("/memory/files"),
-    read: (path: string) => api.get<{ content: string }>("/memory/files/content", { params: { path } }),
-    write: (path: string, content: string) => api.put("/memory/files/content", { path, content }),
-    delete: (path: string) => api.delete("/memory/files", { params: { path } }),
+    read: (path: string) => api.get<NoteSnapshot>("/memory/files/content", { params: { path } }),
+    write: (path: string, content: string, expected_revision: string) => api.put<{ revision: string }>("/memory/files/content", { path, content, expected_revision }),
+    delete: ({ path, revision }: MemoryFileInfo) => api.delete("/memory/files", { params: { path, expected_revision: revision } }),
   },
   index: {
     status: () => api.get("/memory/index/status"),

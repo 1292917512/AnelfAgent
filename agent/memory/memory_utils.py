@@ -73,13 +73,23 @@ def hash_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def is_indexable_file(path: Path, root: Path, *, document: bool = False) -> bool:
+    """扫描与清扫共用路径边界和扩展名规则。"""
+    if document:
+        from .doc_extract import SUPPORTED_DOC_EXTS
+        supported = path.suffix.lower() in SUPPORTED_DOC_EXTS
+    else:
+        supported = path.match("*.md")
+    return supported and path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(root.resolve())
+
+
 def list_memory_md_files(memory_dir: Path) -> list[Path]:
     """扫描记忆数据目录内的 Markdown 文件，排除越界符号链接。"""
     if not memory_dir.is_dir():
         return []
     return sorted(
         p for p in memory_dir.rglob("*.md")
-        if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(memory_dir.resolve())
+        if is_indexable_file(p, memory_dir)
     )
 
 
@@ -93,8 +103,6 @@ def list_indexable_files(
     - memory/**/*.md → 记忆数据目录内的路径，统一使用 memory/ 索引前缀
     - uploads/docs/** → "uploads/docs/<相对路径>"（文档命名空间）
     """
-    from .doc_extract import SUPPORTED_DOC_EXTS
-
     pairs: list[tuple[Path, str]] = [
         (p, f"memory/{p.relative_to(memory_dir).as_posix()}")
         for p in list_memory_md_files(memory_dir)
@@ -103,11 +111,7 @@ def list_indexable_files(
         docs_dir = uploads_dir / "docs"
         if docs_dir.is_dir():
             for p in sorted(docs_dir.rglob("*")):
-                if (
-                    p.is_file()
-                    and not p.is_symlink()
-                    and p.suffix.lower() in SUPPORTED_DOC_EXTS
-                ):
+                if is_indexable_file(p, docs_dir, document=True):
                     rel = str(p.relative_to(uploads_dir)).replace("\\", "/")
                     pairs.append((p, f"uploads/{rel}"))
     return pairs

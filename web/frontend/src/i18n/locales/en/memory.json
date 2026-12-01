@@ -124,6 +124,9 @@
   "mainNote": "Main Note",
   "selectFile": "Select File",
   "clickToEdit": "Click a file on the left to edit",
+  "noteConflict": "The note changed elsewhere. Compare your draft with the latest saved text below.",
+  "noteEmpty": "The file is empty or has been removed",
+  "noteUseRevision": "Continue editing against this version",
   "noteGroups": {
     "knowledge": "Knowledge Notes",
     "groups": "Group Notes",
@@ -631,6 +634,10 @@
     "sourceCogneeChunk": "cognee chunk",
     "sourceCogneeGraph": "cognee graph",
     "relations": "Relations",
+    "purged": "Tombstone",
+    "restorable": "Restorable archive",
+    "eventNote": "Distilled from a dated note",
+    "gistWithheld": "Summary withheld because the source is sensitive or its disclosure level is unknown",
     "forgotten": "Forgotten layer (déjà vu)",
     "empty": "No results (empty store or no match)",
     "overview": "Overview"

@@ -267,6 +267,7 @@ class MemoryConnectionManager:
         await db.execute("CREATE INDEX IF NOT EXISTS idx_tomb_purged ON memories_tombstone(purged_at_ns);")
         # 物删条目的合并去向（merged_into 谱系）：墓碑除"曾经知道什么"外保留"搬到了哪里"
         await self._ensure_column(db, "memories_tombstone", "redirect_to", "INTEGER")
+        await self._ensure_column(db, "memories_tombstone", "sensitivity", "TEXT")
 
         # ---- 文件索引表 ----
         await db.execute("""
@@ -500,6 +501,27 @@ class MemoryConnectionManager:
         )
         await db.execute("CREATE INDEX IF NOT EXISTS idx_ge_subject ON graph_edges(subject_id);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_ge_object ON graph_edges(object_id);")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_ge_source ON graph_edges(source_memory_id) "
+                         "WHERE source_memory_id IS NOT NULL")
+        # 关系沿同一主库事务撤回核验，覆盖正文修订、合并、归档与批量删除。
+        # 已经等待复核的边继续更新来源基线，使在途的人审无法确认第二次更正之前的事实。
+        for name, event, condition, version in (
+            ("update", "UPDATE OF content, importance", "OLD.content IS NOT NEW.content "
+             "OR (OLD.importance>0 AND NEW.importance<=0)", "NEW.version"),
+            ("delete", "DELETE", "1", "NULL"),
+        ):
+            await db.execute(
+                f"CREATE TRIGGER IF NOT EXISTS graph_source_{name} AFTER {event} ON memories "
+                f"WHEN {condition} BEGIN UPDATE graph_edges SET metadata_json=json_set(metadata_json, "
+                "'$.verification', json_object('status','pending','reason','来源记忆已变更，须重新核验',"
+                f"'source_version',{version},'source_changed',1), "
+                "'$.source_sensitivity', CASE WHEN json_extract(metadata_json,'$.source_sensitivity')='secret' "
+                "OR json_extract(OLD.metadata_json,'$.sensitivity')='secret' THEN 'secret' "
+                "WHEN json_extract(metadata_json,'$.source_sensitivity')='private' "
+                "OR json_extract(OLD.metadata_json,'$.sensitivity')='private' THEN 'private' ELSE 'normal' END) "
+                "WHERE source_memory_id=OLD.id AND COALESCE(json_extract(metadata_json,'$.verification.status'), "
+                "'pending') IN ('pending','verified'); END"
+            )
 
         # ---- 治理议程豁免（AI 裁决「误报/真实扇出/设计使然」后登记，检测器不再生产该项） ----
         # 闭环「事实归系统」的最后一环：裁决结论落库，build_agenda 塑形时剔除，
@@ -673,14 +695,11 @@ class MemoryConnectionManager:
         """从 vec 索引批量移除记忆。"""
         if not self.vec_available or self.vec_dims is None or not memory_ids:
             return
-        try:
-            placeholders = ",".join("?" for _ in memory_ids)
-            await db.execute(
-                f"DELETE FROM memories_vec WHERE rowid IN ({placeholders})",
-                memory_ids,
-            )
-        except Exception as exc:
-            log(f"vec 索引删除失败: {exc}", "DEBUG")
+        placeholders = ",".join("?" for _ in memory_ids)
+        await db.execute(
+            f"DELETE FROM memories_vec WHERE rowid IN ({placeholders})",
+            memory_ids,
+        )
 
     async def vec_upsert_chunk(self, db: aiosqlite.Connection, chunk_id: str, blob: Optional[bytes]) -> None:
         """同步单个 chunk 到 vec 索引（失败不影响主流程）。"""
@@ -858,11 +877,8 @@ class MemoryConnectionManager:
         """从 FTS 索引批量移除记忆。"""
         if not self.fts_available or not memory_ids:
             return
-        try:
-            placeholders = ",".join("?" for _ in memory_ids)
-            await db.execute(
-                f"DELETE FROM memories_fts WHERE rowid IN ({placeholders})",
-                memory_ids,
-            )
-        except Exception as exc:
-            log(f"FTS 索引删除失败: {exc}", "DEBUG")
+        placeholders = ",".join("?" for _ in memory_ids)
+        await db.execute(
+            f"DELETE FROM memories_fts WHERE rowid IN ({placeholders})",
+            memory_ids,
+        )

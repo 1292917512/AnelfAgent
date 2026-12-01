@@ -27,6 +27,12 @@ from core.log import log
 _THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
 
+def clean_internal_output(text: str) -> str:
+    """取得内部模型任务的正文，移除思考块与模型包装标签，保留正文换行。"""
+    text = _THINK_TAG_RE.sub("", text)
+    return re.sub(r"</?(?:minimax|invoke|parameter)[^>]*>", "", text).strip()
+
+
 def install_usage_tap(stream: Any) -> Optional[Dict[str, Any]]:
     """给 litellm 流式包装器装原始 usage 旁路，返回汇合槽（无旁路时 None）。
 

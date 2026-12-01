@@ -251,7 +251,8 @@ async def memorize(
             return await _upsert_permanent(content, tag_list, 1.0, metadata)
 
         # 第一级：正文与全部标签相同才直接拦截，修订与补充交给语义裁决。
-        if await store.has_duplicate_content(content, tags=tag_list):
+        duplicate = await store.find_duplicate_content(content, tags=tag_list)
+        if duplicate and duplicate.id and await store.retain_duplicate_origin(duplicate.id, duplicate.version, metadata):
             from . import metrics
 
             metrics.incr("write.dedup_rule_skip")
@@ -259,56 +260,44 @@ async def memorize(
                 {
                     "ok": False,
                     "verdict": "skipped_duplicate",
-                    "message": "已存在正文和标签相同的记忆，跳过（未重复写入）",
+                    "id": duplicate.id,
+                    "message": "相同记忆已保留本次来源",
                 },
                 ensure_ascii=False,
             )
 
         # 第二级：LLM 语义裁决（事实演进 update / 语义重复 skip / 无重复 store）
-        from . import metrics
-        from .dedup import apply_update, gather_dedup_candidates, judge_write
+        from .dedup import RetainedDuplicate, commit_dedup_target, gather_dedup_candidates, judge_write
 
         candidates = await gather_dedup_candidates(store, deps.embedder, content)
         decision = await judge_write(content, candidates, tags=tag_list)
-        action = decision.get("action", "store")
-        metrics.incr(f"write.dedup_llm_{action}")
-        if action == "skip":
-            from .dedup import retain_duplicate_origin
-
-            if await retain_duplicate_origin(store, int(decision["target_id"]), metadata):
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "verdict": "skipped_duplicate",
-                        "message": f"已有等价记忆，跳过（{decision.get('reason', '语义重复')}）（未重复写入）",
-                    },
-                    ensure_ascii=False,
-                )
-        if action == "update" and decision.get("target_id"):
-            updated = await apply_update(
-                store,
-                int(decision["target_id"]),
-                str(decision.get("content") or content),
-                tag_list,
-                actor="tool:memorize",
-                metadata=metadata,
-                expected_version=decision.get("expected_version"),
+        committed = await commit_dedup_target(
+            store, decision, content, tag_list, actor="tool:memorize", metadata=metadata,
+        )
+        if isinstance(committed, RetainedDuplicate):
+            return json.dumps(
+                {
+                    "ok": False,
+                    "verdict": "skipped_duplicate",
+                    "id": committed.memory_id,
+                    "message": f"已有等价记忆，跳过（{decision.get('reason', '语义重复')}）（未重复写入）",
+                },
+                ensure_ascii=False,
             )
-            if updated is not None:
-                wake_embedding_worker()
-                return json.dumps(
-                    {
-                        "ok": True,
-                        "id": updated.id,
-                        "action": "updated",
-                        "verdict": "updated",
-                        "message": "与既有记忆为同一事实，已合并更新",
-                        "content_preview": updated.content[:100],
-                        **({"tag_gate": gate_summary} if gate_summary else {}),
-                    },
-                    ensure_ascii=False,
-                )
-            # 目标已不存在等异常：回退为正常写入
+        if committed is not None:
+            wake_embedding_worker()
+            return json.dumps(
+                {
+                    "ok": True,
+                    "id": committed.id,
+                    "action": "updated",
+                    "verdict": "updated",
+                    "message": "与既有记忆为同一事实，已合并更新",
+                    "content_preview": committed.content[:100],
+                    **({"tag_gate": gate_summary} if gate_summary else {}),
+                },
+                ensure_ascii=False,
+            )
 
         entry = MemoryEntry(
             memory_type=mem_type,
@@ -372,21 +361,22 @@ async def _upsert_permanent(content: str, tag_list: list[str], importance: float
     match_tags = [t for t in tag_list if not t.startswith("type:")]
     if HUB_TAG in match_tags:
         match_tags = [HUB_TAG]
-    existing: list[MemoryEntry] = []
-    if match_tags:
-        candidates = await store.search_by_tags(match_tags, limit=10)
-        existing = [e for e in candidates if e.memory_type == MemoryType.PERMANENT]
-
-    if existing:
-        target = existing[0]
+    entry = MemoryEntry(
+        memory_type=MemoryType.PERMANENT,
+        content=content,
+        tags=tag_list,
+        importance=importance,
+        metadata=metadata,
+    )
+    target, created = await store.get_or_add_permanent(entry, match_tags, actor="tool:memorize")
+    if not created:
         old_preview = target.content[:60]
         target.content = content
         target.tags = tag_list
         target.importance = importance
         target.metadata = merge_metadata(target.metadata, metadata)
-        # 内容已变更，清空旧向量，由后台 worker 重新生成
-        target.embedding = None
-        await store.update(target, clear_embedding=True, actor="tool:memorize")
+        if not await store.update(target, actor="tool:memorize", expected_version=target.version):
+            return tool_error("永久记忆在编辑期间已变更，请重读后再修改", cause=ErrorCause.STATE, retryable=True)
         wake_embedding_worker()
         return json.dumps(
             {
@@ -400,19 +390,11 @@ async def _upsert_permanent(content: str, tag_list: list[str], importance: float
             ensure_ascii=False,
         )
 
-    entry = MemoryEntry(
-        memory_type=MemoryType.PERMANENT,
-        content=content,
-        tags=tag_list,
-        importance=importance,
-        metadata=metadata,
-    )
-    mid = await store.add(entry, actor="tool:memorize")
     wake_embedding_worker()
     return json.dumps(
         {
             "ok": True,
-            "id": mid,
+            "id": target.id,
             "action": "created",
             "verdict": "stored",
             "tags": tag_list,
@@ -621,7 +603,7 @@ async def recall(
                         "forgotten": forgotten_out,
                         "forgotten_hint": "以下为已遗忘的记忆，不参与常规召回。"
                         "kind=archived 的可经 restore_memory(id) 恢复到活跃记忆库；"
-                        "kind=tombstone 的原文已物理删除仅剩梗概，如需找回请基于梗概重新 memorize。",
+                        "kind=tombstone 的原文已物理删除仅剩梗概，重建事实时请先核对可用来源。",
                     }
                     if forgotten_out
                     else {}
@@ -656,9 +638,9 @@ def _format_forgotten_item(item: Dict[str, Any]) -> Dict[str, Any]:
             **({"time": time.strftime("%Y-%m-%d", time.localtime(item["timestamp"]))} if item.get("timestamp") else {}),
         }
     return {
-        "id": item["id"],
+        "id": item["memory_id"],
         **base,
-        "gist": item["gist"],
+        **{key: item[key] for key in ("gist", "sensitivity", "gist_withheld") if key in item},
         "purged_at": time.strftime("%Y-%m-%d", time.localtime(item["purged_at"])),
         "restorable": False,
         "provenance": {"attribution": "unrecorded", "kind": "tombstone_gist"},
@@ -987,17 +969,14 @@ async def get_memory(memory_id: int) -> str:
                     "ok": True,
                     "status": "tombstone",
                     "id": row["memory_id"],
-                    "gist": row["gist"],
+                    **{key: row[key] for key in ("gist", "sensitivity", "gist_withheld") if key in row},
                     "type": row["type"],
                     "tags": row["tags"],
                     "purged_at": time.strftime("%Y-%m-%d", time.localtime(row["purged_at"])),
                     **({"redirect_chain": chain} if chain else {}),
                     **({"redirect_to": redirect} if redirect else {}),
-                    "hint": (
-                        f"原文已物理删除仅余梗概；内容已并入 #{redirect}，可 get_memory 查看"
-                        if redirect
-                        else "原文已物理删除仅余梗概；如需找回请基于梗概重新 memorize"
-                    ),
+                    "hint": (f"原文已清理，保留并入指针 #{redirect}，可 get_memory 查看" if redirect
+                             else "原文已清理，重建事实时请先核对可用来源"),
                 },
                 ensure_ascii=False,
             )
@@ -1279,7 +1258,7 @@ async def restore_memory(memory_id: int) -> str:
                 cause=ErrorCause.NOT_FOUND,
                 retryable=False,
                 hint="该记忆可能已被恢复，或已超归档保留期被物理删除"
-                "（forgotten 列表中 kind=tombstone 的项仅剩梗概，请基于梗概重新 memorize）",
+                "（墓碑代表原文已清理，重建事实需要核对可用来源）",
             )
         return json.dumps(
             {

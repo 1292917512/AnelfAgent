@@ -142,35 +142,27 @@ async def execute_remember(mind: Mind, decision: Decision) -> None:
         # 第一级：规则判重（零成本快速拦截）
         if await store.has_duplicate_content(content, tags=tags):
             metrics.incr("write.dedup_rule_skip")
-            log(f"AI 主动记忆裁决: 重复跳过（规则）: {content[:80]}", tag="思维")
+            log("AI 主动记忆裁决: 重复跳过（规则）", tag="思维")
             _hb_append(f"主动记忆裁决: 与既有记忆重复，未写入 - {content[:60]}")
             return
 
         # 第二级：LLM 语义裁决（store / skip / update / merge）
-        from agent.memory.dedup import apply_update, gather_dedup_candidates, judge_write
+        from agent.memory.dedup import RetainedDuplicate, commit_dedup_target, gather_dedup_candidates, judge_write
         candidates = await gather_dedup_candidates(store, mind.embedder, content)
         verdict = await judge_write(content, candidates, tags=tags)
-        action = verdict.get("action", "store")
-        metrics.incr(f"write.dedup_llm_{action}")
 
         from agent.memory.embedding import wake_embedding_worker
-        if action == "skip":
+        committed = await commit_dedup_target(store, verdict, content, tags, actor="decision_executor")
+        action = verdict.get("action", "store")
+        if isinstance(committed, RetainedDuplicate) or (action == "skip" and not verdict.get("target_id")):
             log(f"AI 主动记忆裁决: 重复跳过（{verdict.get('reason', '语义重复')}）", tag="思维")
             _hb_append(f"主动记忆裁决: 已有等价记忆，未写入 - {content[:60]}")
             return
-        if action == "update" and verdict.get("target_id"):
-            updated = await apply_update(
-                store, int(verdict["target_id"]),
-                str(verdict.get("content") or content), tags,
-                actor="decision_executor",
-                expected_version=verdict.get("expected_version"),
-            )
-            if updated is not None:
-                wake_embedding_worker()
-                log(f"AI 主动记忆裁决: 合并更新到记忆 #{updated.id}", tag="思维")
-                _hb_append(f"主动记忆裁决: 已合并更新既有记忆 #{updated.id} - {content[:60]}")
-                return
-            # 目标已不存在等异常：回退为正常写入
+        if committed is not None:
+            wake_embedding_worker()
+            log(f"AI 主动记忆裁决: 合并更新到记忆 #{committed.id}", tag="思维")
+            _hb_append(f"主动记忆裁决: 已合并更新既有记忆 #{committed.id} - {content[:60]}")
+            return
         if action == "merge" and verdict.get("target_ids"):
             merge_ids = [int(i) for i in verdict["target_ids"]]
             keep_id = await store.merge_memories(

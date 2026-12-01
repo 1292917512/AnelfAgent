@@ -227,9 +227,13 @@ class TestSpeakerTagging:
         async def fake_llm(prompt: str, **kwargs):
             captured.setdefault("prompts", []).append(prompt)
             return json.dumps([
-                {"content": "小明说自己对花生过敏", "speaker": "123", "type": "fact"},
+                {"content": "小明说自己对花生过敏", "speaker": "123", "type": "fact",
+                 "source_index": 0, "quote": "我对花生过敏"},
                 {"content": "小李周六加班到深夜", "speaker": "456", "type": "event",
+                 "source_index": 1, "quote": "我周六加班到深夜",
                  "date": "2026-08-29"},
+                {"content": "群友引用了另一位成员的发言", "speaker": "456", "type": "fact",
+                 "source_index": 0, "quote": "我对花生过敏"},
                 {"content": "无法确认来源的一条记忆", "speaker": "999", "type": "fact"},
                 {"content": "机器人戳了会话好友", "speaker": "777", "type": "event"},
             ], ensure_ascii=False)
@@ -273,10 +277,15 @@ class TestSpeakerTagging:
         origin = e1.metadata["origins"][0]
         assert origin["scope"] == "group_qq:789"
         assert origin["kind"] == "conversation_summary"
-        assert origin["message_ids"] == [101, 102, 103]
+        assert origin["message_ids"] == [101] and origin["quote"] == "我对花生过敏"
+        assert origin["role"] == "user" and len(origin["message_hash"]) == 64
         assert origin["started_at"] == ts / 1e9
         e2 = by_content["小李周六加班到深夜"]
         assert "user:qq:456" in e2.tags
+        misattributed = by_content["群友引用了另一位成员的发言"]
+        assert "user:qq:456" not in misattributed.tags
+        uncertain = misattributed.metadata["origins"][0]
+        assert "quote" not in uncertain and uncertain["message_ids"] == [101, 102, 103]
         # 幻觉 speaker（批次中不存在）不挂标签
         e3 = by_content["无法确认来源的一条记忆"]
         assert "user:qq:999" not in e3.tags
@@ -489,15 +498,15 @@ async def test_duplicate_receipt_survives_checkpoint_failure(capture, store, mon
     ac, pipeline = capture
     entry_id = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="已经保存的事实"))
     monkeypatch.setattr(ac, "light_llm", AsyncMock(return_value='[{"content":"已经保存的事实"}]'))
-    judge = AsyncMock(return_value={"action": "skip", "target_id": entry_id})
+    judge = AsyncMock(return_value={"action": "skip", "target_id": entry_id, "expected_version": 1})
     monkeypatch.setattr(ac, "judge_write", judge)
-    retain = ac.retain_duplicate_origin
+    retain = store.retain_duplicate_origin
 
     async def failed_checkpoint(*args):
         await retain(*args)
         raise RuntimeError("checkpoint failed after retaining origin")
 
-    monkeypatch.setattr(ac, "retain_duplicate_origin", failed_checkpoint)
+    monkeypatch.setattr(store, "retain_duplicate_origin", failed_checkpoint)
     assert await _process(pipeline, _rows(1)) is CaptureOutcome.FAILED
     assert await _process(ac.AutoCapturePipeline(SimpleNamespace(memory_store=store, embedder=None), _FakeSqlite([])),
                           _rows(1)) is CaptureOutcome.COMPLETED
@@ -513,9 +522,9 @@ async def test_capture_yields_after_durable_item_and_foreground_flush_can_resume
     waiting = False
     store_item = pipeline._store_item
 
-    async def item(*args):
+    async def item(*args, **kwargs):
         nonlocal waiting
-        result = await store_item(*args)
+        result = await store_item(*args, **kwargs)
         waiting = True
         return result
 
@@ -586,9 +595,9 @@ async def test_foreground_flush_and_new_arrival_during_yield_resume_one_journal(
     flushed = False
     store_item = pipeline._store_item
 
-    async def item(*args):
+    async def item(*args, **kwargs):
         nonlocal waiting
-        result = await store_item(*args)
+        result = await store_item(*args, **kwargs)
         if not flushed:
             waiting = True
         return result

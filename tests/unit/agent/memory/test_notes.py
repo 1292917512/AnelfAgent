@@ -92,13 +92,18 @@ class TestMigrateMemoryLayout:
         notes.migrate_memory_layout()
         assert notes.migrate_memory_layout() == []
 
-    def test_existing_target_removes_duplicate(self, memory_dir: Path) -> None:
-        (memory_dir / "2026-05-07.md").write_text("# 旧", encoding="utf-8")
+    @pytest.mark.parametrize("original", ["# 旧", "# 新"])
+    def test_existing_target_only_removes_identical_copy(self, memory_dir: Path, original: str) -> None:
+        source = memory_dir / "2026-05-07.md"
+        source.write_text(original, encoding="utf-8")
         events = memory_dir / "events"
         events.mkdir()
         (events / "2026-05-07.md").write_text("# 新", encoding="utf-8")
         notes.migrate_memory_layout()
-        assert not (memory_dir / "2026-05-07.md").exists()
+        if original == "# 新":
+            assert not source.exists()
+        else:
+            assert source.read_text(encoding="utf-8") == original
         assert (events / "2026-05-07.md").read_text(encoding="utf-8") == "# 新"
 
 

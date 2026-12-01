@@ -64,3 +64,45 @@ async def test_relation_snippets_order_immune_to_edge_updates(store) -> None:
     # 字节仅差异在证据文本，顺序不变
     assert before.index("同事") < after.index("朋友")
     assert "补充证据" in after
+
+async def test_source_revision_withdraws_only_dependent_verified_edge(store):
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+
+    mid = await store.add(MemoryEntry(content="original fact", memory_type=MemoryType.SEMANTIC,
+                                      metadata={"sensitivity": "secret"}))
+    old = await add_verified_relation(store.graph, "user:qq:1", "任职", "org:甲", source_memory_id=mid)
+    independent = await add_verified_relation(store.graph, "user:qq:1", "同学", "user:qq:2")
+    retriever = MemoryRetriever(store, _NullEmbedder())
+    marked = (await retriever.load_relation_snippets(["user_qq:1"]))[0]["content"].splitlines()
+    assert any("私事" in line and "任职" in line for line in marked)
+    assert all("私事" not in line for line in marked if "同学" in line)
+    before = await store.graph.get_relation(old["id"])
+    await store.graph.edges_for_scopes(["user:qq:1"], record_access=False)
+    assert (await store.graph.get_relation(old["id"]))["access_count"] == before["access_count"]
+    entry = await store.get(mid)
+    entry.content = "corrected fact"
+    assert await store.update(entry, expected_version=entry.version)
+    withdrawn = await store.graph.get_relation(old["id"])
+    assert withdrawn["verification"] == "pending" and withdrawn["revision"] != old["revision"]
+    assert withdrawn["metadata"]["verification"]["source_version"] == entry.version
+    assert [edge["id"] for edge in await store.graph.edges_for_scopes(["user:qq:1"])] == [independent["id"]]
+    with pytest.raises(ValueError, match="expected_revision"):
+        await store.graph.update_relation(old["id"], verification="verified", verification_reason="old",
+                                          expected_revision=old["revision"])
+
+
+async def test_verified_relation_from_previous_database_with_missing_source_is_only_a_lead(store):
+    from agent.memory.graph.store import format_triple
+
+    graph = store.graph
+    edge = await graph.add_relation("user:qq:1", "任职", "org:旧", source_memory_id=98765)
+    db = await store._get_db()
+    async with store._tx(db):
+        await db.execute("UPDATE graph_edges SET metadata_json=json_set(metadata_json, "
+                         "'$.verification', json_object('status','verified','reason','previous review')) WHERE id=?",
+                         (edge["id"],))
+    current = await graph.get_relation(edge["id"])
+    assert current["verification"] == "pending" and "pending" in format_triple(current)
+    assert current["metadata"]["verification"]["reason"] == "previous review"
+    assert await graph.edges_for_scopes(["user:qq:1"]) == []
+    assert not await graph.render_node_projection(current["subject"]["id"])

@@ -31,6 +31,53 @@ def bound_store(store: MemoryStore):
 
 
 class TestRecallSourceMarking:
+    @pytest.mark.parametrize("action", ["skip", "update"])
+    async def test_semantic_verdict_keeps_new_fact_when_target_changes(self, bound_store, store, monkeypatch, action):
+        from unittest.mock import AsyncMock
+
+        from agent.memory import dedup
+
+        target_id = await store.add(_entry("target before judgment", ["type:fact"]))
+        target = await store.get(target_id)
+        writer = MemoryStore(store._db_path)
+
+        async def decide(*args, **kwargs):
+            fresh = await writer.get(target_id)
+            fresh.content = "edited by another writer"
+            assert await writer.update(fresh, expected_version=target.version)
+            return {"action": action, "target_id": target_id, "expected_version": target.version,
+                    "content": "outdated synthesis"}
+
+        monkeypatch.setattr(dedup, "gather_dedup_candidates", AsyncMock(return_value=[target]))
+        monkeypatch.setattr(dedup, "judge_write", decide)
+        try:
+            result = json.loads(await bound_store.memorize("independent new fact", tags="type:fact"))
+            assert result["ok"] and result["verdict"] == "stored" and result["id"] != target_id
+            assert (await store.get(result["id"])).content == "independent new fact"
+            assert (await store.get(target_id)).content == "edited by another writer"
+        finally:
+            await writer.close()
+
+    async def test_literal_duplicate_retains_scope_and_stricter_privacy_once(self, bound_store, store):
+        from core.conversation_scope import bind_scope, reset_scope
+
+        content = "privacyanchor shared fact"
+        for scope, level in (("reflect:de8b4383", "normal"), ("reflect:da09792e", "secret"),
+                             ("reflect:da09792e", "normal")):
+            token = bind_scope(scope)
+            try:
+                result = json.loads(await bound_store.memorize(content, tags="type:fact", sensitivity=level))
+            finally:
+                reset_scope(token)
+            if scope == "reflect:de8b4383":
+                assert result["verdict"] == "stored" and result["ok"]
+                mid = result["id"]
+            else:
+                assert result["verdict"] == "skipped_duplicate" and result["id"] == mid
+        record = await store.get(mid)
+        assert record.metadata["sensitivity"] == "secret" and record.version == 2
+        assert [origin["scope"] for origin in record.metadata["origins"]] == ["reflect:de8b4383", "reflect:da09792e"]
+
     async def test_reflection_updates_hub_and_memory_without_losing_origin(self, bound_store, store) -> None:
         from core.conversation_scope import bind_scope, reset_scope
 
@@ -80,7 +127,6 @@ class TestRecallSourceMarking:
         assert entry.metadata["origins"] == [{"kind": "agent_note", "scope": scope}]
 
     async def test_duplicate_preserves_only_selected_origin_without_reinforcement(self, store) -> None:
-        from agent.memory.dedup import retain_duplicate_origin
         from agent.memory.provenance import note_origin
 
         entries = [_entry("喜欢安静的房间", ["user:qq:1"]), _entry("喜欢在房间听音乐", ["user:qq:1"])]
@@ -88,9 +134,13 @@ class TestRecallSourceMarking:
             entry.id = await store.add(entry)
         metadata = note_origin("user_qq:1")
         metadata.update({"activity_date": "2026-10-20", "sensitivity": "private"})
-        assert await retain_duplicate_origin(store, entries[0].id, metadata)
-        assert await retain_duplicate_origin(store, entries[0].id, metadata)
-        recorded = await store.get(entries[0].id)
+        target = entries[0]
+        assert await store.retain_duplicate_origin(target.id, target.version, metadata)
+        recorded = await store.get(target.id)
+        assert recorded.version == target.version + 1
+        assert not await store.retain_duplicate_origin(target.id, target.version, metadata)
+        assert await store.retain_duplicate_origin(target.id, recorded.version, metadata)
+        assert (await store.get(target.id)).version == recorded.version
         assert recorded.metadata["origins"] == metadata["origins"]
         assert "evidence" not in recorded.metadata
         assert "activity_date" not in recorded.metadata

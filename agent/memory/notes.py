@@ -15,14 +15,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
+from uuid import uuid4
 
 from core.entity import EntityRegistry
+from core.file_utils import file_write_lock
 from core.log import log
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import activate_group, deferred_tool
@@ -32,7 +36,6 @@ from .memory_utils import list_memory_md_files
 EntityRegistry.register_group_order("notes", 12)
 
 _memory_dir: Optional[Path] = None
-_file_lock = asyncio.Lock()
 
 
 def get_notes_path() -> Path:
@@ -87,8 +90,7 @@ def save_notes_content(content: str) -> None:
     系统受管区块（AUTO 标记对）必须逐字节保留——本入口服务 AI 工具与
     Web 编辑，系统自身的区块维护走 update_memory_status_block。
     """
-    _assert_managed_blocks_intact(load_notes_content(), content)
-    _atomic_write(get_notes_path(), content)
+    write_memory_file("memory/memory.md", content)
 
 
 # ------------------------------------------------------------------
@@ -106,7 +108,7 @@ def migrate_memory_layout() -> List[str]:
     """将顶层散落的记忆文件迁移到分类子目录（幂等，可重复执行）。
 
     日期文件（YYYY-MM-DD.md）→ events/；群文件（group_*.md）→ groups/。
-    目标已存在时删除重复的源文件。返回迁移动作描述列表。
+    同名目标已存在时仅清理字节完全相同的副本，内容分歧时保留两个原件。
     """
     memory_dir = get_memory_dir()
     if not memory_dir.is_dir():
@@ -121,12 +123,16 @@ def migrate_memory_layout() -> List[str]:
             target_dir = memory_dir / subdir
             target_dir.mkdir(parents=True, exist_ok=True)
             target = target_dir / f.name
-            if target.exists():
-                f.unlink()
-                moved.append(f"{f.name} 目标已存在，删除重复")
-            else:
-                f.rename(target)
-                moved.append(f"{f.name} -> {subdir}/")
+            with file_write_lock(f), file_write_lock(target):
+                if f.is_symlink() or target.is_symlink() or not f.is_file():
+                    break
+                if target.exists():
+                    if target.is_file() and f.read_bytes() == target.read_bytes():
+                        f.unlink()
+                        moved.append(f"{f.name} 目标已存在，删除相同副本")
+                else:
+                    f.rename(target)
+                    moved.append(f"{f.name} -> {subdir}/")
             break
     if moved:
         log(f"记忆目录迁移: {len(moved)} 个文件已整理", tag="记忆")
@@ -183,6 +189,64 @@ def list_expired_events(
                 path=f"memory/events/{f.name}", abs_path=f, date=m.group(1),
             ))
     return expired
+
+
+_EVENT_CLAIM = re.compile(r"^\.archive-(\d{4}-\d{2}-\d{2})-([0-9a-f]{64})-([0-9a-f]{32})\.pending$")
+
+
+def _finish_event_claim(target: Path, claim: Path, revision: str) -> bool:
+    """仅销毁实际领到且已完成提炼的修订，编辑器另存的同名文件独立保留。"""
+    if _note_revision(target, claim.read_bytes()) == revision:
+        claim.unlink()
+        return True
+    try:
+        # 硬链接原子恢复且不覆盖同名新便签。卷不支持时另存可见的 Markdown。
+        os.link(claim, target)
+    except OSError as exc:
+        recovered = target.parent / "recovered" / f"{target.stem}-{uuid4().hex}.md"
+        if recovered.parent.is_symlink() or not recovered.resolve().is_relative_to(target.parent):
+            raise OSError("恢复目录已重定向，保留待归档文件") from exc
+        recovered.parent.mkdir(exist_ok=True)
+        claim.rename(recovered)
+        log(f"日期便签在归档时变化，原件保留于 {recovered.relative_to(get_memory_dir().resolve())}", "WARNING", tag="记忆")
+    else:
+        claim.unlink()
+    return False
+
+
+def finish_interrupted_event_archives() -> bool:
+    """恢复进程在认领和最终校验之间退出留下的文件。"""
+    events = get_events_dir().resolve()
+    if not events.is_relative_to(get_memory_dir().resolve()):
+        return False
+    changed = False
+    for claim in events.glob(".archive-*.pending"):
+        match = _EVENT_CLAIM.fullmatch(claim.name)
+        if not match or claim.is_symlink() or not claim.is_file():
+            continue
+        target = events / f"{match[1]}.md"
+        try:
+            with file_write_lock(target):
+                _finish_event_claim(target, claim, match[2])
+            changed = True
+        except OSError as exc:
+            log(f"待归档文件保留供重试 {claim.name}: {exc}", "WARNING", tag="记忆")
+    return changed
+
+
+def archive_event_file(note: ExpiredEventNote, revision: str) -> bool:
+    """将实际删除的文件同卷认领后再校验，避免外部原子换档落入校验与删除的间隙。"""
+    target = resolve_memory_file(note.path)
+    _check_note_delete_target(target)
+    if target != get_events_dir().resolve() / f"{note.date}.md" or not _EVENT_DATE_RE.fullmatch(target.name):
+        raise ValueError("归档只处理日期便签原件")
+    with file_write_lock(target):
+        if not target.exists():
+            return False
+        _check_note_revision(target, _note_snapshot(target)[1], revision)
+        claim = target.with_name(f".archive-{note.date}-{revision}-{uuid4().hex}.pending")
+        target.rename(claim)
+        return _finish_event_claim(target, claim, revision)
 
 
 # ------------------------------------------------------------------
@@ -257,23 +321,24 @@ def update_managed_block(name: str, body: str) -> bool:
     """
     begin, end = _managed_markers(name)
     path = get_notes_path()
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
-    block = f"{begin}\n{body.rstrip()}\n{end}"
-    if begin in text and end in text:
-        pre, rest = text.split(begin, 1)
-        _, post = rest.split(end, 1)
-        new_text = pre + block + post
-    else:
-        static_part, dynamic_part = _split_at_status_heading(text)
-        if dynamic_part:
-            heading_line, _, rest = dynamic_part.partition("\n")
-            new_text = static_part + heading_line + "\n\n" + block + "\n" + rest
+    with file_write_lock(path):
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        block = f"{begin}\n{body.rstrip()}\n{end}"
+        if begin in text and end in text:
+            pre, rest = text.split(begin, 1)
+            _, post = rest.split(end, 1)
+            new_text = pre + block + post
         else:
-            new_text = text.rstrip() + f"\n\n{_DYNAMIC_SPLIT_MARKER}\n\n{block}\n"
-    if new_text == text:
-        return False
-    _atomic_write(path, new_text)
-    return True
+            static_part, dynamic_part = _split_at_status_heading(text)
+            if dynamic_part:
+                heading_line, _, rest = dynamic_part.partition("\n")
+                new_text = static_part + heading_line + "\n\n" + block + "\n" + rest
+            else:
+                new_text = text.rstrip() + f"\n\n{_DYNAMIC_SPLIT_MARKER}\n\n{block}\n"
+        if new_text == text:
+            return False
+        _atomic_write(path, new_text)
+        return True
 
 
 def read_managed_block(name: str) -> str:
@@ -293,19 +358,13 @@ def update_memory_status_block(body: str) -> bool:
 
 
 async def update_memory_status_block_async(body: str) -> bool:
-    """update_memory_status_block 的加锁异步变体。
-
-    与 AI 便签工具共用 _file_lock，避免心跳读-改-写与工具写入互踩
-    （last-write-wins 丢更新）。
-    """
-    async with _file_lock:
-        return update_memory_status_block(body)
+    """供异步维护调用，主便签读改写由路径锁协调。"""
+    return update_memory_status_block(body)
 
 
 async def update_heartbeat_status_block_async(body: str) -> bool:
     """更新心跳态势受管区块（AUTO:heartbeat-status）的加锁异步变体。"""
-    async with _file_lock:
-        return update_managed_block("heartbeat-status", body)
+    return update_managed_block("heartbeat-status", body)
 
 _SECTION_SPLIT_RE = re.compile(r"(?=^## )", re.MULTILINE)
 
@@ -364,28 +423,19 @@ def _atomic_write(target: Path, content: str) -> None:
 
 
 @contextlib.contextmanager
-def _heartbeat_write_guard(file_path: str) -> Any:
-    """heartbeat.md 写守卫：与心跳日志写入（threading.Lock）互斥。
-
-    AI 便签工具走 _file_lock（asyncio），心跳日志走 heartbeat_log_lock
-    （threading），两把锁互不相识时并发写同一文件会 last-write-wins 丢更新；
-    目标为 heartbeat.md 时同时持有心跳锁，消除 split-brain。
-    """
-    if Path(file_path).name == "heartbeat.md":
+def _note_write_guard(target: Path) -> Iterator[None]:
+    """读改写共用原子写的路径锁；心跳日志按其写入方的顺序先取日志锁。"""
+    if target.name == "heartbeat.md":
         from agent.heartbeat.log import heartbeat_log_lock
-        lock = heartbeat_log_lock()
-        lock.acquire()
-        try:
+        with heartbeat_log_lock(), file_write_lock(target):
             yield
-        finally:
-            lock.release()
     else:
-        yield
+        with file_write_lock(target):
+            yield
 
 
 def _schedule_file_resync(file_path: Path) -> None:
     """MD 文件写入后异步触发该文件的 chunks 增量重新索引。"""
-    import asyncio
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -404,12 +454,7 @@ async def _resync_single_file(file_path: Path) -> None:
             return
         from agent.memory.memory_sync import index_single_file
         rel_path = f"memory/{file_path.resolve().relative_to(get_memory_dir().resolve()).as_posix()}"
-        indexed = {f["path"]: f for f in await store.list_files()}
-        existing = indexed.get(rel_path)
-        await index_single_file(
-            store, embedder, file_path, rel_path,
-            known_hash=existing["hash"] if existing else None,
-        )
+        await index_single_file(store, embedder, file_path, rel_path)
     except Exception as e:
         from core.log import log as _log
         _log(f"文件索引增量同步失败: {e}", "DEBUG", tag="思维")
@@ -459,11 +504,12 @@ def list_all_memory_files() -> list[Dict[str, str]]:
     for p in paths:
         rel = f"memory/{p.relative_to(memory_dir).as_posix()}"
         try:
-            content = p.read_text(encoding="utf-8")
+            content, revision = _note_snapshot(p)
             files.append({
                 "path": rel,
                 "size": str(p.stat().st_size),
                 "lines": str(content.count("\n") + 1),
+                "revision": revision,
             })
         except Exception:
             files.append({"path": rel, "size": "0", "lines": "0"})
@@ -484,17 +530,54 @@ def resolve_memory_file(file_path: str) -> Path:
     return target
 
 
-def delete_memory_file(file_path: str) -> bool:
-    """删除指定 MD 便签文件，返回是否成功。不允许删除数据库目录下的文件。"""
-    target = resolve_memory_file(file_path)
+class NoteConflict(ValueError):
+    """文件内容或存在状态已经变化。"""
+
+
+def _note_revision(target: Path, data: bytes | None) -> str:
+    key = target.resolve().relative_to(get_memory_dir().resolve()).as_posix()
+    digest = hashlib.sha256(key.encode("utf-8"))
+    if data is not None:
+        digest.update(b"\0")
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def _note_snapshot(target: Path) -> tuple[str, str]:
+    try:
+        raw = target.read_bytes()
+    except FileNotFoundError:
+        return "", _note_revision(target, None)
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"), _note_revision(target, raw)
+
+
+def read_note_snapshot(file_path: str) -> tuple[str, str]:
+    """从同一次文件读取取得编辑正文和路径绑定的修订，空文件与缺失文件可区分。"""
+    return _note_snapshot(resolve_memory_file(file_path))
+
+
+def _check_note_revision(target: Path, current: str, expected: str | None) -> None:
+    if expected is not None and current != expected:
+        raise NoteConflict(f"{target.name} 已发生变化，请保留草稿并重新读取")
+
+
+def _check_note_delete_target(target: Path) -> None:
     # 只保护真正的数据目录（SQLite 所在），而非工作区内任何名为 data 的目录
     from core.path import ConfigPaths
     data_dir = Path(ConfigPaths.SQLITE_DB).resolve().parent
     if target.is_relative_to(data_dir):
         raise ValueError("不允许删除数据目录下的文件")
-    if not target.exists():
-        return False
-    with _heartbeat_write_guard(file_path):
+
+
+def delete_memory_file(file_path: str, *, expected_revision: str | None = None) -> bool:
+    """删除指定 MD 便签文件，返回是否成功。不允许删除数据库目录下的文件。"""
+    target = resolve_memory_file(file_path)
+    _check_note_delete_target(target)
+    with _note_write_guard(target):
+        if expected_revision is not None:
+            _check_note_revision(target, _note_snapshot(target)[1], expected_revision)
+        if not target.exists():
+            return False
         target.unlink()
     return True
 
@@ -509,18 +592,25 @@ def read_memory_file(file_path: str) -> str:
 
 def write_memory_file(file_path: str, content: str) -> int:
     """写入指定记忆文件（原子写入），返回行数。"""
+    write_note_snapshot(file_path, content)
+    return content.count("\n") + 1
+
+
+def write_note_snapshot(file_path: str, content: str, *, expected_revision: str | None = None) -> str:
+    """在同一临界区核对所见修订、保护受管块并提交新正文，返回写入的修订。"""
     target = resolve_memory_file(file_path)
-    with _heartbeat_write_guard(file_path):
-        existing = target.read_text(encoding="utf-8") if target.exists() else ""
+    with _note_write_guard(target):
+        existing, revision = _note_snapshot(target)
+        _check_note_revision(target, revision, expected_revision)
         _assert_managed_blocks_intact(existing, content)
         _atomic_write(target, content)
-    return content.count("\n") + 1
+        return _note_revision(target, content.encode("utf-8"))
 
 
 def append_to_memory_file(file_path: str, content: str) -> int:
     """在指定记忆文件末尾追加内容，返回追加后的总行数。文件不存在时自动创建。"""
     target = resolve_memory_file(file_path)
-    with _heartbeat_write_guard(file_path):
+    with _note_write_guard(target):
         existing = target.read_text(encoding="utf-8") if target.exists() else ""
         if existing and not existing.endswith("\n"):
             existing += "\n"
@@ -540,7 +630,7 @@ def patch_memory_file_content(
     target = resolve_memory_file(file_path)
     if not target.exists():
         raise FileNotFoundError(f"{file_path} 不存在")
-    with _heartbeat_write_guard(file_path):
+    with _note_write_guard(target):
         content = target.read_text(encoding="utf-8")
         total = content.count(old_text)
         if total == 0:
@@ -569,7 +659,7 @@ def edit_file_lines(
     if not target.exists():
         raise FileNotFoundError(f"{file_path} 不存在")
     # 读-改-写全程持守卫锁：心跳线程的追加不会被整文件覆写冲掉
-    with _heartbeat_write_guard(file_path):
+    with _note_write_guard(target):
         lines = target.read_text(encoding="utf-8").splitlines(keepends=True)
         total = len(lines)
         if end_line < 0:
@@ -692,77 +782,79 @@ def write_section_content(
     heading 不存在时创建新段落；after 指定插入位置锚点，为空则追加到文件末尾。
     """
     target = resolve_memory_file(file_path)
-    if not target.exists():
-        raise FileNotFoundError(f"{file_path} 不存在")
-    file_content = target.read_text(encoding="utf-8")
-    sections = _parse_sections(file_content)
-    lines = file_content.splitlines(keepends=True)
-    sec, count = _find_section(sections, heading)
-    if sec is not None:
-        heading_line: int = sec["heading_line"]
-        end_line: int = sec["end_line"]
-        body_lines: list[str] = []
+    with _note_write_guard(target):
+        if not target.exists():
+            raise FileNotFoundError(f"{file_path} 不存在")
+        file_content = target.read_text(encoding="utf-8")
+        sections = _parse_sections(file_content)
+        lines = file_content.splitlines(keepends=True)
+        sec, count = _find_section(sections, heading)
+        if sec is not None:
+            heading_line: int = sec["heading_line"]
+            end_line: int = sec["end_line"]
+            body_lines: list[str] = []
+            if content:
+                if not content.endswith("\n"):
+                    content += "\n"
+                body_lines = content.splitlines(keepends=True)
+            new_lines = lines[:heading_line] + body_lines + lines[end_line:]
+            new_text = "".join(new_lines)
+            _assert_managed_blocks_intact(file_content, new_text)
+            _atomic_write(target, new_text)
+            return {
+                "action": "replaced",
+                "heading": heading,
+                "total_lines": len(new_lines),
+                "duplicates": count - 1,
+            }
         if content:
             if not content.endswith("\n"):
                 content += "\n"
-            body_lines = content.splitlines(keepends=True)
-        new_lines = lines[:heading_line] + body_lines + lines[end_line:]
-        new_text = "".join(new_lines)
-        _assert_managed_blocks_intact(file_content, new_text)
-        _atomic_write(target, new_text)
-        return {
-            "action": "replaced",
-            "heading": heading,
-            "total_lines": len(new_lines),
-            "duplicates": count - 1,
-        }
-    if content:
-        if not content.endswith("\n"):
-            content += "\n"
-        new_block = f"{heading}\n{content}"
-    else:
-        new_block = f"{heading}\n"
-    new_block_lines = new_block.splitlines(keepends=True)
-    if after:
-        anchor, _ = _find_section(sections, after)
-        if anchor is None:
-            raise ValueError(f"after 锚点段落 '{after}' 未找到")
-        insert_pos: int = anchor["end_line"]
-        if lines and insert_pos <= len(lines) and not lines[insert_pos - 1].endswith("\n"):
-            lines[insert_pos - 1] += "\n"
-        new_lines = lines[:insert_pos] + ["\n"] + new_block_lines + lines[insert_pos:]
-    else:
-        if lines and not lines[-1].endswith("\n"):
-            lines[-1] += "\n"
-        new_lines = lines + ["\n"] + new_block_lines
-    _atomic_write(target, "".join(new_lines))
-    return {"action": "created", "heading": heading, "total_lines": len(new_lines)}
+            new_block = f"{heading}\n{content}"
+        else:
+            new_block = f"{heading}\n"
+        new_block_lines = new_block.splitlines(keepends=True)
+        if after:
+            anchor, _ = _find_section(sections, after)
+            if anchor is None:
+                raise ValueError(f"after 锚点段落 '{after}' 未找到")
+            insert_pos: int = anchor["end_line"]
+            if lines and insert_pos <= len(lines) and not lines[insert_pos - 1].endswith("\n"):
+                lines[insert_pos - 1] += "\n"
+            new_lines = lines[:insert_pos] + ["\n"] + new_block_lines + lines[insert_pos:]
+        else:
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            new_lines = lines + ["\n"] + new_block_lines
+        _atomic_write(target, "".join(new_lines))
+        return {"action": "created", "heading": heading, "total_lines": len(new_lines)}
 
 
 def delete_section_content(file_path: str, heading: str) -> dict:
     """删除指定标题段落（含标题行和全部内容）。"""
     target = resolve_memory_file(file_path)
-    if not target.exists():
-        raise FileNotFoundError(f"{file_path} 不存在")
-    file_content = target.read_text(encoding="utf-8")
-    sections = _parse_sections(file_content)
-    sec, count = _find_section(sections, heading)
-    if sec is None:
-        raise ValueError(f"未找到段落 '{heading}'")
-    lines = file_content.splitlines(keepends=True)
-    heading_line: int = sec["heading_line"]
-    end_line: int = sec["end_line"]
-    new_lines = lines[:heading_line - 1] + lines[end_line:]
-    new_text = "".join(new_lines)
-    _assert_managed_blocks_intact(file_content, new_text)
-    _atomic_write(target, new_text)
-    result: dict = {
-        "deleted_lines": end_line - heading_line + 1,
-        "total_lines": len(new_lines),
-    }
-    if count > 1:
-        result["hint"] = f"还有 {count - 1} 个同名段落未删除"
-    return result
+    with _note_write_guard(target):
+        if not target.exists():
+            raise FileNotFoundError(f"{file_path} 不存在")
+        file_content = target.read_text(encoding="utf-8")
+        sections = _parse_sections(file_content)
+        sec, count = _find_section(sections, heading)
+        if sec is None:
+            raise ValueError(f"未找到段落 '{heading}'")
+        lines = file_content.splitlines(keepends=True)
+        heading_line: int = sec["heading_line"]
+        end_line: int = sec["end_line"]
+        new_lines = lines[:heading_line - 1] + lines[end_line:]
+        new_text = "".join(new_lines)
+        _assert_managed_blocks_intact(file_content, new_text)
+        _atomic_write(target, new_text)
+        result: dict = {
+            "deleted_lines": end_line - heading_line + 1,
+            "total_lines": len(new_lines),
+        }
+        if count > 1:
+            result["hint"] = f"还有 {count - 1} 个同名段落未删除"
+        return result
 
 
 def consolidate_heartbeat(max_entries: Optional[int] = None) -> int:
@@ -986,8 +1078,7 @@ async def write_notes(content: str) -> str:
         content: 要写入的完整 Markdown 内容
     """
     try:
-        async with _file_lock:
-            save_notes_content(content)
+        save_notes_content(content)
         lines = content.count("\n") + 1
         log(f"便签更新: {lines} 行", tag="思维")
         return json.dumps(
@@ -1142,8 +1233,7 @@ async def _tool_write_memory_file(file_path: str, content: str) -> str:
         content: 要写入的完整 Markdown 内容（覆写整个文件）
     """
     try:
-        async with _file_lock:
-            lines = write_memory_file(file_path, content)
+        lines = write_memory_file(file_path, content)
         log(f"记忆文件更新: {file_path} ({lines} 行)", tag="思维")
         return json.dumps(
             {"ok": True, "path": file_path, "message": f"文件已写入（{lines} 行）"},
@@ -1168,8 +1258,7 @@ async def _tool_delete_memory_file(file_path: str) -> str:
         file_path: 文件路径，如 memory/reflections.md（不可删除 data/ 目录下的文件）
     """
     try:
-        async with _file_lock:
-            removed = delete_memory_file(file_path)
+        removed = delete_memory_file(file_path)
         if removed:
             log(f"记忆文件已删除: {file_path}", tag="思维")
             return json.dumps({"ok": True, "path": file_path, "message": "文件已删除"}, ensure_ascii=False)
@@ -1194,8 +1283,7 @@ async def _tool_append_memory_file(file_path: str, content: str) -> str:
         content: 要追加的 Markdown 内容（自动在前一行末尾补换行符）
     """
     try:
-        async with _file_lock:
-            total_lines = append_to_memory_file(file_path, content)
+        total_lines = append_to_memory_file(file_path, content)
         log(f"记忆文件追加: {file_path} (共 {total_lines} 行)", tag="思维")
         return json.dumps(
             {"ok": True, "path": file_path, "message": f"内容已追加（当前共 {total_lines} 行）"},
@@ -1227,8 +1315,7 @@ async def _tool_patch_memory_file(
         replace_all: 是否替换所有匹配项，默认 false（只替换第一处）
     """
     try:
-        async with _file_lock:
-            result = patch_memory_file_content(file_path, old_text, new_text, replace_all)
+        result = patch_memory_file_content(file_path, old_text, new_text, replace_all)
         log(f"记忆文件替换: {file_path} 替换 {result['replaced']} 处", tag="思维")
         hint = f"（文件中共有 {result['total_occurrences']} 处匹配）" if result["total_occurrences"] > 1 else ""
         return json.dumps(
@@ -1262,8 +1349,7 @@ async def _tool_edit_memory_lines(
         new_content: 替换/插入内容（多行用 \\n 分隔；空字符串表示删除该行范围）
     """
     try:
-        async with _file_lock:
-            result = edit_file_lines(file_path, start_line, end_line, new_content)
+        result = edit_file_lines(file_path, start_line, end_line, new_content)
         is_insert = end_line >= 0 and start_line > end_line
         if is_insert:
             pos = "文件开头" if end_line == 0 else f"第 {end_line} 行后"
@@ -1351,9 +1437,7 @@ async def _tool_write_section(
         after: 新建段落时的插入锚点标题（仅 heading 不存在时生效），为空则追加到文件末尾
     """
     try:
-        async with _file_lock:
-            with _heartbeat_write_guard(file_path):
-                result = write_section_content(file_path, heading, content, after)
+        result = write_section_content(file_path, heading, content, after)
         action = "替换" if result["action"] == "replaced" else "创建"
         log(f"记忆段落{action}: {file_path} [{heading}] -> 共 {result['total_lines']} 行", tag="思维")
         msg = f"段落 {heading} 已{action}（当前共 {result['total_lines']} 行）"
@@ -1381,9 +1465,7 @@ async def _tool_delete_section(file_path: str, heading: str) -> str:
         heading: 要删除的 Markdown 标题全文（含 # 号），如 '## 待办事项'
     """
     try:
-        async with _file_lock:
-            with _heartbeat_write_guard(file_path):
-                result = delete_section_content(file_path, heading)
+        result = delete_section_content(file_path, heading)
         log(f"记忆段落删除: {file_path} [{heading}] 删除 {result['deleted_lines']} 行", tag="思维")
         msg = f"段落 {heading} 已删除（{result['deleted_lines']} 行，当前共 {result['total_lines']} 行）"
         return json.dumps(

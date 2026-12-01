@@ -22,8 +22,9 @@ export function RecallAttribution({ item }: { item: RecallTestItem }) {
           : origins.length === 0 && <p>{t("recall.unknownOrigin")}</p>}
         {origins.map((origin, index) => (
           <div key={index} className="space-y-1 border-l border-border pl-2">
-            <p>{t(origin.kind === "conversation_summary" ? "recall.conversationSummary" : "recall.agentNote")}</p>
-            <p className="font-mono">{origin.scope}</p>
+            <p>{t(origin.kind === "event_note" ? "recall.eventNote" : origin.kind === "conversation_summary" ? "recall.conversationSummary" : "recall.agentNote")}</p>
+            <p className="font-mono">{origin.file_path ? `${origin.file_path} §${origin.part}` : origin.scope}</p>
+            {origin.quote && <blockquote>{origin.quote}</blockquote>}
             {origin.started_at ? <p>{date(origin.started_at)}
               {origin.ended_at && origin.ended_at !== origin.started_at ? ` — ${date(origin.ended_at)}` : ""}</p> : null}
             {origin.message_ids?.length ? <p>{t("recall.materialMessages", { ids: origin.message_ids.join(", ") })}</p> : null}

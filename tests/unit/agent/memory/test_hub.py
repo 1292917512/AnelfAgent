@@ -112,8 +112,8 @@ class TestPinsExclusion:
         rule.id = await store.add(rule)
         results = [MemorySearchResult.from_entry(item, 1) for item in (entry, rule)]
 
+        assert await retriever._load_entity_profiles(["user_qq:1"]) == []
         injected = [
-            await retriever._load_entity_profiles(["user_qq:1"]),
             await retriever._format_unified_results(results),
             await retriever._fallback_recent(5),
         ]
@@ -162,3 +162,13 @@ class TestHubToolGuards:
         ))
         result = json.loads(await bound_store.forget(mid))
         assert result["ok"] is True
+
+async def test_heartbeat_and_explicit_hub_creation_choose_one_id(store, bound_store):
+    import asyncio
+
+    _, reply = await asyncio.gather(hub.ensure_hub(store), bound_store.memorize(
+        "handwritten navigation", tags="type:permanent,main:hub",
+    ))
+    entry = await hub.get_hub_entry(store)
+    assert entry.id == json.loads(reply)["id"] and entry.content == "handwritten navigation"
+    assert len(await store.search_by_tags(hub.HUB_TAGS)) == 1

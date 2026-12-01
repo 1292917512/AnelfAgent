@@ -10,7 +10,7 @@
    （store/skip 不调用生成模型，有候选时仍调用判断模型）；
 4. 判断/合成不可用或无候选时回退为直接写入（去重永远不阻塞写入路径）。
 
-memorize 工具与 auto_capture 自动提取管线共用本模块。
+显式记忆、自动捕获、日期便签、任务结果和主动记忆共用候选目标的提交逻辑。
 
 Model Experience：候选携带完整正文、身份与主题标签及记录时间，跨身份交判断模型裁决。
 Token 影响：候选条数不变；完整正文避免裁掉限定条件；任务产出同次判断增加长期价值题。
@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Any, Dict, List, NotRequired, Optional, TypedDict
 
 from agent.judgment import (
     ChoiceAnswer,
@@ -41,6 +42,7 @@ from core.config import (
 )
 from core.log import log
 
+from . import metrics
 from .memory_store import MemoryStore
 from .memory_types import GOAL_SOURCE, MemoryEntry, MemoryType
 
@@ -52,9 +54,28 @@ _EXCLUDED_TYPES = {MemoryType.ENTITY, MemoryType.PERMANENT}
 _EXCLUDED_SOURCES = {GOAL_SOURCE}
 
 
+class WriteDecision(TypedDict):
+    """写入裁决。针对已有条目的裁决附上判断时看到的目标及版本。"""
+
+    action: str
+    target_id: NotRequired[int]
+    expected_version: NotRequired[int]
+    content: NotRequired[str]
+    reason: NotRequired[str]
+    target_ids: NotRequired[list[int]]
+
+
+@dataclass(frozen=True, slots=True)
+class RetainedDuplicate:
+    """已校验目标版本并提交此次重复来源的回执。"""
+
+    memory_id: int
+
+
 def _mergeable(entry: MemoryEntry) -> bool:
     """判重候选准入：排除系统独占维护的条目（类型与来源双口径）。"""
-    return entry.memory_type not in _EXCLUDED_TYPES and entry.source not in _EXCLUDED_SOURCES
+    return (entry.memory_type not in _EXCLUDED_TYPES and entry.source not in _EXCLUDED_SOURCES
+            and entry.importance > 0 and not entry.metadata.get("merged_into"))
 
 
 async def light_llm(prompt: str, *, temperature: float = 0.1, timeout: float = 120.0) -> str:
@@ -226,7 +247,7 @@ async def judge_write(
     *,
     tags: Optional[List[str]] = None,
     task_result: bool = False,
-) -> Dict[str, Any]:
+) -> WriteDecision:
     """对一条新记忆做写入裁决；任务产出需先确认长期价值，判断失败不自动入库。
 
     判断段经 agent/judgment 平台（Jev 原生或普通模型回退）；仅 update 再经
@@ -254,8 +275,9 @@ async def judge_write(
                 "execution_only": "仅有执行状态、巡检无异常、跳过/等待、工具操作汇报或重复的自我要求，留在任务历史即可",
             },
         )
-    fallback = ({"action": "skip", "reason": "判断不可用；任务产出保留在执行历史摘要"}
-                if task_result else {"action": "store"})
+    fallback: WriteDecision = (
+        {"action": "skip", "reason": "判断不可用；任务产出保留在执行历史摘要"} if task_result else {"action": "store"}
+    )
     try:
         report = await get_judgment_engine().judge(state, questions)
     except JudgmentError as exc:
@@ -307,9 +329,9 @@ async def judge_write(
         if not target_ok:
             log("写入去重目标无效或置信度不足，直接写入", "DEBUG", tag="记忆")
             return {"action": "store"}
-        if action == "skip":
-            return {"action": "skip", "target_id": target_id}
         target_entry = next(e for e in candidates if e.id == target_id)
+        if action == "skip":
+            return {"action": "skip", "target_id": target_id, "expected_version": target_entry.version}
         merged = await _synthesize_merged_content(content, [target_entry])
         if not merged:
             return {"action": "store"}
@@ -324,26 +346,27 @@ async def judge_write(
     return {"action": "store"}
 
 
-async def retain_duplicate_origin(
-    store: MemoryStore,
-    target_id: int,
-    metadata: Dict[str, Any],
-) -> bool:
-    """为裁决选中的重复条目保留材料出处，不改变证据分或用户确认数。"""
-    from .provenance import merge_metadata
-
-    target = await store.get(target_id)
-    if target is None:
-        return False
-    merged = merge_metadata(
-        target.metadata, {key: metadata[key] for key in ("origins", "sensitivity") if key in metadata}
-    )
-    if merged == target.metadata:
-        return True
-    target.metadata = merged
-    if not await store.update(target, actor="dedup_origin", expected_version=target.version):
-        raise RuntimeError(f"重复记忆出处写入冲突 #{target_id}")
-    return True
+async def commit_dedup_target(
+    store: MemoryStore, decision: WriteDecision, content: str, tags: list[str], *,
+    actor: str, metadata: dict[str, Any] | None = None,
+) -> RetainedDuplicate | MemoryEntry | None:
+    """提交裁决指向的已有条目。没有可提交的目标时由入口决定是否新增或仅保留执行历史。"""
+    action = decision.get("action", "store")
+    metrics.incr(f"write.dedup_llm_{action}")
+    target = decision.get("target_id")
+    if not target or action not in ("skip", "update"):
+        return None
+    target_id = int(target)
+    version = decision.get("expected_version")
+    if action == "skip" and version:
+        if await store.retain_duplicate_origin(target_id, version, metadata or {}):
+            return RetainedDuplicate(target_id)
+    if action == "update":
+        return await apply_update(
+            store, target_id, str(decision.get("content") or content), tags,
+            actor=actor, metadata=metadata, expected_version=version,
+        )
+    return None
 
 
 async def apply_update(
@@ -358,7 +381,7 @@ async def apply_update(
 ) -> Optional[MemoryEntry]:
     """应用更新，拒绝覆盖判断期间已改变的目标；调用方保留新事实并单独写入。"""
     target = await store.get(target_id)
-    if target is None or (expected_version is not None and target.version != expected_version):
+    if target is None or not _mergeable(target) or (expected_version is not None and target.version != expected_version):
         return None
     merged_tags = list(dict.fromkeys(target.tags + extra_tags)) if extra_tags else target.tags
     from .provenance import merge_metadata

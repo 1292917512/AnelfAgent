@@ -37,6 +37,7 @@ async def test_factory_shares_state_and_finishes_wiring_before_publish(tmp_path,
         ("agent.heartbeat.engine", "HeartbeatEngine"),
         ("agent.context.compressor", "ContextCompressor"),
         ("agent.memory.memory_retriever", "MemoryRetriever"),
+        ("agent.memory.profiles", "ProfileWriter"),
         ("agent.skills", "SkillMatcher"),
         ("agent.skills", "SkillCurator"),
         ("agent.skills", "SkillReviewer"),
@@ -89,7 +90,10 @@ async def test_factory_shares_state_and_finishes_wiring_before_publish(tmp_path,
     assert mind.context._plugin_registry is registry
     assert mind.context.preparation.assembly is mind.context
     assert not hasattr(mind.pfc, "build_llm_context")
-    factories["MemoryRetriever"].assert_called_once_with(memory, embedder)
+    factories["ProfileWriter"].assert_called_once_with(everything, memory)
+    factories["MemoryRetriever"].assert_called_once_with(
+        memory, embedder, profile_reader=factories["ProfileWriter"].return_value.read,
+    )
     mind.retriever.set_rerank_client.assert_called_once_with(manager.get_media_client.return_value)
     factories["SkillMatcher"].assert_called_once_with(store, embedder)
     factories["SkillCurator"].assert_called_once_with(store, runtime.skills.matcher.index)

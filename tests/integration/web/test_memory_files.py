@@ -28,14 +28,14 @@ def test_heartbeat_log_uses_memory_index_path(client: TestClient) -> None:
 def test_invalid_paths_are_client_errors(client: TestClient, path: str) -> None:
     response = client.get("/api/memory/files/content", params={"path": path})
     assert response.status_code == 400
-    response = client.put("/api/memory/files/content", json={"path": path, "content": "invalid"})
+    response = client.put("/api/memory/files/content", json={"path": path, "content": "invalid", "expected_revision": "invalid"})
     assert response.status_code == 400
 
 
 def test_missing_log_has_empty_content(client: TestClient) -> None:
     response = client.get("/api/memory/files/content", params={"path": "memory/missing.md"})
     assert response.status_code == 200
-    assert response.json() == {"content": ""}
+    assert response.json()["content"] == "" and response.json()["revision"]
 
 
 def test_document_index_failure_is_reported_and_upload_removed(
@@ -99,3 +99,26 @@ def test_goal_terminal_cleanup_exposes_auditable_destination(
         assert deletion["deleted"] and deletion["destination"] == "deleted"
     finally:
         client.portal.call(store.close)
+
+@pytest.mark.parametrize("main", [False, True])
+def test_note_writes_bind_path_revision_and_keep_stale_drafts_off_disk(client: TestClient, main: bool) -> None:
+    path = "memory/memory.md" if main else "memory/events/2026-01-02.md"
+    url = "/api/memory/notes" if main else "/api/memory/files/content"
+    params = {} if main else {"path": path}
+    original = client.get(url, params=params).json()
+    body = {**params, "content": "first writer", "expected_revision": original["revision"]}
+    assert client.put(url, json={**params, "content": ""}).status_code == 428
+    saved = client.put(url, json=body)
+    assert saved.status_code == 200
+    revision = saved.json()["revision"]
+    assert revision != original["revision"]
+    assert client.put(url, json={**body, "content": "stale draft"}).status_code == 409
+    assert client.get(url, params=params).json()["content"] == "first writer"
+    other = client.get("/api/memory/files/content", params={"path": "memory/other.md"}).json()
+    assert client.put(url, json={**body, "expected_revision": other["revision"]}).status_code == 409
+    emptied = client.put(url, json={**body, "content": "", "expected_revision": revision})
+    assert emptied.status_code == 200 and emptied.json()["revision"] != original["revision"]
+    if not main:
+        assert client.delete("/api/memory/files", params={**params, "expected_revision": revision}).status_code == 409
+        assert client.delete("/api/memory/files", params={**params, "expected_revision": emptied.json()["revision"]}).is_success
+        assert client.put(url, json={**body, "expected_revision": emptied.json()["revision"]}).status_code == 409

@@ -31,6 +31,14 @@ MEM_COLUMNS_NO_EMB = (
 )
 
 
+def tombstone_disclosure(sensitivity: str | None, gist: str, tags: list[str], reason: str) -> dict[str, Any]:
+    """只有普通墓碑可披露梗概及可能含自由文本的标签、清理原因。"""
+    level = sensitivity if sensitivity in ("normal", "private", "secret") else "unknown"
+    if level == "normal":
+        return {"sensitivity": level, "gist": gist, "tags": tags, "reason": reason}
+    return {"sensitivity": level, "gist_withheld": True, "tags": [], "reason": ""}
+
+
 def memory_query_source(*, include_archived: bool = False) -> str:
     """显式管理查询可穿透归档；普通召回仍只读取活跃表。"""
     if not include_archived:

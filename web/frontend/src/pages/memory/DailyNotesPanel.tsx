@@ -3,11 +3,14 @@ import { useTranslation } from "react-i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { configApi, memoryApi } from "@/lib/api";
 import type { MemoryFileInfo } from "@/lib/types";
+import { QueryError } from "@/components/common/AsyncState";
 import { Card } from "@/components/common/Card";
 import { Calendar, formatDateKey } from "@/components/common/Calendar";
-import { Button, ConfirmDialog } from "@/components/ui";
+import { useSearchParams } from "react-router-dom";
+import { NoteEditor } from "./NoteEditor";
+import { ConfirmDialog } from "@/components/ui";
 import { cn } from "@/lib/utils";
-import { Save, Trash2, FileText } from "lucide-react";
+import { Trash2, FileText } from "lucide-react";
 
 const EVENT_PATH_RE = /memory\/events\/(\d{4}-\d{2}-\d{2})\.md$/;
 
@@ -44,43 +47,29 @@ export function DailyNotesPanel() {
     [eventsByDate],
   );
 
-  const [selected, setSelected] = useState(() => formatDateKey(new Date()));
-  const [content, setContent] = useState("");
-  const [pendingDelete, setPendingDelete] = useState<string | null>(null);
-
-  const selectedFile = eventsByDate.get(selected);
-
-  const selectDate = async (date: string) => {
-    setSelected(date);
-    const file = eventsByDate.get(date);
-    if (file) {
-      const r = await memoryApi.files.read(file.path);
-      setContent(r.data.content ?? "");
-    } else {
-      setContent("");
-    }
-  };
-
-  const invalidate = () => {
-    queryClient.invalidateQueries({ queryKey: ["memoryFiles"] });
-  };
-
-  const saveMutation = useMutation({
-    mutationFn: () => memoryApi.files.write(eventPath(selected), content),
-    onSuccess: invalidate,
+  const [params, setParams] = useSearchParams();
+  const requested = params.get("date") ?? "";
+  const selected = /^\d{4}-\d{2}-\d{2}$/.test(requested) ? requested : formatDateKey(new Date());
+  const selectDate = (day: string) => setParams(current => {
+    const next = new URLSearchParams(current);
+    next.set("date", day);
+    return next;
   });
+  const [pendingDelete, setPendingDelete] = useState<MemoryFileInfo | null>(null);
   const deleteMutation = useMutation({
-    mutationFn: (path: string) => memoryApi.files.delete(path),
-    onSuccess: (_r, path) => {
-      invalidate();
+    mutationFn: memoryApi.files.delete,
+    onSuccess: (_response, file) => {
+      void queryClient.invalidateQueries({ queryKey: ["memoryFiles"] });
+      void queryClient.invalidateQueries({ queryKey: ["note-content", file.path] });
       setPendingDelete(null);
-      if (path === eventPath(selected)) setContent("");
     },
+    onError: () => { setPendingDelete(null); void queryClient.invalidateQueries({ queryKey: ["memoryFiles"] }); },
   });
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
       <Card title={t("daily.calendarTitle")}>
+        {deleteMutation.error && <QueryError compact error={deleteMutation.error} title={t("common:requestFailed")} />}
         <Calendar
           selected={selected}
           onSelect={selectDate}
@@ -107,8 +96,8 @@ export function DailyNotesPanel() {
                   {t("nLines", { count: Number(f.lines) })}
                 </span>
                 <button
-                  type="button"
-                  onClick={(e) => { e.stopPropagation(); setPendingDelete(f.path); }}
+                  type="button" title={t("common:delete")} disabled={!f.revision}
+                  onClick={(e) => { e.stopPropagation(); setPendingDelete(f); }}
                   className="opacity-0 group-hover:opacity-100 p-1 rounded text-muted hover:text-danger transition-[color,background-color,border-color,box-shadow,opacity]"
                 >
                   <Trash2 size={13} />
@@ -119,34 +108,17 @@ export function DailyNotesPanel() {
         </div>
       </Card>
 
-      <Card
-        title={selected}
-        subtitle={selectedFile ? undefined : t("daily.newNoteHint")}
-        className="md:col-span-2"
-        actions={
-          <Button variant="primary" size="sm" loading={saveMutation.isPending} onClick={() => saveMutation.mutate()}>
-            <Save size={14} /> {t("common:save")}
-          </Button>
-        }
-      >
-        <textarea
-          value={content}
-          onChange={(e) => setContent(e.target.value)}
-          rows={16}
-          placeholder={t("daily.placeholder")}
-          className="w-full bg-elevated border border-input rounded-md px-3 py-2 text-sm text-foreground font-mono outline-none focus:border-ring resize-y"
-        />
-        <p className="mt-2 text-[11px] text-muted">
-          {t("daily.retentionHint", { days: retentionDays })}
-        </p>
-      </Card>
+      <div className="md:col-span-2">
+        <NoteEditor key={selected} path={eventPath(selected)} title={selected}
+          placeholder={t("daily.placeholder")} hint={t("daily.retentionHint", { days: retentionDays })} />
+      </div>
 
       <ConfirmDialog
         open={pendingDelete !== null}
         onClose={() => setPendingDelete(null)}
         onConfirm={() => pendingDelete && deleteMutation.mutate(pendingDelete)}
         title={t("daily.deleteTitle")}
-        message={t("daily.deleteConfirm", { date: pendingDelete?.match(EVENT_PATH_RE)?.[1] ?? "" })}
+        message={t("daily.deleteConfirm", { date: pendingDelete?.path.match(EVENT_PATH_RE)?.[1] ?? "" })}
         confirmText={t("common:delete")}
         cancelText={t("common:cancel")}
         danger

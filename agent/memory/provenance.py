@@ -15,10 +15,16 @@ from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_va
 
 
 class MemoryOrigin(BaseModel):
-    """对话材料窗口或 AI 记录的执行会话；不表示逐字引用或用户确认。"""
+    """对话材料、已核对原文的引句、AI 记录会话或事件便签分段的来源。"""
 
-    kind: Literal["conversation_summary", "agent_note"]
+    kind: Literal["conversation_summary", "agent_note", "event_note"]
     scope: str
+    file_path: str = ""
+    file_revision: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
+    part: int = Field(default=0, ge=0)
+    quote: str = Field(default="", max_length=200)
+    role: Literal["", "user", "assistant"] = ""
+    message_hash: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
     message_ids: list[Annotated[int, Field(strict=True, gt=0)]] = Field(default_factory=list)
     capture_key: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
     started_at: float = Field(default=0, ge=0, lt=253402300800, allow_inf_nan=False)

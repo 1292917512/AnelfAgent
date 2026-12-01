@@ -18,8 +18,8 @@ idle 空闲调度（ScheduleMode.IDLE）：计数维度是"距上次思考的连
 不打断对话节奏。同任务排队经 _task_inflight 去重（排队里同一种任务只允许一条）。
 
 Model Experience:
-- 模型看到：自主决策与空闲调度共用反思任务，决策原因追加在任务指令尾部。
-- token 影响：空闲调度可增加反思调用，与自主决策共用冷却和去重。
+- 模型看到：日期便签提炼按段读取完整正文，结果沿用事件记忆和文件出处；自主决策与空闲调度共用反思任务，决策原因追加在任务指令尾部。
+- token 影响：每段最多 8000 字，长便签增加独立提炼调用；空闲调度可增加反思调用，与自主决策共用冷却和去重。
 - KV Cache 影响：不改变稳定前缀，extra_note 为尾部追加。
 """
 
@@ -31,12 +31,12 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from agent.memory.memory_types import MemoryEntry, MemoryType
+from agent.llm.response_parsing import clean_internal_output
+from agent.memory.memory_types import MemoryType
 from agent.memory.self_profile import PROFILE_MEMORY_IMPORTANCE
 from agent.mind.recall import coordinator
 from agent.task import history as task_history
 from agent.task.executor import TaskExecutor
-from agent.task.executor import _clean_llm_output as _clean_llm
 from agent.task.model import TaskDefinition, TaskResult
 from agent.task.reflection import SELF_REFLECTION_TASK, reflection_cooldown_reason
 from agent.task.registry import TaskRegistry
@@ -133,17 +133,6 @@ _ENTITY_ANALYSIS_PROMPT = (
 )
 
 
-_EVENT_DISTILL_PROMPT = (
-    "以下是一天的事件便签内容，即将超过保留期被归档删除。\n"
-    "请提取其中值得长期保留的事实、事件、约定、里程碑，"
-    "以要点列表输出（每行一个要点，简洁具体，保留关键时间与对象）。\n"
-    "若没有长期保留价值的内容，只输出一个字：无。不要输出任何其他解释。\n\n"
-    "【日期】{date}\n【便签内容】\n{content}"
-)
-
-# 单次提炼送入 LLM 的便签内容上限（超出截断，避免上下文膨胀）
-_DISTILL_MAX_CHARS = 8000
-
 # 每次心跳维护最多归档的过期便签数（避免阻塞心跳）
 _ARCHIVE_MAX_PER_TICK = 2
 
@@ -169,6 +158,7 @@ class HeartbeatEngine:
         self._seed_declared_schedules()
         self.executor = TaskExecutor(mind, memory)
         self._total_ticks: int = 0
+        self._event_archive_after = ""
         self._task_failures: Dict[str, int] = {}
         # 定时任务连续失败达上限后的"今日放弃"台账（任务名 → 放弃日期）：
         # 替代旧的"放弃即标记今日已跑"写法——标记已不存于调度配置，
@@ -987,117 +977,28 @@ class HeartbeatEngine:
         提炼失败时保留文件，下次心跳重试。
         """
         from agent.memory import notes as notes_mod
+        from agent.memory.event_archive import archive_event_note
         from core.config import get_config_bool, get_config_int
 
+        deleted = await asyncio.to_thread(notes_mod.finish_interrupted_event_archives)
         retention = get_config_int("notes_events_retention_days", 30)
         expired = notes_mod.list_expired_events(retention)
-        if not expired:
-            return
-
+        # 移动维护窗口，让连续失败的最老便签也给后续文件留出处理机会。
+        start = next((i for i, note in enumerate(expired) if note.date > self._event_archive_after), 0)
         distill = get_config_bool("notes_events_distill_enabled", True)
-        deleted = False
-        for note in expired[:_ARCHIVE_MAX_PER_TICK]:
+        for note in (expired[start:] + expired[:start])[:_ARCHIVE_MAX_PER_TICK]:
+            self._event_archive_after = note.date
             try:
-                content = notes_mod.read_memory_file(note.path)
-                if distill and content.strip():
-                    distilled = await self._distill_event_note(note.date, content)
-                    if distilled is None:
-                        continue
-                    if distilled:
-                        await self._store_distilled_event(note.date, distilled)
-                        hb_log.append_entry(f"[事件归档] {note.date}: 提炼 {len(distilled)} 字要点，文件已删除")
-                    else:
-                        hb_log.append_entry(f"[事件归档] {note.date}: 无长期价值，文件已删除")
-                else:
-                    hb_log.append_entry(f"[事件归档] {note.date}: 文件已删除")
-                notes_mod.delete_memory_file(note.path)
+                if not await archive_event_note(note, self.memory, reflect=self.mind.reflect if distill else None):
+                    continue
                 deleted = True
+                hb_log.append_entry(f"[事件归档] {note.date}: 文件已删除")
                 log(f"过期日期便签已归档: {note.path}", tag="心跳")
             except Exception as exc:
                 log(f"日期便签归档失败 {note.path}: {exc}", "WARNING", tag="心跳")
 
         if deleted:
             await self._resync_file_index()
-
-    async def _distill_event_note(self, note_date: str, content: str) -> Optional[str]:
-        """提炼日期便签的长期价值要点。
-
-        返回要点文本；无保留价值返回空字符串；提炼失败返回 None（调用方保留文件重试）。
-        """
-        prompt = _EVENT_DISTILL_PROMPT.replace("{date}", note_date).replace("{content}", content[:_DISTILL_MAX_CHARS])
-        try:
-            raw = await self.mind.reflect(
-                [{"role": "user", "content": f"[系统任务 - events_archive]\n{prompt}"}],
-                options={"temperature": 0.3},
-            )
-        except Exception as exc:
-            log(f"日期便签提炼失败 {note_date}: {exc}", "WARNING", tag="心跳")
-            return None
-        text = _clean_llm(raw)
-        if not text or text.startswith("无"):
-            return ""
-        return text
-
-    async def _store_distilled_event(self, note_date: str, distilled: str) -> None:
-        """将提炼要点写入数据库长期记忆（自动进入 cognee 投影队列）。
-
-        经 LLM 去重裁决：auto_capture 可能已从原始对话提取过相同事实，
-        直接写入会产生重复（语义重复 skip / 事实演进 update / 无重复 store）。
-        """
-        store = self.memory.memory_store
-        if not store:
-            return
-        content = f"[{note_date} 事件归档]\n{distilled}"
-        tags = ["type:event", f"date:{note_date}"]
-        try:
-            from agent.memory import metrics
-            from agent.memory.dedup import (
-                apply_update,
-                gather_dedup_candidates,
-                judge_write,
-            )
-
-            candidates = await gather_dedup_candidates(store, self.memory.embedder, content)
-            decision = await judge_write(content, candidates, tags=tags)
-            action = decision.get("action", "store")
-            metrics.incr(f"write.dedup_llm_{action}")
-            if action == "skip":
-                log(f"事件归档去重: {note_date} 已有等价记忆，跳过", "DEBUG", tag="心跳")
-                return
-            if action == "update" and decision.get("target_id"):
-                updated = await apply_update(
-                    store,
-                    int(decision["target_id"]),
-                    str(decision.get("content") or content),
-                    tags,
-                    actor="heartbeat_distill",
-                    expected_version=decision.get("expected_version"),
-                )
-                if updated is not None:
-                    return
-            if action == "merge" and decision.get("target_ids"):
-                keep_id = await store.merge_memories(
-                    [int(i) for i in decision["target_ids"]],
-                    str(decision.get("content") or content),
-                    actor="heartbeat_distill",
-                )
-                if keep_id:
-                    return
-        except Exception as exc:
-            log(f"事件归档去重裁决失败，直接写入: {exc}", "DEBUG", tag="心跳")
-        entry = MemoryEntry(
-            memory_type=MemoryType.EPISODIC,
-            content=content,
-            source="events_archive",
-            tags=tags,
-            importance=0.6,
-            # 日期便签归档天然是一次性事件：带上时间语义让超期后按过去时转述
-            metadata={"temporal_scope": "episode", "activity_date": note_date},
-        )
-        await store.add(entry, actor="heartbeat_distill")
-        from agent.memory.embedding import wake_embedding_worker
-
-        wake_embedding_worker()
 
     async def _resync_file_index(self) -> None:
         """增量同步文件索引：周期维护与归档删除后共用（hash 比对，未变文件零写入）。"""
@@ -1165,7 +1066,7 @@ class HeartbeatEngine:
             analysis_messages,
             options={"temperature": self.config.analysis_temperature},
         )
-        content = _clean_llm(raw)
+        content = clean_internal_output(raw)
         if not content:
             return None
 

@@ -156,7 +156,7 @@ class TestActionMapping:
         _patch(monkeypatch, {"relation": _relation("covered"), "target": _target("1")})
 
         decision = await dedup.judge_write("喜欢下雨天", _CANDIDATES)
-        assert decision == {"action": "skip", "target_id": 1}
+        assert decision == {"action": "skip", "target_id": 1, "expected_version": _CANDIDATES[0].version}
 
     async def test_evolution_to_update(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch(

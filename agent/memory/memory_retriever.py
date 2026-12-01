@@ -5,7 +5,7 @@
 tools.recall 主动召回保持一致的搜索范围。
 
 Model Experience（召回归属标注）:
-- 模型看到什么：main:hub 由逐轮 provider 提供，不进入召回快照；
+- 模型看到什么：画像来自主身份的权威正文，普通记忆另带出处与披露标记；main:hub 由逐轮 provider 提供，不进入召回快照；
   每条召回记忆行首的归属标注（称呼[uid:xxx] / [group_id:xxx]，
   与会话消息 [uid:] 标签同构）+ 记忆召回块头的归属确认提示（先确认记忆
   涉及谁再下定论，uid 不符不张冠李戴）
@@ -32,7 +32,6 @@ from .embedding import Embedder
 from .hub import HUB_TAG
 from .memory_store import MemoryStore
 from .memory_types import (
-    MemoryEntry,
     MemorySearchResult,
     MemoryType,
     RetrievalPlan,
@@ -94,10 +93,12 @@ class MemoryRetriever:
         store: MemoryStore,
         embedder: Embedder,
         *,
+        profile_reader: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
         top_k: int = DEFAULT_TOP_K,
         min_score: float = DEFAULT_MIN_SCORE,
     ) -> None:
         self._store = store
+        self._profile_reader = profile_reader
         self._embedder = embedder
         self._top_k = top_k
         self._min_score = min_score
@@ -480,83 +481,39 @@ class MemoryRetriever:
                     task.cancel()
             await asyncio.gather(*owned, return_exceptions=True)
 
-    @staticmethod
-    async def _resolve_scope_alias(scope: str) -> str:
-        """将 scope 解析到 primary（若存在 alias）。"""
-        try:
-            from agent.runtime.singleton import get_runtime
-            rt = get_runtime()
-            if rt is None:
-                return scope
-            sqlite = rt.data_center.sqlite
-            scope_type = "user" if scope.startswith("user_") else "group"
-            scope_id = scope.split("_", 1)[1] if "_" in scope else scope
-            primary = await sqlite.resolve_alias(scope_type, scope_id)
-            if primary:
-                return f"{primary[0]}_{primary[1]}"
-        except Exception:
-            log("_resolve_scope_alias 异常已忽略", "DEBUG")
-        return scope
-
     async def _load_entity_profiles(self, scopes: List[str], focus: str = "") -> List[Dict]:
-        """加载多个实体的画像记忆，按 scope 分组标注。
-
-        多个 alias 指向同一 primary 时自动去重，仅加载一次；
-        各 scope 的画像读取互相独立，并发执行避免串行 DB 往返。
-        """
-        if not scopes:
-            return []
-        primaries = await asyncio.gather(*(self._resolve_scope_alias(s) for s in scopes))
-        resolved_map: dict[str, str] = {}
-        for scope, primary in zip(scopes, primaries, strict=False):
-            if primary not in resolved_map:
-                resolved_map[primary] = scope
-
-        async def _load_one(primary_scope: str) -> Tuple[str, str, List[MemoryEntry]]:
-            """加载单个实体的画像条目，返回 (primary_scope, source, entries)。"""
-            entity_id = primary_scope.split("_", 1)[1] if "_" in primary_scope else primary_scope
-            if not entity_id:
-                return primary_scope, "", []
-            source = f"entity_{entity_id}"
-            entries = await self._store.list_recent(
-                limit=2, memory_type=MemoryType.ENTITY, source=source,
-            )
-            if not entries:
-                tag = f"user:{entity_id}" if primary_scope.startswith("user_") else f"group:{entity_id}"
-                entries = await self._store.search_by_tags([tag], limit=3)
-            return primary_scope, source, [entry for entry in entries if HUB_TAG not in entry.tags]
-
-        loaded = await asyncio.gather(*(_load_one(p) for p in resolved_map))
-
+        """按主库身份取画像，同一主身份只装配一次，普通事实沿用常规召回路径。"""
+        from agent.messages import build_scope_id, parse_entity_scope
         from core.sanitizer import sanitize_for_context
         from core.tags import tag_label
 
-        query = PassageQuery.from_text(focus)
-
-        def profile_order(item: tuple[str, str, list[MemoryEntry]]) -> tuple[int, str]:
-            scope, _, entries = item
-            return -query.score("\n".join([scope, *(entry.content for entry in entries)])), scope
-
-        messages: List[Dict] = []
-        loaded_count = 0
-        for primary_scope, source, entries in sorted(loaded, key=profile_order):
-            if not entries:
-                continue
-            entity_id = primary_scope.split("_", 1)[1] if "_" in primary_scope else primary_scope
-            scope_label = tag_label("uid" if primary_scope.startswith("user_") else "group_id", entity_id)
-            body = "\n---\n".join(render_profile_excerpt(e.content, query, f"get_memory(memory_id={e.id})") for e in entries)
-            messages.append({
-                "role": "system",
-                "content": sanitize_for_context(
-                    f"[系统注入·人物画像] {scope_label} 的画像信息：\n{body}"
-                ),
-            })
-            loaded_count += len(entries)
-            log(f"实体画像加载: {source} ({len(entries)} 条)", "DEBUG", tag="思维")
-
-        if not messages:
+        reader = self._profile_reader
+        if reader is None:
             return []
-        log(f"实体画像注入: {len(scopes)} 个 scope, {loaded_count} 条画像", tag="思维")
+        identities: set[tuple[str, str]] = set()
+        for scope in scopes:
+            kind, adapter, base_id, _ = parse_entity_scope(scope)
+            if kind and base_id:
+                identities.add((kind, build_scope_id(adapter, base_id)))
+
+        async def read(kind: str, scope_id: str) -> dict[str, Any]:
+            try:
+                return await reader(kind, scope_id)
+            except Exception as exc:
+                log(f"读取实体画像失败: {kind}/{scope_id}: {exc}", "DEBUG", tag="记忆")
+                return {}
+
+        profiles = await asyncio.gather(*(read(*identity) for identity in sorted(identities)))
+        unique = {(p["scope_type"], p["scope_id"]): p["personality"] for p in profiles if p.get("personality")}
+        query = PassageQuery.from_text(focus)
+        messages: list[Dict] = []
+        for (kind, scope_id), content in sorted(unique.items(), key=lambda item: (-query.score(item[1]), item[0])):
+            label = tag_label("uid" if kind == "user" else "group_id", scope_id)
+            pointer = f"get_entity_profile(scope_type={kind!r}, scope_id={scope_id!r})"
+            excerpt = render_profile_excerpt(content, query, pointer)
+            messages.append({"role": "system", "content": sanitize_for_context(
+                f"[系统注入·人物画像] {label} 的画像信息：\n{excerpt}"
+            )})
         return messages
 
     async def load_relation_snippets(
@@ -882,7 +839,7 @@ class MemoryRetriever:
         relations: List[str] = []
         if node_keys:
             try:
-                edges = await self._store.graph.edges_for_scopes(node_keys[:6], limit=10)
+                edges = await self._store.graph.edges_for_scopes(node_keys[:6], limit=10, record_access=False)
                 relations = [format_triple(e) for e in edges]
             except Exception:
                 relations = []

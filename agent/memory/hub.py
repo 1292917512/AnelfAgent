@@ -33,14 +33,10 @@ _INJECT_HEADER = "[主标签记忆] 索引中枢与工作窗口"
 async def get_hub_entry(store: "MemoryStore") -> Optional[MemoryEntry]:
     """读取主标签记忆条目（不存在返回 None，异常静默降级）。"""
     try:
-        entries = await store.search_by_tags([HUB_TAG], limit=1)
+        return await store.find_permanent([HUB_TAG])
     except Exception as exc:
         log(f"主标签记忆读取失败: {exc}", "DEBUG", tag="记忆")
         return None
-    for entry in entries:
-        if entry.memory_type == MemoryType.PERMANENT:
-            return entry
-    return None
 
 
 async def ensure_hub(store: "MemoryStore") -> bool:
@@ -48,8 +44,6 @@ async def ensure_hub(store: "MemoryStore") -> bool:
 
     幂等；由心跳维护段周期性调用兜底（AI 侧误操作的自愈通道）。
     """
-    if await get_hub_entry(store) is not None:
-        return False
     try:
         entry = MemoryEntry(
             memory_type=MemoryType.PERMANENT,
@@ -57,7 +51,9 @@ async def ensure_hub(store: "MemoryStore") -> bool:
             tags=list(HUB_TAGS),
             importance=1.0,
         )
-        await store.add(entry, actor="system")
+        _, created = await store.get_or_add_permanent(entry, [HUB_TAG], actor="system")
+        if not created:
+            return False
         from .embedding import wake_embedding_worker
         wake_embedding_worker()
         log("主标签记忆骨架已创建", "INFO", tag="记忆")

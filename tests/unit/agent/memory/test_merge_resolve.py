@@ -324,3 +324,86 @@ class TestAudit:
         actions = {a["action"]: a["actor"] for a in audit}
         assert actions.get("archive") == "tool:forget"
         assert actions.get("restore") == "tool:restore"
+
+async def test_late_access_does_not_revive_merged_record(store):
+    keep = await store.add(_entry("current account"))
+    drop = await store.add(_entry("retiredword"))
+    assert await store.merge_into_keep(keep, [drop]) == keep
+    await store.record_access([drop])
+    assert (await store.get(drop)).importance == 0
+    assert not await store.search_fts("retiredword")
+
+
+async def test_tombstone_pointer_and_privacy_survive_purge(store):
+    await store.add(_entry("unrelated"))
+    secret = _entry("uniquephrase")
+    secret.metadata = {"sensitivity": "secret"}
+    secret.tags = ["topic:private-marker"]
+    mid = await store.add(secret)
+    assert await store.archive_memory(mid)
+    db = await store._get_db()
+    async with store._tx(db):
+        await db.execute("UPDATE memories_archive SET archived_at_ns=1 WHERE id=?", (mid,))
+    assert await store.purge_archived_memories(older_than_days=1) == 1
+    for expected in ("secret", "unknown"):
+        hit, = await store.search_forgotten("uniquephrase")
+        pointer = (await store.resolve(mid))["row"]
+        assert hit["id"] == pointer["memory_id"] == mid
+        for item in (hit, pointer):
+            assert item["tags"] == [] and item["reason"] == ""
+            assert item["sensitivity"] == expected and item["gist_withheld"] and "gist" not in item
+        async with store._tx(db):
+            await db.execute("UPDATE memories_tombstone SET sensitivity=NULL WHERE memory_id=?", (mid,))
+
+
+async def test_clear_rolls_back_data_and_derived_state_on_index_failure(store, monkeypatch) -> None:
+    store.set_cognee_projection_enabled(True)
+    mid = await store.add(_entry("removalprobe"))
+    permanent = await store.add(_entry("keep permanent", memory_type=MemoryType.PERMANENT))
+    db = await store._get_db()
+
+    async def queue():
+        return [tuple(row) for row in await (await db.execute(
+            "SELECT entry_id, operation, status FROM cognee_sync_queue ORDER BY id"
+        )).fetchall()]
+
+    before_queue, before_audit = await queue(), await store.list_audit(memory_id=mid)
+
+    async def fail(db, ids):
+        raise RuntimeError("index unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store._conn, "fts_delete_memories", fail)
+        with pytest.raises(RuntimeError, match="index unavailable"):
+            await store.clear()
+    assert (await store.get(mid)).content == "removalprobe"
+    assert await store.search_fts("removalprobe")
+    assert await store.list_audit(memory_id=mid) == before_audit and await queue() == before_queue
+    assert await store.clear() == 1
+    assert await store.get(mid) is None and await store.get(permanent)
+    assert not await store.search_fts("removalprobe")
+    assert (mid, "delete", "pending") in await queue()
+
+
+async def test_merge_holds_sqlite_writer_lock_after_checking_candidates(store, monkeypatch):
+    import sqlite3
+
+    keep = await store.add(_entry("retained word"))
+    drop = await store.add(_entry("earlier word"))
+    db = await store._get_db()
+    execute = db.execute
+    checked = False
+
+    async def check_competing_connection(query, args=()):
+        nonlocal checked
+        if query.startswith("UPDATE memories SET content=?, importance=?, metadata_json=?"):
+            with sqlite3.connect(store._db_path, timeout=0) as other:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    other.execute("BEGIN IMMEDIATE")
+            checked = True
+        return await execute(query, args)
+
+    monkeypatch.setattr(db, "execute", check_competing_connection)
+    assert await store.merge_into_keep(keep, [drop]) == keep and checked
+    assert await store.merge_into_keep(drop, [keep]) is None
+    assert (await store.resolve(drop))["entry"].id == keep

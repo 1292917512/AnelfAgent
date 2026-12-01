@@ -27,6 +27,7 @@ export interface GraphEdge {
   verification: GraphVerification;
   revision: string;
   source_memory_id: number | null;
+  sensitivity?: string;
   origin: string;
   metadata: Record<string, unknown>;
   created: number;

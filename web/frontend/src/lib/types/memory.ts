@@ -297,7 +297,11 @@ export interface RecallTestPlan {
 }
 
 export interface MemoryOrigin {
-  kind: "conversation_summary" | "agent_note";
+  kind: "conversation_summary" | "agent_note" | "event_note";
+  file_path?: string;
+  part?: number;
+  quote?: string;
+  role?: "user" | "assistant";
   scope: string;
   message_ids?: number[];
   started_at?: number;
@@ -331,7 +335,8 @@ export interface RecallTestItem {
 }
 
 export interface RecallTestForgotten {
-  id: string;
+  id: number;
+  gist_withheld?: boolean;
   kind?: string;
   score?: number;
   content?: string;
@@ -428,7 +433,13 @@ export interface ConvScope {
   [key: string]: unknown;
 }
 
+export interface NoteSnapshot {
+  content: string;
+  revision: string;
+}
+
 export interface MemoryFileInfo {
+  revision?: string;
   path: string;
   lines: string;
   size: string;

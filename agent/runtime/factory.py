@@ -41,6 +41,7 @@ def create_mind(runtime: AgentRuntime) -> Mind:
     from agent.context.compressor import ContextCompressor
     from agent.heartbeat.engine import HeartbeatEngine
     from agent.memory.memory_retriever import MemoryRetriever
+    from agent.memory.profiles import ProfileWriter
     from agent.mind.background.routing import on_task_alert, on_task_unclaimed
     from agent.mind.background.tasks import BackgroundTaskRegistry
     from agent.mind.llm_invoker import ModelInvoker
@@ -72,7 +73,9 @@ def create_mind(runtime: AgentRuntime) -> Mind:
     skill_matcher = SkillMatcher(skill_store, embedder)
     runtime.skills = SkillRuntime(skill_store, skill_matcher, SkillCurator(skill_store, skill_matcher.index))
     background_tasks = BackgroundTaskRegistry(loop=loop)
-    retriever = MemoryRetriever(memory_store, embedder) if memory_store else None
+    retriever = MemoryRetriever(
+        memory_store, embedder, profile_reader=ProfileWriter(everything_data, memory_store).read,
+    ) if memory_store else None
     runtime.retriever = retriever
     if retriever is not None and runtime.llm_manager is not None:
         rerank_client = runtime.llm_manager.get_media_client("rerank")

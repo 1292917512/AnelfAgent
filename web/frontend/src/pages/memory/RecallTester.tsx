@@ -211,7 +211,7 @@ export function RecallTester({ preset = "all" }: { preset?: "all" | "cognee" }) 
                   <Badge variant="danger">{t("recall.forgotten")}</Badge>
                   {result.forgotten.map((item) => (
                     <p key={String(item.id)} className="rounded-md border border-border border-dashed bg-elevated p-2 text-xs text-muted break-words">
-                      [{item.kind ?? "archived"}] {item.content ?? item.gist ?? ""}
+                      <code>mem:{item.id}</code> · {t(item.kind === "tombstone" ? "recall.purged" : "recall.restorable")} · {item.gist_withheld ? t("recall.gistWithheld") : item.content ?? item.gist}
                     </p>
                   ))}
                 </div>

@@ -16,6 +16,9 @@ STATUSES = frozenset({"pending", "verified", "disputed", "rejected"})
 
 def status(edge: dict[str, Any]) -> str:
     """没有核验记录的历史关系保持待核验，不从来源或高分推断真伪。"""
+    effective = edge.get("verification")
+    if isinstance(effective, str) and effective in STATUSES:
+        return effective
     metadata = edge.get("metadata")
     record = metadata.get("verification") if isinstance(metadata, dict) else None
     value = record.get("status") if isinstance(record, dict) else None

@@ -40,6 +40,7 @@ from .store._shared import (
     merged_redirect_target,
     parse_metadata_json,
     row_to_entry,
+    tombstone_disclosure,
 )
 from .store._shared import (
     get_memory_config_value as _get_memory_config_value,
@@ -258,40 +259,78 @@ class MemoryStore(BaseEntity):
         （migrated=0 仅标识需要导出到便签的历史遗留行）。
         """
         db = await self._get_db()
+        async with self._tx(db):
+            row_id = await self._insert_entry(db, entry, actor)
+        log(f"📝 记忆写入 [{entry.memory_type.value}] id={row_id}", tag="思维")
+        return row_id
+
+    async def _insert_entry(self, db: aiosqlite.Connection, entry: MemoryEntry, actor: str) -> int:
+        """在调用方持有的事务中同时提交正文、索引、审计与投影。"""
         ts_ns = int(entry.timestamp * 1e9) if entry.timestamp else int(time.time() * 1e9)
         blob = pack_embedding(entry.embedding) if entry.embedding else None
         tags_json = json.dumps(entry.tags, ensure_ascii=False)
-        async with self._tx(db):
-            cursor = await db.execute(
-                "INSERT INTO memories"
-                "(type, content, source, importance, ts_ns, metadata_json, embedding_blob, tags_json, access_count, last_accessed_ns, migrated) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,1)",
-                (
-                    entry.memory_type.value,
-                    entry.content,
-                    entry.source,
-                    entry.importance,
-                    ts_ns,
-                    json.dumps(entry.metadata, ensure_ascii=False),
-                    blob,
-                    tags_json,
-                    entry.access_count,
-                    int(entry.last_accessed * 1e9),
-                ),
-            )
-            row_id = cursor.lastrowid or 0
-            await self._conn.vec_upsert_memory(db, row_id, blob)
-            await self._conn.fts_upsert_memory(db, row_id, entry.content)
-            await self._record_audit(db, row_id, "add", entry.content[:80], actor=actor)
-            await self._cognee.enqueue_sync(
-                db,
-                row_id,
-                "upsert",
-                entry_projection_payload(entry, row_id),
-            )
-        tag_hint = f" tags={entry.tags}" if entry.tags else ""
-        log(f"📝 记忆写入 [{entry.memory_type.value}] id={row_id}{tag_hint}: {entry.content[:50]}", tag="思维")
+        cursor = await db.execute(
+            "INSERT INTO memories"
+            "(type, content, source, importance, ts_ns, metadata_json, embedding_blob, tags_json, access_count, last_accessed_ns, migrated) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,1)",
+            (
+                entry.memory_type.value,
+                entry.content,
+                entry.source,
+                entry.importance,
+                ts_ns,
+                json.dumps(entry.metadata, ensure_ascii=False),
+                blob,
+                tags_json,
+                entry.access_count,
+                int(entry.last_accessed * 1e9),
+            ),
+        )
+        row_id = cursor.lastrowid or 0
+        await self._conn.vec_upsert_memory(db, row_id, blob)
+        await self._conn.fts_upsert_memory(db, row_id, entry.content)
+        await self._record_audit(db, row_id, "add", entry.content[:80], actor=actor)
+        await self._cognee.enqueue_sync(
+            db,
+            row_id,
+            "upsert",
+            entry_projection_payload(entry, row_id),
+        )
         return row_id
+
+    @staticmethod
+    async def _matching_permanent(db: aiosqlite.Connection, tags: list[str]) -> MemoryEntry | None:
+        from .hub import HUB_SKELETON, HUB_TAG
+
+        if not tags:
+            return None
+        predicate = " AND ".join("EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value=?)" for _ in tags)
+        # 同一目录存在多份旧 hub 时保留原 ID，优先呈现有人维护过的正文。
+        order = "(content=?) ASC, " if HUB_TAG in tags else ""
+        params = [*tags, HUB_SKELETON] if HUB_TAG in tags else tags
+        row = await (await db.execute(
+            f"SELECT {_MEM_COLUMNS} FROM memories WHERE type='permanent' AND importance>0 AND {predicate} "
+            f"ORDER BY {order}ts_ns DESC, id DESC LIMIT 1", params,
+        )).fetchone()
+        return row_to_entry(row) if row else None
+
+    async def find_permanent(self, tags: list[str]) -> MemoryEntry | None:
+        return await self._matching_permanent(await self._get_db(), tags)
+
+    async def get_or_add_permanent(
+        self, entry: MemoryEntry, tags: list[str], *, actor: str,
+    ) -> tuple[MemoryEntry, bool]:
+        """在同一写事务中选定永久条目或创建它，已有条目交由调用方按版本编辑。"""
+        if entry.memory_type != MemoryType.PERMANENT:
+            raise ValueError("需要永久记忆")
+        db = await self._get_db()
+        async with self._tx(db):
+            await db.execute("BEGIN IMMEDIATE")
+            existing = await self._matching_permanent(db, tags)
+            if existing is not None:
+                return existing, False
+            entry.id = await self._insert_entry(db, entry, actor)
+        return entry, True
 
     async def get(self, memory_id: int) -> Optional[MemoryEntry]:
         db = await self._get_db()
@@ -436,7 +475,7 @@ class MemoryStore(BaseEntity):
             from .embedding import wake_embedding_worker
 
             wake_embedding_worker()
-        log(f"📝 记忆更新 [{entry.memory_type.value}] id={entry.id}: {entry.content[:50]}", tag="思维")
+        log(f"📝 记忆更新 [{entry.memory_type.value}] id={entry.id}", tag="思维")
         return True
 
     async def delete(
@@ -494,30 +533,25 @@ class MemoryStore(BaseEntity):
     ) -> int:
         """清除记忆。默认跳过 permanent 类型。"""
         db = await self._get_db()
-        select_sql = "SELECT id FROM memories"
-        select_params: tuple[Any, ...] = ()
+        sql = "DELETE FROM memories"
+        params: tuple[str, ...] = ()
         if memory_type:
-            select_sql += " WHERE type=?"
-            select_params = (memory_type.value,)
-            delete_sql = "DELETE FROM memories WHERE type=?"
-            delete_params: tuple[Any, ...] = select_params
-        elif include_permanent:
-            delete_sql = "DELETE FROM memories"
-            delete_params = ()
-        else:
-            select_sql += " WHERE type != ?"
-            select_params = (MemoryType.PERMANENT.value,)
-            delete_sql = "DELETE FROM memories WHERE type != ?"
-            delete_params = select_params
-        ids_cursor = await db.execute(select_sql, select_params)
-        memory_ids = [int(row["id"]) for row in await ids_cursor.fetchall()]
+            sql += " WHERE type=?"
+            params = (memory_type.value,)
+        elif not include_permanent:
+            sql += " WHERE type != ?"
+            params = (MemoryType.PERMANENT.value,)
         async with self._tx(db):
-            cursor = await db.execute(delete_sql, delete_params)
-            await self._conn.vec_delete_memories(db, memory_ids)
-            await self._conn.fts_delete_memories(db, memory_ids)
-            for memory_id in memory_ids:
+            cursor = await db.execute(f"{sql} RETURNING id", params)
+            ids = [int(row[0]) for row in await cursor.fetchall()]
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                await self._conn.vec_delete_memories(db, batch)
+                await self._conn.fts_delete_memories(db, batch)
+            for memory_id in ids:
+                await self._record_audit(db, memory_id, "delete", actor="clear", required=True)
                 await self._cognee.enqueue_sync(db, memory_id, "delete")
-        return cursor.rowcount or 0
+        return len(ids)
 
     # ------------------------------------------------------------------
     # 审计（事件流只追加：谁改了哪条、何时、因何）
@@ -685,7 +719,8 @@ class MemoryStore(BaseEntity):
                 f"UPDATE memories SET access_count = access_count + 1, last_accessed_ns = ?, "
                 f"importance = CASE WHEN type != 'permanent' "
                 f"THEN MIN(1.0, importance + 0.02) ELSE importance END "
-                f"WHERE id IN ({placeholders})",
+                f"WHERE importance>0 AND json_extract(metadata_json, '$.merged_into') IS NULL "
+                f"AND id IN ({placeholders})",
                 (now_ns, *memory_ids),
             )
 
@@ -967,25 +1002,25 @@ class MemoryStore(BaseEntity):
             return 0
         db = await self._get_db()
         cutoff_ns = int((time.time() - older_than_days * 86400) * 1e9)
-        cursor = await db.execute(
-            "SELECT id, type, content, source, tags_json, metadata_json, archived_at_ns, archive_reason "
-            "FROM memories_archive WHERE archived_at_ns < ? AND source != ? "
-            "ORDER BY archived_at_ns LIMIT ?",
-            (cutoff_ns, GOAL_SOURCE, limit),
-        )
-        rows = list(await cursor.fetchall())
-        if not rows:
-            return 0
         if tombstone_max_rows is None:
             from core.config import get_config_int
 
             tombstone_max_rows = int(get_config_int("memory_tombstone_max_rows", 50000))
         now_ns = int(time.time() * 1e9)
         async with self._tx(db):
+            cursor = await db.execute(
+                "DELETE FROM memories_archive WHERE id IN (SELECT id FROM memories_archive "
+                "WHERE archived_at_ns < ? AND source != ? ORDER BY archived_at_ns LIMIT ?) "
+                "RETURNING id, type, content, source, tags_json, metadata_json, archived_at_ns, archive_reason",
+                (cutoff_ns, GOAL_SOURCE, limit),
+            )
+            rows = list(await cursor.fetchall())
+            if not rows:
+                return 0
             await db.executemany(
                 "INSERT INTO memories_tombstone "
                 "(memory_id, type, gist, source, tags_json, purge_reason, "
-                "archived_at_ns, purged_at_ns, redirect_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "archived_at_ns, purged_at_ns, redirect_to, sensitivity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
                         int(r["id"]),
@@ -997,15 +1032,10 @@ class MemoryStore(BaseEntity):
                         int(r["archived_at_ns"]),
                         now_ns,
                         merged_redirect_target(parse_metadata_json(r["metadata_json"])),
+                        parse_metadata_json(r["metadata_json"]).get("sensitivity", "normal"),
                     )
                     for r in rows
                 ],
-            )
-            ids = [int(r["id"]) for r in rows]
-            placeholders = ",".join("?" for _ in ids)
-            await db.execute(
-                f"DELETE FROM memories_archive WHERE id IN ({placeholders})",
-                ids,
             )
             await self._enforce_tombstone_cap(db, tombstone_max_rows)
         log(f"归档清理: 物理删除 {len(rows)} 条超过 {older_than_days} 天的归档记忆（gist 已留墓碑）", tag="思维")
@@ -1284,8 +1314,6 @@ class MemoryStore(BaseEntity):
             if len({str(m.get(key, "")) for m in sources}) > 1:
                 keep.metadata.pop(key, None)
         keep.tags = list(dict.fromkeys(keep.tags + [t for d in drops for t in d.tags] + (extra_tags or [])))
-        keep.importance = max([keep.importance, *[d.importance for d in drops]])
-        keep.access_count += sum(d.access_count for d in drops)
         keep.metadata["merged_from"] = list(
             dict.fromkeys(
                 [i for i in keep.metadata.get("merged_from", []) if isinstance(i, int)]
@@ -1299,12 +1327,21 @@ class MemoryStore(BaseEntity):
 
         db = await self._get_db()
         async with self._tx(db):
-            # 自动维护的候选判断可能早于本次调用，事务内核对整个输入版本。
+            # 锁定后核对整组判断基线。访问计数和重要性独立于正文版本，取提交时的值。
+            await db.execute("BEGIN IMMEDIATE")
+            access_count = 0
+            importance = 0.0
             for candidate in [keep, *drops]:
-                row = await (await db.execute("SELECT version FROM memories WHERE id=?", (candidate.id,))).fetchone()
+                row = await (await db.execute(
+                    "SELECT version, access_count, importance FROM memories WHERE id=? "
+                    "AND importance>0 AND json_extract(metadata_json,'$.merged_into') IS NULL", (candidate.id,),
+                )).fetchone()
                 expected = (expected_versions or {}).get(candidate.id or 0, candidate.version)
                 if row is None or int(row["version"]) != expected:
                     return None
+                access_count += int(row["access_count"])
+                importance = max(importance, float(row["importance"]))
+            keep.access_count, keep.importance = access_count, importance
             await db.execute(
                 "UPDATE memories SET content=?, importance=?, metadata_json=?, tags_json=?, "
                 "access_count=?, version=version+1"
@@ -1401,7 +1438,7 @@ class MemoryStore(BaseEntity):
                 "chain": chain,
             }
         cursor = await db.execute(
-            "SELECT memory_id, type, gist, tags_json, purge_reason, purged_at_ns, redirect_to "
+            "SELECT memory_id, type, gist, tags_json, purge_reason, purged_at_ns, redirect_to, sensitivity "
             "FROM memories_tombstone WHERE memory_id=? ORDER BY purged_at_ns DESC LIMIT 1",
             (current_id,),
         )
@@ -1412,9 +1449,8 @@ class MemoryStore(BaseEntity):
                 "row": {
                     "memory_id": int(row["memory_id"]),
                     "type": str(row["type"]),
-                    "gist": str(row["gist"]),
-                    "tags": json.loads(row["tags_json"] or "[]"),
-                    "reason": str(row["purge_reason"]),
+                    **tombstone_disclosure(row["sensitivity"], row["gist"], json.loads(row["tags_json"] or "[]"),
+                                          str(row["purge_reason"] or "")),
                     "purged_at": row["purged_at_ns"] / 1e9,
                     "redirect_to": (
                         int(row["redirect_to"])
@@ -1675,11 +1711,58 @@ class MemoryStore(BaseEntity):
                 output.append(result)
         return output
 
+    async def has_capture_origin(self, key: str) -> bool:
+        """核对已经随活跃或归档记忆提交的捕获或便签分段出处。"""
+        db = await self._get_db()
+        cursor = await db.execute(
+            "SELECT 1 FROM memories, json_each(memories.metadata_json, '$.origins') AS origin "
+            "WHERE json_extract(origin.value, '$.capture_key')=? "
+            "UNION ALL SELECT 1 FROM memories_archive, "
+            "json_each(memories_archive.metadata_json, '$.origins') AS origin "
+            "WHERE json_extract(origin.value, '$.capture_key')=? LIMIT 1",
+            (key, key),
+        )
+        return await cursor.fetchone() is not None
+
     async def has_duplicate_content(
         self, content: str, *, tags: list[str]
     ) -> bool:
         """检查正文与完整标签集合均相同的重复，不以文字相似度否决新事实。"""
-        return await self._search.has_duplicate_content(content, tags=tags)
+        duplicate = await self.find_duplicate_content(content, tags=tags)
+        return bool(duplicate and duplicate.id and await self.retain_duplicate_origin(duplicate.id, duplicate.version, {}))
+
+    async def find_duplicate_content(self, content: str, *, tags: list[str]) -> MemoryEntry | None:
+        return await self._search.find_duplicate_content(content, tags=tags)
+
+    async def retain_duplicate_origin(self, memory_id: int, version: int, metadata: dict[str, Any]) -> bool:
+        """按判断时所见版本提交出处，只修改元数据，保留并发访问产生的热度。"""
+        from .provenance import merge_metadata
+
+        db = await self._get_db()
+        async with self._tx(db):
+            # 取得 SQLite 写锁使无元数据变化的“已保存”回执也有明确的提交时点。
+            await db.execute("BEGIN IMMEDIATE")
+            entry = await self._fetch_entry(db, memory_id)
+            if (entry is None or entry.version != version or entry.importance <= 0
+                    or merged_redirect_target(entry.metadata) or entry.source == GOAL_SOURCE
+                    or entry.memory_type in (MemoryType.ENTITY, MemoryType.PERMANENT)):
+                return False
+            merged = merge_metadata(entry.metadata, {
+                key: metadata[key] for key in ("origins", "sensitivity") if key in metadata
+            })
+            if merged != entry.metadata:
+                cursor = await db.execute(
+                    "UPDATE memories SET metadata_json=?, version=version+1 WHERE id=? AND version=?",
+                    (json.dumps(merged, ensure_ascii=False), memory_id, version),
+                )
+                if cursor.rowcount != 1:
+                    return False
+                entry.metadata = merged
+                entry.version += 1
+                await self._record_audit(db, memory_id, "update", actor="dedup_origin",
+                                         data={"version": entry.version, "content_changed": False})
+                await self._cognee.enqueue_sync(db, memory_id, "upsert", entry_projection_payload(entry, memory_id))
+            return True
 
     async def search_forgotten(
         self,

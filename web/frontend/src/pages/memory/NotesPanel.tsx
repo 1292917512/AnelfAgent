@@ -5,7 +5,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { memoryApi } from "@/lib/api";
 import type { MemoryFileInfo } from "@/lib/types";
 import { Card } from "@/components/common/Card";
-import { AsyncState } from "@/components/common/AsyncState";
+import { AsyncState, QueryError } from "@/components/common/AsyncState";
 import { ListToolbar } from "@/components/common/ListToolbar";
 import { ConfirmDialog, Button } from "@/components/ui";
 import { cn } from "@/lib/utils";
@@ -27,7 +27,7 @@ export function NotesPanel() {
   const selected = params.get("note") ?? MAIN_NOTE_PATH;
   const select = (path: string) => setParams((current) => { const next = new URLSearchParams(current); next.set("note", path); return next; });
   const [search, setSearch] = useState("");
-  const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<MemoryFileInfo | null>(null);
   const files = useQuery({ queryKey: ["memoryFiles"], queryFn: () => memoryApi.files.list().then((r) => r.data), throwOnError: false });
   const grouped: Record<FileGroup, MemoryFileInfo[]> = { knowledge: [], groups: [], others: [] };
   for (const file of files.data ?? []) {
@@ -36,12 +36,17 @@ export function NotesPanel() {
   }
   const remove = useMutation({
     mutationFn: memoryApi.files.delete,
-    onSuccess: () => { void client.invalidateQueries({ queryKey: ["memoryFiles"] }); setPendingDelete(null); },
+    onSuccess: (_response, file) => {
+      void client.invalidateQueries({ queryKey: ["memoryFiles"] });
+      void client.invalidateQueries({ queryKey: ["note-content", file.path] });
+      setPendingDelete(null);
+    },
+    onError: () => { setPendingDelete(null); void client.invalidateQueries({ queryKey: ["memoryFiles"] }); },
   });
-  const selectedExists = selected === MAIN_NOTE_PATH || files.data?.some((file) => file.path === selected);
   return <AsyncState pending={files.isPending} error={!files.data ? files.error : undefined} retry={() => void files.refetch()}>
     <div className="grid items-start gap-5 lg:grid-cols-[300px_minmax(0,1fr)]">
       <Card title={t("memoryFiles")}>
+        {remove.error && <QueryError compact error={remove.error} title={t("common:requestFailed")} />}
         <ListToolbar search={search} onSearch={setSearch} count={Object.values(grouped).flat().length} />
         <div className="mt-4 max-h-[60vh] overflow-auto">
           <button onClick={() => select(MAIN_NOTE_PATH)} aria-pressed={selected === MAIN_NOTE_PATH}
@@ -55,16 +60,16 @@ export function NotesPanel() {
                 <span className="block truncate text-sm">{file.path.replace(/^memory\//, "")}</span>
                 <span className="text-xs text-muted">{t("nLines", { count: Number(file.lines) })} · {file.size}</span>
               </button>
-              <Button size="icon" variant="ghost" title={t("common:delete")} onClick={() => setPendingDelete(file.path)}><Trash2 size={14} /></Button>
+              <Button size="icon" variant="ghost" disabled={!file.revision} title={t("common:delete")} onClick={() => setPendingDelete(file)}><Trash2 size={14} /></Button>
             </div>)}
           </div>)}
         </div>
       </Card>
-      {selectedExists ? <NoteEditor key={selected} path={selected} /> : <Card title={t("selectFile")}><p className="text-sm text-muted">{t("clickToEdit")}</p></Card>}
+      <NoteEditor key={selected} path={selected} />
     </div>
     <ConfirmDialog open={pendingDelete !== null} onClose={() => setPendingDelete(null)}
       onConfirm={() => { if (pendingDelete) remove.mutate(pendingDelete); }} title={t("deleteFileTitle")}
-      message={t("deleteFileConfirm", { name: pendingDelete?.replace(/^memory\//, "") ?? "" })}
+      message={t("deleteFileConfirm", { name: pendingDelete?.path.replace(/^memory\//, "") ?? "" })}
       confirmText={t("common:delete")} danger loading={remove.isPending} />
   </AsyncState>;
 }

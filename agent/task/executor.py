@@ -18,10 +18,10 @@ Model Experience:
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from agent.llm.response_parsing import clean_internal_output
 from agent.memory.memory_types import MemoryEntry, MemoryType
 from agent.mind.recall import coordinator
 from core.event_bus import EVENT_THINKING_INTROSPECTION, event_bus
@@ -33,13 +33,6 @@ from .model import TaskDefinition, TaskResult, format_task_time
 if TYPE_CHECKING:
     from agent.memory.ports import MemoryHost
     from agent.messages import EntityData
-
-
-def _clean_llm_output(text: str) -> str:
-    """清洗 LLM 输出：移除思维链标签和模型特定 XML 标签。"""
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
-    text = re.sub(r"</?(?:minimax|invoke|parameter)[^>]*>", "", text)
-    return text.strip()
 
 
 class TaskExecutor:
@@ -289,7 +282,7 @@ class TaskExecutor:
                 completion=completion,
                 require_output=True,
             )
-        cleaned = _clean_llm_output(raw)
+        cleaned = clean_internal_output(raw)
         if not task.handoff:
             return cleaned
         # 提取交接块：干净输出走原流程，handoff 持久化供下次注入
@@ -357,7 +350,8 @@ class TaskExecutor:
 
         from agent.memory import metrics
         from agent.memory.dedup import (
-            apply_update,
+            RetainedDuplicate,
+            commit_dedup_target,
             gather_dedup_candidates,
             judge_write,
         )
@@ -371,23 +365,15 @@ class TaskExecutor:
 
         candidates = await gather_dedup_candidates(store, self.memory.embedder, content)
         verdict = await judge_write(content, candidates, tags=result.tags, task_result=True)
+        committed = await commit_dedup_target(store, verdict, content, result.tags, actor=f"task:{result.task_name}")
         action = verdict.get("action", "store")
-        metrics.incr(f"write.dedup_llm_{action}")
-
-        if action == "skip":
+        if isinstance(committed, RetainedDuplicate) or (action == "skip" and not verdict.get("target_id")):
             log(f"任务结果不新增长期记忆: [{result.task_name}] {verdict.get('reason', '已有等价记忆')}", tag="任务")
             return
-        if action == "update" and verdict.get("target_id"):
-            updated = await apply_update(
-                store, int(verdict["target_id"]),
-                str(verdict.get("content") or content), result.tags,
-                actor=f"task:{result.task_name}",
-                expected_version=verdict.get("expected_version"),
-            )
-            if updated is not None:
-                wake_embedding_worker()
-                log(f"任务结果合并更新到记忆 #{updated.id}: [{result.task_name}]", tag="任务")
-                return
+        if committed is not None:
+            wake_embedding_worker()
+            log(f"任务结果合并更新到记忆 #{committed.id}: [{result.task_name}]", tag="任务")
+            return
         if action == "merge" and verdict.get("target_ids"):
             merge_ids = [int(i) for i in verdict["target_ids"]]
             keep_id = await store.merge_memories(

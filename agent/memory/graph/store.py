@@ -6,6 +6,7 @@
 - 自由型：person/topic/project/org/thing/concept 等，承载未入库人物与抽象概念。
 
 边以 (subject, predicate, object) 唯一，重复写入即更新；软删（archived）可恢复。
+模型在动态关系和工具三元组中可见边级私密提示，敏感边增加一个短标签，稳定前缀不变。
 任何变更在同一事务内向 cognee outbox 入队节点级投影（邻域文档先删后加）。
 """
 
@@ -71,6 +72,8 @@ def format_triple(edge: Dict[str, Any]) -> str:
     s_name = f"{s['label']}({s['node_key']})" if s["label"] else s["node_key"]
     o_name = f"{o['label']}({o['node_key']})" if o["label"] else o["node_key"]
     mid = f"{edge['predicate']}│{edge['strength']:.2f}│{verification_status(edge)}"
+    if edge.get("sensitivity") in ("private", "secret"):
+        mid += "│私事"
     if edge["symmetric"]:
         return f"{s_name} ─[{mid}]─ {o_name}"
     return f"{s_name} ─[{mid}]→ {o_name}"
@@ -173,7 +176,11 @@ class GraphStore:
         except (json.JSONDecodeError, TypeError):
             metadata = {}
         keys = row.keys()
+        levels = (metadata.get("source_sensitivity"), row["source_sensitivity"])
+        sensitivity = "secret" if "secret" in levels else "private" if "private" in levels else "normal"
         edge = {
+            "sensitivity": sensitivity,
+            "source_version": row["source_version"],
             "id": int(row["id"]),
             "subject": {
                 "id": int(row["subject_id"]),
@@ -200,14 +207,25 @@ class GraphStore:
             "access_count": int(row["access_count"]) if "access_count" in keys else 0,
             "last_accessed": (row["last_accessed_ns"] / 1e9) if "last_accessed_ns" in keys else 0.0,
         }
-        return {**edge, "verification": verification_status(edge), "revision": revision(edge)}
+        return {**edge, "verification": str(row["effective_verification"]), "revision": revision(edge)}
 
+    _ACTIVE_SOURCE = "m.importance>0 AND json_extract(m.metadata_json,'$.merged_into') IS NULL"
     _EDGE_SELECT = (
         "SELECT e.*, s.node_key AS s_key, s.node_type AS s_type, s.label AS s_label, "
-        "o.node_key AS o_key, o.node_type AS o_type, o.label AS o_label "
+        "o.node_key AS o_key, o.node_type AS o_type, o.label AS o_label, "
+        f"CASE WHEN {_ACTIVE_SOURCE} THEN m.version END AS source_version, "
+        "CASE WHEN json_extract(e.metadata_json,'$.verification.status')='verified' "
+        f"AND e.source_memory_id IS NOT NULL AND NOT COALESCE(({_ACTIVE_SOURCE}),0) THEN 'pending' "
+        "ELSE COALESCE(json_extract(e.metadata_json,'$.verification.status'),'pending') END AS effective_verification, "
+        "CASE WHEN e.source_memory_id IS NULL THEN 'normal' "
+        "WHEN m.id IS NULL AND a.id IS NULL THEN 'private' "
+        "ELSE COALESCE(json_extract(COALESCE(m.metadata_json,a.metadata_json),'$.sensitivity'),'normal') "
+        "END AS source_sensitivity "
         "FROM graph_edges e "
         "JOIN graph_nodes s ON e.subject_id = s.id "
-        "JOIN graph_nodes o ON e.object_id = o.id"
+        "JOIN graph_nodes o ON e.object_id = o.id "
+        "LEFT JOIN memories m ON m.id=e.source_memory_id "
+        "LEFT JOIN memories_archive a ON a.id=e.source_memory_id"
     )
 
     async def _get_node_row(
@@ -324,7 +342,7 @@ class GraphStore:
         if not include_archived:
             sql += " AND e.archived=0 AND s.archived=0 AND o.archived=0"
         if verified_only:
-            sql += " AND json_extract(e.metadata_json, '$.verification.status')='verified'"
+            sql += " AND effective_verification='verified'"
         if predicate:
             sql += " AND e.predicate=?"
             params.append(predicate)
@@ -509,6 +527,7 @@ class GraphStore:
             semantic_changed = previous and any(previous[key] != value for key, value in
                 (("evidence", evidence), ("symmetric", symmetric), ("source_memory_id", source_memory_id)))
             if semantic_changed:
+                metadata.pop("source_sensitivity", None)
                 metadata["verification"] = {"status": "pending", "reason": "关系证据发生变更，须重新核验"}
             if origin != "heartbeat_extract":
                 metadata["maintained"] = True
@@ -590,8 +609,12 @@ class GraphStore:
                     raise ValueError("关系已变化或缺少 expected_revision，请重新查询后核验")
                 if verification == "verified" and not (changes.get("evidence", existing["evidence"]) or existing["source_memory_id"]):
                     raise ValueError("确认关系须提供证据或溯源记忆")
+                if verification == "verified" and existing["source_memory_id"] and existing["source_version"] is None:
+                    raise ValueError("来源记忆已退出活跃库，请复核并更新关系来源")
                 metadata["verification"] = {"status": verification, "reason": verification_reason.strip()[:500],
                                              "actor": actor, "reviewed_at": time.time()}
+                if verification == "verified" and existing["source_version"] is not None:
+                    metadata["verification"]["source_version"] = existing["source_version"]
             elif changes.keys() - {"strength"}:
                 metadata["verification"] = {"status": "pending", "reason": "关系内容发生变更，须重新核验"}
             if changes or verification:
@@ -689,7 +712,9 @@ class GraphStore:
             async with self._conn.tx(db):
                 await db.execute(
                     f"UPDATE graph_edges SET access_count=access_count+1, last_accessed_ns=? "
-                    f"WHERE id IN ({placeholders}) AND archived=0 AND json_extract(metadata_json, '$.verification.status')='verified'",
+                    f"WHERE id IN ({placeholders}) AND archived=0 AND json_extract(metadata_json, '$.verification.status')='verified' "
+                    f"AND (source_memory_id IS NULL OR EXISTS (SELECT 1 FROM memories m "
+                    f"WHERE m.id=graph_edges.source_memory_id AND {self._ACTIVE_SOURCE}))",
                     (time.time_ns(), *edge_ids),
                 )
         except Exception:
@@ -722,6 +747,7 @@ class GraphStore:
         node_keys: list[str],
         *,
         limit: int = 30,
+        record_access: bool = True,
     ) -> list[Dict[str, Any]]:
         """取一组节点的一跳活跃边（上下文注入用；按强度降序）。"""
         if not node_keys:
@@ -735,7 +761,8 @@ class GraphStore:
         edges = await self._edges_for_node_ids(db, ids, verified_only=True)
         edges.sort(key=lambda e: (-e["strength"], e["id"]))  # id 决胜保证字节稳定
         edges = edges[:limit]
-        await self._record_edge_access(db, [e["id"] for e in edges])
+        if record_access:
+            await self._record_edge_access(db, [e["id"] for e in edges])
         return edges
 
     async def find_path(
@@ -1052,7 +1079,7 @@ class GraphStore:
             )
             return [self._row_to_edge(row) for row in await cursor.fetchall()]
 
-        pending_filter = "e.archived=0 AND COALESCE(json_extract(e.metadata_json, '$.verification.status'), 'pending')='pending'"
+        pending_filter = "e.archived=0 AND effective_verification='pending'"
         pending_args: list[Any] = []
         if selection is not None:
             ids = sorted(selection.get("pending_edges", set()))
@@ -1271,7 +1298,7 @@ class GraphStore:
                 metadata = json.loads(row["metadata_json"] or "{}")
                 sources.append(metadata)
                 tags.extend(json.loads(row["tags_json"] or "[]"))
-        merged = merge_metadata({}, *sources)
+        merged = merge_metadata(*sources, *({"sensitivity": edge.get("sensitivity", "normal")} for edge in edges))
         if set(ids) - found:
             merged = merge_metadata(merged, {"sensitivity": "private"})
         return {

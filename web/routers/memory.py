@@ -256,7 +256,9 @@ async def update_ltm(mem_id: int, req: UpdateLTMRequest) -> Dict[str, Any]:
         ok = await _mem_svc.update_ltm(mem_id, req.content, req.importance, req.tags, expected_version=req.expected_version)
     except ProfileConflict as exc:
         raise HTTPException(409, str(exc)) from exc
-    return {"ok": ok}
+    if not ok:
+        raise HTTPException(404, "记忆不存在")
+    return {"ok": True}
 
 
 class EvidenceLTMRequest(BaseModel):
@@ -612,7 +614,7 @@ async def merge_graph_nodes(req: GraphMergeRequest) -> Dict[str, Any]:
 
 @router.get("/notes")
 async def read_notes() -> Dict[str, str]:
-    return {"content": _mem_svc.read_notes(), "path": _mem_svc.get_notes_path()}
+    return {**_mem_svc.read_memory_file("memory/memory.md"), "path": _mem_svc.get_notes_path()}
 
 
 # ── 记忆体系铁律文档（config/memory_rules.md；stable 工具块规则段，AI 无写入路径） ──
@@ -634,12 +636,28 @@ async def save_memory_rules(req: WriteMemoryRulesRequest) -> Dict[str, str]:
 
 class WriteNotesRequest(BaseModel):
     content: str
+    expected_revision: str | None = None
+
+
+def _note_revision(revision: str | None) -> str:
+    if not revision:
+        raise HTTPException(428, "请保留当前草稿并重新读取便签，保存需要读取时的 revision")
+    return revision
+
+
+def _save_note(path: str, req: WriteNotesRequest) -> str:
+    from services.memory import NoteConflict
+    try:
+        return _mem_svc.write_memory_file(path, req.content, _note_revision(req.expected_revision))
+    except NoteConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.put("/notes")
 async def write_notes(req: WriteNotesRequest) -> Dict[str, str]:
-    _mem_svc.write_notes(req.content)
-    return {"status": "ok"}
+    return {"status": "ok", "revision": _save_note("memory/memory.md", req)}
 
 
 @router.get("/files")
@@ -650,29 +668,28 @@ async def list_memory_files() -> List[Dict[str, str]]:
 @router.get("/files/content")
 async def read_memory_file(path: str = Query(...)) -> Dict[str, str]:
     try:
-        return {"content": _mem_svc.read_memory_file(path)}
+        return _mem_svc.read_memory_file(path)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-class WriteMemoryFileRequest(BaseModel):
+class WriteMemoryFileRequest(WriteNotesRequest):
     path: str
-    content: str
 
 
 @router.put("/files/content")
-async def write_memory_file(req: WriteMemoryFileRequest) -> Dict[str, int]:
-    try:
-        lines = _mem_svc.write_memory_file(req.path, req.content)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"lines": lines}
+async def write_memory_file(req: WriteMemoryFileRequest) -> Dict[str, Any]:
+    revision = _save_note(req.path, req)
+    return {"lines": req.content.count("\n") + 1, "revision": revision}
 
 
 @router.delete("/files")
-async def delete_memory_file(path: str = Query(...)) -> Dict[str, str]:
+async def delete_memory_file(path: str = Query(...), expected_revision: str | None = None) -> Dict[str, str]:
+    from services.memory import NoteConflict
     try:
-        removed = _mem_svc.delete_memory_file(path)
+        removed = _mem_svc.delete_memory_file(path, _note_revision(expected_revision))
+    except NoteConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not removed:
