@@ -85,14 +85,26 @@ install() {
         echo "警告：当前环境找不到 uv 或 npm，服务可能无法启动；请在工具齐全的终端里重新 install" >&2
     fi
     mkdir -p "$(dirname "$PLIST")" "$ROOT/logs"
-    # 先卸载再登记：已加载时等同重启服务，也让 plist 的修改立即生效
-    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    # 先卸载再登记：已加载时等同重启服务，也让 plist 的修改立即生效。
+    # 卸载是异步的，旧任务还在关停时立即重新加载会被 launchd 拒绝
+    if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+        launchctl bootout "$DOMAIN/$LABEL"
+        for _ in $(seq 1 300); do
+            launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break
+            sleep 0.5
+        done
+        if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+            echo "旧任务仍在关停，未能重新登记；稍后重试" >&2
+            exit 1
+        fi
+    fi
     render_plist > "$PLIST.tmp"
     plutil -lint "$PLIST.tmp" >/dev/null
     mv "$PLIST.tmp" "$PLIST"
     launchctl enable "$DOMAIN/$LABEL"
     launchctl bootstrap "$DOMAIN" "$PLIST"
     echo "已登记登录自启: $PLIST"
+    echo "环境 PATH: $PATH"
     echo "日志: $LOG    状态: $0 status    取消: $0 uninstall"
 }
 
