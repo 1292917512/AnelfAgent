@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from pathlib import Path
 
 _DIRECTORY_BUDGET = 48
@@ -38,9 +39,10 @@ def note_directory(root: Path) -> str:
                     if item.is_symlink():
                         continue
                     if item.is_dir(follow_symlinks=False):
-                        if (os.name == "nt" and item.stat(follow_symlinks=False).st_file_attributes
-                                & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                            continue
+                        if sys.platform == "win32":
+                            attributes = item.stat(follow_symlinks=False).st_file_attributes
+                            if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                                continue
                         children.append(Path(item.path))
                     elif item.name.lower().endswith(".md") and item.is_file(follow_symlinks=False):
                         path = Path(item.path)
