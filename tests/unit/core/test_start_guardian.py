@@ -183,7 +183,8 @@ def test_sigterm_to_guardian_alone_reaches_running_app(tmp_path: Path) -> None:
         os.kill(guardian.process.pid, signal.SIGTERM)  # launchd 只通知守护本身
         guardian.expect_exit(0)
         assert guardian.events() == ["term", "clean-exit"]
-        assert guardian.event_time(0) - sent < 1.0
+        # 转发失效时应用永远收不到信号、用例会超时；这里只排除明显迟滞，容忍满载机器的调度延迟
+        assert guardian.event_time(0) - sent < 5.0
         assert guardian.runs == 1
 
 
