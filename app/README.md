@@ -16,6 +16,9 @@ Electron 本地 APP、浏览器管理页和命令行共用 `app/` 的管理后�
 | Ubuntu x64 | `.AppImage` / `.deb` | AppImage 独立运行，deb 由系统包管理器安装 |
 | 其他 Linux | 源码命令行 | 直接使用原 `start.sh` 或管理 CLI |
 
+Intel Mac 可以安装管理器。当前项目依赖的 LanceDB 和 PyLance 只提供 Apple Silicon 的 macOS 安装包，
+使用官方包源全新安装或更新项目会失败。Intel Mac 上已有可用项目时，请保留当前运行环境。[LanceDB 安装包](https://pypi.org/project/lancedb/0.39.0/#files) · [PyLance 安装包](https://pypi.org/project/pylance/12.0.0/#files)
+
 安装 APP 后按三个步骤完成部署：
 
 首次进入先选择是否已有 AnelfAgent Git 项目：选「否」按以下流程全新安装；选「是」选择旧项目

@@ -408,8 +408,8 @@ NodeSet 结构连接 `belongs_to_set`，保留实际关系；缺少或无效归�
 后端沿用 Cognee 的 `add(..., incremental_loading=True)` 和
 `cognify(..., incremental_loading=True)`，完成标记使未变化文档跳过再次抽取。分片是宿主的
 持久增量单位，不是修改 Cognee 内部分块、直接写图库或缩减原生关系。
-上游契约参见 [cognify](https://github.com/topoteretes/cognee/blob/v1.6.5/cognee/api/v1/cognify/cognify.py)
-及 [逐文档增量执行](https://github.com/topoteretes/cognee/blob/v1.6.5/cognee/modules/pipelines/operations/run_tasks_data_item.py)。
+上游契约参见 [cognify](https://github.com/topoteretes/cognee/blob/v1.6.11/cognee/api/v1/cognify/cognify.py)
+及 [逐文档增量执行](https://github.com/topoteretes/cognee/blob/v1.6.11/cognee/modules/pipelines/operations/run_tasks_data_item.py)。
 
 候选失败先回收工作进程，再从封存快照恢复全部派生组件。恢复中断后按同一记录重做，恢复完成
 前不启动 SDK。宿主退出不必等模型抽取或 native 查询完成；工作区可丢弃，下次启动先恢复再续跑。
@@ -439,18 +439,17 @@ POSIX 工作进程使用独立会话，回收覆盖专用进程组；关闭前�
 批次进度反映当前发布小组的来源数与尝试次数；抽取完成不等于安全发布。发布后增强按
 数据集调用一次，增强失败只报告日志，不把已经提交的任务重新排入同步。
 
-旧文档清理先在候选事务内汇总、去重全部目标，多篇删除再按数据集扫描一次节点及边的来源定位。
-定位缓存只保留待删除文档的引用标识，不保存正文、向量或无关文档；每篇删除仍由 Cognee
-公开接口授权、加数据集锁，并重新读取实时归属后交给其原生删除规划器，保护仍有其他
-来源的共享节点和边。缓存只在当前删除窗口生效，摄入、构图、增强、删除数据集、配置
-更新和关闭均使其失效；没有图内来源标记的索引继续由 SDK 原有路径处理，不推测归属。
+旧文档清理先在候选事务内汇总、去重目标。每篇删除均经 Cognee 公开接口授权并加数据集锁。
+对于在图中保存来源的索引，SDK 按数据集 ID 和文档 ID 在库内筛选节点与边，同时识别旧的文档级来源和
+分块级来源。删除和重试都重新读取当前归属，仍有其他来源的共享节点、边及向量继续保留。
+其他历史索引沿用 SDK 对关系库来源账本和旧图格式的处理。宿主只在本轮目标全部成功后统一清理
+孤立关系类型和执行检查点。
 同一共享图库不并行写入，清理计数只在 SDK 成功返回后推进。Web 显示已清理、目标总数、
 剩余数量与最近完成时间；清理完成仍须通过完整索引验收和快照提交，不等同于已发布。
 
 Ladybug 的显式检查点在受快照保护的阶段内合并：构图、增强各在成功返回前执行一次，删除在
 全部公开调用成功后统一执行。原生查询事务及引擎自动检查点照常运行；阶段失败不批准候选，
-由已有恢复机制处理。避免逐篇、多次 `CHECKPOINT` 反复分配映射页组；不通过增加数据库上限
-掩盖增长。窗口外仍使用 SDK 原始行为，关闭重开与完整清单验收不减弱。
+由已有恢复机制处理。窗口外显式调用立即执行检查点，两种路径都要通过关闭重开与完整清单验收。
 孤立关系类型清理先收集本轮真正删除关系的文本，最后仅查询关系名称与文本列，统一核对存活
 引用后删除对应类型及向量。保留自定义文本、空文本回退及跨文档共享语义，不全量加载节点属性。
 
@@ -551,6 +550,9 @@ Web 构建面板区分原生记录已提交数、本批文档抽取完成数及�
 靠重建恢复。验收核对文档与索引归属完整性，不能证明 LLM 抽取的每条语义必然正确，部署验收仍须
 用实际业务问题抽查原文、标签和关系；不把总数相等或 API 无异常当作召回质量证明。
 
+SDK 升级前，在目标系统和架构的空环境中对新版工程运行 `uv sync --locked --no-dev --dry-run`，
+先确认所需原生包可安装。再用停写后的完整卷副本启动新版，按既有映射核验实际分块、带标签召回和原文。
+更新一篇、归档一篇，并在重启后核验未改文档的原文指纹、分块覆盖和共享关系。普通依赖升级沿用现有投影。
 构建快照只包含原生记忆 SQLite，**不等于完整回滚备份**。上线前停止写入并备份实际配置目录、
 整个数据卷（包含原生数据库、Cognee data/system、文件/便签）以及代码与锁文件。回滚时停止服务，
 将配套代码、配置、原生库和 Cognee 卷一起恢复；不能单独拿旧映射配新图库。恢复会覆盖备份之后
@@ -628,6 +630,9 @@ Cognee 工作进程由宿主 Lifecycle 托管：成功发布必须正常关闭�
 设置 `COGNEE_INTEGRATION=1` 运行 `tests/integration/test_cognee_integration.py`，使用配置模型和
 临时数据库验证全量构建、正反标签过滤、关系证据、全局摘要、冲突审查、更新旧事实消失、
 共享实体删除隔离及资源关闭；同文件的真实模型用例检查生产工具 schema 的选择及关键参数。
+跨版本发布验收另设 `COGNEE_PREVIOUS_PROJECT` 为含已同步 `.venv` 的旧工程目录，在新版工程运行
+`uv run pytest tests/integration/test_cognee_upgrade.py`（同样设置 `COGNEE_INTEGRATION=1`）。
+旧解释器用临时样本生成完整索引，新解释器验证旧快照恢复、删除重试、重启后的原文和分块指纹，以及带标签召回。
 LiteLLM 升级另须运行[缓存健康门](context-cache.md#用量与版本变更)；本地测试模型的通过不替代
 部署端全部真实模型的检查。离线测试不能冒充真实服务验收。
 
@@ -661,7 +666,7 @@ LiteLLM 升级另须运行[缓存健康门](context-cache.md#用量与版本变�
 | embedding 用量账本 | `agent/memory/embedding/usage.py` + `GET /status/usage` 的 embedding 段 | 引擎级埋点（查询/批量/多模态）：日级 calls/texts/chars，内存累加 + 防抖落盘。cognee 自带引擎不在此口径 |
 | 批量对齐与缓存 | `embedding/worker._batch_size` + `engine.max_batch_size` + `embed_query_cache_size` | worker 批次取 min(配置, 客户端 embedding_max_batch)，避免 llm_client 内部拆批；查询向量缓存容量/TTL 可配 |
 | 派生索引维护边界 | `cognee/client.py` | 删除、压缩和增强统一进入发布事务；没有实际写调用的事务、未清理或合并任何版本且无错误的维护不生成新快照。无映射且无残留写入目标的删除直接确认出队；显式强制修复仍重新执行。禁止维护脚本直接打开 Lance/Ladybug 写入，绕过工作进程锁和恢复点 |
-| 依赖约束 | `pyproject.toml` + `uv.lock` | Cognee、LiteLLM 精确锁定，不覆盖 Cognee 的 LiteLLM 约束；onnxruntime override 为宿主音频栈保留，Cognee 不走 fastembed。Lance/PyLance 压缩前检查内核匹配；Ladybug 沿用 native 监督边界；投影显式 `literal_text`，避免正文被当成 URL 或路径 |
+| 依赖约束 | `pyproject.toml` + `uv.lock` | 精确锁定 `cognee[instructor]` 和 LiteLLM，保留已配置的 `json_mode` / `tools`。ONNX Runtime 按平台约束锁定，Cognee 使用 API 嵌入。Lance/PyLance 压缩前检查内核匹配；Ladybug 沿用 native 监督边界；投影显式 `literal_text`，避免正文被当成 URL 或路径 |
 
 ### Cognee 存储维护调度
 

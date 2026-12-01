@@ -140,7 +140,7 @@ class ProjectionWriter:
                                              entry_kind=item["entry_kind"], delete_mapping=True)
 
     async def _delete_targets(self, targets: set[tuple[str, str]]) -> None:
-        """去重并预取本次清理范围，SDK 串行删除及逐项进度均位于原发布事务。"""
+        """在同一发布事务内登记目标，逐篇删除并记录进度。"""
         ordered = sorted(targets)
         self.progress.cleanup(len(ordered))
         if not ordered:

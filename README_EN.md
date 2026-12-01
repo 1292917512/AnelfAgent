@@ -38,7 +38,7 @@ Download an installer from **[GitHub Releases](https://github.com/1292917512/Ane
 | Platform | Package |
 |---|---|
 | Windows x64 | `.exe` |
-| macOS, Apple Silicon / Intel | `.dmg` for `arm64` / `x64` |
+| macOS | Use the `arm64` DMG on Apple Silicon. Intel Macs currently lack the native packages required to install or update the Python runtime. |
 | Ubuntu / Debian x64 | `.deb` |
 | Other Linux x64 | `.AppImage`; make it executable before running |
 

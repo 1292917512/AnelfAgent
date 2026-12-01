@@ -39,7 +39,7 @@ QQ、微信、飞书、Telegram、游戏和 Web 工作区是它的不同入口�
 | 系统 | 下载文件 |
 |---|---|
 | Windows x64 | `.exe` 安装包 |
-| macOS（Apple Silicon / Intel） | 选择对应 `arm64` / `x64` 的 `.dmg` |
+| macOS | Apple Silicon 使用 `arm64` 版 `.dmg`。Intel Mac 用户更新前请查看[依赖兼容说明](app/README.md#面向使用者) |
 | Ubuntu / Debian x64 | `.deb` |
 | 其他 Linux x64 | `.AppImage`，赋予执行权限后运行 |
 

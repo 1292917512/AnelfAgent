@@ -6,6 +6,7 @@ import os
 import time
 
 import pytest
+from helpers.graph import add_verified_relation
 
 from agent.memory.cognee.client import CogneeClient
 from agent.memory.cognee.config import load_cognee_config
@@ -109,8 +110,8 @@ async def test_real_coverage_repair_api_validation_and_old_generation_retirement
         await coordinator.rebuild.initialize(config)
         mid = await store.add(MemoryEntry(content="蓝鸢项目由林舟维护，部署在杭州。", memory_type=MemoryType.SEMANTIC))
         deleted = await store.add(MemoryEntry(content="白鹭项目曾部署在南京。", memory_type=MemoryType.SEMANTIC))
-        await store.graph.add_relation("project:蓝鸢", "维护者", "person:林舟", subject_label="蓝 鸢",
-                                       evidence="林舟负责蓝鸢项目的发布和维护。")
+        await add_verified_relation(store.graph, "project:蓝鸢", "维护者", "person:林舟", subject_label="蓝 鸢",
+                                    evidence="林舟负责蓝鸢项目的发布和维护。")
         await coordinator._process_batch(await store.claim_cognee_sync_batch(10))
         assert not coordinator.writer.last_error
         legacy_text = ("Memory type: semantic\nSource: \nImportance: 0.5\nTags: project:白鹭\nMetadata: {}\n\n"
@@ -204,17 +205,17 @@ async def test_real_relation_fragments_incremental_update_preserves_committed_do
 
     try:
         await coordinator.rebuild.initialize(config)
-        await store.graph.add_relation("project:蓝鸢", "部署于", "place:杭州",
+        await add_verified_relation(store.graph, "project:蓝鸢", "部署于", "place:杭州",
             evidence="蓝鸢服务部署在杭州机房，该地点是生产服务的实际运行位置。")
-        await store.graph.add_relation("project:蓝鸢", "维护者", "person:林舟",
+        await add_verified_relation(store.graph, "project:蓝鸢", "维护者", "person:林舟",
             evidence="林舟负责蓝鸢项目的日常发布、监控、故障处理和维护工作。")
         node_id = (await store.graph.get_node("project:蓝鸢"))["id"]
         with monkeypatch.context() as patch:
             patch.setattr(fragments, "MAX_DOCUMENT_CHARS", 10000)
             await drain()
         old = await store.get_cognee_mapping(node_id, entry_kind="graph_node")
-        assert not mapped_documents(old)
-        await store.graph.add_relation("project:蓝鸢", "部署于", "place:杭州",
+        assert old is not None and not mapped_documents(old)
+        await add_verified_relation(store.graph, "project:蓝鸢", "部署于", "place:杭州",
             evidence="蓝鸢生产服务部署在杭州东区机房，由当地运维人员维护服务器。")
         await drain()
         mapping = await store.get_cognee_mapping(node_id, entry_kind="graph_node")
@@ -226,7 +227,7 @@ async def test_real_relation_fragments_incremental_update_preserves_committed_do
         assert observed.documents.fragments_completed == len(parts) and observed.documents.last_completed_at
         assert old["data_id"] not in {row["id"] for row in await client.list_data(mapping["dataset_id"])}
         writes.clear()
-        await store.graph.add_relation("project:蓝鸢", "部署于", "place:杭州",
+        await add_verified_relation(store.graph, "project:蓝鸢", "部署于", "place:杭州",
             evidence="蓝鸢生产服务部署在杭州西区机房，由当地运维人员维护服务器。")
         await drain()
         current = mapped_documents(await store.get_cognee_mapping(node_id, entry_kind="graph_node"))

@@ -12,8 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-import weakref
-from contextlib import asynccontextmanager, closing, nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -1261,14 +1260,11 @@ def test_host_does_not_inherit_or_import_native_sdk():
     assert b"isolated" in result.stdout
 
 
-@pytest.mark.parametrize("mode", ["original", "located", "batched"])
-async def test_deletion_reads_reduce_real_graph_scans_without_changing_shared_ownership(tmp_path, monkeypatch, mode):
-    import cognee.context_global_variables as context
-    import cognee.infrastructure.databases.unified as unified_module
+@pytest.mark.parametrize("batched", [False, True], ids=["sdk", "window"])
+async def test_deletion_uses_document_refs_and_preserves_shared_ownership(tmp_path, monkeypatch, batched):
     from cognee.infrastructure.databases.graph.ladybug.adapter import LadybugAdapter
     from cognee.infrastructure.databases.provenance import EdgeIdentity, make_chunk_source_ref_key, make_source_ref_key
     from cognee.infrastructure.databases.provenance.markers import mark_graph_provenance_if_empty
-    from cognee.infrastructure.databases.unified import provenance_delete_planner
     from cognee.infrastructure.databases.unified.capabilities import EngineCapability
     from cognee.infrastructure.databases.unified.unified_store_engine import UnifiedStoreEngine
     from cognee.infrastructure.engine import DataPoint
@@ -1294,13 +1290,6 @@ async def test_deletion_reads_reduce_real_graph_scans_without_changing_shared_ow
                 raise RuntimeError("injected vector failure")
             self.deleted.update(map(str, ids))
 
-    class ScanRows(dict):
-        __slots__ = ("__weakref__",)
-
-    @asynccontextmanager
-    async def database_context(*args, **kwargs):
-        yield
-
     graph = LadybugAdapter(str(tmp_path / "graph"), kuzu_buffer_pool_size=64 * 1024 * 1024, kuzu_num_threads=2)
     vector = Vectors()
     engine = UnifiedStoreEngine(graph_engine=graph, vector_engine=vector,
@@ -1319,12 +1308,6 @@ async def test_deletion_reads_reduce_real_graph_scans_without_changing_shared_ow
     shared, cross, late = Entity(name="shared"), Entity(name="cross-dataset"), Entity(name="live-owner")
     unrelated = [Entity(name=f"unrelated-{i}") for i in range(background)]
     install()
-    optimized = mode != "original"
-    if mode == "located":
-        monkeypatch.setattr(provenance_delete_planner, "_cleanup_orphaned_edge_types",
-                            provenance_delete_planner._cleanup_orphaned_edge_types.__wrapped__)
-    monkeypatch.setattr(context, "set_database_global_context_variables", database_context)
-    monkeypatch.setattr(unified_module, "get_unified_engine", AsyncMock(return_value=engine))
     try:
         assert await mark_graph_provenance_if_empty(graph)
         await graph.add_nodes([*nodes, shared, cross, late, *unrelated, *types])
@@ -1346,46 +1329,34 @@ async def test_deletion_reads_reduce_real_graph_scans_without_changing_shared_ow
         await graph.add_edges([(str(shared.id), str(cross.id), "different predicate", {"edge_text": texts[1]})])
         query = AsyncMock(wraps=graph.query)
         monkeypatch.setattr(graph, "query", query)
-        read_nodes, read_edges = graph.find_node_source_refs_by_dataset, graph.find_edge_source_refs_by_dataset
-        snapshot = None
-
-        async def node_rows(dataset_id):
-            nonlocal snapshot
-            rows = ScanRows(await read_nodes(dataset_id))
-            snapshot = weakref.ref(rows)
-            return rows
-
-        async def edge_rows(dataset_id):
-            assert snapshot is None or snapshot() is None, "Full node scan must be released before the edge scan"
-            return await read_edges(dataset_id)
-
-        node_scan = AsyncMock(wraps=node_rows)
-        edge_scan = AsyncMock(wraps=edge_rows)
-        monkeypatch.setattr(graph, "find_node_source_refs_by_dataset", node_scan)
-        monkeypatch.setattr(graph, "find_edge_source_refs_by_dataset", edge_scan)
-        reads = DeletionWindow()
-        if mode == "located":
-            monkeypatch.setattr(reads._checkpoints, "scope", nullcontext)
+        full_scan = AsyncMock(side_effect=AssertionError("删除单篇文档不应获取整个数据集的来源"))
+        monkeypatch.setattr(graph, "find_node_source_refs_by_dataset", full_scan)
+        monkeypatch.setattr(graph, "find_edge_source_refs_by_dataset", full_scan)
+        node_refs = AsyncMock(wraps=graph.find_node_source_refs_by_data)
+        edge_refs = AsyncMock(wraps=graph.find_edge_source_refs_by_data)
+        monkeypatch.setattr(graph, "find_node_source_refs_by_data", node_refs)
+        monkeypatch.setattr(graph, "find_edge_source_refs_by_data", edge_refs)
+        targets = [(str(dataset), str(doc)) for doc in documents]
+        window = DeletionWindow(targets)
         started = time.monotonic()
-        if optimized:
-            await reads.prepare([(str(dataset), str(documents[0]))])
-            assert not reads._documents and node_scan.await_count == edge_scan.await_count == 0
-            await reads.prepare(json.loads(json.dumps([(str(dataset), str(doc)) for doc in documents])))
-            assert len(reads._documents) == count  # 不保存无关文档的完整来源图。
-        # 定位完成后增加保留者，证明删除决策重读实时归属，而非使用定位快照。
         await graph.attach_node_source_refs([str(late.id)], [keep_key], str(uuid4()))
+        await graph.attach_node_source_refs([str(unrelated[0].id)], keys[:1], str(uuid4()))
         query.reset_mock()
-        with reads.scope() if optimized else nullcontext():
+        with window.scope() if batched else nullcontext():
             with pytest.raises(RuntimeError, match="vector failure"):
                 await engine.delete_by_document(str(dataset), str(documents[0]))
             before_retry = await graph.get_node_delete_data([str(nodes[0].id)])
             assert before_retry[str(nodes[0].id)].source_ref_keys == [keys[0]]
-            for doc in documents:
-                await engine.delete_by_document(str(dataset), str(doc))
-                if optimized:
-                    await reads.completed(str(dataset), str(doc))
+            for target in targets:
+                await engine.delete_by_document(*target)
+                if batched:
+                    await window.completed(*target)
         elapsed = time.monotonic() - started
-        assert node_scan.await_count == edge_scan.await_count == (1 if optimized else count + 1)
+        for lookup in (node_refs, edge_refs):
+            assert [call.args for call in lookup.await_args_list] == [targets[0], *targets]
+        full_scan.assert_not_awaited()
+        kept = await graph.get_node_delete_data([str(unrelated[0].id)])
+        assert kept[str(unrelated[0].id)].source_ref_keys == [keep_key]
         remaining = await graph.get_node_delete_data([str(node.id) for node in [*nodes, shared, cross, late]])
         assert set(remaining) == {str(shared.id), str(cross.id), str(late.id)}
         assert remaining[str(shared.id)].source_ref_keys == remaining[str(late.id)].source_ref_keys == [keep_key]
@@ -1393,19 +1364,18 @@ async def test_deletion_reads_reduce_real_graph_scans_without_changing_shared_ow
         assert (await graph.get_edge_delete_data([edge]))[edge].source_ref_keys == [keep_key]
         assert {str(node.id) for node in nodes} <= vector.deleted
         assert not {str(shared.id), str(cross.id), str(late.id)} & vector.deleted
-        assert not reads._documents
         assert set(await graph.get_node_delete_data([str(row.id) for row in types])) == {str(types[1].id)}
         assert str(types[0].id) in vector.deleted and str(types[1].id) not in vector.deleted
         checkpoints = sum(call.args[0].strip().upper().startswith("CHECKPOINT") for call in query.await_args_list)
-        assert (checkpoints == 1 if mode == "batched" else checkpoints > count), checkpoints
-        print(json.dumps({"mode": mode, "documents": count, "full_scans": node_scan.await_count + edge_scan.await_count,
+        assert (checkpoints == 1 if batched else checkpoints > count), checkpoints
+        print(json.dumps({"batched": batched, "documents": count, "document_lookups": node_refs.await_count + edge_refs.await_count,
                           "checkpoints": checkpoints, "seconds": round(elapsed, 4)}))
     finally:
         await graph.close()
 
 
-@pytest.mark.parametrize("deferred", [False, True])
-async def test_deletion_window_coalesces_checkpoints_before_native_capacity_is_exhausted(tmp_path, deferred):
+@pytest.mark.parametrize(("deferred", "writes"), [(False, 8), (True, 200)])
+async def test_deletion_checkpoints_flush_and_survive_reopen(tmp_path, monkeypatch, deferred, writes):
     from cognee.infrastructure.databases.graph.ladybug.adapter import LadybugAdapter
 
     from agent.memory.cognee.deletion import DeletionWindow, install
@@ -1413,32 +1383,30 @@ async def test_deletion_window_coalesces_checkpoints_before_native_capacity_is_e
     install()
     path = str(tmp_path / "graph")
     graph = LadybugAdapter(path, kuzu_buffer_pool_size=64 << 20, kuzu_max_db_size=128 << 20, kuzu_num_threads=2)
-    window = DeletionWindow()
-    # 不需要来源扫描：本例隔离检查点引起的原生映射区耗尽。
-    await window.prepare([("dataset", "document")])
-    completed = 0
+    window = DeletionWindow([("dataset", "document")])
+    query = AsyncMock(wraps=graph.query)
+    monkeypatch.setattr(graph, "query", query)
+
+    def checkpoints() -> int:
+        return sum(call.args[0] == "CHECKPOINT;" for call in query.await_args_list)
+
     try:
         with window.scope() if deferred else nullcontext():
-            try:
-                for i in range(200):
-                    await graph.query("MERGE (n:Node {id: 'counter'}) SET n.name=$name", {"name": str(i)})
-                    await graph.checkpoint()
-                    completed += 1
-            except RuntimeError as exc:
-                assert not deferred and "Maximum database size" in str(exc)
+            for i in range(writes):
+                await graph.query("MERGE (n:Node {id: 'counter'}) SET n.name=$name", {"name": str(i)})
+                await graph.checkpoint()
+        assert checkpoints() == (0 if deferred else writes)
         if deferred:
             await window.completed("dataset", "document")
-            assert completed == 200 and not window._checkpoints._graphs
-        else:
-            assert completed < 200
+            assert checkpoints() == 1
     finally:
         await graph.close()
-    if deferred:
-        reopened = LadybugAdapter(path, kuzu_buffer_pool_size=64 << 20, kuzu_max_db_size=128 << 20, kuzu_num_threads=2)
-        try:
-            assert [list(row) for row in await reopened.query("MATCH (n:Node {id: 'counter'}) RETURN n.name")] == [["199"]]
-        finally:
-            await reopened.close()
+    reopened = LadybugAdapter(path, kuzu_buffer_pool_size=64 << 20, kuzu_max_db_size=128 << 20, kuzu_num_threads=2)
+    try:
+        rows = await reopened.query("MATCH (n:Node {id: 'counter'}) RETURN n.name")
+        assert [list(row) for row in rows] == [[str(writes - 1)]]
+    finally:
+        await reopened.close()
 
 
 async def test_relation_type_cleanup_protects_normalized_shared_ids_and_empty_text_fallback():

@@ -39,9 +39,9 @@ dependencies = [
     "python-telegram-bot>=22.0",
     # 飞书 / Lark
     "lark-oapi>=1.5.0",
-    # Cognee 知识图谱记忆后端（默认安装，uv sync 自动拉取）。
+    # Cognee 图谱记忆后端；Instructor 供已配置 json_mode / tools 的抽取模型使用。
     # 与主模型调用共用精确锁定的 LiteLLM，升级须通过缓存与投影健康门。
-    "cognee==1.6.5",
+    "cognee[instructor]==1.6.11",
     "sqlite-vec>=0.1.9",
     "tiktoken>=0.12.0",
     "jieba>=0.42.1",
@@ -86,12 +86,6 @@ dependencies = [
     "graphql-core>=3.2.6,<3.3",
     "httpx-sse>=0.4.0,<0.5",
 ]
-
-[tool.uv]
-# onnxruntime：cognee 的 <=1.23.2 上界是其 fastembed 测试矩阵钉
-#   （fastembed 0.8.0 自身在 py3.12 允许 >=1.17），本项目 cognee 恒走
-#   API 嵌入不经 fastembed 推理，onnxruntime 只服务语音栈。
-override-dependencies = ["onnxruntime>=1.30"]
 
 [[tool.uv.index]]
 url = "https://pypi.org/simple"

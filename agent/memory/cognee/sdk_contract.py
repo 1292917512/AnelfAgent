@@ -25,11 +25,11 @@ def validate_sdk(module: Any) -> None:
     require_parameters(module.improve, {"dataset", "build_global_context_index", "review_conflicts"}, "improve")
     require_parameters(module.datasets.get_progress, {"dataset_ids", "pipeline_names"}, "datasets.get_progress")
     require_parameters(module.datasets.empty_dataset, {"dataset_id"}, "datasets.empty_dataset")
+    require_parameters(module.datasets.delete_data, {"dataset_id", "data_id"}, "datasets.delete_data")
     points: dict[str, dict[str, tuple[str, ...]]] = {
         "cognee.infrastructure.databases.graph.ladybug.adapter": {
             "LadybugAdapter": ("_submit_to_executor_locked", "_drop_native_resources", "close", "delete_graph",
-                               "find_node_source_refs_by_dataset", "find_edge_source_refs_by_dataset",
-                               "get_node_delete_data", "get_edge_delete_data", "checkpoint"),
+                               "query", "delete_nodes", "checkpoint"),
         },
         "cognee.infrastructure.databases.graph.get_graph_engine": {
             "_create_graph_engine": ("cache_clear", "cache_await_closed"),
@@ -52,9 +52,6 @@ def validate_sdk(module: Any) -> None:
         "cognee.infrastructure.llm.LLMGateway": {
             "LLMGateway": ("acreate_structured_output",),
         },
-        "cognee.infrastructure.databases.unified.unified_store_engine": {
-            "UnifiedStoreEngine": ("delete_by_document", "supports_graph_provenance_delete"),
-        },
         "litellm.completion_extras.litellm_responses_transformation.handler": {
             "ResponsesToCompletionBridgeHandler": ("acompletion",),
         },
@@ -69,12 +66,7 @@ def validate_sdk(module: Any) -> None:
             if any(not callable(getattr(target, method, None)) for method in methods):
                 raise RuntimeError(f"Cognee 资源或并发契约变化: {path}.{name}")
     data_item = importlib.import_module("cognee.tasks.ingestion.data_item").DataItem
-    unified = importlib.import_module("cognee.infrastructure.databases.unified.unified_store_engine")
-    require_parameters(unified.UnifiedStoreEngine.delete_by_document, {"dataset_id", "data_id"}, "delete_by_document")
     planner = importlib.import_module("cognee.infrastructure.databases.unified.provenance_delete_planner")
-    require_parameters(planner.execute_source_ref_removal,
-                       {"graph_engine", "vector_engine", "node_data", "edge_data", "refs_by_node", "refs_by_edge"},
-                       "execute_source_ref_removal")
     require_parameters(planner._cleanup_orphaned_edge_types,
                        {"graph_engine", "vector_engine", "unowned_edges", "edge_data"},
                        "_cleanup_orphaned_edge_types")

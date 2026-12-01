@@ -443,11 +443,8 @@ class SDKClient:
 
 
     async def prepare_deletions(self, targets: list[tuple[str, str]]) -> None:
-        """开始无并发增写的删除窗口；定位、检查点与收尾仅限本轮目标。"""
-        self._deletion_window = None
-        window = DeletionWindow()
-        await window.prepare(targets)
-        self._deletion_window = window
+        """登记本轮目标，最后一篇删除成功后统一收尾。"""
+        self._deletion_window = DeletionWindow(targets)
 
     async def delete_data(self, dataset_id: Any, data_id: Any, **kwargs: Any) -> Any:
         self._summary_datasets.clear()

@@ -473,7 +473,7 @@ class CogneeClient:
             return result
 
     async def prepare_deletions(self, targets: list[tuple[str, str]]) -> None:
-        """仅在现有写事务中预取删除定位，缓存不跨候选事务。"""
+        """在现有写事务中登记一组删除目标，共享关系收尾和检查点。"""
         if not self._inside_transaction():
             raise RuntimeError("删除准备必须位于索引写事务内")
         await self._invoke("prepare_deletions", targets)
