@@ -44,6 +44,7 @@ from . import evidence
 from .memory_store import MemoryStore
 from .memory_types import MemoryEntry
 from .profiles import ProfileWriter
+from .scope_tags import scope_tags_from_entity_scopes
 
 _LOG_TAG = "记忆"
 
@@ -98,22 +99,6 @@ _LIFECYCLE_CONFIGS = {
 }
 
 register_configs_safe(_LIFECYCLE_CONFIGS)
-
-
-def scope_tags_from_entity_scopes(entity_scopes: List[str]) -> Set[str]:
-    """会话 entity scope（user_qq:123）→ 实体标签集合（user:qq:123）。
-
-    lifecycle 可见性判定的统一口径：反思带的实体标签 ∈ 可见标签集才注入。
-    会话后缀（#session）剥除——同一用户的多会话可见性一致。
-    """
-    tags: Set[str] = set()
-    for scope in entity_scopes:
-        base = scope.split("#", 1)[0]
-        if base.startswith("user_"):
-            tags.add(f"user:{base[5:]}")
-        elif base.startswith("group_"):
-            tags.add(f"group:{base[6:]}")
-    return tags
 
 
 @dataclass

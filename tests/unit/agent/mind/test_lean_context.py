@@ -144,7 +144,7 @@ class TestLeanRecollection:
 
         async def search_history(*args, **kwargs):
             release.set()
-            return [{"role": "user", "content": "相关频道历史", "score": .95, "ts_ns": 1}]
+            return [{"id": 1, "role": "user", "content": "相关频道历史", "score": .95, "ts_ns": 1}]
 
         data = SN(get_conversation_summary=AsyncMock(side_effect=read_summary),
                   related_conversation_scopes=AsyncMock(return_value=[("user", "qq:linked")]),

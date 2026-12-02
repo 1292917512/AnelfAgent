@@ -42,6 +42,7 @@ from .probe import deep_probe_hub
 from .probe_render import RecallDelta
 from .recall_format import format_recall_line, load_entity_nodes, render_profile_excerpt
 from .recall_policy import reference_note_dirs
+from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.tag_intel import ASSOC_PREFIXES
 
 if TYPE_CHECKING:
@@ -429,7 +430,7 @@ class MemoryRetriever:
                 results = self._apply_temporal_boost(results)
 
             # 上下文加权：与当前对话实体（用户/群）标签匹配的记忆加权
-            results = self._apply_scope_boost(results, all_scopes)
+            results = boost_scope_matches(results, scope_tags_from_entity_scopes(all_scopes))
 
             # 关联扩展：沿标签网络发现一跳关联记忆（想到一件事 → 联想到相关的事）
             results = await optional(lambda: self._expand_associations(results, limit=k, extra_seeds=mention_tags), results)
@@ -832,6 +833,7 @@ class MemoryRetriever:
             _lane(q, i == 0) for i, q in enumerate(planned_queries)
         ))
         results = self.merge_consensus(list(lanes), limit=limit * 2)
+        results = boost_scope_matches(results, scope_tags_from_entity_scopes([entity_scope]))
         results = await recheck_note_hits(self._store, results)
         results += await resolve_note_links(self._store, results, entity_scope)
         timings["search_ms"] = round((_time.perf_counter() - t0) * 1000, 1)
@@ -864,28 +866,6 @@ class MemoryRetriever:
             "forgotten": forgotten,
             "timings": timings,
         }
-
-    @staticmethod
-    def _apply_scope_boost(
-            results: list[MemorySearchResult],
-            scopes: list[str],
-            *,
-            boost: float = 1.15,
-    ) -> list[MemorySearchResult]:
-        """上下文加权：标签命中当前对话实体（user:/group:）的记忆分数提升。"""
-        scope_tags = set()
-        for scope in scopes:
-            if scope.startswith("user_"):
-                scope_tags.add(f"user:{scope[5:]}")
-            elif scope.startswith("group_"):
-                scope_tags.add(f"group:{scope[6:]}")
-        if not scope_tags:
-            return results
-        for r in results:
-            if scope_tags & set(r.tags):
-                r.score *= boost
-        results.sort(key=lambda r: r.score, reverse=True)
-        return results
 
     async def _expand_associations(
             self,

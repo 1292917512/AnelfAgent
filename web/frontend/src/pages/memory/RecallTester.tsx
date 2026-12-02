@@ -63,6 +63,7 @@ export function RecallTester({ preset = "all" }: { preset?: "all" | "cognee" }) 
   const [query, setQuery] = useState("");
   const [depth, setDepth] = useState<"shallow" | "deep" | "overview">("shallow");
   const [tags, setTags] = useState("");
+  const [scope, setScope] = useState("");
   const [useCogneeTypes, setUseCogneeTypes] = useState(preset === "cognee");
   const [result, setResult] = useState<RecallTestResult | null>(null);
 
@@ -73,6 +74,7 @@ export function RecallTester({ preset = "all" }: { preset?: "all" | "cognee" }) 
         query,
         depth,
         tags: tagList.length ? tagList : undefined,
+        entity_scope: scope.trim() || undefined,
         limit: 8,
         ...(useCogneeTypes ? { search_types: ["CHUNKS", "CHUNKS_LEXICAL", "GRAPH_COMPLETION"] } : {}),
       });
@@ -115,6 +117,13 @@ export function RecallTester({ preset = "all" }: { preset?: "all" | "cognee" }) 
             onChange={(e) => setTags(e.target.value)}
             placeholder={t("recall.tagsPlaceholder")}
             className="w-56"
+          />
+          <Input
+            aria-label={t("recall.scopeLabel")}
+            placeholder={t("recall.scopePlaceholder")}
+            value={scope}
+            onChange={(e) => setScope(e.target.value)}
+            className="w-full sm:w-64"
           />
           <label className="flex items-center gap-1.5 text-xs text-muted">
             <input

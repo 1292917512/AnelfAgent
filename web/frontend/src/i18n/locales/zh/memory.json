@@ -602,6 +602,10 @@
     "hint": "系统级提示词文档（config/memory_rules.md），注入 stable 工具块；AI 无写入路径，仅此处可整文档编辑"
   },
   "recall": {
+    "scopeLabel": "诊断会话（可选）",
+    "scopePlaceholder": "会话（可选），如 user_qq:123",
+    "noteHeading": "命中章节 {{heading}}",
+    "viaNote": "引用这条事实的便签 {{path}}",
     "placeholder": "输入查询文本，测试真实召回管线返回什么（与 AI 对话时的自动召回同管线，无副作用）",
     "shallow": "浅检索",
     "deep": "深检索",

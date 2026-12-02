@@ -15,6 +15,7 @@ from agent.context.inputs import RecollectionInputs
 from agent.judgment.evidence import dialogue_messages
 from agent.memory.memory_retriever import MemoryRetriever
 from agent.memory.recall_policy import current_recall_policy
+from agent.memory.scope_tags import scope_tags_from_entity_scopes
 from agent.mind.cross_channel import recall_cross_channel
 from agent.mind.recall.scopes import extract_related_scopes, extract_scopes_from_anything
 from core.config import get_config_bool, get_config_float
@@ -161,7 +162,6 @@ class Recollection:
             from agent.memory.reflection_lifecycle import (
                 load_confirmed_block,
                 load_verification_block,
-                scope_tags_from_entity_scopes,
             )
             from agent.memory.self_profile import load_self_profile, render_self_profile_block
 

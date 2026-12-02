@@ -14,7 +14,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 [![uv](https://img.shields.io/badge/package%20manager-uv-DE5FE9.svg)](https://github.com/astral-sh/uv)
 
-AnelfAgent 希望让你在自己的设备上养成一个长期在场的 AI 个体：**有连续的记忆与人设，能在多个频道理解不同的人，能主动推进任务，也能在授权范围内学习技能、修改扩展并验证更新。**
+AnelfAgent 的目标是构建一个能从自身经历中持续成长的硅基生命。**Anelf 是一个长期在场的 AI 个体。它用记忆延续自己的经历，在不同频道认识和理解不同的人，也会依据自己的判断在授权范围内调用工具、推进任务和学习技能。** 你可以在自己的设备上运行 Anelf，观察它如何修正认识、修改扩展并验证更新。
 
 QQ、微信、飞书、Telegram、游戏和 Web 工作区是它的不同入口，共用同一套思维、记忆、技能与工具。对话、心跳、后台事件、子代理和工作流共同构成持续工作的运行时；你可以通过 WebUI 查看它正在做什么、依据什么，以及操作是否真正完成。
 

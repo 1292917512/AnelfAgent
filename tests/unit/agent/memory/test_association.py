@@ -9,6 +9,7 @@ import pytest
 from agent.memory.memory_retriever import MemoryRetriever
 from agent.memory.memory_store import MemoryStore
 from agent.memory.memory_types import MemoryEntry, MemorySearchResult, MemoryType
+from agent.memory.scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 
 
 def _entry(content: str, tags: list[str], importance: float = 0.6) -> MemoryEntry:
@@ -46,25 +47,36 @@ class TestSearchAssociative:
 
 
 class TestScopeBoost:
+    def test_window_boosts_identity_and_exact_session_once(self) -> None:
+        from agent.messages import build_entity_scope
+
+        tags = ["user:qq:42", "user:qq:42#work", "user:qq:42#home", "user:telegram:42", "group:qq:42"]
+        results = [MemorySearchResult(id=f"mem:{i}", snippet="same", score=.5, tags=[tag])
+                   for i, tag in enumerate(tags)]
+        scope = build_entity_scope("user", "qq", "42", "work")
+        boosted = boost_scope_matches(results, scope_tags_from_entity_scopes([scope]))
+        assert [r.tags[0] for r in boosted if r.score > .5] == tags[:2]
+        assert all(r.score == .5 for r in results)
+
     def test_boosts_current_scope_memories(self) -> None:
         results = [
             MemorySearchResult(id="mem:1", snippet="a", score=0.5, tags=["user:123"]),
             MemorySearchResult(id="mem:2", snippet="b", score=0.5, tags=["topic:x"]),
         ]
-        boosted = MemoryRetriever._apply_scope_boost(results, ["user_123"])
+        boosted = boost_scope_matches(results, scope_tags_from_entity_scopes(["user_123"]))
         assert boosted[0].id == "mem:1"
         assert boosted[0].score > 0.5
 
     def test_no_scopes_no_change(self) -> None:
         results = [MemorySearchResult(id="mem:1", snippet="a", score=0.5, tags=[])]
-        boosted = MemoryRetriever._apply_scope_boost(results, [])
+        boosted = boost_scope_matches(results, set())
         assert boosted[0].score == 0.5
 
     def test_group_scope(self) -> None:
         results = [
             MemorySearchResult(id="mem:1", snippet="a", score=0.5, tags=["group:456"]),
         ]
-        boosted = MemoryRetriever._apply_scope_boost(results, ["group_456"])
+        boosted = boost_scope_matches(results, scope_tags_from_entity_scopes(["group_456"]))
         assert boosted[0].score > 0.5
 
 

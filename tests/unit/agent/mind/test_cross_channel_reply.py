@@ -301,8 +301,8 @@ async def test_history_gate_uses_conversation_and_concurrent_searches(proceed, m
             await asyncio.gather(*(event.wait() for event in started.values()))
         if scope == "telegram:1":
             raise OSError("one source unavailable")
-        return [{"content": "已在当前上下文的项目事实", "role": "assistant", "score": .99, "ts_ns": 1},
-                {"content": "其他会话中的项目实施依据", "role": "user", "score": .9, "ts_ns": 2}]
+        return [{"id": 11, "content": "已在当前上下文的项目事实", "role": "assistant", "score": .99, "ts_ns": 1},
+                {"id": 12, "content": "其他会话中的项目实施依据", "role": "user", "score": .9, "ts_ns": 2}]
 
     storage = SimpleNamespace(related_conversation_scopes=AsyncMock(return_value=[]),
                               search_conversation_vector=AsyncMock(side_effect=search))
@@ -333,6 +333,40 @@ async def test_history_gate_uses_conversation_and_concurrent_searches(proceed, m
         assert result == []
         storage.search_conversation_vector.assert_not_called()
     assert any(run["name"] == "memory.cross_channel" for run in hook_journal.snapshot()["recent"])
+
+
+async def test_same_words_in_distinct_channels_keep_their_sources(sqlite, monkeypatch):
+    from agent.config import MindConfig
+    from agent.judgment.gate import WorkDecision
+    from agent.messages import build_entity_scope, build_scope_id
+    from agent.mind.cross_channel import recall_cross_channel
+    from agent.mind.prefrontal_cortex import ChannelSnapshot, ScopeActivity
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+
+    monkeypatch.setattr("agent.mind.cross_channel.assess_optional_work", AsyncMock(return_value=WorkDecision(True, "test")))
+    text = "确认按同一时间发布"
+    pfc = _pfc()
+    sources = ["qq", "telegram"]
+    pfc.channel_snapshots = {key: ChannelSnapshot(active_scopes={
+        build_entity_scope("user", key, "42"): ScopeActivity(time.time(), text)}) for key in sources}
+    for adapter in sources:
+        await sqlite.append_conversation(scope_type="user", scope_id=build_scope_id(adapter, "42"),
+                                         ts_ns=100, role="user", content=text)
+    embedder = SimpleNamespace(available=True, embed_text=AsyncMock(return_value=[[1., 0.], [1., 0.]]))
+    assert await sqlite.backfill_conversation_embeddings(embedder, max_age_days=0) == 2
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    query = [{"role": "user", "content": "请回想之前分别有哪些人确认发布"}]
+    async def recall():
+        return str(await recall_cross_channel(query, build_entity_scope("user", "webui", "42", "desk"),
+            config=MindConfig(), pfc=pfc, conversation_data=data,
+            embedder=embedder, query_vec=[1., 0.]))
+    both = await recall()
+    assert all(f"[channel:{adapter}]" in both for adapter in sources)
+    first = (await data.search_conversation_vector("user", "qq:42", [1., 0.]))[0]
+    query.append({"role": "user", "content": text, "_source": {"origin": "conversation", "id": first["id"]}})
+    remaining = await recall()
+    assert "[channel:qq]" not in remaining and "[channel:telegram]" in remaining
 
 
 async def test_cancelling_cross_recall_preserves_shared_embedding(monkeypatch):

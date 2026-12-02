@@ -23,6 +23,7 @@ from core.text_passage import TextPassage, select_passage
 
 from .hub import HUB_TAG
 from .memory_types import MemoryEntry, MemorySearchResult
+from .scope_tags import scope_tags_from_entity_scopes
 
 if TYPE_CHECKING:
     from .memory_store import MemoryStore
@@ -212,8 +213,6 @@ async def recheck_note_hits(store: MemoryStore, results: list[MemorySearchResult
 async def resolve_note_links(store: MemoryStore, results: list[MemorySearchResult], scope: str,
                              *, limit: int = 2) -> list[MemorySearchResult]:
     """在最终候选上做一次有界解引用，忽略已失效、重复及当前对象无权展开的目标。"""
-    from .reflection_lifecycle import scope_tags_from_entity_scopes
-
     seen = {result.memory_reference() for result in results}
     owners = scope_tags_from_entity_scopes([scope])
     checked: set[int] = set()

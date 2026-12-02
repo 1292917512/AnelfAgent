@@ -20,6 +20,10 @@ export function RecallAttribution({ item }: { item: RecallTestItem }) {
         {item.source === "cognee_graph" && <p>{t("recall.graphInference")}</p>}
         {item.path ? <p className="font-mono">{item.path}:{item.start_line ?? 0}-{item.end_line ?? 0}</p>
           : origins.length === 0 && <p>{t("recall.unknownOrigin")}</p>}
+        {item.source === "file" && typeof item.provenance.note_heading === "string" &&
+          <p>{t("recall.noteHeading", { heading: item.provenance.note_heading })}</p>}
+        {item.source === "memory" && typeof item.provenance.via_note === "string" &&
+          <p>{t("recall.viaNote", { path: item.provenance.via_note })}</p>}
         {origins.map((origin, index) => (
           <div key={index} className="space-y-1 border-l border-border pl-2">
             <p>{t(origin.kind === "event_note" ? "recall.eventNote" : origin.kind === "conversation_summary" ? "recall.conversationSummary" : "recall.agentNote")}</p>

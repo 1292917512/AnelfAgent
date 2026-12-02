@@ -262,6 +262,7 @@ async def test_live_notes_validate_chunks_and_follow_only_current_section_eviden
     from agent.memory.memory_types import MemoryEntry, MemoryType, RetrievalPlan
     from agent.memory.note_navigation import resolve_note_links
     from agent.memory.recall_fast import search_local
+    from agent.messages import build_entity_scope
     from core.config import ConfigManager
     from core.conversation_scope import bind_scope, reset_scope
     from services.memory import MemoryService
@@ -285,10 +286,13 @@ async def test_live_notes_validate_chunks_and_follow_only_current_section_eviden
         private, retired = await fact("private home address", "private"), await fact("retired answer")
         await store.merge_into_keep(current, [old])
         await store.archive_memory(retired)
+        session_id = await store.add(MemoryEntry(content="window detail", memory_type=MemoryType.SEMANTIC,
+            tags=["user:qq:42#work"], metadata={"sensitivity": "private"}))
         note = (f"# Other\nDifferent topic mem:{retired}\n## Launch\nmercuryalias\n"
                 + ("detail heading stays valid\n" * 110)
                 + f"windows mem:{old} mem:{current} mem:{private} mem:{retired}\n"
-                + "## Another\notherkey\n```text\nmem:99999\n```\n")
+                + "## Another\notherkey\n```text\nmem:99999\n```\n"
+                + f"## Work\nmeetingalias mem:{session_id}\n")
         revision = notes.write_note_snapshot(key, note)
         await index_single_file(store, embedder, path, key)
         hits = await store.search_unified("mercuryalias")
@@ -301,6 +305,11 @@ async def test_live_notes_validate_chunks_and_follow_only_current_section_eviden
         assert all(r.provenance["via_note"] == f"{key}:3" for r in allowed)
         other_hits = await store.search_unified("otherkey")
         assert other_hits and not await resolve_note_links(store, other_hits, "user_qq:42")
+        session_hits = await store.search_unified("meetingalias")
+        for kind, adapter, window, expected in (("user", "qq", "work", True), ("user", "qq", "home", False),
+                                                ("group", "qq", "work", False), ("user", "telegram", "work", False)):
+            linked = await resolve_note_links(store, session_hits, build_entity_scope(kind, adapter, "42", window))
+            assert [item.id for item in linked] == ([f"mem:{session_id}"] if expected else [])
         retriever = MemoryRetriever(store, embedder)
         messages = await retriever._format_unified_results(hits, scope="group_qq:42")
         assert "window on Wednesday" in str(messages) and "private home address" not in str(messages)

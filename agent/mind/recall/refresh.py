@@ -19,6 +19,7 @@ from agent.memory.probe import deep_probe_hub
 from agent.memory.probe_render import RecallDelta
 from agent.memory.recall_fast import search_local
 from agent.memory.recall_policy import current_recall_policy
+from agent.memory.scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from core.config import get_config_bool, get_config_float, get_config_int
 from core.hooks import HookMode, hook_execution
 from core.log import log
@@ -148,11 +149,10 @@ class DialogueRecollection:
             return []
 
         async def memory() -> list[RecallDelta]:
-            from agent.memory.reflection_lifecycle import scope_tags_from_entity_scopes
             results = await search_local(retriever, query)
-            owner_tags = set(scope_tags_from_entity_scopes([self.scope]))
+            owner_tags = scope_tags_from_entity_scopes([self.scope])
             results = [result for result in results if result.sensitivity == "normal" or owner_tags.intersection(result.tags)]
-            results = retriever._apply_scope_boost(results, [self.scope])[:3]
+            results = boost_scope_matches(results, owner_tags)[:3]
             return await deep_probe_hub._memory_deltas(results, retriever._store, "补充记忆")
 
         async def skills() -> list[RecallDelta]:

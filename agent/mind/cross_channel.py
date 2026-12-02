@@ -1,6 +1,6 @@
 """跨频道感知：语义召回与实时叙事构建，活动快照由 PFC 持有。
 
-模型可见：其他会话的新私聊与群聊 @ 以 system 通知呈现，显式 kind/notification/scope/channel 标签区分来源。
+模型可见：其他会话的新私聊与群聊 @ 以 system 通知呈现；相关历史按原消息身份去重，保留各频道的独立发言。
 Token 影响：通知覆盖所选会话全部未读消息，内存窗口不足时补读；历史检索复用查询向量。
 缓存影响：实时收发进入 provider 动态层，不改稳定前缀与已执行工具链。
 """
@@ -63,6 +63,30 @@ def collect_channel_info(mind: Mind) -> list[str]:
     return channels
 
 
+def _select_history(groups: list[list[dict[str, Any]]], conversation: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """同一持久化消息只占一个位置。无行号的本轮助手回复按 Anelf 自己的原文去重。"""
+    seen_ids: set[int] = set()
+    unsaved_replies: set[str] = set()
+    for message in conversation:
+        source = message.get("_source")
+        row_id = source.get("id") if isinstance(source, dict) and source.get("origin") == "conversation" else None
+        if type(row_id) is int and row_id > 0:
+            seen_ids.add(row_id)
+        elif message["role"] == "assistant":
+            unsaved_replies.add(message["content"])
+
+    selected = []
+    ordered = sorted((row for group in groups for row in group), key=lambda row: row.get("score", 0), reverse=True)
+    for row in ordered:
+        if row["id"] in seen_ids or (row["role"] == "assistant" and row["content"] in unsaved_replies):
+            continue
+        seen_ids.add(row["id"])
+        selected.append(row)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
 async def recall_cross_channel(
     query_conversation: list[dict[str, Any]],
     current_scope: str,
@@ -111,7 +135,6 @@ async def recall_cross_channel(
                 return []
             run.phase, run.operation = "retrieval", f"并发检索 {len(candidates)} 个相关会话来源"
             await run.publish()
-            existing = {m["content"] for m in query_conversation if isinstance(m.get("content"), str)}
 
             async def search(scope: str) -> list[dict[str, Any]]:
                 kind, adapter, identity, session = parse_entity_scope(scope)
@@ -122,22 +145,13 @@ async def recall_cross_channel(
                         scan_limit=mc.cross_channel_recall_scan_limit,
                     )
                     return [dict(row, scope=scope, adapter=adapter) for row in rows
-                            if row["role"] in {"user", "assistant"} and row["content"] not in existing]
+                            if row["role"] in {"user", "assistant"}]
                 except Exception as exc:
                     log(f"跨会话召回失败 ({scope}): {type(exc).__name__}", "DEBUG", tag="记忆")
                     return []
 
             groups = await asyncio.gather(*(search(scope) for scope, _, _ in candidates))
-            ordered = sorted((row for group in groups for row in group), key=lambda row: row.get("score", 0), reverse=True)
-            snippets: list[dict[str, Any]] = []
-            seen: set[tuple[str, str, int]] = set()
-            for row in ordered:
-                key = (row["role"], row["content"], row["ts_ns"])
-                if key not in seen:
-                    seen.add(key)
-                    snippets.append(row)
-                if len(snippets) >= mc.cross_channel_recall_max_results:
-                    break
+            snippets = _select_history(groups, query_conversation, mc.cross_channel_recall_max_results)
             run.detail = f"{decision.describe()} · {len(candidates)} 个来源 · {len(snippets)} 条相关历史"
             if not snippets:
                 return []

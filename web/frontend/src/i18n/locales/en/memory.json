@@ -602,6 +602,10 @@
     "hint": "System-level prompt document (config/memory_rules.md) injected into the stable tools block; the AI has no write path — editable only here as a whole document"
   },
   "recall": {
+    "scopeLabel": "Conversation for this test (optional)",
+    "scopePlaceholder": "Optional scope, e.g. user_qq:123",
+    "noteHeading": "Matched section {{heading}}",
+    "viaNote": "Referenced from {{path}}",
     "placeholder": "Enter query text to test what the real recall pipeline returns (same as automatic recall in AI chats, side-effect free)",
     "shallow": "Shallow",
     "deep": "Deep",

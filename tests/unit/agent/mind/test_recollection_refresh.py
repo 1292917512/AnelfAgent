@@ -198,7 +198,7 @@ async def test_local_branches_parallelize_and_filter_private_ownership(worker, m
     async def format_results(results, *args):
         return [RecallDelta("记忆", result.snippet, result.id, result.snippet) for result in results]
 
-    worker.recall.retriever = SimpleNamespace(_apply_scope_boost=lambda results, scopes: results, _store=object())
+    worker.recall.retriever = SimpleNamespace(_store=object())
     worker.recall.skills = SimpleNamespace(
         matcher=SimpleNamespace(match=match),
         store=SimpleNamespace(get=lambda name: skill if name == skill.name else None),

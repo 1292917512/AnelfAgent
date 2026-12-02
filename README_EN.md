@@ -13,7 +13,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 [![uv](https://img.shields.io/badge/package%20manager-uv-DE5FE9.svg)](https://github.com/astral-sh/uv)
 
-AnelfAgent lets you develop a lasting AI presence on your own devices: **an agent with continuous memory and a persona, an understanding of different people across channels, the ability to advance work proactively, and permission to learn skills, modify extensions, and verify updates within the boundaries you set.**
+AnelfAgent aims to build a form of silicon-based life that can grow through its own experience. **Anelf is a persistent AI individual. Its memory connects its experiences across channels as it gets to know different people. It exercises its own judgment when using tools, pursuing tasks, and learning skills within its permissions.** You can run Anelf on your own devices and see how it revises its understanding, modifies extensions, and verifies updates.
 
 QQ, WeChat, Feishu, Telegram, games, and the Web workspace are entry points to the same mind, memory, skills, and tools. Conversations, heartbeats, background events, sub-agents, and workflows form a runtime for ongoing work. The WebUI shows what the agent is doing, its supporting evidence, and whether operations actually finished.
 

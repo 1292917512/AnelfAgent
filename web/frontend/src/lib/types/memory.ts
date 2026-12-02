@@ -309,6 +309,8 @@ export interface MemoryOrigin {
 }
 
 export interface MemoryProvenance {
+  via_note?: string;
+  note_heading?: string;
   origins?: MemoryOrigin[];
   origin_count?: number;
   activity_date?: string;
