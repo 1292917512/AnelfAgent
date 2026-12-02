@@ -70,7 +70,7 @@ class HookExecutor:
         self._pool = asyncio.Semaphore(max(1, pool_size))
         # per-hook 并发信号量（按 spec.name 惰性创建）
         self._hook_sems: Dict[str, asyncio.Semaphore] = {}
-        # per-hook-per-scope 上次实际执行时刻（cooldown 计时锚点）
+        # per-hook-per-scope 上次受理时刻（cooldown 计时锚点）
         self._last_fired: Dict[str, float] = {}
         # per-key 防抖：最新快照槽 + 单个待发执行（call_later 句柄）
         self._debounce_payload: Dict[str, tuple[LLMHookSpec, Dict[str, Any], str]] = {}
@@ -135,11 +135,11 @@ class HookExecutor:
         return f"{spec.name}|{scope or '_global'}"
 
     def _on_cooldown(self, spec: LLMHookSpec, scope: str) -> bool:
-        """是否处于冷却期（以实际执行时刻为锚）。"""
+        """已受理过的钩子按该会话的上次受理时间计算冷却期。"""
         if spec.cooldown_seconds <= 0:
             return False
-        last = self._last_fired.get(self._throttle_key(spec, scope), 0.0)
-        return (time.monotonic() - last) < spec.cooldown_seconds
+        last = self._last_fired.get(self._throttle_key(spec, scope))
+        return last is not None and time.monotonic() - last < spec.cooldown_seconds
 
     def _schedule(self, spec: LLMHookSpec, payload: Dict[str, Any]) -> None:
         """调度单个钩子：冷却检查 → 防抖合并或立即后台执行。"""

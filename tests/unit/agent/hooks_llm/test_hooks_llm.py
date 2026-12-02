@@ -258,8 +258,10 @@ async def test_transcript_enabled_builds_snapshot(monkeypatch):
     assert captured["messages"][0]["content"] == "x"
 
 
-async def test_cooldown_skips_within_window():
+async def test_cooldown_skips_within_window(monkeypatch: pytest.MonkeyPatch) -> None:
     ran: List[str] = []
+    now = 0.0
+    monkeypatch.setattr("agent.hooks_llm.executor.time", SimpleNamespace(monotonic=lambda: now))
 
     async def _h(ctx: HookContext) -> Optional[str]:
         ran.append("x")
@@ -269,9 +271,15 @@ async def test_cooldown_skips_within_window():
                        cooldown_seconds=60.0)
     executor = _make_executor()
     await executor.dispatch("after_reply", [spec], {"scope": "user_q:1"})
+    now = 59.0
     await executor.dispatch("after_reply", [spec], {"scope": "user_q:1"})
     await _drain(executor)
-    assert ran == ["x"]  # 第二次在冷却期内被跳过
+    assert ran == ["x"]
+
+    now = 60.0
+    await executor.dispatch("after_reply", [spec], {"scope": "user_q:1"})
+    await _drain(executor)
+    assert ran == ["x", "x"]
 
 
 async def test_one_hook_failure_does_not_affect_others():
