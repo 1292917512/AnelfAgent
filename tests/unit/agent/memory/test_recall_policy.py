@@ -13,8 +13,27 @@ from agent.memory.recall_policy import (
     default_recall_policy,
     recall_options,
     recall_turn,
+    reference_note_dirs,
     set_turn_recall_policy,
 )
+
+
+def test_reference_dirs_validate_on_save_and_accept_environment_json(monkeypatch):
+    from core.config import ConfigManager, ConfigRegistry
+
+    key = "memory_recall_reference_dirs"
+    item = ConfigRegistry.get_item(key)
+    assert item and item.default_value == [] and item.type_name == "json"
+    assert item.coerce_value([r"memory\资料", "memory/资料/"]) == ["memory/资料"]
+    for invalid in (["memory/"], ["memory/project/../private"], ["uploads/docs"], [True], "memory/notes"):
+        with pytest.raises(ValueError):
+            item.coerce_value(invalid)
+    monkeypatch.setenv("ANELF_MEMORY_RECALL_REFERENCE_DIRS", '["memory/资料"]')
+    ConfigManager.set(key, [])
+    assert reference_note_dirs() == ("memory/资料",)
+    monkeypatch.delenv("ANELF_MEMORY_RECALL_REFERENCE_DIRS")
+    ConfigManager.set(key, {"unrecognized": True})
+    assert reference_note_dirs() == ()
 
 
 @pytest.mark.parametrize(("grounded", "history", "relations", "expected"), [

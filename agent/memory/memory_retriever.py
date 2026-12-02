@@ -1,8 +1,8 @@
 """MemoryRetriever：被动记忆召回，从对话上下文中自动检索相关记忆注入上下文。
 
 检索由 LLM 规划驱动（plan_retrieval：多查询/实体定位/是否深探），多计划
-查询经 cognee 联邦检索后共识融合（merge_consensus：多路命中加成）；与
-tools.recall 主动召回保持一致的搜索范围。
+查询经 cognee 联邦检索后共识融合（merge_consensus：多路命中加成）。
+原生便签按部署设置参与自动召回，tools.recall 可显式查阅全部便签。
 
 Model Experience（召回归属标注）:
 - 模型看到什么：画像来自主身份的权威正文，普通记忆另带出处与披露标记；main:hub 由逐轮 provider 提供，不进入召回快照；
@@ -41,6 +41,7 @@ from .passages import PassageQuery
 from .probe import deep_probe_hub
 from .probe_render import RecallDelta
 from .recall_format import format_recall_line, load_entity_nodes, render_profile_excerpt
+from .recall_policy import reference_note_dirs
 from .store.tag_intel import ASSOC_PREFIXES
 
 if TYPE_CHECKING:
@@ -177,6 +178,7 @@ class MemoryRetriever:
         无规划时返回空列表；调用方拥有 Future，取消旁路不得取消召回。
         """
         k, min_score = self.recall_limits(top_k)
+        reference_dirs = reference_note_dirs()
         conversation = dialogue_messages(conversation)
 
         all_scopes: List[str] = []
@@ -299,6 +301,7 @@ class MemoryRetriever:
                             self._store.search_unified(
                                 query=q, query_vec=vec, query_tags=mention_tags or None,
                                 limit=k * cognee_config.recall_pool_multiplier, min_score=min_score,
+                                exclude_note_dirs=reference_dirs,
                             ),
                             query=q,
                             client=get_cognee_client(),
@@ -324,6 +327,7 @@ class MemoryRetriever:
                         query_vec=focus_vec,
                         limit=k,
                         min_score=min_score,
+                        exclude_note_dirs=reference_dirs,
                     )
 
                 # 基础 lane：原查询恒先行（计划全换词也只做增强，不替换基础
@@ -808,13 +812,14 @@ class MemoryRetriever:
         query_tags = list(dict.fromkeys(tags + mention_tags)) or None
         query_vec = await self._embedder.embed_query(query) if query else None
         pool_limit = limit * cognee_config.recall_pool_multiplier * (2 if deep else 1)
+        reference_dirs = reference_note_dirs()
 
         async def _lane(q: str, targeted: bool) -> List[MemorySearchResult]:
             vec = query_vec if q == query else await self._embedder.embed_query(q)
             return await federated_search(
                 self._store.search_unified(
                     query=q, query_vec=vec, query_tags=query_tags,
-                    limit=pool_limit,
+                    limit=pool_limit, exclude_note_dirs=reference_dirs,
                 ),
                 query=q, client=get_cognee_client(), config=cognee_config,
                 limit=limit,

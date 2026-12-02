@@ -6,6 +6,7 @@ import asyncio
 import threading
 import time
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -201,6 +202,38 @@ async def test_file_retrieval_preserves_tail_evidence_and_lines(store, mode) -> 
     assert result["provenance"]["truncated"]
 
 
+@pytest.mark.parametrize("mode", ["fts", "like", "vec", "scan"])
+async def test_reference_dirs_filter_before_file_top_k(store, monkeypatch, mode):
+    hidden = "memory/资料_%/月报"
+    siblings = ["memory/资料_%/月报表/note.md", "memory/资料_X/月报/note.md", "uploads/docs/note.md"]
+    paths = [f"{hidden}/deep/{i}.md" for i in range(30)] + siblings
+    await store.upsert_chunks([{
+        "id": f"c{i:02d}", "path": path, "start_line": 1, "end_line": 1, "hash": str(i),
+        "text": "scopeword" if i < 30 else "scopeword with other context",
+        "embedding": pack_embedding([1.0, 0.0] if i < 30 else [0.8, 0.6]), "updated_ns": 1,
+    } for i, path in enumerate(paths)])
+    files = store._files
+    if mode in {"fts", "like"}:
+        if mode == "fts":
+            monkeypatch.setattr(files, "_search_chunks_like", AsyncMock(side_effect=AssertionError("FTS fallback")))
+        else:
+            monkeypatch.setattr(files._conn, "chunks_fts_available", False)
+        query = "scopeword"
+        search = files.search_chunks_fts
+    else:
+        if mode == "vec":
+            monkeypatch.setattr(files, "_fetch_chunks_vector_batch", AsyncMock(side_effect=AssertionError("vec fallback")))
+        else:
+            monkeypatch.setattr(files._conn, "vec_available", False)
+        query = [1.0, 0.0]
+        search = files.search_chunks_vector
+    full = await search(query, limit=3)
+    assert len(full) == 3 and all(hit["path"].startswith(hidden + "/") for hit in full)
+    scoped = await search(query, limit=3, exclude_note_dirs=(hidden,))
+    assert {hit["path"] for hit in scoped} == set(siblings)
+    assert await search(query, limit=3) == full
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_failed_file_replacement_preserves_previous_index(store, memory_dir, monkeypatch, cancel) -> None:
     path = memory_dir / "note.md"
@@ -226,8 +259,10 @@ async def test_failed_file_replacement_preserves_previous_index(store, memory_di
 async def test_live_notes_validate_chunks_and_follow_only_current_section_evidence(tmp_path, monkeypatch):
     from agent.memory import notes, tools
     from agent.memory.memory_retriever import MemoryRetriever
-    from agent.memory.memory_types import MemoryEntry, MemoryType
+    from agent.memory.memory_types import MemoryEntry, MemoryType, RetrievalPlan
     from agent.memory.note_navigation import resolve_note_links
+    from agent.memory.recall_fast import search_local
+    from core.config import ConfigManager
     from core.conversation_scope import bind_scope, reset_scope
     from services.memory import MemoryService
 
@@ -269,6 +304,16 @@ async def test_live_notes_validate_chunks_and_follow_only_current_section_eviden
         retriever = MemoryRetriever(store, embedder)
         messages = await retriever._format_unified_results(hits, scope="group_qq:42")
         assert "window on Wednesday" in str(messages) and "private home address" not in str(messages)
+        dialogue = [{"role": "user", "content": text} for text in ("prior question", "mercuryalias")]
+        monkeypatch.setattr(retriever, "plan_retrieval", AsyncMock(return_value=RetrievalPlan(queries=["otherkey"])))
+        assert key in str(await retriever.recall(dialogue))
+        ConfigManager.set("memory_recall_reference_dirs", ["memory/projects"])
+        assert key not in str(await retriever.recall(dialogue))
+        diagnostic = await retriever.diagnostic_recall("mercuryalias")
+        assert all(hit.path != key for hit in diagnostic["results"])
+        assert not await search_local(retriever, "mercuryalias")
+        assert key not in notes.build_file_index_block()
+        assert any(item["path"] == key for item in notes.list_all_memory_files())
         import json
         manual = json.loads(await tools.recall("mercuryalias"))
         assert [item["id"] for item in manual["related"] if item.get("hop") == "note"] == [r.id for r in allowed]

@@ -22,7 +22,7 @@ def _directory_order(path: Path) -> tuple[int, str]:
     return (2 if path.name in {"events", "profile_backups"} else 1), path.name
 
 
-def note_directory(root: Path) -> str:
+def note_directory(root: Path, *, exclude_note_dirs: tuple[str, ...] = ()) -> str:
     """只读目录项，精确获知嵌套增删；预算用尽后提供完整目录入口。"""
     pending = [root]
     names: list[str] = []
@@ -43,7 +43,11 @@ def note_directory(root: Path) -> str:
                             attributes = item.stat(follow_symlinks=False).st_file_attributes
                             if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                                 continue
-                        children.append(Path(item.path))
+                        child = Path(item.path)
+                        if exclude_note_dirs and f"memory/{child.relative_to(root).as_posix()}" in exclude_note_dirs:
+                            incomplete = True
+                        else:
+                            children.append(child)
                     elif item.name.lower().endswith(".md") and item.is_file(follow_symlinks=False):
                         path = Path(item.path)
                         if path.match("*.md") and path not in (root / "memory.md", root / "heartbeat.md"):

@@ -12,6 +12,7 @@ Token：窗口最多 500 字符，与召回注入预算一致；无额外模型�
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -31,6 +32,16 @@ from ._shared import (
 )
 from .connection import MemoryConnectionManager, fetch_count
 from .tokenizer import tokenize_for_index, tokenize_for_query
+
+
+def _note_path_filter(directories: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+    """限定 chunks（别名 c）的候选范围，目录按完整索引路径逐字匹配。"""
+    if not directories:
+        return "", ()
+    return (
+        " AND NOT EXISTS (SELECT 1 FROM json_each(?) d WHERE instr(c.path, d.value || '/') = 1)",
+        (json.dumps(directories),),
+    )
 
 
 def _passages(results: list[Dict[str, Any]], query: str, notes_root: Path | None) -> list[Dict[str, Any]]:
@@ -182,11 +193,12 @@ class FileIndexStore:
         min_score: float = 0.3,
         *,
         query: str = "",
+        exclude_note_dirs: tuple[str, ...] = (),
     ) -> list[Dict[str, Any]]:
         """在 chunks 表中执行向量搜索：优先 sqlite-vec 索引，降级分批全表扫描。"""
         if self._conn.vec_available and self._conn.vec_dims is not None:
             try:
-                results = await self._search_chunks_vector_vec(query_vec, limit, min_score)
+                results = await self._search_chunks_vector_vec(query_vec, limit, min_score, exclude_note_dirs)
                 return await asyncio.to_thread(_passages, results, query, self._notes_root)
             except Exception as exc:
                 log(f"chunks vec 检索失败，降级全表扫描: {exc}", "WARNING")
@@ -197,7 +209,7 @@ class FileIndexStore:
         merged: list[Dict[str, Any]] = []
         last_id = ""
         while True:
-            rows, last_id = await self._fetch_chunks_vector_batch(last_id, batch_size)
+            rows, last_id = await self._fetch_chunks_vector_batch(last_id, batch_size, exclude_note_dirs)
             if not rows:
                 break
             scored = await asyncio.to_thread(
@@ -214,14 +226,15 @@ class FileIndexStore:
         return await asyncio.to_thread(_passages, merged[:limit], query, self._notes_root)
 
     async def _fetch_chunks_vector_batch(
-        self, last_id: str, batch_size: int,
+        self, last_id: str, batch_size: int, exclude_note_dirs: tuple[str, ...],
     ) -> tuple[list[Any], str]:
         """按 id 游标取一批带向量的 chunks（keyset 分页），返回 (行, 新游标)。"""
         db = await self._conn.get_db()
+        path_filter, params = _note_path_filter(exclude_note_dirs)
         cursor = await db.execute(
-            "SELECT id, path, start_line, end_line, text, embedding FROM chunks "
-            "WHERE embedding IS NOT NULL AND id > ? ORDER BY id LIMIT ?",
-            (last_id, batch_size),
+            "SELECT id, path, start_line, end_line, text, embedding FROM chunks c "
+            f"WHERE embedding IS NOT NULL AND id > ?{path_filter} ORDER BY id LIMIT ?",
+            (last_id, *params, batch_size),
         )
         rows = list(await cursor.fetchall())
         new_last = str(rows[-1]["id"]) if rows else last_id
@@ -253,13 +266,19 @@ class FileIndexStore:
         query_vec: list[float],
         limit: int,
         min_score: float,
+        exclude_note_dirs: tuple[str, ...],
     ) -> list[Dict[str, Any]]:
         """基于 sqlite-vec 的 chunks 精确 KNN 检索。"""
         db = await self._conn.get_db()
+        path_filter, params = _note_path_filter(exclude_note_dirs)
+        candidates = (
+            f" AND chunk_id IN (SELECT id FROM chunks c WHERE embedding IS NOT NULL{path_filter})"
+            if path_filter else ""
+        )
         cursor = await db.execute(
             "SELECT chunk_id, distance FROM chunks_vec "
-            "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-            (pack_embedding(query_vec), max(1, limit)),
+            f"WHERE embedding MATCH ? AND k = ?{candidates} ORDER BY distance",
+            (pack_embedding(query_vec), max(1, limit), *params),
         )
         vec_rows = await cursor.fetchall()
         if not vec_rows:
@@ -268,8 +287,8 @@ class FileIndexStore:
         ids = [str(r["chunk_id"]) for r in vec_rows]
         placeholders = ",".join("?" for _ in ids)
         cursor = await db.execute(
-            f"SELECT id, path, start_line, end_line, text FROM chunks WHERE id IN ({placeholders})",
-            ids,
+            f"SELECT id, path, start_line, end_line, text FROM chunks c WHERE id IN ({placeholders}){path_filter}",
+            (*ids, *params),
         )
         chunk_rows = {str(row["id"]): row for row in await cursor.fetchall()}
 
@@ -290,20 +309,23 @@ class FileIndexStore:
         scored.sort(key=lambda x: x["score"], reverse=True)
         return scored[:limit]
 
-    async def search_chunks_fts(self, query: str, limit: int = 10) -> list[Dict[str, Any]]:
+    async def search_chunks_fts(
+        self, query: str, limit: int = 10, *, exclude_note_dirs: tuple[str, ...] = (),
+    ) -> list[Dict[str, Any]]:
         """在 chunks_fts 中执行全文搜索。"""
         if not self._conn.chunks_fts_available:
-            return await self._search_chunks_like(query, limit)
+            return await self._search_chunks_like(query, limit, exclude_note_dirs)
         fts_query = build_fts_query(query)
         if not fts_query:
             return []
         db = await self._conn.get_db()
+        path_filter, params = _note_path_filter(exclude_note_dirs)
         try:
             cursor = await db.execute(
                 "SELECT c.id, c.path, c.start_line, c.end_line, c.text, rank "
                 "FROM chunks_fts f JOIN chunks c ON c.id = f.id "
-                "WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
-                (fts_query, limit),
+                f"WHERE chunks_fts MATCH ?{path_filter} ORDER BY rank LIMIT ?",
+                (fts_query, *params, limit),
             )
             rows = await cursor.fetchall()
             return await asyncio.to_thread(_passages, [
@@ -318,19 +340,21 @@ class FileIndexStore:
             ], query, self._notes_root)
         except Exception as exc:
             log(f"文件全文检索失败，降级文本匹配: {exc}", "DEBUG", tag="记忆")
-            return await self._search_chunks_like(query, limit)
+            return await self._search_chunks_like(query, limit, exclude_note_dirs)
 
-    async def _search_chunks_like(self, query: str, limit: int) -> list[Dict[str, Any]]:
+    async def _search_chunks_like(
+        self, query: str, limit: int, exclude_note_dirs: tuple[str, ...],
+    ) -> list[Dict[str, Any]]:
         keywords = extract_like_keywords(query)
         if not keywords:
             return []
         db = await self._conn.get_db()
         conditions = " OR ".join(r"text LIKE ? ESCAPE '\'" for _ in keywords)
-        params: list[Any] = [f"%{escape_like(kw)}%" for kw in keywords]
-        params.append(limit)
+        patterns = [f"%{escape_like(kw)}%" for kw in keywords]
+        path_filter, params = _note_path_filter(exclude_note_dirs)
         cursor = await db.execute(
-            f"SELECT id, path, start_line, end_line, text FROM chunks WHERE ({conditions}) LIMIT ?",
-            params,
+            f"SELECT id, path, start_line, end_line, text FROM chunks c WHERE ({conditions}){path_filter} LIMIT ?",
+            (*patterns, *params, limit),
         )
         rows = await cursor.fetchall()
         return await asyncio.to_thread(_passages, [

@@ -612,11 +612,13 @@ class SearchEngine:
         min_score: float = 0.1,
         require_tags: Optional[list[str]] = None,
         tag_query: TagQuery | None = None,
+        *,
+        exclude_note_dirs: tuple[str, ...] = (),
     ) -> list[MemorySearchResult]:
         """统一搜索：同时检索 memories 表和 chunks 表，合并排序返回。
 
         require_tags 为硬过滤（仅 memories 轨生效；文件 chunk 无标签体系，
-        启用硬过滤时不再返回文件结果）。
+        启用硬过滤时不再返回文件结果）。exclude_note_dirs 仅限制便签分块。
         """
         tag_query = tag_query or TagQuery(all_of=tuple(require_tags or ()))
         pool_size = limit * 3
@@ -638,12 +640,15 @@ class SearchEngine:
             tag_query=tag_query,
         )
         chunk_vec_coro = (
-            self._file_index.search_chunks_vector(query_vec, limit=pool_size, min_score=0.05, query=query)
+            self._file_index.search_chunks_vector(
+                query_vec, limit=pool_size, min_score=0.05, query=query, exclude_note_dirs=exclude_note_dirs,
+            )
             if query_vec and not tag_query.active
             else _empty_chunk_vec()
         )
         chunk_fts_coro = (
-            self._file_index.search_chunks_fts(query, limit=pool_size) if not tag_query.active else _empty_chunk_fts()
+            self._file_index.search_chunks_fts(query, limit=pool_size, exclude_note_dirs=exclude_note_dirs)
+            if not tag_query.active else _empty_chunk_fts()
         )
 
         mem_results, chunk_vec_results, chunk_fts_results = await asyncio.gather(

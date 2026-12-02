@@ -1,12 +1,13 @@
 """自动召回的全局默认、输入覆盖与单轮策略。
 
-模型可见：策略工具返回生效档位；召回结果沿用实体与记忆标签。
+模型可见：策略工具返回生效档位；自动召回与便签目录摘要按部署设置略过参考目录。
 Token 影响：关闭/标签/快速档减少自动检索，手动 recall 不受限制。
 缓存影响：策略不进入 stable 层，首轮深探快照仅经 provider 尾部注入。
 """
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from typing import AsyncIterator, Iterator, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from core.config import get_config, get_config_bool, register_configs_safe
+from core.log import log
 
 RecallLevel = Literal["off", "tags", "fast", "deep"]
 
@@ -51,6 +53,30 @@ class RecallTurn:
 
 _override: ContextVar[RecallPolicy | None] = ContextVar("recall_override", default=None)
 _turn: ContextVar[RecallTurn | None] = ContextVar("recall_turn", default=None)
+
+
+def _validate_reference_dirs(value: object) -> list[str]:
+    """将配置中心的目录列表规范为区分大小写的便签索引路径。"""
+    if not isinstance(value, list):
+        raise ValueError('参考目录须为 JSON 数组，例如 ["memory/acceptance"]')
+    directories: list[str] = []
+    for item in value:
+        path = item.replace("\\", "/").removesuffix("/") if isinstance(item, str) else ""
+        if (not path.startswith("memory/") or "\x00" in path
+                or any(part in {"", ".", ".."} for part in path.split("/"))):
+            raise ValueError("参考目录须为 memory/ 下的子目录，例如 memory/projects/reports")
+        directories.append(path)
+    return list(dict.fromkeys(directories))
+
+
+def reference_note_dirs() -> tuple[str, ...]:
+    """读取自动召回的参考目录。手工配置格式错误时保留完整检索范围。"""
+    try:
+        value = get_config("memory_recall_reference_dirs", [])
+        return tuple(_validate_reference_dirs(json.loads(value) if isinstance(value, str) else value))
+    except ValueError as exc:
+        log(f"参考便签目录配置无效，使用完整检索范围：{exc}", "DEBUG", tag="记忆")
+        return ()
 
 
 def default_recall_policy() -> RecallPolicy:
@@ -130,6 +156,13 @@ async def recall_turn(
 
 
 register_configs_safe({"memory/recall": {
+    "memory_recall_reference_dirs": {
+        "title": "仅供主动查阅的便签目录",
+        "description": '便签子目录的 JSON 数组，例如 ["memory/acceptance"]。自动召回与目录摘要略过其中的便签，手动 recall、搜索与读取可查阅全部目录。空数组使用完整范围。',
+        "default": [],
+        "validator": _validate_reference_dirs,
+        "advanced": True,
+    },
     "memory_query_rewrite_enabled": {
         "description": "召回前是否用轻量 LLM 改写检索查询（口语→检索友好形式）",
         "default": True,

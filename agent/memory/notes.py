@@ -33,6 +33,7 @@ from core.tool_registry import activate_group, deferred_tool
 
 from .memory_utils import list_memory_md_files
 from .note_directory import note_directory
+from .recall_policy import reference_note_dirs
 
 EntityRegistry.register_group_order("notes", 12)
 
@@ -981,7 +982,7 @@ def build_heartbeat_status_block() -> str:
 
 def build_file_index_block() -> str:
     """构建文件索引 + 生命周期提示（归入 context 层）。"""
-    file_index = note_directory(get_memory_dir())
+    file_index = note_directory(get_memory_dir(), exclude_note_dirs=reference_note_dirs())
     if not file_index:
         return ""
     from core.config import get_config_int

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from core.log import log
 
 from .memory_types import MemorySearchResult
-from .recall_policy import RecallPolicy
+from .recall_policy import RecallPolicy, reference_note_dirs
 
 if TYPE_CHECKING:
     from .memory_retriever import MemoryRetriever
@@ -37,6 +37,7 @@ async def search_local(retriever: MemoryRetriever, query: str, *,
     return await retriever._store.search_unified(
         query=query, query_vec=vector, query_tags=list(tags) or None,
         require_tags=list(tags) or None, limit=k, min_score=min_score,
+        exclude_note_dirs=reference_note_dirs(),
     )
 
 

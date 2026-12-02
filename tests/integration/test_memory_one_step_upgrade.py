@@ -121,6 +121,9 @@ async def _exercise(root: Path, mode: str) -> None:
         from agent.memory.note_navigation import resolve_note_links
         hits = await store.search_unified("projectalias")
         assert hits and hits[0].path == topic_key
+        scoped_hits = await store.search_unified("projectalias", [0.1, 0.9], exclude_note_dirs=("memory/projects/alpha",))
+        assert all(hit.path != topic_key for hit in scoped_hits)
+        assert await store.search_unified("projectalias") == hits
         linked = await resolve_note_links(store, hits, "group_qq:42")
         assert [item.id for item in linked] == [f"mem:{proof['reference']}"]
         assert await store.get_cognee_sync_status() == queue
