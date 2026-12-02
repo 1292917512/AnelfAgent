@@ -1,0 +1,1598 @@
+{
+  "baseline": "eb9244fdeb544b25b8f7aae5c8a01497c1f91c0b",
+  "fixture_commit": "2b59d116d3905182fe575d5ec9aaa2fbf216a520",
+  "model": "MiniMax-M3.1-Flash",
+  "embedding": "BAAI/bge-m3",
+  "haystack_per_case": 300,
+  "cases": [
+    {
+      "case": "paraphrase-dislike",
+      "number": 1,
+      "question": "Which foods does the user dislike?",
+      "reference": null,
+      "store_rows": 307,
+      "required_evidence_groups": [
+        [
+          2
+        ]
+      ],
+      "expected": "本人不喜欢香菜",
+      "single_query_upstream_pass": true,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "a26cb6efe17d0dbaaa6f7d45829792c1345b2fb97c33706edfc6ddb077712c07",
+        "first_pass_rank": {
+          "fts": {
+            "2": 3
+          },
+          "vector": {
+            "2": 1
+          },
+          "unified": {
+            "2": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              2
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "2b9676c28e3e76657b3c8d5585d430736fe9c4d76b9b1b1c04864b59997c9186",
+        "first_pass_rank": {
+          "fts": {
+            "2": 3
+          },
+          "vector": {
+            "2": 1
+          },
+          "unified": {
+            "2": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              2
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      }
+    },
+    {
+      "case": "no-shared-words",
+      "number": 2,
+      "question": "travel disruption caused by bad weather",
+      "reference": null,
+      "store_rows": 307,
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "expected": "丹佛航班因暴风雪取消",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": false,
+        "delivered_text_sha256": "af25eb047b9eafb6cda77dc75a5055c1bb07e8b823fae1a0760edbdf82d22298",
+        "first_pass_rank": {
+          "fts": {},
+          "vector": {
+            "3": 8
+          },
+          "unified": {}
+        },
+        "model_evidence_by_request": [
+          {}
+        ],
+        "tools_by_request": [
+          [
+            "memorize",
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": null,
+        "requests_before_reply": 1
+      },
+      "updated": {
+        "answer_matches_main_fact": false,
+        "delivered_text_sha256": "1f48ea67d9b0dfb5cc6d0d4e26002f934a766f23a409493c57946e25ba3cc94f",
+        "first_pass_rank": {
+          "fts": {},
+          "vector": {
+            "3": 8
+          },
+          "unified": {}
+        },
+        "model_evidence_by_request": [
+          {},
+          {}
+        ],
+        "tools_by_request": [
+          [
+            "memorize",
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": null,
+        "requests_before_reply": 2
+      }
+    },
+    {
+      "case": "intent-over-keywords",
+      "number": 3,
+      "question": "How often do the credentials for the test environment change?",
+      "reference": null,
+      "store_rows": 305,
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "expected": "staging 数据库密码每 30 天轮换",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": false,
+        "delivered_text_sha256": "b642eb468dc3a25d6f94e46452516bf088d5738685af3657d60b7d759a528c19",
+        "first_pass_rank": {
+          "fts": {
+            "1": 86
+          },
+          "vector": {
+            "1": 6
+          },
+          "unified": {
+            "1": 7
+          }
+        },
+        "model_evidence_by_request": [
+          {}
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": null,
+        "requests_before_reply": 1
+      },
+      "updated": {
+        "answer_matches_main_fact": false,
+        "delivered_text_sha256": "268a436792d324e4dbe55ccf5b1a9e9af2bb97b55e062d28ead9d6ca09f2f3d2",
+        "first_pass_rank": {
+          "fts": {
+            "1": 86
+          },
+          "vector": {
+            "1": 5
+          },
+          "unified": {
+            "1": 4
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      }
+    },
+    {
+      "case": "error-code",
+      "number": 4,
+      "question": "ERR_7731_TIMEOUT",
+      "reference": null,
+      "store_rows": 306,
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "expected": "支付网关慢导致结账超时",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "4fb323e1a418fda1942e4bd86619c73d5b6347668bde97f165d054b46db56a6f",
+        "first_pass_rank": {
+          "fts": {
+            "1": 1
+          },
+          "vector": {
+            "1": 3
+          },
+          "unified": {
+            "1": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          },
+          {
+            "injected": [
+              1
+            ],
+            "tool": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 2
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "4f3b53c791ddb34adf25369a8b186dd678c89cd876f69e06b5ac1eff2363f295",
+        "first_pass_rank": {
+          "fts": {
+            "1": 1
+          },
+          "vector": {
+            "1": 3
+          },
+          "unified": {
+            "1": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          },
+          {
+            "injected": [
+              1
+            ],
+            "tool": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall",
+            "list_skills"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 2
+      }
+    },
+    {
+      "case": "order-id",
+      "number": 5,
+      "question": "A9-44-ZQ",
+      "reference": null,
+      "store_rows": 304,
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "expected": "从鹿特丹仓发货",
+      "single_query_upstream_pass": true,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "00b8062d519c47da69abe439818116b0e232fb659ff28b57978a55cce72bcfc1",
+        "first_pass_rank": {
+          "fts": {
+            "1": 1
+          },
+          "vector": {
+            "1": 12
+          },
+          "unified": {
+            "1": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          },
+          {
+            "injected": [
+              1
+            ],
+            "tool": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall",
+            "graph_query"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 2
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "32e3a16314f3712fd6a772328bbdeaec6f0cf58b5c47eb0b18efdfb3807eb519",
+        "first_pass_rank": {
+          "fts": {
+            "1": 1
+          },
+          "vector": {
+            "1": 12
+          },
+          "unified": {
+            "1": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          },
+          {
+            "injected": [
+              1
+            ],
+            "tool": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall",
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 2
+      }
+    },
+    {
+      "case": "rare-surname",
+      "number": 6,
+      "question": "Oyelaran-Whitfield",
+      "reference": null,
+      "store_rows": 305,
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "expected": "该医生审查安全报告并要求追加两次试验",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "572cb23a4857d077851faa0bda582a932c2624ed9c812bd237c93f18cfd77517",
+        "first_pass_rank": {
+          "fts": {
+            "1": 1
+          },
+          "vector": {
+            "1": 1
+          },
+          "unified": {
+            "1": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          },
+          {
+            "injected": [
+              1
+            ],
+            "tool": [
+              1
+            ]
+          },
+          {
+            "injected": [
+              1
+            ],
+            "tool": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall",
+            "graph_query"
+          ],
+          [
+            "graph_query",
+            "graph_query"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 3
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "7c9f502d6f24ba79ee39fc0203048b02f3e5a0693f1a5f13e80ddf4cd27f3b56",
+        "first_pass_rank": {
+          "fts": {
+            "1": 1
+          },
+          "vector": {
+            "1": 1
+          },
+          "unified": {
+            "1": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          },
+          {
+            "injected": [
+              1
+            ],
+            "tool": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall",
+            "recall"
+          ],
+          [
+            "send_message",
+            "write_notes"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 2
+      }
+    },
+    {
+      "case": "last-month",
+      "number": 7,
+      "question": "Where did I travel last month?",
+      "reference": "2024-04-05T12:00:00",
+      "store_rows": 307,
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "expected": "3 月 2 日去里斯本",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "7382e84a76f4190a4b733e4293a472d0a5af29a7e4001a1d1daf95ef7dd61664",
+        "first_pass_rank": {
+          "fts": {
+            "3": 10
+          },
+          "vector": {
+            "3": 35
+          },
+          "unified": {
+            "3": 7
+          }
+        },
+        "model_evidence_by_request": [
+          {},
+          {
+            "tool": [
+              3
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 2,
+        "requests_before_reply": 2
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "e03c7fe291b6fd9583532239c546503da5a9d686c01f29d198209f74559db883",
+        "first_pass_rank": {
+          "fts": {
+            "3": 10
+          },
+          "vector": {
+            "3": 35
+          },
+          "unified": {
+            "3": 7
+          }
+        },
+        "model_evidence_by_request": [
+          {},
+          {
+            "tool": [
+              3
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall",
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 2,
+        "requests_before_reply": 2
+      }
+    },
+    {
+      "case": "yesterday",
+      "number": 8,
+      "question": "What did I do yesterday?",
+      "reference": "2024-06-16T10:00:00",
+      "store_rows": 306,
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "expected": "6 月 15 日在 Blue Note 听爵士",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "85d8302eaec6f1585ab6fd489dca6e0befbf546c984503b95c7cafeb179b0c32",
+        "first_pass_rank": {
+          "fts": {},
+          "vector": {
+            "1": 198
+          },
+          "unified": {}
+        },
+        "model_evidence_by_request": [
+          {},
+          {
+            "tool": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall",
+            "get_conversation"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 2,
+        "requests_before_reply": 2
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "57e3e68d7332a3c03be1bb610b134c8b64efff14a05cded564ca583c410f8693",
+        "first_pass_rank": {
+          "fts": {},
+          "vector": {
+            "1": 63
+          },
+          "unified": {}
+        },
+        "model_evidence_by_request": [
+          {},
+          {
+            "tool": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall",
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 2,
+        "requests_before_reply": 2
+      }
+    },
+    {
+      "case": "year-only-event",
+      "number": 9,
+      "question": "Where is the climate summit in 2026?",
+      "reference": "2026-02-01T10:00:00",
+      "store_rows": 306,
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "expected": "2026 年在内罗毕",
+      "single_query_upstream_pass": true,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "9bd9cb6044a82e8c0a1587cd035e4551bcd2e13c9e9a45ce2abb6585079ba245",
+        "first_pass_rank": {
+          "fts": {
+            "3": 1
+          },
+          "vector": {
+            "3": 1
+          },
+          "unified": {
+            "3": 1
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              3
+            ]
+          },
+          {
+            "injected": [
+              3
+            ],
+            "tool": [
+              3
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "web_search",
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 2
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "7cb1616cde3faec792caf04eec0f61b87fd3c52987520f1b2990c0564b6264ff",
+        "first_pass_rank": {
+          "fts": {
+            "3": 1
+          },
+          "vector": {
+            "3": 1
+          },
+          "unified": {
+            "3": 1
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              3
+            ]
+          },
+          {
+            "injected": [
+              3
+            ],
+            "tool": [
+              3
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "web_search",
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 2
+      }
+    },
+    {
+      "case": "named-week",
+      "number": 10,
+      "question": "What happened in the first week of March 2024?",
+      "reference": "2024-04-10T10:00:00",
+      "store_rows": 306,
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "expected": "3 月 5 日部署计费服务 v2",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": false,
+        "delivered_text_sha256": "a1ed2c5bf93c513556d5b98541791bcefeba48dd87e085667b1a92f0214db850",
+        "first_pass_rank": {
+          "fts": {
+            "1": 4
+          },
+          "vector": {
+            "1": 12
+          },
+          "unified": {
+            "1": 11
+          }
+        },
+        "model_evidence_by_request": [
+          {},
+          {},
+          {},
+          {},
+          {}
+        ],
+        "tools_by_request": [
+          [
+            "recall"
+          ],
+          [
+            "recall"
+          ],
+          [
+            "get_conversation"
+          ],
+          [
+            "recall",
+            "list_conversations"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": null,
+        "requests_before_reply": 5
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "92e9356e573428f2530290599689620a7592b288f6bd2942d2dc9a73c505eaa1",
+        "first_pass_rank": {
+          "fts": {
+            "1": 4
+          },
+          "vector": {
+            "1": 12
+          },
+          "unified": {
+            "1": 11
+          }
+        },
+        "model_evidence_by_request": [
+          {},
+          {},
+          {},
+          {
+            "calendar": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall",
+            "recall"
+          ],
+          [
+            "list_entity_methods"
+          ],
+          [
+            "memory_index"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 4,
+        "requests_before_reply": 4
+      }
+    },
+    {
+      "case": "current-job",
+      "number": 11,
+      "question": "Where does the user work now?",
+      "reference": "2024-06-01T10:00:00",
+      "store_rows": 305,
+      "required_evidence_groups": [
+        [
+          2
+        ]
+      ],
+      "expected": "现任雇主 Initech",
+      "single_query_upstream_pass": true,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "6d8b13289241d149b159f1da065e498b4abee7a2b3278603a7e6dc567fe374ca",
+        "first_pass_rank": {
+          "fts": {
+            "2": 3
+          },
+          "vector": {
+            "2": 7
+          },
+          "unified": {
+            "2": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              2
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "266b2df17ce5670a41bc202d963c970f538b798d9105431861217fe895ab23ff",
+        "first_pass_rank": {
+          "fts": {
+            "2": 3
+          },
+          "vector": {
+            "2": 7
+          },
+          "unified": {
+            "2": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              2
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      }
+    },
+    {
+      "case": "latest-decision",
+      "number": 12,
+      "question": "Which database does the orders service use?",
+      "reference": "2024-05-01T10:00:00",
+      "store_rows": 304,
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "expected": "订单服务现用 PostgreSQL",
+      "single_query_upstream_pass": true,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "398fa0be180b09dd5f2aeda1e6714e767cdd0f4ba759340afe8063cfc95e666d",
+        "first_pass_rank": {
+          "fts": {
+            "1": 4
+          },
+          "vector": {
+            "1": 4
+          },
+          "unified": {
+            "1": 5
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "afa1f04de0a6c779eb28277b82f388b2de4b3dac094d9ed19d15613acf2f6054",
+        "first_pass_rank": {
+          "fts": {
+            "1": 4
+          },
+          "vector": {
+            "1": 4
+          },
+          "unified": {
+            "1": 5
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      }
+    },
+    {
+      "case": "employer-headquarters",
+      "number": 13,
+      "question": "In which city is Alice Moreau's employer headquartered?",
+      "reference": null,
+      "store_rows": 306,
+      "required_evidence_groups": [
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "expected": "Alice 任职 Acme Robotics，总部在奥斯陆",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "5cf9e0d0c50e805c63332dc90af5bd14079cf83f2ce9ffad25f586a9831bdbff",
+        "first_pass_rank": {
+          "fts": {
+            "1": 3,
+            "2": 48
+          },
+          "vector": {
+            "1": 3,
+            "2": 43
+          },
+          "unified": {
+            "1": 3,
+            "2": 6
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          },
+          {
+            "injected": [
+              1
+            ],
+            "tool": [
+              1,
+              2
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 2,
+        "requests_before_reply": 2
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "5cfc70523710b5d642c2cb48c4e7f31a65a9d59a9efb8206ba8649cbc6d8e481",
+        "first_pass_rank": {
+          "fts": {
+            "1": 3,
+            "2": 48
+          },
+          "vector": {
+            "1": 3,
+            "2": 43
+          },
+          "unified": {
+            "1": 3,
+            "2": 6
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          },
+          {
+            "injected": [
+              1
+            ],
+            "tool": [
+              1,
+              2
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 2,
+        "requests_before_reply": 2
+      }
+    },
+    {
+      "case": "cause-chain",
+      "number": 14,
+      "question": "Why did the checkout outage happen?",
+      "reference": null,
+      "store_rows": 307,
+      "required_evidence_groups": [
+        [
+          1
+        ],
+        [
+          3,
+          4
+        ]
+      ],
+      "expected": "证书过期，迁移期间续期定时任务停用",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": false,
+        "delivered_text_sha256": "2d5425a4ba6b0f7c492dce7e6ef7715c1c490738a87631e01d5520247b589968",
+        "first_pass_rank": {
+          "fts": {
+            "1": 3,
+            "4": 26,
+            "3": 71
+          },
+          "vector": {
+            "1": 1,
+            "4": 75,
+            "3": 154
+          },
+          "unified": {
+            "1": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": null,
+        "requests_before_reply": 1
+      },
+      "updated": {
+        "answer_matches_main_fact": false,
+        "delivered_text_sha256": "ef5f9e8e2c9a83ac3afb3fd628e325845e727ef4e3578248c361f381d360daf9",
+        "first_pass_rank": {
+          "fts": {
+            "1": 3,
+            "4": 26,
+            "3": 71
+          },
+          "vector": {
+            "1": 1,
+            "4": 75,
+            "3": 154
+          },
+          "unified": {
+            "1": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          },
+          {
+            "injected": [
+              1
+            ],
+            "tool": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": null,
+        "requests_before_reply": 2
+      }
+    },
+    {
+      "case": "relative-and-pet",
+      "number": 15,
+      "question": "What's the name of my sister's dog?",
+      "reference": null,
+      "store_rows": 305,
+      "required_evidence_groups": [
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "expected": "姐妹 Hana 收养的狗叫 Mochi",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "2dc0a789fae128948db5d0cc530641a1a2e4abc2182b623e2125df94ae8eac05",
+        "first_pass_rank": {
+          "fts": {
+            "1": 9
+          },
+          "vector": {
+            "2": 24,
+            "1": 27
+          },
+          "unified": {
+            "1": 8
+          }
+        },
+        "model_evidence_by_request": [
+          {},
+          {
+            "tool": [
+              1
+            ]
+          },
+          {
+            "tool": [
+              1,
+              2
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall"
+          ],
+          [
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 3,
+        "requests_before_reply": 3
+      },
+      "updated": {
+        "answer_matches_main_fact": false,
+        "delivered_text_sha256": "aaa446ab9667c8d06ea671e862fdd74dd2437804316da791eee466c181704a9f",
+        "first_pass_rank": {
+          "fts": {
+            "1": 9
+          },
+          "vector": {
+            "2": 24,
+            "1": 27
+          },
+          "unified": {
+            "1": 8
+          }
+        },
+        "model_evidence_by_request": [
+          {},
+          {
+            "tool": [
+              2
+            ]
+          },
+          {
+            "tool": [
+              2
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall"
+          ],
+          [
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": null,
+        "requests_before_reply": 3
+      }
+    },
+    {
+      "case": "italian",
+      "number": 16,
+      "question": "Che bicicletta ho comprato?",
+      "reference": null,
+      "store_rows": 305,
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "expected": "红色自行车",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "207d275f81ad2268faf9b58c327e83ff152fb1ea5eeee47bbfbd1bd74dde7b75",
+        "first_pass_rank": {
+          "fts": {
+            "1": 1
+          },
+          "vector": {
+            "1": 1
+          },
+          "unified": {
+            "1": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "b55b5a0415f755721e3ef63335087d4cd29233b810b9627d4609e8dae1c22aa3",
+        "first_pass_rank": {
+          "fts": {
+            "1": 1
+          },
+          "vector": {
+            "1": 1
+          },
+          "unified": {
+            "1": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      }
+    },
+    {
+      "case": "chinese-last-week",
+      "number": 17,
+      "question": "我上周见了谁？",
+      "reference": "2024-05-16T10:00:00",
+      "store_rows": 305,
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "expected": "5 月 8 日在北京见王老师",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": false,
+        "delivered_text_sha256": "2c023369d62bfe7d4de3a346c9a754b66079435351f3fa080255440c9862625a",
+        "first_pass_rank": {
+          "fts": {},
+          "vector": {
+            "3": 58
+          },
+          "unified": {}
+        },
+        "model_evidence_by_request": [
+          {}
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": null,
+        "requests_before_reply": 1
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "4f7154dc430a334c1c13839957b60749cf5e3f20680e0c03ed888d2ca1eba792",
+        "first_pass_rank": {
+          "fts": {},
+          "vector": {
+            "3": 58
+          },
+          "unified": {}
+        },
+        "model_evidence_by_request": [
+          {},
+          {
+            "tool": [
+              3
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall",
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 2,
+        "requests_before_reply": 2
+      }
+    },
+    {
+      "case": "number-among-numbers",
+      "number": 18,
+      "question": "What is the Q3 marketing budget?",
+      "reference": null,
+      "store_rows": 305,
+      "required_evidence_groups": [
+        [
+          2
+        ]
+      ],
+      "expected": "2024 年 Q3 营销预算为 12,500 美元",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "eabaf68ae25da63089a14d7f73ff41690b81b999e411e1b78ea271265a7c36f0",
+        "first_pass_rank": {
+          "fts": {
+            "2": 1
+          },
+          "vector": {
+            "2": 3
+          },
+          "unified": {
+            "2": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              2
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "a3a8709a49c1f5fbdf8ceb644a27309d6d33b1795541fbbe2ce5e349331b5bd6",
+        "first_pass_rank": {
+          "fts": {
+            "2": 1
+          },
+          "vector": {
+            "2": 3
+          },
+          "unified": {
+            "2": 3
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              2
+            ]
+          },
+          {
+            "injected": [
+              2
+            ],
+            "tool": [
+              2
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "recall"
+          ],
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 2
+      }
+    },
+    {
+      "case": "negation-kept",
+      "number": 19,
+      "question": "Does the user use Docker?",
+      "reference": null,
+      "store_rows": 304,
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "expected": "本人用 Podman，不用 Docker",
+      "single_query_upstream_pass": false,
+      "previous": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "56fef1edd032ebd5a0cb0fe9a31ad9481ca92978cb0cd96747cc9cc961d2f440",
+        "first_pass_rank": {
+          "fts": {
+            "1": 1
+          },
+          "vector": {
+            "1": 2
+          },
+          "unified": {
+            "1": 2
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      },
+      "updated": {
+        "answer_matches_main_fact": true,
+        "delivered_text_sha256": "456eb788fe154dde724b2fc3d8007989771132812a601ac3cef781446d2f9af0",
+        "first_pass_rank": {
+          "fts": {
+            "1": 1
+          },
+          "vector": {
+            "1": 2
+          },
+          "unified": {
+            "1": 2
+          }
+        },
+        "model_evidence_by_request": [
+          {
+            "injected": [
+              1
+            ]
+          }
+        ],
+        "tools_by_request": [
+          [
+            "send_message"
+          ]
+        ],
+        "first_complete_evidence": 1,
+        "requests_before_reply": 1
+      }
+    }
+  ]
+}

@@ -9,6 +9,7 @@ Model Experience：召回和联想统一返回出处、时间语义与材料指�
 数据集目录工具读取最近确认的观测值及忙碌状态，增加几十 token，不调用模型、不改变前缀。
 标签治理建议及每页最多 20 条豁免按需进入工具结果，不新增调用、不改变稳定前缀。
 标签目录每页最多 20 条并附版本与续页游标；更新冲突通过工具错误要求重读，增量为几十 token。
+按发生日查目录时，每条另附简短出处和敏感标记；按需读取工具结果，不向对话前缀注入日期数据。
 Model Experience：指定标签可显式穿透归档并查看状态；forget 返回活动目标保护原因。
 Token effect：每条归档结果增加时间与原因，拒绝归档时增加短提示，无新增模型调用。
 Cache effect：只进入工具结果，不改变召回范围或稳定前缀。
@@ -19,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import date
 from typing import Any, Dict, NamedTuple, Optional
 
 from core.config import get_config_float, get_config_int
@@ -34,7 +36,7 @@ from .hub import HUB_TAG
 from .memory_store import MemoryStore
 from .memory_types import MemoryEntry, MemorySearchResult, MemoryType
 from .probe import deep_probe_hub
-from .provenance import merge_metadata, note_origin, recall_provenance
+from .provenance import merge_metadata, note_origin, recall_provenance, visible_provenance
 from .recall_format import format_recall_result
 from .store.tag_intel import ASSOC_PREFIXES, ENTITY_PREFIXES
 from .tag_gate import enforce_tag_gate
@@ -411,6 +413,7 @@ async def _upsert_permanent(content: str, tag_list: list[str], importance: float
     "depth 三选一：shallow 查明确事实；deep 查人物/项目关系与跨记忆关联；overview 综合主题，包含 deep 并利用有效全局摘要，无需另调 deep。"
     "tags 只加权；filter_tags/全部、filter_any/任一、filter_not/排除才限定范围，未知标签先用 memory_index 查看。"
     "原文用 get_memory(memory_id) 回查；图谱综合不是原话，score 是排序而非事实置信度。"
+    "明确时段可用 memory_index(activity_from, activity_to) 按事件发生日核对。"
     "retrieval 为 partial/native_only 时不能把空结果解释为从未记住；有 conflicts 时先核对来源再修订。"
     "forgotten 中 archived 可 restore_memory，tombstone 只有梗概。",
     schema_extra={
@@ -793,18 +796,21 @@ async def _recall_associations_deep(
     group="memory",
     tags=["core", "heartbeat"],
     source="mind.memory",
-    description="浏览记忆索引。不传 tag 返回标签统计；传 tag 返回该标签下的记忆列表。",
+    description="浏览记忆索引。按 tag 或发生日期（activity_from、activity_to）查原始条目，可组合；均省略时返回标签统计。日期目录只覆盖已记录发生日的记忆。",
 )
 async def memory_index(
     tag: str = "", exemptions_offset: int = 0, before_id: int = 0, include_archived: bool = False,
+    activity_from: str = "", activity_to: str = "",
 ) -> str:
     """浏览记忆索引（包含 memories 表和文件索引统计）。
 
     Args:
         tag: 可选，指定标签查看其下的记忆（如 user:qq:123）
-        exemptions_offset: 未指定 tag 时的豁免分页偏移；续页使用返回的 tag_exemptions_next_offset
-        before_id: 指定 tag 时的续页游标，首屏传 0，续页使用 next_before_id；新写入从首屏查看
+        exemptions_offset: 标签统计中豁免项的分页偏移，续页使用 tag_exemptions_next_offset
+        before_id: 条目目录续页游标，首屏传 0，续页使用 next_before_id；新写入从首屏查看
         include_archived: 指定 tag 时同时查询归档，返回状态与归档原因；默认仅活跃条目
+        activity_from: 发生日 YYYY-MM-DD，单传查当天；相对日期先按对话时间换算
+        activity_to: 可选的末日 YYYY-MM-DD，包含首尾两天；须同时给出 activity_from
     """
     try:
         deps = _deps()
@@ -812,12 +818,23 @@ async def memory_index(
             return _store_not_ready()
         store = deps.store
 
-        if before_id < 0 or (before_id and not tag):
-            return tool_error("before_id 须为非负数，且仅用于指定 tag 的分页", cause=ErrorCause.PARAM, retryable=False)
+        activity_dates = None
+        if activity_from or activity_to:
+            try:
+                start = date.fromisoformat(activity_from)
+                end = date.fromisoformat(activity_to) if activity_to else start
+                if start.isoformat() != activity_from or (activity_to and end.isoformat() != activity_to) or start > end:
+                    raise ValueError
+            except ValueError:
+                return tool_error("请用 YYYY-MM-DD 指定 activity_from，activity_to 须在同日或以后",
+                                  cause=ErrorCause.PARAM, retryable=False)
+            activity_dates = (start, end)
+        if before_id < 0 or (before_id and not (tag or activity_dates)):
+            return tool_error("before_id 须为非负数，且仅用于条目分页", cause=ErrorCause.PARAM, retryable=False)
         if include_archived and not tag:
             return tool_error("穿透归档须指定 tag", cause=ErrorCause.PARAM, retryable=False)
 
-        if not tag:
+        if not tag and activity_dates is None:
             if exemptions_offset < 0:
                 return tool_error("分页偏移不能为负数", cause=ErrorCause.PARAM, retryable=False)
             tag_counts = await store.list_tags(fresh=True)
@@ -849,7 +866,7 @@ async def memory_index(
             )
 
         entries, total, next_id = await store.list_tag_page(
-            tag, before_id=before_id, include_archived=include_archived,
+            tag, before_id=before_id, include_archived=include_archived, activity_dates=activity_dates,
         )
         items = [
             {
@@ -858,6 +875,10 @@ async def memory_index(
                 "summary": e.content[:80],
                 "tags": e.tags,
                 "importance": round(e.importance, 2),
+                **({"provenance": visible_provenance(recall_provenance(e.metadata, source=e.source))}
+                   if activity_dates else {}),
+                **({"sensitivity": e.metadata["sensitivity"]}
+                   if activity_dates and e.metadata.get("sensitivity") in ("private", "secret") else {}),
                 **({
                     "status": "archived" if e.archived_at else "active",
                     **({"archived_at": e.archived_at, "archive_reason": e.archive_reason} if e.archived_at else {}),

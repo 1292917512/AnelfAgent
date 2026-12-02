@@ -92,6 +92,49 @@ class TestExemptionStore:
 
 
 class TestExemptTool:
+    async def test_event_calendar_filters_stored_dates_and_keeps_attribution(self, store: MemoryStore) -> None:
+        from agent.memory.provenance import note_origin
+
+        async def add(content: str, day: str, tag: str = "topic:trip") -> int:
+            return await store.add(MemoryEntry(
+                memory_type=MemoryType.EPISODIC, content=content, tags=[tag],
+                timestamp=1, metadata={**note_origin("group_qq:42"), "activity_date": day, "sensitivity": "private"},
+            ))
+
+        leap = await add("first", "2024-02-29")
+        last = await add("second", "2024-03-01", "topic:work")
+        archived = await add("archived", "2024-02-29")
+        assert await store.archive_memory(archived, reason="governance")
+        for day in ("", "2024-02-28", "2024-03-02", "2024-02-30", "2024-02-29T12:00:00"):
+            await add("outside or invalid " + day, day)
+        malformed = await add("older unparseable metadata", "2024-02-29")
+        db = await store._get_db()
+        await db.execute("UPDATE memories SET metadata_json = ? WHERE id = ?", ("{", malformed))
+        await db.commit()
+
+        mem_tools.memory_tools_port.set(mem_tools.MemoryToolDeps(store, None))
+        try:
+            options = {"activity_from": "2024-02-29", "activity_to": "2024-03-01"}
+            page = json.loads(await mem_tools.memory_index(**options))
+            assert [item["id"] for item in page["memories"]] == [last, leap]
+            assert page["total"] == 2 and page["next_before_id"] is None
+            row = page["memories"][0]
+            assert row["sensitivity"] == "private"
+            assert row["provenance"]["activity_date"] == "2024-03-01"
+            assert row["provenance"]["origins"][0]["scope"] == "group_qq:42"
+            single = json.loads(await mem_tools.memory_index(activity_from="2024-02-29"))
+            assert [item["id"] for item in single["memories"]] == [leap]
+            filtered = json.loads(await mem_tools.memory_index("topic:trip", include_archived=True, **options))
+            assert [(r["id"], r["status"]) for r in filtered["memories"]] == [(archived, "archived"), (leap, "active")]
+            later = json.loads(await mem_tools.memory_index(before_id=last, **options))
+            assert later["total"] == 2 and [r["id"] for r in later["memories"]] == [leap]
+            assert json.loads(await mem_tools.memory_index(include_archived=True, **options))["cause"] == "param"
+            for start, end in (("", "2024-03-01"), ("2024-02-30", ""), ("20240229", ""), ("2024-03-01", "2024-02-29")):
+                rejected = json.loads(await mem_tools.memory_index(activity_from=start, activity_to=end))
+                assert rejected["cause"] == "param"
+        finally:
+            mem_tools.memory_tools_port.unbind()
+
     async def test_explicit_archive_query_has_status_and_stable_pagination(self, store: MemoryStore) -> None:
         ids = []
         for i in range(23):

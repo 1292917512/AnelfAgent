@@ -16,6 +16,7 @@ import json
 import math
 import time
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional
 
@@ -1626,10 +1627,11 @@ class MemoryStore(BaseEntity):
 
     async def list_tag_page(
         self, tag: str, *, before_id: int = 0, limit: int = 20, include_archived: bool = False,
+        activity_dates: tuple[date, date] | None = None,
     ) -> tuple[list[MemoryEntry], int, int | None]:
-        """精确标签目录：ID 游标分页，返回条目、当前总数、续页游标。"""
+        """按精确标签或事件日期浏览目录，返回条目、当前总数、续页游标。"""
         return await self._search.list_tag_page(
-            tag, before_id=before_id, limit=limit, include_archived=include_archived,
+            tag, before_id=before_id, limit=limit, include_archived=include_archived, activity_dates=activity_dates,
         )
 
     async def search_associative(

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import date
 from typing import Any, Dict, Optional
 
 from core.log import log
@@ -158,22 +159,41 @@ class SearchEngine:
 
     async def list_tag_page(
         self, tag: str, *, before_id: int = 0, limit: int = 20, include_archived: bool = False,
+        activity_dates: tuple[date, date] | None = None,
     ) -> tuple[list[MemoryEntry], int, int | None]:
-        """按 ID 倒序浏览精确标签，返回条目、当前总数与续页游标。
+        """按 ID 倒序浏览精确标签或已知发生日，返回条目、当前总数与续页游标。
 
         游标不依赖页前条目是否仍带原标签，适合边浏览边改标；新写入从首页查看。
         总数和页面在写锁内读取，不观察同连接事务的中间状态。
         """
         if before_id < 0 or not 1 <= limit <= 200:
             raise ValueError("标签分页游标不能为负数，页大小须在 1-200 之间")
+        if include_archived and not tag:
+            raise ValueError("穿透归档须指定 tag")
         db = await self._conn.get_db()
         source = memory_query_source(include_archived=include_archived)
         columns = MEM_COLUMNS_NO_EMB + (", archived_at_ns, archive_reason" if include_archived else "")
-        predicate = "importance>0 AND EXISTS (SELECT 1 FROM json_each(items.tags_json) WHERE value=?)"
+        conditions = ["importance>0"]
+        params: list[str | int] = []
+        if tag or activity_dates is None:
+            conditions.append("EXISTS (SELECT 1 FROM json_each(items.tags_json) WHERE value=?)")
+            params.append(tag)
+        if activity_dates:
+            start, end = activity_dates
+            if start > end:
+                raise ValueError("发生日范围的起日不能晚于止日")
+            source = (
+                "(SELECT *, CASE WHEN json_valid(metadata_json) THEN "
+                f"json_extract(metadata_json, '$.activity_date') END AS event_day FROM {source})"
+            )
+            conditions.append("event_day BETWEEN ? AND ? AND date(event_day, '+0 days') = event_day")
+            params.extend((start.isoformat(), end.isoformat()))
+        predicate = " AND ".join(conditions)
         cursor_sql = " AND id<?" if before_id else ""
-        params: list[Any] = [tag, before_id] if before_id else [tag]
         async with self._conn.write_lock:
-            total = await fetch_count(db, f"SELECT COUNT(*) FROM {source} AS items WHERE {predicate}", (tag,))
+            total = await fetch_count(db, f"SELECT COUNT(*) FROM {source} AS items WHERE {predicate}", params)
+            if before_id:
+                params.append(before_id)
             rows = list(await (await db.execute(
                 f"SELECT {columns} FROM {source} AS items WHERE {predicate}{cursor_sql} ORDER BY id DESC LIMIT ?",
                 (*params, limit + 1),
