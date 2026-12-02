@@ -231,7 +231,7 @@ async def delete_sample(sample_id: int) -> Dict[str, Any]:
 # ── 声纹识别 ──────────────────────────────────────────────────────
 
 
-@router.post("/identify/audio")
+@router.post("/identify/audio", form_limits={"max_files": 1, "max_fields": 2})
 async def identify_audio(
     file: UploadFile = File(...),
     ingest: bool = Form(default=False),
@@ -251,7 +251,7 @@ async def identify_audio(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.post("/enroll/audio")
+@router.post("/enroll/audio", form_limits={"max_files": 1, "max_fields": 3})
 async def enroll_audio(
     file: UploadFile = File(...),
     name: str = Form(...),

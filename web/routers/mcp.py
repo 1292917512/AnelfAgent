@@ -6,7 +6,7 @@ import asyncio
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from services import MCPService
 
@@ -28,6 +28,7 @@ class ServerConfigPayload(BaseModel):
     timeout: Optional[float] = None
     sse_read_timeout: Optional[float] = None
     call_timeout: Optional[float] = None
+    max_sse_event_size: int | None = Field(default=None, gt=0, strict=True)
 
 
 class CreateServerRequest(ServerConfigPayload):

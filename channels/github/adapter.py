@@ -156,7 +156,7 @@ class GitHubChannel(GitHubToolsMixin, BaseChannel[GitHubConfig]):
 
     def _build_client(self, cfg: GitHubConfig) -> GitHubClient:
         self._auth = GitHubAuth(lambda: self.config)
-        return GitHubClient(base_url=cfg.api_base_url, auth=self._auth)
+        return GitHubClient(base_url=cfg.api_base_url, api_version=cfg.api_version, auth=self._auth)
 
     @property
     def reply_policy(self) -> Any:

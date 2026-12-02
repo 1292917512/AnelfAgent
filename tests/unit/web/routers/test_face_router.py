@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -31,6 +33,15 @@ def client():
     app.include_router(face_router, prefix="/api")
     with TestClient(app) as test_client:
         yield test_client
+
+
+def test_compare_form_accepts_two_images_and_rejects_a_third(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    compare = AsyncMock(return_value={"compared": True})
+    monkeypatch.setattr("web.routers.face._face.compare_images", compare)
+    files = [("file_a", ("first.png", b"a")), ("file_b", ("second.png", b"b"))]
+    assert client.post("/api/face/compare", files=files).json() == {"compared": True}
+    assert client.post("/api/face/compare", files=[*files, files[0]]).status_code == 400
+    compare.assert_awaited_once_with("first.png", b"a", "second.png", b"b")
 
 
 class TestStatus:

@@ -104,7 +104,7 @@ async def test_extraction_honors_selected_protocol_and_structured_output(monkeyp
             result = await gateway.LLMGateway.acreate_structured_output("source", "extract facts", Extracted)
             assert result.fact == "verified"
         else:
-            with pytest.raises(asyncio.CancelledError if outcome == "cancelled" else litellm.APIError) as failure:
+            with pytest.raises(asyncio.CancelledError if outcome == "cancelled" else litellm.PermissionDeniedError) as failure:
                 await gateway.LLMGateway.acreate_structured_output("source", "extract facts", Extracted)
             assert not adapters.retryable(failure.value)
     assert all(client._client.is_closed for client in clients)

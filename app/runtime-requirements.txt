@@ -1,5 +1,5 @@
 # Management-only terminal adapters; project dependencies remain in the project uv.lock.
 pyte==0.8.2
-wcwidth==0.2.13
-pywinpty==3.1.1; sys_platform == 'win32'
+wcwidth==0.9.5
+pywinpty==3.1.2; sys_platform == 'win32'
 psutil==7.2.2

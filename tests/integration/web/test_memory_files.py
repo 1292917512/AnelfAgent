@@ -53,6 +53,30 @@ def test_document_index_failure_is_reported_and_upload_removed(
     assert not list(docs.iterdir())
 
 
+def test_document_upload_enforces_limits_before_indexing(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    docs = tmp_path / "docs"
+    index = AsyncMock(return_value=1)
+    monkeypatch.setattr("services.memory._docs_dir", lambda: docs)
+    monkeypatch.setattr("services.memory._DOC_MAX_SIZE", 300_000)
+    monkeypatch.setattr("services.memory.require_runtime", lambda: SimpleNamespace(memory_store=object(), embedder=None))
+    monkeypatch.setattr("agent.memory.memory_sync.index_single_file", index)
+    url = "/api/memory/documents/upload"
+    for data in (b"", b"x" * 300_001):
+        assert "error" in client.post(url, files={"file": ("file.txt", data)}).json()
+    file = ("file", ("file.txt", b"x"))
+    for extra in (file, ("extra", (None, "unused"))):
+        assert client.post(url, files=[file, extra]).status_code == 400
+    assert not list(docs.iterdir())
+    index.assert_not_awaited()
+    data = b"x" * 300_000
+    result = client.post(url, files={"file": ("file.txt", data)}).json()
+    assert result["size"] == len(data) and result["chunks"] == 1
+    assert (docs / Path(result["path"]).name).read_bytes() == data
+    index.assert_awaited_once()
+
+
 def test_goal_terminal_cleanup_exposes_auditable_destination(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

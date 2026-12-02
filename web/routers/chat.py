@@ -110,7 +110,7 @@ class SendMessageResponse(BaseModel):
     error: str = ""
 
 
-@router.post("/upload")
+@router.post("/upload", form_limits={"max_files": 1, "max_fields": 0})
 async def upload_file(file: UploadFile = File(...)) -> Dict[str, Any]:
     """Upload a file to workspace/uploads/{type}/, return metadata."""
     filename = os.path.basename(file.filename or f"upload_{int(time.time())}")

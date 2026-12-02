@@ -59,7 +59,7 @@ class GitHubConfigTools(GitHubToolHost):
             validated = GitHubConfig.model_validate({**self.config.model_dump(), **changes})
             values = validated.model_dump()
             set_channel_config("github", **{key: values[key] for key in changes})
-            return _ok({"updated": list(changes), "restart_required": bool(set(changes) & {"mode", "api_base_url"})})
+            return _ok({"updated": list(changes), "restart_required": bool(set(changes) & {"mode", "api_base_url", "api_version"})})
         except Exception as exc:
             return _err_of(exc, "更新配置")
 

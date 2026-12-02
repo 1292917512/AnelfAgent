@@ -6,16 +6,16 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional
 
-import httpx
+import httpx2
 
 from core.log import log
-from core.network import AsyncNetworkTransport
+from core.network.httpx2 import AsyncNetworkTransport2
 
 from .auth import GitHubAuth
+from .config import RestApiVersion, rest_api_version
 
 _DEFAULT_HEADERS = {
     "Accept": "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
     "User-Agent": "AnelfAgent-GitHubChannel",
 }
 
@@ -69,12 +69,13 @@ class GitHubClient:
         self,
         *,
         base_url: str = "https://api.github.com",
+        api_version: RestApiVersion | None = None,
         auth_mode: str = "none",
         token_provider: Optional[Callable[[], str]] = None,
         app_auth: Any = None,
         timeout: float = 15.0,
         max_retries: int = 3,
-        transport: Any = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
         auth: GitHubAuth | None = None,
     ) -> None:
         self._auth_mode = auth_mode
@@ -82,12 +83,12 @@ class GitHubClient:
         self._app_auth = app_auth
         self.auth = auth
         self._max_retries = max(1, max_retries)
-        self._client = httpx.AsyncClient(
+        self._client = httpx2.AsyncClient(
             base_url=base_url.rstrip("/"),
-            headers=_DEFAULT_HEADERS,
+            headers={**_DEFAULT_HEADERS, "X-GitHub-Api-Version": rest_api_version(base_url, api_version)},
             timeout=timeout,
             follow_redirects=True,
-            transport=transport if transport is not None else AsyncNetworkTransport(),
+            transport=transport if transport is not None else AsyncNetworkTransport2(),
             trust_env=False,
         )
         self.rate_remaining: int = -1
@@ -148,7 +149,7 @@ class GitHubClient:
         attempts = self._max_retries if retry_safe else 1
         try:
             auth = await self.auth.resolve(path) if self.auth else None
-        except httpx.HTTPStatusError as exc:
+        except httpx2.HTTPStatusError as exc:
             status = exc.response.status_code
             if status == 404:
                 raise NotFoundError("找不到仓库对应的 App 安装", status=status) from exc
@@ -170,13 +171,13 @@ class GitHubClient:
         last_exc: Optional[Exception] = None
         for attempt in range(attempts):
             try:
-                url: str | httpx.URL = path.lstrip("/")
+                url: str | httpx2.URL = path.lstrip("/")
                 if path == "/graphql" and self._client.base_url.path.rstrip("/").endswith("/api/v3"):
                     url = self._client.base_url.copy_with(path=self._client.base_url.path.rstrip("/")[:-7] + "/api/graphql")
                 resp = await self._client.request(
                     method, url, params=params, json=json_body, headers=req_headers, auth=auth,
                 )
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
+            except (httpx2.TimeoutException, httpx2.TransportError) as exc:
                 last_exc = exc
                 if not retry_safe:
                     raise OutcomeUnknownError("写请求响应未确认，请先查询目标状态，勿直接重复写入") from exc
@@ -242,7 +243,7 @@ class GitHubClient:
         return await self.request("PATCH", path, **kwargs)
 
 
-    def _track_rate_limit(self, headers: httpx.Headers) -> None:
+    def _track_rate_limit(self, headers: httpx2.Headers) -> None:
         if headers.get("x-ratelimit-resource", "core") != "core":
             return
         limit = headers.get("x-ratelimit-limit", "")
@@ -256,7 +257,7 @@ class GitHubClient:
             self.rate_reset_at = float(reset)
 
     @staticmethod
-    def _is_rate_limited(resp: httpx.Response) -> bool:
+    def _is_rate_limited(resp: httpx2.Response) -> bool:
         """区分限流 403 与真权限 403:有限流头且剩余为 0,或带 Retry-After。"""
         remaining = resp.headers.get("x-ratelimit-remaining")
         if remaining is not None and remaining == "0":
@@ -265,7 +266,7 @@ class GitHubClient:
             return True
         return "rate limit" in resp.text[:300].lower()
 
-    def _make_rate_limit_error(self, resp: httpx.Response) -> RateLimitError:
+    def _make_rate_limit_error(self, resp: httpx2.Response) -> RateLimitError:
         retry_after = resp.headers.get("retry-after")
         wait = float(retry_after) if retry_after and retry_after.isdigit() else 60.0
         log(f"GitHub: 触发限流(remaining={self.rate_remaining}, {wait}s 后重试)", "WARNING", tag="通道")

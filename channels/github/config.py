@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -17,6 +18,14 @@ DEFAULT_EVENTS = [
     "discussion", "discussion_comment", "workflow_run.completed",
 ]
 AuthMode = Literal["pat", "app", "oauth", "none"]
+RestApiVersion = Literal["2022-11-28", "2026-03-10"]
+
+
+def rest_api_version(base_url: str, version: RestApiVersion | None = None) -> RestApiVersion:
+    """企业服务器的 /api/v3 缺省兼容旧协议，显式设置可启用其支持的新协议。"""
+    if version is not None:
+        return version
+    return "2022-11-28" if urlsplit(base_url).path.rstrip("/").endswith("/api/v3") else "2026-03-10"
 
 
 def validate_message_fields(values: list[str] | None) -> list[str] | None:
@@ -101,6 +110,8 @@ class GitHubConfig(ChannelConfig):
     installation_id: int = Field(default=0, ge=0, description="默认安装 ID；0 按仓库发现")
     accounts: list[GitHubAccount] = Field(default_factory=list, description="独立认证账户")
     api_base_url: str = Field(default="https://api.github.com", description="GitHub REST API 根地址")
+    api_version: RestApiVersion | None = Field(default=None, description="REST API 版本；留空时按服务地址选择")
+
     aggregate_window_sec: int = Field(default=300, ge=0, le=86400, description="常规消息聚合窗口秒")
     aggregate_max_events: int = Field(default=20, ge=1, le=100, description="单条聚合消息事件上限")
     body_digest_chars: int = Field(default=500, ge=0, le=20000, description="事件正文摘要字符数")
@@ -116,12 +127,14 @@ class GitHubConfig(ChannelConfig):
     _events = field_validator("default_events", "account_events")(validate_events)
     _fields = field_validator("message_fields")(validate_message_fields)
 
+    @property
+    def rest_version(self) -> RestApiVersion:
+        return rest_api_version(self.api_base_url, self.api_version)
+
     @field_validator("api_base_url")
     @classmethod
     def valid_api_url(cls, value: str) -> str:
         """校验 API 根地址。"""
-        from urllib.parse import urlsplit
-
         parsed = urlsplit(value)
         if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.query or parsed.fragment:
             raise ValueError("API 根地址必须是无凭据、查询和片段的 HTTP(S) URL")
@@ -172,7 +185,7 @@ class GitHubConfig(ChannelConfig):
 _SECTIONS = {
     "subscriptions": {"repos", "default_events", "account_events"},
     "messages": {"message_fields", "aggregate_window_sec", "aggregate_max_events", "body_digest_chars", "quiet_hours", "watch_mentions_of", "reply_relay"},
-    "authentication": {"auth_mode", "token_ref", "app_id", "app_private_key_ref", "installation_id", "accounts", "api_base_url", "allow_write"},
+    "authentication": {"auth_mode", "token_ref", "app_id", "app_private_key_ref", "installation_id", "accounts", "api_base_url", "api_version", "allow_write"},
 }
 for _name, _field in GitHubConfig.model_fields.items():
     _section = next((section for section, names in _SECTIONS.items() if _name in names), "reception")

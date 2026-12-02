@@ -14,12 +14,13 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, AsyncIterator, List, Optional
+from contextlib import aclosing
+from typing import Any, AsyncGenerator, Optional
 
 from core.config import get_config_int
 from core.log import log
 
-from .providers import synthesize_sentence
+from .providers import TtsStream, get_tts_registry, synthesize_sentence
 from .sentences import SentenceSplitter, strip_for_speech
 
 _LOG_TAG = "语音合成"
@@ -33,7 +34,7 @@ class TtsPipeline:
         self._sample_rate = sample_rate
         self._splitter = SentenceSplitter()
         self._sentences: asyncio.Queue[Optional[str]] = asyncio.Queue()
-        self._tasks: List[asyncio.Task] = []
+        self._tasks: set[asyncio.Task[TtsStream | None]] = set()
         self._cancelled = False
 
     def feed(self, delta: str) -> None:
@@ -73,70 +74,71 @@ class TtsPipeline:
         for task in self._tasks:
             task.cancel()
 
-    async def stream(self) -> AsyncIterator[tuple[int, bytes]]:
-        """有序产出 (sample_rate, pcm_chunk) 直到结束哨兵。"""
-        prefetch = max(1, get_config_int("tts_prefetch_sentences", 2))
-        pending: asyncio.Queue[Optional[tuple[asyncio.Task, int]]] = asyncio.Queue()
-        chain: Optional[List[Any]] = None
-
-        async def _produce() -> None:
-            nonlocal chain
-            while True:
-                sentence = await self._sentences.get()
-                if sentence is None:
-                    await pending.put(None)
-                    return
-                if chain is None:
-                    from .providers import get_tts_registry
-                    chain = await get_tts_registry().available_chain()
-                task = asyncio.create_task(
-                    synthesize_sentence(
-                        sentence, voice=self._voice,
-                        sample_rate=self._sample_rate, chain=chain),
-                    name="tts.sentence",
-                )
-                self._tasks.append(task)
-                await pending.put((task, self._sample_rate))
-                # 预取窗口：挂起中的合成任务不超过 prefetch 个
-                while sum(1 for t in self._tasks if not t.done()) >= prefetch:
-                    await asyncio.sleep(0.05)
-                    if self._cancelled:
-                        return
-
-        producer = asyncio.create_task(_produce(), name="tts.produce")
+    async def _prepare(self, sentence: str, chain: list[Any], timeout: float) -> TtsStream | None:
+        """在首块预算内完成提供者选择与首块预取。"""
         try:
-            while True:
-                item = await pending.get()
-                if item is None:
-                    return
-                task, _rate = item
-                if self._cancelled:
-                    task.cancel()
-                    continue
-                try:
-                    timeout = max(5.0, get_config_int("tts_sentence_timeout_s", 20))
-                    stream = await asyncio.wait_for(task, timeout=timeout)
-                except asyncio.TimeoutError:
-                    log("句子合成超时（跳过该句，检查 TTS 提供者网络）",
-                        "WARNING", tag=_LOG_TAG)
-                    task.cancel()
-                    continue
-                except asyncio.CancelledError:
-                    continue
-                except Exception as exc:
-                    log(f"句子合成失败（跳过该句）: {exc}", "WARNING", tag=_LOG_TAG)
-                    continue
-                if stream is None:
-                    log("全部 TTS 提供者失败，跳过一句", "WARNING", tag=_LOG_TAG)
-                    continue
-                async for chunk in stream.chunks:
-                    if not self._cancelled:
-                        yield stream.sample_rate, chunk
+            async with asyncio.timeout(timeout):
+                stream = await synthesize_sentence(sentence, voice=self._voice, sample_rate=self._sample_rate, chain=chain)
+            if stream is None:
+                log("全部 TTS 提供者失败，跳过一句", "WARNING", tag=_LOG_TAG)
+            return stream
+        except TimeoutError:
+            log("句子合成超时（跳过该句，检查 TTS 提供者网络）", "WARNING", tag=_LOG_TAG)
+        except Exception as exc:
+            log(f"句子合成失败（跳过该句）: {exc}", "WARNING", tag=_LOG_TAG)
+        return None
+
+    async def stream(self) -> AsyncGenerator[tuple[int, bytes], None]:
+        """有序产出 PCM，最多持有当前句及配置的后续预取句。"""
+        prefetch = max(1, get_config_int("tts_prefetch_sentences", 2))
+        slots = asyncio.Semaphore(1 + prefetch)
+        timeout = max(5.0, get_config_int("tts_sentence_timeout_s", 20))
+        pending: asyncio.Queue[asyncio.Task[TtsStream | None] | None] = asyncio.Queue()
+
+        async def produce() -> None:
+            chain = None
+            try:
+                while (sentence := await self._sentences.get()) is not None:
+                    await slots.acquire()
+                    if self.is_cancelled():
+                        break
+                    if chain is None:
+                        chain = await get_tts_registry().available_chain()
+                    task = asyncio.create_task(self._prepare(sentence, chain, timeout), name="tts.sentence")
+                    self._tasks.add(task)
+                    pending.put_nowait(task)
+            finally:
+                pending.put_nowait(None)
+
+        producer = asyncio.create_task(produce(), name="tts.produce")
+        try:
+            while (task := await pending.get()) is not None:
                 if self.is_cancelled():
                     return
+                try:
+                    stream = await task
+                except asyncio.CancelledError:
+                    if self.is_cancelled():
+                        return
+                    raise
+                self._tasks.discard(task)
+                if stream is not None:
+                    async with aclosing(stream):
+                        try:
+                            async for chunk in stream.chunks:
+                                if self.is_cancelled():
+                                    return
+                                yield stream.sample_rate, chunk
+                        except Exception as exc:
+                            log(f"句子播放中断，继续下一句: {exc}", "WARNING", tag=_LOG_TAG)
+                slots.release()
+            await producer
         finally:
             producer.cancel()
-            try:
-                await producer
-            except (asyncio.CancelledError, Exception):
-                pass
+            for task in self._tasks:
+                task.cancel()
+            results = await asyncio.gather(producer, *self._tasks, return_exceptions=True)
+            self._tasks.clear()
+            for result in results:
+                if isinstance(result, TtsStream):
+                    await result.aclose()

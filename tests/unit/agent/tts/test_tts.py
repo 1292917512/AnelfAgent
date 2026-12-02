@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+
 import pytest
 
 from agent.tts import SentenceSplitter, TtsPipeline, get_tts_registry, strip_for_speech
@@ -135,6 +139,12 @@ def clean_tts_registry():
 
 
 class TestProviderFailover:
+    async def test_edge_availability_requires_configured_decoder(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from agent.tts.builtin import EdgeTtsProvider
+
+        monkeypatch.setattr("agent.tts.builtin.ffmpeg_bin", lambda: str(tmp_path / "missing-decoder"))
+        assert not await EdgeTtsProvider().check_available()
+
     async def test_first_chunk_failure_obeys_tts_policy(self) -> None:
         bad = FakeProvider("bad", 10, fail_first=True)
         good = FakeProvider("good", 20)
@@ -199,6 +209,51 @@ class TestPipeline:
         pipe.cancel()
         chunks = [c async for c in pipe.stream()]
         assert chunks == []
+
+    async def test_slow_consumer_bounds_prefetch_and_closes_prepared_streams(self) -> None:
+        started: list[str] = []
+        closed: list[str] = []
+        window_full = asyncio.Event()
+        overflow = asyncio.Event()
+
+        class TrackedProvider(FakeProvider):
+            def stream_synthesize(self, text: str, *, voice: str = "", sample_rate: int = 24000) -> TtsStream:
+                async def chunks() -> AsyncGenerator[bytes, None]:
+                    started.append(text)
+                    if len(started) == 3:
+                        window_full.set()
+                    if len(started) > 3:
+                        overflow.set()
+                    try:
+                        yield b"first"
+                        yield b"last"
+                    finally:
+                        closed.append(text)
+
+                return TtsStream(chunks(), sample_rate)
+
+        ConfigManager.set("tts_prefetch_sentences", 2)
+        get_tts_registry().register(TrackedProvider("track", 10))
+        pipe = TtsPipeline()
+        pipe.feed("第一句话。第二句话。第三句话。第四句话。第五句话。")
+        pipe.finish()
+        async with aclosing(pipe.stream()) as audio:
+            assert await anext(audio) == (24000, b"first")
+            await asyncio.wait_for(window_full.wait(), 2)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(overflow.wait(), 0.15)
+            pipe.cancel()
+        assert len(started) == 3 and sorted(closed) == sorted(started)
+
+    async def test_interrupted_audio_plays_each_sentence_once(self) -> None:
+        provider = FakeProvider("p", 10, fail_mid=True)
+        get_tts_registry().register(provider)
+        pipe = TtsPipeline()
+        pipe.feed("第一句话。第二句话。")
+        pipe.finish()
+        chunks = [chunk async for _, chunk in pipe.stream()]
+        assert chunks == [b"\x00\x01" * 100] * 2
+        assert provider.calls == 2
 
     async def test_failed_sentence_skipped_others_continue(self) -> None:
         get_tts_registry().register(FakeProvider("p", 10, fail_first=True))

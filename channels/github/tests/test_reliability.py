@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from channels.github.auth import AuthContext, GitHubAuth
@@ -117,7 +117,7 @@ def test_modern_push_review_context_and_content_selection() -> None:
 
 
 def test_event_catalog_matches_sdk_and_schema_exposes_structured_choices() -> None:
-    from githubkit.versions.latest.webhooks import webhook_action_types
+    from githubkit_schemas.latest.webhooks import webhook_action_types
 
     assert EVENT_ACTIONS == {key: list(value) if isinstance(value, dict) else [] for key, value in webhook_action_types.items()}
     schema = GitHubConfig.model_json_schema()
@@ -128,11 +128,11 @@ def test_event_catalog_matches_sdk_and_schema_exposes_structured_choices() -> No
 
 async def test_write_network_failure_is_not_retried_and_paths_cannot_escape() -> None:
     calls = 0
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         nonlocal calls
         calls += 1
-        raise httpx.ReadTimeout("response lost")
-    client = GitHubClient(transport=httpx.MockTransport(handler))
+        raise httpx2.ReadTimeout("response lost")
+    client = GitHubClient(transport=httpx2.MockTransport(handler))
     with pytest.raises(OutcomeUnknownError):
         await client.post("/repos/o/r/issues/1/comments", json_body={"body": "hello"})
     assert calls == 1
@@ -147,10 +147,10 @@ async def test_auth_contexts_do_not_leak_between_tasks(monkeypatch: pytest.Monke
     cfg = GitHubConfig(accounts=[GitHubAccount(name="second", token_ref="two")])
     monkeypatch.setattr("channels.github.auth.get_provider_key", lambda ref: {"github": "one-token", "two": "two-token"}[ref])
     auth = GitHubAuth(lambda: cfg)
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         await asyncio.sleep(0)
-        return httpx.Response(200, json={"authorization": request.headers["authorization"]})
-    client = GitHubClient(auth=auth, transport=httpx.MockTransport(handler))
+        return httpx2.Response(200, json={"authorization": request.headers["authorization"]})
+    client = GitHubClient(auth=auth, transport=httpx2.MockTransport(handler))
     async def query(name: str) -> str:
         with auth.using(AuthContext(account=name)):
             return (await client.get("/user")).data["authorization"]
@@ -179,30 +179,37 @@ async def test_graphql_read_gate_parses_operations_before_network() -> None:
     assert denied["cause"] == "permission" and channel._client.calls == []
 
 
-async def test_sdk_catalog_and_call_use_real_sdk_with_single_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
-    channel = _channel(GitHubConfig(allow_write=True, auth_mode="none"))
+@pytest.mark.parametrize(("base", "version"), [
+    ("https://api.github.com", "2026-03-10"),
+    ("https://enterprise.test/api/v3", "2022-11-28"),
+])
+async def test_sdk_catalog_and_call_use_real_sdk_with_single_attempt(base: str, version: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    channel = _channel(GitHubConfig(allow_write=True, auth_mode="none", api_base_url=base))
     channel._client = GitHubClient()
     directory = json.loads(await channel.describe_api())
     assert "issues" in directory["namespaces"] and "repos" in directory["namespaces"]
     description = json.loads(await channel.describe_api("issues", "create_comment"))
     assert "issue_number" in description["signature"]
     calls: list[str] = []
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.headers["X-GitHub-Api-Version"] == version
         calls.append(request.url.path)
-        return httpx.Response(503, json={"message": "server failed"})
-    monkeypatch.setattr("channels.github.tool_api.AsyncNetworkTransport", lambda: httpx.MockTransport(handler))
+        return httpx2.Response(503, json={"message": "server failed"})
+    monkeypatch.setattr("channels.github.tool_api.AsyncNetworkTransport2", lambda: httpx2.MockTransport(handler))
     result = json.loads(await channel.call_rest("issues", "create_comment", {"owner": "o", "repo": "r", "issue_number": 4, "body": "hello"}))
     assert result["outcome"] == "unknown" and result["retryable"] is False
-    assert calls == ["/repos/o/r/issues/4/comments"]
+    assert calls == [httpx2.URL(base).path.rstrip("/") + "/repos/o/r/issues/4/comments"]
     await channel._client.close()
 
 
-async def test_enterprise_rest_and_graphql_preserve_correct_base_paths() -> None:
+@pytest.mark.parametrize("version, expected", [(None, "2022-11-28"), ("2026-03-10", "2026-03-10")])
+async def test_enterprise_rest_and_graphql_preserve_correct_base_paths(version, expected) -> None:
     paths: list[str] = []
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         paths.append(request.url.path)
-        return httpx.Response(200, json={})
-    client = GitHubClient(base_url="https://enterprise.test/api/v3", transport=httpx.MockTransport(handler))
+        assert request.headers["X-GitHub-Api-Version"] == expected
+        return httpx2.Response(200, json={})
+    client = GitHubClient(base_url="https://enterprise.test/api/v3", api_version=version, transport=httpx2.MockTransport(handler))
     await client.get("/repos/o/r")
     await client.post("/graphql", json_body={"query": "{ viewer { login } }"})
     assert paths == ["/api/v3/repos/o/r", "/api/graphql"]
@@ -217,7 +224,7 @@ async def test_oauth_state_is_single_use_and_secrets_only_enter_credential_store
     stored: dict[str, Any] = {}
     monkeypatch.setattr("channels.github.oauth.get_provider_key", lambda *args: "client-secret")
     monkeypatch.setattr("channels.github.oauth.set_provider_fields", lambda name, data: stored.update({name: data}))
-    service = OAuthService(lambda: cfg, transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"access_token": "secret-token"})))
+    service = OAuthService(lambda: cfg, transport=httpx2.MockTransport(lambda request: httpx2.Response(200, json={"access_token": "secret-token"})))
     url = service.begin("user", "http://localhost/callback")["authorize_url"]
     query = parse_qs(urlsplit(url).query)
     assert query["code_challenge_method"] == ["S256"]
@@ -259,11 +266,11 @@ async def test_sdk_upload_and_comment_feedback_use_actual_transport(tmp_path: Pa
     channel = _channel(GitHubConfig(allow_write=True, auth_mode="none"))
     channel._client = GitHubClient()
     channel._journal = EventJournal(str(tmp_path))
-    requests: list[httpx.Request] = []
-    def handler(request: httpx.Request) -> httpx.Response:
+    requests: list[httpx2.Request] = []
+    def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(201, json={"id": 42})
-    monkeypatch.setattr("channels.github.tool_api.AsyncNetworkTransport", lambda: httpx.MockTransport(handler))
+        return httpx2.Response(201, json={"id": 42})
+    monkeypatch.setattr("channels.github.tool_api.AsyncNetworkTransport2", lambda: httpx2.MockTransport(handler))
     result = json.loads(await channel.call_rest("repos", "upload_release_asset", {
         "owner": "o", "repo": "r", "release_id": 5, "name": "test.txt", "headers": {"Content-Type": "text/plain"},
     }, binary_body_base64="aGVsbG8="))
@@ -280,11 +287,11 @@ async def test_sdk_timeout_reports_unknown_outcome_without_retry(monkeypatch: py
     channel = _channel(GitHubConfig(allow_write=True, auth_mode="none"))
     channel._client = GitHubClient()
     calls = 0
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         nonlocal calls
         calls += 1
-        raise httpx.ReadTimeout("response lost", request=request)
-    monkeypatch.setattr("channels.github.tool_api.AsyncNetworkTransport", lambda: httpx.MockTransport(handler))
+        raise httpx2.ReadTimeout("response lost", request=request)
+    monkeypatch.setattr("channels.github.tool_api.AsyncNetworkTransport2", lambda: httpx2.MockTransport(handler))
     result = json.loads(await channel.call_rest("issues", "create_comment", {"owner": "o", "repo": "r", "issue_number": 4, "body": "hello"}))
     assert result["outcome"] == "unknown" and result["retryable"] is False and calls == 1
     await channel._client.close()
@@ -292,7 +299,7 @@ async def test_sdk_timeout_reports_unknown_outcome_without_retry(monkeypatch: py
 
 async def test_graphql_partial_errors_are_not_reported_as_success() -> None:
     channel = _channel(GitHubConfig(allow_write=True))
-    channel._client = GitHubClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
+    channel._client = GitHubClient(transport=httpx2.MockTransport(lambda request: httpx2.Response(200, json={
         "data": {"updateIssue": None}, "errors": [{"message": "permission denied"}],
     })))
     result = json.loads(await channel.graphql_write("mutation { updateIssue(input: {id: \"x\", title: \"y\"}) { clientMutationId } }"))

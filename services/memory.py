@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import time
+import asyncio
 from dataclasses import asdict
 from difflib import unified_diff
+from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Optional
+from uuid import uuid4
 
 from agent.memory.memory_types import GOAL_SOURCE
 from agent.memory.notes import NoteConflict as NoteConflict
@@ -16,11 +18,10 @@ from agent.planning import goals as goal_ops
 from agent.planning.goals import GoalConflict as GoalConflict
 from agent.planning.goals import GoalVersionRequired as GoalVersionRequired
 from agent.storage.profile_store import ProfileConflict as ProfileConflict
+from core.async_helper import finish_owned
+from core.file_utils import atomic_binary_writer
 from core.log import log
 from services._runtime import require_runtime
-
-if TYPE_CHECKING:
-    pass
 
 _DOC_PREFIX = "uploads/docs/"
 _DOC_MAX_SIZE = 20 * 1024 * 1024
@@ -29,6 +30,24 @@ _DOC_MAX_SIZE = 20 * 1024 * 1024
 def _docs_dir() -> Path:
     from core.path import ConfigPaths, project_root
     return Path(project_root()) / ConfigPaths.UPLOAD_DIR / "docs"
+
+
+class _DocumentSizeError(ValueError):
+    """上传内容为空或超过索引容量。"""
+
+
+def _write_document(dest: Path, source: BinaryIO) -> int:
+    """分块校验并原子发布，返回实际字节数。"""
+    size = 0
+    with atomic_binary_writer(dest) as out:
+        while chunk := source.read(256 * 1024):
+            size += len(chunk)
+            if size > _DOC_MAX_SIZE:
+                raise _DocumentSizeError("文件超过 20MB 上限")
+            out.write(chunk)
+        if not size:
+            raise _DocumentSizeError("文件内容为空")
+    return size
 
 
 def _parse_memory_type(type_str: Optional[str]):
@@ -549,7 +568,7 @@ class MemoryService:
     # 文档索引（uploads/docs 下的 PDF/Word/文本）
     # ==================================================================
 
-    async def upload_document(self, filename: str, content: bytes) -> Dict[str, Any]:
+    async def upload_document(self, filename: str, content: bytes | BinaryIO) -> Dict[str, Any]:
         """保存上传文档并立即解析入库，返回索引统计。"""
         rt = require_runtime()
         store = rt.memory_store
@@ -560,18 +579,16 @@ class MemoryService:
         ext = Path(filename).suffix.lower()
         if ext not in SUPPORTED_DOC_EXTS:
             return {"error": f"不支持的文档类型: {ext or '无扩展名'}"}
-        if not content:
-            return {"error": "文件内容为空"}
-        if len(content) > _DOC_MAX_SIZE:
-            return {"error": "文件超过 20MB 上限"}
-
-        docs_dir = _docs_dir()
-        docs_dir.mkdir(parents=True, exist_ok=True)
-        from core.file_utils import atomic_write_bytes
-
-        safe_name = f"{time.time_ns()}_{Path(filename).name}"
-        dest = docs_dir / safe_name
-        atomic_write_bytes(dest, content)
+        safe_name = f"{uuid4().int}_{Path(filename).name}"
+        dest = _docs_dir() / safe_name
+        source = BytesIO(content) if isinstance(content, bytes) else content
+        try:
+            size = await finish_owned(asyncio.create_task(asyncio.to_thread(_write_document, dest, source)))
+        except _DocumentSizeError as exc:
+            return {"error": str(exc)}
+        except asyncio.CancelledError:
+            dest.unlink(missing_ok=True)
+            raise
 
         rel_key = f"{_DOC_PREFIX}{safe_name}"
         from agent.memory.memory_sync import index_single_file
@@ -586,7 +603,7 @@ class MemoryService:
             return {"error": "文档解析失败或无可用文本"}
         return {
             "ok": True, "path": rel_key, "name": Path(filename).name,
-            "size": len(content), "chunks": chunks,
+            "size": size, "chunks": chunks,
         }
 
     async def list_documents(self) -> List[Dict[str, Any]]:

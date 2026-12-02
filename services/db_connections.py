@@ -298,7 +298,8 @@ class PostgresAdapter(ExternalAdapter):
                     database=c.database,
                     user=c.username or None,
                     password=c.resolved_password() or None,
-                    min_size=1,
+                    min_size=0,
+                    init_size=1,
                     max_size=2,
                     timeout=_CONNECT_TIMEOUT,
                 )
@@ -581,7 +582,7 @@ class SqlTransferClient:
                 self._pg_pool = await asyncpg.create_pool(
                     host=c.host, port=c.effective_port(), database=c.database,
                     user=c.username or None, password=c.resolved_password() or None,
-                    min_size=1, max_size=2, timeout=_CONNECT_TIMEOUT,
+                    min_size=0, init_size=1, max_size=2, timeout=_CONNECT_TIMEOUT,
                 )
             elif not self._is_pg and self._mysql is None:
                 import aiomysql

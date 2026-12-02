@@ -125,7 +125,7 @@ async def sticker_file(sticker_id: str) -> FileResponse:
     return _safe_file_response(sticker["file_path"])
 
 
-@router.post("")
+@router.post("", form_limits={"max_files": 1, "max_fields": 3})
 async def upload_sticker(
     file: UploadFile = File(...),
     description: str = Form(""),

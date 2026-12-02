@@ -7,7 +7,6 @@ timeout 的 0/None/正数三态、_same_handler 的绑定方法比较。
 from __future__ import annotations
 
 import asyncio
-import time
 from typing import Any, Dict
 
 import pytest
@@ -94,18 +93,14 @@ async def test_timeout_zero_falls_back_to_bus_default(monkeypatch: pytest.Monkey
     """timeout=0（默认）：套用总线默认时限，超时处理器被取消。"""
     monkeypatch.setattr("core.event_bus.HANDLER_TIMEOUT_SECONDS", 0.05)
     bus = EventBus()
-    done = False
+    blocked: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
     async def slow(payload: Dict[str, Any]) -> None:
-        nonlocal done
-        await asyncio.sleep(1.0)
-        done = True
+        await blocked
 
     bus.on("evt", slow)
-    started = time.monotonic()
-    await bus.emit("evt", {})
-    assert not done
-    assert time.monotonic() - started < 0.9
+    await asyncio.wait_for(bus.emit("evt", {}), timeout=5)
+    assert blocked.cancelled()
 
 
 async def test_timeout_none_has_no_bus_level_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -128,18 +123,14 @@ async def test_positive_timeout_overrides_bus_default(monkeypatch: pytest.Monkey
     """timeout=正数：独立时限替换总线默认值。"""
     monkeypatch.setattr("core.event_bus.HANDLER_TIMEOUT_SECONDS", 10.0)
     bus = EventBus()
-    done = False
+    blocked: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
     async def slow(payload: Dict[str, Any]) -> None:
-        nonlocal done
-        await asyncio.sleep(1.0)
-        done = True
+        await blocked
 
     bus.on("evt", slow, timeout=0.05)
-    started = time.monotonic()
-    await bus.emit("evt", {})
-    assert not done
-    assert time.monotonic() - started < 0.9
+    await asyncio.wait_for(bus.emit("evt", {}), timeout=5)
+    assert blocked.cancelled()
 
 
 async def test_timeout_and_exception_are_isolated() -> None:
@@ -147,8 +138,10 @@ async def test_timeout_and_exception_are_isolated() -> None:
     bus = EventBus()
     flags: list[str] = []
 
+    blocked: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
     async def hangs(payload: Dict[str, Any]) -> None:
-        await asyncio.sleep(1.0)
+        await blocked
 
     async def broken(payload: Dict[str, Any]) -> None:
         raise RuntimeError("boom")
@@ -159,10 +152,8 @@ async def test_timeout_and_exception_are_isolated() -> None:
     bus.on("evt", hangs, timeout=0.05)
     bus.on("evt", broken)
     bus.on("evt", healthy)
-    started = time.monotonic()
-    await bus.emit("evt", {})
-    assert flags == ["healthy"]
-    assert time.monotonic() - started < 0.9
+    await asyncio.wait_for(bus.emit("evt", {}), timeout=5)
+    assert blocked.cancelled() and flags == ["healthy"]
 
 
 # ------------------------------------------------------------------

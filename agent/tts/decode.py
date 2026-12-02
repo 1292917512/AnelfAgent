@@ -8,9 +8,10 @@ ffmpeg 子进程管道做流式转码：压缩块从 stdin 推入，PCM16 块从
 from __future__ import annotations
 
 import asyncio
-from typing import AsyncIterator
+from typing import AsyncGenerator, AsyncIterator
 
-from agent.audio.ffmpeg import ffmpeg_bin
+from agent.audio.ffmpeg import PreprocessError, ffmpeg_bin
+from core.process import managed_process
 
 _READ_CHUNK = 8192
 
@@ -19,13 +20,12 @@ async def decode_stream_to_pcm16(
     encoded: AsyncIterator[bytes],
     *,
     sample_rate: int = 24000,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     """压缩音频块流 → PCM16 块流（16k/24k/48k 单声道）。
 
-    生产端异常/数据损坏时静默收尾（降级链在上层处理）；调用方负责
-    在取消时关闭本生成器（子进程随生成器关闭回收）。
+    首块前的失败交由提供者降级，已播放的块保持有效。关闭流时回收解码进程。
     """
-    proc = await asyncio.create_subprocess_exec(
+    async with managed_process(
         ffmpeg_bin(), "-v", "error",
         "-i", "pipe:0",
         "-f", "s16le", "-acodec", "pcm_s16le",
@@ -34,39 +34,30 @@ async def decode_stream_to_pcm16(
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
-    )
-
-    async def _feed() -> None:
-        assert proc.stdin is not None
+    ) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
+        feeder = asyncio.create_task(_feed(encoded, proc.stdin), name="tts.decode.feed")
         try:
-            async for chunk in encoded:
-                proc.stdin.write(chunk)
-                await proc.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            while chunk := await proc.stdout.read(_READ_CHUNK):
+                yield chunk
+            returncode = await proc.wait()
+            if feeder.done():
+                feeder.result()
+            if returncode:
+                raise PreprocessError(f"ffmpeg 音频流解码失败 (rc={returncode})")
         finally:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
+            feeder.cancel()
+            await asyncio.gather(feeder, return_exceptions=True)
 
-    feeder = asyncio.create_task(_feed(), name="tts.decode.feed")
+
+async def _feed(encoded: AsyncIterator[bytes], stdin: asyncio.StreamWriter) -> None:
+    """推送压缩音频，保留提供者的流异常。"""
     try:
-        assert proc.stdout is not None
-        while True:
-            chunk = await proc.stdout.read(_READ_CHUNK)
-            if not chunk:
-                break
-            yield chunk
-    finally:
-        feeder.cancel()
-        try:
-            await feeder
-        except (asyncio.CancelledError, Exception):
-            pass
-        if proc.returncode is None:
+        async for chunk in encoded:
             try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        await proc.wait()
+                stdin.write(chunk)
+                await stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                break
+    finally:
+        stdin.close()

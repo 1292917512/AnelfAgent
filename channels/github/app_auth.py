@@ -4,30 +4,33 @@ from __future__ import annotations
 
 import asyncio
 
-import httpx
+import httpx2
 from githubkit import AppAuthStrategy, GitHub
 from githubkit.cache import MemCacheStrategy
 from githubkit.utils import UNSET
-from githubkit.versions.latest.types import AppPermissionsType
+from githubkit_schemas.latest.types import AppPermissionsType
 from pydantic import TypeAdapter
 
-from core.network import AsyncNetworkTransport
+from core.network.httpx2 import AsyncNetworkTransport2
+
+from .config import RestApiVersion, rest_api_version
 
 
 class GitHubAppAuth:
     """使用 GitHubKit 签发和缓存隔离的 App 与安装认证。"""
 
     def __init__(self, *, app_id: str, private_key: str, base_url: str = "https://api.github.com",
-                 timeout: float = 15.0, transport: httpx.AsyncBaseTransport | None = None) -> None:
+                 api_version: RestApiVersion | None = None,
+                 timeout: float = 15.0, transport: httpx2.AsyncBaseTransport | None = None) -> None:
         if not app_id or not private_key:
             raise ValueError("GitHub App 鉴权需要 app_id 与 private_key")
         self.strategy = AppAuthStrategy(app_id, private_key)
         self.sdk = GitHub(self.strategy, base_url=base_url, auto_retry=False, http_cache=False,
-                          cache_strategy=MemCacheStrategy(), trust_env=False)
-        self._client = httpx.AsyncClient(
+                          cache_strategy=MemCacheStrategy(), trust_env=False, timeout=timeout)
+        self._client = httpx2.AsyncClient(
             base_url=base_url.rstrip("/") + "/", auth=self.strategy.get_auth_flow(self.sdk),
-            headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
-            timeout=timeout, transport=transport if transport is not None else AsyncNetworkTransport(), trust_env=False,
+            headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": rest_api_version(base_url, api_version)},
+            timeout=timeout, transport=transport if transport is not None else AsyncNetworkTransport2(), trust_env=False,
         )
         self._installations: dict[str, int] = {}
         self._lock = asyncio.Lock()
@@ -57,7 +60,7 @@ class GitHubAppAuth:
 
     async def auth_for(self, *, repo: str = "", installation_id: int = 0, as_app: bool = False,
                        repositories: list[str] | None = None, repository_ids: list[int] | None = None,
-                       permissions: dict[str, str] | None = None) -> httpx.Auth:
+                       permissions: dict[str, str] | None = None) -> httpx2.Auth:
         """创建当前请求的 App 或指定安装的权限上下文。"""
         if as_app:
             return self.strategy.get_auth_flow(self.sdk)

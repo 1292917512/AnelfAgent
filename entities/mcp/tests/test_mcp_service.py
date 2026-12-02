@@ -54,6 +54,17 @@ class TestUpdateValidation:
         with pytest.raises(ValueError, match="必须 > 0"):
             svc.update_server_config("alpha", {"timeout": 0}, reload=False)
 
+    def test_sse_size_patch_and_raw_config_share_validation(self, svc: MCPService) -> None:
+        limit = 2 * 1024 * 1024
+        assert svc.update_server_config("alpha", {"max_sse_event_size": limit}, reload=False)["after"]["max_sse_event_size"] == limit
+        for value in (True, 0, -1, 0.5, "1024"):
+            with pytest.raises(ValueError, match="max_sse_event_size"):
+                svc.update_server_config("alpha", {"max_sse_event_size": value}, reload=False)
+            with pytest.raises(ValueError, match="max_sse_event_size"):
+                svc.save_config_json(json.dumps({"mcpServers": {"alpha": {"url": "http://localhost", "max_sse_event_size": value}}}))
+        restored = svc.update_server_config("alpha", {"max_sse_event_size": None}, reload=False)
+        assert "max_sse_event_size" not in restored["after"]
+
     def test_requires_url_or_command(self, svc: MCPService) -> None:
         with pytest.raises(ValueError, match="url 或 command"):
             svc.update_server_config("alpha", {"url": ""}, replace=True, reload=False)
@@ -264,3 +275,41 @@ class TestServerOrdering:
         with pytest.raises(ValueError):
             svc.save_config_json(content)
         assert svc.get_config_json() == before
+
+
+@pytest.mark.parametrize("limit", [None, 2 * 1024 * 1024])
+async def test_streamable_image_respects_server_event_size(limit: int | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    from io import BytesIO
+
+    import httpx2
+    from mcp import ClientSession
+    from mcp.server.mcpserver import Image, MCPServer
+    from mcp.shared.exceptions import MCPError
+    from PIL import Image as PillowImage
+
+    from entities.mcp import transport
+    from entities.mcp.config import MCPServerConfig
+
+    png = BytesIO()
+    PillowImage.new("RGB", (512, 600)).save(png, format="PNG", compress_level=0)
+    server = MCPServer("test")
+
+    @server.tool()
+    def screenshot():
+        return Image(data=png.getvalue(), format="png")
+
+    app = server.streamable_http_app(stateless_http=True)
+    client = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app))
+    monkeypatch.setattr(transport, "async_network_client2", lambda **kwargs: client)
+    config = MCPServerConfig("image", url="http://127.0.0.1:8000/mcp", max_sse_event_size=limit)
+    async with app.router.lifespan_context(app), transport._create_transport(config) as streams:
+        async with ClientSession(streams[0], streams[1], read_timeout_seconds=5) as session:
+            await session.initialize()
+            if limit is None:
+                with pytest.raises(MCPError, match="SSE stream failed"):
+                    await session.call_tool("screenshot")
+            else:
+                result = await session.call_tool("screenshot")
+                assert base64.b64decode(result.content[0].data) == png.getvalue()
+    assert client.is_closed

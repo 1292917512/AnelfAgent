@@ -10,10 +10,10 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlencode, urlsplit
 
-import httpx
+import httpx2
 
 from agent.channel import get_provider_key
-from core.network import AsyncNetworkTransport
+from core.network.httpx2 import AsyncNetworkTransport2
 from core.provider_keys import set_provider_fields
 
 from .config import GitHubAccount, GitHubConfig
@@ -22,11 +22,11 @@ from .config import GitHubAccount, GitHubConfig
 class OAuthService:
     """保存有限期授权状态，将用户令牌写入凭据中心。"""
 
-    def __init__(self, config: Callable[[], GitHubConfig], *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(self, config: Callable[[], GitHubConfig], *, transport: httpx2.AsyncBaseTransport | None = None) -> None:
         self._config = config
         self._pending: dict[str, tuple[GitHubAccount, str, str, float]] = {}
         self._lock = asyncio.Lock()
-        self._client = httpx.AsyncClient(transport=transport if transport is not None else AsyncNetworkTransport(), trust_env=False, timeout=15)
+        self._client = httpx2.AsyncClient(transport=transport if transport is not None else AsyncNetworkTransport2(), trust_env=False, timeout=15)
 
     @property
     def base_url(self) -> str:

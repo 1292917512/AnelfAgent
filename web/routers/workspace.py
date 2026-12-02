@@ -135,7 +135,7 @@ async def move_entry(req: MoveRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=e.status_code, detail=e.detail) from e
 
 
-@router.post("/upload")
+@router.post("/upload", form_limits={"max_files": 1, "max_fields": 0})
 async def upload_file(
     file: UploadFile = File(...),
     dir: str = Query(""),

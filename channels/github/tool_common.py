@@ -22,12 +22,12 @@ def _err(message: str) -> str:
 
 def _err_of(exc: Exception, action: str) -> str:
     """将 API 异常归因为可操作的工具错误。"""
-    import httpx
+    import httpx2
     from githubkit.exception import RateLimitExceeded, RequestError, RequestFailed
 
     if isinstance(exc, RateLimitExceeded):
         exc = RateLimitError("GitHub SDK 请求受到限流", retry_after=int(exc.retry_after.total_seconds()))
-    elif isinstance(exc, RequestError) and isinstance(exc.exc, httpx.TransportError):
+    elif isinstance(exc, RequestError) and isinstance(exc.exc, httpx2.TransportError):
         exc = OutcomeUnknownError("SDK 请求响应未确认，请先查询目标状态")
     elif isinstance(exc, RequestFailed):
         status = exc.response.status_code

@@ -31,6 +31,7 @@ export interface MCPServerConfig {
   enabled?: boolean;
   timeout?: number;
   sse_read_timeout?: number;
+  max_sse_event_size?: number;
   call_timeout?: number;
 }
 

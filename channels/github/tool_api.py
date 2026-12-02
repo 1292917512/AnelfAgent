@@ -13,13 +13,14 @@ from contextlib import nullcontext
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from githubkit import BaseAuthStrategy, GitHub
+import httpx2
+from githubkit import BaseAuthStrategy, GitHub, GitHubCore
 from graphql import OperationType, get_operation_ast, parse
 from pydantic import TypeAdapter
 
 from agent.channel.channel_types import _ok
 from agent.channel.tool_bridge import channel_tool
-from core.network import AsyncNetworkTransport
+from core.network.httpx2 import AsyncNetworkTransport2
 from core.tool_errors import ErrorCause, tool_error
 
 from .auth import AuthContext
@@ -30,10 +31,10 @@ from .tool_common import GitHubToolHost, _err_of, _valid_repo
 class _ResolvedAuth(BaseAuthStrategy):
     """将频道已选择的认证流交给 SDK。"""
 
-    def __init__(self, auth: Any) -> None:
+    def __init__(self, auth: httpx2.Auth) -> None:
         self._auth = auth
 
-    def get_auth_flow(self, github: Any) -> Any:
+    def get_auth_flow(self, github: GitHubCore) -> httpx2.Auth:
         return self._auth
 
 
@@ -150,7 +151,7 @@ class GitHubApiTools(GitHubToolHost):
         """从 SDK 查询端点目录和参数签名。"""
         try:
             sdk = GitHub()
-            rest = sdk.rest()
+            rest = sdk.rest(self.config.rest_version)
             if not namespace:
                 return _ok({"namespaces": [name for name in dir(rest) if not name.startswith("_")],
                             "auth_schema": TypeAdapter(AuthContext).json_schema(),
@@ -176,7 +177,6 @@ class GitHubApiTools(GitHubToolHost):
         try:
             import base64
 
-            import httpx
 
             if any(not name.isidentifier() or name.startswith("_") for name in (namespace, operation)):
                 raise ValueError("命名空间和操作必须为公开 SDK 名称")
@@ -189,10 +189,10 @@ class GitHubApiTools(GitHubToolHost):
                 base_url = self.config.api_base_url
                 if namespace == "repos" and operation.removeprefix("async_") == "upload_release_asset" and base_url == "https://api.github.com":
                     base_url = "https://uploads.github.com"
-                sdk = GitHub(_ResolvedAuth(flow or httpx.Auth()), base_url=base_url,
-                             async_transport=AsyncNetworkTransport(), auto_retry=False, http_cache=False,
+                sdk = GitHub(_ResolvedAuth(flow or httpx2.Auth()), base_url=base_url,
+                             async_transport=AsyncNetworkTransport2(), auto_retry=False, http_cache=False,
                              trust_env=False, timeout=15)
-                method = getattr(getattr(sdk.rest, namespace), "async_" + operation.removeprefix("async_"))
+                method = getattr(getattr(sdk.rest(self.config.rest_version), namespace), "async_" + operation.removeprefix("async_"))
                 values = dict(arguments)
                 values["stream"] = False
                 if binary_body_base64:
@@ -201,7 +201,7 @@ class GitHubApiTools(GitHubToolHost):
                 try:
                     async with sdk:
                         response = await method(**values)
-                except httpx.TransportError as exc:
+                except httpx2.TransportError as exc:
                     from .client import OutcomeUnknownError
                     raise OutcomeUnknownError("SDK 请求响应未确认，请查询状态后再决定是否重试") from exc
             try:

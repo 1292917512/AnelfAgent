@@ -200,7 +200,7 @@ async def delete_event(event_id: int) -> Dict[str, Any]:
 # ── 识别 / 注册 / 对比（上传图片）─────────────────────────────────
 
 
-@router.post("/identify")
+@router.post("/identify", form_limits={"max_files": 1, "max_fields": 1})
 async def identify_image(
     file: UploadFile = File(...),
     ingest: bool = Form(default=False),
@@ -215,7 +215,7 @@ async def identify_image(
         raise HTTPException(502 if exc.retryable else 422, str(exc)) from exc
 
 
-@router.post("/enroll")
+@router.post("/enroll", form_limits={"max_files": 1, "max_fields": 5})
 async def enroll_image(
     file: UploadFile = File(...),
     name: str = Form(...),
@@ -237,7 +237,7 @@ async def enroll_image(
         raise HTTPException(422, str(exc)) from exc
 
 
-@router.post("/compare")
+@router.post("/compare", form_limits={"max_files": 2, "max_fields": 0})
 async def compare_images(
     file_a: UploadFile = File(...),
     file_b: UploadFile = File(...),

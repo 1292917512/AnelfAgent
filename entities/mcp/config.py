@@ -141,6 +141,15 @@ register_configs_safe(_MCP_CONFIGS)
 # ------------------------------------------------------------------
 
 
+def validate_sse_event_size(value: object) -> int | None:
+    """单个 Streamable HTTP 事件的字节上限；缺省采用 SDK 默认值。"""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("max_sse_event_size 必须是正整数字节数")
+    return value
+
+
 @dataclass
 class MCPServerConfig:
     """单个 MCP server 配置。
@@ -168,6 +177,7 @@ class MCPServerConfig:
     priority: str = ""
     # OAuth 客户端配置（{"client_id"/"clientId", "scopes", ...}；缺省走动态注册）
     oauth: Dict[str, Any] = field(default_factory=dict)
+    max_sse_event_size: int | None = None
 
     def fingerprint(self) -> Dict[str, Any]:
         """用于比较配置是否变更的字典（排除 name）。"""
@@ -276,6 +286,7 @@ class MCPServerStore:
         "enabled",
         "timeout",
         "sse_read_timeout",
+        "max_sse_event_size",
         "call_timeout",
         "stay_awake",
         "plugin",
@@ -373,6 +384,7 @@ class MCPServerStore:
                 "enabled": "是否启用（布尔）",
                 "timeout": "连接超时秒数（>0）",
                 "sse_read_timeout": "SSE 读取超时秒数（>0）",
+                "max_sse_event_size": "Streamable HTTP 单事件上限（正整数字节数，缺省使用 SDK 默认值）",
                 "call_timeout": "工具调用超时秒数（>0）",
                 "priority": "Windows stdio 子进程优先级（normal/below_normal/idle，仅本机 spawn 生效）",
             },
@@ -450,7 +462,7 @@ class MCPServerStore:
         if unknown:
             raise ValueError(f"包含不支持的字段: {', '.join(unknown)}")
 
-        normalized: Dict[str, Any] = {}
+        normalized = dict(patch)
         for key, val in patch.items():
             if val is None:
                 normalized[key] = None
@@ -544,6 +556,7 @@ class MCPServerStore:
         else:
             final["enabled"] = cls._to_bool(final["enabled"])
 
+        validate_sse_event_size(final.get("max_sse_event_size"))
         for key in ("timeout", "sse_read_timeout", "call_timeout"):
             if key in final:
                 num = float(final[key])

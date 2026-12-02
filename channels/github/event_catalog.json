@@ -25,7 +25,8 @@
     "created",
     "fixed",
     "reopened",
-    "reopened_by_user"
+    "reopened_by_user",
+    "updated_assignment"
   ],
   "commit_comment": [],
   "create": [],
@@ -38,13 +39,15 @@
   "custom_property_values": [],
   "delete": [],
   "dependabot_alert": [
+    "assignees_changed",
     "auto_dismissed",
     "auto_reopened",
     "created",
     "dismissed",
     "fixed",
     "reintroduced",
-    "reopened"
+    "reopened",
+    "withdrawn"
   ],
   "deploy_key": [
     "created",
@@ -98,7 +101,9 @@
   "issue_comment": [
     "created",
     "deleted",
-    "edited"
+    "edited",
+    "pinned",
+    "unpinned"
   ],
   "issue_dependencies": [
     "blocked_by_added",
@@ -106,18 +111,25 @@
     "blocking_added",
     "blocking_removed"
   ],
+  "issue_relates_to": [
+    "relates_to_added",
+    "relates_to_removed"
+  ],
   "issues": [
     "assigned",
     "closed",
     "deleted",
     "demilestoned",
     "edited",
+    "field_added",
+    "field_removed",
     "labeled",
     "locked",
     "milestoned",
     "opened",
     "pinned",
     "reopened",
+    "status_changed",
     "transferred",
     "typed",
     "unassigned",
@@ -127,9 +139,11 @@
     "untyped"
   ],
   "label": [
+    "archived",
     "created",
     "deleted",
-    "edited"
+    "edited",
+    "unarchived"
   ],
   "marketplace_purchase": [
     "cancelled",
@@ -182,19 +196,19 @@
     "denied"
   ],
   "ping": [],
-  "project": [
-    "closed",
-    "created",
-    "deleted",
-    "edited",
-    "reopened"
-  ],
   "project_card": [
     "converted",
     "created",
     "deleted",
     "edited",
     "moved"
+  ],
+  "project": [
+    "closed",
+    "created",
+    "deleted",
+    "edited",
+    "reopened"
   ],
   "project_column": [
     "created",
@@ -242,20 +256,21 @@
     "reopened",
     "review_request_removed",
     "review_requested",
+    "stacked",
     "synchronize",
     "unassigned",
     "unlabeled",
     "unlocked"
   ],
-  "pull_request_review": [
-    "dismissed",
-    "edited",
-    "submitted"
-  ],
   "pull_request_review_comment": [
     "created",
     "deleted",
     "edited"
+  ],
+  "pull_request_review": [
+    "dismissed",
+    "edited",
+    "submitted"
   ],
   "pull_request_review_thread": [
     "resolved",
@@ -275,6 +290,10 @@
     "released",
     "unpublished"
   ],
+  "repository_advisory": [
+    "published",
+    "reported"
+  ],
   "repository": [
     "archived",
     "created",
@@ -285,10 +304,6 @@
     "renamed",
     "transferred",
     "unarchived"
-  ],
-  "repository_advisory": [
-    "published",
-    "reported"
   ],
   "repository_dispatch": [],
   "repository_import": [],
@@ -306,6 +321,8 @@
   "secret_scanning_alert": [
     "assigned",
     "created",
+    "metadata_created",
+    "metadata_removed",
     "publicly_leaked",
     "reopened",
     "resolved",
@@ -339,6 +356,7 @@
     "sub_issue_added",
     "sub_issue_removed"
   ],
+  "team_add": [],
   "team": [
     "added_to_repository",
     "created",
@@ -346,7 +364,6 @@
     "edited",
     "removed_from_repository"
   ],
-  "team_add": [],
   "watch": [],
   "workflow_dispatch": [],
   "workflow_job": [

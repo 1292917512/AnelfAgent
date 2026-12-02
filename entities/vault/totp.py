@@ -10,8 +10,13 @@ from typing import Dict
 
 import pyotp
 
+INVALID_SECRET_MESSAGE = (
+    "TOTP 配置无效，请从签发服务重新绑定有效的密钥或 otpauth URI"
+    f"（密钥解码后至少 {pyotp.TOTP.min_secret_length_bits} 位）"
+)
 
-class TotpError(Exception):
+
+class TotpError(ValueError):
     """TOTP secret 无效。"""
 
 
@@ -29,15 +34,15 @@ def _parse(secret: str) -> pyotp.TOTP:
     except TotpError:
         raise
     except Exception as exc:
-        raise TotpError(f"TOTP secret 无效: {exc}") from exc
+        raise TotpError(INVALID_SECRET_MESSAGE) from exc
 
 
 def validate_secret(secret: str) -> bool:
     """校验 secret 是否可用于生成验证码。"""
     try:
-        _parse(secret).now()
+        _parse(secret)
         return True
-    except Exception:
+    except TotpError:
         return False
 
 
@@ -45,5 +50,6 @@ def current_code(secret: str) -> Dict[str, object]:
     """生成当前验证码 + 剩余有效秒数。"""
     totp = _parse(secret)
     interval = int(totp.interval)
-    remaining = interval - int(time.time()) % interval
-    return {"code": totp.now(), "period": interval, "remaining": remaining}
+    now = int(time.time())
+    remaining = interval - now % interval
+    return {"code": totp.at(now), "period": interval, "remaining": remaining}

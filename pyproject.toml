@@ -9,15 +9,16 @@ dependencies = [
     # 精确锁定：litellm 流式 usage 处理对本项目是脆弱契约（1.100 曾对未收录
     # 模型伪造流式 usage），版本变动必须同步运行缓存健康门验证后再放行：
     #   LLM_CACHE_E2E=1 uv run pytest tests/integration/test_llm_cache_hit_e2e.py
-    "litellm==1.109.1",
+    "litellm==1.112.0",
     "aiosqlite>=0.21.0",
     # 声纹向量代数（agent/audio/vectors.py 直接依赖）
     "numpy>=1.26.0",
     "pydantic>=2.10.0",
-    "fastapi>=0.116.2",
+    "fastapi>=0.165.0",
+    "python-multipart>=0.0.34",
     "httpx[socks]>=0.28.0",
-    "aiohttp>=3.9.0",
-    "mcp>=2.2.0",
+    "aiohttp>=3.14.5",
+    "mcp>=2.3.0",
     # 日志
     "loguru>=0.7.0",
     # Web UI
@@ -29,14 +30,14 @@ dependencies = [
     "lxml>=5.0.0",
     # 通用工具
     "psutil>=7.0.0",
-    "pyyaml>=6.0.0",
+    "pyyaml>=6.0.4",
     # 图片处理（视觉模型前处理：压缩/格式重编码，如 QQ 的 MPO 转 JPEG）
-    "pillow>=10.0.0",
+    "pillow>=13.0.0",
     # 运行时
     "uvicorn>=0.30.0",
     "starlette>=0.48",
     # Telegram Bot
-    "python-telegram-bot>=22.0",
+    "python-telegram-bot>=22.8",
     # 飞书 / Lark
     "lark-oapi>=1.5.0",
     # Cognee 图谱记忆后端；Instructor 供已配置 json_mode / tools 的抽取模型使用。
@@ -45,18 +46,18 @@ dependencies = [
     "sqlite-vec>=0.1.9",
     "tiktoken>=0.12.0",
     "jieba>=0.42.1",
-    "pypdf>=6.14.2",
+    "pypdf>=6.21.4",
     "python-docx>=1.2.0",
     # 个人微信（Weixin / iLink Bot API）频道
-    "cryptography>=42.0.0,<50",
+    "cryptography>=50.0.2,<51",
     "qrcode>=7.4.0",
     "aiolimiter>=1.2.1",
-    "asyncpg>=0.31.0",
+    "asyncpg>=0.32.0",
     "aiomysql>=0.3.2",
     "asyncssh>=2.24.0",
-    "python-socks[asyncio]>=2.7,<3",
+    "python-socks[asyncio]>=3.2.2,<4",
     "acfunsdk>=0.9.8",
-    "brotli>=1.2.0",
+    "brotli>=1.2.1",
     "qrcode-terminal>=0.8",
     "pycryptodomex>=3.23.0",
     "pyjwt>=2.13.0",
@@ -64,12 +65,12 @@ dependencies = [
     "apscheduler>=3.11.3",
     "colorama>=0.4.6",
     "holidays>=0.103",
-    "pyotp>=2.10.0",
+    "pyotp>=2.12.2",
     "argon2-cffi>=25.1.0",
     "icalendar>=7.3.0",
     "recurring-ical-events>=3.8.2",
     "miservice[aiohttp]>=3.0.1",
-    "edge-tts>=7.2.8",
+    "edge-tts>=7.4.2",
     "mss>=10.2.0",
     "openpyxl>=3.1.5",
     "python-pptx>=1.0.2",
@@ -81,9 +82,13 @@ dependencies = [
     "pyautogui>=0.9.54",
     # Cognee 适配器的有限重试策略（复用库已有依赖，不另建重试循环）。
     "tenacity>=9.1.4,<10",
-    "filelock>=3.32.7",
-    "githubkit[auth-app]==0.14.0",
-    "graphql-core>=3.2.6,<3.3",
+    "filelock>=4.3.2",
+    "githubkit[auth-app]==0.17.1",
+    # 事件目录与生成的 REST 类型共用此 schema；GitHubKit 的认证及传输走 HTTPX2。
+    "githubkit-schemas[2022-11-28]==26.12.1",
+    "hishel[async,httpx2]>=1.4,<2",
+    "httpx2>=2.10,<3",
+    "graphql-core>=3.3.2,<3.4",
     "httpx-sse>=0.4.0,<0.5",
 ]
 
@@ -98,15 +103,15 @@ jieba = { git = "https://github.com/fxsjy/jieba", rev = "9ad240225ce521400cf2f10
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
-    "pytest-asyncio>=1.4.0",
+    "pytest-asyncio>=1.5.0",
     "pytest-timeout>=2.4.0",
     "pytest-cov>=7.0.0",
     "pytest-xdist>=3.8.0",
     # CI 使用官方 PyPI 锁文件及 --locked；静态检查工具约束 minor，升级时统一验证。
-    "ruff==0.16.*",
-    "mypy==2.3.*",
-    "import-linter==2.14.*",
-    "grimp==3.16.*",
+    "ruff==0.17.*",
+    "mypy==2.4.*",
+    "import-linter==2.17.*",
+    "grimp==3.20.*",
 ]
 
 [tool.pytest.ini_options]
@@ -117,6 +122,7 @@ testpaths = ["tests", "entities", "channels", "app/tests"]
 # 模块目录内的非测试子树不进入收集扫描（前端面板源码等）
 norecursedirs = ["*.egg", ".*", "build", "dist", "venv", "node_modules", "frontend", "sources", "vendor"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "fixture-scope"
 timeout = 120
 addopts = "--strict-markers"
 filterwarnings = [

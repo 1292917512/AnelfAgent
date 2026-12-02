@@ -10,8 +10,11 @@ MiniMax 等云平台提供者以组件形式从实体注册（见 entities/minim
 
 from __future__ import annotations
 
-from typing import AsyncIterator
+import shutil
+from contextlib import aclosing
+from typing import AsyncGenerator, AsyncIterator
 
+from agent.audio.ffmpeg import ffmpeg_bin
 from agent.tts.decode import decode_stream_to_pcm16
 from agent.tts.providers import TtsStream, get_tts_registry
 from agent.tts.voice import resolve_voice
@@ -73,7 +76,7 @@ class EdgeTtsProvider:
     async def check_available(self) -> bool:
         try:
             import edge_tts  # noqa: F401
-            return True
+            return shutil.which(ffmpeg_bin()) is not None
         except ImportError:
             return False
 
@@ -88,15 +91,17 @@ class EdgeTtsProvider:
     ) -> AsyncIterator[bytes]:
         voice_name = resolve_voice(voice, "zh-CN-XiaoxiaoNeural")
 
-        async def _mp3() -> AsyncIterator[bytes]:
+        async def _mp3() -> AsyncGenerator[bytes, None]:
             import edge_tts
             communicate = edge_tts.Communicate(text, voice_name)
-            async for chunk in communicate.stream():
-                if chunk.get("type") == "audio":
-                    yield chunk["data"]
+            async with aclosing(communicate.stream()) as packets:
+                async for chunk in packets:
+                    if chunk.get("type") == "audio":
+                        yield chunk["data"]
 
-        async for pcm in decode_stream_to_pcm16(_mp3(), sample_rate=sample_rate):
-            yield pcm
+        async with aclosing(_mp3()) as encoded, aclosing(decode_stream_to_pcm16(encoded, sample_rate=sample_rate)) as pcm:
+            async for chunk in pcm:
+                yield chunk
 
 
 def register_builtin_tts_providers() -> None:

@@ -799,11 +799,10 @@ async def clean_embedding_cache() -> Dict[str, Any]:
 
 # ── 文档索引 ─────────────────────────────────────────────────────────
 
-@router.post("/documents/upload")
+@router.post("/documents/upload", form_limits={"max_files": 1, "max_fields": 0})
 @_runtime_fallback(_FALLBACK_ERROR)
 async def upload_document(file: UploadFile = File(...)) -> Dict[str, Any]:
-    content = await file.read()
-    return await _mem_svc.upload_document(file.filename or "document", content)
+    return await _mem_svc.upload_document(file.filename or "document", file.file)
 
 
 @router.get("/documents")

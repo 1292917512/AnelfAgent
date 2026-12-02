@@ -1,4 +1,4 @@
-"""MCP HTTPX2 传输适配，共用 HTTPX 路由而不复制重试与代理规则。"""
+"""HTTPX2 传输适配，共用 HTTPX 路由而不复制重试与代理规则。"""
 
 from collections.abc import AsyncIterator
 from typing import Any

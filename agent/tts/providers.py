@@ -19,7 +19,7 @@
 
 from __future__ import annotations
 
-from typing import Any, AsyncIterator, List, Optional, Protocol, runtime_checkable
+from typing import Any, AsyncGenerator, AsyncIterator, List, Optional, Protocol, runtime_checkable
 
 from agent.llm.config import ModelType
 from agent.llm.fallback import fallback_enabled
@@ -32,9 +32,25 @@ _LOG_TAG = "语音合成"
 class TtsStream:
     """一句文本的合成结果流（PCM16 字节块 + 采样率声明）。"""
 
-    def __init__(self, chunks: AsyncIterator[bytes], sample_rate: int) -> None:
-        self.chunks = chunks
+    def __init__(self, chunks: AsyncIterator[bytes], sample_rate: int, *, first_chunk: bytes | None = None) -> None:
+        self._source = chunks
+        self._replay = self._with_first(first_chunk, chunks) if first_chunk is not None else None
+        self.chunks = self._replay or chunks
         self.sample_rate = sample_rate
+
+    @staticmethod
+    async def _with_first(first: bytes, source: AsyncIterator[bytes]) -> AsyncGenerator[bytes, None]:
+        yield first
+        async for chunk in source:
+            yield chunk
+
+    async def aclose(self) -> None:
+        """释放上游流，包括首块已就绪、消费者尚未开始播放的情形。"""
+        if self._replay is not None:
+            await self._replay.aclose()
+        close = getattr(self._source, "aclose", None)
+        if close is not None:
+            await close()
 
 
 @runtime_checkable
@@ -152,12 +168,7 @@ async def synthesize_sentence(
                 "DEBUG", tag=_LOG_TAG)
             return None
 
-        async def _rest() -> AsyncIterator[bytes]:
-            yield first
-            async for chunk in iterator:
-                yield chunk
-
-        return TtsStream(_rest(), stream.sample_rate)
+        return TtsStream(iterator, stream.sample_rate, first_chunk=first)
 
     for provider in providers:
         stream = await _first_chunk_checked(provider)

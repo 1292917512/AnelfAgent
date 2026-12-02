@@ -73,16 +73,17 @@ class TestTotp:
         assert rfc_totp.at(59) == "94287082"
 
     def test_current_code_shape(self):
-        result = totp.current_code("JBSWY3DPEHPK3PXP")
+        result = totp.current_code("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
         assert len(result["code"]) == 6
         assert 0 < result["remaining"] <= 30
 
     def test_validate_secret(self):
-        assert totp.validate_secret("JBSWY3DPEHPK3PXP")
+        assert totp.validate_secret("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        assert not totp.validate_secret("JBSWY3DPEHPK3PXP")
         assert not totp.validate_secret("not-a-secret!!!")
 
     def test_otpauth_uri(self):
-        uri = "otpauth://totp/GitHub:user?secret=JBSWY3DPEHPK3PXP&issuer=GitHub"
+        uri = "otpauth://totp/GitHub:user?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub"
         assert totp.validate_secret(uri)
 
 

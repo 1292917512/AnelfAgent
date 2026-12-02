@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional
 
 from entities._sdk import async_network_client2
-from entities.mcp.config import MCPServerConfig
+from entities.mcp.config import MCPServerConfig, validate_sse_event_size
 
 # stdio 子进程环境变量白名单（防止敏感 env 泄露给第三方 MCP server）
 _STDIO_ENV_WHITELIST = frozenset({
@@ -220,7 +220,9 @@ def _create_transport(srv: MCPServerConfig) -> Any:
         # 提供的 client 由调用方自持生命周期——组合 CM 确保随传输一起关闭。
         # timeout 映射与 2.x sse_client 内部一致（连接/写/池 = timeout，读 = sse_read_timeout）
         import httpx2
-        from mcp.client.streamable_http import streamable_http_client
+        from mcp.client.streamable_http import DEFAULT_MAX_SSE_EVENT_SIZE, streamable_http_client
+
+        event_size = validate_sse_event_size(srv.max_sse_event_size) or DEFAULT_MAX_SSE_EVENT_SIZE
         http_client = async_network_client2(
             headers=srv.headers or None,
             timeout=httpx2.Timeout(srv.timeout, read=srv.sse_read_timeout),
@@ -230,7 +232,9 @@ def _create_transport(srv: MCPServerConfig) -> Any:
         @asynccontextmanager
         async def _owned_streamable_http() -> AsyncIterator[Any]:
             async with http_client:
-                async with streamable_http_client(url=srv.url, http_client=http_client) as streams:
+                async with streamable_http_client(
+                    url=srv.url, http_client=http_client, max_sse_event_size=event_size,
+                ) as streams:
                     yield streams
 
         return _owned_streamable_http()

@@ -8,13 +8,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Callable, Iterator
 
-import httpx
+import httpx2
 from githubkit import GitHub, OAuthAppAuthStrategy, TokenAuthStrategy
 
 from agent.channel import get_provider_key
 
 from .app_auth import GitHubAppAuth
-from .config import GitHubAccount, GitHubConfig
+from .config import GitHubAccount, GitHubConfig, RestApiVersion
 from .credentials import register_accounts
 from .oauth import OAuthService
 
@@ -39,7 +39,7 @@ class GitHubAuth:
     def __init__(self, config: Callable[[], GitHubConfig]) -> None:
         self._config = config
         self._context: ContextVar[AuthContext | None] = ContextVar("github_auth", default=None)
-        self._apps: dict[tuple[str, str, str, str], GitHubAppAuth] = {}
+        self._apps: dict[tuple[str, str, str, str, RestApiVersion], GitHubAppAuth] = {}
         self._lock = asyncio.Lock()
         self.oauth = OAuthService(config)
         self.register_credentials()
@@ -79,7 +79,7 @@ class GitHubAuth:
         installation_id = context.installation_id or (sub.installation_id if sub else 0) or account.installation_id
         return account, repo, installation_id
 
-    async def resolve(self, path: str) -> httpx.Auth | None:
+    async def resolve(self, path: str) -> httpx2.Auth | None:
         """构造当前 API 请求的认证流。"""
         account, repo, installation_id = self.selection(path)
         context = self._context.get() or AuthContext()
@@ -100,10 +100,12 @@ class GitHubAuth:
             return _bearer(token) if token else None
         if account.auth_mode == "none":
             return None
-        key = (account.name, account.app_id, get_provider_key(account.app_private_key_ref), self._config().api_base_url)
+        cfg = self._config()
+        key = (account.name, account.app_id, get_provider_key(account.app_private_key_ref), cfg.api_base_url, cfg.rest_version)
         async with self._lock:
             if key not in self._apps:
-                self._apps[key] = GitHubAppAuth(app_id=key[1], private_key=key[2], base_url=key[3])
+                self._apps[key] = GitHubAppAuth(app_id=key[1], private_key=key[2], base_url=key[3],
+                                                api_version=key[4])
             app = self._apps[key]
         return await app.auth_for(repo=repo, installation_id=installation_id,
                                   as_app=context.as_app or path.startswith("/app"),
@@ -123,7 +125,7 @@ class GitHubAuth:
         await self.oauth.close()
 
 
-def _bearer(token: str) -> httpx.Auth:
+def _bearer(token: str) -> httpx2.Auth:
     """创建用户令牌认证流。"""
     strategy = TokenAuthStrategy(token)
     return strategy.get_auth_flow(GitHub(strategy))

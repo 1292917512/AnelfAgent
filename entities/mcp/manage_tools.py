@@ -3,6 +3,10 @@
 注册 list/get/update/set/add/remove/connect/disconnect/toggle/reload/template
 等管理工具到 EntityRegistry；配置读写直接使用 entities.mcp.config 的
 MCPServerStore（entities/mcp 内部单向依赖，不经 services）。
+
+模型通过管理工具的可选参数设置单服务器事件上限。
+工具组加载时增加一个整数字段的 schema，调用时仅显式设置才产生参数 token。
+参数随工具定义进入已有工具缓存层，服务器配置值只出现在动态工具结果。
 """
 
 from __future__ import annotations
@@ -169,6 +173,7 @@ def register_mcp_tools() -> None:
             ToolParam(name="timeout", description="连接超时秒数（>0）", type="number", required=False),
             ToolParam(name="sse_read_timeout", description="SSE 读取超时秒数（>0）", type="number", required=False),
             ToolParam(name="call_timeout", description="工具调用超时秒数（>0）", type="number", required=False),
+            ToolParam(name="max_sse_event_size", description="Streamable HTTP 单事件上限（正整数字节数）", type="integer", required=False),
         ],
         source="mcp", tags=["core"],
     )
@@ -580,6 +585,7 @@ async def _tool_add_mcp_server(
     sse_read_timeout: float = 0.0,
     call_timeout: float = 0.0,
     bridge: Optional[MCPBridge] = None,
+    max_sse_event_size: int | None = None,
 ) -> str:
     """添加 MCP 服务器到配置文件并触发热重载。"""
     import asyncio
@@ -623,6 +629,8 @@ async def _tool_add_mcp_server(
         server_cfg["sse_read_timeout"] = parsed_sse_timeout
     if parsed_call_timeout is not None:
         server_cfg["call_timeout"] = parsed_call_timeout
+    if max_sse_event_size is not None:
+        server_cfg["max_sse_event_size"] = max_sse_event_size
 
     result = await asyncio.to_thread(
         store.update_server_config,

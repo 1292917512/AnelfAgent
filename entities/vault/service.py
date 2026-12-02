@@ -329,7 +329,7 @@ class VaultService:
         if not title.strip():
             raise VaultError("标题不能为空")
         if totp_secret and not totp.validate_secret(totp_secret):
-            raise VaultError("TOTP secret 无效")
+            raise VaultError(totp.INVALID_SECRET_MESSAGE)
         await self.ensure_unlocked()
         entry_id = uuid.uuid4().hex
         entry = {
@@ -385,7 +385,7 @@ class VaultService:
                 fields[column] = ""
             else:
                 if column == "totp_enc" and not totp.validate_secret(value):
-                    raise VaultError("TOTP secret 无效")
+                    raise VaultError(totp.INVALID_SECRET_MESSAGE)
                 fields[column] = self._encrypt(entry_id, value)
         if not await self.store.update_entry(entry_id, fields):
             raise EntryNotFoundError(f"条目不存在: {entry_id}")
