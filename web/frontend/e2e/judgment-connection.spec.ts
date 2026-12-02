@@ -110,6 +110,11 @@ test("judgment providers support local models, isolated health and complete edit
   await expect(dialog.getByText('"needed":', { exact: false })).toBeVisible();
   expect(inferenceModes).toEqual([false, false, true]);
   await dialog.getByLabel("Inference sample").selectOption("multi");
+  const [multiRequest] = await Promise.all([
+    page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/judgment/test"),
+    dialog.getByRole("button", { name: "Test inference (uses quota)", exact: true }).click(),
+  ]);
+  expect(multiRequest.postDataJSON()).toEqual({ model_id: "local", inference: true, case: "multi" });
   await expect(dialog.getByLabel("Inference sample").locator('option[value="box"]')).toHaveCount(0);
   await dialog.getByText("Try your own input", { exact: true }).click();
   await dialog.getByLabel("Question", { exact: true }).fill("Is the object visible in both pictures?");

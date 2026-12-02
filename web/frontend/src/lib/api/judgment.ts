@@ -10,7 +10,9 @@ export const judgmentApi = {
   evaluate: (body: JudgmentEvaluation) => api.post<JudgmentReport>("/judgment/evaluate", body, diagnosticRequest),
   status: () => api.get<JudgmentStatus>("/judgment/status"),
   test: (model_id = "", inference = false, sample: JudgmentProbe = "text") =>
-    api.post<JudgmentTestResult>("/judgment/test", { model_id, inference, case: sample }, diagnosticRequest),
+    api.post<JudgmentTestResult>("/judgment/test", {
+      model_id, inference, case: inference && sample !== "text" ? sample : undefined,
+    }, diagnosticRequest),
   catalog: () => api.get<JudgmentCatalog>("/judgment/providers"),
   saveProvider: (id: string, provider: DecisionProvider) => api.put<JudgmentCatalog>(`/judgment/providers/${encodeURIComponent(id)}`, provider),
   deleteProvider: (id: string) => api.delete<JudgmentCatalog>(`/judgment/providers/${encodeURIComponent(id)}`),
