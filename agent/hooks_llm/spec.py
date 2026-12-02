@@ -145,6 +145,20 @@ class HookContext:
         """transcript 档位快照是否真实带出了消息链。"""
         return self.context_mode is HookContextMode.TRANSCRIPT and bool(self.messages)
 
+    def transcript_tool_order(self) -> tuple[str, ...]:
+        """带出正常回复的工具顺序，仅在钩子取得 transcript 时可用。"""
+        if not self.transcript_available():
+            return ()
+        order = self.payload.get("tool_order")
+        if isinstance(order, (tuple, list)):
+            return tuple(name for name in order if isinstance(name, str))
+        names: list[str] = []
+        for tool in self.inherited_tools or []:
+            function = tool.get("function") if isinstance(tool, dict) else None
+            if isinstance(function, dict) and isinstance(name := function.get("name"), str):
+                names.append(name)
+        return tuple(names)
+
 
 class HookRegistry:
     """钩子注册表：按 event 多值索引，全 classmethod 风格（仿 ContextProviderRegistry）。

@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -70,6 +72,64 @@ async def _capture(result: ChatResult) -> dict:
 
 
 class TestReasoningTracePayload:
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_snapshot_fingerprints_final_responses_request(self, tmp_path, monkeypatch, stream):
+        from agent.context import snapshot as snapshots
+        from agent.llm.config import LLMClientConfig
+        from agent.llm.llm_manager import LLMManager
+
+        observer = snapshots.ContextSnapshot()
+        observer.set_continuous(True)
+        monkeypatch.setattr(snapshots, "_SNAPSHOT_DIR", str(tmp_path))
+        monkeypatch.setattr(snapshots, "context_snapshot", observer)
+        client = LLMClient(LLMClientConfig(
+            model="snapshot-test", chat_protocol="responses", api_key="credential-for-test",
+            request_params={"prompt_cache_key": "scope-for-test"},
+        ))
+        runtime = SimpleNamespace(llm=client, llm_manager=LLMManager(str(tmp_path / "models.json")),
+                                  config=SimpleNamespace(llm_timeout=10, llm_max_retries=0, log_ai_output=False))
+        submitted = []
+        response = {"model": "snapshot-test", "status": "completed", "output_text": "ok",
+                    "usage": {"input_tokens": 20, "input_tokens_details": {"cached_tokens": 10}}}
+
+        async def send(**kwargs):
+            assert "request_observer" not in kwargs
+            submitted.append(kwargs)
+            if not stream:
+                return response
+
+            async def events():
+                yield {"type": "response.completed", "response": response}
+            return events()
+
+        monkeypatch.setattr("litellm.aresponses", send)
+        messages = [{"role": "system", "content": "rules", "_layer": "stable"},
+                    {"role": "user", "content": "question"},
+                    {"role": "system", "content": "dynamic reminder", "_layer": "provider"}]
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        try:
+            await ModelInvoker(runtime).invoke(messages, tools, stream=stream)
+        finally:
+            await client.close()
+        record, = observer.list_records()
+        snapshot = json.loads((tmp_path / record["file"]).read_text(encoding="utf-8"))
+        attempt, = snapshot["request_attempts"]
+        wire, = submitted
+
+        def digest(value):
+            return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:24]
+
+        assert attempt["protocol"] == "responses" and attempt["stream"] is stream
+        assert attempt["api_type"] == "openai" and attempt["transport"] == "native"
+        assert wire["instructions"] == "rules" and "dynamic reminder" in str(wire["input"])
+        assert attempt["fields"] == {
+            "instructions": digest(wire["instructions"]), "input": [digest(item) for item in wire["input"]],
+            "tools": [digest(tool) for tool in wire["tools"]], "prompt_cache_key": digest(wire["prompt_cache_key"]),
+        }
+        assert record["request_attempt_count"] == 1 and record["cache"]["call"]["cache_read_input_tokens"] == 10
+        for secret in ("credential-for-test", "scope-for-test", "dynamic reminder"):
+            assert secret not in json.dumps(attempt)
+
     @pytest.mark.parametrize("stream", [False, True])
     async def test_snapshot_uses_response_and_event_identity(self, monkeypatch, tmp_path, stream):
         from agent.context import snapshot as snapshots

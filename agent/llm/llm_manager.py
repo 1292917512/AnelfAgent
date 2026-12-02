@@ -42,6 +42,7 @@ from agent.llm.llm_client import (
     LLMNotConfiguredError,
     ModelType,
 )
+from agent.llm.request_observation import RequestObservation, observation_kwargs
 from agent.llm.types import ChatResult
 from core.entity import BaseEntity, EntityType
 from core.file_utils import atomic_write_text
@@ -766,6 +767,7 @@ class LLMManager(BaseEntity):
         model_type: ModelType = ModelType.CHAT,
         allow_fallback: bool = True,
         previous_failure: tuple[LLMClient, Exception] | None = None,
+        request_observer: RequestObservation | None = None,
     ) -> ChatResult:
         """带重试和模型回退的统一聊天调用。
 
@@ -836,6 +838,7 @@ class LLMManager(BaseEntity):
                     tool_choice=tool_choice,
                     max_retries=max_retries,
                     deadline=deadline,
+                    request_observer=request_observer,
                     timeout=timeout,
                     stream=stream,
                 )
@@ -951,6 +954,7 @@ class LLMManager(BaseEntity):
         max_retries: int,
         deadline: float,
         timeout: float,
+        request_observer: RequestObservation | None = None,
         stream: bool = False,
     ) -> ChatResult:
         """在候选独立预算内调用单个候选，并按错误分类自适应重试。
@@ -985,14 +989,16 @@ class LLMManager(BaseEntity):
                         tools=tools,
                         tool_choice=tool_choice,
                         timeout=attempt_cap,
+                        request_observer=request_observer,
                     )
                 else:
+                    observation = observation_kwargs(request_observer)
                     result = await asyncio.wait_for(
                         client.chat(
                             messages,
                             options=options,
                             tools=tools,
-                            tool_choice=tool_choice,
+                            tool_choice=tool_choice, **observation,
                         ),
                         timeout=attempt_timeout,
                     )
@@ -1059,6 +1065,7 @@ class LLMManager(BaseEntity):
         tools: Optional[List[Dict[str, Any]]],
         tool_choice: Optional[Any],
         timeout: float,
+        request_observer: RequestObservation | None = None,
     ) -> ChatResult:
         """单次流式调用：每 chunk 空闲超时 + 总时长天花板双保险。
 
@@ -1069,8 +1076,9 @@ class LLMManager(BaseEntity):
         """
         from agent.llm.stream_aggregate import aggregate_with_idle_timeout
 
+        observation = observation_kwargs(request_observer)
         stream_gen = client.chat_stream(
-            messages, options=options, tools=tools, tool_choice=tool_choice,
+            messages, options=options, tools=tools, tool_choice=tool_choice, **observation,
         )
         result = await aggregate_with_idle_timeout(
             stream_gen, idle_timeout=timeout,

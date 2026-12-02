@@ -309,6 +309,30 @@ class TestReflectToolSchemas:
         first[0]["function"]["name"] = "mutated"
         assert parent[0]["function"]["name"] == "ra_core"
 
+    async def test_parent_order_only_aligns_selectable_prefix_and_allows_later_discovery(self) -> None:
+        from agent.llm import ToolCall
+        from agent.mind.tool_assembly import inherit_tool_catalog
+        from agent.mind.tools.core import select_reflect_tools
+        from core.entity import EntityRegistry
+
+        ta = ToolAssembly()
+        scope = "reflect:review-order"
+        options = {"adapter_key": "", "scope": scope, "tool_tags": ["heartbeat"]}
+        baseline, _ = await select_reflect_tools(ta, **options)
+        parent = ("ra_heartbeat", "ra_core", "ra_always", "ra_sleep")
+        selected, selectors = await select_reflect_tools(ta, **options, preferred_tool_order=parent)
+        names = _names(selected)
+        assert names == ["ra_heartbeat", *(name for name in _names(baseline) if name != "ra_heartbeat")]
+        assert "ra_core" not in names and "ra_sleep" not in names
+        assert {t["function"]["name"]: t for t in selected} == {t["function"]["name"]: t for t in baseline}
+        ta.expand_discovered_tools([ToolCall(id="discover", name="list_entity_methods", arguments='{"group":"g_core"}')], scope)
+        discovered = await ta.get_reflect_tool_schemas(scope=scope, selectors=selectors)
+        refreshed = await inherit_tool_catalog(selected, discovered, scope=scope)
+        assert _names(refreshed) == names + ["ra_core"]
+        EntityRegistry.unregister("ra_core")
+        current = await ta.get_reflect_tool_schemas(scope=scope, selectors=selectors)
+        assert _names(await inherit_tool_catalog(refreshed, current, scope=scope)) == names
+
     async def test_explicit_close_overrides_inherited_catalog_until_reactivated(self) -> None:
         from agent.mind.tool_activation import tool_activation
         from agent.mind.tool_assembly import inherit_tool_catalog

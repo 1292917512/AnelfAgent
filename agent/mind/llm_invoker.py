@@ -16,6 +16,7 @@ from agent.context import audit as context_audit
 from agent.context.message_schema import normalize_for_send
 from agent.llm import ChatResult, LLMCallAborted
 from agent.llm.llm_client import LLMClient
+from agent.llm.request_observation import RequestObservation, observation_kwargs
 from core.async_helper import suppress_task
 from core.event_bus import (
     EVENT_THINKING_LLM_END,
@@ -239,6 +240,7 @@ class ModelInvoker:
             "tool_count": len(tools) if tools else 0,
             "tool_names": tool_names[:20],
         })
+        observation = observation_kwargs(capture.requests if capture is not None else None)
         t0 = time.monotonic()
         try:
             if stream:
@@ -247,7 +249,7 @@ class ModelInvoker:
                     result = await self.chat_stream_once(
                         messages, tools,
                         tool_choice=tool_choice, options=options, on_delta=on_delta,
-                        on_tool_call_ready=on_tool_call_ready, abort_event=abort_event,
+                        on_tool_call_ready=on_tool_call_ready, abort_event=abort_event, **observation,
                     )
                 except LLMCallAborted:
                     # 中断不是故障：不回退非流式（重试会让用户刹车失效并重复计费）
@@ -266,13 +268,14 @@ class ModelInvoker:
                             messages, tools, tool_choice=tool_choice, options=options,
                             previous_failure=(stream_client, stream_exc)
                             if isinstance(stream_client, LLMClient) else None,
+                            **observation,
                         ),
                         abort_event,
                     )
             else:
                 result = await _race_abort(
                     self.chat_with_retry(
-                        messages, tools, tool_choice=tool_choice, options=options,
+                        messages, tools, tool_choice=tool_choice, options=options, **observation,
                     ),
                     abort_event,
                 )
@@ -391,6 +394,7 @@ class ModelInvoker:
             tool_choice: Optional[str] = None,
             options: Optional[dict] = None,
             previous_failure: tuple[LLMClient, Exception] | None = None,
+            request_observer: RequestObservation | None = None,
     ) -> ChatResult:
         runtime = self._runtime
         mc = runtime.config
@@ -423,6 +427,7 @@ class ModelInvoker:
                 # 消息实体维度），此处关闭管理器侧记账防双写
                 record_usage=False,
                 previous_failure=previous_failure,
+                **observation_kwargs(request_observer),
             )
         else:
             if previous_failure is not None:
@@ -430,10 +435,13 @@ class ModelInvoker:
 
                 if not classify_llm_error(previous_failure[1]).retryable:
                     raise previous_failure[1]
-            result = await asyncio.wait_for(
-                runtime.llm.chat(messages, options=final_options, tools=tools, tool_choice=tool_choice),
-                timeout=mc.llm_timeout,
-            )
+            client = runtime.llm
+            if request_observer is not None and isinstance(client, LLMClient):
+                pending = client.chat(messages, options=final_options, tools=tools, tool_choice=tool_choice,
+                                      request_observer=request_observer)
+            else:
+                pending = client.chat(messages, options=final_options, tools=tools, tool_choice=tool_choice)
+            result = await asyncio.wait_for(pending, timeout=mc.llm_timeout)
         if result.content:
             from core.tags import rm_unless_text
             result.content = rm_unless_text(result.content)
@@ -449,6 +457,7 @@ class ModelInvoker:
             on_delta: Optional[Any] = None,
             on_tool_call_ready: Optional[Any] = None,
             abort_event: Optional[asyncio.Event] = None,
+            request_observer: RequestObservation | None = None,
     ) -> ChatResult:
         """主客户端单次流式调用，增量经 on_delta 上报，聚合为 ChatResult 返回。
 
@@ -478,8 +487,9 @@ class ModelInvoker:
         responses_output: Optional[List[dict]] = None
         ttft_ms: Optional[float] = None
         started = time.monotonic()
+        observation = observation_kwargs(request_observer)
         stream_iter = runtime.llm.chat_stream(
-            messages, options=final_options, tools=tools, tool_choice=tool_choice,
+            messages, options=final_options, tools=tools, tool_choice=tool_choice, **observation,
         ).__aiter__()
         # 总时长天花板（与管理器流式路径 ceiling_mult=20 同口径）：防端点
         # 以"周期性吐字节"方式吊流——每 chunk 都有活动、空闲超时永不触发

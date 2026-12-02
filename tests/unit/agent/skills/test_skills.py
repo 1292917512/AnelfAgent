@@ -1383,12 +1383,14 @@ class TestSkillReviewerContract:
         mind = SimpleNamespace(reflect=AsyncMock(return_value="库事实已核验"))
         reviewer = SkillReviewer(mind, store)
         ctx = HookContext(name="skill_review", event="after_reply", scope="user_qq:1",
-                          context_mode=HookContextMode(mode), payload={"execution_summary": "private conversation"},
+                          context_mode=HookContextMode(mode), payload={"execution_summary": "private conversation",
+                                                                     "tool_order": ["private_tool"]},
                           messages=[{"role": "system", "content": "fixed instructions"}] if mode == "lean" else [])
         await reviewer._run(ctx)
         sent = mind.reflect.await_args.args[0]
         assert "未继承原对话" in sent[-1]["content"]
         assert "private conversation" not in str(sent)
+        assert mind.reflect.await_args.kwargs["preferred_tool_order"] == ()
         assert "以上是本轮对话的完整" not in str(sent)
 
     async def test_registers_hook_and_reflects_with_transcript(self, store: SkillStore, monkeypatch) -> None:

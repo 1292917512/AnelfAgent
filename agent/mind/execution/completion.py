@@ -114,9 +114,12 @@ async def _finish_round(ctx: ExecutionContext, state: RoundState, *, explicit_en
         completion = ctx.completion if ctx.completion is not None else {}
         completion["reason"] = state.completion_reason
         completion["messages"] = ctx.base_messages + ctx.tool_chain
+        tool_order: tuple[str, ...] = ()
+        if state.completion_reason == "completed":
+            tool_order = tuple(tool["function"]["name"] for tool in ctx.active_tools)
         await finish_think(
             ctx.mind, ctx.anything, ctx.execution_steps, state.iteration + 1, ctx.tool_chain,
-            completion=completion, turn_id=ctx.turn_id,
+            completion=completion, turn_id=ctx.turn_id, tool_order=tool_order,
         )
     return RoundOutcome.BREAK
 

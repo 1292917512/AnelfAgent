@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -71,6 +71,31 @@ def _mind_with_store(store: SimpleNamespace, reflect_return: str = "产出") -> 
         memory_store=store,
         embedder=None,
     )
+
+
+async def test_same_task_revision_reuses_prefix_and_refreshes_run_material(monkeypatch):
+    base = [{"role": "system", "content": "固定人设", "_layer": "stable"},
+            {"role": "system", "content": "本轮召回材料", "_layer": "memory"}]
+    monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", AsyncMock(return_value=base))
+    monkeypatch.setattr("agent.task.executor.time", SimpleNamespace(strftime=Mock(side_effect=["08:00", "09:00"])))
+    monkeypatch.setattr("agent.task.handoff.load_handoff", Mock(side_effect=["前次记录 A", "前次记录 B"]))
+    task = TaskDefinition(name="巡检", prompt="核对工作区", handoff=True, allow_output_tools=False,
+                          expires_at="2099-01-01", tool_tags=["files"])
+    mind = _mind_with_store(_store())
+    executor = TaskExecutor(mind, mind)
+    prefixes = []
+    for clock, prior, note in [("08:00", "A", "人工补充"), ("09:00", "B", "[反思触发原因]\n检查变更")]:
+        await executor._execute_llm(task, None, 0.5, extra_note=note)
+        messages, = mind.reflect.await_args.args
+        assert messages[:-1] == base and messages[-1]["role"] == "user"
+        prefix, tail = messages[-1]["content"].split("[执行时间]")
+        assert task.prompt in prefix and task.expires_at in prefix
+        assert "# HANDOFF" in prefix and "严禁向任何频道/用户发送消息" in prefix
+        assert clock in tail and f"[上次交接]\n前次记录 {prior}" in tail and note in tail
+        assert mind.reflect.await_args.kwargs["tool_tags"] == ["files"]
+        assert mind.reflect.await_args.kwargs["allow_output_tools"] is False
+        prefixes.append(prefix)
+    assert prefixes[0] == prefixes[1]
 
 
 def _store(**overrides) -> SimpleNamespace:

@@ -1,6 +1,6 @@
 """对话结束后异步评审技能沉淀，事实归系统、决策归 AI。
 
-默认继承完整消息链及工具目录，评审指令与候选事实追加在尾部，
+transcript 继承脱敏消息链。评审自行选择工具，复用两份目录能共享的连续前缀；评审指令与候选事实追加在尾部，
 保留稳定前缀的缓存机会。模型切换或工具目录变化仍可能降低缓存命中。
 仅依据本轮操作事实筛选评审，纯问答默认不启动模型；阈值可由 AI/Web 调整。
 同会话冷却限制触发频率；单钩子并发为 1，执行队列由钩子宿主管理。
@@ -238,7 +238,7 @@ class SkillReviewer:
             tool_tags=list(ctx.tool_tags),
             allow_output_tools=ctx.allow_output_tools,
             options={"_model_id": ctx.model} if ctx.model else None,
-            inherited_tools=ctx.inherited_tools,
+            preferred_tool_order=ctx.transcript_tool_order(),
         )
         log("技能后台评审完成", "DEBUG", tag="技能")
         return (output or "").strip() or None

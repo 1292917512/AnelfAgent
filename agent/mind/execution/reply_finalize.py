@@ -87,6 +87,7 @@ async def finish_think(
         completion: Optional[Dict] = None,
         *,
         turn_id: str = "",
+        tool_order: tuple[str, ...] = (),
 ) -> None:
     """思维循环结束处理：工具摘要入库 + 经 EVENT_AFTER_REPLY 交给技能评审。
 
@@ -118,7 +119,7 @@ async def finish_think(
         tool_chain=tool_chain,
         execution_summary=execution_summary,
         completion=completion,
-        turn_id=turn_id,
+        turn_id=turn_id, tool_order=tool_order,
     )
 
 
@@ -281,6 +282,7 @@ async def complete_reply(
         execution_summary: str = "",
         completion: Optional[Dict] = None,
         turn_id: str = "",
+        tool_order: tuple[str, ...] = (),
 ) -> None:
     """清理回复状态并发出完成事件。
 
@@ -343,5 +345,6 @@ async def complete_reply(
         "executed_tools": _execution_facts(tool_chain),
         "messages": reply_messages,
         "tools": (completion or {}).get("tools"),
+        **({"tool_order": tool_order} if tool_order else {}),
         "turn_id": turn_id,
     })

@@ -292,7 +292,11 @@ async def test_auto_falls_back_to_chat_completions_on_404(
         model="k3", api_type="openai",
         base_url="https://api.kimi.com/coding/v1", chat_protocol="auto",
     ))
-    client._chat_via_responses = AsyncMock(side_effect=_not_found())  # type: ignore[method-assign]
+    from agent.llm.request_observation import RequestObservation
+
+    observation = RequestObservation()
+    responses_send = AsyncMock(side_effect=_not_found())
+    monkeypatch.setattr("litellm.aresponses", responses_send)
 
     import litellm
 
@@ -309,13 +313,17 @@ async def test_auto_falls_back_to_chat_completions_on_404(
 
     monkeypatch.setattr("agent.llm.llm_client.litellm.acompletion", fake_acompletion)
 
-    result = await client.chat([{"role": "user", "content": "hi"}])
+    result = await client.chat([{"role": "user", "content": "hi"}], request_observer=observation)
+    assert [row["protocol"] for row in observation.attempts] == ["responses", "chat_completions"]
+    assert "input" in observation.attempts[0]["fields"] and "messages" in observation.attempts[1]["fields"]
     assert result.content == "fallback-ok"
     assert client._responses_native_blocked is True
     # 标记后后续调用不再尝试 responses
-    client._chat_via_responses.assert_awaited_once()  # type: ignore[attr-defined]
+    responses_send.assert_awaited_once()
     await client.chat([{"role": "user", "content": "hi again"}])
-    client._chat_via_responses.assert_awaited_once()  # type: ignore[attr-defined]
+    assert len(observation.attempts) == 2
+    responses_send.assert_awaited_once()
+    await client.close()
 
 
 @pytest.mark.asyncio

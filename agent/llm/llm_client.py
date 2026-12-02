@@ -64,6 +64,7 @@ from agent.llm.reasoning import (
     set_nested_field,
     to_litellm_effort,
 )
+from agent.llm.request_observation import RequestObservation
 from agent.llm.resilience.classifier import ErrorCategory, classify_llm_error
 from agent.llm.types import (
     ChatResult,
@@ -394,7 +395,7 @@ class LLMClient(BaseEntity):
         )
         return True
 
-    async def _start_completion(self, kwargs: Dict[str, Any]) -> Any:
+    async def _start_completion(self, kwargs: Dict[str, Any], request_observer: RequestObservation | None = None) -> Any:
         """发起 litellm.acompletion：端点报错自适应学习后重试。
 
         三类可学习报错：强制 tool_choice 被拒（降级 auto）、max_tokens
@@ -404,6 +405,8 @@ class LLMClient(BaseEntity):
         """
         while True:
             try:
+                if request_observer is not None:
+                    await request_observer.record(kwargs, ChatProtocol.CHAT_COMPLETIONS, self.config.api_type)
                 with model_network(self._get_http_client()):
                     return await litellm.acompletion(**kwargs)
             except Exception as exc:
@@ -975,8 +978,11 @@ class LLMClient(BaseEntity):
             options: Optional[dict] = None,
             tools: Optional[list[dict]] = None,
             tool_choice: Optional[Any] = None,
+            request_observer: RequestObservation | None = None,
     ) -> ChatResult:
         create_kwargs = self._build_responses_kwargs(messages, options, tools, tool_choice)
+        if request_observer is not None:
+            create_kwargs["request_observer"] = request_observer
         result = await self._start_responses_create(create_kwargs)
         return result.to_chat_result()
 
@@ -987,6 +993,7 @@ class LLMClient(BaseEntity):
             options: Optional[dict] = None,
             tools: Optional[list[dict]] = None,
             tool_choice: Optional[Any] = None,
+            request_observer: RequestObservation | None = None,
     ) -> AsyncGenerator[ChatStreamDelta, None]:
         """Responses 协议的流式聊天：事件流转 ChatStreamDelta。
 
@@ -1000,6 +1007,8 @@ class LLMClient(BaseEntity):
         from agent.llm.responses.client import _tool_call_from_item, parse_responses_payload
 
         stream_kwargs = self._build_responses_kwargs(messages, options, tools, tool_choice)
+        if request_observer is not None:
+            stream_kwargs["request_observer"] = request_observer
         # 端点报错自适应（tool_choice 降级 / max_output_tokens 钳制 / 参数移除）：
         # 仅在未产出任何增量时允许换参重试，防重复下发
         emitted = False
@@ -1065,6 +1074,7 @@ class LLMClient(BaseEntity):
             options: Optional[dict] = None,
             tools: Optional[list[dict]] = None,
             tool_choice: Optional[Any] = None,
+            request_observer: RequestObservation | None = None,
     ) -> ChatResult:
         """非流式聊天补全（通过 litellm 统一路由）。"""
         if (
@@ -1077,6 +1087,7 @@ class LLMClient(BaseEntity):
                     options=options,
                     tools=tools,
                     tool_choice=tool_choice,
+                    request_observer=request_observer,
                 )
             except Exception as exc:
                 if not self._should_fallback_from_responses(exc):
@@ -1086,7 +1097,7 @@ class LLMClient(BaseEntity):
             f"LLM chat: {self.config.litellm_model}, msgs={len(kwargs['messages'])}",
             tag="模型",
         )
-        resp = await self._start_completion(kwargs)
+        resp = await self._start_completion(kwargs, request_observer)
         return self._parse_response(resp)
 
     # ------------------------------------------------------------------
@@ -1100,6 +1111,7 @@ class LLMClient(BaseEntity):
             options: Optional[dict] = None,
             tools: Optional[list[dict]] = None,
             tool_choice: Optional[Any] = None,
+            request_observer: RequestObservation | None = None,
     ) -> AsyncGenerator[ChatStreamDelta, None]:
         """流式聊天补全（通过 litellm 统一路由）。
 
@@ -1121,6 +1133,7 @@ class LLMClient(BaseEntity):
                     options=options,
                     tools=tools,
                     tool_choice=tool_choice,
+                    request_observer=request_observer,
                 ):
                     yielded_any = True
                     yield delta
@@ -1135,7 +1148,7 @@ class LLMClient(BaseEntity):
         tc_bufs: Dict[int, Dict[str, str]] = {}
         last_finish = ""
         try:
-            stream = await self._start_completion(kwargs)
+            stream = await self._start_completion(kwargs, request_observer)
             sink = _rp.install_usage_tap(stream)
             async for delta in network_stream(self._get_http_client(), self._iter_stream(stream, tc_bufs, sink)):
                 if delta.finish_reason:

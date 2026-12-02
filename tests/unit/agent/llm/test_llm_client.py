@@ -184,7 +184,15 @@ async def test_tool_choice_rejection_learns_and_downgrades(
     monkeypatch.setattr("agent.llm.llm_client.litellm.acompletion", fake_acompletion)
 
     kwargs = {"model": "m", "messages": [], "tool_choice": "required"}
-    assert await client._start_completion(kwargs) == "ok"
+    from agent.llm.request_observation import RequestObservation
+
+    observation = RequestObservation()
+    assert await client._start_completion(kwargs, observation) == "ok"
+    first, retry = observation.attempts
+    assert [first["attempt"], retry["attempt"]] == [1, 2]
+    assert first["fields"]["tool_choice"] != retry["fields"]["tool_choice"]
+    assert first["fields"]["messages"] == retry["fields"]["messages"] == []
+    assert retry["protocol"] == "chat_completions"
     assert seen == ["required", "auto"]
     assert client._learned_no_forced_tool_choice
 

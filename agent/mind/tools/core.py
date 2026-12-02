@@ -119,6 +119,7 @@ async def select_reflect_tools(
     scope: str,
     tool_tags: list[str] | None = None,
     inherited_tools: list[dict] | None = None,
+    preferred_tool_order: tuple[str, ...] = (),
 ) -> tuple[list[dict], list[str]]:
     """按任务选择器装配反思工具，继承已见目录顺序；权限由执行侧单独检查。"""
     from core.config import get_config_bool
@@ -136,4 +137,7 @@ async def select_reflect_tools(
     if inherited_tools is not None:
         from agent.mind.tool_assembly import inherit_tool_catalog
         active_tools = await inherit_tool_catalog(inherited_tools, active_tools, scope=scope)
+    elif preferred_tool_order:
+        from agent.mind.tool_assembly import align_selected_tool_prefix
+        active_tools = align_selected_tool_prefix(active_tools, preferred_tool_order)
     return active_tools, selectors

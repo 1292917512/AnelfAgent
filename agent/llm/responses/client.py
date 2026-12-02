@@ -17,7 +17,8 @@ from typing import Any, AsyncGenerator, Dict, Optional, Union
 import litellm
 
 from agent.llm.network import ModelHTTPClient, model_network, network_stream
-from agent.llm.protocol import TransportMode
+from agent.llm.protocol import ChatProtocol, TransportMode
+from agent.llm.request_observation import RequestObservation
 from agent.llm.responses.router import (
     ResponsesCapabilityError,
     ResponsesRoute,
@@ -420,6 +421,7 @@ class ResponsesClient:
         metadata: Optional[dict[str, Any]] = None,
         store: Optional[bool] = None,
         extra: Optional[dict[str, Any]] = None,
+        request_observer: RequestObservation | None = None,
     ) -> ResponseResult:
         self.ensure_create_supported(tools)
         if previous_response_id:
@@ -450,6 +452,8 @@ class ResponsesClient:
             f"Responses create: model={self.model}, transport={self.route.transport.value}",
             tag="模型",
         )
+        if request_observer is not None:
+            await request_observer.record(kwargs, ChatProtocol.RESPONSES, self.api_type, transport=self.route.transport)
         with model_network(self.http_client):
             resp = await litellm.aresponses(**kwargs)
         return parse_responses_payload(resp, transport=self.route.transport.value)
@@ -468,6 +472,7 @@ class ResponsesClient:
         metadata: Optional[dict[str, Any]] = None,
         store: Optional[bool] = None,
         extra: Optional[dict[str, Any]] = None,
+        request_observer: RequestObservation | None = None,
     ) -> AsyncGenerator[ResponseStreamEvent, None]:
         self.ensure_create_supported(tools)
         require_operation(self.route, "stream")
@@ -499,6 +504,8 @@ class ResponsesClient:
         if extra:
             kwargs.update(extra)
 
+        if request_observer is not None:
+            await request_observer.record(kwargs, ChatProtocol.RESPONSES, self.api_type, transport=self.route.transport)
         with model_network(self.http_client):
             stream = await litellm.aresponses(**kwargs)
         if not isinstance(stream, AsyncIterable):

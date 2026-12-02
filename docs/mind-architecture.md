@@ -442,7 +442,7 @@ LLM 钩子不设整体时间截止；单次模型/工具 I/O 仍走各自超时�
 
 | 机制 | 位置 | 说明 |
 |------|------|------|
-| 上下文快照带出 | `Mind.reply` completion 容器 → `think_loop` finally → `reply_finalize.complete_reply`（EVENT_AFTER_REPLY payload 增 `messages`） | REPLY 全链路带出完整消息链（base + tool_chain）；携带触发轮工具目录，钩子调度深拷贝冻结，transcript 默认完整继承 |
+| 上下文快照带出 | `_finish_round` → `finish_think` → `complete_reply` 发布完成事件 | 正常回复附带脱敏消息链（base + tool_chain）与工具名称顺序；评审只在已选目录内对齐前缀。循环退出时另向调用方回填续跑材料 |
 | 钩子注册表与装饰器 | `agent/hooks_llm/spec.py`（`LLMHookSpec` / `HookRegistry` / `@llm_hook`） | 声明式注册：event（白名单 after_reply/context_pressure/delegation_resolved/llm_end）+ 上下文档位（none/lean/transcript）+ `when` 条件门控 + 治理参数（max_concurrent/cooldown/debounce/priority/model/tool_tags）+ owner/source 归属。**llm_end 是高频事件**：装饰器与 _sdk 桥都强制最小冷却 `LLM_END_MIN_COOLDOWN_SECONDS`（20s），防成本失控 |
 | llm_end 快照源 | `agent/mind/llm_invoker.py`（EVENT_THINKING_LLM_END payload 增 `messages/tools`） | 保留本次调用消息的缓存分层与工具目录；scope 从触发会话解析。tracer 剔除 messages/tools，不复制完整上下文到诊断记录 |
 | 上下文快照与护栏 | `agent/hooks_llm/snapshot.py` | 完整深拷贝消息、嵌套工具调用与结果，不按字符截去执行证据；保留 `_layer/_source` 至最终发送边界。transcript 受总开关门控，context 可选择 transcript / lean / none；模型窗口溢出仍交给统一压缩器 |

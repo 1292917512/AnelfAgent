@@ -185,6 +185,49 @@ async def test_skill_review_evidence_only_counts_current_round(anything):
     assert not needs_review(events[-1])
 
 
+@pytest.mark.parametrize("finish", [True, False])
+async def test_reply_hands_order_to_skill_review_only_on_completion(anything, finish):
+    from agent.hooks_llm.runtime import HookRuntime
+    from agent.skills.background_review import SkillReviewer
+    from core.event_bus import EVENT_AFTER_REPLY, event_bus
+
+    mind = FakeMind(rounds=[tool_result("", ["get_skill"]), tool_result("", ["end_reply"], '{"silent":true}')])
+    mind.reflect = AsyncMock(return_value="done")
+    reviewer = SkillReviewer(mind, SimpleNamespace(list_skills=lambda: []), SimpleNamespace(similar=AsyncMock(return_value=[])))
+    runtime = HookRuntime(mind)
+    events = []
+
+    async def collect(payload):
+        events.append(payload)
+
+    event_bus.on(EVENT_AFTER_REPLY, collect, owner="test:review-order")
+    reviewer.start()
+    runtime.start()
+    completion = {}
+    try:
+        await run_think_loop(mind, anything=anything, completion=completion, safety_limit=2 if finish else 1)
+        await runtime.executor.drain()
+    finally:
+        runtime.stop()
+        reviewer.stop()
+        event_bus.off_by_owner("test:review-order")
+    event, = events
+    assert completion["tools"] == mind.tool_assembly.schemas
+    if finish:
+        expected = tuple(tool["function"]["name"] for tool in completion["tools"])
+        assert event["tool_order"] == expected and event["tools"] is None
+        mind.reflect.assert_awaited_once()
+        args = mind.reflect.await_args
+        assert args.args[0][:-1] == event["messages"]
+        assert args.kwargs["preferred_tool_order"] == expected
+        assert args.kwargs["tool_tags"] == ["skills"] and not args.kwargs["allow_output_tools"]
+        assert "inherited_tools" not in args.kwargs
+    else:
+        assert event["reason"] == "budget_exhausted" and not event["messages"]
+        assert "tool_order" not in event
+        mind.reflect.assert_not_awaited()
+
+
 def test_old_hook_results_leave_dynamic_tail_but_remain_queryable(monkeypatch):
     registry = BackgroundTaskRegistry()
     task_id = registry.register("user_qq:1", "llm_hook", "review")

@@ -31,6 +31,7 @@ async def reflect_entry(
     allow_output_tools: bool = True, extra_blocked_tools: set[str] | None = None,
     completion: dict | None = None, require_output: bool = False,
     inherited_tools: list[dict] | None = None,
+    preferred_tool_order: tuple[str, ...] = (),
     iteration_config_keys: tuple[str, ...] = (),
 ) -> str:
     """按内部会话的工具权限执行反思，返回收束后的文本。
@@ -60,7 +61,7 @@ async def reflect_entry(
             async with activity_step("tool_prepare") as step:
                 prepared, aborted = await _await_with_abort(select_reflect_tools(
                     mind.tool_assembly, adapter_key=adapter_key, scope=reflect_scope,
-                    tool_tags=tool_tags, inherited_tools=inherited_tools,
+                    tool_tags=tool_tags, inherited_tools=inherited_tools, preferred_tool_order=preferred_tool_order,
                 ), interrupts.event(reflect_scope) if interrupts is not None else None)
                 if aborted:
                     step.status = "interrupted"

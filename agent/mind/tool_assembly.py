@@ -9,6 +9,10 @@
 - list_entity_methods 动态发现
 - 活跃工具集合并（always + 频道 + 标签 + 热召回 + 动态发现 + 已激活分组）
   经沉睡过滤与 check_fn 门控后按相关性排序
+
+模型可见：评审按自身选择器取工具，优先沿用父轮可共享的目录前缀。
+Token 影响：排序不新增 schema 或提示消息。
+缓存影响：仅调整工具顺序，消息分层和动态注入沿用原管线。
 """
 
 from __future__ import annotations
@@ -23,6 +27,22 @@ from core.log import log
 
 if TYPE_CHECKING:
     from agent.channel.manager import ChannelManager
+
+
+def align_selected_tool_prefix(selected: list[dict], parent_order: tuple[str, ...]) -> list[dict]:
+    """按父轮顺序排列本轮已选 schema；首个缺失项之后保留本轮原有优先级。"""
+    from core.config import get_config_bool
+
+    if not (get_config_bool("tool_order_deterministic", True) and get_config_bool("tool_order_frozen", True)):
+        return selected
+    remaining = {tool["function"]["name"]: tool for tool in selected}
+    prefix = []
+    for name in parent_order:
+        tool = remaining.pop(name, None)
+        if tool is None:
+            break
+        prefix.append(tool)
+    return [*prefix, *remaining.values()]
 
 
 async def inherit_tool_catalog(previous: list[dict], selected: list[dict], *, scope: str = "") -> list[dict]:

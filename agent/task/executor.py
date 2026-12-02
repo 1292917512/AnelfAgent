@@ -3,16 +3,14 @@
 从 introspection units 的执行逻辑提取，提供统一的任务执行流程。
 
 Model Experience:
-- 模型看到：任务指令头部带 [执行时间] 与任务元信息（[任务创建]/[最近更新]/
-  [生效截止]，运行开始时生成一次，全程冻结）；extra_note（自主决策的反思触发原因等）
-  追加在任务指令（最后一条消息）尾部；历次执行的时长/状态/产出摘要经
+- 模型看到：最后一条用户消息依次给出任务版本信息、正文、系统规则，再附本次执行时间、
+  上次交接和触发补充；运行开始时生成一次。历次执行的时长/状态/产出摘要经
   执行历史落盘，由 list_tasks（概况）与 task_history（明细）只读查询
 - 模型看到的终态区分完成、未完成和未知；未确认的工具效果只报告回执，不推断完成。
 - 模型以最终正文提交内部总结；心跳日志和 end_reply.reason 不替代任务产出。
 - token 影响：任务指令增量数十 token；缺少总结时在原预算内补交一次，不重做操作；
   结果入库复用去重判断增加一道长期价值判断，无候选时也判断。
-- KV Cache 影响：均位于最后一条消息内——执行时间一次运行内字节冻结、
-  extra_note 纯尾部追加，任务稳定前缀（人设+工具+永久记忆）不受影响
+- KV Cache 影响：同版本任务的指令和规则可跨次复用；运行材料只占消息尾部。
 """
 
 from __future__ import annotations
@@ -247,20 +245,21 @@ class TaskExecutor:
         base_messages = await coordinator.prepare_recollection(self.mind, conversation_list, lean=lean)
 
         # 长任务交接注入：上次运行留下的 "# HANDOFF" 块（确定性接力，recall 之外的信息通道）
-        handoff_prefix = ""
+        handoff_note = ""
         if task.handoff:
             from agent.task.handoff import load_handoff
             prev = load_handoff(task.name)
             if prev:
-                handoff_prefix = f"\n\n[上次交接]\n{prev}\n（请在此基础上继续，工作区文件是权威状态）"
+                handoff_note = f"[上次交接]\n{prev}\n（请在此基础上继续，工作区文件是权威状态）"
+        run_notes = "\n\n".join(note for note in (handoff_note, extra_note) if note)
         prompt_msg: Dict[str, str] = {
             "role": "user",
             "content": (
                 f"[系统任务 - {task.name}]\n"
-                f"[执行时间] {time.strftime('%Y-%m-%d %H:%M')}\n"
                 f"{self._build_task_meta_lines(task)}"
-                f"{task.prompt}{handoff_prefix}{extra_note}"
-                f"{self._build_task_suffix(task.allow_output_tools, handoff=task.handoff)}"
+                f"{task.prompt}{self._build_task_suffix(task.allow_output_tools, handoff=task.handoff)}"
+                f"\n\n[执行时间] {time.strftime('%Y-%m-%d %H:%M')}"
+                + (f"\n\n{run_notes}\n（本次运行材料请按上述任务与系统规则处理。）" if run_notes else "")
             ),
         }
         messages = list(base_messages) + [prompt_msg]

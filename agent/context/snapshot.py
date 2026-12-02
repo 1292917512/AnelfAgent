@@ -16,12 +16,13 @@ import os
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple, TypeVar
 
 from agent.context.cache_stats import cache_usage_record
 from agent.context.pipeline import get_layer_meta, list_layer_metas
+from agent.llm.request_observation import RequestObservation
 from agent.llm.types import UsageInfo
 from core.file_utils import atomic_write_text
 from core.log import log
@@ -60,6 +61,7 @@ class SnapshotCapture:
     snapshot: Dict[str, Any]
     filename: str
     continuous: bool
+    requests: RequestObservation = field(default_factory=RequestObservation)
 
 
 class ContextSnapshot:
@@ -216,6 +218,7 @@ class ContextSnapshot:
                 if call is not None:
                     call["call_id"] = snapshot["call_id"]
                     call["scope"] = snapshot["scope"]
+                snapshot["request_attempts"] = capture.requests.attempts
                 snapshot["model"] = model
                 snapshot["completed_at"] = time.time()
                 cache.update(status=status, call=call)
@@ -278,6 +281,7 @@ class ContextSnapshot:
                 "captured_at": snapshot.get("captured_at"),
                 "completed_at": snapshot.get("completed_at"),
                 "file": filename,
+                "request_attempt_count": len(snapshot.get("request_attempts", [])),
                 "model": snapshot.get("model"),
                 "kind": snapshot.get("kind"),
                 "scope": snapshot.get("scope"),
