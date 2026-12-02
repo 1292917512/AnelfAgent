@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from typing import Any, Dict, List, Tuple
 
@@ -194,21 +195,21 @@ def _synthesize_score(question: ScoreQuestion, raw: Dict[str, Any]) -> ScoreAnsw
 
 def _synthesize_noul(raw: Dict[str, Any]) -> NoulAnswer:
     value = raw.get("noul")
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        raise JudgmentError("noul 答案缺少数值", cause=ErrorCause.INTERNAL, retryable=True)
-    return NoulAnswer(noul=max(0.0, min(1.0, float(value))))
+    return NoulAnswer(noul=_probability(value))
+
+
+def _probability(value: Any) -> float:
+    if (not isinstance(value, (int, float)) or isinstance(value, bool)
+            or not 0 <= value <= 1 or not math.isfinite(value)):
+        raise JudgmentError("答案概率需要 0–1 之间的有限数值", cause=ErrorCause.INTERNAL, retryable=True)
+    return float(value)
 
 
 def _normalize_probabilities(raw: Any, keys: List[str]) -> Dict[str, float]:
-    """归一化概率分布：只认定义内的键，缺失补 0，负值钳制；全零退化为均匀分布。"""
+    """保留合法的稀疏分布并归一化；空分布与越界概率作为无效回答处理。"""
     raw_map = raw if isinstance(raw, dict) else {}
-    values: Dict[str, float] = {}
-    for key in keys:
-        value = raw_map.get(key)
-        values[key] = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
-        values[key] = max(0.0, values[key])
+    values = {key: _probability(raw_map.get(key, 0.0)) for key in keys}
     total = sum(values.values())
     if total <= 0:
-        uniform = 1.0 / len(keys)
-        return {key: uniform for key in keys}
+        raise JudgmentError("答案缺少有效概率分布", cause=ErrorCause.INTERNAL, retryable=True)
     return {key: round(values[key] / total, 4) for key in keys}

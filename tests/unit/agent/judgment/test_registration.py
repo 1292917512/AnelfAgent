@@ -69,7 +69,8 @@ class TestToolRegistration:
         props = judge_schema["function"]["parameters"]["properties"]
         assert props["questions"]["type"] == "array"
         item_props = props["questions"]["items"]["properties"]
-        assert item_props["type"]["enum"] == ["choice", "score", "noul"]
+        assert item_props["type"]["enum"] == ["choice", "score", "noul", "box"]
+        assert props["images"]["items"]["type"] == "string"
         assert props["context_mode"]["enum"] == ["none", "conversation", "full"]
         # state/context_mode 均为可选（默认 none 不注入）
         required = judge_schema["function"]["parameters"].get("required", [])

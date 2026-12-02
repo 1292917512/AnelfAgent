@@ -25,7 +25,30 @@ async def test_web_diagnostics_use_inference_only_when_explicit(monkeypatch):
         infer.assert_not_awaited()
         result = await client.post("/judgment/test", json={"model_id": "local", "inference": True})
         assert result.json()["kind"] == "inference"
-        infer.assert_awaited_once_with("local")
+        infer.assert_awaited_once_with("local", "text")
+        await client.post("/judgment/test", json={"model_id": "local", "inference": True, "case": "multi"})
+        assert infer.await_args.args == ("local", "multi")
+
+
+async def test_web_evaluation_pins_provider_and_only_accepts_uploaded_images(monkeypatch):
+    from agent.judgment.engine import JudgmentEngine
+    from agent.judgment.probes import probe_sample
+    from agent.judgment.types import BoxQuestion, JudgmentReport, JudgmentSource
+
+    judge = AsyncMock(return_value=JudgmentReport(answers={}, source=JudgmentSource.TYPESAFE, missing=["q"]))
+    monkeypatch.setattr(JudgmentEngine, "judge", judge)
+    app = FastAPI()
+    app.include_router(router)
+    body = {"model_id": "official", "questions": {"q": {"type": "box", "instructions": "Locate it."}},
+            "images": ["private-file.png"]}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.post("/judgment/evaluate", json=body)).status_code == 422
+        judge.assert_not_called()
+        body["images"] = list(probe_sample("box").images)
+        response = await client.post("/judgment/evaluate", json=body)
+    assert response.status_code == 200 and response.json()["missing"] == ["q"]
+    assert isinstance(judge.await_args.args[1]["q"], BoxQuestion)
+    assert judge.await_args.kwargs == {"model_id": "official", "images": body["images"], "native_only": True}
 
 
 async def test_web_and_ai_share_crud_masking_and_validation():

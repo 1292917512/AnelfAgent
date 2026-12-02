@@ -209,7 +209,7 @@ The Memory page exposes long-term entries, notes, relationships, recall testing,
 | Capability | Implementation and use |
 |---|---|
 | Model management | Provider → Model, selected by chat, tools, vision, embedding, and other capabilities; candidate fallback, Chat Completions / Responses protocols, and configuration-driven thinking parameters |
-| Structured judgment | Choice / Score / Noul, with native Jev and ordinary model channels for deduplication and optional-work assessment |
+| Structured judgment | Text classification, scoring and yes/no judgments. Enable and test single or multiple images per model in the Models page. Jev also supports Box localization |
 | Realtime voice | Full duplex, endpoint detection, interruption, ASR, and streaming TTS; voiceprints, audio library, and channel identity integration |
 | Vision and desktop | Image / video understanding, screenshots, screen watching, face recognition, and `desktop_act`, with post-action visual verification |
 | Multimodal generation | Shared routing for images, speech, video, and music through configured models and components |

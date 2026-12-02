@@ -21,7 +21,7 @@ def report(probability=0.05, basis="covered", basis_probability=1):
     probabilities = {key: (1 - basis_probability) / 4 for key in ("uncertain", "missing", "improvement", "covered", "irrelevant")}
     probabilities[basis] = basis_probability
     return JudgmentReport(
-        answers={"needed": NoulAnswer(noul=probability),
+        answers={"needed": NoulAnswer.model_construct(noul=probability),
                  "basis": ChoiceAnswer(choice=basis, probabilities=probabilities, confidence=1)},
         source=JudgmentSource.TYPESAFE, model="jev-test", usage=JudgmentUsage(input_tokens=120, output_tokens=20),
     )
@@ -75,8 +75,8 @@ async def test_only_confident_valid_negative_skips(engine, monkeypatch, probabil
         assert item.input_tokens == 120 and item.output_tokens == 20
     assert 4.5 < native.await_args.args[0].timeout <= 5
     engine._judge_fallback.assert_not_awaited()
-    assert set(native.await_args.args[2]) == {"needed", "basis"}
-    assert native.await_args.args[1]["evidence"]["scope"] == "user_qq:42"
+    assert set(native.await_args.args[1].questions) == {"needed", "basis"}
+    assert native.await_args.args[1].state["evidence"]["scope"] == "user_qq:42"
     native.assert_awaited_once()
 
 
@@ -123,7 +123,7 @@ async def test_evidence_is_bounded_and_sanitized_without_changing_source(engine,
     monkeypatch.setattr(engine, "_judge_native", native)
     state = {"password": "very-secret-value", "evidence": "x" * 1000, "scope": "user_qq:42"}
     assert (await gate.assess_optional_work("work", "needed?", state)).run
-    sent = native.await_args.args[1]
+    sent = native.await_args.args[1].state
     assert not sent["truncated"] and sent["evidence"]["scope"] == "user_qq:42"
     assert "very-secret-value" not in str(sent)
     assert state["password"] == "very-secret-value"
@@ -189,7 +189,7 @@ async def test_candidate_batch_requires_each_candidate_to_be_confident(engine, m
         assert run.judgments[0].policy == "selective"
         assert "1/4" in run.judgments[0].reason
     native.assert_awaited_once()
-    assert set(native.await_args.args[2]) == {f"candidate_{i}" for i in range(4)}
+    assert set(native.await_args.args[1].questions) == {f"candidate_{i}" for i in range(4)}
     engine._judge_fallback.assert_not_awaited()
 
 

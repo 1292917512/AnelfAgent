@@ -11,6 +11,7 @@ import pytest
 from agent.judgment.catalog import update_catalog
 from agent.judgment.engine import JudgmentConfig, JudgmentEngine, get_judgment_engine
 from agent.judgment.health import JudgmentHealth, judgment_health
+from agent.judgment.protocol import JudgmentRequest
 from agent.judgment.types import JudgmentError, NoulQuestion
 from core.config import ConfigManager
 from core.tool_errors import ErrorCause
@@ -55,7 +56,7 @@ async def test_probe_and_inference_share_explicit_route_without_charging_probe(
     cfg = config(url, use_proxy=use_proxy)
     health = JudgmentHealth()
     await health.check_connectivity(cfg)
-    await JudgmentEngine()._judge_native(cfg, "Explicit inference test", {"q": NoulQuestion(instructions="Ready?")})
+    await JudgmentEngine()._judge_native(cfg, JudgmentRequest("Explicit inference test", {"q": NoulQuestion(instructions="Ready?")}))
     expected_proxy = network_settings["http_proxy"] if use_proxy else None
     assert [(proxy, request.method) for proxy, request in requests] == [(expected_proxy, "HEAD"), (expected_proxy, "POST")]
     assert not requests[0][1].content and "authorization" not in requests[0][1].headers
@@ -79,7 +80,7 @@ async def test_enabled_proxy_requires_global_configuration_without_silent_direct
         if probe:
             await JudgmentHealth().check_connectivity(cfg)
         else:
-            await JudgmentEngine()._judge_native(cfg, "facts", {"q": NoulQuestion(instructions="Ready?")})
+            await JudgmentEngine()._judge_native(cfg, JudgmentRequest("facts", {"q": NoulQuestion(instructions="Ready?")}))
     assert error.value.cause == ErrorCause.CONFIG and not error.value.retryable
     assert "network/proxy" in str(error.value)
 
@@ -167,7 +168,7 @@ async def test_access_restriction_is_not_reported_as_healthy(
         if probe:
             await health.check_connectivity(cfg)
         else:
-            await JudgmentEngine()._judge_native(cfg, "facts", {"q": NoulQuestion(instructions="Ready?")})
+            await JudgmentEngine()._judge_native(cfg, JudgmentRequest("facts", {"q": NoulQuestion(instructions="Ready?")}))
     assert error.value.cause == ErrorCause.NETWORK and not error.value.retryable
     if probe:
         assert health.snapshot()["cloud"]["status"] == "offline"
@@ -191,7 +192,7 @@ async def test_head_response_budget_is_independent_of_inference_connect_deadline
     cfg = config(use_proxy=True)
     health = JudgmentHealth()
     await health.check_connectivity(cfg)
-    await JudgmentEngine()._judge_native(cfg, "facts", {"q": NoulQuestion(instructions="Ready?")})
+    await JudgmentEngine()._judge_native(cfg, JudgmentRequest("facts", {"q": NoulQuestion(instructions="Ready?")}))
     assert health.snapshot()["cloud"]["status"] == "ready"
     assert timeouts["HEAD"]["read"] == 0.5
     assert timeouts["POST"]["connect"] == 0.02

@@ -22,7 +22,7 @@ def report(
     probabilities[intent] = intent_probability
     probabilities["uncertain" if intent != "uncertain" else "reply"] = 1 - intent_probability
     return JudgmentReport(source=source, model="test", answers={
-        "appropriate": NoulAnswer(noul=probability),
+        "appropriate": NoulAnswer.model_construct(noul=probability),
         "intent": ChoiceAnswer(choice=intent, confidence=1, probabilities=probabilities),
     })
 
@@ -51,7 +51,7 @@ async def test_only_consistent_confident_approval_delivers(engine, monkeypatch, 
     assert result.approved is approved
     assert native.await_count == 1
     assert 4.5 < native.await_args.args[0].timeout <= 5
-    assert native.await_args.args[1]["target_scope"] == "user_webui:1#a"
+    assert native.await_args.args[1].state["target_scope"] == "user_webui:1#a"
     engine._judge_fallback.assert_not_awaited()
 
 
@@ -107,7 +107,7 @@ async def test_review_uses_one_bounded_evidence_window_and_preserves_entire_cand
     messages += [{"role": "tool", "content": "执行结果" * 2000}, {"role": "assistant", "content": candidate}]
     result = await delivery.assess_reply(candidate, "user_qq:42", messages)
     assert result.approved
-    sent = native.await_args.args[1]
+    sent = native.await_args.args[1].state
     assert sent["candidate"] == candidate
     assert len(evidence_json(sent["conversation"])) <= 3000
     assert result.input_chars == len(evidence_json(sent)) <= 8000

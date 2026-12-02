@@ -48,6 +48,8 @@ from agent.llm.image_adapters import (
 )
 from agent.llm.media_client import MediaClient
 from agent.llm.model_api import (
+    BoxAnswer,
+    BoxQuestion,
     ChatResult,
     ChoiceQuestion,
     ImageContent,
@@ -116,7 +118,7 @@ __all__ = [
     "request_execution_stop", "get_execution_signal", "current_tool_deadline", "ExecutionSignal", "ToolCancelled",
     "get_model_api", "ModelAPI", "ModelType", "ModelResult", "ModelCallError", "LLMNotConfiguredError",
     "ChatResult", "ImageContent", "VideoContent", "MusicResult",
-    "ChoiceQuestion", "NoulQuestion", "NoulCriteria", "ScoreQuestion", "Question",
+    "BoxAnswer", "BoxQuestion", "ChoiceQuestion", "NoulQuestion", "NoulCriteria", "ScoreQuestion", "Question",
     "JsonValue", "JudgmentReport", "JudgmentError",
     "open_proxy_socket", "resolve_socket_route",
     "NetworkProbeRequest", "diagnose_network", "get_proxy_status",

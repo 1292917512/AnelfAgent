@@ -1,10 +1,10 @@
 """System One HTTP 客户端，供云端与自部署判断服务共用。
 
 契约（docs.typesafe.ai/api）：POST {base_url}/v1/systemone，可选 Bearer 认证；
-请求体 state + model + questions（id → 问题），响应 answers 按同键返回。
+文本请求使用 JSON；视觉请求使用服务商原生编码，响应 answers 按问题键返回。
 单题无效记入 missing；整批不可用时抛出 JudgmentError，由引擎选择回退通道。
 
-模型看到：原有问题和事实；无效答案不参与决策，其余独立答案保留。
+模型看到：调用方提供的状态、题目与可选图片；无效答案不参与决策。
 Token：不增加问题或内容；部分答案有效时不重试整批，避免重复推理。
 缓存：仅校验返回结果，不修改任何模型上下文前缀。
 """
@@ -15,19 +15,23 @@ from typing import Any, Dict
 import httpx
 from pydantic import ValidationError
 
+from agent.judgment.images import MIB
+from agent.judgment.protocol import FilePart, JudgmentRequest
 from agent.judgment.types import (
     Answer,
+    BoxAnswer,
+    BoxQuestion,
     ChoiceAnswer,
     ChoiceQuestion,
-    JsonValue,
+    IncompatibleRequest,
     JudgmentError,
+    JudgmentProtocol,
     JudgmentUsage,
     NoulAnswer,
     NoulQuestion,
     Question,
     ScoreAnswer,
     ScoreQuestion,
-    question_payload,
 )
 from core.config import get_config_float
 from core.log import log
@@ -41,14 +45,16 @@ _ENDPOINT = "/v1/systemone"
 class SystemOneClient:
     """System One 协议客户端，统一地址解析、认证和答案校验。"""
 
-    def __init__(self, *, base_url: str, api_key: str, timeout: float, use_proxy: bool = False) -> None:
-        self._endpoint = self.resolve_endpoint(base_url)
+    def __init__(self, *, base_url: str, api_key: str, timeout: float, use_proxy: bool = False,
+                 protocol: JudgmentProtocol = "typesafe") -> None:
+        self._protocol = protocol
+        self._endpoint = self.resolve_endpoint(base_url, protocol)
         self._api_key = api_key.strip()
         self._timeout = timeout
         self._proxy_mode: ProxyMode = "proxy" if use_proxy else "direct"
 
     @staticmethod
-    def resolve_endpoint(base_url: str) -> str:
+    def resolve_endpoint(base_url: str, protocol: JudgmentProtocol = "typesafe") -> str:
         """接受服务根地址、版本前缀或完整端点，保留反向代理路径。"""
         try:
             url = httpx.URL(base_url.strip())
@@ -61,6 +67,8 @@ class SystemOneClient:
                 cause=ErrorCause.CONFIG, retryable=False,
             )
         path = url.path.rstrip("/")
+        if protocol == "aliyun" and not path:
+            path = "/compatible-mode"
         if path.endswith(_ENDPOINT):
             return str(url.copy_with(path=path))
         suffix = "/systemone" if path.endswith("/v1") else _ENDPOINT
@@ -68,28 +76,28 @@ class SystemOneClient:
 
     async def evaluate(
         self,
-        *,
-        state: JsonValue,
-        model: str,
-        questions: Dict[str, Question],
+        request: JudgmentRequest, *, model: str,
     ) -> tuple[Dict[str, Answer], list[str], str, JudgmentUsage]:
         """批量评判问题，返回（有效答案, 缺失或无效题目, 实际模型版本, 用量）。"""
-        payload = {
-            "state": state,
-            "model": model,
-            "questions": {qid: question_payload(q) for qid, q in questions.items()},
-        }
-        data = await self._post(payload)
-        return self._parse_response(data, questions)
+        payload, files = await request.encode(model, self._protocol)
+        data = await self._post(payload, files)
+        return self._parse_response(data, request.questions)
 
-    async def _post(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    async def _post(self, payload: Dict[str, Any], files: list[FilePart]) -> Dict[str, Any]:
         try:
             async with async_network_client(
                 proxy_mode=self._proxy_mode,
                 timeout=httpx.Timeout(self._timeout, connect=min(self._timeout, get_config_float("judgment_connect_timeout", 2.0))),
                 headers={"Authorization": f"Bearer {self._api_key}"} if self._api_key else {},
             ) as client:
-                resp = await client.post(self._endpoint, json=payload)
+                if files:
+                    request = client.build_request("POST", self._endpoint, files=files,
+                                                   headers={"TypeSafe-Danger-Zone-Images": "true"})
+                    if int(request.headers["content-length"]) > 32 * MIB:
+                        raise IncompatibleRequest("Jev multipart 请求超过 32 MiB")
+                    resp = await client.send(request)
+                else:
+                    resp = await client.post(self._endpoint, json=payload)
         except httpx.TimeoutException as exc:
             raise JudgmentError(
                 "System One 请求超时", cause=ErrorCause.TIMEOUT, retryable=True
@@ -113,7 +121,10 @@ class SystemOneClient:
                     "System One 响应结构无效", cause=ErrorCause.INTERNAL, retryable=True
                 )
             return data
-        raise self._http_error(resp)
+        error = self._http_error(resp)
+        if error.cause == ErrorCause.PARAM and (files or "image" in payload or "images" in payload):
+            raise IncompatibleRequest(str(error))
+        raise error
 
     async def check_connectivity(self) -> None:
         """仅发送无凭据、无正文的 HEAD 检查服务可达性，不调用推理端点的 POST。"""
@@ -154,7 +165,7 @@ class SystemOneClient:
             return JudgmentError(
                 f"System One 凭据无效 ({detail})", cause=ErrorCause.CONFIG, retryable=False
             )
-        if resp.status_code in (400, 422):
+        if resp.status_code in (400, 413, 422):
             return JudgmentError(
                 f"System One 请求校验失败 ({detail})", cause=ErrorCause.PARAM, retryable=False
             )
@@ -210,26 +221,31 @@ class SystemOneClient:
 
 
 def _parse_answer(question: Question, raw: Any, qid: str) -> Answer:
-    """按问题类型校验答案（答案类型必须与问题类型一致，缺字段即契约破坏）。"""
-    model: type[ChoiceAnswer] | type[ScoreAnswer] | type[NoulAnswer]
+    """按题型校验答案；兼容省略 type 的服务，显式类型必须匹配。"""
+    model: type[ChoiceAnswer] | type[ScoreAnswer] | type[NoulAnswer] | type[BoxAnswer]
     if isinstance(question, ChoiceQuestion):
         model = ChoiceAnswer
     elif isinstance(question, ScoreQuestion):
         model = ScoreAnswer
     elif isinstance(question, NoulQuestion):
         model = NoulAnswer
+    elif isinstance(question, BoxQuestion):
+        model = BoxAnswer
     else:  # pragma: no cover - 判别联合已穷尽
         raise JudgmentError(f"未知问题类型: {type(question)}", cause=ErrorCause.INTERNAL, retryable=False)
     try:
-        answer = model.model_validate(raw)
+        answer = model.model_validate(raw, strict=True)
     except ValidationError as exc:
         raise JudgmentError(
             f"答案 '{qid}' 结构无效: {exc.errors()[0].get('msg', '') if exc.errors() else exc}",
             cause=ErrorCause.INTERNAL,
             retryable=True,
         ) from exc
+    error = ""
     if isinstance(answer, ChoiceAnswer) and isinstance(question, ChoiceQuestion):
         error = answer.probability_error(question.criteria)
-        if error:
-            raise JudgmentError(f"答案 '{qid}' 无效: {error}", cause=ErrorCause.INTERNAL, retryable=True)
+    if isinstance(answer, ScoreAnswer) and isinstance(question, ScoreQuestion):
+        error = answer.rubric_error(question)
+    if error:
+        raise JudgmentError(f"答案 '{qid}' 无效: {error}", cause=ErrorCause.INTERNAL, retryable=True)
     return answer

@@ -88,7 +88,7 @@ class TestParseQuestions:
 
     def test_score_levels_bounds(self) -> None:
         with pytest.raises(JudgmentError):
-            parse_questions([{"id": "a", "type": "score", "instructions": "x", "criteria": ["仅一级"]}])
+            parse_questions([{"id": "a", "type": "score", "instructions": "x", "criteria": []}])
 
     def test_structured_instructions(self) -> None:
         questions = parse_questions([{

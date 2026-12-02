@@ -1,9 +1,9 @@
-"""判断能力 — 结构化评判（Choice/Score/Noul）的统一通道。
+"""判断能力 — 结构化文本、图片判断和 Box 定位的统一通道。
 
 为 AI 与系统代码提供"可编程常识"原语：输入 state + 类型化问题，
 输出带概率分布与置信度的类型化答案。选定判断模型后走 System One
-原生评判（云端与本地共用，密钥可选）；未配置或失败时按策略回退普通
-聊天模型（同构输出，置信度同公式本地合成）。
+原生评判（云端与本地共用，密钥可选）。图像请求只经过具备相应能力的
+原生模型；自动选择的纯文本请求可按策略回退普通聊天模型。
 
 AI 调用面：judge 评判，list_judgment_models/configure_judgment/test_judgment_model 管理；
 系统调用面：``get_judgment_engine().judge(state, questions)``；
@@ -15,6 +15,9 @@ from agent.judgment import configs  # noqa: F401  导入即注册统一配置面
 from agent.judgment.engine import JudgmentEngine, get_judgment_engine
 from agent.judgment.types import (
     Answer,
+    BoxAnswer,
+    BoxCoordinates,
+    BoxQuestion,
     ChoiceAnswer,
     ChoiceQuestion,
     EntryValue,
@@ -39,6 +42,9 @@ EntityRegistry.register_group_order("judgment", 2)
 
 __all__ = [
     "Answer",
+    "BoxAnswer",
+    "BoxCoordinates",
+    "BoxQuestion",
     "ChoiceAnswer",
     "ChoiceQuestion",
     "EntryValue",

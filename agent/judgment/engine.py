@@ -1,6 +1,6 @@
 """判断引擎 — System One 服务与普通模型回退的统一编排。
 
-模型看到：云端与自部署服务接收同一组 state 和类型化问题，密钥可选。
+模型看到：所选原生服务接收状态、问题与共享图片，回退保留原输入能力。
 Token：复用原生批量评判，不增加聊天调用；失败按调用方策略回退。
 缓存：配置逐次现读，仅影响判断请求，不改变主模型上下文或缓存前缀。
 """
@@ -15,9 +15,12 @@ from agent.judgment.bridge import judge_via_llm
 from agent.judgment.catalog import load_catalog, select_model
 from agent.judgment.client import SystemOneClient
 from agent.judgment.health import judgment_health
+from agent.judgment.protocol import JudgmentRequest
 from agent.judgment.types import (
+    IncompatibleRequest,
     JsonValue,
     JudgmentError,
+    JudgmentProtocol,
     JudgmentReport,
     JudgmentSource,
     Question,
@@ -43,6 +46,9 @@ class JudgmentConfig:
     provider_id: str = ""
     fallback_models: tuple[str, ...] = ()
     use_proxy: bool = False
+    protocol: JudgmentProtocol = "typesafe"
+    supports_vision: bool = False
+    supports_box: bool = False
 
     @property
     def native_configured(self) -> bool:
@@ -75,6 +81,9 @@ def load_config(model_id: str = "") -> JudgmentConfig:
         api_key=provider.api_key if provider else "",
         base_url=provider.base_url if provider else "",
         use_proxy=provider.use_proxy if provider else False,
+        protocol=provider.protocol if provider else "typesafe",
+        supports_vision=bool(model and model.supports_vision),
+        supports_box=bool(model and model.supports_box),
         model=model.model if model else "",
         timeout=get_config_float("judgment_timeout", 30.0),
         fallback_enabled=get_config_bool("judgment_fallback_enabled", True),
@@ -97,6 +106,7 @@ class JudgmentEngine:
         timeout: float | None = None,
         model_id: str = "",
         probe: bool = False,
+        images: list[str] | None = None,
     ) -> JudgmentReport:
         """批量评判；显式模型不切换其他原生模型，有效答案不因判断结果而重试。"""
         cfg = load_config(model_id) if model_id else load_config()
@@ -108,11 +118,13 @@ class JudgmentEngine:
                 cause=ErrorCause.STATE,
                 retryable=False,
             )
-        if not questions:
-            raise JudgmentError("questions 不能为空", cause=ErrorCause.PARAM, retryable=False)
+        if images is not None and not isinstance(images, list):
+            raise JudgmentError("images 需要有序图片数组", cause=ErrorCause.PARAM, retryable=False)
+        request = JudgmentRequest(state, questions, tuple(images or ()))
 
         deadline = time.monotonic() + cfg.timeout
         last_error: JudgmentError | None = None
+        mismatch: JudgmentError | None = None
         candidates = [cfg, *(load_config(mid) for mid in cfg.fallback_models)] if cfg.native_configured else []
         for candidate in candidates:
             remaining = deadline - time.monotonic()
@@ -121,11 +133,12 @@ class JudgmentEngine:
             attempt = replace(candidate, timeout=min(candidate.timeout, remaining))
             exhausted = False
             try:
+                request.require_support(attempt.protocol, vision=attempt.supports_vision, box=attempt.supports_box)
                 judgment_health.begin(attempt, probe=probe)
                 started = time.monotonic()
                 try:
                     async with asyncio.timeout(attempt.timeout):
-                        report = await self._judge_native(attempt, state, questions)
+                        report = await self._judge_native(attempt, request)
                 except TimeoutError as exc:
                     exhausted = True
                     error = JudgmentError("判断服务请求超时", cause=ErrorCause.TIMEOUT, retryable=True)
@@ -143,15 +156,18 @@ class JudgmentEngine:
                 judgment_health.success(attempt, time.monotonic() - started)
                 return report
             except JudgmentError as exc:
-                if exc.cause == ErrorCause.PARAM:
+                if isinstance(exc, IncompatibleRequest):
+                    mismatch = exc
+                    continue
+                if exc.cause in {ErrorCause.PARAM, ErrorCause.PERMISSION, ErrorCause.NOT_FOUND}:
                     raise
                 last_error = exc
                 if exhausted:
                     raise
 
-        if native_only or not cfg.fallback_enabled:
-            raise last_error or JudgmentError(
-                "未选择可用判断模型，当前请求不允许普通模型回退",
+        if native_only or model_id or request.images or not cfg.fallback_enabled:
+            raise last_error or mismatch or JudgmentError(
+                "没有可处理此请求的原生判断模型",
                 cause=ErrorCause.CONFIG, retryable=False,
             )
         if last_error is not None:
@@ -163,22 +179,21 @@ class JudgmentEngine:
         return await self._judge_fallback(replace(cfg, timeout=remaining), state, questions)
 
     async def _judge_native(
-        self, cfg: JudgmentConfig, state: JsonValue, questions: Dict[str, Question]
+        self, cfg: JudgmentConfig, request: JudgmentRequest,
     ) -> JudgmentReport:
         client = SystemOneClient(
-            base_url=cfg.base_url, api_key=cfg.api_key, timeout=cfg.timeout, use_proxy=cfg.use_proxy,
+            base_url=cfg.base_url, api_key=cfg.api_key, timeout=cfg.timeout, use_proxy=cfg.use_proxy, protocol=cfg.protocol,
         )
         started = time.monotonic()
-        answers, missing, model, usage = await client.evaluate(
-            state=state, model=cfg.model, questions=questions
-        )
+        answers, missing, model, usage = await client.evaluate(request, model=cfg.model)
         log(
-            f"判断完成 [typesafe/{model}] {len(answers)}/{len(questions)} 题 "
+            f"判断完成 [{cfg.protocol}/{model}] {len(answers)}/{len(request.questions)} 题 "
             f"{time.monotonic() - started:.2f}s",
             "DEBUG", tag="判断",
         )
         return JudgmentReport(
-            answers=answers, missing=missing, source=JudgmentSource.TYPESAFE, model=model, usage=usage
+            answers=answers, missing=missing, source=JudgmentSource.TYPESAFE, model=model, usage=usage,
+            model_id=cfg.model_id, provider_id=cfg.provider_id, protocol=cfg.protocol,
         )
 
     async def _judge_fallback(

@@ -1,7 +1,7 @@
 """判断工具 — AI 的结构化评判入口（group="judgment"）。
 
 把"需要模型拍板的判断"从聊天生成中分离出来：AI 设计窄问题
-（Choice 选择 / Score 评分 / Noul 是非），引擎经 TypeSafe 原生通道
+（Choice 选择 / Score 评分 / Noul 是非 / Box 定位），引擎经原生判断通道
 或普通模型回退通道并行评判，返回类型化答案 + 概率分布 + 置信度。
 通道与阈值的治理参数走统一配置面（judgment/core 组）。
 
@@ -15,6 +15,7 @@ import json
 from typing import Any, Literal
 
 from agent.judgment.engine import get_judgment_engine
+from agent.judgment.probes import ProbeCase
 from agent.judgment.types import JsonValue, JudgmentError, parse_questions
 from core.config import get_config_bool, get_config_int
 from core.log import log
@@ -43,11 +44,15 @@ async def list_judgment_models() -> str:
                description="判断模型增删改：save_provider/save_model 保存，delete_provider/delete_model 删除，set_default 选首选，set_priority 用 config.model_ids 设置优先级（故障跳过、恢复回切）。",
                schema_extra={"config": {"type": "object", "properties": {
                    "name": {"type": "string"}, "base_url": {"type": "string"}, "api_key": {"type": "string"},
+                   "protocol": {"enum": ["typesafe", "aliyun"]},
+                   "supports_vision": {"type": "boolean"}, "supports_box": {"type": "boolean"},
                    "use_proxy": {"type": "boolean", "description": "服务商是否使用全局代理地址，默认 false（始终直连）"},
                    "provider_id": {"type": "string"}, "model": {"type": "string"},
                    "model_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 65},
                    "models": {"type": "object", "additionalProperties": {"type": "object", "properties": {
-                       "model": {"type": "string"}, "name": {"type": "string"}}, "required": ["model"], "additionalProperties": False}},
+                       "model": {"type": "string"}, "name": {"type": "string"},
+                       "supports_vision": {"type": "boolean"}, "supports_box": {"type": "boolean"}},
+                       "required": ["model"], "additionalProperties": False}},
                }, "additionalProperties": False}})
 async def configure_judgment(
     action: Literal["save_provider", "delete_provider", "save_model", "delete_model", "set_default", "set_priority"],
@@ -62,7 +67,8 @@ async def configure_judgment(
         config: save_provider 传 name、base_url、api_key、use_proxy、models（模型 ID 到 {model,name} 的字典）。
             use_proxy 默认 false（始终直连）；true 使用全局代理地址，推理与连接检查共用。
             Key 省略或掩码保留现值，空字符串清除；models 为服务商的完整定义。
-            save_model 只传 provider_id、model、name（可选），仅修改该模型
+            protocol 为 typesafe 或 aliyun。模型的 supports_vision 和 supports_box 分别开启图片和定位。
+            save_model 传 provider_id、model、name 和所需能力，仅修改该模型
             set_priority 传 model_ids（按优先级排列，首个为默认，空数组关闭原生模型选择）
     """
     from agent.judgment.catalog import update_catalog
@@ -73,11 +79,11 @@ async def configure_judgment(
 
 
 @deferred_tool(name="test_judgment_model", group="judgment", source="mind.judgment",
-               description="默认仅 HEAD 检查指定或首选判断服务连通性，零推理额度；inference=true 才执行三题型测速（消耗模型额度）。不改变优先级。")
-async def test_judgment_model(model_id: str = "", inference: bool = False) -> str:
+               description="默认仅 HEAD 检查连通性；inference=true 执行选定的文本、单图、多图或 Box 自检（消耗额度）。")
+async def test_judgment_model(model_id: str = "", inference: bool = False, case: ProbeCase = "text") -> str:
     """执行连接检查；显式 inference 才运行模型测试。"""
     from agent.judgment.diagnostics import check_connection, test_inference
-    result = await test_inference(model_id) if inference else await check_connection(model_id)
+    result = await test_inference(model_id, case) if inference else await check_connection(model_id)
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -160,10 +166,10 @@ async def _capture_scope_context(*, full: bool) -> str:
             "minItems": 1,
             "items": {
                 "type": "object",
-                "required": ["id", "type", "instructions"],
+                "required": ["id", "type"],
                 "properties": {
                     "id": {"type": "string", "description": "问题 ID（结果按此键返回，不发给模型）"},
-                    "type": {"type": "string", "enum": ["choice", "score", "noul"]},
+                    "type": {"type": "string", "enum": ["choice", "score", "noul", "box"]},
                     "instructions": {"description": "评判指令（字符串或结构化对象）"},
                     "criteria": {
                         "description": "choice=选项名→描述字典；score=等级描述有序数组；"
@@ -173,27 +179,31 @@ async def _capture_scope_context(*, full: bool) -> str:
             },
         },
         "context_mode": {"enum": list(_CONTEXT_MODES)},
+        "images": {"type": "array", "items": {"type": "string"}},
     },
 )
-async def judge(questions: list, state: str = "", context_mode: str = "none", model_id: str = "") -> str:
-    """结构化判断：选择(choice)/评分(score)/是非(noul) 三类问题可混合，一次调用并行评判。
+async def judge(questions: list[dict[str, Any]], state: str = "", context_mode: str = "none",
+                model_id: str = "", images: list[str] | None = None) -> str:
+    """结构化判断：选择(choice)、评分(score)、是非(noul) 和图片定位(box) 可混合批量评判。
 
     适用场景：路由分派、风险/质量评分、条件核验、候选排序——任何
     "需要拍板但不需要生成文本"的环节。每题只问一个窄判断；复杂判断
-    拆成多题一次问完（并行评判，题数几乎不影响耗时）。
+    拆成独立问题并共用状态。
 
     Args:
         model_id: 判断模型 ID，留空按优先级自动回退；显式指定则只用该原生模型。通过 list_judgment_models 查询、configure_judgment 管理
         questions: 问题数组，每项 {"id", "type", "instructions", "criteria"}：
             id 自取（结果按此键返回，不发给模型）；
-            type 为 choice/score/noul；
+            type 为 choice/score/noul/box；box 指明目标和图片序号，返回归一化边界；
             instructions 为评判指令（字符串，需精确语义时可给结构化对象）；
             criteria 按题型：choice=选项名→描述字典（选项要互相拉开边界，
                 列表可能不全覆盖时加 other 项）；score=等级描述的有序数组
-                （2~10 级，每级写具体情境而非程度词）；noul 可省略，边界
+                （Jev 至多 10 级，阿里 2~255 级）；noul 可省略，边界
                 模糊时给 {"true": ..., "false": ...} 定义两侧语义
         state: 被评判的内容（纯文本，或 JSON 字符串——结构化内容的问题里
             可用 `字段路径` 引用嵌套数据）。与 context_mode 非 none 互斥
+        images: 所有题目共享的有序图片列表，支持工作区路径、HTTP(S) URL 和图片 Data URL；
+            题目可引用第一张、第二张图片。图片只会发往显式启用视觉的原生模型。
         context_mode: 评判上下文来源。none（默认）= 只评判显式传入的 state；
             conversation = 注入当前会话最近消息（评判用户意图/情绪/分派等
             对话内容的常态选择，不必把消息抄进 state）；
@@ -227,7 +237,7 @@ async def judge(questions: list, state: str = "", context_mode: str = "none", mo
             retryable=False,
         )
     state_source = "provided"
-    if not text:
+    if not text and not (images and context_mode == "none"):
         if context_mode == "none":
             return tool_error(
                 "缺少评判上下文：省略 state 时须用 context_mode 选择注入档位",
@@ -253,7 +263,7 @@ async def judge(questions: list, state: str = "", context_mode: str = "none", mo
             pass
 
     try:
-        report = await get_judgment_engine().judge(parsed_state, parsed, model_id=model_id)
+        report = await get_judgment_engine().judge(parsed_state, parsed, model_id=model_id, images=images)
     except JudgmentError as exc:
         hint = None
         if exc.cause == ErrorCause.CONFIG:
@@ -262,14 +272,8 @@ async def judge(questions: list, state: str = "", context_mode: str = "none", mo
     return json.dumps(
         {
             "ok": True,
-            "source": report.source.value,
-            "model": report.model,
+            **report.model_dump(mode="json"),
             "state_source": state_source,
-            "answers": {
-                qid: answer.model_dump() for qid, answer in report.answers.items()
-            },
-            "missing": report.missing,
-            "usage": report.usage.model_dump(),
         },
         ensure_ascii=False,
     )

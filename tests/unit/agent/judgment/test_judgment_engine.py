@@ -12,6 +12,8 @@ from agent.judgment import engine as engine_mod
 from agent.judgment.client import SystemOneClient
 from agent.judgment.engine import JudgmentConfig, JudgmentEngine
 from agent.judgment.health import judgment_health
+from agent.judgment.probes import probe_sample
+from agent.judgment.protocol import JudgmentRequest
 from agent.judgment.types import (
     JudgmentError,
     JudgmentReport,
@@ -26,6 +28,11 @@ from core.tool_errors import ErrorCause
 def test_non_object_http_error_keeps_structured_failure(body):
     error = SystemOneClient._http_error(httpx.Response(503, json=body))
     assert error.cause == ErrorCause.NETWORK and error.retryable
+
+
+def test_explicit_answer_type_must_match_question():
+    with pytest.raises(JudgmentError):
+        SystemOneClient._parse_response({"answers": {"q": {"type": "score", "noul": 0.9}}}, _questions())
 
 
 @pytest.mark.parametrize("usage", [[1], {"input_tokens": "broken"}])
@@ -114,7 +121,7 @@ class TestJudge:
     async def test_native_success(self, engine: JudgmentEngine, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(engine_mod, "load_config", lambda: _cfg(api_key="k"))
 
-        async def fake_native(self: Any, cfg: Any, state: Any, questions: Any) -> JudgmentReport:
+        async def fake_native(self: Any, cfg: Any, request: Any) -> JudgmentReport:
             return _report(JudgmentSource.TYPESAFE)
 
         monkeypatch.setattr(JudgmentEngine, "_judge_native", fake_native)
@@ -124,7 +131,7 @@ class TestJudge:
     async def test_native_failure_degrades(self, engine: JudgmentEngine, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(engine_mod, "load_config", lambda: _cfg(api_key="k"))
 
-        async def fake_native(self: Any, cfg: Any, state: Any, questions: Any) -> JudgmentReport:
+        async def fake_native(self: Any, cfg: Any, request: Any) -> JudgmentReport:
             raise JudgmentError("网络抖动", cause=ErrorCause.NETWORK, retryable=True)
 
         async def fake_fallback(self: Any, cfg: Any, state: Any, questions: Any) -> JudgmentReport:
@@ -142,7 +149,7 @@ class TestJudge:
             engine_mod, "load_config", lambda: _cfg(api_key="k", fallback_enabled=False)
         )
 
-        async def fake_native(self: Any, cfg: Any, state: Any, questions: Any) -> JudgmentReport:
+        async def fake_native(self: Any, cfg: Any, request: Any) -> JudgmentReport:
             raise JudgmentError("凭据无效", cause=ErrorCause.CONFIG, retryable=False)
 
         monkeypatch.setattr(JudgmentEngine, "_judge_native", fake_native)
@@ -198,6 +205,135 @@ def test_invalid_service_address_is_a_configuration_error(address):
     with pytest.raises(JudgmentError) as caught:
         SystemOneClient(base_url=address, api_key="", timeout=2)
     assert caught.value.cause == ErrorCause.CONFIG and not caught.value.retryable
+
+
+@pytest.mark.parametrize("protocol,case", [("typesafe", "single"), ("typesafe", "multi"), ("typesafe", "box"),
+                                           ("aliyun", "single"), ("aliyun", "multi")])
+async def test_vision_wire_preserves_every_image_in_order(monkeypatch, protocol, case):
+    import base64
+    import json
+    from email import policy
+    from email.parser import BytesParser
+
+    probe = probe_sample(case)
+    original = [base64.b64decode(src.partition(",")[2]) for src in probe.images]
+    cfg = _cfg(api_key="test-key", protocol=protocol, supports_vision=True, supports_box=protocol == "typesafe")
+    monkeypatch.setattr(engine_mod, "load_config", lambda: cfg)
+
+    def respond(request):
+        assert request.headers["Authorization"] == "Bearer test-key"
+        if protocol == "typesafe":
+            assert request.headers["TypeSafe-Danger-Zone-Images"] == "true"
+            message = BytesParser(policy=policy.default).parsebytes(
+                b"Content-Type: " + request.headers["Content-Type"].encode() + b"\r\n\r\n" + request.content)
+            parts = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
+                     for part in message.iter_parts()}
+            assert next(iter(parts)) == "request"
+            body = json.loads(parts.pop("request"))
+            assert [parts[body["assets"][ref]["part"]] for ref in body["state"]["images"]] == original
+            assert len(parts) == len(original)
+        else:
+            assert "TypeSafe-Danger-Zone-Images" not in request.headers
+            body = json.loads(request.content)
+            assert "assets" not in body
+            images = [body["image"]] if len(original) == 1 else body["images"]
+            assert [base64.b64decode(item["url"].partition(",")[2]) for item in images] == original
+        assert body["questions"].keys() == probe.questions.keys()
+        answers = {key: {"type": "choice", "choice": color, "confidence": 1,
+                         "probabilities": {name: int(name == color) for name in ("red", "green", "blue")}}
+                   for key, color in probe.colors.items()}
+        if case == "box":
+            answers = {"present": {"type": "noul", "noul": 1}, "target": {"type": "box", "confidence": None,
+                       "box": {"left": .21, "right": .75, "top": .25, "bottom": .78}}}
+        return httpx.Response(200, json={"model": cfg.model, "answers": answers})
+
+    monkeypatch.setattr(client_mod, "async_network_client", lambda proxy_mode, **kwargs: httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), **kwargs))
+    result = await JudgmentEngine().judge(probe.state, probe.questions, images=list(probe.images))
+    assert result.protocol == protocol and not probe.error(result)
+
+
+@pytest.mark.parametrize("state", ["", "  ", {}, []])
+async def test_images_without_text_encode_a_valid_state_for_each_provider(state):
+    sample = probe_sample("single")
+    req = JudgmentRequest(state, sample.questions, sample.images)
+    aliyun, _ = await req.encode("decision-model", "aliyun")
+    assert aliyun["state"].strip() and "image" in aliyun
+    jev, files = await req.encode("jev-latest", "typesafe")
+    assert jev["state"] == {"images": list(jev["assets"])} and len(files) == 2
+
+
+async def test_incompatible_models_skip_before_inference_and_visual_never_becomes_text(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from agent.judgment.catalog import update_catalog
+
+    for pid, protocol in [("ali", "aliyun"), ("jev", "typesafe")]:
+        update_catalog("save_provider", pid, {"name": pid, "protocol": protocol, "base_url": "https://test.invalid",
+                       "models": {pid: {"model": pid, "supports_vision": True, "supports_box": pid == "jev"}}})
+    update_catalog("set_priority", "", {"model_ids": ["ali", "jev"]})
+    engine = JudgmentEngine()
+    call = AsyncMock(return_value=_report(JudgmentSource.TYPESAFE))
+    monkeypatch.setattr(engine, "_judge_native", call)
+    fallback = AsyncMock(side_effect=AssertionError("image would be discarded"))
+    monkeypatch.setattr(engine, "_judge_fallback", fallback)
+    probe = probe_sample("box")
+    await engine.judge(probe.state, probe.questions, images=list(probe.images))
+    assert call.await_args.args[0].model_id == "jev"
+    with pytest.raises(JudgmentError, match="Box"):
+        await engine.judge(probe.state, probe.questions, model_id="ali", images=list(probe.images))
+    call.assert_awaited_once()
+    fallback.assert_not_awaited()
+
+
+def test_native_limits_are_checked_per_candidate():
+    levels = [str(i) for i in range(255)]
+    request = JudgmentRequest("", parse_questions({"q": {"type": "score", "criteria": levels}}))
+    request.require_support("aliyun", vision=False, box=False)
+    with pytest.raises(JudgmentError, match="10"):
+        request.require_support("typesafe", vision=False, box=False)
+    batch = JudgmentRequest("", parse_questions({str(i): {"type": "noul", "instructions": "?"} for i in range(17)}))
+    with pytest.raises(JudgmentError, match="16"):
+        batch.require_support("aliyun", vision=False, box=False)
+    batch.require_support("typesafe", vision=False, box=False)
+    photos = JudgmentRequest("", _questions(), ("https://example.test/image",) * 5)
+    with pytest.raises(JudgmentError, match="4"):
+        photos.require_support("aliyun", vision=True, box=False)
+
+
+@pytest.mark.parametrize("qid,bad", [
+    ("q", {"noul": 1.8}), ("q", {"noul": True}), ("q", {"noul": -0.1}), ("q", {"noul": float("nan")}),
+    ("s", {"score": 99}), ("s", {"confidence": 3}), ("s", {"probabilities": {"0": 0.1, "1": 0.1}}),
+    ("s", {"legend": {"0": "wrong", "1": "high"}}), ("b", {"box": {"top": .4, "bottom": .2, "left": 0, "right": 1}}),
+    ("b", {"confidence": -1}), ("b", {"box": {"top": 0, "bottom": 1, "left": 0, "right": 1.1}}),
+])
+def test_invalid_native_values_only_remove_the_affected_answer(qid, bad):
+    questions = parse_questions({"q": {"type": "noul"}, "s": {"type": "score", "criteria": ["low", "high"]},
+                                 "b": {"type": "box", "instructions": "Locate the target"}})
+    raw = {"q": {"type": "noul", "noul": .8}, "s": {"type": "score", "score": 1, "confidence": 1,
+           "probabilities": {"0": 0, "1": 1}, "legend": {"0": "low", "1": "high"}},
+           "b": {"type": "box", "confidence": None, "box": {"top": 0, "bottom": 1, "left": 0, "right": 1}}}
+    raw[qid].update(bad)
+    answers, missing, _, _ = SystemOneClient._parse_response({"answers": raw}, questions)
+    assert missing == [qid] and set(answers) == questions.keys() - {qid}
+
+
+async def test_aliyun_url_passthrough_and_local_image_permission(monkeypatch):
+    from agent.judgment import images as media
+
+    source = "https://example.test/photo.png"
+    req = JudgmentRequest("color?", _questions(), (source,))
+    payload, parts = await req.encode("decision-model", "aliyun")
+    assert payload["image"] == {"url": source} and not parts
+
+    def denied(path):
+        raise ValueError("outside workspace")
+
+    monkeypatch.setattr(media, "resolve_workspace_path", denied)
+    req = JudgmentRequest("color?", _questions(), ("outside.png",))
+    with pytest.raises(JudgmentError, match="工作区"):
+        await req.encode("jev-latest", "typesafe")
+    assert SystemOneClient.resolve_endpoint("https://example.test", "aliyun") == "https://example.test/compatible-mode/v1/systemone"
 
 
 @pytest.mark.parametrize("choice,probabilities,reason", [

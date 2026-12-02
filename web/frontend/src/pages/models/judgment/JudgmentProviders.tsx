@@ -3,13 +3,14 @@ import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { FlaskConical, Pencil, Plus, Server, Trash2 } from "lucide-react";
-import type { JudgmentCatalog, JudgmentHealth } from "@/lib/types";
+import type { DecisionModel, JudgmentCatalog, JudgmentHealth, JudgmentProbe } from "@/lib/types";
 import { judgmentApi } from "@/lib/api";
-import { Badge, Button, ConfirmDialog, Modal } from "@/components/ui";
+import { Badge, Button, ConfirmDialog, Modal, Select } from "@/components/ui";
 import { QueryError } from "@/components/common/AsyncState";
 import { JudgmentPriority } from "./JudgmentPriority";
 import { JudgmentProviderEditor } from "./JudgmentProviderEditor";
 import { JudgmentTestResultCard } from "./JudgmentTestResultCard";
+import { JudgmentTrial } from "./JudgmentTrial";
 
 function ModelHealth({ health }: { health?: JudgmentHealth }) {
   const { t } = useTranslation("models");
@@ -28,15 +29,26 @@ function ModelHealth({ health }: { health?: JudgmentHealth }) {
   </div>;
 }
 
-function ModelTest({ id, onClose }: { id: string; onClose: () => void }) {
+function ModelTest({ id, model, onClose }: { id: string; model: DecisionModel; onClose: () => void }) {
   const session = useDialogSession(onClose);
   const { t } = useTranslation("models");
   const cache = useQueryClient();
-  const test = useMutation({ mutationFn: (inference: boolean) => judgmentApi.test(id, inference).then((r) => r.data), onSettled: () => cache.invalidateQueries({ queryKey: ["judgmentCatalog"] }) });
+  const [sample, setSample] = useState<JudgmentProbe>("text");
+  const samples: JudgmentProbe[] = ["text"];
+  if (model.supports_vision) samples.push("single", "multi");
+  if (model.supports_box) samples.push("box");
+  const test = useMutation({ mutationFn: (inference: boolean) => judgmentApi.test(id, inference, sample).then((r) => r.data), onSettled: () => cache.invalidateQueries({ queryKey: ["judgmentCatalog"] }) });
   return <Modal {...session.surfaceProps} onClose={session.close} title={`${t("judgment.testChannel")} · ${id}`} footer={<><Button disabled={test.isPending} onClick={() => test.mutate(true)}><FlaskConical size={14} />{t("judgment.testInference")}</Button><Button variant="primary" loading={test.isPending} onClick={() => test.mutate(false)}>{t("judgment.testChannel")}</Button></>}>
     <p className="mb-3 text-xs text-muted">{t("judgment.testHint")}</p>
+    <label className="mb-3 block space-y-1 text-sm">{t("judgment.sample")}
+      <Select className="w-full" aria-label={t("judgment.sample")} value={sample} disabled={test.isPending} onChange={(e) => {
+        const selected = samples.find((item) => item === e.target.value);
+        if (selected) { setSample(selected); test.reset(); }
+      }}>{samples.map((item) => <option key={item} value={item}>{t(`judgment.samples.${item}`)}</option>)}</Select>
+    </label>
     {test.data && <JudgmentTestResultCard result={test.data} />}
     {test.error && <QueryError compact error={test.error} />}
+    <JudgmentTrial id={id} model={model} />
   </Modal>;
 }
 
@@ -45,7 +57,7 @@ export function JudgmentProviders({ catalog, error, revision }: { catalog?: Judg
   const cache = useQueryClient();
   const [editor, setEditor] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
-  const [testing, setTesting] = useState<string | null>(null);
+  const [testing, setTesting] = useState<{ id: string; model: DecisionModel } | null>(null);
   const refresh = () => cache.invalidateQueries({ queryKey: ["judgmentCatalog"] });
   const remove = useMutation({ mutationFn: judgmentApi.deleteProvider, onSuccess: async () => { await refresh(); setRemoving(null); } });
   const providers = Object.entries(catalog?.providers ?? {});
@@ -64,11 +76,12 @@ export function JudgmentProviders({ catalog, error, revision }: { catalog?: Judg
           <Button size="icon" variant="ghost" aria-label={t("judgment.editNamed", { name: provider.name })} onClick={() => setEditor(pid)}><Pencil size={14} /></Button>
           <Button size="icon" variant="ghost" aria-label={t("judgment.deleteNamed", { name: provider.name })} onClick={() => setRemoving(pid)}><Trash2 size={14} /></Button>
         </div>
-        <div className="divide-y divide-border border-t border-border">{Object.entries(provider.models).map(([mid, model]) => <div key={mid} className="flex flex-wrap items-center gap-3 px-4 py-3"><div className="min-w-0 flex-1"><p className="break-words text-sm text-heading">{model.name || model.model}</p><p className="break-all text-xs font-mono text-muted">{mid} · {model.model}</p><ModelHealth health={catalog?.health?.[mid]} /></div>{catalog?.default_model === mid && <Badge variant="info">{t("judgment.defaultBadge")}</Badge>}<Button size="sm" onClick={() => setTesting(mid)}>{t("judgment.testModel")}</Button></div>)}</div>
+        <div className="border-t border-border px-4 py-2 text-xs text-muted">{t(`judgment.protocols.${provider.protocol ?? "typesafe"}`)}</div>
+        <div className="divide-y divide-border border-t border-border">{Object.entries(provider.models).map(([mid, model]) => <div key={mid} className="flex flex-wrap items-center gap-3 px-4 py-3"><div className="min-w-0 flex-1"><p className="break-words text-sm text-heading">{model.name || model.model}</p><p className="break-all text-xs font-mono text-muted">{mid} · {model.model}</p><p className="mt-1 text-xs text-muted">{t(model.supports_vision ? "judgment.vision" : "judgment.textOnly")}{model.supports_box && ` · ${t("judgment.box")}`}</p><ModelHealth health={catalog?.health?.[mid]} /></div>{catalog?.default_model === mid && <Badge variant="info">{t("judgment.defaultBadge")}</Badge>}<Button size="sm" onClick={() => setTesting({ id: mid, model })}>{t("judgment.testModel")}</Button></div>)}</div>
       </article>)}
     </div>
     {editor !== null && <JudgmentProviderEditor id={editor} provider={catalog?.providers[editor]} onClose={() => setEditor(null)} />}
-    {testing && <ModelTest key={`${revision}:${testing}`} id={testing} onClose={() => setTesting(null)} />}
+    {testing && <ModelTest key={`${revision}:${testing.id}`} {...testing} onClose={() => setTesting(null)} />}
     <ConfirmDialog open={removing !== null} onClose={() => setRemoving(null)} onConfirm={() => { if (removing) remove.mutate(removing); }} title={t("judgment.deleteProvider")} message={t("judgment.deleteProviderHint")} danger loading={remove.isPending} />
     {remove.error && <QueryError compact error={remove.error} />}
   </section>;

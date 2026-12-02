@@ -11,6 +11,8 @@ from __future__ import annotations
 from typing import Any
 
 from agent.judgment.types import (
+    BoxAnswer,
+    BoxQuestion,
     ChoiceQuestion,
     JsonValue,
     JudgmentError,
@@ -38,7 +40,7 @@ from agent.llm.types import ChatResult, ImageContent, VideoContent
 __all__ = [
     "ModelAPI", "get_model_api", "ModelType", "ModelResult", "ModelCallError", "LLMNotConfiguredError",
     "ChatResult", "ImageContent", "VideoContent", "MusicResult",
-    "ChoiceQuestion", "NoulQuestion", "NoulCriteria", "ScoreQuestion", "Question",
+    "BoxAnswer", "BoxQuestion", "ChoiceQuestion", "NoulQuestion", "NoulCriteria", "ScoreQuestion", "Question",
     "JsonValue", "JudgmentReport", "JudgmentError",
 ]
 
@@ -271,13 +273,14 @@ class ModelAPI:
     async def judge(
         self, state: JsonValue, questions: dict[str, Question], *,
         model_id: str = "", native_only: bool = False, timeout: float | None = None,
+        images: list[str] | None = None,
     ) -> JudgmentReport:
         """批量结构化判断；复用 Jev 候选、健康状态与普通模型回退配置。"""
         from agent.judgment.engine import get_judgment_engine
 
         validate_timeout(timeout)
         return await get_judgment_engine().judge(
-            state, questions, model_id=model_id, native_only=native_only, timeout=timeout,
+            state, questions, model_id=model_id, native_only=native_only, timeout=timeout, images=images,
         )
 
 

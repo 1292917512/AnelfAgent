@@ -65,6 +65,10 @@ test("judgment providers support local models, isolated health and complete edit
     await dialog.getByLabel("Display name (optional)", { exact: true }).nth(index).fill(index ? "Backup decision" : "Local decision");
     await dialog.getByLabel("Server model name", { exact: true }).nth(index).fill(index ? "backup-decision" : "StartLux-Decision-27B");
   }
+  await dialog.getByLabel("Single and multiple images", { exact: true }).first().check();
+  await dialog.getByLabel("Box localization", { exact: true }).first().check();
+  await dialog.getByLabel("Provider protocol", { exact: true }).selectOption("aliyun");
+  await expect(dialog.getByLabel("Box localization", { exact: true })).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("judgment-editor.png"), animations: "disabled" });
   const editorAudit = await new AxeBuilder({ page }).include('[role="dialog"]').withTags(["wcag2a", "wcag2aa", "wcag21aa"]).analyze();
   expect(editorAudit.violations).toEqual([]);
@@ -75,6 +79,8 @@ test("judgment providers support local models, isolated health and complete edit
   await expect(local.getByText("No authentication", { exact: true })).toBeVisible();
   await expect(local.getByText("Direct", { exact: true })).toBeVisible();
   expect(catalog.providers.pc?.use_proxy).toBe(false);
+  expect(catalog.providers.pc?.protocol).toBe("aliyun");
+  expect(catalog.providers.pc?.models.local).toMatchObject({ supports_vision: true, supports_box: false });
   await expect(page.getByRole("list", { name: "Model priority" }).getByRole("listitem").first()).toContainText("Cloud Jev");
   await local.getByRole("button", { name: "Test", exact: true }).first().click();
   dialog = page.getByRole("dialog", { name: "Check connectivity · local" });
@@ -103,6 +109,23 @@ test("judgment providers support local models, isolated health and complete edit
   await dialog.getByRole("button", { name: "Test inference (uses quota)", exact: true }).click();
   await expect(dialog.getByText('"needed":', { exact: false })).toBeVisible();
   expect(inferenceModes).toEqual([false, false, true]);
+  await dialog.getByLabel("Inference sample").selectOption("multi");
+  await expect(dialog.getByLabel("Inference sample").locator('option[value="box"]')).toHaveCount(0);
+  await dialog.getByText("Try your own input", { exact: true }).click();
+  await dialog.getByLabel("Question", { exact: true }).fill("Is the object visible in both pictures?");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j23UAAAAASUVORK5CYII=", "base64");
+  await dialog.getByLabel("Upload one or more images in order").setInputFiles(["first", "second"].map((name) => ({
+    name: `${name}.png`, mimeType: "image/png", buffer: png,
+  })));
+  await page.route("**/api/judgment/evaluate", (route) => {
+    const input = route.request().postDataJSON();
+    expect(input.model_id).toBe("local");
+    expect(input.images).toEqual(Array(2).fill(`data:image/png;base64,${png.toString("base64")}`));
+    expect(input.questions.result.type).toBe("noul");
+    return route.fulfill({ json: { model: "decision", missing: [], answers: { result: { type: "noul", noul: 0.98 } } } });
+  });
+  await dialog.getByRole("button", { name: "Submit to selected model (uses quota)" }).click();
+  await expect(dialog.getByText('"noul": 0.98', { exact: false })).toBeVisible();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(local.getByText("Available", { exact: true })).toBeVisible();
   await page.screenshot({ path: info.outputPath("judgment-priority.png"), animations: "disabled" });
@@ -191,6 +214,9 @@ test("judgment editing works without secure-context UUID support", async ({ page
   await dialog.getByLabel("Server model name", { exact: true }).nth(1).fill("another-model");
   await dialog.getByRole("button", { name: "Save", exact: true }).click();
   await expect(dialog).not.toBeVisible();
-  expect(catalog.providers.local?.models).toEqual({ replacement: { name: "", model: "replacement-model" }, another: { name: "", model: "another-model" } });
+  expect(catalog.providers.local?.models).toEqual({
+    replacement: { name: "", model: "replacement-model", supports_vision: false, supports_box: false },
+    another: { name: "", model: "another-model", supports_vision: false, supports_box: false },
+  });
   expect(errors).toEqual([]);
 });

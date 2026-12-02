@@ -38,6 +38,18 @@ def test_provider_and_model_crud_preserve_default_and_other_models():
     assert load_catalog().default_model == ""
 
 
+def test_partial_edits_keep_capabilities_only_for_the_same_model():
+    update_catalog("save_provider", "cloud", provider(models={"m": {"model": "jev-latest", "supports_vision": True, "supports_box": True}}))
+    update_catalog("save_provider", "cloud", {"models": {"m": {"model": "jev-latest", "name": "renamed"}}})
+    update_catalog("save_model", "m", {"provider_id": "cloud", "name": "display"})
+    cfg = load_config("m")
+    assert cfg.supports_vision and cfg.supports_box and cfg.model == "jev-latest"
+    update_catalog("save_model", "m", {"provider_id": "cloud", "supports_box": False})
+    assert load_config("m").supports_vision and not load_config("m").supports_box
+    update_catalog("save_model", "m", {"provider_id": "cloud", "model": "another"})
+    assert not load_config("m").supports_vision
+
+
 def test_secret_refs_preserved_by_partial_updates_and_masked_edit(monkeypatch):
     monkeypatch.setenv("JEV_TEST_KEY", "a-private-test-key-with-enough-characters")
     update_catalog("save_provider", "pc", provider(api_key="${JEV_TEST_KEY}"))

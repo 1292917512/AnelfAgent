@@ -1,4 +1,4 @@
-"""判断类型体系 — Choice/Score/Noul 三原语的问题、答案与模块错误。
+"""结构化判断的问题、原生答案与回退报告。
 
 类型契约对齐 TypeSafe System One API（POST /v1/systemone）：
 问题以 id 为键批量提交、并行独立评判；答案按同键返回，携带概率分布
@@ -19,6 +19,7 @@ from pydantic import (
     JsonValue,
     TypeAdapter,
     field_validator,
+    model_validator,
 )
 from typing_extensions import Annotated
 
@@ -26,6 +27,8 @@ from core.tool_errors import ErrorCause
 
 # instructions / criteria 描述项接受的结构（对齐 TypeSafe EntryType）
 EntryValue = Union[str, Dict[str, JsonValue], List[JsonValue], None]
+JudgmentProtocol = Literal["typesafe", "aliyun"]
+Probability = Annotated[float, Field(ge=0, le=1, strict=True, allow_inf_nan=False)]
 
 
 class JudgmentError(Exception):
@@ -35,6 +38,13 @@ class JudgmentError(Exception):
         super().__init__(message)
         self.cause = cause
         self.retryable = retryable
+
+
+class IncompatibleRequest(JudgmentError):
+    """此输入无法在当前服务商按原意发送，可继续考察其他原生候选。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, cause=ErrorCause.PARAM, retryable=False)
 
 
 class JudgmentSource(str, Enum):
@@ -60,14 +70,7 @@ class _QuestionBase(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    instructions: EntryValue
-
-    @field_validator("instructions")
-    @classmethod
-    def _instructions_present(cls, value: EntryValue) -> EntryValue:
-        if value is None or value == "":
-            raise ValueError("instructions 不能为空")
-        return value
+    instructions: EntryValue = None
 
 
 class ChoiceQuestion(_QuestionBase):
@@ -90,14 +93,13 @@ class ScoreQuestion(_QuestionBase):
     """Score 问题：在有序等级上评分。criteria 为低到高的等级描述数组。"""
 
     type: Literal["score"] = "score"
-    criteria: List[EntryValue]
+    criteria: List[Union[str, Dict[str, JsonValue], List[JsonValue]]] = Field(min_length=1, max_length=255)
 
-    @field_validator("criteria")
-    @classmethod
-    def _levels_bounded(cls, value: List[EntryValue]) -> List[EntryValue]:
-        if not 2 <= len(value) <= 10:
-            raise ValueError("score 等级数需在 2~10 之间")
-        return value
+
+class BoxQuestion(_QuestionBase):
+    """在指定图片中定位目标，输出相对于原图的四条边。"""
+
+    type: Literal["box"] = "box"
 
 
 class NoulQuestion(_QuestionBase):
@@ -108,7 +110,7 @@ class NoulQuestion(_QuestionBase):
 
 
 Question = Annotated[
-    Union[ChoiceQuestion, ScoreQuestion, NoulQuestion],
+    Union[ChoiceQuestion, ScoreQuestion, NoulQuestion, BoxQuestion],
     Field(discriminator="type"),
 ]
 
@@ -188,7 +190,7 @@ class ChoiceAnswer(BaseModel):
     type: Literal["choice"] = "choice"
     choice: str
     probabilities: Dict[str, float]
-    confidence: float
+    confidence: Probability
 
     def selected_probability(self, options: Collection[str]) -> float | None:
         """仅完整、归一且选中最大项的分布返回概率，不修补或重选服务端答案。"""
@@ -196,26 +198,31 @@ class ChoiceAnswer(BaseModel):
 
     def probability_error(self, options: Collection[str]) -> str:
         """返回分布校验原因；只描述结构与数值，不输出选项正文。"""
-        probabilities = self.probabilities
-        expected, received = set(options), set(probabilities)
-        if expected != received:
-            return (f"选项集合不一致（期望 {len(expected)} 项，返回 {len(received)} 项，"
-                    f"缺失 {len(expected - received)} 项，未知 {len(received - expected)} 项）")
-        if self.choice not in probabilities:
+        error = _distribution_error(self.probabilities, options)
+        if error:
+            return error
+        if self.choice not in self.probabilities:
             return "选中项不在选项集合中"
-        if any(not math.isfinite(p) or not 0 <= p <= 1 for p in probabilities.values()):
-            return "概率须为 0~1 的有限数值"
-        total = math.fsum(probabilities.values())
-        # 两位小数独立舍入每项最多误差 0.005；大选项集仍限制总偏差，避免接受退化分布。
-        rounded = all(math.isclose(p * 100, round(p * 100), rel_tol=0, abs_tol=1e-9)
-                      for p in probabilities.values())
-        tolerance = max(0.01, min(0.005 * len(probabilities), 0.05)) if rounded else 0.01
-        if abs(total - 1) > tolerance + 1e-12:
-            return f"概率总和为 {total:.6g}，应为 1（容差 {tolerance:.6g}）"
-        selected, peak = probabilities[self.choice], max(probabilities.values())
+        selected, peak = self.probabilities[self.choice], max(self.probabilities.values())
         if selected != peak:
             return f"选中项概率 {selected:.6g} 小于最大概率 {peak:.6g}"
         return ""
+
+
+def _distribution_error(probabilities: dict[str, float], options: Collection[str]) -> str:
+    expected, received = set(options), set(probabilities)
+    if expected != received:
+        return (f"选项集合不一致（期望 {len(expected)} 项，返回 {len(received)} 项，"
+                f"缺失 {len(expected - received)} 项，未知 {len(received - expected)} 项）")
+    if any(not math.isfinite(p) or not 0 <= p <= 1 for p in probabilities.values()):
+        return "概率须为 0~1 的有限数值"
+    total = math.fsum(probabilities.values())
+    rounded = all(math.isclose(p * 100, round(p * 100), rel_tol=0, abs_tol=1e-9)
+                  for p in probabilities.values())
+    tolerance = max(0.01, min(0.005 * len(probabilities), 0.05)) if rounded else 0.01
+    if abs(total - 1) > tolerance + 1e-12:
+        return f"概率总和为 {total:.6g}，应为 1（容差 {tolerance:.6g}）"
+    return ""
 
 
 class ScoreAnswer(BaseModel):
@@ -225,17 +232,44 @@ class ScoreAnswer(BaseModel):
     score: float
     probabilities: Dict[str, float]
     legend: Dict[str, EntryValue]
-    confidence: float
+    confidence: Probability
+
+    def rubric_error(self, question: ScoreQuestion) -> str:
+        levels = {str(i): level for i, level in enumerate(question.criteria)}
+        if not math.isfinite(self.score) or not 0 <= self.score <= len(levels) - 1:
+            return "score 超出题目的等级范围"
+        if self.legend != levels:
+            return "legend 与题目的等级不一致"
+        return _distribution_error(self.probabilities, levels)
 
 
 class NoulAnswer(BaseModel):
     """Noul 答案：命题成立的概率（0=否，1=是；值本身即完整分布，无 confidence）。"""
 
     type: Literal["noul"] = "noul"
-    noul: float
+    noul: Probability
 
 
-Answer = Union[ChoiceAnswer, ScoreAnswer, NoulAnswer]
+class BoxCoordinates(BaseModel):
+    top: Probability
+    bottom: Probability
+    left: Probability
+    right: Probability
+
+    @model_validator(mode="after")
+    def valid_rectangle(self) -> BoxCoordinates:
+        if self.left >= self.right or self.top >= self.bottom:
+            raise ValueError("box 须为具有正面积的矩形")
+        return self
+
+
+class BoxAnswer(BaseModel):
+    type: Literal["box"] = "box"
+    box: BoxCoordinates
+    confidence: Probability | None
+
+
+Answer = Union[ChoiceAnswer, ScoreAnswer, NoulAnswer, BoxAnswer]
 
 
 def compute_confidence(probabilities: List[float]) -> float:
@@ -267,5 +301,8 @@ class JudgmentReport(BaseModel):
     answers: Dict[str, Answer]
     source: JudgmentSource
     model: str = ""
+    model_id: str = ""
+    provider_id: str = ""
+    protocol: JudgmentProtocol | None = None
     usage: JudgmentUsage = Field(default_factory=JudgmentUsage)
     missing: List[str] = Field(default_factory=list)

@@ -1,4 +1,4 @@
-"""判断服务诊断：默认仅检查连接，显式推理测试才提交三题型样例。"""
+"""判断服务的连通检查与显式文本、图片、定位推理自检。"""
 from __future__ import annotations
 
 import asyncio
@@ -8,33 +8,11 @@ from typing import Any, Dict
 from agent.judgment.engine import get_judgment_engine, load_config
 from agent.judgment.health import judgment_health
 from agent.judgment.latency import slow_threshold_ms
-from agent.judgment.types import JudgmentError, parse_questions
+from agent.judgment.probes import ProbeCase, probe_sample
+from agent.judgment.types import JudgmentError
 from core.config import get_config_float
 from core.sanitizer import sanitize_text
 from core.tool_errors import ErrorCause
-
-# 通道自检样例（三题型各一，覆盖完整输出结构）
-_TEST_STATE = "用户反馈：导出按钮点击后一直转圈，换了浏览器也一样，这已经是我第三次报这个问题了。"
-
-_TEST_QUESTIONS = [
-    {
-        "id": "severity",
-        "type": "score",
-        "instructions": "这个问题的严重程度？",
-        "criteria": ["表面问题，不影响使用", "功能受损但有替代方案", "阻塞问题，无法继续使用"],
-    },
-    {
-        "id": "is_repeat",
-        "type": "noul",
-        "instructions": "用户是否在重复反馈同一个问题？",
-    },
-    {
-        "id": "team",
-        "type": "choice",
-        "instructions": "应该由哪个团队处理？",
-        "criteria": {"engineering": "缺陷与故障排查", "support": "使用咨询与安抚", "billing": "费用与订单"},
-    },
-]
 
 
 async def check_connection(model_id: str = "") -> dict[str, Any]:
@@ -54,7 +32,7 @@ async def check_connection(model_id: str = "") -> dict[str, Any]:
     return result
 
 
-async def test_inference(model_id: str = "") -> Dict[str, Any]:
+async def test_inference(model_id: str = "", case: ProbeCase = "text") -> Dict[str, Any]:
     """测试当前通道与端到端延迟；已配置原生通道时不以回退成功掩盖故障。"""
     try:
         cfg = load_config(model_id) if model_id else load_config()
@@ -67,8 +45,9 @@ async def test_inference(model_id: str = "") -> Dict[str, Any]:
     started = time.monotonic()
     try:
         async with asyncio.timeout(cfg.timeout):
+            sample = probe_sample(case)
             report = await get_judgment_engine().judge(
-                _TEST_STATE, parse_questions(_TEST_QUESTIONS), native_only=cfg.native_configured,
+                sample.state, sample.questions, images=list(sample.images), native_only=cfg.native_configured or bool(sample.images),
                 probe=True,
                 model_id=cfg.model_id or model_id,
             )
@@ -82,13 +61,12 @@ async def test_inference(model_id: str = "") -> Dict[str, Any]:
             "retryable": exc.retryable if isinstance(exc, JudgmentError) else True,
         }
     else:
-        result = {
-            "ok": True, "source": report.source.value, "model": report.model,
-            "answers": {qid: answer.model_dump() for qid, answer in report.answers.items()},
-            "missing": report.missing, "usage": report.usage.model_dump(),
-        }
+        error = sample.error(report)
+        result = {**report.model_dump(mode="json"), "ok": not error}
+        if error:
+            result.update(error=error, cause=ErrorCause.INTERNAL.value, retryable=False)
     elapsed = max(0, round((time.monotonic() - started) * 1000))
     result.setdefault("source", cfg.channel)
-    result.update(kind="inference", latency_ms=elapsed, slow=cfg.native_configured and elapsed >= slow_after_ms,
+    result.update(kind="inference", case=case, latency_ms=elapsed, slow=cfg.native_configured and elapsed >= slow_after_ms,
                   slow_after_ms=slow_after_ms, gate_budget_ms=round(budget * 1000))
     return result

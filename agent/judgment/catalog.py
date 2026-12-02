@@ -15,7 +15,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from agent.judgment.client import SystemOneClient
-from agent.judgment.types import JudgmentError
+from agent.judgment.types import JudgmentError, JudgmentProtocol
 from core.config import expand_env_refs, is_masked_secret, mask_secret
 from core.file_utils import atomic_write_text, file_write_lock
 from core.path import ConfigPaths
@@ -33,15 +33,29 @@ class DecisionModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     name: str = Field(default="", max_length=160)
     model: str = Field(min_length=1, max_length=256)
+    supports_vision: bool = Field(default=False, strict=True)
+    supports_box: bool = Field(default=False, strict=True)
 
 
 class DecisionProvider(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     name: str = Field(min_length=1, max_length=160)
     base_url: str = Field(min_length=1, max_length=2048)
+    protocol: JudgmentProtocol = "typesafe"
     use_proxy: bool = Field(default=False, strict=True, description="使用全局代理地址；关闭时始终直连")
     api_key: str = Field(default="", repr=False, max_length=8192)
     models: dict[str, DecisionModel] = Field(default_factory=dict, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_capabilities(self) -> DecisionProvider:
+        for model in self.models.values():
+            if model.supports_box and (not model.supports_vision or self.protocol != "typesafe"):
+                raise ValueError("Box 需要启用图片的 TypeSafe 模型")
+            if model.supports_box and re.fullmatch(r"jev-1\.13(?:\.\d+)?", model.model):
+                raise ValueError("Jev 1.13 不支持 Box")
+            if self.protocol == "aliyun" and model.model == "decision-model-preview" and model.supports_vision:
+                raise ValueError("阿里图片判断需要正式版 decision-model")
+        return self
 
     @field_validator("base_url")
     @classmethod
@@ -134,13 +148,19 @@ def select_model(model_id: str = "", *, catalog: JudgmentCatalog | None = None) 
     raise ValueError(f"判断模型不存在: {selected}")
 
 
+def _model_update(previous: DecisionModel | None, data: Any) -> Any:
+    """局部编辑同一服务端模型时保留能力开关，更换模型时采用新声明。"""
+    if previous and isinstance(data, dict) and data.get("model", previous.model) == previous.model:
+        return {**previous.model_dump(), **data}
+    return data
+
+
 def update_catalog(action: CatalogAction, identifier: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
     """串行读取、校验和提交目录；空 Key 清除认证，掩码或省略 Key 保留原值。"""
     path = Path(ConfigPaths.JUDGMENT)
     with file_write_lock(path):
         catalog = load_catalog()
-        before = {mid: (p.base_url, p.api_key, p.use_proxy, model.model)
-                  for p in catalog.providers.values() for mid, model in p.models.items()}
+        before = _connections(catalog)
         if action == "set_default":
             catalog.default_model = identifier
             catalog.fallback_models = [mid for mid in catalog.fallback_models if mid != identifier] if identifier else []
@@ -163,6 +183,9 @@ def update_catalog(action: CatalogAction, identifier: str, data: dict[str, Any] 
                 raise ValueError("缺少服务商配置")
             old = catalog.providers.get(identifier)
             values = {**(old.model_dump() if old else {}), **data}
+            incoming = data.get("models")
+            if old and values["protocol"] == old.protocol and isinstance(incoming, dict):
+                values["models"] = {mid: _model_update(old.models.get(mid), entry) for mid, entry in incoming.items()}
             key = values.get("api_key")
             if key is None or (isinstance(key, str) and is_masked_secret(key)):
                 values["api_key"] = old.api_key if old else ""
@@ -189,15 +212,20 @@ def update_catalog(action: CatalogAction, identifier: str, data: dict[str, Any] 
                 raw = catalog.model_dump()
                 for entry in raw["providers"].values():
                     entry["models"].pop(identifier, None)
-                raw["providers"][pid]["models"][identifier] = values
+                previous = owner.models[identifier] if owner is catalog.providers[pid] else None
+                raw["providers"][pid]["models"][identifier] = _model_update(previous, values)
                 catalog = _parse(raw)
         else:
             raise ValueError(f"未知操作: {action}")
         catalog = _parse(catalog.model_dump())
-        after = {mid: (p.base_url, p.api_key, p.use_proxy, model.model)
-                 for p in catalog.providers.values() for mid, model in p.models.items()}
+        after = _connections(catalog)
         atomic_write_text(path, catalog.model_dump_json(indent=2) + "\n")
         _read.cache_clear()
         from agent.judgment.health import judgment_health
         judgment_health.invalidate({mid for mid in before.keys() | after.keys() if before.get(mid) != after.get(mid)})
         return public_catalog(catalog)
+
+
+def _connections(catalog: JudgmentCatalog) -> dict[str, tuple[str, str, bool, str, str, bool, bool]]:
+    return {mid: (p.base_url, p.api_key, p.use_proxy, p.protocol, m.model, m.supports_vision, m.supports_box)
+            for p in catalog.providers.values() for mid, m in p.models.items()}

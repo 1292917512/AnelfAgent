@@ -361,7 +361,7 @@ exec_context 本轮执行状态（每轮全量重建）
 
 ## 五、判断能力（agent/judgment，Jev 接入）
 
-结构化评判三原语（Choice 选项 / Score 评分 / Noul 是非）的统一通道：
+结构化判断支持 Choice 选项、Score 评分、Noul 是非和 Jev Box 定位。
 
 - **类型契约** `agent/judgment/types.py`（pydantic 判别联合，置信度公式 (n·p−1)/(n−1) 双通道共用）
   Choice 的 `selected_probability(options)` 统一检查选项完整性、概率范围与总和、选中项是否为最大值。
@@ -376,22 +376,30 @@ exec_context 本轮执行状态（每轮全量重建）
   context_mode：none（默认，只评判显式传入的 state）/ conversation（注入当前会话最近消息）/
   full（窗口全量 + 折叠摘要，慎用档）；state 与非 none 模式互斥（同传报 PARAM）；护栏
   `judgment_context_messages` / `judgment_context_max_chars` / `judgment_full_max_chars`
+- **图片输入**：工具及 SDK 的 `judge(..., images=[...])` 接受有序的工作区图片路径、HTTP(S) URL 或图片 Data URL。
+  图片供本批所有题目共享。问题可指明第一张、第二张，Box 返回相对显示方向的四条边和可为空的置信度。
+  即使目标缺失，Jev 也会给出框。需要区分目标是否存在时，同批增加一道 Noul 存在性判断，再决定是否使用坐标。
+  TypeSafe 通过 multipart 和 `TypeSafe-Danger-Zone-Images` 上传 PNG/JPEG，在 state 的 `images` 数组附加引用；
+  提供 state 对象时保留其字段，遇同名字段或非空的非对象输入时将原值放入 `state` 字段。阿里正式版通过顶层 `image/images` 提交，纯图片调用自动补充按顺序查看图片的指令。一批最多 16 题，每题共享至多 4 张图。
+  阿里 Score 为 2–255 级，TypeSafe 为 1–10 级。引擎在发送前跳过不支持当前请求的候选；指定模型时固定使用该模型。图片和 Box 只能回退到有相应能力的原生模型。
+  官方 Jev 将图片和 Box 列为实验能力。参见[官方图像协议](https://docs.typesafe.ai/images)和[阿里决策模型 API](https://platform.qianwenai.com/docs/api-reference/decision-model-api)。
 - **模型目录**：`ConfigPaths.JUDGMENT`（`config/judgment.json`）保存服务商和模型；`catalog.py`
-  是 Web/AI 唯一校验与原子写入口。服务商持有 `name/base_url/api_key/models`，模型持有
-  `name/model`（展示名/服务端模型名），模型 ID 全局唯一，`default_model` 为首选，`fallback_models` 为显式有序的回退候选。未加入候选的模型不参与自动选择。
+  是 Web/AI 共用的校验与原子写入口。服务商以 `protocol` 选择 `typesafe`（默认，兼容自部署）或 `aliyun`。
+  各模型的 `supports_vision` 和 `supports_box` 默认关闭。启用 Box 需要 TypeSafe 视觉模型，官方 Jev 从 1.14 支持定位。模型 ID 全局唯一，`default_model` 为首选，`fallback_models` 为显式有序的回退候选。未加入候选的模型不参与自动选择。
   模型不进入 llm_clients.json/ModelType：System One 的概率评判协议与聊天/媒体协议不同。
   启动时仅在新目录不存在的情况下搬运旧单连接配置，保留环境变量引用，不再双轨读写。
 - **Web 面**：模型页「判断 (Jev)」页签，管理多服务商、多模型、默认模型及逐模型状态/测速。
   `/api/judgment/providers` 与 `/providers/{id}` 提供目录读写，`/models/{id}` 修改单模型，
   `/priority` 原子设置 `model_ids` 顺序（首个为默认），`/default` 单独设置首选。
-  `/test` 可传 `model_id` 进行无推理连通检查，仅 `inference=true` 才提交测试问题并消耗额度。超时、预判、回退和复查间隔等策略
+  `/test` 默认检查连通性。`inference=true` 时可选 `case=text/single/multi/box`，每次一笔推理；缺题、颜色或定位错误会使自检失败。
+  Web 的自定义试用通过 `POST /api/judgment/evaluate` 提交 `model_id/state/questions/images`；浏览器上传 Data URL，可在单图上查看定位框。超时、预判、回退和复查间隔等策略
   仍由 `/api/config/meta`（`judgment/core`）管理。
 - **AI 配置面**：`list_judgment_models` 返回脱敏目录和健康状态；`configure_judgment`
   支持 `save_provider/delete_provider/save_model/delete_model/set_default/set_priority`；`set_priority`
   的 `config.model_ids` 按优先级排列，空数组关闭原生模型选择。`test_judgment_model` 默认仅 HEAD，
   显式 `inference=true` 才测试题型，不改变优先级。`judge(model_id=...)` 显式选模型，省略则自动故障回退。
   保存服务商可只传要改的字段，若传 `models` 则替换该服务商完整模型列表；保存单模型传
-  `provider_id/model/name`。删除模型同步移除候选引用，首选删除时仅提升已经配置的下一候选。
+  `provider_id/model/name` 及所需的能力开关。删除模型同步移除候选引用，首选删除时仅提升已经配置的下一候选。
 - **服务连接**：服务商 `base_url` 可填根地址、`/v1` 或完整 `/v1/systemone`，保留反向代理路径。
   `api_key` 可选，留空不发 Authorization；支持 `${ENV_VAR}`，掩码或省略保留原始密钥/引用，
   显式空字符串清除。云端可用 `https://api.typesafe.ai` 和 `jev-latest`，本地填自身服务地址与模型名。

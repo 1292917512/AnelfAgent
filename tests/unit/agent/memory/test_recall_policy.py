@@ -77,7 +77,7 @@ async def test_semantic_route_failure_keeps_deep_recall(monkeypatch, failure):
             await asyncio.Event().wait()
         if failure == "error":
             raise RuntimeError("unavailable")
-        answers = {} if failure == "missing" else {"history": NoulAnswer(noul=float("nan")),
+        answers = {} if failure == "missing" else {"history": NoulAnswer.model_construct(noul=float("nan")),
                                                    "relations": NoulAnswer(noul=.01)}
         return JudgmentReport(source=JudgmentSource.TYPESAFE, answers=answers)
 

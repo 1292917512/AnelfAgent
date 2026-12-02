@@ -66,12 +66,12 @@ async def test_unknown_model_has_only_one_inflight_probe(engine, monkeypatch):
     assert judgment_health.snapshot()["local"]["status"] == "ready"
 
 
-async def test_manual_probe_recovers_without_changing_default(engine, monkeypatch):
+async def test_manual_probe_recovers_without_changing_default(engine, monkeypatch, complete_judgment_probe):
     native = AsyncMock(side_effect=JudgmentError("offline", cause=ErrorCause.NETWORK, retryable=True))
     monkeypatch.setattr(engine, "_judge_native", native)
     assert not (await probe_connection("other"))["ok"]
     assert judgment_health.snapshot()["other"]["status"] == "offline"
-    native.side_effect, native.return_value = None, REPORT
+    native.side_effect, native.return_value = None, complete_judgment_probe
     assert (await probe_connection("other"))["ok"]
     assert judgment_health.snapshot()["other"]["status"] == "ready"
     assert load_config().model_id == "local"
@@ -79,7 +79,7 @@ async def test_manual_probe_recovers_without_changing_default(engine, monkeypatc
 
 @pytest.mark.parametrize("cause", [ErrorCause.CONFIG, ErrorCause.INTERNAL])
 @pytest.mark.parametrize("reachable", [True, False])
-async def test_connectivity_cannot_clear_known_inference_errors(engine, monkeypatch, cause, reachable):
+async def test_connectivity_cannot_clear_known_inference_errors(engine, monkeypatch, cause, reachable, complete_judgment_probe):
     cfg = load_config()
     judgment_health.begin(cfg, probe=False)
     judgment_health.failure(cfg, JudgmentError("invalid response or credentials", cause=cause, retryable=True), 1)
@@ -93,7 +93,7 @@ async def test_connectivity_cannot_clear_known_inference_errors(engine, monkeypa
     with pytest.raises(JudgmentError):
         await judgment_health.check_connectivity(cfg)
     assert judgment_health.snapshot()["local"] == before
-    monkeypatch.setattr(engine, "_judge_native", AsyncMock(return_value=REPORT))
+    monkeypatch.setattr(engine, "_judge_native", AsyncMock(return_value=complete_judgment_probe))
     assert (await probe_connection("local"))["ok"]
     assert judgment_health.snapshot()["local"]["status"] == "ready"
 

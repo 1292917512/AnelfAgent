@@ -21,6 +21,30 @@ async def store(tmp_path):
     await s.close()
 
 
+@pytest.fixture
+def complete_judgment_probe():
+    """文本自检的完整三题响应，用于隔离网络的服务和健康状态测试。"""
+    from agent.judgment.probes import probe_sample
+    from agent.judgment.types import (
+        ChoiceAnswer,
+        JudgmentReport,
+        JudgmentSource,
+        NoulAnswer,
+        ScoreAnswer,
+        ScoreQuestion,
+    )
+
+    rubric = probe_sample("text").questions["severity"]
+    assert isinstance(rubric, ScoreQuestion)
+    return JudgmentReport(source=JudgmentSource.TYPESAFE, answers={
+        "severity": ScoreAnswer(score=2, confidence=1, probabilities={"0": 0, "1": 0, "2": 1},
+                                legend={str(i): level for i, level in enumerate(rubric.criteria)}),
+        "is_repeat": NoulAnswer(noul=1),
+        "team": ChoiceAnswer(choice="engineering", confidence=1,
+                             probabilities={"support": 0, "billing": 0, "engineering": 1}),
+    })
+
+
 @pytest.fixture(autouse=True)
 def _isolate_delegation_dir(tmp_path_factory, monkeypatch):
     """DELEGATION_DIR 重定向到会话级 tmp 目录（进度流/transcript/ledger

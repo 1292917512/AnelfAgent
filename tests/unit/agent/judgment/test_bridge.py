@@ -88,8 +88,8 @@ async def test_bridge_synthesizes_all_types(monkeypatch: pytest.MonkeyPatch) -> 
     assert manager.calls[0]["purpose"] == "judgment"
 
 
-async def test_bridge_normalizes_and_fills(monkeypatch: pytest.MonkeyPatch) -> None:
-    """概率不归一/缺选项/多未知键：归一化到定义键集合。"""
+async def test_bridge_rejects_out_of_range_and_keeps_sparse_score(monkeypatch: pytest.MonkeyPatch) -> None:
+    """越界题进入 missing，合法的稀疏评分保留。"""
     payload = json.dumps({
         "answers": {
             "dept": {"probabilities": {"returns": 9, "unknown_opt": 5}},
@@ -103,16 +103,9 @@ async def test_bridge_normalizes_and_fills(monkeypatch: pytest.MonkeyPatch) -> N
         state="文本", questions=_questions(), model_id="", effort="", timeout=30.0,
     )
 
-    assert missing == []
-    dept = answers["dept"]
-    assert isinstance(dept, ChoiceAnswer)
-    assert set(dept.probabilities) == {"returns", "shipping"}  # 未知键剔除、缺失补 0
-    assert dept.probabilities["returns"] == pytest.approx(1.0)
-    assert dept.choice == "returns"
+    assert set(missing) == {"dept", "urgent"} and set(answers) == {"sev"}
     sev = answers["sev"]
     assert isinstance(sev, ScoreAnswer) and sev.score == pytest.approx(2.0)
-    urgent = answers["urgent"]
-    assert isinstance(urgent, NoulAnswer) and urgent.noul == 1.0  # 钳制到 0..1
 
 
 async def test_bridge_partial_missing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -194,8 +187,8 @@ async def test_bridge_provider_cannot_overrun_shared_deadline(monkeypatch):
     assert caught.value.cause == ErrorCause.TIMEOUT
 
 
-async def test_bridge_all_zero_probs_uniform(monkeypatch: pytest.MonkeyPatch) -> None:
-    """全零概率退化为均匀分布（置信度 0，如实反映不确定）。"""
+async def test_bridge_empty_distributions_are_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """没有给出概率分布的题目无法形成有效判断。"""
     payload = json.dumps({"answers": {"urgent": {"noul": 0.5}, "dept": {"probabilities": {}},
                                       "sev": {"probabilities": {}}}})
     monkeypatch.setattr("agent.llm.get_llm_manager", lambda: _FakeManager(payload))
@@ -204,8 +197,5 @@ async def test_bridge_all_zero_probs_uniform(monkeypatch: pytest.MonkeyPatch) ->
         state="文本", questions=_questions(), model_id="", effort="", timeout=30.0,
     )
 
-    assert missing == []
-    dept = answers["dept"]
-    assert isinstance(dept, ChoiceAnswer)
-    assert dept.confidence == pytest.approx(0.0)
-    assert dept.probabilities == {"returns": 0.5, "shipping": 0.5}
+    assert set(missing) == {"dept", "sev"}
+    assert set(answers) == {"urgent"}

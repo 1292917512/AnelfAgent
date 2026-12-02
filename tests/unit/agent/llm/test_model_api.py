@@ -402,6 +402,6 @@ async def test_judgment_reuses_configured_engine_and_explicit_state(monkeypatch:
     questions = {"needed": NoulQuestion(instructions="Is this needed?")}
     state = {"message": "hello", "scope": "user_webui:web_user#one"}
     assert await ModelAPI().judge(state, questions, native_only=True, timeout=3) is report
-    call.assert_awaited_once_with(state, questions, model_id="", native_only=True, timeout=3)
+    call.assert_awaited_once_with(state, questions, model_id="", native_only=True, timeout=3, images=None)
     with pytest.raises(ValueError, match="timeout"):
         await ModelAPI().judge(state, questions, timeout=float("nan"))

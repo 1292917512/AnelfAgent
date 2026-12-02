@@ -17,6 +17,7 @@ export function JudgmentTestResultCard({ result }: { result: JudgmentTestResult 
         <div className="text-danger font-medium">{t("judgment.testFailed")}</div>
         <div className="text-xs text-muted mt-1">
           {result.error}
+          {!!result.missing?.length && <p>{t("judgment.missing", { ids: result.missing.join(", ") })}</p>}
           {result.cause ? ` (${result.cause})` : ""}
           {` · ${result.latency_ms}ms`}
         </div>
@@ -27,6 +28,7 @@ export function JudgmentTestResultCard({ result }: { result: JudgmentTestResult 
   return (
     <div className="rounded-md border border-border bg-card p-3 space-y-2">
       <div className="flex flex-wrap items-center gap-2 text-xs">
+        {result.case && <span className="font-medium">{t(`judgment.samples.${result.case}`)}</span>}
         <Badge variant={connectivity || result.source === "typesafe" ? "ok" : "warn"}>
           {connectivity ? t("judgment.reachable") : result.source === "typesafe" ? t("judgment.sourceTypesafe") : t("judgment.sourceFallback")}
         </Badge>

@@ -46,7 +46,8 @@ class JudgmentHealth:
 
     @staticmethod
     def _signature(cfg: JudgmentConfig) -> str:
-        return hashlib.sha256(f"{cfg.base_url}\0{cfg.api_key}\0{cfg.model}\0{cfg.use_proxy}".encode()).hexdigest()
+        fields = (cfg.base_url, cfg.api_key, cfg.model, cfg.use_proxy, cfg.protocol, cfg.supports_vision, cfg.supports_box)
+        return hashlib.sha256("\0".join(map(str, fields)).encode()).hexdigest()
 
     def _state(self, cfg: JudgmentConfig) -> ModelHealth:
         signature = self._signature(cfg)
@@ -185,7 +186,7 @@ class JudgmentHealth:
         try:
             async with asyncio.timeout(attempt_timeout):
                 await SystemOneClient(
-                    base_url=cfg.base_url, api_key="", timeout=attempt_timeout, use_proxy=cfg.use_proxy,
+                    base_url=cfg.base_url, api_key="", timeout=attempt_timeout, use_proxy=cfg.use_proxy, protocol=cfg.protocol,
                 ).check_connectivity()
         except asyncio.CancelledError:
             self.cancel(cfg)

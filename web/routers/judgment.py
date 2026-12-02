@@ -4,9 +4,11 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from services.judgment import judgment_service
+from core.sanitizer import sanitize_text
+from core.tool_errors import ErrorCause
+from services.judgment import JudgmentError, ProbeCase, judgment_service
 
 router = APIRouter(prefix="/judgment", tags=["judgment"])
 
@@ -23,6 +25,24 @@ class ModelPriority(BaseModel):
 
 class ModelTest(ModelSelection):
     inference: bool = False
+    case: ProbeCase = "text"
+
+
+class JudgmentEvaluation(ModelSelection):
+    model_id: str = Field(min_length=1)
+    state: str | dict[str, JsonValue] | list[JsonValue] = ""
+    questions: dict[str, dict[str, JsonValue]] = Field(min_length=1)
+    images: list[str] = Field(default_factory=list)
+
+
+@router.post("/evaluate")
+async def evaluate_judgment(body: JudgmentEvaluation) -> dict[str, Any]:
+    try:
+        return await judgment_service.evaluate(body.model_id, body.state, body.questions, body.images)
+    except JudgmentError as exc:
+        status = {ErrorCause.PARAM: 422, ErrorCause.CONFIG: 400, ErrorCause.STATE: 409,
+                  ErrorCause.TIMEOUT: 504}.get(exc.cause, 502)
+        raise HTTPException(status, sanitize_text(str(exc))) from exc
 
 
 @router.get("/providers")
@@ -89,8 +109,9 @@ async def get_judgment_status() -> Dict[str, Any]:
 
 @router.post("/test")
 async def test_judgment(body: ModelTest | None = None) -> Dict[str, Any]:
-    """默认仅检查连通性；inference=true 显式调用模型进行三题型测速。"""
+    """默认检查连通性，inference=true 时执行所选推理自检。"""
     try:
-        return await judgment_service.test(body.model_id if body else "", inference=body.inference if body else False)
+        selection = body or ModelTest()
+        return await judgment_service.test(selection.model_id, inference=selection.inference, case=selection.case)
     except (ValueError, OSError) as exc:
         raise HTTPException(400, str(exc)) from exc
