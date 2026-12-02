@@ -209,6 +209,35 @@ async def test_local_branches_parallelize_and_filter_private_ownership(worker, m
     assert [delta.result_id for delta in deltas] == ["mem:1", "skill:deploy"]
 
 
+async def test_dialogue_refresh_follows_current_note_and_checks_recipient(worker, tmp_path, monkeypatch):
+    from agent.memory.embedding import Embedder
+    from agent.memory.memory_store import MemoryStore
+    from agent.memory.memory_sync import index_single_file
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+
+    root = tmp_path / "notes"
+    root.mkdir()
+    store = MemoryStore(str(tmp_path / "memory.db"), notes_root=root)
+    try:
+        public = await store.add(MemoryEntry(content="轮换任务已停用", memory_type=MemoryType.SEMANTIC))
+        private = await store.add(MemoryEntry(content="另一个窗口中的私事", memory_type=MemoryType.SEMANTIC,
+            tags=["user:webui:42#other"], metadata={"sensitivity": "private"}))
+        path = root / "checkout.md"
+        path.write_text(f"# Checkout\n## Checkout\nevidence mem:{public} mem:{private}", encoding="utf-8")
+        await index_single_file(store, Embedder(), path, "memory/checkout.md")
+        hits = await store.search_unified("checkout")
+        assert hits and hits[0].provenance["note_section_line"] == 2
+        worker.recall.retriever = SimpleNamespace(_store=store)
+        monkeypatch.setattr(refresh, "search_local", AsyncMock(return_value=hits))
+        monkeypatch.setattr(refresh, "get_config_bool", lambda key, default: False)
+        deltas = await worker._candidates("checkout")
+        assert [delta.result_id for delta in deltas] == [hits[0].id, f"mem:{public}"]
+        path.write_text("new topic", encoding="utf-8")
+        assert not await worker._candidates("checkout")
+    finally:
+        await store.close()
+
+
 async def test_real_think_loop_keeps_message_order_and_adds_recall_only_to_next_call(worker, monkeypatch, anything):
     from helpers.think_loop_fakes import FakeMind, run_think_loop, tool_result
 

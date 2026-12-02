@@ -25,6 +25,8 @@ import aiosqlite
 from core.entity import BaseEntity, EntityType
 from core.log import log
 
+from .event_time import matches_event_day
+from .graph.claims import PermanentClaimReview
 from .memory_types import GOAL_SOURCE, MemoryEntry, MemorySearchResult, MemoryType
 from .memory_utils import cosine_similarity, pack_embedding
 from .store._shared import (
@@ -313,7 +315,9 @@ class MemoryStore(BaseEntity):
         predicate = " AND ".join("EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value=?)" for _ in tags)
         # 同一目录存在多份旧 hub 时保留原 ID，优先呈现有人维护过的正文。
         order = "(content=?) ASC, " if HUB_TAG in tags else ""
-        params = [*tags, HUB_SKELETON] if HUB_TAG in tags else tags
+        params = [*tags, HUB_SKELETON] if HUB_TAG in tags else [*tags, HUB_TAG]
+        if HUB_TAG not in tags:
+            predicate += " AND NOT EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value=?)"
         row = await (await db.execute(
             f"SELECT {_MEM_COLUMNS} FROM memories WHERE type='permanent' AND importance>0 AND {predicate} "
             f"ORDER BY {order}ts_ns DESC, id DESC LIMIT 1", params,
@@ -323,8 +327,13 @@ class MemoryStore(BaseEntity):
     async def find_permanent(self, tags: list[str]) -> MemoryEntry | None:
         return await self._matching_permanent(await self._get_db(), tags)
 
+    async def review_permanent_claim(self, content: str) -> PermanentClaimReview:
+        """在写锁外评估 Agent 拟置顶的正文，写入者持审阅结果提交。"""
+        return await PermanentClaimReview.prepare(await self._get_db(), content)
+
     async def get_or_add_permanent(
         self, entry: MemoryEntry, tags: list[str], *, actor: str,
+        claim_review: PermanentClaimReview | None = None,
     ) -> tuple[MemoryEntry, bool]:
         """在同一写事务中选定永久条目或创建它，已有条目交由调用方按版本编辑。"""
         if entry.memory_type != MemoryType.PERMANENT:
@@ -335,6 +344,8 @@ class MemoryStore(BaseEntity):
             existing = await self._matching_permanent(db, tags)
             if existing is not None:
                 return existing, False
+            if claim_review is not None:
+                await claim_review.validate(db, entry.content)
             entry.id = await self._insert_entry(db, entry, actor)
         return entry, True
 
@@ -383,6 +394,7 @@ class MemoryStore(BaseEntity):
         actor: str = "",
         expected_version: Optional[int] = None,
         new_embedding: Optional[list[float]] = None,
+        claim_review: PermanentClaimReview | None = None,
     ) -> bool:
         """原地更新记忆，并保证正文、权威向量与派生索引一致。
 
@@ -402,6 +414,9 @@ class MemoryStore(BaseEntity):
         embedding_cleared = False
         old_version = 0
         async with self._tx(db):
+            if claim_review is not None:
+                await db.execute("BEGIN IMMEDIATE")
+                await claim_review.validate(db, entry.content)
             old_cursor = await db.execute(
                 "SELECT content, version, importance, metadata_json, tags_json FROM memories WHERE id=?",
                 (entry.id,),
@@ -1738,13 +1753,26 @@ class MemoryStore(BaseEntity):
         self, content: str, *, tags: list[str]
     ) -> bool:
         """检查正文与完整标签集合均相同的重复，不以文字相似度否决新事实。"""
-        duplicate = await self.find_duplicate_content(content, tags=tags)
-        return bool(duplicate and duplicate.id and await self.retain_duplicate_origin(duplicate.id, duplicate.version, {}))
+        return await self.retain_exact_duplicate(content, tags, {}) is not None
 
-    async def find_duplicate_content(self, content: str, *, tags: list[str]) -> MemoryEntry | None:
-        return await self._search.find_duplicate_content(content, tags=tags)
+    async def retain_exact_duplicate(
+        self, content: str, tags: list[str], metadata: dict[str, Any], *, activity_date: str | None = None,
+    ) -> int | None:
+        """在同一修订保留等价条目的出处。目标变化时由调用方重新判断或保存新事实。"""
+        found = await self.find_duplicate_content(content, tags=tags, activity_date=activity_date)
+        if found and found.id and await self.retain_duplicate_origin(found.id, found.version, metadata,
+                                                                      activity_date=activity_date):
+            return found.id
+        return None
 
-    async def retain_duplicate_origin(self, memory_id: int, version: int, metadata: dict[str, Any]) -> bool:
+    async def find_duplicate_content(
+        self, content: str, *, tags: list[str], activity_date: str | None = None,
+    ) -> MemoryEntry | None:
+        return await self._search.find_duplicate_content(content, tags=tags, activity_date=activity_date)
+
+    async def retain_duplicate_origin(
+        self, memory_id: int, version: int, metadata: dict[str, Any], *, activity_date: str | None = None,
+    ) -> bool:
         """按判断时所见版本提交出处，只修改元数据，保留并发访问产生的热度。"""
         from .provenance import merge_metadata
 
@@ -1755,6 +1783,7 @@ class MemoryStore(BaseEntity):
             entry = await self._fetch_entry(db, memory_id)
             if (entry is None or entry.version != version or entry.importance <= 0
                     or merged_redirect_target(entry.metadata) or entry.source == GOAL_SOURCE
+                    or not matches_event_day(entry.metadata, activity_date)
                     or entry.memory_type in (MemoryType.ENTITY, MemoryType.PERMANENT)):
                 return False
             merged = merge_metadata(entry.metadata, {

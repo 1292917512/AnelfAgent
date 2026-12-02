@@ -43,6 +43,7 @@ from core.config import (
 from core.log import log
 
 from . import metrics
+from .event_time import dedup_day, matches_event_day
 from .memory_store import MemoryStore
 from .memory_types import GOAL_SOURCE, MemoryEntry, MemoryType
 
@@ -126,6 +127,8 @@ async def gather_dedup_candidates(
     store: MemoryStore,
     embedder: Any,
     content: str,
+    *,
+    activity_date: str | None = None,
 ) -> List[MemoryEntry]:
     """双路并行召回，按倒数名次融合限量；低向量分不排除 FTS 命中的事实演进。"""
     if not get_config_bool("memory_llm_dedup_enabled", True):
@@ -159,6 +162,8 @@ async def gather_dedup_candidates(
         seen: set[int] = set()
         for rank, (entry, _score) in enumerate(lane, start=1):
             if not entry.id or not _mergeable(entry) or entry.id in seen:
+                continue
+            if not matches_event_day(entry.metadata, activity_date):
                 continue
             seen.add(entry.id)
             previous = merged.get(entry.id)
@@ -359,7 +364,8 @@ async def commit_dedup_target(
     target_id = int(target)
     version = decision.get("expected_version")
     if action == "skip" and version:
-        if await store.retain_duplicate_origin(target_id, version, metadata or {}):
+        if await store.retain_duplicate_origin(target_id, version, metadata or {},
+                                               activity_date=dedup_day(tags, metadata or {})):
             return RetainedDuplicate(target_id)
     if action == "update":
         return await apply_update(
@@ -382,6 +388,8 @@ async def apply_update(
     """应用更新，拒绝覆盖判断期间已改变的目标；调用方保留新事实并单独写入。"""
     target = await store.get(target_id)
     if target is None or not _mergeable(target) or (expected_version is not None and target.version != expected_version):
+        return None
+    if not matches_event_day(target.metadata, dedup_day(extra_tags or [], metadata or {})):
         return None
     merged_tags = list(dict.fromkeys(target.tags + extra_tags)) if extra_tags else target.tags
     from .provenance import merge_metadata

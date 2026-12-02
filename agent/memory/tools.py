@@ -10,6 +10,7 @@ Model Experience：召回和联想统一返回出处、时间语义与材料指�
 标签治理建议及每页最多 20 条豁免按需进入工具结果，不新增调用、不改变稳定前缀。
 标签目录每页最多 20 条并附版本与续页游标；更新冲突通过工具错误要求重读，增量为几十 token。
 按发生日查目录时，每条另附简短出处和敏感标记；按需读取工具结果，不向对话前缀注入日期数据。
+置顶涉及已有图关系的正文时单独判断归属，使用已有的判断通道。
 Model Experience：指定标签可显式穿透归档并查看状态；forget 返回活动目标保护原因。
 Token effect：每条归档结果增加时间与原因，拒绝归档时增加短提示，无新增模型调用。
 Cache effect：只进入工具结果，不改变召回范围或稳定前缀。
@@ -20,7 +21,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from datetime import date
 from typing import Any, Dict, NamedTuple, Optional
 
 from core.config import get_config_float, get_config_int
@@ -31,7 +31,9 @@ from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
 from .embedding import Embedder, wake_embedding_worker
+from .event_time import event_day
 from .graph import entity_node_keys
+from .graph.claims import RelationClaimError
 from .hub import HUB_TAG
 from .memory_store import MemoryStore
 from .memory_types import MemoryEntry, MemorySearchResult, MemoryType
@@ -153,7 +155,7 @@ async def set_recall_policy(level: str, tags: str = "", background: bool = True)
     source="mind.memory",
     timeout=300.0,
     description="将一条关键信息存入长期记忆（内容简洁精炼；type:permanent 为永久记忆）。"
-    "先 recall 检查已有事实，修订已有内容用 update_memory；不要把图谱综合重新存为独立证据。"
+    "先 recall 检查已有事实，修订已有内容用 update_memory；关系断言在图谱核验，猜想可记为反思。"
     "原生写入立即可查，Cognee 图谱异步跟进。返回 verdict 落盘裁决，落盘纪律见「记忆体系铁律」。",
 )
 async def memorize(
@@ -253,8 +255,9 @@ async def memorize(
             return await _upsert_permanent(content, tag_list, 1.0, metadata)
 
         # 第一级：正文与全部标签相同才直接拦截，修订与补充交给语义裁决。
-        duplicate = await store.find_duplicate_content(content, tags=tag_list)
-        if duplicate and duplicate.id and await store.retain_duplicate_origin(duplicate.id, duplicate.version, metadata):
+        day = "" if mem_type is MemoryType.EPISODIC else None
+        duplicate = await store.retain_exact_duplicate(content, tag_list, metadata, activity_date=day)
+        if duplicate is not None:
             from . import metrics
 
             metrics.incr("write.dedup_rule_skip")
@@ -262,7 +265,7 @@ async def memorize(
                 {
                     "ok": False,
                     "verdict": "skipped_duplicate",
-                    "id": duplicate.id,
+                    "id": duplicate,
                     "message": "相同记忆已保留本次来源",
                 },
                 ensure_ascii=False,
@@ -271,7 +274,7 @@ async def memorize(
         # 第二级：LLM 语义裁决（事实演进 update / 语义重复 skip / 无重复 store）
         from .dedup import RetainedDuplicate, commit_dedup_target, gather_dedup_candidates, judge_write
 
-        candidates = await gather_dedup_candidates(store, deps.embedder, content)
+        candidates = await gather_dedup_candidates(store, deps.embedder, content, activity_date=day)
         decision = await judge_write(content, candidates, tags=tag_list)
         committed = await commit_dedup_target(
             store, decision, content, tag_list, actor="tool:memorize", metadata=metadata,
@@ -318,6 +321,8 @@ async def memorize(
         if gate_summary:
             result["tag_gate"] = gate_summary
         return json.dumps(result, ensure_ascii=False)
+    except RelationClaimError as exc:
+        return tool_error(str(exc), cause=ErrorCause.STATE, retryable=exc.retryable)
     except Exception as e:
         return error_from_exception(e, action="写入记忆")
 
@@ -370,14 +375,22 @@ async def _upsert_permanent(content: str, tag_list: list[str], importance: float
         importance=importance,
         metadata=metadata,
     )
-    target, created = await store.get_or_add_permanent(entry, match_tags, actor="tool:memorize")
+    target = await store.find_permanent(match_tags) if HUB_TAG not in match_tags else None
+    review = None
+    if HUB_TAG not in match_tags and (target is None or target.content != content):
+        review = await store.review_permanent_claim(content)
+    created = False
+    if target is None:
+        target, created = await store.get_or_add_permanent(entry, match_tags, actor="tool:memorize", claim_review=review)
+        if not created and review is not None and target.content != content:
+            return tool_error("相同标签的永久记忆已由其他写入者创建，请重读后再修改", cause=ErrorCause.STATE, retryable=True)
     if not created:
         old_preview = target.content[:60]
         target.content = content
         target.tags = tag_list
         target.importance = importance
         target.metadata = merge_metadata(target.metadata, metadata)
-        if not await store.update(target, actor="tool:memorize", expected_version=target.version):
+        if not await store.update(target, actor="tool:memorize", expected_version=target.version, claim_review=review):
             return tool_error("永久记忆在编辑期间已变更，请重读后再修改", cause=ErrorCause.STATE, retryable=True)
         wake_embedding_worker()
         return json.dumps(
@@ -820,12 +833,9 @@ async def memory_index(
 
         activity_dates = None
         if activity_from or activity_to:
-            try:
-                start = date.fromisoformat(activity_from)
-                end = date.fromisoformat(activity_to) if activity_to else start
-                if start.isoformat() != activity_from or (activity_to and end.isoformat() != activity_to) or start > end:
-                    raise ValueError
-            except ValueError:
+            start = event_day(activity_from)
+            end = event_day(activity_to) if activity_to else start
+            if start is None or end is None or start > end:
                 return tool_error("请用 YYYY-MM-DD 指定 activity_from，activity_to 须在同日或以后",
                                   cause=ErrorCause.PARAM, retryable=False)
             activity_dates = (start, end)
@@ -1158,6 +1168,7 @@ async def update_memory(
 
         changed: list[str] = []
         content_changed = False
+        factual_pin = entry.memory_type is MemoryType.PERMANENT and HUB_TAG not in entry.tags
         gate_note: Optional[Dict[str, Any]] = None
 
         if content.strip() and content.strip() != entry.content:
@@ -1171,6 +1182,9 @@ async def update_memory(
             gate = await enforce_tag_gate(new_tags, store=deps.store, enforce=False)
             new_tags = gate.tags
             gate_note = gate.summary()
+            if (HUB_TAG in entry.tags) != (HUB_TAG in new_tags):
+                return tool_error("main:hub 由主标签目录维护，编辑时需保留条目的原有职责",
+                                  cause=ErrorCause.PARAM, retryable=False)
             if new_tags != entry.tags:
                 entry.tags = new_tags
                 changed.append("tags")
@@ -1200,8 +1214,10 @@ async def update_memory(
 
             entry.metadata = merge_metadata(entry.metadata, note_origin(current_scope()))
 
+        review = await deps.store.review_permanent_claim(entry.content) if content_changed and factual_pin else None
         ok = await deps.store.update(
             entry, clear_embedding=content_changed, actor="tool:update_memory", expected_version=entry.version,
+            claim_review=review,
         )
         if not ok:
             return conflict()
@@ -1220,6 +1236,8 @@ async def update_memory(
             },
             ensure_ascii=False,
         )
+    except RelationClaimError as exc:
+        return tool_error(str(exc), cause=ErrorCause.STATE, retryable=exc.retryable)
     except Exception as e:
         return error_from_exception(e, action="更新记忆")
 

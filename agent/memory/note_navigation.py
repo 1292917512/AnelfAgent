@@ -28,7 +28,7 @@ from .scope_tags import scope_tags_from_entity_scopes
 if TYPE_CHECKING:
     from .memory_store import MemoryStore
 
-_HEADING = re.compile(r"^#{1,6}[ \t]+[^\n]+", re.MULTILINE)
+_HEADING = re.compile(r"^(#{1,6})[ \t]+([^\n]+)", re.MULTILINE)
 _REFERENCE = re.compile(r"(?<![A-Za-z0-9_])mem:([1-9][0-9]{0,18})(?![A-Za-z0-9_])")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _MAX_SQLITE_ID = (1 << 63) - 1
@@ -161,10 +161,18 @@ def current_note_chunks(root: Path, results: list[dict[str, Any]]) -> list[dict[
 
 
 def note_passage(text: str, terms: list[str], first_line: int) -> tuple[TextPassage, int | None]:
-    """选择命中小节的原文与行号，得分相同的小节保留普通摘录。"""
+    """同名的空上级标题由下一级正文承接，多个实际候选小节仍保留普通摘录。"""
     headings = list(_HEADING.finditer(text))
     boundaries = sorted({0, len(text), *(heading.start() for heading in headings)})
     spans = list(pairwise(boundaries))
+    # Markdown 文档标题可重复下方的章节标题。只有空壳且紧邻同名子节时才消去上级。
+    containers: set[int] = set()
+    for parent, child in pairwise(headings):
+        title = parent[2].strip().casefold()
+        if (title and title == child[2].strip().casefold() and len(parent[1]) < len(child[1])
+                and not text[parent.end():child.start()].strip()):
+            containers.add(parent.start())
+    spans = [span for span in spans if span[0] not in containers]
     if not spans:
         return select_passage(text, terms), None
     words = {term.casefold() for term in terms if term}
@@ -208,6 +216,12 @@ async def recheck_note_hits(store: MemoryStore, results: list[MemorySearchResult
     if any(hit.note_signature is not None for hit in results) and store.notes_root is not None:
         return await asyncio.to_thread(_current_note_hits, store.notes_root, results)
     return results
+
+
+async def expand_note_hits(store: MemoryStore, results: list[MemorySearchResult], scope: str) -> list[MemorySearchResult]:
+    """自动召回的各入口均在交付时核对便签快照，并只展开当前会话可读的一跳。"""
+    current = await recheck_note_hits(store, results)
+    return [*current, *(await resolve_note_links(store, current, scope))]
 
 
 async def resolve_note_links(store: MemoryStore, results: list[MemorySearchResult], scope: str,

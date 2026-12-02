@@ -341,6 +341,19 @@ async def test_live_notes_validate_chunks_and_follow_only_current_section_eviden
         await store.close()
 
 
+@pytest.mark.parametrize(("text", "line"), [
+    ("# Checkout\n\n## Checkout\nmem:1 mem:4", 3),
+    ("# Checkout\n## Checkout\n### Checkout\nmem:1 mem:4", 3),
+    ("# Checkout\nI wrote down mem:2\n## Checkout\nmem:1 mem:4", None),
+    ("# Index\n## Checkout\nmem:3\n## Checkout\nmem:1 mem:4", None),
+])
+def test_only_an_empty_same_title_parent_resolves_to_its_child(text, line):
+    from agent.memory.note_navigation import note_passage
+
+    _, anchor = note_passage(text, ["checkout"], first_line=1)
+    assert anchor == line
+
+
 async def test_document_preparation_does_not_block_event_loop(store, memory_dir, monkeypatch) -> None:
     from agent.memory import memory_sync
 

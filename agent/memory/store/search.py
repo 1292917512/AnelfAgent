@@ -925,11 +925,25 @@ class SearchEngine:
         return resolved
 
     async def find_duplicate_content(
-        self, content: str, *, tags: list[str]
+        self, content: str, *, tags: list[str], activity_date: str | None = None,
     ) -> MemoryEntry | None:
-        """只拦截正文与完整标签集合均相同的重复；近似文本交给语义裁决。"""
+        """精确匹配正文、整组标签和已知发生日，重复多次的事件不受 FTS 前五项截断。"""
+        tag_set = set(tags)
+        if activity_date is not None:
+            db = await self._conn.get_db()
+            async with db.execute(
+                f"SELECT {MEM_COLUMNS_NO_EMB} FROM memories WHERE type='episodic' AND importance>0 AND content=? "
+                "AND CASE WHEN json_valid(metadata_json) AND json_type(metadata_json)='object' "
+                "THEN coalesce(json_extract(metadata_json,'$.activity_date'),'') END=? "
+                "ORDER BY id", (content, activity_date),
+            ) as cursor:
+                async for row in cursor:
+                    entry = row_to_entry(row, with_embedding=False)
+                    if set(entry.tags) == tag_set:
+                        return entry
+            return None
         results = await self.search_fts(content, limit=5)
-        return next((entry for entry, _ in results if entry.content == content and set(entry.tags) == set(tags)), None)
+        return next((entry for entry, _ in results if entry.content == content and set(entry.tags) == tag_set), None)
 
 
 # ------------------------------------------------------------------

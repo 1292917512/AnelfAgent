@@ -235,10 +235,10 @@ class TestSpeakerTagging:
                 {"content": "群友引用了另一位成员的发言", "speaker": "456", "type": "fact",
                  "source_index": 0, "quote": "我对花生过敏"},
                 {"content": "无法确认来源的一条记忆", "speaker": "999", "type": "fact"},
-                {"content": "机器人戳了会话好友", "speaker": "777", "type": "event"},
+                {"content": "机器人戳了会话好友", "speaker": "777", "type": "event", "date": "2026-08-29"},
             ], ensure_ascii=False)
 
-        async def fake_gather(store, embedder, content):
+        async def fake_gather(store, embedder, content, *, activity_date=None):
             return []
 
         async def fake_judge(content, candidates, *, tags=None):
@@ -250,7 +250,7 @@ class TestSpeakerTagging:
 
         pipeline = ac.AutoCapturePipeline(SimpleNamespace(memory_store=store, embedder=None), _FakeSqlite([]))
         monkeypatch.setattr(ac, "get_config_bool", lambda key, default=True: False)
-        ts = int(time.time() * 10**9)
+        ts = int(time.mktime((2026, 8, 31, 12, 16, 0, 0, 0, -1))) * 10**9
         messages = [
             {"id": 101, "role": "user", "ts_ns": ts,
              "content": "[time:2026-08-31 12:16:00][uid:123][name:小明] 我对花生过敏，点单注意"},
@@ -260,12 +260,13 @@ class TestSpeakerTagging:
              "content": "[uid:777][name:会话好友][kind:event] 机器人戳了会话好友"},
         ]
 
-        outcome = await pipeline._process_scope(_FakeSqlite(messages), "group", "qq:789", every_n=5, idle_seconds=0, now=time.time())
+        outcome = await pipeline._process_scope(_FakeSqlite(messages), "group", "qq:789", every_n=5, idle_seconds=0, now=ts/1e9 + 1)
         assert outcome is CaptureOutcome.COMPLETED
 
         # 提取 prompt 里两个发言者身份可区分（病根断言：不再是清一色"用户"）
         extract_prompt = captured["prompts"][0]
         assert "小明[uid:123]:" in extract_prompt
+        assert time.strftime("[%Y-%m-%d %H:%M]", time.localtime(ts / 1e9)) in extract_prompt
         assert "小李[uid:456]:" in extract_prompt
         assert "平台事件:  机器人戳了会话好友" in extract_prompt
         assert "会话好友[uid:777]:" not in extract_prompt
@@ -282,6 +283,8 @@ class TestSpeakerTagging:
         assert origin["started_at"] == ts / 1e9
         e2 = by_content["小李周六加班到深夜"]
         assert "user:qq:456" in e2.tags
+        assert e2.metadata["activity_date"] == "2026-08-29"
+        assert "activity_date" not in by_content["机器人戳了会话好友"].metadata
         misattributed = by_content["群友引用了另一位成员的发言"]
         assert "user:qq:456" not in misattributed.tags
         uncertain = misattributed.metadata["origins"][0]
@@ -303,7 +306,7 @@ class TestSpeakerTagging:
                 {"content": "主人周五要交报告", "speaker": "123", "type": "fact"},
             ], ensure_ascii=False)
 
-        async def fake_gather(store, embedder, content):
+        async def fake_gather(store, embedder, content, *, activity_date=None):
             return []
 
         async def fake_judge(content, candidates, *, tags=None):
@@ -502,8 +505,8 @@ async def test_duplicate_receipt_survives_checkpoint_failure(capture, store, mon
     monkeypatch.setattr(ac, "judge_write", judge)
     retain = store.retain_duplicate_origin
 
-    async def failed_checkpoint(*args):
-        await retain(*args)
+    async def failed_checkpoint(*args, **kwargs):
+        await retain(*args, **kwargs)
         raise RuntimeError("checkpoint failed after retaining origin")
 
     monkeypatch.setattr(store, "retain_duplicate_origin", failed_checkpoint)

@@ -277,7 +277,7 @@ class TestAutoCaptureIntegration:
         """提取产出的 topic 变体经写入闸门归一到既有形态。"""
         await _seed(store, "游戏事实", ["group:qq:789", "topic:游戏"], times=2)
 
-        async def fake_gather(store, embedder, content):
+        async def fake_gather(store, embedder, content, *, activity_date=None):
             return []
 
         async def fake_judge(content, candidates, *, tags=None):

@@ -153,6 +153,14 @@ class TestHubToolGuards:
         assert "禁止归档" in result["error"]
         assert await hub.get_hub_entry(store) is not None  # 仍活跃
 
+    async def test_shared_tags_do_not_turn_the_directory_into_a_fact(self, bound_store, store):
+        directory = json.loads(await bound_store.memorize("专题目录", tags="type:permanent,main:hub,topic:工作"))
+        rule = json.loads(await bound_store.memorize("先核对工作安排", tags="type:permanent,topic:工作"))
+        assert rule["id"] != directory["id"]
+        for mid, tags in ((directory["id"], "type:permanent"), (rule["id"], "type:permanent,main:hub")):
+            assert "error" in json.loads(await bound_store.update_memory(mid, tags=tags))
+        assert (await hub.get_hub_entry(store)).content == "专题目录"
+
     async def test_forget_normal_memory_unaffected(
         self, bound_store, store: MemoryStore,
     ) -> None:
@@ -172,3 +180,64 @@ async def test_heartbeat_and_explicit_hub_creation_choose_one_id(store, bound_st
     entry = await hub.get_hub_entry(store)
     assert entry.id == json.loads(reply)["id"] and entry.content == "handwritten navigation"
     assert len(await store.search_by_tags(hub.HUB_TAGS)) == 1
+
+
+async def test_pin_reviews_only_relations_and_keeps_ordinary_rules_editable(store, bound_store, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agent import judgment
+    from agent.judgment import ChoiceAnswer, JudgmentError
+    from core.tool_errors import ErrorCause
+
+    edge = await store.graph.add_relation("person:Ann", "可能是别名", "person:Bob", evidence="私下的推测")
+    judge = AsyncMock()
+    monkeypatch.setattr(judgment, "get_judgment_engine", lambda: SimpleNamespace(judge=judge))
+    rule = json.loads(await bound_store.memorize("Annabelle and Bob submitted documents", tags="type:permanent,topic:rule"))
+    assert rule["ok"]
+    judge.assert_not_awaited()
+    text = "Ann and Bob are the same person"
+    for choice, probs in (("relation", {"relation": 1, "unclear": 0, "independent": 0}),
+                          ("independent", {"independent": 1})):
+        judge.return_value = SimpleNamespace(answers={"route": ChoiceAnswer(choice=choice, probabilities=probs,
+                                                                            confidence=1)})
+        assert "error" in json.loads(await bound_store.memorize(text, tags="type:permanent,topic:alias"))
+        assert "error" in json.loads(await bound_store.update_memory(rule["id"], content=text))
+    judge.side_effect = JudgmentError("temporarily unavailable", cause=ErrorCause.NETWORK, retryable=True)
+    assert json.loads(await bound_store.update_memory(rule["id"], content=text))["retryable"]
+    assert (await store.get(rule["id"])).content.startswith("Annabelle")
+    legacy = await store.add(MemoryEntry(memory_type=MemoryType.PERMANENT, content=text, tags=["type:permanent","topic:legacy"]))
+    calls = judge.await_count
+    assert json.loads(await bound_store.memorize(text, tags="type:permanent,topic:legacy"))["id"] == legacy
+    assert judge.await_count == calls
+    assert (await store.graph.get_relation(edge["id"]))["verification"] == "pending"
+    judge.side_effect = None
+    judge.return_value = SimpleNamespace(answers={"route": ChoiceAnswer(choice="independent", confidence=1,
+        probabilities={"relation": 0, "unclear": 0, "independent": 1})})
+    independent = "Read Ann and Bob's reports separately before filing."
+    assert json.loads(await bound_store.update_memory(rule["id"], content=independent))["ok"]
+    assert judge.await_args.args[0] == {"content": independent, "pairs": [["Ann", "Bob"]]}
+    assert await store.graph.set_relation_archived(edge["id"], True)
+    judge.reset_mock()
+    assert (await store.review_permanent_claim(text)).pairs == ()
+    judge.assert_not_awaited()
+
+
+async def test_graph_write_between_review_and_commit_cannot_promote_a_stale_claim(store):
+    from agent.memory.graph.claims import RelationClaimError
+
+    content = "Alex and Kim are the same person."
+    review = await store.review_permanent_claim(content)
+    item = MemoryEntry(memory_type=MemoryType.PERMANENT, content=content, tags=["topic:alias"])
+    other = MemoryStore(store._db_path)
+    try:
+        await other.graph.add_relation("user:qq:7", "可能同人", "person:Kim", subject_label="Alex")
+        with pytest.raises(RelationClaimError, match="重试"):
+            await store.get_or_add_permanent(item, item.tags, actor="test", claim_review=review)
+        assert not await store.find_permanent(item.tags)
+        await other.graph.upsert_node("user:telegram:7", label="Alex")
+        with pytest.raises(RelationClaimError):
+            await store.get_or_add_permanent(item, item.tags, actor="test", claim_review=review)
+        assert (await store.review_permanent_claim("user:telegram:7 and Kim")).pairs == ()
+    finally:
+        await other.close()

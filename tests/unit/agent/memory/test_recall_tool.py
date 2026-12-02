@@ -31,6 +31,55 @@ def bound_store(store: MemoryStore):
 
 
 class TestRecallSourceMarking:
+    async def test_event_index_and_dedup_keep_each_occurrence(self, bound_store, store, monkeypatch):
+        import hashlib
+        from datetime import datetime
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from agent.memory import auto_capture
+        from agent.memory.capture_state import CaptureItem
+        from core.config import ConfigManager
+
+        ConfigManager.set("memory_llm_dedup_enabled", False)
+        text = "checked the recurring generator alarm"
+        tags = "user:webui:7,type:event,topic:alarm"
+        pipeline = auto_capture.AutoCapturePipeline(SimpleNamespace(memory_store=store, embedder=None), None)
+
+        async def capture(day, content, sequence):
+            quote = f"On {day}, {content}" if day else content
+            row = {"role": "user", "id": sequence, "content": f"[uid:7] {quote}",
+                   "ts_ns": int(datetime(2024, 3, 1, 12).timestamp()) * 10**9}
+            item = CaptureItem(type="event", content=content, topic="alarm", date=day, source_index=0, quote=quote)
+            return await pipeline._store_item("user:webui:7", [row], item,
+                                              hashlib.sha256(str(sequence).encode()).hexdigest())
+
+        unknown = json.loads(await bound_store.memorize(text, tags=tags))["id"]
+        ids = {}
+        for n in range(1, 10):
+            day = f"2024-02-{n:02}"
+            assert await capture(day, text, n) == 1
+            page = json.loads(await bound_store.memory_index(activity_from=day))
+            ids[day], = (row["id"] for row in page["memories"])
+        assert len({unknown, *ids.values()}) == 10
+        assert json.loads(await bound_store.memorize(text, tags=tags))["id"] == unknown
+        for index, day in enumerate(("2024-02-01", "2024-02-09"), 20):
+            assert await capture(day, text, index) == 0
+            assert await store.has_capture_origin(hashlib.sha256(str(index).encode()).hexdigest())
+        target = await store.get(ids["2024-02-01"])
+        for action, day in (("skip", "2024-02-29"), ("update", "")):
+            monkeypatch.setattr(auto_capture, "judge_write", AsyncMock(return_value={
+                "action": action, "target_id": target.id, "expected_version": target.version, "content": "wrong date",
+            }))
+            assert await capture(day, f"{text} with extra detail {action}", 30 if day else 31) == 1
+        assert (await store.get(target.id)).version == target.version
+        assert "activity_date" not in (await store.get(unknown)).metadata
+        page = json.loads(await bound_store.memory_index(activity_from="2024-02-01"))
+        assert [row["id"] for row in page["memories"]] == [target.id]
+        for index, day in enumerate(("2023-02-29", "2024-03-02"), 40):
+            assert await capture(day, f"{text} {day}", index) == 1
+            assert "activity_date" not in (await store.list_recent(limit=1))[0].metadata
+
     @pytest.mark.parametrize("action", ["skip", "update"])
     async def test_semantic_verdict_keeps_new_fact_when_target_changes(self, bound_store, store, monkeypatch, action):
         from unittest.mock import AsyncMock

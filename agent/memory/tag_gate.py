@@ -21,13 +21,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import date
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from agent.messages import build_entity_scope, parse_entity_scope
 from core.config import get_config, get_config_bool, get_config_int, register_configs_safe
 from core.log import log
 
+from .event_time import event_day
 from .store.tag_intel import normalize_tag_form
 
 if TYPE_CHECKING:
@@ -266,12 +266,8 @@ def _check_lane(tag: str) -> Optional[str]:
             return "实体标签须为 user:频道:ID 或 group:频道:ID"
         if not parse_entity_scope(build_entity_scope(prefix, adapter, entity_id))[2]:
             return "实体 ID 不能为空"
-    if prefix == "date":
-        try:
-            if date.fromisoformat(value).isoformat() != value:
-                return "日期格式非法"
-        except ValueError:
-            return "日期格式非法"
+    if prefix == "date" and event_day(value) is None:
+        return "日期格式非法"
     return None
 
 

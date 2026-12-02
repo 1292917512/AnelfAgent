@@ -31,6 +31,7 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable
+from datetime import date
 from typing import Any, Dict, List, Tuple
 
 from agent.messages import build_entity_scope, parse_entity_scope
@@ -47,6 +48,7 @@ from .dedup import (
     judge_write,
     light_llm,
 )
+from .event_time import dedup_day, event_day
 from .memory_types import MemoryEntry, MemoryType
 from .ports import CaptureSource, MemoryHost
 from .provenance import capture_origin
@@ -91,7 +93,7 @@ importance 仅决定记忆的重要程度与留存优先级，不代表内容已
    "topic": "主题词（一两个字）",
    "importance": 0.5到1.0（按上方校准表取值）,
    "sensitivity": "normal" 或 "private"（个人隐私/悄悄话标 private）,
-   "date": "事件发生的日期 YYYY-MM-DD（仅 event 且能从对话确定时填写，否则省略）",
+   "date": "已发生事件的 YYYY-MM-DD，quote 须保留原文中的时间依据；昨天等相对时间以该条发言时间换算。计划日期、提及日期及无法确定的发生日均省略",
    "temporal_scope": "仅 event 填写：episode=一次性事件 / state=持续状态（会结束的：出差/养猫/减肥） / pattern=反复模式（拿不准用 pattern）"}]
 
 【旧对话（仅供理解，不重复提取）】
@@ -410,7 +412,7 @@ class AutoCapturePipeline:
         from core.tags import strip_message_meta_tags
 
         def render(msg: dict[str, Any], *, background: bool = False) -> str:
-            day = time.strftime("%m-%d %H:%M", time.localtime(int(msg["ts_ns"]) / 1e9))
+            day = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(msg["ts_ns"]) / 1e9))
             who = (_extract_speaker(msg["content"])[0] or "用户") if msg["role"] == "user" else "AI"
             content = strip_message_meta_tags(msg["content"])
             return f"[{day}] {who}: {truncate_middle(content, 2000) if background else content}"
@@ -473,15 +475,16 @@ class AutoCapturePipeline:
             metadata["origins"][0].update(quote=item.quote, role=cited["role"],
                                          message_hash=hashlib.sha256(cited["content"].encode()).hexdigest())
             verified_speaker = cited_speaker
+            if item.type == "event" and item.date and cited.get("ts_ns"):
+                as_of = date.fromtimestamp(int(cited["ts_ns"]) / 1e9)
+                if event_day(item.date, as_of=as_of):
+                    metadata["activity_date"] = item.date
         else:
             metadata = capture_origin(scope, [*(background or []), *messages], capture_key=key)
         if item.sensitivity != "normal":
             metadata["sensitivity"] = item.sensitivity
-        if item.type == "event":
-            if item.date:
-                metadata["activity_date"] = item.date
-            if item.temporal_scope:
-                metadata["temporal_scope"] = item.temporal_scope
+        if item.type == "event" and item.temporal_scope:
+            metadata["temporal_scope"] = item.temporal_scope
         tags = [scope_key, f"type:{item.type}"]
         if item.topic:
             tags.append(f"topic:{item.topic}")
@@ -498,7 +501,10 @@ class AutoCapturePipeline:
                 "DEBUG",
                 tag="记忆",
             )
-        candidates = await gather_dedup_candidates(store, self._memory.embedder, item.content)
+        day = dedup_day(tags, metadata)
+        if day and await store.retain_exact_duplicate(item.content, tags, metadata, activity_date=day) is not None:
+            return 0
+        candidates = await gather_dedup_candidates(store, self._memory.embedder, item.content, activity_date=day)
         decision = await judge_write(item.content, candidates, tags=tags)
         committed = await commit_dedup_target(
             store, decision, item.content, tags, actor="auto_capture", metadata=metadata,

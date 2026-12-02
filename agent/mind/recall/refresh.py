@@ -15,6 +15,7 @@ from agent.context.observation import context_skills
 from agent.judgment.evidence import conversation_evidence, dialogue_messages, latest_user_text
 from agent.judgment.gate import assess_optional_work
 from agent.memory.memory_retriever import MemoryRetriever
+from agent.memory.note_navigation import expand_note_hits
 from agent.memory.probe import deep_probe_hub
 from agent.memory.probe_render import RecallDelta
 from agent.memory.recall_fast import search_local
@@ -153,6 +154,7 @@ class DialogueRecollection:
             owner_tags = scope_tags_from_entity_scopes([self.scope])
             results = [result for result in results if result.sensitivity == "normal" or owner_tags.intersection(result.tags)]
             results = boost_scope_matches(results, owner_tags)[:3]
+            results = await expand_note_hits(retriever._store, results, self.scope)
             return await deep_probe_hub._memory_deltas(results, retriever._store, "补充记忆")
 
         async def skills() -> list[RecallDelta]:

@@ -992,7 +992,7 @@ class HeartbeatEngine:
         for note in (expired[start:] + expired[:start])[:_ARCHIVE_MAX_PER_TICK]:
             self._event_archive_after = note.date
             try:
-                if not await archive_event_note(note, self.memory, reflect=self.mind.reflect if distill else None):
+                if not await archive_event_note(note, self.memory, distill=distill):
                     continue
                 hb_log.append_entry(f"[事件归档] {note.date}: 文件已删除")
                 log(f"过期日期便签已归档: {note.path}", tag="心跳")
