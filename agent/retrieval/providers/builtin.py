@@ -9,7 +9,7 @@ from typing import Any, Dict, Tuple
 
 from agent.retrieval.providers.base import Provider
 from core.network import ProxyMode
-from core.tool_errors import ErrorCause, error_from_exception, tool_error
+from core.tool_errors import ErrorCause, tool_error
 
 
 class BuiltinProvider(Provider):
@@ -43,7 +43,7 @@ class BuiltinProvider(Provider):
         )
 
     def error_response(self, exc: Exception, action: str, hint: str = "") -> str:
-        from agent.retrieval.fetcher import RobotsDisallowed
+        from agent.retrieval.fetcher import RobotsDisallowed, request_error
         if isinstance(exc, RobotsDisallowed):
             return tool_error(
                 str(exc),
@@ -51,4 +51,4 @@ class BuiltinProvider(Provider):
                 robots_disallowed=True,
                 hint="如需强制抓取可传 respect_robots=false，请自行确认合规性",
             )
-        return error_from_exception(exc, action=action, hint=hint or None)
+        return request_error(exc, action, hint=hint)

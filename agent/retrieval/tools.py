@@ -164,7 +164,7 @@ def web_fetch(
             proxy_mode=proxy_mode, respect_robots=respect_robots,
         )
     except Exception as e:
-        return selected.error_response(e, f"读取 {url}")
+        return selected.error_response(e, "读取网页")
 
     # 分块截断统一在工具层施加，与提供者无关
     content = str(result.get("content", ""))[start_index:]
@@ -500,9 +500,7 @@ def web_request(
         max_chars: 响应体最大字符数，默认 5000
         proxy_mode: system 按全局规则，direct 直连，proxy 使用全局代理，默认 system
     """
-    import httpx
-
-    from agent.retrieval.fetcher import fetch
+    from agent.retrieval.fetcher import fetch, request_error
     method = method.strip().upper()
     if method not in ("GET", "POST", "PUT", "DELETE", "PATCH"):
         return tool_error(f"不支持的方法: {method}", cause=ErrorCause.PARAM, retryable=False)
@@ -541,12 +539,8 @@ def web_request(
                 **payload,
             )
         return json.dumps(payload, ensure_ascii=False)
-    except httpx.TimeoutException as e:
-        return error_from_exception(e, action=f"请求 {url}")
-    except PermissionError as e:
-        return error_from_exception(e, action=f"请求 {url}")
     except Exception as e:
-        return error_from_exception(e, action=f"请求 {url}")
+        return request_error(e, "HTTP 请求", read_only=method == "GET")
 
 
 # ==================================================================

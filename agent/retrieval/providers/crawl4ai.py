@@ -69,10 +69,13 @@ class Crawl4AIProvider(SelfHostedProvider):
             raise ServiceError("Crawl4AI 未返回单页抓取结果", code="INVALID_RESPONSE", service_route=route)
         page = rows[0]
         status = page.get("status_code")
-        if page.get("success") is not True or (isinstance(status, int) and status >= 400):
+        status = status if isinstance(status, int) and 100 <= status <= 599 else None
+        if page.get("success") is not True or (status is not None and status >= 400):
             raise ServiceError(
-                f"目标页面抓取失败{f'（HTTP {status}）' if status else ''}", code="PAGE_FETCH_FAILED",
-                hint="核对页面地址和站点限制；浏览器渲染不能保证通过登录或风控校验",
+                f"目标页面抓取失败（HTTP {status}）" if status else "目标页面抓取失败（抓取服务未报告目标 HTTP 状态码）",
+                code="PAGE_FETCH_FAILED",
+                hint="结合目标状态码与浏览器错误详情检查页面或站点限制" if status else
+                     "查看浏览器错误详情，检查抓取服务到目标站点的 DNS、网络和代理配置",
                 target_status_code=status, service_route=route,
                 detail=sanitize_text(str(page.get("error_message") or ""))[:500],
             )

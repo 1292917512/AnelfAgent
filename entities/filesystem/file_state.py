@@ -143,12 +143,15 @@ def check_writable(path: str, content: str, scope: str = "") -> tuple[bool, str]
         )
     if not state.is_complete:
         next_char = 0
+        gap_end = len(content)
         for start, end in state.read_ranges:
             if start > next_char:
+                gap_end = start
                 break
             next_char = end
         return False, (
-            f'文件只被部分读取过。请用 read_file(offset_unit="char", offset={next_char + 1}, limit=4096) '
-            "继续读取原文件；已读范围会累计。"
+            f'文件只被部分读取过。下一段缺读第 {next_char + 1}–{gap_end} 字符（共 {gap_end - next_char} 字符）。'
+            f'从 read_file(offset_unit="char", offset={next_char + 1}) 接续；已展示范围会累计。'
+            "可按缺口和本轮输出预算调大 limit，若回执被截断则缩小窗口。"
         )
     return True, ""

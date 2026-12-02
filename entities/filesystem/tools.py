@@ -275,7 +275,7 @@ def _read_character_window(fp: str, content: str, start: int, limit: int) -> str
     numbered = _add_line_numbers(body, content.count("\n", 0, start) + 1)
     note = f"（字符窗口 {start + 1}-{end}，共 {len(content)} 字符；行号对应原文件，首尾行可能为片段"
     if end < len(content):
-        note += f'；继续 read_file(offset_unit="char", offset={end + 1}, limit={limit or _READ_CHAR_WINDOW})'
+        note += f'；继续 read_file(offset_unit="char", offset={end + 1})，limit 可按剩余字符数和输出预算调整'
     note += "）" if content else "；文件存在但内容为空）"
     return _read_receipt(fp, content, start, end, numbered, numbered + "\n" + note)
 

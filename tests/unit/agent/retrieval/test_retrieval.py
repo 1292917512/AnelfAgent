@@ -105,6 +105,19 @@ def fake_registry(monkeypatch: pytest.MonkeyPatch):
 
 
 class TestHttpRequestResults:
+    def test_dns_failure_stops_before_transport_and_is_reported_as_network(self, monkeypatch):
+        import socket
+        from unittest.mock import Mock
+
+        client = Mock()
+        monkeypatch.setattr("agent.retrieval.fetcher.ssrf_protection_enabled", lambda: True)
+        monkeypatch.setattr("socket.getaddrinfo", Mock(side_effect=socket.gaierror("unavailable")))
+        monkeypatch.setattr("core.network.network_client", client)
+        result = json.loads(retrieval_tools.web_fetch("https://example.test", provider="builtin"))
+        assert result["cause"] == "network" and "DNS" in result["error"]
+        assert "network_path" not in result and "status_code" not in result
+        client.assert_not_called()
+
     @pytest.mark.parametrize("status", [403, 404, 500])
     @pytest.mark.parametrize("tool_name", ["web_fetch", "extract_page_links"])
     def test_error_pages_are_not_reported_as_success(self, monkeypatch, status, tool_name):
@@ -117,7 +130,25 @@ class TestHttpRequestResults:
         options = {"provider": "builtin"} if tool_name == "web_fetch" else {}
         result = json.loads(getattr(retrieval_tools, tool_name)("https://example.test", **options))
         assert str(status) in extract_error_text(result)
+        assert result["status_code"] == status
         assert "content" not in result and "links" not in result
+
+    @pytest.mark.parametrize("tool_name", ["web_fetch", "web_request"])
+    def test_transport_error_shows_observed_route_without_fabricating_http_status(self, monkeypatch, tool_name):
+        import httpx
+
+        from agent.retrieval import fetcher
+
+        def fail(*args, **kwargs):
+            req = httpx.Request("GET", "https://example.test", extensions={"network_route": {"path": "proxy"}})
+            raise httpx.ProxyError("proxy handshake failed", request=req)
+
+        monkeypatch.setattr(fetcher, "fetch", fail)
+        options = {"provider": "builtin"} if tool_name == "web_fetch" else {"method": "POST"}
+        result = json.loads(getattr(retrieval_tools, tool_name)("https://example.test", **options))
+        assert result["cause"] == "network" and result["network_path"] == "proxy"
+        assert "ProxyError" in result["error"] and "status_code" not in result
+        assert ("写请求" in result["hint"]) == (tool_name == "web_request")
 
     @pytest.mark.parametrize("status", [200, 204, 400, 403, 404, 500])
     def test_http_status_and_body_reach_error_detection(self, monkeypatch, status):

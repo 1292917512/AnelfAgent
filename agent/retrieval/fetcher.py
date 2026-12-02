@@ -30,6 +30,43 @@ class RobotsDisallowed(Exception):
     """robots.txt 合规检查未通过。"""
 
 
+class PageHTTPError(RuntimeError):
+    """已收到目标响应，但其 HTTP 状态不允许提取成功正文。"""
+
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        super().__init__(f"读取网页失败（HTTP {status_code}）")
+
+
+def request_error(exc: Exception, action: str, *, read_only: bool = True, hint: str = "") -> str:
+    """呈现本机请求实际获得的状态或传输异常，路由信息取自失败的请求。"""
+    import httpx
+
+    from core.sanitizer import sanitize_text
+    from core.tool_errors import ErrorCause, error_from_exception, tool_error
+
+    if isinstance(exc, PageHTTPError):
+        status = exc.status_code
+        return tool_error(str(exc), status_code=status, code=f"HTTP_{status}", retryable=False, hint=hint or None,
+                          cause=ErrorCause.PERMISSION if status in (401, 403) else ErrorCause.NETWORK)
+    if not isinstance(exc, httpx.TransportError):
+        return error_from_exception(exc, action=action, hint=hint or None)
+    try:
+        route = exc.request.extensions.get("network_route", {})
+    except RuntimeError:  # 第三方传输层可能没有把原请求附到异常。
+        route = {}
+    path = route.get("path") if isinstance(route, dict) else None
+    hint = hint or "结合异常类型检查网络连接、目标服务与适用的代理配置。"
+    if not read_only:
+        hint += "写请求的结果未知，请先核验是否生效。"
+    return tool_error(
+        f"{action}失败（{type(exc).__name__}）：{sanitize_text(str(exc))[:240] or '未取得完整响应'}",
+        cause=ErrorCause.TIMEOUT if isinstance(exc, httpx.TimeoutException) else ErrorCause.NETWORK,
+        retryable=False, hint=hint, network_path=path if path in ("direct", "proxy") else None,
+        outcome="unknown",
+    )
+
+
 def ssrf_protection_enabled() -> bool:
     """SSRF 防护开关（retrieval_ssrf_protection，默认开）。"""
     try:
@@ -43,6 +80,9 @@ def check_ssrf_url(url: str) -> Optional[str]:
 
     Returns:
         拦截原因，未拦截返回 None
+
+    Raises:
+        ConnectionError: 本机 DNS 查询失败，当前地址无法完成校验。
     """
     import ipaddress
     import socket
@@ -52,8 +92,8 @@ def check_ssrf_url(url: str) -> Optional[str]:
         return "URL 缺少主机名"
     try:
         infos = socket.getaddrinfo(host, None)
-    except Exception as e:
-        return f"DNS 解析失败: {host}: {e}"
+    except OSError as exc:
+        raise ConnectionError(f"本机 DNS 解析失败：{host}（{exc}），未能校验当前地址") from exc
     for info in infos:
         ip_str = info[4][0]
         try:
@@ -214,7 +254,7 @@ def read_page(
     _status, final_url, content_type, body = fetch(
         url, timeout=float(timeout), proxy_mode=proxy_mode)
     if _status >= 400:
-        raise RuntimeError(f"读取网页失败（HTTP {_status}）: {final_url}")
+        raise PageHTTPError(_status)
 
     if "application/json" in content_type or extract_mode == "raw":
         return {

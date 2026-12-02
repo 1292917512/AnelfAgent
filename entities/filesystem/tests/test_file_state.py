@@ -68,7 +68,8 @@ class TestCheckWritable:
         file_state.record_read("/a", "a\nb\nc", read_ranges=((4, 5),))
         assert "offset=1" in file_state.check_writable("/a", "a\nb\nc")[1]
         file_state.record_read("/a", "a\nb\nc", read_ranges=((0, 2),))
-        assert "offset=3" in file_state.check_writable("/a", "a\nb\nc")[1]
+        gap = file_state.check_writable("/a", "a\nb\nc")[1]
+        assert "offset=3" in gap and "3–4 字符" in gap and "limit=4096" not in gap
         file_state.record_read("/a", "a\nb\nc", read_ranges=((2, 5),))
         assert file_state.check_writable("/a", "a\nb\nc")[0]
         file_state.record_read("/a", "a\nb\nc", read_ranges=((2, 4),))

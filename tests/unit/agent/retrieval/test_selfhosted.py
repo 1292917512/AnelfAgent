@@ -100,6 +100,7 @@ def test_browser_payload_and_bounded_tool_result(service_settings, wire):
 
 @pytest.mark.parametrize("page,code", [
     ({"success": False, "status_code": 412, "error_message": "rejected"}, "PAGE_FETCH_FAILED"),
+    ({"success": False, "status_code": 0, "error_message": "navigation timeout"}, "PAGE_FETCH_FAILED"),
     ({"success": True, "status_code": 404, "markdown": "error page"}, "PAGE_FETCH_FAILED"),
     ({"success": True, "status_code": 200, "markdown": {"raw_markdown": ""}}, "EMPTY_CONTENT"),
 ])
@@ -109,6 +110,9 @@ def test_browser_failure_is_not_successful_content(service_settings, wire, page,
     result = json.loads(tools.web_crawl("https://example.org"))
     assert result["code"] == code and "content" not in result
     assert result["service_route"]["path"] == "direct"
+    if page.get("status_code") == 0:
+        assert "未报告目标 HTTP 状态码" in result["error"]
+        assert "target_status_code" not in result and result["detail"] == "navigation timeout"
 
 
 @pytest.mark.parametrize("status", [302, 401, 403, 404, 500])
