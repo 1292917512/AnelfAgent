@@ -80,9 +80,8 @@ config/introspection/
 config/memory/
 config/config/
 
-# === Personal tasks (keep memory_consolidation.json as example) ===
+# === Personal tasks ===
 config/tasks/*
-!config/tasks/memory_consolidation.json
 
 # === Personal personas (default.json is the template) ===
 config/personas/mengli.json
