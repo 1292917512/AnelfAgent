@@ -87,13 +87,29 @@ class TestHistoryStore:
         # 再次清理：无记录返回 False
         assert task_history.clear_history("t5") is False
 
-    def test_corrupt_file_treated_as_empty_then_self_heals(self, tmp_path) -> None:
+    def test_corrupt_history_preserved_until_repaired_then_pending_record_flushed(self, tmp_path) -> None:
         path = tmp_path / "task_history.json"
         path.write_text("{not json", encoding="utf-8")
-        assert task_history.get_history("t6") == []
-
-        assert _record("t6", 1.0)
+        assert not _record("t6", 1.0)
+        with pytest.raises(ValueError):
+            task_history.get_last_settled_runs()
+        assert path.read_text("utf-8") == "{not json"
+        path.write_text("{}", encoding="utf-8")
+        assert task_history.get_last_settled_runs() == {"t6": 1.0}
         assert len(task_history.get_history("t6")) == 1
+
+    def test_ambiguous_replace_is_reconciled_without_duplicate_record(self, monkeypatch):
+        write = task_history.atomic_write_text
+
+        def write_then_fail(path, content):
+            write(path, content)
+            raise OSError("lost acknowledgement")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(task_history, "atomic_write_text", write_then_fail)
+            assert not _record("patrol", 20.0)
+        assert task_history.get_last_settled_runs() == {"patrol": 20.0}
+        assert len(task_history.get_history("patrol")) == 1
 
     def test_persistence_round_trip(self, tmp_path) -> None:
         _record("t7", 42.0)

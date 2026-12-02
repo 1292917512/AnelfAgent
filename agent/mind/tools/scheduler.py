@@ -9,6 +9,9 @@ PARAM 错误，不静默回退），缺省走当前会话上下文推断；任�
 上下文中设定提醒必须显式指定目标，否则明确报错而非碰运气。
 
 通过 deferred_tool 模式注册（group="thinking"），bootstrap 阶段激活。
+
+Model Experience：存储失败经工具回执告知模型；成功路径 token 不变，
+错误只占用本轮工具结果，稳定前缀不受影响。
 """
 
 from __future__ import annotations
@@ -21,10 +24,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from core.async_helper import spawn
+from agent.mind import reminder_store
+from core.async_helper import finish_owned, spawn
 from core.log import log
 from core.path import ConfigPaths
-from core.tool_errors import ErrorCause, tool_error
+from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
 from .ports import mind_port
@@ -165,33 +169,8 @@ def _reminders_path() -> Path:
     return Path(ConfigPaths.REMINDERS)
 
 
-# 提醒文件读-改-写串行锁：心跳 tick 的 check_due 与回复周期的
-# schedule/cancel 可能并发，无锁的 load→改→save 会互相覆盖丢更新
-_reminders_lock = asyncio.Lock()
-
-
 def _load_reminders() -> List[Dict[str, Any]]:
-    p = _reminders_path()
-    if not p.exists():
-        return []
-    try:
-        data = json.loads(p.read_text("utf-8"))
-        return list(data.get("reminders", []))
-    except Exception as exc:
-        log(f"提醒列表加载失败: {exc}", "WARNING", tag="调度")
-        return []
-
-
-def _save_reminders(reminders: List[Dict[str, Any]]) -> None:
-    p = _reminders_path()
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(
-            json.dumps({"reminders": reminders}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception as exc:
-        log(f"提醒列表保存失败: {exc}", "ERROR", tag="调度")
+    return reminder_store.load(_reminders_path())
 
 
 def _current_scope() -> str:
@@ -225,35 +204,22 @@ async def add_reminder(
         "channel": channel,
         "created_ts": time.time(),
     }
-    async with _reminders_lock:
-        reminders = await asyncio.to_thread(_load_reminders)
-        reminders.append(reminder)
-        await asyncio.to_thread(_save_reminders, reminders)
+    await asyncio.to_thread(reminder_store.append, _reminders_path(), reminder)
     return reminder
 
 
 async def remove_reminder(reminder_id: str) -> bool:
     """按 id 删除一条未触发提醒（模块级复用入口），返回是否存在。"""
-    async with _reminders_lock:
-        reminders = await asyncio.to_thread(_load_reminders)
-        kept = [r for r in reminders if r["id"] != reminder_id]
-        if len(kept) == len(reminders):
-            return False
-        await asyncio.to_thread(_save_reminders, kept)
-    return True
+    removed = await asyncio.to_thread(reminder_store.take, _reminders_path(), lambda r: r["id"] == reminder_id)
+    return bool(removed)
 
 
 async def remove_scope_reminders(scopes: set[str]) -> int:
     """取消指定会话尚未触发的提醒，读写与心跳检查共用同一把锁。"""
     if not scopes:
         return 0
-    async with _reminders_lock:
-        reminders = await asyncio.to_thread(_load_reminders)
-        kept = [r for r in reminders if r.get("scope") not in scopes]
-        removed = len(reminders) - len(kept)
-        if removed:
-            await asyncio.to_thread(_save_reminders, kept)
-    return removed
+    removed = await asyncio.to_thread(reminder_store.take, _reminders_path(), lambda r: r.get("scope") in scopes)
+    return len(removed)
 
 
 def _parse_run_at(run_at: str) -> Optional[float]:
@@ -325,9 +291,10 @@ async def schedule_reminder(
     if err:
         return err
 
-    reminder = await add_reminder(
-        note, run_at_ts, target, _channel_for_scope(target, mind.pfc),
-    )
+    try:
+        reminder = await add_reminder(note, run_at_ts, target, _channel_for_scope(target, mind.pfc))
+    except (OSError, ValueError) as exc:
+        return error_from_exception(exc, action="保存定时提醒", hint="请检查提醒文件内容与存储卷状态")
 
     run_at_str = datetime.fromtimestamp(run_at_ts).strftime("%Y-%m-%d %H:%M:%S")
     log(f"定时提醒已创建: id={reminder['id']} run_at={run_at_str} scope={target} note={note[:50]}", tag="调度")
@@ -348,7 +315,10 @@ async def schedule_reminder(
 )
 async def list_reminders() -> str:
     """列出所有未触发的定时提醒（含提醒 ID、触发时间、内容）。"""
-    reminders = await asyncio.to_thread(_load_reminders)
+    try:
+        reminders = await asyncio.to_thread(_load_reminders)
+    except (OSError, ValueError) as exc:
+        return error_from_exception(exc, action="读取定时提醒")
     items = [{
         "id": r["id"],
         "note": r["note"],
@@ -368,7 +338,11 @@ async def cancel_reminder(reminder_id: str) -> str:
     Args:
         reminder_id: 提醒 ID（通过 list_reminders 获取）
     """
-    if not await remove_reminder(reminder_id):
+    try:
+        removed = await remove_reminder(reminder_id)
+    except (OSError, ValueError) as exc:
+        return error_from_exception(exc, action="取消定时提醒")
+    if not removed:
         return tool_error(f"提醒不存在: {reminder_id}", cause=ErrorCause.NOT_FOUND, retryable=False)
     log(f"定时提醒已取消: id={reminder_id}", tag="调度")
     return json.dumps({"ok": True, "message": f"提醒 {reminder_id} 已取消"}, ensure_ascii=False)
@@ -383,26 +357,31 @@ async def check_due_reminders() -> int:
         return 0
 
     now = time.time()
-    async with _reminders_lock:
-        reminders = await asyncio.to_thread(_load_reminders)
-        due = [r for r in reminders if r.get("run_at_ts", 0) <= now]
-        if not due:
-            return 0
-        kept = [r for r in reminders if r.get("run_at_ts", 0) > now]
-        await asyncio.to_thread(_save_reminders, kept)
+    path = _reminders_path()
+    reminders = await asyncio.to_thread(reminder_store.load, path)
+    fired = 0
+    for row in reminders:
+        if row["run_at_ts"] <= now:
+            # 取消只在两条交接之间生效；并发取消提醒或另一 tick 已领走时跳过。
+            handoff = asyncio.create_task(_dispatch_due(path, row["id"], now))
+            fired += await finish_owned(handoff)
+    return fired
 
-    for r in due:
-        scope = r.get("scope", "")
-        if not scope:
-            continue
-        prompt = (
-            f"[定时提醒] 你之前设定的定时提醒到期：{r.get('note', '')}"
-            "。请执行提醒内容并告知用户（如需最新信息请先搜索）。"
-        )
-        await mind_port.get().pfc.enqueue_reply(
-            scope, r.get("channel", ""), f"定时提醒: {r.get('note', '')[:80]}", prompt,
-        )
-        log(f"定时提醒到期触发: id={r.get('id')} scope={scope} note={r.get('note', '')[:50]}", tag="调度")
 
-    mind_port.get().driver.request_cycle()
-    return len(due)
+async def _dispatch_due(path: Path, reminder_id: str, now: float) -> bool:
+    claimed = await asyncio.to_thread(
+        reminder_store.take, path, lambda r: r["id"] == reminder_id and r["run_at_ts"] <= now,
+    )
+    if not claimed:
+        return False
+    reminder = claimed[0]
+    scope = reminder.get("scope", "")
+    if not scope:
+        return False
+    note = reminder.get("note", "")
+    prompt = f"[定时提醒] 你之前设定的定时提醒到期：{note}。请执行提醒内容并告知用户（如需最新信息请先搜索）。"
+    mind = mind_port.get()
+    await mind.pfc.enqueue_reply(scope, reminder.get("channel", ""), f"定时提醒: {note[:80]}", prompt)
+    mind.driver.request_cycle()
+    log(f"定时提醒到期触发: id={reminder_id} scope={scope}", tag="调度")
+    return True

@@ -187,6 +187,29 @@ class TestScheduledDedupByHistory:
         assert await engine.tick() == ["a"]
         assert await engine.tick() == []
 
+    async def test_storage_failure_retries_history_without_repeating_task(self, monkeypatch) -> None:
+        engine = _make_engine([TaskSchedule(task_name="a", mode=ScheduleMode.SCHEDULED, schedule_times=_DUE_TIMES)],
+                              {"a": _task("a")}, monkeypatch)
+        runs = 0
+
+        async def run(task, entity, **kwargs):
+            nonlocal runs
+            runs += 1
+            assert not task_history.record_execution("a", started_at=time.time(), duration_ms=1,
+                                                     status="success", trigger="scheduled")
+            return _result("a")
+
+        def fail_write(*args):
+            raise OSError("read-only storage")
+
+        engine.executor.run = run
+        with monkeypatch.context() as patch:
+            patch.setattr(task_history, "atomic_write_text", fail_write)
+            assert await engine.tick() == ["a"]
+            assert await engine.tick() == []
+        assert await engine.tick() == []
+        assert runs == 1 and len(task_history.get_history("a")) == 1
+
     async def test_error_record_does_not_count_as_ran(self, monkeypatch) -> None:
         """今日只有失败记录 → 保留重试（at-least-once），调度照常触发。"""
         schedules = [TaskSchedule(task_name="a", mode=ScheduleMode.SCHEDULED, schedule_times=_DUE_TIMES)]

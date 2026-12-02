@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -50,6 +52,60 @@ async def test_cancel_scope_reminders_preserves_other_conversations() -> None:
         await scheduler.add_reminder("待办", time.time() + 600, scope)
     assert await scheduler.remove_scope_reminders({"group_minecraft:local", "user_minecraft:local/Alice"}) == 2
     assert {r["scope"] for r in scheduler._load_reminders()} == {"group_minecraft:other", "user_qq:123"}
+
+
+async def test_failed_storage_neither_confirms_nor_dispatches_until_recovery(monkeypatch, _reminders_file):
+    scope = "user_qq:123"
+    pfc = SimpleNamespace(enqueue_reply=AsyncMock(), get_adapter_key=lambda _: "qq")
+    driver = SimpleNamespace(request_cycle=Mock())
+    _wire_mind(SimpleNamespace(pfc=pfc, driver=driver))
+    try:
+        due = await scheduler.add_reminder("已到期", time.time() - 1, scope)
+        original = _reminders_file.read_bytes()
+
+        def fail(*args):
+            raise PermissionError("storage read only")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(scheduler.reminder_store, "atomic_write_text", fail)
+            assert "error" in json.loads(await scheduler.schedule_reminder("新提醒", delay_seconds=60, scope=scope))
+            assert "error" in json.loads(await scheduler.cancel_reminder(due["id"]))
+            with pytest.raises(PermissionError):
+                await scheduler.check_due_reminders()
+            pfc.enqueue_reply.assert_not_awaited()
+            assert _reminders_file.read_bytes() == original
+        assert await scheduler.check_due_reminders() == 1
+        assert await scheduler.check_due_reminders() == 0
+        pfc.enqueue_reply.assert_awaited_once()
+        driver.request_cycle.assert_called_once()
+    finally:
+        mind_port.unbind()
+
+
+async def test_cancelled_tick_finishes_claimed_handoff_and_preserves_other_due_items():
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def enqueue(*args):
+        entered.set()
+        await release.wait()
+
+    _wire_mind(SimpleNamespace(pfc=SimpleNamespace(enqueue_reply=enqueue), driver=SimpleNamespace(request_cycle=Mock())))
+    try:
+        for note in ("first", "second"):
+            await scheduler.add_reminder(note, time.time() - 1, "user_qq:123")
+        tick = asyncio.create_task(scheduler.check_due_reminders())
+        async with asyncio.timeout(3):
+            await entered.wait()
+            tick.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await tick
+        assert [r["note"] for r in scheduler._load_reminders()] == ["second"]
+        assert await scheduler.check_due_reminders() == 1
+    finally:
+        release.set()
+        mind_port.unbind()
 
 
 @pytest.mark.asyncio

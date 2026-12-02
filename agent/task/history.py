@@ -4,17 +4,19 @@
 不放 config/tasks/ —— 那里的 *.json 会被任务注册表当作定义文件扫描）。
 
 写入方唯一：TaskExecutor.run 的各终态路径（tick 调度与手动触发共用该汇聚点），
-记录失败仅记日志，绝不影响任务执行主流程；读取方为心跳调度（"今日已跑"判据）、
+写入失败的终态留在当前进程待提交，下次写入或定时槽核验只重试存储；
+读取方为心跳调度（"今日已跑"判据）、
 Web（services.task）与 AI（list_tasks 概览 / task_history 明细），均为只读消费。
 
 本模块同时是调度去重的事实源：记录在任务终态即原子落盘，先于任何调度侧记账，
-进程重启/崩溃/取消都不会丢失"已完成"这一事实。
+重启后的去重依据为已经成功提交的记录。
 """
 
 from __future__ import annotations
 
 import json
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Set
 
@@ -43,6 +45,8 @@ _ERROR_MAX_CHARS = 300
 
 # 进程内锁：读写互斥（执行路径已由引擎锁串行化，此为防御性兜底）
 _LOCK = threading.Lock()
+# 暂存的终态与正式文件共用保留上限，按数据卷隔离；只在持有 _LOCK 时访问。
+_pending: dict[Path, dict[str, list[dict[str, Any]]]] = {}
 
 
 def _history_path() -> Path:
@@ -53,29 +57,39 @@ def _max_records() -> int:
     return max(1, get_config_int("task_history_max_records", 5))
 
 
-def _load_all() -> Dict[str, List[Dict[str, Any]]]:
-    """读取全部历史（文件缺失/损坏返回空表，损坏不阻断后续覆写自愈）。"""
-    path = _history_path()
-    if not path.is_file():
-        return {}
+def _load_all(path: Path) -> Dict[str, List[Dict[str, Any]]]:
+    """只有文件尚未建立时才按空表处理，读取故障不能作为重跑依据。"""
     try:
         data = json.loads(path.read_text("utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
-        log(f"任务执行历史读取失败（按空处理）: {exc}", "WARNING", tag="任务")
+    except FileNotFoundError:
         return {}
-    if not isinstance(data, dict):
-        return {}
-    return {
-        str(name): [r for r in records if isinstance(r, dict)]
-        for name, records in data.items()
-        if isinstance(records, list)
-    }
+    if not isinstance(data, dict) or not all(
+        isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+        for rows in data.values()
+    ):
+        raise ValueError("任务执行历史格式无效")
+    return data
 
 
-def _save_all(data: Dict[str, List[Dict[str, Any]]]) -> None:
-    path = _history_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _save_all(path: Path, data: Dict[str, List[Dict[str, Any]]]) -> None:
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _flush_and_load(path: Path) -> Dict[str, List[Dict[str, Any]]]:
+    """在历史锁内合并未提交终态；发布成功后才释放其内存副本。"""
+    data = _load_all(path)
+    pending = _pending.get(path)
+    if pending:
+        cap = _max_records()
+        for name, batch in pending.items():
+            previous = data.get(name, [])
+            # 网络文件系统可能在替换已生效后才向调用方返回错误。
+            seen = {r.get("record_id") for r in previous}
+            combined = previous + [r for r in batch if r["record_id"] not in seen]
+            data[name] = combined[-cap:]
+        _save_all(path, data)
+        del _pending[path]
+    return data
 
 
 def _normalize_record(
@@ -118,25 +132,26 @@ def record_execution(
     )
     if artifacts:
         record.update(artifacts=artifacts, artifact_scope=artifact_scope)
+    record["record_id"] = uuid.uuid4().hex
     try:
         with _LOCK:
-            data = _load_all()
-            records = data.setdefault(task_name, [])
+            path = _history_path()
+            records = _pending.setdefault(path, {}).setdefault(task_name, [])
             records.append(record)
-            cap = _max_records()
-            if len(records) > cap:
-                data[task_name] = records[-cap:]
-            _save_all(data)
+            del records[:-_max_records()]
+            _flush_and_load(path)
         return True
     except Exception as exc:
-        log(f"任务执行历史写入失败 [{task_name}]: {exc}", "WARNING", tag="任务")
+        log(f"任务 [{task_name}] 终态尚未持久化，等待补写历史: {exc}", "WARNING", tag="任务")
         return False
 
 
 def get_history(task_name: str) -> List[Dict[str, Any]]:
     """读取指定任务的执行记录（新→旧排序；无记录返回空列表）。"""
     with _LOCK:
-        records = list(_load_all().get(task_name, []))
+        records = _load_all(_history_path()).get(task_name, [])
+    for row in records:
+        row.pop("record_id", None)
     records.reverse()
     return records
 
@@ -147,7 +162,7 @@ def get_last_settled_runs() -> Dict[str, float]:
     incomplete 只说明本次尝试的结果未确认，不表示成功；完整进展和原因在执行记录中。
     """
     with _LOCK:
-        data = _load_all()
+        data = _flush_and_load(_history_path())
     runs: Dict[str, float] = {}
     for name, records in data.items():
         for record in reversed(records):
@@ -162,7 +177,7 @@ def get_last_settled_runs() -> Dict[str, float]:
 def get_summary() -> Dict[str, Dict[str, Any]]:
     """全部任务的最近一次执行概况：{任务名: {started_at/duration_ms/status/trigger}}。"""
     with _LOCK:
-        data = _load_all()
+        data = _load_all(_history_path())
     summary: Dict[str, Dict[str, Any]] = {}
     for name, records in data.items():
         if not records:
@@ -181,11 +196,12 @@ def clear_history(task_name: str) -> bool:
     """清除指定任务的执行历史（任务删除时调用，防同名重建后残留误导）。"""
     try:
         with _LOCK:
-            data = _load_all()
+            path = _history_path()
+            data = _flush_and_load(path)
             if task_name not in data:
                 return False
             del data[task_name]
-            _save_all(data)
+            _save_all(path, data)
         return True
     except Exception as exc:
         log(f"任务执行历史清理失败 [{task_name}]: {exc}", "WARNING", tag="任务")
@@ -202,13 +218,14 @@ def prune_orphans(valid_names: Set[str]) -> List[str]:
     """
     try:
         with _LOCK:
-            data = _load_all()
+            path = _history_path()
+            data = _flush_and_load(path)
             stale = [name for name in data if name not in valid_names]
             if not stale:
                 return []
             for name in stale:
                 del data[name]
-            _save_all(data)
+            _save_all(path, data)
         return stale
     except Exception as exc:
         log(f"任务执行历史对账清理失败: {exc}", "WARNING", tag="任务")

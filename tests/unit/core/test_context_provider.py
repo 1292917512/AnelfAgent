@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 
@@ -340,6 +341,46 @@ class TestLastContentExposure:
 
 class TestFreshCollect:
     """collect 的实时语义：首次/过期即内联重收，新鲜窗口内复用缓存。"""
+
+    @pytest.mark.parametrize("threaded", [False, True])
+    async def test_late_provider_isolated_until_its_real_work_exits(self, monkeypatch, threaded):
+        monkeypatch.setattr("core.context_provider._PROVIDE_TIMEOUT_SECONDS", 0.05)
+        release, thread_release = asyncio.Event(), threading.Event()
+        calls: list[str] = []
+
+        def sync(scope: str) -> str:
+            calls.append(scope)
+            if scope == "slow":
+                thread_release.wait(3)
+            return scope
+
+        async def asynchronous(scope: str) -> str:
+            calls.append(scope)
+            if scope == "slow":
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    await release.wait()
+            return scope
+
+        source = ProviderMeta(name="isolated", provide_fn=sync if threaded else asynchronous)
+        ContextProviderRegistry.register(source)
+        _register("healthy")
+        try:
+            for _ in range(2):
+                clips, _ = await asyncio.wait_for(ContextProviderRegistry.collect("slow", fresh=True), 2)
+                assert [clip.source for clip in clips] == ["healthy"]
+            assert calls == ["slow"]
+            clips, _ = await ContextProviderRegistry.collect("other", fresh=True)
+            assert [clip.text for clip in clips if clip.source == "isolated"] == ["other"]
+        finally:
+            thread_release.set()
+            release.set()
+        async with asyncio.timeout(2):
+            while not source.execution.available("slow"):
+                await asyncio.sleep(0.001)
+        clips, _ = await ContextProviderRegistry.collect("slow", fresh=True)
+        assert [clip.text for clip in clips if clip.source == "isolated"] == ["slow"]
 
     async def test_first_collect_returns_content_immediately(self) -> None:
         """首次调用即返回内容（不再滞后一轮返回空）。"""

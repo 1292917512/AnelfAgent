@@ -7,9 +7,11 @@ Token：冷却判定不调用模型，减少重复反思。
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 from core.config import get_config_int, register_configs_safe
+from core.log import log
 
 from .history import get_history
 
@@ -33,11 +35,25 @@ def last_reflection_time() -> float:
     return max((float(r.get("started_at") or 0) for r in get_history(SELF_REFLECTION_TASK)), default=0.0)
 
 
+async def observed_reflection_time() -> float:
+    """态势只展示已知的反思时间，存储暂不可用时仍允许回复用户。"""
+    try:
+        return await asyncio.to_thread(last_reflection_time)
+    except (ValueError, OSError) as exc:
+        log(f"反思时间暂不可读: {exc}", "WARNING", tag="任务")
+        return 0.0
+
+
 def reflection_cooldown_reason() -> str:
     """冷却中返回原因，否则返回空串；在任务认领处统一检查。"""
     minutes = max(0, get_config_int("reflection_cooldown_minutes", 30))
-    last = last_reflection_time()
+    if not minutes:
+        return ""
+    try:
+        last = last_reflection_time()
+    except (ValueError, OSError):
+        return "执行历史暂不可读，无法核验反思冷却"
     elapsed = max(0.0, (time.time() - last) / 60)
-    if minutes and last > 0 and elapsed < minutes:
+    if last > 0 and elapsed < minutes:
         return f"反思冷却中：距上次尝试 {elapsed:.0f} 分钟，最小间隔 {minutes} 分钟"
     return ""

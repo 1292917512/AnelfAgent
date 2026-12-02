@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -217,7 +218,7 @@ async def reload_heartbeat_config() -> Dict[str, str]:
 @router.get("/heartbeat/status")
 async def get_heartbeat_status() -> Dict[str, Any]:
     """返回心跳引擎运行状态。"""
-    return _heartbeat_svc.get_status()
+    return await asyncio.to_thread(_heartbeat_svc.get_status)
 
 
 @router.post("/heartbeat/trigger")
@@ -238,7 +239,7 @@ async def trigger_heartbeat() -> Dict[str, str]:
 @router.get("/tasks")
 async def list_tasks() -> List[Dict[str, Any]]:
     """列出所有任务单元（config/tasks/**/*.json，递归子目录）。"""
-    return _task_svc.list_tasks()
+    return await asyncio.to_thread(_task_svc.list_tasks)
 
 
 @router.get("/tasks/{name}")
@@ -338,4 +339,4 @@ async def trigger_task(name: str, folder: str = Query("")) -> Dict[str, str]:
 @router.get("/tasks/{name}/history")
 async def get_task_history(name: str) -> List[Dict[str, Any]]:
     """读取指定任务的执行历史（新→旧，最近 N 条）。"""
-    return _task_svc.get_task_history(name)
+    return await asyncio.to_thread(_task_svc.get_task_history, name)

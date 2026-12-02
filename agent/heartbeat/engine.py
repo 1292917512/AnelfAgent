@@ -419,6 +419,12 @@ class HeartbeatEngine:
         # 事故）。让路语义与心跳忙碌延后一致：不递增任何计数器，回复收尾后的
         # 下个 tick 自然补跑（调度层防线；出站层见
         # agent/channel/outbound_guard.py）。
+        good_runs: dict[str, float] | None = None
+        if not self.mind.is_reply and any(s.mode == ScheduleMode.SCHEDULED for s in self.config.task_schedules):
+            try:
+                good_runs = await asyncio.to_thread(task_history.get_last_settled_runs)
+            except (OSError, ValueError) as exc:
+                log(f"定时任务暂缓：无法确认执行历史，下次心跳重新核验: {exc}", "WARNING", tag="心跳")
         if self.mind.is_reply:
             log("回复进行中，本 tick 不启动任务（维护照常）", "DEBUG", tag="心跳")
             return executed
@@ -429,9 +435,6 @@ class HeartbeatEngine:
         # 计数器脏标记：无 heartbeat/idle 模式调度且未执行任务时跳过落盘
         dirty = False
         today_str = datetime.now().strftime("%Y-%m-%d")
-        # 各任务最近一次非失败执行时间戳（槽位去重事实源，首个 scheduled
-        # 调度评估时惰性加载一次，本 tick 内共用）
-        good_runs: Optional[Dict[str, float]] = None
 
         for idx, schedule in enumerate(self.config.task_schedules):
             task = self.task_registry.get(schedule.task_name)
@@ -466,7 +469,7 @@ class HeartbeatEngine:
                 if self._task_giveup_dates.get(schedule.task_name) == today_str:
                     continue
                 if good_runs is None:
-                    good_runs = task_history.get_last_settled_runs()
+                    continue
                 last_good_ts = good_runs.get(schedule.task_name, 0.0)
                 if self._is_scheduled_now(schedule.schedule_times, last_good_ts) and pending_task is None:
                     pending_task = task
@@ -905,7 +908,7 @@ class HeartbeatEngine:
 
             all_tasks = self.task_registry.list_all()
             enabled_count = sum(1 for t in all_tasks if t.enabled)
-            last_runs = task_history.get_summary()
+            last_runs = await asyncio.to_thread(task_history.get_summary)
 
             interval = current_interval_seconds()
             schedule_count = sum(

@@ -45,9 +45,13 @@ def create_application(args: argparse.Namespace) -> Application:
     async def init_foundation() -> None:
         """初始化配置中心并开启文件日志。"""
         from core.async_helper import register_shared_executor
+        from core.lifecycle import Lifecycle
+        from core.loop_monitor import LoopMonitor
         if cli_mode:
             os.environ["ANELF_CLI_ENABLED"] = "true"
         register_shared_executor()
+        monitor = LoopMonitor()
+        Lifecycle.register("event_loop_monitor", monitor, on_start=monitor.start, cleanup=monitor.stop)
         ConfigManager.initialize()
         enable_file_logging()
 

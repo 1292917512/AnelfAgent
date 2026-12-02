@@ -1,6 +1,6 @@
 """上下文提供者注册表 — 实体向 PFC volatile 层注入实时数据。
 
-设计哲学：provider 是自治生产者，快照必须零 I/O 读内存（1s 硬超时兜底）；
+设计哲学：provider 是自治生产者，快照应优先读内存（整批共用 1s 等待预算）；
 消费方（think_loop 每轮发送组装）经 collect() 取**当前最新**快照——缓存
 超过新鲜度阈值即内联并发重收（成本有界），保证时间类实时信息逐轮新鲜。
 
@@ -34,17 +34,17 @@ Model Experience：
 from __future__ import annotations
 
 import asyncio
-import inspect
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.log import log
+from core.provider_deadline import ProviderExecution
 
 # collect() 与 get_status() 共用的默认 token 预算
 DEFAULT_COLLECT_BUDGET = 8000
-# 单个 provider 快照的采集超时（秒）
+# 同批 provider 共用的等待预算（秒），由运行中的事件循环执行。
 _PROVIDE_TIMEOUT_SECONDS = 1.0
 # 快照新鲜度阈值（秒）：collect 时缓存超过该时长即内联并发重收，
 # 保证时间等实时信息逐轮新鲜；阈值内复用缓存避免单轮内重复收集
@@ -179,6 +179,7 @@ class ProviderMeta:
     retention_priority: int = 50
     accepts_focus: bool = False
     """提供者显式声明接受第二个参数，即当前问题的文本。"""
+    execution: ProviderExecution = field(default_factory=ProviderExecution, init=False, repr=False, compare=False)
 
 
 # ======================================================================
@@ -266,9 +267,8 @@ class ContextProviderRegistry:
     ) -> Tuple[List[VolatileClip], List[ProviderMetric]]:
         """返回当前最新快照；缓存超过新鲜度阈值时内联并发重收。
 
-        provider 契约是零 I/O 读内存快照（_safe_provide 有 1s 硬超时且
-        并发执行），内联重收成本有界（通常亚毫秒）——时间等实时信息因此
-        逐轮新鲜，不再滞后一轮。同 scope 并发调用经 inflight 去重。
+        并发采集共享截止时刻，到期只接纳已取得的快照。同 scope 的普通
+        请求经 inflight 去重，独立轮次保留自己的上下文变量。
 
         Args:
             scope: 当前对话 scope（用于过滤）。
@@ -318,17 +318,16 @@ class ContextProviderRegistry:
     async def _collect_background(cls, scope: str, budget: int, focus: str = "") -> Tuple[List[VolatileClip], List[ProviderMetric]]:
         """收集一轮所有匹配 scope 的 provider 快照并写入缓存。
 
-        全部 provider 并发采集（各自 1s 硬超时，总耗时有界 ≈1s），
-        结果按注册优先级顺序拼装。任何异常记 DEBUG 不抛出。
+        全部 provider 并发采集，慢项的取消与收尾不占用本轮等待预算。
+        结果按注册优先级顺序拼装。
         """
         try:
             metas = [
                 meta for meta in cls.get_all()
                 if cls.is_active(meta) and cls._match_scope(meta.scope_filter, scope)
             ]
-            results = await asyncio.gather(
-                *(cls._safe_provide(meta, scope, focus) for meta in metas)
-            )
+            deadline = asyncio.get_running_loop().time() + _PROVIDE_TIMEOUT_SECONDS
+            results = await asyncio.gather(*(cls._safe_provide(meta, scope, focus, deadline) for meta in metas))
 
             clips: List[VolatileClip] = []
             metrics: List[ProviderMetric] = []
@@ -418,7 +417,8 @@ class ContextProviderRegistry:
         cls,
         meta: ProviderMeta,
         scope: str,
-        focus: str = "",
+        focus: str,
+        deadline: float,
     ) -> Optional[Tuple[ProviderSnapshot, float]]:
         """安全调用 provider 的 provide()，超时/异常静默跳过。
 
@@ -426,6 +426,8 @@ class ContextProviderRegistry:
             (snapshot, cost_ms) 或 None。
         """
         start = time.perf_counter()
+        if not meta.execution.available(scope):
+            return None
         try:
             if meta.instance is not None:
                 # 类模式：调用实例的 provide 方法
@@ -439,18 +441,12 @@ class ContextProviderRegistry:
                 return None
 
             args = (scope, focus) if meta.accepts_focus else (scope,)
-            if asyncio.iscoroutinefunction(provide):
-                result = await asyncio.wait_for(provide(*args), timeout=_PROVIDE_TIMEOUT_SECONDS)
-            else:
-                # 同步 provider 在线程中执行，避免阻塞事件循环
-                result = await asyncio.wait_for(
-                    asyncio.to_thread(provide, *args), timeout=_PROVIDE_TIMEOUT_SECONDS,
-                )
-                if inspect.isawaitable(result):
-                    result = await asyncio.wait_for(result, timeout=_PROVIDE_TIMEOUT_SECONDS)
-
+            result = await meta.execution.call(provide, scope, args, deadline)
+            if cls._providers.get(meta.name) is not meta:
+                return None
             cost_ms = (time.perf_counter() - start) * 1000
             cls._call_counts[meta.name] = cls._call_counts.get(meta.name, 0) + 1
+            cls._last_errors.pop(meta.name, None)
 
             # 函数模式可能直接返回 str
             if isinstance(result, str):
@@ -477,12 +473,15 @@ class ContextProviderRegistry:
             return snap, cost_ms
 
         except asyncio.TimeoutError:
+            if cls._providers.get(meta.name) is not meta:
+                return None
             cost_ms = (time.perf_counter() - start) * 1000
             cls._last_errors[meta.name] = f"timeout ({cost_ms:.0f}ms)"
             log(f"上下文提供者超时: {meta.name} ({cost_ms:.0f}ms)", "WARNING", tag="Provider")
             return None
         except Exception as exc:
-            cls._last_errors[meta.name] = str(exc)
+            if cls._providers.get(meta.name) is meta:
+                cls._last_errors[meta.name] = str(exc)
             log(f"上下文提供者异常: {meta.name} - {exc}", "DEBUG", tag="Provider")
             return None
 

@@ -1730,7 +1730,7 @@ async def list_tasks() -> str:
         tasks = engine.task_registry.list_info()
         from agent.task.history import get_summary
 
-        summary = get_summary()
+        summary = await asyncio.to_thread(get_summary)
         for item in tasks:
             last = summary.get(str(item.get("name") or ""))
             if last is not None:
@@ -1771,7 +1771,8 @@ async def task_history(task_name: str) -> str:
         from agent.task.history import get_history
         from core.conversation_scope import current_scope
 
-        records = [history_for_scope(row, current_scope()) for row in get_history(task_name)]
+        rows = await asyncio.to_thread(get_history, task_name)
+        records = [history_for_scope(row, current_scope()) for row in rows]
         if not records:
             return json.dumps(
                 {

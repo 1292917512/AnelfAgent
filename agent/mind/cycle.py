@@ -34,7 +34,7 @@ from agent.mind.autonomous import (
 from agent.mind.cross_channel import collect_channel_info
 from agent.mind.decisions import execute_decision, normalize_target_scope
 from agent.planning.situation import active_goal_lines
-from agent.task.reflection import last_reflection_time
+from agent.task.reflection import observed_reflection_time
 from core.event_bus import (
     EVENT_THINKING_DECISION,
     EVENT_THINKING_SITUATION,
@@ -118,7 +118,7 @@ async def run_cycle(mind: "Mind", end_payload: Dict[str, Any], *, is_heartbeat: 
                 pending_tasks=[],
                 pending_profile_count=0,
                 recent_memories=[],
-                last_reflect_time=last_reflection_time(),
+                last_reflect_time=await observed_reflection_time(),
                 current_time=time.time(),
                 is_heartbeat=False,
                 connected_channels=[],
@@ -343,7 +343,7 @@ async def gather_situation(mind: "Mind", *, is_heartbeat: bool = False) -> Situa
         pending_tasks=general_tasks,
         pending_profile_count=len(mind.pfc.pending_analysis),
         recent_memories=recent_mem_lines,
-        last_reflect_time=last_reflection_time(),
+        last_reflect_time=await observed_reflection_time(),
         current_time=time.time(),
         is_heartbeat=is_heartbeat,
         connected_channels=connected_channels,

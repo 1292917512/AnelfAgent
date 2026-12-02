@@ -470,7 +470,7 @@ async def add_persistent_reminder(
         reminder = await add_reminder(note, run_at_ts, scope, channel)
         return str(reminder["id"])
     except Exception as exc:
-        log(f"持久化提醒创建失败（scope 不可路由: {scope!r}）: {exc}", "WARNING")
+        log(f"持久化提醒创建失败（scope={scope!r}）: {exc}", "WARNING")
         return ""
 
 

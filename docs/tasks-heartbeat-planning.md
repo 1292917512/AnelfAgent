@@ -34,8 +34,10 @@ tick() 单次心跳：
   均在 heartbeat/maintenance 组
 - **scheduled 槽位去重以执行历史为唯一事实源**：调度配置只存定义与节拍计数，不记 last_run 标记——
   `task_history.get_last_settled_runs()`（终态即原子落盘，success/no_output/incomplete 计入、error 保留重试）给出
-  各任务最近一次已结算尝试的时间戳，调度重绑、执行期 reload 换配置对象、进程重启/取消都不再导致
-  重复追跑。判定采用 occurrence 锚点语义：每个调度时刻取最近一个已到期 occurrence 与上次执行
+  各任务最近一次已结算尝试的时间戳。历史无法读取或提交时，定时槽等到下一拍重新核验。
+  未写入的终态在当前进程内按原保留上限暂存，恢复后按记录 ID 补写，执行事件的
+  `history_persisted` 表示此次写入结果。进程退出后仅已落盘的记录可以恢复。
+  判定采用 occurrence 锚点语义：每个调度时刻取最近一个已到期 occurrence 与上次执行
   时间戳比较——多时刻槽位逐点独立（09:00 跑过不抑制 21:30）、停机只补最近一次不枚举积压、
   跨午夜补跑不吞今日正当槽位。连续失败达上限的定时任务经 `_task_giveup_dates` 台账当日放弃、
   跨日自动恢复；`HeartbeatConfig.set_schedule` 重绑时继承同名条目 beat_count（定义调整不抹进度），

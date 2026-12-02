@@ -37,9 +37,34 @@ async def test_nested_bootstrap_failure_stops_parent(monkeypatch: pytest.MonkeyP
         assert result.results[-1].name == "run_bootstrap"
         assert "failed_storage" in str(result.results[-1].error)
         assert Lifecycle.get("async_helper_executor") is not None
+        assert Lifecycle.get("event_loop_monitor") is not None
         assert "init_approval_rules" not in [node.name for node in result.results]
     finally:
         Lifecycle.reset()
+
+
+async def test_loop_monitor_captures_stalled_loop_from_another_thread(monkeypatch):
+    import threading
+
+    from core import loop_monitor
+
+    dumped = threading.Event()
+    thread_names = []
+
+    def dump(*, all_threads):
+        assert all_threads
+        thread_names.append(threading.current_thread().name)
+        dumped.set()
+
+    monkeypatch.setattr(loop_monitor.faulthandler, "dump_traceback", dump)
+    monitor = loop_monitor.LoopMonitor(timeout=0.03, interval=0.01)
+    monitor.start()
+    try:
+        # 主循环故意停在等待中，抓栈不能依赖它执行回调。
+        assert dumped.wait(3)
+    finally:
+        monitor.stop()
+    assert thread_names == ["event-loop-monitor"]
 
 
 async def test_shutdown_does_not_start_new_model_extraction(monkeypatch: pytest.MonkeyPatch) -> None:

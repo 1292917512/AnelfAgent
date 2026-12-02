@@ -9,6 +9,7 @@ Electron APP、本机 Web 管理、环境安装和发布流程见[启动器说�
 
 | 机制 | 位置 | 说明 |
 |------|------|------|
+| 主循环停顿取证 | `core/loop_monitor.py` | 独立线程向主事件循环投递探针。超过 30 秒未响应时向进程标准错误输出一次全线程栈，循环恢复后重新布防。排查时先看主线程阻塞位置，再对照同刻各连接和 provider 的日志。 |
 | 单实例守卫 | `core/instance_guard.py` + stop.sh / restart.sh | `logs/anelf.pid.lock` 操作系统文件锁防止同一检出双写；存活旧 PID（含升级前实例）拒绝接管，不发终止信号。POSIX 用 `bash stop.sh` 先核实双方项目归属，再依次向守护与应用发 SIGTERM，不能等守护退出才通知应用；共用默认 600s 等待预算，`ANELF_STOP_TIMEOUT_SECONDS` 可调，每 5s 输出等待 PID，超时失败但不强杀。restart.sh 只在停止成功后启动；锁文件不手工删除 |
 | 重启看门狗 | `entities/devops/service.py` | 排定关停后 90s 检查，存在 `Lifecycle.shutdown_blockers()` 时每 30s 告警并继续等；只有全部关键资源关闭后才允许 `os._exit(42)` 处理残留非守护线程。关停请求发出后才布防；会话与主调度器也属于必须收尾的关键资源 |
 | 崩溃守护与通报 | `start.sh`/`start.bat` 守护循环 + `core/crash_report.py` + crash_recovery | 致命信号退出（SIGSEGV 等，退出码 128+n；SIGKILL/SIGTERM 不重启）自动退避重启（5×次数秒，上限 60s），崩溃状态落盘 `logs/crash_state.json`，连续 5 次崩溃停止拉起防崩溃循环（稳定运行 ≥600s 后崩溃重置计数）；重启后 crash_recovery 消费崩溃状态并关联 macOS .ips 生成崩溃上下文——有回复检查点随中断元消息注入对应会话，无检查点经 PushHub 写全局通知并唤醒一轮思维；状态标记 reported 只通报一次。AI 详情查询走 devops `get_crash_report` 工具 / 面板 `/crash-info` |

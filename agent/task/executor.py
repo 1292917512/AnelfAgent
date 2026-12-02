@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from agent.llm.response_parsing import clean_internal_output
 from agent.memory.memory_types import MemoryEntry, MemoryType
 from agent.mind.recall import coordinator
+from core.async_helper import finish_owned
 from core.event_bus import EVENT_THINKING_INTROSPECTION, event_bus
 from core.log import log
 from core.tool_results import extract_error_text
@@ -86,9 +87,14 @@ class TaskExecutor:
         started_at = time.time()
         started_mono = time.monotonic()
 
-        def _record(status: str, preview: str = "", error: str = "") -> None:
+        terminal_selected = False
+
+        async def _record(status: str, preview: str = "", error: str = "") -> bool:
+            nonlocal terminal_selected
             from .history import record_execution
-            record_execution(
+            terminal_selected = True
+            write = asyncio.to_thread(
+                record_execution,
                 task.name,
                 started_at=started_at,
                 duration_ms=int((time.monotonic() - started_mono) * 1000),
@@ -96,6 +102,7 @@ class TaskExecutor:
                 preview=preview, error=error,
                 artifacts=list(files.files.values()), artifact_scope=files.owner,
             )
+            return await finish_owned(asyncio.create_task(write))
 
         completion: Dict[str, Any] = {}
 
@@ -103,9 +110,9 @@ class TaskExecutor:
             content = (f"任务 [{task.name}] 未确认完成：{detail}。已有操作可能生效，"
                        "请先核验实际结果，再基于已有进展续做，不要从头重试。"
                        + (f"\n[本轮进展，未验收]\n{progress}" if progress else ""))
-            _record("incomplete", preview=content, error=detail)
+            saved = await _record("incomplete", preview=content, error=detail)
             await self._emit("unit_end", task, entity, has_output=True, completed=False,
-                             completion_reason=reason, content_preview=content[:300])
+                             completion_reason=reason, content_preview=content[:300], history_persisted=saved)
             return TaskResult(task_name=task.name, content=content, memory_type=task.memory_type,
                               source=task.source or task.name, tags=list(task.tags), importance=task.importance,
                               completed_reason=reason)
@@ -133,15 +140,15 @@ class TaskExecutor:
                                "具体操作效果需结合回执核验。")
                 else:
                     log(f"任务 [{task.name}] 无产出", tag="任务")
-                    _record("no_output")
-                    await self._emit("unit_end", task, entity, has_output=False)
+                    saved = await _record("no_output")
+                    await self._emit("unit_end", task, entity, has_output=False, history_persisted=saved)
                     return None
 
             for kw in task.null_keywords:
                 if kw in content:
                     log(f"任务 [{task.name}] 匹配空响应关键词 [{kw}]，跳过", tag="任务")
-                    _record("no_output", preview=content)
-                    await self._emit("unit_end", task, entity, has_output=False)
+                    saved = await _record("no_output", preview=content)
+                    await self._emit("unit_end", task, entity, has_output=False, history_persisted=saved)
                     return None
 
             result = TaskResult(
@@ -160,20 +167,24 @@ class TaskExecutor:
             else:
                 log(f"任务 [{task.name}] 配置为不写入记忆，跳过存储", tag="任务")
             log(f"任务 [{task.name}] 完成: {content[:80]}", tag="任务")
-            _record("no_output" if synthesized_tool_result else "success", preview=content)
-            await self._emit("unit_end", task, entity, has_output=True, content_preview=content[:300])
+            saved = await _record("no_output" if synthesized_tool_result else "success", preview=content)
+            await self._emit("unit_end", task, entity, has_output=True, content_preview=content[:300],
+                             history_persisted=saved)
             return result
 
         except asyncio.CancelledError:
-            _record("incomplete", error="任务已取消，执行结果未确认，继续前需核验")
+            if not terminal_selected:
+                await _record("incomplete", error="任务已取消，执行结果未确认，继续前需核验")
             raise
         except Exception as exc:
+            if terminal_selected:
+                raise
             if any(m.get("role") == "tool" or m.get("tool_calls") for m in completion.get("messages", [])
                    if isinstance(m, dict)):
                 return await incomplete(f"工具调用后执行异常：{type(exc).__name__}", "failed")
             log(f"任务 [{task.name}] 异常: {exc}", "WARNING", tag="任务")
-            _record("error", error=str(exc))
-            await self._emit("unit_error", task, entity, error=str(exc))
+            saved = await _record("error", error=str(exc))
+            await self._emit("unit_error", task, entity, error=str(exc), history_persisted=saved)
             raise
 
     @staticmethod
