@@ -15,7 +15,7 @@ const statuses = [
 
 /** 只将步骤正文中的原生引用变为查阅入口，代码示例和普通备注保留为文本。 */
 function StepText({ text }: { text: string }) {
-  if (!text.includes("](anelf-ref:") && !text.includes("](mem:")) return <>{text}</>;
+  if (!text.includes("](anelf-ref:") && !text.includes("](mem:") && !text.includes("](./")) return <>{text}</>;
   return <Suspense fallback={text}><ReactMarkdown allowedElements={["p", "a", "code", "pre"]} unwrapDisallowed
     urlTransform={url => memoryReferenceHref(url) ?? ""}
     components={{ a: ({ href, node, children }) => {

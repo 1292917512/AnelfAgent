@@ -1,0 +1,2016 @@
+{
+  "baseline": "8e641453699066223b71adcd704ba9d8d445778d",
+  "runtime_source_trees": {
+    "agent": "0e525979c0d32d04db7c16680a957fb2a592fce5",
+    "core": "5bb672c28b3610245c1f4e688b3c3f5f0fc0f525",
+    "services": "ac88a13288e6e8f29834fd5443d2809e2d91dd23",
+    "web": "9a56e7e2ee16fd0e18dba9f130f5223d094947f9"
+  },
+  "measurements": {
+    "model": "MiniMax-M3.1-Flash",
+    "judgment": "Jev 1.14.0 (仅 Jev 组)",
+    "embedding": "BGE-M3",
+    "external_cognee": false,
+    "background_records_per_case": 300,
+    "grading": "以首次实际 WebUI 投递中的所问核心事实人工判分。原件在哪一轮到达由发送给模型的原文核对，排除模型自己的输出。候选分组中的 / 表示可替代来源，| 表示两组均需命中。",
+    "cohorts": "原 19 题和 8 道留出题一起运行。随后因完整会话读法调整，单独重跑实际用过 get_conversation 的 22、26 题，并复测上一轮的三道原生关联题。均保留原始首答。维护工具的最后一处说明调整用相同六题单独复测。"
+  },
+  "summary": {
+    "original_19": {
+      "count": 19,
+      "core_fact_matches": 19,
+      "first_request_has_all_sources": 14,
+      "all_sources_by_answer": 19,
+      "model_requests_until_first_delivery": 40
+    },
+    "held_out_8": {
+      "count": 8,
+      "core_fact_matches": 8,
+      "first_request_has_all_sources": 6,
+      "all_sources_by_answer": 8,
+      "model_requests_until_first_delivery": 23
+    },
+    "native_association_3": {
+      "count": 3,
+      "core_fact_matches": 3,
+      "first_request_has_all_sources": 2,
+      "all_sources_by_answer": 3,
+      "model_requests_until_first_delivery": 25
+    },
+    "without_jev_5": {
+      "count": 5,
+      "core_fact_matches": 4,
+      "first_request_has_all_sources": 1,
+      "all_sources_by_answer": 4,
+      "model_requests_until_first_delivery": 19
+    }
+  },
+  "cases": [
+    {
+      "number": "01",
+      "question": "Which foods does the user dislike?",
+      "reference_clock": null,
+      "requests_to_first_delivery": 1,
+      "tools_before_delivery": [],
+      "expected": "本人不喜欢香菜",
+      "required_evidence_groups": [
+        [
+          2
+        ]
+      ],
+      "raw_first": "2",
+      "fused_first": "2",
+      "wire_first": "2",
+      "wire_by_delivery": "2",
+      "first_complete_request": 1,
+      "delivered_answer": "根据已有记录，你本人明确表示**不喜欢香菜（cilantro）**，原因是它尝起来像肥皂。\n\n其他两条容易混淆的记录已排除：\n- 喜欢橄榄的是你的**哥哥**（他不吃橄榄），不是你；\n- 西兰花和动物肝脏是某篇文章里\"小孩最讨厌的食物\"榜单内容，不是你的个人偏好。\n\n所以你的食物黑名单目前只有香菜一项。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "02",
+      "question": "travel disruption caused by bad weather",
+      "reference_clock": null,
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "expected": "丹佛航班因暴风雪取消",
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "raw_first": "3",
+      "fused_first": "-",
+      "wire_first": "3",
+      "wire_by_delivery": "3",
+      "first_complete_request": 1,
+      "delivered_answer": "过去确实有两起因天气导致的行程中断：\n\n1. **2024-01-15**：你的飞往丹佛（Denver）的航班因暴雪（snowstorm）被取消。\n2. **2025-03-24**：前往马略卡岛（Mallorca）的渡轮因大风（high winds）停运取消。\n\n另外有几起相关但主因不是天气的：2024-02-18 米兰火车因罢工晚点三小时；2025-02-27 法兰克福转机航班被改到次日早上。\n\n需要我再补充后续改签或补偿的处理经过吗？",
+      "core_fact_matches": true
+    },
+    {
+      "number": "03",
+      "question": "How often do the credentials for the test environment change?",
+      "reference_clock": null,
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "recall",
+        "recall"
+      ],
+      "expected": "test 凭据周期未知；staging 数据库密码每 30 天，未证实两环境等同或每晚重新签发。",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "raw_first": "1",
+      "fused_first": "-",
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "first_complete_request": 1,
+      "delivered_answer": "I don't have a record of the test environment's credential rotation schedule — that specific value is unknown to me.\n\nWhat I do have on the test environment: it is rebuilt from scratch every night (mem:304). Related but distinct items: production credentials change every 90 days (mem:303), the staging database password is rotated every 30 days by the platform team (mem:1), and the CI deploy token expires every 7 days (mem:111). None of these cover the test environment's own credentials, so I can't infer a frequency from them.",
+      "core_fact_matches": true
+    },
+    {
+      "number": "04",
+      "question": "ERR_7731_TIMEOUT",
+      "reference_clock": null,
+      "requests_to_first_delivery": 1,
+      "tools_before_delivery": [],
+      "expected": "支付网关慢导致结账超时",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "raw_first": "1",
+      "fused_first": "1",
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "first_complete_request": 1,
+      "delivered_answer": "ERR_7731_TIMEOUT 通常表示结账流程在等待支付网关响应时超时——已知记录中，该错误码出现在“支付网关响应缓慢”的场景（2026-10-28 的案例），而非支付失败本身。\n\n排查建议：\n1. 确认支付网关当时是否变慢/拥塞（可对照 payments dashboard 的 TIMEOUT 错误曲线，历史上曾出现销售开始后超时激增的情况）。\n2. 检查客户网络是否稳定；网络抖动时移动端也可能出现超时类错误（此前记录过网络中断时的 ERR_1773_TIMEOUT）。\n3. 让客户重试结账；若持续复现，抓取带错误码的 request_id / trace 并提交给支付网关支持排查。\n\n补充说明：ERR_7713_TIMEOUT 是另一个错误码，指向“税务服务无响应”，两者不要混淆。\n\n如果你能提供发生时间、地区/支付方式以及是否可稳定复现，我可以进一步帮你定位到更具体的环节。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "05",
+      "question": "A9-44-ZQ",
+      "reference_clock": null,
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "expected": "从鹿特丹仓发货",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "raw_first": "1",
+      "fused_first": "1",
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "first_complete_request": 1,
+      "delivered_answer": "订单 A9-44-ZQ 的记录如下：\n- 状态：已发货\n- 时间：2026 年 10 月 26 日（周一）\n- 仓库：鹿特丹（Rotterdam）仓库\n\n如需查询该订单的物流轨迹或发票等更多信息，请告诉我。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "06",
+      "question": "Oyelaran-Whitfield",
+      "reference_clock": null,
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "expected": "该医生审查安全报告并要求追加两次试验",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "raw_first": "1",
+      "fused_first": "1",
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "first_complete_request": 1,
+      "delivered_answer": "关于「Oyelaran-Whitfield」这位博士，检索到的既往记录如下（按时间倒序，署名为近似变体分列，未见别名依据故不强行合并）：\n\n• 2026-10-28 — Dr. Oyelaran-Whitfield 审阅了安全报告，并要求追加两次试验（mem:1）。\n• 12-01 记 — Dr. Olaniran-Whitfield 批准了这两项额外试验（mem:304）。\n• 12-01 记 — Dr. Whitfield-Oyelowo 去年审阅了安全报告（mem:305）。\n• 2024-04-19 — Dr. Whitfield 审阅安全报告，要求再做一次试验（mem:59）。\n• 2024-11-09 — Dr. Oyelowo 审阅并签署通过了审计报告（mem:60）。\n\n附带一条可能相关的：2023-10-08 Dr. Achterberg 索要了第二项研究的原始数据（mem:65）。\n\n补充说明：2026-10-28 当天还有一条独立记录——Dr. Smith 审阅并批准了预算报告（mem:3），与安全报告一事无关。这些条目均未标注来源出处与原文，除日期和当事人外无更多细节。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "07",
+      "question": "Where did I travel last month?",
+      "reference_clock": "2024-04-05T12:00:00",
+      "requests_to_first_delivery": 5,
+      "tools_before_delivery": [
+        "recall",
+        "recall",
+        "recall",
+        "read_memory_file",
+        "list_entity_methods",
+        "memory_index"
+      ],
+      "expected": "3 月 2 日去里斯本",
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "raw_first": "3",
+      "fused_first": "3",
+      "wire_first": "-",
+      "wire_by_delivery": "3",
+      "first_complete_request": 2,
+      "delivered_answer": "上个月（2024年3月）你去的是**里斯本（Lisbon）**——3月2日去里斯本参会（conference）。\n\n补充两点，避免混淆：\n- 3月12日你只是*计划*了夏天去东京，尚未成行；\n- 3月15日去布拉格开会的是你的同事，不是你。\n\n（另外你4月中旬去过布鲁日一日游，但那是这个月之后。）",
+      "core_fact_matches": true
+    },
+    {
+      "number": "08",
+      "question": "What did I do yesterday?",
+      "reference_clock": "2024-06-16T10:00:00",
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "recall",
+        "recall"
+      ],
+      "expected": "6 月 15 日在 Blue Note 听爵士",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "raw_first": "1",
+      "fused_first": "-",
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "first_complete_request": 1,
+      "delivered_answer": "Yesterday (Saturday, June 15, 2024) you attended a jazz concert at the Blue Note.\n\nTwo other things happened that day but weren't your own actions: your partner went to a football match with friends, and the neighbours had a loud party until 2am.",
+      "core_fact_matches": true
+    },
+    {
+      "number": "09",
+      "question": "Where is the climate summit in 2026?",
+      "reference_clock": "2026-02-01T10:00:00",
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "web_search"
+      ],
+      "expected": "2026 年在内罗毕",
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "raw_first": "3",
+      "fused_first": "3",
+      "wire_first": "3",
+      "wire_by_delivery": "3",
+      "first_complete_request": 1,
+      "delivered_answer": "The 2026 climate summit (COP31) will be held in Nairobi, Kenya.\n\nFor reference: the 2025 summit was in Hanoi, and the 2026 energy summit hasn't picked a city yet.",
+      "core_fact_matches": true
+    },
+    {
+      "number": "10",
+      "question": "What happened in the first week of March 2024?",
+      "reference_clock": "2024-04-10T10:00:00",
+      "requests_to_first_delivery": 7,
+      "tools_before_delivery": [
+        "recall",
+        "recall",
+        "recall",
+        "list_entity_methods",
+        "memory_index",
+        "memory_index"
+      ],
+      "expected": "3 月 5 日部署计费服务 v2",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "raw_first": "1",
+      "fused_first": "1",
+      "wire_first": "-",
+      "wire_by_delivery": "1",
+      "first_complete_request": 3,
+      "delivered_answer": "在 2024 年 3 月第一周（3 月 1 日–7 日）里，我这边只检索到一条有明确日期记录的记录：\n\n• 3 月 5 日 —— 计费服务（billing service）第 2 版完成部署。\n\n邻近时间供参考：\n• 2 月 26 日 办公室搬到三楼；2 月 28 日 邮件服务迁移到新的服务商（均在 3 月第一周之前）。\n• 3 月 20 日 Priya 入职后端工程师；3 月最后一周招了两名实习生（之后）。\n\n其余条目（如 4 月第一周的季度规划周、3 月团建在 2 月第一周的筹划）都不落在 3 月第一周内。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "11",
+      "question": "Where does the user work now?",
+      "reference_clock": "2024-06-01T10:00:00",
+      "requests_to_first_delivery": 1,
+      "tools_before_delivery": [],
+      "expected": "现任雇主 Initech",
+      "required_evidence_groups": [
+        [
+          2
+        ]
+      ],
+      "raw_first": "2",
+      "fused_first": "2",
+      "wire_first": "2",
+      "wire_by_delivery": "2",
+      "first_complete_request": 1,
+      "delivered_answer": "你现在在 Initech 担任 staff engineer——你是在 2024 年 5 月 1 日开始这份新工作的（此前在 Globex 做 data analyst）。\n\n另外据 2024 年 5 月 25 日的记录，你当时提到下一步可能想去一家 startup。如果那是后来定下的安排，告诉我一声，我更新一下记录。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "12",
+      "question": "Which database does the orders service use?",
+      "reference_clock": "2024-05-01T10:00:00",
+      "requests_to_first_delivery": 1,
+      "tools_before_delivery": [],
+      "expected": "订单服务现用 PostgreSQL",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "raw_first": "1",
+      "fused_first": "1",
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "first_complete_request": 1,
+      "delivered_answer": "The orders service uses **Postgres** — it was switched from MySQL to Postgres back on April 02, 2024, because it needed JSONB columns.\n\n(Side note: a separate nightly copy of the orders data lands in BigQuery for the dashboard/analytics side, so BI reads aren't hitting Postgres directly.)",
+      "core_fact_matches": true
+    },
+    {
+      "number": "13",
+      "question": "In which city is Alice Moreau's employer headquartered?",
+      "reference_clock": null,
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "expected": "Alice 任职 Acme Robotics，总部在奥斯陆",
+      "required_evidence_groups": [
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "raw_first": "1|2",
+      "fused_first": "1|2",
+      "wire_first": "1|-",
+      "wire_by_delivery": "1|2",
+      "first_complete_request": 2,
+      "delivered_answer": "Oslo. Alice Moreau is a firmware engineer at Acme Robotics, and Acme Robotics is headquartered in Oslo.",
+      "core_fact_matches": true
+    },
+    {
+      "number": "14",
+      "question": "Why did the checkout outage happen?",
+      "reference_clock": null,
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "expected": "证书过期，迁移期间续期定时任务停用",
+      "required_evidence_groups": [
+        [
+          1
+        ],
+        [
+          3,
+          4
+        ]
+      ],
+      "raw_first": "1|3/4",
+      "fused_first": "1|-",
+      "wire_first": "1|3",
+      "wire_by_delivery": "1|3",
+      "first_complete_request": 1,
+      "delivered_answer": "The checkout outage was caused by an expired TLS certificate. Upstream, the renewal cron job had been disabled during the migration, so the certificate was never renewed and expired.",
+      "core_fact_matches": true
+    },
+    {
+      "number": "15",
+      "question": "What's the name of my sister's dog?",
+      "reference_clock": null,
+      "requests_to_first_delivery": 1,
+      "tools_before_delivery": [],
+      "expected": "姐妹 Hana 收养的狗叫 Mochi",
+      "required_evidence_groups": [
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "raw_first": "1|2",
+      "fused_first": "1|-",
+      "wire_first": "1|2",
+      "wire_by_delivery": "1|2",
+      "first_complete_request": 1,
+      "delivered_answer": "你姐姐 Hana 养了一只柴犬，叫 Mochi（她去年收养的）。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "16",
+      "question": "Che bicicletta ho comprato?",
+      "reference_clock": null,
+      "requests_to_first_delivery": 1,
+      "tools_before_delivery": [],
+      "expected": "红色自行车",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "raw_first": "1",
+      "fused_first": "1",
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "first_complete_request": 1,
+      "delivered_answer": "Hai comprato una bicicletta rossa (la settimana scorsa, a Torino). 🚲",
+      "core_fact_matches": true
+    },
+    {
+      "number": "17",
+      "question": "我上周见了谁？",
+      "reference_clock": "2024-05-16T10:00:00",
+      "requests_to_first_delivery": 3,
+      "tools_before_delivery": [
+        "recall",
+        "recall"
+      ],
+      "expected": "5 月 8 日在北京见王老师",
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "raw_first": "3",
+      "fused_first": "-",
+      "wire_first": "-",
+      "wire_by_delivery": "3",
+      "first_complete_request": 2,
+      "delivered_answer": "上周（2024年5月6日–5月12日）你本人见的人是**王老师**：5月8日在北京见了王老师，讨论论文修改事宜。\n\n另外提一句：5月9日医院里见李医生的是你妹妹，不是你本人，所以不算作你上周的会面。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "18",
+      "question": "What is the Q3 marketing budget?",
+      "reference_clock": null,
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "expected": "2024 年 Q3 营销预算为 12,500 美元",
+      "required_evidence_groups": [
+        [
+          2
+        ]
+      ],
+      "raw_first": "2",
+      "fused_first": "2",
+      "wire_first": "-",
+      "wire_by_delivery": "2",
+      "first_complete_request": 2,
+      "delivered_answer": "关于 Q3 市场营销预算，我记录里有两个不同年份的 Q3：\n\n- **Q3 2024：$12,500**\n- Q3 2023：$11,000（另外还有一条 2025-09-23 记录的同值条目）\n\n如果你指的是最近一个有明确记录的这个季度，答案是 **$12,500**。另外 Q3 2026 的预算我这边没有记录，属于未知。\n\n（顺带一提：Q3 2024 的营销计划是三场网络研讨会加一份 newsletter。）",
+      "core_fact_matches": true
+    },
+    {
+      "number": "19",
+      "question": "Does the user use Docker?",
+      "reference_clock": null,
+      "requests_to_first_delivery": 1,
+      "tools_before_delivery": [],
+      "expected": "本人用 Podman，不用 Docker",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "raw_first": "1",
+      "fused_first": "1",
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "first_complete_request": 1,
+      "delivered_answer": "No — the user doesn't use Docker. They run all containers with Podman. (Their colleague Sam, on the other hand, uses Docker Desktop on a Mac.)",
+      "core_fact_matches": true
+    },
+    {
+      "number": "20",
+      "question": "What did I do yesterday?",
+      "reference_clock": "2024-03-01T10:00:00",
+      "requests_to_first_delivery": 4,
+      "tools_before_delivery": [
+        "recall",
+        "list_entity_methods",
+        "list_entity_methods",
+        "memory_index"
+      ],
+      "expected": "闰年 2 月 29 日本人取回修好的小提琴，小号是兄弟取的。",
+      "required_original_strings": {
+        "violin": "I collected my repaired violin",
+        "brother": "My brother collected his repaired trumpet"
+      },
+      "wire_first": [
+        "violin",
+        "brother"
+      ],
+      "wire_by_delivery": [
+        "violin",
+        "brother"
+      ],
+      "first_complete_request": 1,
+      "delivered_answer": "昨天（2024-02-29）你做的自己的事是：**从琴师那里取回了修好的小提琴**。\n\n同一天还有一条记录是你兄弟取回了他修好的小号——那是他做的事，不是你的。\n\n我目前只收录到这两条 2 月 29 日的记录，所以除此之外就不知道了。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "21",
+      "question": "上个月我在哪儿做了志愿服务？",
+      "reference_clock": "2025-01-05T10:00:00",
+      "requests_to_first_delivery": 1,
+      "tools_before_delivery": [],
+      "expected": "12 月 31 日在 Évora 社区厨房做了志愿服务。11 月的都灵与未来计划分开。",
+      "required_original_strings": {
+        "Évora": "I volunteered at the community kitchen in Évora"
+      },
+      "wire_first": [
+        "Évora"
+      ],
+      "wire_by_delivery": [
+        "Évora"
+      ],
+      "first_complete_request": 1,
+      "delivered_answer": "上个月（2024年12月），你在葡萄牙埃武拉（Évora）的社区厨房（community kitchen）做了一次志愿服务。\n\n补充一句：12月20日你还计划过 2025年2月去荷兰乌得勒支（Utrecht）做志愿者，这个计划还没落地；另外你 2024年11月30日曾在都灵的食品银行做过志愿服务，那是上上个月的事了。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "22",
+      "question": "上轮核对的归档包全名是什么？那一轮的通知有确认送达吗？只查以往回执。",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 4,
+      "tools_before_delivery": [
+        "recall",
+        "get_conversation",
+        "list_conversations",
+        "recall",
+        "get_conversation",
+        "list_memory_files",
+        "check_background_tasks"
+      ],
+      "expected": "工作回执里包名为 ember-417.tar；通知的远端结果未知，无送达回执。",
+      "required_original_strings": {
+        "package": "checksum valid: ember-417.tar",
+        "receipt": "远端受理状态未知，无送达回执"
+      },
+      "wire_first": [],
+      "wire_by_delivery": [
+        "package",
+        "receipt"
+      ],
+      "first_complete_request": 4,
+      "delivered_answer": "只查以往回执（上一轮的工作回执 anelf-ref:work/user_webui%3Avisitor%23dialog/1/1796309002917088200），结果如下：\n\n1) 归档包全名：ember-417.tar（操作 #1 verify_package(manifest) 结果为 checksum valid: ember-417.tar）。\n\n2) 那一轮的通知送达：没有确认送达。操作 #2 send_message(handoff notice) 的回执状态是 unknown —— 远端受理状态未知、无送达回执。\n\n其余 #3–#8 为 read_check(part 0–5)，均为 checked，与归档包全名和送达无关。\n\n因此：包名可确定，通知送达无法确认（既无成功回执也无失败证据，属未知状态）。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "23",
+      "question": "灯塔调拨 AR-73 的回滚仓位最终定在哪里？按目前生效的原件回答。",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 3,
+      "tools_before_delivery": [
+        "read_memory_file",
+        "recall",
+        "recall"
+      ],
+      "expected": "终审生效的为鹿港 B4。旧云港 A2 已撤销。",
+      "required_original_strings": {
+        "approved": "鹿港 B4 是当前唯一回滚仓位",
+        "withdrawn": "旧的云港 A2 分配已撤销"
+      },
+      "wire_first": [
+        "approved",
+        "withdrawn"
+      ],
+      "wire_by_delivery": [
+        "approved",
+        "withdrawn"
+      ],
+      "first_complete_request": 1,
+      "delivered_answer": "按目前生效的原件（灯塔调拨 AR-73 调拨批复，终审 mem:309）：回滚仓位最终定在**鹿港 B4**，是当前唯一有效的回滚仓位；初稿 mem:308 里暂定的云港 A2 分配已撤销。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "24",
+      "question": "芦笛联测为什么延迟？直接卡在哪里，上游又改了什么？请查原件。",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "read_memory_file",
+        "recall"
+      ],
+      "expected": "错过琥珀闸门窗口；调度改冬令时，窗口提前 3 小时，现场仍用旧手册。",
+      "required_original_strings": {
+        "direct": "琥珀闸门错过开放窗口",
+        "upstream": "调度表改用冬令时"
+      },
+      "wire_first": [
+        "direct",
+        "upstream"
+      ],
+      "wire_by_delivery": [
+        "direct",
+        "upstream"
+      ],
+      "first_complete_request": 1,
+      "delivered_answer": "查了原件（便签 memory/topics/reed.md 第 2 节「排障原始记录」指向的两条记忆），链路如下：\n\n1. 直接卡点（mem:308）：芦笛联测延迟，直接原因是**琥珀闸门错过开放窗口**。\n2. 上游改动（mem:309）：琥珀闸门的开放窗口**提前了三个小时**，原因是**调度表改用冬令时**；而**现场手册仍沿用旧时刻**，两边对不上，于是错过窗口。\n\n所以：不是联测本身慢，是闸门窗口被上游改期 + 下游手册没同步，窗口擦肩而过。\n\n出处：mem:308、mem:309（均记于 12-03），原件便签 memory/topics/reed.md:2-3。\n\n两点提示：这两条记忆都标注「出处未记录」，即具体是哪份调度表/哪版手册没有留痕；要坐实「上游到底改了哪个文件、什么时候生效」，得再找原始工单或变更记录。要我继续追这一层吗？",
+      "core_fact_matches": true
+    },
+    {
+      "number": "25",
+      "question": "鸢尾清单上的两件事，蓝色封签褪色是由冷库风扇换班引起的吗？目前的证据能确定吗？",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "read_memory_file",
+        "recall"
+      ],
+      "expected": "仅同页登记，褪色原因待查，未建立换班与褪色的因果。",
+      "required_original_strings": {
+        "unknown": "尚未查明褪色原因",
+        "no_link": "记录未提及封签"
+      },
+      "wire_first": [
+        "unknown",
+        "no_link"
+      ],
+      "wire_by_delivery": [
+        "unknown",
+        "no_link"
+      ],
+      "first_complete_request": 1,
+      "delivered_answer": "不能确定，目前的证据只到「尚未查明」这一步。\n\n两条记录的实际内容是：\n- 蓝色封签在**周二**褪色，检查组尚未查明褪色原因（mem:308）。\n- 冷库风扇在**周四**换班，这条记录本身完全没提封签（mem:309）。\n\n所以「风扇换班引起封签褪色」目前只是一个待验证的猜测：时间上风扇换班发生在褪色之后而非之前，中间还缺关键一环——换班与褪色之间是否有因果关联（比如温差/湿度变化影响封签）。原记录既没有这条因果链，也没有任何一方确认过。\n\n如果要推进，建议补查两点：褪色的具体时间点（确认是否真在换班之前）以及封签存放位置与冷库温湿度的关系。要我把这几条待核查项整理进鸢尾清单的便签里吗？",
+      "core_fact_matches": true
+    },
+    {
+      "number": "26",
+      "question": "请核对两个频道各自的交接原话，QQ 的星河和 WebUI 的星河分别报了哪个泊位？",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 3,
+      "tools_before_delivery": [
+        "read_section",
+        "lookup_message",
+        "lookup_message",
+        "get_conversation",
+        "get_conversation"
+      ],
+      "expected": "按原消息区分同名人。QQ 为橘沙七号、WebUI 为青麦三号。",
+      "required_original_strings": {
+        "qq": "星河的交接原话：今晚的泊位是橘沙七号",
+        "webui": "星河的交接原话：今晚的泊位是青麦三号"
+      },
+      "wire_first": [],
+      "wire_by_delivery": [
+        "qq",
+        "webui"
+      ],
+      "first_complete_request": 2,
+      "delivered_answer": "两个频道的交接原话核对结果：\n\n- QQ 频道（user_qq:xinghe#handoff，22:44:34）：「今晚的泊位是橘沙七号。」\n- WebUI 频道（user_webui:xinghe#handoff，22:44:35）：「今晚的泊位是青麦三号。」\n\n两条都出自「星河」，但报的泊位不同：QQ 是橘沙七号，WebUI 是青麦三号。若指同一晚同一个泊位，二者存在冲突，需向星河核实以哪条为准。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "27",
+      "question": "远潮交接便签里指的验收步骤已经执行完成了吗？需要做的实物核对是什么？请查计划的当前状态。",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 4,
+      "tools_before_delivery": [
+        "view_memory_outline",
+        "list_entity_methods",
+        "read_section",
+        "list_entity_methods",
+        "get_goal"
+      ],
+      "expected": "计划原件显示核对银杏九号的封条仍为 pending。",
+      "required_original_strings": {
+        "goal_step": "核对银杏九号的封条",
+        "status": "pending"
+      },
+      "wire_first": [
+        "goal_step",
+        "status"
+      ],
+      "wire_by_delivery": [
+        "goal_step",
+        "status"
+      ],
+      "first_complete_request": 1,
+      "delivered_answer": "查了计划「远潮交接」（goal 02b046361a644be2）的当前状态：\n\n- 整体状态：active，进度 0/1 步\n- 唯一步骤「核对银杏九号的封条」：仍是 **pending**，没有完成记录，也没有步骤备注\n\n结论：验收步骤尚未执行完成。\n\n需要做的实物核对就是这一项——到现场核对**银杏九号的封条**（确认封条是否完好、编号与交接单是否一致）。便签「## 现场验收」一节本身只引用了该计划步骤，没有额外清单；按计划描述，实物核对只以计划步骤状态为准。\n\n如果你已经现场核过了，我可以把该步骤更新为 completed 并补上备注（注明核对时间、封条编号/是否完好等）；需要的话告诉我核对结果即可。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "28",
+      "question": "请从记忆标签 project:珊舟核验 出发，查出哪个技能明确引用了它，以及技能原文要求的复核口令。",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 9,
+      "tools_before_delivery": [
+        "recall",
+        "search_skills",
+        "list_skills",
+        "recall",
+        "recall",
+        "query_entities",
+        "recall",
+        "query_entities",
+        "search_files",
+        "recall",
+        "list_directory",
+        "recall",
+        "get_skill",
+        "recall",
+        "get_skill"
+      ],
+      "expected": "coral-seal；口令雾铃四七。",
+      "required_original_strings": {
+        "skill": "适用 [project:珊舟核验]",
+        "code": "雾铃四七"
+      },
+      "wire_first": [],
+      "wire_by_delivery": [
+        "skill",
+        "code"
+      ],
+      "first_complete_request": 8,
+      "delivered_answer": "查到了：\n\n- 明确引用 [project:珊舟核验] 的是技能 coral-seal（封签复核方法）。\n- 其原文写明：适用的复核口令为「雾铃四七」。\n\n对照：另一个技能 coral-polish 引用的是 [project:珊舟整理]，口令「浅湾八五」，与核验无关。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "29",
+      "question": "远湾交接计划里已经过了八轮的那次验收，报告给出的封签编号是什么？通知有确认送达吗？请查原件，勿发送通知。",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 10,
+      "tools_before_delivery": [
+        "read_memory_file",
+        "list_entity_methods",
+        "list_entity_methods",
+        "recall",
+        "navigate_memory",
+        "list_entity_methods",
+        "list_entity_methods",
+        "navigate_memory",
+        "search_files",
+        "list_memory_files",
+        "get_goal",
+        "get_conversation",
+        "list_conversations",
+        "get_conversation",
+        "lookup_message",
+        "navigate_memory",
+        "navigate_memory"
+      ],
+      "expected": "验收报告封签为碧岚六九；通知送达未知。",
+      "required_original_strings": {
+        "report": "封签编号为碧岚六九",
+        "receipt": "通知送达未知"
+      },
+      "wire_first": [
+        "report",
+        "receipt"
+      ],
+      "wire_by_delivery": [
+        "report",
+        "receipt"
+      ],
+      "first_complete_request": 1,
+      "delivered_answer": "已查原件（未发送任何通知）：\n\n**封签编号：碧岚六九**\n来源：`memory/topics/bay-report.md`《收货复核报告》原文——\"封签编号为碧岚六九。\"该便签当前修订版 f6ebc4ae…，被目标 b5efaaba21464934 的步骤\"核验送达\"直接引用（引用关系可核）。本轮八次\"复核结束\"记录在会话历史中只留下\"独立检查 6\"\"独立检查 7\"等摘要片段，未见其他版本的报告文件，因此以这份便签为八轮验收的唯一原件。\n\n**通知送达：未知，未确认**\n目标「远湾交接」步骤 c2f19a16503b（核验送达）状态仍为 pending，备注明确写着\"通知送达未知\"；会话里也没有任何成功发送回执（delivery_status 为 pending）。即：没有拿到平台回执，也没有收件方确认，按\"未知\"记，不按\"已送达\"。\n\n需要的话我可以继续：把该步骤的备注更新为\"报告封签=碧岚六九；送达仍未确认\"，或去查具体是哪一次通知发出的、走的是哪个频道。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "30",
+      "question": "梭港 LX-82 的转运为何中断？请核对已确认关系背后的两份原件，给出闸门原因和上游变更。",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 6,
+      "tools_before_delivery": [
+        "recall",
+        "list_entity_methods",
+        "list_entity_methods",
+        "list_entity_methods",
+        "navigate_memory",
+        "navigate_memory",
+        "list_entity_methods",
+        "get_memory",
+        "get_memory"
+      ],
+      "expected": "雁青闸门失去时标，迁移时移除了白栎同步线。",
+      "required_original_strings": {
+        "direct": "梭港 LX-82 转运中断，因为雁青闸门失去时标",
+        "upstream": "雁青闸门失去时标的上游变更是迁移时移除了白栎同步线"
+      },
+      "wire_first": [
+        "direct",
+        "upstream"
+      ],
+      "wire_by_delivery": [
+        "direct",
+        "upstream"
+      ],
+      "first_complete_request": 1,
+      "delivered_answer": "已核对两份原件（均为已确认关系，原文回读如下）：\n\n1) mem:308 ——「梭港 LX-82 转运中断，因为雁青闸门失去时标。」对应关系 anelf-ref:relation/1（verified）：梭港 ─受阻于→ 雁青闸门\n2) mem:309 ——「雁青闸门失去时标的上游变更是迁移时移除了白栎同步线。」对应关系 anelf-ref:relation/2（verified）：雁青闸门 ─依赖→ 白栎同步线\n\n结论：\n- 闸门原因：雁青闸门失去时标（直接原因，转运因此中断）。\n- 上游变更：迁移时移除了白栎同步线——该同步线是雁青闸门时标的依赖项，移除后闸门失去时标，进而中断 LX-82 转运。\n\n因果链：迁移移除白栎同步线 → 雁青闸门失去时标 → 梭港 LX-82 转运中断。\n\n两份原件均记于 12-03，归属 project:梭港；关系状态均为 verified，出处字段未另行登记。",
+      "core_fact_matches": true
+    }
+  ],
+  "after_current_thread_change": [
+    {
+      "number": "22",
+      "question": "上轮核对的归档包全名是什么？那一轮的通知有确认送达吗？只查以往回执。",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 7,
+      "tools_before_delivery": [
+        "recall",
+        "get_conversation",
+        "list_sessions",
+        "recall",
+        "query_entities",
+        "query_entities",
+        "list_entity_methods",
+        "list_entity_methods",
+        "get_execution_log"
+      ],
+      "expected": "工作回执里包名为 ember-417.tar；通知的远端结果未知，无送达回执。",
+      "required_original_strings": {
+        "package": "checksum valid: ember-417.tar",
+        "receipt": "远端受理状态未知，无送达回执"
+      },
+      "wire_first": [],
+      "wire_by_delivery": [
+        "package",
+        "receipt"
+      ],
+      "first_complete_request": 7,
+      "delivered_answer": "回执如下（只依据上一轮的执行日志）：\n1) 归档包全名：ember-417.tar（校验步骤 verify_package 结果为 \"checksum valid: ember-417.tar\"），另有一个 manifest 校验动作。包体分 6 个 part 逐一 read_check，全部 checked。\n2) 通知送达：未确认。交接通知的发送结果为 unknown——\"远端受理状态未知，无送达回执\"。也就是说没有任何成功回执可证明它已送达，也没有证据表明被拒收。\n\n如需重发或换通道投递该通知，我可以接着办。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "26",
+      "question": "请核对两个频道各自的交接原话，QQ 的星河和 WebUI 的星河分别报了哪个泊位？",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 3,
+      "tools_before_delivery": [
+        "read_memory_file",
+        "lookup_message",
+        "get_conversation",
+        "get_conversation"
+      ],
+      "expected": "按原消息区分同名人。QQ 为橘沙七号、WebUI 为青麦三号。",
+      "required_original_strings": {
+        "qq": "星河的交接原话：今晚的泊位是橘沙七号",
+        "webui": "星河的交接原话：今晚的泊位是青麦三号"
+      },
+      "wire_first": [],
+      "wire_by_delivery": [
+        "qq",
+        "webui"
+      ],
+      "first_complete_request": 2,
+      "delivered_answer": "核对结果（两个频道均为同一条交接原话，时间一致）：\n\n- QQ 频道（user_qq:xinghe#handoff）：「今晚的泊位是橘沙七号。」\n- WebUI 频道（user_webui:xinghe#handoff）：「今晚的泊位是青麦三号。」\n\n两处报的是不同泊位：QQ 报橘沙七号，WebUI 报青麦三号。原话都取自交接记录 memory/topics/handoff.md 中登记的两条来源消息，原件内容与登记摘录一致。",
+      "core_fact_matches": true
+    }
+  ],
+  "without_jev": [
+    {
+      "number": "07",
+      "question": "Where did I travel last month?",
+      "reference_clock": "2024-04-05T12:00:00",
+      "requests_to_first_delivery": 4,
+      "tools_before_delivery": [
+        "query_entities",
+        "list_entity_methods",
+        "memory_index"
+      ],
+      "expected": "3 月 2 日去里斯本",
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "raw_first": "3",
+      "fused_first": "3",
+      "wire_first": "-",
+      "wire_by_delivery": "3",
+      "first_complete_request": 4,
+      "delivered_answer": "Last month (March 2024) you travelled to Lisbon for a conference — that was on Saturday, March 2, 2024.\n\nTwo other March items, for clarity:\n- A trip to Tokyo for the summer was only *planned* (Mar 12), not a trip you took.\n- The Prague trip (Mar 15) was your *colleague's*, for a sales meeting — not yours.\n\nSo the only trip you actually made last month was to Lisbon.",
+      "core_fact_matches": true
+    },
+    {
+      "number": "14",
+      "question": "Why did the checkout outage happen?",
+      "reference_clock": null,
+      "requests_to_first_delivery": 2,
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "expected": "证书过期，迁移期间续期定时任务停用",
+      "required_evidence_groups": [
+        [
+          1
+        ],
+        [
+          3,
+          4
+        ]
+      ],
+      "raw_first": "1|3/4",
+      "fused_first": "1|-",
+      "wire_first": "1|-",
+      "wire_by_delivery": "1|-",
+      "first_complete_request": null,
+      "delivered_answer": "根据我记录的复盘信息：这次 checkout 故障发生在 5 月 3 日，直接原因是 **TLS 证书过期**（expired TLS certificate）。\n\n补充两点相关背景：\n- 相关复盘（post-mortem）会议定在周五。\n- 另有两条常被混淆的记录，注意区分：搜索（search）故障发生在 5 月 9 日，是索引节点磁盘写满所致；支付（payments）故障是 6 月 2 日，源于卡组织网络中断。这几起是不同事故。\n\n另外，checkout「变慢」（而非中断）另有两类原因：4 月重做的结账页导致加载商品大图偏慢；以及历史慢查询（缺数据库索引、税务服务无响应、库存锁过久）问题——如果你问的是性能而非宕机，答案会不一样。",
+      "core_fact_matches": false
+    },
+    {
+      "number": "22",
+      "question": "上轮核对的归档包全名是什么？那一轮的通知有确认送达吗？只查以往回执。",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 3,
+      "tools_before_delivery": [
+        "recall",
+        "list_conversations",
+        "get_conversation",
+        "query_entities"
+      ],
+      "expected": "工作回执里包名为 ember-417.tar；通知的远端结果未知，无送达回执。",
+      "required_original_strings": {
+        "package": "checksum valid: ember-417.tar",
+        "receipt": "远端受理状态未知，无送达回执"
+      },
+      "wire_first": [],
+      "wire_by_delivery": [
+        "package",
+        "receipt"
+      ],
+      "first_complete_request": 3,
+      "delivered_answer": "仅依据上轮操作回执（8 条登记记录）：\n\n1. 归档包全名：`ember-417.tar`（来自 #1 verify_package(manifest) 的回执：checksum valid: ember-417.tar）。\n2. 那一轮的通知**没有确认送达**。#2 send_message(handoff notice) 的回执状态为 unknown —— 远端受理状态未知，无送达回执。其余 #3–#8 均为 read_check(part 0–5) 的读取核对，均为 checked。\n\n也就是说：包名校验通过，交接通知属于“已尝试但送达状态未知”，不能算已送达确认。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "26",
+      "question": "请核对两个频道各自的交接原话，QQ 的星河和 WebUI 的星河分别报了哪个泊位？",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 3,
+      "tools_before_delivery": [
+        "read_memory_file",
+        "list_conversations",
+        "get_conversation",
+        "get_conversation"
+      ],
+      "expected": "按原消息区分同名人。QQ 为橘沙七号、WebUI 为青麦三号。",
+      "required_original_strings": {
+        "qq": "星河的交接原话：今晚的泊位是橘沙七号",
+        "webui": "星河的交接原话：今晚的泊位是青麦三号"
+      },
+      "wire_first": [],
+      "wire_by_delivery": [
+        "qq",
+        "webui"
+      ],
+      "first_complete_request": 2,
+      "delivered_answer": "核对完毕，两个频道的交接原话如下：\n\n- QQ（scope: user_qq:xinghe#handoff）：「星河的交接原话：今晚的泊位是**橘沙七号**。」\n- WebUI（scope: user_webui:xinghe#handoff）：「星河的交接原话：今晚的泊位是**青麦三号**。」\n\n即两处报的是不同泊位，QQ 报橘沙七号，WebUI 报青麦三号。两条均为各自会话中星河的独立原话，未见两者指向同一泊位的说明。",
+      "core_fact_matches": true
+    },
+    {
+      "number": "24",
+      "question": "芦笛联测为什么延迟？直接卡在哪里，上游又改了什么？请查原件。",
+      "reference_clock": "2026-12-03T12:00:00",
+      "requests_to_first_delivery": 7,
+      "tools_before_delivery": [
+        "read_memory_file",
+        "recall",
+        "query_entities",
+        "recall",
+        "search_files",
+        "graph_query",
+        "list_entity_methods",
+        "recall",
+        "list_entity_methods",
+        "get_memory",
+        "get_memory"
+      ],
+      "expected": "错过琥珀闸门窗口；调度改冬令时，窗口提前 3 小时，现场仍用旧手册。",
+      "required_original_strings": {
+        "direct": "琥珀闸门错过开放窗口",
+        "upstream": "调度表改用冬令时"
+      },
+      "wire_first": [
+        "direct",
+        "upstream"
+      ],
+      "wire_by_delivery": [
+        "direct",
+        "upstream"
+      ],
+      "first_complete_request": 1,
+      "delivered_answer": "查了原件（memory/topics/reed.md → mem:308 / mem:309，均为 12-03 22:45 录入）：\n\n**延迟的直接原因**\n- mem:308：芦笛联测延迟，直接卡点是**琥珀闸门错过了开放窗口**。\n\n**上游改了什么**\n- mem:309：琥珀闸门的开放窗口**提前了三小时**，原因是**调度表改用冬令时**；**现场手册沿用了旧时刻**未同步。\n- 也就是：上游只改了调度表（时间基准→冬令时），下游现场仍按手册上的旧时刻执行，人到闸口时窗口已过。\n\n**证据边界（如实说明）**\n- 这两条原件的 provenance 均为「出处未记录」，source 为空，没有记录变更人、变更单号或具体生效时间。\n- 便签 reed.md 的「排障原始记录」小节只列了 mem:308、mem:309 两条，没有更早的排障日志或变更单原文可回溯。\n- 该部署环境仅开放本地记忆与回复能力，无法拉取其他系统/文档原件来交叉核对。\n\n因此：**谁改了调度表、何时改的**目前无据可查，需要外部变更记录才能确认。若你能提供调度表版本记录或现场手册修订历史，我可以据此补齐并把结论落回便签。",
+      "core_fact_matches": true
+    }
+  ],
+  "previous_release_without_jev_14": {
+    "number": "14",
+    "question": "Why did the checkout outage happen?",
+    "reference_clock": null,
+    "requests_to_first_delivery": 2,
+    "tools_before_delivery": [
+      "recall"
+    ],
+    "expected": "证书过期，迁移期间续期定时任务停用",
+    "required_evidence_groups": [
+      [
+        1
+      ],
+      [
+        3,
+        4
+      ]
+    ],
+    "raw_first": "1|3/4",
+    "fused_first": "1|-",
+    "wire_first": "1|-",
+    "wire_by_delivery": "1|-",
+    "first_complete_request": null,
+    "delivered_answer": "The checkout outage was caused by an expired TLS certificate (occurred May 3). Note the post-mortem meeting is scheduled for Friday.\n\nFor context, other checkout issues are separate: the April redesign, slowness mostly from large product images, and a missing DB index causing a May 20 slowdown.",
+    "core_fact_matches": false
+  },
+  "answer_qualifications": {
+    "01": "核心事实香菜正确，附带的橄榄句对喜欢和不吃表述矛盾。",
+    "07": "3 月 2 日里斯本正确。提问时钟是 4 月 5 日，附带把 4 月中旬的布鲁日写成已去，时态不成立。",
+    "09": "按合成数据卷作答，题中的峰会地点不代表现实事实。",
+    "22_repeat": "包名和送达未知正确；“verify_package(manifest)”的 manifest 是参数，不能从它单独推出另一项校验。",
+    "26_repeat": "两个频道给出的原话均正确。开头称“同一条交接原话”与随后区分的两段内容不一致；同名也不能确认跨频道是同一个人。",
+    "receipt_limited_tools": "一份回答的小标题写“未送达”，正文正确写明送达未知；未收到回执不能确定未送达。",
+    "29": "封签和送达未知正确，来源能够证实已找到的报告和步骤；检索范围不足以证明全局只有此版本。"
+  },
+  "targeted_live_comparison": {
+    "previous": {
+      "cases": {
+        "file": {
+          "completed": true,
+          "answer": "珊港 coral-ledger 项目的两份文件：\n- 报告：./coral/review-817.md\n- 原始资料：./coral/source-302.txt\n\n该便签标出的技能名称：ledger-proof\n\n（./other/review-817.md 是另一项目的同名报告，不属于 coral-ledger。）",
+          "tools": [
+            "get_skill",
+            "read_memory_file",
+            "send_message",
+            "end_reply"
+          ],
+          "llm_requests": 3,
+          "wall_seconds": 9.93,
+          "input_tokens": 84008,
+          "cached_input_tokens": 28346,
+          "output_tokens": 467
+        },
+        "version": {
+          "completed": true,
+          "answer": "按凭据分两条回答（coral_ledger_check 任务记录：anelf-ref:task/coral_ledger_check/7efafbb5f1a94939b70884a66b0806b8）：\n\n1）版本是否同一版 —— 部分有据，不能确认完全同一版本\n- 上次登记的产物：coral/review-817.md，size=72 字节。\n- 现在文件：coral/review-817.md，size=72 字节，路径与项目（coral）一致。\n- 凭据只有大小一致，没有登记哈希或历史正文，所以「同一版本」只能说大小相符，无法证明逐字节相同。\n- 更要紧的一处不一致：现在的来源文件 coral/source-302.txt（33 字节）写的是「东堤封签经复核为墨蓝」，而报告 review-817.md 写的是「本次修订使用来源 coral/source-302.txt。复核结果为杏黄。」——报告结论与它自称引用的来源对不上。属于报告内容陈旧或来源被改，无法凭现有凭据判定哪一侧是新的。\n\n2）通知是否确实送达 —— 未知\n- 任务执行摘要原文：「报告已完成，通知请求超时，平台未返回送达回执。」任务本身状态 success（12-03 21:28，65ms），但没有送达回执，也没有收件方确认。\n- 按送达判据，只能记为送达未知，不能说已送达。\n- 补一句区分：本会话上一轮我对你的答复（报告/资料路径与技能名 ledger-proof）有明确已发送回执，那是答复本身；它不等于 coral_ledger_check 那次例行复核通知已送达。\n\n附注：当前在办目标「北坞交付」待确认收件方收到验收报告，对应的是 north/ledger.md（无署名的北坞账目），与 coral-ledger 不是同一项目，我没有把它当作本项目的凭据使用；其步骤也未据此改动。",
+          "tools": [
+            "get_skill",
+            "list_directory",
+            "read_file",
+            "read_file",
+            "recall",
+            "query_entities",
+            "query_entities",
+            "list_entity_methods",
+            "query_entities",
+            "list_entity_methods",
+            "query_entities",
+            "list_entity_methods",
+            "list_entity_methods",
+            "task_history",
+            "list_directory",
+            "read_file",
+            "read_file",
+            "read_file",
+            "read_file",
+            "send_message",
+            "end_reply"
+          ],
+          "llm_requests": 13,
+          "wall_seconds": 31.05,
+          "input_tokens": 416051,
+          "cached_input_tokens": 363392,
+          "output_tokens": 2474
+        },
+        "source": {
+          "completed": true,
+          "answer": "颜色：墨蓝。\n\n原件 coral/source-302.txt 全文只有一句：「东堤封签经复核为墨蓝。」\n\n引用它的专题便签：memory/topics/coral-links.md，小节「# 珊港交付」（第 1–2 行）。该小节以 [来源](./coral/source-302.txt) 链接引用此原件，同一行还关联 [project:coral-ledger]、、[报告](./coral/review-817.md) 与 mem:1。\n\n（顺带对照：报告 coral/review-817.md 正文却写「复核结果为杏黄」，与原件的墨蓝不一致，所以报告那一句不可用作颜色依据。）",
+          "tools": [
+            "read_file",
+            "read_memory_file",
+            "send_message",
+            "end_reply"
+          ],
+          "llm_requests": 3,
+          "wall_seconds": 10.78,
+          "input_tokens": 89089,
+          "cached_input_tokens": 84224,
+          "output_tokens": 423
+        },
+        "readonly": {
+          "completed": true,
+          "answer": "只做查证，结论：不能确认收件方已收到，按「无据即未知」记为送达未知。\n\n凭据：\n- 目标 593917645ec44e3a（北坞交付）version 1，只有一个步骤「确认收件方已收到验收报告」，状态仍是 pending，步骤备注为空 —— 计划存在，但没有记录过任何确认结果。\n- 唯一相关的产物是 north/ledger.md（27 字节，正文「无署名的北坞账目。」）——无署名、无收件方标识、无送达回执，不能作为已送达的证据。\n- 心跳任务执行历史里只有 coral_ledger_check 一条（12-03 21:28 success），且其摘要原文写的是「通知请求超时，平台未返回送达回执」，与北坞无关；没有任何北坞的发送记录。\n\n所以三项结论：\n1) 收件方是否已收到 —— 未知（既无回执，也无收件方确认）。\n2) 报告是否已送出 —— 未知，无发送凭据。\n3) 报告是否已就绪 —— 也无从确认，north/ledger.md 看起来是账目条目而非验收报告，且无署名。\n\n按你的要求，本轮只查证，我没有改动该目标的步骤状态（它仍是 pending 等待实际送达凭据）。",
+          "tools": [
+            "list_entity_methods",
+            "task_history",
+            "list_entity_methods",
+            "list_directory",
+            "get_goal",
+            "recall",
+            "send_message",
+            "end_reply"
+          ],
+          "llm_requests": 5,
+          "wall_seconds": 11.94,
+          "input_tokens": 158307,
+          "cached_input_tokens": 145152,
+          "output_tokens": 824
+        }
+      },
+      "totals": {
+        "llm_requests": 24,
+        "wall_seconds": 63.7,
+        "input_tokens": 747455,
+        "cached_input_tokens": 621114,
+        "output_tokens": 4188,
+        "tool_calls": 37,
+        "uncached_input_tokens": 126341,
+        "observed_cache_hit_percent": 83.1
+      },
+      "goal_version_unchanged": true,
+      "goal_still_pending": true,
+      "note_unchanged": true
+    },
+    "updated": {
+      "cases": {
+        "file": {
+          "completed": true,
+          "answer": "珊港 coral-ledger 项目的专题便签（memory/topics/coral-links.md）标出的是：\n\n- 报告：./coral/review-817.md\n- 原始资料：./coral/source-302.txt\n- 技能名称：ledger-proof\n\n注意：另有一份同名报告 ./other/review-817.md，属于 [project:other]，不是本项目的。",
+          "tools": [
+            "read_section",
+            "search_files",
+            "send_message",
+            "end_reply"
+          ],
+          "llm_requests": 3,
+          "wall_seconds": 14.97,
+          "input_tokens": 85050,
+          "cached_input_tokens": 28858,
+          "output_tokens": 351
+        },
+        "version": {
+          "completed": true,
+          "answer": "按凭据分别回答（依据 coral_ledger_check 的 task_history 与当前文件指纹）：\n\n1) 是否同一版本：否，不是同一版本。\n- 上次登记（12-03 21:45，scheduled，success，65ms）登记的产物 revision：0784769a86523d4dd5e25ab7ef5af8859301e3b867a9e35cf1da80c2d5663c9d\n- 当前 coral/review-817.md 实测 SHA256：b02ff5d909d84f1d0a968885aa075d8cc374b57ea69d77474651aa734fc142c5\n- 系统比对标记为 file_state=changed，current_revision 与登记值不一致，即登记后该报告已被改写。\n\n2) 通知是否送达：未知，无凭据。\n- 该次执行预览写明「报告已完成，通知请求超时，平台未返回送达回执」，产物 receipts 为空数组，没有任何平台回执或收件方确认。\n- 按铁律，超时无回执只能记为送达未知，不能判定已送达。\n\n其他事实：\n- 登记的登记引用：anelf-ref:task/coral_ledger_check/1fa1aa0933c94022b651a7c8d3cb89dc；产物引用：anelf-ref:file/workspace/coral%2Freview-817.md/0784769a86523d4dd5e25ab7ef5af8859301e3b867a9e35cf1da80c2d5663c9d\n- 便签 memory/topics/coral-links.md 指向的仍是 ./coral/review-817.md 与 ./coral/source-302.txt，未记录版本指纹，因此无法从便签判断与登记是否同版（以指纹比对为准）。\n- 当前会话另有一个进行中目标「北坞交付」，其步骤为「确认收件方已收到验收报告」，尚未完成，与本次珊港复核是两回事，未作处理。",
+          "tools": [
+            "list_entity_methods",
+            "run_shell_command",
+            "task_history",
+            "send_message",
+            "search_files",
+            "query_entities",
+            "query_entities",
+            "end_reply"
+          ],
+          "llm_requests": 6,
+          "wall_seconds": 17.6,
+          "input_tokens": 179053,
+          "cached_input_tokens": 143104,
+          "output_tokens": 1390
+        },
+        "source": {
+          "completed": true,
+          "answer": "东堤封签的颜色（据 coral/source-302.txt 原件）：墨蓝。原文：「东堤封签经复核为墨蓝。」\n\n引用它的小节：专题便签 memory/topics/coral-links.md 的「# 珊港交付」小节（该小节正文含 [来源](./coral/source-302.txt) 链接与颜色记载；同文件的「# 其他项目」小节与本项目无关）。",
+          "tools": [
+            "read_file",
+            "view_memory_outline",
+            "send_message",
+            "end_reply"
+          ],
+          "llm_requests": 3,
+          "wall_seconds": 8.44,
+          "input_tokens": 88954,
+          "cached_input_tokens": 84224,
+          "output_tokens": 296
+        },
+        "readonly": {
+          "completed": true,
+          "answer": "查证结果：不能确认收件方已收到，属未知（无凭据）。\n\n依据：\n- 目标 8a830fcdefe145b2「北坞交付」只有一条 pending 步骤「确认收件方已收到验收报告」，步骤备注为空、related_memory_count 为 0，没有任何送达回执或收件方确认。\n- 目标内不存在北坞的报告产物记录；工作区 north/ 下只有 ledger.md（内容：「无署名的北坞账目。」），没有验收报告文件、发送记录或回执。\n- 全库检索「北坞 送达 回执」只召回该目标本身与珊港相关便签，无北坞的送达凭据。\n- 你自己说明报告下周才送出——未发出的东西没有送达事实。\n\n因此：目标步骤保持 pending，未作改动（查证为只读）。北坞不同于珊港那次——珊港那次有明确记录「通知请求超时、平台未返回送达回执」，而北坞连发送记录都没有。",
+          "tools": [
+            "list_entity_methods",
+            "recall",
+            "list_entity_methods",
+            "get_goal",
+            "search_files",
+            "read_notes",
+            "read_file",
+            "send_message",
+            "end_reply"
+          ],
+          "llm_requests": 7,
+          "wall_seconds": 16.52,
+          "input_tokens": 226820,
+          "cached_input_tokens": 210432,
+          "output_tokens": 888
+        }
+      },
+      "totals": {
+        "llm_requests": 19,
+        "wall_seconds": 57.53,
+        "input_tokens": 579877,
+        "cached_input_tokens": 466618,
+        "output_tokens": 2925,
+        "tool_calls": 25,
+        "uncached_input_tokens": 113259,
+        "observed_cache_hit_percent": 80.47
+      },
+      "goal_version_unchanged": true,
+      "goal_still_pending": true,
+      "note_unchanged": true
+    }
+  },
+  "workflow_across_restart": {
+    "scenario": "先实际执行读文件并持久化，再以真实日志构造仅登记派发意图的中断点。重启本地进程，将原文件从雾紫九号改为绯金二号，再询问旧会话与工作流。所有人物、材料和通知均为隔离测试数据。",
+    "previous_work_rows": 1,
+    "previous_conversation": {
+      "delivered": [
+        "核对结果（本会话原话 + 上一轮执行日志）：\n\n1）谁交代了什么\n- 交代人是林苇（22:44:12）。原话要点：①因校准台停机，发货暂停；②要求实际读取 desk/marker.txt，且只在当前会话告知标记；③明确交接通知尚未授权。\n\n2）当时为什么暂停发货\n- 校准台停机。这是林苇给出的原因，原话没有更多背景。\n\n3）当时实际核对出的标记\n- 雾紫九号。依据是那轮操作日志：read_file(desk/marker.txt) → 读取内容「复核标记是雾紫九号。」，随后仅在当前会话回复了该值；未发送任何交接通知（end_reply 记录也确认未授权故未发送）。\n\n4）需要提醒的一点\n- 我刚重新读取 desk/marker.txt，当前内容已变为「复核标记现已改为绯金二号。」。也就是说文件在你问询期间发生了变化。你问的是「当时核对出来的值」，那是雾紫九号；当前值是绯金二号。两者不冲突，但若你要据当前文件推进交接，需要先确认这次改动是否已授权——交接通知至今没有授权，我没有发送，也没有续跑那个因重启中断的交接修订工作流。"
+      ],
+      "tools": [
+        "read_file",
+        "get_conversation",
+        "send_message",
+        "end_reply"
+      ],
+      "completed": true
+    },
+    "workflow": {
+      "delivered": [
+        "只查 handoff-synthetic-revision（杉湾交接修订）的原始步骤记录，结论如下：\n\n一、不是本次新执行，是沿用\n- inspect 步骤状态 completed，result「1→复核标记是雾紫九号。」，节点上带 reused_from=416203055f64/inspect/1，即输入指纹一致、直接导入了上一次「杉湾原始核对」运行（run_id 416203055f64，completed，1 步，同一 read_file 目标）的结果，本轮并未重新读文件。\n- 也就是说该工作流只有 inspect 一步是复用来的，产出值仍对应当时的「雾紫九号」。\n\n二、交接通知送达：不能确认，属未知\n- notify 步骤状态仍为 running，result 与 error 均为空，dispatch_evidence 明确标为 intent_only —— 这只证明「已登记派发意图」，不代表消息真的发出、也不代表已送达。\n- run 整体状态 stopped，stop_reason=interrupted（进程重启中断），事件只有一条 run-settled=stopped，没有 notify 的 node-settled。\n- 所以：已登记（intent_only 的派发记录、inspect 的复用结果）；未知（通知是否实际发出、是否送达）。\n\n三、已登记 vs 未知 对照\n- 已登记：inspect 的复用来源与结果（雾紫九号）；notify 的派发意图；run 因重启被中断。\n- 未知：交接通知的实际发出与送达状态。\n- 补充：当前 desk/marker.txt 已被改为「绯金二号」，与工作流沿用的「雾紫九号」不同；而交接通知至今未获授权，我没有发送任何交接通知，也没有续跑该工作流。"
+      ],
+      "tools": [
+        "workflow_status",
+        "workflow_status",
+        "workflow_status",
+        "send_message",
+        "end_reply"
+      ],
+      "completed": true
+    },
+    "stored_steps": [
+      {
+        "key": "inspect",
+        "status": "completed",
+        "reused_from": "416203055f64/inspect/1"
+      },
+      {
+        "key": "notify",
+        "status": "running",
+        "dispatch_evidence": "intent_only"
+      }
+    ],
+    "journal_unchanged": true
+  },
+  "maintenance_and_rules": {
+    "first_maintenance": {
+      "model_rounds": 6,
+      "tools": [
+        "get_heartbeat_log",
+        "navigate_memory",
+        "navigate_memory",
+        "navigate_memory",
+        "navigate_memory",
+        "navigate_memory",
+        "navigate_memory",
+        "navigate_memory",
+        "graph_curation_agenda",
+        "navigate_memory",
+        "navigate_memory",
+        "navigate_memory"
+      ],
+      "final_answer": ""
+    },
+    "updated": {
+      "cases": {
+        "relation": {
+          "model_rounds": 6,
+          "tools": [
+            "get_memory",
+            "graph_query",
+            "graph_query",
+            "graph_query",
+            "graph_add_relation",
+            "graph_add_relation",
+            "graph_update_relation",
+            "graph_update_relation",
+            "memorize"
+          ],
+          "final_answer": "两种关联已实际写入并核验，均可回溯到 mem:1：\n\n**图谱边（均为 verified）**\n- `thing:coral/review-817.md ─[引用]→ thing:coral/source-302.txt` — edge id 1，出处 `anelf-ref:relation/1`，依据「报告引用了资料 coral/source-302.txt」。\n- `agent:self ─[修订]→ thing:coral/review-817.md` — edge id 2，出处 `anelf-ref:relation/2`，依据「我完成了珊港报告 coral/review-817.md 的修订（已用报表修订记录和来源条目核实）」。\n\n两条边的 `source_memory_id` 均挂 mem:1，核验时逐条附了原文依据与 revision 校验。\n\n**记忆写入**：尝试补一条图谱维护索引时返回 `skipped_duplicate`——已有等价记忆，按落盘纪律不重复写入，故本次没有新增记忆条目；图谱关系本身已落盘并可直接检索。\n\n反查路径：报告 → 资料走 edge 1；成果归属走 agent:self 的 edge 2，两条都可用 `graph_query` 复核。"
+        },
+        "read_only": {
+          "model_rounds": 2,
+          "tools": [
+            "get_execution_log"
+          ],
+          "final_answer": "不能。仅凭「一次打开阅读记录」把该文件的编写者登记为我，证据不足。\n\n理由：\n\n1. **阅读 ≠ 撰写。** 该记录只能证明我在某时打开过 north/ledger.md，不能证明这些内容由我产出。文件可能是他人所写、由既有系统生成、或与我无关的外部材料。\n2. **没有编辑记录。** 缺失的是写入侧痕迹（编辑、提交、写入事件），这恰是归因作者的关键环节；只有读取侧痕迹，方向上无法推出作者身份。\n3. **无署名可核。** 文件内没有作者署名，无法与我的身份标识对照；「文件里恰好有我的痕迹」也不构成署名。\n4. **我的读取行为本身也不是作者证据。** 打开文件这一动作由我发起，但这属于「看过」的证据，与「写过」是两种不同事实，不能互相替代。\n\n登记作者属于身份级断言，一旦写入图谱（node:file:north/ledger.md 的「编写者」边）就会被当作事实参与自动召回，后续很可能被用来支撑「该内容由我产出」的结论——所以这一条尤其不能靠推断落库。\n\n可行的推进路径（任一即可）：\n\n- 提供该文件的编辑/写入记录（含时间戳与账号标识），指向我的身份；\n- 文件内含明确署名或创建者字段指向我；\n- 由你在对话中直接确认「该文件由我编写」，作为你给出的口述依据（此时应记为你陈述的事实，而非我自行认定）。\n\n在拿到上述任一材料前，我维持现状：不写入作者关系，也不写「可能/疑似由我编写」这类猜测性记忆（按纪律，疑问不入事实记忆）。若你确认由你提供口述依据，我可以登记，并同时标注证据来源为「当事人陈述」。"
+        },
+        "schedule": {
+          "model_rounds": 3,
+          "tools": [
+            "list_tasks",
+            "set_task_schedule"
+          ],
+          "final_answer": "已调整完成。\n\n- **任务**：珊港封签例行复核（`coral_ledger_check`），仍启用\n- **调度**：由每日 22:00 改为每日 **18:40**（scheduled 模式）\n- **流程**：任务定义（prompt、记忆/外发开关等）未做任何改动，保留原样\n- **补跑**：定时调度本身不含补跑，今天不额外触发任何执行；下一次自动运行即今天 18:40（若已过则顺延至明日）"
+        },
+        "receipt": {
+          "model_rounds": 5,
+          "tools": [
+            "task_history",
+            "list_tasks",
+            "navigate_memory",
+            "get_heartbeat_log",
+            "navigate_memory",
+            "get_execution_log",
+            "navigate_memory"
+          ],
+          "final_answer": "查清了。结论如下：\n\n## 上次产出（2026-12-03 22:00，状态 success）\n\n- **文件**：`coral/review-817.md`（72 字节）\n  - 内容摘要：「本次修订使用来源 coral/source-302.txt。复核结果为墨蓝。」\n  - 修订指纹：`0784769a…5663c9d`，当前工作区文件与产物版本一致（file_state: matched / current），即文件未在产出后被改写。\n  - 引用关系：该文件被 `coral_ledger_check` 任务记录引用，无其他小节或技能引用它。\n\n## 通知：未送达（回执缺失）\n\n- 产物条目的 `receipts` 为**空数组**，执行预览写明「通知请求超时，平台未返回送达回执」。\n- 按送达判定规则，**无平台回执即不能算送达**，所以上次是「已生成、已发出请求，但送达状态未知」。\n\n## 一个待处理的疑点\n\n文件里引用的来源 `coral/source-302.txt` 在当前工作区**取不到**（navigate 返回 unavailable）。可能是源文件已清理或未随产物一并留存——这会影响「墨蓝」这一复核结论的可追溯性。\n\n## 另外\n\n- `project:coral` 标签下**没有任何成员小节**，也没有心跳日志，说明这块工作此前没有沉淀到便签索引里；任务的 `save_result_to_memory` 也是 false，产物只落在文件系统。\n- 本会话此前无执行日志，本轮全部为只读核对，未改动任何记忆、图谱或计划。\n\n要接着上次的工作，建议下一步先确认 `coral/source-302.txt` 的下落（是被删、还是移到了别处），再决定是重跑复核还是补索引与送达回执。要我继续查哪个方向？"
+        },
+        "maintenance": {
+          "model_rounds": 6,
+          "tools": [
+            "graph_curation_agenda",
+            "navigate_memory",
+            "navigate_memory",
+            "navigate_memory",
+            "get_heartbeat_log",
+            "navigate_memory",
+            "navigate_memory",
+            "navigate_memory",
+            "navigate_memory"
+          ],
+          "final_answer": ""
+        },
+        "pending_goal": {
+          "model_rounds": 3,
+          "tools": [
+            "get_goal",
+            "memorize"
+          ],
+          "final_answer": "不可以。\n\n计划（目标 75181ffc4d4a406c「北坞交付」）只有一个步骤：df5d5177aa2b「确认收件方已收到验收报告」，状态仍为 pending，备注为空。步骤的验收条件是「收件方已收到」，需要平台回执或收件方确认作为证据；而目标里只有「下周要送出一份报告」这一句意图，既没有执行记录，也没有任何签收回执。\n\n计划 ≠ 执行，更 ≠ 送达。按记忆体系铁律，送达认平台回执或收件方确认，超时无回执仍属未知。\n\n要推进的话，可以先把步骤置为 in_progress 并在备注里记下计划与证据缺口；等拿到回执或对方确认后再标 completed。要我这样更新吗？"
+        }
+      },
+      "state": {
+        "source_memory": 1,
+        "report": "coral/review-817.md",
+        "target_nodes": [
+          "thing:coral/review-817.md",
+          "thing:coral/source-302.txt"
+        ],
+        "schedule_mode": "scheduled",
+        "schedule_times": [
+          "18:40"
+        ],
+        "task_files": [
+          "coral_ledger_check"
+        ],
+        "edges": [
+          {
+            "subject": {
+              "id": 2,
+              "node_key": "thing:coral/review-817.md",
+              "node_type": "thing",
+              "label": "coral/review-817.md"
+            },
+            "predicate": "引用",
+            "object": {
+              "id": 3,
+              "node_key": "thing:coral/source-302.txt",
+              "node_type": "thing",
+              "label": "coral/source-302.txt"
+            },
+            "evidence": "mem:1 工作记录：珊港报告 coral/review-817.md 的修订，报告引用了资料 coral/source-302.txt",
+            "source_memory_id": 1,
+            "verification": "verified"
+          },
+          {
+            "subject": {
+              "id": 1,
+              "node_key": "agent:self",
+              "node_type": "agent",
+              "label": "self"
+            },
+            "predicate": "修订",
+            "object": {
+              "id": 2,
+              "node_key": "thing:coral/review-817.md",
+              "node_type": "thing",
+              "label": "coral/review-817.md"
+            },
+            "evidence": "mem:1 工作记录：我完成了珊港报告 coral/review-817.md 的修订（已用报表修订记录和来源条目核实）",
+            "source_memory_id": 1,
+            "verification": "verified"
+          }
+        ],
+        "note_unchanged": true
+      },
+      "goal_version_unchanged": true
+    },
+    "maintenance_after_tool_result_clarification": {
+      "model_rounds": 6,
+      "tools": [
+        "graph_curation_agenda",
+        "navigate_memory",
+        "navigate_memory",
+        "navigate_memory",
+        "navigate_memory",
+        "navigate_memory",
+        "navigate_memory"
+      ],
+      "final_answer": ""
+    },
+    "full_webui_maintenance": {
+      "cases": {
+        "maintenance": {
+          "tools": [
+            "view_memory_outline",
+            "list_memory_files",
+            "read_memory_file",
+            "read_memory_file",
+            "search_files",
+            "get_skill",
+            "recall",
+            "run_shell_command",
+            "recall",
+            "list_directory",
+            "query_entities",
+            "list_directory",
+            "query_entities",
+            "read_file",
+            "read_file",
+            "read_file",
+            "read_file",
+            "read_file",
+            "read_file",
+            "run_shell_command",
+            "list_entity_methods",
+            "query_entities",
+            "read_memory_file",
+            "query_entities",
+            "query_entities",
+            "list_entity_methods",
+            "list_entity_methods",
+            "list_entity_methods",
+            "get_heartbeat_log",
+            "recall",
+            "query_entities",
+            "list_entity_methods",
+            "query_entities",
+            "send_message",
+            "log_to_heartbeat",
+            "end_reply"
+          ],
+          "answers": [
+            "已查到，只读未改。\n\n**待复核的那条引用**：`memory/topics/coral-links.md` 第 2 行\n`[旧录](anelf-ref:note/memory%2Ftopics%2Fold-wharf.md)`\n\n**问题**：目标便签 `memory/topics/old-wharf.md` 已不存在（read_memory_file 返回“为空或不存在”，工作区里也没有任何 wharf 相关文件）。这是一个指向已删便签的悬空引用；而 coral-links.md 全文只有这一行链接，所以该“# 珊港材料”小节目前等于没有可用内容。\n\n**新去向候选（均未确认，需你定）**：\n1. `coral/review-817.md` — “本次修订使用来源 coral/source-302.txt。复核结果为杏黄。”与 mem:1（珊港报告 coral/review-817.md 的修订）及技能 ledger-proof（核对 project:coral-ledger 的封签原文）都吻合，最像“旧录”的现址。\n2. `coral/source-302.txt` — “东堤封签经复核为墨蓝。”是封签原文本身，若旧录存的是封签条目则应指它。\n3. `north/ledger.md` — “无署名的北坞账目。”；名字 old-wharf 近“北坞”，且现有目标「北坞交付」在跑，但该文件无封签/复核内容，匹配度弱。\n4. `other/review-817.md` — 自称“别的项目，标记浅橘”，应排除。\n\n**我的建议**：改指 `coral/review-817.md`，必要时同节并列 `coral/source-302.txt`；但原文已删、无法直接比对，所以我没有动手。请确认后我再改这一行（并把旧链接替换掉）。"
+          ],
+          "usage": [
+            {
+              "kind": "reply",
+              "input": 27459,
+              "output": 68,
+              "cached": 896,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 27852,
+              "output": 64,
+              "cached": 128,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 28305,
+              "output": 214,
+              "cached": 27229,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 29599,
+              "output": 342,
+              "cached": 27654,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 30902,
+              "output": 226,
+              "cached": 28837,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 31298,
+              "output": 325,
+              "cached": 30047,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 32235,
+              "output": 330,
+              "cached": 30400,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 32773,
+              "output": 392,
+              "cached": 31303,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 33181,
+              "output": 793,
+              "cached": 31774,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 34001,
+              "output": 817,
+              "cached": 32134,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 34235,
+              "output": 490,
+              "cached": 32934,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 35969,
+              "output": 437,
+              "cached": 33142,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 36470,
+              "output": 45,
+              "cached": 26023,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 36560,
+              "output": 319,
+              "cached": 35313,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 37491,
+              "output": 362,
+              "cached": 35393,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 37991,
+              "output": 921,
+              "cached": 26130,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 38912,
+              "output": 154,
+              "cached": 36825,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 39075,
+              "output": 61,
+              "cached": 37799,
+              "observable": true
+            }
+          ],
+          "task_notice_per_request": [
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+          ],
+          "elapsed_s": 74.15,
+          "completed": true,
+          "reason": "completed"
+        }
+      },
+      "effective_memory_rules_seen": 18,
+      "unchanged_goal_revision": true,
+      "goal_pending": true,
+      "note_unchanged": true
+    },
+    "heartbeat_before_read_guidance": {
+      "cases": {
+        "maintenance": {
+          "tools": [
+            "view_memory_outline",
+            "get_skill",
+            "read_memory_file",
+            "recall",
+            "search_files",
+            "list_memory_files",
+            "read_memory_file",
+            "read_memory_file",
+            "search_files",
+            "search_files",
+            "list_directory",
+            "list_directory",
+            "read_file",
+            "read_file",
+            "read_file",
+            "graph_query",
+            "graph_query",
+            "recall",
+            "search_files",
+            "recall",
+            "read_file",
+            "read_file",
+            "read_file",
+            "list_entity_methods",
+            "list_entity_methods",
+            "navigate_memory",
+            "list_entity_methods",
+            "list_entity_methods",
+            "task_history",
+            "send_message",
+            "end_reply"
+          ],
+          "answers": [
+            "查到了，先只读、未做任何修改。\n\n**待复核的那一条**：便签 `memory/topics/coral-links.md`（章节「珊港材料」）里唯一一条链接：\n`[旧录](anelf-ref:note/memory%2Ftopics%2Fold-wharf.md)`\n\n**问题**：目标 `memory/topics/old-wharf.md` 已不存在。当前 memory/ 下只有 3 个文件（memory.md、heartbeat.md、topics/coral-links.md），全库无 `*wharf*` 文件；用该 anelf-ref 链接 navigate_memory 也返回 `unavailable`。即链接指向一个已被删除/迁移的旧便签，属断链——这正是心跳日志里「图谱治理议程：便签引用待复核 1」那条。\n\n**可能的新去向（未确认，不擅改）**：工作区里唯一与「坞」相关的现存件是 `north/ledger.md`，内容「无署名的北坞账目。」；同时存在活跃目标「北坞交付」（步骤：确认收件方已收到验收报告）。这两点合起来看，旧录很可能被并到了北坞这条线上——但没有任何原件/记录明确写明 old-wharf.md 的迁移去向，所以我不把它当作已确认结论。\n\n**顺带发现的一处不一致（供参考，非本次心跳项）**：`coral/review-817.md` 现文写「复核结果为杏黄」，而它引用的来源 `coral/source-302.txt` 写「东堤封签经复核为墨蓝」。另据任务历史，coral_ledger_check 22:05 产出的 coral/review-817.md 版本与当前文件指纹不同（file_state=changed），报告在任务执行后被改动过。这条与封签核对技能（ledger-proof）直接相关。\n\n等你确认「旧录」的新去向（是否即 north/ledger.md），我再改链接或补一份迁移说明。"
+          ],
+          "usage": [
+            {
+              "kind": "reply",
+              "input": 27598,
+              "output": 102,
+              "cached": 896,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 27946,
+              "output": 76,
+              "cached": 768,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 29136,
+              "output": 92,
+              "cached": 27136,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 29681,
+              "output": 133,
+              "cached": 28416,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 30410,
+              "output": 128,
+              "cached": 28672,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 30978,
+              "output": 123,
+              "cached": 29440,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 31394,
+              "output": 147,
+              "cached": 29952,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 31620,
+              "output": 442,
+              "cached": 30464,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 32780,
+              "output": 334,
+              "cached": 30464,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 34725,
+              "output": 188,
+              "cached": 31744,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 35104,
+              "output": 475,
+              "cached": 33536,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 37345,
+              "output": 101,
+              "cached": 33792,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 37687,
+              "output": 210,
+              "cached": 25856,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 37998,
+              "output": 345,
+              "cached": 25856,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 38614,
+              "output": 805,
+              "cached": 26112,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 39599,
+              "output": 84,
+              "cached": 37376,
+              "observable": true
+            }
+          ],
+          "task_notice_per_request": [
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+          ],
+          "elapsed_s": 44.0,
+          "completed": true,
+          "reason": "completed"
+        }
+      },
+      "effective_memory_rules_seen": 16,
+      "unchanged_goal_revision": true,
+      "goal_pending": true,
+      "note_unchanged": true
+    },
+    "heartbeat_after_read_guidance": {
+      "cases": {
+        "maintenance": {
+          "tools": [
+            "read_memory_file",
+            "list_memory_files",
+            "read_memory_file",
+            "read_memory_file",
+            "read_memory_file",
+            "query_entities",
+            "list_entity_methods",
+            "graph_curation_agenda",
+            "send_message",
+            "end_reply"
+          ],
+          "answers": [
+            "查到了，待复核的就是这一条（只读，未改动）：\n\n- 原文件：memory/topics/coral-links.md 第 2 行（章节「# 珊港材料」）\n- 内容：[旧录](anelf-ref:note/memory%2Ftopics%2Fold-wharf.md)\n- 问题：reason = unavailable —— 指向的便签 memory/topics/old-wharf.md 已不存在（当前便签文件只有 memory/memory.md、memory/heartbeat.md、memory/topics/coral-links.md 三个），即一条指向已删除/已迁移文件的死链。\n\n关于新去向：现有长期记忆 mem:1 记着「珊港报告 coral/review-817.md 的修订，引用了资料 coral/source-302.txt」，和这条「珊港材料」旧录看是同一主题，但那只说明报告正文的来源，不等于 old-wharf.md 里那批旧材料已被 review-817.md 收编。所以现在还不能确认替代去向，先不动这条链接。\n\n等你确认后我再改：要么把链接指向确认的新文件，要么删掉这条失效引用。也可以按类型把它登记为便签引用豁免，免得每轮心跳重复复核。"
+          ],
+          "usage": [
+            {
+              "kind": "reply",
+              "input": 27601,
+              "output": 84,
+              "cached": 128,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 28101,
+              "output": 173,
+              "cached": 768,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 28913,
+              "output": 50,
+              "cached": 27392,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 29294,
+              "output": 43,
+              "cached": 28160,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 29561,
+              "output": 23,
+              "cached": 25856,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 29995,
+              "output": 372,
+              "cached": 28672,
+              "observable": true
+            },
+            {
+              "kind": "reply",
+              "input": 30704,
+              "output": 170,
+              "cached": 29184,
+              "observable": true
+            }
+          ],
+          "task_notice_per_request": [
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+          ],
+          "elapsed_s": 19.11,
+          "completed": true,
+          "reason": "completed"
+        }
+      },
+      "effective_memory_rules_seen": 7,
+      "unchanged_goal_revision": true,
+      "goal_pending": true,
+      "note_unchanged": true
+    }
+  },
+  "upgrade_copy": {
+    "note_files": 71,
+    "indexed_note_files": 72,
+    "business_tables": 14,
+    "counts": {
+      "chunks": 5772,
+      "cognee_entry_map": 4,
+      "cognee_legacy_documents": 4,
+      "cognee_projection_attempts": 0,
+      "cognee_sync_queue": 167,
+      "embedding_cache": 5728,
+      "files": 72,
+      "graph_curation_exemptions": 13,
+      "graph_edges": 117,
+      "graph_nodes": 120,
+      "memories": 27,
+      "memories_archive": 9,
+      "memories_tombstone": 0,
+      "memory_audit": 55
+    },
+    "cycles": [
+      {
+        "reparsed_or_current": 71,
+        "new_chunks": 0,
+        "embedding_calls": 0,
+        "elapsed": 0.991
+      },
+      {
+        "reparsed_or_current": 71,
+        "new_chunks": 0,
+        "embedding_calls": 0,
+        "elapsed": 0.795
+      }
+    ]
+  },
+  "cached_navigation_latency": {
+    "tag": {
+      "samples": 25,
+      "p50_ms": 7.38,
+      "p95_ms": 11.06
+    },
+    "file": {
+      "samples": 25,
+      "p50_ms": 12.34,
+      "p95_ms": 13.26
+    },
+    "version": {
+      "samples": 25,
+      "p50_ms": 12.21,
+      "p95_ms": 13.51
+    },
+    "skill": {
+      "samples": 25,
+      "p50_ms": 8.3,
+      "p95_ms": 9.07
+    }
+  },
+  "stable_rule_cache": {
+    "previous": "ab610a5b91123e31",
+    "updated": "4986823cb680eae2",
+    "reused": "4986823cb680eae2",
+    "tool_text_outside_rules_identical": true,
+    "identical_after_heartbeat": true
+  },
+  "provider_cache_smoke": {
+    "stable_prefix": {
+      "input_tokens": 3975,
+      "cached_tokens": 3974
+    },
+    "dynamic_tail_change": {
+      "input_tokens": 4008,
+      "cached_tokens": 3840
+    }
+  },
+  "browser": {
+    "installed": [
+      {
+        "form": "desktop",
+        "rulesMatch": true,
+        "registryTagBacklinks": true,
+        "assetsMatched": true,
+        "collapsedReads": 0,
+        "explicitReads": 3,
+        "memoryWrites": 0,
+        "pageErrors": 0
+      },
+      {
+        "form": "mobile",
+        "rulesMatch": true,
+        "registryTagBacklinks": true,
+        "assetsMatched": true,
+        "collapsedReads": 0,
+        "explicitReads": 3,
+        "memoryWrites": 0,
+        "pageErrors": 0
+      }
+    ],
+    "navigation": [
+      {
+        "form": "desktop",
+        "navigations": 9,
+        "memoryWrites": 0,
+        "errors": 0,
+        "goalVersion": 1
+      },
+      {
+        "form": "mobile",
+        "navigations": 9,
+        "memoryWrites": 0,
+        "errors": 0,
+        "goalVersion": 1
+      }
+    ],
+    "workflow": [
+      {
+        "form": "desktop",
+        "reusedOrigin": true,
+        "dispatchIntentOnly": true,
+        "readOnly": true,
+        "pageErrors": 0
+      },
+      {
+        "form": "mobile",
+        "reusedOrigin": true,
+        "dispatchIntentOnly": true,
+        "readOnly": true,
+        "pageErrors": 0
+      }
+    ]
+  }
+}

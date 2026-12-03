@@ -25,6 +25,7 @@ from core.text_passage import select_passage
 from ..memory_utils import pack_embedding, rank_embedding_blobs, unpack_embedding
 from ..note_navigation import current_note_chunks, note_passage
 from ..note_references import NOTE_REFERENCE_VERSION, NoteCitation
+from ..tag_query import TagQuery
 from ._shared import (
     build_fts_query,
     escape_like,
@@ -33,6 +34,8 @@ from ._shared import (
 )
 from .connection import MemoryConnectionManager, fetch_count
 from .reference_index import replace_note_links
+from .section_links import tagged_sections
+from .section_search import section_passages
 from .tokenizer import tokenize_for_index, tokenize_for_query
 
 
@@ -314,6 +317,13 @@ class FileIndexStore:
             })
         scored.sort(key=lambda x: x["score"], reverse=True)
         return scored[:limit]
+
+    async def search_tagged_sections(self, query: str, tags: TagQuery, limit: int,
+                                     excluded: tuple[str, ...]) -> list[Dict[str, Any]]:
+        if self._notes_root is None or not (tags.all_of or tags.any_of):
+            return []
+        rows = await tagged_sections(await self._conn.get_db(), tags, excluded, min(64, limit * 2))
+        return await asyncio.to_thread(section_passages, self._notes_root, rows, query) if rows else []
 
     async def search_chunks_fts(
         self, query: str, limit: int = 10, *, exclude_note_dirs: tuple[str, ...] = (),

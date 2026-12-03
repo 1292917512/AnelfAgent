@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { memoryApi } from "@/lib/api";
 import type { MemoryDocument } from "@/lib/types";
+import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
 import { Card } from "@/components/common/Card";
 import { ConfirmDialog } from "@/components/ui";
 import { FileText, Loader2, Trash2, Upload } from "lucide-react";
@@ -81,6 +82,7 @@ export function DocsPanel() {
                 <p className="text-[11px] text-muted">
                   {formatSize(d.size)} · {t("docs.chunks", { count: d.chunks })} · {new Date(d.indexed_at * 1000).toLocaleString()}
                 </p>
+                {d.reference && <MemoryNavigationPanel reference={d.reference} />}
               </div>
               <button
                 type="button"

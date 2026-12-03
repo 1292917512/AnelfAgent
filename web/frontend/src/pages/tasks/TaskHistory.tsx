@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { FileVersionDetails } from "@/components/common/FileVersionDetails";
 import { tasksApi, workspaceApi } from "@/lib/api";
 import type { TaskConfig } from "@/lib/types";
 import { cn, formatAge, formatDurationMs } from "@/lib/utils";
@@ -80,7 +81,11 @@ export function TaskHistoryList({ name, t }: { name: string; t: Tf }) {
                   <span className="text-muted">{runTriggerLabel(rec.trigger, t)}</span>
                 </div>
                 {rec.artifacts?.map((file) => <div key={file.path} className="mt-1 break-all">
-                  <a className="text-accent underline" href={workspaceApi.rawUrl(file.path)} download>{file.path}</a>
+                  <a className="text-accent underline" href={workspaceApi.rawUrl(file.path)} title={t("memory:navigation.downloadCurrent")} download>{file.path}</a>
+                  {file.file_state && <p className="text-muted">{t(`memory:navigation.fileStates.${file.file_state}`)}</p>}
+                  {file.revision && file.current_revision && <FileVersionDetails recorded={file.revision} current={file.current_revision} />}
+                  {!file.receipts.length && <p className="text-muted">{t("memory:navigation.noReceipt")}</p>}
+                  {!!file.receipts.length && <p className="text-muted">{t("memory:navigation.receiptVersion")}</p>}
                   {file.receipts.map((receipt) => <p key={JSON.stringify(receipt)} className="text-muted">
                     {t("tasks.fileDelivered", { scope: receipt.scope })} {receipt.message_id}
                   </p>)}

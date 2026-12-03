@@ -80,7 +80,7 @@ def create_mind(runtime: AgentRuntime) -> Mind:
         profiles = ProfileWriter(everything_data, memory_store)
         sources = DomainSources(memory_store, skill_store, runtime.data_center.sqlite, profiles)
         runtime.memory_navigation = MemoryNavigation(memory_store, sources)
-        retriever = MemoryRetriever(memory_store, embedder, profile_reader=profiles.read)
+        retriever = MemoryRetriever(memory_store, embedder, profile_reader=profiles.read, navigation=runtime.memory_navigation)
     runtime.retriever = retriever
     if retriever is not None and runtime.llm_manager is not None:
         rerank_client = runtime.llm_manager.get_media_client("rerank")

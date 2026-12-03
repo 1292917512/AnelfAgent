@@ -1,3 +1,4 @@
+import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
 import { useDialogSession } from "@/hooks/useDialogSession";
 import type { TOptions } from "i18next";
 import { ArrowRight, ArrowUpRight, Trash2 } from "lucide-react";
@@ -60,6 +61,7 @@ export function TagDetailModal({ tag, onClose, onDelete, t }: {
         <h3 className="text-xs font-medium text-muted">{t("tagDescription")}</h3>
         <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">{description}</p>
       </section>
+      <MemoryNavigationPanel reference={`anelf-ref:tag/${encodeURIComponent("tag:" + tag.name)}`} />
       <section className="border-t border-border/60 pt-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-medium text-heading">{t("linkedTools", { count: tag.tool_count })}</h3>

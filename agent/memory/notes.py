@@ -1103,7 +1103,7 @@ async def list_memory_files() -> str:
 async def _note_read_result(payload: dict[str, Any], start: int, end: int) -> str:
     """向主动读取的便签补充可打开的原件，导航不可用时仍交付原文。"""
     content = payload["content"]
-    if "](anelf-ref:" in content:
+    if any(marker in content for marker in ("](anelf-ref:", "](./", "[file:", "[skill:")):
         from core.conversation_scope import current_scope
 
         from .tools import memory_tools_port

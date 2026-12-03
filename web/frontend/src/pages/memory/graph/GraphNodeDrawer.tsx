@@ -12,7 +12,10 @@ import { Button, Input } from "@/components/ui";
 import { Drawer } from "@/components/common/Drawer";
 import { MemoryRecordLink } from "@/components/common/MemorySourceLink";
 
+import { GraphPathReader } from "./GraphPathReader";
+
 interface Props {
+  nodes: GraphNode[];
   node: GraphNode | null;
   edges: GraphEdge[];
   onClose: () => void;
@@ -25,7 +28,7 @@ interface Props {
 }
 
 export function GraphNodeDrawer({
-  node, edges, onClose, onAddRelation, onEditEdge, onDeleteEdge,
+  node, nodes, edges, onClose, onAddRelation, onEditEdge, onDeleteEdge,
   onDeleteNode, onRenameNode, onMergeNode,
 }: Props) {
   const { t } = useTranslation("graph");
@@ -34,7 +37,7 @@ export function GraphNodeDrawer({
   const [mergeOpen, setMergeOpen] = useState(false);
   const [mergeTarget, setMergeTarget] = useState("");
 
-  const isEntity = node?.node_type === "user" || node?.node_type === "group";
+  const isEntity = node?.node_type === "user" || node?.node_type === "group" || node?.node_key === "agent:self";
   const { data: detail } = useQuery({
     queryKey: ["graph-node-detail", node?.node_key],
     queryFn: () => graphApi.nodeDetail(node!.node_key).then((r) => r.data),
@@ -46,6 +49,7 @@ export function GraphNodeDrawer({
       title={node ? (node.label || node.node_key) : ""}>
       {node && (
         <div className="space-y-4">
+          <GraphPathReader key={node.node_key + "/path"} start={node.node_key} nodes={nodes} />
           <MemoryNavigationPanel key={node.node_key} reference={`anelf-ref:entity/${encodeURIComponent(node.node_key)}`} />
           {/* 节点信息 + 展示名编辑 */}
           <div className="space-y-1 text-sm">

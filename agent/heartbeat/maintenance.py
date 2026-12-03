@@ -186,7 +186,7 @@ async def run_maintenance(
             graph_agenda = await build_agenda(store.graph, store.references)
             graph_summary = agenda_summary(graph_agenda)
             if graph_summary:
-                hb_log.append_entry(f"[图谱治理议程] {graph_summary}")
+                hb_log.append_entry(f"[图谱治理议程] {graph_summary}。明细查 graph_curation_agenda。")
     except Exception as e:
         log(f"图谱治理议程构建失败: {e}", "DEBUG", tag="心跳")
 

@@ -217,8 +217,8 @@ async def workflow_start(
 @deferred_tool(
     name="workflow_status",
     group="workflow", tags=["always"], source="mind.workflow",
-    description="查询工作流状态：指定 run_id 返回该运行的步骤明细与最近事件，"
-    "缺省返回最近运行列表（含进行中）。启动工作流后用它查询进度，禁止凭空猜测状态。",
+    description="按 run_id 查本次步骤、回执来源及最近事件，缺省列出最近运行。"
+    "intent_only 只证明派发意图已登记，实际是否发出、执行或送达仍须外部回执。",
 )
 async def workflow_status(run_id: str = "", limit: int = 10, offset: int = 0) -> str:
     """查询工作流状态（单运行详情或最近列表）。
@@ -235,7 +235,9 @@ async def workflow_status(run_id: str = "", limit: int = 10, offset: int = 0) ->
         if run_id.strip():
             detail = await engine.run_detail(run_id.strip())
             # 事件流只带尾部（时间线语义：AI 关心最近进展，全量落 Web 页）
-            detail["events"] = detail["events"][-40:]
+            if len(detail["events"]) > 40:
+                detail["events"] = detail["events"][-40:]
+                detail["events_truncated"] = True
             return json.dumps(detail, ensure_ascii=False)
         runs = await engine.list_runs(max(1, min(limit, 50)), offset)
         return json.dumps({"runs": runs}, ensure_ascii=False)

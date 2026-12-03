@@ -196,6 +196,8 @@ def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
             provenance["note_heading"] = heading
         if result.note_signature and (line := result.provenance.get("note_section_line")):
             provenance["note_section_line"] = line
+        if result.note_signature and (files := result.provenance.get("file_references")):
+            provenance["file_references"] = files
     else:
         provenance = visible_provenance(result.provenance)
         if result.provenance.get("associated"):
@@ -227,6 +229,9 @@ async def format_recall_line(graph: Optional["GraphStore"], result: MemorySearch
         snippet = f"原文索引，可用 get_memory(memory_id={ref.removeprefix('mem:')}) 回读。"
     if result.source == "file":
         location = f"{result.path}:{result.start_line}-{result.end_line}" if result.path else "文件位置未记录"
+        if file := result.provenance.get("file_evidence"):
+            location = f"{result.path}:{file['line']} → {file['path']}"
+            snippet = excerpt("当前文件原文 " + file["excerpt"], max_chars)
         return f"{marker} [{location}] {snippet}"
     return await format_memory_line(
         graph, snippet=snippet, tags=result.tags, provenance=result.provenance,

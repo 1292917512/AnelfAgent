@@ -117,3 +117,5 @@ journal 保存完整的非敏感回执，模型背景、运行概要和详情预
 | 管理与可见性 | BackgroundTaskRegistry 登记（kind=workflow，killer→stop）+ AI 工具组 `workflow` + `services/workflow.py` + `/api/workflow/definitions*`、`/api/workflow/runs*` + 前端「工作流」页 | Web 分定义与运行两页签；定义可增删改查、重复启动，历史可另存为定义。AI 经 `workflow_save/definitions` 保存与查询定义，`workflow_start` 接受 spec 或 workflow_id 二选一；`workflow_status/stop/resume` 管理运行，`workflow_delete` 删除定义或运行，`workflow_cleanup` 按天清理历史。完成通知自动路由（轮内会合/轮外新 REPLY），启动返回 run_id；列表支持 limit/offset 分页 |
 | 删除与清理 | `WorkflowEngine.delete_run/cleanup_runs` + journal 事务 | 与 start/resume 共用生命周期锁；单次删除及清理在一个事务中删除 run/node/event，失败回滚。执行或结算中的运行不可删除；保留运行中或仍需续跑的修订所依赖的源记录，自动 retention 同样遵循保护规则。手动清理默认保留 stopped，include_stopped 才包含，days=0 清理全部符合条件的历史。删除运行后不能续跑或导入其结果；已启动修订的独立规格快照不变 |
 | 崩溃收敛 | `agent/workflow/recovery.py`（bootstrap recover_interrupted 节点） | running 残留 → stopped(interrupted)（不合成步骤结局、不重派）；**只收敛上一进程遗留**——跳过引擎在飞表中的 run 与引擎构造之后创建的 run；start/resume 开账-派发段持 `_lifecycle_lock`；归属会话注入中断元消息引导 workflow_resume（at-most-once） |
+
+按运行编号读取 `workflow_status` 可取得步骤尝试和最近 40 个事件，`events_truncated` 表示还有更早的事件。未结算的工具尝试保留派发记录，复用的步骤回执以 `reused_from` 指回原运行、步骤和尝试序号。恢复工作时可据此核对已做的操作及仍待确认的外部结果。

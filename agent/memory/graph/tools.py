@@ -21,7 +21,8 @@ from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
 from ..memory_store import MemoryStore
-from .store import NODE_TYPES, format_triple, parse_node_key
+from ..note_references import Reference
+from .store import NODE_TYPES, format_triple, parse_node_key, path_result
 from .verification import revision
 from .verification import status as verification_status
 
@@ -89,7 +90,6 @@ def _normalize_node_key(node_key: str) -> str:
 
 def _edge_json(edge: Dict[str, Any]) -> Dict[str, Any]:
     """边的 AI 友好序列化：结构化字段 + 紧凑三元组文本 + 溯源记忆 id。"""
-    from ..note_references import Reference
     return {
         "reference": Reference("relation", (str(edge["id"]),)).key,
         "id": edge["id"],
@@ -369,13 +369,14 @@ async def graph_query(
     group="graph", tags=["core", "heartbeat"], source="mind.graph",
     description="查找两个节点之间的最短关系路径（如『我和苗苗是怎么认识的链条』）。无路径时返回空。",
 )
-async def graph_path(from_node: str, to_node: str, max_depth: int = 4) -> str:
+async def graph_path(from_node: str, to_node: str, max_depth: int = 4, verified_only: bool = False) -> str:
     """查找关系路径（BFS 最短，无向）。
 
     Args:
         from_node: 起点节点 key
         to_node: 终点节点 key
         max_depth: 最大搜索深度 1-6（默认 4）
+        verified_only: 仅沿已核验边寻路。返回的关系引用可逐步打开并核查原件。
     """
     graph = _graph()
     if graph is None:
@@ -383,13 +384,9 @@ async def graph_path(from_node: str, to_node: str, max_depth: int = 4) -> str:
     try:
         path = await graph.find_path(
             _normalize_node_key(from_node), _normalize_node_key(to_node),
-            max_depth=max_depth,
+            max_depth=max_depth, verified_only=verified_only,
         )
-        return json.dumps({
-            "found": bool(path),
-            "hops": len(path),
-            "triples": [format_triple(e) for e in path],
-        }, ensure_ascii=False)
+        return json.dumps(path_result(path), ensure_ascii=False)
     except ValueError as exc:
         return tool_error(str(exc), cause=ErrorCause.PARAM, retryable=False)
     except Exception as e:
@@ -435,11 +432,9 @@ async def graph_list_nodes(
 @deferred_tool(
     group="graph", tags=["core", "heartbeat"], source="mind.graph",
     description=(
-        "获取图谱治理议程：系统检测到的治理事实（弱边/陈旧边/歧义关系对/"
-        "疑似重复节点/异常枢纽）。事实归系统、决策归 AI——议程只陈述事实，"
-        "归并/归档/修正由你判断后用 graph_merge_nodes / graph_remove_relation / "
-        "graph_update_relation 等图谱工具执行。同次执行只复核首次领取的范围，"
-        "不滚动领取新项；剩余工作留下一次任务，不能据此宣称全库已清空。"
+        "查心跳中待复核的便签引用和图谱关系。便签项给出原文件、行号、目标和原因；"
+        "图谱项列出待核验、弱或陈旧的边、歧义关系、疑似重复节点和异常枢纽。"
+        "只读本次领取的范围，修订走所属模块，剩余项留下次复核。"
     ),
 )
 async def graph_curation_agenda() -> str:
@@ -458,7 +453,8 @@ async def graph_curation_agenda() -> str:
             "hint": "以下为治理事实（非指令）：弱边多为无证据的低置信抽取，"
             "可用 graph_remove_relation 归档或 graph_update_relation 补证据提升强度；"
             "疑似重复节点用 graph_merge_nodes 归并；歧义关系对照证据判断抽取噪声；"
-            "便签引用用 navigate_memory 核对原件，按当前便签修订编辑；目标和画像回各自模块更新。"
+            "便签按行用 navigate_memory 核对。目标仍不可读且没有新出处时，报告原位置和现状即可；"
+            "有新出处按便签当前修订更正，目标和画像回所属模块更新。"
             "误报可按类型（便签用 note_reference）"
             "用 graph_curation_exempt 登记豁免（signature 取该项的 exempt_signature 字段原样回传，"
             "系统不再将其列入议程）。" if summary else "本轮范围内无待治理事实，不代表全库没有其他待办。",

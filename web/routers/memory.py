@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterator
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, File, HTTPException, Path, Query, UploadFile
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
+from starlette.responses import StreamingResponse
 
 from services import GraphService, MemoryService
 from web.routers.schemas import (
@@ -533,6 +536,15 @@ async def graph_neighborhood(
     return await _graph_svc.query_neighborhood(node, depth=depth)
 
 
+@router.get("/graph/path")
+async def graph_path(start: str = Query(..., min_length=1), end: str = Query(..., min_length=1),
+                     verified_only: bool = True) -> Dict[str, Any]:
+    try:
+        return await _graph_svc.find_path(start, end, verified_only)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.get("/graph/node_detail")
 @_runtime_fallback(lambda **kw: {"found": False})
 async def graph_node_detail(node: str = Query(...)) -> Dict[str, Any]:
@@ -817,6 +829,21 @@ async def resync_files(force: bool = Query(False)) -> Dict[str, Any]:
 @_runtime_fallback(_FALLBACK_ERROR)
 async def clean_embedding_cache() -> Dict[str, Any]:
     return await _mem_svc.clean_embedding_cache()
+
+
+@router.get("/documents/content")
+async def download_memory_document(name: str = Query(..., min_length=1, max_length=384)) -> StreamingResponse:
+    try:
+        stream = await _mem_svc.open_document(name)
+    except (FileNotFoundError, ValueError, PermissionError) as exc:
+        raise HTTPException(404, "文档不可读") from exc
+
+    def chunks() -> Iterator[bytes]:
+        with stream:
+            yield from iter(lambda: stream.read(65536), b"")
+
+    return StreamingResponse(chunks(), media_type="application/octet-stream", background=BackgroundTask(stream.close),
+                             headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(name.rsplit("/", 1)[-1], safe="")})
 
 
 # ── 文档索引 ─────────────────────────────────────────────────────────

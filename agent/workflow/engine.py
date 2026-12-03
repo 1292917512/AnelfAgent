@@ -23,7 +23,7 @@ terminate 可停、完成通知自动路由）；步骤/事件落 journal 供 We
 上抛，run 留待启动收敛标 interrupted。
 
 Model Experience：模型收到步骤背景与依赖证据；工具展示回执只认可实际落账的数据。
-Token：步骤背景按需进入本次委托；内部展示回执不增加内容。
+Token：步骤背景按需进入委托，主动查询步骤时才附待核派发或复用来源。
 缓存：背景属于步骤输入指纹与动态指令，不改变全局稳定前缀。
 """
 
@@ -69,6 +69,7 @@ _TAG = "工作流"
 _INPUT_PREVIEW_CHARS = 600
 _RESULT_PREVIEW_CHARS = 2000
 _NODE_RESULT_PREVIEW_CHARS = 16_000
+_DISPATCH_EVIDENCE = {"pending": "not_recorded", "dispatched": "intent_only", "unknown": "unknown"}
 _UPSTREAM_CONTEXT_CHARS = 2000
 _REPAIR_CONTEXT_CHARS = 4000
 # 失败重试的固定退避（秒）
@@ -950,21 +951,25 @@ class WorkflowEngine:
         return {
             "run": {**self._run_summary(run), "running": run_id in self._runs},
             "spec": json.loads(run["spec_json"]),
-            "nodes": [
-                {
-                    "key": n["step_key"], "ordinal": n["ordinal"], "kind": n["kind"],
-                    "status": n["status"],
-                    "result": _bounded(str(n.get("result_text") or ""), _NODE_RESULT_PREVIEW_CHARS),
-                    "error": str(n.get("error_text") or ""),
-                    "usage": self._usage_of(n),
-                    "delegation_id": n.get("delegation_id") or "",
-                    "created_at": n["created_at"], "updated_at": n["updated_at"],
-                }
-                for n in nodes
-            ],
+            "nodes": [self._node_summary(node) for node in nodes],
             "events": events,
             "events_truncated": bool(events and events[0]["sequence"] > 0),
         }
+
+    def _node_summary(self, node: Dict[str, Any]) -> Dict[str, Any]:
+        """展示当前尝试的回执，沿用其他尝试的结果时保留原始出处。"""
+        result = {
+            "key": node["step_key"], "ordinal": node["ordinal"], "kind": node["kind"], "status": node["status"],
+            "result": _bounded(str(node.get("result_text") or ""), _NODE_RESULT_PREVIEW_CHARS),
+            "error": str(node.get("error_text") or ""), "usage": self._usage_of(node),
+            "delegation_id": node.get("delegation_id") or "",
+            "created_at": node["created_at"], "updated_at": node["updated_at"],
+        }
+        if node["kind"] == "tool" and (evidence := _DISPATCH_EVIDENCE.get(node["dispatch_state"])):
+            result["dispatch_evidence"] = evidence
+        if node.get("result_origin") and node["result_origin"] != f"{node['run_id']}/{node['step_key']}/{node['ordinal']}":
+            result["reused_from"] = node["result_origin"]
+        return result
 
     @staticmethod
     def _run_summary(run: Optional[Dict[str, Any]]) -> Dict[str, Any]:

@@ -12,6 +12,7 @@ import type {
   GraphEdge,
   GraphNode,
   GraphNodeDetail,
+  GraphPath,
   MemoryDocument, MemoryNavigationPage, MemorySource, RecallTestResult,
   MemoryFileInfo, NoteSnapshot,
   MemoryIndexSyncResult,
@@ -148,6 +149,7 @@ export const memoryApi = {
     rebuildVectors: () => api.post("/memory/embedding/rebuild"),
   },
   documents: {
+    contentUrl: (name: string) => `/api/memory/documents/content?${new URLSearchParams({ name })}`,
     list: () => api.get<MemoryDocument[]>("/memory/documents"),
     upload: (file: File) => {
       const form = new FormData();
@@ -189,6 +191,8 @@ export const tagsApi = {
 export const graphApi = {
   get: (params?: { predicate?: string; origin?: string; include_archived?: boolean; limit?: number }) =>
     api.get<GraphData>("/memory/graph", { params }),
+  path: (start: string, end: string, verifiedOnly: boolean, signal?: AbortSignal) =>
+    api.get<GraphPath>("/memory/graph/path", { params: { start, end, verified_only: verifiedOnly }, signal }),
   nodeDetail: (node: string) =>
     api.get<GraphNodeDetail>("/memory/graph/node_detail", { params: { node } }),
   neighborhood: (node: string, depth = 1) =>

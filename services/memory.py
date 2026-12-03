@@ -11,6 +11,7 @@ from typing import Any, BinaryIO, Dict, List, Optional
 from uuid import uuid4
 
 from agent.memory.memory_types import GOAL_SOURCE
+from agent.memory.note_references import file_reference
 from agent.memory.notes import NoteConflict as NoteConflict
 from agent.memory.profiles import ProfileWriter
 from agent.memory.provenance import visible_provenance
@@ -634,8 +635,18 @@ class MemoryService:
             return {"error": "文档解析失败或无可用文本"}
         return {
             "ok": True, "path": rel_key, "name": Path(filename).name,
+            "reference": ref.key if (ref := file_reference("uploads", safe_name)) else None,
             "size": size, "chunks": chunks,
         }
+
+    async def open_document(self, name: str) -> BinaryIO:
+        """只打开仍属于文档索引的上传原件，调用方负责关闭。"""
+        from agent.utils.file_snapshot import open_managed_file
+
+        store = require_runtime().memory_store
+        if not file_reference("uploads", name) or not store or not await store.get_file(_DOC_PREFIX + name):
+            raise FileNotFoundError(name)
+        return await asyncio.to_thread(open_managed_file, _docs_dir(), name)
 
     async def list_documents(self) -> List[Dict[str, Any]]:
         """列出已索引的上传文档。"""
@@ -657,6 +668,7 @@ class MemoryService:
                 "size": f["size"],
                 "chunks": counts.get(path, 0),
                 "indexed_at": f["mtime_ns"] / 1e9,
+                "reference": ref.key if (ref := file_reference("uploads", name)) else None,
             })
         return docs
 

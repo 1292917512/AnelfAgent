@@ -226,6 +226,7 @@ class SkillStore:
         # 内容版本号：定义或可匹配状态变更时递增（计数类更新不递增），
         # 供调用方做廉价缓存失效判断
         self._version = 0
+        self._mcp_binding_revision = 0
         # 目录签名：外部途径（如 skillhub CLI / 手动拷贝）增删技能时检测变化
         self._last_dir_signature = self._dir_signature()
         # 解析失败登记：严格契约下脏文件不静默消失——错误作为健康事实呈现，
@@ -248,6 +249,12 @@ class SkillStore:
                 self._last_dir_signature = signature
                 self._version += 1
             return self._version
+
+    @property
+    def reference_version(self) -> tuple[int, int]:
+        """导航索引同时依赖定义和 MCP 声明；匹配、向量和提示词目录仍使用内容版本。"""
+        with self._lock:
+            return self.version, self._mcp_binding_revision
 
     def _dir_signature(self) -> int:
         """目录指纹：子目录名 + SKILL.md 大小/mtime 的轻量签名。
@@ -514,8 +521,10 @@ class SkillStore:
             skill = self.get(name)
             if skill is None:
                 raise ValueError(f"技能 '{name}' 不存在")
-            skill.mcp_servers = list(servers)
-            self._write_ledger(skill)
+            if skill.mcp_servers != servers:
+                skill.mcp_servers = list(servers)
+                self._write_ledger(skill)
+                self._mcp_binding_revision += 1
             return skill
 
     def record_match(self, name: str) -> None:

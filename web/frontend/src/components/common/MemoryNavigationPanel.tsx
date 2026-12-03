@@ -2,9 +2,10 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui";
+import { FileVersionDetails } from "@/components/common/FileVersionDetails";
 import { QueryError } from "@/components/common/AsyncState";
 import { NoteSourceLink } from "@/components/common/MemorySourceLink";
-import { memoryApi } from "@/lib/api";
+import { memoryApi, workspaceApi } from "@/lib/api";
 import type { NavigationResource } from "@/lib/types";
 
 type Location = { reference: string; offset: number };
@@ -45,7 +46,7 @@ export function MemorySourcePage({ reference, chatId }: { reference: string; cha
   const source = data?.resource;
   const next = data?.next_offset;
   const hasEdges = data && Boolean(data.citations.length || data.sources?.length || data.relations?.length
-    || data.linked_from?.length || data.linked_to?.length || data.tags?.length || data.cited_by?.length || data.members?.length);
+    || data.section_links?.length || source?.dependencies?.length || data.linked_from?.length || data.linked_to?.length || data.tags?.length || data.cited_by?.length || data.members?.length);
   return <div className="mt-3 space-y-2 text-sm">
     <div className="flex flex-wrap items-center gap-2">
       {trail.length > 1 && <Button size="sm" onClick={() => setTrail(v => v.slice(0, -1))}>{t("navigation.back")}</Button>}
@@ -60,7 +61,29 @@ export function MemorySourcePage({ reference, chatId }: { reference: string; cha
       {source.note && <p className="whitespace-pre-wrap break-words">{source.note}</p>}
       {(source.scope || source.role || source.status || source.state || source.coverage) &&
         <p className="text-xs text-muted">{[source.scope, source.role, source.status, source.state, source.coverage].filter(Boolean).join(" · ")}</p>}
-      {source.path && <NoteSourceLink path={source.path}>{t("navigation.open")}</NoteSourceLink>}
+      {source.root && <div className="space-y-1">
+        <p className="break-all font-mono text-xs">{source.path}</p>
+        {source.file_state && <p role="status">{t(`navigation.fileStates.${source.file_state}`)}</p>}
+        {source.requested_revision && <FileVersionDetails recorded={source.requested_revision} current={source.revision} />}
+        {source.current_reference && link(source.current_reference, t("navigation.currentFile"))}
+        {source.path && (source.file_state === "current" || source.file_state === "matched") && <a className="text-accent hover:underline" download
+          href={source.root === "uploads" ? memoryApi.documents.contentUrl(source.path) : workspaceApi.rawUrl(source.path)}>
+          {t("navigation.downloadCurrent")}</a>}
+      </div>}
+      {source.path && !source.root && <NoteSourceLink path={source.path}>{t("navigation.open")}</NoteSourceLink>}
+      {source.dependencies?.length ? <section><h4 className="text-xs text-muted">{t("navigation.declaredDependencies")}</h4>
+        <ul>{source.dependencies.map(ref => <li key={ref}>{link(ref)}</li>)}</ul></section> : null}
+      {source.registered === false && <p className="text-muted">{t("navigation.notRegistered")}</p>}
+      {source.artifacts?.map(file => <div key={file.path} className="break-all">
+        {file.path} · {file.file_state && <>{t(`navigation.fileStates.${file.file_state}`)} · </>}{file.receipts.length
+          ? file.receipts.map(r => [r.scope, r.message_id].filter(Boolean).join(" · ")).join(", ")
+          : t("navigation.noReceipt")}
+        {!!file.receipts.length && <p className="text-muted">{t("navigation.receiptVersion")}</p>}
+      </div>)}
+      {!!data.section_links?.length && <section><h4 className="text-xs text-muted">{t("navigation.sectionLinks")}</h4>
+        <ul>{data.section_links.map(row => <li key={JSON.stringify([row.path, row.line, row.target])}>
+          {link(row.target)} · <NoteSourceLink path={row.path} line={row.line}>{row.heading || row.path} · L{row.line}</NoteSourceLink>
+        </li>)}</ul></section>}
       {source.subject && source.object && <div>{link(source.subject)} · {source.predicate} · {link(source.object)}
         {" · "}{source.verification === "verified" && source.source_current === false ? t("navigation.sourceChanged") : source.verification} {source.source && link(source.source)}{source.evidence && <p>{source.evidence}</p>}</div>}
       {(["incoming", "outgoing"] as const).map(direction => {
@@ -79,7 +102,7 @@ export function MemorySourcePage({ reference, chatId }: { reference: string; cha
         <div className="flex flex-wrap gap-2">{data[key].map(ref => <span key={ref}>{link(ref)}</span>)}</div>
       </section> : null)}
       {!!data.sources?.length && <section><h4 className="text-xs text-muted">{t("navigation.sources")}</h4>
-        <ul>{data.sources.map(s => <li key={s.reference}>{s.status === "available"
+        <ul>{data.sources.map(s => <li key={s.reference}>{s.status !== "unavailable"
           ? link(s.reference, preview(s.resource)?.slice(0, 90) || label(s.reference))
           : <span>{label(s.reference)} · {t("navigation.unavailable")}</span>}</li>)}</ul></section>}
       {!!data.relations?.length && <section><h4 className="text-xs text-muted">{t("navigation.relations")}</h4>

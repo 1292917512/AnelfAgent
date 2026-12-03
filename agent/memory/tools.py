@@ -97,12 +97,12 @@ def _cognee_not_ready() -> str:
 
 
 @deferred_tool(group="memory", tags=["navigation"], source="mind.memory", concurrency_safe=True,
-               description="沿便签引用查来源和反向引用。传 mem:编号 或原件返回的 anelf-ref 链接，按页核对原文、工作回执和目标步骤。")
+               description="沿便签、标签或 ./文件路径查原件和引用小节。支持 mem:编号 与 anelf-ref 链接，可核对版本、工作回执和目标步骤。")
 async def navigate_memory(reference: str, offset: int = 0, limit: int = 8) -> str:
     """查阅 Anelf 已有的记忆关系。
 
     Args:
-        reference: mem:ID、memory/ 下的 Markdown 路径或原件给出的 anelf-ref 引用。常青便签中可用 [说明](anelf-ref:...) 保存原件入口。
+        reference: mem:ID、memory/ 下的 Markdown 路径、[project:名称]、./工作区文件或原件给出的 anelf-ref 引用。
         offset: 上次返回的 next_offset。
         limit: 每页引用数，最多 16。
     """
@@ -199,7 +199,7 @@ async def memorize(
 
     Args:
         content: 要记住的内容（简洁扼要，一两句话）
-        tags: 标签，逗号分隔。前缀：type:(fact/event/permanent) user:频道:uid group:频道:id topic:主题 goal:目标id。
+        tags: 标签，逗号分隔。前缀：type:(fact/event/permanent) user:频道:uid group:频道:id topic:主题 project:项目 skill:技能名 tag:自定义标签 goal:目标id。
             与某目标相关的记忆打 goal:xxx 标签，可在目标视角串联召回
         importance: 重要性 0-1，按校准表取值：0.9+ 身份级事实（姓名/生日/住址/重要关系、
             用户明确说"记住这个"）；0.8 长期偏好与习惯、重要约定与承诺；0.7 阶段性计划
@@ -485,7 +485,7 @@ async def recall(
             扩大候选池并做二跳标签联想，覆盖更全但更慢；overview 使用已刷新的全局摘要综合回答，
             摘要失效时退回事实检索。一次选择一档，收到结果后再按缺失信息补查。
         filter_tags: 硬过滤标签，逗号分隔。结果必须包含全部指定标签；
-            末尾 /* 匹配该标签及 / 分隔的后代；文件便签无标签体系。
+            末尾 /* 匹配该标签及 / 分隔的后代。便签按同一小节的显式标签匹配。
         filter_any: 至少包含其中一个标签，逗号分隔。
         filter_not: 排除包含任一指定标签的结果，逗号分隔。
     """
@@ -1712,7 +1712,7 @@ async def merge_memories(memory_ids: str, merged_content: str) -> str:
     group="memory",
     tags=["heartbeat"],
     source="mind.heartbeat",
-    description=("将内容写入心跳工作日志。用于在执行任务后记录操作总结。在 end_reply 之前调用，简要记录本次做了什么。"),
+    description="将已执行的任务、维护处置或明确要求留档的结果简记入心跳日志。只读回顾直接答复。",
 )
 async def log_to_heartbeat(content: str) -> str:
     """将一条记录写入心跳工作日志。
@@ -1821,7 +1821,7 @@ def _with_readable_time(record: Dict[str, Any]) -> Dict[str, Any]:
     source="mind.task",
     description=(
         "查看指定任务最近几次的执行记录（每次的开始时间/耗时/状态/触发来源/"
-        "产出摘要/错误信息）。评估任务是否按时运行、是否反复失败、上次产出了什么时使用。"
+        "产物版本/已确认的送达回执/错误）。核对产物是否改写或通知是否送达时先查此处。"
     ),
 )
 async def task_history(task_name: str) -> str:
@@ -1831,12 +1831,13 @@ async def task_history(task_name: str) -> str:
         task_name: 任务名称（通过 list_tasks 获取）
     """
     try:
-        from agent.artifacts import history_for_scope
+        from agent.artifacts import describe_artifacts, history_for_scope
         from agent.task.history import get_history
         from core.conversation_scope import current_scope
 
         rows = await asyncio.to_thread(get_history, task_name, with_ids=True)
         records = [history_for_scope(row, current_scope()) for row in rows]
+        await asyncio.to_thread(describe_artifacts, records)
         if not records:
             return json.dumps(
                 {

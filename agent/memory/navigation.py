@@ -8,18 +8,18 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 from dataclasses import dataclass
-from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from core.log import log
 
 from .graph.verification import current_source
-from .memory_types import MemoryEntry
-from .memory_utils import file_index_hash, is_indexable_file
-from .note_references import Reference, note_citations
+from .memory_types import MemoryEntry, MemorySearchResult
+from .note_references import Reference, file_reference, note_citations
+from .note_snapshots import snapshot
 from .provenance import visible_provenance
 from .scope_tags import scope_tags_from_entity_scopes
 
@@ -37,26 +37,8 @@ def accessible(entry: MemoryEntry, scope: str) -> bool:
 
 
 def _note_snapshot(root: Path | None, key: str) -> dict[str, str] | None:
-    if root is None or not key.startswith("memory/"):
-        return None
-    rel = Path(key.removeprefix("memory/"))
-    if rel.anchor or ".." in rel.parts:
-        return None
-    path = root / rel
-    try:
-        if not is_indexable_file(path, root):
-            return None
-        before = path.stat()
-        with path.open(encoding="utf-8") as stream:
-            first = stream.read(65536)
-            revision = file_index_hash(chain((first,), iter(lambda: stream.read(65536), "")))
-        after = path.stat()
-        if (before.st_ino, before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
-                after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_size):
-            return None
-        return {"path": key, "revision": revision, "excerpt": first[:500]}
-    except (OSError, UnicodeError, ValueError, RuntimeError):
-        return None
+    found = snapshot(root, key)
+    return {"path": key, "revision": found.revision, "excerpt": found.excerpt} if found else None
 
 
 def verified_notes(root: Path | None, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -160,7 +142,11 @@ class MemoryNavigation:
                     from agent.messages import build_entity_scope
 
                     result["tags"] = [node["node_key"]]
-                    if node["node_type"] in ("user", "group"):
+                    if key == "agent:self":
+                        result["source_references"] = [Reference("profile", (key,)).key]
+                    elif node["node_type"] == "thing" and (file := file_reference("workspace", key.partition(":")[2])):
+                        result["source_references"] = [file.key]
+                    elif node["node_type"] in ("user", "group"):
                         name = node["node_key"].split(":", 1)[1]
                         scope_id = build_entity_scope(node["node_type"], "", name)
                         result["source_references"] = [Reference("profile", (scope_id,)).key]
@@ -177,8 +163,37 @@ class MemoryNavigation:
             resource = await self.sources.read(ref, scope)
             if resource is not None and not with_links:
                 resource.pop("source_references", None)
+                resource.pop("dependencies", None)
             return resource
         return None
+
+    async def follow_named_file(self, text: str, hits: list[MemorySearchResult]) -> list[MemorySearchResult]:
+        """只补齐问题点名且命中小节确有引用的一份文件，仍占用原摘录名额。"""
+        if "/" not in text:
+            return hits
+        for index, hit in enumerate(hits[:4]):
+            if not hit.note_signature or not (section := hit.provenance.get("note_section_line")):
+                continue
+            rows = await self.store.references.citations([], path=hit.path, section=section, files_only=True, limit=5)
+            named = []
+            for row in rows:
+                ref = Reference.parse(row["target"])
+                if not ref or ref.kind != "file":
+                    continue
+                name = ("uploads/docs/" if ref.parts[0] == "uploads" else "") + ref.parts[1]
+                if re.search(r"(?<![a-zA-Z0-9_./\\:-])(?:\./)?" + re.escape(name) + r"(?![a-zA-Z0-9_./-])", text):
+                    named.append((row, ref))
+            if len({ref.key for _, ref in named}) != 1:
+                continue
+            row, ref = named[0]
+            if not await asyncio.to_thread(verified_notes, self.store.notes_root, [row]):
+                continue
+            file = await self.sources.read_cited_file(ref)
+            if file and file.get("excerpt") and file["file_state"] in ("current", "matched"):
+                evidence = {"reference": ref.key, "path": file["path"], "excerpt": file["excerpt"][:220], "line": row["line"]}
+                enriched = hit.model_copy(update={"provenance": {**hit.provenance, "file_evidence": evidence}})
+                return [*hits[:index], enriched, *hits[index + 1:]]
+        return hits
 
     async def note_window(self, path: str, content: str, start: int, end: int, scope: str) -> list[dict[str, Any]]:
         """只回读刚交付的 Markdown 窗口中的显式领域引用，最多两个不同原件。"""
@@ -195,7 +210,16 @@ class MemoryNavigation:
             if target and target.kind == "tag" and target.parts[0].startswith("skill:"):
                 target = Reference("skill", (target.parts[0][6:],))
                 key = target.key
-            resource = await self.resolve(target, scope) if target else None
+            if not target:
+                continue
+            resource = (await self.sources.read_cited_file(target) if target.kind == "file"
+                        else await self.resolve(target, scope, with_links=target.kind == "relation"))
+            if resource and target.kind == "relation":
+                keys = resource.pop("source_references", [])
+                if keys and resource["verification"] == "verified" and not resource["archived"]:
+                    msg = Reference.parse(keys[0])
+                    if msg and (original := await self.sources.read(msg, scope)):
+                        resource["original"] = {"reference": msg.key, **original}
             if resource is not None:
                 resources.append({"reference": key, "line": row["line"], "resource": resource})
                 if len(resources) == 2:
@@ -230,9 +254,11 @@ class MemoryNavigation:
         for row in rows:
             if row["path"] != path:
                 edges.append({**row, "direction": "incoming"})
-            elif (row["revision"] == note_revision and (target := Reference.parse(row["target"]))
-                  and (source := await self.resolve(target, scope))):
-                edges.append({**row, "direction": "outgoing", "resource": source})
+            elif row["revision"] == note_revision and (target := Reference.parse(row["target"])):
+                if target.kind == "file":
+                    edges.append({**row, "direction": "outgoing"})
+                elif source := await self.resolve(target, scope):
+                    edges.append({**row, "direction": "outgoing", "resource": source})
         return edges
 
     async def _memory_links(self, mid: int, origins: list[int], scope: str, window: _Page) -> dict[str, Any]:
@@ -251,11 +277,14 @@ class MemoryNavigation:
             result[name] = list(dict.fromkeys(visible))
         return result
 
-    async def _open_sources(self, keys: list[str], scope: str) -> list[dict[str, Any]]:
-        result = []
+    async def _open_sources(self, keys: list[str], scope: str, *, defer_files: bool) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
         for key in keys:
             target = Reference.parse(key)
             if target is None or (target.kind == "work" and target.parts[0] != scope):
+                continue
+            if defer_files and target.kind == "file":
+                result.append({"reference": key, "resource": None, "status": "referenced"})
                 continue
             found = await self.resolve(target, scope)
             if found or target.kind == "work":
@@ -268,6 +297,8 @@ class MemoryNavigation:
         if resource is None:
             return {"status": "unavailable"}
         result: dict[str, Any] = {"status": "available", "reference": ref.key, "resource": resource}
+        if deps := resource.get("dependencies"):
+            resource["dependencies"] = window.take(deps[offset:])
         keys = [ref.key]
         mid = 0
         if ref.kind == "memory":
@@ -275,8 +306,13 @@ class MemoryNavigation:
             origins = await self.store.references.origins([mid])
             keys = [f"mem:{i}" for i in origins]
             result.update(await self._memory_links(mid, origins, scope, window))
-        elif ref.kind == "skill":
-            keys.append(Reference("tag", (f"skill:{ref.parts[0]}",)).key)
+        elif ref.kind in ("skill", "goal"):
+            keys.append(Reference("tag", (f"{ref.kind}:{ref.parts[0]}",)).key)
+        elif ref.kind == "file" and ref.location != ref.key:
+            keys.append(ref.location)
+        if ref.kind in ("file", "tag"):
+            sections = await self.store.references.section_neighbors(ref, window.size + 1, offset)
+            result["section_links"] = await asyncio.to_thread(verified_notes, self.store.notes_root, window.take(sections)) if sections else []
         result["citations"] = await self._citations(ref, keys, scope, window, resource.get("revision"))
         incoming = await self.sources.backlinks(keys, scope, offset, window.size + 1)
         result["cited_by"] = [key for key in window.take(incoming) if key != ref.key]
@@ -286,7 +322,7 @@ class MemoryNavigation:
         if ref.kind == "tag":
             sources.extend(await self._tag_links(ref.parts[0], scope, window, result))
         if sources:
-            result["sources"] = await self._open_sources(window.take(sources[offset:]), scope)
+            result["sources"] = await self._open_sources(window.take(sources[offset:]), scope, defer_files=ref.kind != "entity")
         if ref.kind in ("entity", "memory"):
             relations = await self.store.graph.navigation_relations(memory_id=mid, node_key=ref.parts[0] if not mid else "",
                                                                    limit=window.size + 1, offset=offset)

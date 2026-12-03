@@ -59,22 +59,28 @@ async def list_conversations() -> str:
 @deferred_tool(
     group="memory", tags=["core", "heartbeat", "always"], source="mind.memory",
     description=(
-        "获取指定用户或群组的最近对话记录。"
-        "可查阅任意频道的会话历史，实现跨频道信息协同。"
-        "先用 list_conversations 了解有哪些 scope 可查。"
+        "读取最近对话原话。省略范围读取当前会话（含线程）及已登记的操作摘要。"
+        "查其他会话时用 list_conversations 给出的完整范围。"
     ),
 )
-async def get_conversation(scope_type: str, scope_id: str, limit: int = 30) -> str:
+async def get_conversation(scope_type: str = "", scope_id: str = "", limit: int = 30) -> str:
     """获取指定用户或群组的最近对话记录。
 
     Args:
-        scope_type: 范围类型（user 或 group）
-        scope_id: 用户 ID 或群组 ID（格式 ``{频道}:{id}``，如 qq:123；传裸 id 时按当前会话频道解析）
+        scope_type: 目标类型 user 或 group，与 scope_id 一起省略时使用当前会话。
+        scope_id: 目标完整标识（含可选 #会话后缀），裸 ID 按当前频道解析。
         limit: 最大返回条数，默认 30，最大 100
     """
     try:
         sqlite = _get_sqlite()
         limit = max(1, min(limit, 100))
+        active_scope = current_scope()
+        if not scope_type and not scope_id:
+            scope_id = active_scope
+            scope_type = parse_entity_scope(active_scope)[0]
+        if not scope_type or not scope_id:
+            return tool_error("缺少完整会话范围", cause=ErrorCause.PARAM, retryable=False,
+                              hint="使用 list_conversations 给出的 scope_type 和 scope_id。")
         scope_id = _read_scope_id(scope_type, scope_id)
         records = await sqlite.fetch_conversation_with_id(
             scope_type=scope_type, scope_id=scope_id, limit=limit,
@@ -88,13 +94,12 @@ async def get_conversation(scope_type: str, scope_id: str, limit: int = 30) -> s
                 "time": _format_conversation_time(int(r["ts_ns"])),
             })
         scope = build_entity_scope(scope_type, "", scope_id)
-        if scope == current_scope():
+        result: dict[str, Any] = {"scope": f"{scope_type}:{scope_id}", "count": len(items), "messages": items}
+        if scope == active_scope:
             await _attach_work_previews(sqlite, scope, items)
-        return json.dumps({
-            "scope": f"{scope_type}:{scope_id}",
-            "count": len(items),
-            "messages": items,
-        }, ensure_ascii=False)
+        elif not items and parse_entity_scope(scope)[:3] == parse_entity_scope(active_scope)[:3]:
+            result["hint"] = "此范围没有消息。要读取当前会话及其线程，请省略 scope_type 和 scope_id。"
+        return json.dumps(result, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action="获取会话记录")
 

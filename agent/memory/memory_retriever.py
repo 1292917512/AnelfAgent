@@ -20,6 +20,7 @@ Cache effect：共享仅限当前召回，动态尾部注入，不触碰稳定�
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Tuple, TypeVar
 
 from agent.judgment.evidence import dialogue_messages, iter_dialogue, latest_user_text
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from agent.llm.media_client import MediaClient
 
     from .cognee.config import CogneeConfig
+    from .navigation import MemoryNavigation
 
 DEFAULT_TOP_K = 5
 DEFAULT_MIN_SCORE = 0.1
@@ -100,11 +102,13 @@ class MemoryRetriever:
         embedder: Embedder,
         *,
         profile_reader: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
+        navigation: MemoryNavigation | None = None,
         top_k: int = DEFAULT_TOP_K,
         min_score: float = DEFAULT_MIN_SCORE,
     ) -> None:
         self._store = store
         self._profile_reader = profile_reader
+        self._navigation = navigation
         self._embedder = embedder
         self._top_k = top_k
         self._min_score = min_score
@@ -494,6 +498,14 @@ class MemoryRetriever:
                     and policy.level == "deep" and not policy.tags and not any(h.note_references for h in results)):
                 results = await follow_evidence(self._store, query, entity_scope, results, results,
                                                 limit=k, deadline=deadline, explicit_only=True, lexical_sources=evidence_candidates)
+
+            user_text = latest_user_text(conversation)
+            if self._navigation and "/" in user_text and any(hit.note_signature for hit in results[:4]):
+                try:
+                    async with asyncio.timeout_at(min(deadline, loop.time() + 0.2)):
+                        results = await self._navigation.follow_named_file(user_text, results)
+                except (TimeoutError, OSError, sqlite3.Error) as exc:
+                    log(f"便签关联文件暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
 
             # 永久记忆置顶：主人教导/规则类记忆不参与打分竞争，每轮固定注入
             pinned = await self._load_permanent_pins(results)

@@ -209,8 +209,12 @@ class TaskService:
     @staticmethod
     def get_task_history(name: str) -> List[Dict[str, Any]]:
         """读取指定任务的执行历史（新→旧，最近 N 条，无记录返回空列表）。"""
+        from agent.artifacts import describe_artifacts
         from agent.task import history as task_history
-        return task_history.get_history(name)
+
+        records = task_history.get_history(name)
+        describe_artifacts(records)
+        return records
 
     async def create_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """创建任务定义文件并热重载注册表。

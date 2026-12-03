@@ -48,6 +48,11 @@ class GraphService:
     ) -> Dict[str, Any]:
         return await _graph().query_relations(node_key, depth=depth)
 
+    async def find_path(self, start: str, end: str, verified_only: bool) -> Dict[str, Any]:
+        from agent.memory.graph.store import path_result
+
+        return path_result(await _graph().find_path(start, end, verified_only=verified_only))
+
     async def get_node_detail(self, node_key: str) -> Dict[str, Any]:
         """节点详情：图谱节点 + 实体画像联动（画像/对话计数/主身份/别名列表）。
 
@@ -58,6 +63,9 @@ class GraphService:
         if not node:
             return {"found": False}
         result: Dict[str, Any] = {"found": True, "node": node}
+        if node_key == "agent:self":
+            result["profile"] = await require_runtime().data_center.sqlite.get_entity_personality(scope_type="agent", scope_id="self")
+            return result
         if node["node_type"] not in ("user", "group"):
             return result
 

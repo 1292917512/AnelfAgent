@@ -14,7 +14,7 @@ it("preserves step content, identity and notes while submitting the displayed ve
   const goal: GoalData = {
     goal_id: "test-goal", title: "回归目标", description: "", status: "active", version: 3,
     created_at: "2026-01-01", updated_at: "2026-01-01",
-    steps: [{ step_id: "stable-step", index: 0, content: "检查素材", note: "保留原备注 [验收报告](anelf-ref:note/memory%2Ftopics%2Fseal.md)\n`[示例](anelf-ref:skill/sample)`", status: "pending" }],
+    steps: [{ step_id: "stable-step", index: 0, content: "检查素材", note: "保留原备注 [验收报告](anelf-ref:note/memory%2Ftopics%2Fseal.md) [附件](./handoff/seal.md)\n`[示例](anelf-ref:skill/sample)`", status: "pending" }],
   };
   const response = { status: 200, statusText: "OK", headers: {}, config: { headers: new AxiosHeaders() } };
   const list = vi.spyOn(memoryApi.goals, "list").mockResolvedValue({ ...response, data: { goals: [goal] } });
@@ -28,6 +28,10 @@ it("preserves step content, identity and notes while submitting the displayed ve
     const report = await screen.findByRole("link", { name: "验收报告" });
     expect(report.getAttribute("href")).toBe("/memory?tab=notes&note=memory%2Ftopics%2Fseal.md");
     expect(screen.queryByRole("link", { name: "示例" })).toBeNull();
+    const attachment = await screen.findByRole("link", { name: "附件" });
+    expect(new URL(attachment.getAttribute("href")!, "http://localhost").searchParams.get("reference"))
+      .toBe("anelf-ref:file/workspace/handoff%2Fseal.md");
+    await user.click(attachment);
     await user.click(report);
     expect(update).not.toHaveBeenCalled();
     await user.selectOptions(screen.getByRole("combobox", { name: /检查素材/ }), "in_progress");

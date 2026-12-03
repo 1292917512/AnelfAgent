@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 
-from ..note_references import NOTE_REFERENCE_VERSION, NoteCitation
+from ..note_references import NOTE_REFERENCE_VERSION, NoteCitation, Reference
+from .section_links import section_neighbors
 
 if TYPE_CHECKING:
     from .connection import MemoryConnectionManager
@@ -18,6 +19,7 @@ async def init_reference_index(db: aiosqlite.Connection) -> None:
     await db.execute("""CREATE TABLE IF NOT EXISTS note_links(
         path TEXT NOT NULL,line INTEGER NOT NULL,section INTEGER NOT NULL,heading TEXT NOT NULL,target TEXT NOT NULL,
         PRIMARY KEY(path,line,target))""")
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_note_section ON note_links(path,section,target)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_note_target ON note_links(target,path,line)")
     await db.execute("""CREATE TABLE IF NOT EXISTS note_reference_issues(
         path TEXT NOT NULL,line INTEGER NOT NULL,target TEXT NOT NULL,reason TEXT NOT NULL,signature TEXT NOT NULL,
@@ -86,10 +88,10 @@ class ReferenceIndex:
         db = await self._conn.get_db()
         cursor = await (await db.execute("SELECT value FROM schema_meta WHERE key='note_review_cursor'")).fetchone()
         sql = """SELECT n.rowid AS cursor,n.path,n.line,n.target,f.revision FROM note_links n
-                 JOIN note_link_files f USING(path) WHERE n.rowid>? ORDER BY n.rowid LIMIT ?"""
-        rows = await (await db.execute(sql, (int(cursor[0]) if cursor else 0, limit))).fetchall()
+                 JOIN note_link_files f USING(path) WHERE f.parser=? AND n.rowid>? ORDER BY n.rowid LIMIT ?"""
+        rows = await (await db.execute(sql, (NOTE_REFERENCE_VERSION, int(cursor[0]) if cursor else 0, limit))).fetchall()
         if not rows and cursor:
-            rows = await (await db.execute(sql, (0, limit))).fetchall()
+            rows = await (await db.execute(sql, (NOTE_REFERENCE_VERSION, 0, limit))).fetchall()
         return [dict(row) for row in rows]
 
     async def finish_review(self, batch: list[tuple[dict[str, Any], str | None, str]]) -> None:
@@ -118,10 +120,10 @@ class ReferenceIndex:
         db = await self._conn.get_db()
         rows = await (await db.execute("""SELECT i.path,i.line,n.heading,i.target,i.reason,f.revision,
             i.signature AS exempt_signature FROM note_reference_issues i JOIN note_links n USING(path,line,target)
-            JOIN note_link_files f USING(path) WHERE NOT EXISTS(SELECT 1 FROM graph_curation_exemptions x
+            JOIN note_link_files f USING(path) WHERE f.parser=? AND NOT EXISTS(SELECT 1 FROM graph_curation_exemptions x
                 WHERE x.active=1 AND x.kind='note_reference' AND x.signature=i.signature)
             AND (? IS NULL OR i.signature IN (SELECT value FROM json_each(?))) ORDER BY i.path,i.line,i.target LIMIT 10""",
-            (None if signatures is None else 1, json.dumps(sorted(signatures or ()))))).fetchall()
+            (NOTE_REFERENCE_VERSION, None if signatures is None else 1, json.dumps(sorted(signatures or ()))))).fetchall()
         return [dict(row) for row in rows]
 
     async def has_routes(self, ids: list[int]) -> bool:
@@ -171,7 +173,8 @@ class ReferenceIndex:
 
     async def citations(self, targets: list[str], *, path: str = "", section: int = 0,
                         excluded: tuple[str, ...] = (), limit: int = 24, offset: int = 0,
-                        typed_window: tuple[int, int] | None = None, evidence_only: bool = False) -> list[dict[str, Any]]:
+                        typed_window: tuple[int, int] | None = None, evidence_only: bool = False,
+                        files_only: bool = False) -> list[dict[str, Any]]:
         db = await self._conn.get_db()
         params: list[str | int]
         if path:
@@ -188,15 +191,23 @@ class ReferenceIndex:
                 params.append(section)
         elif targets:
             predicate, params = "n.target IN (SELECT value FROM json_each(?))", [json.dumps(targets)]
+            if len(targets) == 1 and targets[0].startswith("anelf-ref:file/") and targets[0].count("/") == 2:
+                predicate = "(" + predicate + " OR n.target GLOB ?)"
+                params.append(targets[0] + "/*")
         else:
             return []
+        if files_only:
+            predicate += " AND n.target GLOB 'anelf-ref:file/*'"
         if evidence_only:
             predicate += " AND (n.target GLOB 'mem:*' OR n.target GLOB 'anelf-ref:relation/*')"
         rows = await (await db.execute(f"""SELECT n.*,f.hash AS revision FROM note_links n
             JOIN note_link_files k ON k.path=n.path JOIN files f ON f.path=k.path AND f.hash=k.revision
-            WHERE {predicate} AND NOT EXISTS(SELECT 1 FROM json_each(?) d WHERE instr(n.path,d.value||'/')=1)
-            ORDER BY n.path,n.line,n.target LIMIT ? OFFSET ?""", (*params, json.dumps(excluded), limit, offset))).fetchall()
+            WHERE k.parser=? AND {predicate} AND NOT EXISTS(SELECT 1 FROM json_each(?) d WHERE instr(n.path,d.value||'/')=1)
+            ORDER BY n.path,n.line,n.target LIMIT ? OFFSET ?""", (NOTE_REFERENCE_VERSION, *params, json.dumps(excluded), limit, offset))).fetchall()
         return [dict(row) for row in rows]
+
+    async def section_neighbors(self, ref: Reference, limit: int, offset: int) -> list[dict[str, Any]]:
+        return await section_neighbors(await self._conn.get_db(), ref, limit, offset)
 
     async def pending(self) -> bool:
         db = await self._conn.get_db()

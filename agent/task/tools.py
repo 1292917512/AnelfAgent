@@ -13,6 +13,7 @@ Token 影响：按调用返回一个文件摘要。
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -51,7 +52,7 @@ async def present_task_file(path: str) -> str:
     from agent.artifacts import present_file
 
     try:
-        return json.dumps(present_file(path), ensure_ascii=False)
+        return json.dumps(await asyncio.to_thread(present_file, path), ensure_ascii=False)
     except Exception as exc:
         return error_from_exception(exc, action="登记任务产物")
 

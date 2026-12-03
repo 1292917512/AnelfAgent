@@ -41,11 +41,13 @@ async def _reason(nav: MemoryNavigation, ref: Reference) -> tuple[str, str]:
     elif ref.kind == "goal_step":
         if await nav.resolve(Reference("goal", (key,)), "") and not await nav.resolve(ref, ""):
             return "missing_step", ""
-    elif ref.kind in ("note", "entity", "skill"):
+    elif ref.kind in ("note", "entity", "skill", "file"):
         target = await nav.resolve(ref, "")
         if target is None:
             return "unavailable", ""
-        if target.get("archived"):
+        if target.get("file_state") in ("unavailable", "changed", "unverified"):
+            return target["file_state"], str(target.get("revision", ""))
+        if target.get("archived") or target.get("state") == "archived":
             return "archived", str(target.get("revision", ""))
     # 会话工作回执和受限领域的可见范围由读取方决定，心跳缺少该范围。
     return "", ""

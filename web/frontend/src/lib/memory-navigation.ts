@@ -11,6 +11,13 @@ export function eventNoteDate(path: string): string | undefined {
 
 /** 已有原文优先进入专用阅读页，其他原生引用沿只读导航查询。 */
 export function memoryReferenceHref(reference: string): string | undefined {
+  if (reference.startsWith("./")) {
+    try {
+      const path = decodeURIComponent(reference.slice(2));
+      if (!path || path.includes("\\") || path.split("/").some(part => !part || part.startsWith("."))) return;
+      reference = "anelf-ref:file/workspace/" + encodeURIComponent(path);
+    } catch { return; }
+  }
   if (reference.startsWith("mem:")) {
     const id = memoryRecordId(reference);
     return id ? `/memory?tab=ltm&memory=${id}` : undefined;

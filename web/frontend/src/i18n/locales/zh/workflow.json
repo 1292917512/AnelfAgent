@@ -26,6 +26,7 @@
     "page": "第 {{page}} 页"
   },
   "detail": {
+    "reusedFrom": "结果沿用自 {{source}}",
     "loading": "加载运行详情…",
     "empty": "选择左侧运行查看详情",
     "steps": "步骤",
@@ -51,11 +52,17 @@
     "user": "手动停止",
     "interrupted": "进程中断"
   },
+  "dispatch": {
+    "not_recorded": "尚无工具派发记录。",
+    "intent_only": "仅登记派发意图。是否发出、是否送达均待核。",
+    "unknown": "工作流日志无法确认外部结果。"
+  },
   "nodeStatus": {
     "running": "执行中",
     "completed": "完成",
     "failed": "失败",
     "pending": "等待依赖",
+    "unsettled": "本次尝试未结算",
     "notRun": "未执行"
   },
   "action": {

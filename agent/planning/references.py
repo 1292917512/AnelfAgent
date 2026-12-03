@@ -27,16 +27,22 @@ async def citing_steps(store: MemoryStore, targets: list[str], scope: str, offse
     terms = {key.partition("/")[0] + "/" if key.startswith("anelf-ref:") else key for key in keys}
     if any(key.startswith("anelf-ref:tag/") for key in keys):
         terms.add("[")
+    if any(key.startswith("anelf-ref:file/") for key in keys):
+        terms.update(("](./", "[file:"))
+
+    def matches(items: list[str]) -> bool:
+        return any(key in keys or ((ref := Reference.parse(key)) is not None and ref.location in keys) for key in items)
+
     page = []
     async for entry, goal in iter_goals(store, include_archived=True, contains_any=tuple(sorted(terms))):
         if not accessible(entry, scope):
             continue
         gid = goal["goal_id"]
         refs = []
-        if any(item.target in keys for item in note_citations(goal.get("description") or "")):
+        if matches([item.target for item in note_citations(goal.get("description") or "")]):
             refs.append(Reference("goal", (gid,)).key)
         refs.extend(Reference("goal_step", (gid, step["step_id"])).key for step in goal["steps"]
-                    if not keys.isdisjoint(step_sources(step)))
+                    if matches(step_sources(step)))
         for ref in refs:
             if offset:
                 offset -= 1

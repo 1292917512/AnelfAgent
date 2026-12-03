@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -63,6 +64,12 @@ class TaskRegistry:
     def task_file_exists(self, name: str) -> bool:
         """任务定义文件是否仍在磁盘上（含解析失败的文件，按文件名匹配）。"""
         return name in self._file_stems
+
+    def mentioned_name(self, text: str) -> str:
+        """从正文匹配唯一的已登记任务名，保留文件路径和相似编号的边界。"""
+        names = {name for token in re.finditer(r"[A-Za-z0-9_./-]+", text)
+                 if (name := token[0].rstrip(".")) in self._tasks and len(name) <= 128}
+        return next(iter(names)) if len(names) == 1 else ""
 
     def file_stems(self) -> set[str]:
         """磁盘上全部任务文件名（stem）集合副本（含解析失败的文件）。"""

@@ -21,11 +21,12 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import aiosqlite
 
+from ..note_references import Reference
 from ..projection import canonical_tags, graph_document
 from ..provenance import merge_metadata, recall_provenance
 from ..store.cognee_queue import ENTRY_KIND_GRAPH_NODE, CogneeSyncQueue
 from ..store.connection import MemoryConnectionManager
-from .verification import STATUSES, revision
+from .verification import STATUSES, current_source, revision
 from .verification import status as verification_status
 
 # 内置节点类型（key 前缀）；未知前缀归为 custom
@@ -77,6 +78,12 @@ def format_triple(edge: Dict[str, Any]) -> str:
     if edge["symmetric"]:
         return f"{s_name} ─[{mid}]─ {o_name}"
     return f"{s_name} ─[{mid}]→ {o_name}"
+
+
+def path_result(path: list[dict[str, Any]]) -> dict[str, Any]:
+    """按遍历顺序返回三元组及可打开的关系编号。"""
+    return {"found": bool(path), "hops": len(path), "triples": [format_triple(edge) for edge in path],
+            "references": [Reference("relation", (str(edge["id"]),)).key for edge in path]}
 
 
 def entity_node_keys(
@@ -584,8 +591,6 @@ class GraphStore:
 
     async def source_chains(self, memory_id: int, limit: int = 4) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """从原件找有方向的相邻两条边，遇到枢纽停止。每次邻接查询最多取 limit+1 个编号。"""
-        from .verification import current_source
-
         db = await self._conn.get_db()
         cursor = await db.execute("SELECT id FROM graph_edges WHERE source_memory_id=? LIMIT ?", (memory_id, limit + 1))
         anchors = [row[0] for row in await cursor.fetchall()]
@@ -819,6 +824,7 @@ class GraphStore:
         to_key: str,
         *,
         max_depth: int = 4,
+        verified_only: bool = False,
     ) -> list[Dict[str, Any]]:
         """BFS 最短关系路径（无向遍历活跃边），返回构成路径的边列表。"""
         db = await self._conn.get_db()
@@ -838,9 +844,11 @@ class GraphStore:
         for _ in range(max_depth):
             if found or not frontier:
                 break
-            hop_edges = await self._edges_for_node_ids(db, frontier)
+            hop_edges = await self._edges_for_node_ids(db, frontier, verified_only=verified_only)
             next_frontier: list[int] = []
             for edge in hop_edges:
+                if verified_only and edge["source_memory_id"] and not current_source(edge):
+                    continue
                 edge_cache[edge["id"]] = edge
                 for a, b in ((edge["subject"], edge["object"]), (edge["object"], edge["subject"])):
                     if a["id"] in visited and b["id"] not in visited:

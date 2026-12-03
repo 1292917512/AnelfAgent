@@ -10,9 +10,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
+from agent.memory.note_references import file_reference
 from agent.messages import is_conversation_scope
+from agent.utils.file_snapshot import FileSnapshot, read_file_snapshot, version_state
 from core.path import workspace_root
 
 _LIMIT = 32
@@ -28,6 +30,7 @@ class TaskArtifact(TypedDict):
     size: int
     presented: bool
     receipts: list[FileReceipt]
+    revision: NotRequired[str]
 
 
 @dataclass
@@ -37,18 +40,12 @@ class TaskFiles:
     files: dict[str, TaskArtifact] = field(default_factory=dict)
     closed: bool = False
 
-    def register(self, path: Path) -> TaskArtifact:
-        root = Path(workspace_root()).resolve()
-        file = (root / path).resolve(strict=True)
-        if not file.is_relative_to(root) or not file.is_file():
-            raise ValueError("请提供工作区内的普通文件")
-        relative = file.relative_to(root).as_posix()
+    def register(self, relative: str, size: int) -> TaskArtifact:
+        if self.closed:
+            raise ValueError("任务已结束")
         if relative not in self.files and len(self.files) >= _LIMIT:
             raise ValueError(f"单次任务最多登记 {_LIMIT} 个文件")
-        size = file.stat().st_size
-        item = self.files.setdefault(relative, {"path": relative, "size": size, "presented": False, "receipts": []})
-        item["size"] = size
-        return item
+        return self.files.setdefault(relative, {"path": relative, "size": size, "presented": False, "receipts": []})
 
 
 _current: ContextVar[TaskFiles | None] = ContextVar("task_files", default=None)
@@ -65,13 +62,30 @@ def capture_task_files(task: str, owner: str) -> Iterator[TaskFiles]:
         _current.reset(token)
 
 
+def _relative_file(path: Path) -> tuple[Path, str]:
+    root = Path(workspace_root()).resolve()
+    file = (root / path).resolve(strict=True)
+    if not file.is_relative_to(root) or not file.is_file():
+        raise ValueError("请提供工作区内的普通文件")
+    return root, file.relative_to(root).as_posix()
+
+
 def present_file(path: str) -> dict[str, Any]:
     run = _current.get()
     if run is None or run.closed:
         raise ValueError("仅可在任务执行期间登记产物")
-    item = run.register(Path(path))
+    root, relative = _relative_file(Path(path))
+    snapshot = read_file_snapshot(root, relative)
+    if snapshot is None:
+        raise ValueError("文件在登记期间变化，请重新核对原件")
+    item = run.register(relative, snapshot["size"])
+    item["size"] = snapshot["size"]
+    item["revision"] = snapshot["revision"]
     item["presented"] = True
-    return {"path": item["path"], "size": item["size"]}
+    result: dict[str, Any] = {"path": item["path"], "size": item["size"]}
+    if ref := file_reference("workspace", item["path"], snapshot["revision"]):
+        result["reference"] = ref.key
+    return result
 
 
 def confirm_file_delivery(path: str, scope: str, message_id: object) -> None:
@@ -80,13 +94,37 @@ def confirm_file_delivery(path: str, scope: str, message_id: object) -> None:
     if run is None or run.closed or not is_conversation_scope(scope):
         return
     try:
-        item = run.register(Path(path).absolute())
+        root, relative = _relative_file(Path(path).absolute())
+        item = run.register(relative, (root / relative).stat().st_size)
     except (OSError, RuntimeError, ValueError):
         return
     receipts = item["receipts"]
     receipt: FileReceipt = {"scope": scope, "message_id": str(message_id or "")[:256]}
     if len(receipts) < _LIMIT and receipt not in receipts:
         receipts.append(receipt)
+
+
+def describe_artifacts(records: list[dict[str, Any]]) -> None:
+    """为显式查询的记录补导航。只比较最近两个已登记路径，原始记录保持不动。"""
+    snapshots: dict[str, FileSnapshot | None] = {}
+    for row in records:
+        for item in row.get("artifacts", []):
+            path, digest = item["path"], item.get("revision", "")
+            ref = file_reference("workspace", path, digest)
+            if not ref:
+                continue
+            item["reference"] = ref.key
+            if item.get("receipts"):
+                item["delivery_version"] = "unrecorded"
+            if not digest:
+                item["file_state"] = "unversioned"
+            elif path in snapshots or len(snapshots) < 2:
+                if path not in snapshots:
+                    snapshots[path] = read_file_snapshot(Path(workspace_root()), path)
+                snapshot = snapshots[path]
+                item["file_state"] = version_state(digest, snapshot)
+                if snapshot and item["file_state"] == "changed":
+                    item["current_revision"] = snapshot["revision"]
 
 
 def history_for_scope(record: dict[str, Any], scope: str) -> dict[str, Any]:
@@ -97,7 +135,7 @@ def history_for_scope(record: dict[str, Any], scope: str) -> dict[str, Any]:
     run = _current.get()
     own_task = bool(run and not run.closed and run.task == row.get("task_name") and run.owner == owner)
     if own_task and not is_conversation_scope(scope):
-        row["artifacts"] = files
+        row["artifacts"] = [item.copy() for item in files]
         return row
     if not is_conversation_scope(scope):
         return row
@@ -105,7 +143,10 @@ def history_for_scope(record: dict[str, Any], scope: str) -> dict[str, Any]:
     for item in files:
         receipts = [r for r in item["receipts"] if r["scope"] == scope]
         if receipts or (scope == owner and item.get("presented")):
-            visible.append({"path": item["path"], "size": item["size"], "receipts": receipts})
+            projected = {"path": item["path"], "size": item["size"], "receipts": receipts}
+            if scope == owner and item.get("presented") and item.get("revision"):
+                projected["revision"] = item["revision"]
+            visible.append(projected)
     if visible:
         row["artifacts"] = visible
     return row

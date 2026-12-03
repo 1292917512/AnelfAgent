@@ -20,6 +20,8 @@ export interface WorkflowNode {
   error: string;
   usage: Record<string, unknown> | null;
   delegation_id: string;
+  dispatch_evidence?: "not_recorded" | "intent_only" | "unknown";
+  reused_from?: string;
   created_at: number;
   updated_at: number;
 }

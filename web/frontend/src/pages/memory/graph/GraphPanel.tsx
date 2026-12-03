@@ -177,7 +177,7 @@ export function GraphPanel() {
       </div>
 
       {/* 节点详情抽屉（含实体画像联动） */}
-      <GraphNodeDrawer
+      <GraphNodeDrawer nodes={data.nodes}
         node={selectedNode}
         edges={selectedEdges}
         onClose={() => setSelectedNodeId(null)}

@@ -60,6 +60,10 @@ export interface TaskExecutionRecord extends TaskRunSummary {
   artifacts?: {
     path: string;
     size: number;
+    reference?: string;
+    revision?: string;
+    current_revision?: string;
+    file_state?: import("./memory").MemoryFileState;
     receipts: { scope: string; message_id: string }[];
   }[];
   task_name: string;

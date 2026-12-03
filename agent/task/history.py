@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Set
 
-from agent.artifacts import TaskArtifact
+from agent.artifacts import TaskArtifact, history_for_scope
 from core.config import get_config_int, register_configs_safe
 from core.file_utils import atomic_write_text
 from core.log import log
@@ -155,6 +155,24 @@ def get_history(task_name: str, *, with_ids: bool = False) -> List[Dict[str, Any
             row.pop("record_id", None)
     records.reverse()
     return records
+
+
+def citing_file(path: str, scope: str, *, revision: str = "", limit: int = 16, owner_only: bool = False) -> list[tuple[str, str]]:
+    """只查当前范围有权看到的产物登记和送达记录，优先返回最近结算的执行。"""
+    with _LOCK:
+        history = _load_all(_history_path())
+    matches = []
+    for name, records in history.items():
+        for record in records:
+            identifier = record.get("record_id")
+            if not identifier or not record.get("artifacts"):
+                continue
+            if owner_only and (record.get("artifact_scope") != scope or not scope):
+                continue
+            artifacts = history_for_scope(record, scope).get("artifacts", [])
+            if any(item["path"] == path and (not revision or item.get("revision") == revision) for item in artifacts):
+                matches.append((record.get("started_at", 0), name, identifier))
+    return [(name, identifier) for _, name, identifier in sorted(matches, reverse=True)[:limit]]
 
 
 def get_last_settled_runs() -> Dict[str, float]:

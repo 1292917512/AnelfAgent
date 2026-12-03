@@ -1,5 +1,7 @@
 /** 关系图谱域类型（对应 agent/memory/graph 与 services/graph.py）。 */
 
+export interface GraphPath { found: boolean; hops: number; triples: string[]; references: string[] }
+
 export interface GraphNodeBrief {
   id: number;
   node_key: string;

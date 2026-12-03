@@ -652,8 +652,7 @@ class SearchEngine:
     ) -> list[MemorySearchResult]:
         """统一搜索：同时检索 memories 表和 chunks 表，合并排序返回。
 
-        require_tags 为硬过滤（仅 memories 轨生效；文件 chunk 无标签体系，
-        启用硬过滤时不再返回文件结果）。exclude_note_dirs 仅限制便签分块。
+        精确标签过滤可返回原记忆以及在同一便签小节明确标注的原文。排除目录对两种文件检索均生效。
         """
         tag_query = tag_query or TagQuery(all_of=tuple(require_tags or ()))
         pool_size = limit * 3
@@ -661,9 +660,6 @@ class SearchEngine:
         # memories 搜索 + chunks 搜索并行执行
         # （chunks 的 LIKE 兜底由 search_chunks_fts 内部覆盖，不再重复一路）
         async def _empty_chunk_vec() -> list[Dict[str, Any]]:
-            return []
-
-        async def _empty_chunk_fts() -> list[Dict[str, Any]]:
             return []
 
         mem_coro = self.search_hybrid(
@@ -684,7 +680,7 @@ class SearchEngine:
         )
         chunk_fts_coro = (
             self._file_index.search_chunks_fts(query, limit=pool_size, exclude_note_dirs=exclude_note_dirs)
-            if not tag_query.active else _empty_chunk_fts()
+            if not tag_query.active else self._file_index.search_tagged_sections(query, tag_query, pool_size, exclude_note_dirs)
         )
 
         mem_results, chunk_vec_results, chunk_fts_results = await asyncio.gather(
@@ -733,6 +729,7 @@ class SearchEngine:
                         snippet=ch.get("snippet", ""),
                         score=final,
                         source="file",
+                        tags=ch.get("tags", []),
                         note_signature=ch.get("note_signature"),
                         note_references=ch.get("note_references", ()),
                         provenance=ch.get("provenance", {}),

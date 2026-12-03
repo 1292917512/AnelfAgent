@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from .memory_store import MemoryStore
 
 # 允许的标签前缀（体系外前缀一律拒收）
-_ALLOWED_PREFIXES = ("type:", "user:", "group:", "topic:", "goal:", "date:", "main:")
+_ALLOWED_PREFIXES = ("type:", "user:", "group:", "topic:", "project:", "skill:", "tag:", "goal:", "date:", "main:")
 
 # type 前缀的合法取值（与 memorize 的 _TYPE_MAP 一致）
 _TYPE_VALUES = frozenset(("fact", "event", "trait", "entity", "reflection", "permanent"))

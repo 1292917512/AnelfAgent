@@ -1,4 +1,8 @@
-"""首轮召回流程：准备事实，交由上下文层组装。"""
+"""首轮召回流程，准备事实并交由上下文层组装。
+
+模型在来信点名一个已登记任务时可见原始回执的只读查询方法。
+仅命中时增加一行动态导航，无额外模型调用或磁盘读取，稳定前缀不变。
+"""
 
 from __future__ import annotations
 
@@ -7,6 +11,8 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 from agent.context.observation import observe_preparation
 from agent.context.preparation import model_context
 from agent.memory import recall_context  # noqa: F401
+from agent.memory.recall_policy import current_recall_policy
+from agent.messages import CharType
 
 if TYPE_CHECKING:
     from agent.messages import Everything
@@ -39,6 +45,13 @@ async def prepare_recollection(
     inputs = await mind.recollection.collect(
         conversation_list, anything, scope=entity_scope, adapter=current_adapter, lean=lean,
     )
+    if (not lean and anything and anything.char_type == CharType.USER and inputs.recall_level in {"fast", "deep"}
+            and not current_recall_policy(entity_scope).tags):
+        name = mind.heartbeat_engine.task_registry.mentioned_name(anything.text_content)
+        if name:
+            hint = (f'[任务原件] {name} 的执行结果、登记文件版本和送达回执可查 task_history(task_name="{name}")。'
+                    '若未加载，调用 list_entity_methods(group="memory", method="task_history")。')
+            inputs.recall_notice = "\n".join(filter(None, (inputs.recall_notice, hint)))
     models_summary, direct_vision = model_context(mind.models.llm, mind.models.llm_manager)
     return await mind.context.preparation.build_recollection(
         inputs, conversation_list, anything,

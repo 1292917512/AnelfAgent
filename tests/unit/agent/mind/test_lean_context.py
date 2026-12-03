@@ -14,6 +14,35 @@ from agent.mind.recall.coordinator import prepare_recollection
 from agent.mind.recall.inputs import Recollection
 
 
+@pytest.mark.asyncio
+async def test_only_current_named_task_routes_to_its_receipts(tmp_path, monkeypatch):
+    import json
+
+    from agent.context.inputs import RecollectionInputs
+    from agent.memory.recall_policy import RecallPolicy
+    from agent.messages import MessageUser
+    from agent.task.registry import TaskRegistry
+
+    for name in ("audit_batch", "mail_batch"):
+        (tmp_path / f"{name}.json").write_text(json.dumps({"name": name, "prompt": "核对材料"}), "utf8")
+    mind = _fake_mind()
+    mind.heartbeat_engine = SN(task_registry=TaskRegistry(tmp_path))
+    mind.context.preparation.build_recollection = AsyncMock(return_value=[])
+    prior = [{"role": "user", "content": "audit_batch"}]
+    for text, level, tags, lean, expected in (
+        ("请查audit_batch。", "deep", (), False, True), ("audit_batch.", "fast", (), False, True),
+        ("audit_batch 与 mail_batch", "deep", (), False, False), ("查 ./audit_batch/a.txt", "deep", (), False, False),
+        ("再查其他记录", "deep", (), False, False), ("audit_batch", "off", (), False, False),
+        ("audit_batch", "fast", ("topic:other",), False, False), ("audit_batch", "deep", (), True, False),
+    ):
+        inputs = RecollectionInputs(recall_notice="原召回说明", recall_level=level)
+        mind.recollection = SN(collect=AsyncMock(return_value=inputs))
+        monkeypatch.setattr("agent.mind.recall.coordinator.current_recall_policy", lambda _, policy=RecallPolicy(level=level, tags=tags): policy)
+        await prepare_recollection(mind, prior, MessageUser(uid="u", adapter_key="webui", text_content=text), lean=lean)
+        assert inputs.recall_notice.startswith("原召回说明")
+        assert ('task_history(task_name="audit_batch")' in inputs.recall_notice) == expected
+
+
 class _FileCache:
     """记录 get_or_load 调用（按构建函数名），返回罐头值。"""
 

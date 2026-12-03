@@ -381,7 +381,11 @@ export interface LTMItem {
   source?: string;
 }
 
+export type MemoryFileState = "current" | "matched" | "changed" | "unverified" | "unavailable" | "unversioned" | "receipt_only";
 export interface NavigationResource {
+  root?: "workspace" | "uploads"; file_state?: MemoryFileState; current_reference?: string;
+  requested_revision?: string; revision?: string; dependencies?: string[]; registered?: boolean;
+  artifacts?: { path: string; file_state?: MemoryFileState; receipts: { scope: string; message_id: string }[] }[];
   excerpt?: string; content?: string; note?: string; description?: string; title?: string; label?: string;
   name?: string; status?: string; state?: string; role?: string; scope?: string; path?: string; reference?: string;
   subject?: string; predicate?: string; object?: string; source?: string; verification?: string;
@@ -397,8 +401,9 @@ export interface NavigationCitation {
 export type MemoryNavigationPage = { status: "unavailable" } | {
   status: "available"; reference: string; resource: NavigationResource; citations: NavigationCitation[];
   coverage: "indexed" | "partial"; next_offset: number | null; linked_to?: string[]; linked_from?: string[];
+  section_links?: Pick<NavigationCitation, "path" | "line" | "heading" | "target">[];
   members?: string[]; tags?: string[]; cited_by?: string[]; relations?: NavigationRelation[];
-  sources?: { reference: string; status: "available" | "unavailable"; resource: NavigationResource | null }[];
+  sources?: { reference: string; status: "available" | "unavailable" | "referenced"; resource: NavigationResource | null }[];
 };
 
 export interface GoalStep {
@@ -478,6 +483,7 @@ export interface MemoryFileInfo {
 }
 
 export interface MemoryDocument {
+  reference?: string | null;
   path: string;
   name: string;
   size: number;
