@@ -43,7 +43,7 @@ from .passages import PassageQuery
 from .probe import deep_probe_hub
 from .probe_render import RecallDelta
 from .recall_format import format_recall_line, load_entity_nodes, render_profile_excerpt
-from .recall_policy import lookup_focus, reference_note_dirs, wants_evidence_followup
+from .recall_policy import current_recall_policy, lookup_focus, reference_note_dirs, wants_evidence_followup
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.tag_intel import ASSOC_PREFIXES
 
@@ -480,6 +480,12 @@ class MemoryRetriever:
             elif evidence_candidates and not plan.time_sensitive:
                 results = await review_sources(self._store, query, entity_scope, results, evidence_candidates,
                                                limit=k, deadline=deadline)
+
+            policy = current_recall_policy(entity_scope)
+            if (probe_enabled and not plan.time_sensitive and not wants_evidence_followup(entity_scope)
+                    and policy.level == "deep" and not policy.tags and not any(h.note_references for h in results)):
+                results = await follow_evidence(self._store, query, entity_scope, results, results,
+                                                limit=k, deadline=deadline, explicit_only=True)
 
             # 永久记忆置顶：主人教导/规则类记忆不参与打分竞争，每轮固定注入
             pinned = await self._load_permanent_pins(results)
@@ -1074,7 +1080,7 @@ class MemoryRetriever:
                 "[系统注入·记忆召回] 以下为自动检索到的相关记忆，不代表当前任务进程，仅作参考"
                 "（💡=检索命中，🔗=联想线索；用归属标注核对涉及谁，动作和时间以原文为准。"
                 "涉及对象不等于发言者；材料会话只指来源，不是当前投递目标。"
-                "对话提炼不是逐字原话，图谱综合需核对；出处未记录时不要猜测。"
+                "逐字引用、因果和跨条关系须回读原件；只见直接原因时可用原文中的部件或对象补查上游。出处未记录时不要猜测。"
                 "uid 与当前对话对象不符勿张冠李戴，「私事」不外传——纪律见记忆体系铁律）：\n"
                 + "\n".join(mem_lines)
             )

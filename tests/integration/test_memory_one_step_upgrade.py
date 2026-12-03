@@ -102,6 +102,8 @@ async def _exercise(root: Path, mode: str) -> None:
             assert (await store.get_cognee_sync_status())["pending"] > 0
             from services.volume_ops import _archive_tree
             await _archive_tree(get_volume_registry().get("notes"), volumes[2], root / "previous-notes.tar.gz", {})
+            await main.append_conversation(scope_type="user", scope_id="webui:upgrade", role="system",
+                                           content="[已执行操作摘要] 上一版留下的简要工作记录")
             proof = {"id": mid, "paths": [str(v) for v in volumes],
                      "reference": reference, "topic_revision": notes.read_note_snapshot(topic_key)[1],
                      "topic_sha": hashlib.sha256(topic.read_bytes()).hexdigest(),
@@ -123,6 +125,10 @@ async def _exercise(root: Path, mode: str) -> None:
             assert (restored / "owner.md").read_bytes() == b"owner's note\n"
             assert sibling.read_bytes() == b"post-backup note"
         assert proof["messages"] == _fingerprints(volumes[0], {"conversation_messages": "*"})
+        from agent.storage.work_history import WorkCoverage
+        legacy = await main.recent_work("user_webui:upgrade")
+        assert len(legacy) == 1 and legacy[0].coverage == WorkCoverage.SUMMARY
+        assert "上一版留下的简要工作记录" in legacy[0].summary
         assert notes.read_note_snapshot(path)[0] == "owner's note\n"
         assert hashlib.sha256(topic.read_bytes()).hexdigest() == proof["topic_sha"]
         assert notes.read_note_snapshot(topic_key)[1] == proof["topic_revision"]
@@ -130,6 +136,8 @@ async def _exercise(root: Path, mode: str) -> None:
         stats = await sync_files(store, Embedder(), volumes[2], uploads_dir=root / "uploads")
         assert stats == {"synced": 0, "unchanged": 2, "failed": 0, "removed": 0, "chunks": 0}
         assert proof["index"] == _fingerprints(volumes[1], {key: "*" for key in proof["index"]})
+        citations = await store.references.citations([f"mem:{proof['reference']}"])
+        assert [row["path"] for row in citations] == [topic_key]
         from agent.memory.note_navigation import resolve_note_links
         hits = await store.search_unified("projectalias")
         assert hits and hits[0].path == topic_key

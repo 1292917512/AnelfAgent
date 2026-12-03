@@ -605,6 +605,7 @@
     "scopeLabel": "诊断会话（可选）",
     "scopePlaceholder": "会话（可选），如 user_qq:123",
     "noteHeading": "命中章节 {{heading}}",
+    "citedBy": "引用这条记忆的来源",
     "viaNote": "引用这条事实的便签 {{path}}",
     "diagnostic": "召回诊断",
     "diagnosticHint": "查看当前查询能检索到哪些材料。某次对话实际装入了哪些内容，可在那次对话的活动详情中查看。",

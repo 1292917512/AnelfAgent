@@ -508,6 +508,7 @@ def get_skill(name: str) -> str:
     # 先计数再重读，返回真实值而非手工补偿
     deps.store.record_use(name)
     skill = deps.store.get(name) or skill
+    from agent.memory.note_references import Reference
     from agent.memory.probe import deep_probe_hub
     from core.conversation_scope import current_scope
     deep_probe_hub.record(current_scope(), identifiers=[f"skill:{skill.name}"])
@@ -515,6 +516,7 @@ def get_skill(name: str) -> str:
     missing = missing_mcp_dependencies(skill)
     output = json.dumps({
         "ok": True,
+        "reference": Reference("skill", (skill.name,)).key,
         "name": skill.name,
         "description": skill.description,
         "trigger_patterns": skill.trigger_patterns,

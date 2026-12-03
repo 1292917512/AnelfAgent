@@ -24,6 +24,7 @@ from ..memory_types import MemoryEntry, MemorySearchResult
 from ..memory_utils import pack_embedding, rank_embedding_blobs
 from ..tag_query import TagQuery
 from ._shared import (
+    ACTIVITY_DAY_SQL,
     MEM_COLUMNS,
     MEM_COLUMNS_NO_EMB,
     build_fts_query,
@@ -182,10 +183,7 @@ class SearchEngine:
             start, end = activity_dates
             if start > end:
                 raise ValueError("发生日范围的起日不能晚于止日")
-            source = (
-                "(SELECT *, CASE WHEN json_valid(metadata_json) THEN "
-                f"json_extract(metadata_json, '$.activity_date') END AS event_day FROM {source})"
-            )
+            source = f"(SELECT *, {ACTIVITY_DAY_SQL} AS event_day FROM {source})"
             conditions.append("event_day BETWEEN ? AND ? AND date(event_day, '+0 days') = event_day")
             params.extend((start.isoformat(), end.isoformat()))
         predicate = " AND ".join(conditions)

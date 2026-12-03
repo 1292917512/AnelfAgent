@@ -305,7 +305,7 @@ exec_context 本轮执行状态（每轮全量重建）
 | 机制 | 位置 | 说明 |
 |------|------|------|
 | exec_context 步骤预算 | `agent.context.assembly._MAX_RENDERED_STEPS`（12） | `[已完成步骤]` 只保留最近 12 步 + 省略行；finish_think 的最终执行摘要仍消费全量清单 |
-| 执行摘要入库瘦身 | `reply_finalize._compact_summary_for_history` | 对话历史中的 `[已执行操作摘要]` 只入库统计头 + 最近 5 条 + 查询指引；完整清单进进程内环形缓冲（每会话 8 轮），AI 经 `get_execution_log(turns=)` 按需取回 |
+| 执行摘要入库瘦身 | `reply_finalize._compact_summary_for_history` | 对话历史中的 `[已执行操作摘要]` 只入库统计头 + 最近 5 条 + 查询指引；有界操作回执和原会话消息一起提交（每会话最近 8 轮），AI 经 `get_execution_log(turns=)` 按需核对；清空或改写原消息同步失效 |
 | 缓存命中状态行 | `execution.usage._cache_status_hint` | 上轮真实 usage 的命中率注入 exec_context（端点可观测且 `last_input_tokens > 0` 才注入，不谎报 0%）；配置 `cache_status_hint_enabled` |
 | 输出契约集中呈现 | `agent.context.dynamic.append_execution_status` | 输出权限与真实投递状态统一放 exec_context，工具轮不再追加同义提示 |
 | 纪律单一权威源 | `agent/memory/rules_doc.py` + 工具 schema + hub 骨架 | 同一纪律只讲一遍：路由/纪律归铁律（stable 唯一来源），工具 schema 只留参数语义 |

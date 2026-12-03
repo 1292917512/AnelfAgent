@@ -17,6 +17,9 @@ import aiosqlite
 
 from core.log import log
 
+from ._shared import ACTIVITY_DAY_SQL
+from .reference_index import init_reference_index
+
 # 连接健康检查节流间隔（秒）：避免每次 get_db 都执行 SELECT 1
 _HEALTH_CHECK_INTERVAL = 30.0
 
@@ -224,6 +227,8 @@ class MemoryConnectionManager:
         await db.execute("CREATE INDEX IF NOT EXISTS idx_mem_type ON memories(type);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_mem_source ON memories(source);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_mem_ts ON memories(ts_ns);")
+        await db.execute(f"CREATE INDEX IF NOT EXISTS idx_mem_event_day ON memories(({ACTIVITY_DAY_SQL}),id) "
+                         f"WHERE importance>0 AND ({ACTIVITY_DAY_SQL}) IS NOT NULL")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_mem_access ON memories(access_count);")
         # version 列迁移：内容修订版本号（update +1），审计与冲突排查用
         await self._ensure_column(db, "memories", "version", "INTEGER NOT NULL DEFAULT 1")
@@ -311,6 +316,8 @@ class MemoryConnectionManager:
                 value TEXT NOT NULL
             );
         """)
+
+        await init_reference_index(db)
 
         # ---- FTS5 虚拟表（unicode61；内容为分词后文本，写路径手动同步） ----
         # 历史版本为 external-content + 触发器同步原文，unicode61 下中文整句

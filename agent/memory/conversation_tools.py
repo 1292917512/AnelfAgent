@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import json
 
+from agent.messages import build_entity_scope
 from core.log import log
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
 from .embedding import wake_embedding_worker
+from .memory_utils import hash_text
+from .note_references import Reference
 from .tools import _deps, _get_sqlite, _normalize_scope_id
 
 
@@ -192,6 +195,9 @@ async def lookup_message(
                 "time": _format_conversation_time(int(row["ts_ns"])),
             }
             if is_target:
+                origin = build_entity_scope(primary["scope_type"], "", primary["scope_id"])
+                fingerprint = hash_text(row["role"] + "\n" + row["content"])
+                item["reference"] = Reference("message", (origin, str(row["id"]), fingerprint)).key
                 item["is_target"] = True
                 item["message_id"] = primary.get("message_id", message_id)
                 if primary.get("reply_to"):

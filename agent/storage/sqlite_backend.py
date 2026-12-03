@@ -11,6 +11,7 @@ from typing import AsyncIterator, Optional, TypedDict
 
 import aiosqlite
 
+from agent.messages import build_entity_scope
 from agent.messages.media import MediaMessage
 from core.log import log
 from core.sqlite_utils import required_row
@@ -18,6 +19,15 @@ from core.tags import etag_all, get_time_tag, tag_label
 
 from .conversation_search import ConversationSearch
 from .profile_store import ProfileStore, init_profile_operations, profile_revision
+from .work_history import (
+    WorkReceipt,
+    WorkRecord,
+    accept_settlement,
+    attach_receipt,
+    consume_checkpoint,
+    init_work_history,
+    recent_work,
+)
 
 # 连接健康检查节流间隔（秒）：避免每次 _get_db 都执行 SELECT 1
 _HEALTH_CHECK_INTERVAL = 30.0
@@ -296,6 +306,7 @@ class SqliteBackend:
                 "CREATE INDEX IF NOT EXISTS idx_reply_tool_journal_scope "
                 "ON reply_tool_journal(scope_key, id)"
             )
+            await init_work_history(db)
             # 会话级用量统计（增量累加账本）：per-scope 累计 LLM 调用与 token
             # 用量，complete_reply / 每 N 次调用经 upsert_scope_usage 累加写入
             await db.execute(
@@ -533,10 +544,18 @@ class SqliteBackend:
         trigger_mind: bool = True,
         message_id: str = "",
         media: MediaMessage | None = None,
+        work: WorkReceipt | None = None,
     ) -> bool:
         """在同一写锁内判重并追加；重复投递不写窗口，返回 False。"""
         ts_ns = ts_ns or time.time_ns()
         async with self._write_tx() as db:
+            if work is not None:
+                if role != "system" or work.scope != build_entity_scope(scope_type, "", scope_id):
+                    raise ValueError("工作回执必须属于原会话的系统消息")
+                if not await accept_settlement(db, work):
+                    if work.checkpoint_ns:
+                        await self._discard_recovered_checkpoint(db, work)
+                    return False
             if message_id and await self._conversation_has_duplicate(
                 db, scope_type, scope_id, role, message_id, content, ts_ns,
             ):
@@ -546,6 +565,9 @@ class SqliteBackend:
                 (scope_type, scope_id, role, content, int(ts_ns), adapter_key or "", 1 if trigger_mind else 0,
                  media.model_dump_json() if media else ""),
             )
+            if work is not None:
+                assert cursor.lastrowid is not None
+                await attach_receipt(db, cursor.lastrowid, work)
             await db.commit()
             window = self._conversation_windows.get((scope_type, scope_id))
             if window is not None:
@@ -553,6 +575,21 @@ class SqliteBackend:
                                     "content": content, "ts_ns": int(ts_ns)})
                 window.trim()
             return True
+
+    async def recent_work(self, scope: str, turns: int = 1, *, row_id: int = 0) -> list[WorkRecord]:
+        db = await self._get_db()
+        async with self._write_lock:
+            return await recent_work(db, scope, turns, row_id=row_id)
+
+    @staticmethod
+    async def _discard_recovered_checkpoint(db: aiosqlite.Connection, work: WorkReceipt) -> None:
+        row = await (await db.execute(
+            "SELECT 1 FROM reply_checkpoints WHERE scope_key=? AND started_ns=? AND phase IN (\'settled\',\'history_cleared\')",
+            (work.scope, work.checkpoint_ns),
+        )).fetchone()
+        if row:
+            await consume_checkpoint(db, work.scope)
+            await db.commit()
 
     async def _conversation_has_duplicate(
         self,
@@ -1106,6 +1143,9 @@ class SqliteBackend:
         if not scope_key:
             return
         async with self._write_tx() as db:
+            await db.execute("DELETE FROM reply_tool_journal WHERE scope_key=? AND EXISTS "
+                             "(SELECT 1 FROM reply_checkpoints WHERE scope_key=? AND phase IN (\'settled\',\'history_cleared\'))",
+                             (scope_key, scope_key))
             await db.execute(
                 "INSERT OR REPLACE INTO reply_checkpoints"
                 "(scope_key, adapter_key, phase, iteration, started_ns) VALUES(?,?,?,?,?)",
@@ -1700,6 +1740,8 @@ class SqliteBackend:
     async def clear_conversation(self, *, scope_type: str, scope_id: str) -> int:
         """清空指定 scope 的全部会话记录，返回删除数量。"""
         async with self._write_tx() as db:
+            await db.execute("UPDATE reply_checkpoints SET phase=\'history_cleared\' WHERE scope_key=?",
+                             (build_entity_scope(scope_type, "", scope_id),))
             cursor = await db.execute(
                 "DELETE FROM conversation_messages WHERE scope_type=? AND scope_id=?",
                 (scope_type, scope_id),

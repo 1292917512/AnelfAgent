@@ -10,9 +10,10 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 from collections import Counter
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from agent.judgment import ChoiceAnswer, ChoiceQuestion, EntryValue, JsonValue, get_judgment_engine
 from agent.judgment.evidence import auto_input_budget, evidence_json
@@ -23,7 +24,10 @@ from core.sanitizer import sanitize_text
 from .event_time import event_day
 from .evidence_sources import current_sources, ordinary_source
 from .memory_types import MemorySearchResult, excerpt
+from .navigation import active_memory, citations
+from .note_references import Reference
 from .provenance import origins_from
+from .recall_policy import reference_note_dirs
 from .store.tokenizer import tokenize_for_query
 
 if TYPE_CHECKING:
@@ -117,8 +121,56 @@ async def _find_support(store: MemoryStore, clue: _Clue) -> MemorySearchResult |
     return winners[0] if len(winners) == 1 else None
 
 
+async def _explicit_pair(store: MemoryStore, query: str, seeds: list[MemorySearchResult],
+                         present: set[str]) -> tuple[MemorySearchResult, MemorySearchResult, dict[str, Any]] | None:
+    """只沿可复核的显式关联补一份缺失原文，小节和主体有歧义时放弃。"""
+    excluded = reference_note_dirs()
+    words = {w.casefold() for w in tokenize_for_query(query) if len(w) > 1}
+    checked = 0
+    for anchor in seeds[:4]:
+        mid = int(anchor.id[4:])
+        ids = await store.references.origins([mid])
+        paths = await citations(store, [f"mem:{i}" for i in ids], excluded=excluded, limit=4)
+        candidates: dict[int, dict[str, Any]] = {}
+        linked = await store.references.related([mid], reverse=False, limit=5)
+        incoming = await store.references.related(ids, reverse=True, limit=5)
+        for group in (linked, incoming):
+            if len(group) <= 4:
+                candidates.update((i, {}) for i in group)
+        for row in paths[:2]:
+            section = await store.references.citations([], path=row["path"], section=row["section"], limit=6)
+            if len(section) > 5:
+                continue
+            for link in section:
+                ref = Reference.parse(link["target"])
+                if ref and ref.kind == "memory" and link["revision"] == row["revision"]:
+                    candidates.setdefault(int(ref.parts[0]), link)
+        ranked = []
+        for other, path in list(candidates.items())[:8]:
+            if other in ids or f"mem:{other}" in present:
+                continue
+            if checked >= 24:
+                return None
+            checked += 1
+            entry = await active_memory(store, other, "")
+            if entry is None or not entry.id or entry.importance <= 0:
+                continue
+            hit = MemorySearchResult.from_entry(entry, anchor.score)
+            if (hit.id in present or not ordinary_source(hit) or hit.content_key() == anchor.content_key()
+                    or not await _compatible_subjects(store, anchor, hit)):
+                continue
+            terms = {w.casefold() for w in tokenize_for_query(hit.snippet)}
+            ranked.append((len(words & terms), hit, path))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        if ranked and (len(ranked) == 1 or ranked[0][0] > ranked[1][0]):
+            _, hit, path = ranked[0]
+            return anchor, hit, path
+    return None
+
+
 async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates: list[MemorySearchResult],
-                          results: list[MemorySearchResult], *, limit: int, deadline: float) -> list[MemorySearchResult]:
+                          results: list[MemorySearchResult], *, limit: int, deadline: float,
+                          explicit_only: bool = False) -> list[MemorySearchResult]:
     """仅在能交付同一版本的线索及独立原文时替换普通名额，放弃或故障返回原结果。"""
     pool = [hit for hit in candidates[:CANDIDATE_LIMIT] if ordinary_source(hit)]
     if limit < 2 or not pool or any(hit.note_references for hit in results):
@@ -130,6 +182,13 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
         return results
     try:
         async with asyncio.timeout_at(end):
+            try:
+                has_links = await store.references.has_routes([int(h.id[4:]) for h in pool[:4]])
+            except (sqlite3.Error, OSError) as exc:
+                log(f"记忆引用索引暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
+                has_links = False
+            if explicit_only and not has_links:
+                return results
             current = await current_sources(store, pool)
             stale = {hit.id for hit in pool} - current.keys()
             if stale:
@@ -137,24 +196,42 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
             slots = [i for i, hit in enumerate(results[:limit]) if ordinary_source(hit) and not hit.provenance.get("associated")]
             if len(slots) < 2 or not current:
                 return results
-            clue = await _choose(query, scope, list(current.values()), end)
-            if clue is None:
+            present = {hit.memory_reference() for hit in results}
+            explicit = None
+            if has_links:
+                try:
+                    explicit = await _explicit_pair(store, query, list(current.values()), present)
+                except (sqlite3.Error, OSError) as exc:
+                    log(f"便签原文暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
+            hit: MemorySearchResult | None
+            via: dict[str, Any] = {}
+            if explicit:
+                seed, hit, via = explicit
+            elif explicit_only:
                 return results
-            hit = await _find_support(store, clue)
-            pair = [clue.source] if hit is None else [clue.source, hit]
+            else:
+                clue = await _choose(query, scope, list(current.values()), end)
+                if clue is None:
+                    return results
+                seed, hit = clue.source, await _find_support(store, clue)
+            pair = [seed] if hit is None else [seed, hit]
             fresh = await current_sources(store, pair)
             stale = {item.id for item in pair} - fresh.keys()
             if stale:
                 return [item for item in results if item.memory_reference() not in stale]
             if hit is None:
                 return results
-            anchor, support = fresh[clue.source.id], fresh[hit.id]
+            anchor, support = fresh[seed.id], fresh[hit.id]
+            if via:
+                checked = await citations(store, [], path=via["path"], section=via["section"], excluded=reference_note_dirs(), limit=6)
+                if not any(row["revision"] == via["revision"] and row["target"] == via["target"] for row in checked):
+                    return results
+                support.provenance["via_note"] = f"{via['path']}:{via['section']}"
             support.provenance.update(associated=True, via_memory=anchor.id)
             anchor_day = event_day(anchor.provenance.get("activity_date"))
             support_day = event_day(support.provenance.get("activity_date"))
             if anchor_day and support_day and anchor_day != support_day:
                 support.provenance["via_memory_date"] = anchor_day.isoformat()
-            present = {hit.memory_reference() for hit in results}
             missing = [item for item in (anchor, support) if item.id not in present]
             slots = [i for i in slots if results[i].id not in (anchor.id, support.id)]
             if missing and len(slots) >= len(missing):

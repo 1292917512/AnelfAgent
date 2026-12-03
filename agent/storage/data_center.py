@@ -7,6 +7,7 @@ from typing import Optional, Union
 from agent.messages import EntityData, Everything, build_entity_scope, build_scope_id
 from agent.storage.sqlite_backend import SqliteBackend
 from agent.storage.storage_router import StorageDomain, StorageRouter
+from agent.storage.work_history import WorkReceipt
 from core.entity import EntityMetadata, EntityRegistry, EntityType
 from core.log import log
 
@@ -411,12 +412,16 @@ class ConversationData:
         """会话持久化键：与 entity_scope 同源（含子会话 #chat_id 后缀）。"""
         return anything.scope_type, anything.scope_id
 
-    async def append_context(self, anything: Everything, content: str, role: str = "system") -> None:
+    async def append_context(self, anything: Everything, content: str, role: str = "system", *,
+                             work: WorkReceipt | None = None) -> None:
         """向消息所属会话追加内部上下文，保持原始角色、内容与频道归属。"""
+        if work and work.scope != build_entity_scope(anything.scope_type, "", anything.scope_id):
+            # 转向和跨会话投递仍保留原消息，仅属主一致的执行账本可随附。
+            work = None
         await self.router.append(
             StorageDomain.CONVERSATION,
             scope_type=anything.scope_type, scope_id=anything.scope_id,
-            role=role, content=content,
+            role=role, content=content, work=work,
             adapter_key=getattr(anything, "adapter_key", "") or "",
         )
 

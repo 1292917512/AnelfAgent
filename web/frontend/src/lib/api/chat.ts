@@ -12,6 +12,7 @@ import type {
   DelegationOverviewItem,
   DelegationProgress,
   RunningDelegation,
+  WorkHistoryRecord,
 } from "@/lib/types";
 import i18n from "@/i18n";
 import type { WorkspaceContext } from "@/lib/types";
@@ -36,6 +37,8 @@ export const authApi = {
 // Chat
 
 export const chatApi = {
+  workHistory: (chatId: string, signal?: AbortSignal) =>
+    api.get<WorkHistoryRecord[]>("/chat/work-history", { params: { chat_id: chatId }, signal }),
   send: (message: string, userId = "web_user", userName?: string, files?: string[], chatId?: string, context?: WorkspaceContext, messageId?: string) =>
     api.post("/chat/send", {
       message,

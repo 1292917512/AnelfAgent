@@ -123,6 +123,9 @@
     "restoreFailed": "Failed to restore fold"
   },
   "messageInput": "Message",
+  "workHistory": "Recent work receipts",
+  "workCoverage": { "observed": "Recorded at close", "interrupted": "Recorded before interruption", "summary": "Conversation summary only" },
+  "workHistoryEmpty": "No work receipts are available in this conversation.",
   "historyLoading": "Syncing conversation history…",
   "closeDraftWarning": "Closing discards this conversation’s unsent text and attachments. Any AI task already started will continue.",
   "addMessage": "Add message",

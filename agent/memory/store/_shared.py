@@ -16,6 +16,8 @@ from ..memory_types import MemoryEntry, MemoryType
 from ..memory_utils import unpack_embedding
 
 # memories 表显式列名（避免 SELECT * 对顺序的依赖）
+ACTIVITY_DAY_SQL = "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.activity_date') END"
+
 MEM_COLUMNS = (
     "id, type, content, source, importance, ts_ns, "
     "metadata_json, embedding_blob, tags_json, access_count, last_accessed_ns, "

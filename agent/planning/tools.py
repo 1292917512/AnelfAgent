@@ -265,10 +265,14 @@ async def get_goal(goal_id: str) -> str:
 
     target_entry, target_goal = await tracker.find_goal_by_id(goal_id, include_archived=True)
     if target_entry is not None and target_goal is not None:
+        from agent.memory.note_references import Reference
         target_goal = goal_ops.goal_view(target_entry, target_goal)
+        references = {"goal": Reference("goal", (goal_id,)).key,
+                      "steps": {s["step_id"]: Reference("goal_step", (goal_id, s["step_id"])).key
+                                for s in target_goal["steps"]}}
         if target_entry.archived_at:
             return json.dumps({
-                "success": True, "goal": target_goal, "archived": True,
+                "success": True, "goal": target_goal, "references": references, "archived": True,
                 "archived_at": target_entry.archived_at, "archive_reason": target_entry.archive_reason,
                 "hint": "可用 restore_memory(memory_id) 取回原记录；要继续推进，再用当前版本设置 goal_status=active。",
             }, ensure_ascii=False)
@@ -278,6 +282,7 @@ async def get_goal(goal_id: str) -> str:
         return json.dumps({
             "success": True,
             "goal": target_goal,
+            "references": references,
             "related_memory_count": related_count,
         }, ensure_ascii=False)
 

@@ -141,6 +141,9 @@ class MemoryService:
         result: dict[str, Any] = {"status": status}
         if status == "active":
             entry = resolution["entry"]
+            from agent.memory.navigation import memory_neighbors
+            neighbors = await memory_neighbors(store, entry, "", limit=8)
+            result.update({key: value for key, value in neighbors.items() if value})
             result.update(reference=f"mem:{entry.id}", content=entry.content, tags=entry.tags, version=entry.version,
                           timestamp=entry.timestamp, provenance=visible_provenance(entry.metadata),
                           sensitivity=entry.metadata.get("sensitivity", "normal"))

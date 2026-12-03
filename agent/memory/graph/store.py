@@ -562,6 +562,26 @@ class GraphStore:
         db = await self._conn.get_db()
         return await self._fetch_relation(db, edge_id)
 
+    async def navigation_relations(self, *, memory_id: int = 0, node_key: str = "",
+                                   limit: int = 8, offset: int = 0) -> list[Dict[str, Any]]:
+        """按原生索引列举当前可展示的边，查阅不增加图谱访问次数。"""
+        if bool(memory_id) == bool(node_key):
+            return []
+        db = await self._conn.get_db()
+        if memory_id:
+            predicate, params = "e.source_memory_id=?", [memory_id]
+        else:
+            node = await self.get_node(node_key)
+            if not node or node["archived"]:
+                return []
+            predicate, params = "(e.subject_id=? OR e.object_id=?)", [node["id"], node["id"]]
+        rows = await (await db.execute(
+            f"{self._EDGE_SELECT} WHERE {predicate} AND e.archived=0 AND s.archived=0 AND o.archived=0 "
+            "AND source_sensitivity='normal' AND COALESCE(json_extract(e.metadata_json,'$.source_sensitivity'),'normal')='normal' "
+            "ORDER BY e.updated_ns DESC,e.id DESC LIMIT ? OFFSET ?", (*params, limit, offset),
+        )).fetchall()
+        return [self._row_to_edge(row) for row in rows]
+
     async def _fetch_relation(self, db: Any, edge_id: int) -> Optional[Dict[str, Any]]:
         """在已持有的连接上读取单条边（tx 内嵌套读取专用，不重新取连接）。"""
         cursor = await db.execute(

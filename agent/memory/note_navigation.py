@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import sqlite3
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator
@@ -23,14 +22,12 @@ from core.text_passage import TextPassage, select_passage
 
 from .hub import HUB_TAG
 from .memory_types import MemoryEntry, MemorySearchResult
-from .scope_tags import scope_tags_from_entity_scopes
+from .navigation import accessible
+from .note_references import HEADING, MEMORY_REF, markdown_lines
 
 if TYPE_CHECKING:
     from .memory_store import MemoryStore
 
-_HEADING = re.compile(r"^(#{1,6})[ \t]+([^\n]+)", re.MULTILINE)
-_REFERENCE = re.compile(r"(?<![A-Za-z0-9_])mem:([1-9][0-9]{0,18})(?![A-Za-z0-9_])")
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _MAX_SQLITE_ID = (1 << 63) - 1
 
 
@@ -55,7 +52,7 @@ class _Section:
 
     def collect(self, text: str) -> None:
         if "mem:" in text and len(self.references) < 4:
-            for match in _REFERENCE.finditer(text):
+            for match in MEMORY_REF.finditer(text):
                 mid = int(match[1])
                 if mid <= _MAX_SQLITE_ID and mid not in self.references:
                     self.references.append(mid)
@@ -83,9 +80,8 @@ def _scan_chunks(stream: Iterable[str], chunks: list[dict[str, Any]]) -> set[str
     section = _Section(1, "")
     selected: _Section | None = None
     flat_windows: list[tuple[int, _Section]] = []
-    fence = ""
     lookahead = 0
-    for index, line in enumerate(_index_lines(stream), 1):
+    for index, line, prose in markdown_lines(_index_lines(stream)):
         if index <= last:
             tail.append(line)
             for chunk in by_end.get(index, ()):
@@ -95,14 +91,8 @@ def _scan_chunks(stream: Iterable[str], chunks: list[dict[str, Any]]) -> set[str
         else:
             line = line[:8192 - lookahead]
             lookahead += len(line) + 1
-        marker = _FENCE.match(line)
-        if marker:
-            if not fence:
-                fence = marker[1]
-            elif marker[1].startswith(fence) and not marker[2].strip():
-                fence = ""
-        elif not fence:
-            if _HEADING.match(line):
+        if prose:
+            if HEADING.match(line):
                 section = _Section(index, line.strip()[:100])
                 flat_windows.clear()
             for chunk in anchors.get(index, ()):
@@ -162,7 +152,7 @@ def current_note_chunks(root: Path, results: list[dict[str, Any]]) -> list[dict[
 
 def note_passage(text: str, terms: list[str], first_line: int) -> tuple[TextPassage, int | None]:
     """同名的空上级标题由下一级正文承接，多个实际候选小节仍保留普通摘录。"""
-    headings = list(_HEADING.finditer(text))
+    headings = list(HEADING.finditer(text))
     boundaries = sorted({0, len(text), *(heading.start() for heading in headings)})
     spans = list(pairwise(boundaries))
     # Markdown 文档标题可重复下方的章节标题。只有空壳且紧邻同名子节时才消去上级。
@@ -188,7 +178,7 @@ def note_passage(text: str, terms: list[str], first_line: int) -> tuple[TextPass
     start, end = spans[scores.index(best)]
     section = text[start:end]
     passage = select_passage(section, terms)
-    anchor = start if _HEADING.match(section) else start + passage.start
+    anchor = start if HEADING.match(section) else start + passage.start
     return TextPassage(passage.text, start + passage.start, start + passage.end), first_line + text.count("\n", 0, anchor)
 
 
@@ -228,7 +218,6 @@ async def resolve_note_links(store: MemoryStore, results: list[MemorySearchResul
                              *, limit: int = 2) -> list[MemorySearchResult]:
     """在最终候选上做一次有界解引用，忽略已失效、重复及当前对象无权展开的目标。"""
     seen = {result.memory_reference() for result in results}
-    owners = scope_tags_from_entity_scopes([scope])
     checked: set[int] = set()
     linked: list[MemorySearchResult] = []
     for hit in results:
@@ -249,11 +238,8 @@ async def resolve_note_links(store: MemoryStore, results: list[MemorySearchResul
             if (resolved["status"] != "active" or not isinstance(entry, MemoryEntry) or not entry.id
                     or entry.importance <= 0 or HUB_TAG in entry.tags or f"mem:{entry.id}" in seen):
                 continue
-            sensitivity = entry.metadata.get("sensitivity", "normal")
-            if sensitivity != "normal":
-                subjects = {tag for tag in entry.tags if tag.startswith("user:")} or set(entry.tags)
-                if sensitivity not in ("private", "secret") or not owners.intersection(subjects):
-                    continue
+            if not accessible(entry, scope):
+                continue
             seen.add(f"mem:{entry.id}")
             line = hit.provenance["note_section_line"]
             linked.append(MemorySearchResult.from_entry(entry, hit.score, max_chars=260, flags={

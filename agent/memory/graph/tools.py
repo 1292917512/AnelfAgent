@@ -89,7 +89,9 @@ def _normalize_node_key(node_key: str) -> str:
 
 def _edge_json(edge: Dict[str, Any]) -> Dict[str, Any]:
     """边的 AI 友好序列化：结构化字段 + 紧凑三元组文本 + 溯源记忆 id。"""
+    from ..note_references import Reference
     return {
+        "reference": Reference("relation", (str(edge["id"]),)).key,
         "id": edge["id"],
         "triple": format_triple(edge),
         "sensitivity": edge["sensitivity"],

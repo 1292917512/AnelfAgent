@@ -29,6 +29,7 @@ from .event_time import matches_event_day
 from .graph.claims import PermanentClaimReview
 from .memory_types import GOAL_SOURCE, MemoryEntry, MemorySearchResult, MemoryType
 from .memory_utils import cosine_similarity, pack_embedding
+from .note_references import NoteCitation
 from .store._shared import (
     MEM_COLUMNS as _MEM_COLUMNS,
 )
@@ -53,6 +54,7 @@ from .store.cognee_queue import ENTRY_KIND_MEMORY, CogneeSyncQueue
 from .store.connection import MemoryConnectionManager, fetch_count
 from .store.file_index import FileIndexStore
 from .store.projection_state import ProjectionStateStore
+from .store.reference_index import ReferenceIndex
 from .store.search import SearchEngine
 from .store.tag_intel import ENTITY_PREFIXES
 from .store.tool_errors import ToolErrorTracker
@@ -112,6 +114,7 @@ class MemoryStore(BaseEntity):
             from .notes import get_memory_dir
             notes_root = get_memory_dir()
         self.notes_root = notes_root.resolve() if notes_root is not None else None
+        self.references = ReferenceIndex(self._conn)
         self._files = FileIndexStore(self._conn, self.notes_root)
         self._tool_errors = ToolErrorTracker(self._conn)
         self._search = SearchEngine(self._conn, self._files)
@@ -2016,9 +2019,10 @@ class MemoryStore(BaseEntity):
         mtime_ns: int,
         size: int,
         chunks: list[Dict[str, Any]],
+        links: list[NoteCitation] | None = None,
     ) -> int:
         """原子替换文件及其分块，失败时保留旧索引。"""
-        return await self._files.replace_file_index(path, hash_val, mtime_ns, size, chunks)
+        return await self._files.replace_file_index(path, hash_val, mtime_ns, size, chunks, links)
 
     async def delete_file(self, path: str) -> None:
         """删除文件记录及其所有 chunks。"""

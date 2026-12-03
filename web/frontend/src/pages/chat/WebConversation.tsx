@@ -8,6 +8,7 @@ import { Button } from "@/components/ui";
 import { ChatDropZone } from "./ChatDropZone";
 import { ChatTabs } from "./ChatTabs";
 import { MessageList } from "./MessageList";
+import { WorkHistory } from "./WorkHistory";
 import { ChatInput } from "./ChatInput";
 
 /** Web 频道交流窗口，只呈现消息、附件与发送状态。 */
@@ -22,6 +23,7 @@ export function WebConversation({ onClose }: { onClose: () => void }) {
     <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-3">
       <MessageSquare size={16} className="text-accent" />
       <div className="min-w-0 flex-1"><h2 className="text-sm font-semibold text-heading">{t("webChat")}</h2><p className="truncate text-[11px] text-muted">{botName ?? "AnelfAgent"}</p></div>
+      <WorkHistory key={activeChatId} chatId={activeChatId} />
       <Button size="icon" variant="ghost" className="hidden lg:inline-flex" title={t(expanded ? "restoreChat" : "expandChat")} onClick={toggleExpanded}>{expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</Button>
       <Button size="icon" variant="ghost" title={t("common:close")} onClick={onClose}><X size={16} /></Button>
     </header>

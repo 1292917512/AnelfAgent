@@ -424,7 +424,8 @@ export interface MemoryRecord {
 
 export type MemorySource =
   | { status: "active" | "archived"; reference: string; content: string; tags: string[]; version?: number;
-      timestamp: number; provenance: MemoryProvenance; sensitivity: string }
+      timestamp: number; provenance: MemoryProvenance; sensitivity: string;
+      citing_notes?: { path: string; line: number; heading: string }[]; linked_from?: string[] }
   | { status: "tombstone"; reference: string; gist: string | null; gist_withheld: boolean; redirect_ref?: string }
   | { status: "merged" };
 

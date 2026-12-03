@@ -198,6 +198,14 @@ async def get_history(
     return [clean_message_for_display(m) for m in raw]
 
 
+@router.get("/work-history")
+async def get_work_history(chat_id: str = Query("default", min_length=1)) -> list[dict[str, Any]]:
+    try:
+        return await _chat_svc.work_history(chat_id)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
 class FoldRequest(BaseModel):
     from_message_id: int
     scope_id: str = "webui:web_user"

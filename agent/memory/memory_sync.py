@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -17,14 +18,13 @@ from core.log import log
 from .doc_extract import extract_document_text
 from .embedding import Embedder
 from .memory_store import MemoryStore
-from .memory_utils import hash_text, is_indexable_file, list_indexable_files, pack_embedding
+from .memory_utils import file_index_hash, hash_text, is_indexable_file, list_indexable_files, pack_embedding
+from .note_references import note_citations
 
 # 分块参数（参考 OpenClaw 默认值）
 DEFAULT_CHUNK_TOKENS = 400
 DEFAULT_CHUNK_OVERLAP = 80
 _CHARS_PER_TOKEN = 3
-# 切块器版本：算法变更时递增，触发既有索引整体重建
-_CHUNKER_VERSION = 2
 
 _tiktoken_encoder: Any = None
 _tiktoken_failed = False
@@ -160,15 +160,16 @@ async def index_single_file(
                 return 0
             stat, content = await asyncio.to_thread(_read_indexable_content, file_path)
 
-        file_hash = hash_text(f"v{_CHUNKER_VERSION}:{content}")
+        file_hash = file_index_hash(content)
+        is_note = rel_path.startswith("memory/")
         if not force:
             existing = await store.get_file(rel_path)
             if existing and existing["hash"] == file_hash:
+                if is_note and existing.get("link_revision") != file_hash:
+                    await store.references.reindex_note(rel_path, file_hash, await asyncio.to_thread(note_citations, content))
                 return 0
 
         chunks = await asyncio.to_thread(chunk_markdown, content)
-        if not chunks:
-            return 0
 
         chunk_dicts: list[Dict[str, Any]] = []
         now_ns = int(time.time() * 1e9)
@@ -198,7 +199,8 @@ async def index_single_file(
         if (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (
                 current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns):
             raise OSError(f"索引准备期间文件发生变化: {file_path.name}")
-        written = await store.replace_file_index(rel_path, file_hash, stat.st_mtime_ns, stat.st_size, chunk_dicts)
+        links = await asyncio.to_thread(note_citations, content) if is_note else None
+        written = await store.replace_file_index(rel_path, file_hash, stat.st_mtime_ns, stat.st_size, chunk_dicts, links)
         log(f"📄 索引文件: {rel_path} → {written} chunks", tag="思维")
         return written
 
@@ -221,6 +223,10 @@ async def sync_files(
     files = await asyncio.to_thread(list_indexable_files, memory_dir, uploads_dir)
     stats = {"synced": 0, "unchanged": 0, "failed": 0, "removed": 0, "chunks": 0}
 
+    try:
+        await store.references.backfill()
+    except sqlite3.Error as exc:
+        log(f"记忆反向索引留待下次补齐：{type(exc).__name__}", "WARNING", tag="记忆")
     indexed_files = {f["path"]: f for f in await store.list_files()}
     current_paths: set[str] = set()
 

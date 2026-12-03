@@ -11,8 +11,10 @@ REPLY 模式每个执行过的工具调用追加一行（名称/参数摘要/结
 """
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any, Optional
 
+from agent.mind.execution.operation_preview import result_preview
 from core.log import log
 from core.sanitizer import sanitize_text
 from core.tool_results import redact_tool_result
@@ -42,10 +44,18 @@ class ReplyToolJournal:
         if not self._scope_key:
             return
         try:
+            if tool == "send_message":
+                try:
+                    params = json.loads(arguments)
+                except ValueError:
+                    params = None
+                arguments = json.dumps({k: v for k, v in params.items() if k != "content"},
+                                       ensure_ascii=False) if isinstance(params, dict) else ""
+            safe_result = redact_tool_result(result, sensitive_result=sensitive_result)
             await self._sqlite.append_reply_tool_row(
                 self._scope_key, tool,
                 sanitize_text(arguments)[:_ARG_HEAD_CHARS],
-                redact_tool_result(result, sensitive_result=sensitive_result)[:_RESULT_HEAD_CHARS], status,
+                result_preview(tool, safe_result)[:_RESULT_HEAD_CHARS], status,
             )
         except Exception as exc:
             log(f"工具日志落账失败（已忽略）: {exc}", "DEBUG", tag="思维")

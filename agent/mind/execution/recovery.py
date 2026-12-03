@@ -8,9 +8,7 @@ think_loop 进行中的状态目前只有内存标记（``mind._active_scopes``�
 - 启动时 ``recover_interrupted_replies`` 扫描残留检查点，向对应会话注入
   "[系统] 上一次回复被意外中断"元消息（写 DB，下次会话可见），随后删除行。
 
-幂等性：元消息注入成功后才删行——注入后、删行前再次崩溃，下次重启会重复
-注入一条。该代价可接受（元消息轻量、模型可忽略），换来的是绝不丢失"上次
-被中断"这一事实。与 recover_unanswered（未回复消息补回）职责分离：这里只
+中断元消息、工作回执与检查点消费在同一事务提交，失败后可重新恢复。与 recover_unanswered（未回复消息补回）职责分离：这里只
 保证模型知道上次中断了，是否补回回复由消息补回机制决定。
 
 Model Experience 三行声明：
@@ -82,6 +80,7 @@ async def recover_interrupted_replies(router: StorageRouter, crash_context: str 
 
 async def _do_recover(router: StorageRouter, crash_context: str = "") -> int:
     from agent.mind.execution.reply_journal import ReplyToolJournal
+    from agent.storage.work_history import WorkReceipt
 
     sqlite = router.sqlite
     rows = await sqlite.load_reply_checkpoints()
@@ -111,21 +110,20 @@ async def _do_recover(router: StorageRouter, crash_context: str = "") -> int:
         ops = await journal.render()
         full_notice = f"{notice}\n{ops}" if ops else notice
         try:
-            await router.append(
+            inserted = await router.append(
                 StorageDomain.CONVERSATION,
                 scope_type=scope_type, scope_id=scope_id,
                 role="system", content=full_notice,
                 adapter_key=row.get("adapter_key", "") or "",
                 trigger_mind=False,
+                work=WorkReceipt(scope_key, ops, interrupted=True, checkpoint_ns=row["started_ns"]),
             )
         except Exception as exc:
             # 注入失败不删行，下次重启重试（at-least-once）
             log(f"中断元消息注入失败（保留检查点待重试）: {scope_key} ({exc})",
                 "WARNING", tag="启动")
             continue
-        await journal.clear()
-        await sqlite.clear_reply_checkpoint(scope_key)
-        recovered += 1
+        recovered += int(bool(inserted))
     if recovered:
         log(f"崩溃尾部恢复: {recovered} 个 scope 注入中断元消息", tag="启动")
     return recovered

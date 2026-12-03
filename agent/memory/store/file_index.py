@@ -24,6 +24,7 @@ from core.text_passage import select_passage
 
 from ..memory_utils import pack_embedding, rank_embedding_blobs, unpack_embedding
 from ..note_navigation import current_note_chunks, note_passage
+from ..note_references import NoteCitation
 from ._shared import (
     build_fts_query,
     escape_like,
@@ -31,6 +32,7 @@ from ._shared import (
     get_memory_config_value,
 )
 from .connection import MemoryConnectionManager, fetch_count
+from .reference_index import replace_note_links
 from .tokenizer import tokenize_for_index, tokenize_for_query
 
 
@@ -90,11 +92,12 @@ class FileIndexStore:
 
     async def get_file(self, path: str) -> Optional[Dict[str, Any]]:
         db = await self._conn.get_db()
-        cursor = await db.execute("SELECT path, hash, mtime_ns, size FROM files WHERE path=?", (path,))
+        cursor = await db.execute("SELECT f.*, n.revision AS link_revision FROM files f "
+                                  "LEFT JOIN note_link_files n ON n.path=f.path WHERE f.path=?", (path,))
         row = await cursor.fetchone()
         if not row:
             return None
-        return {"path": row["path"], "hash": row["hash"], "mtime_ns": row["mtime_ns"], "size": row["size"]}
+        return dict(row)
 
     async def upsert_file(self, path: str, hash_val: str, mtime_ns: int, size: int) -> None:
         db = await self._conn.get_db()
@@ -139,6 +142,7 @@ class FileIndexStore:
 
     async def replace_file_index(
         self, path: str, hash_val: str, mtime_ns: int, size: int, chunks: list[Dict[str, Any]],
+        links: list[NoteCitation] | None = None,
     ) -> int:
         """在一个事务内替换文件及其分块，失败或取消时恢复旧索引。"""
         if any(ch["path"] != path for ch in chunks):
@@ -152,6 +156,8 @@ class FileIndexStore:
                 "INSERT OR REPLACE INTO files(path, hash, mtime_ns, size) VALUES(?,?,?,?)",
                 (path, hash_val, mtime_ns, size),
             )
+            if links is not None:
+                await replace_note_links(db, path, hash_val, links)
         return len(chunks)
 
     async def _write_chunks(

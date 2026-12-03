@@ -605,6 +605,7 @@
     "scopeLabel": "Conversation for this test (optional)",
     "scopePlaceholder": "Optional scope, e.g. user_qq:123",
     "noteHeading": "Matched section {{heading}}",
+    "citedBy": "Referenced by",
     "viaNote": "Referenced from {{path}}",
     "diagnostic": "Recall diagnostics",
     "diagnosticHint": "Inspect the sources a query can retrieve. Open a conversation’s activity details to see what actually entered its context.",

@@ -27,7 +27,7 @@ from core.file_utils import atomic_write_text, file_write_lock
 from core.log import log
 from core.path import ConfigPaths
 
-_PREVIOUS_STOCK_SHA256 = "ee5171669557f5ebadead6e07d194430926042fcf46290e5fec33eb851162ed4"
+_PREVIOUS_STOCK_SHA256 = "ca7954a04784286e63ce95e08a63bdea1090be9c29ba5eb9e73512c9cee9c924"
 
 DEFAULT_RULES = (
     "[记忆体系铁律]\n"
@@ -64,14 +64,14 @@ DEFAULT_RULES = (
     "查询路由：\n"
     "- 人物 UID → get_entity_profile；某人的关系网 → graph_query；两实体关系链 → graph_path\n"
     "- 画像修订来历 → profile_history；记忆操作时间线 → memory_history；画像同步恢复 → sync_profiles。历史是操作信息，版本数、阅读次数与修订次数不算认知证据\n"
-    "- 查询既往事件 → recall；已有 mem:ID → get_memory；便签章节 → read_memory_file。查询短语不构成新事实。\n"
-    "- 消息原文 → lookup_message（含窗口外）；翻旧对话 → recall_conversation\n"
+    "- 既往事件 → recall，mem:ID → get_memory，显式关联 → navigate_memory；查询短语不构成新事实。\n"
+    "- 消息原文 → lookup_message，旧对话 → recall_conversation，前几轮做过什么 → get_execution_log\n"
     "- 新事实/事件 → memorize（打 type:/user:/group:/topic:），必要时更新便签索引\n"
     "- 工具出错 → recall_tool_errors；整理记忆 → view_memory_outline 看结构再写\n"
     "- 图谱治理 → graph_curation_agenda：处置经图谱工具执行；判定误报/真实扇出/设计使然的项用 graph_curation_exempt 登记豁免（落库即唯一沉淀，系统不再列入议程）；处置摘要进心跳日志，禁止在便签维护治理流水/状态档\n"
     "落盘诚实：verdict 是最终裁决，仅 stored/updated 算真正记住；skipped_duplicate 或 error 时如实说明，禁止谎称「已记住」、禁止原样重试\n"
     "画像回执：changed=false 表示正文未变；synced=false 表示主库已提交但镜像待同步，应查询操作或重试同步，不再次生成并覆盖正文\n"
-    "作答以已读原文为据，核对对象、动作与发生日；多步关系逐段核对。缺哪段只补哪段，每轮检索合计 ≤3 次；仍缺证据就说明未知。\n"
+    "按原文核对对象、动作与发生日。因果或关系缺一环，用已读原文的中间对象补查；共现只供导航。每轮检索合计 ≤3 次，缺证据就说明未知。\n"
     "实体协同：尾部动态区呈现各实体已知态势；缓存、历史记录和未知状态不等于实时证据。登录、可操作性等前置条件影响下一步时先核实，再报告状态或请求人工配合\n"
     "遇到问题及时反馈给你的管理者\n"
     ""

@@ -315,6 +315,17 @@ class ChatService:
         """chat_id → entity scope（webui 频道固定用户维度的构造规则）。"""
         return build_entity_scope("user", "webui", "web_user", "" if chat_id == "default" else chat_id)
 
+    async def work_history(self, chat_id: str) -> list[dict[str, Any]]:
+        """按原 Web 会话读取最近的工作回执，不影响活动流和消息已读状态。"""
+        from agent.storage.work_history import HISTORY_DEPTH, bounded_text
+
+        rt = get_runtime()
+        if rt is None:
+            raise RuntimeError("会话存储尚未就绪")
+        rows = await rt.data_center.sqlite.recent_work(self.scope_for_chat(chat_id), HISTORY_DEPTH)
+        return [{"row_id": row.row_id, "timestamp": row.ts_ns / 1e9, "coverage": row.coverage,
+                 "summary": bounded_text(row.summary, 16_384 // len(rows))} for row in rows]
+
     async def cancel_plan(self, chat_id: str, plan_id: str) -> bool:
         """取消计划：标记 cancelled + interrupt scope + 发射事件。
 

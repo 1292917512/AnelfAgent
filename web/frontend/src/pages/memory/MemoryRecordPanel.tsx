@@ -6,7 +6,7 @@ import { QueryError } from "@/components/common/AsyncState";
 import { memoryApi } from "@/lib/api";
 import { memoryRecordId } from "@/lib/memory-navigation";
 import type { MemorySource } from "@/lib/types";
-import { MemoryRecordLink } from "@/components/common/MemorySourceLink";
+import { MemoryRecordLink, NoteSourceLink } from "@/components/common/MemorySourceLink";
 import { MemoryTimeline } from "./MemoryTimeline";
 import { MemoryOrigins } from "./MemoryOrigins";
 
@@ -28,6 +28,15 @@ function SourceContent({ source }: { source: MemorySource }) {
       {source.timestamp > 0 && <span>{t("recall.recordedAt", { time: new Date(source.timestamp * 1000).toLocaleString() })}</span>}
       {source.tags.map(tag => <span key={tag} className="rounded bg-elevated px-1.5">{tag}</span>)}
     </div>
+    {Boolean(source.citing_notes?.length || source.linked_from?.length) && <div className="space-y-1 text-xs">
+      <h3 className="font-medium text-heading">{t("recall.citedBy")}</h3>
+      <ul className="space-y-1">
+        {source.citing_notes?.map(note => <li key={note.path + ":" + note.line}>
+          <NoteSourceLink path={note.path} line={note.line}>{note.path}:{note.line} {note.heading}</NoteSourceLink>
+        </li>)}
+        {source.linked_from?.map(ref => <li key={ref}><MemoryRecordLink reference={ref} /></li>)}
+      </ul>
+    </div>}
     <div className="space-y-2 text-xs text-muted"><MemoryOrigins provenance={source.provenance} /></div>
   </div>;
 }

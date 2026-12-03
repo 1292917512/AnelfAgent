@@ -146,12 +146,13 @@ def record_execution(
         return False
 
 
-def get_history(task_name: str) -> List[Dict[str, Any]]:
+def get_history(task_name: str, *, with_ids: bool = False) -> List[Dict[str, Any]]:
     """读取指定任务的执行记录（新→旧排序；无记录返回空列表）。"""
     with _LOCK:
         records = _load_all(_history_path()).get(task_name, [])
-    for row in records:
-        row.pop("record_id", None)
+    if not with_ids:
+        for row in records:
+            row.pop("record_id", None)
     records.reverse()
     return records
 

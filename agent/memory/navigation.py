@@ -1,0 +1,202 @@
+"""Anelf 在便签、记忆及领域原件之间的只读导航。
+
+模型看到显式引用的方向、原件行号和核验状态。
+主动查询按页返回，自动追证只占有界的原文名额，不调用模型。
+导航既不写长期事实，也不改变前缀、会话投递或已读水位。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from core.log import log
+
+from .memory_types import MemoryEntry
+from .memory_utils import file_index_hash, is_indexable_file
+from .note_references import Reference
+from .provenance import visible_provenance
+from .scope_tags import scope_tags_from_entity_scopes
+
+if TYPE_CHECKING:
+    from .memory_store import MemoryStore
+
+DomainReader = Callable[[Reference, str], Awaitable[dict[str, Any] | None]]
+
+
+def accessible(entry: MemoryEntry, scope: str) -> bool:
+    sensitivity = entry.metadata.get("sensitivity", "normal")
+    if sensitivity == "normal":
+        return True
+    subjects = {t for t in entry.tags if t.startswith("user:")} or set(entry.tags)
+    return sensitivity in ("private", "secret") and bool(subjects.intersection(scope_tags_from_entity_scopes([scope])))
+
+
+def _note_revision(root: Path | None, key: str) -> str | None:
+    if root is None or not key.startswith("memory/"):
+        return None
+    rel = Path(key.removeprefix("memory/"))
+    if rel.anchor or ".." in rel.parts:
+        return None
+    path = root / rel
+    try:
+        if not is_indexable_file(path, root):
+            return None
+        before = path.stat()
+        with path.open(encoding="utf-8") as stream:
+            revision = file_index_hash(iter(lambda: stream.read(65536), ""))
+        after = path.stat()
+        if (before.st_ino, before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
+                after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_size):
+            return None
+        return revision
+    except (OSError, UnicodeError, ValueError, RuntimeError):
+        return None
+
+
+def _verified(root: Path | None, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    revisions = {}
+    for path in dict.fromkeys(row["path"] for row in rows):
+        revisions[path] = _note_revision(root, path)
+    return [row for row in rows if row["revision"] == revisions.get(row["path"])]
+
+
+async def citations(store: MemoryStore, targets: list[str], *, path: str = "", section: int = 0,
+                    excluded: tuple[str, ...] = (), limit: int = 24, offset: int = 0) -> list[dict[str, Any]]:
+    rows = await store.references.citations(targets, path=path, section=section,
+                                            excluded=excluded, limit=limit, offset=offset)
+    return await asyncio.to_thread(_verified, store.notes_root, rows) if rows else []
+
+
+async def active_memory(store: MemoryStore, mid: int, scope: str) -> MemoryEntry | None:
+    resolution = await store.resolve(mid, with_embedding=False)
+    entry = resolution.get("entry")
+    if resolution["status"] != "active" or not isinstance(entry, MemoryEntry) or not accessible(entry, scope):
+        return None
+    return entry
+
+
+async def memory_neighbors(store: MemoryStore, entry: MemoryEntry, scope: str, *, limit: int = 4,
+                           excluded: tuple[str, ...] = ()) -> dict[str, Any]:
+    """原记忆及其可解析的旧编号共用入边，候选在交付时服从各自当前状态。"""
+    if not entry.id or not accessible(entry, scope):
+        return {}
+    try:
+        return await _neighbors(store, entry.id, scope, limit, excluded)
+    except (OSError, sqlite3.Error) as exc:
+        log(f"记忆反查暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
+        return {}
+
+
+async def _neighbors(store: MemoryStore, memory_id: int, scope: str, limit: int,
+                     excluded: tuple[str, ...]) -> dict[str, Any]:
+    origins = await store.references.origins([memory_id])
+    rows = await citations(store, [f"mem:{mid}" for mid in origins], excluded=excluded, limit=limit * 2)
+    notes = list({(row["path"], row["line"]): row for row in rows}.values())[:limit]
+    links = []
+    for mid in await store.references.related(origins, reverse=True, limit=limit * 2):
+        other = await active_memory(store, mid, scope)
+        if other is None or other.id != mid or other.id == memory_id or other.importance <= 0:
+            continue
+        links.append(f"mem:{mid}")
+        if len(links) == limit:
+            break
+    return {"citing_notes": notes, "linked_from": links}
+
+
+def _relation(edge: dict[str, Any]) -> dict[str, Any]:
+    return {"reference": Reference("relation", (str(edge["id"]),)).key,
+            "subject": Reference("entity", (edge["subject"]["node_key"],)).key, "predicate": edge["predicate"],
+            "object": Reference("entity", (edge["object"]["node_key"],)).key, "verification": edge["verification"],
+            "archived": edge["archived"], "revision": edge["revision"],
+            "source": f"mem:{edge['source_memory_id']}" if edge["source_memory_id"] else None}
+
+
+class MemoryNavigation:
+    """把原生引用和注入的跨域读取接口组合成 AI 与 Web 共用的主动查阅入口。"""
+
+    def __init__(self, store: MemoryStore, read_domain: DomainReader) -> None:
+        self.store = store
+        self.read_domain = read_domain
+
+    async def resolve(self, ref: Reference, scope: str) -> dict[str, Any] | None:
+        key = ref.parts[0]
+        if ref.kind == "memory":
+            entry = await active_memory(self.store, int(key), scope)
+            if entry and entry.id:
+                return {"reference": f"mem:{entry.id}", "version": entry.version, "excerpt": entry.content[:500],
+                        "provenance": visible_provenance(entry.metadata)}
+        elif ref.kind == "note":
+            revision = await asyncio.to_thread(_note_revision, self.store.notes_root, key)
+            if revision:
+                return {"path": key, "revision": revision}
+        elif ref.kind == "entity":
+            node = await self.store.graph.get_node(key)
+            if node:
+                return {k: node[k] for k in ("node_key", "label", "archived")}
+        elif ref.kind == "relation":
+            edge = await self.store.graph.get_relation(int(key))
+            if edge and edge["sensitivity"] == "normal":
+                return _relation(edge)
+        else:
+            return await self.read_domain(ref, scope)
+        return None
+
+    async def read(self, ref: Reference, scope: str, *, offset: int = 0, limit: int = 8) -> dict[str, Any]:
+        page = max(1, min(limit, 16))
+        resource = await self.resolve(ref, scope)
+        if resource is None:
+            return {"status": "unavailable"}
+        refs = [ref.key]
+        if ref.kind == "memory":
+            mid = int(resource["reference"][4:])
+            refs = [f"mem:{i}" for i in await self.store.references.origins([mid])]
+        from_note = ref.kind == "note"
+        # 游标按原始索引前进，遇到已删除或换版的路径不会重复返回同一页。
+        raw = await self.store.references.citations(refs, path=ref.parts[0] if from_note else "",
+                                                   limit=page + 1, offset=offset)
+        rows = await asyncio.to_thread(_verified, self.store.notes_root, raw[:page]) if raw else []
+        edges = []
+        for row in rows:
+            if from_note and row["path"] == ref.parts[0]:
+                target = Reference.parse(row["target"])
+                evidence = await self.resolve(target, scope) if target else None
+                if evidence:
+                    edges.append({**row, "direction": "outgoing", "resource": evidence})
+            else:
+                edges.append({**row, "direction": "incoming"})
+        revision_pending = False
+        if from_note:
+            file = await self.store.get_file(ref.parts[0])
+            revision_pending = not file or file.get("link_revision") != resource["revision"]
+        result: dict[str, Any] = {"status": "available", "reference": ref.key, "resource": resource, "citations": edges,
+                  "coverage": "partial" if revision_pending or await self.store.references.pending() else "indexed",
+                  "next_offset": offset + page if len(raw) > page else None}
+        if ref.kind in ("entity", "memory"):
+            relations = await self.store.graph.navigation_relations(
+                memory_id=mid if ref.kind == "memory" else 0,
+                node_key=ref.parts[0] if ref.kind == "entity" else "", limit=page + 1, offset=offset,
+            )
+            result["relations"] = [_relation(edge) for edge in relations[:page]]
+            if len(relations) > page:
+                result["next_offset"] = offset + page
+        if ref.kind == "memory":
+            mapping = await self.store.get_cognee_mapping(mid)
+            if mapping:
+                result["projection"] = {key: mapping[key] for key in ("dataset_name", "data_id", "synced_ns", "content_hash")}
+            source_ids = [int(key[4:]) for key in refs]
+            for reverse, name in ((False, "linked_to"), (True, "linked_from")):
+                targets = await self.store.references.related(source_ids if reverse else [mid], reverse=reverse,
+                                                              limit=page + 1, offset=offset)
+                if len(targets) > page:
+                    result["next_offset"] = offset + page
+                visible = []
+                for target_id in targets[:page]:
+                    entry = await active_memory(self.store, target_id, scope)
+                    if entry and entry.importance > 0 and entry.id != mid and (not reverse or target_id == entry.id):
+                        visible.append(f"mem:{entry.id}")
+                result[name] = list(dict.fromkeys(visible))
+        return result

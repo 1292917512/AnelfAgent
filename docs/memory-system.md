@@ -929,3 +929,13 @@ user、group 和 agent:self；`profile_history` 按需查看来源、理由、�
 | 防复读 | `agent/memory/anti_repeat.py` + freshness 块（VOL_SESSION+2） | 从当前会话的助手回复中按词性和 TF-IDF 提取关键词。每条回复对同一词计一次，先按覆盖回复数、再按累计权重排序，默认至少 3 条、最多展示 5 词。只在重复逗号开场中出现的独立称呼不计入正文。 |
 | importance 校准 | `auto_capture._EXTRACT_PROMPT` 校准表 + memorize 工具描述 + `self_profile.PROFILE_MEMORY_IMPORTANCE` | 提取侧锚点表（0.9+ 身份级/明确「记住这个」，0.8 长期偏好与承诺，0.7 阶段动态，0.6 线索，0.5 弱线索不预过滤）；画像 ENTITY 镜像 importance 统一 0.9（身份级事实，由 ProfileWriter 统一维护） |
 | 事件时间本体 | `agent/memory/auto_capture.py` | event 提取输出 temporal_scope（白名单校验，未提供则留空）落 metadata；date 落 `activity_date` |
+
+## 便签原件导航与工作回执
+
+Anelf 可在同一份便签小节中记录多种材料。长期记忆继续写 `mem:ID`。计划步骤、技能、画像、图关系、消息或工作回执使用相应读取工具给出的引用，例如 `[当时的验收步骤](anelf-ref:goal_step/<goal-id>/<step-id>)`。可以用 `navigate_memory(reference, offset, limit)` 从编号、引用或 `memory/` 下的 Markdown 路径开始，按 `next_offset` 翻页。引用一条记录仅说明两份材料存在导航关系。核验事实时应读取对应版本、主体、发生日与来源。图关系保留核验状态，Cognee 映射记录投影时间，消息引用校验角色与正文指纹。
+
+便签写入和文件同步复用原有分块事务，后台心跳补齐旧卷的显式引用。文件修订相同仅补引用索引，保留已有分块与向量。导航回读文件核对修订，手工替换、清空、删除的便签在下次同步前也不会作为旧依据。跨频道普通材料沿用各自原始身份，受限内容按现有会话归属核对。在深入召回有余量时，系统可从少量已命中原文沿 `linked_to` 或已核对的短小节补一份关联原文。日期、硬标签、已展开的便签及并列无明确优先级的候选遵循各自原路径。此分支无外部模型依赖，索引回填期间仍可使用原生召回与现有 Jev 追证。
+
+`get_conversation_diagnostics` 读取进行中的工作。`get_execution_log(turns=1)` 读取当前会话最近最多八轮的已登记回执，包含已执行、阻止、未启动或结果未知等实际状态。每轮最多保留首尾各 32 项，总正文最多 16 KiB，超限标出省略。详情和原消息一起结算，跟随原消息的删除与改写。上一版本留存的简版标明覆盖范围。完整详情只在主动查阅时返回，正常消息窗口继续载入原摘要。Web 聊天标题栏可按需查阅回执，记忆页的长期记忆详情可直接定位引用它的便签行。
+
+主动调用 `recall` 的查询写明单个完整日历日时，可在原有关联名额内补最多两条当天的原件。明确的硬标签和最低相关度继续按调用者指定的限制执行。多日期区间使用 `memory_index(activity_from, activity_to)`。发生日索引仅覆盖原有记录中已经写明日期的条目。

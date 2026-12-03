@@ -29,7 +29,7 @@ from core.event_bus import (
 from core.log import log
 from core.observation import ExecutionObservation
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
-from core.tool_results import extract_error_text, redact_tool_result
+from core.tool_results import extract_error_text, parse_tool_result_json, redact_tool_result
 
 if TYPE_CHECKING:
     from agent.llm import ChatResult, ToolCall
@@ -417,22 +417,30 @@ async def execute_tool_calls(
             if tc.name == "list_entity_methods":
                 mind.tool_assembly.record_method_lookup(output_str, available_tool_names, scope=scope)
         if journal is not None:
-            status = (
-                "blocked" if tc.id in blocked_results
-                else ("ok" if succeeded and not process_failed else "error")
-            )
+            if tc.id in blocked_results:
+                status = "blocked"
+            elif tc.id in cancelled_calls or process_failed:
+                status = "unknown"
+            else:
+                payload = parse_tool_result_json(output_str) if "outcome" in output_str else None
+                uncertain = isinstance(payload, dict) and payload.get("outcome") == "unknown"
+                status = "unknown" if uncertain else ("ok" if succeeded else "error")
             await journal.record(tc.name, tc.arguments or "", final_output, status=status,
                                  sensitive_result=sensitive_result)
+
+    async def record_interruption(tc: ToolCall) -> None:
+        result = _aborted_tool_result(tc, started)
+        batch_msgs.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+        if journal is not None:
+            await journal.record(tc.name, tc.arguments or "", result,
+                                 status="unknown" if tc.id in started else "not_started")
 
     aborted = False
     for is_parallel, batch in _partition_tool_calls(tool_calls):
         if aborted or (abort_event is not None and abort_event.is_set()):
             aborted = True
             for tc in batch:
-                batch_msgs.append({
-                    "role": "tool", "tool_call_id": tc.id,
-                    "content": _aborted_tool_result(tc, started),
-                })
+                await record_interruption(tc)
             continue
         if is_parallel and len(batch) > 1:
             outputs, hit = await _await_with_abort(
@@ -444,10 +452,7 @@ async def execute_tool_calls(
                     if tc.id in finished:
                         await _emit(tc, finished[tc.id])
                     else:
-                        batch_msgs.append({
-                            "role": "tool", "tool_call_id": tc.id,
-                            "content": _aborted_tool_result(tc, started),
-                        })
+                        await record_interruption(tc)
                 continue
             for tc, output in zip(batch, outputs, strict=False):
                 await _emit(tc, output)
@@ -455,10 +460,7 @@ async def execute_tool_calls(
             # 串行批逐个执行（写操作的顺序语义），逐调用与中断竞争
             for tc in batch:
                 if aborted:
-                    batch_msgs.append({
-                        "role": "tool", "tool_call_id": tc.id,
-                        "content": _aborted_tool_result(tc, started),
-                    })
+                    await record_interruption(tc)
                     continue
                 output, hit = await _await_with_abort(_run_guarded(tc), abort_event)
                 if hit:
@@ -466,10 +468,7 @@ async def execute_tool_calls(
                     if tc.id in finished:
                         await _emit(tc, finished[tc.id])
                     else:
-                        batch_msgs.append({
-                            "role": "tool", "tool_call_id": tc.id,
-                            "content": _aborted_tool_result(tc, started),
-                        })
+                        await record_interruption(tc)
                     continue
                 await _emit(tc, output)
 

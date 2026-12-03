@@ -123,6 +123,9 @@
     "restoreFailed": "恢复失败"
   },
   "messageInput": "消息内容",
+  "workHistory": "最近工作回执",
+  "workCoverage": { "observed": "收尾时可见", "interrupted": "中断前已观察", "summary": "仅存的会话摘要" },
+  "workHistoryEmpty": "当前会话还没有可查阅的工作回执。",
   "historyLoading": "正在同步会话记录…",
   "closeDraftWarning": "关闭后会丢弃该会话的输入草稿和待发送附件，已开始的 AI 任务会继续执行。",
   "addMessage": "追加消息",

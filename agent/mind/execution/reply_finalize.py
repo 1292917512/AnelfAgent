@@ -12,15 +12,15 @@ import json
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from agent.mind.tools import execution_log
+from agent.mind.execution.operation_preview import result_preview
+from agent.storage.work_history import WorkReceipt
 from core.event_bus import EVENT_AFTER_REPLY, event_bus
 from core.log import log
-from core.tags import etag_all
-from core.tool_results import extract_error_text, parse_tool_result_json, redact_tool_messages
+from core.tool_results import extract_error_text, redact_tool_messages
 
 # 入库简版保留的尾部条数（历史每次窗口加载都计费，只留近期操作）
 _HISTORY_TAIL_LINES = 5
-# 完整摘要的字符上限（环形缓冲与事件 payload 消费；保头保尾 + 中间省略）
+# 完整摘要供工作查询与技能评审使用，超出预算时保留头尾。
 _EXEC_SUMMARY_MAX_CHARS = 16000
 _EXEC_SUMMARY_HEADER = "[已执行操作摘要]"
 # 摘要行格式（生成与解析同模块维护，展示层不自行猜测格式）
@@ -99,18 +99,12 @@ async def finish_think(
     """
     execution_summary = _build_execution_summary(tool_chain, execution_steps)
     if execution_summary.startswith(_EXEC_SUMMARY_HEADER):
-        # 完整清单进执行日志缓冲（get_execution_log 按需查询），
-        # 入库只留尾部简版——历史每轮窗口加载都计费，长轮次摘要
-        # 不再整段挤占上下文窗口
         scope = getattr(anything, "entity_scope", "") if anything is not None else ""
-        execution_log.record(scope, execution_summary, iterations=iterations)
-        # 工具执行记录持久化到对话历史（system 角色），
-        # 等价于主流 function calling 历史中的 assistant(tool_calls) + tool results。
-        # 不再写入短期记忆（DB 历史每轮都会加载，避免双重注入）。
         await mind.conversation_data.append_context(
             anything,
-            _compact_summary_for_history(execution_summary),
-            role="system",
+            _compact_summary_for_history(execution_summary), role="system",
+            work=WorkReceipt(scope, execution_summary, iterations, interrupted=bool(
+                completion and completion.get("reason") == "interrupted")) if scope else None,
         )
 
     await complete_reply(
@@ -140,7 +134,7 @@ def _build_execution_summary(
 ) -> str:
     """从工具链构建完整执行摘要；无工具结果时回退到步骤日志。
 
-    摘要同时用于：执行日志缓冲（get_execution_log 查询）与
+    摘要同时用于工作回执（get_execution_log 查询）与
     EVENT_AFTER_REPLY.execution_summary（SkillReviewer 契约）；
     入库历史由 ``_compact_summary_for_history`` 裁剪为尾部简版。
     """
@@ -178,7 +172,7 @@ def _build_execution_summary(
                 tool_idx += 1
                 tc_id = msg.get("tool_call_id", "")
                 call_sig = call_map.get(tc_id, f"tool#{tool_idx}")
-                result = _summarize_tool_result_for_log(
+                result = result_preview(
                     call_map.get(tc_id, ""), msg.get("content") or "",
                 )
                 result_lines.append(f"  #{tool_idx} {call_sig} → {result}")
@@ -217,26 +211,6 @@ def _build_execution_summary(
     return ""
 
 
-def _summarize_tool_result_for_log(call_sig: str, result: str) -> str:
-    """生成操作摘要中的工具结果预览。
-
-    send_message 的结果 JSON 含完整回复 content（已记录为 assistant），
-    此处只保留发送状态，避免与 assistant 记录重复。
-    """
-    if call_sig.startswith("send_message"):
-        parsed = parse_tool_result_json(result)
-        if isinstance(parsed, dict):
-            error = extract_error_text(parsed)
-            ok = parsed.get("success") is True and not error and parsed.get("outcome") != "unknown"
-            tags = dict(etag_all(str(parsed.get("delivery", ""))))
-            target = tags.get("delivery_scope") or parsed.get("target_id", "")
-            status = "已发送" if ok else "未确认送达"
-            detail = f"：{error[:160]}" if error else ""
-            return status + (f" -> {target}" if target else "") + detail
-        return "未确认送达"
-    return result[:200]
-
-
 # ==================================================================
 # 回复完成与状态清理
 # ==================================================================
@@ -264,7 +238,8 @@ async def fail_reply(
         facts = await journal.render() if journal is not None else ""
         if facts:
             record += "\n" + facts
-        await mind.conversation_data.append_context(anything, record, role="system")
+        await mind.conversation_data.append_context(anything, record, role="system",
+                                                    work=WorkReceipt(anything.entity_scope, record, interrupted=True))
     finally:
         await complete_reply(mind, anything, detail, 0, error=True,
                              execution_summary=record, completion=completion,

@@ -9,7 +9,7 @@ Model Experience：召回和联想统一返回出处、时间语义与材料指�
 数据集目录工具读取最近确认的观测值及忙碌状态，增加几十 token，不调用模型、不改变前缀。
 标签治理建议及每页最多 20 条豁免按需进入工具结果，不新增调用、不改变稳定前缀。
 标签目录每页最多 20 条并附版本与续页游标；更新冲突通过工具错误要求重读，增量为几十 token。
-按发生日查目录时，每条另附简短出处和敏感标记；按需读取工具结果，不向对话前缀注入日期数据。
+按发生日查目录时，结果说明时间筛选的范围，并附原文归属和敏感标记；仅影响当次工具结果。
 置顶涉及已有图关系的正文时单独判断归属，使用已有的判断通道。
 Model Experience：指定标签可显式穿透归档并查看状态；forget 返回活动目标保护原因。
 Token effect：每条归档结果增加时间与原因，拒绝归档时增加短提示，无新增模型调用。
@@ -30,6 +30,7 @@ from core.log import log
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
+from .dated_recall import DATE_MATCH_SCOPE, dated_evidence
 from .embedding import Embedder, wake_embedding_worker
 from .event_time import event_day
 from .graph import entity_node_keys
@@ -37,6 +38,8 @@ from .graph.claims import RelationClaimError
 from .hub import HUB_TAG
 from .memory_store import MemoryStore
 from .memory_types import MemoryEntry, MemorySearchResult, MemoryType
+from .navigation import MemoryNavigation, memory_neighbors
+from .note_references import Reference
 from .probe import deep_probe_hub
 from .provenance import merge_metadata, note_origin, recall_provenance, visible_provenance
 from .recall_format import format_recall_result
@@ -51,6 +54,7 @@ class MemoryToolDeps(NamedTuple):
 
     store: MemoryStore
     embedder: Optional[Embedder]
+    navigation: MemoryNavigation | None = None
 
 
 #: 记忆工具组依赖端口（bootstrap 经 agent.runtime.wiring 施绑）
@@ -90,6 +94,32 @@ def _cognee_not_ready() -> str:
         retryable=False,
         hint="Cognee 为可选记忆后端，请确认其已启用并完成初始化",
     )
+
+
+@deferred_tool(group="memory", tags=["navigation"], source="mind.memory", concurrency_safe=True,
+               description="沿便签引用查来源和反向引用。传 mem:编号 或原件返回的 anelf-ref 链接，按页核对原文、工作回执和目标步骤。")
+async def navigate_memory(reference: str, offset: int = 0, limit: int = 8) -> str:
+    """查阅 Anelf 已有的记忆关系。
+
+    Args:
+        reference: mem:ID、memory/ 下的 Markdown 路径或原件给出的 anelf-ref 引用。常青便签中可用 [说明](anelf-ref:...) 保存原件入口。
+        offset: 上次返回的 next_offset。
+        limit: 每页引用数，最多 16。
+    """
+    from core.conversation_scope import current_scope
+
+    deps = _deps()
+    if not deps or deps.navigation is None:
+        return _store_not_ready()
+    value = Reference("note", (reference,)).key if reference.startswith("memory/") else reference
+    ref = Reference.parse(value)
+    if ref is None or offset < 0:
+        return tool_error("无效的记忆引用或分页位置", cause=ErrorCause.PARAM, retryable=False)
+    try:
+        result = await deps.navigation.read(ref, current_scope(), offset=offset, limit=limit)
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as exc:
+        return error_from_exception(exc, action="查阅记忆关联")
 
 
 def _current_scope_tag() -> str:
@@ -579,15 +609,21 @@ async def recall(
         else:
             related_items = await _recall_associations(results, mem_ids)
 
+        calendar: list[MemorySearchResult] = []
         if not hard_tags:
+            budget = 6 if is_deep else 3
             links = await resolve_note_links(store, results, consumer_scope)
-            if links:
-                linked_ids = {item.id for item in links}
+            if min_score == 0:
+                seen = {item.memory_reference() for item in (*results, *links)}
+                calendar = (await dated_evidence(store, query, consumer_scope, seen))[:budget - len(links)]
+            additions = [(item, "note") for item in links] + [(item, "event_day") for item in calendar]
+            if additions:
+                linked_ids = {item.id for item, _ in additions}
                 related_items = [
-                    *({**format_recall_result(item), "related": True, "hop": "note"} for item in links),
+                    *({**format_recall_result(item), "related": True, "hop": kind} for item, kind in additions),
                     *(item for item in related_items if item["id"] not in linked_ids),
-                ][:6 if is_deep else 3]
-                deep_probe_hub.record(consumer_scope, results=links)
+                ][:budget]
+                deep_probe_hub.record(consumer_scope, results=[item for item, _ in additions])
 
         # 深度召回追加关系网络邻域：查询涉及的实体在图谱中的已知关系
         relations: list[str] = []
@@ -624,6 +660,7 @@ async def recall(
                 ),
                 "results": items,
                 "related": related_items,
+                **({"match_scope": DATE_MATCH_SCOPE} if calendar else {}),
                 **({"relations": relations} if relations else {}),
                 **(
                     {
@@ -897,6 +934,7 @@ async def memory_index(
         ]
         return json.dumps({
             "tag": tag, "count": len(items), "total": total, "next_before_id": next_id, "memories": items,
+            **({"match_scope": DATE_MATCH_SCOPE} if activity_dates and items else {}),
         }, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action="读取记忆索引")
@@ -1053,6 +1091,10 @@ async def get_memory(memory_id: int) -> str:
         merged_from = [i for i in entry.metadata.get("merged_from", []) if isinstance(i, int)]
         if merged_from:
             result["merged_from"] = merged_from
+        if deps.navigation is not None:
+            from core.conversation_scope import current_scope
+            neighbors = await memory_neighbors(store, entry, current_scope(), limit=2)
+            result.update({k: v for k, v in neighbors.items() if v})
         audit = await store.list_audit(memory_id=entry.id, limit=5)
         if audit:
             result["audit"] = [
@@ -1787,7 +1829,7 @@ async def task_history(task_name: str) -> str:
         from agent.task.history import get_history
         from core.conversation_scope import current_scope
 
-        rows = await asyncio.to_thread(get_history, task_name)
+        rows = await asyncio.to_thread(get_history, task_name, with_ids=True)
         records = [history_for_scope(row, current_scope()) for row in rows]
         if not records:
             return json.dumps(
@@ -1805,6 +1847,8 @@ async def task_history(task_name: str) -> str:
             from agent.task.history import format_duration_ms
 
             item = _with_readable_time(rec)
+            if record_id := item.pop("record_id", ""):
+                item["reference"] = Reference("task", (task_name, record_id)).key
             item["duration_text"] = format_duration_ms(int(rec.get("duration_ms") or 0))
             rendered.append(item)
         return json.dumps(
@@ -1920,7 +1964,10 @@ async def get_entity_profile(scope_type: str, scope_id: str) -> str:
 
         data = await sqlite.get_entity_personality(scope_type=p_type, scope_id=p_id) or {}
         content = str(data.get("personality") or "")
+        from agent.messages import build_entity_scope
+        identity = "agent:self" if p_type == "agent" else build_entity_scope(p_type, "", p_id)
         result: dict = {
+            "reference": Reference("profile", (identity,)).key,
             "scope": f"{p_type}:{p_id}", "personality": content,
             "revision": profile_revision(p_type, p_id, content),
             "conv_num": data.get("conv_num", 0), "conv_update_num": data.get("conv_update_num", 0),

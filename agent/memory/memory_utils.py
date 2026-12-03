@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
@@ -71,6 +72,14 @@ def rank_embedding_blobs(
 def hash_text(text: str) -> str:
     """对文本内容计算 SHA-256 哈希。"""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def file_index_hash(content: str | Iterable[str]) -> str:
+    """文件分块与引用共同使用的版本化快照标识。"""
+    digest = hashlib.sha256(b"v2:")
+    for chunk in (content,) if isinstance(content, str) else content:
+        digest.update(chunk.encode("utf-8"))
+    return digest.hexdigest()
 
 
 def is_indexable_file(path: Path, root: Path, *, document: bool = False) -> bool:
