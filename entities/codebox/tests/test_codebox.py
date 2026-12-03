@@ -300,30 +300,27 @@ class TestRunScript:
 
 
 @pytest.mark.parametrize("finish", ["timeout", "cancel", "complete"])
-async def test_execution_reaps_descendants(ws, finish):
+async def test_execution_reaps_descendants(ws: str, finish: str) -> None:
     import asyncio
     from pathlib import Path
 
     import psutil
 
-    pid_file = Path(ws) / "child.pid"
     code = (
         "import subprocess, sys, time\nfrom pathlib import Path\n"
         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
         "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        f"pid_file = Path({str(pid_file)!r})\n"
-        "pid_file.with_suffix('.tmp').write_text(str(p.pid))\n"
-        "pid_file.with_suffix('.tmp').replace(pid_file)\n"
+        f"Path({ws!r}, f'{{p.pid}}.pid').touch()\n"
         + ("" if finish == "complete" else "time.sleep(30)\n")
     )
     task = asyncio.create_task(sandbox.run_script(code, timeout=2, workspace_root=ws))
     try:
         async with asyncio.timeout(10):
-            while not pid_file.exists():
+            while (pid_file := next(Path(ws).glob("*.pid"), None)) is None:
                 if task.done():
                     pytest.fail(str(task.result()))
                 await asyncio.sleep(.01)
-            pid = int(pid_file.read_text())
+            pid = int(pid_file.stem)
             if finish == "cancel":
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):

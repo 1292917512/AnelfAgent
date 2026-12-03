@@ -11,49 +11,32 @@ import time
 
 import pytest
 from rt_fakes import (
+    RATE,
     FakeSink,
     FakeStreamAsrProvider,
-    FakeStreamAsrSession,
     make_delivery,
     pcm_silence,
     pcm_tone,
+    speak_one_turn,
 )
-from test_engine import _wait_for
-from test_finalize_feedback import _speak_one_turn
+from rt_fakes import wait_for as _wait_for
 
 from agent.realtime.engine import RealtimeEngine
 
-RATE = 16000
-
 pytestmark = pytest.mark.usefixtures("clean_registries")
-
-
-def _canned_provider(text: str) -> FakeStreamAsrProvider:
-    """定稿文本固定的 ASR 提供者（同名覆盖 fake_stream，对齐既有测试模式）。"""
-
-    class _CannedSession(FakeStreamAsrSession):
-        async def commit(self):
-            from agent.audio.streaming import AsrEvent
-            return [AsrEvent(kind="final", text=text, segments=[])]
-
-    class _CannedProvider(FakeStreamAsrProvider):
-        def open_session(self, sample_rate: int = 16000):
-            return _CannedSession()
-
-    return _CannedProvider()
 
 
 class TestEchoFilter:
     async def test_echo_turn_discarded(self, app) -> None:
         """转写被近期播报文本覆盖 → 判定回声：rt_final(discarded)，不进思维。"""
         from agent.audio import get_audio_registry
-        get_audio_registry().register(_canned_provider("稍等哈。"))
+        get_audio_registry().register(FakeStreamAsrProvider("稍等哈。"))
         engine = RealtimeEngine()
         sink = FakeSink()
         session = await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
             engine._note_spoken(session, "稍等哈，我马上查两边的天气～")
-            await _speak_one_turn(engine)
+            await speak_one_turn(engine)
             await _wait_for(lambda: any(e[0] == "rt_final" for e in sink.events))
             final = next(e for e in sink.events if e[0] == "rt_final")
             assert final[1]["discarded"] is True
@@ -65,13 +48,13 @@ class TestEchoFilter:
     async def test_real_speech_delivered(self, app) -> None:
         """与播报无关的真实语音：正常投递（过滤不误伤）。"""
         from agent.audio import get_audio_registry
-        get_audio_registry().register(_canned_provider("帮我看看明天天气怎么样"))
+        get_audio_registry().register(FakeStreamAsrProvider("帮我看看明天天气怎么样"))
         engine = RealtimeEngine()
         sink = FakeSink()
         session = await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
             engine._note_spoken(session, "稍等哈，我马上查两边的天气～")
-            await _speak_one_turn(engine)
+            await speak_one_turn(engine)
             await _wait_for(lambda: len(app.messages) == 1)
             assert "明天天气" in app.messages[0]["content"]
         finally:
@@ -80,13 +63,13 @@ class TestEchoFilter:
     async def test_short_interjection_not_filtered(self, app) -> None:
         """短应答（<3 归一字符）天然高重合，永不被过滤。"""
         from agent.audio import get_audio_registry
-        get_audio_registry().register(_canned_provider("对"))
+        get_audio_registry().register(FakeStreamAsrProvider("对"))
         engine = RealtimeEngine()
         sink = FakeSink()
         session = await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
             engine._note_spoken(session, "对，转写就当初稿看～")
-            await _speak_one_turn(engine)
+            await speak_one_turn(engine)
             await _wait_for(lambda: len(app.messages) == 1)
         finally:
             await engine.stop("c1")
@@ -94,13 +77,13 @@ class TestEchoFilter:
     async def test_window_expired_not_echo(self, app) -> None:
         """播报超出回溯窗口：不再视为回声。"""
         from agent.audio import get_audio_registry
-        get_audio_registry().register(_canned_provider("稍等哈。"))
+        get_audio_registry().register(FakeStreamAsrProvider("稍等哈。"))
         engine = RealtimeEngine()
         sink = FakeSink()
         session = await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
             session.spoken_recent.append((time.monotonic() - 999.0, "稍等哈我马上查两边的天气"))
-            await _speak_one_turn(engine)
+            await speak_one_turn(engine)
             await _wait_for(lambda: len(app.messages) == 1)
         finally:
             await engine.stop("c1")
@@ -111,13 +94,13 @@ class TestEchoFilter:
         from core.config import ConfigManager
         ConfigManager.set("realtime_echo_filter_enabled", False)
         try:
-            get_audio_registry().register(_canned_provider("稍等哈。"))
+            get_audio_registry().register(FakeStreamAsrProvider("稍等哈。"))
             engine = RealtimeEngine()
             sink = FakeSink()
             session = await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
             try:
                 engine._note_spoken(session, "稍等哈，我马上查两边的天气～")
-                await _speak_one_turn(engine)
+                await speak_one_turn(engine)
                 await _wait_for(lambda: len(app.messages) == 1)
             finally:
                 await engine.stop("c1")
@@ -127,12 +110,12 @@ class TestEchoFilter:
     async def test_noise_only_discarded_silently(self, app) -> None:
         """纯标点转写（环境碎响误转）：静默丢弃，不进思维、不提示「没听清」。"""
         from agent.audio import get_audio_registry
-        get_audio_registry().register(_canned_provider("。"))
+        get_audio_registry().register(FakeStreamAsrProvider("。"))
         engine = RealtimeEngine()
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
-            await _speak_one_turn(engine)
+            await speak_one_turn(engine)
             await _wait_for(lambda: any(e[0] == "rt_final" for e in sink.events))
             final = next(e for e in sink.events if e[0] == "rt_final")
             assert final[1]["discarded"] is True
@@ -150,12 +133,12 @@ class TestEchoFilter:
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         scope = "user_webui:u1"
         try:
-            await _speak_one_turn(engine)
+            await speak_one_turn(engine)
             await _wait_for(lambda: len(app.messages) == 1)
             # 回复流开管（未结算）：增量文本在播
             await engine._on_delta({"scope": scope, "turn_id": "m1",
                                     "delta": "听感上确实会像我在自言自语，"})
-            get_audio_registry().register(_canned_provider("我在自言自语。"))
+            get_audio_registry().register(FakeStreamAsrProvider("我在自言自语。"))
             # 播放中开口：250ms 打断确认是墙钟，喂帧须留出确认窗再收声
             for _ in range(50):
                 await engine.accept_pcm("c1", pcm_silence(20))
@@ -182,7 +165,7 @@ class TestSpokenRecord:
         session = await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         scope = "user_webui:u1"
         try:
-            await _speak_one_turn(engine)
+            await speak_one_turn(engine)
             await _wait_for(lambda: len(app.messages) == 1)
             await engine._on_delta({"scope": scope, "turn_id": "m1", "delta": "你好呀，"})
             await engine._on_delta({"scope": scope, "turn_id": "m1", "delta": "我在听。"})

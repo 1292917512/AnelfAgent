@@ -1,9 +1,12 @@
 """外部数据库连接注册表单元测试 — CRUD / 脱敏 / ${ENV_VAR} 展开 / 校验与失败路径。
 
-不连接真实 PostgreSQL / MySQL 服务器（连接测试指向不可达地址验证失败路径）。
+连接失败用例在本机保留未监听的端口，驱动会收到真实的连接拒绝。
 """
 
 from __future__ import annotations
+
+import socket
+from collections.abc import Iterator
 
 import pytest
 
@@ -122,10 +125,16 @@ class TestReadonlySql:
 
 
 class TestFailurePaths:
-    async def test_test_unreachable(self, store):
+    @pytest.fixture
+    def refused_port(self) -> Iterator[int]:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            yield sock.getsockname()[1]
+
+    async def test_test_unreachable(self, store: ConnectionStore, refused_port: int) -> None:
         result = await store.test({
             "name": "t", "engine": "mysql",
-            "host": "192.0.2.1", "port": 1, "database": "x",
+            "host": "127.0.0.1", "port": refused_port, "database": "x",
         })
         assert result["ok"] is False
         assert result["error"]
@@ -135,8 +144,10 @@ class TestFailurePaths:
             await store.adapter("nope")
         assert e.value.status_code == 404
 
-    async def test_source_entries_unreachable(self, store, pg_payload):
-        store.add({**pg_payload, "host": "192.0.2.1", "port": 1})
+    async def test_source_entries_unreachable(
+        self, store: ConnectionStore, pg_payload: dict[str, str], refused_port: int,
+    ) -> None:
+        store.add({**pg_payload, "host": "127.0.0.1", "port": refused_port})
         entries = await store.list_source_entries()
         assert len(entries) == 1
         entry = entries[0]

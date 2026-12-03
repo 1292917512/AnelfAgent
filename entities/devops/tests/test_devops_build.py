@@ -16,7 +16,6 @@ from entities.devops import service
 def isolated_operations(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     (tmp_path / "package.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(service, "FRONTEND_DIR", tmp_path)
-    monkeypatch.setattr(service, "_restart_pending", False)
     monkeypatch.setattr(service, "_build_state", {
         "building": False, "phase": "idle", "last": None, "result": None, "operation_id": None,
     })
@@ -77,6 +76,8 @@ def test_build_cancellation_releases_claim(monkeypatch: pytest.MonkeyPatch) -> N
     assert not service.get_build_state()["building"]
     assert service.get_build_state()["result"]["error"] == "cancelled"
     assert not service._restart_pending
+    monkeypatch.setattr(service, "_run_build", successful_build)
+    assert asyncio.run(service.build_and_restart())["ok"]
 
 
 def test_stop_during_build_does_not_schedule_restart(monkeypatch: pytest.MonkeyPatch) -> None:

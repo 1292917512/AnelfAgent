@@ -8,36 +8,18 @@ import asyncio
 
 import pytest
 from rt_fakes import (
+    RATE,
     FakeSink,
-    FakeStreamAsrProvider,
-    FakeStreamAsrSession,
     make_delivery,
     pcm_silence,
     pcm_tone,
 )
-from test_engine import _wait_for
+from rt_fakes import wait_for as _wait_for
 
 from agent.realtime.engine import RealtimeEngine
 from agent.realtime.session import CallMode, SessionState
 
-RATE = 16000
-
 pytestmark = pytest.mark.usefixtures("clean_registries")
-
-
-def _canned_provider(text: str) -> FakeStreamAsrProvider:
-    """定稿文本固定的 ASR 提供者（同名覆盖 fake_stream，对齐既有测试模式）。"""
-
-    class _CannedSession(FakeStreamAsrSession):
-        async def commit(self):
-            from agent.audio.streaming import AsrEvent
-            return [AsrEvent(kind="final", text=text, segments=[])]
-
-    class _CannedProvider(FakeStreamAsrProvider):
-        def open_session(self, sample_rate: int = 16000):
-            return _CannedSession()
-
-    return _CannedProvider()
 
 
 async def _ptt_turn(engine: RealtimeEngine, frames: int = 30, conn: str = "c1") -> None:

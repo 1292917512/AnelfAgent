@@ -1,17 +1,22 @@
-"""realtime 测试共享假件：ASR/TTS 提供者桩、应用桩、录制 sink、夹具。"""
+"""realtime 测试共享假件：ASR/TTS 提供者桩、应用桩、录制 sink。"""
 
 from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-import pytest
-
+from agent.audio.streaming import AsrEvent
 from agent.realtime.session import RealtimeSink
 from agent.tts.providers import TtsStream
 from agent.voice.session import VoiceDelivery
 
+if TYPE_CHECKING:
+    from agent.realtime.engine import RealtimeEngine
+
 RATE = 16000
+_DEFAULT_TRANSCRIPT = "你好世界"
 
 
 def pcm_silence(ms: int) -> bytes:
@@ -28,18 +33,18 @@ def pcm_tone(ms: int, amp: int = 8000) -> bytes:
 
 
 class FakeStreamAsrSession:
-    def __init__(self) -> None:
+    def __init__(self, text: str = _DEFAULT_TRANSCRIPT) -> None:
+        self.text = text
         self.pcm = bytearray()
 
-    async def accept_pcm(self, pcm: bytes, sample_rate: int):
+    async def accept_pcm(self, pcm: bytes, sample_rate: int) -> list[AsrEvent]:
         self.pcm.extend(pcm)
         return []
 
-    async def commit(self):
-        from agent.audio.streaming import AsrEvent
-        return [AsrEvent(kind="final", text="你好世界", segments=[])]
+    async def commit(self) -> list[AsrEvent]:
+        return [AsrEvent(kind="final", text=self.text, segments=[])]
 
-    async def close(self):
+    async def close(self) -> list[AsrEvent]:
         return []
 
 
@@ -48,11 +53,14 @@ class FakeStreamAsrProvider:
     kind = "asr_stream"
     priority = 1
 
+    def __init__(self, text: str = _DEFAULT_TRANSCRIPT) -> None:
+        self.text = text
+
     async def check_available(self) -> bool:
         return True
 
-    def open_session(self, sample_rate: int = 16000):
-        return FakeStreamAsrSession()
+    def open_session(self, sample_rate: int = RATE) -> FakeStreamAsrSession:
+        return FakeStreamAsrSession(self.text)
 
 
 class FakeTtsProvider:
@@ -95,35 +103,16 @@ def make_delivery() -> VoiceDelivery:
     return VoiceDelivery(user_id="u1", user_name="用户", session_id="", adapter_key="webui")
 
 
-async def wait_for(cond, timeout: float = 3.0) -> None:
-    async def _poll():
+async def wait_for(cond: Callable[[], bool], timeout: float = 3.0) -> None:
+    async def _poll() -> None:
         while not cond():
             await asyncio.sleep(0.02)
     await asyncio.wait_for(_poll(), timeout)
 
 
-@pytest.fixture
-def clean_registries():
-    from agent.audio import get_audio_registry
-    from agent.tts import get_tts_registry
-    saved_audio = get_audio_registry().list()
-    saved_tts = get_tts_registry().list()
-    get_audio_registry().reset()
-    get_tts_registry().reset()
-    get_audio_registry().register(FakeStreamAsrProvider())
-    get_tts_registry().register(FakeTtsProvider())
-    yield
-    get_audio_registry().reset()
-    get_tts_registry().reset()
-    for p in saved_audio:
-        get_audio_registry().register(p)
-    for p in saved_tts:
-        get_tts_registry().register(p)
-
-
-@pytest.fixture
-def app(monkeypatch):
-    fake = FakeApp()
-    monkeypatch.setattr(
-        "agent.runtime.agent_app.get_agent_app", lambda: fake, raising=False)
-    return fake
+async def speak_one_turn(engine: RealtimeEngine, conn: str = "c1") -> None:
+    """向能量端点检测器送入底噪、语音和收束静音。"""
+    silence, tone = pcm_silence(20), pcm_tone(20)
+    for frame, count in ((silence, 50), (tone, 50), (silence, 60)):
+        for _ in range(count):
+            await engine.accept_pcm(conn, frame)

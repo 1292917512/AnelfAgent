@@ -8,12 +8,6 @@ import pytest
 from entities.devops import service, tools
 
 
-@pytest.fixture(autouse=True)
-def _reset_restart_state(monkeypatch: pytest.MonkeyPatch):
-    """用例间复位重启挂起旗标，避免全局状态串扰。"""
-    monkeypatch.setattr(service, "_restart_pending", False)
-
-
 @pytest.fixture
 def handoff_file(monkeypatch: pytest.MonkeyPatch, tmp_path):
     """把交接状态文件指到临时目录，返回文件路径。"""

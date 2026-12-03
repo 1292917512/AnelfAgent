@@ -357,9 +357,10 @@ uv run mypy core app
 
 真实联网下载、用户系统安装、模型和频道运行属于人工验收。测试中的临时进程不代表这些条件已验证。
 
-界面隔离验收（需要项目 Web 前端已有 Playwright 依赖和浏览器）：
+安装桌面开发依赖后，从仓库根目录运行界面隔离验收。浏览器版本由桌面的 pnpm 锁文件确定。
 
 ```bash
+pnpm --dir app/desktop exec playwright install --only-shell chromium
 node app/desktop/tests/ui.smoke.mjs
 node app/desktop/tests/bootstrap.smoke.mjs
 ```

@@ -43,17 +43,20 @@ uv run ruff check .
 step "lint-imports（分层依赖守卫）"
 uv run lint-imports
 
-step "mypy core/（linux / darwin / win32 三平台）"
-for plat in linux darwin win32; do
-  uv run mypy core/ --platform "$plat"
-done
-
-step "mypy 全部生产模块"
+step "mypy 全部生产模块（含严格 core）"
 uv run mypy
+
+native_platform=$(uv run python -c 'import sys; sys.stdout.write(sys.platform)')
+for plat in linux darwin win32; do
+  if [ "$plat" != "$native_platform" ]; then
+    step "mypy core/ ($plat)"
+    uv run mypy core/ --platform "$plat"
+  fi
+done
 
 if [ "$RUN_TEST" -eq 1 ]; then
   step "pytest 全量"
-  uv run pytest -n auto ${PYTEST_ARGS[@]+"${PYTEST_ARGS[@]}"}
+  uv run pytest -n auto --maxschedchunk=1 ${PYTEST_ARGS[@]+"${PYTEST_ARGS[@]}"}
 fi
 
 if [ "$RUN_FE" -eq 1 ]; then

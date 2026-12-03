@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -56,14 +58,28 @@ class TestStatus:
         assert body["engine"]["reachable"] is False
         assert "stats" in body and "thresholds" in body
 
-    async def test_status_configured_endpoint(self, client: TestClient, face_cred) -> None:
+    async def test_status_configured_endpoint(
+        self, client: TestClient, face_cred: Callable[[str], None], monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         face_cred("http://gpu-host:10097")
         from agent.vision.face import engine as face_engine
-        face_engine.reset_probe_cache()
+        monkeypatch.setattr(face_engine, "_probe_cache", (0.0, False))
+        health = AsyncMock(return_value=httpx.Response(200, json={"status": "ok", "dim": 512}))
+        monkeypatch.setattr(httpx.AsyncClient, "get", health)
         resp = client.get("/api/face/status")
-        body = resp.json()
-        assert body["engine"]["configured"] is True
-        assert body["engine"]["endpoint"] == "http://gpu-host:10097"
+        assert resp.status_code == 200
+        engine = resp.json()["engine"]
+        health.assert_any_await("http://gpu-host:10097/health")
+        assert engine["configured"] is True and engine["reachable"] is True
+        assert engine["endpoint"] == "http://gpu-host:10097"
+        assert engine["health"]["dim"] == 512
+
+        health.side_effect = httpx.ConnectError("engine offline")
+        offline = client.get("/api/face/status", params={"refresh": True})
+        assert offline.status_code == 200
+        engine = offline.json()["engine"]
+        assert engine["configured"] is True and engine["endpoint"] == "http://gpu-host:10097"
+        assert engine["reachable"] is False and engine["health"] is None
 
 
 class TestPersonApi:

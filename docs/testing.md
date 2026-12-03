@@ -27,7 +27,8 @@ uv run pytest entities/minimax/tests   # 单模块
 uv run pytest -m integration           # 集成
 ```
 
-加 `-n auto` 并行（已装 pytest-xdist，全量约 64s→26s，CI 已启用；单测调试/`--pdb` 时去掉）。
+全量回归可加 `-n auto --maxschedchunk=1`。pytest-xdist 按小批次分派用例，多个 worker 可以分担
+同一文件中相邻的慢用例。调试单个用例时用默认的串行模式。
 
 默认召回评测可用 `uv run python scripts/eval_memory_recall.py` 在临时库运行，包含纠正事实、同名、多目标和无结果用例。
 对自有记忆库评测时显式传 `cases.json --db <数据库路径>`，脚本读取 SQLite 一致性快照。
@@ -74,20 +75,32 @@ JSON 报告与截图保存在测试产物中。此测量隔离模型和网络延
 
 按平台与职责拆分的门禁：
 
-- `changes` 用 shell 归类，push 对比推送前的提交，PR 对比目标分支基点。
-- `lint`（ruff + import-linter + mypy core 三平台必过/全量观察，静态门禁与改动面无关始终全仓）
-- `tests` 按模块生成矩阵。实体和频道运行所属模块测试，实体另跑跨实体共享套件。`core/`、
-  `agent/`、`tests/`、根 `conftest.py`、依赖锁定等横切改动触发全量测试。services 和 web 后端各有专属任务。
+- `changes` 对 push 比较推送前的提交，对 PR 比较目标提交与合并结果。改名同时计入新旧路径，
+  缺少比较基线时运行全部门禁。分流规则集中在 `scripts/ci_paths.py`。
+- `lint` 运行全仓 Ruff、import-linter 和生产代码 mypy。宿主平台的全仓检查覆盖严格的
+  `core/`，另两个目标平台单独检查 `core/` 的平台条件分支。
+- `tests` 按模块生成矩阵。每个实体运行整个模块（含嵌套测试），跨实体共享套件每个 Python
+  版本只运行一次。实体或频道的共享件、模块删除及缺少独立测试目录时运行该组全量回归。
+  `core/`、`agent/`、`tests/`、启动入口、Python 版本和依赖锁等横切改动触发全量测试。
+  services 和 web 后端各有专属任务。频道运行时脚本和负载也触发对应模块回归。
   `acp/` 或 `channels/http_api/` 的 Python 改动运行 `tests/unit/acp`，召回评测脚本和语料改动运行对应回归。
   Linux 在 Python 3.11 和 3.12 上运行相同用例，分支覆盖率报告由 3.11 生成。
-- `frontend` 覆盖 `web/frontend/`、`channels/*/frontend/`、实体面板及 `panels/locales/*.json`，
-  以及根目录的 `eslint.config.mjs`、`.nvmrc`。
+- `frontend` 覆盖 `web/frontend/`、`channels/*/frontend/`、实体面板及其资源，
+  以及根目录的 `eslint.config.mjs`、`.nvmrc`。Linux 和 Windows 各运行一次静态检查、模块与组件回归。
+  浏览器回归由两个 Linux runner 并行运行，每个分片使用本机的生产构建和两个 Playwright worker。
+  Playwright 自动划分所有项目的用例，失败截图和 trace 按分片上传。
 - `docs`（AGENTS.md ≤500 行门禁——防止工作区指令再膨胀，长期指导迁移到 docs/）
-- `windows-tests`（隔离配置和数据目录的单元与模块回归）
-- `macos-index-recovery`（真实 Ladybug 进程中断、文件系统快照恢复及升级兼容契约；不调用外部模型）
+- `desktop` 从桌面端锁文件安装开发依赖，独立运行类型检查、原生壳单测和 Chromium 界面冒烟测试。
+  桌面和 Web 任务按系统、架构和 Playwright 浏览器版本共用下载缓存。
+- `windows-unit-tests` 使用隔离的配置和数据目录运行单元与模块测试。涉及启动器或后端全量回归时，
+  同时运行 `app/tests`，覆盖实际 Windows 批处理入口。
+- `macos-index-recovery` 和 `windows-index-recovery` 各用两个 worker 离线验证真实 Ladybug
+  进程中断、文件系统快照恢复及升级兼容契约。Windows 普通回归同时运行，两个任务通过同一个
+  `NATIVE_INDEX_TEST` 路径划分用例，诊断日志和 JUnit 报告各自上传。`windows-tests` 汇总本次
+  启用的 Windows 任务，任一分片失败都会使这个门禁失败。
 
-文档类提交全跳过，`workflow_dispatch` 手动触发全量；各 job 均有 timeout-minutes 挂起护栏，覆盖率
-产物按腿上传。本地一键镜像 `scripts/check.sh`（--fast 仅静态门禁 / --skip-fe / --skip-browser /
+仅修改 `docs/` 下的 Markdown 时运行 `changes` 和 `docs`，`workflow_dispatch` 手动触发全量。
+各 job 通过 `timeout-minutes` 限时，覆盖率产物按套件上传。本地一键镜像 `scripts/check.sh`（--fast 仅静态门禁 / --skip-fe / --skip-browser /
 --skip-test / 透传 pytest 参数）。
 
 共享锁文件使用 PyPI 官方来源，CI 通过 `uv sync --locked` 安装，禁止在 CI 中重新解析依赖。

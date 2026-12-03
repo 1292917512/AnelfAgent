@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import pytest
-from rt_fakes import FakeSink, make_delivery
-from test_engine import _wait_for, pcm_silence, pcm_tone
+from rt_fakes import RATE, FakeSink, make_delivery, speak_one_turn
+from rt_fakes import wait_for as _wait_for
 
 from agent.realtime.engine import RealtimeEngine
-
-RATE = 16000
 
 # 共用引擎测试的注册表隔离（注入假流式 ASR/TTS）与 app 替身
 pytestmark = pytest.mark.usefixtures("clean_registries")
@@ -45,12 +43,7 @@ class TestSpeakerAnnotation:
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
-            for _ in range(50):
-                await engine.accept_pcm("c1", pcm_silence(20))
-            for _ in range(50):
-                await engine.accept_pcm("c1", pcm_tone(20))
-            for _ in range(60):
-                await engine.accept_pcm("c1", pcm_silence(20))
+            await speak_one_turn(engine, "c1")
             await _wait_for(lambda: len(app.messages) == 1)
             content = app.messages[0]["content"]
             assert content.startswith("[语音 说话人:张三 置信:0.87]")
@@ -78,12 +71,7 @@ class TestSpeakerAnnotation:
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
-            for _ in range(50):
-                await engine.accept_pcm("c1", pcm_silence(20))
-            for _ in range(50):
-                await engine.accept_pcm("c1", pcm_tone(20))
-            for _ in range(60):
-                await engine.accept_pcm("c1", pcm_silence(20))
+            await speak_one_turn(engine, "c1")
             await _wait_for(lambda: len(app.messages) == 1)
             assert app.messages[0]["content"].startswith("[语音 说话人:未注册]")
         finally:
@@ -95,12 +83,7 @@ class TestSpeakerAnnotation:
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
-            for _ in range(50):
-                await engine.accept_pcm("c1", pcm_silence(20))
-            for _ in range(50):
-                await engine.accept_pcm("c1", pcm_tone(20))
-            for _ in range(60):
-                await engine.accept_pcm("c1", pcm_silence(20))
+            await speak_one_turn(engine, "c1")
             await _wait_for(lambda: len(app.messages) == 1)
             assert app.messages[0]["content"] == "你好世界"
         finally:
@@ -125,12 +108,7 @@ class TestSpeakerAnnotation:
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
-            for _ in range(50):
-                await engine.accept_pcm("c1", pcm_silence(20))
-            for _ in range(50):
-                await engine.accept_pcm("c1", pcm_tone(20))
-            for _ in range(60):
-                await engine.accept_pcm("c1", pcm_silence(20))
+            await speak_one_turn(engine, "c1")
             await _wait_for(lambda: len(app.messages) == 1)
             assert app.messages[0]["content"] == "你好世界"
         finally:
@@ -148,12 +126,7 @@ class TestSpeakerAnnotation:
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
-            for _ in range(50):
-                await engine.accept_pcm("c1", pcm_silence(20))
-            for _ in range(50):
-                await engine.accept_pcm("c1", pcm_tone(20))
-            for _ in range(60):
-                await engine.accept_pcm("c1", pcm_silence(20))
+            await speak_one_turn(engine, "c1")
             await _wait_for(lambda: len(app.messages) == 1)
             assert app.messages[0]["content"] == "你好世界"
         finally:

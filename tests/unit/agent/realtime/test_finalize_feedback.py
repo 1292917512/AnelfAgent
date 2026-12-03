@@ -5,35 +5,12 @@
 from __future__ import annotations
 
 import pytest
-from rt_fakes import FakeSink, FakeStreamAsrProvider, FakeStreamAsrSession, make_delivery
-from test_engine import _wait_for, pcm_silence, pcm_tone
+from rt_fakes import RATE, FakeSink, FakeStreamAsrProvider, make_delivery, speak_one_turn
+from rt_fakes import wait_for as _wait_for
 
 from agent.realtime.engine import RealtimeEngine
 
-RATE = 16000
-
 pytestmark = pytest.mark.usefixtures("clean_registries")
-
-
-class _EmptySession(FakeStreamAsrSession):
-    async def commit(self):
-        from agent.audio.streaming import AsrEvent
-        return [AsrEvent(kind="final", text="", segments=[])]
-
-
-class _EmptyProvider(FakeStreamAsrProvider):
-    def open_session(self, sample_rate: int = 16000):
-        return _EmptySession()
-
-
-async def _speak_one_turn(engine: RealtimeEngine, conn: str = "c1") -> None:
-    """喂一段完整语音（静音 → 合成音 → 静音收束），驱动能量法端点检测。"""
-    for _ in range(50):
-        await engine.accept_pcm(conn, pcm_silence(20))
-    for _ in range(50):
-        await engine.accept_pcm(conn, pcm_tone(20))
-    for _ in range(60):
-        await engine.accept_pcm(conn, pcm_silence(20))
 
 
 class TestFinalizeFeedback:
@@ -43,7 +20,7 @@ class TestFinalizeFeedback:
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
-            await _speak_one_turn(engine)
+            await speak_one_turn(engine)
             await _wait_for(lambda: any(e[0] == "rt_final" for e in sink.events))
             names = [e[0] for e in sink.events]
             assert "rt_finalizing" in names
@@ -54,12 +31,12 @@ class TestFinalizeFeedback:
     async def test_empty_final_sends_info_feedback(self, app) -> None:
         """真实语音定稿为空：rt_final(discarded) + rt_error(info) 提示重说。"""
         from agent.audio import get_audio_registry
-        get_audio_registry().register(_EmptyProvider())
+        get_audio_registry().register(FakeStreamAsrProvider(""))
         engine = RealtimeEngine()
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
-            await _speak_one_turn(engine)
+            await speak_one_turn(engine)
             await _wait_for(lambda: any(e[0] == "rt_final" for e in sink.events))
             final = next(e for e in sink.events if e[0] == "rt_final")
             assert final[1]["discarded"] is True
@@ -89,7 +66,7 @@ class TestIngestWiring:
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
-            await _speak_one_turn(engine)
+            await speak_one_turn(engine)
             await _wait_for(lambda: len(app.messages) == 1)
             await _wait_for(lambda: len(ingest_spy) == 1)
             payload = ingest_spy[0]
@@ -124,7 +101,7 @@ class TestIngestWiring:
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
         try:
-            await _speak_one_turn(engine)
+            await speak_one_turn(engine)
             await _wait_for(lambda: len(ingest_spy) == 1)
             await _wait_for(lambda: any(c[0] == "files" for c in store_calls))
             payload = ingest_spy[0]

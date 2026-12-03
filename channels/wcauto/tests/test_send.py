@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from unittest.mock import AsyncMock, Mock, call
+
+import pytest
 
 from channels.wcauto.send import WcautoSender
 
@@ -44,6 +48,13 @@ def _ok_of(result_json: str) -> dict:
     return json.loads(result_json)
 
 
+@pytest.fixture
+def send_delay(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    delay = AsyncMock()
+    monkeypatch.setattr("channels.wcauto.send.asyncio", Mock(wraps=asyncio, sleep=delay))
+    return delay
+
+
 class TestText:
     async def test_simple_send(self) -> None:
         sender, ch = _sender()
@@ -54,12 +65,13 @@ class TestText:
         assert params["chat"] == "wxid_a" and params["text"] == "你好"
         assert params["verify"] is True
 
-    async def test_long_text_chunked(self) -> None:
+    async def test_long_text_chunked(self, send_delay: AsyncMock) -> None:
         sender, ch = _sender(chunk_len=100)
         text = "\n".join(f"第{i}行" + "字" * 60 for i in range(10))
         result = _ok_of(await sender.send_text("wxid_a", text))
         assert result["success"] is True
         assert len(ch._transport.calls) >= 2  # 分块
+        assert send_delay.await_args_list == [call(1.0)] * (len(ch._transport.calls) - 1)
         for _, params in ch._transport.calls:
             assert len(params["text"]) <= 120
 
@@ -107,7 +119,7 @@ class TestMedia:
         assert result["success"] is False
         assert "不存在" in result["error"]
 
-    async def test_photo_sent(self, tmp_path) -> None:
+    async def test_photo_sent(self, tmp_path, send_delay: AsyncMock) -> None:
         img = tmp_path / "a.png"
         img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
         sender, ch = _sender()
@@ -119,6 +131,7 @@ class TestMedia:
         assert calls[0][1]["data_b64"]
         # caption 作为后续文本消息
         assert calls[1][0] == "send_msg" and calls[1][1]["text"] == "看图"
+        send_delay.assert_awaited_once_with(1.0)
 
     async def test_file_sent(self, tmp_path) -> None:
         f = tmp_path / "报告.pdf"

@@ -10,14 +10,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  NATIVE_INDEX_TEST: tests/unit/agent/memory/test_cognee_publication.py
+
 jobs:
-  # 改动归类：把变更文件映射为「lint 门禁开关 / 前端开关 / 测试矩阵」。
-  # 模块（entities/<name>、channels/<id>）自带 tests/ 套件，改动只跑对应模块腿，
-  # 在 GitHub UI 上按模块独立呈现红绿，快速定位、分开管理；
-  # 分层主干（core/agent/tests 基建/依赖锁定）改动影响面横切所有模块 → 全量腿。
-  # 原生 shell 实现（无第三方 action）：dorny/paths-filter@v3 已停止维护且被
-  # 官方标记 Node 20 废弃（强制 node24 兼容模式，迟早硬失败），且其对 push
-  # 事件依赖工作区 git 历史——缺 checkout 即 git exit 128（01627ef 事故根因）
+  # 基于 PR 目标提交或本次推送前的提交选择门禁；缺少基线时运行全部门禁。
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -32,69 +29,17 @@ jobs:
           fetch-depth: 1
       - name: Detect changed paths
         id: filter
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          set -eu
-          # pull_request 与目标分支基点对比（HEAD^ 只能看到 PR 末一个提交）；
-          # push 与本次推送前的提交对比，覆盖一次推送中的全部提交；
-          # 基线不可得（浅历史边缘情形）时保守视为全量变更
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            changed=$(git ls-files)
-          elif [ "${{ github.event_name }}" = "pull_request" ]; then
-            git fetch --depth=1 origin "${{ github.event.pull_request.base.sha }}"
-            changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD)
-          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && \
-               git fetch --depth=1 origin "${{ github.event.before }}"; then
-            changed=$(git diff --name-only "${{ github.event.before }}" HEAD)
+          changed="$RUNNER_TEMP/ci-paths"
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && -n "$BASE" && ! "$BASE" =~ ^0+$ ]] &&
+             git fetch --no-tags --depth=1 origin "$BASE" &&
+             git diff --no-renames --name-only -z "$BASE" HEAD > "$changed"; then
+            python3 scripts/ci_paths.py < "$changed" >> "$GITHUB_OUTPUT"
           else
-            changed=$(git ls-files)
+            python3 scripts/ci_paths.py --all >> "$GITHUB_OUTPUT"
           fi
-          py=$(grep -E '\.py$|^pyproject\.toml$|^uv\.lock$|^\.github/workflows/ci\.yml$' <<<"$changed" || true)
-          # 根级工具链、频道前端和生成器载入的实体面板与文案均参与前端验证。
-          fe=$(grep -E '^web/frontend/|^channels/[^/]+/frontend/|^entities/.+\.(tsx|ts|mts|css)$|^entities/[^/]+/panels/locales/[^/]+\.json$|^(eslint\.config\.mjs|\.nvmrc|\.github/workflows/ci\.yml)$' <<<"$changed" || true)
-          desktop=$(grep -E '^app/|^\.github/workflows/(ci|launcher-release)\.yml$' <<<"$changed" || true)
-
-          # 模块测试腿只跟随 Python 改动面（纯前端/文档改动不触发后端测试）
-          changed_py=$(grep -E '\.py$' <<<"$changed" || true)
-
-          entries='[]'
-          add() { entries=$(jq -c --arg n "$1" --arg p "$2" '. + [{name:$n, paths:$p}]' <<<"$entries"); }
-
-          # 全量触发面：分层主干（core/agent）+ 测试基建（tests/、根 conftest）+ 依赖与工作流
-          if grep -qE '^(core/|agent/|tests/|conftest\.py|pyproject\.toml|uv\.lock|\.github/workflows/ci\.yml)' <<<"$changed"; then
-            entries='[{"name":"all","paths":""}]'
-          else
-            # 实体模块：跑模块整套件（含组件子包内嵌 tests/）+ 跨实体共享套件（_sdk 桥接 / 外围工具契约）
-            for top in $(grep -oE '^entities/[^/]+' <<<"$changed_py" | sort -u); do
-              if [ -d "$top" ]; then
-                [ -d "$top/tests" ] && add "entity-${top#entities/}" "$top tests/unit/entities"
-              else
-                add "entities-shared" "tests/unit/entities"  # entities/_sdk.py 等根级共享件
-              fi
-            done
-            # 频道模块：跑模块内套件；channels/__init__.py（自动发现设施）→ 全频道回归
-            if grep -qE '^channels/[^/]+\.py$' <<<"$changed_py"; then
-              add "channels-all" "channels"
-            else
-              for top in $(grep -oE '^channels/[^/]+' <<<"$changed_py" | sort -u); do
-                [ -d "$top/tests" ] && add "channel-${top#channels/}" "$top/tests"
-              done
-            fi
-            grep -qE '^services/' <<<"$changed_py" && add "services" "tests/unit/services"
-            grep -qE '^(acp|channels/http_api)/' <<<"$changed_py" && add "acp" "tests/unit/acp"
-            grep -qE '^scripts/(eval_memory_recall\.py|eval_recall_cases(\.example)?\.json)$' <<<"$changed" && \
-              add "memory-recall-eval" "tests/unit/agent/memory/test_eval_memory_recall.py"
-            grep -qE '^app/' <<<"$changed_py" && add "app" "app/tests"
-            web_backend=$(grep -E '^web/' <<<"$changed_py" | grep -vE '^web/frontend/' || true)
-            [ -n "$web_backend" ] && add "web" "tests/unit/web tests/integration/web"
-            entries=$(jq -c 'unique_by(.name)' <<<"$entries")
-          fi
-
-          {
-            echo "python=$([ -n "$py" ] && echo true || echo false)"
-            echo "frontend=$([ -n "$fe" ] && echo true || echo false)"
-            echo "desktop=$([ -n "$desktop" ] && echo true || echo false)"
-            echo "matrix=$entries"
-          } >> "$GITHUB_OUTPUT"
 
   # 工作区指令体量门禁：AGENTS.md 超过 500 行即红——长期指导迁移到 docs/ 专题分册，
   # 防止全量注入的指令文件再次膨胀
@@ -128,22 +73,19 @@ jobs:
         run: uv sync --locked
 
       - name: Ruff
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       # 分层依赖守卫（AGENTS.md 依赖方向的机械执行，违规即红）
       - name: Import Linter
-        run: uv run lint-imports
+        run: uv run --no-sync lint-imports
 
-      # 三平台 typeshed 条件校验：sys.platform 收窄差异会让本地（如 macOS）
-      # 全绿而 CI（Linux）报错，三平台同跑根治此类"本地绿 CI 红"
-      - name: Mypy (core 严格层，必过；三平台)
+      - name: Mypy (全部生产模块，含严格 core)
+        run: uv run --no-sync mypy
+
+      - name: Mypy (core 在 macOS 和 Windows 上的条件分支)
         run: |
-          uv run mypy core/ --platform linux
-          uv run mypy core/ --platform darwin
-          uv run mypy core/ --platform win32
-
-      - name: Mypy (全部生产模块)
-        run: uv run mypy
+          uv run --no-sync mypy core/ --platform darwin
+          uv run --no-sync mypy core/ --platform win32
 
   # 测试按模块矩阵分腿：每条腿只跑自己的套件，UI 上按模块独立呈现
   tests:
@@ -174,11 +116,14 @@ jobs:
       # 未登录也能定位失败用例。
       - name: Pytest (${{ matrix.suite.name }})
         env:
+          SUITE_PATHS: ${{ matrix.suite.paths }}
           # CPython 3.12 的分支追踪会显著拖慢大型字典模块的导入。
-          PYTEST_ADDOPTS: ${{ matrix.python == '3.11' && '--cov --cov-report=xml --cov-report=term' || '' }}
+          PYTEST_ADDOPTS: ${{ matrix.python == '3.11' && '--cov --cov-report=xml' || '' }}
         run: |
           set +e
-          uv run pytest ${{ matrix.suite.paths }} --junitxml=test-results.xml -n auto > pytest.log 2>&1
+          # 小批分派，避免相邻的真实索引用例都排在同一个 worker 上。
+          read -r -a paths <<< "$SUITE_PATHS"
+          uv run --no-sync pytest "${paths[@]}" --junitxml=test-results.xml -n auto --maxschedchunk=1 > pytest.log 2>&1
           status=$?
           grep -E '^(FAILED|ERROR) ' pytest.log | head -30 \
             | sed 's/^/::error title=pytest::/' || true
@@ -205,9 +150,14 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  windows-tests:
+  windows-suites:
+    name: windows-${{ matrix.suite }}
     needs: changes
-    if: needs.changes.outputs.python == 'true'
+    if: needs.changes.outputs.python == 'true' || contains(fromJSON(needs.changes.outputs.matrix).*.name, 'app')
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.changes.outputs.python == 'true' && '["unit-tests","index-recovery"]' || '["unit-tests"]') }}
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -218,12 +168,25 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
       - name: Pytest (Windows)
+        env:
+          SUITE: ${{ matrix.suite }}
+          TEST_BACKEND: ${{ needs.changes.outputs.python }}
+          TEST_APP: ${{ contains(fromJSON(needs.changes.outputs.matrix).*.name, 'app') || contains(fromJSON(needs.changes.outputs.matrix).*.name, 'all') }}
         shell: pwsh
         run: |
           $env:ANELF_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'anelf-tests/config'
           $env:ANELF_DATA_DIR = Join-Path $env:RUNNER_TEMP 'anelf-tests/data'
           $env:PYTHONIOENCODING = 'utf-8'
-          uv run pytest tests/unit entities channels -n 4 --tb=short --junitxml=test-results.xml *> pytest.log
+          if ($env:SUITE -eq 'index-recovery') {
+            $paths = @($env:NATIVE_INDEX_TEST)
+            $workers = 2
+          } else {
+            $paths = @("--ignore=$env:NATIVE_INDEX_TEST")
+            if ($env:TEST_BACKEND -eq 'true') { $paths += 'tests/unit', 'entities', 'channels' }
+            if ($env:TEST_APP -eq 'true') { $paths += 'app/tests' }
+            $workers = 4
+          }
+          uv run --no-sync pytest @paths -n $workers --maxschedchunk=1 --tb=short --junitxml=test-results.xml *> pytest.log
           $testExit = $LASTEXITCODE
           Get-Content -LiteralPath pytest.log -Tail 80
           exit $testExit
@@ -232,12 +195,24 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pytest-windows
+          name: ${{ matrix.suite == 'index-recovery' && 'windows-index-recovery' || 'pytest-windows' }}
           path: |
             pytest.log
             test-results.xml
           retention-days: 7
           if-no-files-found: ignore
+
+  # 保持 windows-tests 的检查契约，任一 Windows 分片失败都会使此检查失败。
+  windows-tests:
+    needs: windows-suites
+    if: always() && needs.windows-suites.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require all scheduled Windows suites
+        env:
+          RESULT: ${{ needs.windows-suites.result }}
+        run: test "$RESULT" = success
 
   macos-index-recovery:
     needs: changes
@@ -255,7 +230,10 @@ jobs:
         run: |
           export ANELF_CONFIG_DIR="$RUNNER_TEMP/anelf-tests/config"
           export ANELF_DATA_DIR="$RUNNER_TEMP/anelf-tests/data"
-          uv run pytest tests/unit/agent/memory/test_cognee_publication.py --tb=short --junitxml=index-tests.xml > index-tests.log 2>&1
+          status=0
+          uv run --no-sync pytest "$NATIVE_INDEX_TEST" -n 2 --maxschedchunk=1 --tb=short --junitxml=index-tests.xml > index-tests.log 2>&1 || status=$?
+          tail -40 index-tests.log
+          exit "$status"
       - name: Upload native diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -283,12 +261,13 @@ jobs:
         run: pnpm --dir app/desktop install --frozen-lockfile
       - name: Check native shell and shared interface
         run: pnpm --dir app/desktop typecheck && pnpm --dir app/desktop test
-      - name: Install locked browser test dependencies
-        working-directory: web/frontend
-        run: npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-shell-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/desktop/node_modules/.pnpm/playwright-core@*/node_modules/playwright-core/browsers.json') }}
       - name: Set up headless browser
-        working-directory: web/frontend
-        run: npx playwright install --with-deps chromium
+        run: pnpm --dir app/desktop exec playwright install --with-deps --only-shell chromium
       - name: Check installation and management screens
         run: node app/desktop/tests/ui.smoke.mjs && node app/desktop/tests/bootstrap.smoke.mjs
       - uses: actions/upload-artifact@v7
@@ -300,12 +279,19 @@ jobs:
           retention-days: 7
 
   frontend:
+    name: frontend (${{ matrix.label || matrix.os }})
     needs: changes
     if: needs.changes.outputs.frontend == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            shard: 1
+          - os: ubuntu-latest
+            shard: 2
+            label: browser shard 2
+          - os: windows-latest
     runs-on: ${{ matrix.os }}
     # 系统依赖下载与整套浏览器回归各需独立余量，避免安装耗时挤占测试预算。
     timeout-minutes: 20
@@ -324,42 +310,43 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # 两个 Linux 分片各自构建供浏览器预览的 dist，静态检查和单测只需一份。
       - name: ESLint
+        if: runner.os == 'Windows' || matrix.shard == 1
         run: npm run lint
 
       - name: Module discovery regression
+        if: runner.os == 'Windows' || matrix.shard == 1
         run: npm run test:modules
 
       - name: Component regression
+        if: runner.os == 'Windows' || matrix.shard == 1
         run: npm test
 
       - name: Build (tsc + vite)
         run: npm run build
 
-      # 浏览器二进制按 lockfile 中 playwright 版本缓存，避免每次运行都从
-      # CDN 全量下载；偶发慢下载叠加 job 超时会直接掐死 e2e 步骤
       - name: Cache Playwright browsers
         if: runner.os == 'Linux'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('web/frontend/package-lock.json') }}
+          key: playwright-shell-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/frontend/node_modules/playwright-core/browsers.json') }}
 
       - name: Browser setup
         if: runner.os == 'Linux'
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps --only-shell chromium
 
-      - name: Browser regression
+      - name: Browser regression (shard ${{ matrix.shard }}/2)
         if: runner.os == 'Linux'
-        # 桌面与移动端整套回归共用两个 worker，给完整套件留出运行余量；单例超时由 Playwright 保持。
         timeout-minutes: 10
-        run: npm run test:e2e
+        run: npm run test:e2e -- --shard=${{ matrix.shard }}/2
 
       - name: Upload browser diagnostics
         if: failure() && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
-          name: frontend-browser
+          name: frontend-browser-${{ matrix.shard }}
           path: web/frontend/test-results
           retention-days: 7
           if-no-files-found: ignore

@@ -24,6 +24,7 @@
     "electron": "45.1.0",
     "electron-builder": "26.18.0",
     "extract-zip": "2.0.1",
+    "playwright": "1.64.1",
     "typescript": "~5.9.3"
   },
   "build": {

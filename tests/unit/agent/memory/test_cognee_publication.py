@@ -1077,7 +1077,8 @@ async def test_real_cleanup_continuations_preserve_tagged_versions_and_published
     db_dir = Path(config.data_root) / "system/databases/offline/backlog.lance.db"
     connection = lancedb.connect(str(db_dir))
     table = connection.create_table("facts", [{"id": 0, "vector": [0.0, 1.0]}])
-    for identity in range(1, 7):
+    # 保留 v2 标签和最新 v5，另外三个版本分别覆盖首次提交和恢复后的两轮清理。
+    for identity in range(1, 5):
         table.add([{"id": identity, "vector": [float(identity), 1.0]}])
     table.to_lance().tags.create("preserve", 2)
     del table, connection
@@ -1089,7 +1090,7 @@ async def test_real_cleanup_continuations_preserve_tagged_versions_and_published
         ingestion = await client.add([item], dataset_name="anelf_global", incremental_loading=True)
         before = client.publication_status["commits"]
         version_files = client.publication_status["lance_version_files"]
-        assert version_files >= 7 and client.publication_status["lance_bytes"] > 0
+        assert version_files >= 5 and client.publication_status["lance_bytes"] > 0
         original = client.compact_vector_storage
         calls = 0
 
@@ -1098,33 +1099,34 @@ async def test_real_cleanup_continuations_preserve_tagged_versions_and_published
             calls += 1
             if calls == 2:
                 async with client.write_transaction():
-                    await original(retention, **kwargs)
+                    candidate = await original(retention, **kwargs)
+                    assert candidate["old_versions_removed"] == 1
                     raise RuntimeError("candidate cleanup failed before publication")
             return await original(retention, **kwargs)
 
         monkeypatch.setattr(client, "compact_vector_storage", fail_second_round)
         await coordinator.request_compact(prune_only=True)
         failed = await coordinator._maintenance_task
-        assert failed["rounds"] == 1 and "error" in failed
+        assert failed["rounds"] == 1 and "candidate cleanup failed before publication" in failed["error"]
         assert client.publication_status["commits"] == before + 1
         assert client.publication_status["lance_version_files"] == version_files - 1
         recovered = lancedb.connect(str(db_dir)).open_table("facts")
-        assert {version["version"] for version in recovered.list_versions()} == {2, 3, 4, 5, 6, 7}
+        assert {version["version"] for version in recovered.list_versions()} == {2, 3, 4, 5}
         del recovered
         monkeypatch.setattr(client, "compact_vector_storage", original)
         await coordinator.request_compact(prune_only=True)
         result = await coordinator._maintenance_task
-        assert result["rounds"] > 1 and result["old_versions_removed"] == 4
+        assert result["rounds"] >= 2 and result["old_versions_removed"] == 2
         assert result["executed_tasks"] == 0 and not result["errors"]
-        assert client.publication_status["commits"] == before + 5
-        assert client.publication_status["lance_version_files"] == version_files - 5
+        assert client.publication_status["commits"] == before + 3
+        assert client.publication_status["lance_version_files"] == version_files - 3
         assert {row["id"] for row in await client.list_data(ingestion["dataset_id"])} == {item.data_id}
     finally:
         await coordinator.close()
     # 关闭后的恢复流程和重新打开都保留最新行、用户标记版本及已提交的清理结果。
     reopened = lancedb.connect(str(db_dir)).open_table("facts")
-    assert reopened.count_rows() == 7
-    assert {version["version"] for version in reopened.list_versions()} == {2, 7}
+    assert reopened.count_rows() == 5
+    assert {version["version"] for version in reopened.list_versions()} == {2, 5}
     assert reopened.to_lance().checkout_version("preserve").count_rows() == 2
 
 

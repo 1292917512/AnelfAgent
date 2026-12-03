@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -129,7 +130,9 @@ class TestHandshake:
             async def receive_str(self) -> str:
                 return json.dumps(protocol.make_hello_err("auth_failed"))
 
-        assert await transport._handshake(_RejectWS()) is False
+        with patch("channels.wcauto.transport.asyncio.sleep", new_callable=AsyncMock) as backoff:
+            assert await transport._handshake(_RejectWS()) is False
+        backoff.assert_awaited_once_with(30)
 
 
 class TestEventDispatch:

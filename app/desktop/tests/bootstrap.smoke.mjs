@@ -5,8 +5,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createRequire} from 'node:module';
+import {chromium} from 'playwright';
 const require=createRequire(import.meta.url);
-const {chromium}=require('../../../web/frontend/node_modules/playwright');
 const downloads=require('../../downloads.json');
 const directory=fileURLToPath(new URL('../',import.meta.url));
 const server=http.createServer(async(req,res)=>{
