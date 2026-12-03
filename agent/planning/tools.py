@@ -175,7 +175,7 @@ async def update_goal(
         goal_id: 目标 ID
         step_index: 可选索引（从 0 开始），须同时提供 step_id 或 step_name 校验
         step_status: pending / in_progress / completed / skipped
-        note: 步骤备注
+        note: 步骤备注。长期成果可附 mem:ID 或 [报告](anelf-ref:...) 原件入口，送达未知单独记。
         goal_status: active / completed / cancelled，空串不变
         title: 新标题，空串不变
         description: 新描述，空串不变，clear/none 清空

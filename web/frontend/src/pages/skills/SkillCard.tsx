@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
 import { useTranslation } from "react-i18next";
 import { Archive, ArchiveRestore, Boxes, ChevronDown, CircleDashed, GitMerge, Pencil, Pin, PinOff, Trash2 } from "lucide-react";
 import { skillsApi } from "@/lib/api";
@@ -54,6 +55,7 @@ export function SkillCard({ skill, expanded, onToggle, onEdit, onChanged, onDele
     {!expanded && !!skill.trigger_patterns.length && <div className="skill-card-triggers">{skill.trigger_patterns.slice(0, 4).map((pattern) => <span key={pattern}>{pattern}</span>)}{skill.trigger_patterns.length > 4 && <span>+{skill.trigger_patterns.length - 4}</span>}</div>}
     {action.error && <div className="px-4 pb-3"><QueryError compact error={action.error} /></div>}
     {expanded && <div className="space-y-4 border-t border-border p-4">
+      <MemoryNavigationPanel reference={`anelf-ref:skill/${encodeURIComponent(skill.name)}`} />
       <AsyncState pending={query.isPending} error={query.error} retry={() => void query.refetch()}>
         {detail && <>
           <div className="flex flex-wrap gap-3 text-xs text-muted">

@@ -182,7 +182,8 @@ async def run_maintenance(
         if engine.memory.memory_store is not None:
             from agent.memory.graph.curation import agenda_summary, build_agenda
 
-            graph_agenda = await build_agenda(engine.memory.memory_store.graph)
+            store = engine.memory.memory_store
+            graph_agenda = await build_agenda(store.graph, store.references)
             graph_summary = agenda_summary(graph_agenda)
             if graph_summary:
                 hb_log.append_entry(f"[图谱治理议程] {graph_summary}")

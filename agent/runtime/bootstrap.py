@@ -413,7 +413,7 @@ def create_bootstrap() -> FlowMachine:
             workflow_engine=workflow_engine,
             auto_capture_pipeline=auto_capture_pipeline,
             data_center=data_center,
-            memory_store=mem["store"],
+            memory_store=mem["store"], memory_navigation=runtime.memory_navigation,
             embedder=mem["embedder"],
             embedding_worker=tools_ctx["embedding_worker"],
             cognee_client=mem.get("cognee_client"),

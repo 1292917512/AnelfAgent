@@ -14,6 +14,11 @@ from typing import Any
 STATUSES = frozenset({"pending", "verified", "disputed", "rejected"})
 
 
+def message_source_key(entity: str, identifier: int | str | None, content: str) -> str:
+    identity = json.dumps({"entity": entity, "id": identifier, "content": content}, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
 def status(edge: dict[str, Any]) -> str:
     """没有核验记录的历史关系保持待核验，不从来源或高分推断真伪。"""
     effective = edge.get("verification")
@@ -23,6 +28,14 @@ def status(edge: dict[str, Any]) -> str:
     record = metadata.get("verification") if isinstance(metadata, dict) else None
     value = record.get("status") if isinstance(record, dict) else None
     return value if isinstance(value, str) and value in STATUSES else "pending"
+
+
+def current_source(edge: dict[str, Any]) -> bool:
+    """关系裁决和记忆原件版本同时有效时才用于自动追证。"""
+    reviewed = edge["metadata"].get("verification")
+    return (status(edge) == "verified" and not edge["archived"] and edge["sensitivity"] == "normal"
+            and edge["source_version"] is not None and isinstance(reviewed, dict)
+            and reviewed.get("source_version") == edge["source_version"])
 
 
 def revision(edge: dict[str, Any]) -> str:

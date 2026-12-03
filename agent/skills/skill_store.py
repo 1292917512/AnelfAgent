@@ -304,14 +304,14 @@ class SkillStore:
                 self._requirements_cache = version, mapping
             return list(self._requirements_cache[1].get(tool_name, []))
 
-    def get(self, name: str) -> Optional[Skill]:
+    def get(self, name: str, *, migrate: bool = True) -> Optional[Skill]:
         path = self._skill_path(name)
         fallback_name = self.normalize_name(name)
         with self._lock:
             if not path.is_file():
                 return None
             try:
-                skill = self._load(path, fallback_name)
+                skill = self._load(path, fallback_name, migrate=migrate)
             except Exception as exc:
                 log(f"技能解析失败: {path}: {exc}", "WARNING", tag="技能")
                 self._parse_errors[fallback_name] = f"{type(exc).__name__}: {exc}"[:200]
@@ -319,7 +319,7 @@ class SkillStore:
             self._parse_errors.pop(fallback_name, None)
             return skill
 
-    def _load(self, path: Path, fallback_name: str) -> Skill:
+    def _load(self, path: Path, fallback_name: str, *, migrate: bool) -> Skill:
         """组装技能（SKILL.md 定义 + .meta.json 账本）。
 
         账本文件缺失时按旧格式处理：从 frontmatter 提取账本字段组装，
@@ -343,14 +343,14 @@ class SkillStore:
         data["content"] = body
         skill = _build_skill(data)
 
-        if legacy:
+        if legacy and migrate:
             _atomic_write(meta_path, json.dumps(
                 render_skill_ledger(skill), ensure_ascii=False, indent=2,
             ))
             _atomic_write(path, render_skill_md(skill))
         return skill
 
-    def list_skills(self, *, include_archived: bool = False) -> List[Skill]:
+    def list_skills(self, *, include_archived: bool = False, migrate: bool = True) -> List[Skill]:
         """列出全部技能（按最近活动排序）。"""
         skills: List[Skill] = []
         if not self.skills_dir.is_dir():
@@ -359,7 +359,7 @@ class SkillStore:
             skill_file = child / "SKILL.md"
             if not child.is_dir() or not skill_file.is_file():
                 continue
-            skill = self.get(child.name)
+            skill = self.get(child.name, migrate=migrate)
             if skill is None:
                 continue
             if not include_archived and skill.state == SkillState.ARCHIVED:

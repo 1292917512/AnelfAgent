@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from agent.memory.cognee.coordinator import CogneeCoordinator
     from agent.memory.embedding import Embedder, EmbeddingWorker
     from agent.memory.memory_store import MemoryStore
+    from agent.memory.navigation import MemoryNavigation
     from agent.mind.mind import Mind
     from agent.skills.runtime import SkillRuntime
     from agent.storage.data_center import DataCenter
@@ -33,6 +34,7 @@ def wire_runtime(
     auto_capture_pipeline: "AutoCapturePipeline",
     data_center: "DataCenter",
     memory_store: "MemoryStore",
+    memory_navigation: MemoryNavigation | None,
     embedder: "Embedder",
     embedding_worker: "EmbeddingWorker",
     cognee_client: Optional["CogneeClient"],
@@ -53,12 +55,10 @@ def wire_runtime(
     from agent.memory.cognee.runtime import cognee_client_port, cognee_coordinator_port
     from agent.memory.embedding.worker import attach_pending_backlogs, embedding_worker_port
     from agent.memory.graph.tools import graph_store_port
-    from agent.memory.navigation import MemoryNavigation
     from agent.memory.tools import MemoryToolDeps, memory_tools_port
     from agent.mind.tools.core import compressor_port
     from agent.mind.tools.ports import mind_port
     from agent.planning.tracker import planning_store_port
-    from agent.runtime.memory_sources import DomainSources
     from agent.runtime.skill_dependencies import skill_mcp_snapshot
     from agent.skills.dependencies import mcp_status_port
     from agent.skills.execution import check_required_skills
@@ -120,8 +120,7 @@ def wire_runtime(
     # 记忆存储族（memory/graph/planning 工具组共用同一 MemoryStore）
     from agent.memory.hub import register_provider as register_hub_provider
     register_hub_provider(memory_store)
-    navigation = MemoryNavigation(memory_store, DomainSources(memory_store, skills.store, data_center).read)
-    memory_tools_port.set(MemoryToolDeps(memory_store, embedder, navigation))
+    memory_tools_port.set(MemoryToolDeps(memory_store, embedder, memory_navigation))
     graph_store_port.set(memory_store)
     planning_store_port.set(memory_store)
 

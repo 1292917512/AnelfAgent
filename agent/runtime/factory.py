@@ -41,6 +41,7 @@ def create_mind(runtime: AgentRuntime) -> Mind:
     from agent.context.compressor import ContextCompressor
     from agent.heartbeat.engine import HeartbeatEngine
     from agent.memory.memory_retriever import MemoryRetriever
+    from agent.memory.navigation import MemoryNavigation
     from agent.memory.profiles import ProfileWriter
     from agent.mind.background.routing import on_task_alert, on_task_unclaimed
     from agent.mind.background.tasks import BackgroundTaskRegistry
@@ -51,6 +52,7 @@ def create_mind(runtime: AgentRuntime) -> Mind:
     from agent.mind.recall.inputs import Recollection
     from agent.mind.tool_assembly import ToolAssembly
     from agent.mind.tools.core import register_core_tools
+    from agent.runtime.memory_sources import DomainSources
     from agent.skills import SkillCurator, SkillMatcher, SkillReviewer, get_skill_store
     from agent.skills.runtime import SkillRuntime
     from core.config import get_config_bool
@@ -73,9 +75,12 @@ def create_mind(runtime: AgentRuntime) -> Mind:
     skill_matcher = SkillMatcher(skill_store, embedder)
     runtime.skills = SkillRuntime(skill_store, skill_matcher, SkillCurator(skill_store, skill_matcher.index))
     background_tasks = BackgroundTaskRegistry(loop=loop)
-    retriever = MemoryRetriever(
-        memory_store, embedder, profile_reader=ProfileWriter(everything_data, memory_store).read,
-    ) if memory_store else None
+    retriever = None
+    if memory_store is not None:
+        profiles = ProfileWriter(everything_data, memory_store)
+        sources = DomainSources(memory_store, skill_store, runtime.data_center.sqlite, profiles)
+        runtime.memory_navigation = MemoryNavigation(memory_store, sources)
+        retriever = MemoryRetriever(memory_store, embedder, profile_reader=profiles.read)
     runtime.retriever = retriever
     if retriever is not None and runtime.llm_manager is not None:
         rerank_client = runtime.llm_manager.get_media_client("rerank")

@@ -11,13 +11,25 @@ from agent.memory.memory_sync import index_single_file
 from agent.memory.memory_types import MemoryEntry, MemorySearchResult, MemoryType
 from agent.memory.navigation import MemoryNavigation
 from agent.memory.note_references import Reference, note_citations
+from agent.memory.ports import NavigationSources
+
+
+def source_adapter(store, skills, db):
+    from agent.memory.profiles import ProfileWriter
+    from agent.runtime.memory_sources import DomainSources
+    from agent.storage.data_center import create_data_center
+
+    return DomainSources(store, skills, db, ProfileWriter(create_data_center(db).everything_data, store))
 
 
 @pytest.fixture
 async def library(tmp_path):
     store = MemoryStore(str(tmp_path / "index.db"), notes_root=tmp_path)
     try:
-        yield store, MemoryNavigation(store, AsyncMock(return_value=None)), tmp_path
+        sources = AsyncMock(spec=NavigationSources)
+        sources.read.return_value = None
+        sources.backlinks.return_value = []
+        yield store, MemoryNavigation(store, sources), tmp_path
     finally:
         await store.close()
 
@@ -120,11 +132,10 @@ async def test_explicit_second_step_and_ambiguous_hub(library, monkeypatch):
 
 
 async def test_domain_sources_reopen_originals_without_recording_use(library, monkeypatch):
+    from agent.memory.graph.verification import message_source_key
     from agent.memory.memory_utils import hash_text
     from agent.planning.goals import create_goal
-    from agent.runtime.memory_sources import DomainSources
     from agent.skills.skill_store import SkillStore
-    from agent.storage.data_center import create_data_center
     from agent.storage.sqlite_backend import SqliteBackend
     from agent.storage.work_history import WorkReceipt
     from agent.task import history
@@ -134,7 +145,7 @@ async def test_domain_sources_reopen_originals_without_recording_use(library, mo
     try:
         skills = SkillStore(str(root / "skills"))
         skill = skills.create("transfer", "移交复核", "核对交接单")
-        reader = DomainSources(store, skills, create_data_center(db))
+        reader = source_adapter(store, skills, db)
         scope = "user_qq:7#dock"
         viewed = await reader.read(Reference("skill", (skill.name,)), scope)
         assert viewed["description"] == "移交复核" and skills.get(skill.name).use_count == 0
@@ -152,7 +163,15 @@ async def test_domain_sources_reopen_originals_without_recording_use(library, mo
         msg = Reference("message", (scope, str(raw["id"]), hash_text("user\n旧原话")))
         original = await reader.read(msg, "user_webui:7#dock")
         assert original["excerpt"] == "旧原话" and original["scope"] == scope and original["source"] == "conversation"
+        entity = "user:qq:7#dock"
+        claim = {"entity": entity, "message_id": raw["id"], "role": "user", "quote": "旧原话",
+                 "key": message_source_key(entity, raw["id"], "旧原话")}
+        edge = await store.graph.add_relation("user:qq:7", "核对", "topic:dock", evidence_sources=[claim])
+        nav = MemoryNavigation(store, reader)
+        edge_ref = Reference("relation", (str(edge["id"]),))
+        assert (await nav.read(edge_ref, "user_webui:reader"))["sources"][0]["reference"] == msg.key
         await db.update_conversation_message(raw["id"], "已更正")
+        assert "sources" not in await nav.read(edge_ref, scope)
         assert await reader.read(msg, scope) is None
         await db.append_conversation(scope_type="user", scope_id="qq:7#dock", role="system",
                                      content="[已执行操作摘要] 检查结束", work=WorkReceipt(scope, "receipt"))
@@ -203,7 +222,8 @@ async def test_active_note_reads_hydrate_only_shown_and_current_links(library, m
     links = [Reference("skill", (key,)).key for key in ("one", "two", "three")]
     body = "# 交接\n" + "\n".join(f"[原件]({key})" for key in links)
     ref = await note(store, root, "links.md", body)
-    reader = AsyncMock(side_effect=lambda key, _: {"name": key.parts[0]})
+    reader = AsyncMock(spec=NavigationSources)
+    reader.read.side_effect = lambda key, _: {"name": key.parts[0]}
     nav = MemoryNavigation(store, reader)
     monkeypatch.setattr(memory_tools_port, "_box", [MemoryToolDeps(store, None, nav)])
     monkeypatch.setattr(notes, "get_memory_dir", lambda: root)
@@ -216,3 +236,151 @@ async def test_active_note_reads_hydrate_only_shown_and_current_links(library, m
     updated = json.loads(await notes._tool_read_memory_file(ref.parts[0]))
     assert "linked_sources" not in updated and "修改" in updated["content"]
     assert _read_scope_id("user", "user_qq:x#handoff") == _read_scope_id("user", "qq:x#handoff")
+
+
+async def test_native_tags_skills_and_web_share_sources(library, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent.skills.skill_store import SkillStore
+    from agent.storage.sqlite_backend import SqliteBackend
+    from services import memory as service
+
+    store, _, root = library
+    db = SqliteBackend(db_path=str(root / "chat.db"))
+    try:
+        skills = SkillStore(str(root / "skills"))
+        skill = skills.create("seal-check", "核对封条", "复核 [project:atlas] 的封条")
+        owner = source_adapter(store, skills, db)
+        nav = MemoryNavigation(store, owner)
+        monkeypatch.setattr(service, "require_runtime", lambda: SimpleNamespace(memory_navigation=nav))
+        tag, ref = Reference("tag", ("project:atlas",)), Reference("skill", (skill.name,))
+        mid = await add(store, "报告已封存", tags=["project:atlas"])
+        private = await add(store, "私密原件", tags=["project:atlas", "user:qq:5"], metadata={"sensitivity": "private"})
+        edge = await store.graph.add_relation("user:qq:5", "维护", "project:atlas", source_memory_id=mid)
+        topic = await note(store, root, "guide.md", "# 移交\n[project:atlas] [skill:seal-check]\n~~~\n[project:draft]\n~~~")
+        source = await nav.read(tag, "")
+        assert await service.MemoryService().navigate(tag.key, 0, 8, None) == source
+        assert source["members"] == [f"mem:{mid}"] and source["cited_by"] == [ref.key]
+        assert (await nav.read(tag, "", limit=1))["next_offset"] is None
+        assert source["citations"][0]["path"] == topic.parts[0]
+        assert tag.key in (await nav.read(Reference.from_input(f"mem:{mid}"), ""))["tags"]
+        node_ref = Reference.parse(source["sources"][0]["reference"])
+        assert (await nav.read(node_ref, ""))["relations"][0]["source"] == f"mem:{mid}"
+        assert edge["verification"] == "pending"
+        assert (await nav.read(ref, ""))["citations"][0]["line"] == 2
+        assert (await nav.note_window(topic.parts[0], "[project:atlas] [skill:seal-check]", 2, 2, ""))[0]["resource"]["name"] == skill.name
+        assert f"mem:{private}" in (await nav.read(tag, "user_qq:5"))["members"]
+        assert skills.get(skill.name).use_count == 0
+        skills.create("seal-check", "新定义", "[project:other]")
+        assert not (await nav.read(tag, ""))["cited_by"]
+    finally:
+        await db.close()
+
+
+async def test_review_queue_rolls_repairs_and_exemptions(library):
+    from agent.memory.graph.curation import build_agenda
+    from agent.memory.reference_review import review_note_references
+
+    store, nav, root = library
+    mid = await add(store, "original")
+    edge = await store.graph.add_relation("person:ada", "checked", "topic:dock", source_memory_id=mid)
+    await store.graph.update_relation(edge["id"], verification="disputed", verification_reason="原件不同",
+                                      expected_revision=edge["revision"])
+    relation, missing = Reference("relation", (str(edge["id"]),)), Reference("note", ("memory/missing.md",))
+    await note(store, root, "review.md", f"# 交接\n[复核]({relation.key})\n[报告]({missing.key})")
+    for _ in range(2):
+        await review_note_references(nav, limit=1)
+    items = (await build_agenda(store.graph, store.references))["note_references"]
+    assert [(i["target"], i["reason"]) for i in items] == [(relation.key, "disputed"), (missing.key, "unavailable")]
+    await store.graph.set_exemption("note_reference", items[0]["exempt_signature"], "已记录争议")
+    await note(store, root, "missing.md", "报告正文")
+    for _ in range(2):
+        await review_note_references(nav, limit=1)
+    assert not await store.references.issues()
+    await note(store, root, "review.md", f"# 修订\n[复核]({relation.key})")
+    await review_note_references(nav)
+    assert (await store.references.issues())[0]["exempt_signature"] != items[0]["exempt_signature"]
+    await note(store, root, "review.md", "已移除引用")
+    assert not await store.references.issues()
+
+
+async def test_graph_chain_needs_current_sources_and_matching_scene(library, monkeypatch):
+    store, _, _ = library
+    tags = ["user:qq:a", "group:qq:port", "env:prod"]
+    mid = await add(store, "Harbor transfer stopped at the tide gate", tags=tags)
+    upstream = await add(store, "Tide gate controller offline during the relay replacement", tags=tags)
+    regular = await add(store, "Independent ordinary item")
+    first = await store.graph.add_relation("project:harbor", "blocked_by", "topic:tide-gate", source_memory_id=mid)
+    second = await store.graph.add_relation("topic:tide-gate", "depends_on", "topic:relay", source_memory_id=upstream)
+    for edge in (first, second):
+        await store.graph.update_relation(edge["id"], verification="verified", verification_reason="核过原件",
+                                          expected_revision=edge["revision"])
+    seeds = [MemorySearchResult.from_entry(await store.get(i), .8) for i in (mid, regular)]
+    judge = AsyncMock(side_effect=AssertionError("native relation needs no model"))
+    monkeypatch.setattr("agent.memory.evidence_followup._choose", judge)
+
+    async def follow():
+        return await follow_evidence(store, "Why did Harbor transfer stop?", "", seeds, seeds, limit=2,
+                                     deadline=asyncio.get_running_loop().time() + 3, explicit_only=True)
+
+    hit = (await follow())[-1]
+    assert hit.id == f"mem:{upstream}" and len(hit.provenance["via_relations"]) == 2
+    fallback = [seeds[1], MemorySearchResult.from_entry(await store.get(await add(store, "another record")), .8)]
+    found = await follow_evidence(store, "Harbor transfer stopped at the tide gate", "", fallback, fallback,
+                                  limit=2, deadline=asyncio.get_running_loop().time() + 3,
+                                  explicit_only=True, lexical_sources=[seeds[0]])
+    assert {hit.id for hit in found} == {f"mem:{mid}", f"mem:{upstream}"}
+    other = await store.get(upstream)
+    other.content += "."
+    await store.update(other, expected_version=other.version)
+    assert await follow() == seeds
+    edge = await store.graph.get_relation(second["id"])
+    other = await store.get(upstream)
+    other.tags = ["user:qq:a", "group:qq:other", "env:prod"]
+    await store.update(other, expected_version=other.version)
+    await store.graph.update_relation(edge["id"], verification="verified", verification_reason="复核来源",
+                                      expected_revision=edge["revision"])
+    assert await follow() == seeds
+    judge.assert_not_awaited()
+
+
+async def test_goal_keeps_report_after_scoped_work_details_expire(library):
+    from agent.planning.goals import GoalConflict, create_goal, find_goal, update_goal
+    from agent.skills.skill_store import SkillStore
+    from agent.storage.sqlite_backend import SqliteBackend
+    from agent.storage.work_history import HISTORY_DEPTH, WorkReceipt
+
+    store, _, root = library
+    db = SqliteBackend(db_path=str(root / "chat.db"))
+    try:
+        nav = MemoryNavigation(store, source_adapter(store, SkillStore(str(root / "skills")), db))
+        scope = "user_webui:visitor#dock"
+
+        async def receipt(summary):
+            await db.append_conversation(scope_type="user", scope_id="webui:visitor#dock", role="system",
+                                         content="[已执行操作摘要] 已检查", work=WorkReceipt(scope, summary))
+        await receipt("仅远端受理状态未知")
+        row = (await db.recent_work(scope))[0]
+        work = Reference("work", (scope, str(row.row_id), str(row.ts_ns)))
+        report = await note(store, root, "review/report.md", "# 报告\n结果标识 A-613")
+        goal = await create_goal(store, "码头复核", steps=["核验移交通知"])
+        entry, goal = await find_goal(store, goal["goal_id"])
+        step = Reference("goal_step", (goal["goal_id"], goal["steps"][0]["step_id"]))
+        version = entry.version
+        update = await update_goal(store, entry, goal, expected_version=version, step_id=step.parts[1], note_mode="append",
+                                   note=f"[报告]({report.key}) [尝试]({work.key}) 通知送达未知。")
+        assert update["version"] > version
+        assert (await nav.read(work, scope))["status"] == "available"
+        for n in range(HISTORY_DEPTH):
+            await receipt(str(n))
+        assert (await nav.read(work, scope))["status"] == "unavailable"
+        entry, goal = await find_goal(store, goal["goal_id"])
+        with pytest.raises(GoalConflict):
+            await update_goal(store, entry, goal, expected_version=version, step_id=step.parts[1], step_status="completed")
+        view = await nav.read(step, scope)
+        assert view["resource"]["status"] == "pending" and "通知送达未知" in view["resource"]["note"]
+        assert [(s["reference"], s["status"]) for s in view["sources"]] == [(report.key, "available"), (work.key, "unavailable")]
+        assert "A-613" in view["sources"][0]["resource"]["excerpt"]
+        assert [s["reference"] for s in (await nav.read(step, "another"))["sources"]] == [report.key]
+    finally:
+        await db.close()

@@ -379,6 +379,26 @@ export interface LTMItem {
   source?: string;
 }
 
+export interface NavigationResource {
+  excerpt?: string; content?: string; note?: string; description?: string; title?: string; label?: string;
+  name?: string; status?: string; state?: string; role?: string; scope?: string; path?: string; reference?: string;
+  subject?: string; predicate?: string; object?: string; source?: string; verification?: string;
+  evidence?: string; source_current?: boolean | null; version?: number; coverage?: string;
+}
+export interface NavigationRelation {
+  reference: string; subject: string; predicate: string; object: string; verification: string; source?: string | null; source_current?: boolean | null;
+}
+export interface NavigationCitation {
+  direction: "incoming" | "outgoing"; path: string; line: number; heading: string; target: string;
+  resource?: NavigationResource;
+}
+export type MemoryNavigationPage = { status: "unavailable" } | {
+  status: "available"; reference: string; resource: NavigationResource; citations: NavigationCitation[];
+  coverage: "indexed" | "partial"; next_offset: number | null; linked_to?: string[]; linked_from?: string[];
+  members?: string[]; tags?: string[]; cited_by?: string[]; relations?: NavigationRelation[];
+  sources?: { reference: string; status: "available" | "unavailable"; resource: NavigationResource | null }[];
+};
+
 export interface GoalStep {
   step_id?: string;
   index?: number;

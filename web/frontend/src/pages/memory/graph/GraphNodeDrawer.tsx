@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Check, GitMerge, Pencil, Plus, Trash2 } from "lucide-react";
 
+import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
 import { graphApi } from "@/lib/api";
 import type { GraphEdge, GraphNode } from "@/lib/types";
 import { Button, Input } from "@/components/ui";
@@ -45,6 +46,7 @@ export function GraphNodeDrawer({
       title={node ? (node.label || node.node_key) : ""}>
       {node && (
         <div className="space-y-4">
+          <MemoryNavigationPanel key={node.node_key} reference={`anelf-ref:entity/${encodeURIComponent(node.node_key)}`} />
           {/* 节点信息 + 展示名编辑 */}
           <div className="space-y-1 text-sm">
             <div><span className="text-muted">{t("drawer.nodeKey")}：</span>{node.node_key}</div>

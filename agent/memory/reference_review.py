@@ -1,0 +1,75 @@
+"""按便签当前修订核对原生引用，供已有心跳和治理议程消费。
+
+模型通过治理工具看到待复核引用的路径、行号和理由。
+每次索引维护只检查一小批，不调用模型。无异常时工具摘要为空。
+检查只更新派生索引，运行中会话的上下文和缓存前缀不参与。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import sqlite3
+from typing import Any
+
+from core.log import log
+
+from .graph.verification import current_source
+from .navigation import MemoryNavigation, verified_notes
+from .note_references import Reference
+
+
+async def _reason(nav: MemoryNavigation, ref: Reference) -> tuple[str, str]:
+    key = ref.parts[0]
+    if ref.kind == "tag" and key.startswith("skill:"):
+        ref = Reference("skill", (key[6:],))
+    if ref.kind == "memory":
+        result = await nav.store.resolve(int(key), with_embedding=False)
+        if result["status"] in ("missing", "archived", "tombstone", "merged"):
+            return result["status"], ""
+    elif ref.kind == "relation":
+        edge = await nav.store.graph.get_relation(int(key))
+        if edge is None:
+            return "missing", ""
+        if edge["sensitivity"] == "normal":
+            if edge["archived"]:
+                return "archived", edge["revision"]
+            if edge["verification"] in ("disputed", "rejected"):
+                return edge["verification"], edge["revision"]
+            if edge["verification"] == "verified" and edge["source_memory_id"] and not current_source(edge):
+                return "source_changed", f"{edge['revision']}:{edge['source_version']}"
+    elif ref.kind == "goal_step":
+        if await nav.resolve(Reference("goal", (key,)), "") and not await nav.resolve(ref, ""):
+            return "missing_step", ""
+    elif ref.kind in ("note", "entity", "skill"):
+        target = await nav.resolve(ref, "")
+        if target is None:
+            return "unavailable", ""
+        if target.get("archived"):
+            return "archived", str(target.get("revision", ""))
+    # 会话工作回执和受限领域的可见范围由读取方决定，心跳缺少该范围。
+    return "", ""
+
+
+async def review_note_references(nav: MemoryNavigation, limit: int = 16) -> None:
+    batch = await nav.store.references.review_batch(limit)
+    if not batch:
+        return
+    verified = await asyncio.to_thread(verified_notes, nav.store.notes_root, batch)
+    current = {row["cursor"] for row in verified}
+    updates: list[tuple[dict[str, Any], str | None, str]] = []
+    for row in batch:
+        ref = Reference.parse(row["target"])
+        if row["cursor"] not in current:
+            updates.append((row, None, ""))
+            continue
+        try:
+            reason, version = await _reason(nav, ref) if ref else ("", "")
+        except (sqlite3.Error, OSError) as exc:
+            log(f"原件暂不可核对：{type(exc).__name__}", "DEBUG", tag="记忆")
+            updates.append((row, None, ""))
+            continue
+        identity = (row["path"], str(row["line"]), row["target"], row["revision"], reason, version)
+        signature = hashlib.sha256("\0".join(identity).encode()).hexdigest() if reason else ""
+        updates.append((row, reason, signature))
+    await nav.store.references.finish_review(updates)

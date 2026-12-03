@@ -10,6 +10,7 @@ from agent.llm.llm_manager import LLMManager
 from agent.memory.embedding import Embedder
 from agent.memory.memory_retriever import MemoryRetriever
 from agent.memory.memory_store import MemoryStore
+from agent.memory.navigation import MemoryNavigation
 from agent.messages import CharacterAgent
 from agent.mind.mind import Mind
 from agent.mind.prefrontal_cortex import PrefrontalCortex
@@ -32,6 +33,7 @@ class AgentRuntime:
     data_center: DataCenter
     memory_store: MemoryStore | None
     embedder: Embedder
+    memory_navigation: MemoryNavigation | None = field(init=False, default=None)
     skills: SkillRuntime = field(init=False)
     retriever: MemoryRetriever | None = field(init=False)
     delegation_manager: DelegationManager = field(init=False)

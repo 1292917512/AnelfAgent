@@ -7,6 +7,7 @@ import { memoryApi } from "@/lib/api";
 import { memoryRecordId } from "@/lib/memory-navigation";
 import type { MemorySource } from "@/lib/types";
 import { MemoryRecordLink, NoteSourceLink } from "@/components/common/MemorySourceLink";
+import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
 import { MemoryTimeline } from "./MemoryTimeline";
 import { MemoryOrigins } from "./MemoryOrigins";
 
@@ -61,6 +62,7 @@ export function MemoryRecordPanel({ reference }: { reference: string }) {
           <SourceContent source={query.data} />
         </>)}
     </Card>
+    {current && query.data?.status === "active" && <MemoryNavigationPanel key={current} reference={`mem:${current}`} />}
     {current && query.isSuccess && query.data.status !== "tombstone" && <MemoryTimeline memoryId={current} />}
   </div>;
 }

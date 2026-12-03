@@ -31,6 +31,7 @@ from .verification import revision
 from .verification import status as verification_status
 
 if TYPE_CHECKING:
+    from ..store.reference_index import ReferenceIndex
     from .store import GraphStore
 
 
@@ -52,7 +53,7 @@ def curation_window() -> Iterator[None]:
         _window.reset(token)
 
 
-async def build_agenda(graph: "GraphStore") -> Dict[str, Any]:
+async def build_agenda(graph: "GraphStore", references: ReferenceIndex | None = None) -> Dict[str, Any]:
     """产出图谱治理议程（纯事实，无策略）；构建失败返回空议程。
 
     AI 裁决「误报/真实扇出/设计使然」并登记豁免（graph_curation_exempt）
@@ -108,6 +109,9 @@ async def build_agenda(graph: "GraphStore") -> Dict[str, Any]:
         ],
         "exemptions": exemptions,
     }
+    if references is not None:
+        selected = window.selection.get("note_references", set()) if window and window.selection is not None else None
+        agenda["note_references"] = await references.issues(selected)
     if window is not None:
         if window.selection is None:
             window.selection = {
@@ -122,6 +126,8 @@ async def build_agenda(graph: "GraphStore") -> Dict[str, Any]:
 def agenda_summary(agenda: Dict[str, Any]) -> str:
     """议程摘要一行（心跳日志用）；全部为空返回空串。"""
     parts: List[str] = []
+    if agenda.get("note_references"):
+        parts.append(f"便签引用待复核 {len(agenda['note_references'])}")
     if agenda.get("pending_edges"):
         parts.append(f"待核验 {len(agenda['pending_edges'])}")
     if agenda.get("weak_edges"):

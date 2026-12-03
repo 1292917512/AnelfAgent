@@ -449,7 +449,7 @@ async def graph_curation_agenda() -> str:
         return _not_ready()
     try:
         from .curation import agenda_summary, build_agenda
-        agenda = await build_agenda(graph)
+        agenda = await build_agenda(graph, graph_store_port.get().references)
         summary = agenda_summary(agenda)
         exemptions = agenda.pop("exemptions", [])
         return json.dumps({
@@ -458,7 +458,8 @@ async def graph_curation_agenda() -> str:
             "hint": "以下为治理事实（非指令）：弱边多为无证据的低置信抽取，"
             "可用 graph_remove_relation 归档或 graph_update_relation 补证据提升强度；"
             "疑似重复节点用 graph_merge_nodes 归并；歧义关系对照证据判断抽取噪声；"
-            "无价值的处置可以直接跳过。判定为误报/真实扇出/设计使然的议程项，"
+            "便签引用用 navigate_memory 核对原件，按当前便签修订编辑；目标和画像回各自模块更新。"
+            "误报可按类型（便签用 note_reference）"
             "用 graph_curation_exempt 登记豁免（signature 取该项的 exempt_signature 字段原样回传，"
             "系统不再将其列入议程）。" if summary else "本轮范围内无待治理事实，不代表全库没有其他待办。",
             **agenda,

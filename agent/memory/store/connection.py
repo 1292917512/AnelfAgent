@@ -318,6 +318,7 @@ class MemoryConnectionManager:
         """)
 
         await init_reference_index(db)
+        await self._ensure_column(db, "note_link_files", "parser", "INTEGER NOT NULL DEFAULT 1")
 
         # ---- FTS5 虚拟表（unicode61；内容为分词后文本，写路径手动同步） ----
         # 历史版本为 external-content + 触发器同步原文，unicode61 下中文整句

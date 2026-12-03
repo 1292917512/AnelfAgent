@@ -28,7 +28,7 @@ from core.log import log
 from core.sanitizer import truncate_middle
 
 from .cognee.query_scope import query_scope
-from .dated_recall import calendar_guide
+from .dated_recall import calendar_guide, calendar_window, include_calendar_sources
 from .embedding import Embedder
 from .evidence_followup import CANDIDATE_LIMIT, follow_evidence
 from .evidence_sources import review_sources
@@ -240,7 +240,8 @@ class MemoryRetriever:
             collect_evidence = probe_enabled and self._rerank_client is None and wants_evidence_followup(entity_scope)
             native_candidates: list[MemorySearchResult] = []
             evidence_candidates: list[MemorySearchResult] | None = (
-                [] if fire_probe and lookup_focus(entity_scope) and self._rerank_client is None else None)
+                [] if fire_probe and self._rerank_client is None and (lookup_focus(entity_scope) or collect_evidence
+                      or (probe_enabled and current_recall_policy(entity_scope).level == "deep")) else None)
 
             async def _complete_probe() -> None:
                 try:
@@ -450,6 +451,9 @@ class MemoryRetriever:
             # 关联扩展：沿标签网络发现一跳关联记忆（想到一件事 → 联想到相关的事）
             results = await optional(lambda: self._expand_associations(results, limit=k, extra_seeds=mention_tags), results)
 
+            if window := calendar_window(focus_query, latest_user_text(conversation)):
+                results = await optional(lambda: include_calendar_sources(self._store, window, entity_scope, results, k), results)
+
             if not results:
                 log("💾 统一搜索无结果，回退近期记忆", tag="思维")
                 pinned = await self._load_permanent_pins([])
@@ -477,10 +481,11 @@ class MemoryRetriever:
             if native_candidates and not plan.time_sensitive and wants_evidence_followup(entity_scope):
                 followed = await follow_evidence(
                     self._store, query, entity_scope, native_candidates, results, limit=k, deadline=deadline,
+                    lexical_sources=evidence_candidates,
                 )
                 if wants_evidence_followup(entity_scope):
                     results = followed
-            elif evidence_candidates and not plan.time_sensitive:
+            elif evidence_candidates and lookup_focus(entity_scope) and not plan.time_sensitive:
                 results = await review_sources(self._store, query, entity_scope, results, evidence_candidates,
                                                limit=k, deadline=deadline)
 
@@ -488,7 +493,7 @@ class MemoryRetriever:
             if (probe_enabled and not plan.time_sensitive and not wants_evidence_followup(entity_scope)
                     and policy.level == "deep" and not policy.tags and not any(h.note_references for h in results)):
                 results = await follow_evidence(self._store, query, entity_scope, results, results,
-                                                limit=k, deadline=deadline, explicit_only=True)
+                                                limit=k, deadline=deadline, explicit_only=True, lexical_sources=evidence_candidates)
 
             # 永久记忆置顶：主人教导/规则类记忆不参与打分竞争，每轮固定注入
             pinned = await self._load_permanent_pins(results)

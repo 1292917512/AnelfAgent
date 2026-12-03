@@ -7,11 +7,24 @@ from typing import TYPE_CHECKING, Any, Protocol
 if TYPE_CHECKING:
     from .embedding import Embedder
     from .memory_store import MemoryStore
+    from .navigation import MemoryNavigation
+    from .note_references import Reference
+
+
+class NavigationSources(Protocol):
+    """领域原件的只读端口。导航器不持有规划、技能、会话或 Web 的实现。"""
+
+    async def read(self, ref: Reference, scope: str) -> dict[str, Any] | None: ...
+    async def backlinks(self, targets: list[str], offset: int, limit: int) -> list[str]: ...
+    async def relation_messages(self, claims: list[dict[str, Any]]) -> list[str]: ...
 
 
 class MemoryHost(Protocol):
     @property
     def memory_store(self) -> MemoryStore | None: ...
+
+    @property
+    def memory_navigation(self) -> MemoryNavigation | None: ...
 
     @property
     def embedder(self) -> Embedder: ...

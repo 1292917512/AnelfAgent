@@ -40,6 +40,17 @@ def _runtime_fallback(fallback: Any) -> Callable:
 
 # ── 状态与统计 ─────────────────────────────────────────────────────
 
+@router.get("/navigation")
+async def navigate_memory(reference: str = Query(min_length=1, max_length=1024), offset: int = Query(0, ge=0),
+                          limit: int = Query(8, ge=1, le=16), chat_id: str | None = Query(None, max_length=128)) -> Dict[str, Any]:
+    try:
+        return await _mem_svc.navigate(reference, offset, limit, chat_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 @router.get("/health")
 @_runtime_fallback(_FALLBACK_ERROR)
 async def get_health_status() -> Dict[str, Any]:

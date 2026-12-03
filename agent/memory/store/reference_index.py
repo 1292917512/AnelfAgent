@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 
-from ..note_references import NoteCitation
+from ..note_references import NOTE_REFERENCE_VERSION, NoteCitation
 
 if TYPE_CHECKING:
     from .connection import MemoryConnectionManager
@@ -19,6 +19,11 @@ async def init_reference_index(db: aiosqlite.Connection) -> None:
         path TEXT NOT NULL,line INTEGER NOT NULL,section INTEGER NOT NULL,heading TEXT NOT NULL,target TEXT NOT NULL,
         PRIMARY KEY(path,line,target))""")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_note_target ON note_links(target,path,line)")
+    await db.execute("""CREATE TABLE IF NOT EXISTS note_reference_issues(
+        path TEXT NOT NULL,line INTEGER NOT NULL,target TEXT NOT NULL,reason TEXT NOT NULL,signature TEXT NOT NULL,
+        PRIMARY KEY(path,line,target))""")
+    await db.execute("""CREATE TRIGGER IF NOT EXISTS note_reference_issue_deleted AFTER DELETE ON note_links BEGIN
+        DELETE FROM note_reference_issues WHERE path=OLD.path AND line=OLD.line AND target=OLD.target; END""")
     await db.execute("""CREATE TRIGGER IF NOT EXISTS note_links_deleted AFTER DELETE ON files BEGIN
         DELETE FROM note_links WHERE path=OLD.path; DELETE FROM note_link_files WHERE path=OLD.path; END""")
     await db.execute("""CREATE TABLE IF NOT EXISTS memory_links(
@@ -48,7 +53,8 @@ async def replace_note_links(db: aiosqlite.Connection, path: str, revision: str,
     if links:
         await db.executemany("INSERT INTO note_links(path,line,section,heading,target) VALUES(?,?,?,?,?)",
                              [(path, l.line, l.section, l.heading, l.target) for l in links])
-    await db.execute("INSERT OR REPLACE INTO note_link_files VALUES(?,?)", (path, revision))
+    await db.execute("INSERT OR REPLACE INTO note_link_files(path,revision,parser) VALUES(?,?,?)",
+                     (path, revision, NOTE_REFERENCE_VERSION))
 
 
 class ReferenceIndex:
@@ -75,6 +81,49 @@ class ReferenceIndex:
             if row and row[0] == revision:
                 await replace_note_links(db, path, revision, links)
 
+    async def review_batch(self, limit: int) -> list[dict[str, Any]]:
+        """依 rowid 轮转一小批引用。后插入的引用、已检查的目标均会重新经过。"""
+        db = await self._conn.get_db()
+        cursor = await (await db.execute("SELECT value FROM schema_meta WHERE key='note_review_cursor'")).fetchone()
+        sql = """SELECT n.rowid AS cursor,n.path,n.line,n.target,f.revision FROM note_links n
+                 JOIN note_link_files f USING(path) WHERE n.rowid>? ORDER BY n.rowid LIMIT ?"""
+        rows = await (await db.execute(sql, (int(cursor[0]) if cursor else 0, limit))).fetchall()
+        if not rows and cursor:
+            rows = await (await db.execute(sql, (0, limit))).fetchall()
+        return [dict(row) for row in rows]
+
+    async def finish_review(self, batch: list[tuple[dict[str, Any], str | None, str]]) -> None:
+        if not batch:
+            return
+        db = await self._conn.get_db()
+        async with self._conn.tx(db):
+            for row, reason, signature in batch:
+                if reason is None:
+                    continue
+                key = (row["path"], row["line"], row["target"])
+                current = await (await db.execute("""SELECT 1 FROM note_links n JOIN note_link_files f USING(path)
+                    WHERE n.path=? AND line=? AND target=? AND revision=?""", (*key, row["revision"]))).fetchone()
+                if not current:
+                    continue
+                if reason:
+                    await db.execute("""INSERT INTO note_reference_issues VALUES(?,?,?,?,?)
+                        ON CONFLICT(path,line,target) DO UPDATE SET reason=excluded.reason,signature=excluded.signature
+                        WHERE signature!=excluded.signature""", (*key, reason, signature))
+                else:
+                    await db.execute("DELETE FROM note_reference_issues WHERE path=? AND line=? AND target=?", key)
+            await db.execute("INSERT OR REPLACE INTO schema_meta(key,value) VALUES('note_review_cursor',?)",
+                             (str(batch[-1][0]["cursor"]),))
+
+    async def issues(self, signatures: set[str] | None = None) -> list[dict[str, Any]]:
+        db = await self._conn.get_db()
+        rows = await (await db.execute("""SELECT i.path,i.line,n.heading,i.target,i.reason,f.revision,
+            i.signature AS exempt_signature FROM note_reference_issues i JOIN note_links n USING(path,line,target)
+            JOIN note_link_files f USING(path) WHERE NOT EXISTS(SELECT 1 FROM graph_curation_exemptions x
+                WHERE x.active=1 AND x.kind='note_reference' AND x.signature=i.signature)
+            AND (? IS NULL OR i.signature IN (SELECT value FROM json_each(?))) ORDER BY i.path,i.line,i.target LIMIT 10""",
+            (None if signatures is None else 1, json.dumps(sorted(signatures or ()))))).fetchall()
+        return [dict(row) for row in rows]
+
     async def has_routes(self, ids: list[int]) -> bool:
         if not ids:
             return False
@@ -82,6 +131,7 @@ class ReferenceIndex:
         keys = json.dumps(ids)
         row = await (await db.execute("""WITH seeds(id) AS (SELECT value FROM json_each(?))
             SELECT EXISTS(SELECT 1 FROM memory_links WHERE source IN seeds OR target IN seeds)
+                OR EXISTS(SELECT 1 FROM graph_edges WHERE source_memory_id IN seeds AND archived=0)
                 OR EXISTS(SELECT 1 FROM note_links WHERE target IN (SELECT 'mem:'||id FROM seeds))""", (keys,))).fetchone()
         return bool(row and row[0])
 
@@ -99,6 +149,18 @@ class ReferenceIndex:
         """, (json.dumps(ids),))).fetchall()
         return [r[0] for r in rows]
 
+    async def tag_members(self, tag: str, scope_tags: set[str], limit: int, offset: int) -> list[int]:
+        db = await self._conn.get_db()
+        rows = await (await db.execute("""WITH scope(value) AS (SELECT value FROM json_each(?))
+            SELECT id FROM memories WHERE importance>0 AND json_extract(metadata_json,'$.merged_into') IS NULL
+            AND EXISTS(SELECT 1 FROM json_each(tags_json) WHERE value=?)
+            AND (COALESCE(json_extract(metadata_json,'$.sensitivity'),'normal')='normal'
+                 OR (json_extract(metadata_json,'$.sensitivity') IN ('private','secret') AND EXISTS(
+                    SELECT 1 FROM json_each(tags_json) t WHERE t.value IN scope AND
+                      (t.value GLOB 'user:*' OR NOT EXISTS(SELECT 1 FROM json_each(tags_json) u WHERE u.value GLOB 'user:*')))))
+            ORDER BY id DESC LIMIT ? OFFSET ?""", (json.dumps(sorted(scope_tags)), tag, limit, offset))).fetchall()
+        return [row[0] for row in rows]
+
     async def related(self, ids: list[int], *, reverse: bool, limit: int, offset: int = 0) -> list[int]:
         source, target = ("target", "source") if reverse else ("source", "target")
         db = await self._conn.get_db()
@@ -109,7 +171,7 @@ class ReferenceIndex:
 
     async def citations(self, targets: list[str], *, path: str = "", section: int = 0,
                         excluded: tuple[str, ...] = (), limit: int = 24, offset: int = 0,
-                        typed_window: tuple[int, int] | None = None) -> list[dict[str, Any]]:
+                        typed_window: tuple[int, int] | None = None, evidence_only: bool = False) -> list[dict[str, Any]]:
         db = await self._conn.get_db()
         params: list[str | int]
         if path:
@@ -118,7 +180,8 @@ class ReferenceIndex:
                 predicate = "(n.path=? OR n.target IN (SELECT value FROM json_each(?)))"
                 params.append(json.dumps(targets))
             if typed_window:
-                predicate += " AND n.line BETWEEN ? AND ? AND n.target LIKE 'anelf-ref:%'"
+                predicate += (" AND n.line BETWEEN ? AND ? AND n.target LIKE 'anelf-ref:%' "
+                              "AND (n.target NOT LIKE 'anelf-ref:tag/%' OR n.target GLOB 'anelf-ref:tag/skill%3A*')")
                 params.extend(typed_window)
             if section:
                 predicate += " AND n.section=?"
@@ -127,6 +190,8 @@ class ReferenceIndex:
             predicate, params = "n.target IN (SELECT value FROM json_each(?))", [json.dumps(targets)]
         else:
             return []
+        if evidence_only:
+            predicate += " AND (n.target GLOB 'mem:*' OR n.target GLOB 'anelf-ref:relation/*')"
         rows = await (await db.execute(f"""SELECT n.*,f.hash AS revision FROM note_links n
             JOIN note_link_files k ON k.path=n.path JOIN files f ON f.path=k.path AND f.hash=k.revision
             WHERE {predicate} AND NOT EXISTS(SELECT 1 FROM json_each(?) d WHERE instr(n.path,d.value||'/')=1)
@@ -136,7 +201,7 @@ class ReferenceIndex:
     async def pending(self) -> bool:
         db = await self._conn.get_db()
         row = await (await db.execute("""SELECT EXISTS(SELECT 1 FROM files f LEFT JOIN note_link_files n ON n.path=f.path
-            WHERE f.path LIKE 'memory/%' AND (n.revision IS NULL OR n.revision!=f.hash))
+            WHERE f.path LIKE 'memory/%' AND (n.revision IS NULL OR n.revision!=f.hash OR n.parser!=?))
             OR EXISTS(SELECT 1 FROM memories WHERE id>(SELECT CAST(value AS INTEGER) FROM schema_meta
-            WHERE key='memory_link_cursor'))""")).fetchone()
+            WHERE key='memory_link_cursor'))""", (NOTE_REFERENCE_VERSION,))).fetchone()
         return bool(row and row[0])

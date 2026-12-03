@@ -1644,6 +1644,9 @@ class MemoryStore(BaseEntity):
         """按标签交集筛选记忆（返回包含所有指定标签的记忆）。"""
         return await self._search.search_by_tags(tags, limit)
 
+    async def short_event_window(self, start: date, end: date, limit: int = 3) -> list[MemoryEntry]:
+        return await self._search.short_event_window(start, end, limit)
+
     async def list_tag_page(
         self, tag: str, *, before_id: int = 0, limit: int = 20, include_archived: bool = False,
         activity_dates: tuple[date, date] | None = None,

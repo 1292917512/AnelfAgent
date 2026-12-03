@@ -1,3 +1,4 @@
+import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
 import { Input, Textarea } from "@/components/ui";
 import { Select } from "@/components/ui/Select";
 import { Switch } from "@/components/ui/Switch";
@@ -256,6 +257,8 @@ export function GoalsPanel() {
                     <Clock size={12} />{t("dueTime")}: {selectedGoal.due_time}
                   </span>}
                 </div>
+                <MemoryNavigationPanel key={selectedGoal.goal_id + selectedGoal.version}
+                  reference={`anelf-ref:goal/${encodeURIComponent(selectedGoal.goal_id)}`} />
                 {selectedGoal.steps.length > 0 ? (
                   <div className="space-y-1.5">
                     <span className="text-xs font-medium text-heading">{t("stepsLabel")} ({selectedGoal.steps.filter(s => s.status === "completed").length}/{selectedGoal.steps.length})</span>

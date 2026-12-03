@@ -682,6 +682,19 @@ class MemoryService:
             await store.delete_file(path)
         return {"ok": True}
 
+    async def navigate(self, reference: str, offset: int, limit: int, chat_id: str | None) -> dict[str, Any]:
+        from agent.memory.note_references import Reference
+        from services.chat import ChatService
+
+        ref = Reference.from_input(reference)
+        if ref is None:
+            raise ValueError("无效的记忆引用")
+        navigation = require_runtime().memory_navigation
+        if navigation is None:
+            raise RuntimeError("记忆导航尚未就绪")
+        scope = ChatService.scope_for_chat(chat_id) if chat_id else ""
+        return await navigation.read(ref, scope, offset=offset, limit=limit)
+
     async def get_health_status(self) -> Dict[str, Any]:
         """返回记忆系统综合健康状态。"""
         rt = require_runtime()

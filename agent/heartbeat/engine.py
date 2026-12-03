@@ -1012,6 +1012,10 @@ class HeartbeatEngine:
             from agent.memory.notes import get_memory_dir
 
             await sync_files(store, self.memory.embedder, get_memory_dir())
+            if self.memory.memory_navigation is not None:
+                from agent.memory.reference_review import review_note_references
+
+                await review_note_references(self.memory.memory_navigation)
         except Exception as exc:
             log(f"文件索引同步失败: {exc}", "DEBUG", tag="心跳")
 

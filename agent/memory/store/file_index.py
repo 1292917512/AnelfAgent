@@ -24,7 +24,7 @@ from core.text_passage import select_passage
 
 from ..memory_utils import pack_embedding, rank_embedding_blobs, unpack_embedding
 from ..note_navigation import current_note_chunks, note_passage
-from ..note_references import NoteCitation
+from ..note_references import NOTE_REFERENCE_VERSION, NoteCitation
 from ._shared import (
     build_fts_query,
     escape_like,
@@ -92,8 +92,8 @@ class FileIndexStore:
 
     async def get_file(self, path: str) -> Optional[Dict[str, Any]]:
         db = await self._conn.get_db()
-        cursor = await db.execute("SELECT f.*, n.revision AS link_revision FROM files f "
-                                  "LEFT JOIN note_link_files n ON n.path=f.path WHERE f.path=?", (path,))
+        cursor = await db.execute("SELECT f.*, CASE WHEN n.parser=? THEN n.revision END AS link_revision FROM files f "
+                                  "LEFT JOIN note_link_files n ON n.path=f.path WHERE f.path=?", (NOTE_REFERENCE_VERSION, path))
         row = await cursor.fetchone()
         if not row:
             return None

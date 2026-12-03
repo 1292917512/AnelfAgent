@@ -1,4 +1,21 @@
 {
+  "navigation": {
+    "tags": "标签",
+    "members": "使用这个标签的记忆",
+    "sourceChanged": "来源待复核",
+    "title": "原件与引用",
+    "back": "返回上个原件",
+    "earlier": "上一页",
+    "next": "下一页",
+    "unavailable": "当前无法读取这份原件。",
+    "partial": "部分引用仍在索引中。",
+    "incoming": "引用此处",
+    "outgoing": "指向的原件",
+    "relations": "已有关系",
+    "sources": "关联原件",
+    "open": "打开便签原文",
+    "empty": "本页没有关联引用。"
+  },
   "profileTimeline": "画像操作时间线",
   "profileTimelineHint": "记录启用后的真实操作；历史旧画像在首次修改时保留原文。AI 自主修订，无需逐条审核。",
   "memoryTimeline": "记忆操作时间线",

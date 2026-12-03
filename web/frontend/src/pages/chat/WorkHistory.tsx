@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { History } from "lucide-react";
 import { Button, Modal } from "@/components/ui";
 import { QueryError } from "@/components/common/AsyncState";
+import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
 import { chatApi } from "@/lib/api";
 
 export function WorkHistory({ chatId }: { chatId: string }) {
@@ -33,6 +34,7 @@ function Receipts({ chatId }: { chatId: string }) {
     <details key={record.row_id} className="rounded-md bg-secondary px-3 py-2 text-sm">
       <summary className="cursor-pointer">{new Date(record.timestamp * 1000).toLocaleString()} · {t(`workCoverage.${record.coverage}`)}</summary>
       <pre className="mt-2 whitespace-pre-wrap break-words text-xs">{record.summary}</pre>
+      {record.reference && <MemoryNavigationPanel reference={record.reference} chatId={chatId} />}
     </details>
   ))}</div>;
 }

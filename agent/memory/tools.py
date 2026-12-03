@@ -111,8 +111,7 @@ async def navigate_memory(reference: str, offset: int = 0, limit: int = 8) -> st
     deps = _deps()
     if not deps or deps.navigation is None:
         return _store_not_ready()
-    value = Reference("note", (reference,)).key if reference.startswith("memory/") else reference
-    ref = Reference.parse(value)
+    ref = Reference.from_input(reference)
     if ref is None or offset < 0:
         return tool_error("无效的记忆引用或分页位置", cause=ErrorCause.PARAM, retryable=False)
     try:
@@ -546,6 +545,7 @@ async def recall(
         node_keys = entity_node_keys(tag_list, entity_scope, adapter=_current_scope_adapter())
         # 遗忘层兜底与主检索并行：归档（可恢复）+ 墓碑（仅痕迹）统一打分
         diagnostics = RecallDiagnostics()
+        lexical_sources: list[MemorySearchResult] | None = [] if is_deep and not hard_tags and min_score == 0 else None
         results, forgotten = await asyncio.gather(
             federated_search(
                 store.search_unified(
@@ -553,7 +553,7 @@ async def recall(
                     query_vec=query_vec,
                     query_tags=tag_list,
                     limit=limit * pool_multiplier,
-                    tag_query=tag_query,
+                    tag_query=tag_query, evidence_candidates=lexical_sources,
                 ),
                 query=query,
                 client=get_cognee_client(),
@@ -586,6 +586,12 @@ async def recall(
         from core.conversation_scope import current_scope
 
         consumer_scope = current_scope()
+        if lexical_sources:
+            from .evidence_followup import follow_evidence
+
+            results = await follow_evidence(store, query, consumer_scope, results, results, limit=limit,
+                                            deadline=asyncio.get_running_loop().time() + 1.15,
+                                            explicit_only=True, lexical_sources=lexical_sources)
         deep_probe_hub.record(consumer_scope, results=results)
 
         items = [format_recall_result(r) for r in results]

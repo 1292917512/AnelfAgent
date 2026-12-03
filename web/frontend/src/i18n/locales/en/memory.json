@@ -1,4 +1,21 @@
 {
+  "navigation": {
+    "tags": "Tags",
+    "members": "Records with this tag",
+    "sourceChanged": "Source needs review",
+    "title": "Sources and references",
+    "back": "Previous source",
+    "earlier": "Previous page",
+    "next": "Next page",
+    "unavailable": "This source is unavailable here.",
+    "partial": "Some references are still being indexed.",
+    "incoming": "Referenced by",
+    "outgoing": "References",
+    "relations": "Recorded relations",
+    "sources": "Original sources",
+    "open": "Open original note",
+    "empty": "No references on this page."
+  },
   "profileTimeline": "Profile operation timeline",
   "profileTimelineHint": "Records operations after tracking was enabled. The first edit preserves the previous profile. AI revisions proceed autonomously.",
   "memoryTimeline": "Memory operation timeline",

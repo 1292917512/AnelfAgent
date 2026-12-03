@@ -8,12 +8,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, unquote
 
+from core.tags import etag_all
+
+NOTE_REFERENCE_VERSION = 2
+
 HEADING = re.compile(r"^(#{1,6})[ \t]+([^\n]+)", re.MULTILINE)
 MEMORY_REF = re.compile(r"(?<![A-Za-z0-9_])mem:([1-9][0-9]{0,18})(?![A-Za-z0-9_])")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _LINK = re.compile(r"\]\((anelf-ref:[^\s()<>]{1,1024})\)")
 _MAX_ID = (1 << 63) - 1
-_PARTS = {"goal": 1, "goal_step": 2, "skill": 1, "entity": 1, "profile": 1, "relation": 1,
+_PARTS = {"tag": 1, "goal": 1, "goal_step": 2, "skill": 1, "entity": 1, "profile": 1, "relation": 1,
           "note": 1, "work": 3, "message": 3, "task": 2}
 
 
@@ -33,6 +37,11 @@ class Reference:
         return "anelf-ref:" + self.kind + "/" + "/".join(quote(v, safe="") for v in self.parts)
 
     @classmethod
+    def from_input(cls, value: str) -> Reference | None:
+        """导航入口同时接受便签的受管路径和原件生成的引用。"""
+        return cls.parse(cls("note", (value,)).key if value.startswith("memory/") else value)
+
+    @classmethod
     def parse(cls, value: str) -> Reference | None:
         if value.startswith("mem:") and positive_id(value[4:]):
             return cls("memory", (value[4:],))
@@ -47,6 +56,8 @@ class Reference:
             return None
         if any(not p or len(p) > 384 or "\\" in p or p in (".", "..")
                or any(ord(c) < 32 or ord(c) == 127 for c in p) for p in parts):
+            return None
+        if kind == "entity" and not re.fullmatch(r"[a-z][a-z0-9_]*:\S.*", parts[0]):
             return None
         if kind == "relation" and not positive_id(parts[0]):
             return None
@@ -96,6 +107,11 @@ def note_citations(content: str) -> list[NoteCitation]:
         if HEADING.match(line):
             heading, section = line.strip()[:100], number
         refs = [m[0] for m in MEMORY_REF.finditer(line) if positive_id(m[1])]
+        for kind, value in etag_all(line):
+            if value:
+                key = Reference("tag", (f"{kind}:{value}",)).key
+                if Reference.parse(key):
+                    refs.append(key)
         for match in _LINK.finditer(line):
             ref = Reference.parse(match[1])
             if ref:

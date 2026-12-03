@@ -558,9 +558,9 @@ class GraphStore:
             raise RuntimeError("关系边写入后读取失败")
         return self._row_to_edge(row)
 
-    async def get_relation(self, edge_id: int) -> Optional[Dict[str, Any]]:
+    async def get_relation(self, edge_id: int, *, active_nodes: bool = False) -> Optional[Dict[str, Any]]:
         db = await self._conn.get_db()
-        return await self._fetch_relation(db, edge_id)
+        return await self._fetch_relation(db, edge_id, active_nodes=active_nodes)
 
     async def navigation_relations(self, *, memory_id: int = 0, node_key: str = "",
                                    limit: int = 8, offset: int = 0) -> list[Dict[str, Any]]:
@@ -582,10 +582,37 @@ class GraphStore:
         )).fetchall()
         return [self._row_to_edge(row) for row in rows]
 
-    async def _fetch_relation(self, db: Any, edge_id: int) -> Optional[Dict[str, Any]]:
+    async def source_chains(self, memory_id: int, limit: int = 4) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        """从原件找有方向的相邻两条边，遇到枢纽停止。每次邻接查询最多取 limit+1 个编号。"""
+        from .verification import current_source
+
+        db = await self._conn.get_db()
+        anchors = await (await db.execute("SELECT id FROM graph_edges WHERE source_memory_id=? LIMIT ?",
+                                          (memory_id, limit + 1))).fetchall()
+        if len(anchors) > limit:
+            return []
+        routes = []
+        for anchor_id, in anchors:
+            anchor = await self._fetch_relation(db, anchor_id, active_nodes=True)
+            if not anchor or not current_source(anchor):
+                continue
+            rows = await (await db.execute("""
+                SELECT id FROM (SELECT id FROM graph_edges WHERE subject_id=? AND id!=? LIMIT ?)
+                UNION SELECT id FROM (SELECT id FROM graph_edges WHERE object_id=? AND id!=? LIMIT ?)
+                LIMIT ?""", (anchor["object"]["id"], anchor_id, limit + 1,
+                             anchor["subject"]["id"], anchor_id, limit + 1, limit + 1))).fetchall()
+            if len(rows) > limit:
+                continue
+            for edge_id, in rows:
+                other = await self._fetch_relation(db, edge_id, active_nodes=True)
+                if other and current_source(other) and other["source_memory_id"] != memory_id:
+                    routes.append((anchor, other))
+        return routes
+
+    async def _fetch_relation(self, db: Any, edge_id: int, *, active_nodes: bool = False) -> Optional[Dict[str, Any]]:
         """在已持有的连接上读取单条边（tx 内嵌套读取专用，不重新取连接）。"""
         cursor = await db.execute(
-            f"{self._EDGE_SELECT} WHERE e.id=?", (edge_id,)
+            f"{self._EDGE_SELECT} WHERE e.id=?" + (" AND s.archived=0 AND o.archived=0" if active_nodes else ""), (edge_id,)
         )
         row = await cursor.fetchone()
         return self._row_to_edge(row) if row else None
@@ -1187,7 +1214,7 @@ class GraphStore:
     # ------------------------------------------------------------------
 
     _EXEMPTION_KINDS = frozenset((
-        "weak_edge", "stale_edge", "ambiguous_group", "duplicate_node", "hub_node",
+        "weak_edge", "stale_edge", "ambiguous_group", "duplicate_node", "hub_node", "note_reference",
     ))
 
     @staticmethod

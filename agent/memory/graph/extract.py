@@ -9,7 +9,6 @@ Cache effect: 使用既有心跳抽取和动态记忆通道，不改稳定前缀
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -18,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Dict, List
 from core.log import log
 
 from .store import GraphStore, parse_node_key
+from .verification import message_source_key
 
 if TYPE_CHECKING:
     from agent.memory.ports import RelationHost
@@ -195,10 +195,9 @@ async def store_relation_candidates(
         content = source.get("content", "")
         if source.get("role") != "user" or not isinstance(content, str) or cand["evidence"] not in content:
             continue
-        identity = json.dumps({"entity": entity_key, "id": source.get("id") or source.get("message_id"),
-                               "content": content}, ensure_ascii=False, sort_keys=True)
-        evidence_source = {"key": hashlib.sha256(identity.encode()).hexdigest(), "entity": entity_key,
-                           "message_id": source.get("id") or source.get("message_id"),
+        identity = source.get("id") or source.get("message_id")
+        evidence_source = {"key": message_source_key(entity_key, identity, content), "entity": entity_key,
+                           "message_id": identity,
                            "source_index": index, "role": "user", "quote": cand["evidence"]}
         try:
             await graph.add_relation(

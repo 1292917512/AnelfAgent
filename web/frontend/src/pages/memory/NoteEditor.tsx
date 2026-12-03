@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
 import { Save, RotateCcw } from "lucide-react";
 import { memoryApi } from "@/lib/api";
 import { useState } from "react";
@@ -27,6 +28,7 @@ export function NoteEditor(props: EditorProps) {
     {query.data && <div className="min-w-0 space-y-3">
       {Number.isSafeInteger(line) && <ReferencedLine line={line} content={query.data.content} />}
       <Editor key={path} {...props} source={query.data} />
+      <MemoryNavigationPanel key={path + query.data.revision} reference={path} />
     </div>}
   </AsyncState>;
 }
@@ -55,6 +57,7 @@ function Editor({ path, source, title, hint, placeholder }: EditorProps & { sour
       setDraft(null);
       void client.invalidateQueries({ queryKey: ["memoryFiles"] });
       void client.invalidateQueries({ queryKey: ["notes"] });
+      void client.invalidateQueries({ queryKey: ["memoryNavigation"] });
     },
     onError: () => { void client.invalidateQueries({ queryKey: ["note-content", path] }); },
   });

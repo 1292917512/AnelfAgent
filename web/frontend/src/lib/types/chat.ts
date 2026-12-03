@@ -22,6 +22,7 @@ export interface ChatMeta {
 // ── 聊天消息与分桶状态（chat-store） ──
 
 export interface WorkHistoryRecord {
+  reference?: string;
   row_id: number;
   timestamp: number;
   coverage: "observed" | "interrupted" | "summary";

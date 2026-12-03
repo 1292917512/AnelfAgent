@@ -58,10 +58,11 @@ async def test_factory_shares_state_and_finishes_wiring_before_publish(tmp_path,
     runtime = AgentRuntime(
         channel_manager=MagicMock(), pipeline=MagicMock(), char=MagicMock(),
         config=provider.mind, llm=MagicMock(), llm_manager=manager,
-        data_center=SimpleNamespace(conversation_data=conversation, everything_data=everything),
+        data_center=SimpleNamespace(conversation_data=conversation, everything_data=everything, sqlite=MagicMock()),
         memory_store=memory, embedder=embedder,
     )
     mind = factory.create_mind(runtime)
+    assert runtime.memory_navigation.store is memory
     runtime.mind, runtime.pfc = mind, mind.pfc
     runtime.assistant, runtime.workflow_engine = MagicMock(), MagicMock()
     monkeypatch.setattr("services.memory.require_runtime", lambda: runtime)

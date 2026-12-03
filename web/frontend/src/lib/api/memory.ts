@@ -12,7 +12,7 @@ import type {
   GraphEdge,
   GraphNode,
   GraphNodeDetail,
-  MemoryDocument, MemorySource, RecallTestResult,
+  MemoryDocument, MemoryNavigationPage, MemorySource, RecallTestResult,
   MemoryFileInfo, NoteSnapshot,
   MemoryIndexSyncResult,
   ProbeStatus,
@@ -20,6 +20,10 @@ import type {
 } from "@/lib/types";
 
 export const memoryApi = {
+  navigate: (reference: string, offset: number, chatId?: string, signal?: AbortSignal) =>
+    api.get<MemoryNavigationPage>("/memory/navigation", {
+      params: { reference, offset, chat_id: chatId }, signal, errorFeedback: "local",
+    }),
   health: () => api.get("/memory/health"),
   cognee: {
     status: () => api.get<CogneeStatus>("/memory/cognee/status"),

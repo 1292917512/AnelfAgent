@@ -148,8 +148,11 @@ async def format_memory_line(
         tail_parts.append("检索线索·尚未确认能回答所问事实")
     if prov.get("via_note"):
         tail_parts.append(f"由便签 {prov['via_note']} 引用")
+    if prov.get("via_relations"):
+        tail_parts.append("原图已核验的关系 " + " → ".join(prov["via_relations"]))
     if prov.get("via_memory"):
-        tail_parts.append(f"沿 {prov['via_memory']} 查得·关系待核对")
+        basis = "据两份原文核对因果" if prov.get("via_relations") else "关系待核对"
+        tail_parts.append(f"沿 {prov['via_memory']} 查得·{basis}")
         if prov.get("via_memory_date"):
             tail_parts.append(f"线索条目的日期 {prov['via_memory_date']} 归该条所述事件；本条只补充共有对象的事实。"
                               "跨条日期及次数待独立印证，只问原因时无需推算日期或次数")
@@ -195,6 +198,9 @@ def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
             provenance["note_section_line"] = line
     else:
         provenance = visible_provenance(result.provenance)
+        if result.provenance.get("associated"):
+            provenance.update({key: result.provenance[key] for key in ("via_memory", "via_relations", "via_memory_date")
+                               if key in result.provenance})
     return {
         **({"memory_id": int(reference.split(":", 1)[1])} if reference else {}),
         "evidence_kind": "graph_synthesis" if result.source == "cognee_graph" else

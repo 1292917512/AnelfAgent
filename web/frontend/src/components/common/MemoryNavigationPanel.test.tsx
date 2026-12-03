@@ -1,0 +1,35 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { AxiosHeaders } from "axios";
+import { MemoryRouter } from "react-router-dom";
+import { expect, it, vi } from "vitest";
+import i18n from "@/i18n";
+import { memoryApi } from "@/lib/api";
+import type { MemoryNavigationPage } from "@/lib/types";
+import { MemoryNavigationPanel } from "./MemoryNavigationPanel";
+
+it("reads on demand and follows typed sources, pages and the original line", async () => {
+  await i18n.changeLanguage("zh");
+  const get = vi.spyOn(memoryApi, "navigate").mockImplementation(async (reference, offset) => {
+    const data: MemoryNavigationPage = reference === "mem:18" ? { status: "unavailable" } : {
+      status: "available", reference, resource: { label: "Orchid" }, coverage: "indexed",
+      next_offset: offset ? null : 8, members: offset ? ["mem:18"] : ["mem:42"],
+      citations: offset ? [] : [{ direction: "incoming", path: "memory/topics/dock.md", line: 9, heading: "核验", target: reference }],
+    };
+    return { data, status: 200, statusText: "OK", headers: {}, config: { headers: new AxiosHeaders() } };
+  });
+  const user = userEvent.setup();
+  render(<MemoryRouter><QueryClientProvider client={new QueryClient()}>
+    <MemoryNavigationPanel reference="anelf-ref:tag/project%3Aorchid" chatId="dock" />
+  </QueryClientProvider></MemoryRouter>);
+  expect(get).not.toHaveBeenCalled();
+  await user.click(screen.getByText("原件与引用"));
+  expect((await screen.findByRole("link", { name: /dock.md:9/ })).getAttribute("href")).toContain("#L9");
+  await user.click(screen.getByRole("button", { name: "下一页" }));
+  await user.click(await screen.findByRole("button", { name: "mem:18" }));
+  expect(await screen.findByText("当前无法读取这份原件。")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "返回上个原件" }));
+  expect(await screen.findByRole("button", { name: "mem:18" })).toBeTruthy();
+  expect(get.mock.calls.map(call => call[2])).toEqual(expect.arrayContaining(["dock"]));
+});
