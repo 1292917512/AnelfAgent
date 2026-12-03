@@ -278,7 +278,7 @@ class MemoryNavigation:
         elif ref.kind == "skill":
             keys.append(Reference("tag", (f"skill:{ref.parts[0]}",)).key)
         result["citations"] = await self._citations(ref, keys, scope, window, resource.get("revision"))
-        incoming = await self.sources.backlinks(keys, offset, window.size + 1)
+        incoming = await self.sources.backlinks(keys, scope, offset, window.size + 1)
         result["cited_by"] = [key for key in window.take(incoming) if key != ref.key]
         if tags := resource.pop("tags", []):
             result["tags"] = [Reference("tag", (tag,)).key for tag in window.take(tags[offset:])]

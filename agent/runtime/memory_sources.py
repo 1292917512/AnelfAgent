@@ -14,6 +14,7 @@ from agent.memory.note_references import Reference, note_citations, positive_id
 from agent.memory.profiles import ProfileWriter
 from agent.messages import build_entity_scope, build_scope_id, parse_entity_scope
 from agent.planning.goals import find_goal, goal_index
+from agent.planning.references import citing_steps, step_sources
 from agent.runtime.skill_references import SkillReferences, skill_sources
 from agent.skills.skill_store import SkillStore
 from agent.storage.sqlite_backend import SqliteBackend
@@ -43,7 +44,7 @@ class DomainSources:
             if not isinstance(claim, dict) or claim.get("role") != "user":
                 continue
             entity, identifier = claim.get("entity"), claim.get("message_id")
-            if not isinstance(entity, str) or not positive_id(str(identifier)):
+            if not isinstance(entity, str) or not isinstance(identifier, (int, str)) or not positive_id(str(identifier)):
                 continue
             kind, _, value = entity.partition(":")
             scope = build_entity_scope(kind, "", value) if kind in ("user", "group") else entity
@@ -53,8 +54,13 @@ class DomainSources:
                 refs.append(Reference("message", (scope, str(row["id"]), digest)).key)
         return list(dict.fromkeys(refs))
 
-    async def backlinks(self, targets: list[str], offset: int, limit: int) -> list[str]:
-        return await asyncio.to_thread(self.skill_references.citing, targets, offset, limit)
+    async def backlinks(self, targets: list[str], scope: str, offset: int, limit: int) -> list[str]:
+        skills = await asyncio.to_thread(self.skill_references.citing, targets)
+        page = skills[offset:offset + limit]
+        if len(page) < limit:
+            tail = await citing_steps(self.store, targets, scope, max(0, offset - len(skills)), limit - len(page))
+            page.extend(tail)
+        return page
 
     async def read(self, ref: Reference, scope: str) -> dict[str, Any] | None:
         key = ref.parts[0]
@@ -68,8 +74,7 @@ class DomainSources:
                                               *(link.target for link in note_citations(goal.get("description") or ""))]}
             step = next((s for s in goal["steps"] if s["step_id"] == ref.parts[1]), None)
             if step:
-                links = note_citations("\n".join((step["content"], step["note"])))
-                return {"goal": key, "version": entry.version, **step, "source_references": [link.target for link in links]}
+                return {"goal": key, "version": entry.version, **step, "source_references": step_sources(step)}
             return None
         if ref.kind == "skill":
             if self.skills.normalize_name(key) != key:

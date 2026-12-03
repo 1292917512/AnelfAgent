@@ -381,6 +381,12 @@ async def test_goal_keeps_report_after_scoped_work_details_expire(library):
         assert view["resource"]["status"] == "pending" and "通知送达未知" in view["resource"]["note"]
         assert [(s["reference"], s["status"]) for s in view["sources"]] == [(report.key, "available"), (work.key, "unavailable")]
         assert "A-613" in view["sources"][0]["resource"]["excerpt"]
+        assert (await nav.read(report, scope))["cited_by"] == [step.key]
         assert [s["reference"] for s in (await nav.read(step, "another"))["sources"]] == [report.key]
+        tag = Reference("tag", ("project:港湾",))
+        await update_goal(store, entry, goal, expected_version=entry.version, step_id=step.parts[1],
+                          note="[专题](anelf-ref:tag/project:港湾)")
+        assert (await nav.read(tag, scope))["cited_by"] == [step.key]
+        assert (await nav.read(report, scope))["cited_by"] == []
     finally:
         await db.close()

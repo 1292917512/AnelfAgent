@@ -252,6 +252,7 @@ class MemoryConnectionManager:
             );
         """)
         await self._ensure_column(db, "memories_archive", "version", "INTEGER NOT NULL DEFAULT 1")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_mem_archive_source ON memories_archive(source)")
 
         # ---- 遗忘墓碑表（归档物理删除后的 gist 痕迹：仅存梗概与标签，不存向量） ----
         # 行数受 memory_tombstone_max_rows 硬上限约束（FIFO 淘汰最老），长期运行严格有界；

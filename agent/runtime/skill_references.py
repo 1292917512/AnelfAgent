@@ -21,7 +21,7 @@ class SkillReferences:
         self._incoming: dict[str, list[str]] = {}
         self._lock = Lock()
 
-    def citing(self, targets: list[str], offset: int, limit: int) -> list[str]:
+    def citing(self, targets: list[str]) -> list[str]:
         with self._lock:
             version = self.store.version
             if self._version != version:
@@ -31,5 +31,4 @@ class SkillReferences:
                     for key in skill_sources(skill):
                         incoming.setdefault(key, []).append(reference)
                 self._incoming, self._version = incoming, version
-            found = sorted({name for target in targets for name in self._incoming.get(target, ())})
-            return found[offset:offset + limit]
+            return sorted({name for target in targets for name in self._incoming.get(target, ())})

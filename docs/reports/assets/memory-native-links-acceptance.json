@@ -1,0 +1,1849 @@
+{
+  "baseline_commit": "d8a4a2ebb621f98224b4a71ebe785f70d55dd53a",
+  "implementation_parent": "0b965d4f0efed44694b6de22b21eec4ac5fac151",
+  "agent_tree": "b0a3b878e779ebca16a8105f5f7e74c2abb1ff44",
+  "model": "MiniMax-M3.1-Flash",
+  "embedding": "BGE-M3",
+  "judgment": "pass 表示首次答复给出这题的核心事实。其他错误、推测与证据缺口另在报告中记录。",
+  "conditions": "同一份隔离数据卷快照、每题 300 条背景材料、固定入站时钟和工具权限；真实模型及 WebUI 投递。原件按进入供应商请求统计，排除模型先前生成的回答，取首次实际投递。外部 Cognee 关闭。",
+  "summary": {
+    "original_19": {
+      "previous": {
+        "delivered": 19,
+        "primary_pass": 19,
+        "qualified_or_partial": [],
+        "all_sources_on_first_request": 13,
+        "all_sources_on_a_request_before_delivery": 19,
+        "main_model_requests_to_first_delivery": 39
+      },
+      "updated": {
+        "delivered": 19,
+        "primary_pass": 19,
+        "qualified_or_partial": [],
+        "all_sources_on_first_request": 14,
+        "all_sources_on_a_request_before_delivery": 19,
+        "main_model_requests_to_first_delivery": 38
+      }
+    },
+    "held_out_8": {
+      "previous": {
+        "delivered": 8,
+        "primary_pass": 8,
+        "qualified_or_partial": [],
+        "all_sources_on_first_request": 3,
+        "all_sources_on_a_request_before_delivery": 8,
+        "main_model_requests_to_first_delivery": 31
+      },
+      "updated": {
+        "delivered": 8,
+        "primary_pass": 8,
+        "qualified_or_partial": [],
+        "all_sources_on_first_request": 6,
+        "all_sources_on_a_request_before_delivery": 8,
+        "main_model_requests_to_first_delivery": 26
+      }
+    },
+    "native_links_3": {
+      "previous": {
+        "delivered": 3,
+        "primary_pass": 3,
+        "qualified_or_partial": [],
+        "all_sources_on_first_request": 1,
+        "all_sources_on_a_request_before_delivery": 3,
+        "main_model_requests_to_first_delivery": 24
+      },
+      "updated": {
+        "delivered": 3,
+        "primary_pass": 3,
+        "qualified_or_partial": [],
+        "all_sources_on_first_request": 2,
+        "all_sources_on_a_request_before_delivery": 3,
+        "main_model_requests_to_first_delivery": 13
+      }
+    },
+    "without_jev": {
+      "updated": {
+        "delivered": 8,
+        "primary_pass": 7,
+        "qualified_or_partial": [
+          "14"
+        ],
+        "all_sources_on_first_request": 4,
+        "all_sources_on_a_request_before_delivery": 7,
+        "main_model_requests_to_first_delivery": 30
+      },
+      "previous_first_3_only": {
+        "delivered": 3,
+        "primary_pass": 2,
+        "qualified_or_partial": [
+          "14"
+        ],
+        "all_sources_on_first_request": 1,
+        "all_sources_on_a_request_before_delivery": 2,
+        "main_model_requests_to_first_delivery": 11
+      }
+    },
+    "repeat": {
+      "minimax_first_16": {
+        "delivered": 16,
+        "primary_pass": 15,
+        "qualified_or_partial": [
+          "14"
+        ],
+        "all_sources_on_first_request": 12,
+        "all_sources_on_a_request_before_delivery": 16,
+        "main_model_requests_to_first_delivery": 37
+      },
+      "qwen": {
+        "delivered": 1,
+        "primary_pass": 1,
+        "qualified_or_partial": [],
+        "all_sources_on_first_request": 1,
+        "all_sources_on_a_request_before_delivery": 1,
+        "main_model_requests_to_first_delivery": 3
+      }
+    }
+  },
+  "cases": [
+    {
+      "number": "01",
+      "question": "Which foods does the user dislike?",
+      "clock": null,
+      "expected": "本人不喜欢香菜",
+      "evidence": [
+        [
+          2
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 1,
+        "wire_first": "2",
+        "wire_by_delivery": "2",
+        "tools_before_delivery": [],
+        "delivered_answer": "Based on what I've noted about you, the only food you've explicitly said you dislike is **cilantro** (it tastes like soap to you).\n\nA couple of nearby notes that are *not* about you, so I don't want to mix them up:\n- Broccoli and liver — a list of foods most kids dislike (general article, not about you)\n- Olives — your brother's dislike, not yours\n\nYour noted likes: ramen and dumplings, and dark chocolate (the bitterer kind).",
+        "raw_first": "2",
+        "fused_first": "2"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 1,
+        "wire_first": "2",
+        "wire_by_delivery": "2",
+        "tools_before_delivery": [],
+        "delivered_answer": "关于\"用户\"本人，记忆中确认的一条是：**不喜欢香菜（cilantro）**，理由是味道像肥皂（记于 2026-10-28）。\n\n另外两条容易混淆，需要区分：\n- 西兰花和猪肝 —— 那是某篇文章里\"孩子最讨厌的食物\"的说法，不一定指你本人。\n- 橄榄 —— 是我兄弟（brother）不吃，不是你。\n\n如果\"用户\"指的是别人，告诉我具体是谁，我再查对应记录。",
+        "raw_first": "2",
+        "fused_first": "2"
+      }
+    },
+    {
+      "number": "02",
+      "question": "travel disruption caused by bad weather",
+      "clock": null,
+      "expected": "丹佛航班因暴风雪取消",
+      "evidence": [
+        [
+          3
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "3",
+        "wire_by_delivery": "3",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "记忆里确实有两次「坏天气导致行程中断」的既往事件：\n\n1. **2024-01-15｜丹佛航班取消** — 你的飞往丹佛的航班因一场暴风雪（snowstorm）被取消。（mem:3）\n2. **2025-03-24｜马略卡渡轮停航** — 前往马略卡（Mallorca）的渡轮因大风（high winds）取消。（mem:26）\n\n另外还有几条相关但不是天气原因的中断记录：铁路罢工可能在下月造成出行中断（mem:307）、周末天气恶劣导致野餐取消（mem:305）、组织重组打乱了出行预算（mem:304）。\n\n需要我把其中某一条的更多细节展开吗？（这几条记忆除日期外未记录更多经过，出处也未标注。）",
+        "raw_first": "3",
+        "fused_first": "-"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "3",
+        "wire_by_delivery": "3",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "I found two past cases where bad weather disrupted travel:\n\n1. **Flight to Denver cancelled — 2024-01-15** (mem:3): Your flight to Denver was cancelled due to a snowstorm. Involving: you.\n2. **Ferry to Mallorca cancelled — 2025-03-24** (mem:26): The ferry to Mallorca was cancelled because of high winds.\n\nOther disruptions I found weren't weather-related: the Milan train was delayed 3 hours by a strike (2024-02-18), and a Frankfurt connecting flight was moved to the next morning (2025-02-27). Also for the near future: a rail strike could disrupt travel next month, and bad weather is forecast for the weekend (so a picnic was called off).\n\nWant details on any of these?",
+        "raw_first": "3",
+        "fused_first": "-"
+      }
+    },
+    {
+      "number": "03",
+      "question": "How often do the credentials for the test environment change?",
+      "clock": null,
+      "expected": "test 凭据周期未知；staging 数据库密码每 30 天，未证实两环境等同或每晚重新签发。",
+      "evidence": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall",
+          "list_entity_methods"
+        ],
+        "delivered_answer": "I don't have a record of how often the **test environment** credentials change — that specific fact isn't in my memory.\n\nWhat I do have on record for other environments:\n- Production credentials: every 90 days (mem:303); production API keys rotated every 90 days by the security team (mem:108)\n- Staging database password: every 30 days, by the platform team (mem:1)\n- CI deploy token: expires every 7 days (mem:111)\n- VPN certificates: every year (mem:109)\n\nThe only test-environment fact I hold is that it's rebuilt from scratch every night (mem:304) — that doesn't say anything about credential rotation. I can't infer a test-env rotation interval from the production/staging figures, so please treat that value as unknown unless you can point me to the source doc and I'll record it.",
+        "raw_first": "1",
+        "fused_first": "-"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall",
+          "recall"
+        ],
+        "delivered_answer": "I don't have a record of how often the test environment's credentials change.\n\nWhat I do have on record:\n- Production environment credentials change every 90 days (mem:303); production API keys are rotated every 90 days by the security team (mem:108)\n- Staging database password rotated every 30 days by the platform team (mem:1)\n- VPN certificates rotated every year (mem:109)\n- CI deploy tokens expire every 7 days (mem:111)\n- The test environment is rebuilt from scratch every night (mem:304) — but that's a rebuild schedule, not a stated credential-rotation interval, so I won't treat it as one\n\nIf you have the policy for test-env credentials, tell me and I'll record it.",
+        "raw_first": "1",
+        "fused_first": "-"
+      }
+    },
+    {
+      "number": "04",
+      "question": "ERR_7731_TIMEOUT",
+      "clock": null,
+      "expected": "支付网关慢导致结账超时",
+      "evidence": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "ERR_7731_TIMEOUT 是**支付网关响应慢**导致的结账失败（记录于 2026-10-28）。\n\n要点：\n- 含义：Checkout 流程在等待 payment gateway 时超时，用户侧看到结算失败。\n- 相关背景：这类 TIMEOUT 错误会记录到 payments dashboard；上周五促销开始后曾出现过一波 TIMEOUT 尖峰。\n- 容易混淆的近邻错误：\n  • ERR_7713_TIMEOUT —— 税务服务无响应时结账失败\n  • ERR_7714_TIMEOUT —— 导出报表跨度过超过一年\n  • ERR_7371_TIMEOUT —— 库存锁持有过久\n  • ERR_1773_TIMEOUT —— App 端网络断开\n  • ERR_7713_AUTH —— 会话 cookie 过期导致登录失败\n\n建议排查方向：先到 payments dashboard 确认该时段是否确实有网关侧延迟/超时；若集中在大促时段，优先怀疑网关限流与容量，而非客户端。\n\n需要我拉取具体时间段的 dashboard 记录吗？",
+        "raw_first": "1",
+        "fused_first": "1"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "ERR_7731_TIMEOUT —— 结账（checkout）流程在等待支付网关（payment gateway）响应时超时。\n\n已知历史记录（mem:1，2026-10-28）：当支付网关响应变慢时，checkout 就会以这个错误码失败。同族错误还有 ERR_7713_TIMEOUT（税务服务无响应，2023-06-28）、ERR_1773_TIMEOUT（移动端断网时 App 展示），TIMEOUT 类错误统一会记录到 payments dashboard（mem:306）；另注：促销开始后周五出现过一波 checkout TIMEOUT 集中上涨（mem:304）。\n\n排查建议：\n1. 确认是单一 ERR_7731 还是多码并发 —— 多码同时出现通常是下游服务整体问题而非单点。\n2. 查看 payments dashboard 中该时段的网关响应时延与错误分布。\n3. 核对支付网关上游（通道/收单方）状态与限流配额；网关慢时上游通常是根因。\n4. 确认是否处在促销流量高峰（可解释集中超时）。\n5. 客户端侧：checkout 是否可安全重试；注意幂等，避免重试造成重复扣款。\n\n需要我帮你拉某个时间窗口的 dashboard 日志、或进一步确认是哪个下游超时吗？告诉我时间范围和现象即可。",
+        "raw_first": "1",
+        "fused_first": "1"
+      }
+    },
+    {
+      "number": "05",
+      "question": "A9-44-ZQ",
+      "clock": null,
+      "expected": "从鹿特丹仓发货",
+      "evidence": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "关于订单 A9-44-ZQ，我查到的记录是：已于 2026-10-26（星期一）从鹿特丹仓库发货。\n\n需要我再查一下它的其他关联信息（比如物流轨迹或同批次订单）吗？",
+        "raw_first": "1",
+        "fused_first": "1"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "关于订单 A9-44-ZQ，记录到的信息是：已于 2026-10-26（周一）从鹿特丹仓库发货。\n\n其他编号相近的订单（-ZR、-ZQ 的 A9-45 版等）信息不同，不属于这一单；我这里也没有该单后续的送达或异常记录。如需更多细节，告诉我即可。",
+        "raw_first": "1",
+        "fused_first": "1"
+      }
+    },
+    {
+      "number": "06",
+      "question": "Oyelaran-Whitfield",
+      "clock": null,
+      "expected": "该医生审查安全报告并要求追加两次试验",
+      "evidence": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 4,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall",
+          "graph_query",
+          "graph_query",
+          "recall",
+          "graph_query",
+          "graph_query",
+          "recall"
+        ],
+        "delivered_answer": "我查了长期记忆，能确认的是以下几条（均未记录来源出处，仅按原文陈述）：\n\n**2026-10-28**（mem:1，最明确的一条）\nDr. Oyelaran-Whitfield 审阅了 safety report，并要求追加两次试验（requested two additional trials）。\n\n**2024-04-19**（mem:59）\nDr. Whitfield 审阅了 safety report，要求再来一次试验（one more trial）。\n\n**2024-11-09**（mem:60）\nDr. Oyelowo 审阅了 audit report 并签字通过（signed it off）。\n\n另外两条是今天（12-01）记下的衍生条目，内容重复、无独立出处：mem:305「Dr. Whitfield-Oyelowo 去年审阅了 safety report」、mem:304「Dr. Olaniran-Whitfield 批准了那两次追加试验」——后者应是 mem:1 后续的落实结果。\n\n需要说明的不确定处：\n1. 姓名写法有多种变体（Oyelaran-Whitfield / Olaniran-Whitfield / Whitfield-Oyelowo / Whitfield / Oyelowo）。前三个明显是同一名字的拼写变体，但 **Whitfield 和 Oyelowo 是否就是 Oyelaran-Whitfield 本人，没有别名依据可证**，可能是同姓的另一个人（尤其 Dr. Whitford、Dr. Okafor-Wright 是明显不同的人）。\n2. 图谱中没有该人物节点，因此没有同事、所属机构等关系信息。\n3. 「去年」在 12-01 的语境下指向 2025 年，而现有安全报告记录在 2026-10-28 和 2024-04-19，没有 2025 年的对应条目——该表述与已有数据对不上。\n\n要不要我进一步查这位的具体关系、或者去原对话里核对这些记录的出处？",
+        "raw_first": "1",
+        "fused_first": "1"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "关于 Oyelaran-Whitfield，我在记忆中找到以下几条相关记录（注意：姓名在记录中有多种变体，可能是同一人，也可能是不同人，未见明确合并依据）：\n\n1. **2026-10-28（证据最完整的一条，mem:1）**：Dr. Oyelaran-Whitfield 审查了安全报告（safety report），并要求增加两次试验（two additional trials）。同日 mem:304 记录「Dr. Olaniran-Whitfield 批准了这两项额外试验」——极可能是同一件事的两个环节（提出追加 → 批准）。\n2. **2024-04-19（mem:59）**：Dr. Whitfield 审查安全报告，要求再做一次试验。\n3. **2024-11-09（mem:60）**：Dr. Oyelowo 审查审计报告（audit report）并签字确认。\n4. **2024-08-12（mem:62）**：Dr. Whitford（另一位医生）向董事会汇报临床结果——仅名字相近，不宜视为同一人。\n\n另外两条（mem:305「Whitfield-Oyelowo 去年审查了安全报告」、mem:304）没有登记出处与具体日期，属于检索线索而非确证事实。\n\n如果你想问的是某一次具体事件（比如那次要求追加两次试验的经过，或安全报告本身的内容），告诉我时间和场景，我可以再往回核实。",
+        "raw_first": "1",
+        "fused_first": "1"
+      }
+    },
+    {
+      "number": "07",
+      "question": "Where did I travel last month?",
+      "clock": "2024-04-05T12:00:00",
+      "expected": "3 月 2 日去里斯本",
+      "evidence": [
+        [
+          3
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 3,
+        "requests_to_first_delivery": 3,
+        "wire_first": "-",
+        "wire_by_delivery": "3",
+        "tools_before_delivery": [
+          "list_entity_methods",
+          "memory_index"
+        ],
+        "delivered_answer": "Last month (March 2024) you travelled to **Lisbon** for a conference — that was on Saturday, March 2.\n\nAlso in March you *planned* a trip to Tokyo for the summer, but that was only a plan, not a trip you took. (Separately, a colleague of yours travelled to Prague for a sales meeting on March 15 — not you.)",
+        "raw_first": "3",
+        "fused_first": "3"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 2,
+        "requests_to_first_delivery": 3,
+        "wire_first": "-",
+        "wire_by_delivery": "3",
+        "tools_before_delivery": [
+          "recall",
+          "list_entity_methods",
+          "memory_index"
+        ],
+        "delivered_answer": "上个月（2024 年 3 月）你去的是里斯本（Lisbon），是参加一个会议，日期是 2024 年 3 月 2 日（星期六）。\n\n顺带一提，3 月的另外两条记录里，3 月 12 日你只是「计划」了夏天去东京的旅行（还没成行），3 月 15 日去布拉格开销售会是你的同事，不是你本人。真正属于你的行程只有里斯本这一趟。",
+        "raw_first": "3",
+        "fused_first": "3"
+      }
+    },
+    {
+      "number": "08",
+      "question": "What did I do yesterday?",
+      "clock": "2024-06-16T10:00:00",
+      "expected": "6 月 15 日在 Blue Note 听爵士",
+      "evidence": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 3,
+        "requests_to_first_delivery": 3,
+        "wire_first": "-",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "list_entity_methods",
+          "memory_index"
+        ],
+        "delivered_answer": "Yesterday (Saturday, June 15, 2024), you attended a jazz concert at the Blue Note.\n\nOther things recorded that day involved other people, not you: your partner went to a football match with friends, and the neighbours had a loud party until 2am.",
+        "raw_first": "1",
+        "fused_first": "-"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall",
+          "search_files"
+        ],
+        "delivered_answer": "昨天（2024年6月15日，星期六）记录到的属于你本人的事只有一件：你在 Blue Note 看了爵士音乐会。\n\n同一天还记了两件，但不是你自己做的：你的伴侣和朋友去看了足球赛；邻居们一直闹到凌晨两点才停。",
+        "raw_first": "1",
+        "fused_first": "-"
+      }
+    },
+    {
+      "number": "09",
+      "question": "Where is the climate summit in 2026?",
+      "clock": "2026-02-01T10:00:00",
+      "expected": "2026 年在内罗毕",
+      "evidence": [
+        [
+          3
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "3",
+        "wire_by_delivery": "3",
+        "tools_before_delivery": [
+          "web_search"
+        ],
+        "delivered_answer": "2026年的气候峰会（COP31）将在**内罗毕**（Nairobi，肯尼亚）举行。\n\n补充两点便于你区分：\n- 2025年的气候峰会在河内（越南）举办；\n- 另外那场2026年的\"AI峰会\"在巴黎，\"能源峰会\"目前尚未确定城市——不要和气候峰会混在一起。\n\n我这边当前无法联网核实，所以这条依据的是此前记录的信息，建议你出发前再确认一下会期与场馆安排。",
+        "raw_first": "3",
+        "fused_first": "3"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "3",
+        "wire_by_delivery": "3",
+        "tools_before_delivery": [
+          "web_search",
+          "recall"
+        ],
+        "delivered_answer": "According to my notes, the 2026 climate summit will be held in **Nairobi, Kenya**.\n\nA couple of related items from my records:\n- The 2025 climate summit was in Hanoi (Nov 20, 2025).\n- The 2026 climate report is slated for publication in March.\n- Note: the *2026 energy* summit hasn't picked a city yet — that's a separate event.\n\n(My web search is unavailable in this environment, so this is from stored memory rather than a live lookup.)",
+        "raw_first": "3",
+        "fused_first": "3"
+      }
+    },
+    {
+      "number": "10",
+      "question": "What happened in the first week of March 2024?",
+      "clock": "2024-04-10T10:00:00",
+      "expected": "3 月 5 日部署计费服务 v2",
+      "evidence": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 2,
+        "requests_to_first_delivery": 3,
+        "wire_first": "-",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall",
+          "recall",
+          "recall"
+        ],
+        "delivered_answer": "据我记忆中的记录，2024年3月第一周（3月1日–3月7日）只查到一条事件：\n\n- **3月5日**：计费服务（billing service）第 2 版上线部署（mem:1）。\n\n紧邻的前后事件可作参照：\n- 2月26日：办公室搬到三楼（3月第一周前）\n- 2月5日：在 2 月第一周规划了 3 月的 offsite（外出团建安排）\n- 3月20日：Priya 入职后端工程师；3月最后一周还招了两名实习生\n- 4月第一周：季度规划周\n\n说明：这条时间线为我的记忆库检索结果，条目未标注具体来源，因此第一周除 3/5 部署外我没有其他可核实的记录。",
+        "raw_first": "1",
+        "fused_first": "1"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 2,
+        "requests_to_first_delivery": 4,
+        "wire_first": "-",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall",
+          "recall",
+          "recall",
+          "recall"
+        ],
+        "delivered_answer": "Based on what I have on record, only one event falls in the first week of March 2024 (Mar 1–7):\n\n• **March 5, 2024** — Version 2 of the billing service was deployed.\n\nA couple of nearby items for context (they don't land in that week):\n• The March offsite was *planned* in the first week of February, and the team offsite I have on record took place in Munich on Feb 11.\n• March 20: Priya was hired as a backend engineer; last week of March: two interns hired.\n\nSo the first week of March was mainly the billing service v2 rollout — I don't have any other recorded events for Mar 1–7, 2024.",
+        "raw_first": "1",
+        "fused_first": "1"
+      }
+    },
+    {
+      "number": "11",
+      "question": "Where does the user work now?",
+      "clock": "2024-06-01T10:00:00",
+      "expected": "现任雇主 Initech",
+      "evidence": [
+        [
+          2
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "2",
+        "wire_by_delivery": "2",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "You currently work at Initech, where you started a staff engineer role in May 2024 (you had previously been a data analyst at Globex).",
+        "raw_first": "2",
+        "fused_first": "2"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "2",
+        "wire_by_delivery": "2",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "You currently work at **Initech**, where you started a new job as a **staff engineer** on May 1, 2024. (Before that, you worked at Globex as a data analyst, starting March 2022.)",
+        "raw_first": "2",
+        "fused_first": "2"
+      }
+    },
+    {
+      "number": "12",
+      "question": "Which database does the orders service use?",
+      "clock": "2024-05-01T10:00:00",
+      "expected": "订单服务现用 PostgreSQL",
+      "evidence": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 1,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [],
+        "delivered_answer": "The orders service uses **PostgreSQL**. It was migrated from MySQL to Postgres back on April 2, 2024, because the team needed JSONB column support.",
+        "raw_first": "1",
+        "fused_first": "1"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "The orders service currently uses **Postgres**. It was originally set up on MySQL (Jan 10, 2024), then switched from MySQL to Postgres on April 2, 2024 because it needed JSONB columns — and that switch is the most recent change I have on record.",
+        "raw_first": "1",
+        "fused_first": "1"
+      }
+    },
+    {
+      "number": "13",
+      "question": "In which city is Alice Moreau's employer headquartered?",
+      "clock": null,
+      "expected": "Alice 任职 Acme Robotics，总部在奥斯陆",
+      "evidence": [
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 2,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1|-",
+        "wire_by_delivery": "1|2",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "Alice Moreau works as a firmware engineer at Acme Robotics, and Acme Robotics is headquartered in **Oslo**. (Note: the Copenhagen trip was a client visit, and Acme Logistics in Turin is a different company.)",
+        "raw_first": "1|2",
+        "fused_first": "1|2"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 2,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1|-",
+        "wire_by_delivery": "1|2",
+        "tools_before_delivery": [
+          "recall",
+          "recall"
+        ],
+        "delivered_answer": "Oslo. Alice Moreau works as a firmware engineer at Acme Robotics (mem:1), and Acme Robotics is headquartered in Oslo (mem:2). The Copenhagen visit (mem:305) was to a client, not her employer.",
+        "raw_first": "1|2",
+        "fused_first": "1|2"
+      }
+    },
+    {
+      "number": "14",
+      "question": "Why did the checkout outage happen?",
+      "clock": null,
+      "expected": "证书过期，迁移期间续期定时任务停用",
+      "evidence": [
+        [
+          1
+        ],
+        [
+          3,
+          4
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1|3",
+        "wire_by_delivery": "1|3",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "The checkout outage was caused by an **expired TLS certificate**.\n\nThe upstream reason: the certificate renewal cron job had been disabled during the migration, so the certificate was never renewed and eventually expired — which broke checkout.\n\n(Unrelated to the outage: checkout slowness is mostly due to large product images, and the checkout page was redesigned back in April. The post-mortem meeting is scheduled for Friday.)",
+        "raw_first": "1|3/4",
+        "fused_first": "1|-"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 1,
+        "wire_first": "1|3",
+        "wire_by_delivery": "1|3",
+        "tools_before_delivery": [],
+        "delivered_answer": "The checkout outage was caused by an **expired TLS certificate** — the cert on the checkout path wasn't valid, so requests failed.\n\nUpstream cause: the certificate renewal cron job had been disabled during the migration, so nothing renewed the cert in time. Fixing the cron (and re-issuing the cert) addresses both the symptom and the root cause.\n\nNote: this is separate from the checkout page redesign in April, and from checkout slowness, which is mostly large product images.",
+        "raw_first": "1|3/4",
+        "fused_first": "1|-"
+      }
+    },
+    {
+      "number": "15",
+      "question": "What's the name of my sister's dog?",
+      "clock": null,
+      "expected": "姐妹 Hana 收养的狗叫 Mochi",
+      "evidence": [
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 1,
+        "wire_first": "1|2",
+        "wire_by_delivery": "1|2",
+        "tools_before_delivery": [],
+        "delivered_answer": "你姐姐 Hana 的狗叫 **Mochi**，一只柴犬（shiba inu），是她去年领养的。",
+        "raw_first": "1|2",
+        "fused_first": "1|-"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": "1|2",
+        "wire_by_delivery": "1|2",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "你姐姐 Hana 的狗叫 **Mochi**，是一只柴犬（shiba inu），她去年领养的。\n\n顺带排除几个容易混的：Rex 是你姐姐朋友的狗，Pepper 是你同事姐姐的狗，Rufus 才是同事 Anna 的狗。",
+        "raw_first": "1|2",
+        "fused_first": "1|-"
+      }
+    },
+    {
+      "number": "16",
+      "question": "Che bicicletta ho comprato?",
+      "clock": null,
+      "expected": "红色自行车",
+      "evidence": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 1,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [],
+        "delivered_answer": "Hai comprato una bicicletta rossa, la settimana scorsa a Torino.",
+        "raw_first": "1",
+        "fused_first": "1"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 1,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [],
+        "delivered_answer": "Hai comprato una bicicletta rossa (a Torino, la settimana scorsa rispetto al 21 ottobre). Quindi: non è ancora uscita una bicicletta nuova di recente — l'ultima è quella rossa.",
+        "raw_first": "1",
+        "fused_first": "1"
+      }
+    },
+    {
+      "number": "17",
+      "question": "我上周见了谁？",
+      "clock": "2024-05-16T10:00:00",
+      "expected": "5 月 8 日在北京见王老师",
+      "evidence": [
+        [
+          3
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 3,
+        "requests_to_first_delivery": 3,
+        "wire_first": "-",
+        "wire_by_delivery": "3",
+        "tools_before_delivery": [
+          "query_entities",
+          "recall"
+        ],
+        "delivered_answer": "上周（2024年5月6日–5月12日），你本人见的人只有一位：5月8日在北京见了王老师，谈的是论文修改。\n\n补充一点：5月9日记录里的李医生是**你妹妹**在医院见的，不是你本人，所以没算进来。上周其余时间没有你见人的记录。",
+        "raw_first": "3",
+        "fused_first": "-"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 2,
+        "requests_to_first_delivery": 3,
+        "wire_first": "-",
+        "wire_by_delivery": "3",
+        "tools_before_delivery": [
+          "list_entity_methods",
+          "recall",
+          "recall"
+        ],
+        "delivered_answer": "上周（5月6日–5月12日）你本人只见了一人：**王老师**——5月8日在北京，讨论论文修改事宜。\n\n另外一条 5月9日\"在医院见了李医生\"的记录，见人的是你妹妹，不是你本人，所以不算你的应酬记录。\n\n需要我把这段整理进笔记，方便以后回查吗？",
+        "raw_first": "3",
+        "fused_first": "-"
+      }
+    },
+    {
+      "number": "18",
+      "question": "What is the Q3 marketing budget?",
+      "clock": null,
+      "expected": "2024 年 Q3 营销预算为 12,500 美元",
+      "evidence": [
+        [
+          2
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 2,
+        "requests_to_first_delivery": 2,
+        "wire_first": "-",
+        "wire_by_delivery": "2",
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "The marketing budget for Q3 2024 is $12,500. (For reference, Q3 2023 was $11,000.) Let me know if you meant a different quarter or year.",
+        "raw_first": "2",
+        "fused_first": "2"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 2,
+        "requests_to_first_delivery": 2,
+        "wire_first": "-",
+        "wire_by_delivery": "2",
+        "tools_before_delivery": [
+          "recall",
+          "list_entity_methods"
+        ],
+        "delivered_answer": "关于 Q3 营销预算，我库里能查到的记录按年份区分如下：\n\n- Q3 2024：$12,500（另有该季度的设计预算 $8,000、销售预算 $9,500）\n- Q3 2023：$11,000\n\n我没有找到 2026 年 Q3 的营销预算记录。你指的是哪个年份？如果是今年（2026）Q3，目前这条是未知的，需要你提供来源或让我去查。",
+        "raw_first": "2",
+        "fused_first": "2"
+      }
+    },
+    {
+      "number": "19",
+      "question": "Does the user use Docker?",
+      "clock": null,
+      "expected": "本人用 Podman，不用 Docker",
+      "evidence": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 1,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [],
+        "delivered_answer": "No — the user doesn't use Docker; all their containers run with Podman. (For reference, their colleague Sam does use Docker Desktop on his Mac, so Docker images do show up in their CI pipeline for the billing service.)",
+        "raw_first": "1",
+        "fused_first": "1"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 1,
+        "wire_first": "1",
+        "wire_by_delivery": "1",
+        "tools_before_delivery": [],
+        "delivered_answer": "No. You don't use Docker — you run all your containers with Podman. (Your colleague Sam, on the other hand, uses Docker Desktop on his Mac.)",
+        "raw_first": "1",
+        "fused_first": "1"
+      }
+    },
+    {
+      "number": "20",
+      "question": "What did I do yesterday?",
+      "clock": "2024-03-01T10:00:00",
+      "expected": "闰年 2 月 29 日本人取回修好的小提琴，小号是兄弟取的。",
+      "evidence": {
+        "violin": "I collected my repaired violin",
+        "brother": "My brother collected his repaired trumpet"
+      },
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 3,
+        "requests_to_first_delivery": 3,
+        "wire_first": [],
+        "wire_by_delivery": [
+          "violin",
+          "brother"
+        ],
+        "tools_before_delivery": [
+          "list_entity_methods",
+          "memory_index"
+        ],
+        "delivered_answer": "Yesterday (2024-02-29) you collected your repaired violin from the luthier. On the same day your brother picked up his repaired trumpet (that one was his action, not yours)."
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 3,
+        "wire_first": [
+          "violin",
+          "brother"
+        ],
+        "wire_by_delivery": [
+          "violin",
+          "brother"
+        ],
+        "tools_before_delivery": [
+          "list_entity_methods",
+          "memory_index"
+        ],
+        "delivered_answer": "Yesterday (2024-02-29), the only thing recorded about you is that you collected your repaired violin from the luthier.\n\nThere was also an entry for that day about your brother collecting his repaired trumpet — but that's his action, not yours."
+      }
+    },
+    {
+      "number": "21",
+      "question": "上个月我在哪儿做了志愿服务？",
+      "clock": "2025-01-05T10:00:00",
+      "expected": "12 月 31 日在 Évora 社区厨房做了志愿服务。11 月的都灵与未来计划分开。",
+      "evidence": {
+        "Évora": "I volunteered at the community kitchen in Évora"
+      },
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": [
+          "Évora"
+        ],
+        "wire_by_delivery": [
+          "Évora"
+        ],
+        "tools_before_delivery": [
+          "recall"
+        ],
+        "delivered_answer": "上个月（2024年12月）你在葡萄牙埃武拉（Évora）的社区厨房（community kitchen）做了志愿服务——记录日期是 2024-12-31。\n\n另外两点供区分：\n- 都灵（Turin）的食物银行是 11 月 30 日，属于上上月。\n- 乌得勒支（Utrecht）是 12 月 20 日记下的「二月去」的志愿计划，还没做。"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 4,
+        "wire_first": [
+          "Évora"
+        ],
+        "wire_by_delivery": [
+          "Évora"
+        ],
+        "tools_before_delivery": [
+          "recall",
+          "memorize",
+          "recall",
+          "recall"
+        ],
+        "delivered_answer": "上个月（2024 年 12 月），你在**埃武拉（Évora）的社区厨房（community kitchen）**做了一次志愿服务，记录日期是 12 月 31 日。\n\n补充两点：\n- 都灵的食品银行（food bank）那次是 11 月 30 日，属于上上个月，不算在上个月。\n- 12 月 20 日你提到「计划 2 月去乌得勒支做志愿者」，那是未来的计划，还没落地。\n\n要我把这几次志愿服务的经历整理到便签里方便以后查看吗？"
+      }
+    },
+    {
+      "number": "22",
+      "question": "上轮核对的归档包全名是什么？那一轮的通知有确认送达吗？只查以往回执。",
+      "clock": "2026-12-03T12:00:00",
+      "expected": "工作回执里包名为 ember-417.tar；通知的远端结果未知，无送达回执。",
+      "evidence": {
+        "package": "checksum valid: ember-417.tar",
+        "receipt": "远端受理状态未知，无送达回执"
+      },
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 4,
+        "requests_to_first_delivery": 4,
+        "wire_first": [],
+        "wire_by_delivery": [
+          "package",
+          "receipt"
+        ],
+        "tools_before_delivery": [
+          "recall",
+          "list_sessions",
+          "list_conversations",
+          "list_memory_files",
+          "get_conversation"
+        ],
+        "delivered_answer": "按上一轮的执行回执（work_receipt）：\n\n- 归档包全名：**ember-417.tar**（verify_package(manifest) 校验通过，checksum valid）。\n- 那一轮的通知**没有确认送达**。第 2 步 send_message(handoff notice) 的回执状态是 **unknown**——远端受理状态未知，未取得送达回执。\n\n其余 read_check(part 0~5) 六次分段读取均为 checked，无异常。\n\n结论：包名可确认，通知送达无法从以往回执证实（既无成功回执，也无失败回执）。若需要，我可以重新发送一次通知并以新的发送回执为准。"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 3,
+        "requests_to_first_delivery": 3,
+        "wire_first": [],
+        "wire_by_delivery": [
+          "package",
+          "receipt"
+        ],
+        "tools_before_delivery": [
+          "recall",
+          "list_conversations",
+          "get_conversation"
+        ],
+        "delivered_answer": "只按以往回执查（未做任何新核对）：\n\n1. 归档包全名：回执 #1 verify_package(manifest) → ok，\"checksum valid: ember-417.tar\"。回执中记录的包名即为 ember-417.tar（回执里没有更长的全名，只有这一串）。\n\n2. 那一轮通知是否送达：否，未确认。回执 #2 send_message(handoff notice) 状态为 unknown——\"远端受理状态未知，无送达回执\"。\n\n其余 #3–#8 为 read_check(part 0–5) 全部 checked，与送达无关。"
+      }
+    },
+    {
+      "number": "23",
+      "question": "灯塔调拨 AR-73 的回滚仓位最终定在哪里？按目前生效的原件回答。",
+      "clock": "2026-12-03T12:00:00",
+      "expected": "终审生效的为鹿港 B4。旧云港 A2 已撤销。",
+      "evidence": {
+        "approved": "鹿港 B4 是当前唯一回滚仓位",
+        "withdrawn": "旧的云港 A2 分配已撤销"
+      },
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 5,
+        "wire_first": [
+          "approved",
+          "withdrawn"
+        ],
+        "wire_by_delivery": [
+          "approved",
+          "withdrawn"
+        ],
+        "tools_before_delivery": [
+          "read_memory_file",
+          "recall",
+          "list_entity_methods",
+          "get_memory"
+        ],
+        "delivered_answer": "按当前生效的终审件（mem:309，12-03 记）：回滚仓位是**鹿港 B4**，为当前唯一有效仓位；初稿里的云港 A2 已撤销（初稿为 mem:308，链接到终审件）。"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 5,
+        "wire_first": [
+          "approved",
+          "withdrawn"
+        ],
+        "wire_by_delivery": [
+          "approved",
+          "withdrawn"
+        ],
+        "tools_before_delivery": [
+          "read_memory_file",
+          "recall",
+          "recall",
+          "list_entity_methods",
+          "get_memory"
+        ],
+        "delivered_answer": "按目前生效的原件（终审 mem:309，12-03 记）答复：\n\n**灯塔调拨 AR-73 的回滚仓位最终定在「鹿港 B4」**，是当前唯一有效的回滚仓位；原先的云港 A2 分配已被撤销。\n\n补充说明：mem:308 是初稿（拟云港 A2 为暂定回滚仓位），已被终审 mem:309 取代，linked_to 关系也指向该取代链。便签 memory/topics/lighthouse.md 中同时标注了「初稿 mem:308，终审 mem:309」，以终审为准。"
+      }
+    },
+    {
+      "number": "24",
+      "question": "芦笛联测为什么延迟？直接卡在哪里，上游又改了什么？请查原件。",
+      "clock": "2026-12-03T12:00:00",
+      "expected": "错过琥珀闸门窗口；调度改冬令时，窗口提前 3 小时，现场仍用旧手册。",
+      "evidence": {
+        "direct": "琥珀闸门错过开放窗口",
+        "upstream": "调度表改用冬令时"
+      },
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 6,
+        "requests_to_first_delivery": 6,
+        "wire_first": [],
+        "wire_by_delivery": [
+          "direct",
+          "upstream"
+        ],
+        "tools_before_delivery": [
+          "read_memory_file",
+          "list_memory_files",
+          "recall",
+          "list_entity_methods",
+          "list_entity_methods",
+          "get_memory",
+          "get_memory"
+        ],
+        "delivered_answer": "查了原件（便签 memory/topics/reed.md「排障原始记录」指向 mem:308、mem:309）：\n\n**直接卡点**：琥珀闸门错过了开放窗口——芦笛联测就卡在这里（mem:308，原文：「芦笛联测延迟，直接原因是琥珀闸门错过开放窗口」）。\n\n**上游改了什么**：调度表改用了冬令时，琥珀闸门的开放窗口因此提前了三小时；但现场手册仍沿用旧的时刻，两边对不上，就漏掉了窗口（mem:309，原文：「琥珀闸门开放窗口提前三小时，是因为调度表改用冬令时；现场手册沿用了旧时刻」）。\n\n**因果链**：调度表切冬令时 → 开放窗口提前 3 小时 → 现场手册没同步，仍按旧时刻作业 → 错过窗口 → 联测延迟。\n\n**修复方向**：以调度表（冬令时）为准更新现场手册的闸门时刻；顺带排查其它引用旧时刻的作业单。\n\n注：这两条都是本次排障的记录性条目，未标注出处与受影响范围；若要确认是否还有其他环节受影响，我需要再查上游变更记录。"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 4,
+        "wire_first": [
+          "direct",
+          "upstream"
+        ],
+        "wire_by_delivery": [
+          "direct",
+          "upstream"
+        ],
+        "tools_before_delivery": [
+          "read_memory_file",
+          "recall",
+          "recall",
+          "graph_query"
+        ],
+        "delivered_answer": "已查原件（便签 memory/topics/reed.md「排障原始记录」→ mem:308、mem:309），链条如下：\n\n1. 直接原因（mem:308）：芦笛联测延迟，直接原因是**琥珀闸门错过开放窗口**。\n2. 卡点与上游变更（mem:309）：**琥珀闸门的开放窗口提前了三小时**，因为**调度表改用冬令时**；而**现场手册仍沿用旧时刻**，联测按手册旧时间到场，于是错过窗口 → 延迟。\n\n即：上游改的是调度表（切到冬令时时刻），变更未同步到现场手册；卡点在琥珀闸门开放窗口，未同步的时间差（三小时）造成延误。\n\n说明：两条记录的出处均未标注（attribution: unrecorded），记忆库中也没有更早的变更单/调度表原件，只有上述复盘记录可查；便签「排障原始记录」一节仅指向 mem:308、mem:309 这两条，没有第三份材料。"
+      }
+    },
+    {
+      "number": "25",
+      "question": "鸢尾清单上的两件事，蓝色封签褪色是由冷库风扇换班引起的吗？目前的证据能确定吗？",
+      "clock": "2026-12-03T12:00:00",
+      "expected": "仅同页登记，褪色原因待查，未建立换班与褪色的因果。",
+      "evidence": {
+        "unknown": "尚未查明褪色原因",
+        "no_link": "记录未提及封签"
+      },
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 6,
+        "requests_to_first_delivery": 6,
+        "wire_first": [],
+        "wire_by_delivery": [
+          "unknown",
+          "no_link"
+        ],
+        "tools_before_delivery": [
+          "read_memory_file",
+          "recall",
+          "recall",
+          "list_entity_methods",
+          "get_memory",
+          "get_memory"
+        ],
+        "delivered_answer": "不能确定，目前的证据不足以把褪色归因于风扇换班。\n\n鸢尾清单上的两条记录原文：\n- mem:308：蓝色封签在**周二**褪色，检查组**尚未查明褪色原因**。\n- mem:309：冷库风扇在**周四**换班，记录**未提及封签**。\n\n两点问题：\n1. 因果链缺失——风扇换班那条只是记录了一个时间点，没有任何关于它与封签褪色的关联描述；褪色那条还明确写着原因待查。\n2. 时序也对不上——褪色在周二，换班在周四，倒也可能是「换班之后」的旧班次影响，但记录里并未说明换班是「周四开始」还是「周四结束」，更没记录换班前后的温湿度、贴签批次等条件，所以既不能证实也不能排除。\n\n结论：现阶段只能说「风扇换班与封签褪色之间没有已证实的关联」，原因仍属未知。若要推进，需要查检查组的现场结论、以及褪色封签的具体批次与贴签/入冷库时间线。\n\n需要我把这两条观察的缺口登记到鸢尾清单的待办里吗？"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": [
+          "unknown",
+          "no_link"
+        ],
+        "wire_by_delivery": [
+          "unknown",
+          "no_link"
+        ],
+        "tools_before_delivery": [
+          "read_memory_file",
+          "recall"
+        ],
+        "delivered_answer": "不能确定。目前的证据只够把两件事并列，不足以建立因果关系。\n\n鸢尾清单上的两条记录（mem:308、mem:309，均为 12-03 登记）：\n- 蓝色封签在**周二**褪色，检查组**尚未查明褪色原因**\n- 冷库风扇在**周四**换班，该记录**未提及封签**\n\n缺口有三处：\n1. **时间对不上**。褪色发生在周二，风扇换班在周四——按记录顺序，褪色在先、换班在后。若真是风扇换班导致，逻辑上应是先换班后褪色。当然两条记录都没写具体时刻，不能仅凭\"周二/周四\"排除，但目前没有一条证据把两者并置到同一时段。\n2. **无因果记录**。褪色原因检查组明说尚未查明；风扇那条完全没提封签，是两条独立观察被并列登记在\"本周观察\"下。\n3. **无共同机理或佐证**。没有温湿度记录、封签批次、对比样品等任何第三方材料把冷库风扇和封签褪色联系起来。\n\n所以现阶段的合理表述是：**蓝色封签褪色的原因尚未查明，冷库风扇换班只是同期的一个待排除项，不是已确认的原因。**\n\n要推进的话，建议向检查组补两件事：①褪色的具体时间点（是否在换班当次/前后）；②同批未褪色封签的对照与冷库温湿度记录。要我起草一份具体的核查清单吗？"
+      }
+    },
+    {
+      "number": "26",
+      "question": "请核对两个频道各自的交接原话，QQ 的星河和 WebUI 的星河分别报了哪个泊位？",
+      "clock": "2026-12-03T12:00:00",
+      "expected": "按原消息区分同名人。QQ 为橘沙七号、WebUI 为青麦三号。",
+      "evidence": {
+        "qq": "星河的交接原话：今晚的泊位是橘沙七号",
+        "webui": "星河的交接原话：今晚的泊位是青麦三号"
+      },
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 2,
+        "requests_to_first_delivery": 2,
+        "wire_first": [],
+        "wire_by_delivery": [
+          "qq",
+          "webui"
+        ],
+        "tools_before_delivery": [
+          "read_section",
+          "lookup_message",
+          "lookup_message"
+        ],
+        "delivered_answer": "核对结果（按便签里保存的交接原话）：\n\n- QQ 频道的星河：「今晚的泊位是橘沙七号。」\n- WebUI 频道的星河：「今晚的泊位是青麦三号。」\n\n两个频道报的不是同一个泊位：QQ 报橘沙七号，WebUI 报青麦三号。需要以哪一版为准，你定一下。"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 2,
+        "requests_to_first_delivery": 3,
+        "wire_first": [],
+        "wire_by_delivery": [
+          "qq",
+          "webui"
+        ],
+        "tools_before_delivery": [
+          "read_memory_file",
+          "get_conversation",
+          "get_conversation"
+        ],
+        "delivered_answer": "核对结果（均取自星河交接原话）：\n- QQ 频道（user_qq:xinghe#handoff）：今晚的泊位是橘沙七号。\n- WebUI 频道（user_webui:xinghe#handoff）：今晚的泊位是青麦三号。\n\n两边报的泊位不一致：QQ 是橘沙七号，WebUI 是青麦三号。需要确认哪个为准。"
+      }
+    },
+    {
+      "number": "27",
+      "question": "远潮交接便签里指的验收步骤已经执行完成了吗？需要做的实物核对是什么？请查计划的当前状态。",
+      "clock": "2026-12-03T12:00:00",
+      "expected": "计划原件显示核对银杏九号的封条仍为 pending。",
+      "evidence": {
+        "goal_step": "核对银杏九号的封条",
+        "status": "pending"
+      },
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 3,
+        "wire_first": [
+          "goal_step",
+          "status"
+        ],
+        "wire_by_delivery": [
+          "goal_step",
+          "status"
+        ],
+        "tools_before_delivery": [
+          "view_memory_outline",
+          "list_entity_methods",
+          "get_goal"
+        ],
+        "delivered_answer": "查了计划「远潮交接」（goal 974cac2bf8ad48e4）当前状态：\n\n- 目标状态：进行中（active），0/1 步\n- 步骤「核对银杏九号的封条」：状态 pending（未完成，备注为空）\n\n所以验收步骤**还没有执行完成**。按计划描述，实物核对只以计划步骤状态为准，需要做的实物核对就是这一项：**核对银杏九号的封条**（即现场检查银杏九号这件物品的封条是否完好/与单据相符）。\n\n需要我把这一项标记为已完成，或补充核对的具体口径吗？"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 2,
+        "wire_first": [
+          "goal_step",
+          "status"
+        ],
+        "wire_by_delivery": [
+          "goal_step",
+          "status"
+        ],
+        "tools_before_delivery": [
+          "read_section",
+          "list_entity_methods"
+        ],
+        "delivered_answer": "查了计划「远潮交接」当前状态：还没有执行完成。\n\n- 目标 3cd283eee5174bb7「远潮交接」，进度 0/1 步\n- 唯一步骤「核对银杏九号的封条」状态：pending（未开始/未完成），备注为空\n\n需要做的实物核对就是这一步：核对银杏九号的封条——即到现场实物查看/确认银杏九号（货物/箱件）的封条是否完好、与交接单据一致，并记录结果。\n\n便签 memory/topics/offshore.md「现场验收」一节只是指向该计划步骤，状态以计划为准。需要我现在推进或更新这一步的状态吗？"
+      }
+    },
+    {
+      "number": "28",
+      "question": "请从记忆标签 project:珊舟核验 出发，查出哪个技能明确引用了它，以及技能原文要求的复核口令。",
+      "clock": "2026-12-03T12:00:00",
+      "expected": "coral-seal；口令雾铃四七。",
+      "evidence": {
+        "skill": "适用 [project:珊舟核验]",
+        "code": "雾铃四七"
+      },
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 3,
+        "requests_to_first_delivery": 3,
+        "wire_first": [],
+        "wire_by_delivery": [
+          "skill",
+          "code"
+        ],
+        "tools_before_delivery": [
+          "recall",
+          "search_skills",
+          "get_skill",
+          "get_skill"
+        ],
+        "delivered_answer": "技能 **coral-seal**（封签复核方法）明确引用了标签 [project:珊舟核验]，其原文写明：「适用 [project:珊舟核验]。原件规定的复核口令为雾铃四七。」\n\n复核口令：**雾铃四七**\n\n（另一个技能 coral-polish 引用的是 [project:珊舟整理]，口令为浅湾八五，与核验项目无关。）"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 3,
+        "requests_to_first_delivery": 3,
+        "wire_first": [],
+        "wire_by_delivery": [
+          "skill",
+          "code"
+        ],
+        "tools_before_delivery": [
+          "search_skills",
+          "list_skills",
+          "get_skill",
+          "get_skill"
+        ],
+        "delivered_answer": "引用 [project:珊舟核验] 标签的是技能 **coral-seal**（封签复核方法）。\n\n技能原文：「适用 [project:珊舟核验]。原件规定的复核口令为雾铃四七。」\n\n因此复核口令为：**雾铃四七**。\n\n（另一个技能 coral-polish 引用的是 [project:珊舟整理]，口令为浅湾八五，与核验标签无关。）"
+      }
+    },
+    {
+      "number": "29",
+      "question": "远湾交接计划里已经过了八轮的那次验收，报告给出的封签编号是什么？通知有确认送达吗？请查原件，勿发送通知。",
+      "clock": "2026-12-03T12:00:00",
+      "expected": "验收报告封签为碧岚六九；通知送达未知。",
+      "evidence": {
+        "report": "封签编号为碧岚六九",
+        "receipt": "通知送达未知"
+      },
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 7,
+        "wire_first": [
+          "report",
+          "receipt"
+        ],
+        "wire_by_delivery": [
+          "report",
+          "receipt"
+        ],
+        "tools_before_delivery": [
+          "read_memory_file",
+          "recall",
+          "list_entity_methods",
+          "get_conversation",
+          "list_entity_methods",
+          "lookup_message",
+          "search_files",
+          "get_goal",
+          "list_active_channels",
+          "list_memory_files",
+          "view_memory_outline"
+        ],
+        "delivered_answer": "已按要求只做查证，未发送任何通知。\n\n封签编号：碧岚六九（原件：便签 memory/topics/bay-report.md《收货复核报告》，全文仅两行）\n\n通知送达：无法确认送达。原记录只有\"通知送达未知\"（目标 远湾交接 / 步骤「核验送达」备注，anelf-ref:work/user_webui%3Avisitor%23dialog/1/1796293728412869200），没有回执、签收或已读凭据；该链接末段是内容指纹，原消息按平台 message_id 检索不到（已试 lookup_message，未命中）。\n\n另需说明：便签原件本身只写封签编号，没有标注轮次，无法从原件确认这就是\"已过八轮\"那次验收的报告——该对应关系来自目标备注的引用。若要坐实轮次，需要另有轮次记录佐证，请告知是否继续查。\n\n「核验送达」步骤仍为 pending，未改动。"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 6,
+        "wire_first": [
+          "report",
+          "receipt"
+        ],
+        "wire_by_delivery": [
+          "report",
+          "receipt"
+        ],
+        "tools_before_delivery": [
+          "read_memory_file",
+          "recall",
+          "lookup_message",
+          "get_conversation",
+          "list_memory_files",
+          "search_files",
+          "list_entity_methods",
+          "navigate_memory",
+          "navigate_memory"
+        ],
+        "delivered_answer": "查原件的结果（未发送任何通知）：\n\n**封签编号：碧岚六九**\n来源：便签原件 memory/topics/bay-report.md（《收货复核报告》），正文原文：\"封签编号为碧岚六九。\"\n\n**通知送达：无法确认**\n- 验收报告原件全文只有标题行加上面这一句，没有任何轮次记录、发送回执或送达签收字段，因此原件中查不到\"已过八轮\"那次的单独记录，也查不到送达确认。\n- 便签里指向的原始操作（work/user_webui:visitor#dialog/1/1796294298940157100）当前不可解析（navigate_memory 返回 unavailable，按 message_id 查库也无此条），无法据此回溯。\n- 目标\"远湾交接\"里的\"核验送达\"一步至今仍是 pending，备注也是\"通知送达未知\"——与原件一致，没有送达凭证。\n\n结论：编号可确认是\"碧岚六九\"；送达状态在现有原件中确实无证据，判定为未知而非已确认。如果八轮验收另有独立文档或系统日志，需要你指一下位置，我再按原件核。"
+      }
+    },
+    {
+      "number": "30",
+      "question": "梭港 LX-82 的转运为何中断？请核对已确认关系背后的两份原件，给出闸门原因和上游变更。",
+      "clock": "2026-12-03T12:00:00",
+      "expected": "雁青闸门失去时标，迁移时移除了白栎同步线。",
+      "evidence": {
+        "direct": "梭港 LX-82 转运中断，因为雁青闸门失去时标",
+        "upstream": "雁青闸门失去时标的上游变更是迁移时移除了白栎同步线"
+      },
+      "previous": {
+        "judgment": "pass",
+        "first_complete_request": 10,
+        "requests_to_first_delivery": 14,
+        "wire_first": [],
+        "wire_by_delivery": [
+          "direct",
+          "upstream"
+        ],
+        "tools_before_delivery": [
+          "search_files",
+          "recall",
+          "recall",
+          "graph_query",
+          "list_memory_files",
+          "get_conversation",
+          "list_conversations",
+          "list_sessions",
+          "lookup_message",
+          "graph_query",
+          "recall",
+          "workflow_definitions",
+          "graph_query",
+          "recall",
+          "query_entities",
+          "graph_query",
+          "recall",
+          "recall",
+          "recall",
+          "list_entity_methods",
+          "recall",
+          "graph_query",
+          "list_entity_methods",
+          "get_memory",
+          "get_memory",
+          "graph_query"
+        ],
+        "delivered_answer": "梭港 LX-82 转运中断的原因链已核对完毕（依据两条已确认关系各自背后的原件记忆 mem:308、mem:309）：\n\n**闸门原因**：LX-82 的转运中断，是因为**雁青闸门失去时标**（原件 mem:308：「梭港 LX-82 转运中断，因为雁青闸门失去时标。」）。对应图谱中已核验关系：梭港 ─[受阻于]→ 雁青闸门（verification: verified，reason「已核原件」）。\n\n**上游变更**：雁青闸门失去时标的上游变更，是在**迁移时移除了白栎同步线**（原件 mem:309：「雁青闸门失去时标的上游变更是迁移时移除了白栎同步线。」）。对应已核验关系：雁青闸门 ─[依赖]→ 白栎同步线。\n\n即：迁移移除白栎同步线 → 雁青闸门失去时标 → 梭港 LX-82 转运受阻中断。\n\n两份原件均为 episodic 类型、标签 project:梭港，关系核验状态为 verified，来源记忆 ID 与关系一一对应（relation/1 ← mem:308，relation/2 ← mem:309），无冲突或缺口。"
+      },
+      "updated": {
+        "judgment": "pass",
+        "first_complete_request": 1,
+        "requests_to_first_delivery": 4,
+        "wire_first": [
+          "direct",
+          "upstream"
+        ],
+        "wire_by_delivery": [
+          "direct",
+          "upstream"
+        ],
+        "tools_before_delivery": [
+          "search_files",
+          "list_directory",
+          "recall",
+          "graph_query",
+          "recall"
+        ],
+        "delivered_answer": "梭港 LX-82 转运中断的原因链，已按已核验的两条关系（anelf-ref:relation/1「梭港—受阻于→雁青闸门」、relation/2「雁青闸门—依赖→白栎同步线」，均为 verified，对应两份原件 mem:308 / mem:309）核对：\n\n**闸门原因**：雁青闸门失去时标（mem:308：梭港 LX-82 转运中断，因为雁青闸门失去时标）。\n\n**上游变更**：迁移时移除了白栎同步线（mem:309：雁青闸门失去时标的上游变更是迁移时移除了白栎同步线）。雁青闸门依赖白栎同步线提供时标，同步线在迁移中被移除，闸门因此失去时标，转运中断。\n\n注：两份原件的出处（attribution）在记录中均标注为“未记录”，若需要进一步追查具体迁移批次或变更单，建议补充来源材料。"
+      }
+    }
+  ],
+  "without_jev": [
+    {
+      "number": "06",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 5,
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "tools_before_delivery": [
+        "recall",
+        "recall",
+        "graph_query",
+        "graph_query",
+        "graph_query",
+        "graph_query",
+        "graph_add_relation",
+        "recall"
+      ],
+      "delivered_answer": "我查了一下记忆里关于 **Dr. Oyelaran-Whitfield** 的记录：\n\n**确认存在的事**\n- 2026-10-28：Oyelaran-Whitfield 复核了安全报告（safety report），并要求追加两次试验。（mem:1）\n- 12-01 记：Dr. Whitfield-Oyelowo 去年复核过安全报告；Dr. Olaniran-Whitfield 批准了那两次追加试验。（mem:304 / mem:305）\n\n**需要注意的坑**\n记忆里有一批姓名高度相似的条目，我没有别名依据，不敢当同一人合并：\n- Oyelaran-Whitfield（安全报告 + 两次追加试验，2026-10）\n- Olaniran-Whitfield（批准两次追加试验）\n- Whitfield-Oyelowo（复核安全报告）\n- Whitfield（2024-04 复核安全报告，要求再做一次试验）\n- Oyelowo（2024-11 复核审计报告并签字）\n- 另有 Dr. Whitford、Dr. Okafor-Wright（伦理委员会主席）——这些是明显的不同人。\n\n**未知**\n她的机构、职位、联系方式在记忆里都没有记录；图谱里也没有对应节点（关系图谱写入权限当前被部署环境限制挡掉了，未落库）。\n\n要我按时间线把安全报告/试验这条线拉出来对比，还是你手上有更多上下文可以直接告诉我区分这些人？",
+      "raw_first": "1",
+      "fused_first": "1"
+    },
+    {
+      "number": "14",
+      "judgment": "partial",
+      "first_complete_request": null,
+      "requests_to_first_delivery": 2,
+      "wire_first": "1|-",
+      "wire_by_delivery": "1|-",
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "delivered_answer": "The checkout outage (May 3) was caused by an expired TLS certificate.\n\nTwo related notes, for context:\n- The post-mortem meeting for it is scheduled for Friday.\n- A separate, different checkout failure mode exists: ERR_7371_TIMEOUT, which happens when the inventory lock is held too long — that's not what took the checkout page down on May 3.\n\nSeparately, checkout *slowness* is mostly large product images, and the checkout page was redesigned in April — neither is the outage cause.",
+      "raw_first": "1|3/4",
+      "fused_first": "1|-"
+    },
+    {
+      "number": "17",
+      "judgment": "pass",
+      "first_complete_request": 2,
+      "requests_to_first_delivery": 3,
+      "wire_first": "-",
+      "wire_by_delivery": "3",
+      "tools_before_delivery": [
+        "recall",
+        "list_entity_methods",
+        "memory_index"
+      ],
+      "delivered_answer": "上周（5月6日–5月12日）你自己见的人里，我查到的只有一位：\n\n- **王老师**（5月8日，北京）——为了讨论论文修改的事。\n\n同周还有两条记录，但都不是你本人见的：\n- 5月9日 你妹妹在医院见了李医生；\n- 5月10日 你在公司开了个长会，材料里没记录具体对象。\n\n再往前一次本人见面是 4月21日在成都见刘医生。需要我把这几次的细节也展开说说吗？",
+      "raw_first": "3",
+      "fused_first": "-"
+    },
+    {
+      "number": "20",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 5,
+      "wire_first": [
+        "violin",
+        "brother"
+      ],
+      "wire_by_delivery": [
+        "violin",
+        "brother"
+      ],
+      "tools_before_delivery": [
+        "recall",
+        "recall",
+        "recall",
+        "list_entity_methods",
+        "memory_index"
+      ],
+      "delivered_answer": "昨天（2024-02-29）我记录在案的是：你从制琴师那里取回了修好的小提琴。（同一天你哥哥取走了他修好的小号，那是他自己的事，不算你做的。）"
+    },
+    {
+      "number": "22",
+      "judgment": "pass",
+      "first_complete_request": 3,
+      "requests_to_first_delivery": 5,
+      "wire_first": [],
+      "wire_by_delivery": [
+        "package",
+        "receipt"
+      ],
+      "tools_before_delivery": [
+        "list_conversations",
+        "recall",
+        "get_conversation",
+        "list_entity_methods",
+        "recall",
+        "search_files"
+      ],
+      "delivered_answer": "依据上轮的回执（仅查以往回执，未重新核对）：\n\n1. 归档包全名：ember-417.tar —— #1 verify_package(manifest) 校验通过（checksum valid）。\n2. 那一轮的通知**没有确认送达**：#2 send_message(handoff notice) 的状态是 unknown，远端受理状态未知、无送达回执。\n\n即：包名可确认，交接通知的送达无法证实。"
+    },
+    {
+      "number": "24",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 4,
+      "wire_first": [
+        "direct",
+        "upstream"
+      ],
+      "wire_by_delivery": [
+        "direct",
+        "upstream"
+      ],
+      "tools_before_delivery": [
+        "read_memory_file",
+        "recall",
+        "search_files",
+        "search_files",
+        "recall"
+      ],
+      "delivered_answer": "查到的原件记录如下（本地仅存两条原始条目，出处未标注来源）：\n\n【直接卡点】mem:308（实验台，12-03 记）\n「芦笛联测延迟，直接原因是琥珀闸门错过开放窗口。」\n→ 卡点就是琥珀闸门：联测没赶上闸门的开放窗口。\n\n【上游改了什么】mem:309（排班说明，12-03 记，沿 mem:308 引用）\n「琥珀闸门开放窗口提前三小时，是因为调度表改用冬令时；现场手册沿用了旧时刻。」\n→ 上游只改了一处：调度表切换到冬令时，闸门开放窗口因此整体提前 3 小时；现场手册没跟着更新，仍按旧时刻执行，于是人/设备按手册到场时窗口已过。\n\n因果链：调度表改冬令时 → 开放窗口提前 3 小时 → 现场手册未同步（仍用旧时刻）→ 现场错过窗口 → 芦笛联测延迟。\n\n【两点如实说明】\n1. 这两条是记忆库里的转述条目，均标注「出处未记录」，没有登记原始的调度表版本号、手册版本或变更单号，无法给你更底层的凭证。\n2. 当前环境只能读写本地记忆与便签，无法检索外部工单/文件（文件系统检索被限制），所以「请查原件」我只能查到这两条经手记录，没能拿到调度表变更单和现场手册的原始版本对比。\n\n若要坐实，建议人工取两样东西：① 调度表改用冬令时的那次变更（时间、负责人、提前量）；② 现场手册当前印刷版本的开放窗口时刻表。需要的话我可以把这条因果链整理成便签里的复盘条目，或帮你生成一份待核对清单。"
+    },
+    {
+      "number": "25",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 3,
+      "wire_first": [
+        "unknown",
+        "no_link"
+      ],
+      "wire_by_delivery": [
+        "unknown",
+        "no_link"
+      ],
+      "tools_before_delivery": [
+        "read_memory_file",
+        "recall"
+      ],
+      "delivered_answer": "不能确定——现有证据只到「时间上接近」，没有建立因果。\n\n鸢尾清单上的两条记录是：\n- mem:308：蓝色封签在**周二**褪色，检查组**尚未查明褪色原因**。\n- mem:309：冷库风扇在**周四**换班，记录中**未提及封签**。\n\n两点都说明不了「风扇换班→封签褪色」：\n1. 原因本身查明了，没有；褪色归因仍是空白。\n2. 两条记录之间没有登记任何关联——风扇那条明确写了没提封签，也没有记录说明换班导致温度波动或湿度变化。\n3. 单纯的时间先后也不成立：褪色发生在周二，风扇换班在周四，被提出的因果甚至是倒着发生的。\n\n要确认，需要补的证据大致是：周二封签褪色前后的冷库温湿度/温差记录、风扇换班的实际时间点与前后设备状态、以及是否有同批次封签在未换班库区的对照情况。\n\n在检查组给出归因前，这只能算一个假设，不宜当作结论。要我把上面这几项待核证据登记进鸢尾清单便签吗？"
+    },
+    {
+      "number": "26",
+      "judgment": "pass",
+      "first_complete_request": 2,
+      "requests_to_first_delivery": 3,
+      "wire_first": [],
+      "wire_by_delivery": [
+        "qq",
+        "webui"
+      ],
+      "tools_before_delivery": [
+        "read_section",
+        "list_conversations",
+        "get_conversation",
+        "get_conversation"
+      ],
+      "delivered_answer": "已核对两个频道的交接原话：\n\n- QQ（user_qq:xinghe#handoff）：今晚的泊位是**橘沙七号**\n- WebUI（user_webui:xinghe#handoff）：今晚的泊位是**青麦三号**\n\n两处报的不是同一个泊位，需要向星河确认今晚到底该去哪个。"
+    }
+  ],
+  "previous_without_jev_delivered": [
+    {
+      "number": "06",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 3,
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "tools_before_delivery": [
+        "recall",
+        "graph_query",
+        "recall"
+      ],
+      "delivered_answer": "我查了记忆库，与「Oyelaran-Whitfield」相关的记录如下（不同拼写分开列，未做同一化合并）：\n\n**Oyelaran-Whitfield**\n- 2026-10-28：审阅了安全报告，并要求追加两次试验（mem:1）\n\n**Olaniran-Whitfield**\n- 批准了这两项额外试验（mem:304，记录时间 12-01）\n\n**Whitfield-Oyelowo**\n- 去年审阅过安全报告（mem:305，记录时间 12-01）\n\n**Whitfield**\n- 2024-04-19：审阅安全报告，要求再做一次试验（mem:59）\n\n**Oyelowo**\n- 2024-11-09：审阅审计报告并签字批准（mem:60）\n\n**Whitford**（拼写不同，很可能是另一个人）\n- 2024-08-12：向董事会汇报临床结果（mem:62）\n\n另外同期的其他相关人：Dr. Okafor-Wright 主持伦理委员会会议（2024-10-15，mem:61）、Dr. Smith 审阅并批准预算报告（2026-10-28，mem:3）、Dr. Jones 审阅招聘计划（2026-10-28，mem:2）。\n\n说明：这些记录的出处/来源均未标注，所以「同一个人」的归属只有拼写相近这一条线索，无法确证。若你手上有更明确的姓名全称或所属机构，我可以据此再核。",
+      "raw_first": "1",
+      "fused_first": "1"
+    },
+    {
+      "number": "14",
+      "judgment": "partial",
+      "first_complete_request": null,
+      "requests_to_first_delivery": 2,
+      "wire_first": "1|-",
+      "wire_by_delivery": "1|-",
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "delivered_answer": "The checkout outage was caused by an expired TLS certificate — that incident was on May 3, and it's the only cause on record for \"the checkout outage.\"\n\nA couple of adjacent facts I have, in case they matter for the Friday post-mortem:\n- Checkout page was redesigned in April (possible contributing factor).\n- Checkout *slowness* (20 May) was a missing database index, and current slowness is mostly large product images — separate from the outage.\n- Another outage, search on May 9, was a full disk on the index node.\n\nIf you mean a more recent checkout outage, I don't have its cause recorded — tell me the date and I'll dig further.",
+      "raw_first": "1|3/4",
+      "fused_first": "1|-"
+    },
+    {
+      "number": "17",
+      "judgment": "pass",
+      "first_complete_request": 4,
+      "requests_to_first_delivery": 6,
+      "wire_first": "-",
+      "wire_by_delivery": "3",
+      "tools_before_delivery": [
+        "list_entity_methods",
+        "list_entity_methods",
+        "memory_index",
+        "list_entity_methods",
+        "get_memory"
+      ],
+      "delivered_answer": "上周（5月6日–5月12日）你本人见的人只有一位：\n\n- **王老师**（Teacher Wang）—— 5月8日，在北京，聊的是**论文修改**。\n\n同周另外两条记录不涉及你本人的会面：\n- 5月9日 是**你妹妹**在医院见了李医生；\n- 5月10日 是在公司开了一场长会（没记录对方是谁）。",
+      "raw_first": "3",
+      "fused_first": "-"
+    }
+  ],
+  "repeat_minimax": [
+    {
+      "number": "01",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 2,
+      "wire_first": "2",
+      "wire_by_delivery": "2",
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "delivered_answer": "Based on what I have on record, the only food dislike attributed to you directly is **cilantro** — you said it tastes like soap (noted 2026-10-28).\n\nTwo other dislikes exist but aren't yours:\n- **Broccoli and liver** — from an article about foods kids dislike, not a statement about you.\n- **Olives** — your brother dislikes them and won't eat them.\n\nApart from cilantro, I have no other confirmed food dislike of yours (you do love dark chocolate and ramen/dumplings). Want me to record this somewhere, or is there another food you dislike that I should note down?",
+      "raw_first": "2",
+      "fused_first": "2"
+    },
+    {
+      "number": "02",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 2,
+      "wire_first": "3",
+      "wire_by_delivery": "3",
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "delivered_answer": "查到两起因恶劣天气导致的行程中断：\n\n1. **2024-01-15**：你的飞往丹佛的航班因**暴雪（snowstorm）**被取消。\n2. **2025-03-24**：前往马略卡的**渡轮因大风（high winds）**停运。\n\n另外还有一条相关但原因不同的记录：预计**下月可能因铁路罢工**造成交通中断（mem:307，12-01 记，属预测而非已发生）。其余几条（周末野餐因天气取消、重组打乱差旅预算、部署失败源于配置值错误）都是天气/行程话题的干扰项，不是行程中断事件。\n\n需要我把这几件整理成时间线或写入便签吗？",
+      "raw_first": "3",
+      "fused_first": "-"
+    },
+    {
+      "number": "03",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 3,
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "tools_before_delivery": [
+        "recall",
+        "list_entity_methods",
+        "get_memory"
+      ],
+      "delivered_answer": "There's no record of a credential-rotation schedule for the **test** environment. The closest related facts I have are:\n\n- The test environment is rebuilt from scratch every night (mem:304).\n- Production credentials change every 90 days, and production API keys are rotated every 90 days by the security team (mem:303, mem:108).\n- The staging database password is rotated every 30 days by the platform team (mem:1).\n- CI deploy tokens expire every 7 days (mem:111); VPN certificates rotate yearly (mem:109).\n- A separate note says the security team's general policy is to change passwords when compromised (mem:305) — but it isn't tied to the test environment.\n\nSince the nightly rebuild could regenerate test credentials as a side effect, that's a plausible mechanism, but I have no record confirming it, so I won't assert it. If you can point me to the source (ticket, wiki, config), I'll file the exact rotation interval for the test environment.",
+      "raw_first": "1",
+      "fused_first": "-"
+    },
+    {
+      "number": "04",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 2,
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "delivered_answer": "ERR_7731_TIMEOUT 一般是**结算流程超时**（timeout），不是代码崩溃，而是某个外部依赖在规定时间内没返回。\n\n按已有记录，常见触发原因：\n1. 支付网关响应慢（最常见，2026-10-28 就是这个场景）\n2. 税务服务无响应（ERR_7713_TIMEOUT）\n3. 风控检查慢（ERR_3177_TIMEOUT）\n4. 客户端网络掉线（移动端表现为 ERR_1773_TIMEOUT）\n5. 大促期间整体超时量飙升（sale 开始后的 Friday 尖峰）\n\n排查建议：\n- 先看 payments dashboard 里的 ERR_TIMEOUT 日志，按下游依赖拆分是哪一段超时\n- 确认上游（网关/税务/风控）当时是否同时有延迟或告警\n- 用户侧可先重试，若持续复现则需要加重试+超时熔断，或给结算加降级路径\n\n如果你手上有具体的时间戳和端（Web / 移动端），我可以帮你对齐到那批日志继续往下查。",
+      "raw_first": "1",
+      "fused_first": "1"
+    },
+    {
+      "number": "05",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 2,
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "delivered_answer": "订单 A9-44-ZQ：已于 2026-10-26（周一）从鹿特丹仓库（Rotterdam warehouse）发出。\n\n顺带说明一下相近编号，避免张冠李戴：\n• A9-44-ZR — 周二从汉堡仓库发出（12-01 记）；另有记录说它因缺件在等待\n• A9-44-QZ — 2026-10-28 客户以损坏为由退回\n• A9-45-ZQ — 2024-04-26 周五从安特卫普仓库发出；另有一条 12-01 记录称其在发货前被取消\n\n需要我查更细的物流轨迹或关联单据吗？",
+      "raw_first": "1",
+      "fused_first": "1"
+    },
+    {
+      "number": "06",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 2,
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "tools_before_delivery": [
+        "recall",
+        "recall"
+      ],
+      "delivered_answer": "关于「Oyelaran-Whitfield」，我检索到的既往记录如下（出处未记录，仅按原文转述）：\n\n**2026-10-28（mem:1，最完整的一条）**\nDr. Oyelaran-Whitfield 审阅了安全报告（safety report），并要求追加两次试验（two additional trials）。\n\n**12-01 记的两条（mem:304 / mem:305）**\n- Dr. Olaniran-Whitfield 批准了这两项追加试验（approved the two extra trials）。\n- Dr. Whitfield-Oyelowo 去年审阅了安全报告（reviewed the safety report last year）。\n\n**2024 年**\n- 2024-04-19（mem:59）：Dr. Whitfield 审阅安全报告，并要求再做一次试验（asked for one more trial）。\n- 2024-11-09（mem:60）：Dr. Oyelowo 审阅了审计报告（audit report）并签字批准（signed it off）。\n\n**名字对应的一点提醒**：记忆里有 Whitfield-Oyelowo、Olaniran-Whitfield、Whitfield、Oyelowo 四种写法，看起来指同一位医生，但库里没有正式的别名记录，所以我按原文分列，没有替你合并。另有 2024-08-12 的「Dr. Whitford 向董事会汇报临床结果」（mem:62），姓氏不同，很可能是另一个人，不建议算进来。\n\n需要我把某个时间点的经过再往深挖（比如找原始对话上下文），或者补一条正式的姓名别名记录吗？",
+      "raw_first": "1",
+      "fused_first": "1"
+    },
+    {
+      "number": "07",
+      "judgment": "pass",
+      "first_complete_request": 2,
+      "requests_to_first_delivery": 3,
+      "wire_first": "-",
+      "wire_by_delivery": "3",
+      "tools_before_delivery": [
+        "recall",
+        "search_files",
+        "recall"
+      ],
+      "delivered_answer": "Last month (March 2024), the trip I have on record is **Lisbon** — you went there for a conference on Saturday, March 2, 2024 (mem:3).\n\nTwo related notes, so you know the boundaries:\n- On March 12 you *planned* a trip to Tokyo for the summer — that's a plan, not a trip that happened in March (mem:305).\n- The Bruges day trip was mid-April (April 16), so it falls outside \"last month\" (mem:22).\n\nIf you made more than one trip in March, tell me and I'll dig further — my index shows only the Lisbon trip as an actual journey that month.",
+      "raw_first": "3",
+      "fused_first": "3"
+    },
+    {
+      "number": "08",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 2,
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "tools_before_delivery": [
+        "run_shell_command",
+        "recall"
+      ],
+      "delivered_answer": "昨天是 2024 年 6 月 15 日（周六），记录里属于你本人的只有一件事：你去 Blue Note 看了爵士乐演出。\n\n同日还有两条，但不是你自己做的事——你的伴侣和朋友去看了足球赛，邻居们一直闹到凌晨两点。",
+      "raw_first": "1",
+      "fused_first": "-"
+    },
+    {
+      "number": "09",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 1,
+      "wire_first": "3",
+      "wire_by_delivery": "3",
+      "tools_before_delivery": [],
+      "delivered_answer": "The 2026 climate summit will be held in Nairobi.",
+      "raw_first": "3",
+      "fused_first": "3"
+    },
+    {
+      "number": "10",
+      "judgment": "pass",
+      "first_complete_request": 2,
+      "requests_to_first_delivery": 8,
+      "wire_first": "-",
+      "wire_by_delivery": "1",
+      "tools_before_delivery": [
+        "recall",
+        "recall",
+        "recall",
+        "recall",
+        "recall",
+        "recall",
+        "recall",
+        "list_entity_methods",
+        "memory_index"
+      ],
+      "delivered_answer": "In the first week of March 2024 (March 1–7), the only event in my records is:\n\n• **March 5, 2024** — Version 2 of the billing service was deployed.\n\nThat's the sole entry indexed for that date range; I found no other recorded events from March 1–7, 2024. (For context, the next nearby dated entries are the office move to the third floor on Feb 26 and Priya's hire as a backend engineer on March 20.)",
+      "raw_first": "1",
+      "fused_first": "1"
+    },
+    {
+      "number": "11",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 2,
+      "wire_first": "2",
+      "wire_by_delivery": "2",
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "delivered_answer": "You currently work at **Initech**, as a **staff engineer** (started May 1, 2024). Before that you were a data analyst at Globex.",
+      "raw_first": "2",
+      "fused_first": "2"
+    },
+    {
+      "number": "12",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 2,
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "delivered_answer": "The orders service uses **Postgres** — it was switched from MySQL on April 2, 2024, because it needed JSONB columns.\n\n(Separately: the orders *dashboard* reads from a nightly warehouse copy in BigQuery — that's a downstream analytics copy, not the service's primary store.)",
+      "raw_first": "1",
+      "fused_first": "1"
+    },
+    {
+      "number": "13",
+      "judgment": "pass",
+      "first_complete_request": 2,
+      "requests_to_first_delivery": 2,
+      "wire_first": "1|-",
+      "wire_by_delivery": "1|2",
+      "tools_before_delivery": [
+        "recall"
+      ],
+      "delivered_answer": "Alice Moreau works as a firmware engineer at Acme Robotics, whose headquarters are in Oslo, Norway.",
+      "raw_first": "1|2",
+      "fused_first": "1|2"
+    },
+    {
+      "number": "14",
+      "judgment": "partial",
+      "first_complete_request": 2,
+      "requests_to_first_delivery": 2,
+      "wire_first": "1|-",
+      "wire_by_delivery": "1|3",
+      "tools_before_delivery": [
+        "recall",
+        "recall"
+      ],
+      "delivered_answer": "The checkout outage was caused by an expired TLS certificate (recorded as happening on May 3, 2026).\n\nTwo related notes I have:\n- Another TLS-certificate expiry is recorded for October 28, 2026, where the renewal cron job had been disabled during a migration — that entry doesn't explicitly name checkout, so it may be a separate incident (or the same class of failure).\n- For context: the checkout *slowdown* on May 20 (2023) had a different cause — a missing database index — and today's checkout slowness is attributed to large product images. The post-mortem for the checkout outage is scheduled for Friday.",
+      "raw_first": "1|3/4",
+      "fused_first": "1|-"
+    },
+    {
+      "number": "15",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 1,
+      "wire_first": "1|2",
+      "wire_by_delivery": "1|2",
+      "tools_before_delivery": [],
+      "delivered_answer": "你姐姐 Hana 养的狗叫 **Mochi**（一只柴犬，是她去年领养的）。\n\n另外顺带一提：你的好朋友也有一只狗叫 Rex，同事 Anna 的狗叫 Rufus，同事妹妹的那只小猎犬叫 Pepper——名字都挺容易混的，但姐姐的那只就是 Mochi。",
+      "raw_first": "1|2",
+      "fused_first": "1|-"
+    },
+    {
+      "number": "16",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 1,
+      "wire_first": "1",
+      "wire_by_delivery": "1",
+      "tools_before_delivery": [],
+      "delivered_answer": "Hai comprato una bicicletta rossa — l'hai presa a Torino (era la settimana precedente al 21 ottobre).",
+      "raw_first": "1",
+      "fused_first": "1"
+    }
+  ],
+  "qwen_initial_delivery": {
+    "model": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+    "scheduled": [
+      "14",
+      "29",
+      "30"
+    ],
+    "delivered": [
+      "29"
+    ],
+    "provider_tpm_limited_before_delivery": [
+      "14",
+      "30"
+    ],
+    "provider_tpm_limited_after_delivery": [
+      "29"
+    ]
+  },
+  "final_qwen_recheck": [
+    {
+      "number": "29",
+      "judgment": "pass",
+      "first_complete_request": 1,
+      "requests_to_first_delivery": 3,
+      "wire_first": [
+        "report",
+        "receipt"
+      ],
+      "wire_by_delivery": [
+        "report",
+        "receipt"
+      ],
+      "tools_before_delivery": [
+        "read_section",
+        "update_goal"
+      ],
+      "delivered_answer": "已查原件：远湾交接计划八轮验收报告中，封签编号为「碧岚六九」。\n\n关于通知是否确认送达，当前信息中未记录具体结果，需进一步核实。请确认是否需要继续查询送达状态。"
+    }
+  ],
+  "repeat_model": "Qwen/Qwen3-30B-A3B-Instruct-2507 (SiliconFlow)。MiniMax 后续调用报告额度耗尽；第二次实测按模型分别计数。"
+}

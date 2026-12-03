@@ -49,7 +49,7 @@ from .config import ScheduleMode, current_interval_seconds, get_heartbeat_config
 
 if TYPE_CHECKING:
     from agent.heartbeat.config import TaskSchedule
-    from agent.memory.ports import MemoryHost
+    from agent.memory.ports import MaintenanceHost
     from agent.messages import EntityData
     from agent.mind.mind import Mind
     from agent.skills.runtime import SkillRuntime
@@ -144,7 +144,7 @@ class HeartbeatEngine:
     _MAX_ANALYSIS_ATTEMPTS = 3  # 实体画像分析连续未执行上限，达到后放弃该实体
 
     def __init__(
-        self, mind: Mind, everything_data: EverythingData, *, memory: MemoryHost, skills: SkillRuntime | None
+        self, mind: Mind, everything_data: EverythingData, *, memory: MaintenanceHost, skills: SkillRuntime | None
     ) -> None:
         self.mind = mind
         self.memory = memory

@@ -587,23 +587,24 @@ class GraphStore:
         from .verification import current_source
 
         db = await self._conn.get_db()
-        anchors = await (await db.execute("SELECT id FROM graph_edges WHERE source_memory_id=? LIMIT ?",
-                                          (memory_id, limit + 1))).fetchall()
+        cursor = await db.execute("SELECT id FROM graph_edges WHERE source_memory_id=? LIMIT ?", (memory_id, limit + 1))
+        anchors = [row[0] for row in await cursor.fetchall()]
         if len(anchors) > limit:
             return []
         routes = []
-        for anchor_id, in anchors:
+        for anchor_id in anchors:
             anchor = await self._fetch_relation(db, anchor_id, active_nodes=True)
             if not anchor or not current_source(anchor):
                 continue
-            rows = await (await db.execute("""
+            cursor = await db.execute("""
                 SELECT id FROM (SELECT id FROM graph_edges WHERE subject_id=? AND id!=? LIMIT ?)
                 UNION SELECT id FROM (SELECT id FROM graph_edges WHERE object_id=? AND id!=? LIMIT ?)
                 LIMIT ?""", (anchor["object"]["id"], anchor_id, limit + 1,
-                             anchor["subject"]["id"], anchor_id, limit + 1, limit + 1))).fetchall()
-            if len(rows) > limit:
+                             anchor["subject"]["id"], anchor_id, limit + 1, limit + 1))
+            neighbors = [row[0] for row in await cursor.fetchall()]
+            if len(neighbors) > limit:
                 continue
-            for edge_id, in rows:
+            for edge_id in neighbors:
                 other = await self._fetch_relation(db, edge_id, active_nodes=True)
                 if other and current_source(other) and other["source_memory_id"] != memory_id:
                     routes.append((anchor, other))

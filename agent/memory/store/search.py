@@ -161,9 +161,10 @@ class SearchEngine:
     async def short_event_window(self, start: date, end: date, limit: int) -> list[MemoryEntry]:
         """只读稀疏的发生日窗口。多取一条辨认密集范围，免去全量计数、排序和向量读取。"""
         db = await self._conn.get_db()
-        rows = await (await db.execute(f"""SELECT {MEM_COLUMNS_NO_EMB}, {ACTIVITY_DAY_SQL} AS event_day
+        cursor = await db.execute(f"""SELECT {MEM_COLUMNS_NO_EMB}, {ACTIVITY_DAY_SQL} AS event_day
             FROM memories WHERE importance>0 AND ({ACTIVITY_DAY_SQL}) BETWEEN ? AND ?
-            AND date(event_day,'+0 days')=event_day LIMIT ?""", (start.isoformat(), end.isoformat(), limit + 1))).fetchall()
+            AND date(event_day,'+0 days')=event_day LIMIT ?""", (start.isoformat(), end.isoformat(), limit + 1))
+        rows = list(await cursor.fetchall())
         return [row_to_entry(row, with_embedding=False) for row in rows] if len(rows) <= limit else []
 
     async def list_tag_page(

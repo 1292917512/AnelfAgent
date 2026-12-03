@@ -1520,6 +1520,7 @@ class MemoryStore(BaseEntity):
         limit: int = 100,
         offset: int = 0,
         include_archived: bool = False,
+        contains_any: tuple[str, ...] = (),
     ) -> list[MemoryEntry]:
         """按 source 分页查询记忆（按 ts_ns 降序，返回序稳定，适合翻页遍历）。
 
@@ -1534,6 +1535,9 @@ class MemoryStore(BaseEntity):
         if memory_type:
             sql += " AND type=?"
             params.append(memory_type.value)
+        if contains_any:
+            sql += " AND EXISTS(SELECT 1 FROM json_each(?) WHERE instr(content,value)>0)"
+            params.append(json.dumps(contains_any, ensure_ascii=False))
         sql += " ORDER BY ts_ns DESC, id DESC LIMIT ? OFFSET ?"
         params.append(limit)
         params.append(max(0, offset))

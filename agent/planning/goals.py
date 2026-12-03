@@ -75,13 +75,14 @@ def goal_index(entry: MemoryEntry, goal: dict[str, Any]) -> dict[str, Any]:
 
 async def iter_goals(
     store: MemoryStore, *, status: str = "all", include_archived: bool = False, title: str = "",
+    contains_any: tuple[str, ...] = (),
 ) -> AsyncIterator[tuple[MemoryEntry, dict[str, Any]]]:
     """完整分页后按领域状态筛选，调用方只能在筛选后限制展示数量。"""
     offset = 0
     while True:
         entries = await store.list_by_source(
             GOAL_SOURCE, memory_type=MemoryType.SEMANTIC, limit=100, offset=offset,
-            include_archived=include_archived,
+            include_archived=include_archived, contains_any=contains_any,
         )
         for entry in entries:
             try:
