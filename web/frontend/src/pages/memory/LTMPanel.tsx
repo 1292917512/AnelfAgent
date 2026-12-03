@@ -10,13 +10,22 @@ import { cn } from "@/lib/utils";
 import { Trash2, Save, Plus, Pencil, X, Search, Merge, Check, ThumbsDown } from "lucide-react";
 import { MemoryTimeline } from "./MemoryTimeline";
 import { MemoryRecordPanel } from "./MemoryRecordPanel";
+import { MemorySourcePage } from "@/components/common/MemoryNavigationPanel";
+import { MemoryListLink, MemoryRecordLink, MemoryTagLink } from "@/components/common/MemorySourceLink";
+import { memoryRecordId } from "@/lib/memory-navigation";
 
 const LTM_PAGE_SIZE = 50;
 
 export function LTMPanel() {
   const [params] = useSearchParams();
   const requested = params.get("memory");
-  return requested === null ? <MemoryList /> : <MemoryRecordPanel reference={requested} />;
+  const reference = params.get("reference");
+  const { t } = useTranslation("memory");
+  if (requested !== null) return <MemoryRecordPanel reference={requested} />;
+  if (reference) return <Card title={t("navigation.title")} actions={<MemoryListLink />}>
+    <MemorySourcePage key={reference} reference={reference} />
+  </Card>;
+  return <MemoryList />;
 }
 
 function MemoryList() {
@@ -164,8 +173,8 @@ function MemoryList() {
           {deleteMutation.error && <QueryError compact error={deleteMutation.error} />}
           {items.length === 0 && <p className="text-sm text-muted">{t("noMemory")}</p>}
           {items.map((item) => {
-            const localId = item.source === "memory" ? /^mem:(\d+)$/.exec(String(item.id))?.[1] : undefined;
-            const id = Number(isSearching ? localId : item.id);
+            const localId = !isSearching || item.source === "memory" ? memoryRecordId(item.id) : undefined;
+            const id = Number(localId);
             const version = Number(item.version);
             const memoryType = String(item.type ?? item.memory_type ?? "unknown");
             const isEditing = editingId === id;
@@ -178,7 +187,9 @@ function MemoryList() {
                   <div className="flex items-center gap-2 flex-wrap">
                     <input type="checkbox" disabled={!Number.isSafeInteger(id)} checked={isSelected} onChange={() => toggleSelect(id)} className="rounded" />
                     <span className="text-[11px] px-2 py-0.5 rounded-full border border-border text-muted">{memoryType}</span>
-                    <span className="text-[11px] text-muted">#{String(item.id)}</span>
+                    <span className="text-[11px] text-muted">{localId
+                      ? <MemoryRecordLink reference={localId}>#{localId}</MemoryRecordLink>
+                      : `#${String(item.id)}`}</span>
                     <span className="text-[11px] text-muted">{t("importanceLabel")}: {String(item.importance ?? "—")}</span>
                     {accessCount > 0 && <span className="text-[11px] text-muted">{t("accessLabel")}: {accessCount}</span>}
                     {!!item.source && <span className="text-[10px] px-1.5 py-0.5 rounded bg-secondary text-muted">{String(item.source)}</span>}
@@ -210,7 +221,7 @@ function MemoryList() {
                 </div>
                 {tags.length > 0 && (
                   <div className="flex gap-1 flex-wrap mb-1">
-                    {tags.map((tg) => <span key={tg} className="text-[10px] px-1.5 py-0.5 rounded-full bg-accent-subtle text-accent">{tg}</span>)}
+                    {tags.map((tg) => <span key={tg} className="text-[10px] px-1.5 py-0.5 rounded-full bg-accent-subtle text-accent"><MemoryTagLink tag={tg} /></span>)}
                   </div>
                 )}
                 {isEditing ? (

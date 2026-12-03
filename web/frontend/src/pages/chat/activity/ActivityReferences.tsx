@@ -1,6 +1,7 @@
 import { Fragment } from "react";
 import { Hash, Radio, UserRound, Users, ArrowUpRight, GraduationCap } from "lucide-react";
 import { Link } from "react-router-dom";
+import { MemoryTagLink } from "@/components/common/MemorySourceLink";
 import { useTranslation } from "react-i18next";
 import type { ActivitySource, ActivityTag } from "@/lib/types/activity";
 import { parseMessageTags } from "@/lib/message-tags";
@@ -39,11 +40,13 @@ export function ActivityTargets({ targets, compact = false }: { targets: Activit
 }
 
 /** 记忆标签保留键和值，和正文标签使用相同的语义样式。 */
-export function MemoryTags({ tags }: { tags: string[] }) {
+export function MemoryTags({ tags, linkToMemory }: { tags: string[]; linkToMemory?: boolean }) {
   return <span className="activity-memory-tags">{tags.map((value, index) => {
     const separator = value.indexOf(":");
-    return separator > 0 ? <ActivityTagLabel key={index} tag={{ key: value.slice(0, separator), value: value.slice(separator + 1), root: "external" }} />
-      : <span className="activity-tag" key={index}><b>{value}</b></span>;
+    const label = separator > 0 ? <ActivityTagLabel tag={{ key: value.slice(0, separator), value: value.slice(separator + 1), root: "external" }} />
+      : <span className="activity-tag"><b>{value}</b></span>;
+    return linkToMemory && !value.startsWith("skill:") ? <MemoryTagLink key={index} tag={value}>{label}</MemoryTagLink>
+      : <Fragment key={index}>{label}</Fragment>;
   })}</span>;
 }
 

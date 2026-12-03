@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, it, vi } from "vitest";
 import { AxiosHeaders } from "axios";
+import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
 import { memoryApi } from "@/lib/api";
 import type { GoalData } from "@/lib/types";
@@ -13,20 +14,58 @@ it("preserves step content, identity and notes while submitting the displayed ve
   const goal: GoalData = {
     goal_id: "test-goal", title: "回归目标", description: "", status: "active", version: 3,
     created_at: "2026-01-01", updated_at: "2026-01-01",
-    steps: [{ step_id: "stable-step", index: 0, content: "检查素材", note: "保留原备注", status: "pending" }],
+    steps: [{ step_id: "stable-step", index: 0, content: "检查素材", note: "保留原备注 [验收报告](anelf-ref:note/memory%2Ftopics%2Fseal.md)\n`[示例](anelf-ref:skill/sample)`", status: "pending" }],
   };
   const response = { status: 200, statusText: "OK", headers: {}, config: { headers: new AxiosHeaders() } };
   const list = vi.spyOn(memoryApi.goals, "list").mockResolvedValue({ ...response, data: { goals: [goal] } });
   const update = vi.spyOn(memoryApi.goals, "update").mockResolvedValue({ ...response, data: goal });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const user = userEvent.setup();
-  const view = render(<QueryClientProvider client={client}><GoalsPanel /></QueryClientProvider>);
+  const view = render(<MemoryRouter><QueryClientProvider client={client}><GoalsPanel /></QueryClientProvider></MemoryRouter>);
   try {
     await user.click(await screen.findByText("回归目标"));
     await user.click(screen.getByText("检查素材"));
+    const report = await screen.findByRole("link", { name: "验收报告" });
+    expect(report.getAttribute("href")).toBe("/memory?tab=notes&note=memory%2Ftopics%2Fseal.md");
+    expect(screen.queryByRole("link", { name: "示例" })).toBeNull();
+    await user.click(report);
+    expect(update).not.toHaveBeenCalled();
+    await user.selectOptions(screen.getByRole("combobox", { name: /检查素材/ }), "in_progress");
     await waitFor(() => expect(update).toHaveBeenCalledWith("test-goal", {
       expected_version: 3, steps: [{ ...goal.steps[0], status: "in_progress" }],
     }));
+  } finally {
+    view.unmount();
+    client.clear();
+    list.mockRestore();
+    update.mockRestore();
+  }
+});
+
+it("refreshes a conflicting step and preserves the other writer's note until a new choice", async () => {
+  await i18n.changeLanguage("zh");
+  const step: GoalData["steps"][number] = { step_id: "seal", content: "核对封签", status: "pending", note: "初稿" };
+  const goal: GoalData = { goal_id: "dock", title: "交接", status: "active", version: 2,
+    created_at: "2026-01-01", updated_at: "2026-01-01", steps: [step] };
+  const latest = { ...goal, version: 3, steps: [{ ...step, note: "对方已补充备注" }] };
+  const response = { status: 200, statusText: "OK", headers: {}, config: { headers: new AxiosHeaders() } };
+  const list = vi.spyOn(memoryApi.goals, "list").mockResolvedValueOnce({ ...response, data: { goals: [goal] } })
+    .mockResolvedValue({ ...response, data: { goals: [latest] } });
+  const update = vi.spyOn(memoryApi.goals, "update").mockRejectedValueOnce(new Error("目标版本已变化"))
+    .mockResolvedValue({ ...response, data: { ok: true } });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const user = userEvent.setup();
+  const view = render(<MemoryRouter><QueryClientProvider client={client}><GoalsPanel /></QueryClientProvider></MemoryRouter>);
+  try {
+    await user.click(await screen.findByText(goal.title));
+    const status = screen.getByRole("combobox", { name: /核对封签/ });
+    await user.selectOptions(status, "in_progress");
+    await screen.findByText("对方已补充备注");
+    expect(status).toHaveProperty("value", "pending");
+    expect(update).toHaveBeenCalledTimes(1);
+    await user.selectOptions(status, "in_progress");
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith("dock", { expected_version: 3,
+      steps: [{ ...latest.steps[0], status: "in_progress" }] }));
   } finally {
     view.unmount();
     client.clear();
@@ -85,7 +124,7 @@ it("shows archived goals under All and restores the viewed version with its step
     await user.click(await screen.findByText(goal.title));
     expect(list).toHaveBeenCalledWith("all", true);
     expect(screen.getByText("归档原因：所有步骤已完成")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /核实资料/ })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("combobox", { name: /核实资料/ })).toHaveProperty("disabled", true);
     await user.click(screen.getByRole("button", { name: "取回归档" }));
     await waitFor(() => expect(restore).toHaveBeenCalledWith(goal.goal_id, goal.version));
   } finally {

@@ -13,6 +13,7 @@ import { Spinner } from "@/components/ui";
 import { memoryApi } from "@/lib/api";
 import type { RecallTestItem } from "@/lib/types";
 import { RecallAttribution } from "./RecallAttribution";
+import { MemoryTagLink } from "@/components/common/MemorySourceLink";
 
 const SOURCE_ORDER: RecallTestItem["source"][] = ["memory", "file", "cognee_chunk", "cognee_graph"];
 
@@ -44,7 +45,7 @@ function SourceGroup({ source, items }: { source: RecallTestItem["source"]; item
             {item.dataset && <span className="font-mono">{item.dataset}</span>}
             {item.path && <span className="truncate max-w-64">{item.path}</span>}
             {item.tags.slice(0, 4).map((tag) => (
-              <span key={tag} className="rounded bg-surface px-1.5 py-0.5">{tag}</span>
+              <span key={tag} className="rounded bg-surface px-1.5 py-0.5"><MemoryTagLink tag={tag} /></span>
             ))}
           </div>
           <RecallAttribution item={item} />

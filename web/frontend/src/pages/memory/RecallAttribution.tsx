@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { RecallTestItem } from "@/lib/types";
-import { CitingNoteLink, MemoryRecordLink, NoteSourceLink } from "@/components/common/MemorySourceLink";
+import { RecallEvidencePath } from "@/components/common/RecallEvidencePath";
+import { MemoryRecordLink, MemoryTagLink, NoteSourceLink } from "@/components/common/MemorySourceLink";
 import { MemoryOrigins } from "./MemoryOrigins";
 
 export function RecallAttribution({ item }: { item: RecallTestItem }) {
@@ -30,11 +31,10 @@ export function RecallAttribution({ item }: { item: RecallTestItem }) {
           <p><NoteSourceLink path={item.path} line={item.provenance.note_section_line}>
             {t("recall.noteHeading", { heading: item.provenance.note_heading })}
           </NoteSourceLink></p>}
-        {item.source === "memory" && typeof item.provenance.via_note === "string" &&
-          <p><CitingNoteLink location={item.provenance.via_note} /></p>}
+        {item.source === "memory" && <RecallEvidencePath provenance={item.provenance} reference={reference} />}
         <MemoryOrigins provenance={item.provenance} />
         {item.tags.length > 0 && <div className="flex flex-wrap gap-1">
-          {item.tags.map((tag) => <span key={tag} className="rounded bg-surface px-1.5 py-0.5">{tag}</span>)}
+          {item.tags.map((tag) => <span key={tag} className="rounded bg-surface px-1.5 py-0.5"><MemoryTagLink tag={tag} /></span>)}
         </div>}
       </div>}
     </details>

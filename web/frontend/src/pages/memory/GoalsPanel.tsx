@@ -1,3 +1,4 @@
+import { GoalSteps } from "./GoalSteps";
 import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
 import { Input, Textarea } from "@/components/ui";
 import { Select } from "@/components/ui/Select";
@@ -11,7 +12,7 @@ import type { GoalData, GoalStep, GoalUpdate } from "@/lib/types";
 import { QueryError } from "@/components/common/AsyncState";
 import { Card } from "@/components/common/Card";
 import { cn } from "@/lib/utils";
-import { Trash2, RefreshCw, Plus, Pencil, X, Target, CheckCircle2, Circle, Clock, XCircle, Info } from "lucide-react";
+import { Trash2, RefreshCw, Plus, Pencil, X, Target, CheckCircle2, Clock, Info } from "lucide-react";
 
 type GoalFilter = "all" | "active";
 
@@ -77,7 +78,7 @@ export function GoalsPanel() {
   const updateStepMutation = useMutation({
     mutationFn: ({ goalId, steps, version }: { goalId: string; steps: GoalData["steps"]; version: number }) =>
       memoryApi.goals.update(goalId, { steps, expected_version: version }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["goals"] }),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["goals"] }),
   });
   const restoreMutation = useMutation({
     mutationFn: (goal: GoalData) => memoryApi.goals.restore(goal.goal_id, goal.version),
@@ -85,21 +86,9 @@ export function GoalsPanel() {
   });
   const error = listError || createMutation.error || deleteMutation.error || updateMutation.error || updateStepMutation.error || restoreMutation.error;
 
-  const stepStatusIcon = (status: string) => {
-    switch (status) {
-      case "completed": return <CheckCircle2 size={14} className="text-ok" />;
-      case "in_progress": return <Clock size={14} className="text-accent" />;
-      case "skipped": return <XCircle size={14} className="text-muted" />;
-      default: return <Circle size={14} className="text-muted" />;
-    }
-  };
-
-  const cycleStepStatus = (goal: GoalData, stepIdx: number) => {
-    const order = ["pending", "in_progress", "completed", "skipped"];
-    const step = goal.steps[stepIdx];
-    if (!step) return;
-    const nextStatus = (order[(order.indexOf(step.status) + 1) % order.length] ?? "pending") as GoalStep["status"];
-    updateStepMutation.mutate({ goalId: goal.goal_id, version: goal.version, steps: goal.steps.map((s, i) => i === stepIdx ? { ...s, status: nextStatus } : s) });
+  const updateStepStatus = (goal: GoalData, index: number, status: GoalStep["status"]) => {
+    const steps = goal.steps.map((step, i) => i === index ? { ...step, status } : step);
+    updateStepMutation.mutate({ goalId: goal.goal_id, version: goal.version, steps });
   };
 
   const isDue = (goal: GoalData) => goal.due_time && new Date(goal.due_time) <= new Date();
@@ -259,24 +248,8 @@ export function GoalsPanel() {
                 </div>
                 <MemoryNavigationPanel key={selectedGoal.goal_id + selectedGoal.version}
                   reference={`anelf-ref:goal/${encodeURIComponent(selectedGoal.goal_id)}`} />
-                {selectedGoal.steps.length > 0 ? (
-                  <div className="space-y-1.5">
-                    <span className="text-xs font-medium text-heading">{t("stepsLabel")} ({selectedGoal.steps.filter(s => s.status === "completed").length}/{selectedGoal.steps.length})</span>
-                    {selectedGoal.steps.map((step, i) => (
-                      <button type="button" key={step.step_id ?? i} disabled={selectedGoal.archived || updateStepMutation.isPending}
-                        className="flex w-full items-center gap-2.5 p-2 text-left rounded-md bg-elevated border border-border enabled:hover:border-border-strong"
-                        onClick={() => cycleStepStatus(selectedGoal, i)}>
-                        {stepStatusIcon(step.status)}
-                        <span className={cn("flex-1 text-sm", step.status === "completed" || step.status === "skipped" ? "text-muted line-through" : "text-foreground")}>
-                          {step.content || step.step}
-                        </span>
-                        {step.note && <span className="text-[10px] text-muted">({step.note})</span>}
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-sm text-muted">{t("noSteps")}</p>
-                )}
+                <GoalSteps steps={selectedGoal.steps} readOnly={Boolean(selectedGoal.archived) || updateStepMutation.isPending}
+                  onChange={(index, status) => updateStepStatus(selectedGoal, index, status)} />
               </div>
             )}
           </Card>

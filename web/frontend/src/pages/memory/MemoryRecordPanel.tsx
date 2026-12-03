@@ -1,12 +1,11 @@
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { Link } from "react-router-dom";
 import { Card } from "@/components/common/Card";
 import { QueryError } from "@/components/common/AsyncState";
 import { memoryApi } from "@/lib/api";
 import { memoryRecordId } from "@/lib/memory-navigation";
 import type { MemorySource } from "@/lib/types";
-import { MemoryRecordLink, NoteSourceLink } from "@/components/common/MemorySourceLink";
+import { MemoryListLink, MemoryRecordLink, MemoryTagLink, NoteSourceLink } from "@/components/common/MemorySourceLink";
 import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
 import { MemoryTimeline } from "./MemoryTimeline";
 import { MemoryOrigins } from "./MemoryOrigins";
@@ -27,7 +26,7 @@ function SourceContent({ source }: { source: MemorySource }) {
       {source.sensitivity !== "normal" && <span>{t("recall.private")}</span>}
       {source.provenance.activity_date && <span>{t("recall.eventDate", { date: source.provenance.activity_date })}</span>}
       {source.timestamp > 0 && <span>{t("recall.recordedAt", { time: new Date(source.timestamp * 1000).toLocaleString() })}</span>}
-      {source.tags.map(tag => <span key={tag} className="rounded bg-elevated px-1.5">{tag}</span>)}
+      {source.tags.map(tag => <span key={tag} className="rounded bg-elevated px-1.5"><MemoryTagLink tag={tag} /></span>)}
     </div>
     {Boolean(source.citing_notes?.length || source.linked_from?.length) && <div className="space-y-1 text-xs">
       <h3 className="font-medium text-heading">{t("recall.citedBy")}</h3>
@@ -52,9 +51,7 @@ export function MemoryRecordPanel({ reference }: { reference: string }) {
   });
   const current = query.data && "reference" in query.data ? memoryRecordId(query.data.reference) : undefined;
   return <div className="space-y-4">
-    <Card title={id ? t("recall.currentRecord", { id }) : t("recall.invalidRecord")} actions={
-      <Link className="text-xs text-accent hover:underline" to="/memory?tab=ltm">{t("recall.recordList")}</Link>
-    }>
+    <Card title={id ? t("recall.currentRecord", { id }) : t("recall.invalidRecord")} actions={<MemoryListLink />}>
       {id && (query.isError ? <QueryError compact error={query.error} retry={() => void query.refetch()} />
         : query.isPending ? <p role="status" className="text-sm text-muted">{t("common:loading")}</p>
         : <>

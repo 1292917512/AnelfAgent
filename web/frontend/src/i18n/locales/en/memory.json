@@ -2,6 +2,8 @@
   "navigation": {
     "tags": "Tags",
     "members": "Records with this tag",
+    "evidencePath": "Retrieval path",
+    "relationId": "Relation #{{id}}",
     "sourceChanged": "Source needs review",
     "title": "Sources and references",
     "back": "Previous source",
@@ -284,6 +286,7 @@
     "explicit_cancelled": "Explicitly cancelled"
   },
   "goalStatusAll": "All",
+  "stepStatusFor": "Status of step “{{step}}”",
   "stepPending": "Pending",
   "stepInProgress": "In Progress",
   "stepCompleted": "Completed",

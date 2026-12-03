@@ -2,6 +2,8 @@
   "navigation": {
     "tags": "标签",
     "members": "使用这个标签的记忆",
+    "evidencePath": "本次追证路径",
+    "relationId": "关系 #{{id}}",
     "sourceChanged": "来源待复核",
     "title": "原件与引用",
     "back": "返回上个原件",
@@ -284,6 +286,7 @@
     "explicit_cancelled": "显式取消"
   },
   "goalStatusAll": "全部",
+  "stepStatusFor": "“{{step}}”的步骤状态",
   "stepPending": "待办",
   "stepInProgress": "进行中",
   "stepCompleted": "已完成",

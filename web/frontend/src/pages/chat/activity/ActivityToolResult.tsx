@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import { Markdown } from "../render/Markdown";
 import { renderTaggedText, TaggedText, MemoryTags } from "./ActivityReferences";
 import { TerminalBlock, toolText } from "@/components/activity/ToolPresentation";
+import { RecallEvidencePath } from "@/components/common/RecallEvidencePath";
 import { CitingNoteLink, MemoryRecordLink, NoteSourceLink } from "@/components/common/MemorySourceLink";
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -14,7 +15,7 @@ function resultItems(value: unknown): Record<string, unknown>[] {
 }
 
 function RecallSource({ item }: { item: Record<string, unknown> }) {
-  if ((item.source === "memory" || item.source === "cognee_chunk") && typeof item.memory_id === "number") {
+  if (item.source === "memory" || (item.source === "cognee_chunk" && typeof item.memory_id === "number")) {
     return <MemoryRecordLink reference={String(item.id)} />;
   }
   if (item.source === "file" && typeof item.path === "string") {
@@ -46,8 +47,10 @@ export function ActivityToolResult({ result, toolName }: { result: string; toolN
       <header><span>{toolName === "recall" ? <RecallSource item={item} /> : String(item.id)}</span>
         {typeof item.score === "number" && <span>{t("activity.recallScore", { score: item.score.toFixed(2) })}</span>}</header>
       <p><TaggedText content={String(item.content)} /></p>
-      {Array.isArray(item.tags) && <MemoryTags tags={item.tags.filter((tag): tag is string => typeof tag === "string")} />}
-      {toolName === "recall" && record(item.provenance) && typeof item.provenance.via_note === "string" &&
+      {Array.isArray(item.tags) && <MemoryTags tags={item.tags.filter((tag): tag is string => typeof tag === "string")} linkToMemory={toolName === "recall"} />}
+      {toolName === "recall" && item.source === "memory" && record(item.provenance) &&
+        <RecallEvidencePath provenance={item.provenance} reference={item.id} />}
+      {toolName === "recall" && item.source !== "memory" && record(item.provenance) && typeof item.provenance.via_note === "string" &&
         <CitingNoteLink location={item.provenance.via_note} />}
     </article>)}</div>)}
     <div className="activity-result-text">{fields.map(({ key, value }) => key === "stdout" || key === "stderr" ? <TerminalBlock key={key} label={key} text={value} warning={key === "stderr"} /> : <div key={key} className={key === "error" ? "text-warn" : undefined}>

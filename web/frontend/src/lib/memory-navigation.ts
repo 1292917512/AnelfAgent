@@ -9,6 +9,25 @@ export function eventNoteDate(path: string): string | undefined {
   return /^memory\/events\/(\d{4}-\d{2}-\d{2})\.md$/.exec(path)?.[1];
 }
 
+/** 已有原文优先进入专用阅读页，其他原生引用沿只读导航查询。 */
+export function memoryReferenceHref(reference: string): string | undefined {
+  if (reference.startsWith("mem:")) {
+    const id = memoryRecordId(reference);
+    return id ? `/memory?tab=ltm&memory=${id}` : undefined;
+  }
+  if (reference.length > 1024 || !/^anelf-ref:[a-z_]+\/[^\s<>]+$/.test(reference)) return;
+  if (reference.startsWith("anelf-ref:note/")) {
+    const encoded = reference.slice("anelf-ref:note/".length);
+    if (encoded.includes("/")) return;
+    try { return noteHref(decodeURIComponent(encoded)); } catch { return; }
+  }
+  return `/memory?${new URLSearchParams({ tab: "ltm", reference })}`;
+}
+
+export function memoryTagHref(tag: string): string | undefined {
+  try { return memoryReferenceHref(`anelf-ref:tag/${encodeURIComponent(tag)}`); } catch { return; }
+}
+
 /** 便签使用受管索引键；普通文档与外部路径仅显示出处。 */
 export function noteHref(path: string, line?: number): string | undefined {
   if (!path.startsWith("memory/") || !path.toLowerCase().endsWith(".md") || path.includes("\\")

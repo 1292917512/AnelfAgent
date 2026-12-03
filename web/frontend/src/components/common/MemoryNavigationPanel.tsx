@@ -24,11 +24,11 @@ export function MemoryNavigationPanel({ reference, chatId }: { reference: string
   return <details className="rounded-md border border-border p-3 text-sm"
     onToggle={e => setOpen(e.currentTarget.open)}>
     <summary className="cursor-pointer font-medium text-heading">{t("navigation.title")}</summary>
-    {open && <SourcePage key={reference} reference={reference} chatId={chatId} />}
+    {open && <MemorySourcePage key={reference} reference={reference} chatId={chatId} />}
   </details>;
 }
 
-function SourcePage({ reference, chatId }: { reference: string; chatId?: string }) {
+export function MemorySourcePage({ reference, chatId }: { reference: string; chatId?: string }) {
   const { t } = useTranslation("memory");
   const [trail, setTrail] = useState<Location[]>([{ reference, offset: 0 }]);
   const here = trail[trail.length - 1] ?? { reference, offset: 0 };
@@ -85,8 +85,8 @@ function SourcePage({ reference, chatId }: { reference: string; chatId?: string 
       {!!data.relations?.length && <section><h4 className="text-xs text-muted">{t("navigation.relations")}</h4>
         <ul>{data.relations.map(e => <li key={e.reference}>{link(e.reference,
           `${label(e.subject)} · ${e.predicate} · ${label(e.object)} (${e.verification === "verified" && e.source_current === false ? t("navigation.sourceChanged") : e.verification})`)} {e.source && link(e.source)}</li>)}</ul></section>}
-      {!hasEdges && <p className="text-xs text-muted">{t("navigation.empty")}</p>}
-      {data.coverage === "partial" && <p className="text-xs text-muted">{t("navigation.partial")}</p>}
+      {data.coverage === "partial" ? <p role="status" className="text-xs text-muted">{t("navigation.partial")}</p>
+        : !hasEdges && <p className="text-xs text-muted">{t("navigation.empty")}</p>}
       <div className="flex gap-2">
         {here.offset > 0 && <Button size="sm" onClick={() => page(Math.max(0, here.offset - 8))}>{t("navigation.earlier")}</Button>}
         {next != null && <Button size="sm" onClick={() => page(next)}>{t("navigation.next")}</Button>}
