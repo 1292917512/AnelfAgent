@@ -141,6 +141,10 @@ async def format_memory_line(
     prov = provenance or {}
     if prov.get("via_note"):
         tail_parts.append(f"由便签 {prov['via_note']} 引用")
+    if prov.get("via_memory"):
+        tail_parts.append(f"沿 {prov['via_memory']} 查得·关系待核对")
+        if prov.get("via_memory_date"):
+            tail_parts.append(f"线索发生于 {prov['via_memory_date']}，与本条日期不同；事件归属、次数及因果均待独立印证")
     if source == "cognee_graph":
         tail_parts.append("图谱综合·非原话")
     if prov.get("conflicts"):

@@ -13,7 +13,7 @@ Model Experience（召回归属标注）:
 - 缓存影响：召回块在尾部动态区（vol>30），不触碰前缀缓存层
 
 Model Experience：计划就绪后基础检索与深探并行补全事实，截止时保留已完成证据。
-Token effect：沿用原结果预算，不新增模型调用；相同 Cognee 通道只请求一次。
+Token effect：沿用原结果预算；明确需沿原文追查时可增加一次有界原生判断，相同 Cognee 通道只请求一次。
 Cache effect：共享仅限当前召回，动态尾部注入，不触碰稳定前缀。
 """
 
@@ -29,6 +29,7 @@ from core.sanitizer import truncate_middle
 
 from .cognee.query_scope import query_scope
 from .embedding import Embedder
+from .evidence_followup import CANDIDATE_LIMIT, follow_evidence
 from .hub import HUB_TAG
 from .memory_store import MemoryStore
 from .memory_types import (
@@ -41,7 +42,7 @@ from .passages import PassageQuery
 from .probe import deep_probe_hub
 from .probe_render import RecallDelta
 from .recall_format import format_recall_line, load_entity_nodes, render_profile_excerpt
-from .recall_policy import reference_note_dirs
+from .recall_policy import reference_note_dirs, wants_evidence_followup
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.tag_intel import ASSOC_PREFIXES
 
@@ -234,6 +235,8 @@ class MemoryRetriever:
             cognee_busy = False
             probe_enabled = fire_probe and get_config_bool("memory_probe_enabled", True)
             probe_task: asyncio.Task[None] | None = None
+            collect_evidence = probe_enabled and self._rerank_client is None and wants_evidence_followup(entity_scope)
+            native_candidates: list[MemorySearchResult] = []
 
             async def _complete_probe() -> None:
                 try:
@@ -278,6 +281,15 @@ class MemoryRetriever:
                 mention_tags = await _mentions()
                 partial_lanes: dict[asyncio.Future, List[MemorySearchResult]] = {}
 
+                async def native_search(q: str, vec: list[float] | None, pool_size: int) -> list[MemorySearchResult]:
+                    hits = await self._store.search_unified(
+                        query=q, query_vec=vec, query_tags=mention_tags or None, limit=pool_size,
+                        min_score=min_score, exclude_note_dirs=reference_dirs,
+                    )
+                    if collect_evidence and q == query:
+                        native_candidates.extend(hits[:CANDIDATE_LIMIT])
+                    return hits
+
                 async def _query_search(
                     q: str, *, targeted: bool = False,
                     remote_after: asyncio.Future[List[MemorySearchResult]] | None = None,
@@ -299,11 +311,7 @@ class MemoryRetriever:
                     diagnostic = RecallDiagnostics()
                     try:
                         return await federated_search(
-                            self._store.search_unified(
-                                query=q, query_vec=vec, query_tags=mention_tags or None,
-                                limit=k * cognee_config.recall_pool_multiplier, min_score=min_score,
-                                exclude_note_dirs=reference_dirs,
-                            ),
+                            native_search(q, vec, k * cognee_config.recall_pool_multiplier),
                             query=q,
                             client=get_cognee_client(),
                             config=cognee_config,
@@ -457,6 +465,14 @@ class MemoryRetriever:
             ]
             if mem_ids:
                 await self._store.record_access(mem_ids)
+
+            # 和便签回读一样，原文追证只补本轮材料，不改变原生召回的访问/遗忘反馈。
+            if native_candidates and not plan.time_sensitive and wants_evidence_followup(entity_scope):
+                followed = await follow_evidence(
+                    self._store, query, entity_scope, native_candidates, results, limit=k, deadline=deadline,
+                )
+                if wants_evidence_followup(entity_scope):
+                    results = followed
 
             # 永久记忆置顶：主人教导/规则类记忆不参与打分竞争，每轮固定注入
             pinned = await self._load_permanent_pins(results)

@@ -130,14 +130,14 @@ class GraphStore:
         self._alias_resolver: Optional[AliasResolver] = None
 
     def set_alias_resolver(self, resolver: Optional[AliasResolver]) -> None:
-        """注入实体别名解析器（业务事务外，仅用于写路径的 key 归一）。"""
+        """注入实体别名解析器，在业务事务外按主身份归一节点键。"""
         self._alias_resolver = resolver
 
     # ------------------------------------------------------------------
     # 内部助手
     # ------------------------------------------------------------------
 
-    async def _normalize_entity_key(self, node_key: str) -> str:
+    async def normalize_entity_key(self, node_key: str) -> str:
         """user/group 节点 key 归一：去子会话后缀 + 别名归一到主身份。"""
         ntype, name = parse_node_key(node_key)
         if ntype not in ("user", "group"):
@@ -241,7 +241,7 @@ class GraphStore:
         self, db: aiosqlite.Connection, node_key: str, label: str = "", *, rename: bool = True,
     ) -> Dict[str, Any]:
         """按 key 取节点，不存在则建档（类型从 key 前缀推断）。"""
-        key = await self._normalize_entity_key(node_key)
+        key = await self.normalize_entity_key(node_key)
         label = label.strip()
         node = await self._get_node_row(db, key)
         if node:
@@ -375,7 +375,7 @@ class GraphStore:
 
     async def get_node(self, node_key: str) -> Optional[Dict[str, Any]]:
         db = await self._conn.get_db()
-        key = await self._normalize_entity_key(node_key)
+        key = await self.normalize_entity_key(node_key)
         return await self._get_node_row(db, key)
 
     async def get_nodes_by_keys(self, node_keys: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
@@ -388,7 +388,7 @@ class GraphStore:
         db = await self._conn.get_db()
         norm_map: Dict[str, str] = {}
         for k in node_keys:
-            norm_map[k] = await self._normalize_entity_key(k)
+            norm_map[k] = await self.normalize_entity_key(k)
         unique_keys = sorted(set(norm_map.values()))
         placeholders = ",".join("?" for _ in unique_keys)
         cursor = await db.execute(
@@ -445,7 +445,7 @@ class GraphStore:
     async def set_node_archived(self, node_key: str, archived: bool) -> bool:
         """归档/恢复节点。归档会级联归档其全部边；恢复只恢复节点本身。"""
         db = await self._conn.get_db()
-        key = await self._normalize_entity_key(node_key)
+        key = await self.normalize_entity_key(node_key)
         async with self._conn.tx(db):
             node = await self._get_node_row(db, key)
             if not node or node["archived"] == archived:
@@ -671,7 +671,7 @@ class GraphStore:
     ) -> Dict[str, Any]:
         """邻域查询：以节点为中心向外扩展 depth 层（1~2），返回节点与边集合。"""
         db = await self._conn.get_db()
-        node = await self._get_node_row(db, await self._normalize_entity_key(node_key))
+        node = await self._get_node_row(db, await self.normalize_entity_key(node_key))
         if not node:
             return {"found": False, "node": None, "nodes": [], "edges": []}
         depth = max(1, min(2, int(depth)))
@@ -755,7 +755,7 @@ class GraphStore:
         db = await self._conn.get_db()
         ids: list[int] = []
         for key in node_keys:
-            node = await self._get_node_row(db, await self._normalize_entity_key(key))
+            node = await self._get_node_row(db, await self.normalize_entity_key(key))
             if node and not node["archived"]:
                 ids.append(node["id"])
         edges = await self._edges_for_node_ids(db, ids, verified_only=True)
@@ -774,8 +774,8 @@ class GraphStore:
     ) -> list[Dict[str, Any]]:
         """BFS 最短关系路径（无向遍历活跃边），返回构成路径的边列表。"""
         db = await self._conn.get_db()
-        src = await self._get_node_row(db, await self._normalize_entity_key(from_key))
-        dst = await self._get_node_row(db, await self._normalize_entity_key(to_key))
+        src = await self._get_node_row(db, await self.normalize_entity_key(from_key))
+        dst = await self._get_node_row(db, await self.normalize_entity_key(to_key))
         if not src or not dst:
             return []
         if src["id"] == dst["id"]:
@@ -820,8 +820,8 @@ class GraphStore:
         典型场景：未入库人物（person:老王）后来有了真实身份（user:qq:123）。
         """
         db = await self._conn.get_db()
-        src_key = await self._normalize_entity_key(source_key)
-        dst_key = await self._normalize_entity_key(target_key)
+        src_key = await self.normalize_entity_key(source_key)
+        dst_key = await self.normalize_entity_key(target_key)
         if src_key == dst_key:
             raise ValueError("源节点与目标节点相同，无需合并")
         async with self._conn.tx(db):

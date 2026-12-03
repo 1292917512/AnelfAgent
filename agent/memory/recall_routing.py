@@ -12,7 +12,15 @@ import math
 import time
 from uuid import uuid4
 
-from agent.judgment import JsonValue, JudgmentError, NoulAnswer, NoulCriteria, NoulQuestion, get_judgment_engine
+from agent.judgment import (
+    JsonValue,
+    JudgmentError,
+    NoulAnswer,
+    NoulCriteria,
+    NoulQuestion,
+    Question,
+    get_judgment_engine,
+)
 from agent.judgment.engine import load_config
 from agent.judgment.evidence import auto_input_budget, conversation_evidence, dialogue_messages, evidence_json
 from core.config import get_config_bool, get_config_float
@@ -51,6 +59,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
             return current_recall_policy(scope), ""
     threshold = max(0.8, min(1.0, get_config_float("memory_recall_route_confidence", 0.9)))
     selected = policy
+    follow_evidence = False
     started = time.monotonic()
     async with hook_execution("memory.route", "context_prepare", HookMode.SYNC, scope=scope) as run:
         record = HookJudgment(uuid4().hex, "Jev", "自动召回分级", time.time(), threshold, model=config.model)
@@ -76,7 +85,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
                 return policy, ""
             run.model_calls = 1
             async with asyncio.timeout_at(deadline):
-                report = await get_judgment_engine().judge(state, {
+                questions: dict[str, Question] = {
                     "grounded": NoulQuestion(
                         instructions="只判断最新请求的任务边界和所需信息范围是否明确，不判断是否已经知道答案。"
                         "请求可用给定材料独立完成，或仅需按明确对象查找一项独立历史事实时，范围已明确。"
@@ -98,7 +107,15 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
                         "不要把只涉及一个项目等同无需历史关联，也不把材料内已充分给出的推理当历史检索。",
                         criteria=NoulCriteria(true="需要多份历史证据交叉核对或关系检索",
                                               false="无需历史关联，或仅定位一项明确事实即可")),
-                }, native_only=True, timeout=max(.001, deadline - loop.time()))
+                }
+                if policy.background and get_config_bool("memory_probe_enabled", True):
+                    questions["followup"] = NoulQuestion(
+                        instructions="最新请求是否要沿一个未点名对象的关系或某个事件的因果链，去找第二份独立的历史原文才能解释完整？"
+                        "单次按日期、编号、项目或名称定位一个事实可直接完成。",
+                        criteria=NoulCriteria(true="存在待核实的中间人物、对象关系或上游原因，值得沿原文继续查证",
+                                              false="单条直接事实、给定材料或日期范围足以完成任务，或无具体追查目标"))
+                report = await get_judgment_engine().judge(
+                    state, questions, native_only=True, timeout=max(.001, deadline - loop.time()))
             record.model = report.model or config.model
             record.input_tokens, record.output_tokens = report.usage.input_tokens, report.usage.output_tokens
             grounded, history, relations = (_probability(report.answers.get(key)) for key in ("grounded", "history", "relations"))
@@ -117,6 +134,10 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
                     record.status, record.reason = "proceed", f"选择 {level}，采用较轻检索的最低判断把握 {record.probability:.0%}"
                 else:
                     record.status, record.reason = "proceed", "选择 deep：背景、历史需求或关联判断不足以安全减少检索"
+                    followup = _probability(report.answers.get("followup"))
+                    follow_evidence = history >= threshold and followup is not None and followup > 0.5
+                    if follow_evidence:
+                        record.basis += "；需要沿原文查证间接关系或上游原因"
         except asyncio.CancelledError:
             record.status, record.reason = "cancelled", "召回分级已取消"
             raise
@@ -126,7 +147,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
         finally:
             record.duration_ms = round((time.monotonic() - started) * 1000)
             run.detail = record.reason
-    apply_adaptive_recall(scope, selected)
+    apply_adaptive_recall(scope, selected, follow_evidence=follow_evidence)
     return selected, _notice(selected.level) if selected.level != "deep" else ""
 
 

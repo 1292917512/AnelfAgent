@@ -49,6 +49,7 @@ class RecallTurn:
     policy: RecallPolicy
     active: bool = True
     adaptive: bool = False
+    follow_evidence: bool = False
 
 
 _override: ContextVar[RecallPolicy | None] = ContextVar("recall_override", default=None)
@@ -104,12 +105,19 @@ def can_adapt_recall(scope: str) -> bool:
                 and state.policy.level == "deep" and get_config_bool("memory_recall_adaptive_enabled", True))
 
 
-def apply_adaptive_recall(scope: str, policy: RecallPolicy) -> None:
+def wants_evidence_followup(scope: str) -> bool:
+    """本轮自动分级明确需要沿中间事实追证；显式策略不参与。"""
+    state = _turn.get()
+    return bool(state and state.active and state.scope == scope and state.follow_evidence)
+
+
+def apply_adaptive_recall(scope: str, policy: RecallPolicy, *, follow_evidence: bool = False) -> None:
     """准备开始前选择一次强度，不覆盖消息、SDK 或频道显式约定。"""
     if can_adapt_recall(scope):
         state = _turn.get()
         assert state is not None
         state.policy, state.adaptive = policy, False
+        state.follow_evidence = follow_evidence and policy.level == "deep" and policy.background
 
 
 def set_turn_recall_policy(policy: RecallPolicy, scope: str) -> None:
@@ -118,6 +126,7 @@ def set_turn_recall_policy(policy: RecallPolicy, scope: str) -> None:
     if turn is None or not turn.active or turn.scope != scope:
         raise ValueError("当前没有可调整的对话轮次")
     turn.adaptive = False
+    turn.follow_evidence = False
     if turn.policy == policy:
         return
     turn.policy = policy

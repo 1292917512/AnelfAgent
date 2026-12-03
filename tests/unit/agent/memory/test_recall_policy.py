@@ -15,6 +15,7 @@ from agent.memory.recall_policy import (
     recall_turn,
     reference_note_dirs,
     set_turn_recall_policy,
+    wants_evidence_followup,
 )
 
 
@@ -65,6 +66,33 @@ async def test_semantic_routing_only_reduces_recall_at_high_confidence(monkeypat
     judge.assert_awaited_once()
     assert judge.await_args.kwargs["native_only"]
     assert "工具回执" not in str(judge.await_args.args[0])
+
+
+async def test_evidence_intent_is_local_to_an_automatic_deep_turn(monkeypatch):
+    from agent.judgment import JudgmentReport, JudgmentSource, NoulAnswer
+    from agent.memory import recall_routing as routing
+
+    report = JudgmentReport(source=JudgmentSource.TYPESAFE, answers={
+        key: NoulAnswer(noul=value) for key, value in
+        {"grounded": .75, "history": .98, "relations": .5, "followup": .65}.items()})
+    cfg = SimpleNamespace(enabled=True, native_configured=True, timeout=10, model="native")
+    monkeypatch.setattr(routing, "load_config", lambda: cfg)
+    judge = AsyncMock(return_value=report)
+    monkeypatch.setattr(routing, "get_judgment_engine", lambda: SimpleNamespace(judge=judge))
+    scope = "user_webui:visitor"
+    query = [{"role": "user", "content": "这次中断的上游原因是什么？"}]
+    async with recall_turn(scope):
+        policy, _ = await routing.route_recall(query, scope)
+        assert policy.level == "deep" and wants_evidence_followup(scope)
+        assert not wants_evidence_followup("user_qq:visitor")
+        set_turn_recall_policy(policy, scope)
+        assert not wants_evidence_followup(scope)
+    assert not wants_evidence_followup(scope)
+    cfg.native_configured = False
+    async with recall_turn(scope):
+        policy, _ = await routing.route_recall(query, scope)
+        assert policy.level == "deep" and not wants_evidence_followup(scope)
+    judge.assert_awaited_once()
 
 
 @pytest.mark.parametrize("failure", ["missing", "invalid", "timeout", "error"])

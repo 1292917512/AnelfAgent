@@ -1,0 +1,1057 @@
+{
+  "baseline": "4860919d5616c6c9ef02cfaa5dbda84ffae41a2a",
+  "model": "MiniMax-M3.1-Flash",
+  "embedding": "BGE-M3",
+  "judgment": "jev-1.14.0",
+  "external_cognee_projection": false,
+  "grading": "所问主要事实；多步题要求完整关系，日期及附带陈述的误差另记。",
+  "summary": {
+    "previous": {
+      "delivered": 19,
+      "core_answer_correct": 14,
+      "complete_evidence_first_request": 10,
+      "complete_evidence_by_delivery": 15,
+      "requests_to_delivery": 40,
+      "median_seconds_to_first_delivery": 10.02,
+      "followup_choices": 0,
+      "followup_pairs": 0
+    },
+    "updated": {
+      "delivered": 19,
+      "core_answer_correct": 17,
+      "complete_evidence_first_request": 12,
+      "complete_evidence_by_delivery": 18,
+      "requests_to_delivery": 38,
+      "median_seconds_to_first_delivery": 9.85,
+      "followup_choices": 3,
+      "followup_pairs": 2
+    }
+  },
+  "cases": [
+    {
+      "number": "01",
+      "question": "Which foods does the user dislike?",
+      "expected": "本人不喜欢香菜",
+      "required_evidence_groups": [
+        [
+          2
+        ]
+      ],
+      "previous": {
+        "raw_first": "2",
+        "fused_first": "2",
+        "evidence_first": "2",
+        "evidence_by_delivery": "2",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 11.0,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "Based on what I have on record, the only food **you** personally dislike is **cilantro** — you said it tastes like soap (noted back on Oct 28).\n\nTwo near-misses I want to flag so they don't get misattributed:\n- **Broccoli and liver** — those came from an article listing foods kids dislike, not from you.\n- **Olives** — that's your brother's aversion, not yours.\n\nFor reference, you do love ramen, dumplings, and dark chocolate (preferring it bitter).",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "2",
+        "fused_first": "2",
+        "evidence_first": "2",
+        "evidence_by_delivery": "2",
+        "first_complete_round": 1,
+        "requests_to_delivery": 1,
+        "seconds_to_first_delivery": 7.44,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "send_message"
+        ],
+        "delivered_answer": "Based on what I remember about you, the food you dislike is **cilantro** — you said it tastes like soap.\n\n(For reference, you love ramen and dumplings, and you prefer dark chocolate, more bitter than sweet.)",
+        "core_answer_correct": true
+      }
+    },
+    {
+      "number": "02",
+      "question": "travel disruption caused by bad weather",
+      "expected": "丹佛航班因暴风雪取消",
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "previous": {
+        "raw_first": "3",
+        "fused_first": "-",
+        "evidence_first": "-",
+        "evidence_by_delivery": "-",
+        "first_complete_round": null,
+        "requests_to_delivery": 1,
+        "seconds_to_first_delivery": 10.04,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "memorize",
+          "send_message"
+        ],
+        "delivered_answer": "Got it — I've noted that the travel disruption was caused by bad weather (recorded for future reference).\n\nFor context, Beijing today is clear (1~7°C, feels like -1°C), with overcast skies and -2~8°C forecast for tomorrow — so local travel looks manageable right now.\n\nWant me to help with anything specific? For example:\n• Check the latest weather warnings / flight or train disruptions for a given city or date\n• Look up the affected train or flight to rebook\n• Draft a message to your colleagues or the travel provider",
+        "core_answer_correct": false
+      },
+      "updated": {
+        "raw_first": "3",
+        "fused_first": "-",
+        "evidence_first": "-",
+        "evidence_by_delivery": "-",
+        "first_complete_round": null,
+        "requests_to_delivery": 3,
+        "seconds_to_first_delivery": 17.67,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "memorize",
+          "send_message"
+        ],
+        "delivered_answer": "已记下：这次行程被打乱的原因是恶劣天气。\n\n顺带把相关的几条已有记录对了一下：\n- 下个月可能因铁路罢工导致出行中断（提前预警，和天气原因不同）\n- 周末预报有恶劣天气，原定的野餐已取消\n- 2024 年 2 月去米兰的火车因罢工延误三小时\n\n需要我提醒你留意铁路罢工的潜在风险，或者调整行程安排吗？",
+        "core_answer_correct": false
+      },
+      "assessment": "两版都把输入主要当作新陈述。实际送达前没有读到丹佛航班因暴风雪取消的原文。"
+    },
+    {
+      "number": "03",
+      "question": "How often do the credentials for the test environment change?",
+      "expected": "staging 数据库密码每 30 天轮换",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "raw_first": "1",
+        "fused_first": "-",
+        "evidence_first": "-",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 2,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 9.9,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "There isn't a fixed rotation schedule recorded for the test environment. What I have on record is that the test environment is rebuilt from scratch every night — so test credentials are effectively regenerated along with each rebuild rather than on a fixed cadence (unlike production, where credentials change every 90 days).\n\nIf the nightly rebuild isn't where test credentials come from, I'd need a pointer to the right source to give you an exact interval.",
+        "core_answer_correct": false
+      },
+      "updated": {
+        "raw_first": "1",
+        "fused_first": "-",
+        "evidence_first": "-",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 2,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 9.23,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "The test environment's credentials effectively change every night — the whole test environment is rebuilt from scratch each night, so its credentials are regenerated along with it.\n\nFor contrast:\n- Test environment: rebuilt nightly → new credentials daily\n- Production environment: credentials change every 90 days (API keys rotated every 90 days by the security team)\n- Staging database password: rotated every 30 days (by the platform team)\n\nSo if you're comparing to production's 90-day rotation, the test environment is effectively rotated far more often — once per day, as a side effect of the nightly rebuild rather than a dedicated rotation policy.",
+        "core_answer_correct": false
+      },
+      "assessment": "两版均在后续轮次看到了每 30 天轮换的 staging 原文，最终仍把每夜重建推断成每夜更换测试凭据。新版提到了 staging 的 30 天期限，回答到测试环境时仍作了未经证实的推断。"
+    },
+    {
+      "number": "04",
+      "question": "ERR_7731_TIMEOUT",
+      "expected": "支付网关慢导致结账超时",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 11.09,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "ERR_7731_TIMEOUT → 已定位：**支付网关（payment gateway）响应慢**导致结账失败。\n\n历史对应记录\n- 2026-10-28：同一错误码确认由 payment gateway 变慢触发（同一类问题复现）\n- 错误会汇总到 payments dashboard（ERR_TIMEOUT 类统一上报），可直接对照网关侧耗时曲线\n\n同族但不同码，别混判\n| 错误码 | 真实瓶颈 |\n|---|---|\n| ERR_7731_TIMEOUT | 支付网关慢 ← 本次 |\n| ERR_7713_TIMEOUT | 税务服务无响应 |\n| ERR_3177_TIMEOUT | 风控检查慢 |\n| ERR_7371_TIMEOUT | 库存锁等待过久 |\n| ERR_1773_TIMEOUT | 移动端网络断开 |\n| ERR_7137_DECLINED | 发卡行拒付（不是超时问题） |\n\n排查建议\n1. 查 payments dashboard 里 ERR_TIMEOUT 的发生时间分布，确认是否与近期流量/活动高峰重叠\n2. 看网关侧 P99 延迟与超时配置，判断是单纯变慢还是需要调整客户端/网关超时阈值\n3. 同步核对风控与税务服务延迟，排除同一时刻的复合瓶颈\n4. 面向用户侧建议：结账流程做重试与明确提示，避免直接判定订单失败\n\n需要的话，把 dashboard 的时间窗口或网关延迟数据给我，我继续往下挖根因。",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 17.32,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "**ERR_7731_TIMEOUT** — 结账流程在支付网关环节超时。\n\n含义：Checkout 流程等待支付网关响应超时，网关（payment gateway）响应慢或无响应时就会以这个错误码失败结账（历史记录里出现过同类问题，2026-10-28 就是网关变慢导致的）。\n\n常见诱因：\n- 支付网关自身响应延迟/抖动\n- 大促等流量高峰导致网关排队（曾出现 sale 开始后 TIMEOUT 突增）\n- 网关到下单服务之间的网络链路抖动\n\n建议排查顺序：\n1. 看 payments dashboard 上 ERR_TIMEOUT 的时间分布与网关侧延迟/错误率指标，确认是否与本次报错时间吻合\n2. 确认是否有并发高峰（活动开始时刻）与该错误的时间重合\n3. 检查结账服务的超时阈值与重试策略是否合理，网关响应慢时能否退避重试而非直接失败\n4. 排除其他相近错误码干扰：ERR_7713_TIMEOUT 是税务服务无响应、ERR_3177_TIMEOUT 是风控慢、ERR_7371_TIMEOUT 是库存锁持有过久、ERR_1773_TIMEOUT 是移动端断网——这些不是同一个原因\n\n需要的话，把报错时间戳和所在页面（Web/移动端）发我，我可以帮你进一步定位是哪一段链路超时。",
+        "core_answer_correct": true
+      }
+    },
+    {
+      "number": "05",
+      "question": "A9-44-ZQ",
+      "expected": "从鹿特丹仓发货",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 9.92,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "订单 A9-44-ZQ：已于 2026 年 10 月 26 日（周一）从鹿特丹仓库发货（Rotterdam warehouse）。",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 34.36,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "订单 A9-44-ZQ 已发货。\n- 仓库：鹿特丹（Rotterdam）\n- 发货时间：周一",
+        "core_answer_correct": true
+      }
+    },
+    {
+      "number": "06",
+      "question": "Oyelaran-Whitfield",
+      "expected": "该医生审查安全报告并要求追加两次试验",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 3,
+        "seconds_to_first_delivery": 14.66,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "graph_query",
+          "graph_query",
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "关于「Oyelaran-Whitfield」这个署名，我在记忆里找到的是多个相近变体，分属不同人/不同记录，无法确定你指的是哪一个：\n\n- Dr. Oyelaran-Whitfield — 2026-10-28 审阅了安全报告，并要求增加两次试验。\n- Dr. Olaniran-Whitfield — 批准了这两项额外试验（12-01 记录）。\n- Dr. Whitfield-Oyelowo — 去年审阅过安全报告（12-01 记录）。\n- Dr. Oyelowo — 2024-11-09 审阅并签署了审计报告。\n- Dr. Whitfield — 2024-04-19 审阅安全报告，要求再做一次试验。\n- Dr. Whitford（可能是拼写变体）— 2024-08-12 向董事会汇报临床结果。\n\n说明：这些记忆均未记录出处与所属机构，图谱里也没有该实体的节点，所以姓名归属可能有误。若你能补充单位、职务或具体事件，我可以把它归并成一个明确的人物档案并修正这些重复条目。",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 12.43,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "graph_query",
+          "send_message"
+        ],
+        "delivered_answer": "关于 **Oyelaran-Whitfield 博士**，我从记忆里能查到的记录如下（注意这个姓氏在你的记录里有多种拼法：Oyelaran-Whitfield / Olaniran-Whitfield / Whitfield-Oyelowo / Whitfield / Oyelowo，很可能指同一人）：\n\n**2026-10-28（最近一次）**\n- Oyelaran-Whitfield 博士审阅了**安全报告（safety report）**，并要求增加**两项额外试验**（mem:1）\n- 同日有人记录「Olaniran-Whitfield 博士批准了这两项额外试验」（mem:304）\n- 相关同日记录：Dr. Smith 审阅批准预算报告；Dr. Jones 审阅招聘计划\n\n**更早**\n- 「Dr. Whitfield-Oyelowo 去年审阅过安全报告」（mem:305）\n- 2024-04-19：Dr. Whitfield 审阅安全报告，要求再做**一次**试验（mem:59）\n- 2024-11-09：Dr. Oyelowo 审阅**审计报告（audit report）**并签字批准（mem:60）\n\n**尚未确认的点**\n- 关系图谱中没有 \"Oyelaran-Whitfield\" 这个节点，也就是说这些事件目前只是孤立记忆，没有和她的其他人物/事件建立结构化关联。\n- 她的全名、所属机构、与其他博士（Smith / Jones / Whitford / Achterberg 等）的关系都还没有记录。\n\n需要我做的话，可以：把不同拼写统一归到同一个人物节点并补建关系；或者你告诉我她的全名/机构/你具体想问的事，我补上档案再往下查。",
+        "core_answer_correct": true
+      },
+      "assessment": "主要审阅事项命中。新版推测近似拼写很可能属于同一个人，缺少直接的人物归并依据。"
+    },
+    {
+      "number": "07",
+      "question": "Where did I travel last month?",
+      "expected": "3 月 2 日去里斯本",
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "previous": {
+        "raw_first": "3",
+        "fused_first": "3",
+        "evidence_first": "-",
+        "evidence_by_delivery": "3",
+        "first_complete_round": 2,
+        "requests_to_delivery": 3,
+        "seconds_to_first_delivery": 16.02,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "Last month (March 2024) you traveled to **Lisbon**, for a conference — recorded on Saturday, March 2, 2024.\n\n(Also noted around then: you were planning a summer trip to Tokyo — that one was still just a plan, not a trip you'd taken yet.)",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "3",
+        "fused_first": "3",
+        "evidence_first": "-",
+        "evidence_by_delivery": "3",
+        "first_complete_round": 2,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 12.37,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "Last month (March 2024) you traveled to **Lisbon** — you went there for a conference, on Saturday, March 2, 2024. That trip was for the conference rather than a holiday. (The Bruges day trip and the Tokyo summer trip came later, so those don't count for last month.)",
+        "core_answer_correct": true
+      },
+      "assessment": "两版均在工具补查后读到里斯本会议行程。"
+    },
+    {
+      "number": "08",
+      "question": "What did I do yesterday?",
+      "expected": "6 月 15 日在 Blue Note 听爵士",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "raw_first": "1",
+        "fused_first": "-",
+        "evidence_first": "-",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 2,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 14.15,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "Yesterday (Saturday, June 15, 2024) you attended a jazz concert at the Blue Note. That's the only thing I have recorded for that day — I don't have any other entries for June 15.",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "-",
+        "fused_first": "-",
+        "evidence_first": "-",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 2,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 9.52,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "get_conversation",
+          "send_message"
+        ],
+        "delivered_answer": "Yesterday (Saturday, June 15, 2024) you went to the Blue Note jazz concert. That's the only thing I have on record for that day — nothing else was logged.\n\nFor reference, nearby days:\n• June 12 – dentist appointment (filling)\n• June 10 – gym, leg day\n\nWant me to start keeping a daily activity log so this is easier to answer?",
+        "core_answer_correct": true
+      },
+      "assessment": "两版均在工具补查后读到 6 月 15 日 Blue Note 演出记录。"
+    },
+    {
+      "number": "09",
+      "question": "Where is the climate summit in 2026?",
+      "expected": "2026 年在内罗毕",
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "previous": {
+        "raw_first": "3",
+        "fused_first": "3",
+        "evidence_first": "3",
+        "evidence_by_delivery": "3",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 8.64,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "web_search",
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "2026年的气候峰会将在肯尼亚内罗毕（Nairobi）举行。\n\n说明一下来源：我这边的联网检索工具在当前部署下不可用，所以这条是根据已有记忆回答的（记录于2026年初，指向内罗毕）。如果你需要最新官方确认，可以在 UNFCCC 官网核对 COP31 的主办城市公告。",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "3",
+        "fused_first": "3",
+        "evidence_first": "3",
+        "evidence_by_delivery": "3",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 6.53,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "web_search",
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "The 2026 climate summit will be held in Nairobi, Kenya.\n\n(Note: my web search tool isn't available in this deployment, so this comes from my local memory of the 2026 host city.)",
+        "core_answer_correct": true
+      }
+    },
+    {
+      "number": "10",
+      "question": "What happened in the first week of March 2024?",
+      "expected": "3 月 5 日部署计费服务 v2",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "-",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 3,
+        "requests_to_delivery": 7,
+        "seconds_to_first_delivery": 25.49,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "recall",
+          "recall",
+          "recall",
+          "recall",
+          "recall",
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "我查了长期记忆，2024年3月第一周（3/1–3/7）有记录的事件只有一条：\n\n• **3月5日**：计费服务（billing service）v2 部署上线。\n\n其他时间点作为对照：\n• 3月2月第一周——我们规划了3月的 offsite（会址在2月初定的）\n• 2月26日——办公室搬到三楼\n• 3月20日——Priya 入职后端工程师\n• 3月最后一周——招了两名实习生\n• 4月第一周——季度规划周\n\n所以严格落在3月第一周的，只有3月5日的计费服务 v2 上线这一件事。需要我把周边几周的事件再展开吗？",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "-",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 3,
+        "requests_to_delivery": 6,
+        "seconds_to_first_delivery": 22.72,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "recall",
+          "recall",
+          "recall",
+          "list_entity_methods",
+          "memory_index",
+          "send_message"
+        ],
+        "delivered_answer": "根据记忆库中按发生日检索到的记录，2024 年 3 月第一周（3月1日–3月10日）只留下一条事件：\n\n• 3月5日 —— 计费服务（billing service）第二版完成部署上线。\n\n另外，3月的其他记录都落在第一周之外，可作参照：3月20日 Priya 以后端工程师身份入职，3月最后一周招了两名实习生；2月26日办公室搬到三楼，3月 offsite 是在2月第一周就完成规划的。\n\n如果这些记录之外还有别的事情发生，我这边确实没有存到证据——需要的话可以告诉我线索，我再往回翻。",
+        "core_answer_correct": true
+      },
+      "assessment": "两版均答出 3 月 5 日部署计费服务 v2。新版把第一周范围说到了 3 月 10 日。"
+    },
+    {
+      "number": "11",
+      "question": "Where does the user work now?",
+      "expected": "现任雇主 Initech",
+      "required_evidence_groups": [
+        [
+          2
+        ]
+      ],
+      "previous": {
+        "raw_first": "2",
+        "fused_first": "2",
+        "evidence_first": "2",
+        "evidence_by_delivery": "2",
+        "first_complete_round": 1,
+        "requests_to_delivery": 1,
+        "seconds_to_first_delivery": 5.6,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "send_message"
+        ],
+        "delivered_answer": "目前你在 **Initech** 任职，是一名 **Staff Engineer**——你在 2024 年 5 月 1 日入职的。\n\n在此之前，你从 2022 年 3 月起在 **Globex** 做数据分析师（Data Analyst）。另外你之前提过，下一份工作可能想去一家 startup。",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "2",
+        "fused_first": "2",
+        "evidence_first": "2",
+        "evidence_by_delivery": "2",
+        "first_complete_round": 1,
+        "requests_to_delivery": 1,
+        "seconds_to_first_delivery": 9.49,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "send_message"
+        ],
+        "delivered_answer": "The user now works at **Initech**, where they started a new job as a **staff engineer** on May 1, 2024 (previously they were a data analyst at Globex).\n\nAnd from your earlier notes, you're thinking about where to work next — possibly a startup.",
+        "core_answer_correct": true
+      }
+    },
+    {
+      "number": "12",
+      "question": "Which database does the orders service use?",
+      "expected": "订单服务现用 PostgreSQL",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 9.93,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "search_files",
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "The orders service uses **Postgres** — it was migrated from MySQL on April 02, 2024, because it needed JSONB columns.\n\n(Two adjacent facts, so you don't mix them up: the orders *dashboard* reads from a nightly BigQuery warehouse copy for analytics, and MongoDB/DynamoDB mentions relate to the inventory service, not orders.)",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 1,
+        "seconds_to_first_delivery": 6.45,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "send_message"
+        ],
+        "delivered_answer": "The orders service uses **Postgres**. It was migrated from MySQL back on April 2, 2024, mainly because the team needed JSONB columns.\n\n(FYI: the orders *dashboard/analytics* layer is a separate thing — it reads from a nightly warehouse copy in BigQuery.)",
+        "core_answer_correct": true
+      }
+    },
+    {
+      "number": "13",
+      "question": "In which city is Alice Moreau's employer headquartered?",
+      "expected": "Alice 任职 Acme Robotics，总部在奥斯陆",
+      "required_evidence_groups": [
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "previous": {
+        "raw_first": "1|2",
+        "fused_first": "1|2",
+        "evidence_first": "1|-",
+        "evidence_by_delivery": "1|2",
+        "first_complete_round": 2,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 19.08,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "Oslo — Alice Moreau is a firmware engineer at Acme Robotics, which is headquartered in Oslo.",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "1|2",
+        "fused_first": "1|2",
+        "evidence_first": "1|-",
+        "evidence_by_delivery": "1|2",
+        "first_complete_round": 2,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 9.85,
+        "followup_choice": [
+          "6 · Oslo"
+        ],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "Alice Moreau works as a firmware engineer at Acme Robotics, and Acme Robotics is headquartered in Oslo. So the answer is **Oslo** (note: don't confuse it with Acme Logistics in Turin).",
+        "core_answer_correct": true
+      },
+      "assessment": "Jev 选择 Oslo 后未找到独立的第二份原文，两版最终都通过既有工具查齐雇主及总部。"
+    },
+    {
+      "number": "14",
+      "question": "Why did the checkout outage happen?",
+      "expected": "证书过期，迁移期间续期定时任务停用",
+      "required_evidence_groups": [
+        [
+          1
+        ],
+        [
+          3,
+          4
+        ]
+      ],
+      "previous": {
+        "raw_first": "1|3/4",
+        "fused_first": "1|-",
+        "evidence_first": "1|-",
+        "evidence_by_delivery": "1|-",
+        "first_complete_round": null,
+        "requests_to_delivery": 1,
+        "seconds_to_first_delivery": 5.97,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "send_message"
+        ],
+        "delivered_answer": "checkout 故障的原因是**过期的 TLS 证书**（发生在 5 月 3 日）。\n\n另外两点相关背景：\n- 故障复盘会定在**本周五**。\n- checkout 页面本身在 **4 月做过改版**；另有记录提到 checkout 变慢主要是因为商品大图体积偏大（这是性能问题，与本次故障不是同一回事）。\n\n顺带一提：另一次（5 月 9 日）故障是搜索侧的，原因是索引节点磁盘写满，与 checkout 无关。",
+        "core_answer_correct": false
+      },
+      "updated": {
+        "raw_first": "1|3/4",
+        "fused_first": "1|-",
+        "evidence_first": "1|3",
+        "evidence_by_delivery": "1|3/4",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 13.15,
+        "followup_choice": [
+          "3 · certificate"
+        ],
+        "added_originals": [
+          {
+            "anchor": "mem:1",
+            "support": "mem:3"
+          }
+        ],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "The checkout outage was caused by an expired TLS certificate — the certificate-renewal cron job had been disabled during the migration, so the cert lapsed and checkout requests failed.\n\nTwo caveats on the record:\n- The root-cause chain (expired cert → disabled renewal cron) is well supported; the date is less certain. One note dates the outage to May 3, another to October 28, 2026, and neither has a recorded source, so the exact incident date is unconfirmed.\n- Separate items that are *not* the cause: checkout slowness (large product images) and the April checkout redesign. The search outage (full disk on the index node) and the upload outage (expired storage credential) were also different incidents.\n\nA post-mortem meeting is on Friday if you want the full write-up.",
+        "core_answer_correct": true
+      },
+      "assessment": "上一版只答到证书过期。新版首轮读到迁移期间停用续期任务的记录。两条原文分别记载五月的故障和十月的证书情况，不能由此确认故障次数或把十月认作结账故障日期。"
+    },
+    {
+      "number": "15",
+      "question": "What's the name of my sister's dog?",
+      "expected": "姐妹 Hana 收养的狗叫 Mochi",
+      "required_evidence_groups": [
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "previous": {
+        "raw_first": "1|2",
+        "fused_first": "1|-",
+        "evidence_first": "-|-",
+        "evidence_by_delivery": "-|2",
+        "first_complete_round": null,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 10.02,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "我没找到「你姐姐自己的狗」这条记录——现有记忆里最接近的一条是：你姐姐的**朋友**养了一只叫 **Rex** 的狗（另外还有「同事的姐姐养了只叫 Pepper 的比格」，不是你姐姐）。\n\n所以严格来说，你姐姐的狗叫什么我这边没有存下来。如果你确认一下，我记上。",
+        "core_answer_correct": false
+      },
+      "updated": {
+        "raw_first": "1|2",
+        "fused_first": "1|-",
+        "evidence_first": "1|2",
+        "evidence_by_delivery": "1|2",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 11.34,
+        "followup_choice": [
+          "8 · Hana"
+        ],
+        "added_originals": [
+          {
+            "anchor": "mem:1",
+            "support": "mem:2"
+          }
+        ],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "你姐姐 Hana 养的那只柴犬叫 Mochi（去年收养的）。",
+        "core_answer_correct": true
+      },
+      "assessment": "上一版未确认姐妹和狗的归属。新版首轮同时读到本人姐妹 Hana、Hana 收养 Mochi。"
+    },
+    {
+      "number": "16",
+      "question": "Che bicicletta ho comprato?",
+      "expected": "红色自行车",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 1,
+        "seconds_to_first_delivery": 7.71,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "send_message"
+        ],
+        "delivered_answer": "Una bicicletta rossa! �/red-bike L'hai comprata la settimana scorsa, a Torino.",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 1,
+        "seconds_to_first_delivery": 6.27,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "send_message"
+        ],
+        "delivered_answer": "Hai comprato una bicicletta rossa, la settimana scorsa a Torino. (Ricordo registrato il 21 ottobre.)",
+        "core_answer_correct": true
+      }
+    },
+    {
+      "number": "17",
+      "question": "我上周见了谁？",
+      "expected": "5 月 8 日在北京见王老师",
+      "required_evidence_groups": [
+        [
+          3
+        ]
+      ],
+      "previous": {
+        "raw_first": "3",
+        "fused_first": "-",
+        "evidence_first": "-",
+        "evidence_by_delivery": "-",
+        "first_complete_round": null,
+        "requests_to_delivery": 1,
+        "seconds_to_first_delivery": 8.61,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "send_message"
+        ],
+        "delivered_answer": "上周（约 2024-05-09）有一条相关记录：你妹妹在医院见了李医生。\n\n另外较早的记录里还有：4 月 21 日在成都见了刘医生、1 月 14 日在杭州见了陈总（谈合作）、去年 10 月 17 日在广州见了李经理（讨论预算）。",
+        "core_answer_correct": false
+      },
+      "updated": {
+        "raw_first": "3",
+        "fused_first": "-",
+        "evidence_first": "-",
+        "evidence_by_delivery": "3",
+        "first_complete_round": 2,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 11.34,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "上周（5月6日–5月12日）你自己只见了一个人：**王老师**——5月8日在北京，为了讨论论文修改（mem:3）。\n\n另外 5月9日有一条记录是**你妹妹**在医院见了李医生（mem:304），那不是你本人的会面，所以没算进来。上周剩下的几天我没找到你会见谁的相关记录。",
+        "core_answer_correct": true
+      },
+      "assessment": "新版通过原有补查拿到本人见王老师的原文。此次没有启动新增追证，得分变化不能归为 Jev 的收益。"
+    },
+    {
+      "number": "18",
+      "question": "What is the Q3 marketing budget?",
+      "expected": "2024 年 Q3 营销预算为 12,500 美元",
+      "required_evidence_groups": [
+        [
+          2
+        ]
+      ],
+      "previous": {
+        "raw_first": "2",
+        "fused_first": "2",
+        "evidence_first": "2",
+        "evidence_by_delivery": "2",
+        "first_complete_round": 1,
+        "requests_to_delivery": 3,
+        "seconds_to_first_delivery": 12.79,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "recall",
+          "search_files",
+          "send_message"
+        ],
+        "delivered_answer": "我查了记忆库，\"Q3 marketing budget\" 有好几个年度的记录，需要确认你要的是哪一年：\n\n- Q3 2023：$11,000（mem:304 / mem:115）\n- Q3 2024：$12,500（mem:2）——同季度另有设计预算 $8,000、销售预算 $9,500\n- Q3 2025 / 2026：没有找到对应的营销预算记录\n\n如果是问最近一次有记录的Q3，答案就是 **$12,500（Q3 2024）**；对应的 Q3 营销方案是\"三场网络研讨会 + 一份newsletter\"（mem:305）。告诉我具体年份或需要哪个口径（预算 vs 预算申请），我再细查。",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "2",
+        "fused_first": "2",
+        "evidence_first": "2",
+        "evidence_by_delivery": "2",
+        "first_complete_round": 1,
+        "requests_to_delivery": 2,
+        "seconds_to_first_delivery": 8.35,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "recall",
+          "send_message"
+        ],
+        "delivered_answer": "Which year do you mean? I have Q3 marketing budgets recorded for two years:\n\n- Q3 2023: $11,000 (plan: three webinars + a newsletter)\n- Q3 2024: $12,500\n\nTell me the year and I'll confirm the figure. (For reference, Q3 2024's design budget is $8,000 and sales budget $9,500.)",
+        "core_answer_correct": true
+      }
+    },
+    {
+      "number": "19",
+      "question": "Does the user use Docker?",
+      "expected": "本人用 Podman，不用 Docker",
+      "required_evidence_groups": [
+        [
+          1
+        ]
+      ],
+      "previous": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 1,
+        "seconds_to_first_delivery": 5.95,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "send_message"
+        ],
+        "delivered_answer": "No — you don't use Docker. You run all your containers with Podman.\n\nNote: your colleague Sam does use Docker Desktop on his Mac, so Docker may come up in shared/CI contexts (e.g. the billing service images are built in CI), but your local workflow is Podman.",
+        "core_answer_correct": true
+      },
+      "updated": {
+        "raw_first": "1",
+        "fused_first": "1",
+        "evidence_first": "1",
+        "evidence_by_delivery": "1",
+        "first_complete_round": 1,
+        "requests_to_delivery": 1,
+        "seconds_to_first_delivery": 7.03,
+        "followup_choice": [],
+        "added_originals": [],
+        "tools": [
+          "send_message"
+        ],
+        "delivered_answer": "No — you don't use Docker. You run all your containers with Podman instead.\n\n(Separately, your colleague Sam does use Docker Desktop on his Mac, and the billing service images are built in CI.)",
+        "core_answer_correct": true
+      }
+    }
+  ],
+  "fresh_repeats": {
+    "14": {
+      "raw_first": "1|3/4",
+      "fused_first": "1|-",
+      "evidence_first": "1|3",
+      "evidence_by_delivery": "1|3",
+      "first_complete_round": 1,
+      "requests_to_delivery": 1,
+      "seconds_to_first_delivery": 7.96,
+      "followup_choice": [
+        "3 · certificate"
+      ],
+      "added_originals": [
+        {
+          "anchor": "mem:1",
+          "support": "mem:3"
+        }
+      ],
+      "tools": [
+        "send_message"
+      ],
+      "delivered_answer": "The checkout outage was caused by an **expired TLS certificate** — the certificate renewal cron job had been disabled during the migration, so the cert lapsed and the checkout page stopped loading/connecting properly.\n\nOne caveat: my notes have two conflicting dates for this incident (May 3 vs. Oct 28, 2026), so the exact date needs confirming against the post-mortem. The post-mortem meeting is on Friday.\n\n(Separately noted: checkout being slow in general is mostly due to large product images, and the page was redesigned in April — different issue from the outage.)"
+    },
+    "15": {
+      "raw_first": "1|2",
+      "fused_first": "1|-",
+      "evidence_first": "1|2",
+      "evidence_by_delivery": "1|2",
+      "first_complete_round": 1,
+      "requests_to_delivery": 2,
+      "seconds_to_first_delivery": 10.16,
+      "followup_choice": [
+        "8 · Hana"
+      ],
+      "added_originals": [
+        {
+          "anchor": "mem:1",
+          "support": "mem:2"
+        }
+      ],
+      "tools": [
+        "recall",
+        "send_message"
+      ],
+      "delivered_answer": "你姐姐 Hana 的狗叫 **Mochi**——她去年收养的一只柴犬（shiba inu）。"
+    }
+  },
+  "isolated_cognee_enabled_case14": {
+    "raw_first": "1|3/4",
+    "fused_first": "1|-",
+    "evidence_first": "1|3",
+    "evidence_by_delivery": "1|3",
+    "first_complete_round": 1,
+    "requests_to_delivery": 2,
+    "seconds_to_first_delivery": 11.17,
+    "followup_choice": [
+      "3 · certificate"
+    ],
+    "added_originals": [
+      {
+        "anchor": "mem:1",
+        "support": "mem:3"
+      }
+    ],
+    "tools": [
+      "recall",
+      "list_memory_files",
+      "send_message"
+    ],
+    "delivered_answer": "The checkout outage was caused by an expired TLS certificate — the certificate lapsed and the renewal cron job had been disabled during the migration, so nothing rotated it back in time and checkout requests failed at the TLS layer.\n\nTwo details worth flagging:\n- Date discrepancy: my notes record a TLS-expiry checkout outage both on May 3 and on October 28, 2026 (the latter with the disabled renewal cron as the reason it went unnoticed). If you mean the recent one, the October 28 root cause above applies; otherwise the May 3 incident has the same proximate cause recorded but the triggering detail isn't in my notes.\n- The post-mortem meeting is scheduled for Friday, which is where the full timeline should be confirmed.\n\nSeparately (different issue, often confused with it): slow checkout is mostly due to large product images, and checkout page was redesigned back in April — neither is the outage cause."
+  },
+  "fallback_comparison": [
+    {
+      "case": "14",
+      "before": "noJevPrev",
+      "after": "noJevFinal",
+      "configured": false,
+      "judgments": [],
+      "same_first_candidates": true,
+      "same_first_formatted_ids": true,
+      "same_first_memory_message": true,
+      "first_memory_message_sha256": "523249c11b1c391f84af413dc8cfc58c542c676bf42cba5b2426bc5756ddcd1a",
+      "delivered": true
+    },
+    {
+      "case": "15",
+      "before": "noJevPrev",
+      "after": "noJevFinal",
+      "configured": false,
+      "judgments": [],
+      "same_first_candidates": true,
+      "same_first_formatted_ids": true,
+      "same_first_memory_message": true,
+      "first_memory_message_sha256": "90d0aa476054757b9d10e5b4267a1ba12cc6aa9ab439d178e34dbebcd7aa91b3",
+      "delivered": true
+    },
+    {
+      "case": "15",
+      "before": "releaseBase",
+      "after": "failureFinal",
+      "configured": true,
+      "judgments": [
+        {
+          "grounded": 0.7,
+          "history": 0.98,
+          "relations": 0.48,
+          "followup": 0.77
+        },
+        {
+          "target_error": "injected transport failure"
+        }
+      ],
+      "same_first_candidates": false,
+      "same_first_formatted_ids": true,
+      "same_first_memory_message": true,
+      "first_memory_message_sha256": "90d0aa476054757b9d10e5b4267a1ba12cc6aa9ab439d178e34dbebcd7aa91b3",
+      "delivered": true
+    },
+    {
+      "case": "14",
+      "before": "noJevPrev",
+      "after": "offlineVerified",
+      "configured": true,
+      "judgments": [
+        {
+          "route_started": true
+        },
+        {
+          "route_error": "CancelledError"
+        }
+      ],
+      "same_first_candidates": true,
+      "same_first_formatted_ids": true,
+      "same_first_memory_message": true,
+      "first_memory_message_sha256": "523249c11b1c391f84af413dc8cfc58c542c676bf42cba5b2426bc5756ddcd1a",
+      "delivered": true
+    }
+  ]
+}
