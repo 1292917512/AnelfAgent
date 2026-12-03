@@ -1103,15 +1103,9 @@ async def list_memory_files() -> str:
     name="read_memory_file", path_resolver=resolve_memory_file,
     group="notes", tags=["always", "core", "heartbeat"], source="mind.notes",
     description=(
-        "读取指定记忆文件的内容（memory/reflections.md、memory/entities.md 等）。"
-        "memory/ 是便签索引命名空间，不能使用 .. 跳转；普通项目文件（包括 .md）请用 read_file。"
-        "recall 结果中 file 来源标注的路径去掉行号后缀（如 memory/heartbeat.md:1-20 → "
-        "memory/heartbeat.md）即可直接作为 file_path，读取该条记忆的完整上下文。"
-        "默认全量读取；文件超过全量上限会被拒绝，此时用 offset/limit 按行号窗口分段读取，"
-        "或用 tail_lines 取末尾 N 行（看日志/台账尾部用它），两种分段方式互斥。"
-        "返回两个字段：content（原始内容，用于 write_memory_file/patch_memory_file 的写回）"
-        "和 view（带行号的显示内容，用于 edit_memory_lines 定位行号，窗口读取时为真实行号）。"
-        "对文件做精确修改时，old_text 和写回内容必须来自 content 字段，不要包含 view 中的行号前缀。"
+        "读取 memory/ 下的便签。file_path 只传路径；用召回的 note_section_line 或起始行作 offset，按 limit 回读该节。"
+        "默认读全文，大文件分段读；取末尾用 tail_lines，与 offset/limit 互斥。"
+        "view 带真实行号，供 edit_memory_lines 定位；old_text 和写回正文取自 content。普通项目文件用 read_file。"
     ),
 )
 async def _tool_read_memory_file(

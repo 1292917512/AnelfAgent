@@ -10,7 +10,8 @@
 I/O 之外的逻辑）。
 
 Model Experience：沿用 channel/uid/group_id/name/scope 标签区分涉及对象与材料会话。
-每条增加约 20～60 tokens 的出处与索引；身份批量查询，无新增模型调用。
+每条增加约 20～60 tokens 的出处与索引；手动召回的便签可带一个已核对的章节行号。
+身份批量查询，无新增模型调用。
 只改变召回与工具结果，不改变上下文分层；同组事实去重和排序保持字节稳定。
 """
 
@@ -190,6 +191,8 @@ def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
         provenance = {"attribution": "file"}
         if heading := result.provenance.get("note_heading"):
             provenance["note_heading"] = heading
+        if result.note_signature and (line := result.provenance.get("note_section_line")):
+            provenance["note_section_line"] = line
     else:
         provenance = visible_provenance(result.provenance)
     return {
@@ -197,7 +200,7 @@ def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
         "evidence_kind": "graph_synthesis" if result.source == "cognee_graph" else
                          "source_chunk" if result.source == "cognee_chunk" else result.source,
         "truncated": len(result.snippet) > 300,
-        "id": result.memory_reference() or result.id, "source": result.source,
+        "id": reference or result.id, "source": result.source,
         "content": excerpt(result.snippet, 300), "type": result.memory_type or "",
         "tags": result.tags, "score": round(result.score, 3),
         "provenance": provenance,

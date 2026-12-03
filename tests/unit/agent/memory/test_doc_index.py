@@ -325,6 +325,9 @@ async def test_live_notes_validate_chunks_and_follow_only_current_section_eviden
         assert any(item["path"] == key for item in notes.list_all_memory_files())
         import json
         manual = json.loads(await tools.recall("mercuryalias"))
+        section = next(item for item in manual["results"] if item.get("path") == key)
+        assert section["provenance"]["note_section_line"] == 3
+        assert "note_references" not in section["provenance"]
         assert [item["id"] for item in manual["related"] if item.get("hop") == "note"] == [r.id for r in allowed]
         assert notes.read_note_snapshot(key) == (note, revision)
         assert MemoryService.delete_memory_file(key, revision)

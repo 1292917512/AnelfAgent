@@ -354,13 +354,14 @@ class MemoryStore(BaseEntity):
         return await self._fetch_entry(db, memory_id)
 
     @staticmethod
-    async def _fetch_entry(db: aiosqlite.Connection, memory_id: int) -> Optional[MemoryEntry]:
-        """在已持有的连接上读取单条记忆（tx 内嵌套读取专用，不重新取连接）。"""
-        cursor = await db.execute(f"SELECT {_MEM_COLUMNS} FROM memories WHERE id=?", (memory_id,))
+    async def _fetch_entry(db: aiosqlite.Connection, memory_id: int, *, with_embedding: bool = True) -> Optional[MemoryEntry]:
+        """复用当前连接读取单条记忆，按调用方需要选择是否加载向量。"""
+        columns = _MEM_COLUMNS if with_embedding else _MEM_COLUMNS_NO_EMB
+        cursor = await db.execute(f"SELECT {columns} FROM memories WHERE id=?", (memory_id,))
         row = await cursor.fetchone()
         if not row:
             return None
-        return row_to_entry(row)
+        return row_to_entry(row, with_embedding=with_embedding)
 
     async def update_importance(self, memory_id: int, importance: float) -> None:
         db = await self._get_db()
@@ -1412,7 +1413,7 @@ class MemoryStore(BaseEntity):
         log(f"🔗 记忆合并: {[d.id for d in drops]} → keep id={keep.id}", tag="思维")
         return keep.id
 
-    async def resolve(self, memory_id: int) -> Dict[str, Any]:
+    async def resolve(self, memory_id: int, *, with_embedding: bool = True) -> Dict[str, Any]:
         """mem:ID 分层解析：active / merged / archived / tombstone / missing。
 
         指针稳定性语义：合并不消灭 id——被并入条目软标记 merged_into，沿链
@@ -1423,8 +1424,9 @@ class MemoryStore(BaseEntity):
         chain: list[int] = []
         current_id = memory_id
         entry: Optional[MemoryEntry] = None
+        db = await self._get_db()
         for _ in range(3):
-            entry = await self.get(current_id)
+            entry = await self._fetch_entry(db, current_id, with_embedding=with_embedding)
             if entry is None:
                 break
             target = merged_redirect_target(entry.metadata)
@@ -1435,7 +1437,6 @@ class MemoryStore(BaseEntity):
         else:
             return {"status": "merged", "entry": None, "chain": chain}
 
-        db = await self._get_db()
         cursor = await db.execute(
             "SELECT id, type, content, tags_json, source, ts_ns, metadata_json, archived_at_ns, archive_reason "
             "FROM memories_archive WHERE id=?",

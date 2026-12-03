@@ -9,6 +9,7 @@ import { graphApi } from "@/lib/api";
 import type { GraphEdge, GraphNode } from "@/lib/types";
 import { Button, Input } from "@/components/ui";
 import { Drawer } from "@/components/common/Drawer";
+import { MemoryRecordLink } from "@/components/common/MemorySourceLink";
 
 interface Props {
   node: GraphNode | null;
@@ -151,7 +152,7 @@ export function GraphNodeDrawer({
                     </span>
                   </div>
                   {edge.source_memory_id && <div className="mt-1 text-xs text-muted">
-                    mem:{edge.source_memory_id}{edge.sensitivity && edge.sensitivity !== "normal" && ` · ${t("memory:recall.private")}`}
+                    <MemoryRecordLink reference={edge.source_memory_id} />{edge.sensitivity && edge.sensitivity !== "normal" && ` · ${t("memory:recall.private")}`}
                   </div>}
                   {edge.evidence && <div className="mt-1 text-xs text-muted">{edge.evidence}</div>}
                 </div>

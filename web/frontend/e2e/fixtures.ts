@@ -1,4 +1,4 @@
-import { test as base, type Page } from "@playwright/test";
+import { test as base, type BrowserContext, type Page } from "@playwright/test";
 import packageInfo from "../package.json" with { type: "json" };
 
 export const persona = { name: "Daily assistant", description: "General purpose", personality: ["Patient"] };
@@ -12,7 +12,7 @@ export const metadata = { groups: [{ group: "adapter/telegram", items: [
   { key: "telegram_proxy_mode", type: "enum", description: "Network policy", value: "system", default: "system", editable: true, options: ["system", "direct", "proxy"], related_key: "proxy_enabled" },
 ] }] };
 
-export async function mockApi(page: Page, { seedAppearance = true }: { seedAppearance?: boolean } = {}) {
+export async function mockApi(page: Page | BrowserContext, { seedAppearance = true }: { seedAppearance?: boolean } = {}) {
   if (seedAppearance) {
     await page.addInitScript(() => { if (!localStorage.getItem("i18nextLng")) localStorage.setItem("i18nextLng", "en"); localStorage.setItem("theme", "light"); });
   }

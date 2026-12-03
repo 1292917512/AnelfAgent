@@ -4,11 +4,11 @@ import { memoryApi } from "@/lib/api";
 import { apiErrorMessage } from "@/lib/api/client";
 import { Card } from "@/components/common/Card";
 
-export function MemoryTimeline() {
+export function MemoryTimeline({ memoryId = 0 }: { memoryId?: string | number }) {
   const { t } = useTranslation("memory");
   const query = useInfiniteQuery({
-    queryKey: ["memoryTimeline"], initialPageParam: 0,
-    queryFn: ({ pageParam }) => memoryApi.timeline(0, pageParam).then(r => r.data),
+    queryKey: ["memoryTimeline", memoryId], initialPageParam: 0,
+    queryFn: ({ pageParam }) => memoryApi.timeline(memoryId, pageParam).then(r => r.data),
     getNextPageParam: page => page.next_cursor ?? undefined,
   });
   const items = query.data?.pages.flatMap(page => page.items) ?? [];

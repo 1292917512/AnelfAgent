@@ -6,6 +6,8 @@ import { Card } from "@/components/common/Card";
 import { Button, LoadingBlock, Switch } from "@/components/ui";
 import { toast } from "@/stores/toast-store";
 import { cn } from "@/lib/utils";
+import { Link } from "react-router-dom";
+import { ConfigLink } from "@/components/common/ConfigLink";
 
 const LEVELS = ["off", "tags", "fast", "deep"] as const;
 
@@ -88,6 +90,10 @@ export function RecallPolicyPanel() {
       <p className="mt-4 text-xs leading-6 text-muted">
         {t("recallPolicy.scope")}
       </p>
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2 text-xs text-accent">
+        <ConfigLink config={{ key: "memory_recall_adaptive_enabled" }}>{t("recallPolicy.adaptive")}</ConfigLink>
+        <Link to="/models?tab=judgment" className="hover:underline">{t("recallPolicy.judgment")}</Link>
+      </div>
     </Card>
   );
 }

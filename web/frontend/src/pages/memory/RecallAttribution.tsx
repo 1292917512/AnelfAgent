@@ -1,11 +1,14 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { RecallTestItem } from "@/lib/types";
+import { CitingNoteLink, MemoryRecordLink, NoteSourceLink } from "@/components/common/MemorySourceLink";
+import { MemoryOrigins } from "./MemoryOrigins";
 
 export function RecallAttribution({ item }: { item: RecallTestItem }) {
   const { t } = useTranslation("memory");
   const [open, setOpen] = useState(false);
   const origins = item.provenance.origins ?? [];
+  const reference = item.source === "memory" ? item.memory_ref ?? item.id : item.source === "cognee_chunk" ? item.memory_ref : undefined;
   const date = (value: number) => new Date(value * 1000).toLocaleString();
   return (
     <details className="mt-2 text-xs text-muted" onToggle={(event) => setOpen(event.currentTarget.open)}>
@@ -17,26 +20,19 @@ export function RecallAttribution({ item }: { item: RecallTestItem }) {
       {open && <div className="mt-2 space-y-2 rounded border border-border p-2 break-words">
         <p>{t("recall.attributionHint")}</p>
         {item.timestamp ? <p>{t("recall.recordedAt", { time: date(item.timestamp) })}</p> : null}
+        {reference && <p>{t("recall.original")} · <MemoryRecordLink reference={reference} /></p>}
         {item.source === "cognee_graph" && <p>{t("recall.graphInference")}</p>}
-        {item.path ? <p className="font-mono">{item.path}:{item.start_line ?? 0}-{item.end_line ?? 0}</p>
+        {item.path ? <p className="font-mono"><NoteSourceLink path={item.path} line={item.start_line}>
+          {item.path}{!!item.start_line && `:${item.start_line}${item.end_line ? `-${item.end_line}` : ""}`}
+        </NoteSourceLink></p>
           : origins.length === 0 && <p>{t("recall.unknownOrigin")}</p>}
         {item.source === "file" && typeof item.provenance.note_heading === "string" &&
-          <p>{t("recall.noteHeading", { heading: item.provenance.note_heading })}</p>}
+          <p><NoteSourceLink path={item.path} line={item.provenance.note_section_line}>
+            {t("recall.noteHeading", { heading: item.provenance.note_heading })}
+          </NoteSourceLink></p>}
         {item.source === "memory" && typeof item.provenance.via_note === "string" &&
-          <p>{t("recall.viaNote", { path: item.provenance.via_note })}</p>}
-        {origins.map((origin, index) => (
-          <div key={index} className="space-y-1 border-l border-border pl-2">
-            <p>{t(origin.kind === "event_note" ? "recall.eventNote" : origin.kind === "conversation_summary" ? "recall.conversationSummary" : "recall.agentNote")}</p>
-            <p className="font-mono">{origin.file_path ? `${origin.file_path} §${origin.part}` : origin.scope}</p>
-            {origin.quote && <blockquote>{origin.quote}</blockquote>}
-            {origin.started_at ? <p>{date(origin.started_at)}
-              {origin.ended_at && origin.ended_at !== origin.started_at ? ` — ${date(origin.ended_at)}` : ""}</p> : null}
-            {origin.message_ids?.length ? <p>{t("recall.materialMessages", { ids: origin.message_ids.join(", ") })}</p> : null}
-          </div>
-        ))}
-        {(item.provenance.origin_count ?? 0) > origins.length && <p>
-          {t("recall.moreOrigins", { count: item.provenance.origin_count })}
-        </p>}
+          <p><CitingNoteLink location={item.provenance.via_note} /></p>}
+        <MemoryOrigins provenance={item.provenance} />
         {item.tags.length > 0 && <div className="flex flex-wrap gap-1">
           {item.tags.map((tag) => <span key={tag} className="rounded bg-surface px-1.5 py-0.5">{tag}</span>)}
         </div>}

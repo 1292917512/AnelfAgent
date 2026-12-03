@@ -5,12 +5,13 @@ import { Search, ChevronRight } from "lucide-react";
 import { Badge } from "@/components/ui";
 import { Button } from "@/components/ui";
 import { Card } from "@/components/common/Card";
+import { QueryError } from "@/components/common/AsyncState";
 import { EmptyState } from "@/components/ui";
 import { Input } from "@/components/ui";
 import { Select } from "@/components/ui";
 import { Spinner } from "@/components/ui";
 import { memoryApi } from "@/lib/api";
-import type { RecallTestItem, RecallTestResult } from "@/lib/types";
+import type { RecallTestItem } from "@/lib/types";
 import { RecallAttribution } from "./RecallAttribution";
 
 const SOURCE_ORDER: RecallTestItem["source"][] = ["memory", "file", "cognee_chunk", "cognee_graph"];
@@ -65,25 +66,23 @@ export function RecallTester({ preset = "all" }: { preset?: "all" | "cognee" }) 
   const [tags, setTags] = useState("");
   const [scope, setScope] = useState("");
   const [useCogneeTypes, setUseCogneeTypes] = useState(preset === "cognee");
-  const [result, setResult] = useState<RecallTestResult | null>(null);
 
   const runMutation = useMutation({
     mutationFn: async () => {
       const tagList = tags.split(",").map((s) => s.trim()).filter(Boolean);
       const { data } = await memoryApi.recallTest({
-        query,
+        query: query.trim(),
         depth,
         tags: tagList.length ? tagList : undefined,
         entity_scope: scope.trim() || undefined,
         limit: 8,
         ...(useCogneeTypes ? { search_types: ["CHUNKS", "CHUNKS_LEXICAL", "GRAPH_COMPLETION"] } : {}),
       });
+      if ("error" in data) throw new Error(data.error);
       return data;
     },
-    onSuccess: (data) => setResult(data),
-    onError: () => setResult(null),
   });
-
+  const result = runMutation.data;
   const grouped = SOURCE_ORDER
     .map((source) => ({
       source,
@@ -92,7 +91,7 @@ export function RecallTester({ preset = "all" }: { preset?: "all" | "cognee" }) 
     .filter((group) => group.items.length > 0);
 
   return (
-    <Card className="p-4 space-y-4">
+    <Card title={t("recall.diagnostic")} subtitle={t("recall.diagnosticHint")} className="p-4 space-y-4">
       <div className="space-y-2">
         <Input
           value={query}
@@ -145,9 +144,7 @@ export function RecallTester({ preset = "all" }: { preset?: "all" | "cognee" }) 
         </div>
       </div>
 
-      {runMutation.isError && (
-        <p className="text-sm text-danger">{t("recall.failed")}</p>
-      )}
+      {runMutation.isError && <QueryError compact error={runMutation.error} title={t("recall.failed")} />}
 
       {result && !runMutation.isError && (
         <div className="space-y-4">
@@ -178,16 +175,15 @@ export function RecallTester({ preset = "all" }: { preset?: "all" | "cognee" }) 
             </div>
             <div className="rounded-md border border-border bg-elevated p-3 space-y-1.5">
               <p className="text-xs font-medium text-heading">{t("recall.pipelineTitle")}</p>
-              <div className="flex flex-wrap gap-1.5 text-xs text-muted">
+              {result.cognee.enabled && result.cognee.recall_enabled ? <div className="flex flex-wrap gap-1.5 text-xs text-muted">
+                <span>{t("recall.cogneeScope")}</span>
                 {result.cognee.datasets.map((d) => (
                   <span key={d} className="rounded bg-surface px-1.5 py-0.5 font-mono">{d}</span>
                 ))}
-              </div>
-              <div className="flex flex-wrap gap-1.5 text-xs text-muted">
                 {result.cognee.search_types.map((s) => (
                   <span key={s} className="rounded bg-surface px-1.5 py-0.5 font-mono">{s}</span>
                 ))}
-              </div>
+              </div> : <p className="text-xs text-muted">{t("recall.cogneeOff")}</p>}
               <p className="text-xs text-muted">
                 {t("recall.timings")}: {t("recall.planMs", { ms: result.timings.plan_ms ?? 0 })}
                 {" / "}

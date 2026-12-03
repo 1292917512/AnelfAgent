@@ -33,7 +33,7 @@ def _fingerprints(path: Path, tables: dict[str, str]) -> dict[str, str]:
 
 
 async def _exercise(root: Path, mode: str) -> None:
-    from agent.memory import notes
+    from agent.memory import notes, rules_doc
     from agent.memory.auto_capture import AutoCapturePipeline, CaptureOutcome
     from agent.memory.capture_state import CaptureBatch, CaptureItem, CaptureJournal, CaptureState
     from agent.memory.embedding import Embedder
@@ -55,6 +55,18 @@ async def _exercise(root: Path, mode: str) -> None:
     topic = notes.resolve_memory_file(topic_key)
     checkpoint = root / "proof.json"
     scope = "group:qq:42"
+    custom_rules = {"customdb": b"# Local rules\r\n", "volumes": b""}
+    rule_file = rules_doc.rules_path()
+    if mode == "seed":
+        rules_doc.save_rules(rules_doc.DEFAULT_RULES)
+        if root.name in custom_rules:
+            rule_file.write_bytes(custom_rules[root.name])
+    else:
+        rules_doc.upgrade_stock_rules()
+        if root.name in custom_rules:
+            assert rule_file.read_bytes() == custom_rules[root.name]
+        else:
+            assert rules_doc.load_rules() == rules_doc.DEFAULT_RULES
 
     def entry(content: str) -> MemoryEntry:
         return MemoryEntry(content=content, memory_type=MemoryType.SEMANTIC)

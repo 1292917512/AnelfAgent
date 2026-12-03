@@ -311,6 +311,7 @@ export interface MemoryOrigin {
 export interface MemoryProvenance {
   via_note?: string;
   note_heading?: string;
+  note_section_line?: number;
   origins?: MemoryOrigin[];
   origin_count?: number;
   activity_date?: string;
@@ -322,6 +323,7 @@ export interface MemoryProvenance {
 
 export interface RecallTestItem {
   id: string;
+  memory_ref?: string;
   source: "memory" | "file" | "cognee_chunk" | "cognee_graph";
   score: number;
   content: string;
@@ -364,7 +366,6 @@ export interface RecallTestResult {
     total_ms?: number;
     [key: string]: number | undefined;
   };
-  error?: string;
 }
 
 export interface LTMItem {
@@ -420,6 +421,12 @@ export interface MemoryRecord {
   tags: string[];
   version: number;
 }
+
+export type MemorySource =
+  | { status: "active" | "archived"; reference: string; content: string; tags: string[]; version?: number;
+      timestamp: number; provenance: MemoryProvenance; sensitivity: string }
+  | { status: "tombstone"; reference: string; gist: string | null; gist_withheld: boolean; redirect_ref?: string }
+  | { status: "merged" };
 
 export interface ConvMessage {
   id?: number;

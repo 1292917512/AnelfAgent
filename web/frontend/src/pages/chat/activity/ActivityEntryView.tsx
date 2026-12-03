@@ -34,7 +34,7 @@ function ToolDetails({ entry }: { entry: Extract<ActivityEntry, { kind: "tool" }
   const [rawOpen, setRawOpen] = useState(false);
   return <>
     {entry.truncated && <p className="activity-note">{t("activity.truncated")}</p>}
-    <ToolContribution entry={entry} view="detail" fallback={entry.result ? <section aria-label={t("activity.result")}><h3>{t("activity.result")}</h3><ActivityToolResult result={entry.result} /></section> : null} />
+    <ToolContribution entry={entry} view="detail" fallback={entry.result ? <section aria-label={t("activity.result")}><h3>{t("activity.result")}</h3><ActivityToolResult result={entry.result} toolName={entry.name} /></section> : null} />
     <details className="activity-result-raw" onToggle={(event) => setRawOpen(event.currentTarget.open)}><summary>{t("toolView.rawData")}</summary>
       {rawOpen && entry.arguments && <section aria-label={t("activity.arguments")}><h3>{t("activity.arguments")}</h3><pre>{readableJson(entry.arguments)}</pre></section>}
       {rawOpen && entry.result && <section aria-label={t("activity.rawResult")}><h3>{t("activity.rawResult")}</h3><pre>{readableJson(entry.result)}</pre></section>}

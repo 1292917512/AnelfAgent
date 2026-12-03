@@ -422,13 +422,12 @@ async def _upsert_permanent(content: str, tag_list: list[str], importance: float
     group="memory",
     tags=["always"],
     source="mind.memory",
-    description="检索长期记忆。每个问题先调用一次 recall，等结果返回后再决定是否补查；内部已融合多个检索通道，勿并行提交同一问题的改写查询。"
-    "depth 三选一：shallow 查明确事实；deep 查人物/项目关系与跨记忆关联；overview 综合主题，包含 deep 并利用有效全局摘要，无需另调 deep。"
-    "tags 只加权；filter_tags/全部、filter_any/任一、filter_not/排除才限定范围，未知标签先用 memory_index 查看。"
-    "原文用 get_memory(memory_id) 回查；图谱综合不是原话，score 是排序而非事实置信度。"
-    "明确时段可用 memory_index(activity_from, activity_to) 按事件发生日核对。"
-    "retrieval 为 partial/native_only 时不能把空结果解释为从未记住；有 conflicts 时先核对来源再修订。"
-    "forgotten 中 archived 可 restore_memory，tombstone 只有梗概。",
+    description="检索缺少的历史事实。已有原文足够即可作答；同一问题只发一次查询，看结果再决定补查。"
+    "shallow 查明确事实，deep 追关系和因果，overview 含 deep 并综合有效摘要。"
+    "tags 只加权；filter_tags/全部、filter_any/任一、filter_not/排除限定范围。标签可查 memory_index。"
+    "按 mem:ID 用 get_memory 回读；便签按章节行号读。score 表示排序，图谱综合和关联线索须核对原文。"
+    "按发生日查询用 memory_index(activity_from, activity_to)。partial/native_only 表示覆盖有限，conflicts 须先核对。"
+    "forgotten 中 archived 可恢复，tombstone 仅余墓碑。",
     schema_extra={
         "depth": {"enum": ["shallow", "deep", "overview"]},
         "limit": {"minimum": 1, "maximum": 20},
@@ -965,8 +964,7 @@ async def tag_curation_exempt(
     group="memory",
     tags=["core", "heartbeat"],
     source="mind.memory",
-    description="按 ID 获取一条记忆的完整内容、标签、变更史与合并去向。"
-    "被合并的 id 自动重定向到存活条目；归档/物删的 id 返回分层语义。用于在修改前先确认记忆的当前状态。",
+    description="按 mem:ID 回读当前原文、归属与变更史。旧编号沿合并链解析；归档与墓碑注明状态。引用线索或修订前，核对原文支持的对象与事实。",
 )
 async def get_memory(memory_id: int) -> str:
     """按 ID 获取一条记忆的完整信息。

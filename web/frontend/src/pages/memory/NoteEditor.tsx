@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Save, RotateCcw } from "lucide-react";
 import { memoryApi } from "@/lib/api";
 import { useState } from "react";
+import { useLocation } from "react-router-dom";
 import type { NoteSnapshot } from "@/lib/types";
 import { apiErrorMessage } from "@/lib/api/client";
 import { useUnsavedChanges } from "@/components/common/UnsavedChanges";
@@ -15,14 +16,28 @@ type EditorProps = { path: string; title?: string; hint?: string; placeholder?: 
 
 export function NoteEditor(props: EditorProps) {
   const { path } = props;
+  const { hash } = useLocation();
+  const line = Number(/^#L([1-9]\d*)$/.exec(hash)?.[1]);
   const query = useQuery({
     queryKey: ["note-content", path],
     queryFn: () => (path === MAIN_NOTE_PATH ? memoryApi.notes.read() : memoryApi.files.read(path)).then((r) => r.data),
     throwOnError: false,
   });
   return <AsyncState pending={query.isPending} error={!query.data ? query.error : undefined} retry={() => void query.refetch()}>
-    {query.data && <Editor key={path} {...props} source={query.data} />}
+    {query.data && <div className="min-w-0 space-y-3">
+      {Number.isSafeInteger(line) && <ReferencedLine line={line} content={query.data.content} />}
+      <Editor key={path} {...props} source={query.data} />
+    </div>}
   </AsyncState>;
+}
+
+function ReferencedLine({ line, content }: { line: number; content: string }) {
+  const { t } = useTranslation("memory");
+  const text = content ? content.split("\n", line)[line - 1] : undefined;
+  return <Card title={t("recall.noteLine", { line })}>
+    {text === undefined ? <p className="text-sm text-muted">{t("recall.lineMissing")}</p>
+      : <pre className="whitespace-pre-wrap break-words border-l-2 border-accent pl-3 text-sm">{text || t("recall.emptyLine")}</pre>}
+  </Card>;
 }
 
 function Editor({ path, source, title, hint, placeholder }: EditorProps & { source: NoteSnapshot }) {

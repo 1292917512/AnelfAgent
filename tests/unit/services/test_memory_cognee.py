@@ -98,7 +98,13 @@ async def test_recall_http_preserves_source_diagnostics_and_bounds_origin_detail
     )
     diagnostic = AsyncMock(return_value={
         "plan": RetrievalPlan(queries=["query"]), "cognee_config": CogneeConfig(), "deep": False,
-        "datasets": [], "results": [result], "relations": [], "forgotten": [], "timings": {},
+        "datasets": [], "results": [
+            result,
+            MemorySearchResult(id="chunk", source="cognee_chunk", snippet="chunk", score=.7,
+                               provenance={"anelf_memory_id": "9007199254740993"}),
+            MemorySearchResult(id="synthesis", source="cognee_graph", snippet="summary", score=.6,
+                               provenance={"anelf_memory_id": "7"}),
+        ], "relations": [], "forgotten": [], "timings": {},
     })
     monkeypatch.setattr("services.memory.require_runtime", lambda: SimpleNamespace(
         retriever=SimpleNamespace(diagnostic_recall=diagnostic), memory_store=object(),
@@ -108,7 +114,9 @@ async def test_recall_http_preserves_source_diagnostics_and_bounds_origin_detail
     async with AsyncClient(transport=ASGITransport(app), base_url="http://test") as http:
         response = await http.post("/memory/recall-test", json={"query": "query"})
     assert response.status_code == 200
-    item = response.json()["items"][0]
+    item, chunk, synthesis = response.json()["items"]
+    assert item["memory_ref"] == "mem:7" and chunk["memory_ref"] == "mem:9007199254740993"
+    assert chunk["id"] == "chunk" and "memory_ref" not in synthesis
     assert item["tags"] == ["user:telegram:2"] and item["sensitivity"] == "private"
     assert item["timestamp"] == result.timestamp
     assert item["provenance"]["associated"] is True

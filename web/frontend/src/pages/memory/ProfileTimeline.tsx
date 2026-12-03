@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { memoryApi } from "@/lib/api";
 import { apiErrorMessage } from "@/lib/api/client";
 import { Card } from "@/components/common/Card";
+import { MemoryRecordLink } from "@/components/common/MemorySourceLink";
 import { TabBar } from "@/components/common/TabBar";
 import { DiffView } from "@/components/common/DiffView";
 import type { ProfileOperation } from "@/lib/types";
@@ -51,7 +52,7 @@ function Operation({ item }: { item: ProfileOperation }) {
       <span className={item.synced ? "text-ok" : "text-warning"}>{t(item.synced ? "operationSynced" : "operationPending")}</span>
     </div>
     {item.reason && <p className="text-sm break-words">{item.reason}</p>}
-    {item.source_memory_id && <p className="text-xs text-muted">{t("operationSource")}: mem:{item.source_memory_id}</p>}
+    {item.source_memory_id && <p className="text-xs text-muted">{t("operationSource")}: <MemoryRecordLink reference={item.source_memory_id} /></p>}
     {item.error && <p className="text-xs text-danger break-words">{item.error}</p>}
     {!item.synced && <button className="text-xs text-accent mr-3" disabled={sync.isPending} onClick={() => sync.mutate()}>{t("operationRetry")}</button>}
     {sync.error && <p role="alert" className="text-xs text-danger">{apiErrorMessage(sync.error, t("operationRetryFailed"))}</p>}

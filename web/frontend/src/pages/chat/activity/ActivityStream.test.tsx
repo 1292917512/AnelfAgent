@@ -4,10 +4,28 @@ import { MemoryRouter } from "react-router-dom";
 import type { ActivityRun } from "@/lib/types/activity";
 import { activitySegments } from "./activity-stream";
 import { ActivityStream } from "./ActivityStream";
+import { ActivityToolResult } from "./ActivityToolResult";
 
 const drawEntry = vi.hoisted(() => vi.fn());
 vi.mock("./ActivityEntryView", () => ({ ActivityEntryView: () => { drawEntry(); return null; } }));
 afterEach(() => { vi.useRealTimers(); });
+
+it("follows structured recall sources and preserves graph syntheses as historical text", () => {
+  const result = JSON.stringify({
+    results: [{ source: "cognee_graph", id: "mem:9", content: "Graph synthesis", memory_id: 9 }],
+    related: [{ source: "memory", id: "mem:9007199254740993", memory_id: 9007199254740992, content: "Related fact",
+      provenance: { via_note: "memory/events/2026-04-03.md:2" } }],
+  });
+  const view = (toolName: string) => <MemoryRouter><ActivityToolResult toolName={toolName} result={result} /></MemoryRouter>;
+  const { rerender } = render(view("recall"));
+  expect(screen.getByText("Graph synthesis")).toBeTruthy();
+  expect(screen.getByText("Related fact")).toBeTruthy();
+  expect(screen.getAllByRole("link").map(link => link.getAttribute("href"))).toEqual([
+    "/memory?tab=ltm&memory=9007199254740993", "/memory?tab=daily&date=2026-04-03#L2",
+  ]);
+  rerender(view("another_tool"));
+  expect(screen.queryByRole("link")).toBeNull();
+});
 
 it("keeps elapsed ticks and metadata-only updates from redrawing the process body", () => {
   vi.useFakeTimers();

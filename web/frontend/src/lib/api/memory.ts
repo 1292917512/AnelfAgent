@@ -12,7 +12,7 @@ import type {
   GraphEdge,
   GraphNode,
   GraphNodeDetail,
-  MemoryDocument,
+  MemoryDocument, MemorySource, RecallTestResult,
   MemoryFileInfo, NoteSnapshot,
   MemoryIndexSyncResult,
   ProbeStatus,
@@ -54,6 +54,7 @@ export const memoryApi = {
     list: (memoryType?: string, limit = 200) =>
       api.get("/memory/ltm", { params: { memory_type: memoryType, limit } }),
     get: (id: number) => api.get<MemoryRecord>(`/memory/ltm/${id}`),
+    source: (id: string) => api.get<MemorySource>(`/memory/ltm/${id}/source`, { errorFeedback: "local" }),
     create: (content: string, memoryType = "semantic", importance = 0.5, tags?: string[]) =>
       api.post("/memory/ltm", { content, memory_type: memoryType, importance, tags }),
     update: (id: number, content: string, importance: number, expectedVersion: number, tags?: string[]) =>
@@ -78,7 +79,7 @@ export const memoryApi = {
     entity_scope?: string;
     limit?: number;
     search_types?: string[];
-  }) => api.post("/memory/recall-test", data, { timeout: 120_000, errorFeedback: "local" }),
+  }) => api.post<RecallTestResult | { error: string }>("/memory/recall-test", data, { timeout: 120_000, errorFeedback: "local" }),
   conv: {
     scopes: () => api.get("/memory/conversations/scopes"),
     messages: (
@@ -119,7 +120,7 @@ export const memoryApi = {
     unlink: (scopeType: string, scopeId: string) =>
       api.post("/memory/entities/unlink", { scope_type: scopeType, scope_id: scopeId }),
   },
-  timeline: (memoryId = 0, beforeId = 0) => api.get<OperationPage<MemoryOperation>>("/memory/timeline", {
+  timeline: (memoryId: string | number = 0, beforeId = 0) => api.get<OperationPage<MemoryOperation>>("/memory/timeline", {
     params: { memory_id: memoryId, before_id: beforeId },
   }),
   notes: {

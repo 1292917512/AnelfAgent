@@ -317,7 +317,9 @@
     "title": "Automatic recall",
     "subtitle": "Balance response time and memory depth for each task.",
     "background": "Background enrichment",
-    "backgroundHint": "For fast / deep modes. Plans enrichment on demand and injects the dynamic tail; stops when the reply ends.",
+    "backgroundHint": "Deep mode can follow up during initial preparation. Fast and deep modes can look up new messages that arrive during the reply.",
+    "adaptive": "Adaptive recall settings",
+    "judgment": "View judgment models and connection",
     "scope": "Sets the global default. AI can use set_recall_policy for this turn; SDK can set recall_policy on an input. Fixed instructions and manual recall remain available.",
     "levels": {
       "off": {
@@ -330,7 +332,7 @@
       },
       "fast": {
         "title": "Fast",
-        "body": "Local hybrid search with bounded embedding latency. Deep analysis runs in the background."
+        "body": "Local full-text and vector search with a time limit for embeddings."
       },
       "deep": {
         "title": "Deep",

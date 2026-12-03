@@ -6,7 +6,7 @@ import functools
 from collections.abc import Awaitable
 from typing import Any, Callable, Dict, List, Optional
 
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, HTTPException, Path, Query, UploadFile
 from pydantic import BaseModel
 
 from services import GraphService, MemoryService
@@ -224,6 +224,17 @@ async def recall_test(req: RecallTestRequest) -> Dict[str, Any]:
 @router.get("/ltm/{mem_id}")
 async def get_ltm(mem_id: int) -> Dict[str, Any]:
     result = await _mem_svc.get_ltm(mem_id)
+    if result is None:
+        raise HTTPException(404, "记忆不存在")
+    return result
+
+
+@router.get("/ltm/{mem_id}/source")
+async def read_memory_source(mem_id: int = Path(gt=0, le=(1 << 63) - 1)) -> Dict[str, Any]:
+    try:
+        result = await _mem_svc.read_source(mem_id)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
     if result is None:
         raise HTTPException(404, "记忆不存在")
     return result

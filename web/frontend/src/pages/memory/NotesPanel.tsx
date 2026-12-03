@@ -11,8 +11,8 @@ import { ConfirmDialog, Button } from "@/components/ui";
 import { cn } from "@/lib/utils";
 import { FileText, Trash2 } from "lucide-react";
 import { NoteEditor, MAIN_NOTE_PATH } from "./NoteEditor";
+import { eventNoteDate } from "@/lib/memory-navigation";
 
-const EVENT_PATH_RE = /memory\/events\/\d{4}-\d{2}-\d{2}\.md$/;
 type FileGroup = "knowledge" | "groups" | "others";
 const GROUP_ORDER: FileGroup[] = ["knowledge", "groups", "others"];
 function classify(path: string): FileGroup {
@@ -31,7 +31,7 @@ export function NotesPanel() {
   const files = useQuery({ queryKey: ["memoryFiles"], queryFn: () => memoryApi.files.list().then((r) => r.data), throwOnError: false });
   const grouped: Record<FileGroup, MemoryFileInfo[]> = { knowledge: [], groups: [], others: [] };
   for (const file of files.data ?? []) {
-    if (file.path === MAIN_NOTE_PATH || EVENT_PATH_RE.test(file.path) || !file.path.toLowerCase().includes(search.trim().toLowerCase())) continue;
+    if (file.path === MAIN_NOTE_PATH || eventNoteDate(file.path) || !file.path.toLowerCase().includes(search.trim().toLowerCase())) continue;
     grouped[classify(file.path)].push(file);
   }
   const remove = useMutation({

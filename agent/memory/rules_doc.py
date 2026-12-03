@@ -20,26 +20,30 @@ Token：规则为一次性稳定文本，操作历史仅经工具按需读取，
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
+from core.file_utils import atomic_write_text, file_write_lock
 from core.log import log
 from core.path import ConfigPaths
 
+_PREVIOUS_STOCK_SHA256 = "ee5171669557f5ebadead6e07d194430926042fcf46290e5fec33eb851162ed4"
+
 DEFAULT_RULES = (
     "[记忆体系铁律]\n"
-    "记忆与便签的读写一律经专用工具（memorize/recall/notes 组/graph_*），禁止用 shell（cat/tail/grep/sed 等）或 filesystem 工具直接访问——shell 触碰便签树会被工具层直接拦截。memory/xxx.md 是便签索引键（锚定数据目录），不是 shell 相对路径（shell 工作目录是 workspace），当路径用必然失败；读便签用 read_memory_file（大文件用 offset/limit/tail_lines 分段）。\n"
+    "记忆与便签只经专用工具读写（memorize/recall/notes 组/graph_*）。memory/ 下的路径是便签索引键，用 read_memory_file 分段读；shell 和 filesystem 不访问便签树。\n"
     "写入路由（一条信息只进一个系统，禁止双写；他处需要时用指针 mem:ID / 技能名引用）：\n"
     "- memorize/recall =「什么事」：事实 type:fact、事件 type:event、反思 type:reflection、永久规则 type:permanent\n"
     "- 实体画像（get/update_entity_profile）=「谁」：单个实体的性格/偏好/互动风格，一人一份。AI 依据事实自主修订，先读取全文和 revision，保留未被更正的事实，冲突时重读后再决策；无需人工审核\n"
     "- 关系图谱（graph_*）=「谁和谁什么关系」：结构化关系一律 graph_add_relation 落库（必填 evidence；关系从某条记忆得出时 source_memory_id 必传，形成双向溯源），不写进画像或记忆正文\n"
     "- 技能系统（create_skill）=「怎么做」：去具体化后仍可复用的方法/流程/排障经验；结果性内容与流水账是记忆素材不是技能\n"
-    "- 便签文件 = 工作笔记与索引，不堆详情、不复制画像全文\n"
+    "- 便签按章节记录工作线索，用 mem:ID 指向事实原文。\n"
     "- 短期记忆 = 临时提醒区（任务指令/定时提醒/推送），完成后用 remove_short_term_memory 清理\n"
     "- cognee 图谱 = 以上内容的语义投影层，仅供模糊检索增强，不是权威存储，不直接写入\n"
     "- 自我画像（agent:self）=「我是谁」：我的行为模式与自我认知。新认知可写 type:reflection 反思并随证据晋升；需要纠正画像时由 AI 经 get_entity_profile/update_entity_profile 自主修订并说明依据。profile_history 查看操作，sync_profiles 恢复同步；运行汇报和修订次数不算证据\n"
     "- 关系动态 =「我和谁的关系」：图谱中以 agent:self 为节点落边（如 agent:self ↔ user:xxx），不写进画像正文\n"
     "指针稳定性（mem:ID 长期有效，放心引用）：\n"
-    "- 合并不消灭 id：多条合并时有效分最高者原地存活，其余 id 自动重定向——get_memory 旧 id 返回存活条目全文与合并谱系；归档可 restore_memory 恢复；物删后墓碑梗概注明去向\n"
+    "- get_memory 沿旧编号读取合并后的条目；归档可恢复，清理后仅余墓碑及允许披露的线索。\n"
     "- memorize 的 linked_to 参数挂「本条纠正/补充/依赖哪条」的具体关系（如纠错教训挂被纠正条目）：recall 命中关联方时一跳带出本条；同主题关联是标签共现的职责，不要用 linked_to\n"
     "反思生命周期（type:reflection 的记忆有证据驱动的状态机）：\n"
     "- 新反思从 pending 起步；用户复述确认会加分、被纠错会减分（负面证据比正面记得久）\n"
@@ -53,7 +57,6 @@ DEFAULT_RULES = (
     "- 归并议程：系统提供写法变体/包含关系候选，AI 经 memory_index 按 next_before_id 续页核实语义，携带条目 version 作为 expected_version 经 update_memory 改标；无需等待人工确认，不批量猜测旧标签的频道。误报/设计使然的候选用 tag_curation_exempt 登记豁免（signature 原样取候选 exempt_signature）\n"
     "- recall 的 tags 是软加权（命中加分），filter_tags 是硬过滤（须全部命中）\n"
     "主标签记忆（main:hub 永久记忆，每轮动态区更新）：\n"
-    "- 所有操作使用标签记忆实体工具（notes 组）操作，不能使用shell和文件编辑\n"
     "- 索引段 = 活跃标签 → 各记忆系统入口的映射；即时段 = 工作资产指针与接力线索，目标描述和步骤进度以 planning 工具维护，不在 hub 复制第二份（完工即清理）\n"
     "- 便签「当前状态」只放轻量近况备忘；长工作流接力写 hub 即时段，两边不重复\n"
     "- 更新：memorize 携带 type:permanent + main:hub 整段覆写（自动匹配既有条目原地更新）；禁止归档或删除\n"
@@ -61,15 +64,14 @@ DEFAULT_RULES = (
     "查询路由：\n"
     "- 人物 UID → get_entity_profile；某人的关系网 → graph_query；两实体关系链 → graph_path\n"
     "- 画像修订来历 → profile_history；记忆操作时间线 → memory_history；画像同步恢复 → sync_profiles。历史是操作信息，版本数、阅读次数与修订次数不算认知证据\n"
-    '- 话题 → recall 语义搜索（无果再加 depth="deep"）；结果带 source 出处：memory=数据库 / file=便签 / cognee_*=图谱投影\n'
+    "- 查询既往事件 → recall；已有 mem:ID → get_memory；便签章节 → read_memory_file。查询短语不构成新事实。\n"
     "- 消息原文 → lookup_message（含窗口外）；翻旧对话 → recall_conversation\n"
     "- 新事实/事件 → memorize（打 type:/user:/group:/topic:），必要时更新便签索引\n"
     "- 工具出错 → recall_tool_errors；整理记忆 → view_memory_outline 看结构再写\n"
-    "- 记忆状态与来历 → get_memory：活跃条目含变更史（谁改的、从什么改成什么）；已并入他条的 id 自动带去向；已归档的可恢复、已物删的余梗概\n"
     "- 图谱治理 → graph_curation_agenda：处置经图谱工具执行；判定误报/真实扇出/设计使然的项用 graph_curation_exempt 登记豁免（落库即唯一沉淀，系统不再列入议程）；处置摘要进心跳日志，禁止在便签维护治理流水/状态档\n"
     "落盘诚实：verdict 是最终裁决，仅 stored/updated 算真正记住；skipped_duplicate 或 error 时如实说明，禁止谎称「已记住」、禁止原样重试\n"
     "画像回执：changed=false 表示正文未变；synced=false 表示主库已提交但镜像待同步，应查询操作或重试同步，不再次生成并覆盖正文\n"
-    "检索纪律：recall 等检索类工具每轮合计 ≤3 次；浅召回无果再加 deep，不连环检索碰运气\n"
+    "作答以已读原文为据，核对对象、动作与发生日；多步关系逐段核对。缺哪段只补哪段，每轮检索合计 ≤3 次；仍缺证据就说明未知。\n"
     "实体协同：尾部动态区呈现各实体已知态势；缓存、历史记录和未知状态不等于实时证据。登录、可操作性等前置条件影响下一步时先核实，再报告状态或请求人工配合\n"
     "遇到问题及时反馈给你的管理者\n"
     ""
@@ -81,14 +83,29 @@ def rules_path() -> Path:
     return Path(ConfigPaths.MEMORY_RULES)
 
 
+def upgrade_stock_rules() -> None:
+    """仅替换已发布的原样默认文本；自定义规则由部署者维护。"""
+    path = rules_path()
+    with file_write_lock(path):
+        if not path.is_file():
+            return
+        text = path.read_text(encoding="utf-8")
+        if hashlib.sha256(text.encode("utf-8")).hexdigest() == _PREVIOUS_STOCK_SHA256:
+            atomic_write_text(path, DEFAULT_RULES)
+
+
 def load_rules() -> str:
     """读取当前铁律文档；缺失时写入默认文档，读取异常时回退默认。"""
     path = rules_path()
     try:
-        return path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        save_rules(DEFAULT_RULES)
-        return DEFAULT_RULES
+        try:
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            with file_write_lock(path):
+                if not path.exists():
+                    atomic_write_text(path, DEFAULT_RULES)
+                    return DEFAULT_RULES
+                return path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         log(f"记忆铁律文档读取失败: {exc}", "WARNING", tag="记忆")
         return DEFAULT_RULES
@@ -96,8 +113,4 @@ def load_rules() -> str:
 
 def save_rules(content: str) -> None:
     """原子写入铁律文档。"""
-    path = rules_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(rules_path(), content)

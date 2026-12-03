@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { configApi, memoryApi } from "@/lib/api";
+import { eventNoteDate } from "@/lib/memory-navigation";
 import type { MemoryFileInfo } from "@/lib/types";
 import { QueryError } from "@/components/common/AsyncState";
 import { Card } from "@/components/common/Card";
@@ -11,8 +12,6 @@ import { NoteEditor } from "./NoteEditor";
 import { ConfirmDialog } from "@/components/ui";
 import { cn } from "@/lib/utils";
 import { Trash2, FileText } from "lucide-react";
-
-const EVENT_PATH_RE = /memory\/events\/(\d{4}-\d{2}-\d{2})\.md$/;
 
 const eventPath = (date: string) => `memory/events/${date}.md`;
 
@@ -36,8 +35,7 @@ export function DailyNotesPanel() {
   const eventsByDate = useMemo(() => {
     const map = new Map<string, MemoryFileInfo>();
     for (const f of files) {
-      const m = EVENT_PATH_RE.exec(f.path);
-      const date = m?.[1];
+      const date = eventNoteDate(f.path);
       if (date) map.set(date, f);
     }
     return map;
@@ -118,7 +116,7 @@ export function DailyNotesPanel() {
         onClose={() => setPendingDelete(null)}
         onConfirm={() => pendingDelete && deleteMutation.mutate(pendingDelete)}
         title={t("daily.deleteTitle")}
-        message={t("daily.deleteConfirm", { date: pendingDelete?.path.match(EVENT_PATH_RE)?.[1] ?? "" })}
+        message={t("daily.deleteConfirm", { date: pendingDelete && eventNoteDate(pendingDelete.path) })}
         confirmText={t("common:delete")}
         cancelText={t("common:cancel")}
         danger

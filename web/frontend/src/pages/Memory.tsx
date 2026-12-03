@@ -18,6 +18,7 @@ import { DailyNotesPanel } from "@/pages/memory/DailyNotesPanel";
 import { DocsPanel } from "@/pages/memory/DocsPanel";
 const CogneePanel = lazy(() => import("@/pages/memory/cognee/CogneePanel").then((module) => ({ default: module.CogneePanel })));
 const RecallPolicyPanel = lazy(() => import("@/pages/memory/RecallPolicyPanel").then((module) => ({ default: module.RecallPolicyPanel })));
+const RecallTester = lazy(() => import("@/pages/memory/RecallTester").then((module) => ({ default: module.RecallTester })));
 const GraphPanel = lazy(() => import("@/pages/memory/graph/GraphPanel").then((module) => ({ default: module.GraphPanel })));
 
 type MemTab = "overview" | "recall" | "stm" | "goals" | "conv" | "notes" | "daily" | "docs" | "entity" | "ltm" | "graph" | "cognee" | "rules";
@@ -51,7 +52,9 @@ export default function Memory() {
       <TabBar tabs={TAB_KEYS} activeTab={tab} onChange={setTab} />
       <div className={cn(FULL_HEIGHT_TABS.has(tab) && "md:flex-1 md:min-h-0 md:flex md:flex-col")}>
         {tab === "overview" && <OverviewPanel />}
-        {tab === "recall" && <Suspense fallback={<PageSkeleton />}><RecallPolicyPanel /></Suspense>}
+        {tab === "recall" && <Suspense fallback={<PageSkeleton />}><div className="space-y-4">
+          <RecallPolicyPanel /><RecallTester />
+        </div></Suspense>}
         {tab === "stm" && <STMPanel />}
         {tab === "goals" && <GoalsPanel />}
         {tab === "conv" && <ConvPanel />}

@@ -1,5 +1,5 @@
 import AxeBuilder from "@axe-core/playwright";
-import { test, expect, openWebChat } from "./fixtures";
+import { test, expect, mockApi, openWebChat } from "./fixtures";
 import type { ConfigMetaItem, RecallTestResult, ToolItem } from "../src/lib/types";
 
 test("entity reload targets its owning module and keeps failures, filters and narrow layouts usable", async ({ page, isMobile }, info) => {
@@ -109,19 +109,33 @@ test("managed databases show separate engines and route recovery to their shared
   expect(forbiddenRequests).toEqual([]);
 });
 
-test("recall provenance is compact and separates subjects from source conversations", async ({ page }, info) => {
+test("recall diagnostics follow current sources without changing the diagnostic or its evidence", async ({ page, context }, info) => {
   const result: RecallTestResult = {
     plan: { queries: ["quiet rooms"], entities: [], node_keys: [], node_labels: [], deep_needed: false, rationale: "" },
     depth: "shallow", cognee: { enabled: false, recall_enabled: false, datasets: [], search_types: [] },
     items: [{ id: "mem:7", source: "memory", content: "Prefers a quiet room", type: "semantic", score: .9,
       tags: ["user:telegram:subject"], dataset: "", path: "", sensitivity: "private", timestamp: 1700000000,
-      provenance: { origins: [{ kind: "conversation_summary", scope: "group_qq:source", message_ids: [41, 42] }] },
+      provenance: { via_note: "memory/events/2026-04-03.md:2", origins: [{ kind: "conversation_summary", scope: "group_qq:source", message_ids: [41, 42] }] },
     }], relations: [], forgotten: [], timings: {},
   };
-  await page.route("**/api/memory/recall-test", (route) => route.fulfill({ json: result }));
-  await page.goto("/webui/memory?tab=cognee");
-  await page.getByRole("button", { name: "Recall validation", exact: true }).click();
+  let requests = 0;
+  await page.route("**/api/memory/recall-test", route => route.fulfill({ json: ++requests === 1 ? { error: "Memory is starting" } : result }));
+  await mockApi(context);
+  const reads: string[] = [];
+  await context.route("**/api/memory/ltm/7/source", route => {
+    reads.push(route.request().method());
+    return route.fulfill({ json: { status: "active", reference: "mem:12", content: "Now prefers the library",
+      version: 2, tags: [], timestamp: 0, provenance: {}, sensitivity: "normal" } });
+  });
+  await context.route("**/api/memory/timeline?*", route => {
+    reads.push(new URL(route.request().url()).searchParams.get("memory_id") ?? "missing");
+    return route.fulfill({ json: { items: [], next_cursor: null } });
+  });
+  await context.route("**/api/memory/files/content?*", route => route.fulfill({ json: { content: "# Plan\nLibrary visit", revision: "r2" } }));
+  await page.goto("/webui/memory?tab=recall");
   await page.getByPlaceholder(/Enter query text to test/).fill("quiet rooms");
+  await page.getByRole("button", { name: "Run Test", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("Memory is starting");
   await page.getByRole("button", { name: "Run Test", exact: true }).click();
   await expect(page.getByText("Prefers a quiet room", { exact: true })).toBeVisible();
   await expect(page.getByText("group_qq:source", { exact: true })).toHaveCount(0);
@@ -131,8 +145,23 @@ test("recall provenance is compact and separates subjects from source conversati
   await expect(page.getByText(/Source message IDs: 41, 42/)).toBeVisible();
   await page.screenshot({ path: info.outputPath("recall-attribution.png") });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  expect(reads).toEqual([]);
+  const [source] = await Promise.all([context.waitForEvent("page"), page.getByRole("link", { name: /source for mem:7/ }).click()]);
+  await expect(source.getByText("Now prefers the library")).toBeVisible();
+  await expect(source.getByText("mem:7 was merged into mem:12.")).toBeVisible();
+  await expect.poll(() => reads).toEqual(["GET", "12"]);
+  await source.close();
+  const [note] = await Promise.all([context.waitForEvent("page"), page.getByRole("link", { name: /Open note/ }).click()]);
+  await expect(note.getByRole("heading", { name: "Current note · line 2" })).toBeVisible();
+  await expect(note.locator("pre").filter({ hasText: "Library visit" })).toBeVisible();
+  await expect(note.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+  await note.close();
+  await expect(page.getByText("Prefers a quiet room", { exact: true })).toBeVisible();
   await control.click();
   await expect(page.getByText("group_qq:source", { exact: true })).toHaveCount(0);
+  await page.goto("/webui/memory?tab=cognee");
+  await page.getByRole("button", { name: "Recall validation", exact: true }).click();
+  await expect(page.getByRole("checkbox", { name: /cognee search types/i })).toBeChecked();
 });
 
 test("document indexing reports partial coverage and allows retry after failure", async ({ page }, info) => {

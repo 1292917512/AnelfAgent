@@ -1,5 +1,6 @@
 import { Select } from "@/components/ui/Select";
 import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { memoryApi } from "@/lib/api";
@@ -8,10 +9,17 @@ import { QueryError } from "@/components/common/AsyncState";
 import { cn } from "@/lib/utils";
 import { Trash2, Save, Plus, Pencil, X, Search, Merge, Check, ThumbsDown } from "lucide-react";
 import { MemoryTimeline } from "./MemoryTimeline";
+import { MemoryRecordPanel } from "./MemoryRecordPanel";
 
 const LTM_PAGE_SIZE = 50;
 
 export function LTMPanel() {
+  const [params] = useSearchParams();
+  const requested = params.get("memory");
+  return requested === null ? <MemoryList /> : <MemoryRecordPanel reference={requested} />;
+}
+
+function MemoryList() {
   const { t } = useTranslation("memory");
   const queryClient = useQueryClient();
   const [memType, setMemType] = useState("");

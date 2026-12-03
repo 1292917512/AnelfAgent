@@ -129,6 +129,33 @@ class MemoryService:
         entry = await store.get(mem_id)
         return entry.model_dump(mode="json") if entry is not None else None
 
+    async def read_source(self, mem_id: int) -> dict[str, Any] | None:
+        """按 Agent 的 mem:ID 规则回读出处，只投影页面需要的字段。"""
+        store = require_runtime().memory_store
+        if store is None:
+            raise RuntimeError("记忆系统未初始化")
+        resolution = await store.resolve(mem_id, with_embedding=False)
+        status = resolution["status"]
+        if status == "missing":
+            return None
+        result: dict[str, Any] = {"status": status}
+        if status == "active":
+            entry = resolution["entry"]
+            result.update(reference=f"mem:{entry.id}", content=entry.content, tags=entry.tags, version=entry.version,
+                          timestamp=entry.timestamp, provenance=visible_provenance(entry.metadata),
+                          sensitivity=entry.metadata.get("sensitivity", "normal"))
+        elif status == "archived":
+            row = resolution["row"]
+            result.update(reference=f"mem:{row['id']}", content=row["content"], tags=row["tags"],
+                          timestamp=row["timestamp"], provenance=visible_provenance(row["metadata"]),
+                          sensitivity=row["metadata"].get("sensitivity", "normal"))
+        elif status == "tombstone":
+            row = resolution["row"]
+            result.update(reference=f"mem:{row['memory_id']}", gist=row.get("gist"), gist_withheld=row.get("gist_withheld", False))
+            if row["redirect_to"]:
+                result["redirect_ref"] = f"mem:{row['redirect_to']}"
+        return result
+
     async def delete_ltm(self, mem_id: int, *, expected_version: int | None = None) -> bool:
         rt = require_runtime()
         store = rt.memory_store
@@ -337,6 +364,7 @@ class MemoryService:
             },
             "items": [{
                 "id": r.id,
+                **({"memory_ref": ref} if (ref := r.memory_reference()) else {}),
                 "source": r.source,
                 "score": round(r.score, 3),
                 "content": r.snippet[:500],

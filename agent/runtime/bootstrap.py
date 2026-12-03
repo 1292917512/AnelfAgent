@@ -124,10 +124,12 @@ def create_bootstrap() -> FlowMachine:
 
     @machine.node(skip_on_error=True, depends_on=["init_storage"])
     async def migrate_legacy_configs():
-        """旧实体本地配置（媒体库/网络工具）一次性导入统一配置体系（幂等）。"""
+        """迁移既有实体和判断配置，并更新仍为出厂文本的记忆规则。"""
+        from agent.memory.rules_doc import upgrade_stock_rules
         from agent.runtime.config_migrate import migrate_judgment_config, migrate_legacy_entity_configs
         migrate_legacy_entity_configs()
         migrate_judgment_config()
+        upgrade_stock_rules()
 
     @machine.node(skip_on_error=True, depends_on=[])
     async def register_entities():
