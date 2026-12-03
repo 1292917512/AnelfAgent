@@ -9,7 +9,13 @@ from agent.memory import evidence_sources as sources
 from agent.memory.memory_retriever import MemoryRetriever
 from agent.memory.memory_store import MemoryStore
 from agent.memory.memory_types import MemoryEntry, MemorySearchResult, MemoryType
-from agent.memory.recall_policy import RecallPolicy, apply_adaptive_recall, lookup_focus, recall_turn, set_turn_recall_policy
+from agent.memory.recall_policy import (
+    RecallPolicy,
+    apply_adaptive_recall,
+    lookup_focus,
+    recall_turn,
+    set_turn_recall_policy,
+)
 
 
 async def _add(store: MemoryStore, text: str, *, tags: tuple[str, ...] = (),
