@@ -1700,6 +1700,7 @@ class MemoryStore(BaseEntity):
         tag_query: TagQuery | None = None,
         *,
         exclude_note_dirs: tuple[str, ...] = (),
+        evidence_candidates: list[MemorySearchResult] | None = None,
     ) -> list[MemorySearchResult]:
         """统一搜索：同时检索 memories 表和 chunks 表，合并排序返回。"""
         return await self._search.search_unified(
@@ -1711,6 +1712,7 @@ class MemoryStore(BaseEntity):
             require_tags=require_tags,
             tag_query=tag_query,
             exclude_note_dirs=exclude_note_dirs,
+            evidence_candidates=evidence_candidates,
         )
 
     async def resolve_memory_references(self, results: list[MemorySearchResult]) -> list[MemorySearchResult]:

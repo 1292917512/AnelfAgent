@@ -61,6 +61,11 @@ async def test_lookup_corresponds_to_the_source_and_preserves_other_candidates(s
     assert unrelated.id not in {r.id for r in result}
     line = await format_recall_line(None, result[3])
     assert all(part in line for part in ("沿 " + anchor.id, "2024-05-03", "2024-10-28", "待独立印证"))
+    from agent.memory.memory_retriever import MemoryRetriever
+    render = MemoryRetriever(store, None)._format_unified_results
+    chain = f"原文回查链 {anchor.id} → {support.id}"
+    assert chain in " ".join(m["content"] for m in await render(result))
+    assert chain not in " ".join(m["content"] for m in await render([result[3]]))
     assert [r.model_dump() for r in base] == snapshot
     state = str(judge.await_args.args)
     assert all(s not in state for s in ("never-disclose-this", "Pinned instruction", "Graph synthesis"))

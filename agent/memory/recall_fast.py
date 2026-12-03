@@ -11,8 +11,9 @@ from typing import TYPE_CHECKING, Any
 
 from core.log import log
 
+from .evidence_sources import review_sources
 from .memory_types import MemorySearchResult
-from .recall_policy import RecallPolicy, reference_note_dirs
+from .recall_policy import RecallPolicy, lookup_focus, reference_note_dirs
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 
 if TYPE_CHECKING:
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
 
 async def search_local(retriever: MemoryRetriever, query: str, *,
                        tags: tuple[str, ...] = (), deadline: float | None = None,
+                       evidence_candidates: list[MemorySearchResult] | None = None,
                        query_vec_task: asyncio.Future[list[float] | None] | None = None) -> list[MemorySearchResult]:
     """有界向量等待后执行本地混合检索，精确标签同时约束全文与向量结果。"""
     k, min_score = retriever.recall_limits()
@@ -39,6 +41,7 @@ async def search_local(retriever: MemoryRetriever, query: str, *,
         query=query, query_vec=vector, query_tags=list(tags) or None,
         require_tags=list(tags) or None, limit=k, min_score=min_score,
         exclude_note_dirs=reference_note_dirs(),
+        evidence_candidates=evidence_candidates,
     )
 
 
@@ -64,9 +67,14 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
     async def search() -> None:
         query = retriever._extract_query(conversation)
         if query:
+            candidates: list[MemorySearchResult] | None = [] if lookup_focus(scope) and retriever._rerank_client is None else None
             hits = await search_local(retriever, query, tags=policy.tags, deadline=deadline,
+                                      evidence_candidates=candidates,
                                       query_vec_task=query_vec_task)
-            found.extend(boost_scope_matches(hits, scope_tags_from_entity_scopes([scope, *related_scopes])))
+            hits = boost_scope_matches(hits, scope_tags_from_entity_scopes([scope, *related_scopes]))
+            if candidates:
+                hits = await review_sources(store, query, scope, hits, candidates, limit=k, deadline=deadline)
+            found.extend(hits)
 
     async with asyncio.TaskGroup() as tasks:
         if policy.level != "off":

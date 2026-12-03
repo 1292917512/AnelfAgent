@@ -461,6 +461,8 @@ class SearchEngine:
         min_score: float = 0.1,
         require_tags: Optional[list[str]] = None,
         tag_query: TagQuery | None = None,
+        *,
+        evidence_candidates: list[MemorySearchResult] | None = None,
     ) -> list[tuple[MemoryEntry, float]]:
         """混合搜索：向量 + FTS 两路并行，取并集后统一评分。
 
@@ -607,6 +609,11 @@ class SearchEngine:
                     winners[entry.id] = winner
 
         results.sort(key=lambda x: x[1], reverse=True)
+        if evidence_candidates is not None:
+            # 文本高位可包含尚无向量的新记忆。两路复用本次评分，硬过滤和最低分仍然生效。
+            source_ids = dict.fromkeys(entry.id for entry, _ in [*fts_results[:3], *vec_results[:10]])
+            eligible = {entry.id: (entry, score) for entry, score in results if entry.id in source_ids}
+            evidence_candidates.extend(MemorySearchResult.from_entry(*eligible[mid]) for mid in source_ids if mid in eligible)
         results = results[:limit]
         # 通道贡献观测：终选结果按分通道最高者计数（memory_stats 查询，不进上下文）
         try:
@@ -634,6 +641,7 @@ class SearchEngine:
         tag_query: TagQuery | None = None,
         *,
         exclude_note_dirs: tuple[str, ...] = (),
+        evidence_candidates: list[MemorySearchResult] | None = None,
     ) -> list[MemorySearchResult]:
         """统一搜索：同时检索 memories 表和 chunks 表，合并排序返回。
 
@@ -658,6 +666,7 @@ class SearchEngine:
             limit=pool_size,
             min_score=min_score,
             tag_query=tag_query,
+            evidence_candidates=evidence_candidates,
         )
         chunk_vec_coro = (
             self._file_index.search_chunks_vector(

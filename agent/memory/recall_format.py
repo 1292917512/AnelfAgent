@@ -139,12 +139,19 @@ async def format_memory_line(
             tail_parts.append(f"{time_str} 记")
     # 时间语义：超期 state/episode 标注过去时，状态类信息防"现在时"误述
     prov = provenance or {}
+    if prov.get("lookup_support") == "direct":
+        tail_parts.append("可核对所问事实")
+    elif prov.get("lookup_support") == "related":
+        tail_parts.append("旁证·仅按本条对象和动作引用")
+    elif prov.get("lookup_support") == "unconfirmed":
+        tail_parts.append("检索线索·尚未确认能回答所问事实")
     if prov.get("via_note"):
         tail_parts.append(f"由便签 {prov['via_note']} 引用")
     if prov.get("via_memory"):
         tail_parts.append(f"沿 {prov['via_memory']} 查得·关系待核对")
         if prov.get("via_memory_date"):
-            tail_parts.append(f"线索发生于 {prov['via_memory_date']}，与本条日期不同；事件归属、次数及因果均待独立印证")
+            tail_parts.append(f"线索条目的日期 {prov['via_memory_date']} 归该条所述事件；本条只补充共有对象的事实。"
+                              "跨条日期及次数待独立印证，只问原因时无需推算日期或次数")
     if source == "cognee_graph":
         tail_parts.append("图谱综合·非原话")
     if prov.get("conflicts"):
@@ -207,6 +214,8 @@ async def format_recall_line(graph: Optional["GraphStore"], result: MemorySearch
                              nodes: Mapping[str, Any] | None = None) -> str:
     """自动召回和后台补充共用的事实行，文件保留实际片段位置。"""
     snippet = excerpt(result.snippet, max_chars)
+    if result.provenance.get("lookup_support") == "index" and (ref := result.memory_reference()):
+        snippet = f"原文索引，可用 get_memory(memory_id={ref.removeprefix('mem:')}) 回读。"
     if result.source == "file":
         location = f"{result.path}:{result.start_line}-{result.end_line}" if result.path else "文件位置未记录"
         return f"{marker} [{location}] {snippet}"

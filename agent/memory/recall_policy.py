@@ -19,6 +19,7 @@ from core.config import get_config, get_config_bool, register_configs_safe
 from core.log import log
 
 RecallLevel = Literal["off", "tags", "fast", "deep"]
+LookupFocus = Literal["cue", "attribute"]
 
 
 class RecallPolicy(BaseModel):
@@ -50,6 +51,7 @@ class RecallTurn:
     active: bool = True
     adaptive: bool = False
     follow_evidence: bool = False
+    lookup_focus: LookupFocus | None = None
 
 
 _override: ContextVar[RecallPolicy | None] = ContextVar("recall_override", default=None)
@@ -111,13 +113,22 @@ def wants_evidence_followup(scope: str) -> bool:
     return bool(state and state.active and state.scope == scope and state.follow_evidence)
 
 
-def apply_adaptive_recall(scope: str, policy: RecallPolicy, *, follow_evidence: bool = False) -> None:
+def lookup_focus(scope: str) -> LookupFocus | None:
+    """仅当前回复可复核候选；并发频道和显式策略各自隔离。"""
+    state = _turn.get()
+    return state.lookup_focus if state and state.active and state.scope == scope else None
+
+
+def apply_adaptive_recall(scope: str, policy: RecallPolicy, *, follow_evidence: bool = False,
+                          focus: LookupFocus | None = None) -> None:
     """准备开始前选择一次强度，不覆盖消息、SDK 或频道显式约定。"""
     if can_adapt_recall(scope):
         state = _turn.get()
         assert state is not None
         state.policy, state.adaptive = policy, False
         state.follow_evidence = follow_evidence and policy.level == "deep" and policy.background
+        if policy.level in {"fast", "deep"} and not state.follow_evidence:
+            state.lookup_focus = focus
 
 
 def set_turn_recall_policy(policy: RecallPolicy, scope: str) -> None:
@@ -127,6 +138,7 @@ def set_turn_recall_policy(policy: RecallPolicy, scope: str) -> None:
         raise ValueError("当前没有可调整的对话轮次")
     turn.adaptive = False
     turn.follow_evidence = False
+    turn.lookup_focus = None
     if turn.policy == policy:
         return
     turn.policy = policy

@@ -13,6 +13,9 @@ import time
 from uuid import uuid4
 
 from agent.judgment import (
+    ChoiceAnswer,
+    ChoiceQuestion,
+    EntryValue,
     JsonValue,
     JudgmentError,
     NoulAnswer,
@@ -28,7 +31,13 @@ from core.hooks import HookJudgment, HookMode, hook_execution
 from core.log import log
 from core.sanitizer import sanitize_text
 
-from .recall_policy import RecallPolicy, apply_adaptive_recall, can_adapt_recall, current_recall_policy
+from .recall_policy import LookupFocus, RecallPolicy, apply_adaptive_recall, can_adapt_recall, current_recall_policy
+
+_LOOKUP_FORMS: dict[str, EntryValue] = {
+    "cue": "像查询词的主题短语，可用来查已发生的具体事件，没有独立的新事实或明确写入要求。",
+    "attribute": "查某个特定对象的一项属性、动作或取值，须同时核对对象与属性，近似对象容易混淆。",
+    "other": "其他请求，包括给出新事实、要求记住、按时间或编号检索、多步因果及关系。",
+}
 
 
 async def route_recall(conversation: list[dict], scope: str, *, summary: str | asyncio.Future[str] = "",
@@ -60,6 +69,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
     threshold = max(0.8, min(1.0, get_config_float("memory_recall_route_confidence", 0.9)))
     selected = policy
     follow_evidence = False
+    focus: LookupFocus | None = None
     started = time.monotonic()
     async with hook_execution("memory.route", "context_prepare", HookMode.SYNC, scope=scope) as run:
         record = HookJudgment(uuid4().hex, "Jev", "自动召回分级", time.time(), threshold, model=config.model)
@@ -114,6 +124,8 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
                         "单次按日期、编号、项目或名称定位一个事实可直接完成。",
                         criteria=NoulCriteria(true="存在待核实的中间人物、对象关系或上游原因，值得沿原文继续查证",
                                               false="单条直接事实、给定材料或日期范围足以完成任务，或无具体追查目标"))
+                questions["lookup_form"] = ChoiceQuestion(
+                    instructions="按最新输入的实际表达选择本轮查阅记忆时需要分辨的情形。", criteria=_LOOKUP_FORMS)
                 report = await get_judgment_engine().judge(
                     state, questions, native_only=True, timeout=max(.001, deadline - loop.time()))
             record.model = report.model or config.model
@@ -121,6 +133,12 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
             grounded, history, relations = (_probability(report.answers.get(key)) for key in ("grounded", "history", "relations"))
             record.status, record.reason = "fallback", "判断缺失或无效，保留深入召回"
             if grounded is not None and history is not None and relations is not None:
+                form = report.answers.get("lookup_form")
+                if isinstance(form, ChoiceAnswer) and (form.selected_probability(_LOOKUP_FORMS) or 0) >= 0.8:
+                    if form.choice == "cue":
+                        focus = "cue"
+                    elif form.choice == "attribute":
+                        focus = "attribute"
                 record.basis = f"任务范围明确 {grounded:.0%}；需要历史事实 {history:.0%}；需要历史关联 {relations:.0%}"
                 level = "deep"
                 if grounded >= threshold and 1 - relations >= threshold:
@@ -147,7 +165,9 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
         finally:
             record.duration_ms = round((time.monotonic() - started) * 1000)
             run.detail = record.reason
-    apply_adaptive_recall(scope, selected, follow_evidence=follow_evidence)
+    if not can_adapt_recall(scope):
+        return current_recall_policy(scope), ""
+    apply_adaptive_recall(scope, selected, follow_evidence=follow_evidence, focus=focus)
     return selected, _notice(selected.level) if selected.level != "deep" else ""
 
 

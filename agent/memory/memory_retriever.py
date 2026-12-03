@@ -30,6 +30,7 @@ from core.sanitizer import truncate_middle
 from .cognee.query_scope import query_scope
 from .embedding import Embedder
 from .evidence_followup import CANDIDATE_LIMIT, follow_evidence
+from .evidence_sources import review_sources
 from .hub import HUB_TAG
 from .memory_store import MemoryStore
 from .memory_types import (
@@ -42,7 +43,7 @@ from .passages import PassageQuery
 from .probe import deep_probe_hub
 from .probe_render import RecallDelta
 from .recall_format import format_recall_line, load_entity_nodes, render_profile_excerpt
-from .recall_policy import reference_note_dirs, wants_evidence_followup
+from .recall_policy import lookup_focus, reference_note_dirs, wants_evidence_followup
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.tag_intel import ASSOC_PREFIXES
 
@@ -237,6 +238,8 @@ class MemoryRetriever:
             probe_task: asyncio.Task[None] | None = None
             collect_evidence = probe_enabled and self._rerank_client is None and wants_evidence_followup(entity_scope)
             native_candidates: list[MemorySearchResult] = []
+            evidence_candidates: list[MemorySearchResult] | None = (
+                [] if fire_probe and lookup_focus(entity_scope) and self._rerank_client is None else None)
 
             async def _complete_probe() -> None:
                 try:
@@ -285,6 +288,7 @@ class MemoryRetriever:
                     hits = await self._store.search_unified(
                         query=q, query_vec=vec, query_tags=mention_tags or None, limit=pool_size,
                         min_score=min_score, exclude_note_dirs=reference_dirs,
+                        evidence_candidates=evidence_candidates if q == query else None,
                     )
                     if collect_evidence and q == query:
                         native_candidates.extend(hits[:CANDIDATE_LIMIT])
@@ -473,6 +477,9 @@ class MemoryRetriever:
                 )
                 if wants_evidence_followup(entity_scope):
                     results = followed
+            elif evidence_candidates and not plan.time_sensitive:
+                results = await review_sources(self._store, query, entity_scope, results, evidence_candidates,
+                                               limit=k, deadline=deadline)
 
             # 永久记忆置顶：主人教导/规则类记忆不参与打分竞争，每轮固定注入
             pinned = await self._load_permanent_pins(results)
@@ -997,6 +1004,9 @@ class MemoryRetriever:
         pinned_lines: list[str] = []
         mem_lines: list[str] = []
         file_lines: list[str] = []
+        reviewed: list[MemorySearchResult] = []
+        pointers: dict[str, MemorySearchResult] = {}
+        dated_pairs: list[tuple[str, str]] = []
         seen: set[str] = set()
         seen_references: set[str] = set()
         deduped = 0
@@ -1005,8 +1015,11 @@ class MemoryRetriever:
         )
 
         for r in results:
-            key = r.content_key()
             reference = r.memory_reference()
+            if reference and r.provenance.get("lookup_support") == "index":
+                pointers[reference] = r
+                continue
+            key = r.content_key()
             if (key and key in seen) or (reference and reference in seen_references):
                 deduped += 1
                 continue
@@ -1026,6 +1039,15 @@ class MemoryRetriever:
                 pinned_lines.append(line)
             else:
                 mem_lines.append(line)
+                if r.provenance.get("lookup_support"):
+                    reviewed.append(r)
+                if reference and r.provenance.get("via_memory_date") and (anchor := r.provenance.get("via_memory")):
+                    dated_pairs.append((anchor, reference))
+
+        # 原文索引不占“已读”账本，同批已有正文时也不再展示指针。
+        for ref, item in pointers.items():
+            if ref not in seen_references:
+                mem_lines.append(await format_recall_line(self._graph, item, nodes=nodes))
 
         if deduped:
             log(f"召回跨来源去重: 移除 {deduped} 条重复内容", "DEBUG", tag="思维")
@@ -1050,12 +1072,23 @@ class MemoryRetriever:
         if mem_lines:
             dynamic_lines.append(
                 "[系统注入·记忆召回] 以下为自动检索到的相关记忆，不代表当前任务进程，仅作参考"
-                "（💡=直接相关，🔗=联想关联；每条开头的归属标注指明记忆涉及谁，"
+                "（💡=检索命中，🔗=联想线索；用归属标注核对涉及谁，动作和时间以原文为准。"
                 "涉及对象不等于发言者；材料会话只指来源，不是当前投递目标。"
                 "对话提炼不是逐字原话，图谱综合需核对；出处未记录时不要猜测。"
                 "uid 与当前对话对象不符勿张冠李戴，「私事」不外传——纪律见记忆体系铁律）：\n"
                 + "\n".join(mem_lines)
             )
+            for anchor, support in dated_pairs:
+                if anchor in seen_references:
+                    dynamic_lines.append(f"原文回查链 {anchor} → {support}。回答原因时，先交代前一条的直接原因，再交代后一条能印证的上游原因；"
+                                         "回答关系时沿中间对象核对两端。只问原因或关系时，省略日期与无关事件。"
+                                         "若同时问日期，请按直接记述该事件的条目给出，不把另一条材料的日期借过来。")
+            if reviewed:
+                if any(hit.provenance.get("lookup_focus") == "cue" for hit in reviewed):
+                    dynamic_lines.append("本轮主题是既往事件的查阅线索，按原文回答具体经过。仅在另有明确的新事实或写入请求时记忆。")
+                elif all(hit.provenance["lookup_support"] != "direct" for hit in reviewed):
+                    dynamic_lines.append("这批原文未确认所问对象和动作的取值。若补查也没有直接记录，明确回答该项未知，"
+                                         "只按实际对象附上已知值。旁证无法证明相邻动作之间的推论，包括用「可能、暗示、相当于」表述的推测。")
         if file_lines:
             dynamic_lines.append(
                 "[系统注入·知识检索] 以下为便签文件检索结果：\n"
