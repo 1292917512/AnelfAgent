@@ -193,6 +193,12 @@ class EntityMetadata:
     catalog_brief: str = ""
 
     @property
+    def brief_description(self) -> str:
+        """方法索引使用的单行说明，详细文档保留在注册定义中。"""
+        text = (self.catalog_brief or self.description).strip().partition("\n")[0]
+        return text if len(text) <= 100 else text[:99] + "…"
+
+    @property
     def config_group(self) -> str:
         """实体配置分组（显式 config_group_name 优先，否则约定 entity/<group>）。"""
         if self.config_group_name:
@@ -618,7 +624,7 @@ class EntityRegistry:
     _sleepable_cache: Optional[Dict[str, Dict[str, Any]]] = None
     # 沉睡分组缓存对应的名单配置串（tool_sleep_groups）；配置热变更时重算
     _sleepable_cache_config: str = ""
-    _schema_cache: Dict[str, Dict[str, Any]] = {}
+    _schema_cache: Dict[tuple[str, bool], Dict[str, Any]] = {}
     # 注册变更及派生索引的构建共用锁，防止热插拔期间发布旧索引。
     _lock = threading.RLock()
 
@@ -1035,12 +1041,13 @@ class EntityRegistry:
         ]
 
     @classmethod
-    def get_tool_schema_by_names(cls, names: List[str]) -> List[Dict[str, Any]]:
-        """按工具名列表构建子集 schema"""
+    def get_tool_schema_by_names(cls, names: List[str], *, group: Optional[str] = None) -> List[Dict[str, Any]]:
+        """按精确名称获取已启用工具的 schema，可限定所属分组。"""
         return [
             cls._get_tool_schema(e)
             for n in names
             if (e := cls.get(n)) and e.entity_type == EntityType.TOOL and e.enabled
+            and (group is None or e.group == group)
         ]
 
     @classmethod
@@ -1089,9 +1096,12 @@ class EntityRegistry:
         return filtered
 
     @classmethod
-    async def get_active_tool_schema_by_names(cls, names: List[str]) -> List[Dict[str, Any]]:
-        """按名称构建工具 schema（经门控过滤）。"""
-        return [cls._get_tool_schema(e) for e in await cls.get_active_tools(names)]
+    async def get_active_tool_schema_by_names(cls, names: List[str], *, native: bool = False) -> List[Dict[str, Any]]:
+        """按名称和门控取定义。模型原生目录保留常驻工具说明，其他方法只带签名。"""
+        return [
+            cls._get_tool_schema(entity, signature_only=native and "always" not in entity.tags)
+            for entity in await cls.get_active_tools(names)
+        ]
 
     @classmethod
     def get_sleepable_groups(cls, config_raw: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
@@ -1141,18 +1151,23 @@ class EntityRegistry:
         return entity.group in groups
 
     @classmethod
-    def _get_tool_schema(cls, entity: EntityMetadata) -> Dict[str, Any]:
-        """构建工具 schema（按实体名缓存，注册表版本变更时整体失效）。
+    def _get_tool_schema(cls, entity: EntityMetadata, *, signature_only: bool = False) -> Dict[str, Any]:
+        """缓存同一注册定义的完整文档和原生签名，注册表版本变更时整体失效。
 
         返回值为缓存共享对象，调用方只读使用，禁止原地修改。
         """
         with cls._lock:
-            if cls._entities.get(entity.name) is not entity:
-                return cls._build_tool_schema(entity)
-            schema = cls._schema_cache.get(entity.name)
-            if schema is None:
+            key = (entity.name, signature_only)
+            registered = cls._entities.get(entity.name) is entity
+            if registered and (cached := cls._schema_cache.get(key)) is not None:
+                return cached
+            if signature_only:
+                from core.tool_schema import native_tool_signature
+                schema = native_tool_signature(cls._get_tool_schema(entity))
+            else:
                 schema = cls._build_tool_schema(entity)
-                cls._schema_cache[entity.name] = schema
+            if registered:
+                cls._schema_cache[key] = schema
             return schema
 
     @staticmethod

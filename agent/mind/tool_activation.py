@@ -199,8 +199,7 @@ def _activate_tool_group_tool(group: str, rounds: int = 0) -> str:
             return tool_error(
                 f"分组 '{group}' 的工具不受沉睡管理，无法通过 activate_tool_group 唤醒。",
                 cause=ErrorCause.PARAM, retryable=False,
-                hint=f"请改用 list_entity_methods(group=\"{group}\") 动态发现该分组的工具，"
-                     "后续轮次按权限加入工具列表。",
+                hint=f"用 list_entity_methods(group=\"{group}\") 浏览方法名，传入 method 点名加载所需方法。",
             )
         available = ", ".join(sorted(sleepable.keys())) or "（无）"
         return tool_error(
@@ -222,7 +221,7 @@ def _activate_tool_group_tool(group: str, rounds: int = 0) -> str:
         params = [p.name for p in e.meta.get("params", []) if p.required]
         tools_summary.append({
             "name": e.name,
-            "description": e.description,
+            "description": e.brief_description,
             "required_params": params,
         })
 
@@ -232,7 +231,7 @@ def _activate_tool_group_tool(group: str, rounds: int = 0) -> str:
         "sticky": sticky,
         **({} if sticky else {"active_rounds": final_rounds}),
         "hint": f"分组已激活，{duration}。以下是该分组的工具摘要，"
-                "完整 schema 从后续轮次起按权限加入工具列表。",
+                "后续轮次可按权限原生调用，完整说明可用 list_entity_methods(group, method) 查询。",
         "tools": tools_summary,
     }, ensure_ascii=False)
 

@@ -118,8 +118,8 @@ class TestThinkLoopChainBreakpoint:
         for name in ("cache_parent", "cache_added"):
             EntityRegistry.register_tool(name=name, func=lambda: "ok", group="cache_test", meta={"concurrency_safe": True})
         try:
-            initial = EntityRegistry.get_tool_schema_by_names(["cache_parent"])
-            selected = EntityRegistry.get_tool_schema_by_names(["cache_added"])
+            initial = await EntityRegistry.get_active_tool_schema_by_names(["cache_parent"], native=True)
+            selected = await EntityRegistry.get_active_tool_schema_by_names(["cache_added"], native=True)
             mind = FakeMind(rounds=[tool_result("", ["cache_added", "cache_parent"]), tool_result("", ["cache_added"])])
             mind.tool_assembly.tools_version = 0
             monkeypatch.setattr(mind.tool_assembly, "get_active_tool_schemas", AsyncMock(return_value=selected))

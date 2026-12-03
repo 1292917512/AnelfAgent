@@ -151,7 +151,7 @@ async def create_task(
         memory_type: 结果存入的记忆类型（reflection/semantic/episodic，默认 reflection）
         importance: 结果记忆重要性 0-1（默认 0.5）
         tags: 结果记忆标签，逗号分隔（如 type:reflection,topic:周报）
-        tool_tags: 执行时可用的工具标签，逗号分隔（默认 heartbeat）
+        tool_tags: 首轮工具选择器，逗号分隔（默认 heartbeat）。可追加 tool:精确方法名预载单项。
         null_keywords: 空响应关键词，逗号分隔（命中则本次产出不入库不记忆）
         allow_output_tools: 是否允许显式发送消息（默认 True；普通正文始终作为内部产出）
         save_result_to_memory: 结果是否写入长期记忆（默认 True）
@@ -278,7 +278,7 @@ async def update_task(
         memory_type: reflection/semantic/episodic（空串不变）
         importance: 0-1（负数不变）
         tags: 结果记忆标签（空串不变，逗号分隔，整体替换）
-        tool_tags: 执行工具标签（空串不变，逗号分隔，整体替换）
+        tool_tags: 首轮工具选择器，支持标签、分组和 tool:精确方法名（空串不变，逗号分隔，整体替换）
         null_keywords: 空响应关键词（空串不变，逗号分隔，整体替换）
         allow_output_tools: "true"/"false" 是否允许对外发消息（空串不变）
         save_result_to_memory: "true"/"false" 结果是否写入长期记忆（空串不变）

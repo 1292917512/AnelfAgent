@@ -124,7 +124,8 @@ idle 模式及其空闲计数原样保留，仍可显式手动触发。任务定
 - **执行器**（`executor.py`）：LLM 调用 + 结果存储；`task_lean_context` 精简上下文（人设+工具+
   永久记忆+任务指令，环境便签/召回/状态由任务按规则经工具取回——任务间共享稳定前缀、每轮
   prompt 更小）。最后一条任务消息先给版本信息、正文和执行规则，再附本次执行时间、上次交接与
-  `extra_note`；同版本的固定任务段可跨次复用。
+  `extra_note`；同版本的固定任务段可跨次复用。任务已知会用的方法可在原有 `tool_tags` 中追加
+  `tool:<精确方法名>`，首轮即按门控提供原生参数。例如 `["heartbeat", "tool:bilibili_user_videos"]`。
 - **执行历史**（`history.py`）：每任务保留最近 N 条（开始时间/耗时/状态/触发来源/产出摘要），
   `<data_dir>/task_history.json`，executor 各终态唯一写入方；Web 任务列表 last_run 与 AI
   list_tasks/task_history 只读消费；任务删除时清理。也是 scheduled 去重的事实源（见上）

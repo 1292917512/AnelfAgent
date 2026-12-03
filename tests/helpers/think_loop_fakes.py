@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Set
 from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any, List, Optional
@@ -104,7 +104,7 @@ class FakeToolAssembly:
     def record_tool_use(self, name: str) -> None:
         pass
 
-    def expand_discovered_tools(self, tool_calls, scope: str = "") -> None:
+    def record_method_lookup(self, result: str, available_tool_names: Set[str], *, scope: str) -> None:
         pass
 
     def activate_media_tools(self, images: list, media_segments: list) -> None:

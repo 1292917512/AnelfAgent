@@ -1,8 +1,8 @@
 """实体系统自省工具 — 查询实体目录和方法详情。
 
-Model Experience：普通对话可直接按功能搜索分组，再按需查看方法和参数。
-Token 影响：常态工具列表增加一个搜索 schema（约百余 token），方法详情按需提供。
-缓存影响：搜索 schema 固定，搜索结果进入工具调用链尾部。
+模型可见：分组列出方法名与简述，点名查询返回该方法的完整注册定义。
+Token 影响：分组浏览省去全部参数定义，详细参数按单个方法读取。
+缓存影响：索引与详情进入工具结果，浏览索引保持原生工具列表稳定。
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ def query_entities(keyword: str = "", include_disabled: bool = False) -> str:
                     {
                         "name": e.name,
                         "type": e.entity_type.value,
-                        "description": e.description,
+                        "description": e.brief_description,
                         "enabled": e.enabled,
                         "group": e.group,
                     }
@@ -79,13 +79,12 @@ def query_entities(keyword: str = "", include_disabled: bool = False) -> str:
 
 
 @tool(name="list_entity_methods", concurrency_safe=True, group="entity", tags=["always"])
-def list_entity_methods(group: str) -> str:
-    """查看分组方法与参数，并发现该组工具；非沉睡工具在后续轮次按权限加入调用列表。
-
-    返回 sleeping=true 时仍须调用 activate_tool_group 激活，不会仅因查看方法而唤醒。
+def list_entity_methods(group: str, method: str = "") -> str:
+    """浏览分组方法简表，或点名读取一项的完整说明与参数，供下一轮按权限原生调用。
 
     Args:
         group: 实体分组名称（如 os、environment、memory、web 等，完整列表见 query_entities 返回的目录）
+        method: 精确方法名，可从 query_entities 或分组简表取得。留空只浏览。
     """
     try:
         import difflib
@@ -93,6 +92,8 @@ def list_entity_methods(group: str) -> str:
         from core.entity import EntityRegistry
         from core.entity import EntityType as ET
 
+        group = group.strip()
+        method = method.strip()
         entities = EntityRegistry.get_by_group(group)
         tools = [
             e for e in entities
@@ -111,14 +112,19 @@ def list_entity_methods(group: str) -> str:
                               group=group, available_groups=available,
                               did_you_mean=suggestions or None)
 
-        description = EntityRegistry.get_group_description(group)
-        methods = []
-        for schema in EntityRegistry.get_tool_schema_by_names([tool.name for tool in tools]):
-            methods.append(schema["function"])
+        if method:
+            schemas = EntityRegistry.get_tool_schema_by_names([method], group=group)
+            if not schemas:
+                return tool_error(f"分组 '{group}' 中没有已启用的方法 '{method}'",
+                                  cause=ErrorCause.NOT_FOUND, retryable=False,
+                                  hint="省略 method 浏览该组方法名，或用 query_entities 搜索所属分组。")
+            return json.dumps({"group": group, "method": schemas[0]["function"], **_sleep_state(group)},
+                              ensure_ascii=False)
 
+        methods = [{"name": item.name, "description": item.brief_description} for item in tools]
         return json.dumps({
             "group": group,
-            "description": description,
+            "description": EntityRegistry.get_group_description(group),
             **_sleep_state(group),
             "method_count": len(methods),
             "methods": methods,
@@ -146,9 +152,7 @@ def _sleep_state(group: str) -> dict:
         return {"sleeping": False, "sticky": False, "active_rounds_left": rounds_left}
     return {
         "sleeping": True,
-        "hint": f"该分组当前处于沉睡状态，以下方法未注入工具列表、无法直接调用。"
-                f"请先调用 activate_tool_group(group=\"{group}\") 唤醒，"
-                f"激活后即可直接调用这些方法。",
+        "hint": f"所需方法若受沉睡限制且未出现在本轮工具列表，可用 activate_tool_group(group=\"{group}\") 唤醒。",
     }
 
 

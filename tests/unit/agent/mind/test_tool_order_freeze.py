@@ -21,6 +21,9 @@ def _names(schemas: list[dict]) -> list[str]:
     return [s["function"]["name"] for s in schemas]
 
 
+_CORE_METHOD_RECEIPT = '{"group":"g_core","method":{"name":"ra_core"}}'
+
+
 def _assembly_ta() -> ToolAssembly:
     ta = ToolAssembly.__new__(ToolAssembly)
     ta._frozen_tool_names = []
@@ -291,6 +294,21 @@ class TestReflectToolSchemas:
         assert "ra_core" not in names   # 非常态标签不进精简目录
         assert "ra_sleep" not in names  # 沉睡分组未激活（门控与回复路径同纪律）
 
+    async def test_exact_task_selector_preloads_one_native_method_and_keeps_sleep_gate(self) -> None:
+        from agent.mind.tools.core import select_reflect_tools
+
+        ta = ToolAssembly()
+        scope = "reflect:known-method"
+        selectors = ["heartbeat", "tool:ra_core", "tool:ra_sleep", "tool:missing"]
+        initial, selected = await select_reflect_tools(ta, adapter_key="", scope=scope, tool_tags=selectors)
+        names = set(_names(initial))
+        assert {"ra_core", "ra_always", "ra_heartbeat"} <= names
+        assert {"ra_sleep", "missing"}.isdisjoint(names)
+        version = ta.tools_version
+        ta.record_method_lookup(_CORE_METHOD_RECEIPT, names, scope=scope)
+        assert ta.tools_version == version
+        assert await ta.get_reflect_tool_schemas(scope=scope, selectors=selected) == initial
+
     async def test_inherited_catalog_survives_discovery_but_not_revocation(self) -> None:
         from agent.mind.tool_assembly import inherit_tool_catalog
         from core.entity import EntityRegistry
@@ -310,7 +328,6 @@ class TestReflectToolSchemas:
         assert parent[0]["function"]["name"] == "ra_core"
 
     async def test_parent_order_only_aligns_selectable_prefix_and_allows_later_discovery(self) -> None:
-        from agent.llm import ToolCall
         from agent.mind.tool_assembly import inherit_tool_catalog
         from agent.mind.tools.core import select_reflect_tools
         from core.entity import EntityRegistry
@@ -325,7 +342,7 @@ class TestReflectToolSchemas:
         assert names == ["ra_heartbeat", *(name for name in _names(baseline) if name != "ra_heartbeat")]
         assert "ra_core" not in names and "ra_sleep" not in names
         assert {t["function"]["name"]: t for t in selected} == {t["function"]["name"]: t for t in baseline}
-        ta.expand_discovered_tools([ToolCall(id="discover", name="list_entity_methods", arguments='{"group":"g_core"}')], scope)
+        ta.record_method_lookup(_CORE_METHOD_RECEIPT, set(names), scope=scope)
         discovered = await ta.get_reflect_tool_schemas(scope=scope, selectors=selectors)
         refreshed = await inherit_tool_catalog(selected, discovered, scope=scope)
         assert _names(refreshed) == names + ["ra_core"]
@@ -397,11 +414,7 @@ class TestReflectToolSchemas:
     async def test_discovered_tools_included(self) -> None:
         """list_entity_methods 动态发现的工具在重建后保留。"""
         ta = ToolAssembly()
-        from agent.llm import ToolCall
-
-        ta.expand_discovered_tools([
-            ToolCall(id="discover", name="list_entity_methods", arguments='{"group":"g_core"}'),
-        ], scope="t_reflect_disc")
+        ta.record_method_lookup(_CORE_METHOD_RECEIPT, set(), scope="t_reflect_disc")
         names = _names(await ta.get_reflect_tool_schemas(scope="t_reflect_disc"))
         assert "ra_core" in names
         assert "ra_core" not in _names(await ta.get_reflect_tool_schemas(scope="unrelated"))
@@ -420,17 +433,20 @@ class TestReflectToolSchemas:
         assert len(ta._scope_frozen_tool_names) == 128
         assert "conversation:0" not in ta._scope_frozen_tool_names
 
+    async def test_frozen_scope_does_not_import_other_scopes_hot_tools(self) -> None:
+        ta = ToolAssembly()
+        initial = await ta.get_active_tool_schemas(scope="active")
+        ta.record_tool_use("ra_core")
+        assert await ta.get_active_tool_schemas(scope="active") == initial
+        assert "ra_core" in _names(await ta.get_active_tool_schemas(scope="new"))
+
     async def test_channel_identity_session_and_mind_isolate_discovery(self) -> None:
         import asyncio
-
-        from agent.llm import ToolCall
 
         ta = ToolAssembly()
         source = "user_qq:42#one"
         others = ["user_webui:42#one", "user_qq:42#two", "group_qq:42", "reflect:worker"]
-        ta.expand_discovered_tools([
-            ToolCall(id="discover", name="list_entity_methods", arguments='{"group":"g_core"}'),
-        ], scope=source)
+        ta.record_method_lookup(_CORE_METHOD_RECEIPT, set(), scope=source)
         catalogs = await asyncio.gather(*(ta.get_active_tool_schemas(scope=s) for s in [source, *others]))
         assert "ra_core" in _names(catalogs[0])
         assert all("ra_core" not in _names(catalog) for catalog in catalogs[1:])
@@ -438,7 +454,6 @@ class TestReflectToolSchemas:
 
     async def test_restricted_catalog_ignores_background_and_frozen_tools(self, monkeypatch) -> None:
         from agent.channel.reply_policy import ReplyPolicy
-        from agent.llm import ToolCall
 
         policy = ReplyPolicy(initial_tools=("ra_heartbeat",), tool_groups=("g_sleep",))
         monkeypatch.setattr("agent.channel.reply_policy.get_reply_policy",
@@ -447,11 +462,10 @@ class TestReflectToolSchemas:
         ta._frozen_tool_names = ["ra_always", "ra_core"]
         ta._tag_activated_tools.add("ra_core")
         ta.record_tool_use("ra_core")
-        call = ToolCall(id="discover", name="list_entity_methods", arguments='{"group":"g_core"}')
-        ta.expand_discovered_tools([call], scope="other")
+        ta.record_method_lookup(_CORE_METHOD_RECEIPT, set(), scope="other")
         first = await ta.get_active_tool_schemas("game", "game:1")
         assert _names(first) == ["ra_heartbeat"]
-        ta.expand_discovered_tools([call], scope="game:1")
+        ta.record_method_lookup(_CORE_METHOD_RECEIPT, set(_names(first)), scope="game:1")
         assert _names(await ta.get_active_tool_schemas("game", "game:1")) == ["ra_heartbeat", "ra_core"]
         assert _names(await ta.get_active_tool_schemas("game", "game:2")) == ["ra_heartbeat"]
         assert "ra_always" in _names(await ta.get_active_tool_schemas("webui", "webui:1"))

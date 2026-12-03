@@ -10,9 +10,9 @@
 - 活跃工具集合并（always + 频道 + 标签 + 热召回 + 动态发现 + 已激活分组）
   经沉睡过滤与 check_fn 门控后按相关性排序
 
-模型可见：评审按自身选择器取工具，优先沿用父轮可共享的目录前缀。
-Token 影响：排序不新增 schema 或提示消息。
-缓存影响：仅调整工具顺序，消息分层和动态注入沿用原管线。
+模型可见：任务可按名称预载原生方法，成功查询单项详情后可按权限调用该方法。
+Token 影响：每次点名最多追加一份工具定义，分组浏览只产生索引回执。
+缓存影响：浏览和重复查看已有方法保留目录，临时发现沿用原有排序与门控。
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Optional
 
 from core.entity import EntityRegistry
 from core.log import log
+from core.tool_results import parse_tool_result_json
 
 if TYPE_CHECKING:
     from agent.channel.manager import ChannelManager
@@ -51,17 +52,15 @@ async def inherit_tool_catalog(previous: list[dict], selected: list[dict], *, sc
     模型可见的目录在轮内保持稳定，降低前缀漂移；不改变执行权限或增加上下文消息。
     """
     names = list(dict.fromkeys(tool.get("function", {}).get("name", "") for tool in previous))
-    active = {entity.name for entity in await EntityRegistry.get_active_tools(names)}
-    current = {tool["function"]["name"]: tool for tool in EntityRegistry.get_tool_schema_by_names(names)}
-    catalog = [current[name] for name in names if name in active and name in current]
-    retained = {tool["function"]["name"] for tool in catalog}
-    catalog.extend(tool for tool in selected if tool.get("function", {}).get("name") not in retained)
+    current = await EntityRegistry.get_active_tool_schema_by_names(names, native=True)
+    retained = {tool["function"]["name"] for tool in current}
+    catalog = current + [tool for tool in selected if tool.get("function", {}).get("name") not in retained]
     from agent.mind.tool_activation import tool_activation
     return deepcopy([
         tool for tool in catalog
         if not ((entity := EntityRegistry.get(tool["function"]["name"]))
-                and entity.allow_sleep and entity.sleep_brief
-                and tool_activation.is_deactivated(entity.group, scope))
+                and tool_activation.is_deactivated(entity.group, scope)
+                and EntityRegistry.is_sleepable(entity))
     ])
 
 
@@ -199,31 +198,21 @@ class ToolAssembly:
         """读取指定会话发现的工具名。空 scope 使用无会话调用的记录。"""
         return self._scope_discovered_tools.get(scope, ()) if scope else self._discovered_tools
 
-    def expand_discovered_tools(self, tool_calls: list, scope: str = "") -> None:
-        """解析 list_entity_methods 调用结果，将发现的工具加入动态发现集。"""
-        import json as _json
+    def record_method_lookup(self, result: str, available_tool_names: Set[str], *, scope: str) -> None:
+        """从成功的单方法回执登记本轮尚不可见的工具，重新装配时仍经过门控。"""
+        receipt = parse_tool_result_json(result)
+        if not isinstance(receipt, dict) or not isinstance(method := receipt.get("method"), dict):
+            return
+        name, group = method.get("name"), receipt.get("group")
+        if not isinstance(name, str) or not isinstance(group, str) or name in available_tool_names:
+            return
+        if not EntityRegistry.get_tool_schema_by_names([name], group=group):
+            return
         self._touch_scope(scope)
-        for tc in tool_calls:
-            if tc.name != "list_entity_methods":
-                continue
-            try:
-                args = _json.loads(tc.arguments) if isinstance(tc.arguments, str) else (tc.arguments or {})
-                group = args.get("group", "")
-                if not group:
-                    continue
-                for schema in EntityRegistry.get_tool_schemas_by_group(group):
-                    name = schema["function"]["name"]
-                    if scope:
-                        discovered = self._scope_discovered_tools.setdefault(scope, set())
-                        if name not in discovered:
-                            discovered.add(name)
-                            self._tools_version += 1
-                    elif name not in self._discovered_tools:
-                        self._discovered_tools.add(name)
-                        self._tools_version += 1
-                        log(f"动态发现工具: {name} (来自分组 {group})", "DEBUG", tag="PFC")
-            except Exception as e:
-                log(f"动态工具发现失败: {e}", "DEBUG", tag="PFC")
+        discovered = self._scope_discovered_tools.setdefault(scope, set()) if scope else self._discovered_tools
+        if name not in discovered:
+            discovered.add(name)
+            self._tools_version += 1
 
     def _touch_scope(self, scope: str) -> None:
         """保留最近 128 个会话的工具目录，限制跨回复缓存占用。"""
@@ -289,6 +278,7 @@ class ToolAssembly:
         """
         from agent.channel.reply_policy import get_reply_policy
         from agent.mind.tool_activation import tool_activation
+        from core.config import get_config_bool
 
         self._touch_scope(scope)
         policy = get_reply_policy(adapter_key, self._channel_manager)
@@ -331,7 +321,12 @@ class ToolAssembly:
                    f"channel_tag:{adapter_key}", scoped=True)
 
         _merge(self.resolve_tag_tool_schemas(), "tag_match")
-        _merge(self.get_hot_tool_schemas(), "hot_recall")
+        frozen = self._scope_frozen_tool_names.setdefault(scope, []) if scope else self._frozen_tool_names
+        deterministic = get_config_bool("tool_order_deterministic", True)
+        freeze_order = deterministic and get_config_bool("tool_order_frozen", True)
+        # 已冻结的会话沿用首轮热工具，其他会话的使用次数不追加新方法。
+        if not (freeze_order and frozen):
+            _merge(self.get_hot_tool_schemas(), "hot_recall")
 
         discovered = self.get_discovered_tool_names(scope)
         if discovered:
@@ -346,7 +341,6 @@ class ToolAssembly:
         # 冻结结转：历史冻结工具仍注册在案则并回候选——热召回 top-N 换血、
         # tag/发现集变化不再导致数组元素消失（消失会把缓存前缀在该位置截断）；
         # 沉睡过滤与 check_fn 门控在下方照常适用于结转工具
-        frozen = self._scope_frozen_tool_names.setdefault(scope, []) if scope else self._frozen_tool_names
         if frozen:
             carryover = sorted(n for n in frozen if n not in seen_names)
             if carryover:
@@ -363,9 +357,7 @@ class ToolAssembly:
             source_counts["gated"] = -slept
 
         # 排序：追加式冻结（默认）保证回复间字节稳定；否则按双桶排序键
-        from core.config import get_config_bool
-        deterministic = get_config_bool("tool_order_deterministic", True)
-        if get_config_bool("tool_order_frozen", True) and deterministic:
+        if freeze_order:
             all_schemas = self._apply_append_only_freeze(all_schemas, scoped_names, frozen_names=frozen)
         else:
             # 配置在排序前读一次，排序键不再逐元素读取
@@ -454,7 +446,10 @@ class ToolAssembly:
             sel = (selector or "").strip()
             if not sel:
                 continue
-            # 1) 先按 tag 匹配，2) 再按 group 匹配（含 mcp: 简写）
+            if sel.startswith("tool:"):
+                _merge(EntityRegistry.get_tool_schema_by_names([sel.removeprefix("tool:")]), scoped=True)
+                continue
+            # 标签和分组（含 mcp: 简写）沿用显式选择器的整组唤醒语义。
             selected = EntityRegistry.get_tool_schema_by_tags([sel])
             groups = [sel] if ":" in sel else [sel, f"mcp:{sel}"]
             for group in groups:
@@ -501,12 +496,7 @@ class ToolAssembly:
             ]
         # check_fn 门控过滤
         names = [s.get("function", {}).get("name", "") for s in all_schemas]
-        active_entities = await EntityRegistry.get_active_tools(names)
-        active_names = {e.name for e in active_entities}
-        return [
-            s for s in all_schemas
-            if s.get("function", {}).get("name", "") in active_names
-        ]
+        return await EntityRegistry.get_active_tool_schema_by_names(names, native=True)
 
     # 核心流程工具固定优先级（同桶内排序最前）
     _CORE_TOOL_PRIORITY: dict[str, int] = {

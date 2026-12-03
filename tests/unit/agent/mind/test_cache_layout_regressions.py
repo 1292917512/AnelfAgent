@@ -382,7 +382,7 @@ class TestSleepableCatalogStatic:
         text = "\n".join(str(m.get("content", "")) for m in msgs)
         assert "[可沉睡]" in text
         assert 'activate_tool_group(group="ssh")' in text
-        assert "其余分组用 list_entity_methods 发现" in text
+        assert "list_entity_methods(group) 浏览" in text and "list_entity_methods(group, method) 点名" in text
         # 文案中不再出现依赖激活状态的分支标记
         assert "[沉睡]" not in text
         for scope in ("catalog_a", "catalog_b"):

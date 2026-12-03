@@ -265,6 +265,7 @@ async def execute_tool_calls(
         pipeline: Optional["ToolResultPipeline"] = None,
         available_tool_names: AbstractSet[str],
         blocked_tools: Optional[AbstractSet[str]] = None,
+        scope: str = "",
         abort_event: Optional[asyncio.Event] = None,
         early: Optional[_EarlyToolRunner] = None,
         journal: Optional["ReplyToolJournal"] = None,
@@ -413,6 +414,8 @@ async def execute_tool_calls(
             log(f"多模态工具结果展开失败: {exc}", "ERROR", tag="思维")
         if succeeded and not process_failed:
             successful_calls.append(tc)
+            if tc.name == "list_entity_methods":
+                mind.tool_assembly.record_method_lookup(output_str, available_tool_names, scope=scope)
         if journal is not None:
             status = (
                 "blocked" if tc.id in blocked_results

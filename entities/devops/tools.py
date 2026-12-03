@@ -80,7 +80,7 @@ def _reload_result(raw: str, *, module: str = "", channel_id: str = "") -> str:
         if item.enabled and (owned or (channel_id and item.source == f"channel.{channel_id}")):
             groups.setdefault(item.group, []).append(item.name)
     payload["current_tools"] = [{"group": group, "names": sorted(names)} for group, names in sorted(groups.items())]
-    payload["next_step"] = "先用 list_entity_methods(group=所属分组) 刷新工具名与参数，再实际调用验证实现；这里列出的是当前注册版本，失败后可能仍是旧版本。"
+    payload["next_step"] = "用 list_entity_methods(group=所属分组, method=方法名) 刷新该方法的参数，再实际调用验证实现。失败后可能仍是旧版本。"
     if channel_id:
         payload["next_step"] += "频道公共能力从 channel_ops 分组发现。"
     return json.dumps(payload, ensure_ascii=False)

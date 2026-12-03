@@ -33,17 +33,18 @@ async def test_discovery_and_end_require_successful_receipts(mode, anything, mon
     monkeypatch.setattr("agent.approval.get_approval_gate", lambda: gate)
     rounds = []
     for _ in range(2):
-        result = tool_result("", ["list_entity_methods"], '{"group":"test"}')
+        result = tool_result("", ["list_entity_methods"], '{"group":"test","method":"example"}')
         result.tool_calls.extend(tool_result("", ["end_reply"]).tool_calls)
         rounds.append(result)
     mind = FakeMind(rounds=rounds, default_text=None)
     discover = Mock()
-    monkeypatch.setattr(mind.tool_assembly, "expand_discovered_tools", discover)
+    monkeypatch.setattr(mind.tool_assembly, "record_method_lookup", discover)
     await run_think_loop(mind, mode=mode, anything=anything if mode is ThinkMode.REPLY else None)
     receipts = [json.loads(m["content"]) for m in mind.sent_messages[1] if m.get("role") == "tool"]
     assert [r["permission_outcome"] for r in receipts] == ["rule_deny", "rule_deny"]
     assert mind.executed_tools == names
-    assert [[tc.name for tc in call.args[0]] for call in discover.call_args_list] == [[], names]
+    discover.assert_called_once()
+    assert "list_entity_methods" in discover.call_args.args[1]
 
 
 def _chain(*contents: str) -> list[dict]:

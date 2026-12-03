@@ -328,7 +328,7 @@ _PROMPT_CACHE_CONFIGS = {
             "default": True,
         },
         "tool_order_frozen": {
-            "description": "跨回复追加式冻结 tools 数组顺序：首轮建立顺序后新工具只追加尾部、来源成员变化（热召回换血等）不剔除——回复间前缀字节稳定；关闭则每回复按双桶排序键重排（需确定性模式开启）",
+            "description": "跨回复冻结原生工具目录：热召回只参与首轮，后续按需追加已选方法，禁用或失效的方法移除。关闭则按本轮候选重排（需确定性模式开启）",
             "default": True,
         },
         "tool_dynamic_sticky": {

@@ -87,7 +87,7 @@ async def _handle_tool_round(
         partial_abort, successful_calls = await execute_tool_calls(
             mind, tool_chain, result, tool_calls, state.iteration, ctx.anything,
             guardrail=guardrail, pipeline=ctx.pipeline, blocked_tools=ctx.blocked_tools,
-            available_tool_names=state.available_tool_names,
+            available_tool_names=state.available_tool_names, scope=ctx.current_scope,
             abort_event=ctx.abort_event, early=early_runner, journal=ctx.journal,
             base_messages=ctx.base_messages,
         )
@@ -137,7 +137,6 @@ async def _handle_tool_round(
 
     for tc in available_calls:
         mind.tool_assembly.record_tool_use(tc.name)
-    mind.tool_assembly.expand_discovered_tools(successful_calls, scope=ctx.current_scope)
 
     tool_names = ", ".join(tc.name for tc in tool_calls)
     failures = _collect_round_error_briefs(tool_chain, tool_calls)

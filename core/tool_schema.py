@@ -1,8 +1,9 @@
 """
 工具参数 Schema 提取（签名 → ToolParam 列表）。
 
-模型看到与 Python 类型一致的参数结构及约束；嵌套结构按声明增加必要的
-schema token，减少错误重试；注册时生成，运行时不改写稳定提示词。
+模型可见：常驻工具展示完整定义，其他已装配方法提供类型和约束，详细说明可按名查询。
+Token 影响：低频方法省去说明、示例与标题，保留原生参数校验信息。
+缓存影响：同一注册定义生成固定签名，查看详情不会改写签名。
 
 从函数/绑定方法签名与 docstring 自动推导 LLM 工具参数：
 - 跳过 self/cls 与 *args/**kwargs
@@ -20,6 +21,33 @@ from typing import Any, Callable, Dict, List, get_type_hints
 from pydantic import TypeAdapter
 
 from core.entity import ToolParam
+
+
+def native_tool_signature(tool: dict[str, Any]) -> dict[str, Any]:
+    """从注册定义投影原生签名，仅在 JSON Schema 节点移除文档注解。"""
+    function = tool["function"]
+    return {**tool, "function": {
+        **function, "description": "", "parameters": _signature_schema(function["parameters"]),
+    }}
+
+
+def _signature_schema(schema: Any) -> Any:
+    if not isinstance(schema, dict):
+        return schema
+    result = {}
+    for key, value in schema.items():
+        if key in {"description", "title", "examples", "$comment"}:
+            continue
+        if isinstance(value, dict) and key in {
+            "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies",
+        }:
+            value = {name: _signature_schema(child) for name, child in value.items()}
+        elif key in {"allOf", "anyOf", "oneOf", "prefixItems", "items", "contains", "additionalItems",
+                     "unevaluatedItems", "propertyNames", "additionalProperties", "unevaluatedProperties",
+                     "if", "then", "else", "not", "contentSchema"}:
+            value = [_signature_schema(child) for child in value] if isinstance(value, list) else _signature_schema(value)
+        result[key] = value
+    return result
 
 
 def get_first_line(docstring: str | None) -> str:

@@ -11,7 +11,7 @@ import pytest
 from pydantic import BaseModel, Field
 
 from core.entity import EntityRegistry
-from core.tool_schema import extract_tool_params
+from core.tool_schema import extract_tool_params, native_tool_signature
 
 
 class Target(BaseModel):
@@ -42,6 +42,48 @@ def test_nested_schema_and_optional_array():
     assert options["anyOf"] == [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}]
     assert schema["properties"]["target"]["properties"]["count"]["minimum"] == 1
     assert schema["properties"]["mode"]["enum"] == ["fast", "full"]
+
+
+def test_native_signature_keeps_named_properties_and_literal_values():
+    literal = {"description": "literal data", "title": "literal title"}
+    nested = {"type": "object", "description": "help", "properties": {
+        "description": {"type": "string", "title": "label"},
+        "title": {"const": literal, "default": literal},
+    }, "required": ["description"]}
+    parameters = {"$defs": {"description": nested}, "oneOf": [{"$ref": "#/$defs/description"}],
+                  "items": [{"anyOf": [nested, {"type": "null"}]}], "examples": [literal]}
+    full = {"type": "function", "function": {"name": "probe", "description": "usage",
+                                             "strict": True, "parameters": parameters}}
+    native = native_tool_signature(full)["function"]
+    clean = native["parameters"]
+    definition = clean["$defs"]["description"]
+    assert native["strict"] and native["description"] == ""
+    assert "description" not in definition and "examples" not in clean
+    assert definition["properties"] == {"description": {"type": "string"}, "title": {"const": literal, "default": literal}}
+    assert definition["required"] == ["description"] and clean["oneOf"] == parameters["oneOf"]
+    assert clean["items"][0]["anyOf"] == [definition, {"type": "null"}]
+    assert nested["description"] == "help" and parameters["examples"] == [literal]
+
+
+@pytest.mark.parametrize("tags", [[], ["always"]])
+async def test_native_catalog_refreshes_contracts_but_only_publishes_always_docs(tags: list[str]) -> None:
+    name = "_schema_reload_probe"
+    try:
+        for description in ("first help", "new help"):
+            EntityRegistry.register_tool(name=name, func=structured_probe, description=description,
+                                         tags=tags, params=extract_tool_params(structured_probe))
+            native, = await EntityRegistry.get_active_tool_schema_by_names([name], native=True)
+            full, = EntityRegistry.get_tool_schema_by_names([name])
+            assert full["function"]["description"] == description
+            assert native["function"]["description"] == (description if tags else "")
+            if description == "first help":
+                first = native
+        assert (first == native) is (not tags)
+        EntityRegistry.register_tool(name=name, func=lambda: "", tags=tags)
+        updated, = await EntityRegistry.get_active_tool_schema_by_names([name], native=True)
+        assert updated["function"]["parameters"] != native["function"]["parameters"]
+    finally:
+        EntityRegistry.unregister(name)
 
 
 @pytest.mark.parametrize("deferred", [False, True])
