@@ -70,5 +70,6 @@ class DomainSources:
                 if messages and messages[0]["id"] == row_id:
                     row = messages[0]
                     if hash_text(row["role"] + "\n" + row["content"]) == ref.parts[2]:
-                        return {"role": row["role"], "excerpt": row["content"][:500], "row_id": str(row_id)}
+                        return {"source": "conversation", "scope": key, "role": row["role"],
+                                "row_id": str(row_id), "excerpt": row["content"][:500]}
         return None

@@ -108,7 +108,8 @@ class ReferenceIndex:
         return [r[0] for r in rows]
 
     async def citations(self, targets: list[str], *, path: str = "", section: int = 0,
-                        excluded: tuple[str, ...] = (), limit: int = 24, offset: int = 0) -> list[dict[str, Any]]:
+                        excluded: tuple[str, ...] = (), limit: int = 24, offset: int = 0,
+                        typed_window: tuple[int, int] | None = None) -> list[dict[str, Any]]:
         db = await self._conn.get_db()
         params: list[str | int]
         if path:
@@ -116,6 +117,9 @@ class ReferenceIndex:
             if targets:
                 predicate = "(n.path=? OR n.target IN (SELECT value FROM json_each(?)))"
                 params.append(json.dumps(targets))
+            if typed_window:
+                predicate += " AND n.line BETWEEN ? AND ? AND n.target LIKE 'anelf-ref:%'"
+                params.extend(typed_window)
             if section:
                 predicate += " AND n.section=?"
                 params.append(section)

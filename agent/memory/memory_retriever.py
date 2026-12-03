@@ -22,12 +22,13 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Tuple, TypeVar
 
-from agent.judgment.evidence import dialogue_messages, iter_dialogue
+from agent.judgment.evidence import dialogue_messages, iter_dialogue, latest_user_text
 from core.config import get_config_bool
 from core.log import log
 from core.sanitizer import truncate_middle
 
 from .cognee.query_scope import query_scope
+from .dated_recall import calendar_guide
 from .embedding import Embedder
 from .evidence_followup import CANDIDATE_LIMIT, follow_evidence
 from .evidence_sources import review_sources
@@ -251,6 +252,8 @@ class MemoryRetriever:
                     log(f"首轮深探失败: {exc}", "DEBUG", tag="记忆")
 
             def with_coverage(messages: List[Dict]) -> List[Dict]:
+                if guide := calendar_guide(focus_query, latest_user_text(conversation)):
+                    messages.append({"role": "system", "content": guide})
                 if cognee_busy:
                     messages.append({"role": "system", "content": (
                         "[系统注入·召回范围] Cognee 索引正在写入或恢复，本轮保留已完成的原生记忆检索，"

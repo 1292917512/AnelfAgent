@@ -150,7 +150,8 @@ async def test_domain_sources_reopen_originals_without_recording_use(library, mo
         await db.append_conversation(scope_type="user", scope_id="qq:7#dock", role="user", content="旧原话")
         raw = (await db.fetch_conversation_from_id("user", "qq:7#dock", 1, limit=1))[0]
         msg = Reference("message", (scope, str(raw["id"]), hash_text("user\n旧原话")))
-        assert (await reader.read(msg, "user_webui:7#dock"))["excerpt"] == "旧原话"
+        original = await reader.read(msg, "user_webui:7#dock")
+        assert original["excerpt"] == "旧原话" and original["scope"] == scope and original["source"] == "conversation"
         await db.update_conversation_message(raw["id"], "已更正")
         assert await reader.read(msg, scope) is None
         await db.append_conversation(scope_type="user", scope_id="qq:7#dock", role="system",
@@ -166,14 +167,24 @@ async def test_domain_sources_reopen_originals_without_recording_use(library, mo
 async def test_explicit_calendar_lookup_respects_scope_and_uses_index(library):
     from datetime import date
 
-    from agent.memory.dated_recall import dated_evidence, single_event_day
+    from agent.memory.dated_recall import calendar_guide, dated_evidence, single_event_day
     from agent.memory.store._shared import ACTIVITY_DAY_SQL
+    from core.tags import tag_label
 
     store, _, _ = library
     day = {"activity_date": "2024-02-29"}
     public = await add(store, "the appointment", metadata=day)
     private = await add(store, "private appointment", metadata={**day, "sensitivity": "private"}, tags=["user:qq:7"])
+    message = tag_label("time", "2024年03月01日00时00分01秒") + "提问"
+    assert 'activity_from="2024-02-29"' in calendar_guide("What did I do yesterday?", message)
+    assert 'activity_to="2024-02-25"' in calendar_guide("我上周见了谁？", message)
+    assert 'activity_from="2024-02-01"' in calendar_guide("上个月的事", message)
+    assert not any(calendar_guide(q, message) for q in ("since yesterday", "昨天和上个月", "上周三", "上上周"))
+    assert not calendar_guide("昨天", "正文里的" + message)
     assert single_event_day("2024-02-29，即2024年2月29日。") == date(2024, 2, 29)
+    assert single_event_day("2024-02-29 (yesterday relative to 2024-03-01)") == date(2024, 2, 29)
+    assert single_event_day("以2024年3月1日为基准，想查2024年2月29日") == date(2024, 2, 29)
+    assert single_event_day("yesterday relative to 2024-03-01") is None
     assert all(single_event_day(q) is None for q in ("yesterday", "2023年2月29日", "2024-02-29 / 2024-03-01", "skuX2024-02-29"))
     assert [h.id for h in await dated_evidence(store, "2024年2月29日的记录", "user_webui:7", set())] == [f"mem:{public}"]
     assert [h.id for h in await dated_evidence(store, "2024-02-29", "user_qq:7", {f"mem:{public}"})] == [f"mem:{private}"]
@@ -181,3 +192,27 @@ async def test_explicit_calendar_lookup_respects_scope_and_uses_index(library):
     plan = await (await db.execute(f"EXPLAIN QUERY PLAN SELECT id FROM memories WHERE importance>0 "
                                   f"AND ({ACTIVITY_DAY_SQL}) BETWEEN ? AND ?", ("2024-02-29", "2024-02-29"))).fetchall()
     assert any("idx_mem_event_day" in row[3] for row in plan)
+
+
+async def test_active_note_reads_hydrate_only_shown_and_current_links(library, monkeypatch):
+    from agent.memory import notes
+    from agent.memory.conversation_tools import _read_scope_id
+    from agent.memory.tools import MemoryToolDeps, memory_tools_port
+
+    store, _, root = library
+    links = [Reference("skill", (key,)).key for key in ("one", "two", "three")]
+    body = "# 交接\n" + "\n".join(f"[原件]({key})" for key in links)
+    ref = await note(store, root, "links.md", body)
+    reader = AsyncMock(side_effect=lambda key, _: {"name": key.parts[0]})
+    nav = MemoryNavigation(store, reader)
+    monkeypatch.setattr(memory_tools_port, "_box", [MemoryToolDeps(store, None, nav)])
+    monkeypatch.setattr(notes, "get_memory_dir", lambda: root)
+    import json
+    page = json.loads(await notes._tool_read_memory_file(ref.parts[0], offset=3, limit=1))
+    assert [r["resource"] for r in page["linked_sources"]] == [{"name": "two"}]
+    section = json.loads(await notes._tool_read_section(ref.parts[0], "# 交接"))
+    assert [r["resource"] for r in section["linked_sources"]] == [{"name": "one"}, {"name": "two"}]
+    (root / "links.md").write_text(body + "修改", encoding="utf-8")
+    updated = json.loads(await notes._tool_read_memory_file(ref.parts[0]))
+    assert "linked_sources" not in updated and "修改" in updated["content"]
+    assert _read_scope_id("user", "user_qq:x#handoff") == _read_scope_id("user", "qq:x#handoff")

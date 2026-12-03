@@ -17,7 +17,7 @@ from core.log import log
 
 from .memory_types import MemoryEntry
 from .memory_utils import file_index_hash, is_indexable_file
-from .note_references import Reference
+from .note_references import Reference, note_citations
 from .provenance import visible_provenance
 from .scope_tags import scope_tags_from_entity_scopes
 
@@ -144,6 +144,25 @@ class MemoryNavigation:
         else:
             return await self.read_domain(ref, scope)
         return None
+
+    async def note_window(self, path: str, content: str, start: int, end: int, scope: str) -> list[dict[str, Any]]:
+        """只回读刚交付的 Markdown 窗口中的显式领域引用，最多两个不同原件。"""
+        shown = {r.target for r in await asyncio.to_thread(note_citations, content)}
+        rows = await self.store.references.citations([], path=path, typed_window=(start, end), limit=8)
+        verified = await asyncio.to_thread(_verified, self.store.notes_root, rows) if rows else []
+        resources = []
+        for row in verified:
+            key = row["target"]
+            if key not in shown:
+                continue
+            shown.remove(key)
+            target = Reference.parse(key)
+            resource = await self.resolve(target, scope) if target else None
+            if resource is not None:
+                resources.append({"reference": key, "line": row["line"], "resource": resource})
+                if len(resources) == 2:
+                    break
+        return resources
 
     async def read(self, ref: Reference, scope: str, *, offset: int = 0, limit: int = 8) -> dict[str, Any]:
         page = max(1, min(limit, 16))

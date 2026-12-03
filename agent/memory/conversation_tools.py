@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 
-from agent.messages import build_entity_scope
+from agent.messages import build_entity_scope, build_scope_id, parse_entity_scope
 from core.log import log
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
@@ -65,7 +65,7 @@ async def get_conversation(scope_type: str, scope_id: str, limit: int = 30) -> s
     try:
         sqlite = _get_sqlite()
         limit = max(1, min(limit, 100))
-        scope_id = _normalize_scope_id(scope_id)
+        scope_id = _read_scope_id(scope_type, scope_id)
         records = await sqlite.fetch_conversation_with_id(
             scope_type=scope_type, scope_id=scope_id, limit=limit,
         )
@@ -92,6 +92,12 @@ def _format_conversation_time(ts_ns: int) -> str:
     return datetime.datetime.fromtimestamp(ts_ns // 1_000_000_000).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _read_scope_id(kind: str, value: str) -> str:
+    """接受原消息的完整会话标识，也保留频道原生 ID 的查阅方式。"""
+    parsed, adapter, identity, session = parse_entity_scope(value.strip())
+    if parsed == kind and adapter:
+        return build_scope_id(adapter, identity, "#" + session if session else "")
+    return _normalize_scope_id(value)
 
 
 def _resolve_lookup_scope(
@@ -100,7 +106,7 @@ def _resolve_lookup_scope(
 ) -> tuple[str, str]:
     """解析查找 scope：显式参数优先，否则回落到当前对话 scope。"""
     st = (scope_type or "").strip()
-    sid = _normalize_scope_id(scope_id)
+    sid = _read_scope_id(st, scope_id)
     if st and sid:
         return st, sid
     try:
@@ -171,9 +177,8 @@ async def lookup_message(
                 "scope": f"{st}:{sid}" if st and sid else "",
                 "searched_global": searched_global or not (st and sid),
                 "message": (
-                    "未找到该 message_id 对应的会话记录。"
-                    "可能原因：原消息未入库（非本 Bot 可见会话）、"
-                    "来自其他平台且 ID 未写入对话、或已被清空。"
+                    "未找到带有该平台 message_id 的记录。"
+                    "便签消息链接末段是内容指纹；请把完整链接交给 navigate_memory 核验原消息。"
                 ),
             }, ensure_ascii=False)
 

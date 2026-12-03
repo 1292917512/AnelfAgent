@@ -8,6 +8,7 @@ Model Experience（read_memory_file 常驻 always）:
   标注可直接作为其 file_path，描述中已说明行号后缀剥离规则；支持 offset/limit
   窗口分段与 tail_lines 取尾部，超大文件全量读取被拒时模型有明确的分段出路）
 - token 影响：读取 schema 约 140 token，写入说明另含一条专题索引提示（随 tools 前缀缓存命中）
+- 显式读取含领域链接的窗口，可附最多两个已核验的原件预览；只占当次工具结果。
 - 缓存影响：升级部署后 tools 数组变化一次属预期，此后字节稳定不破前缀
 """
 
@@ -1099,6 +1100,26 @@ async def list_memory_files() -> str:
         return error_from_exception(e, action="列出便签文件")
 
 
+async def _note_read_result(payload: dict[str, Any], start: int, end: int) -> str:
+    """向主动读取的便签补充可打开的原件，导航不可用时仍交付原文。"""
+    content = payload["content"]
+    if "](anelf-ref:" in content:
+        from core.conversation_scope import current_scope
+
+        from .tools import memory_tools_port
+        payload["open_reference"] = "linked_sources 中的摘录直接来自原件；其他链接可用 navigate_memory(reference=完整链接) 打开。"
+        navigation = memory_tools_port.get().navigation if memory_tools_port.bound else None
+        if navigation is not None:
+            try:
+                async with asyncio.timeout(.5):
+                    resources = await navigation.note_window(payload["path"], content, start, end, current_scope())
+                if resources:
+                    payload["linked_sources"] = resources
+            except Exception as exc:
+                log(f"便签原件预览暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
+    return json.dumps(payload, ensure_ascii=False)
+
+
 @deferred_tool(
     name="read_memory_file", path_resolver=resolve_memory_file,
     group="notes", tags=["always", "core", "heartbeat"], source="mind.notes",
@@ -1152,11 +1173,8 @@ async def _tool_read_memory_file(
                     hint="用 offset/limit 分段读取，或 tail_lines 取尾部（如 tail_lines=50）",
                     total_lines=total,
                 )
-            return json.dumps(
-                {"path": file_path, "total_lines": total,
-                 "content": content, "view": _with_line_numbers(content)},
-                ensure_ascii=False,
-            )
+            return await _note_read_result({"path": file_path, "total_lines": total,
+                                            "content": content, "view": _with_line_numbers(content)}, 1, total)
         keep_tail = tail_lines > 0
         if keep_tail:
             start = max(1, total - tail_lines + 1)
@@ -1188,7 +1206,7 @@ async def _tool_read_memory_file(
             payload["note"] = (
                 f"窗口超出读取预算，已裁掉 {dropped} 行（保留{'最新' if keep_tail else '起点'}侧）"
             )
-        return json.dumps(payload, ensure_ascii=False)
+        return await _note_read_result(payload, start, start + len(window) - 1)
     except ValueError as e:
         return error_from_exception(
             e, action="读取记忆文件",
@@ -1392,7 +1410,7 @@ async def _tool_read_section(file_path: str, heading: str) -> str:
     """
     try:
         result = read_section_content(file_path, heading)
-        return json.dumps({"ok": True, "path": file_path, **result}, ensure_ascii=False)
+        return await _note_read_result({"ok": True, "path": file_path, **result}, result["start_line"], result["end_line"])
     except Exception as e:
         return error_from_exception(e, action="读取段落")
 
