@@ -49,6 +49,10 @@ class WorkRecord:
     coverage: WorkCoverage
     summary: str
 
+    def preview(self) -> dict[str, str]:
+        """供主动读取原件时附带的有界回执片段。"""
+        return {"coverage": self.coverage.label, "row_id": str(self.row_id), "excerpt": bounded_text(self.summary, 800)}
+
 
 def bounded_text(text: str, budget: int = _MAX_BYTES) -> str:
     raw = text.encode("utf-8")

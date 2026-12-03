@@ -3,13 +3,20 @@
 与 agent.memory.tools（长期记忆域）同包不同域：本会话消息存储（sqlite
 conversation 表）的 AI 工具面；sqlite 访问与 scope 归一化复用 tools 的
 共享辅助，embedding 经 memory_tools_port 晚绑定获取。
+
+模型主动读取本会话消息时，可在原摘要行看到已核验的工作回执片段。
+最多附两行、每行 800 字节，无新增模型调用。
+详情只随工具结果返回，原会话历史与缓存前缀沿用原文。
 """
 
 from __future__ import annotations
 
 import json
+from typing import TYPE_CHECKING, Any
 
 from agent.messages import build_entity_scope, build_scope_id, parse_entity_scope
+from agent.storage.work_history import HISTORY_DEPTH, WorkCoverage
+from core.conversation_scope import current_scope
 from core.log import log
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
@@ -18,6 +25,9 @@ from .embedding import wake_embedding_worker
 from .memory_utils import hash_text
 from .note_references import Reference
 from .tools import _deps, _get_sqlite, _normalize_scope_id
+
+if TYPE_CHECKING:
+    from agent.storage.sqlite_backend import SqliteBackend
 
 
 def _get_channel_manager():
@@ -69,7 +79,7 @@ async def get_conversation(scope_type: str, scope_id: str, limit: int = 30) -> s
         records = await sqlite.fetch_conversation_with_id(
             scope_type=scope_type, scope_id=scope_id, limit=limit,
         )
-        items = []
+        items: list[dict[str, Any]] = []
         for r in records:
             items.append({
                 "id": r["id"],
@@ -77,6 +87,9 @@ async def get_conversation(scope_type: str, scope_id: str, limit: int = 30) -> s
                 "content": r["content"],
                 "time": _format_conversation_time(int(r["ts_ns"])),
             })
+        scope = build_entity_scope(scope_type, "", scope_id)
+        if scope == current_scope():
+            await _attach_work_previews(sqlite, scope, items)
         return json.dumps({
             "scope": f"{scope_type}:{scope_id}",
             "count": len(items),
@@ -84,6 +97,22 @@ async def get_conversation(scope_type: str, scope_id: str, limit: int = 30) -> s
         }, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action="获取会话记录")
+
+
+async def _attach_work_previews(sqlite: SqliteBackend, scope: str, items: list[dict[str, Any]]) -> None:
+    """仅为这次实际交付的系统消息附上当前版本的回执。"""
+    parents = {item["id"]: item for item in items if item["role"] == "system"}
+    if not parents:
+        return
+    try:
+        rows = await sqlite.recent_work(scope, HISTORY_DEPTH)
+    except Exception as exc:
+        log(f"会话工作回执暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
+        return
+    visible = [row for row in rows if row.row_id in parents and row.coverage != WorkCoverage.SUMMARY]
+    for row in visible[:2]:
+        reference = Reference("work", (scope, str(row.row_id), str(row.ts_ns)))
+        parents[row.row_id]["work_receipt"] = {"reference": reference.key, **row.preview()}
 
 
 def _format_conversation_time(ts_ns: int) -> str:
@@ -110,8 +139,7 @@ def _resolve_lookup_scope(
     if st and sid:
         return st, sid
     try:
-        from core.conversation_scope import current_scope as get_current_scope
-        scope = get_current_scope()
+        scope = current_scope()
         if scope.startswith("user_"):
             return "user", scope[5:]
         if scope.startswith("group_"):

@@ -62,7 +62,7 @@ class DomainSources:
             if ref.kind == "work":
                 rows = await self.sqlite.recent_work(key, row_id=row_id)
                 if rows and str(rows[0].ts_ns) == ref.parts[2] and rows[0].coverage != WorkCoverage.SUMMARY:
-                    return {"coverage": rows[0].coverage.label, "excerpt": rows[0].summary[:800], "row_id": str(row_id)}
+                    return rows[0].preview()
             else:
                 kind, adapter, base, session = parse_entity_scope(key)
                 sid = build_scope_id(adapter, base, "#" + session if session else "")

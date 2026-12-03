@@ -1,10 +1,12 @@
 """工作回溯覆盖当前卷、原会话和父消息的完整生命周期。"""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
 
+from agent.memory import conversation_tools
 from agent.mind.execution.recovery import recover_interrupted_replies
 from agent.mind.execution.reply_finalize import _compact_summary_for_history
 from agent.mind.tools.execution_log import get_execution_log
@@ -52,6 +54,13 @@ async def test_work_survives_restart_and_parent_controls_visibility(tmp_path, mo
     try:
         rows = await db.recent_work(scope, 99)
         assert len(rows) == HISTORY_DEPTH
+        monkeypatch.setattr(conversation_tools, "_get_sqlite", lambda: db)
+        same = json.loads(await conversation_tools.get_conversation("user", scope))["messages"]
+        previews = [item["work_receipt"] for item in same if "work_receipt" in item]
+        assert len(previews) == 2 and "#1 tool_1" in previews[0]["excerpt"]
+        assert all(len(item["excerpt"].encode()) <= 800 for item in previews)
+        other = json.loads(await conversation_tools.get_conversation("user", "webui:anelf#b"))["messages"]
+        assert other and all("work_receipt" not in item for item in other)
         assert "#1 tool_1" in (await get_execution_log()) and "#14 tool_14" in rows[0].summary
         await db.update_conversation_message(rows[0].row_id, "edited")
         await db.delete_conversation_by_id(rows[1].row_id)
