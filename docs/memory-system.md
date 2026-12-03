@@ -807,7 +807,7 @@ LiteLLM 升级另须运行[缓存健康门](context-cache.md#用量与版本变�
 
 | 机制 | 位置 | 说明 |
 |------|------|------|
-| 记忆体系铁律 | `agent/memory/rules_doc.py`（文档持有）+ `config/memory_rules.md`（文件载体，ConfigPaths.MEMORY_RULES）+ `agent.context.assembly._memory_rules_text` | 写入路由（五系统 + 技能分流，一条信息只进一个系统、出处用指针）/ 标签纪律（前缀语义、打标即入联想网络、写前 memory_index 查既有形态、tags 软加权 vs filter_tags 硬过滤）/ 主标签记忆用法 / 披露边界 / 查询路由 / 落盘诚实 / 检索纪律 / 口头纠正（用户说「记错了」时 recall 定位 → update_memory 原地修正 / forget 归档，禁止新旧矛盾并存）/ 图谱治理路由条。缺失时以 DEFAULT_RULES 种子落盘；AI 无写入路径，人类经 Web 记忆页「规则」标签整文档编辑或手编文件；每个回复周期读取当前文件，生效文本参与 stable 指纹门控 |
+| 记忆体系铁律 | `agent/memory/rules_doc.py`（出厂正文）+ `config/memory_rules.md`（实例正文，ConfigPaths.MEMORY_RULES）+ `agent.context.assembly._memory_rules_text` | 事实、画像、技能和目标由各自模块维护。便签与步骤用原件引用串起成果，图谱记录可核对的关系。任务定义、心跳调度、执行历史与送达回执各有用途。铁律同时约束标签、反思、跨频道归因和原文查证。缺失时写入 DEFAULT_RULES，启动只升级原样的上一版默认正文。人类可经 Web 记忆页「规则」或文件编辑。每个回复周期读取生效文本并参与 stable 指纹。 |
 | 主标签记忆（main:hub） | `agent/memory/hub.py` + provider `memory_hub`（priority 31） | 每轮模型调用读取权威条目，工具链后的动态区注入；初始上下文、自动召回（含近期兜底与深探）、人物画像及永久置顶均不保存 hub 副本。显式工具查询仍可读取 hub，工具历史保留查询时的结果。AI 经 memorize（type:permanent + main:hub）整段 upsert；心跳 `ensure_hub` 自愈骨架；forget 拦截归档。`memory_hub_inject_enabled` 控制注入，字符预算 `memory_hub_inject_max_chars` 默认 3000，超长保留首尾并标记省略。hub 维护资产指针与接力线索，目标进度归 planning |
 | 便签受管区块硬保护 | `agent/memory/notes.py`（`_MANAGED_BLOCK_RE` + `_assert_managed_blocks_intact`） | `<!-- AUTO:name BEGIN/END -->` 标记对圈定的系统受管区块，便签写工具写入前校验逐字节保留，改动/删除即拒绝；系统写入路径直走 `_atomic_write` 天然豁免。通用读写原语 `update_managed_block`/`read_managed_block`（AUTO:memory-status / AUTO:heartbeat-status） |
 | 标签索引观测 | `agent/heartbeat/engine.py::_write_memory_status` | 状态区块仅保留 AI 可行动项（库容/cognee 同步与熔断/最近整理/便签超标）；标签膨胀提醒条件化（总数超 `memory_tag_bloat_threshold`（默认 400，0=关）才注入归并提醒行）；运维遥测不进 prompt，由 memory_stats 工具按需查询 |
