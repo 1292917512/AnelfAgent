@@ -94,6 +94,7 @@ async def test_factory_shares_state_and_finishes_wiring_before_publish(tmp_path,
     factories["ProfileWriter"].assert_called_once_with(everything, memory)
     factories["MemoryRetriever"].assert_called_once_with(
         memory, embedder, profile_reader=factories["ProfileWriter"].return_value.read,
+        navigation=runtime.memory_navigation,
     )
     mind.retriever.set_rerank_client.assert_called_once_with(manager.get_media_client.return_value)
     factories["SkillMatcher"].assert_called_once_with(store, embedder)
