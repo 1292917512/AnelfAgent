@@ -17,18 +17,15 @@
 态势注入与 not_found 自纠上下文统一由 ``agent.planning.situation`` 提供，
 本文件全部写路径变更后调 ``situation.invalidate()`` 保持快照新鲜。
 
-Model Experience: update_goal 永驻，计划步骤须依据结果显式更新；调用次数不代表进度。
-Token effect: 未召回规划工具的会话增加一个工具 schema，约数百 token。
-Cache effect: 常驻 schema 在会话内冻结，不向稳定消息前缀注入实时进度。
-Model Experience: 查询返回目标版本；更新和删除携带所见版本，冲突后由模型重读并决定。
-Token effect: 删除请求多传一个版本整数，归档查询按需返回时间与原因。
-Cache effect: 版本随工具参数和结果传递，目标状态与清理留痕位于稳定前缀之外。
+模型可见：列表可按索引选择目标，get_goal 读取全文；常驻 update_goal 按所见版本更新步骤。
+Token 影响：索引省去描述和步骤备注，长目标的列表回执可从数万字符降至千字量级。
+缓存影响：视图参数由注册签名固定，版本、进度和备注随工具回执进入动态区。
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal
 
 from agent.planning import goals as goal_ops
 from agent.planning import situation, tracker
@@ -116,15 +113,20 @@ async def create_goal(title: str, description: str = "", steps: str = "", recurr
 
 @deferred_tool(
     group=_GROUP, tags=["planning", "heartbeat"],
-    description="列出目标计划。默认展示活跃目标；找已结束目标可传 include_archived=True，再按 goal_id 查看全文。",
+    description='用 view="index" 选目标，用完整标题筛选。同名目标全部匹配；归档加 include_archived=true。',
 )
-async def list_goals(status: str = "", include_archived: bool = False, offset: int = 0) -> str:
+async def list_goals(
+    status: Literal["", "active", "completed", "cancelled", "all"] = "",
+    include_archived: bool = False, offset: int = 0, *, view: Literal["full", "index"] = "full", title: str = "",
+) -> str:
     """列出目标计划。
 
     Args:
-        offset: 匹配目标的分页偏移，每页最多 50 条
         status: active / completed / cancelled / all。省略时普通查询取 active，包含归档时取 all
         include_archived: 显式包含已归档目标并标注归档时间与原因，默认仅活跃库
+        offset: 分页偏移，每页最多 50 条
+        view: index 返回标识、版本、进度和进行中步骤；full 返回完整记录（默认）
+        title: 精确匹配完整标题，省略时列出所有匹配状态的目标
     """
     store = tracker.get_planning_store()
     if store is None:
@@ -132,14 +134,22 @@ async def list_goals(status: str = "", include_archived: bool = False, offset: i
 
     if offset < 0:
         return tool_error("offset 不能为负数", cause=ErrorCause.PARAM, retryable=False)
-    goals: list[dict[str, Any]] = []
+    if view not in {"full", "index"}:
+        return tool_error("view 可选 full 或 index", cause=ErrorCause.PARAM, retryable=False)
     status = status or ("all" if include_archived else "active")
+    if status != "all" and status not in goal_ops.GOAL_STATUSES:
+        return tool_error("status 可选 active、completed、cancelled 或 all；查归档用 include_archived=true",
+                          cause=ErrorCause.PARAM, retryable=False)
+    render = goal_ops.goal_index if view == "index" else goal_ops.goal_view
+    goals: list[dict[str, Any]] = []
     matched = 0
-    async for entry, goal in goal_ops.iter_goals(store, status=status, include_archived=include_archived):
+    async for entry, goal in goal_ops.iter_goals(
+        store, status=status, include_archived=include_archived, title=title.strip(),
+    ):
         matched += 1
         if matched <= offset:
             continue
-        goals.append(goal_ops.goal_view(entry, goal))
+        goals.append(render(entry, goal))
         if len(goals) > 50:
             break
     return json.dumps({"goals": goals[:50], "total": min(len(goals), 50), "filter": status,
@@ -150,9 +160,8 @@ async def list_goals(status: str = "", include_archived: bool = False, offset: i
 @deferred_tool(
     group=_GROUP, tags=["planning", "heartbeat", "always"],
     description=(
-        "更新目标计划：步骤状态、整体状态或文本（标题/描述），空参数不变。"
-        "单步更新只影响指定步骤，skipped 仍须显式决定是否收口；"
-        "全部步骤 completed 或显式设置目标终态时归档，get_goal 可查看详情。"
+        "更新目标或单个步骤，必传 expected_version=所读 version。步骤用 step_id 或唯一 step_name。"
+        "非循环目标全部完成时归档，跳过步骤后由你决定是否收口。"
     ),
 )
 async def update_goal(
@@ -170,10 +179,10 @@ async def update_goal(
         goal_status: active / completed / cancelled，空串不变
         title: 新标题，空串不变
         description: 新描述，空串不变，clear/none 清空
-        step_id: get_goal 返回的稳定步骤 ID，优先使用
+        step_id: 索引或全文中的稳定步骤 ID，优先使用
         step_name: 步骤完整名称，必须唯一；同时传索引时校验二者一致
-        expected_version: 必须传入最近 get_goal/create_goal/update_goal 返回的 version
-        note_mode: replace 替换备注，append 追加备注
+        expected_version: 必填，传最近读取或成功写入的 version，冲突后重读
+        note_mode: replace 替换整条备注，append 仅在 note 中传新增内容
     """
     store = tracker.get_planning_store()
     if store is None:
@@ -245,7 +254,7 @@ async def delete_goal(goal_id: str, expected_version: int | None = None) -> str:
 
 @deferred_tool(group=_GROUP, tags=["planning", "heartbeat"])
 async def get_goal(goal_id: str) -> str:
-    """获取单个目标的详细信息。
+    """按 ID 读取目标详情与步骤备注，含已归档目标。
 
     Args:
         goal_id: 目标 ID

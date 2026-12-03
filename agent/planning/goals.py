@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -58,8 +59,22 @@ def goal_view(entry: MemoryEntry, goal: dict[str, Any]) -> dict[str, Any]:
                if entry.archived_at else {})}
 
 
+def goal_index(entry: MemoryEntry, goal: dict[str, Any]) -> dict[str, Any]:
+    """从已规范化的目标生成目录项，保留当前步骤标识和权威版本。"""
+    steps = goal["steps"]
+    return goal_view(entry, {
+        "goal_id": goal["goal_id"], "title": goal.get("title", ""), "status": goal.get("status"),
+        "step_count": len(steps), "step_counts": dict(Counter(step["status"] for step in steps)),
+        "in_progress": [
+            {"step_id": step["step_id"], "content": step["content"]}
+            for step in steps if step["status"] == "in_progress"
+        ],
+        **({"recurring": True} if goal.get("recurring") else {}),
+    })
+
+
 async def iter_goals(
-    store: MemoryStore, *, status: str = "all", include_archived: bool = False,
+    store: MemoryStore, *, status: str = "all", include_archived: bool = False, title: str = "",
 ) -> AsyncIterator[tuple[MemoryEntry, dict[str, Any]]]:
     """完整分页后按领域状态筛选，调用方只能在筛选后限制展示数量。"""
     offset = 0
@@ -74,6 +89,8 @@ async def iter_goals(
                 if not isinstance(goal, dict) or not goal.get("goal_id"):
                     continue
                 if status != "all" and goal.get("status") != status:
+                    continue
+                if title and goal.get("title") != title:
                     continue
                 goal["steps"] = normalize_steps(str(goal["goal_id"]), goal.get("steps", []))
             except (ValueError, TypeError, AttributeError):

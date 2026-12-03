@@ -304,7 +304,9 @@ async def execute_plan(mind: Mind, decision: Decision) -> None:
     plan_prompt = (
         f"请根据以下规划说明：{content}\n"
         "本轮只创建或推进持久目标，不执行目标中的任务；目标执行由对应的回复或任务循环负责。\n"
-        "使用工具 create_goal、list_goals、update_goal 管理目标计划，不要使用 present_plan。\n"
+        '找目标用 list_goals(view="index")，可直接用返回的 ID、version 和进行中 step_id。'
+        "读全文时，已知 ID 用 get_goal，只有完整标题用 list_goals(title=标题)。列表查归档加 include_archived=true。"
+        "用 create_goal、update_goal 管理目标，不用 present_plan。\n"
         "与该目标相关的重要产出用 memorize 记录时打上 goal:{goal_id} 标签（替换为实际 goal_id），便于目标视角串联召回。\n"
         "若该规划是反复出现的周期性工作，用 create_task + set_task_schedule 沉淀为自动任务，"
         "不要每次手动重复规划。\n"

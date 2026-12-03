@@ -194,6 +194,38 @@ class TestAllStepsAutoClose:
 
 
 class TestGoalIntegrity:
+    async def test_index_uses_the_same_version_and_preserves_full_step_notes(self, tmp_path):
+        from agent.planning import tools
+
+        store, _ = await _setup(tmp_path)
+        try:
+            goal = json.loads(await tools.create_goal("验收", steps="核对|发布", recurring=True))["goal"]
+            current = json.loads(await tools.update_goal(
+                goal["goal_id"], step_id=goal["steps"][0]["step_id"], expected_version=goal["version"],
+                step_status="in_progress", note="必须保留的原文" * 2000,
+            ))["goal"]
+            full = json.loads(await tools.list_goals())
+            index = json.loads(await tools.list_goals(view="index"))
+            assert full["goals"] == [current] == [json.loads(await tools.get_goal(goal["goal_id"]))["goal"]]
+            row, = index.pop("goals")
+            assert index == {k: v for k, v in full.items() if k != "goals"}
+            assert row["goal_id"] == goal["goal_id"] and row["version"] == current["version"]
+            assert row["step_count"] == 2 and row["step_counts"] == {"in_progress": 1, "pending": 1}
+            assert row["in_progress"] == [{"step_id": current["steps"][0]["step_id"], "content": "核对"}]
+            assert row["recurring"] and not row["archived"] and "steps" not in row
+            assert "必须保留的原文" not in json.dumps(row, ensure_ascii=False)
+            bad = json.loads(await tools.list_goals(status="archived"))
+            assert bad["cause"] == "param" and "include_archived" in bad["error"]
+            duplicate = json.loads(await tools.create_goal("验收"))["goal"]
+            await tools.create_goal("验收演练")
+            matches = json.loads(await tools.list_goals(title="验收"))["goals"]
+            assert {g["goal_id"] for g in matches} == {current["goal_id"], duplicate["goal_id"]}
+            assert current in matches
+            page = json.loads(await tools.list_goals(title="验收", view="index", offset=1))
+            assert [g["goal_id"] for g in page["goals"]] == [matches[1]["goal_id"]]
+        finally:
+            await _teardown(store)
+
     async def test_archived_goal_can_be_inspected_but_not_mutated(self, tmp_path):
         from agent.memory.memory_types import MemoryEntry, MemoryType
         from agent.planning import situation, tools
@@ -215,6 +247,8 @@ class TestGoalIntegrity:
             assert result["archive_reason"] == "old governance"
             assert json.loads(await tools.list_goals())["total"] == 0
             assert json.loads(await tools.list_goals(include_archived=True))["goals"][0]["archived"]
+            indexed = json.loads(await tools.list_goals(include_archived=True, view="index"))["goals"][0]
+            assert indexed["archive_reason"] == result["archive_reason"] and indexed["step_count"] == 0
             assert (await situation.active_goal_briefs()) == []
             rejected = json.loads(await update_goal("legacy", goal_status="completed"))
             assert rejected["cause"] == "state" and rejected["memory_id"] == mid
