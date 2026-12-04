@@ -6,6 +6,7 @@ import type { CreateModelConfig } from "@/lib/types";
 import { useDiscardChanges } from "@/hooks/useDiscardChanges";
 import { useDialogSession } from "@/hooks/useDialogSession";
 import { Button, Input, Modal, ConfirmDialog } from "@/components/ui";
+import { MediaProtocolField, ModelTypeField } from "./ModelRoutingFields";
 import { EMPTY_MANUAL_MODEL, type ManualModelForm } from "./shared";
 
 /** 手动添加模型表单 */
@@ -34,6 +35,8 @@ export function ManualAddForm({
         id: modelId,
         model: form.model.trim() || modelId,
         context_window: form.context_window,
+        model_types: form.model_types,
+        media_protocol_override: form.media_protocol_override,
         supports_tools: form.supports_tools,
         supports_vision: form.supports_vision,
         supports_video: form.supports_vision && form.supports_video,
@@ -74,6 +77,9 @@ export function ManualAddForm({
             onChange={(e) => setForm({ ...form, context_window: Number(e.target.value) })} />
         </div>
       </div>
+      <ModelTypeField value={form.model_types} onChange={(model_types) => setForm({ ...form, model_types })} />
+      <MediaProtocolField inherit value={form.media_protocol_override}
+        onChange={(media_protocol_override) => setForm({ ...form, media_protocol_override })} />
       <div className="flex flex-wrap gap-4">
         <label className="flex items-center gap-2 cursor-pointer">
           <input type="checkbox" checked={form.supports_tools}

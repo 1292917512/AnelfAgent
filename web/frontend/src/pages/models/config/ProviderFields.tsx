@@ -1,9 +1,10 @@
 import { useId } from "react";
 import { useTranslation } from "react-i18next";
-import { Input, Select } from "@/components/ui";
+import { Input } from "@/components/ui";
 import { NetworkModeField } from "@/components/common/NetworkSettings";
 import type { ProviderConfig, ProxyMode } from "@/lib/types";
-import { ApiTypeSelect, MEDIA_PROTOCOL_OPTIONS } from "./shared";
+import { ApiTypeSelect } from "./shared";
+import { MediaProtocolField } from "./ModelRoutingFields";
 
 export interface ProviderFieldsValue {
   name: string; base_url: string; api_key: string; api_type: string; proxy_mode: ProxyMode; media_protocol: string;
@@ -31,12 +32,6 @@ export function ProviderFields({ value, onChange }: { value: ProviderFieldsValue
         onChange({ ...value, api_type, base_url: value.base_url || info?.default_base_url || "" })} />
     </div>
     <NetworkModeField value={value.proxy_mode} onChange={(proxy_mode) => onChange({ ...value, proxy_mode })} />
-    <div className="space-y-1.5">
-      <label htmlFor={`${prefix}-media`} className="text-xs font-medium text-muted">{t("providerFields.media_protocol")}</label>
-      <Select id={`${prefix}-media`} className="w-full" value={value.media_protocol} onChange={(event) => onChange({ ...value, media_protocol: event.target.value })}>
-        <option value="">{t("mediaProtocolAuto")}</option>
-        {MEDIA_PROTOCOL_OPTIONS.map((protocol) => <option key={protocol} value={protocol}>{protocol}</option>)}
-      </Select>
-    </div>
+    <MediaProtocolField value={value.media_protocol} onChange={(protocol) => onChange({ ...value, media_protocol: protocol ?? "" })} />
   </div>;
 }

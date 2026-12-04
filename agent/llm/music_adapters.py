@@ -165,4 +165,9 @@ def resolve_music_adapter(base_url: str, protocol: str = "") -> MusicAdapter:
     return _REGISTRY.resolve(base_url, protocol)
 
 
+def registered_music_protocols() -> Tuple[str, ...]:
+    """返回当前已注册的音乐协议名，供模型配置界面展示。"""
+    return _REGISTRY.names()
+
+
 register_music_adapter(MiniMaxMusicAdapter(), host_keywords=("minimaxi.com", "minimax.io"))

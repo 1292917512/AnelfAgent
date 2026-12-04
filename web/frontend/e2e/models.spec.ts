@@ -22,6 +22,11 @@ test.beforeEach(async ({ page }) => {
       "/api/models/providers": [provider], "/api/models/providers/demo/models": [model],
       "/api/models/providers/demo/remote-models": { models: [{ id: "remote-model" }, { id: "other-model" }] },
       "/api/models/api-types": { api_types: [{ value: "openai", group: "common", default_base_url: "" }] },
+      "/api/models/model-types": { types: ["chat", "asr", "tts", "realtime"] },
+      "/api/models/media-protocols": { protocols: [
+        { value: "openai", capabilities: ["asr", "tts", "image", "video"] },
+        { value: "dashscope", capabilities: ["asr", "image", "tts", "video"] },
+      ] },
       "/api/models/priorities": { chat: [item("alpha", true), item("beta-search")] },
     };
     await route.fulfill({ json: responses[path] ?? {} });
@@ -128,7 +133,13 @@ test("manual model dialog aligns actions and animates guarded close and successf
   await trigger.click();
   await expect(dialog.getByRole("textbox", { name: "Model ID", exact: true })).toHaveValue("");
   await dialog.getByRole("textbox", { name: "Model ID", exact: true }).fill("saved-model");
+  await dialog.getByRole("button", { name: "Chat", exact: true }).click();
+  await dialog.getByRole("button", { name: "Speech Recognition", exact: true }).click();
+  await dialog.getByRole("combobox", { name: /Media Protocol/i }).selectOption({ label: "openai" });
+  const createRequest = page.waitForRequest((request) =>
+    request.method() === "POST" && new URL(request.url()).pathname === "/api/models/providers/demo/models");
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
+  expect((await createRequest).postDataJSON()).toMatchObject({ model_types: ["asr"], media_protocol_override: "openai" });
   await expect(dialog).toBeHidden();
   await expect(trigger).toBeFocused();
   await page.emulateMedia({ reducedMotion: "reduce" });
@@ -160,6 +171,8 @@ test("provider edits are guarded and connection tests use the edited URL", async
   await page.getByRole("button", { name: /Demo provider/ }).click();
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Provider Config", exact: true });
+  await dialog.getByRole("combobox", { name: "Media Protocol", exact: true }).selectOption({ label: "dashscope" });
+  await expect(dialog.getByText(/Available for .*Speech Recognition.*Text-to-Speech/i)).toBeVisible();
   await dialog.getByLabel("API URL", { exact: true }).fill("https://changed.example/v1");
   await dialog.getByLabel("Network policy", { exact: true }).selectOption("proxy");
   await expect(dialog.getByRole("link", { name: "Global proxy and routing rules" })).toHaveAttribute("href", "/webui/config?key=proxy_enabled");
@@ -169,7 +182,9 @@ test("provider edits are guarded and connection tests use the edited URL", async
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await page.getByRole("button", { name: "Keep editing", exact: true }).click();
   await expect(dialog.getByLabel("API URL", { exact: true })).toHaveValue("https://changed.example/v1");
+  const saved = page.waitForRequest((item) => item.url().endsWith("/models/providers/demo") && item.method() === "PUT");
   await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  expect((await saved).postDataJSON()).toMatchObject({ media_protocol: "dashscope" });
   await expect(dialog).not.toBeVisible();
 });
 

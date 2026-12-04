@@ -13,8 +13,9 @@
 - 打断：response.cancel；错误分级——invalid_request_error 不断连（记录后
   忽略），server_error 视为通道错误上抛。
 
-凭据走组件凭据中心（provider_keys 的 dashscope 条目 → 环境变量
-DASHSCOPE_API_KEY），与实时语音类模块的凭据约定一致，不经大模型配置。
+模型可见：实时会话接收所选模型 ID、系统指令和语音帧。
+Token：一次原生会话按提供方口径计量，端点解析没有额外推理。
+缓存：实时通道独立于聊天前缀。
 """
 
 from __future__ import annotations
@@ -29,36 +30,48 @@ from core.log import log
 from core.provider_keys import get_provider_key
 
 from .base import NativeEvent
+from .connection import NativeConnection, resolve_connection, websocket_url, with_query
 
 _LOG_TAG = "实时语音"
 
 _DEFAULT_WS_BASE = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
 
 
+def _official_key() -> str:
+    return get_provider_key("dashscope") or os.environ.get("DASHSCOPE_API_KEY", "").strip()
+
+
+def qwen_connection(model: str, ws_base: str = "", api_key: str = "") -> NativeConnection:
+    """对话与流式转写共用百炼端点和凭据归属规则。"""
+    return resolve_connection(
+        model, configured_url=ws_base, api_key=api_key, default_url=_DEFAULT_WS_BASE,
+        provider_url=lambda base: websocket_url(base, "/api-ws/v1/realtime"), default_key=_official_key,
+    )
+
+
 class QwenRealtimeClient:
     """千问实时语音通道（一次语音会话一个实例）。"""
 
+    default_model = "qwen-audio-3.0-realtime-plus"
     input_rate = 16000
     """Qwen-Audio Realtime 的 PCM16 输入采样率。"""
 
     def __init__(
         self,
         *,
-        model: str = "qwen-audio-3.0-realtime-plus",
-        voice: str = "longanqian",
+        model: str = "",
+        voice: str = "",
         instructions: str = "",
         api_key: str = "",
         ws_base: str = "",
         ws_factory: Any = None,
     ) -> None:
-        self._model = model
-        self._voice = voice
+        connection = qwen_connection(model or self.default_model, ws_base, api_key)
+        self._model = connection.model
+        self._voice = voice or "longanqian"
         self._instructions = instructions
-        if not api_key:
-            api_key = get_provider_key("dashscope") or \
-                os.environ.get("DASHSCOPE_API_KEY", "").strip()
-        self._api_key = api_key
-        self._ws_base = ws_base or _DEFAULT_WS_BASE
+        self._api_key = connection.api_key
+        self._ws_base = connection.url
         self._ws_factory = ws_factory
         self._ws: Any = None
         self._queue: asyncio.Queue[NativeEvent] = asyncio.Queue()
@@ -66,9 +79,12 @@ class QwenRealtimeClient:
 
     async def connect(self) -> None:
         if not self._api_key:
-            raise RuntimeError("无百炼凭据（组件凭据 dashscope / 环境变量 DASHSCOPE_API_KEY 均无）")
+            raise RuntimeError(
+                "无百炼凭据（模型供应商配置、组件凭据 dashscope、"
+                "环境变量 DASHSCOPE_API_KEY 均无）"
+            )
         import websockets
-        url = f"{self._ws_base}?model={self._model}"
+        url = with_query(self._ws_base, "model", self._model)
         factory = self._ws_factory or websockets.connect
         self._ws = await factory(
             url,

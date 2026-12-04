@@ -16,8 +16,10 @@ import asyncio
 import base64
 import json
 from typing import Any, AsyncIterator, Dict, Optional
+from urllib.parse import urlsplit
 
-from .base import NativeEvent, provider_credentials
+from .base import NativeEvent
+from .connection import resolve_connection, websocket_url, with_query
 
 _LOG_TAG = "实时语音"
 
@@ -28,26 +30,30 @@ _WS_URL = ("wss://generativelanguage.googleapis.com/ws/"
 class GeminiLiveClient:
     """Gemini Live 通道（一次语音会话一个实例）。"""
 
+    default_model = "gemini-2.0-flash-live-001"
     input_rate = 16000
     """Live API 的 PCM16 输入采样率。"""
 
     def __init__(
         self,
         *,
-        model: str = "gemini-2.0-flash-live-001",
-        voice: str = "Aoede",
+        model: str = "",
+        voice: str = "",
         instructions: str = "",
         api_key: str = "",
         base_url: str = "",
+        ws_base: str = "",
         ws_factory: Any = None,
     ) -> None:
-        self._model = model
-        self._voice = voice
+        connection = resolve_connection(
+            model or self.default_model, configured_url=ws_base or base_url, api_key=api_key,
+            default_url=_WS_URL, provider_url=lambda base: websocket_url(base, urlsplit(_WS_URL).path),
+        )
+        self._model = connection.model.removeprefix("models/")
+        self._voice = voice or "Aoede"
         self._instructions = instructions
-        if not api_key:
-            api_key, _ = provider_credentials(openai=False)
-        self._api_key = api_key
-        self._base_url = base_url or _WS_URL
+        self._api_key = connection.api_key
+        self._base_url = connection.url
         self._ws_factory = ws_factory
         self._ws: Any = None
         self._queue: asyncio.Queue[NativeEvent] = asyncio.Queue()
@@ -58,7 +64,7 @@ class GeminiLiveClient:
             raise RuntimeError("无 Gemini 凭据（llm_clients 未配置 google 供应商）")
         import websockets
         factory = self._ws_factory or websockets.connect
-        self._ws = await factory(f"{self._base_url}?key={self._api_key}", proxy=None)
+        self._ws = await factory(with_query(self._base_url, "key", self._api_key), proxy=None)
         await self._send({
             "setup": {
                 "model": f"models/{self._model}",

@@ -5,16 +5,6 @@ import { Badge, Select } from "@/components/ui";
 import { modelsApi } from "@/lib/api";
 import type { ApiTypeInfo, ModelConfig } from "@/lib/types";
 
-export const API_TYPE_OPTIONS = [
-  "openai", "anthropic", "ollama", "gemini", "azure", "deepseek",
-  "groq", "bedrock", "vertex_ai", "mistral", "cohere", "huggingface",
-  "cloudflare", "openrouter", "together_ai", "fireworks_ai", "perplexity",
-  "cerebras", "xai", "sambanova", "volcengine", "dashscope",
-];
-export const MODEL_TYPE_OPTIONS = ["chat", "embedding", "image_gen", "image_edit", "asr", "tts", "video", "music", "rerank"];
-// 图片/视频协议适配器（对应后端 agent.llm.image_adapters / video_adapters 注册名），空串表示按 host 自动识别
-export const MEDIA_PROTOCOL_OPTIONS = ["siliconflow", "openai", "dashscope", "minimax", "minimax_v2"];
-
 /** api_type 元信息：单一权威来源在后端 GET /models/api-types，前端不再硬编码 */
 export function useApiTypes(): ApiTypeInfo[] {
   const { data } = useQuery({
@@ -22,11 +12,7 @@ export function useApiTypes(): ApiTypeInfo[] {
     queryFn: () => modelsApi.apiTypes().then((r) => r.data.api_types),
     staleTime: Infinity,
   });
-  return data ?? API_TYPE_OPTIONS.map((v) => ({
-    value: v,
-    group: v === "openai" || v === "anthropic" ? "common" : "other",
-    default_base_url: "",
-  }));
+  return data ?? [];
 }
 
 /**
@@ -67,6 +53,8 @@ export interface ManualModelForm {
   id: string;
   model: string;
   context_window: number;
+  model_types: string[];
+  media_protocol_override: string | null;
   supports_tools: boolean;
   supports_vision: boolean;
   supports_video: boolean;
@@ -75,7 +63,7 @@ export interface ManualModelForm {
 }
 
 export const EMPTY_MANUAL_MODEL: ManualModelForm = {
-  id: "", model: "", context_window: 0,
+  id: "", model: "", context_window: 0, model_types: ["chat"], media_protocol_override: null,
   supports_tools: true, supports_vision: false, supports_video: false,
   supports_reasoning: false, supports_forced_tool_choice: true,
 };

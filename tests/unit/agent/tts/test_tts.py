@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
+import wave
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from pathlib import Path
 
+import httpx
 import pytest
 
 from agent.tts import SentenceSplitter, TtsPipeline, get_tts_registry, strip_for_speech
@@ -139,6 +144,54 @@ def clean_tts_registry():
 
 
 class TestProviderFailover:
+    @pytest.mark.parametrize("switch", [False, True])
+    async def test_model_selection_uses_account_protocol_and_actual_wav_rate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: bool,
+    ) -> None:
+        from agent.llm import LLMManager, MediaClient
+        from agent.tts.builtin import ModelTtsProvider
+
+        manager = LLMManager(str(tmp_path / "models.json"))
+        manager.add_provider("account", base_url="https://gateway.example/v1", api_key="test-key",
+                             media_protocol="dashscope")
+        manager.add_model("account", "first", model="remote-a", model_types=["tts"])
+        manager.add_model("account", "second", model="remote-b", model_types=["tts"])
+        monkeypatch.setattr("agent.llm.get_llm_manager", lambda: manager)
+        ConfigManager.set("model_fallback_tts", switch)
+        get_tts_registry().register(FakeProvider("installed-component", 10))
+        get_tts_registry().register(ModelTtsProvider())
+
+        audio = io.BytesIO()
+        with wave.open(audio, "wb") as wav:
+            wav.setparams((1, 2, 24000, 0, "NONE", ""))
+            wav.writeframes(b"\x34\x12" * 2401)
+        requests: list[str] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "cdn.example":
+                assert "authorization" not in request.headers
+                requests.append("download")
+                return httpx.Response(200, content=audio.getvalue())
+            assert request.url.host == "gateway.example" and request.url.path.endswith("/SpeechSynthesizer")
+            assert request.headers["authorization"] == "Bearer test-key"
+            payload = json.loads(request.content)
+            requests.append(payload["model"])
+            assert payload["input"]["voice"] == "voice-id" and payload["input"]["format"] == "wav"
+            if payload["model"] == "remote-a":
+                return httpx.Response(400, json={"message": "voice unavailable"})
+            return httpx.Response(200, json={"output": {"audio": {"url": "https://cdn.example/clip"}}})
+
+        transport = httpx.MockTransport(respond)
+        monkeypatch.setattr(MediaClient, "_http_client", lambda self, timeout=None: httpx.AsyncClient(transport=transport))
+        stream = await synthesize_sentence("hello", voice="voice-id", sample_rate=16000)
+        if switch:
+            assert stream is not None and stream.sample_rate == 16000
+            async with aclosing(stream):
+                assert b"".join([c async for c in stream.chunks]) == b"\x34\x12" * 1600
+            assert requests == ["remote-a", "remote-b", "download"]
+        else:
+            assert stream is None and requests == ["remote-a"]
+
     async def test_edge_availability_requires_configured_decoder(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent.tts.builtin import EdgeTtsProvider
 

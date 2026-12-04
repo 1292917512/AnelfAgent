@@ -84,6 +84,9 @@ class TestResolveAsrAdapter:
     def test_default_and_host_rule(self) -> None:
         assert resolve_asr_adapter("https://api.siliconflow.cn/v1").name == "openai"
         assert resolve_asr_adapter(_DASHSCOPE_BASE).name == "dashscope"
+        assert resolve_asr_adapter(
+            "https://token-plan.maas.qianwenaiapi.com/v1",
+        ).name == "dashscope"
 
     def test_explicit_protocol(self) -> None:
         assert resolve_asr_adapter("https://x/v1", "dashscope").name == "dashscope"

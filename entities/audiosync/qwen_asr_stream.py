@@ -26,14 +26,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import os
 import time
 from typing import Any, Dict, List, Optional
 
 from core.config import get_config, get_config_bool
 from core.log import log
-from core.provider_keys import get_provider_key
-from entities._sdk import AsrEvent, register_audio_provider
+from entities._sdk import AsrEvent, dashscope_realtime_key, register_audio_provider
 
 _LOG_TAG = "音源同步"
 
@@ -52,21 +50,7 @@ def _ws_base() -> str:
 
 
 def _resolve_api_key(ws_base: str) -> str:
-    """按端点归属解析凭据：llm_clients 同 host 供应商的 key（如 token-plan）
-    → 组件凭据 dashscope → 环境变量 DASHSCOPE_API_KEY。"""
-    from urllib.parse import urlparse
-    host = urlparse(ws_base).hostname or ""
-    if host:
-        try:
-            from entities._sdk import get_llm_manager
-            manager = get_llm_manager()
-            for provider in manager.list_providers():
-                p_url = str(provider.get("base_url", "") or "")
-                if urlparse(p_url).hostname == host and provider.get("api_key"):
-                    return str(provider["api_key"]).strip()
-        except Exception:
-            pass  # 管理器未就绪时落到凭据中心
-    return get_provider_key("dashscope") or os.environ.get("DASHSCOPE_API_KEY", "").strip()
+    return dashscope_realtime_key(ws_base, _MODEL)
 
 
 class _QwenAsrConnection:

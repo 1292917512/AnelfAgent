@@ -25,6 +25,6 @@ register_configs_safe({
             "default": kind in (ModelType.CHAT, ModelType.VISION),
             "tag": kind.value,
         }
-        for kind in ModelType
+        for kind in ModelType if kind != ModelType.REALTIME
     },
 })

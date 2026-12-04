@@ -70,7 +70,7 @@ def list_models(model_name: str = "") -> str:
             return sanitize_text(json.dumps({
                 "model_id": cfg.name, "provider_id": cfg.provider_id,
                 "base_url": cfg.base_url, "api_type": cfg.api_type,
-                "media_protocol": cfg.media_protocol, "proxy_mode": cfg.proxy_mode,
+                "media_protocol": cfg.effective_media_protocol, "proxy_mode": cfg.proxy_mode,
                 "config": {field: getattr(cfg, field) for field in _UPDATABLE_FIELDS},
                 "update_tool": "update_model_config",
                 "structured_values": "model_types 使用 JSON 数组，extra_body 使用 JSON 对象字符串；整体替换，先读取再修改",
@@ -260,6 +260,7 @@ _UPDATABLE_FIELDS = {
     "enabled": bool,
     "model": str,
     "model_types": list,
+    "media_protocol_override": str,
     "extra_body": dict,
 }
 
@@ -267,7 +268,7 @@ _UPDATABLE_FIELDS = {
 @tool(name="update_model_config", group="model_control", tags=["core"],
       description="持久化修改指定模型的配置参数"
                   "（timeout/max_tokens/context_window/supports_forced_tool_choice/supports_reasoning"
-                  "/supports_vision/supports_video/supports_tools/reasoning_effort/enabled/model/model_types/extra_body），"
+                  "/supports_vision/supports_video/supports_tools/reasoning_effort/enabled/model/model_types/media_protocol_override/extra_body），"
                   "用于固化端点行为与能力声明（如 list_models 中 runtime_issues 提示的问题）、"
                   "停用/启用模型或修正底层模型名，重启后仍生效")
 def update_model_config(model_name: str, field: str, value: str) -> str:
@@ -279,6 +280,7 @@ def update_model_config(model_name: str, field: str, value: str) -> str:
             supports_forced_tool_choice / supports_reasoning / supports_vision /
             supports_video / supports_tools / enabled（布尔）、
             reasoning_effort（low/medium/high 或空串清除）、model（底层模型名）、
+            media_protocol_override（协议名、空串自动识别、null 继承供应商）、
             model_types（JSON 字符串数组）、extra_body（JSON 对象，媒体扩展参数默认值）
         value: 新值（按字段类型解析）；数组和对象整体替换，先用 list_models(model_name) 读取，{} 清空扩展参数
     """
@@ -337,6 +339,8 @@ def _parse_field_value(field: str, value: str) -> tuple[Any, str]:
             return False, ""
         return None, f"字段 {field} 需要布尔值（true/false），收到: {value!r}"
     if ptype is str:
+        if field == "media_protocol_override":
+            return (None if text == "null" else text), ""
         if field == "reasoning_effort":
             from entities._sdk import canonical_efforts
             efforts = canonical_efforts()

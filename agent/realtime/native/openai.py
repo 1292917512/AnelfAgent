@@ -18,35 +18,46 @@ import asyncio
 import base64
 import json
 from typing import Any, AsyncIterator, Dict, Optional
+from urllib.parse import urlsplit
 
-from .base import NativeEvent, provider_credentials
+from .base import NativeEvent
+from .connection import resolve_connection, websocket_url, with_query
 
 _LOG_TAG = "实时语音"
+
+
+def _realtime_url(base: str) -> str:
+    path = urlsplit(base).path.rstrip("/")
+    return websocket_url(base, path + ("/realtime" if path.endswith("/v1") else "/v1/realtime"))
 
 
 class OpenAiRealtimeClient:
     """OpenAI Realtime 通道（一次语音会话一个实例）。"""
 
+    default_model = "gpt-4o-realtime-preview"
     input_rate = 24000
     """Realtime API 的 PCM16 输入采样率。"""
 
     def __init__(
         self,
         *,
-        model: str = "gpt-4o-realtime-preview",
-        voice: str = "alloy",
+        model: str = "",
+        voice: str = "",
         instructions: str = "",
         api_key: str = "",
         base_url: str = "",
+        ws_base: str = "",
         ws_factory: Any = None,
     ) -> None:
-        self._model = model
-        self._voice = voice
+        connection = resolve_connection(
+            model or self.default_model, configured_url=ws_base or (_realtime_url(base_url) if base_url else ""),
+            api_key=api_key, default_url="wss://api.openai.com/v1/realtime", provider_url=_realtime_url,
+        )
+        self._model = connection.model
+        self._voice = voice or "alloy"
         self._instructions = instructions
-        if not api_key:
-            api_key, base_url = provider_credentials(openai=True)
-        self._api_key = api_key
-        self._base_url = base_url or "https://api.openai.com"
+        self._api_key = connection.api_key
+        self._base_url = connection.url
         self._ws_factory = ws_factory
         self._ws: Any = None
         self._queue: asyncio.Queue[NativeEvent] = asyncio.Queue()
@@ -56,8 +67,7 @@ class OpenAiRealtimeClient:
         if not self._api_key:
             raise RuntimeError("无 OpenAI 凭据（llm_clients 未配置 openai 供应商）")
         import websockets
-        url = (self._base_url.replace("https://", "wss://").replace("http://", "ws://")
-               + f"/v1/realtime?model={self._model}")
+        url = with_query(self._base_url, "model", self._model)
         factory = self._ws_factory or websockets.connect
         self._ws = await factory(
             url,

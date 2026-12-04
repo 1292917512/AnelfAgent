@@ -183,6 +183,13 @@ def resolve_image_adapter(base_url: str, protocol: str = "") -> ImageGenAdapter:
     return _REGISTRY.resolve(base_url, protocol)
 
 
+def registered_image_protocols() -> tuple[str, ...]:
+    """返回当前已注册的图片协议名，供模型配置界面展示。"""
+    return _REGISTRY.names()
+
+
 register_image_adapter(SiliconFlowAdapter(), default=True)
 register_image_adapter(OpenAIImagesAdapter())
-register_image_adapter(DashScopeImagesAdapter(), host_keywords=("aliyuncs.com",))
+register_image_adapter(
+    DashScopeImagesAdapter(), host_keywords=("aliyuncs.com", "qianwenaiapi.com"),
+)

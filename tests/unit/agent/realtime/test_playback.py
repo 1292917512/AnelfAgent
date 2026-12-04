@@ -51,6 +51,13 @@ class TestPcmResampler:
         arr = np.frombuffer(out, dtype=np.int16).astype(np.int32)
         assert int(np.abs(np.diff(arr)).max()) < 2000
 
+    @pytest.mark.parametrize(("src", "dst"), [(24000, 16000), (44100, 24000), (16000, 22050)])
+    def test_fractional_rates_are_independent_of_chunk_boundaries(self, src: int, dst: int) -> None:
+        data = pcm_sine(src, 20)
+        expected = PcmResampler(src, dst).feed(data)
+        rs = PcmResampler(src, dst)
+        assert b"".join(rs.feed(data[i:i + 2]) for i in range(0, len(data), 2)) == expected
+
     def test_empty_feed(self) -> None:
         rs = PcmResampler(16000, 48000)
         assert rs.feed(b"") == b""

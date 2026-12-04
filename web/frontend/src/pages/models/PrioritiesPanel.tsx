@@ -29,7 +29,6 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 
-const TYPE_ORDER = ["chat", "vision", "embedding", "asr", "tts", "video", "music", "rerank", "image_gen", "image_edit"];
 
 type PriorityItem = ModelPriorityItem;
 
@@ -192,7 +191,10 @@ export function PrioritiesPanel() {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const availableTypes = TYPE_ORDER.filter(tp => priorities[tp]?.length || policyQuery.data?.some(item => item.tag === tp));
+  const availableTypes = [...new Set([
+    ...Object.keys(priorities).filter((type) => priorities[type]?.length),
+    ...(policyQuery.data ?? []).flatMap((item) => item.tag ? [item.tag] : []),
+  ])];
   const currentItems = useMemo(() => priorities[activeType] ?? [], [priorities, activeType]);
 
   const handleDragEnd = useCallback((event: DragEndEvent) => {

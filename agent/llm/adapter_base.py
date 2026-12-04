@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Generic, List, Optional, Protocol, Tuple, TypeVar
+from typing import Any, Dict, Generic, List, Optional, Protocol, Tuple, TypeVar
 from urllib.parse import urlparse
 
 from core.log import log
@@ -62,7 +62,6 @@ class AdapterRegistry(Generic[AdapterT]):
     未命中（media_protocol 字段为多类媒体协议共用，可能填的是其他类的协议名）
     记 DEBUG 后回退 host 规则；全部未命中时返回默认适配器，未注册默认
     （能力非通用，如音乐）则抛 NotImplementedError。
-    model_dispatch 用于同 host 按模型名分流协议版本（如 MiniMax 视频 v1/v2）。
     """
 
     def __init__(self, kind: str) -> None:
@@ -70,7 +69,6 @@ class AdapterRegistry(Generic[AdapterT]):
         self._adapters: Dict[str, AdapterT] = {}
         self._host_rules: List[Tuple[str, str]] = []
         self._default: str = ""
-        self._model_dispatch: Dict[str, Callable[[str], str]] = {}
 
     def register(
         self,
@@ -78,29 +76,24 @@ class AdapterRegistry(Generic[AdapterT]):
         *,
         host_keywords: Tuple[str, ...] = (),
         default: bool = False,
-        model_dispatch: Optional[Callable[[str], str]] = None,
     ) -> None:
         """注册适配器。
 
-        host_keywords: base_url 主机名包含任一关键字时自动匹配该适配器；
+        host_keywords: 域名匹配该域及其子域，单段关键字保留主机名包含匹配；
         default: 设为未命中任何规则时的兜底适配器；
-        model_dispatch: 命中该适配器名时按模型名再分流（返回最终适配器名）。
         """
-        previous = (dict(self._adapters), list(self._host_rules), self._default, dict(self._model_dispatch))
+        previous = (dict(self._adapters), list(self._host_rules), self._default)
 
         def undo() -> None:
-            self._adapters, self._host_rules, self._default, self._model_dispatch = previous
+            self._adapters, self._host_rules, self._default = previous
 
         record_undo(undo, owner=type(adapter).__module__)
         self._host_rules = [(key, name) for key, name in self._host_rules if name != adapter.name]
-        self._model_dispatch.pop(adapter.name, None)
         self._adapters[adapter.name] = adapter
         for keyword in host_keywords:
-            self._host_rules.append((keyword, adapter.name))
+            self._host_rules.append((keyword.strip(".").lower(), adapter.name))
         if default:
             self._default = adapter.name
-        if model_dispatch is not None:
-            self._model_dispatch[adapter.name] = model_dispatch
 
     def unregister_by_module(self, module: str) -> None:
         """按实现归属移除组件协议及其匹配规则。"""
@@ -108,30 +101,27 @@ class AdapterRegistry(Generic[AdapterT]):
                  if belongs_to(type(adapter).__module__, module)}
         for name in names:
             self._adapters.pop(name)
-            self._model_dispatch.pop(name, None)
         self._host_rules = [(key, name) for key, name in self._host_rules if name not in names]
         if self._default in names:
             self._default = ""
 
-    def resolve(self, base_url: str, protocol: str = "", model: str = "") -> AdapterT:
+    def resolve(self, base_url: str, protocol: str = "") -> AdapterT:
         """解析适配器：显式 protocol → host 规则 → 默认兜底 → 抛 NotImplementedError。"""
         if protocol:
             if protocol in self._adapters:
-                return self._get(protocol, model)
+                return self._adapters[protocol]
             log(
                 f"media_protocol '{protocol}' 不是{self._kind}协议，按 host 规则自动匹配",
                 "DEBUG", tag="媒体",
             )
-        host = urlparse(base_url).netloc
+        host = (urlparse(base_url).hostname or "").rstrip(".").lower()
         for keyword, name in self._host_rules:
-            if keyword in host:
-                return self._get(name, model)
+            if host == keyword or host.endswith("." + keyword) or ("." not in keyword and keyword in host):
+                return self._adapters[name]
         if self._default:
-            return self._get(self._default, model)
+            return self._adapters[self._default]
         raise NotImplementedError(f"当前供应商不支持{self._kind}协议（未命中任何适配器规则）")
 
-    def _get(self, name: str, model: str) -> AdapterT:
-        dispatch = self._model_dispatch.get(name)
-        if dispatch is not None:
-            name = dispatch(model)
-        return self._adapters[name]
+    def names(self) -> Tuple[str, ...]:
+        """返回当前注册的协议名，供配置界面读取运行时能力清单。"""
+        return tuple(self._adapters)

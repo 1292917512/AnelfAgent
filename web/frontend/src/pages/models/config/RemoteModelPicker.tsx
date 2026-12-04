@@ -6,6 +6,7 @@ import { providersApi } from "@/lib/api";
 import type { CreateModelConfig, ModelInfoResult } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Button, Input, LoadingBlock } from "@/components/ui";
+import { ModelTypeField } from "./ModelRoutingFields";
 import { remoteModelsQuery } from "./remote-models-query";
 
 /** 有限并发映射：批量添加时最多 3 个并发请求，避免打满连接 */
@@ -55,6 +56,7 @@ export function RemoteModelPicker({
 }) {
   const { t } = useTranslation("models");
   const [filter, setFilter] = useState("");
+  const [fallbackTypes, setFallbackTypes] = useState<string[]>(["chat"]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [onlyUnadded, setOnlyUnadded] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
@@ -112,6 +114,7 @@ export function RemoteModelPicker({
           await onAdd({
             id: shortNameOf(modelId),
             model: modelId,
+            model_types: info?.model_types ?? fallbackTypes,
             context_window: info?.found ? info.max_input_tokens ?? 0 : 0,
             supports_tools: info?.found ? info.supports_tools ?? true : true,
             supports_vision: info?.found ? info.supports_vision ?? false : false,
@@ -139,6 +142,10 @@ export function RemoteModelPicker({
 
   return (
     <div className="p-4 rounded-md border border-accent bg-elevated space-y-3">
+      {[...selected].some((id) => !infoMap[id]?.model_types) && <div className="space-y-1.5">
+        <p className="text-xs text-muted">{t("remoteUnknownTypes")}</p>
+        <fieldset disabled={isAdding}><ModelTypeField value={fallbackTypes} onChange={setFallbackTypes} /></fieldset>
+      </div>}
       <div className="flex items-center justify-between">
         <p className="text-sm font-semibold text-heading">{t("remoteModelsTitle")}</p>
         <div className="flex items-center gap-2">

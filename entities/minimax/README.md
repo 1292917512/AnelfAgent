@@ -41,8 +41,12 @@ AI 通过 `vision_config(action="providers")` 读取 MiniMax 提供者的
 继续使用 `/v1/image_generation` 和单张 `subject_reference`。
 
 组件直连使用 `provider="minimax"`，密钥来自组件凭据中心。配置中心 `entity/minimax` 的
-`minimax_image_model`、`minimax_image_base_url`、`minimax_image_timeout` 控制此路径；模型名
+`minimax_image_model`、`minimax_image_protocol`、`minimax_image_base_url`、`minimax_image_timeout` 控制此路径；模型名
 留空时兼容 `config.json` 的 `default_image_model`（缺省 `image-01`）。这些选项不覆盖模型管理配置。
+
+模型管理中的图片模型可指定 `media_protocol_override`。使用 `/v1/images/generations`
+与 `/v1/images/edits` 的模型选 `minimax_v2`，使用 `/v1/image_generation` 的模型选 `minimax_v1`。
+组件直连的 `minimax_image_protocol` 接受相同的版本名。
 
 ## 图片调用
 

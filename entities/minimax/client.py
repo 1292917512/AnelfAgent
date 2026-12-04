@@ -225,11 +225,14 @@ class MiniMaxClient:
         """平台凭据调用与模型管理复用同一图片传输和协议实现。"""
         from core.config import ConfigManager
 
-        default_url = "https://api.minimax.cn/v1" if model.lower().startswith("minimax-h3-image") else _BASE_URL
+        from .image_adapter import image_protocol
+
+        protocol = image_protocol(str(ConfigManager.get("minimax_image_protocol", "minimax")), model)
+        default_url = "https://api.minimax.cn/v1" if protocol == "minimax_v2" else _BASE_URL
         base_url = str(ConfigManager.get("minimax_image_base_url", "") or default_url)
         timeout = float(ConfigManager.get("minimax_image_timeout", 600.0))
         return MediaClient(base_url, self._api_key, timeout=timeout,
-                           proxy_mode=self._proxy_mode, media_protocol="minimax")
+                           proxy_mode=self._proxy_mode, media_protocol=protocol)
 
     async def generate_image(
         self,

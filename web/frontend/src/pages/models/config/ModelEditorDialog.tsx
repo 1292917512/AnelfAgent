@@ -19,7 +19,8 @@ export function ModelEditorDialog({ provider, model, onClose }: { provider: Prov
       title={<span className="min-w-0">{t("editModel")} <span className="mt-1 block break-all text-xs font-normal text-muted">{model.id}</span></span>}
       footer={<>
         <Button size="sm" disabled={editor.busy} onClick={guard.requestClose}>{t("common:cancel")}</Button>
-        <Button size="sm" disabled={editor.busy} onClick={() => void editor.save(true)}><FlaskConical size={14} />{t("saveAndTest")}</Button>
+        {editor.draft.model_types?.includes("chat") && <Button size="sm" disabled={editor.busy}
+          onClick={() => void editor.save(true)}><FlaskConical size={14} />{t("saveAndTest")}</Button>}
         <Button size="sm" variant="primary" loading={editor.busy} onClick={() => void editor.save(false)}><Save size={14} />{t("common:save")}</Button>
       </>}>
       <fieldset disabled={editor.busy}><ModelEditorFields provider={provider} model={model} editor={editor} /></fieldset>

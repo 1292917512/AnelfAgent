@@ -67,15 +67,8 @@ def provider_credentials(*, openai: bool) -> tuple[str, str]:
     openai=True 取 OpenAI 凭据（OpenAI Realtime），否则取 Gemini 凭据
     （Gemini Live）；无匹配供应商返回 ("", "")（调用方判定不可用）。
     """
-    from agent.llm import get_llm_manager
-    manager = get_llm_manager()
-    want = ("openai", "api.openai.com") if openai else ("gemini", "googleapis")
-    for provider in manager.list_providers():
-        api_type = str(getattr(provider, "api_type", "") or "").lower()
-        base_url = str(getattr(provider, "base_url", "") or "").lower()
-        if any(k in api_type or k in base_url for k in want):
-            api_key = str(getattr(provider, "api_key", "") or "")
-            base = str(getattr(provider, "base_url", "") or "")
-            if api_key:
-                return api_key, base
-    return "", ""
+    from .connection import key_for_endpoint
+
+    base = "https://api.openai.com" if openai else "https://generativelanguage.googleapis.com"
+    key = key_for_endpoint(base)
+    return (key, base) if key else ("", "")

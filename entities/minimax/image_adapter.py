@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 
 from entities._sdk import (
     AdapterRequest,
@@ -22,12 +22,30 @@ from entities._sdk import (
     host_root,
 )
 
+ImageProtocol = Literal["minimax", "minimax_v1", "minimax_v2"]
+
+
+def image_protocol(configured: str, model: str) -> ImageProtocol:
+    """显式版本优先，兼容原有未区分版本的模型配置。"""
+    if configured in ("", "minimax"):
+        return "minimax_v2" if model.casefold().startswith("minimax-h3-image") else "minimax_v1"
+    if configured == "minimax_v1":
+        return "minimax_v1"
+    if configured == "minimax_v2":
+        return "minimax_v2"
+    raise ValueError(f"未知 MiniMax 图片协议: {configured}")
+
 
 class MiniMaxImagesAdapter(ImageGenAdapter):
-    """按模型名选择协议；同一供应商可同时配置 H3 与旧版图片模型。"""
+    """MiniMax 图片接口的请求和产物编解码。"""
 
-    name = "minimax"
     reference_schemes = (*ImageGenAdapter.reference_schemes, "mm_file://")
+    name = "minimax"
+
+    def __init__(self, protocol: ImageProtocol | None = None) -> None:
+        self._protocol: ImageProtocol = protocol or "minimax"
+        if protocol is not None:
+            self.name = protocol
 
     @staticmethod
     def _aspect_ratio(size: str) -> str:
@@ -44,7 +62,7 @@ class MiniMaxImagesAdapter(ImageGenAdapter):
         return min(candidates, key=lambda key: abs(candidates[key] - ratio))
 
     def build_request(self, base_url: str, params: ImageGenParams) -> AdapterRequest:
-        if params.model.lower().startswith("minimax-h3-image"):
+        if image_protocol(self._protocol, params.model) == "minimax_v2":
             payload = self._h3_payload(params)
             path = "/v1/images/edits" if params.images else "/v1/images/generations"
         else:

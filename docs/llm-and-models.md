@@ -112,6 +112,23 @@ audio_bytes = audio.value
   模型改名同时持久化优先级、默认模型与档案引用，写入成功后在原客户端对象上生效。
 - 新增供应商或模型在同一管理器内完成重名检查与持久化。供应商的 `api_key` 支持 `${ENV_VAR}`，
   建档时将引用写入磁盘，运行时使用展开值。后续保存经 `_restore_env_refs` 保留匹配的引用。
+- 新增同协议模型时填写远端模型 ID 和能力。创建、编辑与批量导入共用后端能力枚举，
+  媒体协议选项来自已注册的适配器。新报文格式在对应能力下增加协议适配器。
+  远端模型列表提供模型 ID，供应商配置中的能力说明来自当前服务。硅基流动的语音协议为
+  `siliconflow`，官方域名可自动识别，使用自定义网关时可显式选用。
+- 模型级 `media_protocol_override` 缺省或为 `null` 时继承供应商，空串选择按域名识别，
+  非空协议名固定该模型的协议。旧模型条目的 `media_protocol` 与供应商相同时恢复继承，
+  不同时保留原覆盖。MiniMax 图片和视频可显式选择 `minimax_v1` 或 `minimax_v2`，
+  未区分版本的旧配置沿用原有路由。
+- **Token Plan 语音模型**：供应商仍可使用 `api_type: "openai"`，但应将供应商级
+  `media_protocol` 设为 `"dashscope"`，并分别把 `qwen-audio-3.0-asr-flash` 声明为
+  `model_types: ["asr"]`、把 `qwen-audio-3.0-tts-plus` 声明为 `model_types: ["tts"]`。
+  对话兼容 base URL 只承担模型归属和鉴权；ASR/TTS 适配器会从主机根路径调用百炼原生端点。
+  TTS 收到的临时音频 URL 会在媒体客户端内立即下载，不把签名地址暴露给上层。
+- 实时模型使用 `model_types: ["realtime"]`。千问原生通话将 `realtime_native_provider`
+  设为 `qwen`，`realtime_qwen_model` 可填模型配置 ID 或远端模型名。WebSocket 地址默认从
+  模型供应商推导，`realtime_qwen_ws_base` 可覆盖地址。多个账号共用远端模型名时填写本地 ID。
+  级联模式使用独立的转写、思维和合成流程。
 - **热重载 reconcile**（`LLMManager.reload_from_disk` + `_parse_config_data` 启动/重载共用解析）：
   ConfigWatcher mtime 轮询自动 / Web 接口 / AI 工具 reload_model_config 三路径共用——不变模型
   客户端零触碰（保运行时学习状态与连接池），变化经 `update_config` 原地变异（对象身份不变），

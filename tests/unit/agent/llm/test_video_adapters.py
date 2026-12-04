@@ -286,6 +286,8 @@ class TestMiniMaxV2Adapter:
 
 class TestResolveVideoAdapter:
     def test_explicit_protocol(self) -> None:
+        assert resolve_video_adapter("https://api.minimaxi.com", "minimax_v1", "MiniMax-H3").name == "minimax_v1"
+        assert resolve_video_adapter("https://x/v1", "minimax_v2", "future-model").name == "minimax_v2"
         assert resolve_video_adapter("https://x/v1", "minimax_v2").name == "minimax_v2"
         assert resolve_video_adapter("https://x/v1", "openai").name == "openai"
 

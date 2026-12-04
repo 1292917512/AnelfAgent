@@ -140,10 +140,63 @@
           "extra_body": {}
         }
       ]
+    },
+    {
+      "id": "阿里",
+      "name": "千问QWQ",
+      "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "api_key": "${QWEN_TOKEN_PLAN_API_KEY}",
+      "api_type": "openai",
+      "media_protocol": "dashscope",
+      "models": [
+        {
+          "id": "qwen3.8-flash",
+          "model": "qwen3.8-flash",
+          "model_types": ["chat", "vision"],
+          "supports_vision": true,
+          "supports_tools": true,
+          "chat_protocol": "chat_completions"
+        },
+        {
+          "id": "qwen-audio-3.0-realtime-plus",
+          "model": "qwen-audio-3.0-realtime-plus",
+          "model_types": ["realtime"],
+          "supports_tools": false
+        },
+        {
+          "id": "qwen-audio-3.0-asr-flash",
+          "name": "千问语音识别",
+          "model": "qwen-audio-3.0-asr-flash",
+          "model_types": ["asr"],
+          "supports_vision": false,
+          "supports_video": false,
+          "supports_tools": false,
+          "vision_format": "base64",
+          "timeout": 120.0,
+          "request_params": {},
+          "extra_body": {}
+        },
+        {
+          "id": "qwen-audio-3.0-tts-plus",
+          "name": "千问语音合成",
+          "model": "qwen-audio-3.0-tts-plus",
+          "model_types": ["tts"],
+          "supports_vision": false,
+          "supports_video": false,
+          "supports_tools": false,
+          "vision_format": "base64",
+          "timeout": 120.0,
+          "request_params": {},
+          "extra_body": {
+            "sample_rate": 22050
+          }
+        }
+      ]
     }
   ],
   "type_priorities": {
     "chat": [
+      "qwen3.8-flash",
       "gpt-4o",
       "claude-sonnet",
       "ollama-chat"
@@ -152,11 +205,15 @@
       "text-embedding-3-small"
     ],
     "vision": [
+      "qwen3.8-flash",
       "gpt-4o",
       "claude-sonnet"
-    ]
+    ],
+    "asr": ["qwen-audio-3.0-asr-flash"],
+    "tts": ["qwen-audio-3.0-tts-plus"],
+    "realtime": ["qwen-audio-3.0-realtime-plus"]
   },
-  "default_chat": "gpt-4o",
+  "default_chat": "qwen3.8-flash",
   "sub_agents": {
     "mc-worker": {
       "models": [

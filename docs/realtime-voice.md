@@ -63,9 +63,12 @@ TTS 管线 → 下行音频帧；回复文本照常走频道事件流（语音�
 ### 原生三方言（realtime_mode=native）
 
 `agent/realtime/native/`（base/openai/gemini/qwen）：OpenAI Realtime、Gemini Live 与千问实时语音
-（`wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.0-realtime-plus`，Bearer 鉴权，
-pcm 双端 16k 入/24k 出，凭据走组件凭据中心 dashscope 条目——遵守「实时语音凭据不经大模型配置」
-约定，与 openai/gemini 从 llm_clients 取凭据不同源）。提供方 speech_started 事件驱动引擎打断；
+（默认 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.0-realtime-plus`，Bearer 鉴权，
+PCM 输入 16 kHz，输出 24 kHz）。`realtime_<方言>_model` 可填本地模型 ID 或远端模型名，
+`realtime_<方言>_ws_base` 可覆盖完整 WS 地址。连接解析在握手前将远端模型、供应商地址和账号绑定；
+地址覆盖只复用协议安全级别、主机和端口均匹配的密钥。多个账号共用端点时使用本地模型 ID。
+官方百炼端点还支持组件凭据 `dashscope` 和环境变量 `DASHSCOPE_API_KEY`。
+提供方 speech_started 事件驱动引擎打断；
 系统指令缺省从人格档案组装（realtime_native_instructions 可覆盖）；native 为最低延迟形态但
 人格/记忆不经思维链，由会话指令注入人格简述。引擎零改动——方言实现 NativeRealtimeClient 协议
 即插即用。千问方言错误分级：invalid_request_error 不断连（DEBUG 忽略），server_error 才收线
@@ -107,7 +110,10 @@ StreamingAsrSession 协议（accept_pcm → partial/final 事件 + commit 定稿
 `strip_for_speech` 朗读清洗（markdown/旁白剥离、CJK 空格规范化、emoji 剔除）；句级管线预取
 （tts_prefetch_sentences）；压缩流经 ffmpeg 管道解码 PCM16。
 
-- 内置提供者：openai 风格（audio/speech 流式）/ edge-tts（MP3→解码，可选库）；组件：minimax HTTP
+- 内置模型提供者沿用配置 ID `openai`。配置了 TTS 模型时优先使用模型管理中的顺序，
+  每个候选从同一条配置读取模型名、协议和凭据。开启失败切换后可依次使用后续模型和组件提供者。
+  原生 PCM 边收边播；签名 URL 或内联音频协议按句读取 WAV 的实际采样率，再重采样至播放速率。
+  edge-tts 提供 MP3 流解码；组件提供者包括 minimax HTTP
   （t2a_v2 流式 PCM 直出）/ minimax WS（双工长连接），经 `_sdk.register_tts_provider` 注册同链互备；
   百炼组件（entities/dashscope）见[声纹音频分册](audio-voiceprint.md)
 - **抢占清场**：`playback.drop_pending` + `engine._on_delta` 提交回复时——回复抢占在播主动播报时

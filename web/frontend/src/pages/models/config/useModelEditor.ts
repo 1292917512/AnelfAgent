@@ -30,6 +30,7 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
       ? model.reasoning_effort || highestContractEffort(model.thinking)
       : model.reasoning_effort ?? "",
     model_types: model.model_types,
+    media_protocol_override: model.media_protocol_override ?? null,
     enabled: model.enabled,
   }));
   const [fieldErrors, setFieldErrors] = useState<ModelFieldErrors>({});

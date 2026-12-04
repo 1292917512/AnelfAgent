@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from agent.llm.config import ModelType as ModelType
 from core.config import MASK_TOKEN, is_masked_secret, mask_secret
 from core.network import ProxyMode, async_network_client
-from services._runtime import get_runtime
 
 if TYPE_CHECKING:
     from agent.llm.llm_manager import LLMManager
@@ -45,6 +45,15 @@ class ModelService:
                 "default_base_url": defaults.get(t, ""),
             }
             for t in self.api_types()
+        ]
+
+    @staticmethod
+    def list_media_protocols() -> List[Dict[str, Any]]:
+        """返回运行时注册的媒体协议及其能力，作为前端配置的单一来源。"""
+        from agent.llm.media_protocols import protocol_capabilities
+        return [
+            {"value": name, "capabilities": capabilities}
+            for name, capabilities in sorted(protocol_capabilities().items())
         ]
 
     @staticmethod
@@ -121,6 +130,7 @@ class ModelService:
             return None
         cfg = client.config
         d = cfg.to_model_dict()
+        d["media_protocol"] = cfg.effective_media_protocol
         d["provider_id"] = cfg.provider_id
         d["base_url"] = cfg.base_url
         d["api_key"] = mask_secret(cfg.api_key)
@@ -258,21 +268,7 @@ class ModelService:
 
     def set_default(self, model_id: str) -> bool:
         """设置默认对话模型。chat 模型必须支持工具调用。"""
-        mgr = self._manager()
-        if not mgr.set_default(model_id):
-            return False
-        self._apply_llm_switch()
-        return True
-
-    def _apply_llm_switch(self) -> None:
-        rt = get_runtime()
-        if rt is None:
-            return
-        try:
-            rt.llm = self._manager().get_default()
-        except Exception:
-            from core.log import log
-            log("LLM 热切换失败", "ERROR")
+        return self._manager().set_default(model_id)
 
     # ------------------------------------------------------------------
     # 连接测试 / 能力探测
@@ -451,8 +447,11 @@ class ModelService:
         litellm_model = f"{prefix}/{model}"
 
         try:
+            from agent.llm.model_info import model_types_for_mode
             info = litellm.get_model_info(litellm_model)
+            types = model_types_for_mode(str(info.get("mode", "")))
             return {
+                **({"model_types": types} if types else {}),
                 "max_output_tokens": info.get("max_output_tokens", 4096),
                 "max_input_tokens": info.get("max_input_tokens", 0),
                 "supports_vision": info.get("supports_vision", False),
@@ -531,7 +530,10 @@ class ModelService:
         if not str(cfg_dict.get("model") or "").strip():
             return {"ok": False, "error": "尚未填写模型标识"}
 
-        client = _LC(LLMClientConfig(**cfg_dict))
+        config = LLMClientConfig(**cfg_dict)
+        if not config.has_type(ModelType.CHAT):
+            return {"ok": False, "error": "对话测试需要 chat 能力"}
+        client = _LC(config)
         start = time.monotonic()
         ttft: Optional[float] = None
         text_parts: List[str] = []

@@ -84,9 +84,9 @@ export function ModelCard({
             <Button variant="primary" size="sm" disabled={disabled} onClick={onEdit}>
               <Pencil size={12} /> {t("common:edit")}
             </Button>
-            <Button variant="secondary" size="sm" onClick={onProbe} disabled={disabled} loading={isPending}>
+            {model.model_types.includes("chat") && <Button variant="secondary" size="sm" onClick={onProbe} disabled={disabled} loading={isPending}>
               <Scan size={12} /> {t("probeCapability")}
-            </Button>
+            </Button>}
             <Button variant="secondary" size="sm" onClick={onAutoConfig} disabled={disabled} className="border-accent text-accent hover:bg-accent-subtle">
               <Wand2 size={12} /> {t("autoConfig")}
             </Button>

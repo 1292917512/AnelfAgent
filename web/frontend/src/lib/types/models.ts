@@ -17,6 +17,7 @@ export interface ModelConfig {
   name: string;
   model: string;
   model_types: string[];
+  media_protocol_override?: string | null;
   supports_vision: boolean;
   /** 视频理解能力（端点接受 video block）；视频识别链按此优先投送 */
   supports_video: boolean;
@@ -123,6 +124,7 @@ export interface RemoteModelInfo {
 
 export interface ModelInfoResult {
   found: boolean;
+  model_types?: string[];
   max_output_tokens?: number;
   max_input_tokens?: number;
   supports_vision?: boolean;
@@ -157,6 +159,12 @@ export interface ApiTypeInfo {
   value: string;
   group: "common" | "other";
   default_base_url: string;
+}
+
+/** 媒体协议元信息（GET /models/media-protocols，运行时注册表为唯一来源） */
+export interface MediaProtocolInfo {
+  value: string;
+  capabilities: string[];
 }
 
 export interface LocalModelAsset {

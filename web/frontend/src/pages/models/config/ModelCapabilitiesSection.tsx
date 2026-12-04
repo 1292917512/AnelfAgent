@@ -2,8 +2,7 @@ import { useTranslation } from "react-i18next";
 import type { ModelConfig } from "@/lib/types";
 import { Select, Switch } from "@/components/ui";
 import { ReasoningEffortOptions, highestContractEffort } from "@/components/common/ReasoningEffortSelect";
-import { cn } from "@/lib/utils";
-import { MODEL_TYPE_OPTIONS } from "./shared";
+import { MediaProtocolField, ModelTypeField } from "./ModelRoutingFields";
 import { JsonSection } from "./ModelJsonSection";
 import type { ModelEditorState } from "./useModelEditor";
 
@@ -69,19 +68,8 @@ export function ModelCapabilitiesSection({ model, editor }: { model: ModelConfig
           error={jsonErrors.thinking} />
       </div>}
     </div>
-    <div className="space-y-2">
-      <p className="text-xs font-medium text-muted">{t("modelTypes")}</p>
-      <div className="flex flex-wrap gap-2">
-        {MODEL_TYPE_OPTIONS.map((type) => {
-          const types = draft.model_types ?? [];
-          const active = types.includes(type);
-          return <button key={type} type="button" aria-pressed={active}
-            onClick={() => patch({ model_types: active ? types.filter((value) => value !== type) : [...types, type] })}
-            className={cn("min-h-9 rounded-lg border px-3 text-xs font-medium transition-colors", active ? "border-accent/40 bg-accent-subtle text-accent" : "border-border bg-card text-muted hover:bg-hover")}>
-            {t(`modelTypeLabels.${type}`, { defaultValue: type })}
-          </button>;
-        })}
-      </div>
-    </div>
+    <ModelTypeField value={draft.model_types ?? []} onChange={(model_types) => patch({ model_types })} />
+    <MediaProtocolField inherit value={draft.media_protocol_override ?? null}
+      onChange={(media_protocol_override) => patch({ media_protocol_override })} />
   </section>;
 }

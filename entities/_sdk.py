@@ -158,7 +158,7 @@ __all__ = [
     "download_media_to_uploads", "execute_send_action",
     "extract_document_text", "supported_doc_exts",
     "set_default_model", "get_active_llm_client", "get_llm_client_class",
-    "get_llm_manager", "save_config_value",
+    "get_llm_manager", "dashscope_realtime_key", "save_config_value",
     "get_session_llm_params", "canonical_efforts", "valid_api_types",
     "activate_tool_group_now", "notify_tool_set_changed",
     "call_mcp_server_tool",
@@ -187,6 +187,12 @@ def get_llm_manager() -> LLMManager:
     """获取 LLMManager 实例（延迟导入 agent.llm）。"""
     from agent.llm import get_llm_manager as _get
     return _get()
+
+
+def dashscope_realtime_key(ws_base: str, model: str) -> str:
+    """复用原生百炼实时通道的端点和账号匹配规则。"""
+    from agent.realtime.native.qwen import qwen_connection
+    return qwen_connection(model, ws_base).api_key
 
 
 async def check_tool_permission(tool_name: str, tool_args: Dict[str, Any], reason: str) -> Dict[str, Any]:
@@ -954,14 +960,7 @@ def save_config_value(key: str, value: Any) -> None:
 
 def set_default_model(model_id: str) -> bool:
     """热切换默认对话模型：持久化配置并同步运行时激活客户端。"""
-    mgr = get_llm_manager()
-    if not mgr.set_default(model_id):
-        return False
-    from agent.runtime.singleton import get_runtime
-    rt = get_runtime()
-    if rt is not None:
-        rt.llm = mgr.get_default()
-    return True
+    return get_llm_manager().set_default(model_id)
 
 
 def get_active_llm_client() -> Any:

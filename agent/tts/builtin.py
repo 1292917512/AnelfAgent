@@ -1,37 +1,38 @@
-"""内置流式 TTS 提供者 — 内部模型链（OpenAI 风格）与 edge-tts 可选组件。
+"""内置朗读提供者复用模型的语音适配器；edge-tts 提供独立的流式语音。
 
-- OpenAI 风格：audio/speech 流式 HTTP（response_format=pcm，24k 直出），
-  凭据走模型配置（llm_clients.json 的 tts 类型链）——内部模型利用的内置提供者；
-- edge-tts：微软边缘语音（MP3 流经 ffmpeg 管道解码为 PCM16），
-  可选第三方库（未安装时 check_available 为 False 自动退出链）。
-
-MiniMax 等云平台提供者以组件形式从实体注册（见 entities/minimax）。
+模型看到选中端点对应的文本、音色和输出格式。
+Token 用量按原语音合成请求计量；每句使用一次合成请求。
+缓存与主对话前缀独立。
 """
 
 from __future__ import annotations
 
 import shutil
 from contextlib import aclosing
-from typing import AsyncGenerator, AsyncIterator
+from typing import TYPE_CHECKING, AsyncGenerator, AsyncIterator
 
 from agent.audio.ffmpeg import ffmpeg_bin
+from agent.audio.pcm import PcmResampler
 from agent.tts.decode import decode_stream_to_pcm16
 from agent.tts.providers import TtsStream, get_tts_registry
 from agent.tts.voice import resolve_voice
 from core.log import log
 
+if TYPE_CHECKING:
+    from agent.llm.config import LLMClientConfig
+
 _LOG_TAG = "语音合成"
 
 
-class OpenAiTtsProvider:
-    """OpenAI 风格流式 TTS（audio/speech，PCM 直出；模型配置 tts 链凭据）。"""
+class ModelTtsProvider:
+    """按模型优先级选择配置，播放其协议返回的 PCM；openai 保留为已有提供者配置 ID。"""
 
     name = "openai"
-    priority = 20
+    priority = 0
 
     async def check_available(self) -> bool:
-        from agent.llm import get_llm_manager
-        return get_llm_manager().get_media_client("tts") is not None
+        from agent.llm import ModelType, get_llm_manager
+        return get_llm_manager().get_by_type(ModelType.TTS) is not None
 
     def stream_synthesize(
         self, text: str, *, voice: str = "", sample_rate: int = 24000,
@@ -42,29 +43,49 @@ class OpenAiTtsProvider:
     async def _stream(
         self, text: str, *, voice: str, sample_rate: int,
     ) -> AsyncIterator[bytes]:
-        from agent.llm import get_llm_manager
-        manager = get_llm_manager()
-        media = manager.get_media_client("tts")
-        if media is None:
-            raise RuntimeError("无可用媒体 TTS 凭据")
-        model = manager.get_tts_model() or "tts-1"
-        payload = {
-            "model": model,
-            "voice": resolve_voice(voice, "alloy"),
-            "input": text,
-            "response_format": "pcm",
-        }
-        headers = {"Authorization": f"Bearer {media._api_key}",
-                   "Content-Type": "application/json"}
-        async with media._http_client(timeout=60.0) as http:
-            async with http.stream(
-                "POST", f"{media._base_url}/audio/speech",
-                headers=headers, json=payload,
-            ) as resp:
-                resp.raise_for_status()
-                async for chunk in resp.aiter_bytes(8192):
-                    if chunk:
+        from agent.llm import ModelType, get_llm_manager
+        from agent.llm.fallback import fallback_enabled
+
+        models = get_llm_manager().get_all_by_type(ModelType.TTS)
+        if not fallback_enabled(ModelType.TTS):
+            models = models[:1]
+        selected_voice = resolve_voice(voice, "")
+        for index, client in enumerate(models):
+            emitted = False
+            try:
+                async with aclosing(self._render(client.config, text, selected_voice, sample_rate)) as audio:
+                    async for chunk in audio:
+                        emitted = True
                         yield chunk
+                if emitted:
+                    return
+                raise ValueError("语音模型返回了空音频")
+            except Exception as exc:
+                if emitted or index == len(models) - 1:
+                    raise
+                log(f"TTS 模型 {client.config.name} 首块失败: {exc}", "DEBUG", tag=_LOG_TAG)
+        raise RuntimeError("未配置可用的语音合成模型")
+
+    @staticmethod
+    async def _render(
+        config: LLMClientConfig, text: str, voice: str, sample_rate: int,
+    ) -> AsyncGenerator[bytes, None]:
+        from agent.llm import MediaClient
+
+        media = MediaClient.from_config(config)
+        resampler = None
+        async with aclosing(media.stream_speech_pcm(
+            text, model=config.model or config.name, voice=voice,
+        )) as chunks:
+            async for rate, block in chunks:
+                if resampler is None:
+                    resampler = PcmResampler(rate, sample_rate)
+                pcm = resampler.feed(block)
+                if pcm:
+                    yield pcm
+
+
+OpenAiTtsProvider = ModelTtsProvider
 
 
 class EdgeTtsProvider:
@@ -107,6 +128,6 @@ class EdgeTtsProvider:
 def register_builtin_tts_providers() -> None:
     """注册内置流式 TTS 提供者（bootstrap 调用一次，同名覆盖幂等）。"""
     registry = get_tts_registry()
-    registry.register(OpenAiTtsProvider())
+    registry.register(ModelTtsProvider())
     registry.register(EdgeTtsProvider())
     log("内置流式 TTS 提供者已注册: openai/edge_tts", "DEBUG", tag=_LOG_TAG)

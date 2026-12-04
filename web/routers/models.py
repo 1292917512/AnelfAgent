@@ -11,6 +11,7 @@ from pydantic import AfterValidator, BaseModel, Field
 
 from core.network import ProxyMode
 from services import ModelService
+from services.model import ModelType
 
 router = APIRouter(prefix="/models", tags=["models"])
 
@@ -36,10 +37,6 @@ ReasoningEffort = Annotated[str, AfterValidator(_validate_reasoning_effort)]
 
 
 ApiType = Annotated[str, AfterValidator(_validate_api_type)]
-ModelTypeValue = Literal[
-    "chat", "vision", "embedding", "image_gen", "image_edit",
-    "asr", "tts", "video", "music", "rerank",
-]
 VisionFormat = Literal["base64", "url", "both"]
 ChatProtocolValue = Literal["chat_completions", "responses", "auto"]
 _RESERVED_REQUEST_PARAMS = frozenset({
@@ -66,7 +63,7 @@ RequestParams = Annotated[Dict[str, Any], AfterValidator(_validate_request_param
 ExtraHeaders = Annotated[Dict[str, str], AfterValidator(_validate_extra_headers)]
 
 # 允许通过显式传 null 清除配置、恢复"由模型默认决定"的可选采样参数
-_CLEARABLE_PARAM_FIELDS = frozenset({"temperature", "top_p", "max_tokens"})
+_CLEARABLE_PARAM_FIELDS = frozenset({"temperature", "top_p", "max_tokens", "media_protocol_override"})
 
 def _normalize_model_params(req: BaseModel) -> Dict[str, Any]:
     """规范化扩展参数。
@@ -77,7 +74,7 @@ def _normalize_model_params(req: BaseModel) -> Dict[str, Any]:
     """
     structured_fields = {"request_params", "extra_body", "extra_params", "extra_headers"}
     structured_supplied = bool(req.model_fields_set & structured_fields)
-    params = req.model_dump(exclude_unset=True)
+    params = req.model_dump(mode="json", exclude_unset=True)
     # null 仅对白名单字段（可清除回 auto 的采样参数）透传，其余字段 null 视为未提供
     params = {
         k: v for k, v in params.items()
@@ -145,7 +142,11 @@ class UpdateProviderReq(BaseModel):
 @router.put("/providers/{pid}")
 async def update_provider(pid: str, req: UpdateProviderReq) -> Dict[str, str]:
     params = {k: v for k, v in req.model_dump().items() if v is not None}
-    if not _svc.update_provider(pid, **params):
+    try:
+        updated = _svc.update_provider(pid, **params)
+    except OSError as exc:
+        raise HTTPException(503, "供应商配置保存失败，请重试") from exc
+    if not updated:
         raise HTTPException(404, f"供应商 '{pid}' 不存在")
     return {"status": "ok"}
 
@@ -215,7 +216,8 @@ async def get_model_info_batch(req: ModelInfoBatchReq) -> Dict[str, Any]:
 class CreateModelReq(BaseModel):
     id: str
     model: str = ""
-    model_types: List[ModelTypeValue] = Field(default=["chat"])
+    model_types: List[ModelType] = Field(default_factory=lambda: [ModelType.CHAT])
+    media_protocol_override: Optional[str] = None
     temperature: Optional[float] = Field(
         default=None, ge=0, le=2,
         description="可选采样温度；缺省不下发，由 provider/SDK 按模型默认决定",
@@ -287,7 +289,10 @@ class SetPriorityReq(BaseModel):
 
 @router.put("/priorities/{model_type}")
 async def set_priority(model_type: str, req: SetPriorityReq) -> Dict[str, str]:
-    _svc.set_type_priority(model_type, req.model_ids)
+    try:
+        _svc.set_type_priority(model_type, req.model_ids)
+    except OSError as exc:
+        raise HTTPException(503, "模型优先级保存失败，请重试") from exc
     return {"status": "ok"}
 
 
@@ -297,7 +302,10 @@ class SetDefaultReq(BaseModel):
 
 @router.put("/config/default")
 async def set_default(req: SetDefaultReq) -> Dict[str, str]:
-    ok = _svc.set_default(req.model_id)
+    try:
+        ok = _svc.set_default(req.model_id)
+    except OSError as exc:
+        raise HTTPException(503, "默认模型保存失败，请重试") from exc
     if not ok:
         raise HTTPException(400, f"模型 '{req.model_id}' 不存在、已停用或不支持工具调用，无法设为默认对话模型")
     return {"status": "ok"}
@@ -433,6 +441,18 @@ async def list_api_types() -> Dict[str, Any]:
     return {"api_types": _svc.list_api_types()}
 
 
+@router.get("/media-protocols")
+async def list_media_protocols() -> Dict[str, Any]:
+    """返回运行时媒体适配器清单，供供应商配置选择 ASR/TTS/图片等协议。"""
+    return {"protocols": _svc.list_media_protocols()}
+
+
+@router.get("/model-types")
+async def list_model_types() -> Dict[str, Any]:
+    """模型创建和编辑的能力选项。视觉路由还可随对话模型的视觉开关启用。"""
+    return {"types": ModelType.selectable()}
+
+
 class ProbeReq(BaseModel):
     base_url: str
     api_key: str = ""
@@ -483,7 +503,8 @@ class UpdateModelReq(BaseModel):
     enabled: Optional[bool] = None
     id: Optional[str] = None
     model: Optional[str] = None
-    model_types: Optional[List[ModelTypeValue]] = None
+    model_types: Optional[List[ModelType]] = None
+    media_protocol_override: Optional[str] = None
     temperature: Optional[float] = Field(default=None, ge=0, le=2)
     top_p: Optional[float] = Field(default=None, ge=0, le=1)
     max_tokens: Optional[int] = Field(default=None, ge=0)
@@ -544,7 +565,11 @@ async def get_model(model_id: str) -> Dict[str, Any]:
 async def update_model(model_id: str, req: UpdateModelReq) -> Dict[str, str]:
     params = _normalize_model_params(req)
     params.pop("id", None)  # 更新不允许改 id（继承自 CreateModelReq 的字段）
-    if not _svc.update_model(model_id, **params):
+    try:
+        updated = _svc.update_model(model_id, **params)
+    except OSError as exc:
+        raise HTTPException(503, "模型配置保存失败，请重试") from exc
+    if not updated:
         raise HTTPException(404, f"模型 '{model_id}' 不存在")
     return {"status": "ok"}
 
@@ -577,5 +602,8 @@ class MovePriorityReq(BaseModel):
 async def move_priority(
     model_id: str, model_type: str, req: MovePriorityReq,
 ) -> Dict[str, Any]:
-    ok = _svc.move_model_priority(model_type, model_id, req.direction)
+    try:
+        ok = _svc.move_model_priority(model_type, model_id, req.direction)
+    except OSError as exc:
+        raise HTTPException(503, "模型优先级保存失败，请重试") from exc
     return {"ok": ok}

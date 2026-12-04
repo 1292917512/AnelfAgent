@@ -2,15 +2,37 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import litellm
 import pytest
 
-from agent.llm.config import API_TYPE_ANTHROPIC
+from agent.llm.config import API_TYPE_ANTHROPIC, ModelType
 from agent.llm.llm_client import LLMClient, LLMClientConfig, LLMNotConfiguredError
 from agent.llm.llm_manager import LLMManager
 from agent.llm.types import ChatResult
+
+
+def test_media_protocol_inheritance_and_legacy_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "models.json"
+    path.write_text(json.dumps({"providers": [{
+        "id": "p", "media_protocol": "alpha", "models": [
+            {"id": "inherited", "media_protocol": "alpha"}, {"id": "override", "media_protocol": "beta"},
+            {"id": "auto", "media_protocol": ""},
+        ],
+    }]}), encoding="utf-8")
+    manager = LLMManager(str(path))
+    assert manager.add_model("p", "pinned", model_types=["tts"], media_protocol_override="alpha")
+    assert manager.update_provider("p", media_protocol="gamma")
+    reloaded = LLMManager(str(path))
+    configs = {row["id"]: row for row in reloaded.get_provider_models("p")}
+    assert {mid: row["media_protocol"] for mid, row in configs.items()} == {
+        "inherited": "gamma", "override": "beta", "auto": "", "pinned": "alpha",
+    }
+    assert configs["pinned"]["media_protocol_override"] == "alpha"
+    assert reloaded.update_model("pinned", media_protocol_override=None)
+    assert reloaded.get_provider_models("p")[-1]["media_protocol"] == "gamma"
 
 
 def _client(name: str, *, timeout: float = 60.0) -> LLMClient:
@@ -20,6 +42,59 @@ def _client(name: str, *, timeout: float = 60.0) -> LLMClient:
         provider_id=name,
         timeout=timeout,
     ))
+
+
+def test_failed_edits_preserve_live_and_saved_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "models.json"
+    manager = LLMManager(str(path))
+    manager.add_provider("p", media_protocol="original")
+    manager.add_model("p", "chat")
+    manager.add_model("p", "other")
+    original = path.read_bytes()
+
+    def fail(document: dict[str, object]) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(manager, "_write_config", fail)
+    with pytest.raises(OSError):
+        manager.update_provider("p", media_protocol="changed")
+    with pytest.raises(OSError):
+        manager.update_model("chat", model_types=["tts"], media_protocol_override="other")
+    with pytest.raises(OSError):
+        manager.set_default("other")
+    with pytest.raises(OSError):
+        manager.move_model_priority("chat", "other", -1)
+    with pytest.raises(OSError):
+        manager.set_type_priority("chat", ["other", "chat"])
+    assert manager.get_default().config.name == "chat"
+    assert manager.get_default().config.effective_media_protocol == "original"
+    assert manager.get_default().config.has_type(ModelType.CHAT)
+    assert path.read_bytes() == original
+
+
+def test_reordering_chat_persists_its_default(tmp_path: Path) -> None:
+    path = str(tmp_path / "models.json")
+    manager = LLMManager(path)
+    manager.add_provider("p")
+    manager.add_model("p", "a")
+    manager.add_model("p", "b")
+    manager.set_type_priority("chat", ["b", "a"])
+    assert LLMManager(path).get_default().config.name == "b"
+    assert manager.move_model_priority("chat", "a", -1)
+    assert LLMManager(path).get_default().config.name == "a"
+
+
+def test_media_only_model_stays_out_of_chat_selection(tmp_path: Path) -> None:
+    manager = LLMManager(str(tmp_path / "models.json"))
+    manager.add_provider("p")
+    manager.add_model("p", "future-model", model_types=["realtime"])
+    manager.set_type_priority("chat", ["future-model"])
+    assert not manager.set_default("future-model")
+    assert manager.get_default().config.name != "future-model"
+    manager.update_model("future-model", model_types=["chat"], supports_vision=True)
+    assert manager.get_type_priorities()["vision"][0]["id"] == "future-model"
+    manager.update_model("future-model", model_types=["tts"])
+    assert manager.get_type_priorities().get("vision", []) == []
 
 
 @pytest.mark.asyncio

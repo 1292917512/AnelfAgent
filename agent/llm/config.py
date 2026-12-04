@@ -116,9 +116,60 @@ class ModelType(str, Enum):
     VIDEO = "video"
     ASR = "asr"
     TTS = "tts"
+    REALTIME = "realtime"
     MUSIC = "music"
     EMBEDDING = "embedding"
     RERANK = "rerank"
+
+    @classmethod
+    def selectable(cls) -> list[str]:
+        """表单可指派的模型能力；对话的视觉路由由视觉开关控制。"""
+        return [kind.value for kind in cls if kind != cls.VISION]
+
+
+@dataclass
+class ProviderConfig:
+    """供应商级别配置。"""
+
+    id: str
+    name: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    api_type: str = "openai"
+    proxy_mode: ProxyMode = "system"
+    # 媒体协议适配器名（image/speech/video/music 共用注册表），空表示按 host 自动匹配。
+    media_protocol: str = ""
+
+    def __post_init__(self) -> None:
+        if self.proxy_mode not in {"system", "direct", "proxy"}:
+            raise ValueError("proxy_mode 须为 system、direct 或 proxy")
+        if not self.id.strip():
+            raise ValueError("供应商 id 不能为空")
+        if self.api_type not in API_TYPES:
+            raise ValueError(f"不支持的 api_type: {self.api_type}")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name or self.id,
+            "base_url": self.base_url,
+            "api_key": self.api_key,
+            "api_type": self.api_type,
+            "proxy_mode": self.proxy_mode,
+            "media_protocol": self.media_protocol,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ProviderConfig":
+        return cls(
+            id=data["id"],
+            name=data.get("name", data["id"]),
+            base_url=data.get("base_url", ""),
+            api_key=data.get("api_key", ""),
+            api_type=data.get("api_type", "openai"),
+            proxy_mode=data.get("proxy_mode", "system"),
+            media_protocol=data.get("media_protocol", ""),
+        )
 
 
 @dataclass
@@ -187,16 +238,24 @@ class LLMClientConfig:
     # chat_completions 路径：web_search 转译为 enable_search（chat 端点 tools 仅收
     # function），其余类型跳过；responses 路径：以 {"type": ...} 声明透传进 tools
     builtin_tools: List[Any] = field(default_factory=list)
-    # 媒体协议适配器名（image/speech/video/music 共用注册表），空表示按 host 自动匹配。
+    # 连接的媒体协议默认值；模型可显式覆盖，空字符串指由该能力的适配器按端点匹配。
     media_protocol: str = ""
     # 启用开关：禁用后模型配置保留但不参与任何自动选择/回退/默认（模型激活）
     enabled: bool = True
+    media_protocol_override: Optional[str] = None
+
+    @property
+    def effective_media_protocol(self) -> str:
+        """用于媒体调用的协议。None 继承连接，显式空串选择自动识别。"""
+        return self.media_protocol if self.media_protocol_override is None else self.media_protocol_override
 
     def __post_init__(self) -> None:
         if self.proxy_mode not in {"system", "direct", "proxy"}:
             raise ValueError("proxy_mode 须为 system、direct 或 proxy")
         if self.api_type not in API_TYPES:
             raise ValueError(f"不支持的 api_type: {self.api_type}")
+        if self.media_protocol_override is not None and not isinstance(self.media_protocol_override, str):
+            raise ValueError("media_protocol_override 须为协议名、空串或 null")
         if not isinstance(self.model_types, list) or not all(
             isinstance(item, str) and item in {mt.value for mt in ModelType}
             for item in self.model_types
@@ -317,8 +376,20 @@ class LLMClientConfig:
     def supports_url_vision(self) -> bool:
         return self.vision_format in ("url", "both")
 
+    @property
+    def routing_types(self) -> tuple[str, ...]:
+        """声明的能力与由视觉开关启用的对话视觉路由，保持配置顺序。"""
+        types = list(self.model_types)
+        if self.supports_vision and ModelType.CHAT.value in types:
+            types.append(ModelType.VISION.value)
+        return tuple(dict.fromkeys(types))
+
     def has_type(self, mt: ModelType) -> bool:
         return mt.value in self.model_types
+
+    @property
+    def can_be_default_chat(self) -> bool:
+        return self.enabled and self.supports_tools and self.has_type(ModelType.CHAT)
 
     def normalized_builtin_tools(self) -> List[Dict[str, Any]]:
         """归一化内置工具声明：字符串转 {"type": name}，dict 浅拷贝返回。
@@ -362,6 +433,7 @@ class LLMClientConfig:
             "chat_protocol": self.chat_protocol,
             "builtin_tools": self.builtin_tools,
             "media_protocol": self.media_protocol,
+            "media_protocol_override": self.media_protocol_override,
             "enabled": self.enabled,
         }
         if self.thinking:
@@ -389,8 +461,9 @@ class LLMClientConfig:
             "request_params": self.request_params,
             "extra_body": self.extra_body,
             "chat_protocol": self.chat_protocol,
-            "media_protocol": self.media_protocol,
         }
+        if self.media_protocol_override is not None:
+            d["media_protocol_override"] = self.media_protocol_override
         if self.builtin_tools:
             d["builtin_tools"] = self.builtin_tools
         # 采样/超时参数为可选覆盖项：仅在显式配置（非默认）时写入，避免配置文件冗余
@@ -427,6 +500,16 @@ class LLMClientConfig:
         if not self.enabled:
             d["enabled"] = False
         return d
+
+    @classmethod
+    def from_provider(cls, provider: ProviderConfig, model_id: str, data: dict[str, Any]) -> "LLMClientConfig":
+        """绑定供应商连接，兼容旧文件保存的生效协议值；所有入参走同一套模型校验。"""
+        legacy = data.get("media_protocol")
+        override = data.get("media_protocol_override", legacy if legacy != provider.media_protocol else None)
+        return cls.from_dict({
+            **data, **provider.to_dict(), "name": model_id, "provider_id": provider.id,
+            "media_protocol_override": override,
+        })
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "LLMClientConfig":

@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from pathlib import Path
 
 import pytest
 
+from agent.llm.llm_manager import LLMManager
+from agent.realtime.native import create_native_client
 from agent.realtime.native.gemini import GeminiLiveClient
 from agent.realtime.native.openai import OpenAiRealtimeClient
 from agent.realtime.native.qwen import QwenRealtimeClient
@@ -163,6 +166,54 @@ class TestQwenRealtime:
         assert update["session"]["input_audio_format"] == "pcm"
         assert update["session"]["output_audio_format"] == "pcm"
         assert update["session"]["turn_detection"]["type"] == "server_vad"
+
+    async def test_custom_model_and_existing_query_are_preserved(self) -> None:
+        ws = FakeWs([])
+        client = QwenRealtimeClient(
+            api_key="sk-test", model="qwen-audio-3.0-realtime-plus",
+            ws_base="wss://example.test/api-ws/v1/realtime?tenant=demo",
+            ws_factory=_factory(ws),
+        )
+        await client.connect()
+        assert "tenant=demo" in ws.url
+        assert "model=qwen-audio-3.0-realtime-plus" in ws.url
+        assert ws.url.count("model=") == 1
+
+    def test_factory_forwards_model_to_selected_dialect(self) -> None:
+        qwen = create_native_client(
+            "qwen", model="qwen-audio-3.0-realtime-plus",
+            ws_base="wss://token-plan.example/api-ws/v1/realtime",
+        )
+        openai = create_native_client("openai", model="gpt-realtime")
+        assert isinstance(qwen, QwenRealtimeClient)
+        assert isinstance(openai, OpenAiRealtimeClient)
+        assert qwen._model == "qwen-audio-3.0-realtime-plus"
+        assert qwen._ws_base == "wss://token-plan.example/api-ws/v1/realtime"
+        assert openai._model == "gpt-realtime"
+
+    async def test_account_model_and_endpoint_stay_together(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        manager = LLMManager(str(tmp_path / "models.json"))
+        base = "https://shared.example:8443/compatible-mode/v1"
+        for owner in ("one", "two"):
+            manager.add_provider(owner, base_url=base, api_key=owner)
+            manager.add_model(owner, owner, model="future/model", model_types=["realtime"])
+        monkeypatch.setattr("agent.llm.get_llm_manager", lambda: manager)
+        monkeypatch.setattr("agent.realtime.native.qwen._official_key", lambda: "official")
+        ws = FakeWs([])
+        client = QwenRealtimeClient(model="two", ws_factory=_factory(ws))
+        await client.connect()
+        assert ws.url == "wss://shared.example:8443/api-ws/v1/realtime?model=future%2Fmodel"
+        assert ws.kwargs["additional_headers"]["Authorization"] == "Bearer two"
+        await client.close()
+        with pytest.raises(ValueError, match="多个"):
+            QwenRealtimeClient(model="future/model")
+        with pytest.raises(ValueError, match="多个"):
+            QwenRealtimeClient(model="unregistered", ws_base="wss://shared.example:8443/rt")
+        for url in ("wss://elsewhere.example/rt", "ws://shared.example:8443/rt", "wss://shared.example/rt"):
+            with pytest.raises(RuntimeError, match="凭据"):
+                await QwenRealtimeClient(model="two", ws_base=url).connect()
 
     async def test_send_audio_appends_base64(self) -> None:
         ws = FakeWs([])

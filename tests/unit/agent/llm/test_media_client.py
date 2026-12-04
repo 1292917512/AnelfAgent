@@ -175,3 +175,70 @@ async def test_image_timeout_is_total_and_never_retries(monkeypatch: pytest.Monk
     with pytest.raises(MediaOutcomeUnknown):
         await client.generate_image("draw")
     assert calls == 1
+
+
+async def test_dashscope_tts_downloads_expiring_audio_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    sent: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if request.url.host == "cdn.example":
+            return httpx.Response(200, content=b"audio-bytes")
+        return httpx.Response(200, json={
+            "output": {"audio": {"url": "https://cdn.example/audio.mp3?sig=one-time"}},
+        })
+
+    client = MediaClient(
+        "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        "token",
+        media_protocol="dashscope",
+        extra_body={"sample_rate": 22050},
+    )
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(
+        client, "_http_client",
+        lambda timeout=None: httpx.AsyncClient(transport=transport),
+    )
+    result = await client.text_to_speech(
+        "你好", model="qwen-audio-3.0-tts-plus", voice="longanhuan_v3.6",
+    )
+    assert result == b"audio-bytes"
+    assert sent[0].url.path.endswith("/SpeechSynthesizer")
+    assert json.loads(sent[0].content)["input"]["sample_rate"] == 22050
+    assert sent[1].url.host == "cdn.example"
+
+
+async def test_streamed_pcm_aligns_samples_and_closes_upstream_on_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from collections.abc import AsyncIterator
+    from contextlib import aclosing
+
+    class Audio(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"a"
+            yield b"bc"
+            yield b"def"
+            pytest.fail("interrupted playback consumed more audio")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    upstream = Audio()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/audio/speech" and request.headers["X-Account"] == "custom"
+        assert json.loads(request.content) == {"model": "remote", "input": "hello", "voice": "alloy", "response_format": "pcm"}
+        return httpx.Response(200, stream=upstream)
+
+    client = MediaClient("https://example.org/v1", "test-key", extra_headers={"X-Account": "custom"})
+    monkeypatch.setattr(client, "_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    async with aclosing(client.stream_speech_pcm("hello", model="remote")) as chunks:
+        assert await anext(chunks) == (24000, b"ab")
+        assert await anext(chunks) == (24000, b"cdef")
+    assert upstream.closed

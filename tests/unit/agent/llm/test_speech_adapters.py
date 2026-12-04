@@ -2,14 +2,30 @@
 
 from __future__ import annotations
 
+import struct
+
 import pytest
 
+from agent.llm.speech.wav import finalize_wav
 from agent.llm.speech_adapters import (
+    DashScopeSpeechAdapter,
     MiniMaxSpeechAdapter,
     OpenAISpeechAdapter,
+    SiliconFlowSpeechAdapter,
     SpeechParams,
     resolve_speech_adapter,
 )
+
+
+@pytest.mark.parametrize("placeholder", [0x7FFFFFFF, 0x7FFFFF9B, 0xFFFFFFFF])
+def test_downloaded_streaming_wav_keeps_chunks_and_reports_real_length(placeholder: int) -> None:
+    chunks = b"JUNK" + struct.pack("<I", 1) + b"a\x00"
+    samples = b"\x12\x34" * 9
+    blob = b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVE" + chunks
+    fixed = finalize_wav(blob + b"data" + struct.pack("<I", placeholder) + samples)
+    assert fixed == (b"RIFF" + struct.pack("<I", len(fixed) - 8) + b"WAVE" + chunks
+                     + b"data" + struct.pack("<I", len(samples)) + samples)
+    assert finalize_wav(fixed) is fixed
 
 
 def _params(**overrides: object) -> SpeechParams:
@@ -19,8 +35,14 @@ def _params(**overrides: object) -> SpeechParams:
 
 
 class TestOpenAISpeechAdapter:
+    def test_standard_voice_is_sent_to_compatible_endpoints(self) -> None:
+        req = OpenAISpeechAdapter().build_tts_request("https://speech.test/v1", _params(voice="coral"))
+        assert (req.payload or {})["voice"] == "coral"
+
+
+class TestSiliconFlowSpeechAdapter:
     def test_voice_format(self) -> None:
-        adapter = OpenAISpeechAdapter()
+        adapter = SiliconFlowSpeechAdapter()
         assert adapter.binary_response
         req = adapter.build_tts_request("https://api.siliconflow.cn/v1", _params(voice="anna"))
         payload = req.payload or {}
@@ -29,7 +51,7 @@ class TestOpenAISpeechAdapter:
         assert payload["input"] == "你好"
 
     def test_default_voice_and_references(self) -> None:
-        adapter = OpenAISpeechAdapter()
+        adapter = SiliconFlowSpeechAdapter()
         req = adapter.build_tts_request("https://x/v1", _params())
         assert (req.payload or {})["voice"] == "m:alex"
         refs = [{"audio": "data:audio/mpeg;base64,AA", "text": "t"}]
@@ -160,10 +182,67 @@ class TestMiniMaxSpeechAdapter:
         assert dparsed["voice_id"] == "v1"
 
 
+class TestDashScopeSpeechAdapter:
+    def test_token_plan_request_uses_native_tts_endpoint(self) -> None:
+        adapter = DashScopeSpeechAdapter()
+        req = adapter.build_tts_request(
+            "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            _params(
+                model="qwen-audio-3.0-tts-plus",
+                voice="longanhuan_v3.6",
+                speed=1.25,
+                extra_body={"sample_rate": 22050},
+            ),
+        )
+        assert req.url == (
+            "https://token-plan.cn-beijing.maas.aliyuncs.com"
+            "/api/v1/services/audio/tts/SpeechSynthesizer"
+        )
+        payload = req.payload or {}
+        assert payload["model"] == "qwen-audio-3.0-tts-plus"
+        assert payload["input"] == {
+            "text": "你好",
+            "voice": "longanhuan_v3.6",
+            "format": "mp3",
+            "rate": 1.25,
+            "sample_rate": 22050,
+        }
+
+    def test_extracts_signed_url_or_inline_base64(self) -> None:
+        adapter = DashScopeSpeechAdapter()
+        url = "https://cdn.example/audio.mp3?signature=secret"
+        assert adapter.extract_audio_url({"output": {"audio": {"url": url}}}) == url
+        assert adapter.extract_audio({"output": {"audio": {"data": "YWJj"}}}) == b"abc"
+        assert adapter.extract_audio({
+            "output": {"audio": {"data": "data:audio/mpeg;base64,YWJj"}},
+        }) == b"abc"
+
+    @pytest.mark.parametrize("field, value", [
+        ("response_format", "flac"),
+        ("extra_body", {"sample_rate": 12345}),
+        ("extra_body", {"unknown": True}),
+    ])
+    def test_rejects_unsupported_options(self, field: str, value: object) -> None:
+        adapter = DashScopeSpeechAdapter()
+        with pytest.raises(ValueError):
+            adapter.build_tts_request("https://x.aliyuncs.com/v1", _params(**{field: value}))
+
+    def test_rejects_invalid_download_url(self) -> None:
+        adapter = DashScopeSpeechAdapter()
+        with pytest.raises(ValueError, match="下载地址"):
+            adapter.extract_audio_url({"output": {"audio": {"url": "file:///tmp/a.mp3"}}})
+
+
 class TestResolveSpeechAdapter:
     def test_default_and_host_rule(self) -> None:
-        assert resolve_speech_adapter("https://api.siliconflow.cn/v1").name == "openai"
+        assert resolve_speech_adapter("https://api.siliconflow.cn/v1").name == "siliconflow"
         assert resolve_speech_adapter("https://api.minimaxi.com/anthropic").name == "minimax"
+        assert resolve_speech_adapter(
+            "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        ).name == "dashscope"
+        assert resolve_speech_adapter(
+            "https://token-plan.maas.qianwenaiapi.com/v1",
+        ).name == "dashscope"
 
     def test_unknown_protocol_falls_back_to_host(self) -> None:
         # media_protocol 为视频协议时，语音解析回退 host 规则而非报错

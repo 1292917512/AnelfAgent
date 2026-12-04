@@ -116,7 +116,7 @@ class TestSaveMeta:
         groups = client.get("/api/config/meta").json()["groups"]
         fields = next(group["items"] for group in groups if group["group"] == "models/fallback")
         assert {field["tag"]: field["value"] for field in fields} == {
-            kind.value: kind in (ModelType.CHAT, ModelType.VISION) for kind in ModelType
+            kind.value: kind in (ModelType.CHAT, ModelType.VISION) for kind in ModelType if kind != ModelType.REALTIME
         }
         for kind in (ModelType.CHAT, ModelType.VISION, ModelType.IMAGE_GEN):
             field = next(item for item in fields if item["tag"] == kind.value)

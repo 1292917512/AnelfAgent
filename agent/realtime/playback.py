@@ -20,50 +20,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Optional
 
-import numpy as np
-
-
-class PcmResampler:
-    """PCM16 流式重采样器（跨块边界连续）。"""
-
-    def __init__(self, src_rate: int, dst_rate: int) -> None:
-        self._src_rate = src_rate
-        self._dst_rate = dst_rate
-        # 分数相位：下一块输入样本 0 在输出时间轴上的位置（0..1）
-        self._phase = 0.0
-        # 上一块的最后一个样本（边界插值的左端点）
-        self._last_sample: Optional[int] = None
-
-    @property
-    def passthrough(self) -> bool:
-        return self._src_rate == self._dst_rate
-
-    def feed(self, pcm: bytes) -> bytes:
-        """喂入一块源率 PCM16，返回播放率 PCM16（可能为空字节）。"""
-        if self.passthrough or not pcm:
-            return pcm
-        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float64)
-        if self._last_sample is not None:
-            samples = np.concatenate(([self._last_sample], samples))
-        if len(samples) < 2:
-            if len(samples) == 1:
-                self._last_sample = int(samples[-1])
-            return b""
-        step = self._src_rate / self._dst_rate
-        n_out = int((len(samples) - 1 - self._phase) / step)
-        if n_out <= 0:
-            self._phase -= len(samples) - 1
-            self._last_sample = int(samples[-1])
-            return b""
-        positions = self._phase + step * np.arange(n_out)
-        idx = positions.astype(np.int64)
-        frac = positions - idx
-        left = samples[idx]
-        right = samples[idx + 1]
-        out = left * (1 - frac) + right * frac
-        self._phase = float(positions[-1] + step - (len(samples) - 1))
-        self._last_sample = int(samples[-1])
-        return np.clip(out, -32768, 32767).astype(np.int16).tobytes()
+from agent.audio.pcm import PcmResampler as PcmResampler
 
 
 @dataclass(slots=True)

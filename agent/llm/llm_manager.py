@@ -12,7 +12,7 @@ import asyncio
 import json
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Concatenate, Dict, List, NamedTuple, Optional, ParamSpec, TypeVar
@@ -32,11 +32,10 @@ from agent.delegation.profile import (
     parse_output_schema,
     valid_sub_agent_name,
 )
+from agent.llm.config import ProviderConfig
 from agent.llm.fallback import fallback_enabled
 from agent.llm.llm_client import (
     API_TYPE_ANTHROPIC,
-    API_TYPES,
-    DEFAULT_TIMEOUT,
     LLMClient,
     LLMClientConfig,
     LLMNotConfiguredError,
@@ -66,51 +65,6 @@ def _config_write(method: Callable[Concatenate[LLMManager, _P], _R]) -> Callable
             return method(manager, *args, **kwargs)
 
     return locked
-
-
-@dataclass
-class ProviderConfig:
-    """供应商级别配置。"""
-
-    id: str
-    name: str = ""
-    base_url: str = ""
-    api_key: str = ""
-    api_type: str = "openai"
-    proxy_mode: ProxyMode = "system"
-    # 媒体协议适配器名（image/speech/video/music 共用注册表），空表示按 host 自动匹配。
-    media_protocol: str = ""
-
-    def __post_init__(self) -> None:
-        if self.proxy_mode not in {"system", "direct", "proxy"}:
-            raise ValueError("proxy_mode 须为 system、direct 或 proxy")
-        if not self.id.strip():
-            raise ValueError("供应商 id 不能为空")
-        if self.api_type not in API_TYPES:
-            raise ValueError(f"不支持的 api_type: {self.api_type}")
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "id": self.id,
-            "name": self.name or self.id,
-            "base_url": self.base_url,
-            "api_key": self.api_key,
-            "api_type": self.api_type,
-            "proxy_mode": self.proxy_mode,
-            "media_protocol": self.media_protocol,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "ProviderConfig":
-        return cls(
-            id=data["id"],
-            name=data.get("name", data["id"]),
-            base_url=data.get("base_url", ""),
-            api_key=data.get("api_key", ""),
-            api_type=data.get("api_type", "openai"),
-            proxy_mode=data.get("proxy_mode", "system"),
-            media_protocol=data.get("media_protocol", ""),
-        )
 
 
 class _ParsedConfig(NamedTuple):
@@ -233,49 +187,12 @@ class LLMManager(BaseEntity):
                     mid = mdata.get("id", mdata.get("name", ""))
                     if not mid:
                         continue
-                    model_configs[mid] = LLMClientConfig(
-                        name=mid,
-                        base_url=prov.base_url,
-                        api_key=prov.api_key,
-                        model=mdata.get("model", ""),
-                        api_type=prov.api_type,
-                        temperature=mdata.get("temperature"),
-                        top_p=mdata.get("top_p"),
-                        max_tokens=mdata.get("max_tokens"),
-                        frequency_penalty=mdata.get("frequency_penalty", 0.0),
-                        presence_penalty=mdata.get("presence_penalty", 0.0),
-                        timeout=mdata.get("timeout", DEFAULT_TIMEOUT),
-                        proxy_mode=prov.proxy_mode,
-                        supports_vision=mdata.get("supports_vision", False),
-                        supports_video=mdata.get("supports_video", False),
-                        supports_tools=mdata.get("supports_tools", True),
-                        supports_forced_tool_choice=mdata.get("supports_forced_tool_choice", True),
-                        vision_format=mdata.get("vision_format", "base64"),
-                        model_types=mdata.get("model_types", ["chat"]),
-                        provider_id=prov.id,
-                        supports_reasoning=mdata.get("supports_reasoning", False),
-                        reasoning_effort=mdata.get("reasoning_effort", ""),
-                        thinking=mdata.get("thinking", {}),
-                        context_window=mdata.get("context_window", 0),
-                        embedding_dims=mdata.get("embedding_dims", 0),
-                        embedding_max_batch=mdata.get("embedding_max_batch", 0),
-                        embedding_protocol=mdata.get("embedding_protocol", ""),
-                        cache_affinity=mdata.get("cache_affinity"),
-                        image_url_format=mdata.get("image_url_format", ""),
-                        request_params=mdata.get("request_params", {}),
-                        extra_body=mdata.get("extra_body", {}),
-                        extra_params=mdata.get("extra_params", {}),
-                        extra_headers=mdata.get("extra_headers", {}),
-                        chat_protocol=mdata.get("chat_protocol", "chat_completions"),
-                        builtin_tools=mdata.get("builtin_tools", []),
-                        media_protocol=mdata.get("media_protocol", prov.media_protocol),
-                        enabled=mdata.get("enabled", True),
-                    )
+                    model_configs[mid] = LLMClientConfig.from_provider(prov, mid, mdata)
             except Exception as exc:
                 warning(f"跳过无效供应商配置 {pdata.get('id', '?')}: {exc}", tag="模型")
 
         type_priorities: Dict[str, List[str]] = {
-            k: [mid for mid in v if mid in model_configs]
+            k: [mid for mid in dict.fromkeys(v) if mid in model_configs and k in model_configs[mid].routing_types]
             for k, v in data.get("type_priorities", {}).items()
         }
         # 子代理统一注册表：内置难度档（easy/medium/hard）始终在前且必然存在；
@@ -333,14 +250,10 @@ class LLMManager(BaseEntity):
         # 优先级补全：所有模型出现在对应类型的列表中；
         # supports_vision 的 chat 模型额外进入独立的 vision 列表（供视觉任务使用）
         for mid, cfg in model_configs.items():
-            for mt in cfg.model_types:
+            for mt in cfg.routing_types:
                 plist = type_priorities.setdefault(mt, [])
                 if mid not in plist:
                     plist.append(mid)
-            if cfg.supports_vision and "chat" in cfg.model_types:
-                vision_list = type_priorities.setdefault("vision", [])
-                if mid not in vision_list:
-                    vision_list.append(mid)
         return _ParsedConfig(
             providers=providers,
             provider_order=provider_order,
@@ -571,7 +484,7 @@ class LLMManager(BaseEntity):
         return summary
 
     def _resync_runtime_client(self, default_changed: bool) -> bool:
-        """热重载后校正运行时活跃客户端：活跃模型消失/停用或默认变更时切换到当前默认。
+        """配置变动后校正运行时活跃客户端，支持默认切换及活跃模型消失或停用。
 
         配置原地更新（update_config）的客户端引用仍有效，无需切换。
         """
@@ -587,7 +500,7 @@ class LLMManager(BaseEntity):
             if not default_changed and not active_gone:
                 return False
             rt.llm = self.get_default()
-            info(f"热重载后默认客户端已切换为: {self.get_default().config.name}", tag="模型")
+            info(f"默认对话客户端已切换为: {rt.llm.config.name}", tag="模型")
             return True
         except Exception:
             log("_resync_runtime_client 异常已忽略", "DEBUG", tag="模型")
@@ -1218,7 +1131,16 @@ class LLMManager(BaseEntity):
         if prov is None:
             return False
         allowed = {k: v for k, v in kwargs.items() if hasattr(prov, k) and k != "id"}
+        from core.config import expand_env_refs
+
+        if allowed.get("api_key") == prov.api_key:
+            allowed.pop("api_key", None)
         updated = replace(prov, **allowed)
+        document = self._config_document(self._sub_agents)
+        row = next(row for row in document["providers"] if row["id"] == pid)
+        row.update(allowed)
+        updated.api_key = expand_env_refs(updated.api_key)
+        self._write_config(document)
         self._providers[pid] = updated
         for client in self._clients.values():
             if client.config.provider_id != pid:
@@ -1230,7 +1152,6 @@ class LLMManager(BaseEntity):
                 proxy_mode=updated.proxy_mode,
                 media_protocol=updated.media_protocol,
             )
-        self.save_config()
         return True
 
     @_config_write
@@ -1258,11 +1179,10 @@ class LLMManager(BaseEntity):
         priorities: dict[str, list[str]],
         model_id: str,
         old_types: set[str],
-        old_supports_vision: bool,
         cfg: LLMClientConfig,
     ) -> None:
         """按模型能力变化增量同步类型/vision 优先级列表成员。"""
-        new_types = set(cfg.model_types)
+        new_types = set(cfg.routing_types)
         for mt in old_types - new_types:
             plist = priorities.get(mt, [])
             if model_id in plist:
@@ -1271,13 +1191,6 @@ class LLMManager(BaseEntity):
             plist = priorities.setdefault(mt, [])
             if model_id not in plist:
                 plist.append(model_id)
-        # 同步 vision 优先级列表（supports_vision 的 chat 模型供视觉任务使用）
-        vision_list = priorities.setdefault("vision", [])
-        if cfg.supports_vision and "chat" in cfg.model_types:
-            if model_id not in vision_list:
-                vision_list.append(model_id)
-        elif not cfg.supports_vision and old_supports_vision and model_id in vision_list:
-            vision_list.remove(model_id)
 
     def create_model(
         self,
@@ -1306,27 +1219,15 @@ class LLMManager(BaseEntity):
             if persist_new:
                 return None
             warning(f"模型 '{model_id}' 已存在，将被覆盖", tag="模型")
-        old_types = set(old.config.model_types) if old is not None else set()
-        old_supports_vision = old.config.supports_vision if old is not None else False
+        old_types = set(old.config.routing_types) if old is not None else set()
 
-        kwargs.setdefault("media_protocol", prov.media_protocol)
-        cfg = LLMClientConfig(
-            name=model_id,
-            base_url=prov.base_url,
-            api_key=prov.api_key,
-            model=model,
-            api_type=prov.api_type,
-            proxy_mode=prov.proxy_mode,
-            provider_id=provider_id,
-            **{
-                k: v for k, v in kwargs.items()
-                if k in LLMClientConfig.__dataclass_fields__
-            },
-        )
+        if "media_protocol" in kwargs:
+            kwargs.setdefault("media_protocol_override", kwargs.pop("media_protocol"))
+        cfg = LLMClientConfig.from_provider(prov, model_id, {**kwargs, "model": model})
         priorities = {kind: ids.copy() for kind, ids in self._type_priorities.items()}
-        self._sync_priority_delta(priorities, model_id, old_types, old_supports_vision, cfg)
+        self._sync_priority_delta(priorities, model_id, old_types, cfg)
         default = self._default_chat
-        if not default and "chat" in cfg.model_types and cfg.supports_tools:
+        if not default and cfg.can_be_default_chat:
             default = model_id
         if persist_new:
             document = self._config_document(self._sub_agents)
@@ -1356,6 +1257,10 @@ class LLMManager(BaseEntity):
         """返回全部已注册模型 ID。"""
         return list(self._clients.keys())
 
+    def clients_for_remote_model(self, model: str) -> list[LLMClient]:
+        """返回声明了同一远端模型名的启用配置，保留各自的供应商账号。"""
+        return [client for client in self._clients.values() if client.config.enabled and client.config.model == model]
+
     def resolve_client(self, model: str) -> Optional[LLMClient]:
         """按模型 ID 或原始模型名解析客户端。
 
@@ -1368,10 +1273,7 @@ class LLMManager(BaseEntity):
         direct = self._clients.get(name)
         if direct is not None and direct.config.enabled:
             return direct
-        matches = [
-            client for client in self._clients.values()
-            if client.config.model == name and client.config.enabled
-        ]
+        matches = self.clients_for_remote_model(name)
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -1391,26 +1293,20 @@ class LLMManager(BaseEntity):
         优先选择 supports_tools 的模型，若无则回退到任意 chat 模型。
         """
         configured = self._clients.get(self._default_chat)
-        if (
-            configured is not None
-            and configured.config.enabled
-            and "chat" in configured.config.model_types
-            and configured.config.supports_tools
-        ):
+        if configured is not None and configured.config.can_be_default_chat:
             return configured
         chat_prio = self._type_priorities.get("chat", [])
-        for mid in chat_prio:
-            client = self._clients.get(mid)
-            if client is not None and client.config.enabled and client.config.supports_tools:
+        first_chat = None
+        for mid in dict.fromkeys([*chat_prio, *self._clients]):
+            client = self.get_enabled_client(mid)
+            if client is None or not client.config.has_type(ModelType.CHAT):
+                continue
+            if client.config.supports_tools:
                 return client
-        for mid in chat_prio:
-            client = self._clients.get(mid)
-            if client is not None and client.config.enabled:
-                warning(f"默认模型 '{mid}' 不支持工具调用，功能将受限", tag="模型")
-                return client
-        for client in self._clients.values():
-            if client.config.enabled:
-                return client
+            first_chat = first_chat or client
+        if first_chat is not None:
+            warning(f"默认模型 '{first_chat.config.name}' 不支持工具调用，功能将受限", tag="模型")
+            return first_chat
         detail = f"（配置加载失败: {self._load_error}）" if self._load_error else ""
         warning(f"无可用 LLM 客户端{detail}，调用时将返回明确配置错误", tag="模型")
         if self._empty_client is None:
@@ -1427,15 +1323,11 @@ class LLMManager(BaseEntity):
         if not client.config.enabled:
             warning(f"模型 '{name}' 已停用，无法设为默认", tag="模型")
             return False
-        if "chat" in client.config.model_types and not client.config.supports_tools:
-            warning(f"模型 '{name}' 不支持工具调用（supports_tools=False），不允许设为默认对话模型", tag="模型")
+        if not client.config.can_be_default_chat:
+            warning(f"默认对话模型需要 chat 和工具调用能力: {name}", tag="模型")
             return False
-        chat_prio = self._type_priorities.setdefault("chat", [])
-        if name in chat_prio:
-            chat_prio.remove(name)
-        chat_prio.insert(0, name)
-        self._default_chat = name
-        self.save_config()
+        order = list(dict.fromkeys([name, *self._type_priorities.get("chat", [])]))
+        self._persist_priority("chat", order, activate=True)
         info(f"默认对话模型已设为: {name}（已移至 chat 优先级首位）", tag="模型")
         return True
 
@@ -1462,16 +1354,32 @@ class LLMManager(BaseEntity):
         client = self._clients.get(model_id)
         if client is None:
             return False
-        old_types = set(client.config.model_types)
-        old_supports_vision = client.config.supports_vision
+        old_types = set(client.config.routing_types)
+        if "media_protocol" in kwargs:
+            kwargs.setdefault("media_protocol_override", kwargs.pop("media_protocol"))
         allowed = set(LLMClientConfig.__dataclass_fields__) - {
-            "provider_id", "base_url", "api_key", "api_type", "proxy_mode",
+            "name", "provider_id", "base_url", "api_key", "api_type", "proxy_mode",
         }
-        client.update_config(**{k: v for k, v in kwargs.items() if k in allowed})
-        self._sync_priority_delta(self._type_priorities, model_id, old_types, old_supports_vision, client.config)
-        self.save_config()
-        if not client.config.enabled:
-            self._hot_switch_if_disabled(model_id)
+        changes = {k: v for k, v in kwargs.items() if k in allowed}
+        desired = replace(client.config, **changes)
+        priorities = {kind: ids.copy() for kind, ids in self._type_priorities.items()}
+        self._sync_priority_delta(priorities, model_id, old_types, desired)
+        document = self._config_document(self._sub_agents)
+        provider = next(row for row in document["providers"] if row["id"] == desired.provider_id)
+        provider["models"] = [desired.to_model_dict() if row["id"] == model_id else row for row in provider["models"]]
+        default = self._default_chat
+        if default == model_id and not desired.can_be_default_chat:
+            default = next((mid for mid in priorities.get("chat", [])
+                            if mid != model_id and self._clients[mid].config.can_be_default_chat), "")
+        elif not default and desired.can_be_default_chat:
+            default = model_id
+        document.update(type_priorities=priorities, default_chat=default)
+        self._write_config(document)
+        client.update_config(**changes)
+        self._type_priorities = priorities
+        self._default_chat = default
+        if not desired.can_be_default_chat:
+            self._switch_ineligible_chat(model_id)
         return True
 
     @_config_write
@@ -1578,22 +1486,15 @@ class LLMManager(BaseEntity):
     @_config_write
     def set_type_priority(self, model_type: str, model_ids: List[str]) -> None:
         """设置某类型的完整优先级顺序。"""
-        old_first = self._chat_first()
-        valid = [mid for mid in model_ids if mid in self._clients]
         current = self._type_priorities.get(model_type, [])
-        for mid in current:
-            if mid not in valid and mid in self._clients:
-                valid.append(mid)
-        self._type_priorities[model_type] = valid
-        self.save_config()
-        if model_type == "chat":
-            self._auto_switch_chat(old_first)
+        valid = [mid for mid in dict.fromkeys([*model_ids, *current])
+                 if mid in self._clients and model_type in self._clients[mid].config.routing_types]
+        self._persist_priority(model_type, valid)
 
     @_config_write
     def move_model_priority(self, model_type: str, model_id: str, direction: int) -> bool:
         """在类型优先级列表中上移(-1)/下移(+1)。"""
-        old_first = self._chat_first() if model_type == "chat" else None
-        plist = self._type_priorities.get(model_type, [])
+        plist = list(self._type_priorities.get(model_type, []))
         try:
             idx = plist.index(model_id)
         except ValueError:
@@ -1602,21 +1503,26 @@ class LLMManager(BaseEntity):
         if new_idx < 0 or new_idx >= len(plist):
             return False
         plist[idx], plist[new_idx] = plist[new_idx], plist[idx]
-        self.save_config()
-        if model_type == "chat":
-            self._auto_switch_chat(old_first)
+        self._persist_priority(model_type, plist)
         return True
 
-    def _chat_first(self) -> Optional[str]:
-        """返回当前 chat 优先级列表中第一个启用且支持工具调用的模型 ID。"""
-        for mid in self._type_priorities.get("chat", []):
-            client = self._clients.get(mid)
-            if client and client.config.enabled and client.config.supports_tools:
-                return mid
-        return None
+    def _persist_priority(self, model_type: str, order: list[str], *, activate: bool = False) -> None:
+        """一次保存能力顺序和默认对话模型，写入成功才切换运行时。"""
+        priorities = {**self._type_priorities, model_type: order}
+        default = self._default_chat
+        if model_type == "chat":
+            default = next((mid for mid in order if self._clients[mid].config.can_be_default_chat), "")
+        document = self._config_document(self._sub_agents)
+        document.update(type_priorities=priorities, default_chat=default)
+        self._write_config(document)
+        changed = default != self._default_chat
+        self._type_priorities = priorities
+        self._default_chat = default
+        if changed or activate:
+            self._resync_runtime_client(default_changed=True)
 
-    def _hot_switch_if_disabled(self, model_id: str) -> None:
-        """禁用模型后，若其正是当前在用的默认客户端，热切换到下一可用模型。"""
+    def _switch_ineligible_chat(self, model_id: str) -> None:
+        """当前对话模型停用或失去对话能力后，热切换到新的默认客户端。"""
         try:
             from agent.runtime.singleton import get_runtime
             rt = get_runtime()
@@ -1626,24 +1532,9 @@ class LLMManager(BaseEntity):
             if current is None or current.name != model_id:
                 return
             rt.llm = self.get_default()
-            info(f"模型 '{model_id}' 已停用，默认客户端已热切换", tag="模型")
+            info(f"模型 '{model_id}' 的对话能力已更新，已重新选择默认客户端", tag="模型")
         except Exception:
-            log("_hot_switch_if_disabled 异常已忽略", "DEBUG")
-
-    def _auto_switch_chat(self, old_first: Optional[str]) -> None:
-        """chat 优先级变化后，若首位模型改变则自动热切换。"""
-        new_first = self._chat_first()
-        if new_first and new_first != old_first:
-            self._default_chat = new_first
-            try:
-                from agent.runtime.singleton import get_runtime
-                rt = get_runtime()
-                client = self._clients.get(new_first)
-                if rt and client:
-                    rt.llm = client
-                    info(f"chat 优先级首位变更，已热切换至: {new_first}", tag="模型")
-            except Exception:
-                log("_auto_switch_chat 异常已忽略", "DEBUG")
+            log("默认对话客户端热切换失败", "DEBUG")
 
     def get_provider_models(self, provider_id: str) -> List[Dict[str, Any]]:
         """获取指定供应商下的所有模型配置（含价格信息）。"""
@@ -1653,6 +1544,7 @@ class LLMManager(BaseEntity):
             if client.config.provider_id != provider_id:
                 continue
             d = client.config.to_model_dict()
+            d["media_protocol"] = client.config.effective_media_protocol
             d["enabled"] = client.config.enabled
             d["is_default"] = (mid == default_chat
                                and "chat" in client.config.model_types)

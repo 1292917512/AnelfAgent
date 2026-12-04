@@ -10,6 +10,7 @@ import type {
   ModelConfig,
   ModelInfoResult,
   ModelPriorityItem,
+  MediaProtocolInfo,
   ProbeResult,
   ProxyMode,
   ProviderConfig,
@@ -65,6 +66,8 @@ export const modelsApi = {
       draft,
     }),
   apiTypes: () => api.get<{ api_types: ApiTypeInfo[] }>("/models/api-types"),
+  mediaProtocols: () => api.get<{ protocols: MediaProtocolInfo[] }>("/models/media-protocols"),
+  modelTypes: () => api.get<{ types: string[] }>("/models/model-types"),
   probe: (baseUrl: string, apiKey: string, model: string, apiType = "openai", providerId = "") =>
     api.post<ProbeResult>("/models/probe", {
       base_url: baseUrl,

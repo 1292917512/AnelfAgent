@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from agent.llm.adapter_base import AdapterRegistry, AdapterRequest, check_base_resp, host_root
 
@@ -429,9 +429,10 @@ class DashScopeVideoAdapter(VideoGenAdapter):
 _REGISTRY: AdapterRegistry[VideoGenAdapter] = AdapterRegistry("视频")
 
 
-def _resolve_minimax_version(model: str) -> str:
-    """MiniMax 主机按模型名分流协议版本：MiniMax-H3 走 v2，其余走 v1。"""
-    return "minimax_v2" if model.strip().lower() == "minimax-h3" else "minimax"
+class _ExplicitMiniMaxV1Adapter(MiniMaxV1Adapter):
+    """固定 v1 协议的模型级选项。"""
+
+    name = "minimax_v1"
 
 
 def register_video_adapter(
@@ -439,25 +440,32 @@ def register_video_adapter(
     *,
     host_keywords: Tuple[str, ...] = (),
     default: bool = False,
-    model_dispatch: Optional[Callable[[str], str]] = None,
 ) -> None:
     """注册视频协议适配器（语义见 AdapterRegistry.register）。"""
-    _REGISTRY.register(
-        adapter, host_keywords=host_keywords, default=default,
-        model_dispatch=model_dispatch,
-    )
+    _REGISTRY.register(adapter, host_keywords=host_keywords, default=default)
 
 
 def resolve_video_adapter(base_url: str, protocol: str = "", model: str = "") -> VideoGenAdapter:
     """解析视频协议适配器（语义见 AdapterRegistry.resolve，支持按模型分流）。"""
-    return _REGISTRY.resolve(base_url, protocol, model)
+    adapter = _REGISTRY.resolve(base_url, protocol)
+    # 未指定版本的旧配置依赖 H3 的 v2 协议。显式版本直接使用对应适配器。
+    if adapter.name == "minimax" and model.casefold().strip() == "minimax-h3":
+        return _REGISTRY.resolve(base_url, "minimax_v2")
+    return adapter
+
+
+def registered_video_protocols() -> Tuple[str, ...]:
+    """返回当前已注册的视频协议名，供模型配置界面展示。"""
+    return _REGISTRY.names()
 
 
 register_video_adapter(OpenAIVideoAdapter(), default=True)
 register_video_adapter(
     MiniMaxV1Adapter(),
     host_keywords=("minimaxi.com", "minimax.io"),
-    model_dispatch=_resolve_minimax_version,
 )
+register_video_adapter(_ExplicitMiniMaxV1Adapter())
 register_video_adapter(MiniMaxV2Adapter())
-register_video_adapter(DashScopeVideoAdapter(), host_keywords=("aliyuncs.com",))
+register_video_adapter(
+    DashScopeVideoAdapter(), host_keywords=("aliyuncs.com", "qianwenaiapi.com"),
+)

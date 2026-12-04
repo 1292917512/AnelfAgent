@@ -12,6 +12,7 @@
 """
 
 from agent.realtime.engine import RealtimeEngine, get_realtime_engine
+from agent.realtime.native import NATIVE_CLIENTS
 from agent.realtime.session import CallMode, RealtimeSession, RealtimeSink, SessionState
 from core.config import register_configs_safe
 
@@ -37,10 +38,20 @@ register_configs_safe({
             "default": "cascade",
         },
         "realtime_native_provider": {
-            "description": "原生模式的提供方：openai=OpenAI Realtime / "
-                           "gemini=Gemini Live / qwen=千问实时语音对话（百炼，"
-                           "凭据用组件凭据 dashscope）",
+            "description": "原生实时语音协议，可选 " + " / ".join(NATIVE_CLIENTS),
             "default": "openai",
+        },
+        **{
+            f"realtime_{dialect}_model": {
+                "description": f"{dialect} 实时模型的本地配置 ID 或远端模型名",
+                "default": client.default_model, "advanced": True,
+            } for dialect, client in NATIVE_CLIENTS.items()
+        },
+        **{
+            f"realtime_{dialect}_ws_base": {
+                "description": f"{dialect} 实时 WebSocket 完整地址，留空按模型的供应商连接推导",
+                "default": "", "advanced": True,
+            } for dialect in NATIVE_CLIENTS
         },
         "realtime_barge_in_onset_ms": {
             "description": "打断确认时长：播放/思考中需持续语音这么久才判定真打断"

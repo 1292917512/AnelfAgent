@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import math
 import mimetypes
 import os
 import time
+import wave
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import replace
@@ -33,6 +35,7 @@ from agent.llm.asr_adapters import AsrAdapter, resolve_asr_adapter
 from agent.llm.config import LLMClientConfig
 from agent.llm.image_adapters import ImageGenAdapter, ImageGenParams, ImageResults, resolve_image_adapter
 from agent.llm.music_adapters import MusicAdapter, MusicParams, MusicResult, resolve_music_adapter
+from agent.llm.speech.wav import finalize_wav
 from agent.llm.speech_adapters import (
     SpeechAdapter,
     SpeechParams,
@@ -64,7 +67,7 @@ class MediaClient:
         return cls(
             base_url=config.base_url, api_key=config.api_key,
             timeout=config.timeout, proxy_mode=config.proxy_mode,
-            media_protocol=config.media_protocol, extra_headers=config.extra_headers,
+            media_protocol=config.effective_media_protocol, extra_headers=config.extra_headers,
             extra_body=config.extra_body,
         )
 
@@ -216,9 +219,9 @@ class MediaClient:
 
         长文本（超过 3000 字符）且协议支持时自动切换异步任务流程。
         ``voice``/``emotion``/``speed``/``vol``/``pitch``/``language_boost``
-        由语音协议适配器按需取用；``references``（声音克隆参考音频）仅 OpenAI 风格协议支持。
+        由语音协议适配器按需取用，支持参考音频的协议可使用 ``references``。
+        模型配置的 ``extra_body`` 作为协议受控扩展参数传给支持它的适配器。
         """
-        adapter = self._speech_adapter()
         params = SpeechParams(
             model=model,
             text=text,
@@ -230,21 +233,63 @@ class MediaClient:
             pitch=pitch,
             language_boost=language_boost,
             references=references,
+            extra_body=dict(self._extra_body),
         )
-        if adapter.supports_async and len(text) > _TTS_ASYNC_THRESHOLD:
+        audio = await self._synthesize(self._speech_adapter(), params)
+        return finalize_wav(audio) if response_format.lower() == "wav" else audio
+
+    async def _synthesize(self, adapter: SpeechAdapter, params: SpeechParams) -> bytes:
+        if adapter.supports_async and len(params.text) > _TTS_ASYNC_THRESHOLD:
             return await self._tts_async(adapter, params)
 
         req = adapter.build_tts_request(self._base_url, params)
         if adapter.binary_response:
             async with self._http_client() as client:
-                resp = await client.post(
-                    req.url,
+                resp = await client.request(
+                    req.method, req.url, params=req.params,
                     headers={**self._headers(), **(req.headers or {})},
                     json=req.payload,
                 )
                 self._check_resp(resp)
                 return resp.content
-        return adapter.extract_audio(await self._send(req))
+        result = await self._send(req)
+        download_url = adapter.extract_audio_url(result)
+        if download_url:
+            return await self.download_to_bytes(download_url)
+        return adapter.extract_audio(result)
+
+    async def stream_speech_pcm(
+        self, text: str, *, model: str, voice: str = "",
+    ) -> AsyncGenerator[tuple[int, bytes], None]:
+        """以协议实际采样率输出单声道 PCM16。原生 PCM 边收边播，文件协议按句解包。"""
+        adapter = self._speech_adapter()
+        params = SpeechParams(model=model, text=text, voice=voice,
+                              response_format="wav", extra_body=self._extra_body.copy())
+        if adapter.pcm_stream_rate:
+            req = adapter.build_tts_request(self._base_url, replace(params, response_format="pcm"))
+            headers = {**self._headers(), **(req.headers or {})}
+            async with self._http_client() as client, client.stream(
+                req.method, req.url, json=req.payload, params=req.params, headers=headers,
+            ) as resp:
+                if resp.is_error:
+                    await resp.aread()
+                    self._check_resp(resp)
+                tail = b""
+                async for chunk in resp.aiter_bytes():
+                    block = tail + chunk
+                    end = len(block) - len(block) % 2
+                    tail = block[end:]
+                    if end:
+                        yield adapter.pcm_stream_rate, block[:end]
+                if tail:
+                    raise ValueError("语音端点返回了不完整的 PCM16 采样")
+            return
+        audio = await self._synthesize(adapter, params)
+        with wave.open(io.BytesIO(finalize_wav(audio)), "rb") as wav:
+            if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+                raise ValueError("语音播放需要单声道 PCM16 WAV")
+            while block := wav.readframes(4096):
+                yield wav.getframerate(), block
 
     async def _tts_async(self, adapter: SpeechAdapter, params: SpeechParams) -> bytes:
         """长文本异步语音合成：创建任务 → 轮询 → 文件检索 → 下载音频。"""

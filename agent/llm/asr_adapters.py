@@ -144,5 +144,12 @@ def resolve_asr_adapter(base_url: str, protocol: str = "") -> AsrAdapter:
     return _REGISTRY.resolve(base_url, protocol)
 
 
+def registered_asr_protocols() -> Tuple[str, ...]:
+    """返回当前已注册的 ASR 协议名，供模型配置界面展示。"""
+    return _REGISTRY.names()
+
+
 register_asr_adapter(OpenAIAsrAdapter(), default=True)
-register_asr_adapter(DashScopeAsrAdapter(), host_keywords=("aliyuncs.com",))
+register_asr_adapter(
+    DashScopeAsrAdapter(), host_keywords=("aliyuncs.com", "qianwenaiapi.com"),
+)

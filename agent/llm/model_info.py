@@ -6,7 +6,20 @@ from typing import Any, Dict, Optional
 
 import litellm
 
+from agent.llm.config import ModelType
 from core.log import debug
+
+
+def model_types_for_mode(mode: str) -> list[str]:
+    """把 LiteLLM 元数据的接口模式映射到可执行的模型能力。"""
+    aliases = {
+        "completion": ModelType.CHAT, "responses": ModelType.CHAT,
+        "audio_transcription": ModelType.ASR, "audio_speech": ModelType.TTS,
+        "image_generation": ModelType.IMAGE_GEN,
+    }
+    if mode in aliases:
+        return [aliases[mode].value]
+    return [kind.value for kind in ModelType if kind.value == mode]
 
 
 def count_tokens(model: str, messages: list[dict]) -> int:

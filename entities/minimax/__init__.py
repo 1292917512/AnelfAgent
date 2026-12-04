@@ -45,6 +45,7 @@ from .ws_tts import MiniMaxWsTtsProvider  # noqa: E402
 
 register_configs_safe({"entity/minimax": {
     "minimax_image_model": {"default": "", "description": "组件直连图片模型；留空沿用 config.json 的 default_image_model"},
+    "minimax_image_protocol": {"default": "minimax", "description": "组件直连图片协议版本，可选 minimax_v1、minimax_v2 或兼容旧配置的 minimax"},
     "minimax_image_base_url": {"default": "", "description": "组件直连图片端点；留空按模型使用官方端点"},
     "minimax_image_timeout": {"default": 600.0, "description": "组件直连图片请求超时（秒）；模型管理调用使用模型自身 timeout",
                               "min": 1, "max": 3600},
@@ -54,6 +55,8 @@ register_configs_safe({"entity/minimax": {
 def register_components() -> None:
     """向各核心路由注册 MiniMax 组件（实体导入时调用；同名覆盖幂等）。"""
     register_image_adapter(MiniMaxImagesAdapter(), host_keywords=("minimaxi.com", "minimax.io", "minimax.cn"))
+    register_image_adapter(MiniMaxImagesAdapter("minimax_v1"))
+    register_image_adapter(MiniMaxImagesAdapter("minimax_v2"))
     register_visual_provider(MiniMaxVisualProvider())
     register_sound_provider(MiniMaxSoundProvider())
     register_retrieval_provider(MiniMaxSearchProvider())

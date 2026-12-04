@@ -7,7 +7,7 @@
 - name / priority：解析顺序（小值优先），首个 ``check_available()`` 通过的
   提供者承担调用——回退链由优先级链天然构成；
 - ``stream_synthesize``：文本 → PCM16 字节块异步流（低延迟管线逐块消费，
-  不做整段缓冲）；产出的实际采样率经返回流的 ``sample_rate`` 属性声明
+  文件型协议按句下载并读取音频）；产出的实际采样率经返回流的 ``sample_rate`` 属性声明
   （播放链负责重采样，提供者不必自行对齐）；
 - 配置自管：提供者自行读取自己的配置键，``check_available`` 即
   "配置/服务就绪"判定。
@@ -71,7 +71,7 @@ class TtsProvider(Protocol):
         voice: str = "",
         sample_rate: int = 24000,
     ) -> TtsStream:
-        """合成一句文本为 PCM16 字节块流（实现内不得做整段缓冲）。"""
+        """将一句文本合成为 PCM16 块流，按协议支持的粒度提供音频。"""
         ...
 
 
