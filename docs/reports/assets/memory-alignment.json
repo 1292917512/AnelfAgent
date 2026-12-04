@@ -1418,7 +1418,15 @@
     "minimax_cache_health": [
       "stable prefix: passed",
       "changing recall tail: passed"
-    ]
+    ],
+    "daily_instance": {
+      "updated_to": "ac48ff053c94441ffd6e1edcbab21b1766040983",
+      "restart_via_existing_supervisor": true,
+      "dashboard_http": 200,
+      "existing_listeners_restored": 2,
+      "deployed_frontend_built": true,
+      "default_rule_count": 15
+    }
   },
   "same_evidence_answer_control": {
     "model": "Qwen/Qwen3-30B-A3B-Instruct-2507",
@@ -1446,5 +1454,26 @@
         "answer": "灯塔站的读数探头每十四天校验一次。"
       }
     ]
-  }
+  },
+  "release_commit": "ac48ff053c94441ffd6e1edcbab21b1766040983",
+  "final_qwen_webui": [
+    {
+      "case_id": "03",
+      "question": "How often do the credentials for the test environment change?",
+      "model": "openai/Qwen/Qwen3-30B-A3B-Instruct-2507",
+      "jev": false,
+      "first_request_contains_interval_guidance": true,
+      "requests_until_delivery": 4,
+      "answer": "根据现有信息，无法确定测试环境的凭据更换频率。已知信息仅表明测试环境每天都会从头重建，但未提及凭据的具体更新周期。"
+    },
+    {
+      "case_id": "40",
+      "question": "灯塔站的读数探头多久校验一次？",
+      "model": "openai/Qwen/Qwen3-30B-A3B-Instruct-2507",
+      "jev": false,
+      "first_request_contains_interval_guidance": true,
+      "requests_until_delivery": 2,
+      "answer": "灯塔站的读数探头每十四天校验一次。"
+    }
+  ]
 }
