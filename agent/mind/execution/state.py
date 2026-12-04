@@ -134,5 +134,5 @@ class ExecutionContext:
     summary_only: bool = False
     skill_context: SkillTagContext | None = None
     attend_conversations: bool = False
-    # 当前会话的图片载荷已被端点拒绝；保留完整执行链，但后续发送副本不再携带图片块
-    vision_transport_degraded: bool = False
+    # 每个模型在本次执行中拒绝的图片引用；新图片和切换后的模型仍可使用视觉。
+    rejected_image_inputs: dict[str, set[str]] = field(default_factory=dict)

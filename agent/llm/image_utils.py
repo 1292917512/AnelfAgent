@@ -64,6 +64,28 @@ _MAX_IMAGE_DOWNLOAD_BYTES = 32 * 1024 * 1024   # 图片 32MB
 _MAX_VIDEO_DOWNLOAD_BYTES = 256 * 1024 * 1024  # 视频 256MB
 
 
+def is_corrupt_inline_image(source: str) -> bool:
+    """供应商拒绝多图请求后，离线检查常见内联图片能否通过容器校验。"""
+    if not source.startswith(("data:image/png;base64,", "data:image/jpeg;base64,",
+                              "data:image/webp;base64,", "data:image/gif;base64,")):
+        return False
+    if len(source) > (_MAX_IMAGE_DOWNLOAD_BYTES + 2) // 3 * 4 + 32:
+        return False
+    try:
+        from PIL import Image
+
+        raw = base64.b64decode(source.split(",", 1)[1])
+        with Image.open(io.BytesIO(raw)) as image:
+            image.verify()
+    except (OSError, ValueError, SyntaxError, EOFError):
+        return True
+    except Exception as exc:
+        # 解码器限制等不能证明内容损坏，交由端点处理。
+        from core.log import log
+        log(f"图片容器校验不可用: {type(exc).__name__}", "DEBUG", tag="媒体")
+    return False
+
+
 async def download_image_to_base64(url: str, timeout: float = 30.0) -> Optional[ImageContent]:
     """在总时限和体积上限内流式下载图片，失败返回 None。"""
 

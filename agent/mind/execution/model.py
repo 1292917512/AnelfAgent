@@ -1,25 +1,26 @@
 """单轮模型调用、中断与失败恢复。
 
 Model Experience:
-- 模型看到什么：图片载荷解析失败时先尝试兼容的图片块形态，仍失败则看到完整
-  的文字工具回执和明确的视觉不可用说明，不会收到损坏图片。
-- token 影响：最多增加一次兼容载荷请求和一次文字证据请求；成功后沿用当前轮结果，
-  不额外复制整段 transcript。
-- 缓存影响：恢复只作用于请求副本和动态执行尾部，稳定前缀与完整执行记录不改写。
+- 模型看到什么：可用图片与文字证据继续参与决策，未投送的原图在原位置标明。
+- token 影响：定位坏图后可重试其余图，再按需尝试兼容格式和文字证据，各一次。
+- 缓存影响：只规整模型拒绝的请求输入，保留完整执行记录和无关前缀。
 """
 
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Dict, List, Optional
 
 from agent.llm import LLMCallAborted
 from agent.llm.image_recovery import (
     alternate_image_url_format,
+    image_input_sources,
     is_image_input_error,
     strip_image_inputs_for_recovery,
 )
+from agent.llm.image_utils import is_corrupt_inline_image
 from agent.mind.execution.compression import _handle_overflow
 from agent.mind.execution.state import ExecutionContext, RoundState
 from agent.mind.execution.tool_execution import _await_with_abort, _EarlyToolRunner
@@ -27,7 +28,6 @@ from core.log import log
 
 if TYPE_CHECKING:
     from agent.llm import ChatResult
-    from agent.messages import Everything
 
 
 def _streaming_enabled() -> bool:
@@ -77,54 +77,35 @@ def _record_llm_timeout(ctx: ExecutionContext, state: RoundState) -> None:
 
 
 async def _recover_image_input_error(
-        ctx: ExecutionContext,
-        state: RoundState,
-        messages: List[Dict],
-        tools: Optional[list[dict]],
-        anything: Optional["Everything"],
-        *,
-        tool_choice: Optional[str],
-        options: Optional[Dict],
-        stream: bool,
-        on_tool_call_ready: Optional[object],
-) -> "ChatResult":
-    """对图片载荷解析失败做一次格式切换，再退到文字证据请求。"""
-    mind = ctx.mind
-    alternate = alternate_image_url_format(messages)
+        original: List[Dict],
+        request: List[Dict],
+        rejected: set[str],
+        invoke: Callable[[List[Dict]], Awaitable[ChatResult]],
+) -> tuple[ChatResult, str]:
+    """在原消息上构建有限的恢复请求，复用第一次成功的模型响应。"""
+    sources = image_input_sources(request)
+    candidates: list[tuple[list[dict], str]] = []
+    if len(sources) > 1:
+        damaged = await asyncio.to_thread(lambda: {s for s in sources if is_corrupt_inline_image(s)})
+        if damaged:
+            rejected.update(damaged)
+            request = strip_image_inputs_for_recovery(original, rejected)
+            if sources - damaged:
+                candidates.append((request, "已隔离损坏图片，保留其余图片继续"))
+    alternate = alternate_image_url_format(request)
     if alternate is not None:
+        candidates.append((alternate, "图片载荷已切换兼容格式继续"))
+    for candidate, detail in candidates:
         try:
-            result = await mind.model_invoker.invoke(
-                alternate, tools, anything,
-                tool_choice=tool_choice, options=options, stream=stream,
-                purpose=ctx.mode.value,
-                on_delta=ctx.delta_emitter, on_tool_call_ready=on_tool_call_ready,
-                abort_event=ctx.abort_event,
-            )
-            ctx.execution_steps.append(
-                f"→ 第{state.iteration + 1}轮: 图片载荷解析失败，已切换兼容图片块格式继续"
-            )
-            log("图片载荷解析失败，切换嵌套/扁平 image_url 格式后恢复", "WARNING", tag="模型")
-            return result
+            return await invoke(candidate), detail
+        except (LLMCallAborted, asyncio.TimeoutError):
+            raise
         except Exception as exc:
-            if not is_image_input_error(exc, alternate):
+            if not is_image_input_error(exc, candidate):
                 raise
-            log("兼容图片块格式仍被端点拒绝，转入文字证据恢复", "WARNING", tag="模型")
-
-    # 只在当前执行上下文内降级；原始 base/tool chain 保持完整，供续跑和审计使用。
-    ctx.vision_transport_degraded = True
-    recovery_messages = strip_image_inputs_for_recovery(messages)
-    result = await mind.model_invoker.invoke(
-        recovery_messages, tools, anything,
-        tool_choice=tool_choice, options=options, stream=stream,
-        purpose=ctx.mode.value,
-        on_delta=ctx.delta_emitter, on_tool_call_ready=on_tool_call_ready,
-        abort_event=ctx.abort_event,
-    )
-    ctx.execution_steps.append(
-        f"→ 第{state.iteration + 1}轮: 图片解析无法恢复，已保留工具文字证据并继续收束"
-    )
-    log("图片载荷解析无法恢复，已保留完整执行链并使用文字证据继续", "WARNING", tag="模型")
-    return result
+    rejected.update(sources)
+    result = await invoke(strip_image_inputs_for_recovery(original, rejected))
+    return result, "图片解析无法恢复，已保留工具文字证据继续"
 
 
 async def _invoke_llm_round(
@@ -143,9 +124,13 @@ async def _invoke_llm_round(
     on_tool_call_ready = early_runner.submit if early_runner is not None else None
     from agent.skills.execution import observe_messages
     observe_messages(llm_messages)
-    try:
+    model_name = getattr(getattr(mind.models.llm, "config", None), "name", "")
+    rejected = ctx.rejected_image_inputs.get(model_name)
+    request = strip_image_inputs_for_recovery(llm_messages, rejected) if rejected else llm_messages
+
+    async def invoke(messages: List[Dict]) -> ChatResult:
         return await mind.model_invoker.invoke(
-            llm_messages, ctx.active_tools or None, ctx.anything,
+            messages, ctx.active_tools or None, ctx.anything,
             tool_choice="required" if require_tools else None,
             options=ctx.options,
             purpose=ctx.mode.value,
@@ -154,6 +139,21 @@ async def _invoke_llm_round(
             on_tool_call_ready=on_tool_call_ready,
             abort_event=ctx.abort_event,
         )
+
+    try:
+        try:
+            return await invoke(request)
+        except (LLMCallAborted, asyncio.TimeoutError):
+            raise
+        except Exception as exc:
+            if not is_image_input_error(exc, request):
+                raise
+        result, detail = await _recover_image_input_error(
+            llm_messages, request, ctx.rejected_image_inputs.setdefault(model_name, set()), invoke,
+        )
+        ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮: {detail}")
+        log(detail, "WARNING", tag="模型")
+        return result
     except LLMCallAborted:
         _record_llm_abort(ctx, state, early_runner)
         return None
@@ -161,26 +161,8 @@ async def _invoke_llm_round(
         _record_llm_timeout(ctx, state)
         return None
     except Exception as exc:
-        if not ctx.vision_transport_degraded and is_image_input_error(exc, llm_messages):
-            try:
-                return await _recover_image_input_error(
-                    ctx, state, llm_messages, ctx.active_tools or None, ctx.anything,
-                    tool_choice="required" if require_tools else None,
-                    options=ctx.options, stream=_streaming_enabled(),
-                    on_tool_call_ready=on_tool_call_ready,
-                )
-            except LLMCallAborted:
-                _record_llm_abort(ctx, state, early_runner)
-                return None
-            except asyncio.TimeoutError:
-                _record_llm_timeout(ctx, state)
-                return None
-            except Exception as recovery_exc:
-                # 恢复请求若又遇到上下文超限/网络等真实故障，继续走既有
-                # overflow 处理；不会把图片解析错误误吞成成功。
-                exc = recovery_exc
         # 上下文超限：立即压缩后重试（连续压缩无效时放弃，防止死循环）
         handled, aborted = await _await_with_abort(_handle_overflow(ctx, state, exc), ctx.abort_event)
         if aborted or handled:
             return None
-        raise exc
+        raise
