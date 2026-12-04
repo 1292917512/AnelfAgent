@@ -1,5 +1,7 @@
 """原生实时语音三方言 — OpenAI Realtime / Gemini Live / 千问实时语音客户端。"""
 
+from typing import Protocol
+
 from agent.realtime.native.base import (
     NativeEvent,
     NativeRealtimeClient,
@@ -12,6 +14,7 @@ from core.config import get_config
 
 __all__ = [
     "GeminiLiveClient",
+    "NATIVE_CLIENTS",
     "NativeEvent",
     "NativeRealtimeClient",
     "OpenAiRealtimeClient",
@@ -21,7 +24,16 @@ __all__ = [
 ]
 
 
-NATIVE_CLIENTS = {
+class _NativeClientFactory(Protocol):
+    """已注册方言提供默认模型，并以统一的会话参数构建客户端。"""
+
+    @property
+    def default_model(self) -> str: ...
+
+    def __call__(self, *, model: str, voice: str, instructions: str, ws_base: str) -> NativeRealtimeClient: ...
+
+
+NATIVE_CLIENTS: dict[str, _NativeClientFactory] = {
     "openai": OpenAiRealtimeClient,
     "gemini": GeminiLiveClient,
     "qwen": QwenRealtimeClient,
