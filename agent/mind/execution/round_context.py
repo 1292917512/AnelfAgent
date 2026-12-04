@@ -138,6 +138,11 @@ async def prepare_round_context(
     llm_messages = (
         ctx.base_messages + ctx.tool_chain + provider_msgs + [exec_context]
     )
+    if ctx.vision_transport_degraded:
+        from agent.llm.image_recovery import strip_image_inputs_for_recovery
+        # 仅规整发送副本；ctx.base_messages/tool_chain 仍保留完整原图与工具回执，
+        # 以便模型恢复、续跑和审计不丢证据。
+        llm_messages = strip_image_inputs_for_recovery(llm_messages)
     deep_probe_hub.acknowledge_base(ctx.current_scope, llm_messages)
     from agent.context.observation import emit_recollection_update
     state.observed_recollection = await emit_recollection_update(provider_msgs, state.observed_recollection)

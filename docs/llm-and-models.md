@@ -169,7 +169,8 @@ Responses 返回 `reasoning` item 时，当前执行链保留同一响应的全�
 
 | 机制 | 位置 | 说明 |
 |------|------|------|
-| 错误分类 | `agent/llm/resilience/classifier.py` | rate_limit/context_overflow/auth/not_found 等分类驱动重试/压缩/回退策略 |
+| 错误分类 | `agent/llm/resilience/classifier.py` | rate_limit/context_overflow/auth/not_found 等分类驱动重试/压缩/回退策略；账户级配额耗尽（如 `Token Plan` / `usage limit`）不做无效退避，直接进入候选回退 |
+| 图片载荷解析恢复 | `agent/llm/image_recovery.py` + `agent/mind/execution/model.py` | 供应商拒绝图片格式时先切换嵌套/扁平 `image_url`，仍失败则只在发送副本中去图并保留工具文字证据；原始执行链不丢失，恢复失败才传播真实模型错误 |
 | 自适应退避 | `agent/llm/retry.py`（jittered_backoff） | 指数退避 + 抖动 |
 | Retry-After 采信 | `retry.py::parse_retry_after` | litellm RateLimitError 携带 headers；支持秒数/HTTP 日期/毫秒变体。退避取 max(服务端指令, 本地抖动指数)；服务端要求 >60s（`RETRY_AFTER_WAIT_CAP`）视为本轮放弃当前候选转回退链 |
 | 回退候选消息适配 | `llm_manager._messages_for_candidate` | Anthropic 线产生的协议专属字段（缓存断点 + 签名思考块）回退到 OpenAI 兼容端点时全剥（零拷贝快径，无字段原样返回、非破坏副本）；**reasoning_details 是 OpenRouter 风格字段不在剥离列**（DeepSeek 工具轮回放必需） |

@@ -63,6 +63,9 @@ _RATE_LIMIT_PATTERNS = (
 _ACCOUNT_QUOTA_PATTERNS = (
     "insufficient_quota", "exceeded your current quota", "billing",
     "credit balance", "account quota", "quota has been exhausted",
+    # MiniMax / 国内网关可能把账户额度耗尽写成 Token Plan 用量上限，
+    # 这类失败不会因短暂退避而恢复，应直接进入候选回退。
+    "token plan", "usage limit", "usage upper limit", "用量上限",
 )
 
 _OVERLOADED_PATTERNS = (

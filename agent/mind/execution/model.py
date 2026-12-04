@@ -1,4 +1,12 @@
-"""单轮模型调用、中断与失败恢复。"""
+"""单轮模型调用、中断与失败恢复。
+
+Model Experience:
+- 模型看到什么：图片载荷解析失败时先尝试兼容的图片块形态，仍失败则看到完整
+  的文字工具回执和明确的视觉不可用说明，不会收到损坏图片。
+- token 影响：最多增加一次兼容载荷请求和一次文字证据请求；成功后沿用当前轮结果，
+  不额外复制整段 transcript。
+- 缓存影响：恢复只作用于请求副本和动态执行尾部，稳定前缀与完整执行记录不改写。
+"""
 
 
 from __future__ import annotations
@@ -7,6 +15,11 @@ import asyncio
 from typing import TYPE_CHECKING, Dict, List, Optional
 
 from agent.llm import LLMCallAborted
+from agent.llm.image_recovery import (
+    alternate_image_url_format,
+    is_image_input_error,
+    strip_image_inputs_for_recovery,
+)
 from agent.mind.execution.compression import _handle_overflow
 from agent.mind.execution.state import ExecutionContext, RoundState
 from agent.mind.execution.tool_execution import _await_with_abort, _EarlyToolRunner
@@ -14,6 +27,7 @@ from core.log import log
 
 if TYPE_CHECKING:
     from agent.llm import ChatResult
+    from agent.messages import Everything
 
 
 def _streaming_enabled() -> bool:
@@ -35,6 +49,57 @@ _PROMPT_TIMEOUT = (
     "2. 调用 end_reply 结束本轮\n"
     "请立即做出选择，不要重复刚才超时的操作。"
 )
+
+
+async def _recover_image_input_error(
+        ctx: ExecutionContext,
+        state: RoundState,
+        messages: List[Dict],
+        tools: Optional[list[dict]],
+        anything: Optional["Everything"],
+        *,
+        tool_choice: Optional[str],
+        options: Optional[Dict],
+        stream: bool,
+        on_tool_call_ready: Optional[object],
+) -> "ChatResult":
+    """对图片载荷解析失败做一次格式切换，再退到文字证据请求。"""
+    mind = ctx.mind
+    alternate = alternate_image_url_format(messages)
+    if alternate is not None:
+        try:
+            result = await mind.model_invoker.invoke(
+                alternate, tools, anything,
+                tool_choice=tool_choice, options=options, stream=stream,
+                purpose=ctx.mode.value,
+                on_delta=ctx.delta_emitter, on_tool_call_ready=on_tool_call_ready,
+                abort_event=ctx.abort_event,
+            )
+            ctx.execution_steps.append(
+                f"→ 第{state.iteration + 1}轮: 图片载荷解析失败，已切换兼容图片块格式继续"
+            )
+            log("图片载荷解析失败，切换嵌套/扁平 image_url 格式后恢复", "WARNING", tag="模型")
+            return result
+        except Exception as exc:
+            if not is_image_input_error(exc, alternate):
+                raise
+            log("兼容图片块格式仍被端点拒绝，转入文字证据恢复", "WARNING", tag="模型")
+
+    # 只在当前执行上下文内降级；原始 base/tool chain 保持完整，供续跑和审计使用。
+    ctx.vision_transport_degraded = True
+    recovery_messages = strip_image_inputs_for_recovery(messages)
+    result = await mind.model_invoker.invoke(
+        recovery_messages, tools, anything,
+        tool_choice=tool_choice, options=options, stream=stream,
+        purpose=ctx.mode.value,
+        on_delta=ctx.delta_emitter, on_tool_call_ready=on_tool_call_ready,
+        abort_event=ctx.abort_event,
+    )
+    ctx.execution_steps.append(
+        f"→ 第{state.iteration + 1}轮: 图片解析无法恢复，已保留工具文字证据并继续收束"
+    )
+    log("图片载荷解析无法恢复，已保留完整执行链并使用文字证据继续", "WARNING", tag="模型")
+    return result
 
 
 async def _invoke_llm_round(
@@ -82,6 +147,18 @@ async def _invoke_llm_round(
         state.iteration += 1
         return None
     except Exception as exc:
+        if not ctx.vision_transport_degraded and is_image_input_error(exc, llm_messages):
+            try:
+                return await _recover_image_input_error(
+                    ctx, state, llm_messages, ctx.active_tools or None, ctx.anything,
+                    tool_choice="required" if require_tools else None,
+                    options=ctx.options, stream=_streaming_enabled(),
+                    on_tool_call_ready=on_tool_call_ready,
+                )
+            except Exception as recovery_exc:
+                # 恢复请求若又遇到上下文超限/网络等真实故障，继续走既有
+                # overflow 处理；不会把图片解析错误误吞成成功。
+                exc = recovery_exc
         # 上下文超限：立即压缩后重试（连续压缩无效时放弃，防止死循环）
         handled, aborted = await _await_with_abort(_handle_overflow(ctx, state, exc), ctx.abort_event)
         if aborted or handled:

@@ -61,6 +61,31 @@ async def test_primary_retries_then_succeeds(
 
 
 @pytest.mark.asyncio
+async def test_account_token_plan_limit_does_not_retry(
+    tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """账户额度耗尽应直接结束当前候选，不等待无效退避。"""
+    manager = LLMManager(str(tmp_path / "llm.json"))
+    primary = _client("primary")
+    primary.chat = AsyncMock(side_effect=litellm.RateLimitError(
+        "Token Plan usage limit reached", model="primary-model", llm_provider="openai",
+    ))
+    sleep = AsyncMock()
+    monkeypatch.setattr("agent.llm.llm_manager.asyncio.sleep", sleep)
+
+    with pytest.raises(litellm.RateLimitError):
+        await manager.chat_with_fallback(
+            [{"role": "user", "content": "hello"}],
+            client=primary,
+            max_retries=2,
+            timeout=10,
+        )
+
+    assert primary.chat.await_count == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_timeout_cancels_underlying_chat(tmp_path) -> None:
     manager = LLMManager(str(tmp_path / "llm.json"))
     # 单次尝试上限取 min(调用方 timeout, 客户端 timeout)，用小值让 wait_for 立即触发取消

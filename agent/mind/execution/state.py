@@ -134,3 +134,5 @@ class ExecutionContext:
     summary_only: bool = False
     skill_context: SkillTagContext | None = None
     attend_conversations: bool = False
+    # 当前会话的图片载荷已被端点拒绝；保留完整执行链，但后续发送副本不再携带图片块
+    vision_transport_degraded: bool = False
