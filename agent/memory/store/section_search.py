@@ -14,6 +14,7 @@ from core.text_passage import select_passage
 
 from ..note_references import Reference, note_citations
 from ..note_snapshots import snapshot
+from ..topic_conclusions import ConclusionPassage, mask_conclusions, topic_path
 from .tokenizer import tokenize_for_query
 
 
@@ -32,18 +33,20 @@ def section_passages(root: Path, rows: list[dict[str, Any]], query: str) -> list
             body = note.sections[start].rstrip("\n")
             if not body or note.revision != row["revision"]:
                 continue
-            passage = select_passage(body, terms)
-            refs = [ref for item in note_citations(body) if (ref := Reference.parse(item.target))]
+            text, claims = mask_conclusions(path, body, start)
+            passage = select_passage(text, terms)
+            refs = [ref for item in note_citations(body, topic=topic_path(path)) if (ref := Reference.parse(item.target))]
             provenance: dict[str, Any] = {"note_section_line": start, "note_heading": row["heading"]}
             files = list(dict.fromkeys(ref.key for ref in refs if ref.kind == "file"))
             if files:
                 provenance["file_references"] = files[:2]
             folded = body.casefold()
             found.append({"id": f"{path}#L{start}", "path": path,
-                          "start_line": start + body.count("\n", 0, passage.start),
-                          "end_line": start + body.count("\n", 0, max(passage.start, passage.end - 1)),
+                          "start_line": start + text.count("\n", 0, passage.start),
+                          "end_line": start + text.count("\n", 0, max(passage.start, passage.end - 1)),
                           "snippet": passage.text, "note_signature": note.signature, "provenance": provenance,
                           "note_references": tuple(dict.fromkeys(int(ref.parts[0]) for ref in refs if ref.kind == "memory"))[:4],
+                          "note_conclusion": ConclusionPassage.select(passage.text, claims),
                           "tags": list(dict.fromkeys(ref.parts[0] for ref in refs if ref.kind == "tag")),
                           "score": 1 + sum(word in folded for word in terms)})
     return found

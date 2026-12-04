@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import TextIO
 
 from .memory_utils import file_index_hash, is_indexable_file
-from .note_references import HEADING, markdown_lines
+from .note_markdown import HEADING, markdown_lines
+from .topic_conclusions import ConclusionPassage, mask_conclusions
 
 
 @dataclass
@@ -19,6 +20,7 @@ class NoteSnapshot:
     excerpt: str
     signature: tuple[int, int, int, int, int]
     sections: dict[int, str] = field(default_factory=dict)
+    conclusion: ConclusionPassage | None = None
 
 
 def _sections(stream: TextIO, selected: dict[int, str]) -> Iterator[str]:
@@ -44,6 +46,7 @@ def snapshot(root: Path | None, key: str, sections: tuple[int, ...] = ()) -> Not
             return None
         first = path.stat()
         selected = dict.fromkeys(sections, "")
+        conclusion = None
         with path.open(encoding="utf-8") as stream:
             if not os.path.samestat(first, os.fstat(stream.fileno())):
                 return None
@@ -52,12 +55,14 @@ def snapshot(root: Path | None, key: str, sections: tuple[int, ...] = ()) -> Not
                 revision = file_index_hash(_sections(stream, selected))
             else:
                 head = stream.read(65536)
-                excerpt = head[:500]
+                masked, claims = mask_conclusions(key, head)
+                excerpt = masked[:500]
+                conclusion = ConclusionPassage.select(excerpt, claims)
                 revision = file_index_hash(chain((head,), iter(lambda: stream.read(65536), "")))
         after = path.stat()
         signature = (first.st_dev, first.st_ino, first.st_size, first.st_mtime_ns, first.st_ctime_ns)
         if signature != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             return None
-        return NoteSnapshot(revision, excerpt, signature, selected)
+        return NoteSnapshot(revision, excerpt, signature, selected, conclusion)
     except (OSError, UnicodeError, RuntimeError, ValueError):
         return None

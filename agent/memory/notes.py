@@ -35,6 +35,7 @@ from core.tool_registry import activate_group, deferred_tool
 from .memory_utils import list_memory_md_files
 from .note_directory import note_directory
 from .recall_policy import reference_note_dirs
+from .topic_conclusions import mask_conclusions, parse_pins, replace_conclusion, source_versions, topic_path
 
 EntityRegistry.register_group_order("notes", 12)
 
@@ -427,6 +428,13 @@ def _atomic_write(target: Path, content: str) -> None:
     """原子写入文件并调度该文件的 chunks 增量重新索引。"""
     from core.file_utils import atomic_write_text
 
+    if "（待核原件 " in content and target.is_file():
+        key = "memory/" + target.resolve().relative_to(get_memory_dir().resolve()).as_posix()
+        if topic_path(key):
+            _, claims = mask_conclusions(key, target.read_text(encoding="utf-8"))
+            lines = set(content.splitlines())
+            if any(claim.pointer in lines for claim in claims):
+                raise ValueError("待核行是查阅提示；请保留原稿，用 write_section 的 evidence 更新该行")
     atomic_write_text(target, content)
     _schedule_file_resync(target)
 
@@ -565,6 +573,10 @@ def read_note_snapshot(file_path: str) -> tuple[str, str]:
     return _note_snapshot(resolve_memory_file(file_path))
 
 
+def _note_key(file_path: str) -> str:
+    return "memory/" + resolve_memory_file(file_path).relative_to(get_memory_dir().resolve()).as_posix()
+
+
 def _check_note_revision(target: Path, current: str, expected: str | None) -> None:
     if expected is not None and current != expected:
         raise NoteConflict(f"{target.name} 已发生变化，请保留草稿并重新读取")
@@ -606,12 +618,15 @@ def write_memory_file(file_path: str, content: str) -> int:
     return content.count("\n") + 1
 
 
-def write_note_snapshot(file_path: str, content: str, *, expected_revision: str | None = None) -> str:
+def write_note_snapshot(file_path: str, content: str, *, expected_revision: str | None = None,
+                        only_if_changed: bool = False) -> str:
     """在同一临界区核对所见修订、保护受管块并提交新正文，返回写入的修订。"""
     target = resolve_memory_file(file_path)
     with _note_write_guard(target):
         existing, revision = _note_snapshot(target)
         _check_note_revision(target, revision, expected_revision)
+        if only_if_changed and content == existing:
+            return revision
         _assert_managed_blocks_intact(existing, content)
         _atomic_write(target, content)
         return _note_revision(target, content.encode("utf-8"))
@@ -760,7 +775,7 @@ def read_section_content(file_path: str, heading: str) -> dict:
     target = resolve_memory_file(file_path)
     if not target.exists():
         raise FileNotFoundError(f"{file_path} 不存在")
-    file_content = target.read_text(encoding="utf-8")
+    file_content, revision = _note_snapshot(target)
     sections = _parse_sections(file_content)
     sec, count = _find_section(sections, heading)
     if sec is None:
@@ -778,13 +793,15 @@ def read_section_content(file_path: str, heading: str) -> dict:
         "content": body,
         "view": view,
     }
+    if topic_path(file_path):
+        result["revision"] = revision
     if count > 1:
         result["hint"] = f"存在 {count} 个同名段落，当前为第 1 个"
     return result
 
 
 def write_section_content(
-    file_path: str, heading: str, content: str, after: str = ""
+    file_path: str, heading: str, content: str, after: str = "", *, expected_revision: str | None = None
 ) -> dict:
     """替换或创建指定标题段落的内容。
 
@@ -795,7 +812,8 @@ def write_section_content(
     with _note_write_guard(target):
         if not target.exists():
             raise FileNotFoundError(f"{file_path} 不存在")
-        file_content = target.read_text(encoding="utf-8")
+        file_content, revision = _note_snapshot(target)
+        _check_note_revision(target, revision, expected_revision)
         sections = _parse_sections(file_content)
         lines = file_content.splitlines(keepends=True)
         sec, count = _find_section(sections, heading)
@@ -1103,6 +1121,27 @@ async def list_memory_files() -> str:
 async def _note_read_result(payload: dict[str, Any], start: int, end: int) -> str:
     """向主动读取的便签补充可打开的原件，导航不可用时仍交付原文。"""
     content = payload["content"]
+    if "revision" in payload:
+        payload["conclusion_edit"] = "需维护常用结论时，write_section 传 evidence（mem:ID@v版本）和本便签 revision 作为 expected_revision，仅更新结论行。"
+    first = start + int("heading" in payload)
+    masked, claims = mask_conclusions(payload["path"], content, first)
+    if claims:
+        from .tools import memory_tools_port
+
+        deps = memory_tools_port.get() if memory_tools_port.bound else None
+        versions = await source_versions(deps.store.references if deps else None, claims)
+        stale = {c.line for c in claims if not c.current(versions)}
+        payload["conclusions"] = [c.evidence_status(versions) for c in claims]
+        if stale:
+            safe_lines = masked.split("\n")
+            content = "\n".join(safe_lines[i] if first + i in stale else line
+                                for i, line in enumerate(content.split("\n")))
+            payload["content"] = content
+            view = payload["heading"] + "\n" + content if "heading" in payload else content
+            payload["view"] = _with_line_numbers(view, start)
+            payload["review_hint"] = ("这是当前主库的核验结果。只问状态，凭 evidence 直接作答。"
+                                      "unavailable_for_public_conclusion 表示该依据当前不能用于共享专题，"
+                                      "其内容、原因及是否仍存均不据此推断或披露。主动维护另核公开原件后再更新。")
     if any(marker in content for marker in ("](anelf-ref:", "](./", "[file:", "[skill:")):
         from core.conversation_scope import current_scope
 
@@ -1159,9 +1198,15 @@ async def _tool_read_memory_file(
             file_path=file_path,
         )
     try:
-        content = read_memory_file(file_path)
+        file_path = _note_key(file_path)
+        meta = {}
+        if topic_path(file_path):
+            content, revision = read_note_snapshot(file_path)
+            meta["revision"] = revision
+        else:
+            content = read_memory_file(file_path)
         if not content:
-            return json.dumps({"content": "", "message": f"{file_path} 为空或不存在"}, ensure_ascii=False)
+            return json.dumps({**meta, "content": "", "message": f"{file_path} 为空或不存在"}, ensure_ascii=False)
         lines = content.splitlines()
         total = len(lines)
         if not (offset or limit or tail_lines):
@@ -1173,7 +1218,7 @@ async def _tool_read_memory_file(
                     hint="用 offset/limit 分段读取，或 tail_lines 取尾部（如 tail_lines=50）",
                     total_lines=total,
                 )
-            return await _note_read_result({"path": file_path, "total_lines": total,
+            return await _note_read_result({**meta, "path": file_path, "total_lines": total,
                                             "content": content, "view": _with_line_numbers(content)}, 1, total)
         keep_tail = tail_lines > 0
         if keep_tail:
@@ -1197,6 +1242,7 @@ async def _tool_read_memory_file(
         if keep_tail:
             start += dropped
         payload: Dict[str, Any] = {
+            **meta,
             "path": file_path, "total_lines": total,
             "offset": start, "limit": len(window),
             "content": "\n".join(window),
@@ -1409,45 +1455,71 @@ async def _tool_read_section(file_path: str, heading: str) -> str:
         heading: Markdown 标题全文（含 # 号），如 '## 待办事项'
     """
     try:
+        file_path = _note_key(file_path)
         result = read_section_content(file_path, heading)
         return await _note_read_result({"ok": True, "path": file_path, **result}, result["start_line"], result["end_line"])
     except Exception as e:
         return error_from_exception(e, action="读取段落")
 
 
+async def _write_topic_conclusion(file_path: str, heading: str, conclusion: str, evidence: str,
+                                 expected_revision: str) -> dict[str, Any]:
+    """在所见便签和公开依据的同一修订上更新工作结论。"""
+    from .tools import memory_tools_port
+
+    key = _note_key(file_path)
+    if not topic_path(key):
+        raise ValueError("工作结论只用于 topics/ 和 projects/ 专题便签")
+    content, revision = read_note_snapshot(key)
+    _check_note_revision(resolve_memory_file(key), revision, expected_revision)
+    statement = conclusion.strip()
+    pins = parse_pins(evidence)
+    if not statement and evidence.strip():
+        raise ValueError("撤下结论时依据也应留空")
+    updated = replace_conclusion(content, heading, statement, evidence.strip())
+    if statement and not memory_tools_port.bound:
+        raise ValueError("记忆库未就绪，请稍后核对原件")
+    guard = memory_tools_port.get().store.references.guard_fact_versions(dict(pins)) if statement else contextlib.nullcontext()
+    async with guard:
+        revision = write_note_snapshot(key, updated, expected_revision=revision, only_if_changed=True)
+    return {"action": "conclusion", "heading": heading, "revision": revision, "changed": updated != content}
+
+
 @deferred_tool(
     name="write_section", path_resolver=resolve_memory_file,
     group="notes", tags=["always", "core", "heartbeat"], source="mind.notes",
     description=(
-        "替换或创建 MD 便签文件中指定标题段落的内容。"
-        "heading 存在时：替换该段落的 body（标题行自动保留），content 为新的段落内容。"
-        "heading 不存在时：创建新段落，after 指定插入位置（在该标题段落之后），"
-        "after 为空则追加到文件末尾。"
-        "content 为空字符串时，段落变为只有标题行（用于清空段落内容）。"
+        "按完整 Markdown 标题替换或新建便签段落，after 指定新段落位置。"
+        "保存常用专题结论时，传 evidence 和所见便签 expected_revision，只更新该小节的结论行，保留手写正文和子标题。"
     ),
 )
 async def _tool_write_section(
-    file_path: str, heading: str, content: str, after: str = ""
+    file_path: str, heading: str, content: str, after: str = "",
+    evidence: str | None = None, expected_revision: str | None = None,
 ) -> str:
-    """替换或创建指定标题段落的内容。
+    """替换指定段落，或仅维护其版本化工作结论。
 
     Args:
-        file_path: 文件路径，如 memory/memory.md
-        heading: Markdown 标题全文（含 # 号），如 '## 待办事项'
-        content: 段落的新内容（不含标题行，标题行自动保留/生成）
-        after: 新建段落时的插入锚点标题（仅 heading 不存在时生效），为空则追加到文件末尾
+        file_path: 便签路径；工作结论限 memory/topics/ 和 memory/projects/。
+        heading: 包含 # 的完整标题。
+        content: 段落正文；维护结论时为一行结论。
+        after: 普通新段落的插入锚点，默认为文件末尾。
+        evidence: 维护结论时传一至四个已核对的 mem:ID@v版本，以空格分隔；与 content 同时留空可撤下该行。
+        expected_revision: read_memory_file 或 read_section 所见的便签修订，维护结论时必填。
     """
     try:
-        result = write_section_content(file_path, heading, content, after)
+        if evidence is not None:
+            if not expected_revision or after:
+                raise ValueError("请提供所见便签的 expected_revision，并以 heading 定位工作结论")
+            result = await _write_topic_conclusion(file_path, heading, content, evidence, expected_revision)
+            return json.dumps({"ok": True, "path": file_path, **result}, ensure_ascii=False)
+        result = write_section_content(file_path, heading, content, after, expected_revision=expected_revision)
         action = "替换" if result["action"] == "replaced" else "创建"
         log(f"记忆段落{action}: {file_path} [{heading}] -> 共 {result['total_lines']} 行", tag="思维")
         msg = f"段落 {heading} 已{action}（当前共 {result['total_lines']} 行）"
-        return json.dumps(
-            {"ok": True, "path": file_path, **result, "message": msg},
-            ensure_ascii=False,
-        )
-    except Exception as e:
-        return error_from_exception(e, action="写入段落")
+        return json.dumps({"ok": True, "path": file_path, **result, "message": msg}, ensure_ascii=False)
+    except Exception as exc:
+        return error_from_exception(exc, action="写入段落")
 
 
 @deferred_tool(

@@ -20,6 +20,7 @@ from .embedding import Embedder
 from .memory_store import MemoryStore
 from .memory_utils import file_index_hash, hash_text, is_indexable_file, list_indexable_files, pack_embedding
 from .note_references import note_citations
+from .topic_conclusions import topic_path
 
 # 分块参数（参考 OpenClaw 默认值）
 DEFAULT_CHUNK_TOKENS = 400
@@ -166,7 +167,8 @@ async def index_single_file(
             existing = await store.get_file(rel_path)
             if existing and existing["hash"] == file_hash:
                 if is_note and existing.get("link_revision") != file_hash:
-                    await store.references.reindex_note(rel_path, file_hash, await asyncio.to_thread(note_citations, content))
+                    await store.references.reindex_note(rel_path, file_hash, await asyncio.to_thread(
+                        note_citations, content, topic=topic_path(rel_path)))
                 return 0
 
         chunks = await asyncio.to_thread(chunk_markdown, content)
@@ -199,7 +201,7 @@ async def index_single_file(
         if (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (
                 current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns):
             raise OSError(f"索引准备期间文件发生变化: {file_path.name}")
-        links = await asyncio.to_thread(note_citations, content) if is_note else None
+        links = await asyncio.to_thread(note_citations, content, topic=topic_path(rel_path)) if is_note else None
         written = await store.replace_file_index(rel_path, file_hash, stat.st_mtime_ns, stat.st_size, chunk_dicts, links)
         log(f"📄 索引文件: {rel_path} → {written} chunks", tag="思维")
         return written

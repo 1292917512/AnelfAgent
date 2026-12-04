@@ -59,6 +59,8 @@ async def review_note_references(nav: MemoryNavigation, limit: int = 16) -> None
         return
     verified = await asyncio.to_thread(verified_notes, nav.store.notes_root, batch)
     current = {row["cursor"] for row in verified}
+    pinned = {int(row["target"][4:]) for row in verified if row["source_version"] and row["target"].startswith("mem:")}
+    versions = await nav.store.references.public_fact_versions(pinned) if pinned else {}
     updates: list[tuple[dict[str, Any], str | None, str]] = []
     for row in batch:
         ref = Reference.parse(row["target"])
@@ -66,7 +68,15 @@ async def review_note_references(nav: MemoryNavigation, limit: int = 16) -> None
             updates.append((row, None, ""))
             continue
         try:
-            reason, version = await _reason(nav, ref) if ref else ("", "")
+            expected = row["source_version"]
+            if expected == 0:
+                reason, version = "unverified_conclusion", ""
+            elif expected is not None and ref and ref.kind == "memory":
+                actual = versions.get(int(ref.parts[0]))
+                reason = "" if actual == expected else "conclusion_source_changed"
+                version = str(actual or "")
+            else:
+                reason, version = await _reason(nav, ref) if ref else ("", "")
         except (sqlite3.Error, OSError) as exc:
             log(f"原件暂不可核对：{type(exc).__name__}", "DEBUG", tag="记忆")
             updates.append((row, None, ""))

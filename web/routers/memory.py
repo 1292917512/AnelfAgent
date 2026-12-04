@@ -700,9 +700,9 @@ async def list_memory_files() -> List[Dict[str, str]]:
 
 
 @router.get("/files/content")
-async def read_memory_file(path: str = Query(...)) -> Dict[str, str]:
+async def read_memory_file(path: str = Query(...)) -> Dict[str, Any]:
     try:
-        return _mem_svc.read_memory_file(path)
+        return await _mem_svc.read_note_for_edit(path)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

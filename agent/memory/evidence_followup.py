@@ -23,7 +23,7 @@ from core.sanitizer import sanitize_text
 
 from .event_time import event_day
 from .evidence_routes import EvidenceRoute, compatible_subjects, explicit_pair
-from .evidence_sources import current_sources, ordinary_source
+from .evidence_sources import current_sources, ordinary_source, promote_sources
 from .memory_types import MemorySearchResult, excerpt
 from .provenance import origins_from
 from .store.tokenizer import tokenize_for_query
@@ -147,7 +147,7 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
             if has_links:
                 try:
                     seeds = [current[item.id] for item in route_pool if item.id in current]
-                    explicit = await explicit_pair(store, query, seeds, present)
+                    explicit = await explicit_pair(store, query, seeds, present if explicit_only else set())
                 except (sqlite3.Error, OSError) as exc:
                     log(f"便签原文暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
             hit: MemorySearchResult | None
@@ -168,7 +168,10 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
                 return [item for item in results if item.memory_reference() not in stale]
             if hit is None:
                 return results
-            anchor, support = fresh[seed.id], fresh[hit.id]
+            existing = {results[i].id: results[i] for i in slots}
+            anchor = existing.get(seed.id, fresh[seed.id])
+            original = existing.get(hit.id, fresh[hit.id])
+            support = original.model_copy(update={"provenance": {**original.provenance}})
             if via:
                 route = await via.verify(store)
                 if route is None:
@@ -179,6 +182,8 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
             support_day = event_day(support.provenance.get("activity_date"))
             if anchor_day and support_day and anchor_day != support_day:
                 support.provenance["via_memory_date"] = anchor_day.isoformat()
+            if not explicit_only:
+                return promote_sources(results, slots, [anchor, support])
             missing = [item for item in (anchor, support) if item.id not in present]
             slots = [i for i in slots if results[i].id not in (anchor.id, support.id)]
             if missing and len(slots) >= len(missing):

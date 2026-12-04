@@ -90,8 +90,9 @@ async def test_review_uses_current_attributed_evidence_and_keeps_the_original_bu
     assert lookup_focus(scope) is None
     assert all("lookup_support" not in hit.provenance for hit in [*base, extra])
     if outcome in {"direct", "related"}:
-        assert [hit.id for hit in result] == [first.id, extra.id]
-        assert result[1].provenance["lookup_support"] == outcome
+        expected = [extra.id, first.id] if outcome == "direct" else [first.id, extra.id]
+        assert [hit.id for hit in result] == expected
+        assert next(hit for hit in result if hit.id == extra.id).provenance["lookup_support"] == outcome
         block = (await MemoryRetriever(store, None)._format_unified_results(result, scope=scope))[0]["content"]
         assert ("取值未知" in block or "该项未知" in block) == (outcome == "related")
     else:
@@ -121,3 +122,13 @@ async def test_unconfirmed_pointer_remains_readable_without_consuming_the_eviden
     text = (await render([*marked, clue]))[0]["content"]
     assert pointer not in text and text.count(clue.snippet) == 1
     assert clue.id in [fact.result_id for fact in ledger.call_args.args[1]]
+
+
+async def test_direct_votes_win_ordinary_slots_and_ties_keep_original_order(store):
+    a, b, c, d = [await _add(store, text) for text in ("side issue", "first source", "second source", "new source")]
+    pin = MemorySearchResult(id="g", source="cognee_graph", snippet="graph", score=1)
+    fresh = {h.id: h for h in (a, b, c, d)}
+    votes = {a.id: ("related", .99), b.id: ("direct", .9), c.id: ("direct", .9), d.id: ("direct", .98)}
+    ranked = sources._apply_review([a, pin, b, c], fresh, votes, "cue", 4)
+    assert [h.id for h in ranked] == [d.id, pin.id, b.id, c.id]
+    assert sources._apply_review([a], fresh, votes, "cue", 1)[0].id == d.id

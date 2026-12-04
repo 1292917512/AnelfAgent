@@ -26,6 +26,7 @@ from ..memory_utils import pack_embedding, rank_embedding_blobs, unpack_embeddin
 from ..note_navigation import current_note_chunks, note_passage
 from ..note_references import NOTE_REFERENCE_VERSION, NoteCitation
 from ..tag_query import TagQuery
+from ..topic_conclusions import ConclusionPassage, mask_conclusions
 from ._shared import (
     build_fts_query,
     escape_like,
@@ -53,18 +54,23 @@ def _passages(results: list[Dict[str, Any]], query: str, notes_root: Path | None
     """为最终文件候选选择证据窗口，并保留原始块范围供完整读取。"""
     terms = tokenize_for_query(query)
     passages = {}
+    for item in results:
+        if item["path"].startswith("memory/"):
+            text, claims = mask_conclusions(item["path"], item["snippet"], item["start_line"], fragment=True)
+            if notes_root is None and not claims:
+                continue
+            passage, anchor = note_passage(text, terms, item["start_line"])
+            passages[item["id"]] = (text, passage)
+            item["note_anchor"] = anchor
+            item["note_end"] = item["start_line"] + text.count("\n", 0, max(passage.start, passage.end - 1))
+            if claims and notes_root is not None:
+                item["note_conclusion"] = ConclusionPassage.select(passage.text, claims)
     if notes_root is not None:
-        for item in results:
-            if item["path"].startswith("memory/"):
-                passage, anchor = note_passage(item["snippet"], terms, item["start_line"])
-                passages[item["id"]] = passage
-                item["note_anchor"] = anchor
-                item["note_end"] = item["start_line"] + item["snippet"].count("\n", 0, max(passage.start, passage.end - 1))
         results = current_note_chunks(notes_root, results)
     for result in results:
         text = result["snippet"]
         origin = result["start_line"]
-        passage = passages.get(result["id"]) or select_passage(text, terms)
+        text, passage = passages[result["id"]] if result["id"] in passages else (text, select_passage(text, terms))
         result.pop("note_anchor", None)
         result.pop("note_end", None)
         section = result.pop("note_section", {})

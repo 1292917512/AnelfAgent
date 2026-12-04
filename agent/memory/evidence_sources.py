@@ -37,6 +37,22 @@ def ordinary_source(hit: MemorySearchResult) -> bool:
             and hit.provenance.get("recorded_by") != GOAL_SOURCE)
 
 
+def promote_sources(results: list[MemorySearchResult], slots: list[int],
+                    sources: list[MemorySearchResult]) -> list[MemorySearchResult]:
+    """原件占用最早的可用名额，其余原件稳定顺延；受保护的原件或别名不重复交付。"""
+    if not sources or len(slots) < len(sources):
+        return results
+    positions = set(slots)
+    selected = {source.id for source in sources}
+    if any(i not in positions and hit.memory_reference() in selected for i, hit in enumerate(results)):
+        return results
+    ordered = [*sources, *(results[i] for i in slots if results[i].id not in selected)]
+    updated = results.copy()
+    for index, source in zip(slots, ordered, strict=False):
+        updated[index] = source
+    return updated
+
+
 async def current_sources(store: MemoryStore, snapshots: list[MemorySearchResult]) -> dict[str, MemorySearchResult]:
     """外部判断前和交付前均回原库核对，撤回、改属、改密或换版的原文不再使用。"""
     original = {hit.id: hit for hit in snapshots}
@@ -78,14 +94,21 @@ def _apply_review(results: list[MemorySearchResult], fresh: dict[str, MemorySear
                   votes: dict[str, tuple[str, float]], focus: LookupFocus, limit: int) -> list[MemorySearchResult]:
     ranked = sorted((mid for mid in votes if mid in fresh),
                     key=lambda mid: (votes[mid][0] == "direct", votes[mid][1]), reverse=True)
+    slots = [i for i, hit in enumerate(results[:limit]) if hit.id in fresh and ordinary_source(hit)
+             and not hit.provenance.get("associated")]
+    if not ranked or not slots:
+        return results
     present = {hit.memory_reference() for hit in results}
-    slots = [i for i, hit in enumerate(results[:limit]) if i and hit.id in fresh
-             and hit.id not in votes and not hit.provenance.get("associated")]
-    additions = [mid for mid in ranked if mid not in present][:min(3, len(slots))]
-    updated = list(results)
-    for i, mid in zip(slots[len(slots) - len(additions):], additions, strict=True):
-        updated[i] = fresh[mid]
-    if not any(hit.id in ranked for hit in updated[:limit]):
+    existing = {results[i].id: results[i] for i in slots}
+    additions = [mid for mid in ranked if mid not in present][:3]
+    direct = [existing.get(mid, fresh[mid]) for mid in ranked
+              if votes[mid][0] == "direct" and (mid in existing or mid in additions)]
+    updated = promote_sources(results, slots, direct[:len(slots)]).copy()
+    vacancies = [i for i in slots if i and updated[i].id not in votes]
+    related = [mid for mid in additions if votes[mid][0] == "related"][:len(vacancies)]
+    for index, mid in zip(vacancies[len(vacancies) - len(related):], related, strict=True):
+        updated[index] = fresh[mid]
+    if not any(updated[i].id in votes for i in slots):
         return results
     only_related = focus == "attribute" and all(votes[mid][0] == "related" for mid in ranked)
     for i, hit in enumerate(updated[:limit]):
@@ -100,7 +123,7 @@ def _apply_review(results: list[MemorySearchResult], fresh: dict[str, MemorySear
 
 async def review_sources(store: MemoryStore, query: str, scope: str, results: list[MemorySearchResult],
                          candidates: list[MemorySearchResult], *, limit: int, deadline: float | None) -> list[MemorySearchResult]:
-    """只在一次自动查阅的普通名额内补证，保护高位首条、关联、便签和非原生来源。"""
+    """在已有判断预算内优先呈现直接证据，旁证保留自身归属和原有查阅路径。"""
     focus = lookup_focus(scope)
     if not focus or not candidates or any(hit.note_references for hit in results):
         return results

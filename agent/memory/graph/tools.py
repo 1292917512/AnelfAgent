@@ -454,7 +454,7 @@ async def graph_curation_agenda() -> str:
             "可用 graph_remove_relation 归档或 graph_update_relation 补证据提升强度；"
             "疑似重复节点用 graph_merge_nodes 归并；歧义关系对照证据判断抽取噪声；"
             "便签按行用 navigate_memory 核对。目标仍不可读且没有新出处时，报告原位置和现状即可；"
-            "有新出处按便签当前修订更正，目标和画像回所属模块更新。"
+            "有新出处按便签当前修订更正；专题结论用 write_section 的 evidence，目标和画像回所属模块更新。"
             "误报可按类型（便签用 note_reference）"
             "用 graph_curation_exempt 登记豁免（signature 取该项的 exempt_signature 字段原样回传，"
             "系统不再将其列入议程）。" if summary else "本轮范围内无待治理事实，不代表全库没有其他待办。",

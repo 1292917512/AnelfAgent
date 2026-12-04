@@ -23,7 +23,9 @@ from core.text_passage import TextPassage, select_passage
 from .hub import HUB_TAG
 from .memory_types import MemoryEntry, MemorySearchResult
 from .navigation import accessible
-from .note_references import HEADING, MEMORY_REF, markdown_lines
+from .note_markdown import HEADING, markdown_lines
+from .note_references import MEMORY_REF
+from .topic_conclusions import ConclusionPassage, parse_conclusion, source_versions, topic_path
 
 if TYPE_CHECKING:
     from .memory_store import MemoryStore
@@ -60,7 +62,7 @@ class _Section:
                         break
 
 
-def _scan_chunks(stream: Iterable[str], chunks: list[dict[str, Any]]) -> set[str]:
+def _scan_chunks(stream: Iterable[str], chunks: list[dict[str, Any]], *, topic: bool) -> set[str]:
     """一次顺序读取验证重叠块，并收集命中小节的显式指针。"""
     by_end: dict[int, list[dict[str, Any]]] = defaultdict(list)
     anchors: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -81,7 +83,10 @@ def _scan_chunks(stream: Iterable[str], chunks: list[dict[str, Any]]) -> set[str
     selected: _Section | None = None
     flat_windows: list[tuple[int, _Section]] = []
     lookahead = 0
+    quoted = {c.line for row in chunks if (reading := row.get("note_conclusion")) for c in reading.claims}
     for index, line, prose in markdown_lines(_index_lines(stream)):
+        if not prose:
+            quoted.discard(index)
         if index <= last:
             tail.append(line)
             for chunk in by_end.get(index, ()):
@@ -105,14 +110,19 @@ def _scan_chunks(stream: Iterable[str], chunks: list[dict[str, Any]]) -> set[str
                 chunk["note_section"] = {"note_section_line": target.line, "note_references": target.references}
                 if target.heading:
                     chunk["note_section"]["note_heading"] = target.heading
+            claim = parse_conclusion(line, index) if topic else None
+            citations = " ".join(f"mem:{mid}" for mid, _ in claim.pins) if claim else line
             if section.heading:
-                section.collect(line)
+                section.collect(citations)
             for end, window in flat_windows:
                 if index <= end:
-                    window.collect(line)
+                    window.collect(citations)
         if index >= last and (selected is not section or len(section.references) == 4
                               or lookahead >= 8192 or index >= last + 80):
             break
+    for row in chunks:
+        if reading := row.get("note_conclusion"):
+            row["note_conclusion"] = ConclusionPassage.select(reading.template, tuple(c for c in reading.claims if c.line in quoted))
     return valid
 
 
@@ -128,7 +138,7 @@ def _current_chunks(root: Path, key: str, chunks: list[dict[str, Any]]) -> set[s
         with path.open(encoding="utf-8") as stream:
             if not os.path.samestat(before, os.fstat(stream.fileno())):
                 return set()
-            valid = _scan_chunks(stream, chunks)
+            valid = _scan_chunks(stream, chunks, topic=topic_path(key))
             signature = _signature(before)
             if signature != _signature(path.stat()):
                 return set()
@@ -204,7 +214,12 @@ def _current_note_hits(root: Path, results: list[MemorySearchResult]) -> list[Me
 async def recheck_note_hits(store: MemoryStore, results: list[MemorySearchResult]) -> list[MemorySearchResult]:
     """只对曾在在线原件上验证过的文件做最终复核。"""
     if any(hit.note_signature is not None for hit in results) and store.notes_root is not None:
-        return await asyncio.to_thread(_current_note_hits, store.notes_root, results)
+        results = await asyncio.to_thread(_current_note_hits, store.notes_root, results)
+        claims = [c for hit in results if hit.note_conclusion for c in hit.note_conclusion.claims]
+        if claims:
+            versions = await source_versions(store.references, claims)
+            return [hit.model_copy(update={"snippet": hit.note_conclusion.render(versions)})
+                    if hit.note_conclusion else hit for hit in results]
     return results
 
 

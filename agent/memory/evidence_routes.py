@@ -70,6 +70,8 @@ async def _routes(store: MemoryStore, mid: int, ids: list[int]) -> dict[int, Evi
             routes.update((target, EvidenceRoute()) for target in targets)
     notes = await citations(store, [f"mem:{i}" for i in ids], excluded=reference_note_dirs(), limit=4)
     for note in notes[:2]:
+        if note.get("source_version") is not None:
+            continue
         section = await store.references.citations([], path=note["path"], section=note["section"], limit=6, evidence_only=True)
         if len(section) > 5:
             continue

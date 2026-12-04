@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from .topic_conclusions import ConclusionPassage
+
 
 class MemoryType(str, Enum):
     """记忆类型。"""
@@ -88,6 +90,8 @@ class MemorySearchResult(BaseModel):
     """本次命中原件的文件标识，仅供融合、重排后的修订复核。"""
     note_references: tuple[int, ...] = Field(default=(), exclude=True)
     """便签小节的未授权候选指针，解析并检查披露范围后才作为关联结果返回。"""
+    note_conclusion: ConclusionPassage | None = Field(default=None, exclude=True)
+    """随当前便签快照暂存；交付前按原库版本恢复可用的结论。"""
     tags: List[str] = Field(default_factory=list)
     timestamp: float = 0.0
     """记忆写入时间（Unix 秒，仅 memory 来源有值）。"""

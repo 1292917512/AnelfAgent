@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 
+from ..memory_types import GOAL_SOURCE, MemoryType
 from ..note_references import NOTE_REFERENCE_VERSION, NoteCitation, Reference
 from .section_links import section_neighbors
 
@@ -53,8 +56,8 @@ async def init_reference_index(db: aiosqlite.Connection) -> None:
 async def replace_note_links(db: aiosqlite.Connection, path: str, revision: str, links: list[NoteCitation]) -> None:
     await db.execute("DELETE FROM note_links WHERE path=?", (path,))
     if links:
-        await db.executemany("INSERT INTO note_links(path,line,section,heading,target) VALUES(?,?,?,?,?)",
-                             [(path, l.line, l.section, l.heading, l.target) for l in links])
+        await db.executemany("INSERT INTO note_links(path,line,section,heading,target,source_version) VALUES(?,?,?,?,?,?)",
+                             [(path, l.line, l.section, l.heading, l.target, l.source_version) for l in links])
     await db.execute("INSERT OR REPLACE INTO note_link_files(path,revision,parser) VALUES(?,?,?)",
                      (path, revision, NOTE_REFERENCE_VERSION))
 
@@ -62,6 +65,26 @@ async def replace_note_links(db: aiosqlite.Connection, path: str, revision: str,
 class ReferenceIndex:
     def __init__(self, conn: MemoryConnectionManager) -> None:
         self._conn = conn
+
+    async def public_fact_versions(self, ids: set[int]) -> dict[int, int]:
+        """共享专题只采信仍在原编号上的公开事实或事件。只取版本，不加载正文或向量。"""
+        db = await self._conn.get_db()
+        rows = await db.execute_fetchall("""SELECT id, version FROM memories
+            WHERE id IN (SELECT value FROM json_each(?)) AND type IN (?,?) AND importance>0 AND source!=?
+            AND json_valid(metadata_json) AND coalesce(json_extract(metadata_json,'$.sensitivity'),'normal')='normal'
+            AND json_extract(metadata_json,'$.merged_into') IS NULL""",
+            (json.dumps(sorted(ids)), MemoryType.SEMANTIC.value, MemoryType.EPISODIC.value, GOAL_SOURCE))
+        return {row[0]: row[1] for row in rows}
+
+    @asynccontextmanager
+    async def guard_fact_versions(self, pins: dict[int, int]) -> AsyncIterator[None]:
+        """只在提交便签的短窗口锁住所见原件，外部进程的更新同样遵守 SQLite 写锁。"""
+        db = await self._conn.get_db()
+        async with self._conn.tx(db):
+            await db.execute("BEGIN IMMEDIATE")
+            if await self.public_fact_versions(set(pins)) != pins:
+                raise ValueError("依据版本已变或不属于可引用的公开事实、事件，请重新查阅原件")
+            yield
 
     async def backfill(self, limit: int = 256) -> None:
         """一次心跳最多补一个主键窗口，和新写入使用同一原子索引。"""
@@ -87,7 +110,7 @@ class ReferenceIndex:
         """依 rowid 轮转一小批引用。后插入的引用、已检查的目标均会重新经过。"""
         db = await self._conn.get_db()
         cursor = await (await db.execute("SELECT value FROM schema_meta WHERE key='note_review_cursor'")).fetchone()
-        sql = """SELECT n.rowid AS cursor,n.path,n.line,n.target,f.revision FROM note_links n
+        sql = """SELECT n.rowid AS cursor,n.path,n.line,n.target,n.source_version,f.revision FROM note_links n
                  JOIN note_link_files f USING(path) WHERE f.parser=? AND n.rowid>? ORDER BY n.rowid LIMIT ?"""
         rows = await (await db.execute(sql, (NOTE_REFERENCE_VERSION, int(cursor[0]) if cursor else 0, limit))).fetchall()
         if not rows and cursor:
@@ -199,12 +222,12 @@ class ReferenceIndex:
         if files_only:
             predicate += " AND n.target GLOB 'anelf-ref:file/*'"
         if evidence_only:
-            predicate += " AND (n.target GLOB 'mem:*' OR n.target GLOB 'anelf-ref:relation/*')"
+            predicate += " AND n.source_version IS NULL AND (n.target GLOB 'mem:*' OR n.target GLOB 'anelf-ref:relation/*')"
         rows = await (await db.execute(f"""SELECT n.*,f.hash AS revision FROM note_links n
             JOIN note_link_files k ON k.path=n.path JOIN files f ON f.path=k.path AND f.hash=k.revision
             WHERE k.parser=? AND {predicate} AND NOT EXISTS(SELECT 1 FROM json_each(?) d WHERE instr(n.path,d.value||'/')=1)
             ORDER BY n.path,n.line,n.target LIMIT ? OFFSET ?""", (NOTE_REFERENCE_VERSION, *params, json.dumps(excluded), limit, offset))).fetchall()
-        return [dict(row) for row in rows]
+        return [{key: row[key] for key in row.keys() if row[key] is not None} for row in rows]
 
     async def section_neighbors(self, ref: Reference, limit: int, offset: int) -> list[dict[str, Any]]:
         return await section_neighbors(await self._conn.get_db(), ref, limit, offset)

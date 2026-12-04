@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path, PureWindowsPath
@@ -11,11 +11,12 @@ from urllib.parse import quote, unquote
 
 from core.tags import etag_all
 
+from .note_markdown import HEADING, markdown_lines
+from .topic_conclusions import parse_conclusion
+
 NOTE_REFERENCE_VERSION = 3
 
-HEADING = re.compile(r"^(#{1,6})[ \t]+([^\n]+)", re.MULTILINE)
 MEMORY_REF = re.compile(r"(?<![A-Za-z0-9_])mem:([1-9][0-9]{0,18})(?![A-Za-z0-9_])")
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _LINK = re.compile(r"\]\(((?:anelf-ref:|\./)[^\s()<>]{1,1024})\)")
 _INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 _INDEX_TAGS = frozenset({"topic", "project", "skill", "goal", "user", "group", "type", "date", "main", "tag"})
@@ -113,19 +114,7 @@ class NoteCitation:
     section: int
     heading: str
     target: str
-
-
-def markdown_lines(lines: Iterable[str]) -> Iterator[tuple[int, str, bool]]:
-    """保留围栏行的物理位置，使切块验证和引用索引看到相同的章节边界。"""
-    fence = ""
-    for index, line in enumerate(lines, 1):
-        marker = _FENCE.match(line)
-        if marker:
-            if not fence:
-                fence = marker[1]
-            elif marker[1].startswith(fence) and not marker[2].strip():
-                fence = ""
-        yield index, line, not marker and not fence
+    source_version: int | None = None
 
 
 def _citation_lines(content: str) -> Iterator[tuple[int, str, str]]:
@@ -144,13 +133,19 @@ def _citation_lines(content: str) -> Iterator[tuple[int, str, str]]:
             yield number, original, prose
 
 
-def note_citations(content: str, *, relative_dir: str | None = "") -> list[NoteCitation]:
+def note_citations(content: str, *, relative_dir: str | None = "", topic: bool = False) -> list[NoteCitation]:
     heading = ""
     section = 1
     result: list[NoteCitation] = []
     for number, line, prose_line in _citation_lines(content):
         if HEADING.match(line):
             heading, section = line.strip()[:100], number
+        if topic and (claim := parse_conclusion(line, number)):
+            located = section if heading else number
+            result.append(NoteCitation(number, located, heading, Reference("tag", ("type:conclusion",)).key,
+                                       None if claim.pins and claim.text else 0))
+            result.extend(NoteCitation(number, located, heading, f"mem:{mid}", version) for mid, version in claim.pins)
+            continue
         refs = [m[0] for m in MEMORY_REF.finditer(line) if positive_id(m[1])]
         for kind, value in etag_all(prose_line):
             if kind == "file" and (file := file_reference("workspace", value.removeprefix("./"))):

@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
+import { NoteSourceLink } from "@/components/common/MemorySourceLink";
 import { Save, RotateCcw } from "lucide-react";
 import { memoryApi } from "@/lib/api";
 import { useState } from "react";
@@ -54,6 +55,9 @@ function Editor({ path, source, title, hint, placeholder }: EditorProps & { sour
       : memoryApi.files.write(path, value.content, value.revision),
     onSuccess: ({ data }, submitted) => {
       client.setQueryData(["note-content", path], { content: submitted.content, revision: data.revision });
+      if (source.conclusions?.length || submitted.content.includes("> [type:conclusion]")) {
+        void client.invalidateQueries({ queryKey: ["note-content", path] });
+      }
       setDraft(null);
       void client.invalidateQueries({ queryKey: ["memoryFiles"] });
       void client.invalidateQueries({ queryKey: ["notes"] });
@@ -68,6 +72,12 @@ function Editor({ path, source, title, hint, placeholder }: EditorProps & { sour
         onClick={() => draft && save.mutate(draft)}><Save size={14} />{t("common:save")}</Button>
     </div>
   }>
+    {!draft && !!source.conclusions?.length && <ul aria-label={t("navigation.conclusions")} className="mb-2 text-sm">
+      {source.conclusions.map(row => <li key={row.line} className={row.status === "current" ? "text-muted" : "text-warning"}>
+        <NoteSourceLink path={path} line={row.line}>L{row.line}</NoteSourceLink>{" · "}
+        {t(`navigation.conclusionState.${row.status}`)}
+      </li>)}
+    </ul>}
     <Textarea aria-label={path} value={draft?.content ?? source.content} placeholder={placeholder} disabled={save.isPending}
       onChange={(event) => {
         const content = event.target.value;

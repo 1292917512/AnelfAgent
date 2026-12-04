@@ -94,6 +94,20 @@ async def test_shared_name_keeps_canonical_people_and_independent_channels(store
     assert await _run(store, base, base) is base
 
 
+async def test_existing_pair_precedes_distractors_without_displacing_protected_slots(store, monkeypatch):
+    anchor = await _add(store, "A transfer failed at the cobalt lock.")
+    support = await _add(store, "The cobalt lock lost power during the relay replacement.")
+    first = await _add(store, "The transfer meeting is on Friday.")
+    other = await _add(store, "A transfer was proposed for the next quarter.")
+    graph = MemorySearchResult(id="graph:1", source="cognee_graph", snippet="Independent graph", score=.9)
+    base = [first, graph, anchor, other, support]
+    choice = _select(monkeypatch, "cobalt")
+    result = await _run(store, [first, anchor, other], base)
+    assert [h.id for h in result] == [anchor.id, graph.id, support.id, first.id, other.id]
+    assert result[2].provenance["via_memory"] == anchor.id and not support.provenance.get("via_memory")
+    choice.assert_awaited_once()
+
+
 @pytest.mark.parametrize("changed", ["source", "support"])
 async def test_revision_changed_while_seeking_evidence_is_not_admitted(store, monkeypatch, changed):
     anchor = await _add(store, "Anelf met Hana in Kyoto.")

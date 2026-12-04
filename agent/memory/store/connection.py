@@ -88,13 +88,15 @@ class MemoryConnectionManager:
         table: str,
         column: str,
         ddl: str,
-    ) -> None:
+    ) -> bool:
         """幂等加列迁移：列不存在时 ALTER TABLE 添加。"""
         cursor = await db.execute(f"PRAGMA table_info({table})")
         columns = {row["name"] for row in await cursor.fetchall()}
         if column not in columns:
             await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
             log(f"记忆库迁移: {table} 新增列 {column}", tag="思维")
+            return True
+        return False
 
     @asynccontextmanager
     async def tx(self, db: aiosqlite.Connection) -> AsyncIterator[None]:
@@ -320,6 +322,12 @@ class MemoryConnectionManager:
 
         await init_reference_index(db)
         await self._ensure_column(db, "note_link_files", "parser", "INTEGER NOT NULL DEFAULT 1")
+        if await self._ensure_column(db, "note_links", "source_version", "INTEGER"):
+            from ..note_references import Reference
+
+            await db.execute("""UPDATE note_link_files SET parser=0 WHERE path IN (
+                SELECT path FROM note_links WHERE target=? AND (path GLOB 'memory/topics/*' OR path GLOB 'memory/projects/*'))""",
+                (Reference("tag", ("type:conclusion",)).key,))
 
         # ---- FTS5 虚拟表（unicode61；内容为分词后文本，写路径手动同步） ----
         # 历史版本为 external-content + 触发器同步原文，unicode61 下中文整句

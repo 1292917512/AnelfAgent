@@ -17,7 +17,11 @@ it("reads on demand and follows typed sources, pages and the original line", asy
         coverage: "partial", next_offset: null } : {
       status: "available", reference, resource: { label: "Orchid" }, coverage: "indexed",
       next_offset: offset ? null : 8, members: offset ? ["mem:18"] : ["mem:42"],
-      citations: offset ? [] : [{ direction: "incoming", path: "memory/topics/dock.md", line: 9, heading: "核验", target: reference }],
+      citations: offset ? [] : [
+        { direction: "incoming", path: "memory/topics/dock.md", line: 9, heading: "核验", target: reference },
+        { direction: "outgoing", path: "memory/topics/dock.md", line: 11, heading: "记录", target: "mem:20",
+          source_version: 3, source_state: "needs_review" },
+      ],
     };
     return { data, status: 200, statusText: "OK", headers: {}, config: { headers: new AxiosHeaders() } };
   });
@@ -28,6 +32,7 @@ it("reads on demand and follows typed sources, pages and the original line", asy
   expect(get).not.toHaveBeenCalled();
   await user.click(screen.getByText("原件与引用"));
   expect((await screen.findByRole("link", { name: /dock.md:9/ })).getAttribute("href")).toContain("#L9");
+  expect(screen.getByText(/结论引用 v3.*结论待复核/)).toBeTruthy();
   await user.click(await screen.findByRole("button", { name: "mem:42" }));
   expect(await screen.findByText("部分引用仍在索引中。")).toBeTruthy();
   expect(screen.queryByText("本页没有关联引用。")).toBeNull();

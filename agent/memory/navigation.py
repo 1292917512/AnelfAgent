@@ -22,6 +22,7 @@ from .note_references import Reference, file_reference, note_citations
 from .note_snapshots import snapshot
 from .provenance import visible_provenance
 from .scope_tags import scope_tags_from_entity_scopes
+from .topic_conclusions import source_versions
 
 if TYPE_CHECKING:
     from .memory_store import MemoryStore
@@ -36,16 +37,11 @@ def accessible(entry: MemoryEntry, scope: str) -> bool:
     return sensitivity in ("private", "secret") and bool(subjects.intersection(scope_tags_from_entity_scopes([scope])))
 
 
-def _note_snapshot(root: Path | None, key: str) -> dict[str, str] | None:
-    found = snapshot(root, key)
-    return {"path": key, "revision": found.revision, "excerpt": found.excerpt} if found else None
-
-
 def verified_notes(root: Path | None, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     revisions = {}
     for path in dict.fromkeys(row["path"] for row in rows):
-        snapshot = _note_snapshot(root, path)
-        revisions[path] = snapshot["revision"] if snapshot else None
+        found = snapshot(root, path)
+        revisions[path] = found.revision if found else None
     return [row for row in rows if row["revision"] == revisions.get(row["path"])]
 
 
@@ -133,7 +129,13 @@ class MemoryNavigation:
         elif ref.kind == "tag":
             return {"label": key}
         elif ref.kind == "note":
-            return await asyncio.to_thread(_note_snapshot, self.store.notes_root, key)
+            found = await asyncio.to_thread(snapshot, self.store.notes_root, key)
+            if found:
+                excerpt = found.excerpt
+                if found.conclusion:
+                    versions = await source_versions(self.store.references, found.conclusion.claims)
+                    excerpt = found.conclusion.render(versions)
+                return {"path": key, "revision": found.revision, "excerpt": excerpt}
         elif ref.kind == "entity":
             node = await self.store.graph.get_node(key)
             if node:
@@ -250,15 +252,25 @@ class MemoryNavigation:
         path = ref.parts[0] if ref.kind == "note" else ""
         raw = await self.store.references.citations(keys, path=path, limit=window.size + 1, offset=window.offset)
         rows = await asyncio.to_thread(verified_notes, self.store.notes_root, window.take(raw)) if raw else []
+        pins = {int(row["target"][4:]) for row in rows if row.get("source_version") and row["target"].startswith("mem:")}
+        versions = await self.store.references.public_fact_versions(pins) if pins else {}
         edges = []
         for row in rows:
+            expected = row.pop("source_version", None)
+            if expected is not None:
+                matched = expected > 0 and versions.get(int(row["target"][4:])) == expected
+                row.update(source_version=expected, source_state="current" if matched else "needs_review")
             if row["path"] != path:
                 edges.append({**row, "direction": "incoming"})
             elif row["revision"] == note_revision and (target := Reference.parse(row["target"])):
                 if target.kind == "file":
                     edges.append({**row, "direction": "outgoing"})
+                elif expected and target.kind == "memory" and int(target.parts[0]) not in versions:
+                    edges.append({**row, "direction": "outgoing"})
                 elif source := await self.resolve(target, scope):
                     edges.append({**row, "direction": "outgoing", "resource": source})
+                elif expected is not None:
+                    edges.append({**row, "direction": "outgoing"})
         return edges
 
     async def _memory_links(self, mid: int, origins: list[int], scope: str, window: _Page) -> dict[str, Any]:
