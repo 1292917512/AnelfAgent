@@ -93,6 +93,23 @@ class TestThreshold:
         msgs = [{"role": "user", "content": "a" * 400}]
         assert ContextCompressor.estimate_tokens(msgs) == 100
 
+    def test_estimate_request_tokens_includes_tool_schemas(self) -> None:
+        messages = [{"role": "user", "content": "读取配置"}]
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "读取指定文件",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+            },
+        }]
+        message_tokens = ContextCompressor.estimate_tokens(messages)
+        tool_tokens = ContextCompressor.estimate_tool_tokens(tools)
+        assert tool_tokens > 0
+        assert ContextCompressor.estimate_request_tokens(messages, tools) == (
+            message_tokens + tool_tokens
+        )
+
 
 class TestShouldCompress:
     def test_disabled(self) -> None:

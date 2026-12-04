@@ -28,6 +28,25 @@ def _messages(recall_content: str = "召回A") -> list[dict]:
 
 
 class TestSectionDiff:
+    async def test_request_estimate_separates_message_and_tool_tokens(
+        self, snapshot: ContextSnapshot,
+    ) -> None:
+        messages = _messages()
+        tools = [{
+            "type": "function",
+            "function": {"name": "recall", "parameters": {"type": "object"}},
+        }]
+        await snapshot.arm()
+        await snapshot.try_capture(messages, tools, "fake")
+
+        data = snapshot.get()
+        assert data is not None
+        section_tokens = sum(section["estimated_tokens"] for section in data["sections"])
+        assert data["message_tokens"] == section_tokens
+        assert data["tool_schema_tokens"] > 0
+        assert data["estimated_tokens"] == data["message_tokens"] + data["tool_schema_tokens"]
+        assert "_message_token_counts" not in json.dumps(data)
+
     async def test_sensitive_results_are_hidden_without_changing_cache_measurements(
         self, snapshot: ContextSnapshot, tmp_path,
     ) -> None:
@@ -257,6 +276,15 @@ class TestCacheBlock:
 
 
 class TestContinuousCapture:
+    def test_list_records_reads_bounded_tail(self, snapshot: ContextSnapshot, tmp_path) -> None:
+        records_path = tmp_path / "records.jsonl"
+        records_path.write_text(
+            "".join(json.dumps({"index": index}) + "\n" for index in range(600)),
+            encoding="utf-8",
+        )
+        records = snapshot.list_records(3)
+        assert [record["index"] for record in records] == [597, 598, 599]
+
     async def test_out_of_order_responses_keep_exact_call_attribution(self, snapshot, monkeypatch):
         monkeypatch.setattr("agent.context.snapshot.time.time", lambda: 1000.0)
         snapshot.set_continuous(True)

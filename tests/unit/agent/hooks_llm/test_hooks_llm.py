@@ -282,6 +282,29 @@ async def test_cooldown_skips_within_window(monkeypatch: pytest.MonkeyPatch) -> 
     assert ran == ["x", "x"]
 
 
+@pytest.mark.parametrize("mode", [HookMode.ASYNC, HookMode.SYNC])
+async def test_cooldown_skips_before_copying_large_payload(mode: HookMode) -> None:
+    """冷却命中时不应为被跳过的钩子复制完整 transcript。"""
+
+    class ExplodingCopy:
+        def __deepcopy__(self, memo: Dict[int, Any]) -> "ExplodingCopy":
+            raise AssertionError("cooldown hit must not deepcopy payload")
+
+    async def _h(ctx: HookContext) -> Optional[str]:
+        return None
+
+    spec = LLMHookSpec(name="c", event="after_reply", handler=_h,
+                       cooldown_seconds=60.0, mode=mode)
+    executor = _make_executor()
+    await executor.dispatch("after_reply", [spec], {"scope": "user_q:1"})
+    await _drain(executor)
+    await executor.dispatch(
+        "after_reply", [spec],
+        {"scope": "user_q:1", "messages": [ExplodingCopy()]},
+    )
+    await _drain(executor)
+
+
 async def test_one_hook_failure_does_not_affect_others():
     ran: List[str] = []
 

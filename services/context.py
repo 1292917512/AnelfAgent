@@ -57,9 +57,9 @@ class ContextService:
     # 快照持久化（历史）
     # ------------------------------------------------------------------
 
-    def list_snapshots(self) -> List[Dict[str, Any]]:
+    def list_snapshots(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """列出所有已保存的快照。"""
-        return self._snapshot().list_snapshots()
+        return self._snapshot().list_snapshots(limit)
 
     def load_snapshot(self, filename: str) -> Optional[Dict[str, Any]]:
         """获取指定快照的完整内容（不存在返回 None）。"""

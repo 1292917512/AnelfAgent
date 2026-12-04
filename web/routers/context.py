@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+import asyncio
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
@@ -70,9 +71,9 @@ async def set_continuous(body: _ContinuousToggle) -> Dict[str, Any]:
 
 
 @router.get("/snapshot/records")
-async def list_snapshot_records(limit: int = 100) -> Dict[str, Any]:
+async def list_snapshot_records(limit: int = Query(100, ge=1, le=500)) -> Dict[str, Any]:
     """读取最近的连续捕获紧凑记录（分层统计 + 缓存观测，供外部调试工具轮询）。"""
-    records = _context_svc.list_records(limit)
+    records = await asyncio.to_thread(_context_svc.list_records, limit)
     return {"records": records, "count": len(records)}
 
 
@@ -82,9 +83,11 @@ async def list_snapshot_records(limit: int = 100) -> Dict[str, Any]:
 
 
 @router.get("/snapshots")
-async def list_snapshots() -> Dict[str, Any]:
+async def list_snapshots(
+    limit: Optional[int] = Query(None, ge=1, le=500),
+) -> Dict[str, Any]:
     """列出所有已保存的快照。"""
-    snapshots = _context_svc.list_snapshots()
+    snapshots = await asyncio.to_thread(_context_svc.list_snapshots, limit)
     return {"snapshots": snapshots, "count": len(snapshots)}
 
 

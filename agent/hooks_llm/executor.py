@@ -97,15 +97,15 @@ class HookExecutor:
             return  # 全部停用：零开销短路
         for spec in enabled:
             if self._passes_when(spec, payload):
-                snapshot = copy.deepcopy(payload)
                 if spec.mode == HookMode.SYNC:
-                    scope = self._resolve_scope(spec, snapshot)
+                    scope = self._resolve_scope(spec, payload)
                     if not self._on_cooldown(spec, scope):
+                        snapshot = copy.deepcopy(payload)
                         task = self._spawn(spec, snapshot, scope)
                         if task is not None:
                             await task
                 else:
-                    self._schedule(spec, snapshot)
+                    self._schedule(spec, payload)
 
     @staticmethod
     def _passes_when(spec: LLMHookSpec, payload: Dict[str, Any]) -> bool:
@@ -147,10 +147,13 @@ class HookExecutor:
         if self._on_cooldown(spec, scope):
             log(f"钩子 {spec.name} 冷却期内跳过", "DEBUG", tag="钩子")
             return
+        # 冷却命中时不复制完整 transcript/tool schema；通过门控后再建立
+        # 隔离快照，既保持异步钩子的快照语义，也避免无效深拷贝。
+        snapshot = copy.deepcopy(payload)
         if spec.debounce_seconds > 0:
-            self._debounce(spec, payload, scope)
+            self._debounce(spec, snapshot, scope)
         else:
-            self._spawn(spec, payload, scope)
+            self._spawn(spec, snapshot, scope)
 
     def _debounce(self, spec: LLMHookSpec, payload: Dict[str, Any], scope: str) -> None:
         """防抖合并：同 key 只保留最新快照 + 一个待发句柄。

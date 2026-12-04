@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple, TypeVar
 
 from agent.context.cache_stats import cache_usage_record
+from agent.context.compressor import ContextCompressor
 from agent.context.pipeline import get_layer_meta, list_layer_metas
 from agent.llm.request_observation import RequestObservation
 from agent.llm.types import UsageInfo
@@ -34,6 +35,8 @@ _STORE_LOCK = threading.RLock()
 # 变更对比基线的族数量上限（每族 = scope × kind；各族按层存若干哈希条目，
 # 条目总量上限约为族数 × 层数）
 _MAX_DIFF_FAMILIES = 64
+_MAX_LIST_ITEMS = 500
+_TAIL_READ_CHUNK_BYTES = 64 * 1024
 
 
 # ======================================================================
@@ -158,12 +161,16 @@ class ContextSnapshot:
             # 获取模型上下文窗口
             model_context_window = self._get_model_context_window()
 
-            # 估算总 token 数（粗略：字符数 / 4）
-            total_chars = sum(
-                len(str(m.get("content", "")))
-                for m in messages
-            )
-            estimated_tokens = total_chars // 4
+            # 按请求口径估算：消息与工具 schema 分开记录，便于区分上下文正文
+            # 和工具目录对输入 token/缓存的贡献；这里只做观测，不改写模型请求。
+            message_tokens = ContextCompressor.estimate_tokens(messages)
+            tool_schema_tokens = ContextCompressor.estimate_tool_tokens(tools)
+            estimated_tokens = ContextCompressor.estimate_request_tokens(messages, tools)
+            prefix_break = self._compute_prefix_break(sections)
+            cache = self._build_cache_block(sections)
+            # 每消息估算只供本次 prefix_break 计算，不能随快照落盘。
+            for section in sections:
+                section.pop("_message_token_counts", None)
 
             self._snapshot = {
                 "call_id": call_id or uuid.uuid4().hex,
@@ -173,13 +180,15 @@ class ContextSnapshot:
                 "scope": scope,
                 "model_context_window": model_context_window,
                 "estimated_tokens": estimated_tokens,
+                "message_tokens": message_tokens,
+                "tool_schema_tokens": tool_schema_tokens,
                 "message_count": len(messages),
                 "tool_count": len(tools) if tools else 0,
                 "tool_names": tool_names,
                 "tools": tools or [],
                 "sections": sections,
-                "prefix_break": self._compute_prefix_break(sections),
-                "cache": self._build_cache_block(sections),
+                "prefix_break": prefix_break,
+                "cache": cache,
                 "prefix_drift": prefix_drift,
                 "legal_break": legal_break,
             }
@@ -257,6 +266,8 @@ class ContextSnapshot:
             "model": self._snapshot.get("model") if self._snapshot else None,
             "model_context_window": self._snapshot.get("model_context_window") if self._snapshot else None,
             "estimated_tokens": self._snapshot.get("estimated_tokens") if self._snapshot else None,
+            "message_tokens": self._snapshot.get("message_tokens") if self._snapshot else None,
+            "tool_schema_tokens": self._snapshot.get("tool_schema_tokens") if self._snapshot else None,
             "message_count": self._snapshot.get("message_count") if self._snapshot else None,
             "tool_count": self._snapshot.get("tool_count") if self._snapshot else None,
         }
@@ -286,6 +297,8 @@ class ContextSnapshot:
                 "kind": snapshot.get("kind"),
                 "scope": snapshot.get("scope"),
                 "estimated_tokens": snapshot.get("estimated_tokens"),
+                "message_tokens": snapshot.get("message_tokens"),
+                "tool_schema_tokens": snapshot.get("tool_schema_tokens"),
                 "message_count": snapshot.get("message_count"),
                 "tool_count": snapshot.get("tool_count"),
                 "sections": [
@@ -312,16 +325,35 @@ class ContextSnapshot:
             log(f"快照记录追加失败: {exc}", "DEBUG", tag="快照")
 
     @classmethod
+    def _read_tail_lines(cls, path: str, limit: int) -> List[str]:
+        """从 JSONL 文件尾部读取有限行，避免调试轮询加载完整历史。"""
+        safe_limit = max(1, min(limit, _MAX_LIST_ITEMS))
+        with open(path, "rb") as f:
+            end = f.seek(0, os.SEEK_END)
+            if end <= 0:
+                return []
+            position = end
+            chunks: List[bytes] = []
+            newline_count = 0
+            while position > 0 and newline_count <= safe_limit:
+                size = min(_TAIL_READ_CHUNK_BYTES, position)
+                position -= size
+                f.seek(position)
+                chunk = f.read(size)
+                chunks.append(chunk)
+                newline_count += chunk.count(b"\n")
+            data = b"".join(reversed(chunks))
+        return data.decode("utf-8", errors="replace").splitlines()[-safe_limit:]
+
+    @classmethod
     def list_records(cls, limit: int = 100) -> List[Dict[str, Any]]:
         """读取最近的连续捕获记录（JSONL 尾部，按时间正序返回）。"""
         path = cls._records_path()
         if not os.path.isfile(path):
             return []
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                lines = f.readlines()
             records: List[Dict[str, Any]] = []
-            for line in lines[-max(1, limit):]:
+            for line in cls._read_tail_lines(path, limit):
                 line = line.strip()
                 if not line:
                     continue
@@ -373,7 +405,7 @@ class ContextSnapshot:
             return ""
 
     @staticmethod
-    def list_snapshots() -> List[Dict[str, Any]]:
+    def list_snapshots(limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """列出所有已保存的快照（摘要信息 + 缓存命中简况，供列表直读与外部分析）。"""
         result: List[Dict[str, Any]] = []
         if not os.path.isdir(_SNAPSHOT_DIR):
@@ -417,6 +449,8 @@ class ContextSnapshot:
                     "legal_break": data.get("legal_break"),
                     "model_context_window": data.get("model_context_window", 0),
                     "estimated_tokens": data.get("estimated_tokens", 0),
+                    "message_tokens": data.get("message_tokens"),
+                    "tool_schema_tokens": data.get("tool_schema_tokens"),
                     "message_count": data.get("message_count", 0),
                     "tool_count": data.get("tool_count", 0),
                     "cache_hit_rate": call.get("cache_hit_rate") if measurable else None,
@@ -430,6 +464,8 @@ class ContextSnapshot:
             except Exception:
                 continue
         result.sort(key=lambda item: item["captured_at"], reverse=True)
+        if limit is not None:
+            result = result[:max(1, min(limit, _MAX_LIST_ITEMS))]
         return result
 
     @staticmethod
@@ -521,6 +557,9 @@ class ContextSnapshot:
                 "tool_calls": msg.get("tool_calls"),
                 "tool_call_id": msg.get("tool_call_id"),
                 "_sensitive_result": msg.get("_sensitive_result") is True,
+                # 在丢弃供应商扩展字段前保留请求级 token 估算，避免 section
+                # 统计漏算 reasoning/media 等模型可见载体。
+                "_token_estimate": ContextCompressor.estimate_tokens([msg]),
             })
 
         new_hashes: Dict[Tuple[str, str, str], str] = {}
@@ -536,6 +575,16 @@ class ContextSnapshot:
 
         def _make_section(layer: str, msgs: List[Dict]) -> Dict[str, Any]:
             section_chars = sum(m["chars"] for m in msgs)
+            message_token_counts = [
+                int(m["_token_estimate"])
+                if isinstance(m.get("_token_estimate"), int)
+                else ContextCompressor.estimate_tokens([m])
+                for m in msgs
+            ]
+            visible_messages = [
+                {key: value for key, value in message.items() if key != "_token_estimate"}
+                for message in msgs
+            ]
             digest = hashlib.sha1(
                 "".join(str(m["content"]) for m in msgs).encode("utf-8", errors="replace")
             ).hexdigest()[:12]
@@ -561,7 +610,8 @@ class ContextSnapshot:
                 "label": _layer_label(layer),
                 "count": len(msgs),
                 "chars": section_chars,
-                "estimated_tokens": section_chars // 4,
+                "estimated_tokens": sum(message_token_counts),
+                "_message_token_counts": message_token_counts,
                 "hash": digest,
                 # 与上一次快照对比：None=首次快照无基线，True/False=是否变更
                 "changed": None if previous is None else previous != digest,
@@ -571,7 +621,7 @@ class ContextSnapshot:
                 # 变动率元数据（注册中心；Web 展示缓存稳定性依据）
                 "volatility": meta.volatility if meta else None,
                 "volatility_label": meta.volatility_label if meta else None,
-                "messages": redact_tool_messages(msgs),
+                "messages": redact_tool_messages(visible_messages),
             }
 
         order = _layer_order()
@@ -603,15 +653,19 @@ class ContextSnapshot:
         before_tokens = 0
         for section in sections:
             stable = section.get("stable_count")
-            stable_chars = sum(
-                m["chars"] for m in section["messages"][:stable or 0]
-            )
+            message_token_counts = section.get("_message_token_counts")
+            if isinstance(message_token_counts, list):
+                stable_tokens = sum(message_token_counts[:stable or 0])
+            else:
+                stable_tokens = ContextCompressor.estimate_tokens(
+                    section["messages"][:stable or 0]
+                )
             if stable is None or stable < section["count"] or section.get("changed") is True:
                 return {
                     "layer": section["layer"],
                     "label": section["label"],
                     "index": stable or 0,
-                    "before_tokens": before_tokens + stable_chars // 4,
+                    "before_tokens": before_tokens + stable_tokens,
                 }
             before_tokens += section["estimated_tokens"]
         return {"layer": None, "label": None, "index": None, "before_tokens": before_tokens}

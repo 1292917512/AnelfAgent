@@ -140,6 +140,10 @@ export interface ContextSnapshotData {
   captured_at: number;
   model: string;
   model_context_window: number;
+  /** 消息正文及消息结构的估算 tokens（不含工具 schema） */
+  message_tokens?: number;
+  /** 工具 schema 的估算 tokens */
+  tool_schema_tokens?: number;
   estimated_tokens: number;
   message_count: number;
   tool_count: number;
@@ -159,6 +163,8 @@ export interface SnapshotStatus {
   captured_at: number | null;
   model: string | null;
   model_context_window: number | null;
+  message_tokens?: number | null;
+  tool_schema_tokens?: number | null;
   estimated_tokens: number | null;
   message_count: number | null;
   tool_count: number | null;
@@ -174,6 +180,8 @@ export interface SnapshotRecord {
   /** 对应完整快照文件名（logs/context_snapshots/） */
   file: string;
   model: string;
+  message_tokens?: number;
+  tool_schema_tokens?: number;
   estimated_tokens: number;
   message_count: number;
   tool_count: number;
@@ -208,6 +216,8 @@ export interface SnapshotListItem {
   /** 合法断裂原因（fold=对话折叠 / compress=上下文压缩；null=不在合法断裂窗口） */
   legal_break?: string | null;
   model_context_window: number;
+  message_tokens?: number;
+  tool_schema_tokens?: number;
   estimated_tokens: number;
   message_count: number;
   tool_count: number;

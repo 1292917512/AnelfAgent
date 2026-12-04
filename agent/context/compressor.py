@@ -37,6 +37,7 @@ from core.tool_results import extract_error_text
 
 _CHARS_PER_TOKEN = 4
 _TOKENS_PER_MESSAGE = 4  # 每条消息的结构开销（参考 Mini-Agent / OpenAI 计数惯例）
+_TOKENS_PER_TOOL = 3  # 工具 schema 的函数/分隔结构开销
 _SMALL_WINDOW_TOKENS = 32_000
 _SMALL_WINDOW_FALLBACK_RATIO = 0.85
 
@@ -590,6 +591,43 @@ class ContextCompressor:
             except Exception:
                 pass  # 编码异常（如特殊 token 序列）回退字符估算
         return total_chars // _CHARS_PER_TOKEN + media_tokens
+
+    @staticmethod
+    def estimate_tool_tokens(tools: Optional[List[Dict]]) -> int:
+        """估算工具 schema 的 token 数，不修改工具定义或模型请求。
+
+        快照与容量诊断需要按请求口径覆盖工具 schema；工具 schema 不属于
+        messages，因此不能复用 ``estimate_tokens`` 的消息结构开销。
+        """
+        if not tools:
+            return 0
+        parts: List[str] = []
+        total_chars = 0
+        for tool in tools:
+            try:
+                part = json.dumps(tool, ensure_ascii=False, sort_keys=True, default=str)
+            except (TypeError, ValueError):
+                part = str(tool)
+            parts.append(part)
+        total_chars = sum(len(part) for part in parts)
+        enc = _get_tiktoken_encoding()
+        if enc is not None:
+            try:
+                cache = ContextCompressor._token_est_cache
+                return (
+                    sum(ContextCompressor._encode_part(enc, part, cache) for part in parts)
+                    + _TOKENS_PER_TOOL * len(tools)
+                )
+            except Exception:
+                pass
+        return total_chars // _CHARS_PER_TOKEN + _TOKENS_PER_TOOL * len(tools)
+
+    @staticmethod
+    def estimate_request_tokens(
+            messages: List[Dict], tools: Optional[List[Dict]] = None,
+    ) -> int:
+        """估算一次模型请求的输入 token（消息 + 工具 schema）。"""
+        return ContextCompressor.estimate_tokens(messages) + ContextCompressor.estimate_tool_tokens(tools)
 
     # 多模态块 token 估算常数（启发式，不求精确只求不再计 0）：
     # 图片经 optimize_for_vision 统一压缩到 ≤1568px / ≤1MB，

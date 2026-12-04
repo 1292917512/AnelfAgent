@@ -37,6 +37,10 @@ Responses 请求。先核对模型、协议、端点摘要与流式标记，再�
 列表与详情只显示同一 `call_id` 的缓存用量。旧文件的 `last_call`/`last_call_any` 无法证明归属，
 仍可查看输入，但命中率标为未关联。缺 usage、缺缓存字段、失败与取消分别展示，不冒充 0%。
 `recent` 是捕获前主回复的聚合参考，与当前调用分开展示；观测字段不进入模型请求或持久化消息历史。
+快照的 `estimated_tokens` 是请求级估算，包含消息与工具 schema；`message_tokens` 与各 section
+的 `estimated_tokens` 只表示消息部分，`tool_schema_tokens` 单独表示工具目录开销。
+`expected_prefix_tokens` 和 `prefix_break.before_tokens` 仍只估算消息前缀，不能与请求级总量直接混用，
+也不能单独据此断言供应商实际缓存计费。
 
 ## 上下文层红线清单
 
