@@ -1145,8 +1145,8 @@ async def _note_read_result(payload: dict[str, Any], start: int, end: int) -> st
             payload["content"] = content
             view = payload["heading"] + "\n" + content if "heading" in payload else content
             payload["view"] = _with_line_numbers(view, start)
-            payload["review_hint"] = ("needs_review 的旧结论当前不可采用，原稿已保留。现版原件只说明现状，不能反推旧稿。"
-                                      "询问现状或有效性时，凭 evidence 和公开原件只读作答并收尾。"
+            payload["review_hint"] = ("旧结论能否沿用以 can_reuse_conclusion 为准。原稿已保留。"
+                                      "现状按 linked_sources 的现版原文作答。手写旁注和现版摘录都不能反推旧稿。询问只读。"
                                       "unavailable_for_public_conclusion 只表示依据当前不可用于共享专题，"
                                       "其内容、原因及是否仍存均不据此推断或披露。")
     if pins or has_domain_links(content):

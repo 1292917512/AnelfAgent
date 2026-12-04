@@ -28,12 +28,52 @@ def test_section_editor_changes_only_the_named_line_and_rejects_ambiguous_proof(
         replace_conclusion(raw + "## Berth\n", "## Berth", "Finding", "mem:4@v2")
     with pytest.raises(ValueError):
         replace_conclusion(raw, "## Berth", "Finding", "mem:4@v2\nmem:5@v1")
-    old = "> A note cites mem:4 and remains ordinary."
+    old = f"# History\n{MARKER} A handwritten finding cites mem:4.\n{MARKER} mem:5@v1 was read.\n"
     assert mask_conclusions("memory/topics/old.md", old) == (old, ())
+    entered = replace_conclusion(old, "# History", "A current finding.", "mem:4@v2")
+    assert replace_conclusion(entered, "# History", "", "") == old
+    broken = f"{MARKER} mem:4@v2 mem:4@v3 | ambiguous"
+    masked, (claim,) = mask_conclusions("memory/projects/port.md", broken)
+    assert "ambiguous" not in masked and not claim.current({4: 3})
     sample = f"# Sample\n~~~md\n{MARKER} mem:4@v2 | example\n~~~\n"
     updated = replace_conclusion(sample, "# Sample", "Review mem:99 in prose.", "mem:4@v2")
     assert sample[9:] in updated
     assert [c.target for c in note_citations(updated, topic=True) if c.target.startswith("mem:")] == ["mem:4"]
+
+
+@pytest.mark.parametrize("column_present", [False, True])
+async def test_handwritten_conclusion_tag_recovers_its_ordinary_links_once(tmp_path, column_present):
+    key = "memory/topics/log.md"
+    path = tmp_path / key
+    path.parent.mkdir(parents=True)
+    text = f"# Log\n{MARKER} My handwritten finding cites mem:17.\n"
+    path.write_text(text, encoding="utf8")
+    db_path = str(tmp_path / "memory.db")
+    embedder = AsyncMock()
+    store = MemoryStore(db_path)
+    try:
+        await index_single_file(store, embedder, path, key)
+        db = await store._get_db()
+        await db.execute("DELETE FROM schema_meta WHERE key='versioned_topic_links'")
+        if column_present:
+            await db.execute("DELETE FROM note_links WHERE target='mem:17'")
+            await db.execute("UPDATE note_links SET source_version=0 WHERE path=?", (key,))
+        else:
+            await db.execute("ALTER TABLE note_links DROP COLUMN source_version")
+        await db.commit()
+        await store.close()
+        store = MemoryStore(db_path)
+        assert (await store.get_file(key))["link_revision"] is None
+        assert await index_single_file(store, embedder, path, key) == 0
+        links = await store.references.citations([], path=key)
+        assert {r["target"] for r in links} == {"mem:17", Reference("tag", ("type:conclusion",)).key}
+        assert all("source_version" not in r for r in links)
+        await store.close()
+        store = MemoryStore(db_path)
+        assert (await store.get_file(key))["link_revision"]
+        assert path.read_text(encoding="utf8") == text and not embedder.mock_calls
+    finally:
+        await store.close()
 
 
 async def test_live_topic_reads_upgrade_restart_and_heartbeat_share_current_evidence(tmp_path, monkeypatch):
@@ -92,11 +132,15 @@ async def test_live_topic_reads_upgrade_restart_and_heartbeat_share_current_evid
                      notes._tool_read_memory_file(key.replace("/", "\\"))):
             data = json.loads(await read)
             assert "approval was amber" not in str(data) and data["conclusions"][0]["status"] == "needs_review"
+            assert data["conclusions"][0]["can_reuse_conclusion"] is False
             previews = {p["reference"]: p["resource"] for p in data["linked_sources"]}
             assert previews[f"mem:{a}"]["version"] == 2 and previews[f"mem:{a}"]["excerpt"] == changed.content
             assert len(previews) == 2
         with pytest.raises(ValueError, match="保留原稿"):
             notes.write_note_snapshot(key, data["content"], expected_revision=data["revision"])
+        history = json.loads(await tools.get_memory(a))
+        event = next(row for row in history["audit"] if row["action"] == "update")
+        assert (event["detail_version"], event["detail"], event["version_after"]) == (1, "Harbor gate.", 2)
         assert "error" in await write("Old evidence.", f"mem:{a}@v1", second["revision"])
         repaired = await write("Harbor decision withdrawn.", f"mem:{a}@v2", second["revision"])
         assert repaired["ok"]

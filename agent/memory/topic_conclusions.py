@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     from .store.reference_index import ReferenceIndex
 
 MARKER = "> " + tag_label("type", "conclusion")
+_HEADER = re.compile(
+    re.escape(MARKER) + r"[ \t]+(?P<pins>mem:[0-9]+@v[^\s|]*(?:[ \t]+mem:[^\s|]+)*)[ \t]+\|(?:[ \t]|$)"
+)
 _PIN = re.compile(r"mem:([1-9][0-9]{0,18})@v([1-9][0-9]{0,18})")
 _MAX_INT = (1 << 63) - 1
 
@@ -73,15 +76,17 @@ class TopicConclusion:
             else:
                 fact.update(current_version=actual, status="current" if actual == expected else "version_changed")
             facts.append(fact)
-        return {**self.status(versions), "evidence": facts}
+        status = self.status(versions)
+        return {**status, "can_reuse_conclusion": status["status"] == "current", "evidence": facts}
 
 
 def parse_conclusion(line: str, number: int) -> TopicConclusion | None:
-    if not line.startswith(MARKER):
+    """只有显式版本引用头和分隔符共同标记受管结论，手写标签仍属于正文。"""
+    header = _HEADER.match(line)
+    if not header:
         return None
-    refs, sep, text = line[len(MARKER):].partition(" | ")
-    text = text.strip() if sep else ""
-    return TopicConclusion(number, parse_pins(refs), text if len(text) <= 360 else "")
+    text = line[header.end():].strip()
+    return TopicConclusion(number, parse_pins(header["pins"]), text if len(text) <= 360 else "")
 
 
 def mask_conclusions(path: str, content: str, start: int = 1, *,
@@ -144,14 +149,14 @@ def replace_conclusion(content: str, heading: str, statement: str, evidence: str
     selected = [i for i, value in headings if value == heading]
     if len(selected) > 1:
         raise ValueError("同名小节不唯一，请先区分标题")
-    new_line = f"{MARKER} {evidence} | {statement}\n" if statement else ""
+    new_line = f"{MARKER} {' '.join(evidence.split())} | {statement}\n" if statement else ""
     if not selected:
         if not new_line:
             return content
         return content + ("" if not content or content.endswith("\n") else "\n") + heading + "\n" + new_line
     start = selected[0] + 1
     stop = next((i for i, _ in headings if i >= start), len(lines))
-    matches = [i for i in range(start, stop) if i in prose_lines and lines[i].startswith(MARKER)]
+    matches = [i for i in range(start, stop) if i in prose_lines and _HEADER.match(lines[i])]
     if len(matches) > 1:
         raise ValueError("小节内有多条工作结论，请先分成独立小节")
     if matches:

@@ -4,7 +4,7 @@
 ``memory_tools_port`` 晚绑定端口分发（工具 import 时注册、拿不到构造参数；
 由 agent.runtime.wiring 统一施绑）。
 
-Model Experience：召回和联想统一返回出处、时间语义与材料指针；get_memory 可读完整出处。
+Model Experience：召回和联想统一返回出处、时间语义与材料指针；get_memory 可读出处与修订前摘录的版本。
 每条结果增加短出处字段，不新增模型调用；仅进入工具结果，不触碰稳定前缀。
 数据集目录工具读取最近确认的观测值及忙碌状态，增加几十 token，不调用模型、不改变前缀。
 标签治理建议及每页最多 20 条豁免按需进入工具结果，不新增调用、不改变稳定前缀。
@@ -1004,6 +1004,19 @@ async def tag_curation_exempt(
         return error_from_exception(e, action="登记标签豁免")
 
 
+def _audit_event_view(event: dict[str, Any]) -> dict[str, Any]:
+    """标明更新审计摘录所来自的旧版本；缺版本的既有事件保持原样。"""
+    view: dict[str, Any] = {"action": event["action"], "actor": event.get("actor") or "",
+                            "time": time.strftime("%m-%d %H:%M", time.localtime(event["timestamp"]))}
+    if detail := event.get("detail"):
+        view["detail"] = detail[:60]
+        if event["action"] == "update" and isinstance(data := event.get("data"), dict):
+            version = data.get("version")
+            if isinstance(version, int) and version > 1:
+                view.update(detail_version=version - 1, version_after=version)
+    return view
+
+
 @deferred_tool(
     group="memory",
     tags=["core", "heartbeat"],
@@ -1103,15 +1116,7 @@ async def get_memory(memory_id: int) -> str:
             result.update({k: v for k, v in neighbors.items() if v})
         audit = await store.list_audit(memory_id=entry.id, limit=5)
         if audit:
-            result["audit"] = [
-                {
-                    "action": a["action"],
-                    "actor": a.get("actor") or "",
-                    "time": time.strftime("%m-%d %H:%M", time.localtime(a["timestamp"])),
-                    **({"detail": a["detail"][:60]} if a["detail"] else {}),
-                }
-                for a in audit
-            ]
+            result["audit"] = [_audit_event_view(event) for event in audit]
         return json.dumps(result, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action="读取记忆")
