@@ -51,6 +51,31 @@ _PROMPT_TIMEOUT = (
 )
 
 
+def _record_llm_abort(
+        ctx: ExecutionContext,
+        state: RoundState,
+        early_runner: Optional["_EarlyToolRunner"],
+) -> None:
+    """记录一次用户中断，并撤销尚未完成的流中工具调用。"""
+    if early_runner is not None:
+        early_runner.abandon(cancel=True)
+    log(f"LLM 调用被用户中止 (轮次 {state.iteration + 1})，循环顶部收束", tag="中断")
+    ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮: LLM 调用被用户中止")
+
+
+def _record_llm_timeout(ctx: ExecutionContext, state: RoundState) -> None:
+    """把 LLM 超时转成已有的可续跑提示，而不是直接终止执行。"""
+    timeout_val = ctx.mind.config.llm_timeout
+    log(f"LLM 调用超时 ({timeout_val}s)，注入恢复提示继续循环", "WARNING", tag="思维")
+    ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮: LLM 调用超时 ({timeout_val}s)")
+    ctx.tool_chain.append({
+        "role": "system",
+        "content": _PROMPT_TIMEOUT.format(timeout=timeout_val),
+        "_source": {"origin": "timeout_recovery"},
+    })
+    state.iteration += 1
+
+
 async def _recover_image_input_error(
         ctx: ExecutionContext,
         state: RoundState,
@@ -130,21 +155,10 @@ async def _invoke_llm_round(
             abort_event=ctx.abort_event,
         )
     except LLMCallAborted:
-        if early_runner is not None:
-            early_runner.abandon(cancel=True)
-        log(f"LLM 调用被用户中止 (轮次 {state.iteration + 1})，循环顶部收束", tag="中断")
-        ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮: LLM 调用被用户中止")
+        _record_llm_abort(ctx, state, early_runner)
         return None
     except asyncio.TimeoutError:
-        timeout_val = mind.config.llm_timeout
-        log(f"LLM 调用超时 ({timeout_val}s)，注入恢复提示继续循环", "WARNING", tag="思维")
-        ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮: LLM 调用超时 ({timeout_val}s)")
-        ctx.tool_chain.append({
-            "role": "system",
-            "content": _PROMPT_TIMEOUT.format(timeout=timeout_val),
-            "_source": {"origin": "timeout_recovery"},
-        })
-        state.iteration += 1
+        _record_llm_timeout(ctx, state)
         return None
     except Exception as exc:
         if not ctx.vision_transport_degraded and is_image_input_error(exc, llm_messages):
@@ -155,6 +169,12 @@ async def _invoke_llm_round(
                     options=ctx.options, stream=_streaming_enabled(),
                     on_tool_call_ready=on_tool_call_ready,
                 )
+            except LLMCallAborted:
+                _record_llm_abort(ctx, state, early_runner)
+                return None
+            except asyncio.TimeoutError:
+                _record_llm_timeout(ctx, state)
+                return None
             except Exception as recovery_exc:
                 # 恢复请求若又遇到上下文超限/网络等真实故障，继续走既有
                 # overflow 处理；不会把图片解析错误误吞成成功。
@@ -163,4 +183,4 @@ async def _invoke_llm_round(
         handled, aborted = await _await_with_abort(_handle_overflow(ctx, state, exc), ctx.abort_event)
         if aborted or handled:
             return None
-        raise
+        raise exc
