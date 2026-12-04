@@ -349,6 +349,9 @@ async def test_graph_chain_needs_current_sources_and_matching_scene(library, mon
 
     hit = (await follow())[-1]
     assert hit.id == f"mem:{upstream}" and len(hit.provenance["via_relations"]) == 2
+    assert hit.provenance["via_predicates"] == ["blocked_by", "depends_on"]
+    from agent.memory.recall_format import format_recall_result
+    assert format_recall_result(hit)["provenance"]["via_predicates"] == hit.provenance["via_predicates"]
     fallback = [seeds[1], MemorySearchResult.from_entry(await store.get(await add(store, "another record")), .8)]
     found = await follow_evidence(store, "Harbor transfer stopped at the tide gate", "", fallback, fallback,
                                   limit=2, deadline=asyncio.get_running_loop().time() + 3,
@@ -362,10 +365,36 @@ async def test_graph_chain_needs_current_sources_and_matching_scene(library, mon
     other = await store.get(upstream)
     other.tags = ["user:qq:a", "group:qq:other", "env:prod"]
     await store.update(other, expected_version=other.version)
+    with pytest.raises(ValueError, match="重新查询"):
+        await store.graph.update_relation(edge["id"], verification="verified", verification_reason="旧核验",
+                                          expected_revision=edge["revision"])
+    edge = await store.graph.get_relation(second["id"])
     await store.graph.update_relation(edge["id"], verification="verified", verification_reason="复核来源",
                                       expected_revision=edge["revision"])
     assert await follow() == seeds
     judge.assert_not_awaited()
+
+
+async def test_employment_path_can_locate_headquarters_but_cannot_explain_a_promotion(library):
+    from agent.memory.recall_format import format_recall_line
+
+    store, _, _ = library
+    first = await add(store, "Ada works for Northstar.")
+    second = await add(store, "Northstar has its headquarters in Lyon.")
+    filler = await add(store, "General notes.")
+    for mid, left, predicate, right in ((first, "person:ada", "works_for", "thing:northstar"),
+                                         (second, "thing:northstar", "headquartered_in", "thing:lyon")):
+        edge = await store.graph.add_relation(left, predicate, right, source_memory_id=mid)
+        await store.graph.update_relation(edge["id"], verification="verified", verification_reason="checked",
+                                          expected_revision=edge["revision"])
+    base = [MemorySearchResult.from_entry(await store.get(i), .8) for i in (first, filler)]
+    async def follow(question):
+        return await follow_evidence(store, question, "", base, base, mode="links", limit=2,
+                                     deadline=asyncio.get_running_loop().time() + 3)
+    assert await follow("Why was Ada promoted?") == base
+    support = (await follow("Where is Ada's employer headquartered?"))[-1]
+    rendered = await format_recall_line(None, support)
+    assert support.id == f"mem:{second}" and "headquartered_in" in rendered and "核对因果" not in rendered
 
 
 async def test_goal_keeps_report_after_scoped_work_details_expire(library):

@@ -101,7 +101,7 @@ def _edge_json(edge: Dict[str, Any]) -> Dict[str, Any]:
         "symmetric": edge["symmetric"],
         "strength": edge["strength"],
         "evidence": edge["evidence"],
-        **({"source_memory_id": edge["source_memory_id"]}
+        **({"source_memory_id": edge["source_memory_id"], "source_version": edge["source_version"]}
            if edge.get("source_memory_id") else {}),
         "verification": verification_status(edge), "revision": revision(edge),
         "verification_detail": edge["metadata"].get("verification", {}),

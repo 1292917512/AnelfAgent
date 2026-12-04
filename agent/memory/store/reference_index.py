@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 
-from ..memory_types import GOAL_SOURCE, MemoryType
+from ..memory_types import GOAL_SOURCE, MemoryEntry, MemoryType
 from ..note_references import NOTE_REFERENCE_VERSION, NoteCitation, Reference
+from ._shared import MEM_COLUMNS_NO_EMB, row_to_entry
 from .section_links import section_neighbors
+from .topic_reviews import ClaimLookup, ReviewKey, pending_claims, relocate_claims, topic_reviews
 from .topic_scope import backfill_scopes, init_topic_scope, scoped_successors
 
 if TYPE_CHECKING:
@@ -65,10 +67,12 @@ async def init_reference_index(db: aiosqlite.Connection) -> None:
 
 
 async def replace_note_links(db: aiosqlite.Connection, path: str, revision: str, links: list[NoteCitation]) -> None:
+    pending = await pending_claims(db, path) if any(link.source_version for link in links) else []
     await db.execute("DELETE FROM note_links WHERE path=?", (path,))
     if links:
-        await db.executemany("INSERT INTO note_links(path,line,section,heading,target,source_version) VALUES(?,?,?,?,?,?)",
-                             [(path, l.line, l.section, l.heading, l.target, l.source_version) for l in links])
+        await db.executemany("INSERT INTO note_links(path,line,section,heading,target,source_version,claim_key) VALUES(?,?,?,?,?,?,?)",
+                             [(path, l.line, l.section, l.heading, l.target, l.source_version, l.claim_key) for l in links])
+    await relocate_claims(db, path, revision, links, pending)
     await db.execute("INSERT OR REPLACE INTO note_link_files(path,revision,parser) VALUES(?,?,?)",
                      (path, revision, NOTE_REFERENCE_VERSION))
 
@@ -83,6 +87,14 @@ class ReferenceIndex:
         rows = await db.execute_fetchall("SELECT id,version FROM public_topic_facts WHERE id IN (SELECT value FROM json_each(?))",
                                         (json.dumps(sorted(ids)),))
         return {row[0]: row[1] for row in rows}
+
+    async def public_facts(self, ids: set[int]) -> dict[int, MemoryEntry]:
+        """用同一 SQLite 快照读取本批专题原件，省去按条解析重定向和向量。"""
+        db = await self._conn.get_db()
+        rows = await db.execute_fetchall(f"SELECT {MEM_COLUMNS_NO_EMB} FROM memories WHERE id IN ("
+            "SELECT id FROM public_topic_facts WHERE id IN (SELECT value FROM json_each(?)))",
+            (json.dumps(sorted(ids)),))
+        return {row["id"]: row_to_entry(row, with_embedding=False) for row in rows}
 
     @asynccontextmanager
     async def guard_fact_versions(self, pins: dict[int, int]) -> AsyncIterator[None]:
@@ -112,8 +124,8 @@ class ReferenceIndex:
         async with self._conn.tx(db):
             await backfill_scopes(db, pinned, limit)
 
-    async def topic_successors(self, mid: int, limit: int = 4) -> list[int]:
-        return await scoped_successors(await self._conn.get_db(), mid, limit)
+    async def topic_successors(self, mid: int, limit: int = 4, *, through: int | None = None) -> list[int]:
+        return await scoped_successors(await self._conn.get_db(), mid, limit, through)
 
     async def reindex_note(self, path: str, revision: str, links: list[NoteCitation]) -> None:
         db = await self._conn.get_db()
@@ -126,7 +138,7 @@ class ReferenceIndex:
         """依 rowid 轮转一小批引用。后插入的引用、已检查的目标均会重新经过。"""
         db = await self._conn.get_db()
         cursor = await (await db.execute("SELECT value FROM schema_meta WHERE key='note_review_cursor'")).fetchone()
-        sql = """SELECT n.rowid AS cursor,n.path,n.line,n.target,n.source_version,f.revision,
+        sql = """SELECT n.rowid AS cursor,n.path,n.line,n.target,n.source_version,n.review_through,f.revision,
                  (SELECT json_group_array(p.target) FROM note_links p WHERE p.path=n.path AND p.line=n.line
                   AND p.source_version>0) AS line_pins FROM note_links n
                  JOIN note_link_files f USING(path) WHERE f.parser=? AND n.rowid>? ORDER BY n.rowid LIMIT ?"""
@@ -148,6 +160,9 @@ class ReferenceIndex:
                     WHERE n.path=? AND line=? AND target=? AND revision=?""", (*key, row["revision"]))).fetchone()
                 if not current:
                     continue
+                if row.get("next_through") != row.get("review_through"):
+                    await db.execute("UPDATE note_links SET review_through=? WHERE path=? AND line=? AND target=?",
+                                     (row.get("next_through"), *key))
                 if reason:
                     await db.execute("""INSERT INTO note_reference_issues VALUES(?,?,?,?,?)
                         ON CONFLICT(path,line,target) DO UPDATE SET reason=excluded.reason,signature=excluded.signature
@@ -181,21 +196,8 @@ class ReferenceIndex:
             AND active=1 AND signature IN (SELECT value FROM json_each(?))""", (json.dumps(signatures),))
         return {r[0] for r in rows}
 
-    async def topic_reviews(self, keys: list[tuple[str, int, str]]) -> dict[tuple[str, int, str], int]:
-        """精确回查所读行的复核提示，每次披露前重新核对两份公开原件和当前豁免。"""
-        if not keys:
-            return {}
-        db = await self._conn.get_db()
-        rows = await db.execute_fetchall("""SELECT n.path,n.line,n.target,c.mid FROM json_each(?) k
-            JOIN note_links n ON n.path=json_extract(k.value,'$[0]') AND n.line=json_extract(k.value,'$[1]')
-                AND n.target=json_extract(k.value,'$[2]')
-            JOIN note_reference_issues i ON i.path=n.path AND i.line=n.line AND i.target=n.target
-            JOIN note_review_sources c ON c.signature=i.signature
-            JOIN public_topic_facts a ON a.id=CAST(substr(n.target,5) AS INTEGER) AND a.version=n.source_version
-            JOIN public_topic_facts b ON b.id=c.mid AND b.version=c.version
-            WHERE NOT EXISTS(SELECT 1 FROM graph_curation_exemptions x WHERE x.kind='note_reference'
-                AND x.signature=i.signature AND x.active=1)""", (json.dumps(keys),))
-        return {(r[0], r[1], r[2]): r[3] for r in rows}
+    async def topic_reviews(self, keys: Sequence[ClaimLookup]) -> dict[ReviewKey, int]:
+        return await topic_reviews(await self._conn.get_db(), keys) if keys else {}
 
     async def has_routes(self, ids: list[int]) -> bool:
         if not ids:

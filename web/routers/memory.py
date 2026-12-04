@@ -515,7 +515,9 @@ _graph_svc = GraphService()
 
 
 @router.get("/graph")
-@_runtime_fallback(lambda **kw: {"nodes": [], "edges": [], "stats": {}})
+@_runtime_fallback(lambda **kw: {"nodes": [], "edges": [], "stats": {
+    "nodes": 0, "edges": 0, "node_types": {}, "top_predicates": {},
+}})
 async def get_graph(
     predicate: str = Query(default=""),
     origin: str = Query(default=""),

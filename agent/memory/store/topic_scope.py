@@ -65,12 +65,13 @@ async def backfill_scopes(db: aiosqlite.Connection, pinned: set[int], limit: int
         await db.execute("UPDATE schema_meta SET value=? WHERE key='topic_scope_cursor'", (str(rows[-1][0]),))
 
 
-async def scoped_successors(db: aiosqlite.Connection, mid: int, limit: int) -> list[int]:
-    # 每个精确组合只读索引尾部，避免为一个高频专题排序全部历史。
+async def scoped_successors(db: aiosqlite.Connection, mid: int, limit: int, through: int | None) -> list[int]:
+    # 每个精确组合只读一个主键窗口，长专题在后续心跳继续。
     pairs = await db.execute_fetchall("SELECT subject,topic FROM topic_fact_scopes WHERE mid=?", (mid,))
     found: set[int] = set()
     for subject, topic in pairs:
         rows = await db.execute_fetchall("""SELECT mid FROM topic_fact_scopes
-            WHERE subject=? AND topic=? AND mid>? ORDER BY mid DESC LIMIT ?""", (subject, topic, mid, limit))
+            WHERE subject=? AND topic=? AND mid>? AND mid<=? ORDER BY mid DESC LIMIT ?""",
+            (subject, topic, mid, through if through is not None else (1 << 63) - 1, limit))
         found.update(r[0] for r in rows)
     return sorted(found, reverse=True)[:limit]

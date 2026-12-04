@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .evidence_sources import ordinary_source
+from .evidence_terms import graph_answers_question
 from .graph.verification import current_source
 from .memory_types import MemorySearchResult
 from .navigation import active_memory, citations
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, slots=True)
 class EvidenceRoute:
     note: dict[str, Any] | None = None
-    edges: tuple[tuple[int, str], ...] = ()
+    edges: tuple[tuple[int, str, str], ...] = ()
 
     async def verify(self, store: MemoryStore) -> dict[str, Any] | None:
         provenance: dict[str, Any] = {}
@@ -34,12 +35,13 @@ class EvidenceRoute:
             if not any(row["revision"] == n["revision"] and row["target"] == n["target"] for row in rows):
                 return None
             provenance["via_note"] = f"{n['path']}:{n['section']}"
-        for edge_id, revision in self.edges:
+        for edge_id, revision, _ in self.edges:
             edge = await store.graph.get_relation(edge_id, active_nodes=True)
             if not edge or not current_source(edge) or edge["revision"] != revision:
                 return None
         if self.edges:
-            provenance["via_relations"] = [Reference("relation", (str(i),)).key for i, _ in self.edges]
+            provenance["via_relations"] = [Reference("relation", (str(i),)).key for i, _, _ in self.edges]
+            provenance["via_predicates"] = [predicate[:80] for _, _, predicate in self.edges]
         return provenance
 
 
@@ -84,9 +86,9 @@ async def _routes(store: MemoryStore, mid: int, ids: list[int]) -> dict[int, Evi
             elif ref.kind == "relation":
                 edge = await store.graph.get_relation(int(ref.parts[0]), active_nodes=True)
                 if edge and current_source(edge):
-                    routes.setdefault(edge["source_memory_id"], EvidenceRoute(link, ((edge["id"], edge["revision"]),)))
+                    routes.setdefault(edge["source_memory_id"], EvidenceRoute(link, ((edge["id"], edge["revision"], edge["predicate"]),)))
     for anchor, other in await store.graph.source_chains(mid):
-        path = ((anchor["id"], anchor["revision"]), (other["id"], other["revision"]))
+        path = tuple((edge["id"], edge["revision"], edge["predicate"]) for edge in (anchor, other))
         routes.setdefault(other["source_memory_id"], EvidenceRoute(edges=path))
     return routes
 
@@ -115,6 +117,8 @@ async def explicit_pair(store: MemoryStore, query: str, seeds: list[MemorySearch
             hit = MemorySearchResult.from_entry(entry, anchor.score)
             if (hit.id in present or not ordinary_source(hit) or hit.content_key() == anchor.content_key()
                     or not await compatible_subjects(store, anchor, hit)):
+                continue
+            if path.edges and not graph_answers_question(query, anchor.snippet, hit.snippet, tuple(p for _, _, p in path.edges)):
                 continue
             terms = {w.casefold() for w in tokenize_for_query(hit.snippet)}
             ranked.append((len(words & terms), hit, path))

@@ -35,10 +35,10 @@ class GraphService:
         for edge in edges:
             node_ids.add(edge["subject"]["id"])
             node_ids.add(edge["object"]["id"])
-        nodes = [await graph.get_node_by_id(nid) for nid in sorted(node_ids)]
+        nodes = await graph.get_nodes_by_ids(list(node_ids))
         stats = await graph.stats()
         return {
-            "nodes": [n for n in nodes if n is not None],
+            "nodes": [nodes[nid] for nid in sorted(nodes)],
             "edges": edges,
             "stats": stats,
         }

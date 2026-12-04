@@ -24,6 +24,7 @@ class MemoryOrigin(BaseModel):
     part: int = Field(default=0, ge=0)
     quote: str = Field(default="", max_length=200)
     role: Literal["", "user", "assistant"] = ""
+    speaker_scope: str = ""
     message_hash: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
     message_ids: list[Annotated[int, Field(strict=True, gt=0)]] = Field(default_factory=list)
     capture_key: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
@@ -38,6 +39,14 @@ class MemoryOrigin(BaseModel):
             return value
         if value != "_global" and not parse_entity_scope(value)[0]:
             raise ValueError("材料会话无效")
+        return value
+
+    @field_validator("speaker_scope")
+    @classmethod
+    def valid_speaker(cls, value: str) -> str:
+        from agent.messages import parse_entity_scope
+        if value and parse_entity_scope(value)[0] != "user":
+            raise ValueError("发言者须为用户身份")
         return value
 
 

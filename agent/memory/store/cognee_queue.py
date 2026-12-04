@@ -56,6 +56,7 @@ class CogneeSyncQueue:
         *,
         entry_kind: str = ENTRY_KIND_MEMORY,
         force: bool = False,
+        previous_version: int | None = None,
     ) -> None:
         """在当前事务中追加 Cognee 投影操作，并压缩尚未执行的旧操作。
 
@@ -65,31 +66,32 @@ class CogneeSyncQueue:
         """
         if not self._projection_enabled or entry_id <= 0:
             return
-        if (
+        unchanged = (
             operation == "upsert"
             and not force
             and entry_kind == ENTRY_KIND_MEMORY
-            and payload
+            and payload is not None
             and memory_is_projectable(payload)
             and await self._already_projected(db, entry_id, payload)
-        ):
-            # 状态已同步：作废残留的待执行条目后不再入队
+        )
+        if entry_kind == ENTRY_KIND_MEMORY and (not unchanged or previous_version is not None):
+            # 原文指纹相同时，只有刚失去核验基线的边需要撤回旧投影。
+            sql = "SELECT subject_id,object_id FROM graph_edges WHERE source_memory_id=? AND archived=0"
+            params = [entry_id]
+            if unchanged and previous_version is not None:
+                sql += (" AND json_extract(metadata_json,'$.verification.status')='verified'"
+                        " AND json_extract(metadata_json,'$.verification.source_version')=?")
+                params.append(previous_version)
+            rows = await (await db.execute(sql, params)).fetchall()
+            for node_id in sorted({int(node) for row in rows for node in row}):
+                await self.enqueue_sync(db, node_id, "upsert", {"node_id": node_id}, entry_kind=ENTRY_KIND_GRAPH_NODE)
+        if unchanged:
             await db.execute(
                 "DELETE FROM cognee_sync_queue "
                 "WHERE entry_kind=? AND entry_id=? AND status IN ('pending', 'failed')",
                 (entry_kind, entry_id),
             )
             return
-        if entry_kind == ENTRY_KIND_MEMORY:
-            # 来源标签/私密度属于关系文档的一部分，与原始变更同事务入队。
-            rows = await (await db.execute(
-                "SELECT subject_id AS id FROM graph_edges WHERE source_memory_id=? AND archived=0 "
-                "UNION SELECT object_id AS id FROM graph_edges WHERE source_memory_id=? AND archived=0",
-                (entry_id, entry_id),
-            )).fetchall()
-            for row in rows:
-                await self.enqueue_sync(db, int(row["id"]), "upsert", {"node_id": int(row["id"])},
-                                        entry_kind=ENTRY_KIND_GRAPH_NODE)
         if (
             operation == "upsert"
             and entry_kind == ENTRY_KIND_MEMORY

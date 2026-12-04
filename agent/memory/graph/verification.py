@@ -42,5 +42,7 @@ def revision(edge: dict[str, Any]) -> str:
     """核验基线包含关系身份、证据和裁决；访问计数与强度衰减不使基线失效。"""
     value = {key: edge.get(key) for key in ("id", "predicate", "symmetric", "evidence", "source_memory_id",
                                            "origin", "metadata", "archived")}
+    if edge.get("source_memory_id") is not None:
+        value["source_version"] = edge["source_version"]
     value.update(subject=edge["subject"]["node_key"], object=edge["object"]["node_key"])
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:20]

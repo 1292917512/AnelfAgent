@@ -88,6 +88,17 @@ def test_only_undated_cause_questions_can_follow_a_temporal_plan():
         assert not followup.undated_followup_question(question)
 
 
+def test_causal_paths_require_asserted_evidence_for_the_question():
+    from agent.memory.evidence_terms import graph_answers_question
+
+    query, anchor = "Why was Ada promoted?", "Ada was promoted."
+    neutral = ("works_for", "located_in")
+    assert not graph_answers_question(query, anchor, "Ada travelled because she was curious.", neutral)
+    assert not graph_answers_question(query, anchor, "Ada was not promoted because of travel.", neutral)
+    assert not graph_answers_question(query, anchor, "A review took place.", ("not_caused_by", "independent_of"))
+    assert graph_answers_question(query, anchor, "Ada was promoted because she led the review.", neutral)
+
+
 async def test_topic_examples_offer_recorded_events_and_respect_reviewed_results(store):
     other = await _add(store, "A timetable for the pier.")
     vague = await _add(store, "Ferry disruption could be caused by high tide.", day="2025-02-07")
@@ -115,6 +126,21 @@ async def test_role_uses_the_original_speaker_and_declines_competing_material(st
     group_note = seed.model_copy(update={"tags": [], "provenance": {
         "origins": [{"kind": "agent_note", "scope": "group_qq:survey"}]}})
     assert await followup._role_pair(store, query, owner, [group_note]) is None
+    quote = {"kind": "conversation_summary", "scope": owner, "quote": seed.snippet, "role": "assistant"}
+    def attributed(**updates):
+        return seed.model_copy(update={"provenance": {"origins": [{**quote, **updates}]}})
+    assert await followup._role_pair(store, query, owner, [attributed()]) is None
+    assert await followup._role_pair(store, query, owner, [
+        attributed(scope="group_qq:survey", role="user", speaker_scope="user_qq:other")]) is None
+    assert await followup._role_pair(store, query, owner, [
+        attributed(scope="group_webui:survey", role="user", speaker_scope=owner)])
+    await _add(store, "Lia collects orchids.")
+    await store.graph.add_relation("person:lia", "member_of", "thing:team", source_memory_id=int(seed.id[4:]))
+    filler = await _add(store, "Today's meeting agenda.")
+    for mode in ("local", "judgment"):
+        hits = await followup.follow_evidence(store, query, owner, [seed, filler], [seed, filler],
+                                              limit=2, deadline=asyncio.get_running_loop().time() + 3, mode=mode)
+        assert [h.id for h in hits] == [seed.id, report.id]
     await _add(store, "Lia will inspect the northern pier.")
     assert await followup._role_pair(store, query, owner, [seed]) is None
 

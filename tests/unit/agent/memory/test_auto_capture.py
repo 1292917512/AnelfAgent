@@ -277,6 +277,7 @@ class TestSpeakerTagging:
         assert "group:qq:789" in e1.tags and "user:qq:123" in e1.tags
         origin = e1.metadata["origins"][0]
         assert origin["scope"] == "group_qq:789"
+        assert origin["speaker_scope"] == "user_qq:123"
         assert origin["kind"] == "conversation_summary"
         assert origin["message_ids"] == [101] and origin["quote"] == "我对花生过敏"
         assert origin["role"] == "user" and len(origin["message_hash"]) == 64
@@ -289,6 +290,7 @@ class TestSpeakerTagging:
         assert "user:qq:456" not in misattributed.tags
         uncertain = misattributed.metadata["origins"][0]
         assert "quote" not in uncertain and uncertain["message_ids"] == [101, 102, 103]
+        assert "speaker_scope" not in uncertain
         # 幻觉 speaker（批次中不存在）不挂标签
         e3 = by_content["无法确认来源的一条记忆"]
         assert "user:qq:999" not in e3.tags

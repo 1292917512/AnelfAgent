@@ -24,6 +24,7 @@ import aiosqlite
 from ..note_references import Reference
 from ..projection import canonical_tags, graph_document
 from ..provenance import merge_metadata, recall_provenance
+from ..store._shared import parse_metadata_json
 from ..store.cognee_queue import ENTRY_KIND_GRAPH_NODE, CogneeSyncQueue
 from ..store.connection import MemoryConnectionManager
 from .verification import STATUSES, current_source, revision
@@ -161,16 +162,12 @@ class GraphStore:
 
     @staticmethod
     def _row_to_node(row: aiosqlite.Row) -> Dict[str, Any]:
-        try:
-            metadata = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
-        except (json.JSONDecodeError, TypeError):
-            metadata = {}
         return {
             "id": int(row["id"]),
             "node_key": str(row["node_key"]),
             "node_type": str(row["node_type"]),
             "label": str(row["label"]),
-            "metadata": metadata,
+            "metadata": parse_metadata_json(row["metadata_json"]),
             "created": row["created_ns"] / 1e9,
             "updated": row["updated_ns"] / 1e9,
             "archived": bool(row["archived"]),
@@ -178,10 +175,7 @@ class GraphStore:
 
     @staticmethod
     def _row_to_edge(row: aiosqlite.Row) -> Dict[str, Any]:
-        try:
-            metadata = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
-        except (json.JSONDecodeError, TypeError):
-            metadata = {}
+        metadata = parse_metadata_json(row["metadata_json"])
         keys = row.keys()
         levels = (metadata.get("source_sensitivity"), row["source_sensitivity"])
         sensitivity = "secret" if "secret" in levels else "private" if "private" in levels else "normal"
@@ -217,12 +211,16 @@ class GraphStore:
         return {**edge, "verification": str(row["effective_verification"]), "revision": revision(edge)}
 
     _ACTIVE_SOURCE = "m.importance>0 AND json_extract(m.metadata_json,'$.merged_into') IS NULL"
+    _STALE_VERIFICATION = (
+        "e.source_memory_id IS NOT NULL AND json_extract(e.metadata_json,'$.verification.status')='verified' "
+        f"AND (NOT COALESCE(({_ACTIVE_SOURCE}),0) OR "
+        "json_extract(e.metadata_json,'$.verification.source_version') IS NOT m.version)"
+    )
     _EDGE_SELECT = (
         "SELECT e.*, s.node_key AS s_key, s.node_type AS s_type, s.label AS s_label, "
         "o.node_key AS o_key, o.node_type AS o_type, o.label AS o_label, "
         f"CASE WHEN {_ACTIVE_SOURCE} THEN m.version END AS source_version, "
-        "CASE WHEN json_extract(e.metadata_json,'$.verification.status')='verified' "
-        f"AND e.source_memory_id IS NOT NULL AND NOT COALESCE(({_ACTIVE_SOURCE}),0) THEN 'pending' "
+        f"CASE WHEN {_STALE_VERIFICATION} THEN 'pending' "
         "ELSE COALESCE(json_extract(e.metadata_json,'$.verification.status'),'pending') END AS effective_verification, "
         "CASE WHEN e.source_memory_id IS NULL THEN 'normal' "
         "WHEN m.id IS NULL AND a.id IS NULL THEN 'private' "
@@ -411,10 +409,9 @@ class GraphStore:
             return {}
         db = await self._conn.get_db()
         unique_ids = sorted({int(i) for i in node_ids})
-        placeholders = ",".join("?" for _ in unique_ids)
         cursor = await db.execute(
-            f"SELECT * FROM graph_nodes WHERE id IN ({placeholders})",
-            unique_ids,
+            "SELECT * FROM graph_nodes WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(unique_ids),),
         )
         return {int(r["id"]): self._row_to_node(r) for r in await cursor.fetchall()}
 
@@ -667,6 +664,8 @@ class GraphStore:
             return await self.get_relation(edge_id)
         db = await self._conn.get_db()
         async with self._conn.tx(db):
+            if verification:
+                await db.execute("BEGIN IMMEDIATE")
             existing = await self._fetch_relation(db, edge_id)
             if not existing:
                 return None
@@ -784,7 +783,8 @@ class GraphStore:
                     f"UPDATE graph_edges SET access_count=access_count+1, last_accessed_ns=? "
                     f"WHERE id IN ({placeholders}) AND archived=0 AND json_extract(metadata_json, '$.verification.status')='verified' "
                     f"AND (source_memory_id IS NULL OR EXISTS (SELECT 1 FROM memories m "
-                    f"WHERE m.id=graph_edges.source_memory_id AND {self._ACTIVE_SOURCE}))",
+                    f"WHERE m.id=graph_edges.source_memory_id AND {self._ACTIVE_SOURCE} "
+                    "AND json_extract(graph_edges.metadata_json,'$.verification.source_version')=m.version))",
                     (time.time_ns(), *edge_ids),
                 )
         except Exception:
@@ -1314,19 +1314,26 @@ class GraphStore:
     # ------------------------------------------------------------------
 
     async def reconcile_verification_projections(self) -> None:
-        """核验契约首次启用时重新投影已有映射，不删除权威边或伪造历史裁决。"""
+        """按已发布的核验口径，只将受影响的派生节点排入原有同步队列。"""
         if self._cognee is None or not self._cognee.enabled:
             return
         db = await self._conn.get_db()
         async with self._conn.tx(db):
-            if await (await db.execute("SELECT 1 FROM schema_meta WHERE key='graph_verification_projection_v1'")).fetchone():
+            markers = {r[0] for r in await db.execute_fetchall(
+                "SELECT key FROM schema_meta WHERE key IN ('graph_verification_projection_v1','graph_source_projection_v2')")}
+            if "graph_source_projection_v2" in markers:
                 return
-            rows = await (await db.execute(
-                "SELECT entry_id FROM cognee_entry_map WHERE entry_kind='graph_node' "
-                "UNION SELECT entry_id FROM cognee_projection_attempts WHERE entry_kind='graph_node'",
-            )).fetchall()
+            published = ("SELECT entry_id FROM cognee_entry_map WHERE entry_kind='graph_node' "
+                         "UNION SELECT entry_id FROM cognee_projection_attempts WHERE entry_kind='graph_node'")
+            if "graph_verification_projection_v1" in markers:
+                published = f"""WITH stale AS (SELECT e.subject_id,e.object_id FROM graph_edges e
+                    LEFT JOIN memories m ON m.id=e.source_memory_id WHERE e.archived=0 AND {self._STALE_VERIFICATION})
+                    SELECT entry_id FROM ({published}) WHERE entry_id IN
+                    (SELECT subject_id FROM stale UNION SELECT object_id FROM stale)"""
+            rows = await db.execute_fetchall(published)
             await self._enqueue_projection(db, [int(row[0]) for row in rows])
-            await db.execute("INSERT INTO schema_meta(key,value) VALUES('graph_verification_projection_v1','1')")
+            await db.execute("INSERT OR IGNORE INTO schema_meta(key,value) VALUES('graph_verification_projection_v1','1'),"
+                             "('graph_source_projection_v2','1')")
 
     async def render_node_projection(self, node_id: int) -> Optional[Tuple[str, str]]:
         projection = await self._projection_document(node_id)

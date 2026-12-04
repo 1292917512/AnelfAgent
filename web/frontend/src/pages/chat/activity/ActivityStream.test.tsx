@@ -15,12 +15,13 @@ it("follows structured recall sources and preserves graph syntheses as historica
     results: [{ source: "cognee_graph", id: "mem:9", content: "Graph synthesis", memory_id: 9 }],
     related: [{ source: "memory", id: "mem:9007199254740993", memory_id: 9007199254740992, content: "Related fact",
       provenance: { via_note: "memory/events/2026-04-03.md:2", via_memory: "mem:7",
-        via_relations: ["anelf-ref:relation/19", "anelf-ref:relation/20"] } }],
+        via_relations: ["anelf-ref:relation/19", "anelf-ref:relation/20"], via_predicates: ["works_for"] } }],
   });
   const view = (toolName: string) => <MemoryRouter><ActivityToolResult toolName={toolName} result={result} /></MemoryRouter>;
   const { rerender } = render(view("recall"));
   expect(screen.getByText("Graph synthesis")).toBeTruthy();
   expect(screen.getByText("Related fact")).toBeTruthy();
+  expect(screen.getByRole("link", { name: /works_for/ })).toBeTruthy();
   expect(screen.getAllByRole("link").map(link => link.getAttribute("href"))).toEqual([
     "/memory?tab=ltm&memory=9007199254740993", "/memory?tab=ltm&memory=7",
     "/memory?tab=daily&date=2026-04-03#L2", "/memory?tab=ltm&reference=anelf-ref%3Arelation%2F19", "/memory?tab=ltm&reference=anelf-ref%3Arelation%2F20",

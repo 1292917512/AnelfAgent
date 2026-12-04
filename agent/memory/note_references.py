@@ -119,6 +119,7 @@ class NoteCitation:
     heading: str
     target: str
     source_version: int | None = None
+    claim_key: str | None = None
 
 
 def _citation_lines(content: str) -> Iterator[tuple[int, str, str]]:
@@ -148,7 +149,8 @@ def note_citations(content: str, *, relative_dir: str | None = "", topic: bool =
             located = section if heading else number
             result.append(NoteCitation(number, located, heading, Reference("tag", ("type:conclusion",)).key,
                                        None if claim.pins and claim.text else 0))
-            result.extend(NoteCitation(number, located, heading, f"mem:{mid}", version) for mid, version in claim.pins)
+            key = claim.identity
+            result.extend(NoteCitation(number, located, heading, f"mem:{mid}", version, key) for mid, version in claim.pins)
             continue
         refs = [m[0] for m in MEMORY_REF.finditer(line) if positive_id(m[1])]
         for kind, value in etag_all(prose_line):

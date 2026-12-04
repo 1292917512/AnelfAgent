@@ -7,6 +7,7 @@ import { Plus, RefreshCw, Search } from "lucide-react";
 import "@xyflow/react/dist/style.css";
 
 import { graphApi } from "@/lib/api";
+import { QueryError } from "@/components/common/AsyncState";
 import type { GraphEdge, GraphNode } from "@/lib/types";
 import { Badge, Button, EmptyState, Input, LoadingBlock, Select } from "@/components/ui";
 import { GraphCanvas } from "./GraphCanvas";
@@ -25,12 +26,12 @@ export function GraphPanel() {
   const [editingEdge, setEditingEdge] = useState<GraphEdge | null>(null);
   const [presetSubject, setPresetSubject] = useState("");
 
-  const { data, isLoading, refetch, isFetching } = useQuery({
+  const { data, error, isLoading, refetch, isFetching } = useQuery({
     queryKey: ["graph", predicate, origin],
     queryFn: () => graphApi.get({
       predicate: predicate || undefined,
       origin: origin || undefined,
-    }).then((r) => r.data),
+    }).then((r) => r.data), throwOnError: false,
   });
 
   const invalidate = () => {
@@ -105,26 +106,13 @@ export function GraphPanel() {
   );
 
   if (isLoading) return <LoadingBlock />;
-  if (!data || data.nodes.length === 0) {
-    return (
-      <div className="py-10">
-        <EmptyState title={t("empty.title")} description={t("empty.description")} />
-        <div className="mt-4 flex justify-center">
-          <Button variant="primary" onClick={() => openAddModal()}>
-            <Plus size={14} /> {t("toolbar.addRelation")}
-          </Button>
-        </div>
-        <RelationFormModal open={modalOpen} onClose={() => setModalOpen(false)}
-          edge={editingEdge} presetSubject={presetSubject}
-          onSubmit={async (form) => { await addEdgeMutation.mutateAsync(form); }} />
-      </div>
-    );
-  }
-
-  const presentTypes = Object.keys(data.stats.node_types);
+  if (!data || !filtered) return <QueryError error={error} retry={() => void refetch()} />;
+  const hasFilters = Boolean(predicate || origin || search.trim());
+  const presentTypes = [...new Set(filtered.nodes.map(node => node.node_type))];
 
   return (
     <div className="flex h-[calc(100vh-220px)] flex-col gap-3">
+      {error && <QueryError compact error={error} retry={() => void refetch()} />}
       {/* 工具栏 */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative">
@@ -132,19 +120,23 @@ export function GraphPanel() {
           <Input className="w-52 pl-8" placeholder={t("toolbar.searchHint")}
             value={search} onChange={(e) => setSearch(e.target.value)} />
         </div>
-        <Select value={predicate} onChange={(e) => setPredicate(e.target.value)}>
+        <Select aria-label={t("toolbar.allPredicates")} value={predicate} onChange={(e) => setPredicate(e.target.value)}>
           <option value="">{t("toolbar.allPredicates")}</option>
           {Object.keys(data.stats.top_predicates).map((p) => (
             <option key={p} value={p}>{p}</option>
           ))}
         </Select>
-        <Select value={origin} onChange={(e) => setOrigin(e.target.value)}>
+        <Select aria-label={t("toolbar.allOrigins")} value={origin} onChange={(e) => setOrigin(e.target.value)}>
           <option value="">{t("toolbar.allOrigins")}</option>
           <option value="manual_tool">{t("origins.manual_tool")}</option>
           <option value="heartbeat_extract">{t("origins.heartbeat_extract")}</option>
           <option value="web_ui">{t("origins.web_ui")}</option>
         </Select>
-        <Badge>{t("toolbar.stats", { nodes: data.stats.nodes, edges: data.stats.edges })}</Badge>
+        <Badge>{t("toolbar.coverage", { nodes: filtered.nodes.length, totalNodes: data.stats.nodes,
+          edges: filtered.edges.length, totalEdges: data.stats.edges })}</Badge>
+        {hasFilters && <Button size="sm" onClick={() => { setSearch(""); setPredicate(""); setOrigin(""); }}>
+          {t("toolbar.clear")}
+        </Button>}
         <div className="ml-auto flex items-center gap-2">
           <Button variant="secondary" onClick={() => refetch()} disabled={isFetching}>
             <RefreshCw size={14} className={isFetching ? "animate-spin" : ""} /> {t("toolbar.refresh")}
@@ -157,12 +149,13 @@ export function GraphPanel() {
 
       {/* 画布 */}
       <div className="min-h-0 flex-1 overflow-hidden rounded-md border border-border bg-card">
-        <GraphCanvas data={filtered ?? data} selectedNodeId={selectedNodeId}
+        {filtered.nodes.length ? <GraphCanvas data={filtered} selectedNodeId={selectedNodeId}
           onNodeClick={(id) => setSelectedNodeId(id)}
           onEdgeClick={(edgeId) => {
             const edge = data.edges.find((e) => e.id === edgeId);
             if (edge) openEditModal(edge);
-          }} />
+          }} /> : <EmptyState title={t(hasFilters ? "empty.noMatch" : data.stats.nodes ? "empty.noEdges" : "empty.title")}
+            description={hasFilters || data.stats.nodes ? undefined : t("empty.description")} />}
       </div>
 
       {/* 图例 + 提示 */}

@@ -39,6 +39,8 @@ from .section_links import tagged_sections
 from .section_search import section_passages
 from .tokenizer import tokenize_for_index, tokenize_for_query
 
+_UPSERT_FILE = """INSERT INTO files(path,hash,mtime_ns,size) VALUES(?,?,?,?)
+    ON CONFLICT(path) DO UPDATE SET hash=excluded.hash,mtime_ns=excluded.mtime_ns,size=excluded.size"""
 
 def _note_path_filter(directories: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
     """限定 chunks（别名 c）的候选范围，目录按完整索引路径逐字匹配。"""
@@ -112,7 +114,7 @@ class FileIndexStore:
         db = await self._conn.get_db()
         async with self._conn.tx(db):
             await db.execute(
-                "INSERT OR REPLACE INTO files(path, hash, mtime_ns, size) VALUES(?,?,?,?)",
+                _UPSERT_FILE,
                 (path, hash_val, mtime_ns, size),
             )
 
@@ -162,7 +164,7 @@ class FileIndexStore:
             await self._delete_chunks(db, path)
             await self._write_chunks(db, chunks, tokenized)
             await db.execute(
-                "INSERT OR REPLACE INTO files(path, hash, mtime_ns, size) VALUES(?,?,?,?)",
+                _UPSERT_FILE,
                 (path, hash_val, mtime_ns, size),
             )
             if links is not None:

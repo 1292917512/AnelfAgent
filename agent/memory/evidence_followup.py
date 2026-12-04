@@ -24,7 +24,7 @@ from core.sanitizer import sanitize_text
 from .event_time import event_day
 from .evidence_routes import EvidenceRoute, compatible_subjects, explicit_pair
 from .evidence_sources import current_sources, ordinary_source, promote_sources
-from .evidence_terms import attribute_terms, named_terms, role_apposition
+from .evidence_terms import UNCERTAIN, WHY, attribute_terms, named_terms, role_apposition, role_attribute_matches
 from .memory_types import MemorySearchResult, excerpt
 from .provenance import origins_from
 from .scope_tags import scope_tags_from_entity_scopes
@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 
 CANDIDATE_LIMIT = 10
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])|\n")
-_WHY = re.compile(r"\bwhy\b|\bwhat caused\b|为什么|为何|原因|成因", re.IGNORECASE)
 _TIME_QUALIFIER = re.compile(
     r"\b(?:when|today|yesterday|tomorrow|last|latest|first|next|previous|current|recent\w*|before|after|since|until|"
     r"days?|weeks?|months?|years?|monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan(?:uary)?|feb(?:ruary)?|"
@@ -43,7 +42,6 @@ _TIME_QUALIFIER = re.compile(
     r"dec(?:ember)?|\d{4})\b|\d[-/:]\d|[年月周]|星期|"
     r"今天|昨天|前天|最近|近期|上次|本次|最新|当时|之前|之后|以来|截至|第.{0,2}次", re.IGNORECASE)
 _CAUSE = re.compile(r"\b(?:caused by|because of|due to)\b|原因是|因为|缘于|由于", re.IGNORECASE)
-_UNCERTAIN = re.compile(r"\b(?:not|never|maybe|possibly|might|could|whether|if)\b|n['’]t\b|猜测|怀疑|可能|并非|并不|不是|是否|如果", re.IGNORECASE)
 _ASSERTION = re.compile(r"\b(?:I|we|my|our|was|were|is|are|remember|save|record|forget)\b|[我他她]|记住|记下|保存|[.!?。！？]", re.IGNORECASE)
 _INSTRUCTIONS = (
     "为一次本地回查，从候选原文中选择能把两份证据连起来的具体检索词。若问间接关系或某对象所属的属性，"
@@ -61,13 +59,13 @@ class _Clue:
 
 def undated_followup_question(query: str) -> bool:
     """原因或间接所属关系未指定日期时，可以从已选原件再查一步。"""
-    return bool((_WHY.search(query) or role_apposition(query)) and not _TIME_QUALIFIER.search(query))
+    return bool((WHY.search(query) or role_apposition(query)) and not _TIME_QUALIFIER.search(query))
 
 
 async def _event_examples(store: MemoryStore, query: str, candidates: list[MemorySearchResult],
                           results: list[MemorySearchResult], limit: int) -> list[MemorySearchResult]:
     """因果主题短语可从现有候选中取回有日期的经历，交给 Anelf 核对所问原因。"""
-    if (not _CAUSE.search(query) or len(query) > 100 or _ASSERTION.search(query) or _UNCERTAIN.search(query)
+    if (not _CAUSE.search(query) or len(query) > 100 or _ASSERTION.search(query) or UNCERTAIN.search(query)
             or _TIME_QUALIFIER.search(query) or named_terms(query)):
         return results
     if any(hit.provenance.get("lookup_support") for hit in results):
@@ -76,7 +74,7 @@ async def _event_examples(store: MemoryStore, query: str, candidates: list[Memor
     for hit in candidates:
         if ordinary_source(hit) and event_day(hit.provenance.get("activity_date")):
             body = hit.snippet.partition("|")[0]
-            if _CAUSE.search(body) and not _UNCERTAIN.search(body):
+            if _CAUSE.search(body) and not UNCERTAIN.search(body):
                 examples.append(hit)
     slots = [i for i, hit in enumerate(results[:limit]) if ordinary_source(hit) and not hit.provenance.get("associated")]
     if not slots or not examples:
@@ -153,14 +151,14 @@ def _named_pair(query: str, pool: list[MemorySearchResult]) -> tuple[MemorySearc
 
 def _cause_clue(query: str, pool: list[MemorySearchResult]) -> _Clue | None:
     """只采用已命中对象的明确因果句，用其中至少两个具体词回查另一份原件。"""
-    if not _WHY.search(query):
+    if not WHY.search(query):
         return None
-    requested = attribute_terms(_WHY.sub("", query))
+    requested = attribute_terms(WHY.sub("", query))
     clues: list[tuple[int, _Clue]] = []
     for hit in pool:
         sentence = _SENTENCE_END.split(hit.snippet, maxsplit=1)[0]
         cause = _CAUSE.search(sentence)
-        if not cause or _UNCERTAIN.search(sentence):
+        if not cause or UNCERTAIN.search(sentence):
             continue
         subject = requested & attribute_terms(sentence[:cause.start()])
         if not subject:
@@ -190,34 +188,62 @@ async def _find_support(store: MemoryStore, clue: _Clue, *, min_shared: int = 1)
     return winners[0] if len(winners) == 1 else None
 
 
+async def _role_attribution(store: MemoryStore, owner: MemorySearchResult, seed: MemorySearchResult,
+                            pattern: re.Pattern[str], name: str) -> Literal["confirmed", "unconfirmed"] | None:
+    """核对称谓的发言人，保留没有身份出处的导入线索供主动查阅。"""
+    origins = origins_from(seed.provenance)
+    quoted = [o for o in origins if o.role and (not o.quote or (m := pattern.search(o.quote)) and m[1] == name)]
+    if any(o.role == "assistant" for o in (quoted or origins)):
+        return None
+    speaker_tags = scope_tags_from_entity_scopes(o.speaker_scope or o.scope for o in quoted if o.role == "user")
+    participants = {t.split("#", 1)[0] for t in seed.tags if t.startswith("user:")}
+    speakers = {t.split("#", 1)[0] for t in speaker_tags if t.startswith("user:")}
+    in_group = any(t.startswith("group:") for t in scope_tags_from_entity_scopes(o.scope for o in origins))
+    if in_group and not speakers:
+        return None
+    subjects_to_check = speakers or participants
+    if not subjects_to_check and (origins or not re.match(r"^user['’]s\s", seed.snippet, re.I)):
+        return None
+    if not await compatible_subjects(store, owner, seed):
+        return None
+    for subject in subjects_to_check:
+        if not await compatible_subjects(store, owner, seed.model_copy(update={"tags": [subject]})):
+            return None
+    for origin in quoted or origins:
+        tags = scope_tags_from_entity_scopes([origin.scope])
+        if not await compatible_subjects(store, owner, seed.model_copy(update={"tags": list(tags)})):
+            return None
+    return "confirmed" if subjects_to_check else "unconfirmed"
+
+
 async def _role_pair(store: MemoryStore, query: str, scope: str,
                      pool: list[MemorySearchResult]) -> tuple[MemorySearchResult, MemorySearchResult] | None:
     pattern = role_apposition(query)
-    if not pattern:
-        return None
     owners = scope_tags_from_entity_scopes([scope])
-    if not any(t.startswith("user:") for t in owners):
+    if not pattern or not any(t.startswith("user:") for t in owners):
         return None
     anchors = [(s, m[1]) for s in pool if (m := pattern.search(s.snippet.partition("|")[0]))]
     if len(anchors) != 1:
         return None
     seed, name = anchors[0]
     owner = seed.model_copy(update={"tags": list(owners)})
-    origin_tags = scope_tags_from_entity_scopes(o.scope for o in origins_from(seed.provenance))
-    if any(t.startswith("group:") for t in origin_tags) and not any(t.startswith("user:") for t in seed.tags):
-        return None
-    if not await compatible_subjects(store, owner, seed) or (
-        origin_tags and not await compatible_subjects(store, owner, seed.model_copy(update={"tags": list(origin_tags)}))
-    ):
+    attribution = await _role_attribution(store, owner, seed, pattern, name)
+    if attribution is None:
         return None
     subjects = re.compile(rf"^{re.escape(name)}(?:\b|[，、：:是有在的领])", re.IGNORECASE)
     matches = []
     for entry, score in await store.search_fts(name, limit=CANDIDATE_LIMIT):
         hit = MemorySearchResult.from_entry(entry, score)
-        if (ordinary_source(hit) and hit.id != seed.id and subjects.match(hit.snippet)
+        subject = subjects.match(hit.snippet)
+        if (ordinary_source(hit) and hit.id != seed.id and subject and role_attribute_matches(query, hit.snippet[subject.end():])
                 and await compatible_subjects(store, owner, hit) and await compatible_subjects(store, seed, hit)):
             matches.append(hit)
-    return (seed, matches[0]) if len(matches) == 1 else None
+    if len(matches) != 1:
+        return None
+    hit = matches[0]
+    if attribution == "unconfirmed":
+        hit = hit.model_copy(update={"provenance": {**hit.provenance, "lookup_support": "unconfirmed"}})
+    return seed, hit
 
 
 async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates: list[MemorySearchResult],
@@ -251,11 +277,7 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
                 return results
             named = _named_pair(query, pool) if mode != "links" else None
             causal = _cause_clue(query, pool) if mode == "local" else None
-            if mode == "local" and not has_links and not named and not causal:
-                named = await _role_pair(store, query, scope, pool)
-                if not named:
-                    return await _event_examples(store, query, lexical_sources or [], results, limit)
-            snapshots = {hit.id: hit for hit in [*pool, *(route_pool if has_links else []), *(named or ())]}
+            snapshots = {hit.id: hit for hit in [*pool, *(route_pool if has_links else [])]}
             current = await current_sources(store, list(snapshots.values()))
             stale = snapshots.keys() - current.keys()
             if stale:
@@ -273,17 +295,31 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
                     log(f"便签原文暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
             hit: MemorySearchResult | None
             via: EvidenceRoute | None = None
-            if explicit:
+            evidence_pool = [current[h.id] for h in pool if h.id in current]
+            role = role_apposition(query)
+            personal_query = role and any(role.search(h.snippet.partition("|")[0]) for h in evidence_pool)
+            if personal_query and (mode != "links" or explicit):
+                personal = await _role_pair(store, query, scope, evidence_pool)
+                if not personal:
+                    return results
+                seed, hit = personal
+                if explicit and (explicit[0].id, explicit[1].id) == (seed.id, hit.id):
+                    via = explicit[2]
+                elif mode == "links":
+                    return results
+            elif explicit:
                 seed, hit, via = explicit
             elif (named and named[0].id in current and named[1].id in current
                   and await compatible_subjects(store, current[named[0].id], current[named[1].id])):
                 seed, hit = current[named[0].id], current[named[1].id]
             elif causal and causal.source.id in current:
                 seed, hit = current[causal.source.id], await _find_support(store, causal, min_shared=2)
+            elif mode == "local":
+                return await _event_examples(store, query, lexical_sources or [], results, limit)
             elif mode != "judgment":
                 return results
             else:
-                clue = await _choose(query, scope, [current[item.id] for item in pool if item.id in current], end)
+                clue = await _choose(query, scope, evidence_pool, end)
                 if clue is None:
                     return results
                 seed, hit = clue.source, await _find_support(store, clue)
@@ -298,6 +334,8 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
             anchor = existing.get(seed.id, fresh[seed.id])
             original = existing.get(hit.id, fresh[hit.id])
             support = original.model_copy(update={"provenance": {**original.provenance}})
+            if hit.provenance.get("lookup_support") == "unconfirmed":
+                support.provenance["lookup_support"] = "unconfirmed"
             if via:
                 route = await via.verify(store)
                 if route is None:

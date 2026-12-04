@@ -1,13 +1,16 @@
 {
   "empty": {
+    "noMatch": "No matches in this graph view",
+    "noEdges": "No connected nodes to display",
     "title": "The relation graph is empty",
     "description": "The graph records who/what relates to whom/what. The AI extracts relations from conversations automatically, or you can add the first one manually."
   },
   "toolbar": {
-    "searchHint": "Search nodes (label/key)",
+    "searchHint": "Search loaded nodes (label/key)",
     "allPredicates": "All predicates",
     "allOrigins": "All origins",
-    "stats": "{{nodes}} nodes · {{edges}} edges",
+    "coverage": "Showing {{nodes}} of {{totalNodes}} nodes · {{edges}} of {{totalEdges}} relations",
+    "clear": "Clear filters",
     "refresh": "Refresh",
     "addRelation": "Add relation"
   },
@@ -35,6 +38,7 @@
     "deleteNode": "Archive node",
     "relations": "Relations ({{count}})",
     "strength": "Strength",
+    "sourceChanged": "Reviewed at v{{reviewed}} · current source v{{current}}",
     "edit": "Edit",
     "delete": "Delete",
     "noRelations": "No relations for this node",

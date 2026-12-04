@@ -321,6 +321,12 @@ class MemoryConnectionManager:
         await init_reference_index(db)
         await self._ensure_column(db, "note_link_files", "parser", "INTEGER NOT NULL DEFAULT 1")
         await self._ensure_column(db, "note_links", "source_version", "INTEGER")
+        await self._ensure_column(db, "note_links", "claim_key", "TEXT")
+        await self._ensure_column(db, "note_links", "review_through", "INTEGER")
+        identity_index = await db.execute("INSERT OR IGNORE INTO schema_meta(key,value) VALUES('topic_claim_identity','1')")
+        if identity_index.rowcount:
+            await db.execute("UPDATE note_link_files SET parser=0 WHERE path IN (SELECT path FROM note_links "
+                             "WHERE source_version>0 AND claim_key IS NULL)")
         topic_parser = await db.execute("INSERT OR IGNORE INTO schema_meta(key,value) VALUES('versioned_topic_links','1')")
         if topic_parser.rowcount == 1:
             from ..note_references import Reference

@@ -294,6 +294,67 @@ async def test_legacy_projection_reconciliation_is_idempotent_and_preserves_sour
     assert await graph.projection_snapshot(edge["subject"]["id"]) is None
 
 
+async def test_retagged_source_invalidates_all_fact_views_and_only_its_published_projection(store):
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+
+    graph = store.graph
+    mid = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="Production office is Nantes.",
+                                      tags=["project:harbor", "env:prod"]))
+    edge = await graph.add_relation("user:webui:visitor", "office", "thing:nantes", source_memory_id=mid)
+    edge = await verify_relation(graph, edge)
+    manual = await verify_relation(graph, await graph.add_relation("thing:radio", "uses", "thing:relay", evidence="report"))
+    changed = await store.get(mid)
+    changed.tags = ["project:harbor", "env:test"]
+    assert await store.update(changed, expected_version=changed.version)
+    current = await graph.get_relation(edge["id"])
+    assert current["verification"] == "pending" and current["metadata"]["verification"]["source_version"] == 1
+    assert current["source_version"] == 2 and current["revision"] != edge["revision"]
+    assert not await graph.edges_for_scopes(["user:webui:visitor"])
+    assert not await graph.find_path("user:webui:visitor", "thing:nantes", verified_only=True)
+    assert await graph.projection_fragments_snapshot(edge["subject"]["id"]) is None
+    assert (await graph.get_relation(manual["id"]))["verification"] == "verified"
+    db = await store._get_db()
+    await db.execute("INSERT OR IGNORE INTO schema_meta VALUES('graph_verification_projection_v1','1')")
+    await db.executemany("INSERT INTO cognee_entry_map(entry_kind,entry_id,dataset_name,dataset_id,data_id,synced_ns,content_hash)"
+                         " VALUES('graph_node',?,'relations','dataset',?,1,'published')",
+                         [(e["subject"]["id"], str(e["id"])) for e in (edge, manual)])
+    await db.commit()
+    store.set_cognee_projection_enabled(True)
+    await graph.reconcile_verification_projections()
+    batch = await store.claim_cognee_sync_batch(10)
+    assert [(r["entry_kind"], r["entry_id"]) for r in batch] == [("graph_node", edge["subject"]["id"])]
+    await graph.reconcile_verification_projections()
+    assert not await store.claim_cognee_sync_batch(10)
+    with pytest.raises(ValueError, match="重新查询"):
+        await graph.update_relation(edge["id"], verification="verified", verification_reason="checked old source",
+                                    expected_revision=edge["revision"])
+    await verify_relation(graph, current)
+    assert (await graph.edges_for_scopes(["user:webui:visitor"]))[0]["id"] == edge["id"]
+
+
+async def test_unchanged_projection_requeues_only_newly_stale_edges(store) -> None:
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+    from agent.memory.store._shared import entry_projection_payload, projection_content_hash
+
+    mid = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="Sample source."))
+    edge = await verify_relation(store.graph, await store.graph.add_relation("thing:left", "uses", "thing:right", source_memory_id=mid))
+    entry = await store.get(mid)
+    fingerprint = projection_content_hash(entry_projection_payload(entry, mid))
+    db = await store._get_db()
+    await db.execute("INSERT INTO cognee_entry_map(entry_kind,entry_id,dataset_name,dataset_id,data_id,synced_ns,content_hash)"
+                     " VALUES('memory',?,'facts','dataset','doc',1,?)", (mid, fingerprint))
+    await db.commit()
+    store.set_cognee_projection_enabled(True)
+    entry.importance = 0.75
+    assert await store.update(entry, expected_version=entry.version)
+    first = await store.claim_cognee_sync_batch(10)
+    endpoints = {edge["subject"]["id"], edge["object"]["id"]}
+    assert {(job["entry_kind"], job["entry_id"]) for job in first} == {("graph_node", n) for n in endpoints}
+    entry.importance = 0.65
+    assert await store.update(entry, expected_version=entry.version)
+    assert not await store.claim_cognee_sync_batch(10)
+
+
 @pytest.mark.asyncio
 async def test_relation_change_enqueues_graph_node_projection(store) -> None:
     store.set_cognee_projection_enabled(True)

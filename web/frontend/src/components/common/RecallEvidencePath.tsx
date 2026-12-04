@@ -9,6 +9,7 @@ export function RecallEvidencePath({ provenance, reference }: { provenance: Reco
   const start = typeof seed === "string" && seed.startsWith("mem:") ? memoryRecordId(seed) : undefined;
   const end = memoryRecordId(reference);
   const edges = provenance.via_relations ?? [];
+  const predicates = Array.isArray(provenance.via_predicates) ? provenance.via_predicates : [];
   const note = typeof provenance.via_note === "string" && provenance.via_note ? <CitingNoteLink location={provenance.via_note} /> : null;
   if (!start || !end || start === end || !Array.isArray(edges)) return note;
   const relations: { ref: string; id: string }[] = [];
@@ -23,7 +24,10 @@ export function RecallEvidencePath({ provenance, reference }: { provenance: Reco
       <li><MemoryRecordLink reference={start} /></li>
       {note && <li><span aria-hidden="true">→ </span>{note}</li>}
       {relations.map(({ ref, id }, index) => <li key={index}>
-        <span aria-hidden="true">→ </span><MemorySourceLink to={memoryReferenceHref(ref)}>{t("navigation.relationId", { id })}</MemorySourceLink>
+        <span aria-hidden="true">→ </span><MemorySourceLink to={memoryReferenceHref(ref)}>
+          {typeof predicates[index] === "string" && predicates[index] ? predicates[index] + " · " : ""}
+          {t("navigation.relationId", { id })}
+        </MemorySourceLink>
       </li>)}
       <li><span aria-hidden="true">→ </span><MemoryRecordLink reference={end} /></li>
     </ol>

@@ -489,6 +489,7 @@ class MemoryStore(BaseEntity):
                 entry.id,
                 "upsert",
                 entry_projection_payload(entry, entry.id),
+                previous_version=old_version,
             )
 
         entry.version = old_version + 1

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import sqlite3
 from collections.abc import Iterable, Mapping
@@ -61,6 +62,12 @@ class TopicConclusion:
     pins: tuple[tuple[int, int], ...]
     text: str
     path: str = ""
+
+    @property
+    def identity(self) -> str:
+        """同一文件内，正文和依据版本共同标识结论，行号只作定位。"""
+        pins = " ".join(f"{mid}@{version}" for mid, version in sorted(self.pins))
+        return hashlib.sha256(f"{pins}\0{self.text}".encode()).hexdigest()
 
     @property
     def pointer(self) -> str:
@@ -122,11 +129,11 @@ def mask_conclusions(path: str, content: str, start: int = 1, *,
 
 
 async def read_topic_evidence(index: ReferenceIndex | None, claims: Iterable[TopicConclusion]) -> ConclusionEvidence:
-    keys = [(claim.path, claim.line, mid) for claim in claims for mid, _ in claim.pins]
+    keys = [(claim.path, claim.line, mid, claim.identity) for claim in claims for mid, _ in claim.pins]
     if keys and index is not None:
         try:
-            versions = await index.public_fact_versions({mid for _, _, mid in keys})
-            reviews = await index.topic_reviews([(path, line, f"mem:{mid}") for path, line, mid in keys])
+            versions = await index.public_fact_versions({mid for _, _, mid, _ in keys})
+            reviews = await index.topic_reviews([(path, line, f"mem:{mid}", key) for path, line, mid, key in keys])
             return ConclusionEvidence(versions, reviews)
         except (OSError, sqlite3.Error) as exc:
             log(f"专题结论依据暂不可核对：{type(exc).__name__}", "DEBUG", tag="记忆")

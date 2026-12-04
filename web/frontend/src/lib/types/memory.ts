@@ -312,6 +312,7 @@ export interface MemoryProvenance {
   via_note?: string;
   via_memory?: string;
   via_relations?: string[];
+  via_predicates?: string[];
   note_heading?: string;
   note_section_line?: number;
   origins?: MemoryOrigin[];

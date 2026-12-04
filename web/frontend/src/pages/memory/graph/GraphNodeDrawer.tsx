@@ -159,6 +159,12 @@ export function GraphNodeDrawer({
                   </div>
                   {edge.source_memory_id && <div className="mt-1 text-xs text-muted">
                     <MemoryRecordLink reference={edge.source_memory_id} />{edge.sensitivity && edge.sensitivity !== "normal" && ` · ${t("memory:recall.private")}`}
+                    {edge.verification === "pending" && edge.metadata?.verification?.status === "verified"
+                      && edge.metadata.verification.source_version != null && edge.source_version != null
+                      && edge.metadata.verification.source_version !== edge.source_version
+                      && <span> · {t("drawer.sourceChanged", {
+                        reviewed: edge.metadata.verification.source_version, current: edge.source_version,
+                      })}</span>}
                   </div>}
                   {edge.evidence && <div className="mt-1 text-xs text-muted">{edge.evidence}</div>}
                 </div>

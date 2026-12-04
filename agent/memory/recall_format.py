@@ -158,9 +158,11 @@ async def format_memory_line(
     if prov.get("via_note"):
         tail_parts.append(f"由便签 {prov['via_note']} 引用")
     if prov.get("via_relations"):
-        tail_parts.append("原图已核验的关系 " + " → ".join(prov["via_relations"]))
+        labels = prov.get("via_predicates", [])
+        route = [f"{ref}（{labels[i]}）" if i < len(labels) else ref for i, ref in enumerate(prov["via_relations"])]
+        tail_parts.append("原图已核验的关系 " + " → ".join(route))
     if prov.get("via_memory"):
-        basis = "据两份原文核对因果" if prov.get("via_relations") else "关系待核对"
+        basis = "所问事实以原文为据" if prov.get("via_relations") else "关系待核对"
         tail_parts.append(f"沿 {prov['via_memory']} 查得·{basis}")
         if prov.get("via_memory_date"):
             tail_parts.append(f"线索条目的日期 {prov['via_memory_date']} 归该条所述事件；本条只补充共有对象的事实。"
@@ -176,7 +178,8 @@ async def format_memory_line(
         attribution = (f"便签提炼·{origin.file_path} §{origin.part}" if origin.kind == "event_note"
                        else kind + tag_label("scope", origin.scope))
         if origin.quote and origin.message_ids:
-            attribution += f" 行#{origin.message_ids[0]}"
+            speaker = {"assistant": "Anelf", "user": "用户"}.get(origin.role, "")
+            attribution += f" 行#{origin.message_ids[0]}" + (f" {speaker}发言" if speaker else "")
         if origin.started_at:
             attribution += " " + format_memory_time(origin.started_at)
             if origin.ended_at and format_memory_time(origin.ended_at) != format_memory_time(origin.started_at):
@@ -210,7 +213,8 @@ def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
     else:
         provenance = visible_provenance(result.provenance)
         if result.provenance.get("associated"):
-            provenance.update({key: result.provenance[key] for key in ("via_memory", "via_relations", "via_memory_date")
+            provenance.update({key: result.provenance[key] for key in
+                               ("via_memory", "via_note", "via_relations", "via_predicates", "via_memory_date", "lookup_support")
                                if key in result.provenance})
     return {
         **({"memory_id": int(reference.split(":", 1)[1])} if reference else {}),

@@ -130,6 +130,66 @@ def test_section_editor_changes_only_the_named_line_and_rejects_ambiguous_proof(
     assert [c.target for c in note_citations(updated, topic=True) if c.target.startswith("mem:")] == ["mem:4"]
 
 
+@pytest.mark.parametrize("previous_schema", [False, True])
+async def test_review_reaches_older_matching_environment_and_follows_the_claim_across_edits(tmp_path, previous_schema):
+    root = tmp_path / "memory"
+    path = root / "topics" / "dock.md"
+    key = "memory/topics/dock.md"
+    path.parent.mkdir(parents=True)
+    db = str(tmp_path / "memory.db")
+    store = MemoryStore(db, notes_root=root)
+
+    async def add(text, env):
+        return await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content=text,
+                                           tags=["project:port", "topic:berth", f"env:{env}"]))
+
+    async def view():
+        return (await nav.read(Reference("note", (key,)), ""))["resource"]["excerpt"]
+
+    try:
+        anchor = await add("The office is in Nantes.", "prod")
+        raw = replace_conclusion("# Office\n", "# Office", "Current office: Nantes.", f"mem:{anchor}@v1")
+        path.write_text(raw, encoding="utf8")
+        await index_single_file(store, AsyncMock(), path, key)
+        moved = await add("The office moved to Lyon.", "prod")
+        for i in range(18):
+            await add(f"Office drill number {i}.", "test")
+        nav = MemoryNavigation(store, AsyncMock(spec=NavigationSources))
+        await review_note_references(nav)
+        assert not await store.references.issues()
+        await store.close()
+        store = MemoryStore(db, notes_root=root)
+        nav = MemoryNavigation(store, AsyncMock(spec=NavigationSources))
+        for _ in range(2):
+            await review_note_references(nav)
+        issue, = await store.references.issues()
+        assert issue["review_reference"] == f"mem:{moved}"
+        if previous_schema:
+            conn = await store._get_db()
+            await conn.execute("DELETE FROM schema_meta WHERE key='topic_claim_identity'")
+            await conn.execute("ALTER TABLE note_links DROP COLUMN claim_key")
+            await conn.execute("ALTER TABLE note_links DROP COLUMN review_through")
+            await conn.commit()
+            await store.close()
+            store = MemoryStore(db, notes_root=root)
+            nav = MemoryNavigation(store, AsyncMock(spec=NavigationSources))
+        path.write_text("# Intro\n\n" + raw, encoding="utf8")
+        assert "Current office: Nantes." not in await view()
+        await index_single_file(store, AsyncMock(), path, key)
+        for _ in range(2):
+            assert f"mem:{moved}" in await view() and "Current office: Nantes." not in await view()
+            await review_note_references(nav)
+        relocated, = await store.references.issues()
+        assert relocated["line"] == issue["line"] + 2 and relocated["exempt_signature"] != issue["exempt_signature"]
+        updated = replace_conclusion(raw, "# Office", "Current office: Lyon.", f"mem:{anchor}@v1 mem:{moved}@v1")
+        path.write_text(updated, encoding="utf8")
+        assert "Current office: Lyon." in await view()
+        await index_single_file(store, AsyncMock(), path, key)
+        assert not await store.references.issues()
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize("column_present", [False, True])
 async def test_handwritten_conclusion_tag_recovers_its_ordinary_links_once(tmp_path, column_present):
     key = "memory/topics/log.md"

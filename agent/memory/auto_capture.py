@@ -475,6 +475,8 @@ class AutoCapturePipeline:
             metadata["origins"][0].update(quote=item.quote, role=cited["role"],
                                          message_hash=hashlib.sha256(cited["content"].encode()).hexdigest())
             verified_speaker = cited_speaker
+            if verified_speaker and adapter:
+                metadata["origins"][0]["speaker_scope"] = build_entity_scope("user", adapter, verified_speaker)
             if item.type == "event" and item.date and cited.get("ts_ns"):
                 as_of = date.fromtimestamp(int(cited["ts_ns"]) / 1e9)
                 if event_day(item.date, as_of=as_of):
