@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pytest
 from helpers.planning import update_goal
@@ -194,6 +198,27 @@ class TestAllStepsAutoClose:
 
 
 class TestGoalIntegrity:
+    def test_webui_first_round_offers_goal_read_and_update(self, tmp_path: Path) -> None:
+        """在独立注册表中装配首轮目录，避免先前的工具发现或分组激活影响结果。"""
+        subprocess.run(
+            [sys.executable, "-c", """
+import asyncio
+from agent.messages.everything import build_entity_scope
+from agent.mind.tool_assembly import ToolAssembly
+from agent.planning import tools
+from core.tool_registry import activate_group
+
+activate_group("planning")
+scope = build_entity_scope("user", "webui", "test")
+catalog = asyncio.run(ToolAssembly().get_active_tool_schemas("webui", scope=scope))
+names = {tool["function"]["name"] for tool in catalog}
+assert {"get_goal", "update_goal"} <= names, names
+assert {"list_goals", "delete_goal"}.isdisjoint(names), names
+"""],
+            check=True, timeout=30,
+            env=os.environ | {"ANELF_CONFIG_DIR": str(tmp_path / "config"), "ANELF_DATA_DIR": str(tmp_path / "data")},
+        )
+
     async def test_index_uses_the_same_version_and_preserves_full_step_notes(self, tmp_path):
         from agent.planning import tools
 

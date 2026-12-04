@@ -17,9 +17,9 @@
 态势注入与 not_found 自纠上下文统一由 ``agent.planning.situation`` 提供，
 本文件全部写路径变更后调 ``situation.invalidate()`` 保持快照新鲜。
 
-模型可见：列表可按索引选择目标，get_goal 读取全文；常驻 update_goal 按所见版本更新步骤。
-Token 影响：索引省去描述和步骤备注，长目标的列表回执可从数万字符降至千字量级。
-缓存影响：视图参数由注册签名固定，版本、进度和备注随工具回执进入动态区。
+模型可见：标准工具目录同时提供 get_goal 和 update_goal，可按同一目标的版本更新或结案。
+Token 影响：首轮多一个单参数读取定义。列表索引省去描述和步骤备注，全文按需读取。
+缓存影响：读写工具定义固定，版本、进度和备注随工具回执进入动态区。
 """
 
 from __future__ import annotations
@@ -160,8 +160,8 @@ async def list_goals(
 @deferred_tool(
     group=_GROUP, tags=["planning", "heartbeat", "always"],
     description=(
-        "更新目标或单个步骤，必传 expected_version=所读 version。步骤用 step_id 或唯一 step_name。"
-        "非循环目标全部完成时归档，跳过步骤后由你决定是否收口。"
+        "更新目标或单个步骤。仅结案时传 goal_id、expected_version 和 goal_status。写步骤状态或备注时用 step_id 或唯一完整 step_name。"
+        "非循环目标全部步骤完成时自动归档，含跳过步骤时由你决定是否结案。"
     ),
 )
 async def update_goal(
@@ -181,7 +181,7 @@ async def update_goal(
         description: 新描述，空串不变，clear/none 清空
         step_id: 索引或全文中的稳定步骤 ID，优先使用
         step_name: 步骤完整名称，必须唯一；同时传索引时校验二者一致
-        expected_version: 必填，传最近读取或成功写入的 version，冲突后重读
+        expected_version: 必填，使用此 goal_id 最近读取或成功写入的 version，冲突后用 get_goal 重读
         note_mode: replace 替换整条备注，append 仅在 note 中传新增内容
     """
     store = tracker.get_planning_store()
@@ -206,9 +206,10 @@ async def update_goal(
                            **({"message": f"目标 '{goal_id}' 已标记为 {result['status']}，已归档（{result['archive_reason']}），可用 get_goal 查看"}
                               if result.get("archived") else {})}, ensure_ascii=False)
     except goal_ops.GoalConflict as exc:
-        return tool_error(str(exc), cause=ErrorCause.STATE, retryable=False, hint="先 get_goal 重读后再决策")
+        return tool_error(str(exc), cause=ErrorCause.STATE, retryable=False, goal_id=goal_id,
+                          hint="用 get_goal 读取此 goal_id 的最新状态和 version 后再决定是否更新。")
     except ValueError as exc:
-        return tool_error(str(exc), cause=ErrorCause.PARAM, retryable=False, hint=str(exc),
+        return tool_error(str(exc), cause=ErrorCause.PARAM, retryable=False, hint=str(exc), goal_id=goal_id,
                           steps=[f"{i}: {s.get('content', '')}" for i, s in enumerate(target_goal.get("steps", []))])
     except Exception as exc:
         return error_from_exception(exc, action="更新目标")
@@ -252,9 +253,9 @@ async def delete_goal(goal_id: str, expected_version: int | None = None) -> str:
     return await _goal_not_found(goal_id)
 
 
-@deferred_tool(group=_GROUP, tags=["planning", "heartbeat"])
+@deferred_tool(group=_GROUP, tags=["planning", "heartbeat", "always"])
 async def get_goal(goal_id: str) -> str:
-    """按 ID 读取目标详情与步骤备注，含已归档目标。
+    """按目标 ID 读取 version、step_id 和完整步骤备注，也可查看归档目标。
 
     Args:
         goal_id: 目标 ID

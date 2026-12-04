@@ -60,11 +60,21 @@ class TestGoalTextUpdate:
             entry, original = await goals.find_goal(store, gid)
             reordered = await goals.update_goal(store, entry, original, expected_version=goal["version"],
                                                  steps=list(reversed(goal["steps"])))
-            assert "error" in json.loads(await tools.update_goal(
+            conflict = json.loads(await tools.update_goal(
                 gid, expected_version=goal["version"], step_id=sid, note="旧快照",
             ))
+            assert conflict["cause"] == "state" and conflict["goal_id"] == gid
+            assert "get_goal" in conflict["hint"]
+            current = json.loads(await tools.get_goal(conflict["goal_id"]))["goal"]
+            assert current == reordered
+            ambiguous = json.loads(await tools.update_goal(
+                gid, expected_version=current["version"], goal_status="completed", note="验收依据",
+            ))
+            assert ambiguous["cause"] == "param"
+            assert "note" in ambiguous["error"] and "step_id" in ambiguous["error"]
+            assert json.loads(await tools.get_goal(gid))["goal"] == current
             first = json.loads(await tools.update_goal(
-                gid, expected_version=reordered["version"], step_id=sid, note="第一条",
+                gid, expected_version=current["version"], step_id=sid, note="第一条",
             ))["goal"]
             assert first["steps"][1]["note"] == "第一条"
             result = json.loads(await tools.update_goal(

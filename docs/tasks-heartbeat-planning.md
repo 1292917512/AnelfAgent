@@ -137,13 +137,15 @@ idle 模式及其空闲计数原样保留，仍可显式手动触发。任务定
 ## 规划系统（agent/planning/）
 
 - **统一写入契约**：工具与 Web 共用 `goals.py`，返回目标 `version` 与步骤 `step_id`。
-  更新必须携带读取版本 `expected_version`，过期写入不落库（Web 409）。步骤使用稳定 ID
-  或唯一完整 `step_name` 定位；数字索引只能作附加校验，不能单独写入。历史 `step` 正文只读
+  更新必须携带读取版本 `expected_version`，过期写入不落库（Web 409）。工具只结案时传
+  `goal_id`、`expected_version` 和 `goal_status`。步骤状态和备注使用稳定 ID 或唯一完整
+  `step_name` 定位，数字索引只作附加校验。历史 `step` 正文只读
   归一为 `content`，旧步骤 ID 稳定派生，首次变更时保存；前端提交完整步骤保留 ID、正文和备注。
   `note_mode=append` 可追加证据。状态和步骤事件只在提交成功后发布。
   活动列表及态势先筛选状态再限制展示，工具分页通过 `next_offset` 继续，不受历史条目数量遮挡。
   选择目标时用 `list_goals(view="index")` 查看 ID、版本、各状态步骤数及进行中的步骤。
-  已知 ID 时用 `get_goal(goal_id)` 读全文；只有完整标题时，`list_goals(title=标题)` 一次返回匹配目标的全文。
+  标准工具目录首轮同时提供 `get_goal` 和 `update_goal`。已知 ID 时可直接读全文和版本，
+  只有完整标题时用 `list_goals(title=标题)` 读取匹配目标的全文。
   同名目标均保留，分页偏移应用于筛选之后。省略视图时仍返回完整记录。
 
 - **归档可见性与清理留痕**：`get_goal` 可直接查看历史归档目标；`list_goals` 和 Web

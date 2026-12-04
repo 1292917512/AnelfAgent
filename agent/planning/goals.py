@@ -153,11 +153,11 @@ async def create_goal(
 def select_step(steps: list[dict[str, Any]], *, step_id: str, step_name: str, step_index: int) -> int:
     """确切定位步骤；索引必须附身份校验，名称重名时不得猜测。"""
     if not steps:
-        raise ValueError("目标没有步骤，无法更新步骤状态")
+        raise ValueError("目标没有步骤。只更新目标状态时请省略 note 和 step_status")
     if step_index < -1 or step_index >= len(steps):
         raise ValueError(f"步骤索引 {step_index} 超出范围（有效 0~{len(steps) - 1}）")
     if not (step_id or step_name):
-        raise ValueError("更新步骤须提供 step_id 或完整 step_name；不能仅凭数字索引写入")
+        raise ValueError("只更新目标状态时请省略步骤字段。写 note 或 step_status 须提供 step_id 或唯一完整 step_name")
     matches = [i for i, s in enumerate(steps)
                if (not step_id or s["step_id"] == step_id)
                and (not step_name or s["content"] == step_name)]
@@ -198,7 +198,7 @@ async def update_goal(
     from agent.planning import situation, tracker
 
     if expected_version != entry.version:
-        raise GoalConflict("目标版本已变化或未提供 expected_version，请 get_goal 重读后更新")
+        raise GoalConflict("目标版本已变化或未提供 expected_version，请重新读取该目标")
     if status is not None and status not in GOAL_STATUSES:
         raise ValueError("非法目标状态；有效值: active / completed / cancelled")
     if step_status and step_status not in STEP_STATUSES:
