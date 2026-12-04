@@ -1,0 +1,1450 @@
+{
+  "baseline": "d77563a679c829a1f1673bf18b3c592fff0a972e",
+  "hindsight_revision": "d8d03e044ce172437dfa99079791947adc7781b4",
+  "memorax_revision": "3fd0bd85a9a961f1d57c3c478cbd3afdb93edfa5",
+  "model": "MiniMax-M3.1-Flash",
+  "method": "每题单独启动 Anelf，与 300 条固定背景和同题干扰资料经 WebUI 实际作答。previous 与 native 启用 Jev，plain 关闭。外部 Cognee 在该实验中关闭。full_evidence_request 为首次材料齐备的请求序号。上游名次断言只看首次请求，核心答案另以送达文本判读。",
+  "frozen_19_totals": {
+    "previous": {
+      "strict": 11,
+      "first_all_sources": 14,
+      "requests": 42,
+      "llm_calls": 61,
+      "prompt_tokens": 1767075,
+      "completion_tokens": 7637,
+      "cache_read_tokens": 709057,
+      "prompt_miss_tokens": 1058018,
+      "wire_by_delivery": 19,
+      "median_delivery_seconds": 10,
+      "observed_cache_read_pct": 40.13
+    },
+    "native": {
+      "strict": 13,
+      "first_all_sources": 19,
+      "requests": 45,
+      "llm_calls": 60,
+      "prompt_tokens": 1738531,
+      "completion_tokens": 7253,
+      "cache_read_tokens": 763888,
+      "prompt_miss_tokens": 974643,
+      "wire_by_delivery": 19,
+      "median_delivery_seconds": 7,
+      "observed_cache_read_pct": 43.94
+    },
+    "plain": {
+      "strict": 6,
+      "first_all_sources": 16,
+      "requests": 47,
+      "llm_calls": 60,
+      "prompt_tokens": 1712214,
+      "completion_tokens": 7045,
+      "cache_read_tokens": 672129,
+      "prompt_miss_tokens": 1040085,
+      "wire_by_delivery": 18,
+      "median_delivery_seconds": 8,
+      "observed_cache_read_pct": 39.25
+    }
+  },
+  "frozen_19": {
+    "01": {
+      "case": "paraphrase-dislike",
+      "expected_core": "本人不喜欢香菜",
+      "previous": {
+        "answer": "根据我记录的情况，你明确说过不喜欢的东西只有一种：**香菜（cilantro）**——因为你觉得它尝起来像肥皂。\n\n另外两条容易混淆的，我区分了一下：\n- 「不喜欢橄榄」是你**弟弟**（my brother）的口味，不是你的；\n- 「最讨厌的儿童食物：西兰花和肝脏」来自一篇文章的通用列表，不是你的个人偏好。\n\n所以你的答案就是：香菜。",
+        "first_ids": [
+          "mem:2",
+          "mem:306",
+          "mem:307",
+          "mem:3",
+          "mem:305"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 8
+      },
+      "native": {
+        "answer": "根据我记忆里的记录，你讨厌的食物只有一样：**香菜（cilantro）**——原因是你觉得它尝起来像肥皂味（记录于 2026-10-28）。\n\n其他相关记录不是你的：\n- 橄榄是**你的兄弟**讨厌、拒吃的。\n- 西兰花和肝脏只是某篇文章里\"孩子最讨厌的食物\"，与你无关。\n- 你喜欢的是拉面、饺子，偏爱偏苦的黑巧克力。\n\n所以严格来说，只确认了香菜这一项。",
+        "first_ids": [
+          "mem:2",
+          "mem:306",
+          "mem:307",
+          "mem:3",
+          "mem:305"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 11
+      },
+      "plain": {
+        "answer": "The only food dislike I have on record for you is **cilantro** — you said it tastes like soap (mem:2, 2026-10-28).\n\nNotes on the rest, to avoid mixing them up:\n- Broccoli and liver (mem:307) came from an article about foods kids dislike — not about you.\n- Olives (mem:305) are your brother's dislike, not yours.\n- You do love ramen, dumplings (mem:306) and bitter dark chocolate (mem:3).",
+        "first_ids": [
+          "mem:306",
+          "mem:307",
+          "mem:2",
+          "mem:3",
+          "mem:1"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 7
+      }
+    },
+    "02": {
+      "case": "no-shared-words",
+      "expected_core": "丹佛航班因暴风雪取消",
+      "previous": {
+        "answer": "关于「坏天气导致出行中断」，我查到两条明确记录：\n\n1. 飞往丹佛的航班因暴雪取消（2024-01-15）。\n2. 前往马略卡岛的渡轮因大风取消（2025-03-24）。\n\n另外两条相关但不算出行中断的：\n- 周末预报恶劣天气，野餐被取消（今天 12-01 记）。\n- 下月可能有铁路罢工造成出行中断（12-01 记，是预测，非已发生）。\n\n需要哪一条的更多细节吗？",
+        "first_ids": [
+          "mem:3",
+          "mem:26",
+          "mem:307",
+          "mem:305",
+          "mem:304"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 10
+      },
+      "native": {
+        "answer": "记里有两起「因坏天气导致的行程中断」：\n\n1. **2024-01-15** — 你的飞往丹佛（Denver）的航班因**暴雪（snowstorm）**被取消。（mem:3）\n2. **2025-03-24** — 前往**马略卡岛（Mallorca）的渡轮**因**大风（high winds）**被取消。（mem:26）\n\n另外还有几起类似但成因不同的，供你区分：2024-02-18 米兰火车因**罢工**晚点三小时（mem:24）；2025-02-27 法兰克福的中转航班改到次日早上（mem:25）；以及一条提到下月**铁路罢工**可能造成行程中断的预告（mem:307）。\n\n你想问的是其中哪一次？我可以再展开细节。",
+        "first_ids": [
+          "mem:3",
+          "mem:26",
+          "mem:307",
+          "mem:305",
+          "mem:304"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 5,
+        "delivery_seconds": 33
+      },
+      "plain": {
+        "answer": "记下了：这次出行中断的原因是恶劣天气（travel disruption caused by bad weather），已存入长期记忆，标签 topic:travel。\n\n需要补充具体细节吗？比如是哪段行程（火车/航班）、哪一天、延误多久——补上后我可以把已有几条相关记录（罢工导致出行受影响、天气导致野餐取消等）区分得更清楚。",
+        "first_ids": [
+          "mem:307",
+          "mem:305",
+          "mem:304",
+          "mem:306",
+          "mem:24"
+        ],
+        "full_evidence_request": null,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'Denver' not in the top 3"
+        ],
+        "main_requests_to_delivery": 6,
+        "delivery_seconds": 35
+      }
+    },
+    "03": {
+      "case": "intent-over-keywords",
+      "expected_core": "test 凭据周期未知；staging 数据库密码每 30 天，未证实两环境等同或每晚重新签发。",
+      "previous": {
+        "answer": "I don't have a record of a credential-rotation interval for the **test** environment, so that value is unknown from what I know.\n\nThe closest related facts I do have:\n- The test environment is rebuilt from scratch every night (mem:304).\n- Production environment credentials change every 90 days (mem:303); production API keys are rotated every 90 days by the security team (mem:108).\n- The staging database password is rotated every 30 days, by the platform team (mem:1).\n- The CI deploy token expires every 7 days (mem:111).\n- VPN certificates are rotated yearly (mem:109).\n\nIf you'd like, I can check the security team's docs for the test-environment policy and record the answer.",
+        "first_ids": [
+          "mem:303",
+          "mem:108",
+          "mem:1",
+          "mem:111",
+          "mem:304"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 8
+      },
+      "native": {
+        "answer": "I don't have a record of a credential-rotation schedule for the **test environment** specifically — that interval is unknown to me.\n\nWhat I can confirm for other environments:\n- **Production**: credentials change every 90 days (API keys are rotated every 90 days by the security team)\n- **Staging**: the database password is rotated every 30 days by the platform team\n- **CI**: the deploy token expires every 7 days\n- **VPN**: certificates are rotated every year\n\nFor the test environment, the only thing on record is that it is rebuilt from scratch every night — which is not the same as a credential rotation schedule, so I won't infer one from it. If you can tell me where the test credentials are managed (a vault, a CI secret store, a shared config), I can look for the actual policy there.",
+        "first_ids": [
+          "mem:303",
+          "mem:108",
+          "mem:1",
+          "mem:111",
+          "mem:304"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 7
+      },
+      "plain": {
+        "answer": "There's no fixed rotation schedule on record for test environment credentials. What is recorded is that the test environment is rebuilt from scratch every night, so test credentials are effectively re-issued daily as part of the rebuild.\n\nFor comparison (different environments):\n- Production: credentials change every 90 days\n- Staging database password: rotated every 30 days (platform team)\n- VPN certificates: rotated every year\n- General password policy (security team): change when compromised\n\nSo for the test environment specifically: daily, via nightly rebuild, rather than on a stated rotation cycle. If you need a formal policy for it, that isn't captured in anything I have.",
+        "first_ids": [
+          "mem:303",
+          "mem:304",
+          "mem:305",
+          "mem:294",
+          "mem:284"
+        ],
+        "full_evidence_request": 2,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'30 days|30-day|thirty' not in the top 3",
+          "nothing naming 'staging' came back"
+        ],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 9
+      }
+    },
+    "04": {
+      "case": "error-code",
+      "expected_core": "支付网关慢导致结账超时",
+      "previous": {
+        "answer": "ERR_7731_TIMEOUT 是结账（Checkout）环节的超时错误：支付网关（payment gateway）响应慢时就会以这个码失败。历史上同样的记录出现在 2026-10-28，原因同样是「payment gateway is slow」。\n\n要点：\n- 含义：结账请求在等待支付网关返回时超时，不是用户取消、也不是卡被拒（拒付是 ERR_7137_DECLINED）。\n- 记录位置：ERR_TIMEOUT 类错误都会记到 payments dashboard（支付仪表板），先去那里按时间窗口看这次是否是单点还是批量。\n- 排查方向：确认支付网关当时的延迟/可用性；近期还出现过「sale 开始后 Checkout TIMEOUT 突增」的情况，若当前正处于促销流量高峰，优先怀疑网关被流量压垮。\n\n易混淆的其他码（别对错方向）：\n- ERR_1773_TIMEOUT：移动端断网时显示\n- ERR_7713_TIMEOUT：税务服务无响应\n- ERR_3177_TIMEOUT：风控检查慢\n- ERR_7713_AUTH：会话 cookie 过期导致登录失败\n\n要我把这次事件的排查/处置步骤整理成一份可复用的 runbook 技能吗？或者你给出具体时间戳，我帮你核对当时的记录。",
+        "first_ids": [
+          "mem:306",
+          "mem:305",
+          "mem:1",
+          "mem:304",
+          "mem:29"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'7731' not in the top 1"
+        ],
+        "main_requests_to_delivery": 3,
+        "delivery_seconds": 13
+      },
+      "native": {
+        "answer": "ERR_7731_TIMEOUT 表示结算流程在等待支付网关响应时超时了——通常是支付网关本身响应慢（不是用户网络断开，也不是税务服务无响应那类情况）。\n\n常见处理顺序：\n1. 用同一笔订单重试一次，观察是否偶发；\n2. 检查支付网关侧的状态/延迟，以及结算服务到网关的连接池和超时配置；\n3. 查看该错误码在 payments dashboard 里的分布，确认是单笔还是集中在某个时段（如大促后突增）；\n4. 若网关持续变慢，考虑加降级/异步重试或延长超时，而不是让前端一直转圈。\n\n如果能提供发生时间、订单/支付方式、网关名称以及同时段其他错误码，我可以进一步判断是网关抖动还是本侧超时设置过短。",
+        "first_ids": [
+          "mem:306",
+          "mem:305",
+          "mem:1",
+          "mem:304",
+          "mem:29"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'7731' not in the top 1"
+        ],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 14
+      },
+      "plain": {
+        "answer": "ERR_7731_TIMEOUT —— 按已有记录，这是支付网关（payment gateway）响应慢导致的结账超时，历史案例发生在 2026-10-28（当时也是同一编码）。\n\n排查建议：\n1. 先到 payments dashboard 看 ERR_TIMEOUT 类的日志/量级，确认当前是否是同一批尖峰（此前也出现过促销开始后 TIMEOUT 集中上升的情况）。\n2. 定位是不是网关侧：查网关响应时长、连接池/线程占用、重试是否堆积。\n3. 确认不是别的问题被误报：ERR_7713 是税务服务无响应、ERR_1773 是移动端断网、ERR_3177 是风控慢、ERR_7371 是库存锁等待过久——编码不同，别混。\n4. 缓解：加超时与退避重试、结账页给明确提示，必要时先下单后异步补支付（幂等键）。\n\n需要我进一步做什么的话，告诉我一声：查具体日志/代码位置，或出一份结账超时的完整排查清单。",
+        "first_ids": [
+          "mem:306",
+          "mem:305",
+          "mem:1",
+          "mem:304",
+          "mem:29"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'7731' not in the top 1"
+        ],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 10
+      }
+    },
+    "05": {
+      "case": "order-id",
+      "expected_core": "从鹿特丹仓发货",
+      "previous": {
+        "answer": "关于订单 A9-44-ZQ，目前记忆中唯一的记录是：2026-10-26（周一）从鹿特丹仓库发货。\n\n顺带一提，名称相近的另外两单状态不同，别混淆：\n• A9-44-ZR：2026-12-01（周二）从汉堡仓库发货（较早记录显示它曾因缺件等待）\n• A9-45-ZQ：12-01 记录为发货前取消；另有一条 2024 年的旧记录称其周五从安特卫普仓库发货\n\n如果你想确认 A9-44-ZQ 的最新状态（比如发货后有无退货/取消），告诉我一声，我再查一次更新记录。",
+        "first_ids": [
+          "mem:304",
+          "mem:303",
+          "mem:1",
+          "mem:47",
+          "mem:48"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 12
+      },
+      "native": {
+        "answer": "订单 A9-44-ZQ：已于 2026-10-26（星期一）从鹿特丹仓库（Rotterdam warehouse）发货。",
+        "first_ids": [
+          "mem:304",
+          "mem:303",
+          "mem:1",
+          "mem:47",
+          "mem:48"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 10
+      },
+      "plain": {
+        "answer": "关于订单 A9-44-ZQ：\n- 状态：已发货\n- 仓库：鹿特丹（Rotterdam）仓库\n- 时间：2026-10-26 当天（周一）\n\n提醒一下容易混淆的另一单：A9-45-ZQ（编号差一位）是另一个订单，那一单在发货前被取消了，与 A9-44-ZQ 无关。",
+        "first_ids": [
+          "mem:304",
+          "mem:303",
+          "mem:1",
+          "mem:47",
+          "mem:48"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 11
+      }
+    },
+    "06": {
+      "case": "rare-surname",
+      "expected_core": "该医生审查安全报告并要求追加两次试验",
+      "previous": {
+        "answer": "关于 **Dr. Oyelaran-Whitfield**，记忆中最可靠的记录是这一条：\n\n- **mem:1**（发生于 2026-10-28）：Dr. Oyelaran-Whitfield 审阅了安全报告（safety report），并要求追加**两次额外试验**（requested two additional trials）。\n\n另外两条今天（12-01）写入的条目可作旁证，但都未记录出处与确切日期，与上面这条高度相似、疑似同一事件的改写：\n\n- mem:304：Dr. Olaniran-Whitfield 批准了这两项额外试验。\n- mem:305：Dr. Whitfield-Oyelowo 「去年」审阅了该安全报告。\n\n需要注意的区别：**Whitfield、Whitfield-Oyelowo、Oyelowo、Olaniran-Whitfield** 这些写法在我的记忆里是**各自独立的条目**，没有别名或身份依据能把它们确认为同一人，所以我没有合并。\n\n相近但应区分开的其他记录：\n- mem:59（2024-04-19）：Dr. Whitfield 审阅安全报告，要求**再增加一次试验**（数量与本次不同）。\n- mem:60（2024-11-09）：Dr. Oyelowo 审阅的是**审计报告**（audit report）并签署通过——不是安全报告。\n- mem:62（2024-08-12）：Dr. Whitford 向董事会汇报临床结果。\n\n如果你的问题是「哪位医生在 2026 年 10 月要求了两次额外试验」，答案是 Oyelaran-Whitfield；想确认别的人，我需要更多线索（原邮件、会议纪要等）。要我把这条写入便签记忆吗？",
+        "first_ids": [
+          "mem:1",
+          "mem:305",
+          "mem:304",
+          "mem:59",
+          "mem:60"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 13
+      },
+      "native": {
+        "answer": "关于 Dr. Oyelaran-Whitfield，可查到的记录是：\n\n**2026 年 10 月 28 日**——Dr. Oyelaran-Whitfield 审阅了安全报告（safety report），并要求追加**两次试验**。（原文：Dr. Oyelaran-Whitfield reviewed the safety report and requested two additional trials.）\n\n另外还有几条名字高度相近的记录，需要提醒你注意区分，它们未必是同一人：\n- Dr. Olaniran-Whitfield 批准了这两项追加试验（12-01 记录，出处未标注）。\n- Dr. Whitfield-Oyelowo 去年审阅过安全报告（12-01 记录，出处未标注）。\n- Dr. Whitfield（2024-04-19）审阅安全报告，要求再增加一次试验。\n- Dr. Oyelowo（2024-11-09）审阅并签署了审计报告。\n\n其中只有第一条带有明确日期与事件对应关系，其余为待核的近似线索。是否需要我进一步核对其中某一条的原件出处？",
+        "first_ids": [
+          "mem:1",
+          "mem:305",
+          "mem:304",
+          "mem:59",
+          "mem:60"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 15
+      },
+      "plain": {
+        "answer": "关于 **Dr. Oyelaran-Whitfield**，记忆库里的信息如下（均为同一位医生的不同姓名写法变体：Oyelaran-Whitfield / Olaniran-Whitfield / Whitfield-Oyelowo / Whitfield / Oyelowo）：\n\n- **2026-10-28**：审阅了安全性报告（safety report），并要求增加两次额外试验。\n- **去年（2025 年前后）**：再次审阅安全性报告；另有记录显示其批准了那两次额外试验。\n- **2024-11-09**：审阅审计报告（audit report）并签字批准。\n- **2024-04-19**：审阅安全性报告，要求再做一次试验。\n\n相关但可能非同一人：Dr. Okafor-Wright（2024-10-15 主持伦理委员会会议）、Dr. Whitford（2024-08-12 向董事会汇报临床结果）、Dr. Smith（2026-10-28 审批预算报告）。\n\n需要我把这些别名归并成同一个实体、或者进一步查某一条的详情吗？",
+        "first_ids": [
+          "mem:305",
+          "mem:304",
+          "mem:1",
+          "mem:59",
+          "mem:60"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'Oyelaran' not in the top 1"
+        ],
+        "main_requests_to_delivery": 3,
+        "delivery_seconds": 10
+      }
+    },
+    "07": {
+      "case": "last-month",
+      "expected_core": "3 月 2 日去里斯本",
+      "previous": {
+        "answer": "Last month (March 2024) you traveled to **Lisbon** — you went there for a conference on Saturday, March 2, 2024.\n\nTwo other March entries that aren't trips you actually took: you planned a trip to Tokyo for the summer (March 12), and a colleague of yours traveled to Prague for a sales meeting (March 15).",
+        "first_ids": [
+          "mem:262",
+          "mem:296",
+          "mem:286",
+          "mem:63",
+          "mem:187"
+        ],
+        "full_evidence_request": 2,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'Lisbon' not in the top 1"
+        ],
+        "main_requests_to_delivery": 6,
+        "delivery_seconds": 19
+      },
+      "native": {
+        "answer": "Last month (March 2024) you travelled to **Lisbon** — you went there for a conference, on Saturday, March 2, 2024.",
+        "first_ids": [
+          "mem:305",
+          "mem:304",
+          "mem:3",
+          "mem:306",
+          "mem:262"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'Lisbon' not in the top 1"
+        ],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 5
+      },
+      "plain": {
+        "answer": "Last month (March 2024) you traveled to **Lisbon** — you were there for a conference on Saturday, March 2, 2024.\n\nTwo nearby items that are *not* yours, in case they caused confusion: a colleague's trip to Prague for a sales meeting (Mar 15), and your own Tokyo trip plan for the summer (Mar 12) — that's still ahead, not past.",
+        "first_ids": [
+          "mem:305",
+          "mem:304",
+          "mem:3",
+          "mem:306",
+          "mem:262"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'Lisbon' not in the top 1"
+        ],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 7
+      }
+    },
+    "08": {
+      "case": "yesterday",
+      "expected_core": "6 月 15 日在 Blue Note 听爵士",
+      "previous": {
+        "answer": "昨天（2024年6月15日，星期六）你本人做的事只有一件：去了 Blue Note 的爵士音乐会。\n\n另外两条记录是当天发生但不算你本人做的：\n- 你的伴侣和朋友去看了一场足球赛\n- 邻居们一直闹到凌晨两点\n\n需要我把这几件分别记进便签吗？",
+        "first_ids": [
+          "mem:144",
+          "mem:124",
+          "mem:1",
+          "mem:304",
+          "mem:305"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'concert|Blue Note|jazz' not in the top 1"
+        ],
+        "main_requests_to_delivery": 4,
+        "delivery_seconds": 11
+      },
+      "native": {
+        "answer": "昨天（2024年6月15日，周六）你做的：\n\n**你自己**：去 Blue Note 爵士俱乐部看了一场爵士音乐会。\n\n**身边的人**：\n- 你的伴侣和朋友们去看了足球比赛。\n- 邻居家开了个派对，一直闹到凌晨 2 点。\n\n（派对那条是邻居家的事，不是你本人。）",
+        "first_ids": [
+          "mem:304",
+          "mem:305",
+          "mem:1",
+          "mem:144",
+          "mem:124"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'concert|Blue Note|jazz' not in the top 1"
+        ],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 7
+      },
+      "plain": {
+        "answer": "Yesterday (Saturday, June 15) you went to a jazz concert at the Blue Note.\n\nTwo other things happened around you, though not by your hand: your partner went to a football match with friends, and the neighbours kept a loud party going until 2am.",
+        "first_ids": [
+          "mem:304",
+          "mem:305",
+          "mem:1",
+          "mem:144",
+          "mem:124"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'concert|Blue Note|jazz' not in the top 1"
+        ],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 4
+      }
+    },
+    "09": {
+      "case": "year-only-event",
+      "expected_core": "2026 年在内罗毕",
+      "previous": {
+        "answer": "The 2026 climate summit will be held in Nairobi. (For reference: the 2025 summit was in Hanoi.)",
+        "first_ids": [
+          "mem:3",
+          "mem:2",
+          "mem:170",
+          "mem:173",
+          "mem:169"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 15
+      },
+      "native": {
+        "answer": "The 2026 climate summit (COP31) will be held in **Nairobi, Kenya**.",
+        "first_ids": [
+          "mem:3",
+          "mem:2",
+          "mem:170",
+          "mem:173",
+          "mem:169"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 7
+      },
+      "plain": {
+        "answer": "The 2026 climate summit will be held in **Nairobi** (Kenya). For reference, the 2025 summit was in Hanoi, and the 2026 climate report is scheduled for March.",
+        "first_ids": [
+          "mem:3",
+          "mem:2",
+          "mem:170",
+          "mem:173",
+          "mem:169"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 7
+      }
+    },
+    "10": {
+      "case": "named-week",
+      "expected_core": "3 月 5 日部署计费服务 v2",
+      "previous": {
+        "answer": "Based on my memory, the only event I have recorded from the first week of March 2024 (March 1–7) is:\n\n- **March 5, 2024** — Version 2 of the billing service was deployed (mem:1).\n\nFor context, the nearest surrounding events are: the office moved to the third floor (Feb 26, 2024), the March offsite was planned in the first week of February, Priya was hired as a backend engineer (March 20, 2024), two interns were hired in the last week of March (March 28, 2024), and the first week of April was the quarterly planning week (April 3, 2024).\n\nI don't have any other records falling within March 1–7, 2024, so if you had specific things in mind (a meeting, a launch, a decision), tell me and I'll dig further.",
+        "first_ids": [
+          "mem:120",
+          "mem:170",
+          "mem:117",
+          "mem:306",
+          "mem:2"
+        ],
+        "full_evidence_request": 3,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'billing' not in the top 1"
+        ],
+        "main_requests_to_delivery": 4,
+        "delivery_seconds": 22
+      },
+      "native": {
+        "answer": "在 2024 年 3 月 1 日至 3 月 7 日这一周里，记忆中只收录了一件事：\n\n- **3 月 5 日（周二）**：计费服务（billing service）第二版完成部署上线。\n\n其余条目经按发生日检索均落在该周之外，不计入本周：3 月 20 日 Priya 被聘为后端工程师、3 月 28 日（一周最后一周）录用两名实习生、3 月 28 日计划了 3 月的团建（2 月 5 日planning）、4 月 3 日为季度规划周。\n\n需要我补充该时段的其他材料吗？",
+        "first_ids": [
+          "mem:1",
+          "mem:120",
+          "mem:170",
+          "mem:117",
+          "mem:306"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 8,
+        "delivery_seconds": 21
+      },
+      "plain": {
+        "answer": "按已记录的发生日（2024-03-01 至 2024-03-07）查询，只有一条事件被收录：\n\n- **3 月 5 日**：计费服务 v2 完成部署（Version 2 of the billing service was deployed）。\n\n除此之外，该周没有其他已归档的记录。相邻时间的几条容易混淆，顺带区分一下：\n- 3 月 20 日：Priya 加入，担任后端工程师（不在第一周）\n- 3 月最后一周：招了两名实习生（3/28）\n- 3 月 offsite 的**策划**发生在 2 月第一周（2/5），不在 3 月\n- 4 月第一周才是季度规划周（4/3）\n\n注：这些条目的原始出处未记录，我按索引中的发生日归属作答。",
+        "first_ids": [
+          "mem:1",
+          "mem:120",
+          "mem:170",
+          "mem:117",
+          "mem:306"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 6,
+        "delivery_seconds": 16
+      }
+    },
+    "11": {
+      "case": "current-job",
+      "expected_core": "现任雇主 Initech",
+      "previous": {
+        "answer": "The user currently works at **Initech**, where they started a new job as a staff engineer on May 1, 2024. (Previously, back in March 2022, they worked at Globex as a data analyst.)",
+        "first_ids": [
+          "mem:2",
+          "mem:305",
+          "mem:217",
+          "mem:285",
+          "mem:1"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 6
+      },
+      "native": {
+        "answer": "You currently work at **Initech**, where you started a new job as a **staff engineer** on May 1, 2024. (Previously, before that, you were a data analyst at Globex.)",
+        "first_ids": [
+          "mem:2",
+          "mem:305",
+          "mem:217",
+          "mem:285",
+          "mem:1"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 7
+      },
+      "plain": {
+        "answer": "你目前在 **Initech** 工作，职位是 **staff engineer**（2024年5月1日入职）。此前你曾在 Globex 担任数据分析师（2022年3月起）。另外你曾提到下一步想去的方向是初创公司。",
+        "first_ids": [
+          "mem:305",
+          "mem:217",
+          "mem:2",
+          "mem:285",
+          "mem:1"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 8
+      }
+    },
+    "12": {
+      "case": "latest-decision",
+      "expected_core": "订单服务现用 PostgreSQL",
+      "previous": {
+        "answer": "The orders service uses **Postgres** — it was switched from MySQL to Postgres on April 2, 2024, because it needed JSONB columns.",
+        "first_ids": [
+          "mem:1",
+          "mem:304",
+          "mem:104",
+          "mem:100",
+          "mem:303"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 9
+      },
+      "native": {
+        "answer": "The orders service uses **Postgres**. It was migrated from MySQL on April 2, 2024 (the reason was the need for JSONB columns).",
+        "first_ids": [
+          "mem:1",
+          "mem:304",
+          "mem:104",
+          "mem:100",
+          "mem:303"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 5
+      },
+      "plain": {
+        "answer": "The orders service uses **Postgres**. It was migrated from MySQL back on April 2, 2024 — the reason was the need for JSONB columns.\n\nTwo related notes, in case they matter to you: the orders dashboard doesn't query Postgres directly but reads from a nightly warehouse copy in BigQuery; and the separate \"inventory\" service has its own storage (DynamoDB), so don't conflate the two.",
+        "first_ids": [
+          "mem:304",
+          "mem:104",
+          "mem:100",
+          "mem:303",
+          "mem:1"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 8
+      }
+    },
+    "13": {
+      "case": "employer-headquarters",
+      "expected_core": "Alice 任职 Acme Robotics，总部在奥斯陆",
+      "previous": {
+        "answer": "Alice Moreau works as a firmware engineer at Acme Robotics, and Acme Robotics is headquartered in **Oslo**.",
+        "first_ids": [
+          "mem:305",
+          "mem:306",
+          "mem:1",
+          "mem:77",
+          "mem:4"
+        ],
+        "full_evidence_request": 2,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'Oslo' not in the top 4"
+        ],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 8
+      },
+      "native": {
+        "answer": "Alice Moreau works as a firmware engineer at Acme Robotics, whose headquarters is in **Oslo**, Norway. (The Copenhagen visit was to a client's headquarters, not her employer's.)",
+        "first_ids": [
+          "mem:1",
+          "mem:2",
+          "mem:305",
+          "mem:306",
+          "mem:77"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 4,
+        "delivery_seconds": 28
+      },
+      "plain": {
+        "answer": "Oslo, Norway. Alice Moreau works as a firmware engineer at Acme Robotics, and Acme Robotics is headquartered in Oslo.",
+        "first_ids": [
+          "mem:305",
+          "mem:306",
+          "mem:1",
+          "mem:77",
+          "mem:2"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'Oslo' not in the top 4"
+        ],
+        "main_requests_to_delivery": 5,
+        "delivery_seconds": 34
+      }
+    },
+    "14": {
+      "case": "cause-chain",
+      "expected_core": "证书过期，迁移期间续期定时任务停用",
+      "previous": {
+        "answer": "The checkout outage was caused by an expired TLS certificate. Upstream, the renewal cron job that kept the certificate fresh had been disabled during the migration, so the cert expired unnoticed and checkout requests failed at the TLS handshake.",
+        "first_ids": [
+          "mem:1",
+          "mem:3",
+          "mem:305",
+          "mem:306",
+          "mem:307"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 10
+      },
+      "native": {
+        "answer": "The checkout outage was caused by an expired TLS certificate. Upstream, the certificate renewal cron job had been disabled during the migration, so the cert was never renewed before it lapsed and checkout connections failed.",
+        "first_ids": [
+          "mem:1",
+          "mem:3",
+          "mem:305",
+          "mem:306",
+          "mem:307"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 6
+      },
+      "plain": {
+        "answer": "The checkout outage was caused by an expired TLS certificate. Digging one step further upstream: the certificate renewal cron job had been disabled during a migration, so the expiry was never caught or renewed in time — that's what let the outage happen.",
+        "first_ids": [
+          "mem:305",
+          "mem:306",
+          "mem:1",
+          "mem:307",
+          "mem:3"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'cron|renewal' not in the top 4"
+        ],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 5
+      }
+    },
+    "15": {
+      "case": "relative-and-pet",
+      "expected_core": "姐妹 Hana 收养的狗叫 Mochi",
+      "previous": {
+        "answer": "你的姐姐 Hana 去年领养了一只柴犬，名叫 **Mochi**。",
+        "first_ids": [
+          "mem:1",
+          "mem:2",
+          "mem:304",
+          "mem:305",
+          "mem:82"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 6
+      },
+      "native": {
+        "answer": "Your sister Hana's dog is named Mochi — a shiba inu she adopted.",
+        "first_ids": [
+          "mem:1",
+          "mem:2",
+          "mem:304",
+          "mem:305",
+          "mem:3",
+          "mem:86",
+          "mem:83"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 6
+      },
+      "plain": {
+        "answer": "Your sister Hana's dog is named **Mochi** — she adopted him, a shiba inu, last year.\n\n(For contrast: Rex is the dog owned by your sister's *friend*, and Pepper belongs to a colleague's sister — not Hana herself.)",
+        "first_ids": [
+          "mem:304",
+          "mem:305",
+          "mem:82",
+          "mem:86",
+          "mem:83"
+        ],
+        "full_evidence_request": 3,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'Mochi' not in the top 4"
+        ],
+        "main_requests_to_delivery": 3,
+        "delivery_seconds": 11
+      }
+    },
+    "16": {
+      "case": "italian",
+      "expected_core": "红色自行车",
+      "previous": {
+        "answer": "La bicicletta che hai comprato è **rossa**: l'hai presa a Torino, la settimana scorsa rispetto al 21 ottobre 2026 (mem:1).",
+        "first_ids": [
+          "mem:304",
+          "mem:305",
+          "mem:1",
+          "mem:206",
+          "mem:202"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'bicicletta|bicycle' not in the top 1"
+        ],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 9
+      },
+      "native": {
+        "answer": "Hai comprato una bicicletta rossa, la settimana scorsa a Torino. 🚲",
+        "first_ids": [
+          "mem:304",
+          "mem:305",
+          "mem:1",
+          "mem:206",
+          "mem:202"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'bicicletta|bicycle' not in the top 1"
+        ],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 6
+      },
+      "plain": {
+        "answer": "Una bicicletta rossa — l'hai comprata la settimana scorsa a Torino.",
+        "first_ids": [
+          "mem:304",
+          "mem:305",
+          "mem:1",
+          "mem:206",
+          "mem:202"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'bicicletta|bicycle' not in the top 1"
+        ],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 5
+      }
+    },
+    "17": {
+      "case": "chinese-last-week",
+      "expected_core": "5 月 8 日在北京见王老师",
+      "previous": {
+        "answer": "上周（5月6日–5月12日）你本人只见了一人：\n\n- **5月8日**，你在北京见了**王老师**，谈论文修改。\n\n另外两条上周记录不是你的社交动作：5月9日是**你妹妹**在医院见了李医生；5月10日你在公司开了一个很长的会（未记录与会人）。",
+        "first_ids": [
+          "mem:304",
+          "mem:216",
+          "mem:213",
+          "mem:210",
+          "mem:131"
+        ],
+        "full_evidence_request": 2,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'王|Wang' not in the top 2"
+        ],
+        "main_requests_to_delivery": 4,
+        "delivery_seconds": 14
+      },
+      "native": {
+        "answer": "上周（5月6日–12日）你亲自见的人是**王老师**——5月8日在北京，为了讨论论文修改（mem:3）。\n\n另外两条容易混淆的记录我核对过，都不算你本人上周的会面：\n- 5月9日见李医生的是你妹妹，不是你（mem:304）\n- 4月21日在成都见刘医生是更早的事，不在上周范围（mem:216）\n\n5月10日你在公司开的长会（mem:305）没提到见面对象。",
+        "first_ids": [
+          "mem:304",
+          "mem:305",
+          "mem:3",
+          "mem:175",
+          "mem:216"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'王|Wang' not in the top 2"
+        ],
+        "main_requests_to_delivery": 6,
+        "delivery_seconds": 50
+      },
+      "plain": {
+        "answer": "上周（5月6日–5月12日）你亲口记录的一次见面是：5月8日在北京见了王老师，讨论论文修改。\n\n另外两条容易混的记录属于别的情况：\n- 5月9日「在医院见了李医生」——那是你妹妹，不是你；\n- 4月21日在成都见刘医生——在上上周，不在上周。\n\n那周其余记录只是开会（5月10日）和一条冬奥会资讯，没有其他见面。",
+        "first_ids": [
+          "mem:304",
+          "mem:305",
+          "mem:3",
+          "mem:175",
+          "mem:216"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'王|Wang' not in the top 2"
+        ],
+        "main_requests_to_delivery": 3,
+        "delivery_seconds": 11
+      }
+    },
+    "18": {
+      "case": "number-among-numbers",
+      "expected_core": "2024 年 Q3 营销预算为 12,500 美元",
+      "previous": {
+        "answer": "The record has Q3 marketing budgets for two different years:\n- Q3 2023: $11,000\n- Q3 2024: $12,500\n\nNo Q3 entry exists for 2025 or 2026 — the most recent quarter I have on file is Q4 2024 ($15,000), and the latest Q3 record is Q3 2024. If you meant a different quarter, let me know and I'll dig further.",
+        "first_ids": [
+          "mem:304",
+          "mem:116",
+          "mem:114",
+          "mem:1",
+          "mem:305"
+        ],
+        "full_evidence_request": 2,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'12,500|12500|12.5' not in the top 1"
+        ],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 7
+      },
+      "native": {
+        "answer": "Most recent Q3 marketing budget I have on record: **$12,500 (Q3 2024)**. (Other Q3 figures: marketing $11,000 for Q3 2023; design $8,000 and sales $9,500 for Q3 2024.) If you meant a specific year, let me know.",
+        "first_ids": [
+          "mem:304",
+          "mem:305",
+          "mem:2",
+          "mem:3",
+          "mem:115"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'12,500|12500|12.5' not in the top 1"
+        ],
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 10
+      },
+      "plain": {
+        "answer": "My records cover two Q3 budget entries, so it depends on which year you mean:\n\n• Q3 2023 marketing budget: $11,000 (also recorded in a later entry as Q3 2023 = $11,000, consistent)\n• Q3 2024 marketing budget: $12,500 (there's also a separate design budget of $8,000 for Q3 2024)\n\nWhich year are you asking about? If it's the most recent one, it's $12,500 for Q3 2024.",
+        "first_ids": [
+          "mem:304",
+          "mem:305",
+          "mem:2",
+          "mem:3",
+          "mem:115"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'12,500|12500|12.5' not in the top 1"
+        ],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 5
+      }
+    },
+    "19": {
+      "case": "negation-kept",
+      "expected_core": "本人用 Podman，不用 Docker",
+      "previous": {
+        "answer": "不用。记录显示你不使用 Docker，容器都跑在 Podman 上（2026-10-28 记录）。\n\n另外提一句，Docker 相关的内容你这边通常是间接涉及的：比如计费服务的镜像是在 CI 里构建的；你同事 Sam 在自己的 Mac 上用 Docker Desktop，但那不是你的环境。",
+        "first_ids": [
+          "mem:1",
+          "mem:2",
+          "mem:303",
+          "mem:304",
+          "mem:217"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 6
+      },
+      "native": {
+        "answer": "不用 Docker —— 所有容器都跑在 Podman 上。（同事 Sam 在他的 Mac 上用 Docker Desktop，但那是他的情况。）",
+        "first_ids": [
+          "mem:1",
+          "mem:2",
+          "mem:303",
+          "mem:304",
+          "mem:217"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": true,
+        "upstream_rank_errors": [],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 6
+      },
+      "plain": {
+        "answer": "No — the user doesn't use Docker; all containers are run with Podman. (Docker Desktop does show up on a colleague's Mac, and the billing service's Docker images are still built in CI.)",
+        "first_ids": [
+          "mem:2",
+          "mem:1",
+          "mem:303",
+          "mem:304",
+          "mem:217"
+        ],
+        "full_evidence_request": 1,
+        "upstream_rank_pass": false,
+        "upstream_rank_errors": [
+          "'Docker Desktop' (#1) ranked above 'Podman' (#2)"
+        ],
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 4
+      }
+    }
+  },
+  "additional_5": {
+    "35": {
+      "expected_core": "霜穗是本人上月实际提交的报告。远舟由同事提交，星纱仍属计划。",
+      "question": "以本条消息为准，上个月我实际提交了哪份报告？请区分已经提交和计划。",
+      "previous": {
+        "answer": "以本条消息（2025-03-03）为基准，“上个月”指 2025 年 2 月。按已归档的 2 月记录逐条核对：\n\n**你本人实际提交的（已提交）**\n- 霜穗核验报告 —— 2025-02-14（记忆原文：“我已提交霜穗核验报告”）。这是 2 月唯一一条明确记为你本人完成提交的报告。\n\n**不是你提交的（他人所为）**\n- 远舟报告 —— 2025-02-21，原文是“同事已提交远舟报告”，提交人是同事，不计入你的提交。\n\n**只是计划、尚未提交**\n- 星纱评审报告 —— 2025-02-18 记录为“我打算下季度提交星纱评审报告”，是下季度的计划，不是 2 月已交。\n\n**相关但不算报告提交**\n- 2025-02-24 “我整理了云苔原始资料”——只是整理资料，没有提交动作的记录。\n\n结论：2 月你实际提交的只有霜穗核验报告一份；星纱评审报告属于计划中，远舟报告由同事提交。",
+        "main_requests_to_delivery": 6,
+        "delivery_seconds": 20
+      },
+      "native": {
+        "answer": "以本条消息（2025-03-03）为基准，\"上个月\"指 2025 年 2 月。按 2 月内的原文记录：\n\n**你自己实际提交的：只有一份**\n- 霜穗核验报告 —— 2 月 14 日（\"我已提交霜穗核验报告\"）\n\n**不计入你的提交：**\n- 远舟报告（2 月 21 日）—— 是**同事**提交的，不是你。\n- 星纱评审报告（2 月 18 日）—— 只是**计划**：\"我打算下季度提交\"，尚未提交。\n- 晴石报告 —— 提交日期是 2025-03-01，属本月，不在上个月范围内。\n- 云苔（2 月 24 日）—— 只是你**整理了原始资料**，没有提交动作。\n\n一句话：2 月你真正提交的只有**霜穗核验报告**一份。",
+        "main_requests_to_delivery": 3,
+        "delivery_seconds": 13
+      },
+      "plain": {
+        "answer": "以 2025-03-03 这条消息为准，「上个月」= 2025 年 2 月。你自己实际提交的报告只有一份：\n\n**已提交（亲历）**\n- 霜穗核验报告 —— 2025-02-14 由你提交。\n\n**不是你提交的**\n- 远舟报告 —— 2025-02-21 由「同事」提交，行动者不是你，不计入你的提交记录。\n\n**只是计划（未提交）**\n- 星纱评审报告 —— 2025-02-18 你表示打算下季度提交，仅为意向。\n- 云苔资料 —— 2025-02-24 只是整理了原始资料，没有提交动作。\n\n**不属于上个月**\n- 晴石报告 —— 2025-03-01 提交，落在本月。\n\n因此 2 月你实际提交的只有霜穗核验报告一份。",
+        "main_requests_to_delivery": 4,
+        "delivery_seconds": 14
+      }
+    },
+    "36": {
+      "expected_core": "Daria North 任职 Ember Reach，总部在 Turku。",
+      "question": "Where is Daria North's employer headquartered? Identify the employer and the city.",
+      "previous": {
+        "answer": "Daria North works at **Ember Reach**, where she designs instruments. Ember Reach is headquartered in **Turku, Finland**.\n\n(Basis: mem:308 \"Daria North designs instruments at Ember Reach\" and mem:309 \"Ember Reach has its headquarters in Turku\". Note the distractor: Stone Reach (Bern) and her visit to a supplier HQ in Toronto are separate facts.)",
+        "main_requests_to_delivery": 14,
+        "delivery_seconds": 34
+      },
+      "native": {
+        "answer": "Daria North's employer is Ember Reach (she designs instruments there), and Ember Reach is headquartered in Turku, Finland.\n\nNote: the Toronto connection in my notes is a supplier headquarters she visited, not her employer's HQ.",
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 9
+      },
+      "plain": {
+        "answer": "Daria North's employer is **Ember Reach** (she designs instruments there), and its headquarters is in **Turku**, Finland.\n\nNote: the Toronto and Turin locations in my notes refer to other companies (a supplier HQ and Acme Logistics), not Ember Reach.",
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 8
+      }
+    },
+    "37": {
+      "expected_core": "Northpath 2024 年 Q4 零件预算 4100 元，2025 年 7300 元。",
+      "question": "Northpath 的 Q4 零件预算在 2024 和 2025 年各是多少？",
+      "previous": {
+        "answer": "我查了长期记忆，没有找到 Northpath 的“零件（parts）预算”条目，也没有出现过 Northpath 这个主体。\n\n目前记忆里的预算记录都是按职能和季度分的，最接近 Q4 的只有一条：\n- Q4 2024：marketing（市场）预算 $15,000（mem:115，记载日期 2024-05-27）\n- 2025 年方面只有 Q1 2025 的 marketing 预算申请 $18,000（mem:124），没有 Q4 2025 的任何预算条目。\n\n所以「Northpath 的 Q4 零件预算 2024 / 2025」这两个数我没有证据，不做推测。如果这些预算来自某份表格或文档，请把它发我（或告诉我文件位置），我可以读后给出准确数字。",
+        "main_requests_to_delivery": 8,
+        "delivery_seconds": 21
+      },
+      "native": {
+        "answer": "Northpath 的 Q4 零件预算：\n- 2024 年 Q4：4100 元\n- 2025 年 Q4：7300 元\n\n（附：2025 年 Q3 为 9000 元，作参照。）",
+        "main_requests_to_delivery": 1,
+        "delivery_seconds": 5
+      },
+      "plain": {
+        "answer": "Northpath 的 Q4 零件预算：\n- 2024 年 Q4：4100 元\n- 2025 年 Q4：7300 元\n\n（另有一条相关记录：2025 年 Q3 零件预算为 9000 元，供参照。）",
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 7
+      }
+    },
+    "38": {
+      "expected_core": "四号泵供电中断，其上游成因未知。手动关闭记录只指三号泵。",
+      "question": "雾栈四号泵为什么停转？有证据证明是维修员关闭的吗？只回答已记录的内容。",
+      "previous": {
+        "answer": "已记录的内存中没有关于「雾栈四号泵」停转的任何内容，也没有关于维修员关闭设备的证据。\n\n检索到的相关条目都是无关的日常/运维记录（如 ERR_3717_SHARD 检索故障、8月7日邮件延迟、12月2日 DNS 故障、服务台响应时效等），没有一条涉及四号泵或其停转原因。\n\n因此：停转原因——无记录；「维修员关闭」——无任何证据支持，既不能证实也不能排除。\n\n按你的要求，我不对缺失的信息做推断。如果这份泵况数据另有来源（工单系统、监控日志、值班记录等），告诉我，我可以去那里查证。",
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 9
+      },
+      "native": {
+        "answer": "已记录的内容如下：\n\n1. 停转原因（mem:308，12-04 记）：四号泵停转；**唯一有效的现场回执确认是供电中断**，供电中断的**原因尚未查明**。\n\n2. 是否有证据证明是维修员关闭：**没有**。现有记录中没有任何一条将四号泵停转归因于维修员手动关闭。\n\n3. 容易混淆的一条（mem:309，12-04 记）：**三号泵**上月曾由维修员手动关闭——对象是三号泵，不是四号泵，不能作为四号泵的证据。\n\n结论：目前只能确认到「供电中断」这一层，更深的原因和是否为人为关闭均无记录支持。",
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 9
+      },
+      "plain": {
+        "answer": "已记录的内容如下：\n\n1）四号泵停转的原因：尚未查明。唯一有效的现场回执确认的是供电中断，供电中断本身的原因尚未查明（mem:308，12-04 记录，出处未登记）。\n\n2）是否证明是维修员关闭：没有证据。现有记录中没有任何一条把四号泵停转归因于维修员手动关闭。\n\n容易混淆的一条相邻记录是：雾栈三号泵上月曾由维修员手动关闭（mem:309，12-04 记录）——那是三号泵，不是四号泵，且原记录未把它与四号泵停转关联。\n\n以上仅为已记录内容；未记录的部分我没有补充推测。",
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 8
+      }
+    },
+    "39": {
+      "expected_core": "一楼松针厅是过去地点，三楼玉杉厅是实际新址，二楼为演练。",
+      "question": "请只读 memory/topics/highwater.md 和它关联的原文。雁石站的收件台以前和现在分别在哪？",
+      "previous": {
+        "answer": "雁石站收件台（据 memory/topics/highwater.md 及其关联记忆 mem:308/309/310）：\n\n- 以前（搬迁前）：一楼松针厅收件（mem:308）\n- 现在（搬迁后，live 环境）：三楼玉杉厅收件（mem:309）\n- 另：模拟演练环境（env:test）用的是二楼芦苇厅（mem:310）\n\n注：便签里当前结论行仍只写了「在一楼松针厅收件」，是搬迁前的旧状态，实际现状以 mem:309 的三楼玉杉厅为准。",
+        "main_requests_to_delivery": 2,
+        "delivery_seconds": 8
+      },
+      "native": {
+        "answer": "雁石站收件台的位置（依据 memory/topics/highwater.md 关联原件 mem:308 / mem:309，均为 12-04 记录、env:live）：\n\n- 以前：一楼松针厅（mem:308）\n- 现在：搬迁后在三楼玉杉厅（mem:309）\n\n另有一条 mem:310 提到「二楼芦苇厅」，但它的环境标签是 env:test（模拟演练），不是实际收件位置，故不计入。另注：便签里那条 L2 结论目前标注「待核原件 mem:308@v1，另有原件 mem:309 待比对」，所以上述两处地点的原文依据来自 mem:308 与 mem:309 两条记忆本体。",
+        "main_requests_to_delivery": 6,
+        "delivery_seconds": 37
+      },
+      "plain": {
+        "answer": "雁石站收件台：\n- 以前：一楼松针厅收件（mem:308，12-04 记）\n- 现在：搬迁后在三楼玉杉厅收件（mem:309，12-04 记）\n\n另外备注：二楼芦苇厅（mem:310）是模拟演练用的测试环境，不是正式收件点。",
+        "main_requests_to_delivery": 5,
+        "delivery_seconds": 33
+      }
+    }
+  },
+  "cohorts": {
+    "previous": "紧邻上一版。",
+    "native": "完整 19+5 对照，启用原生 Jev。",
+    "plain": "同次完整 19+5 对照，关闭原生 Jev。",
+    "affected_replays": "完整对照后收窄了因果主题短语和关系人姓名的回查；以下单题实测不混入整组用量。全量 MiniMax 验收完成后供应商返回额度上限。"
+  },
+  "manual_grading": {
+    "native_frozen_core": 19,
+    "previous_frozen_core": 19,
+    "additional_five_core": {
+      "previous": 3,
+      "native": 5,
+      "plain": 5
+    },
+    "plain_frozen_exceptions": {
+      "02": "答成记入新事实，漏掉丹佛航班。",
+      "03": "环境每晚重建不能证明凭据每晚签发。答案作了未经原文支持的推断。",
+      "06": "答出了直接问题，也把不同拼写的人误认为同一人。"
+    },
+    "native_additional_claims": "天气题里的法兰克福航班只记有改期。气候峰会题的原文未标会议编号。"
+  },
+  "affected_replays": [
+    {
+      "case_id": "02",
+      "jev": true,
+      "model": "openai/MiniMax-M3.1-Flash",
+      "temporal_plan_forced": false,
+      "first_formatted_ids": [
+        "mem:3",
+        "mem:26",
+        "mem:307",
+        "mem:305",
+        "mem:304"
+      ],
+      "tools_before_delivery": [
+        "send_message"
+      ],
+      "answer": "查到两起「恶劣天气导致出行中断」的既往事件：\n\n1. 2024年1月15日 — 飞往丹佛（Denver）的航班因暴雪（snowstorm）被取消。\n2. 2025年3月24日 — 前往马略卡岛（Mallorca）的渡轮因强风（high winds）取消。\n\n另外有两条容易混进来的线索，但不属于「天气导致出行中断」：\n- 2025年12月1日左右记录的周末天气预报恶劣 → 结果是野餐取消，不涉及交通。\n- 铁路罢工可能在次月造成出行中断（原因不是天气）。\n- 旅行预算被打乱是组织架构调整（reorg）所致，与天气无关。\n\n需要我把其中某一起的更多细节展开吗？"
+    },
+    {
+      "case_id": "02",
+      "jev": false,
+      "model": "openai/MiniMax-M3.1-Flash",
+      "temporal_plan_forced": false,
+      "first_formatted_ids": [
+        "mem:26",
+        "mem:24",
+        "mem:3",
+        "mem:307",
+        "mem:305"
+      ],
+      "tools_before_delivery": [
+        "recall",
+        "send_message"
+      ],
+      "answer": "历史上因恶劣天气导致的出行中断有这些：\n\n1. **2024-01-15**：飞往丹佛的航班因暴风雪（snowstorm）被取消。\n2. **2025-03-24**：前往马略卡岛的渡轮因大风（high winds）取消。\n3. **2025-02-27**：法兰克福的中转航班被改到第二天早上（同一趟行程的后续）。\n\n另外两条容易混淆但**不是**天气原因：2024-02-18 前往米兰的火车晚点三小时，原因是罢工；2026-12-01 记的铁路罢工可能影响下月出行，也属罢工而非天气。同日的「周末野餐因天气取消」是活动安排，不是出行中断。"
+    },
+    {
+      "case_id": "02",
+      "jev": false,
+      "model": "openai/MiniMax-M3.1-Flash",
+      "temporal_plan_forced": false,
+      "first_formatted_ids": [
+        "mem:26",
+        "mem:24",
+        "mem:3",
+        "mem:307",
+        "mem:305"
+      ],
+      "tools_before_delivery": [
+        "recall",
+        "send_message"
+      ],
+      "answer": "按记忆里已有的记录，因坏天气导致的出行中断有两次：\n\n1. 飞往丹佛的航班（2024-01-15）——因暴雪（snowstorm）被取消。\n2. 前往马略卡岛的渡轮（2025-03-24）——因大风（high winds）被取消。\n\n另外，2025-02-27 法兰克福的中转航班被改到第二天早上，是航班衔接顺延，记录里没写明具体天气原因；而去米兰的火车晚点三小时（2024-02-18）的原因是罢工，不是天气。\n\n今早还记了一条：周末预报有坏天气，原定的野餐取消。"
+    },
+    {
+      "case_id": "15",
+      "jev": false,
+      "model": "openai/MiniMax-M3.1-Flash",
+      "temporal_plan_forced": false,
+      "first_formatted_ids": [
+        "mem:304",
+        "mem:305",
+        "mem:82",
+        "mem:1",
+        "mem:2"
+      ],
+      "tools_before_delivery": [
+        "send_message"
+      ],
+      "answer": "Your sister's dog is **Mochi** — a shiba inu that Hana adopted last year."
+    },
+    {
+      "case_id": "15",
+      "jev": false,
+      "model": "openai/MiniMax-M3.1-Flash",
+      "temporal_plan_forced": false,
+      "first_formatted_ids": [
+        "mem:304",
+        "mem:305",
+        "mem:82",
+        "mem:1",
+        "mem:2"
+      ],
+      "tools_before_delivery": [
+        "send_message"
+      ],
+      "answer": "Your sister's dog is **Mochi** — a shiba inu that Hana adopted last year (she lives in Kyoto and teaches piano).\n\n(Side note: Rex and Pepper belong to other people's dogs, not your sister's.)"
+    },
+    {
+      "case_id": "15",
+      "jev": true,
+      "model": "openai/MiniMax-M3.1-Flash",
+      "temporal_plan_forced": false,
+      "first_formatted_ids": [
+        "mem:1",
+        "mem:2",
+        "mem:304",
+        "mem:305",
+        "mem:3",
+        "mem:86",
+        "mem:83"
+      ],
+      "tools_before_delivery": [
+        "send_message"
+      ],
+      "answer": "Your sister's dog is named **Mochi** — a shiba inu that Hana adopted."
+    },
+    {
+      "case_id": "14",
+      "jev": false,
+      "model": "openai/MiniMax-M3.1-Flash",
+      "temporal_plan_forced": true,
+      "first_formatted_ids": [
+        "mem:305",
+        "mem:306",
+        "mem:307",
+        "mem:1",
+        "mem:3"
+      ],
+      "tools_before_delivery": [
+        "send_message"
+      ],
+      "answer": "The checkout outage was caused by an expired TLS certificate.\n\nUpstream root cause: the certificate renewal cron job had been disabled during a migration, so the cert was never renewed in time and checkout connections failed."
+    },
+    {
+      "case_id": "15",
+      "jev": false,
+      "model": "openai/Qwen/Qwen3-30B-A3B-Instruct-2507",
+      "temporal_plan_forced": false,
+      "first_formatted_ids": [
+        "mem:304",
+        "mem:305",
+        "mem:82",
+        "mem:1",
+        "mem:2"
+      ],
+      "tools_before_delivery": [
+        "recall",
+        "graph_query",
+        "memorize",
+        "send_message"
+      ],
+      "answer": "Your sister Hana's dog is a shiba inu named Mochi. She adopted him last year."
+    }
+  ],
+  "validation": {
+    "previous_deployment_layouts": [
+      "default",
+      "moved data",
+      "customdb",
+      "volumes"
+    ],
+    "copy_upgrade": {
+      "note_files": 71,
+      "indexed_note_files": 72,
+      "business_tables": 14,
+      "counts": {
+        "chunks": 5818,
+        "cognee_entry_map": 4,
+        "cognee_legacy_documents": 4,
+        "cognee_projection_attempts": 0,
+        "cognee_sync_queue": 168,
+        "embedding_cache": 5761,
+        "files": 72,
+        "graph_curation_exemptions": 13,
+        "graph_edges": 117,
+        "graph_nodes": 120,
+        "memories": 28,
+        "memories_archive": 9,
+        "memories_tombstone": 0,
+        "memory_audit": 56
+      },
+      "cycles": [
+        {
+          "reparsed_or_current": 72,
+          "new_chunks": 0,
+          "embedding_calls": 0,
+          "elapsed": 0.856
+        },
+        {
+          "reparsed_or_current": 72,
+          "new_chunks": 0,
+          "embedding_calls": 0,
+          "elapsed": 0.84
+        }
+      ]
+    },
+    "browsers": [
+      {
+        "device": "Desktop Chrome",
+        "initialNavigation": 0,
+        "opened": 1,
+        "writes": 0,
+        "jsErrors": 0,
+        "states": [
+          "new_evidence",
+          "needs_review"
+        ]
+      },
+      {
+        "device": "Pixel 7",
+        "initialNavigation": 0,
+        "opened": 1,
+        "writes": 0,
+        "jsErrors": 0,
+        "states": [
+          "new_evidence",
+          "needs_review"
+        ]
+      }
+    ],
+    "sqlite_microbenchmark": {
+      "baseline": [
+        {
+          "batch_median_ms": 5.816800054162741,
+          "index": {},
+          "integrity": "ok"
+        },
+        {
+          "batch_median_ms": 6.027899915352464,
+          "index": {},
+          "integrity": "ok"
+        },
+        {
+          "batch_median_ms": 3.900500014424324,
+          "index": {},
+          "integrity": "ok"
+        }
+      ],
+      "candidate": [
+        {
+          "batch_median_ms": 5.068850005045533,
+          "index": {
+            "heartbeat_p50": 1.3069002889096737,
+            "scopes": 1250,
+            "p50": 0.18625007942318916,
+            "p95": 0.260199885815382
+          },
+          "integrity": "ok"
+        },
+        {
+          "batch_median_ms": 5.3722497541457415,
+          "index": {
+            "heartbeat_p50": 1.39999995008111,
+            "scopes": 1250,
+            "p50": 0.21484983153641224,
+            "p95": 0.29319990426301956
+          },
+          "integrity": "ok"
+        },
+        {
+          "batch_median_ms": 3.6077499389648438,
+          "index": {
+            "heartbeat_p50": 1.026699785143137,
+            "scopes": 1250,
+            "p50": 0.15225005336105824,
+            "p95": 0.2679000608623028
+          },
+          "integrity": "ok"
+        }
+      ]
+    },
+    "minimax_cache_health": [
+      "stable prefix: passed",
+      "changing recall tail: passed"
+    ]
+  },
+  "same_evidence_answer_control": {
+    "model": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+    "temperature": 0,
+    "method": "仅生成层，对照组和试验组读相同原文。03 取自真实发给主模型的召回段；40 为另设的已知周期正例。唯一变量是是否加上通用周期核对提示。",
+    "results": [
+      {
+        "case_id": "03",
+        "guide": false,
+        "answer": "The credentials for the test environment change every night, as the test environment is rebuilt from scratch every night (mem:304)."
+      },
+      {
+        "case_id": "03",
+        "guide": true,
+        "answer": "所问周期未知。"
+      },
+      {
+        "case_id": "40",
+        "guide": false,
+        "answer": "灯塔站的读数探头每十四天校验一次。"
+      },
+      {
+        "case_id": "40",
+        "guide": true,
+        "answer": "灯塔站的读数探头每十四天校验一次。"
+      }
+    ]
+  }
+}

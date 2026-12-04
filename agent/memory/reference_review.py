@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import sqlite3
 from typing import Any
 
 from core.log import log
 
+from .evidence_routes import compatible_subjects
+from .evidence_terms import attribute_terms, named_terms
 from .graph.verification import current_source
-from .navigation import MemoryNavigation, verified_notes
+from .memory_types import MemorySearchResult
+from .navigation import MemoryNavigation, active_memory, verified_notes
 from .note_references import Reference
 
 
@@ -53,6 +57,39 @@ async def _reason(nav: MemoryNavigation, ref: Reference) -> tuple[str, str]:
     return "", ""
 
 
+async def _new_evidence(nav: MemoryNavigation, mid: int, pins: set[str]) -> list[tuple[int, int]]:
+    store = nav.store
+    related = await store.references.related([mid], reverse=True, limit=4)
+    peers = await store.graph.alternative_sources(mid)
+    scoped = await store.references.topic_successors(mid)
+    ids = [i for i in dict.fromkeys((*related, *peers, *scoped)) if i > mid and f"mem:{i}" not in pins]
+    original = await active_memory(store, mid, "")
+    found: list[tuple[int, int]] = []
+    if original:
+        anchor = MemorySearchResult.from_entry(original, 0)
+        if not ids and (names := named_terms(anchor.snippet)):
+            terms = attribute_terms(anchor.snippet) - attribute_terms(" ".join(sorted(names)))
+            hits = await store.search_fts(" ".join(sorted(names)), limit=5)
+            matches = [e.id for e, _ in hits if e.id and e.id > mid and f"mem:{e.id}" not in pins
+                       and e.metadata.get("sensitivity", "normal") == "normal"
+                       and names & named_terms(e.content) and terms & attribute_terms(e.content)]
+            if len(matches) == 1:
+                ids = matches
+        versions = await store.references.public_fact_versions(set(ids)) if ids else {}
+        for other in ids:
+            if other in versions and (entry := await active_memory(store, other, "")):
+                hit = MemorySearchResult.from_entry(entry, 0)
+                if (entry.version == versions[other] and hit.sensitivity == "normal" and hit.content_key() != anchor.content_key()
+                        and await compatible_subjects(store, anchor, hit)):
+                    found.append((other, entry.version))
+    return found
+
+
+def _signature(row: dict[str, Any], reason: str, version: str) -> str:
+    identity = (row["path"], str(row["line"]), row["target"], row["revision"], reason, version)
+    return hashlib.sha256("\0".join(identity).encode()).hexdigest()
+
+
 async def review_note_references(nav: MemoryNavigation, limit: int = 16) -> None:
     batch = await nav.store.references.review_batch(limit)
     if not batch:
@@ -60,6 +97,8 @@ async def review_note_references(nav: MemoryNavigation, limit: int = 16) -> None
     verified = await asyncio.to_thread(verified_notes, nav.store.notes_root, batch)
     current = {row["cursor"] for row in verified}
     pinned = {int(row["target"][4:]) for row in verified if row["source_version"] and row["target"].startswith("mem:")}
+    if pinned:
+        await nav.store.references.sync_topic_scopes(pinned)
     versions = await nav.store.references.public_fact_versions(pinned) if pinned else {}
     updates: list[tuple[dict[str, Any], str | None, str]] = []
     for row in batch:
@@ -75,13 +114,19 @@ async def review_note_references(nav: MemoryNavigation, limit: int = 16) -> None
                 actual = versions.get(int(ref.parts[0]))
                 reason = "" if actual == expected else "conclusion_source_changed"
                 version = str(actual or "")
+                if not reason and (new := await _new_evidence(nav, int(ref.parts[0]), set(json.loads(row["line_pins"])))):
+                    reason = "new_topic_evidence"
+                    options = {f"{actual}/{key}@{rev}": (key, rev) for key, rev in new}
+                    signatures = {v: _signature(row, reason, v) for v in options}
+                    exempt = await nav.store.references.review_exemptions(list(signatures.values()))
+                    version = next((v for v, sig in signatures.items() if sig not in exempt), next(iter(options)))
+                    row["candidate_id"], row["candidate_version"] = options[version]
             else:
                 reason, version = await _reason(nav, ref) if ref else ("", "")
         except (sqlite3.Error, OSError) as exc:
             log(f"原件暂不可核对：{type(exc).__name__}", "DEBUG", tag="记忆")
             updates.append((row, None, ""))
             continue
-        identity = (row["path"], str(row["line"]), row["target"], row["revision"], reason, version)
-        signature = hashlib.sha256("\0".join(identity).encode()).hexdigest() if reason else ""
+        signature = _signature(row, reason, version) if reason else ""
         updates.append((row, reason, signature))
     await nav.store.references.finish_review(updates)

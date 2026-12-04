@@ -36,7 +36,7 @@ from .memory_utils import list_memory_md_files
 from .note_directory import note_directory
 from .note_references import has_domain_links
 from .recall_policy import reference_note_dirs
-from .topic_conclusions import mask_conclusions, parse_pins, replace_conclusion, source_versions, topic_path
+from .topic_conclusions import mask_conclusions, parse_pins, read_topic_evidence, replace_conclusion, topic_path
 
 EntityRegistry.register_group_order("notes", 12)
 
@@ -1131,13 +1131,13 @@ async def _note_read_result(payload: dict[str, Any], start: int, end: int) -> st
     deps = memory_tools_port.get() if memory_tools_port.bound else None
     pins: dict[int, tuple[int, int]] = {}
     if claims:
-        versions = await source_versions(deps.store.references if deps else None, claims)
+        facts = await read_topic_evidence(deps.store.references if deps else None, claims)
         for claim in claims:
             for mid, _ in claim.pins:
-                if mid in versions and len(pins) < 2:
-                    pins.setdefault(mid, (claim.line, versions[mid]))
-        stale = {c.line for c in claims if not c.current(versions)}
-        payload["conclusions"] = [c.evidence_status(versions) for c in claims]
+                if mid in facts.versions and len(pins) < 2:
+                    pins.setdefault(mid, (claim.line, facts.versions[mid]))
+        stale = {c.line for c in claims if not c.reusable(facts)}
+        payload["conclusions"] = [c.evidence_status(facts) for c in claims]
         if stale:
             safe_lines = masked.split("\n")
             content = "\n".join(safe_lines[i] if first + i in stale else line
@@ -1146,7 +1146,7 @@ async def _note_read_result(payload: dict[str, Any], start: int, end: int) -> st
             view = payload["heading"] + "\n" + content if "heading" in payload else content
             payload["view"] = _with_line_numbers(view, start)
             payload["review_hint"] = ("旧结论能否沿用以 can_reuse_conclusion 为准。原稿已保留。"
-                                      "现状按 linked_sources 的现版原文作答。手写旁注和现版摘录都不能反推旧稿。询问只读。"
+                                      "有 review_references 时先打开新原件，与 linked_sources 核对主体、环境和生效时间。手写旁注和现版摘录都不能反推旧稿。询问只读。"
                                       "unavailable_for_public_conclusion 只表示依据当前不可用于共享专题，"
                                       "其内容、原因及是否仍存均不据此推断或披露。")
     if pins or has_domain_links(content):

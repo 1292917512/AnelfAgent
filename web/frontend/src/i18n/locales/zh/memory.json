@@ -31,7 +31,7 @@
     "sourceChanged": "来源待复核",
     "conclusionVersion": "结论引用 v{{version}}",
     "conclusions": "专题工作结论",
-    "conclusionState": { "current": "依据版本一致", "needs_review": "结论待复核" },
+    "conclusionState": { "current": "依据版本一致", "needs_review": "结论待复核", "new_evidence": "有新的相关原件待比对" },
     "title": "原件与引用",
     "back": "返回上个原件",
     "earlier": "上一页",

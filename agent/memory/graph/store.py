@@ -589,6 +589,23 @@ class GraphStore:
         )).fetchall()
         return [self._row_to_edge(row) for row in rows]
 
+    async def alternative_sources(self, memory_id: int, limit: int = 4) -> list[int]:
+        """同一主体和谓词指向另一对象的独立原件，只采纳两端均已核验的关系。"""
+        db = await self._conn.get_db()
+        rows = await db.execute_fetchall("""SELECT a.id,b.id FROM graph_edges a JOIN graph_edges b
+            ON b.subject_id=a.subject_id AND b.predicate=a.predicate AND b.object_id!=a.object_id
+            WHERE a.source_memory_id=? AND b.source_memory_id>? AND a.archived=0 AND b.archived=0
+            AND a.symmetric=0 AND b.symmetric=0 AND json_extract(a.metadata_json,'$.verification.status')='verified'
+            AND json_extract(b.metadata_json,'$.verification.status')='verified'
+            ORDER BY b.id DESC LIMIT ?""", (memory_id, memory_id, limit))
+        sources = []
+        for first, second in rows:
+            anchor = await self._fetch_relation(db, first, active_nodes=True)
+            other = await self._fetch_relation(db, second, active_nodes=True)
+            if anchor and other and current_source(anchor) and current_source(other):
+                sources.append(int(other["source_memory_id"]))
+        return sources
+
     async def source_chains(self, memory_id: int, limit: int = 4) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """从原件找有方向的相邻两条边，遇到枢纽停止。每次邻接查询最多取 limit+1 个编号。"""
         db = await self._conn.get_db()

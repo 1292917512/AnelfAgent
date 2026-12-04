@@ -31,7 +31,7 @@ from core.sanitizer import truncate_middle
 from .cognee.query_scope import query_scope
 from .dated_recall import calendar_guide, calendar_window, include_calendar_sources
 from .embedding import Embedder
-from .evidence_followup import CANDIDATE_LIMIT, follow_evidence
+from .evidence_followup import CANDIDATE_LIMIT, follow_evidence, undated_followup_question
 from .evidence_sources import review_sources
 from .hub import HUB_TAG
 from .memory_store import MemoryStore
@@ -44,7 +44,7 @@ from .note_navigation import expand_note_hits
 from .passages import PassageQuery
 from .probe import deep_probe_hub
 from .probe_render import RecallDelta
-from .recall_format import format_recall_line, load_entity_nodes, render_profile_excerpt
+from .recall_format import format_recall_line, interval_guide, load_entity_nodes, render_profile_excerpt
 from .recall_policy import current_recall_policy, lookup_focus, reference_note_dirs, wants_evidence_followup
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.tag_intel import ASSOC_PREFIXES
@@ -242,6 +242,8 @@ class MemoryRetriever:
             probe_enabled = fire_probe and get_config_bool("memory_probe_enabled", True)
             probe_task: asyncio.Task[None] | None = None
             collect_evidence = probe_enabled and self._rerank_client is None and wants_evidence_followup(entity_scope)
+            window = calendar_window(focus_query, latest_user_text(conversation))
+            base_vec = query_vec
             native_candidates: list[MemorySearchResult] = []
             evidence_candidates: list[MemorySearchResult] | None = (
                 [] if fire_probe and self._rerank_client is None and (lookup_focus(entity_scope) or collect_evidence
@@ -257,7 +259,10 @@ class MemoryRetriever:
                     log(f"首轮深探失败: {exc}", "DEBUG", tag="记忆")
 
             def with_coverage(messages: List[Dict]) -> List[Dict]:
-                if guide := calendar_guide(focus_query, latest_user_text(conversation)):
+                guide = calendar_guide(focus_query, latest_user_text(conversation))
+                if not guide and messages and not lookup_focus(entity_scope):
+                    guide = interval_guide(focus_query)
+                if guide:
                     messages.append({"role": "system", "content": guide})
                 if cognee_busy:
                     messages.append({"role": "system", "content": (
@@ -293,12 +298,15 @@ class MemoryRetriever:
                 partial_lanes: dict[asyncio.Future, List[MemorySearchResult]] = {}
 
                 async def native_search(q: str, vec: list[float] | None, pool_size: int) -> list[MemorySearchResult]:
+                    nonlocal base_vec
+                    if q == query:
+                        base_vec = vec
                     hits = await self._store.search_unified(
                         query=q, query_vec=vec, query_tags=mention_tags or None, limit=pool_size,
                         min_score=min_score, exclude_note_dirs=reference_dirs,
                         evidence_candidates=evidence_candidates if q == query else None,
                     )
-                    if collect_evidence and q == query:
+                    if evidence_candidates is not None and q == query:
                         native_candidates.extend(hits[:CANDIDATE_LIMIT])
                     return hits
 
@@ -455,8 +463,11 @@ class MemoryRetriever:
             # 关联扩展：沿标签网络发现一跳关联记忆（想到一件事 → 联想到相关的事）
             results = await optional(lambda: self._expand_associations(results, limit=k, extra_seeds=mention_tags), results)
 
-            if window := calendar_window(focus_query, latest_user_text(conversation)):
-                results = await optional(lambda: include_calendar_sources(self._store, window, entity_scope, results, k), results)
+            if self._rerank_client and len(results) > 1:
+                results = await optional(lambda: self._apply_rerank(query, results, k), results)
+
+            if window:
+                results = await optional(lambda: include_calendar_sources(self._store, window, focus_query, results, k, base_vec), results)
 
             if not results:
                 log("💾 统一搜索无结果，回退近期记忆", tag="思维")
@@ -468,10 +479,6 @@ class MemoryRetriever:
                     await probe_task
                 return entity_msgs, with_coverage(pinned_msgs + fallback)
 
-            # Rerank if available
-            if self._rerank_client and len(results) > 1:
-                results = await optional(lambda: self._apply_rerank(query, results, k), results)
-
             # 隐式反馈：仅对 memories 表结果更新访问计数
             mem_ids = [
                 int(r.id.split(":")[1])
@@ -482,22 +489,26 @@ class MemoryRetriever:
                 await self._store.record_access(mem_ids)
 
             # 和便签回读一样，原文追证只补本轮材料，不改变原生召回的访问/遗忘反馈。
-            if native_candidates and not plan.time_sensitive and wants_evidence_followup(entity_scope):
+            if native_candidates and not window and not plan.time_sensitive and wants_evidence_followup(entity_scope):
                 followed = await follow_evidence(
                     self._store, query, entity_scope, native_candidates, results, limit=k, deadline=deadline,
                     lexical_sources=evidence_candidates,
                 )
                 if wants_evidence_followup(entity_scope):
                     results = followed
-            elif evidence_candidates and lookup_focus(entity_scope) and not plan.time_sensitive:
+            elif evidence_candidates and lookup_focus(entity_scope) and not window and not plan.time_sensitive:
                 results = await review_sources(self._store, query, entity_scope, results, evidence_candidates,
                                                limit=k, deadline=deadline)
 
             policy = current_recall_policy(entity_scope)
-            if (probe_enabled and not plan.time_sensitive and not wants_evidence_followup(entity_scope)
+            local_followup = (self._rerank_client is None and undated_followup_question(focus_query) if plan.time_sensitive
+                              else not wants_evidence_followup(entity_scope))
+            if (probe_enabled and not window and local_followup
                     and policy.level == "deep" and not policy.tags and not any(h.note_references for h in results)):
-                results = await follow_evidence(self._store, query, entity_scope, results, results,
-                                                limit=k, deadline=deadline, explicit_only=True, lexical_sources=evidence_candidates)
+                seeds = results if plan.time_sensitive else native_candidates or results
+                results = await follow_evidence(self._store, focus_query or query, entity_scope, seeds, results,
+                                                limit=k, deadline=deadline, lexical_sources=evidence_candidates,
+                                                mode="local" if self._rerank_client is None else "links")
 
             user_text = latest_user_text(conversation)
             if self._navigation and "/" in user_text and any(hit.note_signature for hit in results[:4]):

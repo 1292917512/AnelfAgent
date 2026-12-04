@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import TYPE_CHECKING
 
 from agent.judgment import ChoiceAnswer, ChoiceQuestion, EntryValue, JsonValue, Question, get_judgment_engine
@@ -20,6 +21,7 @@ from .hub import HUB_TAG
 from .memory_types import GOAL_SOURCE, MemorySearchResult, MemoryType, excerpt
 from .provenance import origins_from
 from .recall_policy import LookupFocus, lookup_focus
+from .store.tokenizer import tokenize_for_query
 
 if TYPE_CHECKING:
     from .memory_store import MemoryStore
@@ -29,6 +31,7 @@ _SUPPORT: dict[str, EntryValue] = {
     "related": "本条直接记载所求信息，但属于另一对象、时间或范围，只能作为有条件的线索。",
     "none": "本条只共享主题词、缺少所问动作或属性、说的是预测、提供一般建议，或无关。",
 }
+_IDENTIFIER = re.compile(r"\b(?=[\w.-]*[A-Za-z])(?=[\w.-]*\d)[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*\b")
 
 
 def ordinary_source(hit: MemorySearchResult) -> bool:
@@ -91,7 +94,8 @@ async def _assess(query: str, scope: str, sources: dict[str, MemorySearchResult]
 
 
 def _apply_review(results: list[MemorySearchResult], fresh: dict[str, MemorySearchResult],
-                  votes: dict[str, tuple[str, float]], focus: LookupFocus, limit: int) -> list[MemorySearchResult]:
+                  votes: dict[str, tuple[str, float]], focus: LookupFocus, limit: int,
+                  query: str = "") -> list[MemorySearchResult]:
     ranked = sorted((mid for mid in votes if mid in fresh),
                     key=lambda mid: (votes[mid][0] == "direct", votes[mid][1]), reverse=True)
     slots = [i for i, hit in enumerate(results[:limit]) if hit.id in fresh and ordinary_source(hit)
@@ -108,13 +112,27 @@ def _apply_review(results: list[MemorySearchResult], fresh: dict[str, MemorySear
     related = [mid for mid in additions if votes[mid][0] == "related"][:len(vacancies)]
     for index, mid in zip(vacancies[len(vacancies) - len(related):], related, strict=True):
         updated[index] = fresh[mid]
+    # 判断可以重排，同一型号/季度/工单的不同记录仍应保留以便比较。
+    identifiers = {key.casefold() for key in _IDENTIFIER.findall(query)}
+    exact: set[str] = set()
+    if identifiers:
+        terms = {w.casefold() for w in tokenize_for_query(query)} - identifiers
+        def matches(hit: MemorySearchResult) -> bool:
+            return (identifiers.issubset(key.casefold() for key in _IDENTIFIER.findall(hit.snippet))
+                    and bool(terms.intersection(w.casefold() for w in tokenize_for_query(hit.snippet))))
+        exact = {mid for mid, hit in fresh.items() if matches(hit)}
+        retained = {h.id for h in updated[:limit]}
+        dropped = [results[i] for i in slots if results[i].id in exact - retained]
+        replaceable = [i for i in reversed(slots) if updated[i].id not in exact]
+        for i, original in zip(replaceable, dropped, strict=False):
+            updated[i] = original
     if not any(updated[i].id in votes for i in slots):
         return results
     only_related = focus == "attribute" and all(votes[mid][0] == "related" for mid in ranked)
     for i, hit in enumerate(updated[:limit]):
         if hit.id in fresh and ordinary_source(hit) and not hit.provenance.get("associated"):
             support = votes[hit.id][0] if hit.id in votes else "unconfirmed"
-            if i and only_related and support == "unconfirmed":
+            if i and only_related and support == "unconfirmed" and hit.id not in exact:
                 support = "index"
             updated[i] = hit.model_copy(update={"provenance": {
                 **hit.provenance, "lookup_support": support, "lookup_focus": focus}})
@@ -156,7 +174,7 @@ async def review_sources(store: MemoryStore, query: str, scope: str, results: li
             results = [hit for hit in results if hit.memory_reference() not in stale] if stale else results
             if lookup_focus(scope) != focus:
                 return results
-            return _apply_review(results, fresh, votes, focus, limit)
+            return _apply_review(results, fresh, votes, focus, limit, query)
     except Exception as exc:
         log(f"记忆原文核对未完成，沿用已有结果：{type(exc).__name__}", "DEBUG", tag="记忆")
     return results

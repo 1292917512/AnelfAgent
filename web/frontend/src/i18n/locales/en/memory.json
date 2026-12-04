@@ -31,7 +31,7 @@
     "sourceChanged": "Source needs review",
     "conclusionVersion": "Conclusion cites v{{version}}",
     "conclusions": "Working conclusions",
-    "conclusionState": { "current": "Evidence version matches", "needs_review": "Conclusion needs review" },
+    "conclusionState": { "current": "Evidence version matches", "needs_review": "Conclusion needs review", "new_evidence": "New source to compare" },
     "title": "Sources and references",
     "back": "Previous source",
     "earlier": "Previous page",

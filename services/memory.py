@@ -15,7 +15,7 @@ from agent.memory.note_references import file_reference
 from agent.memory.notes import NoteConflict as NoteConflict
 from agent.memory.profiles import ProfileWriter
 from agent.memory.provenance import visible_provenance
-from agent.memory.topic_conclusions import mask_conclusions, source_versions
+from agent.memory.topic_conclusions import mask_conclusions, read_topic_evidence
 from agent.planning import goals as goal_ops
 from agent.planning.goals import GoalConflict as GoalConflict
 from agent.planning.goals import GoalVersionRequired as GoalVersionRequired
@@ -562,8 +562,8 @@ class MemoryService:
         _, claims = mask_conclusions(Path(file_path.replace("\\", "/")).as_posix(), data["content"])
         if claims:
             store = require_runtime().memory_store
-            versions = await source_versions(store.references if store else None, claims)
-            data["conclusions"] = [claim.status(versions) for claim in claims]
+            evidence = await read_topic_evidence(store.references if store else None, claims)
+            data["conclusions"] = [claim.status(evidence) for claim in claims]
         return data
 
     @staticmethod

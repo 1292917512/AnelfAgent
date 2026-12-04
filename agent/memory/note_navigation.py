@@ -25,7 +25,7 @@ from .memory_types import MemoryEntry, MemorySearchResult
 from .navigation import accessible
 from .note_markdown import HEADING, markdown_lines
 from .note_references import MEMORY_REF
-from .topic_conclusions import ConclusionPassage, parse_conclusion, source_versions, topic_path
+from .topic_conclusions import ConclusionPassage, parse_conclusion, read_topic_evidence, topic_path
 
 if TYPE_CHECKING:
     from .memory_store import MemoryStore
@@ -217,8 +217,8 @@ async def recheck_note_hits(store: MemoryStore, results: list[MemorySearchResult
         results = await asyncio.to_thread(_current_note_hits, store.notes_root, results)
         claims = [c for hit in results if hit.note_conclusion for c in hit.note_conclusion.claims]
         if claims:
-            versions = await source_versions(store.references, claims)
-            return [hit.model_copy(update={"snippet": hit.note_conclusion.render(versions)})
+            evidence = await read_topic_evidence(store.references, claims)
+            return [hit.model_copy(update={"snippet": hit.note_conclusion.render(evidence)})
                     if hit.note_conclusion else hit for hit in results]
     return results
 

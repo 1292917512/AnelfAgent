@@ -7,12 +7,16 @@ Token 影响：结果复用 top_k 与记忆预算；缓存前缀不变。
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
+from agent.judgment.evidence import latest_user_text
 from core.log import log
 
+from .dated_recall import calendar_guide, calendar_window, include_calendar_sources
 from .evidence_sources import review_sources
 from .memory_types import MemorySearchResult
+from .recall_format import interval_guide
 from .recall_policy import RecallPolicy, lookup_focus, reference_note_dirs
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 
@@ -22,6 +26,7 @@ if TYPE_CHECKING:
 
 async def search_local(retriever: MemoryRetriever, query: str, *,
                        tags: tuple[str, ...] = (), deadline: float | None = None,
+                       window: tuple[date, date] | None = None,
                        evidence_candidates: list[MemorySearchResult] | None = None,
                        query_vec_task: asyncio.Future[list[float] | None] | None = None) -> list[MemorySearchResult]:
     """有界向量等待后执行本地混合检索，精确标签同时约束全文与向量结果。"""
@@ -37,12 +42,19 @@ async def search_local(retriever: MemoryRetriever, query: str, *,
     except Exception as exc:
         log(f"快速召回向量不可用，采用本地文本检索: {type(exc).__name__}", "DEBUG", tag="记忆")
         vector = None
-    return await retriever._store.search_unified(
+    hits = await retriever._store.search_unified(
         query=query, query_vec=vector, query_tags=list(tags) or None,
         require_tags=list(tags) or None, limit=k, min_score=min_score,
         exclude_note_dirs=reference_note_dirs(),
         evidence_candidates=evidence_candidates,
     )
+    if window and not tags and (deadline is None or loop.time() < deadline):
+        try:
+            async with asyncio.timeout_at(deadline):
+                return await include_calendar_sources(retriever._store, window, query, hits, k, vector)
+        except TimeoutError:
+            pass
+    return hits
 
 
 async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, scope: str,
@@ -54,11 +66,14 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
     tagged: list[MemorySearchResult] = []
     found: list[MemorySearchResult] = []
     k, _ = retriever.recall_limits()
+    focus = retriever._extract_focus_query(conversation) if policy.level != "off" and not policy.tags else ""
+    message = latest_user_text(conversation) if focus else ""
+    window = calendar_window(focus, message) if policy.level == "fast" and not policy.tags else None
 
     async def load_profiles() -> None:
         nonlocal profiles
         profiles = await retriever._load_entity_profiles(
-            [scope, *related_scopes], retriever._extract_focus_query(conversation))
+            [scope, *related_scopes], focus)
 
     async def load_tags() -> None:
         entries = await store.search_by_tags(list(policy.tags), limit=k)
@@ -68,11 +83,11 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
         query = retriever._extract_query(conversation)
         if query:
             candidates: list[MemorySearchResult] | None = [] if lookup_focus(scope) and retriever._rerank_client is None else None
-            hits = await search_local(retriever, query, tags=policy.tags, deadline=deadline,
+            hits = await search_local(retriever, query, tags=policy.tags, window=window, deadline=deadline,
                                       evidence_candidates=candidates,
                                       query_vec_task=query_vec_task)
             hits = boost_scope_matches(hits, scope_tags_from_entity_scopes([scope, *related_scopes]))
-            if candidates:
+            if candidates and not window:
                 hits = await review_sources(store, query, scope, hits, candidates, limit=k, deadline=deadline)
             found.extend(hits)
 
@@ -84,4 +99,8 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
     results = list({item.id: item for item in [*tagged, *found]}.values())[:k]
     pins = await retriever._load_permanent_pins(results)
     messages: list[dict[str, Any]] = await retriever._format_unified_results([*pins, *results], scope=scope)
+    if window:
+        messages.append({"role": "system", "content": calendar_guide(focus, message)})
+    elif found and not lookup_focus(scope) and (guide := interval_guide(focus)):
+        messages.append({"role": "system", "content": guide})
     return profiles, messages

@@ -397,7 +397,7 @@ export interface NavigationRelation {
 export interface NavigationCitation {
   direction: "incoming" | "outgoing"; path: string; line: number; heading: string; target: string;
   resource?: NavigationResource;
-  source_version?: number; source_state?: "current" | "needs_review";
+  source_version?: number; source_state?: ConclusionState; review_reference?: string;
 }
 export type MemoryNavigationPage = { status: "unavailable" } | {
   status: "available"; reference: string; resource: NavigationResource; citations: NavigationCitation[];
@@ -471,10 +471,12 @@ export interface ConvScope {
   [key: string]: unknown;
 }
 
+type ConclusionState = "current" | "needs_review" | "new_evidence";
+
 export interface NoteSnapshot {
   content: string;
   revision: string;
-  conclusions?: { line: number; status: "current" | "needs_review" }[];
+  conclusions?: { line: number; status: ConclusionState; review_references?: string[] }[];
 }
 
 export interface MemoryFileInfo {

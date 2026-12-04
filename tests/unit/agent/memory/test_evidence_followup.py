@@ -35,9 +35,88 @@ def _select(monkeypatch, term):
     return mock
 
 
+async def test_named_join_respects_both_ends_and_declines_a_second_employer(store, monkeypatch):
+    query = "Where is Hana Rivera's employer headquartered?"
+    anchor = await _add(store, "Hana Rivera works for North Quay.")
+    other = await _add(store, "North Quay has its headquarters in Delft.")
+    decoy = await _add(store, "South Quay has its headquarters in York.")
+    spare = await _add(store, "An unconnected diary.")
+    base = [anchor, decoy, spare]
+    judge = AsyncMock()
+    monkeypatch.setattr(followup, "get_judgment_engine", judge)
+    async def lookup(pool):
+        return await followup.follow_evidence(store, query, "", pool, base, limit=3,
+                                              deadline=asyncio.get_running_loop().time() + 2, mode="local")
+    assert [h.id for h in await lookup([*base, other])] == [anchor.id, decoy.id, other.id]
+    assert await followup.follow_evidence(store, query, "", [*base, other], base, limit=3,
+                                          deadline=asyncio.get_running_loop().time() + 2, mode="links") is base
+    competitor = await _add(store, "Hana Rivera also worked for South Quay.")
+    assert await lookup([*base, other, competitor]) == base
+    judge.assert_not_called()
+
+
+async def test_local_cause_requires_an_asserted_anchor_and_distinct_supported_origin(store):
+    seed = await _add(store, "Relay stopped because of a broken phase sensor.", tags=["env:live"])
+    cause = await _add(store, "The phase sensor was broken during calibration.", tags=["env:live"])
+    await _add(store, "A broken phase sensor was simulated.", tags=["env:test"])
+    other = await _add(store, "The relay housing was repainted.")
+    spare = await _add(store, "The metering panel was inspected.")
+    async def read(anchor):
+        entries = [anchor, other, spare]
+        return await followup.follow_evidence(store, "Why did the relay stop?", "", entries, entries,
+                                              limit=3, deadline=asyncio.get_running_loop().time() + 2, mode="local")
+    assert [h.id for h in await read(seed)] == [seed.id, other.id, cause.id]
+    denied = await _add(store, "Relay was not stopped because of a broken phase sensor.")
+    assert [h.id for h in await read(denied)] == [denied.id, other.id, spare.id]
+    query = "Why did the signal relay stop?"
+    control = await _add(store, "The signal relay stopped due to a broken phase sensor.")
+    decoy = await _add(store, "The signal light stopped due to a loose lamp.")
+    assert followup._cause_clue(query, [control, decoy]).source.id == control.id
+    rival = await _add(store, "The signal relay stopped due to a loose coupling.")
+    assert followup._cause_clue(query, [control, rival]) is None
+
+
 async def _run(store, pool, base):
     return await followup.follow_evidence(store, "Why did checkout fail?", "user_webui:visitor", pool, base,
                                           limit=5, deadline=asyncio.get_running_loop().time() + 5)
+
+
+def test_only_undated_cause_questions_can_follow_a_temporal_plan():
+    assert followup.undated_followup_question("Why did the signal fail?")
+    assert followup.undated_followup_question("水泵停转的原因是什么？")
+    for question in ("为什么上周停转？", "Why was it stopped on May 3?", "Which plan was active?", "为何上次停机？"):
+        assert not followup.undated_followup_question(question)
+
+
+async def test_topic_examples_offer_recorded_events_and_respect_reviewed_results(store):
+    other = await _add(store, "A timetable for the pier.")
+    vague = await _add(store, "Ferry disruption could be caused by high tide.", day="2025-02-07")
+    actual = await _add(store, "The crossing was suspended because of a flooded pier.", day="2025-02-03")
+    secret = await _add(store, "The crossing was missed due to a private trip.", sensitivity="secret", day="2025-01-01")
+    query = "crossing disruption due to flooding"
+    base = [other, vague]
+    sources = [secret, vague, actual]
+    events = await followup._event_examples(store, query, sources, base, 2)
+    assert [hit.id for hit in events] == [actual.id, other.id]
+    assert events[0].provenance["lookup_support"] == "unconfirmed"
+    assert await followup._event_examples(store, query, sources, events, 2) is events
+    assert await followup._event_examples(store, "My crossing was cancelled due to flooding.", sources, base, 2) is base
+
+
+async def test_role_uses_the_original_speaker_and_declines_competing_material(store):
+    owner = "user_webui:visitor"
+    query = "What was my supervisor's next assignment?"
+    seed = await _add(store, "My supervisor Lia leads the survey.", tags=["user:webui:visitor"])
+    report = await _add(store, "Lia will survey the western shore.")
+    other = await _add(store, "My supervisor Pia leads the other team.", tags=["user:qq:different"])
+    pair = await followup._role_pair(store, query, owner, [seed])
+    assert pair and tuple(h.id for h in pair) == (seed.id, report.id)
+    assert await followup._role_pair(store, query, owner, [other]) is None
+    group_note = seed.model_copy(update={"tags": [], "provenance": {
+        "origins": [{"kind": "agent_note", "scope": "group_qq:survey"}]}})
+    assert await followup._role_pair(store, query, owner, [group_note]) is None
+    await _add(store, "Lia will inspect the northern pier.")
+    assert await followup._role_pair(store, query, owner, [seed]) is None
 
 
 @pytest.mark.asyncio

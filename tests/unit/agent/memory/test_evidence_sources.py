@@ -9,6 +9,7 @@ from agent.memory import evidence_sources as sources
 from agent.memory.memory_retriever import MemoryRetriever
 from agent.memory.memory_store import MemoryStore
 from agent.memory.memory_types import MemoryEntry, MemorySearchResult, MemoryType
+from agent.memory.recall_format import interval_guide
 from agent.memory.recall_policy import (
     RecallPolicy,
     apply_adaptive_recall,
@@ -16,6 +17,12 @@ from agent.memory.recall_policy import (
     recall_turn,
     set_turn_recall_policy,
 )
+
+
+def test_interval_guidance_is_limited_to_questions_about_frequency():
+    guide = interval_guide("How often is the pressure gauge calibrated?")
+    assert "动作的周期" in guide and interval_guide("压力表多久校验一次？") == guide
+    assert interval_guide("我刚刚记下了压力表的读数。") == ""
 
 
 async def _add(store: MemoryStore, text: str, *, tags: tuple[str, ...] = (),
@@ -45,6 +52,21 @@ async def test_evidence_candidates_reuse_filtered_search_without_changing_result
     await store.search_unified("fortnightly", evidence_candidates=candidates)
     assert [hit.id for hit in candidates] == [f"mem:{mid}"]
     search.assert_awaited_once()
+
+
+async def test_strong_text_match_stays_visible_while_its_vector_is_pending(store, monkeypatch):
+    monkeypatch.setattr("agent.memory.store.search.time_decay", lambda _: 1.)
+    for index in range(18):
+        await _add(store, f"Routine inspection of cabinet {index}.")
+    mid = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="Kestrel watchdog lost power."))
+
+    async def top():
+        return [entry.id for entry, _ in await store.search_hybrid("Kestrel watchdog", [1., 0.], limit=5)]
+
+    assert mid in await top()
+    entry = await store.get(mid)
+    assert await store.update(entry, new_embedding=[0., 1.], expected_version=entry.version)
+    assert mid not in await top()
 
 
 @pytest.mark.parametrize("outcome", ["direct", "related", "withdrawn", "override", "invalid", "offline"])
@@ -132,3 +154,14 @@ async def test_direct_votes_win_ordinary_slots_and_ties_keep_original_order(stor
     ranked = sources._apply_review([a, pin, b, c], fresh, votes, "cue", 4)
     assert [h.id for h in ranked] == [d.id, pin.id, b.id, c.id]
     assert sources._apply_review([a], fresh, votes, "cue", 1)[0].id == d.id
+
+
+async def test_attribute_review_keeps_visible_evidence_for_the_asked_identifier(store):
+    exact = await _add(store, "Lot T7 held five components.")
+    prior = await _add(store, "Lot T6 held nine components.")
+    extra = await _add(store, "The components were ordered together.")
+    fresh = {h.id: h for h in [exact, prior, extra]}
+    result = sources._apply_review([prior, exact], fresh, {extra.id: ("related", .97)}, "attribute", 2,
+                                   "How many components were in lot T7?")
+    assert exact.id in {h.id for h in result}
+    assert next(h for h in result if h.id == exact.id).provenance.get("lookup_support") != "index"

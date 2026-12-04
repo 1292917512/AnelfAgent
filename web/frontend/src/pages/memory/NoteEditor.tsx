@@ -1,7 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { MemoryNavigationPanel } from "@/components/common/MemoryNavigationPanel";
-import { NoteSourceLink } from "@/components/common/MemorySourceLink";
+import { MemoryRecordLink, NoteSourceLink } from "@/components/common/MemorySourceLink";
 import { Save, RotateCcw } from "lucide-react";
 import { memoryApi } from "@/lib/api";
 import { useState } from "react";
@@ -76,6 +76,7 @@ function Editor({ path, source, title, hint, placeholder }: EditorProps & { sour
       {source.conclusions.map(row => <li key={row.line} className={row.status === "current" ? "text-muted" : "text-warning"}>
         <NoteSourceLink path={path} line={row.line}>L{row.line}</NoteSourceLink>{" · "}
         {t(`navigation.conclusionState.${row.status}`)}
+        {row.review_references?.map(ref => <span key={ref}> · <MemoryRecordLink reference={ref} /></span>)}
       </li>)}
     </ul>}
     <Textarea aria-label={path} value={draft?.content ?? source.content} placeholder={placeholder} disabled={save.isPending}

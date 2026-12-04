@@ -22,7 +22,7 @@ from .note_references import Reference, file_reference, has_domain_links, note_c
 from .note_snapshots import snapshot
 from .provenance import visible_provenance
 from .scope_tags import scope_tags_from_entity_scopes
-from .topic_conclusions import source_versions
+from .topic_conclusions import read_topic_evidence
 
 if TYPE_CHECKING:
     from .memory_store import MemoryStore
@@ -133,8 +133,8 @@ class MemoryNavigation:
             if found:
                 excerpt = found.excerpt
                 if found.conclusion:
-                    versions = await source_versions(self.store.references, found.conclusion.claims)
-                    excerpt = found.conclusion.render(versions)
+                    evidence = await read_topic_evidence(self.store.references, found.conclusion.claims)
+                    excerpt = found.conclusion.render(evidence)
                 return {"path": key, "revision": found.revision, "excerpt": excerpt}
         elif ref.kind == "entity":
             node = await self.store.graph.get_node(key)
@@ -271,12 +271,15 @@ class MemoryNavigation:
         rows = await asyncio.to_thread(verified_notes, self.store.notes_root, window.take(raw)) if raw else []
         pins = {int(row["target"][4:]) for row in rows if row.get("source_version") and row["target"].startswith("mem:")}
         versions = await self.store.references.public_fact_versions(pins) if pins else {}
+        reviews = await self.store.references.topic_reviews([(r["path"], r["line"], r["target"]) for r in rows if r.get("source_version")])
         edges = []
         for row in rows:
             expected = row.pop("source_version", None)
             if expected is not None:
                 matched = expected > 0 and versions.get(int(row["target"][4:])) == expected
                 row.update(source_version=expected, source_state="current" if matched else "needs_review")
+                if matched and (candidate := reviews.get((row["path"], row["line"], row["target"]))):
+                    row.update(source_state="new_evidence", review_reference=f"mem:{candidate}")
             if row["path"] != path:
                 edges.append({**row, "direction": "incoming"})
             elif row["revision"] == note_revision and (target := Reference.parse(row["target"])):

@@ -27,7 +27,7 @@ from core.file_utils import atomic_write_text, file_write_lock
 from core.log import log
 from core.path import ConfigPaths
 
-_PREVIOUS_STOCK_SHA256 = "3969802ca10d739ebab2bfa12be2b7f3a87b71bbdc35a59333028b723503932f"
+_PREVIOUS_STOCK_SHA256 = "634bd1c16b07dd33f1293d446ba1ceee2791b03cb8589fc0495bf9fea17f90cf"
 
 DEFAULT_RULES = """[记忆体系铁律]
 归属与沉淀
@@ -41,7 +41,7 @@ DEFAULT_RULES = """[记忆体系铁律]
 - 标签是索引。user:频道:uid、group:频道:gid 标归属，topic:、project:、skill:、goal:、tag: 串联主题、技能和目标，type:、date: 作筛选。同一便签小节的显式标签可找到文件与引用行。检索时 tags 加权，filter_tags 须全部命中。
 - 标签优先复用，只在语义与频道都核准后按版本归并，无需等待人工确认。同题用标签聚合，具体纠正、补充或依赖才用 linked_to。一条记忆可有多个入口，归属仍凭原文。
 - 主标签记忆（type:permanent + main:hub）是跨轮取用的永久索引。「标签索引」指向各系统入口，「即时记录」留目标、已核进度、未决项及原件指针。保留两段，整份原位更新。办结只清相应指针。本会话的一次性提醒归短期记忆，办完即清。
-- 主便签留指南和「当前状态」，日记记当日经过，专题小节串起事实、资料、步骤、成果和技能。memory/ 经便签工具按大纲读写。常用结论用 write_section 的 evidence 绑定公开事实的所见版本，待复核先读原件。事实引 mem:ID，其他原件用完整 anelf-ref，工作文件可用 ./相对路径 并保留版本，反查引用的小节、技能和目标步骤。
+- 主便签留指南和「当前状态」，日记记当日经过，专题小节串起事实、资料、步骤、成果和技能。memory/ 按大纲读写。常用结论用 write_section 的 evidence 绑定公开事实版本。新旧材料分别核对主体、环境和生效时间，保留当时事实。原件引 mem:ID、完整 anelf-ref 或带版本的 ./相对路径，可反查引用的小节、技能和目标步骤。
 - 图谱按原件的主体、关系、对象定向。「agent:self —修订→ 文件」与「成果 —引用→ 资料」各凭其据。浏览只证读过，同题只供联想。实体回查画像，文件节点回查有出处的原件。沿路径逐跳核对原话或来源记忆。来源记忆只挂 source_memory_id。新边待核，核准才确认，来源变更再复核。
 
 查证与修订

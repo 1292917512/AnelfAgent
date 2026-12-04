@@ -1,6 +1,6 @@
 # Anelf 记忆关联网络设计评审稿
 
-本文保留设计时的基线与取舍。运行中的入口、预算和存储契约见[记忆系统手册](../memory-system.md#便签原件导航与工作回执)，逐题结果与升级实测见[完整作答验收](memory-navigation-acceptance.md)。
+本文保留设计时的基线与取舍。运行中的入口、预算和存储契约见[记忆系统手册](../memory-system.md#便签原件导航与工作回执)。从最初的[完整作答验收](memory-navigation-acceptance.md)到目前的[全流程能力对照与升级实测](memory-alignment.md)，各次报告均注明题库、版本和计分口径。
 
 状态为设计提案。记忆源码与实测核对基于 AnelfAgent `e5191f7f`，规划另核对了 main 上随后加入目标索引的 `95ca08ff`。下文的关联接口、存储增量、算法实验和放行条件均为拟议设计。[目标索引变更](https://github.com/1292917512/AnelfAgent/commit/95ca08ffe4e6481d0ba603d1b22d0b3e1301eb9a)
 

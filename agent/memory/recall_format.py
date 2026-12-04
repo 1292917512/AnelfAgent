@@ -11,12 +11,13 @@ I/O 之外的逻辑）。
 
 Model Experience：沿用 channel/uid/group_id/name/scope 标签区分涉及对象与材料会话。
 每条增加约 20～60 tokens 的出处与索引；手动召回的便签可带一个已核对的章节行号。
-身份批量查询，无新增模型调用。
+身份批量查询，无新增模型调用。缺少属性判别的周期提问可多一条约 50 tokens 的动态核对提示。
 只改变召回与工具结果，不改变上下文分层；同组事实去重和排序保持字节稳定。
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -30,6 +31,14 @@ from .store.tag_intel import ENTITY_PREFIXES
 
 if TYPE_CHECKING:
     from .graph.store import GraphStore
+
+
+def interval_guide(query: str) -> str:
+    """询问周期时，用动态提示区分直接记录与另一个动作的周期。"""
+    if re.search(r"\b(?:how often|how frequently|at what intervals?)\b|多久.{0,6}一次|多长时间.{0,6}一次|频率是多少", query, re.I):
+        return ("[系统注入·召回范围] 只有原文同时写明所问对象、环境和动作的周期，才回答该周期。"
+                "只记了相邻动作的周期时，回答所问周期未知；可单列相邻事实，勿据此推算。")
+    return ""
 
 
 def render_profile_excerpt(text: str, query: PassageQuery, pointer: str) -> str:

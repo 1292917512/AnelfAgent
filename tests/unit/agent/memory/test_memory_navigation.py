@@ -121,7 +121,7 @@ async def test_explicit_second_step_and_ambiguous_hub(library, monkeypatch):
 
     async def follow():
         return await follow_evidence(store, "why did the transfer fail", "", seeds, seeds, limit=2,
-                                     deadline=asyncio.get_running_loop().time() + 3, explicit_only=True)
+                                     deadline=asyncio.get_running_loop().time() + 3, mode="links")
 
     found = await follow()
     assert [r.id for r in found] == [f"mem:{ids[0]}", f"mem:{ids[1]}"]
@@ -200,6 +200,10 @@ async def test_explicit_calendar_lookup_respects_scope_and_uses_index(library):
     assert 'activity_from="2024-02-01"' in calendar_guide("上个月的事", message)
     assert not any(calendar_guide(q, message) for q in ("since yesterday", "昨天和上个月", "上周三", "上上周"))
     assert not calendar_guide("昨天", "正文里的" + message)
+    assert 'activity_to="2024-03-07"' in calendar_guide("the first week of March 2024", "")
+    assert 'activity_from="2024-02-29"' in calendar_guide("2024年2月第五周", "")
+    assert not any(calendar_guide(q, message) for q in ("2023年2月第五周", "2024年13月第三周",
+                                                         "2024年2月第一周和上月", "before the first week of May 2024"))
     assert single_event_day("2024-02-29，即2024年2月29日。") == date(2024, 2, 29)
     assert single_event_day("2024-02-29 (yesterday relative to 2024-03-01)") == date(2024, 2, 29)
     assert single_event_day("以2024年3月1日为基准，想查2024年2月29日") == date(2024, 2, 29)
@@ -211,6 +215,26 @@ async def test_explicit_calendar_lookup_respects_scope_and_uses_index(library):
     plan = await (await db.execute(f"EXPLAIN QUERY PLAN SELECT id FROM memories WHERE importance>0 "
                                   f"AND ({ACTIVITY_DAY_SQL}) BETWEEN ? AND ?", ("2024-02-29", "2024-02-29"))).fetchall()
     assert any("idx_mem_event_day" in row[3] for row in plan)
+
+
+async def test_dense_event_window_keeps_early_hits_and_protected_slots(library):
+    from datetime import date
+
+    from agent.memory.dated_recall import include_calendar_sources
+
+    store, _, _ = library
+    public = await add(store, "Falcon delivered the charts.", metadata={"activity_date": "2024-03-01"})
+    first = MemorySearchResult.from_entry(await store.get(public), 1.)
+    for i in range(28):
+        await add(store, f"Weather report {i}", metadata={"activity_date": "2024-03-25"})
+    private = await add(store, "restricted weather", metadata={"activity_date": "2024-03-31", "sensitivity": "secret"})
+    window = (date(2024, 3, 1), date(2024, 3, 31))
+    page = await store.event_candidates(*window, None, limit=24)
+    assert len(page) == 24 and first.id not in {r.id for r in page}
+    protected = MemorySearchResult(id="chunk1", source="file", snippet="notes", score=.5)
+    result = await include_calendar_sources(store, window, "Falcon charts", [protected, first], 4, None)
+    assert result[0] is protected and len({r.id for r in result}) == len(result) == 4
+    assert first.id in {r.id for r in result} and f"mem:{private}" not in {r.id for r in result}
 
 
 async def test_active_note_reads_hydrate_only_shown_and_current_links(library, monkeypatch):
@@ -321,14 +345,14 @@ async def test_graph_chain_needs_current_sources_and_matching_scene(library, mon
 
     async def follow():
         return await follow_evidence(store, "Why did Harbor transfer stop?", "", seeds, seeds, limit=2,
-                                     deadline=asyncio.get_running_loop().time() + 3, explicit_only=True)
+                                     deadline=asyncio.get_running_loop().time() + 3, mode="links")
 
     hit = (await follow())[-1]
     assert hit.id == f"mem:{upstream}" and len(hit.provenance["via_relations"]) == 2
     fallback = [seeds[1], MemorySearchResult.from_entry(await store.get(await add(store, "another record")), .8)]
     found = await follow_evidence(store, "Harbor transfer stopped at the tide gate", "", fallback, fallback,
                                   limit=2, deadline=asyncio.get_running_loop().time() + 3,
-                                  explicit_only=True, lexical_sources=[seeds[0]])
+                                  mode="links", lexical_sources=[seeds[0]])
     assert {hit.id for hit in found} == {f"mem:{mid}", f"mem:{upstream}"}
     other = await store.get(upstream)
     other.content += "."

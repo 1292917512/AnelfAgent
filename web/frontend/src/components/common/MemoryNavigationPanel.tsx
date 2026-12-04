@@ -97,6 +97,7 @@ export function MemorySourcePage({ reference, chatId }: { reference: string; cha
             {row.source_state && <span className={row.source_state === "current" ? "text-muted" : "text-warning"}>
               {" · "}{row.source_version ? t("navigation.conclusionVersion", { version: row.source_version }) + " · " : ""}
               {t(`navigation.conclusionState.${row.source_state}`)}</span>}
+            {row.review_reference && <> · {link(row.review_reference)}</>}
           </li>)}{refs.map(ref => <li key={ref}>{link(ref)}</li>)}</ul>
         </section> : null;
       })}

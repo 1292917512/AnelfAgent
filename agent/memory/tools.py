@@ -591,7 +591,7 @@ async def recall(
 
             results = await follow_evidence(store, query, consumer_scope, results, results, limit=limit,
                                             deadline=asyncio.get_running_loop().time() + 1.15,
-                                            explicit_only=True, lexical_sources=lexical_sources)
+                                            mode="local", lexical_sources=lexical_sources)
         deep_probe_hub.record(consumer_scope, results=results)
 
         items = [format_recall_result(r) for r in results]

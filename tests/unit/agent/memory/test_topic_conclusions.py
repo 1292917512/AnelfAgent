@@ -18,6 +18,95 @@ from agent.memory.topic_conclusions import MARKER, mask_conclusions, parse_pins,
 from agent.messages import build_entity_scope
 
 
+async def test_scope_index_resumes_after_restart_and_invalidates_retagged_sources(tmp_path):
+    db_path = str(tmp_path / "scope.db")
+    store = MemoryStore(db_path)
+    tags = ["project:port", "topic:dock"]
+
+    async def add(index):
+        return await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content=f"Dock {index}", tags=list(tags)))
+
+    try:
+        ids = [await add(i) for i in range(8)]
+        db = await store._get_db()
+        assert not await db.execute_fetchall("SELECT mid FROM topic_scope_dirty")
+        await store.references.sync_topic_scopes({ids[3]}, limit=2)
+        assert await store.references.topic_successors(ids[3]) == ids[-1:-3:-1]
+        changed = await store.get(ids[1])
+        changed.tags = ["project:wharf", "topic:dock"]
+        assert await store.update(changed, expected_version=changed.version)
+        assert not await store.references.topic_successors(ids[1])
+        await store.close()
+        store = MemoryStore(db_path)
+        for _ in range(4):
+            await store.references.sync_topic_scopes({ids[0]}, limit=2)
+        assert await store.references.topic_successors(ids[0], limit=8) == ids[:1:-1]
+        assert not await store.references.topic_successors(ids[1])
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("route", ["tags", "graph", "backlink", "named"])
+async def test_new_independent_fact_is_an_attributed_review_not_a_rewrite(tmp_path, route):
+    from agent.memory.topic_conclusions import read_topic_evidence
+
+    root = tmp_path / "memory"
+    path = root / "topics" / "office.md"
+    key = "memory/topics/office.md"
+    path.parent.mkdir(parents=True)
+    store = MemoryStore(str(tmp_path / "library.db"), notes_root=root)
+    nav = MemoryNavigation(store, AsyncMock(spec=NavigationSources))
+    tags = ["project:falcon", "topic:office"] if route == "tags" else []
+
+    async def add(text, extra_tags=(), **meta):
+        return await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content=text,
+                                           tags=[*tags, *extra_tags], metadata=meta))
+
+    async def status():
+        _, (claim,) = mask_conclusions(key, path.read_text("utf8"))
+        return claim.evidence_status(await read_topic_evidence(store.references, [claim]))
+
+    try:
+        subject = "Falcon Harbor" if route == "named" else "Falcon"
+        old = await add(f"{subject} had an office in Nantes.", ["env:live"])
+        raw = replace_conclusion("# Office\n", "# Office", "Nantes office.", f"mem:{old}@v1")
+        path.write_text(raw, encoding="utf8")
+        await index_single_file(store, AsyncMock(), path, key)
+        new = await add(f"{subject} moved its office to Lyon.", ["env:live"], **({"linked_to": [old]} if route == "backlink" else {}))
+        await add("Office simulation.", ["env:test"])
+        await add("Restricted office.", sensitivity="private")
+        if route == "graph":
+            edges = [await store.graph.add_relation("thing:falcon", "office", target, source_memory_id=mid)
+                     for target, mid in (("thing:nantes", old), ("thing:lyon", new))]
+            await review_note_references(nav)
+            assert (await status())["can_reuse_conclusion"]
+            for edge in edges:
+                await store.graph.update_relation(edge["id"], verification="verified", verification_reason="checked",
+                                                  expected_revision=edge["revision"])
+        await review_note_references(nav)
+        issue, = await store.references.issues()
+        assert issue["review_reference"] == f"mem:{new}"
+        result = await status()
+        assert result["review_references"] == [f"mem:{new}"] and not result["can_reuse_conclusion"]
+        ref = Reference("note", (key,))
+        page = await nav.read(ref, "")
+        assert "Nantes office." not in page["resource"]["excerpt"] and f"mem:{new}" in page["resource"]["excerpt"]
+        assert next(row for row in page["citations"] if row["target"] == f"mem:{old}")["review_reference"] == f"mem:{new}"
+        await review_note_references(nav)
+        assert await store.references.issues() == [issue]
+        await store.graph.set_exemption("note_reference", issue["exempt_signature"], "independent locations")
+        assert not await store.references.issues() and (await status())["can_reuse_conclusion"]
+        await store.graph.revoke_exemption("note_reference", issue["exempt_signature"])
+        assert not (await status())["can_reuse_conclusion"]
+        entry = await store.get(new)
+        entry.metadata["sensitivity"] = "secret"
+        assert await store.update(entry, expected_version=entry.version)
+        assert (await status())["can_reuse_conclusion"] and not await store.references.issues()
+        assert path.read_text("utf8") == raw
+    finally:
+        await store.close()
+
+
 def test_section_editor_changes_only_the_named_line_and_rejects_ambiguous_proof():
     raw = "# Port\n## Berth\nManual log.\n### Report\nUntouched.\n## Other\nOther notes.\n"
     value = replace_conclusion(raw, "## Berth", "A single finding.", "mem:4@v2")

@@ -50,10 +50,17 @@ def parse_pins(value: str) -> tuple[tuple[int, int], ...]:
 
 
 @dataclass(frozen=True, slots=True)
+class ConclusionEvidence:
+    versions: Mapping[int, int]
+    reviews: Mapping[tuple[str, int, str], int]
+
+
+@dataclass(frozen=True, slots=True)
 class TopicConclusion:
     line: int
     pins: tuple[tuple[int, int], ...]
     text: str
+    path: str = ""
 
     @property
     def pointer(self) -> str:
@@ -63,30 +70,40 @@ class TopicConclusion:
     def current(self, versions: Mapping[int, int]) -> bool:
         return bool(self.text and self.pins) and all(versions.get(mid) == version for mid, version in self.pins)
 
-    def status(self, versions: Mapping[int, int]) -> dict[str, str | int]:
-        return {"line": self.line, "status": "current" if self.current(versions) else "needs_review"}
+    def review_ids(self, facts: ConclusionEvidence) -> list[int]:
+        return list(dict.fromkeys(new for mid, _ in self.pins
+                                  if (new := facts.reviews.get((self.path, self.line, f"mem:{mid}")))
+                                  and all(other != new for other, _ in self.pins)))
 
-    def evidence_status(self, versions: Mapping[int, int]) -> dict[str, Any]:
+    def reusable(self, facts: ConclusionEvidence) -> bool:
+        return self.current(facts.versions) and not self.review_ids(facts)
+
+    def status(self, facts: ConclusionEvidence) -> dict[str, Any]:
+        if self.current(facts.versions) and (ids := self.review_ids(facts)):
+            return {"line": self.line, "status": "new_evidence", "review_references": [f"mem:{mid}" for mid in ids]}
+        return {"line": self.line, "status": "current" if self.current(facts.versions) else "needs_review"}
+
+    def evidence_status(self, snapshot: ConclusionEvidence) -> dict[str, Any]:
         facts = []
         for mid, expected in self.pins:
-            actual = versions.get(mid)
+            actual = snapshot.versions.get(mid)
             fact: dict[str, str | int] = {"reference": f"mem:{mid}", "recorded_version": expected}
             if actual is None:
                 fact["status"] = "unavailable_for_public_conclusion"
             else:
                 fact.update(current_version=actual, status="current" if actual == expected else "version_changed")
             facts.append(fact)
-        status = self.status(versions)
+        status = self.status(snapshot)
         return {**status, "can_reuse_conclusion": status["status"] == "current", "evidence": facts}
 
 
-def parse_conclusion(line: str, number: int) -> TopicConclusion | None:
+def parse_conclusion(line: str, number: int, path: str = "") -> TopicConclusion | None:
     """只有显式版本引用头和分隔符共同标记受管结论，手写标签仍属于正文。"""
     header = _HEADER.match(line)
     if not header:
         return None
     text = line[header.end():].strip()
-    return TopicConclusion(number, parse_pins(header["pins"]), text if len(text) <= 360 else "")
+    return TopicConclusion(number, parse_pins(header["pins"]), text if len(text) <= 360 else "", path)
 
 
 def mask_conclusions(path: str, content: str, start: int = 1, *,
@@ -97,28 +114,33 @@ def mask_conclusions(path: str, content: str, start: int = 1, *,
     lines = content.split("\n")
     claims = []
     for number, line, prose in markdown_lines(lines):
-        if claim := parse_conclusion(line, start + number - 1):
+        if claim := parse_conclusion(line, start + number - 1, path):
             lines[number - 1] = claim.pointer
             if fragment or prose:
                 claims.append(claim)
     return "\n".join(lines), tuple(claims)
 
 
-async def source_versions(index: ReferenceIndex | None, claims: Iterable[TopicConclusion]) -> dict[int, int]:
-    ids = {mid for claim in claims for mid, _ in claim.pins}
-    if ids and index is not None:
+async def read_topic_evidence(index: ReferenceIndex | None, claims: Iterable[TopicConclusion]) -> ConclusionEvidence:
+    keys = [(claim.path, claim.line, mid) for claim in claims for mid, _ in claim.pins]
+    if keys and index is not None:
         try:
-            return await index.public_fact_versions(ids)
+            versions = await index.public_fact_versions({mid for _, _, mid in keys})
+            reviews = await index.topic_reviews([(path, line, f"mem:{mid}") for path, line, mid in keys])
+            return ConclusionEvidence(versions, reviews)
         except (OSError, sqlite3.Error) as exc:
             log(f"专题结论依据暂不可核对：{type(exc).__name__}", "DEBUG", tag="记忆")
-    return {}
+    return ConclusionEvidence({}, {})
 
 
-def render_conclusions(text: str, claims: Iterable[TopicConclusion], versions: Mapping[int, int]) -> str:
+def render_conclusions(text: str, claims: Iterable[TopicConclusion], facts: ConclusionEvidence) -> str:
     for claim in claims:
-        if claim.current(versions):
+        if claim.reusable(facts):
             refs = " ".join(f"mem:{mid}@v{version}" for mid, version in claim.pins)
             text = text.replace(claim.pointer, f"专题工作结论（据 {refs}）：{claim.text}", 1)
+        elif updates := claim.review_ids(facts):
+            refs = " ".join(f"mem:{mid}" for mid in updates)
+            text = text.replace(claim.pointer, f"{claim.pointer}，另有原件 {refs} 待比对", 1)
     return text
 
 
@@ -132,8 +154,8 @@ class ConclusionPassage:
         selected = tuple(claim for claim in claims if claim.pointer in template)
         return cls(template, selected) if selected else None
 
-    def render(self, versions: Mapping[int, int]) -> str:
-        return render_conclusions(self.template, self.claims, versions)[:500]
+    def render(self, facts: ConclusionEvidence) -> str:
+        return render_conclusions(self.template, self.claims, facts)[:500]
 
 
 def replace_conclusion(content: str, heading: str, statement: str, evidence: str) -> str:

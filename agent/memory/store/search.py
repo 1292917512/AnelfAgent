@@ -158,14 +158,22 @@ class SearchEngine:
         rows = await cursor.fetchall()
         return [row_to_entry(r) for r in rows]
 
-    async def short_event_window(self, start: date, end: date, limit: int) -> list[MemoryEntry]:
-        """只读稀疏的发生日窗口。多取一条辨认密集范围，免去全量计数、排序和向量读取。"""
+    async def event_candidates(self, start: date, end: date, query_vec: list[float] | None,
+                               limit: int) -> list[MemorySearchResult]:
+        """按发生日索引限量取原件，用本轮已有的向量在窗口内部比较。"""
         db = await self._conn.get_db()
-        cursor = await db.execute(f"""SELECT {MEM_COLUMNS_NO_EMB}, {ACTIVITY_DAY_SQL} AS event_day
+        columns = MEM_COLUMNS if query_vec else MEM_COLUMNS_NO_EMB
+        cursor = await db.execute(f"""SELECT {columns}, {ACTIVITY_DAY_SQL} AS event_day
             FROM memories WHERE importance>0 AND ({ACTIVITY_DAY_SQL}) BETWEEN ? AND ?
-            AND date(event_day,'+0 days')=event_day LIMIT ?""", (start.isoformat(), end.isoformat(), limit + 1))
+            AND date(event_day,'+0 days')=event_day
+            AND coalesce(json_extract(metadata_json,'$.sensitivity'),'normal')='normal'
+            AND json_extract(metadata_json,'$.merged_into') IS NULL
+            ORDER BY event_day DESC,id DESC LIMIT ?""", (start.isoformat(), end.isoformat(), limit))
         rows = list(await cursor.fetchall())
-        return [row_to_entry(row, with_embedding=False) for row in rows] if len(rows) <= limit else []
+        scores = dict(rank_embedding_blobs(query_vec, [r["embedding_blob"] for r in rows],
+                                           limit=limit, min_score=0.0)) if query_vec else {}
+        return [MemorySearchResult.from_entry(row_to_entry(row, with_embedding=False), scores.get(i, 0.0))
+                for i, row in enumerate(rows)]
 
     async def list_tag_page(
         self, tag: str, *, before_id: int = 0, limit: int = 20, include_archived: bool = False,
@@ -593,6 +601,9 @@ class SearchEngine:
 
         results: list[tuple[MemoryEntry, float]] = []
         winners: dict[int, str] = {}
+        # BM25 的 |rank| 至少为 1，且位居前三的真实文本命中，可以在向量回填前按现有通道评分。
+        # 向量已存在而相似度低，以及 LIKE 的占位分，都保留正常的混合权重。
+        text_only = {entry.id for entry, score in fts_results[:3] if not entry.embedding and score >= .5}
         for entry, vec_score, fts_score, like_score in candidates.values():
             tag_score = idf_tag_score(q_tags, entry.tags, tag_df, total_docs) if q_tags else 0.0
             text_score = max(fts_score, like_score)
@@ -600,6 +611,8 @@ class SearchEngine:
             fts_part = _normalize(text_score, max_text) * w_fts_a
             tag_part = tag_score * w_tag_a
             semantic = vec_part + fts_part + tag_part
+            if self._conn.fts_available and w_vec_a and w_fts_a and entry.id in text_only and not vec_score:
+                semantic = (fts_part + tag_part) / (w_fts_a + w_tag_a)
 
             recency = time_decay(entry.timestamp)
             freq = frequency_boost(entry.access_count, max_access)

@@ -13,7 +13,7 @@ import re
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from agent.judgment import ChoiceAnswer, ChoiceQuestion, EntryValue, JsonValue, get_judgment_engine
 from agent.judgment.evidence import auto_input_budget, evidence_json
@@ -24,8 +24,10 @@ from core.sanitizer import sanitize_text
 from .event_time import event_day
 from .evidence_routes import EvidenceRoute, compatible_subjects, explicit_pair
 from .evidence_sources import current_sources, ordinary_source, promote_sources
+from .evidence_terms import attribute_terms, named_terms, role_apposition
 from .memory_types import MemorySearchResult, excerpt
 from .provenance import origins_from
+from .scope_tags import scope_tags_from_entity_scopes
 from .store.tokenizer import tokenize_for_query
 
 if TYPE_CHECKING:
@@ -33,6 +35,16 @@ if TYPE_CHECKING:
 
 CANDIDATE_LIMIT = 10
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])|\n")
+_WHY = re.compile(r"\bwhy\b|\bwhat caused\b|为什么|为何|原因|成因", re.IGNORECASE)
+_TIME_QUALIFIER = re.compile(
+    r"\b(?:when|today|yesterday|tomorrow|last|latest|first|next|previous|current|recent\w*|before|after|since|until|"
+    r"days?|weeks?|months?|years?|monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan(?:uary)?|feb(?:ruary)?|"
+    r"mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|"
+    r"dec(?:ember)?|\d{4})\b|\d[-/:]\d|[年月周]|星期|"
+    r"今天|昨天|前天|最近|近期|上次|本次|最新|当时|之前|之后|以来|截至|第.{0,2}次", re.IGNORECASE)
+_CAUSE = re.compile(r"\b(?:caused by|because of|due to)\b|原因是|因为|缘于|由于", re.IGNORECASE)
+_UNCERTAIN = re.compile(r"\b(?:not|never|maybe|possibly|might|could|whether|if)\b|n['’]t\b|猜测|怀疑|可能|并非|并不|不是|是否|如果", re.IGNORECASE)
+_ASSERTION = re.compile(r"\b(?:I|we|my|our|was|were|is|are|remember|save|record|forget)\b|[我他她]|记住|记下|保存|[.!?。！？]", re.IGNORECASE)
 _INSTRUCTIONS = (
     "为一次本地回查，从候选原文中选择能把两份证据连起来的具体检索词。若问间接关系或某对象所属的属性，"
     "选原文中间人物或组织的名字；若问历史故障的原因，选直接故障的具体部件或技术名称以便查上游。"
@@ -45,6 +57,34 @@ class _Clue:
     source: MemorySearchResult
     term: str
     context_terms: tuple[str, ...]
+
+
+def undated_followup_question(query: str) -> bool:
+    """原因或间接所属关系未指定日期时，可以从已选原件再查一步。"""
+    return bool((_WHY.search(query) or role_apposition(query)) and not _TIME_QUALIFIER.search(query))
+
+
+async def _event_examples(store: MemoryStore, query: str, candidates: list[MemorySearchResult],
+                          results: list[MemorySearchResult], limit: int) -> list[MemorySearchResult]:
+    """因果主题短语可从现有候选中取回有日期的经历，交给 Anelf 核对所问原因。"""
+    if (not _CAUSE.search(query) or len(query) > 100 or _ASSERTION.search(query) or _UNCERTAIN.search(query)
+            or _TIME_QUALIFIER.search(query) or named_terms(query)):
+        return results
+    if any(hit.provenance.get("lookup_support") for hit in results):
+        return results
+    examples = []
+    for hit in candidates:
+        if ordinary_source(hit) and event_day(hit.provenance.get("activity_date")):
+            body = hit.snippet.partition("|")[0]
+            if _CAUSE.search(body) and not _UNCERTAIN.search(body):
+                examples.append(hit)
+    slots = [i for i, hit in enumerate(results[:limit]) if ordinary_source(hit) and not hit.provenance.get("associated")]
+    if not slots or not examples:
+        return results
+    current = await current_sources(store, examples[:min(3, len(slots))])
+    selected = [hit.model_copy(update={"provenance": {**hit.provenance, "lookup_focus": "cue", "lookup_support": "unconfirmed"}})
+                for hit in current.values()]
+    return promote_sources(results, slots, selected) if selected else results
 
 
 async def _choose(query: str, scope: str, pool: list[MemorySearchResult], deadline: float) -> _Clue | None:
@@ -89,7 +129,51 @@ async def _choose(query: str, scope: str, pool: list[MemorySearchResult], deadli
     return None
 
 
-async def _find_support(store: MemoryStore, clue: _Clue) -> MemorySearchResult | None:
+def _named_pair(query: str, pool: list[MemorySearchResult]) -> tuple[MemorySearchResult, MemorySearchResult] | None:
+    """两份原文以同一完整名称连接，各自覆盖问题的一端；并列解释交给主动查阅。"""
+    names = named_terms(query)
+    if not names:
+        return None
+    terms = attribute_terms(query)
+    documents = []
+    for hit in pool:
+        statement = _SENTENCE_END.split(hit.snippet, maxsplit=1)[0]
+        documents.append((hit, named_terms(statement), attribute_terms(statement)))
+    matches = []
+    for anchor, subjects, terms_left in documents:
+        if not names & subjects:
+            continue
+        for support, other_names, terms_right in documents:
+            if support.id == anchor.id or not (subjects - names) & other_names:
+                continue
+            if (terms - terms_left) & terms_right:
+                matches.append((anchor, support))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _cause_clue(query: str, pool: list[MemorySearchResult]) -> _Clue | None:
+    """只采用已命中对象的明确因果句，用其中至少两个具体词回查另一份原件。"""
+    if not _WHY.search(query):
+        return None
+    requested = attribute_terms(_WHY.sub("", query))
+    clues: list[tuple[int, _Clue]] = []
+    for hit in pool:
+        sentence = _SENTENCE_END.split(hit.snippet, maxsplit=1)[0]
+        cause = _CAUSE.search(sentence)
+        if not cause or _UNCERTAIN.search(sentence):
+            continue
+        subject = requested & attribute_terms(sentence[:cause.start()])
+        if not subject:
+            continue
+        terms = tuple(w for w in tokenize_for_query(sentence[cause.end():]) if len(w) >= 3 or not w.isascii())[:8]
+        if len(terms) >= 2:
+            clues.append((len(subject), _Clue(hit, max(terms, key=len), terms)))
+    best = max((count for count, _ in clues), default=0)
+    matches = [clue for count, clue in clues if count == best]
+    return matches[0] if len(matches) == 1 else None
+
+
+async def _find_support(store: MemoryStore, clue: _Clue, *, min_shared: int = 1) -> MemorySearchResult | None:
     """精确命中所选原词，并用同句其他特有词消歧；并列证据留给主动查阅。"""
     terms = {word.casefold() for word in clue.context_terms}
     original_key = clue.source.content_key()
@@ -99,16 +183,47 @@ async def _find_support(store: MemoryStore, clue: _Clue) -> MemorySearchResult |
         if not ordinary_source(hit) or hit.id == clue.source.id or hit.content_key() == original_key:
             continue
         shared = terms.intersection(word.casefold() for word in tokenize_for_query(hit.snippet))
-        if clue.term.casefold() in shared and await compatible_subjects(store, clue.source, hit):
+        if len(shared) >= min_shared and clue.term.casefold() in shared and await compatible_subjects(store, clue.source, hit):
             matches.append((len(shared), hit))
     best = max((count for count, _ in matches), default=0)
     winners = [hit for count, hit in matches if count == best]
     return winners[0] if len(winners) == 1 else None
 
 
+async def _role_pair(store: MemoryStore, query: str, scope: str,
+                     pool: list[MemorySearchResult]) -> tuple[MemorySearchResult, MemorySearchResult] | None:
+    pattern = role_apposition(query)
+    if not pattern:
+        return None
+    owners = scope_tags_from_entity_scopes([scope])
+    if not any(t.startswith("user:") for t in owners):
+        return None
+    anchors = [(s, m[1]) for s in pool if (m := pattern.search(s.snippet.partition("|")[0]))]
+    if len(anchors) != 1:
+        return None
+    seed, name = anchors[0]
+    owner = seed.model_copy(update={"tags": list(owners)})
+    origin_tags = scope_tags_from_entity_scopes(o.scope for o in origins_from(seed.provenance))
+    if any(t.startswith("group:") for t in origin_tags) and not any(t.startswith("user:") for t in seed.tags):
+        return None
+    if not await compatible_subjects(store, owner, seed) or (
+        origin_tags and not await compatible_subjects(store, owner, seed.model_copy(update={"tags": list(origin_tags)}))
+    ):
+        return None
+    subjects = re.compile(rf"^{re.escape(name)}(?:\b|[，、：:是有在的领])", re.IGNORECASE)
+    matches = []
+    for entry, score in await store.search_fts(name, limit=CANDIDATE_LIMIT):
+        hit = MemorySearchResult.from_entry(entry, score)
+        if (ordinary_source(hit) and hit.id != seed.id and subjects.match(hit.snippet)
+                and await compatible_subjects(store, owner, hit) and await compatible_subjects(store, seed, hit)):
+            matches.append(hit)
+    return (seed, matches[0]) if len(matches) == 1 else None
+
+
 async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates: list[MemorySearchResult],
                           results: list[MemorySearchResult], *, limit: int, deadline: float,
-                          explicit_only: bool = False, lexical_sources: list[MemorySearchResult] | None = None) -> list[MemorySearchResult]:
+                          mode: Literal["judgment", "local", "links"] = "judgment",
+                          lexical_sources: list[MemorySearchResult] | None = None) -> list[MemorySearchResult]:
     """仅在能交付同一版本的线索及独立原文时替换普通名额，放弃或故障返回原结果。"""
     pool = [hit for hit in candidates[:CANDIDATE_LIMIT] if ordinary_source(hit)]
     if limit < 2 or not pool or any(hit.note_references for hit in results):
@@ -132,9 +247,15 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
             except (sqlite3.Error, OSError) as exc:
                 log(f"记忆引用索引暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
                 has_links = False
-            if explicit_only and not has_links:
+            if mode == "links" and not has_links:
                 return results
-            snapshots = {hit.id: hit for hit in [*pool, *(route_pool if has_links else [])]}
+            named = _named_pair(query, pool) if mode != "links" else None
+            causal = _cause_clue(query, pool) if mode == "local" else None
+            if mode == "local" and not has_links and not named and not causal:
+                named = await _role_pair(store, query, scope, pool)
+                if not named:
+                    return await _event_examples(store, query, lexical_sources or [], results, limit)
+            snapshots = {hit.id: hit for hit in [*pool, *(route_pool if has_links else []), *(named or ())]}
             current = await current_sources(store, list(snapshots.values()))
             stale = snapshots.keys() - current.keys()
             if stale:
@@ -147,14 +268,19 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
             if has_links:
                 try:
                     seeds = [current[item.id] for item in route_pool if item.id in current]
-                    explicit = await explicit_pair(store, query, seeds, present if explicit_only else set())
+                    explicit = await explicit_pair(store, query, seeds, present if mode != "judgment" else set())
                 except (sqlite3.Error, OSError) as exc:
                     log(f"便签原文暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
             hit: MemorySearchResult | None
             via: EvidenceRoute | None = None
             if explicit:
                 seed, hit, via = explicit
-            elif explicit_only:
+            elif (named and named[0].id in current and named[1].id in current
+                  and await compatible_subjects(store, current[named[0].id], current[named[1].id])):
+                seed, hit = current[named[0].id], current[named[1].id]
+            elif causal and causal.source.id in current:
+                seed, hit = current[causal.source.id], await _find_support(store, causal, min_shared=2)
+            elif mode != "judgment":
                 return results
             else:
                 clue = await _choose(query, scope, [current[item.id] for item in pool if item.id in current], end)
@@ -182,7 +308,7 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
             support_day = event_day(support.provenance.get("activity_date"))
             if anchor_day and support_day and anchor_day != support_day:
                 support.provenance["via_memory_date"] = anchor_day.isoformat()
-            if not explicit_only:
+            if mode == "judgment":
                 return promote_sources(results, slots, [anchor, support])
             missing = [item for item in (anchor, support) if item.id not in present]
             slots = [i for i in slots if results[i].id not in (anchor.id, support.id)]
