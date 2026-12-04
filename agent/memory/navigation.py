@@ -18,7 +18,7 @@ from core.log import log
 
 from .graph.verification import current_source
 from .memory_types import MemoryEntry, MemorySearchResult
-from .note_references import Reference, file_reference, note_citations
+from .note_references import Reference, file_reference, has_domain_links, note_citations
 from .note_snapshots import snapshot
 from .provenance import visible_provenance
 from .scope_tags import scope_tags_from_entity_scopes
@@ -197,12 +197,29 @@ class MemoryNavigation:
                 return [*hits[:index], enriched, *hits[index + 1:]]
         return hits
 
-    async def note_window(self, path: str, content: str, start: int, end: int, scope: str) -> list[dict[str, Any]]:
+    async def _public_fact(self, ref: Reference, version: int | None, *, with_links: bool = False) -> dict[str, Any] | None:
+        """专题中只展开刚核准的同一公开原件；改属、跳转和并发修订均留待下次查阅。"""
+        if version is None:
+            return None
+        fact = await self.resolve(ref, "", with_links=with_links)
+        return fact if fact and fact["reference"] == ref.key and fact["version"] == version else None
+
+    async def note_window(self, path: str, content: str, start: int, end: int, scope: str, *,
+                          public_pins: dict[int, tuple[int, int]] | None = None) -> list[dict[str, Any]]:
         """只回读刚交付的 Markdown 窗口中的显式领域引用，最多两个不同原件。"""
+        resources = []
+        for mid, (line, version) in (public_pins or {}).items():
+            ref = Reference("memory", (str(mid),))
+            if fact := await self._public_fact(ref, version, with_links=True):
+                fact["excerpt"] = fact["excerpt"][:200]
+                resources.append({"reference": ref.key, "line": line, "resource": fact})
+                if len(resources) == 2:
+                    return resources
+        if not has_domain_links(content):
+            return resources
         shown = {r.target for r in await asyncio.to_thread(note_citations, content)}
         rows = await self.store.references.citations([], path=path, typed_window=(start, end), limit=8)
         verified = await asyncio.to_thread(verified_notes, self.store.notes_root, rows) if rows else []
-        resources = []
         for row in verified:
             key = row["target"]
             if key not in shown:
@@ -265,8 +282,11 @@ class MemoryNavigation:
             elif row["revision"] == note_revision and (target := Reference.parse(row["target"])):
                 if target.kind == "file":
                     edges.append({**row, "direction": "outgoing"})
-                elif expected and target.kind == "memory" and int(target.parts[0]) not in versions:
-                    edges.append({**row, "direction": "outgoing"})
+                elif expected and target.kind == "memory":
+                    if fact := await self._public_fact(target, versions.get(int(target.parts[0]))):
+                        edges.append({**row, "direction": "outgoing", "resource": fact})
+                    else:
+                        edges.append({**row, "direction": "outgoing", "source_state": "needs_review"})
                 elif source := await self.resolve(target, scope):
                     edges.append({**row, "direction": "outgoing", "resource": source})
                 elif expected is not None:

@@ -29,6 +29,10 @@ def positive_id(value: str) -> bool:
     return bool(re.fullmatch(r"[1-9][0-9]{0,18}", value)) and int(value) <= _MAX_ID
 
 
+def has_domain_links(content: str) -> bool:
+    return any(marker in content for marker in ("](anelf-ref:", "](./", "[file:", "[skill:"))
+
+
 def file_reference(root: str, path: str, revision: str = "") -> Reference | None:
     """文件身份由受管根和可搬迁的相对路径组成，历史版本可另带文件摘要。"""
     if (root not in ("workspace", "uploads") or not path or len(path) > 384

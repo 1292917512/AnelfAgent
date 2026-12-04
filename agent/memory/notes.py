@@ -34,6 +34,7 @@ from core.tool_registry import activate_group, deferred_tool
 
 from .memory_utils import list_memory_md_files
 from .note_directory import note_directory
+from .note_references import has_domain_links
 from .recall_policy import reference_note_dirs
 from .topic_conclusions import mask_conclusions, parse_pins, replace_conclusion, source_versions, topic_path
 
@@ -1121,15 +1122,20 @@ async def list_memory_files() -> str:
 async def _note_read_result(payload: dict[str, Any], start: int, end: int) -> str:
     """向主动读取的便签补充可打开的原件，导航不可用时仍交付原文。"""
     content = payload["content"]
-    if "revision" in payload:
-        payload["conclusion_edit"] = "需维护常用结论时，write_section 传 evidence（mem:ID@v版本）和本便签 revision 作为 expected_revision，仅更新结论行。"
     first = start + int("heading" in payload)
     masked, claims = mask_conclusions(payload["path"], content, first)
-    if claims:
-        from .tools import memory_tools_port
+    if not claims and not has_domain_links(content):
+        return json.dumps(payload, ensure_ascii=False)
+    from .tools import memory_tools_port
 
-        deps = memory_tools_port.get() if memory_tools_port.bound else None
+    deps = memory_tools_port.get() if memory_tools_port.bound else None
+    pins: dict[int, tuple[int, int]] = {}
+    if claims:
         versions = await source_versions(deps.store.references if deps else None, claims)
+        for claim in claims:
+            for mid, _ in claim.pins:
+                if mid in versions and len(pins) < 2:
+                    pins.setdefault(mid, (claim.line, versions[mid]))
         stale = {c.line for c in claims if not c.current(versions)}
         payload["conclusions"] = [c.evidence_status(versions) for c in claims]
         if stale:
@@ -1139,19 +1145,19 @@ async def _note_read_result(payload: dict[str, Any], start: int, end: int) -> st
             payload["content"] = content
             view = payload["heading"] + "\n" + content if "heading" in payload else content
             payload["view"] = _with_line_numbers(view, start)
-            payload["review_hint"] = ("这是当前主库的核验结果。只问状态，凭 evidence 直接作答。"
-                                      "unavailable_for_public_conclusion 表示该依据当前不能用于共享专题，"
-                                      "其内容、原因及是否仍存均不据此推断或披露。主动维护另核公开原件后再更新。")
-    if any(marker in content for marker in ("](anelf-ref:", "](./", "[file:", "[skill:")):
+            payload["review_hint"] = ("needs_review 的旧结论当前不可采用，原稿已保留。现版原件只说明现状，不能反推旧稿。"
+                                      "询问现状或有效性时，凭 evidence 和公开原件只读作答并收尾。"
+                                      "unavailable_for_public_conclusion 只表示依据当前不可用于共享专题，"
+                                      "其内容、原因及是否仍存均不据此推断或披露。")
+    if pins or has_domain_links(content):
         from core.conversation_scope import current_scope
 
-        from .tools import memory_tools_port
         payload["open_reference"] = "linked_sources 中的摘录直接来自原件；其他链接可用 navigate_memory(reference=完整链接) 打开。"
-        navigation = memory_tools_port.get().navigation if memory_tools_port.bound else None
+        navigation = deps.navigation if deps else None
         if navigation is not None:
             try:
                 async with asyncio.timeout(.5):
-                    resources = await navigation.note_window(payload["path"], content, start, end, current_scope())
+                    resources = await navigation.note_window(payload["path"], content, start, end, current_scope(), public_pins=pins)
                 if resources:
                     payload["linked_sources"] = resources
             except Exception as exc:

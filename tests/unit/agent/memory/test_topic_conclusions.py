@@ -15,6 +15,7 @@ from agent.memory.ports import NavigationSources
 from agent.memory.reference_review import review_note_references
 from agent.memory.tag_query import TagQuery
 from agent.memory.topic_conclusions import MARKER, mask_conclusions, parse_pins, replace_conclusion
+from agent.messages import build_entity_scope
 
 
 def test_section_editor_changes_only_the_named_line_and_rejects_ambiguous_proof():
@@ -55,7 +56,7 @@ async def test_live_topic_reads_upgrade_restart_and_heartbeat_share_current_evid
         private = await add("Private detail.", "private")
         original = "# Harbor\n## Dock\n[project:quay] handwritten\n### Log\nretained\n## Radio\nuntouched\n"
         revision = notes.write_note_snapshot(key, original)
-        port = SimpleNamespace(bound=True, get=lambda: tools.MemoryToolDeps(store, None))
+        port = SimpleNamespace(bound=True, get=lambda: tools.MemoryToolDeps(store, None, MemoryNavigation(store, sources)))
         monkeypatch.setattr(tools, "memory_tools_port", port)
         async def write(text, pins, rev, heading="## Dock"):
             return json.loads(await notes._tool_write_section(key, heading, text, evidence=pins, expected_revision=rev))
@@ -91,6 +92,9 @@ async def test_live_topic_reads_upgrade_restart_and_heartbeat_share_current_evid
                      notes._tool_read_memory_file(key.replace("/", "\\"))):
             data = json.loads(await read)
             assert "approval was amber" not in str(data) and data["conclusions"][0]["status"] == "needs_review"
+            previews = {p["reference"]: p["resource"] for p in data["linked_sources"]}
+            assert previews[f"mem:{a}"]["version"] == 2 and previews[f"mem:{a}"]["excerpt"] == changed.content
+            assert len(previews) == 2
         with pytest.raises(ValueError, match="保留原稿"):
             notes.write_note_snapshot(key, data["content"], expected_revision=data["revision"])
         assert "error" in await write("Old evidence.", f"mem:{a}@v1", second["revision"])
@@ -102,9 +106,21 @@ async def test_live_topic_reads_upgrade_restart_and_heartbeat_share_current_evid
         assert (await nav.read(nav_ref, ""))["resource"]["excerpt"].count("Harbor decision withdrawn.") == 1
         changed = await store.get(a)
         changed.metadata["sensitivity"] = "secret"
+        changed.tags.append("user:qq:7")
+        changed.content = "Private replacement."
         assert await store.update(changed, expected_version=changed.version)
+        owner = build_entity_scope("user", "qq", "7")
+        assert (await nav.resolve(Reference("memory", (str(a),)), owner))["excerpt"] == changed.content
+        # 模拟查询公开版本后、读取原件前来源恰好转为受限。
+        with monkeypatch.context() as timing:
+            timing.setattr(store.references, "public_fact_versions", AsyncMock(return_value={a: 2, b: 1}))
+            raced = await nav.read(nav_ref, owner, limit=16)
+        edge = next(row for row in raced["citations"] if row["target"] == f"mem:{a}")
+        assert edge["source_state"] == "needs_review" and "resource" not in edge
         assert "Harbor decision withdrawn." not in (await nav.read(nav_ref, ""))["resource"]["excerpt"]
-        restricted = json.loads(await notes._tool_read_section(key, "## Dock"))["conclusions"][0]
+        note_read = json.loads(await notes._tool_read_section(key, "## Dock"))
+        assert "linked_sources" not in note_read
+        restricted = note_read["conclusions"][0]
         assert restricted["evidence"] == [{"reference": f"mem:{a}", "recorded_version": 2,
                                             "status": "unavailable_for_public_conclusion"}]
         assert (await write("", "", repaired["revision"]))["ok"]
