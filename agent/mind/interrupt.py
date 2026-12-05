@@ -98,6 +98,10 @@ class InterruptRegistry:
         """回复与隔离反思共用的可中断执行事实。"""
         return scope in self._executions.values()
 
+    def run_for_scope(self, scope: str) -> str:
+        """返回该会话当前绑定的执行；启动窗口中可能尚无轮次。"""
+        return next((run for run, owner in self._executions.items() if owner == scope), "")
+
     def request(self, scope: str, reason: str = "") -> None:
         """请求中断指定 scope 的进行中会话（幂等：重复请求只更新时间）。"""
         if not scope:

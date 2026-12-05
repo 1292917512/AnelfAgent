@@ -189,9 +189,10 @@ CLI 会话。授权失效后暂停查询，更新凭据文件或重新扫码后�
   排除目录仍可查看其内容，不另设一套排除配置。
 - **失败摘要**：优先保留结构化错误与 stderr/stdout 中的诊断，通用 notes 在缺少实际输出时兜底；
   退出码与成功/失败语义保持原样，不通过提示文本猜测执行成功。
-- **python_exec 输出落盘**：stdout 超 30000 字符经 `shell_state.truncate_or_persist` 落盘
-  （`.tool-results/` + persisted 路径，模型 read_file 分段取回）——与 run_shell_command 对称；
-  stderr 仍 1000 字符小限截断（多为回溯/警告）
+- **前台命令输出**。Shell 与 Python 的 stdout 超过 30000 字符时返回首尾预览及 `persisted`。
+  stderr 在 Shell 中超过 2000 字符、在 Python 中超过 1000 字符时返回首尾预览及独立的
+  `persisted_stderr`。完整文本保存在工作区的 `.tool-results/`，可用 `read_file` 分段取回。
+  保存失败时回执仍包含预览和原始退出码。
 - **只读并发标记**：纯读工具标 `concurrency_safe`——与写工具同轮混发时不再被切进串行批，并行
   机会不流失
 - **声明超时对齐**：工具注册的 timeout 必须覆盖 AI 可传参数上限（如 web_download(timeout=300)）；

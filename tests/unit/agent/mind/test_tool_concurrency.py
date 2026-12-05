@@ -440,3 +440,16 @@ class TestEarlyToolRunner:
             raw={"id": "a", "function": {"name": "slow_safe", "arguments": "{}"}},
         )
         assert await runner.collect(drifted) is tl._EARLY_MISS
+
+    async def test_conflicting_write_never_claims_speculative_read(self, mock_mind):
+        mind, records = mock_mind
+        names = {"slow_safe", "write_file"}
+        early = tl._EarlyToolRunner(mind, None, 0, available_tool_names=names)
+        read = _tc("slow_safe", "same")
+        early.submit(read)
+        await early.collect(read)
+        chain = []
+        _, successful = await tl.execute_tool_calls(mind, chain, SimpleNamespace(content=""),
+            [read, _tc("write_file", "same")], 0, available_tool_names=names, early=early)
+        assert records == ["same"] and not successful
+        assert len(chain) == 2 and json.loads(chain[1]["content"])["code"] == "CONFLICTING_TOOL_CALL_ID"

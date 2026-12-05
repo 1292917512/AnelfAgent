@@ -1324,7 +1324,7 @@ class DelegationManager:
         claimed = False
         try:
             claimed = registry.complete(
-                delegation_id, result.success, summary[:_SUMMARY_NOTICE_MAX_CHARS],
+                delegation_id, result.success, summary[:_SUMMARY_NOTICE_MAX_CHARS], completion_ready=result.completion_ready,
             ) if registry else False
         except Exception as exc:
             log(f"后台委托结果登记失败: {delegation_id}: {exc}", "ERROR", tag="委托")

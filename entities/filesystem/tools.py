@@ -34,7 +34,8 @@ Model Experience（文件发现与路径反馈）:
 - token 影响：读取与发现工具 schema 为固定开销，读取工具约数百 token；路径回执约增 50~200 token。
 - 缓存影响：schema/说明在加载后稳定，目录事实只进入工具结果尾部，不逐轮重写前缀。
 
-Python 超时沿统一错误契约反馈结果未知与状态核查指引，仅增加少量工具回执字段。
+Shell 与 Python 超限输出在工具结果中呈现首尾和完整文本路径。每路预览最多约 2000 字符，
+只占动态工具结果。Python 超时沿统一错误契约反馈结果未知与状态核查指引。
 """
 
 from __future__ import annotations
@@ -968,7 +969,7 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
 
     每次命令在独立进程中执行；POSIX 前台命令的工作目录跨调用持久，
     Windows/后台命令的 cd 只影响本次进程。沙箱开启时目录漂出 workspace 自动重置。
-    输出超过 30000 字符时完整内容自动落盘，返回预览和文件路径。
+    stdout 超过 30000 字符、stderr 超过 2000 字符时分别落盘，返回首尾预览和文件路径。
 
     工具偏好：搜文件用 search_files（而非 find/ls）、读文件用 read_file（而非 cat/head）、
     编辑文件用 edit_file（而非 sed/awk）、写文件用 write_file（而非 echo >/cat <<EOF）。
@@ -1031,7 +1032,7 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
             run_cmd, pwd_file = shell_state.wrap_command_capture_pwd(command)
 
         # 环境变量卫生（NO_COLOR/pager/locale）由 core.command.run_command 统一注入
-        result = run_command(run_cmd, timeout_sec=timeout, cwd=cwd)
+        result = run_command(run_cmd, timeout_sec=timeout, cwd=cwd, strip_output=False)
 
         notes: List[str] = []
         if is_posix:
@@ -1039,27 +1040,20 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
             if captured and shell_state.set_cwd(captured, ws_root, sandbox=_SANDBOX):
                 notes.append("注意: 工作目录已重置回 workspace 根目录（沙箱不允许漂出）")
 
-        stdout = result.stdout.strip()
-        stderr = result.stderr.strip() if result.stderr else ""
-        stdout, persisted = shell_state.truncate_or_persist(stdout, ws_root)
-        if len(stderr) > 2000:
-            stderr = stderr[:2000] + "\n... (stderr 已截断)"
-
+        output = shell_state.present_command_output(result.stdout, result.stderr, ws_root, stderr_limit=2000)
         payload: Dict[str, Any] = {
-            "ok": result.ok, "stdout": stdout, "stderr": stderr,
+            "ok": result.ok, **output,
             "cwd": cwd,
             "shell_cwd": shell_state.get_cwd(ws_root, sandbox=_SANDBOX),
             "workspace_root": ws_root,
         }
         if result.returncode is not None:
             payload["returncode"] = result.returncode
-        if persisted:
-            payload["persisted"] = persisted
         # 失败反馈保留退出码语义，并针对已知路径错误提供恢复指引。
         if not result.ok:
             # 非零码 + 无错误输出的语义提示（grep 无匹配/条件不成立 vs 真实错误，
             # 避免模型把否定结果当故障盲目重试或谎报失败）
-            if not stderr:
+            if not output["stderr"]:
                 notes.append(
                     "注意: 非零退出码且无 stderr 不足以判定原因；grep 的 1 可表示无匹配，"
                     "其他程序也可能仅在 stdout 报错。请结合命令语义和输出判断；"
@@ -1083,7 +1077,7 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
             key = notes_guard.find_key_token(command)
             if key and not os.path.exists(os.path.join(str(payload["cwd"]), key)):
                 notes.append(notes_guard.key_space_note(key))
-            module_hint = _missing_module_hint(stdout, stderr)
+            module_hint = _missing_module_hint(output["stdout"], output["stderr"])
             if module_hint:
                 notes.append(module_hint)
         if notes:
@@ -1120,26 +1114,12 @@ def python_exec(code: str, timeout: int = 30) -> str:
             capture_output=True, text=True, timeout=timeout,
             **run_kwargs,
         )
-        stdout = result.stdout.strip()
-        stderr = result.stderr.strip()
-        # 输出落盘：stdout 与 run_shell_command 同一阈值（超 30000 字符落盘
-        # 返回 persisted 路径，模型可 read_file 分段取回，不再截断丢弃）；
-        # stderr 小限截断（多为回溯/警告，完整价值低）
         from entities.filesystem import shell_state
-        stdout, persisted_path = shell_state.truncate_or_persist(
-            stdout, ws_abs,
-        )
-        if len(stderr) > 1000:
-            stderr = stderr[:1000] + "\n... (截断)"
-        payload: Dict[str, Any] = {
+        return json.dumps({
             "ok": result.returncode == 0,
-            "stdout": stdout,
-            "stderr": stderr,
+            **shell_state.present_command_output(result.stdout, result.stderr, ws_abs, stderr_limit=1000),
             "returncode": result.returncode,
-        }
-        if persisted_path:
-            payload["persisted"] = persisted_path
-        return json.dumps(payload, ensure_ascii=False)
+        }, ensure_ascii=False)
     except subprocess.TimeoutExpired as exc:
         return error_from_exception(exc, action="执行 Python 代码",
                                     hint="执行超时不代表没有副作用；先核对文件或目标状态，再决定续做范围。")

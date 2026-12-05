@@ -80,6 +80,21 @@ def parse_tool_result_json(text: str) -> Optional[Any]:
         return None
 
 
+def pending_task_ids(payload: Any) -> tuple[str, ...] | None:
+    """识别异步受理回执。空元组表示工具尚未提供可核验的任务句柄。"""
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("mode") == "background" and "delegation_ids" in payload:
+        ids = payload.get("delegation_ids")
+    elif (payload.get("status") == "accepted" or payload.get("background") is True) and not extract_error_text(payload):
+        ids = [payload.get("task_id")]
+    else:
+        return None
+    if not isinstance(ids, list) or not all(isinstance(key, str) and key.strip() for key in ids):
+        return ()
+    return tuple(dict.fromkeys(ids))
+
+
 def extract_error_text(payload: Any) -> str:
     """从工具结果 payload（dict 或 JSON 字符串）中提取错误文本，无错误返回空串。
 

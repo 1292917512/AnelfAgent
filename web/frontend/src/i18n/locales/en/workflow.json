@@ -1,5 +1,8 @@
 {
   "builder": {
+    "completion": "Tool step completes on",
+    "waitResult": "Execution result",
+    "acceptSubmission": "Successful submission",
     "name": "Workflow name",
     "description": "Description",
     "step": "Step {{index}}",
@@ -73,6 +76,7 @@
     "interrupted": "interrupted"
   },
   "dispatch": {
+    "accepted": "Tool accepted the request. Waiting for completion.",
     "not_recorded": "Dispatch has not been recorded.",
     "intent_only": "Dispatch intent recorded. Sending and delivery remain unconfirmed.",
     "unknown": "The journal cannot confirm the external outcome."

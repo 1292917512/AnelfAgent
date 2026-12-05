@@ -20,7 +20,7 @@ from agent.mind.execution.responses import (
     should_end_reply,
 )
 from agent.mind.execution.state import ExecutionContext, RoundOutcome, RoundState, ThinkMode
-from agent.mind.execution.tool_execution import _await_with_abort, _EarlyToolRunner, execute_tool_calls
+from agent.mind.execution.tool_execution import ToolCallBatch, _await_with_abort, _EarlyToolRunner, execute_tool_calls
 from agent.mind.silence import should_suppress
 from agent.mind.tools.core import END_REPLY_TOOL_NAME, OUTPUT_TOOL_NAMES
 from core.log import log
@@ -62,7 +62,10 @@ async def _handle_tool_round(
     # 收束前最后一个未被工具调用打断的连续文本段。
     # end_reply 是收束信号而非工作工具：纯 end_reply 批次不构成"打断"，
     # 已收集的连续文本段即最终结论，必须保留（同批正文在下方收束处理纳入）
-    pure_end_reply = all(tc.name == END_REPLY_TOOL_NAME for tc in tool_calls)
+    called = {tc.name for tc in tool_calls}
+    batch = ToolCallBatch.from_calls(tool_calls)
+    tool_calls = batch.calls
+    pure_end_reply = called == {END_REPLY_TOOL_NAME} and not batch.conflicts
     if ctx.mode == ThinkMode.REFLECT and ctx.collected_text and not pure_end_reply:
         dropped_chars = sum(len(s) for s in ctx.collected_text)
         execution_steps.append(
@@ -70,8 +73,7 @@ async def _handle_tool_round(
             "（产出以最终总结段为准）"
         )
         ctx.collected_text.clear()
-    called = {tc.name for tc in tool_calls}
-    available_calls = [tc for tc in tool_calls if tc.name in state.available_tool_names]
+    available_calls = [tc for tc in tool_calls if tc.name in state.available_tool_names and tc.id not in batch.conflicts]
     text = _strip_think_blocks(result.content or "").strip()
     from agent.mind.execution.reply_delivery import deliver_reply, observe_send_results, publish_delivery
     delivery_task = None
@@ -85,7 +87,7 @@ async def _handle_tool_round(
         ), ctx.abort_event))
     try:
         partial_abort, successful_calls = await execute_tool_calls(
-            mind, tool_chain, result, tool_calls, state.iteration, ctx.anything,
+            mind, tool_chain, result, batch, state.iteration, ctx.anything,
             guardrail=guardrail, pipeline=ctx.pipeline, blocked_tools=ctx.blocked_tools,
             available_tool_names=state.available_tool_names, scope=ctx.current_scope,
             abort_event=ctx.abort_event, early=early_runner, journal=ctx.journal,
@@ -193,7 +195,7 @@ async def _handle_tool_round(
         if called & OUTPUT_TOOL_NAMES:
             from agent.mind.execution.reply_delivery import batch_deliveries_confirmed
 
-            if not batch_deliveries_confirmed(ctx, tool_calls):
+            if batch.conflicts or not batch_deliveries_confirmed(ctx, tool_calls):
                 tool_chain.append({"role": "system", "content": (
                     "[系统] 本批发送尚未全部确认成功，未接受同批 end_reply。"
                     "请依据每条真实回执处理失败；状态未知时先核对目标会话，避免重复发送。"

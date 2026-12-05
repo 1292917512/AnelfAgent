@@ -1,5 +1,8 @@
 {
   "builder": {
+    "completion": "工具步完成条件",
+    "waitResult": "等待执行结果",
+    "acceptSubmission": "提交成功即可继续",
     "name": "工作流名称",
     "description": "说明",
     "step": "步骤 {{index}}",
@@ -73,6 +76,7 @@
     "interrupted": "进程中断"
   },
   "dispatch": {
+    "accepted": "工具已受理，等待完成回执。",
     "not_recorded": "尚无工具派发记录。",
     "intent_only": "仅登记派发意图。是否发出、是否送达均待核。",
     "unknown": "工作流日志无法确认外部结果。"

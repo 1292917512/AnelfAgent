@@ -347,7 +347,8 @@ class ChatService:
             return {"status": "error", "error": "runtime 未就绪"}
         scope = self.scope_for_chat(chat_id)
         from agent.execution_control import stop_execution
-        return await stop_execution(rt.mind, rt.delegation_manager, scope=scope, reason="用户点击停止生成")
+        return await stop_execution(rt.mind, rt.delegation_manager, scope=scope,
+                                    current_turn_only=True, reason="用户点击停止生成")
 
     # ------------------------------------------------------------------
     # 换向折叠（web 域会话分支：弃置路径折叠出上下文，DB 保留可恢复）

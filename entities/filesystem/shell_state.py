@@ -96,22 +96,39 @@ def persist_output(output: str, workspace_root: str) -> str:
     out_dir = os.path.join(os.path.abspath(workspace_root), ".tool-results")
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"shell-{int(time.time())}-{uuid.uuid4().hex[:8]}.txt")
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(output)
     return path
 
 
-def truncate_or_persist(output: str, workspace_root: str) -> "tuple[str, Optional[str]]":
+def truncate_or_persist(output: str, workspace_root: str, *, limit: int = MAX_OUTPUT_CHARS) -> tuple[str, Optional[str]]:
     """输出超上限时落盘，返回 (模型可见文本, 落盘路径或 None)。"""
-    if len(output) <= MAX_OUTPUT_CHARS:
+    if len(output) <= limit:
         return output, None
-    path = persist_output(output, workspace_root)
-    preview = output[:PREVIEW_CHARS]
+    half = min(PREVIEW_CHARS, limit) // 2
+    preview = f"{output[:half]}\n…\n{output[-half:]}"
+    try:
+        path = persist_output(output, workspace_root)
+    except OSError as exc:
+        log(f"命令完整输出保存失败: {exc}", "WARNING")
+        return f"完整输出未能保存（共 {len(output)} 字符）。首尾预览：\n{preview}", None
     visible = (
         f"<persisted-output>\n"
         f"输出过大（{len(output)} 字符），完整输出已保存到: {path}\n"
-        f"预览（前 {PREVIEW_CHARS} 字符）:\n{preview}\n"
+        f"首尾预览:\n{preview}\n"
         f"</persisted-output>\n"
         f"可使用 read_file 配合 offset/limit 查看完整内容。"
     )
     return visible, path
+
+
+def present_command_output(stdout: str, stderr: str, workspace_root: str, *, stderr_limit: int) -> dict[str, str]:
+    """在工具回执内分别呈现两路输出，超限时保存原文，小输出沿用简洁格式。"""
+    out, out_path = truncate_or_persist(stdout, workspace_root)
+    err, err_path = truncate_or_persist(stderr, workspace_root, limit=stderr_limit)
+    output = {"stdout": out.strip(), "stderr": err.strip()}
+    if out_path:
+        output["persisted"] = out_path
+    if err_path:
+        output["persisted_stderr"] = err_path
+    return output

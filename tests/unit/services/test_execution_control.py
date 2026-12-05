@@ -47,6 +47,8 @@ async def start(projection, scope, run_id="run"):
 async def test_sdk_and_channel_share_scoped_control_and_reject_old_run(execution, monkeypatch):
     from agent.channel import get_execution_signal, request_execution_stop
     from agent.execution_control import execution_control_port, execution_stop_handler
+    from core.activity import activity_scope
+    from core.tool_context import tool_request
     from entities import _sdk
 
     _, mind, scope, _ = execution
@@ -54,6 +56,16 @@ async def test_sdk_and_channel_share_scoped_control_and_reject_old_run(execution
     assert _sdk.get_execution_signal is get_execution_signal
     runtime = control.get_runtime()
     monkeypatch.setattr(execution_control_port, "_box", [execution_stop_handler(mind, runtime.delegation_manager)])
+    old = mind.background_tasks.register(scope, "shell", "older task")
+    kill = Mock(return_value=True)
+    mind.background_tasks.attach_killer(old, kill)
+    mind.active_reply_scopes.add(scope)
+    with tool_request(scope):
+        async with activity_scope("old", scope):
+            assert await request_execution_stop() == {"status": "idle"}
+        assert (await request_execution_stop(reason="启动中的当前轮"))["interrupted"]
+    kill.assert_not_called()
+    mind.interrupts.consume(scope)
     with mind.interrupts.execution("new", scope):
         assert await request_execution_stop(run_id="old") == {"status": "idle"}
         assert not get_execution_signal().cancelled
@@ -72,7 +84,7 @@ async def test_stop_is_scoped_and_does_not_report_completion_early(execution):
     assert result["interrupted"] is True
     assert projection.get_run("run")["status"] == "running"
     assert projection.get_run("run")["control"] == "stopping"
-    control.get_runtime().delegation_manager.cancel_scope.assert_called_once_with(scope)
+    control.get_runtime().delegation_manager.cancel_scope.assert_not_called()
     send.assert_not_called()
 
 
@@ -89,7 +101,9 @@ async def test_invalid_resume_cannot_start_or_interrupt_work(execution, case):
     if case == "queued":
         mind.pfc.peek_all_tasks = lambda: [(scope, "", "", "")]
     if case == "background":
-        mind.background_tasks.register(scope, "shell", "finishing cancellation")
+        from core.activity import activity_scope
+        async with activity_scope("run", scope):
+            mind.background_tasks.register(scope, "shell", "finishing cancellation")
     with pytest.raises(control.ExecutionControlError):
         await control.control_execution("run", "resume")
     send.assert_not_called()
@@ -128,6 +142,40 @@ async def test_old_stop_never_stops_new_turn(execution):
     with mind.interrupts.execution("new", scope):
         assert await control.control_execution("run", "stop") == {"status": "idle"}
     assert not mind.interrupts.is_requested(scope)
+
+
+@pytest.mark.parametrize("entry", ["activity", "chat"])
+async def test_stop_preserves_other_turns_and_resumes_with_older_background_work(execution, entry):
+    from core.activity import activity_scope
+
+    projection, mind, scope, send = execution
+    registry = mind.background_tasks
+    stopped = set()
+
+    def job(owner, label):
+        task_id = registry.register(owner, "shell", label)
+        registry.attach_killer(task_id, lambda: stopped.add(label) or True)
+        return task_id
+
+    async with activity_scope("old", scope, kind="conversation"):
+        job(scope, "old")
+    await start(projection, scope)
+    with mind.interrupts.execution("run", scope):
+        async with activity_scope("run", scope, kind="conversation"):
+            current = job(scope, "current")
+            async with activity_scope("child", "reflect:child"):
+                child = job(scope, "nested")
+            async with activity_scope("independent", "elsewhere", kind="conversation"):
+                job("elsewhere", "independent")
+        result = (await control.control_execution("run", "stop") if entry == "activity"
+                  else await ChatService().interrupt_chat("test"))
+    assert result["interrupted"] and len(result["background"]) == 2
+    assert stopped == {"current", "nested"}
+    for task_id in (current, child):
+        registry.complete(task_id, False, "stopped")
+    await projection._finish({"turn_id": "run", "status": "cancelled"})
+    assert (await control.control_execution("run", "resume"))["status"] == "accepted"
+    send.assert_awaited_once()
 
 
 async def test_reflection_stop_uses_runtime_identity_after_display_eviction(execution):

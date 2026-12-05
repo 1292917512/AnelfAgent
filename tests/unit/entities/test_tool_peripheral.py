@@ -85,8 +85,8 @@ class TestPythonExecPersist:
         assert result["stdout"] == "hello"
         assert "persisted" not in result
 
-    def test_stderr_still_capped(self, monkeypatch, tmp_path) -> None:
-        """stderr 仍按小限截断（多为回溯/警告，不占用落盘通道）。"""
+    def test_stderr_preview_and_file_keep_the_exception(self, monkeypatch, tmp_path) -> None:
+        """长回溯保持有界，末行和原始文本可查，两路输出独立。"""
         import entities.filesystem.tools as tools
 
         monkeypatch.setattr(tools, "_load_config", lambda: None)
@@ -94,8 +94,11 @@ class TestPythonExecPersist:
         monkeypatch.setattr(tools, "_SANDBOX", False)
 
         result = json.loads(tools.python_exec(
-            "import sys; sys.stderr.write('e' * 5000); print('ok')",
+            "import sys; sys.stderr.write('  trace' + 'e' * 5000 + 'ValueError' + chr(10)); print('ok')",
         ))
         assert result["stdout"] == "ok"
-        assert len(result["stderr"]) < 1200
-        assert "截断" in result["stderr"]
+        assert len(result["stderr"]) < 1500
+        assert "trace" in result["stderr"] and "ValueError" in result["stderr"]
+        assert "persisted" not in result
+        with open(result["persisted_stderr"], encoding="utf-8") as saved:
+            assert saved.read() == "  trace" + "e" * 5000 + "ValueError\n"

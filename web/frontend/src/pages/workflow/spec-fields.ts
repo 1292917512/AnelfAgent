@@ -12,6 +12,7 @@ export function readWorkflowFields(text: string): WorkflowSpec | null {
     const steps: WorkflowStep[] = [];
     for (const step of value.steps) {
       if (!object(step) || typeof step.key !== "string" || (step.kind !== undefined && step.kind !== "ask" && step.kind !== "tool")
+        || (step.completion !== undefined && step.completion !== "result" && !(step.kind === "tool" && step.completion === "accepted"))
         || (step.depends_on !== undefined && !(Array.isArray(step.depends_on) && step.depends_on.every(id => typeof id === "string")))
         || (step.args !== undefined && !object(step.args))
         || ["goal", "tool", "continue_from"].some(key => step[key] !== undefined && typeof step[key] !== "string")) return null;

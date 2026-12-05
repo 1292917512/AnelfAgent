@@ -92,7 +92,8 @@ def _run_with_group_kill(command: Union[str, List[str]], timeout_sec: float,
 @dual_mode
 def run_command(command: Union[str, List[str]], timeout_sec: int = 300, env_vars: Optional[Dict[str, str]] = None,
                 shell: Optional[bool] = None, cwd: Optional[str] = None,
-                stdin_data: Optional[str] = None, *, expected_returncodes: Collection[int] = ()) -> CommandResult:
+                stdin_data: Optional[str] = None, *, expected_returncodes: Collection[int] = (),
+                strip_output: bool = True) -> CommandResult:
     """执行系统命令
 
     Args:
@@ -103,6 +104,7 @@ def run_command(command: Union[str, List[str]], timeout_sec: int = 300, env_vars
         cwd: 工作目录，None 时继承当前进程目录
         stdin_data: 可选，写入子进程 stdin 的文本（hook 类调用经此传 JSON payload）
         expected_returncodes: 调用方处理的预期非零状态，记调试日志但不改变 ok 或返回码
+        strip_output: 去掉输出首尾空白；需要保存完整输出的调用方可关闭
 
     Returns:
         CommandResult: 执行结果
@@ -177,10 +179,11 @@ def run_command(command: Union[str, List[str]], timeout_sec: int = 300, env_vars
                 "WARNING")
             log(f"错误输出: {result.stderr[:200]}{'...' if len(result.stderr) > 200 else ''}", "DEBUG")
 
+        stdout, stderr = result.stdout or "", result.stderr or ""
         return CommandResult(
             ok=result.returncode == 0,
-            stdout=result.stdout.strip() if result.stdout else "",
-            stderr=result.stderr.strip() if result.stderr else "",
+            stdout=stdout.strip() if strip_output else stdout,
+            stderr=stderr.strip() if strip_output else stderr,
             returncode=result.returncode,
         )
 

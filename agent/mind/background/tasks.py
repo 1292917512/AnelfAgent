@@ -29,7 +29,8 @@ from enum import Enum
 from typing import Any, Awaitable, Callable, Coroutine, Dict, Iterator, List, Optional, Sequence
 
 from agent.mind.background.evidence import TaskEvidence
-from core.activity import EVENT_BACKGROUND_TASK_UPDATED, current_activity_id
+from core.activity import EVENT_BACKGROUND_TASK_UPDATED, activity_ancestors, current_activity_id
+from core.cancellation import get_execution_signal
 from core.event_bus import event_bus
 from core.log import log
 from core.tags import tag_label
@@ -87,6 +88,7 @@ class TaskCompletion:
     summary: str
     finished_at: float
     notification: CompletionNotification = CompletionNotification.ALWAYS
+    completion_ready: bool = True
 
 
 @dataclass
@@ -94,8 +96,10 @@ class _TaskRecord:
     """注册表内部记录：任务描述 + 完成状态 + 送达标记。"""
 
     info: BackgroundTaskInfo
+    ancestor_turns: tuple[str, ...] = ()
     done: bool = False
     success: bool = False
+    completion_ready: bool = False
     summary: str = ""
     finished_at: float = 0.0
     # 已送达：完成事件已通过轮内注入或轮外通知送达 AI，wait_any 不再重复返回
@@ -122,6 +126,7 @@ class _TaskRecord:
             summary=self.summary,
             finished_at=self.finished_at,
             notification=self.info.notification,
+            completion_ready=self.completion_ready,
         )
 
 
@@ -187,10 +192,14 @@ class BackgroundTaskRegistry:
                  joinable: bool = True) -> str:
         """登记一个后台任务，返回任务 ID。"""
         with self._admission_lock:
+            signal = get_execution_signal()
+            if signal is not None:
+                signal.checkpoint()
             if self._closing:
                 raise RuntimeError("后台任务服务正在关闭")
             task_id = uuid.uuid4().hex[:8]
             self._records[task_id] = _TaskRecord(
+                ancestor_turns=activity_ancestors.get(),
                 info=BackgroundTaskInfo(
                     task_id=task_id,
                     scope=scope or "_global",
@@ -200,7 +209,7 @@ class BackgroundTaskRegistry:
                     expected_seconds=expected_seconds,
                     notification=notification,
                     joinable=joinable,
-                    turn_id=current_activity_id.get(),
+                    turn_id=current_activity_id.get() or (signal.run_id if signal else ""),
                 ),
             )
             self._purge_completed(scope or "_global")
@@ -422,7 +431,7 @@ class BackgroundTaskRegistry:
 
     def complete(
             self, task_id: str, success: bool, summary: str,
-            *, claimed: Optional[bool] = None, has_output: bool = True,
+            *, claimed: Optional[bool] = None, has_output: bool = True, completion_ready: bool = True,
     ) -> bool:
         """标记任务完成并唤醒等待者（线程安全）。
 
@@ -442,14 +451,14 @@ class BackgroundTaskRegistry:
             and self._loop.is_running()
             and threading.current_thread() is not threading.main_thread()
         ):
-            self._loop.call_soon_threadsafe(self._finish, task_id, success, summary, claimed, has_output)
+            self._loop.call_soon_threadsafe(self._finish, task_id, success, summary, claimed, has_output, completion_ready)
             return True
-        return self._finish(task_id, success, summary, claimed, has_output)
+        return self._finish(task_id, success, summary, claimed, has_output, completion_ready)
 
     def _finish(
             self, task_id: str, success: bool, summary: str,
             claimed_override: Optional[bool] = None,
-            has_output: bool = True,
+            has_output: bool = True, completion_ready: bool = True,
     ) -> bool:
         """完成处理的实际实现（须运行在主循环线程）。"""
         rec = self._records.get(task_id)
@@ -457,6 +466,7 @@ class BackgroundTaskRegistry:
             return True
         rec.done = True
         rec.success = success
+        rec.completion_ready = success and completion_ready
         rec.summary = summary
         rec.finished_at = time.time()
         rec.progress = self.progress(task_id)
@@ -598,17 +608,30 @@ class BackgroundTaskRegistry:
             and (not joinable_only or rec.info.joinable)
         ]
 
-    async def cancel_scope(self, scope: str) -> list[Dict[str, Any]]:
-        """请求停止会话后台工作；保留结果供查询，取消回执不再自动唤醒会话。"""
-        tasks = self.running(scope)
+    def running_for_turn(self, turn_id: str) -> list[BackgroundTaskInfo]:
+        """按创建轮次和嵌套执行归属定位任务，通知的目标会话可以不同。"""
+        return [rec.info for rec in self._snapshot_records() if turn_id and not rec.done
+                and (rec.info.turn_id == turn_id or turn_id in rec.ancestor_turns)]
+
+    async def cancel_tasks(
+        self, tasks: Sequence[BackgroundTaskInfo], *, accepted: frozenset[str] = frozenset(),
+    ) -> list[Dict[str, Any]]:
+        """停止选定任务并静默取消通知；上游已经受理停止的任务只需登记回执。"""
         for task in tasks:
-            record = self._records[task.task_id]
-            record.info.notification = CompletionNotification.SILENT
-            record.info.expected_seconds = 0
+            task.notification = CompletionNotification.SILENT
+            task.expected_seconds = 0
             self.watch_stall(task.task_id, 0)
-        return await asyncio.gather(*(
-            asyncio.to_thread(self.terminate, scope, task.task_id) for task in tasks
-        ))
+
+        async def stop(task: BackgroundTaskInfo) -> Dict[str, Any]:
+            if task.task_id in accepted:
+                return {"ok": True, "terminated": True, "notification": CompletionNotification.SILENT.value}
+            return await asyncio.to_thread(self.terminate, task.scope, task.task_id)
+
+        return await asyncio.gather(*(stop(task) for task in tasks))
+
+    async def cancel_scope(self, scope: str) -> list[Dict[str, Any]]:
+        """请求停止整个会话，包括较早轮次和无轮次的后台任务。"""
+        return await self.cancel_tasks(self.running(scope))
 
     def completed(self, scope: str) -> List[TaskCompletion]:
         """该 scope 下已完成的任务结果（含已送达，供主动查询回看）。"""
@@ -683,6 +706,20 @@ class BackgroundTaskRegistry:
                 rec.delivered = True
                 results.append(rec.to_completion())
         return results
+
+    async def wait_for_results(self, scope: str, task_ids: Sequence[str]) -> list[TaskCompletion]:
+        """等待指定任务的终态；进度提醒与会话通知不会结束工作流的依赖等待。"""
+        if current_background_task_id.get() in task_ids:
+            raise ValueError("后台任务不能等待自身")
+        with self.reserve_results(scope, task_ids):
+            results = []
+            for task_id in task_ids:
+                while True:
+                    waited = await self.wait_any(scope, float("inf"), task_id=task_id)
+                    if waited.completions:
+                        results.extend(waited.completions)
+                        break
+            return results
 
     async def wait_any(
             self,
@@ -769,9 +806,10 @@ class BackgroundTaskRegistry:
 
     def _purge_completed(self, scope: str) -> None:
         """已完成记录超出上限时丢弃最旧的（只影响历史回看，不影响运行态）。"""
+        reserved = self._wait_targets.get(scope, ())
         done = [
             rec for rec in self._snapshot_records()
-            if rec.info.scope == scope and rec.done
+            if rec.info.scope == scope and rec.done and rec.info.task_id not in reserved
         ]
         if len(done) <= _MAX_COMPLETED_PER_SCOPE:
             return

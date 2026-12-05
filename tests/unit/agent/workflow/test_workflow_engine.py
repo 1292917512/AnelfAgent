@@ -267,6 +267,106 @@ def approve_all(monkeypatch):
     monkeypatch.setattr("agent.workflow.engine.WorkflowEngine._request_approval", _approval_ok)
 
 
+async def test_background_shell_dependency_waits_across_stop_and_resume(engine, tmp_path, monkeypatch, approve_all):
+    from shell_helpers import python_command
+
+    from agent.messages import build_entity_scope
+    from core.entity import EntityRegistry
+    from entities.filesystem import shell_background, tools
+
+    registry = engine._background_tasks
+    monkeypatch.setattr(registry, "_loop", asyncio.get_running_loop())
+    monkeypatch.setattr(tools, "_ws_root", lambda: str(tmp_path))
+    monkeypatch.setattr(shell_background, "get_background_registry", lambda: registry)
+    scope = build_entity_scope("user", "webui", "report")
+    for tool in (tools.run_shell_command, tools.read_file):
+        if EntityRegistry.get(tool.__name__) is None:
+            EntityRegistry.register_tool(name=tool.__name__, func=tool, group="os")
+    (tmp_path / "producer.py").write_text(
+        "from pathlib import Path\nimport time\n"
+        "deadline = time.monotonic() + 12\n"
+        "while not Path('release').exists() and time.monotonic() < deadline:\n    time.sleep(.02)\n"
+        "Path('report.txt').write_text('ready')\n")
+    run = await engine.start({"name": "report", "steps": [
+        {"key": "produce", "kind": "tool", "tool": "run_shell_command",
+         "args": {"command": python_command("import producer"), "run_in_background": True}},
+        {"key": "read", "kind": "tool", "tool": "read_file", "args": {"file_path": "report.txt"},
+         "depends_on": ["produce"]},
+    ]}, scope=scope)
+    run_id = run["run_id"]
+
+    async def accepted():
+        row = await engine.journal.get_node(run_id, "produce", 1)
+        return row and row["dispatch_state"] == "accepted"
+
+    try:
+        await wait_until(accepted)
+        assert await engine.journal.get_node(run_id, "read", 1) is None
+        task_id = next(task.task_id for task in registry.running(scope) if task.kind == "shell")
+        engine.stop(run_id)
+        await wait_until(lambda: not engine.is_running(run_id))
+        await engine.resume(run_id)
+        (tmp_path / "release").touch()
+        assert (await wait_run_terminal(engine.journal, run_id))["status"] == wf_journal.COMPLETED
+        nodes = await engine.journal.nodes_of_run(run_id)
+        assert [n["step_key"] for n in nodes] == ["produce", "read"]
+        assert json.loads(nodes[0]["result_text"])["completions"][0]["task_id"] == task_id
+        assert "ready" in nodes[1]["result_text"]
+        assert len([item for item in registry.completed(scope) if item.kind == "shell"]) == 1
+    finally:
+        (tmp_path / "release").touch()
+        await wait_until(lambda: not any(t.kind == "shell" for t in registry.running(scope)))
+
+
+@pytest.mark.parametrize("case", ["accepted", "missing", "foreign", "failure", "incomplete", "timeout"])
+async def test_async_tool_wait_policy_and_failure_do_not_redispatch(engine, monkeypatch, approve_all, case):
+    from unittest.mock import AsyncMock
+
+    registry = engine._background_tasks
+    scope = "_global"
+    task_id = registry.register("elsewhere" if case == "foreign" else scope, "test", "result")
+    if case in ("failure", "incomplete"):
+        registry.complete(task_id, case == "incomplete", "operation detail", completion_ready=False)
+    receipt = {"ok": True, "status": "accepted"}
+    if case != "missing":
+        receipt["task_id"] = task_id
+    invoke = AsyncMock(return_value=json.dumps(receipt))
+    monkeypatch.setattr("core.entity.EntityRegistry.execute_tool", invoke)
+    spec = {"name": "receipt", "steps": [{"key": "one", "kind": "tool", "tool": "submit",
+            "completion": "accepted" if case == "accepted" else "result", "timeout": .5 if case == "timeout" else 5,
+            "retries": 2}]}
+    run = await engine.start(spec, scope=scope)
+    terminal = await wait_run_terminal(engine.journal, run["run_id"])
+    node, = await engine.journal.nodes_of_run(run["run_id"])
+    assert terminal["status"] == (wf_journal.COMPLETED if case == "accepted" else wf_journal.FAILED)
+    assert node["dispatch_state"] == ("unknown" if case in ("missing", "foreign", "timeout") else "settled")
+    invoke.assert_awaited_once()
+
+
+@pytest.mark.parametrize("lost", [False, True])
+async def test_revision_rechecks_submission_without_starting_a_second_job(engine, monkeypatch, approve_all, lost):
+    from unittest.mock import AsyncMock
+
+    registry = engine._background_tasks
+    task_id = "expired" if lost else registry.register("_global", "test", "job")
+    invoke = AsyncMock(return_value=json.dumps({"ok": True, "background": True, "task_id": task_id}))
+    monkeypatch.setattr("core.entity.EntityRegistry.execute_tool", invoke)
+    step = {"key": "one", "kind": "tool", "tool": "job"}
+    first = await engine.start({"name": "submit", "steps": [{**step, "completion": "accepted"}]})
+    await wait_until(lambda: not engine.is_running(first["run_id"]))
+    if not lost:
+        registry.complete(task_id, True, "file ready")
+    second = await engine.start({"name": "use result", "steps": [step]}, resume_of=first["run_id"])
+    terminal = await wait_run_terminal(engine.journal, second["run_id"])
+    node, = await engine.journal.nodes_of_run(second["run_id"])
+    assert terminal["status"] == (wf_journal.FAILED if lost else wf_journal.COMPLETED)
+    if lost:
+        assert node["dispatch_state"] == "unknown"
+    else:
+        assert json.loads(node["result_text"])["completions"][0]["summary"] == "file ready"
+    invoke.assert_awaited_once()
+
+
 def _rewind_created_at(engine, run_id: str) -> None:
     """把 run 的 created_at 回拨到引擎启动前（模拟上一进程遗留）。"""
     import sqlite3

@@ -37,14 +37,10 @@ async def control_execution(run_id: str, action: Literal["stop", "resume"]) -> d
         if runtime.mind.interrupts.is_requested(scope):
             return {"status": "accepted"}
         workspace_activity.set_control(run_id, "stopping")
-        kind, channel, user, session = parse_entity_scope(scope)
         try:
-            if kind == "user" and channel == "webui" and user == "web_user":
-                result = await ChatService().interrupt_chat(session or "default")
-            else:
-                from agent.execution_control import stop_execution
-                result = await stop_execution(runtime.mind, runtime.delegation_manager,
-                                              run_id=run_id, reason="用户停止执行")
+            from agent.execution_control import stop_execution
+            result = await stop_execution(runtime.mind, runtime.delegation_manager,
+                                          run_id=run_id, reason="用户停止执行")
         except BaseException:
             workspace_activity.set_control(run_id, "")
             raise
@@ -67,7 +63,7 @@ async def control_execution(run_id: str, action: Literal["stop", "resume"]) -> d
     mind = runtime.mind
     if (run["scope"] in mind.active_reply_scopes
             or any(scope == run["scope"] for scope, *_ in runtime.pfc.peek_all_tasks())
-            or mind.background_tasks.running(run["scope"])):
+            or mind.background_tasks.running_for_turn(run_id)):
         raise ExecutionControlError("该会话仍有运行或待处理工作，请等待结束后继续")
     workspace_activity.set_control(run_id, "resuming")
     try:

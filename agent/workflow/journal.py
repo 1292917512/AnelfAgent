@@ -359,6 +359,20 @@ class WorkflowJournal:
                 raise ValueError(f"工作流工具派发缺少在途节点: {run_id}/{step_key}/{ordinal}")
             await db.commit()
 
+    async def mark_accepted(self, run_id: str, step_key: str, ordinal: int, receipt: str, *, complete: bool) -> None:
+        """保留受理回执供等待或续接；节点仍在运行，后续步骤尚不可使用其结果。"""
+        db = await self._get_db()
+        async with self._write_lock:
+            cursor = await db.execute(
+                "UPDATE workflow_node SET dispatch_state='accepted', result_text=?, result_complete=?, updated_at=?"
+                " WHERE run_id=? AND step_key=? AND ordinal=? AND status='running'",
+                (receipt, int(complete), time.time(), run_id, step_key, ordinal),
+            )
+            if cursor.rowcount != 1:
+                await db.rollback()
+                raise ValueError(f"工具受理回执缺少在途节点: {run_id}/{step_key}/{ordinal}")
+            await db.commit()
+
     async def settle_node(
             self, run_id: str, step_key: str, ordinal: int, *,
             result_text: str = "", error_text: str = "",

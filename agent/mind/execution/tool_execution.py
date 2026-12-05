@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, AbstractSet, Any, Dict, List, Optional, Set
 
 from agent.context.message_schema import preserve_reasoning_fields
@@ -18,6 +19,7 @@ from agent.mind.execution.permission import check_tool_permission
 from agent.mind.execution.responses import _strip_think_blocks
 from agent.mind.execution.result_pipeline import ToolResultPipeline
 from agent.mind.execution.vision import _append_multimodal_result, split_multimodal_result
+from agent.mind.guardrails import canonical_tool_arguments
 from agent.mind.tools.core import END_REPLY_TOOL_NAME
 from core.async_helper import finish_owned
 from core.cancellation import ToolCancelled
@@ -31,7 +33,7 @@ from core.event_bus import (
 from core.log import log
 from core.observation import ExecutionObservation
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
-from core.tool_results import extract_error_text, parse_tool_result_json, redact_tool_result
+from core.tool_results import extract_error_text, parse_tool_result_json, pending_task_ids, redact_tool_result
 
 if TYPE_CHECKING:
     from agent.llm import ChatResult, ToolCall
@@ -42,6 +44,31 @@ if TYPE_CHECKING:
 
 
 _MAX_TOOL_CONCURRENCY = 10
+
+
+def _same_call(first: ToolCall, other: ToolCall) -> bool:
+    return first.name == other.name and (
+        first.arguments == other.arguments
+        or canonical_tool_arguments(first.arguments) == canonical_tool_arguments(other.arguments)
+    )
+
+
+@dataclass
+class ToolCallBatch:
+    """按首次出现顺序保留单个配对位置，标出同一模型批内身份冲突的调用。"""
+
+    calls: list[ToolCall]
+    conflicts: set[str]
+
+    @classmethod
+    def from_calls(cls, calls: list[ToolCall]) -> ToolCallBatch:
+        first: dict[str, ToolCall] = {}
+        conflicts: set[str] = set()
+        for call in calls:
+            previous = first.setdefault(call.id, call)
+            if previous is not call and not _same_call(previous, call):
+                conflicts.add(call.id)
+        return cls(list(first.values()), conflicts)
 
 
 def _concurrency_safe(name: str) -> bool:
@@ -135,7 +162,7 @@ class _EarlyToolRunner:
         if task is None:
             return _EARLY_MISS
         early = self._calls[tc.id]
-        if early.name != tc.name or early.arguments != tc.arguments:
+        if not _same_call(early, tc):
             return _EARLY_MISS
         if task.cancelled():
             return _EARLY_MISS
@@ -157,8 +184,7 @@ class _EarlyToolRunner:
         for task in self._tasks.values():
             if cancel and not task.done():
                 task.cancel()
-            if not task.done():
-                task.add_done_callback(_consume_task_result)
+            task.add_done_callback(_consume_task_result)
 
     def executing_ids(self) -> Set[str]:
         """已开始执行的调用 id 集（含提前分发者，中断占位语义用）。"""
@@ -251,7 +277,7 @@ async def execute_tool_calls(
         mind: Mind,
         tool_chain: List[Dict],
         result: ChatResult,
-        tool_calls: List[ToolCall],
+        tool_calls: List[ToolCall] | ToolCallBatch,
         iteration: int,
         anything: Optional[Everything] = None,
         *,
@@ -295,6 +321,8 @@ async def execute_tool_calls(
     if pipeline is None:
         pipeline = ToolResultPipeline(mind.model_invoker.get_context_length(), guardrail)
     pipeline.begin_turn()
+    batch_spec = tool_calls if isinstance(tool_calls, ToolCallBatch) else ToolCallBatch.from_calls(tool_calls)
+    tool_calls = batch_spec.calls
     sensitive_results = {
         tc.id for tc in tool_calls
         if (entity := EntityRegistry.get(tc.name)) is not None and entity.meta.get("sensitive_result") is True
@@ -314,6 +342,11 @@ async def execute_tool_calls(
     blocked_results: Dict[str, str] = {}
     ended = False
     for tc in tool_calls:
+        if tc.id in batch_spec.conflicts:
+            blocked_results[tc.id] = tool_error(
+                "同批调用 ID 对应了不同工具或参数，无法确认操作；请使用独立 ID 重新发起。",
+                cause=ErrorCause.PARAM, retryable=False, code="CONFLICTING_TOOL_CALL_ID")
+            continue
         if ended:
             blocked_results[tc.id] = tool_error("end_reply 之后的调用未执行", cause=ErrorCause.USER_CANCEL, retryable=False)
             continue
@@ -442,7 +475,7 @@ async def execute_tool_calls(
                 payload = parse_tool_result_json(output_str)
                 if isinstance(payload, dict) and payload.get("outcome") == "unknown":
                     status = "unknown"
-                elif succeeded and isinstance(payload, dict) and payload.get("status") == "accepted":
+                elif succeeded and pending_task_ids(payload) is not None:
                     status = "accepted"
                 else:
                     status = "ok" if succeeded else "error"

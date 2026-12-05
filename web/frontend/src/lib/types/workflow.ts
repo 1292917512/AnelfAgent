@@ -20,7 +20,7 @@ export interface WorkflowNode {
   error: string;
   usage: Record<string, unknown> | null;
   delegation_id: string;
-  dispatch_evidence?: "not_recorded" | "intent_only" | "unknown";
+  dispatch_evidence?: "not_recorded" | "intent_only" | "accepted" | "unknown";
   reused_from?: string;
   created_at: number;
   updated_at: number;
@@ -48,6 +48,7 @@ export interface WorkflowStep {
   continue_from?: string;
   goal?: string;
   tool?: string;
+  completion?: "result" | "accepted";
   phase?: string | null;
   [field: string]: unknown;
 }

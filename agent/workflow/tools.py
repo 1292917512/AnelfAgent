@@ -166,7 +166,8 @@ async def workflow_cleanup(days: int = 30, include_stopped: bool = False) -> str
     description="启动可恢复工作流：声明式步骤 DAG（ask=子代理委托 / tool=工具调用），"
     "依赖自动注入上游结果、断点续跑、门控修复重跑。后台执行完成自动通知。"
     "规格：{\"name\":..., \"steps\":[{key,kind,goal|tool,args,depends_on,phase,"
-    "gate:{field,equals,max_rounds},continue_from,retries,timeout}]}。"
+    "gate:{field,equals,max_rounds},continue_from,retries,timeout}]}。tool 步默认等待真实结果；"
+    "仅需提交时设 completion=accepted。"
     "resume_of 传已结束的 run_id 可修订重启（输入一致的已完成步骤直接导入不重跑）。"
     "也可传 workflow_id 启动已保存定义；spec 与 workflow_id 二选一。",
 )

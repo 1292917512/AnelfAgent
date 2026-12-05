@@ -80,6 +80,19 @@ class TestShellCwd:
 
 
 class TestOutputPersistence:
+    @pytest.mark.parametrize("writable", [True, False])
+    def test_failed_command_retains_stderr_cause_and_exit_status(self, workspace, writable):
+        if not writable:
+            (workspace / ".tool-results").write_text("occupied")
+        result = _run(python_command("import sys; sys.stderr.write('  start' + 'x'*3000 + 'root cause' + chr(10)); sys.exit(3)"))
+        assert not result["ok"] and result["returncode"] == 3
+        assert "start" in result["stderr"] and "root cause" in result["stderr"]
+        assert "persisted" not in result
+        if writable:
+            assert Path(result["persisted_stderr"]).read_text(encoding="utf-8") == "  start" + "x"*3000 + "root cause\n"
+        else:
+            assert "persisted_stderr" not in result and "未能保存" in result["stderr"]
+
     def test_small_output_inline(self, workspace):
         result = _run("echo hello")
         assert result["stdout"] == "hello"

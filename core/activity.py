@@ -23,6 +23,7 @@ EVENT_ACTIVITY_STEP = "activity_step"
 EVENT_BACKGROUND_TASK_UPDATED = "background_task_updated"
 ACTIVITY_TEXT_LIMIT = 16000
 current_activity_id: ContextVar[str] = ContextVar("activity_id", default="")
+activity_ancestors: ContextVar[tuple[str, ...]] = ContextVar("activity_ancestors", default=())
 current_activity_owner: ContextVar[dict[str, str] | None] = ContextVar("activity_owner", default=None)
 
 
@@ -95,6 +96,8 @@ async def activity_scope(
 ) -> AsyncIterator[ActivityHandle]:
     """为并行及嵌套执行绑定独立轮次，并在所有退出路径发出终态。"""
     parent_id = current_activity_id.get()
+    ancestors = (*activity_ancestors.get(), parent_id) if parent_id and kind != "conversation" else ()
+    lineage = activity_ancestors.set(ancestors)
     token = current_activity_id.set(turn_id)
     handle = ActivityHandle(turn_id=turn_id)
     try:
@@ -121,3 +124,4 @@ async def activity_scope(
             })
         finally:
             current_activity_id.reset(token)
+            activity_ancestors.reset(lineage)

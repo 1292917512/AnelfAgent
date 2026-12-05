@@ -117,7 +117,7 @@ class ToolCallSignature:
         return cls(tool_name, _hash_arguments(arguments))
 
 
-def _canonical_args(arguments: str) -> str:
+def canonical_tool_arguments(arguments: str) -> str:
     """将工具参数规范化为排序紧凑 JSON（无法解析时按原文处理）。"""
     if not arguments:
         return "{}"
@@ -132,7 +132,7 @@ def _canonical_args(arguments: str) -> str:
 
 
 def _hash_arguments(arguments: str) -> str:
-    return hashlib.sha256(_canonical_args(arguments).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(canonical_tool_arguments(arguments).encode("utf-8")).hexdigest()[:16]
 
 
 def _hash_result(result: str) -> str:
@@ -147,7 +147,7 @@ _ARGS_PREVIEW_CHARS = 500
 
 def _args_preview(arguments: str) -> str:
     """生成有界的参数预览文本（供分级提醒的详细报告使用）。"""
-    canonical = _canonical_args(arguments)
+    canonical = canonical_tool_arguments(arguments)
     if len(canonical) <= _ARGS_PREVIEW_CHARS:
         return canonical
     return canonical[:_ARGS_PREVIEW_CHARS] + "…"

@@ -15,7 +15,7 @@ import hashlib
 import json
 import re
 from graphlib import CycleError, TopologicalSorter
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -66,6 +66,7 @@ class WorkflowStepSpec(BaseModel):
     continue_from: str = ""
     tool: str = ""
     args: Dict[str, Any] = Field(default_factory=dict)
+    completion: Literal["result", "accepted"] = "result"
     gate: Optional[GateSpec] = None
     retries: int = 0
     timeout: float = Field(default=0.0, ge=0, allow_inf_nan=False)
@@ -112,6 +113,8 @@ def validate_spec(spec: WorkflowSpec) -> List[str]:
                 errors.append(f"步骤 {step.key}: ask 步骤不接受 tool 字段")
             if step.gate is not None:
                 errors.append(f"步骤 {step.key}: gate 只适用于 tool 步骤")
+            if step.completion != "result":
+                errors.append(f"步骤 {step.key}: completion 只适用于 tool 步骤")
         else:
             if not step.tool.strip():
                 errors.append(f"步骤 {step.key}: tool 步骤缺少 tool")
@@ -167,8 +170,12 @@ def parse_spec(data: Any) -> WorkflowSpec:
 
 def canonical_spec(spec: WorkflowSpec) -> str:
     """规范化序列（确定性：键排序、紧凑分隔；hash 与导入比对的基础）。"""
+    payload = spec.model_dump(mode="json")
+    for step in payload["steps"]:
+        if step["completion"] == "result":
+            del step["completion"]
     return json.dumps(
-        spec.model_dump(mode="json"), ensure_ascii=False, sort_keys=True,
+        payload, ensure_ascii=False, sort_keys=True,
         separators=(",", ":"),
     )
 

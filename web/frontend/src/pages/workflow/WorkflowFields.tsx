@@ -55,11 +55,14 @@ export function WorkflowFields({ spec, onChange }: { spec: WorkflowSpec; onChang
           const kind = e.target.value === "tool" ? "tool" : "ask";
           const updated: WorkflowStep = { ...step, kind };
           if (kind === "tool") { delete updated.goal; delete updated.context; delete updated.agent_name; delete updated.continue_from; }
-          else { delete updated.tool; delete updated.args; }
+          else { delete updated.tool; delete updated.args; delete updated.completion; }
           setSteps(spec.steps.map((s, i) => i === index ? updated : s));
         }}><option value="ask">{t("builder.ask")}</option><option value="tool">{t("builder.tool")}</option></Select></label>
       </div>
       {step.kind === "tool" ? <><label className="block space-y-1 text-sm">{t("builder.toolName")}<Input value={step.tool ?? ""} onChange={e => patch(index, { tool: e.target.value })} /></label>
+        <label className="block space-y-1 text-sm">{t("builder.completion")}<Select value={step.completion ?? "result"} onChange={e => patch(index, { completion: e.target.value === "accepted" ? "accepted" : "result" })}>
+          <option value="result">{t("builder.waitResult")}</option><option value="accepted">{t("builder.acceptSubmission")}</option>
+        </Select></label>
         <label className="block space-y-1 text-sm">{t("builder.args")}<Textarea rows={3} className="font-mono" spellCheck={false}
           value={typeof step.args === "string" ? step.args : JSON.stringify(step.args ?? {}, null, 2)}
           aria-invalid={typeof step.args === "string" && !toolArguments(step.args)} onChange={e => patch(index, { args: e.target.value })} /></label>

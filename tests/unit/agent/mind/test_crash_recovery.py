@@ -160,6 +160,44 @@ class TestCrashContext:
 class TestReplyToolJournal:
     """主回复工具日志：回合存取/渲染截断、崩溃恢复注入操作清单。"""
 
+    @pytest.mark.parametrize("conflict", [False, True])
+    async def test_duplicate_call_id_has_one_effect_and_one_paired_receipt(self, conv_data, monkeypatch, conflict):
+        from agent.llm import ChatResult
+        from agent.llm.response_parsing import _parse_tool_calls
+        from agent.mind.execution import tool_execution as execution
+        from agent.mind.execution.reply_journal import ReplyToolJournal
+        from agent.mind.guardrails import GuardrailController
+        from core.entity import EntityRegistry
+        from core.tool_schema import extract_tool_params
+
+        counts = []
+
+        def counter(value: int) -> str:
+            counts.append(value)
+            return '{"ok":true}'
+
+        name = "test_batch_counter"
+        EntityRegistry.register_tool(name=name, func=counter, params=extract_tool_params(counter), group="tests")
+        monkeypatch.setattr(execution, "check_tool_permission", AsyncMock(return_value=None))
+        mind = SimpleNamespace(model_invoker=SimpleNamespace(get_context_length=lambda: 0),
+                               set_phase=lambda phase: None, memory_store=None)
+        raw = [{"id": key, "type": "function", "function": {"name": name, "arguments": args}} for key, args in
+               [("a", '{"value":1}'), ("a", '{ "value": 2 }' if conflict else '{ "value": 1 }'), ("b", '{"value":1}')]]
+        calls = _parse_tool_calls(raw)
+        chain = []
+        sqlite = conv_data.router.sqlite
+        try:
+            await execution.execute_tool_calls(mind, chain, ChatResult(content="", tool_calls=calls), calls, 0,
+                guardrail=GuardrailController(), available_tool_names={name}, journal=ReplyToolJournal(sqlite, "scope"))
+        finally:
+            EntityRegistry.unregister(name)
+        assert counts == ([1] if conflict else [1, 1])
+        assert [call["id"] for call in chain[0]["tool_calls"]] == ["a", "b"]
+        assert [message["tool_call_id"] for message in chain[1:]] == ["a", "b"]
+        assert ("CONFLICTING_TOOL_CALL_ID" in chain[1]["content"]) is conflict
+        assert [row["status"] for row in await sqlite.load_reply_tool_journal("scope")] == [
+            "blocked" if conflict else "ok", "ok"]
+
     @pytest.mark.parametrize("outcome", ["accepted", "interrupted", "denied", "pending_approval", "storage_error"])
     async def test_dispatch_and_receipt_share_a_durable_row(self, conv_data, monkeypatch, outcome):
         from agent.llm import ChatResult, ToolCall

@@ -54,10 +54,18 @@ from agent.workflow.spec import (
     spec_hash,
     topo_layers,
 )
+from agent.workflow.tool_receipts import await_tool_receipt, with_permission_notice
 from core.config import get_config_bool, get_config_int, register_configs_safe
+from core.conversation_scope import bind_scope, reset_scope
 from core.log import log
 from core.sanitizer import sanitize_text
-from core.tool_results import PresentedToolResult, extract_error_text, parse_tool_result_json, redact_tool_result
+from core.tool_results import (
+    PresentedToolResult,
+    extract_error_text,
+    parse_tool_result_json,
+    pending_task_ids,
+    redact_tool_result,
+)
 
 if TYPE_CHECKING:
     from agent.delegation.delegation_manager import DelegationManager
@@ -69,7 +77,7 @@ _TAG = "工作流"
 _INPUT_PREVIEW_CHARS = 600
 _RESULT_PREVIEW_CHARS = 2000
 _NODE_RESULT_PREVIEW_CHARS = 16_000
-_DISPATCH_EVIDENCE = {"pending": "not_recorded", "dispatched": "intent_only", "unknown": "unknown"}
+_DISPATCH_EVIDENCE = {"pending": "not_recorded", "dispatched": "intent_only", "accepted": "accepted", "unknown": "unknown"}
 _UPSTREAM_CONTEXT_CHARS = 2000
 _REPAIR_CONTEXT_CHARS = 4000
 # 失败重试的固定退避（秒）
@@ -188,10 +196,11 @@ class WorkflowEngine:
             await self._journal.create_run(
                 run_id, spec.name, canonical_spec(spec), spec_hash(spec), scope, resume_of,
             )
-            self._spawn(run_id, scope, spec.name)
+            task_id = await self._spawn(run_id, scope, spec.name)
             await self._journal.purge_expired(
                 get_config_int("workflow_retention_days", 30), protected_ids=self.running_ids())
             summary = self._run_summary(await self._journal.get_run(run_id))
+            summary.update(background=True, task_id=task_id)
         log(f"工作流已启动: {run_id} [{spec.name}] {len(spec.steps)} 步"
             + (f"（修订自 {resume_of}）" if resume_of else ""), tag=_TAG)
         return summary
@@ -210,8 +219,9 @@ class WorkflowEngine:
                 raise ValueError(f"仅停止的运行可续跑（当前 {run['status']}）；终态运行请修订启动新运行")
             if not await self._journal.reopen_run(run_id):
                 raise ValueError(f"续跑开账失败: {run_id}")
-            self._spawn(run_id, str(run["scope"]), str(run["name"]))
+            task_id = await self._spawn(run_id, str(run["scope"]), str(run["name"]))
             summary = self._run_summary(await self._journal.get_run(run_id))
+            summary.update(background=True, task_id=task_id)
         log(f"工作流续跑: {run_id} [{run['name']}]", tag=_TAG)
         return summary
 
@@ -246,12 +256,16 @@ class WorkflowEngine:
             if not task.done():
                 task.cancel()
 
-    def _spawn(self, run_id: str, scope: str, name: str) -> None:
+    async def _spawn(self, run_id: str, scope: str, name: str) -> str:
         state = _RunState(run_id=run_id, scope=scope, name=name,
                           loop=asyncio.get_running_loop())
         registry = self._background_tasks
         if registry is not None:
-            state.registry_id = registry.register(scope, "workflow", f"[{name}] 工作流运行")
+            try:
+                state.registry_id = registry.register(scope, "workflow", f"[{name}] 工作流运行")
+            except asyncio.CancelledError:
+                await self._journal.settle_run(run_id, wf_journal.STOPPED, stop_reason="user")
+                raise
             engine = self
 
             def _kill() -> bool:
@@ -267,15 +281,28 @@ class WorkflowEngine:
                 _ = task.exception()
 
         state.task.add_done_callback(_done)
+        return state.registry_id
 
     # ------------------------------------------------------------------
     # 执行循环
     # ------------------------------------------------------------------
 
     async def _execute_run(self, run_id: str) -> None:
+        from agent.mind.background.tasks import current_background_task_id
+        from agent.mind.scope_usage import bind_usage_scope, reset_usage_scope
         from agent.skills.execution import skill_execution
-        with skill_execution():
-            await self._execute_run_body(run_id)
+        state = self._runs[run_id]
+        scope = state.scope or "_global"
+        conversation = bind_scope(scope)
+        usage = bind_usage_scope(scope)
+        task_token = current_background_task_id.set(state.registry_id)
+        try:
+            with skill_execution():
+                await self._execute_run_body(run_id)
+        finally:
+            current_background_task_id.reset(task_token)
+            reset_usage_scope(usage)
+            reset_scope(conversation)
 
     async def _execute_run_body(self, run_id: str) -> None:
         state = self._runs.get(run_id)
@@ -455,6 +482,23 @@ class WorkflowEngine:
 
         # 旧摘要只用于原 run 的规格核验；修订复用要求完整依赖绑定。
         prior = existing.get(step.key)
+        imported = imports.get(step.key)
+        source_step = state.parent_steps.get(step.key)
+        same_tool = (source_step is not None and step.kind == source_step.kind == "tool"
+                     and input_digest(step_input(step, "")) == input_digest(step_input(source_step, "")))
+        source = prior or (imported if same_tool else None)
+        submission = None
+        if step.kind == "tool" and source is not None:
+            text = str(source.get("result_text") or "")
+            awaiting = source["dispatch_state"] == "accepted" or (
+                (source["status"] == NODE_COMPLETED or source["dispatch_state"] == "unknown") and step.completion == "result"
+                and pending_task_ids(parse_tool_result_json(text)) is not None)
+            if awaiting:
+                if not source["result_complete"] or (not prior and source["input_hash"] != input_hash):
+                    return await self._refuse_receipt(run_id, step, source, input_hash, input_json,
+                                                     "工具已受理，历史凭据或依赖不足以核验；请先核验实际结果",
+                                                     outcome_unknown=True)
+                submission = text
         if prior is not None:
             if prior["input_hash"] not in (input_hash, input_digest(input_desc)[:12]):
                 error = (f"重放偏移：步骤 {step.key} 的 journal 记录与规格推导不一致"
@@ -471,7 +515,7 @@ class WorkflowEngine:
                                                      "历史结果不完整或已脱敏，无法安全复用；请核验实际结果后修订运行",
                                                      outcome_unknown=step.kind == "tool")
                 cached_result = str(prior.get("result_text") or "")
-                if _gate_passes(cached_result):
+                if submission is None and _gate_passes(cached_result):
                     results[step.key] = cached_result
                     if prior.get("delegation_id"):
                         state.delegation_ids[step.key] = str(prior["delegation_id"])
@@ -480,19 +524,16 @@ class WorkflowEngine:
                     return _StepOutcome(status=NODE_COMPLETED, result=cached_result, cached=True,
                                         result_origin=receipt_origin(prior))
                 # 门控未过的历史轮：不当完成，换新 ordinal 进修复+重跑循环
-            elif prior["status"] == NODE_FAILED:
+            elif prior["status"] == NODE_FAILED and submission is None:
                 return _StepOutcome(status=NODE_FAILED,
                                     error=str(prior.get("error_text") or "历史失败（重放）"))
-            elif self._requires_effect_verification(step, prior):
+            elif submission is None and self._requires_effect_verification(step, prior):
                 return await self._refuse_receipt(run_id, step, prior, input_hash, input_json,
                                                  "工具已派发但结果未知，禁止自动重放；请先核验外部状态",
                                                  outcome_unknown=True)
 
         # 修订导入：父 run 同名步骤输入一致且门控可通过 → 成果直接入账（不重付费）
-        imported = imports.get(step.key)
-        source_step = state.parent_steps.get(step.key)
-        if imported is not None and source_step is not None and step.kind == source_step.kind == "tool" \
-                and input_digest(step_input(step, "")) == input_digest(step_input(source_step, "")) \
+        if submission is None and imported is not None and same_tool \
                 and self._requires_effect_verification(step, imported):
             return await self._refuse_receipt(run_id, step, imported, input_hash, input_json,
                                              "修订源工具结果未知，禁止重复执行；请先核验外部状态",
@@ -508,7 +549,7 @@ class WorkflowEngine:
             return await self._refuse_receipt(run_id, step, imported, input_hash, input_json,
                                              "旧格式修订回执缺少可核验的依赖来源，不能自动复用或重派；请先核验实际结果",
                                              outcome_unknown=step.kind == "tool")
-        if imported is not None and imported["status"] == NODE_COMPLETED and imported["input_hash"] == input_hash \
+        if submission is None and imported is not None and imported["status"] == NODE_COMPLETED and imported["input_hash"] == input_hash \
                 and _gate_passes(str(imported.get("result_text") or "")):
             ordinal = await self._journal.next_ordinal(run_id, step.key)
             await self._journal.admit_node(run_id, step.key, ordinal, step.kind,
@@ -551,7 +592,12 @@ class WorkflowEngine:
                     step.goal or f"{step.tool}({json.dumps(step.args, ensure_ascii=False)})",
                     200),
             })
-            outcome = await self._dispatch(run, step, state, existing, context, ordinal)
+            if submission is None:
+                outcome = await self._dispatch(run, step, state, existing, context, ordinal)
+            else:
+                outcome = await self._dispatch_tool(run, step, step.timeout, node=(run_id, step.key, ordinal),
+                                                    submission=submission)
+                submission = None
             if outcome.status == "cancelled":
                 # 节点行保持 running，派发事实保留，恢复时不能把取消当成回滚。
                 await self._emit_settled(run_id, step.key, ordinal, "cancelled",
@@ -812,50 +858,52 @@ class WorkflowEngine:
 
     async def _dispatch_tool(
             self, run: Dict[str, Any], step: WorkflowStepSpec, timeout: float = 0.0,
-            *, node: tuple[str, str, int] | None = None,
+            *, node: tuple[str, str, int] | None = None, submission: str | None = None,
     ) -> _StepOutcome:
-        started = False
-        sensitive_result = False
+        from core.entity import EntityRegistry
+
+        entity = EntityRegistry.get(step.tool)
+        sensitive = bool(entity and entity.meta.get("sensitive_result") is True)
+        started = submission is not None
         try:
-            async with asyncio.timeout(timeout if timeout > 0 else None):
-                async with self._slot():
-                    decision = await self._request_approval(step, run)
-                    if not decision.allowed:
-                        return _StepOutcome(status=NODE_FAILED, error=f"权限检查拒绝: {decision.reason}", retryable=False)
-                    from core.entity import EntityRegistry
-                    arguments = json.dumps(step.args, ensure_ascii=False)
-                    entity = EntityRegistry.get(step.tool)
-                    sensitive_result = bool(entity and entity.meta.get("sensitive_result") is True)
+            async with asyncio.timeout(timeout or None):
+                if submission is None:
+                    async with self._slot():
+                        decision = await self._request_approval(step, run)
+                        if not decision.allowed:
+                            return _StepOutcome(status=NODE_FAILED, error=f"权限检查拒绝: {decision.reason}", retryable=False)
+                        if node is not None:
+                            await self._journal.mark_dispatched(
+                                *node, replay_safe=bool(entity and entity.meta.get("replay_safe") is True))
+                        started = True
+                        raw = await EntityRegistry.execute_tool(step.tool, json.dumps(step.args, ensure_ascii=False))
+                        submission = with_permission_notice(raw, decision.notice)
+                parsed = parse_tool_result_json(submission)
+                ids = pending_task_ids(parsed)
+                result = submission
+                if isinstance(parsed, dict) and ids is not None and step.completion == "result":
                     if node is not None:
-                        await self._journal.mark_dispatched(
-                            *node, replay_safe=bool(entity and entity.meta.get("replay_safe") is True))
-                    started = True
-                    result_str = await EntityRegistry.execute_tool(step.tool, arguments)
+                        stored = redact_tool_result(submission, sensitive_result=sensitive)
+                        await self._journal.mark_accepted(*node, stored, complete=stored == submission)
+                    result = await await_tool_receipt(self._background_tasks, run.get("scope") or "_global", ids, parsed,
+                                                      sensitive=sensitive)
+                    parsed = parse_tool_result_json(result)
         except TimeoutError:
             detail = "操作结果未确认，请先核验" if started else "排队或权限检查未完成，工具尚未执行"
             return _StepOutcome(status=NODE_FAILED, error=f"步骤超时（{timeout:g}s），{detail}: {step.tool}",
+                                result=submission or "", sensitive_result=sensitive,
                                 retryable=not started, outcome_unknown=started)
-        parsed = parse_tool_result_json(result_str)
         unknown = isinstance(parsed, dict) and parsed.get("outcome") == "unknown"
         error = extract_error_text(parsed) or ("工具结果未确认" if unknown else "")
         if error:
-            retryable = isinstance(parsed, dict) and parsed.get("retryable") is not False \
-                and parsed.get("outcome") != "unknown"
-            return _StepOutcome(status=NODE_FAILED, error=error[:4000], result=result_str, retryable=retryable,
-                                outcome_unknown=unknown,
-                                sensitive_result=sensitive_result)
-        if decision.notice:
-            source_result = result_str
-            payload = parsed if isinstance(parsed, dict) else {"result": result_str}
-            payload["permission_notice"] = decision.notice
-            result_str = json.dumps(payload, ensure_ascii=False)
-            if isinstance(source_result, PresentedToolResult):
-                def acknowledge(visible: str) -> None:
-                    delivered = parse_tool_result_json(visible)
-                    text = delivered.get("result", "") if isinstance(delivered, dict) else ""
-                    source_result.acknowledge(visible if isinstance(parsed, dict) else text if isinstance(text, str) else "")
-                result_str = PresentedToolResult(result_str, acknowledge)
-        return _StepOutcome(status=NODE_COMPLETED, result=result_str, sensitive_result=sensitive_result)
+            retryable = isinstance(parsed, dict) and parsed.get("retryable") is not False and not unknown
+            return _StepOutcome(status=NODE_FAILED, error=error[:4000], result=submission if unknown else result,
+                                retryable=retryable, outcome_unknown=unknown, sensitive_result=sensitive)
+        if (step.completion == "result" and isinstance(parsed, dict) and parsed.get("mode") == "completed"
+                and parsed.get("completion_ready") is False):
+            return _StepOutcome(status=NODE_FAILED, error="委托已结束但未满足完成条件，请核验后续跑",
+                                result=result, retryable=False, sensitive_result=sensitive)
+        return _StepOutcome(status=NODE_COMPLETED, result=result, sensitive_result=sensitive)
 
     async def _request_approval(self, step: WorkflowStepSpec, run: Dict[str, Any]) -> ApprovalResult:
         """工具步骤使用与对话相同的规则和 AI 评审。"""
