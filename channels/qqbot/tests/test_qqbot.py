@@ -194,6 +194,47 @@ async def test_dispatch_retry_and_filters(bot: BotFixture, monkeypatch: pytest.M
     assert sink.await_count == 2
 
 
+@pytest.mark.parametrize(("required", "percent", "event", "addressed", "wakes"), [
+    (True, 0, "GROUP_MESSAGE_CREATE", False, False),
+    (True, 100, "GROUP_MESSAGE_CREATE", False, True),
+    (True, 0, "GROUP_AT_MESSAGE_CREATE", True, True),
+    (False, 0, "GROUP_MESSAGE_CREATE", False, True),
+    (False, 100, "GROUP_MESSAGE_CREATE", False, True),
+])
+async def test_group_history_and_wakeup(
+    bot: BotFixture, monkeypatch: pytest.MonkeyPatch, required: bool, percent: float,
+    event: str, addressed: bool, wakes: bool,
+) -> None:
+    channel, _ = bot
+    channel.config.require_mention = required
+    channel.config.unmentioned_trigger_percent = percent
+    sink = AsyncMock()
+    monkeypatch.setattr(channel, "on_message", sink)
+    payload = group_event(event)
+    await channel.dispatch(payload)
+    await channel.dispatch(payload)
+    sink.assert_awaited_once()
+    inbound = sink.await_args.args[0]
+    assert (inbound.is_to_me, inbound.trigger_mind) == (addressed, wakes)
+    assert QQBotConfig().intents & GATEWAY_INTENTS["chats"]
+
+
+@pytest.mark.parametrize(("kind", "lifetime"), [("c2c", 3600), ("group", 3600), ("channel", 300)])
+def test_passive_reply_expiry(monkeypatch: pytest.MonkeyPatch, kind: str, lifetime: int) -> None:
+    from channels.qqbot.send import Replies
+
+    replies = Replies()
+    target = Target(kind, "target")
+    now = 10000
+    monkeypatch.setattr("channels.qqbot.send.time.time", lambda: now)
+    replies.remember(target.address, "m", now - lifetime + 1)
+    with tool_request(target.scope, message_id="m"):
+        assert replies.anchor(target, None) == "m"
+        now += 1
+        with pytest.raises(ValueError, match="被动回复窗口"):
+            replies.anchor(target, None)
+
+
 async def test_token_single_flight_401_refresh_and_ambiguous_write() -> None:
     tokens, writes = 0, 0
 

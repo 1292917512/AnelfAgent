@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from agent.channel.schemas import ChannelType, MessageKind
 from channels.wcauto.adapter import WcautoChannel
 from channels.wcauto.bridge.wcauto_bridge import protocol
@@ -100,6 +102,14 @@ class TestMessageFlow:
         msg = ch._captured[0]
         assert msg.channel.channel_type == ChannelType.GROUP
         assert msg.trigger_mind is False  # 入库不唤醒
+
+    @pytest.mark.parametrize(("required", "percent", "wakes"), [(True, 0, False), (True, 100, True), (False, 0, True)])
+    async def test_unmentioned_media_follows_wakeup(self, required: bool, percent: int, wakes: bool) -> None:
+        ch = _channel(require_mention=required, unmentioned_trigger_percent=percent)
+        await ch._on_bridge_event(_msg_event(username="g@chatroom", is_group=True, type="图片", content=""))
+        [msg] = ch._captured
+        assert not msg.is_to_me and msg.trigger_mind == wakes
+        assert bool(ch._transport.rpc_calls) == wakes
 
     async def test_group_mentioned_triggers(self) -> None:
         ch = _channel(require_mention=True)

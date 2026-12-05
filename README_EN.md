@@ -240,7 +240,7 @@ Context is layered by change frequency: stable instructions and history retain t
 | **WeChat `weixin`** | iLink Bot API, QR login, no public webhook; [guide](channels/weixin/README.md) |
 | **Personal WeChat `wcauto`** | Windows desktop bridge, private / group messages, media, and Moments; separate bridge runtime and write-operation switches; [guide](channels/wcauto/README.md) |
 | **Feishu (Lark)** | WebSocket events; separate [Feishu ACP task delegation](docs/feishu-task-binding.md) |
-| **Telegram** | Bot API long polling / webhook |
+| **Telegram** | Bot API long polling |
 | **GitHub** | Repository polling or webhooks, priority wakeups and aggregation, with AI queries and writeback; [guide](channels/github/README.md) |
 | **AcFun** | Danmaku and private messages |
 | **Minecraft** | Mineflayer MCP companion and game tasks; source and installed runtime are managed separately; [guide](channels/minecraft/README.md) |

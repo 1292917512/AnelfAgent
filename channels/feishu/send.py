@@ -31,7 +31,7 @@ from lark_oapi.api.im.v1 import (
     ReplyMessageRequestBody,
 )
 
-from .errors import raise_for_fail
+from .errors import raise_for_fail, to_error_json
 from .helpers import chunk_text, looks_like_markdown, parse_message_content
 from .media import upload_file, upload_image
 
@@ -67,18 +67,24 @@ async def send_text(
     message_ids: List[str] = []
     for i, chunk in enumerate(chunks):
         attach_reply = bool(reply_to) and _should_attach_reply(reply_to_mode, i)
-        if use_post:
-            result = await send_post(
-                client, chat_id, chunk,
-                reply_to=reply_to if attach_reply else None,
-                reply_in_thread=reply_in_thread,
-            )
-        elif attach_reply and reply_to:
-            result = await _reply_message(
-                client, reply_to, chunk, reply_in_thread=reply_in_thread,
-            )
-        else:
-            result = await _create_message(client, chat_id, "text", json.dumps({"text": chunk}))
+        try:
+            if use_post:
+                result = await send_post(
+                    client, chat_id, chunk,
+                    reply_to=reply_to if attach_reply else None,
+                    reply_in_thread=reply_in_thread,
+                )
+            elif attach_reply and reply_to:
+                result = await _reply_message(
+                    client, reply_to, chunk, reply_in_thread=reply_in_thread,
+                )
+            else:
+                result = await _create_message(client, chat_id, "text", json.dumps({"text": chunk}))
+        except Exception as exc:
+            if not message_ids:
+                raise
+            return {**json.loads(to_error_json(exc, "发送消息")), "message_id": message_ids[0],
+                    "message_ids": message_ids, "chat_id": chat_id}
         mid = result.get("message_id", "")
         if mid:
             message_ids.append(mid)

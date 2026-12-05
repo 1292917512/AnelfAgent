@@ -154,9 +154,10 @@ class Mind:
                     and bool(getattr(anything, "trigger_mind", True))
                     and self._reflecting
                     and isinstance(anything, EverythingGroup)
+                    and anything.message_kind != "chat"
                     and not bool(getattr(anything, "to_me", False))
             ):
-                log(f"反思中忽略非 @ 群消息: {anything.entity_scope}", "DEBUG", tag="思维")
+                log(f"反思中忽略未指向机器人的群事件: {anything.entity_scope}", "DEBUG", tag="思维")
             if should_enqueue:
                 # 外部消息入队时重置自动续轮退避。
                 self._auto_cycle_retry = 0

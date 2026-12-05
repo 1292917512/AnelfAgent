@@ -19,16 +19,16 @@ class TelegramSendError(RuntimeError):
         self.recoverable = recoverable
 
 
-def is_recoverable_error(exc: BaseException) -> bool:
-    """网络超时、连接重置、429 等可恢复错误。"""
-    msg = str(exc).lower()
-    if is_rate_limited(exc):
-        return True
-    recoverable_keywords = (
-        "timeout", "timed out", "connection reset", "connection refused",
-        "temporary failure", "server error", "502", "503", "504",
-    )
-    return any(k in msg for k in recoverable_keywords)
+def _failed_before_send(exc: BaseException) -> bool:
+    """连接建立和连接池等待失败时，请求尚未写入平台。"""
+    import httpx
+
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+            return True
+        cause = cause.__cause__
+    return False
 
 
 def is_rate_limited(exc: BaseException) -> bool:
@@ -50,11 +50,6 @@ def get_retry_after(exc: BaseException) -> float:
     except (ImportError, AttributeError):
         log("get_retry_after 异常已忽略", "DEBUG")
     return 5.0
-
-
-def is_thread_not_found(exc: BaseException) -> bool:
-    msg = str(exc).lower()
-    return "thread not found" in msg or "message_thread_id" in msg
 
 
 def is_html_parse_error(exc: BaseException) -> bool:
@@ -95,12 +90,12 @@ async def with_retry(
             return await fn(*args, **kwargs)
         except Exception as exc:
             last_exc = exc
-            if is_rate_limited(exc):
+            if is_rate_limited(exc) and attempt < max_attempts:
                 wait = get_retry_after(exc)
                 log(f"{label}: 速率限制，等待 {wait}s (attempt {attempt}/{max_attempts})", "WARNING")
                 await asyncio.sleep(wait)
                 continue
-            if is_recoverable_error(exc) and attempt < max_attempts:
+            if _failed_before_send(exc) and attempt < max_attempts:
                 delay = min(2 ** attempt, 16)
                 log(f"{label}: 可恢复错误，{delay}s 后重试 (attempt {attempt}/{max_attempts}): {exc}", "WARNING")
                 await asyncio.sleep(delay)

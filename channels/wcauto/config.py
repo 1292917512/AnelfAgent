@@ -11,13 +11,10 @@ from typing import Literal
 
 from pydantic import Field, field_validator
 
-from agent.channel.base import ChannelConfig
-
-_PASSWORD = {"value_type": "password"}
-_URL = {"value_type": "url"}
+from agent.channel.group_trigger import GroupMentionConfig
 
 
-class WcautoConfig(ChannelConfig):
+class WcautoConfig(GroupMentionConfig):
     """wcauto 频道配置（微信个人号，经 Windows 桥远程对接）。"""
 
     enabled: bool = Field(default=False, description="是否启用 wcauto 频道")
@@ -26,10 +23,10 @@ class WcautoConfig(ChannelConfig):
     ws_url: str = Field(
         default="ws://127.0.0.1:8655/wcauto/ws",
         description="Windows 桥 WS 地址（桥部署见频道 docs/deployment-windows.md）",
-        json_schema_extra=_URL)
+        json_schema_extra={"value_type": "url"})
     access_token: str = Field(
         default="", description="访问令牌（与桥 wcauto_bridge.json 的 token 一致）",
-        json_schema_extra=_PASSWORD)
+        json_schema_extra={"value_type": "password"})
     reconnect_interval: int = Field(default=5, description="断线重连间隔（秒）")
     max_reconnect_attempts: int = Field(
         default=0, description="最大重连次数（0 = 无限重试）")
@@ -47,7 +44,7 @@ class WcautoConfig(ChannelConfig):
         default="", description="群聊白名单（逗号分隔群 wxid 或群名）")
     require_mention: bool = Field(
         default=True,
-        description="群聊中是否需要 @ 我才激活思考（私聊不受影响，所有消息仍会记录到对话历史）")
+        description="群聊按 @ 和未提及触发概率唤醒。关闭时每条已接收的普通群消息均可唤醒")
     self_names: str = Field(
         default="",
         description="额外的「我」的称呼（逗号分隔；群文本中出现 @这些名字 视为@我，"
@@ -63,13 +60,13 @@ class WcautoConfig(ChannelConfig):
 
     # ---- 入站媒体 ----
     auto_download_image: bool = Field(
-        default=True, description="私聊/@我 时自动下载图片到 workspace/uploads/")
+        default=True, description="触发思考时自动下载图片到 workspace/uploads/")
     auto_download_voice: bool = Field(
-        default=True, description="私聊/@我 时自动下载语音（SILK 原始格式）")
+        default=True, description="触发思考时自动下载语音（SILK 原始格式）")
     auto_download_file: bool = Field(
-        default=False, description="私聊/@我 时自动下载文件附件")
+        default=False, description="触发思考时自动下载文件附件")
     auto_download_video: bool = Field(
-        default=False, description="私聊/@我 时自动下载视频")
+        default=False, description="触发思考时自动下载视频")
 
     # ---- 差异化能力 ----
     recall_notify: bool = Field(

@@ -22,6 +22,12 @@
 CLI 频道使用相同的配置模型与发现机制；`python -m channels.cli` 启用终端交互并关闭 WebUI，
 其他已启用频道仍按配置启动。在普通服务中启用 CLI 只提供终端文本输出，不自动读取标准输入。
 
+### 群消息接收与思考触发
+
+支持 `require_mention` 的频道分别保存自己的策略。通过订阅、白名单、去重和自身消息过滤的普通群消息进入历史。关闭提及要求时，每条普通群消息均可唤醒 Mind。开启时，直接 @ 机器人始终唤醒，普通消息按照 `unmentioned_trigger_percent`（0–100，支持小数，默认 0）抽取。随机命中保持原有提及标记，重投同一条消息得到相同决定。私聊、按钮、公告、系统通知和频道自身处理的命令沿用各自规则。
+
+Telegram 群消息的可见性取决于平台隐私设置，飞书取决于机器人权限，QQ 群的全量接收需要在开放平台开启。配置中心只限制本地触发方式。[QQ 全量群消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html) · [Telegram 群消息可见性](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get) · [飞书接收消息](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive.md)
+
 ### 运行时重载
 
 频道卡片的「重载」调用 `POST /api/adapters/{id}/reload`，按真实目录定向更新适配器、

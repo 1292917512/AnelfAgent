@@ -80,6 +80,27 @@ class TestHandleMessageEvent:
         assert msg.trigger_mind is False
         assert msg.content == "你好"
 
+    def test_unmentioned_message_in_thread_can_wake_without_becoming_a_mention(self) -> None:
+        data = _make_event(f"m_thread_{time.time_ns()}")
+        data.event.message.thread_id = "omt_123"
+
+        async def scenario() -> None:
+            from unittest.mock import AsyncMock
+
+            from channels.feishu.adapter import FeishuChannel
+
+            channel = FeishuChannel()
+            sink = AsyncMock()
+            channel.on_message = sink
+            await _handle_message_event(data, client=None, bot_open_id="ou_bot", require_mention=True,
+                                        unmentioned_trigger_percent=100, on_message=channel._on_chat_message)
+            sink.assert_awaited_once()
+            msg = sink.await_args.args[0]
+            assert (msg.session_id, msg.trigger_mind, msg.is_to_me) == ("thread:omt_123", True, False)
+            assert channel._reply_options("oc_chat1", {"session_id": msg.session_id}) == (msg.message_id, True)
+
+        asyncio.run(scenario())
+
     def test_group_with_mention_triggered_and_tagged(self) -> None:
         data = _make_event(
             f"m2_{time.time_ns()}",

@@ -200,7 +200,7 @@ def _chat(event: str, data: dict[str, Any], self_id: str, require_mention: bool,
         nonlocal to_me
         uid = match[1] or match[2]
         info = mentions.get(uid, {})
-        if uid == self_id or info.get("is_you"):
+        if uid != "all" and (uid == self_id or info.get("is_you") and info.get("scope") != "all"):
             to_me = True
             return ""
         return "@" + str(info.get("username") or uid)

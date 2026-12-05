@@ -30,8 +30,9 @@ def captured(channel, monkeypatch):
     """捕获 _broadcast/_broadcast_scoped 的出帧。"""
     frames: list = []
 
-    async def _bcast(event: str, data: dict) -> None:
+    async def _bcast(event: str, data: dict) -> int:
         frames.append({"event": event, **data})
+        return realtime_hub.publish(frames[-1], count_kind="web")
 
     monkeypatch.setattr(WebUIChannel, "_broadcast", staticmethod(_bcast))
     return frames

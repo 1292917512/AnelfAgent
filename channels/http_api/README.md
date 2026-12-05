@@ -28,7 +28,8 @@
 | `public_base_url` | 空 | 外部基址，如 `https://agent.example.com/gateway`，供 AI 与文档使用 |
 | `cors_origins` | `[]` | 允许跨域的可信浏览器来源 |
 | `reply_timeout` | `60` | 同步答复等待秒数 |
-| `callback_url` / `callback_token` | 空 | 默认 webhook 及其 Bearer 令牌 |
+| `require_mention` / `unmentioned_trigger_percent` | false / 0 | 群聊接入方用 `to_me` 表示是否指向机器人。开启提及模式后，普通消息按配置百分比触发思考。仅记录的同步请求直接返回 `accepted` |
+| `callback_url` / `callback_token` | 空 | 默认 webhook 及该地址专用的 Bearer 令牌。其他会话回调地址不会携带此令牌 |
 | `callback_timeout` | `10` | 回调超时秒数 |
 | `stream_queue_size` / `max_stream_subscribers` | `256` / `128` | SSE 缓冲帧数与订阅上限 |
 | `max_connections` / `sdk_concurrency` | `256` / `8` | HTTP 连接/任务与 SDK 调用上限；超载返回 503 |

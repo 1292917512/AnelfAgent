@@ -68,19 +68,16 @@ uv run python scripts/weixin_setup.py
 - 会话连续性：`context_token` 落盘，重启后回复不中断；
   会话过期（-14）自动去掉 token 降级重发一次
 - 「正在输入」提示（typing ticket 600s TTL，自动刷新）
-- 消息去重：消息 ID + 内容指纹二级去重（5 分钟窗口）
+- 消息去重：按账号、会话、发送人和平台消息标识去重（5 分钟窗口）。优先取 `message_id`，其次取 `client_id` 或 `seq`。两次发送相同的文字，只要标识不同就分别接收
 - 健壮性：长轮询 35s 超时视为空响应、2s/30s 阶梯退避、
-  会话过期暂停 10 分钟、限频熔断（30s）、游标即时落盘
+  会话过期暂停 10 分钟、限频熔断（30s）。逐页等待本地受理后按顺序保存游标，连续文本可以跨页合批
 - 访问策略：私聊/群聊独立 open/allowlist/disabled
 
 ## 限制（iLink bot 身份）
 
-扫码登录后连接的是 **iLink bot 身份**（如 `...@im.bot`），不是普通个人号：
+扫码登录后连接的是 **iLink bot 身份**（如 `...@im.bot`）。私聊发给此机器人账号。
 
-- 大多数情况下**只有发给 iLink bot 的私聊能可靠工作**；
-- bot 通常无法被拉入普通微信群，iLink 一般也不推送群事件，
-  @个人号 ≠ @bot。群策略设为非 `disabled` 时启动会记录 WARNING；
-  若群消息不到达，**限制在 iLink 侧而非本频道**；
+- 腾讯客户端协议定义了可选的 `group_id`。账号实际可见的群消息由服务端下发，本地收到后按 `group_policy` 接收。默认关闭群接收；设为 `allowlist` 时还要填写群 ID。[腾讯 iLink 协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md)
 - 同一个 token 只允许一个网关在跑（多开请先停掉另一个实例）；
 - 会话过期后需重新运行 `scripts/weixin_setup.py` 扫码。
 
@@ -91,7 +88,8 @@ uv run python scripts/weixin_setup.py
 | 启动报缺 cryptography | `uv sync` |
 | 启动报缺 account_id/token | 重跑 `scripts/weixin_setup.py` |
 | 日志反复「会话已过期」 | 重新扫码登录 |
-| 消息没反应 | 检查 `dm_policy` / 白名单；确认消息是发给 iLink bot 的私聊 |
+| 私聊没反应 | 确认消息发给 iLink bot，检查 `dm_policy` 和私聊白名单 |
+| 看不到群消息 | 检查 `group_policy`、群白名单及该机器人账号的轮询结果是否包含群事件 |
 | 图片显示灰图 | 不会发生在本实现（aes_key 已按 base64(hex) 发送）；若出现请提 issue |
 
 ## 目录结构

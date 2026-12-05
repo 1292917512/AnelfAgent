@@ -8,6 +8,7 @@
   "verification_token": "",
   "webhook_port": 9321,
   "require_mention": true,
+  "unmentioned_trigger_percent": 0,
   "reply_to_mode": "first",
   "reply_in_thread": false,
   "markdown_render": true,

@@ -64,14 +64,20 @@ async def deliver_reply(
             pm = "HTML" if parse_mode == "html" else None
             first_chunk_markup = reply_markup if i == 0 else None
 
-            msg_id = await tg_send.send_text(
-                bot, chat_id, text,
-                parse_mode=pm,
-                reply_to_message_id=r2id,
-                thread=thread,
-                reply_markup=first_chunk_markup,
-                link_preview=link_preview,
-            )
+            try:
+                msg_id = await tg_send.send_text(
+                    bot, chat_id, text,
+                    parse_mode=pm,
+                    reply_to_message_id=r2id,
+                    thread=thread,
+                    reply_markup=first_chunk_markup,
+                    link_preview=link_preview,
+                )
+            except Exception as exc:
+                if not result.message_ids:
+                    raise
+                result.error = str(exc) or type(exc).__name__
+                return result
             result.message_ids.append(msg_id)
             result.delivered = True
             if r2id and not has_replied:

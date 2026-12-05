@@ -2,6 +2,8 @@
 
 继承 BaseChannel，声明完整能力集，每个能力方法自动注册为 EntityRegistry 工具。
 长轮询模式，在独立线程中运行自己的 asyncio 事件循环。
+模型通过独立的话题历史收到文本和媒体，每条消息按原有内容计量。
+话题路由和群聊触发策略不改变提示词稳定前缀。
 """
 
 from __future__ import annotations
@@ -10,7 +12,8 @@ import asyncio
 import threading
 import time
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Set
+from collections.abc import Coroutine
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Set, TypeVar
 
 from agent.channel.base import BaseChannel, ChannelMetadata
 from agent.channel.channel_types import ChannelCapability, ChannelStatus, _err, _ok
@@ -30,12 +33,14 @@ from core.sanitizer import sanitize_text
 
 from .config import TelegramConfig
 from .delivery import deliver_reply
+from .helpers import build_thread_params, outbound_thread
 
 if TYPE_CHECKING:
     from telegram.request import HTTPXRequest
 
 
 _STARTUP_TIMEOUT = 30.0
+_Return = TypeVar("_Return")
 
 
 class TelegramAdapter(BaseChannel[TelegramConfig]):
@@ -97,7 +102,6 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             ChannelCapability.UNPIN_MESSAGE,
             # 信息查询
             ChannelCapability.GET_CHAT_INFO,
-            ChannelCapability.GET_CHAT_MEMBERS,
             ChannelCapability.GET_CHAT_ADMINS,
             ChannelCapability.LIST_KNOWN_CHATS,
             # 群管理
@@ -108,7 +112,6 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             # 高级
             ChannelCapability.REPLY_TO,
             ChannelCapability.INLINE_KEYBOARD,
-            ChannelCapability.STREAMING,
         }
 
     def get_status_info(self) -> Dict[str, Any]:
@@ -182,15 +185,13 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
         self._requests = (request, polling_request)
         self._app = (Application.builder().token(token)
                      .request(request).get_updates_request(polling_request).build())
-        self._app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, self._on_message))
-        self._app.add_handler(MessageHandler(filters.COMMAND, self._on_command))
+        incoming = filters.UpdateType.MESSAGE
+        self._app.add_handler(MessageHandler(incoming & ~filters.COMMAND, self._on_message))
+        self._app.add_handler(MessageHandler(incoming & filters.COMMAND, self._on_command))
         self._app.add_handler(CallbackQueryHandler(self._on_callback_query))
 
-        try:
-            self._app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, self._on_edited_message))
-            self._app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, self._on_channel_post))
-        except (AttributeError, TypeError):
-            log("start 异常已忽略", "DEBUG")
+        self._app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, self._on_edited_message))
+        self._app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, self._on_channel_post))
 
         self._ready.clear()
         self._stop_requested.clear()
@@ -308,9 +309,9 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             await app.updater.start_polling(
                 allowed_updates=[
                     "message", "edited_message", "channel_post",
-                    "callback_query", "message_reaction",
+                    "callback_query",
                 ],
-                drop_pending_updates=True, bootstrap_retries=0,
+                drop_pending_updates=False, bootstrap_retries=0,
             )
             self._started = True
             self._ready.set()
@@ -369,13 +370,14 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             raise RuntimeError("Telegram 频道尚未启动或已停止")
         return self._app
 
-    async def _run_in_tg_loop(self, coro: Any) -> Any:
+    async def _run_in_tg_loop(self, coro: Coroutine[Any, Any, _Return]) -> _Return:
         """在 Telegram 事件循环中执行协程（跨线程非阻塞）。
 
         从主循环调用时，使用 asyncio.wrap_future 将 concurrent.futures.Future
         转为可 await 的 asyncio.Future，避免 future.result() 阻塞主事件循环线程。
         """
-        if not self._app or not self._tg_loop:
+        if not self._app or not self._tg_loop or not self._tg_loop.is_running():
+            coro.close()
             raise RuntimeError("Telegram 频道未就绪")
         try:
             running = asyncio.get_running_loop()
@@ -383,7 +385,11 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             running = None
         if running is self._tg_loop:
             return await coro
-        fut = asyncio.run_coroutine_threadsafe(coro, self._tg_loop)
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, self._tg_loop)
+        except RuntimeError:
+            coro.close()
+            raise
         return await asyncio.wrap_future(fut)
 
     # ------------------------------------------------------------------
@@ -401,10 +407,11 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
         try:
             async def _do():
                 from . import send as tg_send
-                await tg_send.send_chat_action(self._require_app().bot, chat_id, "typing")
+                thread = outbound_thread(kwargs)
+                await tg_send.send_chat_action(self._require_app().bot, chat_id, "typing", thread=thread)
                 return await deliver_reply(
                     self._require_app().bot, chat_id, text,
-                    reply_to=reply_to,
+                    reply_to=reply_to, thread=thread, buttons=kwargs.get("buttons"),
                     reply_to_mode=reply_to_mode,
                     parse_mode=parse_mode,
                     text_limit=text_limit,
@@ -412,10 +419,16 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
                 )
 
             result = await self._run_in_tg_loop(_do())
+            if result.error:
+                return _err(result.error, {"message_ids": result.message_ids})
             return _ok({"message_ids": result.message_ids, "chat_id": chat_id})
         except Exception as exc:
             log(f"Telegram send_text 失败: {exc}", "ERROR")
             return _err(_fmt_exc(exc))
+
+    def _media_options(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        reply_to = kwargs.get("reply_to") if self.config.reply_to_mode != "off" else None
+        return {"thread": outbound_thread(kwargs), "reply_to_message_id": int(reply_to) if reply_to else None}
 
     async def send_photo(self, chat_id: str, photo: str, caption: str = "", **kwargs: Any) -> str:
         """通过 Telegram 发送图片。"""
@@ -424,6 +437,7 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
                 from . import send as tg_send
                 msg_id = await tg_send.send_photo(
                     self._require_app().bot, chat_id, photo, caption=caption,
+                    **self._media_options(kwargs),
                 )
                 return msg_id
 
@@ -437,7 +451,9 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
         try:
             async def _do():
                 from . import send as tg_send
-                return await tg_send.send_video(self._require_app().bot, chat_id, video, caption=caption)
+                return await tg_send.send_video(
+                    self._require_app().bot, chat_id, video, caption=caption, **self._media_options(kwargs),
+                )
 
             msg_id = await self._run_in_tg_loop(_do())
             return _ok({"message_id": msg_id, "chat_id": chat_id})
@@ -449,7 +465,9 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
         try:
             async def _do():
                 from . import send as tg_send
-                return await tg_send.send_audio(self._require_app().bot, chat_id, audio, caption=caption)
+                return await tg_send.send_audio(
+                    self._require_app().bot, chat_id, audio, caption=caption, **self._media_options(kwargs),
+                )
 
             msg_id = await self._run_in_tg_loop(_do())
             return _ok({"message_id": msg_id, "chat_id": chat_id})
@@ -461,7 +479,9 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
         try:
             async def _do():
                 from . import send as tg_send
-                return await tg_send.send_voice(self._require_app().bot, chat_id, voice)
+                return await tg_send.send_voice(
+                    self._require_app().bot, chat_id, voice, caption=caption, **self._media_options(kwargs),
+                )
 
             msg_id = await self._run_in_tg_loop(_do())
             return _ok({"message_id": msg_id, "chat_id": chat_id})
@@ -473,7 +493,9 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
         try:
             async def _do():
                 from . import send as tg_send
-                return await tg_send.send_file(self._require_app().bot, chat_id, file_path, caption=caption)
+                return await tg_send.send_file(
+                    self._require_app().bot, chat_id, file_path, caption=caption, **self._media_options(kwargs),
+                )
 
             msg_id = await self._run_in_tg_loop(_do())
             return _ok({"message_id": msg_id, "chat_id": chat_id})
@@ -488,6 +510,7 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
                 from . import send as tg_send
                 return await tg_send.send_location(
                     self._require_app().bot, chat_id, float(latitude), float(longitude),
+                    **self._media_options(kwargs),
                 )
 
             msg_id = await self._run_in_tg_loop(_do())
@@ -501,7 +524,9 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
         try:
             async def _do():
                 from . import send as tg_send
-                return await tg_send.send_animation(self._require_app().bot, chat_id, animation, caption=caption)
+                return await tg_send.send_animation(
+                    self._require_app().bot, chat_id, animation, caption=caption, **self._media_options(kwargs),
+                )
 
             msg_id = await self._run_in_tg_loop(_do())
             return _ok({"message_id": msg_id, "chat_id": chat_id})
@@ -519,7 +544,9 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
                 )
 
             ok = await self._run_in_tg_loop(_do())
-            return _ok({"edited": ok, "chat_id": chat_id, "message_id": message_id})
+            if not ok:
+                return _err("Telegram 未确认编辑消息")
+            return _ok({"edited": True, "chat_id": chat_id, "message_id": message_id})
         except Exception as exc:
             return _err(_fmt_exc(exc))
 
@@ -532,7 +559,9 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
                 return await tg_send.delete_message(self._require_app().bot, chat_id, int(message_id))
 
             ok = await self._run_in_tg_loop(_do())
-            return _ok({"deleted": ok, "chat_id": chat_id, "message_id": message_id})
+            if not ok:
+                return _err("Telegram 未确认删除消息")
+            return _ok({"deleted": True, "chat_id": chat_id, "message_id": message_id})
         except Exception as exc:
             return _err(_fmt_exc(exc))
 
@@ -545,7 +574,8 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
         """通过 Telegram 发送联系人名片。"""
         try:
             async def _do():
-                params = {"chat_id": chat_id, "phone_number": phone, "first_name": first_name}
+                params = {"chat_id": chat_id, "phone_number": phone, "first_name": first_name,
+                          **build_thread_params(outbound_thread(kwargs))}
                 if last_name:
                     params["last_name"] = last_name
                 msg = await self._require_app().bot.send_contact(**params)
@@ -563,7 +593,9 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             if len(opts) < 2:
                 return _err("投票至少需要 2 个选项，用竖线分隔")
             async def _do():
-                msg = await self._require_app().bot.send_poll(chat_id=chat_id, question=question, options=opts)
+                msg = await self._require_app().bot.send_poll(
+                    chat_id=chat_id, question=question, options=opts, **build_thread_params(outbound_thread(kwargs)),
+                )
                 return msg.message_id
             msg_id = await self._run_in_tg_loop(_do())
             return _ok({"message_id": msg_id, "chat_id": chat_id})
@@ -577,6 +609,7 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             async def _do():
                 msg = await self._require_app().bot.forward_message(
                     chat_id=chat_id, from_chat_id=from_chat_id, message_id=int(message_id),
+                    **build_thread_params(outbound_thread(kwargs)),
                 )
                 return msg.message_id
             msg_id = await self._run_in_tg_loop(_do())
@@ -632,15 +665,6 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             return _ok(info)
         except Exception as exc:
             return _err(_fmt_exc(exc))
-
-    @channel_tool(description="获取群成员列表（Telegram Bot API 限制，仅返回不可用提示）")
-    async def get_chat_members(self, chat_id: str, **kwargs: Any) -> str:
-        return _err(
-            "Telegram Bot API 不支持直接获取完整成员列表。"
-            "可以用 get_chat_admins 获取管理员列表，"
-            "或用 get_chat_info 获取成员总数。"
-            "Bot 只能看到与它交互过的用户。"
-        )
 
     @channel_tool()
     async def get_chat_admins(self, chat_id: str, **kwargs: Any) -> str:
@@ -750,6 +774,7 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             update, context,
             bot_username=self._bot_username,
             require_mention=require_mention,
+            unmentioned_trigger_percent=self.config.unmentioned_trigger_percent,
             on_message=self.on_message,
         )
 
@@ -774,6 +799,7 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             update, context,
             bot_username=self._bot_username,
             require_mention=require_mention,
+            unmentioned_trigger_percent=self.config.unmentioned_trigger_percent,
             on_message=self.on_message,
         )
 

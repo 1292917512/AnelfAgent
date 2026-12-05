@@ -1,4 +1,6 @@
 {
+  "require_mention": false,
+  "unmentioned_trigger_percent": 0,
   "enabled": true,
   "host": "127.0.0.1",
   "port": 8091,

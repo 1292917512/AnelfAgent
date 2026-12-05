@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+from collections.abc import AsyncIterator
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -485,18 +488,30 @@ def _make_started_channel(**cfg_overrides):
 
 
 class TestSendTextPipeline:
+    async def test_late_text_chunk_failure_keeps_first_client_id(self, monkeypatch) -> None:
+        from agent.channel.schemas import AdapterChannel, SendRequest, SendSegment
+
+        ch = _make_started_channel(send_chunk_delay_seconds=0)
+        monkeypatch.setattr(ch, "MAX_MESSAGE_LENGTH", 12)
+        monkeypatch.setattr(ch, "stop_typing", AsyncMock())
+        send = AsyncMock(side_effect=[None, RuntimeError("busy")])
+        monkeypatch.setattr(ch, "_send_text_chunk", send)
+        result = await ch.forward_message(SendRequest(adapter_key="weixin", channel=AdapterChannel(channel_id="user1"),
+                                                      segments=[SendSegment(content="sentence " * 8)]))
+        assert not result.success and result.message_ids == [send.await_args_list[0].kwargs["client_id"]]
+
     async def test_unsupported_segment_reports_partial_delivery(self, monkeypatch):
         from agent.channel.schemas import AdapterChannel, SendRequest, SendSegment
 
         ch = _make_started_channel()
 
-        async def sent_text(chat_id: str, content: str) -> str:
-            return "mid-text"
+        async def sent_text(chat_id: str, content: str) -> AsyncIterator[str]:
+            yield "mid-text"
 
         async def stop_typing(chat_id: str) -> None:
             return None
 
-        monkeypatch.setattr(ch, "_send_text", sent_text)
+        monkeypatch.setattr(ch, "_send_text_chunks", sent_text)
         monkeypatch.setattr(ch, "stop_typing", stop_typing)
         resp = await ch.forward_message(SendRequest(
             adapter_key="weixin",
@@ -659,6 +674,39 @@ class TestInboundPipeline:
         assert msg.is_to_me is True
         # 入站 context_token 已存
         assert ch._token_store.get("bot@im.bot", "user1") == "ctx-new"
+
+    async def test_official_group_id_and_distinct_same_text(self, monkeypatch):
+        ch, dispatched = self._prepare(monkeypatch, group_policy="open")
+        first = _inbound_msg(group_id="group-x")
+        next_message = {**first, "message_id": "mid-2"}
+        receipts = await ch._stage_page([first, next_message, first])
+        await asyncio.gather(*receipts)
+        [msg] = dispatched
+        assert msg.channel.channel_id == "group-x" and msg.channel.channel_type.value == "group"
+        assert msg.content == "在吗\n在吗"
+        assert ch._token_store.get("bot@im.bot", "group-x") == "ctx-new"
+
+    async def test_cursor_waits_for_acceptance_and_failed_page_can_replay(self, monkeypatch):
+        ch, _ = self._prepare(monkeypatch)
+        saved = []
+        monkeypatch.setattr("channels.weixin.adapter.save_sync_buf", lambda _, cursor: saved.append(cursor))
+        sink = AsyncMock(side_effect=[RuntimeError("busy"), None])
+        monkeypatch.setattr(ch, "on_message", sink)
+        queue = asyncio.Queue()
+        message = _inbound_msg()
+        await queue.put(("next", await ch._stage_page([message])))
+        with pytest.raises(RuntimeError, match="busy"):
+            await ch._commit_pages(queue)
+        assert not saved
+        receipts = await ch._stage_page([message])
+        await queue.put(("next", receipts))
+        writer = asyncio.create_task(ch._commit_pages(queue))
+        await asyncio.wait_for(asyncio.gather(*receipts), timeout=2)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert saved == ["next"] and sink.await_count == 2
+        writer.cancel()
+        await asyncio.gather(writer, return_exceptions=True)
 
     async def test_self_message_skipped(self, monkeypatch):
         ch, dispatched = self._prepare(monkeypatch)

@@ -69,7 +69,7 @@ class TestGroupMessage:
                                   require_mention=False)
         assert msg is not None
         assert msg.channel.channel_type == ChannelType.GROUP
-        assert msg.is_to_me is True
+        assert not msg.is_to_me and msg.trigger_mind
 
     def test_require_mention(self) -> None:
         msg = parse_message_event(self._group_msg("大家好"), self_wxid="me",
@@ -79,6 +79,9 @@ class TestGroupMessage:
         msg2 = parse_message_event(self._group_msg("@梦璃 在吗"), self_wxid="me",
                                    self_names=["梦璃"], require_mention=True)
         assert msg2 is not None and msg2.is_to_me is True
+        quoted = parse_message_event(self._group_msg("引用 朋友甲 的消息：「@梦璃 在吗」\n他昨天问了"),
+                                     self_names=["梦璃"])
+        assert quoted is not None and not quoted.is_to_me and not quoted.trigger_mind
 
     def test_sender_prefix_stripped(self) -> None:
         raw = self._group_msg("wxid_tom:\n今天天气不错")
@@ -92,6 +95,7 @@ class TestAtDetection:
     def test_detect_at_me(self) -> None:
         assert detect_at_me("@梦璃 看下这个", ["梦璃"]) is True
         assert detect_at_me("@别人 看下", ["梦璃"]) is False
+        assert detect_at_me("@梦璃助手 看下", ["梦璃"]) is False
         assert detect_at_me("没有at", ["梦璃"]) is False
         assert detect_at_me("@梦璃", ["", "梦璃"]) is True
 

@@ -4,9 +4,11 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import ValidationError
 
 from agent.channel.base import BaseChannel, ChannelConfig, ChannelMetadata
 from agent.channel.channel_types import ChannelCapability, ChannelStatus
+from agent.channel.group_trigger import GroupMentionConfig, sample_unmentioned_group_message
 from agent.channel.schemas import (
     AdapterChannel,
     ChannelInfo,
@@ -21,6 +23,48 @@ from agent.channel.schemas import (
 
 class DummyConfig(ChannelConfig):
     """测试用配置。"""
+
+
+def test_percent_is_bounded_and_replays_keep_the_same_wakeup() -> None:
+    for invalid in (-1, 100.01, float("nan")):
+        with pytest.raises(ValidationError):
+            GroupMentionConfig(unmentioned_trigger_percent=invalid)
+    messages = [str(i) for i in range(1000)]
+    selected = [mid for mid in messages if sample_unmentioned_group_message(12.5, "room", mid)]
+    assert 70 < len(selected) < 180
+    assert selected == [mid for mid in messages if sample_unmentioned_group_message(12.5, "room", mid)]
+
+
+def test_selected_group_chat_still_queues_during_reflection() -> None:
+    from agent.messages import EverythingGroup
+    from agent.mind.perception import should_enqueue_external_message
+
+    msg = EverythingGroup(text_content="普通消息", group_id="group", to_me=False, trigger_mind=True)
+    assert should_enqueue_external_message(msg, reflecting=True)
+    msg.trigger_mind = False
+    assert not should_enqueue_external_message(msg, reflecting=False)
+    msg.trigger_mind = True
+    msg.message_kind = "event"
+    assert not should_enqueue_external_message(msg, reflecting=True)
+
+
+def test_legacy_route_must_be_unique_and_group_cache_is_bounded() -> None:
+    from types import SimpleNamespace
+
+    from agent.channel.manager import ChannelManager
+
+    manager = ChannelManager()
+    a, b = DummyChannel(), DummyChannel()
+    manager._channels.update({"one": a, "two": b})
+    manager._channel_map_max = 2
+    manager._remember_route("one", "same", True)
+    assert manager._resolve_channel(SimpleNamespace(group_id="same")) is a
+    manager._remember_route("two", "same", True)
+    assert manager._resolve_channel(SimpleNamespace(group_id="same")) is None
+    assert manager._resolve_channel(SimpleNamespace(adapter_key="missing", group_id="same")) is None
+    assert manager._resolve_channel(SimpleNamespace(adapter_key="two", group_id="same")) is b
+    manager._remember_route("two", "new", True)
+    assert "one:same" not in manager._group_targets
 
 
 class DummyChannel(BaseChannel[DummyConfig]):

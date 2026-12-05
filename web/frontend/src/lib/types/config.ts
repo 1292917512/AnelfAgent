@@ -139,6 +139,7 @@ export interface ConfigValues {
 }
 
 export interface ConfigFieldSchema {
+  visible_when?: string;
   type?: string;
   title?: string;
   description?: string;

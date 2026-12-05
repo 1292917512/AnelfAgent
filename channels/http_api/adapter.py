@@ -50,6 +50,7 @@ from agent.channel.tool_bridge import channel_tool
 from agent.messages import build_entity_scope
 from core.activity import EVENT_ACTIVITY_STARTED, current_activity_id
 from core.log import log
+from core.tool_context import request_trace
 
 from .config import CHANNEL_DISPLAY_NAME, HttpApiConfig
 from .context import HttpSessionContexts
@@ -150,7 +151,7 @@ class HttpApiChannel(BaseChannel[HttpApiConfig]):
     _Configs = HttpApiConfig
 
     def __init__(self) -> None:
-        self._pending_replies: Dict[str, asyncio.Future[str]] = {}
+        self._pending_replies: Dict[tuple[str, str], asyncio.Future[str]] = {}
         self._server: Optional[Any] = None
         self._server_task: Optional[asyncio.Task[None]] = None
         self._bound_base_url = ""
@@ -387,7 +388,7 @@ class HttpApiChannel(BaseChannel[HttpApiConfig]):
         self._queued_stops.pop((scope, message_id), None)
         reason = str(payload.get("reason", "completed"))
         if reason in {"interrupted", "failed"}:
-            fut = self._pending_replies.pop(scope, None)
+            fut = self._pending_replies.pop((scope, message_id), None)
             if fut is not None and not fut.done():
                 fut.set_exception(RuntimeError("执行已中止" if reason == "interrupted" else "执行失败"))
         self._push_frame({
@@ -402,7 +403,10 @@ class HttpApiChannel(BaseChannel[HttpApiConfig]):
         """回复门户调用方（pending future → SSE 订阅者 → webhook 回调级联）。"""
         session_id = str(kwargs.get("session_id") or "")
         channel_type = str(kwargs.get("channel_type") or "private")
-        fut = self._pending_replies.pop(self._delivery_key(chat_id, session_id, channel_type), None)
+        scope = self._delivery_key(chat_id, session_id, channel_type)
+        trace = request_trace()
+        message_id = trace.get("message_id", "") if trace else str(kwargs.get("reply_to") or "")
+        fut = self._pending_replies.pop((scope, message_id), None) if not trace or trace.get("scope") == scope else None
         if fut and not fut.done():
             fut.set_result(text)
             return _ok({"chat_id": chat_id})
@@ -472,7 +476,7 @@ class HttpApiChannel(BaseChannel[HttpApiConfig]):
         if session_id and session_id != chat_id:
             payload["session_id"] = session_id
         headers: Dict[str, str] = {}
-        if self.config.callback_token:
+        if self.config.callback_token and url == str(self.config.callback_url).strip():
             headers["authorization"] = f"Bearer {self.config.callback_token}"
         from core.network import async_network_client
         async with async_network_client(timeout=float(self.config.callback_timeout)) as client:
@@ -635,12 +639,12 @@ class HttpApiChannel(BaseChannel[HttpApiConfig]):
                 provided = auth[7:].strip()
         return bool(provided) and hmac.compare_digest(provided.encode(), token.encode())
 
-    def _expect_reply(self, chat_id: str, session_id: str = "", channel_type: str = "private") -> asyncio.Future[str]:
+    def _expect_reply(
+        self, chat_id: str, session_id: str = "", channel_type: str = "private", *, message_id: str = "",
+    ) -> asyncio.Future[str]:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[str] = loop.create_future()
-        reply_key = self._delivery_key(chat_id, session_id, channel_type)
-        # 同 key 已有挂起请求（同用户并发调用）：立即失败旧 future——
-        # 否则旧请求干等超时，且 Agent 回复会错配给新请求
+        reply_key = (self._delivery_key(chat_id, session_id, channel_type), message_id)
         old = self._pending_replies.get(reply_key)
         if old is not None and not old.done():
             old.set_exception(RuntimeError("该会话已有更新的请求，本请求被取代"))

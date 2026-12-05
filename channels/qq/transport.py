@@ -13,6 +13,7 @@ import aiohttp
 from aiohttp import web
 
 from agent.channel.channel_types import ChannelStatus
+from agent.channel.group_trigger import sample_unmentioned_group_message
 from agent.channel.schemas import ChannelType
 from core.log import log
 
@@ -290,6 +291,10 @@ class QQTransport:
                 ):
                     if is_notice:
                         message.trigger_mind = await self._decide_notice_trigger(data)
+                    elif data.get("post_type") == "message":
+                        message.trigger_mind = sample_unmentioned_group_message(
+                            ch._cfg("unmentioned_trigger_percent", 0), message.channel.channel_id, message.message_id,
+                        )
                     else:
                         message.trigger_mind = False
                 await ch.on_message(message)

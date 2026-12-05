@@ -17,6 +17,41 @@ from channels.feishu.adapter import FeishuChannel
 from channels.feishu.users import UserNameCache
 
 
+async def test_lark_ws_uses_regional_domain_and_waits_for_connection(channel, monkeypatch) -> None:
+    import lark_oapi as lark
+    import lark_oapi.ws.client as sdk
+
+    from channels.feishu.config import FeishuConfig
+
+    class LocalWS:
+        def __init__(self, *args, domain, **kwargs):
+            self.domain = domain
+            self._conn = None
+
+        def start(self):
+            sdk.loop.call_later(0.03, setattr, self, "_conn", object())
+            sdk.loop.run_forever()
+
+        async def _disconnect(self):
+            self._conn = None
+
+    original_loop = sdk.loop
+    monkeypatch.setattr(lark.ws, "Client", LocalWS)
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr("channels.feishu.send.get_bot_info", AsyncMock(return_value={"open_id": "ou_bot"}))
+    channel._config = FeishuConfig(app_id="app", app_secret="test", domain="lark")
+    try:
+        await channel.start()
+        client = channel._ws_client
+        assert client.domain == lark.LARK_DOMAIN and client._conn is not None
+        assert (await channel.health_check()).healthy
+        client._conn = None
+        assert not (await channel.health_check()).healthy
+    finally:
+        await channel.stop()
+        assert sdk.loop is original_loop
+
+
 @pytest.fixture()
 def channel(tmp_path, monkeypatch) -> FeishuChannel:
     """隔离数据目录的频道实例。"""

@@ -29,6 +29,27 @@ from web.routers import chat
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5XcAAAAASUVORK5CYII=")
 
 
+async def test_delivery_requires_matching_live_web_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(realtime_hub, "_subscribers", [])
+    channel = WebUIChannel()
+    chat._setup_chat_broadcast_bridge()
+    other = realtime_hub.subscribe({"activity"})
+    desktop = realtime_hub.subscribe(client_kind="desktop")
+    sub = None
+    try:
+        assert not json.loads(await channel.send_text("room", "first"))["success"]
+        assert other.queue.empty() and desktop.queue.get_nowait()["content"] == "first"
+        sub = realtime_hub.subscribe({"reply"})
+        for _ in range(sub.queue.maxsize):
+            sub.queue.put_nowait({"event": "reply"})
+        assert not json.loads(await channel.send_text("room", "second"))["success"]
+        assert sub.dead
+    finally:
+        for active in (other, desktop, sub):
+            if active is not None:
+                realtime_hub.unsubscribe(active)
+
+
 @pytest.fixture
 async def media_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     uploads = tmp_path / "uploads"

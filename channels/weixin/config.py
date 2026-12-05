@@ -9,15 +9,16 @@ from __future__ import annotations
 from typing import Literal
 
 from pydantic import Field
+from pydantic.config import JsonDict
 
 from agent.channel.base import ChannelConfig
 
 from .ilink_client import ILINK_BASE_URL, WEIXIN_CDN_BASE_URL
 
-_PASSWORD = {"value_type": "password"}
-_TEXT = {"value_type": "text"}
-_URL = {"value_type": "url"}
-_ADVANCED = {"advanced": True}
+_PASSWORD: JsonDict = {"value_type": "password"}
+_TEXT: JsonDict = {"value_type": "text"}
+_URL: JsonDict = {"value_type": "url"}
+_ADVANCED: JsonDict = {"advanced": True}
 
 
 class WeixinConfig(ChannelConfig):
@@ -45,7 +46,7 @@ class WeixinConfig(ChannelConfig):
         json_schema_extra=_TEXT)
     group_policy: Literal["open", "allowlist", "disabled"] = Field(
         default="disabled",
-        description="群聊访问策略（注意：iLink bot 身份通常无法接收普通群消息，限制在 iLink 侧）")
+        description="iLink 下发群消息时的访问策略（open=全部群 / allowlist=白名单 / disabled=关闭）")
     group_allow_from: str = Field(
         default="", description="群聊白名单（群聊 ID，多个用英文逗号分隔，group_policy=allowlist 时生效）",
         json_schema_extra=_TEXT)

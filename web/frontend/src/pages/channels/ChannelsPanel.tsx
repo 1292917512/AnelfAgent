@@ -112,10 +112,14 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
   });
   const busy = toggle.isPending || reload.isPending || save.isPending || apply.isPending;
   const update = (key: string, value: unknown) => { draft.update(key, value); resetSaved(); };
+  const visibleConfigs = (key: string) => (configs[key] ?? []).filter(item => {
+    const gate = item.schema?.visible_when;
+    return !gate || draft.values[`${key}_${gate}`] === true;
+  });
   const settingsFor = (key: string, status: string): ChannelSettingsProps => {
     const items = configs[key] ?? [];
     return {
-      items, status, busy, dirty: items.some((item) => item.key in draft.patch),
+      items: visibleConfigs(key), status, busy, dirty: items.some((item) => item.key in draft.patch),
       value: (item) => draft.values[item.key], update: (item, value) => update(item.key, value),
       field: (item, label) => <ConfigField key={item.key} meta={label ? { ...item, description: label } : item}
         prefix={`${key}_`} value={draft.values[item.key]} onChange={(value) => update(item.key, value)} />,
@@ -162,7 +166,7 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
           <ResourceGrid>
             {count === 0 && <p className="py-12 text-center text-muted">{t("common:noMatches")}</p>}
             {matches.map((adapter) => (
-              <AdapterCard key={adapter.key} adapter={adapter} settings={settingsFor(adapter.key, adapter.status)} isOpen={expanded === adapter.key} configs={configs[adapter.key] ?? []}
+              <AdapterCard key={adapter.key} adapter={adapter} settings={settingsFor(adapter.key, adapter.status)} isOpen={expanded === adapter.key} configs={visibleConfigs(adapter.key)}
                 values={draft.values} toggling={toggle.isPending && toggle.variables === adapter.key}
                 busy={busy} reloadDisabled={draft.dirty || busy} reloading={reload.isPending && reload.variables === adapter.key}
                 onReload={() => reload.mutate(adapter.key)}
@@ -171,7 +175,7 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
                 onUpdateVal={update} onResetDefaults={() => { for (const item of configs[adapter.key] ?? []) update(item.key, item.default); }} />
             ))}
             {unmatched.map((key) => (
-              <UnmatchedGroupCard key={key} channelKey={key} settings={settingsFor(key, "stopped")} configs={configs[key] ?? []} values={draft.values}
+              <UnmatchedGroupCard key={key} channelKey={key} settings={settingsFor(key, "stopped")} configs={visibleConfigs(key)} values={draft.values}
                 isOpen={expanded === key} toggling={toggle.isPending && toggle.variables === key}
                 busy={busy}
                 onToggleExpand={() => onOpen(key)}

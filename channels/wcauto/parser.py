@@ -53,7 +53,7 @@ def detect_at_me(content: str, names: List[str]) -> bool:
     """群文本「@昵称」检测（微信 DB 不存 atuserlist，只能正文匹配）。"""
     for name in names:
         name = name.strip()
-        if name and f"@{name}" in content:
+        if name and re.search(rf"@{re.escape(name)}(?!\w)", content):
             return True
     return False
 
@@ -85,8 +85,8 @@ def parse_message_event(
 ) -> Optional[AdapterMessage]:
     """桥 message 事件 → AdapterMessage；丢弃（自己消息/空系统消息）返回 None。
 
-    is_to_me 语义与 QQ 频道一致：私聊恒 True；群聊 require_mention 时按
-    「@我」判定。trigger_mind 由 adapter 按策略层（dm/group policy）再裁决。
+    私聊和正文中的 @ 决定 is_to_me。require_mention 只影响唤醒，
+    适配器可进一步对普通群消息抽样。
     """
     username = str(data.get("username") or "")
     if not username:
@@ -129,9 +129,7 @@ def parse_message_event(
     if msg_type == "系统消息" and not body.strip():
         return None
 
-    is_to_me = True
-    if is_group and require_mention:
-        is_to_me = detect_at_me(content, self_names or [])
+    is_to_me = not is_group or detect_at_me(body, self_names or [])
 
     channel = AdapterChannel(
         channel_id=username,
@@ -152,6 +150,7 @@ def parse_message_event(
         segments=segments,
         kind=MessageKind.SYSTEM if msg_type == "系统消息" else MessageKind.CHAT,
         is_to_me=is_to_me,
+        trigger_mind=is_to_me or not require_mention,
         timestamp=float(data.get("create_time") or time.time()),
         reply_content=quoted,
     )

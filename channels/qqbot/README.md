@@ -21,7 +21,9 @@
 | QQ 频道子频道 | `channel.CHANNEL_ID` | 文本、图片、回复、撤回、发表或移除表情回应、子频道信息 |
 | QQ 频道私信 | `dm.DM_GUILD_ID.USER_ID` | 文本、图片、回复、撤回。使用私信事件的虚拟 Guild ID；发送者身份与私信会话分开保存 |
 
-普通群消息和子频道消息在平台下发时进入历史。默认 `require_mention=true`，仅私聊、@ 或指向机器人的互动触发思考。好友变化、群成员进出、频道撤回/表情与消息审核结果作为事件写入历史。精确开通的事件由开放平台权限和订阅决定。
+默认接收所订阅且通过白名单的全部聊天消息，普通消息也进入历史。QQ 群要先在开放平台开启「接收所有消息」，此后 `GROUP_MESSAGE_CREATE` 与群 @ 共用 `1 << 25`。私域子频道的全量消息另需 `GUILD_MESSAGES` 权限。Webhook 的事件在 QQ 管理端选择。[群消息全量模式](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html) · [事件权限](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/interface-framework/event-emit.html)
+
+默认 `require_mention=true` 且 `unmentioned_trigger_percent=0`，群里只有 @ 或直接指向机器人的回复会唤醒思考。把概率设为 10，约 10% 的普通群消息也会唤醒思考；设为 100 时每条都唤醒。关闭 `require_mention` 后，所有已接收的普通群消息都触发思考。私聊与按钮互动沿用各自规则，好友变化、群成员变动、撤回和表情仍作为事件记录。
 
 需要向频道子频道发消息时请选择 WebSocket 并确认网关在线，平台对子频道发送有在线状态要求。单聊和群聊可使用 Webhook。[子频道发送条件](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/message/send.html)
 
@@ -56,7 +58,7 @@
 
 - Webhook 校验 AppID、Ed25519 签名及时间戳，再将事件提交给 Anelf。提交失败时释放去重键。两种接入方式共用有界去重，同一会话的消息 ID、消息索引或互动 ID 可识别重投。互动确认失败后，可单独补确认而不重复提交消息。同一频道实例停止再启动时保留同账号的记录，换 AppID 时清空。进程重启后历史判重由 Anelf 入站管线承担。
 - WebSocket 将心跳和有序入站处理分开。心跳携带最后收到的序号；断线、心跳确认超时或入站积压达到上限时，Resume 携带最后成功受理的序号。无效会话重新 Identify。权限、封禁或分片配置错误进入故障状态，由频道看门狗处理。
-- 文本与媒体优先使用显式回复目标，否则按当前思考轮的会话和原消息 ID 选择被动回复。跨会话发送走主动消息；直接调用 SDK 且没有思考轮时可使用本会话最近的有效消息。引用自己的出站消息使用回执的 `ext_info.ref_idx`。概述列出单聊窗口 60 分钟，单聊接口参数表也有 5 分钟的描述；以平台实际回执为准，过期拒绝后不会改成主动消息重发。[QQ 消息规则](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html) · [单聊接口](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)
+- 文本与媒体优先使用显式回复目标，否则按当前思考轮的会话和原消息 ID 选择被动回复。跨会话发送走主动消息；直接调用 SDK 且没有思考轮时可使用本会话最近的有效消息。引用自己的出站消息使用回执的 `ext_info.ref_idx`。单聊和 QQ 群聊的被动回复窗口为 60 分钟，频道场景为 5 分钟。QQ 群通常每条可回复 5 次；机器人账号的管理员同时也是该群群主或管理员时，额度为 50 次。过期拒绝后停止发送。[QQ 消息规则](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html) · [群聊接口](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)
 - 状态页提供机器人 ID、接入方式和最近一次受理事件的时间。HTTP 401 触发一次令牌刷新；部分文档明确标注可重试的查询错误最多补查一次。发送写入后超时、审核中或缺少消息 ID 时，回执为未知并停止后续段。已送达的分段 ID 保留在回执中，先核对再补发。回复序号和可视引用索引保存在当前进程内，进程重启后对旧消息的再次回复由 QQ 校验。
 - 保存新的凭证、接入方式或 intents 后，旧连接停止受理，运行中的频道由 Anelf 看门狗重启。停用看门狗时通过频道管理页停止并重新启动。入站白名单和 @ 策略在下一条消息生效。
 - 当前实现面向单机器人、单分片，不提供论坛、音频直播、频道角色管理、全量历史同步和 C2C 流式回复。联调时应分别验证所使用的事件、权限、媒体格式和审核行为。

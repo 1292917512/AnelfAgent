@@ -2,6 +2,8 @@
 
 继承 BaseChannel，声明完整能力集，支持 WebSocket 长连接和 Webhook 两种接入模式。
 WebSocket 模式在独立线程中运行 lark.ws.Client，Webhook 模式启动 aiohttp HTTP 服务。
+模型在各自的话题历史中看到聊天和附件；每条消息沿用原有动态 token 预算。
+话题路由与唤醒决策在入站层完成，不修改提示词稳定前缀。
 """
 
 from __future__ import annotations
@@ -18,7 +20,9 @@ import lark_oapi as lark
 
 from agent.channel.base import BaseChannel, ChannelMetadata
 from agent.channel.channel_types import ChannelCapability, ChannelStatus, _ok
+from agent.channel.dedup import MessageDedup
 from agent.channel.schemas import (
+    AdapterMessage,
     ChannelInfo,
     ChannelType,
     ChannelUser,
@@ -28,7 +32,9 @@ from agent.channel.schemas import (
     SendResponse,
 )
 from agent.channel.tool_bridge import channel_tool
+from agent.messages import build_entity_scope
 from core.log import log
+from core.tool_context import request_trace
 
 from .config import FeishuConfig
 from .errors import not_ready_json, to_error_json
@@ -40,7 +46,7 @@ _AT_RE = re.compile(r'\[at_uid:([^\]]+)\]')
 # 变更后需要重建连接的配置字段（凭证 / 域 / 接入模式）
 _RECONNECT_FIELDS = {
     "app_id", "app_secret", "domain",
-    "encrypt_key", "verification_token", "connection_mode",
+    "encrypt_key", "verification_token", "connection_mode", "webhook_host", "webhook_port",
 }
 
 
@@ -61,6 +67,8 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
     _SEGMENT_SENDERS: ClassVar[Dict[str, str]] = {
         "text": "send_text",
         "image": "send_photo",
+        "audio": "send_audio",
+        "video": "send_video",
         "file": "send_file",
     }
 
@@ -73,6 +81,8 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
         self._stop_event: Optional[asyncio.Event] = None
         self._start_error: str = ""
         self._main_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread_anchors: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._message_dedup = MessageDedup(ttl_seconds=None, max_size=2000)
         self._known_chats: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         # 发送者昵称缓存（contact API，权限缺失自动降级）
         self._user_names = UserNameCache()
@@ -239,7 +249,7 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
         if mode == "webhook":
             await self._start_webhook(app_id, app_secret, domain_str)
         else:
-            self._start_websocket(app_id, app_secret)
+            await self._start_websocket(app_id, app_secret, domain)
 
     async def stop(self) -> None:
         self._status = ChannelStatus.STOPPED
@@ -251,13 +261,15 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
         # 内存已知会话随之失效（start 按 app 分域重载）
         self._user_names = UserNameCache()
         self._known_chats.clear()
+        self._thread_anchors.clear()
         # 停止 WebSocket 客户端：先在 WS 线程的 loop 上断开连接，再停 loop 让线程退出
         if self._ws_client:
+            client = self._ws_client
             ws_loop = self._ws_loop
             if ws_loop and not ws_loop.is_closed():
                 def _request_ws_stop() -> None:
-                    if self._ws_client:
-                        asyncio.ensure_future(self._ws_client._disconnect())
+                    client._auto_reconnect = False
+                    asyncio.ensure_future(client._disconnect())
                     ws_loop.call_later(0.5, ws_loop.stop)
                 try:
                     ws_loop.call_soon_threadsafe(_request_ws_stop)
@@ -272,7 +284,10 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
                 log(f"飞书: 清理 Webhook runner 异常 -> {exc}", "DEBUG")
             self._webhook_runner = None
         if self._thread:
-            self._thread.join(timeout=10)
+            await asyncio.to_thread(self._thread.join, 10)
+            if self._thread.is_alive():
+                self._status = ChannelStatus.ERROR
+                raise RuntimeError("飞书 WebSocket 线程未能在关停期限内退出")
             self._thread = None
         self._client = None
         log("飞书频道已停止")
@@ -348,14 +363,36 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
             return ""
         return await self._user_names.get_name(self._client, open_id)
 
+    async def _on_chat_message(self, message: AdapterMessage) -> None:
+        if message.session_id.startswith("thread:"):
+            key = (message.channel.channel_id, message.session_id)
+            self._thread_anchors[key] = message.message_id
+            self._thread_anchors.move_to_end(key)
+            if len(self._thread_anchors) > 2000:
+                self._thread_anchors.popitem(last=False)
+        await self.on_message(message)
+
+    def _reply_options(self, chat_id: str, options: dict[str, Any]) -> tuple[str | None, bool]:
+        session = str(options.get("session_id") or "")
+        reply_to = options.get("reply_to")
+        if not session.startswith("thread:"):
+            return reply_to, bool(options.get("reply_in_thread", self.config.reply_in_thread))
+        trace = request_trace()
+        origin = trace.get("message_id") if trace.get("scope") == build_entity_scope("group", "feishu", chat_id, session) else None
+        anchor = origin or self._thread_anchors.get((chat_id, session))
+        if not anchor or (reply_to and reply_to != anchor):
+            raise ValueError("未能确认当前飞书话题的回复锚点")
+        return anchor, True
+
     def _handler_kwargs(self) -> Dict[str, Any]:
         """构造消息处理器的公共参数（昵称解析 / 会话登记 / 下载上限）。"""
         cfg = self.config
         return {
             "client": self._client,
             "bot_open_id": self._bot_info.open_id,
-            "require_mention": bool(cfg.require_mention),
-            "on_message": self.on_message,
+            "config": lambda: self.config,
+            "dedup": self._message_dedup,
+            "on_message": self._on_chat_message,
             "main_loop": self._main_loop,
             "resolve_name": self._resolve_name if cfg.sender_name_enabled else None,
             "on_chat_seen": self._on_chat_seen,
@@ -378,7 +415,7 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
         _sdk_logger.addHandler(handler)
         _sdk_logger.setLevel(logging.DEBUG)
 
-    def _start_websocket(self, app_id: str, app_secret: str) -> None:
+    async def _start_websocket(self, app_id: str, app_secret: str, domain: str) -> None:
         """在独立线程中启动 lark.ws.Client 长连接。"""
         from .handlers import build_message_handler
 
@@ -412,27 +449,32 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
 
         self._ws_client = lark.ws.Client(
             app_id, app_secret,
-            event_handler=event_handler,
+            event_handler=event_handler, domain=domain,
             log_level=lark.LogLevel.DEBUG,
         )
         # Client.__init__ 会将 SDK logger 级别设为指定 level，必须在其之后调用
         self._setup_sdk_logger()
 
         self._ready.clear()
+        self._status = ChannelStatus.STARTING
         self._start_error = ""
         self._thread = threading.Thread(
             target=self._run_ws_thread, daemon=True, name="feishu-ws",
         )
         self._thread.start()
 
-        if not self._ready.wait(timeout=15):
+        if not await asyncio.to_thread(self._ready.wait, 15):
             err = self._start_error or "WebSocket 启动超时"
+            await self.stop()
+            self._start_error = err
             self._status = ChannelStatus.ERROR
             raise RuntimeError(f"飞书频道启动失败: {err}")
 
-        if self._start_error:
+        if self._ws_client is None or self._status == ChannelStatus.STOPPED:
+            raise RuntimeError("飞书 WebSocket 启动已中止")
+        if self._start_error or self._ws_client._conn is None:
             self._status = ChannelStatus.ERROR
-            raise RuntimeError(f"飞书频道启动失败: {self._start_error}")
+            raise RuntimeError(f"飞书频道启动失败: {self._start_error or '连接未就绪'}")
 
         self._status = ChannelStatus.RUNNING
         log(f"飞书频道已启动 (WebSocket): {self._bot_info.app_name}")
@@ -449,25 +491,23 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         self._ws_loop = loop
+        previous_loop = _lark_ws_module.loop
         _lark_ws_module.loop = loop  # 重定向 SDK 模块级 loop 到本线程 loop
         if self._ws_client:
             self._ws_client._lock = asyncio.Lock()  # Lock 需绑定当前 loop
         def _check_connection_status() -> None:
-            conn = getattr(self._ws_client, "_conn", None)
-            if conn is not None:
-                conn_id = getattr(self._ws_client, "_conn_id", "")
-                log(f"飞书 WS 连接确认：已建立 conn_id={conn_id}", "DEBUG")
+            if self._ws_client is None:
+                return
+            if self._ws_client._conn is not None:
+                self._ready.set()
             else:
-                log("飞书 WS 连接确认：_conn 为 None，连接尚未建立或已断开", "WARNING")
+                loop.call_later(0.1, _check_connection_status)
 
         try:
-            self._ready.set()
             if self._ws_client:
-                log("飞书 WS 线程：开始连接...", "DEBUG")
-                # 3 秒后检查连接状态（start() 内部先发 HTTP 请求再建 WS）
-                loop.call_later(3, _check_connection_status)
+                loop.call_soon(_check_connection_status)
                 self._ws_client.start()
-                if self._status == ChannelStatus.RUNNING:
+                if self._ws_client is not None and self._status != ChannelStatus.STOPPED:
                     # start() 在运行中正常返回 = 连接被 SDK 放弃（stop 路径状态已是 STOPPED）
                     self._start_error = "WebSocket 连接已断开（SDK start() 返回）"
                     self._status = ChannelStatus.ERROR
@@ -483,6 +523,13 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
         finally:
             self._ready.set()
             self._ws_loop = None
+            if _lark_ws_module.loop is loop:
+                _lark_ws_module.loop = previous_loop
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
             loop.close()
 
     # ------------------------------------------------------------------
@@ -551,17 +598,17 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
         if not self._client:
             return not_ready_json()
         cfg = self.config
-        reply_to = kwargs.get("reply_to")
         text = self._convert_at_to_lark(text)
         try:
             from . import send as feishu_send
+            reply_to, in_thread = self._reply_options(chat_id, kwargs)
             result = await feishu_send.send_text(
                 self._client, chat_id, text,
                 reply_to=reply_to,
                 text_limit=int(cfg.text_limit),
-                reply_to_mode=str(kwargs.get("reply_to_mode") or cfg.reply_to_mode),
+                reply_to_mode="all" if in_thread and reply_to else str(kwargs.get("reply_to_mode") or cfg.reply_to_mode),
                 render_markdown=bool(kwargs.get("render_markdown", cfg.markdown_render)),
-                reply_in_thread=bool(kwargs.get("reply_in_thread", cfg.reply_in_thread)),
+                reply_in_thread=in_thread,
             )
             return _ok(result)
         except Exception as exc:
@@ -584,11 +631,11 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
             return not_ready_json()
         try:
             from . import send as feishu_send
+            reply_to, in_thread = self._reply_options(chat_id, kwargs)
             result = await feishu_send.send_photo(
                 self._client, chat_id, photo,
                 caption=caption,
-                reply_to=kwargs.get("reply_to"),
-                reply_in_thread=bool(kwargs.get("reply_in_thread", self.config.reply_in_thread)),
+                reply_to=reply_to, reply_in_thread=in_thread,
             )
             return _ok(result)
         except Exception as exc:
@@ -600,11 +647,11 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
             return not_ready_json()
         try:
             from . import send as feishu_send
+            reply_to, in_thread = self._reply_options(chat_id, kwargs)
             result = await feishu_send.send_audio(
                 self._client, chat_id, audio,
                 caption=caption,
-                reply_to=kwargs.get("reply_to"),
-                reply_in_thread=bool(kwargs.get("reply_in_thread", self.config.reply_in_thread)),
+                reply_to=reply_to, reply_in_thread=in_thread,
             )
             return _ok(result)
         except Exception as exc:
@@ -616,11 +663,11 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
             return not_ready_json()
         try:
             from . import send as feishu_send
+            reply_to, in_thread = self._reply_options(chat_id, kwargs)
             result = await feishu_send.send_video(
                 self._client, chat_id, video,
                 caption=caption,
-                reply_to=kwargs.get("reply_to"),
-                reply_in_thread=bool(kwargs.get("reply_in_thread", self.config.reply_in_thread)),
+                reply_to=reply_to, reply_in_thread=in_thread,
             )
             return _ok(result)
         except Exception as exc:
@@ -632,11 +679,11 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
             return not_ready_json()
         try:
             from . import send as feishu_send
+            reply_to, in_thread = self._reply_options(chat_id, kwargs)
             result = await feishu_send.send_file(
                 self._client, chat_id, file_path,
                 caption=caption,
-                reply_to=kwargs.get("reply_to"),
-                reply_in_thread=bool(kwargs.get("reply_in_thread", self.config.reply_in_thread)),
+                reply_to=reply_to, reply_in_thread=in_thread,
             )
             return _ok(result)
         except Exception as exc:
@@ -853,6 +900,8 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
                         detail=f"WebSocket 线程已退出: {self._start_error or '未知原因'}",
                         last_error=self._start_error or "ws_thread_dead",
                     )
+                if self._ws_client._conn is None:
+                    return HealthStatus(healthy=False, detail="WebSocket 尚未连接", last_error="ws_disconnected")
             if self._bot_info and self._bot_info.open_id:
                 return HealthStatus(
                     healthy=True,

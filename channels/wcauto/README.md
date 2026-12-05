@@ -46,12 +46,13 @@
 | `access_token` | `""` | 与桥 token 一致（非回环连接必填） |
 | `dm_policy` / `group_policy` | `open` / `open` | 私聊/群聊策略（open/allowlist/disabled） |
 | `dm_allow_from` / `group_allow_from` | `""` | 白名单（逗号分隔 wxid 或昵称） |
-| `require_mention` | `true` | 群聊需 @我 才激活思考（消息仍入库） |
+| `require_mention` | `true` | 群聊中 @我 时唤醒。关闭后，每条已接收的普通群消息均唤醒 |
+| `unmentioned_trigger_percent` | `0` | 开启提及要求时，普通群消息触发思考的百分比（0–100，支持小数）。未命中也写入历史 |
 | `self_names` | `""` | 额外的「我」的称呼（@检测用，桥昵称自动包含） |
 | `ignore_chats` | `""` | 完全忽略的会话（逗号分隔 wxid 或昵称） |
 | `send_verify` | `true` | 发送后回读数据库校验 |
 | `text_chunk_length` | `1500` | 长文本分段长度 |
-| `auto_download_image/voice/file/video` | `t/t/f/f` | 私聊/@我 时媒体自动下载到 `workspace/uploads/` |
+| `auto_download_image/voice/file/video` | `t/t/f/f` | 对触发思考的消息按媒体类型自动下载到 `workspace/uploads/` |
 | `recall_notify` | `true` | 撤回事件（含原文）作为系统消息写入会话 |
 | `allow_write` | `false` | 敏感写工具总开关（见下） |
 

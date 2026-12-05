@@ -5,6 +5,7 @@
   "bot_username": "AnelfBot",
   "allowed_players": [],
   "require_mention": false,
+  "unmentioned_trigger_percent": 0,
   "poll_interval_seconds": 1.0,
   "owner_player": "",
   "auto_authorize_online_players": false,

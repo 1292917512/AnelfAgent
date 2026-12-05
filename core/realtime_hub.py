@@ -31,6 +31,12 @@ _QUEUE_MAXSIZE = 256
 _connection_seq = itertools.count(1)
 
 
+class WebDeliveryFrame(dict[str, Any]):
+    """携带 Web 入队回执的广播帧，计数保存在对象属性中，不进入客户端 JSON。"""
+
+    web_deliveries: int = 0
+
+
 @dataclass
 class Subscriber:
     """一个实时事件订阅者（一条 SSE 或 WebSocket 连接）。"""
@@ -78,9 +84,7 @@ def subscriber_count(*, client_kind: Optional[str] = None) -> int:
 
     client_kind 非空时只统计该类客户端（如 webui 频道只认 web 客户端）。
     """
-    if client_kind is None:
-        return len(_subscribers)
-    return sum(1 for s in _subscribers if s.client_kind == client_kind)
+    return sum(1 for sub in _subscribers if not sub.dead and (client_kind is None or sub.client_kind == client_kind))
 
 
 def _accepts(sub: Subscriber, event_name: str) -> bool:
@@ -91,7 +95,8 @@ def publish(
     event: Dict[str, Any],
     *,
     supersedes: Callable[[Dict[str, Any]], bool] | None = None,
-) -> None:
+    count_kind: str | None = None,
+) -> int:
     """向所有匹配订阅者推送事件（事件名取自 event["event"]）。
 
     背压策略：队列满时优先丢弃最旧的非终态帧腾位；若腾不出（队列里全是
@@ -99,9 +104,11 @@ def publish(
     发送循环）发现 dead 后断开连接，客户端重连并经 /history 重同步，
     好过前端在缺帧状态下继续渲染。
 
+    返回实际入队数。count_kind 只限定回执计数，所有匹配者仍会收到事件。
     supersedes 仅供完整状态帧声明可替代的旧帧；文本增量和消息回执不得合并。
     """
     event_name = str(event.get("event", "message"))
+    delivered = 0
     terminal = event_name in TERMINAL_EVENTS
     for sub in list(_subscribers):
         if sub.dead or not _accepts(sub, event_name):
@@ -110,12 +117,14 @@ def publish(
             _remove_superseded(sub.queue, supersedes)
         try:
             sub.queue.put_nowait(event)
+            delivered += int(count_kind is None or sub.client_kind == count_kind)
             continue
         except asyncio.QueueFull:
             pass
         if _shed_oldest_droppable(sub):
             try:
                 sub.queue.put_nowait(event)
+                delivered += int(count_kind is None or sub.client_kind == count_kind)
                 continue
             except asyncio.QueueFull:
                 pass
@@ -128,6 +137,7 @@ def publish(
             )
         else:
             log("实时订阅队列满，丢弃一帧增量", "DEBUG", tag="RealtimeHub")
+    return delivered
 
 
 def _remove_superseded(

@@ -11,14 +11,10 @@ from typing import Literal
 
 from pydantic import Field
 
-from agent.channel.base import ChannelConfig
-
-_PASSWORD = {"value_type": "password"}
-_TEXT = {"value_type": "text"}
-_URL = {"value_type": "url"}
+from agent.channel.group_trigger import GroupMentionConfig
 
 
-class QQConfig(ChannelConfig):
+class QQConfig(GroupMentionConfig):
     """QQ 频道配置（OneBot v11）。"""
 
     enabled: bool = Field(default=False, description="是否启用 QQ 频道")
@@ -40,7 +36,7 @@ class QQConfig(ChannelConfig):
         json_schema_extra={"tag": "reverse"})
     access_token: str = Field(
         default="", description="访问令牌（与 NapCat 配置一致，留空则不鉴权）",
-        json_schema_extra=_PASSWORD)
+        json_schema_extra={"value_type": "password"})
     http_api_url: str = Field(
         default="", description="HTTP API 地址（可选，留空则通过 WS 发送）")
     self_id: str = Field(
@@ -48,10 +44,10 @@ class QQConfig(ChannelConfig):
     napcat_webui_url: str = Field(
         default="http://127.0.0.1:6099/webui/",
         description="NapCat WebUI 地址（连接成功后可在通道页内嵌浏览）",
-        json_schema_extra=_URL)
+        json_schema_extra={"value_type": "url"})
     require_mention: bool = Field(
         default=True,
-        description="群聊中是否需要 @ bot 才激活思考（私聊不受影响，所有消息仍会记录到对话历史）")
+        description="群聊按 @ 和未提及触发概率唤醒。关闭时每条已接收的普通群消息均可唤醒")
     group_notice_trigger: Literal["auto", "all", "off"] = Field(
         default="auto",
         description="群系统通知触发思考的范围（auto=成员变动总是触发、禁言/管理员变更仅 "
@@ -63,10 +59,10 @@ class QQConfig(ChannelConfig):
         default=False, description="是否启用白名单（开启后仅白名单内的群/用户消息会被处理）")
     group_whitelist: str = Field(
         default="", description="群白名单（允许接收消息的群号，多个用英文逗号分隔）",
-        json_schema_extra=_TEXT)
+        json_schema_extra={"value_type": "text"})
     user_whitelist: str = Field(
         default="", description="用户白名单（允许私聊的 QQ 号，多个用英文逗号分隔）",
-        json_schema_extra=_TEXT)
+        json_schema_extra={"value_type": "text"})
 
 
 CONFIG_MODEL = QQConfig

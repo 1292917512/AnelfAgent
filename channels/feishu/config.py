@@ -10,33 +10,31 @@ from typing import Literal
 
 from pydantic import Field
 
-from agent.channel.base import ChannelConfig
-
-_PASSWORD = {"value_type": "password"}
+from agent.channel.group_trigger import GroupMentionConfig
 
 
-class FeishuConfig(ChannelConfig):
+class FeishuConfig(GroupMentionConfig):
     """飞书频道配置。"""
 
     enabled: bool = Field(default=False, description="是否启用飞书频道")
     app_id: str = Field(default="", description="飞书应用 App ID（在飞书开放平台创建应用后获取）")
     app_secret: str = Field(
-        default="", description="飞书应用 App Secret", json_schema_extra=_PASSWORD)
+        default="", description="飞书应用 App Secret", json_schema_extra={"value_type": "password"})
     domain: Literal["feishu", "lark"] = Field(
         default="feishu", description="飞书域名（feishu=国内版, lark=国际版）")
     connection_mode: Literal["websocket", "webhook"] = Field(
         default="websocket", description="接入模式（websocket=长连接免公网, webhook=HTTP 回调需公网）")
     encrypt_key: str = Field(
         default="", description="事件加密密钥（Webhook 模式需要，在飞书后台「事件订阅」中获取）",
-        json_schema_extra=_PASSWORD)
+        json_schema_extra={"value_type": "password"})
     verification_token: str = Field(
         default="", description="事件验证令牌（Webhook 模式需要，在飞书后台「事件订阅」中获取）",
-        json_schema_extra=_PASSWORD)
+        json_schema_extra={"value_type": "password"})
     webhook_host: str = Field(
         default="127.0.0.1",
         description="Webhook 监听地址（仅 webhook 模式使用；非回环地址必须配置验证令牌或加密 Key，否则拒绝启动）")
     webhook_port: int = Field(default=9321, description="Webhook 监听端口（仅 webhook 模式使用）")
-    require_mention: bool = Field(default=True, description="群聊中是否需要 @Bot 才触发思考")
+    require_mention: bool = Field(default=True, description="群聊按 @ 和未提及触发概率唤醒。关闭时每条已接收的普通群消息均可唤醒")
     reply_to_mode: Literal["first", "all", "off"] = Field(
         default="first", description="回复引用策略（first=仅首条分段挂引用 / all=全部挂引用 / off=不引用）")
     reply_in_thread: bool = Field(

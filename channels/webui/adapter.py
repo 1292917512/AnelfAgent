@@ -164,11 +164,13 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
         offline = self._offline_error()
         if offline is not None:
             return offline
-        await self._broadcast("reply", {
+        delivered = await self._broadcast("reply", {
             "content": text,
             "media_type": "text",
             "chat_id": self._resolve_chat_id(chat_id, kwargs),
         })
+        if not delivered:
+            return json.dumps({"success": False, "error": "没有 WebUI 订阅者接收此回复"}, ensure_ascii=False)
         return json.dumps({"success": True}, ensure_ascii=False)
 
     async def send_photo(self, chat_id: str, photo: str, caption: str = "", **kwargs: Any) -> str:
@@ -199,9 +201,11 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
                 "cid": uuid4().hex, "media_type": media_type,
                 "url": url, "caption": _clean_outbound(caption),
             }).model_dump()
-            await self._broadcast("media", {
+            delivered = await self._broadcast("media", {
                 **media, "chat_id": self._resolve_chat_id(chat_id, kwargs),
             })
+            if not delivered:
+                return json.dumps({"success": False, "error": "没有 WebUI 订阅者接收此媒体"}, ensure_ascii=False)
             return json.dumps({"success": True, "media": media}, ensure_ascii=False)
         except Exception as exc:
             result = json.loads(error_from_exception(exc, action="发送媒体"))
@@ -249,15 +253,18 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
         )
 
     @staticmethod
-    async def _broadcast(event: str, data: dict) -> None:
-        """经内核事件总线广播 SSE 帧（web 层订阅 EVENT_CHAT_BROADCAST 桥接，
-        频道不反向依赖 web 层）。"""
+    async def _broadcast(event: str, data: dict) -> int:
+        """回复与媒体按实际入队的网页连接计数，状态通知沿事件总线广播。"""
+        from core import realtime_hub
         from core.event_bus import EVENT_CHAT_BROADCAST, event_bus
-        await event_bus.emit(EVENT_CHAT_BROADCAST, {
-            "event": event,
-            "role": "assistant",
-            **data,
-        })
+
+        payload = {"event": event, "role": "assistant", **data}
+        if event in {"reply", "media"}:
+            frame = realtime_hub.WebDeliveryFrame(payload)
+            await event_bus.emit(EVENT_CHAT_BROADCAST, frame)
+            return frame.web_deliveries
+        await event_bus.emit(EVENT_CHAT_BROADCAST, payload)
+        return 0
 
     @staticmethod
     async def _broadcast_scoped(event: str, payload: dict) -> None:

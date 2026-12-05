@@ -14,7 +14,7 @@
     "websocket": "无需公网回调地址。Anelf 主动连接 QQ 网关，适合本机部署或需要向子频道发消息的场景。"
   },
   "events": "订阅事件",
-  "eventHint": "按机器人已开通的权限勾选。默认接收单聊、群聊和频道 @ 消息。",
+  "eventHint": "默认已订阅单聊和群消息。在 QQ 开放平台开启「接收所有消息」后，同一订阅也接收未 @ 的群消息。私域频道全量消息需另行授权。",
   "intent": {
     "chats": "单聊与群聊消息",
     "mentions": "频道 @ 消息",
@@ -69,7 +69,8 @@
     "enabled": "Anelf 启动时自动连接",
     "app_id": "机器人 AppID",
     "app_secret": "机器人 AppSecret",
-    "require_mention": "群聊和子频道仅在 @ 机器人时触发思考",
+    "require_mention": "群聊和子频道仅 @ 时回应（可选随机触发）",
+    "unmentioned_trigger_percent": "未 @ 时触发思考的概率（0–100%，0 关闭）",
     "allowed_chats": "允许接收消息的会话目标（英文逗号分隔，留空允许全部）",
     "intents": "WebSocket 订阅掩码"
   }

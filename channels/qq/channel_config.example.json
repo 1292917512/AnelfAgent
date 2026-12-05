@@ -10,6 +10,7 @@
   "self_id": "",
   "napcat_webui_url": "",
   "require_mention": true,
+  "unmentioned_trigger_percent": 0,
   "whitelist_enabled": false,
   "group_whitelist": "",
   "user_whitelist": ""

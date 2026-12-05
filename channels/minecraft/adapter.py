@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from agent.channel.base import BaseChannel, ChannelMetadata
 from agent.channel.channel_types import ChannelCapability, ChannelStatus
+from agent.channel.group_trigger import sample_unmentioned_group_message
 from agent.channel.reply_policy import ReplyPolicy
 from agent.channel.schemas import (
     AdapterChannel,
@@ -377,7 +378,7 @@ class MinecraftChannel(BaseChannel[MinecraftConfig]):
         mentioned = bool(re.search(mention_pattern, chat.message, re.IGNORECASE))
         addressed = private or mentioned or not cfg.require_mention
         content = re.sub(mention_pattern, "", chat.message, flags=re.IGNORECASE).strip()
-        if not content:
+        if not content and not mentioned:
             return
         player_id = f"{cfg.server_id}/{chat.username}"
         channel = AdapterChannel(
@@ -391,8 +392,10 @@ class MinecraftChannel(BaseChannel[MinecraftConfig]):
             channel=channel,
             content=chat.message[:2048],
             timestamp=event.ts / 1000,
-            is_to_me=addressed,
-            trigger_mind=addressed,
+            is_to_me=private or mentioned,
+            trigger_mind=addressed or sample_unmentioned_group_message(
+                cfg.unmentioned_trigger_percent, channel.channel_id, str(event.seq),
+            ),
         )
         command = self._resolve_command(content)
         if addressed and thinking_tracer.enabled:
@@ -415,7 +418,7 @@ class MinecraftChannel(BaseChannel[MinecraftConfig]):
                 await self._run_command(command[0], command[1], chat.username, channel, event.seq)
             # 指令由频道直接执行或排队；消息降级为 history-only 入队，
             # 唤醒思维循环会让 AI 再跑一遍动作（双重执行 + 白烧十几次模型调用）。
-            await self.on_message(message.model_copy(update={"trigger_mind": False}))
+            await self.on_message(message.model_copy(update={"is_to_me": True, "trigger_mind": False}))
             return
         await self.on_message(message)
 
@@ -484,6 +487,8 @@ class MinecraftChannel(BaseChannel[MinecraftConfig]):
 
     def _resolve_command(self, content: str) -> tuple[str, str] | None:
         parts = content.split(None, 1)
+        if not parts:
+            return None
         token = parts[0].casefold()
         if token.startswith("!"):
             command = self._COMMAND_ALIASES.get(token)

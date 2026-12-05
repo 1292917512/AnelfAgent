@@ -319,15 +319,7 @@ class ChannelManager(BaseEntity):
 
         trigger_mind = message.trigger_mind
 
-        channel_key = f"{cid}:{message.channel.channel_id}"
-        self._channel_map[channel_key] = cid
-        # LRU 上限：超出时淘汰最早插入的条目
-        if len(self._channel_map) > self._channel_map_max:
-            excess = len(self._channel_map) - self._channel_map_max
-            for k in list(self._channel_map.keys())[:excess]:
-                del self._channel_map[k]
-        if message.channel.channel_type == ChannelType.GROUP:
-            self._group_targets.add(channel_key)
+        self._remember_route(cid, message.channel.channel_id, message.channel.channel_type == ChannelType.GROUP)
 
         from agent.runtime.agent_app import get_agent_app
 
@@ -392,6 +384,17 @@ class ChannelManager(BaseEntity):
     # 内部辅助
     # ------------------------------------------------------------------
 
+    def _remember_route(self, channel_id: str, target_id: str, group: bool) -> None:
+        key = f"{channel_id}:{target_id}"
+        self._channel_map.pop(key, None)
+        self._channel_map[key] = channel_id
+        if group:
+            self._group_targets.add(key)
+        if len(self._channel_map) > self._channel_map_max:
+            oldest = next(iter(self._channel_map))
+            self._channel_map.pop(oldest)
+            self._group_targets.discard(oldest)
+
     def resolve_channel_type(self, channel_id: str, target_id: str) -> str:
         """根据历史记录判断 target_id 是群聊还是私聊。
 
@@ -402,23 +405,26 @@ class ChannelManager(BaseEntity):
             return "group"
         ch = self._channels.get(channel_id)
         if ch is not None and hasattr(ch, "is_known_group") and ch.is_known_group(target_id):
-            self._group_targets.add(key)
+            self._remember_route(channel_id, target_id, True)
             return "group"
         return "private"
 
     def _resolve_channel(self, anything: Any) -> Optional[BaseChannel]:
         """从消息对象解析来源频道。解析失败时返回 None（拒绝发送）。"""
         adapter_key = getattr(anything, "adapter_key", None)
-        if adapter_key and adapter_key in self._channels:
-            return self._channels[adapter_key]
-        uid = str(getattr(anything, "uid", "") or "")
+        if adapter_key:
+            return self._channels.get(adapter_key)
         group_id = str(getattr(anything, "group_id", "") or "")
-        for key, cid in self._channel_map.items():
-            if key.endswith(f":{uid}") or key.endswith(f":{group_id}"):
-                return self._channels.get(cid)
+        target_id = group_id if group_id not in {"", "0"} else str(getattr(anything, "uid", "") or "")
+        candidates = {
+            cid for key, cid in self._channel_map.items()
+            if target_id and key.partition(":")[2] == target_id and cid in self._channels
+        }
+        if len(candidates) == 1:
+            return self._channels[next(iter(candidates))]
         log(
             f"回复路由解析失败：无法从消息对象确定来源频道 "
-            f"(adapter_key={adapter_key}, uid={uid}, group_id={group_id})",
+            f"(target={target_id}, matches={len(candidates)})",
             "WARNING", tag="通道",
         )
         return None

@@ -15,6 +15,7 @@ from urllib.parse import quote
 from agent.channel import BaseChannel, ChannelMetadata, async_network_client, channel_tool
 from agent.channel.channel_types import ChannelCapability, ChannelStatus, _ok
 from agent.channel.dedup import MessageDedup
+from agent.channel.group_trigger import sample_unmentioned_group_message
 from agent.channel.reply_policy import ReplyPolicy
 from agent.channel.schemas import (
     AdapterMessage,
@@ -178,6 +179,10 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
                 try:
                     if address.startswith("channel.") and message.reply_to_id and message.kind == MessageKind.CHAT:
                         await self._guild_quote(message)
+                    if message.kind == MessageKind.CHAT and not message.trigger_mind:
+                        message.trigger_mind = sample_unmentioned_group_message(
+                            self.config.unmentioned_trigger_percent, address, message.message_id,
+                        )
                     await self.on_message(message)
                 except (Exception, asyncio.CancelledError):
                     self._dedup.discard(key)

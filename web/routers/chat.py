@@ -46,7 +46,10 @@ from core import realtime_hub  # noqa: E402  实时枢纽在 core 层（频道�
 
 def broadcast_chat_event(event: Dict[str, Any]) -> None:
     """向所有实时订阅者（SSE + WebSocket）推送聊天事件。"""
-    realtime_hub.publish(event)
+    if isinstance(event, realtime_hub.WebDeliveryFrame):
+        event.web_deliveries = realtime_hub.publish(event, count_kind="web")
+    else:
+        realtime_hub.publish(event)
 
 
 def _setup_chat_broadcast_bridge() -> None:

@@ -8,12 +8,12 @@ async function mockBot(page: Page, registered: boolean) {
   const state = { status: "stopped", starts: 0, lastEvent: 0, rejectSecret: true, error: "" };
   const values: Record<string, string | number | boolean> = {
     enabled: false, app_id: "", app_secret: "", connection_mode: "webhook",
-    intents: intents.chats | intents.mentions | customFlag, require_mention: true, allowed_chats: "",
+    intents: intents.chats | intents.mentions | customFlag, require_mention: true, unmentioned_trigger_percent: 0, allowed_chats: "",
   };
   const tags: Record<string, string> = { enabled: "startup", app_id: "account", app_secret: "account",
     connection_mode: "transport", intents: "subscriptions" };
   const types: Record<string, string> = { enabled: "boolean", app_secret: "password",
-    connection_mode: "enum", intents: "integer", require_mention: "boolean" };
+    connection_mode: "enum", intents: "integer", require_mention: "boolean", unmentioned_trigger_percent: "float" };
   await page.route("**/api/adapters/", route => route.fulfill({ json: { ready: true,
     adapters: registered || state.status !== "stopped" ? [{ key: "qqbot", name: "QQ Official Bot",
       status: state.status, status_display: state.status }] : [] } }));
@@ -22,6 +22,7 @@ async function mockBot(page: Page, registered: boolean) {
     bot_name: state.status === "running" ? "Demo bot" : "", self_id: state.status === "running" ? "42" : "", last_error: state.error } }));
   await page.route("**/api/config/meta", route => route.fulfill({ json: { groups: [{ group: "adapter/qqbot",
     items: Object.entries(values).map(([key, value]) => ({ key: "qqbot_" + key, value, default: value, editable: true,
+      schema: key === "unmentioned_trigger_percent" ? { visible_when: "require_mention" } : undefined,
       type: types[key] ?? "string", tag: tags[key] ?? "", options: key === "connection_mode" ? ["webhook", "websocket"] : [] })) }] } }));
   await page.route("**/api/config/meta/channels/qqbot", route => {
     const patch = route.request().postDataJSON() as typeof values;
@@ -85,7 +86,10 @@ test("guided setup saves before connecting, keeps failed drafts and verifies inb
   await expect(page.getByText("No events received yet")).toBeVisible();
   state.lastEvent = Date.now() / 1000;
   await expect(page.getByText("No events received yet")).toHaveCount(0, { timeout: 10000 });
+  const probability = overview.getByRole("spinbutton", { name: /Chance of reasoning/ });
+  await probability.fill("12.5");
   await overview.getByRole("switch", { name: /Require a mention/ }).click();
+  await expect(probability).toBeHidden();
   const allowList = overview.getByRole("textbox", { name: /Allowed conversation targets/ });
   await allowList.fill("group.G");
   await page.getByRole("switch", { name: "Connect automatically when Anelf starts" }).click();
@@ -95,6 +99,7 @@ test("guided setup saves before connecting, keeps failed drafts and verifies inb
   await expect(allowList).toHaveValue("group.G");
   expect(values.allowed_chats).toBe("group.G");
   expect(values.require_mention).toBe(false);
+  expect(values.unmentioned_trigger_percent).toBe(12.5);
   expect(values.enabled).toBe(false);
   expect(state.starts).toBe(1);
   expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);

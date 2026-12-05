@@ -97,6 +97,18 @@ def _client(channel: HttpApiChannel) -> TestClient:
     return TestClient(channel._create_app())
 
 
+def test_group_record_only_returns_immediately_and_random_wakeup_preserves_to_me(fake_agent_app) -> None:
+    channel = HttpApiChannel()
+    channel._config = HttpApiConfig(require_mention=True)
+    client = _client(channel)
+    plain = {"message": "hello", "group_id": "room", "user_id": "alice", "to_me": False}
+    assert client.post("/api/chat", json={**plain, "message_id": "first"}).json()["status"] == "accepted"
+    assert fake_agent_app[-1]["trigger_mind"] is False and not channel._pending_replies
+    channel.config.unmentioned_trigger_percent = 100
+    assert client.post("/api/chat", json={**plain, "message_id": "second", "async_mode": True}).json()["status"] == "accepted"
+    assert fake_agent_app[-1]["trigger_mind"] and not fake_agent_app[-1]["to_me"]
+
+
 class TestSessionContexts:
     async def test_skill_fields_encode_internal_tags_and_replace_connection_selection(self, fake_agent_app) -> None:
         from core.tags import tag_label
@@ -287,6 +299,14 @@ class TestCallbackDelivery:
         channel = HttpApiChannel()
         asyncio.run(channel.send_text("u1", "hi"))
         assert http_capture[0][2].get("authorization") == "Bearer tok"
+
+    def test_other_session_callback_has_its_own_credentials(self, http_capture) -> None:
+        ConfigManager.set("http_api_callback_url", "http://hook.local/")
+        ConfigManager.set("http_api_callback_token", "tok")
+        channel = HttpApiChannel()
+        channel._register_callback("u1", "http://session.local/")
+        asyncio.run(channel.send_text("u1", "hi"))
+        assert "authorization" not in http_capture[0][2]
 
     def test_callback_failure_returns_error(self, monkeypatch) -> None:
         ConfigManager.set("http_api_callback_url", "http://hook.local/")

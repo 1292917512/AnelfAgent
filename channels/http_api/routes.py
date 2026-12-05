@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Dict
 
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 
+from agent.channel.group_trigger import sample_unmentioned_group_message
 from agent.channel.schemas import (
     AdapterChannel,
     AdapterMessage,
@@ -43,6 +44,10 @@ def build_router(adapter: HttpApiChannel) -> APIRouter:
             return ChatResponse(request_id=req.request_id, status="duplicate", error="消息已受理或正在受理")
         kind = MessageKind(req.kind)
         notification = kind == MessageKind.NOTIFICATION
+        trigger = True
+        if kind == MessageKind.CHAT and req.channel_type == "group" and adapter.config.require_mention and not req.to_me:
+            trigger = sample_unmentioned_group_message(adapter.config.unmentioned_trigger_percent, req.scope, message_id)
+        expects_turn = trigger and not notification
         fut: asyncio.Future[str] | None = None
         accepted = False
         previous_callback = adapter._callbacks.get(req.scope)
@@ -50,8 +55,8 @@ def build_router(adapter: HttpApiChannel) -> APIRouter:
             segments = await adapter._build_inbound_segments(req)
             if req.callback_url and not notification:
                 adapter._register_callback(req.chat_id, req.callback_url, req.session_id, req.channel_type)
-            if not req.async_mode and not notification:
-                fut = adapter._expect_reply(req.chat_id, req.session_id, req.channel_type)
+            if not req.async_mode and expects_turn:
+                fut = adapter._expect_reply(req.chat_id, req.session_id, req.channel_type, message_id=message_id)
             sender = notification_sender(adapter.channel_id, adapter.display_name) if notification else AdapterUser(
                 platform=adapter.channel_id, user_id=req.user_id, user_name=req.user_name or req.user_id,
             )
@@ -63,13 +68,13 @@ def build_router(adapter: HttpApiChannel) -> APIRouter:
                        if notification else message_content)
             inbound = AdapterMessage(
                 message_id=message_id, sender=sender, channel=target, content=content,
-                segments=segments, kind=kind, is_to_me=req.to_me,
+                segments=segments, kind=kind, is_to_me=req.to_me, trigger_mind=trigger,
                 reply_to_id=req.reply_to_id, reply_content=req.reply_content,
                 session_id="" if notification else req.session_id,
             )
             from agent.channel.manager import get_channel_manager
             for sub in subs:
-                if not sub.turn_id and not notification:
+                if not sub.turn_id and expects_turn:
                     sub.submitted = True
             await get_channel_manager().dispatch_inbound(adapter, inbound)
             accepted = True
@@ -99,8 +104,8 @@ def build_router(adapter: HttpApiChannel) -> APIRouter:
                     else:
                         adapter._callbacks[req.scope] = previous_callback
             if fut is not None:
-                if adapter._pending_replies.get(req.scope) is fut:
-                    adapter._pending_replies.pop(req.scope, None)
+                if adapter._pending_replies.get(key) is fut:
+                    adapter._pending_replies.pop(key, None)
                 if not fut.done():
                     fut.cancel()
                 elif not fut.cancelled():

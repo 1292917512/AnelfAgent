@@ -10,6 +10,7 @@
   "group_policy": "open",
   "group_allow_from": "",
   "require_mention": true,
+  "unmentioned_trigger_percent": 0,
   "self_names": "",
   "ignore_chats": "",
   "send_verify": true,

@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 import lark_oapi as lark
 
 from agent.channel.dedup import MessageDedup
+from agent.channel.group_trigger import sample_unmentioned_group_message
 from agent.channel.schemas import (
     AdapterChannel,
     AdapterMessage,
@@ -19,6 +20,7 @@ from agent.channel.schemas import (
 )
 from core.log import log
 
+from .config import FeishuConfig
 from .helpers import (
     check_bot_mentioned,
     extract_media_key,
@@ -54,7 +56,8 @@ def build_message_handler(
     *,
     client: lark.Client,
     bot_open_id: str,
-    require_mention: bool,
+    config: Callable[[], FeishuConfig],
+    dedup: MessageDedup,
     on_message: OnMessageCallback,
     main_loop: Optional[asyncio.AbstractEventLoop] = None,
     resolve_name: Optional[NameResolver] = None,
@@ -70,10 +73,12 @@ def build_message_handler(
 
     def handler(data: lark.im.v1.P2ImMessageReceiveV1) -> None:
         log("飞书: SDK 事件回调触发", "DEBUG")
+        cfg = config()
         coro = _handle_message_event(
             data, client=client,
             bot_open_id=bot_open_id,
-            require_mention=require_mention,
+            require_mention=cfg.require_mention, unmentioned_trigger_percent=cfg.unmentioned_trigger_percent,
+            dedup=dedup,
             on_message=on_message,
             resolve_name=resolve_name,
             on_chat_seen=on_chat_seen,
@@ -110,6 +115,8 @@ async def _handle_message_event(
     client: lark.Client,
     bot_open_id: str,
     require_mention: bool,
+    unmentioned_trigger_percent: float = 0,
+    dedup: MessageDedup = _dedup,
     on_message: OnMessageCallback,
     resolve_name: Optional[NameResolver] = None,
     on_chat_seen: Optional[ChatSeenCallback] = None,
@@ -125,97 +132,102 @@ async def _handle_message_event(
     message_id = message.message_id or ""
 
     # 去重
-    if _is_duplicate(message_id):
+    if not message_id or dedup.is_duplicate(message_id):
         log(f"飞书: 跳过重复消息 {message_id}", "DEBUG")
         return
 
-    # 忽略 Bot 自己发的消息
-    sender_open_id = ""
-    if sender and sender.sender_id:
-        sender_open_id = sender.sender_id.open_id or ""
-    if sender_open_id == bot_open_id:
-        return
+    try:
+        # 忽略 Bot 自己发的消息
+        sender_open_id = ""
+        if sender and sender.sender_id:
+            sender_open_id = sender.sender_id.open_id or ""
+        if sender_open_id == bot_open_id:
+            return
 
-    msg_type = message.message_type or "text"
-    raw_content = message.content or ""
-    chat_id = message.chat_id or ""
-    chat_type = message.chat_type or "p2p"
-    parent_id = message.parent_id or ""
+        msg_type = message.message_type or "text"
+        raw_content = message.content or ""
+        chat_id = message.chat_id or ""
+        chat_type = message.chat_type or "p2p"
+        parent_id = message.parent_id or ""
 
-    # 登记已知会话（list_known_chats / scope 归一数据源，p2p 需记录对端 open_id）
-    if chat_id and on_chat_seen:
-        on_chat_seen(chat_id, chat_type, sender_open_id)
+        # 登记已知会话（list_known_chats / scope 归一数据源，p2p 需记录对端 open_id）
+        if chat_id and on_chat_seen:
+            on_chat_seen(chat_id, chat_type, sender_open_id)
 
-    # 引用消息原文预览（随 [reply_to:xxx] 标签注入，AI 可看到被回复内容摘要）
-    reply_content = ""
-    if parent_id and client is not None:
-        reply_content = await _fetch_parent_preview(client, parent_id)
+        # 引用消息原文预览（随 [reply_to:xxx] 标签注入，AI 可看到被回复内容摘要）
+        reply_content = ""
+        if parent_id and client is not None:
+            reply_content = await _fetch_parent_preview(client, parent_id)
 
-    # 解析 mentions
-    raw_mentions = getattr(message, "mentions", None)
-    mentions: List[FeishuMention] = []
-    if raw_mentions:
-        mentions = _parse_sdk_mentions(raw_mentions)
+        # 解析 mentions
+        raw_mentions = getattr(message, "mentions", None)
+        mentions: List[FeishuMention] = []
+        if raw_mentions:
+            mentions = _parse_sdk_mentions(raw_mentions)
 
-    # @Bot 检测
-    is_to_me = chat_type == "p2p"  # 私聊始终为 True
-    if not is_to_me:
-        is_to_me = check_bot_mentioned(mentions, bot_open_id)
+        # @Bot 检测
+        is_to_me = chat_type == "p2p"  # 私聊始终为 True
+        if not is_to_me:
+            is_to_me = check_bot_mentioned(mentions, bot_open_id)
 
-    # 群聊 require_mention 过滤
-    is_group = chat_type == "group"
-    trigger_mind = True
-    if is_group and require_mention and not is_to_me:
-        trigger_mind = False
+        # 群聊 require_mention 过滤
+        is_group = chat_type == "group"
+        trigger_mind = True
+        if is_group and require_mention and not is_to_me:
+            trigger_mind = sample_unmentioned_group_message(unmentioned_trigger_percent, chat_id, message_id)
 
-    # 解析文本内容
-    text_content = parse_message_content(raw_content, msg_type)
+        # 解析文本内容
+        text_content = parse_message_content(raw_content, msg_type)
 
-    if mentions:
-        for m in mentions:
-            at_tag = f"[at_uid:{m.id.open_id}]"
-            if msg_type == "text" and m.key:
-                text_content = text_content.replace(m.key, at_tag)
-            elif msg_type == "post" and m.id.open_id and m.name:
-                text_content = text_content.replace(f"@{m.name}", at_tag)
-        text_content = text_content.strip()
+        if mentions:
+            for m in mentions:
+                at_tag = f"[at_uid:{m.id.open_id}]"
+                if msg_type == "text" and m.key:
+                    text_content = text_content.replace(m.key, at_tag)
+                elif msg_type == "post" and m.id.open_id and m.name:
+                    text_content = text_content.replace(f"@{m.name}", at_tag)
+            text_content = text_content.strip()
 
-    # 提取媒体
-    segments: List[MessageSegment] = []
-    await _extract_media(
-        client=client,
-        message_id=message_id,
-        msg_type=msg_type,
-        raw_content=raw_content,
-        segments=segments,
-        max_download_bytes=max_download_bytes,
-    )
+        # 提取媒体
+        segments: List[MessageSegment] = []
+        await _extract_media(
+            client=client,
+            message_id=message_id,
+            msg_type=msg_type,
+            raw_content=raw_content,
+            segments=segments,
+            max_download_bytes=max_download_bytes,
+        )
 
-    # 发送者昵称（contact API + 缓存，权限缺失时回退 open_id）
-    sender_name = await resolve_name(sender_open_id) if resolve_name else ""
+        # 发送者昵称（contact API + 缓存，权限缺失时回退 open_id）
+        sender_name = await resolve_name(sender_open_id) if resolve_name else ""
 
-    # 构建 AdapterMessage
-    adapter_msg = AdapterMessage(
-        message_id=message_id,
-        sender=AdapterUser(
-            platform="feishu",
-            user_id=sender_open_id,
-            user_name=sender_name or sender_open_id,
-        ),
-        channel=AdapterChannel(
-            channel_id=chat_id,
-            channel_type=ChannelType.PRIVATE if chat_type == "p2p" else ChannelType.GROUP,
-        ),
-        content=text_content,
-        segments=segments,
-        is_to_me=is_to_me,
-        trigger_mind=trigger_mind,
-        reply_to_id=parent_id,
-        reply_content=reply_content,
-    )
+        # 构建 AdapterMessage
+        adapter_msg = AdapterMessage(
+            message_id=message_id,
+            session_id=f"thread:{message.thread_id}" if is_group and getattr(message, "thread_id", None) else "",
+            sender=AdapterUser(
+                platform="feishu",
+                user_id=sender_open_id,
+                user_name=sender_name or sender_open_id,
+            ),
+            channel=AdapterChannel(
+                channel_id=chat_id,
+                channel_type=ChannelType.PRIVATE if chat_type == "p2p" else ChannelType.GROUP,
+            ),
+            content=text_content,
+            segments=segments,
+            is_to_me=is_to_me,
+            trigger_mind=trigger_mind,
+            reply_to_id=parent_id,
+            reply_content=reply_content,
+        )
 
-    log(f"飞书: 分发消息 chat={chat_id} sender={sender_open_id} type={msg_type} content={text_content[:100]}")
-    await on_message(adapter_msg)
+        log(f"飞书: 分发消息 chat={chat_id} sender={sender_open_id} type={msg_type} content={text_content[:100]}")
+        await on_message(adapter_msg)
+    except (Exception, asyncio.CancelledError):
+        dedup.discard(message_id)
+        raise
 
 
 # ------------------------------------------------------------------

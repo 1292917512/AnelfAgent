@@ -14,7 +14,7 @@
     "websocket": "Connect from Anelf to the QQ gateway. Use this for local deployments or to send messages to guild channels."
   },
   "events": "Event subscriptions",
-  "eventHint": "Select events your bot can access. Direct chats, group messages and guild mentions are selected by default.",
+  "eventHint": "Direct chats and group messages are selected by default. Enable Receive all messages on QQ Open Platform to receive unmentioned group messages under the same subscription. Full private-guild messages need separate permission.",
   "intent": {
     "chats": "Direct and group chats",
     "mentions": "Guild mentions",
@@ -69,7 +69,8 @@
     "enabled": "Connect automatically when Anelf starts",
     "app_id": "Bot AppID",
     "app_secret": "Bot AppSecret",
-    "require_mention": "Require a mention in groups and guild channels to trigger reasoning",
+    "require_mention": "Require a mention in groups and guild channels (optional random trigger)",
+    "unmentioned_trigger_percent": "Chance of reasoning on an unmentioned message (0–100%, 0 disables)",
     "allowed_chats": "Allowed conversation targets (comma-separated, blank allows all)",
     "intents": "WebSocket event mask"
   }

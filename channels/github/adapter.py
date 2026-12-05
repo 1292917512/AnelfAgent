@@ -221,7 +221,9 @@ class GitHubChannel(GitHubToolsMixin, BaseChannel[GitHubConfig]):
         未配置 reply_relay 时如实失败并给出指引(不静默吞消息);
         回写 GitHub 本身是 github_* 写工具的职责,不经此路径。
         """
-        text_parts = [seg.content for seg in request.segments if seg.type == SegmentType.TEXT]
+        if any(seg.type != SegmentType.TEXT for seg in request.segments):
+            return SendResponse(success=False, error="GitHub 转述仅支持文本，消息尚未转发")
+        text_parts = [seg.content for seg in request.segments]
         text = "\n".join(t for t in text_parts if t).strip()
         if not text:
             return SendResponse(success=False, error="空消息")

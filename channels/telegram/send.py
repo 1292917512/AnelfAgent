@@ -12,7 +12,6 @@ from core.log import log
 from .errors import (
     is_chat_migrated,
     is_html_parse_error,
-    is_thread_not_found,
     with_retry,
 )
 from .helpers import build_inline_keyboard, build_thread_params
@@ -63,11 +62,6 @@ async def send_text(
             if is_html_parse_error(exc) and parse_mode:
                 log("HTML 解析失败，回退纯文本", "WARNING")
                 params.pop("parse_mode", None)
-                msg = await bot.send_message(**params)
-                return msg.message_id
-            if is_thread_not_found(exc) and "message_thread_id" in params:
-                log("话题不存在，移除 thread_id 重试", "WARNING")
-                params.pop("message_thread_id", None)
                 msg = await bot.send_message(**params)
                 return msg.message_id
             raise
@@ -290,16 +284,14 @@ async def edit_message_text(
         params["reply_markup"] = reply_markup
 
     try:
-        await bot.edit_message_text(**params)
-        return True
+        return bool(await bot.edit_message_text(**params))
     except Exception as exc:
         if "message is not modified" in str(exc).lower():
             return True
         if is_html_parse_error(exc) and parse_mode:
             params.pop("parse_mode", None)
             try:
-                await bot.edit_message_text(**params)
-                return True
+                return bool(await bot.edit_message_text(**params))
             except Exception:
                 log("edit_message_text 异常已忽略", "DEBUG")
         log(f"editMessageText 失败: {exc}", "WARNING")
@@ -312,8 +304,7 @@ async def delete_message(
     message_id: int,
 ) -> bool:
     try:
-        await bot.delete_message(chat_id=chat_id, message_id=message_id)
-        return True
+        return bool(await bot.delete_message(chat_id=chat_id, message_id=message_id))
     except Exception as exc:
         log(f"deleteMessage 失败: {exc}", "WARNING")
         return False

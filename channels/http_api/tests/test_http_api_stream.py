@@ -160,6 +160,25 @@ class TestSendTextStreamDelivery:
 
         asyncio.run(scenario())
 
+    def test_concurrent_requests_only_receive_their_own_reply(self) -> None:
+        from core.tool_context import tool_request
+
+        channel = HttpApiChannel()
+
+        async def scenario() -> None:
+            scope = channel._delivery_key("room", channel_type="group")
+            first = channel._expect_reply("room", channel_type="group", message_id="first")
+            second = channel._expect_reply("room", channel_type="group", message_id="second")
+            with tool_request(scope, message_id="second"):
+                await channel.send_text("room", "two", channel_type="group")
+            assert second.result() == "two" and not first.done()
+            await channel._on_after_reply({"scope": scope, "message_id": "second", "reason": "failed"})
+            with tool_request(scope, message_id="first"):
+                await channel.send_text("room", "one", channel_type="group")
+            assert first.result() == "one"
+
+        asyncio.run(scenario())
+
     def test_pending_replies_are_isolated_by_session(self) -> None:
         channel = HttpApiChannel()
 
@@ -186,7 +205,7 @@ class TestSendTextStreamDelivery:
             with pytest.raises(RuntimeError, match="被取代"):
                 await old
             assert not other.done()
-            assert channel._pending_replies[channel._delivery_key("u1", "topic-1")] is new
+            assert channel._pending_replies[(channel._delivery_key("u1", "topic-1"), "")] is new
 
         asyncio.run(scenario())
 

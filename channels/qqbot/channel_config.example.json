@@ -5,5 +5,6 @@
   "connection_mode": "webhook",
   "intents": 1107296256,
   "require_mention": true,
+  "unmentioned_trigger_percent": 0,
   "allowed_chats": ""
 }

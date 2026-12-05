@@ -19,7 +19,7 @@ from .types import ReplyTarget, TelegramMessageContext
 def build_message_context(
     update: Any,
     bot_username: str,
-    require_mention: bool,
+    bot_id: int | None = None,
 ) -> Optional[TelegramMessageContext]:
     """从 Telegram Update 构建消息上下文。不满足过滤条件时返回 None。"""
     message = update.effective_message
@@ -42,13 +42,7 @@ def build_message_context(
 
     raw_text = message.text or message.caption or ""
 
-    explicit_mention = has_bot_mention(raw_text, bot_username)
-
-    bot_id = None
-    try:
-        bot_id = update.get_bot().id if hasattr(update, "get_bot") else None
-    except Exception:
-        pass  # bot_id 仅用于检测 implicit_mention，获取失败不影响消息处理
+    explicit_mention = has_bot_mention(message, bot_username, bot_id)
     reply_msg = message.reply_to_message
     reply_from_id = reply_msg.from_user.id if reply_msg and reply_msg.from_user else None
     implicit_mention = (
@@ -56,7 +50,7 @@ def build_message_context(
     )
 
     # 私聊始终视为"to me"；群聊才受 require_mention 约束
-    was_mentioned = not is_group or explicit_mention or implicit_mention or (not require_mention)
+    was_mentioned = not is_group or explicit_mention or implicit_mention
 
     reply_target = _describe_reply_target(reply_msg) if reply_msg else None
 

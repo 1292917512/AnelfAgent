@@ -1,4 +1,9 @@
-"""外部消息排队规则。"""
+"""外部消息排队规则。
+
+模型沿会话历史收到频道选中的群聊消息，包括未提及它的普通聊天。
+触发一个正常思考回合，消息本身不额外占用 token。
+排队只影响调度，不改动提示词稳定前缀。
+"""
 
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ def should_enqueue_external_message(anything: Everything, *, reflecting: bool) -
     if (
         reflecting
         and isinstance(anything, EverythingGroup)
+        and anything.message_kind != "chat"
         and not bool(getattr(anything, "to_me", False))
     ):
         return False

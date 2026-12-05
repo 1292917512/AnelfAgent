@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Optional
 
 from .types import InlineKeyboard, ThreadSpec
@@ -26,9 +27,24 @@ def resolve_thread_spec(
 
 def build_thread_params(thread: Optional[ThreadSpec]) -> Dict[str, Any]:
     """构建 Telegram API 的 message_thread_id 参数。"""
-    if thread and thread.id is not None and thread.scope == "forum":
+    if thread and thread.id is not None and thread.scope in {"forum", "dm"}:
         return {"message_thread_id": thread.id}
     return {}
+
+
+def outbound_thread(options: dict[str, Any]) -> Optional[ThreadSpec]:
+    """恢复话题会话的原生 ID，拒绝目标冲突。"""
+    session = str(options.get("session_id") or "")
+    explicit = options.get("thread_id")
+    stored = session.removeprefix("topic:") if session.startswith("topic:") else None
+    if stored is None and explicit in (None, ""):
+        return None
+    value = str(explicit) if explicit not in (None, "") else stored
+    if value is None or not value.isascii() or not value.isdigit() or int(value) < 1:
+        raise ValueError("Telegram 话题 ID 必须是正整数")
+    if stored is not None and stored != value:
+        raise ValueError("Telegram 会话与指定话题不一致")
+    return ThreadSpec(id=int(value), scope="forum")
 
 
 def build_peer_id(chat_id: int, thread_id: Optional[int] = None) -> str:
@@ -86,16 +102,25 @@ def split_caption(text: str, limit: int = 1024) -> tuple[str, str]:
     return text[:cut], text[cut:].lstrip("\n")
 
 
+def _mention_pattern(bot_username: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![A-Za-z0-9_.])@" + re.escape(bot_username) + r"(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
 def strip_bot_mention(text: str, bot_username: str) -> str:
-    if bot_username:
-        text = text.replace(f"@{bot_username}", "").strip()
-    return text
+    return _mention_pattern(bot_username).sub("", text).strip() if bot_username else text
 
 
-def has_bot_mention(text: str, bot_username: str) -> bool:
-    if not bot_username:
-        return False
-    return f"@{bot_username}" in text
+def has_bot_mention(message: Any, bot_username: str, bot_id: int | None) -> bool:
+    raw = message.text or message.caption or ""
+    entities = message.entities if message.text else message.caption_entities
+    if not entities:
+        return bool(bot_username and _mention_pattern(bot_username).search(raw))
+    parsed = message.parse_entities() if message.text else message.parse_caption_entities()
+    return any(
+        (entity.type == "mention" and bool(bot_username) and token.casefold() == "@" + bot_username.casefold())
+        or (entity.type == "text_mention" and entity.user is not None and entity.user.id == bot_id)
+        for entity, token in parsed.items()
+    )
 
 
 def has_entity_mention(entities: Optional[list]) -> bool:

@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from agent.channel.base import BaseChannel, ChannelMetadata
 from agent.channel.channel_types import ChannelCapability
+from agent.channel.group_trigger import sample_unmentioned_group_message
 from agent.channel.schemas import (
     AdapterChannel,
     AdapterMessage,
@@ -137,11 +138,11 @@ class WcautoChannel(WcautoToolsMixin, BaseChannel[WcautoConfig]):
             return
 
         self._remember_chat(message)
+        if message.kind == MessageKind.CHAT and not message.trigger_mind:
+            message.trigger_mind = sample_unmentioned_group_message(
+                self._cfg("unmentioned_trigger_percent", 0), message.channel.channel_id, message.message_id,
+            )
         await self._maybe_download_media(message)
-
-        # 群聊未 @我 时只入库不唤醒（与 QQ require_mention 语义一致）
-        if message.channel.channel_type == ChannelType.GROUP and not message.is_to_me:
-            message.trigger_mind = False
         await self.on_message(message)
 
     async def _handle_recall_event(self, data: Dict[str, Any]) -> None:
@@ -225,8 +226,8 @@ class WcautoChannel(WcautoToolsMixin, BaseChannel[WcautoConfig]):
     # ------------------------------------------------------------------
 
     async def _maybe_download_media(self, message: AdapterMessage) -> None:
-        """私聊/@我 的媒体按配置自动下载到 workspace/uploads/wcauto/。"""
-        if message.channel.channel_type == ChannelType.GROUP and not message.is_to_me:
+        """为触发思考的消息按配置下载媒体到 workspace/uploads/wcauto/。"""
+        if not message.trigger_mind:
             return
         auto = {
             SegmentType.IMAGE: bool(self._cfg("auto_download_image", True)),

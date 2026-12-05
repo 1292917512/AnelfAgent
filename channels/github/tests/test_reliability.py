@@ -22,6 +22,20 @@ from channels.github.state import DigestBuffer, EventStats
 from channels.github.tests.test_tools import _channel
 
 
+async def test_mixed_reply_is_rejected_before_relaying_text(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from agent.channel.schemas import AdapterChannel, SendRequest, SendSegment
+
+    channel = _channel(GitHubConfig(reply_relay="telegram:room"))
+    relay = AsyncMock()
+    monkeypatch.setattr("agent.channel.output_tools.send_text_to_channel", relay)
+    request = SendRequest(adapter_key="github", channel=AdapterChannel(channel_id="owner/repo"),
+                          segments=[SendSegment(content="text"), SendSegment(type="image", file_path="file")])
+    assert not (await channel.forward_message(request)).success
+    relay.assert_not_awaited()
+
+
 class Channel:
     def __init__(self, config: GitHubConfig) -> None:
         self.config = config

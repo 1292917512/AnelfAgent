@@ -44,6 +44,7 @@ class Updater:
     stops: int = 0
 
     async def start_polling(self, **kwargs: Any) -> None:
+        assert kwargs["drop_pending_updates"] is False
         if self.fail:
             raise TimedOut()
         self.running = True
@@ -66,8 +67,10 @@ class Application:
     bot: Bot = field(default_factory=Bot)
     updater: Updater = field(default_factory=Updater)
 
+    handlers: list[Any] = field(default_factory=list)
+
     def add_handler(self, handler: Any) -> None:
-        pass
+        self.handlers.append(handler)
 
     async def initialize(self) -> None:
         self.initialized.set()
@@ -123,6 +126,20 @@ async def channel(monkeypatch: pytest.MonkeyPatch):
     finally:
         await adapter.stop()
         EntityRegistry.unregister(adapter.get_entity_name())
+
+
+async def test_update_handlers_do_not_shadow_channel_posts_or_edits(channel) -> None:
+    from telegram import Update
+
+    adapter, app, _, _ = channel
+    await adapter.start()
+    for kind, expected in [("message", "_on_message"), ("edited_message", "_on_edited_message"),
+                           ("channel_post", "_on_channel_post")]:
+        chat_type = "channel" if kind == "channel_post" else "supergroup"
+        update = Update.de_json({"update_id": 1, kind: {"message_id": 2, "date": 1, "text": "hello",
+                                "chat": {"id": -1, "type": chat_type}}}, None)
+        matches = [handler.callback.__name__ for handler in app.handlers if handler.check_update(update)]
+        assert matches == [expected]
 
 
 async def test_start_and_stop_do_not_block_main_loop(channel) -> None:

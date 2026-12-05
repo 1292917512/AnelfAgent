@@ -57,7 +57,7 @@ from pydantic import BaseModel, Field
 from core.entity import BaseEntity, EntityType
 from core.log import log
 
-from .channel_types import ChannelCapability, ChannelStatus, _err, _ok
+from .channel_types import ChannelCapability, ChannelStatus, _ok
 from .reply_policy import ReplyPolicy
 from .schemas import (
     AdapterChannel,
@@ -311,7 +311,7 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
                     message_id=message_ids[0],
                     message_ids=message_ids,
                 )
-            return SendResponse(success=True, message_id="empty")
+            return SendResponse(success=True, message_id=None if request.segments else "empty")
         except Exception as exc:
             return SendResponse(success=False, error=str(exc))
 
@@ -328,10 +328,12 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
         session_id = request.extra.get("session_id")
         if session_id:
             kwargs["session_id"] = session_id
+        if request.thread_id is not None:
+            kwargs["thread_id"] = request.thread_id
+        if request.reply_to:
+            kwargs["reply_to"] = request.reply_to
         if seg_type == "text":
             args: Tuple[Any, ...] = (seg.content,)
-            if request.reply_to:
-                kwargs["reply_to"] = request.reply_to
             parse_mode = request.parse_mode or seg.parse_mode
             if parse_mode:
                 kwargs["parse_mode"] = parse_mode
@@ -354,11 +356,9 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
             return False, [], "返回格式异常"
         if not isinstance(result, dict):
             return False, [], "返回格式异常"
-        ids: List[str] = []
-        for mid in result.get("message_ids") or []:
-            ids.append(str(mid))
+        ids = list(dict.fromkeys(str(mid) for mid in result.get("message_ids") or [] if mid))
         single = result.get("message_id")
-        if single:
+        if single and str(single) not in ids:
             ids.append(str(single))
         if not result.get("success"):
             return False, ids, str(result.get("error") or "未知错误")
@@ -422,13 +422,11 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
             extra=kwargs,
         )
         resp = await self.forward_message(req)
-        if resp.success:
-            return _ok({"chat_id": chat_id, "message_id": resp.message_id})
-        return _err(resp.error or "发送失败")
+        return json.dumps({"chat_id": chat_id, **resp.model_dump(exclude_none=True)}, ensure_ascii=False)
 
     def _media_tool_result(self, resp: SendResponse) -> str:
         """序列化单段媒体回执，平台可附带不确定状态和已送达 ID。"""
-        return _ok({"message_id": resp.message_id}) if resp.success else _err(resp.error or "失败")
+        return resp.model_dump_json(exclude_none=True)
 
     async def send_photo(
         self,

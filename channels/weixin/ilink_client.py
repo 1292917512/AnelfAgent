@@ -569,7 +569,7 @@ def _mime_from_filename(filename: str) -> str:
 
 def guess_chat_type(message: Dict[str, Any], account_id: str) -> "tuple[str, str]":
     """判断消息是私聊还是群聊，返回 (chat_type, effective_chat_id)。"""
-    room_id = str(message.get("room_id") or message.get("chat_room_id") or "").strip()
+    room_id = str(message.get("group_id") or message.get("room_id") or message.get("chat_room_id") or "").strip()
     to_user_id = str(message.get("to_user_id") or "").strip()
     is_group = bool(room_id) or (
         to_user_id and account_id and to_user_id != account_id and message.get("msg_type") == 1

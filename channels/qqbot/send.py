@@ -70,7 +70,7 @@ class Replies:
     def anchor(self, target: Target, reply_to: str | None) -> str:
         if reply_to:
             return reply_to
-        window = 3600 if target.kind == "c2c" else 300
+        window = 3600 if target.kind in {"c2c", "group"} else 300
         trace = request_trace()
         if trace:
             message_id = trace["message_id"]

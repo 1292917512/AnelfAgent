@@ -264,7 +264,7 @@ Web 记忆页提供长期记忆、便签、关系、召回测试、标签治理�
 | **微信 `weixin`** | iLink Bot API，扫码登录、无需公网 webhook；见[说明](channels/weixin/README.md) |
 | **个人微信 `wcauto`** | Windows 桌面桥，私聊 / 群聊 / 媒体 / 朋友圈；独立桥负载与写操作开关，见[说明](channels/wcauto/README.md) |
 | **飞书** | WebSocket 事件；另有[飞书任务委派 ACP](docs/feishu-task-binding.md) |
-| **Telegram** | Bot API 长轮询 / Webhook |
+| **Telegram** | Bot API 长轮询 |
 | **GitHub** | 仓库事件轮询或 Webhook，优先级唤醒与聚合，AI 可反查及回写；见[说明](channels/github/README.md) |
 | **AcFun** | 弹幕与私信 |
 | **Minecraft** | Mineflayer MCP 游戏陪玩与任务操作；源码和已安装负载分别管理，见[说明](channels/minecraft/README.md) |

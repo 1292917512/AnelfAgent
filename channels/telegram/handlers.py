@@ -10,6 +10,7 @@ import re
 import time as _time
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, List, Optional
 
+from agent.channel.group_trigger import sample_unmentioned_group_message
 from agent.channel.schemas import (
     AdapterChannel,
     AdapterMessage,
@@ -19,7 +20,7 @@ from agent.channel.schemas import (
     SegmentType,
 )
 from core.log import log
-from core.tags import forward_tag, tag_label
+from core.tags import at_uid_tag, forward_tag, tag_label
 
 from .context import build_message_context
 from .helpers import build_sender_label, strip_bot_mention
@@ -53,33 +54,30 @@ async def handle_message(
     *,
     bot_username: str,
     require_mention: bool,
+    unmentioned_trigger_percent: float = 0,
     on_message: Callable[[AdapterMessage], Awaitable[None]],
 ) -> None:
     """主消息处理入口。"""
-    msg_ctx = build_message_context(update, bot_username, require_mention)
+    msg_ctx = build_message_context(update, bot_username, context.bot.id)
     if msg_ctx is None:
         return
 
-    # 获取机器人 ID 用于识别 @me
-    bot_id: int | None = None
-    try:
-        bot_id = context.bot.id if hasattr(context, "bot") and context.bot else None
-    except Exception as e:
-        log(f"获取 bot_id 失败: {e}", "DEBUG")
-
     message = update.effective_message
-    content, segments = await _async_extract(message, context, bot_id)
+    content, segments = await _async_extract(message, context)
     if not content and not segments:
         log(f"Telegram 消息内容为空，跳过 (chat={msg_ctx.chat_id})", "DEBUG")
         return
 
-    content = strip_bot_mention(content, bot_username)
+    if msg_ctx.was_mentioned:
+        content = strip_bot_mention(content, bot_username) or content
 
     adapter_msg = _build_adapter_message(
         update, content,
         segments=segments,
         is_to_me=msg_ctx.was_mentioned,
-        trigger_mind=msg_ctx.was_mentioned,
+        trigger_mind=msg_ctx.was_mentioned or not require_mention or sample_unmentioned_group_message(
+            unmentioned_trigger_percent, str(msg_ctx.chat_id), str(msg_ctx.message_id),
+        ),
         reply_context=msg_ctx.reply_target,
         forward_origin=msg_ctx.forward_origin,
     )
@@ -102,6 +100,8 @@ async def handle_callback_query(
     except Exception as e:
         log(f"回调查询应答失败: {e}", "DEBUG")
 
+    if update.effective_chat is None or update.effective_message is None:
+        return
     data = query.data
     adapter_msg = _build_adapter_message(update, data, is_to_me=True)
     await on_message(adapter_msg)
@@ -113,10 +113,11 @@ async def handle_edited_message(
     *,
     bot_username: str,
     require_mention: bool,
+    unmentioned_trigger_percent: float = 0,
     on_message: Callable[[AdapterMessage], Awaitable[None]],
 ) -> None:
     """编辑消息处理（当作新消息重新处理）。"""
-    msg_ctx = build_message_context(update, bot_username, require_mention)
+    msg_ctx = build_message_context(update, bot_username, context.bot.id)
     if msg_ctx is None:
         return
 
@@ -125,14 +126,17 @@ async def handle_edited_message(
     if not content and not segments:
         return
 
-    content = strip_bot_mention(content, bot_username)
+    if msg_ctx.was_mentioned:
+        content = strip_bot_mention(content, bot_username) or content
     content = f"[编辑] {content}"
 
     adapter_msg = _build_adapter_message(
         update, content,
         segments=segments,
         is_to_me=msg_ctx.was_mentioned,
-        trigger_mind=msg_ctx.was_mentioned,
+        trigger_mind=msg_ctx.was_mentioned or not require_mention or sample_unmentioned_group_message(
+            unmentioned_trigger_percent, str(msg_ctx.chat_id), str(msg_ctx.message_id),
+        ),
     )
     log(f"Telegram 编辑消息: chat={msg_ctx.chat_id} content={content[:100]}")
     await on_message(adapter_msg)
@@ -235,14 +239,14 @@ async def _tg_download(
         return "", ""
 
 
-def _parse_mentions(text: str, entities: list, bot_id: int | None = None) -> str:
+def _parse_mentions(text: str, entities: list) -> str:
     """解析消息中的 @ 提及，转换为 [at_uid:xxx] 标准标签。"""
     if not entities or not text:
         return text
 
     sorted_entities = sorted(entities, key=lambda e: getattr(e, "offset", 0), reverse=True)
 
-    result = text
+    result = text.encode("utf-16-le")
     for entity in sorted_entities:
         ent_type = getattr(entity, "type", None)
         offset = getattr(entity, "offset", 0)
@@ -250,22 +254,22 @@ def _parse_mentions(text: str, entities: list, bot_id: int | None = None) -> str
         if ent_type == "text_mention":
             user = getattr(entity, "user", None)
             if user:
-                at_text = f"[at_uid:{user.id}]"
-                result = result[:offset] + at_text + result[offset + length:]
+                at_text = tag_label(at_uid_tag.get_tag_name(), str(user.id)).encode("utf-16-le")
+                result = result[:2 * offset] + at_text + result[2 * (offset + length):]
 
-    return result
+    return result.decode("utf-16-le")
 
 
 async def _async_extract(
-    message: Any, context: ContextTypes.DEFAULT_TYPE, bot_id: int | None = None
+    message: Any, context: ContextTypes.DEFAULT_TYPE
 ) -> tuple[str, List[MessageSegment]]:
     """异步提取消息内容和媒体段。"""
     segments: List[MessageSegment] = []
-    caption = message.caption or ""
+    caption = _parse_mentions(message.caption or "", message.caption_entities or [])
 
     if message.text:
         entities = message.entities or []
-        text = _parse_mentions(message.text, entities, bot_id)
+        text = _parse_mentions(message.text, entities)
         return text, segments
 
     if message.photo:
@@ -433,6 +437,11 @@ def _build_adapter_message(
     is_group = chat.type in ("group", "supergroup") if chat else False
     channel_id = str(chat.id) if chat else user_id
 
+    thread_id = getattr(message, "message_thread_id", None)
+    is_forum = is_group and bool(getattr(chat, "is_forum", False))
+    has_topic = isinstance(thread_id, int) and thread_id > 0 and (
+        (is_forum and thread_id != 1) or (chat is not None and chat.type == "private")
+    )
     reply_to_id = ""
     reply_content = ""
 
@@ -453,6 +462,7 @@ def _build_adapter_message(
 
     return AdapterMessage(
         message_id=str(message.message_id) if message else "",
+        session_id=f"topic:{thread_id}" if has_topic else "",
         sender=AdapterUser(
             platform="telegram",
             user_id=user_id,

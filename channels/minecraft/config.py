@@ -2,10 +2,10 @@
 
 from pydantic import Field
 
-from agent.channel.base import ChannelConfig
+from agent.channel.group_trigger import GroupMentionConfig
 
 
-class MinecraftConfig(ChannelConfig):
+class MinecraftConfig(GroupMentionConfig):
     """连接现有 Minecraft MCP 执行器的频道配置。"""
 
     enabled: bool = Field(default=False, description="启用 Minecraft 游戏聊天")
@@ -27,7 +27,7 @@ class MinecraftConfig(ChannelConfig):
     )
     require_mention: bool = Field(
         default=False,
-        description="公共聊天需要 @机器人才回应；陪玩建议关闭（玩家说话即唤醒）",
+        description="公聊按 @ 和未提及触发概率唤醒。关闭时允许的玩家每次发言均可唤醒",
     )
     poll_interval_seconds: float = Field(
         default=1.0,

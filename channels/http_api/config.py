@@ -8,17 +8,18 @@ from __future__ import annotations
 
 from pydantic import Field, model_validator
 
-from agent.channel.base import ChannelConfig
+from agent.channel.group_trigger import GroupMentionConfig
 
 CHANNEL_DISPLAY_NAME = "HTTP/HTTPS API"
 
 
-class HttpApiConfig(ChannelConfig):
+class HttpApiConfig(GroupMentionConfig):
     """HTTP/HTTPS API 频道配置。"""
 
     enabled: bool = Field(default=True, description=f"启动时启用 {CHANNEL_DISPLAY_NAME} 频道")
     host: str = Field(default="127.0.0.1", description="HTTP/HTTPS 监听地址")
     port: int = Field(default=8091, ge=1, le=65535, description="HTTP/HTTPS 监听端口")
+    require_mention: bool = Field(default=False, description="群聊根据入站 to_me 标记和未提及触发概率唤醒思考")
     reply_timeout: int = Field(default=60, ge=1, description="等待 Agent 回复的超时时间（秒）")
     ssl_certfile: str = Field(default="", description="HTTPS PEM 证书文件，与私钥同时配置")
     ssl_keyfile: str = Field(default="", description="HTTPS PEM 私钥文件")
@@ -39,7 +40,7 @@ class HttpApiConfig(ChannelConfig):
     callback_url: str = Field(
         default="", description="默认出站回调地址（Agent 主动消息以 POST JSON 推送到该 webhook）")
     callback_token: str = Field(
-        default="", description="出站回调 Bearer Token（空则不带认证头）",
+        default="", description="默认出站回调地址专用的 Bearer Token",
         json_schema_extra={"value_type": "password"})
     callback_timeout: int = Field(default=10, ge=1, description="出站回调请求超时时间（秒）")
 

@@ -10,10 +10,10 @@ from typing import Literal
 
 from pydantic import Field
 
-from agent.channel.base import ChannelConfig
+from agent.channel.group_trigger import GroupMentionConfig
 
 
-class TelegramConfig(ChannelConfig):
+class TelegramConfig(GroupMentionConfig):
     """Telegram 频道配置（pydantic 强类型）。"""
 
     enabled: bool = Field(default=False, description="是否启用 Telegram 频道")
@@ -24,12 +24,11 @@ class TelegramConfig(ChannelConfig):
         default="system", description="网络策略：system 全局规则 / direct 直连 / proxy 全局代理",
         json_schema_extra={"related_key": "proxy_enabled"})
     require_mention: bool = Field(
-        default=False, description="群聊中是否需要 @Bot 才触发思考（不配置则所有消息均触发）")
+        default=False, description="群聊按 @、回复机器人和未提及触发概率唤醒。关闭时每条已接收的普通群消息均可唤醒")
     channel_post_trigger: bool = Field(
         default=False, description="频道帖子是否触发思考（默认关闭，帖子仅感知入窗不唤醒 Mind）")
     reply_to_mode: Literal["first", "all", "off"] = Field(
         default="first", description="回复引用策略")
-    stream_mode: Literal["off", "draft"] = Field(default="off", description="流式输出模式")
     parse_mode: Literal["html", "plain"] = Field(default="html", description="消息格式化模式")
     link_preview: bool = Field(default=True, description="是否启用链接预览")
     text_limit: int = Field(default=4096, description="单条消息字符限制")
