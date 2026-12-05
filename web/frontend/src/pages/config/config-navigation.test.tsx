@@ -71,9 +71,12 @@ it("clears a previous search and refocuses when navigating to the same key again
   const user = userEvent.setup();
   const { router, client } = open("/webui/config?q=does-not-match");
   await screen.findByText("No matching config items");
+  const search = () => screen.getByRole<HTMLInputElement>("textbox", { name: "Search config (key / description)" });
+  expect(search().value).toBe("does-not-match");
   await user.click(screen.getByRole("link", { name: "Round limit settings" }));
   await waitFor(() => expect(document.activeElement?.id).toBe(configItemId("max_tool_iterations")));
   expect(router.state.location.search).toBe("?key=max_tool_iterations");
+  expect(search().value).toBe("");
   const previous = scroll.mock.calls.length;
   const input = screen.getByRole("spinbutton", { name: "Maximum tool rounds" });
   input.focus();
@@ -84,6 +87,10 @@ it("clears a previous search and refocuses when navigating to the same key again
   expect(scroll.mock.calls.length).toBe(previous);
   await user.click(screen.getByRole("link", { name: "Round limit settings" }));
   await waitFor(() => expect(scroll.mock.calls.length).toBeGreaterThan(previous));
+  await act(async () => { await router.navigate(-2); });
+  expect(search().value).toBe("does-not-match");
+  await act(async () => { await router.navigate(1); });
+  expect(search().value).toBe("");
 });
 
 it("locates either key in a compound configuration row", async () => {

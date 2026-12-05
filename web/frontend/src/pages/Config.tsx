@@ -1,13 +1,14 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { configMetaApi } from "@/lib/api";
 import { PageContainer, PageHeader } from "@/components/common/PageContainer";
-import { Loader2, Search, SlidersHorizontal, X } from "lucide-react";
+import { Loader2, SlidersHorizontal } from "lucide-react";
 import { buildConfigTree, findGroupOfKey, searchConfigItems } from "@/pages/config/configTree";
 import { ConfigSidebar } from "@/pages/config/ConfigSidebar";
 import { ConfigGroupPicker } from "@/pages/config/ConfigGroupPicker";
+import { ConfigSearchInput } from "@/pages/config/ConfigSearchInput";
 import { ConfigSection } from "@/pages/config/ConfigSection";
 import { ConfigDetailDrawer } from "@/pages/config/ConfigDetailDrawer";
 import { ConversationWindowRow } from "@/pages/config/ConversationWindowRow";
@@ -37,6 +38,9 @@ function useConfigOrder(): { moduleOrder: string[]; sectionOrder: string[] } {
 export default function Config() {
   const { t } = useTranslation(["config", "common"]);
   const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
+  // 同一历史项中的查询替换保留输入框，浏览器返回或进入其他配置链接时从 URL 恢复。
+  const searchEntry: string = location.state?.configSearchEntry ?? location.key;
   const focusKey = searchParams.get("key");
   const activeGroup = searchParams.get("group");
   const setActiveGroup = (group: string) => setSearchParams((current) => {
@@ -48,7 +52,7 @@ export default function Config() {
     if (value) next.set("q", value); else next.delete("q");
     next.delete("key");
     return next;
-  }, { replace: true });
+  }, { replace: true, state: { ...location.state, configSearchEntry: searchEntry } });
   const [detail, setDetail] = useState<{ key: string; group: string } | null>(null);
   const { moduleOrder, sectionOrder } = useConfigOrder();
 
@@ -99,28 +103,7 @@ export default function Config() {
         </aside>
 
         <div className="flex-1 min-w-0 space-y-4">
-          {/* 搜索框 */}
-          <div className="relative">
-            <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              aria-label={t("searchPlaceholder")}
-              placeholder={t("searchPlaceholder")}
-              className="w-full bg-card border border-border rounded-md pl-9 pr-9 py-2 text-sm text-foreground outline-none focus:border-ring placeholder:text-muted"
-            />
-            {searching && (
-              <button
-                type="button"
-                onClick={() => setQuery("")}
-                aria-label={t("common:close")}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-foreground"
-              >
-                <X size={15} />
-              </button>
-            )}
-          </div>
+          <ConfigSearchInput key={searchEntry} initialQuery={query} onSearch={setQuery} />
 
           {!searching && <ConfigGroupPicker tree={tree} active={currentGroup?.group ?? null} onSelect={setActiveGroup} />}
 
