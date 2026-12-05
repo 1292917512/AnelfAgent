@@ -112,19 +112,22 @@ async def reply_loop(
                 except Exception:
                     push_watermark = 0
             async def prepare() -> tuple[List[Dict], List[Dict]]:
-                pending_images = list(images or []) + mind.pfc.collect_images(scope=scope)
                 pending_media = mind.pfc.collect_media(scope=scope)
-                if pending_images or pending_media:
-                    mind.tool_assembly.activate_media_tools(pending_images, pending_media)
                 if pending_media:
                     from agent.mind.execution.media_pipeline import process_segments
                     media_texts = await process_segments(pending_media, scope)
                     if media_texts:
                         await mind.conversation_data.append_context(anything, "\n".join(media_texts))
-                tools = await mind.tool_assembly.get_active_tool_schemas(adapter_key, scope=scope)
                 messages = await coordinator.prepare_recollection(mind, anything=anything)
-                if pending_images:
-                    messages = await apply_vision(mind, messages, pending_images, anything)
+                _, through_id = snapshot_watermark(messages)
+                with mind.pfc.collect_images(scope, through_id=through_id) as pending_images:
+                    if images or pending_images or pending_media:
+                        mind.tool_assembly.activate_media_tools(images or pending_images, pending_media)
+                    tools = await mind.tool_assembly.get_active_tool_schemas(adapter_key, scope=scope)
+                    if pending_images or images:
+                        messages = await apply_vision(
+                            mind, messages, pending_images, direct=(anything, images) if images else None,
+                        )
                 return tools, messages
 
             prepared, aborted = await _await_with_abort(

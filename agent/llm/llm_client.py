@@ -1013,6 +1013,7 @@ class LLMClient(BaseEntity):
         # 仅在未产出任何增量时允许换参重试，防重复下发
         emitted = False
         while True:
+            next_item: int | None = 0
             try:
                 async for event in self.responses_stream(**stream_kwargs):
                     if event.type == "response.output_text.delta":
@@ -1029,17 +1030,21 @@ class LLMClient(BaseEntity):
                             emitted = True
                             yield ChatStreamDelta(reasoning_content=reasoning)
                     elif event.type == "response.output_item.done":
-                        # item 完成边界：function_call 到达即完整（item.done
-                        # 携带闭合的 arguments），不等 response.completed。
-                        # 提前分发可能已启动执行，计入 emitted 禁止换参重试
+                        # 缺号或乱序时只能以 completed 给出的整批顺序为准。
+                        if next_item is None or event.data.get("output_index") != next_item:
+                            next_item = None
+                            continue
+                        next_item += 1
                         item = event.data.get("item")
-                        call = (
-                            _tool_call_from_item(item)
-                            if isinstance(item, dict) else None
-                        )
+                        if not isinstance(item, dict) or not item.get("type"):
+                            next_item = None
+                            continue
+                        call = _tool_call_from_item(item)
                         if call is not None:
                             emitted = True
                             yield ChatStreamDelta(early_tool_calls=[call])
+                        elif item["type"] in ("function_call", "custom_tool_call"):
+                            next_item = None
                     elif event.type in ("response.completed", "response.incomplete"):
                         result = parse_responses_payload(event.data.get("response") or event.data)
                         chat_result = result.to_chat_result()

@@ -77,12 +77,13 @@ async def vision_look(source: str = "screen") -> str:
             changed, buffered.frame_ref,
         )
     # 外部推送源：取该源最新帧（附帧年龄——AI 判断画面时效的依据）
-    latest = buffer.latest_by_source.get(source)
-    if latest is None:
+    state = buffer.sources.get(source)
+    if state is None:
         return tool_error(
             f"外部视觉源 {source} 尚无推送画面", cause=ErrorCause.STATE, retryable=True,
         )
     import time
+    latest = state.latest
     age_s = max(0, int(time.time() - latest.captured_at))
     result = json.loads(_frame_result(
         latest.path, f"{source} 最新推送画面（{age_s} 秒前捕获）", False))
@@ -160,7 +161,8 @@ def vision_sources() -> str:
     buffer = get_vision_buffer()
     out = []
     for src in all_sources():
-        latest = buffer.latest_by_source.get(src.key)
+        state = buffer.sources.get(src.key)
+        latest = state.latest if state else None
         out.append({
             "key": src.key,
             "display_name": src.display_name,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Iterable, Set
+from contextlib import nullcontext
 from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any, List, Optional
@@ -84,8 +85,8 @@ class FakePFC:
     def consume_scope_task(self, scope, *, through_ts=None) -> bool:
         return True
 
-    def collect_images(self, scope: str = "") -> list:
-        return []
+    def collect_images(self, scope: str, *, through_id: int) -> nullcontext[dict]:
+        return nullcontext({})
 
     def collect_media(self, scope: str = "") -> list:
         return []

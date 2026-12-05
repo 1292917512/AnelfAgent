@@ -691,6 +691,27 @@ async def test_chat_stream_via_responses() -> None:
     assert final.usage is not None and final.usage.total_tokens == 5
 
 
+@pytest.mark.parametrize(("order", "early"), [([0, 1, 2], ["write", "read"]), ([2, 0, 1], []), ([None, 1, 2], [])])
+async def test_stream_early_calls_require_ordered_items(order, early) -> None:
+    from agent.llm.responses.types import ResponseStreamEvent
+
+    client = _responses_client()
+    output = [{"type": "reasoning", "id": "thinking"}, *[
+        {"type": "function_call", "call_id": name, "name": name, "arguments": "{}"} for name in ("write", "read")
+    ]]
+
+    async def stream(**kwargs: Any) -> Any:
+        for index in order:
+            yield ResponseStreamEvent(type="response.output_item.done",
+                                      data={"output_index": index, "item": output[index or 0]})
+        yield ResponseStreamEvent(type="response.completed", data={"response": {"status": "completed", "output": output}})
+
+    client.responses_stream = stream  # type: ignore[method-assign]
+    deltas = [d async for d in client.chat_stream([{"role": "user", "content": "hi"}])]
+    assert [tc.name for d in deltas for tc in d.early_tool_calls] == early
+    assert [tc.name for tc in deltas[-1].tool_calls] == ["write", "read"]
+
+
 @pytest.mark.asyncio
 async def test_stream_terminal_carries_reasoning_output() -> None:
     from agent.llm.responses.types import ResponseStreamEvent

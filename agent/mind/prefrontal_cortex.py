@@ -20,6 +20,8 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
@@ -107,7 +109,7 @@ class PrefrontalCortex:
         self.pending_group: UniqueQueue[str] = UniqueQueue()
         self.pending_analysis: UniqueQueue[tuple[Union[int, str], Union[int, str], str]] = UniqueQueue()
         # 按 scope 分桶的待处理媒体（跨频道并行不串台）
-        self._pending_images: dict[str, List[ImageContent]] = {}
+        self._pending_images: dict[str, dict[int, list[ImageContent]]] = {}
         self._pending_media: dict[str, list] = {}
 
         # scope → 最新消息信号（预览 / adapter 路由 / to_me / 消息类别）/ 未读计数
@@ -410,8 +412,8 @@ class PrefrontalCortex:
         if anything.scope_type != "group" or bool(getattr(anything, "to_me", False)):
             self.message_revision += 1
         scope = anything.entity_scope
-        if anything.images:
-            self._pending_images.setdefault(scope, []).extend(anything.images)
+        if anything.images and anything._conversation_row_id:
+            self._pending_images.setdefault(scope, {})[anything._conversation_row_id] = list(anything.images)
         if hasattr(anything, "media_segments") and anything.media_segments:
             self._pending_media.setdefault(scope, []).extend(anything.media_segments)
 
@@ -739,11 +741,16 @@ class PrefrontalCortex:
     # 媒体收集
     # ==================================================================
 
-    def collect_images(self, scope: str = "") -> List[ImageContent]:
-        """收集并清空指定 scope 的待处理图片（无 scope 时取默认桶）。"""
-        key = scope or "_default"
-        images = self._pending_images.pop(key, [])
-        return images
+    @contextmanager
+    def collect_images(self, scope: str, *, through_id: int) -> Iterator[dict[int, list[ImageContent]]]:
+        """取本次快照覆盖的图片；成功并入后消费，准备中断或加载失败时保留。"""
+        pending = self._pending_images.get(scope, {})
+        ready = {row_id: images for row_id, images in pending.items() if row_id <= through_id}
+        yield ready
+        for row_id in ready:
+            pending.pop(row_id, None)
+        if not pending and self._pending_images.get(scope) is pending:
+            del self._pending_images[scope]
 
     def collect_media(self, scope: str = "") -> list:
         """收集并清空指定 scope 的待处理媒体片段（无 scope 时取默认桶）。"""

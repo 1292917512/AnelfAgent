@@ -244,7 +244,7 @@ class TestRequiredOutput:
         assert any(m.get("_source", {}).get("origin") == "output_recovery" for m in chain)
 
     async def test_recovery_blocks_streaming_and_batch_tools(self, monkeypatch) -> None:
-        from agent.mind.execution.tool_execution import _EarlyToolRunner
+        from agent.mind.execution import tool_execution
 
         summary = "已有操作结果已核验，未再操作。"
         mind = _reflect_mind([
@@ -261,7 +261,7 @@ class TestRequiredOutput:
             return result
 
         monkeypatch.setattr(mind.model_invoker, "invoke", invoke)
-        monkeypatch.setattr(_EarlyToolRunner, "_is_readonly", lambda self, name: True)
+        monkeypatch.setattr(tool_execution, "_concurrency_safe", lambda name: True)
         collected: list = []
         chain: list = []
         await run_think_loop(

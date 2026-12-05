@@ -80,6 +80,7 @@ class Everything(Nothing):
     message_kind: str = "chat"
     # 消息到达时间（纳秒）：构造即到达，时间标签与对话历史入库均以它为准，保证时序
     created_ts_ns: int = Field(default_factory=time.time_ns)
+    _conversation_row_id: int = PrivateAttr(default=0)
     _trace_message_id: str = PrivateAttr(default="")
     _trace_input_preview: str = PrivateAttr(default="")
 

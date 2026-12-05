@@ -12,7 +12,7 @@ import json
 import os
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List
 
 from agent.context.media import build_image_blocks
 from agent.llm.types import ImageContent
@@ -20,7 +20,6 @@ from core.log import log
 from core.tool_results import parse_tool_result_json
 
 if TYPE_CHECKING:
-    from agent.llm.llm_client import LLMClientConfig
     from agent.messages import Everything
     from agent.mind.mind import Mind
 
@@ -46,84 +45,63 @@ def save_base64_image(b64_data: str, mime_type: str = "image/jpeg") -> str:
     return fpath
 
 
+def _direct_image_target(messages: list[dict], anything: Everything) -> int:
+    """定位显式传图的原消息；未持久化的输入在当前请求中保留自己的正文。"""
+    matches = []
+    for i, message in enumerate(messages):
+        src = message.get("_source") or {}
+        if message.get("role") != "user" or src.get("origin") != "conversation":
+            continue
+        if anything._conversation_row_id:
+            if src.get("id") == anything._conversation_row_id:
+                return i
+        elif src.get("ts_ns") == anything.created_ts_ns:
+            matches.append(i)
+    if len(matches) == 1:
+        return matches[0]
+    messages.append({**anything.get_agent_dic(), "role": "user", "_source": {"origin": "reply_input"}})
+    return len(messages) - 1
+
+
 async def apply_vision(
         mind: Mind,
         messages: List[Dict],
-        images: List[ImageContent],
-        anything: Optional[Everything] = None,
+        images_by_row: Mapping[int, list[ImageContent]],
         *,
         existing_messages: Sequence[Mapping] = (),
+        direct: tuple[Everything, list[ImageContent]] | None = None,
 ) -> List[Dict]:
-    """处理图片：视觉模型直接注入图片 block，其余大 base64 图转存为文件路径。
-
-    视觉模型（supports_vision）：图片以多模态 content block 附着到最后一条
-    user 消息，LLM 直接"看到"图片，无需 recognize_image 工具中转；
-    消息含图片 block 时 chat_with_fallback 的回退链自动收敛到视觉候选。
-
-    非视觉模型：图片标签已由 add_conversation_record_by_everything 写入用户
-    消息（持久化），此处不再重复写 system 消息或追加标签（避免 user/system/
-    内存三处重复）。仅当图片是超大 base64 数据时转存为文件，并更新用户消息
-    中的标签路径。
-    """
-    if not images:
+    """按会话行号将图片附回真实发送者，工具与上下文提供者的 user 消息不接收入站附件。"""
+    if not images_by_row and not direct:
         return messages
-
-    log(f"processing {len(images)} image(s)", tag="思维")
-
     config = getattr(mind.models.llm, "config", None)
-    if config is not None and getattr(config, "supports_vision", False):
-        return await _inject_image_blocks(messages, images, config, existing_messages=existing_messages)
-
-    # 仅处理需要转存的超大 base64 图片（QQ/Telegram 通常是 URL/文件路径，无需处理）
-    saver = save_base64_image
-
-    path_map: Dict[str, str] = {}
-    for img in images:
-        path = img.data
-        if not img.is_url and len(path) > _MAX_INLINE_IMAGE_DATA:
-            # 写盘放工作线程，避免大 base64 解码阻塞事件循环
-            path_map[path] = await asyncio.to_thread(saver, path, img.mime_type)
-
-    if not path_map:
-        return messages
-
-    # 将用户消息中的 base64 标签路径替换为转存后的文件路径
     result = list(messages)
-    for i in range(len(result) - 1, -1, -1):
-        if result[i].get("role") == "user":
-            c = result[i].get("content", "")
-            if isinstance(c, str):
-                for old_path, new_path in path_map.items():
-                    c = c.replace(f"[media_path:{old_path}]", f"[media_path:{new_path}]")
-                result[i] = {**result[i], "content": c}
-            break
-    return result
-
-
-async def _inject_image_blocks(
-        messages: List[Dict],
-        images: List[ImageContent],
-        config: "LLMClientConfig",
-        *,
-        existing_messages: Sequence[Mapping] = (),
-) -> List[Dict]:
-    """将新图片附到最后一条 user 消息，复用当前上下文中的原图。"""
-    result = list(messages)
-    for i in range(len(result) - 1, -1, -1):
-        if result[i].get("role") != "user":
+    direct_index = _direct_image_target(result, direct[0]) if direct else None
+    for i, message in enumerate(result):
+        source = message.get("_source") or {}
+        row_id = source.get("id")
+        images = []
+        if isinstance(row_id, int) and source.get("origin") == "conversation" and message.get("role") == "user":
+            images = images_by_row.get(row_id, [])
+        if direct and i == direct_index:
+            images = [*images, *direct[1]]
+        if not images:
             continue
-        blocks = await build_image_blocks(images, config, [*existing_messages, *messages])
-        content = result[i].get("content", "")
-        if isinstance(content, str):
-            parts: List[Dict] = [{"type": "text", "text": content}] if content else []
-        elif isinstance(content, list):
-            parts = list(content)
-        else:
-            parts = []
-        result[i] = {**result[i], "content": parts + blocks}
-        count = sum(block["type"] == "image_url" for block in blocks)
-        log(f"图片直传: {count} 张注入到最后一条 user 消息", "DEBUG", tag="思维")
-        break
+        content = message.get("content", "")
+        if config is not None and getattr(config, "supports_vision", False):
+            blocks = await build_image_blocks(images, config, [*existing_messages, *result])
+            parts = list(content) if isinstance(content, list) else []
+            if isinstance(content, str) and content:
+                parts.append({"type": "text", "text": content})
+            result[i] = {**message, "content": parts + blocks}
+        elif isinstance(content, str):
+            for img in images:
+                if not img.is_url and len(img.data) > _MAX_INLINE_IMAGE_DATA:
+                    original = f"[media_path:{img.data}]"
+                    if original in content:
+                        path = await asyncio.to_thread(save_base64_image, img.data, img.mime_type)
+                        content = content.replace(original, f"[media_path:{path}]")
+            result[i] = {**message, "content": content}
     return result
 
 

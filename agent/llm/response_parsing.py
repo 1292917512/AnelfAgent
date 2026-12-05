@@ -239,9 +239,8 @@ async def _iter_stream(
     # 长度与第一块无关，共享单一缓冲会把短块整块跳过、推理静默丢失）
     rd_bufs: Dict[int, str] = {}
     thinking_acc = _ThinkingAccumulator()
-    # 已作为 early_tool_calls 发射过的缓冲 index：提前发射不消费缓冲
-    # （最终批次仍含全量供对账），去重靠该集合
-    emitted_early: set[int] = set()
+    # 只提交从 0 开始的连续完整前缀，未到齐的低位调用可能是写操作。
+    next_early_index = 0
     async for chunk in stream:
         choices = getattr(chunk, "choices", None) or []
         if not choices:
@@ -289,7 +288,6 @@ async def _iter_stream(
             idx = _normalize_tc_index(
                 getattr(tc_chunk, "index", None), len(tc_bufs)
             )
-            is_new_index = idx not in tc_bufs
             buf = tc_bufs.setdefault(idx, {"id": "", "name": "", "arguments": ""})
             tc_id = getattr(tc_chunk, "id", None)
             if tc_id:
@@ -301,18 +299,15 @@ async def _iter_stream(
                 arguments = getattr(func, "arguments", None)
                 if arguments:
                     buf["arguments"] += str(arguments)
-            # 新更高 index 出现 = 模型已推进到下一个调用，低位缓冲可证明
-            # 完整（参数通过 JSON 校验者）→ 随本 chunk 提前发射，供执行层
-            # 在流继续生成时就分发。协议不保证片段永不回补低位 index，
-            # 故只发射校验通过者；最终批次仍含全量，执行层按 id 对账兜底
-            if is_new_index:
-                for lower_idx in sorted(i for i in tc_bufs if i < idx):
-                    if lower_idx in emitted_early:
-                        continue
-                    call = _early_complete_call(tc_bufs[lower_idx])
-                    if call is not None:
-                        emitted_early.add(lower_idx)
-                        early_ready.append(call)
+        # 更高索引标记了调用边界，低位缺口要等后续片段补齐。
+        highest_index = max(tc_bufs) if getattr(delta, "tool_calls", None) else -1
+        while next_early_index < highest_index:
+            pending = tc_bufs.get(next_early_index)
+            call = _early_complete_call(pending) if pending is not None else None
+            if call is None:
+                break
+            early_ready.append(call)
+            next_early_index += 1
 
         completed_tools = (
             _complete_tool_buffers(tc_bufs)

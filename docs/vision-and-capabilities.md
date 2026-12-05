@@ -13,7 +13,9 @@
   （变化驱动注入 + 注入轨迹）：视觉状态行与变化帧经 vision provider 注入（vision_context_inject
   可关），按会话与执行请求独立记录已见帧。首次读取或内容变化时最多补充三个源的画面，
   后续轮次补齐尚未呈现的源；同一请求不重发静态帧。轨迹仅存内存，最多保留 200 个请求。
-  外部推送的活跃时间看最新接收帧，静态画面持续推送时不会因未变化而被误判离线
+  外部推送以本地收帧时间判活。每个源按捕获时间维护最新采样。捕获时间相同再比较本地接收时间，
+  两者均相同时按进入管线的先后排序。状态行分别展示采样年龄和画面变化年龄。
+  迟到帧可在有界历史内查询，静态采样刷新画面年龄，同一请求的图片去重以最近的内容变化为准。
 - **工具**（vision 组，deferred bootstrap 激活）：vision_look/watch/sources + 生成系列
   （recognize_image/recognize_video/generate_image/edit_image/generate_video 常驻 always + 任务管理
   与 vision_config 配置工具 core）

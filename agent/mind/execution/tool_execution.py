@@ -1,8 +1,8 @@
 """工具批次预检、并发执行、中断与结果落账。
 
-模型看到：调用本轮目录外的工具时收到具名的未执行回执。
-Token 影响：仅被拦截的调用增加一条简短错误说明。
-缓存影响：错误写入当前轮的工具结果，不改变工具目录或稳定前缀。
+模型看到：按调用顺序产生的工具结果，目录外调用和派发登记失败均返回未执行原因。
+Token 影响：流式顺序约束不新增消息，被拦截的调用增加一条有界回执。
+缓存影响：回执写入当前轮工具结果，工具目录与稳定前缀可复用。
 """
 
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, AbstractSet, Any, Dict, List, Optional, Set
 
 from agent.context.message_schema import preserve_reasoning_fields
@@ -18,6 +19,7 @@ from agent.mind.execution.responses import _strip_think_blocks
 from agent.mind.execution.result_pipeline import ToolResultPipeline
 from agent.mind.execution.vision import _append_multimodal_result, split_multimodal_result
 from agent.mind.tools.core import END_REPLY_TOOL_NAME
+from core.async_helper import finish_owned
 from core.cancellation import ToolCancelled
 from core.entity import EntityRegistry
 from core.event_bus import (
@@ -42,22 +44,24 @@ if TYPE_CHECKING:
 _MAX_TOOL_CONCURRENCY = 10
 
 
-def _partition_tool_calls(tool_calls: List["ToolCall"]) -> List[tuple]:
+def _concurrency_safe(name: str) -> bool:
+    """注册表明确标记的工具才可并行，未注册或查询失败均按串行处理。"""
+    try:
+        entity = EntityRegistry.get(name)
+        return bool(entity and entity.meta.get("concurrency_safe"))
+    except Exception:
+        return False
+
+
+def _partition_tool_calls(tool_calls: List["ToolCall"]) -> list[tuple[bool, list["ToolCall"]]]:
     """按并发安全性把工具调用切分为连续批次。
 
     连续的并发安全调用组成并行批次，其余各自串行。
     安全判定 fail-closed：查询失败一律视为不安全。
     """
-    def _is_safe(tc: "ToolCall") -> bool:
-        try:
-            entity = EntityRegistry.get(tc.name)
-            return bool(entity and entity.meta.get("concurrency_safe"))
-        except Exception:
-            return False
-
-    partitions: List[tuple] = []
+    partitions: list[tuple[bool, list[ToolCall]]] = []
     for tc in tool_calls:
-        safe = _is_safe(tc)
+        safe = _concurrency_safe(tc.name)
         if safe and partitions and partitions[-1][0]:
             partitions[-1][1].append(tc)
         else:
@@ -97,13 +101,13 @@ class _EarlyToolRunner:
         self._closed = False
 
     def submit(self, tc: "ToolCall") -> None:
-        """流中收到完整调用时评估并分发；不合资格则忽略，留给工具批。"""
-        if self._closed or tc.id in self._tasks:
+        """仅提前分发有序调用前缀中的只读操作，第一个串行调用封闭入口。"""
+        if self._closed:
             return
-        if tc.name == END_REPLY_TOOL_NAME:
-            self._closed = tc.name in self._available_tool_names
+        if tc.name == END_REPLY_TOOL_NAME or not _concurrency_safe(tc.name):
+            self._closed = True
             return
-        if not self._is_readonly(tc.name):
+        if tc.id in self._tasks:
             return
         if _precheck_tool_call(tc, self._available_tool_names, self._blocked_tools, self._guardrail) is not None:
             return
@@ -114,11 +118,11 @@ class _EarlyToolRunner:
             if detect_leak(tc.arguments):
                 return
         self._calls[tc.id] = tc
-        self._started.add(tc.id)
         self._tasks[tc.id] = asyncio.create_task(self._run(tc))
 
     async def _run(self, tc: "ToolCall") -> str:
         async with self._semaphore:
+            self._started.add(tc.id)
             return await execute_one_tool(self._mind, tc, self._iteration, self._anything)
 
     async def collect(self, tc: "ToolCall") -> Any:
@@ -159,16 +163,6 @@ class _EarlyToolRunner:
     def executing_ids(self) -> Set[str]:
         """已开始执行的调用 id 集（含提前分发者，中断占位语义用）。"""
         return set(self._started)
-
-    def _is_readonly(self, name: str) -> bool:
-        """与 _partition_tool_calls 同源的只读判定（fail-closed）。"""
-        try:
-            from core.entity import EntityRegistry
-            entity = EntityRegistry.get(name)
-            return bool(entity and entity.meta.get("concurrency_safe"))
-        except Exception:
-            return False
-
 
 _EARLY_MISS = object()
 
@@ -328,13 +322,33 @@ async def execute_tool_calls(
         if blocked is not None:
             blocked_results[tc.id] = blocked
 
+    early_prefix = early
+    partitions = _partition_tool_calls(tool_calls)
+    tracked_writes = {
+        tc.id for parallel, batch in partitions if journal is not None and not parallel
+        for tc in batch if tc.name != END_REPLY_TOOL_NAME
+    }
+    dispatch_rows: dict[str, int] = {}
+
+    async def before_dispatch(tc: ToolCall) -> None:
+        assert journal is not None
+
+        async def persist() -> None:
+            dispatch_rows[tc.id] = await journal.mark_dispatched(tc.name, tc.arguments or "")
+
+        # 取消若恰逢数据库提交，先取回行号供中断结算，再向上传播。
+        await finish_owned(asyncio.create_task(persist()))
+        started.add(tc.id)
+
     async def _run_one(tc: ToolCall) -> str:
         if tc.id in blocked_results:
             return blocked_results[tc.id]
-        if early is not None:
-            early_output = await early.collect(tc)
+        if early_prefix is not None:
+            early_output = await early_prefix.collect(tc)
             if early_output is not _EARLY_MISS:
                 return early_output
+        if tc.id in tracked_writes:
+            return await execute_one_tool(mind, tc, iteration, anything, before_dispatch=before_dispatch)
         return await execute_one_tool(mind, tc, iteration, anything)
 
     # 并发安全分级：连续只读调用并行（上限 10），写操作严格串行。
@@ -346,7 +360,8 @@ async def execute_tool_calls(
 
     async def _run_guarded(tc: ToolCall):
         async with semaphore:
-            started.add(tc.id)
+            if tc.id not in tracked_writes:
+                started.add(tc.id)
             try:
                 output = await _run_one(tc)
             except asyncio.CancelledError as exc:
@@ -419,24 +434,33 @@ async def execute_tool_calls(
         if journal is not None:
             if tc.id in blocked_results:
                 status = "blocked"
+            elif tc.id in tracked_writes and tc.id not in started:
+                status = "not_started"
             elif tc.id in cancelled_calls or process_failed:
                 status = "unknown"
             else:
-                payload = parse_tool_result_json(output_str) if "outcome" in output_str else None
-                uncertain = isinstance(payload, dict) and payload.get("outcome") == "unknown"
-                status = "unknown" if uncertain else ("ok" if succeeded else "error")
+                payload = parse_tool_result_json(output_str)
+                if isinstance(payload, dict) and payload.get("outcome") == "unknown":
+                    status = "unknown"
+                elif succeeded and isinstance(payload, dict) and payload.get("status") == "accepted":
+                    status = "accepted"
+                else:
+                    status = "ok" if succeeded else "error"
             await journal.record(tc.name, tc.arguments or "", final_output, status=status,
-                                 sensitive_result=sensitive_result)
+                                 sensitive_result=sensitive_result, row_id=dispatch_rows.get(tc.id))
 
     async def record_interruption(tc: ToolCall) -> None:
         result = _aborted_tool_result(tc, started)
         batch_msgs.append({"role": "tool", "tool_call_id": tc.id, "content": result})
         if journal is not None:
             await journal.record(tc.name, tc.arguments or "", result,
-                                 status="unknown" if tc.id in started else "not_started")
+                                 status="unknown" if tc.id in started else "not_started",
+                                 row_id=dispatch_rows.get(tc.id))
 
     aborted = False
-    for is_parallel, batch in _partition_tool_calls(tool_calls):
+    for is_parallel, batch in partitions:
+        if not is_parallel:
+            early_prefix = None
         if aborted or (abort_event is not None and abort_event.is_set()):
             aborted = True
             for tc in batch:
@@ -533,6 +557,7 @@ async def execute_one_tool(
         tc: ToolCall,
         iteration: int,
         anything: Optional[Everything] = None,
+        *, before_dispatch: Callable[[ToolCall], Awaitable[None]] | None = None,
 ) -> str:
     """执行单个工具调用。"""
     from agent.mind.autonomous import MindPhase
@@ -559,13 +584,22 @@ async def execute_one_tool(
     observation = ExecutionObservation()
     result = ""
     denied = None
-    permission_checked = False
+    dispatched = False
     result_error = ""
     try:
         with observation:
             denied = await check_tool_permission(tc, anything, tool_scope, mind)
-            permission_checked = True
-            result = denied if denied is not None else await EntityRegistry.execute_tool_call(tc)
+            if denied is None and before_dispatch is not None:
+                try:
+                    await before_dispatch(tc)
+                except Exception as exc:
+                    log(f"工具 {tc.name} 派发登记失败: {exc}", "ERROR", tag="思维")
+                    denied = tool_error("派发记录无法保存，工具未执行", cause=ErrorCause.STATE, retryable=True)
+            if denied is None:
+                dispatched = True
+                result = await EntityRegistry.execute_tool_call(tc)
+            else:
+                result = denied
             result_error = extract_error_text(result)
     except Exception as exc:
         result = error_from_exception(exc, action=f"工具 {tc.name} 执行")
@@ -580,8 +614,8 @@ async def execute_one_tool(
             "error": result_error, "success": not bool(result_error),
         })
         if observation.cancelled:
-            details.update(cancelled=True, error=("工具调用已取消，执行结果未确认" if permission_checked
-                                                  else "权限评审已取消，工具未执行"))
+            details.update(cancelled=True, error=("工具调用已取消，执行结果未确认" if dispatched
+                                                  else "工具派发前已取消，工具未执行"))
             if isinstance(error, ToolCancelled):
                 details.update(error=extract_error_text(observed_result), result=observed_result[:ACTIVITY_TEXT_LIMIT])
         await event_bus.emit(EVENT_THINKING_TOOL_END, {

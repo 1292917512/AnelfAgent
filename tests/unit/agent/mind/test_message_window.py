@@ -11,6 +11,7 @@ import asyncio
 import json
 import time
 from collections import Counter
+from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, List
@@ -198,17 +199,17 @@ class _MergeMemory(FakePFC):
         self.consumed: List[int] = []
         self.images_drained = 0
         self.media_drained = 0
-        self.pending_images: list = []
+        self.pending_images: dict = {}
         self.pending_media: list = []
 
     def consume_scope_task(self, scope, **kwargs) -> bool:
         self.consumed.append(scope)
         return True
 
-    def collect_images(self, scope: str = "") -> list:
+    def collect_images(self, scope: str, *, through_id: int) -> nullcontext[dict]:
         self.images_drained += 1
-        images, self.pending_images = self.pending_images, []
-        return images
+        images, self.pending_images = self.pending_images, {}
+        return nullcontext(images)
 
     def collect_media(self, scope: str = "") -> list:
         self.media_drained += 1
@@ -470,6 +471,53 @@ async def test_message_during_explicit_end_is_handled_by_the_next_admitted_cycle
 
 
 class TestThinkLoopMerge:
+    async def test_reply_preserves_each_image_owner_across_snapshot_and_merge(self, conv_data, monkeypatch):
+        from helpers.think_loop_fakes import current_fake_mind
+
+        from agent.llm.llm_client import LLMClientConfig
+        from agent.mind.execution.reply import reply_loop
+
+        mind = FakeMind(rounds=[tool_result("", ["end_reply"])])
+        mind.conversation_data = conv_data
+        mind.models.llm = SimpleNamespace(config=LLMClientConfig(name="local", supports_vision=True))
+        work = _attach_pending_work(mind)
+        stamp = time.time_ns()
+        images = ["YQ==", "Yg==", "Yw==", "ZA=="]
+        messages = [MessageGroupUser(uid=str(i), group_id="group", adapter_key="qq", to_me=True,
+                                     created_ts_ns=stamp, text_content=f"图片 {i}", images=[ImageContent(data=data)])
+                    for i, data in enumerate(images, 1)]
+
+        async def receive(message):
+            assert await conv_data.add_conversation_record_by_everything(message)
+            await work.add_task(message)
+
+        for m in messages[:2]:
+            await receive(m)
+
+        with pytest.raises(asyncio.CancelledError):
+            with work.collect_images(messages[0].entity_scope, through_id=messages[1]._conversation_row_id) as preparing:
+                assert len(preparing) == 2
+                raise asyncio.CancelledError
+
+        async def recollect(_mind, *, anything):
+            snapshot = await conv_data.get_conversation_record_by_everything(anything)
+            for m in messages[2:]:
+                await receive(m)
+            return [*snapshot, {"role": "user", "content": "工具图片提示", "_source": {"origin": "tool_media"}}]
+
+        monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", recollect)
+        token = current_fake_mind.set(mind)
+        try:
+            await reply_loop(mind, messages[0])
+        finally:
+            current_fake_mind.reset(token)
+        first_request = mind.sent_messages[0]
+        actual = {m["_source"]["id"]: [b["image_url"]["url"] for b in m["content"] if b["type"] == "image_url"]
+                  for m in first_request if m.get("_source", {}).get("origin") == "conversation"}
+        assert actual == {m._conversation_row_id: [f"data:image/jpeg;base64,{data}"]
+                          for m, data in zip(messages, images, strict=True)}
+        assert any(m["content"] == "工具图片提示" for m in first_request)
+
     async def test_each_call_includes_messages_and_notifications_arriving_during_preparation(self, conv_data, monkeypatch) -> None:
         from copy import deepcopy
 
@@ -796,7 +844,8 @@ class TestThinkLoopMerge:
         )
 
         mind = _MergeMind(conv_data)
-        mind.pfc.pending_images = [ImageContent(data="/tmp/x.jpg")]
+        row = (await conv_data.get_conversation_record_by_everything(MessageUser(uid=1)))[-1]
+        mind.pfc.pending_images = {row["_source"]["id"]: [ImageContent(data="/tmp/x.jpg")]}
         await run_think_loop(
             mind, anything=MessageUser(uid=1),
             safety_limit=5, base_messages=list(base_records),

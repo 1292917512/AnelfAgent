@@ -488,8 +488,7 @@ class ConversationData:
         # adapter_key 记录来源频道，供启动时未回复恢复定位回复路由；
         # trigger_mind 记录消息当时是否触发思考（非 @ 群消息记 False），
         # 供启动恢复扫描排除"本就不该回复"的消息
-        inserted = await self.router.append(
-            StorageDomain.CONVERSATION,
+        row_id = await self.router.sqlite.insert_conversation(
             scope_type=scope_type, scope_id=scope_id,
             role=role, content=content,
             ts_ns=anything.created_ts_ns,
@@ -497,7 +496,8 @@ class ConversationData:
             trigger_mind=bool(getattr(anything, "trigger_mind", True)),
             message_id=adapter_message_id,
         )
-        return bool(inserted)
+        anything._conversation_row_id = row_id or 0
+        return row_id is not None
 
 
 @dataclass(slots=True)

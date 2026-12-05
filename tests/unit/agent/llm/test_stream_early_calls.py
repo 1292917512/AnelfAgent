@@ -100,6 +100,23 @@ class TestEarlyEmission:
         deltas = [d async for d in rp._iter_stream(_gen(chunks), bufs)]
         assert _early_ids(deltas) == []
 
+    async def test_late_lower_index_holds_back_complete_reads(self):
+        chunks = [
+            _chunk([_frag(1, "read", "read_value", "{}"), _frag(2, "end", "end_reply", "{}")]),
+            _chunk([_frag(0, "write", "set_value", '{"value":')]),
+            _chunk([_frag(0, args="1}")]),
+            _finish_chunk(),
+        ]
+        early = []
+        async def stream():
+            for i, chunk in enumerate(chunks):
+                if i in (1, 2):
+                    assert early == []
+                yield chunk
+        async for delta in rp._iter_stream(stream(), {}):
+            early.extend(c.id for c in delta.early_tool_calls)
+        assert early == ["write", "read"]
+
     async def test_single_call_stream_no_early(self):
         chunks = [
             _chunk([_frag(0, "c0", "read_a", '{"q"')]),

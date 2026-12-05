@@ -1,4 +1,4 @@
-"""视觉模型图片直传（apply_vision / _inject_image_blocks / 媒体规则）单元测试。"""
+"""入站图片归属、视觉模型直传和媒体规则。"""
 
 from __future__ import annotations
 
@@ -26,18 +26,18 @@ def _make_mind(config: LLMClientConfig) -> SimpleNamespace:
 def _make_messages() -> List[Dict]:
     return [
         {"role": "system", "content": "stable"},
-        {"role": "user", "content": "看图 [media_type:image][media_path:/tmp/a.jpg]"},
+        {"role": "user", "content": "看图 [media_type:image][media_path:/tmp/a.jpg]", "_source": {"origin": "conversation", "id": 1}},
     ]
 
 
 class TestApplyVisionDirectInject:
-    """视觉模型：图片以多模态 block 注入最后一条 user 消息。"""
+    """视觉模型按会话行号把图片注入发送者的消息。"""
 
     async def test_base64_image_injected_as_block(self) -> None:
         config = LLMClientConfig(name="v", supports_vision=True, vision_format="base64")
         messages = _make_messages()
         result = await apply_vision(
-            _make_mind(config), messages, [ImageContent(data=_TINY_B64)],
+            _make_mind(config), messages, {1: [ImageContent(data=_TINY_B64)]},
         )
 
         content = result[-1]["content"]
@@ -67,7 +67,7 @@ class TestApplyVisionDirectInject:
         config = LLMClientConfig(name="v", supports_vision=True, vision_format="both")
         result = await apply_vision(
             _make_mind(config), _make_messages(),
-            [ImageContent(data="https://example.com/a.jpg", is_url=True)],
+            {1: [ImageContent(data="https://example.com/a.jpg", is_url=True)]},
         )
 
         block = result[-1]["content"][1]
@@ -87,7 +87,7 @@ class TestApplyVisionDirectInject:
         config = LLMClientConfig(name="v", supports_vision=True, vision_format="both")
         result = await apply_vision(
             _make_mind(config), _make_messages(),
-            [ImageContent(data="https://example.com/a.jpg", is_url=True)],
+            {1: [ImageContent(data="https://example.com/a.jpg", is_url=True)]},
         )
 
         block = result[-1]["content"][1]
@@ -108,7 +108,7 @@ class TestApplyVisionDirectInject:
         config = LLMClientConfig(name="v", supports_vision=True, vision_format="base64")
         result = await apply_vision(
             _make_mind(config), _make_messages(),
-            [ImageContent(data="https://example.com/a.jpg", is_url=True)],
+            {1: [ImageContent(data="https://example.com/a.jpg", is_url=True)]},
         )
 
         block = result[-1]["content"][1]
@@ -119,7 +119,7 @@ class TestApplyVisionDirectInject:
             name="v", api_type="ollama", supports_vision=True, vision_format="base64",
         )
         result = await apply_vision(
-            _make_mind(config), _make_messages(), [ImageContent(data=_TINY_B64)],
+            _make_mind(config), _make_messages(), {1: [ImageContent(data=_TINY_B64)]},
         )
 
         block = result[-1]["content"][1]
@@ -131,10 +131,10 @@ class TestApplyVisionDirectInject:
     async def test_appends_to_existing_list_content(self) -> None:
         config = LLMClientConfig(name="v", supports_vision=True, vision_format="base64")
         messages = [
-            {"role": "user", "content": [{"type": "text", "text": "已有多模态"}]},
+            {"role": "user", "content": [{"type": "text", "text": "已有多模态"}], "_source": {"origin": "conversation", "id": 1}},
         ]
         result = await apply_vision(
-            _make_mind(config), messages, [ImageContent(data=_TINY_B64)],
+            _make_mind(config), messages, {1: [ImageContent(data=_TINY_B64)]},
         )
 
         content = result[-1]["content"]
@@ -145,9 +145,19 @@ class TestApplyVisionDirectInject:
         config = LLMClientConfig(name="v", supports_vision=True, vision_format="base64")
         messages = [{"role": "system", "content": "only system"}]
         result = await apply_vision(
-            _make_mind(config), messages, [ImageContent(data=_TINY_B64)],
+            _make_mind(config), messages, {1: [ImageContent(data=_TINY_B64)]},
         )
         assert result[0]["content"] == "only system"
+
+    async def test_direct_input_with_ambiguous_timestamp_keeps_its_own_text(self):
+        from agent.messages import MessageUser
+        config = LLMClientConfig(name="v", supports_vision=True)
+        messages = [{"role": "user", "content": f"旧消息 {i}",
+                     "_source": {"origin": "conversation", "id": i, "ts_ns": 10}} for i in (1, 2)]
+        direct = MessageUser(uid=1, text_content="新图片", created_ts_ns=10)
+        result = await apply_vision(_make_mind(config), messages, {}, direct=(direct, [ImageContent(data=_TINY_B64)]))
+        assert result[:2] == messages and len(result) == 3
+        assert "新图片" in result[2]["content"][0]["text"] and result[2]["content"][1]["type"] == "image_url"
 
 
 class TestApplyVisionNonVisionModel:
@@ -164,20 +174,22 @@ class TestApplyVisionNonVisionModel:
         big_b64 = base64.b64encode(b"x" * 600).decode("utf-8")
         config = LLMClientConfig(name="t", supports_vision=False)
         messages = [
-            {"role": "user", "content": f"看图 [media_path:{big_b64}]"},
+            {"role": "user", "content": f"看图 [media_path:{big_b64}]", "_source": {"origin": "conversation", "id": 1}},
+            {"role": "user", "content": f"引用 [media_path:{big_b64}]", "_source": {"origin": "conversation", "id": 2}},
         ]
         result = await apply_vision(
-            _make_mind(config), messages, [ImageContent(data=big_b64)],
+            _make_mind(config), messages, {1: [ImageContent(data=big_b64)]},
         )
 
-        assert result[-1]["content"] == f"看图 [media_path:{saved}]"
+        assert result[0]["content"] == f"看图 [media_path:{saved}]"
+        assert result[1] == messages[1]
 
     async def test_small_images_untouched(self) -> None:
         config = LLMClientConfig(name="t", supports_vision=False)
         messages = _make_messages()
         result = await apply_vision(
             _make_mind(config), messages,
-            [ImageContent(data="/tmp/a.jpg"), ImageContent(data="https://x.com/a.jpg", is_url=True)],
+            {1: [ImageContent(data="/tmp/a.jpg"), ImageContent(data="https://x.com/a.jpg", is_url=True)]},
         )
         assert result[-1]["content"] == messages[-1]["content"]
 
@@ -228,7 +240,7 @@ class TestUrlFallbackNotification:
         config = LLMClientConfig(name="v", supports_vision=True, vision_format="both")
         result = await apply_vision(
             _make_mind(config), _make_messages(),
-            [ImageContent(data="https://example.com/a.jpg", is_url=True)],
+            {1: [ImageContent(data="https://example.com/a.jpg", is_url=True)]},
         )
 
         content = result[-1]["content"]
@@ -255,7 +267,7 @@ class TestUrlFallbackNotification:
         config = LLMClientConfig(name="v", supports_vision=True, vision_format="both")
         result = await apply_vision(
             _make_mind(config), _make_messages(),
-            [ImageContent(data="https://example.com/a.jpg", is_url=True)],
+            {1: [ImageContent(data="https://example.com/a.jpg", is_url=True)]},
         )
         content = result[-1]["content"]
         assert all(b.get("type") != "text" or "下载失败" not in b.get("text", "")
@@ -335,7 +347,7 @@ class TestToolImageInjection:
         output = json.dumps({"_multimodal": True, "images": [sources[source_kind]]})
         receipt, images = split_multimodal_result(output)
         assert _TINY_B64 not in receipt
-        base = await apply_vision(mind, _make_messages(), [ImageContent(data=_TINY_B64)])
+        base = await apply_vision(mind, _make_messages(), {1: [ImageContent(data=_TINY_B64)]})
         original = copy.deepcopy(base)
         chain = []
         await _append_multimodal_result(mind, chain, images, existing_messages=base)

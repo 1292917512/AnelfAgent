@@ -7,7 +7,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, Optional, TypedDict
+from typing import AsyncIterator, NotRequired, Optional, TypedDict, Unpack
 
 import aiosqlite
 
@@ -54,6 +54,19 @@ class ConversationRow(TypedDict):
     role: str
     content: str
     ts_ns: int
+
+
+class _ConversationInsert(TypedDict):
+    scope_type: str
+    scope_id: str
+    role: str
+    content: str
+    ts_ns: NotRequired[int | None]
+    adapter_key: NotRequired[str]
+    trigger_mind: NotRequired[bool]
+    message_id: NotRequired[str]
+    media: NotRequired[MediaMessage | None]
+    work: NotRequired[WorkReceipt | None]
 
 
 @dataclass
@@ -532,7 +545,11 @@ class SqliteBackend:
             return [], False
         return [row.copy() for row in window.rows[-max(1, min(limit, 20)):]], True
 
-    async def append_conversation(
+    async def append_conversation(self, **record: Unpack[_ConversationInsert]) -> bool:
+        """追加会话记录并返回是否写入，重复投递和已失效的检查点返回 False。"""
+        return await self.insert_conversation(**record) is not None
+
+    async def insert_conversation(
         self,
         *,
         scope_type: str,
@@ -545,8 +562,8 @@ class SqliteBackend:
         message_id: str = "",
         media: MediaMessage | None = None,
         work: WorkReceipt | None = None,
-    ) -> bool:
-        """在同一写锁内判重并追加；重复投递不写窗口，返回 False。"""
+    ) -> int | None:
+        """在同一写锁内判重并追加，返回持久化行号；未插入时返回 None。"""
         ts_ns = ts_ns or time.time_ns()
         async with self._write_tx() as db:
             if work is not None:
@@ -555,26 +572,27 @@ class SqliteBackend:
                 if not await accept_settlement(db, work):
                     if work.checkpoint_ns:
                         await self._discard_recovered_checkpoint(db, work)
-                    return False
+                    return None
             if message_id and await self._conversation_has_duplicate(
                 db, scope_type, scope_id, role, message_id, content, ts_ns,
             ):
-                return False
+                return None
             cursor = await db.execute(
                 "INSERT INTO conversation_messages(scope_type, scope_id, role, content, ts_ns, adapter_key, trigger_mind, media_json) VALUES(?,?,?,?,?,?,?,?)",
                 (scope_type, scope_id, role, content, int(ts_ns), adapter_key or "", 1 if trigger_mind else 0,
                  media.model_dump_json() if media else ""),
             )
+            row_id = cursor.lastrowid
+            assert row_id is not None
             if work is not None:
-                assert cursor.lastrowid is not None
-                await attach_receipt(db, cursor.lastrowid, work)
+                await attach_receipt(db, row_id, work)
             await db.commit()
             window = self._conversation_windows.get((scope_type, scope_id))
             if window is not None:
-                window.rows.append({"id": int(cursor.lastrowid or 0), "role": role,
+                window.rows.append({"id": row_id, "role": role,
                                     "content": content, "ts_ns": int(ts_ns)})
                 window.trim()
-            return True
+            return row_id
 
     async def recent_work(self, scope: str, turns: int = 1, *, row_id: int = 0) -> list[WorkRecord]:
         db = await self._get_db()
@@ -1183,16 +1201,29 @@ class SqliteBackend:
     async def append_reply_tool_row(
             self, scope_key: str, tool_name: str,
             arguments: str, result_head: str, status: str,
-    ) -> None:
-        """追加一行已执行工具记录（按 id 单调有序，恢复时按序渲染）。"""
+    ) -> int:
+        """提交一次调用的记录，返回可用于登记同一次调用回执的主键。"""
         if not scope_key:
-            return
+            raise ValueError("工具日志缺少会话 scope")
         async with self._write_tx() as db:
-            await db.execute(
+            cursor = await db.execute(
                 "INSERT INTO reply_tool_journal"
                 "(scope_key, tool_name, arguments, result_head, status, recorded_ns) "
                 "VALUES(?,?,?,?,?,?)",
                 (scope_key, tool_name, arguments, result_head, status, time.time_ns()),
+            )
+            row_id = cursor.lastrowid
+            if row_id is None:
+                raise RuntimeError("无法取得工具日志主键")
+            await db.commit()
+            return row_id
+
+    async def finish_reply_tool_row(self, scope_key: str, row_id: int, result_head: str, status: str) -> None:
+        """用终态回执更新原派发行；已清理的检查点不会被重建。"""
+        async with self._write_tx() as db:
+            await db.execute(
+                "UPDATE reply_tool_journal SET result_head=?, status=? WHERE scope_key=? AND id=? AND status='dispatched'",
+                (result_head, status, scope_key, row_id),
             )
             await db.commit()
 

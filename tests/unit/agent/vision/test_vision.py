@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
 
 import pytest
@@ -114,10 +116,48 @@ class TestBuffer:
 
     async def test_sources_tracked_independently(self, fake_hash) -> None:
         buffer = get_vision_buffer()
-        await buffer.ingest("/tmp/fake_1.jpg", "a")
-        _f, changed = await buffer.ingest("/tmp/fake_1.jpg", "b")
+        now = time.time()
+        await buffer.ingest("/tmp/fake_1.jpg", "a", captured_at=now, received_at=now)
+        second, changed = await buffer.ingest("/tmp/fake_1.jpg", "b", captured_at=now, received_at=now)
         assert changed is True  # b 源首帧恒为变化
         assert set(buffer.latest_by_source) == {"a", "b"}
+        assert buffer.latest is second
+
+    @pytest.mark.parametrize("same_capture_time", [False, True])
+    async def test_late_hash_completion_and_old_push_preserve_current_frame(self, fake_hash, monkeypatch, same_capture_time):
+        from agent.vision.context import VisionProvider
+        from agent.vision.tools import vision_look
+        from services.vision import VisionServiceFacade
+
+        ready, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        def hash_frame(path):
+            if path == "late_2.jpg":
+                loop.call_soon_threadsafe(ready.set)
+                assert release.wait(3)
+            return fake_hash(path)
+
+        monkeypatch.setattr(buffer_mod, "grid_dhash", hash_frame)
+        framework_mod.register_source(PushOnlySource())
+        source = PushOnlySource.key
+        now = time.time()
+        buffer = get_vision_buffer()
+        old_capture = now - (2 if same_capture_time else 12)
+        old = asyncio.create_task(buffer.ingest("late_2.jpg", source, captured_at=old_capture, received_at=now))
+        try:
+            await asyncio.wait_for(ready.wait(), 3)
+            current, _ = await buffer.ingest("new_1.jpg", source, captured_at=now - 2, received_at=now)
+        finally:
+            release.set()
+        assert not (await old)[1]
+        assert not (await buffer.ingest("older_4.jpg", source, captured_at=now - 13))[1]
+        await buffer.ingest("other_4.jpg", "other", captured_at=now - 11)
+        assert buffer.latest is current and buffer.sources[source].latest is current
+        assert [f.path for f in buffer.sources[source].recent] == ["older_4.jpg", "late_2.jpg", "new_1.jpg"]
+        assert json.loads(await vision_look(source))["images"] == ["new_1.jpg"]
+        assert VisionServiceFacade().status()["latest"]["path"] == "new_1.jpg"
+        snapshot = await VisionProvider().provide("scope")
+        assert snapshot and "new_1.jpg" in snapshot.content and "late_2.jpg" not in snapshot.content
 
 
 class TestHashMath:
@@ -225,13 +265,55 @@ class TestContextProvider:
         assert set(status["frames"]) == {"active"}
         assert status["latest"]["source"] == "active"
 
-    async def test_static_receiving_source_remains_active(self, fake_hash):
+    async def test_static_receiving_source_remains_active(self, fake_hash, monkeypatch):
         from agent.vision.context import VisionProvider
+        from services.vision import VisionServiceFacade
+
+        now = 2000.0
+        monkeypatch.setattr(time, "time", lambda: now)
         buffer = get_vision_buffer()
-        await buffer.ingest("/tmp/fake_1.jpg", "static", captured_at=time.time() - 700)
-        await buffer.ingest("/tmp/fake_1.jpg", "static")
-        snapshot = await VisionProvider().provide("scope")
-        assert snapshot and snapshot.media
+        provider = VisionProvider()
+        await buffer.ingest("first_1.jpg", "static", captured_at=now - 701)
+        assert (await provider.provide("scope")).media
+        await buffer.ingest("fresh_3.jpg", "static", captured_at=now - 2)
+        snapshot = await provider.provide("scope")
+        assert snapshot and not snapshot.media
+        assert "画面捕获于 2 秒前" in snapshot.content and "最近画面变化于 701 秒前" in snapshot.content
+        fresh = await provider.provide("other_scope")
+        assert fresh and fresh.media and "fresh_3.jpg" in fresh.content
+        state = VisionServiceFacade().status()
+        assert state["latest"]["captured_at"] == now - 2
+        assert state["latest"]["last_received_at"] == now and state["last_change_at"] == now - 701
+        now += 601
+        assert await provider.provide("scope") is None
+
+    @pytest.mark.parametrize("first_capture", [10, 11])
+    async def test_simultaneous_external_pushes_keep_distinct_files(self, fake_hash, tmp_path, monkeypatch, first_capture):
+        from pathlib import Path
+
+        from core.path import ConfigPaths
+        monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
+        monkeypatch.setattr(time, "time", lambda: 2000.0)
+        ready, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        write_bytes = Path.write_bytes
+
+        def write_first_late(path: Path, data: bytes) -> int:
+            if data == b"a":
+                loop.call_soon_threadsafe(ready.set)
+                assert release.wait(5)
+            return write_bytes(path, data)
+
+        monkeypatch.setattr(Path, "write_bytes", write_first_late)
+        first = asyncio.create_task(framework_mod.push_external_frame("cam", "YQ==", captured_at=first_capture))
+        try:
+            await asyncio.wait_for(ready.wait(), 5)
+            second = await framework_mod.push_external_frame("cam", "Yg==", captured_at=11)
+        finally:
+            release.set()
+        earlier = await first
+        assert [Path(f["path"]).read_bytes() for f in (earlier, second)] == [b"a", b"b"]
+        assert get_vision_buffer().sources["external:cam"].latest.path == second["path"]
 
     async def test_frame_batch_and_request_history_are_bounded(self, fake_hash):
         from agent.vision.context import VisionProvider

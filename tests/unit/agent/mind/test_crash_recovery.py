@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import aiosqlite
 import pytest
 
 from agent.mind.execution.recovery import (
@@ -157,6 +160,72 @@ class TestCrashContext:
 class TestReplyToolJournal:
     """主回复工具日志：回合存取/渲染截断、崩溃恢复注入操作清单。"""
 
+    @pytest.mark.parametrize("outcome", ["accepted", "interrupted", "denied", "pending_approval", "storage_error"])
+    async def test_dispatch_and_receipt_share_a_durable_row(self, conv_data, monkeypatch, outcome):
+        from agent.llm import ChatResult, ToolCall
+        from agent.mind.execution import tool_execution as execution
+        from agent.mind.execution.reply_journal import ReplyToolJournal
+
+        sqlite = conv_data.router.sqlite
+        journal = ReplyToolJournal(sqlite, "user_qq:1")
+        arrived, release, abort = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def persisted():
+            async with aiosqlite.connect(sqlite.db_path) as reader:
+                async with reader.execute("SELECT id, status FROM reply_tool_journal WHERE scope_key=?", ("user_qq:1",)) as cursor:
+                    return list(await cursor.fetchall())
+
+        async def device(_tc):
+            arrived.set()
+            await release.wait()
+            return '{"success":true,"status":"accepted"}'
+
+        denied = '{"error":"permission denied"}' if outcome == "denied" else None
+        async def permission(*args):
+            if outcome == "pending_approval":
+                arrived.set()
+                await release.wait()
+            return denied
+        monkeypatch.setattr(execution, "check_tool_permission", permission)
+        execute = AsyncMock(side_effect=device)
+        monkeypatch.setattr(execution.EntityRegistry, "execute_tool_call", execute)
+        if outcome == "storage_error":
+            monkeypatch.setattr(journal, "mark_dispatched", AsyncMock(side_effect=OSError("full")))
+        mind = SimpleNamespace(model_invoker=SimpleNamespace(get_context_length=lambda: 0),
+                               set_phase=lambda phase: None, memory_store=None)
+        chain = []
+        task = asyncio.create_task(execution.execute_tool_calls(
+            mind, chain, ChatResult(content=""), [ToolCall("c0", "update_device", "{}")], 1,
+            available_tool_names={"update_device"}, journal=journal, abort_event=abort,
+        ))
+        dispatch_id = None
+        if outcome == "pending_approval":
+            await asyncio.wait_for(arrived.wait(), 3)
+            assert await sqlite.load_reply_tool_journal("user_qq:1") == []
+            abort.set()
+        elif outcome in ("accepted", "interrupted"):
+            try:
+                await asyncio.wait_for(arrived.wait(), 3)
+                [(dispatch_id, status)] = await persisted()
+                assert status == "dispatched"
+                assert "先核对实际状态" in await ReplyToolJournal(sqlite, "user_qq:1").render()
+            finally:
+                if outcome == "interrupted":
+                    abort.set()
+                else:
+                    release.set()
+        await asyncio.wait_for(task, 3)
+        [(row_id, status)] = await persisted()
+        if dispatch_id is not None:
+            assert row_id == dispatch_id
+        assert status == {"interrupted": "unknown", "accepted": "accepted"}.get(outcome, "not_started")
+        if outcome == "accepted":
+            assert "已受理，最终状态待核对" in await journal.render()
+        if outcome in ("denied", "pending_approval", "storage_error"):
+            execute.assert_not_awaited()
+        if outcome == "storage_error":
+            assert "工具未执行" in chain[-1]["content"]
+
     async def test_journal_roundtrip_and_render(self, conv_data) -> None:
         from agent.mind.execution.reply_journal import ReplyToolJournal
 
@@ -178,6 +247,8 @@ class TestReplyToolJournal:
 
     async def test_recover_injects_journal_ops(self, conv_data) -> None:
         """崩溃残留的账本行随中断元消息注入，模型看到"上次执行到哪"。"""
+        from agent.mind.execution.reply_journal import ReplyToolJournal
+
         sqlite = conv_data.router.sqlite
         await sqlite.append_reply_tool_row(
             "user_qq:123", "send_message", '{"text": "hi"}', '{"ok": true}', "ok",
@@ -185,6 +256,7 @@ class TestReplyToolJournal:
         await sqlite.append_reply_tool_row(
             "user_qq:123", "run_command", '{"cmd": "ls"}', '{"error": "timeout"}', "error",
         )
+        await ReplyToolJournal(sqlite, "user_qq:123").mark_dispatched("send_message", '{"content":"私密正文"}')
         await sqlite.record_reply_checkpoint("user_qq:123", adapter_key="qq")
         recovered = await recover_interrupted_replies(conv_data.router)
         assert recovered == 1
@@ -193,6 +265,7 @@ class TestReplyToolJournal:
         assert len(ops_msgs) == 1
         assert "send_message" in ops_msgs[0]["content"]
         assert "run_command" in ops_msgs[0]["content"] and "error" in ops_msgs[0]["content"]
+        assert "已登记派发，结果未确认" in ops_msgs[0]["content"] and "私密正文" not in ops_msgs[0]["content"]
         # 注入后账本随检查点一并清除
         assert await sqlite.load_reply_tool_journal("user_qq:123") == []
         assert await sqlite.load_reply_checkpoints() == []
@@ -207,6 +280,14 @@ class TestReplyToolJournal:
         text = await journal.render()
         assert "另有 3 个操作未列出" in text
         assert text.count("read_file") == 12
+
+        await journal.mark_dispatched("update_device", "{}")
+        await journal.record("legacy_device", "{}", '{"success":true,"status":"accepted"}', status="ok")
+        for _ in range(12):
+            await journal.record("read_file", "{}", "ok")
+        text = await journal.render()
+        assert "update_device({}) → 已登记派发" in text
+        assert "legacy_device({}) → accepted" in text
 
     async def test_build_journal_none_without_storage(self) -> None:
         from agent.mind.execution.reply_journal import build_reply_journal

@@ -36,7 +36,7 @@ class VisionProvider:
     """注入视觉源状态与最新画面（有活跃源时）。"""
 
     def __init__(self) -> None:
-        self._seen: OrderedDict[tuple[str, str], dict[str, tuple[str, float]]] = OrderedDict()
+        self._seen: OrderedDict[tuple[str, str], dict[str, int]] = OrderedDict()
         # 注入轨迹（页签"注入情况"展示）：最近一次文本/画面注入
         self._last_text_inject_at: float = 0.0
         self._last_media_inject: Dict[str, Any] = {}
@@ -56,21 +56,19 @@ class VisionProvider:
         # 活跃源 = 监视中 或 近 10 分钟内有帧汇入（外部推送源的画面也有时效）；
         # 已停用源不参与注入
         active = set(watching)
-        for src, frame in buffer.latest_by_source.items():
-            received = buffer.rings.get(src)
-            last_seen = received[-1].captured_at if received else frame.captured_at
-            if is_enabled(src) and time.time() - last_seen < 600:
-                active.add(src)
+        now = time.time()
+        active.update(src for src, state in buffer.sources.items() if is_enabled(src) and now - state.last_received_at < 600)
         if not active:
             return None
 
         parts: list[str] = []
         for src in sorted(active):
-            src_frame = buffer.latest_by_source.get(src)
-            if src_frame is None:
+            state = buffer.sources.get(src)
+            if state is None:
                 parts.append(f"{src}: 监视中（尚未捕获到画面）")
                 continue
-            ago = max(0, int(time.time() - src_frame.captured_at))
+            src_frame = state.latest
+            ago = max(0, int(now - src_frame.captured_at))
             line = f"{src}: 画面捕获于 {ago} 秒前（{src_frame.width}x{src_frame.height}）"
             if src in watching:
                 err = watcher.source_status(src).get("last_error")
@@ -78,24 +76,28 @@ class VisionProvider:
                     line += f"；最近捕获错误: {err}"
             parts.append(line)
         text = "[视觉] 活跃视觉源 —— " + "；".join(parts)
-        last_change = max((frame.captured_at for src, frame in buffer.latest_by_source.items() if src in active), default=0)
-        if last_change:
-            text += f"；最近画面变化于 {max(0, int(time.time() - last_change))} 秒前"
+        states = sorted((state for src, state in buffer.sources.items() if src in active),
+                        key=lambda state: state.latest.capture_order, reverse=True)
+        if states:
+            last_change = max(state.last_change.captured_at for state in states)
+            text += f"；最近画面变化于 {max(0, int(now - last_change))} 秒前"
 
         identity = (scope, request_trace().get("request_id", ""))
         seen = self._seen.setdefault(identity, {})
         self._seen.move_to_end(identity)
         while len(self._seen) > 200:
             self._seen.popitem(last=False)
-        frames = sorted(
-            (frame for src, frame in buffer.latest_by_source.items() if src in active),
-            key=lambda frame: frame.captured_at, reverse=True,
-        )
-        changed = [frame for frame in frames if seen.get(frame.source) != (frame.path, frame.captured_at)][:3]
-        media = [ContextMedia.image(frame.path) for frame in changed]
-        for frame in changed:
-            seen[frame.source] = (frame.path, frame.captured_at)
+        changed = []
+        for state in states:
+            frame = state.latest
+            if seen.get(frame.source) == state.revision:
+                continue
+            seen[frame.source] = state.revision
+            changed.append(frame)
             text += f"\n{frame.source} " + tag_label("media_type", "image") + tag_label("media_path", frame.path)
+            if len(changed) == 3:
+                break
+        media = [ContextMedia.image(frame.path) for frame in changed]
         if changed:
             self._last_media_inject = {
                 "at": time.time(), "source": changed[0].source, "path": changed[0].path,

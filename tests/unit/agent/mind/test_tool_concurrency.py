@@ -358,6 +358,47 @@ class TestEarlyToolRunner:
         runner.submit(_tc("write_file", "a"))
         assert runner._tasks == {}
 
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_read_after_write_observes_new_state(self, mock_mind, monkeypatch, streaming):
+        mind, order = mock_mind
+        value = 0
+
+        async def execute(_mind, tc, _iteration, _anything):
+            nonlocal value
+            order.append(tc.id)
+            if tc.name == "set_value":
+                value = 1
+            return str(value)
+
+        monkeypatch.setattr(tl, "execute_one_tool", execute)
+        calls = [_tc("slow_safe", "before"), _tc("set_value", "write"),
+                 _tc("slow_safe", "after"), _tc("end_reply", "end")]
+        names = {tc.name for tc in calls}
+        early = tl._EarlyToolRunner(mind, None, 0, available_tool_names=names) if streaming else None
+        if early:
+            from agent.llm.response_parsing import _iter_stream
+
+            async def stream():
+                for index, call in enumerate(calls):
+                    fragment = SimpleNamespace(index=index, id=call.id, function=SimpleNamespace(
+                        name=call.name, arguments=call.arguments))
+                    yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(tool_calls=[fragment]),
+                                                                   finish_reason=None)])
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=None, finish_reason="tool_calls")])
+
+            async for delta in _iter_stream(stream(), {}):
+                for call in delta.early_tool_calls:
+                    early.submit(call)
+                if delta.tool_calls:
+                    calls = delta.tool_calls
+            await asyncio.sleep(0)
+            assert order == ["before"]
+        chain = []
+        await tl.execute_tool_calls(mind, chain, SimpleNamespace(content=""), calls, 0,
+                                    available_tool_names=names, early=early)
+        assert order == ["before", "write", "after", "end"]
+        assert [m["content"] for m in chain if m["role"] == "tool"] == ["0", "1", "1", "1"]
+
     def test_submit_rejects_leaky_arguments(self, mock_mind, monkeypatch):
         mind, _ = mock_mind
         import agent.mind.execution.tool_execution as tl_mod

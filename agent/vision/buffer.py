@@ -2,18 +2,20 @@
 
 注入的唯一入口是 ``ingest``——本地捕获（watcher/工具）与外部帧
 （router 推送 / 未来桌面壳 WS 上行）都经此汇入，缓冲与注入逻辑与
-帧来源无关。变化检测按来源独立判定（分块 dHash 占比），只有内容级
-变化才更新该源的 latest（静态画面不重复烧图片 token）。
+帧来源无关。采样按捕获时间排序，判变与最近一次内容变化的帧比较。
+模型看到最新采样的年龄，静态画面在同一请求内不重复注入；仅影响动态视觉上下文。
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, Optional
+from itertools import count
+from typing import Optional
 
 from core.config import get_config_float, get_config_int
 from core.log import log
@@ -33,21 +35,61 @@ class VisionFrame:
     """帧来源：screen（本机截屏）/ external:<name>（外部推送）等组件 key。"""
     width: int = 0
     height: int = 0
-    cells: list = field(default_factory=list)
+    cells: list[int] = field(default_factory=list)
     frame_ref: str = ""
     screen_capture: CapturedFrame | None = None
+    received_at: float = 0.0
+    arrival_order: int = 0
+
+    @property
+    def capture_order(self) -> tuple[float, float, int]:
+        """捕获、接收时间相同时，以进入本地管线的顺序判定新旧。"""
+        return self.captured_at, self.received_at, self.arrival_order
+
+
+@dataclass(slots=True)
+class SourceFrames:
+    """同一来源的采样历史、最近变化基准和本地收帧时间。"""
+
+    recent: deque[VisionFrame]
+    last_change: VisionFrame
+    last_received_at: float
+    revision: int = 1
+
+    @property
+    def latest(self) -> VisionFrame:
+        return self.recent[-1]
 
 
 class VisionBuffer:
     """视觉帧缓冲（进程内单例，经 get_vision_buffer 获取）。"""
 
     def __init__(self, ring_size: int = 5) -> None:
-        self.latest_by_source: Dict[str, VisionFrame] = {}
-        self.rings: Dict[str, Deque[VisionFrame]] = {}
-        self.latest: Optional[VisionFrame] = None
-        """全局最近变化帧（注入画面的取帧点）。"""
-        self.last_change_at: float = 0.0
-        self._ring_size = ring_size
+        self.sources: dict[str, SourceFrames] = {}
+        self._ring_size = max(1, ring_size)
+        self._arrival_sequence = count(1)
+
+    def reserve_arrival_order(self) -> int:
+        """在首次异步写盘或计算哈希之前为这次收帧登记顺序。"""
+        return next(self._arrival_sequence)
+
+    @property
+    def latest_by_source(self) -> dict[str, VisionFrame]:
+        return {key: state.latest for key, state in self.sources.items()}
+
+    @property
+    def rings(self) -> dict[str, deque[VisionFrame]]:
+        return {key: state.recent for key, state in self.sources.items()}
+
+    @property
+    def latest(self) -> VisionFrame | None:
+        """全局最近一次内容变化帧。"""
+        return max((s.last_change for s in self.sources.values()), key=lambda frame: frame.capture_order, default=None)
+
+    @property
+    def last_change_at(self) -> float:
+        frame = self.latest
+        return frame.captured_at if frame else 0.0
 
     async def ingest(
         self,
@@ -58,28 +100,46 @@ class VisionBuffer:
         height: int = 0,
         captured_at: Optional[float] = None,
         screen_capture: CapturedFrame | None = None,
+        received_at: float | None = None,
+        arrival_order: int | None = None,
     ) -> tuple[VisionFrame, bool]:
         """汇入一帧：按来源判变，返回 (帧, 是否内容级变化)。
 
         哈希计算放工作线程（PIL 解码是 CPU 阻塞）。哈希失败（文件损坏等）
         按"有变化"处理——宁可多注入一帧也不丢画面。
         """
+        received_at = time.time() if received_at is None else received_at
+        captured_at = received_at if captured_at is None else captured_at
+        if not math.isfinite(captured_at):
+            raise ValueError("捕获时间必须为有限值")
+        if arrival_order is None:
+            arrival_order = self.reserve_arrival_order()
         try:
             cells = await asyncio.to_thread(grid_dhash, path)
         except Exception as exc:
             log(f"帧哈希失败按变化处理: {exc}", "DEBUG", tag=_LOG_TAG)
             cells = []
         frame = VisionFrame(
-            path=path, captured_at=captured_at or time.time(), source=source,
+            path=path, captured_at=captured_at, received_at=received_at, arrival_order=arrival_order, source=source,
             width=width, height=height, cells=cells, screen_capture=screen_capture,
             frame_ref=uuid.uuid4().hex if screen_capture is not None else "",
         )
-        changed = self._is_changed(source, cells)
-        self.rings.setdefault(source, deque(maxlen=self._ring_size)).append(frame)
+        state = self.sources.get(source)
+        if state is None:
+            self.sources[source] = SourceFrames(deque([frame], maxlen=self._ring_size), frame, received_at)
+            changed = True
+        else:
+            state.last_received_at = max(state.last_received_at, received_at)
+            if frame.capture_order < state.latest.capture_order:
+                # 保留仍在窗口内的迟到帧供 frame_ref 查询，当前画面和判变基准均不回退。
+                state.recent = deque(sorted((*state.recent, frame), key=lambda f: f.capture_order), maxlen=self._ring_size)
+                return frame, False
+            state.recent.append(frame)
+            changed = self._is_changed(state.last_change.cells, cells)
+            if changed:
+                state.last_change = frame
+                state.revision += 1
         if changed:
-            self.latest_by_source[source] = frame
-            self.latest = frame
-            self.last_change_at = frame.captured_at
             # 人脸旁路：内容级变化帧投递人脸 worker（face_watch_enabled 门控在
             # submit_face_image 内判定，默认关闭；fire-and-forget 不阻塞判变路径）
             try:
@@ -91,23 +151,23 @@ class VisionBuffer:
 
     def screen_capture_for(self, frame_ref: str) -> CapturedFrame | None:
         """仅解析本机截屏环中仍在保留的帧，外部推送帧没有桌面坐标。"""
-        return next((f.screen_capture for f in self.rings.get("screen", ())
+        state = self.sources.get("screen")
+        if state is None:
+            return None
+        return next((f.screen_capture for f in state.recent
                      if f.frame_ref and f.frame_ref == frame_ref), None)
 
-    def _is_changed(self, source: str, cells: list) -> bool:
-        latest = self.latest_by_source.get(source)
-        if latest is None or not cells or not latest.cells:
+    @staticmethod
+    def _is_changed(previous: list[int], cells: list[int]) -> bool:
+        if not previous or not cells:
             return True
         cell_threshold = get_config_int("vision_change_cell_threshold", 3)
-        ratio = grid_change_ratio(latest.cells, cells, cell_threshold=cell_threshold)
+        ratio = grid_change_ratio(previous, cells, cell_threshold=cell_threshold)
         return ratio > get_config_float("vision_change_ratio", 0.1)
 
     def reset(self) -> None:
         """清空缓冲（测试用）。"""
-        self.latest_by_source.clear()
-        self.rings.clear()
-        self.latest = None
-        self.last_change_at = 0.0
+        self.sources.clear()
 
 
 _buffer: Optional[VisionBuffer] = None

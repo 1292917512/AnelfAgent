@@ -120,7 +120,7 @@ class ToolAssembly:
                     self._tools_version += 1
                     log(f"标签激活工具: [{tag_query}] -> {entity.name}", "DEBUG", tag="PFC")
 
-    def activate_media_tools(self, images: list, media_segments: list) -> None:
+    def activate_media_tools(self, images: Collection[object], media_segments: list) -> None:
         """按消息实际携带的媒体激活对应媒体工具（recognize_image / voice_to_text 等）。
 
         图片/媒体段是结构化字段而非文本标签（[media_type:*] 标签在入库时才生成），

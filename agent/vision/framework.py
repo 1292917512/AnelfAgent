@@ -126,9 +126,14 @@ async def push_external_frame(
     import asyncio
     import base64
     import binascii
+    import math
     import time
+    import uuid
     from pathlib import Path
 
+    received_at = time.time()
+    if captured_at is not None and not math.isfinite(captured_at):
+        raise ValueError("捕获时间必须为有限值")
     source = source.strip()
     if not source or ".." in source or "/" in source:
         raise ValueError("非法 source 名")
@@ -145,18 +150,21 @@ async def push_external_frame(
 
     from core.path import ConfigPaths
 
+    from .buffer import get_vision_buffer
+
     out_dir = Path(str(ConfigPaths.UPLOAD_DIR)) / "vision"
     out_dir.mkdir(parents=True, exist_ok=True)
-    dest = out_dir / f"{int(time.time() * 1000)}_{source}{PUSH_EXTS[mime_type]}"
+    dest = out_dir / f"{int(received_at * 1000)}_{uuid.uuid4().hex}{PUSH_EXTS[mime_type]}"
 
     def _write() -> None:
         dest.write_bytes(data)
 
+    buffer = get_vision_buffer()
+    arrival_order = buffer.reserve_arrival_order()
     await asyncio.to_thread(_write)
-    from .buffer import get_vision_buffer
-    frame, changed = await get_vision_buffer().ingest(
+    frame, changed = await buffer.ingest(
         str(dest), f"external:{source}",
-        captured_at=captured_at or time.time(),
+        captured_at=captured_at, received_at=received_at, arrival_order=arrival_order,
     )
     return {
         "ok": True, "path": frame.path, "changed": changed,

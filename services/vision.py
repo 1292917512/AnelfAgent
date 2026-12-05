@@ -28,17 +28,17 @@ class VisionServiceFacade:
         from agent.vision.framework import is_enabled
 
         buffer = get_vision_buffer()
-        available = {source: frame for source, frame in buffer.latest_by_source.items() if is_enabled(source)}
-        latest_frame = max(available.values(), key=lambda frame: frame.captured_at, default=None)
-        frames = {source: {"path": frame.path, "source": source, "captured_at": frame.captured_at,
-                           "width": frame.width, "height": frame.height}
-                  for source, frame in available.items()}
-        latest = frames.get(latest_frame.source) if latest_frame else None
+        available = {source: state for source, state in buffer.sources.items() if is_enabled(source)}
+        frames = {source: {"path": state.latest.path, "source": source, "captured_at": state.latest.captured_at,
+                           "width": state.latest.width, "height": state.latest.height,
+                           "last_received_at": state.last_received_at, "last_change_at": state.last_change.captured_at}
+                  for source, state in available.items()}
+        newest = max(available.values(), key=lambda state: state.latest.capture_order, default=None)
         return {
             **get_vision_watcher().status(),
-            "latest": latest,
+            "latest": frames[newest.latest.source] if newest else None,
             "frames": frames,
-            "last_change_at": latest["captured_at"] if latest else None,
+            "last_change_at": max((state.last_change.captured_at for state in available.values()), default=None),
             "injection": self.injection_status(),
         }
 
@@ -79,13 +79,13 @@ class VisionServiceFacade:
         buffer = get_vision_buffer()
         if source and not is_enabled(source):
             return None
-        frame = buffer.latest_by_source.get(source) if source else max(
-            (frame for name, frame in buffer.latest_by_source.items() if is_enabled(name)),
-            key=lambda frame: frame.captured_at, default=None,
+        state = buffer.sources.get(source) if source else max(
+            (state for name, state in buffer.sources.items() if is_enabled(name)),
+            key=lambda state: state.latest.capture_order, default=None,
         )
-        if frame is None or not os.path.isfile(frame.path):
+        if state is None or not os.path.isfile(state.latest.path):
             return None
-        return frame.path
+        return state.latest.path
 
     def capabilities(self) -> Dict[str, Any]:
         """视觉能力（理解/图生成/图编辑/视频）的提供者状态与生效优先级链。"""

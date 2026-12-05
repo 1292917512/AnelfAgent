@@ -1,5 +1,6 @@
 """同轮新消息完整并入、水位隔离与回执去重。"""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -21,7 +22,7 @@ def _msgs(n: int, chars: int = 0) -> list:
 
 def _ctx(consumed: list) -> SimpleNamespace:
     pfc = SimpleNamespace(
-        collect_images=lambda scope=None: [],
+        collect_images=lambda scope, *, through_id: nullcontext({}),
         collect_media=lambda scope=None: [],
         consume_scope_task=lambda scope, **kwargs: consumed.append(scope),
     )
