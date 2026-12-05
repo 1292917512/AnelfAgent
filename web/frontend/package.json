@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "prebuild": "node scripts/module-links.mjs",
+    "prebuild": "npm install --include=dev --no-save --prefer-offline --no-audit --no-fund && node scripts/module-links.mjs",
     "build": "tsc -b tsconfig.json tsconfig.tools.json && vite build --outDir dist.next && node scripts/swap-dist.mjs",
     "preview": "vite preview",
     "test:modules": "node --test scripts/*.test.mjs",
