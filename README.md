@@ -265,6 +265,11 @@ Web 记忆页提供长期记忆、便签、关系、召回测试、标签治理�
 | **个人微信 `wcauto`** | Windows 桌面桥，私聊 / 群聊 / 媒体 / 朋友圈；独立桥负载与写操作开关，见[说明](channels/wcauto/README.md) |
 | **飞书** | WebSocket 事件；另有[飞书任务委派 ACP](docs/feishu-task-binding.md) |
 | **Telegram** | Bot API 长轮询 |
+| **Discord、Slack** | 服务器频道、私聊和线程。[Discord 配置](channels/discord/README.md) · [Slack 配置](channels/slack/README.md) |
+| **Microsoft Teams、Google Chat、Mattermost** | Teams 单租户机器人、Google Chat 应用交互、Mattermost 自托管频道与线程 |
+| **WhatsApp Business Cloud、LINE、Twilio SMS/MMS** | 使用平台签名回调收信，分别通过 Meta 云 API、LINE 官方账号或 Twilio 号码回复 |
+| **Matrix、Email、IRC** | Matrix 房间与加密设备、IMAPS / SMTP 邮箱、IRC over TLS |
+| **ntfy、SimpleX Chat、A2A** | ntfy 收发主题、SimpleX 官方本地 CLI、A2A 1.0 的 Agent Card 与 JSON-RPC 任务 |
 | **GitHub** | 仓库事件轮询或 Webhook，优先级唤醒与聚合，AI 可反查及回写；见[说明](channels/github/README.md) |
 | **AcFun** | 弹幕与私信 |
 | **Minecraft** | Mineflayer MCP 游戏陪玩与任务操作；源码和已安装负载分别管理，见[说明](channels/minecraft/README.md) |

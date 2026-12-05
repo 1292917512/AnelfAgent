@@ -1,0 +1,139 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from agent.channel.schemas import AdapterChannel, ChannelType, SegmentType, SendRequest, SendSegment
+from channels._shared.inbox import ChannelInbox
+from channels._shared.incoming import incoming
+from channels.slack import adapter
+from channels.slack.adapter import SlackChannel
+from channels.slack.config import SlackConfig
+
+
+async def test_signed_callback_dedup_and_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ch = SlackChannel()
+    ch._config = SlackConfig(bot_token="test", signing_secret="test")
+    got = []
+    done = asyncio.Event()
+
+    async def receive(msg):
+        got.append(msg)
+        done.set()
+
+    async def web(request):
+        assert request.url.path == "/api/auth.test" and request.headers["authorization"] == "Bearer test"
+        return httpx.Response(200, json={"ok": True, "user_id": "U999", "team_id": "T1"})
+
+    monkeypatch.setattr(
+        "channels._shared.service_channel.async_network_client",
+        lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(web)),
+    )
+    monkeypatch.setattr("channels._shared.service_channel.channel_data_dir", lambda _: str(tmp_path))
+    monkeypatch.setattr(ch, "on_message", receive)
+    monkeypatch.setattr(adapter, "get_channel_manager", lambda: SimpleNamespace(get=lambda _: ch))
+    await ch.start()
+    try:
+        app = FastAPI()
+        app.include_router(adapter.build_router())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            body = json.dumps(
+                {
+                    "type": "event_callback",
+                    "team_id": "T1",
+                    "event": {
+                        "type": "message",
+                        "ts": "112.000001",
+                        "thread_ts": "111.000001",
+                        "channel": "C123",
+                        "user": "U123",
+                        "text": "hello",
+                    },
+                }
+            ).encode()
+            ts = str(int(time.time()))
+            signature = "v0=" + hmac.new(b"test", b"v0:" + ts.encode() + b":" + body, hashlib.sha256).hexdigest()
+            headers = {"x-slack-request-timestamp": ts, "x-slack-signature": signature}
+            assert (await client.post("/events", content=body)).status_code == 403
+            for _ in range(2):
+                assert (await client.post("/events", content=body, headers=headers)).status_code == 200
+            await asyncio.wait_for(done.wait(), 2)
+            assert len(got) == 1 and not got[0].trigger_mind and got[0].session_id == "thread:111.000001"
+    finally:
+        await ch.stop()
+
+
+async def test_restart_replays_only_unaccepted(tmp_path: Path) -> None:
+    pending, accepted = asyncio.Event(), asyncio.Event()
+
+    async def slow(_):
+        pending.set()
+        await asyncio.Event().wait()
+
+    async def sink(msg):
+        assert msg.content == "body"
+        accepted.set()
+
+    path = tmp_path / "inbox.sqlite"
+    msg = incoming("slack", room="U123", user="U123", mid="1", text="body")
+    box = await ChannelInbox.open(path, slow)
+    await box.put("1", msg)
+    await asyncio.wait_for(pending.wait(), 2)
+    await box.close()
+    box = await ChannelInbox.open(path, sink)
+    try:
+        await asyncio.wait_for(accepted.wait(), 2)
+    finally:
+        await box.close()
+
+
+async def test_text_and_file_receipts_and_scope(tmp_path: Path) -> None:
+    from agent.channel.channel_types import ChannelStatus
+
+    ch = SlackChannel()
+    ch._config, ch._status = SlackConfig(bot_token="token"), ChannelStatus.RUNNING
+    seen = []
+
+    async def api(req):
+        path = req.url.path
+        if req.url.host == "files.slack.com":
+            assert "authorization" not in req.headers
+            return httpx.Response(200)
+        if path.endswith("getUploadURLExternal"):
+            assert req.headers["content-type"] == "application/x-www-form-urlencoded"
+            data = parse_qs(req.content.decode())
+            assert data["filename"] == ["a.txt"]
+        else:
+            data = json.loads(req.content)
+        seen.append(data)
+        if path.endswith("chat.postMessage"):
+            assert data["thread_ts"] == "1.000001"
+            return httpx.Response(200, json={"ok": True, "ts": "2.000001"})
+        if path.endswith("getUploadURLExternal"):
+            return httpx.Response(
+                200, json={"ok": True, "upload_url": "https://files.slack.com/upload/one", "file_id": "F1"}
+            )
+        assert data["thread_ts"] == "1.000001"
+        return httpx.Response(200, json={"ok": False, "error": "not_in_channel"})
+
+    asset = tmp_path / "a.txt"
+    asset.write_text("test")
+    req = SendRequest(
+        adapter_key="slack",
+        channel=AdapterChannel(channel_id="C1", channel_type=ChannelType.GROUP),
+        segments=[SendSegment(content="part"), SendSegment(type=SegmentType.FILE, file_path=str(asset))],
+        extra={"session_id": "thread:1.000001"},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as ch._http:
+        result = await ch.forward_message(req)
+        assert not result.success and result.message_ids == ["2.000001"] and "not_in_channel" in result.error
+        ch.config.allowed_channels = "C2"
+        assert not (await ch.forward_message(req)).success and len(seen) == 3

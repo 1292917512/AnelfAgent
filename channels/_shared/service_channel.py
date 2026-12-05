@@ -1,0 +1,190 @@
+"""外部消息服务共用的生命周期、本地收件箱与可选 HTTP 客户端。"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from abc import abstractmethod
+from pathlib import Path
+from typing import Any, ClassVar, Literal, TypeVar
+
+import httpx
+from fastapi import HTTPException, Request
+from pydantic import Field
+
+from agent.channel import async_network_client
+from agent.channel.base import BaseChannel, ChannelConfig
+from agent.channel.channel_types import ChannelStatus
+from agent.channel.group_trigger import GroupMentionConfig
+from agent.channel.schemas import (
+    AdapterMessage,
+    ChannelInfo,
+    ChannelType,
+    ChannelUser,
+    HealthStatus,
+    SendRequest,
+    SendResponse,
+)
+from channels._shared.inbox import ChannelInbox
+from channels._shared.messaging import Part, parts, send_parts
+from channels._shared.state import channel_data_dir
+
+
+class ServiceConfig(ChannelConfig):
+    enabled: bool = Field(default=False, description="启用频道")
+
+
+class NativeGroupConfig(ServiceConfig, GroupMentionConfig):
+    require_mention: bool = Field(default=True, description="群聊按 @ 或未提及触发概率唤醒")
+
+
+class HttpServiceConfig(ServiceConfig):
+    proxy_mode: Literal["system", "direct", "proxy"] = Field(default="system", description="平台 API 的网络策略")
+
+
+class HttpChatConfig(HttpServiceConfig, GroupMentionConfig):
+    require_mention: bool = Field(default=True, description="群聊按 @ 或未提及触发概率唤醒")
+
+
+C = TypeVar("C", bound=ServiceConfig)
+
+
+async def body_bytes(request: Request, limit: int = 2 * 1024 * 1024) -> bytes:
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > limit:
+            raise HTTPException(413, "回调内容过大")
+        data.extend(chunk)
+    return bytes(data)
+
+
+class ServiceChannel(BaseChannel[C]):
+    """平台实现登录、事件解析和每段发送；账号切换后使用独立的收件箱。"""
+
+    reconnect_fields: ClassVar[tuple[str, ...]] = ("proxy_mode",)
+    text_limit: ClassVar[int] = 4000
+    file_limit: ClassVar[int] = 0
+
+    def __init__(self) -> None:
+        self._http: httpx.AsyncClient | None = None
+        self._inbox: ChannelInbox | None = None
+        self._self: ChannelUser | None = None
+        self._active: C | None = None
+        self._life = asyncio.Lock()
+        super().__init__()
+
+    @property
+    def http(self) -> httpx.AsyncClient:
+        if self._http is None:
+            raise RuntimeError("频道 HTTP 客户端未运行")
+        return self._http
+
+    @property
+    def inbox(self) -> ChannelInbox:
+        if self._inbox is None:
+            raise RuntimeError("频道收件箱未运行")
+        return self._inbox
+
+    @abstractmethod
+    async def identify(self) -> ChannelUser: ...
+
+    async def connect_events(self) -> None:
+        """有独立接收传输的频道在此建立连接。"""
+
+    async def disconnect_events(self) -> None:
+        """在关闭收件箱和 HTTP 连接前停止接收。"""
+
+    async def deliver_inbound(self, msg: AdapterMessage) -> None:
+        await self.on_message(msg)
+
+    def account_key(self, user: ChannelUser) -> str:
+        return user.user_id
+
+    async def start(self) -> None:
+        async with self._life:
+            if self._active is not None:
+                return
+            self._status = ChannelStatus.STARTING
+            try:
+                self._active = self.config
+                if isinstance(self.config, HttpServiceConfig):
+                    self._http = async_network_client(proxy_mode=self.config.proxy_mode, timeout=20)
+                self._self = await self.identify()
+                key = self.account_key(self._self)
+                if not key:
+                    raise ValueError("缺少平台账号标识")
+                database = hashlib.sha256(key.encode()).hexdigest() + ".sqlite3"
+                self._inbox = await ChannelInbox.open(
+                    Path(channel_data_dir(self.channel_id)) / database, self.deliver_inbound
+                )
+                await self.connect_events()
+                self._status = ChannelStatus.RUNNING
+            except (Exception, asyncio.CancelledError):
+                await self._close()
+                self._status = ChannelStatus.ERROR
+                raise
+
+    async def _close(self) -> None:
+        try:
+            await self.disconnect_events()
+        finally:
+            try:
+                if self._inbox:
+                    await self._inbox.close()
+            finally:
+                try:
+                    if self._http:
+                        await self._http.aclose()
+                finally:
+                    self._inbox = self._http = self._self = self._active = None
+
+    async def stop(self) -> None:
+        async with self._life:
+            self._status = ChannelStatus.STOPPED
+            await self._close()
+
+    def _on_config_changed(self, key: str, value: Any) -> None:
+        super()._on_config_changed(key, value)
+        if self._active and any(getattr(self._active, k) != getattr(self.config, k) for k in self.reconnect_fields):
+            self._status = ChannelStatus.ERROR
+
+    async def accept(self, msg: AdapterMessage, key: str = "") -> None:
+        if self.status not in (ChannelStatus.RUNNING, ChannelStatus.STARTING, ChannelStatus.RECONNECTING):
+            raise RuntimeError("频道未就绪")
+        await self.inbox.put(key or f"{msg.channel.channel_id}/{msg.message_id}", msg)
+
+    def plan(self, request: SendRequest) -> list[Part]:
+        return parts(request, self.text_limit, self.file_limit)
+
+    async def post(self, request: SendRequest, part: Part) -> str | None:
+        """逐条发送的平台实现此方法；原子发送整封邮件或任务的平台覆盖 forward_message。"""
+        raise NotImplementedError
+
+    async def forward_message(self, request: SendRequest) -> SendResponse:
+        try:
+            if self.status != ChannelStatus.RUNNING:
+                raise RuntimeError("频道尚未就绪")
+            return await send_parts(self.plan(request), lambda part: self.post(request, part))
+        except Exception as exc:
+            return SendResponse(success=False, error=str(exc))
+
+    async def get_self_info(self) -> ChannelUser:
+        if self._self is None:
+            raise RuntimeError("平台账号尚未就绪")
+        return self._self
+
+    def is_known_group(self, target_id: str) -> bool:
+        return False
+
+    async def get_channel_info(self, channel_id: str) -> ChannelInfo:
+        return ChannelInfo(
+            channel_id=channel_id,
+            channel_name=channel_id,
+            channel_type=ChannelType.GROUP if self.is_known_group(channel_id) else ChannelType.PRIVATE,
+        )
+
+    async def health_check(self) -> HealthStatus:
+        return HealthStatus(
+            healthy=self.status == ChannelStatus.RUNNING and self._inbox is not None and self._self is not None,
+            detail=self.status.value,
+        )

@@ -241,6 +241,11 @@ Context is layered by change frequency: stable instructions and history retain t
 | **Personal WeChat `wcauto`** | Windows desktop bridge, private / group messages, media, and Moments; separate bridge runtime and write-operation switches; [guide](channels/wcauto/README.md) |
 | **Feishu (Lark)** | WebSocket events; separate [Feishu ACP task delegation](docs/feishu-task-binding.md) |
 | **Telegram** | Bot API long polling |
+| **Discord, Slack** | Server channels, direct messages, and threads. [Discord setup](channels/discord/README.md) · [Slack setup](channels/slack/README.md) |
+| **Microsoft Teams, Google Chat, Mattermost** | Single-tenant Teams bots, Google Chat app interactions, and self-hosted Mattermost channels and threads |
+| **WhatsApp Business Cloud, LINE, Twilio SMS/MMS** | Signed webhooks receive messages. Replies use the Meta Cloud API, a LINE Official Account, or a Twilio number. |
+| **Matrix, Email, IRC** | Matrix rooms and encrypted devices, IMAPS / SMTP mailboxes, and IRC over TLS |
+| **ntfy, SimpleX Chat, A2A** | Paired ntfy topics, the official local SimpleX CLI, and A2A 1.0 Agent Cards and JSON-RPC tasks |
 | **GitHub** | Repository polling or webhooks, priority wakeups and aggregation, with AI queries and writeback; [guide](channels/github/README.md) |
 | **AcFun** | Danmaku and private messages |
 | **Minecraft** | Mineflayer MCP companion and game tasks; source and installed runtime are managed separately; [guide](channels/minecraft/README.md) |
