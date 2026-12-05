@@ -1,0 +1,11 @@
+{
+  "enabled": false,
+  "bot_token": "",
+  "message_content_intent": true,
+  "require_mention": true,
+  "unmentioned_trigger_percent": 0,
+  "allow_dms": true,
+  "allowed_guilds": "",
+  "allowed_channels": "",
+  "proxy_mode": "system"
+}

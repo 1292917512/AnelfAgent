@@ -182,6 +182,7 @@ dependencies = [
     { name = "cognee", extra = ["instructor"] },
     { name = "colorama" },
     { name = "cryptography" },
+    { name = "discord-py" },
     { name = "edge-tts" },
     { name = "fastapi" },
     { name = "filelock" },
@@ -264,6 +265,7 @@ requires-dist = [
     { name = "cognee", extras = ["instructor"], specifier = "==1.6.11" },
     { name = "colorama", specifier = ">=0.4.6" },
     { name = "cryptography", specifier = ">=50.0.2,<51" },
+    { name = "discord-py", specifier = ">=2.6,<3" },
     { name = "edge-tts", specifier = ">=7.4.2" },
     { name = "fastapi", specifier = ">=0.165.0" },
     { name = "filelock", specifier = ">=4.3.2" },
@@ -1118,6 +1120,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/5a/d3/8ae2869247df154b64c1884d7346d412fed0c49df84db635aab2d1c40e62/deprecation-2.1.0.tar.gz", hash = "sha256:72b3bde64e5d778694b0cf68178aed03d15e15477116add3fb773e581f9518ff", size = 173788, upload-time = "2020-04-20T14:23:38.738Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/02/c3/253a89ee03fc9b9682f1541728eb66db7db22148cd94f89ab22528cd1e1b/deprecation-2.1.0-py2.py3-none-any.whl", hash = "sha256:a10811591210e1fb0e768a8c25517cabeabcba6f0bf96564f8ff45189f90b14a", size = 11178, upload-time = "2020-04-20T14:23:36.581Z" },
+]
+
+[[package]]
+name = "discord-py"
+version = "2.7.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ef/57/9a2d9abdabdc9db8ef28ce0cf4129669e1c8717ba28d607b5ba357c4de3b/discord_py-2.7.1.tar.gz", hash = "sha256:24d5e6a45535152e4b98148a9dd6b550d25dc2c9fb41b6d670319411641249da", size = 1106326, upload-time = "2026-03-03T18:40:46.24Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f7/a7/17208c3b3f92319e7fad259f1c6d5a5baf8fd0654c54846ced329f83c3eb/discord_py-2.7.1-py3-none-any.whl", hash = "sha256:849dca2c63b171146f3a7f3f8acc04248098e9e6203412ce3cf2745f284f7439", size = 1227550, upload-time = "2026-03-03T18:40:44.492Z" },
 ]
 
 [[package]]
