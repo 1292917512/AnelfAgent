@@ -12,10 +12,12 @@ from typing import Any, Dict
 from fastapi import APIRouter, Request
 
 from . import service
+from .git_router import git_router
 
 
 def build_router() -> APIRouter:
     router = APIRouter()
+    router.include_router(git_router(service.PROJECT_ROOT))
 
     @router.post("/restart")
     async def restart(request: Request) -> Dict[str, Any]:

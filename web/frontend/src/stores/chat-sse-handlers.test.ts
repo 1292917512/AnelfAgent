@@ -46,13 +46,14 @@ it("bounds file signal history while preserving open editors and repeated edits 
   const emit = (path: string) => events.dispatchEvent(new MessageEvent("file_diff", { data: JSON.stringify({ path, additions: 1, removals: 0 }) }));
   try {
     emit("open.md");
-    const revision = useChangesStore.getState().fileVersions["open.md"];
+    const openId = workspaceFileId({ path: "open.md", root: "workspace" });
+    const revision = useChangesStore.getState().fileVersions[openId];
     for (let i = 0; i < 1500; i++) emit(`part-${i}.ts`);
     expect(Object.keys(useChangesStore.getState().fileVersions)).toHaveLength(512);
     expect(Object.keys(useTreeChangesStore.getState().entries)).toHaveLength(200);
-    expect(useChangesStore.getState().fileVersions["open.md"]).toBe(revision);
+    expect(useChangesStore.getState().fileVersions[openId]).toBe(revision);
     emit("open.md");
-    expect(useChangesStore.getState().fileVersions["open.md"]).toBeGreaterThan(revision!);
+    expect(useChangesStore.getState().fileVersions[openId]).toBeGreaterThan(revision!);
     const entry = useTreeChangesStore.getState().entries["open.md"]!;
     emit("open.md");
     expect(useTreeChangesStore.getState().entries["open.md"]).toMatchObject({ ts: entry.ts, additions: 2 });

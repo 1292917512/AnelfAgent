@@ -24,7 +24,7 @@ export function useFileSession(file: WorkspaceFileRef | undefined) {
   const saveInFlight = useRef(false);
   const conflictRequest = useRef(0);
   useEffect(() => () => { conflictRequest.current += 1; }, []);
-  const revision = useChangesStore((state) => path && root === "workspace" ? state.fileVersions[path] ?? 0 : 0);
+  const revision = useChangesStore((state) => id ? state.fileVersions[id] ?? 0 : 0);
 
   useEffect(() => {
     setLoadError(null);
