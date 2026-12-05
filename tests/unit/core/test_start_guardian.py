@@ -34,8 +34,9 @@ code = steps[min(count, len(steps)) - 1]
 
 
 def note(event):
-    with (root / "events").open("a") as handle:
-        handle.write(f"{event} {os.getpid()} {time.monotonic():.3f}\\n")
+    # 信号处理可能重入，每条事件必须在记录时写出。
+    with (root / "events").open("ab", buffering=0) as handle:
+        handle.write(f"{event} {os.getpid()} {time.monotonic():.3f}\\n".encode("utf-8"))
 
 
 if code == -1:
