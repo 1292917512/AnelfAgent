@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -21,13 +21,11 @@ export function LogsPanel() {
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [highlightSeq, setHighlightSeq] = useState<number | null>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const rowRef = useRef<HTMLDivElement>(null);
   const jumpMsgRef = useRef(searchParams.get("jump"));
   const queryClient = useQueryClient();
   const stream = useLogStream(debug);
   const { logs, paused, pendingCount, connection, togglePause, reconnect, reset } = stream;
-  const kw = keyword.trim().toLowerCase();
+  const kw = useDeferredValue(keyword.trim().toLowerCase());
   const filtered = useMemo(() => logs.filter((entry) => levels.has(entry.level) && (!tag || tag === entry.tag) && (!kw || `${entry.message} ${entry.tag}`.toLowerCase().includes(kw))), [logs, levels, tag, kw]);
   const { byLevel, byTag } = useMemo(() => {
     const byLevel: Record<string, number> = {};
@@ -43,30 +41,14 @@ export function LogsPanel() {
     if (!logs.length || !jumpMsgRef.current) return;
     const message = jumpMsgRef.current;
     jumpMsgRef.current = null;
-    const target = [...logs].reverse().find((entry) => entry.message === message);
+    const target = logs.slice().reverse().find((entry) => entry.message === message);
     if (target) { setFollowing(false); setHighlightSeq(target.seq); }
   }, [logs]);
   useEffect(() => {
     if (highlightSeq === null) return;
-    const frame = requestAnimationFrame(() => rowRef.current?.scrollIntoView({ block: "center" }));
     const timer = setTimeout(() => setHighlightSeq(null), 4000);
-    return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
+    return () => clearTimeout(timer);
   }, [highlightSeq]);
-  useEffect(() => {
-    if (!following || paused) return;
-    const frame = requestAnimationFrame(() => {
-      const element = scrollRef.current;
-      if (element) element.scrollTop = element.scrollHeight;
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [logs, following, paused, keyword, tag, levels]);
-  useEffect(() => {
-    const element = scrollRef.current;
-    if (!element || !following || paused) return;
-    const observer = new ResizeObserver(() => { element.scrollTop = element.scrollHeight; });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [following, paused]);
 
   const clearLogs = async () => {
     setClearing(true);
@@ -98,9 +80,8 @@ export function LogsPanel() {
       pendingCount={pendingCount} following={following} onFollow={() => { if (paused) togglePause(); setFollowing(true); }}
       onClear={() => setConfirmClear(true)} />
     {connection === "reconnecting" && <div className="logs-reconnect"><span>{t("logsView.connectionLost")}</span><Button variant="ghost" size="sm" onClick={reconnect}><RefreshCw size={13} />{t("common:retry")}</Button></div>}
-    <LogList filtered={filtered} keyword={kw} scrollRef={scrollRef}
-      onScroll={() => { const element = scrollRef.current; if (element) setFollowing(element.scrollHeight - element.scrollTop - element.clientHeight < 48); }}
-      highlightSeq={highlightSeq} rowRef={rowRef} loading={connection === "connecting" && !logs.length} onTagClick={setTag} />
+    <LogList filtered={filtered} keyword={kw} following={following} paused={paused} onFollowChange={setFollowing}
+      highlightSeq={highlightSeq} loading={connection === "connecting" && !logs.length} onTagClick={setTag} />
     <footer className="logs-console-footer"><span>{t("logsView.visibleCount", { count: filtered.length, total: logs.length })} · {t(debug ? "logsView.debugHint" : "logsView.warningHint")}</span><span>{paused ? t("logsView.pauseHint", { capacity: MAX_LOG_ENTRIES }) : following ? t("logsView.following") : t("logsView.unfollowed")}</span></footer>
     <ConfirmDialog open={confirmClear} onClose={() => { if (!clearing) setConfirmClear(false); }} onConfirm={clearLogs} loading={clearing}
       title={t("logsView.clear")} message={t("logsView.clearConfirm")} confirmText={t("logsView.clear")} cancelText={t("common:cancel")} danger />

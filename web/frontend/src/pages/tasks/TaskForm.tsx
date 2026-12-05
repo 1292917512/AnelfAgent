@@ -49,6 +49,7 @@ export function TaskFormFields({ task, set, isCreate }: {
 }) {
   const { t } = useTranslation("appconfig");
 
+  const [advanced, setAdvanced] = useState(false);
   const scopeOptions = [
     { value: "global", label: t("tasks.scopeGlobal") },
     { value: "entity", label: t("tasks.scopeEntity") },
@@ -65,97 +66,97 @@ export function TaskFormFields({ task, set, isCreate }: {
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {isCreate && (
           <Field label={t("tasks.taskName")} required>
-            <Input value={task.name} onChange={(e) => set("name", e.target.value)}
+            <Input aria-label={t("tasks.taskName")} value={task.name} onChange={(e) => set("name", e.target.value)}
               placeholder={t("tasks.taskNamePlaceholder")} />
           </Field>
         )}
-        <Field label={t("workbench:tasks.fieldFolder")}><Input aria-label={t("workbench:tasks.fieldFolder")} value={task.folder ?? ""} onChange={(e) => set("folder", e.target.value)} placeholder="dev/backend" /></Field>
-        <Field label={t("tasks.expiresAt")}><Input aria-label={t("tasks.expiresAt")} type="datetime-local" value={task.expires_at?.replace(" ", "T") ?? ""} onChange={(e) => set("expires_at", e.target.value.replace("T", " "))} /></Field>
         <Field label={t("tasks.displayName")}>
-          <Input value={task.display_name} onChange={(e) => set("display_name", e.target.value)}
+          <Input aria-label={t("tasks.displayName")} value={task.display_name} onChange={(e) => set("display_name", e.target.value)}
             placeholder={isCreate ? t("tasks.displayNamePlaceholder") : undefined} />
         </Field>
         <Field label={t("tasks.description")}>
-          <Input value={task.description} onChange={(e) => set("description", e.target.value)} />
+          <Textarea rows={2} aria-label={t("tasks.description")} value={task.description} onChange={(e) => set("description", e.target.value)} />
         </Field>
-        <Field label={t("tasks.scope")}>
-          <Select className="w-full" value={task.scope} onChange={(e) => set("scope", e.target.value)}>
-            {scopeOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-          </Select>
-        </Field>
-        <Field label={t("tasks.memoryType")}>
-          <Select className="w-full" value={task.memory_type} onChange={(e) => set("memory_type", e.target.value)}>
-            {memoryTypeOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-          </Select>
-        </Field>
-        <Field label={t("tasks.importance")}>
-          <Input aria-label={t("tasks.importance")} type="number" step="0.1" min="0" max="1" value={task.importance}
-            onChange={(e) => set("importance", e.target.value === "" ? 0 : Math.min(1, Math.max(0, Number(e.target.value))))} />
-        </Field>
-        {(
-          <Field label={t("tasks.sourceLabel")}>
-            <Input value={task.source} onChange={(e) => set("source", e.target.value)} placeholder={task.name} />
+      </div>
+      <Field label={t("tasks.prompt")} required={isCreate}>
+        <Textarea rows={7} aria-label={t("tasks.prompt")} className="min-h-40 resize-y text-sm leading-relaxed"
+          value={task.prompt} onChange={(e) => set("prompt", e.target.value)}
+          placeholder={isCreate ? t("tasks.promptPlaceholder") : undefined} />
+      </Field>
+      <details onToggle={e => setAdvanced(e.currentTarget.open)} className="group rounded-xl border border-border bg-card p-4">
+        <summary className="cursor-pointer text-sm font-semibold text-heading">{t("tasks.advancedSettings")}</summary>
+        {advanced && <div className="mt-4 grid gap-3 md:grid-cols-2">
+          <Field label={t("workbench:tasks.fieldFolder")}><Input aria-label={t("workbench:tasks.fieldFolder")} value={task.folder ?? ""} onChange={(e) => set("folder", e.target.value)} placeholder="dev/backend" /></Field>
+          <Field label={t("tasks.expiresAt")}><Input aria-label={t("tasks.expiresAt")} type="datetime-local" value={task.expires_at?.replace(" ", "T") ?? ""} onChange={(e) => set("expires_at", e.target.value.replace("T", " "))} /></Field>
+          <Field label={t("tasks.scope")}>
+            <Select aria-label={t("tasks.scope")} className="w-full" value={task.scope} onChange={(e) => set("scope", e.target.value)}>
+              {scopeOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </Select>
           </Field>
-        )}
-        <Field label={t("tasks.tagsLabel")}>
-          <TokenInput value={task.tags ?? []} onChange={(value) => set("tags", value)} />
-        </Field>
-        <Field label={t("tasks.nullKeywords")}>
-          <TokenInput value={task.null_keywords ?? []} onChange={(value) => set("null_keywords", value)}
-            placeholder={isCreate ? t("tasks.nullKeywordsCreatePlaceholder") : t("tasks.nullKeywordsPlaceholder")} />
-        </Field>
-        <Field label={t("tasks.toolTags")} className={isCreate ? "md:col-span-2" : undefined}>
-          <TokenInput value={task.tool_tags ?? []} onChange={(value) => set("tool_tags", value)} />
-        </Field>
-        <Field label={t("tasks.modelId")}>
-          <ModelSelect
-            modelType="chat"
-            allowEmpty
-            value={task.model_id ?? ""}
-            onChange={(id) => set("model_id", id || null)}
-          />
-        </Field>
-        <Field label={t("tasks.reasoningEffort")}>
-          <Select className="w-full" value={task.reasoning_effort ?? ""}
-            onChange={(e) => set("reasoning_effort", (e.target.value || null) as ReasoningEffort | null)}>
-            <option value="">{t("tasks.defaultReasoningEffort")}</option>
-            <ReasoningEffortOptions t={t} keyPrefix="tasks." />
-          </Select>
-        </Field>
-        <Field label={t("tasks.triggerEvent")}>
-          <Select className="w-full" value={task.trigger_event ?? ""}
-            onChange={(e) => set("trigger_event", e.target.value || undefined)}>
-            <option value="">{t("tasks.triggerEventNone")}</option>
-            <option value="after_reply">{t("tasks.triggerEventAfterReply")}</option>
-            <option value="context_pressure">{t("tasks.triggerEventContextPressure")}</option>
-            <option value="delegation_resolved">{t("tasks.triggerEventDelegationResolved")}</option>
-          </Select>
-        </Field>
-        <div className="flex items-center justify-between md:col-span-2">
-          <label className="text-xs text-muted font-medium">{t("tasks.allowOutputTools")}</label>
-          <Switch label={t("tasks.allowOutputTools")} checked={task.allow_output_tools ?? true} onChange={(v) => set("allow_output_tools", v)} />
-        </div>
-        <div className="flex items-center justify-between md:col-span-2">
-          <label className="text-xs text-muted font-medium">{t("tasks.saveResultToMemory")}</label>
-          <Switch label={t("tasks.saveResultToMemory")} checked={task.save_result_to_memory !== false}
-            onChange={(v) => set("save_result_to_memory", v)} />
-        </div>
-        {(
+          <Field label={t("tasks.memoryType")}>
+            <Select aria-label={t("tasks.memoryType")} className="w-full" value={task.memory_type} onChange={(e) => set("memory_type", e.target.value)}>
+              {memoryTypeOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </Select>
+          </Field>
+          <Field label={t("tasks.importance")}>
+            <Input aria-label={t("tasks.importance")} type="number" step="0.1" min="0" max="1" value={task.importance}
+              onChange={(e) => set("importance", e.target.value === "" ? 0 : Math.min(1, Math.max(0, Number(e.target.value))))} />
+          </Field>
+          <Field label={t("tasks.sourceLabel")}>
+            <Input aria-label={t("tasks.sourceLabel")} value={task.source} onChange={(e) => set("source", e.target.value)} placeholder={task.name} />
+          </Field>
+          <Field label={t("tasks.tagsLabel")}>
+            <TokenInput value={task.tags ?? []} onChange={(value) => set("tags", value)} />
+          </Field>
+          <Field label={t("tasks.nullKeywords")}>
+            <TokenInput value={task.null_keywords ?? []} onChange={(value) => set("null_keywords", value)}
+              placeholder={isCreate ? t("tasks.nullKeywordsCreatePlaceholder") : t("tasks.nullKeywordsPlaceholder")} />
+          </Field>
+          <Field label={t("tasks.toolTags")} className={isCreate ? "md:col-span-2" : undefined}>
+            <TokenInput value={task.tool_tags ?? []} onChange={(value) => set("tool_tags", value)} />
+          </Field>
+          <Field label={t("tasks.modelId")}>
+            <ModelSelect
+              modelType="chat"
+              allowEmpty
+              value={task.model_id ?? ""}
+              onChange={(id) => set("model_id", id || null)}
+            />
+          </Field>
+          <Field label={t("tasks.reasoningEffort")}>
+            <Select aria-label={t("tasks.reasoningEffort")} className="w-full" value={task.reasoning_effort ?? ""}
+              onChange={(e) => set("reasoning_effort", (e.target.value || null) as ReasoningEffort | null)}>
+              <option value="">{t("tasks.defaultReasoningEffort")}</option>
+              <ReasoningEffortOptions t={t} keyPrefix="tasks." />
+            </Select>
+          </Field>
+          <Field label={t("tasks.triggerEvent")}>
+            <Select aria-label={t("tasks.triggerEvent")} className="w-full" value={task.trigger_event ?? ""}
+              onChange={(e) => set("trigger_event", e.target.value || undefined)}>
+              <option value="">{t("tasks.triggerEventNone")}</option>
+              <option value="after_reply">{t("tasks.triggerEventAfterReply")}</option>
+              <option value="context_pressure">{t("tasks.triggerEventContextPressure")}</option>
+              <option value="delegation_resolved">{t("tasks.triggerEventDelegationResolved")}</option>
+            </Select>
+          </Field>
+          <div className="flex items-center justify-between md:col-span-2">
+            <label className="text-xs text-muted font-medium">{t("tasks.allowOutputTools")}</label>
+            <Switch label={t("tasks.allowOutputTools")} checked={task.allow_output_tools ?? true} onChange={(v) => set("allow_output_tools", v)} />
+          </div>
+          <div className="flex items-center justify-between md:col-span-2">
+            <label className="text-xs text-muted font-medium">{t("tasks.saveResultToMemory")}</label>
+            <Switch label={t("tasks.saveResultToMemory")} checked={task.save_result_to_memory !== false}
+              onChange={(v) => set("save_result_to_memory", v)} />
+          </div>
           <div className="flex items-center justify-between md:col-span-2">
             <label className="text-xs text-muted font-medium">{t("tasks.enableTask")}</label>
             <Switch label={t("tasks.enableTask")} checked={task.enabled} onChange={(v) => set("enabled", v)} />
           </div>
-        )}
-      </div>
-      <Field label={t("tasks.prompt")} required={isCreate}>
-        <Textarea className="min-h-[160px] font-mono text-[11px] leading-relaxed"
-          value={task.prompt} onChange={(e) => set("prompt", e.target.value)}
-          placeholder={isCreate ? t("tasks.promptPlaceholder") : undefined} />
-      </Field>
+        </div>}
+      </details>
     </>
   );
 }
-
 
 export function TaskDetail({ task }: { task: TaskConfig }) {
   const { t } = useTranslation("appconfig");

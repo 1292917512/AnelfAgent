@@ -1,4 +1,8 @@
 {
+  "invalidFrequency": "请将 {{name}} 的心跳次数设为大于零的整数。",
+  "schedulesBack": "全部调度",
+  "chooseTask": "选择要绑定的任务",
+  "noBindings": "尚未绑定调度任务。",
   "tabs": {
     "status": "状态",
     "config": "配置与调度"

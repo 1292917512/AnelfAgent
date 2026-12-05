@@ -90,6 +90,8 @@ test("missing chat models guide to setup and the guide disappears after a model 
   await dialog.getByRole("textbox", { name: "Model ID", exact: true }).fill("first-chat-model");
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await expect(dialog).toHaveCount(0);
+  await page.goBack();
+  await expect(page.getByRole("button", { name: /Demo provider/ })).toBeVisible();
   const refreshed = page.waitForResponse("**/api/models/priorities");
   await page.goBack();
   await refreshed;
@@ -153,6 +155,7 @@ test("model picker supports search and keyboard selection inside another dialog"
   await page.goto("/webui/tasks");
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: /Daily review|Edit Task|Edit task/ });
+  await dialog.locator("summary").filter({ hasText: "Execution, model and memory settings" }).click();
   const trigger = dialog.getByRole("button", { name: "Select model", exact: true });
   await trigger.click();
   const search = page.getByRole("combobox", { name: "Search models or providers" });

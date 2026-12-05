@@ -5,8 +5,8 @@ import { entityLocaleNamespaces, loadEntityLocale } from "@/lib/entity-plugin-lo
 import zhCommon from "./locales/zh/common.json";
 import enCommon from "./locales/en/common.json";
 
-const modules = import.meta.glob<{ default: ResourceLanguage }>("./locales/*/*.json");
-const namespaces = [...new Set([...Object.keys(modules).map((path) => path.split("/").pop()!.slice(0, -5)), ...entityLocaleNamespaces])];
+const modules = import.meta.glob<{ default: ResourceLanguage }>(["./locales/*/*.json", "!./locales/*/common.json"]);
+const namespaces = [...new Set(["common", ...Object.keys(modules).map((path) => path.split("/").pop()!.slice(0, -5)), ...entityLocaleNamespaces])];
 
 /** Vite 资源经 i18next 后端协议加载，语言切换沿用其等待、回退与并发协调。 */
 const backend: BackendModule = {

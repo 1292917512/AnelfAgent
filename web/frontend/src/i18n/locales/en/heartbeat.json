@@ -1,4 +1,8 @@
 {
+  "invalidFrequency": "Enter a positive whole number of beats for {{name}}.",
+  "schedulesBack": "All schedules",
+  "chooseTask": "Choose a task to schedule",
+  "noBindings": "No tasks are scheduled.",
   "tabs": {
     "status": "Status",
     "config": "Config & Schedule"

@@ -58,8 +58,8 @@ export const tasksApi = {
     api.delete(`/config/tasks/${encodeURIComponent(name)}`, { params: { folder: folder || undefined } }),
   trigger: (name: string, folder = "") =>
     api.post<{ status: string; task: string }>(`/config/tasks/trigger/${encodeURIComponent(name)}`, null, { params: { folder: folder || undefined } }),
-  history: (name: string) =>
-    api.get<TaskExecutionRecord[]>(`/config/tasks/${encodeURIComponent(name)}/history`),
+  history: (name: string, signal?: AbortSignal) =>
+    api.get<TaskExecutionRecord[]>(`/config/tasks/${encodeURIComponent(name)}/history`, { signal }),
 };
 
 // Workspace 文件浏览/编辑（root: workspace 工作区 / project 项目根，规则一致仅基准不同）

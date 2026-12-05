@@ -21,7 +21,7 @@ export function StatusPanel() {
 
   const heartbeatTrigger = useMutation({
     mutationFn: () => heartbeatApi.trigger(),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["heartbeatStatus"] }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["heartbeat-status"] }),
   });
 
   const nodes = activeSession?.nodes ?? [];

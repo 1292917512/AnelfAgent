@@ -57,15 +57,24 @@ test("AI questions align actions, preserve drafts on failure and animate between
   expect(answers).toEqual(["Verify both screen sizes\nKeep my draft on failure", "Verify both screen sizes\nKeep my draft on failure", "__skipped__"]);
 });
 
-test("persona drafts stay with their owner, accept incomplete JSON, and guard navigation", async ({ page }) => {
+test("persona drafts stay with their owner, accept incomplete JSON, and guard navigation", async ({ page }, info) => {
   await page.goto("/webui/personas?persona=daily");
   const name = page.getByRole("textbox", { name: "Name", exact: true });
   await expect(name).toHaveValue(persona.name);
   await name.fill("My assistant");
+  const trait = page.getByRole("textbox", { name: "Trait 1", exact: true });
+  await expect(trait).toHaveValue("Patient");
+  await trait.fill("Calm\n\nKeep paragraphs");
+  await page.getByRole("button", { name: "Add trait", exact: true }).click();
+  await page.getByRole("textbox", { name: "Trait 2", exact: true }).fill("Precise");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath("persona-traits.png") });
+  await page.getByRole("button", { name: "Edit JSON", exact: true }).click();
   const personality = page.getByRole("textbox", { name: /Personality/ });
+  await expect(personality).toHaveValue(JSON.stringify(["Calm\n\nKeep paragraphs", "Precise"], null, 2));
   await personality.fill('["Calm",');
   await expect(personality).toHaveValue('["Calm",');
-  await page.getByRole("button", { name: /Research assistant Research/ }).click();
+  await page.getByRole("button", { name: "Persona Management", exact: true }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await page.getByRole("button", { name: "Keep editing", exact: true }).click();
   await expect(name).toHaveValue("My assistant");
@@ -74,6 +83,7 @@ test("persona drafts stay with their owner, accept incomplete JSON, and guard na
   await page.getByRole("button", { name: "Save", exact: true }).click();
   expect((await request).postDataJSON()).toMatchObject({ name: "My assistant", personality: ["Calm", "Precise"] });
   await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Persona Management", exact: true }).click();
   await page.getByRole("button", { name: /Research assistant Research/ }).click();
   await expect(name).toHaveValue("Research assistant");
 });
@@ -83,6 +93,7 @@ test("tasks share a complete editor with usable tag entry and zero importance", 
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
+  await dialog.locator("summary").filter({ hasText: "Execution, model and memory settings" }).click();
   await dialog.getByRole("spinbutton").fill("0");
   const tags = dialog.locator("fieldset").filter({ has: page.locator("legend", { hasText: /^Tags/ }) }).last().getByRole("textbox");
   await tags.fill("alpha, beta");

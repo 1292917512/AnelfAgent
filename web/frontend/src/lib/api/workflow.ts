@@ -6,9 +6,9 @@ import type { WorkflowDefinition, WorkflowDefinitionSummary, WorkflowRun, Workfl
 export type { WorkflowDefinition, WorkflowDefinitionSummary, WorkflowRun, WorkflowRunDetail, WorkflowNode, WorkflowEvent, WorkflowStep, WorkflowSpec } from "@/lib/types";
 
 export const workflowApi = {
-  listDefinitions: (limit = 30, offset = 0) =>
-    api.get<{ definitions: WorkflowDefinitionSummary[] }>("/workflow/definitions", { params: { limit, offset } }),
-  definitionDetail: (id: string) => api.get<WorkflowDefinition>(`/workflow/definitions/${encodeURIComponent(id)}`),
+  listDefinitions: (limit = 30, offset = 0, signal?: AbortSignal) =>
+    api.get<{ definitions: WorkflowDefinitionSummary[] }>("/workflow/definitions", { params: { limit, offset }, signal }),
+  definitionDetail: (id: string, signal?: AbortSignal) => api.get<WorkflowDefinition>(`/workflow/definitions/${encodeURIComponent(id)}`, { signal }),
   saveDefinition: (spec: unknown, id = "") => id
     ? api.put<WorkflowDefinition>(`/workflow/definitions/${encodeURIComponent(id)}`, { spec })
     : api.post<WorkflowDefinition>("/workflow/definitions", { spec }),
@@ -18,10 +18,10 @@ export const workflowApi = {
   cleanupRuns: (days: number, includeStopped: boolean) =>
     api.post<{ ok: boolean; deleted: number }>("/workflow/runs/cleanup", { days, include_stopped: includeStopped }),
   validate: (spec: unknown) => api.post<{ spec: WorkflowSpec; layers: string[][] }>("/workflow/validate", { spec }),
-  listRuns: (limit = 30, offset = 0) =>
-    api.get<{ runs: WorkflowRun[] }>("/workflow/runs", { params: { limit, offset } }),
-  runDetail: (runId: string) =>
-    api.get<WorkflowRunDetail>(`/workflow/runs/${encodeURIComponent(runId)}`),
+  listRuns: (limit = 30, offset = 0, signal?: AbortSignal) =>
+    api.get<{ runs: WorkflowRun[] }>("/workflow/runs", { params: { limit, offset }, signal }),
+  runDetail: (runId: string, signal?: AbortSignal) =>
+    api.get<WorkflowRunDetail>(`/workflow/runs/${encodeURIComponent(runId)}`, { signal }),
   startRun: (spec: unknown, resumeOf = "") =>
     api.post<WorkflowRun>("/workflow/runs", { spec, resume_of: resumeOf }),
   stopRun: (runId: string) =>

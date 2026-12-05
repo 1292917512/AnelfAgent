@@ -1,15 +1,18 @@
 import { isAxiosError } from "axios";
-import { useId, useState } from "react";
+import { lazy, useId, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiErrorMessage, heartbeatApi, tasksApi } from "@/lib/api";
 import type { HeartbeatConfig, TaskSchedule } from "@/lib/types";
+import { useResourceFocus } from "@/hooks/useDetailSelection";
 import { useUnsavedChanges } from "@/components/common/UnsavedChanges";
 import { PageSkeleton, QueryError } from "@/components/common/AsyncState";
 import { Card } from "@/components/common/Card";
-import { Save, Plus } from "lucide-react";
-import { Button, Input, Switch } from "@/components/ui";
-import { ScheduleRow } from "./ScheduleRow";
+import { Save, Clock3 } from "lucide-react";
+import { Button, Input, Select, Switch } from "@/components/ui";
+import { ResourceCard, ResourceDetail, ResourceGrid } from "@/components/common/ResourceDirectory";
+import { scheduleModeLabels } from "./schedule-modes";
+const ScheduleRow = lazy(() => import("./ScheduleRow").then(m => ({ default: m.ScheduleRow })));
 
 function definitionOf(schedule: TaskSchedule): TaskSchedule {
   const definition = { ...schedule };
@@ -21,6 +24,8 @@ export function ConfigPanel() {
   const { t } = useTranslation("heartbeat");
   const queryClient = useQueryClient();
   const formId = useId();
+  const [selected, setSelected] = useState<string | null>(null);
+  useResourceFocus(selected);
 
   const { data: config, refetch, isFetching, error: readError } = useQuery({
     queryKey: ["heartbeat-config"], throwOnError: false,
@@ -40,6 +45,8 @@ export function ConfigPanel() {
   useUnsavedChanges(dirty);
   const activeSchedules = form.task_schedules ?? [];
   const interval = form.interval_seconds ?? 300;
+  const invalidFrequency = activeSchedules.find(s => (s.mode === "idle" || s.mode === "heartbeat") && s.every_n_beats !== undefined
+    && (!Number.isInteger(s.every_n_beats) || s.every_n_beats < 1));
   const invalidIdle = activeSchedules.filter((schedule) => schedule.mode === "idle").length > 1;
 
   const saveMut = useMutation({
@@ -92,27 +99,36 @@ export function ConfigPanel() {
   const removeSchedule = (idx: number) => {
     const next = activeSchedules.filter((_, i) => i !== idx);
     setField("task_schedules", next);
+    setSelected(null);
   };
 
   const addSchedule = (taskName: string) => {
     const next: TaskSchedule[] = [...activeSchedules, { task_name: taskName, mode: "manual" }];
     setField("task_schedules", next);
+    setSelected(taskName);
   };
 
-  const unboundTasks = tasks.filter(
-    (t) => !activeSchedules.some((s) => s.task_name === t.name),
-  );
+  const bound = new Set(activeSchedules.map(s => s.task_name));
+  const byName = new Map<string, (typeof tasks)[number]>();
+  for (const task of tasks) if (!byName.has(task.name)) byName.set(task.name, task);
+  const unboundTasks = [...byName.values()].filter(task => !bound.has(task.name));
+  const index = activeSchedules.findIndex(s => s.task_name === selected);
+  const editing = activeSchedules[index];
 
   if (!config) return readError ? <QueryError error={readError} retry={() => void refetch()} /> : <PageSkeleton />;
 
   return (
     <fieldset disabled={saveMut.isPending} className="min-w-0 space-y-4">
       {readError && <QueryError compact error={readError} retry={() => void refetch()} />}
-      {/* 基础配置 */}
-      <Card title={t("config.title")} subtitle={t("config.subtitle")}>
-        <form id={formId} className="space-y-4" onSubmit={(event) => {
+      <div hidden={!!editing}><Card title={t("config.title")} subtitle={t("config.subtitle")}>
+        <form id={formId} className="space-y-4" onInvalidCapture={event => {
+          if (!editing || !(event.target instanceof HTMLInputElement)) return;
+          const field = event.target;
+          setSelected(null);
+          requestAnimationFrame(() => { field.focus(); field.reportValidity(); });
+        }} onSubmit={(event) => {
           event.preventDefault();
-          if (dirty && !invalidIdle && !conflict && !saveMut.isPending) saveMut.mutate({
+          if (dirty && !invalidIdle && !invalidFrequency && !conflict && !saveMut.isPending) saveMut.mutate({
             ...draft,
             ...(scheduleBase && {
               base_task_schedules: scheduleBase.map(definitionOf),
@@ -164,45 +180,29 @@ export function ConfigPanel() {
             </div>
           </div>
         </form>
+      </Card></div>
+
+      <Card title={editing ? undefined : t("schedule.title")} subtitle={editing ? undefined : t("schedule.subtitle")}>
+        {editing ? <ResourceDetail key={editing.task_name} title={byName.get(editing.task_name)?.display_name || editing.task_name}
+          backLabel={t("schedulesBack")} meta={editing.task_name} onBack={() => setSelected(null)}>
+          <ScheduleRow schedule={editing} interval={Number.isFinite(interval) ? interval : config.interval_seconds}
+            onReset={() => { setResets(previous => [...new Set([...previous, editing.task_name])]); updateSchedule(index, { beat_count: 0 }); }}
+            onUpdate={patch => updateSchedule(index, patch)} onRemove={() => removeSchedule(index)} />
+        </ResourceDetail> : <div className="space-y-3">
+          {unboundTasks.length > 0 && <label className="block max-w-sm space-y-1 text-sm"><span>{t("schedule.addTask")}</span>
+            <Select value="" onChange={e => { if (e.target.value) addSchedule(e.target.value); }}>
+              <option value="">{t("chooseTask")}</option>
+              {unboundTasks.map(task => <option key={task.name} value={task.name}>{task.display_name || task.name}</option>)}
+            </Select></label>}
+          <ResourceGrid>{activeSchedules.map(s => <ResourceCard key={s.task_name} id={s.task_name}
+            title={byName.get(s.task_name)?.display_name || s.task_name} icon={Clock3} description={byName.get(s.task_name)?.description}
+            meta={[t(scheduleModeLabels[s.mode]), s.mode === "scheduled" ? s.schedule_times?.join(" · ") : undefined].filter(Boolean).join(" · ")} onOpen={() => setSelected(s.task_name)} />)}</ResourceGrid>
+          {!activeSchedules.length && <p className="text-sm text-muted">{t("noBindings")}</p>}
+        </div>}
       </Card>
 
-      {/* 任务调度绑定 */}
-      <Card title={t("schedule.title")} subtitle={t("schedule.subtitle")}>
-        <div className="space-y-2.5">
-          {activeSchedules.map((s, idx) => (
-            <ScheduleRow
-              key={s.task_name}
-              schedule={s}
-              task={tasks.find((t) => t.name === s.task_name)}
-              interval={Number.isFinite(interval) ? interval : config.interval_seconds}
-              onReset={() => {
-                setResets((previous) => [...new Set([...previous, s.task_name])]);
-                updateSchedule(idx, { beat_count: 0 });
-              }}
-              onUpdate={(patch) => updateSchedule(idx, patch)}
-              onRemove={() => removeSchedule(idx)}
-            />
-          ))}
-
-          {unboundTasks.length > 0 && (
-            <div className="flex items-center gap-2 flex-wrap pt-1">
-              <span className="text-xs text-muted">{t("schedule.addTask")}</span>
-              {unboundTasks.map((task) => (
-                <button
-                  key={task.name}
-                  onClick={() => addSchedule(task.name)}
-                  className="flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-dashed border-border text-muted hover:border-accent hover:text-accent transition-colors"
-                >
-                  <Plus size={12} /> {task.display_name || task.name}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      </Card>
-
-      {/* 统一保存 */}
-      <div className="flex flex-wrap items-center justify-end gap-3">
+      <div className="resource-savebar">
+        {invalidFrequency && <p role="alert" className="text-sm text-danger">{t("invalidFrequency", { name: invalidFrequency.task_name })}</p>}
         {invalidIdle && <p role="alert" className="text-sm text-danger">{t("schedule.idleSingleError")}</p>}
         {saveMut.error && <p role="alert" className="text-sm text-danger">{apiErrorMessage(saveMut.error, t("common:requestFailed"))}</p>}
         {conflict && <Button onClick={() => void reloadSchedules()} loading={isFetching}>{t("schedule.reloadConflicts")}</Button>}
@@ -212,7 +212,7 @@ export function ConfigPanel() {
           <Button onClick={() => reloadMut.mutate()} loading={reloadMut.isPending}>{t("config.retryReload")}</Button>
         </>}
         {saveMut.isSuccess && !config.reload_pending && <p role="status" className="text-sm text-ok">{t("common:saved")}</p>}
-        <Button variant="primary" type="submit" form={formId} disabled={!dirty || invalidIdle || conflict} loading={saveMut.isPending}>
+        <Button variant="primary" type="submit" form={formId} disabled={!dirty || invalidIdle || !!invalidFrequency || conflict} loading={saveMut.isPending}>
           <Save size={14} /> {saveMut.isPending ? t("config.saving") : t("config.save")}
         </Button>
       </div>

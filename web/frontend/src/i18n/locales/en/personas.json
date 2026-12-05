@@ -1,4 +1,11 @@
 {
+  "activePersona": "Active persona",
+  "traits": "Personality traits",
+  "trait": "Trait {{index}}",
+  "addTrait": "Add trait",
+  "removeTrait": "Remove trait {{index}}",
+  "editJson": "Edit JSON",
+  "editText": "Edit as text",
   "title": "Persona Management",
   "newPersonaKey": "New Persona Key",
   "createNew": "Create",

@@ -39,7 +39,7 @@ export function useLogStream(debug = false) {
         snapshot.current = data.logs.slice(-MAX_LOG_ENTRIES);
         queue.current = [];
         setConnection("live");
-        schedule();
+        flush();
       } catch { setConnection("reconnecting"); }
     });
     stream.addEventListener("log", (event: MessageEvent<string>) => {
@@ -47,7 +47,7 @@ export function useLogStream(debug = false) {
       try {
         const entry: LogEntry = JSON.parse(event.data);
         queue.current.push(entry);
-        if (queue.current.length > MAX_LOG_ENTRIES) queue.current = queue.current.slice(-MAX_LOG_ENTRIES);
+        if (queue.current.length >= MAX_LOG_ENTRIES * 2) queue.current = queue.current.slice(-MAX_LOG_ENTRIES);
         schedule();
       } catch { setConnection("reconnecting"); }
     });

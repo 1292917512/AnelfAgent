@@ -72,7 +72,7 @@ export function ModelCard({
           onClick={onRemove}
           disabled={disabled}
           aria-label={t("deleteModel")}
-          className="p-1 rounded text-muted hover:text-danger transition-colors shrink-0"
+          className="grid size-8 shrink-0 place-items-center rounded-md text-muted transition-colors hover:text-danger pointer-coarse:size-11"
         >
           <Trash2 size={13} />
         </button>

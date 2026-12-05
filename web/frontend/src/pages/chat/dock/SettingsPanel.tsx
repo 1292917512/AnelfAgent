@@ -21,7 +21,7 @@ export function SettingsPanel() {
   const toggling = useThinkingStore((s) => s.toggling);
 
   const { data: heartbeatStatus } = useQuery({
-    queryKey: ["heartbeatStatus"],
+    queryKey: ["heartbeat-status"],
     queryFn: () => heartbeatApi.getStatus().then((r) => r.data),
     refetchInterval: 30000,
   });

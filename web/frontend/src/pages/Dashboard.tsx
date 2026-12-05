@@ -1,13 +1,16 @@
+import { lazy, Suspense } from "react";
+import { PageSkeleton } from "@/components/common/AsyncState";
 import { useRouteTab } from "@/hooks/useRouteTab";
 import { useTranslation } from "react-i18next";
 import { TabBar, type TabItem } from "@/components/common/TabBar";
 import { PageContainer, PageIntro } from "@/components/common/PageContainer";
 import { Activity, ScrollText } from "lucide-react";
 import { OverviewPanel } from "@/pages/dashboard/OverviewPanel";
-import { LogsPanel } from "@/pages/dashboard/LogsPanel";
 import { ContributionTools } from "@/components/extensions/ContributionTools";
 import { ContributionSlot } from "@/components/extensions/ContributionSlot";
 import { SectionBoundary } from "@/components/common/SectionBoundary";
+
+const LogsPanel = lazy(() => import("./dashboard/LogsPanel").then(m => ({ default: m.LogsPanel })));
 
 type DashTab = "overview" | "logs";
 
@@ -30,7 +33,7 @@ export default function Dashboard() {
         <SectionBoundary><OverviewPanel /></SectionBoundary>
         <ContributionSlot slot="dashboard.cards" />
       </>}
-      {tab === "logs" && <LogsPanel />}
+      {tab === "logs" && <Suspense fallback={<PageSkeleton />}><LogsPanel /></Suspense>}
     </PageContainer>
   );
 }

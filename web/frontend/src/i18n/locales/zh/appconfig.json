@@ -115,6 +115,7 @@
     "detailPrompt": "提示词："
   },
   "tasks": {
+    "advancedSettings": "执行、模型与记忆设置",
     "title": "任务",
     "subtitle": "{{count}} 个可执行任务",
     "empty": "暂无任务",

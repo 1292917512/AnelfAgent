@@ -48,8 +48,9 @@ test("heartbeat conflict keeps the draft until latest schedules are explicitly l
   const beats = page.getByRole("spinbutton", { name: "beats", exact: true });
   const temperature = page.getByRole("spinbutton", { name: "Analysis Temperature" });
   const save = page.getByRole("button", { name: "Save Config" });
-  await beats.fill("13");
   await temperature.fill("0");
+  await page.getByRole("button", { name: /Daily review Summarize/ }).click();
+  await beats.fill("13");
   await save.click();
   await expect(page.getByRole("alert")).toHaveText("Conflict: daily-review");
   await expect(beats).toHaveValue("13");
@@ -57,6 +58,7 @@ test("heartbeat conflict keeps the draft until latest schedules are explicitly l
   expect(requests[0]?.base_task_schedules).toEqual([{ task_name: "daily-review", mode: "heartbeat", every_n_beats: 10 }]);
   await page.getByRole("button", { name: "Reload schedules" }).click();
   await expect(beats).toHaveValue("15");
+  await page.getByRole("button", { name: "All schedules" }).click();
   await expect(temperature).toHaveValue("0");
   await save.click();
   await expect.poll(() => requests.length).toBe(2);

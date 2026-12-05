@@ -1,5 +1,5 @@
 import { test, expect, task } from "./fixtures";
-import type { HeartbeatConfig, HeartbeatConfigView } from "../src/lib/types";
+import type { HeartbeatConfig, HeartbeatConfigView, HeartbeatUpdate } from "../src/lib/types";
 
 test("heartbeat preserves a zero-temperature draft, retries and saves only the edited field", async ({ page }) => {
   const config: HeartbeatConfig = { enabled: true, interval_seconds: 600, analysis_temperature: 0.7, min_conversations_for_analysis: 3, task_schedules: [] };
@@ -120,4 +120,46 @@ test("heartbeat does not offer execution before the runtime is ready", async ({ 
   await expect(page.getByRole("button", { name: "Manual Tick" })).toBeDisabled();
   await expect(page.getByText("Stopped", { exact: true })).toBeVisible();
   await expect(page.getByText("Research notes", { exact: true })).toBeVisible();
+});
+
+test("schedule cards keep frequency edits across the directory and submit the original revision", async ({ page }, info) => {
+  const original = { task_name: task.name, mode: "heartbeat" as const, every_n_beats: 10 };
+  const config: HeartbeatConfig = { enabled: true, interval_seconds: 300, analysis_temperature: 0.7,
+    min_conversations_for_analysis: 3, task_schedules: [{ ...original, beat_count: 7 }] };
+  let patch: HeartbeatUpdate | undefined;
+  await page.route("**/api/config/heartbeat", async route => {
+    if (route.request().method() === "PUT") {
+      patch = route.request().postDataJSON() as HeartbeatUpdate;
+      config.task_schedules = patch.task_schedules ?? [];
+    }
+    await route.fulfill({ json: route.request().method() === "GET" ? config : { config } });
+  });
+  await page.goto("/webui/heartbeat?tab=config");
+  const card = page.getByRole("button", { name: /Daily review Summarize/ });
+  await expect(card).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Trigger mode" })).toHaveCount(0);
+  await card.click();
+  const beats = page.getByRole("spinbutton", { name: "beats", exact: true });
+  await beats.fill("");
+  const save = page.getByRole("button", { name: "Save Config" });
+  await expect(save).toBeDisabled();
+  await beats.fill("3");
+  await page.getByRole("button", { name: "Reset counter" }).click();
+  await page.getByRole("button", { name: "All schedules" }).click();
+  await card.click();
+  await expect(beats).toHaveValue("3");
+  await expect(page.getByRole("spinbutton", { name: "Analysis Temperature" })).toHaveCount(0);
+  await page.locator(".resource-detail").evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
+  await expect(page.getByRole("button", { name: "Reset counter" })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath("schedule-editor.png") });
+  await save.click();
+  await expect(save).toBeDisabled();
+  expect(patch).toMatchObject({ base_task_schedules: [original], task_schedules: [{ ...original, every_n_beats: 3 }], reset_schedule_counters: [task.name] });
+  expect(patch?.task_schedules?.[0]).not.toHaveProperty("beat_count");
+  await beats.fill("");
+  await page.getByRole("combobox", { name: "Trigger mode" }).selectOption("manual");
+  await save.click();
+  await expect(save).toBeDisabled();
+  expect(patch?.task_schedules).toEqual([{ task_name: task.name, mode: "manual" }]);
 });

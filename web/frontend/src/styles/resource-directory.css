@@ -1,0 +1,12 @@
+.resource-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); gap: .85rem; align-items: stretch; }
+.resource-card { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--border); border-radius: .85rem; background: var(--card); box-shadow: var(--shadow-sm); transition: border-color var(--duration-fast), box-shadow var(--duration-fast); }
+.resource-card:is(:focus-within,:hover) { border-color: var(--accent); }
+.resource-trigger { display: flex; flex: 1; align-items: flex-start; gap: .8rem; width: 100%; min-height: 4.5rem; padding: 1rem; text-align: left; border-radius: inherit; }
+.resource-icon { flex: none; display: grid; place-items: center; width: 2.5rem; height: 2.5rem; background: var(--accent-subtle); color: var(--accent); border-radius: .7rem; }
+.resource-chevron { flex: none; align-self: center; color: var(--muted); transition: transform var(--duration-fast) var(--ease-out); }
+.resource-footer { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; padding: .45rem 0; margin: 0 1rem; border-top: 1px solid var(--border); min-height: 2.5rem; }
+@media (prefers-reduced-motion: no-preference) {
+  .resource-detail, .resource-grid { animation: rise var(--duration-normal) var(--ease-out) backwards; }
+  .resource-trigger:is(:hover,:focus-visible) .resource-chevron { transform: translateX(3px); }
+}
+.resource-savebar { position: sticky; z-index: 2; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .65rem; padding: .75rem; background: var(--card); border: 1px solid var(--border); border-radius: .75rem; }

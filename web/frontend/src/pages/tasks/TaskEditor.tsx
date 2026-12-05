@@ -10,12 +10,9 @@ import { Drawer } from "@/components/common/Drawer";
 import { Button, ConfirmDialog } from "@/components/ui";
 import { EMPTY_TASK, TaskFormFields } from "./TaskForm";
 
-export function taskIdentity(task: Pick<TaskConfig, "name" | "folder">): string {
-  return JSON.stringify([task.folder ?? "", task.name]);
-}
-
-export function TaskEditor({ task, onClose }: { task: TaskConfig | null; onClose: () => void }) {
-  const session = useDialogSession(onClose);
+export function TaskEditor({ task, onClose }: { task: TaskConfig | null; onClose: (saved?: TaskConfig) => void }) {
+  const [saved, setSaved] = useState<TaskConfig>();
+  const session = useDialogSession(() => onClose(saved));
   const { t } = useTranslation(["workbench", "common"]);
   const client = useQueryClient();
   const draft = useDraft(task ?? EMPTY_TASK);
@@ -27,9 +24,11 @@ export function TaskEditor({ task, onClose }: { task: TaskConfig | null; onClose
         source: values.source || values.name.trim(), folder: (values.folder ?? "").trim().replace(/^\/+|\/+$/g, "") };
       return task ? tasksApi.update(task.name, payload, task.folder ?? "") : tasksApi.create(payload);
     },
-    onSuccess: () => {
+    onSuccess: (response, submitted) => {
+      draft.acknowledge(submitted);
+      setSaved(response.data);
       void client.invalidateQueries({ queryKey: ["tasks"] });
-      void client.invalidateQueries({ queryKey: ["heartbeatStatus"] });
+      void client.invalidateQueries({ queryKey: ["heartbeat-status"] });
       session.close();
     },
   });

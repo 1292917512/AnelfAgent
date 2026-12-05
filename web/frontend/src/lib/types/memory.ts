@@ -30,6 +30,7 @@ export interface PersonaItem {
 
 export interface PersonaData {
   name?: string;
+  description?: string;
   personality?: string[];
   [key: string]: unknown;
 }

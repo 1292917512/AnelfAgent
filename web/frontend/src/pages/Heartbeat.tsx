@@ -1,10 +1,12 @@
+import { lazy, Suspense } from "react";
+import { PageSkeleton } from "@/components/common/AsyncState";
 import { useRouteTab } from "@/hooks/useRouteTab";
 import { useTranslation } from "react-i18next";
 import { TabBar, type TabItem } from "@/components/common/TabBar";
 import { PageContainer, PageIntro } from "@/components/common/PageContainer";
 import { Activity, Settings2 } from "lucide-react";
-import { StatusPanel } from "@/pages/heartbeat/StatusPanel";
-import { ConfigPanel } from "@/pages/heartbeat/ConfigPanel";
+const StatusPanel = lazy(() => import("./heartbeat/StatusPanel").then(m => ({ default: m.StatusPanel })));
+const ConfigPanel = lazy(() => import("./heartbeat/ConfigPanel").then(m => ({ default: m.ConfigPanel })));
 
 type HeartbeatTab = "status" | "config";
 
@@ -21,8 +23,7 @@ export default function Heartbeat() {
     <PageContainer>
       <PageIntro />
       <TabBar tabs={TABS} activeTab={tab} onChange={setTab} />
-      {tab === "status" && <StatusPanel />}
-      {tab === "config" && <ConfigPanel />}
+      <Suspense key={tab} fallback={<PageSkeleton />}>{tab === "status" ? <StatusPanel /> : <ConfigPanel />}</Suspense>
     </PageContainer>
   );
 }

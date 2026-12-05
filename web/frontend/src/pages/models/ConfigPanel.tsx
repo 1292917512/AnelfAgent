@@ -1,31 +1,34 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { ChevronDown, ChevronRight, Plus, RefreshCw, Server, Trash2 } from "lucide-react";
+import { Plus, RefreshCw, Server, Trash2 } from "lucide-react";
 import { modelsApi, providersApi } from "@/lib/api";
 import type { ProviderConfig } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { ListToolbar } from "@/components/common/ListToolbar";
+import { ResourceCard, ResourceDetail, ResourceGrid } from "@/components/common/ResourceDirectory";
+import { useDetailSelection } from "@/hooks/useDetailSelection";
 import { Button, EmptyState, ConfirmDialog, toast } from "@/components/ui";
-import { AsyncState } from "@/components/common/AsyncState";
-import { ProviderForm } from "./config/ProviderForm";
-import { ProviderDetail } from "./config/ProviderDetail";
+import { AsyncState, PageSkeleton, QueryError } from "@/components/common/AsyncState";
+const ProviderForm = lazy(() => import("./config/ProviderForm").then(m => ({ default: m.ProviderForm })));
+const ProviderDetail = lazy(() => import("./config/ProviderDetail").then(m => ({ default: m.ProviderDetail })));
 
-/** 模型配置面板：供应商列表（手风琴）+ 新建供应商 + 磁盘热重载 */
+/** 模型配置面板：供应商目录与配置详情 */
 export function ConfigPanel() {
   const { t } = useTranslation("models");
   const qc = useQueryClient();
-  const [expandedProvider, setExpandedProvider] = useState<string | null>(null);
+  const detail = useDetailSelection("provider");
+  const [search, setSearch] = useState("");
   const [showNewProvider, setShowNewProvider] = useState(false);
   const [deleting, setDeleting] = useState<ProviderConfig | null>(null);
 
   const { data: providers = [], isPending, error, refetch } = useQuery<ProviderConfig[]>({
     queryKey: ["providers"],
-    queryFn: () => providersApi.list().then((r) => r.data),
+    queryFn: ({ signal }) => providersApi.list(signal).then(r => r.data), throwOnError: false,
   });
 
   const removeProviderMut = useMutation({
     mutationFn: (pid: string) => providersApi.remove(pid),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["providers"] }); qc.invalidateQueries({ queryKey: ["priorities"] }); setExpandedProvider(null); setDeleting(null); },
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["providers"] }); qc.invalidateQueries({ queryKey: ["priorities"] }); if (detail.selected) detail.close(); setDeleting(null); },
   });
 
   const reloadMut = useMutation({
@@ -45,72 +48,29 @@ export function ConfigPanel() {
 
   });
 
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h3 className="text-base font-semibold text-heading">{t("providersAndModels")}</h3>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="ghost"
-            onClick={() => reloadMut.mutate()}
-            disabled={reloadMut.isPending}
-            title={t("reloadFromDiskHint")}
-          >
-            <RefreshCw size={16} className={reloadMut.isPending ? "animate-spin" : undefined} /> {t("reloadFromDisk")}
-          </Button>
-          <Button variant="primary" onClick={() => setShowNewProvider(!showNewProvider)}>
-            <Plus size={16} /> {t("addProvider")}
-          </Button>
-        </div>
-      </div>
-
-      {showNewProvider && <ProviderForm onClose={() => setShowNewProvider(false)} />}
-
-      <AsyncState pending={isPending} error={error} retry={() => void refetch()}>
-      <div className="grid gap-3">
-        {providers.map((prov) => {
-          const isOpen = expandedProvider === prov.id;
-          return (
-            <div
-              key={prov.id}
-              className={cn(
-                "rounded-md border transition-[color,background-color,border-color,box-shadow,opacity] bg-card",
-                isOpen ? "border-accent shadow-[0_0_0_2px_var(--bg),0_0_0_4px_var(--ring)]" : "border-border hover:border-border-strong",
-              )}
-            >
-              <div
-                className="flex items-center justify-between gap-2 p-3 md:p-4"
-              >
-                <button type="button" aria-expanded={isOpen} onClick={() => setExpandedProvider(isOpen ? null : prov.id)} className="flex flex-1 items-center gap-2 text-left md:gap-3 min-w-0">
-                  {isOpen
-                    ? <ChevronDown size={16} className="text-accent shrink-0" />
-                    : <ChevronRight size={16} className="text-muted shrink-0" />}
-                  <Server size={16} className="text-accent shrink-0" />
-                  <span className="font-medium text-heading truncate">{prov.name || prov.id}</span>
-                  <span className="text-xs text-muted shrink-0">{t("nModels", { count: prov.model_count })}</span>
-                </button>
-                <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                  <button
-                    onClick={() => setDeleting(prov)}
-                    className="p-1.5 rounded text-muted hover:text-danger transition-colors"
-                    title={t("deleteProvider")}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              </div>
-
-              {isOpen && <ProviderDetail key={prov.id} provider={prov} />}
-            </div>
-          );
-        })}
-        {providers.length === 0 && !showNewProvider && (
-          <EmptyState icon={Server} title={t("noProviders")} />
-        )}
-      </div>
-      </AsyncState>
-      <ConfirmDialog open={!!deleting} title={t("deleteProvider")} message={t("confirmDeleteProvider", { name: deleting?.name || deleting?.id, count: deleting?.model_count ?? 0 })}
-        onClose={() => setDeleting(null)} onConfirm={() => { if (deleting) removeProviderMut.mutate(deleting.id); }} danger loading={removeProviderMut.isPending} />
-    </div>
-  );
+  const provider = providers.find(p => p.id === detail.selected);
+  const keyword = search.trim().toLowerCase();
+  const matches = providers.filter(p => [p.name, p.id, p.api_type].join(" ").toLowerCase().includes(keyword));
+  return <div className="space-y-4">
+    <AsyncState pending={isPending} error={error} retry={() => void refetch()}>
+      {detail.selected ? <ResourceDetail key={detail.selected} title={provider?.name || detail.selected} meta={provider?.base_url}
+        backLabel={t("providersAndModels")} onBack={detail.close}>
+        {provider ? <ProviderDetail provider={provider} /> : <EmptyState title={t("common:noMatches")} />}
+      </ResourceDetail> : <>
+        <ListToolbar search={search} onSearch={setSearch} count={matches.length}>
+          <Button size="sm" variant="ghost" loading={reloadMut.isPending} onClick={() => reloadMut.mutate()} title={t("reloadFromDiskHint")}>
+            <RefreshCw size={15} />{t("reloadFromDisk")}</Button>
+          <Button size="sm" variant="primary" onClick={() => setShowNewProvider(true)}><Plus size={15} />{t("addProvider")}</Button>
+        </ListToolbar>
+        <ResourceGrid>{matches.map(p => <ResourceCard key={p.id} id={p.id} title={p.name || p.id} description={p.api_type}
+          icon={Server} onOpen={() => detail.open(p.id)} meta={t("nModels", { count: p.model_count })}
+          actions={<Button size="icon" variant="ghost" title={t("deleteProvider")} onClick={() => setDeleting(p)}><Trash2 size={14} /></Button>} />)}</ResourceGrid>
+        {!matches.length && <EmptyState icon={Server} title={t(keyword ? "common:noMatches" : "noProviders")} />}
+      </>}
+    </AsyncState>
+    {showNewProvider && <Suspense fallback={<PageSkeleton />}><ProviderForm onClose={() => setShowNewProvider(false)} /></Suspense>}
+    <ConfirmDialog open={!!deleting} title={t("deleteProvider")} message={<>{t("confirmDeleteProvider", { name: deleting?.name || deleting?.id, count: deleting?.model_count ?? 0 })}
+      {removeProviderMut.isError && <QueryError compact error={removeProviderMut.error} />}</>}
+      onClose={() => setDeleting(null)} onConfirm={() => { if (deleting) removeProviderMut.mutate(deleting.id); }} danger loading={removeProviderMut.isPending} />
+  </div>;
 }

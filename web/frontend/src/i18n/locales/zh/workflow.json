@@ -1,4 +1,24 @@
 {
+  "builder": {
+    "name": "工作流名称",
+    "description": "说明",
+    "step": "步骤 {{index}}",
+    "invalidKey": "请填写非空且唯一的步骤标识。",
+    "key": "步骤标识",
+    "kind": "执行方式",
+    "ask": "委派智能体",
+    "tool": "调用工具",
+    "toolName": "工具名称",
+    "goal": "步骤目标",
+    "depends": "依赖步骤",
+    "add": "添加步骤",
+    "remove": "移除步骤",
+    "editJson": "编辑完整 JSON",
+    "editFields": "切换到表单",
+    "invalid": "请检查工作流名称、步骤及其字段后再切换到表单。",
+    "args": "工具参数（JSON 对象）",
+    "argsInvalid": "请填写有效的 JSON 对象。"
+  },
   "title": "工作流",
   "subtitle": "可恢复的多步骤编排：断点续跑、修订导入、门控重跑",
   "start": {

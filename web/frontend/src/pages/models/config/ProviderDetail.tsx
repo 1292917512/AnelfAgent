@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Download, Plus } from "lucide-react";
@@ -9,19 +9,23 @@ import type {
   ProviderConfig,
   UpdateModelConfig,
 } from "@/lib/types";
+import { PageSkeleton, QueryError } from "@/components/common/AsyncState";
+import { ListToolbar } from "@/components/common/ListToolbar";
 import { cn } from "@/lib/utils";
 import { Button, ConfirmDialog } from "@/components/ui";
 import { ModelCard } from "./ModelCard";
-import { ModelEditorDialog } from "./ModelEditorDialog";
 import { ProviderConfigEditor } from "./ProviderConfigEditor";
-import { ManualAddForm } from "./ManualAddForm";
-import { RemoteModelPicker } from "./RemoteModelPicker";
+
+const ModelEditorDialog = lazy(() => import("./ModelEditorDialog").then(m => ({ default: m.ModelEditorDialog })));
+const ManualAddForm = lazy(() => import("./ManualAddForm").then(m => ({ default: m.ManualAddForm })));
+const RemoteModelPicker = lazy(() => import("./RemoteModelPicker").then(m => ({ default: m.RemoteModelPicker })));
 
 /** Provider configuration, model discovery and model operations. */
 export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
   const { t } = useTranslation(["models", "common"]);
   const qc = useQueryClient();
   const pid = provider.id;
+  const [search, setSearch] = useState("");
 
   const [testResult, setTestResult] = useState("");
   const [resultModelId, setResultModelId] = useState<string | null>(null);
@@ -34,9 +38,9 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
   const [showRemote, setShowRemote] = useState(false);
   const [addingRemote, setAddingRemote] = useState(false);
 
-  const { data: providerModels = [] } = useQuery<ModelConfig[]>({
+  const { data: providerModels = [], isPending, error, refetch } = useQuery<ModelConfig[]>({
     queryKey: ["providerModels", pid],
-    queryFn: () => providersApi.models(pid).then((r) => r.data),
+    queryFn: ({ signal }) => providersApi.models(pid, signal).then(r => r.data), throwOnError: false,
   });
 
   const invalidateModels = () => {
@@ -117,8 +121,10 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
     }
   };
 
+  const needle = search.trim().toLowerCase();
+  const visibleModels = providerModels.filter(m => [m.name, m.id, m.model, ...m.model_types].join(" ").toLowerCase().includes(needle));
   return (
-    <div className="border-t border-border p-3 md:p-4 space-y-4">
+    <div className="rounded-xl border border-border bg-card p-3 md:p-4 space-y-4">
       <ProviderConfigEditor provider={provider} />
 
       {/* 模型列表操作 */}
@@ -142,28 +148,26 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
         </div>
       </div>
 
-      {showManualAdd && (
-        <ManualAddForm
+      {showManualAdd && (<Suspense fallback={<PageSkeleton />}><ManualAddForm
           onSubmit={async (data) => { await addModelMut.mutateAsync(data); }}
           onCancel={() => setShowManualAdd(false)}
           isPending={addModelMut.isPending}
-        />
-      )}
+        /></Suspense>)}
 
-      {showRemote && (
-        <RemoteModelPicker
+      {showRemote && (<Suspense fallback={<PageSkeleton />}><RemoteModelPicker
           providerId={pid}
           apiType={provider.api_type}
           existingIds={providerModels.map((m) => m.id)}
           onAdd={async (data) => { await addModelMut.mutateAsync(data); }}
           isAdding={addingRemote}
           onAddingChange={setAddingRemote}
-        />
-      )}
+        /></Suspense>)}
 
-      {/* 模型列表 */}
+      <ListToolbar search={search} onSearch={setSearch} count={isPending ? undefined : visibleModels.length} />
+      {isPending && <PageSkeleton />}
+      {error && <QueryError compact error={error} retry={() => void refetch()} />}
       <div className="space-y-2">
-        {providerModels.map((m) => (
+        {visibleModels.map((m) => (
           <ModelCard
             key={m.id}
             model={m}
@@ -178,18 +182,16 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
             disabled={pendingModelId !== null}
           />
         ))}
-        {providerModels.length === 0 && <p className="text-sm text-muted py-4 text-center">{t("noModels")}</p>}
+        {!isPending && !error && visibleModels.length === 0 && <p className="text-sm text-muted py-4 text-center">{t(search ? "common:noMatches" : "noModels")}</p>}
       </div>
 
       <ConfirmDialog open={!!deleting} title={t("deleteModel")} message={t("confirmDeleteModel", { name: deleting?.id })}
         onClose={() => setDeleting(null)} onConfirm={() => { if (deleting) removeModelMut.mutate(deleting.id); }} danger loading={removeModelMut.isPending} />
-      {editorModel && (
-        <ModelEditorDialog
+      {editorModel && (<Suspense fallback={<PageSkeleton />}><ModelEditorDialog
           provider={provider}
           model={editorModel}
           onClose={() => setEditorModel(null)}
-        />
-      )}
+        /></Suspense>)}
     </div>
   );
 }

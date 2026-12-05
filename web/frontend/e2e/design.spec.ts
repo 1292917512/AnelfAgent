@@ -6,7 +6,8 @@ test("shared selects animate inside dialogs without closing the editor or losing
   await page.goto("/webui/tasks");
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   const editor = page.getByRole("dialog");
-  const select = editor.locator("select").first();
+  await editor.locator("summary").filter({ hasText: "Execution, model and memory settings" }).click();
+  const select = editor.getByRole("combobox", { name: "Scope", exact: true });
   await select.click();
   await expect.poll(() => select.evaluate(element => element.matches(":open"))).toBe(true);
   await expect(select).toHaveCSS("appearance", "base-select");
@@ -289,6 +290,7 @@ test("form sheets stay in view on phones and small tablets", async ({ page, isMo
       return !!bounds && bounds.y >= 0 && bounds.x >= 0 && bounds.y + bounds.height <= 801 && bounds.x + bounds.width <= width + 1;
     }).toBe(true);
   }
+  await dialog.locator("summary").filter({ hasText: "Execution, model and memory settings" }).click();
   await dialog.getByRole("spinbutton").focus();
   await page.evaluate(() => {
     Object.defineProperty(window.visualViewport, "height", { configurable: true, get: () => 480 });

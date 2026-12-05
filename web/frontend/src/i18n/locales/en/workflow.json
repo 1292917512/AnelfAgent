@@ -1,4 +1,24 @@
 {
+  "builder": {
+    "name": "Workflow name",
+    "description": "Description",
+    "step": "Step {{index}}",
+    "invalidKey": "Enter a unique, nonempty step key.",
+    "key": "Step key",
+    "kind": "Execution mode",
+    "ask": "Ask an agent",
+    "tool": "Call a tool",
+    "toolName": "Tool name",
+    "goal": "Step goal",
+    "depends": "Prerequisites",
+    "add": "Add step",
+    "remove": "Remove step",
+    "editJson": "Edit full JSON",
+    "editFields": "Switch to form",
+    "invalid": "Check the workflow name, steps and field types before switching to the form.",
+    "args": "Tool arguments (JSON object)",
+    "argsInvalid": "Enter a JSON object for the tool arguments."
+  },
   "title": "Workflows",
   "subtitle": "Recoverable multi-step orchestration: resume, revision import, gated retries",
   "start": {

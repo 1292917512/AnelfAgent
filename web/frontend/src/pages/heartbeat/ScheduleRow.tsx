@@ -1,137 +1,56 @@
 import { useTranslation } from "react-i18next";
 import { RotateCcw, Trash2 } from "lucide-react";
-import type { TaskConfig, TaskSchedule } from "@/lib/types";
-import { cn } from "@/lib/utils";
-import { Input, Select } from "@/components/ui";
+import type { TaskSchedule } from "@/lib/types";
+import { Button, Input, Select } from "@/components/ui";
 import { ModelSelect } from "@/components/models/ModelSelect";
 import { ReasoningEffortOptions } from "@/components/common/ReasoningEffortSelect";
 import { TimeChipList } from "./TimeChipList";
+import { scheduleModeLabels } from "./schedule-modes";
 
-const MODE_OPTIONS = [
-  { value: "heartbeat", labelKey: "schedule.modeHeartbeat" },
-  { value: "scheduled", labelKey: "schedule.modeScheduled" },
-  { value: "idle", labelKey: "schedule.modeIdle" },
-  { value: "manual", labelKey: "schedule.modeManual" },
-] as const;
-
-/** 单条任务调度绑定行：模式 + 频率/时间 + 模型 + 推理强度 */
-export function ScheduleRow({
-  schedule: s,
-  task,
-  interval,
-  onUpdate,
-  onRemove,
-  onReset,
-}: {
-  schedule: TaskSchedule;
-  task: TaskConfig | undefined;
-  interval: number;
-  onUpdate: (patch: Partial<TaskSchedule>) => void;
-  onRemove: () => void;
-  onReset: () => void;
+export function ScheduleRow({ schedule, interval, onUpdate, onRemove, onReset }: {
+  schedule: TaskSchedule; interval: number; onUpdate: (patch: Partial<TaskSchedule>) => void; onRemove: () => void; onReset: () => void;
 }) {
   const { t } = useTranslation("heartbeat");
-  return (
-    <div className="border border-border rounded-md p-3 bg-elevated">
-      <div className="flex items-center justify-between mb-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className={cn("w-1.5 h-1.5 rounded-full flex-shrink-0", task?.enabled !== false ? "bg-ok" : "bg-muted")} />
-          <span className="text-sm font-medium text-heading truncate">
-            {task?.display_name || s.task_name}
-          </span>
-          <span className="text-[11px] text-muted">{s.task_name}</span>
-        </div>
-        <button onClick={onRemove} aria-label={t("schedule.removeTask", { name: s.task_name })} className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:text-danger pointer-coarse:size-11">
-          <Trash2 size={14} />
-        </button>
+  const idle = schedule.mode === "idle";
+  const frequency = schedule.every_n_beats ?? 10;
+  const valid = Number.isInteger(frequency) && frequency > 0;
+  const counter = schedule.beat_count ?? 0;
+  return <div className="grid min-w-0 gap-4">
+    <label className="grid gap-1 text-sm sm:max-w-xs">{t("schedule.triggerMode")}
+      <Select value={schedule.mode} onChange={e => {
+        const mode = e.target.value;
+        if (mode === "heartbeat" || mode === "manual" || mode === "idle" || mode === "scheduled") {
+          onUpdate(valid ? { mode } : { mode, every_n_beats: undefined });
+        }
+      }}>{Object.entries(scheduleModeLabels).map(([mode, key]) => <option key={mode} value={mode}>{t(key)}</option>)}</Select>
+    </label>
+    {(idle || schedule.mode === "heartbeat") && <div className="space-y-2 rounded-xl border border-border bg-elevated p-3">
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <span>{t(idle ? "schedule.idleAfter" : "schedule.every")}</span>
+        <Input type="number" min={1} step={1} required aria-label={t(idle ? "schedule.idleBeats" : "schedule.beats")}
+          className="!w-24" value={Number.isFinite(frequency) ? frequency : ""} aria-invalid={!valid}
+          onChange={e => onUpdate({ every_n_beats: e.currentTarget.valueAsNumber })} />
+        <span>{t(idle ? "schedule.idleBeats" : "schedule.beats")}</span>
+        {valid && <span className="rounded-full bg-accent-subtle px-2 py-1 text-xs text-accent">≈ {Math.round(frequency * interval / 60)} {t("config.minutes")}</span>}
       </div>
-
-      <div className="flex flex-wrap items-center gap-3">
-        <Select
-          className="w-32"
-          aria-label={t("schedule.triggerMode")}
-          value={s.mode}
-          onChange={(e) => onUpdate({ mode: e.target.value as TaskSchedule["mode"] })}
-        >
-          {MODE_OPTIONS.map((o) => (
-            <option key={o.value} value={o.value}>{t(o.labelKey)}</option>
-          ))}
-        </Select>
-
-        {s.mode === "heartbeat" && (
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-xs text-muted">{t("schedule.every")}</span>
-            <Input
-              type="number" min={1} aria-label={t("schedule.beats")} className="!w-16"
-              value={s.every_n_beats ?? 10}
-              onChange={(e) => onUpdate({ every_n_beats: parseInt(e.target.value) || 10 })}
-            />
-            <span className="text-xs text-muted">{t("schedule.beats")}</span>
-            <span className="text-xs px-2 py-0.5 rounded-full bg-accent-subtle text-accent font-medium">
-              ≈ {((s.every_n_beats ?? 10) * interval / 60).toFixed(0)} {t("config.minutes")}
-            </span>
-            {(s.beat_count ?? 0) > 0 && (
-              <div className="flex items-center gap-1">
-                <span className="text-[11px] text-muted">{t("schedule.progress")}: {s.beat_count}/{s.every_n_beats ?? 10}</span>
-                <button
-                  onClick={onReset}
-                  className="p-0.5 text-muted hover:text-accent"
-                  title={t("schedule.resetCounter")}
-                >
-                  <RotateCcw size={11} />
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {s.mode === "idle" && (
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-xs text-muted">{t("schedule.idleAfter")}</span>
-            <Input
-              type="number" min={1} aria-label={t("schedule.idleBeats")} className="!w-16"
-              value={s.every_n_beats ?? 4}
-              onChange={(e) => onUpdate({ every_n_beats: parseInt(e.target.value) || 4 })}
-            />
-            <span className="text-xs text-muted">{t("schedule.idleBeats")}</span>
-            <span className="text-xs px-2 py-0.5 rounded-full bg-accent-subtle text-accent font-medium">
-              ≈ {((s.every_n_beats ?? 4) * interval / 60).toFixed(0)} {t("config.minutes")}
-            </span>
-            <span className="text-[11px] text-muted">{t("schedule.idleProgress")}: {s.beat_count ?? 0}/{s.every_n_beats ?? 4}</span>
-            <span className="text-[11px] text-muted hidden lg:inline">{t("schedule.idleHint")}</span>
-          </div>
-        )}
-
-        {s.mode === "scheduled" && (
-          <TimeChipList
-            times={s.schedule_times ?? []}
-            onChange={(times) => onUpdate({ schedule_times: times })}
-          />
-        )}
-
-        {s.mode === "manual" && (
-          <span className="text-xs text-muted italic">{t("schedule.manualOnly")}</span>
-        )}
-
-        <div className="flex items-center gap-2 ml-auto flex-wrap">
-          <ModelSelect
-            modelType="chat"
-            allowEmpty
-            value={s.model_id ?? ""}
-            onChange={(id) => onUpdate({ model_id: id || undefined })}
-            className="w-44"
-          />
-          <Select
-            className="w-28"
-            aria-label={t("schedule.effort")}
-            value={s.reasoning_effort ?? ""}
-            onChange={(e) => onUpdate({ reasoning_effort: e.target.value as TaskSchedule["reasoning_effort"] })}
-          >
-            <option value="">{t("schedule.followModel")}</option>
-            <ReasoningEffortOptions t={t} keyPrefix="schedule." />
-          </Select>
-        </div>
-      </div>
+      {(idle || counter > 0) && <div className="flex items-center gap-2 text-xs text-muted">
+        <span>{t(idle ? "schedule.idleProgress" : "schedule.progress")} · {counter} / {valid ? frequency : "—"}</span>
+        {!idle && <Button size="icon" variant="ghost" title={t("schedule.resetCounter")} onClick={onReset}><RotateCcw size={14} /></Button>}
+      </div>}
+      {idle && <p className="text-xs text-muted">{t("schedule.idleHint")}</p>}
+    </div>}
+    {schedule.mode === "scheduled" && <TimeChipList times={schedule.schedule_times ?? []} onChange={schedule_times => onUpdate({ schedule_times })} />}
+    {schedule.mode === "manual" && <p className="text-sm text-muted">{t("schedule.manualOnly")}</p>}
+    <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid gap-1 text-sm"><span>{t("schedule.defaultModel")}</span>
+        <ModelSelect label={t("schedule.defaultModel")} className="w-full" modelType="chat" allowEmpty value={schedule.model_id ?? ""}
+          onChange={model_id => onUpdate({ model_id: model_id || undefined })} /></div>
+      <label className="grid gap-1 text-sm">{t("schedule.effort")}<Select value={schedule.reasoning_effort ?? ""}
+        onChange={e => onUpdate({ reasoning_effort: e.target.value as TaskSchedule["reasoning_effort"] })}>
+        <option value="">{t("schedule.followModel")}</option><ReasoningEffortOptions t={t} keyPrefix="schedule." />
+      </Select></label>
     </div>
-  );
+    <div className="border-t border-border pt-2"><Button size="sm" variant="ghost" onClick={onRemove}>
+      <Trash2 size={14} />{t("schedule.removeTask", { name: schedule.task_name })}</Button></div>
+  </div>;
 }

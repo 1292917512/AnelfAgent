@@ -24,12 +24,12 @@ import type {
 } from "@/lib/types";
 
 export const providersApi = {
-  list: () => api.get<ProviderConfig[]>("/models/providers"),
+  list: (signal?: AbortSignal) => api.get<ProviderConfig[]>("/models/providers", { signal }),
   create: (data: CreateProviderConfig) => api.post("/models/providers", data),
   update: (pid: string, data: UpdateProviderConfig) =>
     api.put(`/models/providers/${encodeURIComponent(pid)}`, data),
   remove: (pid: string) => api.delete(`/models/providers/${encodeURIComponent(pid)}`),
-  models: (pid: string) => api.get<ModelConfig[]>(`/models/providers/${encodeURIComponent(pid)}/models`),
+  models: (pid: string, signal?: AbortSignal) => api.get<ModelConfig[]>(`/models/providers/${encodeURIComponent(pid)}/models`, { signal, errorFeedback: "local" }),
   createModel: (pid: string, data: CreateModelConfig) =>
     api.post(`/models/providers/${encodeURIComponent(pid)}/models`, data),
   remoteModels: (pid: string) =>

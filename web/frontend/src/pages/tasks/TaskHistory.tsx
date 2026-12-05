@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { QueryError } from "@/components/common/AsyncState";
 import { FileVersionDetails } from "@/components/common/FileVersionDetails";
 import { tasksApi, workspaceApi } from "@/lib/api";
 import type { TaskConfig } from "@/lib/types";
@@ -52,18 +53,19 @@ export function LastRunLine({ lastRun, t }: {
 
 /** 展开区的执行记录列表（挂载时拉取，仅在展开且非编辑态渲染） */
 export function TaskHistoryList({ name, t }: { name: string; t: Tf }) {
-  const { data: records = [], isLoading } = useQuery({
+  const { data: records = [], isLoading, error, refetch } = useQuery({
     queryKey: ["task-history", name],
-    queryFn: () => tasksApi.history(name).then((r) => r.data),
+    queryFn: ({ signal }) => tasksApi.history(name, signal).then((r) => r.data), throwOnError: false,
   });
 
   return (
     <div className="pt-2 mt-2 border-t border-border">
       <p className="font-medium mb-1.5">{t("tasks.historyTitle")}</p>
+      {error && <QueryError compact error={error} retry={() => void refetch()} />}
       {isLoading ? (
         <p className="text-muted">{t("tasks.historyLoading")}</p>
       ) : records.length === 0 ? (
-        <p className="text-muted">{t("tasks.historyEmpty")}</p>
+        !error && <p className="text-muted">{t("tasks.historyEmpty")}</p>
       ) : (
         <div className="space-y-1.5">
           {records.map((rec, i) => {

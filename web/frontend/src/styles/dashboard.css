@@ -37,11 +37,11 @@
 .logs-column-head, .log-row { display: grid; grid-template-columns: 70px 72px 100px minmax(0, 1fr) 28px; column-gap: 12px; padding-inline: 20px; }
 .logs-column-head { padding-block: 9px; border-block: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 10px; }
 .logs-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
-.log-row { position: relative; align-items: start; padding-block: 8px; border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent); font: 12px/1.7 var(--mono); content-visibility: auto; contain-intrinsic-size: auto 44px; }
+.log-row { position: relative; align-items: start; padding-block: 8px; border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent); font: 12px/1.7 var(--mono); min-width: 0; }
 .log-row:hover { background: var(--bg-hover); }
 .log-row:is([data-level="ERROR"], [data-level="CRITICAL"]) { box-shadow: inset 2px 0 var(--danger); background: color-mix(in srgb, var(--danger-subtle) 28%, var(--card)); }
 .log-row[data-level="WARNING"] { box-shadow: inset 2px 0 var(--warn); }
-.log-row.is-highlighted { background: var(--accent-subtle); content-visibility: visible; box-shadow: inset 3px 0 var(--accent); }
+.log-row.is-highlighted { background: var(--accent-subtle); box-shadow: inset 3px 0 var(--accent); }
 .log-row time { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; padding-top: 2px; }
 .log-level { color: var(--muted); font-size: 10px; padding-top: 2px; }
 .log-row[data-level="INFO"] .log-level { color: var(--accent); }

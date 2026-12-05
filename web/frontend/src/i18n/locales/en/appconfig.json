@@ -115,6 +115,7 @@
     "detailPrompt": "Prompt: "
   },
   "tasks": {
+    "advancedSettings": "Execution, model and memory settings",
     "title": "Tasks",
     "subtitle": "{{count}} executable tasks",
     "empty": "No tasks",

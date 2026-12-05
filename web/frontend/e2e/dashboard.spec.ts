@@ -152,7 +152,7 @@ test("logs preserve full messages, filter by source and retain data when clearin
   await page.screenshot({ path: info.outputPath("logs.png") });
 });
 
-test("paused logs retain a bounded burst and show connection recovery", async ({ page }) => {
+test("paused logs retain a bounded burst and show connection recovery", async ({ page }, info) => {
   await logStream(page, [logEntry(1, "Ready", "WARNING")]);
   await page.goto("/webui/dashboard?tab=logs");
   await expect(page.locator(".log-row")).toHaveCount(1);
@@ -162,9 +162,12 @@ test("paused logs retain a bounded burst and show connection recovery", async ({
   await expect(page.getByRole("button", { name: /Resume.*200/ })).toBeVisible();
   await expect(page.locator(".log-row")).toHaveCount(1);
   await page.getByRole("button", { name: /Resume/ }).click();
-  await expect(page.locator(".log-row")).toHaveCount(200);
-  await expect(page.locator(".log-row").first()).toHaveAttribute("data-seq", "1902");
+  await expect(page.locator(".logs-scroll [role=listitem]").first()).toHaveAttribute("aria-setsize", "200");
+  await expect.poll(() => page.locator(".log-row").count()).toBeLessThan(60);
   await expect(page.locator(".log-row").last()).toHaveAttribute("data-seq", "2101");
+  await info.attach("log-window", { contentType: "application/json", body: JSON.stringify({ events: burst.length, buffered: 200, mounted: await page.locator(".log-row").count() }) });
+  await page.locator(".logs-scroll").evaluate(el => el.scrollTo(0, 0));
+  await expect(page.locator(".log-row").first()).toHaveAttribute("data-seq", "1902");
   await page.evaluate(() => window.dispatchEvent(new CustomEvent("test:log-frame", { detail: { type: "error" } })));
   await expect(page.getByText("Log connection lost. Reconnecting automatically.")).toBeVisible();
   await page.evaluate((entries) => window.dispatchEvent(new CustomEvent("test:log-frame", { detail: { type: "snapshot", data: { logs: entries } } })), [logEntry(2101, undefined, "WARNING"), logEntry(2102, undefined, "ERROR")]);
@@ -176,17 +179,21 @@ test("logs default to a small warning window and verbose subscription is opt-in"
   const levels = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"];
   await logStream(page, Array.from({ length: 1000 }, (_, i) => logEntry(i + 1, undefined, levels[i % levels.length])));
   await page.goto("/webui/dashboard?tab=logs");
-  await expect(page.locator(".log-row")).toHaveCount(200);
+  await expect(page.locator(".logs-scroll [role=listitem]").first()).toHaveAttribute("aria-setsize", "200");
+  await expect.poll(() => page.locator(".log-row").count()).toBeLessThan(60);
   await expect(page.locator('.log-row:is([data-level="INFO"], [data-level="DEBUG"])')).toHaveCount(0);
   await expect(page.locator('.log-row[data-level="CRITICAL"]').last()).toHaveAttribute("data-seq", "1000");
   const debug = page.getByRole("button", { name: "Debug mode", exact: true });
   await debug.click();
   await expect(debug).toHaveAttribute("aria-pressed", "true");
-  await expect(page.locator('.log-row[data-level="INFO"]')).toHaveCount(40);
-  await expect(page.locator('.log-row[data-level="DEBUG"]')).toHaveCount(40);
+  await expect(page.locator('.logs-levels [data-level="INFO"] span')).toHaveText("40");
+  await expect(page.locator('.log-row[data-level="INFO"]').first()).toBeVisible();
+  await expect(page.locator('.logs-levels [data-level="DEBUG"] span')).toHaveText("40");
+  await expect(page.locator('.log-row[data-level="DEBUG"]').first()).toBeVisible();
   await debug.click();
   await expect(debug).toHaveAttribute("aria-pressed", "false");
-  await expect(page.locator(".log-row")).toHaveCount(200);
+  await expect(page.locator(".logs-scroll [role=listitem]").first()).toHaveAttribute("aria-setsize", "200");
+  await expect.poll(() => page.locator(".log-row").count()).toBeLessThan(60);
   await expect(page.locator('.log-row:is([data-level="INFO"], [data-level="DEBUG"])')).toHaveCount(0);
   await page.evaluate(() => window.dispatchEvent(new CustomEvent("test:log-frame", {
     detail: { type: "log", data: { seq: 1001, level: "INFO", message: "Hidden verbose entry" } },
