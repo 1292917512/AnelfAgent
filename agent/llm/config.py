@@ -139,6 +139,8 @@ class ProviderConfig:
     proxy_mode: ProxyMode = "system"
     # 媒体协议适配器名（image/speech/video/music 共用注册表），空表示按 host 自动匹配。
     media_protocol: str = ""
+    # 供应商详情中的展示顺序，缺省时沿用模型注册顺序。
+    model_order: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.proxy_mode not in {"system", "direct", "proxy"}:
@@ -148,7 +150,7 @@ class ProviderConfig:
         if self.api_type not in API_TYPES:
             raise ValueError(f"不支持的 api_type: {self.api_type}")
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self, *, include_model_order: bool = False) -> Dict[str, Any]:
         return {
             "id": self.id,
             "name": self.name or self.id,
@@ -157,6 +159,7 @@ class ProviderConfig:
             "api_type": self.api_type,
             "proxy_mode": self.proxy_mode,
             "media_protocol": self.media_protocol,
+            **({"model_order": self.model_order.copy()} if include_model_order and self.model_order else {}),
         }
 
     @classmethod
@@ -169,6 +172,8 @@ class ProviderConfig:
             api_type=data.get("api_type", "openai"),
             proxy_mode=data.get("proxy_mode", "system"),
             media_protocol=data.get("media_protocol", ""),
+            model_order=[mid for mid in data["model_order"] if isinstance(mid, str)]
+            if isinstance(data.get("model_order"), list) else [],
         )
 
 

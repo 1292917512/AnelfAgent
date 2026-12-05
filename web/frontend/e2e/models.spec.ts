@@ -33,6 +33,117 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
+test("a model can be copied under a new name without re-entering its settings", async ({ page }) => {
+  const records = ["team/source", "team/source-copy"].map(id => ({ ...model, id, name: id }));
+  await page.route("**/api/models/providers/demo/models", route => route.fulfill({ json: records }));
+  await page.route("**/api/models/config/rename?*", async route => {
+    const sourceId = new URL(route.request().url()).searchParams.get("model_id");
+    const source = records.find(m => m.id === sourceId);
+    if (source) source.id = source.name = route.request().postDataJSON().new_id;
+    await route.fulfill({ json: { ok: !!source } });
+  });
+  const requests: unknown[] = [];
+  await page.route("**/api/models/providers/demo/models/copy", async route => {
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    if (body.new_id === "occupied") return route.fulfill({ status: 409, json: { detail: "duplicate" } });
+    records.splice(1, 0, { ...model, id: body.new_id, name: body.new_id, model: body.model ?? model.model });
+    await route.fulfill({ json: { id: body.new_id, status: "ok" } });
+  });
+  await page.goto("/webui/models");
+  await page.getByRole("button", { name: /Demo provider/ }).click();
+  const trigger = page.getByRole("button", { name: "Copy team/source", exact: true });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Copy model", exact: true });
+  const name = dialog.getByRole("textbox", { name: "New configuration name" });
+  const remote = dialog.getByRole("textbox", { name: "Model Name (API model)" });
+  const submit = dialog.getByRole("button", { name: "Create copy" });
+  await expect(name).toHaveValue("team/source-copy-2");
+  await expect(remote).toHaveValue("remote-model");
+  await name.fill("team/source");
+  await expect(submit).toBeDisabled();
+  await name.fill("occupied");
+  await submit.click();
+  await expect(dialog.getByRole("alert")).toContainText("already in use");
+  await expect(name).toHaveValue("occupied");
+  await name.fill("新配置");
+  await name.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Copy 新配置", exact: true })).toBeVisible();
+  await trigger.click();
+  await name.fill("another-remote");
+  await remote.fill("org/Other-Model");
+  await submit.click();
+  await expect(dialog).toHaveCount(0);
+  expect(requests).toEqual([
+    { source_id: "team/source", new_id: "occupied" },
+    { source_id: "team/source", new_id: "新配置" },
+    { source_id: "team/source", new_id: "another-remote", model: "org/Other-Model" },
+  ]);
+  await page.getByRole("button", { name: "Rename configuration", exact: true }).click();
+  const rename = page.getByRole("dialog", { name: "Rename configuration", exact: true });
+  const renameField = rename.getByRole("textbox", { name: "New configuration name" });
+  await expect(renameField).toHaveValue("another-remote");
+  await renameField.fill("org/renamed");
+  await rename.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(rename).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Copy org/renamed", exact: true })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("provider display order supports cancellation, concurrent edits and refresh", async ({ page }) => {
+  let ids = ["alpha", "beta", "gamma"];
+  let writes = 0;
+  await page.route("**/api/models/providers/demo/models", route =>
+    route.fulfill({ json: ids.map(id => ({ ...model, id, name: id })) }));
+  await page.route("**/api/models/providers/demo/model-order", async route => {
+    const body = route.request().postDataJSON();
+    if (++writes === 1) {
+      ids.push("delta");
+      return route.fulfill({ status: 409, json: { detail: "stale" } });
+    }
+    expect(body.expected).toEqual(ids);
+    ids = body.model_ids;
+    await route.fulfill({ json: { status: "ok" } });
+  });
+  await page.goto("/webui/models");
+  await page.getByRole("button", { name: /Demo provider/ }).click();
+  await page.getByRole("searchbox", { name: "Search", exact: true }).fill("beta");
+  const trigger = page.getByRole("button", { name: "Reorder models", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Reorder models", exact: true });
+  const moveUp = dialog.getByRole("button", { name: "Move beta up" });
+  await trigger.click();
+  await moveUp.click();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(writes).toBe(0);
+  await trigger.click();
+  await moveUp.click();
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("latest order");
+  await expect(dialog.getByRole("listitem")).toHaveCount(4);
+  await expect(dialog.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+  await moveUp.click();
+  await expect(moveUp).toBeDisabled();
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(ids).toEqual(["beta", "alpha", "gamma", "delta"]);
+  await page.reload();
+  await trigger.click();
+  await expect(dialog.getByRole("listitem")).toHaveText(ids);
+  const handle = dialog.getByRole("button", { name: "Drag delta", exact: true });
+  await handle.scrollIntoViewIfNeeded();
+  await handle.focus();
+  await handle.press("Space");
+  await expect(handle).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("status").filter({ hasText: "Position 4 of 4" })).toBeAttached();
+  await handle.press("ArrowUp");
+  await expect(page.getByRole("status").filter({ hasText: "Position 3 of 4" })).toBeAttached();
+  await handle.press("Space");
+  await expect(dialog.getByRole("listitem")).toHaveText(["beta", "alpha", "delta", "gamma"]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 test("model management saves fallback for the selected type", async ({ page }) => {
   const enabled: Record<string, boolean> = { chat: true, image_gen: false };
   await page.route("**/api/config/meta", (route) => route.fulfill({ json: { groups: [{
@@ -193,7 +304,7 @@ test("provider edits are guarded and connection tests use the edited URL", async
 
 test("model editor retains changes when saving fails or closing is cancelled", async ({ page }) => {
   let fails = true;
-  await page.route("**/api/models/demo-model", (route) =>
+  await page.route("**/api/models/config/model?model_id=demo-model", (route) =>
     fails ? route.fulfill({ status: 500, json: { detail: "Save unavailable" } }) : route.fulfill({ json: { status: "ok" } }));
   await page.goto("/webui/models");
   await page.getByRole("button", { name: /Demo provider/ }).click();
@@ -263,7 +374,7 @@ test("GLM editing preserves its contract without depending on remote discovery",
   await dialog.getByRole("button", { name: "Save", exact: true }).click();
   await expect(dialog.getByRole("alert")).toContainText("top_p must be between 0 and 1");
   await dialog.getByLabel("top_p", { exact: true }).fill("0.7");
-  const request = page.waitForRequest((req) => req.url().endsWith("/models/demo-model") && req.method() === "PUT");
+  const request = page.waitForRequest((req) => req.url().endsWith("/models/config/model?model_id=demo-model") && req.method() === "PUT");
   await dialog.getByRole("button", { name: "Save & Test", exact: true }).click();
   expect((await request).postDataJSON()).toMatchObject({ model: "glm-5.3", context_window: 1000000,
     max_tokens: null, temperature: null, top_p: 0.7, chat_protocol: "responses", reasoning_effort: "max", thinking,

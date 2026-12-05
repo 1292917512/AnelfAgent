@@ -66,6 +66,12 @@ def test_failed_edits_preserve_live_and_saved_configuration(tmp_path: Path, monk
         manager.move_model_priority("chat", "other", -1)
     with pytest.raises(OSError):
         manager.set_type_priority("chat", ["other", "chat"])
+    with pytest.raises(OSError):
+        manager.set_provider_model_order("p", ["chat", "other"], ["other", "chat"])
+    with pytest.raises(OSError):
+        manager.copy_model("p", "chat", "new-chat")
+    assert [row["id"] for row in manager.get_provider_models("p")] == ["chat", "other"]
+    assert manager.get_client("new-chat") is None
     assert manager.get_default().config.name == "chat"
     assert manager.get_default().config.effective_media_protocol == "original"
     assert manager.get_default().config.has_type(ModelType.CHAT)
@@ -82,6 +88,66 @@ def test_reordering_chat_persists_its_default(tmp_path: Path) -> None:
     assert LLMManager(path).get_default().config.name == "b"
     assert manager.move_model_priority("chat", "a", -1)
     assert LLMManager(path).get_default().config.name == "a"
+
+
+def test_provider_order_survives_reload_without_changing_routing(tmp_path: Path) -> None:
+    path = str(tmp_path / "models.json")
+    manager = LLMManager(path)
+    manager.add_provider("p")
+    manager.add_provider("q")
+    for mid in ("a", "b", "c"):
+        manager.add_model("p", mid, "shared")
+    manager.add_model("q", "other", "shared")
+    priorities = manager.get_type_priorities()
+    observer = LLMManager(path)
+    assert manager.set_provider_model_order("p", ["a", "b", "c"], ["c", "a", "b"])
+    assert not manager.set_provider_model_order("p", ["a", "b", "c"], ["b", "c", "a"])
+    for invalid in (["a", "b"], ["a", "a", "b"], ["a", "b", "other"]):
+        assert not manager.set_provider_model_order("p", ["c", "a", "b"], invalid)
+    assert observer.reload_from_disk()["ok"]
+    for reader in (manager, observer, LLMManager(path)):
+        assert [row["id"] for row in reader.get_provider_models("p")] == ["c", "a", "b"]
+        assert [row["id"] for row in reader.get_provider_models("q")] == ["other"]
+        assert [c.config.name for c in reader.clients_for_remote_model("shared")] == ["a", "b", "c", "other"]
+        assert reader.get_type_priorities() == priorities
+        assert reader.get_default().config.name == "a"
+    assert manager.rename_model("c", "renamed")
+    assert manager.remove_model("a")
+    assert manager.add_model("p", "a")
+    assert [row["id"] for row in LLMManager(path).get_provider_models("p")] == ["renamed", "b", "a"]
+
+
+def test_model_copy_preserves_settings_and_secret_references(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "models.json"
+    monkeypatch.setenv("HEADER_TEST", "expanded-test-value")
+    path.write_text(json.dumps({"providers": [
+        {"id": "p", "media_protocol": "alpha", "models": [
+            {"id": "first"}, {"id": "org/source", "model": "Remote-Model", "enabled": False, "context_window": 0,
+             "media_protocol_override": "", "chat_protocol": "responses", "temperature": 0.0,
+             "extra_headers": {"X-Custom": "${HEADER_TEST}"}, "extra_body": {"nested": [1, 2]}}, {"id": "last"},
+        ]}, {"id": "q", "models": [{"id": "taken"}]},
+    ]}), encoding="utf-8")
+    manager = LLMManager(str(path))
+    assert not manager.copy_model("p", "org/source", "taken")
+    with pytest.raises(KeyError):
+        manager.copy_model("q", "org/source", "wrong-provider")
+    assert manager.copy_model("p", "org/source", "新配置")
+    assert manager.copy_model("p", "新配置", "variant", "Other-Remote")
+    for reader in (manager, LLMManager(str(path))):
+        rows = reader.get_provider_models("p")
+        assert [row["id"] for row in rows] == ["first", "org/source", "新配置", "variant", "last"]
+        original = reader.get_client("org/source")
+        duplicate = reader.get_client("新配置")
+        variant = reader.get_client("variant")
+        assert original and duplicate and variant
+        assert duplicate.config.to_model_dict() == {**original.config.to_model_dict(), "id": "新配置", "name": "新配置"}
+        assert duplicate.config.extra_body["nested"] is not original.config.extra_body["nested"]
+        assert duplicate.config.extra_headers == {"X-Custom": "expanded-test-value"}
+        assert variant.config.model == "Other-Remote"
+    assert "expanded-test-value" not in path.read_text(encoding="utf-8")
+    assert manager.update_model("新配置", extra_body={"nested": [9]})
+    assert manager.get_provider_models("p")[1]["extra_body"] == {"nested": [1, 2]}
+    assert "expanded-test-value" not in path.read_text(encoding="utf-8")
 
 
 def test_media_only_model_stays_out_of_chat_selection(tmp_path: Path) -> None:

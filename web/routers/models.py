@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 
 from core.network import ProxyMode
 from services import ModelService
@@ -273,6 +273,46 @@ async def create_model(pid: str, req: CreateModelReq) -> Dict[str, Any]:
     if not ok:
         raise HTTPException(409, f"模型 '{mid}' 已存在或供应商不存在")
     return {"status": "ok", "id": mid}
+
+
+ModelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class CopyModelReq(BaseModel):
+    source_id: str
+    new_id: ModelName
+    model: ModelName | None = None
+
+
+@router.post("/providers/{pid}/models/copy")
+async def copy_model(pid: str, req: CopyModelReq) -> Dict[str, str]:
+    try:
+        copied = _svc.copy_model(pid, req.source_id, req.new_id, req.model)
+    except KeyError as exc:
+        raise HTTPException(404, "源模型不存在") from exc
+    except OSError as exc:
+        raise HTTPException(503, "模型配置保存失败，请重试") from exc
+    if not copied:
+        raise HTTPException(409, f"模型 '{req.new_id}' 已存在")
+    return {"status": "ok", "id": req.new_id}
+
+
+class ProviderModelOrderReq(BaseModel):
+    expected: list[str]
+    model_ids: list[str]
+
+
+@router.put("/providers/{pid}/model-order")
+async def set_provider_model_order(pid: str, req: ProviderModelOrderReq) -> Dict[str, str]:
+    try:
+        saved = _svc.set_provider_model_order(pid, req.expected, req.model_ids)
+    except KeyError as exc:
+        raise HTTPException(404, "供应商不存在") from exc
+    except OSError as exc:
+        raise HTTPException(503, "模型列表顺序保存失败，请重试") from exc
+    if not saved:
+        raise HTTPException(409, "模型列表已变化，请重新排序")
+    return {"status": "ok"}
 
 
 # ── 优先级 / 默认 / 测试（固定路径，必须在 /{model_id} 之前） ────────
@@ -553,6 +593,7 @@ async def test_chat(req: TestChatReq) -> Dict[str, Any]:
         return {"ok": False, "error": _svc.sanitize_error(e)}
 
 
+@router.get("/config/model")
 @router.get("/{model_id}")
 async def get_model(model_id: str) -> Dict[str, Any]:
     cfg = _svc.get_model_config(model_id)
@@ -561,6 +602,7 @@ async def get_model(model_id: str) -> Dict[str, Any]:
     return _svc.serialize_model_config(cfg)
 
 
+@router.put("/config/model")
 @router.put("/{model_id}")
 async def update_model(model_id: str, req: UpdateModelReq) -> Dict[str, str]:
     params = _normalize_model_params(req)
@@ -574,6 +616,7 @@ async def update_model(model_id: str, req: UpdateModelReq) -> Dict[str, str]:
     return {"status": "ok"}
 
 
+@router.delete("/config/model")
 @router.delete("/{model_id}")
 async def remove_model(model_id: str) -> Dict[str, str]:
     if not _svc.remove_model(model_id):
@@ -582,10 +625,11 @@ async def remove_model(model_id: str) -> Dict[str, str]:
 
 
 class RenameModelReq(BaseModel):
-    new_id: str
+    new_id: ModelName
 
 
 @router.put("/{model_id}/rename")
+@router.put("/config/rename")
 async def rename_model(model_id: str, req: RenameModelReq) -> Dict[str, Any]:
     try:
         ok = _svc.rename_model(model_id, req.new_id)

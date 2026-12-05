@@ -1,7 +1,7 @@
 import { lazy, Suspense, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { Download, Plus } from "lucide-react";
+import { Download, ListOrdered, Plus } from "lucide-react";
 import { providersApi, modelsApi } from "@/lib/api";
 import type {
   CreateModelConfig,
@@ -12,13 +12,15 @@ import type {
 import { PageSkeleton, QueryError } from "@/components/common/AsyncState";
 import { ListToolbar } from "@/components/common/ListToolbar";
 import { cn } from "@/lib/utils";
-import { Button, ConfirmDialog } from "@/components/ui";
+import { Button, ConfirmDialog, toast } from "@/components/ui";
 import { ModelCard } from "./ModelCard";
 import { ProviderConfigEditor } from "./ProviderConfigEditor";
 
 const ModelEditorDialog = lazy(() => import("./ModelEditorDialog").then(m => ({ default: m.ModelEditorDialog })));
 const ManualAddForm = lazy(() => import("./ManualAddForm").then(m => ({ default: m.ManualAddForm })));
 const RemoteModelPicker = lazy(() => import("./RemoteModelPicker").then(m => ({ default: m.RemoteModelPicker })));
+const ModelNameDialog = lazy(() => import("./ModelNameDialog"));
+const ModelOrderDialog = lazy(() => import("./ModelOrderDialog"));
 
 /** Provider configuration, model discovery and model operations. */
 export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
@@ -36,6 +38,8 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
   const [pendingModelId, setPendingModelId] = useState<string | null>(null);
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [showRemote, setShowRemote] = useState(false);
+  const [naming, setNaming] = useState<{ model: ModelConfig; action: "copy" | "rename" } | null>(null);
+  const [sorting, setSorting] = useState(false);
   const [addingRemote, setAddingRemote] = useState(false);
 
   const { data: providerModels = [], isPending, error, refetch } = useQuery<ModelConfig[]>({
@@ -130,7 +134,10 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
       {/* 模型列表操作 */}
       <div className="flex items-center justify-between flex-wrap gap-2">
         <p className="text-xs font-semibold text-muted uppercase tracking-wider">{t("modelList")}</p>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          {providerModels.length > 1 && <Button variant="secondary" size="sm" onClick={() => setSorting(true)}>
+            <ListOrdered size={14} /> {t("reorderModels")}
+          </Button>}
           <Button
             variant="secondary" size="sm"
             onClick={() => { setShowManualAdd(!showManualAdd); setShowRemote(false); }}
@@ -174,6 +181,8 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
             expanded={expandedModel === m.id}
             onToggle={() => { setExpandedModel(expandedModel === m.id ? null : m.id); setTestResult(""); }}
             onEdit={() => setEditorModel(m)}
+            onCopy={() => setNaming({ model: m, action: "copy" })}
+            onRename={() => setNaming({ model: m, action: "rename" })}
             onProbe={() => handleProbe(m)}
             onAutoConfig={() => handleAutoConfig(m)}
             onRemove={() => setDeleting(m)}
@@ -187,6 +196,17 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
 
       <ConfirmDialog open={!!deleting} title={t("deleteModel")} message={t("confirmDeleteModel", { name: deleting?.id })}
         onClose={() => setDeleting(null)} onConfirm={() => { if (deleting) removeModelMut.mutate(deleting.id); }} danger loading={removeModelMut.isPending} />
+      {naming && <Suspense><ModelNameDialog providerId={pid} source={naming.model} action={naming.action} models={providerModels}
+        onClose={() => setNaming(null)} onSaved={(id, remote) => {
+          if (![id, remote, ...naming.model.model_types].join(" ").toLowerCase().includes(needle)) setSearch("");
+          setExpandedModel(id);
+          invalidateModels();
+          void qc.invalidateQueries({ queryKey: ["remoteModels", pid] });
+          if (naming.action === "rename") void qc.invalidateQueries({ queryKey: ["subAgents"] });
+          toast.success(t(naming.action === "copy" ? "copyCreated" : "modelRenamed", { name: id }));
+        }} /></Suspense>}
+      {sorting && <Suspense><ModelOrderDialog models={providerModels} providerId={pid} onClose={() => setSorting(false)}
+        reload={async () => (await refetch({ throwOnError: true })).data ?? []} /></Suspense>}
       {editorModel && (<Suspense fallback={<PageSkeleton />}><ModelEditorDialog
           provider={provider}
           model={editorModel}

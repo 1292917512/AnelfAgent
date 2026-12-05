@@ -12,6 +12,7 @@ import asyncio
 import json
 import threading
 import time
+from copy import deepcopy
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
@@ -323,13 +324,18 @@ class LLMManager(BaseEntity):
             error(f"保存 LLM 配置失败: {exc}", tag="模型")
             return False
 
-    def _config_document(self, profiles: dict[str, SubAgentProfile]) -> dict[str, Any]:
+    def _config_document(
+        self, profiles: dict[str, SubAgentProfile], *, updated_model: LLMClientConfig | None = None,
+    ) -> dict[str, Any]:
+        models: dict[str, list[dict[str, Any]]] = {}
+        for mid, client in self._clients.items():
+            cfg = updated_model if updated_model and mid == updated_model.name else client.config
+            models.setdefault(cfg.provider_id, []).append(cfg.to_model_dict())
         providers = []
         for pid in self._provider_order:
             provider = self._providers.get(pid)
             if provider is not None:
-                models = [c.config.to_model_dict() for c in self._clients.values() if c.config.provider_id == pid]
-                providers.append({**provider.to_dict(), "models": models})
+                providers.append({**provider.to_dict(include_model_order=True), "models": models.get(pid, [])})
         return self._restore_env_refs({
             "providers": providers, "type_priorities": self._type_priorities, "default_chat": self._default_chat,
             "sub_agents": {name: profile.to_dict() for name, profile in profiles.items()},
@@ -342,8 +348,7 @@ class LLMManager(BaseEntity):
     def _restore_env_refs(self, out: Dict[str, Any]) -> Dict[str, Any]:
         """回写配置时恢复磁盘上的 ${ENV_VAR} 引用。
 
-        内存中的 api_key 是引用展开后的值；若与磁盘引用的展开结果一致
-        （即用户未修改该字段），则保留磁盘上的引用语法，避免明文密钥落盘。
+        密钥、请求头与嵌套参数在内存中已展开。仍与引用匹配的值保留磁盘写法。
         """
         from core.config import expand_env_refs
 
@@ -356,10 +361,14 @@ class LLMManager(BaseEntity):
         if not isinstance(disk, dict):
             raise OSError("现有模型配置格式无效")
 
-        def _restore(out_item: Dict[str, Any], disk_item: Dict[str, Any], field: str) -> None:
-            ref = disk_item.get(field)
-            if isinstance(ref, str) and "${" in ref and out_item.get(field) == expand_env_refs(ref):
-                out_item[field] = ref
+        def restore(value: Any, stored: Any) -> Any:
+            if isinstance(stored, str) and "${" in stored and value == expand_env_refs(stored):
+                return stored
+            if isinstance(value, dict) and isinstance(stored, dict):
+                return {key: restore(item, stored.get(key)) for key, item in value.items()}
+            if isinstance(value, list) and isinstance(stored, list):
+                return [restore(item, stored[i]) if i < len(stored) else item for i, item in enumerate(value)]
+            return value
 
         disk_providers = {
             p.get("id"): p for p in disk.get("providers", []) if isinstance(p, dict)
@@ -368,14 +377,16 @@ class LLMManager(BaseEntity):
             dp = disk_providers.get(prov.get("id"))
             if not dp:
                 continue
-            _restore(prov, dp, "api_key")
+            for field in ("api_key", "base_url"):
+                prov[field] = restore(prov[field], dp.get(field))
             disk_models = {
                 m.get("id", m.get("name")): m for m in dp.get("models", []) if isinstance(m, dict)
             }
             for model in prov.get("models", []):
                 dm = disk_models.get(model.get("id"))
                 if dm:
-                    _restore(model, dm, "api_key")
+                    for field in model.keys() - {"id", "name"}:
+                        model[field] = restore(model[field], dm.get(field))
         return out
 
     # ------------------------------------------------------------------
@@ -1095,7 +1106,7 @@ class LLMManager(BaseEntity):
         provider = ProviderConfig(id=pid, **settings)
         provider.name = provider.name or pid
         document = self._config_document(self._sub_agents)
-        document["providers"].append({**provider.to_dict(), "models": []})
+        document["providers"].append({**provider.to_dict(include_model_order=True), "models": []})
         provider.api_key = expand_env_refs(provider.api_key)
         self._write_config(document)
         self._providers[pid] = provider
@@ -1130,7 +1141,7 @@ class LLMManager(BaseEntity):
         prov = self._providers.get(pid)
         if prov is None:
             return False
-        allowed = {k: v for k, v in kwargs.items() if hasattr(prov, k) and k != "id"}
+        allowed = {k: v for k, v in kwargs.items() if hasattr(prov, k) and k not in {"id", "model_order"}}
         from core.config import expand_env_refs
 
         if allowed.get("api_key") == prov.api_key:
@@ -1207,6 +1218,18 @@ class LLMManager(BaseEntity):
         return self._create_model(provider_id, model_id, model, settings, persist_new=True) is not None
 
     @_config_write
+    def copy_model(self, provider_id: str, source_id: str, new_id: str, model: str | None = None) -> bool:
+        """以独立配置复制指定模型，副本在供应商列表中紧随原项。"""
+        source = self._clients.get(source_id)
+        if source is None or source.config.provider_id != provider_id:
+            raise KeyError(source_id)
+        if not new_id.strip() or new_id in self._clients:
+            return False
+        cfg = replace(deepcopy(source.config), name=new_id, model=source.config.model if model is None else model)
+        self._install_model(cfg, set(), persist_new=True, copy_from=source_id)
+        return True
+
+    @_config_write
     def _create_model(
         self, provider_id: str, model_id: str, model: str, kwargs: dict[str, Any], *, persist_new: bool,
     ) -> Optional[LLMClient]:
@@ -1224,6 +1247,13 @@ class LLMManager(BaseEntity):
         if "media_protocol" in kwargs:
             kwargs.setdefault("media_protocol_override", kwargs.pop("media_protocol"))
         cfg = LLMClientConfig.from_provider(prov, model_id, {**kwargs, "model": model})
+        return self._install_model(cfg, old_types, persist_new=persist_new)
+
+    def _install_model(
+        self, cfg: LLMClientConfig, old_types: set[str], *, persist_new: bool, copy_from: str | None = None,
+    ) -> LLMClient:
+        """在配置写锁内准备路由，待持久化成功后注册客户端。"""
+        model_id = cfg.name
         priorities = {kind: ids.copy() for kind, ids in self._type_priorities.items()}
         self._sync_priority_delta(priorities, model_id, old_types, cfg)
         default = self._default_chat
@@ -1231,10 +1261,23 @@ class LLMManager(BaseEntity):
             default = model_id
         if persist_new:
             document = self._config_document(self._sub_agents)
-            provider_row = next(row for row in document["providers"] if row["id"] == provider_id)
-            provider_row["models"].append(cfg.to_model_dict())
+            prov = self._providers[cfg.provider_id]
+            provider_row = next(row for row in document["providers"] if row["id"] == prov.id)
+            if copy_from is None:
+                provider_row["models"].append(cfg.to_model_dict())
+            else:
+                source_row = next(row for row in provider_row["models"] if row["id"] == copy_from)
+                entry = {**source_row, "id": model_id, "name": model_id}
+                if cfg.model != self._clients[copy_from].config.model:
+                    entry["model"] = cfg.model
+                provider_row["models"].append(entry)
+                order = self._provider_model_ids(prov)
+                order.insert(order.index(copy_from) + 1, model_id)
+                provider_row["model_order"] = order
             document.update(type_priorities=priorities, default_chat=default)
             self._write_config(document)
+            if copy_from is not None:
+                prov.model_order = provider_row["model_order"]
         client = LLMClient(config=cfg)
         self._clients[model_id] = client
         self._type_priorities = priorities
@@ -1341,7 +1384,9 @@ class LLMManager(BaseEntity):
         return True
 
     def _remove_model_internal(self, model_id: str) -> None:
-        self._clients.pop(model_id, None)
+        client = self._clients.pop(model_id, None)
+        if client and (provider := self._providers.get(client.config.provider_id)):
+            provider.model_order = [mid for mid in provider.model_order if mid != model_id]
         for plist in self._type_priorities.values():
             if model_id in plist:
                 plist.remove(model_id)
@@ -1364,9 +1409,7 @@ class LLMManager(BaseEntity):
         desired = replace(client.config, **changes)
         priorities = {kind: ids.copy() for kind, ids in self._type_priorities.items()}
         self._sync_priority_delta(priorities, model_id, old_types, desired)
-        document = self._config_document(self._sub_agents)
-        provider = next(row for row in document["providers"] if row["id"] == desired.provider_id)
-        provider["models"] = [desired.to_model_dict() if row["id"] == model_id else row for row in provider["models"]]
+        document = self._config_document(self._sub_agents, updated_model=desired)
         default = self._default_chat
         if default == model_id and not desired.can_be_default_chat:
             default = next((mid for mid in priorities.get("chat", [])
@@ -1384,7 +1427,7 @@ class LLMManager(BaseEntity):
 
     @_config_write
     def rename_model(self, old_id: str, new_id: str) -> bool:
-        if old_id not in self._clients or new_id in self._clients:
+        if old_id not in self._clients or new_id in self._clients or not new_id.strip():
             return False
 
         def remap(ids: list[str]) -> list[str]:
@@ -1395,15 +1438,19 @@ class LLMManager(BaseEntity):
         priorities = {kind: remap(ids) for kind, ids in self._type_priorities.items()}
         default = new_id if self._default_chat == old_id else self._default_chat
         document = self._config_document(profiles)
-        for provider in document["providers"]:
-            for model in provider["models"]:
-                if model["id"] == old_id:
-                    model.update(id=new_id, name=new_id)
+        client = self._clients[old_id]
+        provider = self._providers[client.config.provider_id]
+        row = next(p for p in document["providers"] if p["id"] == provider.id)
+        model = next(m for m in row["models"] if m["id"] == old_id)
+        model.update(id=new_id, name=new_id)
+        order = remap(provider.model_order)
+        if order:
+            row["model_order"] = order
         document.update(type_priorities=priorities, default_chat=default)
         self._write_config(document)
-        client = self._clients.pop(old_id)
+        provider.model_order = order
         client.config.name = new_id
-        self._clients[new_id] = client
+        self._clients = {new_id if mid == old_id else mid: c for mid, c in self._clients.items()}
         self._type_priorities = priorities
         self._default_chat = default
         self._sub_agents = profiles
@@ -1536,17 +1583,45 @@ class LLMManager(BaseEntity):
         except Exception:
             log("默认对话客户端热切换失败", "DEBUG")
 
+    def _provider_model_ids(self, provider: ProviderConfig) -> list[str]:
+        remaining = dict.fromkeys(mid for mid, c in self._clients.items() if c.config.provider_id == provider.id)
+        ordered = []
+        for mid in provider.model_order:
+            if mid in remaining:
+                ordered.append(mid)
+                del remaining[mid]
+        return [*ordered, *remaining]
+
+    @_config_write
+    def set_provider_model_order(self, provider_id: str, expected: list[str], model_ids: list[str]) -> bool:
+        """仅当列表仍与编辑时一致时，原子保存供应商展示顺序。"""
+        provider = self._providers[provider_id]
+        current = self._provider_model_ids(provider)
+        if model_ids == current:
+            return True
+        if current != expected or len(current) != len(model_ids) or set(current) != set(model_ids):
+            return False
+        document = self._config_document(self._sub_agents)
+        row = next(p for p in document["providers"] if p["id"] == provider_id)
+        row["model_order"] = model_ids
+        self._write_config(document)
+        provider.model_order = model_ids.copy()
+        return True
+
     def get_provider_models(self, provider_id: str) -> List[Dict[str, Any]]:
-        """获取指定供应商下的所有模型配置（含价格信息）。"""
-        default_chat = self.get_default().config.name if self._clients else ""
+        """按供应商的展示顺序返回模型配置与价格。"""
+        with self._config_lock:
+            provider = self._providers.get(provider_id)
+            if provider is None:
+                return []
+            clients = [self._clients[mid] for mid in self._provider_model_ids(provider)]
+            default_chat = self.get_default().config.name if self._clients else ""
         result: List[Dict[str, Any]] = []
-        for mid, client in self._clients.items():
-            if client.config.provider_id != provider_id:
-                continue
+        for client in clients:
             d = client.config.to_model_dict()
             d["media_protocol"] = client.config.effective_media_protocol
             d["enabled"] = client.config.enabled
-            d["is_default"] = (mid == default_chat
+            d["is_default"] = (client.config.name == default_chat
                                and "chat" in client.config.model_types)
             d.update(self._query_model_cost(client))
             result.append(d)

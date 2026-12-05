@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -59,6 +60,41 @@ def test_service_masks_all_read_api_keys(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "secret-provider-key" not in providers[0]["api_key"]
     assert model is not None
     assert "secret-provider-key" not in model["api_key"]
+
+
+def test_copied_model_names_and_provider_order_over_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from agent.llm.llm_manager import LLMManager
+    from web.routers import models
+
+    manager = LLMManager(str(tmp_path / "models.json"))
+    manager.add_provider("p")
+    manager.add_model("p", "org/base", "Remote")
+    monkeypatch.setattr(models._svc, "_manager", lambda: manager)
+    app = FastAPI()
+    app.include_router(models.router)
+    client = TestClient(app)
+    root = "/models/providers/p"
+    target = {"source_id": "org/base", "new_id": "  中文/copy  "}
+    assert client.post(f"{root}/models/copy", json=target).json()["id"] == "中文/copy"
+    assert client.post(f"{root}/models/copy", json=target).status_code == 409
+    assert client.post(f"{root}/models/copy", json={**target, "source_id": "absent"}).status_code == 404
+    assert client.post(f"{root}/models/copy", json={**target, "new_id": " "}).status_code == 422
+    order = {"expected": ["org/base", "中文/copy"], "model_ids": ["中文/copy", "org/base"]}
+    assert client.put(f"{root}/model-order", json=order).status_code == 200
+    assert client.put(f"{root}/model-order", json=order).status_code == 200
+    stale = {**order, "model_ids": order["expected"]}
+    assert client.put(f"{root}/model-order", json=stale).status_code == 409
+    assert [m["id"] for m in client.get(f"{root}/models").json()] == order["model_ids"]
+    params = {"model_id": "中文/copy"}
+    assert client.put("/models/config/model", params=params, json={"model": "Other"}).status_code == 200
+    assert client.get("/models/config/model", params=params).json()["model"] == "Other"
+    assert client.put("/models/config/rename", params=params, json={"new_id": "new/id"}).json() == {"ok": True}
+    assert client.get(f"{root}/models").json()[0]["id"] == "new/id"
+    assert client.delete("/models/config/model", params={"model_id": "new/id"}).status_code == 200
+    assert client.get(f"{root}/models").json()[0]["model"] == "Remote"
 
 
 def test_masked_or_empty_key_preserves_existing_secret(

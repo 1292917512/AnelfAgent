@@ -32,6 +32,12 @@ export const providersApi = {
   models: (pid: string, signal?: AbortSignal) => api.get<ModelConfig[]>(`/models/providers/${encodeURIComponent(pid)}/models`, { signal, errorFeedback: "local" }),
   createModel: (pid: string, data: CreateModelConfig) =>
     api.post(`/models/providers/${encodeURIComponent(pid)}/models`, data),
+  copyModel: (pid: string, sourceId: string, newId: string, model?: string) =>
+    api.post<{ id: string }>(`/models/providers/${encodeURIComponent(pid)}/models/copy`,
+      { source_id: sourceId, new_id: newId, model }, { errorFeedback: "local" }),
+  setModelOrder: (pid: string, expected: string[], modelIds: string[]) =>
+    api.put(`/models/providers/${encodeURIComponent(pid)}/model-order`,
+      { expected, model_ids: modelIds }, { errorFeedback: "local" }),
   remoteModels: (pid: string) =>
     api.get<{ models: RemoteModelInfo[] }>(`/models/providers/${encodeURIComponent(pid)}/remote-models`),
   modelInfo: (model: string, apiType = "openai") =>
@@ -44,12 +50,12 @@ export const providersApi = {
 // Models
 
 export const modelsApi = {
-  get: (id: string) => api.get<ModelConfig>(`/models/${encodeURIComponent(id)}`),
+  get: (id: string) => api.get<ModelConfig>("/models/config/model", { params: { model_id: id } }),
   update: (id: string, data: UpdateModelConfig) =>
-    api.put(`/models/${encodeURIComponent(id)}`, data),
-  remove: (id: string) => api.delete(`/models/${encodeURIComponent(id)}`),
+    api.put("/models/config/model", data, { params: { model_id: id } }),
+  remove: (id: string) => api.delete("/models/config/model", { params: { model_id: id } }),
   rename: (id: string, newId: string) =>
-    api.put(`/models/${encodeURIComponent(id)}/rename`, { new_id: newId }),
+    api.put<{ ok: boolean }>("/models/config/rename", { new_id: newId }, { params: { model_id: id }, errorFeedback: "local" }),
   setDefault: (modelId: string) => api.put("/models/config/default", { model_id: modelId }),
   priorities: (signal?: AbortSignal) => api.get<Record<string, ModelPriorityItem[]>>("/models/priorities", { signal }),
   setPriority: (modelType: string, modelIds: string[]) =>

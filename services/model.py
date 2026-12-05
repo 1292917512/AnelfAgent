@@ -141,6 +141,12 @@ class ModelService:
     def add_model(self, provider_id: str, model_id: str, **kwargs: Any) -> bool:
         return self._manager().add_model(provider_id, model_id, **kwargs)
 
+    def copy_model(self, provider_id: str, source_id: str, new_id: str, model: str | None) -> bool:
+        return self._manager().copy_model(provider_id, source_id, new_id, model)
+
+    def set_provider_model_order(self, provider_id: str, expected: list[str], model_ids: list[str]) -> bool:
+        return self._manager().set_provider_model_order(provider_id, expected, model_ids)
+
     def update_model(self, model_id: str, **kwargs: Any) -> bool:
         return self._manager().update_model(model_id, **kwargs)
 

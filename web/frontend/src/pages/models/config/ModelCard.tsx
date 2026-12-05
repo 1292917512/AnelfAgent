@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { ChevronDown, ChevronRight, Pencil, Scan, Trash2, Wand2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, Pencil, Scan, TextCursorInput, Trash2, Wand2 } from "lucide-react";
 import type { ModelConfig } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui";
@@ -11,6 +11,8 @@ export function ModelCard({
   expanded,
   onToggle,
   onEdit,
+  onCopy,
+  onRename,
   onProbe,
   onAutoConfig,
   onRemove,
@@ -22,6 +24,8 @@ export function ModelCard({
   expanded: boolean;
   onToggle: () => void;
   onEdit: () => void;
+  onCopy: () => void;
+  onRename: () => void;
   onProbe: () => void;
   onAutoConfig: () => void;
   onRemove: () => void;
@@ -68,6 +72,10 @@ export function ModelCard({
           )}
           <ModelBadges model={model} />
         </button>
+        <Button variant="ghost" size="icon" disabled={disabled} onClick={onCopy}
+          title={t("copyAction", { name: model.id })} className="shrink-0 pointer-coarse:size-11">
+          <Copy size={15} />
+        </Button>
         <button
           onClick={onRemove}
           disabled={disabled}
@@ -83,6 +91,9 @@ export function ModelCard({
           <div className="flex gap-2 flex-wrap">
             <Button variant="primary" size="sm" disabled={disabled} onClick={onEdit}>
               <Pencil size={12} /> {t("common:edit")}
+            </Button>
+            <Button variant="secondary" size="sm" disabled={disabled} onClick={onRename}>
+              <TextCursorInput size={14} /> {t("renameModel")}
             </Button>
             {model.model_types.includes("chat") && <Button variant="secondary" size="sm" onClick={onProbe} disabled={disabled} loading={isPending}>
               <Scan size={12} /> {t("probeCapability")}
