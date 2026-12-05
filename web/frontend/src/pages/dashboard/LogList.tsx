@@ -1,25 +1,10 @@
-import { memo, useState, type ReactNode, type Ref } from "react";
+import { memo, useState, type Ref } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, Copy, ScrollText } from "lucide-react";
 import type { LogEntry } from "@/lib/types";
 import { toast } from "@/components/ui";
 import { cn } from "@/lib/utils";
-
-function Highlighted({ text, keyword }: { text: string; keyword: string }) {
-  if (!keyword) return <>{text}</>;
-  const lower = text.toLowerCase();
-  const parts: ReactNode[] = [];
-  let offset = 0;
-  let match = lower.indexOf(keyword);
-  while (match !== -1) {
-    parts.push(text.slice(offset, match));
-    parts.push(<mark key={match}>{text.slice(match, match + keyword.length)}</mark>);
-    offset = match + keyword.length;
-    match = lower.indexOf(keyword, offset);
-  }
-  parts.push(text.slice(offset));
-  return <>{parts}</>;
-}
+import { highlightText } from "@/components/common/highlightText";
 
 const LogRow = memo(function LogRow({ entry, keyword, highlighted, rowRef, onTagClick }: {
   entry: LogEntry; keyword: string; highlighted: boolean; rowRef?: Ref<HTMLDivElement>; onTagClick: (tag: string) => void;
@@ -38,7 +23,7 @@ const LogRow = memo(function LogRow({ entry, keyword, highlighted, rowRef, onTag
     <time title={entry.timestamp ? new Date(entry.timestamp * 1000).toLocaleString() : entry.time}>{entry.time}</time>
     <span className="log-level">{entry.level}</span>
     <span className="log-source">{entry.tag ? <button type="button" title={entry.tag} onClick={() => onTagClick(entry.tag)}>{entry.tag}</button> : "—"}</span>
-    <div className="log-message"><span><Highlighted text={preview} keyword={keyword} /></span>
+    <div className="log-message"><span>{highlightText(preview, keyword)}</span>
       {long && !keyword && <button type="button" className="log-expand" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><ChevronDown size={12} className={expanded ? "rotate-180" : ""} />{t(expanded ? "logsView.collapse" : "logsView.expand")}</button>}
     </div>
     <button type="button" className="log-copy" title={t("logsView.copy")} aria-label={t("logsView.copy")} onClick={() => void copy()}><Copy size={13} /></button>

@@ -125,6 +125,6 @@ export interface SkillLibraryHealth {
 
 export type WorkspaceRoot = "workspace" | "project";
 
-export type WorkspaceFileKind = "markdown" | "html" | "csv" | "pdf" | "docx" | "xlsx";
+export type WorkspaceFileKind = "markdown" | "html" | "csv" | "pdf" | "docx" | "xlsx" | "presentation";
 
 /** 按文件名判断富格式预览类型，不命中返回 null */

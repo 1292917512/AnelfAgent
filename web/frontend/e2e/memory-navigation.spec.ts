@@ -1,5 +1,126 @@
 import { expect, mockApi, test } from "./fixtures";
 
+test("the conversation directory searches stored messages and restores the result after reading", async ({ page, isMobile }, info) => {
+  const scope = "archive:项目 & A/42";
+  const keyword = "Budget";
+  const timestamp = 1788000000000000000;
+  const queries: string[] = [];
+  let deletions = 0;
+  const match = { id: 9, role: "assistant", ts_ns: timestamp, cursor_ts: String(timestamp),
+    content: "[uid:7]## Budget decision\n\n|Phase|Cost|\n|---|---|\n|Design|12|",
+    display_content: "## Budget decision\n\n|Phase|Cost|\n|---|---|\n|Design|12|" };
+  await page.route("**/api/memory/conversations/scopes?*", route => {
+    const searching = new URL(route.request().url()).searchParams.get("q") === keyword;
+    return route.fulfill({ json: [
+      { scope_type: "group", scope_id: scope, count: searching ? 1 : 49, last_ts: timestamp, preview: "Budget review for the next release" },
+      ...(searching ? [] : [{ scope_type: "user", scope_id: "Support", count: 3, last_ts: timestamp, preview: "Service notes" }]),
+    ] });
+  });
+  await page.route("**/api/memory/conversations?*", route => {
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get("scope_id")).toBe(scope);
+    expect(params.get("scope_type")).toBe("group");
+    queries.push(params.toString());
+    return route.fulfill({ json: [match] });
+  });
+  await page.route("**/api/memory/conversations/9/context?*", route => {
+    expect(new URL(route.request().url()).searchParams.get("scope_id")).toBe(scope);
+    return route.fulfill({ json: [{ id: 8, role: "user", ts_ns: timestamp, cursor_ts: String(timestamp), content: "How much can we spend?" }, match] });
+  });
+  await page.route("**/api/memory/conversations/9", route => { deletions++; return route.fulfill({ json: { status: "ok" } }); });
+  await page.goto("/webui/memory");
+  await page.getByRole("link", { name: /Find a message and read its conversation/ }).click();
+  const search = page.getByRole("textbox", { name: "Search conversation IDs or messages" });
+  await search.fill(keyword);
+  await search.press("Enter");
+  const result = page.getByRole("link").filter({ hasText: scope });
+  await expect(result).toContainText("1 matching message");
+  expect(queries).toHaveLength(0);
+  await page.screenshot({ path: info.outputPath("conversation-directory.png") });
+  await result.click();
+  await expect(page.getByRole("heading", { name: scope })).toBeFocused();
+  await expect(page.getByRole("table")).toContainText("Design");
+  await expect(page.getByRole("heading", { name: "Budget decision" }).locator("mark")).toHaveText(keyword);
+  expect(new URLSearchParams(queries[queries.length - 1]).get("q")).toBe(keyword);
+  await page.getByRole("button", { name: "Surrounding messages" }).click();
+  const context = page.getByRole("dialog", { name: "Surrounding messages" });
+  await expect(context).toContainText("How much can we spend?");
+  await expect(context.locator("article[aria-current=true]")).toContainText("Budget decision");
+  await context.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(context).toBeHidden();
+  await page.getByText("Original record", { exact: true }).click();
+  await expect(page.getByText(/\[uid:7\]/)).toBeVisible();
+  await page.getByRole("button", { name: "Date range" }).click();
+  await page.getByLabel("From", { exact: true }).fill("2026-08-01");
+  await page.getByLabel("To", { exact: true }).fill("2026-08-31");
+  await expect.poll(() => new URLSearchParams(queries[queries.length - 1]).has("ts_until")).toBe(true);
+  await page.getByRole("button", { name: "Delete message" }).click();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("dialog", { name: "Delete message" })).toBeHidden();
+  expect(deletions).toBe(0);
+  if (isMobile) await page.setViewportSize({ width: 360, height: 780 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath("conversation-reader.png") });
+  await page.getByRole("link", { name: "Conversation List" }).click();
+  await expect(search).toHaveValue(keyword);
+  await expect(result).toBeFocused();
+  await result.click();
+  await page.reload();
+  await expect(page.getByRole("table")).toBeVisible();
+  await page.goBack();
+  await expect(search).toHaveValue(keyword);
+});
+
+test("earlier history keeps the same message in view and preserves the exact timestamp cursor", async ({ page }) => {
+  const stamp = "1788000000000000009";
+  const rows = Array.from({ length: 45 }, (_, index) => ({ id: index + 1, role: "user",
+    content: "Reading entry " + (index + 1), ts_ns: Number(stamp), cursor_ts: stamp }));
+  await page.route("**/api/memory/conversations?*", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const id = params.get("before_id");
+    if (id) {
+      expect(id).toBe("6");
+      expect(params.get("before_ts_ns")).toBe(stamp);
+    }
+    return route.fulfill({ json: rows.filter(row => !id || row.id < Number(id)).slice(-Number(params.get("limit"))) });
+  });
+  await page.goto("/webui/memory?tab=conv&scope_type=user&scope_id=Archive");
+  const earlier = page.getByRole("button", { name: "Load earlier" });
+  await earlier.scrollIntoViewIfNeeded();
+  const retained = page.locator('[data-history-message="6"] article');
+  const top = await retained.evaluate(el => el.getBoundingClientRect().top);
+  await earlier.click();
+  await expect(page.getByRole("article")).toHaveCount(45);
+  await expect.poll(() => retained.evaluate((el, previousTop) => Math.abs(el.getBoundingClientRect().top - previousTop), top)).toBeLessThanOrEqual(1);
+  await expect(earlier).toHaveCount(0);
+});
+
+test("indexed documents filter by name and open their source only on demand", async ({ page }) => {
+  const reference = "anelf-ref:file/uploads/report.md";
+  const requests: string[] = [];
+  await page.route("**/api/memory/documents", route => route.fulfill({ json: ["report.md", "plan.xlsx"].map(name => ({
+    reference, name, path: "uploads/docs/" + name, size: 2048, indexed_at: 1788000000, chunks: 4,
+  })) }));
+  await page.route("**/api/memory/navigation?*", route => {
+    requests.push(new URL(route.request().url()).searchParams.get("reference") ?? "");
+    return route.fulfill({ json: { status: "available", resource: { name: "Report source" }, citations: [], coverage: "indexed" } });
+  });
+  await page.goto("/webui/memory?tab=docs");
+  await expect(page.getByRole("article")).toHaveCount(2);
+  await page.getByRole("searchbox").fill("plan");
+  await expect(page.getByRole("article")).toHaveCount(1);
+  expect(requests).toEqual([]);
+  await page.getByRole("button", { name: /^plan\.xlsx/ }).click();
+  const source = page.getByRole("dialog", { name: "plan.xlsx" });
+  await expect(source).toContainText("Report source");
+  expect(requests).toEqual([reference]);
+  await source.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(source).toBeHidden();
+  await page.getByRole("button", { name: "Delete plan.xlsx" }).click();
+  await expect(page.getByRole("dialog", { name: "Delete Document" })).toContainText("plan.xlsx");
+  await page.getByRole("button", { name: "Cancel" }).click();
+});
+
 test("empty graph filters remain reversible and report their coverage without writing", async ({ page }) => {
   const nodes = ["Ada", "Northstar"].map((label, i) => ({ id: i + 1, label, node_key: "thing:" + label, node_type: "thing" }));
   const edge = { id: 1, subject: nodes[0], object: nodes[1], predicate: "works_for", origin: "web_ui",

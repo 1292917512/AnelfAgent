@@ -1,5 +1,6 @@
 import { useRouteTab } from "@/hooks/useRouteTab";
 import { lazy, Suspense } from "react";
+import { useSearchParams } from "react-router-dom";
 import { PageSkeleton } from "@/components/common/AsyncState";
 import { useTranslation } from "react-i18next";
 import { TabBar, type TabItem } from "@/components/common/TabBar";
@@ -24,11 +25,13 @@ const GraphPanel = lazy(() => import("@/pages/memory/graph/GraphPanel").then((mo
 type MemTab = "overview" | "recall" | "stm" | "goals" | "conv" | "notes" | "daily" | "docs" | "entity" | "ltm" | "graph" | "cognee" | "rules";
 
 /** 工作区式面板（列表 + 内容区）：md 及以上占满视口剩余高度，内部滚动 */
-const FULL_HEIGHT_TABS = new Set<MemTab>(["conv", "notes", "rules"]);
+const FULL_HEIGHT_TABS = new Set<MemTab>(["notes", "rules"]);
 
 export default function Memory() {
   const { t } = useTranslation("memory");
   const [tab, setTab] = useRouteTab<MemTab>(["overview", "recall", "stm", "goals", "conv", "notes", "daily", "docs", "entity", "ltm", "graph", "cognee", "rules"], "overview");
+  const [params] = useSearchParams();
+  const readingConversation = tab === "conv" && params.has("scope_id") && params.has("scope_type");
 
   const TAB_KEYS: TabItem<MemTab>[] = [
     { key: "overview", label: t("tabs.overview"), icon: Activity },
@@ -47,10 +50,10 @@ export default function Memory() {
   ];
 
   return (
-    <PageContainer className="min-h-full flex flex-col">
-      <PageIntro />
-      <TabBar tabs={TAB_KEYS} activeTab={tab} onChange={setTab} />
-      <div className={cn(FULL_HEIGHT_TABS.has(tab) && "md:flex-1 md:min-h-0 md:flex md:flex-col")}>
+    <PageContainer className={readingConversation ? "h-full min-h-[27rem]" : "min-h-full"}>
+      {!readingConversation && <PageIntro />}
+      {!readingConversation && <TabBar tabs={TAB_KEYS} activeTab={tab} onChange={setTab} />}
+      <div className={cn(readingConversation && "min-h-0 flex-1", FULL_HEIGHT_TABS.has(tab) && "md:flex-1 md:min-h-0 md:flex md:flex-col")}>
         {tab === "overview" && <OverviewPanel />}
         {tab === "recall" && <Suspense fallback={<PageSkeleton />}><div className="space-y-4">
           <RecallPolicyPanel /><RecallTester />

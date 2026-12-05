@@ -60,8 +60,7 @@ export function FileEditor({ overlay = false }: { overlay?: boolean }) {
   }, []);
 
   const cur = activeFileId ? tabs.get(activeFileId) : undefined;
-  // 当前文件所属根目录（workspace / project），决定读/写/预览的基准
-  // 富格式预览类型（markdown/html/csv/pdf/docx/xlsx），不命中为普通文本
+  // 富格式和媒体预览复用文件树的类型判断。
   const kind: WorkspaceFileKind | null = openFilePath ? workspaceFileKind(openFilePath) : null;
   // 二进制媒体（图片/视频/音频）走预览而非文本编辑
   const mediaKind = cur?.file.binary ? workspaceMediaKind(cur.file.name) : null;

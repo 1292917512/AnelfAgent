@@ -1339,17 +1339,38 @@ class SqliteBackend:
     # 记忆管理扩展
     # ------------------------------------------------------------------
 
-    async def list_conversation_scopes(self) -> list[dict]:
-        """列出所有会话 scope（去重），返回 [{scope_type, scope_id, count, last_ts}]。"""
+    async def list_conversation_scopes(
+        self, *, keyword: str = "", limit: int | None = None, offset: int = 0,
+    ) -> list[dict]:
+        """按最近活动列出会话。分页目录附带最近匹配的摘录，计数与日期均基于筛选结果。"""
         db = await self._get_db()
-        cursor = await db.execute(
-            "SELECT scope_type, scope_id, COUNT(*) as cnt, MAX(ts_ns) as last_ts "
-            "FROM conversation_messages GROUP BY scope_type, scope_id ORDER BY last_ts DESC"
+        matches = "instr(lower(scope_id), lower(:q)) OR instr(lower(content), lower(:q))"
+        where = f"WHERE {matches}" if keyword else ""
+        order = "ORDER BY last_ts DESC, scope_type, scope_id"
+        grouped = (
+            "SELECT scope_type, scope_id, COUNT(*) AS count, MAX(ts_ns) AS last_ts "
+            f"FROM conversation_messages {where} GROUP BY scope_type, scope_id "
+            f"{order} LIMIT :limit OFFSET :offset"
         )
-        rows = list(await cursor.fetchall())
+        sql = grouped
+        if limit is not None:
+            # 先从 scope/时间索引分页，再读取本页摘录。同一时刻取最后写入的匹配记录。
+            match = f"AND ({matches})" if keyword else ""
+            start = "max(1, instr(lower(content), lower(:q)) - 40)" if keyword else "1"
+            sql = (
+                f"WITH scopes AS ({grouped}) SELECT scopes.*, "
+                f"(SELECT substr(content, {start}, 240) FROM conversation_messages AS m "
+                "WHERE m.scope_type=scopes.scope_type AND m.scope_id=scopes.scope_id AND m.ts_ns=scopes.last_ts "
+                f"{match} ORDER BY m.id DESC LIMIT 1) AS preview FROM scopes {order}"
+            )
+        cursor = await db.execute(
+            sql,
+            {"q": keyword, "limit": -1 if limit is None else limit, "offset": offset},
+        )
         return [
-            {"scope_type": r[0], "scope_id": r[1], "count": r[2], "last_ts": r[3]}
-            for r in rows
+            {"scope_type": r[0], "scope_id": r[1], "count": r[2], "last_ts": r[3],
+             **({"preview": r[4]} if limit is not None else {})}
+            for r in await cursor.fetchall()
         ]
 
     async def list_conversation_scope_keys(self) -> list[dict]:
@@ -1404,6 +1425,8 @@ class SqliteBackend:
         after_id: int | None = None,
         ts_from_ns: int | None = None,
         ts_to_ns: int | None = None,
+        keyword: str = "",
+        before_ts_ns: int | None = None,
     ) -> list[dict]:
         """获取会话记录（含 row id，用于定向删除与翻页/增量拉取）。
 
@@ -1411,10 +1434,14 @@ class SqliteBackend:
         after_id：增量游标，仅取 id 晚于该值的消息并按 id 升序返回
         （自动捕获等按游标逐批消费场景，不会因窗口截断漏消息）。
         ts_from_ns / ts_to_ns：可选时间范围过滤（含边界），与游标可叠加。
+        before_ts_ns 与 before_id 构成时间顺序游标，适用于补录及同时间戳的历史。
         """
         db = await self._get_db()
         where = ["scope_type=?", "scope_id=?"]
         params: list = [scope_type, scope_id]
+        if keyword:
+            where.append("instr(lower(content), lower(?)) > 0")
+            params.append(keyword)
         if ts_from_ns is not None:
             where.append("ts_ns>=?")
             params.append(int(ts_from_ns))
@@ -1432,12 +1459,15 @@ class SqliteBackend:
             rows = list(await cursor.fetchall())
             return [{"id": r[0], "role": r[1], "content": r[2], "ts_ns": r[3],
                      **({"media": json.loads(r[4])} if r[4] else {})} for r in rows]
-        if before_id is not None:
+        if before_id is not None and before_ts_ns is not None:
+            where.append("(ts_ns, id) < (?, ?)")
+            params.extend((before_ts_ns, before_id))
+        elif before_id is not None:
             where.append("id<?")
             params.append(int(before_id))
         cursor = await db.execute(
             f"SELECT id, role, content, ts_ns, media_json FROM conversation_messages "
-            f"WHERE {' AND '.join(where)} ORDER BY ts_ns DESC LIMIT ?",
+            f"WHERE {' AND '.join(where)} ORDER BY ts_ns DESC, id DESC LIMIT ?",
             (*params, int(limit)),
         )
         rows = list(await cursor.fetchall())
@@ -1545,7 +1575,7 @@ class SqliteBackend:
         *,
         scope_type: str,
         scope_id: str,
-        center_ts_ns: int,
+        center_ts_ns: int | None = None,
         center_id: int,
         before: int = 2,
         after: int = 2,
@@ -1554,33 +1584,33 @@ class SqliteBackend:
         db = await self._get_db()
         before = max(0, int(before))
         after = max(0, int(after))
+        columns = "id, scope_type, scope_id, role, content, ts_ns, media_json"
+        cursor = await db.execute(
+            f"SELECT {columns} FROM conversation_messages WHERE scope_type=? AND scope_id=? AND id=?",
+            (scope_type, scope_id, center_id),
+        )
+        center_row = await cursor.fetchone()
+        if not center_row or (center_ts_ns is not None and center_row[5] != center_ts_ns):
+            return []
+        center_ts_ns = center_row[5]
 
         older: list[aiosqlite.Row] = []
         if before > 0:
             cursor = await db.execute(
-                "SELECT id, scope_type, scope_id, role, content, ts_ns FROM conversation_messages "
-                "WHERE scope_type=? AND scope_id=? AND (ts_ns<? OR (ts_ns=? AND id<?)) "
+                f"SELECT {columns} FROM conversation_messages "
+                "WHERE scope_type=? AND scope_id=? AND (ts_ns, id) < (?, ?) "
                 "ORDER BY ts_ns DESC, id DESC LIMIT ?",
-                (scope_type, scope_id, center_ts_ns, center_ts_ns, center_id, before),
+                (scope_type, scope_id, center_ts_ns, center_id, before),
             )
             older = list(reversed(list(await cursor.fetchall())))
-
-        cursor = await db.execute(
-            "SELECT id, scope_type, scope_id, role, content, ts_ns FROM conversation_messages "
-            "WHERE id=?",
-            (center_id,),
-        )
-        center_row = await cursor.fetchone()
-        if not center_row:
-            return []
 
         newer: list[aiosqlite.Row] = []
         if after > 0:
             cursor = await db.execute(
-                "SELECT id, scope_type, scope_id, role, content, ts_ns FROM conversation_messages "
-                "WHERE scope_type=? AND scope_id=? AND (ts_ns>? OR (ts_ns=? AND id>?)) "
+                f"SELECT {columns} FROM conversation_messages "
+                "WHERE scope_type=? AND scope_id=? AND (ts_ns, id) > (?, ?) "
                 "ORDER BY ts_ns ASC, id ASC LIMIT ?",
-                (scope_type, scope_id, center_ts_ns, center_ts_ns, center_id, after),
+                (scope_type, scope_id, center_ts_ns, center_id, after),
             )
             newer = list(await cursor.fetchall())
 
@@ -1592,6 +1622,7 @@ class SqliteBackend:
                 "role": r[3],
                 "content": r[4],
                 "ts_ns": r[5],
+                **({"media": json.loads(r[6])} if r[6] else {}),
             }
 
         return [_row(r) for r in older] + [_row(center_row)] + [_row(r) for r in newer]

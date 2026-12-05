@@ -81,7 +81,7 @@ export function FileTreeNode(props: NodeRendererProps<WorkspaceNode>) {
   const isDir = data.type === "dir";
   const isActive = activeFileId === workspaceFileId({ path: data.path, root });
   const isOpened = !isActive && openFiles.some((file) => file.path === data.path && file.root === root);
-  // 二进制中的图片/音视频/PDF/DOCX/XLSX 可打开预览，其余二进制不可编辑
+  // 文件树和编辑器复用同一份二进制预览能力声明。
   const openable = isDir || !data.binary || workspaceMediaKind(data.name) !== null || isPreviewableBinary(data.name);
   const { Icon, className: iconClass } = fileIcon(data.name);
 

@@ -23,7 +23,9 @@ from agent.storage.profile_store import ProfileConflict as ProfileConflict
 from core.async_helper import finish_owned
 from core.file_utils import atomic_binary_writer
 from core.log import log
+from core.tags import strip_message_meta_tags
 from services._runtime import require_runtime
+from services.workspace_context import strip_workspace_context
 
 _DOC_PREFIX = "uploads/docs/"
 _DOC_MAX_SIZE = 20 * 1024 * 1024
@@ -402,23 +404,56 @@ class MemoryService:
     # 会话记录
     # ==================================================================
 
-    async def list_conv_scopes(self) -> List[Dict[str, Any]]:
+    async def list_conv_scopes(
+        self, keyword: str = "", limit: int | None = None, offset: int = 0,
+    ) -> List[Dict[str, Any]]:
         rt = require_runtime()
-        return await rt.data_center.sqlite.list_conversation_scopes()
+        keyword = keyword.strip()
+        needle = keyword.casefold()
+        scopes = await rt.data_center.sqlite.list_conversation_scopes(keyword=keyword, limit=limit, offset=offset)
+        for scope in scopes:
+            if "preview" in scope:
+                raw = scope["preview"]
+                preview = strip_message_meta_tags(raw).strip()
+                scope["preview"] = raw if needle and needle in raw.casefold() and needle not in preview.casefold() else preview
+        return scopes
 
     async def list_conv_messages(
         self, scope_type: str, scope_id: str, limit: int = 200,
         before_id: Optional[int] = None,
         ts_from: Optional[float] = None,
         ts_to: Optional[float] = None,
+        *, keyword: str = "", before_ts_ns: int | None = None, ts_until: int | None = None,
     ) -> List[Dict[str, Any]]:
         rt = require_runtime()
-        return await rt.data_center.sqlite.fetch_conversation_with_id(
+        upper_ns = int(ts_to * 1e9) if ts_to is not None else None
+        if ts_until is not None:
+            last_ns = ts_until * 1_000_000_000 - 1
+            upper_ns = last_ns if upper_ns is None else min(upper_ns, last_ns)
+        rows = await rt.data_center.sqlite.fetch_conversation_with_id(
             scope_type=scope_type, scope_id=scope_id, limit=limit,
-            before_id=before_id,
+            keyword=keyword.strip(), before_id=before_id, before_ts_ns=before_ts_ns,
             ts_from_ns=int(ts_from * 1e9) if ts_from is not None else None,
-            ts_to_ns=int(ts_to * 1e9) if ts_to is not None else None,
+            ts_to_ns=upper_ns,
         )
+        return self._format_conv_messages(rows)
+
+    async def conv_context(self, scope_type: str, scope_id: str, row_id: int) -> list[dict[str, Any]]:
+        rows = await require_runtime().data_center.sqlite.fetch_conversation_around(
+            scope_type=scope_type, scope_id=scope_id, center_id=row_id,
+        )
+        return self._format_conv_messages(rows)
+
+    @staticmethod
+    def _format_conv_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for row in rows:
+            # JSON 数字在浏览器中无法无损表示纳秒游标；原时间字段仍供展示和旧调用方使用。
+            row["cursor_ts"] = str(row["ts_ns"])
+            content = row["content"]
+            display = strip_message_meta_tags(strip_workspace_context(content))
+            if display != content:
+                row["display_content"] = display
+        return rows
 
     async def delete_conv(self, row_id: int) -> None:
         rt = require_runtime()

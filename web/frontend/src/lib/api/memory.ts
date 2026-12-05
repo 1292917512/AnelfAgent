@@ -3,7 +3,7 @@
 import { api } from "./client";
 import type {
   EntityProfile, EntityAlias, ProfileWriteResult, ProfileOperation, ProfileOperationDetail, MemoryOperation, OperationPage, MemoryRecord,
-  CogneeConfig,
+  CogneeConfig, ConvMessage, ConvScope,
   CogneeCoverageRepairResult,
   CogneeDatasetCatalog,
   CogneeStatus,
@@ -15,7 +15,7 @@ import type {
   GraphPath,
   MemoryDocument, MemoryNavigationPage, MemorySource, RecallTestResult,
   MemoryFileInfo, NoteSnapshot,
-  MemoryIndexSyncResult,
+  MemoryHealth, MemoryIndexSyncResult,
   ProbeStatus,
   UnifiedTag,
 } from "@/lib/types";
@@ -25,7 +25,7 @@ export const memoryApi = {
     api.get<MemoryNavigationPage>("/memory/navigation", {
       params: { reference, offset, chat_id: chatId }, signal, errorFeedback: "local",
     }),
-  health: () => api.get("/memory/health"),
+  health: (signal?: AbortSignal) => api.get<MemoryHealth | { error: string }>("/memory/health", { signal, errorFeedback: "local" }),
   cognee: {
     status: () => api.get<CogneeStatus>("/memory/cognee/status"),
     getConfig: () => api.get<CogneeConfig>("/memory/cognee/config"),
@@ -86,25 +86,24 @@ export const memoryApi = {
     search_types?: string[];
   }) => api.post<RecallTestResult | { error: string }>("/memory/recall-test", data, { timeout: 120_000, errorFeedback: "local" }),
   conv: {
-    scopes: () => api.get("/memory/conversations/scopes"),
+    scopes: (q: string, limit: number, offset: number, signal?: AbortSignal) =>
+      api.get<ConvScope[]>("/memory/conversations/scopes", { params: { q: q || undefined, limit, offset }, signal, errorFeedback: "local" }),
     messages: (
       scopeType: string,
       scopeId: string,
-      opts: { limit?: number; beforeId?: number; tsFrom?: number; tsTo?: number } = {},
+      filters: { limit: number; q?: string; before_id?: number; before_ts_ns?: string; ts_from?: number; ts_until?: number },
+      signal?: AbortSignal,
     ) =>
-      api.get("/memory/conversations", {
-        params: {
-          scope_type: scopeType,
-          scope_id: scopeId,
-          limit: opts.limit ?? 200,
-          ...(opts.beforeId != null ? { before_id: opts.beforeId } : {}),
-          ...(opts.tsFrom != null ? { ts_from: opts.tsFrom } : {}),
-          ...(opts.tsTo != null ? { ts_to: opts.tsTo } : {}),
-        },
+      api.get<ConvMessage[]>("/memory/conversations", {
+        params: { scope_type: scopeType, scope_id: scopeId, ...filters }, signal, errorFeedback: "local",
       }),
-    delete: (rowId: number) => api.delete(`/memory/conversations/${rowId}`),
+    delete: (rowId: number) => api.delete(`/memory/conversations/${rowId}`, { errorFeedback: "local" }),
+    context: (scopeType: string, scopeId: string, rowId: number, signal: AbortSignal) =>
+      api.get<ConvMessage[]>(`/memory/conversations/${rowId}/context`, {
+        params: { scope_type: scopeType, scope_id: scopeId }, signal, errorFeedback: "local",
+      }),
     clear: (scopeType: string, scopeId: string) =>
-      api.post("/memory/conversations/clear", { scope_type: scopeType, scope_id: scopeId }),
+      api.post("/memory/conversations/clear", { scope_type: scopeType, scope_id: scopeId }, { errorFeedback: "local" }),
   },
   entities: {
     list: () => api.get<EntityProfile[]>("/memory/entities"),
@@ -143,22 +142,22 @@ export const memoryApi = {
     delete: ({ path, revision }: MemoryFileInfo) => api.delete("/memory/files", { params: { path, expected_revision: revision } }),
   },
   index: {
-    status: () => api.get("/memory/index/status"),
+    status: (signal?: AbortSignal) => api.get<Record<string, number | boolean> | { error: string }>("/memory/index/status", { signal, errorFeedback: "local" }),
     resync: (force = false) => api.post<MemoryIndexSyncResult | { error: string }>("/memory/index/resync", null, { params: { force } }),
     cleanCache: () => api.post("/memory/index/clean-cache"),
     rebuildVectors: () => api.post("/memory/embedding/rebuild"),
   },
   documents: {
     contentUrl: (name: string) => `/api/memory/documents/content?${new URLSearchParams({ name })}`,
-    list: () => api.get<MemoryDocument[]>("/memory/documents"),
+    list: (signal?: AbortSignal) => api.get<MemoryDocument[]>("/memory/documents", { signal, errorFeedback: "local" }),
     upload: (file: File) => {
       const form = new FormData();
       form.append("file", file);
       return api.post<{ ok?: boolean; error?: string; chunks?: number }>("/memory/documents/upload", form, {
-        headers: { "Content-Type": "multipart/form-data" },
+        headers: { "Content-Type": "multipart/form-data" }, errorFeedback: "local",
       });
     },
-    delete: (path: string) => api.delete("/memory/documents", { params: { path } }),
+    delete: (path: string) => api.delete<{ ok?: boolean; error?: string }>("/memory/documents", { params: { path }, errorFeedback: "local" }),
   },
   goals: {
     list: (status = "all", includeArchived = false) =>

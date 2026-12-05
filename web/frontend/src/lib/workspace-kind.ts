@@ -20,14 +20,15 @@ export function workspaceFileKind(name: string): WorkspaceFileKind | null {
   if (ext === "pdf") return "pdf";
   if (ext === "docx") return "docx";
   if (["xlsx", "xls"].includes(ext)) return "xlsx";
+  if (["ppt", "pptx"].includes(ext)) return "presentation";
   return null;
 }
 
-/** 是否为可预览的二进制文档（pdf/docx/xlsx，媒体类型由 workspaceMediaKind 覆盖） */
+/** 是否为可预览的二进制文档（媒体类型由 workspaceMediaKind 覆盖）。 */
 
 export function isPreviewableBinary(name: string): boolean {
   const kind = workspaceFileKind(name);
-  return kind === "pdf" || kind === "docx" || kind === "xlsx";
+  return kind === "pdf" || kind === "docx" || kind === "xlsx" || kind === "presentation";
 }
 
 /** 视频文件的浏览器播放支持级别：native 原生可播 / flv 经 mpegts.js 可播 / unsupported 无法在线播放 */

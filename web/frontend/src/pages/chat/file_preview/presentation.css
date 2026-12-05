@@ -1,0 +1,14 @@
+.presentation-preview .rpv-root {
+  --rpv-rule: var(--border);
+  --rpv-ink: var(--text);
+  --rpv-paper: var(--card);
+  border: 0;
+}
+.presentation-preview .rpv-workspace { height: 100%; }
+.presentation-preview .rpv-stage,
+.presentation-preview .rpv-status { background: var(--bg-elevated); }
+.presentation-preview .rpv-viewport { padding: 12px; }
+.presentation-preview .presentation-fit {
+  display: grid;
+  align-content: safe center;
+}

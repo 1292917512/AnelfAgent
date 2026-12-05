@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
-import { useDeferredValue } from "react";
+import { lazy, Suspense, useDeferredValue } from "react";
 import { useTranslation } from "react-i18next";
 import { QueryError } from "@/components/common/AsyncState";
+import { LoadingBlock } from "@/components/ui/Spinner";
 import { Loader2 } from "lucide-react";
 import type { WorkspaceFileKind, WorkspaceRoot } from "@/lib/types";
 import { isPreviewableBinary, workspaceMediaKind } from "@/lib/workspace-kind";
@@ -15,6 +16,8 @@ import { VideoPreview } from "./file_preview/VideoPreview";
 import { XlsxPreview } from "./file_preview/XlsxPreview";
 import type { ViewMode } from "./fileEditorUtils";
 import type { TabState } from "@/stores/file-editor-store";
+
+const PresentationPreview = lazy(() => import("./file_preview/PresentationPreview"));
 
 /** 文件编辑器内容区：加载态 + 二进制预览 + 文本编辑/渲染预览 */
 export function FileEditorContent({
@@ -90,6 +93,11 @@ export function FileEditorContent({
         <div className="flex-1 min-h-0 flex flex-col">
           <XlsxPreview path={cur.file.path} title={cur.file.name} root={curRoot} />
         </div>
+      )}
+      {cur && cur.file.binary && kind === "presentation" && (
+        <Suspense fallback={<LoadingBlock label={t("editor.loading")} />}>
+          <PresentationPreview key={JSON.stringify([rawUrl, cur.file.modified, cur.file.size])} source={rawUrl} name={cur.file.name} />
+        </Suspense>
       )}
       {cur && cur.file.binary && !mediaKind && !isPreviewableBinary(cur.file.name) && (
         <p className="py-8 text-center text-sm text-muted">{t("editor.binaryFile")}</p>

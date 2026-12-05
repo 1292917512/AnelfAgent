@@ -5,6 +5,7 @@ import {
   FileCode2,
   FileImage,
   FileMusic,
+  Presentation,
   FileSpreadsheet,
   FileText,
   FileVideo,
@@ -143,6 +144,7 @@ const ICON_RULES: [string[], LucideIcon, string][] = [
   [["mp4", "webm", "mov", "mkv", "avi", "flv"], FileVideo, "text-violet-500"],
   [["mp3", "wav", "ogg", "flac", "m4a", "opus"], FileMusic, "text-amber-500"],
   [["csv", "tsv", "xlsx", "xls"], FileSpreadsheet, "text-green-600"],
+  [["ppt", "pptx"], Presentation, "text-orange-500"],
   [["zip", "tar", "gz", "rar", "7z"], FileArchive, "text-orange-500"],
   [["md", "markdown", "txt", "log", "pdf", "docx", "doc"], FileText, "text-muted"],
   [

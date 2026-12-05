@@ -94,6 +94,8 @@ export default defineConfig({
   plugins: [moduleFrontendsPlugin(), react()],
   css: { postcss: { plugins: [tailwindcss()] } },
   base: "/webui/",
+  // 保留解析器的模块相对路径，开发服务据此提供 Worker 和 WASM 资源。
+  optimizeDeps: { exclude: ["@extend-ai/react-pptx"] },
   resolve: {
     alias: {
       "@": normalizePath(path.resolve(__dirname, "./src")),

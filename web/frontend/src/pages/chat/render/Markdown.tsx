@@ -1,5 +1,5 @@
-import { Children, isValidElement, memo, useEffect, useMemo, useState, type ReactNode } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import { Children, createElement, isValidElement, memo, useEffect, useMemo, useState, type ReactNode } from "react";
+import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy, ExternalLink, Link2 } from "lucide-react";
 import { useLightbox } from "./Lightbox";
@@ -127,7 +127,10 @@ export const Markdown = memo(function Markdown({ content, renderText, fileBase, 
     const text = (children: ReactNode) => renderText
       ? Children.map(children, (child) => typeof child === "string" ? renderText(child) : child)
       : children;
+    const heading = ({ node, children }: ExtraProps & { children?: ReactNode }) =>
+      createElement(node?.tagName ?? "h2", null, text(children));
     return {
+      ...(renderText && { h1: heading, h2: heading, h3: heading, h4: heading, h5: heading, h6: heading }),
       p: ({ children }) => <p>{text(children)}</p>,
       li: ({ children }) => <li>{text(children)}</li>,
       strong: ({ children }) => <strong>{text(children)}</strong>,
@@ -135,7 +138,7 @@ export const Markdown = memo(function Markdown({ content, renderText, fileBase, 
       td: ({ children }) => <td>{text(children)}</td>,
       th: ({ children }) => <th>{text(children)}</th>,
       table: ({ children }) => <div className="markdown-table"><table>{children}</table></div>,
-      a: ({ href, children }) => <LinkCard href={href} fileBase={fileBase}>{children}</LinkCard>,
+      a: ({ href, children }) => <LinkCard href={href} fileBase={fileBase}>{text(children)}</LinkCard>,
       pre: ({ children }) => {
         // react-markdown 将代码块渲染为 pre > code
         const child = Array.isArray(children) ? children[0] : children;

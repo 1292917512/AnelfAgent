@@ -6,6 +6,21 @@ export interface MemoryIndexSyncResult {
   chunks: number;
 }
 
+export interface MemoryHealth {
+  total_memories: number;
+  type_counts: Record<string, number>;
+  warnings: string[];
+  warn_threshold: number;
+  files: number;
+  chunks: number;
+  embedding_cache: number;
+  embedding_available: boolean;
+  fts_available: boolean;
+  embedding_pending?: { total: number };
+  embedding_domains?: Partial<Record<"text" | "vision", { model: string; available: boolean; dims: number | null }>>;
+  cognee?: Pick<CogneeStatus, "availability" | "sync">;
+}
+
 /** GET /personas/ 的人设列表条目 */
 export interface PersonaItem {
   key: string;
@@ -459,17 +474,21 @@ export type MemorySource =
   | { status: "merged" };
 
 export interface ConvMessage {
-  id?: number;
+  id: number;
   role: string;
   content: string;
-  timestamp?: string;
-  [key: string]: unknown;
+  display_content?: string;
+  ts_ns: number;
+  cursor_ts: string;
+  media?: { media_type: "image" | "voice" | "audio" | "video" | "file"; url: string; caption: string };
 }
 
 export interface ConvScope {
   scope_type: string;
   scope_id: string;
-  [key: string]: unknown;
+  count: number;
+  last_ts: number;
+  preview: string;
 }
 
 type ConclusionState = "current" | "needs_review" | "new_evidence";

@@ -368,8 +368,11 @@ async def clear_stm() -> Dict[str, int]:
 
 @router.get("/conversations/scopes")
 @_runtime_fallback(_FALLBACK_LIST)
-async def list_conv_scopes() -> List[Dict[str, Any]]:
-    return await _mem_svc.list_conv_scopes()
+async def list_conv_scopes(
+    q: str = Query("", max_length=256), limit: int | None = Query(None, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
+) -> List[Dict[str, Any]]:
+    return await _mem_svc.list_conv_scopes(q, limit, offset)
 
 
 @router.get("/conversations")
@@ -381,11 +384,19 @@ async def list_conv_messages(
     before_id: Optional[int] = Query(None, ge=1),
     ts_from: Optional[float] = Query(None, gt=0),
     ts_to: Optional[float] = Query(None, gt=0),
+    q: str = Query("", max_length=256),
+    before_ts_ns: int | None = Query(None, ge=0, le=2**63 - 1),
+    ts_until: int | None = Query(None, gt=0, le=9_223_372_036),
 ) -> List[Dict[str, Any]]:
     return await _mem_svc.list_conv_messages(
         scope_type, scope_id, limit,
-        before_id=before_id, ts_from=ts_from, ts_to=ts_to,
+        before_id=before_id, before_ts_ns=before_ts_ns, ts_from=ts_from, ts_to=ts_to, ts_until=ts_until, keyword=q,
     )
+
+
+@router.get("/conversations/{row_id}/context")
+async def conversation_context(scope_type: str, scope_id: str, row_id: int = Path(ge=1, le=2**63 - 1)) -> list[dict[str, Any]]:
+    return await _mem_svc.conv_context(scope_type, scope_id, row_id)
 
 
 @router.delete("/conversations/{row_id}")
