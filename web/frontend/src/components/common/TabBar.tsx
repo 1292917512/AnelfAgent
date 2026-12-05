@@ -1,5 +1,6 @@
 import { useRef, type KeyboardEvent } from "react";
-import type { LucideIcon } from "lucide-react";
+import { List, type LucideIcon } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { TabStrip } from "./TabStrip";
 import { cn } from "@/lib/utils";
 
@@ -20,6 +21,7 @@ interface TabBarProps<T extends string> {
 
 export function TabBar<T extends string>({ tabs, activeTab, onChange, fill = false, iconOnly = false }: TabBarProps<T>) {
   const root = useRef<HTMLDivElement>(null);
+  const { t } = useTranslation("common");
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let next: number;
     switch (event.key) {
@@ -36,8 +38,18 @@ export function TabBar<T extends string>({ tabs, activeTab, onChange, fill = fal
     root.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus({ preventScroll: true });
   };
   return (
-    <div ref={root} className={cn("min-h-11 min-w-0 max-w-full shrink-0 rounded-xl border border-border bg-card p-1", fill && "w-full")}>
-      <TabStrip role="tablist" activeKey={activeTab}>
+    <div ref={root} className={cn("page-tabs min-h-11 min-w-0 max-w-full shrink-0 rounded-xl border border-border bg-card p-1", fill && "w-full")}>
+      <TabStrip role="tablist" activeKey={activeTab} overflowAction={tabs.length > 3 && (
+        <label className="tab-jump" title={t("chooseTab")}>
+          <List size={17} aria-hidden="true" />
+          <select aria-label={t("chooseTab")} value={activeTab} onChange={(event) => {
+            const item = tabs.find(tab => tab.key === event.target.value);
+            if (item) onChange(item.key);
+          }}>
+            {tabs.map(tab => <option key={tab.key} value={tab.key}>{tab.label}</option>)}
+          </select>
+        </label>
+      )}>
           {tabs.map((item, index) => <button key={item.key} type="button" role="tab"
             aria-selected={activeTab === item.key} tabIndex={activeTab === item.key ? 0 : -1}
             aria-label={item.label}

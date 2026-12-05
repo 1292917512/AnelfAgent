@@ -16,7 +16,7 @@ export function SysConfigPanel() {
   const { t } = useTranslation("appconfig");
 
   return (
-    <div className="space-y-4">
+    <div className="settings-sections">
       <PasswordCard />
       <ApiKeysCard />
       <LiteLLMCostMapCard />
@@ -64,15 +64,16 @@ function PasswordCard() {
     >
       <div className="flex items-end gap-3 flex-wrap">
         <div className="flex-1 min-w-48 flex flex-col gap-1">
-          <label className="text-xs text-muted font-medium">{t("auth.newPassword")}</label>
+          <label htmlFor="web-access-password" className="text-xs text-muted font-medium">{t("auth.newPassword")}</label>
           <Input
+            id="web-access-password"
             type="password"
             autoComplete="new-password"
             placeholder={t("auth.placeholder")}
             value={newPwd}
             onChange={(e) => setNewPwd(e.target.value)}
           />
-          <p className="text-[11px] text-muted opacity-70">{t("auth.hint")}</p>
+          <p className="text-[11px] text-muted">{t("auth.hint")}</p>
         </div>
         <Button
           variant="primary"
@@ -130,8 +131,9 @@ function ApiKeysCard() {
       <div className="space-y-3">
         <div className="flex items-end gap-3 flex-wrap">
           <div className="flex-1 min-w-48 flex flex-col gap-1">
-            <label className="text-xs text-muted font-medium">{t("apiKeys.name")}</label>
+            <label htmlFor="access-key-name" className="text-xs text-muted font-medium">{t("apiKeys.name")}</label>
             <Input
+              id="access-key-name"
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder={t("apiKeys.namePlaceholder")}

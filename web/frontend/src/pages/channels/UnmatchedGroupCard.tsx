@@ -1,8 +1,8 @@
 import { Suspense } from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronDown, Power, Settings2 } from "lucide-react";
+import { Power, Settings2 } from "lucide-react";
 import type { ConfigMetaItem, ConfigValues } from "@/lib/types";
-import { StatusDot } from "@/components/common/StatusDot";
+import { ChannelCardHeader } from "./ChannelCardHeader";
 import { cn } from "@/lib/utils";
 import { ConfigField } from "./ConfigField";
 import { CHANNEL_LOGIN_COMPONENTS, CHANNEL_PANEL_COMPONENTS, CHANNEL_SETTINGS_COMPONENTS, type ChannelSettingsProps } from "@/lib/channel-plugins";
@@ -38,27 +38,12 @@ export function UnmatchedGroupCard({
   const PluginPanel = CHANNEL_PANEL_COMPONENTS[channelKey];
   const PluginSettings = CHANNEL_SETTINGS_COMPONENTS[channelKey];
   return (
-    <div className={cn(
-      "rounded-xl border transition-colors bg-card",
-      isOpen ? "border-accent shadow-[0_0_0_2px_var(--bg),0_0_0_4px_var(--ring)]"
-             : "border-border hover:border-border-strong",
-    )}>
-      <div className="flex flex-wrap items-center justify-between gap-3 p-4">
-        <button type="button" aria-expanded={isOpen} onClick={onToggleExpand} className="flex min-w-0 flex-1 items-center gap-3 text-left">
-          <ChevronDown size={16} className={cn("text-muted transition-transform", isOpen && "rotate-180")} />
-          <StatusDot status="offline" />
-          <div>
-            <span className="text-sm font-medium text-heading">{t(`config:sections.adapter/${channelKey}`, { defaultValue: channelKey })}</span>
-            <span className="ml-2 text-[11px] px-2 py-0.5 rounded-full bg-secondary text-muted border border-border">
-              {t("notEnabled")}
-            </span>
-          </div>
-          <span className="text-[11px] text-muted flex items-center gap-1">
-            <Settings2 size={12} /> {t("nConfigItems", { count: configs.length })}
-          </span>
-        </button>
-        <div className="flex flex-wrap items-center gap-2">
-          {PluginLogin && (
+    <article className={cn("resource-card", isOpen && "col-span-full")}>
+      <div>
+        <ChannelCardHeader channelKey={channelKey} name={t(`config:sections.adapter/${channelKey}`, { defaultValue: channelKey })}
+          status="stopped" statusLabel={t("notEnabled")} count={configs.length} open={isOpen} onOpen={onToggleExpand} />
+        <div className="channel-card-actions">
+          {isOpen && PluginLogin && (
             <Suspense fallback={null}>
               <PluginLogin compact />
             </Suspense>
@@ -94,6 +79,6 @@ export function UnmatchedGroupCard({
           </div>}
         </div>
       )}
-    </div>
+    </article>
   );
 }

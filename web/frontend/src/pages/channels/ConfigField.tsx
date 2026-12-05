@@ -19,8 +19,8 @@ export function ConfigField({ meta, prefix, value, onChange }: {
   const text = String(value ?? "");
   return <div className="min-w-0 space-y-2">
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-      <label htmlFor={id} className="text-xs font-medium text-heading">{label}</label>
-      <span className="text-[10px] font-mono text-muted">{shortKey}</span>
+      <label htmlFor={id} className="wrap-anywhere text-sm font-medium text-heading">{label}</label>
+      <span className="wrap-anywhere text-[11px] font-mono text-muted">{shortKey}</span>
     </div>
     <ConfigSource item={meta} />
     {meta.related_key && <ConfigLink target="_blank" rel="noreferrer" config={{ key: meta.related_key }}>{t("config:relatedSetting")}</ConfigLink>}

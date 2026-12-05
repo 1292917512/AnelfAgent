@@ -601,6 +601,28 @@ test("audio overview loads recordings on demand and shows probe errors", async (
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
+test("tag pagination searches the full directory and restores the first page when cleared", async ({ page }) => {
+  const tags = Array.from({ length: 25 }, (_, index) => ({
+    name: "tag-" + index, description: "", builtin: true, sources: ["tool"], message_key: false,
+    tool_count: 1, tools: ["tool-" + index],
+  }));
+  await page.route("**/api/tags/unified", route => route.fulfill({ json: tags }));
+  await page.goto("/webui/tags");
+  const cards = page.locator("main article");
+  const search = page.getByRole("textbox", { name: "Search tags, descriptions or linked tools…" });
+  await expect(cards).toHaveCount(18);
+  await search.fill("tool-24");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toContainText("tag-24");
+  await search.clear();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(cards).toHaveCount(7);
+  await search.fill("tool-0");
+  await search.clear();
+  await expect(cards).toHaveCount(18);
+  await expect(cards.first()).toContainText("tag-0");
+});
+
 test("tag purposes link to tools and retrieval failures stay visible", async ({ page }, info) => {
   await page.route("**/api/tags/unified", (route) => route.fulfill({ json: [
     { name: "speaker_scope", description: "Speaker identity and conversation origin", builtin: true, sources: ["message"], message_key: true, tool_count: 0, tools: [] },

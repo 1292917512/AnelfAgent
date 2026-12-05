@@ -9,6 +9,8 @@
   "db": {
     "notCreated": "未创建",
     "tables": "张表",
+    "tableDirectory": "数据表",
+    "findTable": "查找数据表",
     "showShadow": "影子表",
     "noTables": "暂无数据表",
     "noDatabase": "暂无可用数据库",

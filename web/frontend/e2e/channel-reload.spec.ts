@@ -1,6 +1,25 @@
 import AxeBuilder from "@axe-core/playwright";
 import { test, expect } from "./fixtures";
 
+test("channel APIs fit a narrow drawer and return focus to the channel directory", async ({ page, isMobile }) => {
+  if (isMobile) await page.setViewportSize({ width: 320, height: 568 });
+  const tool = "read_channel_metadata_and_permissions_for_the_selected_workspace";
+  await page.route("**/api/adapters/telegram/tools", route => route.fulfill({ json: {
+    ready: true, running: true, tools: [{ name: tool, description: "", common: true, sensitive: false, enabled: true, globally_enabled: true,
+      params: [{ name: "include_history", type: "boolean", required: false, description: "" }] }],
+  } }));
+  await page.goto("/webui/channels");
+  const trigger = page.getByRole("button", { name: "APIs", exact: true });
+  await trigger.click();
+  const drawer = page.getByRole("dialog", { name: "Telegram APIs" });
+  await expect(drawer.getByRole("switch", { name: "Enable " + tool + " on this channel" })).toBeChecked();
+  await drawer.getByRole("button", { name: "Test", exact: true }).click();
+  await drawer.getByRole("combobox", { name: "include_history" }).selectOption("true");
+  expect(await drawer.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().width <= innerWidth)).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+});
+
 test("stopping a channel refreshes its startup switch without changing context injection", async ({ page }) => {
   let enabled = true;
   await page.route("**/api/adapters/", (route) => route.fulfill({ json: { ready: true, adapters: [{
@@ -17,12 +36,19 @@ test("stopping a channel refreshes its startup switch without changing context i
     enabled = false;
     return route.fulfill({ json: { status: "ok" } });
   });
-  await page.goto("/webui/channels?channel=http_api");
+  await page.goto("/webui/channels");
+  const search = page.getByRole("searchbox", { name: "Search channels" });
+  await search.fill("http");
+  await page.getByRole("button", { name: /HTTP\/HTTPS API.*Running/ }).click();
+  await expect(page).toHaveURL(/channel=http_api/);
   const startup = page.getByRole("switch", { name: "Start channel" });
   await expect(startup).toBeChecked();
   await page.getByRole("button", { name: "Stop", exact: true }).click();
   await expect(startup).not.toBeChecked();
   await expect(page.getByRole("switch", { name: "Inject context" })).toBeChecked();
+  await page.getByRole("button", { name: "Back to channels" }).click();
+  await expect(search).toHaveValue("http");
+  await expect(page.getByRole("button", { name: /HTTP\/HTTPS API.*Stopped/ })).toBeFocused();
 });
 
 test("channel reload preserves filters and drafts, serializes actions and reports partial failures", async ({ page, isMobile }, info) => {
@@ -68,7 +94,8 @@ test("channel reload preserves filters and drafts, serializes actions and report
   release();
   await expect(page.getByText("Connected 2", { exact: true })).toBeVisible();
   await expect(reload).toBeEnabled();
-  await expect(page.getByRole("searchbox")).toHaveValue("telegram");
+  await expect(page).toHaveURL(/channel=telegram/);
+  await expect(page.getByRole("heading", { name: "Telegram", exact: true })).toBeVisible();
   await expect(field).toHaveValue("abcd****5678");
   expect(allCalls).toBe(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

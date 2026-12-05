@@ -5,6 +5,15 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+/** 只移动当前列表的横向滚动位置，保留页面纵向阅读位置。 */
+export function revealHorizontalItem(container: HTMLElement, item: HTMLElement) {
+  if (container.scrollWidth <= container.clientWidth) return;
+  const bounds = container.getBoundingClientRect();
+  const selected = item.getBoundingClientRect();
+  if (selected.left < bounds.left) container.scrollLeft += selected.left - bounds.left;
+  else if (selected.right > bounds.right) container.scrollLeft += selected.right - bounds.right;
+}
+
 /** 字节数格式化 */
 export function formatSize(bytes: number): string {
   if (bytes >= 1 << 30) return `${(bytes / (1 << 30)).toFixed(2)} GB`;

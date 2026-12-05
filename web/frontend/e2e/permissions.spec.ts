@@ -22,8 +22,12 @@ test("permissions use AI review and show real audit fields without human actions
   await expect(pattern).toHaveValue("update_entity_config");
   await expect(page.getByRole("combobox", { name: "Rule effect" })).toHaveValue("ask");
   await pattern.fill("update_entity_config*");
+  const users = page.getByRole("textbox", { name: "Users" });
+  await users.pressSequentially("alice, bob");
+  await expect(users).toHaveValue("alice, bob");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+  expect(rules[0]?.users).toEqual(["alice", "bob"]);
   await expect(pattern).toHaveValue("update_entity_config*");
   await page.getByRole("tab", { name: "History" }).click();
   const record = page.getByRole("button", { name: /update_entity_config/ });

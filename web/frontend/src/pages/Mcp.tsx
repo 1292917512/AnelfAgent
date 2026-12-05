@@ -1,10 +1,13 @@
+import { lazy } from "react";
+import { TabContent } from "@/components/common/TabContent";
 import { useRouteTab } from "@/hooks/useRouteTab";
 import { useTranslation } from "react-i18next";
 import { Plug, Server, FileJson } from "lucide-react";
 import { TabBar, type TabItem } from "@/components/common/TabBar";
 import { PageContainer, PageHeader } from "@/components/common/PageContainer";
 import { ServersPanel } from "@/pages/mcp/ServersPanel";
-import { JsonConfigPanel } from "@/pages/mcp/JsonConfigPanel";
+
+const JsonConfigPanel = lazy(() => import("@/pages/mcp/JsonConfigPanel").then(m => ({ default: m.JsonConfigPanel })));
 
 type McpTab = "servers" | "json";
 
@@ -25,10 +28,10 @@ export default function Mcp() {
         subtitle={t("mcp:subtitle")}
       />
       <TabBar tabs={TABS} activeTab={tab} onChange={setTab} />
-      <div className="mt-4">
+      <TabContent active={tab}>
         {tab === "servers" && <ServersPanel />}
         {tab === "json" && <JsonConfigPanel />}
-      </div>
+      </TabContent>
     </PageContainer>
   );
 }

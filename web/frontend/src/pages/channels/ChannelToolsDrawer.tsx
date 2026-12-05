@@ -1,10 +1,12 @@
 import { Select } from "@/components/ui/Select";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { adaptersApi, apiErrorMessage } from "@/lib/api";
 import type { ChannelToolInfo, ChannelToolTestResult, ConfigValues } from "@/lib/types";
 import { Drawer } from "@/components/common/Drawer";
+import { QueryError } from "@/components/common/AsyncState";
+import { useDialogSession } from "@/hooks/useDialogSession";
 import { Badge, Button, Input, LoadingBlock, Switch, toast } from "@/components/ui";
 import { cn } from "@/lib/utils";
 import { FlaskConical, Play, Share2, ShieldAlert, Wrench } from "lucide-react";
@@ -15,7 +17,7 @@ export interface ChannelToolsTarget {
 }
 
 interface ChannelToolsDrawerProps {
-  channel: ChannelToolsTarget | null;
+  channel: ChannelToolsTarget;
   onClose: () => void;
   /** 跳转到「接口测试」标签页（健康检查 / 发送测试） */
   onGoTest: (key: string) => void;
@@ -25,12 +27,13 @@ interface ChannelToolsDrawerProps {
 export function ChannelToolsDrawer({ channel, onClose, onGoTest }: ChannelToolsDrawerProps) {
   const { t } = useTranslation("channels");
   const queryClient = useQueryClient();
-  const key = channel?.key ?? "";
+  const key = channel.key;
+  const session = useDialogSession(onClose);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["channelTools", key],
     queryFn: () => adaptersApi.channelTools(key).then((r) => r.data),
-    enabled: !!key,
+    throwOnError: false,
   });
 
   const toggleMut = useMutation({
@@ -45,18 +48,20 @@ export function ChannelToolsDrawer({ channel, onClose, onGoTest }: ChannelToolsD
 
   return (
     <Drawer
-      open={!!channel}
-      onClose={onClose}
+      {...session.surfaceProps}
+      onClose={session.close}
       width="max-w-xl"
-      title={channel ? t("tools.title", { name: channel.name }) : ""}
+      title={t("tools.title", { name: channel.name })}
       footer={
-        <Button variant="secondary" size="sm" onClick={() => channel && onGoTest(channel.key)}>
+        <Button variant="secondary" size="sm" onClick={() => onGoTest(channel.key)}>
           <FlaskConical size={14} /> {t("tools.goTest")}
         </Button>
       }
     >
       {isLoading ? (
         <LoadingBlock />
+      ) : error ? (
+        <QueryError compact error={error} retry={() => void refetch()} />
       ) : !data?.running ? (
         <p className="text-sm text-muted">{t("tools.notRunning")}</p>
       ) : tools.length === 0 ? (
@@ -67,6 +72,7 @@ export function ChannelToolsDrawer({ channel, onClose, onGoTest }: ChannelToolsD
             title={t("tools.common")}
             hint={t("tools.commonHint")}
             tools={commonTools}
+            busy={toggleMut.isPending}
             channelKey={key}
             onToggle={(name) => toggleMut.mutate(name)}
           />
@@ -74,6 +80,7 @@ export function ChannelToolsDrawer({ channel, onClose, onGoTest }: ChannelToolsD
             title={t("tools.specific")}
             hint={t("tools.specificHint")}
             tools={specificTools}
+            busy={toggleMut.isPending}
             channelKey={key}
             onToggle={(name) => toggleMut.mutate(name)}
           />
@@ -87,12 +94,14 @@ function ToolSection({
   title,
   hint,
   tools,
+  busy,
   channelKey,
   onToggle,
 }: {
   title: string;
   hint: string;
   tools: ChannelToolInfo[];
+  busy: boolean;
   channelKey: string;
   onToggle: (name: string) => void;
 }) {
@@ -105,7 +114,7 @@ function ToolSection({
       </div>
       <div className="space-y-2">
         {tools.map((tool) => (
-          <ToolRow key={tool.name} tool={tool} channelKey={channelKey} onToggle={onToggle} />
+          <ToolRow key={tool.name} tool={tool} channelKey={channelKey} busy={busy} onToggle={onToggle} />
         ))}
       </div>
     </section>
@@ -115,10 +124,12 @@ function ToolSection({
 function ToolRow({
   tool,
   channelKey,
+  busy,
   onToggle,
 }: {
   tool: ChannelToolInfo;
   channelKey: string;
+  busy: boolean;
   onToggle: (name: string) => void;
 }) {
   const { t } = useTranslation("channels");
@@ -126,10 +137,10 @@ function ToolRow({
 
   return (
     <div className="rounded-md border border-border bg-panel px-3 py-2.5">
-      <div className="flex items-center gap-2">
-        <div className="min-w-0 flex-1">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+        <div className="min-w-0 basis-full sm:flex-1">
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-[13px] font-mono font-medium text-heading">{tool.name}</span>
+            <span className="wrap-anywhere text-sm font-mono font-medium text-heading">{tool.name}</span>
             {tool.common && (
               <Badge variant="accent" className="gap-0.5">
                 <Share2 size={10} /> {t("tools.sharedBadge")}
@@ -148,12 +159,13 @@ function ToolRow({
             <p className="text-[11px] text-muted mt-0.5 break-all">{tool.description}</p>
           )}
         </div>
-        <Button variant="ghost" size="sm" onClick={() => setTesting((v) => !v)}>
+        <Button variant="ghost" size="sm" aria-expanded={testing} onClick={() => setTesting((v) => !v)}>
           <Wrench size={13} /> {t("tools.test")}
         </Button>
         <Switch
           checked={tool.enabled}
-          disabled={!tool.globally_enabled}
+          label={t("tools.toggleNamed", { name: tool.name })}
+          disabled={!tool.globally_enabled || busy}
           onChange={() => onToggle(tool.name)}
         />
       </div>
@@ -164,6 +176,7 @@ function ToolRow({
 
 function ToolTestForm({ channelKey, tool }: { channelKey: string; tool: ChannelToolInfo }) {
   const { t } = useTranslation("channels");
+  const id = useId();
   // 公共能力的 channel_id 由后端按当前频道自动注入，无需手填
   const params = tool.params.filter((p) => p.name !== "channel_id");
   const [values, setValues] = useState<Record<string, string>>({});
@@ -174,7 +187,7 @@ function ToolTestForm({ channelKey, tool }: { channelKey: string; tool: ChannelT
       adaptersApi.testChannelTool(channelKey, tool.name, args).then((r) => r.data),
     onSuccess: setResult,
     onError: (e) =>
-      setResult({ ready: true, success: false, error: apiErrorMessage(e, "request failed") }),
+      setResult({ ready: true, success: false, error: apiErrorMessage(e, t("common:requestFailed")) }),
   });
 
   const missingRequired = params.some(
@@ -218,17 +231,18 @@ function ToolTestForm({ channelKey, tool }: { channelKey: string; tool: ChannelT
         <p className="text-[11px] text-muted">{t("tools.noParams")}</p>
       )}
       {params.map((p) => (
-        <div key={p.name} className="flex items-center gap-2">
-          <label className="w-32 shrink-0 text-[11px] text-muted">
+        <div key={p.name} className="grid min-w-0 gap-1.5 sm:grid-cols-[minmax(0,9rem)_minmax(0,1fr)] sm:items-center">
+          <label htmlFor={id + p.name} className="wrap-anywhere text-xs text-muted">
             <span className="font-mono text-foreground">{p.name}</span>
             {p.required && <span className="text-danger ml-0.5">*</span>}
-            {p.description && <span className="block opacity-70 truncate">{p.description}</span>}
+            {p.description && <span className="block">{p.description}</span>}
           </label>
           {p.type === "boolean" ? (
             <Select
+              id={id + p.name}
               value={values[p.name] ?? ""}
               onChange={(e) => setValues((prev) => ({ ...prev, [p.name]: e.target.value }))}
-              className="flex-1"
+              className="w-full"
             >
               <option value="">{t("tools.unset")}</option>
               <option value="true">true</option>
@@ -236,11 +250,12 @@ function ToolTestForm({ channelKey, tool }: { channelKey: string; tool: ChannelT
             </Select>
           ) : (
             <Input
+              id={id + p.name}
               type={p.type === "integer" || p.type === "number" ? "number" : "text"}
               value={values[p.name] ?? ""}
               onChange={(e) => setValues((prev) => ({ ...prev, [p.name]: e.target.value }))}
               placeholder={p.type}
-              className="flex-1 h-8 text-xs"
+              className="w-full"
             />
           )}
         </div>

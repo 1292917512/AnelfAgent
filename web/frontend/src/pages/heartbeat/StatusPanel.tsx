@@ -106,7 +106,7 @@ export function StatusPanel() {
         <button
           onClick={() => triggerMut.mutate()}
           disabled={triggerMut.isPending || !isRunning}
-          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-accent text-white hover:opacity-90 disabled:opacity-50 transition-[color,background-color,border-color,box-shadow,opacity]"
+          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-accent text-accent-foreground hover:opacity-90 disabled:opacity-50 transition-[color,background-color,border-color,box-shadow,opacity]"
         >
           <Zap size={13} /> {triggerMut.isPending ? t("status.triggering") : t("status.triggerHeartbeat")}
         </button>
@@ -126,7 +126,7 @@ export function StatusPanel() {
                   key={s.task_name}
                   className={cn(
                     "flex items-center gap-3 p-2.5 rounded-md border border-border",
-                    isDisabled ? "opacity-50 bg-bg" : "bg-elevated",
+                    isDisabled ? "bg-panel" : "bg-elevated",
                   )}
                 >
                   <span className={cn("w-1.5 h-1.5 rounded-full flex-shrink-0", isDisabled ? "bg-[var(--muted)]" : "bg-ok")} />
@@ -136,10 +136,10 @@ export function StatusPanel() {
                       <span className="text-sm font-medium text-heading truncate">{displayName}</span>
                       <span className={cn(
                         "text-[10px] px-1.5 py-0.5 rounded-full",
-                        s.mode === "heartbeat" ? "bg-blue-500/10 text-blue-500" :
-                        s.mode === "scheduled" ? "bg-amber-500/10 text-amber-500" :
-                        s.mode === "idle" ? "bg-emerald-500/10 text-emerald-500" :
-                        "bg-gray-500/10 text-gray-400",
+                        s.mode === "heartbeat" ? "bg-accent-subtle text-accent" :
+                        s.mode === "scheduled" ? "bg-warn-subtle text-warn" :
+                        s.mode === "idle" ? "bg-ok-subtle text-ok" :
+                        "bg-secondary text-muted",
                       )}>
                         {t(`schedule.mode${s.mode.charAt(0).toUpperCase()}${s.mode.slice(1)}`)}
                       </span>
@@ -225,7 +225,7 @@ export function StatusPanel() {
         ) : logLines.length === 0 ? (
           <p className="text-sm text-muted">{t("status.noLog")}</p>
         ) : (
-          <div className="space-y-2 max-h-[360px] overflow-y-auto">
+          <div role="region" aria-label={t("status.recentLog")} tabIndex={0} className="space-y-2 max-h-[360px] overflow-y-auto">
             {logLines.map((block, i) => {
               const lines = block.split("\n").filter((l) => l.trim());
               const header = lines[0]?.replace(/^#+\s*/, "").trim() ?? "";

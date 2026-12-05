@@ -2,12 +2,12 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/Button";
-import { cn } from "@/lib/utils";
+import { cn, revealHorizontalItem } from "@/lib/utils";
 
 /** 横向标签容器：选中项可见、滚轮导航与溢出提示共用一个实现。 */
-export function TabStrip({ activeKey, children, className, contentClassName, role, label }: {
+export function TabStrip({ activeKey, children, className, contentClassName, role, label, overflowAction }: {
   activeKey: string; children: ReactNode; className?: string; contentClassName?: string;
-  role?: "tablist" | "group"; label?: string;
+  role?: "tablist" | "group"; label?: string; overflowAction?: ReactNode;
 }) {
   const { t } = useTranslation("common");
   const frame = useRef<HTMLDivElement>(null);
@@ -28,12 +28,7 @@ export function TabStrip({ activeKey, children, className, contentClassName, rol
     };
     const reveal = () => {
       const tab = strip.querySelector<HTMLElement>('[aria-selected="true"], [aria-pressed="true"]');
-      if (tab) {
-        const bounds = container.getBoundingClientRect();
-        const selected = tab.getBoundingClientRect();
-        if (selected.left < bounds.left) container.scrollLeft += selected.left - bounds.left;
-        else if (selected.right > bounds.right) container.scrollLeft += selected.right - bounds.right;
-      }
+      if (tab) revealHorizontalItem(container, tab);
       measure();
     };
     const wheel = (event: WheelEvent) => {
@@ -68,5 +63,6 @@ export function TabStrip({ activeKey, children, className, contentClassName, rol
       <div ref={content} className={cn("flex w-max min-w-full items-center gap-1", contentClassName)}>{children}</div>
     </div>
     {overflow && <Button variant="ghost" size="icon" className="h-9 w-9 shrink-0" title={t("scrollTabsRight")} disabled={edges.end} onClick={() => scroll(1)}><ChevronRight size={16} /></Button>}
+    {overflow && overflowAction}
   </div>;
 }

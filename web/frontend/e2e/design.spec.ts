@@ -51,6 +51,12 @@ test("overflowing memory tabs stay reachable by arrows, wheel, touch and keyboar
   });
   await expect(previous).toBeDisabled();
   await expect(next).toBeEnabled();
+  const chooser = page.getByRole("combobox", { name: "Choose a tab" });
+  await chooser.selectOption("conv");
+  await expect(strip.getByRole("tab", { name: "Conversations" })).toHaveAttribute("aria-selected", "true");
+  await expect(page).toHaveURL(/tab=conv/);
+  await chooser.selectOption("overview");
+  await expect(previous).toBeDisabled();
   if (isMobile) {
     const bounds = await strip.boundingBox();
     if (!bounds) throw new Error("Tab strip is missing");
@@ -100,6 +106,7 @@ test("overflowing memory tabs stay reachable by arrows, wheel, touch and keyboar
   // unrelated container constraint to exercise the no-overflow tab state.
   await page.locator(".page-container").evaluate(element => { element.style.maxWidth = "none"; });
   await expect(next).toBeHidden();
+  await expect(chooser).toBeHidden();
   await page.setViewportSize({ width: 360, height: 800 });
   await expect(next).toBeDisabled();
   await expect.poll(selectedIsVisible).toBe(true);
@@ -201,7 +208,16 @@ test("navigation and appearance remain discoverable on a small screen", async ({
   if (isMobile) await page.getByRole("button", { name: "More", exact: true }).click();
   else await page.getByRole("button", { name: "Expand sidebar", exact: true }).click();
   const sidebar = page.locator(".app-sidebar");
-  await expect(sidebar.getByRole("textbox")).toHaveCount(0);
+  if (isMobile) {
+    const search = sidebar.getByRole("searchbox", { name: "Find a page" });
+    await search.fill("/plugins");
+    await expect(sidebar.getByRole("link")).toHaveCount(1);
+    await expect(sidebar.getByRole("link")).toHaveAttribute("href", "/webui/plugins");
+    await search.fill("no_such_page");
+    await expect(sidebar.getByRole("status")).toHaveText("No matching results");
+    await sidebar.getByRole("button", { name: "Clear filters" }).click();
+    await expect(search).toBeFocused();
+  }
   const contextLink = sidebar.getByRole("link", { name: "Context", exact: true });
   await expect(contextLink).toBeVisible();
   await sidebar.getByRole("button", { name: "Pin Context", exact: true }).press("Enter");

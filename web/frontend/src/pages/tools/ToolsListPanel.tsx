@@ -1,6 +1,6 @@
 import { Select } from "@/components/ui/Select";
 import { PopoverContent } from "@/components/ui/PopoverContent";
-import { useDeferredValue, useMemo, useState } from "react";
+import { lazy, Suspense, useDeferredValue, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -9,9 +9,9 @@ import * as Popover from "@radix-ui/react-popover";
 import { tagsApi, toolsApi } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { Button, Input } from "@/components/ui";
-import { AsyncState, QueryError } from "@/components/common/AsyncState";
+import { AsyncState, PageSkeleton, QueryError } from "@/components/common/AsyncState";
 import { ToolGroupCard } from "./ToolGroupCard";
-import { ToolEditModal } from "./ToolEditModal";
+import { PagedList } from "@/components/common/PagedList";
 import type { ToolGroup, ToolOriginKind } from "@/lib/types";
 import type { EditState } from "./types";
 import { refreshToolCatalog, useEntityReload } from "./useEntityReload";
@@ -19,6 +19,7 @@ import { ToolSources } from "./ToolSources";
 import { TOOL_ORIGINS } from "./catalog";
 import { useSearchParamUpdates } from "@/hooks/useSearchParamUpdates";
 
+const ToolEditModal = lazy(() => import("./ToolEditModal").then(m => ({ default: m.ToolEditModal })));
 const EMPTY_GROUPS: ToolGroup[] = [];
 
 /** 可恢复筛选的工具目录，启停操作串行提交并同步相关视图。 */
@@ -35,21 +36,23 @@ export function ToolsListPanel() {
   const requestedStatus = params.get("status");
   const status = requestedStatus === "enabled" || requestedStatus === "disabled" ? requestedStatus : "all";
   const tags = useMemo(() => [...new Set(params.getAll("tag").filter(Boolean))], [params]);
+  const [tagsOpen, setTagsOpen] = useState(false);
   const [tagSearch, setTagSearch] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState<EditState | null>(null);
   const updateFilter = (key: string, values: string[]) => updateParams((next) => {
+    next.delete("page");
     next.delete(key);
     values.filter(Boolean).forEach((value) => next.append(key, value));
   });
   const resetFilters = () => {
     setSearch("");
     updateParams((next) => {
-      ["q", "status", "tag", "origin"].forEach((key) => next.delete(key));
+      ["q", "status", "tag", "origin", "page"].forEach((key) => next.delete(key));
     });
   };
   const query = useQuery({ queryKey: ["tools-grouped"], queryFn: () => toolsApi.grouped().then((r) => r.data), refetchInterval: 10000, throwOnError: false });
-  const tagQuery = useQuery({ queryKey: ["tool-tags"], queryFn: () => tagsApi.toolTags().then((r) => r.data), throwOnError: false });
+  const tagQuery = useQuery({ queryKey: ["tool-tags"], enabled: tagsOpen, queryFn: () => tagsApi.toolTags().then((r) => r.data), throwOnError: false });
   const refresh = () => refreshToolCatalog(client);
   const toggle = useMutation({
     mutationFn: ({ name, group }: { name: string; group: boolean }) => group ? toolsApi.toggleGroup(name) : toolsApi.toggle(name),
@@ -74,6 +77,7 @@ export function ToolsListPanel() {
       const groupText = [group.group, group.description, t(`groups.${group.group}`, { defaultValue: group.group })].join(" ");
       const tools = group.tools.filter((tool) => {
         if ((origin !== "all" && tool.origin?.kind !== origin) || (status !== "all" && tool.enabled !== (status === "enabled")) || !tags.every((tag) => tool.tags.includes(tag))) return false;
+        if (!terms.length) return true;
         const text = [groupText, tool.name, tool.description, tool.source, tool.origin?.module ?? "", ...tool.tags].join(" ").toLocaleLowerCase();
         return terms.every((term) => text.includes(term));
       });
@@ -102,7 +106,7 @@ export function ToolsListPanel() {
       <Select aria-label={t("statusFilter")} value={status} onChange={(event) => updateFilter("status", event.target.value === "all" ? [] : [event.target.value])} >
         <option value="all">{t("statusAll")}</option><option value="enabled">{t("statusEnabled")}</option><option value="disabled">{t("statusDisabled")}</option>
       </Select>
-      <Popover.Root><Popover.Trigger asChild><Button aria-label={t("filterTags")}><SlidersHorizontal size={16} />{t("filterTags")}{tags.length > 0 && <span>{tags.length}</span>}</Button></Popover.Trigger>
+      <Popover.Root open={tagsOpen} onOpenChange={setTagsOpen}><Popover.Trigger asChild><Button aria-label={t("filterTags")}><SlidersHorizontal size={16} />{t("filterTags")}{tags.length > 0 && <span>{tags.length}</span>}</Button></Popover.Trigger>
         <PopoverContent align="end" className="filter-popover w-80 p-3">
           <Input aria-label={t("searchTags")} placeholder={t("searchTags")} value={tagSearch} onChange={(event) => setTagSearch(event.target.value)} />
           {tagQuery.error ? <QueryError compact error={tagQuery.error} retry={() => void tagQuery.refetch()} /> : <div className="mt-3 flex max-h-64 flex-wrap gap-2 overflow-y-auto">
@@ -120,17 +124,20 @@ export function ToolsListPanel() {
     </div>
     <AsyncState pending={query.isPending} error={!query.data ? query.error : undefined} retry={() => void query.refetch()}>
       {query.error && <QueryError compact error={query.error} retry={() => void query.refetch()} />}
-      {filtered.length ? <div className="space-y-3">{filtered.map((group) => <ToolGroupCard key={group.group} group={group}
-        isOpen={expanded[group.group] ?? expandMatches} busy={busy}
-        reloading={reload.isPending && reload.variables === group.reload_module}
-        onReload={(module) => reload.mutate(module)}
-        onToggle={() => setExpanded((current) => ({ ...current, [group.group]: !(current[group.group] ?? expandMatches) }))}
-        onToggleGroup={() => toggle.mutate({ name: group.group, group: true })}
-        onToggleTool={(name) => toggle.mutate({ name, group: false })}
-        onEditTool={(tool) => { save.reset(); setEditing({ name: tool.name, tags: [...tool.tags], description: tool.description }); }}
-        onOpenEntity={(groupName) => navigate(`/entities/${encodeURIComponent(groupName)}${params.size ? `?catalog=${encodeURIComponent(params.toString())}` : ""}`)} />)}</div>
+      {filtered.length ? <PagedList items={filtered} pageSize={12} page={Number(params.get("page") ?? 1)}
+        onPage={page => updateParams(next => { if (page > 1) next.set("page", String(page)); else next.delete("page"); })}>
+        {visible => <div className="space-y-3">{visible.map((group) => <ToolGroupCard key={group.group} group={group}
+            isOpen={expanded[group.group] ?? expandMatches} busy={busy}
+            reloading={reload.isPending && reload.variables === group.reload_module}
+            onReload={(module) => reload.mutate(module)}
+            onToggle={() => setExpanded((current) => ({ ...current, [group.group]: !(current[group.group] ?? expandMatches) }))}
+            onToggleGroup={() => toggle.mutate({ name: group.group, group: true })}
+            onToggleTool={(name) => toggle.mutate({ name, group: false })}
+            onEditTool={(tool) => { save.reset(); setEditing({ name: tool.name, tags: [...tool.tags], description: tool.description }); }}
+            onOpenEntity={(groupName) => navigate(`/entities/${encodeURIComponent(groupName)}${params.size ? `?catalog=${encodeURIComponent(params.toString())}` : ""}`)} />)}</div>}
+      </PagedList>
         : <p className="rounded-xl border border-dashed border-border py-12 text-center text-sm text-muted">{t(activeFilters ? "noMatch" : "noTools")}</p>}
     </AsyncState>
-    {editing && <ToolEditModal editing={editing} onChange={setEditing} onClose={() => setEditing(null)} onSave={(onSaved) => save.mutate(editing, { onSuccess: onSaved })} isPending={save.isPending} error={save.error} />}
+    {editing && <Suspense fallback={<PageSkeleton />}><ToolEditModal editing={editing} onChange={setEditing} onClose={() => setEditing(null)} onSave={(onSaved) => save.mutate(editing, { onSuccess: onSaved })} isPending={save.isPending} error={save.error} /></Suspense>}
   </div>;
 }

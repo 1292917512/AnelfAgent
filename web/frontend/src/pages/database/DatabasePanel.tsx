@@ -3,16 +3,16 @@ import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { connectionApi, databaseApi } from "@/lib/api";
 import type { DbConnection, DbInfo } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { useSearchParams } from "react-router-dom";
+import { useRouteTab } from "@/hooks/useRouteTab";
+import { TablePicker } from "./TablePicker";
 import { TabBar, type TabItem } from "@/components/common/TabBar";
 import { ConfirmDialog, LoadingBlock, toast } from "@/components/ui";
 import {
   Eye,
   FileCode2,
   HardDrive,
-  Lock,
   Plus,
-  Table2,
   TerminalSquare,
 } from "lucide-react";
 import { RowsPanel } from "./RowsPanel";
@@ -29,9 +29,9 @@ type SubTab = "rows" | "schema" | "query";
 export function DatabasePanel() {
   const { t } = useTranslation("data");
   const queryClient = useQueryClient();
-  const [dbId, setDbId] = useState<string | null>(null);
-  const [table, setTable] = useState<string | null>(null);
-  const [subTab, setSubTab] = useState<SubTab>("rows");
+  const [params, setParams] = useSearchParams();
+  const dbId = params.get("db");
+  const requestedTable = params.get("table");
   const [includeShadow, setIncludeShadow] = useState(false);
   const [connDialog, setConnDialog] = useState<{ open: boolean; conn: DbConnection | null }>({
     open: false,
@@ -65,16 +65,16 @@ export function DatabasePanel() {
   const localDbs = (databases ?? []).filter((d) => !d.external);
   const extDbs = (databases ?? []).filter((d) => d.external);
 
-  const activeDb = dbId ?? localDbs.find((d) => d.exists)?.id ?? null;
+  const activeDb = databases?.find(db => db.id === dbId)?.id ?? localDbs.find(db => db.exists)?.id ?? null;
   const activeDbInfo = (databases ?? []).find((d) => d.id === activeDb) ?? null;
   const isExternal = activeDbInfo?.external ?? false;
   const canBrowse = !!activeDbInfo?.capabilities.includes("browse") && activeDbInfo.exists === true;
   const showHealth = !!activeDbInfo?.capabilities.includes("health") && activeDbInfo.exists === true;
 
-  const { data: tables, isLoading: tablesLoading } = useQuery({
+  const { data: tables, isLoading: tablesLoading, error: tablesError, refetch: refreshTables } = useQuery({
     queryKey: ["dbTables", activeDb, includeShadow],
     queryFn: () => databaseApi.tables(activeDb!, includeShadow).then((r) => r.data.items),
-    enabled: canBrowse,
+    enabled: canBrowse, throwOnError: false,
   });
 
   const SUB_TABS: TabItem<SubTab>[] = [
@@ -84,13 +84,30 @@ export function DatabasePanel() {
   ];
   const availableTabs = SUB_TABS.filter((tab) => tab.key !== "query" || activeDbInfo?.capabilities.includes("query"));
 
+  const [subTab, setSubTab] = useRouteTab(availableTabs.map(item => item.key), "rows", "view");
+  const table = tables?.find(item => item.name === requestedTable)?.name ?? null;
+  const selectDatabase = (id: string) => setParams(current => {
+    const next = new URLSearchParams(current);
+    next.set("db", id);
+    next.delete("table");
+    next.delete("view");
+    return next;
+  });
+  const selectTable = (name: string) => setParams(current => {
+    const next = new URLSearchParams(current);
+    if (activeDb) next.set("db", activeDb);
+    next.set("table", name);
+    if (next.get("view") === "query") next.delete("view");
+    return next;
+  });
+
   if (dbsLoading) return <LoadingBlock label={t("common:loading")} />;
 
   const renderDbCard = (d: DbInfo) => {
     const connId = d.external ? d.id.slice(4) : null;
     const connMeta = connId ? connections?.find((c) => c.id === connId) : null;
     return <DatabaseCard key={d.id} database={d} active={activeDb === d.id}
-      onSelect={() => { setDbId(d.id); setTable(null); }}
+      onSelect={() => selectDatabase(d.id)}
       onEdit={connMeta ? () => setConnDialog({ open: true, conn: connMeta }) : undefined}
       onDelete={connMeta ? () => setDeleteConnTarget(d) : undefined} />;
   };
@@ -101,13 +118,13 @@ export function DatabasePanel() {
         {t("db.loadFailed")} <button onClick={() => void refetch()} className="underline">{t("common:retry")}</button>
       </div>}
       {/* 左栏：库列表 + 表列表 */}
-      <div className="space-y-3">
+      <div className="min-w-0 space-y-3">
         {/* 本地库 */}
         <div className="space-y-2">
           <span className="text-xs font-semibold text-muted uppercase tracking-wider px-1">
             {t("db.localGroup")}
           </span>
-          {localDbs.map(renderDbCard)}
+          <div className="database-directory">{localDbs.map(renderDbCard)}</div>
         </div>
 
         {/* 外部连接 */}
@@ -126,55 +143,14 @@ export function DatabasePanel() {
           {extDbs.length === 0 ? (
             <p className="text-[11px] text-muted px-1">{t("conn.empty")}</p>
           ) : (
-            extDbs.map(renderDbCard)
+            <div className="database-directory">{extDbs.map(renderDbCard)}</div>
           )}
         </div>
 
         {/* 表列表 */}
-        {canBrowse && (
-          <div className="rounded-xl border border-border bg-card">
-            <div className="flex items-center justify-between px-3 py-2 border-b border-border">
-              <span className="text-xs font-semibold text-muted uppercase tracking-wider flex items-center gap-1.5">
-                <Table2 size={13} /> {t("db.tables")}
-              </span>
-              {!isExternal && (
-                <label className="flex items-center gap-1 text-[10px] text-muted cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={includeShadow}
-                    onChange={(e) => setIncludeShadow(e.target.checked)}
-                    className="accent-[var(--accent)]"
-                  />
-                  {t("db.showShadow")}
-                </label>
-              )}
-            </div>
-            <div className="max-h-[46vh] overflow-y-auto">
-              {tablesLoading ? (
-                <LoadingBlock label={t("common:loading")} />
-              ) : !tables || tables.length === 0 ? (
-                <p className="text-xs text-muted text-center py-4">{t("db.noTables")}</p>
-              ) : (
-                tables.map((tb) => (
-                  <button
-                    key={tb.name}
-                    onClick={() => setTable(tb.name)}
-                    className={cn(
-                      "w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors border-b border-border/40 last:border-0",
-                      table === tb.name ? "bg-accent-subtle text-accent" : "text-foreground hover:bg-hover",
-                    )}
-                  >
-                    <span className="font-mono truncate">{tb.name}</span>
-                    {tb.readonly && <Lock size={10} className="text-muted shrink-0" />}
-                    <span className="ml-auto text-[10px] text-muted shrink-0">
-                      {tb.row_count >= 0 ? tb.row_count : "?"}
-                    </span>
-                  </button>
-                ))
-              )}
-            </div>
-          </div>
-        )}
+        {canBrowse && <TablePicker key={activeDb} tables={tables ?? []} selected={table} onSelect={selectTable}
+          loading={tablesLoading} error={tablesError} retry={() => void refreshTables()}
+          showShadow={includeShadow} onShadow={isExternal ? undefined : setIncludeShadow} />}
       </div>
 
       {/* 右侧内容区 */}

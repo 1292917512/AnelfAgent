@@ -103,7 +103,14 @@ test("managed databases show separate engines and route recovery to their shared
   await page.screenshot({ path: info.outputPath("managed-databases.png") });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.getByRole("button", { name: /^Cognee SQLite/ }).click();
+  const findTable = page.getByRole("searchbox", { name: "Find a table" });
+  await findTable.fill("missing");
+  await expect(page.getByText("No matching results", { exact: true })).toBeVisible();
+  await findTable.fill("DOC");
   await page.getByRole("button", { name: /documents/ }).click();
+  await expect(page).toHaveURL(/[?&]table=documents(?:&|$)/);
+  expect(new URL(page.url()).searchParams.get("db")).toBe("cognee");
+  await page.reload();
   await expect(page.getByText("Retained source", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Insert row" })).toHaveCount(0);
   expect(forbiddenRequests).toEqual([]);

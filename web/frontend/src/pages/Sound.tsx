@@ -1,5 +1,5 @@
-import { lazy, Suspense } from "react";
-import { PageSkeleton } from "@/components/common/AsyncState";
+import { lazy } from "react";
+import { TabContent } from "@/components/common/TabContent";
 import { useRouteTab } from "@/hooks/useRouteTab";
 import { useTranslation } from "react-i18next";
 import { TabBar, type TabItem } from "@/components/common/TabBar";
@@ -40,16 +40,16 @@ export default function Sound() {
         subtitle={t("subtitle")}
       />
       <TabBar tabs={TABS} activeTab={tab} onChange={setTab} />
-      <Suspense fallback={<PageSkeleton />}>
-      {tab === "overview" && <AudioOverviewPanel />}
-      {tab === "presets" && <VoicePresetPanel />}
-      {tab === "generation" && <SoundGenerationPanel />}
-      {tab === "speakers" && <SpeakersPanel />}
-      {tab === "timeline" && <TimelinePanel />}
-      {tab === "transcripts" && <TranscriptsPanel />}
-      {tab === "identify" && <IdentifyPanel />}
-      {tab === "voice" && <VoiceSessionPanel />}
-      </Suspense>
+      <TabContent active={tab}>
+        {tab === "overview" && <AudioOverviewPanel />}
+        {tab === "presets" && <VoicePresetPanel />}
+        {tab === "generation" && <SoundGenerationPanel />}
+        {tab === "speakers" && <SpeakersPanel />}
+        {tab === "timeline" && <TimelinePanel />}
+        {tab === "transcripts" && <TranscriptsPanel />}
+        {tab === "identify" && <IdentifyPanel />}
+        {tab === "voice" && <VoiceSessionPanel />}
+      </TabContent>
     </PageContainer>
   );
 }

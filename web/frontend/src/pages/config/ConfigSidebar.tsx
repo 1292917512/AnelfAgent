@@ -86,7 +86,7 @@ export function ConfigSidebar({ tree, active, onSelect }: ConfigSidebarProps) {
                     <span className="truncate">
                       {t(`sections.${s.group}`, { defaultValue: s.group.split("/")[1] ?? s.group })}
                     </span>
-                    <span className="text-[11px] text-muted/70 font-mono">{s.items.length}</span>
+                    <span className="text-[11px] text-muted font-mono">{s.items.length}</span>
                   </button>
                 ))}
               </div>

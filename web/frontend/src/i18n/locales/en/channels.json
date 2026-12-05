@@ -6,6 +6,9 @@
     "approvals": "Permissions",
     "test": "API Test"
   },
+  "findChannel": "Search channels",
+  "channelList": "Back to channels",
+  "reloadHelp": "About channel reload",
   "savedOk": "Saved",
   "saveConfig": "Save Config",
   "runtimeNotReady": "Runtime not ready. Please start the backend service first.",
@@ -25,6 +28,7 @@
   "tools": {
     "title": "{{name}} APIs",
     "openTools": "APIs",
+    "toggleNamed": "Enable {{name}} on this channel",
     "common": "Shared Capabilities",
     "commonHint": "APIs shared across channels; toggles here only apply to this channel",
     "specific": "Channel-specific APIs",

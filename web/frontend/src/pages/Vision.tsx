@@ -1,5 +1,5 @@
-import { lazy, Suspense } from "react";
-import { PageSkeleton } from "@/components/common/AsyncState";
+import { lazy } from "react";
+import { TabContent } from "@/components/common/TabContent";
 import { useRouteTab } from "@/hooks/useRouteTab";
 import { useTranslation } from "react-i18next";
 import { TabBar, type TabItem } from "@/components/common/TabBar";
@@ -32,12 +32,12 @@ export default function Vision() {
         subtitle={t("subtitle")}
       />
       <TabBar tabs={TABS} activeTab={tab} onChange={setTab} />
-      <Suspense fallback={<PageSkeleton />}>
-      {tab === "overview" && <VisionOverviewPanel />}
-      {tab === "face" && <FacePanel />}
-      {tab === "capabilities" && <VisionCapabilitiesPanel />}
-      {tab === "config" && <VisionConfigPanel />}
-      </Suspense>
+      <TabContent active={tab}>
+        {tab === "overview" && <VisionOverviewPanel />}
+        {tab === "face" && <FacePanel />}
+        {tab === "capabilities" && <VisionCapabilitiesPanel />}
+        {tab === "config" && <VisionConfigPanel />}
+      </TabContent>
     </PageContainer>
   );
 }

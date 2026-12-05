@@ -29,7 +29,7 @@ export function TagCard({ tag, onOpen, t }: {
   return <article className="min-w-0">
     <button type="button" onClick={onOpen} aria-label={t("viewDetailsNamed", { name: tag.name })}
       className="group flex h-full w-full flex-col rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-accent/50 hover:bg-accent/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
-      <code className="line-clamp-2 h-10 w-full break-all text-sm font-semibold leading-5 text-heading" title={displayName}>{displayName}</code>
+      <code className="line-clamp-2 w-full break-all text-base font-semibold leading-6 text-heading" title={displayName}>{displayName}</code>
       <div className="mt-2 flex flex-wrap gap-1.5"><TagBadges tag={tag} t={t} /></div>
       <p className="my-4 line-clamp-2 h-10 break-words text-sm leading-5 text-muted" title={description}>{description}</p>
       <div className="mt-auto flex w-full items-center justify-between gap-2 border-t border-border/60 pt-3">

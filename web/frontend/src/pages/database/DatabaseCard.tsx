@@ -1,7 +1,8 @@
+import { useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Database, Pencil, Trash2 } from "lucide-react";
 import type { DbInfo } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, revealHorizontalItem } from "@/lib/utils";
 import { formatSize } from "./format";
 
 export function DatabaseCard({ database: db, active, onSelect, onEdit, onDelete }: {
@@ -12,8 +13,20 @@ export function DatabaseCard({ database: db, active, onSelect, onEdit, onDelete 
   onDelete?: () => void;
 }) {
   const { t } = useTranslation("data");
+  const card = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const item = card.current;
+    const strip = item?.parentElement;
+    if (!active || !item || !strip) return;
+    const reveal = () => revealHorizontalItem(strip, item);
+    reveal();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    return () => observer.disconnect();
+  }, [active]);
   return (
-    <div className={cn("rounded-xl border transition-colors", active
+    <div ref={card} className={cn("rounded-xl border transition-colors", active
       ? "border-accent bg-accent-subtle" : "border-border bg-card hover:border-border-strong")}>
       <button onClick={onSelect} className="w-full text-left p-3" aria-pressed={active}>
         <div className="flex items-center gap-2">

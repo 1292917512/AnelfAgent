@@ -29,7 +29,7 @@ export function Layout() {
   useEffect(() => { setMobileMenuOpen(false); }, [location.key, isMobile, setMobileMenuOpen]);
   useEffect(() => { document.title = `${branding.title} · ${t(route?.label ?? "personalWorkspace")}`; }, [branding.title, route?.label, t]);
   return (
-    <div className="app-shell flex overflow-hidden" data-density={density}>
+    <div className="app-shell flex overflow-hidden" data-density={density} data-section={route?.group}>
       <a href="#main-content" className="skip-link">{t("skipToContent")}</a>
       {isMobile ? <DialogSurface open={mobileMenuOpen} onClose={() => setMobileMenuOpen(false)} title={t("navigation")} placement="left" className="mobile-menu">
         <Button variant="ghost" size="icon" className="absolute right-2 top-4 z-10" onClick={() => setMobileMenuOpen(false)} aria-label={t("common:close")}><X size={16} /></Button>

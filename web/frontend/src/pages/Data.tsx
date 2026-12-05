@@ -1,3 +1,5 @@
+import { lazy } from "react";
+import { TabContent } from "@/components/common/TabContent";
 import { useRouteTab } from "@/hooks/useRouteTab";
 import { useTranslation } from "react-i18next";
 import { TabBar, type TabItem } from "@/components/common/TabBar";
@@ -6,8 +8,9 @@ import { Database, HardDrive, Layers } from "lucide-react";
 import { DatabasePanel } from "@/pages/database/DatabasePanel";
 import { getUiContributions } from "@/lib/ui-contribution-registry";
 import { ContributionContent } from "@/components/extensions/ContributionSlot";
-import { StoragePanel } from "@/pages/database/StoragePanel";
-import { VolumePanel } from "@/pages/database/volumes/VolumePanel";
+
+const StoragePanel = lazy(() => import("@/pages/database/StoragePanel").then(m => ({ default: m.StoragePanel })));
+const VolumePanel = lazy(() => import("@/pages/database/volumes/VolumePanel").then(m => ({ default: m.VolumePanel })));
 
 /** 数据管理与模块自注册的数据面板。 */
 export default function Data() {
@@ -31,10 +34,12 @@ export default function Data() {
         subtitle={t("subtitle")}
       />
       <TabBar tabs={TABS} activeTab={tab} onChange={setTab} />
-      {tab === "database" && <DatabasePanel />}
-      {tab === "volumes" && <VolumePanel />}
-      {extension && <ContributionContent key={extension.key} entry={extension} componentProps={{}} />}
-      {tab === "storage" && <StoragePanel />}
+      <TabContent active={tab}>
+        {tab === "database" && <DatabasePanel />}
+        {tab === "volumes" && <VolumePanel />}
+        {extension && <ContributionContent key={extension.key} entry={extension} componentProps={{}} />}
+        {tab === "storage" && <StoragePanel />}
+      </TabContent>
     </PageContainer>
   );
 }

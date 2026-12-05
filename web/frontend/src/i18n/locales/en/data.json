@@ -9,6 +9,8 @@
   "db": {
     "notCreated": "not created",
     "tables": "tables",
+    "tableDirectory": "Tables",
+    "findTable": "Find a table",
     "showShadow": "shadow",
     "noTables": "No tables",
     "noDatabase": "No database available",

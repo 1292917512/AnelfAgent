@@ -1,12 +1,15 @@
+import { lazy } from "react";
+import { TabContent } from "@/components/common/TabContent";
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { TabBar } from "@/components/common/TabBar";
 import { Activity, History, Database, ArrowUpRight, Timer } from "lucide-react";
 import { useRouteTab } from "@/hooks/useRouteTab";
 import { MonitorTab } from "./context/MonitorTab";
-import { HistoryTab } from "./context/HistoryTab";
-import { ProvidersPanel } from "@/components/context/ProvidersPanel";
-import { DiagnosticsTab } from "./context/DiagnosticsTab";
+
+const HistoryTab = lazy(() => import("./context/HistoryTab").then(m => ({ default: m.HistoryTab })));
+const ProvidersPanel = lazy(() => import("@/components/context/ProvidersPanel").then(m => ({ default: m.ProvidersPanel })));
+const DiagnosticsTab = lazy(() => import("./context/DiagnosticsTab").then(m => ({ default: m.DiagnosticsTab })));
 
 const CONTEXT_TABS = ["monitor", "history", "providers", "diagnostics"] as const;
 type ContextTab = typeof CONTEXT_TABS[number];
@@ -38,10 +41,12 @@ export default function Context() {
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-4 md:p-6">
         <div className="mx-auto max-w-6xl">
-          {tab === "monitor" && <MonitorTab />}
-          {tab === "history" && <HistoryTab />}
-          {tab === "providers" && <ProvidersPanel />}
-          {tab === "diagnostics" && <DiagnosticsTab />}
+          <TabContent active={tab}>
+            {tab === "monitor" && <MonitorTab />}
+            {tab === "history" && <HistoryTab />}
+            {tab === "providers" && <ProvidersPanel />}
+            {tab === "diagnostics" && <DiagnosticsTab />}
+          </TabContent>
         </div>
       </div>
     </div>

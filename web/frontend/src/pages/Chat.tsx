@@ -74,6 +74,7 @@ export default function Chat() {
 
   return <RealtimeCallProvider>
     <div ref={ref} className="workbench flex h-full min-h-0 flex-col">
+      <h1 className="sr-only">{t("nav:chat")}</h1>
       <WorkbenchToolbar {...layout} onResetLayout={() => {
         try { localStorage.removeItem(LAYOUT_KEY + layoutId); } catch { /* 布局存储可选 */ }
         setLayoutRevision((revision) => revision + 1);

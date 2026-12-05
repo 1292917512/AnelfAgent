@@ -38,11 +38,12 @@ test("plugin cards expose details and marketplace selection on the capabilities 
   await page.getByRole("tab", { name: "Operations" }).click();
   await expect(page.getByText("Source offline")).toBeVisible();
   await page.getByRole("tab", { name: "Browse & Install" }).click();
-  await expect(page.getByRole("combobox")).toHaveValue("dsh-community");
+  const marketplace = page.getByRole("combobox", { name: "Plugin Marketplaces" });
+  await expect(marketplace).toHaveValue("dsh-community");
   await expect(page.getByText("No matching plugins")).toBeVisible();
   expect(searches).toEqual(["dsh-community"]);
   await expect(page.locator('option[value="disabled"]')).toHaveCount(0);
-  await page.getByRole("combobox").selectOption("community");
+  await marketplace.selectOption("community");
   await page.getByRole("button", { name: "Example/Draw" }).click();
   await expect(page.getByRole("dialog").getByText("Source unverified · Source offline")).toBeVisible();
   await expect(page.getByRole("dialog").getByRole("button", { name: "Install", exact: true })).toBeVisible();

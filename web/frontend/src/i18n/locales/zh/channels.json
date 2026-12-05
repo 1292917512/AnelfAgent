@@ -4,6 +4,9 @@
     "approvals": "权限与审计",
     "test": "接口测试"
   },
+  "findChannel": "搜索通道",
+  "channelList": "返回通道目录",
+  "reloadHelp": "通道热重载说明",
   "savedOk": "已保存",
   "saveConfig": "保存配置",
   "saveIncomplete": "部分配置未保存。请检查仍有改动的字段后重试。",
@@ -25,6 +28,7 @@
   "tools": {
     "title": "{{name}} 接口",
     "openTools": "接口",
+    "toggleNamed": "在此通道启用 {{name}}",
     "common": "公共能力",
     "commonHint": "跨频道共享的接口，此处的开关仅对本频道生效",
     "specific": "专属接口",

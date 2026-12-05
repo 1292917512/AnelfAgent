@@ -15,12 +15,18 @@ import { Switch } from "@/components/ui/Switch";
 import { LoadingBlock } from "@/components/ui/Spinner";
 import { Save, RotateCcw, Plus, Trash2, ShieldCheck, ShieldX, ShieldQuestion } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useUnsavedChanges } from "@/components/common/UnsavedChanges";
 
 /** 编辑器中的规则：id / created_by 可选（新规则无服务端字段），省略自动填充的字段 */
-type EditableRule = Omit<PermissionRuleItem, "id" | "created_at" | "created_by"> & {
+type EditableRule = Omit<PermissionRuleItem, "id" | "created_at" | "created_by" | "users"> & {
+  usersText: string;
   id?: string;
   created_by?: string;
 };
+
+function editableRules(rules: PermissionRuleItem[]): EditableRule[] {
+  return rules.map(({ users, ...rule }) => ({ ...rule, usersText: users.join(", ") }));
+}
 
 const EFFECT_ICON: Record<string, typeof ShieldCheck> = {
   allow: ShieldCheck,
@@ -47,6 +53,7 @@ export function PermissionRulesEditor() {
   const [defaultEffect, setDefaultEffect] = useState("allow");
   const [dirty, setDirty] = useState(false);
 
+  useUnsavedChanges(dirty);
   const { data, isLoading } = useQuery({
     queryKey: ["approvals", "rules"],
     queryFn: () => approvalsApi.rules().then((r) => r.data),
@@ -54,7 +61,10 @@ export function PermissionRulesEditor() {
 
   const saveMutation = useMutation({
     mutationFn: () =>
-      approvalsApi.saveRules({ rules, default_effect: defaultEffect }),
+      approvalsApi.saveRules({
+        rules: rules.map(({ usersText, ...rule }) => ({ ...rule, users: usersText.split(",").map(user => user.trim()).filter(Boolean) })),
+        default_effect: defaultEffect,
+      }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["approvals", "rules"] });
       setDirty(false);
@@ -63,7 +73,7 @@ export function PermissionRulesEditor() {
 
   useEffect(() => {
     if (data?.rules && !dirty) {
-      setRules(data.rules);
+      setRules(editableRules(data.rules));
       setDefaultEffect(data.default_effect ?? "allow");
     }
   }, [data, dirty]);
@@ -75,7 +85,7 @@ export function PermissionRulesEditor() {
         pattern: "tool_name*",
         effect: "ask",
         scope: "global",
-        users: [],
+        usersText: "",
         risk_level: "medium",
         description: "",
         enabled: true,
@@ -114,7 +124,7 @@ export function PermissionRulesEditor() {
           <Button
             onClick={() => {
               if (data?.rules) {
-                setRules(data.rules);
+                setRules(editableRules(data.rules));
                 setDefaultEffect(data.default_effect ?? "allow");
                 setDirty(false);
               }
@@ -128,6 +138,7 @@ export function PermissionRulesEditor() {
             <span className="text-muted">{t("rules.defaultEffect")}</span>
             <Select
               disabled={saveMutation.isPending}
+              aria-label={t("rules.defaultEffect")}
               value={defaultEffect}
               onChange={(e) => { setDefaultEffect(e.target.value); setDirty(true); }}
               className="w-28"
@@ -154,7 +165,7 @@ export function PermissionRulesEditor() {
               className={cn(
                 "rounded-lg border border-border border-l-4 bg-card p-4 space-y-3 animate-rise",
                 EFFECT_ACCENT[rule.effect] ?? "border-l-border",
-                !rule.enabled && "opacity-50",
+                !rule.enabled && "bg-panel",
               )}
             >
               <div className="flex items-center gap-3 flex-wrap">
@@ -208,18 +219,18 @@ export function PermissionRulesEditor() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-muted mb-1">{t("rules.users")}</label>
+                  <label htmlFor={`rule-users-${index}`} className="block text-xs text-muted mb-1">{t("rules.users")}</label>
                   <Input
-                    value={rule.users.join(",")}
-                    onChange={(e) =>
-                      handleChange(index, "users", e.target.value.split(",").map((u) => u.trim()).filter(Boolean))
-                    }
+                    id={`rule-users-${index}`}
+                    value={rule.usersText}
+                    onChange={(e) => handleChange(index, "usersText", e.target.value)}
                     placeholder={t("rules.usersPlaceholder")}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-muted mb-1">{t("riskLevel")}</label>
+                  <label htmlFor={`rule-risk-${index}`} className="block text-xs text-muted mb-1">{t("riskLevel")}</label>
                   <Select
+                    id={`rule-risk-${index}`}
                     value={rule.risk_level}
                     onChange={(e) => handleChange(index, "risk_level", e.target.value)}
                     className="w-full"
@@ -233,6 +244,7 @@ export function PermissionRulesEditor() {
               </div>
 
               <Input
+                aria-label={t("descriptionPlaceholder")}
                 value={rule.description}
                 onChange={(e) => handleChange(index, "description", e.target.value)}
                 placeholder={t("descriptionPlaceholder")}

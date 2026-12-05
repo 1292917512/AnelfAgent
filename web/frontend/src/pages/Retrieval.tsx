@@ -1,10 +1,13 @@
+import { lazy } from "react";
+import { TabContent } from "@/components/common/TabContent";
 import { useRouteTab } from "@/hooks/useRouteTab";
 import { useTranslation } from "react-i18next";
 import { Globe, SlidersHorizontal, Search } from "lucide-react";
 import { TabBar, type TabItem } from "@/components/common/TabBar";
 import { PageContainer, PageHeader } from "@/components/common/PageContainer";
 import { RetrievalProvidersPanel } from "@/pages/retrieval/ProvidersPanel";
-import { RetrievalSettingsPanel } from "@/pages/retrieval/SettingsPanel";
+
+const RetrievalSettingsPanel = lazy(() => import("@/pages/retrieval/SettingsPanel").then(m => ({ default: m.RetrievalSettingsPanel })));
 
 type RetrievalTab = "providers" | "settings";
 
@@ -26,8 +29,10 @@ export default function Retrieval() {
         subtitle={t("subtitle")}
       />
       <TabBar tabs={TABS} activeTab={tab} onChange={setTab} />
-      {tab === "providers" && <RetrievalProvidersPanel />}
-      {tab === "settings" && <RetrievalSettingsPanel />}
+      <TabContent active={tab}>
+        {tab === "providers" && <RetrievalProvidersPanel />}
+        {tab === "settings" && <RetrievalSettingsPanel />}
+      </TabContent>
     </PageContainer>
   );
 }

@@ -1,4 +1,17 @@
 .tools-filterbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.channel-card-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0 1rem; padding: .65rem 0; border-top: 1px solid var(--border); }
+.hook-stage { display: flex; align-items: flex-start; gap: .75rem; padding: 1rem; border: 1px solid var(--border); border-radius: .85rem; background: var(--card); transition: border-color var(--duration-fast); }
+.hook-stage:is(:hover,:focus-visible) { border-color: var(--accent); }
+.mcp-server-actions { display: flex; width: 100%; min-width: 0; flex-wrap: wrap; align-items: center; gap: .5rem; border-top: 1px solid var(--border); margin-top: .35rem; padding-top: .5rem; }
+.settings-sections { display: grid; align-items: start; gap: 1rem; }
+@media (min-width: 1100px) {
+  .settings-sections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.database-directory { display: grid; gap: .5rem; }
+@media (max-width: 1023px) {
+  .database-directory { display: flex; overflow-x: auto; padding: 2px 2px 8px; scroll-snap-type: x proximity; overscroll-behavior-x: contain; }
+  .database-directory > div { flex: 0 0 min(75%, 17rem); scroll-snap-align: start; }
+}
 .tools-filterbar > div:first-child { flex-basis: 320px; }
 .tools-filterbar input, .tools-filterbar select { height: 40px; }
 .filter-chip { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; max-width: 100%; padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--muted); font-size: 12px; overflow-wrap: anywhere; transition: color var(--duration-fast), background-color var(--duration-fast), border-color var(--duration-fast); }
@@ -15,6 +28,10 @@
 .config-item-control { margin-left: auto; }
 .config-item-control > input, .config-item-control > select { min-height: 36px; }
 @media (max-width: 767px) {
+  .channel-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: .35rem; }
+  .channel-toolbar > div:first-child { min-width: 0; }
+  .channel-toolbar > div:last-child { gap: 0; }
+  .channel-toolbar button, .channel-card-actions button { min-height: 44px; min-width: 44px; }
   .tools-filterbar > div:first-child { flex-basis: 100%; }
   .tools-filterbar > .app-select-field { min-width: 0; flex: 1; }
   .tools-filterbar input, .filter-chip, .app-switch { min-height: 44px; }

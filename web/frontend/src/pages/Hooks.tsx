@@ -1,12 +1,15 @@
+import { lazy } from "react";
+import { TabContent } from "@/components/common/TabContent";
 import { useRouteTab } from "@/hooks/useRouteTab";
 import { useTranslation } from "react-i18next";
 import { Brain, Workflow, Webhook, Zap } from "lucide-react";
 import { HookOverview } from "./hooks/HookOverview";
-import { RecallPolicyPanel } from "./memory/RecallPolicyPanel";
 import { TabBar, type TabItem } from "@/components/common/TabBar";
 import { PageContainer, PageIntro } from "@/components/common/PageContainer";
-import { HooksPanel } from "./settings/HooksPanel";
-import { LlmHooksPanel } from "./settings/LlmHooksPanel";
+
+const RecallPolicyPanel = lazy(() => import("./memory/RecallPolicyPanel").then(m => ({ default: m.RecallPolicyPanel })));
+const HooksPanel = lazy(() => import("./settings/HooksPanel").then(m => ({ default: m.HooksPanel })));
+const LlmHooksPanel = lazy(() => import("./settings/LlmHooksPanel").then(m => ({ default: m.LlmHooksPanel })));
 
 type HooksTab = "overview" | "user" | "llm" | "recall";
 
@@ -26,10 +29,12 @@ export default function Hooks() {
     <PageContainer>
       <PageIntro />
       <TabBar tabs={TABS} activeTab={tab} onChange={setTab} />
-      {tab === "overview" && <HookOverview />}
-      {tab === "recall" && <RecallPolicyPanel />}
-      {tab === "user" && <HooksPanel />}
-      {tab === "llm" && <LlmHooksPanel />}
+      <TabContent active={tab}>
+        {tab === "overview" && <HookOverview />}
+        {tab === "recall" && <RecallPolicyPanel />}
+        {tab === "user" && <HooksPanel />}
+        {tab === "llm" && <LlmHooksPanel />}
+      </TabContent>
     </PageContainer>
   );
 }
