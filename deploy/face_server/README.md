@@ -33,16 +33,57 @@ Windows 3090 机器（本服务）              AnelfAgent 主机
 - **Python 3.10 或 3.11**（64 位）。InsightFace 在 3.10/3.11 上轮子最全；3.12 可能需要源码编译，不推荐。
   下载：<https://www.python.org/downloads/windows/>（安装时勾选 *Add python.exe to PATH*）
 - **NVIDIA 驱动**：支持 RTX 3090 的较新 Game Ready / Studio 驱动（`nvidia-smi` 能看到显卡即可）。
-- **CUDA + cuDNN**（GPU 推理需要）：RTX 3090 是 Ampere 架构。
-  - 路线 A（推荐，省事）：装 **CUDA 11.8 + cuDNN 8.x**，配 `onnxruntime-gpu==1.16.*`/`1.17.*`
-  - 路线 B：装 **CUDA 12.x + cuDNN 9.x**，配 `onnxruntime-gpu>=1.18`
-  - onnxruntime-gpu 与 CUDA/cuDNN 的版本对应表见
-    <https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements>
+- **CUDA + cuDNN 运行库**（GPU 推理需要）：RTX 3090 是 Ampere 架构。
+  **onnxruntime-gpu 的大版本决定要哪一代 CUDA 运行库，必须严格对齐**：
+
+  | onnxruntime-gpu | 需要的运行库 |
+  |---|---|
+  | 1.16 / 1.17 | CUDA 11.8 + cuDNN 8.x |
+  | 1.18 – 1.2x | CUDA 12.x + cuDNN 9.x |
+  | **1.30**（本机在用） | **CUDA 13.x + cuDNN 9.x**（缺 `cublasLt64_13.dll` 等即失败） |
+
+  对应表权威见
+  <https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements>
+
+  **不必装整个 CUDA Toolkit**——只要那几个 dll 能被搜到即可。本机做法见第 1.4 节。
 - **Visual C++ 生成工具**（仅当某些包需要源码编译时）：
   <https://visualstudio.microsoft.com/visual-cpp-build-tools/>
 
 > 想先不碰 GPU？把 `requirements.txt` 里的 `onnxruntime-gpu` 换成 `onnxruntime`，
 > 服务会自动跑 CPU（3090 上 GPU 单图约 10–30ms，CPU 约 200–500ms，契约完全一致）。
+
+### 1.4 ⚠️ 静默回退 CPU 陷阱（本机实际踩过，必读）
+
+**CUDA EP 加载失败时 onnxruntime 不报错、不退出，直接静默回退 CPU**，服务照常 200、
+识别结果照常正确，只是慢 10–20 倍。`ort.get_available_providers()` 也照样列出
+`CUDAExecutionProvider`（那是"编译进了这个 EP"，不代表"能加载"）。
+
+**唯一可信的验证方式**是看实际 session 应用了哪个 provider：
+
+```powershell
+.\.venv\Scripts\python.exe -c "import insightface; a=insightface.app.FaceAnalysis(name='buffalo_l',providers=['CUDAExecutionProvider','CPUExecutionProvider']); a.prepare(ctx_id=0,det_size=(640,640)); print([m.session.get_providers() for m in a.models.values()])"
+# 真 GPU：每个模型都含 'CUDAExecutionProvider'
+# 假 GPU：全是 ['CPUExecutionProvider']，且 stderr 有 cublasLt64_13.dll missing
+```
+
+或启动后查服务日志里的 `Applied providers:` 行 + `nvidia-smi --query-compute-apps` 是否出现本进程。
+
+**本机（win-pc）的实际解法**：ORT 保持 1.30 不降级，把机器上已有的 CUDA 13 运行库
+（ComfyUI 的 `torch\lib` 里就是 cu130 全套）复制到 `face_server\cuda_libs\`：
+
+```
+cublas64_13.dll  cublasLt64_13.dll  cudart64_13.dll
+cudnn64_9.dll  cudnn_graph64_9.dll  cudnn_ops64_9.dll  cudnn_cnn64_9.dll
+cudnn_engines_precompiled64_9.dll  cudnn_engines_runtime_compiled64_9.dll
+cudnn_heuristic64_9.dll  cudnn_adv64_9.dll  zlibwapi.dll
+```
+
+`server.py` 启动时自动注册该目录（`os.add_dll_directory` **并且**前置到 `os.environ["PATH"]`
+——ORT 用普通 LoadLibrary 加载 `onnxruntime_providers_cuda.dll`，其依赖 dll 只有 PATH 能稳定搜到，
+只调 `add_dll_directory` 不够，这是第二次踩坑点）。
+
+> 修好后实测：日志 `Applied providers: ['CUDAExecutionProvider', …]`，
+> `nvidia-smi` 出现 face 进程，显存常驻 ≈990 MB。
 
 ### 1.2 创建虚拟环境
 
@@ -121,6 +162,7 @@ python server.py
 | `FACE_DET_SIZE` | `640` | 检测输入边长（小脸多可调 960 提精度，更慢） |
 | `FACE_CTX_ID` | `0` | GPU 设备号 |
 | `FACE_MAX_UPLOAD_MB` | `20` | 上传上限 |
+| `FACE_IDLE_SEC` | `600` | 空闲多少秒后卸载模型（进程常驻，下次 /extract 自动重载） |
 
 示例（改端口 + 大检测分辨率）：
 
@@ -145,6 +187,8 @@ nssm start FaceEngine
 ```
 
 管理：`nssm restart FaceEngine` / `nssm stop FaceEngine` / `nssm remove FaceEngine confirm`。
+
+> 模型按需加载：服务启动只起进程、不占显存；首次 `/extract` 才加载，空闲 `FACE_IDLE_SEC`（默认 600s）自动卸载。
 
 > 备选：**任务计划程序**（Task Scheduler）建"计算机启动时"触发的任务，
 > 操作指向 `.venv\Scripts\python.exe`，参数 `server.py`，勾选"不管用户是否登录都运行"。
@@ -198,7 +242,8 @@ New-NetFirewallRule -DisplayName "FaceEngine 10097" -Direction Inbound -LocalPor
 ```powershell
 # 健康检查
 curl http://127.0.0.1:10097/health
-# 期望: {"status":"ok","model":"buffalo_l","dim":512,"device":"cuda","version":"1.0"}
+# 期望: {"status":"ok","loaded":false,"model":"buffalo_l","dim":512,"device":"cpu","version":"1.0"}
+# 启动只起进程不加载模型：此时 loaded=false / device=cpu 属正常，首次 /extract 后 loaded=true、device=cuda
 
 # 人脸提取（替换 test.jpg 为一张含人脸的图片）
 curl -X POST http://127.0.0.1:10097/extract -F "file=@test.jpg" -F "min_det_score=0.5"
@@ -223,10 +268,11 @@ Invoke-RestMethod http://127.0.0.1:10097/health
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `status` | str | `ok`（就绪）/ `loading`（模型加载中） |
+| `status` | str | `ok`（进程存活） |
+| `loaded` | bool | 模型是否在显存里；启动与空闲卸载后为 false，下次 `/extract` 自动重载 |
 | `model` | str | 模型名（`buffalo_l`） |
 | `dim` | int | 向量维度（512；首次推理后以实测为准） |
-| `device` | str | 推理设备（`cuda` / `cpu`） |
+| `device` | str | 推理设备（模型加载后 `cuda` / `cpu`；未加载时为 `cpu` 占位，以 `loaded` 为准） |
 | `version` | str | 服务版本 |
 
 ### POST /extract

@@ -35,6 +35,7 @@ POST /extract   (multipart/form-data)
     FACE_CTX_ID      GPU 设备号（默认 0；无 GPU 自动回退 CPU）
     FACE_MAX_UPLOAD_MB  上传上限 MB（默认 20）
     FACE_DIM         向量维度声明（默认 512；首次推理后以实测为准）
+    FACE_IDLE_SEC    空闲多少秒后卸载模型（默认 600；进程常驻，下次 /extract 自动重载）
 
 运行
     uvicorn server:app --host 0.0.0.0 --port 10097
@@ -43,7 +44,48 @@ POST /extract   (multipart/form-data)
 
 from __future__ import annotations
 
+import gc
 import os
+import threading
+import time
+
+
+def _register_cuda_dll_dirs() -> None:
+    """Windows: 注册 CUDA 运行库 dll 搜索目录，确保 onnxruntime-gpu 的 CUDA EP 能加载。
+
+    缺 cublasLt/cudnn 等依赖 dll 时 CUDAExecutionProvider 会静默回退 CPU。
+    优先 nvidia-cublas-cu13 / nvidia-cudnn-cu13 pip 轮子（site-packages/nvidia/*/bin），
+    其次服务目录下 cuda_libs/（手动放置的运行库）。
+    """
+    dirs = []
+    try:
+        import site
+        sp_list = site.getsitepackages()
+    except Exception:
+        sp_list = []
+    for sp in sp_list:
+        nvidia_root = os.path.join(sp, "nvidia")
+        if os.path.isdir(nvidia_root):
+            for pkg in os.listdir(nvidia_root):
+                bin_dir = os.path.join(nvidia_root, pkg, "bin")
+                if os.path.isdir(bin_dir):
+                    dirs.append(bin_dir)
+    local_libs = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cuda_libs")
+    if os.path.isdir(local_libs):
+        dirs.append(local_libs)
+    for d in dirs:
+        try:
+            os.add_dll_directory(d)
+        except OSError:
+            pass
+    if dirs:
+        # ORT >=1.30 用普通 LoadLibrary 加载 providers_cuda.dll，其依赖 dll
+        # （cublasLt64_13 等）只有 PATH 能稳定被搜到，add_dll_directory 不够
+        os.environ["PATH"] = os.pathsep.join(dirs) + os.pathsep + os.environ.get("PATH", "")
+
+
+_register_cuda_dll_dirs()
+
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List
 
@@ -89,12 +131,19 @@ class Engine:
         # ctx_id>=0 用 GPU；det_size 为检测输入分辨率
         self.app.prepare(ctx_id=CTX_ID, det_size=(DET_SIZE, DET_SIZE))
         try:
-            used = self.app.models[0].session.get_providers() \
+            used = list(self.app.models.values())[0].session.get_providers() \
                 if getattr(self.app, "models", None) else []
             self.device = "cuda" if any("CUDA" in p for p in used) else "cpu"
         except Exception:
-            self.device = "cuda" if CTX_ID >= 0 else "cpu"
+            self.device = "cpu"
         self.ready = True
+
+    def unload(self) -> None:
+        """释放模型与显存；下次 /extract 自动重载。"""
+        self.app = None
+        self.ready = False
+        self.device = "cpu"
+        gc.collect()
 
     def extract(self, img_bgr: np.ndarray, min_det_score: float,
                 max_faces: int) -> List[Dict[str, Any]]:
@@ -129,15 +178,26 @@ class Engine:
 
 
 engine = Engine()
+# 空闲自动卸载：超过 FACE_IDLE_SEC 无 /extract 即释放模型（显存+内存）
+IDLE_SEC = float(os.getenv("FACE_IDLE_SEC", "600"))
+_busy_lock = threading.Lock()
+_busy = 0
+_last_used = time.monotonic()
+
+
+def _idle_loop() -> None:
+    while True:
+        time.sleep(30)
+        with _busy_lock:
+            if not _busy and engine.ready and time.monotonic() - _last_used >= IDLE_SEC:
+                engine.unload()
+                print(f"[face_server] idle {IDLE_SEC:.0f}s -> model unloaded", flush=True)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    # 启动即加载模型（阻塞首请求前完成；失败保持 not ready，/extract 返回 503）
-    try:
-        engine.load()
-    except Exception as exc:  # noqa: BLE001
-        print(f"[face_server] 模型加载失败: {exc}", flush=True)
+    # 启动只起进程不加载模型：首请求 /extract 激活，空闲自动卸载
+    threading.Thread(target=_idle_loop, name="face-idle", daemon=True).start()
     yield
 
 
@@ -151,12 +211,19 @@ app = FastAPI(title="AnelfAgent FaceEngine", version=VERSION, lifespan=lifespan)
 @app.get("/health")
 async def health() -> Dict[str, Any]:
     return {
-        "status": "ok" if engine.ready else "loading",
+        "status": "ok",  # 进程存活；模型是否在显存里看 loaded
+        "loaded": engine.ready,
         "model": MODEL_NAME,
         "dim": engine.dim,
         "device": engine.device,
         "version": VERSION,
     }
+
+
+@app.post("/unload")
+async def unload() -> Dict[str, Any]:
+    engine.unload()
+    return {"ok": True, "loaded": engine.ready}
 
 
 @app.post("/extract")
@@ -166,8 +233,23 @@ async def extract(
     min_det_score: float = Form(default=0.0),
     max_faces: int = Form(default=0),
 ) -> Any:
+    global _busy, _last_used
+    with _busy_lock:
+        _busy += 1
+    try:
+        return await _extract(file, min_det_score, max_faces)
+    finally:
+        _last_used = time.monotonic()
+        with _busy_lock:
+            _busy -= 1
+
+
+async def _extract(file: UploadFile, min_det_score: float, max_faces: int) -> Any:
     if not engine.ready:
-        return _error("MODEL_NOT_READY", "识别模型仍在加载，请稍后重试", 503)
+        try:
+            engine.load()
+        except Exception:
+            return _error("MODEL_NOT_READY", "识别模型仍在加载，请稍后重试", 503)
 
     content_length = file.size if getattr(file, "size", None) is not None else 0
     if content_length and content_length > MAX_UPLOAD_BYTES:
