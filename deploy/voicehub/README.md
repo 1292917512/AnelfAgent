@@ -7,7 +7,7 @@ win-pc（192.168.1.4）声音侧全部服务的容器目录。职责：把外部
 > （`agent_audio.sqlite3`）。VoiceHub 只产「分段 + 文本 + 192 维向量」，记忆归 Agent。
 
 技术栈：MOSS-Transcribe-Diarize 0.9B（主）· pyannote community-1（回退）· SenseVoice-Small ASR ·
-ERes2NetV2 / CAM++ 声纹（sherpa-onnx ONNX）· FastAPI · NSSM 常驻 · uv 独立虚拟环境
+ERes2NetV2 / CAM++ 声纹（sherpa-onnx ONNX）· FastAPI · NSSM 托管（按需唤醒 / 空闲休眠）· uv 独立虚拟环境
 
 ---
 
@@ -42,21 +42,26 @@ AnelfAgent 音频库：声纹匹配（锚 + AS-Norm 分离度门）→ 归属/�
 「先分离再逐段 ASR」的级联；实测 30s 混录 4.9s（rtf 0.164），输出自带时间戳与说话人编号。
 级联链保留为自动回退，MOSS 挂了不断服。
 
+**worker 生命周期（按需唤醒 / 空闲休眠）**：三个 worker 仍是 NSSM 服务、开机自启，但启动只起进程
+不加载模型（空闲显存为 0）。编排器调用前确保 worker 醒着（未醒则 `sc start` 并等 `/health`），
+超过 `VOICEHUB_IDLE_SEC`（默认 600s）无调用则停服务，进程与显存全部释放。
+冷进程首次转写约 30s（CUDA 初始化 + 加载）；进程醒着、只卸了模型时重载约 2s。
+
 ---
 
 ## 1. 服务清单
 
-| NSSM 服务 | 端口 | venv | 模型 | 显存常驻 | 角色 |
-|---|---|---|---|---|---|
-| `AnelfVoiceHub` | 10096 | `venvs\server` | —（编排 + ERes2NetV2 ONNX） | ~0（CPU 声纹） | 编排器，Agent 唯一入口 |
-| `AnelfMoss` | 10100 | `venvs\moss` | MOSS-Transcribe-Diarize 0.9B（bf16） | **2048 MB** | 转写+分离主路径 |
-| `AnelfDiarize` | 10098 | `venvs\diarize` | pyannote community-1（VBx+PLDA） | **360 MB** | 分离回退 |
-| `AnelfAsr` | 10099 | `venvs\funasr` | SenseVoice-Small | **1264 MB** | ASR 回退 |
+| NSSM 服务 | 任务管理器显示名 | 端口 | venv | 模型 | 激活时显存 | 角色 |
+|---|---|---|---|---|---|---|
+| `AnelfVoiceHub` | 梦璃语音 · 转写编排器 (VoiceHub) | 10096 | `venvs\server` | —（编排 + ERes2NetV2 ONNX） | ~0（CPU 声纹） | 编排器，Agent 唯一入口（常驻） |
+| `AnelfMoss` | 梦璃语音 · MOSS 转写分离 (Moss) | 10100 | `venvs\moss` | MOSS-Transcribe-Diarize 0.9B（bf16） | 2048 MB | 转写+分离主路径 |
+| `AnelfDiarize` | 梦璃语音 · 说话人分离 (Diarize) | 10098 | `venvs\diarize` | pyannote community-1（VBx+PLDA） | 360 MB | 分离回退 |
+| `AnelfAsr` | 梦璃语音 · 语音识别 (Asr) | 10099 | `venvs\funasr` | SenseVoice-Small | 1264 MB | ASR 回退 |
 
-音频栈显存合计 **≈3.7 GB**（实测 2026-09-18 13:00，RTX 3090 24 GB）。
-全部 `SERVICE_AUTO_START` + `AppExit=Restart`（延迟 5s）+ 日志 10MB 轮转。
+全部 `SERVICE_AUTO_START` + `AppExit=Restart`（延迟 5s）+ 日志 10MB 轮转。空闲时三个 worker 的显存为 0
+（服务可能已被编排器停掉）；激活时音频栈显存合计 ≈3.7 GB（RTX 3090 24 GB）。
 
-> 人脸服务不在本目录，见同级 `..\face_server\`（:10097，另占 ≈990 MB）。
+> 人脸服务不在本目录，见同级 `..\face_server\`（:10097，同样首请求才加载、空闲自动卸载，激活时 ≈990 MB）。
 
 ---
 
@@ -75,12 +80,16 @@ voicehub\
 │  ├─ sensevoice\     SenseVoice-Small 权重
 │  └─ onnx\           eres2netv2.onnx / campplus.onnx（sherpa-onnx 实际加载这两个）
 ├─ setup\             部署与修复脚本**权威源**（bootstrap.ps1 / prep_workers.ps1 /
-│                     fix_*.ps1 / dl_all.py）——重建环境照这里跑
+│                     fix_*.ps1 / dl_all.py / nssm_rename.py）——重建环境照这里跑
 ├─ tests\             验收脚本与样本（test_orch.py / test_moss_eval.py / mixrec_*.m4a …）
 ├─ logs\              运行日志（svc_*.log / svc_*.err.log / status.txt=部署进度总览）
 ├─ moss_repo\         MOSS 官方仓库（inference_utils / transcript_parser / prompts 参考）
 └─ start_*.cmd        手工前台启动脚本（排障用，正常走 NSSM）
 ```
+
+NSSM 本体在 `D:\ServicesCenter\tools\nssm\`：每个服务用一份带中文「文件说明」的副本
+`nssm_<服务名>.exe`（任务管理器按它显示名称），由 `setup\nssm_rename.py` 生成；服务显示名同步为中文。
+
 
 ---
 
@@ -90,9 +99,9 @@ voicehub\
 
 `GET /health`
 ```json
-{"ok": true, "embedder": true, "dim": 192, "moss": true}
+{"ok": true, "embedder": true, "dim": 192, "moss": true, "moss_loaded": false}
 ```
-`moss:false` 表示 MOSS 服务不可达，编排器会自动走回退链（不影响可用性）。
+`moss` 表示 MOSS 服务是否醒着（未醒则下次转写前自动唤醒，唤不醒才走回退链）；`moss_loaded` 表示模型是否在显存里。
 
 `POST /transcribe`（`multipart/form-data`：`file` 音频 + 可选 `source_time`）
 ```json
@@ -113,7 +122,8 @@ voicehub\
 
 ### MOSS `:10100`
 
-`GET /health` → `{"ok":true,"model":"MOSS-Transcribe-Diarize-0.9B","device":"cuda","vram_gb":1.69}`
+`GET /health` → `{"ok":true,"loaded":true,"model":"MOSS-Transcribe-Diarize-0.9B","device":"cuda","vram_gb":1.69}`
+（`ok`＝进程存活；`loaded`＝模型在显存里，未加载时 `device` 为 null）
 `POST /transcribe_diarize` `{"wav":"<16k mono wav 绝对路径>"}`
 → `{"segments":[{"start":1.28,"end":2.22,"speaker":"S01","text":"…"}],"duration_s":30.2,"process_time_s":4.9}`
 
@@ -122,6 +132,12 @@ voicehub\
 `POST /diarize` `{"wav":"…"}` → `{"turns":[{"start":…,"end":…,"speaker":"S0"}]}`（exclusive 对齐）
 `POST /asr` `{"wav":"…","turns":[…]}` → `{"results":[{"text":"…","emotion":…,"events":[…]}]}`
 `:10098` 另有 `GET /memstat`（allocated/reserved/max_allocated，显存排查用）
+
+### 编排器的 worker 管理 `:10096`
+
+- `GET /gpu/status` → 各 worker 的 `awake` / `loaded` / `vram_gb` 与 `idle_sec`（只探测，不唤醒）
+- `POST /gpu/sleep` `{"targets":["moss"]}` → 立即让 worker 休眠（停服务，释放进程与显存；targets 缺省全部），下次请求自动唤醒
+- `POST /gpu/unload` `{"targets":[…]}` → 只卸模型不撤进程（已休眠的 worker 返回 `sleeping:true`）
 
 ---
 
@@ -145,6 +161,9 @@ D:\ServicesCenter\voicehub\venvs\server\Scripts\python.exe `
   D:\ServicesCenter\voicehub\tests\mixrec_combo.wav
 ```
 
+停服务用 `sc stop` / `Restart-Service`（NSSM 守护下 taskkill 杀不死，会自动拉起）。
+调休眠时长：`nssm set AnelfVoiceHub AppEnvironmentExtra VOICEHUB_IDLE_SEC=900` 后重启编排器。
+
 日志：`logs\svc_<服务名>.log`（stdout）/ `.err.log`（stderr）。
 **排查顺序**：`/health` → `svc_*.err.log` 尾部 → `nvidia-smi` 看显存是否被挤占。
 
@@ -157,8 +176,8 @@ D:\ServicesCenter\voicehub\venvs\server\Scripts\python.exe `
    显存不足时的耗时数据完全不可信，别据此做架构决策。
 2. **常驻显存要主动管**：diarize worker 每请求后 `torch.cuda.empty_cache()` + batch 32→16，
    常驻从 21.8 GB 降到 360 MB。新增长驻模型时同样先估显存、后上线。
-3. 与 ComfyUI 共存：音频栈 3.7 GB + 人脸 1.0 GB ≈ 4.7 GB 常驻，24 GB 卡剩 ~19 GB 给绘图/视频。
-   跑大模型（Wan/H3 视频生成）**不要与重同步并行**，错峰。
+3. 与 ComfyUI 共存：音频栈与人脸服务空闲时显存为 0；它们刚被用过时，跑大模型前
+   `POST /gpu/sleep` 即可全部释放。跑大模型（Wan/H3 视频生成）**不要与重同步并行**，错峰。
 
 ---
 
@@ -172,6 +191,8 @@ D:\ServicesCenter\voicehub\venvs\server\Scripts\python.exe `
 | worker 里 ffmpeg 找不到 | NSSM 服务环境**不继承用户 PATH** | 在 worker 源码顶部显式前置 `D:\ServicesCenter\tools\ffmpeg\bin` 到 `os.environ["PATH"]` |
 | `ModuleNotFoundError: fastapi` | 新建 venv 只装了模型依赖 | `uv pip install --python <venv>\Scripts\python.exe fastapi uvicorn pydantic python-multipart` |
 | MOSS processor 调用报 `missing 1 required positional argument: 'audio'` | 它的 `__call__` 签名是 `(text, audio)`，不是 `processor(audio=…)` | 走 `apply_chat_template` → `processor(text=…, audio=[…])`，参考 `tests\test_moss_eval.py` |
+| 任务管理器里全是「The non-sucking service manager」 | NSSM 包装进程的默认文件说明 | 已换带中文名的副本 `nssm_<服务名>.exe`；新增服务用 `setup\nssm_rename.py` 生成 |
+| worker 服务处于停止状态 | 空闲自动休眠，不是故障 | `GET :10096/gpu/status` 看 `awake`；转写会自动唤醒 |
 
 ---
 
@@ -194,4 +215,4 @@ D:\ServicesCenter\voicehub\venvs\server\Scripts\python.exe `
 
 ---
 
-_最后更新：2026-09-18（MOSS 升主路径 + 显存治理 + 五服务化）_
+_最后更新：2026-12-05（按需唤醒 / 空闲休眠 + 服务名汉化）；上一版 2026-09-18（MOSS 升主路径 + 显存治理 + 五服务化）_

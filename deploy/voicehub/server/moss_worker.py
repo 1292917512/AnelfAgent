@@ -3,10 +3,12 @@
 混录专项：单模型完成转写+说话人分离，替代 pyannote+SenseVoice 双服务。
 契约: POST /transcribe_diarize {"wav": "<16k mono wav path>"}
   -> {"segments": [{"start": float, "end": float, "speaker": "S01", "text": "..."}], "process_time_s": float}
+模型按需加载：进程启动不占显存，首请求加载；/unload 释放后下次请求自动重载。
 """
 import gc
 import os
 import re
+import threading
 import time
 
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -29,20 +31,42 @@ PROMPT = (
 app = FastAPI(title="MOSS Diarize Worker")
 _model = None
 _proc = None
+_load_lock = threading.Lock()
+
+
+def _vram_gb() -> float:
+    return round(torch.cuda.memory_allocated() / 1024**3, 2) if torch.cuda.is_initialized() else 0.0
 
 
 def get_model():
+    """取模型句柄，未加载则加载（线程安全；在途请求持有本地引用，不受并发释放影响）。"""
     global _model, _proc
     if _model is None:
-        from transformers import AutoModelForCausalLM, AutoProcessor
-        t0 = time.time()
-        _proc = AutoProcessor.from_pretrained(MODEL_PATH, trust_remote_code=True)
-        _model = AutoModelForCausalLM.from_pretrained(
-            MODEL_PATH, trust_remote_code=True,
-            dtype=torch.bfloat16, device_map="cuda")
-        print("[moss] loaded %.1fs VRAM %.2fGB" % (
-            time.time() - t0, torch.cuda.memory_allocated() / 1024**3), flush=True)
+        with _load_lock:
+            if _model is None:
+                from transformers import AutoModelForCausalLM, AutoProcessor
+                t0 = time.time()
+                _proc = AutoProcessor.from_pretrained(MODEL_PATH, trust_remote_code=True)
+                _model = AutoModelForCausalLM.from_pretrained(
+                    MODEL_PATH, trust_remote_code=True,
+                    dtype=torch.bfloat16, device_map="cuda")
+                print("[moss] loaded %.1fs VRAM %.2fGB" % (
+                    time.time() - t0, torch.cuda.memory_allocated() / 1024**3), flush=True)
     return _model, _proc
+
+
+def release_model() -> bool:
+    """释放模型（显存+内存）；返回是否有模型被释放。"""
+    global _model, _proc
+    with _load_lock:
+        if _model is None:
+            return False
+        _model = None
+        _proc = None
+        gc.collect()
+        if torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+        return True
 
 
 def parse_moss_output(text: str):
@@ -66,28 +90,24 @@ class Req(BaseModel):
     wav: str
 
 
-
 @app.post("/unload")
 def unload():
     """释放模型显存（进程常驻；下次推理自动重载）。"""
-    global _model, _proc
-    before = round(torch.cuda.memory_allocated() / 1024**3, 2) if torch.cuda.is_available() else 0.0
-    _model = None
-    _proc = None
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    after = round(torch.cuda.memory_allocated() / 1024**3, 2) if torch.cuda.is_available() else 0.0
-    return {"ok": True, "vram_gb_before": before, "vram_gb_after": after}
+    before = _vram_gb()
+    released = release_model()
+    return {"ok": True, "released": released, "vram_gb_before": before, "vram_gb_after": _vram_gb()}
+
 
 @app.get("/health")
 def health():
+    # ok＝进程存活；模型是否在显存里看 loaded
+    loaded = _model is not None
     return {
-        "ok": _model is not None,
-        "loaded": _model is not None,
+        "ok": True,
+        "loaded": loaded,
         "model": "MOSS-Transcribe-Diarize-0.9B",
-        "device": "cuda" if (_model is not None and next(_model.parameters()).is_cuda) else "cpu",
-        "vram_gb": round(torch.cuda.memory_allocated() / 1024**3, 2) if torch.cuda.is_available() else 0,
+        "device": "cuda" if (loaded and next(_model.parameters()).is_cuda) else None,
+        "vram_gb": _vram_gb(),
     }
 
 
@@ -129,5 +149,4 @@ def transcribe_diarize(req: Req):
 
 
 if __name__ == "__main__":
-    get_model()  # 预加载
-    uvicorn.run(app, host="0.0.0.0", port=10100)
+    uvicorn.run(app, host="0.0.0.0", port=10100)  # 启动不预加载：首请求激活
