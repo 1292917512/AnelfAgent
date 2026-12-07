@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import os
 import re
-import time as _time
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, List, Optional
+from uuid import uuid4
 
 from agent.channel.group_trigger import sample_unmentioned_group_message
 from agent.channel.schemas import (
@@ -228,10 +228,10 @@ async def _tg_download(
         else:
             ext = default_ext or (tg_path.rsplit(".", 1)[-1] if "." in (tg_path or "") else "bin")
             short = unique_id[:12] if unique_id else file_id[:12]
-            safe_name = f"{int(_time.time() * 1000)}_{short}.{ext}"
+            safe_name = _safe_filename(f"{short}.{ext}")
 
         dl_dir = _upload_dir(type_dir)
-        local_path = os.path.join(dl_dir, f"{int(_time.time() * 1000)}_{safe_name}")
+        local_path = os.path.join(dl_dir, f"{uuid4().hex}_{safe_name}")
         await file.download_to_drive(local_path)
         return local_path, tg_path
     except Exception as exc:

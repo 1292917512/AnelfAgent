@@ -2,19 +2,56 @@
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock
+from typing import Any, TypeVar
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from telegram import Update
+from telegram import Bot, Update
 from telegram.error import BadRequest, TimedOut
 
-from agent.channel.schemas import SendRequest, SendSegment
+from agent.channel.schemas import SegmentType, SendRequest, SendSegment
 from channels.telegram.adapter import TelegramAdapter
 from channels.telegram.config import TelegramConfig
-from channels.telegram.handlers import handle_message
+from channels.telegram.handlers import _tg_download, handle_message
+from core.entity import EntityRegistry
+
+_T = TypeVar("_T")
+
+
+async def test_concurrent_downloads_keep_same_named_documents_separate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setattr("channels.telegram.handlers._upload_dir", lambda _: str(tmp_path))
+    monkeypatch.setattr("time.time", lambda: 100.0)
+    context = Mock()
+    file = Mock(file_path="docs/item.txt", download_to_drive=AsyncMock())
+    context.bot.get_file = AsyncMock(return_value=file)
+    results = await asyncio.gather(*(
+        _tg_download(context, file_id, SegmentType.FILE, hint_name="report.txt") for file_id in ("a", "b")
+    ))
+    paths = {Path(local) for local, _ in results}
+    assert len(paths) == 2
+    assert all(path.parent == tmp_path and path.name.endswith("_report.txt") for path in paths)
+    assert {Path(call.args[0]) for call in file.download_to_drive.await_args_list} == paths
+
+
+@pytest.fixture
+def bot_channel(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TelegramAdapter, AsyncMock]]:
+    channel = TelegramAdapter()
+    bot = AsyncMock()
+
+    async def call(operation: Callable[[Bot], Awaitable[_T]]) -> _T:
+        return await operation(bot)
+
+    monkeypatch.setattr(channel._runtime, "call", call)
+    try:
+        yield channel, bot
+    finally:
+        EntityRegistry.unregister(channel.get_entity_name())
 
 
 @pytest.mark.parametrize(("text", "entity", "expected", "content"), [
@@ -30,22 +67,22 @@ async def test_mentions_follow_native_entities(text: str, entity: dict[str, Any]
         "from": {"id": 1, "is_bot": False, "first_name": "Alice"}, "text": text, "entities": [entity],
     }}, None)
     sink = AsyncMock()
-    await handle_message(update, SimpleNamespace(bot=SimpleNamespace(id=99)), bot_username="test_bot",
+    await handle_message(update, Mock(bot=SimpleNamespace(id=99)), bot_username="test_bot",
                          require_mention=True, on_message=sink)
+    assert sink.await_args is not None
     msg = sink.await_args.args[0]
     assert (msg.is_to_me, msg.trigger_mind, msg.content) == (expected, expected, content)
 
 
 @pytest.mark.parametrize(("chat_type", "chat_id"), [("supergroup", -123), ("private", 456)])
-async def test_topic_round_trip(chat_type: str, chat_id: int) -> None:
-    channel = TelegramAdapter()
+async def test_topic_round_trip(
+    chat_type: str, chat_id: int, bot_channel: tuple[TelegramAdapter, AsyncMock],
+) -> None:
+    channel, bot = bot_channel
     channel._config = TelegramConfig(require_mention=True, unmentioned_trigger_percent=100)
-    bot = AsyncMock()
     bot.id = 99
     bot.send_message.return_value.message_id = 71
     bot.send_photo.return_value.message_id = 72
-    channel._app = SimpleNamespace(bot=bot)
-    channel._tg_loop = asyncio.get_running_loop()
     sink = AsyncMock()
     for tid in (7, 8):
         update = Update.de_json({"update_id": tid, "message": {
@@ -53,15 +90,16 @@ async def test_topic_round_trip(chat_type: str, chat_id: int) -> None:
             "from": {"id": 456, "is_bot": False, "first_name": "Alice"}, "message_thread_id": tid,
             "message_id": 100 + tid, "date": 1, "text": "hello",
         }}, None)
-        await handle_message(update, SimpleNamespace(bot=bot), bot_username="test_bot", require_mention=True,
+        await handle_message(update, Mock(bot=bot), bot_username="test_bot", require_mention=True,
                              unmentioned_trigger_percent=100, on_message=sink)
+        assert sink.await_args is not None
         incoming = sink.await_args.args[0]
         assert incoming.session_id == f"topic:{tid}" and incoming.trigger_mind
         assert incoming.is_to_me == (chat_type == "private")
         receipt = await channel.forward_message(SendRequest(
             adapter_key="telegram", channel=incoming.channel, extra={"session_id": incoming.session_id},
             reply_to=incoming.message_id, segments=[SendSegment(content="reply"),
-                                                    SendSegment(type="image", file_path="file-id")],
+                                                    SendSegment(type=SegmentType.IMAGE, file_path="file-id")],
         ))
         assert receipt.success and receipt.message_ids == ["71", "72"]
         for send in (bot.send_message, bot.send_photo):
@@ -76,12 +114,9 @@ async def test_topic_round_trip(chat_type: str, chat_id: int) -> None:
     assert bot.send_message.await_args.kwargs["message_thread_id"] == 7
 
 
-async def test_late_chunk_and_unconfirmed_platform_operations() -> None:
-    channel = TelegramAdapter()
+async def test_late_chunk_and_unconfirmed_platform_operations(bot_channel: tuple[TelegramAdapter, AsyncMock]) -> None:
+    channel, bot = bot_channel
     channel._config = TelegramConfig(text_limit=20)
-    bot = AsyncMock()
-    channel._app = SimpleNamespace(bot=bot)
-    channel._tg_loop = asyncio.get_running_loop()
     try:
         raise httpx.ReadTimeout("reply lost")
     except httpx.ReadTimeout as exc:
@@ -93,3 +128,20 @@ async def test_late_chunk_and_unconfirmed_platform_operations() -> None:
     bot.edit_message_text.side_effect = bot.delete_message.side_effect = BadRequest("message unavailable")
     assert not json.loads(await channel.edit_message("42", "5", "edit"))["success"]
     assert not json.loads(await channel.delete_message("42", "5"))["success"]
+
+
+async def test_media_methods_preserve_native_field_topic_and_reply(bot_channel: tuple[TelegramAdapter, AsyncMock]) -> None:
+    channel, bot = bot_channel
+    channel._config = TelegramConfig(reply_to_mode="all")
+    for kind in ("photo", "video", "audio", "voice", "file", "animation"):
+        native = "document" if kind == "file" else kind
+        send = getattr(bot, f"send_{native}")
+        send.return_value.message_id = 123
+        result = await getattr(channel, f"send_{kind}")(
+            "-123", "file-id", caption="caption", session_id="topic:8", reply_to="11",
+        )
+        assert json.loads(result) == {"success": True, "chat_id": "-123", "message_id": 123}
+        send.assert_awaited_once()
+        params = send.await_args.kwargs
+        assert params[native] == "file-id" and params["caption"] == "caption"
+        assert params["message_thread_id"] == 8 and params["reply_to_message_id"] == 11

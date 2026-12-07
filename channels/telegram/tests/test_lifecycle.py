@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -14,8 +16,11 @@ from telegram.error import InvalidToken, TimedOut
 from telegram.request import HTTPXRequest
 
 from agent.channel.channel_types import ChannelStatus
+from agent.channel.schemas import ChannelType, ChannelUserRole
+from agent.messages import build_entity_scope
 from channels.telegram.adapter import TelegramAdapter
 from channels.telegram.config import TelegramConfig
+from channels.telegram.polling import PollingBot
 from core.entity import EntityRegistry
 
 
@@ -23,8 +28,10 @@ from core.entity import EntityRegistry
 class Request:
     options: dict[str, Any]
     closed: bool = False
+    loop: asyncio.AbstractEventLoop = field(default_factory=asyncio.get_running_loop)
 
     async def shutdown(self) -> None:
+        assert asyncio.get_running_loop() is self.loop
         self.closed = True
 
 
@@ -68,6 +75,8 @@ class Application:
     updater: Updater = field(default_factory=Updater)
 
     handlers: list[Any] = field(default_factory=list)
+    clients: list[Request] = field(default_factory=list)
+    ready: bool = False
 
     def add_handler(self, handler: Any) -> None:
         self.handlers.append(handler)
@@ -81,6 +90,7 @@ class Application:
             raise
         if self.fail_stage == "initialize":
             raise TimedOut()
+        self.ready = True
 
     async def start(self) -> None:
         if self.fail_stage == "start":
@@ -93,6 +103,10 @@ class Application:
 
     async def shutdown(self) -> None:
         self.shutdowns += 1
+        if self.ready:
+            for client in self.clients:
+                await client.shutdown()
+            self.ready = False
 
 
 @pytest.fixture
@@ -101,9 +115,10 @@ async def channel(monkeypatch: pytest.MonkeyPatch):
     import telegram.request
 
     app = Application()
-    requests: list[Request] = []
+    requests = app.clients
     builder = Mock()
     builder.bot.return_value = builder
+    builder.concurrent_updates.return_value = builder
     builder.build.return_value = app
     monkeypatch.setattr(telegram.ext.Application, "builder", lambda: builder)
 
@@ -117,7 +132,7 @@ async def channel(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(telegram.request, "HTTPXRequest", request)
     monkeypatch.setattr("channels.telegram.commands.register_commands", menu)
-    monkeypatch.setattr("channels.telegram.adapter._STARTUP_TIMEOUT", 1)
+    monkeypatch.setattr("channels.telegram.runtime._STARTUP_TIMEOUT", 1)
     adapter = TelegramAdapter()
     adapter._config = TelegramConfig(bot_token="123456:TEST_TOKEN")
     try:
@@ -154,8 +169,8 @@ async def test_start_and_stop_do_not_block_main_loop(channel) -> None:
     asyncio.get_running_loop().call_later(0.01, progress.append, "stop")
     await adapter.stop()
     assert progress == ["start", "stop"]
-    assert adapter._thread is None
-    assert adapter._app is None
+    assert adapter._runtime._thread is None
+    assert not adapter._runtime.running
     assert len(requests) == 2 and all(request.closed for request in requests)
     assert app.updater.stops == app.stops == app.shutdowns == 1
 
@@ -172,7 +187,7 @@ async def test_failure_at_any_startup_phase_cleans_up(channel, phase: str, expec
     assert "TimedOut" in str(error.value)
     assert "api.telegram.org:443" in str(error.value)
     assert adapter.status is ChannelStatus.ERROR
-    assert adapter._thread is None
+    assert adapter._runtime._thread is None
     assert all(request.closed for request in requests)
     assert app.shutdowns == 1
     app.fail_stage = ""
@@ -187,7 +202,7 @@ async def test_startup_budget_cancels_pending_initialization(channel) -> None:
     with pytest.raises(RuntimeError, match="启动总等待时间已耗尽"):
         await adapter.start()
     assert app.cancelled
-    assert adapter._thread is None
+    assert adapter._runtime._thread is None
     assert not app.updater.running
     assert all(request.closed for request in requests)
 
@@ -201,7 +216,7 @@ async def test_cancelling_start_joins_thread_and_closes_requests(channel) -> Non
     with pytest.raises(asyncio.CancelledError):
         await task
     assert app.cancelled
-    assert adapter._thread is None
+    assert adapter._runtime._thread is None
     assert all(request.closed for request in requests)
 
 
@@ -214,7 +229,7 @@ async def test_stop_during_initialization_does_not_lose_stop_signal(channel) -> 
     with pytest.raises(RuntimeError, match="启动已取消"):
         await task
     assert adapter.status is ChannelStatus.STOPPED
-    assert adapter._thread is None
+    assert adapter._runtime._thread is None
     assert all(request.closed for request in requests)
 
 
@@ -222,17 +237,16 @@ async def test_unfinished_thread_is_retained_and_blocks_replacement(channel) -> 
     adapter, app, _, builder = channel
     thread = Mock()
     thread.is_alive.return_value = True
-    adapter._thread = thread
-    adapter._app = app
+    adapter._runtime._thread = thread
     try:
         with pytest.raises(RuntimeError, match="保留句柄"):
             await adapter.stop()
-        assert adapter._thread is thread and adapter._app is app
+        assert adapter._runtime._thread is thread
         with pytest.raises(RuntimeError):
             await adapter.start()
         builder.build.assert_not_called()
     finally:
-        adapter._thread = None
+        adapter._runtime._thread = None
 
 
 async def test_both_request_pools_receive_proxy(channel) -> None:
@@ -250,7 +264,7 @@ async def test_dead_updater_returns_control_to_supervisor(channel, monkeypatch: 
     adapter, app, requests, _ = channel
     monkeypatch.setattr("channels.telegram.polling._POLL_STALL", 0.1)
     await adapter.start()
-    thread = adapter._thread
+    thread = adapter._runtime._thread
     assert thread is not None
     await asyncio.to_thread(thread.join, 2)
     assert not thread.is_alive() and adapter.status is ChannelStatus.ERROR
@@ -258,29 +272,123 @@ async def test_dead_updater_returns_control_to_supervisor(channel, monkeypatch: 
     assert app.updater.stops == 1 and all(request.closed for request in requests)
 
 
+async def test_metadata_queries_use_owner_loop_and_preserve_scoped_targets(
+    channel, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, _, _, _ = channel
+    calls: list[asyncio.AbstractEventLoop] = []
+    denied = False
+
+    async def chat(bot: PollingBot, chat_id: int | str) -> SimpleNamespace:
+        calls.append(asyncio.get_running_loop())
+        assert int(chat_id) == -123
+        return SimpleNamespace(id=-123, type="supergroup", title="group", username=None,
+                               first_name=None, description="description", invite_link=None,
+                               get_member_count=Mock())
+
+    async def count(bot: PollingBot, chat_id: int | str) -> int:
+        calls.append(asyncio.get_running_loop())
+        if denied:
+            raise PermissionError
+        return 17
+
+    async def member(bot: PollingBot, chat_id: int, user_id: int) -> SimpleNamespace:
+        calls.append(asyncio.get_running_loop())
+        assert (chat_id, user_id) == (-123, 42)
+        return SimpleNamespace(status="administrator", user=SimpleNamespace(id=42, full_name="Alice", is_bot=False))
+
+    monkeypatch.setattr(PollingBot, "get_chat", chat)
+    monkeypatch.setattr(PollingBot, "get_chat_member_count", count)
+    monkeypatch.setattr(PollingBot, "get_chat_member", member)
+    await adapter.start()
+    target = build_entity_scope("group", "telegram", "-123", "topic:7")
+    user = await adapter.get_user_info("42", target)
+    info = await adapter.get_channel_info(target)
+    assert (user.user_name, user.role) == ("Alice", ChannelUserRole.ADMIN)
+    assert (info.channel_type, info.member_count) == (ChannelType.GROUP, 17)
+    assert json.loads(await adapter.get_chat_info("-123"))["member_count"] == 17
+    denied = True
+    partial = await adapter.get_channel_info("-123")
+    assert partial.channel_name == "group" and partial.member_count is None
+    assert len(calls) == 7 and set(calls) == {adapter._runtime._loop}
+    assert asyncio.get_running_loop() not in calls
+
+
+async def test_cancel_propagates_to_sdk_and_stop_rejects_new_calls(channel) -> None:
+    adapter, _, _, _ = channel
+    started, cancelled = threading.Event(), threading.Event()
+
+    async def blocked(bot: PollingBot) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    await adapter.start()
+    task = asyncio.create_task(adapter._runtime.call(blocked))
+    assert await asyncio.to_thread(started.wait, 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await asyncio.to_thread(cancelled.wait, 2)
+    await adapter.stop()
+    started.clear()
+    with pytest.raises(RuntimeError, match="未就绪"):
+        await adapter._runtime.call(blocked)
+    assert not started.is_set()
+
+
+async def test_stopping_runtime_does_not_cancel_the_calling_task(channel) -> None:
+    adapter, _, _, _ = channel
+    started = threading.Event()
+
+    async def blocked(bot: PollingBot) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    await adapter.start()
+    task = asyncio.create_task(adapter._runtime.call(blocked))
+    assert await asyncio.to_thread(started.wait, 2)
+    await adapter.stop()
+    with pytest.raises(RuntimeError, match="已停止"):
+        await asyncio.wait_for(task, 1)
+    assert not task.cancelled()
+
+
+async def test_builder_failure_closes_resources_on_owner_loop(channel) -> None:
+    adapter, _, requests, builder = channel
+    builder.build.side_effect = RuntimeError("invalid builder")
+    with pytest.raises(RuntimeError, match="invalid builder"):
+        await adapter.start()
+    assert adapter.status == ChannelStatus.ERROR
+    assert len(requests) == 2 and all(request.closed for request in requests)
+    assert adapter._runtime._thread is None
+
+
 async def test_startup_error_redacts_token_and_keeps_error_type(channel) -> None:
     adapter, _, _, _ = channel
     token = "123456:DO_NOT_LOG"
     adapter._config = TelegramConfig(bot_token=token)
-    message = adapter._format_startup_error(InvalidToken(f"Token {token} rejected"))
+    message = adapter._runtime._format_error(InvalidToken(f"Token {token} rejected"))
     assert token not in message
     assert "InvalidToken" in message
 
 
-async def test_cancel_before_first_coroutine_step_closes_requests(channel, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_stop_before_first_coroutine_step_allocates_no_clients(channel, monkeypatch: pytest.MonkeyPatch) -> None:
     adapter, _, requests, _ = channel
     new_event_loop = asyncio.new_event_loop
 
     def stopped_loop() -> asyncio.AbstractEventLoop:
         loop = new_event_loop()
-        loop.call_soon(adapter._stop_in_loop)
+        loop.call_soon(adapter._runtime._request_stop)
         return loop
 
-    monkeypatch.setattr(asyncio, "new_event_loop", stopped_loop)
-    with pytest.raises(RuntimeError, match="就绪前已退出"):
+    monkeypatch.setattr(asyncio.events, "new_event_loop", stopped_loop)
+    with pytest.raises(RuntimeError, match="启动已取消"):
         await adapter.start()
-    assert adapter._thread is None
-    assert all(request.closed for request in requests)
+    assert adapter._runtime._thread is None
+    assert not requests
 
 
 @pytest.mark.parametrize("method,stage", [("getMe", "初始化/getMe"), ("deleteWebhook", "启动轮询/deleteWebhook")])
@@ -315,7 +423,7 @@ async def test_real_sdk_timeout_closes_both_http_clients(
         with pytest.raises(RuntimeError, match=stage) as error:
             await adapter.start()
         assert "TimedOut" in str(error.value)
-        assert adapter._thread is None
+        assert adapter._runtime._thread is None
         assert called.count("getMe") == 1
         assert len(requests) == 2 and all(request._client.is_closed for request in requests)
     finally:

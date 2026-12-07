@@ -5,6 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional
 
+from agent.channel.channel_types import ChannelStatus
+
+
+@dataclass(frozen=True, slots=True)
+class PollHealth:
+    """供主线程读取的同一轮入站状态。"""
+
+    status: ChannelStatus
+    detail: str
+    last_success_at: float | None = None
+
 
 @dataclass
 class ThreadSpec:
