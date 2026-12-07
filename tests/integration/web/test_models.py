@@ -1,16 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
-from agent.llm.llm_client import LLMClientConfig
+from agent.llm.llm_manager import LLMManager
 from services.model import ModelService
-
-_serialize_model_config = ModelService().serialize_model_config
-
 from web.routers.models import (
     CreateModelReq,
     CreateProviderReq,
@@ -19,54 +15,32 @@ from web.routers.models import (
 )
 
 
-class FakeManager:
-    def __init__(self) -> None:
-        self.provider = SimpleNamespace(api_key="secret-provider-key")
-        self.updated: dict = {}
-
-    def list_providers(self):
-        return [{
-            "id": "provider",
-            "name": "Provider",
-            "api_key": self.provider.api_key,
-        }]
-
-    def get_provider(self, provider_id: str):
-        return self.provider if provider_id == "provider" else None
-
-    def get_client(self, model_id: str):
-        if model_id != "model":
-            return None
-        return SimpleNamespace(config=LLMClientConfig(
-            name="model",
-            model="gpt-4.1",
-            provider_id="provider",
-            api_key=self.provider.api_key,
-        ))
-
-    def update_provider(self, provider_id: str, **kwargs):
-        self.updated = kwargs
-        return provider_id == "provider"
-
-
-def test_service_masks_all_read_api_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModelService:
+    manager = LLMManager(str(tmp_path / "models.json"))
+    assert manager.add_provider("provider", api_key="secret-provider-key")
     service = ModelService()
-    manager = FakeManager()
     monkeypatch.setattr(service, "_manager", lambda: manager)
+    return service
 
+
+def test_service_masks_all_read_api_keys(service: ModelService) -> None:
+    assert service.add_model("provider", "model", model="gpt-4.1")
     providers = service.list_providers()
+    provider = service.get_provider("provider")
     model = service.get_model_config("model")
 
-    assert "secret-provider-key" not in providers[0]["api_key"]
-    assert model is not None
-    assert "secret-provider-key" not in model["api_key"]
+    assert provider is not None and model is not None
+    assert providers[0]["api_key"] == provider["api_key"] == model["api_key"] == "secr****-key"
+    assert "secret-provider-key" not in str((providers, provider, model))
+    assert model["reasoning_levels"] == []
+    assert "reasoning_checks" not in model
 
 
 def test_copied_model_names_and_provider_order_over_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from agent.llm.llm_manager import LLMManager
     from web.routers import models
 
     manager = LLMManager(str(tmp_path / "models.json"))
@@ -97,24 +71,15 @@ def test_copied_model_names_and_provider_order_over_http(tmp_path: Path, monkeyp
     assert client.get(f"{root}/models").json()[0]["model"] == "Remote"
 
 
-def test_masked_or_empty_key_preserves_existing_secret(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service = ModelService()
-    manager = FakeManager()
-    monkeypatch.setattr(service, "_manager", lambda: manager)
-
-    assert service.update_provider("provider", api_key="secr****-key", name="New")
-    assert manager.updated == {"name": "New"}
+@pytest.mark.parametrize("key", ["secr****-key", ""])
+def test_masked_or_empty_key_preserves_existing_secret(service: ModelService, key: str) -> None:
+    assert service.update_provider("provider", api_key=key, name="New")
+    provider = service.get_provider("provider")
+    assert provider is not None and provider["name"] == "New"
+    assert service.resolve_provider_api_key("provider", "") == "secret-provider-key"
 
 
-def test_error_sanitization_removes_configured_and_request_keys(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service = ModelService()
-    manager = FakeManager()
-    monkeypatch.setattr(service, "_manager", lambda: manager)
-
+def test_error_sanitization_removes_configured_and_request_keys(service: ModelService) -> None:
     result = service.sanitize_error(
         RuntimeError("secret-provider-key request-secret"),
         "request-secret",
@@ -141,7 +106,7 @@ def test_extended_parameters_keep_top_level_and_body_separate() -> None:
 
 
 def test_serialization_merges_legacy_extra_body() -> None:
-    serialized = _serialize_model_config({
+    serialized = ModelService.serialize_model_config({
         "request_params": {"api_version": "2025-01-01"},
         "extra_body": {"new": True},
         "extra_params": {"legacy": True},
