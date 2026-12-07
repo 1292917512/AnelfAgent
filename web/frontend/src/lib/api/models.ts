@@ -19,7 +19,7 @@ import type {
   SubAgentFacets,
   SubAgentProfile,
   TestChatResult,
-  ReasoningEffort,
+  GeneratedThinking,
   UpdateModelConfig,
   UpdateProviderConfig,
 } from "@/lib/types";
@@ -65,8 +65,13 @@ export const modelsApi = {
     api.put(`/models/${encodeURIComponent(modelId)}/priority-move/${encodeURIComponent(modelType)}`, { direction }),
   test: (baseUrl: string, apiKey: string, providerId = "", apiType = "openai", proxyMode: ProxyMode = "system") =>
     api.post("/models/test", { base_url: baseUrl, api_key: apiKey, provider_id: providerId, api_type: apiType, proxy_mode: proxyMode }),
-  testReasoning: (modelId: string, effort: ReasoningEffort) =>
-    api.post<{ ok: boolean; error?: string }>("/models/test-reasoning", { model_id: modelId, effort }, { errorFeedback: "local", timeout: 35000 }),
+  generateThinking: async (modelId: string, options: { regenerate?: boolean; provider_id?: string } = {}) => {
+    const { data } = await api.post<({ ok: true } & GeneratedThinking) | { ok: false; error: string }>(
+      "/models/test-reasoning", { model_id: modelId, ...options }, { errorFeedback: "local", timeout: 135000 },
+    );
+    if (!data.ok) throw new Error(data.error);
+    return data;
+  },
   /** 真实链路对话测试（保存并测试）：draft 为编辑中的模型草稿 */
   testChat: (providerId: string, modelId = "", draft?: UpdateModelConfig) =>
     api.post<TestChatResult>("/models/test-chat", {

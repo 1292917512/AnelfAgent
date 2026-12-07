@@ -447,7 +447,9 @@ test("Cognee reasoning edits survive failures and independent saves", async ({ p
     enabled: true, sync_enabled: true, recall_enabled: true,
     chat: { source: "auto", model_id: "", provider: "openai", model: "", api_key: "", endpoint: "", api_version: "", instructor_mode: "", max_completion_tokens: 0, reasoning_effort: "", extra_args: {} },
     embedding: { source: "auto", model_id: "", provider: "openai", model: "", api_key: "", endpoint: "", dimensions: 0 },
-    options: { chat_providers: ["openai"], embed_providers: ["openai"], instructor_modes: [""], reasoning_efforts: ["", "off", "low", "high"], settings_fields: [] },
+    options: { chat_providers: ["openai"], embed_providers: ["openai"], instructor_modes: [""], reasoning_efforts: ["", "off", "low", "high"],
+      chat_modes: { auto: [""], auto_model: "glm", model: { glm: [""] }, custom: { openai: [""] },
+        reasoning: { glm: { reasoning_levels: ["off", "low", "high"] } } }, settings_fields: [] },
   };
   await page.route("**/api/memory/cognee/config", async (route) => {
     if (route.request().method() === "PUT") {
@@ -469,6 +471,10 @@ test("Cognee reasoning edits survive failures and independent saves", async ({ p
   const chat = page.locator("section").filter({ has: page.getByRole("heading", { name: "Extraction Model", exact: true }) });
   const embedding = page.locator("section").filter({ has: page.getByRole("heading", { name: "Embedding Model", exact: true }) });
   const effort = chat.getByRole("combobox", { name: "Reasoning effort", exact: true });
+  await expect(effort.locator("option")).toHaveCount(4);
+  await chat.getByRole("button", { name: "Custom", exact: true }).click();
+  await expect(effort).toBeDisabled();
+  await chat.getByRole("button", { name: "Auto", exact: true }).click();
   await effort.selectOption("off");
   await chat.getByRole("button", { name: "Save", exact: true }).click();
   await expect(chat.getByRole("alert")).toHaveText("Thinking budget must be lower than the output limit");

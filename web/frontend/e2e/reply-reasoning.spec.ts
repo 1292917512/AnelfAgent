@@ -43,30 +43,21 @@ test("chat overrides stay with their model and do not overwrite global reasoning
   await expect(local).toHaveValue("off");
   expect(live).toEqual([{ chat_id: expect.any(String), model_id: "first", effort: "off" }]);
   expect(updates).toEqual([]);
-  await page.getByRole("combobox", { name: "Thinking Level", exact: true }).selectOption("low");
-  await page.getByRole("button", { name: "Save global model settings" }).click();
-  await expect(page.getByText("Global settings saved")).toBeVisible();
-  expect(updates).toEqual([{ reasoning_effort: "low" }]);
+  await expect(page.getByRole("combobox", { name: "Thinking Level", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Generate contract/ })).toHaveCount(0);
   const toggle = page.getByRole("switch", { name: "Adjust with Jev" });
   await toggle.click();
-  const limit = page.getByRole("spinbutton", { name: "Automatic rounds per reply" });
-  await expect(limit).toHaveValue("5");
-  await limit.fill("0");
-  await expect(page.getByRole("button", { name: "Save global model settings" })).toBeDisabled();
-  await limit.fill("3");
-  await page.getByRole("button", { name: "Save global model settings" }).click();
-  await expect(page.getByText("Global settings saved")).toBeVisible();
-  expect(updates[1]).toEqual({ reply_reasoning_auto: true, reply_reasoning_auto_rounds: 3 });
+  await expect(toggle).toBeChecked();
+  await expect(page.getByRole("spinbutton")).toHaveCount(0);
+  expect(updates).toEqual([{ reply_reasoning_auto: true }]);
   await local.selectOption("model");
   await expect(local).toHaveValue("model");
   await local.selectOption("");
   await expect(local).toHaveValue("");
   expect(live[live.length - 1]).toMatchObject({ model_id: "first", effort: null });
   await toggle.click();
-  await page.getByRole("button", { name: "Save global model settings" }).click();
-  await expect(page.getByText("Global settings saved")).toBeVisible();
-  await expect(limit).toHaveCount(0);
-  expect(updates[2]).toEqual({ reply_reasoning_auto: false });
+  await expect(toggle).not.toBeChecked();
+  expect(updates[1]).toEqual({ reply_reasoning_auto: false });
   await local.selectOption("off");
   await expect(local).toHaveValue("off");
   await page.keyboard.press("Escape");
@@ -82,4 +73,34 @@ test("chat overrides stay with their model and do not overwrite global reasoning
   await page.getByRole("textbox", { name: "Message", exact: true }).fill("hello");
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => sent).toEqual([{ model_id: "first", effort: "off" }]);
+});
+
+test("a missing contract locks the workspace until a single full check succeeds", async ({ page }) => {
+  let generated = false;
+  const checks: unknown[] = [];
+  await page.route("**/api/models/priorities", (route) => route.fulfill({ json: { chat: [
+    { id: "demo", model: "demo", enabled: true, is_default: true, supports_reasoning: true, supports_tools: true,
+      reasoning_testable: true, reasoning_effort: "max", reasoning_levels: generated ? ["low", "high"] : [] },
+  ] } }));
+  await page.route("**/api/models/test-reasoning", (route) => {
+    checks.push(route.request().postDataJSON());
+    generated = true;
+    return route.fulfill({ json: { ok: true, thinking: { param: "reasoning_effort", map: { low: "low", high: "high" } },
+      reasoning_levels: ["low", "high"], reply_reasoning_auto: false } });
+  });
+  await page.goto("/webui/");
+  await openWebChat(page);
+  await page.getByRole("button", { name: "Thinking Level", exact: true }).click();
+  const level = page.getByLabel("Thinking level for this chat", { exact: true });
+  const toggle = page.getByRole("switch", { name: "Adjust with Jev" });
+  const generate = page.getByRole("button", { name: "Generate contract (uses quota)" });
+  await expect(level).toBeDisabled();
+  await expect(toggle).toBeDisabled();
+  await generate.click();
+  await expect(generate).toHaveCount(0);
+  await expect(level).toBeEnabled();
+  await expect(toggle).toBeEnabled();
+  await expect(toggle).not.toBeChecked();
+  await expect(level.locator('option[value="max"]')).toHaveCount(0);
+  expect(checks).toEqual([{ model_id: "demo" }]);
 });

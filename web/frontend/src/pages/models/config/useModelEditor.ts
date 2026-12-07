@@ -1,17 +1,19 @@
 import { useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { modelsApi } from "@/lib/api";
+import { useGenerateThinking, useRefreshModels } from "@/lib/model-queries";
 import type { ModelConfig, ProviderConfig, TestChatResult, UpdateModelConfig } from "@/lib/types";
 import { parseBuiltinTools, parseHeaders, parseJsonObject, validateModelFields, type ModelFieldErrors } from "./model-editor-data";
 import { remoteModelsQuery } from "./remote-models-query";
 
-type JsonField = "request_params" | "extra_body" | "extra_headers" | "thinking";
+type JsonField = "request_params" | "extra_body" | "extra_headers";
 export interface ModelTestState { status: "idle" | "running" | "success" | "error"; result?: TestChatResult; snapshot?: string }
 
 export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onSaved: () => void) {
   const { t } = useTranslation("models");
   const client = useQueryClient();
+  const refresh = useRefreshModels();
   const [draft, setDraft] = useState<UpdateModelConfig>(() => ({
     model: model.model,
     context_window: model.context_window ?? 0,
@@ -42,15 +44,20 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
     request_params: JSON.stringify(model.request_params ?? {}, null, 2),
     extra_body: JSON.stringify(model.extra_body ?? {}, null, 2),
     extra_headers: JSON.stringify(model.extra_headers ?? {}, null, 2),
-    thinking: JSON.stringify(model.thinking ?? {}, null, 2),
   }));
   const [jsonEnabled, setJsonEnabled] = useState<Record<JsonField, boolean>>(() => ({
     request_params: Object.keys(model.request_params ?? {}).length > 0,
     extra_body: Object.keys(model.extra_body ?? {}).length > 0,
     extra_headers: Object.keys(model.extra_headers ?? {}).length > 0,
-    thinking: Object.keys(model.thinking ?? {}).length > 0,
   }));
-  const [jsonErrors, setJsonErrors] = useState<Partial<Record<JsonField, string>>>({});
+  // 协约可能被工作区或供应商批量生成。只有手动编辑才提交它，避免旧表单覆盖新协约。
+  const savedThinking = JSON.stringify(model.thinking ?? {}, null, 2);
+  const [thinkingDraft, setThinkingDraft] = useState<string | null>(null);
+  const [jsonErrors, setJsonErrors] = useState<Partial<Record<JsonField | "thinking", string>>>({});
+  const editThinking = (text: string) => {
+    setThinkingDraft(text === savedThinking ? null : text);
+    setJsonErrors((prev) => ({ ...prev, thinking: undefined }));
+  };
   const [builtinToolsText, setBuiltinToolsText] = useState(() => (model.builtin_tools ?? [])
     .map((item) => typeof item === "string" ? item : JSON.stringify(item)).join(", "));
   const [builtinToolsError, setBuiltinToolsError] = useState<string>();
@@ -61,20 +68,25 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
   const remoteQuery = useQuery({ ...remoteModelsQuery(provider.id), enabled: false });
   const update = useMutation({
     mutationFn: (payload: UpdateModelConfig) => modelsApi.update(model.id, payload),
-    onSuccess: async () => {
-      await Promise.all([client.invalidateQueries({ queryKey: ["providerModels", provider.id] }),
-        client.invalidateQueries({ queryKey: ["providers"] }), client.invalidateQueries({ queryKey: ["priorities"] })]);
-    },
+    onSuccess: () => Promise.all([refresh(), client.invalidateQueries({ queryKey: ["providers"] })]),
   });
-  const busy = update.isPending || test.status === "running";
+  const generation = useGenerateThinking(model.id, (result) => {
+    const nextDraft = { ...draft, reply_reasoning_auto: result.reply_reasoning_auto };
+    setDraft(nextDraft);
+    setSavedSnapshot(JSON.stringify({ draft: nextDraft, jsonDrafts, jsonEnabled, builtinToolsText }));
+    setTest({ status: "idle" });
+  });
+  const batchActive = useIsMutating({ mutationKey: ["providerThinking", provider.id] }) > 0;
+  const busy = update.isPending || generation.isPending || test.status === "running";
   const buildPayload = (): UpdateModelConfig | null => {
-    const errors: Partial<Record<JsonField, string>> = {};
+    const errors: typeof jsonErrors = {};
     const invalidFields = validateModelFields(draft);
     setFieldErrors(invalidFields);
     const payload: UpdateModelConfig = { ...draft, model: draft.model?.trim() };
     for (const field of ["request_params", "extra_body", "extra_headers", "thinking"] as const) {
       try {
-        const text = jsonEnabled[field] ? jsonDrafts[field] : "{}";
+        if (field === "thinking" && thinkingDraft === null) continue;
+        const text = field === "thinking" ? thinkingDraft?.trim() || "{}" : jsonEnabled[field] ? jsonDrafts[field] : "{}";
         if (field === "extra_headers") payload.extra_headers = parseHeaders(text);
         else payload[field] = parseJsonObject(text);
       } catch (error) {
@@ -97,6 +109,7 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
     try {
       try { await update.mutateAsync(payload); }
       catch { return; }
+      setThinkingDraft(null);
       setSavedSnapshot(submitted);
       if (!withTest) { onSaved(); return; }
       setTest({ status: "running", snapshot: submitted });
@@ -113,6 +126,8 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
   return { draft, patch, fieldErrors, jsonDrafts, setJsonDrafts, jsonEnabled, setJsonEnabled, jsonErrors, setJsonErrors,
     builtinToolsText, setBuiltinToolsText, builtinToolsError, setBuiltinToolsError, remoteQuery,
     remoteIds: (remoteQuery.data?.models ?? []).map((item) => item.id), test, busy, save, error: update.error,
-    dirty: snapshot !== savedSnapshot, stale: test.snapshot !== undefined && test.snapshot !== snapshot };
+    generation, batchActive, thinking: thinkingDraft ?? savedThinking, editThinking,
+    dirty: thinkingDraft !== null || snapshot !== savedSnapshot,
+    stale: test.snapshot !== undefined && (thinkingDraft !== null || test.snapshot !== snapshot) };
 }
 export type ModelEditorState = ReturnType<typeof useModelEditor>;

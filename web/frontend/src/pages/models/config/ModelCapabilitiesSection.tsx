@@ -1,14 +1,13 @@
 import { useTranslation } from "react-i18next";
 import type { ModelConfig } from "@/lib/types";
-import { Select, Switch } from "@/components/ui";
+import { Select, Switch, Textarea } from "@/components/ui";
 import { ReasoningDefaults } from "@/components/models/ReasoningDefaults";
 import { MediaProtocolField, ModelTypeField } from "./ModelRoutingFields";
-import { JsonSection } from "./ModelJsonSection";
 import type { ModelEditorState } from "./useModelEditor";
 
 export function ModelCapabilitiesSection({ model, editor }: { model: ModelConfig; editor: ModelEditorState }) {
   const { t } = useTranslation("models");
-  const { draft, patch, jsonDrafts, setJsonDrafts, jsonEnabled, setJsonEnabled, jsonErrors, setJsonErrors } = editor;
+  const { draft, patch, thinking, editThinking, jsonErrors } = editor;
   return <section aria-label={t("editorCapabilities")} className="space-y-4 border-t border-border pt-5">
     <div>
       <h3 className="text-sm font-semibold text-heading">{t("editorCapabilities")}</h3>
@@ -50,19 +49,21 @@ export function ModelCapabilitiesSection({ model, editor }: { model: ModelConfig
       <div className="flex items-center justify-between gap-3">
         <div>
           <span className="text-sm font-medium">{t("deepThinking")}</span>
-          <p className="mt-1 text-xs leading-relaxed text-muted">{t("effortHint")}</p>
         </div>
         <Switch label={t("deepThinking")} checked={draft.supports_reasoning ?? false} onChange={(supports_reasoning) => {
           patch({ supports_reasoning, ...(!supports_reasoning ? { reasoning_effort: "", reply_reasoning_auto: false } : {}) });
         }} />
       </div>
-      {(draft.supports_reasoning || jsonEnabled.thinking) && <div className="mt-4 space-y-3">
-        {draft.supports_reasoning && <ReasoningDefaults model={model} value={draft} onChange={patch} saved={!editor.dirty} />}
-        {draft.chat_protocol === "responses" && <p className="text-xs leading-relaxed text-muted">{t("responsesThinkingHint")}</p>}
-        <JsonSection label={t("modelFields.thinking")} hint={t("modelFields.thinkingHint")}
-          enabled={jsonEnabled.thinking} onEnabledChange={(value) => setJsonEnabled((prev) => ({ ...prev, thinking: value }))}
-          value={jsonDrafts.thinking} onChange={(value) => { setJsonDrafts((prev) => ({ ...prev, thinking: value })); setJsonErrors((prev) => ({ ...prev, thinking: undefined })); }}
-          error={jsonErrors.thinking} />
+      {(draft.supports_reasoning || !!Object.keys(model.thinking ?? {}).length) && <div className="mt-4 space-y-3">
+        {draft.supports_reasoning && <ReasoningDefaults model={model} value={draft} onChange={patch}
+          saved={!editor.dirty && !editor.batchActive} generation={editor.generation} />}
+        <details className="text-xs text-muted" open={jsonErrors.thinking ? true : undefined}>
+          <summary className="cursor-pointer">{t("manualThinking")}</summary>
+          <Textarea aria-label={t("modelFields.thinking")} aria-invalid={!!jsonErrors.thinking} rows={5}
+            className="mt-2 font-mono text-xs" spellCheck={false} value={thinking}
+            onChange={(event) => editThinking(event.target.value)} />
+          <p className={jsonErrors.thinking ? "text-danger" : "text-muted"}>{jsonErrors.thinking ?? t("modelFields.thinkingHint")}</p>
+        </details>
       </div>}
     </div>
     <ModelTypeField value={draft.model_types ?? []} onChange={(model_types) => patch({ model_types })} />

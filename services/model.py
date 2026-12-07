@@ -62,6 +62,15 @@ class ModelService:
         from agent.llm.reasoning import normalize_effort
         return normalize_effort(value)
 
+    def effort_options(self, model_type: str, model_id: str) -> list[str]:
+        """配置中心展示实际候选的协约，空档继承模型配置。"""
+        manager = self._manager()
+        if model_type == "vision":
+            client = manager.get_vision_client()
+        else:
+            client = manager.get_enabled_client(model_id) if model_id else manager.get_default()
+        return ["", *client.reply_efforts.levels] if client else [""]
+
     @staticmethod
     def _manager() -> "LLMManager":
         from agent.llm import get_llm_manager
@@ -130,7 +139,7 @@ class ModelService:
             return None
         cfg = client.config
         d = cfg.to_model_dict()
-        d.pop("reasoning_checks", None)
+        d.pop("thinking_endpoint", None)
         d.update(client.reply_efforts.fields())
         d["media_protocol"] = cfg.effective_media_protocol
         d["provider_id"] = cfg.provider_id
@@ -149,8 +158,12 @@ class ModelService:
     def set_provider_model_order(self, provider_id: str, expected: list[str], model_ids: list[str]) -> bool:
         return self._manager().set_provider_model_order(provider_id, expected, model_ids)
 
-    async def verify_reply_effort(self, model_id: str, effort: str) -> None:
-        await self._manager().verify_reply_effort(model_id, effort)
+    async def generate_thinking(
+        self, model_id: str, *, provider_id: str | None, regenerate: bool, effort: str | None,
+    ) -> dict[str, Any]:
+        return await self._manager().generate_thinking(
+            model_id, provider_id=provider_id, regenerate=regenerate, effort=effort,
+        )
 
     def update_model(self, model_id: str, **kwargs: Any) -> bool:
         return self._manager().update_model(model_id, **kwargs)
@@ -498,6 +511,7 @@ class ModelService:
             cfg_dict = existing.config.to_dict()
             # to_dict 未覆盖的字段显式补齐，保证测试配置与线上一致
             cfg_dict["reasoning_effort"] = existing.config.reasoning_effort
+            cfg_dict["thinking_endpoint"] = existing.config.thinking_endpoint
             cfg_dict["embedding_dims"] = existing.config.embedding_dims
             cfg_dict["embedding_max_batch"] = existing.config.embedding_max_batch
         cfg_dict.update({
@@ -509,10 +523,12 @@ class ModelService:
             "provider_id": provider_id,
         })
         if draft:
+            if "thinking" in draft and draft["thinking"] != cfg_dict.get("thinking"):
+                cfg_dict["thinking_endpoint"] = ""
             cfg_dict.update({
                 k: v for k, v in draft.items()
                 if k in LLMClientConfig.__dataclass_fields__
-                and k not in ("name", "base_url", "api_key", "api_type", "proxy_mode")
+                and k not in ("name", "base_url", "api_key", "api_type", "proxy_mode", "thinking_endpoint", "provider_id")
             })
         if not str(cfg_dict.get("model") or "").strip():
             return {"ok": False, "error": "尚未填写模型标识"}

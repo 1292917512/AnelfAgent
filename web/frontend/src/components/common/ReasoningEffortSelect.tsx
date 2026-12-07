@@ -1,37 +1,36 @@
-import type { TFunction } from "i18next";
-import i18n from "@/i18n";
-import type { ReasoningEffort } from "@/lib/types";
+import { useTranslation } from "react-i18next";
+import type { ReasoningEffort, ReplyCapabilities } from "@/lib/types";
+import { Select } from "@/components/ui";
+import { usePriorities } from "@/components/models/ModelSelect";
 
-/** reasoning effort 的 7 个等级（与后端 ReasoningEffort 一一对应） */
-export const REASONING_EFFORT_VALUES = [
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-] as const satisfies readonly ReasoningEffort[];
-
-function cap(s: string): string {
-  return s.charAt(0).toUpperCase() + s.slice(1);
+/** 选择器与实际出站目标一致。指定模型不可用时不借用其他模型的协约。 */
+export function useEffortModel(modelId?: string | null, type = "chat") {
+  const models = usePriorities().data?.[type]?.filter((item) => item.enabled !== false);
+  return modelId ? models?.find((item) => item.id === modelId)
+    : models?.find((item) => item.is_default) ?? models?.[0];
 }
 
-/**
- * 渲染 7 个 reasoning effort <option>（label 取 t(`${keyPrefix}effort{Off|Minimal|...}`)，
- * 档位名后括号标注下发给端点的具体等级标签，如「深度（high）」）。
- * 各页面命名空间前缀不同：config 页 "tasks."、heartbeat 页 "schedule."、models 页无前缀。
- * 空值/「跟随模型」等首选项由调用方按语义自行添加。
- */
-export function ReasoningEffortOptions({ t, keyPrefix = "", levels = REASONING_EFFORT_VALUES, switchOnly }: {
-  t: TFunction; keyPrefix?: string; levels?: readonly ReasoningEffort[]; switchOnly?: boolean;
+export function ReasoningEffortOptions({ model }: { model?: ReplyCapabilities }) {
+  const { t, i18n } = useTranslation("models");
+  const zh = i18n.language?.startsWith("zh");
+  return <>{model?.reasoning_levels?.map((level) => {
+    const name = t(`effort${level.charAt(0).toUpperCase()}${level.slice(1)}`);
+    return <option key={level} value={level}>
+      {model.reasoning_switch_only && level !== "off" ? t("effortOn") : zh ? `${name}（${level}）` : `${name} (${level})`}
+    </option>;
+  })}</>;
+}
+
+export function ReasoningEffortSelect({ model, label, value, onChange, placeholder, disabled }: {
+  model?: ReplyCapabilities; label: string; value?: string | null; placeholder?: string; disabled?: boolean;
+  onChange: (effort: ReasoningEffort | "") => void;
 }) {
-  const [lp, rp] = i18n.language?.startsWith("zh") ? ["（", "）"] : [" (", ")"];
-  return (
-    <>
-      {levels.map((v) => (
-        <option key={v} value={v}>{switchOnly && v !== "off" ? t("effortOn") : `${t(`${keyPrefix}effort${cap(v)}`)}${lp}${v}${rp}`}</option>
-      ))}
-    </>
-  );
+  const { t } = useTranslation("models");
+  const levels = model?.reasoning_levels ?? [];
+  return <Select className="w-full" aria-label={label} disabled={disabled || !levels.length}
+    value={levels.find((level) => level === value) ?? ""}
+    onChange={(event) => onChange(levels.find((level) => level === event.target.value) ?? "")}>
+    <option value="">{placeholder ?? t("effortProviderDefault")}</option>
+    <ReasoningEffortOptions model={model} />
+  </Select>;
 }

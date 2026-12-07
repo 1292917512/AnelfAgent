@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from agent.llm.config import LLMClientConfig
+from agent.llm.reasoning import CANONICAL_EFFORTS, standard_thinking
 from agent.memory.cognee.config import (
     CogneeChatModelConfig,
     CogneeEmbeddingModelConfig,
@@ -20,7 +22,7 @@ from agent.memory.cognee.llm_bridge import (
 )
 
 
-class _FakeClientConfig:
+class _FakeClientConfig(LLMClientConfig):
     def __init__(
         self,
         name: str,
@@ -48,7 +50,7 @@ class _FakeClientConfig:
         self.extra_headers: dict[str, str] = {}
         self.extra_params: dict[str, Any] = {}
         self.reasoning_effort = ""
-        self.thinking: dict[str, Any] = {}
+        self.thinking = standard_thinking(CANONICAL_EFFORTS) if supports_reasoning else {}
         self.timeout = timeout
 
     @property
@@ -291,8 +293,10 @@ def test_custom_anthropic_native_does_not_require_sdk() -> None:
 
 
 def test_reasoning_model_without_contract_does_not_invent_thinking_parameters() -> None:
-    cfg = CogneeChatModelConfig(source="model", model_id="qwen-thinking").normalized()
-    payload = resolve_chat_llm_config(cfg, _manager())
+    manager = _manager()
+    manager.get_client("qwen-thinking").config.thinking = {}
+    cfg = CogneeChatModelConfig(source="model", model_id="qwen-thinking", reasoning_effort="high").normalized()
+    payload = resolve_chat_llm_config(cfg, manager)
     assert "extra_body" not in payload["llm_args"]
     assert "reasoning_effort" not in payload["llm_args"]
 
@@ -395,6 +399,7 @@ def test_explicit_extra_args_override() -> None:
 def test_draft_merges_overrides_without_losing_request_contract_or_mutating_model() -> None:
     manager = _manager()
     cfg = manager._clients["sf-chat"].config
+    cfg.supports_reasoning = True
     cfg.extra_params = {"vendor": "default", "metadata": {"source": "model"}}
     cfg.extra_headers = {"X-Tenant": "tenant", "X-Route": "primary"}
     cfg.thinking = {"param": "thinking.type", "on": "enabled", "off": "disabled"}
@@ -502,11 +507,12 @@ def test_all_sources_forward_explicit_budget_and_preserve_config(source):
     assert cfg.extra_args == {"max_tokens": 9999}
 
 
-def test_custom_reasoning_uses_litellm_parameter_and_model_uses_declared_contract():
+def test_only_registered_model_can_override_reasoning_with_a_contract():
     custom = resolve_chat_llm_config(CogneeChatModelConfig(
         source="custom", model="openai/test", reasoning_effort="off"), _manager())
-    assert custom["llm_args"]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in custom["llm_args"]
     manager = _manager()
+    manager._clients["sf-chat"].config.supports_reasoning = True
     manager._clients["sf-chat"].config.thinking = {
         "param": "reasoning_effort", "map": {"low": "low"}, "off": "none"}
     model = resolve_chat_llm_config(CogneeChatModelConfig(
@@ -528,6 +534,7 @@ def test_thinking_budget_cannot_consume_entire_completion_budget(in_body: bool) 
 def test_model_thinking_contract_applies_to_all_sources(source: str, effort: str) -> None:
     manager = _manager()
     model = manager._clients["sf-chat"].config
+    model.supports_reasoning = True
     model.thinking = {"param": "thinking.type", "on": "enabled", "off": "disabled"}
     model.extra_body = {"thinking": {"type": "enabled", "budget_tokens": 4096}}
     payload = resolve_chat_llm_config(CogneeChatModelConfig(
@@ -539,13 +546,15 @@ def test_model_thinking_contract_applies_to_all_sources(source: str, effort: str
     assert model.extra_body["thinking"]["budget_tokens"] == 4096
 
 
-def test_unsupported_explicit_effort_is_not_silently_ignored() -> None:
+def test_unavailable_effort_inherits_only_an_applicable_model_default() -> None:
     manager = _manager()
-    manager._clients["sf-chat"].config.thinking = {"param": "reasoning_effort", "map": {"low": "low"}}
-    with pytest.raises(CogneeConfigError, match="不支持 'high'"):
-        resolve_chat_llm_config(CogneeChatModelConfig(
-            source="model", model_id="sf-chat", reasoning_effort="high",
-        ), manager)
+    model = manager._clients["sf-chat"].config
+    model.supports_reasoning = True
+    model.reasoning_effort = "low"
+    draft = CogneeChatModelConfig(source="model", model_id="sf-chat", reasoning_effort="high")
+    assert "reasoning_effort" not in resolve_chat_llm_config(draft, manager)["llm_args"]
+    model.thinking = standard_thinking(("low",))
+    assert resolve_chat_llm_config(draft, manager)["llm_args"]["reasoning_effort"] == "low"
 
 
 @pytest.mark.parametrize("effort", ["off", "high"])
@@ -564,11 +573,14 @@ async def test_cognee_native_adapter_receives_reasoning_and_output_budget(
     factory = importlib.import_module(
         "cognee.infrastructure.llm.structured_output_framework.litellm_native.get_native_client",
     )
+    manager = _manager()
+    model = manager._clients["sf-chat"].config
+    model.model, model.base_url = "gpt-4o-mini", "https://example.invalid/v1"
+    model.supports_reasoning, model.thinking = True, standard_thinking(("off", "high"))
     payload = resolve_chat_llm_config(CogneeChatModelConfig(
-        source="custom", model="openai/gpt-4o-mini", api_key="test-placeholder",
-        endpoint="https://example.invalid/v1", reasoning_effort=effort, max_completion_tokens=8192,
+        source="model", model_id="sf-chat", reasoning_effort=effort, max_completion_tokens=8192,
         extra_args={"timeout": 180.0},
-    ), _manager())
+    ), manager)
     monkeypatch.setattr(factory, "get_llm_context_config", lambda: LLMConfig(**payload))
     completion = AsyncMock(return_value=litellm.ModelResponse(
         choices=[{"message": {"role": "assistant", "content": '{"fact":"verified"}'}, "finish_reason": "stop"}],

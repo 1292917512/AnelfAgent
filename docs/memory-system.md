@@ -410,10 +410,11 @@ Cognee 面板保存先校验模型参数和向量空间，再原子写入配置�
 不能借此切换到未经确认的另一数据目录，暂停须先于可能失败的索引初始化生效。
 既有 `enabled=false` 保留，图谱抽取与向量化按所选模型计费。
 
-抽取模型的自动映射、指定模型和自定义来源均支持独立设置思考等级与输出上限。
-指定/自动模型使用模型管理中的 `thinking` 契约，不支持的显式等级在保存前返回错误；
-关闭思考时不残留原有 thinking token 预算。未声明思考契约和自定义来源使用 LiteLLM 标准参数，
-具体支持范围由服务商决定。原生结构化输出与 Instructor 的边界参照
+抽取模型的自动映射、指定模型和自定义来源均支持独立设置输出上限。
+自动映射和指定模型按实际抽取模型与请求协议读取 `thinking` 协约，选择器只提供可用档位。
+切换模型时重置抽取档位。旧档位失效时继承可用的模型默认档，关闭思考时清理原有的推理预算。
+没有适用协约或使用自定义来源时，保留模型原有请求参数，不额外指定等级。
+原生结构化输出与 Instructor 的边界参照
 [Cognee 官方配置说明](https://docs.cognee.ai/setup-configuration/structured-output-backends)。
 客户端初始化串行执行；导入期间发生配置变更时重新解析最新配置，避免后台同步与召回重复初始化或应用旧配置。
 
@@ -486,7 +487,7 @@ uv run --no-sync python -c "import asyncio; from services.memory import MemorySe
 - 结构化输出默认 `litellm_native`，显式选择 `instructor_mode` 时才启用 Instructor。
   自动映射、指定模型、自定义来源共用输出预算；默认保持 16384 token，显式上限同步传到实际请求。
   输出上限不是目标输出长度，过低会截断 JSON。切片、模型能力与思考预算应共同评估，不能仅降低上限。
-  映射来源遵循模型思考契约，自定义来源使用 LiteLLM 的规范思考参数。
+  抽取等级独立于对话临时偏好和 Jev 自动调节。
 - 指定/自动模型保留所选模型的对话协议与端点。OpenAI/Azure Responses 通过 LiteLLM
   `provider/responses/model` 桥接到 `/responses`，结构化校验仍由 Cognee 负责；完整端点 URL
   不重复拼接。协议为 `auto` 时保持 Cognee 默认 Chat 入口；Responses 专用服务须显式选择

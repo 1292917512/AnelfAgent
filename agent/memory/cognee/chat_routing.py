@@ -81,6 +81,11 @@ class ChatRoute:
     endpoint: str
     mode: OutputMode
 
+    @property
+    def protocol(self) -> ChatProtocol:
+        """按最终请求路由确定思考协约的适用协议。"""
+        return ChatProtocol.RESPONSES if uses_responses(self.model) else ChatProtocol.CHAT_COMPLETIONS
+
 
 def _ollama_route(model: str, endpoint: str, mode: OutputMode) -> ChatRoute:
     # LiteLLM 走 /api/chat 或 /api/generate；Instructor 的 Ollama 适配器使用 /v1/chat/completions。

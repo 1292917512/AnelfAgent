@@ -15,14 +15,14 @@ from entities import _sdk
 
 @pytest.mark.parametrize("path", ["stream", "direct", "fallback"])
 async def test_session_params_reach_model_and_clear_without_mutating_options(monkeypatch, path):
-    from agent.llm.llm_client import LLMClient
+    from agent.llm.llm_client import LLMClient, LLMClientConfig
     from agent.llm.types import ChatResult, ChatStreamDelta
     from agent.mind.llm_invoker import ModelInvoker
     from agent.runtime import singleton
     from entities.model_control.tools import clear_session_params, set_session_params
 
-    client = object.__new__(LLMClient)
-    client.config = SimpleNamespace(model="test", enabled=True)
+    client = LLMClient(LLMClientConfig(name="demo", model="test", supports_reasoning=True))
+    monkeypatch.setattr(_sdk, "get_active_llm_client", lambda: client)
     requests = []
 
     async def stream(messages, *, options=None, **kwargs):
@@ -43,6 +43,9 @@ async def test_session_params_reach_model_and_clear_without_mutating_options(mon
     params = {"temperature": 0.2, "max_tokens": 400, "reasoning_effort": "high"}
     invoke = mind.model_invoker.chat_stream_once if path == "stream" else mind.model_invoker.chat_with_retry
 
+    rejected = json.loads(set_session_params(**params))
+    assert "error" in rejected and not mind.model_invoker.session_params
+    client.update_config(thinking={"param": "reasoning_effort", "map": {"high": "high"}})
     assert json.loads(set_session_params(**params))["ok"]
     assert _sdk.get_session_llm_params() is mind.model_invoker.session_params
     assert (await invoke([], None, options=options)).content == "ok"

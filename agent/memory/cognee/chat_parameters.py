@@ -13,7 +13,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agent.llm.config import DEFAULT_TIMEOUT, LLMClientConfig
-from agent.llm.reasoning import parse_thinking_spec, resolve_thinking_value, set_nested_field, to_litellm_effort
+from agent.llm.protocol import ChatProtocol
+from agent.llm.reasoning import parse_thinking_spec, resolve_thinking_value, set_nested_field
+from agent.llm.reply_reasoning import model_effort
 
 from .chat_routing import ChatRoute, uses_responses
 from .config import CogneeChatModelConfig
@@ -67,23 +69,26 @@ def _apply_output(args: dict[str, Any], body: dict[str, Any], route: ChatRoute) 
         args["allowed_openai_params"] = list(dict.fromkeys([*allowed, *passthrough]))
 
 
-def _apply_reasoning(body: dict[str, Any], cfg: LLMClientConfig | None, effort: str) -> None:
-    """独立档位优先。继承档位时保留模型已明确给出的思考参数。"""
-    spec = parse_thinking_spec(cfg.thinking if cfg else None)
-    inherited = cfg.reasoning_effort if cfg else ""
+def _apply_reasoning(
+    body: dict[str, Any], cfg: LLMClientConfig | None, effort: str, route: ChatRoute,
+) -> None:
+    """按抽取实际使用的协议核对档位。未绑定模型的自定义来源只使用原有请求参数。"""
+    if cfg is None or not cfg.supports_reasoning:
+        return
+    protocol = route.protocol
+    spec = parse_thinking_spec(cfg.thinking_for(protocol))
     if spec is None:
-        if effort or inherited:
-            body["reasoning_effort"] = to_litellm_effort(effort or inherited)
         return
-    if not effort and spec.param.split(".", 1)[0] in body:
+    selected = model_effort(cfg, protocol, effort)
+    if (not effort or selected != effort) and spec.param.split(".", 1)[0] in body:
         return
-    value = resolve_thinking_value(spec, effort or inherited or "medium")
+    if protocol == ChatProtocol.RESPONSES and not selected:
+        return
+    value = resolve_thinking_value(spec, selected or "")
     if value is None:
-        if effort:
-            raise CogneeConfigError(f"该模型的思考契约不支持 '{effort}'，请选择已声明的档位或自动继承")
         return
     set_nested_field(body, spec.param, value)
-    if effort == "off" and isinstance(body.get("thinking"), dict):
+    if selected == "off" and isinstance(body.get("thinking"), dict):
         body["thinking"].pop("budget_tokens", None)
 
 
@@ -126,7 +131,7 @@ def build_chat_args(chat: CogneeChatModelConfig, cfg: LLMClientConfig | None, ro
         body["text"].pop("format", None)
         if not body["text"]:
             del body["text"]
-    _apply_reasoning(body, cfg, chat.reasoning_effort)
+    _apply_reasoning(body, cfg, chat.reasoning_effort, route)
     body.update(overrides)
     if "thinking" in args:
         if "thinking" in overrides:

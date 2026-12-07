@@ -185,7 +185,7 @@ export function ConfigPanel() {
       <Card title={editing ? undefined : t("schedule.title")} subtitle={editing ? undefined : t("schedule.subtitle")}>
         {editing ? <ResourceDetail key={editing.task_name} title={byName.get(editing.task_name)?.display_name || editing.task_name}
           backLabel={t("schedulesBack")} meta={editing.task_name} onBack={() => setSelected(null)}>
-          <ScheduleRow schedule={editing} interval={Number.isFinite(interval) ? interval : config.interval_seconds}
+          <ScheduleRow schedule={editing} taskModel={byName.get(editing.task_name)?.model_id} interval={Number.isFinite(interval) ? interval : config.interval_seconds}
             onReset={() => { setResets(previous => [...new Set([...previous, editing.task_name])]); updateSchedule(index, { beat_count: 0 }); }}
             onUpdate={patch => updateSchedule(index, patch)} onRemove={() => removeSchedule(index)} />
         </ResourceDetail> : <div className="space-y-3">

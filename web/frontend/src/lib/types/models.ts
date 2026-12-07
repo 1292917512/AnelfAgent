@@ -20,6 +20,11 @@ export interface ReplyCapabilities {
   reply_reasoning_auto_rounds?: number;
 }
 
+export interface GeneratedThinking extends ReplyCapabilities {
+  thinking: JsonObject;
+  reply_reasoning_auto: boolean;
+}
+
 export interface ModelConfig extends ReplyCapabilities {
   id: string;
   name: string;
@@ -35,7 +40,7 @@ export interface ModelConfig extends ReplyCapabilities {
   supports_reasoning: boolean;
   /** 每模型专属思考等级（off/minimal/low/medium/high/xhigh/max）；空串/缺省 = 不主动下发，由调用方按次注入 */
   reasoning_effort?: string;
-  /** 思考下发契约（供应商无关）：param 目标字段 / map 档位映射 / on 开启值 / off 关闭值；空 = 走通用透传 */
+  /** 思考下发契约（供应商无关）：param 目标字段 / map 档位映射 / on 开启值 / off 关闭值；空 = 由模型决定 */
   thinking?: JsonObject;
   /** null = 不下发，由 provider/SDK 按模型默认决定 */
   temperature: number | null;

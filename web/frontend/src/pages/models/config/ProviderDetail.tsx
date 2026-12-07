@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Download, ListOrdered, Plus } from "lucide-react";
 import { providersApi, modelsApi } from "@/lib/api";
+import { useRefreshModels } from "@/lib/model-queries";
 import type {
   CreateModelConfig,
   ModelConfig,
@@ -14,6 +15,7 @@ import { ListToolbar } from "@/components/common/ListToolbar";
 import { cn } from "@/lib/utils";
 import { Button, ConfirmDialog, toast } from "@/components/ui";
 import { ModelCard } from "./ModelCard";
+import { ProviderThinking } from "./ProviderThinking";
 import { ProviderConfigEditor } from "./ProviderConfigEditor";
 
 const ModelEditorDialog = lazy(() => import("./ModelEditorDialog").then(m => ({ default: m.ModelEditorDialog })));
@@ -48,10 +50,10 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
   });
 
   const editorModel = providerModels.find((item) => item.id === editorId);
+  const refreshModels = useRefreshModels();
   const invalidateModels = () => {
-    void qc.invalidateQueries({ queryKey: ["priorities"] });
-    qc.invalidateQueries({ queryKey: ["providerModels", pid] });
-    qc.invalidateQueries({ queryKey: ["providers"] });
+    void refreshModels();
+    void qc.invalidateQueries({ queryKey: ["providers"] });
   };
 
   const addModelMut = useMutation({
@@ -136,6 +138,7 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
       <div className="flex items-center justify-between flex-wrap gap-2">
         <p className="text-xs font-semibold text-muted uppercase tracking-wider">{t("modelList")}</p>
         <div className="flex flex-wrap gap-2">
+          <ProviderThinking key={pid} providerId={pid} models={providerModels} />
           {providerModels.length > 1 && <Button variant="secondary" size="sm" onClick={() => setSorting(true)}>
             <ListOrdered size={14} /> {t("reorderModels")}
           </Button>}

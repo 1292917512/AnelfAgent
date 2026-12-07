@@ -172,6 +172,7 @@ def get_current_model() -> str:
 
         if isinstance(llm, get_llm_client_class()):
             cfg = llm.config
+            info["reasoning_levels"] = list(llm.reply_efforts.levels)
             info.update({
                 "model": cfg.model,
                 "temperature": cfg.temperature if cfg.temperature is not None else "auto（由模型默认决定）",
@@ -199,10 +200,15 @@ def set_session_params(temperature: float = -1.0, max_tokens: int = -1, reasonin
     Args:
         temperature: 温度参数 0.0~2.0（传 -1 表示不修改）
         max_tokens: 最大输出 token 数（传 -1 表示不修改）
-        reasoning_effort: 思考等级 low/medium/high/max（空字符串表示不修改，low 节省成本，high 深度思考）
+        reasoning_effort: 仅支持当前模型协约列出的思考档位，空字符串表示不修改
     """
     try:
-        from entities._sdk import get_session_llm_params
+        from entities._sdk import get_active_llm_client, get_session_llm_params
+        if reasoning_effort:
+            client = get_active_llm_client()
+            levels = client.reply_efforts.levels if client else ()
+            if reasoning_effort not in levels:
+                return tool_error(f"当前模型协约可用档位: {list(levels)}", cause=ErrorCause.PARAM, retryable=False)
         params = get_session_llm_params()
 
         changed: list[str] = []
@@ -212,7 +218,7 @@ def set_session_params(temperature: float = -1.0, max_tokens: int = -1, reasonin
         if max_tokens > 0:
             params["max_tokens"] = max_tokens
             changed.append(f"max_tokens={max_tokens}")
-        if reasoning_effort in ("low", "medium", "high", "max"):
+        if reasoning_effort:
             params["reasoning_effort"] = reasoning_effort
             changed.append(f"reasoning_effort={reasoning_effort}")
 

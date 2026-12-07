@@ -245,7 +245,7 @@ class CreateModelReq(BaseModel):
     reply_reasoning_auto_rounds: int | None = Field(default=None, strict=True, ge=1)
     thinking: Dict[str, Any] = Field(
         default_factory=dict,
-        description="思考下发契约（供应商无关）：param 目标字段 / map 档位映射 / on 开启值 / off 关闭值；空对象走通用透传",
+        description="思考下发契约（供应商无关）：param 目标字段 / map 档位映射 / on 开启值 / off 关闭值；空对象跟随模型默认行为",
     )
     chat_protocol: ChatProtocolValue = "chat_completions"
     builtin_tools: List[Any] = Field(
@@ -499,16 +499,20 @@ async def list_model_types() -> Dict[str, Any]:
 
 class TestReasoningReq(BaseModel):
     model_id: ModelName
-    effort: ReasoningEffort
+    provider_id: str | None = None
+    regenerate: bool = False
+    effort: ReasoningEffort | None = None
 
 
 @router.post("/test-reasoning")
 async def test_reasoning(req: TestReasoningReq) -> Dict[str, Any]:
     try:
-        await _svc.verify_reply_effort(req.model_id, req.effort)
+        result = await _svc.generate_thinking(
+            req.model_id, provider_id=req.provider_id, regenerate=req.regenerate, effort=req.effort,
+        )
     except Exception as exc:
         return {"ok": False, "error": _svc.sanitize_error(exc)[:400]}
-    return {"ok": True}
+    return {"ok": True, **result}
 
 
 class ProbeReq(BaseModel):

@@ -57,7 +57,8 @@ async def test_extraction_honors_selected_protocol_and_structured_output(monkeyp
 
     cfg = LLMClientConfig(name="extractor", model="glm-5.3-flash", api_type="openai",
         base_url="https://model.invalid/api/v1", api_key="test-placeholder", chat_protocol=protocol,
-        supports_reasoning=True, reasoning_effort="high", timeout=120)
+        supports_reasoning=True, reasoning_effort="high", timeout=120,
+        thinking={"param": "reasoning_effort", "map": {"high": "high"}})
     if protocol == "responses":
         cfg.extra_body = {"verbosity": "low"} if mode == "json_mode" else {
             "text": {"format": {"type": "text"}, "verbosity": "low"},
@@ -159,7 +160,8 @@ async def test_responses_auto_preserves_schema_when_json_object_is_rejected(
     monkeypatch.setattr(NativeOutputAdapter, "_prompt_only", set())
     cfg = LLMClientConfig(name="kimi", model="k3.1-pro-highspeed", api_type="openai", chat_protocol="responses",
                           base_url="https://model.invalid/coding/v1", api_key="placeholder",
-                          supports_reasoning=True, reasoning_effort="max")
+                          supports_reasoning=True, reasoning_effort="max",
+                          thinking={"param": "reasoning_effort", "map": {"low": "low", "max": "max"}})
     draft = CogneeChatModelConfig(source="model", model_id=cfg.name, reasoning_effort="low", extra_args={"timeout": 320})
     manager = SimpleNamespace(get_client=lambda _: SimpleNamespace(config=cfg))
     _use_payload(monkeypatch, resolve_chat_llm_config(draft, manager))

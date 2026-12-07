@@ -1,6 +1,8 @@
 """思考协约、端点验证以及按回复覆盖之间的边界。"""
 
-from dataclasses import replace
+import asyncio
+import json
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,7 +11,9 @@ from pydantic import ValidationError
 
 from agent.llm import ChatStreamDelta, LLMClient, LLMClientConfig, LLMManager
 from agent.llm.protocol import ChatProtocol
-from agent.llm.reply_reasoning import ReplyPreference, effort_choices, endpoint_key, verify_effort
+from agent.llm.reasoning import CANONICAL_EFFORTS, endpoint_key, standard_thinking
+from agent.llm.reasoning_probe import UnverifiedEffort, verify_effort
+from agent.llm.reply_reasoning import ReplyPreference, effort_choices
 from agent.mind.decisions import pop_next_reply_target
 from agent.mind.prefrontal_cortex import PrefrontalCortex
 from agent.runtime.agent_app import _build_message_everything
@@ -27,7 +31,7 @@ def test_contract_is_protocol_specific_and_off_is_never_inferred():
     cfg = config(thinking={"param": "thinking.type", "on": "enabled", "off": "disabled"})
     assert effort_choices(cfg, CHAT).levels == ("off", "high")
     assert effort_choices(cfg, CHAT).switch_only
-    assert effort_choices(cfg, RESPONSES).testable
+    assert not effort_choices(cfg, RESPONSES).levels
     cfg.thinking = {"param": "reasoning_effort", "map": {"low": "light", "high": "high"}}
     assert effort_choices(cfg, CHAT).levels == ("low", "high")
     assert effort_choices(cfg, RESPONSES).levels == ("high",)
@@ -40,12 +44,14 @@ def test_contract_is_protocol_specific_and_off_is_never_inferred():
 def test_stored_default_requires_a_matching_contract_or_verification():
     cfg = config(reasoning_effort="low")
     client = LLMClient(cfg)
-    assert cfg.reasoning_effort == "low" and not cfg.reasoning_checks
+    assert cfg.reasoning_effort == "low" and not cfg.thinking
     assert "reasoning_effort" not in client._build_kwargs(MESSAGES)["extra_body"]
-    cfg.reasoning_checks = {endpoint_key(cfg, CHAT): ["low"]}
-    assert client._build_kwargs(MESSAGES)["extra_body"]["reasoning_effort"] == "low"
-    assert "reasoning" not in client._build_responses_kwargs(MESSAGES, None, None, None).get("extra", {})
-    cfg.reasoning_checks.clear()
+    legacy = LLMClientConfig.from_dict({**asdict(cfg), "reasoning_checks": {endpoint_key(cfg, CHAT): ["low"]}})
+    assert legacy.thinking == standard_thinking(("low",))
+    assert "reasoning_checks" not in legacy.to_model_dict()
+    migrated = LLMClient(legacy)
+    assert migrated._build_kwargs(MESSAGES)["extra_body"]["reasoning_effort"] == "low"
+    assert "reasoning" not in migrated._build_responses_kwargs(MESSAGES, None, None, None).get("extra", {})
     cfg.thinking = {"param": "reasoning_effort", "map": {"low": "light"}}
     assert client._build_kwargs(MESSAGES)["extra_body"]["reasoning_effort"] == "light"
     assert "reasoning" not in client._build_responses_kwargs(MESSAGES, None, None, None).get("extra", {})
@@ -88,18 +94,18 @@ async def test_probe_requires_actual_correct_field_and_visible_answer(monkeypatc
 
     monkeypatch.setattr(LLMClient, "chat_stream", stream)
     with pytest.raises(ValueError, match="正文"):
-        await verify_effort(client, "off")
+        await verify_effort(client.config, CHAT, "off")
     payload["extra_body"] = {"reasoning_effort": "none"}
     delta.reasoning_content = "still thinking"
     with pytest.raises(ValueError, match="推理"):
-        await verify_effort(client, "off")
+        await verify_effort(client.config, CHAT, "off")
     delta.reasoning_content = ""
     delta.finish_reason = "error"
     with pytest.raises(ValueError, match="不完整"):
-        await verify_effort(client, "off")
+        await verify_effort(client.config, CHAT, "off")
     delta.finish_reason = "stop"
-    assert await verify_effort(client, "off") == endpoint_key(client.config, CHAT)
-    assert not client.config.reasoning_checks
+    await verify_effort(client.config, CHAT, "off")
+    assert not client.config.thinking
 
 
 async def test_verification_survives_reload_but_not_connection_changes(tmp_path, monkeypatch):
@@ -111,10 +117,27 @@ async def test_verification_survives_reload_but_not_connection_changes(tmp_path,
     with pytest.raises(ValueError):
         manager.update_model("a", reasoning_effort="high")
     client = manager.get_enabled_client("a")
-    key = endpoint_key(client.config, CHAT)
-    monkeypatch.setattr("agent.llm.llm_manager.verify_effort", AsyncMock(return_value=key))
-    await manager.verify_reply_effort("a", "high")
-    await manager.verify_reply_effort("a", "off")
+    seen = []
+    active = peak = 0
+
+    async def check(cfg, protocol, level):
+        nonlocal active, peak
+        seen.append(level)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        if level not in {"high", "off"}:
+            raise UnverifiedEffort("unsupported")
+
+    monkeypatch.setattr("agent.llm.reasoning_probe.verify_effort", check)
+    result = await manager.generate_thinking("a")
+    assert seen == list(CANONICAL_EFFORTS) and peak == 2
+    assert result["thinking"] == {"param": "reasoning_effort", "map": {"high": "high"}, "off": "none"}
+    assert not result["reply_reasoning_auto"]
+    assert "thinking_endpoint" not in result
+    saved_data = json.loads((tmp_path / "models.json").read_text(encoding="utf-8"))
+    assert saved_data["providers"][0]["models"][0]["thinking"] == result["thinking"]
     assert client.config.reply_reasoning_auto_rounds == 5
     assert manager.update_model("a", reasoning_effort="high", reply_reasoning_auto=True, reply_reasoning_auto_rounds=3)
     for invalid in (0, -1, 1.5, True):
@@ -124,13 +147,109 @@ async def test_verification_survives_reload_but_not_connection_changes(tmp_path,
     assert saved.reply_efforts.levels == ("off", "high")
     assert saved.config.reply_reasoning_auto and saved.config.reply_reasoning_auto_rounds == 3
     assert saved.config.reasoning_effort == "high"
-    assert "reasoning_checks" not in manager.get_provider_models("p")[0]
+    assert "thinking_endpoint" not in manager.get_provider_models("p")[0]
     assert manager.update_model("a", model="changed")
-    assert not client.reply_efforts.levels
+    assert not client.reply_efforts.levels and not client.config.reply_reasoning_auto
     assert client._resolve_effort({}) is None
+    with pytest.raises(ValueError, match="两个"):
+        manager.update_model("a", reply_reasoning_auto=True)
+
+
+async def test_probe_protects_manual_contract_and_detects_concurrent_changes(tmp_path, monkeypatch):
+    manager = LLMManager(str(tmp_path / "models.json"))
+    manager.add_provider("p")
+    manager.add_model("p", "a", "test", supports_reasoning=True)
+    manager.add_model("p", "embedding", "embed", model_types=["embedding"])
+    manager.add_model("p", "disabled", "test", enabled=False)
+    probe = AsyncMock(return_value=("low", "high"))
+    monkeypatch.setattr("agent.llm.llm_manager.detect_efforts", probe)
+    for model in ("embedding", "disabled"):
+        with pytest.raises(ValueError, match="对话模型"):
+            await manager.generate_thinking(model, provider_id="p")
+    with pytest.raises(ValueError, match="供应商"):
+        await manager.generate_thinking("a", provider_id="other")
+    probe.assert_not_awaited()
+    await manager.generate_thinking("a", provider_id="p")
+    with pytest.raises(ValueError, match="已有"):
+        await manager.generate_thinking("a", provider_id="p", regenerate=True)
+    probe.side_effect = TimeoutError()
+    with pytest.raises(TimeoutError):
+        await manager.generate_thinking("a", regenerate=True)
+    assert manager.get_client("a").reply_efforts.levels == ("low", "high")
+
+    async def race(*args):
+        with pytest.raises(ValueError, match="正在"):
+            await manager.generate_thinking("a", regenerate=True)
+        manager.update_model("a", thinking={"param": "enable_thinking", "on": True, "off": False})
+        return ("low",)
+
+    probe.side_effect = race
     with pytest.raises(ValueError, match="变化"):
-        await manager.verify_reply_effort("a", "off")
-    assert not client.reply_efforts.levels
+        await manager.generate_thinking("a", regenerate=True)
+    with pytest.raises(ValueError, match="已有"):
+        await manager.generate_thinking("a", regenerate=True)
+    assert manager.get_client("a").reply_efforts.switch_only
+
+
+async def test_probe_responses_uses_actual_payload_and_keeps_old_config_on_failure(tmp_path, monkeypatch):
+    manager = LLMManager(str(tmp_path / "models.json"))
+    manager.add_provider("p")
+    manager.add_model("p", "a", "test", supports_reasoning=True, chat_protocol="responses")
+    client = manager.get_client("a")
+    fail = False
+
+    async def stream(self, messages, *, options, request_observer):
+        assert self is not client and not self.config.builtin_tools
+        payload = self._build_responses_kwargs(messages, options, None, None)["extra"]
+        if fail:
+            raise TimeoutError()
+        await request_observer.record(payload, RESPONSES, "openai")
+        yield ChatStreamDelta(content="OK", finish_reason="stop")
+
+    monkeypatch.setattr(LLMClient, "chat_stream", stream)
+    await manager.generate_thinking("a")
+    assert client.reply_efforts.levels == CANONICAL_EFFORTS
+    fail = True
+    with pytest.raises(ValueError, match="超时"):
+        await manager.generate_thinking("a", regenerate=True)
+    assert client.reply_efforts.levels == CANONICAL_EFFORTS
+    assert not effort_choices(client.config, CHAT).levels
+
+
+async def test_rejected_or_unsaved_regeneration_leaves_last_working_contract(tmp_path, monkeypatch):
+    path = tmp_path / "models.json"
+    manager = LLMManager(str(path))
+    manager.add_provider("p")
+    manager.add_model("p", "a", "test", supports_reasoning=True)
+    probe = AsyncMock()
+    monkeypatch.setattr("agent.llm.reasoning_probe.verify_effort", probe)
+    await manager.generate_thinking("a", effort="low")
+    assert probe.await_count == 1
+    client = manager.get_client("a")
+    assert client.reply_efforts.levels == ("low",)
+    saved = path.read_bytes()
+    with pytest.raises(ValueError, match="两个"):
+        manager.update_model("a", reply_reasoning_auto=True)
+    probe.side_effect = UnverifiedEffort("empty")
+    with pytest.raises(ValueError, match="未验证"):
+        await manager.generate_thinking("a", regenerate=True)
+    assert client.reply_efforts.levels == ("low",) and path.read_bytes() == saved
+
+    def fail_write(document):
+        raise OSError("read-only")
+
+    probe.side_effect = None
+    monkeypatch.setattr(manager, "_write_config", fail_write)
+    with pytest.raises(OSError):
+        await manager.generate_thinking("a", regenerate=True)
+    assert client.reply_efforts.levels == ("low",) and path.read_bytes() == saved
+
+
+def test_contract_aliases_cannot_enable_automatic_adjustment():
+    cfg = config(thinking={"param": "reasoning_effort", "map": {"low": "high", "high": "high"}})
+    assert effort_choices(cfg, CHAT).levels == ("high",)
+    client = LLMClient(cfg)
+    assert client._build_kwargs(MESSAGES, {"reasoning_effort": "low"})["extra_body"]["reasoning_effort"] == "high"
 
 
 async def test_queued_message_carries_override_only_for_its_scope(monkeypatch):

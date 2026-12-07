@@ -34,7 +34,7 @@ def test_service_masks_all_read_api_keys(service: ModelService) -> None:
     assert providers[0]["api_key"] == provider["api_key"] == model["api_key"] == "secr****-key"
     assert "secret-provider-key" not in str((providers, provider, model))
     assert model["reasoning_levels"] == []
-    assert "reasoning_checks" not in model
+    assert "reasoning_checks" not in model and "thinking_endpoint" not in model
 
 
 def test_copied_model_names_and_provider_order_over_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -152,3 +152,45 @@ async def test_sub_agent_partial_update_and_retryable_persistence_error(monkeypa
     with pytest.raises(HTTPException) as failed:
         await models.update_sub_agent("helper", models.SubAgentUpdateReq(description="draft"))
     assert failed.value.status_code == 503
+
+
+def test_thinking_generation_and_model_specific_settings_over_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from core.config import ConfigItem
+    from web.routers import config_meta, models
+
+    manager = LLMManager(str(tmp_path / "models.json"))
+    manager.add_provider("p", api_key="mock-credential")
+    manager.add_model("p", "a", "test", supports_reasoning=True)
+    manager.add_model("p", "voice", "test", model_types=["tts"])
+    monkeypatch.setattr(ModelService, "_manager", staticmethod(lambda: manager))
+    probe = AsyncMock(return_value=("off", "high"))
+    monkeypatch.setattr("agent.llm.llm_manager.detect_efforts", probe)
+    app = FastAPI()
+    app.include_router(models.router)
+    client = TestClient(app)
+    route = "/models/test-reasoning"
+    patch = "/models/config/model?model_id=a"
+    setting = ConfigItem("test_effort", "models", "effort", "low", value_type="enum", tag="reasoning:chat")
+    assert not config_meta._serialize_item(setting)["editable"]
+    assert client.put(patch, json={"reply_reasoning_auto": True}).status_code == 400
+    assert client.put(patch, json={"reasoning_effort": "high"}).status_code == 400
+    assert not client.post(route, json={"model_id": "voice", "provider_id": "p"}).json()["ok"]
+    probe.assert_not_awaited()
+    result = client.post(route, json={"model_id": "a", "provider_id": "p"}).json()
+    assert result["ok"] and result["reasoning_levels"] == ["off", "high"]
+    assert result["thinking"] == {"param": "reasoning_effort", "off": "none", "map": {"high": "high"}}
+    assert config_meta._serialize_item(setting)["options"] == ["", "off", "high"]
+    assert client.put(patch, json={"reasoning_effort": "high", "reply_reasoning_auto": True}).status_code == 200
+    assert client.put(patch, json={"reply_reasoning_auto": False}).status_code == 200
+    public = client.get(patch).json()
+    assert public["reasoning_effort"] == "high" and not public.get("reply_reasoning_auto")
+    assert "thinking_endpoint" not in public and "mock-credential" not in str(public)
+    probe.side_effect = ValueError("mock-credential unavailable")
+    failure = client.post(route, json={"model_id": "a", "regenerate": True}).json()
+    assert not failure["ok"] and "mock-credential" not in str(failure)
+    assert client.get(patch).json()["thinking"] == result["thinking"]

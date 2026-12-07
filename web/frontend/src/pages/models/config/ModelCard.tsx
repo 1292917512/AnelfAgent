@@ -37,6 +37,7 @@ export function ModelCard({
   const { t } = useTranslation(["models", "common"]);
 
   const pin = useModelPin();
+  const level = model.reasoning_levels?.find((value) => value === model.reasoning_effort);
   const details: Array<[string, string]> = [
     [t("modelFields.context_window"), model.context_window ? String(model.context_window) : "—"],
     [t("modelFields.max_tokens"), model.max_tokens != null ? String(model.max_tokens) : "—"],
@@ -45,9 +46,9 @@ export function ModelCard({
     [
       t("reasoningEffort"),
       model.supports_reasoning
-        ? model.reply_reasoning_auto ? t("effortAuto") : model.reasoning_effort
-          ? t(`effort${model.reasoning_effort.charAt(0).toUpperCase()}${model.reasoning_effort.slice(1)}`)
-          : "—"
+        ? model.reply_reasoning_auto && (model.reasoning_levels?.length ?? 0) >= 2 ? t("effortAuto") : level
+          ? t(`effort${level.charAt(0).toUpperCase()}${level.slice(1)}`)
+          : t("effortProviderDefault")
         : "—",
     ],
   ];

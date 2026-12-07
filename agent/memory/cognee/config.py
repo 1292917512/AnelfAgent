@@ -28,7 +28,7 @@ MODEL_SOURCE_CUSTOM = "custom"
 MODEL_SOURCES = (MODEL_SOURCE_AUTO, MODEL_SOURCE_MODEL, MODEL_SOURCE_CUSTOM)
 
 # 思考等级：与主 LLM 系统 reasoning_effort 对齐（agent.llm.reasoning 的 7 级规范词汇）；
-# ""=auto 继承模型设置；显式等级按模型思考契约或 LiteLLM 标准参数下发
+# ""=auto 继承模型设置；仅按实际模型的思考协约下发显式档位
 REASONING_EFFORTS = ("",) + CANONICAL_EFFORTS
 
 COGNEE_EMBED_PROVIDERS = ("openai", "ollama", "azure", "fastembed")

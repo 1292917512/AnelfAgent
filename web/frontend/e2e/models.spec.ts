@@ -346,14 +346,18 @@ for (const browseFirst of [true, false]) test(`remote model cache stays consiste
 });
 
 test("model editor offers only verified effort levels and saves the Jev preference", async ({ page }) => {
-  const levels = ["off"];
+  const contract = { param: "reasoning_effort", map: { low: "low", high: "high" }, off: "none" };
+  let generated = false;
+  const requests: unknown[] = [];
   await page.route("**/api/models/providers/demo/models", (route) => route.fulfill({ json: [
-    { ...model, supports_reasoning: true, reasoning_testable: true, reasoning_levels: levels, reply_reasoning_auto_rounds: 5 },
+    { ...model, supports_reasoning: true, reasoning_testable: true, reasoning_levels: generated ? ["off", "low", "high"] : [],
+      thinking: generated ? contract : {}, reply_reasoning_auto_rounds: 5 },
   ] }));
   await page.route("**/api/models/test-reasoning", (route) => {
-    expect(route.request().postDataJSON()).toEqual({ model_id: model.id, effort: "low" });
-    levels.push("low");
-    return route.fulfill({ json: { ok: true } });
+    requests.push(route.request().postDataJSON());
+    if (generated) return route.fulfill({ json: { ok: false, error: "Quota exhausted" } });
+    generated = true;
+    return route.fulfill({ json: { ok: true, thinking: contract, reasoning_levels: ["off", "low", "high"], reply_reasoning_auto: false } });
   });
   await page.goto("/webui/models");
   await page.getByRole("button", { name: /Demo provider/ }).click();
@@ -365,8 +369,15 @@ test("model editor offers only verified effort levels and saves the Jev preferen
   await expect(level).toHaveValue("");
   await expect(level.locator('option[value="low"]')).toHaveCount(0);
   await expect(auto).toBeDisabled();
-  await editor.getByRole("button", { name: "Test level" }).click();
-  await expect(editor.getByText("The endpoint accepted low and returned text.")).toBeVisible();
+  await expect(level).toBeDisabled();
+  await editor.getByRole("button", { name: "Generate contract (uses quota)" }).click();
+  await expect(editor.getByText("Contract saved · off · low · high")).toBeVisible();
+  await expect(level).toBeEnabled();
+  await editor.getByText("Edit contract manually", { exact: true }).click();
+  await expect(editor.getByLabel("Thinking Contract JSON")).toHaveValue(JSON.stringify(contract, null, 2));
+  await editor.getByRole("button", { name: "Regenerate contract (uses quota)" }).click();
+  await expect(editor.getByRole("alert")).toContainText("Quota exhausted");
+  expect(requests).toEqual([{ model_id: model.id }, { model_id: model.id, regenerate: true }]);
   await expect(level).toHaveValue("");
   await level.selectOption("low");
   await auto.click();
@@ -375,13 +386,15 @@ test("model editor offers only verified effort levels and saves the Jev preferen
   await rounds.fill("2");
   const request = page.waitForRequest((req) => req.url().endsWith("/models/config/model?model_id=demo-model") && req.method() === "PUT");
   await editor.getByRole("button", { name: "Save", exact: true }).click();
-  expect((await request).postDataJSON()).toMatchObject({ reasoning_effort: "low", reply_reasoning_auto: true, reply_reasoning_auto_rounds: 2 });
+  const body = (await request).postDataJSON();
+  expect(body).toMatchObject({ reasoning_effort: "low", reply_reasoning_auto: true, reply_reasoning_auto_rounds: 2 });
+  expect(body).not.toHaveProperty("thinking");
 });
 
 test("GLM editing preserves its contract without depending on remote discovery", async ({ page }, testInfo) => {
   const thinking = { param: "reasoning_effort", map: { low: "low", medium: "high", high: "high", xhigh: "max", max: "max" }, off: "low" };
   const glm: ModelConfig = { ...model, model: "glm-5.3", context_window: 1000000,
-    supports_reasoning: true, supports_forced_tool_choice: false, chat_protocol: "responses", reasoning_effort: "max", thinking };
+    supports_reasoning: true, supports_forced_tool_choice: false, chat_protocol: "responses", reasoning_effort: "max", reasoning_levels: ["low", "high", "max"], thinking };
   await page.route("**/api/models/providers/demo/models", (route) => route.fulfill({ json: [glm] }));
   let remoteRequests = 0;
   await page.route("**/api/models/providers/demo/remote-models", (route) => {
@@ -409,10 +422,41 @@ test("GLM editing preserves its contract without depending on remote discovery",
   await dialog.getByLabel("top_p", { exact: true }).fill("0.7");
   const request = page.waitForRequest((req) => req.url().endsWith("/models/config/model?model_id=demo-model") && req.method() === "PUT");
   await dialog.getByRole("button", { name: "Save & Test", exact: true }).click();
-  expect((await request).postDataJSON()).toMatchObject({ model: "glm-5.3", context_window: 1000000,
-    max_tokens: null, temperature: null, top_p: 0.7, chat_protocol: "responses", reasoning_effort: "max", thinking,
+  const body = (await request).postDataJSON();
+  expect(body).not.toHaveProperty("thinking");
+  expect(body).toMatchObject({ model: "glm-5.3", context_window: 1000000,
+    max_tokens: null, temperature: null, top_p: 0.7, chat_protocol: "responses", reasoning_effort: "max",
     supports_forced_tool_choice: false });
   await expect(dialog.getByText("Test Passed", { exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(dialog).not.toBeVisible();
+});
+
+
+test("provider generation runs only missing enabled chat models with bounded parallelism", async ({ page }) => {
+  const candidates = ["a", "b", "c", "d"].map((id) => ({ ...model, id }));
+  const records = [...candidates, { ...model, id: "disabled", enabled: false }, { ...model, id: "tts", model_types: ["tts"] },
+    { ...model, id: "embed", model_types: ["embedding"] }, { ...model, id: "manual", thinking: { param: "enable_thinking", on: true } }];
+  await page.route("**/api/models/providers/demo/models", (route) => route.fulfill({ json: records }));
+  const calls: string[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/models/test-reasoning", async (route) => {
+    const { model_id, provider_id } = route.request().postDataJSON();
+    expect(provider_id).toBe("demo");
+    calls.push(model_id);
+    await pending;
+    if (model_id === "c") return route.fulfill({ json: { ok: false, error: "Quota exhausted" } });
+    return route.fulfill({ json: { ok: true, thinking: { param: "reasoning_effort", map: { high: "high" } } } });
+  });
+  await page.goto("/webui/models");
+  await page.getByRole("button", { name: /Demo provider/ }).click();
+  await page.getByRole("button", { name: "Generate missing contracts (4, uses quota)" }).click();
+  await expect.poll(() => calls.length).toBe(3);
+  await expect(page.getByRole("button", { name: /Testing 0 \/ 4/ })).toBeDisabled();
+  release();
+  await expect(page.getByRole("status").filter({ hasText: "Contracts saved · 3" })).toBeVisible();
+  await page.getByText("Failed · 1").click();
+  await expect(page.getByText("c · Quota exhausted")).toBeVisible();
+  expect(calls.sort()).toEqual(["a", "b", "c", "d"]);
 });

@@ -164,7 +164,8 @@ def test_default_review_backend_is_sdk():
     assert item.enum_options == ["sdk", "llm"]
     effort = ConfigRegistry.get_item("approval_guardian_effort")
     assert effort is not None and effort.type_name == "enum"
-    assert effort.enum_options == list(CANONICAL_EFFORTS)
+    assert effort.enum_options == ["", *CANONICAL_EFFORTS]
+    assert effort.related_key == "approval_guardian_model"
 
 
 @pytest.mark.parametrize("text", ['[]', 'null', '{"approve":"yes"}', '{"approve":true,"risk":"unknown","rationale":"ok"}', '{"approve":true,"risk":"low"}'])

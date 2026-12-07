@@ -7,7 +7,7 @@ Cognee 的 LLM 适配层与主对话模型相互独立，默认使用 litellm_na
 token 影响：提示词模式增加一份抽取 schema（通常数百至数千 token），沿用抽取输出上限。
 缓存影响：只影响独立抽取请求，不修改主对话前缀。
 
-自动映射继承模型的思考契约；自定义来源使用 LiteLLM 规范参数。
+自动映射继承模型的思考契约；自定义来源保留显式的请求参数。
 显式 Instructor 模式按其适配器要求处理端点，不在默认 Native 路径强制工具调用。
 """
 
@@ -17,6 +17,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, Optional
 
 from agent.llm.config import API_TYPES, LLMClientConfig, ModelType
+from agent.llm.reply_reasoning import effort_choices
 from agent.llm.url_utils import validate_remote_url
 
 from .chat_parameters import build_chat_args
@@ -63,7 +64,20 @@ def chat_mode_options(manager: LLMManager) -> dict[str, Any]:
     # 单次配置查询内只检查一次相同能力，下一次查询重新读取模型声明和依赖。
     modes = cache(available_modes)
     by_model = {cfg.name: modes(cfg.api_type, allows_forced_tools(cfg)) for cfg in configs}
+
+    def choices(cfg: LLMClientConfig) -> dict[str, Any]:
+        if not cfg.supports_reasoning or not cfg.thinking:
+            return {}
+        try:
+            route = resolve_route(api_type=cfg.api_type, model=cfg.litellm_model, endpoint=cfg.base_url, mode_id="", cfg=cfg)
+        except CogneeConfigError:
+            # 单个未完成配置的模型不能阻止用户切换到其他模型。
+            return {}
+        return effort_choices(cfg, route.protocol).fields()
+
     return {
+        "auto_model": auto.name if auto else "",
+        "reasoning": {cfg.name: choices(cfg) for cfg in configs},
         "auto": by_model[auto.name] if auto is not None else [""],
         "model": by_model,
         "custom": {provider: modes(provider, True) for provider in COGNEE_CHAT_PROVIDERS},

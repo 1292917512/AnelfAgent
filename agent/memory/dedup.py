@@ -32,7 +32,7 @@ from agent.judgment import (
     Question,
     get_judgment_engine,
 )
-from agent.llm.reasoning import CANONICAL_EFFORTS, normalize_effort
+from agent.llm.reasoning import effort_field, normalize_effort
 from core.config import (
     ConfigValueType,
     get_config,
@@ -455,8 +455,7 @@ _DEDUP_CONFIGS = {
         "memory_judge_reasoning_effort": {
             "description": "裁决/提取类内部调用的思考等级（检索规划、合并文本合成、自动捕获提取、关系抽取）：轻量任务通常无需深度思考，低档省时省 token（模型不支持思考时自动忽略）；空 = 跟随模型自身配置",
             "default": "",
-            "value_type": ConfigValueType.ENUM,
-            "options": ["", *CANONICAL_EFFORTS],
+            **effort_field(model_key="memory_light_model"),
         },
     },
 }

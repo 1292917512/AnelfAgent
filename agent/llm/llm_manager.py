@@ -42,8 +42,9 @@ from agent.llm.llm_client import (
     LLMNotConfiguredError,
     ModelType,
 )
-from agent.llm.reasoning import CANONICAL_EFFORTS
-from agent.llm.reply_reasoning import endpoint_key, validate_reply_defaults, verify_effort
+from agent.llm.reasoning import REASONING_FIELDS, endpoint_key, standard_thinking
+from agent.llm.reasoning_probe import detect_efforts
+from agent.llm.reply_reasoning import effort_choices, validate_reply_defaults
 from agent.llm.request_observation import RequestObservation, observation_kwargs
 from agent.llm.types import ChatResult
 from core.entity import BaseEntity, EntityType
@@ -106,6 +107,7 @@ class LLMManager(BaseEntity):
         self._sub_agents: Dict[str, SubAgentProfile] = {}
         # Web、同步实体工具与配置观察器共享同一个配置提交边界。
         self._config_lock = threading.RLock()
+        self._probing_models: set[str] = set()
         self._load_config()
         super().__init__()
 
@@ -1066,7 +1068,7 @@ class LLMManager(BaseEntity):
                     caps.append("工具调用")
                 if client.config.supports_reasoning:
                     caps.append("深度思考")
-                if client.config.reasoning_effort:
+                if client.config.reasoning_effort and client.config.reasoning_effort in client.reply_efforts.levels:
                     caps.append(f"思考等级:{client.config.reasoning_effort}")
                 # 不标注"当前默认"：默认模型切换属动态状态，写进 stable 层文本
                 # 会导致每次 switch_model 都击穿全部会话的缓存前缀；
@@ -1401,25 +1403,49 @@ class LLMManager(BaseEntity):
             chat_prio = self._type_priorities.get("chat", [])
             self._default_chat = chat_prio[0] if chat_prio else ""
 
-    async def verify_reply_effort(self, model_id: str, effort: str) -> None:
-        client = self.get_enabled_client(model_id)
-        if client is None or "chat" not in client.config.model_types:
-            raise ValueError("请选择已启用的对话模型")
-        key = await verify_effort(client, effort)
-        self._remember_effort(model_id, key, effort)
-
-    @_config_write
-    def _remember_effort(self, model_id: str, key: str, effort: str) -> None:
-        """慢请求在锁外执行，落盘前重新检查连接并合并并发验证。"""
-        client = self.get_enabled_client(model_id)
-        if (client is None or not client.reply_efforts.testable
-                or endpoint_key(client.config, client.active_chat_protocol) != key):
-            raise ValueError("测试期间模型配置已变化，请重新验证")
-        verified = {*client.reply_efforts.levels, effort}
-        checks = {key: [level for level in CANONICAL_EFFORTS if level in verified]}
-        desired = replace(client.config, reasoning_checks=checks)
-        self._write_config(self._config_document(self._sub_agents, updated_model=desired))
-        client.config.reasoning_checks = checks
+    async def generate_thinking(
+        self, model_id: str, *, provider_id: str | None = None, regenerate: bool = False, effort: str | None = None,
+    ) -> dict[str, Any]:
+        """在锁外检测，提交前核对同一配置快照。供应商批量操作只补齐缺失的协约。"""
+        with self._config_lock:
+            client = self.get_enabled_client(model_id)
+            if client is None or "chat" not in client.config.model_types:
+                raise ValueError("请选择已启用的对话模型")
+            cfg = deepcopy(client.config)
+            if provider_id is not None and cfg.provider_id != provider_id:
+                raise ValueError("模型所属供应商已变化")
+            protocol = client.active_chat_protocol
+            if cfg.thinking:
+                if not cfg.thinking_endpoint or provider_id is not None:
+                    raise ValueError("模型已有思考协约，未覆盖")
+                if cfg.thinking_for(protocol) and not regenerate and effort is None:
+                    raise ValueError("模型已有思考协约，请在模型配置中重新生成")
+            if model_id in self._probing_models:
+                raise ValueError("该模型正在验证思考协约")
+            self._probing_models.add(model_id)
+        try:
+            levels = await detect_efforts(cfg, protocol, effort)
+            with self._config_lock:
+                current = self.get_enabled_client(model_id)
+                if current is not client or client.config != cfg or client.active_chat_protocol != protocol:
+                    raise ValueError("验证期间模型配置已变化，请重新生成")
+                # 兼容旧界面提交的单档验证，不扩大其付费请求范围。
+                if effort is not None:
+                    levels = (*client.reply_efforts.levels, *levels)
+                desired = replace(cfg, thinking=standard_thinking(levels), thinking_endpoint=endpoint_key(cfg, protocol))
+                choices = effort_choices(desired, protocol)
+                if len(choices.levels) < 2:
+                    desired.reply_reasoning_auto = False
+                self._write_config(self._config_document(self._sub_agents, updated_model=desired))
+                client.update_config(
+                    thinking=desired.thinking, thinking_endpoint=desired.thinking_endpoint,
+                    reply_reasoning_auto=desired.reply_reasoning_auto,
+                )
+                return {"thinking": desired.thinking, "reply_reasoning_auto": desired.reply_reasoning_auto,
+                        **choices.fields()}
+        finally:
+            with self._config_lock:
+                self._probing_models.discard(model_id)
 
     @_config_write
     def update_model(self, model_id: str, **kwargs: Any) -> bool:
@@ -1430,13 +1456,18 @@ class LLMManager(BaseEntity):
         if "media_protocol" in kwargs:
             kwargs.setdefault("media_protocol_override", kwargs.pop("media_protocol"))
         allowed = set(LLMClientConfig.__dataclass_fields__) - {
-            "name", "provider_id", "base_url", "api_key", "api_type", "proxy_mode", "reasoning_checks",
+            "name", "provider_id", "base_url", "api_key", "api_type", "proxy_mode", "thinking_endpoint",
         }
-        changes = {k: v for k, v in kwargs.items() if k in allowed}
+        changes = {k: v for k, v in kwargs.items() if k in allowed and getattr(client.config, k) != v}
+        if "thinking" in changes:
+            changes["thinking_endpoint"] = ""
         desired = replace(client.config, **changes)
-        changes = {k: v for k, v in changes.items() if getattr(client.config, k) != v}
-        defaults_only = changes.keys() <= {"reasoning_effort", "reply_reasoning_auto", "reply_reasoning_auto_rounds"}
-        validate_reply_defaults(desired, client.config, protocol=client.active_chat_protocol if defaults_only else None)
+        defaults_only = changes.keys() <= REASONING_FIELDS
+        protocol = client.active_chat_protocol if defaults_only else desired.resolved_chat_protocol
+        if (client.config.reply_reasoning_auto and desired.reply_reasoning_auto
+                and len(effort_choices(desired, protocol).levels) < 2):
+            desired.reply_reasoning_auto = changes["reply_reasoning_auto"] = False
+        validate_reply_defaults(desired, client.config, protocol=protocol)
         priorities = {kind: ids.copy() for kind, ids in self._type_priorities.items()}
         self._sync_priority_delta(priorities, model_id, old_types, desired)
         document = self._config_document(self._sub_agents, updated_model=desired)
@@ -1546,6 +1577,7 @@ class LLMManager(BaseEntity):
         if mid not in cost_cache:
             cost_cache[mid] = self._query_model_cost(client)
         provider = self._providers.get(client.config.provider_id)
+        choices = client.reply_efforts
         return {
             "id": mid,
             "model": client.config.model,
@@ -1555,10 +1587,10 @@ class LLMManager(BaseEntity):
             "supports_vision": client.config.supports_vision,
             "supports_tools": client.config.supports_tools,
             "supports_reasoning": client.config.supports_reasoning,
-            "reasoning_effort": client.config.reasoning_effort,
-            "reply_reasoning_auto": client.config.reply_reasoning_auto,
+            "reasoning_effort": client.config.reasoning_effort if client.config.reasoning_effort in choices.levels else "",
+            "reply_reasoning_auto": client.config.reply_reasoning_auto and len(choices.levels) >= 2,
             "reply_reasoning_auto_rounds": client.config.reply_reasoning_auto_rounds,
-            **client.reply_efforts.fields(),
+            **choices.fields(),
             "api_type": client.config.api_type,
             **cost_cache[mid],
         }
@@ -1652,7 +1684,7 @@ class LLMManager(BaseEntity):
         result: List[Dict[str, Any]] = []
         for client in clients:
             d = client.config.to_model_dict()
-            d.pop("reasoning_checks", None)
+            d.pop("thinking_endpoint", None)
             d.update(client.reply_efforts.fields())
             d["media_protocol"] = client.config.effective_media_protocol
             d["enabled"] = client.config.enabled

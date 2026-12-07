@@ -8,7 +8,7 @@ LLMClient — 统一 LLM 客户端（基于 litellm）。
 
 支持深度思考/推理内容提取（reasoning_content）。
 
-Model Experience：辅助识图仅接收图片与分析要求，默认关闭额外推理，可独立配置或按次覆盖。
+Model Experience：辅助识图仅接收图片与分析要求，模型协约支持关闭时默认关闭额外推理，可独立配置或按次覆盖。
 Token：减少简单识图的推理消耗，不缩减图片分辨率或正文预算。
 缓存：辅助识图参数不修改主对话消息或稳定前缀。
 """
@@ -57,14 +57,15 @@ from agent.llm.config import (
 from agent.llm.network import ModelHTTPClient, ModelHTTPHandler, model_network, network_stream
 from agent.llm.protocol import ChatProtocol, is_native_responses_provider
 from agent.llm.reasoning import (
-    CANONICAL_EFFORTS,
+    REASONING_FIELDS,
+    effort_field,
     normalize_effort,
     parse_thinking_spec,
     resolve_thinking_value,
     set_nested_field,
     to_litellm_effort,
 )
-from agent.llm.reply_reasoning import EffortChoices, ReplyPreference, effort_choices
+from agent.llm.reply_reasoning import EffortChoices, ReplyPreference, effort_choices, model_effort
 from agent.llm.request_observation import RequestObservation
 from agent.llm.resilience.classifier import ErrorCategory, classify_llm_error
 from agent.llm.types import (
@@ -544,7 +545,7 @@ class LLMClient(BaseEntity):
         return kwargs
 
     def _apply_thinking_payload(self, effort: Optional[str], kwargs: Dict[str, Any]) -> None:
-        """按模型 thinking 契约把档位填进请求；无契约走通用 reasoning_effort 透传。
+        """按模型 thinking 协约把已确认的档位填进请求。
 
         核心零模型特判：契约（字段路径 + 档位映射 + 关闭值）由模型配置声明，
         这里只做"读契约填值"。effort 为空时：开关型契约用 on 值（恒开模型
@@ -553,26 +554,13 @@ class LLMClient(BaseEntity):
         顶层；anthropic 兼容通道直发 body 不展开 extra_body、未收录模型顶层
         字段又被能力表卡住，故填顶层字段 + allowed_openai_params 白名单放行。
         """
-        spec = parse_thinking_spec(self.config.thinking)
-        value: Any
-        dotted: str
+        spec = parse_thinking_spec(self.config.thinking_for(ChatProtocol.CHAT_COMPLETIONS))
         if spec is None:
-            if not effort:
-                return  # 无契约且无档位：不下发
-            # 无契约：通用 reasoning_effort 透传（off → none）
-            dotted = "reasoning_effort"
-            value = to_litellm_effort(effort)
-        else:
-            if effort:
-                native = resolve_thinking_value(spec, effort)
-            else:
-                # effort 为空：开关型默认开启，有档位型无档可填
-                native = spec.on if (spec.on and not spec.map) else None
-            if native is None:
-                # 契约明确不支持该档位（如无法关闭思考），不下发任何参数
-                return
-            dotted = spec.param
-            value = native
+            return
+        value = resolve_thinking_value(spec, effort or "")
+        if value is None:
+            return
+        dotted = spec.param
         if self.config.api_type == API_TYPE_ANTHROPIC:
             set_nested_field(kwargs, dotted, value)
             # 白名单放行用字段根名（litellm 按 kwarg 名匹配，不认点号路径）
@@ -601,21 +589,10 @@ class LLMClient(BaseEntity):
         if (isinstance(pref, ReplyPreference) and pref.model_id == self.config.name
                 and pref.effort in effort_choices(self.config, protocol).levels):
             raw = pref.effort
-        if raw is not None:
-            effort = normalize_effort(raw)
-            if not effort and str(raw).strip():
-                raise ValueError(f"无效的 reasoning_effort: {raw}")
-        else:
-            effort = self.config.reasoning_effort
-            # 旧配置保留原档位，无协约或换协议后须先在当前端点确认。
-            if effort and effort not in effort_choices(self.config, protocol).levels:
-                return None
-        if not effort:
-            return None
-        if not self.config.supports_reasoning:
-            # 非思考模型本就无需下发（off 亦同），静默忽略
-            return None
-        return effort
+        effort = normalize_effort(raw)
+        if raw is not None and not effort and str(raw).strip():
+            raise ValueError(f"无效的 reasoning_effort: {raw}")
+        return model_effort(self.config, protocol, effort)
 
     def _ensure_configured(self) -> None:
         if not self.config.model.strip():
@@ -1530,7 +1507,7 @@ class LLMClient(BaseEntity):
             for k, v in original.items():
                 setattr(self.config, k, v)
             raise
-        if original.keys() <= {"reasoning_effort", "reply_reasoning_auto", "reply_reasoning_auto_rounds", "reasoning_checks"}:
+        if original.keys() <= REASONING_FIELDS:
             return
         # 端点学习状态随配置重置：换模型/换端点后旧限制（max_tokens 上限、
         # 强制 tool_choice 不支持、参数拒收、Responses 回退）不应继续钳制新配置
@@ -1559,8 +1536,7 @@ register_configs_safe({
         "describe_image_reasoning_effort": {
             "description": "辅助图片识别的思考等级：默认关闭额外推理以减少等待；复杂分析可提高，空值跟随模型配置。不影响主对话原生识图，模型不支持的档位按其思考契约处理",
             "default": "off",
-            "value_type": ConfigValueType.ENUM,
-            "options": ["", *CANONICAL_EFFORTS],
+            **effort_field(model_type="vision"),
         },
         "describe_image_first_response_timeout": {
             "description": "辅助图片识别等待首个思考或正文增量的上限，超时尝试下一视觉候选；开始输出后沿用模型空闲超时。0 表示只使用模型超时",

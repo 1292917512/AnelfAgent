@@ -3,14 +3,15 @@ import { RotateCcw, Trash2 } from "lucide-react";
 import type { TaskSchedule } from "@/lib/types";
 import { Button, Input, Select } from "@/components/ui";
 import { ModelSelect } from "@/components/models/ModelSelect";
-import { ReasoningEffortOptions } from "@/components/common/ReasoningEffortSelect";
+import { ReasoningEffortSelect, useEffortModel } from "@/components/common/ReasoningEffortSelect";
 import { TimeChipList } from "./TimeChipList";
 import { scheduleModeLabels } from "./schedule-modes";
 
-export function ScheduleRow({ schedule, interval, onUpdate, onRemove, onReset }: {
-  schedule: TaskSchedule; interval: number; onUpdate: (patch: Partial<TaskSchedule>) => void; onRemove: () => void; onReset: () => void;
+export function ScheduleRow({ schedule, taskModel, interval, onUpdate, onRemove, onReset }: {
+  schedule: TaskSchedule; taskModel?: string | null; interval: number; onUpdate: (patch: Partial<TaskSchedule>) => void; onRemove: () => void; onReset: () => void;
 }) {
   const { t } = useTranslation("heartbeat");
+  const model = useEffortModel(schedule.model_id || taskModel);
   const idle = schedule.mode === "idle";
   const frequency = schedule.every_n_beats ?? 10;
   const valid = Number.isInteger(frequency) && frequency > 0;
@@ -44,11 +45,11 @@ export function ScheduleRow({ schedule, interval, onUpdate, onRemove, onReset }:
     <div className="grid gap-3 sm:grid-cols-2">
       <div className="grid gap-1 text-sm"><span>{t("schedule.defaultModel")}</span>
         <ModelSelect label={t("schedule.defaultModel")} className="w-full" modelType="chat" allowEmpty value={schedule.model_id ?? ""}
-          onChange={model_id => onUpdate({ model_id: model_id || undefined })} /></div>
-      <label className="grid gap-1 text-sm">{t("schedule.effort")}<Select value={schedule.reasoning_effort ?? ""}
-        onChange={e => onUpdate({ reasoning_effort: e.target.value as TaskSchedule["reasoning_effort"] })}>
-        <option value="">{t("schedule.followModel")}</option><ReasoningEffortOptions t={t} keyPrefix="schedule." />
-      </Select></label>
+          onChange={model_id => onUpdate({ model_id: model_id || undefined, reasoning_effort: undefined })} /></div>
+      <label className="grid gap-1 text-sm">{t("schedule.effort")}
+        <ReasoningEffortSelect label={t("schedule.effort")} model={model} value={schedule.reasoning_effort}
+          placeholder={t("schedule.followModel")} onChange={(effort) => onUpdate({ reasoning_effort: effort || undefined })} />
+      </label>
     </div>
     <div className="border-t border-border pt-2"><Button size="sm" variant="ghost" onClick={onRemove}>
       <Trash2 size={14} />{t("schedule.removeTask", { name: schedule.task_name })}</Button></div>

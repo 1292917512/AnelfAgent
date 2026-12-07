@@ -220,7 +220,7 @@ def is_prompt_cache_enabled() -> bool:
 # 配置注册
 # ------------------------------------------------------------------
 
-from agent.llm.reasoning import CANONICAL_EFFORTS  # noqa: E402
+from agent.llm.reasoning import effort_field  # noqa: E402
 from core.config import ConfigValueType, register_configs_safe  # noqa: E402
 
 _PROMPT_CACHE_CONFIGS = {
@@ -302,8 +302,7 @@ _PROMPT_CACHE_CONFIGS = {
         "conversation_summary_reasoning_effort": {
             "description": "摘要专用思考等级：折叠/压缩摘要通常无需深度思考，可指定低档省时省 token（模型不支持思考时自动忽略）；空 = 跟随模型自身配置",
             "default": "",
-            "value_type": ConfigValueType.ENUM,
-            "options": ["", *CANONICAL_EFFORTS],
+            **effort_field(model_key="conversation_summary_model"),
         },
         "conversation_summary_llm_timeout": {
             "description": "摘要调用总时长护栏：纯兜底防折叠 scope 锁悬挂（流式通道按空闲判定，思考/输出中不计时，正常远不会触及）",

@@ -1,6 +1,7 @@
 """judgment 配置注册（统一配置面，AI 经 get/update_entity_config 热调）。"""
 from __future__ import annotations
 
+from agent.llm.reasoning import effort_field
 from core.config import register_configs_safe
 
 _JUDGMENT_CONFIGS = {
@@ -67,9 +68,10 @@ _JUDGMENT_CONFIGS = {
         },
         "judgment_fallback_model": {
             "description": "回退判断专用模型 ID（留空走默认聊天模型链；判断是轻量任务，建议小快模型）",
-            "default": "",
+            "default": "", "value_type": "model",
         },
         "judgment_fallback_effort": {
+            **effort_field(model_key="judgment_fallback_model"),
             "description": "回退判断的思考档位（模型不支持思考时自动忽略）",
             "default": "low",
             "advanced": True,

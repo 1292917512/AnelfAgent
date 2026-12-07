@@ -89,7 +89,7 @@ def load_config(model_id: str = "") -> JudgmentConfig:
         timeout=get_config_float("judgment_timeout", 30.0),
         fallback_enabled=get_config_bool("judgment_fallback_enabled", True),
         fallback_model=str(get_config("judgment_fallback_model", "") or "").strip(),
-        fallback_effort=str(get_config("judgment_fallback_effort", "low") or "low").strip(),
+        fallback_effort=str(get_config("judgment_fallback_effort", "low") or "").strip(),
         model_id=mid, provider_id=pid,
         fallback_models=fallback_models,
     )

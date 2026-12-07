@@ -1,3 +1,6 @@
+import type { ReplyCapabilities } from "./models";
+import type { ReasoningEffort } from "./config";
+
 export interface MemoryIndexSyncResult {
   synced: number;
   unchanged: number;
@@ -37,7 +40,7 @@ export interface PersonaData {
 
 export type CogneeModelSource = "auto" | "model" | "custom";
 
-export type CogneeReasoningEffort = "" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type CogneeReasoningEffort = "" | ReasoningEffort;
 
 export interface CogneeChatModelConfig {
   source: CogneeModelSource;
@@ -118,6 +121,8 @@ export interface CogneeConfigOptions {
   embed_providers: string[];
   instructor_modes: string[];
   chat_modes?: {
+    auto_model?: string;
+    reasoning?: Record<string, ReplyCapabilities>;
     auto: string[];
     model: Record<string, string[]>;
     custom: Record<string, string[]>;

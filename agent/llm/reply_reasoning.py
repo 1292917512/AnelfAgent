@@ -1,30 +1,22 @@
-"""当前对话可用的思考等级与独立的端点验证。
+"""由当前协议适用的模型协约解析回复可选档位和会话偏好。
 
-模型看到：验证只发固定短样例，真实回复只修改协议的思考字段。
-Token 影响：仅用户主动测试时额外发一次短请求，不探测其他模型。
-缓存影响：验证不携带会话或工具，能力记录按端点、模型与协议隔离。
+模型看到：仅在适用协约允许时覆盖思考参数，未指定或不可用时继承模型行为。
+Token 影响：不增加提示或探测请求，推理用量由实际档位决定。
+缓存影响：选择结果不写入会话历史或提示词前缀。
 """
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
-import json
-from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from core.entity import EntityRegistry
-
-from .protocol import ChatProtocol, TransportMode
+from .protocol import ChatProtocol
 from .reasoning import CANONICAL_EFFORTS, parse_thinking_spec, resolve_thinking_value, to_litellm_effort
-from .request_observation import RequestObservation
 
 if TYPE_CHECKING:
     from .config import LLMClientConfig
-    from .llm_client import LLMClient
 
 
 class ReplyPreference(BaseModel):
@@ -53,32 +45,46 @@ class EffortChoices:
                 "reasoning_switch_only": self.switch_only}
 
 
-def endpoint_key(cfg: LLMClientConfig, protocol: ChatProtocol) -> str:
-    """只持久化校验指纹，切换连接或请求模板后不复用旧验证。"""
-    identity = (cfg.provider_id, cfg.name, cfg.api_type, cfg.base_url, cfg.model, cfg.chat_protocol,
-                protocol.value, cfg.api_key, cfg.extra_headers, cfg.request_params, cfg.extra_params, cfg.extra_body)
-    return hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-
-
 def effort_choices(cfg: LLMClientConfig, protocol: ChatProtocol) -> EffortChoices:
     """只承认当前协议实际能发送的契约值。开关型模型只展示一个开启选项。"""
     if not cfg.supports_reasoning:
         return EffortChoices()
-    spec = parse_thinking_spec(cfg.thinking)
-    if spec is not None and protocol == ChatProtocol.CHAT_COMPLETIONS:
-        # 有些旧协约用最低档模拟关闭，不能将同一个出站值展示成“不思考”。
-        has_off = spec.off not in (None, "", spec.on) and spec.off not in spec.map.values()
-        off = ("off",) if has_off else ()
-        if spec.on and not spec.map:
-            return EffortChoices((*off, "high"), switch_only=True)
-        return EffortChoices(off + tuple(k for k in CANONICAL_EFFORTS[1:] if resolve_thinking_value(spec, k)))
-    if spec is not None and spec.param == "reasoning_effort" and spec.map:
-        # Responses 固定走 reasoning.effort，不得把 Chat Completions 专用别名传过去。
-        compatible = tuple(k for k in CANONICAL_EFFORTS if resolve_thinking_value(spec, k) == to_litellm_effort(k))
-        if compatible:
-            return EffortChoices(compatible)
-    verified = cfg.reasoning_checks.get(endpoint_key(cfg, protocol), []) if cfg.reasoning_checks else []
-    return EffortChoices(tuple(k for k in CANONICAL_EFFORTS if k in verified), testable=True)
+    spec = parse_thinking_spec(cfg.thinking_for(protocol))
+    testable = not cfg.thinking or bool(cfg.thinking_endpoint)
+    if spec is None:
+        return EffortChoices(testable=testable)
+    if protocol == ChatProtocol.RESPONSES:
+        # Responses 不支持 Chat Completions 的自定义参数和别名。
+        compatible = tuple(k for k in CANONICAL_EFFORTS if spec.param == "reasoning_effort"
+                           and resolve_thinking_value(spec, k) == to_litellm_effort(k))
+        return EffortChoices(compatible, testable=testable)
+    # 旧协约可能用最低档模拟关闭。同一出站值只保留一个选项，优先同名档位。
+    has_off = spec.off not in (None, "", spec.on) and spec.off not in spec.map.values()
+    off = ("off",) if has_off else ()
+    if spec.on and not spec.map:
+        return EffortChoices((*off, "high"), switch_only=True)
+    distinct: dict[str, str] = {}
+    for level in CANONICAL_EFFORTS[1:]:
+        value = spec.map.get(level)
+        if value and (value not in distinct or level == value):
+            distinct[value] = level
+    return EffortChoices(off + tuple(k for k in CANONICAL_EFFORTS[1:] if k in distinct.values()), testable=testable)
+
+
+def model_effort(cfg: LLMClientConfig, protocol: ChatProtocol, requested: str = "") -> str | None:
+    """在实际出站模型上解析覆盖值，不可用时只继承协约认可的模型默认档。"""
+    if not cfg.supports_reasoning or not cfg.thinking:
+        return None
+    choices = effort_choices(cfg, protocol)
+    for level in (requested, cfg.reasoning_effort):
+        if level in choices.levels:
+            return level
+        if level and level != "off" and protocol == ChatProtocol.CHAT_COMPLETIONS:
+            # 手写协约中的同值别名可被旧任务引用，但不作为独立的可调档位。
+            spec = parse_thinking_spec(cfg.thinking_for(protocol))
+            if spec and resolve_thinking_value(spec, level):
+                return level
+    return None
 
 
 def validate_reply_defaults(
@@ -89,55 +95,6 @@ def validate_reply_defaults(
     if cfg.reasoning_effort and (not previous or previous.reasoning_effort != cfg.reasoning_effort):
         pending_registration = previous is None and choices.testable and not cfg.thinking
         if cfg.reasoning_effort not in choices.levels and not pending_registration:
-            raise ValueError("请先保存模型并验证该思考档位，或配置匹配的思考协约")
+            raise ValueError("请先配置包含该档位的思考协约")
     if cfg.reply_reasoning_auto and not (previous and previous.reply_reasoning_auto) and len(choices.levels) < 2:
         raise ValueError("自动分级需要至少两个可用的思考档位")
-
-
-class _EffortObservation(RequestObservation):
-    """验证最后一次实际请求带有指定字段，不能以参数被删除后的成功作为证据。"""
-
-    def __init__(self, protocol: ChatProtocol, effort: str) -> None:
-        super().__init__()
-        self.protocol = protocol
-        self.expected = to_litellm_effort(effort)
-        self.sent = False
-
-    async def record(
-        self, kwargs: dict[str, Any], protocol: ChatProtocol, api_type: str, *, transport: TransportMode | None = None,
-    ) -> None:
-        if protocol == ChatProtocol.RESPONSES:
-            value = (kwargs.get("reasoning") or {}).get("effort")
-        else:
-            value = (kwargs.get("extra_body") or {}).get("reasoning_effort", kwargs.get("reasoning_effort"))
-        self.sent = protocol == self.protocol and value == self.expected
-
-
-async def verify_effort(client: LLMClient, effort: str) -> str:
-    """隔离测试单档请求。成功表示端点接受参数，不推断供应商内部推理强度。"""
-    from .llm_client import LLMClient
-
-    protocol = client.active_chat_protocol
-    if effort not in CANONICAL_EFFORTS or not effort_choices(client.config, protocol).testable:
-        raise ValueError("当前模型无需或无法测试此档位")
-    key = endpoint_key(client.config, protocol)
-    probe = LLMClient(config=replace(client.config, chat_protocol=protocol.value, builtin_tools=[]))
-    observation = _EffortObservation(protocol, effort)
-    text = False
-    try:
-        async with asyncio.timeout(30), aclosing(probe.chat_stream(
-            [{"role": "user", "content": "Reply with only OK."}],
-            options={"reasoning_effort": effort, "max_tokens": 512}, request_observer=observation,
-        )) as chunks:
-            async for chunk in chunks:
-                if effort == "off" and (chunk.reasoning_content or chunk.thinking_blocks or chunk.reasoning_details):
-                    raise ValueError("请求关闭思考后仍返回了推理内容")
-                if chunk.finish_reason in {"length", "content_filter", "error"}:
-                    raise ValueError("验证回复不完整，无法确认该档位")
-                text |= bool(chunk.content.strip())
-        if not observation.sent or not text:
-            raise ValueError("未确认思考参数已发送并返回有效正文")
-        return key
-    finally:
-        EntityRegistry.unregister(probe.get_entity_name())
-        await probe.close()

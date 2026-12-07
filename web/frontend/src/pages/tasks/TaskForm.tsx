@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { ReasoningEffort, TaskConfig } from "@/lib/types";
+import type { TaskConfig } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Input, Select, Switch, Textarea } from "@/components/ui";
 import { ModelSelect } from "@/components/models/ModelSelect";
-import { ReasoningEffortOptions } from "@/components/common/ReasoningEffortSelect";
+import { ReasoningEffortSelect, useEffortModel } from "@/components/common/ReasoningEffortSelect";
 
 export const EMPTY_TASK: TaskConfig = {
   name: "",
@@ -50,6 +50,7 @@ export function TaskFormFields({ task, set, isCreate }: {
   const { t } = useTranslation("appconfig");
 
   const [advanced, setAdvanced] = useState(false);
+  const model = useEffortModel(task.model_id);
   const scopeOptions = [
     { value: "global", label: t("tasks.scopeGlobal") },
     { value: "entity", label: t("tasks.scopeEntity") },
@@ -120,15 +121,12 @@ export function TaskFormFields({ task, set, isCreate }: {
               modelType="chat"
               allowEmpty
               value={task.model_id ?? ""}
-              onChange={(id) => set("model_id", id || null)}
+              onChange={(id) => { set("model_id", id || null); set("reasoning_effort", null); }}
             />
           </Field>
           <Field label={t("tasks.reasoningEffort")}>
-            <Select aria-label={t("tasks.reasoningEffort")} className="w-full" value={task.reasoning_effort ?? ""}
-              onChange={(e) => set("reasoning_effort", (e.target.value || null) as ReasoningEffort | null)}>
-              <option value="">{t("tasks.defaultReasoningEffort")}</option>
-              <ReasoningEffortOptions t={t} keyPrefix="tasks." />
-            </Select>
+            <ReasoningEffortSelect label={t("tasks.reasoningEffort")} model={model} value={task.reasoning_effort}
+              placeholder={t("tasks.defaultReasoningEffort")} onChange={(effort) => set("reasoning_effort", effort || null)} />
           </Field>
           <Field label={t("tasks.triggerEvent")}>
             <Select aria-label={t("tasks.triggerEvent")} className="w-full" value={task.trigger_event ?? ""}

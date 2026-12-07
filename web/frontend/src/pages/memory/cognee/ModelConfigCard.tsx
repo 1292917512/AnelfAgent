@@ -11,13 +11,13 @@ import type {
   CogneeChatModelConfig,
   CogneeEmbeddingModelConfig,
   CogneeModelSource,
-  CogneeReasoningEffort,
   CogneeResolvedInfo,
   CogneeConfig,
   ConfigValues,
 } from "@/lib/types";
 import { Button, Input, Select } from "@/components/ui";
-import { ModelSelect, usePriorities } from "@/components/models/ModelSelect";
+import { ReasoningEffortSelect } from "@/components/common/ReasoningEffortSelect";
+import { ModelSelect } from "@/components/models/ModelSelect";
 import { useCopyFeedback } from "@/hooks/useCopyFeedback";
 import { ModelConfigField as Field } from "./ModelConfigField";
 import { ChatExtractionTest } from "./ChatExtractionTest";
@@ -51,7 +51,6 @@ export function ModelConfigCard({ kind, resolved }: { kind: ModelKind; resolved?
     queryFn: () => memoryApi.cognee.getConfig().then((r) => r.data),
     throwOnError: false,
   });
-  const { data: priorities = {} } = usePriorities();
   const settingsDraft = useDraft<ConfigValues>(config ? { ...config } : {});
 
   const form = draft ?? config?.[kind];
@@ -89,9 +88,9 @@ export function ModelConfigCard({ kind, resolved }: { kind: ModelKind; resolved?
   const update = (patch: Partial<KindConfig>) => {
     if (locked || saveMutation.isPending) return;
     const next: KindConfig = { ...form, ...patch };
-    if ("instructor_mode" in next && (next.source !== form.source || next.model_id !== form.model_id || next.provider !== form.provider)
-      && !modesFor(next, config?.options).includes(next.instructor_mode)) {
-      next.instructor_mode = "";
+    if ("instructor_mode" in next && (next.source !== form.source || next.model_id !== form.model_id || next.provider !== form.provider)) {
+      if (!modesFor(next, config?.options).includes(next.instructor_mode)) next.instructor_mode = "";
+      next.reasoning_effort = "";
     }
     setDraft(next);
     if (saveMutation.isError) saveMutation.reset();
@@ -99,7 +98,9 @@ export function ModelConfigCard({ kind, resolved }: { kind: ModelKind; resolved?
 
   const modes = "instructor_mode" in form ? modesFor(form, config?.options) : [];
   const validMode = !("instructor_mode" in form) || modes.includes(form.instructor_mode);
-  const selectedModel = (priorities[kind] || []).find((item) => item.id === form.model_id);
+  const catalog = config?.options?.chat_modes;
+  const modelId = form.source === "auto" ? catalog?.auto_model : form.source === "model" ? form.model_id : undefined;
+  const reasoning = modelId ? catalog?.reasoning?.[modelId] : undefined;
   const providers = config?.options
     ? (kind === "chat" ? config.options.chat_providers : config.options.embed_providers)
     : [];
@@ -169,27 +170,12 @@ export function ModelConfigCard({ kind, resolved }: { kind: ModelKind; resolved?
                   placeholder={t("cognee.selectModelPlaceholder")}
                   onChange={(id) => update({ model_id: id })}
                 />
-                {kind === "chat" && selectedModel?.supports_reasoning && (
-                  <span className="block text-xs text-warn pt-1">
-                    {t("cognee.reasoningModelHint")}
-                  </span>
-                )}
               </Field>
             )}
             {kind === "chat" && "reasoning_effort" in form && (
               <Field label={t("cognee.reasoningEffort")} desc={t("cognee.reasoningEffortHint")}>
-                <Select
-                  className="w-full"
-                  aria-label={t("cognee.reasoningEffort")}
-                  value={form.reasoning_effort ?? ""}
-                  onChange={(e) => update({ reasoning_effort: e.target.value as CogneeReasoningEffort })}
-                >
-                  {(config?.options?.reasoning_efforts ?? []).map((effort) => (
-                    <option key={effort || "auto"} value={effort}>
-                      {t(`cognee.reasoning_${effort || "auto"}`)}
-                    </option>
-                  ))}
-                </Select>
+                <ReasoningEffortSelect label={t("cognee.reasoningEffort")} model={reasoning} value={form.reasoning_effort}
+                  placeholder={t("cognee.reasoning_auto")} onChange={(reasoning_effort) => update({ reasoning_effort })} />
               </Field>
             )}
           </div>}

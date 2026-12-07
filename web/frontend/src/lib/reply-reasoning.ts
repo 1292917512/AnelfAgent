@@ -7,7 +7,7 @@ export function validAutoRounds(rounds?: number) {
 }
 
 export function chatPreference(model: ModelPriorityItem | undefined, choice?: ReplyPreference["effort"]): ReplyPreference | undefined {
-  if (!model?.supports_reasoning || !choice) return;
+  if (!model?.supports_reasoning || !model.reasoning_levels?.length || !choice) return;
   if (choice !== "model" && !model.reasoning_levels?.includes(choice)) return;
   return { model_id: model.id, effort: choice };
 }

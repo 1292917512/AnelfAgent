@@ -1,40 +1,21 @@
-import { useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Brain, ChevronDown } from "lucide-react";
-import { usePriorities } from "@/components/models/ModelSelect";
-import { useRefreshModels } from "@/lib/model-queries";
-import { ReasoningDefaults } from "@/components/models/ReasoningDefaults";
-import { chatPreference, validAutoRounds, type ReasoningSettings } from "@/lib/reply-reasoning";
-import { ReasoningEffortOptions } from "@/components/common/ReasoningEffortSelect";
-import { Button, Select } from "@/components/ui";
+import { useGenerateThinking, useRefreshModels } from "@/lib/model-queries";
+import { GenerateThinking, JevSwitch } from "@/components/models/ThinkingControls";
+import { chatPreference } from "@/lib/reply-reasoning";
+import { ReasoningEffortOptions, useEffortModel } from "@/components/common/ReasoningEffortSelect";
+import { Select } from "@/components/ui";
 import { PopoverContent } from "@/components/ui/PopoverContent";
 import { chatApi, modelsApi } from "@/lib/api";
 import type { ModelPriorityItem, ReplyPreference } from "@/lib/types";
 import { useChatStore } from "@/stores/chat-store";
 
 export function useReplyReasoning(chatId: string) {
-  const models = usePriorities().data?.chat;
-  const model = models?.find((m) => m.is_default && m.enabled !== false) ?? models?.find((m) => m.enabled !== false);
+  const model = useEffortModel();
   const choice = useChatStore((s) => model && s.buckets[chatId]?.replyEfforts?.[model.id]);
   return { model, preference: chatPreference(model, choice), chatId };
-}
-
-function GlobalSettings({ model }: { model: ModelPriorityItem }) {
-  const { t } = useTranslation("models");
-  const refresh = useRefreshModels();
-  const [changes, setChanges] = useState<ReasoningSettings>({});
-  const save = useMutation({
-    mutationFn: () => modelsApi.update(model.id, changes),
-    onSuccess: async () => { await refresh(); setChanges({}); },
-  });
-  return <fieldset disabled={save.isPending} className="space-y-3 border-t border-border pt-3">
-    <ReasoningDefaults model={model} value={{ ...model, ...changes }}
-      onChange={(patch) => { save.reset(); setChanges((old) => ({ ...old, ...patch })); }} />
-    <Button type="button" size="sm" className="w-full" disabled={!Object.keys(changes).length || !validAutoRounds(changes.reply_reasoning_auto_rounds)} loading={save.isPending}
-      onClick={() => save.mutate()}>{t(save.isSuccess ? "effortSaved" : "effortSaveGlobal")}</Button>
-  </fieldset>;
 }
 
 export function WorkspaceReasoning({ model, preference, chatId }: {
@@ -42,6 +23,12 @@ export function WorkspaceReasoning({ model, preference, chatId }: {
 }) {
   const { t } = useTranslation("models");
   const change = useChatStore((s) => s.setReplyEffort);
+  const refresh = useRefreshModels();
+  const generation = useGenerateThinking(model.id);
+  const toggle = useMutation({
+    mutationFn: (reply_reasoning_auto: boolean) => modelsApi.update(model.id, { reply_reasoning_auto }),
+    onSuccess: refresh,
+  });
   const levels = model.reasoning_levels ?? [];
   const choice = preference?.effort;
   const auto = !choice && model.reply_reasoning_auto && levels.length >= 2;
@@ -62,21 +49,21 @@ export function WorkspaceReasoning({ model, preference, chatId }: {
         <span className="hidden sm:inline">{label}</span><ChevronDown size={12} />
       </button>
     </Popover.Trigger>
-    <PopoverContent side="top" align="start" aria-label={t("reasoningEffort")} className="w-[330px] space-y-3 p-4">
+    <PopoverContent side="top" align="start" aria-label={t("reasoningEffort")} className="w-72 max-w-[calc(100vw-2rem)] space-y-3 p-3">
       <h3 className="truncate text-sm font-semibold">{model.id}</h3>
       <label className="block space-y-1 text-xs font-medium">
         <span>{t("effortSession")}</span>
-        <Select className="w-full" aria-label={t("effortSession")} disabled={update.isPending} value={choice ?? ""} onChange={(event) => {
+        <Select className="w-full" aria-label={t("effortSession")} disabled={update.isPending || !levels.length} value={choice ?? ""} onChange={(event) => {
           const value = event.target.value;
           update.mutate(value === "model" ? value : levels.find((v) => v === value));
         }}>
-          <option value="">{t(model.reply_reasoning_auto && levels.length >= 2 ? "effortFollowAuto" : "effortFollow")}</option>
-          <option value="model">{t("effortFixed")}</option>
-          <ReasoningEffortOptions t={t} levels={levels} switchOnly={model.reasoning_switch_only} />
+          <option value="">{t(!levels.length ? "effortProviderDefault" : model.reply_reasoning_auto ? "effortFollowAuto" : "effortFollow")}</option>
+          {(model.reply_reasoning_auto || choice === "model") && <option value="model">{t("effortFixed")}</option>}
+          <ReasoningEffortOptions model={model} />
         </Select>
       </label>
-      <p className="text-xs leading-relaxed text-muted">{t("effortSessionHint")}</p>
-      <GlobalSettings model={model} />
+      <JevSwitch model={model} value={model.reply_reasoning_auto} disabled={toggle.isPending} onChange={toggle.mutate} />
+      <GenerateThinking model={model} generation={generation} />
     </PopoverContent>
   </Popover.Root>;
 }

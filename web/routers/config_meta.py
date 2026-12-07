@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from core.config import ConfigItem, ConfigManager, ConfigRegistry, mask_secret
-from services import ConfigService
+from services import ConfigService, ModelService
 from web.routers._errors import server_error
 
 router = APIRouter(prefix="/config", tags=["config"])
@@ -36,20 +36,31 @@ def _display_value(item: ConfigItem) -> Any:
     return mask_secret(str(value)) if item.is_secret and value is not None else value
 
 
+def _options(item: ConfigItem) -> list[str] | None:
+    if item.tag.startswith("reasoning:"):
+        model_id = str(ConfigManager.get(item.related_key, "") or "").strip() if item.related_key else ""
+        return ModelService().effort_options(item.tag.partition(":")[2], model_id)
+    return item.enum_options
+
+
 def _serialize_item(item: ConfigItem) -> Dict[str, Any]:
     """将 ConfigItem 序列化为前端可用的元数据（PASSWORD 类型值掩码）。"""
     environment = ConfigManager.environment_override(item.key)
+    options = _options(item)
+    value = _display_value(item)
+    if item.tag.startswith("reasoning:") and options and value not in options:
+        value = ""
     return {
         "key": item.key,
         "description": item.description or item.key,
         "title": item.title,
         "type": item.type_name,
-        "value": _display_value(item),
+        "value": value,
         "default": item.default_value,
-        "editable": item.editable and environment is None,
+        "editable": item.editable and environment is None and not (item.tag.startswith("reasoning:") and options == [""]),
         "environment_variable": environment,
         "value_source": "environment" if environment else "configured" if ConfigManager.has(item.key) else "default",
-        "options": item.enum_options,
+        "options": options,
         "schema": item.schema,
         "advanced": item.advanced,
         "min": item.min_value,
@@ -94,8 +105,8 @@ def _validated_update(item: ConfigItem, raw: Any) -> Dict[str, Any]:
         value = item.clamp(item.coerce_value(raw))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
-    if item.type_name == "enum" and item.enum_options and value not in item.enum_options:
-        raise HTTPException(400, f"配置项 {key} 的值必须是 {item.enum_options} 之一")
+    if item.type_name == "enum" and (options := _options(item)) and value not in options:
+        raise HTTPException(400, f"配置项 {key} 的值必须是 {options} 之一")
     return {key: value}
 
 

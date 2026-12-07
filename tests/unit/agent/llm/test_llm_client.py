@@ -56,6 +56,7 @@ def test_build_kwargs_routes_provider_parameters() -> None:
         supports_reasoning=True,
         request_params={"api_version": "2025-01-01"},
         extra_body={"custom": True},
+        thinking={"param": "reasoning_effort", "map": {"high": "high"}},
     ))
 
     kwargs = client._build_kwargs(
@@ -662,6 +663,7 @@ def test_per_model_reasoning_effort_used_when_caller_omits() -> None:
 def test_caller_effort_overrides_per_model() -> None:
     client = LLMClient(LLMClientConfig(
         model="o3", supports_reasoning=True, reasoning_effort="low",
+        thinking={"param": "reasoning_effort", "map": {"low": "low", "high": "high"}},
     ))
     kwargs = client._build_kwargs(
         [{"role": "user", "content": "hi"}], {"reasoning_effort": "high"},
@@ -703,13 +705,13 @@ def test_non_reasoning_model_ignores_effort() -> None:
     assert "extra_body" not in kwargs or "reasoning_effort" not in kwargs["extra_body"]
 
 
-def test_off_maps_to_none_without_contract() -> None:
-    """无契约时 off → 通用透传 none（litellm 记法）。"""
+def test_off_requires_contract() -> None:
+    """未确认关闭能力时不发送 none。"""
     client = LLMClient(LLMClientConfig(model="o3", supports_reasoning=True))
     kwargs = client._build_kwargs(
         [{"role": "user", "content": "hi"}], {"reasoning_effort": "off"},
     )
-    assert kwargs["extra_body"]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in kwargs["extra_body"]
 
 
 # ------------------------------------------------------------------
@@ -727,7 +729,7 @@ def test_contract_map_levels_via_reasoning_effort() -> None:
                   "off": "low"},
     ))
     for effort, native in {"low": "low", "medium": "high", "xhigh": "max",
-                           "max": "max", "off": "low"}.items():
+                           "max": "max"}.items():
         kwargs = client._build_kwargs(
             [{"role": "user", "content": "hi"}], {"reasoning_effort": effort},
         )
@@ -820,8 +822,8 @@ def test_thinking_payload_merges_with_existing_extra_body() -> None:
     assert kwargs["extra_body"]["custom_field"] == "value"
 
 
-def test_invalid_contract_falls_back_to_generic() -> None:
-    """非法 thinking 契约在 config 校验时被清空，走通用透传。"""
+def test_invalid_contract_cannot_enable_overrides() -> None:
+    """非法 thinking 契约在配置校验时被清空，忽略档位覆盖。"""
     cfg = LLMClientConfig(
         model="m", supports_reasoning=True,
         thinking={"map": {"high": "high"}},  # 缺 param → 非法
@@ -831,7 +833,7 @@ def test_invalid_contract_falls_back_to_generic() -> None:
     kwargs = client._build_kwargs(
         [{"role": "user", "content": "hi"}], {"reasoning_effort": "high"},
     )
-    assert kwargs["extra_body"]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in kwargs["extra_body"]
 
 
 def test_thinking_contract_serialization() -> None:

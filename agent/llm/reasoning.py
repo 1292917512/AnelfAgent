@@ -25,11 +25,22 @@ thinking.type 对象 / enable_thinking 开关），不注入 prompt 内容；②
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
+
+if TYPE_CHECKING:
+    from .config import LLMClientConfig
+    from .protocol import ChatProtocol
 
 # 规范等级（不含空值）；顺序即强度升序
 CANONICAL_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+# 仅调整思考参数不改变连接及当前协议的回退状态。
+REASONING_FIELDS = frozenset({
+    "reasoning_effort", "reply_reasoning_auto", "reply_reasoning_auto_rounds", "thinking_endpoint", "thinking",
+})
 
 # 同义词归一（外部输入兼容）
 _EFFORT_SYNONYMS = {
@@ -40,6 +51,12 @@ _EFFORT_SYNONYMS = {
     "auto": "",
     "default": "",
 }
+
+
+def effort_field(*, model_key: str = "", model_type: str = "chat") -> dict[str, Any]:
+    """注册可继承的思考档位，配置中心根据关联模型的协约收窄枚举。"""
+    return {"value_type": "enum", "options": ["", *CANONICAL_EFFORTS],
+            "tag": f"reasoning:{model_type}", "related_key": model_key}
 
 
 def normalize_effort(value: Any) -> str:
@@ -56,6 +73,24 @@ def normalize_effort(value: Any) -> str:
 def to_litellm_effort(effort: str) -> str:
     """规范等级 → 顶层 reasoning_effort 透传值（off → "none"）。"""
     return "none" if effort == "off" else effort
+
+
+def endpoint_key(cfg: LLMClientConfig, protocol: ChatProtocol) -> str:
+    """只持久化校验指纹，切换连接或请求模板后不复用旧验证。"""
+    identity = (cfg.provider_id, cfg.name, cfg.api_type, cfg.base_url, cfg.model, cfg.chat_protocol,
+                protocol.value, cfg.api_key, cfg.extra_headers, cfg.request_params, cfg.extra_params, cfg.extra_body)
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def standard_thinking(levels: tuple[str, ...]) -> dict[str, Any]:
+    """把标准协议确认的档位转为模型协约，关闭值与开启档位分开声明。"""
+    mapping = {level: to_litellm_effort(level) for level in CANONICAL_EFFORTS[1:] if level in levels}
+    if not mapping and "off" not in levels:
+        return {}
+    spec: dict[str, Any] = {"param": "reasoning_effort", "map": mapping}
+    if "off" in levels:
+        spec["off"] = to_litellm_effort("off")
+    return spec
 
 
 # ------------------------------------------------------------------
@@ -86,7 +121,7 @@ class ThinkingSpec:
 def parse_thinking_spec(raw: Any) -> Optional[ThinkingSpec]:
     """把模型配置的 ``thinking`` 对象解析为 ThinkingSpec；非法/缺失返回 None。
 
-    宽容解析：结构不合法时返回 None（调用方回退通用透传），不抛异常——
+    宽容解析：结构不合法时返回 None（调用方不覆盖模型行为），不抛异常——
     配置项不应阻断启动主流程。
     """
     if not isinstance(raw, dict) or not raw:

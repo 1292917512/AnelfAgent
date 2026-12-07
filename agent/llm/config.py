@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from agent.llm.protocol import CHAT_PROTOCOLS, ChatProtocol, resolve_chat_protocol
-from agent.llm.reasoning import normalize_effort, parse_thinking_spec
+from agent.llm.reasoning import endpoint_key, normalize_effort, parse_thinking_spec, standard_thinking
 from agent.llm.url_utils import infer_chat_protocol
 from core.log import log
 from core.network import ProxyMode
@@ -214,10 +214,11 @@ class LLMClientConfig:
     reasoning_effort: str = ""
     reply_reasoning_auto: bool = False
     reply_reasoning_auto_rounds: int = 5
-    reasoning_checks: dict[str, list[str]] = field(default_factory=dict)
+    # 仅自动生成的协约绑定端点，手动声明的协约不依赖检测记录。
+    thinking_endpoint: str = ""
     # 思考下发契约（供应商无关声明）：本模型如何把思考档位填进请求体。
     # {"param": "reasoning_effort"|"thinking.type", "map": {...档位映射},
-    #  "on": "...开关型开启值", "off": "...关闭值"}；空 dict = 走通用透传。
+    #  "on": "...开关型开启值", "off": "...关闭值"}；空 dict = 不覆盖模型的思考行为。
     # 语义见 agent.llm.reasoning.parse_thinking_spec
     thinking: Dict[str, Any] = field(default_factory=dict)
     context_window: int = 0
@@ -318,20 +319,19 @@ class LLMClientConfig:
                 "WARNING", tag="模型",
             )
         self.reasoning_effort = normalized_effort
-        checks = self.reasoning_checks
-        self.reasoning_checks = {
-            key: [level for level in levels if isinstance(level, str)]
-            for key, levels in checks.items() if isinstance(key, str) and isinstance(levels, list)
-        } if isinstance(checks, dict) else {}
         if not isinstance(self.thinking, dict):
             raise ValueError("thinking 必须是对象")
         if self.thinking and parse_thinking_spec(self.thinking) is None:
             log(
                 f"模型 [{self.name}] 的 thinking 契约无效（param 需为 "
-                f"reasoning_effort / thinking.type / enable_thinking），已忽略并走通用透传",
+                f"reasoning_effort / thinking.type / enable_thinking），已忽略并沿用模型默认行为",
                 "WARNING", tag="模型",
             )
             self.thinking = {}
+        if self.thinking_endpoint and not any(self.thinking_for(p) for p in self._thinking_protocols()):
+            self.thinking = {}
+            self.thinking_endpoint = ""
+            self.reply_reasoning_auto = False
         # 契约声明了 adaptive 原生值时，向 litellm 声明该端点支持 adaptive——
         # 否则 litellm 会把 adaptive 翻译成 Anthropic legacy 的 budget_tokens
         # （配置驱动：读契约值触发，不看模型名）
@@ -346,6 +346,18 @@ class LLMClientConfig:
         """显式端点路径优先于配置推断。"""
         inferred = infer_chat_protocol(self.base_url)
         return ChatProtocol(inferred) if inferred else resolve_chat_protocol(self.chat_protocol, api_type=self.api_type)
+
+    def _thinking_protocols(self) -> tuple[ChatProtocol, ...]:
+        primary = self.resolved_chat_protocol
+        if self.chat_protocol == ChatProtocol.AUTO and primary == ChatProtocol.RESPONSES:
+            return primary, ChatProtocol.CHAT_COMPLETIONS
+        return (primary,)
+
+    def thinking_for(self, protocol: ChatProtocol) -> dict[str, Any]:
+        """自动协约只适用于验证时的连接和实际出站协议。"""
+        if self.thinking_endpoint and self.thinking_endpoint != endpoint_key(self, protocol):
+            return {}
+        return self.thinking
 
     def _thinking_uses_adaptive(self) -> bool:
         """思考契约的任一原生值是否声明了 adaptive。"""
@@ -518,8 +530,8 @@ class LLMClientConfig:
         d["reply_reasoning_auto_rounds"] = self.reply_reasoning_auto_rounds
         if self.reply_reasoning_auto:
             d["reply_reasoning_auto"] = True
-        if self.reasoning_checks:
-            d["reasoning_checks"] = self.reasoning_checks
+        if self.thinking_endpoint:
+            d["thinking_endpoint"] = self.thinking_endpoint
         if self.reasoning_effort:
             d["reasoning_effort"] = self.reasoning_effort
         if self.thinking:
@@ -549,4 +561,14 @@ class LLMClientConfig:
             if data.get("supports_embedding"):
                 types.append("embedding")
             filtered["model_types"] = types
-        return cls(**filtered)
+        cfg = cls(**filtered)
+        # 旧版逐档验证在读取时迁移，下次保存只写入协约。
+        checks = data.get("reasoning_checks")
+        if not cfg.thinking and isinstance(checks, dict):
+            for protocol in cfg._thinking_protocols():
+                key = endpoint_key(cfg, protocol)
+                levels = checks.get(key)
+                if isinstance(levels, list) and (spec := standard_thinking(tuple(levels))):
+                    cfg.thinking, cfg.thinking_endpoint = spec, key
+                    break
+        return cfg

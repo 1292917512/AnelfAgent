@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from agent.llm.reasoning import CANONICAL_EFFORTS, normalize_effort
+from agent.llm.reasoning import effort_field, normalize_effort
 from core.config import get_config, get_config_bool, get_config_float, get_config_int, register_configs_safe
 from core.log import log
 from core.sanitizer import sanitize_text
@@ -42,7 +42,7 @@ register_configs_safe({
         },
         "approval_guardian_effort": {
             "description": "llm 辅助评审的思考档位（sdk 通道和不支持思考的模型忽略）", "default": "low",
-            "value_type": "enum", "options": list(CANONICAL_EFFORTS),
+            **effort_field(model_key="approval_guardian_model"),
         },
         "approval_guardian_history_limit": {
             "description": "附带同工具近期评审记录的上限（0 关闭）",
@@ -78,7 +78,7 @@ class _Settings:
         return cls(
             get_config_bool("approval_guardian_enabled", False),
             str(get_config("approval_guardian_model", "") or "").strip(),
-            normalize_effort(get_config("approval_guardian_effort", "low")) or "low",
+            normalize_effort(get_config("approval_guardian_effort", "low")),
             min(120.0, max(1.0, timeout)) if math.isfinite(timeout) else 60.0,
             min(3600.0, max(0.0, cooldown)) if math.isfinite(cooldown) else 300.0,
             min(20, max(0, get_config_int("approval_guardian_history_limit", 5))),
