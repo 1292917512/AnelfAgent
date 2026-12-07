@@ -3,7 +3,7 @@
 import { api } from "./client";
 import type {
   EntityProfile, EntityAlias, ProfileWriteResult, ProfileOperation, ProfileOperationDetail, MemoryOperation, OperationPage, MemoryRecord,
-  CogneeConfig, ConvMessage, ConvScope,
+  CogneeChatModelConfig, CogneeChatTestResult, CogneeConfig, ConvMessage, ConvScope,
   CogneeCoverageRepairResult,
   CogneeDatasetCatalog,
   CogneeStatus,
@@ -30,6 +30,8 @@ export const memoryApi = {
     status: () => api.get<CogneeStatus>("/memory/cognee/status"),
     getConfig: () => api.get<CogneeConfig>("/memory/cognee/config"),
     saveConfig: (data: Partial<CogneeConfig>) => api.put<CogneeConfig>("/memory/cognee/config", data),
+    testChat: (draft: CogneeChatModelConfig) =>
+      api.post<CogneeChatTestResult>("/memory/cognee/test-chat", draft, { timeout: 0, errorFeedback: "local" }),
     retireDataset: (id: string) => api.delete(`/memory/cognee/datasets/${encodeURIComponent(id)}`),
     retireGeneration: (namespace: string) => api.delete(`/memory/cognee/generations/${encodeURIComponent(namespace)}`),
     retry: (errorFeedback: "global" | "local" = "global") => api.post("/memory/cognee/retry", null, { errorFeedback }),

@@ -26,7 +26,7 @@ METHODS = frozenset({"recall", "add", "cognify", "improve", "list_datasets", "li
 
 async def serve(output: TextIO) -> None:
     from .adapters import QueryCache, close_query_cache, query_embeddings
-    from .errors import error_text
+    from .errors import error_details
     from .ladybug_guard import native_restart_port
     from .sdk_client import SDKClient
 
@@ -59,7 +59,15 @@ async def serve(output: TextIO) -> None:
             if message.get("protocol") != PROTOCOL_VERSION:
                 raise ValueError("Cognee RPC 协议版本不匹配")
             method = message["method"]
-            if method == "initialize":
+            if first and method in {"initialize", "probe_chat"}:
+                # Cognee 导入时按提供商选定 KnowledgeGraph 的字段，其中 Gemini 使用独立结构。
+                provider = message["kwargs"]["chat"].get("llm_provider")
+                if provider:
+                    os.environ["LLM_PROVIDER"] = provider
+            result: Any
+            if method == "probe_chat" and first:
+                result = await SDKClient(CogneeConfig()).probe_chat(message["kwargs"]["chat"])
+            elif method == "initialize":
                 if client is not None:
                     raise ValueError("工作进程只允许初始化一次")
                 values = message["kwargs"]["config"]
@@ -97,7 +105,8 @@ async def serve(output: TextIO) -> None:
                 raise ValueError("未初始化或不支持的 Cognee 调用")
             reply(request_id, result=encode(result))
         except Exception as exc:
-            reply(request_id, error=error_text(exc), error_class=getattr(exc, "error_class", type(exc).__name__))
+            cause, message_text = error_details(exc)
+            reply(request_id, error=message_text, error_class=cause)
 
     first = True
     while True:
@@ -107,8 +116,10 @@ async def serve(output: TextIO) -> None:
             os._exit(0)
         message = json.loads(line)
         if first:
-            first = False
             await execute(message)
+            if message.get("method") == "probe_chat":
+                os._exit(0)
+            first = False
             continue
         task = asyncio.create_task(execute(message))
         tasks.add(task)

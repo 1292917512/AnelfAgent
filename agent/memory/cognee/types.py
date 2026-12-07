@@ -16,7 +16,19 @@ class CogneePipelineError(RuntimeError):
 
     def __init__(self, operation: str, error_class: str, message: str) -> None:
         self.error_class = error_class
-        super().__init__(f"Cognee {operation} 失败: {error_class or 'UnknownError'}: {message}")
+        cause = error_class or "UnknownError"
+        detail = message.removeprefix(f"{cause}: ")
+        super().__init__(f"Cognee {operation} 失败: {cause}" + (f": {detail}" if detail else ""))
+
+
+class ChatProbeResult(BaseModel):
+    """抽取测试可公开的结果，不包含端点、凭据、输入或模型原文。"""
+
+    model: str
+    instructor_mode: str
+    node_count: int = Field(ge=2)
+    edge_count: int = Field(ge=1)
+    elapsed_ms: int = Field(ge=0)
 
 
 class CogneeAvailability(BaseModel):

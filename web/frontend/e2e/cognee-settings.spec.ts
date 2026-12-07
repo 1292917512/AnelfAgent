@@ -87,6 +87,60 @@ test("Cognee maintenance is hidden, explained, confirmed and tracked without hol
   await expect.poll(() => requests).toEqual([true, false]);
 });
 
+test("Cognee tests the selected model and mode without saving or showing a stale result", async ({ page }) => {
+  const requests: Record<string, unknown>[] = [];
+  const changes: string[] = [];
+  const common = ["", "json_mode", "markdown_json_mode"];
+  const withTools = [...common, "tools"];
+  await page.route("**/api/models/priorities", route => route.fulfill({ json: {
+    chat: ["model-a", "model-b"].map(id => ({ id, model: id, provider_name: "Test", enabled: true })),
+  } }));
+  await page.route("**/api/memory/cognee/status", route => route.fulfill({ json: {
+    availability: { installed: true, enabled: true, ready: true }, resolved: {}, sync: { running: false },
+  } }));
+  await page.route("**/api/memory/cognee/config", route => {
+    if (route.request().method() !== "GET") changes.push(route.request().method());
+    return route.fulfill({ json: {
+      chat: { source: "model", model_id: "model-a", instructor_mode: "tools", reasoning_effort: "", extra_args: {} },
+      embedding: { source: "auto" },
+      options: { chat_providers: ["openai"], embed_providers: [], instructor_modes: [...withTools, "mistral_tools"],
+        chat_modes: { auto: withTools, model: { "model-a": withTools, "model-b": common }, custom: {} },
+        reasoning_efforts: [""], settings_fields: [] },
+    } });
+  });
+  await page.route("**/api/memory/cognee/test-chat", route => {
+    const draft = route.request().postDataJSON();
+    requests.push(draft);
+    if (draft.model_id === "model-b") return route.fulfill({ status: 502, json: { detail: "Endpoint rejected JSON" } });
+    return route.fulfill({ json: { model: "openai/model-a", instructor_mode: draft.instructor_mode,
+      node_count: 2, edge_count: 1, elapsed_ms: 2150 } });
+  });
+  await page.goto("/webui/memory?tab=cognee");
+  await page.getByRole("button", { name: "Models and configuration", exact: true }).click();
+  const panel = page.getByRole("tabpanel", { name: "Extraction models", exact: true });
+  const mode = panel.getByRole("combobox", { name: "Structured output mode" });
+  const probe = panel.getByRole("button", { name: "Test extraction" });
+  await expect(mode).toHaveValue("tools");
+  await expect(mode.locator('option[value="mistral_tools"]')).toHaveCount(0);
+  await probe.click();
+  await expect(panel.getByText(/openai\/model-a .*Forced tool call .*2 entities/)).toBeVisible();
+  await panel.getByRole("button", { name: "Select model", exact: true }).click();
+  await page.getByRole("option", { name: /model-b/ }).click();
+  await expect(panel.getByText(/openai\/model-a/)).toHaveCount(0);
+  await expect(mode).toHaveValue("");
+  await expect(mode.locator('option[value="tools"]')).toHaveCount(0);
+  await mode.selectOption("json_mode");
+  await probe.click();
+  await expect(panel.getByRole("alert")).toHaveText("Endpoint rejected JSON");
+  await mode.selectOption("markdown_json_mode");
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  await panel.getByRole("button", { name: "Select model", exact: true }).click();
+  await page.getByRole("option", { name: /model-a/ }).click();
+  await expect(mode).toHaveValue("markdown_json_mode");
+  expect(requests.map(d => [d.model_id, d.instructor_mode])).toEqual([["model-a", "tools"], ["model-b", "json_mode"]]);
+  expect(changes).toEqual([]);
+});
+
 test("Cognee settings separate deadlines and preserve overrides across edits and tabs", async ({ page }, info) => {
   const fields: CogneeSettingField[] = [
     { key: "enabled", type: "bool", section: "models" },

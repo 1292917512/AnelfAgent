@@ -14,6 +14,71 @@ from agent.memory.cognee.llm_bridge import CogneeConfigError
 from services.memory import MemoryService
 
 
+@pytest.fixture(autouse=True)
+def _empty_model_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("agent.llm.get_llm_manager", lambda: SimpleNamespace(get_all_by_type=lambda _: []))
+
+
+async def test_chat_probe_http_switches_drafts_without_saving_or_leaking_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from agent.llm.config import LLMClientConfig
+    from agent.memory.cognee.process import CogneeProcess
+    from agent.memory.cognee.types import CogneePipelineError
+    from web.routers.memory import router
+
+    clients = {key: SimpleNamespace(config=LLMClientConfig(
+        name=key, model=key, api_key="private-key", base_url="https://example.invalid/v1",
+        extra_headers={"X-Test": "private-header"},
+    )) for key in ("first", "second")}
+    monkeypatch.setattr("agent.llm.get_llm_manager", lambda: SimpleNamespace(get_client=clients.get))
+    save = Mock()
+    monkeypatch.setattr("agent.memory.cognee.config.save_cognee_config", save)
+    probe = AsyncMock(return_value={"node_count": 2, "edge_count": 1, "elapsed_ms": 23})
+    monkeypatch.setattr(CogneeProcess, "probe_chat", probe)
+    app = FastAPI()
+    app.include_router(router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        for model, mode in (("first", "tools"), ("second", "json_mode")):
+            draft = {"source": "model", "model_id": model, "instructor_mode": mode,
+                     "extra_args": {"timeout": 135}, "max_completion_tokens": 8192}
+            response = await http.post("/memory/cognee/test-chat", json=draft)
+            assert response.status_code == 200
+            assert response.json() == {"model": f"openai/{model}", "instructor_mode": mode, **probe.return_value}
+            payload = probe.await_args.args[0]
+            assert payload["llm_model"] == f"openai/{model}" and payload["llm_args"]["timeout"] == 135
+            assert payload["llm_args"]["max_tokens"] == 8192
+        bad = await http.post("/memory/cognee/test-chat", json={**draft, "instructor_mode": "mistral_tools"})
+        assert bad.status_code == 400 and probe.await_count == 2
+        blocked = await http.post("/memory/cognee/test-chat", json={
+            "source": "custom", "model": "openai/test", "endpoint": "http://169.254.169.254",
+            "extra_args": {"extra_headers": {"Authorization": "private-header"}},
+        })
+        assert blocked.status_code == 400 and probe.await_count == 2 and "private-header" not in blocked.text
+        probe.side_effect = CogneePipelineError("worker", "ValueError", "ValueError: rejected private-key private-header")
+        error = await http.post("/memory/cognee/test-chat", json=draft)
+        assert error.status_code == 502 and "rejected" in error.text and "private-" not in error.text
+        assert error.text.count("ValueError") == 1
+        probe.side_effect = TimeoutError()
+        timeout = await http.post("/memory/cognee/test-chat", json=draft)
+        assert timeout.status_code == 504
+    save.assert_not_called()
+
+
+async def test_inactive_cognee_validates_explicit_draft_before_save(monkeypatch: pytest.MonkeyPatch) -> None:
+    save = Mock()
+    monkeypatch.setattr("agent.memory.cognee.runtime.get_cognee_coordinator", lambda: None)
+    monkeypatch.setattr("agent.memory.cognee.config.load_cognee_config", lambda: CogneeConfig(enabled=False))
+    monkeypatch.setattr("agent.memory.cognee.config.save_cognee_config", save)
+    draft = {"source": "custom", "model": "openai/test", "instructor_mode": "mistral_tools"}
+    with pytest.raises(CogneeConfigError, match="mistral_tools"):
+        await MemoryService.save_cognee_config({"chat": draft})
+    with pytest.raises(ValueError, match="来源"):
+        await MemoryService.save_cognee_config({"chat": {"source": "typo"}})
+    save.assert_not_called()
+
+
 @pytest.mark.parametrize("prune_only", [False, True])
 async def test_maintenance_http_forwards_mode_and_returns_background_acceptance(monkeypatch, prune_only):
     from fastapi import FastAPI

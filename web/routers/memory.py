@@ -15,6 +15,7 @@ from starlette.responses import StreamingResponse
 from services import GraphService, MemoryService
 from web.routers.schemas import (
     CogneeBackfillRequest,
+    CogneeChatModelUpdate,
     CogneeConfigUpdate,
     CogneeImproveRequest,
 )
@@ -81,6 +82,18 @@ async def save_cognee_config(req: CogneeConfigUpdate) -> Dict[str, Any]:
 
         log(f"Cognee 配置保存被拒绝: {exc}", "WARNING", tag="思维")
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/cognee/test-chat")
+async def test_cognee_chat(req: CogneeChatModelUpdate) -> Dict[str, Any]:
+    try:
+        return await _mem_svc.test_cognee_chat(req.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @router.post("/cognee/retry")

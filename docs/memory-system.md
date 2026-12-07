@@ -411,6 +411,56 @@ Cognee 面板保存先校验模型参数和向量空间，再原子写入配置�
 [Cognee 官方配置说明](https://docs.cognee.ai/setup-configuration/structured-output-backends)。
 客户端初始化串行执行；导入期间发生配置变更时重新解析最新配置，避免后台同步与召回重复初始化或应用旧配置。
 
+### 切换和测试抽取模型
+
+在「记忆 → Cognee → 模型与配置 → 抽取模型」中选择模型与结构化输出模式，点击「测试抽取」。
+可连续切换并测试，确认后再保存。每次测试在独立进程中用固定的 Ada 与 Acme 样例调用所选模型，
+校验 Ada 与 Acme 之间是否存在有效连边。请求及可能的重试会消耗模型额度。测试无需开启同步或配置
+向量模型，不保存草稿、不读取记忆、不写入索引。短样例通过后，长文本仍可能受输出上限或超时影响。
+
+测试与正式同步共用 Cognee 的图谱抽取提示词和 `KnowledgeGraph` 子类。正式同步明确选择
+`cognify(extractor="llm", graph_model=...)`，避免缺少密钥时自动启动本地演示抽取器。
+模型必须显式返回 `nodes`、`edges`，同时保留提供商专用字段。正式同步允许没有可提取事实的文本返回
+两个空数组。字段缺失或名称错误会触发结构校验，避免被默认值当作成功的空图。
+
+`POST /api/memory/cognee/test-chat` 的请求体直接使用完整的 `chat` 草稿，例如
+`{"source":"model","model_id":"模型管理中的 ID","instructor_mode":"json_mode"}`。
+成功返回模型、模式、实体数、关系数及 `elapsed_ms`（不含工作进程冷启动）。
+配置接口通过 `options.chat_modes` 返回自动映射、指定模型和自定义提供商可选的模式。
+自动映射优先使用 OpenAI 协议。其他仅由 LiteLLM 通用适配器支持的协议可通过指定模型测试和使用。
+
+也可以在项目根目录直接运行下面的命令。替换 `model_id` 和 `instructor_mode` 即可测试同一份样例，
+模式留空表示自动。命令直接读取本机模型管理配置，无需启动 Web 服务。
+
+```powershell
+uv run --no-sync python -c "import asyncio; from services.memory import MemoryService; print(asyncio.run(MemoryService.test_cognee_chat(dict(source='model', model_id='模型管理中的 ID', instructor_mode='json_mode'))))"
+```
+
+#### 选择结构化输出
+
+先试自动模式。服务商、接入网关、部署版本、模型和思考设置都可能限制可用参数。
+下拉列表按协议、适配器依赖及模型声明过滤，保存和测试还会校验合并后的实际请求参数。
+宿主保留显式选择的模式。适配器可能因结构校验失败而重试，切换前可用固定样例比较结果与耗时。
+
+| 选项 | 适用条件 |
+|---|---|
+| 自动（空值） | 由 [Cognee 原生后端](https://docs.cognee.ai/setup-configuration/structured-output-backends) 根据 [LiteLLM 的能力判断](https://docs.litellm.ai/docs/completion/json_mode) 选择 Schema 或带提示的 JSON 对象。两条路径都会使用 `response_format`。 |
+| JSON 对象 / JSON Schema | 后者要求端点支持对应的 Schema 子集。前者只约束 JSON 格式，返回内容仍须通过图结构校验。可对照[千问](https://help.aliyun.com/zh/model-studio/qwen-structured-output)、[DeepSeek](https://api-docs.deepseek.com/guides/json_mode/) 和 [OpenAI](https://developers.openai.com/api/docs/guides/structured-outputs) 文档。 |
+| 提示词 JSON（`markdown_json_mode`） | 适合拒绝 `response_format` 或强制工具调用的端点。[Instructor](https://python.useinstructor.com/modes-comparison/) 把约束写入提示词并验证结果，可能需要额外的输入 token 和重试。 |
+| 工具调用 | 需要支持工具及强制指定工具。仅允许 `auto` 的网关应在模型管理中关闭强制工具选择。参见[千问及第三方模型说明](https://help.aliyun.com/zh/model-studio/qwen-function-calling)和 [Claude 工具限制](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools)。专用模式另需匹配的协议和 SDK。 |
+
+#### 端点与配置边界
+
+- [Cognee 提供商配置](https://docs.cognee.ai/setup-configuration/llm-providers)区分适配器与 LiteLLM
+  模型前缀。OpenAI 兼容网关按接入协议配置。使用 `custom` 直连其他协议时提供完整前缀，
+  如 `deepseek/deepseek-chat`。通用 JSON 模式可经 LiteLLM 调用 Anthropic 和 Mistral。
+- [Ollama](https://docs.ollama.com/api/openai-compatibility) 的原生路径使用服务根地址，
+  Instructor 使用 `/v1` 兼容地址。Anthropic 保留代理前缀并只追加一次 `/v1/messages`。
+  [Cohere Chat](https://docs.cohere.com/v2/reference/chat) 需要完整的 `/v2/chat` 地址。
+- 测试及正式抽取共用宿主选择的连接配置。独立工作进程显式清空 SDK 的 `LLM_EXTRACTION_*`
+  覆盖，避免环境把请求改送其他模型。自定义参数按字段合并，禁止覆盖路由、输出协议或伪造响应。
+  变更适配器需同时验证选项、真实 SDK 转换后的 HTTP 请求以及连续切换后的有效配置。
+
 ### 召回与模型预算
 
 - 同步召回由原生 FTS/向量检索与 Cognee `CHUNKS` 互补；旧的默认
@@ -455,7 +505,9 @@ Cognee 面板保存先校验模型参数和向量空间，再原子写入配置�
 | `cognee/ports.py` / `records.py` / `sdk_contract.py` | 最小后端 Protocol、类型化返回记录与 SDK 签名、并发保护、引擎释放契约 |
 | `cognee/client.py` / `manifest.py` / `checkpoints.py` | 宿主事务、独立变更清单、进程互斥、关闭后验收、索引快照提交及恢复 |
 | `cognee/process.py` / `worker.py` / `wire.py` | 子进程生命周期、限定方法的 JSON RPC、输入对象与完整 ORM 列序列化 |
-| `cognee/model_config.py` / `sdk_client.py` / `adapters.py` | 纯配置解析 / 子进程内 SDK 输入输出、模型协议和原生引擎资源边界 |
+| `cognee/model_config.py` / `llm_bridge.py` | 宿主选模、配置校验与完整 SDK 配置生成 |
+| `cognee/chat_routing.py` / `chat_parameters.py` | 输出模式与协议路由 / 思考、请求扩展、超时和输出预算 |
+| `cognee/sdk_client.py` / `adapters.py` | 子进程内 SDK 配置、抽取图结构、样例验证、模型传输和原生引擎资源边界 |
 | `cognee/fusion.py` / `evidence.py` / `query_scope.py` | 多路检索、证据归一、预算内融合及跨 RPC 查询向量复用 |
 | `cognee/diagnostics.py` | 有界工作进程日志、凭据脱敏；不记录 RPC 参数 |
 

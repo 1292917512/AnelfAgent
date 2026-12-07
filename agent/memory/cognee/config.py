@@ -11,12 +11,15 @@ import json
 import re
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, TypeVar
 
 from agent.llm.reasoning import CANONICAL_EFFORTS
 from core.file_utils import atomic_write_text
 from core.log import log
 from core.path import ConfigPaths, project_root
+
+from .chat_routing import COGNEE_CHAT_PROVIDERS as COGNEE_CHAT_PROVIDERS
+from .chat_routing import COGNEE_INSTRUCTOR_MODES as COGNEE_INSTRUCTOR_MODES
 
 # 模型来源：auto=自动映射 LLMManager / model=指定 LLMManager 模型 / custom=完全自定义
 MODEL_SOURCE_AUTO = "auto"
@@ -28,11 +31,7 @@ MODEL_SOURCES = (MODEL_SOURCE_AUTO, MODEL_SOURCE_MODEL, MODEL_SOURCE_CUSTOM)
 # ""=auto 继承模型设置；显式等级按模型思考契约或 LiteLLM 标准参数下发
 REASONING_EFFORTS = ("",) + CANONICAL_EFFORTS
 
-# cognee 库支持的 provider 词汇（custom = 自填 endpoint 的 OpenAI 兼容端点）
-COGNEE_CHAT_PROVIDERS = ("openai", "anthropic", "gemini", "ollama", "custom", "azure", "mistral", "bedrock")
 COGNEE_EMBED_PROVIDERS = ("openai", "ollama", "azure", "fastembed")
-# instructor 结构化输出模式（"" = 跟随库默认）
-COGNEE_INSTRUCTOR_MODES = ("", "json_mode", "json_schema_mode", "tools", "anthropic_tools", "mistral_tools")
 
 
 @dataclass(slots=True)
@@ -68,8 +67,7 @@ class CogneeChatModelConfig:
         self.reasoning_effort = self.reasoning_effort.strip().lower()
         if self.reasoning_effort not in REASONING_EFFORTS:
             self.reasoning_effort = ""
-        if not isinstance(self.extra_args, dict):
-            self.extra_args = {}
+        self.extra_args = _config_dict(self.extra_args)
         return self
 
 
@@ -205,12 +203,8 @@ class CogneeConfig:
         self.dataset_prefix = re.sub(r"[^a-zA-Z0-9_-]+", "_", self.dataset_prefix.strip()) or "anelf"
         self.search_types = [str(item).strip().upper() for item in self.search_types if str(item).strip()]
         self.deep_search_types = [str(item).strip().upper() for item in self.deep_search_types if str(item).strip()]
-        if not isinstance(self.chat, CogneeChatModelConfig):
-            self.chat = _build_nested(CogneeChatModelConfig, self.chat)
-        if not isinstance(self.embedding, CogneeEmbeddingModelConfig):
-            self.embedding = _build_nested(CogneeEmbeddingModelConfig, self.embedding)
-        self.chat.normalized()
-        self.embedding.normalized()
+        self.chat = _build_nested(CogneeChatModelConfig, self.chat).normalized()
+        self.embedding = _build_nested(CogneeEmbeddingModelConfig, self.embedding).normalized()
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -251,20 +245,24 @@ def load_cognee_config() -> CogneeConfig:
         # 升级到新默认（含 CONTEXT_EXTENSION/SUMMARIES）；自定义过的列表原样保留
         if values.get("deep_search_types") == _LEGACY_DEEP_TYPES:
             values.pop("deep_search_types")
-        values["chat"] = _build_nested(CogneeChatModelConfig, values.get("chat"))
-        values["embedding"] = _build_nested(CogneeEmbeddingModelConfig, values.get("embedding"))
         return CogneeConfig(**values).normalized()
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         log(f"Cognee 配置加载失败，使用默认值: {exc}", "WARNING")
         return CogneeConfig()
 
 
-def _build_nested(cls: type, raw: Any) -> Any:
-    """从 dict 构造嵌套配置 dataclass，过滤未知字段。"""
-    if not isinstance(raw, dict):
-        return cls()
-    allowed = cls.__dataclass_fields__.keys()
-    return cls(**{key: value for key, value in raw.items() if key in allowed})
+_ModelConfig = TypeVar("_ModelConfig", CogneeChatModelConfig, CogneeEmbeddingModelConfig)
+
+
+def _config_dict(raw: object) -> dict[str, Any]:
+    return raw if isinstance(raw, dict) else {}
+
+
+def _build_nested(cls: type[_ModelConfig], raw: object) -> _ModelConfig:
+    """文件和界面草稿共用嵌套配置解析，已构造的模型保持原有身份。"""
+    if isinstance(raw, cls):
+        return raw
+    return cls(**{key: value for key, value in _config_dict(raw).items() if key in cls.__dataclass_fields__})
 
 
 def save_cognee_config(config: CogneeConfig) -> None:

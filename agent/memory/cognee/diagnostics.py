@@ -15,11 +15,20 @@ def credential_values(value: Any) -> set[str]:
         return set()
     secrets: set[str] = set()
     for key, item in value.items():
-        if isinstance(item, str) and item and any(word in str(key).lower() for word in ("key", "token", "password", "secret")):
+        if key == "extra_headers" and isinstance(item, dict):
+            secrets.update(v for v in item.values() if isinstance(v, str) and v)
+        elif isinstance(item, str) and item and any(word in str(key).lower() for word in ("key", "token", "password", "secret")):
             secrets.add(item)
         elif isinstance(item, dict):
             secrets.update(credential_values(item))
     return secrets
+
+
+def redact_diagnostic(line: str, secrets: list[str]) -> str:
+    """先替换配置中的已知凭据，再按通用敏感格式清洗。"""
+    for value in secrets:
+        line = line.replace(value, "[REDACTED]")
+    return sanitize_text(line).rstrip()
 
 
 class WorkerDiagnostics:
@@ -32,9 +41,7 @@ class WorkerDiagnostics:
         self.handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
 
     def write(self, line: str) -> None:
-        for value in self.secrets:
-            line = line.replace(value, "[REDACTED]")
-        line = sanitize_text(line).rstrip()
+        line = redact_diagnostic(line, self.secrets)
         if line:
             self.handler.emit(logging.LogRecord("cognee.worker", logging.WARNING, "", 0, line, (), None))
 

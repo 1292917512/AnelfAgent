@@ -561,7 +561,7 @@ async def test_client_serializes_initialization_and_applies_latest_config(
         module.config.set_llm_config.assert_called_once()
         payload = module.config.set_llm_config.call_args.args[0]
         expected = "updated" if reconfigure else "initial"
-        assert payload["llm_model"] == expected
+        assert payload["llm_model"] == f"openai/{expected}"
         module.config.system_root_directory.assert_called_once_with(str(tmp_path / expected / "system"))
     finally:
         release.set()
@@ -2289,12 +2289,15 @@ async def test_projection_failure_keeps_legacy_data_and_permanent_error_stops_re
 async def test_cognify_timeout_keeps_projection_pending_and_retries_same_document(store, monkeypatch):
     from cognee.modules.pipelines.exceptions import CognifyFailedError
 
+    from agent.memory.cognee.errors import error_details
+
     store.set_cognee_projection_enabled(True)
     entry_id = await store.add(MemoryEntry(content="pending extraction", memory_type=MemoryType.SEMANTIC))
     client = _FakeCogneeClient()
     client.cognify = AsyncMock(side_effect=CognifyFailedError(
         dataset_name="anelf_global", error_class="TimeoutError", error_message=None,
     ))
+    assert error_details(client.cognify.side_effect) == ("TimeoutError", "底层未提供错误详情（数据集: anelf_global）")
     warning = Mock()
     monkeypatch.setattr("agent.memory.cognee.writer.log", warning)
     coordinator = CogneeCoordinator(store, client, CogneeConfig())

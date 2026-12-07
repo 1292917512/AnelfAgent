@@ -1,7 +1,7 @@
 """Cognee 适配器的宿主边界：有限重试、生成并发与单次召回向量复用。
 
-模型看到什么：沿用 Cognee 提示词，不添加消息。
-token 影响：永久错误不重试，同一召回内相同查询只向量化一次。
+模型看到什么：沿用 Cognee 抽取提示词，要求显式返回节点与连边数组。
+token 影响：Schema 仅增加必填声明。校验失败沿用适配器有限重试，同一召回内相同查询只向量化一次。
 缓存影响：查询缓存仅存活于本次调用，不改变稳定提示词前缀。
 """
 
@@ -12,13 +12,18 @@ import importlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from functools import wraps
-from typing import Any
+from functools import cache, wraps
+from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
 
+from pydantic import Field
 from tenacity import retry_if_exception, stop_after_attempt
 
-_installed = False
+from .errors import safe_output_error
+
+if TYPE_CHECKING:
+    from cognee.shared.data_models import KnowledgeGraph
+
 _llm_slots: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
 QueryCache = dict[tuple[int, tuple[str, ...]], asyncio.Task[list[list[float]]]]
 _query_cache: ContextVar[QueryCache | None] = ContextVar(
@@ -99,17 +104,24 @@ def _wrap_embed(engine: Any) -> None:
     engine._anelf_query_cache = True
 
 
-def install() -> None:
-    """在客户端懒加载边界安装一次，不改 site-packages 或宿主 LLM 策略。"""
-    global _installed
-    if _installed:
-        return
+@cache
+def extraction_graph_model() -> type[KnowledgeGraph]:
+    """保留 SDK 的提供商专用字段。允许空图，拒绝缺失字段被默认空数组吞掉。"""
+    from cognee.shared.data_models import Edge, KnowledgeGraph, Node
+
+    class ExtractionGraph(KnowledgeGraph):
+        nodes: list[Node] = Field(...)
+        edges: list[Edge] = Field(...)
+
+    return ExtractionGraph
+
+
+@cache
+def install_llm() -> None:
+    """正式抽取和隔离测试共用重试、并发与传输策略，不初始化存储适配器。"""
     from cognee.infrastructure.llm.LLMGateway import LLMGateway
     from cognee.infrastructure.llm.structured_output_framework.litellm_native.native_adapter import NativeLiteLLMAdapter
 
-    from .deletion import install as install_deletion_reads
-
-    install_deletion_reads()
     _forward_responses_transport()
 
     def limit_retries(method: Any) -> None:
@@ -134,24 +146,41 @@ def install() -> None:
 
     @wraps(original_completion)
     async def completion(*args: Any, **kwargs: Any) -> Any:
+        from cognee.infrastructure.llm import get_llm_config
+
         loop = asyncio.get_running_loop()
         slots = _llm_slots.setdefault(loop, asyncio.Semaphore(4))
         async with slots:
-            from cognee.infrastructure.llm import get_llm_config
-
             config = get_llm_config()
+            client = None
             if config.llm_model.startswith(("openai/responses/", "azure/responses/")):
                 from agent.llm.network import ModelHTTPHandler
 
                 # Responses bridge 不使用 LiteLLM 的共享 SDK 会话，显式接回宿主网络策略。
                 client = ModelHTTPHandler(lambda: "system", 4, config.llm_args["timeout"])
-                try:
-                    return await original_completion(*args, **{**kwargs, "client": client})
-                finally:
+                kwargs["client"] = client
+            try:
+                return await original_completion(*args, **kwargs)
+            except Exception as exc:
+                # 在适配器完成重试后、SDK 记录流水线错误前截断包含生成正文的异常链。
+                public = safe_output_error(exc)
+                if public is exc:
+                    raise
+                raise public from None
+            finally:
+                if client is not None:
                     await client.close()
-            return await original_completion(*args, **kwargs)
 
     LLMGateway.acreate_structured_output = staticmethod(completion)
+
+
+@cache
+def install() -> None:
+    """在独立的索引工作进程内安装全部适配器。"""
+    from .deletion import install as install_deletion_reads
+
+    install_llm()
+    install_deletion_reads()
     factory: Any = importlib.import_module("cognee.infrastructure.databases.vector.embeddings.get_embedding_engine")
     original_factory = factory.create_embedding_engine
 
@@ -172,7 +201,6 @@ def install() -> None:
 
     # 压缩只由宿主空闲窗口调度，防止构图收尾绕过保留期与写盘熔断。
     LanceDBAdapter._compaction_skip_reason = _host_compaction_reason
-    _installed = True
 
 
 def _forward_responses_transport() -> None:

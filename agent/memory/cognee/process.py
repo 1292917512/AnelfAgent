@@ -57,6 +57,21 @@ class CogneeProcess:
         if self._diagnostic_path is not None:
             self._diagnostics = WorkerDiagnostics(self._diagnostic_path,
                 credential_values(config) | credential_values(chat) | credential_values(embedding))
+        await self._spawn()
+        return await self.call("initialize", config=config, chat=chat, embedding=embedding, timeout=120)
+
+    @classmethod
+    async def probe_chat(cls, chat: dict[str, Any]) -> dict[str, int]:
+        """在独立进程中测试草稿，凭据只走管道，不初始化索引或占用投影工作进程。"""
+        worker = cls()
+        try:
+            await worker._spawn()
+            # SDK 冷启动与模型测试分别计时，外层另含初始化预算。
+            return await worker.call("probe_chat", chat=chat, timeout=120 + chat["llm_args"]["timeout"])
+        finally:
+            await worker.stop()
+
+    async def _spawn(self) -> None:
         options: dict[str, Any] = {}
         if sys.platform == "win32":
             options["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -75,7 +90,6 @@ class CogneeProcess:
         if self._diagnostics:
             self._diagnostics.write(f"worker pid={self.process.pid} commit={self._commit}")
         self._reader = asyncio.create_task(self._read(), name="memory.cognee.rpc")
-        return await self.call("initialize", config=config, chat=chat, embedding=embedding, timeout=120)
 
     async def _read_stderr(self) -> None:
         assert self.process is not None and self.process.stderr is not None

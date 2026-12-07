@@ -902,18 +902,22 @@ class MemoryService:
     @staticmethod
     def _cognee_config_response(config: Any) -> Dict[str, Any]:
         """cognee 配置响应：配置值 + 前端下拉词汇（名单单一权威在后端）。"""
+        from agent.llm import get_llm_manager
         from agent.memory.cognee.config import (
             COGNEE_CHAT_PROVIDERS,
             COGNEE_EMBED_PROVIDERS,
             COGNEE_INSTRUCTOR_MODES,
             REASONING_EFFORTS,
         )
+        from agent.memory.cognee.llm_bridge import chat_mode_options
+
         return {
             **config.to_dict(),
             "options": {
                 "chat_providers": list(COGNEE_CHAT_PROVIDERS),
                 "embed_providers": list(COGNEE_EMBED_PROVIDERS),
                 "instructor_modes": list(COGNEE_INSTRUCTOR_MODES),
+                "chat_modes": chat_mode_options(get_llm_manager()),
                 "reasoning_efforts": list(REASONING_EFFORTS),
                 "settings_fields": config.settings_schema(),
             },
@@ -925,14 +929,28 @@ class MemoryService:
         return MemoryService._cognee_config_response(load_cognee_config())
 
     @staticmethod
+    async def test_cognee_chat(values: dict[str, Any]) -> dict[str, Any]:
+        """仅解析本次提交的聊天草稿，独立验证抽取能力，不读取或更新工作索引。"""
+        from agent.memory.cognee.client import CogneeClient
+        from agent.memory.cognee.config import CogneeChatModelConfig
+
+        result = await CogneeClient.probe_chat(CogneeChatModelConfig(**values))
+        return result.model_dump()
+
+    @staticmethod
     async def save_cognee_config(values: Dict[str, Any]) -> Dict[str, Any]:
         from agent.memory.cognee.config import (
+            MODEL_SOURCES,
             CogneeConfig,
             load_cognee_config,
             save_cognee_config,
         )
+        from agent.memory.cognee.model_config import validate_chat
         from agent.memory.cognee.runtime import get_cognee_coordinator
 
+        chat = values.get("chat")
+        if isinstance(chat, dict) and "source" in chat and chat["source"] not in MODEL_SOURCES:
+            raise ValueError("未知的 Cognee 抽取模型来源")
         current = load_cognee_config().to_dict()
         for key, value in values.items():
             if isinstance(value, dict) and isinstance(current.get(key), dict):
@@ -944,6 +962,8 @@ class MemoryService:
             key: value for key, value in current.items() if key in allowed
         }).normalized()
         coordinator = get_cognee_coordinator()
+        if chat and (not coordinator or not config.enabled):
+            validate_chat(config.chat)
         if coordinator:
             coordinator.rebuild.validate_config(config, selected_root=coordinator.config.absolute_data_root)
             # 单独暂停消费不得被失效的模型配置阻止；恢复或其他编辑仍完整校验。

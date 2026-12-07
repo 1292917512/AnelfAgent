@@ -13,7 +13,7 @@ from agent.memory.cognee.config import (
 )
 from agent.memory.cognee.llm_bridge import (
     CogneeConfigError,
-    anthropic_env_bridge,
+    chat_mode_options,
     resolve_chat_llm_config,
     resolve_embedding_llm_config,
     summarize_resolved,
@@ -36,6 +36,8 @@ class _FakeClientConfig:
         self.name = name
         self.enabled = True
         self.api_type = api_type
+        self.chat_protocol = "chat_completions"
+        self.supports_tools = True
         self.model = model
         self.base_url = "https://example.com/v1"
         self.api_key = "sk-test"
@@ -43,6 +45,10 @@ class _FakeClientConfig:
         self.supports_forced_tool_choice = supports_forced_tool_choice
         self.supports_reasoning = supports_reasoning
         self.extra_body = extra_body or {}
+        self.extra_headers: dict[str, str] = {}
+        self.extra_params: dict[str, Any] = {}
+        self.reasoning_effort = ""
+        self.thinking: dict[str, Any] = {}
         self.timeout = timeout
 
     @property
@@ -148,7 +154,7 @@ def test_auto_falls_back_to_supported_provider() -> None:
     payload = resolve_chat_llm_config(CogneeChatModelConfig().normalized(), manager)
     assert payload["llm_provider"] == "custom"
     assert payload["llm_model"] == "anthropic/qwen3.8"
-    assert payload["llm_endpoint"] == "https://example.com/v1"
+    assert payload["llm_endpoint"] == "https://example.com"
 
 
 def test_auto_raises_when_no_compatible_client() -> None:
@@ -177,10 +183,57 @@ def test_model_source_pins_client_and_uses_native_structured_output() -> None:
 
 def test_model_source_explicit_instructor_mode_wins() -> None:
     cfg = CogneeChatModelConfig(
-        source="model", model_id="qwen-thinking", instructor_mode="tools",
+        source="model", model_id="sf-chat", instructor_mode="tools",
     ).normalized()
     payload = resolve_chat_llm_config(cfg, _manager())
     assert payload["llm_instructor_mode"] == "tool_call"
+
+
+def test_mode_choices_and_resolution_agree_on_provider_and_forced_tool_support(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _manager()
+    monkeypatch.setattr("agent.memory.cognee.chat_routing.importlib.util.find_spec", lambda _: None)
+    choices = chat_mode_options(manager)
+    assert choices["auto"] == choices["model"]["sf-chat"] == choices["custom"]["openai"]
+    assert choices["custom"]["anthropic"] == choices["custom"]["mistral"] == choices["custom"]["openai"]
+    assert "tools" not in choices["model"]["qwen-thinking"]
+    assert "tools" in choices["model"]["sf-chat"]
+    for mode in ("anthropic_tools", "mistral_tools"):
+        assert mode not in choices["auto"]
+        with pytest.raises(CogneeConfigError, match=mode):
+            resolve_chat_llm_config(CogneeChatModelConfig(instructor_mode=mode), manager)
+    with pytest.raises(CogneeConfigError, match="强制工具"):
+        resolve_chat_llm_config(CogneeChatModelConfig(
+            source="model", model_id="qwen-thinking", instructor_mode="tools",
+        ), manager)
+    manager._clients["sf-chat"].config.supports_tools = False
+    assert "tools" not in chat_mode_options(manager)["auto"]
+    monkeypatch.setattr("agent.memory.cognee.chat_routing.importlib.util.find_spec", lambda _: object())
+    installed = chat_mode_options(manager)["custom"]
+    assert "anthropic_tools" in installed["anthropic"]
+    assert "mistral_tools" in installed["mistral"]
+    assert "mistral_tools" not in installed["openai"]
+
+
+def test_pinned_litellm_provider_preserves_route_headers_and_structured_contract() -> None:
+    manager = _manager()
+    cfg = manager._clients["sf-chat"].config
+    cfg.api_type = "deepseek"
+    cfg.model = "deepseek-chat"
+    cfg.extra_headers = {"X-Test": "private"}
+    manager._type_priorities["chat"] = ["sf-chat", "qwen-thinking"]
+    assert resolve_chat_llm_config(CogneeChatModelConfig(), manager)["llm_model"] == "anthropic/qwen3.8"
+    options = chat_mode_options(manager)
+    assert options["auto"] == options["model"]["qwen-thinking"]
+    assert "markdown_json_mode" in options["model"]["sf-chat"]
+    draft = CogneeChatModelConfig(source="model", model_id="sf-chat", instructor_mode="markdown_json_mode")
+    payload = resolve_chat_llm_config(draft, manager)
+    assert payload["llm_provider"] == "custom" and payload["llm_model"] == "deepseek/deepseek-chat"
+    assert payload["llm_args"]["extra_headers"] == cfg.extra_headers
+    assert payload["llm_instructor_mode"] == "markdown_json_mode"
+    for args in ({"api_base": "https://other.invalid"}, {"extra_body": {"response_format": {"type": "text"}}}):
+        draft.extra_args = args
+        with pytest.raises(CogneeConfigError, match="不能覆盖"):
+            resolve_chat_llm_config(draft, manager)
 
 
 def test_model_source_missing_model_raises() -> None:
@@ -199,19 +252,24 @@ def test_custom_source_validates_provider_and_model() -> None:
         resolve_chat_llm_config(cfg, _manager())
 
 
-def test_custom_source_payload() -> None:
+@pytest.mark.parametrize(("provider", "model", "resolved"), [
+    ("custom", "openai/gpt-4o-mini", "openai/gpt-4o-mini"),
+    ("custom", "deepseek/deepseek-chat", "deepseek/deepseek-chat"),
+    ("openai", "org/model-name", "openai/org/model-name"),
+])
+def test_custom_source_payload(provider: str, model: str, resolved: str) -> None:
     cfg = CogneeChatModelConfig(
         source="custom",
-        provider="custom",
-        model="openai/gpt-4o-mini",
+        provider=provider,
+        model=model,
         endpoint="http://localhost:8000/v1",
         api_key="sk-c",
         instructor_mode="json_mode",
         max_completion_tokens=4096,
     ).normalized()
     payload = resolve_chat_llm_config(cfg, _manager())
-    assert payload["llm_provider"] == "custom"
-    assert payload["llm_model"] == "openai/gpt-4o-mini"
+    assert payload["llm_provider"] == provider
+    assert payload["llm_model"] == resolved
     assert payload["llm_instructor_mode"] == "json_mode"
     assert payload["llm_max_completion_tokens"] == 4096
     assert payload["llm_args"]["max_tokens"] == 4096
@@ -334,35 +392,45 @@ def test_explicit_extra_args_override() -> None:
     assert thinking["budget_tokens"] == 8192
 
 
-# ==================================================================
-# Anthropic 端点桥接
-# ==================================================================
-
-
-def test_anthropic_env_bridge_sets_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-    anthropic_env_bridge({
-        "llm_provider": "anthropic",
-        "llm_endpoint": "https://api.minimaxi.com/anthropic",
+def test_draft_merges_overrides_without_losing_request_contract_or_mutating_model() -> None:
+    manager = _manager()
+    cfg = manager._clients["sf-chat"].config
+    cfg.extra_params = {"vendor": "default", "metadata": {"source": "model"}}
+    cfg.extra_headers = {"X-Tenant": "tenant", "X-Route": "primary"}
+    cfg.thinking = {"param": "thinking.type", "on": "enabled", "off": "disabled"}
+    draft = CogneeChatModelConfig(reasoning_effort="off", extra_args={
+        "extra_headers": {"X-Route": "secondary"}, "extra_body": {"vendor": "override"},
     })
-    import os
-    assert os.environ["ANTHROPIC_BASE_URL"] == "https://api.minimaxi.com/anthropic"
+    args = resolve_chat_llm_config(draft, manager)["llm_args"]
+    assert args["extra_headers"] == {"X-Tenant": "tenant", "X-Route": "secondary"}
+    assert args["extra_body"] == {
+        "vendor": "override", "metadata": {"source": "model"}, "thinking": {"type": "disabled"},
+    }
+    assert cfg.extra_headers["X-Route"] == "primary" and cfg.extra_params["vendor"] == "default"
+    assert draft.extra_args["extra_body"] == {"vendor": "override"}
 
 
-def test_anthropic_env_bridge_ignores_official_and_other_providers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-    anthropic_env_bridge({
-        "llm_provider": "anthropic",
-        "llm_endpoint": "https://api.anthropic.com",
-    })
-    anthropic_env_bridge({
-        "llm_provider": "openai",
-        "llm_endpoint": "https://example.com/v1",
-    })
-    import os
-    assert "ANTHROPIC_BASE_URL" not in os.environ
+@pytest.mark.parametrize("args", [
+    {"max_tokens": False}, {"max_completion_tokens": 1.5}, {"mock_response": "fake"},
+    {"extra_headers": {"x": 1}}, {"extra_body": {"max_tokens": 5}},
+    {"extra_body": {"thinking": {"budget_tokens": "unknown"}}},
+    {"thinking": {"type": "enabled"}, "extra_body": {"thinking": {"type": "disabled"}}},
+])
+def test_unsafe_or_ambiguous_draft_arguments_fail_locally(args: dict[str, Any]) -> None:
+    with pytest.raises(CogneeConfigError):
+        resolve_chat_llm_config(CogneeChatModelConfig(extra_args=args), _manager())
+
+
+def test_anthropic_forced_tools_check_effective_thinking_and_respect_custom_gateways() -> None:
+    draft = CogneeChatModelConfig(source="custom", provider="anthropic", model="claude-sonnet-4-5",
+        instructor_mode="tools", extra_args={"extra_body": {"thinking": {"type": "enabled"}}})
+    with pytest.raises(CogneeConfigError, match="扩展思考"):
+        resolve_chat_llm_config(draft, _manager())
+    draft.endpoint = "https://compatible.invalid/anthropic"
+    assert resolve_chat_llm_config(draft, _manager())["llm_instructor_mode"] == "tool_call"
+    draft.endpoint = ""
+    draft.extra_args = {"extra_body": {"thinking": {"type": "disabled"}}}
+    assert resolve_chat_llm_config(draft, _manager())["llm_provider"] == "custom"
 
 
 # ==================================================================
@@ -444,10 +512,12 @@ def test_custom_reasoning_uses_litellm_parameter_and_model_uses_declared_contrac
     assert model["llm_args"]["reasoning_effort"] == "low"
 
 
-def test_thinking_budget_cannot_consume_entire_completion_budget():
+@pytest.mark.parametrize("in_body", [False, True])
+def test_thinking_budget_cannot_consume_entire_completion_budget(in_body: bool) -> None:
+    params = {"thinking": {"type": "enabled", "budget_tokens": 4096}}
     with pytest.raises(CogneeConfigError, match="思考预算"):
         resolve_chat_llm_config(CogneeChatModelConfig(source="model", model_id="qwen-thinking",
-            extra_args={"extra_body": {"thinking": {"type": "enabled", "budget_tokens": 4096}}},
+            extra_args={"extra_body": params} if in_body else params,
             max_completion_tokens=4096), _manager())
 
 

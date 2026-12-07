@@ -20,6 +20,7 @@ import { Button, Input, Select } from "@/components/ui";
 import { ModelSelect, usePriorities } from "@/components/models/ModelSelect";
 import { useCopyFeedback } from "@/hooks/useCopyFeedback";
 import { ModelConfigField as Field } from "./ModelConfigField";
+import { ChatExtractionTest } from "./ChatExtractionTest";
 import { CustomModelFields } from "./CustomModelFields";
 import { EmbeddingEditLock } from "./EmbeddingEditLock";
 import { ConfigFields } from "@/pages/config/ConfigFields";
@@ -28,6 +29,14 @@ import { useUnsavedChanges } from "@/components/common/UnsavedChanges";
 
 type ModelKind = "chat" | "embedding";
 type KindConfig = CogneeChatModelConfig | CogneeEmbeddingModelConfig;
+
+function modesFor(form: CogneeChatModelConfig, options?: CogneeConfig["options"]): string[] {
+  const modes = options?.chat_modes;
+  if (!modes) return options?.instructor_modes ?? [""];
+  if (form.source === "auto" || (form.source === "model" && !form.model_id)) return modes.auto;
+  if (form.source === "custom") return modes.custom[form.provider] ?? [""];
+  return modes.model[form.model_id] ?? [""];
+}
 
 export function ModelConfigCard({ kind, resolved }: { kind: ModelKind; resolved?: CogneeResolvedInfo }) {
   const { t } = useTranslation("memory");
@@ -79,10 +88,17 @@ export function ModelConfigCard({ kind, resolved }: { kind: ModelKind; resolved?
 
   const update = (patch: Partial<KindConfig>) => {
     if (locked || saveMutation.isPending) return;
-    setDraft({ ...form, ...patch });
+    const next: KindConfig = { ...form, ...patch };
+    if ("instructor_mode" in next && (next.source !== form.source || next.model_id !== form.model_id || next.provider !== form.provider)
+      && !modesFor(next, config?.options).includes(next.instructor_mode)) {
+      next.instructor_mode = "";
+    }
+    setDraft(next);
     if (saveMutation.isError) saveMutation.reset();
   };
 
+  const modes = "instructor_mode" in form ? modesFor(form, config?.options) : [];
+  const validMode = !("instructor_mode" in form) || modes.includes(form.instructor_mode);
   const selectedModel = (priorities[kind] || []).find((item) => item.id === form.model_id);
   const providers = config?.options
     ? (kind === "chat" ? config.options.chat_providers : config.options.embed_providers)
@@ -101,7 +117,7 @@ export function ModelConfigCard({ kind, resolved }: { kind: ModelKind; resolved?
     >
       <form className="flex flex-1 flex-col gap-4" onSubmit={(event) => {
         event.preventDefault();
-        if (hasChanges && validTimeout && !saveMutation.isPending) {
+        if (hasChanges && validTimeout && validMode && !saveMutation.isPending) {
           saveMutation.mutate({ model: modelChanged && !locked ? form : null, settings: settingsDraft.patch });
         }
       }}>
@@ -200,14 +216,17 @@ export function ModelConfigCard({ kind, resolved }: { kind: ModelKind; resolved?
                 <Field label={t("cognee.instructorModeLabel")} desc={t("cognee.instructorModeHint")}>
                   <Select
                     className="w-full"
+                    aria-label={t("cognee.instructorModeLabel")}
                     value={form.instructor_mode}
                     onChange={(e) => update({ instructor_mode: e.target.value })}
                   >
                     <option value="" title={t("cognee.instructorModeAuto")}>{t("cognee.instructorModeAutoShort")}</option>
-                    {(config?.options?.instructor_modes ?? []).filter(Boolean).map((m) => (
-                      <option key={m} value={m}>{m}</option>
+                    {!validMode && <option disabled value={form.instructor_mode}>{form.instructor_mode}</option>}
+                    {modes.filter(Boolean).map((m) => (
+                      <option key={m} value={m}>{t(`cognee.outputModes.${m}`, { defaultValue: m })}</option>
                     ))}
                   </Select>
+                  {!validMode && <span role="alert" className="text-xs text-danger">{t("cognee.modeUnavailable")}</span>}
                 </Field>
                 <Field label={t("cognee.maxCompletionTokens")} desc={t("cognee.maxCompletionTokensHint")}>
                   <Input
@@ -232,7 +251,7 @@ export function ModelConfigCard({ kind, resolved }: { kind: ModelKind; resolved?
           <Button
             variant="primary"
             type="submit"
-            disabled={!hasChanges || !validTimeout}
+            disabled={!hasChanges || !validTimeout || !validMode}
             loading={saveMutation.isPending}
             className={cn(saved && !hasChanges && "!bg-ok")}
           >
@@ -246,6 +265,9 @@ export function ModelConfigCard({ kind, resolved }: { kind: ModelKind; resolved?
           >
             <RotateCcw size={14} /> {ta("actions.reset")}
           </Button>
+          {"instructor_mode" in form && config?.options.chat_modes && (
+            <ChatExtractionTest draft={form} disabled={!validTimeout || !validMode || saveMutation.isPending} />
+          )}
           {saveMutation.isError && (
             <p role="alert" className="w-full break-words text-sm text-danger">{apiErrorMessage(saveMutation.error, t("cognee.saveFailed"))}</p>
           )}

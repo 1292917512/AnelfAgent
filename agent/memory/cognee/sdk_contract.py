@@ -17,10 +17,41 @@ def require_parameters(target: Any, names: set[str], label: str) -> None:
         raise RuntimeError(f"Cognee 接口契约变化: {label} 缺少 {sorted(names - parameters.keys())}")
 
 
+def _validate_methods(points: dict[str, dict[str, tuple[str, ...]]]) -> None:
+    for path, targets in points.items():
+        loaded = importlib.import_module(path)
+        for name, methods in targets.items():
+            target = getattr(loaded, name, None)
+            if any(not callable(getattr(target, method, None)) for method in methods):
+                raise RuntimeError(f"Cognee 资源或并发契约变化: {path}.{name}")
+
+
+def validate_llm_sdk() -> None:
+    """仅校验抽取流程使用的 SDK 扩展点。"""
+    extraction = importlib.import_module("cognee.infrastructure.llm.extraction")
+    require_parameters(extraction.extract_content_graph, {"content", "response_model"}, "extract_content_graph")
+    _validate_methods({
+        "cognee.infrastructure.llm.structured_output_framework.litellm_native.native_adapter": {
+            "NativeLiteLLMAdapter": ("acreate_structured_output",),
+        },
+        "cognee.infrastructure.llm.LLMGateway": {
+            "LLMGateway": ("acreate_structured_output",),
+        },
+        "litellm.completion_extras.litellm_responses_transformation.handler": {
+            "ResponsesToCompletionBridgeHandler": ("acompletion",),
+        },
+        "litellm.completion_extras.litellm_responses_transformation.transformation": {
+            "LiteLLMResponsesTransformationHandler": ("transform_request",),
+        },
+    })
+
+
 def validate_sdk(module: Any) -> None:
     """在安装补丁或打开数据库前校验实际依赖，不按版本号猜测兼容性。"""
+    validate_llm_sdk()
     require_parameters(module.add, {"data", "dataset_name", "incremental_loading"}, "add")
-    require_parameters(module.cognify, {"datasets", "incremental_loading", "raise_on_error"}, "cognify")
+    require_parameters(module.cognify, {"datasets", "incremental_loading", "raise_on_error", "graph_model", "extractor"},
+                       "cognify")
     require_parameters(module.recall, {"query_text", "query_type", "datasets", "retriever_specific_config"}, "recall")
     require_parameters(module.improve, {"dataset", "build_global_context_index", "review_conflicts"}, "improve")
     require_parameters(module.datasets.get_progress, {"dataset_ids", "pipeline_names"}, "datasets.get_progress")
@@ -46,25 +77,8 @@ def validate_sdk(module: Any) -> None:
         "cognee.infrastructure.databases.vector.lancedb.LanceDBAdapter": {
             "LanceDBAdapter": ("_compaction_skip_reason",),
         },
-        "cognee.infrastructure.llm.structured_output_framework.litellm_native.native_adapter": {
-            "NativeLiteLLMAdapter": ("acreate_structured_output",),
-        },
-        "cognee.infrastructure.llm.LLMGateway": {
-            "LLMGateway": ("acreate_structured_output",),
-        },
-        "litellm.completion_extras.litellm_responses_transformation.handler": {
-            "ResponsesToCompletionBridgeHandler": ("acompletion",),
-        },
-        "litellm.completion_extras.litellm_responses_transformation.transformation": {
-            "LiteLLMResponsesTransformationHandler": ("transform_request",),
-        },
     }
-    for path, targets in points.items():
-        loaded = importlib.import_module(path)
-        for name, methods in targets.items():
-            target = getattr(loaded, name, None)
-            if any(not callable(getattr(target, method, None)) for method in methods):
-                raise RuntimeError(f"Cognee 资源或并发契约变化: {path}.{name}")
+    _validate_methods(points)
     data_item = importlib.import_module("cognee.tasks.ingestion.data_item").DataItem
     planner = importlib.import_module("cognee.infrastructure.databases.unified.provenance_delete_planner")
     require_parameters(planner._cleanup_orphaned_edge_types,

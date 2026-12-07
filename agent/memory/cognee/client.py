@@ -1,7 +1,7 @@
 """宿主 Cognee 门面：进程隔离、索引提交与失败恢复。
 
-模型看到什么：沿用既有记忆工具与召回结果，维护窗口退回原生检索。
-token 影响：提交与恢复不调用模型；未提交批次可能重新抽取。
+模型看到什么：沿用既有记忆工具与召回结果。手动抽取测试仅发送独立固定样例。
+token 影响：提交与恢复不调用模型，未提交批次可能重新抽取。手动测试增加一次短抽取及可能的重试。
 缓存影响：不改变提示词及稳定前缀。
 """
 
@@ -23,13 +23,15 @@ from core.log import log
 
 from ..projection import projection_dataset
 from .checkpoints import IndexCheckpoints
-from .config import CogneeConfig
-from .llm_bridge import CogneeConfigError, summarize_resolved
+from .config import MODEL_SOURCES, CogneeChatModelConfig, CogneeConfig
+from .diagnostics import credential_values, redact_diagnostic
+from .errors import CogneeConfigError
+from .llm_bridge import resolve_chat_llm_config, summarize_resolved
 from .manifest import IndexManifest, MutationPlan
 from .model_config import resolve_models, validate_models
 from .process import CogneeProcess, WorkerCrashed
 from .records import DatasetCatalog, DatasetRecord, DocumentRecord, IngestionResult, document_processed
-from .types import CogneeAvailability, CogneeIndexBusy, CogneePipelineProgress, CogneeRecallItem
+from .types import ChatProbeResult, CogneeAvailability, CogneeIndexBusy, CogneePipelineProgress, CogneeRecallItem
 from .wire import InputDocument, make_document
 
 T = TypeVar("T")
@@ -144,6 +146,24 @@ class CogneeClient:
 
     def validate_configuration(self, config: CogneeConfig) -> None:
         validate_models(config)
+
+    @staticmethod
+    async def probe_chat(draft: CogneeChatModelConfig) -> ChatProbeResult:
+        """独立解析本次草稿，测试失败不得影响已发布索引及活跃工作进程。"""
+        from agent.llm import get_llm_manager
+
+        if draft.source not in MODEL_SOURCES:
+            raise CogneeConfigError("未知的 Cognee 抽取模型来源")
+        payload = resolve_chat_llm_config(draft.normalized(), get_llm_manager())
+        try:
+            result = await CogneeProcess.probe_chat(payload)
+            return ChatProbeResult(model=payload["llm_model"], instructor_mode=draft.instructor_mode, **result)
+        except Exception as exc:
+            if isinstance(exc, TimeoutError) or getattr(exc, "error_class", "") in {"TimeoutError", "APITimeoutError"}:
+                raise TimeoutError("抽取测试超时，请检查模型连接或增大请求超时") from None
+            secrets = sorted(credential_values(payload), key=len, reverse=True)
+            message = redact_diagnostic(str(exc) or type(exc).__name__, secrets)
+            raise RuntimeError(message[:800]) from None
 
     async def initialize(self) -> CogneeAvailability:
         async with self._initialize_lock:

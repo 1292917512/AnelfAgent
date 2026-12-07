@@ -53,6 +53,14 @@ export interface CogneeChatModelConfig {
   extra_args: Record<string, unknown>;
 }
 
+export interface CogneeChatTestResult {
+  model: string;
+  instructor_mode: string;
+  node_count: number;
+  edge_count: number;
+  elapsed_ms: number;
+}
+
 export interface CogneeEmbeddingModelConfig {
   source: CogneeModelSource;
   model_id: string;
@@ -109,6 +117,11 @@ export interface CogneeConfigOptions {
   chat_providers: string[];
   embed_providers: string[];
   instructor_modes: string[];
+  chat_modes?: {
+    auto: string[];
+    model: Record<string, string[]>;
+    custom: Record<string, string[]>;
+  };
   reasoning_efforts: CogneeReasoningEffort[];
   settings_fields: CogneeSettingField[];
 }

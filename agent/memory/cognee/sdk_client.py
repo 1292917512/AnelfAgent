@@ -1,4 +1,9 @@
-"""仅在工作进程装配的 Cognee 适配器：SDK 类型、配置和资源释放。"""
+"""仅在工作进程装配的 Cognee 适配器：SDK 类型、配置和资源释放。
+
+模型看到什么：手动测试使用固定虚构事实和 Cognee 的 KnowledgeGraph 结构，不读取真实记忆。
+token 影响：每次测试增加一次短样例抽取及适配器可能的校验重试，沿用所选模型预算。
+缓存影响：测试进程独立，不修改主对话前缀或正在运行的抽取配置。
+"""
 
 from __future__ import annotations
 
@@ -9,6 +14,7 @@ import importlib.util
 import json
 import os
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -21,14 +27,11 @@ from . import adapters, ladybug_guard
 from .config import CogneeConfig
 from .deletion import DeletionWindow
 from .embedding_identity import validate_embedding
-from .llm_bridge import (
-    CogneeConfigError,
-    anthropic_env_bridge,
-    summarize_resolved,
-)
+from .errors import CogneeConfigError
+from .llm_bridge import summarize_resolved
 from .model_config import resolve_models, validate_models
 from .relocation import relocate_sources
-from .sdk_contract import close_engines, validate_sdk
+from .sdk_contract import close_engines, validate_llm_sdk, validate_sdk
 from .types import CogneeAvailability, CogneePipelineError, CogneePipelineProgress, CogneeRecallItem
 from .wire import InputDocument, make_document
 
@@ -38,6 +41,7 @@ class SDKClient:
 
     def __init__(self, config: CogneeConfig) -> None:
         self.config = config.normalized()
+        self._chat_env = ExitStack()
         self._module: Optional[Any] = None
         self._closing = False
         self._calls: set[asyncio.Future[Any]] = set()
@@ -120,6 +124,7 @@ class SDKClient:
         self.quiesce()
         self._deletion_window = None
         await asyncio.gather(*self._calls, return_exceptions=True)
+        self._chat_env.close()
         if self._module is None:
             return
         async with self._initialize_lock:
@@ -166,9 +171,9 @@ class SDKClient:
             reason=reason or ("" if ready else self._import_error),
         )
 
-    def _import_cognee(self) -> Any:
-        if self._module is not None:
-            return self._module
+    @staticmethod
+    def _load_module() -> Any:
+        """在当前工作进程中导入 SDK，不访问任何数据卷。"""
         # 外层工作进程统一拥有 SDK、图与向量引擎，避免 SDK 再创建未受宿主管理的子进程。
         os.environ.setdefault("GRAPH_DATABASE_SUBPROCESS_ENABLED", "false")
         os.environ.setdefault("VECTOR_DB_SUBPROCESS_ENABLED", "false")
@@ -178,21 +183,61 @@ class SDKClient:
             # 抑制 cognee 的 structlog 喧哗：只输出 WARNING 及以上
             os.environ.setdefault("LOG_LEVEL", "WARNING")
             os.environ.setdefault("COGNEE_LOG_FILE", "false")
-            self._module = importlib.import_module("cognee")
+            module = importlib.import_module("cognee")
         finally:
             os.environ.clear()
             os.environ.update(original_env)
         # cognee 的 setup_logging() 接管了 stdlib root logger，
         # 限制其 handler 级别以避免 pipeline 状态持续刷屏
         _quieten_cognee_logger()
-        try:
-            validate_sdk(self._module)
+        return module
+
+    def _import_cognee(self) -> Any:
+        if self._module is None:
+            module = self._load_module()
+            validate_sdk(module)
             ladybug_guard.install(lambda: self.config)
             adapters.install()
-        except Exception:
-            self._module = None
-            raise
+            self._module = module
         return self._module
+
+    def _configure_chat(self, module: Any, chat: dict[str, Any]) -> None:
+        """配置只属于当前 SDK 工作进程。仅原生 Anthropic 工具适配器从环境读取地址。"""
+        self._chat_env.close()
+        module.config.set_llm_config(chat)
+        if chat.get("llm_instructor_mode") != "anthropic_tools":
+            return
+        key = "ANTHROPIC_BASE_URL"
+        if key in os.environ:
+            self._chat_env.callback(os.environ.__setitem__, key, os.environ[key])
+        else:
+            self._chat_env.callback(os.environ.pop, key, None)
+        os.environ[key] = chat["llm_endpoint"] or "https://api.anthropic.com"
+
+    async def probe_chat(self, chat: dict[str, Any]) -> dict[str, int]:
+        """验证固定样例的节点和可连接关系，不创建数据集、向量或同步任务。"""
+        module = self._load_module()
+        validate_llm_sdk()
+        adapters.install_llm()
+        self._configure_chat(module, chat)
+        from cognee.infrastructure.llm.extraction import extract_content_graph
+        from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
+
+        graph_model = adapters.extraction_graph_model()
+        started = time.monotonic()
+        with self._chat_env, pipeline_stage("extraction"):
+            async with asyncio.timeout(chat["llm_args"]["timeout"]):
+                graph = await extract_content_graph("Ada works at Acme.", graph_model)
+        if not isinstance(graph, graph_model):
+            raise ValueError("Cognee 未返回预期的抽取图结构")
+        names = {node.id: node.name.strip().casefold() for node in graph.nodes}
+        if not any(
+            {names.get(edge.source_node_id), names.get(edge.target_node_id)} == {"ada", "acme"}
+            and edge.relationship_name.strip() for edge in graph.edges
+        ):
+            raise ValueError("抽取结果缺少 Ada 与 Acme 之间的有效关系，请调整结构化输出模式或输出上限")
+        return {"node_count": len(graph.nodes), "edge_count": len(graph.edges),
+                "elapsed_ms": round((time.monotonic() - started) * 1000)}
 
     async def _configure(self) -> None:
         while self.config.enabled:
@@ -211,8 +256,7 @@ class SDKClient:
             root.mkdir(parents=True, exist_ok=True)
             module.config.system_root_directory(str(root / "system"))
             module.config.data_root_directory(str(root / "data"))
-            anthropic_env_bridge(chat_payload)
-            module.config.set_llm_config(chat_payload)
+            self._configure_chat(module, chat_payload)
             module.config.set_embedding_config(embedding_payload)
             await asyncio.to_thread(relocate_sources, root)
             self._chat_payload = chat_payload
@@ -230,8 +274,7 @@ class SDKClient:
         embedding = validate_embedding(root, embedding)
         module.config.system_root_directory(str(root / "system"))
         module.config.data_root_directory(str(root / "data"))
-        anthropic_env_bridge(chat)
-        module.config.set_llm_config(chat)
+        self._configure_chat(module, chat)
         module.config.set_embedding_config(embedding)
         await asyncio.to_thread(relocate_sources, root)
         self._chat_payload, self._embedding_payload = chat, embedding
@@ -378,6 +421,9 @@ class SDKClient:
 
     async def cognify(self, **kwargs: Any) -> Any:
         self._deletion_window = None
+        # SDK 在缺少密钥时可能改用本地演示抽取器。宿主配置的图结构只适用于 LLM。
+        kwargs.setdefault("extractor", "llm")
+        kwargs.setdefault("graph_model", adapters.extraction_graph_model())
         checkpoints = ladybug_guard.CheckpointWindow()
         with checkpoints.scope():
             result = await self._call("cognify", timeout=self.config.pipeline_timeout_seconds, **kwargs)
