@@ -18,7 +18,7 @@ _JUDGMENT_CONFIGS = {
             "unit": "秒",
         },
         "judgment_fallback_enabled": {
-            "description": "未配置判断服务或原生通道失败时，是否回退到普通聊天模型完成判断",
+            "description": "未配置原生判断服务、原生通道失败或写入去重所需答案不确定时，是否允许普通聊天模型完成判断。",
             "default": True,
         },
         "judgment_gate_enabled": {

@@ -56,6 +56,7 @@ async def judge_via_llm(
     model_id: str,
     effort: str,
     timeout: float,
+    purpose: str = "judgment",
 ) -> Tuple[Dict[str, Answer], List[str], str, JudgmentUsage]:
     """经聊天模型批量评判，返回（答案字典, 缺失 id 列表, 实际模型名, 用量）。"""
     from agent.llm import get_llm_manager
@@ -84,7 +85,7 @@ async def judge_via_llm(
                     client=client,
                     max_retries=1,
                     timeout=remaining,
-                    purpose="judgment",
+                    purpose=purpose,
                 )
         except TimeoutError as exc:
             raise JudgmentError("回退判断等待预算已用尽", cause=ErrorCause.TIMEOUT, retryable=True) from exc
@@ -168,12 +169,11 @@ def _synthesize_answer(question: Question, raw: Dict[str, Any]) -> Answer:
 
 
 def _synthesize_choice(question: ChoiceQuestion, raw: Dict[str, Any]) -> ChoiceAnswer:
-    options = list(question.criteria.keys())
-    probabilities = _normalize_probabilities(raw.get("probabilities"), options)
-    choice = options[0]
-    for option in options:
-        if probabilities[option] > probabilities[choice]:
-            choice = option
+    probabilities = _normalize_probabilities(raw.get("probabilities"), list(question.criteria))
+    peak = max(probabilities, key=probabilities.__getitem__)
+    choice = raw.get("choice", peak)
+    if not isinstance(choice, str) or probabilities.get(choice) != probabilities[peak]:
+        raise JudgmentError("回退选项与概率分布不一致", cause=ErrorCause.INTERNAL, retryable=True)
     return ChoiceAnswer(
         choice=choice,
         probabilities=probabilities,

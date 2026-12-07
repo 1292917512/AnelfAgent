@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from agent.judgment import client as judgment_client
+from agent.judgment import engine as judgment_engine
 from agent.judgment.catalog import update_catalog
 from agent.judgment.health import judgment_health
 from agent.judgment.types import (
@@ -18,6 +22,7 @@ from agent.judgment.types import (
     JudgmentReport,
     JudgmentSource,
 )
+from agent.llm.types import ChatResult
 from agent.memory import dedup
 from agent.memory.memory_types import MemoryEntry, MemoryType
 from core.tool_errors import ErrorCause
@@ -40,7 +45,7 @@ class _FakeEngine:
         self.seen_questions: Dict[str, Any] = {}
         self.seen_state: Any = None
 
-    async def judge(self, state: Any, questions: Dict[str, Any]) -> JudgmentReport:
+    async def judge(self, state: Any, questions: Dict[str, Any], **kwargs: Any) -> JudgmentReport:
         self.seen_state = state
         self.seen_questions = questions
         return JudgmentReport(answers=self._answers, source=JudgmentSource.TYPESAFE, model="jev-test")
@@ -98,7 +103,7 @@ class TestQuestionShape:
         assert candidate["content"] == entry.content
         assert candidate["tags"] == entry.tags
         assert candidate["recorded_at"] == time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(entry.timestamp))
-        assert "完整正文" in engine.seen_questions["target"].criteria["1"]
+        assert "完整正文" in engine.seen_questions["target"].instructions
 
     async def test_questions_cover_all_judgments(self, monkeypatch: pytest.MonkeyPatch) -> None:
         engine = _patch(monkeypatch, {"relation": _relation("novel")})
@@ -187,14 +192,70 @@ class TestActionMapping:
         assert decision == {"action": "store"}
 
 
+def _mock_review(monkeypatch: pytest.MonkeyPatch, target: dict[str, Any] | None = None) -> AsyncMock:
+    chat = AsyncMock(return_value=ChatResult(content=json.dumps({"answers": {
+        "relation": _relation("covered").model_dump(), "target": target or _target("2").model_dump(),
+    }})))
+    monkeypatch.setattr("agent.llm.get_llm_manager", lambda: SimpleNamespace(chat_with_fallback=chat))
+    return chat
+
+
 class TestConservativeFallbacks:
+    @pytest.mark.parametrize("answers,enabled,review,action", [
+        (None, True, True, "skip"),
+        ({}, True, True, "skip"),
+        ({"relation": _relation("covered", 0.1)}, True, True, "skip"),
+        ({"relation": _relation("evolution"), "target": _target("none")}, True, True, "skip"),
+        ({"relation": _relation("evolution"), "target": _target("1", 0.05)}, True, True, "skip"),
+        ({"relation": _relation("covered", 0.1)}, False, False, "store"),
+        ({"relation": _relation("evolution"), "target": _target("none")}, False, False, "store"),
+        ({"relation": _relation("evolution"), "target": _target("1", 0.05)}, False, False, "store"),
+        ({"retention": _target("execution_only")}, True, False, "skip"),
+    ])
+    async def test_review_only_when_needed(
+        self, monkeypatch: pytest.MonkeyPatch, answers: dict[str, ChoiceAnswer] | None,
+        enabled: bool, review: bool, action: str,
+    ) -> None:
+        cfg = replace(
+            judgment_engine.load_config(), base_url="" if answers is None else "https://test.invalid",
+            fallback_enabled=enabled, fallback_models=(), fallback_model="",
+        )
+        monkeypatch.setattr(judgment_engine, "load_config", lambda: cfg)
+        native = AsyncMock(return_value=JudgmentReport(answers=answers or {}, source=JudgmentSource.TYPESAFE))
+        if answers == {}:
+            native.side_effect = JudgmentError("offline", cause=ErrorCause.NETWORK, retryable=True)
+        monkeypatch.setattr(dedup.get_judgment_engine(), "_judge_native", native)
+        chat = _mock_review(monkeypatch)
+        merge = AsyncMock()
+        monkeypatch.setattr(dedup, "light_llm", merge)
+        decision = await dedup.judge_write("喜欢下雨天", _CANDIDATES, task_result="retention" in (answers or {}))
+        assert native.await_count == int(answers is not None)
+        assert chat.await_count == int(review)
+        assert decision["action"] == action
+        assert decision.get("target_id") == (2 if review else None)
+        merge.assert_not_awaited()
+
+    @pytest.mark.parametrize("target", [
+        {"probabilities": {"1": 0.5, "2": 0.5}},
+        {"choice": "1", "probabilities": {"1": 0.1, "2": 0.9}},
+        {"choice": "none", "probabilities": {"none": 1}},
+    ])
+    async def test_inconclusive_review_never_picks_an_arbitrary_target(
+        self, monkeypatch: pytest.MonkeyPatch, target: dict[str, Any],
+    ) -> None:
+        chat = _mock_review(monkeypatch, target)
+        assert await dedup.judge_write("喜欢下雨天", _CANDIDATES) == {"action": "store"}
+        chat.assert_awaited_once()
+
     @pytest.mark.parametrize(
-        "relation,valid_target,action",
+        "relation,valid_target,action,review",
         [
-            ("novel", False, "store"),
-            ("covered", False, "store"),
-            ("evolution", False, "store"),
-            ("evolution", True, "update"),
+            ("novel", False, "store", False),
+            ("novel", True, "store", False),
+            ("covered", True, "skip", False),
+            ("covered", False, "skip", True),
+            ("evolution", False, "skip", True),
+            ("evolution", True, "update", False),
         ],
     )
     async def test_native_batch_does_not_use_invalid_update_target(
@@ -203,6 +264,7 @@ class TestConservativeFallbacks:
         relation: str,
         valid_target: bool,
         action: str,
+        review: bool,
     ) -> None:
         update_catalog(
             "save_provider",
@@ -217,6 +279,7 @@ class TestConservativeFallbacks:
         requests: list[httpx.Request] = []
         light = _FakeLight("合并后的记忆文本")
         monkeypatch.setattr(dedup, "light_llm", light)
+        chat = _mock_review(monkeypatch)
 
         def handler(request: httpx.Request) -> httpx.Response:
             requests.append(request)
@@ -253,39 +316,12 @@ class TestConservativeFallbacks:
         assert decision["action"] == action
         assert len(requests) == 1
         assert len(light.prompts) == int(action == "update")
-        if action == "update":
-            assert decision["target_id"] == 1
+        assert chat.await_count == int(review)
+        if review:
+            assert chat.await_args.kwargs["purpose"] == "judgment_fallback_model/写入去重"
+        if action != "store":
+            assert decision["target_id"] == (2 if review else 1)
         assert judgment_health.snapshot()["decision"]["status"] == "ready"
-
-    async def test_low_relation_confidence_stores(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch(monkeypatch, {"relation": _relation("covered", confidence=0.1)})
-
-        decision = await dedup.judge_write("喜欢下雨天", _CANDIDATES)
-        assert decision == {"action": "store"}
-
-    async def test_update_target_none_stores(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch(
-            monkeypatch,
-            {
-                "relation": _relation("evolution"),
-                "target": _target("none"),
-            },
-        )
-
-        decision = await dedup.judge_write("搬到了杭州滨江区", _CANDIDATES)
-        assert decision == {"action": "store"}
-
-    async def test_update_target_low_confidence_stores(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch(
-            monkeypatch,
-            {
-                "relation": _relation("evolution"),
-                "target": _target("1", confidence=0.05),
-            },
-        )
-
-        decision = await dedup.judge_write("搬到了杭州滨江区", _CANDIDATES)
-        assert decision == {"action": "store"}
 
     async def test_synthesis_failure_stores(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch(
@@ -302,7 +338,7 @@ class TestConservativeFallbacks:
 
     async def test_engine_failure_stores(self, monkeypatch: pytest.MonkeyPatch) -> None:
         class _Down:
-            async def judge(self, state: Any, questions: Dict[str, Any]) -> JudgmentReport:
+            async def judge(self, state: Any, questions: Dict[str, Any], **kwargs: Any) -> JudgmentReport:
                 raise JudgmentError("通道不可用", cause=ErrorCause.NETWORK, retryable=True)
 
         monkeypatch.setattr(dedup, "get_judgment_engine", lambda: _Down())

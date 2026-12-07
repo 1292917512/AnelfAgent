@@ -183,7 +183,7 @@ async def test_light_llm_uses_dedicated_model(monkeypatch: pytest.MonkeyPatch) -
         lambda key, default=None: "fast-model" if key == "memory_light_model" else default,
     )
 
-    await dedup._synthesize_merged_content("p", [])
+    await dedup._synthesize_merged_content("新事实", "旧事实")
 
     assert manager.kwargs["client"] is sentinel
     assert manager.kwargs["purpose"] == "memory_light_model/写入去重·文本合并"

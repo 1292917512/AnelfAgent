@@ -5,15 +5,15 @@
 
 1. 候选召回：FTS（jieba 词级）+ 向量并行召回，按融合名次限量；
 2. 判断段（agent/judgment 平台，Jev 原生或普通模型回退）：一次调用并行评判——
-   关系三选一（novel/covered/evolution）+ skip/update 目标选择，置信度不足保守退回直接写入；
+   关系三选一（novel/covered/evolution）+ skip/update 目标选择，必要答案不确定时按配置转普通模型复核；
 3. 生成段：仅 update 需要合并文本时，经 light_llm 合成一次
-   （store/skip 不调用生成模型，有候选时仍调用判断模型）；
+   （store/skip 不需要文本合成）；
 4. 判断/合成不可用或无候选时回退为直接写入（去重永远不阻塞写入路径）。
 
 显式记忆、自动捕获、日期便签、任务结果和主动记忆共用候选目标的提交逻辑。
 
 Model Experience：候选携带完整正文、身份与主题标签及记录时间，跨身份交判断模型裁决。
-Token 影响：候选条数不变；完整正文避免裁掉限定条件；任务产出同次判断增加长期价值题。
+Token 影响：候选正文只在状态中出现一次；必要答案缺失或不确定时，允许的普通模型回退会再读取本批输入。
 缓存影响：内部判断与合成不改主对话稳定前缀。
 """
 
@@ -22,12 +22,13 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, NotRequired, Optional, TypedDict
+from typing import Any, Dict, List, Literal, NotRequired, Optional, TypedDict
 
 from agent.judgment import (
     ChoiceAnswer,
     ChoiceQuestion,
     JudgmentError,
+    JudgmentReport,
     Question,
     get_judgment_engine,
 )
@@ -192,12 +193,6 @@ _RELATION_CRITERIA: Dict[str, str] = {
     "应合并进该候选，而不是新增一条造成矛盾或冗余",
 }
 
-_RELATION_TO_ACTION = {
-    "novel": "store",
-    "covered": "skip",
-    "evolution": "update",
-}
-
 
 def _candidate_previews(candidates: List[MemoryEntry]) -> List[Dict[str, Any]]:
     """候选项的结构化快照（判断 state 与选项描述共用同一预览口径）。
@@ -214,7 +209,7 @@ def _candidate_previews(candidates: List[MemoryEntry]) -> List[Dict[str, Any]]:
 
 
 def _build_judgment_questions(previews: List[Dict[str, Any]]) -> Dict[str, Question]:
-    """构造判断题面：关系三选一 + update 目标选择。"""
+    """关系和归属同批判断。只有覆盖或演进才需要目标。"""
     questions: Dict[str, Question] = {
         "relation": ChoiceQuestion(
             instructions="根据完整正文和涉及对象判断关系，不能只看共同前缀。记录时间不是事实发生时间；"
@@ -222,25 +217,61 @@ def _build_judgment_questions(previews: List[Dict[str, Any]]) -> Dict[str, Quest
             criteria=dict(_RELATION_CRITERIA),
         ),
         "target": ChoiceQuestion(
-            instructions="若已有候选完整覆盖新记忆，或新记忆更新/补充/修正候选，应归属哪条候选？",
+            instructions="对照 state 中各候选的完整正文和标签，选择已完整覆盖新记忆或被它更新、补充、修正的候选序号。",
             criteria={
-                **{p["seq"]: f"候选 {p['seq']}，以 state 中该序号的完整正文和标签为准" for p in previews},
-                "none": "不属于对任何候选的更新",
+                **{p["seq"]: f"候选 {p['seq']}" for p in previews},
+                "none": "没有候选覆盖新记忆，也没有候选被更新。仅主题相关时选此项",
             },
         ),
     }
     return questions
 
 
-async def _synthesize_merged_content(content: str, targets: List[MemoryEntry]) -> str:
+@dataclass(frozen=True, slots=True)
+class _WritePlan:
+    """当前答案支持的安全动作。必要信息不足时允许判断引擎复核。"""
+
+    action: Literal["store", "skip", "update"]
+    target: MemoryEntry | None = None
+    needs_review: bool = False
+
+
+def _plan_write(
+    report: JudgmentReport, targets: dict[str, MemoryEntry], *, threshold: float, task_result: bool,
+) -> _WritePlan:
+    """两个通道共用同一决策门槛，忽略对当前动作无影响的缺答。"""
+    def choice(key: str) -> str | None:
+        answer = report.answers.get(key)
+        if not isinstance(answer, ChoiceAnswer) or answer.confidence < threshold:
+            return None
+        # 多选项时并列第一也可能达到集中度门槛，不能按选项顺序决定覆盖哪条记忆。
+        peak = answer.probabilities.get(answer.choice)
+        if peak is None or any(p >= peak for k, p in answer.probabilities.items() if k != answer.choice):
+            return None
+        return answer.choice
+
+    if task_result:
+        retention = choice("retention")
+        if retention != "durable":
+            return _WritePlan("skip", needs_review=retention != "execution_only")
+
+    relation = choice("relation")
+    if not targets or relation == "novel":
+        return _WritePlan("store")
+    target = targets.get(choice("target") or "")
+    if relation not in ("covered", "evolution") or target is None or target.id is None:
+        return _WritePlan("store", needs_review=True)
+    return _WritePlan("skip" if relation == "covered" else "update", target)
+
+
+async def _synthesize_merged_content(content: str, previous: str) -> str:
     """生成段：合成合并后的记忆文本（仅 update 需要；失败返回空串）。"""
-    lines = [t.content for t in targets]
     prompt = (
         "你是记忆系统的文本合并器。把下列记忆合并为一条完整、准确的表述"
         "。保留未被本次变更影响的事实、条件、时间、来源与不确定性，不为缩短文本遗漏信息。"
         "修正应取代被否定的旧说法；记录时间不等于事件时间，不能据此编造事件日期。"
         "AI 自述不等于已验证事实。只输出更新后的事实正文，不添加处理过程、编号和记录时间。\n\n"
-        f"【新记忆】\n{content}\n\n【待合并的既有记忆】\n" + "\n".join(lines)
+        f"【新记忆】\n{content}\n\n【待合并的既有记忆】\n{previous}"
     )
     try:
         return await light_llm(prompt, purpose="写入去重·文本合并")
@@ -268,7 +299,7 @@ async def judge_write(
         return {"action": "store"}
 
     previews = _candidate_previews(candidates)
-    seq_to_id = {p["seq"]: e.id for p, e in zip(previews, candidates, strict=True) if e.id is not None}
+    targets = {p["seq"]: e for p, e in zip(previews, candidates, strict=True)}
     state: Dict[str, Any] = {
         "new_memory": content,
         "new_tags": list(tags or []),
@@ -286,8 +317,16 @@ async def judge_write(
     fallback: WriteDecision = (
         {"action": "skip", "reason": "判断不可用；任务产出保留在执行历史摘要"} if task_result else {"action": "store"}
     )
+    threshold = get_config_float("memory_dedup_min_confidence", 0.25)
+
+    def plan(report: JudgmentReport) -> _WritePlan:
+        return _plan_write(report, targets, threshold=threshold, task_result=task_result)
+
     try:
-        report = await get_judgment_engine().judge(state, questions)
+        report = await get_judgment_engine().judge(
+            state, questions, accept_native=lambda r: not plan(r).needs_review,
+            fallback_purpose="judgment_fallback_model/写入去重",
+        )
     except JudgmentError as exc:
         log(f"记忆判断失败（{exc.cause.value}），采取 {fallback['action']}: {exc}", "DEBUG", tag="记忆")
         return fallback
@@ -295,63 +334,27 @@ async def judge_write(
         log(f"记忆判断异常，采取 {fallback['action']}: {exc}", "DEBUG", tag="记忆")
         return fallback
 
-    if task_result:
-        retention = report.answers.get("retention")
-        if (not isinstance(retention, ChoiceAnswer) or retention.choice != "durable"
-                or retention.confidence < get_config_float("memory_dedup_min_confidence", 0.25)):
-            return {"action": "skip", "reason": "任务执行记录不进入长期认知"}
-
+    result = plan(report)
+    channel = report.protocol or report.source.value
     relation = report.answers.get("relation")
-    if not isinstance(relation, ChoiceAnswer):
+    detail = f"{relation.choice}, confidence={relation.confidence:.2f}" if isinstance(relation, ChoiceAnswer) else "无关系答案"
+    if result.needs_review:
+        detail += "，必要答案不足，保守处理"
+    log(f"写入去重裁决 [{channel}/{report.model}]: {result.action} ({detail})", "DEBUG", tag="记忆")
+    target = result.target
+    if target is None or target.id is None:
+        if result.action == "skip":
+            return {"action": "skip", "reason": "任务执行记录不进入长期认知"}
         return {"action": "store"}
-    min_confidence = get_config_float("memory_dedup_min_confidence", 0.25)
-    if relation.confidence < min_confidence:
-        log(
-            f"写入去重关系判断置信度不足（{relation.confidence:.2f} < {min_confidence}），保守直接写入",
-            "DEBUG",
-            tag="记忆",
-        )
+    if result.action == "skip":
+        return {"action": "skip", "target_id": target.id, "expected_version": target.version}
+    merged = await _synthesize_merged_content(content, target.content)
+    if not merged:
         return {"action": "store"}
-
-    action = _RELATION_TO_ACTION.get(relation.choice, "store")
-    log(
-        f"写入去重裁决 [{report.source.value}]: {action} "
-        f"(relation={relation.choice}, confidence={relation.confidence:.2f})",
-        "DEBUG",
-        tag="记忆",
-    )
-    if action == "store":
-        return {"action": action}
-
-    candidate_ids = {e.id for e in candidates if e.id is not None}
-    if action in ("update", "skip"):
-        target_answer = report.answers.get("target")
-        target_id = 0
-        if isinstance(target_answer, ChoiceAnswer) and target_answer.choice != "none":
-            target_id = seq_to_id.get(target_answer.choice, 0) or 0
-        target_ok = (
-            isinstance(target_answer, ChoiceAnswer)
-            and target_id in candidate_ids
-            and target_answer.confidence >= min_confidence
-        )
-        if not target_ok:
-            log("写入去重目标无效或置信度不足，直接写入", "DEBUG", tag="记忆")
-            return {"action": "store"}
-        target_entry = next(e for e in candidates if e.id == target_id)
-        if action == "skip":
-            return {"action": "skip", "target_id": target_id, "expected_version": target_entry.version}
-        merged = await _synthesize_merged_content(content, [target_entry])
-        if not merged:
-            return {"action": "store"}
-        return {
-            "action": "update",
-            "target_id": target_id,
-            "expected_version": target_entry.version,
-            "content": merged,
-            "reason": f"同一事实的演进，合并进候选 #{target_id}",
-        }
-    # 未知 action 一律保守直接写入（与判断失败的降级语义一致）
-    return {"action": "store"}
+    return {
+        "action": "update", "target_id": target.id, "expected_version": target.version,
+        "content": merged, "reason": f"同一事实的演进，合并进候选 #{target.id}",
+    }
 
 
 async def commit_dedup_target(
@@ -434,7 +437,7 @@ _DEDUP_CONFIGS = {
             "step": 0.05,
         },
         "memory_dedup_min_confidence": {
-            "description": "判重裁决的最低置信度（关系/目标判断的分布集中度低于此值时保守退回直接写入；0=不做置信度门槛）",
+            "description": "判重所需答案的最低置信度。低于门槛时按判断回退设置尝试普通模型复核，仍不确定则不覆盖原记忆。0 表示不限制置信度。",
             "default": 0.25,
             "advanced": True,
             "value_type": "range",

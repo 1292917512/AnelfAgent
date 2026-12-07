@@ -1,13 +1,14 @@
 """判断引擎 — System One 服务与普通模型回退的统一编排。
 
 模型看到：所选原生服务接收状态、问题与共享图片，回退保留原输入能力。
-Token：复用原生批量评判，不增加聊天调用；失败按调用方策略回退。
+Token：复用原生批量评判；失败或调用方明确判定答案不足时，共用原预算回退普通模型。
 缓存：配置逐次现读，仅影响判断请求，不改变主模型上下文或缓存前缀。
 """
 from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Dict, Optional
 
@@ -107,8 +108,13 @@ class JudgmentEngine:
         model_id: str = "",
         probe: bool = False,
         images: list[str] | None = None,
+        accept_native: Callable[[JudgmentReport], bool] | None = None,
+        fallback_purpose: str = "judgment",
     ) -> JudgmentReport:
-        """批量评判；显式模型不切换其他原生模型，有效答案不因判断结果而重试。"""
+        """批量评判。调用方可声明哪些答案足以决策，未满足时仅允许按原策略转普通模型。
+
+        业务上的不确定不影响服务健康，也不轮询其他原生模型。默认接受部分有效的报告。
+        """
         cfg = load_config(model_id) if model_id else load_config()
         if timeout is not None:
             cfg = replace(cfg, timeout=min(cfg.timeout, timeout))
@@ -121,6 +127,7 @@ class JudgmentEngine:
         if images is not None and not isinstance(images, list):
             raise JudgmentError("images 需要有序图片数组", cause=ErrorCause.PARAM, retryable=False)
         request = JudgmentRequest(state, questions, tuple(images or ()))
+        can_fallback = cfg.fallback_enabled and not (native_only or model_id or request.images)
 
         deadline = time.monotonic() + cfg.timeout
         last_error: JudgmentError | None = None
@@ -154,7 +161,6 @@ class JudgmentEngine:
                     judgment_health.cancel(attempt)
                     raise
                 judgment_health.success(attempt, time.monotonic() - started)
-                return report
             except JudgmentError as exc:
                 if isinstance(exc, IncompatibleRequest):
                     mismatch = exc
@@ -164,8 +170,15 @@ class JudgmentEngine:
                 last_error = exc
                 if exhausted:
                     raise
+                continue
 
-        if native_only or model_id or request.images or not cfg.fallback_enabled:
+            if not can_fallback or accept_native is None or accept_native(report):
+                return report
+            log(f"原生判断不足以决策，转普通模型复核 用途={fallback_purpose}", "DEBUG", tag="判断")
+            last_error = None
+            break
+
+        if not can_fallback:
             raise last_error or mismatch or JudgmentError(
                 "没有可处理此请求的原生判断模型",
                 cause=ErrorCause.CONFIG, retryable=False,
@@ -176,7 +189,7 @@ class JudgmentEngine:
         if remaining <= 0:
             raise last_error or JudgmentError("判断等待预算已耗尽", cause=ErrorCause.TIMEOUT, retryable=True)
 
-        return await self._judge_fallback(replace(cfg, timeout=remaining), state, questions)
+        return await self._judge_fallback(replace(cfg, timeout=remaining), state, questions, purpose=fallback_purpose)
 
     async def _judge_native(
         self, cfg: JudgmentConfig, request: JudgmentRequest,
@@ -197,7 +210,7 @@ class JudgmentEngine:
         )
 
     async def _judge_fallback(
-        self, cfg: JudgmentConfig, state: JsonValue, questions: Dict[str, Question]
+        self, cfg: JudgmentConfig, state: JsonValue, questions: Dict[str, Question], *, purpose: str,
     ) -> JudgmentReport:
         started = time.monotonic()
         answers, missing, model, usage = await judge_via_llm(
@@ -206,6 +219,7 @@ class JudgmentEngine:
             model_id=cfg.fallback_model,
             effort=cfg.fallback_effort,
             timeout=cfg.timeout,
+            purpose=purpose,
         )
         log(
             f"判断完成 [llm_fallback/{model or 'default'}] {len(answers)} 题"

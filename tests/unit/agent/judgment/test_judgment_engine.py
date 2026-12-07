@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Dict
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -109,7 +111,8 @@ class TestJudge:
         async def fake_native(*args: Any, **kwargs: Any) -> JudgmentReport:
             raise AssertionError("无密钥不应走原生通道")
 
-        async def fake_fallback(self: Any, cfg: Any, state: Any, questions: Any) -> JudgmentReport:
+        async def fake_fallback(self: Any, cfg: Any, state: Any, questions: Any, *, purpose: str) -> JudgmentReport:
+            assert purpose == "judgment"
             called["hit"] = True
             return _report(JudgmentSource.LLM_FALLBACK)
 
@@ -128,13 +131,37 @@ class TestJudge:
         report = await engine.judge("state", _questions())
         assert report.source == JudgmentSource.TYPESAFE
 
+    @pytest.mark.parametrize("native_only,model_id", [(False, ""), (True, ""), (False, "pinned")])
+    async def test_review_respects_routing_and_remaining_budget(
+        self, engine: JudgmentEngine, monkeypatch: pytest.MonkeyPatch, native_only: bool, model_id: str,
+    ) -> None:
+        cfg = _cfg(api_key="k", fallback_models=("second",))
+        monkeypatch.setattr(engine_mod, "load_config", lambda mid="": cfg)
+        native = AsyncMock(return_value=_report(JudgmentSource.TYPESAFE))
+        clock = SimpleNamespace(monotonic=lambda: 2.0 if native.await_count else 0.0)
+        monkeypatch.setattr(engine_mod, "time", clock)
+        fallback = AsyncMock(return_value=_report(JudgmentSource.LLM_FALLBACK))
+        monkeypatch.setattr(engine, "_judge_native", native)
+        monkeypatch.setattr(engine, "_judge_fallback", fallback)
+        report = await engine.judge(
+            "state", _questions(), native_only=native_only, model_id=model_id, timeout=5, accept_native=lambda _: False,
+        )
+        native.assert_awaited_once()
+        if native_only or model_id:
+            fallback.assert_not_awaited()
+            assert report.source == JudgmentSource.TYPESAFE
+        else:
+            fallback.assert_awaited_once()
+            assert fallback.await_args.args[0].timeout == 3
+            assert report.source == JudgmentSource.LLM_FALLBACK
+
     async def test_native_failure_degrades(self, engine: JudgmentEngine, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(engine_mod, "load_config", lambda: _cfg(api_key="k"))
 
         async def fake_native(self: Any, cfg: Any, request: Any) -> JudgmentReport:
             raise JudgmentError("网络抖动", cause=ErrorCause.NETWORK, retryable=True)
 
-        async def fake_fallback(self: Any, cfg: Any, state: Any, questions: Any) -> JudgmentReport:
+        async def fake_fallback(self: Any, cfg: Any, state: Any, questions: Any, *, purpose: str) -> JudgmentReport:
             return _report(JudgmentSource.LLM_FALLBACK)
 
         monkeypatch.setattr(JudgmentEngine, "_judge_native", fake_native)
@@ -264,7 +291,6 @@ async def test_images_without_text_encode_a_valid_state_for_each_provider(state)
 
 
 async def test_incompatible_models_skip_before_inference_and_visual_never_becomes_text(monkeypatch):
-    from unittest.mock import AsyncMock
 
     from agent.judgment.catalog import update_catalog
 

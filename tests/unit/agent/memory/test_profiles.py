@@ -183,13 +183,15 @@ async def test_memory_noop_preserves_version_vectors_audit_and_outbox(store):
 
 
 async def test_task_retention_uses_existing_judgment_and_does_not_default_to_memory(monkeypatch):
-    from agent.judgment import ChoiceAnswer
+    from agent.judgment import ChoiceAnswer, JudgmentReport, JudgmentSource
     from agent.memory.dedup import judge_write
 
     for choice, expected in (("execution_only", "skip"), ("durable", "store")):
-        engine = SimpleNamespace(judge=AsyncMock(return_value=SimpleNamespace(answers={
-            "retention": ChoiceAnswer(choice=choice, probabilities={choice: 1}, confidence=1),
-        })))
+        report = JudgmentReport(
+            source=JudgmentSource.TYPESAFE,
+            answers={"retention": ChoiceAnswer(choice=choice, probabilities={choice: 1}, confidence=1)},
+        )
+        engine = SimpleNamespace(judge=AsyncMock(return_value=report))
         monkeypatch.setattr("agent.memory.dedup.get_judgment_engine", lambda: engine)
         assert (await judge_write("任务产出", [], task_result=True))["action"] == expected
         assert "retention" in engine.judge.await_args.args[1]
