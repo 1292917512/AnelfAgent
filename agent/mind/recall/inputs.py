@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 from agent.context.inputs import RecollectionInputs
 from agent.judgment.evidence import dialogue_messages
 from agent.memory.memory_retriever import MemoryRetriever
-from agent.memory.recall_policy import current_recall_policy
+from agent.memory.recall_policy import current_recall_policy, read_supplement
 from agent.memory.scope_tags import scope_tags_from_entity_scopes
 from agent.mind.cross_channel import recall_cross_channel
 from agent.mind.recall.scopes import extract_related_scopes, extract_scopes_from_anything
@@ -24,6 +24,7 @@ from core.log import log
 
 if TYPE_CHECKING:
     from agent.config import MindConfig
+    from agent.judgment.reply_effort import ReplyEffortPlan
     from agent.memory.embedding import Embedder
     from agent.memory.memory_store import MemoryStore
     from agent.messages import Everything
@@ -46,7 +47,7 @@ class Recollection:
 
     async def collect(
         self, conversation: list[dict], anything: Everything | None,
-        *, scope: str, adapter: str, lean: bool,
+        *, scope: str, adapter: str, lean: bool, reply_effort: ReplyEffortPlan | None = None,
     ) -> RecollectionInputs:
         """并发收集当前会话的记忆、技能、关联与摘要。
 
@@ -100,13 +101,17 @@ class Recollection:
 
         async def skills() -> None:
             planned_queries = await asyncio.shield(plan_ready) if policy.level == "deep" else []
-            result.skills = await match_skills(
-                self.skills, query, query_vec_task=vector_task, scope=scope, planned_queries=planned_queries,
-                deadline=deadline)
+            result.skills = await read_supplement(
+                match_skills(self.skills, query, query_vec_task=vector_task, scope=scope,
+                             planned_queries=planned_queries, deadline=deadline),
+                deadline, [], "技能匹配",
+            )
 
         async def relations() -> None:
             if self.retriever and not policy.tags and policy.level not in {"off", "tags"}:
-                result.relations = await self.retriever.load_relation_snippets(scopes)
+                result.relations = await read_supplement(
+                    self.retriever.load_relation_snippets(scopes), deadline, [], "关系网络",
+                )
 
         async def cross_channel() -> None:
             if policy.level == "deep":
@@ -141,8 +146,10 @@ class Recollection:
                 return
             try:
                 from agent.memory.anti_repeat import build_repeat_hint
-                result.repeat_hint = await build_repeat_hint(
-                    self.conversation_data.router.sqlite, scope_type=anything.scope_type, scope_id=anything.scope_id,
+                result.repeat_hint = await read_supplement(
+                    build_repeat_hint(self.conversation_data.router.sqlite, scope_type=anything.scope_type,
+                                      scope_id=anything.scope_id),
+                    deadline, "", "复读提示",
                 )
             except Exception as exc:
                 log(f"复读提示获取失败: {exc}", "DEBUG", tag="思维")
@@ -171,9 +178,9 @@ class Recollection:
             tags = scope_tags_from_entity_scopes(scopes)
             # 独立失败只损失当前块，结果按固定位置装配，不按返回顺序装配。
             blocks = await asyncio.gather(
-                self_profile(),
-                load_confirmed_block(store, visible_tags=tags),
-                load_verification_block(store, visible_tags=tags),
+                read_supplement(self_profile(), deadline, "", "自我画像"),
+                read_supplement(load_confirmed_block(store, visible_tags=tags), deadline, "", "已确认反思"),
+                read_supplement(load_verification_block(store, visible_tags=tags), deadline, "", "待核实反思"),
                 return_exceptions=True,
             )
             for block in blocks:
@@ -191,8 +198,10 @@ class Recollection:
                 vector_task = tasks.create_task(embed())
             if not lean:
                 from agent.memory.recall_routing import route_recall
+                if scope:
+                    tasks.create_task(repeat_hint())
                 policy, result.recall_notice = await route_recall(
-                    conversation, scope, summary=summary_task, deadline=deadline)
+                    conversation, scope, summary=summary_task, deadline=deadline, reply_effort=reply_effort)
             result.recall_level = policy.level
             if lean:
                 tasks.create_task(pins())
@@ -202,8 +211,6 @@ class Recollection:
                 tasks.create_task(relations())
                 tasks.create_task(cross_channel())
                 tasks.create_task(profile_blocks())
-                if scope:
-                    tasks.create_task(repeat_hint())
         return result
 
 

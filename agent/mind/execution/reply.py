@@ -8,6 +8,7 @@ import uuid
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from agent.judgment.reply_effort import ReplyEffortPlan
 from agent.mind.execution.loop import think_loop
 from agent.mind.execution.messages import (
     _consume_pending_for_scope,
@@ -24,6 +25,7 @@ from core.event_bus import (
     EVENT_BEFORE_REPLY,
     event_bus,
 )
+from core.log import log
 
 if TYPE_CHECKING:
     from agent.llm import ImageContent
@@ -111,6 +113,9 @@ async def reply_loop(
                     push_watermark = push_hub.current_seq(scope)
                 except Exception:
                     push_watermark = 0
+
+            effort = ReplyEffortPlan.resolve(mind.models.llm, getattr(anything, "reply_reasoning", None))
+
             async def prepare() -> tuple[List[Dict], List[Dict]]:
                 pending_media = mind.pfc.collect_media(scope=scope)
                 if pending_media:
@@ -118,7 +123,9 @@ async def reply_loop(
                     media_texts = await process_segments(pending_media, scope)
                     if media_texts:
                         await mind.conversation_data.append_context(anything, "\n".join(media_texts))
-                messages = await coordinator.prepare_recollection(mind, anything=anything)
+                messages = await coordinator.prepare_recollection(
+                    mind, anything=anything, reply_effort=effort if effort.automatic else None,
+                )
                 _, through_id = snapshot_watermark(messages)
                 with mind.pfc.collect_images(scope, through_id=through_id) as pending_images:
                     if images or pending_images or pending_media:
@@ -149,6 +156,11 @@ async def reply_loop(
             # 避免快照内消息在周期结束后另起周期导致重复回复
             if anything:
                 _consume_pending_for_scope(mind, anything, through_ts=snapshot_watermark(base_messages)[0])
+            options: dict[str, Any] = {"push_watermark": push_watermark} if push_watermark else {}
+            if effort.selected:
+                options["_reply_effort"] = effort.selected
+                source = "Jev" if effort.automatic else "会话"
+                log(f"回复思考选择 [{effort.selected.model_id}] 来源={source} 档位={effort.selected.effort}", "DEBUG", tag="模型")
             await think_loop(
                 mind,
                 mode=ThinkMode.REPLY,
@@ -160,7 +172,7 @@ async def reply_loop(
                 active_tools=active_tools,
                 anything=anything,
                 base_messages=base_messages,
-                options={"push_watermark": push_watermark} if push_watermark else None,
+                options=options or None,
                 adapter_key=adapter_key,
                 completion=completion,
                 activity=activity,

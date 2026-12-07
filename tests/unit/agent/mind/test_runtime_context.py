@@ -63,11 +63,16 @@ async def test_preparation_failure_is_observed_without_replacing_exception(monke
 async def test_reply_entry_applies_only_running_channel_recall_default(monkeypatch, running):
     from agent.channel.channel_types import ChannelStatus
     from agent.channel.reply_policy import ReplyPolicy
+    from agent.llm import LLMClient, LLMClientConfig
+    from agent.llm.reply_reasoning import ReplyPreference
     from agent.memory.recall_policy import RecallPolicy, current_recall_policy, default_recall_policy, has_recall_turn
     from agent.messages.everything import Everything
     from agent.mind.execution.reply import reply_loop
 
-    anything = Everything(adapter_key="game", uid=1, text_content="检查附近状态")
+    preference = ReplyPreference(model_id="demo", effort="off")
+    client = LLMClient(LLMClientConfig(name="demo", model="test", supports_reasoning=True,
+                                       thinking={"param": "thinking.type", "on": "enabled", "off": "disabled"}))
+    anything = Everything(adapter_key="game", uid=1, text_content="检查附近状态", reply_reasoning=preference)
     scope = anything.entity_scope
     policy = RecallPolicy(level="off", background=False)
     channel = SimpleNamespace(status=ChannelStatus.RUNNING if running else ChannelStatus.STOPPED,
@@ -81,11 +86,12 @@ async def test_reply_entry_applies_only_running_channel_recall_default(monkeypat
     async def execute(*args, **kwargs):
         assert current_recall_policy(scope) == expected
         assert kwargs["base_messages"] == [{"role": "system", "content": "固定前缀"}]
+        assert kwargs["options"] == {"_reply_effort": preference}
     loop = AsyncMock(side_effect=execute)
     monkeypatch.setattr("agent.mind.execution.reply.think_loop", loop)
     monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", collect)
     mind = SimpleNamespace(config=SimpleNamespace(max_tool_iterations=5),
-                           pfc=FakePFC(),
+                           models=SimpleNamespace(llm=client), pfc=FakePFC(),
                            tool_assembly=SimpleNamespace(get_active_tool_schemas=AsyncMock(return_value=[]),
                                                         clear_dynamic_tools=Mock()))
     await reply_loop(mind, anything, adapter_key="game")

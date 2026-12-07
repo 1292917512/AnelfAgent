@@ -231,8 +231,11 @@ async def _dispatch(
                 ))
                 return
             from services import ChatService
+            from services.chat import ReplyPreference
+            preference = frame.get("reply_reasoning")
             await ChatService().send_web_message(
                 message,
+                reply_reasoning=ReplyPreference.model_validate(preference) if preference is not None else None,
                 images=images if isinstance(images, list) else None,
                 files=files if isinstance(files, list) else None,
                 user_id=str(frame.get("user_id") or user_id),

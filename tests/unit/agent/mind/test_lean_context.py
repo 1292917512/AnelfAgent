@@ -401,6 +401,29 @@ async def test_context_reads_overlap_and_skills_only_wait_for_plan(monkeypatch, 
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_optional_relation_timeout_preserves_completed_local_evidence(monkeypatch) -> None:
+    from agent.memory.recall_policy import RecallPolicy
+
+    mind = _fake_mind()
+    closed = asyncio.Event()
+
+    async def stalled(scopes):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(recall_inputs, "get_config_float", lambda *args: 1.0)
+    monkeypatch.setattr("agent.memory.recall_routing.route_recall", AsyncMock(return_value=(RecallPolicy(), "")))
+    monkeypatch.setattr(recall_inputs, "recall_cross_channel", AsyncMock(return_value=[]))
+    monkeypatch.setattr(recall_inputs, "match_skills", AsyncMock(return_value=[{"content": "技能"}]))
+    mind.recollection.retriever.load_relation_snippets = stalled
+    mind.recollection.retriever.recall_split = AsyncMock(return_value=([], [{"content": "事实"}]))
+    result = await asyncio.wait_for(mind.recollection.collect([], None, scope="", adapter="", lean=False), 3)
+    assert closed.is_set() and result.relations == []
+    assert result.memories == [{"content": "事实"}] and result.skills == [{"content": "技能"}]
+
+
 @pytest.mark.parametrize("fail", [False, True])
 async def test_context_exit_drains_sibling_reads(monkeypatch, fail) -> None:
     mind = _fake_mind()

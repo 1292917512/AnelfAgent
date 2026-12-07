@@ -17,7 +17,7 @@ from .dated_recall import calendar_guide, calendar_window, include_calendar_sour
 from .evidence_sources import review_sources
 from .memory_types import MemorySearchResult
 from .recall_format import interval_guide
-from .recall_policy import RecallPolicy, lookup_focus, reference_note_dirs
+from .recall_policy import RecallPolicy, lookup_focus, read_supplement, reference_note_dirs
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 
 if TYPE_CHECKING:
@@ -72,8 +72,9 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
 
     async def load_profiles() -> None:
         nonlocal profiles
-        profiles = await retriever._load_entity_profiles(
-            [scope, *related_scopes], focus)
+        profiles = await read_supplement(
+            retriever._load_entity_profiles([scope, *related_scopes], focus), deadline, [], "实体画像",
+        )
 
     async def load_tags() -> None:
         entries = await store.search_by_tags(list(policy.tags), limit=k)

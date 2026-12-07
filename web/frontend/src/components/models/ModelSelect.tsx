@@ -6,7 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Brain, Check, ChevronsUpDown, Eye, Pin, Search, TriangleAlert, Wrench } from "lucide-react";
 import { modelsApi } from "@/lib/api";
-import { modelPrioritiesQuery } from "@/lib/model-queries";
+import { modelPrioritiesQuery, useRefreshModels } from "@/lib/model-queries";
 import type { ModelPriorityItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { QueryError } from "@/components/common/AsyncState";
@@ -18,6 +18,7 @@ export function usePriorities() {
 
 export function useModelPin() {
   const client = useQueryClient();
+  const refresh = useRefreshModels();
   return useMutation({
     mutationFn: async ({ modelType, modelId }: { modelType: string; modelId: string }) => {
       if (modelType === "chat") { await modelsApi.setDefault(modelId); return; }
@@ -25,7 +26,7 @@ export function useModelPin() {
       const rest = (priorities[modelType] ?? []).filter((item) => item.id !== modelId).map((item) => item.id);
       await modelsApi.setPriority(modelType, [modelId, ...rest]);
     },
-    onSuccess: () => client.invalidateQueries({ queryKey: ["priorities"] }),
+    onSuccess: refresh,
   });
 }
 
@@ -109,6 +110,7 @@ export function ModelSelect({
             <Command.Input aria-label={t("searchModels")} placeholder={t("searchModels")}
               className="h-11 min-w-0 flex-1 bg-transparent text-sm outline-none" />
           </div>
+          {!onChange && modelType === "chat" && <p className="px-3 py-2 text-xs text-muted">{t("globalChatModelHint")}</p>}
           {unavailable && <p className="px-3 py-2 text-xs text-warn">{t("unavailableHint", { model: value })}</p>}
           {query.error && <div className="p-2"><QueryError compact error={query.error} retry={() => void query.refetch()} /></div>}
           {query.isPending && <p role="status" className="p-4 text-sm text-muted">{tc("loading")}</p>}
@@ -119,7 +121,7 @@ export function ModelSelect({
               <Check size={14} className={!value ? "text-accent" : "opacity-0"} />{t("followDefault")}
             </Command.Item>}
             {items.map((item, index) => <Command.Item key={item.id} value={optionValue(item.id)}
-              disabled={pin.isPending} keywords={[item.id, item.model, item.provider_name]}
+              disabled={pin.isPending || (!onChange && modelType === "chat" && item.supports_tools === false)} keywords={[item.id, item.model, item.provider_name]}
               onSelect={() => select(item.id)}
               className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2.5 data-[selected=true]:bg-accent-subtle data-[disabled=true]:opacity-50">
               <Check size={14} className={selected?.id === item.id ? "shrink-0 text-accent" : "shrink-0 opacity-0"} />
@@ -133,7 +135,7 @@ export function ModelSelect({
           </Command.List>
         </Command>
         {allowPin && focused && <div className="shrink-0 border-t border-border p-2">
-          <Button className="w-full" size="sm" loading={pin.isPending} disabled={!!focusedDefault}
+          <Button className="w-full" size="sm" loading={pin.isPending} disabled={!!focusedDefault || (modelType === "chat" && focused.supports_tools === false)}
             title={focused.id} onClick={() => pin.mutate({ modelType, modelId: focused.id })}>
             <Pin size={13} /><span className="truncate">{t(focusedDefault ? "alreadyDefault" : "pinSelected", { model: focused.id })}</span>
           </Button>

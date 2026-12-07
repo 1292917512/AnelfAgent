@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from agent.llm.reply_reasoning import ReplyPreference
 from agent.messages import build_entity_scope
 from agent.messages.media import MediaMessage
 from core.log import log
@@ -198,6 +199,7 @@ class ChatService:
         chat_id: Optional[str] = None,
         adapter_key: str = "webui",
         message_id: str = "",
+        reply_reasoning: ReplyPreference | None = None,
     ) -> None:
         """通过 AgentApp 发送一条消息。
 
@@ -218,6 +220,7 @@ class ChatService:
             adapter_key=adapter_key,
             session_id=chat_id or "",
             message_id=message_id,
+            reply_reasoning=reply_reasoning,
         )
 
     async def send_web_message(
@@ -231,6 +234,7 @@ class ChatService:
         chat_id: Optional[str] = None,
         workspace_context: WorkspaceContext | None = None,
         message_id: str = "",
+        reply_reasoning: ReplyPreference | None = None,
     ) -> None:
         """组装并发送 WebUI 聊天消息（图片/文件附件 → ImageContent/MessageSegment）。"""
         from agent.channel.schemas import MessageSegment, SegmentType
@@ -308,6 +312,7 @@ class ChatService:
             chat_id=chat_id,
             adapter_key="webui",
             message_id=message_id,
+            reply_reasoning=reply_reasoning,
         )
 
     @staticmethod

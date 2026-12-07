@@ -15,6 +15,7 @@ from agent.memory.recall_policy import current_recall_policy
 from agent.messages import CharType
 
 if TYPE_CHECKING:
+    from agent.judgment.reply_effort import ReplyEffortPlan
     from agent.messages import Everything
     from agent.mind.mind import Mind
 
@@ -26,6 +27,7 @@ async def prepare_recollection(
         anything: Optional["Everything"] = None,
         *,
         lean: bool = False,
+        reply_effort: ReplyEffortPlan | None = None,
 ) -> List[Dict]:
     """按当前会话准备召回材料，交由上下文层组装。
 
@@ -44,6 +46,7 @@ async def prepare_recollection(
     current_adapter = getattr(anything, "adapter_key", "") or ""
     inputs = await mind.recollection.collect(
         conversation_list, anything, scope=entity_scope, adapter=current_adapter, lean=lean,
+        reply_effort=reply_effort,
     )
     if (not lean and anything and anything.char_type == CharType.USER and inputs.recall_level in {"fast", "deep"}
             and not current_recall_policy(entity_scope).tags):

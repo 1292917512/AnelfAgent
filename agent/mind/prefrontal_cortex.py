@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
+from agent.llm.reply_reasoning import ReplyPreference
 from agent.llm.types import ImageContent
 from agent.messages import EntityData, Everything, EverythingGroup, build_entity_scope
 from agent.mind.autonomous import MindTask, TaskType
@@ -74,6 +75,7 @@ class PendingSignal:
     to_me: bool = False
     kind: str = ""
     message_id: str = ""
+    reply_reasoning: ReplyPreference | None = None
     created_ts_ns: int = 0
     first_unread_ts_ns: int = 0
     last_addressed_ts_ns: int = 0
@@ -423,6 +425,7 @@ class PrefrontalCortex:
         previous = self._pending_signals.get(scope)
         signal = PendingSignal(
             message_id=anything.adapter_message_id,
+            reply_reasoning=anything.reply_reasoning,
             created_ts_ns=anything.created_ts_ns,
             preview=preview,
             adapter_key=adapter_key,
@@ -438,6 +441,7 @@ class PrefrontalCortex:
                                           anything.created_ts_ns)
             if anything.created_ts_ns < previous.created_ts_ns:
                 signal.message_id = previous.message_id
+                signal.reply_reasoning = previous.reply_reasoning
                 signal.created_ts_ns = previous.created_ts_ns
                 signal.preview = previous.preview
                 signal.to_me = previous.to_me
@@ -735,6 +739,7 @@ class PrefrontalCortex:
             if kind:
                 signal.to_me = False
                 signal.message_id = ""
+                signal.reply_reasoning = None
             self._pending_signals[scope] = signal
 
     # ==================================================================

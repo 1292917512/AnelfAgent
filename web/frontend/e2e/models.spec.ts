@@ -345,6 +345,36 @@ for (const browseFirst of [true, false]) test(`remote model cache stays consiste
   await expect(page.getByText("other-model", { exact: true })).toBeVisible();
 });
 
+test("model editor offers only verified effort levels and saves the Jev preference", async ({ page }) => {
+  const levels = ["off"];
+  await page.route("**/api/models/providers/demo/models", (route) => route.fulfill({ json: [
+    { ...model, supports_reasoning: true, reasoning_testable: true, reasoning_levels: levels },
+  ] }));
+  await page.route("**/api/models/test-reasoning", (route) => {
+    expect(route.request().postDataJSON()).toEqual({ model_id: model.id, effort: "low" });
+    levels.push("low");
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.goto("/webui/models");
+  await page.getByRole("button", { name: /Demo provider/ }).click();
+  await page.getByRole("button", { name: /^demo-model/ }).click();
+  await page.getByRole("button", { name: "Edit", exact: true }).last().click();
+  const editor = page.getByRole("dialog", { name: /Edit Model Config/ });
+  const level = editor.getByRole("combobox", { name: "Thinking Level", exact: true });
+  const auto = editor.getByRole("switch", { name: "Adjust with Jev" });
+  await expect(level).toHaveValue("");
+  await expect(level.locator('option[value="low"]')).toHaveCount(0);
+  await expect(auto).toBeDisabled();
+  await editor.getByRole("button", { name: "Test level" }).click();
+  await expect(editor.getByText("The endpoint accepted low and returned text.")).toBeVisible();
+  await expect(level).toHaveValue("");
+  await level.selectOption("low");
+  await auto.click();
+  const request = page.waitForRequest((req) => req.url().endsWith("/models/config/model?model_id=demo-model") && req.method() === "PUT");
+  await editor.getByRole("button", { name: "Save", exact: true }).click();
+  expect((await request).postDataJSON()).toMatchObject({ reasoning_effort: "low", reply_reasoning_auto: true });
+});
+
 test("GLM editing preserves its contract without depending on remote discovery", async ({ page }, testInfo) => {
   const thinking = { param: "reasoning_effort", map: { low: "low", medium: "high", high: "high", xhigh: "max", max: "max" }, off: "low" };
   const glm: ModelConfig = { ...model, model: "glm-5.3", context_window: 1000000,

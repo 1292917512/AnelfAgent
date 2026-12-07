@@ -6,8 +6,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from agent.llm.protocol import CHAT_PROTOCOLS, ChatProtocol
+from agent.llm.protocol import CHAT_PROTOCOLS, ChatProtocol, resolve_chat_protocol
 from agent.llm.reasoning import normalize_effort, parse_thinking_spec
+from agent.llm.url_utils import infer_chat_protocol
 from core.log import log
 from core.network import ProxyMode
 
@@ -211,6 +212,8 @@ class LLMClientConfig:
     # 每模型专属思考等级（off/minimal/low/medium/high/xhigh/max）；
     # 空=不主动下发，由调用方（任务/心跳/会话参数）按次注入。非法值在 __post_init__ 归一为 ""
     reasoning_effort: str = ""
+    reply_reasoning_auto: bool = False
+    reasoning_checks: dict[str, list[str]] = field(default_factory=dict)
     # 思考下发契约（供应商无关声明）：本模型如何把思考档位填进请求体。
     # {"param": "reasoning_effort"|"thinking.type", "map": {...档位映射},
     #  "on": "...开关型开启值", "off": "...关闭值"}；空 dict = 走通用透传。
@@ -312,12 +315,17 @@ class LLMClientConfig:
                 "WARNING", tag="模型",
             )
         self.reasoning_effort = normalized_effort
+        checks = self.reasoning_checks
+        self.reasoning_checks = {
+            key: [level for level in levels if isinstance(level, str)]
+            for key, levels in checks.items() if isinstance(key, str) and isinstance(levels, list)
+        } if isinstance(checks, dict) else {}
         if not isinstance(self.thinking, dict):
             raise ValueError("thinking 必须是对象")
         if self.thinking and parse_thinking_spec(self.thinking) is None:
             log(
                 f"模型 [{self.name}] 的 thinking 契约无效（param 需为 "
-                f"reasoning_effort / thinking.type），已忽略并走通用透传",
+                f"reasoning_effort / thinking.type / enable_thinking），已忽略并走通用透传",
                 "WARNING", tag="模型",
             )
             self.thinking = {}
@@ -329,6 +337,12 @@ class LLMClientConfig:
         collisions = _RESERVED_REQUEST_PARAMS.intersection(self.request_params)
         if collisions:
             raise ValueError(f"request_params 不允许覆盖保留参数: {sorted(collisions)}")
+
+    @property
+    def resolved_chat_protocol(self) -> ChatProtocol:
+        """显式端点路径优先于配置推断。"""
+        inferred = infer_chat_protocol(self.base_url)
+        return ChatProtocol(inferred) if inferred else resolve_chat_protocol(self.chat_protocol, api_type=self.api_type)
 
     def _thinking_uses_adaptive(self) -> bool:
         """思考契约的任一原生值是否声明了 adaptive。"""
@@ -498,6 +512,10 @@ class LLMClientConfig:
             d["extra_params"] = self.extra_params
         if self.extra_headers:
             d["extra_headers"] = self.extra_headers
+        if self.reply_reasoning_auto:
+            d["reply_reasoning_auto"] = True
+        if self.reasoning_checks:
+            d["reasoning_checks"] = self.reasoning_checks
         if self.reasoning_effort:
             d["reasoning_effort"] = self.reasoning_effort
         if self.thinking:

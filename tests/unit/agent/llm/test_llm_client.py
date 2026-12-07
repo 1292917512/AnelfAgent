@@ -650,9 +650,10 @@ def test_supports_forced_tool_choice_serialization() -> None:
 
 
 def test_per_model_reasoning_effort_used_when_caller_omits() -> None:
-    """调用方未传 effort 时回落每模型专属等级（无契约走通用透传）。"""
+    """调用方未传 effort 时回落当前协议可用的模型专属等级。"""
     client = LLMClient(LLMClientConfig(
         model="o3", supports_reasoning=True, reasoning_effort="low",
+        thinking={"param": "reasoning_effort", "map": {"low": "low"}},
     ))
     kwargs = client._build_kwargs([{"role": "user", "content": "hi"}])
     assert kwargs["extra_body"]["reasoning_effort"] == "low"

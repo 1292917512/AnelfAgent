@@ -68,6 +68,67 @@ async def test_semantic_routing_only_reduces_recall_at_high_confidence(monkeypat
     assert "工具回执" not in str(judge.await_args.args[0])
 
 
+@pytest.mark.parametrize(("choice", "p", "history", "expected"), [
+    ("simple", 0.99, 0.02, "low"), ("simple", 0.94, 0.02, None), ("simple", 0.99, 0.98, None),
+    ("complex", 0.95, 0.98, "high"), ("normal", 1, 0.02, None), ("uncertain", 1, 0.02, None),
+])
+async def test_reply_effort_shares_one_native_judgment_and_preserves_recall(monkeypatch, choice, p, history, expected):
+    from agent.judgment import ChoiceAnswer, JudgmentReport, JudgmentSource, NoulAnswer
+    from agent.judgment.reply_effort import ReplyEffortPlan
+    from agent.memory import recall_routing as routing
+    from agent.messages import build_entity_scope
+
+    plan = ReplyEffortPlan("demo", ("off", "low", "high"))
+    probs = {k: 0.0 for k in plan.question().criteria}
+    probs["uncertain"], probs[choice] = 1 - p, p
+    answer = ChoiceAnswer(choice=choice, probabilities=probs, confidence=p)
+    report = JudgmentReport(source=JudgmentSource.TYPESAFE, answers={
+        "grounded": NoulAnswer(noul=.99), "history": NoulAnswer(noul=history),
+        "relations": NoulAnswer(noul=.01), "reply_effort": answer,
+    })
+    judge = AsyncMock(return_value=report)
+    monkeypatch.setattr(routing, "load_config", lambda: SimpleNamespace(
+        enabled=True, native_configured=True, timeout=10, model="native"))
+    monkeypatch.setattr(routing, "get_judgment_engine", lambda: SimpleNamespace(judge=judge))
+    scope = build_entity_scope("user", "webui", "demo")
+    async with recall_turn(scope):
+        policy, _ = await routing.route_recall([{"role": "user", "content": "test"}], scope, reply_effort=plan)
+    assert policy.level == ("fast" if history > .9 else "off")
+    assert (plan.selected.effort if plan.selected else None) == expected
+    judge.assert_awaited_once()
+    assert judge.await_args.kwargs["native_only"]
+    assert {"reply_effort", "history", "grounded", "relations"} <= judge.await_args.args[1].keys()
+
+
+async def test_incomplete_user_input_cannot_reduce_recall_or_effort(monkeypatch):
+    from agent.judgment import ChoiceAnswer, JudgmentReport, JudgmentSource, NoulAnswer
+    from agent.judgment.reply_effort import ReplyEffortPlan
+    from agent.memory import recall_routing as routing
+    from agent.messages import build_entity_scope
+
+    scope = build_entity_scope("user", "webui", "truncated")
+    plan = ReplyEffortPlan("demo", ("off", "low", "high"))
+    answer = ChoiceAnswer(choice="simple", confidence=1, probabilities={
+        "simple": 1, "complex": 0, "normal": 0, "uncertain": 0})
+    judge = AsyncMock(return_value=JudgmentReport(source=JudgmentSource.TYPESAFE, answers={
+        "grounded": NoulAnswer(noul=1), "history": NoulAnswer(noul=0),
+        "relations": NoulAnswer(noul=0), "reply_effort": answer,
+    }))
+    monkeypatch.setattr(routing, "load_config", lambda: SimpleNamespace(
+        enabled=True, native_configured=True, timeout=10, model="native"))
+    monkeypatch.setattr(routing, "get_judgment_engine", lambda: SimpleNamespace(judge=judge))
+    async with recall_turn(scope):
+        policy, _ = await routing.route_recall([{"role": "user", "content": "hello " * 1000}], scope, reply_effort=plan)
+        assert policy.level == "deep" and plan.selected is None
+        assert judge.await_args.args[0]["conversation"][-1]["truncated"]
+    explicit = RecallPolicy(level="tags", tags=("topic:one",))
+    async with recall_turn(scope, explicit):
+        policy, _ = await routing.route_recall([{"role": "user", "content": "hello"}], scope, reply_effort=plan)
+        assert policy == explicit
+        assert set(judge.await_args.args[1]) == {"reply_effort"}
+        assert plan.selected and plan.selected.effort == "low"
+
+
 async def test_evidence_intent_is_local_to_an_automatic_deep_turn(monkeypatch):
     from agent.judgment import JudgmentReport, JudgmentSource, NoulAnswer
     from agent.memory import recall_routing as routing

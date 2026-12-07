@@ -24,6 +24,7 @@ from core.log import log
 
 if TYPE_CHECKING:
     from agent.mind.mind import Mind
+    from agent.mind.prefrontal_cortex import PendingSignal
 
 
 async def execute_decision(mind: Mind, decision: Decision) -> bool:
@@ -408,7 +409,7 @@ def _coerce_base_id(base_id: str) -> Union[int, str]:
         return base_id
 
 
-def _build_target_message(scope: str, *, trace_message_id: str = "", input_preview: str = "") -> Everything:
+def _build_target_message(scope: str, signal: PendingSignal | None = None) -> Everything:
     """按规范 scope 构造投递目标消息（uid/group_id 取 base id，携带频道与子会话）。"""
     scope_type, adapter, base_id, session_id = parse_entity_scope(scope)
     target_id = _coerce_base_id(base_id)
@@ -416,8 +417,10 @@ def _build_target_message(scope: str, *, trace_message_id: str = "", input_previ
         message: Everything = MessageAssistantGroup(group_id=target_id, adapter_key=adapter, session_id=session_id)
     else:
         message = MessageAssistant(uid=target_id, adapter_key=adapter, session_id=session_id)
-    message._trace_message_id = trace_message_id
-    message._trace_input_preview = input_preview
+    if signal:
+        message._trace_message_id = signal.message_id
+        message._trace_input_preview = signal.preview
+        message.reply_reasoning = signal.reply_reasoning
     return message
 
 
@@ -442,8 +445,7 @@ def resolve_reply_target(mind: Mind, target: str) -> Optional[Everything]:
     signal = mind.pfc.get_pending_signal(scope)
     if not mind.pfc.consume_scope_task(scope):
         return None
-    return _build_target_message(scope, trace_message_id=signal.message_id if signal else "",
-                                 input_preview=signal.preview if signal else "")
+    return _build_target_message(scope, signal)
 
 
 async def pop_next_reply_target(mind: Mind) -> Optional[Everything]:
@@ -466,6 +468,5 @@ async def pop_next_reply_target(mind: Mind) -> Optional[Everything]:
         # 按 scope 精确消费（含未读计数/预览清理），不依赖队首位置
         signal = mind.pfc.get_pending_signal(scope)
         mind.pfc.consume_scope_task(scope)
-        return _build_target_message(scope, trace_message_id=signal.message_id if signal else "",
-                                     input_preview=signal.preview if signal else "")
+        return _build_target_message(scope, signal)
     return None

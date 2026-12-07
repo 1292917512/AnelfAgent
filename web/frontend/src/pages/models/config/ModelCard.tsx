@@ -1,9 +1,10 @@
 import { useTranslation } from "react-i18next";
-import { ChevronDown, ChevronRight, Copy, Pencil, Scan, TextCursorInput, Trash2, Wand2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, Pencil, Pin, Scan, TextCursorInput, Trash2, Wand2 } from "lucide-react";
 import type { ModelConfig } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui";
 import { ModelBadges } from "./shared";
+import { useModelPin } from "@/components/models/ModelSelect";
 
 /** 单个模型卡片：头部徽标 + 展开只读摘要；编辑在 ModelEditorDialog 中进行 */
 export function ModelCard({
@@ -35,6 +36,7 @@ export function ModelCard({
 }) {
   const { t } = useTranslation(["models", "common"]);
 
+  const pin = useModelPin();
   const details: Array<[string, string]> = [
     [t("modelFields.context_window"), model.context_window ? String(model.context_window) : "—"],
     [t("modelFields.max_tokens"), model.max_tokens != null ? String(model.max_tokens) : "—"],
@@ -43,7 +45,7 @@ export function ModelCard({
     [
       t("reasoningEffort"),
       model.supports_reasoning
-        ? model.reasoning_effort
+        ? model.reply_reasoning_auto ? t("effortAuto") : model.reasoning_effort
           ? t(`effort${model.reasoning_effort.charAt(0).toUpperCase()}${model.reasoning_effort.slice(1)}`)
           : "—"
         : "—",
@@ -92,6 +94,11 @@ export function ModelCard({
             <Button variant="primary" size="sm" disabled={disabled} onClick={onEdit}>
               <Pencil size={12} /> {t("common:edit")}
             </Button>
+            {model.model_types.includes("chat") && model.supports_tools && model.enabled &&
+              <Button variant="secondary" size="sm" disabled={disabled || model.is_default} loading={pin.isPending}
+                onClick={() => pin.mutate({ modelType: "chat", modelId: model.id })}>
+                <Pin size={12} />{t(model.is_default ? "defaultModel" : "setChatDefault")}
+              </Button>}
             <Button variant="secondary" size="sm" disabled={disabled} onClick={onRename}>
               <TextCursorInput size={14} /> {t("renameModel")}
             </Button>

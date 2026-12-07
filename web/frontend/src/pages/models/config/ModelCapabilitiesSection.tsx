@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import type { ModelConfig } from "@/lib/types";
 import { Select, Switch } from "@/components/ui";
-import { ReasoningEffortOptions, highestContractEffort } from "@/components/common/ReasoningEffortSelect";
+import { ReasoningDefaults } from "@/components/models/ReasoningDefaults";
 import { MediaProtocolField, ModelTypeField } from "./ModelRoutingFields";
 import { JsonSection } from "./ModelJsonSection";
 import type { ModelEditorState } from "./useModelEditor";
@@ -53,14 +53,11 @@ export function ModelCapabilitiesSection({ model, editor }: { model: ModelConfig
           <p className="mt-1 text-xs leading-relaxed text-muted">{t("effortHint")}</p>
         </div>
         <Switch label={t("deepThinking")} checked={draft.supports_reasoning ?? false} onChange={(supports_reasoning) => {
-          let thinking: unknown = model.thinking;
-          try { thinking = JSON.parse(jsonDrafts.thinking); } catch { /* Use the saved contract until the draft is valid. */ }
-          patch({ supports_reasoning, ...(supports_reasoning && !draft.reasoning_effort ? { reasoning_effort: highestContractEffort(thinking) } : {}) });
+          patch({ supports_reasoning, ...(!supports_reasoning ? { reasoning_effort: "", reply_reasoning_auto: false } : {}) });
         }} />
       </div>
       {(draft.supports_reasoning || jsonEnabled.thinking) && <div className="mt-4 space-y-3">
-        {draft.supports_reasoning && <Select className="w-full" aria-label={t("reasoningEffort")} value={draft.reasoning_effort ?? ""}
-          onChange={(event) => patch({ reasoning_effort: event.target.value })}><ReasoningEffortOptions t={t} /></Select>}
+        {draft.supports_reasoning && <ReasoningDefaults model={model} value={draft} onChange={patch} saved={!editor.dirty} />}
         {draft.chat_protocol === "responses" && <p className="text-xs leading-relaxed text-muted">{t("responsesThinkingHint")}</p>}
         <JsonSection label={t("modelFields.thinking")} hint={t("modelFields.thinkingHint")}
           enabled={jsonEnabled.thinking} onEnabledChange={(value) => setJsonEnabled((prev) => ({ ...prev, thinking: value }))}

@@ -130,6 +130,8 @@ class ModelService:
             return None
         cfg = client.config
         d = cfg.to_model_dict()
+        d.pop("reasoning_checks", None)
+        d.update(client.reply_efforts.fields())
         d["media_protocol"] = cfg.effective_media_protocol
         d["provider_id"] = cfg.provider_id
         d["base_url"] = cfg.base_url
@@ -146,6 +148,9 @@ class ModelService:
 
     def set_provider_model_order(self, provider_id: str, expected: list[str], model_ids: list[str]) -> bool:
         return self._manager().set_provider_model_order(provider_id, expected, model_ids)
+
+    async def verify_reply_effort(self, model_id: str, effort: str) -> None:
+        await self._manager().verify_reply_effort(model_id, effort)
 
     def update_model(self, model_id: str, **kwargs: Any) -> bool:
         return self._manager().update_model(model_id, **kwargs)

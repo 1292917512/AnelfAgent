@@ -7,11 +7,13 @@ Token 影响：关闭/标签/快速档减少自动检索，手动 recall 不受�
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import AsyncIterator, Iterator, Literal
+from typing import AsyncIterator, Iterator, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -20,6 +22,17 @@ from core.log import log
 
 RecallLevel = Literal["off", "tags", "fast", "deep"]
 LookupFocus = Literal["cue", "attribute"]
+_T = TypeVar("_T")
+
+
+async def read_supplement(read: Awaitable[_T], deadline: float | None, default: _T, label: str) -> _T:
+    """独立限制可选材料的等待时间，保留兄弟任务已找到的证据，外部取消仍向上传播。"""
+    try:
+        async with asyncio.timeout_at(deadline):
+            return await read
+    except TimeoutError:
+        log(f"召回补充超时，保留已获取的材料（{label}）", "DEBUG", tag="记忆")
+        return default
 
 
 class RecallPolicy(BaseModel):

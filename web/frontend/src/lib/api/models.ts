@@ -19,6 +19,7 @@ import type {
   SubAgentFacets,
   SubAgentProfile,
   TestChatResult,
+  ReasoningEffort,
   UpdateModelConfig,
   UpdateProviderConfig,
 } from "@/lib/types";
@@ -64,6 +65,8 @@ export const modelsApi = {
     api.put(`/models/${encodeURIComponent(modelId)}/priority-move/${encodeURIComponent(modelType)}`, { direction }),
   test: (baseUrl: string, apiKey: string, providerId = "", apiType = "openai", proxyMode: ProxyMode = "system") =>
     api.post("/models/test", { base_url: baseUrl, api_key: apiKey, provider_id: providerId, api_type: apiType, proxy_mode: proxyMode }),
+  testReasoning: (modelId: string, effort: ReasoningEffort) =>
+    api.post<{ ok: boolean; error?: string }>("/models/test-reasoning", { model_id: modelId, effort }, { errorFeedback: "local", timeout: 35000 }),
   /** 真实链路对话测试（保存并测试）：draft 为编辑中的模型草稿 */
   testChat: (providerId: string, modelId = "", draft?: UpdateModelConfig) =>
     api.post<TestChatResult>("/models/test-chat", {

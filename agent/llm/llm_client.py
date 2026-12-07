@@ -55,7 +55,7 @@ from agent.llm.config import (
     ModelType,
 )
 from agent.llm.network import ModelHTTPClient, ModelHTTPHandler, model_network, network_stream
-from agent.llm.protocol import ChatProtocol, is_native_responses_provider, resolve_chat_protocol
+from agent.llm.protocol import ChatProtocol, is_native_responses_provider
 from agent.llm.reasoning import (
     CANONICAL_EFFORTS,
     normalize_effort,
@@ -64,6 +64,7 @@ from agent.llm.reasoning import (
     set_nested_field,
     to_litellm_effort,
 )
+from agent.llm.reply_reasoning import EffortChoices, ReplyPreference, effort_choices
 from agent.llm.request_observation import RequestObservation
 from agent.llm.resilience.classifier import ErrorCategory, classify_llm_error
 from agent.llm.types import (
@@ -73,7 +74,7 @@ from agent.llm.types import (
     TextCompletionResult,
     VideoContent,
 )
-from agent.llm.url_utils import infer_chat_protocol, join_endpoint, split_endpoint_suffix
+from agent.llm.url_utils import join_endpoint, split_endpoint_suffix
 from core.entity import BaseEntity, EntityType
 from core.log import debug, info, log
 
@@ -520,7 +521,7 @@ class LLMClient(BaseEntity):
         if cache_key:
             kwargs["prompt_cache_key"] = cache_key
 
-        if effort or self.config.thinking:
+        if self.config.supports_reasoning and (effort or self.config.thinking):
             # 有 effort 或声明了 thinking 契约都应用：effort 为空时开关型契约
             # 用 on 值（恒开模型），有档位契约无档可填则跳过
             self._apply_thinking_payload(effort, kwargs)
@@ -584,7 +585,9 @@ class LLMClient(BaseEntity):
             set_nested_field(extra, dotted, value)
             kwargs["extra_body"] = extra
 
-    def _resolve_effort(self, params: Dict[str, Any]) -> Optional[str]:
+    def _resolve_effort(
+        self, params: Dict[str, Any], protocol: ChatProtocol = ChatProtocol.CHAT_COMPLETIONS,
+    ) -> Optional[str]:
         """解析本次调用的规范思考等级，并弹出 params 中的 reasoning_effort。
 
         优先级：调用方 options > 每模型专属配置（config.reasoning_effort）；
@@ -593,12 +596,20 @@ class LLMClient(BaseEntity):
         返回 None 表示本次不下发 effort；调用方显式传入非法值抛 ValueError。
         """
         raw = params.pop("reasoning_effort", None)
+        pref = params.pop("_reply_effort", None)
+        # 模型故障转移或协议切换后，必须按实际出站目标重新校验。
+        if (isinstance(pref, ReplyPreference) and pref.model_id == self.config.name
+                and pref.effort in effort_choices(self.config, protocol).levels):
+            raw = pref.effort
         if raw is not None:
             effort = normalize_effort(raw)
             if not effort and str(raw).strip():
                 raise ValueError(f"无效的 reasoning_effort: {raw}")
         else:
             effort = self.config.reasoning_effort
+            # 旧配置保留原档位，无协约或换协议后须先在当前端点确认。
+            if effort and effort not in effort_choices(self.config, protocol).levels:
+                return None
         if not effort:
             return None
         if not self.config.supports_reasoning:
@@ -830,13 +841,15 @@ class LLMClient(BaseEntity):
         base_url 显式携带端点路径时（.../responses、.../chat/completions），
         URL 是端点形态的事实真相，优先于配置推断。
         """
-        inferred = infer_chat_protocol(self.config.base_url)
-        if inferred:
-            return ChatProtocol(inferred)
-        return resolve_chat_protocol(
-            self.config.chat_protocol,
-            api_type=self.config.api_type,
-        )
+        return self.config.resolved_chat_protocol
+
+    @property
+    def active_chat_protocol(self) -> ChatProtocol:
+        return ChatProtocol.CHAT_COMPLETIONS if self._responses_native_blocked else self.resolved_chat_protocol
+
+    @property
+    def reply_efforts(self) -> EffortChoices:
+        return effort_choices(self.config, self.active_chat_protocol)
 
     def responses_client(self) -> Any:
         """构建绑定当前配置的 ResponsesClient。"""
@@ -898,7 +911,7 @@ class LLMClient(BaseEntity):
         adapted = self._adapt_messages(messages)
         instructions, input_payload = messages_to_responses_input(adapted)
         params = self._gen_params(options)
-        effort = self._resolve_effort(params)
+        effort = self._resolve_effort(params, ChatProtocol.RESPONSES)
         # 已学习到的端点输出上限：与 chat_completions 路径一致地钳制
         max_output_tokens = params.get("max_tokens")
         if max_output_tokens and self._learned_output_cap:
@@ -1082,10 +1095,7 @@ class LLMClient(BaseEntity):
             request_observer: RequestObservation | None = None,
     ) -> ChatResult:
         """非流式聊天补全（通过 litellm 统一路由）。"""
-        if (
-            self.resolved_chat_protocol == ChatProtocol.RESPONSES
-            and not self._responses_native_blocked
-        ):
+        if self.active_chat_protocol == ChatProtocol.RESPONSES:
             try:
                 return await self._chat_via_responses(
                     messages,
@@ -1127,10 +1137,7 @@ class LLMClient(BaseEntity):
         usage 仅在最终 chunk（finish chunk 或无 choices 的 usage-only chunk）输出。
         chat_protocol=responses 时分发到 Responses 流式实现。
         """
-        if (
-            self.resolved_chat_protocol == ChatProtocol.RESPONSES
-            and not self._responses_native_blocked
-        ):
+        if self.active_chat_protocol == ChatProtocol.RESPONSES:
             yielded_any = False
             try:
                 async for delta in self._chat_stream_via_responses(
@@ -1523,6 +1530,8 @@ class LLMClient(BaseEntity):
             for k, v in original.items():
                 setattr(self.config, k, v)
             raise
+        if original.keys() <= {"reasoning_effort", "reply_reasoning_auto", "reasoning_checks"}:
+            return
         # 端点学习状态随配置重置：换模型/换端点后旧限制（max_tokens 上限、
         # 强制 tool_choice 不支持、参数拒收、Responses 回退）不应继续钳制新配置
         self._learned_output_cap = None

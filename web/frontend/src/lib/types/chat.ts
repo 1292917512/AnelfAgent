@@ -2,6 +2,7 @@ export type StreamStatus = "stopped" | "connecting" | "connected" | "reconnectin
 
 import type { DelegationRuntimeProgress, PlanStepStatus } from "./plan";
 import type { JsonObject } from "./json";
+import type { ReasoningEffort } from "./config";
 
 export interface ChatExtension {
   type: string;
@@ -96,7 +97,13 @@ export interface ChatStreamingDiff {
   binary?: boolean;
 }
 
+export interface ReplyPreference {
+  model_id: string;
+  effort: ReasoningEffort | "model" | "auto";
+}
+
 export interface ChatBucket {
+  replyEfforts?: Record<string, ReplyPreference["effort"] | undefined>;
   interruptPending?: boolean;
   contextUsage?: ContextUsage;
   workspaceContextEnabled: boolean;

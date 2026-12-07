@@ -23,7 +23,7 @@ import { toast } from "./toast-store";
 import { apiErrorMessage } from "@/lib/api/client";
 import { chatApi, workspaceApi } from "@/lib/api";
 import i18n from "@/i18n";
-import type { ChatBucket, ChatMeta, PendingFile, StreamStatus } from "@/lib/types";
+import type { ChatBucket, ChatMeta, PendingFile, ReplyPreference, StreamStatus } from "@/lib/types";
 import {
   DEFAULT_CHAT_ID,
   armSendWatchdog,
@@ -78,7 +78,8 @@ interface ChatState {
   copyMessageToDraft: (cid: string) => void;
   setWorkspaceContextEnabled: (chatId: string, enabled: boolean) => void;
   setInputDraft: (chatId: string, text: string) => void;
-  send: (text: string, userName: string) => Promise<boolean>;
+  setReplyEffort: (chatId: string, modelId: string, effort?: ReplyPreference["effort"]) => void;
+  send: (text: string, userName: string, reasoning?: ReplyPreference) => Promise<boolean>;
   interrupt: () => Promise<void>;
   /** 加载该会话生效中的换向折叠段 */
   loadFolds: (chatId?: string) => Promise<void>;
@@ -480,7 +481,11 @@ export const useChatStore = create<ChatState>((set, get) => {
       if (get().buckets[chatId]) updateBucket(chatId, () => ({ inputDraft }));
     },
 
-    send: async (text, userName) => {
+    setReplyEffort: (chatId, modelId, effort) => {
+      updateBucket(chatId, (b) => ({ replyEfforts: { ...b.replyEfforts, [modelId]: effort } }));
+    },
+
+    send: async (text, userName, reasoning) => {
       const chatId = get().activeChatId;
       const bucket = get().buckets[chatId] ?? emptyBucket();
       if (bucket.submitting) return false;
@@ -547,6 +552,7 @@ export const useChatStore = create<ChatState>((set, get) => {
           chatId === DEFAULT_CHAT_ID ? undefined : chatId,
           bucket.workspaceContextEnabled ? captureWorkspaceContext() : undefined,
           messageId,
+          ...(reasoning ? [reasoning] as const : []),
         );
         if (get().buckets[chatId]) updateBucket(chatId, (current) => ({
           inputDraft: current.inputDraft === text ? "" : current.inputDraft,

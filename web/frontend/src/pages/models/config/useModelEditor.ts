@@ -3,7 +3,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { modelsApi } from "@/lib/api";
 import type { ModelConfig, ProviderConfig, TestChatResult, UpdateModelConfig } from "@/lib/types";
-import { highestContractEffort } from "@/components/common/ReasoningEffortSelect";
 import { parseBuiltinTools, parseHeaders, parseJsonObject, validateModelFields, type ModelFieldErrors } from "./model-editor-data";
 import { remoteModelsQuery } from "./remote-models-query";
 
@@ -26,9 +25,8 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
     supports_tools: model.supports_tools,
     supports_forced_tool_choice: model.supports_forced_tool_choice,
     supports_reasoning: model.supports_reasoning,
-    reasoning_effort: model.supports_reasoning
-      ? model.reasoning_effort || highestContractEffort(model.thinking)
-      : model.reasoning_effort ?? "",
+    reasoning_effort: model.reasoning_effort ?? "",
+    reply_reasoning_auto: model.reply_reasoning_auto ?? false,
     model_types: model.model_types,
     media_protocol_override: model.media_protocol_override ?? null,
     enabled: model.enabled,

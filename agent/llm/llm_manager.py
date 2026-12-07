@@ -42,6 +42,8 @@ from agent.llm.llm_client import (
     LLMNotConfiguredError,
     ModelType,
 )
+from agent.llm.reasoning import CANONICAL_EFFORTS
+from agent.llm.reply_reasoning import endpoint_key, validate_reply_defaults, verify_effort
 from agent.llm.request_observation import RequestObservation, observation_kwargs
 from agent.llm.types import ChatResult
 from core.entity import BaseEntity, EntityType
@@ -1250,6 +1252,8 @@ class LLMManager(BaseEntity):
         if "media_protocol" in kwargs:
             kwargs.setdefault("media_protocol_override", kwargs.pop("media_protocol"))
         cfg = LLMClientConfig.from_provider(prov, model_id, {**kwargs, "model": model})
+        if persist_new:
+            validate_reply_defaults(cfg)
         return self._install_model(cfg, old_types, persist_new=persist_new)
 
     def _install_model(
@@ -1397,6 +1401,26 @@ class LLMManager(BaseEntity):
             chat_prio = self._type_priorities.get("chat", [])
             self._default_chat = chat_prio[0] if chat_prio else ""
 
+    async def verify_reply_effort(self, model_id: str, effort: str) -> None:
+        client = self.get_enabled_client(model_id)
+        if client is None or "chat" not in client.config.model_types:
+            raise ValueError("请选择已启用的对话模型")
+        key = await verify_effort(client, effort)
+        self._remember_effort(model_id, key, effort)
+
+    @_config_write
+    def _remember_effort(self, model_id: str, key: str, effort: str) -> None:
+        """慢请求在锁外执行，落盘前重新检查连接并合并并发验证。"""
+        client = self.get_enabled_client(model_id)
+        if (client is None or not client.reply_efforts.testable
+                or endpoint_key(client.config, client.active_chat_protocol) != key):
+            raise ValueError("测试期间模型配置已变化，请重新验证")
+        verified = {*client.reply_efforts.levels, effort}
+        checks = {key: [level for level in CANONICAL_EFFORTS if level in verified]}
+        desired = replace(client.config, reasoning_checks=checks)
+        self._write_config(self._config_document(self._sub_agents, updated_model=desired))
+        client.config.reasoning_checks = checks
+
     @_config_write
     def update_model(self, model_id: str, **kwargs: Any) -> bool:
         client = self._clients.get(model_id)
@@ -1406,10 +1430,13 @@ class LLMManager(BaseEntity):
         if "media_protocol" in kwargs:
             kwargs.setdefault("media_protocol_override", kwargs.pop("media_protocol"))
         allowed = set(LLMClientConfig.__dataclass_fields__) - {
-            "name", "provider_id", "base_url", "api_key", "api_type", "proxy_mode",
+            "name", "provider_id", "base_url", "api_key", "api_type", "proxy_mode", "reasoning_checks",
         }
         changes = {k: v for k, v in kwargs.items() if k in allowed}
         desired = replace(client.config, **changes)
+        changes = {k: v for k, v in changes.items() if getattr(client.config, k) != v}
+        defaults_only = changes.keys() <= {"reasoning_effort", "reply_reasoning_auto"}
+        validate_reply_defaults(desired, client.config, protocol=client.active_chat_protocol if defaults_only else None)
         priorities = {kind: ids.copy() for kind, ids in self._type_priorities.items()}
         self._sync_priority_delta(priorities, model_id, old_types, desired)
         document = self._config_document(self._sub_agents, updated_model=desired)
@@ -1529,6 +1556,8 @@ class LLMManager(BaseEntity):
             "supports_tools": client.config.supports_tools,
             "supports_reasoning": client.config.supports_reasoning,
             "reasoning_effort": client.config.reasoning_effort,
+            "reply_reasoning_auto": client.config.reply_reasoning_auto,
+            **client.reply_efforts.fields(),
             "api_type": client.config.api_type,
             **cost_cache[mid],
         }
@@ -1622,6 +1651,8 @@ class LLMManager(BaseEntity):
         result: List[Dict[str, Any]] = []
         for client in clients:
             d = client.config.to_model_dict()
+            d.pop("reasoning_checks", None)
+            d.update(client.reply_efforts.fields())
             d["media_protocol"] = client.config.effective_media_protocol
             d["enabled"] = client.config.enabled
             d["is_default"] = (client.config.name == default_chat

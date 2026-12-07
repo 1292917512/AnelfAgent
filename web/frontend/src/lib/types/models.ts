@@ -1,4 +1,4 @@
-import type { ProxyMode } from "./config";
+import type { ProxyMode, ReasoningEffort } from "./config";
 import type { JsonObject } from "./json";
 
 export interface ProviderConfig {
@@ -12,7 +12,14 @@ export interface ProviderConfig {
   model_count: number;
 }
 
-export interface ModelConfig {
+export interface ReplyCapabilities {
+  reasoning_levels?: ReasoningEffort[];
+  reasoning_testable?: boolean;
+  reasoning_switch_only?: boolean;
+  reply_reasoning_auto?: boolean;
+}
+
+export interface ModelConfig extends ReplyCapabilities {
   id: string;
   name: string;
   model: string;
@@ -60,7 +67,7 @@ export type CreateModelConfig = { id: string } & Partial<
 >;
 export type UpdateModelConfig = Partial<Omit<CreateModelConfig, "id">>;
 
-export interface ModelPriorityItem {
+export interface ModelPriorityItem extends ReplyCapabilities {
   id: string;
   model: string;
   provider_id: string;

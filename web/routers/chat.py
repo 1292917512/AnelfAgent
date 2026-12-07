@@ -16,8 +16,8 @@ from sse_starlette.sse import EventSourceResponse
 from core.path import upload_url_for
 from services import ChatService, UiService
 from services.chat import UPLOAD_DIR as _UPLOAD_DIR
+from services.chat import ReplyPreference, clean_message_for_display, normalize_web_scope_id
 from services.chat import classify_file_type as _classify_file
-from services.chat import clean_message_for_display, normalize_web_scope_id
 from services.workspace_context import WorkspaceContext
 from web.routers._errors import server_error
 
@@ -100,6 +100,7 @@ async def post_ui_state(req: UiStateRequest) -> Dict[str, str]:
 class SendMessageRequest(BaseModel):
     message: str
     message_id: str = Field(default="", max_length=64)
+    reply_reasoning: ReplyPreference | None = None
     user_id: str = "web_user"
     user_name: str = "用户"
     chat_id: Optional[str] = None  # 前端多会话标识，落到 Everything.session_id 参与 scope 隔离
@@ -175,6 +176,7 @@ async def send_message(req: SendMessageRequest) -> SendMessageResponse:
             chat_id=req.chat_id,
             workspace_context=req.workspace_context,
             message_id=req.message_id,
+            reply_reasoning=req.reply_reasoning,
         )
         return SendMessageResponse()
     except RuntimeError as exc:

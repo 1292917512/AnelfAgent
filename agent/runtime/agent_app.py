@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional, Union
 
+from agent.llm.reply_reasoning import ReplyPreference
 from agent.llm.types import ImageContent
 from agent.messages import (
     Everything,
@@ -157,6 +158,7 @@ class AgentApp:
         media_segments: Optional[list] = None,
         adapter_key: str = "",
         message_id: str = "",
+        reply_reasoning: ReplyPreference | None = None,
         session_id: str = "",
         reply_to_id: str = "",
         reply_content: str = "",
@@ -193,6 +195,7 @@ class AgentApp:
             "reply_content": reply_content,
             "trigger_mind": trigger_mind,
             "message_kind": message_kind,
+            "reply_reasoning": reply_reasoning,
         }
         if images:
             payload["images"] = images
@@ -355,4 +358,5 @@ def _build_message_everything(payload: dict[str, Any]) -> Everything:
             trigger_mind=trigger_mind,
             message_kind=message_kind,
         )
+    msg.reply_reasoning = payload.get("reply_reasoning")
     return msg

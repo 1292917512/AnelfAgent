@@ -499,7 +499,7 @@ class TestThinkLoopMerge:
                 assert len(preparing) == 2
                 raise asyncio.CancelledError
 
-        async def recollect(_mind, *, anything):
+        async def recollect(_mind, *, anything, reply_effort=None):
             snapshot = await conv_data.get_conversation_record_by_everything(anything)
             for m in messages[2:]:
                 await receive(m)

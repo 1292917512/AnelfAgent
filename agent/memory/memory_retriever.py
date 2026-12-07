@@ -24,6 +24,7 @@ import sqlite3
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Tuple, TypeVar
 
 from agent.judgment.evidence import dialogue_messages, iter_dialogue, latest_user_text
+from core import config
 from core.config import get_config_bool
 from core.log import log
 from core.sanitizer import truncate_middle
@@ -45,7 +46,13 @@ from .passages import PassageQuery
 from .probe import deep_probe_hub
 from .probe_render import RecallDelta
 from .recall_format import format_recall_line, interval_guide, load_entity_nodes, render_profile_excerpt
-from .recall_policy import current_recall_policy, lookup_focus, reference_note_dirs, wants_evidence_followup
+from .recall_policy import (
+    current_recall_policy,
+    lookup_focus,
+    read_supplement,
+    reference_note_dirs,
+    wants_evidence_followup,
+)
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.tag_intel import ASSOC_PREFIXES
 
@@ -82,8 +89,7 @@ def _plan_budget_seconds(recall_timeout: Optional[float] = None) -> float:
     """
     budget = 0.0
     try:
-        from core.config import get_config_float
-        budget = get_config_float("memory_plan_budget_seconds", 0.0)
+        budget = config.get_config_float("memory_plan_budget_seconds", 0.0)
     except Exception:
         budget = 0.0
     if budget <= 0:
@@ -208,8 +214,18 @@ class MemoryRetriever:
             return task
 
         try:
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            recall_timeout = max(1.0, config.get_config_float("memory_recall_timeout_seconds", 5.0))
+            deadline = min(deadline, t0 + recall_timeout) if deadline is not None else t0 + recall_timeout
             focus_query = self._extract_focus_query(conversation)
-            profiles_task = track(self._load_entity_profiles(all_scopes, focus_query))
+
+            async def profiles() -> List[Dict]:
+                return await read_supplement(
+                    self._load_entity_profiles(all_scopes, focus_query), deadline, [], "实体画像",
+                )
+
+            profiles_task = track(profiles())
 
             query = self._extract_query(conversation)
             if not query:
@@ -222,17 +238,7 @@ class MemoryRetriever:
             log(f"💾 被动召回: \"{query[:50]}\" (embedding={'是' if self._embedder.available else '否'})", tag="思维")
 
             # 规划与检索共享预算，超时保留已完成结果。
-            recall_timeout = 5.0
-            try:
-                from core.config import get_config_float
-                recall_timeout = max(1.0, get_config_float("memory_recall_timeout_seconds", 5.0))
-            except Exception:
-                pass
             plan_budget = _plan_budget_seconds(recall_timeout)
-            # 召回墙钟锚点：总时限从召回入口起算（规划/检索并行共享）
-            loop = asyncio.get_running_loop()
-            t0 = loop.time()
-            deadline = min(deadline, t0 + recall_timeout) if deadline is not None else t0 + recall_timeout
             recall_timeout = min(recall_timeout, max(0.0, deadline - t0))
             plan_budget = min(plan_budget, recall_timeout)
 
@@ -294,7 +300,10 @@ class MemoryRetriever:
                 plan_task = track(
                     self.plan_retrieval(query, timeout=plan_budget))
                 # 提及识别是本地 FTS 查询（毫秒级），先完成供全部 lane 共享标签
-                mention_tags = await _mentions()
+                mention_tags = await read_supplement(_mentions(), deadline, [], "提及识别")
+                if loop.time() >= deadline:
+                    from .recall_fast import search_local
+                    return await search_local(self, query, deadline=deadline)
                 partial_lanes: dict[asyncio.Future, List[MemorySearchResult]] = {}
 
                 async def native_search(q: str, vec: list[float] | None, pool_size: int) -> list[MemorySearchResult]:

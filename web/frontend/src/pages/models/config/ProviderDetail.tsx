@@ -34,7 +34,7 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
   const [deleting, setDeleting] = useState<ModelConfig | null>(null);
   const operation = useRef(false);
   const [expandedModel, setExpandedModel] = useState<string | null>(null);
-  const [editorModel, setEditorModel] = useState<ModelConfig | null>(null);
+  const [editorId, setEditorId] = useState<string | null>(null);
   const [pendingModelId, setPendingModelId] = useState<string | null>(null);
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [showRemote, setShowRemote] = useState(false);
@@ -47,6 +47,7 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
     queryFn: ({ signal }) => providersApi.models(pid, signal).then(r => r.data), throwOnError: false,
   });
 
+  const editorModel = providerModels.find((item) => item.id === editorId);
   const invalidateModels = () => {
     void qc.invalidateQueries({ queryKey: ["priorities"] });
     qc.invalidateQueries({ queryKey: ["providerModels", pid] });
@@ -180,7 +181,7 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
             model={m}
             expanded={expandedModel === m.id}
             onToggle={() => { setExpandedModel(expandedModel === m.id ? null : m.id); setTestResult(""); }}
-            onEdit={() => setEditorModel(m)}
+            onEdit={() => setEditorId(m.id)}
             onCopy={() => setNaming({ model: m, action: "copy" })}
             onRename={() => setNaming({ model: m, action: "rename" })}
             onProbe={() => handleProbe(m)}
@@ -210,7 +211,7 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
       {editorModel && (<Suspense fallback={<PageSkeleton />}><ModelEditorDialog
           provider={provider}
           model={editorModel}
-          onClose={() => setEditorModel(null)}
+          onClose={() => setEditorId(null)}
         /></Suspense>)}
     </div>
   );

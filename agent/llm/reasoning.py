@@ -8,7 +8,7 @@
 （见 agent.llm.config.LLMClientConfig），LLMClient 只做"读契约填值"。
 
 Model Experience：① 模型看到的只是思考档位参数（reasoning_effort 顶层 /
-thinking.type 对象），不注入 prompt 内容；② token 影响仅思考预算档位本身；
+thinking.type 对象 / enable_thinking 开关），不注入 prompt 内容；② token 影响仅思考预算档位本身；
 ③ 参数经 extra_body 尾部合并，不触碰 prompt 前缀层，无缓存影响。
 
 等级语义：
@@ -62,8 +62,8 @@ def to_litellm_effort(effort: str) -> str:
 # 思考契约（模型配置驱动的下发规格）
 # ------------------------------------------------------------------
 
-# 合法的目标字段路径（第一级必须是这两个之一，防止任意注入）
-_VALID_PARAM_ROOTS = ("reasoning_effort", "thinking")
+# 允许思考协约写入的字段根名。
+_VALID_PARAM_ROOTS = ("reasoning_effort", "thinking", "enable_thinking")
 
 
 @dataclass(frozen=True)
@@ -79,8 +79,8 @@ class ThinkingSpec:
 
     param: str
     map: Mapping[str, str] = field(default_factory=dict)
-    on: str = ""
-    off: Optional[str] = None
+    on: str | bool = ""
+    off: str | bool | None = None
 
 
 def parse_thinking_spec(raw: Any) -> Optional[ThinkingSpec]:
@@ -102,6 +102,10 @@ def parse_thinking_spec(raw: Any) -> Optional[ThinkingSpec]:
         return None
     on = raw.get("on")
     off = raw.get("off")
+    if param == "enable_thinking":
+        if mapping or on is not True or (off is not None and off is not False):
+            return None
+        return ThinkingSpec(param=param, on=on, off=off)
     if on is not None and not isinstance(on, str):
         return None
     if off is not None and not isinstance(off, str):

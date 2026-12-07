@@ -108,7 +108,7 @@ function SortableItem({
             )}
             {item.supports_reasoning && (
               <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-[rgba(168,85,247,0.1)] text-[rgb(168,85,247)] border border-[rgba(168,85,247,0.3)]">
-                <Brain size={9} /> {t("deepThinking")}
+                <Brain size={9} /> {item.reply_reasoning_auto ? t("effortAuto") : item.reasoning_effort || t("deepThinking")}
               </span>
             )}
             {item.context_window != null && (

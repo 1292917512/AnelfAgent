@@ -176,15 +176,32 @@ Responses 返回 `reasoning` item 时，当前执行链保留同一响应的全�
 
 ### 思考等级下发
 
+工作区和模型配置页共用同一个默认对话模型。每个模型分别保存全局思考档位和
+`reply_reasoning_auto`，切换默认模型不改写这两项。工作区的「当前会话」按会话和模型
+分别保存在当前页面，刷新后重新跟随全局。选择「固定使用全局档位」可在该会话停用自动调节。
+手动档位优先于 Jev。排队消息保留选择，消息正文、历史、稳定前缀和任务参数不携带它。
+切换模型、故障转移和协议降级时，出站客户端按实际模型及协议重新核对可用档位。
+
+在模型编辑器中启用思考并保存。Chat Completions 从 `thinking` 的映射或开关生成选项，
+开关型模型只提供开启和协约明确支持的关闭。布尔开关可声明为 `{"param":"enable_thinking","on":true,"off":false}`。
+Responses 仅采纳与其标准字段取值一致的映射。
+缺少适用协约时，可从工作区或模型页逐档验证。每次验证向当前端点发送固定短样例，
+不携带历史、工具或用户数据，可能产生费用。通过表示请求带有该参数并收到有效正文，
+无法据此证明服务商内部的推理强度。端点、凭据、模型、请求模板或协议变化后，不沿用旧连接的验证。
+旧配置保留已保存的档位，只有当前协议的协约或端点验证确认后才会自动下发。
+
+Jev 自动调节默认关闭，需要两个以上可用选项。它和召回分级复用一次原生判断，
+只对高把握的简单请求降低思考，复杂任务可提高思考，不确定、证据缺失或超时沿用原档位。
+显式召回策略始终保留。任务、心跳及 Cognee 仍使用各自的模型与调用参数。
+
 - 下发载体按 api_type 区分（litellm 行为差异）：openai 兼容通道 extra_body 由 SDK 展开进请求体顶层；
   anthropic 兼容通道直发 body 不展开 extra_body，故填顶层字段 + allowed_openai_params 白名单放行。
-  无契约模型走通用 reasoning_effort 透传。effort 为空时开关型契约（无 map）用 on 值默认开启
+  无契约模型用通用 reasoning_effort 透传通过验证的档位或调用方显式参数。effort 为空时开关型契约（无 map）用 on 值默认开启
 - litellm 暗坑：未收录模型顶层 reasoning_effort 可能被 drop_params 静默丢弃，必须走 extra_body/
   白名单透传
 - **Responses 路径（chat_protocol=responses/auto）不使用 thinking 契约**——effort 统一映射为
   Responses 的 `reasoning.effort` 下发，契约仅作用于 chat_completions 通道
-- 档位表：`agent/llm/reasoning.py` 是思考等级单一权威（7 级规范词汇 + 各家专项档位表 +
-  下发通道分派）；会话参数覆盖经 `get_session_llm_params` / `canonical_efforts`
+- `agent/llm/reasoning.py` 定义七个规范档位和契约映射。`agent/llm/reply_reasoning.py` 统一计算可选档位及验证范围。
 
 ## 韧性与重试
 

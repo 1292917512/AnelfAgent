@@ -12,6 +12,7 @@ import { WorkspaceContextPreview } from "./WorkspaceContextPreview";
 import { fileReferenceMarkdown } from "@/lib/file-reference";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { ModelSelect } from "@/components/models/ModelSelect";
+import { useReplyReasoning, WorkspaceReasoning } from "./WorkspaceReasoning";
 import { ContextChip } from "./ContextChip";
 import { useChatActivity } from "./useChatActivity";
 import { PendingAttachments } from "./PendingAttachments";
@@ -23,6 +24,7 @@ export function ChatInput() {
   const { t } = useTranslation("chat");
   const touchInput = useMediaQuery("(pointer: coarse)");
   const chatId = useChatStore((state) => state.activeChatId);
+  const { model, preference } = useReplyReasoning(chatId);
   const input = useChatStore((state) => state.buckets[chatId]?.inputDraft ?? "");
   const submitting = useChatStore((state) => state.buckets[chatId]?.submitting ?? false);
   const setDraft = useChatStore((state) => state.setInputDraft);
@@ -85,8 +87,8 @@ export function ChatInput() {
   useEffect(() => { autoGrow(); }, [input, autoGrow]);
 
   const handleSend = useCallback(async () => {
-    await send(input, t("user"));
-  }, [input, send, t]);
+    await send(input, t("user"), preference);
+  }, [input, send, t, preference]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.nativeEvent.isComposing) return;
@@ -201,6 +203,7 @@ export function ChatInput() {
             </Button>
             <RealtimeCallToggle />
             <ModelSelect modelType="chat" compact className="composer-model" />
+            {model?.supports_reasoning && <WorkspaceReasoning key={model.id} model={model} preference={preference} chatId={chatId} />}
           </div>
           <div className="flex items-center gap-2">
             {canStop && <Button variant="danger" size="sm" disabled={stopping} onClick={() => void interrupt()} title={t("stopTitle")}>

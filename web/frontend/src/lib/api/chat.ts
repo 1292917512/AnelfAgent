@@ -7,6 +7,7 @@ import type {
   ApiKeyInfo,
   AuthStatus,
   ChatHistoryMessage,
+  ReplyPreference,
   ChatUploadResult,
   DelegationHistoryItem,
   DelegationOverviewItem,
@@ -39,12 +40,13 @@ export const authApi = {
 export const chatApi = {
   workHistory: (chatId: string, signal?: AbortSignal) =>
     api.get<WorkHistoryRecord[]>("/chat/work-history", { params: { chat_id: chatId }, signal }),
-  send: (message: string, userId = "web_user", userName?: string, files?: string[], chatId?: string, context?: WorkspaceContext, messageId?: string) =>
+  send: (message: string, userId = "web_user", userName?: string, files?: string[], chatId?: string, context?: WorkspaceContext, messageId?: string, reasoning?: ReplyPreference) =>
     api.post("/chat/send", {
       message,
       user_id: userId,
       user_name: userName ?? i18n.t("user", { ns: "chat" }),
       workspace_context: context,
+      ...(reasoning ? { reply_reasoning: reasoning } : {}),
       message_id: messageId,
       ...(chatId ? { chat_id: chatId } : {}),
       ...(files?.length ? { files } : {}),

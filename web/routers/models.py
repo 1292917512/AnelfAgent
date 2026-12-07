@@ -241,6 +241,7 @@ class CreateModelReq(BaseModel):
     vision_format: VisionFormat = "base64"
     supports_reasoning: bool = False
     reasoning_effort: ReasoningEffort = ""
+    reply_reasoning_auto: bool = False
     thinking: Dict[str, Any] = Field(
         default_factory=dict,
         description="思考下发契约（供应商无关）：param 目标字段 / map 档位映射 / on 开启值 / off 关闭值；空对象走通用透传",
@@ -268,6 +269,8 @@ async def create_model(pid: str, req: CreateModelReq) -> Dict[str, Any]:
     mid = params.pop("id")
     try:
         ok = _svc.add_model(pid, mid, **params)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     except OSError as exc:
         raise HTTPException(503, "模型配置保存失败，请重试") from exc
     if not ok:
@@ -493,6 +496,20 @@ async def list_model_types() -> Dict[str, Any]:
     return {"types": ModelType.selectable()}
 
 
+class TestReasoningReq(BaseModel):
+    model_id: ModelName
+    effort: ReasoningEffort
+
+
+@router.post("/test-reasoning")
+async def test_reasoning(req: TestReasoningReq) -> Dict[str, Any]:
+    try:
+        await _svc.verify_reply_effort(req.model_id, req.effort)
+    except Exception as exc:
+        return {"ok": False, "error": _svc.sanitize_error(exc)[:400]}
+    return {"ok": True}
+
+
 class ProbeReq(BaseModel):
     base_url: str
     api_key: str = ""
@@ -559,6 +576,7 @@ class UpdateModelReq(BaseModel):
     vision_format: Optional[VisionFormat] = None
     supports_reasoning: Optional[bool] = None
     reasoning_effort: Optional[ReasoningEffort] = None
+    reply_reasoning_auto: bool | None = None
     thinking: Optional[Dict[str, Any]] = None
     chat_protocol: Optional[ChatProtocolValue] = None
     builtin_tools: Optional[List[Any]] = None
@@ -609,6 +627,8 @@ async def update_model(model_id: str, req: UpdateModelReq) -> Dict[str, str]:
     params.pop("id", None)  # 更新不允许改 id（继承自 CreateModelReq 的字段）
     try:
         updated = _svc.update_model(model_id, **params)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     except OSError as exc:
         raise HTTPException(503, "模型配置保存失败，请重试") from exc
     if not updated:
