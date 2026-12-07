@@ -31,8 +31,8 @@ def validate_llm_sdk() -> None:
     extraction = importlib.import_module("cognee.infrastructure.llm.extraction")
     require_parameters(extraction.extract_content_graph, {"content", "response_model"}, "extract_content_graph")
     _validate_methods({
-        "cognee.infrastructure.llm.structured_output_framework.litellm_native.native_adapter": {
-            "NativeLiteLLMAdapter": ("acreate_structured_output",),
+        "cognee.infrastructure.llm.structured_output_framework.litellm_native.get_native_client": {
+            "NativeLiteLLMAdapter": ("acreate_structured_output", "_acreate_structured", "_acreate_json_fallback"),
         },
         "cognee.infrastructure.llm.LLMGateway": {
             "LLMGateway": ("acreate_structured_output",),

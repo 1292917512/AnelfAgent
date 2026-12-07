@@ -19,6 +19,7 @@ from weakref import WeakKeyDictionary
 from pydantic import Field
 from tenacity import retry_if_exception, stop_after_attempt
 
+from .chat_routing import uses_responses
 from .errors import safe_output_error
 
 if TYPE_CHECKING:
@@ -120,7 +121,8 @@ def extraction_graph_model() -> type[KnowledgeGraph]:
 def install_llm() -> None:
     """正式抽取和隔离测试共用重试、并发与传输策略，不初始化存储适配器。"""
     from cognee.infrastructure.llm.LLMGateway import LLMGateway
-    from cognee.infrastructure.llm.structured_output_framework.litellm_native.native_adapter import NativeLiteLLMAdapter
+
+    from .native_output import NativeOutputAdapter
 
     _forward_responses_transport()
 
@@ -130,7 +132,10 @@ def install_llm() -> None:
             policy.stop = stop_after_attempt(3)
             policy.retry = retry_if_exception(retryable)
 
-    limit_retries(NativeLiteLLMAdapter.acreate_structured_output)
+    native: Any = importlib.import_module(
+        "cognee.infrastructure.llm.structured_output_framework.litellm_native.get_native_client")
+    limit_retries(NativeOutputAdapter.acreate_structured_output)
+    native.NativeLiteLLMAdapter = NativeOutputAdapter
     legacy: Any = importlib.import_module(
         "cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.get_llm_client")
     original_client = legacy.get_llm_client
@@ -153,7 +158,7 @@ def install_llm() -> None:
         async with slots:
             config = get_llm_config()
             client = None
-            if config.llm_model.startswith(("openai/responses/", "azure/responses/")):
+            if uses_responses(config.llm_model):
                 from agent.llm.network import ModelHTTPHandler
 
                 # Responses bridge 不使用 LiteLLM 的共享 SDK 会话，显式接回宿主网络策略。

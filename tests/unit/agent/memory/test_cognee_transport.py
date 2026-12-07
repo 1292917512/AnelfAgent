@@ -3,7 +3,9 @@ import asyncio
 import importlib
 import json
 import os
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import litellm
@@ -20,13 +22,28 @@ class Extracted(BaseModel):
     fact: str
 
 
+def _use_payload(monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]) -> ModuleType:
+    """在单个用例内为网关和适配器提供同一配置，避免改写 SDK 全局配置。"""
+    from cognee.infrastructure.llm.config import LLMConfig
+
+    active = LLMConfig(**payload)
+    target = ("litellm_instructor.llm.get_llm_client" if active.llm_instructor_mode
+              else "litellm_native.get_native_client")
+    factory = importlib.import_module(f"cognee.infrastructure.llm.structured_output_framework.{target}")
+    monkeypatch.setattr(factory, "get_llm_context_config", lambda: active)
+    monkeypatch.setattr(importlib.import_module("cognee.infrastructure.llm.LLMGateway"), "get_llm_config", lambda: active)
+    monkeypatch.setattr("cognee.infrastructure.llm.get_llm_config", lambda: active)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    return factory
+
+
 @pytest.mark.asyncio(loop_scope="module")
 @pytest.mark.parametrize("mode,protocol,outcome", [
     (mode, protocol, "success") for mode in ("", "json_mode", "json_schema_mode", "markdown_json_mode", "tools")
     for protocol in ("chat_completions", "responses")
 ] + [("", "responses", "denied"), ("", "responses", "cancelled")])
 async def test_extraction_honors_selected_protocol_and_structured_output(monkeypatch, mode, protocol, outcome):
-    from cognee.infrastructure.llm.config import LLMConfig
+    from cognee.infrastructure.llm.LLMGateway import LLMGateway
     from tenacity import stop_after_attempt
 
     from agent.llm import network
@@ -41,18 +58,15 @@ async def test_extraction_honors_selected_protocol_and_structured_output(monkeyp
     cfg = LLMClientConfig(name="extractor", model="glm-5.3-flash", api_type="openai",
         base_url="https://model.invalid/api/v1", api_key="test-placeholder", chat_protocol=protocol,
         supports_reasoning=True, reasoning_effort="high", timeout=120)
+    if protocol == "responses":
+        cfg.extra_body = {"verbosity": "low"} if mode == "json_mode" else {
+            "text": {"format": {"type": "text"}, "verbosity": "low"},
+        }
     manager = SimpleNamespace(get_client=lambda _: SimpleNamespace(config=cfg))
     payload = resolve_chat_llm_config(CogneeChatModelConfig(
         source="model", model_id="extractor", instructor_mode=mode, max_completion_tokens=8192,
     ), manager)
-    factory = importlib.import_module(
-        "cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.get_llm_client"
-        if mode else "cognee.infrastructure.llm.structured_output_framework.litellm_native.get_native_client",
-    )
-    monkeypatch.setattr(factory, "get_llm_context_config", lambda: LLMConfig(**payload))
-    gateway = importlib.import_module("cognee.infrastructure.llm.LLMGateway")
-    monkeypatch.setattr(gateway, "get_llm_config", lambda: LLMConfig(**payload))
-    monkeypatch.setattr("cognee.infrastructure.llm.get_llm_config", lambda: LLMConfig(**payload))
+    factory = _use_payload(monkeypatch, payload)
     requests = []
     routes = []
     clients = []
@@ -96,17 +110,16 @@ async def test_extraction_honors_selected_protocol_and_structured_output(monkeyp
         return httpx.MockTransport(respond)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
-        monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
         monkeypatch.setattr(litellm, "aclient_session", transport)
         monkeypatch.setattr(httpx, "AsyncHTTPTransport", http_transport)
         adapter = factory.get_llm_client() if mode else factory.get_native_client()
         monkeypatch.setattr(adapter.acreate_structured_output.retry, "stop", stop_after_attempt(1))
         if outcome == "success":
-            result = await gateway.LLMGateway.acreate_structured_output("source", "extract facts", Extracted)
+            result = await LLMGateway.acreate_structured_output("source", "extract facts", Extracted)
             assert result.fact == "verified"
         else:
             with pytest.raises(asyncio.CancelledError if outcome == "cancelled" else litellm.PermissionDeniedError) as failure:
-                await gateway.LLMGateway.acreate_structured_output("source", "extract facts", Extracted)
+                await LLMGateway.acreate_structured_output("source", "extract facts", Extracted)
             assert not adapters.retryable(failure.value)
     assert all(client._client.is_closed for client in clients)
     if protocol == "responses":
@@ -116,20 +129,128 @@ async def test_extraction_honors_selected_protocol_and_structured_output(monkeyp
     assert request.url.path == "/api/v1/" + ("responses" if protocol == "responses" else "chat/completions")
     assert body["model"] == cfg.model
     assert "thinking" not in body
+    if protocol == "responses":
+        assert body["text"]["verbosity"] == "low"
+        if "text" in cfg.extra_body:
+            assert cfg.extra_body["text"]["format"] == {"type": "text"}
     if mode == "markdown_json_mode":
         assert not {"response_format", "tools", "tool_choice"}.intersection(body)
         assert not body.get("text", {}).get("format")
         assert "JSON" in json.dumps(body.get("messages") or body.get("input"))
-    if mode == "json_schema_mode":
+    if mode in {"json_mode", "json_schema_mode"}:
         fmt = body["text"]["format"] if protocol == "responses" else body["response_format"]
-        assert fmt["type"] == "json_schema"
+        assert fmt["type"] == ("json_object" if mode == "json_mode" else "json_schema")
     assert body["max_output_tokens" if protocol == "responses" else "max_tokens"] == 8192
     assert (body["reasoning"]["effort"] if protocol == "responses" else body["reasoning_effort"]) == "high"
     assert cfg.chat_protocol == protocol and cfg.model == "glm-5.3-flash"
 
 
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("status", [400, 422])
+async def test_responses_auto_preserves_schema_when_json_object_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    from cognee.infrastructure.llm.LLMGateway import LLMGateway
+
+    from agent.memory.cognee import adapters
+    from agent.memory.cognee.native_output import NativeOutputAdapter
+
+    adapters.install_llm()
+    monkeypatch.setattr(NativeOutputAdapter, "_prompt_only", set())
+    cfg = LLMClientConfig(name="kimi", model="k3.1-pro-highspeed", api_type="openai", chat_protocol="responses",
+                          base_url="https://model.invalid/coding/v1", api_key="placeholder",
+                          supports_reasoning=True, reasoning_effort="max")
+    draft = CogneeChatModelConfig(source="model", model_id=cfg.name, reasoning_effort="low", extra_args={"timeout": 320})
+    manager = SimpleNamespace(get_client=lambda _: SimpleNamespace(config=cfg))
+    _use_payload(monkeypatch, resolve_chat_llm_config(draft, manager))
+    sent: list[dict[str, Any]] = []
+
+    async def respond(_self: httpx.AsyncClient, request: httpx.Request, **_kwargs: object) -> httpx.Response:
+        assert request.url.path == "/coding/v1/responses"
+        body = json.loads(request.content)
+        sent.append(body)
+        if body.get("text", {}).get("format"):
+            if status == 422:
+                return httpx.Response(422, request=request, json={"error": {
+                    "message": "Invalid selection", "param": "text.format.type", "code": "unsupported_value",
+                }})
+            return httpx.Response(400, request=request, json={"error": {
+                "message": 'invalid_request_error: text.format: unsupported type "json_object"',
+                "type": "invalid_request_error",
+            }})
+        # 第一次纯文本响应缺少必填字段，必须由 SDK 纠错后才能通过。
+        content = "{}" if len(sent) == 2 else '{"fact":"verified"}'
+        return httpx.Response(200, request=request, json={
+            "id": "resp_1", "object": "response", "created_at": 1, "model": cfg.model, "status": "completed",
+            "output": [{"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": content, "annotations": []}]}],
+        })
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", respond)
+    for _ in range(2):
+        result = await LLMGateway.acreate_structured_output("source", "extract", Extracted)
+        assert result.fact == "verified"
+    assert [body.get("text", {}).get("format", {}).get("type") for body in sent] == ["json_object", None, None, None]
+    assert sent[0]["input"] == sent[1]["input"] == sent[3]["input"]
+    assert "failed validation" in str(sent[2]["input"])
+    for body in sent:
+        assert body["model"] == cfg.model and body["reasoning"]["effort"] == "low"
+        assert body["max_output_tokens"] == 16384 and "fact" in str(body["input"])
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_native_schema_rejection_is_scoped_and_never_downgrades_explicit_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cognee.infrastructure.llm.LLMGateway import LLMGateway
+
+    from agent.memory.cognee import adapters
+
+    adapters.install_llm()
+    sent: list[dict[str, Any]] = []
+
+    async def respond(_self: httpx.AsyncClient, request: httpx.Request, **_kwargs: object) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        if request.url.host == "other.invalid":
+            return httpx.Response(400, request=request, json={"error": {
+                "message": "unsupported parameter: reasoning.effort (response_format=json_object)",
+                "param": "reasoning.effort", "code": "unsupported_parameter",
+            }})
+        if "response_format" in body:
+            return httpx.Response(400, request=request, json={"error": {
+                "message": "unsupported parameter: response_format",
+                "param": "response_format", "code": "unsupported_parameter",
+            }})
+        return httpx.Response(200, request=request, json={
+            "id": "chatcmpl_1", "object": "chat.completion", "created": 1, "model": body["model"],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"fact":"ok"}'},
+                         "finish_reason": "stop"}],
+        })
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", respond)
+    draft = CogneeChatModelConfig(source="custom", model="gpt-4o-mini", api_key="placeholder",
+                                  endpoint="https://one.invalid/v1")
+
+    async def extract() -> Extracted:
+        _use_payload(monkeypatch, resolve_chat_llm_config(draft, SimpleNamespace()))
+        return await LLMGateway.acreate_structured_output("source", "extract", Extracted)
+
+    assert (await extract()).fact == "ok"
+    assert sent[0]["response_format"]["type"] == "json_schema"
+    assert "response_format" not in sent[1] and "fact" in str(sent[1]["messages"])
+    draft.instructor_mode = "json_mode"
+    with pytest.raises(litellm.BadRequestError, match="response_format"):
+        await extract()
+    assert sent[-1]["response_format"]["type"] == "json_object"
+    draft.instructor_mode = ""
+    draft.endpoint = "https://other.invalid/v1"
+    count = len(sent)
+    with pytest.raises(litellm.BadRequestError, match="reasoning"):
+        await extract()
+    assert len(sent) == count + 1 and "response_format" in sent[-1]
+
+
 async def test_chat_probe_requires_a_connected_sample_and_does_not_open_storage(monkeypatch, tmp_path):
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import Mock
 
     from cognee.infrastructure.llm.LLMGateway import LLMGateway
     from cognee.shared.data_models import KnowledgeGraph
@@ -259,11 +380,14 @@ def test_sdk_switch_clears_stage_overrides_credentials_and_adapter_environment(m
     ("gemini", "gemini-2.5-flash", "/v1beta", "json_mode", "/v1beta/models/gemini-2.5-flash:generateContent"),
     ("azure", "deployment", "/openai/v1/responses", "json_mode", "/openai/v1/responses"),
     ("openrouter", "vendor/model", "/api/v1", "json_mode", "/api/v1/chat/completions"),
+    ("volcengine", "ep-custom", "/api/v3", "json_schema_mode", "/api/v3/chat/completions"),
+    ("sambanova", "custom", "/v1", "tools", "/v1/chat/completions"),
+    ("cohere", "command-r", "/v2", "json_schema_mode", "/v2/chat"),
+    ("cohere", "command-r", "/v2", "tools", "/v2/chat"),
 ])
 async def test_provider_wire_route(monkeypatch: pytest.MonkeyPatch, protocol: str, model: str, base: str,
                                    mode: str, expected_path: str) -> None:
     """真实 SDK 完成协议转换后在 HTTP 边界取消，检查目标主机、路径与线上模型名。"""
-    from cognee.infrastructure.llm.config import LLMConfig
     from cognee.infrastructure.llm.LLMGateway import LLMGateway
 
     from agent.memory.cognee import adapters
@@ -273,12 +397,7 @@ async def test_provider_wire_route(monkeypatch: pytest.MonkeyPatch, protocol: st
                           api_key="" if protocol == "ollama" else "placeholder")
     payload = resolve_chat_llm_config(CogneeChatModelConfig(source="model", model_id=cfg.name, instructor_mode=mode),
                                       SimpleNamespace(get_client=lambda _: SimpleNamespace(config=cfg)))
-    active = LLMConfig(**payload)
-    factory = ("litellm_instructor.llm.get_llm_client" if mode else "litellm_native.get_native_client")
-    monkeypatch.setattr(f"cognee.infrastructure.llm.structured_output_framework.{factory}.get_llm_context_config",
-                        lambda: active)
-    monkeypatch.setattr(importlib.import_module("cognee.infrastructure.llm.LLMGateway"), "get_llm_config", lambda: active)
-    monkeypatch.setattr("cognee.infrastructure.llm.get_llm_config", lambda: active)
+    _use_payload(monkeypatch, payload)
     seen: list[httpx.Request] = []
 
     async def capture(_self: httpx.AsyncClient, request: httpx.Request, **_kwargs: object) -> httpx.Response:
@@ -286,10 +405,15 @@ async def test_provider_wire_route(monkeypatch: pytest.MonkeyPatch, protocol: st
         raise asyncio.CancelledError
 
     monkeypatch.setattr(httpx.AsyncClient, "send", capture)
-    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
     with pytest.raises(asyncio.CancelledError):
         await LLMGateway.acreate_structured_output("hello", "extract", Extracted)
     request, = seen
     assert (request.url.host, request.url.path) == ("model.invalid", expected_path)
+    body = json.loads(request.content)
+    assert "fact" in str(body) and "allowed_openai_params" not in body
+    if mode == "json_schema_mode":
+        assert "fact" in str(body["response_format"]["json_schema"])
+    if mode == "tools":
+        assert "fact" in str(body["tools"]) and body["tool_choice"]
     if protocol != "gemini":
-        assert json.loads(request.content)["model"] == model
+        assert body["model"] == model

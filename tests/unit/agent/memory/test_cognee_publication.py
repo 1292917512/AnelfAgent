@@ -1429,7 +1429,7 @@ async def test_relation_type_cleanup_protects_normalized_shared_ids_and_empty_te
 def test_native_imports_stay_inside_worker_adapters():
     root = Path(__file__).resolve().parents[4]
     allowed = {"adapters.py", "sdk_client.py", "sdk_progress.py", "ladybug_guard.py", "storage.py", "graph_validation.py",
-               "deletion.py"}
+               "deletion.py", "native_output.py"}
     violations = []
     for directory in ("agent", "services", "scripts"):
         for path in (root / directory).rglob("*.py"):

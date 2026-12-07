@@ -413,6 +413,8 @@ def test_draft_merges_overrides_without_losing_request_contract_or_mutating_mode
 @pytest.mark.parametrize("args", [
     {"max_tokens": False}, {"max_completion_tokens": 1.5}, {"mock_response": "fake"},
     {"extra_headers": {"x": 1}}, {"extra_body": {"max_tokens": 5}},
+    {"text": {"format": {"type": "text"}}}, {"extra_body": {"text": {"format": {"type": "text"}}}},
+    {"additional_drop_params": ["response_format"]}, {"additional_drop_params": ["tools.0"]},
     {"extra_body": {"thinking": {"budget_tokens": "unknown"}}},
     {"thinking": {"type": "enabled"}, "extra_body": {"thinking": {"type": "disabled"}}},
 ])

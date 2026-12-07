@@ -23,16 +23,18 @@ AUTO_CHAT_TYPES = frozenset(COGNEE_CHAT_PROVIDERS).intersection(API_TYPES)
 
 @dataclass(frozen=True, slots=True)
 class OutputMode:
-    """界面模式对应的 Instructor 值、工具调用要求及专用适配器依赖。"""
+    """模式声明所需的请求参数，供选项过滤、配置校验与传输共同使用。"""
 
     wire: str
-    forced_tools: bool = False
+    required_params: tuple[str, ...] = ()
     provider: str = ""
     dependency: str = ""
 
+    @property
+    def forced_tools(self) -> bool:
+        return "tool_choice" in self.required_params
+
     def issue(self, api_type: str, allow_forced: bool) -> str:
-        if not self.wire:
-            return ""
         if self.provider and self.provider != api_type:
             return f"{self.wire} 仅适用于 {self.provider} 协议，当前为 {api_type}，请改用自动或通用 JSON 模式"
         if self.forced_tools and not allow_forced:
@@ -42,20 +44,27 @@ class OutputMode:
         return ""
 
 
+_TOOL_PARAMS = ("tools", "tool_choice")
 _OUTPUT_MODES = {
     "": OutputMode(""),
-    "json_mode": OutputMode("json_mode"),
-    "json_schema_mode": OutputMode("json_schema_mode"),
+    "json_mode": OutputMode("json_mode", ("response_format",)),
+    "json_schema_mode": OutputMode("json_schema_mode", ("response_format",)),
     "markdown_json_mode": OutputMode("markdown_json_mode"),
-    "tools": OutputMode("tool_call", forced_tools=True),
-    "anthropic_tools": OutputMode("anthropic_tools", True, "anthropic", "anthropic"),
-    "mistral_tools": OutputMode("mistral_tools", True, "mistral", "mistralai"),
+    "tools": OutputMode("tool_call", _TOOL_PARAMS),
+    "anthropic_tools": OutputMode("anthropic_tools", _TOOL_PARAMS, "anthropic", "anthropic"),
+    "mistral_tools": OutputMode("mistral_tools", _TOOL_PARAMS, "mistral", "mistralai"),
 }
 COGNEE_INSTRUCTOR_MODES = tuple(_OUTPUT_MODES)
 
 
 def allows_forced_tools(cfg: LLMClientConfig | None) -> bool:
     return cfg is None or (cfg.supports_tools and cfg.supports_forced_tool_choice)
+
+
+def uses_responses(model: str) -> bool:
+    """按最终路由识别 Responses，兼容端点指定和模型自带前缀。"""
+    prefix, _, name = model.partition("/")
+    return name.startswith("responses/") and is_native_responses_provider(prefix)
 
 
 def available_modes(api_type: str, allow_forced: bool) -> list[str]:

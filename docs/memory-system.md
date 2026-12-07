@@ -438,19 +438,25 @@ uv run --no-sync python -c "import asyncio; from services.memory import MemorySe
 
 #### 选择结构化输出
 
-先试自动模式。服务商、接入网关、部署版本、模型和思考设置都可能限制可用参数。
-下拉列表按协议、适配器依赖及模型声明过滤，保存和测试还会校验合并后的实际请求参数。
-宿主保留显式选择的模式。适配器可能因结构校验失败而重试，切换前可用固定样例比较结果与耗时。
+日常抽取先选自动。切换模型、接入网关或思考档位后，先用「测试抽取」检查连通性与结构。
+要比较抽取质量，可用同一组脱敏样本核对实体、关系方向、漏抽和误抽，再比较耗时及用量。
+字段齐全的图仍可能包含错误事实。
 
 | 选项 | 适用条件 |
 |---|---|
-| 自动（空值） | 由 [Cognee 原生后端](https://docs.cognee.ai/setup-configuration/structured-output-backends) 根据 [LiteLLM 的能力判断](https://docs.litellm.ai/docs/completion/json_mode) 选择 Schema 或带提示的 JSON 对象。两条路径都会使用 `response_format`。 |
-| JSON 对象 / JSON Schema | 后者要求端点支持对应的 Schema 子集。前者只约束 JSON 格式，返回内容仍须通过图结构校验。可对照[千问](https://help.aliyun.com/zh/model-studio/qwen-structured-output)、[DeepSeek](https://api-docs.deepseek.com/guides/json_mode/) 和 [OpenAI](https://developers.openai.com/api/docs/guides/structured-outputs) 文档。 |
+| 自动（空值） | [Cognee 原生后端](https://docs.cognee.ai/setup-configuration/structured-output-backends) 根据 [LiteLLM 的能力判断](https://docs.litellm.ai/docs/completion/json_mode) 选择原生 Schema 或提示词加 JSON 对象。接口明确拒绝格式参数时，改用完整 Schema 提示词，沿用 Cognee 的校验与纠错。 |
+| JSON Schema | 端点支持图谱所需的 Schema，但自动模式未识别时可显式指定。Instructor 会传递结构定义，严格约束还取决于协议和端点。参见 [OpenAI](https://developers.openai.com/api/docs/guides/structured-outputs) 与[千问](https://help.aliyun.com/zh/model-studio/qwen-structured-output)。 |
+| JSON 对象 | 适合支持 [JSON 模式](https://api-docs.deepseek.com/guides/json_mode/) 但不接受图谱 Schema 的端点。只约束 JSON 语法，字段由提示词和本地校验保证。 |
 | 提示词 JSON（`markdown_json_mode`） | 适合拒绝 `response_format` 或强制工具调用的端点。[Instructor](https://python.useinstructor.com/modes-comparison/) 把约束写入提示词并验证结果，可能需要额外的输入 token 和重试。 |
 | 工具调用 | 需要支持工具及强制指定工具。仅允许 `auto` 的网关应在模型管理中关闭强制工具选择。参见[千问及第三方模型说明](https://help.aliyun.com/zh/model-studio/qwen-function-calling)和 [Claude 工具限制](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools)。专用模式另需匹配的协议和 SDK。 |
 
 #### 端点与配置边界
 
+- 下拉列表按协议、适配器依赖及模型声明过滤。显式模式保留所需的格式或工具参数，
+  由 [LiteLLM](https://docs.litellm.ai/docs/completion/drop_params) 适配目标协议。端点拒绝时返回错误。
+  Responses 的 `text.format` 由模式管理，模型的 `text.verbosity` 可独立生效。
+- 自动模式在当前工作进程内按端点、模型和 API 版本记住已拒绝的格式。每次「测试抽取」都会新建进程。
+  确认端点拒绝 `json_object` 时可直接选「提示词 JSON」省去首次尝试。鉴权、超时、思考参数错误不触发格式切换。
 - [Cognee 提供商配置](https://docs.cognee.ai/setup-configuration/llm-providers)区分适配器与 LiteLLM
   模型前缀。OpenAI 兼容网关按接入协议配置。使用 `custom` 直连其他协议时提供完整前缀，
   如 `deepseek/deepseek-chat`。通用 JSON 模式可经 LiteLLM 调用 Anthropic 和 Mistral。
@@ -507,6 +513,7 @@ uv run --no-sync python -c "import asyncio; from services.memory import MemorySe
 | `cognee/process.py` / `worker.py` / `wire.py` | 子进程生命周期、限定方法的 JSON RPC、输入对象与完整 ORM 列序列化 |
 | `cognee/model_config.py` / `llm_bridge.py` | 宿主选模、配置校验与完整 SDK 配置生成 |
 | `cognee/chat_routing.py` / `chat_parameters.py` | 输出模式与协议路由 / 思考、请求扩展、超时和输出预算 |
+| `cognee/native_output.py` | 原生 JSON 格式协商与工作进程内的端点能力记录 |
 | `cognee/sdk_client.py` / `adapters.py` | 子进程内 SDK 配置、抽取图结构、样例验证、模型传输和原生引擎资源边界 |
 | `cognee/fusion.py` / `evidence.py` / `query_scope.py` | 多路检索、证据归一、预算内融合及跨 RPC 查询向量复用 |
 | `cognee/diagnostics.py` | 有界工作进程日志、凭据脱敏；不记录 RPC 参数 |
