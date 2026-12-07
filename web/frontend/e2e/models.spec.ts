@@ -348,7 +348,7 @@ for (const browseFirst of [true, false]) test(`remote model cache stays consiste
 test("model editor offers only verified effort levels and saves the Jev preference", async ({ page }) => {
   const levels = ["off"];
   await page.route("**/api/models/providers/demo/models", (route) => route.fulfill({ json: [
-    { ...model, supports_reasoning: true, reasoning_testable: true, reasoning_levels: levels },
+    { ...model, supports_reasoning: true, reasoning_testable: true, reasoning_levels: levels, reply_reasoning_auto_rounds: 5 },
   ] }));
   await page.route("**/api/models/test-reasoning", (route) => {
     expect(route.request().postDataJSON()).toEqual({ model_id: model.id, effort: "low" });
@@ -370,9 +370,12 @@ test("model editor offers only verified effort levels and saves the Jev preferen
   await expect(level).toHaveValue("");
   await level.selectOption("low");
   await auto.click();
+  const rounds = editor.getByRole("spinbutton", { name: "Automatic rounds per reply" });
+  await expect(rounds).toHaveValue("5");
+  await rounds.fill("2");
   const request = page.waitForRequest((req) => req.url().endsWith("/models/config/model?model_id=demo-model") && req.method() === "PUT");
   await editor.getByRole("button", { name: "Save", exact: true }).click();
-  expect((await request).postDataJSON()).toMatchObject({ reasoning_effort: "low", reply_reasoning_auto: true });
+  expect((await request).postDataJSON()).toMatchObject({ reasoning_effort: "low", reply_reasoning_auto: true, reply_reasoning_auto_rounds: 2 });
 });
 
 test("GLM editing preserves its contract without depending on remote discovery", async ({ page }, testInfo) => {

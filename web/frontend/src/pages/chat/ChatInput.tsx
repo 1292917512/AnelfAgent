@@ -203,7 +203,7 @@ export function ChatInput() {
             </Button>
             <RealtimeCallToggle />
             <ModelSelect modelType="chat" compact className="composer-model" />
-            {model?.supports_reasoning && <WorkspaceReasoning key={model.id} model={model} preference={preference} chatId={chatId} />}
+            {model?.supports_reasoning && <WorkspaceReasoning key={JSON.stringify([chatId, model.id])} model={model} preference={preference} chatId={chatId} />}
           </div>
           <div className="flex items-center gap-2">
             {canStop && <Button variant="danger" size="sm" disabled={stopping} onClick={() => void interrupt()} title={t("stopTitle")}>

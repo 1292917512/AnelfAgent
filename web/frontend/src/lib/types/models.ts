@@ -17,6 +17,7 @@ export interface ReplyCapabilities {
   reasoning_testable?: boolean;
   reasoning_switch_only?: boolean;
   reply_reasoning_auto?: boolean;
+  reply_reasoning_auto_rounds?: number;
 }
 
 export interface ModelConfig extends ReplyCapabilities {

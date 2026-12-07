@@ -242,6 +242,7 @@ class CreateModelReq(BaseModel):
     supports_reasoning: bool = False
     reasoning_effort: ReasoningEffort = ""
     reply_reasoning_auto: bool = False
+    reply_reasoning_auto_rounds: int | None = Field(default=None, strict=True, ge=1)
     thinking: Dict[str, Any] = Field(
         default_factory=dict,
         description="思考下发契约（供应商无关）：param 目标字段 / map 档位映射 / on 开启值 / off 关闭值；空对象走通用透传",
@@ -577,6 +578,7 @@ class UpdateModelReq(BaseModel):
     supports_reasoning: Optional[bool] = None
     reasoning_effort: Optional[ReasoningEffort] = None
     reply_reasoning_auto: bool | None = None
+    reply_reasoning_auto_rounds: int | None = Field(default=None, strict=True, ge=1)
     thinking: Optional[Dict[str, Any]] = None
     chat_protocol: Optional[ChatProtocolValue] = None
     builtin_tools: Optional[List[Any]] = None

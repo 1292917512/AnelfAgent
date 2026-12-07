@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
 
-from agent.judgment.reply_effort import ReplyEffortPlan
 from agent.llm import ChatStreamDelta, LLMClient, LLMClientConfig, LLMManager
 from agent.llm.protocol import ChatProtocol
 from agent.llm.reply_reasoning import ReplyPreference, effort_choices, endpoint_key, verify_effort
@@ -67,9 +66,6 @@ def test_per_reply_choice_never_leaks_across_fallback_or_into_request():
                               reply_reasoning_auto=True))
     pref = ReplyPreference(model_id="a", effort="off")
     options = {"_reply_effort": pref}
-    assert ReplyEffortPlan.resolve(client, None).automatic
-    assert not ReplyEffortPlan.resolve(client, ReplyPreference(model_id="a", effort="model")).automatic
-    assert ReplyEffortPlan.resolve(client, pref).selected == pref
     request = client._build_kwargs(MESSAGES, options)
     assert request["extra_body"]["thinking"] == {"type": "disabled"}
     assert "_reply_effort" not in request
@@ -119,8 +115,15 @@ async def test_verification_survives_reload_but_not_connection_changes(tmp_path,
     monkeypatch.setattr("agent.llm.llm_manager.verify_effort", AsyncMock(return_value=key))
     await manager.verify_reply_effort("a", "high")
     await manager.verify_reply_effort("a", "off")
-    assert manager.update_model("a", reasoning_effort="high", reply_reasoning_auto=True)
-    assert LLMManager(path).get_enabled_client("a").reply_efforts.levels == ("off", "high")
+    assert client.config.reply_reasoning_auto_rounds == 5
+    assert manager.update_model("a", reasoning_effort="high", reply_reasoning_auto=True, reply_reasoning_auto_rounds=3)
+    for invalid in (0, -1, 1.5, True):
+        with pytest.raises(ValueError, match="正整数"):
+            manager.update_model("a", reply_reasoning_auto_rounds=invalid)
+    saved = LLMManager(path).get_enabled_client("a")
+    assert saved.reply_efforts.levels == ("off", "high")
+    assert saved.config.reply_reasoning_auto and saved.config.reply_reasoning_auto_rounds == 3
+    assert saved.config.reasoning_effort == "high"
     assert "reasoning_checks" not in manager.get_provider_models("p")[0]
     assert manager.update_model("a", model="changed")
     assert not client.reply_efforts.levels

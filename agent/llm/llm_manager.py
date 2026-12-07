@@ -1435,7 +1435,7 @@ class LLMManager(BaseEntity):
         changes = {k: v for k, v in kwargs.items() if k in allowed}
         desired = replace(client.config, **changes)
         changes = {k: v for k, v in changes.items() if getattr(client.config, k) != v}
-        defaults_only = changes.keys() <= {"reasoning_effort", "reply_reasoning_auto"}
+        defaults_only = changes.keys() <= {"reasoning_effort", "reply_reasoning_auto", "reply_reasoning_auto_rounds"}
         validate_reply_defaults(desired, client.config, protocol=client.active_chat_protocol if defaults_only else None)
         priorities = {kind: ids.copy() for kind, ids in self._type_priorities.items()}
         self._sync_priority_delta(priorities, model_id, old_types, desired)
@@ -1557,6 +1557,7 @@ class LLMManager(BaseEntity):
             "supports_reasoning": client.config.supports_reasoning,
             "reasoning_effort": client.config.reasoning_effort,
             "reply_reasoning_auto": client.config.reply_reasoning_auto,
+            "reply_reasoning_auto_rounds": client.config.reply_reasoning_auto_rounds,
             **client.reply_efforts.fields(),
             "api_type": client.config.api_type,
             **cost_cache[mid],

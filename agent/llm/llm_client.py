@@ -1530,7 +1530,7 @@ class LLMClient(BaseEntity):
             for k, v in original.items():
                 setattr(self.config, k, v)
             raise
-        if original.keys() <= {"reasoning_effort", "reply_reasoning_auto", "reasoning_checks"}:
+        if original.keys() <= {"reasoning_effort", "reply_reasoning_auto", "reply_reasoning_auto_rounds", "reasoning_checks"}:
             return
         # 端点学习状态随配置重置：换模型/换端点后旧限制（max_tokens 上限、
         # 强制 tool_choice 不支持、参数拒收、Responses 回退）不应继续钳制新配置

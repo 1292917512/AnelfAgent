@@ -22,7 +22,7 @@ from agent.llm.image_recovery import (
 )
 from agent.llm.image_utils import is_corrupt_inline_image
 from agent.mind.execution.compression import _handle_overflow
-from agent.mind.execution.state import ExecutionContext, RoundState
+from agent.mind.execution.state import ExecutionContext, RoundState, ThinkMode
 from agent.mind.execution.tool_execution import _await_with_abort, _EarlyToolRunner
 from core.log import log
 
@@ -129,10 +129,13 @@ async def _invoke_llm_round(
     request = strip_image_inputs_for_recovery(llm_messages, rejected) if rejected else llm_messages
 
     async def invoke(messages: List[Dict]) -> ChatResult:
+        options = ctx.options
+        if ctx.mode is ThinkMode.REPLY:
+            options = mind.reply_reasoning.options(ctx.current_scope, mind.models.llm, state.iteration + 1, options)
         return await mind.model_invoker.invoke(
             messages, ctx.active_tools or None, ctx.anything,
             tool_choice="required" if require_tools else None,
-            options=ctx.options,
+            options=options,
             purpose=ctx.mode.value,
             stream=_streaming_enabled(),
             on_delta=ctx.delta_emitter,

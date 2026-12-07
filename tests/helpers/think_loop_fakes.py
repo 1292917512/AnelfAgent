@@ -15,6 +15,7 @@ from agent.config import MindConfig
 from agent.llm.types import ChatResult, ToolCall
 from agent.mind.execution.loop import think_loop
 from agent.mind.execution.state import ThinkMode
+from agent.mind.reply_reasoning import ReplyReasoning
 from core.tags import etag_all
 from core.tool_results import extract_error_text
 
@@ -142,6 +143,7 @@ class FakeMind:
         context: Optional[FakeContext] = None,
     ) -> None:
         self.pfc = pfc if pfc is not None else FakePFC()
+        self.reply_reasoning = ReplyReasoning(self.pfc)
         scripted_tools = {call.name for result in rounds or [] for call in result.tool_calls or []}
         self.tool_assembly = tool_assembly or FakeToolAssembly(scripted_tools.union(tool_results or {}))
         self.context = context if context is not None else FakeContext()

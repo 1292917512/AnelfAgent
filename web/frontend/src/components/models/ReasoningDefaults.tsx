@@ -5,12 +5,12 @@ import { useTranslation } from "react-i18next";
 import { FlaskConical } from "lucide-react";
 import { modelsApi } from "@/lib/api";
 import { apiErrorMessage } from "@/lib/api/client";
-import type { ReasoningEffort, ReplyCapabilities, UpdateModelConfig } from "@/lib/types";
+import type { ReasoningEffort, ReplyCapabilities } from "@/lib/types";
+import { validAutoRounds, type ReasoningSettings } from "@/lib/reply-reasoning";
 import { ReasoningEffortOptions, REASONING_EFFORT_VALUES } from "@/components/common/ReasoningEffortSelect";
-import { Button, Select, Switch } from "@/components/ui";
+import { Button, Input, Select, Switch } from "@/components/ui";
 
 type Model = ReplyCapabilities & { id: string; enabled: boolean };
-export type ReasoningSettings = Pick<UpdateModelConfig, "reasoning_effort" | "reply_reasoning_auto">;
 
 function TestEffort({ model }: { model: Model }) {
   const { t } = useTranslation("models");
@@ -62,7 +62,20 @@ export function ReasoningDefaults({ model, value, onChange, saved = true }: {
       <Switch label={t("effortAuto")} checked={!!value.reply_reasoning_auto} disabled={levels.length < 2 && !value.reply_reasoning_auto}
         onChange={(reply_reasoning_auto) => onChange({ reply_reasoning_auto })} />
     </div>
-    <p className="text-xs leading-relaxed text-muted">{t(levels.length < 2 ? "effortAutoNeedsLevels" : "effortAutoHint")}</p>
+    {(value.reply_reasoning_auto || !validAutoRounds(value.reply_reasoning_auto_rounds)) && (
+      <label className="flex items-center justify-between gap-3 text-sm">
+        <span>{t("effortRounds")}</span>
+        <Input type="number" className="w-20" min={1} step={1} aria-label={t("effortRounds")}
+          aria-invalid={!validAutoRounds(value.reply_reasoning_auto_rounds)}
+          value={value.reply_reasoning_auto_rounds || ""}
+          onChange={(event) => onChange({ reply_reasoning_auto_rounds: Number(event.target.value) })} />
+      </label>
+    )}
+    {!validAutoRounds(value.reply_reasoning_auto_rounds) &&
+      <p role="alert" className="text-xs text-danger">{t("effortRoundsInvalid")}</p>}
+    <p className="text-xs leading-relaxed text-muted">
+      {t(levels.length < 2 ? "effortAutoNeedsLevels" : value.reply_reasoning_auto ? "effortAutoHint" : "effortAutoDisabled")}
+    </p>
     {!saved || !model.enabled
       ? <p className="text-xs text-warn">{t("effortSaveFirst")}</p>
       : model.reasoning_testable && <TestEffort model={model} />}

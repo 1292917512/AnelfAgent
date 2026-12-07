@@ -1,10 +1,12 @@
+import { validAutoRounds } from "@/lib/reply-reasoning";
 import type { JsonObject, JsonValue, UpdateModelConfig } from "@/lib/types";
 
-export type ModelFieldErrors = Partial<Record<"model" | "context_window" | "max_tokens" | "temperature" | "top_p", string>>;
+export type ModelFieldErrors = Partial<Record<"model" | "context_window" | "max_tokens" | "temperature" | "top_p" | "reply_reasoning_auto_rounds", string>>;
 
 export function validateModelFields(draft: UpdateModelConfig): ModelFieldErrors {
   const errors: ModelFieldErrors = {};
   if (!draft.model?.trim()) errors.model = "modelIdRequired";
+  if (!validAutoRounds(draft.reply_reasoning_auto_rounds)) errors.reply_reasoning_auto_rounds = "effortRoundsInvalid";
   for (const key of ["context_window", "max_tokens"] as const) {
     const value = draft[key];
     if (value != null && (!Number.isInteger(value) || value < 0)) errors[key] = "tokenBudgetInvalid";

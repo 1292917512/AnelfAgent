@@ -1,0 +1,112 @@
+"""覆盖真实模型参数构建、会话隔离、热切换与思维循环的轮次边界。"""
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+from helpers.think_loop_fakes import FakeMind, end_reply_result, run_think_loop, tool_result
+
+from agent.llm import LLMClient, LLMClientConfig
+from agent.llm.reply_reasoning import ReplyPreference
+from agent.messages import build_entity_scope
+from agent.mind.prefrontal_cortex import PendingSignal, PrefrontalCortex
+from agent.mind.reply_reasoning import ReplyReasoning
+from core.conversation_scope import bind_scope, reset_scope
+
+SCOPE = build_entity_scope("user", "webui", "web_user", "rounds")
+MESSAGES = [{"role": "user", "content": "test"}]
+
+
+def _client(**patch) -> LLMClient:
+    cfg = LLMClientConfig(
+        name="demo", model="test", supports_reasoning=True, reply_reasoning_auto=True, reasoning_effort="medium",
+        thinking={"param": "reasoning_effort", "map": {v: v for v in ("low", "medium", "high", "max")}, "off": "none"},
+    )
+    return LLMClient(replace(cfg, **patch))
+
+
+@pytest.mark.parametrize(("suggestion", "limit", "default", "expected"), [
+    ("low", 5, "high", ["low"] * 5 + ["high"] * 2),
+    ("high", 2, "medium", ["high"] * 2 + ["medium"] * 5),
+    ("low", 1, "", ["low"] + [None] * 6),
+    ("high", 5, "max", ["max"] * 7),
+    ("", 5, "off", ["none"] * 7),
+])
+async def test_real_round_counter_and_protocol_defaults(monkeypatch, anything, suggestion, limit, default, expected):
+    client = _client(reply_reasoning_auto_rounds=limit, reasoning_effort=default)
+    rounds = [tool_result("", [f"read_{n}"]) for n in range(6)] + [end_reply_result()]
+    mind = FakeMind(rounds=rounds, default_text=None)
+    mind.models.llm = client
+    invoke = mind.model_invoker.invoke
+    observed = []
+
+    async def capture(*args, **kwargs):
+        options = kwargs["options"]
+        chat = client._build_kwargs(MESSAGES, options)
+        responses = client._build_responses_kwargs(MESSAGES, options, None, None)
+        assert "_reply_effort" not in chat and "_reply_effort" not in responses
+        level = chat["extra_body"].get("reasoning_effort")
+        assert responses.get("extra", {}).get("reasoning", {}).get("effort") == level
+        observed.append(level)
+        return await invoke(*args, **kwargs)
+
+    monkeypatch.setattr(mind.model_invoker, "invoke", capture)
+    token = bind_scope(SCOPE)
+    try:
+        with mind.reply_reasoning.turn(SCOPE, client, None) as plan:
+            assert plan is not None
+            plan.suggestion = suggestion
+            await run_think_loop(mind, anything=anything, base_messages=MESSAGES.copy(), safety_limit=7)
+    finally:
+        reset_scope(token)
+    assert observed == expected
+
+
+def test_live_model_and_session_changes_are_isolated_and_do_not_mutate_options():
+    client = _client()
+    backup = _client(name="backup")
+    pfc = PrefrontalCortex(SimpleNamespace())
+    pending = PendingSignal()
+    pfc._pending_signals[SCOPE] = pending
+    manager = ReplyReasoning(pfc)
+    base = {"temperature": .5}
+    other = build_entity_scope("user", "webui", "web_user", "another")
+
+    def level(number, target=client, scope=SCOPE):
+        options = manager.options(scope, target, number, base)
+        return target._build_kwargs(MESSAGES, options)["extra_body"].get("reasoning_effort")
+
+    with manager.turn(SCOPE, client, None) as plan:
+        assert plan is not None
+        plan.suggestion = "low"
+        assert level(1) == level(1) == "low"
+        assert level(1, backup) == level(1, scope=other) == "medium"
+        client.update_config(reply_reasoning_auto_rounds=1)
+        assert level(2) == "medium"
+        client.update_config(reply_reasoning_auto=False, reasoning_effort="high", reply_reasoning_auto_rounds=5)
+        assert level(3) == "high"
+        manager.update(SCOPE, "demo", "off")
+        assert pending.reply_reasoning == ReplyPreference(model_id="demo", effort="off")
+        assert level(4) == level(9) == "none"
+        manager.update(SCOPE, "backup", "low")
+        assert level(4) == "none"
+        manager.update(SCOPE, "demo", None)
+        assert level(4) == "high" and pending.reply_reasoning is None
+        manager.update(SCOPE, "demo", "model")
+        client.update_config(reply_reasoning_auto=True)
+        assert level(5) == "high"
+    assert manager.options(SCOPE, client, 1, base) is base
+    assert base == {"temperature": .5}
+
+
+@pytest.mark.parametrize("choice", [None, "auto", "model", "off"])
+def test_disabled_jev_cannot_override_config_or_explicit_selection(choice):
+    client = _client(reply_reasoning_auto=False)
+    manager = ReplyReasoning(PrefrontalCortex(SimpleNamespace()))
+    pref = ReplyPreference(model_id="demo", effort=choice) if choice else None
+    with manager.turn(SCOPE, client, pref) as plan:
+        assert plan is None
+        for n in (1, 6):
+            options = manager.options(SCOPE, client, n, None)
+            level = client._build_kwargs(MESSAGES, options)["extra_body"]["reasoning_effort"]
+            assert level == ("none" if choice == "off" else "medium")

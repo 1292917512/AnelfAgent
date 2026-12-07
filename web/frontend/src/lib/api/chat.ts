@@ -38,6 +38,8 @@ export const authApi = {
 // Chat
 
 export const chatApi = {
+  updateReplyReasoning: (chatId: string, modelId: string, effort?: ReplyPreference["effort"]) =>
+    api.put<{ ok: boolean }>("/chat/reply-reasoning", { chat_id: chatId, model_id: modelId, effort: effort ?? null }),
   workHistory: (chatId: string, signal?: AbortSignal) =>
     api.get<WorkHistoryRecord[]>("/chat/work-history", { params: { chat_id: chatId }, signal }),
   send: (message: string, userId = "web_user", userName?: string, files?: string[], chatId?: string, context?: WorkspaceContext, messageId?: string, reasoning?: ReplyPreference) =>

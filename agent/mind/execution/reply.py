@@ -8,7 +8,6 @@ import uuid
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from agent.judgment.reply_effort import ReplyEffortPlan
 from agent.mind.execution.loop import think_loop
 from agent.mind.execution.messages import (
     _consume_pending_for_scope,
@@ -25,7 +24,6 @@ from core.event_bus import (
     EVENT_BEFORE_REPLY,
     event_bus,
 )
-from core.log import log
 
 if TYPE_CHECKING:
     from agent.llm import ImageContent
@@ -90,7 +88,9 @@ async def reply_loop(
     # 绑定本轮信号前清理旧请求，保留回复启动窗口内收到的停止。
     if scope and interrupts is not None:
         interrupts.clear_before(scope, getattr(mind, "_reply_activated_at", {}).get(scope, 0))
-    with think_session(mind.tool_assembly, scope), tool_request(
+    with mind.reply_reasoning.turn(
+        scope, mind.models.llm, getattr(anything, "reply_reasoning", None),
+    ) as effort, think_session(mind.tool_assembly, scope), tool_request(
         scope, str(getattr(anything, "uid", "") or ""),
         message_id=str(getattr(anything, "_trace_message_id", "") or getattr(anything, "adapter_message_id", "") or ""),
     ) as request, interrupts.execution(turn_id, scope) if interrupts is not None else nullcontext():
@@ -114,8 +114,6 @@ async def reply_loop(
                 except Exception:
                     push_watermark = 0
 
-            effort = ReplyEffortPlan.resolve(mind.models.llm, getattr(anything, "reply_reasoning", None))
-
             async def prepare() -> tuple[List[Dict], List[Dict]]:
                 pending_media = mind.pfc.collect_media(scope=scope)
                 if pending_media:
@@ -124,7 +122,7 @@ async def reply_loop(
                     if media_texts:
                         await mind.conversation_data.append_context(anything, "\n".join(media_texts))
                 messages = await coordinator.prepare_recollection(
-                    mind, anything=anything, reply_effort=effort if effort.automatic else None,
+                    mind, anything=anything, reply_effort=effort,
                 )
                 _, through_id = snapshot_watermark(messages)
                 with mind.pfc.collect_images(scope, through_id=through_id) as pending_images:
@@ -157,10 +155,6 @@ async def reply_loop(
             if anything:
                 _consume_pending_for_scope(mind, anything, through_ts=snapshot_watermark(base_messages)[0])
             options: dict[str, Any] = {"push_watermark": push_watermark} if push_watermark else {}
-            if effort.selected:
-                options["_reply_effort"] = effort.selected
-                source = "Jev" if effort.automatic else "会话"
-                log(f"回复思考选择 [{effort.selected.model_id}] 来源={source} 档位={effort.selected.effort}", "DEBUG", tag="模型")
             await think_loop(
                 mind,
                 mode=ThinkMode.REPLY,

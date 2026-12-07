@@ -27,6 +27,7 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
     supports_reasoning: model.supports_reasoning,
     reasoning_effort: model.reasoning_effort ?? "",
     reply_reasoning_auto: model.reply_reasoning_auto ?? false,
+    reply_reasoning_auto_rounds: model.reply_reasoning_auto_rounds,
     model_types: model.model_types,
     media_protocol_override: model.media_protocol_override ?? null,
     enabled: model.enabled,

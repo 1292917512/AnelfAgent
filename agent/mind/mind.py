@@ -21,6 +21,7 @@ from agent.mind.execution.reflect import reflect_entry
 from agent.mind.execution.reply import reply_entry
 from agent.mind.interrupt import InterruptRegistry
 from agent.mind.perception import should_enqueue_external_message
+from agent.mind.reply_reasoning import ReplyReasoning
 from core.event_bus import (
     EVENT_THINKING_PHASE_CHANGE,
     event_bus,
@@ -82,6 +83,7 @@ class Mind:
         self.recollection = recollection
         self.background_tasks = background_tasks
         self.pfc = pfc
+        self.reply_reasoning = ReplyReasoning(pfc)
         self.tool_assembly = tool_assembly
         self.context = context
         self.memory_store = memory_store

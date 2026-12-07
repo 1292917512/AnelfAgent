@@ -99,7 +99,7 @@ export interface ChatStreamingDiff {
 
 export interface ReplyPreference {
   model_id: string;
-  effort: ReasoningEffort | "model" | "auto";
+  effort: ReasoningEffort | "model";
 }
 
 export interface ChatBucket {

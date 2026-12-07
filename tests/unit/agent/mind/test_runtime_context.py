@@ -68,6 +68,7 @@ async def test_reply_entry_applies_only_running_channel_recall_default(monkeypat
     from agent.memory.recall_policy import RecallPolicy, current_recall_policy, default_recall_policy, has_recall_turn
     from agent.messages.everything import Everything
     from agent.mind.execution.reply import reply_loop
+    from agent.mind.reply_reasoning import ReplyReasoning
 
     preference = ReplyPreference(model_id="demo", effort="off")
     client = LLMClient(LLMClientConfig(name="demo", model="test", supports_reasoning=True,
@@ -86,7 +87,7 @@ async def test_reply_entry_applies_only_running_channel_recall_default(monkeypat
     async def execute(*args, **kwargs):
         assert current_recall_policy(scope) == expected
         assert kwargs["base_messages"] == [{"role": "system", "content": "固定前缀"}]
-        assert kwargs["options"] == {"_reply_effort": preference}
+        assert mind.reply_reasoning.options(scope, client, 1, kwargs["options"]) == {"_reply_effort": preference}
     loop = AsyncMock(side_effect=execute)
     monkeypatch.setattr("agent.mind.execution.reply.think_loop", loop)
     monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", collect)
@@ -94,7 +95,9 @@ async def test_reply_entry_applies_only_running_channel_recall_default(monkeypat
                            models=SimpleNamespace(llm=client), pfc=FakePFC(),
                            tool_assembly=SimpleNamespace(get_active_tool_schemas=AsyncMock(return_value=[]),
                                                         clear_dynamic_tools=Mock()))
+    mind.reply_reasoning = ReplyReasoning(mind.pfc)
     await reply_loop(mind, anything, adapter_key="game")
+    assert mind.reply_reasoning.options(scope, client, 1, None) is None
     loop.assert_awaited_once()
     assert not has_recall_turn(scope)
 

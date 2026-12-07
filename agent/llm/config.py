@@ -213,6 +213,7 @@ class LLMClientConfig:
     # 空=不主动下发，由调用方（任务/心跳/会话参数）按次注入。非法值在 __post_init__ 归一为 ""
     reasoning_effort: str = ""
     reply_reasoning_auto: bool = False
+    reply_reasoning_auto_rounds: int = 5
     reasoning_checks: dict[str, list[str]] = field(default_factory=dict)
     # 思考下发契约（供应商无关声明）：本模型如何把思考档位填进请求体。
     # {"param": "reasoning_effort"|"thinking.type", "map": {...档位映射},
@@ -275,6 +276,8 @@ class LLMClientConfig:
             raise ValueError("top_p 必须在 0~1 之间")
         if self.max_tokens is not None and self.max_tokens < 0:
             raise ValueError("max_tokens 不能小于 0")
+        if type(self.reply_reasoning_auto_rounds) is not int or self.reply_reasoning_auto_rounds < 1:
+            raise ValueError("自动思考轮数必须是正整数")
         if self.context_window < 0:
             raise ValueError("context_window 不能小于 0")
         if self.embedding_dims < 0:
@@ -512,6 +515,7 @@ class LLMClientConfig:
             d["extra_params"] = self.extra_params
         if self.extra_headers:
             d["extra_headers"] = self.extra_headers
+        d["reply_reasoning_auto_rounds"] = self.reply_reasoning_auto_rounds
         if self.reply_reasoning_auto:
             d["reply_reasoning_auto"] = True
         if self.reasoning_checks:

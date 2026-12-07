@@ -13,7 +13,7 @@ from agent.messages.media import MediaMessage
 from core.log import log
 from core.path import ConfigPaths
 from core.tags import replace_tags, tag_label
-from services._runtime import get_agent_app, get_runtime, is_ready
+from services._runtime import get_agent_app, get_runtime, is_ready, require_runtime
 from services.file_references import display_reference_tag, expand_file_references
 from services.workspace_context import WorkspaceContext, inject_workspace_context
 
@@ -319,6 +319,9 @@ class ChatService:
     def scope_for_chat(chat_id: str) -> str:
         """chat_id → entity scope（webui 频道固定用户维度的构造规则）。"""
         return build_entity_scope("user", "webui", "web_user", "" if chat_id == "default" else chat_id)
+
+    def update_reply_reasoning(self, chat_id: str, model_id: str, effort: str | None) -> None:
+        require_runtime().mind.reply_reasoning.update(self.scope_for_chat(chat_id), model_id, effort)
 
     async def work_history(self, chat_id: str) -> list[dict[str, Any]]:
         """按原 Web 会话读取最近的工作回执，不影响活动流和消息已读状态。"""

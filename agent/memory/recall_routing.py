@@ -83,8 +83,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
                        reply_effort: ReplyEffortPlan | None = None) -> tuple[RecallPolicy, str]:
     """只在高置信且分布有效时减少检索；失败、缺上下文或不确定保留原策略。"""
     policy = current_recall_policy(scope)
-    auto_effort = reply_effort is not None and reply_effort.automatic
-    if not can_adapt_recall(scope) and not auto_effort:
+    if not can_adapt_recall(scope) and reply_effort is None:
         return policy, ""
     loop = asyncio.get_running_loop()
     route_start = loop.time()
@@ -104,7 +103,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
         done, _ = await asyncio.wait({summary}, timeout=max(0., deadline - loop.time()))
         summary_timed_out = not done
         summary = summary.result() if done else ""
-        if not can_adapt_recall(scope) and not auto_effort:
+        if not can_adapt_recall(scope) and reply_effort is None:
             return current_recall_policy(scope), ""
     threshold = max(0.8, min(1.0, get_config_float("memory_recall_route_confidence", 0.9)))
     selected = policy
@@ -139,21 +138,20 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
             async with asyncio.timeout_at(deadline):
                 adapt = can_adapt_recall(scope)
                 questions = _recall_questions(policy) if adapt else {}
-                if reply_effort is not None and auto_effort:
+                if reply_effort is not None:
                     questions["reply_effort"] = reply_effort.question()
                 report = await get_judgment_engine().judge(
                     state, questions, native_only=True, timeout=max(.001, deadline - loop.time()))
             record.model = report.model or config.model
             record.input_tokens, record.output_tokens = report.usage.input_tokens, report.usage.output_tokens
             grounded, history, relations = (_probability(report.answers.get(key)) for key in ("grounded", "history", "relations"))
-            if reply_effort is not None and auto_effort:
+            if reply_effort is not None:
                 standalone = (grounded is not None and grounded >= threshold and history is not None
                               and 1 - history >= threshold and relations is not None and 1 - relations >= threshold)
                 reply_effort.apply(report.answers.get("reply_effort"), safe_to_reduce=(
                     latest_complete and (not adapt or standalone)
                 ))
-                chosen = reply_effort.selected
-                record.basis = f"回复思考 {chosen.effort if chosen else '沿用默认'}"
+                record.basis = f"回复思考建议 {reply_effort.suggestion or '沿用默认'}"
                 if not adapt:
                     record.status, record.reason = "proceed", record.basis
                     return current_recall_policy(scope), ""
