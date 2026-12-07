@@ -103,8 +103,7 @@ async def channel(monkeypatch: pytest.MonkeyPatch):
     app = Application()
     requests: list[Request] = []
     builder = Mock()
-    for name in ("token", "request", "get_updates_request"):
-        getattr(builder, name).return_value = builder
+    builder.bot.return_value = builder
     builder.build.return_value = app
     monkeypatch.setattr(telegram.ext.Application, "builder", lambda: builder)
 
@@ -245,6 +244,18 @@ async def test_both_request_pools_receive_proxy(channel) -> None:
     for request in requests:
         assert request.options["httpx_kwargs"]["transport"].mode() == "proxy"
         assert request.options["httpx_kwargs"]["trust_env"] is False
+
+
+async def test_dead_updater_returns_control_to_supervisor(channel, monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter, app, requests, _ = channel
+    monkeypatch.setattr("channels.telegram.polling._POLL_STALL", 0.1)
+    await adapter.start()
+    thread = adapter._thread
+    assert thread is not None
+    await asyncio.to_thread(thread.join, 2)
+    assert not thread.is_alive() and adapter.status is ChannelStatus.ERROR
+    assert "轮询任务无进展" in adapter.get_status_info()["error"]
+    assert app.updater.stops == 1 and all(request.closed for request in requests)
 
 
 async def test_startup_error_redacts_token_and_keeps_error_type(channel) -> None:

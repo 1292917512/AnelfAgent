@@ -36,7 +36,9 @@ from .delivery import deliver_reply
 from .helpers import build_thread_params, outbound_thread
 
 if TYPE_CHECKING:
-    from telegram.request import HTTPXRequest
+    from telegram.request import BaseRequest
+
+    from .polling import PollingBot
 
 
 _STARTUP_TIMEOUT = 30.0
@@ -68,7 +70,8 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
         self._stop_event: Optional[asyncio.Event] = None
         self._main_task: Optional[asyncio.Task[None]] = None
         self._lifecycle_lock = asyncio.Lock()
-        self._requests: tuple[HTTPXRequest, ...] = ()
+        self._requests: tuple[BaseRequest, ...] = ()
+        self._poll_bot: PollingBot | None = None
         self._started = False
         self._stopping = False
         self._start_stage = "准备启动"
@@ -116,13 +119,21 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
 
     def get_status_info(self) -> Dict[str, Any]:
         info = super().get_status_info()
-        online = self._status.value == "running" and bool(self._bot_username)
+        bot = self._poll_bot
+        status, detail = self._status, ""
+        if bot is not None:
+            info["last_poll_at"] = bot.last_poll_at
+            if status == ChannelStatus.RUNNING:
+                # 仅入站退化时，出站工具仍可使用独立连接池。
+                status, detail = bot.polling_health()
+                info["status"] = status.value
+        online = status == ChannelStatus.RUNNING and bool(self._bot_username)
         info["online"] = online
         if self._bot_username:
             info["bot_username"] = f"@{self._bot_username}"
         if self._bot_id:
             info["bot_id"] = self._bot_id
-        info["detail"] = (
+        info["detail"] = detail or (
             f"@{self._bot_username} 在线" if online
             else ("连接失败" if self._start_error else "未连接")
         )
@@ -145,6 +156,7 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
                 else:
                     await self._cleanup_application(self._app)
                     self._app = None
+                    self._poll_bot = None
                     self._requests = ()
                 raise
 
@@ -171,6 +183,8 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
 
         from agent.channel import AsyncNetworkTransport
 
+        from .polling import PollingBot, PollingRequest
+
         self._thread = None
         self._requests = ()
         request = HTTPXRequest(
@@ -178,13 +192,21 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             httpx_kwargs={"transport": AsyncNetworkTransport(lambda: self.config.proxy_mode, limits=httpx.Limits(max_connections=256)), "trust_env": False},
         )
         self._requests = (request,)
-        polling_request = HTTPXRequest(
-            connection_pool_size=1,
-            httpx_kwargs={"transport": AsyncNetworkTransport(lambda: self.config.proxy_mode, limits=httpx.Limits(max_connections=1, max_keepalive_connections=1)), "trust_env": False},
-        )
+
+        def build_polling_request() -> HTTPXRequest:
+            limits = httpx.Limits(max_connections=2, max_keepalive_connections=1)
+            return HTTPXRequest(
+                connection_pool_size=2,
+                httpx_kwargs={
+                    "transport": AsyncNetworkTransport(lambda: self.config.proxy_mode, limits=limits),
+                    "trust_env": False,
+                },
+            )
+
+        polling_request = PollingRequest(build_polling_request)
         self._requests = (request, polling_request)
-        self._app = (Application.builder().token(token)
-                     .request(request).get_updates_request(polling_request).build())
+        self._poll_bot = PollingBot(token, request, polling_request)
+        self._app = Application.builder().bot(self._poll_bot).build()
         incoming = filters.UpdateType.MESSAGE
         self._app.add_handler(MessageHandler(incoming & ~filters.COMMAND, self._on_message))
         self._app.add_handler(MessageHandler(incoming & filters.COMMAND, self._on_command))
@@ -253,6 +275,7 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
                 raise RuntimeError("Telegram 轮询线程退出超时，保留句柄并阻止重复启动")
         self._thread = None
         self._app = None
+        self._poll_bot = None
         self._requests = ()
         self._stop_event = None
         self._started = False
@@ -314,10 +337,12 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
                 drop_pending_updates=False, bootstrap_retries=0,
             )
             self._started = True
+            self._start_stage = "运行/getUpdates"
             self._ready.set()
             from .commands import register_commands
             menu_task = asyncio.create_task(register_commands(app.bot))
-            await self._stop_event.wait()
+            assert self._poll_bot is not None
+            await self._poll_bot.wait_for_stop(self._stop_event)
         except asyncio.CancelledError:
             if not self._started and not self._start_error:
                 self._start_error = f"{self._start_stage}: 启动已取消"
@@ -325,7 +350,7 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
         except Exception as exc:
             self._start_error = self._format_startup_error(exc)
             self._status = ChannelStatus.ERROR
-            log(f"Telegram 启动异常: {self._start_error}", "ERROR", tag="通道")
+            log(f"Telegram 频道异常: {self._start_error}", "ERROR", tag="通道")
         finally:
             self._stopping = True
             self._ready.set()
@@ -905,25 +930,34 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             )
 
     async def health_check(self) -> HealthStatus:
-        """健康探针：调用 get_me 验证 Bot 可达（经 _run_in_tg_loop 跨线程执行）。"""
-        if not self._app or not self._require_app().bot:
+        """分别检查入站轮询进度和出站 Bot API 可达性。"""
+        bot = self._poll_bot
+        if not self._app or not bot or not self._started:
             return HealthStatus(
                 healthy=False,
                 detail="Telegram 频道未初始化",
                 last_error="not_initialized",
             )
-        try:
-            started = time.time()
-            await self._run_in_tg_loop(self._require_app().bot.get_me())
+        _, error = bot.polling_health()
+        if error:
             return HealthStatus(
-                healthy=True,
-                detail=f"@{self._bot_username} OK",
-                latency_ms=(time.time() - started) * 1000,
-                last_success_at=time.time(),
+                healthy=False, detail=error, last_error=error, last_success_at=bot.last_poll_at,
+            )
+        try:
+            started = time.monotonic()
+            await self._run_in_tg_loop(self._require_app().bot.get_me())
+            _, error = bot.polling_health()
+            return HealthStatus(
+                healthy=not error,
+                detail=error or f"@{self._bot_username} getUpdates / getMe OK",
+                last_error=error or None,
+                latency_ms=(time.monotonic() - started) * 1000,
+                last_success_at=bot.last_poll_at,
             )
         except Exception as exc:
             return HealthStatus(
                 healthy=False,
-                detail=f"get_me failed: {exc}",
-                last_error=str(exc),
+                detail=f"getMe 失败 ({type(exc).__name__})",
+                last_error=type(exc).__name__,
+                last_success_at=bot.last_poll_at,
             )
