@@ -12,7 +12,7 @@ import pytest
 
 from agent.llm.llm_client import LLMClient, LLMClientConfig
 from agent.llm.llm_manager import LLMManager
-from agent.llm.types import ChatResult, ChatStreamDelta, ToolCall, UsageInfo
+from agent.llm.types import ChatResult, ChatStreamDelta, LLMCallAborted, ToolCall, UsageInfo
 from agent.mind.llm_invoker import ModelInvoker
 
 
@@ -64,6 +64,36 @@ def test_model_budgets_follow_live_model_and_configuration(monkeypatch, window_f
     runtime.llm = first
     first.config.max_tokens = 0
     assert budgets() == (200, 25)
+
+
+@pytest.mark.parametrize(("stop", "expected"), [
+    ("cancel", asyncio.CancelledError), ("abort", LLMCallAborted), ("timeout", TimeoutError),
+])
+async def test_stream_drains_pending_read_before_return(stop, expected):
+    client = _fake_stream_client([])
+    mind = _mind_stub(client)
+    started, closed, abort = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def stream(*args, **kwargs):
+        try:
+            started.set()
+            await asyncio.Event().wait()
+            yield ChatStreamDelta(content="late")
+        finally:
+            await asyncio.sleep(0)
+            closed.set()
+
+    client.chat_stream = stream
+    mind.config.llm_timeout = .05 if stop == "timeout" else 3
+    task = asyncio.create_task(mind.model_invoker.chat_stream_once([], None, abort_event=abort))
+    await asyncio.wait_for(started.wait(), 1)
+    if stop == "abort":
+        abort.set()
+    elif stop == "cancel":
+        task.cancel()
+    with pytest.raises(expected):
+        await task
+    assert closed.is_set()
 
 
 class TestStreamAggregation:

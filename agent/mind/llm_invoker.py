@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 import time
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol
@@ -17,7 +16,6 @@ from agent.context.message_schema import normalize_for_send
 from agent.llm import ChatResult, LLMCallAborted
 from agent.llm.llm_client import LLMClient
 from agent.llm.request_observation import RequestObservation, observation_kwargs
-from core.async_helper import suppress_task
 from core.event_bus import (
     EVENT_THINKING_LLM_END,
     EVENT_THINKING_LLM_START,
@@ -30,9 +28,6 @@ if TYPE_CHECKING:
     from agent.llm import ChatModel
     from agent.llm.llm_manager import LLMManager
     from agent.messages import Everything
-
-# asyncio.timeout 需 3.11+（无 per-chunk Task 创建开销）；3.10 回退 wait_for
-_HAS_ASYNCIO_TIMEOUT = sys.version_info >= (3, 11)
 
 # 思维链展示的思考全文字符上限：超长思考（如长链推理）截断驻留，
 # 防止单节点把 tracer 内存会话与 SSE 广播撑爆
@@ -79,25 +74,36 @@ async def _close_agen(agen: Any) -> None:
         return
     try:
         await close_fn()
-    except (asyncio.CancelledError, Exception):
-        pass
+    except Exception as exc:
+        log(f"关闭模型流失败: {type(exc).__name__}", "DEBUG", tag="思维")
+
+
+async def _await_model(aw: Any, stop: asyncio.Task[bool] | None) -> Any:
+    """只拥有本次读取，不取消流内复用的停止监听。所有退出路径先收束在途操作。"""
+    if stop is None:
+        return await aw
+    task = asyncio.ensure_future(aw)
+    try:
+        done, _ = await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+        if task not in done:
+            raise LLMCallAborted("中断事件到达，LLM 调用已取消")
+        return task.result()
+    except BaseException:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 async def _race_abort(aw: Any, abort_event: Optional[asyncio.Event]) -> Any:
     """await 一个可等待对象并与中断事件竞争；事件先到则取消在途操作并抛 LLMCallAborted。"""
     if abort_event is None:
         return await aw
-    task = asyncio.ensure_future(aw)
-    abort_task = asyncio.ensure_future(abort_event.wait())
-    done, _ = await asyncio.wait(
-        {task, abort_task}, return_when=asyncio.FIRST_COMPLETED,
-    )
-    if abort_task in done and task not in done:
-        task.cancel()
-        await suppress_task(task)
-        raise LLMCallAborted("中断事件到达，LLM 调用已取消")
-    abort_task.cancel()
-    return task.result()
+    stop = asyncio.create_task(abort_event.wait())
+    try:
+        return await _await_model(aw, stop)
+    finally:
+        stop.cancel()
+        await asyncio.gather(stop, return_exceptions=True)
 
 
 class ModelInvoker:
@@ -501,39 +507,16 @@ class ModelInvoker:
         # 中断等待任务全程复用（Event.wait 幂等）：abort 到达即取消当前 chunk
         # 任务并关闭生成器，复用避免每个 chunk 建一个等待任务
         abort_task = (
-            asyncio.ensure_future(abort_event.wait()) if abort_event is not None else None
+            asyncio.create_task(abort_event.wait()) if abort_event is not None else None
         )
-
-        async def _next_delta() -> Any:
-            """取下一个 chunk：per-chunk 停滞计时，abort_event 存在时与之竞争。"""
-            if abort_task is None:
-                # 3.11+ 用 asyncio.timeout（无 per-chunk Task 创建开销）；3.10 回退 wait_for
-                if _HAS_ASYNCIO_TIMEOUT:
-                    async with asyncio.timeout(mc.llm_timeout):
-                        return await stream_iter.__anext__()
-                return await asyncio.wait_for(stream_iter.__anext__(), timeout=mc.llm_timeout)
-            chunk_task = asyncio.ensure_future(stream_iter.__anext__())
-            done, _ = await asyncio.wait(
-                {chunk_task, abort_task},
-                timeout=mc.llm_timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if not done:
-                chunk_task.cancel()
-                raise asyncio.TimeoutError()
-            if abort_task in done and chunk_task not in done:
-                chunk_task.cancel()
-                await suppress_task(chunk_task)
-                await _close_agen(stream_iter)
-                raise LLMCallAborted("中断事件到达，流式调用已中止")
-            return chunk_task.result()
 
         try:
             while True:
                 if loop.time() > overall_deadline:
                     raise asyncio.TimeoutError("LLM 流式总时长超限")
                 try:
-                    delta = await _next_delta()
+                    async with asyncio.timeout_at(min(overall_deadline, loop.time() + mc.llm_timeout)):
+                        delta = await _await_model(anext(stream_iter), abort_task)
                 except StopAsyncIteration:
                     break
                 if ttft_ms is None and delta.has_output:
@@ -564,6 +547,8 @@ class ModelInvoker:
         finally:
             if abort_task is not None:
                 abort_task.cancel()
+                await asyncio.gather(abort_task, return_exceptions=True)
+            await _close_agen(stream_iter)
         content = "".join(content_parts)
         if content:
             from core.tags import rm_unless_text
