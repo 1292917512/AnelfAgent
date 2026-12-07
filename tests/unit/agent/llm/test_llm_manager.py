@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import litellm
 import pytest
@@ -185,6 +186,8 @@ async def test_primary_retries_then_succeeds(
         RuntimeError("temporary"),
         ChatResult(content="ok"),
     ])
+    warning = Mock()
+    monkeypatch.setattr("agent.llm.llm_manager.warning", warning)
     monkeypatch.setattr(
         "agent.llm.llm_manager.asyncio.sleep",
         AsyncMock(),
@@ -195,10 +198,12 @@ async def test_primary_retries_then_succeeds(
         client=primary,
         max_retries=1,
         timeout=10,
+        purpose="summarize",
     )
 
     assert result.content == "ok"
     assert primary.chat.await_count == 2
+    assert "用途=summarize" in warning.call_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -224,6 +229,45 @@ async def test_account_token_plan_limit_does_not_retry(
 
     assert primary.chat.await_count == 1
     sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stream_quota_failure_logs_purpose_and_switches_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.llm.types import ChatStreamDelta
+
+    manager = LLMManager(str(tmp_path / "llm.json"))
+    primary, backup = _client("primary"), _client("backup")
+    manager._clients = {"primary": primary, "backup": backup}
+    manager._type_priorities = {"chat": ["primary", "backup"]}
+    calls: list[str] = []
+    logs: list[str] = []
+
+    async def stream(
+        client: LLMClient, messages: list[dict[str, str]], **kwargs: object,
+    ) -> AsyncIterator[ChatStreamDelta]:
+        assert "purpose" not in kwargs
+        calls.append(client.config.name)
+        if client is primary:
+            raise litellm.InternalServerError(
+                "已达到 Token Plan 用量上限 (2056)", model=client.config.model, llm_provider="openai",
+            )
+        yield ChatStreamDelta(content="ok")
+
+    monkeypatch.setattr(LLMClient, "chat_stream", stream)
+    for level in ("info", "warning"):
+        monkeypatch.setattr(f"agent.llm.llm_manager.{level}", lambda message, **kw: logs.append(message))
+    sleep = AsyncMock()
+    monkeypatch.setattr("agent.llm.llm_manager.asyncio.sleep", sleep)
+    purpose = "memory_light_model/自动捕获·事实提取"
+    result = await manager.chat_with_fallback(
+        [{"role": "user", "content": "private-fact"}], client=primary, purpose=purpose, stream=True, max_retries=1,
+    )
+    assert result.content == "ok" and calls == ["primary", "backup"]
+    sleep.assert_not_awaited()
+    assert len(logs) == 3 and "最终失败" in logs[0] and "回退成功" in logs[-1]
+    assert all(purpose in line and "private-fact" not in line for line in logs)
 
 
 @pytest.mark.asyncio

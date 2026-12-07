@@ -516,7 +516,7 @@ async def classify_reflection_feedback(
     rendered = "\n".join(user_texts)
     prompt = _FEEDBACK_PROMPT.replace("{items}", items).replace("{messages}", rendered)
     from .dedup import light_llm
-    raw = await light_llm(prompt, temperature=0.1, timeout=60.0)
+    raw = await light_llm(prompt, purpose="反思反馈分类", timeout=60.0)
     verdicts = _parse_feedback(raw or "")
     if set(verdicts) != {e.id for e in pending_review}:
         raise ValueError("反馈结果未完整覆盖本批候选")

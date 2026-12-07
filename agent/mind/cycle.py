@@ -392,6 +392,7 @@ async def think_and_decide(mind: "Mind", situation: SituationContext) -> List[De
                 tools=DECISION_TOOLS,
                 tool_choice=tc,
                 client=primary,
+                purpose="meta_decision",
                 max_retries=mc.llm_max_retries,
                 timeout=mc.llm_timeout,
             )

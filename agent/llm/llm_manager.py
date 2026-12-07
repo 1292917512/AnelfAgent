@@ -701,8 +701,7 @@ class LLMManager(BaseEntity):
         （与客户端 timeout 配置取小者生效）——调用方为轻量任务声明的
         更短超时（如审批裁决 15s）会真实生效，不被客户端配置覆盖。
 
-        purpose 标记调用用途（guardian/summarize/skill_review 等）：成功结果的
-        usage 记入缓存命中统计与 scope 成本账本，内部辅助调用与主对话同口径。
+        purpose 是固定的功能名称，用于失败、重试、回退日志及用量统计，不放入用户输入或凭据。
         record_usage=False 用于调用方自行记账的场景（主对话路径的记账权威是
         ModelInvoker.invoke——其 scope 解析链覆盖消息实体维度，本层只有
         ContextVar 维度，双写会导致缓存统计与成本账本全部翻倍）。
@@ -723,6 +722,7 @@ class LLMManager(BaseEntity):
         from agent.llm.resilience import classify_llm_error
 
         primary = client or self.get_default()
+        source = " ".join(purpose.split())[:96] or "internal"
         candidates = [primary]
         if allow_fallback and fallback_enabled(model_type):
             candidates.extend(self.get_fallback_clients(
@@ -734,6 +734,7 @@ class LLMManager(BaseEntity):
         index = 0
         while index < len(candidates):
             candidate = candidates[index]
+            label = f"LLM [{candidate.config.name}] 用途={source}"
             # 候选独立预算：挂起型失败（慢到触发单次超时）也必须留足
             # 重试退避与后续回退的空间
             candidate_budget = max(
@@ -747,7 +748,7 @@ class LLMManager(BaseEntity):
             candidate_messages = self._messages_for_candidate(candidate, messages)
             if index:
                 info(
-                    f"尝试回退: {candidate.config.name} ({candidate.config.model})",
+                    f"{label} 尝试回退至 {candidate.config.model}",
                     tag="模型",
                 )
             try:
@@ -757,6 +758,7 @@ class LLMManager(BaseEntity):
                 result = await self._chat_candidate(
                     candidate,
                     candidate_messages,
+                    label=label,
                     options=options,
                     tools=tools,
                     tool_choice=tool_choice,
@@ -767,7 +769,7 @@ class LLMManager(BaseEntity):
                     stream=stream,
                 )
                 if index:
-                    info(f"回退成功: {candidate.config.name}", tag="模型")
+                    info(f"{label} 回退成功", tag="模型")
                 if record_usage:
                     self._record_internal_usage(result, candidate, purpose)
                 return result
@@ -780,7 +782,7 @@ class LLMManager(BaseEntity):
                 # TimeoutError 等异常 str() 为空，补类型名保证日志可诊断
                 safe = self.safe_error(exc, candidate) or type(exc).__name__
                 warning(
-                    f"LLM [{candidate.config.name}] 最终失败: "
+                    f"{label} 最终失败: "
                     f"{type(exc).__name__}: {safe}",
                     tag="模型",
                 )
@@ -793,7 +795,7 @@ class LLMManager(BaseEntity):
                 if nxt > index + 1:
                     skipped = [c.config.name for c in candidates[index + 1:nxt]]
                     info(
-                        f"跳过窗口不更大的候选: {', '.join(skipped)}",
+                        f"{label} 跳过窗口不更大的候选: {', '.join(skipped)}",
                         tag="模型",
                     )
                 index = nxt
@@ -872,6 +874,7 @@ class LLMManager(BaseEntity):
         client: LLMClient,
         messages: List[Dict[str, Any]],
         *,
+        label: str,
         options: Optional[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]],
         tool_choice: Optional[Any],
@@ -955,7 +958,7 @@ class LLMManager(BaseEntity):
                         if server_wait > RETRY_AFTER_WAIT_CAP:
                             safe = self.safe_error(exc, client) or type(exc).__name__
                             warning(
-                                f"LLM [{name}] 服务端限流要求等待 {server_wait:.0f}s "
+                                f"{label} 服务端限流要求等待 {server_wait:.0f}s "
                                 f"（超过采信上限 {RETRY_AFTER_WAIT_CAP:.0f}s），"
                                 f"放弃当前候选转回退: {type(exc).__name__}: {safe}",
                                 tag="模型",
@@ -972,7 +975,7 @@ class LLMManager(BaseEntity):
                         f"{type(exc).__name__}: {safe}"
                     ) from exc
                 warning(
-                    f"LLM [{name}] 调用失败 ({classified.category.value})，"
+                    f"{label} 调用失败 ({classified.category.value})，"
                     f"退避 {delay:.1f}s 后重试 {attempt + 1}/{max_retries}: "
                     f"{type(exc).__name__}: {self.safe_error(exc, client)}",
                     tag="模型",

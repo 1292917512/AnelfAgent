@@ -29,13 +29,22 @@ class TestClassifyByExceptionType:
         "Token Plan usage limit reached; purchase credits to continue",
         "已达到 Token Plan 用量上限，请购买积分补充用量 (2056)",
     ])
-    def test_account_token_plan_limit_fails_fast(self, message: str) -> None:
+    @pytest.mark.parametrize("error_type", [litellm.RateLimitError, litellm.InternalServerError])
+    def test_account_token_plan_limit_fails_fast(
+        self, message: str, error_type: type[litellm.RateLimitError | litellm.InternalServerError],
+    ) -> None:
         """账户额度耗尽不能走瞬时限流退避，避免重复烧等待和请求。"""
-        exc = litellm.RateLimitError(message, model="m", llm_provider="openai")
+        exc = error_type(message, model="m", llm_provider="openai")
         c = classify_llm_error(exc)
         assert c.category == ErrorCategory.RATE_LIMIT
         assert not c.retryable
         assert c.should_fallback
+        assert c.status_code == exc.status_code
+
+    def test_plan_name_alone_does_not_suppress_retry(self) -> None:
+        exc = litellm.InternalServerError("Token Plan billing service unavailable", model="m", llm_provider="openai")
+        c = classify_llm_error(exc)
+        assert c.category == ErrorCategory.SERVER_ERROR and c.retryable
 
     def test_context_window(self) -> None:
         exc = litellm.ContextWindowExceededError(

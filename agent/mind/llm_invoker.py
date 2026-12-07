@@ -225,7 +225,7 @@ class ModelInvoker:
                 _tcid = _m.get("tool_call_id")
                 log(f"  [{_role}] tool_calls={len(_tc) if _tc else 0} tool_call_id={_tcid!r}", "WARNING", tag="思维")
 
-        log(f"调用 LLM: {model_name} msgs={len(messages)}", tag="思维")
+        log(f"调用 LLM: {model_name} 用途={purpose} msgs={len(messages)}", tag="思维")
         from core.tool_context import request_trace
 
         tool_names = [t.get("function", {}).get("name", "") for t in (tools or [])]
@@ -266,6 +266,7 @@ class ModelInvoker:
                     result = await _race_abort(
                         self.chat_with_retry(
                             messages, tools, tool_choice=tool_choice, options=options,
+                            purpose=purpose,
                             previous_failure=(stream_client, stream_exc)
                             if isinstance(stream_client, LLMClient) else None,
                             **observation,
@@ -275,7 +276,7 @@ class ModelInvoker:
             else:
                 result = await _race_abort(
                     self.chat_with_retry(
-                        messages, tools, tool_choice=tool_choice, options=options, **observation,
+                        messages, tools, tool_choice=tool_choice, options=options, purpose=purpose, **observation,
                     ),
                     abort_event,
                 )
@@ -393,6 +394,7 @@ class ModelInvoker:
             *,
             tool_choice: Optional[str] = None,
             options: Optional[dict] = None,
+            purpose: str = "reply",
             previous_failure: tuple[LLMClient, Exception] | None = None,
             request_observer: RequestObservation | None = None,
     ) -> ChatResult:
@@ -423,6 +425,7 @@ class ModelInvoker:
                 client=primary,
                 max_retries=mc.llm_max_retries,
                 timeout=mc.llm_timeout,
+                purpose=purpose,
                 # 主对话路径的记账权威在 ModelInvoker.invoke（scope 解析链覆盖
                 # 消息实体维度），此处关闭管理器侧记账防双写
                 record_usage=False,

@@ -87,6 +87,7 @@ async def test_relation_capture_cannot_rename_hubs_and_enqueue_their_entire_neig
     messages = [{"role": "user", "content": "既有成员关系；新增关系事实。这是足够长的材料，自动捕获应保留正式实体名称，不能把其他历史邻居全部重新标脏。"}]
     # 首次补齐出处会更新两端投影；同一来源重复提取不放大写入。
     assert await pipeline._extract_relations("group:qq:100", messages) == 1
+    assert llm.await_args.kwargs["purpose"] == "自动捕获·关系提取"
     await db.execute("DELETE FROM cognee_sync_queue")
     await db.commit()
     edge = await graph.get_relation(edge["id"])
@@ -386,6 +387,7 @@ async def test_backlog_covers_each_new_message_before_advancing(capture, monkeyp
         pass
     prompts = [call.args[0].split("【新对话（提取对象）】")[1] for call in llm.await_args_list]
     assert len(prompts) == 4
+    assert {call.kwargs["purpose"] for call in llm.await_args_list} == {"自动捕获·事实提取"}
     for row in rows:
         assert sum(row["content"] in prompt for prompt in prompts) == 1
     assert (await pipeline._journal.load("user:qq:123")).last_msg_id == 40

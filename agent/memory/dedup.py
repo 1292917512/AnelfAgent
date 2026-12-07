@@ -79,7 +79,9 @@ def _mergeable(entry: MemoryEntry) -> bool:
             and entry.importance > 0 and not entry.metadata.get("merged_into"))
 
 
-async def light_llm(prompt: str, *, temperature: float = 0.1, timeout: float = 120.0) -> str:
+async def light_llm(
+    prompt: str, *, purpose: str = "轻量记忆", temperature: float = 0.1, timeout: float = 120.0,
+) -> str:
     """轻量一次性 LLM 调用（无工具、带模型回退），供提取/合成类内部任务使用。
 
     经 chat_with_fallback 流式通道调用：按空闲窗口判死（思考/输出中不计时，
@@ -116,6 +118,7 @@ async def light_llm(prompt: str, *, temperature: float = 0.1, timeout: float = 1
         [{"role": "user", "content": prompt}],
         options=options,
         client=client,
+        purpose=f"memory_light_model/{purpose}",
         max_retries=1,
         timeout=timeout,
         stream=True,
@@ -240,7 +243,7 @@ async def _synthesize_merged_content(content: str, targets: List[MemoryEntry]) -
         f"【新记忆】\n{content}\n\n【待合并的既有记忆】\n" + "\n".join(lines)
     )
     try:
-        return await light_llm(prompt)
+        return await light_llm(prompt, purpose="写入去重·文本合并")
     except Exception as exc:
         log(f"合并文本合成失败: {exc}", "DEBUG", tag="记忆")
         return ""
@@ -440,7 +443,8 @@ _DEDUP_CONFIGS = {
             "step": 0.05,
         },
         "memory_light_model": {
-            "description": "轻量内部调用的专用模型 ID（检索规划、合并文本合成、自动捕获提取等 light_llm 通道）：指定更快的已配置模型可显著降低回复关键路径上的规划延迟（不存在/停用回落默认主模型，失败仍走回退链）；空 = 默认主模型",
+            "title": "记忆轻量模型",
+            "description": "用于自动捕获事实和关系、去重合并文本、检索规划、日期便签归档与反思处理。留空或指定模型不可用时跟随默认主模型。Cognee 抽取模型单独设置。",
             "default": "",
             "value_type": ConfigValueType.MODEL,
             "advanced": True,

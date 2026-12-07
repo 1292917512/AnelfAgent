@@ -59,14 +59,13 @@ _RATE_LIMIT_PATTERNS = (
     "quota exceeded", "requests per minute", "tokens per minute",
 )
 
-# 账户级配额耗尽（区别于 RPM/TPM 瞬时限流）：重试无意义，直接 fallback
-_ACCOUNT_QUOTA_PATTERNS = (
-    "insufficient_quota", "exceeded your current quota", "billing",
-    "credit balance", "account quota", "quota has been exhausted",
-    # MiniMax / 国内网关可能把账户额度耗尽写成 Token Plan 用量上限，
-    # 这类失败不会因短暂退避而恢复，应直接进入候选回退。
-    "token plan", "usage limit", "usage upper limit", "用量上限",
+# 只用明确的耗尽信号覆盖网关的通用错误类型。套餐名称或计费服务异常本身不能证明额度耗尽。
+_QUOTA_EXHAUSTED_PATTERNS = (
+    "insufficient_quota", "exceeded your current quota", "quota has been exhausted",
+    "account quota exceeded", "credit balance is too low", "usage limit reached",
+    "usage upper limit reached", "用量上限", "额度已耗尽", "余额不足",
 )
+_ACCOUNT_QUOTA_PATTERNS = _QUOTA_EXHAUSTED_PATTERNS + ("billing", "credit balance", "account quota")
 
 _OVERLOADED_PATTERNS = (
     "overloaded", "capacity", "service unavailable", "503",
@@ -153,10 +152,10 @@ def classify_llm_error(exc: BaseException) -> ClassifiedError:
             should_compress=True, message=message, status_code=status_code,
         )
 
-    # ---- 限流（类型）----
+    # ---- 限流及被网关包装为服务端错误的账户配额耗尽 ----
     # 必须先于溢出消息模式：TPM 限流文案（"too many tokens per minute" 类）
     # 会命中溢出模式，而 429 是瞬时限流，不该触发压缩
-    if isinstance(exc, litellm.RateLimitError):
+    if isinstance(exc, litellm.RateLimitError) or _match_any(msg_lower, _QUOTA_EXHAUSTED_PATTERNS):
         return _classify_quota_error(msg_lower, status_code)
 
     # ---- 上下文超限（消息模式兜底：部分供应商把溢出包装成 400 文本）----

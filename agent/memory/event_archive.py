@@ -115,7 +115,7 @@ async def _distill_event_note(note_date: str, content: str) -> _Distillation | N
     """返回保留要点与共同发生日；输出无法解析时保留原件供重试。"""
     prompt = _EVENT_DISTILL_PROMPT.replace("{date}", note_date).replace("{content}", content)
     try:
-        raw = await light_llm(prompt, temperature=0.3)
+        raw = await light_llm(prompt, purpose="日期便签归档", temperature=0.3)
     except Exception as exc:
         log(f"日期便签提炼失败 {note_date}: {exc}", "WARNING", tag="心跳")
         return None

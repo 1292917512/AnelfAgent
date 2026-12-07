@@ -717,7 +717,7 @@ class MemoryRetriever:
         plan = fallback
         try:
             from .dedup import light_llm
-            raw = await light_llm(_PLAN_PROMPT + query, temperature=0.1)
+            raw = await light_llm(_PLAN_PROMPT + query, purpose="检索规划")
             parsed = self._parse_plan_json(raw)
             if parsed is not None:
                 queries = [

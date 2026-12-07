@@ -426,7 +426,7 @@ class AutoCapturePipeline:
             .replace("{background}", previous or "（无）")
             .replace("{new_messages}", "\n".join(lines))
         )
-        raw = await light_llm(prompt, temperature=0.2, timeout=120.0)
+        raw = await light_llm(prompt, purpose="自动捕获·事实提取", temperature=0.2)
         return parse_extraction(raw, max_items=limit)
 
     async def _topic_vocab_section(self) -> str:
@@ -550,7 +550,7 @@ class AutoCapturePipeline:
         adapter = parts[1] if len(parts) >= 3 else ""
         prompt = build_extract_prompt(scope_key, scope_key, adapter, material)
         try:
-            raw = await light_llm(prompt, temperature=0.2, timeout=120.0)
+            raw = await light_llm(prompt, purpose="自动捕获·关系提取", temperature=0.2)
         except Exception as exc:
             log(f"关系抽取调用失败 [{scope_key}]: {exc}", "DEBUG", tag="记忆")
             return 0

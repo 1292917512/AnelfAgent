@@ -157,8 +157,9 @@ class TestStreamFallback:
         mind.config = SimpleNamespace(llm_timeout=30, log_ai_output=False)
         mind.llm_manager = None
 
-        async def fake_retry(messages, tools, *, tool_choice=None, options=None, previous_failure=None):
+        async def fake_retry(messages, tools, *, tool_choice=None, options=None, previous_failure=None, purpose):
             captured["called"] = True
+            assert purpose == "reply"
             assert previous_failure[0] is client
             assert isinstance(previous_failure[1], RuntimeError)
             return fallback_result

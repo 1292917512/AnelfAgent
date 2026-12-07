@@ -69,7 +69,8 @@ async def promote_reflection(
             "关于用户/群组的长期事实归相应对象；运行日志、巡检完成、临时任务状态、"
             "缺少对象标识或无法明确归属的认知选择 none，不得猜测身份。\n"
             + json.dumps({"candidates": targets, "reflection": entry.content,
-                          "evidence": entry.metadata.get("evidence", {})}, ensure_ascii=False)
+                          "evidence": entry.metadata.get("evidence", {})}, ensure_ascii=False),
+            purpose="反思主体识别",
         ))
         if subject.target == "none":
             lifecycle.update(status="denied", reason=subject.reason)
@@ -87,7 +88,8 @@ async def promote_reflection(
             + json.dumps({"target": f"{current['scope_type']}:{current['scope_id']}",
                           "profile": current["personality"], "reflection": entry.content,
                           "evidence": entry.metadata.get("evidence", {}),
-                          "subject_reason": subject.reason}, ensure_ascii=False)
+                          "subject_reason": subject.reason}, ensure_ascii=False),
+            purpose="反思晋升决策",
         ))
         if decision.action == "reject":
             lifecycle.update(status="denied", reason=decision.reason)
