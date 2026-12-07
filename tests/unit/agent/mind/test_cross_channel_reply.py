@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from agent.llm.reply_reasoning import ReplyPreference
+from agent.memory.recall_policy import RecallPolicy
 from agent.messages.presets import MessageGroupUser, MessageUser
 from agent.mind.decisions import resolve_reply_target
 from agent.mind.prefrontal_cortex import PrefrontalCortex
@@ -90,6 +92,45 @@ async def test_internal_notification_replaces_preview_without_claiming_user_spee
     assert signal.last_addressed_ts_ns == message.created_ts_ns
     assert signal.first_unread_ts_ns == message.created_ts_ns
     assert pfc.get_group_recent_senders(message.entity_scope) == [("user", "")]
+
+
+@pytest.mark.parametrize("arrival", ["user_first", "notice_first", "platform_event"])
+async def test_pending_chat_options_survive_notifications_without_changing_their_identity(arrival: str) -> None:
+    pfc = _pfc()
+    pfc.append_notification = AsyncMock(return_value=True)
+    mind = SimpleNamespace(pfc=pfc, _active_scopes=set())
+    preference = ReplyPreference(model_id="demo", effort="off")
+    policy = RecallPolicy(level="off", background=False)
+    chat = MessageUser(uid="1", adapter_key="webui", text_content="核对本地任务", created_ts_ns=100,
+                       reply_reasoning=preference, recall_policy=policy)
+    scope = chat.entity_scope
+    if arrival != "notice_first":
+        await pfc.add_task(chat)
+    if arrival == "platform_event":
+        await pfc.add_task(MessageUser(uid="1", adapter_key="webui", text_content="状态更新",
+                                       message_kind="event", created_ts_ns=200))
+    else:
+        await pfc.enqueue_reply(scope, "webui", "状态更新", "后台通知")
+    if arrival == "notice_first":
+        await pfc.add_task(chat)
+    signal = pfc.get_pending_signal(scope)
+    assert signal is not None and signal.preview == "状态更新" and signal.kind in {"system", "event"}
+    target = resolve_reply_target(mind, scope)
+    assert target is not None and target.reply_reasoning == preference and target.recall_policy == policy
+    assert resolve_reply_target(mind, scope) is None
+
+
+async def test_consumed_chat_options_do_not_leak_to_a_later_notice() -> None:
+    pfc = _pfc()
+    pfc.append_notification = AsyncMock(return_value=True)
+    chat = MessageUser(uid="1", adapter_key="webui", text_content="检查", created_ts_ns=100,
+                       reply_reasoning=ReplyPreference(model_id="demo", effort="high"),
+                       recall_policy=RecallPolicy(level="fast"))
+    await pfc.add_task(chat)
+    await pfc.enqueue_reply(chat.entity_scope, "webui", "后台完成", "后台通知")
+    assert not pfc.consume_scope_task(chat.entity_scope, through_ts=chat.created_ts_ns)
+    target = resolve_reply_target(SimpleNamespace(pfc=pfc, _active_scopes=set()), chat.entity_scope)
+    assert target is not None and target.reply_reasoning is None and target.recall_policy is None
 
 
 class TestCrossChannelIsolation:

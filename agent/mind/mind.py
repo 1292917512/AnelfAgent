@@ -264,8 +264,7 @@ class Mind:
                 self, anything, images, adapter_key=adapter_key, completion=completion,
             )
         finally:
-            # 回复工作完成边界：execute_reply 路径此时尚未注销 scope（不收口），
-            # PROACTIVE 直调路径无登记（无其他活跃即归零）
+            # 普通回复和主动联系由会话所有者在检查点清理后收尾，直接调用时在此复位。
             self._reset_phase_if_idle()
 
     async def reflect(

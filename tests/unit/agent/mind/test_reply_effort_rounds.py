@@ -8,7 +8,7 @@ from helpers.think_loop_fakes import FakeMind, end_reply_result, run_think_loop,
 
 from agent.llm import LLMClient, LLMClientConfig
 from agent.llm.reply_reasoning import ReplyPreference
-from agent.messages import build_entity_scope
+from agent.messages import MessageUser, build_entity_scope
 from agent.mind.prefrontal_cortex import PendingSignal, PrefrontalCortex
 from agent.mind.reply_reasoning import ReplyReasoning
 from core.conversation_scope import bind_scope, reset_scope
@@ -57,6 +57,44 @@ async def test_real_round_counter_and_protocol_defaults(monkeypatch, anything, s
             assert plan is not None
             plan.suggestion = suggestion
             await run_think_loop(mind, anything=anything, base_messages=MESSAGES.copy(), safety_limit=7)
+    finally:
+        reset_scope(token)
+    assert observed == expected
+
+
+@pytest.mark.parametrize(("initial", "manual", "expected"), [
+    ("low", None, ["low", "low", "medium"]),
+    ("high", None, ["high", "high", "high"]),
+    ("", "off", ["none", "none", "none"]),
+])
+async def test_only_real_interjection_retires_automatic_reduction(monkeypatch, initial, manual, expected):
+    client = _client()
+    msg = MessageUser(uid="web_user", session_id="rounds", adapter_key="webui", text_content="你好")
+    mind = FakeMind(rounds=[tool_result("", ["read_a"]), tool_result("", ["read_b"]), end_reply_result()])
+    mind.models.llm = client
+    changes = [
+        {"id": 1, "ts_ns": 10, "role": "system", "content": "后台状态更新"},
+        {"id": 2, "ts_ns": 20, "role": "user", "content": str(msg.model_copy(update={"text_content": "改完再回归"}))},
+    ]
+    observed = []
+    invoke = mind.model_invoker.invoke
+
+    async def fetch(_mind, _anything, _ts, since_id=0):
+        return changes[since_id:len(observed)]
+
+    async def capture(*args, **kwargs):
+        observed.append(client._build_kwargs(MESSAGES, kwargs["options"])["extra_body"]["reasoning_effort"])
+        return await invoke(*args, **kwargs)
+
+    monkeypatch.setattr("agent.mind.execution.messages._fetch_new_messages", fetch)
+    monkeypatch.setattr(mind.model_invoker, "invoke", capture)
+    preference = ReplyPreference(model_id="demo", effort=manual) if manual else None
+    token = bind_scope(SCOPE)
+    try:
+        with mind.reply_reasoning.turn(SCOPE, client, preference) as plan:
+            if plan is not None:
+                plan.suggestion = initial
+            await run_think_loop(mind, anything=msg, base_messages=[{"role": "user", "content": str(msg)}])
     finally:
         reset_scope(token)
     assert observed == expected

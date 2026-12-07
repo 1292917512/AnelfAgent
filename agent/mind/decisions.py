@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import time
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from agent.heartbeat.log import append_entry as _hb_append
@@ -18,7 +17,7 @@ from agent.messages import (
     parse_entity_scope,
 )
 from agent.mind.autonomous import Decision, DecisionType, MindPhase
-from agent.mind.execution.reply_journal import clear_settled_reply
+from agent.mind.execution.reply import run_owned_reply
 from agent.task.reflection import SELF_REFLECTION_TASK
 from core.log import log
 
@@ -58,44 +57,7 @@ async def execute_reply(mind: Mind, decision: Decision) -> bool:
         log(f"回复目标已失效或无待处理消息: {target}", "WARNING", tag="思维")
         return False
 
-    # scope 一律按解析后的实体规范化（target 可能是裸 ID "123"，
-    # 直接用会导致去重登记与中断匹配失效）
-    scope = anything.entity_scope if anything else ""
-    if scope in mind._active_scopes:
-        log(f"跳过重复回复: {scope}", "DEBUG", tag="思维")
-        return False
-    # 激活时刻先于活跃登记：accept_feel 的中断判定以登记为准，
-    # 登记后到达的中断请求 requested_at ≥ 激活时刻，启动清理不会误清
-    mind._reply_activated_at[scope] = time.time()
-    mind._active_scopes.add(scope)
-    mind._reply_idle_event.clear()
-    # 崩溃尾部修复：登记进行中回复检查点（正常/协作中断结束在 finally 清除；
-    # 进程崩溃/SIGKILL 残留的行由启动 recover_interrupted 扫描并注入中断元消息）
-    _checkpoint_registered = False
-    try:
-        await mind.conversation_data.router.sqlite.record_reply_checkpoint(
-            scope, adapter_key=getattr(anything, "adapter_key", "") or "",
-            phase="reply",
-        )
-        _checkpoint_registered = True
-    except Exception as exc:
-        log(f"回复检查点登记失败（不影响回复）: {exc}", "DEBUG", tag="思维")
-    settled = False
-    try:
-        adapter_key = getattr(anything, "adapter_key", "") or ""
-        mind.set_phase(MindPhase.RECALLING)
-
-        ok = await mind.reply(anything, adapter_key=adapter_key)
-        settled = True
-        return ok
-    finally:
-        mind._active_scopes.discard(scope)
-        mind._reply_activated_at.pop(scope, None)
-        if _checkpoint_registered and settled:
-            await clear_settled_reply(mind, scope)
-        if not mind._active_scopes:
-            mind._reply_idle_event.set()
-        mind._reset_phase_if_idle()
+    return await run_owned_reply(mind, anything, phase="reply")
 
 
 async def execute_reflect(mind: Mind, decision: Optional[Decision] = None) -> int:
@@ -197,25 +159,22 @@ async def execute_proactive(mind: Mind, decision: Decision) -> bool:
     content = decision.content
     if not target or not content:
         return False
-    anything = resolve_reply_target(mind, target)
-    if not anything:
-        anything = routable_target(mind, target)
-    if not anything:
+    scope = normalize_target_scope(mind, target)
+    if not scope:
         log(f"PROACTIVE 目标不可路由，已放弃: {target}", "WARNING", tag="思维")
         _hb_append(f"主动消息放弃: 目标 '{target}' 无法解析为可路由会话 - {decision.content[:40]}")
         return False
-    if await _target_is_empty_conversation(anything.entity_scope):
+    if await _target_is_empty_conversation(scope):
         log(f"PROACTIVE 目标为空会话，已放弃: {target}", "WARNING", tag="思维")
         _hb_append(f"主动消息放弃: 目标 '{target}' 从未有过对话（空会话），不主动打扰 - {decision.content[:40]}")
         return False
 
-    # 回复所有权：与 execute_reply 同一登记协议——PROACTIVE 也是该会话的
-    # 回复周期所有者（出站事实面据此放行本会话投递、拦截他链代答）
-    scope = anything.entity_scope if anything else ""
     if scope in mind._active_scopes:
         log(f"PROACTIVE 跳过（会话回复在飞）: {scope}", "DEBUG", tag="思维")
         return False
 
+    # 主动联系通过检查后才认领同一会话的待办，放弃或取消检查不影响原队列。
+    anything = resolve_reply_target(mind, scope) or _build_target_message(scope)
     proactive_prompt = (
         f"你要主动联系 {target}。\n"
         f"原因：{decision.reason or '主动关心'}\n"
@@ -224,35 +183,11 @@ async def execute_proactive(mind: Mind, decision: Decision) -> bool:
     )
     mind.pfc.add_temporary(
         {"role": "user", "content": proactive_prompt},
-        scope=anything.entity_scope,
+        scope=scope,
     )
 
-    adapter_key = getattr(anything, "adapter_key", "") if anything else ""
     log(f"AI 主动消息: target={target}", tag="思维")
-    mind._reply_activated_at[scope] = time.time()
-    mind._active_scopes.add(scope)
-    mind._reply_idle_event.clear()
-    checkpoint_registered = False
-    settled = False
-    try:
-        try:
-            await mind.conversation_data.router.sqlite.record_reply_checkpoint(
-                scope, adapter_key=adapter_key or "", phase="proactive",
-            )
-            checkpoint_registered = True
-        except Exception as exc:
-            log(f"主动消息检查点登记失败（不影响执行）: {exc}", "DEBUG", tag="思维")
-        ok = await mind.reply(anything, adapter_key=adapter_key)
-        settled = True
-        return ok
-    finally:
-        mind._active_scopes.discard(scope)
-        mind._reply_activated_at.pop(scope, None)
-        if checkpoint_registered and settled:
-            await clear_settled_reply(mind, scope)
-        if not mind._active_scopes:
-            mind._reply_idle_event.set()
-        mind._reset_phase_if_idle()
+    return await run_owned_reply(mind, anything, phase="proactive")
 
 
 async def execute_tool_action(mind: Mind, decision: Decision) -> None:
@@ -421,6 +356,7 @@ def _build_target_message(scope: str, signal: PendingSignal | None = None) -> Ev
         message._trace_message_id = signal.message_id
         message._trace_input_preview = signal.preview
         message.reply_reasoning = signal.reply_reasoning
+        message.recall_policy = signal.recall_policy
     return message
 
 

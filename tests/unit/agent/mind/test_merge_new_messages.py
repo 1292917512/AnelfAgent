@@ -9,6 +9,7 @@ import pytest
 from agent.mind.execution import messages as message_updates
 from agent.mind.execution.messages import _merge_new_messages
 from agent.mind.execution.state import ThinkMode
+from agent.mind.reply_reasoning import ReplyReasoning
 
 
 def _msgs(n: int, chars: int = 0) -> list:
@@ -29,7 +30,7 @@ def _ctx(consumed: list) -> SimpleNamespace:
     return SimpleNamespace(
         mode=ThinkMode.REPLY,
         anything=SimpleNamespace(entity_scope="user_web:u1"),
-        mind=SimpleNamespace(pfc=pfc),
+        mind=SimpleNamespace(pfc=pfc, reply_reasoning=ReplyReasoning(pfc)),
         tool_chain=[],
         execution_steps=[],
         current_scope="user_web:u1",

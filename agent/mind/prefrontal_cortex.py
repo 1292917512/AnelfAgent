@@ -2,8 +2,9 @@
 
 不依赖 Mind；由运行时共享，消息标签经构造注入的 ToolAssembly 激活工具。
 
-模型看到通知的真实类别，平台来源不列入群发言者或用户画像任务。
-不新增模型调用或 token；仅改变动态队列事实，不改稳定前缀。
+模型看到通知的真实类别，待回复用户指定的思考和召回设置独立于通知预览。
+Token 影响：沿用用户选择的召回范围和思考预算，不额外请求模型。
+缓存影响：队列元数据不写入对话正文和稳定前缀。
 
 职责：
 - 消息队列管理（pending_user / pending_group / pending_analysis，按 scope 分桶隔离）
@@ -36,6 +37,7 @@ from core.log import log
 from core.tags import etag_all
 
 if TYPE_CHECKING:
+    from agent.memory.recall_policy import RecallPolicy
     from agent.mind.tool_assembly import ToolAssembly
     from agent.storage.data_center import ConversationData
     from agent.storage.sqlite_backend import SqliteBackend
@@ -67,7 +69,7 @@ class PendingSignal:
 
     to_me/kind 为元决策态势提供直接判据（群消息是否 @ 了机器人、
     是否平台推送而非真人聊天），与消息渲染的 [to_me:]/[kind:] 标签同源。
-    未读起点与最近定向消息时间用于动态感知筛选，不保存消息正文副本。
+    最新事件决定预览，最新未读聊天决定回复设置。两者可能以不同顺序完成入库。
     """
 
     preview: str = ""
@@ -75,10 +77,40 @@ class PendingSignal:
     to_me: bool = False
     kind: str = ""
     message_id: str = ""
-    reply_reasoning: ReplyPreference | None = None
     created_ts_ns: int = 0
     first_unread_ts_ns: int = 0
     last_addressed_ts_ns: int = 0
+    last_chat_ts_ns: int = 0
+    reply_reasoning: ReplyPreference | None = None
+    recall_policy: RecallPolicy | None = None
+
+    def record_input(self, message: Everything) -> None:
+        """按输入到达时间更新预览和聊天设置，允许通知与用户消息交错。"""
+        ts = message.created_ts_ns
+        kind = message.message_kind or "chat"
+        to_me = bool(getattr(message, "to_me", False))
+        self.first_unread_ts_ns = min(self.first_unread_ts_ns or ts, ts)
+        if kind == "chat":
+            if message.scope_type != "group" or to_me:
+                self.last_addressed_ts_ns = max(self.last_addressed_ts_ns, ts)
+            if ts >= self.last_chat_ts_ns:
+                self.last_chat_ts_ns = ts
+                self.reply_reasoning = message.reply_reasoning
+                self.recall_policy = message.recall_policy
+        if ts >= self.created_ts_ns:
+            self.created_ts_ns = ts
+            self.preview = message.get_text_content()[:300]
+            self.adapter_key = message.adapter_key
+            self.message_id = message.adapter_message_id
+            self.to_me = to_me
+            self.kind = "" if kind == "chat" else kind
+
+    def acknowledge_through(self, ts: int) -> None:
+        """较新事件仍在排队时，只清除已并入上下文的聊天设置。"""
+        self.first_unread_ts_ns = max(self.first_unread_ts_ns, ts + 1)
+        if self.last_chat_ts_ns <= ts:
+            self.reply_reasoning = None
+            self.recall_policy = None
 
 
 def _pfc_persist_enabled() -> bool:
@@ -419,38 +451,13 @@ class PrefrontalCortex:
         if hasattr(anything, "media_segments") and anything.media_segments:
             self._pending_media.setdefault(scope, []).extend(anything.media_segments)
 
-        preview = anything.get_text_content()[:300] if hasattr(anything, "get_text_content") else str(anything)[:300]
-        adapter_key = getattr(anything, "adapter_key", "") or ""
-        message_kind = getattr(anything, "message_kind", "chat") or "chat"
-        previous = self._pending_signals.get(scope)
-        signal = PendingSignal(
-            message_id=anything.adapter_message_id,
-            reply_reasoning=anything.reply_reasoning,
-            created_ts_ns=anything.created_ts_ns,
-            preview=preview,
-            adapter_key=adapter_key,
-            to_me=bool(getattr(anything, "to_me", False)),
-            kind="" if message_kind == "chat" else message_kind,
-            first_unread_ts_ns=(previous.first_unread_ts_ns if previous else 0) or anything.created_ts_ns,
-            last_addressed_ts_ns=previous.last_addressed_ts_ns if previous else 0,
-        )
-        if message_kind == "chat" and (anything.scope_type != "group" or signal.to_me):
-            signal.last_addressed_ts_ns = max(signal.last_addressed_ts_ns, anything.created_ts_ns)
-        if previous is not None:
-            signal.first_unread_ts_ns = min(previous.first_unread_ts_ns or anything.created_ts_ns,
-                                          anything.created_ts_ns)
-            if anything.created_ts_ns < previous.created_ts_ns:
-                signal.message_id = previous.message_id
-                signal.reply_reasoning = previous.reply_reasoning
-                signal.created_ts_ns = previous.created_ts_ns
-                signal.preview = previous.preview
-                signal.to_me = previous.to_me
-                signal.kind = previous.kind
-
+        message_kind = anything.message_kind or "chat"
+        signal = self._pending_signals.get(scope) or PendingSignal()
+        signal.record_input(anything)
+        self._pending_signals[scope] = signal
         self._unread_counts[scope] = self._unread_counts.get(scope, 0) + 1
         if isinstance(anything, EverythingGroup) and anything.is_group_scope:
             self.pending_group.append(scope)
-            self._pending_signals[scope] = signal
             uid = str(anything.uid) if anything.uid and anything.uid not in (0, "0") else ""
             name = getattr(anything, "user_name", "") or ""
             if uid and message_kind == "chat":
@@ -464,7 +471,6 @@ class PrefrontalCortex:
                 await self._handle_group_message(anything)
         else:
             self.pending_user.append(scope)
-            self._pending_signals[scope] = signal
 
         if message_kind == "chat":
             await self._handle_user_message(anything)
@@ -670,7 +676,7 @@ class PrefrontalCortex:
             return False
         signal = self._pending_signals.get(scope)
         if through_ts is not None and signal and signal.created_ts_ns > through_ts:
-            signal.first_unread_ts_ns = max(signal.first_unread_ts_ns, through_ts + 1)
+            signal.acknowledge_through(through_ts)
             return False
         self._clear_scope_state(scope)
         removed_user = self._consume_from_queue(self.pending_user, scope)
@@ -739,7 +745,6 @@ class PrefrontalCortex:
             if kind:
                 signal.to_me = False
                 signal.message_id = ""
-                signal.reply_reasoning = None
             self._pending_signals[scope] = signal
 
     # ==================================================================

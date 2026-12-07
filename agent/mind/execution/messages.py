@@ -111,6 +111,7 @@ async def _merge_new_messages(ctx: ExecutionContext, state: RoundState) -> bool:
     # 用户插话重置守卫链：用户新消息改变了语境，
     # 跨插话的"重复调用"不再构成死循环
     if _maybe_reset_guardrail_for_interjection(ctx.guardrail, merged):
+        mind.reply_reasoning.on_interjection(ctx.current_scope)
         state.consecutive_tool_errors = 0
         log("用户插话，重置工具守卫链", "DEBUG", tag="守卫")
     state.last_merged_ts = max(state.last_merged_ts, *(m["ts_ns"] for m in merged))

@@ -1,4 +1,9 @@
-"""对话执行入口：会话隔离、上下文准备、中断与回复收尾。"""
+"""对话执行入口：会话隔离、上下文准备、中断与回复收尾。
+
+模型看到：启动时修改的会话档位在首次请求前生效，主动消息沿用独立来源。
+Token 影响：仅使用所选思考预算，不为启动或恢复增加模型调用。
+缓存影响：会话所有权和检查点只存在运行态，不修改稳定前缀。
+"""
 
 
 from __future__ import annotations
@@ -6,14 +11,16 @@ from __future__ import annotations
 import time
 import uuid
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
+from agent.mind.autonomous import MindPhase
 from agent.mind.execution.loop import think_loop
 from agent.mind.execution.messages import (
     _consume_pending_for_scope,
     snapshot_watermark,
 )
 from agent.mind.execution.reply_finalize import complete_reply, fail_reply
+from agent.mind.execution.reply_journal import clear_settled_reply
 from agent.mind.execution.state import ThinkMode
 from agent.mind.execution.tool_execution import _await_with_abort
 from agent.mind.execution.vision import apply_vision
@@ -24,11 +31,45 @@ from core.event_bus import (
     EVENT_BEFORE_REPLY,
     event_bus,
 )
+from core.log import log
 
 if TYPE_CHECKING:
     from agent.llm import ImageContent
     from agent.messages import Everything
     from agent.mind.mind import Mind
+
+
+async def run_owned_reply(mind: Mind, anything: Everything, *, phase: Literal["reply", "proactive"]) -> bool:
+    """持有目标会话直至终态清理完成，取消时释放所有权并保留未完成的恢复依据。"""
+    scope, adapter = anything.entity_scope, anything.adapter_key
+    if scope in mind._active_scopes:
+        return False
+    # 先登记时间，确保启动期间的停止请求不会被当作旧请求清除。
+    mind._reply_activated_at[scope] = time.time()
+    mind._active_scopes.add(scope)
+    mind._reply_idle_event.clear()
+    try:
+        with mind.reply_reasoning.turn(scope, mind.models.llm, anything.reply_reasoning):
+            try:
+                await mind.conversation_data.router.sqlite.record_reply_checkpoint(
+                    scope, adapter_key=adapter, phase=phase,
+                )
+                registered = True
+            except Exception as exc:
+                registered = False
+                log(f"回复检查点登记失败 [{phase}] ({scope}): {exc}", "DEBUG", tag="思维")
+            if phase == "reply":
+                mind.set_phase(MindPhase.RECALLING)
+            ok = await mind.reply(anything, adapter_key=adapter)
+            if registered:
+                await clear_settled_reply(mind, scope)
+            return ok
+    finally:
+        mind._active_scopes.discard(scope)
+        mind._reply_activated_at.pop(scope, None)
+        if not mind._active_scopes:
+            mind._reply_idle_event.set()
+        mind._reset_phase_if_idle()
 
 
 async def reply_entry(

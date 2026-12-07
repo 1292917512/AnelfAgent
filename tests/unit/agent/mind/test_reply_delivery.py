@@ -85,6 +85,10 @@ async def test_final_send_can_finish_in_one_model_call_only_after_confirmed_deli
     if status != "sent":
         assert any("未接受同批 end_reply" in str(message.get("content", ""))
                    for message in completion["messages"] if message.get("role") == "system")
+        hint = mind.sent_messages[1][-1]["content"]
+        if status in {"failed", "unknown"}:
+            assert ("最近一次发送失败" if status == "failed" else "重发前先核对目标会话") in hint
+        assert "无需为此再查历史" not in hint
     sender.assert_not_awaited()
 
 
@@ -252,12 +256,14 @@ async def test_end_output_and_internal_boundaries_with_interim_enabled(anything,
 async def test_closing_text_after_explicit_reply_is_not_sent_twice(anything, sender):
     mind, completion = await _run([tool_result("", ["send_message"]), text_result("好了我已回复。")], anything)
     assert mind.executed_tools == ["send_message"]
+    assert "无需为此再查历史" in mind.sent_messages[1][-1]["content"]
     assert not any(m.get("_source", {}).get("origin") == "reply_delivery" for m in completion["messages"])
     sender.assert_not_awaited()
 
 
 async def test_new_work_after_progress_allows_final(anything, sender):
-    await _run([tool_result("", ["send_message"]), tool_result("查询中", ["recall"]), text_result("最终结果。")], anything)
+    mind, _ = await _run([tool_result("", ["send_message"]), tool_result("查询中", ["recall"]), text_result("最终结果。")], anything)
+    assert "无需为此再查历史" not in mind.sent_messages[2][-1]["content"]
     assert sender.await_args.args[2] == "最终结果。"
 
 

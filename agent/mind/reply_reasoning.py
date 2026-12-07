@@ -72,6 +72,11 @@ class ReplyReasoning:
 
     @contextmanager
     def turn(self, scope: str, client: object, preference: ReplyPreference | None) -> Iterator[ReplyEffortPlan | None]:
+        """同一会话从认领到回复循环共享一次选择，直接进入循环时由调用方持有。"""
+        current = self._active.get(scope)
+        if current is not None:
+            yield current.plan
+            return
         if not isinstance(client, LLMClient):
             yield None
             return
@@ -97,6 +102,12 @@ class ReplyReasoning:
         pending = self._pfc.get_pending_signal(scope)
         if pending is not None and (pending.reply_reasoning is None or pending.reply_reasoning.model_id == model_id):
             pending.reply_reasoning = preference
+
+    def on_interjection(self, scope: str) -> None:
+        """新用户输入超出首轮判断的证据范围，撤回自动降档，保留手动选择和高档建议。"""
+        reply = self._active.get(scope)
+        if reply is not None and reply.plan is not None and reply.plan.suggestion == "low":
+            reply.plan = None
 
     def options(
         self, scope: str, client: object, number: int, base: dict[str, Any] | None,

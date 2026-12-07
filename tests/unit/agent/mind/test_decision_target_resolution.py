@@ -12,8 +12,10 @@ require_pending=False 分支拼出裸 id 会话（真实待回复条目不被消
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -26,6 +28,7 @@ from agent.mind.decisions import (
     routable_target,
 )
 from agent.mind.prefrontal_cortex import PrefrontalCortex
+from agent.mind.reply_reasoning import ReplyReasoning
 
 _UID = 1292917512
 _CANONICAL = "user_qq:1292917512"
@@ -38,6 +41,60 @@ def _mind(*, queued: tuple[str, ...] = (), registered: tuple[tuple[str, str], ..
     for scope, adapter in registered:
         pfc.set_adapter_key(scope, adapter)
     return SimpleNamespace(pfc=pfc, _active_scopes=set())
+
+
+def _reply_mind(*, queued: bool = True) -> Any:
+    mind = _mind(queued=(_CANONICAL,) if queued else ())
+    mind._reply_activated_at = {}
+    mind._reply_idle_event = asyncio.Event()
+    mind._reply_idle_event.set()
+    mind._reset_phase_if_idle = Mock()
+    mind.set_phase = Mock()
+    mind.models = SimpleNamespace(llm=None)
+    mind.reply_reasoning = ReplyReasoning(mind.pfc)
+    mind.conversation_data = SimpleNamespace(router=SimpleNamespace(sqlite=AsyncMock()))
+    mind.reply = AsyncMock(return_value=True)
+    return mind
+
+
+@pytest.mark.parametrize("stage", ["record_reply_checkpoint", "clear_reply_checkpoint"])
+async def test_cancelled_checkpoint_releases_conversation(stage: str) -> None:
+    from agent.mind.autonomous import Decision, DecisionType
+
+    mind = _reply_mind()
+    sqlite = mind.conversation_data.router.sqlite
+    getattr(sqlite, stage).side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await execute_reply(mind, Decision(type=DecisionType.REPLY, target=_CANONICAL))
+    assert not mind._active_scopes and not mind._reply_activated_at
+    assert mind._reply_idle_event.is_set()
+    mind._reset_phase_if_idle.assert_called_once()
+    assert mind.reply.await_count == (0 if stage == "record_reply_checkpoint" else 1)
+
+
+async def test_setting_changed_during_checkpoint_applies_to_the_first_request() -> None:
+    from agent.llm import LLMClient, LLMClientConfig
+    from agent.llm.reply_reasoning import ReplyPreference
+    from agent.mind.autonomous import Decision, DecisionType
+
+    mind = _reply_mind()
+    client = LLMClient(LLMClientConfig(name="demo", model="demo", supports_reasoning=True,
+                                      thinking={"param": "enable_thinking", "on": True, "off": False}))
+    mind.models.llm = client
+    manager = mind.reply_reasoning
+    mind.conversation_data.router.sqlite.record_reply_checkpoint.side_effect = (
+        lambda *_args, **_kwargs: manager.update(_CANONICAL, "demo", "off"))
+    observed = []
+
+    async def reply(message, **kwargs) -> bool:
+        with manager.turn(message.entity_scope, client, message.reply_reasoning):
+            observed.append(manager.options(message.entity_scope, client, 1, None))
+        return True
+
+    mind.reply = reply
+    assert await execute_reply(mind, Decision(type=DecisionType.REPLY, target=_CANONICAL))
+    assert observed == [{"_reply_effort": ReplyPreference(model_id="demo", effort="off")}]
+    assert manager.options(_CANONICAL, client, 1, None) is None
 
 
 class TestNormalizeTargetScope:
@@ -166,8 +223,6 @@ class TestProactiveEmptyConversation:
     """PROACTIVE 决策对空会话（从未有过用户消息）前置放弃，不进入回复周期。"""
 
     async def test_proactive_aborts_on_empty_conversation(self, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
         from agent.mind import decisions as de
 
         async def _empty(_scope: str):
@@ -177,17 +232,12 @@ class TestProactiveEmptyConversation:
         monkeypatch.setattr(
             "agent.channel.outbound_guard.target_has_interaction", _empty)
 
-        mind = SimpleNamespace(
-            pfc=PrefrontalCortex(SimpleNamespace()),  # type: ignore[arg-type]
-            _active_scopes=set(),
-            reply=AsyncMock(),
-        )
+        mind = _reply_mind()
         await de.execute_proactive(mind, _decision(target=_CANONICAL, content="在吗"))
-        assert mind.reply.await_count == 0
+        mind.reply.assert_not_awaited()
+        assert [row[0] for row in mind.pfc.peek_all_tasks()] == [_CANONICAL]
 
     async def test_proactive_proceeds_when_interacted(self, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
-
         from agent.mind import decisions as de
 
         async def _interacted(_scope: str):
@@ -197,24 +247,7 @@ class TestProactiveEmptyConversation:
         monkeypatch.setattr(
             "agent.channel.outbound_guard.target_has_interaction", _interacted)
 
-        import asyncio
-
-        mind = SimpleNamespace(
-            pfc=PrefrontalCortex(SimpleNamespace()),  # type: ignore[arg-type]
-            _active_scopes=set(),
-            _reply_activated_at={},
-            _reply_idle_event=asyncio.Event(),
-            _reset_phase_if_idle=lambda: None,
-            conversation_data=SimpleNamespace(
-                router=SimpleNamespace(
-                    sqlite=SimpleNamespace(
-                        record_reply_checkpoint=AsyncMock(),
-                        clear_reply_checkpoint=AsyncMock(),
-                    ),
-                ),
-            ),
-            reply=AsyncMock(),
-        )
+        mind = _reply_mind(queued=False)
         await de.execute_proactive(mind, _decision(target=_CANONICAL, content="在吗"))
         assert mind.reply.await_count == 1
         # 所有权登记在 finally 中注销，不残留
