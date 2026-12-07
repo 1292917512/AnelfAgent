@@ -83,7 +83,8 @@ class WorkspaceService:
             return self.workspace_root()
         from services.filesystem import safe_workspace_path
         try:
-            return safe_workspace_path(path)
+            # 文件树返回的相对路径逐段有效，先锚定再做沙箱检查，避免工具层剥掉与根同名的首段。
+            return safe_workspace_path(os.path.join(self.workspace_root(), path))
         except ValueError as e:
             raise WorkspaceError(403, str(e)) from e
 

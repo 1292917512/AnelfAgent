@@ -89,6 +89,10 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
     set((s) => ({ loadingDirs: { ...s.loadingDirs, [key]: true } }));
     try {
       const res = await workspaceApi.tree(path, 1, root);
+      // path 是整棵虚拟树的行键，不能把根目录或其他分支的节点挂到当前目录下。
+      if (res.data.path !== path || res.data.children.some((child) => parentPath(child.path) !== path)) {
+        throw new Error(t("files.loadFailed"));
+      }
       set((s) => {
         const children = s.trees[root].children;
         if (children === null) return { loadingDirs: { ...s.loadingDirs, [key]: false } };

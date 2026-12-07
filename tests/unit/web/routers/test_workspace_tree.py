@@ -8,13 +8,14 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException, UploadFile
 
 from core.config import ConfigManager
 from services import workspace as ws_mod
-from web.routers.workspace import MoveRequest, get_tree, move_entry, search_files, upload_file
+from web.routers.workspace import MoveRequest, get_tree, move_entry, read_file, search_files, upload_file
 
 
 @pytest.fixture
@@ -70,6 +71,16 @@ class TestGetTree:
         assert result["path"] == "sub"
         assert [c["name"] for c in result["children"]] == ["a.txt"]
 
+    async def test_subdir_named_like_workspace_keeps_its_path(self, ws: Path) -> None:
+        nested = ws / ws.name
+        nested.mkdir()
+        (nested / "b.txt").write_text("nested", encoding="utf-8")
+        result = await get_tree(path=ws.name, depth=1, root="workspace")
+        assert result["path"] == ws.name
+        assert [c["path"] for c in result["children"]] == [f"{ws.name}/b.txt"]
+        opened = await read_file(path=result["children"][0]["path"], root="workspace")
+        assert opened["content"] == "nested"
+
     async def test_top_level_not_limited_by_global_budget(self, tmp_path, monkeypatch) -> None:
         """请求目标的直接子级不受全局配额限制——浅层兄弟再多也不会吞掉深层分支。"""
         root = tmp_path / "ws2"
@@ -96,10 +107,11 @@ class TestGetTree:
         assert len(result["children"]) == 3
         assert result["truncated"] is True
 
-    async def test_not_found_returns_404(self, ws) -> None:
-        with pytest.raises(HTTPException) as exc_info:
-            await get_tree(path="nope", depth=1, root="workspace")
-        assert exc_info.value.status_code == 404
+    async def test_not_found_returns_404(self, ws: Path) -> None:
+        for path in ("nope", ws.name):
+            with pytest.raises(HTTPException) as exc_info:
+                await get_tree(path=path, depth=1, root="workspace")
+            assert exc_info.value.status_code == 404
 
 
 class TestMove:

@@ -214,6 +214,40 @@ test("failed workspace file reads can be retried without reopening the tab", asy
   await expect(page.locator(".cm-content")).toHaveText("workspace content");
 });
 
+test("a mismatched directory response cannot duplicate workspace rows", async ({ page }, info) => {
+  const folders = ["tools", "uploads", "weixin", "workspace"].map(name =>
+    ({ name, path: name, type: "dir", has_children: true, modified: 0 }));
+  const files = ["first.txt", "second.txt"].map(name => ({ name, path: `tools/${name}`, type: "file", modified: 0 }));
+  let retry = false;
+  await page.route("**/api/workspace/tree?**", route => {
+    const path = new URL(route.request().url()).searchParams.get("path");
+    if (path === "tools") return route.fulfill({ json: { path, children: files, truncated: false } });
+    if (path === "workspace" && retry) return route.fulfill({ json: {
+      path, children: [{ name: "nested.txt", path: "workspace/nested.txt", type: "file", modified: 0 }], truncated: false,
+    } });
+    return route.fulfill({ json: { path: "", children: folders, truncated: true } });
+  });
+  await page.goto("/webui/");
+  await page.getByRole("button", { name: "Workspace files", exact: true }).click();
+  const tree = page.getByRole("tree");
+  const rows = tree.getByRole("treeitem");
+  const workspace = tree.getByText("workspace", { exact: true });
+  await workspace.click();
+  await expect(page.getByText("Failed to load file tree", { exact: true })).toBeVisible();
+  await expect(rows).toHaveCount(folders.length);
+  await tree.getByText("tools", { exact: true }).click();
+  retry = true;
+  await workspace.click();
+  await workspace.click();
+  await expect(rows).toHaveText(["tools", "first.txt", "second.txt", "uploads", "weixin", "workspace", "nested.txt"]);
+  const bounds = await rows.evaluateAll(es => es.map(e => e.getBoundingClientRect()));
+  for (const [index, rect] of bounds.entries()) {
+    const previous = bounds[index - 1];
+    if (previous) expect(rect.top).toBeGreaterThanOrEqual(previous.bottom - 0.1);
+  }
+  await tree.screenshot({ path: info.outputPath("tree.png") });
+});
+
 test("continuous file changes refresh the visible tree before traffic stops and detach on close", async ({ page, isMobile }) => {
   await installEventStream(page);
   await page.clock.install();
