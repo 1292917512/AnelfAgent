@@ -91,6 +91,20 @@ _ENGINE_CONFIGS = {
 register_configs_safe(_ENGINE_CONFIGS)
 
 
+async def read_shared_vector(shared: asyncio.Future[list[float] | None]) -> list[float] | None:
+    """预取失败或被取消时返回 None，等待者取消时保留共享请求并向上传播取消。"""
+    try:
+        return await asyncio.shield(shared)
+    except asyncio.CancelledError:
+        owner = asyncio.current_task()
+        if owner is not None and owner.cancelling():
+            raise
+        return None
+    except Exception as exc:
+        log(f"共享查询向量不可用: {type(exc).__name__}", "DEBUG", tag="记忆")
+        return None
+
+
 class _PriorityGate:
     """有界端点访问门：查询优先，后台单飞，并发容量允许时为查询留位。
 

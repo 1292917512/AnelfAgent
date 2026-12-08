@@ -14,6 +14,7 @@ from agent.judgment.evidence import latest_user_text
 from core.log import log
 
 from .dated_recall import calendar_guide, calendar_window, include_calendar_sources
+from .embedding import read_shared_vector
 from .evidence_sources import review_sources
 from .memory_types import MemorySearchResult
 from .recall_format import interval_guide
@@ -37,7 +38,7 @@ async def search_local(retriever: MemoryRetriever, query: str, *,
     try:
         if loop.time() < vector_deadline:
             async with asyncio.timeout_at(vector_deadline):
-                vector = (await asyncio.shield(query_vec_task) if query_vec_task is not None
+                vector = (await read_shared_vector(query_vec_task) if query_vec_task is not None
                           else await retriever._embedder.embed_query(query))
     except Exception as exc:
         log(f"快速召回向量不可用，采用本地文本检索: {type(exc).__name__}", "DEBUG", tag="记忆")

@@ -30,43 +30,57 @@ def _patch_light_llm(monkeypatch, payload):
     monkeypatch.setattr(dedup_mod, "light_llm", _fake)
 
 
-@pytest.mark.parametrize("cancel", [False, True])
-async def test_planning_overlaps_shared_embedding_and_does_not_own_it(store, monkeypatch, cancel):
+@pytest.mark.parametrize("outcome", ["ready", "unavailable", "producer_cancelled", "cancel"])
+async def test_planning_and_cognee_do_not_wait_for_or_own_shared_embedding(store, monkeypatch, outcome):
     import asyncio
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
+    from agent.memory.cognee.config import CogneeConfig
+    from agent.memory.cognee.fusion import CogneeSearchBatch
     from agent.memory.memory_types import MemoryEntry, MemoryType
 
     await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="航海项目发布地点是青岛"))
     retriever = _retriever(store)
     query = "航海项目发布地点是哪里"
-    started = asyncio.Event()
+    remote_started = asyncio.Event()
     vector = asyncio.get_running_loop().create_future()
     plan_ready = asyncio.get_running_loop().create_future()
 
-    async def plan(*args, **kwargs):
-        started.set()
-        return RetrievalPlan(queries=[query])
+    async def remote(*args, on_batch, **kwargs):
+        remote_started.set()
+        hit = MemorySearchResult(id="cognee:pier", source="cognee_chunk", snippet="集合点是北码头", score=1)
+        await on_batch(CogneeSearchBatch("CHUNKS", "done", results=[hit]))
 
-    monkeypatch.setattr(retriever, "plan_retrieval", plan)
+    client = SimpleNamespace(projection_ready=True, projection_namespace="")
+    monkeypatch.setattr(retriever, "_cognee_config", CogneeConfig)
+    monkeypatch.setattr("agent.memory.cognee.runtime.get_cognee_client", lambda: client)
+    monkeypatch.setattr("agent.memory.cognee.fusion.search_cognee", remote)
+    monkeypatch.setattr(retriever, "plan_retrieval", AsyncMock(return_value=RetrievalPlan(queries=[query])))
     monkeypatch.setattr(retriever._embedder, "embed_query", AsyncMock(side_effect=AssertionError("重复向量请求")))
     task = asyncio.create_task(retriever.recall_split(
         [{"role": "user", "content": query}], query_vec_task=vector, plan_ready=plan_ready,
     ))
     try:
-        await asyncio.wait_for(started.wait(), 2)
+        async with asyncio.timeout(3):
+            await remote_started.wait()
+            assert await asyncio.shield(plan_ready) == [query]
         assert not vector.done() and not task.done()
-        if cancel:
+        if outcome == "cancel":
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert not vector.done()
         else:
-            vector.set_result(None)
+            if outcome == "unavailable":
+                vector.set_exception(TimeoutError())
+            elif outcome == "producer_cancelled":
+                vector.cancel()
+            else:
+                vector.set_result([0.2, 0.8])
             _, messages = await asyncio.wait_for(task, 2)
-            assert "青岛" in str(messages)
+            assert "青岛" in str(messages) and "北码头" in str(messages)
         retriever._embedder.embed_query.assert_not_awaited()
-        assert plan_ready.done() and not plan_ready.cancelled()
     finally:
         task.cancel()
         vector.cancel()
@@ -232,6 +246,21 @@ async def test_plan_retrieval_parses_llm_output(store, monkeypatch) -> None:
     assert plan.entities == ["阿辰"]
     assert plan.deep_needed is True
     assert plan.time_sensitive is True
+
+
+@pytest.mark.parametrize(("payload", "queries", "entities"), [
+    ('{"queries":" 部署方案 ", "entities":" 青山项目 ", "deep_needed":"false"}', ["部署方案"], ["青山项目"]),
+    ('{"queries":["甲方案", " 甲方案 ", null, "乙方案", "丙方案", "丁方案"], '
+     '"entities":["小白", "小白", "张三", "李四", "赵五", "王六"]}',
+     ["甲方案", "乙方案", "丙方案"], ["小白", "张三", "李四", "赵五"]),
+    ('{"queries":{"错误键":1}, "entities":["青山项目"], "time_sensitive":"false"}', ["原始请求"], ["青山项目"]),
+    ('{"queries":["有效查询"], "entities":null}', ["有效查询"], []),
+])
+async def test_plan_fields_are_independent_and_keep_distinct_phrases(store, monkeypatch, payload, queries, entities):
+    _patch_light_llm(monkeypatch, payload)
+    plan = await _retriever(store).plan_retrieval("原始请求")
+    assert plan.queries == queries and plan.entities == entities
+    assert not plan.deep_needed and not plan.time_sensitive
 
 
 @pytest.mark.parametrize("stage", ["associations", "rerank"])

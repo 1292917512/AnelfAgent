@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from agent.judgment.types import JsonValue
@@ -85,15 +86,34 @@ def _text(message: Mapping[str, Any], limit: int) -> tuple[str, bool]:
     return sanitize_text(truncate_middle(text, limit)), shortened
 
 
+@dataclass(frozen=True, slots=True)
+class ConversationExcerpt:
+    """摘录覆盖范围由选取时的原消息下标决定，区分旧历史省略与本轮缺失。"""
+
+    items: list[JsonValue]
+    latest_complete: bool
+    truncated: bool
+
+
 def conversation_evidence(
     messages: Sequence[Mapping[str, Any]], *, max_chars: int | None = None,
     include_delivered: bool = False, exclude_content: str = "",
 ) -> list[JsonValue]:
     """在共享预算内优先保留最新用户轮次，再按时间还原送达与执行事实。"""
+    return conversation_excerpt(
+        messages, max_chars=max_chars, include_delivered=include_delivered, exclude_content=exclude_content,
+    ).items
+
+
+def conversation_excerpt(
+    messages: Sequence[Mapping[str, Any]], *, max_chars: int | None = None,
+    include_delivered: bool = False, exclude_content: str = "",
+) -> ConversationExcerpt:
+    """提取有界证据并记录最新一组连续输入是否完整，包括整条消息被省略的情况。"""
     configured = max(600, min(12000, get_config_int("judgment_evidence_max_chars", 3000)))
     budget = configured if max_chars is None else min(configured, max_chars)
     if budget < 160:
-        return []
+        return ConversationExcerpt([], latest_complete=False, truncated=bool(messages))
     indices: list[int] = []
     user_index: int | None = None
     current_users: list[int] = []
@@ -122,7 +142,7 @@ def conversation_evidence(
             delivered.append(index)
         indices.append(index)
     priority = current_users + (delivered if include_delivered else []) + indices
-    selected: dict[int, JsonValue] = {}
+    selected: dict[int, dict[str, JsonValue]] = {}
     used = 2
     for index in dict.fromkeys(priority):
         remaining = budget - used
@@ -149,4 +169,10 @@ def conversation_evidence(
         if size <= remaining:
             selected[index] = item
             used += size
-    return [selected[index] for index in sorted(selected)]
+    return ConversationExcerpt(
+        items=[selected[index] for index in sorted(selected)],
+        latest_complete=bool(current_users) and all(
+            index in selected and not selected[index].get("truncated") for index in current_users
+        ),
+        truncated=len(selected) < len(indices) or any(item.get("truncated") for item in selected.values()),
+    )

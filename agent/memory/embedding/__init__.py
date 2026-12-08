@@ -5,7 +5,7 @@
 - usage: 调用量日级账本（calls/texts/chars，经 /status/usage 暴露）
 """
 
-from .engine import Embedder, get_embedder, invalidate_embedders
+from .engine import Embedder, get_embedder, invalidate_embedders, read_shared_vector
 from .usage import embedding_usage_summary, flush_embedding_usage, record_embedding_call
 from .worker import (
     BacklogHandler,
@@ -17,6 +17,7 @@ from .worker import (
 
 __all__ = [
     "Embedder",
+    "read_shared_vector",
     "get_embedder",
     "invalidate_embedders",
     "EmbeddingWorker",

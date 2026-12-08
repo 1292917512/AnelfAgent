@@ -100,7 +100,8 @@ async def test_reply_effort_shares_one_native_judgment_and_preserves_recall(monk
     assert {"reply_effort", "history", "grounded", "relations"} <= judge.await_args.args[1].keys()
 
 
-async def test_incomplete_user_input_cannot_reduce_recall_or_effort(monkeypatch):
+@pytest.mark.parametrize("case", ["clipped_text", "missing_message", "old_history"])
+async def test_only_complete_current_turn_can_reduce_recall_and_effort(monkeypatch, case):
     from agent.judgment import ChoiceAnswer, JudgmentReport, JudgmentSource, NoulAnswer
     from agent.judgment.reply_effort import ReplyEffortPlan
     from agent.memory import recall_routing as routing
@@ -117,10 +118,24 @@ async def test_incomplete_user_input_cannot_reduce_recall_or_effort(monkeypatch)
     monkeypatch.setattr(routing, "load_config", lambda: SimpleNamespace(
         enabled=True, native_configured=True, timeout=10, model="native"))
     monkeypatch.setattr(routing, "get_judgment_engine", lambda: SimpleNamespace(judge=judge))
+    messages = [{"role": "user", "content": "需要逐项核实历史约束。" * 500}]
+    if case != "clipped_text":
+        messages.extend({"role": "user", "content": f"补充要求 {i}"} for i in range(60))
+    if case == "old_history":
+        messages.extend([{"role": "assistant", "content": "已完成", "_source": {"origin": "conversation"}},
+                         {"role": "user", "content": "新问题"}])
     async with recall_turn(scope):
-        policy, _ = await routing.route_recall([{"role": "user", "content": "hello " * 1000}], scope, reply_effort=plan)
-        assert policy.level == "deep" and not plan.suggestion
-        assert judge.await_args.args[0]["conversation"][-1]["truncated"]
+        policy, _ = await routing.route_recall(messages, scope, reply_effort=plan)
+        judge.assert_awaited_once()
+        evidence = judge.await_args.args[0]["conversation"]
+        if case == "old_history":
+            assert policy.level == "off" and plan.suggestion == "low"
+        else:
+            assert policy.level == "deep" and not plan.suggestion
+            if case == "missing_message":
+                assert len(evidence) < len(messages) and not any(item.get("truncated") for item in evidence)
+            else:
+                assert evidence[-1]["truncated"]
     explicit = RecallPolicy(level="tags", tags=("topic:one",))
     async with recall_turn(scope, explicit):
         policy, _ = await routing.route_recall([{"role": "user", "content": "hello"}], scope, reply_effort=plan)

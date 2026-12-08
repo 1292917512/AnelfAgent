@@ -27,6 +27,7 @@ import asyncio
 import re
 from typing import List, Optional, Sequence, Tuple
 
+from agent.memory.embedding import read_shared_vector
 from agent.memory.memory_utils import cosine_similarity
 from agent.skills.skill_index import SkillIndex
 from agent.skills.skill_store import Skill, SkillState, SkillStore
@@ -128,20 +129,15 @@ class SkillMatcher:
                     return None
                 async with asyncio.timeout_at(vector_deadline):
                     if index == 0 and query_vec_task is not None:
-                        return await asyncio.shield(query_vec_task)
+                        return await read_shared_vector(query_vec_task)
                     return await self.index.text_vector(lane)
-            except asyncio.CancelledError:
-                task = asyncio.current_task()
-                if task is not None and task.cancelling():
-                    raise
-                return None
             except Exception as exc:
                 log(f"技能查询向量不可用，保留关键词匹配: {exc}", "DEBUG", tag="技能")
                 return None
 
         async with asyncio.TaskGroup() as tasks:
             vectors_pending = [tasks.create_task(lane_vector(i, lane)) for i, lane in enumerate(lanes)]
-        lane_vecs = [task.result() for task in vectors_pending]
+        lane_vecs = [None if task.cancelled() else task.result() for task in vectors_pending]
         skills = self.index.match_surface(include_archived=_include_archived())
 
         vectors = (

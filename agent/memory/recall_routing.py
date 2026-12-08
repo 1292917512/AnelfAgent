@@ -26,7 +26,7 @@ from agent.judgment import (
     get_judgment_engine,
 )
 from agent.judgment.engine import load_config
-from agent.judgment.evidence import auto_input_budget, conversation_evidence, dialogue_messages, evidence_json
+from agent.judgment.evidence import auto_input_budget, conversation_excerpt, dialogue_messages, evidence_json
 from agent.judgment.reply_effort import ReplyEffortPlan
 from core.config import get_config_bool, get_config_float
 from core.hooks import HookJudgment, HookMode, hook_execution
@@ -122,11 +122,9 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
         try:
             dialogue = dialogue_messages(conversation)
             summary_excerpt = summary[:1000]
-            evidence = conversation_evidence(dialogue, max_chars=3000 - len(summary_excerpt))
-            latest = [item for item in evidence if isinstance(item, dict) and item.get("latest_user_turn")]
-            latest_complete = bool(latest) and not any(item.get("truncated") for item in latest)
-            record.input_truncated = len(evidence) < len(dialogue) or len(summary) > len(summary_excerpt) or any(
-                isinstance(item, dict) and bool(item.get("truncated")) for item in evidence)
+            excerpt = conversation_excerpt(dialogue, max_chars=3000 - len(summary_excerpt))
+            evidence = excerpt.items
+            record.input_truncated = excerpt.truncated or len(summary) > len(summary_excerpt)
             state: dict[str, JsonValue] = {
                 "scope": scope, "conversation": evidence, "summary": summary_excerpt,
                 "coverage": {"recent_messages": len(dialogue), "included_messages": len(evidence),
@@ -152,7 +150,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
                 standalone = (grounded is not None and grounded >= threshold and history is not None
                               and 1 - history >= threshold and relations is not None and 1 - relations >= threshold)
                 reply_effort.apply(report.answers.get("reply_effort"), safe_to_reduce=(
-                    latest_complete and (not adapt or standalone)
+                    excerpt.latest_complete and (not adapt or standalone)
                 ))
                 record.basis = f"回复思考建议 {reply_effort.suggestion or '沿用默认'}"
                 if not adapt:
@@ -168,7 +166,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
                         focus = "attribute"
                 record.basis = (record.basis + "；" if record.basis else "") + f"任务范围明确 {grounded:.0%}；需要历史事实 {history:.0%}；需要历史关联 {relations:.0%}"
                 level = "deep"
-                if latest_complete and grounded >= threshold and 1 - relations >= threshold:
+                if excerpt.latest_complete and grounded >= threshold and 1 - relations >= threshold:
                     if 1 - history >= threshold:
                         level, record.probability = "off", min(grounded, 1 - history, 1 - relations)
                     elif history >= threshold:
@@ -180,7 +178,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
                 else:
                     # 只复用肯定结论。是否生成多路查询、解析实体和启动深探仍由检索规划决定。
                     confirm_probe = (policy.background and report.source == JudgmentSource.TYPESAFE
-                                     and latest_complete and not record.input_truncated
+                                     and excerpt.latest_complete and not record.input_truncated
                                      and min(history, relations) >= threshold)
                     record.status = "proceed"
                     record.reason = ("选择 deep：需要关联多份历史证据" if confirm_probe else

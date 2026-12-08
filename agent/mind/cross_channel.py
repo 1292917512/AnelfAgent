@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from agent.judgment.evidence import conversation_evidence, dialogue_messages
 from agent.judgment.gate import assess_optional_work
+from agent.memory.embedding import read_shared_vector
 from agent.memory.memory_retriever import MemoryRetriever
 from agent.messages import build_entity_scope, is_conversation_scope, parse_entity_scope
 from agent.messages.everything import build_scope_id
@@ -127,7 +128,7 @@ async def recall_cross_channel(
                 run.status, run.detail = "skipped", decision.describe()
                 return []
             if query_vec_task is not None:
-                query_vec = await asyncio.shield(query_vec_task)
+                query_vec = await read_shared_vector(query_vec_task)
             elif query_vec is None:
                 query_vec = await embedder.embed_query(query)
             if not query_vec:

@@ -12,7 +12,7 @@ Model Experience（召回归属标注）:
 - token 影响：每条增加简短出处与 mem ID；明确确认轮省去检索与规划，查询预算优先最新需求
 - 缓存影响：召回块在尾部动态区（vol>30），不触碰前缀缓存层
 
-Model Experience：计划就绪后基础检索与深探并行补全事实，截止时保留已完成证据。
+Model Experience：本地向量与 Cognee 并行准备，计划就绪后深探补全事实，截止时保留已完成证据。
 Token effect：沿用原结果预算；明确需沿原文追查时可增加一次有界原生判断，相同 Cognee 通道只请求一次。
 Cache effect：共享仅限当前召回，动态尾部注入，不触碰稳定前缀。
 """
@@ -31,7 +31,7 @@ from core.sanitizer import truncate_middle
 
 from .cognee.query_scope import query_scope
 from .dated_recall import calendar_guide, calendar_window, include_calendar_sources
-from .embedding import Embedder
+from .embedding import Embedder, read_shared_vector
 from .evidence_followup import CANDIDATE_LIMIT, follow_evidence, undated_followup_question
 from .evidence_sources import review_sources
 from .hub import HUB_TAG
@@ -78,6 +78,25 @@ _PLAN_PROMPT = (
     "- time_sensitive：检索需要区分事件发生时间、近期变化或历史版本时为 true\n"
     "对话上下文：\n"
 )
+
+
+def _plan_terms(value: object, *, limit: int, max_chars: int | None = None) -> list[str]:
+    """保留有序、不重复的完整短语，单个字符串按一条处理，异常字段不影响其他字段。"""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    terms: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        term = item.strip()
+        if not term or term in terms or (max_chars is not None and len(term) > max_chars):
+            continue
+        terms.append(term)
+        if len(terms) == limit:
+            break
+    return terms
 
 
 def _plan_budget_seconds(recall_timeout: Optional[float] = None) -> float:
@@ -306,8 +325,15 @@ class MemoryRetriever:
                     return await search_local(self, query, deadline=deadline)
                 partial_lanes: dict[asyncio.Future, List[MemorySearchResult]] = {}
 
-                async def native_search(q: str, vec: list[float] | None, pool_size: int) -> list[MemorySearchResult]:
+                async def native_search(q: str, pool_size: int) -> list[MemorySearchResult]:
                     nonlocal base_vec
+                    # 只有原生检索依赖本地向量，Cognee 可以直接用查询文本启动。
+                    if q == query and query_vec_task is not None:
+                        vec = await read_shared_vector(query_vec_task)
+                    elif q == query and query_vec is not None:
+                        vec = query_vec
+                    else:
+                        vec = await self._embedder.embed_query(q)
                     if q == query:
                         base_vec = vec
                     hits = await self._store.search_unified(
@@ -330,17 +356,13 @@ class MemoryRetriever:
                         if owner is not None:
                             partial_lanes[owner] = results
 
-                    if q == query and query_vec_task is not None:
-                        vec = await asyncio.shield(query_vec_task)
-                    else:
-                        vec = query_vec if (query_vec is not None and q == query) else await self._embedder.embed_query(q)
                     from .cognee.fusion import RecallDiagnostics, federated_search
                     from .cognee.runtime import get_cognee_client
                     cognee_config = self._cognee_config()
                     diagnostic = RecallDiagnostics()
                     try:
                         return await federated_search(
-                            native_search(q, vec, k * cognee_config.recall_pool_multiplier),
+                            native_search(q, k * cognee_config.recall_pool_multiplier),
                             query=q,
                             client=get_cognee_client(),
                             config=cognee_config,
@@ -729,18 +751,10 @@ class MemoryRetriever:
             raw = await light_llm(_PLAN_PROMPT + query, purpose="检索规划")
             parsed = self._parse_plan_json(raw)
             if parsed is not None:
-                queries = [
-                    str(q).strip() for q in parsed.get("queries", [])
-                    if isinstance(q, str) and 0 < len(q.strip()) <= 200
-                ][:3]
-                entities = [
-                    str(e).strip() for e in parsed.get("entities", [])
-                    if isinstance(e, str) and e.strip()
-                ][:4]
                 plan = RetrievalPlan(
-                    queries=queries or ([query] if query else []),
-                    entities=entities,
-                    deep_needed=bool(parsed.get("deep_needed")),
+                    queries=_plan_terms(parsed.get("queries"), limit=3, max_chars=200) or fallback.queries,
+                    entities=_plan_terms(parsed.get("entities"), limit=4),
+                    deep_needed=parsed.get("deep_needed") is True,
                     time_sensitive=parsed.get("time_sensitive") is True,
                     rationale=str(parsed.get("rationale", ""))[:200],
                 )
