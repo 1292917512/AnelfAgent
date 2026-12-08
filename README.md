@@ -262,6 +262,8 @@ Web 记忆页提供长期记忆、便签、关系、召回测试、标签治理�
 | **QQ** | OneBot v11 + NapCat |
 | **QQ 官方机器人** | QQ 开放平台，支持单聊、群聊和频道。[接入指南](channels/qqbot/README.md) |
 | **微信 `weixin`** | iLink Bot API，扫码登录、无需公网 webhook；见[说明](channels/weixin/README.md) |
+| **企业微信个人号 `wecom`** | 在频道页安装官方 CLI 并扫码授权，以员工本人身份收取指定私聊和群消息、发送文本。[接入指南](channels/wecom/README.md) |
+| **企业微信智能机器人 `wecombot`（可选）** | Bot ID 和 Secret 长连接，支持机器人单聊、群内 @ 和附件。[接入指南](channels/wecombot/README.md) |
 | **个人微信 `wcauto`** | Windows 桌面桥，私聊 / 群聊 / 媒体 / 朋友圈；独立桥负载与写操作开关，见[说明](channels/wcauto/README.md) |
 | **飞书** | WebSocket 事件；另有[飞书任务委派 ACP](docs/feishu-task-binding.md) |
 | **Telegram** | Bot API 长轮询 |

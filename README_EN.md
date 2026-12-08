@@ -238,6 +238,8 @@ Context is layered by change frequency: stable instructions and history retain t
 | **QQ** | OneBot v11 + NapCat |
 | **QQ Official Bot** | QQ Open Platform for direct, group and guild messages. [Setup guide (Chinese)](channels/qqbot/README.md) |
 | **WeChat `weixin`** | iLink Bot API, QR login, no public webhook; [guide](channels/weixin/README.md) |
+| **WeCom personal account `wecom`** | Install the official CLI and scan a QR code in the channel panel. Receive selected chats and send text as the authorized employee. [Guide (Chinese)](channels/wecom/README.md) |
+| **WeCom smart bot `wecombot` (optional)** | Bot ID and Secret for direct messages, group mentions and attachments over WebSocket. [Guide (Chinese)](channels/wecombot/README.md) |
 | **Personal WeChat `wcauto`** | Windows desktop bridge, private / group messages, media, and Moments; separate bridge runtime and write-operation switches; [guide](channels/wcauto/README.md) |
 | **Feishu (Lark)** | WebSocket events; separate [Feishu ACP task delegation](docs/feishu-task-binding.md) |
 | **Telegram** | Bot API long polling |
