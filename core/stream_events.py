@@ -78,7 +78,12 @@ class ContextUsagePayload(TypedDict, total=False):
     tokens: int           # 当前估算 token 数
     threshold: int        # 压缩触发阈值
     window: int           # 模型上下文窗口
-    percent: float        # tokens / threshold × 100（0-100+）
+    percent: float | None  # tokens / threshold × 100，阈值未知时不计算
+    reasoning_effort: str | None
+    cache_observable: bool
+    cache_read_input_tokens: int
+    cache_creation_input_tokens: int
+    cache_hit_rate: float
 
 
 # ------------------------------------------------------------------

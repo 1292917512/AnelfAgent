@@ -119,7 +119,9 @@ class HookRuntime:
         await self._forward(HOOK_EVENT_AFTER_REPLY, payload)
 
     async def _on_context_pressure(self, payload: Dict[str, Any]) -> None:
-        await self._forward(HOOK_EVENT_CONTEXT_PRESSURE, payload)
+        # 未知窗口仍可展示本次用量，但没有可供任务判断的上下文占比。
+        if payload.get("percent") is not None:
+            await self._forward(HOOK_EVENT_CONTEXT_PRESSURE, payload)
 
     async def _on_delegation_resolved(self, payload: Dict[str, Any]) -> None:
         await self._forward(HOOK_EVENT_DELEGATION_RESOLVED, payload)

@@ -24,6 +24,8 @@
     ]
   },
   "contextUsage": {
+    "tokens": "上下文 {{tokens}} tokens",
+    "unknownThreshold": "压缩阈值未知，仅显示上下文用量",
     "effort": "思考 {{level}}",
     "title": "上下文用量 {{tokens}} / 压缩阈值 {{threshold}} tokens",
     "label": "上下文 {{pct}}%",

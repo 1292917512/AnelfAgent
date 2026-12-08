@@ -314,6 +314,29 @@ test("many conversations remain searchable with active tab visible and drafts in
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+test("chat context distinguishes a cache miss from missing usage without reusing a previous hit", async ({ page }) => {
+  await installEventStream(page);
+  await page.goto("/webui/");
+  await openWebChat(page);
+  const chat = page.getByRole("region", { name: "Web chat", exact: true });
+  const usage = (cached: number, observable?: boolean, threshold = 1000) => page.evaluate((data) => {
+    window.dispatchEvent(new CustomEvent("test-activity", { detail: { event: "context_usage", data } }));
+  }, { chat_id: "default", tokens: 100, threshold, window: threshold * 2, percent: threshold ? 10 : null,
+    cache_read_input_tokens: cached, cache_hit_rate: cached / 100, cache_observable: observable, reasoning_effort: "high" });
+  const chip = chat.getByRole("button", { name: /Context 10%/ });
+  await usage(72);
+  await expect(chip).toContainText("cache 72%");
+  await usage(0, true);
+  await expect(chip).toContainText("cache 0%");
+  await usage(0, false);
+  await expect(chip).not.toContainText("cache");
+  await expect(chip).toContainText("Thinking High");
+  await usage(0, true, 0);
+  const tokens = chat.getByRole("button", { name: /Context 100 tokens/ });
+  await expect(tokens).toContainText("cache 0%");
+  await expect(tokens).toContainText("Thinking High");
+});
+
 test("Jev and model progress settle on the matching terminal delta even when the history read is late", async ({ page }) => {
   await installEventStream(page);
   let phase = "replying";

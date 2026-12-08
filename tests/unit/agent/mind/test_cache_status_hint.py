@@ -2,20 +2,47 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from agent.llm import UsageInfo
 from agent.mind.execution.state import RoundState
-from agent.mind.execution.usage import _cache_status_hint
+from agent.mind.execution.usage import _cache_status_hint, _emit_context_usage
 
 
 def _state(**kwargs) -> RoundState:
-    base = dict(
-        last_input_tokens=22819,
-        last_cache_read_tokens=22784,
-        last_cache_creation_tokens=0,
-        last_cache_hit_rate=22784 / 22819,
-        last_cache_observable=True,
-    )
-    base.update(kwargs)
-    return RoundState(**base)
+    state = RoundState()
+    state.record_usage(UsageInfo(**{"prompt_tokens": 22819, "cache_read_input_tokens": 22784, **kwargs}))
+    return state
+
+
+@pytest.mark.parametrize(("threshold", "percent"), [(0, None), (1000, 10.0)])
+async def test_cache_miss_and_effort_are_visible_without_a_known_window(monkeypatch, threshold, percent):
+    from agent.hooks_llm.runtime import HookRuntime
+    from agent.messages import build_entity_scope
+    from core.event_bus import event_bus
+    from core.stream_events import EVENT_CONTEXT_USAGE
+
+    mind = SimpleNamespace(compressor=SimpleNamespace(threshold_tokens=lambda: threshold),
+                           model_invoker=SimpleNamespace(get_context_length=lambda: threshold * 2))
+    ctx = SimpleNamespace(mind=mind, current_scope=build_entity_scope("user", "webui", "usage"))
+    emit = AsyncMock()
+    monkeypatch.setattr(event_bus, "emit", emit)
+    await _emit_context_usage(ctx, _state(prompt_tokens=100, cache_read_input_tokens=0), "low")
+    event, data = emit.await_args.args
+    assert event == EVENT_CONTEXT_USAGE and data["percent"] == percent and data["tokens"] == 100
+    assert data["cache_observable"] and data["cache_hit_rate"] == 0 and data["reasoning_effort"] == "low"
+
+    runtime = HookRuntime(mind)
+    forward = AsyncMock()
+    monkeypatch.setattr(runtime, "_forward", forward)
+    await runtime._on_context_pressure(data)
+    if threshold:
+        forward.assert_awaited_once_with("context_pressure", data)
+    else:
+        forward.assert_not_awaited()
 
 
 class TestCacheStatusHint:
@@ -27,23 +54,29 @@ class TestCacheStatusHint:
 
     def test_creation_tokens_shown_when_present(self) -> None:
         """Anthropic 显式缓存写入量非零时附带写入信息。"""
-        hint = _cache_status_hint(_state(last_cache_creation_tokens=1024))
+        hint = _cache_status_hint(_state(prompt_tokens=24000, cache_creation_input_tokens=1024))
         assert "写入 1,024" in hint
 
     def test_suppressed_without_real_usage(self) -> None:
         """首轮/压缩后重置轮（last_input_tokens=0）不注入。"""
-        assert _cache_status_hint(_state(last_input_tokens=0)) == ""
+        state = _state()
+        state.last_input_tokens = 0
+        assert _cache_status_hint(state) == ""
 
-    def test_suppressed_when_unobservable(self) -> None:
-        """端点不回报缓存字段：静默缺席而非谎报 0%。"""
-        assert _cache_status_hint(_state(last_cache_observable=False)) == ""
+    def test_missing_usage_clears_cache_without_losing_compression_anchor(self) -> None:
+        for missing in (None, UsageInfo(), UsageInfo(prompt_tokens=24000, cache_observable=False)):
+            state = _state()
+            state.record_usage(missing)
+            assert state.last_input_tokens == (24000 if missing and missing.prompt_tokens else 22819)
+            assert state.last_cache_usage is None
+            assert _cache_status_hint(state) == ""
+            state.record_usage(UsageInfo(prompt_tokens=100, cache_read_input_tokens=0))
+            assert "上轮命中 0.0%" in _cache_status_hint(state)
 
     def test_exclusive_caliber_shows_normalized_input(self) -> None:
         """prompt 不含缓存口径：输入占用为归一后的 total_input（含缓存读/写）。"""
         hint = _cache_status_hint(_state(
-            last_input_tokens=1000,
-            last_cache_read_tokens=700,
-            last_cache_hit_rate=0.7,
+            prompt_tokens=300, cache_read_input_tokens=700, prompt_includes_cache=False,
         ))
         assert "read 700 / 输入 1,000 tokens" in hint
 

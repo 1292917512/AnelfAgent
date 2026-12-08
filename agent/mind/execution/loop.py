@@ -220,17 +220,7 @@ async def _run_think_rounds(
             continue
 
         state.consecutive_overflow_compressions = 0
-        if result.usage:
-            # 输入占用锚点用归一化总输入口径：独占口径（原生 Anthropic）下
-            # prompt_tokens 不含缓存读/写，以其为锚会低估真实占用
-            if result.usage.total_input_tokens:
-                state.last_input_tokens = result.usage.total_input_tokens
-            state.last_cache_read_tokens = result.usage.cache_read_input_tokens
-            state.last_cache_creation_tokens = result.usage.cache_creation_input_tokens
-            state.last_cache_hit_rate = result.usage.cache_hit_rate
-            state.last_cache_observable = result.usage.cache_observable
-
-        # 上下文用量快照（usage 锚定：API 真实用量优先；供 webui 状态栏显示）
+        state.record_usage(result.usage)
         await _emit_context_usage(ctx, state, result.reasoning_effort)
 
         # max_output_tokens 截断恢复：长度截断时注入续写提示

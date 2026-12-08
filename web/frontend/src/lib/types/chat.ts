@@ -148,7 +148,9 @@ export interface ContextUsage {
   tokens: number;
   threshold: number;
   window: number;
-  percent: number;
+  percent: number | null;
+  /** 端点是否报告缓存统计，旧版事件无此字段。 */
+  cache_observable?: boolean;
   /** 供应商侧缓存命中 tokens（最近一次 LLM 调用，无缓存协议时为 0） */
   cache_read_input_tokens?: number;
   /** 供应商侧缓存写入 tokens（最近一次 LLM 调用） */

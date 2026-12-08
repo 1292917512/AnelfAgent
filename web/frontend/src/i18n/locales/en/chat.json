@@ -24,6 +24,8 @@
     ]
   },
   "contextUsage": {
+    "tokens": "Context {{tokens}} tokens",
+    "unknownThreshold": "Compression threshold unknown. Showing context tokens only.",
     "effort": "Thinking {{level}}",
     "title": "Context usage {{tokens}} / compression threshold {{threshold}} tokens",
     "label": "Context {{pct}}%",

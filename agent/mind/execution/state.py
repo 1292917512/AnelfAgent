@@ -11,6 +11,7 @@ from agent.channel.delivery import DeliveryStatus
 from agent.mind.execution.result_pipeline import ToolResultPipeline
 
 if TYPE_CHECKING:
+    from agent.llm import UsageInfo
     from agent.messages import Everything
     from agent.mind.background.tasks import (
         BackgroundTaskRegistry,
@@ -65,12 +66,8 @@ class RoundState:
     # 独占口径——原生 Anthropic——下原始 prompt_tokens 不含缓存读/写，
     # 以其为锚会低估占用、压缩触发偏晚）
     last_input_tokens: int = 0
-    # 最近一次 LLM 调用的供应商侧缓存用量（context_usage 事件与 exec_context 状态行展示用）
-    last_cache_read_tokens: int = 0
-    last_cache_creation_tokens: int = 0
-    last_cache_hit_rate: float = 0.0
-    # 端点是否回报缓存统计字段（False = 不可观测，状态行抑制注入而非谎报 0%）
-    last_cache_observable: bool = True
+    # 仅保存本次调用可观测的缓存统计，零命中与未报告分开表示。
+    last_cache_usage: UsageInfo | None = None
     # 后台任务等待：本轮回复累计预算（秒）
     wait_budget: float = 0.0
     # 新消息并入基线水位（快照内最大 ts_ns）
@@ -87,6 +84,14 @@ class RoundState:
     partial_tool_abort: bool = False
     # 结束原因（completed/budget_exhausted；interrupted 经 state.interrupted 推断）
     completion_reason: str = "completed"
+
+    def record_usage(self, usage: UsageInfo | None) -> None:
+        """压缩保留最近的真实输入锚点，缓存展示只使用当前请求的统计。"""
+        self.last_cache_usage = None
+        if usage is not None and usage.total_input_tokens > 0:
+            self.last_input_tokens = usage.total_input_tokens
+            if usage.cache_observable:
+                self.last_cache_usage = usage
 
 
 @dataclass

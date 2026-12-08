@@ -1,4 +1,9 @@
-"""模型用量观测与动态预算、缓存提示。"""
+"""模型用量观测与动态预算、缓存提示。
+
+模型看到：已知预算与最近一次可观测的缓存统计，缺失用量时不沿用旧命中率。
+Token 影响：沿用短状态提示，无额外模型请求。
+缓存影响：提示位于动态执行区，面向 Web 的用量事件不进入历史前缀。
+"""
 
 
 from __future__ import annotations
@@ -10,6 +15,7 @@ from core.config import (
     register_configs_safe,  # noqa: E402
 )
 from core.event_bus import event_bus
+from core.log import log
 from core.stream_events import EVENT_CONTEXT_USAGE
 
 if TYPE_CHECKING:
@@ -29,20 +35,21 @@ async def _emit_context_usage(ctx: ExecutionContext, state: RoundState, effort: 
         _window = mind.model_invoker.get_context_length()
         from agent.mind.think_session import ContextUsage, current_context_usage
         current_context_usage.set(ContextUsage(context_window=_window, tokens_used=_tokens))
-        if _threshold > 0:
-            await event_bus.emit(EVENT_CONTEXT_USAGE, {
-                "scope": ctx.current_scope,
-                "reasoning_effort": effort,
-                "tokens": _tokens,
-                "threshold": _threshold,
-                "window": _window,
-                "percent": round(_tokens / _threshold * 100, 1),
-                "cache_read_input_tokens": state.last_cache_read_tokens,
-                "cache_creation_input_tokens": state.last_cache_creation_tokens,
-                "cache_hit_rate": state.last_cache_hit_rate,
-            })
-    except Exception:
-        pass  # 状态事件失败不影响主流程
+        cache = state.last_cache_usage
+        await event_bus.emit(EVENT_CONTEXT_USAGE, {
+            "scope": ctx.current_scope,
+            "reasoning_effort": effort,
+            "tokens": _tokens,
+            "threshold": _threshold,
+            "window": _window,
+            "percent": round(_tokens / _threshold * 100, 1) if _threshold > 0 else None,
+            "cache_observable": cache is not None,
+            "cache_read_input_tokens": cache.cache_read_input_tokens if cache else 0,
+            "cache_creation_input_tokens": cache.cache_creation_input_tokens if cache else 0,
+            "cache_hit_rate": cache.cache_hit_rate if cache else 0.0,
+        })
+    except Exception as exc:
+        log(f"上下文用量事件发布失败: {type(exc).__name__}", "DEBUG", tag="思维")
 
 
 _TOKEN_BUDGET_CONFIGS = {
@@ -121,9 +128,10 @@ def _cache_status_hint(state: RoundState) -> str:
             return ""
     except Exception:
         return ""
-    if state.last_input_tokens <= 0 or not state.last_cache_observable:
+    cache = state.last_cache_usage
+    if state.last_input_tokens <= 0 or cache is None:
         return ""
-    usage_text = f"read {state.last_cache_read_tokens:,} / 输入 {state.last_input_tokens:,} tokens"
-    if state.last_cache_creation_tokens > 0:
-        usage_text += f"，写入 {state.last_cache_creation_tokens:,}"
-    return f"[缓存] 上轮命中 {state.last_cache_hit_rate * 100:.1f}%（{usage_text}）"
+    usage_text = f"read {cache.cache_read_input_tokens:,} / 输入 {state.last_input_tokens:,} tokens"
+    if cache.cache_creation_input_tokens > 0:
+        usage_text += f"，写入 {cache.cache_creation_input_tokens:,}"
+    return f"[缓存] 上轮命中 {cache.cache_hit_rate * 100:.1f}%（{usage_text}）"
