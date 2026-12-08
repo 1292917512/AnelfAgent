@@ -1,7 +1,7 @@
 """按当前对话需要选择自动召回强度，显式策略和手动检索优先。
 
 模型看到：动态区说明实际自动检索范围；需要历史事实时可主动 recall。
-Token：一个有界的原生判断请求，共享已有摘要；准备超时不再启动判断，明确可独立完成时省去多路召回。
+Token：一个有界的原生判断请求，共享已有摘要；高置信历史关联可省去规划后的重复深探判断。
 缓存：只改本轮策略及尾部提示，不修改历史或稳定前缀。
 """
 
@@ -18,6 +18,7 @@ from agent.judgment import (
     EntryValue,
     JsonValue,
     JudgmentError,
+    JudgmentSource,
     NoulAnswer,
     NoulCriteria,
     NoulQuestion,
@@ -108,6 +109,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
     threshold = max(0.8, min(1.0, get_config_float("memory_recall_route_confidence", 0.9)))
     selected = policy
     follow_evidence = False
+    confirm_probe = False
     focus: LookupFocus | None = None
     started = time.monotonic()
     async with hook_execution("memory.route", "context_prepare", HookMode.SYNC, scope=scope) as run:
@@ -176,7 +178,13 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
                     selected = policy.model_copy(update={"level": level, "background": level != "off"})
                     record.status, record.reason = "proceed", f"选择 {level}，采用较轻检索的最低判断把握 {record.probability:.0%}"
                 else:
-                    record.status, record.reason = "proceed", "选择 deep：背景、历史需求或关联判断不足以安全减少检索"
+                    # 只复用肯定结论。是否生成多路查询、解析实体和启动深探仍由检索规划决定。
+                    confirm_probe = (policy.background and report.source == JudgmentSource.TYPESAFE
+                                     and latest_complete and not record.input_truncated
+                                     and min(history, relations) >= threshold)
+                    record.status = "proceed"
+                    record.reason = ("选择 deep：需要关联多份历史证据" if confirm_probe else
+                                     "选择 deep：背景、历史需求或关联判断不足以安全减少检索")
                     followup = _probability(report.answers.get("followup"))
                     follow_evidence = history >= threshold and followup is not None and followup > 0.5
                     if follow_evidence:
@@ -192,7 +200,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
             run.detail = record.reason
     if not can_adapt_recall(scope):
         return current_recall_policy(scope), ""
-    apply_adaptive_recall(scope, selected, follow_evidence=follow_evidence, focus=focus)
+    apply_adaptive_recall(scope, selected, follow_evidence=follow_evidence, focus=focus, confirm_probe=confirm_probe)
     return selected, _notice(selected.level) if selected.level != "deep" else ""
 
 

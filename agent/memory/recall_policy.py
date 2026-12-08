@@ -64,6 +64,7 @@ class RecallTurn:
     active: bool = True
     adaptive: bool = False
     follow_evidence: bool = False
+    probe_confirmed: bool = False
     lookup_focus: LookupFocus | None = None
 
 
@@ -102,55 +103,66 @@ def default_recall_policy() -> RecallPolicy:
     })
 
 
-def current_recall_policy(scope: str = "") -> RecallPolicy:
+def _active_turn(scope: str) -> RecallTurn | None:
     turn = _turn.get()
-    if turn is not None and turn.active and turn.scope == scope:
-        return turn.policy
-    return _override.get() or default_recall_policy()
+    return turn if turn is not None and turn.active and turn.scope == scope else None
+
+
+def current_recall_policy(scope: str = "") -> RecallPolicy:
+    turn = _active_turn(scope)
+    return turn.policy if turn else _override.get() or default_recall_policy()
 
 
 def has_recall_turn(scope: str) -> bool:
-    state = _turn.get()
-    return bool(state is not None and state.active and state.scope == scope)
+    return _active_turn(scope) is not None
 
 
 def can_adapt_recall(scope: str) -> bool:
-    state = _turn.get()
-    return bool(state is not None and state.active and state.scope == scope and state.adaptive
-                and state.policy.level == "deep" and get_config_bool("memory_recall_adaptive_enabled", True))
+    turn = _active_turn(scope)
+    return bool(turn and turn.adaptive and turn.policy.level == "deep"
+                and get_config_bool("memory_recall_adaptive_enabled", True))
 
 
 def wants_evidence_followup(scope: str) -> bool:
     """本轮自动分级明确需要沿中间事实追证；显式策略不参与。"""
-    state = _turn.get()
-    return bool(state and state.active and state.scope == scope and state.follow_evidence)
+    turn = _active_turn(scope)
+    return bool(turn and turn.follow_evidence)
+
+
+def probe_confirmed(scope: str) -> bool:
+    """仅供同一轮规划确认需要深探后复用，未确认不代表应跳过。"""
+    turn = _active_turn(scope)
+    return bool(turn and turn.probe_confirmed)
 
 
 def lookup_focus(scope: str) -> LookupFocus | None:
     """仅当前回复可复核候选；并发频道和显式策略各自隔离。"""
-    state = _turn.get()
-    return state.lookup_focus if state and state.active and state.scope == scope else None
+    turn = _active_turn(scope)
+    return turn.lookup_focus if turn else None
 
 
 def apply_adaptive_recall(scope: str, policy: RecallPolicy, *, follow_evidence: bool = False,
-                          focus: LookupFocus | None = None) -> None:
+                          focus: LookupFocus | None = None, confirm_probe: bool = False) -> None:
     """准备开始前选择一次强度，不覆盖消息、SDK 或频道显式约定。"""
     if can_adapt_recall(scope):
         state = _turn.get()
         assert state is not None
         state.policy, state.adaptive = policy, False
-        state.follow_evidence = follow_evidence and policy.level == "deep" and policy.background
+        deep = policy.level == "deep" and policy.background
+        state.follow_evidence = deep and follow_evidence
+        state.probe_confirmed = deep and confirm_probe
         if policy.level in {"fast", "deep"} and not state.follow_evidence:
             state.lookup_focus = focus
 
 
 def set_turn_recall_policy(policy: RecallPolicy, scope: str) -> None:
     """调整本轮策略并停止在途准备，不重启检索或重写已有上下文。"""
-    turn = _turn.get()
-    if turn is None or not turn.active or turn.scope != scope:
+    turn = _active_turn(scope)
+    if turn is None:
         raise ValueError("当前没有可调整的对话轮次")
     turn.adaptive = False
     turn.follow_evidence = False
+    turn.probe_confirmed = False
     turn.lookup_focus = None
     if turn.policy == policy:
         return
@@ -243,7 +255,7 @@ register_configs_safe({"memory/recall": {
         "default": 1.0, "min": 0.1, "max": 5.0, "unit": "秒", "advanced": True,
     },
     "memory_recall_route_confidence": {
-        "description": "减少检索所需的最低判断概率：须确认背景充分；不检索还须确认无需历史事实，快速检索须确认仅需单项历史事实、无需历史关联；有歧义保留深入检索",
+        "description": "自动召回分级的最低判断概率。背景充分时可按需减少检索，有歧义保留深入检索。历史事实和关联需求都达到此阈值且材料完整时，检索规划要求深探可复用本轮判断。",
         "default": 0.9, "min": 0.8, "max": 1.0, "advanced": True,
     },
     "memory_recall_level": {

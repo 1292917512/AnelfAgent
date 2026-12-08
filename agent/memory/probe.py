@@ -6,8 +6,8 @@
 Model Experience:
 - 模型看到什么：至多一条 `[系统注入·记忆召回·续]` provider 消息（相关
   关系 / 新增记忆 / 图谱上下文分节），仅当深探发现账本外增量时出现；
-  main:hub 由独立 provider 逐轮读取，深探不复制；预判只读对话正文
-- token 影响：每回复 ≤memory_probe_max_chars（默认 1600 字符）；无增量零注入
+  main:hub 由独立 provider 逐轮读取，深探不复制；独立预判只读对话正文
+- token 影响：每回复 ≤memory_probe_max_chars（默认 1600 字符）；复用本轮明确的历史关联判断时少一次 Jev 调用
 - 缓存影响：provider 层每轮新鲜段（与桌面环境时间天气同区），不触碰
   任何 prompt 前缀缓存层
 """
@@ -31,6 +31,7 @@ from core.log import log
 from .hub import HUB_TAG
 from .memory_types import RetrievalPlan, normalized_content_key
 from .probe_render import RecallBuffer, RecallDelta
+from .recall_policy import probe_confirmed
 
 if TYPE_CHECKING:
     from .memory_store import MemoryStore
@@ -315,6 +316,11 @@ class DeepProbeHub:
 
     @staticmethod
     async def _allow_deep(state: _ProbeState) -> bool:
+        if probe_confirmed(state.scope):
+            run = current_hook_run.get()
+            if run is not None:
+                run.detail = "检索规划与本轮 Jev 分级均确认需要深探，复用分级结果"
+            return True
         decision = await assess_optional_work(
             "深度记忆召回",
             "根据当前对话正文，判断是否需要深层记忆或关系检索。需要历史细节、跨实体关联、"

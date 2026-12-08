@@ -57,7 +57,10 @@ audio_bytes = audio.value
 
 ## 可选工作的原生预判
 
-`agent.judgment.gate.assess_optional_work` 用 Jev 判断自动深探与技能评审是否值得执行。
+检索规划由轻量模型生成互补查询、实体和深探建议。若规划要求深探，且同轮原生 Jev 分级
+已在未截断的材料上确认需要历史事实和关联（两项概率均达到 `memory_recall_route_confidence`），
+直接执行计划。此结论不能取消检索，也不跨会话、轮次或显式策略复用。
+其余自动深探与技能评审通过 `agent.judgment.gate.assess_optional_work` 预判。
 仅在原生判断已启用并配置服务时调用（本地服务可以无密钥）；未配置、停用、超时、无效答案或不确定时保留原流程，
 此入口不走普通聊天模型回退。同一次请求并行回答 Noul 必要性与 Choice 依据类别，共享事实输入。
 只有必要概率不高于 `judgment_gate_skip_threshold`（默认 0.1），且「已覆盖／不相关」
@@ -99,7 +102,7 @@ audio_bytes = audio.value
 
 设计依据：[并行问题](https://docs.typesafe.ai/patterns/fan-out)与
 [模型已知边界](https://docs.typesafe.ai/model-jaggedness/jev-1.13)。窄判断交给 Jev，
-算术、期限、调度和权限留在确定性代码；目前不以 Jev 替换复杂检索规划，也不增加每轮无条件判断。
+算术、期限、调度和权限留在确定性代码；复杂检索的查询生成保留在轻量模型，不增加每轮无条件判断。
 
 ## 模型配置与管理（llm_clients.json）
 

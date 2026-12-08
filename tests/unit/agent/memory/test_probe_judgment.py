@@ -23,6 +23,46 @@ async def test_local_relations_do_not_pay_for_remote_judgment(monkeypatch):
     probe.assert_awaited_once()
 
 
+@pytest.mark.parametrize("case", ["confirmed", "uncertain", "truncated", "fallback", "override", "no_plan"])
+async def test_probe_only_reuses_affirmative_routing_for_the_current_plan(monkeypatch, case):
+    from agent.judgment import JudgmentReport, JudgmentSource, NoulAnswer
+    from agent.memory import recall_routing as routing
+    from agent.memory.recall_policy import probe_confirmed, recall_turn, set_turn_recall_policy
+    from agent.messages import build_entity_scope
+
+    scope = build_entity_scope("user", "webui", "planning")
+    conversation = [{"role": "user", "content": "核对历次迁移及其依赖" * (300 if case == "truncated" else 1)}]
+    report = JudgmentReport(
+        source=JudgmentSource.LLM_FALLBACK if case == "fallback" else JudgmentSource.TYPESAFE,
+        answers={"grounded": NoulAnswer(noul=.1), "history": NoulAnswer(noul=.99),
+                 "relations": NoulAnswer(noul=.89 if case == "uncertain" else .98)},
+    )
+    judge = AsyncMock(return_value=report)
+    monkeypatch.setattr(routing, "load_config", lambda: SimpleNamespace(
+        enabled=True, native_configured=True, timeout=5, model="native"))
+    monkeypatch.setattr(routing, "get_judgment_engine", lambda: SimpleNamespace(judge=judge))
+    gate = AsyncMock(return_value=WorkDecision(False, "already covered"))
+    monkeypatch.setattr("agent.memory.probe.assess_optional_work", gate)
+    hub, search = DeepProbeHub(), AsyncMock()
+    monkeypatch.setattr(hub, "_probe", search)
+    plan = RetrievalPlan(queries=["首次迁移", "后续变更"], deep_needed=case != "no_plan")
+    async with recall_turn(scope):
+        policy, _ = await routing.route_recall(conversation, scope)
+        assert policy.level == "deep"
+        assert not probe_confirmed(build_entity_scope("user", "webui", "other"))
+        if case == "override":
+            set_turn_recall_policy(policy, scope)
+        await hub.collect(scope=scope, plan=plan, store=None, conversation=conversation)
+    judge.assert_awaited_once()
+    assert gate.await_count == int(case not in {"confirmed", "no_plan"})
+    assert search.await_count == int(case == "confirmed")
+    if case == "confirmed":
+        assert search.await_args.args[1] is plan
+    assert not probe_confirmed(scope)
+    async with recall_turn(scope):
+        assert not probe_confirmed(scope)
+
+
 @pytest.mark.parametrize("allow", [True, False])
 async def test_initial_probe_obeys_gate_using_only_dialogue_and_scope(monkeypatch, allow):
     hub = DeepProbeHub()
