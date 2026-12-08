@@ -113,7 +113,10 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
         覆盖无 reply 帧的结束路径（[SILENT] 沉默、空输出、异常），
         避免前端 sending 状态空等看门狗超时。
         """
-        await self._broadcast_scoped("turn_end", {"scope": payload.get("scope", ""), "error": bool(payload.get("error"))})
+        await self._broadcast_scoped("turn_end", {
+            "scope": payload.get("scope", ""), "error": bool(payload.get("error")),
+            "message_id": payload.get("message_id", ""), "turn_id": payload.get("turn_id", ""),
+        })
 
     async def _on_context_usage(self, payload: dict) -> None:
         await self._broadcast_scoped("context_usage", {
@@ -125,6 +128,7 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
             "cache_read_input_tokens": payload.get("cache_read_input_tokens", 0),
             "cache_creation_input_tokens": payload.get("cache_creation_input_tokens", 0),
             "cache_hit_rate": payload.get("cache_hit_rate", 0.0),
+            "reasoning_effort": payload.get("reasoning_effort"),
         })
 
     @staticmethod

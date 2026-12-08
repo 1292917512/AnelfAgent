@@ -10,10 +10,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, TypedDict
 
 from agent.llm.protocol import ChatProtocol, TransportMode
+from agent.llm.reasoning import dispatched_effort
 
 _PREFIX_FIELDS = ("instructions", "messages", "input", "tools", "tool_choice", "prompt_cache_key")
 
@@ -46,10 +48,25 @@ class RequestObservation:
     """单次逻辑调用私有的发送记录；重试依次追加，多个调用之间不共享。"""
 
     attempts: list[dict[str, Any]] = field(default_factory=list)
+    capture_fields: bool = True
+    on_dispatch: Callable[[str, str], Awaitable[None]] | None = None
+    protocol: ChatProtocol | None = field(default=None, init=False)
+    reasoning_effort: str | None = field(default=None, init=False)
+    model: str = field(default="", init=False)
 
     async def record(
         self, kwargs: dict[str, Any], protocol: ChatProtocol, api_type: str, *, transport: TransportMode | None = None,
+        thinking: dict[str, Any] | None = None,
     ) -> None:
+        # 同一逻辑调用可能经协议降级、模型回退。只在实际参数变化时更新实时展示。
+        effort = dispatched_effort(kwargs, responses=protocol == ChatProtocol.RESPONSES, thinking=thinking)
+        model = str(kwargs.get("model") or "")
+        changed = self.reasoning_effort != effort or self.model != model
+        self.protocol, self.reasoning_effort, self.model = protocol, effort, model
+        if changed and self.on_dispatch:
+            await self.on_dispatch(model, effort)
+        if not self.capture_fields:
+            return
         attempt: dict[str, Any] = {
             "attempt": len(self.attempts) + 1, "model": kwargs.get("model"),
             "protocol": protocol.value, "api_type": api_type, "stream": bool(kwargs.get("stream")),

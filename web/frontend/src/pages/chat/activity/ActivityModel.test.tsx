@@ -120,3 +120,23 @@ it("defers code highlighting in an open reasoning inspector until the model fini
   await waitFor(() => expect(highlightCode).toHaveBeenCalled());
   expect(screen.getByRole("dialog").textContent).toContain("value = 20");
 });
+
+it("shows the live sent thinking level and reconciles it with the final model and cache rate", () => {
+  const entry: Extract<ActivityEntry, { kind: "model" }> = {
+    id: "jev", kind: "model", ts: 1, name: "First", status: "running", reasoning_effort: "low",
+  };
+  const view = (model: typeof entry) => <MemoryRouter><ActivityEntryView entry={model} live={false} current onReveal={() => {}} /></MemoryRouter>;
+  const { rerender } = render(view(entry));
+  expect(screen.getByText("Thinking Low")).toBeTruthy();
+  rerender(view({ ...entry, status: "done", name: "Backup", reasoning_effort: "off",
+    usage: { total_input_tokens: 50, cache_read_input_tokens: 10, cache_observable: true } }));
+  expect(screen.queryByText("Thinking Low")).toBeNull();
+  expect(screen.getByText("Thinking Off")).toBeTruthy();
+  expect(screen.getByText(/Cache.*20%/)).toBeTruthy();
+  rerender(view({ ...entry, reasoning_effort: "on" }));
+  expect(screen.getByText("Thinking On")).toBeTruthy();
+  rerender(view({ ...entry, reasoning_effort: "" }));
+  expect(screen.getByText("Thinking Default")).toBeTruthy();
+  rerender(view({ ...entry, reasoning_effort: undefined }));
+  expect(screen.queryByText("Thinking Default")).toBeNull();
+});

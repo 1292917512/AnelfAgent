@@ -7,7 +7,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import AsyncIterator, Iterator, Literal, TypedDict
 
 from core.event_bus import event_bus
@@ -60,6 +60,8 @@ class ActivityHandle:
     error: str = ""
     turn_id: str = ""
     limit: ActivityLimit | None = None
+    started_at: float = field(default_factory=time.time)
+    through_message_id: int = 0
 
 
 @dataclass
@@ -102,7 +104,7 @@ async def activity_scope(
     handle = ActivityHandle(turn_id=turn_id)
     try:
         await event_bus.emit(EVENT_ACTIVITY_STARTED, {
-            "turn_id": turn_id, "scope": scope,
+            "turn_id": turn_id, "scope": scope, "started_at": handle.started_at,
             "origin_scope": request_trace().get("scope", scope),
             "parent_id": parent_id, "actor": current_log_actor(),
             "trigger": trigger, "initiator": initiator,
@@ -121,6 +123,7 @@ async def activity_scope(
         try:
             await event_bus.emit(EVENT_ACTIVITY_FINISHED, {
                 "turn_id": turn_id, "status": handle.status, "error": handle.error, "limit": handle.limit,
+                **({"through_message_id": handle.through_message_id} if handle.through_message_id else {}),
             })
         finally:
             current_activity_id.reset(token)

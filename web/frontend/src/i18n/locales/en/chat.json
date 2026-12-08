@@ -24,6 +24,7 @@
     ]
   },
   "contextUsage": {
+    "effort": "Thinking {{level}}",
     "title": "Context usage {{tokens}} / compression threshold {{threshold}} tokens",
     "label": "Context {{pct}}%",
     "cache": "cache {{pct}}%"

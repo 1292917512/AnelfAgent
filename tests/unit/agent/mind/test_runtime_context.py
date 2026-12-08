@@ -245,3 +245,70 @@ def test_old_hook_results_leave_dynamic_tail_but_remain_queryable(monkeypatch):
     monkeypatch.setattr("agent.mind.background.context.time.time", lambda: finished + 301)
     assert background_context(registry, "user_qq:1") == ""
     assert registry.read_task_output("user_qq:1", task_id)["summary"] == "old failure"
+
+@pytest.mark.parametrize("outcome", ["complete", "timeout", "cancel"])
+async def test_reply_clock_covers_jev_and_finishes_on_all_paths(monkeypatch, outcome):
+    from agent.judgment import JudgmentReport, JudgmentSource
+    from agent.llm import LLMClient, LLMClientConfig
+    from agent.llm.reasoning import standard_thinking
+    from agent.memory import recall_routing as routing
+    from agent.messages.everything import Everything
+    from agent.mind.execution.reply import reply_loop
+    from agent.mind.reply_reasoning import ReplyReasoning
+    from core.activity import EVENT_ACTIVITY_FINISHED, EVENT_ACTIVITY_STARTED
+    from core.event_bus import event_bus
+    from core.hooks import EVENT_HOOK_EXECUTION
+
+    client = LLMClient(LLMClientConfig(name="demo", model="test", supports_reasoning=True,
+        thinking=standard_thinking(("low", "high")), reply_reasoning_auto=True))
+    anything = Everything(adapter_key="webui", uid="demo", text_content="你好", adapter_message_id="request-7")
+    mind = SimpleNamespace(config=SimpleNamespace(max_tool_iterations=5),
+                           models=SimpleNamespace(llm=client), pfc=FakePFC(),
+                           tool_assembly=SimpleNamespace(get_active_tool_schemas=AsyncMock(return_value=[]),
+                                                        clear_dynamic_tools=Mock()))
+    mind.reply_reasoning = ReplyReasoning(mind.pfc)
+    starts, finishes, hooks = [], [], []
+    async def invoke(_state, questions, **_kwargs):
+        assert "reply_effort" in questions and starts and not finishes
+        await asyncio.sleep(.012)
+        if outcome == "timeout":
+            raise TimeoutError
+        if outcome == "cancel":
+            raise asyncio.CancelledError
+        return JudgmentReport(source=JudgmentSource.TYPESAFE, answers={})
+
+    async def prepare(mind, *, anything, reply_effort):
+        messages = [{"role": "user", "content": "你好", "_source": {"origin": "conversation", "id": 72, "ts_ns": 10}}]
+        await routing.route_recall(messages, anything.entity_scope, reply_effort=reply_effort)
+        return messages
+
+    async def execute(*args, **kwargs):
+        assert kwargs["start_time"] == starts[0]["started_at"] <= hooks[-1]["started_at"]
+        assert kwargs["activity"].through_message_id == 72
+
+    loop = AsyncMock(side_effect=execute)
+    judge = AsyncMock(side_effect=invoke)
+    monkeypatch.setattr(routing, "load_config", lambda: SimpleNamespace(enabled=True, native_configured=True, timeout=5, model="native"))
+    monkeypatch.setattr(routing, "get_judgment_engine", lambda: SimpleNamespace(judge=judge))
+    monkeypatch.setattr("agent.mind.execution.reply.think_loop", loop)
+    monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", prepare)
+    owner = "test:jev-reply-clock"
+    for event, rows in [(EVENT_ACTIVITY_STARTED, starts), (EVENT_ACTIVITY_FINISHED, finishes), (EVENT_HOOK_EXECUTION, hooks)]:
+        event_bus.on(event, AsyncMock(side_effect=rows.append), owner=owner)
+    try:
+        if outcome == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await reply_loop(mind, anything)
+            loop.assert_not_awaited()
+        else:
+            await reply_loop(mind, anything)
+            loop.assert_awaited_once()
+    finally:
+        event_bus.off_by_owner(owner)
+        await client.close()
+    judge.assert_awaited_once()
+    assert starts[0]["message_id"] == "request-7"
+    assert len(finishes) == 1 and finishes[0]["turn_id"] == starts[0]["turn_id"]
+    assert finishes[0]["status"] == ("cancelled" if outcome == "cancel" else "completed")
+    assert hooks[-1]["judgments"][0]["duration_ms"] >= 10
+    assert hooks[-1]["status"] != "running"

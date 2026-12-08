@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from agent.context.compressor import ContextCompressor
 
 
-async def _emit_context_usage(ctx: ExecutionContext, state: RoundState) -> None:
+async def _emit_context_usage(ctx: ExecutionContext, state: RoundState, effort: str | None = None) -> None:
     """上下文用量快照（usage 锚定：API 真实用量优先；供 webui 状态栏显示）。"""
     mind = ctx.mind
     compressor: Optional["ContextCompressor"] = getattr(mind, "compressor", None)
@@ -32,6 +32,7 @@ async def _emit_context_usage(ctx: ExecutionContext, state: RoundState) -> None:
         if _threshold > 0:
             await event_bus.emit(EVENT_CONTEXT_USAGE, {
                 "scope": ctx.current_scope,
+                "reasoning_effort": effort,
                 "tokens": _tokens,
                 "threshold": _threshold,
                 "window": _window,

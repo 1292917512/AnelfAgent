@@ -183,3 +183,29 @@ def set_nested_field(container: dict, dotted: str, value: Any) -> None:
         node[leaf] = value
     else:
         container[dotted] = value
+
+
+def dispatched_effort(kwargs: Mapping[str, Any], *, responses: bool, thinking: Any = None) -> str:
+    """从最终请求反查档位，只返回标准档、开关或默认，绝不暴露自定义参数原文。"""
+    spec = None if responses else parse_thinking_spec(thinking)
+    path = "reasoning.effort" if responses else spec.param if spec else "reasoning_effort"
+    root, _, leaf = path.partition(".")
+    body = kwargs.get("extra_body")
+    value = body[root] if isinstance(body, dict) and root in body else kwargs.get(root)
+    if leaf:
+        value = value.get(leaf) if isinstance(value, dict) else None
+    if value is None:
+        return ""
+    if spec:
+        if spec.off is not None and value == spec.off and value not in spec.map.values():
+            return "off"
+        if spec.on and not spec.map and value == spec.on:
+            return "on"
+        levels = [level for level in CANONICAL_EFFORTS[1:] if spec.map.get(level) == value]
+        if levels:
+            return value if value in levels else levels[0]
+    elif value == "none":
+        return "off"
+    elif value in CANONICAL_EFFORTS[1:]:
+        return str(value)
+    return "custom"

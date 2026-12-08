@@ -298,6 +298,8 @@ class ChatResult:
     thinking_blocks: Optional[list[dict[str, Any]]] = None
     reasoning_details: Optional[list[dict[str, Any]]] = None
     responses_output: Optional[list[dict[str, Any]]] = None
+    # 逻辑调用最终实际下发的思考档位。空串表示模型默认，None 表示未观测。
+    reasoning_effort: str | None = None
 
 
 @dataclass(slots=True)

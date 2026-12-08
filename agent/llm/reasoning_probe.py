@@ -10,35 +10,15 @@ from __future__ import annotations
 import asyncio
 from contextlib import aclosing
 from dataclasses import replace
-from typing import Any
 
 from core.entity import EntityRegistry
 
 from .config import LLMClientConfig
 from .llm_client import LLMClient
-from .protocol import ChatProtocol, TransportMode
-from .reasoning import CANONICAL_EFFORTS, standard_thinking, to_litellm_effort
+from .protocol import ChatProtocol
+from .reasoning import CANONICAL_EFFORTS, standard_thinking
 from .request_observation import RequestObservation
 from .resilience import ErrorCategory, classify_llm_error
-
-
-class _EffortObservation(RequestObservation):
-    """验证最后一次实际请求带有指定字段，不能以参数被删除后的成功作为证据。"""
-
-    def __init__(self, protocol: ChatProtocol, effort: str) -> None:
-        super().__init__()
-        self.protocol = protocol
-        self.expected = to_litellm_effort(effort)
-        self.sent = False
-
-    async def record(
-        self, kwargs: dict[str, Any], protocol: ChatProtocol, api_type: str, *, transport: TransportMode | None = None,
-    ) -> None:
-        if protocol == ChatProtocol.RESPONSES:
-            value = (kwargs.get("reasoning") or {}).get("effort")
-        else:
-            value = (kwargs.get("extra_body") or {}).get("reasoning_effort", kwargs.get("reasoning_effort"))
-        self.sent = protocol == self.protocol and value == self.expected
 
 
 class UnverifiedEffort(ValueError):
@@ -51,7 +31,7 @@ async def verify_effort(cfg: LLMClientConfig, protocol: ChatProtocol, effort: st
         cfg, chat_protocol=protocol.value, builtin_tools=[], supports_reasoning=True,
         thinking=standard_thinking((effort,)), thinking_endpoint="", reasoning_effort="", reply_reasoning_auto=False,
     ))
-    observation = _EffortObservation(protocol, effort)
+    observation = RequestObservation(capture_fields=False)
     text = False
     try:
         async with asyncio.timeout(30), aclosing(probe.chat_stream(
@@ -64,7 +44,7 @@ async def verify_effort(cfg: LLMClientConfig, protocol: ChatProtocol, effort: st
                 if chunk.finish_reason in {"length", "content_filter", "error"}:
                     raise UnverifiedEffort("验证回复不完整，无法确认该档位")
                 text |= bool(chunk.content.strip())
-        if not observation.sent or not text:
+        if observation.protocol != protocol or observation.reasoning_effort != effort or not text:
             raise UnverifiedEffort("未确认思考参数已发送并返回有效正文")
     finally:
         EntityRegistry.unregister(probe.get_entity_name())

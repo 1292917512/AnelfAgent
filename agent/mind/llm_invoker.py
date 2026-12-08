@@ -17,6 +17,7 @@ from agent.llm import ChatResult, LLMCallAborted
 from agent.llm.llm_client import LLMClient
 from agent.llm.request_observation import RequestObservation, observation_kwargs
 from core.event_bus import (
+    EVENT_THINKING_LLM_DISPATCH,
     EVENT_THINKING_LLM_END,
     EVENT_THINKING_LLM_START,
     event_bus,
@@ -246,7 +247,15 @@ class ModelInvoker:
             "tool_count": len(tools) if tools else 0,
             "tool_names": tool_names[:20],
         })
-        observation = observation_kwargs(capture.requests if capture is not None else None)
+
+        async def dispatched(model: str, effort: str) -> None:
+            await event_bus.emit(EVENT_THINKING_LLM_DISPATCH, {
+                "call_id": call_id, "model": model, "reasoning_effort": effort,
+            })
+
+        requests = capture.requests if capture is not None else RequestObservation(capture_fields=False)
+        requests.on_dispatch = dispatched
+        observation = observation_kwargs(requests)
         t0 = time.monotonic()
         try:
             if stream:
@@ -288,25 +297,28 @@ class ModelInvoker:
                 )
         except (Exception, asyncio.CancelledError) as exc:
             cancelled = isinstance(exc, (LLMCallAborted, asyncio.CancelledError))
+            failed_model = requests.model or model_name
             await context_snapshot.complete(
-                capture, model=model_name, status="cancelled" if cancelled else "failed",
+                capture, model=failed_model, status="cancelled" if cancelled else "failed",
             )
             # 关闭链路中的 LLM 节点，避免一直停留在执行中
             await event_bus.emit(EVENT_THINKING_LLM_END, {
                 **trace,
-                "model": model_name,
+                "model": failed_model,
                 "duration_ms": round((time.monotonic() - t0) * 1000),
                 "error": str(exc),
                 "cancelled": cancelled,
+                "reasoning_effort": requests.reasoning_effort,
                 "success": False,
             })
             # 请求级审计：异常交换同样落盘（未开启时零开销）
             await context_audit.record_exchange(
-                model=model_name, messages=messages, tools=tools,
+                model=failed_model, messages=messages, tools=tools,
                 error=exc, duration_ms=(time.monotonic() - t0) * 1000,
             )
             raise
         elapsed_ms = (time.monotonic() - t0) * 1000
+        result.reasoning_effort = requests.reasoning_effort
         await context_snapshot.complete(capture, model=result.model or model_name, usage=result.usage)
         # 请求级审计：规整后最终发送的 messages + 完整响应（未开启时零开销）
         await context_audit.record_exchange(
@@ -367,6 +379,7 @@ class ModelInvoker:
             **trace,
             "model": result.model or model_name,
             "duration_ms": round(elapsed_ms),
+            "reasoning_effort": result.reasoning_effort,
             # 首个有效输出前的端到端等待，不能单独当成供应商排队或 prefill 时间。
             "ttft_ms": round(result.ttft_ms) if result.ttft_ms is not None else None,
             "has_content": bool(result.content),
@@ -497,7 +510,8 @@ class ModelInvoker:
         ttft_ms: Optional[float] = None
         started = time.monotonic()
         observation = observation_kwargs(request_observer)
-        stream_iter = runtime.llm.chat_stream(
+        client = runtime.llm
+        stream_iter = client.chat_stream(
             messages, options=final_options, tools=tools, tool_choice=tool_choice, **observation,
         ).__aiter__()
         # 总时长天花板（与管理器流式路径 ceiling_mult=20 同口径）：防端点
@@ -559,7 +573,7 @@ class ModelInvoker:
             finish_reason=finish_reason,
             reasoning_content="".join(reasoning_parts),
             usage=usage,
-            model=runtime.llm.config.model,
+            model=client.config.model,
             ttft_ms=ttft_ms,
             thinking_blocks=thinking_blocks,
             reasoning_details=reasoning_details,

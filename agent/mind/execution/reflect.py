@@ -7,7 +7,6 @@ Token 影响：不改变提示词或新增模型调用。
 
 from __future__ import annotations
 
-import time
 import uuid
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
@@ -78,7 +77,7 @@ async def reflect_entry(
                 mode=ThinkMode.REFLECT,
                 tool_chain=[],
                 execution_steps=execution_steps,
-                start_time=time.time(),
+                start_time=activity.started_at,
                 safety_limit=safety_limit,
                 collected_text=collected_text,
                 active_tools=active_tools,

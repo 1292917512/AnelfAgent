@@ -15,12 +15,17 @@ export function activeChatRun(runs: readonly ActivityRun[], chatId: string): Act
   return [...runs].reverse().find((run) => isChatRun(run, chatId) && run.status === "running");
 }
 
-/** 只收束有服务端消息身份和明确执行覆盖证据的等待，不推断逐条已读。 */
+/** 消息身份先于历史同步到达。服务端水位还覆盖准备期间、工具轮中并入的输入。 */
 export function submissionFinished(runs: readonly ActivityRun[], chatId: string, message: ChatMessage | undefined): boolean {
-  if (message?.id == null) return false;
-  return runs.some((run) => isChatRun(run, chatId) && run.status !== "running" && run.ended_at != null && (
-    (message.ts != null && run.started_at >= message.ts)
-    || run.entries.some((entry) => entry.kind === "notice" && entry.origin === "conversation"
-      && entry.items.some((item) => item.message_id === String(message.id)))
-  ));
+  if (!message) return false;
+  return runs.some((run) => {
+    if (!isChatRun(run, chatId) || run.status === "running" || run.ended_at == null) return false;
+    if (run.message_id && message.cid === run.message_id) return true;
+    if (message.id == null) return false;
+    if (run.through_message_id != null) return message.id <= run.through_message_id;
+    // 旧快照没有水位时，沿用服务端时间或明确的轮内合并通知。
+    return (!run.message_id && message.ts != null && run.started_at >= message.ts)
+      || run.entries.some((entry) => entry.kind === "notice" && entry.origin === "conversation"
+        && entry.items.some((item) => item.message_id === String(message.id)));
+  });
 }

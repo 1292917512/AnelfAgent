@@ -266,3 +266,27 @@ async def test_queued_message_carries_override_only_for_its_scope(monkeypatch):
     second = await pop_next_reply_target(mind)
     assert first.session_id == "one" and first.reply_reasoning == pref
     assert second.session_id == "two" and second.reply_reasoning is None
+
+@pytest.mark.parametrize(("spec", "kwargs", "expected"), [
+    (standard_thinking(("high", "low")), {"reasoning_effort": "high", "extra_body": {"reasoning_effort": "low"}}, "low"),
+    (standard_thinking(("off", "low")), {"reasoning_effort": "none"}, "off"),
+    ({"param": "enable_thinking", "on": True, "off": False}, {"extra_body": {"enable_thinking": False}}, "off"),
+    ({"param": "thinking.type", "on": "adaptive"}, {"thinking": {"type": "adaptive"}}, "on"),
+    ({"param": "reasoning_effort", "map": {"high": "deep"}}, {"reasoning_effort": "deep"}, "high"),
+    ({}, {"reasoning_effort": "private-option"}, "custom"),
+    ({}, {}, ""),
+])
+async def test_dispatch_is_request_local_and_never_hashes_prompts_without_capture(monkeypatch, spec, kwargs, expected):
+    from agent.llm import request_observation as observation
+
+    def no_fingerprint(_):
+        pytest.fail("等级观测不能启动完整快照")
+    monkeypatch.setattr(observation, "_fingerprint", no_fingerprint)
+    dispatched = AsyncMock()
+    observer = observation.RequestObservation(capture_fields=False, on_dispatch=dispatched)
+    for _ in range(2):
+        await observer.record({"model": "first", **kwargs}, CHAT, "openai", thinking=spec)
+    dispatched.assert_awaited_once_with("first", expected)
+    await observer.record({"model": "second", "reasoning": {"effort": "medium"}}, RESPONSES, "openai")
+    dispatched.assert_awaited_with("second", "medium")
+    assert observer.reasoning_effort == "medium" and not observer.attempts

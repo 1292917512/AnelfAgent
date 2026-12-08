@@ -36,7 +36,9 @@ export interface ChatSseContext {
   updateBucket: (chatId: string, fn: (b: ChatBucket) => Partial<ChatBucket>) => void;
   getActiveChatId: () => string;
   setContextUsage: (usage: ContextUsage, chatId: string) => void;
-  onTurnEnd?: (chatId: string) => void;
+  onTurnEnd?: (chatId: string, messageId?: string) => void;
+  onActivityEnd?: (chatId: string) => void;
+  onRuntimeIdle?: () => void;
 }
 
 export function routeChatId(data: SseEventBase): string {
@@ -86,11 +88,20 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
   let activityFrame: number | null = null;
   let activityTimer: ReturnType<typeof setTimeout> | undefined;
   const pendingActivity = new Map<string, ActivityRun>();
+  const settleCompleted = (runs: ActivityRun[]) => {
+    const chats = new Set(runs.filter((run) => run.status !== "running" && run.kind === "conversation"
+      && run.source?.channel === "webui").map((run) => run.source.session || DEFAULT_CHAT_ID));
+    for (const id of chats) ctx.onActivityEnd?.(id);
+  };
   const flushActivity = () => {
     if (activityFrame != null) cancelAnimationFrame(activityFrame);
     clearTimeout(activityTimer); activityTimer = undefined;
     activityFrame = null;
-    if (isCurrent() && pendingActivity.size) useActivityStore.getState().receiveMany(activityEpoch, [...pendingActivity.values()]);
+    if (isCurrent() && pendingActivity.size) {
+      const runs = [...pendingActivity.values()];
+      useActivityStore.getState().receiveMany(activityEpoch, runs);
+      if (runs.some((run) => run.status !== "running")) settleCompleted(runs);
+    }
     pendingActivity.clear();
   };
   const deliverActivity = (epoch: string, run: ActivityRun) => {
@@ -107,12 +118,16 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
     es.addEventListener(name, (event: MessageEvent<string>) => { if (isCurrent()) { received(); handler(event); } });
   };
 
+  listen("runtime_idle", () => ctx.onRuntimeIdle?.());
+
   listen("message_failed", (event) => {
     try {
       const data = JSON.parse(event.data) as { chat_id?: string; message_id: string };
-      updateBucket(routeChatId(data), (bucket) => ({
+      const id = routeChatId(data);
+      updateBucket(id, (bucket) => ({
         messages: bucket.messages.map((message) => message.cid === data.message_id ? { ...message, delivery: "failed" } : message),
       }));
+      ctx.onActivityEnd?.(id);
     } catch { /* Ignore invalid event data. */ }
   });
 
@@ -165,7 +180,7 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
     try {
       const data = (e.data ? JSON.parse(e.data) : {}) as SseTurnEndEvent;
       const chatId = routeChatId(data);
-      ctx.onTurnEnd?.(chatId);
+      ctx.onTurnEnd?.(chatId, data.message_id);
     } catch { /* Ignore invalid event data. */ }
   });
 
@@ -252,6 +267,7 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
         pendingActivity.clear();
         activity.restore(data);
         useActivityStore.getState().restore(data);
+        settleCompleted(data.runs);
       }
     } catch { /* Ignore invalid event data. */ }
   });
@@ -276,6 +292,7 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
         cache_read_input_tokens: data.cache_read_input_tokens,
         cache_creation_input_tokens: data.cache_creation_input_tokens,
         cache_hit_rate: data.cache_hit_rate,
+        reasoning_effort: data.reasoning_effort,
       }, routeChatId(data));
     } catch { /* ignore */ }
   });

@@ -408,7 +408,10 @@ class LLMClient(BaseEntity):
         while True:
             try:
                 if request_observer is not None:
-                    await request_observer.record(kwargs, ChatProtocol.CHAT_COMPLETIONS, self.config.api_type)
+                    await request_observer.record(
+                        kwargs, ChatProtocol.CHAT_COMPLETIONS, self.config.api_type,
+                        thinking=self.config.thinking_for(ChatProtocol.CHAT_COMPLETIONS),
+                    )
                 with model_network(self._get_http_client()):
                     return await litellm.acompletion(**kwargs)
             except Exception as exc:

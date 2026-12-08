@@ -24,6 +24,7 @@
     ]
   },
   "contextUsage": {
+    "effort": "思考 {{level}}",
     "title": "上下文用量 {{tokens}} / 压缩阈值 {{threshold}} tokens",
     "label": "上下文 {{pct}}%",
     "cache": "缓存 {{pct}}%"

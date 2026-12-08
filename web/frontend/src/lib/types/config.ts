@@ -5,6 +5,9 @@ export type ConfigTarget = { key: string; group?: string } | { group: string; ke
 
 export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
+/** 实际发出的档位，空字符串代表没有覆盖模型默认值。 */
+export type DispatchedEffort = ReasoningEffort | "" | "on" | "custom";
+
 export interface HeartbeatConfig {
   enabled: boolean;
   interval_seconds: number;

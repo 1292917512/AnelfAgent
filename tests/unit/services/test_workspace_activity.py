@@ -719,3 +719,27 @@ async def test_cancelled_child_closes_parent_delegation_entry(activity):
                     raise asyncio.CancelledError
     entry = service.snapshot()["runs"][0]["entries"][0]
     assert entry["status"] == "cancelled"
+
+async def test_web_turn_carries_coverage_and_per_attempt_effort_through_terminal_delta(activity):
+    from agent.messages import build_entity_scope
+
+    service, _ = activity
+    scope = build_entity_scope("user", "webui", "web_user", "tab")
+    async with activity_scope("turn", scope, kind="conversation", message_id="start-1") as handle:
+        handle.through_message_id = 12
+        await event_bus.emit("thinking_llm_start", {"model": "primary", "call_id": "first"})
+        await event_bus.emit("thinking_llm_dispatch", {"model": "primary", "call_id": "first", "reasoning_effort": "low"})
+        live = service.get_run("turn")
+        assert live["message_id"] == "start-1" and live["started_at"] == handle.started_at
+        assert live["entries"][0]["reasoning_effort"] == "low"
+        await event_bus.emit("thinking_llm_end", {"model": "backup", "call_id": "first", "reasoning_effort": "off",
+                             "usage": {"total_input_tokens": 75, "cache_read_input_tokens": 30, "cache_observable": True}})
+        handle.through_message_id = 14
+    final = service.get_run("turn")
+    assert final["status"] == "completed" and final["through_message_id"] == 14
+    assert final["entries"][0]["name"] == "backup" and final["entries"][0]["reasoning_effort"] == "off"
+    encoder = ActivityStreamEncoder()
+    encoder.encode({"event": "activity", "epoch": "one", "run": live})
+    delta = encoder.encode({"event": "activity_end", "epoch": "one", "run": final})
+    assert delta["run"]["through_message_id"] == 14
+    assert delta["entries"][0]["reasoning_effort"] == "off"

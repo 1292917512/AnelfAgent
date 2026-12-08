@@ -10,7 +10,8 @@ export function ActivityPhase({ entry }: { entry: Extract<ActivityEntry, { kind:
   const { t } = useTranslation("workbench");
   const running = entry.status === "running";
   const now = useNow(running);
-  const title = entry.kind === "hook" ? t(`settings:hookFlow.names.${entry.name}`, { defaultValue: entry.name })
+  const title = entry.kind === "hook" && entry.name === "memory.route" ? t("activity.jevRouting")
+    : entry.kind === "hook" ? t(`settings:hookFlow.names.${entry.name}`, { defaultValue: entry.name })
     : t(`activity.phases.${entry.name}`, { defaultValue: entry.name });
   const failed = entry.status === "error" || entry.status === "blocked";
   const partial = entry.status === "partial";

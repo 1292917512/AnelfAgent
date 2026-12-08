@@ -66,7 +66,7 @@ interface ChatState {
   loadEarlier: (chatId?: string) => Promise<void>;
   showLatest: () => void;
   holdHistory: () => void;
-  startSSE: () => void;
+  startSSE: (onIdle?: () => void) => void;
   stopSSE: () => void;
   /** 断线重连后按游标逐批补齐当前会话的新增历史 */
   refreshAfterReconnect: (chatId?: string) => Promise<void>;
@@ -149,12 +149,15 @@ export const useChatStore = create<ChatState>((set, get) => {
     onLoaded: (id) => { void refreshDetails(id); },
   });
 
-  function settleSubmission(chatId: string): void {
+  function settleSubmission(chatId: string, finishedCid?: string): void {
     const bucket = get().buckets[chatId];
-    const latest = [...(bucket?.messages ?? [])].reverse().find((message) => message.role === "user");
-    if (bucket?.sending && submissionFinished(useActivityStore.getState().runs, chatId, latest)) {
+    if (!bucket?.sending) return;
+    const current = bucket.sendingCid ? bucket.messages.find((msg) => msg.cid === bucket.sendingCid)
+      : [...bucket.messages].reverse().find((msg) => msg.role === "user");
+    if ((finishedCid && finishedCid === bucket.sendingCid) || current?.delivery === "failed"
+      || submissionFinished(useActivityStore.getState().runs, chatId, current)) {
       clearSendWatchdog(chatId);
-      updateBucket(chatId, () => ({ sending: false, sendingSince: null }));
+      updateBucket(chatId, () => ({ sending: false, sendingSince: null, sendingCid: undefined }));
     }
   }
 
@@ -179,11 +182,14 @@ export const useChatStore = create<ChatState>((set, get) => {
     }
   }
 
+  let onRuntimeIdle: (() => void) | undefined;
   const stream = new EventStream("/api/chat/stream", (source, isCurrent, recover, received) => {
     return attachChatSseHandlers(source, {
       updateBucket, getActiveChatId: () => get().activeChatId,
       setContextUsage: (contextUsage, id) => updateBucket(id, () => ({ contextUsage })),
-      onTurnEnd: (id) => { void syncConversation(id); },
+      onTurnEnd: (id, cid) => { settleSubmission(id, cid); void syncConversation(id); },
+      onActivityEnd: settleSubmission,
+      onRuntimeIdle: () => onRuntimeIdle?.(),
     }, isCurrent, recover, received);
   }, (_connected, streamStatus) => set({ streamStatus }), () => resync(), resync,
     () => { void useActivityStore.getState().reconcile(); });
@@ -198,7 +204,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     await Promise.all([useActivityStore.getState().reconcile(true), history.refresh(chatId)]);
     settleSubmission(chatId);
     const current = get().buckets[chatId];
-    if (!stream.active || !current?.sending || current.sendingSince !== pending.sendingSince) return;
+    if (!stream.active || !current?.sending || current.sendingCid !== pending.sendingCid) return;
     armSendWatchdog(chatId, checkPendingReply);
   }
 
@@ -346,7 +352,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         // 无进行中的回复/子代理：本地直接复位发送态，避免空等 turn_end
         if (r.data?.status === "idle") {
           clearSendWatchdog(chatId);
-          updateBucket(chatId, () => ({ sending: false, sendingSince: null }));
+          updateBucket(chatId, () => ({ sending: false, sendingSince: null, sendingCid: undefined }));
         }
       } catch (error) { toast.error(apiErrorMessage(error, i18n.t("activity.control.failed", { ns: "workbench" }))); }
       finally {
@@ -399,9 +405,10 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
     },
 
-    startSSE: () => stream.start(),
+    startSSE: (onIdle) => { onRuntimeIdle = onIdle; stream.start(); },
     refreshAfterReconnect: history.refresh,
     stopSSE: () => {
+      onRuntimeIdle = undefined;
       history.cancel();
       clearSendWatchdog();
       stream.stop();
@@ -538,7 +545,8 @@ export const useChatStore = create<ChatState>((set, get) => {
         pendingFiles: [],
         submitting: true,
         sending: true,
-        sendingSince: submittedAt,
+        sendingSince: b.sendingSince ?? submittedAt,
+        sendingCid: messageId,
       }));
 
       armSendWatchdog(chatId, checkPendingReply);
@@ -572,12 +580,15 @@ export const useChatStore = create<ChatState>((set, get) => {
         if (!bucket.sending) clearSendWatchdog(chatId);
         if (get().buckets[chatId]) updateBucket(chatId, (current) => ({
           pendingFiles: [...pendingFiles, ...current.pendingFiles],
-          ...(!bucket.sending && current.sendingSince === submittedAt ? { sending: false, sendingSince: null } : {}),
+          ...(current.sendingCid === messageId ? {
+            sending: bucket.sending, sendingSince: bucket.sendingSince, sendingCid: bucket.sendingCid,
+          } : {}),
           messages: [
             ...current.messages.filter((message) => message.cid !== messageId),
             { role: "system", kind: "system_notice", tone: "warn", content: i18n.t("sendFailed", { ns: "chat" }), cid: nextCid(), ts: Date.now() / 1000 },
           ],
         }));
+        settleSubmission(chatId);
         return false;
       } finally {
         if (get().buckets[chatId]) updateBucket(chatId, () => ({ submitting: false }));

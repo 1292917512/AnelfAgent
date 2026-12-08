@@ -13,7 +13,8 @@ import { CORE_ROUTES } from "./lib/core-routes";
 import { RouteErrorBoundary } from "./components/RouteErrorBoundary";
 import { PageSkeleton } from "./components/common/AsyncState";
 import { NotFound } from "./components/layout/NotFound";
-import { QueryErrorResetBoundary } from "@tanstack/react-query";
+import { QueryErrorResetBoundary, useQueryClient } from "@tanstack/react-query";
+import { refreshBusyRuntime } from "./lib/runtime-queries";
 import { UnsavedChangesProvider } from "./components/common/UnsavedChanges";
 import { UiCommandHost } from "./components/workbench/UiCommandHost";
 import { getUiContributions } from "./lib/ui-contribution-registry";
@@ -46,10 +47,11 @@ export function createAppRoutes() {
 
 function AuthenticatedApp() {
   const [router] = useState(() => createBrowserRouter(createAppRoutes(), { basename: "/webui" }));
+  const client = useQueryClient();
   useEffect(() => {
-    useChatStore.getState().startSSE();
+    useChatStore.getState().startSSE(() => refreshBusyRuntime(client));
     return () => { useChatStore.getState().stopSSE(); useThinkingStore.getState().shutdown(); };
-  }, []);
+  }, [client]);
   const setConfig = useAppStore((state) => state.setConfig);
   useEffect(() => {
     configApi.webui().then(({ data }) => setConfig({ branding: data.branding })).catch(warnApiError);

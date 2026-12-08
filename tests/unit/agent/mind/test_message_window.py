@@ -28,7 +28,7 @@ from helpers.think_loop_fakes import (
     tool_result,
 )
 
-from agent.llm.types import ImageContent, ToolCall
+from agent.llm.types import ChatResult, ImageContent, ToolCall
 from agent.messages import Everything, MessageGroupUser, MessageUser
 from agent.mind.autonomous import MindPhase
 from agent.mind.driver import MindDriver
@@ -236,14 +236,7 @@ class _MergeModel(FakeModelInvoker):
         abort_event=None, on_tool_call_ready=None):
         self._mind.llm_calls += 1
         self._mind.sent_messages.append(list(messages))
-        return SimpleNamespace(
-            content="",
-            tool_calls=[ToolCall(id="c1", name="end_reply", arguments="{}")],
-            reasoning_content="",
-            usage=None,
-            raw=None,
-            model="fake",
-        )
+        return ChatResult(content="", tool_calls=[ToolCall(id="c1", name="end_reply", arguments="{}")], model="fake")
 
 
 

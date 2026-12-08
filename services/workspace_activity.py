@@ -29,8 +29,10 @@ from core.event_bus import (
     EVENT_PLAN_STATUS_CHANGED,
     EVENT_PLAN_STEP_UPDATED,
     EVENT_PLAN_SUBMITTED,
+    EVENT_THINKING_LLM_DISPATCH,
     EVENT_THINKING_LLM_END,
     EVENT_THINKING_LLM_START,
+    EVENT_THINKING_PHASE_CHANGE,
     EVENT_THINKING_TOOL_END,
     EVENT_THINKING_TOOL_START,
     event_bus,
@@ -81,6 +83,7 @@ class WorkspaceActivityService:
             return
         self._started = True
         for event, handler in (
+            (EVENT_THINKING_PHASE_CHANGE, self._phase_change),
             (EVENT_ACTIVITY_STARTED, self._start),
             (EVENT_ACTIVITY_FINISHED, self._finish),
             (EVENT_ACTIVITY_CONTEXT, self._context),
@@ -89,6 +92,7 @@ class WorkspaceActivityService:
             (EVENT_HOOK_EXECUTION, self._hook),
             (EVENT_ASSISTANT_DELTA, self._delta),
             (EVENT_THINKING_LLM_START, self._llm_start),
+            (EVENT_THINKING_LLM_DISPATCH, self._llm_dispatch),
             (EVENT_THINKING_LLM_END, self._llm_end),
             (EVENT_THINKING_TOOL_START, self._tool_start),
             (EVENT_THINKING_TOOL_END, self._tool_end),
@@ -216,6 +220,11 @@ class WorkspaceActivityService:
         entry.setdefault("generation", run["generation"])
         run["entries"].append(entry)
 
+    async def _phase_change(self, payload: dict[str, Any]) -> None:
+        """所有回复与后台思维工作释放后，通知状态面核对可能过期的忙碌快照。"""
+        if payload.get("phase") == "idle" and payload.get("prev_phase") not in {"idle", "accepting"}:
+            publish({"event": "runtime_idle"})
+
     async def _start(self, payload: dict[str, Any]) -> None:
         run_id = str(payload["turn_id"])
         if run_id in self._runs:
@@ -233,10 +242,12 @@ class WorkspaceActivityService:
             "source": source_reference(str(payload.get("origin_scope") or payload.get("scope") or "")),
             "input": sanitize_text(str(payload.get("label", "")))[:MAX_TEXT],
             "generation": 0,
-            "status": "running", "started_at": time.time(), "ended_at": None,
+            "status": "running", "started_at": payload.get("started_at") or time.time(), "ended_at": None,
             "can_stop": bool(payload.get("can_stop")),
             "entries": [], "skills": [], "entry_count": 0, "truncated": False,
         }
+        if run["kind"] == "conversation" and run["source"]["channel"] == "webui" and payload.get("message_id"):
+            run["message_id"] = str(payload["message_id"])[:64]
         self._runs[run_id] = run
         if run["owner_id"]:
             found = self._find_entry("delegation", run["owner_id"])
@@ -260,6 +271,8 @@ class WorkspaceActivityService:
         run["status"] = str(payload["status"])
         run["error"] = sanitize_text(str(payload.get("error", "")))[:MAX_TEXT]
         run["limit"] = deepcopy(payload.get("limit"))
+        if payload.get("through_message_id"):
+            run["through_message_id"] = payload["through_message_id"]
         run["ended_at"] = time.time()
         run["can_stop"] = False
         for entry in run["entries"]:
@@ -390,18 +403,35 @@ class WorkspaceActivityService:
                            "call_id": str(payload.get("call_id", "")), "purpose": str(payload.get("purpose", ""))})
         self._changed(run)
 
+    @staticmethod
+    def _model_entry(run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
+        call_id = str(payload.get("call_id", ""))
+        return next((entry for entry in reversed(run["entries"]) if entry["kind"] == "model"
+                     and (entry.get("call_id") == call_id if call_id else entry.get("generation") == run["generation"])), None)
+
+    async def _llm_dispatch(self, payload: dict[str, Any]) -> None:
+        run = self._get(payload)
+        if run is None or run["status"] != "running":
+            return
+        model = self._model_entry(run, payload)
+        if model and model["status"] == "running":
+            model["reasoning_effort"] = payload["reasoning_effort"]
+            if payload.get("model"):
+                model["name"] = str(payload["model"])
+            self._changed(run)
+
     async def _llm_end(self, payload: dict[str, Any]) -> None:
         run = self._get(payload)
         if run is None:
             return
-        call_id = str(payload.get("call_id", ""))
-        model = next((entry for entry in reversed(run["entries"]) if entry["kind"] == "model"
-                      and (entry.get("call_id") == call_id if call_id else entry.get("generation") == run["generation"])), None)
+        model = self._model_entry(run, payload)
         generation = model["generation"] if model else run["generation"]
         entries = [entry for entry in run["entries"] if entry.get("generation") == generation]
         if model:
             if payload.get("model"):
                 model["name"] = str(payload["model"])
+            if payload.get("reasoning_effort") is not None:
+                model["reasoning_effort"] = payload["reasoning_effort"]
             model.update(status="interrupted" if payload.get("cancelled") else "error" if payload.get("error") else "done",
                          error=sanitize_text(str(payload.get("error", "")))[:MAX_TEXT],
                          duration_ms=payload.get("duration_ms", 0), ttft_ms=payload.get("ttft_ms"))

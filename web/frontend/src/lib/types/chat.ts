@@ -2,7 +2,7 @@ export type StreamStatus = "stopped" | "connecting" | "connected" | "reconnectin
 
 import type { DelegationRuntimeProgress, PlanStepStatus } from "./plan";
 import type { JsonObject } from "./json";
-import type { ReasoningEffort } from "./config";
+import type { DispatchedEffort, ReasoningEffort } from "./config";
 
 export interface ChatExtension {
   type: string;
@@ -112,6 +112,7 @@ export interface ChatBucket {
   messages: ChatMessage[];
   sending: boolean;
   sendingSince: number | null;
+  sendingCid?: string;
   pendingFiles: PendingFile[];
   historyLoaded: boolean;
   historyLoading?: boolean;
@@ -154,6 +155,7 @@ export interface ContextUsage {
   cache_creation_input_tokens?: number;
   /** 本轮 prompt 缓存命中率 0~1 */
   cache_hit_rate?: number;
+  reasoning_effort?: DispatchedEffort | null;
 }
 
 /** ui_command SSE 事件 payload（工作台交互指令） */
@@ -223,7 +225,7 @@ export interface SseReplyEvent extends SseEventBase {
   content: string;
 }
 
-export type SseTurnEndEvent = SseEventBase;
+export type SseTurnEndEvent = SseEventBase & { message_id?: string; turn_id?: string };
 
 export interface SseMediaEvent extends SseEventBase {
   cid?: string;

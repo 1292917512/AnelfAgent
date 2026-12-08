@@ -313,3 +313,57 @@ test("many conversations remain searchable with active tab visible and drafts in
   await page.screenshot({ path: info.outputPath("conversation-overflow.png"), animations: "disabled" });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+test("Jev and model progress settle on the matching terminal delta even when the history read is late", async ({ page }) => {
+  await installEventStream(page);
+  let phase = "replying";
+  let cid = "";
+  let statusReads = 0;
+  await page.route("**/api/status/", (route) => {
+    statusReads++;
+    return route.fulfill({ json: { ready: true, status: { mind_phase: phase, queue_size: 0 } } });
+  });
+  await page.route("**/api/status/thinking", (route) => route.fulfill({ json: { pending_messages: [], general_tasks: [] } }));
+  await page.route("**/api/chat/send", (route) => {
+    cid = route.request().postDataJSON().message_id;
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.goto("/webui/");
+  await openWebChat(page);
+  const chat = page.getByRole("region", { name: "Web chat", exact: true });
+  const stop = chat.getByRole("button", { name: "Stop", exact: true });
+  const emit = (event: string, data: unknown) => page.evaluate((detail) => {
+    window.dispatchEvent(new CustomEvent("test-activity", { detail }));
+  }, { event, data });
+  await chat.getByRole("textbox", { name: "Message", exact: true }).fill("Test request");
+  await chat.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => cid).toBeTruthy();
+  const ts = Date.now() / 1000;
+  const hook = { id: "route", kind: "hook", name: "memory.route", mode: "sync", status: "running",
+    scope: "", source: "internal", event: "context_prepare", phase: "judgment", ts, detail: "", duration_ms: 0 };
+  const run = { id: "turn", message_id: cid, revision: 1, kind: "conversation", scope: "", origin_scope: "", label: "Test request",
+    parent_id: "", owner_id: "", actor: "", input: "", status: "running", can_stop: true, started_at: ts, updated_at: ts,
+    ended_at: null, source: { channel: "webui", kind: "user", session: "default", target: "web_user", scope: "" },
+    entries: [hook], entry_count: 1, truncated: false };
+  const epoch = "test";
+  await emit("activity", { epoch, run });
+  await expect(chat.getByText("Jev is assessing the request", { exact: false })).toBeVisible();
+  const model = { id: "model", kind: "model", name: "Actual model", ts, status: "done", reasoning_effort: "high", duration_ms: 1300,
+    usage: { total_input_tokens: 100, cache_observable: true, cache_read_input_tokens: 70 } };
+  await emit("activity", { epoch, run: { ...run, revision: 2, entries: [{ ...hook, status: "done", duration_ms: 320 }, model] } });
+  await emit("turn_end", { chat_id: "default", message_id: cid });
+  await expect(chat.getByText("Finishing this turn", { exact: false })).toBeVisible();
+  await expect(stop).toBeVisible();
+  await emit("activity_delta", { epoch, base_revision: 2, run: { id: run.id, revision: 3, status: "completed",
+    ended_at: ts + 1.7, can_stop: false }, entries: [], appends: [] });
+  await expect(stop).toHaveCount(0, { timeout: 1800 });
+  await expect(chat.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  const previousReads = statusReads;
+  phase = "idle";
+  await emit("runtime_idle", {});
+  await expect.poll(() => statusReads, { timeout: 1800 }).toBeGreaterThan(previousReads);
+  await closeWebChatOverlay(page);
+  await expect(page.getByRole("complementary", { name: "Runtime status and pending messages" })).toHaveCount(0);
+  await expect(page.locator(".activity-model").getByText("Thinking High", { exact: true })).toBeVisible();
+  await expect(page.locator(".activity-model").getByText("Cached 70%", { exact: true })).toBeVisible();
+});

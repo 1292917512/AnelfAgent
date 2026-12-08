@@ -37,10 +37,17 @@ test("chat overrides stay with their model and do not overwrite global reasoning
   await page.goto("/webui/");
   await openWebChat(page);
   const trigger = page.getByRole("button", { name: "Thinking Level", exact: true });
-  const local = page.getByLabel("Thinking level for this chat", { exact: true });
+  const local = page.getByRole("slider", { name: "Thinking level for this chat", exact: true });
+  const inherit = page.getByRole("switch", { name: "Use model default" });
   await trigger.click();
-  await local.selectOption("off");
-  await expect(local).toHaveValue("off");
+  await expect(inherit).toBeChecked();
+  await expect(local).toHaveCount(0);
+  await inherit.click();
+  await expect(local).toHaveAttribute("aria-valuetext", "High");
+  expect(live).toEqual([]);
+  await local.press("Home");
+  await expect(local).toHaveAttribute("aria-valuetext", "Off");
+  await expect(local).toBeEnabled();
   expect(live).toEqual([{ chat_id: expect.any(String), model_id: "first", effort: "off" }]);
   expect(updates).toEqual([]);
   await expect(page.getByRole("combobox", { name: "Thinking Level", exact: true })).toHaveCount(0);
@@ -50,24 +57,34 @@ test("chat overrides stay with their model and do not overwrite global reasoning
   await expect(toggle).toBeChecked();
   await expect(page.getByRole("spinbutton")).toHaveCount(0);
   expect(updates).toEqual([{ reply_reasoning_auto: true }]);
-  await local.selectOption("model");
-  await expect(local).toHaveValue("model");
-  await local.selectOption("");
-  await expect(local).toHaveValue("");
+  await expect(local).toHaveCount(0);
+  await expect(inherit).toHaveCount(0);
+  await expect(toggle).toBeEnabled();
   expect(live[live.length - 1]).toMatchObject({ model_id: "first", effort: null });
   await toggle.click();
   await expect(toggle).not.toBeChecked();
+  await expect(inherit).toBeChecked();
+  await expect(local).toHaveCount(0);
   expect(updates[1]).toEqual({ reply_reasoning_auto: false });
-  await local.selectOption("off");
-  await expect(local).toHaveValue("off");
+  await inherit.click();
+  await local.press("Home");
+  await expect(local).toHaveAttribute("aria-valuetext", "Off");
+  await expect(local).toBeEnabled();
   await page.keyboard.press("Escape");
   for (const id of ["second", "first"]) {
     await page.locator(".composer-model").click();
     await page.getByRole("option", { name: new RegExp(id) }).click();
     await expect(page.locator(".composer-model")).toContainText(id);
     await trigger.click();
-    await expect(local).toHaveValue(id === "first" ? "off" : "");
-    if (id === "second") await expect(local.locator('option[value="off"]')).toHaveCount(0);
+    if (id === "second") {
+      await expect(inherit).toBeChecked();
+      await inherit.click();
+      await expect(local).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Use High", exact: true })).toBeVisible();
+    } else {
+      await expect(local).toHaveValue("0");
+      await expect(local).toHaveAttribute("max", "2");
+    }
     await page.keyboard.press("Escape");
   }
   await page.getByRole("textbox", { name: "Message", exact: true }).fill("hello");
@@ -91,16 +108,94 @@ test("a missing contract locks the workspace until a single full check succeeds"
   await page.goto("/webui/");
   await openWebChat(page);
   await page.getByRole("button", { name: "Thinking Level", exact: true }).click();
-  const level = page.getByLabel("Thinking level for this chat", { exact: true });
+  const level = page.getByRole("slider", { name: "Thinking level for this chat", exact: true });
   const toggle = page.getByRole("switch", { name: "Adjust with Jev" });
   const generate = page.getByRole("button", { name: "Generate contract (uses quota)" });
-  await expect(level).toBeDisabled();
+  const follow = page.getByRole("switch", { name: "Use model default" });
+  await expect(follow).toBeChecked();
+  await expect(follow).toBeDisabled();
+  await expect(level).toHaveCount(0);
   await expect(toggle).toBeDisabled();
   await generate.click();
   await expect(generate).toHaveCount(0);
+  await expect(level).toHaveCount(0);
+  await expect(follow).toBeChecked();
+  await follow.click();
   await expect(level).toBeEnabled();
   await expect(toggle).toBeEnabled();
   await expect(toggle).not.toBeChecked();
-  await expect(level.locator('option[value="max"]')).toHaveCount(0);
+  await expect(level).toHaveAttribute("max", "1");
   expect(checks).toEqual([{ model_id: "demo" }]);
+});
+
+test("a reasoning drag previews verified levels and submits only the release position", async ({ page }, info) => {
+  const sent: unknown[] = [];
+  await page.route("**/api/models/priorities", (route) => route.fulfill({ json: { chat: [{
+    id: "Reasoning model", model: "demo", enabled: true, is_default: true, supports_reasoning: true,
+    reasoning_effort: "high", reasoning_levels: ["minimal", "low", "medium", "high", "xhigh", "max"],
+  }] } }));
+  await page.route("**/api/chat/reply-reasoning", (route) => {
+    sent.push(route.request().postDataJSON().effort);
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.goto("/webui/");
+  await openWebChat(page);
+  await page.getByRole("button", { name: "Thinking Level", exact: true }).click();
+  await page.getByRole("switch", { name: "Use model default" }).click();
+  const slider = page.getByRole("slider", { name: "Thinking level for this chat" });
+  const box = (await slider.boundingBox())!;
+  const y = box.y + box.height / 2;
+  await expect(slider).toHaveValue("3");
+  await expect(slider).toHaveAttribute("max", "5");
+  await page.mouse.move(box.x + 10, y);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * .42, y, { steps: 5 });
+  await expect(slider).toHaveAttribute("aria-valuetext", "Medium");
+  expect(sent).toEqual([]);
+  await page.mouse.move(box.x + box.width - 4, y, { steps: 6 });
+  await page.mouse.up();
+  await expect(slider).toHaveAttribute("aria-valuetext", "Max");
+  await expect(slider).toBeEnabled();
+  expect(sent).toEqual(["max"]);
+  await slider.press("ArrowLeft");
+  await expect(slider).toHaveAttribute("aria-valuetext", "Extra High");
+  await expect(slider).toBeEnabled();
+  expect(sent).toEqual(["max", "xhigh"]);
+  await page.getByRole("dialog", { name: "Thinking Level" }).screenshot({ path: info.outputPath("effort-slider.png") });
+  if (info.project.name === "mobile") {
+    await page.touchscreen.tap(box.x + 4, y);
+    await expect(slider).toHaveAttribute("aria-valuetext", "Minimal");
+    await expect(slider).toBeEnabled();
+    expect(sent).toEqual(["max", "xhigh", "minimal"]);
+  }
+});
+
+test("a switch-only contract never displays a graduated scale or invents an effort", async ({ page }) => {
+  const sent: unknown[] = [];
+  await page.route("**/api/models/priorities", (route) => route.fulfill({ json: { chat: [{
+    id: "Binary", model: "binary", enabled: true, is_default: true, supports_reasoning: true,
+    reasoning_levels: ["off", "high"], reasoning_switch_only: true,
+  }] } }));
+  await page.route("**/api/chat/reply-reasoning", (route) => {
+    sent.push(route.request().postDataJSON().effort);
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.goto("/webui/");
+  await openWebChat(page);
+  await page.getByRole("button", { name: "Thinking Level", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Thinking Level" });
+  await expect(dialog.getByRole("slider")).toHaveCount(0);
+  await dialog.getByRole("switch", { name: "Use model default" }).click();
+  const thinking = dialog.getByRole("switch", { name: "Thinking level for this chat" });
+  await expect(thinking).toBeChecked();
+  await thinking.click();
+  await expect(thinking).not.toBeChecked();
+  await expect(thinking).toBeEnabled();
+  await thinking.click();
+  await expect(thinking).toBeChecked();
+  await expect(thinking).toBeEnabled();
+  expect(sent).toEqual(["off", "high"]);
+  await dialog.getByRole("switch", { name: "Use model default" }).click();
+  await expect(thinking).toHaveCount(0);
+  expect(sent).toEqual(["off", "high", null]);
 });

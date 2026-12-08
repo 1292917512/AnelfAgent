@@ -109,6 +109,8 @@ async def think_loop(
             state.completion_reason = "failed"
             raise
         finally:
+            if mode == ThinkMode.REPLY:
+                activity.through_message_id = max(activity.through_message_id, state.last_merged_id)
             await recollection.close()
             activity.status = "cancelled" if state.interrupted else state.completion_reason
             if state.completion_reason == "budget_exhausted":
@@ -229,7 +231,7 @@ async def _run_think_rounds(
             state.last_cache_observable = result.usage.cache_observable
 
         # 上下文用量快照（usage 锚定：API 真实用量优先；供 webui 状态栏显示）
-        await _emit_context_usage(ctx, state)
+        await _emit_context_usage(ctx, state, result.reasoning_effort)
 
         # max_output_tokens 截断恢复：长度截断时注入续写提示
         if _handle_length_recovery(ctx, state, result) is RoundOutcome.CONTINUE:

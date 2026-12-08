@@ -81,6 +81,16 @@ class TestResetPhaseIfIdle:
         mind._reset_phase_if_idle()
         assert mind.phase is MindPhase.LLM_CALLING
 
+    def test_released_reply_does_not_label_an_unrelated_reflection_as_replying(self) -> None:
+        mind = _bare_mind()
+        mind.phase = MindPhase.REPLYING
+        mind._reflect_depth = 1
+        mind._reset_phase_if_idle()
+        assert mind.phase is MindPhase.INTROSPECTING
+        mind._reflect_depth = 0
+        mind._reset_phase_if_idle()
+        assert mind.phase is MindPhase.IDLE
+
     def test_driver_running_blocks_reset(self) -> None:
         mind = _bare_mind()
         mind.phase = MindPhase.DECIDING

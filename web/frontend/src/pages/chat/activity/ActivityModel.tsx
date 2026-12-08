@@ -5,6 +5,7 @@ import type { ActivityEntry } from "@/lib/types/activity";
 import { useNow } from "@/hooks/useNow";
 import { formatElapsedCompact } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { effortKey } from "@/lib/reply-reasoning";
 import { ActivityInspector } from "./ActivityInspector";
 import { renderTaggedText } from "./ActivityReferences";
 import { Markdown } from "../render/Markdown";
@@ -13,6 +14,11 @@ import type { ActivityThought } from "./activity-stream";
 /** 模型调用耗时与供应商实际报告的用量。 */
 export function ActivityModel({ entry, thoughts = [] }: { entry: Extract<ActivityEntry, { kind: "model" }>; thoughts?: ActivityThought[] }) {
   const { t } = useTranslation("workbench");
+  const { t: modelText } = useTranslation("models");
+  const effort = entry.reasoning_effort;
+  const level = effort == null ? null : <span className="whitespace-nowrap" title={t("activity.effortHint")}>
+    {t("activity.modelEffort", { level: modelText(effortKey(effort)) })}
+  </span>;
   const running = entry.status === "running";
   const [selection, setSelection] = useState<boolean | null>(null);
   const open = selection ?? running;
@@ -26,6 +32,7 @@ export function ActivityModel({ entry, thoughts = [] }: { entry: Extract<Activit
   const elapsed = entry.duration_ms;
   const timing = first != null && Number.isFinite(first) && first >= 0 && elapsed != null && elapsed >= first;
   const metrics = <div className="activity-inspection-meta">
+    {level}
     {timing && <><span>{t("activity.firstResponse", { duration: formatElapsedCompact(first) })}</span>
       <span>{t("activity.afterResponse", { duration: formatElapsedCompact(elapsed - first) })}</span></>}
     {input != null && <span>{t("activity.modelUsage", { input: input.toLocaleString(), output: (usage?.completion_tokens ?? 0).toLocaleString() })}</span>}
@@ -39,6 +46,7 @@ export function ActivityModel({ entry, thoughts = [] }: { entry: Extract<Activit
     </span>
     <span className="activity-model-duration">{formatElapsedCompact(Math.max(0, running ? now - entry.ts * 1000 : entry.duration_ms ?? 0))}</span>
     {input != null && <span>{t("activity.modelUsage", { input: input.toLocaleString(), output: (usage?.completion_tokens ?? 0).toLocaleString() })}</span>}
+    {level}
     {!running && <span title={t("activity.cacheHint")}>{rate != null ? t("activity.modelCache", { percent: rate }) : t("activity.cacheUnknown")}</span>}
   </>;
   return <div className={cn("activity-model-call", running && "is-live")} data-status={entry.status}>

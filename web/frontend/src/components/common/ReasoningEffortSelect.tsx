@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 import type { ReasoningEffort, ReplyCapabilities } from "@/lib/types";
 import { Select } from "@/components/ui";
+import { effortKey } from "@/lib/reply-reasoning";
 import { usePriorities } from "@/components/models/ModelSelect";
 
 /** 选择器与实际出站目标一致。指定模型不可用时不借用其他模型的协约。 */
@@ -14,7 +15,7 @@ export function ReasoningEffortOptions({ model }: { model?: ReplyCapabilities })
   const { t, i18n } = useTranslation("models");
   const zh = i18n.language?.startsWith("zh");
   return <>{model?.reasoning_levels?.map((level) => {
-    const name = t(`effort${level.charAt(0).toUpperCase()}${level.slice(1)}`);
+    const name = t(effortKey(level));
     return <option key={level} value={level}>
       {model.reasoning_switch_only && level !== "off" ? t("effortOn") : zh ? `${name}（${level}）` : `${name} (${level})`}
     </option>;

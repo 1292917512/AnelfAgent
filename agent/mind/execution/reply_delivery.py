@@ -28,6 +28,7 @@ from agent.judgment.types import (
     NoulQuestion,
 )
 from agent.messages import is_conversation_scope, parse_entity_scope
+from core.activity import activity_step
 from core.config import get_config_bool, get_config_float
 from core.log import log
 from core.sanitizer import sanitize_text
@@ -101,23 +102,24 @@ async def assess_reply(content: str, scope: str, messages: list[dict[str, Any]])
         "只审核投递意图、归属和重复，不核验正文事实，不把漏用发送工具本身当作拒绝理由。"
     )
     try:
-        report = await get_judgment_engine().judge(
-            json.loads(evidence),
-            {"appropriate": NoulQuestion(
-                instructions=rule + "整段正文是否明确应该现在发送给当前用户？",
-                criteria=NoulCriteria(
-                    true="整段面向当前用户，符合最新用户输入的交流目的；包括自然接话、相关进度和用户索要的内容，尚未对这次输入完成答复",
-                    false="整段不在回应当前用户：无关内部过程、其他目标、无新请求的重复发送，或缺少用途与归属依据",
-                ),
-             ),
-             "intent": ChoiceQuestion(instructions=rule + "这条正文属于哪一类？", criteria={
-                 "reply": "整段回应最新用户输入，包括自然交流、相关进度、用户索要的文档或代码及要求再次确认的内容",
-                 "internal": "没有在回答用户请求的内部过程或操作指令，或夹带与当前交流无关的内部记录",
-                 "duplicate": "没有回应新的用户输入，仅重复已送达的答复",
-                 "wrong_target": "有依据表明正文面向其他会话或用户", "uncertain": "现有证据无法确认用途或归属",
-             })},
-            native_only=True, timeout=budget,
-        )
+        async with activity_step("jev_delivery"):
+            report = await get_judgment_engine().judge(
+                json.loads(evidence),
+                {"appropriate": NoulQuestion(
+                    instructions=rule + "整段正文是否明确应该现在发送给当前用户？",
+                    criteria=NoulCriteria(
+                        true="整段面向当前用户，符合最新用户输入的交流目的；包括自然接话、相关进度和用户索要的内容，尚未对这次输入完成答复",
+                        false="整段不在回应当前用户：无关内部过程、其他目标、无新请求的重复发送，或缺少用途与归属依据",
+                    ),
+                 ),
+                 "intent": ChoiceQuestion(instructions=rule + "这条正文属于哪一类？", criteria={
+                     "reply": "整段回应最新用户输入，包括自然交流、相关进度、用户索要的文档或代码及要求再次确认的内容",
+                     "internal": "没有在回答用户请求的内部过程或操作指令，或夹带与当前交流无关的内部记录",
+                     "duplicate": "没有回应新的用户输入，仅重复已送达的答复",
+                     "wrong_target": "有依据表明正文面向其他会话或用户", "uncertain": "现有证据无法确认用途或归属",
+                 })},
+                native_only=True, timeout=budget,
+            )
         answer, intent = report.answers.get("appropriate"), report.answers.get("intent")
         probability = (intent.selected_probability({"reply", "internal", "duplicate", "wrong_target", "uncertain"})
                        if isinstance(intent, ChoiceAnswer) else None)

@@ -104,3 +104,20 @@
   .workbench-toolbar > div { flex-shrink: 0; }
   .delegation-actions button { min-height: 44px; }
 }
+
+/* 刻度与原生滑块共用端点位置，跟随未知的供应商默认值时不模拟选中档。 */
+.effort-slider { position: relative; height: 40px; --knob: 32px; }
+.effort-track { position: absolute; isolation: isolate; inset: 6px calc(var(--knob) / 2); background: var(--border); }
+.effort-track::before, .effort-track::after { content: ""; position: absolute; width: 14px; inset-block: 0; background: inherit; }
+.effort-track::before { right: 100%; border-radius: 14px 0 0 14px; background: var(--accent); }
+.effort-track::after { z-index: -1; left: 100%; border-radius: 0 14px 14px 0; }
+.effort-fill { position: absolute; inset: 0 auto 0 0; background: var(--accent); }
+.effort-track i { position: absolute; top: 50%; width: 5px; height: 5px; transform: translate(-50%, -50%); border-radius: 50%; background: var(--muted); opacity: .65; }
+.effort-track i.is-filled { background: var(--panel); }
+.effort-slider input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; appearance: none; border: 0; border-radius: 24px; background: transparent; cursor: pointer; touch-action: pan-y; }
+.effort-slider input::-webkit-slider-thumb { appearance: none; width: var(--knob); height: var(--knob); background: white; border: 2px solid var(--accent); border-radius: 50%; box-shadow: 0 1px 4px #0003; }
+.effort-slider input::-moz-range-thumb { box-sizing: border-box; width: var(--knob); height: var(--knob); background: white; border: 2px solid var(--accent); border-radius: 50%; box-shadow: 0 1px 4px #0003; }
+.effort-slider[data-selected="false"] .effort-track::before { background: inherit; }
+.effort-slider[data-selected="false"] input::-webkit-slider-thumb { opacity: 0; }
+.effort-slider[data-selected="false"] input::-moz-range-thumb { opacity: 0; }
+.effort-slider input:disabled { cursor: default; }

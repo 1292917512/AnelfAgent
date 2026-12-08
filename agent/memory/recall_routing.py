@@ -111,10 +111,11 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
     focus: LookupFocus | None = None
     started = time.monotonic()
     async with hook_execution("memory.route", "context_prepare", HookMode.SYNC, scope=scope) as run:
-        record = HookJudgment(uuid4().hex, "Jev", "自动召回分级", time.time(), threshold, model=config.model)
+        task = "召回与回复思考分级" if reply_effort is not None else "自动召回分级"
+        record = HookJudgment(uuid4().hex, "Jev", task, time.time(), threshold, model=config.model)
         record.policy, record.selection = "routing", policy.level
         run.judgments = [record]
-        run.phase, run.operation = "judgment", "根据当前对话选择召回强度"
+        run.phase, run.operation = "judgment", f"Jev · {task}"
         await run.publish()
         try:
             dialogue = dialogue_messages(conversation)

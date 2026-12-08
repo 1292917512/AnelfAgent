@@ -180,6 +180,7 @@ class ExecutionDiagnostics:
         step.data.update(
             name=preview(payload.get("model")), status="failed" if payload.get("error") else "completed",
             duration_ms=payload.get("duration_ms", 0), ttft_ms=payload.get("ttft_ms"),
+            reasoning_effort=payload.get("reasoning_effort"),
             error=preview(payload.get("error")), preview=preview(payload.get("content") or payload.get("content_preview")),
             truncated=bool(payload.get("content_truncated")) or len(str(payload.get("content") or payload.get("content_preview") or "")) > PREVIEW_LIMIT,
             usage={key: usage[key] for key in ("total_input_tokens", "completion_tokens", "cache_read_input_tokens", "cache_observable") if key in usage},

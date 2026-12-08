@@ -21,7 +21,10 @@ def _fake_stream_client(deltas: List[ChatStreamDelta], raise_mid: bool = False):
     client = object.__new__(LLMClient)
     client.config = SimpleNamespace(model="fake-stream", name="fake")
 
-    async def chat_stream(messages, *, options=None, tools=None, tool_choice=None):
+    async def chat_stream(messages, *, options=None, tools=None, tool_choice=None, request_observer=None):
+        if request_observer:
+            from agent.llm.protocol import ChatProtocol
+            await request_observer.record({"model": "first", "reasoning_effort": "high"}, ChatProtocol.CHAT_COMPLETIONS, "openai")
         for i, d in enumerate(deltas):
             if raise_mid and i == 1:
                 raise RuntimeError("流式中途断开")
@@ -187,7 +190,10 @@ class TestStreamFallback:
         mind.config = SimpleNamespace(llm_timeout=30, log_ai_output=False)
         mind.llm_manager = None
 
-        async def fake_retry(messages, tools, *, tool_choice=None, options=None, previous_failure=None, purpose):
+        async def fake_retry(messages, tools, *, tool_choice=None, options=None, previous_failure=None, purpose, request_observer):
+            from agent.llm.protocol import ChatProtocol
+            assert request_observer.reasoning_effort == "high"
+            await request_observer.record({"model": "fallback", "reasoning": {"effort": "low"}}, ChatProtocol.RESPONSES, "openai")
             captured["called"] = True
             assert purpose == "reply"
             assert previous_failure[0] is client
@@ -204,6 +210,7 @@ class TestStreamFallback:
         )
         assert captured.get("called")
         assert result.content == "完整结果"
+        assert result.reasoning_effort == "low"
 
     @pytest.mark.parametrize("manager_mode", ["enabled", "disabled", "absent"])
     @pytest.mark.parametrize("error_type,message", [

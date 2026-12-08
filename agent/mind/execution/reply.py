@@ -1,6 +1,6 @@
 """对话执行入口：会话隔离、上下文准备、中断与回复收尾。
 
-模型看到：启动时修改的会话档位在首次请求前生效，主动消息沿用独立来源。
+模型看到：动态执行时间从本轮准备开始，包含 Jev 判断和召回。会话档位在首次请求前生效。
 Token 影响：仅使用所选思考预算，不为启动或恢复增加模型调用。
 缓存影响：会话所有权和检查点只存在运行态，不修改稳定前缀。
 """
@@ -194,14 +194,15 @@ async def reply_loop(
             # 历史快照已覆盖该 scope 当前全部消息：消费到达时入队的待处理条目，
             # 避免快照内消息在周期结束后另起周期导致重复回复
             if anything:
-                _consume_pending_for_scope(mind, anything, through_ts=snapshot_watermark(base_messages)[0])
+                through_ts, activity.through_message_id = snapshot_watermark(base_messages)
+                _consume_pending_for_scope(mind, anything, through_ts=through_ts)
             options: dict[str, Any] = {"push_watermark": push_watermark} if push_watermark else {}
             await think_loop(
                 mind,
                 mode=ThinkMode.REPLY,
                 tool_chain=[],
                 execution_steps=[],
-                start_time=time.time(),
+                start_time=activity.started_at,
                 safety_limit=mc.max_tool_iterations,
                 collected_text=[],
                 active_tools=active_tools,

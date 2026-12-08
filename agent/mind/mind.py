@@ -124,14 +124,20 @@ class Mind:
         """无活跃思维工作时把阶段归零 IDLE（phase 的唯一复位点）。
 
         活跃事实源三元组：回复会话（_active_scopes）/ 进行中 reflect
-        （_reflect_depth）/ 主 Driver 执行态——任一存活即不动，
-        由该工作自己的完成边界再次调用本方法兜底归零。
+        （_reflect_depth）/ 主 Driver 执行态。回复释放后若仍在反思，
+        阶段切回反思。最后一项工作结束时由其完成边界调用本方法归零。
         """
         if self.phase is MindPhase.IDLE:
             return
-        if self._active_scopes or self._reflect_depth > 0 or self.driver.is_running:
+        if self._active_scopes:
             return
-        self.set_phase(MindPhase.IDLE)
+        if self._reflect_depth > 0:
+            # 回复已经释放，后台反思可以继续，但不再占用回复阶段。
+            if self.phase is MindPhase.REPLYING:
+                self.set_phase(MindPhase.INTROSPECTING)
+            return
+        if not self.driver.is_running:
+            self.set_phase(MindPhase.IDLE)
 
     # 消息感知入口
 

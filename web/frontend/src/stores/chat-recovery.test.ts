@@ -237,3 +237,58 @@ it("retains context usage for background conversations without leaking it across
   expect(state.buckets[state.activeChatId]?.contextUsage?.tokens).toBe(100);
   expect(state.buckets.A?.contextUsage?.tokens).toBe(900);
 });
+
+it.each(["full", "delta", "snapshot"] as const)("settles a late %s terminal after turn_end read a still-running Jev turn", async (mode) => {
+  const store = useChatStore.getState();
+  store.startSSE();
+  await store.send("first", "User");
+  const cid = useChatStore.getState().buckets.A?.sendingCid;
+  expect(cid).toBeTruthy();
+  const emit = (event: string, data: unknown) => sources[0]?.dispatchEvent(new MessageEvent(event, { data: JSON.stringify(data) }));
+  const running = { ...completedRun("A"), status: "running", ended_at: null, message_id: cid };
+  emit("activity", { epoch: "jev", run: running });
+  await vi.advanceTimersByTimeAsync(32);
+  emit("turn_end", { chat_id: "A" });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(useChatStore.getState().buckets.A?.sending).toBe(true);
+  const final = { ...running, revision: 2, status: "completed", ended_at: 4 };
+  if (mode === "delta") emit("activity_delta", { epoch: "jev", base_revision: 1, run: {
+    id: final.id, revision: 2, status: "completed", ended_at: 4,
+  }, entries: [], appends: [] });
+  else if (mode === "snapshot") emit("activity_snapshot", { epoch: "jev", revision: 2, runs: [final] });
+  else emit("activity_end", { epoch: "jev", run: final });
+  expect(useChatStore.getState().buckets.A).toMatchObject({ sending: false, sendingSince: null });
+  expect(useActivityStore.getState().runs[0]?.status).toBe("completed");
+});
+
+it("keeps newer input during Jev until the run confirms its conversation watermark", async () => {
+  const store = useChatStore.getState();
+  store.startSSE();
+  await store.send("first", "User");
+  const first = useChatStore.getState().buckets.A!.sendingCid;
+  await vi.advanceTimersByTimeAsync(120);
+  await store.send("appended", "User");
+  const later = useChatStore.getState().buckets.A!.sendingCid;
+  expect(later).not.toEqual(first);
+  vi.mocked(chatApi.history).mockResolvedValue(response([{ id: 15, cid: later, ts: 2, role: "user", content: "appended" }]));
+  const emit = (event: string, data: unknown) => sources[0]?.dispatchEvent(new MessageEvent(event, { data: JSON.stringify(data) }));
+  emit("turn_end", { chat_id: "A", message_id: first });
+  await vi.advanceTimersByTimeAsync(1);
+  emit("activity_end", { epoch: "merge", run: { ...completedRun("A", 3), message_id: first, through_message_id: 14 } });
+  expect(useChatStore.getState().buckets.A?.sending).toBe(true);
+  emit("activity_end", { epoch: "merge", run: { ...completedRun("B"), message_id: later, through_message_id: 15 } });
+  expect(useChatStore.getState().buckets.A?.sending).toBe(true);
+  emit("activity_end", { epoch: "merge", run: { ...completedRun("A"), revision: 2, message_id: first, through_message_id: 15 } });
+  expect(useChatStore.getState().buckets.A?.sending).toBe(false);
+});
+
+it("clears failed submissions and matching early terminal events before history becomes available", async () => {
+  const store = useChatStore.getState();
+  store.startSSE();
+  for (const event of ["message_failed", "turn_end"]) {
+    await store.send(event, "User");
+    const message_id = useChatStore.getState().buckets.A?.sendingCid;
+    sources[0]?.dispatchEvent(new MessageEvent(event, { data: JSON.stringify({ chat_id: "A", message_id }) }));
+    expect(useChatStore.getState().buckets.A?.sending).toBe(false);
+  }
+});
