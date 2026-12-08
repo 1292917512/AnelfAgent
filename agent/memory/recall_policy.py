@@ -17,12 +17,42 @@ from typing import AsyncIterator, Iterator, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from core import config
 from core.config import get_config, get_config_bool, register_configs_safe
 from core.log import log
 
 RecallLevel = Literal["off", "tags", "fast", "deep"]
 LookupFocus = Literal["cue", "attribute"]
 _T = TypeVar("_T")
+_DEFAULT_PLAN_SECONDS = 30.0
+_DEFAULT_SEARCH_SECONDS = 5.0
+
+
+def recall_timeout_seconds(*, planning: bool = False) -> float:
+    """显式总时限优先。自动模式只给依赖多查询计划的路径追加规划时间。"""
+    total = config.get_config_float("memory_recall_timeout_seconds", 0.0)
+    if total > 0:
+        return max(1.0, total)
+    if planning and get_config_bool("memory_query_rewrite_enabled", True):
+        return _DEFAULT_SEARCH_SECONDS + max(0.0, _configured_plan_seconds())
+    return _DEFAULT_SEARCH_SECONDS
+
+
+def _configured_plan_seconds() -> float:
+    return config.get_config_float("memory_plan_budget_seconds", _DEFAULT_PLAN_SECONDS)
+
+
+def plan_budget_seconds(recall_timeout: float | None = None, *, remaining: float | None = None) -> float:
+    """规划与实体解析共用上限，给后续检索留出一秒，并服从调用方的剩余时间。"""
+    budget = _configured_plan_seconds()
+    if budget <= 0:
+        budget = recall_timeout * 0.4 if recall_timeout is not None else 8.0
+    if recall_timeout is None:
+        return max(1.0, budget)
+    available = recall_timeout if remaining is None else min(recall_timeout, remaining)
+    if available <= 1.0:
+        return max(0.0, available)
+    return max(1.0, min(budget, available - 1.0))
 
 
 async def read_supplement(read: Awaitable[_T], deadline: float | None, default: _T, label: str) -> _T:
@@ -214,14 +244,17 @@ register_configs_safe({"memory/recall": {
         "default": True,
     },
     "memory_recall_timeout_seconds": {
-        "description": "首轮可选准备总预算：分级、向量、检索、技能补充、关联和重排共享；到期保留已有证据",
-        "default": 5.0,
+        "description": "首轮召回总时限。0 表示自动，基础检索 5 秒，需要规划时再加规划预算。正数限制整个流程，含分级和规划。到期保留已有证据。",
+        "default": 0.0,
+        "min": 0,
         "advanced": True,
         "unit": "秒",
     },
     "memory_plan_budget_seconds": {
-        "description": "检索规划（轻量 LLM 产出多查询计划）的独立超时预算，超时回退原查询单发；0 = 按召回总超时的 40% 份额派生（召回路径中至多占总超时减 1 秒，保证检索段时间）",
-        "default": 0.0,
+        "description": "检索规划与实体解析的最长用时，完成即继续，超时沿用原查询。受召回总时限约束。设为 0 沿用按总时限 40% 分配的方式。",
+        "default": _DEFAULT_PLAN_SECONDS,
+        "min": 0,
+        "related_key": "memory_recall_timeout_seconds",
         "advanced": True,
         "unit": "秒",
     },

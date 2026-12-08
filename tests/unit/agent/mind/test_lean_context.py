@@ -323,6 +323,16 @@ class TestLeanRecollection:
 @pytest.mark.parametrize("group", [False, True])
 async def test_context_reads_overlap_and_skills_only_wait_for_plan(monkeypatch, group) -> None:
     mind = _fake_mind()
+    deadlines = {}
+    monkeypatch.setattr("core.config.get_config_float", lambda key, default=0: default)
+    monkeypatch.setattr("agent.memory.recall_policy.get_config_bool", lambda key, default: default)
+    read_supplement = recall_inputs.read_supplement
+
+    async def observe_deadline(read, deadline, default, label):
+        deadlines[label] = deadline
+        return await read_supplement(read, deadline, default, label)
+
+    monkeypatch.setattr(recall_inputs, "read_supplement", observe_deadline)
     started = {key: asyncio.Event() for key in ("embed", "memory", "relations", "summary", "skills", "cross")}
     release_vector, release_cross, release_memory = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -332,6 +342,7 @@ async def test_context_reads_overlap_and_skills_only_wait_for_plan(monkeypatch, 
         return [1.0]
 
     async def recall(tail, *, query_vec_task, plan_ready, **kwargs):
+        deadlines["memory"] = kwargs["deadline"]
         assert tail == [{"role": "user", "content": query}]
         started["memory"].set()
         assert await asyncio.shield(query_vec_task) == [1.0]
@@ -340,6 +351,7 @@ async def test_context_reads_overlap_and_skills_only_wait_for_plan(monkeypatch, 
         return [{"content": "画像"}], [{"content": "记忆"}]
 
     async def skills(_mind, query, *, query_vec_task, planned_queries, **kwargs):
+        deadlines["skills"] = kwargs["deadline"]
         assert "internal" not in query
         assert planned_queries == ["复用计划"]
         assert await query_vec_task == [1.0]
@@ -395,6 +407,9 @@ async def test_context_reads_overlap_and_skills_only_wait_for_plan(monkeypatch, 
         assert result.skills == [{"content": "技能"}]
         assert result.cross_channel == [{"content": "跨频道"}]
         assert result.summary == {"summary": "摘要"}
+        assert deadlines["skills"] == deadlines["技能匹配"]
+        assert deadlines["关系网络"] <= deadlines["skills"] < deadlines["memory"]
+        assert deadlines["memory"] - deadlines["关系网络"] == pytest.approx(30.0)
         mind.recollection.embedder.embed_query.assert_awaited_once()
     finally:
         task.cancel()
@@ -413,7 +428,7 @@ async def test_optional_relation_timeout_preserves_completed_local_evidence(monk
         finally:
             closed.set()
 
-    monkeypatch.setattr(recall_inputs, "get_config_float", lambda *args: 1.0)
+    monkeypatch.setattr(recall_inputs, "recall_timeout_seconds", lambda **kwargs: 1.0)
     monkeypatch.setattr("agent.memory.recall_routing.route_recall", AsyncMock(return_value=(RecallPolicy(), "")))
     monkeypatch.setattr(recall_inputs, "recall_cross_channel", AsyncMock(return_value=[]))
     monkeypatch.setattr(recall_inputs, "match_skills", AsyncMock(return_value=[{"content": "技能"}]))

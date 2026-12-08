@@ -199,7 +199,7 @@ async def test_partial_recall_reports_timeout_without_losing_native_evidence(mon
     from agent.memory.cognee.fusion import RecallDiagnostics, federated_search
     from agent.memory.memory_types import MemorySearchResult
 
-    monkeypatch.setattr("agent.memory.cognee.fusion.get_config_float", lambda *args: .1)
+    monkeypatch.setattr("agent.memory.cognee.fusion.recall_timeout_seconds", lambda: .1)
     client = SearchClient()
     diagnostic = RecallDiagnostics()
 
@@ -256,7 +256,7 @@ async def test_secondary_remote_deadline_keeps_native_evidence_without_cancellin
     from agent.memory.cognee.fusion import RecallDiagnostics, federated_search
     from agent.memory.memory_types import MemorySearchResult
 
-    monkeypatch.setattr("agent.memory.cognee.fusion.get_config_float", lambda *args: .1)
+    monkeypatch.setattr("agent.memory.cognee.fusion.recall_timeout_seconds", lambda: .1)
     client = SearchClient()
     primary = asyncio.get_running_loop().create_future()
     diagnostic = RecallDiagnostics()

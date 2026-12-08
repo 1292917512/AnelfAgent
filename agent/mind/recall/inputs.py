@@ -14,11 +14,11 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 from agent.context.inputs import RecollectionInputs
 from agent.judgment.evidence import dialogue_messages
 from agent.memory.memory_retriever import MemoryRetriever
-from agent.memory.recall_policy import current_recall_policy, read_supplement
+from agent.memory.recall_policy import current_recall_policy, read_supplement, recall_timeout_seconds
 from agent.memory.scope_tags import scope_tags_from_entity_scopes
 from agent.mind.cross_channel import recall_cross_channel
 from agent.mind.recall.scopes import extract_related_scopes, extract_scopes_from_anything
-from core.config import get_config_bool, get_config_float
+from core.config import get_config_bool
 from core.hooks import HookMode, hook_execution
 from core.log import log
 
@@ -59,7 +59,10 @@ class Recollection:
         conversation = dialogue_messages(conversation)
         tail = conversation[-10:]
         policy = current_recall_policy(scope)
-        deadline = asyncio.get_running_loop().time() + max(1.0, get_config_float("memory_recall_timeout_seconds", 5.0))
+        started = asyncio.get_running_loop().time()
+        search_window = recall_timeout_seconds()
+        deadline = started + search_window
+        search_deadline = deadline
         query = MemoryRetriever._extract_query(tail) if not lean else ""
         related = extract_related_scopes(conversation[-30:], scope)
         if anything:
@@ -92,7 +95,7 @@ class Recollection:
                         result.profiles, result.memories = await self.retriever.recall_split(
                             tail, entity_scope=scope, related_scopes=related,
                             query_vec_task=vector_task, fire_probe=policy.background, plan_ready=plan_ready,
-                            deadline=deadline,
+                            deadline=search_deadline,
                         )
                     run.detail = f"{policy.level} · {len(result.profiles)} 个画像块 · {len(result.memories)} 个记忆块"
                 log(f"语义召回: {len(result.memories)} 条, 画像: {len(result.profiles)} 条", tag="思维")
@@ -101,10 +104,11 @@ class Recollection:
 
         async def skills() -> None:
             planned_queries = await asyncio.shield(plan_ready) if policy.level == "deep" else []
+            skill_deadline = min(search_deadline, asyncio.get_running_loop().time() + search_window)
             result.skills = await read_supplement(
                 match_skills(self.skills, query, query_vec_task=vector_task, scope=scope,
-                             planned_queries=planned_queries, deadline=deadline),
-                deadline, [], "技能匹配",
+                             planned_queries=planned_queries, deadline=skill_deadline),
+                skill_deadline, [], "技能匹配",
             )
 
         async def relations() -> None:
@@ -203,6 +207,9 @@ class Recollection:
                 policy, result.recall_notice = await route_recall(
                     conversation, scope, summary=summary_task, deadline=deadline, reply_effort=reply_effort)
             result.recall_level = policy.level
+            if policy.level == "deep" and query and self.retriever:
+                # 从分级前计时。只有深入召回和复用其计划的技能匹配需要等待规划。
+                search_deadline = started + recall_timeout_seconds(planning=True)
             if lean:
                 tasks.create_task(pins())
             else:

@@ -21,6 +21,7 @@ from core.log import log
 
 from ..memory_types import MemorySearchResult, excerpt
 from ..projection import canonical_tags, is_relation_dataset, projection_dataset
+from ..recall_policy import recall_timeout_seconds
 from ..tag_query import TagQuery
 from .config import CogneeConfig
 from .ports import RecallBackend
@@ -170,8 +171,7 @@ async def federated_search(
 
     tasks = [asyncio.create_task(read_native()), asyncio.create_task(read_cognee(), name="memory.cognee.recall")]
     try:
-        budget = get_config_float("memory_probe_timeout_seconds" if deep else "memory_recall_timeout_seconds",
-                                  60.0 if deep else 5.0)
+        budget = get_config_float("memory_probe_timeout_seconds", 60.0) if deep else recall_timeout_seconds()
         done, _pending = await asyncio.wait(tasks, timeout=max(0.1, budget))
         diagnostics.timed_out = bool(_pending)
         for task in done:

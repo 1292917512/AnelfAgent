@@ -24,7 +24,6 @@ import sqlite3
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Tuple, TypeVar
 
 from agent.judgment.evidence import dialogue_messages, iter_dialogue, latest_user_text
-from core import config
 from core.config import get_config_bool
 from core.log import log
 from core.sanitizer import truncate_middle
@@ -49,7 +48,9 @@ from .recall_format import format_recall_line, interval_guide, load_entity_nodes
 from .recall_policy import (
     current_recall_policy,
     lookup_focus,
+    plan_budget_seconds,
     read_supplement,
+    recall_timeout_seconds,
     reference_note_dirs,
     wants_evidence_followup,
 )
@@ -97,25 +98,6 @@ def _plan_terms(value: object, *, limit: int, max_chars: int | None = None) -> l
         if len(terms) == limit:
             break
     return terms
-
-
-def _plan_budget_seconds(recall_timeout: Optional[float] = None) -> float:
-    """检索规划预算（LLM 规划调用与实体解析合计的墙钟上限）。
-
-    显式配置 memory_plan_budget_seconds 优先；缺省按召回总时限的四成份额
-    派生（无总时限上下文的独立调用为 8s）。规划与检索并行分享召回总预算，
-    召回上下文中收敛至多 recall_timeout - 1s，保证检索段至少 1s。
-    """
-    budget = 0.0
-    try:
-        budget = config.get_config_float("memory_plan_budget_seconds", 0.0)
-    except Exception:
-        budget = 0.0
-    if budget <= 0:
-        budget = recall_timeout * 0.4 if recall_timeout is not None else 8.0
-    if recall_timeout is not None:
-        budget = min(budget, max(1.0, recall_timeout - 1.0))
-    return max(1.0, budget)
 
 
 class MemoryRetriever:
@@ -235,18 +217,20 @@ class MemoryRetriever:
         try:
             loop = asyncio.get_running_loop()
             t0 = loop.time()
-            recall_timeout = max(1.0, config.get_config_float("memory_recall_timeout_seconds", 5.0))
-            deadline = min(deadline, t0 + recall_timeout) if deadline is not None else t0 + recall_timeout
+            query = self._extract_query(conversation)
+            recall_timeout = recall_timeout_seconds(planning=bool(query))
+            cutoff = min(deadline, t0 + recall_timeout) if deadline is not None else t0 + recall_timeout
+            search_window = recall_timeout_seconds()
+            base_deadline = min(cutoff, t0 + search_window)
             focus_query = self._extract_focus_query(conversation)
 
             async def profiles() -> List[Dict]:
                 return await read_supplement(
-                    self._load_entity_profiles(all_scopes, focus_query), deadline, [], "实体画像",
+                    self._load_entity_profiles(all_scopes, focus_query), base_deadline, [], "实体画像",
                 )
 
             profiles_task = track(profiles())
 
-            query = self._extract_query(conversation)
             if not query:
                 log("💾 被动召回: 无有效查询，回退近期记忆", tag="思维")
                 pinned = await self._load_permanent_pins([])
@@ -257,9 +241,7 @@ class MemoryRetriever:
             log(f"💾 被动召回: \"{query[:50]}\" (embedding={'是' if self._embedder.available else '否'})", tag="思维")
 
             # 规划与检索共享预算，超时保留已完成结果。
-            plan_budget = _plan_budget_seconds(recall_timeout)
-            recall_timeout = min(recall_timeout, max(0.0, deadline - t0))
-            plan_budget = min(plan_budget, recall_timeout)
+            plan_budget = plan_budget_seconds(recall_timeout, remaining=cutoff - t0)
 
             plan = RetrievalPlan(queries=[query] if query else [])
             mention_tags: List[str] = []
@@ -278,7 +260,7 @@ class MemoryRetriever:
                 try:
                     await deep_probe_hub.collect(
                         scope=entity_scope, plan=plan, store=self._store, conversation=conversation,
-                        timeout=min(recall_timeout, max(0.0, deadline - loop.time())),
+                        timeout=max(0.0, cutoff - loop.time()),
                     )
                 except Exception as exc:
                     log(f"首轮深探失败: {exc}", "DEBUG", tag="记忆")
@@ -309,20 +291,20 @@ class MemoryRetriever:
                     return []
 
             async def _planned_recall() -> List[MemorySearchResult]:
-                nonlocal plan, mention_tags, probe_task
-                if loop.time() >= deadline:
+                nonlocal plan, mention_tags, probe_task, cutoff
+                if loop.time() >= cutoff:
                     from .recall_fast import search_local
-                    return await search_local(self, query, deadline=deadline)
+                    return await search_local(self, query, deadline=cutoff)
                 # 规划与检索并行：原查询 lane 先行（复用预计算 query_vec，零
                 # embed 成本），规划慢/超预算只损失多查询增强，不再挤占检索
                 # 预算；计划 lanes 在规划完成后增量追加
                 plan_task = track(
                     self.plan_retrieval(query, timeout=plan_budget))
                 # 提及识别是本地 FTS 查询（毫秒级），先完成供全部 lane 共享标签
-                mention_tags = await read_supplement(_mentions(), deadline, [], "提及识别")
-                if loop.time() >= deadline:
+                mention_tags = await read_supplement(_mentions(), base_deadline, [], "提及识别")
+                if loop.time() >= cutoff:
                     from .recall_fast import search_local
-                    return await search_local(self, query, deadline=deadline)
+                    return await search_local(self, query, deadline=cutoff)
                 partial_lanes: dict[asyncio.Future, List[MemorySearchResult]] = {}
 
                 async def native_search(q: str, pool_size: int) -> list[MemorySearchResult]:
@@ -400,11 +382,13 @@ class MemoryRetriever:
                 try:
                     # 外兜底比 plan_retrieval 内预算宽 1s：内部超时正常自收口，
                     # 此层仅防规划自身失控（内部机制失效/被替换）
-                    plan = await asyncio.wait_for(plan_task, timeout=min(plan_budget + 1.0, max(0.0, deadline - loop.time())))
+                    plan = await asyncio.wait_for(plan_task, timeout=min(plan_budget + 1.0, max(0.0, cutoff - loop.time())))
                 except asyncio.TimeoutError:
                     log(f"💾 检索规划超时（{plan_budget:.1f}s），回退原查询",
                         "WARNING", tag="思维")
                     plan = RetrievalPlan(queries=[query] if query else [])
+                # 未使用的规划时间不转给慢检索、重排或深探。
+                cutoff = min(cutoff, loop.time() + search_window)
                 if plan_ready is not None and not plan_ready.done():
                     plan_ready.set_result(list(plan.queries))
                 if probe_enabled:
@@ -434,7 +418,7 @@ class MemoryRetriever:
                 # 非破坏式收尾：到点只收割已落地 lane（asyncio.wait 不取消在途
                 # 任务，取消动作显式做），慢路/挂死路不再拖垮或丢弃整轮召回
                 _done, pending = await asyncio.wait(
-                    all_lanes, timeout=max(0.0, deadline - loop.time()))
+                    all_lanes, timeout=max(0.0, cutoff - loop.time()))
                 lanes: List[List[MemorySearchResult]] = []
                 n_plan_landed = 0
                 for i, t in enumerate(all_lanes):
@@ -457,11 +441,11 @@ class MemoryRetriever:
                         t.cancel()
                     await asyncio.gather(*pending, return_exceptions=True)
                     if lanes:
-                        log(f"💾 被动召回部分超时（{recall_timeout}s）："
+                        log(f"💾 被动召回部分超时（{loop.time() - t0:.1f}s）："
                             f"{len(lanes)}/{len(all_lanes)} 路检索完成，取已落地结果",
                             "DEBUG", tag="思维")
                     else:
-                        log(f"💾 被动召回超时（{recall_timeout}s），回退近期记忆",
+                        log(f"💾 被动召回超时（{loop.time() - t0:.1f}s），回退近期记忆",
                             "WARNING", tag="思维")
                         try:
                             from . import metrics
@@ -476,10 +460,10 @@ class MemoryRetriever:
             async def optional(
                 operation: Callable[[], Awaitable[List[MemorySearchResult]]], fallback: List[MemorySearchResult],
             ) -> List[MemorySearchResult]:
-                if loop.time() >= deadline:
+                if loop.time() >= cutoff:
                     return fallback
                 try:
-                    async with asyncio.timeout_at(deadline):
+                    async with asyncio.timeout_at(cutoff):
                         return await operation()
                 except TimeoutError:
                     return fallback
@@ -522,14 +506,14 @@ class MemoryRetriever:
             # 和便签回读一样，原文追证只补本轮材料，不改变原生召回的访问/遗忘反馈。
             if native_candidates and not window and not plan.time_sensitive and wants_evidence_followup(entity_scope):
                 followed = await follow_evidence(
-                    self._store, query, entity_scope, native_candidates, results, limit=k, deadline=deadline,
+                    self._store, query, entity_scope, native_candidates, results, limit=k, deadline=cutoff,
                     lexical_sources=evidence_candidates,
                 )
                 if wants_evidence_followup(entity_scope):
                     results = followed
             elif evidence_candidates and lookup_focus(entity_scope) and not window and not plan.time_sensitive:
                 results = await review_sources(self._store, query, entity_scope, results, evidence_candidates,
-                                               limit=k, deadline=deadline)
+                                               limit=k, deadline=cutoff)
 
             policy = current_recall_policy(entity_scope)
             local_followup = (self._rerank_client is None and undated_followup_question(focus_query) if plan.time_sensitive
@@ -538,13 +522,13 @@ class MemoryRetriever:
                     and policy.level == "deep" and not policy.tags and not any(h.note_references for h in results)):
                 seeds = results if plan.time_sensitive else native_candidates or results
                 results = await follow_evidence(self._store, focus_query or query, entity_scope, seeds, results,
-                                                limit=k, deadline=deadline, lexical_sources=evidence_candidates,
+                                                limit=k, deadline=cutoff, lexical_sources=evidence_candidates,
                                                 mode="local" if self._rerank_client is None else "links")
 
             user_text = latest_user_text(conversation)
             if self._navigation and "/" in user_text and any(hit.note_signature for hit in results[:4]):
                 try:
-                    async with asyncio.timeout_at(min(deadline, loop.time() + 0.2)):
+                    async with asyncio.timeout_at(min(cutoff, loop.time() + 0.2)):
                         results = await self._navigation.follow_named_file(user_text, results)
                 except (TimeoutError, OSError, sqlite3.Error) as exc:
                     log(f"便签关联文件暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
@@ -723,7 +707,7 @@ class MemoryRetriever:
         plan 已完成实体→图谱节点解析（node_keys/node_labels 就绪）。
 
         timeout 为本次规划的墙钟预算（LLM 调用与实体解析合计），None 时取
-        memory_plan_budget_seconds 配置（未配置为 8s）；超时返回原查询回退
+        memory_plan_budget_seconds 配置；超时返回原查询回退
         计划并记 WARNING。
         """
         fallback = RetrievalPlan(queries=[query] if query else [])
@@ -733,7 +717,7 @@ class MemoryRetriever:
                 return fallback
         except Exception:
             return fallback
-        budget = timeout if timeout is not None else _plan_budget_seconds()
+        budget = timeout if timeout is not None else plan_budget_seconds()
         try:
             return await asyncio.wait_for(
                 self._plan_with_llm(query, fallback), timeout=budget)

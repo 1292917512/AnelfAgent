@@ -366,26 +366,31 @@ async def test_plan_retrieval_timeout_falls_back(store, monkeypatch) -> None:
 # ==================================================================
 
 def test_plan_budget_derivation(monkeypatch) -> None:
-    """预算解析：显式配置优先，缺省按召回总时限四成派生并给检索段留底。"""
-    from agent.memory import memory_retriever as retriever_mod
+    """规划默认有完整的 30 秒，显式总时限与已用掉的分级时间都不能被重置。"""
+    from agent.memory.recall_policy import plan_budget_seconds, recall_timeout_seconds
 
-    values = {"memory_plan_budget_seconds": 0.0}
+    values: dict[str, float] = {}
     monkeypatch.setattr(
         "core.config.get_config_float", lambda key, default=0.0: values.get(key, default))
-
-    # 缺省派生：召回总时限 5s → 规划 2s
-    assert retriever_mod._plan_budget_seconds(5.0) == pytest.approx(2.0)
-    # 显式配置生效，但收敛至总时限减 1s（保住检索段）
-    values["memory_plan_budget_seconds"] = 4.0
-    assert retriever_mod._plan_budget_seconds(5.0) == pytest.approx(4.0)
+    monkeypatch.setattr("agent.memory.recall_policy.get_config_bool", lambda *args: True)
+    assert recall_timeout_seconds() == 5.0
+    assert recall_timeout_seconds(planning=True) == 35.0
+    assert plan_budget_seconds() == plan_budget_seconds(35.0, remaining=34.0) == 30.0
+    assert plan_budget_seconds(35.0, remaining=4.5) == 3.5
+    assert plan_budget_seconds(35.0, remaining=0.3) == 0.3
+    assert plan_budget_seconds(35.0, remaining=-1.0) == 0.0
     values["memory_plan_budget_seconds"] = 10.0
-    assert retriever_mod._plan_budget_seconds(5.0) == pytest.approx(4.0)
-    # 无总时限上下文（独立直调）：显式配置原样生效，缺省 8s
-    assert retriever_mod._plan_budget_seconds() == pytest.approx(10.0)
+    assert recall_timeout_seconds(planning=True) == 15.0
+    monkeypatch.setattr("agent.memory.recall_policy.get_config_bool", lambda *args: False)
+    assert recall_timeout_seconds(planning=True) == 5.0
+    values["memory_recall_timeout_seconds"] = 5.0
+    assert recall_timeout_seconds(planning=True) == 5.0
+    assert plan_budget_seconds(5.0) == 4.0
+    assert plan_budget_seconds() == 10.0
     values["memory_plan_budget_seconds"] = 0.0
-    assert retriever_mod._plan_budget_seconds() == pytest.approx(8.0)
-    # 下限 1s
-    assert retriever_mod._plan_budget_seconds(1.0) == pytest.approx(1.0)
+    assert plan_budget_seconds(5.0) == 2.0
+    assert plan_budget_seconds() == 8.0
+    assert plan_budget_seconds(1.0) == 1.0
 
 
 # ==================================================================
