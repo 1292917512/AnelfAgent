@@ -27,7 +27,9 @@ class DeliveryUnknown(CliError):
     """发送请求没有可靠回执。只允许查证，不能自动重发。"""
 
 
-async def run(*args: str, timeout: float = 20, binary: Path | None = None) -> tuple[int, bytes]:
+async def run(
+    *args: str, timeout: float = 20, binary: Path | None = None, cwd: Path | None = None
+) -> tuple[int, bytes]:
     profile = Path(channel_data_dir("wecom")).resolve() / "profile"
     profile.mkdir(mode=0o700, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("WECOM_CLI_")}
@@ -39,7 +41,7 @@ async def run(*args: str, timeout: float = 20, binary: Path | None = None) -> tu
                 str(binary or await asyncio.to_thread(package.executable)),
                 *args,
                 env=env,
-                cwd=profile,
+                cwd=cwd or profile,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
