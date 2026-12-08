@@ -1,4 +1,4 @@
-"""频道管理面。仅本地安装和授权状态可自动查询，通讯录、群列表和权限探测须显式发起。"""
+"""频道管理面。允许自动读取授权人，通讯录、群列表和消息权限探测须显式发起。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from agent.channel import get_channel_manager
 
 from . import cli, protocol
+from .identity import Member
 from .login import login
 
 T = TypeVar("T")
@@ -52,6 +53,12 @@ def build_router() -> APIRouter:
     @router.post("/install")
     async def install() -> cli.Data:
         return await _result(login.install())
+
+    @router.post("/identity")
+    async def identity() -> Member:
+        if login.busy:
+            raise HTTPException(409, "请等待企业微信安装或扫码授权完成")
+        return await _result(protocol.employee_profile())
 
     @router.post("/qr/start")
     async def start() -> dict[str, str]:

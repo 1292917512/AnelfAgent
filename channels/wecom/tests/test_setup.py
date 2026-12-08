@@ -115,6 +115,35 @@ async def test_web_setup_permissions_and_isolated_status(isolated: Path, monkeyp
         assert all("send" not in call.args for call in run.await_args_list)
 
 
+async def test_identity_returns_only_employee_fields_without_reading_chats(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = FastAPI()
+    app.include_router(build_router())
+    run = AsyncMock(
+        side_effect=[
+            (0, b"authorized"),
+            (
+                0,
+                '{"extra_identity_context":"机器人身份：\\n名字：private\\nID：bot\\n授权真人用户身份：\\n姓名: 安 青\\nID: Wo_a-9=\\nprivate"}'.encode(),
+            ),
+            (0, b"authorized"),
+            (0, b'{"extra_identity_context":"userid: employee"}'),
+            (0, b"unauthorized"),
+        ]
+    )
+    monkeypatch.setattr(cli, "run", run)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.post("/identity")).json() == {"name": "安 青", "userid": "Wo_a-9="}
+        assert (await client.post("/identity")).json() == {"name": "", "userid": "employee"}
+        assert (await client.post("/identity")).status_code == 409
+    assert [call.args[:2] for call in run.await_args_list] == [
+        ("auth", "show"),
+        ("identity", "whoami"),
+        ("auth", "show"),
+        ("identity", "whoami"),
+        ("auth", "show"),
+    ]
+
+
 async def test_qr_cancel_confirmation_and_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     login = Login()
     confirmed = asyncio.Event()

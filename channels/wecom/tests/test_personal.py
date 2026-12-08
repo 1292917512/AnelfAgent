@@ -137,6 +137,48 @@ async def test_identity_must_be_the_employee(personal: tuple[WeComChannel, Emplo
         await protocol.employee("", "小安")
 
 
+async def test_employee_section_supplies_name_and_group_mentions(personal: tuple[WeComChannel, Employee]) -> None:
+    ch, emp = personal
+    ch._config = WeComConfig(allowed_groups="team", poll_interval_seconds=600)
+    emp.identity = (
+        "<extra_identity_context>\r\n机器人身份：\r\n名字：小助手\r\nID：bot-12\r\n"
+        "授权真人用户身份：\r\n名字：小安  \r\nID：staff-8\r\n"
+        "其他说明：userid: unrelated\r\n</extra_identity_context>"
+    )
+    with pytest.raises(cli.PermissionDenied, match="不一致"):
+        await protocol.employee("bot-12", "")
+    await ch.start()
+    me = await ch.get_self_info()
+    assert (me.user_id, me.user_name) == ("staff-8", "小安")
+    assert not ch.config.my_name and not ch.config.my_userid
+    first = ch._since
+    emp.rooms["team"] = [row("bob", "@小安 你好", first + 1), row("bob", "@小助手 你好", first + 2)]
+    await ch.sync(first + 3)
+    assert (await asyncio.wait_for(emp.queue.get(), 2)).trigger_mind
+    assert not (await asyncio.wait_for(emp.queue.get(), 2)).trigger_mind
+    assert not any(cmd == "contact users search" for cmd, _ in emp.calls)
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        "机器人身份：\n名字：小助手\nID：bot-12",
+        "机器人身份：\n名字：小助手\nID：bot-12\n授权真人用户身份：\n名字：小安",
+        "授权真人用户身份：\n名字：小安\nID：one\n授权真人用户身份：\n名字：小安\nID：two",
+        "授权真人用户身份：\n名字：小安\nID：one\nID：two",
+    ],
+)
+async def test_no_guessing_from_bots_or_ambiguous_sections(
+    personal: tuple[WeComChannel, Employee], context: str
+) -> None:
+    _, emp = personal
+    emp.identity = context
+    with pytest.raises(cli.PermissionDenied, match="这是我"):
+        await protocol.employee_profile()
+    with pytest.raises(cli.PermissionDenied):
+        await protocol.employee("bot-12", "")
+
+
 async def test_overlap_restart_and_equal_second_messages(personal: tuple[WeComChannel, Employee]) -> None:
     ch, emp = personal
     await ch.start()

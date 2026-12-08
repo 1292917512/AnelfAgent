@@ -5,6 +5,8 @@ const root = "/channels/wecom";
 const local = { errorFeedback: "local" } as const;
 export const wecom = {
   setup: async () => (await api.get<Setup>(`${root}/setup`)).data,
+  identity: async (signal: AbortSignal) =>
+    (await api.post<Member>(`${root}/identity`, {}, { ...local, signal, timeout: 45000 })).data,
   install: () => api.post<Setup>(`${root}/install`, {}, { ...local, timeout: 110000 }),
   check: (probe: Probe) => api.post<{ groups: boolean; direct: boolean }>(`${root}/check`, probe, { ...local, timeout: 90000 }),
   groups: () => api.post<Member[]>(`${root}/groups`, {}, local),

@@ -6,19 +6,11 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import cli
+from . import cli, identity
 from .cli import CliError, Data, PermissionDenied
 
 CST = timezone(timedelta(hours=8))
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
-_IDENTIFIER = r"""["'` ]*\s*[:：=]\s*["'` ]*([a-z0-9_+/=@.:-]+)"""
-_ID = re.compile(r"(?ai)(?<![\w-])(?:userid|user_id|成员ID|用户ID)" + _IDENTIFIER)
-_BOT = re.compile(r"(?ai)(?:机器人|aibot|bot)[\s_-]*(?:user[ _-]?)?id" + _IDENTIFIER)
-
-
-def _has_id(context: str, user_id: str) -> bool:
-    boundary = r"[\w+/=@.-]"
-    return bool(re.search(f"(?<!{boundary})" + re.escape(user_id) + f"(?!{boundary})", context, re.ASCII))
 
 
 def identifiers(value: str) -> set[str]:
@@ -34,36 +26,28 @@ async def search_users(name: str) -> list[dict[str, str]]:
     ]
 
 
-async def employee(user_id: str, name: str) -> str:
-    """仅接受授权上下文能核实的员工 ID。官方返回的是说明文本，不依赖固定行号或机器人 ID。"""
+async def employee_profile(user_id: str = "", name: str = "") -> identity.Member:
+    """取出授权人信息。仅在用户主动填写姓名且身份说明不完整时交叉核对通讯录。"""
     await cli.check_login()
     context = (await cli.call("identity", "whoami")).get("extra_identity_context")
-    if not isinstance(context, str) or not context:
+    if not isinstance(context, str) or not context.strip():
         raise PermissionDenied("企业微信没有返回授权员工身份，请重新扫码授权")
-    bot_ids = set(_BOT.findall(context))
-    ids = set(_ID.findall(context)) - bot_ids
-    if len(ids) > 1 and not user_id and not name:
-        raise PermissionDenied("授权信息包含多个身份，请在查找成员后选择本人")
-    if user_id:
-        if user_id in bot_ids or (ids and user_id not in ids):
-            raise PermissionDenied("配置的本人 ID 与授权员工不一致，请重新选择本人")
-        if not _has_id(context, user_id):
-            raise PermissionDenied("扫码授权人和配置的本人 ID 不一致，请核对企业微信账号")
-        return user_id
-    if len(ids) == 1:
-        return ids.pop()
+    member = identity.parse(context, user_id)
+    if member is not None:
+        return member
     if name:
         candidates = {
             row["userid"]
             for row in await search_users(name)
-            if row["name"] == name
-            and row["userid"]
-            and row["userid"] not in bot_ids
-            and _has_id(context, row["userid"])
+            if row["name"] == name and identity.matches_employee(context, row["userid"])
         }
         if len(candidates) == 1:
-            return candidates.pop()
-    raise PermissionDenied("无法确定授权员工，请在频道中填写本人姓名或经通讯录核对的本人 ID")
+            return identity.Member(candidates.pop(), name)
+    raise PermissionDenied(identity.SELECT_SELF)
+
+
+async def employee(user_id: str, name: str) -> str:
+    return (await employee_profile(user_id, name)).userid
 
 
 def format_time(stamp: int) -> str:

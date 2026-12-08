@@ -6,22 +6,28 @@ import { Button } from "@/components/ui";
 import { apiErrorMessage } from "@/lib/api";
 import type { ChannelSettingsProps } from "@/lib/channel-plugins";
 import { wecom } from "./api";
+import { useEmployee } from "./useEmployee";
 import QrLogin from "./QrLogin";
 import Contacts from "./Contacts";
 
 export default function SetupPanel(props: ChannelSettingsProps) {
   const { items, value, apply, dirty, busy, status } = props;
   const { t } = useTranslation("channel-wecom");
-  const setup = useQuery({ queryKey: ["wecom-setup"], queryFn: wecom.setup, retry: false, refetchOnWindowFocus: false });
+  const setup = useQuery({
+    queryKey: ["wecom-setup"], queryFn: wecom.setup, retry: false, throwOnError: false,
+    refetchOnWindowFocus: false, refetchOnMount: "always",
+  });
   const info = setup.data;
   const startup = items.find(i => i.tag === "startup");
   const disabledByEnvironment = !!startup && !startup.editable && !value(startup);
   const active = ["running", "starting", "reconnecting"].includes(status);
+  const identify = !active && info?.ready && info.authorized && setup.isFetchedAfterMount && !setup.isFetching && !setup.isError;
+  const employee = useEmployee(props, identify ? setup.dataUpdatedAt : 0);
   const [feedback, setFeedback] = useState<{ error: boolean; text: string } | null>(null);
   const check = useMutation({ mutationFn: wecom.check, retry: false });
-  const refresh = () => { check.reset(); void setup.refetch(); };
+  const refresh = () => { setFeedback(null); check.reset(); void setup.refetch(); };
   const install = useMutation({ mutationFn: wecom.install, retry: false, onSuccess: refresh });
-  const pending = busy || install.isPending || check.isPending || !!info?.installing;
+  const pending = busy || setup.isFetching || install.isPending || check.isPending || employee.loading || !!info?.installing;
   const get = (tag: string) => {
     const item = items.find(i => i.tag === tag);
     return item ? value(item) : undefined;
@@ -45,7 +51,8 @@ export default function SetupPanel(props: ChannelSettingsProps) {
     void setup.refetch();
   };
   const issue = install.error || setup.error;
-  const canConnect = !disabledByEnvironment && info?.ready && info.authorized && valid && !(relevant && check.isError);
+  const canConnect = !disabledByEnvironment && info?.ready && info.authorized && valid &&
+    !employee.conflict && !(relevant && check.isError);
   return <section className="min-w-0 space-y-4 text-sm">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <p className="text-muted">{t("hint")}</p>
@@ -69,6 +76,18 @@ export default function SetupPanel(props: ChannelSettingsProps) {
       <div className="min-w-0 space-y-2 rounded-xl border border-border p-3">
         <h4 className="font-semibold text-heading">{t("account")}</h4>
         <p className="text-xs text-muted">{t(!info?.ready ? "unknown" : info.authorized ? "signed" : "unsigned")}</p>
+        {employee.loading && <p role="status" className="text-xs text-muted">{t("identifying")}</p>}
+        {employee.member && !employee.conflict && <p role="status" className="wrap-anywhere text-xs text-ok">
+          {employee.member.name ? t("recognized", { name: employee.member.name }) : t("recognizedId")}
+        </p>}
+        {employee.failed && !probe.userid.trim() && <p className="text-xs text-warn" role="status">{t("chooseSelf")}</p>}
+        {employee.member && employee.conflict && <>
+          <p role="alert" className="wrap-anywhere text-xs text-warn">
+            {employee.member.name && <strong>{employee.member.name} </strong>}{t("differentAccount")}
+          </p>
+          {items.find(item => item.tag === "identity")?.editable && <Button size="sm" disabled={pending}
+            onClick={() => employee.member && employee.chooseSelf(employee.member)}>{t("useAccount")}</Button>}
+        </>}
         <QrLogin disabled={!info?.ready || pending || active} onDone={refresh} />
         {active && <p className="text-xs text-muted">{t("disconnect")}</p>}
       </div>
@@ -81,11 +100,11 @@ export default function SetupPanel(props: ChannelSettingsProps) {
       </div>
     </div>
     {disabledByEnvironment && <p role="status" className="text-warn">{t("envDisabled")}</p>}
-    {!feedback && info?.connection_error && <p role="alert" className="text-danger">{info.connection_error}</p>}
+    {!dirty && !feedback && info?.connection_error && <p role="alert" className="text-danger">{info.connection_error}</p>}
     {issue && <p role="alert" className="text-danger">{apiErrorMessage(issue, t("error"))}</p>}
     {!issue && info?.issue && <p role="status" className="text-warn">{info.issue}</p>}
     {relevant && check.error && <p role="alert" className="text-danger">{apiErrorMessage(check.error, t("error"))}</p>}
-    {info?.authorized && <Contacts {...props} />}
+    {info?.authorized && <Contacts {...props} chooseSelf={employee.chooseSelf} />}
     <h4 className="font-semibold text-heading">{t("options")}</h4>
     <div className="grid min-w-0 gap-4 md:grid-cols-2">{items.map(item =>
       props.field(item, t("field." + item.key.replace(/^wecom_/, ""), { defaultValue: item.description })))}</div>

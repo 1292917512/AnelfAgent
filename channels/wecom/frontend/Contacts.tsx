@@ -9,7 +9,9 @@ import type { Member } from "./types";
 
 const ids = (v: unknown) => String(v || "").split(/[,，\s]+/).filter(Boolean);
 
-export default function Contacts({ items, value, update, busy }: ChannelSettingsProps) {
+export default function Contacts({ items, value, update, busy, chooseSelf }: ChannelSettingsProps & {
+  chooseSelf: (person: Member) => void;
+}) {
   const { t } = useTranslation("channel-wecom");
   const [query, setQuery] = useState("");
   const search = useMutation({
@@ -24,14 +26,6 @@ export default function Contacts({ items, value, update, busy }: ChannelSettings
   const name = field("name");
   const selected = target ? ids(value(target)) : [];
   const me = identity && value(identity);
-
-  function chooseSelf(member: Member) {
-    if (identity?.editable) update(identity, member.userid);
-    if (name?.editable) update(name, member.name);
-    if (target?.editable && selected.includes(member.userid)) {
-      update(target, selected.filter(id => id !== member.userid).join(","));
-    }
-  }
 
   return <section className="min-w-0 space-y-2 text-sm">
     <h4 className="font-semibold text-heading">{t("scope")}</h4>
@@ -52,13 +46,14 @@ export default function Contacts({ items, value, update, busy }: ChannelSettings
       <p className="text-xs text-muted">{t(results.length ? "searchHint" : groups ? "noGroup" : "empty")}</p>
       {results.map(member => {
         const chosen = selected.includes(member.userid);
+        const confirmed = me === member.userid && (!name?.editable || !!value(name));
         return <div key={member.userid} className="flex flex-wrap items-center gap-2 rounded-lg border border-border p-2">
           <div className="min-w-0 flex-1">
             <div className="wrap-anywhere font-medium">{member.name}</div>
             <code className="select-all wrap-anywhere text-xs text-muted">{member.userid}</code>
           </div>
-          {!groups && <Button size="sm" disabled={busy || !identity?.editable || me === member.userid}
-            onClick={() => chooseSelf(member)}>{t(me === member.userid ? "chosen" : "me")}</Button>}
+          {!groups && <Button size="sm" disabled={busy || !identity?.editable || confirmed}
+            onClick={() => chooseSelf(member)}>{t(confirmed ? "chosen" : "me")}</Button>}
           {target && <Button size="sm" disabled={busy || !target.editable || chosen || me === member.userid}
             onClick={() => update(target, [...selected, member.userid].join(","))}>
             {t(chosen ? "chosen" : groups ? "addGroup" : "addPeer")}

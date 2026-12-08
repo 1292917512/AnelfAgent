@@ -61,7 +61,8 @@ class WeComChannel(WeComTools):
         try:
             if login.busy:
                 raise PermissionDenied("正在安装或扫码授权，请完成后再启用频道")
-            me = await protocol.employee(self.config.my_userid.strip(), name)
+            member = await protocol.employee_profile(self.config.my_userid.strip(), name)
+            me = member.userid
             self._dms = identifiers(self.config.dm_userids) - {me}
             if self._dms & identifiers(self.config.allowed_groups) and self.config.allow_groups:
                 raise CliError("同一 ID 不能同时设为同事和群聊，请核对接收范围")
@@ -69,7 +70,7 @@ class WeComChannel(WeComTools):
         except CliError as exc:
             self._detail = str(exc)
             raise
-        return ChannelUser(platform="wecom", user_id=me, user_name=name or self.display_name, is_bot=False)
+        return ChannelUser(platform="wecom", user_id=me, user_name=name or member.name, is_bot=False)
 
     async def connect_events(self) -> None:
         self._groups = identifiers(self.config.allowed_groups) if self.config.allow_groups else set()
@@ -146,7 +147,13 @@ class WeComChannel(WeComTools):
         rows = await protocol.history(begin, end, room)
         me = await self.get_self_info()
         for msg, ambiguous in messages(
-            rows, room=room, room_name=name, group=bool(name), me=me.user_id, config=self.config
+            rows,
+            room=room,
+            room_name=name,
+            group=bool(name),
+            me=me.user_id,
+            display_name=me.user_name,
+            config=self.config,
         ):
             if not begin <= msg.timestamp <= end:
                 continue

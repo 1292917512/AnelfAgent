@@ -51,10 +51,11 @@ def messages(
     room_name: str,
     me: str,
     config: WeComConfig,
+    display_name: str = "",
 ) -> list[tuple[AdapterMessage, bool]]:
     counts: Counter[str] = Counter()
     batch: list[tuple[AdapterMessage, bool]] = []
-    names = {name for name in (config.my_name.strip(), me) if name}
+    names = {name for name in (config.my_name.strip() or display_name, me) if name}
     mention = re.compile(r"(?<!\S)@(?:" + "|".join(re.escape(n) for n in names) + r")(?=\s|$|[，,。:：])")
     for row in rows:
         user = row.get("userid")
