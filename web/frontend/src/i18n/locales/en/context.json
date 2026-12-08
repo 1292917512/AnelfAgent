@@ -85,6 +85,7 @@
     "title": "Cache Insights",
     "callHitRate": "This Call Hit Rate",
     "callReadTokens": "This Call Cached Tokens",
+    "callWrittenTokens": "Cache tokens written",
     "avgHitRate": "Prior {{count}} Reply Calls (avg.)",
     "stablePrefix": "Reusable Prefix (est.)",
     "state": {

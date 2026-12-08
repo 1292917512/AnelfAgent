@@ -232,6 +232,8 @@ class LLMClientConfig:
     # 节点本地缓存的连接池亲和：None = 按 api_type 默认（anthropic 开），
     # True/False 显式开/关（节点本地 prompt 缓存的网关需要小连接池维持 TCP 亲和）
     cache_affinity: Optional[bool] = None
+    # OpenAI 兼容 Chat Completions 的可选 content 块扩展，仅对明确支持的模型启用。
+    cache_system_prompt: bool = False
     # 图片 URL 格式："" = 按 api_type 默认（ollama 扁平）；"flat" / "nested" 显式指定
     # （扁平 = image_url 直接放字符串，嵌套 = {"url": ...} 对象，部分端点只认一种）
     image_url_format: str = ""
@@ -287,6 +289,8 @@ class LLMClientConfig:
             raise ValueError("embedding_max_batch 不能小于 0")
         if self.timeout <= 0:
             raise ValueError("timeout 必须大于 0")
+        if type(self.cache_system_prompt) is not bool:
+            raise ValueError("cache_system_prompt 必须是布尔值")
         if self.vision_format not in {"base64", "url", "both"}:
             raise ValueError(f"无效的 vision_format: {self.vision_format}")
         protocol = (self.chat_protocol or ChatProtocol.CHAT_COMPLETIONS.value).strip().lower()
@@ -463,6 +467,7 @@ class LLMClientConfig:
             "supports_reasoning": self.supports_reasoning,
             "context_window": self.context_window,
             "request_params": self.request_params,
+            "cache_system_prompt": self.cache_system_prompt,
             "extra_body": self.extra_body,
             "chat_protocol": self.chat_protocol,
             "builtin_tools": self.builtin_tools,
@@ -515,6 +520,8 @@ class LLMClientConfig:
             d["embedding_protocol"] = self.embedding_protocol
         if self.cache_affinity is not None:
             d["cache_affinity"] = self.cache_affinity
+        if self.cache_system_prompt:
+            d["cache_system_prompt"] = True
         if self.image_url_format:
             d["image_url_format"] = self.image_url_format
         if self.frequency_penalty:

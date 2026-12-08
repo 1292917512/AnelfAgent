@@ -375,6 +375,7 @@
     "firstResponse": "首个有效输出前 {{duration}}",
     "afterResponse": "首个输出后 {{duration}}",
     "cachedTokens": "缓存读取 {{tokens}} tokens · {{percent}}%",
+    "cacheWritten": "缓存写入 {{tokens}} tokens",
     "timingHint": "客户端端到端计时；首响应包含连接、排队和服务端处理，之后包含思考、正文、工具参数及网络传输。不能直接当作纯模型计算耗时；未测得时不显示。",
     "rawResult": "查看完整回执",
     "resultFields": {

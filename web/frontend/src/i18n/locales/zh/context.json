@@ -85,6 +85,7 @@
     "title": "缓存观测",
     "callHitRate": "本次调用命中率",
     "callReadTokens": "本次命中 Tokens",
+    "callWrittenTokens": "本次写入 Tokens",
     "avgHitRate": "捕获前 {{count}} 次主回复均值",
     "stablePrefix": "本次可复用前缀（估算）",
     "state": {

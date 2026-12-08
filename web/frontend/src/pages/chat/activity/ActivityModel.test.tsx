@@ -92,7 +92,8 @@ it("preserves explicit reasoning expansion when the model completes", async () =
 it("keeps measured timing in details and does not infer missing timing or cache usage", async () => {
   const user = userEvent.setup();
   const entry: Extract<ActivityEntry, { kind: "model" }> = { id: "timing", kind: "model", ts: 1, name: "Timing model", status: "done",
-    duration_ms: 24000, ttft_ms: 2000, usage: { total_input_tokens: 1000, cache_read_input_tokens: 950, cache_observable: true } };
+    duration_ms: 24000, ttft_ms: 2000, usage: { total_input_tokens: 1000, cache_read_input_tokens: 950,
+      cache_creation_input_tokens: 40, cache_observable: true } };
   const view = (model: typeof entry) => <MemoryRouter><ActivityEntryView entry={model} live={false} current onReveal={() => {}} /></MemoryRouter>;
   const { rerender } = render(view(entry));
   expect(screen.queryByText("Before first output 2s")).toBeNull();
@@ -100,10 +101,12 @@ it("keeps measured timing in details and does not infer missing timing or cache 
   expect(screen.getByText("Before first output 2s")).toBeTruthy();
   expect(screen.getByText("After first output 22s")).toBeTruthy();
   expect(screen.getByText("Cache read 950 tokens · 95%")).toBeTruthy();
+  expect(screen.getByText("Cache write 40 tokens")).toBeTruthy();
   rerender(view({ ...entry, ttft_ms: null, usage: { total_input_tokens: 1000, cache_observable: false } }));
   expect(screen.queryByText("Before first output 2s")).toBeNull();
   expect(screen.queryByText("After first output 22s")).toBeNull();
   expect(screen.queryByText("Cache read 950 tokens · 95%")).toBeNull();
+  expect(screen.queryByText("Cache write 40 tokens")).toBeNull();
 });
 
 it("defers code highlighting in an open reasoning inspector until the model finishes", async () => {

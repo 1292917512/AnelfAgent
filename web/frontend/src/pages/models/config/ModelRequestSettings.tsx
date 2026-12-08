@@ -1,12 +1,12 @@
 import { useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Input } from "@/components/ui";
+import { Input, Switch } from "@/components/ui";
 import { cn } from "@/lib/utils";
 import { JsonSection } from "./ModelJsonSection";
 import type { ModelEditorState } from "./useModelEditor";
 
-export function ModelRequestSettings({ editor }: { editor: ModelEditorState }) {
+export function ModelRequestSettings({ editor, apiType }: { editor: ModelEditorState; apiType: string }) {
   const { t } = useTranslation("models");
   const [expanded, setExpanded] = useState(false);
   const { draft, patch, fieldErrors, jsonDrafts, setJsonDrafts, jsonEnabled, setJsonEnabled, jsonErrors, setJsonErrors,
@@ -24,6 +24,16 @@ export function ModelRequestSettings({ editor }: { editor: ModelEditorState }) {
       </span>
     </button>
     {open && <div className="mt-4 space-y-4">
+      {apiType === "openai" && draft.model_types?.includes("chat") && draft.chat_protocol !== "responses" && (
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <p className="text-sm font-medium text-heading">{t("cacheSystemPrompt")}</p>
+            <p className="mt-1 text-xs leading-relaxed text-muted">{t("cacheSystemPromptHint")}</p>
+          </div>
+          <Switch label={t("cacheSystemPrompt")} checked={draft.cache_system_prompt ?? false}
+            onChange={(cache_system_prompt) => patch({ cache_system_prompt })} />
+        </div>
+      )}
       <div className="grid gap-4 sm:grid-cols-2">
         {(["temperature", "top_p"] as const).map((field) => <div key={field} className="space-y-1.5">
           <p className="text-xs font-medium text-muted">{field}</p>

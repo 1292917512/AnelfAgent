@@ -471,7 +471,8 @@ async def test_fallback_reset_only_replaces_current_generation(activity):
         await event_bus.emit("thinking_llm_start", {"model": "fast"})
         await event_bus.emit("assistant_delta", {"delta": "Earlier thought", "reasoning": True})
         await event_bus.emit("thinking_llm_end", {"reasoning_content": "Earlier thought", "duration_ms": 3, "ttft_ms": 1,
-            "usage": {"total_input_tokens": 100, "cache_read_input_tokens": 90, "cache_observable": True}})
+            "usage": {"total_input_tokens": 100, "cache_read_input_tokens": 90,
+                      "cache_creation_input_tokens": 8, "cache_observable": True}})
         await event_bus.emit("thinking_llm_start", {"model": "fast"})
         await event_bus.emit("assistant_delta", {"delta": "Partial output"})
         await event_bus.emit("assistant_delta", {"reset": True})
@@ -482,6 +483,8 @@ async def test_fallback_reset_only_replaces_current_generation(activity):
     models = [entry for entry in entries if entry["kind"] == "model"]
     assert models[0]["ttft_ms"] == 1 and models[1]["ttft_ms"] is None
     assert models[0]["usage"]["cache_read_input_tokens"] == 90
+    assert models[0]["usage"]["cache_creation_input_tokens"] == 8
+    assert "cache_creation_input_tokens" not in models[1]["usage"]
     assert [model["name"] for model in models] == ["fast", "backup"]
     assert models[1]["usage"]["cache_read_input_tokens"] == 150
 

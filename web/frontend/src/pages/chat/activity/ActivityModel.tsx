@@ -26,6 +26,7 @@ export function ActivityModel({ entry, thoughts = [] }: { entry: Extract<Activit
   const usage = entry.usage;
   const input = usage?.total_input_tokens;
   const cached = usage?.cache_read_input_tokens;
+  const written = usage?.cache_observable ? usage.cache_creation_input_tokens : undefined;
   const rate = usage?.cache_observable && input != null && input > 0 && cached != null
     ? Math.min(100, Math.max(0, Math.round(cached / input * 100))) : null;
   const first = entry.ttft_ms;
@@ -37,6 +38,7 @@ export function ActivityModel({ entry, thoughts = [] }: { entry: Extract<Activit
       <span>{t("activity.afterResponse", { duration: formatElapsedCompact(elapsed - first) })}</span></>}
     {input != null && <span>{t("activity.modelUsage", { input: input.toLocaleString(), output: (usage?.completion_tokens ?? 0).toLocaleString() })}</span>}
     {rate != null && cached != null && <span>{t("activity.cachedTokens", { tokens: cached.toLocaleString(), percent: rate })}</span>}
+    {written != null && written > 0 && <span>{t("activity.cacheWritten", { tokens: written.toLocaleString() })}</span>}
   </div>;
   const summary = <>
     <span>{running ? <Loader2 size={12} className="animate-spin" /> : entry.status === "error" ? <AlertCircle size={12} className="text-warn" /> : <Brain size={12} />}<span className="activity-model-name" title={entry.name}>{entry.name}</span></span>

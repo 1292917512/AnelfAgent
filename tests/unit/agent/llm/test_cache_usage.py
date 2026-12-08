@@ -12,6 +12,17 @@ from agent.llm.types import UsageInfo
 
 
 class TestChatCompletionsUsage:
+    @pytest.mark.parametrize("details", [
+        {"cache_creation_input_tokens": 2827, "cache_write_tokens": 2827, "cached_tokens": 0},
+        {"cache_write_tokens": 2827},
+        {"cache_creation_input_tokens": 2827},
+    ])
+    def test_explicit_write_is_counted_once_inside_prompt(self, details: dict[str, int]) -> None:
+        usage = _usage_from_object({"prompt_tokens": 2851, "prompt_tokens_details": details})
+        assert usage is not None and usage.cache_observable and usage.prompt_includes_cache
+        assert usage.cache_creation_input_tokens == 2827
+        assert usage.total_input_tokens == 2851 and usage.cache_hit_rate == 0
+
     def test_anthropic_native_excludes_cache(self) -> None:
         """原生 Anthropic 记账（直出 cache 字段、无 details 包装）：
         prompt_tokens 不含缓存，命中率分母须补回 read+creation。"""

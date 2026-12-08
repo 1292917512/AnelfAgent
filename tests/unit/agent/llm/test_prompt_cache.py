@@ -7,6 +7,10 @@ wire tools 断点（不改写入参）、llm_client 自限额补位。
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import litellm
+import pytest
 
 from agent.llm.llm_client import LLMClient, LLMClientConfig
 from agent.llm.prompt_cache import (
@@ -14,6 +18,7 @@ from agent.llm.prompt_cache import (
     anthropic_ttl_beta_headers,
     apply_tools_breakpoint,
     cache_marker,
+    cache_system_prefix,
     count_breakpoints,
     decorate_messages,
     is_anthropic_wire,
@@ -190,6 +195,71 @@ def _openai_client() -> LLMClient:
 
 def _tools() -> list[dict]:
     return [{"type": "function", "function": {"name": "t1", "parameters": {}}}]
+
+
+class TestChatSystemCache:
+    def test_explicit_prefix_preserves_blocks_and_never_marks_user_content(self) -> None:
+        block = {"type": "text", "text": "固定说明"}
+        user = {"role": "user", "content": "新问题"}
+        messages = [{"role": "system", "content": [block]}, user]
+        marked = cache_system_prefix(messages)
+        assert marked[0]["content"] == [{**block, "cache_control": {"type": "ephemeral"}}]
+        assert marked[1] is user and "cache_control" not in block
+        assert cache_system_prefix(marked) is marked
+        assert cache_system_prefix([user]) == [user]
+        assert cache_system_prefix([]) == []
+
+    @pytest.mark.parametrize(("api_type", "enabled", "types", "expected"), [
+        ("openai", True, ["chat"], 1),
+        ("openai", False, ["chat"], 0),
+        ("openai", True, ["embedding"], 0),
+        ("anthropic", True, ["chat"], 0),
+    ])
+    async def test_marker_only_on_declared_chat_endpoint(self, monkeypatch, api_type, enabled, types, expected):
+        client = LLMClient(LLMClientConfig(model="dummy", api_type=api_type,
+                                          cache_system_prompt=enabled, model_types=types))
+        send = AsyncMock(return_value="ok")
+        monkeypatch.setattr(litellm, "acompletion", send)
+        original = [{"role": "system", "content": "固定"}, {"role": "system", "content": "前缀"},
+                    {"role": "user", "content": "当前提问"}]
+        args = client._build_kwargs(original, None, _tools(), None, stream=True)
+        await client._start_completion(args)
+        wire = send.await_args.kwargs["messages"]
+        assert count_breakpoints(wire) == expected
+        if expected:
+            assert wire[0]["content"] == [{"type": "text", "text": "固定\n\n前缀",
+                                           "cache_control": {"type": "ephemeral"}}]
+            assert send.await_args.kwargs["tools"] == _tools()
+        assert wire[-1] == original[-1] and count_breakpoints(original) == 0
+        if api_type == "openai" and types == ["chat"]:
+            response_args = client._build_responses_kwargs(original, None, None, None)
+            assert "cache_control" not in str(response_args)
+
+    async def test_explicit_rejection_restores_original_and_relearns_on_model_change(self, monkeypatch):
+        client = _openai_client()
+        client.update_config(cache_system_prompt=True)
+        refusal = litellm.BadRequestError("unsupported cache_control", model="demo", llm_provider="openai")
+        send = AsyncMock(side_effect=[refusal, "ok", "ok", "ok"])
+        monkeypatch.setattr(litellm, "acompletion", send)
+        messages = [{"role": "system", "content": "静态文本"}, {"role": "user", "content": "问"}]
+        for model in ("", "", "changed"):
+            if model:
+                client.update_config(model=model)
+            assert await client._start_completion(client._build_kwargs(messages)) == "ok"
+        attempts = [call.kwargs["messages"] for call in send.await_args_list]
+        assert [count_breakpoints(batch) for batch in attempts] == [1, 0, 0, 1]
+        assert attempts[1] == attempts[2] == messages
+
+    async def test_other_errors_do_not_retry_or_disable_cache(self, monkeypatch):
+        client = _openai_client()
+        client.update_config(cache_system_prompt=True)
+        error = litellm.BadRequestError("invalid input", model="demo", llm_provider="openai")
+        send = AsyncMock(side_effect=error)
+        monkeypatch.setattr(litellm, "acompletion", send)
+        with pytest.raises(litellm.BadRequestError):
+            await client._start_completion(client._build_kwargs([{"role": "system", "content": "说明"}]))
+        send.assert_awaited_once()
+        assert not client.get_runtime_issues()
 
 
 class TestClientToolsBreakpoint:

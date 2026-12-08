@@ -191,6 +191,7 @@ class LLMClient(BaseEntity):
         self._learned_output_cap: Optional[int] = None
         # 从端点 400 报错中学习到的「不支持强制 tool_choice」（本次运行内有效）
         self._learned_no_forced_tool_choice: bool = False
+        self._learned_no_system_cache = False
         # 从端点 400 报错中学习到的「本端点不接受的参数」集合（本次运行内有效）
         self._learned_dropped_params: Set[str] = set()
         # chat_completions 不支持的内置工具类型已告警标记（每客户端只告警一次）
@@ -400,11 +401,16 @@ class LLMClient(BaseEntity):
     async def _start_completion(self, kwargs: Dict[str, Any], request_observer: RequestObservation | None = None) -> Any:
         """发起 litellm.acompletion：端点报错自适应学习后重试。
 
-        三类可学习报错：强制 tool_choice 被拒（降级 auto）、max_tokens
-        超限（解析端点上限并钳制）、temperature/top_p 被拒（移除）。
+        端点明确拒绝缓存标记时恢复原消息。另可学习强制 tool_choice、
+        max_tokens 上限和采样参数限制。
         学习结果本次运行内缓存，同模型后续请求直接规避，实现新模型零配置
         自适应。每类修复各自收敛，循环不会无限重试。
         """
+        original = kwargs.get("messages")
+        if (original and self.config.cache_system_prompt and not self._learned_no_system_cache
+                and self.config.api_type == API_TYPE_OPENAI and self.config.has_type(ModelType.CHAT)):
+            from agent.llm.prompt_cache import cache_system_prefix
+            kwargs["messages"] = cache_system_prefix(original)
         while True:
             try:
                 if request_observer is not None:
@@ -415,6 +421,12 @@ class LLMClient(BaseEntity):
                 with model_network(self._get_http_client()):
                     return await litellm.acompletion(**kwargs)
             except Exception as exc:
+                if (kwargs.get("messages") is not original and getattr(exc, "status_code", None) in (400, 422)
+                        and "cache_control" in str(exc).lower()):
+                    kwargs["messages"] = original
+                    self._learned_no_system_cache = True
+                    info(f"LLMClient [{self.config.name}] 端点拒绝 cache_control，已恢复原消息并重试", tag="模型")
+                    continue
                 if self._learn_tool_choice_rejection(exc, kwargs):
                     kwargs["tool_choice"] = "auto"
                     continue
@@ -639,6 +651,8 @@ class LLMClient(BaseEntity):
         update_model_config 将修复固化为持久配置，避免重启后重踩。
         """
         issues: List[str] = []
+        if self._learned_no_system_cache:
+            issues.append("端点拒绝 cache_control，已停用系统提示词显式缓存（可关闭 cache_system_prompt）")
         if self._learned_no_forced_tool_choice:
             issues.append(
                 "端点拒绝强制 tool_choice（已降级为 auto，"
@@ -1516,6 +1530,7 @@ class LLMClient(BaseEntity):
         # 强制 tool_choice 不支持、参数拒收、Responses 回退）不应继续钳制新配置
         self._learned_output_cap = None
         self._learned_no_forced_tool_choice = False
+        self._learned_no_system_cache = False
         self._learned_dropped_params.clear()
         self._responses_native_blocked = False
         info(f"LLMClient [{self.config.name}] 配置已更新", tag="模型")

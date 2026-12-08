@@ -390,6 +390,8 @@
   "editorCapabilities": "Model capabilities",
   "editorCapabilitiesHint": "Match vision, tools and thinking to what the provider supports.",
   "editorAdvanced": "Advanced request settings",
+  "cacheSystemPrompt": "Cache the system prompt explicitly",
+  "cacheSystemPromptHint": "Enable only for Chat Completions endpoints that support cache_control. Reuses the system prompt and tool definitions. Cache writes may cost extra.",
   "editorAdvancedHint": "Sampling, built-in tools and custom JSON parameters",
   "remoteOptionalHint": "Enter a model ID directly, or use the button to fetch the provider's list.",
   "remoteOptionalFailed": "The remote list is unavailable. You can still edit and save this model.",

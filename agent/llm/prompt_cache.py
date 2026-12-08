@@ -1,8 +1,12 @@
-"""Anthropic Prompt Caching 断点设施 — 请求装饰的唯一权威。
+"""供应商提示词缓存断点。
+
+模型可见：原始文本、工具与消息顺序不变，声明支持的端点在发送副本上接收缓存标记。
+Token 影响：不增加提示正文，显式缓存可能产生首写费用。
+缓存影响：兼容 Chat Completions 只标记合并后的系统前缀，Anthropic 使用分层断点。
 
 架构纪律：
 
-- **唯一装饰点**：`decorate_request` 在发送边界（llm_invoker）调用，
+- Anthropic 的 `decorate_messages` 在发送边界（llm_invoker）调用，
   管线/think_loop/内容构建侧只负责 `_layer` 标签，谁都不写 cache_control
 - 断点只打在发送副本上（copy-on-write），持久化数据与共享上下文永不被改写
 - 跨供应商回退由 llm_manager 用 `strip_cache_control_copy` 适配
@@ -102,6 +106,25 @@ def session_cache_key() -> str:
 def is_tools_breakpoint_enabled() -> bool:
     """wire tools 数组末尾断点开关（整个工具 schema 前缀进缓存）。"""
     return get_config_bool("prompt_cache_tools_breakpoint", True)
+
+
+def cache_system_prefix(messages: list[dict]) -> list[dict]:
+    """在已合并的 Chat Completions 系统消息末尾标记一个缓存断点，保留调用方已有的断点。"""
+    if not messages or messages[0].get("role") != "system":
+        return messages
+    system = messages[0]
+    content = system.get("content")
+    if not content or count_breakpoints(messages):
+        return messages
+    parts: list[dict[str, Any]]
+    if isinstance(content, str):
+        parts = [{"type": "text", "text": content}]
+    elif isinstance(content, list) and isinstance(content[-1], dict) and content[-1].get("type") == "text":
+        parts = content.copy()
+    else:
+        return messages
+    parts[-1] = {**parts[-1], "cache_control": {"type": "ephemeral"}}
+    return [{**system, "content": parts}, *messages[1:]]
 
 
 def is_anthropic_wire(model: str, api_type: str) -> bool:

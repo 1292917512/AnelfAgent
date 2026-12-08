@@ -8,7 +8,7 @@
 LLM 前缀缓存命中率是本项目的核心成本/性能指标。缓存工程分三层责任，排查时**先定位层再下结论**，
 不要默认「缓存崩了」：
 
-1. **客户端字节稳定性**（完全可控）：变动率排序组装 + tools 冻结 + 摘要窗口 + 单一装饰点。验证 =
+1. **客户端字节稳定性**（完全可控）：变动率排序组装 + tools 冻结 + 摘要窗口 + 发送边界装饰。验证 =
    快照 section 哈希 diff + **PrefixGuard 运行时哈希链**（records.jsonl 的 `prefix_drift` 字段定位
    首个断裂消息）
 2. **供应商缓存行为**（不可控）：缓存传播、驱逐、节点亲和。`prefix_stable=True` 只说明捕获的
@@ -18,6 +18,22 @@ LLM 前缀缓存命中率是本项目的核心成本/性能指标。缓存工程
    ——清空该 scope 全部基线，并在 120s 窗口内让快照记录携带 `legal_break`
 3. **统计与展示口径**：同次调用关联 / kind 分桶 / unobservable / 单次钳制率平均；缓存命中率使用
    归一化的 `cache_read / total_input_tokens`，不把不同供应商是否把缓存读写计入 prompt 的口径混算
+
+### 兼容端点的显式缓存
+
+模型配置 → 高级请求参数 → **显式缓存系统提示词** 对应模型字段 `cache_system_prompt`，默认关闭。
+仅在供应商明确支持 Chat Completions 消息内容块的 `cache_control` 扩展时开启。
+例如[百炼的显式缓存](https://help.aliyun.com/zh/model-studio/explicit-cache-guide)与隐式缓存互斥，
+写入可能额外计费。连续使用相同系统提示和工具目录更适合开启。切换模型或网关后须重新确认支持情况。
+
+实际走 OpenAI 兼容 Chat Completions 时，客户端在合并后的首条系统消息末尾添加一个
+`ephemeral` 标记。工具定义由端点纳入前缀，工具数组、用户消息和动态尾部不添加标记。
+没有系统消息或已有断点时保持原样。Responses 不使用此扩展，Anthropic 沿用原分层策略。
+端点返回 400 或 422 并明确指出 `cache_control` 时，以原消息重试一次并在当前客户端停用该扩展。
+应用新的连接或模型请求设置后可重新尝试。
+
+核对时比较同一模型连续请求的 `request_attempts` 与真实输入量。`prompt_tokens_details` 内的
+`cache_creation_input_tokens` 和 `cache_write_tokens` 按同一写入量处理，不能叠加，也不计入读取命中率。
 
 ### 快照与响应关联
 

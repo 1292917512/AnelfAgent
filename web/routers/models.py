@@ -248,6 +248,7 @@ class CreateModelReq(BaseModel):
         description="思考下发契约（供应商无关）：param 目标字段 / map 档位映射 / on 开启值 / off 关闭值；空对象跟随模型默认行为",
     )
     chat_protocol: ChatProtocolValue = "chat_completions"
+    cache_system_prompt: bool = False
     builtin_tools: List[Any] = Field(
         default_factory=list,
         description="供应商内置工具声明（服务端执行，如 web_search/code_interpreter）；与本地同名工具冲突时内置优先",
@@ -585,6 +586,7 @@ class UpdateModelReq(BaseModel):
     reply_reasoning_auto_rounds: int | None = Field(default=None, strict=True, ge=1)
     thinking: Optional[Dict[str, Any]] = None
     chat_protocol: Optional[ChatProtocolValue] = None
+    cache_system_prompt: bool | None = None
     builtin_tools: Optional[List[Any]] = None
     request_params: Optional[RequestParams] = None
     extra_body: Optional[Dict[str, Any]] = None

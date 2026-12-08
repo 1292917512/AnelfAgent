@@ -163,6 +163,7 @@ class TestAPISchemaMatrix:
             "vision_format": "both",
             "supports_reasoning": False,
             "chat_protocol": "auto",
+            "cache_system_prompt": True,
             "request_params": {"service_tier": "auto"},
             "extra_body": {"foo": "bar"},
         })
@@ -296,6 +297,7 @@ class TestHTTPRoundtrip:
             "vision_format": "base64",
             "supports_reasoning": False,
             "chat_protocol": "auto",
+            "cache_system_prompt": True,
             "request_params": {"service_tier": "auto"},
             "extra_body": {"demo": True},
         })
@@ -306,6 +308,8 @@ class TestHTTPRoundtrip:
         assert r.status_code == 200, r.text
         body = r.json()
         assert body["chat_protocol"] == "auto"
+        assert body["cache_system_prompt"] is True
+        assert json.loads(llm_cfg.read_text("utf-8"))["providers"][0]["models"][0]["cache_system_prompt"] is True
         assert body["request_params"] == {"service_tier": "auto"}
         assert body["extra_body"] == {"demo": True}
         assert body["temperature"] == 0.5
@@ -315,6 +319,7 @@ class TestHTTPRoundtrip:
         # 更新协议与参数
         r = client.put("/api/models/probe_model", json={
             "chat_protocol": "responses",
+            "cache_system_prompt": False,
             "temperature": 0.2,
             "request_params": {"api_version": "2025-01-01"},
             "extra_body": {"n": 1},
@@ -322,6 +327,7 @@ class TestHTTPRoundtrip:
         assert r.status_code == 200, r.text
         body = client.get("/api/models/probe_model").json()
         assert body["chat_protocol"] == "responses"
+        assert not body.get("cache_system_prompt")
         assert body["temperature"] == 0.2
         assert body["request_params"] == {"api_version": "2025-01-01"}
         assert body["extra_body"] == {"n": 1}

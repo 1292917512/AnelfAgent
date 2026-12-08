@@ -51,6 +51,10 @@ export function SnapshotDetail({ snapshot }: SnapshotDetailProps) {
                 </p>
                 <p className="text-[10px] text-muted mt-0.5">{t("cache.callReadTokens")}</p>
               </div>
+              {call && !unobs && call.cache_creation_input_tokens > 0 && <div>
+                <p className="text-sm font-bold text-heading font-mono">{call.cache_creation_input_tokens.toLocaleString()}</p>
+                <p className="text-[10px] text-muted mt-0.5">{t("cache.callWrittenTokens")}</p>
+              </div>}
               <div>
                 <p className="text-sm font-bold text-heading font-mono">
                   {allUnobs ? "—" : snapshot.cache.recent.sample_count > 0

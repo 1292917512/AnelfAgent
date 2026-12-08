@@ -64,6 +64,6 @@ export function ModelEditorFields({ provider, model, editor }: { provider: Provi
       </div>
     </section>
     <ModelCapabilitiesSection model={model} editor={editor} />
-    <ModelRequestSettings editor={editor} />
+    <ModelRequestSettings editor={editor} apiType={provider.api_type} />
   </div>;
 }

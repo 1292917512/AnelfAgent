@@ -390,6 +390,8 @@
   "editorCapabilities": "模型能力",
   "editorCapabilitiesHint": "按供应商实际支持情况配置视觉、工具与思考能力。",
   "editorAdvanced": "高级请求参数",
+  "cacheSystemPrompt": "显式缓存系统提示词",
+  "cacheSystemPromptHint": "仅在 Chat Completions 端点支持 cache_control 时开启。复用系统提示词和工具定义，首次写入可能额外计费。",
   "editorAdvancedHint": "采样、内置工具与自定义 JSON 参数",
   "remoteOptionalHint": "可直接输入模型标识；右侧按钮用于按需获取供应商列表。",
   "remoteOptionalFailed": "暂时无法获取远端列表，仍可手动编辑并保存模型。",

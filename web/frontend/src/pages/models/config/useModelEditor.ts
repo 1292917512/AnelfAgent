@@ -21,6 +21,7 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
     temperature: model.temperature,
     top_p: model.top_p ?? null,
     chat_protocol: model.chat_protocol ?? "chat_completions",
+    cache_system_prompt: model.cache_system_prompt ?? false,
     supports_vision: model.supports_vision,
     supports_video: model.supports_video,
     vision_format: model.vision_format,

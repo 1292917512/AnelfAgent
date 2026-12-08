@@ -437,7 +437,8 @@ class WorkspaceActivityService:
                          duration_ms=payload.get("duration_ms", 0), ttft_ms=payload.get("ttft_ms"))
             usage = payload.get("usage") or {}
             model["usage"] = {key: usage[key] for key in (
-                "total_input_tokens", "completion_tokens", "cache_read_input_tokens", "cache_observable",
+                "total_input_tokens", "completion_tokens", "cache_read_input_tokens",
+                "cache_creation_input_tokens", "cache_observable",
             ) if key in usage}
         for kind, field in (() if payload.get("purpose") == "compress" else (("thinking", "reasoning_content"), ("text", "content"))):
             content = str(payload.get(field) or "")

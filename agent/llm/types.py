@@ -85,9 +85,11 @@ _CACHE_READ_PATHS: tuple[str, ...] = (
     "prompt_tokens_details.cached_tokens",  # OpenAI Chat Completions
     "input_tokens_details.cached_tokens",   # OpenAI Responses 协议
 )
-_CACHE_CREATION_PATHS: tuple[str, ...] = (
-    "cache_creation_input_tokens",          # Anthropic Messages 协议（显式缓存写入）
+_CHAT_CACHE_WRITE_PATHS = (
+    "prompt_tokens_details.cache_creation_input_tokens",  # Chat Completions 显式缓存
+    "prompt_tokens_details.cache_write_tokens",     # 同一写入量的别名，不相加
 )
+_CACHE_CREATION_PATHS = ("cache_creation_input_tokens", *_CHAT_CACHE_WRITE_PATHS)
 
 
 def cache_tokens_from_usage(usage: Any) -> tuple[int, int]:
@@ -139,7 +141,9 @@ def usage_prompt_includes_cache(usage: Any) -> bool:
     """
     if not usage:
         return True
-    if _dig_present(usage, "prompt_tokens_details.cached_tokens"):
+    if _dig_present(usage, "prompt_tokens_details.cached_tokens") or any(
+        _dig_present(usage, path) for path in _CHAT_CACHE_WRITE_PATHS
+    ):
         return True
     if _dig_present(usage, "input_tokens_details.cached_tokens"):
         return True
@@ -177,7 +181,7 @@ class UsageInfo:
     total_tokens: int = 0
     # 供应商侧 prompt 缓存命中量（Anthropic 直出；OpenAI cached_tokens 映射到此）
     cache_read_input_tokens: int = 0
-    # 供应商侧缓存写入量（仅 Anthropic 等显式缓存协议提供）
+    # 供应商侧显式缓存写入量
     cache_creation_input_tokens: int = 0
     # 端点是否回报缓存统计字段（False = 不可观测，展示"—"而非谎报 0%；
     # 由流式旁路按原始 chunk 字段存在性动态判定，替代供应商名静态登记）

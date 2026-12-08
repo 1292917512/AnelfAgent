@@ -384,10 +384,15 @@ test("model editor offers only verified effort levels and saves the Jev preferen
   const rounds = editor.getByRole("spinbutton", { name: "Automatic rounds per reply" });
   await expect(rounds).toHaveValue("5");
   await rounds.fill("2");
+  await editor.getByRole("button", { name: /Advanced request settings/ }).click();
+  const cache = editor.getByRole("switch", { name: "Cache the system prompt explicitly" });
+  await expect(cache).not.toBeChecked();
+  await cache.click();
   const request = page.waitForRequest((req) => req.url().endsWith("/models/config/model?model_id=demo-model") && req.method() === "PUT");
   await editor.getByRole("button", { name: "Save", exact: true }).click();
   const body = (await request).postDataJSON();
-  expect(body).toMatchObject({ reasoning_effort: "low", reply_reasoning_auto: true, reply_reasoning_auto_rounds: 2 });
+  expect(body).toMatchObject({ reasoning_effort: "low", reply_reasoning_auto: true, reply_reasoning_auto_rounds: 2,
+    cache_system_prompt: true });
   expect(body).not.toHaveProperty("thinking");
 });
 
@@ -416,6 +421,7 @@ test("GLM editing preserves its contract without depending on remote discovery",
   await dialog.getByRole("button", { name: "Fetch remote models", exact: true }).click();
   await expect(dialog.getByText("The remote list is unavailable. You can still edit and save this model.")).toBeVisible();
   await dialog.getByRole("button", { name: /Advanced request settings/ }).click();
+  await expect(dialog.getByRole("switch", { name: "Cache the system prompt explicitly" })).toHaveCount(0);
   await dialog.getByLabel("top_p", { exact: true }).fill("2");
   await dialog.getByRole("button", { name: "Save", exact: true }).click();
   await expect(dialog.getByRole("alert")).toContainText("top_p must be between 0 and 1");
