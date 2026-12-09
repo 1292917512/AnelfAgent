@@ -111,7 +111,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
     follow_evidence = False
     confirm_probe = False
     focus: LookupFocus | None = None
-    started = time.monotonic()
+    started = time.perf_counter()
     async with hook_execution("memory.route", "context_prepare", HookMode.SYNC, scope=scope) as run:
         task = "召回与回复思考分级" if reply_effort is not None else "自动召回分级"
         record = HookJudgment(uuid4().hex, "Jev", task, time.time(), threshold, model=config.model)
@@ -194,7 +194,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
             cause = f"{exc.cause.value}：{sanitize_text(str(exc))[:160]}" if isinstance(exc, JudgmentError) else type(exc).__name__
             record.status, record.reason = "fallback", f"判断不可用（{cause}），保留深入召回"
         finally:
-            record.duration_ms = round((time.monotonic() - started) * 1000)
+            record.duration_ms = round((time.perf_counter() - started) * 1000)
             run.detail = record.reason
     if not can_adapt_recall(scope):
         return current_recall_policy(scope), ""

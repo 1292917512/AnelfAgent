@@ -268,9 +268,12 @@ async def test_reply_clock_covers_jev_and_finishes_on_all_paths(monkeypatch, out
                                                         clear_dynamic_tools=Mock()))
     mind.reply_reasoning = ReplyReasoning(mind.pfc)
     starts, finishes, hooks = [], [], []
+    judgment_clock = Mock(return_value=0.0)
+    monkeypatch.setattr(routing, "time", SimpleNamespace(time=routing.time.time, perf_counter=judgment_clock))
+
     async def invoke(_state, questions, **_kwargs):
         assert "reply_effort" in questions and starts and not finishes
-        await asyncio.sleep(.012)
+        judgment_clock.return_value = 0.012
         if outcome == "timeout":
             raise TimeoutError
         if outcome == "cancel":
@@ -310,5 +313,5 @@ async def test_reply_clock_covers_jev_and_finishes_on_all_paths(monkeypatch, out
     assert starts[0]["message_id"] == "request-7"
     assert len(finishes) == 1 and finishes[0]["turn_id"] == starts[0]["turn_id"]
     assert finishes[0]["status"] == ("cancelled" if outcome == "cancel" else "completed")
-    assert hooks[-1]["judgments"][0]["duration_ms"] >= 10
+    assert hooks[-1]["judgments"][0]["duration_ms"] == 12
     assert hooks[-1]["status"] != "running"
