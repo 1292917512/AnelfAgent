@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.manager import pid_alive
+from app.migration_config import relocate_project_config
 from app.migration_copy import CopyCheckpoint
 from app.migration_links import Link, create_link, environment_links, plan_link, restore_links
 from app.migration_windows import check_move_access
@@ -126,15 +127,15 @@ def _remove_tree(root: Path) -> None:
         shutil.rmtree(root, onerror=lambda function, name, exc_info: writable(function, name, exc_info[1]))
 
 
-def _preferences(data: Path, target: Path) -> None:
+def _preferences(data: Path, source: Path, target: Path, token: str) -> None:
     file = data / "bootstrap.json"
     value = json.loads(file.read_text("utf-8")) if file.exists() else {}
     value.update(root=str(target), configured=False, projectChoice="existing")
     write_json(file, value)
     file = data / "projects.json"
     entries = json.loads(file.read_text("utf-8")) if file.exists() else []
-    entries = [entry for entry in entries if Path(entry["root"]).resolve() != target]
-    entries.append({"root": str(target), "realRoot": str(target), "owned": False, "id": uuid.uuid4().hex})
+    entries = [entry for entry in entries if Path(entry["root"]).resolve() not in (source, target)]
+    entries.append({"root": str(target), "realRoot": str(target), "owned": False, "id": token})
     write_json(file, entries)
 
 
@@ -180,7 +181,8 @@ def recover(data: Path) -> str | None:
         _prepare_target(target, source, token, record.get("links"))
         published = True
     if published:
-        _preferences(data, target)
+        relocate_project_config(source, target, record.get("config_dir", "config"), record.get("data_dir", ""))
+        _preferences(data, source, target, token)
         if backup.exists():
             _remove_tree(backup)
         (data / f".anelf-transfer-{token}.sqlite3").unlink(missing_ok=True)
@@ -255,7 +257,9 @@ def migrate(source: Path, target: Path, data: Path, report: Report, cancel: Path
     staging, backup = target.parent / f".anelf-transfer-{token}", source.parent / f".anelf-original-{token}"
     journal = data / "migration.json"
     record: dict[str, Any] = {"id": token, "source": str(source), "target": str(target),
-                              "staging": str(staging), "backup": str(backup), "mode": "copy"}
+                              "staging": str(staging), "backup": str(backup), "mode": "copy",
+                              "config_dir": os.environ.get("ANELF_CONFIG_DIR") or "config",
+                              "data_dir": os.environ.get("ANELF_DATA_DIR", "")}
     resuming = journal.exists()
     if resuming:
         record = json.loads(journal.read_text("utf-8"))

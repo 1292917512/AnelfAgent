@@ -1,7 +1,7 @@
 {
   "name": "anelf-launcher",
   "productName": "AnelfAgent",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "AnelfAgent environment installer and local runtime manager",
   "private": true,
   "license": "MIT",

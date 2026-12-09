@@ -46,15 +46,17 @@ class HostLock:
             file.close()
 
 
-def write_json(path: Path, value: Any) -> None:
+def write_json(path: Path, value: Any, *, indent: int | None = None, mode: int | None = None) -> None:
     """同目录原子替换；有界等待短暂读句柄占用，失败仍保留完整旧值。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".host-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump(value, file, ensure_ascii=False)
+            json.dump(value, file, ensure_ascii=False, indent=indent)
             file.flush()
             os.fsync(file.fileno())
+        if mode is not None and os.name != "nt":
+            os.chmod(temporary, mode)
         for delay in (0.01, 0.02, 0.04, 0.08, 0.16, None):
             try:
                 os.replace(temporary, path)

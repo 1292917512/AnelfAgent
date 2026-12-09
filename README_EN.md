@@ -1,6 +1,6 @@
 # AnelfAgent
 
-**v0.4.0** · A personally maintained, self-hosted runtime for autonomous AI
+**v0.4.1** · A personally maintained, self-hosted runtime for autonomous AI
 
 **Continuous Memory · Cross-Channel Presence · Proactive Work · Growing Skills · AI Self-Maintenance · Module Hot Reload**
 

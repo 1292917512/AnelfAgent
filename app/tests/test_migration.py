@@ -76,6 +76,69 @@ def test_move_preserves_git_data_and_environment_backup(
     assert not (data / "migration.json").exists()
 
 
+@pytest.mark.parametrize("cross", [False, True])
+def test_move_relocates_project_storage_without_rewriting_external_paths_or_user_content(
+    checkout: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, cross: bool,
+) -> None:
+    source, target, data = checkout
+    if cross:
+        cross_device(monkeypatch, source, target)
+    config = source / "config"
+    custom = source / "settings"
+    custom.mkdir()
+    monkeypatch.setenv("ANELF_CONFIG_DIR", "settings")
+    monkeypatch.delenv("ANELF_DATA_DIR", raising=False)
+    internal = source / "project data"
+    external = source.with_name(source.name + "-external") / "memory.db"
+    template = "${MY_WORKSPACE}"
+    (config / "cognee.json").write_text(json.dumps({
+        "data_root": str(internal / "cognee"), "note": str(source),
+    }), "utf-8")
+    (custom / "app_config.json").write_text(json.dumps({
+        "data_root": str(internal), "workspace_root": template, "personas_dir": "config/personas",
+    }), "utf-8")
+    (custom / "storage_volumes.json").write_text(json.dumps({"volumes": {
+        "memory": {"backend": "local", "path": str(internal / "memory.db")},
+        "external": {"path": str(external)}, "remote": {"backend": "remote", "path": str(source)},
+    }}), "utf-8")
+    (custom / "pending-migration.json").write_text(json.dumps({
+        "source": str(internal / "old"), "target": str(external), "files": ["original.txt"],
+    }), "utf-8")
+    backups = internal / "backups/volumes"
+    backups.mkdir(parents=True)
+    (backups / ".pending-restore.json").write_text(json.dumps({
+        "entries": [{"staged_path": str(backups / "staged.db"), "sha256": "unchanged"}],
+    }), "utf-8")
+    custom_content = json.dumps({"data_root": str(internal)}, indent=4).encode()
+    (config / "plugin.json").write_bytes(custom_content)
+    external_config = json.dumps({"data_root": str(external)}, indent=4).encode()
+    (custom / "cognee.json").write_bytes(external_config)
+
+    migrate(source, target, data, lambda *_: None, data / "cancel")
+
+    moved = target / "project data"
+    assert json.loads((target / "config/cognee.json").read_text("utf-8")) == {
+        "data_root": str(moved / "cognee"), "note": str(source),
+    }
+    assert json.loads((target / "settings/app_config.json").read_text("utf-8")) == {
+        "data_root": str(moved), "workspace_root": template, "personas_dir": "config/personas",
+    }
+    volumes = json.loads((target / "settings/storage_volumes.json").read_text("utf-8"))["volumes"]
+    assert volumes == {
+        "memory": {"backend": "local", "path": str(moved / "memory.db")},
+        "external": {"path": str(external)}, "remote": {"backend": "remote", "path": str(source)},
+    }
+    assert json.loads((target / "settings/pending-migration.json").read_text("utf-8")) == {
+        "source": str(moved / "old"), "target": str(external), "files": ["original.txt"],
+    }
+    moved_backups = moved / "backups/volumes"
+    assert json.loads((moved_backups / ".pending-restore.json").read_text("utf-8")) == {
+        "entries": [{"staged_path": str(moved_backups / "staged.db"), "sha256": "unchanged"}],
+    }
+    assert (target / "config/plugin.json").read_bytes() == custom_content
+    assert (target / "settings/cognee.json").read_bytes() == external_config
+
+
 def test_cancel_cross_volume_and_reject_live_or_locked_checkout(
     checkout: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -161,6 +224,49 @@ def test_recover_fast_move_between_rename_and_metadata(checkout: tuple[Path, Pat
     assert not (data / "migration.json").exists()
 
 
+def test_recover_partial_config_update_before_retiring_source(
+    checkout: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, target, data = checkout
+    cross_device(monkeypatch, source, target)
+    monkeypatch.setenv("ANELF_CONFIG_DIR", "custom")
+    config = json.dumps({"data_root": str(source / "memory")})
+    (source / "config/cognee.json").write_text(config, "utf-8")
+    (source / "custom").mkdir()
+    (source / "custom/cognee.json").write_text(config, "utf-8")
+    data.mkdir(parents=True)
+    other = {"root": str(source.with_name("other")), "owned": False, "id": "other"}
+    (data / "projects.json").write_text(json.dumps([other, {"root": str(source), "owned": False, "id": "old"}]))
+    replace = os.replace
+
+    def interrupt(old: str | Path, new: str | Path) -> None:
+        if new == target / "custom/cognee.json":
+            raise OSError("Interrupted while publishing config")
+        replace(old, new)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="Interrupted"):
+            migrate(source, target, data, lambda *_: None, data / "cancel")
+    record = json.loads((data / "migration.json").read_text("utf-8"))
+    backup = Path(record["backup"])
+    assert (backup / "config/cognee.json").read_text("utf-8") == config
+    assert not (data / "bootstrap.json").exists()
+    moved = target / "config/cognee.json"
+    inode = moved.stat().st_ino
+    assert json.loads(moved.read_text("utf-8")) == {"data_root": str(target / "memory")}
+    assert (target / "custom/cognee.json").read_text("utf-8") == config
+
+    monkeypatch.delenv("ANELF_CONFIG_DIR")
+    assert recover(data) == str(target)
+    assert moved.stat().st_ino == inode
+    assert (target / "custom/cognee.json").read_bytes() == moved.read_bytes()
+    assert not backup.exists() and not (data / "migration.json").exists()
+    assert json.loads((data / "projects.json").read_text("utf-8")) == [
+        other, {"root": str(target), "realRoot": str(target), "owned": False, "id": record["id"]},
+    ]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symbolic links do not require developer mode")
 @pytest.mark.parametrize("cross", [False, True])
 def test_move_preserves_internal_and_external_link_targets(
@@ -235,6 +341,9 @@ def test_windows_junctions_preserve_internal_packages_and_external_data(
     external = source.parent / "external-data"
     external.mkdir()
     (external / "keep.txt").write_text("external data")
+    config_bytes = json.dumps({"data_root": str(source / "memory")}, indent=4).encode()
+    (external / "cognee.json").write_bytes(config_bytes)
+    monkeypatch.setenv("ANELF_CONFIG_DIR", "external")
     _winapi.CreateJunction(str(package), str(source / "node_modules/example"))
     _winapi.CreateJunction(str(external), str(source / "external"))
     extra = source / ".venv/extra"
@@ -290,6 +399,7 @@ def test_windows_junctions_preserve_internal_packages_and_external_data(
         assert (target / "recovery-chain/index.js").read_text() == "restored dependency"
         assert not source.exists()
     assert (external / "keep.txt").read_text() == "external data"
+    assert (external / "cognee.json").read_bytes() == config_bytes
 
 
 def test_windows_link_paths_normalize_extended_drives_and_unc_shares() -> None:
