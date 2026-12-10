@@ -1,5 +1,6 @@
 """统一日志接口 - Loguru 版本（缺 loguru 时自动降级为标准库 logging）"""
 
+import codecs
 import os
 import sys
 import threading
@@ -8,7 +9,7 @@ from collections import deque
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from itertools import count
-from typing import TYPE_CHECKING, Any, Callable, Collection, Deque, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, Deque, Dict, List, Optional, TextIO
 
 if TYPE_CHECKING:
     # Record 仅在 loguru 的 __init__.pyi 存根中定义（运行时不可导入），故仅类型检查时引入
@@ -111,22 +112,12 @@ def _format_record(record: Any) -> str:
 
 
 def _coerce_utf8_stream(stream: Any) -> Any:
-    """为非 UTF-8 stdout/stderr 加 utf-8 编码包装，避免中文/非 ASCII 写日志时触发 UnicodeEncodeError。
-
-    loguru 会把字符串经 sink 写回原 stream；若 stream 编码是 ASCII，抛 'ascii' codec 错并冒泡。
-    这里用 errors='replace' 兜底（极端情况无法用 utf-8 时用 ? 替代），确保日志写不出去也不影响业务。
-    """
+    """为非 UTF-8 的日志流编码，原标准流继续持有并关闭缓冲区。"""
     enc = getattr(stream, "encoding", None)
-    if not enc or enc.lower().replace("-", "").startswith("utf"):
+    buffer = getattr(stream, "buffer", None)
+    if not enc or enc.lower().replace("-", "").startswith("utf") or buffer is None:
         return stream
-    try:
-        import io
-        raw = getattr(stream, "buffer", None) or getattr(stream, "fileno", lambda: None)()
-        if raw is None:
-            return stream
-        return io.TextIOWrapper(raw, encoding="utf-8", errors="replace", line_buffering=True)
-    except Exception:
-        return stream
+    return codecs.getwriter("utf-8")(buffer, "replace")
 
 
 def _emit_loguru(level: str, message: str, with_exc: bool) -> None:
@@ -144,15 +135,18 @@ def _emit_loguru(level: str, message: str, with_exc: bool) -> None:
             pass
 
 
-# 挂载默认 stream sink：非 launch.py 入口（未调用 set_log_level）也能正常输出日志，
-# 避免 remove() 清空内置 sink 后日志全部丢失。
-# 强制 UTF-8 编码并降级 errors='replace'，防止 stdout 默认编码为 ASCII（容器/CI/POSIX LANG=C）
-# 时中文/非 ASCII 内容触发 UnicodeEncodeError，避免日志自身的异常冒泡影响业务调用。
+def _add_queued_sink(sink: str | TextIO, **options: Any) -> int:
+    """宿主优先异步写日志，系统无法分配队列时沿用同一输出端。"""
+    try:
+        return logger.add(sink, enqueue=True, **options)
+    except OSError:
+        return logger.add(sink, enqueue=False, **options)
+
+
+# 导入时直接写流，短命子进程无需创建跨进程队列；服务启动时再启用异步输出。
 if _USE_LOGURU:
     _log_stream = _coerce_utf8_stream(_DEFAULT_LOG_STREAM)
-    # enqueue=True：日志经队列线程异步写出，高频路径（工具调用/LLM 调用/delta 事件）
-    # 不再在事件循环线程同步 write stdout
-    _stream_sink_id = logger.add(_log_stream, format=_format_record, level="DEBUG", enqueue=True)
+    _stream_sink_id = logger.add(_log_stream, format=_format_record, level="DEBUG", enqueue=False)
 
 
 def _notify_listeners(level: str, message: str, tag: Optional[str] = None) -> None:
@@ -261,7 +255,7 @@ def set_log_level(level: str) -> None:
         # 重设等级前先移除旧 stream sink，避免重复 sink 导致日志双写
         if _stream_sink_id is not None:
             logger.remove(_stream_sink_id)
-        _stream_sink_id = logger.add(_coerce_utf8_stream(_DEFAULT_LOG_STREAM), format=_format_record, level=level.upper(), enqueue=True)
+        _stream_sink_id = _add_queued_sink(_log_stream, format=_format_record, level=level.upper())
     else:
         _fallback_logger.setLevel(_STDLIB_LEVEL_MAP.get(level.upper(), _logging.INFO))
 
@@ -307,7 +301,7 @@ def enable_file_logging() -> bool:
             if _file_sink_id is not None:
                 logger.remove(_file_sink_id)
 
-            _file_sink_id = logger.add(
+            _file_sink_id = _add_queued_sink(
                 _FILE_PATH,
                 format=_file_format,
                 level="DEBUG",
@@ -315,7 +309,6 @@ def enable_file_logging() -> bool:
                 retention="7 days",
                 compression="zip",
                 encoding="utf-8",
-                enqueue=True,
             )
         else:
             import logging as _logging

@@ -27,7 +27,7 @@ PROTOCOL_VERSION = 1
 
 
 class WorkerCrashed(RuntimeError):
-    """原生工作进程异常退出；恢复候选索引后才允许后续调用。"""
+    """工作进程异常退出或 RPC 通道中断。"""
 
 
 class CogneeProcess:
@@ -124,7 +124,7 @@ class CogneeProcess:
                 else:
                     future.set_result(response.get("result"))
             code = await self._wait_exit(process, timeout=10)
-            error: Exception = WorkerCrashed(f"Cognee 工作进程退出 (exit_code={code})；未提交批次将恢复后重试")
+            error: Exception = WorkerCrashed(f"Cognee 工作进程退出 (exit_code={code})")
         except Exception as exc:
             error = WorkerCrashed(f"Cognee 工作进程协议中断 ({type(exc).__name__})")
         for future in self._pending.values():
@@ -205,6 +205,12 @@ class CogneeProcess:
 
     async def _reap(self, process: asyncio.subprocess.Process, children: list[psutil.Process]) -> None:
         self.sample_writes()
+        readers = [task for task in (self._reader, self._stderr_reader) if task]
+        if process.stdin:
+            process.stdin.close()
+        # EOF 允许工作进程及其辅助进程释放资源；超时后仍回收整棵进程树。
+        if readers:
+            await asyncio.wait(readers, timeout=1)
         children = list({child.pid: child for child in [*children, *self._children(process.pid)]}.values())
         log(f"Cognee 回收工作进程 PID={process.pid}，辅助进程 {len(children)} 个", "DEBUG", tag="关停")
         if self._owns_group and sys.platform != "win32":
@@ -233,12 +239,10 @@ class CogneeProcess:
                     raise WorkerCrashed(f"Cognee 辅助进程未退出: {[child.pid for child in alive]}；保留所有权")
             async with asyncio.timeout(5):
                 if process.stdin:
-                    process.stdin.close()
                     try:
                         await process.stdin.wait_closed()
                     except (BrokenPipeError, ConnectionResetError):
                         pass
-                readers = [task for task in (self._reader, self._stderr_reader) if task]
                 results = await asyncio.gather(*readers, return_exceptions=True)
                 for result in results:
                     if isinstance(result, Exception):

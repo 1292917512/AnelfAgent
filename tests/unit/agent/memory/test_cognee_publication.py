@@ -219,8 +219,9 @@ async def test_rpc_detects_real_process_exit_without_terminating_host():
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
     rpc._reader = asyncio.create_task(rpc._read())
     try:
-        with pytest.raises(WorkerCrashed, match="138"):
+        with pytest.raises(WorkerCrashed, match="138") as failure:
             await rpc.call("list_datasets", timeout=10)
+        assert "批次" not in str(failure.value)
     finally:
         await rpc.stop()
 
@@ -255,22 +256,36 @@ async def test_rpc_reports_exit_while_helper_retains_stderr(tmp_path):
             await rpc.stop()
 
 
-@pytest.mark.parametrize("clean", [False, True])
-async def test_stop_reaps_helper_holding_diagnostic_pipe(tmp_path, clean):
+@pytest.mark.parametrize("clean, cooperative", [(False, False), (True, False), (False, True), (True, True)])
+async def test_stop_reaps_helper_holding_diagnostic_pipe(tmp_path, clean, cooperative):
     import psutil
 
     pidfile = tmp_path / "helper.pid"
-    script = (
-        "import subprocess,sys,time,json,os; from pathlib import Path; "
-        "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'], stdout=subprocess.DEVNULL); "
-        "ready=Path(sys.argv[1]); pending=ready.with_suffix('.tmp'); "
-        "pending.write_text(str(p.pid)); pending.replace(ready); "
-        "m=json.loads(sys.stdin.readline()); "
-        "print(json.dumps({'protocol':1,'id':m['id'],'result':None}),flush=True); os._exit(0)"
-    )
+    released = tmp_path / "released"
+    helper_code = """
+import os, sys, time
+from pathlib import Path
+ready = Path(sys.argv[1])
+pending = ready.with_suffix(".tmp")
+pending.write_text(str(os.getpid()))
+pending.replace(ready)
+if sys.argv[3] == "release":
+    sys.stdin.buffer.read()
+    Path(sys.argv[2]).touch()
+else:
+    time.sleep(60)
+"""
+    script = """
+import json, os, subprocess, sys
+helper = subprocess.Popen([sys.executable, "-c", *sys.argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+line = sys.stdin.readline()
+if line:
+    print(json.dumps({"protocol": 1, "id": json.loads(line)["id"], "result": None}), flush=True)
+os._exit(0)
+"""
     rpc = CogneeProcess()
     rpc.process = await asyncio.create_subprocess_exec(
-        sys.executable, "-u", "-c", script, str(pidfile),
+        sys.executable, "-u", "-c", script, helper_code, str(pidfile), str(released), "release" if cooperative else "linger",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         start_new_session=sys.platform != "win32",
     )
@@ -285,6 +300,7 @@ async def test_stop_reaps_helper_holding_diagnostic_pipe(tmp_path, clean):
         helper = psutil.Process(int(pidfile.read_text()))
         await asyncio.wait_for(rpc.stop(clean=clean), timeout=15)
         assert rpc.process is None and process.returncode is not None
+        assert released.exists() is cooperative
         assert not helper.is_running() or helper.status() == psutil.STATUS_ZOMBIE
         assert rpc._reader.done() and rpc._stderr_reader.done()
     finally:
