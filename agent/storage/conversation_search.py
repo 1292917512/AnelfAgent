@@ -1,6 +1,6 @@
 """对话历史检索：限定会话和时间窗口，复用精确批量向量评分。
 
-模型看到：原有出处、时间、排序和检索窗口；损坏向量不作为证据。
+模型看到：以时间与行号确定窗口；自动召回在排名前排除弃置分支和上下文已有的原文。
 Token：不增加模型调用或检索结果条数。
 缓存：仅读取原数据库，不修改历史、向量格式或提示词前缀。
 """
@@ -8,11 +8,28 @@ Token：不增加模型调用或检索结果条数。
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 
 import aiosqlite
 
 from agent.memory.memory_utils import rank_embedding_blobs
+from core.sqlite_utils import escape_like
+
+from .conversation_visibility import VISIBLE_MESSAGE
+
+
+def _history_range(scope_type: str, scope_id: str, skip_recent: int) -> tuple[str, list[str | int]]:
+    """精确跳过最近 N 行，时间相同时用入库行号确定先后。"""
+    predicate = "m.scope_type=? AND m.scope_id=? AND m.role IN ('user','assistant')"
+    params: list[str | int] = [scope_type, scope_id]
+    if skip_recent > 0:
+        predicate += """ AND (m.ts_ns,m.id) <= (
+            SELECT ts_ns,id FROM conversation_messages WHERE scope_type=? AND scope_id=?
+            ORDER BY ts_ns DESC,id DESC LIMIT 1 OFFSET ?
+        )"""
+        params.extend((scope_type, scope_id, skip_recent))
+    return predicate, params
 
 
 class ConversationSearch:
@@ -31,6 +48,8 @@ class ConversationSearch:
         skip_recent: int = 30,
         min_score: float = 0.25,
         scan_limit: int = 500,
+        visible_only: bool = False,
+        exclude_ids: frozenset[int] = frozenset(),
     ) -> list[dict]:
         """向量语义搜索历史对话（跳过最近 skip_recent 条避免与上下文窗口重叠）。
 
@@ -38,23 +57,16 @@ class ConversationSearch:
         """
         db = await self._connection()
 
-        # 计算时间截断点：第 skip_recent 条的 ts_ns
-        cutoff_cursor = await db.execute(
-            "SELECT ts_ns FROM conversation_messages "
-            "WHERE scope_type=? AND scope_id=? ORDER BY ts_ns DESC LIMIT 1 OFFSET ?",
-            (scope_type, scope_id, skip_recent),
-        )
-        cutoff_row = await cutoff_cursor.fetchone()
-        if not cutoff_row:
-            return []  # 历史消息不足 skip_recent 条，无需深度检索
-        cutoff_ts: int = cutoff_row[0]
-
-        # 加载截断点之前有 embedding 的消息（scan_limit 防止内存压力）
+        predicate, params = _history_range(scope_type, scope_id, skip_recent)
+        if visible_only:
+            predicate += f" AND {VISIBLE_MESSAGE}"
+        if exclude_ids:
+            predicate += " AND m.id NOT IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(list(exclude_ids)))
         rows_cursor = await db.execute(
-            "SELECT id, role, content, ts_ns, embedding_blob FROM conversation_messages "
-            "WHERE scope_type=? AND scope_id=? AND ts_ns<=? AND embedding_blob IS NOT NULL "
-            "AND role IN ('user','assistant') ORDER BY ts_ns DESC LIMIT ?",
-            (scope_type, scope_id, cutoff_ts, scan_limit),
+            "SELECT id, role, content, ts_ns, embedding_blob FROM conversation_messages AS m "
+            f"WHERE {predicate} AND embedding_blob IS NOT NULL ORDER BY ts_ns DESC,id DESC LIMIT ?",
+            (*params, scan_limit),
         )
         rows = list(await rows_cursor.fetchall())
         if not rows:
@@ -87,25 +99,13 @@ class ConversationSearch:
             return []
         db = await self._connection()
 
-        cutoff_cursor = await db.execute(
-            "SELECT ts_ns FROM conversation_messages "
-            "WHERE scope_type=? AND scope_id=? ORDER BY ts_ns DESC LIMIT 1 OFFSET ?",
-            (scope_type, scope_id, skip_recent),
-        )
-        cutoff_row = await cutoff_cursor.fetchone()
-        if not cutoff_row:
-            return []
-        cutoff_ts: int = cutoff_row[0]
-
-        like_clauses = " AND ".join("content LIKE ?" for _ in keywords)
-        like_params = [f"%{kw}%" for kw in keywords]
-
+        predicate, params = _history_range(scope_type, scope_id, skip_recent)
+        matches = " AND ".join("content LIKE ? ESCAPE '\\'" for _ in keywords)
+        params.extend(f"%{escape_like(kw)}%" for kw in keywords)
         rows_cursor = await db.execute(
-            f"SELECT id, role, content, ts_ns FROM conversation_messages "
-            f"WHERE scope_type=? AND scope_id=? AND ts_ns<=? "
-            f"AND role IN ('user','assistant') AND {like_clauses} "
-            f"ORDER BY ts_ns DESC LIMIT ?",
-            (scope_type, scope_id, cutoff_ts, *like_params, limit),
+            "SELECT id, role, content, ts_ns FROM conversation_messages AS m "
+            f"WHERE {predicate} AND {matches} ORDER BY ts_ns DESC,id DESC LIMIT ?",
+            (*params, limit),
         )
         rows = await rows_cursor.fetchall()
         return [

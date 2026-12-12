@@ -28,13 +28,6 @@ async def _seed(sqlite, texts, scope=_SCOPE) -> list:
     return ids
 
 
-def _dc(sqlite) -> ConversationData:
-    """最小 ConversationData 替身（_apply_redirect_folds 只用 router.sqlite）。"""
-    dc = ConversationData.__new__(ConversationData)
-    dc.router = SimpleNamespace(sqlite=sqlite)
-    return dc
-
-
 class TestFoldCRUD:
     async def test_create_list_deactivate_roundtrip(self, sqlite) -> None:
         fold_id = await sqlite.create_conversation_fold(
@@ -64,6 +57,42 @@ class TestFoldCRUD:
 
 
 class TestApplyRedirectFolds:
+    async def test_alias_fold_is_scoped_and_counts_as_one_row_before_limits(self, sqlite, monkeypatch) -> None:
+        from agent.storage.storage_router import StorageRouter
+
+        monkeypatch.setattr("agent.storage.conversation_fold.is_summary_enabled", lambda: False)
+        other = ("user", "qq:1")
+        anchor, start = await _seed(sqlite, ["u1", "u2"])
+        await _seed(sqlite, ["u3"], other)
+        _, end = await _seed(sqlite, ["u4", "a5"])
+        await sqlite.create_conversation_fold(scope_type=_SCOPE[0], scope_id=_SCOPE[1],
+            from_msg_id=anchor, to_msg_id=end, summary="改换方向", folded_count=3)
+        conv = ConversationData(StorageRouter(sqlite=sqlite), max_size=3)
+        scopes = [_SCOPE, other]
+        for current in scopes:
+            rows = await conv._fetch_window_rows(*current, scopes)
+            assert [r["content"] for r in rows[:2]] == ["u1", "u3"]
+            assert len(rows) == 3 and rows[-1]["role"] == "system" and "改换方向" in rows[-1]["content"]
+        assert await sqlite.count_after_watermarks(scopes=scopes, watermarks={}) == 3
+        batch = await sqlite.fetch_oldest_after_watermarks(scopes=scopes, watermarks={}, limit=10)
+        assert [r["content"] for r in batch] == [r["content"] for r in rows]
+        assert [r["id"] for r in await sqlite.fetch_conversation_from_id(*_SCOPE, anchor)][:2] == [anchor, start]
+
+    async def test_outer_fold_hides_inner_marker_until_restored(self, sqlite) -> None:
+        ids = await _seed(sqlite, ["u1", "a1", "u2", "a2", "u3"])
+        scope = dict(scope_type=_SCOPE[0], scope_id=_SCOPE[1])
+        await sqlite.create_conversation_fold(
+            **scope, from_msg_id=ids[1], to_msg_id=ids[3], summary="内层", folded_count=2)
+        outer = await sqlite.create_conversation_fold(
+            **scope, from_msg_id=ids[0], to_msg_id=ids[4], summary="外层", folded_count=4)
+        rows = await sqlite.fetch_conversation_after_watermarks(scopes=[_SCOPE], watermarks={}, limit=2)
+        assert [r["id"] for r in rows] == [ids[0], ids[4]]
+        assert "外层" in rows[-1]["content"] and "内层" not in str(rows)
+        await sqlite.deactivate_conversation_fold(outer)
+        rows = await sqlite.fetch_conversation_after_watermarks(scopes=[_SCOPE], watermarks={}, limit=5)
+        assert [r["id"] for r in rows] == [ids[0], ids[1], ids[3], ids[4]]
+        assert "内层" in rows[2]["content"] and "外层" not in str(rows)
+
     async def test_folded_rows_replaced_by_marker(self, sqlite) -> None:
         ids = await _seed(sqlite, ["u1", "a1", "u2", "a2", "u3", "a3"])
         await sqlite.create_conversation_fold(
@@ -73,12 +102,11 @@ class TestApplyRedirectFolds:
         )
         rows = await sqlite.fetch_conversation_multi(
             scopes=[_SCOPE], limit=50)
-        filtered = await _dc(sqlite)._apply_redirect_folds(_SCOPE[0], _SCOPE[1], rows)
 
-        contents = [r["content"] for r in filtered]
+        contents = [r["content"] for r in rows]
         assert "u2" not in contents and "a2" not in contents
         assert contents[0] == "u1" and contents[1] == "a1"
-        marker = next(r for r in filtered if r["role"] == "system")
+        marker = next(r for r in rows if r["role"] == "system")
         assert "换向折叠" in marker["content"]
         assert "2 条消息" in marker["content"]
         assert "尝试写脚本未成功" in marker["content"]
@@ -89,8 +117,7 @@ class TestApplyRedirectFolds:
     async def test_no_folds_passthrough(self, sqlite) -> None:
         await _seed(sqlite, ["u1", "a1"])
         rows = await sqlite.fetch_conversation_multi(scopes=[_SCOPE], limit=50)
-        filtered = await _dc(sqlite)._apply_redirect_folds(_SCOPE[0], _SCOPE[1], rows)
-        assert [r["content"] for r in filtered] == ["u1", "a1"]
+        assert [r["content"] for r in rows] == ["u1", "a1"]
 
     async def test_restored_fold_returns_messages(self, sqlite) -> None:
         ids = await _seed(sqlite, ["u1", "a1", "u2"])
@@ -100,8 +127,7 @@ class TestApplyRedirectFolds:
         )
         await sqlite.deactivate_conversation_fold(fold_id)
         rows = await sqlite.fetch_conversation_multi(scopes=[_SCOPE], limit=50)
-        filtered = await _dc(sqlite)._apply_redirect_folds(_SCOPE[0], _SCOPE[1], rows)
-        assert [r["content"] for r in filtered] == ["u1", "a1", "u2"]
+        assert [r["content"] for r in rows] == ["u1", "a1", "u2"]
 
 
 class TestFoldService:

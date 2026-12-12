@@ -96,6 +96,47 @@ async def test_newer_dialogue_supersedes_inflight_and_coalesces_pending(worker, 
     judge.assert_awaited_once()
 
 
+@pytest.mark.parametrize("correction", ["讨论办公室网络配置", "请查项目 alpha 的发布记录"])
+async def test_return_to_previous_topic_and_case_correction_supersede_pending_work(worker, monkeypatch, correction):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def candidates(query):
+        if "Alpha" in query:
+            entered.set()
+            await release.wait()
+        return [RecallDelta("记忆", query, "mem:1", query)]
+
+    monkeypatch.setattr(worker, "_candidates", candidates)
+    judge = AsyncMock(return_value=WorkDecision(True, "matched"))
+    monkeypatch.setattr(refresh, "assess_optional_work", judge)
+    worker.offer(dialogue("请查项目 Alpha 的发布记录"), watermark=(1, 1))
+    await asyncio.wait_for(entered.wait(), 1)
+    worker.offer(dialogue(correction), watermark=(2, 2))
+    release.set()
+    await worker.task
+    assert correction in worker.state.rendered and "Alpha" not in worker.state.rendered
+    judge.assert_awaited_once()
+
+
+async def test_superseded_result_cannot_publish_after_refresh_budget_runs_out(worker, monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def judge(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return WorkDecision(True, "matched")
+
+    monkeypatch.setattr(refresh, "get_config_int", lambda key, default: 1)
+    monkeypatch.setattr(worker, "_candidates", AsyncMock(return_value=[RecallDelta("记忆", "过期计划", "mem:1")]))
+    monkeypatch.setattr(refresh, "assess_optional_work", judge)
+    worker.offer(dialogue("讨论发布计划"), watermark=(1, 1))
+    await asyncio.wait_for(entered.wait(), 1)
+    worker.offer(dialogue("讨论办公室网络配置"), watermark=(2, 2))
+    release.set()
+    await worker.task
+    assert worker.count == 1 and not worker.state.rendered
+
+
 async def test_candidate_selection_and_manual_read_race(worker, monkeypatch):
     deltas = [RecallDelta("技能", "技能候选", "skill:deploy", "技能候选"),
               RecallDelta("记忆", "不相关事实", "mem:2", "不相关事实"),

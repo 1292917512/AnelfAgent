@@ -485,3 +485,107 @@ async def test_clipped_and_late_inputs_survive_delivery_and_restart(sqlite):
     mind.config.cross_channel_narrative_max_chars = 6000
     messages = await build_cross_channel_narrative(mind, "user_webui:1")
     assert "后来才入库" in str(messages) and "先答这条" not in str(messages)
+
+
+async def test_redirect_keeps_anchor_but_excludes_abandoned_instructions_across_channels(sqlite):
+    from agent.config import MindConfig
+    from agent.mind.cross_channel import build_cross_channel_narrative
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    mind = SimpleNamespace(config=MindConfig(), pfc=_pfc(), conversation_data=data)
+    scope = dict(scope_type="user", scope_id="webui:1#a")
+    mind.config.cross_channel_narrative_max_chars = 900
+    for text in ("保留的需求", *(f"弃置的指令 {index}" for index in range(20))):
+        await sqlite.append_conversation(**scope, role="user", content="[uid:1] " + text)
+    pending = await sqlite.pending_replies(0)
+    for row in pending:
+        mind.pfc.restore_input(row)
+    ids = [r["id"] for r in pending]
+
+    async def visible_ids():
+        live = await sqlite.fetch_live_conversation(**scope, limit=None, after_id=0)
+        notices = await build_cross_channel_narrative(mind, "user_qq:2")
+        return ([r["id"] for r in live], [m["_source"]["id"] for m in notices[1:]],
+                [r["id"] for r in await sqlite.pending_replies(0)])
+
+    assert (await visible_ids())[1][-1] == ids[-1]
+    fold = await sqlite.create_conversation_fold(
+        **scope, from_msg_id=ids[0], to_msg_id=ids[-1], summary="弃置", folded_count=len(ids) - 1)
+    assert await visible_ids() == (ids[:1], ids[:1], ids[:1])
+    assert await sqlite.deactivate_conversation_fold(fold)
+    mind.config.cross_channel_narrative_max_chars = 8000
+    assert await visible_ids() == (ids, ids, ids)
+
+
+async def test_auto_recall_ranks_unseen_evidence_before_limiting_and_preserves_raw_lookup(sqlite, monkeypatch):
+    from agent.config import MindConfig
+    from agent.judgment.gate import WorkDecision
+    from agent.memory.memory_utils import pack_embedding
+    from agent.mind.cross_channel import recall_cross_channel
+    from agent.mind.prefrontal_cortex import ChannelSnapshot, ScopeActivity
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+
+    monkeypatch.setattr("agent.mind.cross_channel.assess_optional_work", AsyncMock(return_value=WorkDecision(True, "test")))
+    pfc = _pfc()
+    pfc.channel_snapshots = {"qq": ChannelSnapshot(active_scopes={
+        "user_qq:1": ScopeActivity(time.time(), "发布方案")})}
+    texts = ["旧草案" * 150 + "最终更正为蓝色", "已知方案甲", "已知方案乙", "已取消的发布指令"]
+    db = await sqlite._get_db()
+    await db.executemany(
+        "INSERT INTO conversation_messages(scope_type,scope_id,role,content,ts_ns,embedding_blob) "
+        "VALUES ('user','qq:1','user',?,?,?)",
+        [(text, i, pack_embedding([1., (4 - i) / 10])) for i, text in enumerate(texts, 1)],
+    )
+    await db.commit()
+    rows = await sqlite.fetch_conversation(scope_type="user", scope_id="qq:1", limit=4)
+    await sqlite.create_conversation_fold(scope_type="user", scope_id="qq:1", from_msg_id=rows[2]["id"],
+                                           to_msg_id=rows[3]["id"], summary="取消", folded_count=1)
+    query = [{"role": "user", "content": r["content"], "_source": {"origin": "conversation", "id": r["id"]}}
+             for r in rows[1:3]]
+    query.append({"role": "user", "content": "请找之前发布方案的项目依据"})
+    result = await recall_cross_channel(query, "user_webui:2", config=MindConfig(), pfc=pfc,
+        conversation_data=ConversationData(StorageRouter(sqlite=sqlite)),
+        embedder=SimpleNamespace(available=True), query_vec=[1., 0.])
+    assert "最终更正为蓝色" in str(result) and all(text not in str(result) for text in texts[1:])
+    raw = await sqlite.search_conversation_vector("user", "qq:1", [1., 0.], skip_recent=0)
+    assert raw[0]["content"] == texts[3]
+
+
+async def test_evicted_notification_reads_only_targeted_rows_and_never_confirms_a_preview(sqlite, monkeypatch):
+    from agent.config import MindConfig
+    from agent.mind.cross_channel import build_cross_channel_narrative
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+
+    monkeypatch.setattr("agent.storage.sqlite_backend._LIVE_MESSAGES", 1)
+    mind = SimpleNamespace(config=MindConfig(cross_channel_narrative_max_chars=900), pfc=_pfc(),
+                           conversation_data=ConversationData(StorageRouter(sqlite=sqlite)))
+    scope = dict(scope_type="group", scope_id="qq:123")
+    for i in range(30):
+        mention = i in {0, 10}
+        body = "[uid:1][to_me:1] 请核对" + ("甲" * 5000 if i == 10 else "") if mention else "[uid:2] 闲聊"
+        await sqlite.append_conversation(**scope, role="user", content=body, trigger_mind=mention)
+    pending = await sqlite.pending_replies(0)
+    for row in pending:
+        mind.pfc.restore_input(row)
+    await sqlite.fetch_live_conversation(**scope, limit=1)
+    db = await sqlite._get_db()
+    queries: list[str] = []
+    await db.set_trace_callback(queries.append)
+    try:
+        clipped = await build_cross_channel_narrative(mind, "user_webui:1")
+    finally:
+        await db.set_trace_callback(None)
+    assert "部分省略" in str(clipped) and "闲聊" not in str(clipped)
+    assert len(clipped) == 1 and "id" not in clipped[0]["_source"]
+    reads = [s for s in queries if "conversation_messages" in s]
+    assert len(reads) == 1
+    plan = await db.execute_fetchall("EXPLAIN QUERY PLAN " + reads[0])
+    assert any("INTEGER PRIMARY KEY" in r[3] for r in plan)
+    mind.config.cross_channel_narrative_max_chars = 9000
+    notices = await build_cross_channel_narrative(mind, "user_webui:1")
+    assert [msg["_source"]["id"] for msg in notices[1:]] == [row["id"] for row in pending]
+    assert "闲聊" not in str(notices)

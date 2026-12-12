@@ -8,7 +8,6 @@ Token：查询只取近期对话，Jev 只看短证据和未见候选；无新�
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from typing import TYPE_CHECKING, Any
 
 from agent.context.observation import context_skills
@@ -40,15 +39,10 @@ class DialogueRecollection:
         self.state = deep_probe_hub.state_for(scope)
         self.task: asyncio.Task[None] | None = None
         self.pending: tuple[int, list[dict[str, Any]], str] | None = None
-        self.seen = {self._key(conversation)}
+        self.latest_input = latest_user_text(conversation)
         self.count = 0
         self.watermark: tuple[int, int] | None = None
         deep_probe_hub.record(scope, identifiers=(f"skill:{skill['name']}" for skill in context_skills(conversation)))
-
-    @staticmethod
-    def _key(conversation: list[dict[str, Any]]) -> str:
-        text = latest_user_text(conversation)
-        return hashlib.sha256(" ".join(text.split()).casefold().encode()).hexdigest()
 
     def offer(self, conversation: list[dict[str, Any]], *, watermark: tuple[int, int]) -> None:
         """在真实用户消息并入后调用；仅调度内存快照，不等待检索。"""
@@ -58,23 +52,23 @@ class DialogueRecollection:
         if watermark == self.watermark:
             return
         self.watermark = watermark
+        latest_input = latest_user_text(conversation)
+        if latest_input == self.latest_input:
+            return
+        # 回到先前的话题或只更正标识符大小写时，同样要让在途结果失效。
+        self.latest_input = latest_input
+        state.revision += 1
+        self.pending = None
         policy = current_recall_policy(self.scope)
-        if (not policy.background or policy.tags or policy.level not in {"fast", "deep"}
+        if (not latest_input or not policy.background or policy.tags or policy.level not in {"fast", "deep"}
                 or not get_config_bool("memory_probe_inject", True)
                 or not get_config_bool("memory_probe_enabled", True)):
             return
-        dialogue = dialogue_messages(conversation)
-        dialogue = [message for message in dialogue if message["role"] == "user"
-                    or (message.get("_source") or {}).get("origin") == "conversation"
-                    or message.get("_layer") == "conversation"][-6:]
-        key = self._key(dialogue)
-        if key in self.seen:
-            return
-        state.revision += 1
-        self.pending = None
         if self.count >= max(0, min(10, get_config_int("memory_dialogue_refresh_limit", 3))):
             return
-        self.seen.add(key)
+        dialogue = [message for message in dialogue_messages(conversation) if message["role"] == "user"
+                    or (message.get("_source") or {}).get("origin") == "conversation"
+                    or message.get("_layer") == "conversation"][-6:]
         latest = next((index for index in range(len(dialogue) - 1, -1, -1) if dialogue[index]["role"] == "user"), None)
         if latest is None:
             return

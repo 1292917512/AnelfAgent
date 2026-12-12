@@ -335,11 +335,10 @@ exec_context 本轮执行状态（每轮全量重建）
 - **折叠看门狗分段化**（`conversation_fold.py`）：DB 读/写段各 60s 短护栏；摘要段总护栏
   `conversation_summary_llm_timeout`（默认 900s）——超时以普通 TimeoutError 进入既有丢批路径
   推进水位线，一次失败即收敛
-- **换向折叠**（web 域会话分支）：用户从某条消息换方向，其后消息段（id 区间）装配时过滤出上下文，
-  原位插入含摘要的 system 标记（摘要走 `ModelInvoker.summarize_text`，失败降级确定性摘要）；DB 保留可
-  检索（recall 不受影响）可恢复（active=0 即回）；过滤在 `_fetch_window_rows` 统一收口
-  （装配/压缩/折叠调度计数同口径）。折叠与恢复都会原位改写 conversation 层，经
-  `ChatService` 登记 `refold` 合法断裂（PrefixGuard 不误报，快照命中率按因归因）
+- **换向折叠**只覆盖原会话中起点之后、终点及之前的行。上下文窗口与后台摘要在截取条数前
+  把该段替换为带弃置摘要的 system 标记，别名会话独立处理。实时输入、重启恢复与自动召回排除
+  该段，主动 `recall_conversation` 仍能查原文。折叠与恢复会失效该会话的实时窗口，
+  `ChatService` 同时登记 `refold` 合法前缀变更。
 
 ## 四、工具集合如何形成
 

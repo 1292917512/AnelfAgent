@@ -1,10 +1,15 @@
-"""SQLite 共用原语：结果非空契约与在线一致性备份。"""
+"""SQLite 共用原语：LIKE 转义、结果非空契约与在线一致性备份。"""
 
 from pathlib import Path
 from sqlite3 import Row
 from typing import Callable
 
 import aiosqlite
+
+
+def escape_like(value: str) -> str:
+    """转义 LIKE 模式中的通配符（%/_），防止用户输入被当作模式元字符。"""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def required_row(row: Row | None) -> Row:

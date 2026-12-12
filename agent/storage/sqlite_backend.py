@@ -14,11 +14,12 @@ import aiosqlite
 from agent.messages import build_entity_scope
 from agent.messages.media import MediaMessage
 from core.log import log
-from core.sqlite_utils import required_row
+from core.sqlite_utils import escape_like, required_row
 from core.tags import etag_all, get_time_tag, tag_label
 
 from . import conversation_maintenance
 from .conversation_search import ConversationSearch
+from .conversation_visibility import VISIBLE_MESSAGE, fetch_window, window_count
 from .profile_store import ProfileStore, init_profile_operations, profile_revision
 from .work_history import (
     WorkReceipt,
@@ -252,6 +253,11 @@ class SqliteBackend:
                 "CREATE INDEX IF NOT EXISTS idx_conversation_scope_ts "
                 "ON conversation_messages(scope_type, scope_id, ts_ns);"
             )
+            # SQLite 二级索引末尾隐含 rowid。按入库序读取时不能在它之前夹入时间列。
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversation_scope_row "
+                "ON conversation_messages(scope_type, scope_id);"
+            )
             await db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS entity_profile (
@@ -472,8 +478,8 @@ class SqliteBackend:
             while window is None:
                 generation = self._conversation_generation
                 cursor = await db.execute(
-                    "SELECT id, role, content, ts_ns FROM conversation_messages "
-                    "WHERE scope_type=? AND scope_id=? ORDER BY id DESC LIMIT ?",
+                    "SELECT id, role, content, ts_ns FROM conversation_messages AS m "
+                    f"WHERE scope_type=? AND scope_id=? AND {VISIBLE_MESSAGE} ORDER BY id DESC LIMIT ?",
                     (scope_type, scope_id, _LIVE_MESSAGES + 1),
                 )
                 records = list(reversed(list(await cursor.fetchall())))
@@ -534,14 +540,47 @@ class SqliteBackend:
             predicate += " AND role IN ('user', 'assistant', 'system')"
         db = await self._get_db()
         cursor = await db.execute(
-            "SELECT id, role, content, ts_ns FROM conversation_messages "
-            f"WHERE scope_type=? AND scope_id=?{predicate} ORDER BY {order} LIMIT ?",
+            "SELECT id, role, content, ts_ns FROM conversation_messages AS m "
+            f"WHERE scope_type=? AND scope_id=?{predicate} AND {VISIBLE_MESSAGE} ORDER BY {order} LIMIT ?",
             (scope_type, scope_id, *params, limit if limit is not None else -1),
         )
         records = list(await cursor.fetchall())
         if after_id is None:
             records.reverse()
         return [{"id": r[0], "role": r[1], "content": r[2], "ts_ns": r[3]} for r in records]
+
+    async def fetch_live_inputs(
+        self, *, scope_type: str, scope_id: str, row_ids: tuple[int, ...], max_chars: int, limit: int,
+    ) -> list[ConversationRow]:
+        """按调用方优先级读取指定输入。多留一个字符，使超长原文只能作为预览。"""
+        if not row_ids or max_chars <= 0 or limit <= 0:
+            return []
+        window = await self._conversation_window(scope_type, scope_id)
+        by_id = {row["id"]: row for row in window.rows if row["role"] == "user"}
+        result: list[ConversationRow] = []
+        remaining = max_chars
+        page_size = 16
+        for offset in range(0, len(row_ids), page_size):
+            page = row_ids[offset:offset + page_size]
+            evicted = [key for key in page if key <= window.floor_id]
+            if evicted:
+                db = await self._get_db()
+                records = await db.execute_fetchall(
+                    "SELECT id, CASE WHEN length(content)>? THEN substr(content,1,?) ELSE content END, ts_ns "
+                    "FROM conversation_messages AS m NOT INDEXED "
+                    "WHERE id IN (SELECT value FROM json_each(?)) AND scope_type=? AND scope_id=? "
+                    f"AND role='user' AND {VISIBLE_MESSAGE}",
+                    (max_chars, max_chars + 1, json.dumps(evicted), scope_type, scope_id),
+                )
+                for key, body, ts in records:
+                    by_id[key] = {"id": key, "role": "user", "content": body, "ts_ns": ts}
+            for key in page:
+                if row := by_id.get(key):
+                    result.append({**row, "content": row["content"][:max_chars + 1]})
+                    remaining -= len(row["content"])
+                    if remaining <= 0 or len(result) >= limit:
+                        return result
+        return result
 
     def peek_live_conversation(self, *, scope_type: str, scope_id: str, limit: int = 8) -> tuple[list[ConversationRow], bool]:
         """只读已加载内存窗口；不补读数据库、不推进水位、不改变淘汰顺序。"""
@@ -639,7 +678,7 @@ class SqliteBackend:
         if not message_id:
             return False
         label = tag_label("message_id", message_id)
-        pattern = label.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = escape_like(label)
         stable_content = _without_arrival_time(content, ts_ns)
         async with db.execute(
             "SELECT content, ts_ns FROM conversation_messages "
@@ -657,14 +696,11 @@ class SqliteBackend:
     async def pending_replies(self, cutoff_ns: int) -> list[dict]:
         """保留仍需处理的原始输入，排除已折叠的分支。读取本身不确认。"""
         db = await self._get_db()
-        async with self._write_lock, db.execute("""
+        async with self._write_lock, db.execute(f"""
             SELECT id, scope_type, scope_id, adapter_key, ts_ns, substr(content, 1, 600)
             FROM conversation_messages AS m
-            WHERE reply_pending=1 AND ts_ns >= ? AND NOT EXISTS (
-                SELECT 1 FROM conversation_folds AS f
-                WHERE f.scope_type=m.scope_type AND f.scope_id=m.scope_id
-                  AND f.active=1 AND m.id BETWEEN f.from_msg_id AND f.to_msg_id
-            ) ORDER BY ts_ns, id
+            WHERE reply_pending=1 AND ts_ns >= ? AND {VISIBLE_MESSAGE}
+            ORDER BY ts_ns, id
         """, (cutoff_ns,)) as cursor:
             return [dict(id=r[0], scope_type=r[1], scope_id=r[2], adapter_key=r[3], ts_ns=r[4], content=r[5])
                     for r in await cursor.fetchall()]
@@ -703,45 +739,8 @@ class SqliteBackend:
     async def fetch_conversation_multi(
         self, *, scopes: list[tuple[str, str]], limit: int
     ) -> list[dict]:
-        """按多个 (scope_type, scope_id) 合并读取历史，按 ts_ns 归并取最近 limit 条。
-
-        用于别名实体的跨频道历史合并（同一个人在不同频道的会话并集）。
-        单 scope 时等价于 fetch_conversation。
-        """
-        if not scopes:
-            return []
-        if len(scopes) == 1:
-            return await self.fetch_conversation(
-                scope_type=scopes[0][0], scope_id=scopes[0][1], limit=limit
-            )
-        db = await self._get_db()
-        where = " OR ".join("(scope_type=? AND scope_id=?)" for _ in scopes)
-        params: list = []
-        for st, sid in scopes:
-            params.extend((st, sid))
-        params.append(int(limit))
-        cursor = await db.execute(
-            f"""
-            SELECT id, role, content, ts_ns
-            FROM conversation_messages
-            WHERE {where}
-            ORDER BY ts_ns DESC, id DESC
-            LIMIT ?
-            """,
-            params,
-        )
-        rows = list(await cursor.fetchall())
-        rows.reverse()
-        return [{"id": r[0], "role": r[1], "content": r[2], "ts_ns": r[3]} for r in rows]
-
-    # ------------------------------------------------------------------
-    # 对话摘要窗口（固定摘要块 + 水位线后原始消息）
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _watermark_key(scope_type: str, scope_id: str) -> str:
-        """水位线字典键（成员 scope 维度）。"""
-        return f"{scope_type}:{scope_id}"
+        """按别名归并模型可见的历史，不设摘要水位。"""
+        return await fetch_window(await self._get_db(), scopes, None, None, limit)
 
     async def get_conversation_summary(
         self, *, scope_type: str, scope_id: str
@@ -841,6 +840,7 @@ class SqliteBackend:
                  summary, int(folded_count), time.time_ns()),
             )
             await db.commit()
+            self._conversation_windows.pop((scope_type, scope_id), None)
             return int(cursor.lastrowid or 0)
 
     async def list_conversation_folds(
@@ -887,11 +887,15 @@ class SqliteBackend:
         """恢复折叠段（active=0，消息重新进入上下文），返回是否有行被更新。"""
         async with self._write_tx() as db:
             cursor = await db.execute(
-                "UPDATE conversation_folds SET active=0 WHERE id=? AND active=1",
+                "UPDATE conversation_folds SET active=0 WHERE id=? AND active=1 RETURNING scope_type, scope_id",
                 (int(fold_id),),
             )
+            scope = await cursor.fetchone()
             await db.commit()
-            return cursor.rowcount > 0
+            if scope is None:
+                return False
+            self._conversation_windows.pop((scope[0], scope[1]), None)
+            return True
 
     async def fetch_conversation_from_id(
         self, scope_type: str, scope_id: str, from_id: int, *, limit: int = 2000
@@ -908,32 +912,6 @@ class SqliteBackend:
             for r in await cursor.fetchall()
         ]
 
-    @staticmethod
-    def _watermark_where(
-        scopes: list[tuple[str, str]],
-        watermarks: Optional[dict],
-        watermark_ids: Optional[dict] = None,
-    ) -> tuple[str, list]:
-        """构造多 scope + 各 scope 水位线下限的 WHERE 子句与参数。
-
-        优先使用 id 水位线（AUTOINCREMENT 单调无并列）；无 id 水位线
-        （旧数据）回退 ts_ns 水位线。
-        """
-        marks = watermarks or {}
-        id_marks = watermark_ids or {}
-        clauses: list[str] = []
-        params: list = []
-        for st, sid in scopes:
-            key = f"{st}:{sid}"
-            id_mark = int(id_marks.get(key, 0) or 0)
-            if id_mark > 0:
-                clauses.append("(scope_type=? AND scope_id=? AND id>?)")
-                params.extend((st, sid, id_mark))
-            else:
-                clauses.append("(scope_type=? AND scope_id=? AND ts_ns>?)")
-                params.extend((st, sid, int(marks.get(key, 0) or 0)))
-        return " OR ".join(clauses), params
-
     async def fetch_conversation_after_watermarks(
         self,
         *,
@@ -943,29 +921,7 @@ class SqliteBackend:
         watermark_ids: Optional[dict] = None,
     ) -> list[dict]:
         """取各成员 scope 水位线之后的消息，合并按时间取最近 limit 条（正序返回）。"""
-        if not scopes:
-            return []
-        db = await self._get_db()
-        where, params = self._watermark_where(scopes, watermarks, watermark_ids)
-        params.append(int(limit))
-        cursor = await db.execute(
-            f"""
-            SELECT id, scope_type, scope_id, role, content, ts_ns
-            FROM conversation_messages
-            WHERE {where}
-            ORDER BY ts_ns DESC, id DESC
-            LIMIT ?
-            """,
-            params,
-        )
-        rows = list(reversed(list(await cursor.fetchall())))
-        return [
-            {
-                "id": r[0], "scope_type": r[1], "scope_id": r[2], "role": r[3],
-                "content": r[4], "ts_ns": r[5],
-            }
-            for r in rows
-        ]
+        return await fetch_window(await self._get_db(), scopes, watermarks, watermark_ids, limit)
 
     async def fetch_oldest_after_watermarks(
         self,
@@ -976,29 +932,7 @@ class SqliteBackend:
         watermark_ids: Optional[dict] = None,
     ) -> list[dict]:
         """取各成员 scope 水位线之后的最旧 limit 条（折叠摘要用，正序返回）。"""
-        if not scopes:
-            return []
-        db = await self._get_db()
-        where, params = self._watermark_where(scopes, watermarks, watermark_ids)
-        params.append(int(limit))
-        cursor = await db.execute(
-            f"""
-            SELECT id, scope_type, scope_id, role, content, ts_ns
-            FROM conversation_messages
-            WHERE {where}
-            ORDER BY ts_ns ASC, id ASC
-            LIMIT ?
-            """,
-            params,
-        )
-        rows = list(await cursor.fetchall())
-        return [
-            {
-                "id": r[0], "scope_type": r[1], "scope_id": r[2], "role": r[3],
-                "content": r[4], "ts_ns": r[5],
-            }
-            for r in rows
-        ]
+        return await fetch_window(await self._get_db(), scopes, watermarks, watermark_ids, limit, oldest=True)
 
     async def count_after_watermarks(
         self,
@@ -1008,16 +942,7 @@ class SqliteBackend:
         watermark_ids: Optional[dict] = None,
     ) -> int:
         """统计各成员 scope 水位线之后的消息总数（折叠触发判定用）。"""
-        if not scopes:
-            return 0
-        db = await self._get_db()
-        where, params = self._watermark_where(scopes, watermarks, watermark_ids)
-        cursor = await db.execute(
-            f"SELECT COUNT(*) FROM conversation_messages WHERE {where}",
-            params,
-        )
-        row = await cursor.fetchone()
-        return int(row[0]) if row else 0
+        return await window_count(await self._get_db(), scopes, watermarks, watermark_ids)
 
     async def list_scope_activity(self) -> list[tuple[str, str, int]]:
         """列出全部会话 scope 及其最新**外部消息** ts_ns（空闲折叠扫描用）。
@@ -1742,10 +1667,14 @@ class SqliteBackend:
         skip_recent: int = 30,
         min_score: float = 0.25,
         scan_limit: int = 500,
+        visible_only: bool = False,
+        exclude_ids: frozenset[int] = frozenset(),
     ) -> list[dict]:
         """按原窗口语义检索对话向量；评分与证据筛选由检索子模块负责。"""
-        return await self._search.search_vector(scope_type, scope_id, query_vec, limit=limit,
-                                                skip_recent=skip_recent, min_score=min_score, scan_limit=scan_limit)
+        return await self._search.search_vector(
+            scope_type, scope_id, query_vec, limit=limit, skip_recent=skip_recent,
+            min_score=min_score, scan_limit=scan_limit, visible_only=visible_only, exclude_ids=exclude_ids,
+        )
 
     async def search_conversation_keyword(
         self,

@@ -227,6 +227,8 @@ Web 读取主便签或文件时取得与路径、文件是否存在及原始字�
 `memory_recall_background`（允许首轮并行深探及新对话后台补充）。首轮检索在准备结束前收束；
 补充召回由 `mind/recall/refresh.py` 随当前回复托管，最多 `memory_dialogue_refresh_limit` 批，
 每批共用 `memory_dialogue_refresh_timeout` 总预算。0 批次可关闭轮中补充。
+连续相同输入不重复补查。新输入即使只是修正标识符大小写或回到先前话题，也会使旧的在途查询失效。
+批次耗尽时不再启动查询，旧查询同样不能补写结果。
 Web 的记忆页和钩子页共用配置入口；AI 的全局修改沿用
 `update_entity_config`，单轮修改用 `set_recall_policy`。
 

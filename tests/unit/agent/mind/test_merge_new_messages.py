@@ -59,6 +59,19 @@ def fetch(monkeypatch):
 
 
 class TestMergeMessages:
+    async def test_out_of_order_timestamps_do_not_replay_the_late_row(self, sqlite) -> None:
+        ctx, state = _ctx([]), _state()
+        ctx.mind.conversation_data = SimpleNamespace(router=SimpleNamespace(sqlite=sqlite))
+        ctx.anything.scope_type, ctx.anything.scope_id = "user", "web:u1"
+        for ts in (200, 100):
+            await sqlite.append_conversation(scope_type="user", scope_id="web:u1", role="user",
+                                              content=f"[uid:u1] 消息{ts}", ts_ns=ts)
+        assert await _merge_new_messages(ctx, state)
+        assert not await _merge_new_messages(ctx, state)
+        assert [m["_source"]["ts_ns"] for m in ctx.tool_chain] == [100, 200]
+        assert state.last_merged_ts == 200
+        assert state.last_merged_id == max(m["_source"]["id"] for m in ctx.tool_chain)
+
     async def test_sent_messages_sync_once_without_duplicate_activity(self, fetch, monkeypatch) -> None:
         holder, _ = fetch
         receipt = "[delivery_mode:auto][delivery_status:unknown][delivery_scope:user_web:u1] 发送中断，请核对"

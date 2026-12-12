@@ -64,6 +64,12 @@ class PendingSignal:
     def row_ids(self) -> frozenset[int]:
         return frozenset(key for key in self.inputs if key > 0)
 
+    def addressed_ids(self) -> tuple[int, ...]:
+        """私聊和群聊 @ 的持久化行号快照，先读最新更正，时间并列时以后入库为准。"""
+        directed = [item for item in self.inputs.values() if item.row_id and item.addressed]
+        directed.sort(key=lambda item: (item.ts, item.row_id), reverse=True)
+        return tuple(item.row_id for item in directed)
+
     @property
     def recovered(self) -> bool:
         return any(item.recovered for item in self.inputs.values())

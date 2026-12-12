@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -107,10 +108,11 @@ async def acknowledge_inputs(db: aiosqlite.Connection, scope: str, row_ids: froz
     if not kind:
         return
     scope_id = build_scope_id(adapter, base, "#" + session if session else "")
-    await db.executemany(
-        "UPDATE conversation_messages SET reply_pending=0 "
-        "WHERE id=? AND scope_type=? AND scope_id=? AND reply_pending=1",
-        [(row_id, kind, scope_id) for row_id in row_ids],
+    # NOT INDEXED 保留整数主键查找，避免优化器按 scope 索引扫描整段历史。
+    await db.execute(
+        "UPDATE conversation_messages NOT INDEXED SET reply_pending=0 "
+        "WHERE scope_type=? AND scope_id=? AND reply_pending=1 AND id IN (SELECT value FROM json_each(?))",
+        (kind, scope_id, json.dumps(list(row_ids))),
     )
 
 

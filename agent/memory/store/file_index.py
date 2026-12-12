@@ -20,6 +20,7 @@ from typing import Any, Dict, Optional
 import aiosqlite
 
 from core.log import log
+from core.sqlite_utils import escape_like
 from core.text_passage import select_passage
 
 from ..memory_utils import pack_embedding, rank_embedding_blobs, unpack_embedding
@@ -29,7 +30,6 @@ from ..tag_query import TagQuery
 from ..topic_conclusions import ConclusionPassage, mask_conclusions
 from ._shared import (
     build_fts_query,
-    escape_like,
     extract_like_keywords,
     get_memory_config_value,
 )

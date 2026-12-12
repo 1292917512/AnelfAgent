@@ -55,6 +55,27 @@ class TestTriggerMindColumn:
         await sqlite.acknowledge_inputs("group_qq:1", frozenset({rows[0]["id"]}))
         assert not await sqlite.pending_replies(0)
 
+    async def test_bulk_confirmation_keeps_other_scope_and_missing_inputs(self, sqlite: SqliteBackend) -> None:
+        db = await sqlite._get_db()
+        await db.executemany(
+            "INSERT INTO conversation_messages(scope_type,scope_id,role,content,ts_ns,reply_pending) "
+            "VALUES ('user',?,'user','[uid:1] 请求',?,1)",
+            [("qq:1" if n != 42 else "telegram:1", n) for n in range(1, 1002)],
+        )
+        await db.commit()
+        rows = await sqlite.pending_replies(0)
+        ids = frozenset(r["id"] for r in rows if r["ts_ns"] not in {77, 1001})
+        updates: list[str] = []
+        await db.set_trace_callback(lambda sql: updates.append(sql) if sql.lstrip().startswith("UPDATE") else None)
+        try:
+            await sqlite.acknowledge_inputs("user_qq:1", ids)
+        finally:
+            await db.set_trace_callback(None)
+        assert [r["ts_ns"] for r in await sqlite.pending_replies(0)] == [42, 77, 1001]
+        assert len(updates) == 1
+        plan = await db.execute_fetchall("EXPLAIN QUERY PLAN " + updates[0])
+        assert any("INTEGER PRIMARY KEY" in r[3] for r in plan)
+
     async def test_fresh_db_schema_complete(self, sqlite: SqliteBackend) -> None:
         """新库建表即含全部列（schema 一次到位，无懒迁移）。"""
         db = await sqlite._get_db()
@@ -107,6 +128,9 @@ async def test_upgrade_only_restores_legacy_tail_and_never_reopens_confirmed_inp
         backend = SqliteBackend(db_path=str(path))
         try:
             assert await backend.count_conversation(scope_type="user", scope_id="qq:1") == 2
+            conn = await backend._get_db()
+            indexes = await conn.execute_fetchall("PRAGMA index_list(conversation_messages)")
+            assert [r[1] for r in indexes].count("idx_conversation_scope_row") == 1
             rows = await backend.pending_replies(0)
             if attempt == 0:
                 assert [r["scope_id"] for r in rows] == ["qq:2"]

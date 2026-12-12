@@ -313,11 +313,6 @@ def build_fts_query(raw: str) -> Optional[str]:
     return " OR ".join(f'"{t}"' for t in tokens)
 
 
-def escape_like(value: str) -> str:
-    """转义 LIKE 模式中的通配符（%/_），防止用户输入被当作模式元字符。"""
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
 def extract_like_keywords(query: str) -> list[str]:
     """从查询中提取 LIKE 搜索关键词（中文按 2-4 字滑窗，英文按空格分词）。"""
     keywords: list[str] = []

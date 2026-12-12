@@ -19,6 +19,7 @@ from datetime import date
 from typing import Any, Dict, Optional
 
 from core.log import log
+from core.sqlite_utils import escape_like
 
 from ..memory_types import MemoryEntry, MemorySearchResult
 from ..memory_utils import pack_embedding, rank_embedding_blobs
@@ -30,7 +31,6 @@ from ._shared import (
     build_fts_query,
     compute_effective_score,
     entry_projection_payload,
-    escape_like,
     extract_like_keywords,
     file_temporal_decay,
     frequency_boost,

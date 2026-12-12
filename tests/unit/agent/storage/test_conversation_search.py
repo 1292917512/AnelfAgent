@@ -33,3 +33,27 @@ async def test_vector_search_keeps_scope_and_time_window_and_ignores_invalid_vec
     await sqlite.close()
     assert [r["content"] for r in await sqlite.search_conversation_vector(
         "user", "qq:42", [1., 0.], skip_recent=1, min_score=0)] == ["最新地址南京", "旧地址北京"]
+
+
+@pytest.mark.parametrize("mode", ["vector", "keyword"])
+async def test_search_skips_exactly_the_newest_rows_at_the_same_timestamp(sqlite, mode):
+    db = await sqlite._get_db()
+    await db.executemany(
+        "INSERT INTO conversation_messages(scope_type,scope_id,role,content,ts_ns,embedding_blob) "
+        "VALUES ('user','qq:1','user',?,100,?)",
+        [("计划" + name, pack_embedding([1., 0.])) for name in ("早期", "旧版", "当轮")],
+    )
+    await db.commit()
+    if mode == "vector":
+        hits = await sqlite.search_conversation_vector("user", "qq:1", [1., 0.], skip_recent=1)
+    else:
+        hits = await sqlite.search_conversation_keyword("user", "qq:1", ["计划"], skip_recent=1)
+    assert [r["content"] for r in hits] == ["计划旧版", "计划早期"]
+
+
+async def test_keyword_search_treats_identifier_as_literal(sqlite):
+    for text in ("使用 build_alpha", "使用 buildXalpha", "使用 build%alpha"):
+        await sqlite.append_conversation(scope_type="user", scope_id="qq:1", role="user", content=text)
+    for token in ("build_alpha", "build%alpha"):
+        hits = await sqlite.search_conversation_keyword("user", "qq:1", [token], skip_recent=0)
+        assert [r["content"] for r in hits] == ["使用 " + token]
