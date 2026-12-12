@@ -1,4 +1,4 @@
-import { test, expect, openWebChat, closeWebChatOverlay } from "./fixtures";
+import { test, expect, openWebChat, closeWebChatOverlay, installEventStream } from "./fixtures";
 
 test("uploaded chat images load after sending and remain accessible from history", async ({ page }, testInfo) => {
   const name = "screen (1) #预算.png";
@@ -157,4 +157,59 @@ test("workspace directories keep their identity when attached", async ({ page, i
   await openWebChat(page);
   await expect(page.locator(".composer-card")).toHaveCSS("background-color", "rgb(23, 30, 43)");
   await page.screenshot({ path: testInfo.outputPath("directories-dark.png"), animations: "disabled" });
+});
+
+test("empty workspace focuses a stable, responsive composer without losing drafts", async ({ page, isMobile }) => {
+  await installEventStream(page);
+  await page.route("**/api/models/priorities", route => route.fulfill({ json: {
+    chat: [{ id: "very-long-model-id-for-reasoning", model: "test", provider_name: "Test", enabled: true,
+      is_default: true, supports_reasoning: true, supports_tools: true, reasoning_levels: ["low", "high"] }],
+  } }));
+  await page.goto("/webui/");
+  const start = page.getByRole("button", { name: "Write a message", exact: true });
+  const input = page.getByRole("textbox", { name: "Message", exact: true });
+  if (isMobile) await start.click();
+  await expect(input).toBeVisible();
+  const height = () => input.evaluate(element => element.clientHeight);
+  await expect.poll(height).toBeLessThanOrEqual(68);
+  const initial = await height();
+  await input.fill("Research notes");
+  await expect.poll(height).toBe(initial);
+  const controls = page.locator(".composer-actions");
+  await expect(controls.locator(".composer-model")).toContainText("very-long-model");
+  expect(await controls.evaluate(row => row.scrollWidth <= row.clientWidth + 1)).toBe(true);
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  const model = await controls.locator(".composer-model").boundingBox();
+  const action = await send.boundingBox();
+  expect(Math.abs(model!.y + model!.height / 2 - action!.y - action!.height / 2)).toBeLessThan(3);
+  if (isMobile) await closeWebChatOverlay(page);
+  await start.click();
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("Research notes");
+  await input.fill("Paragraph\n".repeat(30));
+  await expect.poll(height).toBeGreaterThan(initial);
+  expect(await height()).toBeLessThanOrEqual(180);
+  await input.clear();
+  await expect.poll(height).toBe(initial);
+});
+
+test("growing a draft follows the latest reply and preserves a history reader's position", async ({ page }) => {
+  await installEventStream(page);
+  const history = Array.from({ length: 40 }, (_, i) => ({ id: i + 1, role: "assistant", ts: i + 1, content: "Note " + i }));
+  await page.route("**/api/chat/history*", route => route.fulfill({ json: history }));
+  await page.goto("/webui/");
+  await openWebChat(page);
+  const list = page.locator(".message-list");
+  const input = page.getByRole("textbox", { name: "Message", exact: true });
+  await expect(list.locator("[data-message-key]")).toHaveCount(40);
+  const gap = () => list.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  await expect.poll(gap).toBeLessThan(2);
+  await input.fill("Paragraph\n".repeat(15));
+  await expect.poll(() => input.evaluate(el => el.clientHeight)).toBeGreaterThan(100);
+  await expect.poll(gap).toBeLessThan(2);
+  await list.evaluate(el => el.scrollTop = 500);
+  await expect(page.getByRole("button", { name: "Back to latest messages" })).toBeVisible();
+  await input.clear();
+  await expect.poll(() => input.evaluate(el => el.clientHeight)).toBeLessThan(70);
+  expect(await list.evaluate(el => el.scrollTop)).toBeCloseTo(500, 0);
 });

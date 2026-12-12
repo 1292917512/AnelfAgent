@@ -12,7 +12,11 @@ export function hasActiveWork(run: ActivityRun): boolean {
 }
 
 export function activeChatRun(runs: readonly ActivityRun[], chatId: string): ActivityRun | undefined {
-  return [...runs].reverse().find((run) => isChatRun(run, chatId) && run.status === "running");
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const run = runs[i];
+    if (run?.status === "running" && isChatRun(run, chatId)) return run;
+  }
+  return undefined;
 }
 
 /** 消息身份先于历史同步到达。服务端水位还覆盖准备期间、工具轮中并入的输入。 */

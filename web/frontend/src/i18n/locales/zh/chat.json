@@ -1,8 +1,8 @@
 {
-  "placeholder": "输入消息... (Enter 发送, Shift+Enter 换行, 可粘贴/拖放文件)",
+  "placeholder": "输入消息，@ 引用文件…",
   "send": "发送",
   "clear": "清空",
-  "startConversation": "开始对话~",
+  "startConversation": "直接提问，或用 @ 引用工作区文件。",
   "attachFiles": "附加文件",
   "user": "用户",
   "sendFailed": "发送失败",
@@ -148,10 +148,10 @@
     "active": "当前文件",
     "selection": "选区行号"
   },
-  "welcomeTitle": "从一个想法，开始。",
+  "welcomeTitle": "想聊点什么？",
   "welcomeFiles": "浏览工作区",
   "welcomeTasks": "查看任务",
-  "placeholderTouch": "输入消息，或引用工作区文件…",
+  "keyboardHint": "Enter 发送，Shift+Enter 换行。可粘贴或拖放文件。",
   "pendingAttachments": "待发送附件",
   "uploadedFile": "附件",
   "uploadFailed": "上传失败",

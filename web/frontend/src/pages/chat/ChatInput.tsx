@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { Paperclip, Send, Square } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui";
 import { useChatStore } from "@/stores/chat-store";
 import { useWorkbenchStore } from "@/stores/workbench-store";
@@ -14,10 +14,16 @@ import { useMediaQuery } from "@/lib/use-media-query";
 import { ModelSelect } from "@/components/models/ModelSelect";
 import { useReplyReasoning, WorkspaceReasoning } from "./WorkspaceReasoning";
 import { ContextChip } from "./ContextChip";
-import { useChatActivity } from "./useChatActivity";
+import { useChatControls } from "./useChatActivity";
 import { PendingAttachments } from "./PendingAttachments";
 
 const PASTE_PLACEHOLDER_MIN_CHARS = 400;
+const nativeTextSizing = globalThis.CSS?.supports?.("field-sizing", "content");
+
+function fitDraft(input: HTMLTextAreaElement) {
+  input.style.height = "";
+  if (input.value && input.clientWidth) input.style.height = input.scrollHeight + "px";
+}
 
 /** 对话输入区：文本 + 附件 + 草稿注入 + 工作区文件拖入 + @提及 */
 export function ChatInput() {
@@ -33,7 +39,7 @@ export function ChatInput() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const pendingFiles = useChatStore((s) => s.buckets[s.activeChatId]?.pendingFiles ?? []);
-  const { busy, canStop, stopping } = useChatActivity();
+  const { busy, canStop, stopping } = useChatControls(chatId);
   const addFiles = useChatStore((s) => s.addFiles);
   const removeFile = useChatStore((s) => s.removeFile);
   const send = useChatStore((s) => s.send);
@@ -42,7 +48,6 @@ export function ChatInput() {
   const draftSeq = useWorkbenchStore((s) => s.draftSeq);
   const consumeDraft = useWorkbenchStore((s) => s.consumeDraft);
 
-  // ── @提及 ──────────────────────────────────────────────────
   const [cursor, setCursor] = useState(0);
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissedMention, setDismissedMention] = useState<string | null>(null);
@@ -76,15 +81,22 @@ export function ChatInput() {
     }
   }, [draftSeq, consumeDraft, setInput]);
 
-  /** 输入框自动增高（上限约 8 行） */
-  const autoGrow = useCallback(() => {
-    const el = inputRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
-  }, []);
+  useLayoutEffect(() => {
+    if (!nativeTextSizing && inputRef.current) fitDraft(inputRef.current);
+  }, [input]);
 
-  useEffect(() => { autoGrow(); }, [input, autoGrow]);
+  useEffect(() => {
+    const element = inputRef.current;
+    if (nativeTextSizing || !element || typeof ResizeObserver === "undefined") return;
+    let width = element.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === element.clientWidth) return;
+      width = element.clientWidth;
+      fitDraft(element);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
 
   const handleSend = useCallback(async () => {
     await send(input, t("user"), preference);
@@ -161,7 +173,6 @@ export function ChatInput() {
       <WorkspaceContextPreview />
       <div className="mb-1 flex justify-end empty:hidden"><ContextChip /></div>
 
-      {/* 输入卡片 */}
       <div className="composer-card relative border border-input rounded-2xl bg-card focus-within:border-ring transition-colors">
         {mention && (
           <MentionPanel
@@ -174,6 +185,7 @@ export function ChatInput() {
         )}
         <PendingAttachments files={pendingFiles} onRemove={removeFile} />
         <textarea
+          id="web-chat-input"
           ref={inputRef}
           value={input}
           onChange={(e) => {
@@ -184,13 +196,15 @@ export function ChatInput() {
           onPaste={handlePaste}
           onSelect={(e) => setCursor(e.currentTarget.selectionStart)}
           aria-label={t("messageInput")}
-          placeholder={t(touchInput ? "placeholderTouch" : "placeholder")}
+          placeholder={t("placeholder")}
+          title={touchInput ? undefined : t("keyboardHint")}
+          aria-description={touchInput ? undefined : t("keyboardHint")}
           rows={1}
           enterKeyHint={touchInput ? "enter" : "send"}
           className="w-full resize-none bg-transparent p-3 text-sm text-foreground placeholder:text-muted outline-none max-h-[180px]"
         />
-        <div className="composer-actions flex flex-wrap items-center justify-between gap-2 px-3 pb-2">
-          <div className="flex min-w-0 items-center gap-1">
+        <div className="composer-actions flex items-center justify-between gap-2 px-3 pb-2">
+          <div className="composer-tools flex min-w-0 items-center gap-1">
             <input
               ref={fileInputRef}
               type="file"
@@ -205,13 +219,13 @@ export function ChatInput() {
             <ModelSelect modelType="chat" compact className="composer-model" />
             {model?.supports_reasoning && <WorkspaceReasoning key={JSON.stringify([chatId, model.id])} model={model} preference={preference} chatId={chatId} />}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="composer-submit flex shrink-0 items-center gap-2">
             {canStop && <Button variant="danger" size="sm" disabled={stopping} onClick={() => void interrupt()} title={t("stopTitle")}>
-              <Square size={13} />{stopping ? t("workbench:activity.control.stopping") : t("stop")}
+              <Square size={13} /><span>{stopping ? t("workbench:activity.control.stopping") : t("stop")}</span>
             </Button>}
             <Button variant="primary" size="sm" onClick={() => void handleSend()} loading={submitting}
               disabled={(!input.trim() && !pendingFiles.some((file) => file.path)) || pendingFiles.some((file) => file.uploading)}>
-              <Send size={15} />{t(busy ? "addMessage" : "send")}
+              <Send size={15} /><span>{t(busy ? "addMessage" : "send")}</span>
             </Button>
           </div>
         </div>

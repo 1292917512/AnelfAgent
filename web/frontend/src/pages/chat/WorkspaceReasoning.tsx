@@ -61,7 +61,7 @@ export function WorkspaceReasoning({ model, preference, chatId }: {
       <button type="button" aria-label={t("reasoningEffort")} title={t(choice ? "effortSession" : "effortGlobal")}
         className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-1.5 text-xs text-muted hover:bg-hover hover:text-heading">
         <Brain size={14} className={choice ? "text-accent" : ""} />
-        <span className="hidden sm:inline">{label}</span><ChevronDown size={12} />
+        <span className="composer-reasoning-label">{label}</span><ChevronDown size={12} />
       </button>
     </Popover.Trigger>
     <PopoverContent side="top" align="start" aria-label={t("reasoningEffort")} className="w-80 max-w-[calc(100vw-2rem)] space-y-3 p-3">

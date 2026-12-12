@@ -1,27 +1,36 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowDown, Loader2 } from "lucide-react";
+import { ArrowDown, FolderOpen, ListChecks, Loader2, MessagesSquare } from "lucide-react";
 import { useChatStore } from "@/stores/chat-store";
 import { useWorkbenchStore } from "@/stores/workbench-store";
 import { FoldChip } from "./render/FoldChip";
 import { ActivityRow } from "./ActivityRow";
 import { MessageRow } from "./MessageRow";
 import { HistoryStatus } from "./HistoryStatus";
-import type { ChatMessage, ConversationFold } from "@/lib/types";
+import { indexFolds, messageTimeline } from "./message-timeline";
 
 interface ReadingPosition { key?: string; offset: number; top: number; atBottom: boolean }
 const readingPositions = new Map<string, ReadingPosition>();
 
-type TimelineEntry =
-  | { kind: "message"; ts: number; key: string; data: ChatMessage }
-  | { kind: "fold"; ts: number; key: string; data: { fold: ConversationFold; messages: ChatMessage[] } }
-;
+function firstVisibleRow(element: HTMLElement, top: number) {
+  const rows = element.querySelectorAll<HTMLElement>("[data-message-key]");
+  let low = 0, high = rows.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (rows[mid]!.getBoundingClientRect().bottom > top) high = mid;
+    else low = mid + 1;
+  }
+  return rows[low];
+}
+
+function findRow(element: HTMLElement, key: string) {
+  return element.querySelector<HTMLElement>('[data-message-key="' + CSS.escape(key) + '"]');
+}
 
 /** Web 消息与折叠历史，保留滚动锚点和未发送草稿。 */
 export function MessageList() {
   const { t } = useTranslation("chat");
   const activeChatId = useChatStore((s) => s.activeChatId);
-  // 细粒度 selector：只订阅本组件需要的字段，其他会话/字段变化不触发重渲染
   const messages = useChatStore((s) => s.buckets[s.activeChatId]?.messages);
   const historyLoaded = useChatStore((s) => s.buckets[s.activeChatId]?.historyLoaded ?? false);
   const hasMore = useChatStore((s) => s.buckets[s.activeChatId]?.hasMore ?? false);
@@ -44,14 +53,14 @@ export function MessageList() {
     const element = scrollRef.current;
     const saved = prependAnchor.current;
     if (!element || !saved) return;
-    const row = Array.from(element.querySelectorAll<HTMLElement>("[data-message-key]")).find((item) => item.dataset.messageKey === saved.key);
+    const row = findRow(element, saved.key);
     if (row) element.scrollTop += row.getBoundingClientRect().top - element.getBoundingClientRect().top - saved.offset;
   }, []);
   const loadPrevious = async () => {
     const element = scrollRef.current;
     if (element) {
       const top = element.getBoundingClientRect().top;
-      const row = Array.from(element.querySelectorAll<HTMLElement>("[data-message-key]")).find((item) => item.getBoundingClientRect().bottom > top);
+      const row = firstVisibleRow(element, top);
       prependAnchor.current = row?.dataset.messageKey ? { key: row.dataset.messageKey, offset: row.getBoundingClientRect().top - top } : null;
       nearBottomRef.current = false;
     }
@@ -71,8 +80,7 @@ export function MessageList() {
     return () => {
       if (!element || initialLoad.current) return;
       const top = element.getBoundingClientRect().top;
-      const row = Array.from(element.querySelectorAll<HTMLElement>("[data-message-key]"))
-        .find((item) => item.getBoundingClientRect().bottom > top);
+      const row = firstVisibleRow(element, top);
       readingPositions.delete(activeChatId);
       readingPositions.set(activeChatId, { key: row?.dataset.messageKey, offset: row ? row.getBoundingClientRect().top - top : 0,
         top: element.scrollTop, atBottom: nearBottomRef.current });
@@ -80,7 +88,6 @@ export function MessageList() {
     };
   }, [activeChatId]);
 
-  // 监听滚动维护 nearBottom 状态（被动监听，不影响滚动性能）
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -88,62 +95,20 @@ export function MessageList() {
       nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
       if (!nearBottomRef.current && !initialLoad.current) useChatStore.getState().holdHistory();
     };
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
+      if (nearBottomRef.current && !initialLoad.current && !prependAnchor.current) el.scrollTop = el.scrollHeight;
+    });
+    observer?.observe(el);
     el.addEventListener("scroll", onScroll, { passive: true });
-    return () => el.removeEventListener("scroll", onScroll);
+    return () => {
+      observer?.disconnect();
+      el.removeEventListener("scroll", onScroll);
+    };
   }, []);
 
   const folds = useChatStore((s) => s.buckets[s.activeChatId]?.folds);
-  // 折叠起点消息集合（这些消息不再提供「从此换向」入口，避免同位置重复折叠）
-  const foldPivotIds = useMemo(() => new Set((folds ?? []).map((f) => f.from_msg_id)), [folds]);
-
-  const timeline = useMemo<TimelineEntry[]>(() => {
-    const entries: TimelineEntry[] = [];
-    // 换向折叠：msg id → 所属折叠段（from 不含、to 含；无 id 的本地消息永不折叠）
-    const coveredBy = new Map<number, ConversationFold>();
-    for (const f of folds ?? []) {
-      for (const m of messages ?? []) {
-        if (m.id != null && m.id > f.from_msg_id && m.id <= f.to_msg_id) {
-          coveredBy.set(m.id, f);
-        }
-      }
-    }
-    // 无 ts 的旧数据继承前一条的 ts，保持消息间相对顺序（sort 稳定，同键保序）
-    let lastMsgTs = 0;
-    let collecting: { fold: ConversationFold; messages: ChatMessage[] } | null = null;
-    const flushFold = () => {
-      if (!collecting) return;
-      entries.push({
-        kind: "fold",
-        ts: collecting.messages[0]?.ts ?? lastMsgTs,
-        key: `fold-${collecting.fold.id}`,
-        data: collecting,
-      });
-      collecting = null;
-    };
-    for (const m of messages ?? []) {
-      if (m.kind === "tool_summary" || (!m.content && !m.media_type && !m.extension)) continue;
-      const ts = m.ts ?? lastMsgTs;
-      lastMsgTs = ts;
-      const fold = m.id != null ? coveredBy.get(m.id) : undefined;
-      if (fold) {
-        // 同一折叠段连续收拢；跨段（理论上不交叠）先结算上一段
-        if (collecting && collecting.fold.id !== fold.id) flushFold();
-        if (!collecting) collecting = { fold, messages: [] };
-        collecting.messages.push(m);
-        continue;
-      }
-      flushFold();
-      entries.push({
-        kind: "message",
-        ts,
-        key: `msg-${m.id ?? m.cid ?? ts}-${m.role}`,
-        data: m,
-      });
-    }
-    flushFold();
-    entries.sort((a, b) => a.ts - b.ts);
-    return entries;
-  }, [messages, folds]);
+  const foldIndex = useMemo(() => indexFolds(folds), [folds]);
+  const timeline = useMemo(() => messageTimeline(messages, foldIndex), [messages, foldIndex]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -160,7 +125,7 @@ export function MessageList() {
       lastKey === prevLastKey.current;
     if (initialLoad.current) {
       const position = readingPositions.get(activeChatId);
-      const anchor = position?.key && Array.from(el.querySelectorAll<HTMLElement>("[data-message-key]")).find((row) => row.dataset.messageKey === position.key);
+      const anchor = position?.key && findRow(el, position.key);
       el.scrollTop = !position || position.atBottom ? el.scrollHeight : anchor
         ? el.scrollTop + anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - position.offset : position.top;
       nearBottomRef.current = !position || position.atBottom;
@@ -186,7 +151,6 @@ export function MessageList() {
     prevLastKey.current = lastKey;
     prevScrollHeight.current = el.scrollHeight;
   }, [messages, historyLoaded, activeChatId, expanded, restorePrepend]);
-
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -214,12 +178,12 @@ export function MessageList() {
         )}
         {historyLoaded && timeline.length === 0 && (
           <div className="conversation-welcome">
-            <span className="welcome-orbit" aria-hidden="true"><span /></span>
+            <MessagesSquare size={26} strokeWidth={1.6} className="text-accent" aria-hidden="true" />
             <h3>{t("welcomeTitle")}</h3>
             <p>{t("startConversation")}</p>
             <div className="welcome-actions">
-              <button type="button" onClick={() => useWorkbenchStore.getState().showSurface("files")}>{t("welcomeFiles")}</button>
-              <button type="button" onClick={() => useWorkbenchStore.getState().setActiveTab("tasks")}>{t("welcomeTasks")}</button>
+              <button type="button" onClick={() => useWorkbenchStore.getState().showSurface("files")}><FolderOpen size={16} />{t("welcomeFiles")}</button>
+              <button type="button" onClick={() => useWorkbenchStore.getState().setActiveTab("tasks")}><ListChecks size={16} />{t("welcomeTasks")}</button>
             </div>
           </div>
         )}
@@ -231,7 +195,7 @@ export function MessageList() {
             <MessageRow
               key={entry.key}
               msg={entry.data}
-              foldPivot={entry.data.id != null && foldPivotIds.has(entry.data.id)}
+              foldPivot={entry.data.id != null && foldIndex.pivots.has(entry.data.id)}
             />
           );
         })}

@@ -1,8 +1,8 @@
 {
-  "placeholder": "Type a message... (Enter to send, Shift+Enter for newline, paste/drop files)",
+  "placeholder": "Write a message or use @ for files…",
   "send": "Send",
   "clear": "Clear",
-  "startConversation": "Start a conversation~",
+  "startConversation": "Ask a question or use @ to reference a workspace file.",
   "attachFiles": "Attach files",
   "user": "User",
   "sendFailed": "Send failed",
@@ -148,10 +148,10 @@
     "active": "Active file",
     "selection": "Selected lines"
   },
-  "welcomeTitle": "A little space for your next idea.",
+  "welcomeTitle": "What’s on your mind?",
   "welcomeFiles": "Explore files",
   "welcomeTasks": "View tasks",
-  "placeholderTouch": "Message your agent, or reference a file…",
+  "keyboardHint": "Enter to send, Shift+Enter for a new line. Paste or drop files here.",
   "pendingAttachments": "Pending attachments",
   "uploadedFile": "Attachment",
   "uploadFailed": "Upload failed",

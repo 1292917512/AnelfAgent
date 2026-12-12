@@ -20,6 +20,7 @@ import { ActivityStageRail } from "./activity/ActivityStageRail";
 import { ActivitySidePanel } from "./activity/ActivitySidePanel";
 import { ActivityExecutionControl } from "./activity/ActivityExecutionControl";
 import { ActivityConnection } from "./activity/ActivityConnection";
+import { ActivityEmpty } from "./activity/ActivityEmpty";
 import { ActivityRuntime } from "./activity/ActivityRuntime";
 
 /** 当前执行轮次优先展示；更早的过程只在主动上翻时挂载。 */
@@ -55,7 +56,7 @@ function ActivityFeed({ epoch, runs, clearing, onClear }: { epoch: string; runs:
     const store = useActivityViewStore.getState();
     store.save(epoch, { ...view.current, position: store.read(epoch).position });
   }, [epoch, selected, family, expanded]);
-  const activeRuns = runs.filter(hasActiveWork);
+  const active = runs.some(hasActiveWork);
   const canClear = useMemo(() => activityFamilies(runs).some((item) => !item.runs.some(hasActiveWork)), [runs]);
   const currentPage = index === pages.length - 1;
   const families = useMemo(() => activityFamilies(page?.runs ?? []), [page]);
@@ -100,7 +101,7 @@ function ActivityFeed({ epoch, runs, clearing, onClear }: { epoch: string; runs:
       {focusRun && focusFamily && <ActivityRoundSummary key={focusRun.id} run={focusRun} runs={focusFamily.runs} onReveal={revealRun} />}
       <div className="activity-heading-controls">
         {focusRun && <ActivityExecutionControl key={focusRun.id} run={focusRun} />}
-        <ActivityConnection active={activeRuns.length > 0} />
+        <ActivityConnection active={active} />
         <Button variant="ghost" size="sm" className="activity-follow-toggle" aria-label={t(following ? "activity.following" : "activity.followPaused")} aria-pressed={following} title={t(following ? "activity.pauseFollow" : "activity.resumeFollow")} onClick={following ? pauseFollowing : resumeFollowing}>{following ? <Radio size={13} /> : <Pause size={13} />}<span className="activity-control-label">{t(following ? "activity.following" : "activity.followPaused")}</span></Button>
         <Button variant="ghost" size="sm" aria-label={t("activity.clearHistory")} title={t("activity.clearHistoryHint")} disabled={!canClear} loading={clearing} onClick={onClear}><Trash2 size={13} /><span className="activity-control-label">{t("activity.clearHistory")}</span></Button>
       </div>
@@ -118,10 +119,10 @@ function ActivityFeed({ epoch, runs, clearing, onClear }: { epoch: string; runs:
         onWheel={(event) => { handlers.onWheel(event); if (event.target instanceof Node && event.currentTarget.contains(event.target) && event.deltaY < -25 && (scroll.current?.scrollTop ?? 1) <= 0 && !nestedContent(event.target)) older(); }}
         onTouchStart={(event) => { handlers.onTouchStart(event); touchStart.current = event.target instanceof Node && event.currentTarget.contains(event.target) && (scroll.current?.scrollTop ?? 1) <= 0 && !nestedContent(event.target) ? event.touches[0]?.clientY ?? null : null; }}
         onTouchEnd={(event) => { if (touchStart.current != null && (event.changedTouches[0]?.clientY ?? 0) - touchStart.current > 64) older(); touchStart.current = null; handlers.onTouchEnd(); }}>
-        <div ref={content}>
+        <div ref={content} className={!page ? "activity-empty-container" : undefined}>
         {index > 0 && <button className="activity-history-link" onClick={older}><ArrowUp size={13} />{t("activity.previousRound")}</button>}
         {index < pages.length - 1 && <div className="activity-history-caption"><span>{t("activity.historyRound")}</span><button onClick={() => openPage(index + 1)}>{t("activity.nextRound")} <ArrowDown size={12} /></button></div>}
-        {!page && <div className="activity-empty"><span className="welcome-orbit" aria-hidden="true"><span /></span><h3>{t("activity.empty")}</h3><p>{t("activity.emptyHint")}</p></div>}
+        {!page && <ActivityEmpty />}
         {currentPage ? <ActivityStream runs={visibleRuns} segments={segments} onReveal={revealRun} onToggle={toggleCurrentRun} /> : visibleRuns.map((run) => <ActivityRunCard key={run.id} run={run} current={false}
           open={expanded[run.id]?.current === currentPage ? (expanded[run.id]?.open ?? currentPage) : currentPage}
           onToggle={toggleRun} onReveal={revealRun} />)}
