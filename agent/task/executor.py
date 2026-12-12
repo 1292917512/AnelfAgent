@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.llm.response_parsing import clean_internal_output
 from agent.memory.memory_types import MemoryEntry, MemoryType
-from agent.mind.recall import coordinator
 from core.async_helper import finish_owned
 from core.event_bus import EVENT_THINKING_INTROSPECTION, event_bus
 from core.log import log
@@ -251,7 +250,9 @@ class TaskExecutor:
 
         # 任务精简上下文（task_lean_context）：人设+工具+永久记忆+任务指令；
         # 环境便签/召回/状态由任务按系统规则经 recall/get_conversation 按需取回
+        from agent.mind.recall import coordinator
         from core.config import get_config_bool
+
         lean = get_config_bool("task_lean_context", True)
         base_messages = await coordinator.prepare_recollection(self.mind, conversation_list, lean=lean)
 

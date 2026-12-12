@@ -48,7 +48,7 @@ class FakePFC(PrefrontalCortex):
     def set_adapter_key(self, scope: str, channel: str) -> None:
         self.adapter_keys[scope] = channel
 
-    def consume_scope_task(self, scope: str, *, through_ts: int) -> None:
+    def consume_scope_task(self, scope: str, *, through_ts: int, row_ids: frozenset[int]) -> None:
         self.consumed.append(scope)
 
 

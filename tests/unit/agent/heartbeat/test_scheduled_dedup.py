@@ -397,6 +397,7 @@ async def test_driver_rechecks_queued_task_definition_after_running_task(change,
     import asyncio
     from unittest.mock import Mock
 
+    from agent.config import MindConfig
     from agent.mind.driver import MindDriver
     from agent.mind.interrupt import InterruptRegistry
 
@@ -409,6 +410,7 @@ async def test_driver_rechecks_queued_task_definition_after_running_task(change,
     mind.interrupts = InterruptRegistry()
     mind._reply_idle_event = asyncio.Event()
     mind._reply_idle_event.set()
+    mind.config = MindConfig()
     mind.driver = MindDriver(mind)
     entered, release = asyncio.Event(), asyncio.Event()
     executed = []

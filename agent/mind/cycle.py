@@ -246,16 +246,20 @@ async def execute_decisions(
         unique_decisions.append(decision)
     sorted_decisions = unique_decisions
 
-    snapshot_count = len(mind.pfc.peek_general_tasks()) if consume_general_tasks else 0
+    task_keys = {task.task_key for task in situation.pending_tasks} if consume_general_tasks else set()
     executed: List[tuple[Decision, bool]] = []
     yielded: List[Decision] = []
     for index, decision in enumerate(sorted_decisions):
+        if (index and decision.type == DecisionType.REPLY and decision.target
+                and not mind.pfc.has_pending_scope(decision.target)):
+            # 前一项可能已经通过 switch_session 或跨会话投递处理该来信。
+            continue
         ok = await execute_safely(mind, decision)
         executed.append((decision, ok))
         # 无通用待办需要结算时，心跳决策在用户消息到达后让路；
         # 有快照待办时先完成本批，避免执行与清除口径错位。
         if (
-            is_heartbeat and snapshot_count == 0
+            is_heartbeat and not task_keys
             and (not mind.pfc.pending_user.is_empty() or not mind.pfc.pending_group.is_empty())
         ):
             yielded = sorted_decisions[index + 1:]
@@ -269,8 +273,8 @@ async def execute_decisions(
         # 有实质进展（决策执行成功）：重置自动续轮退避
         mind._auto_cycle_retry = 0
 
-    if not yielded:
-        mind.pfc.clear_general_tasks_before(snapshot_count)
+    if task_keys and executed and not yielded and all(ok for _, ok in executed):
+        mind.pfc.acknowledge_general_tasks(task_keys)
 
     exec_results: List[str] = [
         f"{decision.type.value} {'成功' if ok else '失败'}"
@@ -279,7 +283,7 @@ async def execute_decisions(
     exec_results.extend(f"{decision.type.value} 用户让路" for decision in yielded)
     if is_heartbeat or decisions:
         _hb_write(
-            task_names=[d.type.value for d in sorted_decisions],
+            task_names=[d.type.value for d, _ in executed] + [d.type.value for d in yielded],
             exec_results=exec_results,
             pending_messages=len(situation.pending_messages),
             active_goals=len(situation.active_goals),
@@ -315,7 +319,8 @@ async def gather_situation(mind: "Mind", *, is_heartbeat: bool = False) -> Situa
         signal = mind.pfc.get_pending_signal(scope)
         pending.append(PendingMessage(
             scope=scope, uid=uid, group_id=group_id,
-            preview=preview, timestamp=time.time(),
+            preview=preview,
+            timestamp=signal.first_unread_ts_ns / 1e9 if signal and signal.first_unread_ts_ns else time.time(),
             adapter_key=adapter_key,
             to_me=signal.to_me if signal else False,
             kind=signal.kind if signal else "",

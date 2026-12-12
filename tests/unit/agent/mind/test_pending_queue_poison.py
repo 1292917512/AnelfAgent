@@ -68,7 +68,6 @@ class TestConsumeScopeTask:
         wm.pending_user.append("_global")
         wm.set_message_preview("_global", "定时提醒: 测试提醒")
         wm.set_adapter_key("_global", "qq")
-        wm._unread_counts["_global"] = 3
 
         assert wm.consume_scope_task("_global") is True
         assert wm.has_pending_tasks() is False

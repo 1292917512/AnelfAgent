@@ -354,7 +354,8 @@ class MemoryStore(BaseEntity):
 
     async def get(self, memory_id: int) -> Optional[MemoryEntry]:
         db = await self._get_db()
-        return await self._fetch_entry(db, memory_id)
+        async with self._conn.write_lock:
+            return await self._fetch_entry(db, memory_id)
 
     @staticmethod
     async def _fetch_entry(db: aiosqlite.Connection, memory_id: int, *, with_embedding: bool = True) -> Optional[MemoryEntry]:
@@ -1509,8 +1510,9 @@ class MemoryStore(BaseEntity):
             params.append(source)
         sql += " ORDER BY ts_ns DESC LIMIT ?"
         params.append(limit)
-        cursor = await db.execute(sql, params)
-        rows = list(await cursor.fetchall())
+        async with self._conn.write_lock:
+            cursor = await db.execute(sql, params)
+            rows = list(await cursor.fetchall())
         return [row_to_entry(r) for r in reversed(rows)]
 
     async def list_by_source(

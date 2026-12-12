@@ -7,9 +7,10 @@ import pytest
 
 from agent.channel.delivery import (
     capture_deliveries,
+    confirm_delivery,
     delivery_count,
+    delivery_inputs,
     delivery_tags,
-    delivery_watermark,
     observe_delivery_context,
     record_delivery,
 )
@@ -82,51 +83,51 @@ async def test_late_background_delivery_cannot_update_finished_capture():
 
 
 async def test_cross_reply_watermarks_are_request_scoped_and_ignore_late_delivery():
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock
 
-    acknowledge = Mock()
+    acknowledge = AsyncMock()
     target = "user_webui:1#second"
     release = asyncio.Event()
     async def late_send():
-        timestamp = delivery_watermark(target)
+        inputs = delivery_inputs(target)
         await release.wait()
-        record_delivery(target, through_ts=timestamp)
+        await confirm_delivery(target, inputs)
 
     with capture_deliveries("user_webui:1#first", acknowledge=acknowledge):
         observe_delivery_context([{"_source": {"origin": "cross_channel_narrative", "scope": target,
-                                               "role": "user", "ts_ns": 100}}])
-        assert delivery_watermark("user_webui:1#first") is None
+                                               "role": "user", "id": 100}}])
+        assert not delivery_inputs("user_webui:1#first")
         task = asyncio.create_task(late_send())
         await asyncio.sleep(0)
         observe_delivery_context([])
-        assert delivery_watermark(target) is None
+        assert not delivery_inputs(target)
     release.set()
     await task
     acknowledge.assert_not_called()
 
 
-def test_acknowledgement_failure_does_not_turn_successful_send_into_retry():
-    def broken(scope, ts):
+async def test_acknowledgement_failure_does_not_turn_successful_send_into_retry():
+    async def broken(scope, ids):
         raise RuntimeError("queue unavailable")
     with capture_deliveries("user_qq:1", acknowledge=broken):
-        record_delivery("user_webui:1", through_ts=100)
+        await confirm_delivery("user_webui:1", frozenset({100}))
         record_delivery("user_qq:1")
         record_delivery("user_qq:1")
         assert delivery_count() == 2
 
 
 async def test_background_send_cannot_acknowledge_a_later_model_input():
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock
 
-    acknowledge = Mock()
+    acknowledge = AsyncMock()
     target = "user_webui:1#other"
     release = asyncio.Event()
     async def send():
         await release.wait()
-        record_delivery(target, through_ts=delivery_watermark(target))
+        await confirm_delivery(target, delivery_inputs(target))
 
     def messages(ts):
-        return [{"_source": {"origin": "cross_channel_narrative", "scope": target, "role": "user", "ts_ns": ts}}]
+        return [{"_source": {"origin": "cross_channel_narrative", "scope": target, "role": "user", "id": ts}}]
 
     with capture_deliveries("user_qq:1", acknowledge=acknowledge):
         observe_delivery_context(messages(100))
@@ -134,7 +135,7 @@ async def test_background_send_cannot_acknowledge_a_later_model_input():
         observe_delivery_context(messages(200))
         release.set()
         await task
-        acknowledge.assert_called_once_with(target, 100)
+        acknowledge.assert_awaited_once_with(target, frozenset({100}))
 
 
 @pytest.mark.parametrize("limit", [600, 10000])

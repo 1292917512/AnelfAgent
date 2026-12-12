@@ -90,3 +90,13 @@ def check_gate(result_text: str, gate: GateSpec) -> tuple[bool, Any]:
         else:
             return False, "<字段不存在>"
     return _json_equal(actual, gate.equals), actual
+
+
+def execution_limit(step: WorkflowStepSpec) -> int:
+    """序号从 1 开始，门控工具的首次调用、失败重试和修复后重跑共用硬上限。"""
+    return step.gate.max_rounds if step.kind == "tool" and step.gate else 1 + step.retries
+
+
+def accepts_result(step: WorkflowStepSpec, result: str) -> bool:
+    """复用历史结果和导入修订都必须通过当前门控。"""
+    return step.gate is None or check_gate(result, step.gate)[0]

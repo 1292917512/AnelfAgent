@@ -23,13 +23,13 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
-from agent.llm.reply_reasoning import ReplyPreference
 from agent.llm.types import ImageContent
 from agent.messages import EntityData, Everything, EverythingGroup, build_entity_scope
 from agent.mind.autonomous import MindTask, TaskType
+from agent.mind.pending_inputs import PendingInput, PendingSignal
 from agent.storage.data_center import EverythingData
 from agent.utils.unique_queue import UniqueQueue
 from core.async_helper import spawn
@@ -37,7 +37,6 @@ from core.log import log
 from core.tags import etag_all
 
 if TYPE_CHECKING:
-    from agent.memory.recall_policy import RecallPolicy
     from agent.mind.tool_assembly import ToolAssembly
     from agent.storage.data_center import ConversationData
     from agent.storage.sqlite_backend import SqliteBackend
@@ -61,56 +60,6 @@ class ChannelSnapshot:
 
     last_message_time: float = 0.0
     active_scopes: dict[str, ScopeActivity] = field(default_factory=dict)
-
-
-@dataclass(slots=True)
-class PendingSignal:
-    """scope 的最新待处理消息信号：预览、路由与对话性质元数据。
-
-    to_me/kind 为元决策态势提供直接判据（群消息是否 @ 了机器人、
-    是否平台推送而非真人聊天），与消息渲染的 [to_me:]/[kind:] 标签同源。
-    最新事件决定预览，最新未读聊天决定回复设置。两者可能以不同顺序完成入库。
-    """
-
-    preview: str = ""
-    adapter_key: str = ""
-    to_me: bool = False
-    kind: str = ""
-    message_id: str = ""
-    created_ts_ns: int = 0
-    first_unread_ts_ns: int = 0
-    last_addressed_ts_ns: int = 0
-    last_chat_ts_ns: int = 0
-    reply_reasoning: ReplyPreference | None = None
-    recall_policy: RecallPolicy | None = None
-
-    def record_input(self, message: Everything) -> None:
-        """按输入到达时间更新预览和聊天设置，允许通知与用户消息交错。"""
-        ts = message.created_ts_ns
-        kind = message.message_kind or "chat"
-        to_me = bool(getattr(message, "to_me", False))
-        self.first_unread_ts_ns = min(self.first_unread_ts_ns or ts, ts)
-        if kind == "chat":
-            if message.scope_type != "group" or to_me:
-                self.last_addressed_ts_ns = max(self.last_addressed_ts_ns, ts)
-            if ts >= self.last_chat_ts_ns:
-                self.last_chat_ts_ns = ts
-                self.reply_reasoning = message.reply_reasoning
-                self.recall_policy = message.recall_policy
-        if ts >= self.created_ts_ns:
-            self.created_ts_ns = ts
-            self.preview = message.get_text_content()[:300]
-            self.adapter_key = message.adapter_key
-            self.message_id = message.adapter_message_id
-            self.to_me = to_me
-            self.kind = "" if kind == "chat" else kind
-
-    def acknowledge_through(self, ts: int) -> None:
-        """较新事件仍在排队时，只清除已并入上下文的聊天设置。"""
-        self.first_unread_ts_ns = max(self.first_unread_ts_ns, ts + 1)
-        if self.last_chat_ts_ns <= ts:
-            self.reply_reasoning = None
-            self.recall_policy = None
 
 
 def _pfc_persist_enabled() -> bool:
@@ -150,14 +99,9 @@ class PrefrontalCortex:
         self._pending_signals: dict[str, PendingSignal] = {}
         self.channel_snapshots: dict[str, ChannelSnapshot] = {}
         self.message_revision = 0
-        self._unread_counts: dict[str, int] = {}
-        # 群聊 scope → 最近发送者 [(uid, name), ...]
-        self._group_recent_senders: dict[str, list[tuple[str, str]]] = {}
 
         # 通用任务（错误反馈、AI 自主任务、画像分析等）
-        self._general_tasks: list[MindTask] = []
-        # 与 _general_tasks 对齐的持久化 task_key（双写 pending_tasks 表用）
-        self._general_task_keys: list[str] = []
+        self._general_tasks: dict[str, MindTask] = {}
         # pending_analysis 条目 (group_id, uid, adapter_key) → 持久化 task_key
         self._analysis_task_keys: dict[tuple, str] = {}
 
@@ -278,8 +222,10 @@ class PrefrontalCortex:
                     )
                 except Exception:
                     continue
-                self._general_tasks.append(task)
-                self._general_task_keys.append(key)
+                if key in self._general_tasks:
+                    continue
+                task.task_key = key or uuid.uuid4().hex
+                self._general_tasks[task.task_key] = task
                 restored += 1
         return restored
 
@@ -294,7 +240,10 @@ class PrefrontalCortex:
 
     def get_group_recent_senders(self, scope: str) -> list[tuple[str, str]]:
         """群聊 scope 的最近发送者列表 [(uid, name), ...]（场景信息用）。"""
-        return self._group_recent_senders.get(scope, [])
+        signal = self._pending_signals.get(scope)
+        if not signal:
+            return []
+        return list(dict.fromkeys(item.sender for item in signal.inputs.values() if item.sender))[-10:]
 
     @property
     def temporary(self) -> list[Dict]:
@@ -453,20 +402,10 @@ class PrefrontalCortex:
 
         message_kind = anything.message_kind or "chat"
         signal = self._pending_signals.get(scope) or PendingSignal()
-        signal.record_input(anything)
+        signal.record(PendingInput.from_message(anything))
         self._pending_signals[scope] = signal
-        self._unread_counts[scope] = self._unread_counts.get(scope, 0) + 1
         if isinstance(anything, EverythingGroup) and anything.is_group_scope:
             self.pending_group.append(scope)
-            uid = str(anything.uid) if anything.uid and anything.uid not in (0, "0") else ""
-            name = getattr(anything, "user_name", "") or ""
-            if uid and message_kind == "chat":
-                senders = self._group_recent_senders.setdefault(scope, [])
-                entry = (uid, name)
-                if entry not in senders:
-                    senders.append(entry)
-                if len(senders) > 10:
-                    senders[:] = senders[-10:]
             if message_kind == "chat":
                 await self._handle_group_message(anything)
         else:
@@ -567,11 +506,35 @@ class PrefrontalCortex:
     # 消息任务消费
     # ==================================================================
 
-    def _clear_scope_state(self, scope: str) -> None:
-        """清理 scope 消费后的关联状态（信号 / 未读 / 群发送者）。"""
-        self._pending_signals.pop(scope, None)
-        self._unread_counts.pop(scope, None)
-        self._group_recent_senders.pop(scope, None)
+    def restore_input(self, row: dict) -> bool:
+        """重建原始待回复记录，不重写历史、不再次触发画像或工具。"""
+        from agent.messages import is_conversation_scope
+
+        scope = build_entity_scope(row["scope_type"], "", row["scope_id"])
+        if not is_conversation_scope(scope):
+            return False
+        signal = self._pending_signals.setdefault(scope, PendingSignal())
+        if row["id"] in signal.inputs:
+            return False
+        group = row["scope_type"] == "group"
+        tags = dict(reversed(etag_all(row["content"], prefix_only=True)))
+        to_me = tags.get("to_me") == "1"
+        uid = tags.get("uid", "")
+        signal.record(PendingInput(
+            row["ts_ns"], row["content"][:300], row["adapter_key"],
+            row_id=row["id"], recovered=True, to_me=to_me, addressed=not group or to_me,
+            message_id=tags.get("message_id", ""),
+            sender=(uid, tags.get("name", "")) if group and uid and uid != "0" else None,
+        ))
+        (self.pending_group if group else self.pending_user).append(scope)
+        return True
+
+    async def acknowledge_delivery(self, scope: str, row_ids: frozenset[int]) -> None:
+        """仅结算成功跨会话投递时已完整展示的来信。"""
+        self.consume_scope_task(scope, row_ids=row_ids)
+        db = self._persist_db()
+        if db is not None:
+            await db.acknowledge_inputs(scope, row_ids)
 
     async def pop_analysis_task(self) -> Optional[EntityData]:
         if not self.pending_analysis.is_empty():
@@ -586,9 +549,8 @@ class PrefrontalCortex:
     # ==================================================================
 
     def add_general_task(self, task: MindTask) -> None:
-        self._general_tasks.append(task)
         key = uuid.uuid4().hex
-        self._general_task_keys.append(key)
+        self._general_tasks[key] = replace(task, task_key=key)
         self._persist_add(scope=task.scope or "global", kind="general", payload={
             "task_key": key,
             "task_type": task.task_type.value,
@@ -602,7 +564,7 @@ class PrefrontalCortex:
         })
 
     def peek_general_tasks(self) -> list[MindTask]:
-        return list(self._general_tasks)
+        return list(self._general_tasks.values())
 
     def get_pending_message_previews(self) -> Dict[str, Tuple[str, str]]:
         """待处理消息预览快照：{scope: (preview, adapter_key)}。"""
@@ -612,31 +574,20 @@ class PrefrontalCortex:
         }
 
     def consume_general_task(self, index: int) -> bool:
-        if 0 <= index < len(self._general_tasks):
-            self._general_tasks.pop(index)
-            key = self._general_task_keys.pop(index) if index < len(self._general_task_keys) else ""
-            self._persist_remove(key)
-            return True
-        return False
+        if not 0 <= index < len(self._general_tasks):
+            return False
+        return bool(self.acknowledge_general_tasks({list(self._general_tasks)[index]}))
 
     def clear_general_tasks(self) -> int:
-        count = len(self._general_tasks)
-        self._general_tasks.clear()
-        keys, self._general_task_keys = self._general_task_keys, []
-        for key in keys:
-            self._persist_remove(key)
-        return count
+        return self.acknowledge_general_tasks(set(self._general_tasks))
 
-    def clear_general_tasks_before(self, snapshot_count: int) -> int:
-        """快照式清理：只清快照前已存在的条目，周期内新增保留到下周期。"""
-        if snapshot_count <= 0:
-            return 0
-        removed = min(snapshot_count, len(self._general_tasks))
-        self._general_tasks = self._general_tasks[removed:]
-        keys_to_remove = self._general_task_keys[:removed]
-        self._general_task_keys = self._general_task_keys[removed:]
-        for key in keys_to_remove:
-            self._persist_remove(key)
+    def acknowledge_general_tasks(self, keys: set[str]) -> int:
+        """只确认决策输入中的待办，按键处理并发增删。"""
+        removed = 0
+        for key in keys:
+            if self._general_tasks.pop(key, None) is not None:
+                self._persist_remove(key)
+                removed += 1
         return removed
 
     # ==================================================================
@@ -665,27 +616,27 @@ class PrefrontalCortex:
             if item[0] in self._pending_signals else 0
         ))
 
-    def consume_scope_task(self, scope: str, *, through_ts: int | None = None) -> bool:
-        """消费指定 scope 的待回复条目（含关联状态清理）。
-
-        两个队列都查（不按前缀路由）：scope 字符串跨队列天然唯一，
-        双查对落在错误队列的条目同样健壮，也让回复路径能就地清除
-        无法解析的毒丸条目（留在队列会让自主循环空转）。
-        """
+    def consume_scope_task(
+        self, scope: str, *, through_ts: int | None = None, row_ids: frozenset[int] | None = None,
+    ) -> bool:
+        """领取整项或确认指定输入，部分确认保留原排队位置。"""
         if not scope:
             return False
         signal = self._pending_signals.get(scope)
-        if through_ts is not None and signal and signal.created_ts_ns > through_ts:
-            signal.acknowledge_through(through_ts)
-            return False
-        self._clear_scope_state(scope)
+        if signal and (through_ts is not None or row_ids is not None):
+            rest = signal.remaining(row_ids, through_ts)
+            if rest:
+                self._pending_signals[scope] = rest
+                return False
+        self._pending_signals.pop(scope, None)
         removed_user = self._consume_from_queue(self.pending_user, scope)
         removed_group = self._consume_from_queue(self.pending_group, scope)
         return removed_user or removed_group
 
     def get_unread_count(self, scope: str) -> int:
         """指定 scope 的未读消息数（消费后清零）。"""
-        return self._unread_counts.get(scope, 0)
+        signal = self._pending_signals.get(scope)
+        return signal.unread if signal else 0
 
     @staticmethod
     def _consume_from_queue(queue: UniqueQueue, key: str) -> bool:
@@ -698,6 +649,9 @@ class PrefrontalCortex:
                 log("_consume_from_queue 异常已忽略", "DEBUG")
             return True
         return False
+
+    def has_pending_scope(self, scope: str) -> bool:
+        return scope in self.pending_user.seen or scope in self.pending_group.seen
 
     def has_pending_tasks(self) -> bool:
         return (
@@ -736,15 +690,11 @@ class PrefrontalCortex:
         """登记待处理预览与到达水位，保留异步写入期间更新的消息。"""
         if scope:
             signal = self._pending_signals.get(scope) or PendingSignal()
-            if created_ts_ns is not None:
-                if signal.created_ts_ns > created_ts_ns:
-                    return
-                signal.created_ts_ns = created_ts_ns
-            signal.preview = preview
-            signal.kind = kind
-            if kind:
-                signal.to_me = False
-                signal.message_id = ""
+            if created_ts_ns is not None and kind and (signal.inputs or signal.created_ts_ns <= created_ts_ns):
+                signal.record(PendingInput(created_ts_ns, preview, signal.adapter_key, kind=kind))
+            elif created_ts_ns is None or created_ts_ns >= signal.created_ts_ns:
+                signal.created_ts_ns = created_ts_ns or signal.created_ts_ns
+                signal.preview, signal.kind = preview, kind
             self._pending_signals[scope] = signal
 
     # ==================================================================

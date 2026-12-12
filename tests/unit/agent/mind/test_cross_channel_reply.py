@@ -442,3 +442,46 @@ async def test_cancelling_cross_recall_preserves_shared_embedding(monkeypatch):
         vector.cancel()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_clipped_and_late_inputs_survive_delivery_and_restart(sqlite):
+    from agent.channel.delivery import capture_deliveries, confirm_delivery, delivery_inputs, observe_delivery_context
+    from agent.config import MindConfig
+    from agent.mind.cross_channel import build_cross_channel_narrative
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    mind = SimpleNamespace(config=MindConfig(cross_channel_narrative_max_chars=900), pfc=_pfc(), conversation_data=data)
+    mind.pfc._conversation_data = data
+
+    async def receive(text, ts):
+        message = MessageUser(uid="1", adapter_key="qq", text_content=text, created_ts_ns=ts)
+        await data.add_conversation_record_by_everything(message)
+        await mind.pfc.add_task(message)
+        return message
+
+    now = time.time_ns()
+    long = await receive("甲" * 2000, now)
+    shown = await receive("先答这条", now)
+    scope = shown.entity_scope
+    with capture_deliveries("user_webui:1", acknowledge=mind.pfc.acknowledge_delivery):
+        messages = await build_cross_channel_narrative(mind, "user_webui:1")
+        assert sum(len(m["content"]) for m in messages) <= 900
+        observe_delivery_context(messages)
+        ids = delivery_inputs(scope)
+        assert ids == {shown._conversation_row_id}
+        late = await receive("后来才入库", now - 10)
+        await confirm_delivery(scope, ids)
+    assert mind.pfc.get_unread_count(scope) == 2
+    pending = await sqlite.pending_replies(0)
+    assert [r["id"] for r in pending] == [late._conversation_row_id, long._conversation_row_id]
+    for _ in range(2):
+        restored = _pfc()
+        for row in pending:
+            assert restored.restore_input(row)
+            assert not restored.restore_input(row)
+        assert restored.get_unread_count(scope) == 2
+    mind.config.cross_channel_narrative_max_chars = 6000
+    messages = await build_cross_channel_narrative(mind, "user_webui:1")
+    assert "后来才入库" in str(messages) and "先答这条" not in str(messages)

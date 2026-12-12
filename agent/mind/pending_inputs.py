@@ -1,0 +1,106 @@
+"""会话待处理输入与预览。时间用于展示与偏好选择，持久消息只按行号确认。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from agent.llm.reply_reasoning import ReplyPreference
+
+if TYPE_CHECKING:
+    from agent.memory.recall_policy import RecallPolicy
+    from agent.messages import Everything
+
+
+@dataclass(frozen=True, slots=True)
+class PendingInput:
+    ts: int
+    preview: str
+    adapter: str
+    row_id: int = 0
+    recovered: bool = False
+    kind: str = ""
+    to_me: bool = False
+    addressed: bool = False
+    message_id: str = ""
+    reply_reasoning: ReplyPreference | None = None
+    recall_policy: RecallPolicy | None = None
+    sender: tuple[str, str] | None = None
+
+    @classmethod
+    def from_message(cls, message: Everything) -> PendingInput:
+        to_me = bool(getattr(message, "to_me", False))
+        kind = "" if message.message_kind in {"", "chat"} else message.message_kind
+        group = message.scope_type == "group"
+        sender = None
+        if group and not kind and message.uid and message.uid != "0":
+            sender = (str(message.uid), getattr(message, "user_name", "") or "")
+        return cls(
+            message.created_ts_ns, message.get_text_content()[:300], message.adapter_key,
+            row_id=message._conversation_row_id, kind=kind, to_me=to_me,
+            addressed=not kind and (not group or to_me), message_id=message.adapter_message_id,
+            reply_reasoning=message.reply_reasoning, recall_policy=message.recall_policy, sender=sender,
+        )
+
+
+@dataclass(slots=True)
+class PendingSignal:
+    """聚合预览取最新事件，回复偏好取最新聊天。部分确认后从剩余输入重建。"""
+
+    preview: str = ""
+    adapter_key: str = ""
+    to_me: bool = False
+    kind: str = ""
+    message_id: str = ""
+    created_ts_ns: int = 0
+    first_unread_ts_ns: int = 0
+    last_addressed_ts_ns: int = 0
+    last_chat_ts_ns: int = 0
+    reply_reasoning: ReplyPreference | None = None
+    recall_policy: RecallPolicy | None = None
+    inputs: dict[int, PendingInput] = field(default_factory=dict, repr=False)
+
+    @property
+    def row_ids(self) -> frozenset[int]:
+        return frozenset(key for key in self.inputs if key > 0)
+
+    @property
+    def recovered(self) -> bool:
+        return any(item.recovered for item in self.inputs.values())
+
+    @property
+    def unread(self) -> int:
+        return sum(item.kind != "system" or bool(item.row_id) for item in self.inputs.values())
+
+    def record(self, item: PendingInput) -> None:
+        key = item.row_id or -(len(self.inputs) + 1)
+        self.inputs[key] = item
+        if item.kind != "system":
+            self.first_unread_ts_ns = min(self.first_unread_ts_ns or item.ts, item.ts)
+        if item.addressed:
+            self.last_addressed_ts_ns = max(self.last_addressed_ts_ns, item.ts)
+        if not item.kind and item.ts >= self.last_chat_ts_ns:
+            self.last_chat_ts_ns = item.ts
+            self.reply_reasoning = item.reply_reasoning
+            self.recall_policy = item.recall_policy
+        if item.ts >= self.created_ts_ns:
+            self.created_ts_ns = item.ts
+            self.preview = item.preview
+            self.adapter_key = item.adapter or self.adapter_key
+            self.message_id = item.message_id
+            self.to_me = item.to_me
+            self.kind = item.kind
+
+    def remaining(self, row_ids: frozenset[int] | None, through_ts: int | None) -> PendingSignal | None:
+        """时间确认只适用于没有持久行号的通知；纯时间快照供无行号的调用方使用。"""
+        if not self.inputs:
+            return self if through_ts is not None and self.created_ts_ns > through_ts else None
+        rest = PendingSignal(adapter_key=self.adapter_key)
+        for item in self.inputs.values():
+            if item.row_id and row_ids is not None:
+                if item.row_id in row_ids:
+                    continue
+            elif through_ts is not None and item.ts <= through_ts:
+                continue
+            rest.record(item)
+        return rest if rest.inputs else None

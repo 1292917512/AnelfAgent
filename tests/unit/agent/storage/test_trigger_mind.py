@@ -1,12 +1,8 @@
-"""conversation_messages.trigger_mind 列与启动恢复过滤的回归测试。
-
-回归场景（生产 bug）：require_mention 下非 @ 群消息运行时被 trigger_mind=False
-挡在回复队列外，但仍写入对话历史；重启时 _do_recover_unanswered 扫描各 scope
-最后一条消息，因无法区分是否触发思考，把非 @ 群消息补回队列导致误回复。
-修复：入库记录 trigger_mind，恢复扫描据此排除。
-"""
+"""触发标记、逐条确认与旧库升级。"""
 
 from __future__ import annotations
+
+import pytest
 
 from agent.messages.everything import Everything
 from agent.storage.data_center import ConversationData
@@ -25,9 +21,8 @@ class TestTriggerMindColumn:
             adapter_key="qq",
             trigger_mind=False,
         )
-        rows = await sqlite.list_scopes_with_last_message()
-        assert len(rows) == 1
-        assert rows[0]["trigger_mind"] is False
+        rows = await sqlite.pending_replies(0)
+        assert not rows
 
     async def test_default_trigger_mind_true(self, sqlite: SqliteBackend) -> None:
         """默认 append（assistant/system/普通用户消息）视为触发思考。"""
@@ -38,22 +33,27 @@ class TestTriggerMindColumn:
             content="[time:2026-08-08 10:00:00][uid:123] 你好",
             adapter_key="qq",
         )
-        rows = await sqlite.list_scopes_with_last_message()
-        assert rows[0]["trigger_mind"] is True
+        rows = await sqlite.pending_replies(0)
+        assert len(rows) == 1
 
-    async def test_last_message_flag_reflects_last_row(self, sqlite: SqliteBackend) -> None:
-        """恢复扫描只看最后一条：最后是触发消息则补回，是非触发消息则跳过。"""
+    async def test_chatter_does_not_mask_pending_mention(self, sqlite: SqliteBackend) -> None:
+        """后来的闲聊不触发思考，也不会清除先前的 @。"""
         base = dict(scope_type="group", scope_id="qq:1", role="user", adapter_key="qq")
         await sqlite.append_conversation(**base, content="[time:t1][uid:1] 闲聊", ts_ns=100, trigger_mind=False)
         await sqlite.append_conversation(**base, content="[time:t2][uid:1] @bot 在吗", ts_ns=200, trigger_mind=True)
-        rows = await sqlite.list_scopes_with_last_message()
-        assert rows[0]["trigger_mind"] is True
+        rows = await sqlite.pending_replies(0)
+        assert len(rows) == 1
 
         await sqlite.append_conversation(
             **base, content="[time:t3][uid:1] 又没 @ 的闲聊", ts_ns=300, trigger_mind=False
         )
-        rows = await sqlite.list_scopes_with_last_message()
-        assert rows[0]["trigger_mind"] is False
+        rows = await sqlite.pending_replies(0)
+        assert [r["ts_ns"] for r in rows] == [200]
+        assert rows == await sqlite.pending_replies(0)
+        await sqlite.acknowledge_inputs("group_qq:other", frozenset({rows[0]["id"]}))
+        assert rows == await sqlite.pending_replies(0)
+        await sqlite.acknowledge_inputs("group_qq:1", frozenset({rows[0]["id"]}))
+        assert not await sqlite.pending_replies(0)
 
     async def test_fresh_db_schema_complete(self, sqlite: SqliteBackend) -> None:
         """新库建表即含全部列（schema 一次到位，无懒迁移）。"""
@@ -69,6 +69,7 @@ class TestTriggerMindColumn:
             "ts_ns",
             "adapter_key",
             "trigger_mind",
+            "reply_pending",
             "embedding_blob",
         } <= cols
 
@@ -82,8 +83,62 @@ class TestDataCenterPassthrough:
             await conv.add_conversation_record_by_everything(
                 Everything(uid=123, adapter_key="qq", content="在吗", trigger_mind=False)
             )
-            rows = await sqlite.list_scopes_with_last_message()
-            assert len(rows) == 1
-            assert rows[0]["trigger_mind"] is False
+            rows = await sqlite.pending_replies(0)
+            assert not rows
+            db = await sqlite._get_db()
+            assert (await (await db.execute("SELECT trigger_mind FROM conversation_messages")).fetchone())[0] == 0
         finally:
             await sqlite.close()
+
+
+async def test_upgrade_only_restores_legacy_tail_and_never_reopens_confirmed_input(tmp_path) -> None:
+    import sqlite3
+
+    path = tmp_path / "old.sqlite3"
+    db = sqlite3.connect(path)
+    db.execute("""CREATE TABLE conversation_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope_type TEXT, scope_id TEXT, role TEXT, content TEXT,
+        ts_ns INTEGER, adapter_key TEXT, trigger_mind INTEGER, embedding_blob BLOB)""")
+    db.executemany("INSERT INTO conversation_messages VALUES(NULL,'user',?,?,'[uid:1] hello',100,'qq',1,NULL)",
+                   [("qq:1", "user"), ("qq:1", "assistant"), ("qq:2", "user"), ("qq:3", "system")])
+    db.commit()
+    db.close()
+    for attempt in range(2):
+        backend = SqliteBackend(db_path=str(path))
+        try:
+            assert await backend.count_conversation(scope_type="user", scope_id="qq:1") == 2
+            rows = await backend.pending_replies(0)
+            if attempt == 0:
+                assert [r["scope_id"] for r in rows] == ["qq:2"]
+                await backend.acknowledge_inputs("user_qq:2", frozenset({rows[0]["id"]}))
+            else:
+                assert not rows
+        finally:
+            await backend.close()
+
+
+async def test_receipt_and_input_acknowledgement_commit_together(sqlite: SqliteBackend) -> None:
+    import sqlite3
+
+    from agent.storage.work_history import WorkReceipt
+
+    scope = "user_webui:1#session"
+    source = dict(scope_type="user", scope_id="webui:1#session")
+    for text in ("先到", "后到"):
+        await sqlite.append_conversation(**source, role="user", content=f"[time:t][uid:1] {text}")
+    await sqlite.record_reply_checkpoint(scope, adapter_key="webui", phase="reply")
+    rows = await sqlite.pending_replies(0)
+    work = WorkReceipt(scope, "工作已完成", input_ids=frozenset({rows[0]["id"]}))
+    db = await sqlite._get_db()
+    await db.execute("""
+        CREATE TEMP TRIGGER fail_settlement BEFORE UPDATE OF phase ON reply_checkpoints
+        BEGIN SELECT RAISE(ABORT, 'fault'); END
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="fault"):
+        await sqlite.insert_conversation(**source, role="system", content="回执", work=work)
+    assert await sqlite.pending_replies(0) == rows
+    assert not await sqlite.recent_work(scope)
+    await db.execute("DROP TRIGGER fail_settlement")
+    await sqlite.insert_conversation(**source, role="system", content="回执", work=work)
+    assert await sqlite.pending_replies(0) == rows[1:]
+    assert (await sqlite.recent_work(scope))[0].summary == work.summary

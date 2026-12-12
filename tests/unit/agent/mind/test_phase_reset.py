@@ -29,6 +29,7 @@ def _bare_mind() -> Any:
     """最小 Mind 实例（绕过构造）：phase 判定触达的字段 + 真实 set_phase/收口。"""
     mind = Mind.__new__(Mind)
     mind.config = MindConfig()
+    mind.pfc = PrefrontalCortex(SimpleNamespace())
     mind.phase = MindPhase.IDLE
     mind._active_scopes = set()
     mind._reflect_depth = 0

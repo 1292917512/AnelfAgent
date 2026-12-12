@@ -272,8 +272,10 @@ class TestQwenRealtime:
         assert ws.sent[-1]["type"] == "response.cancel"
 
     async def test_missing_credentials_rejected(
-        self, monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        manager = LLMManager(str(tmp_path / "models.json"))
+        monkeypatch.setattr("agent.llm.get_llm_manager", lambda: manager)
         monkeypatch.setattr(
             "agent.realtime.native.qwen.get_provider_key",
             lambda name, field="api_key": "")

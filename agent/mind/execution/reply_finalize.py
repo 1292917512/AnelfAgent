@@ -74,9 +74,18 @@ if TYPE_CHECKING:
     from agent.mind.mind import Mind
 
 
-# ==================================================================
-# 思维循环结束处理
-# ==================================================================
+def _settled_inputs(mind: Mind, anything: Everything, completion: dict | None) -> frozenset[int]:
+    """正常收尾确认已展示的输入。明确停止还覆盖准备中的来信，关停留待下次核验。"""
+    if not completion:
+        return frozenset()
+    reason = completion.get("reason")
+    observed = frozenset[int](completion.get("observed_inputs", ()))
+    if reason == "completed":
+        return observed
+    if reason == "interrupted" and not getattr(getattr(mind, "interrupts", None), "closing", False):
+        return observed | getattr(anything, "_reply_input_ids", frozenset())
+    return frozenset()
+
 
 async def finish_think(
         mind: Mind,
@@ -98,14 +107,19 @@ async def finish_think(
     实时语音引擎据此归因结算（旧轮迟到的完成事件不再误杀新一轮语音流）。
     """
     execution_summary = _build_execution_summary(tool_chain, execution_steps)
+    scope = getattr(anything, "entity_scope", "")
+    input_ids = _settled_inputs(mind, anything, completion)
     if execution_summary.startswith(_EXEC_SUMMARY_HEADER):
-        scope = getattr(anything, "entity_scope", "") if anything is not None else ""
         await mind.conversation_data.append_context(
             anything,
             _compact_summary_for_history(execution_summary), role="system",
-            work=WorkReceipt(scope, execution_summary, iterations, interrupted=bool(
-                completion and completion.get("reason") == "interrupted")) if scope else None,
+            work=WorkReceipt(
+                scope, execution_summary, iterations, input_ids=input_ids,
+                interrupted=bool(completion and completion.get("reason") == "interrupted"),
+            ) if scope else None,
         )
+    elif scope and input_ids:
+        await mind.conversation_data.router.sqlite.acknowledge_inputs(scope, input_ids)
 
     await complete_reply(
         mind, anything, "", iterations,

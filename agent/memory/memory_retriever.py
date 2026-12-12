@@ -30,8 +30,8 @@ from core.sanitizer import truncate_middle
 
 from .cognee.query_scope import query_scope
 from .dated_recall import calendar_guide, calendar_window, include_calendar_sources
-from .embedding import Embedder, read_shared_vector
-from .evidence_followup import CANDIDATE_LIMIT, follow_evidence, undated_followup_question
+from .embedding import Embedder
+from .evidence_followup import follow_evidence, undated_followup_question
 from .evidence_sources import review_sources
 from .hub import HUB_TAG
 from .memory_store import MemoryStore
@@ -54,6 +54,7 @@ from .recall_policy import (
     reference_note_dirs,
     wants_evidence_followup,
 )
+from .recall_search import RecallSearch, SearchTask
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.tag_intel import ASSOC_PREFIXES
 
@@ -98,6 +99,22 @@ def _plan_terms(value: object, *, limit: int, max_chars: int | None = None) -> l
         if len(terms) == limit:
             break
     return terms
+
+
+def _with_coverage(
+    messages: List[Dict], focus_query: str, conversation: List[Dict], entity_scope: str, cognee_busy: bool,
+) -> List[Dict]:
+    guide = calendar_guide(focus_query, latest_user_text(conversation))
+    if not guide and messages and not lookup_focus(entity_scope):
+        guide = interval_guide(focus_query)
+    if guide:
+        messages.append({"role": "system", "content": guide})
+    if cognee_busy:
+        messages.append({"role": "system", "content": (
+            "[系统注入·召回范围] Cognee 索引正在写入或恢复，本轮保留已完成的原生记忆检索，"
+            "未等待图谱。这不表示图谱中没有相关事实；若回答仍需图谱或跨实体证据，"
+            "请说明资料覆盖范围，并在索引空闲后主动 recall 补查。")})
+    return messages
 
 
 class MemoryRetriever:
@@ -224,12 +241,9 @@ class MemoryRetriever:
             base_deadline = min(cutoff, t0 + search_window)
             focus_query = self._extract_focus_query(conversation)
 
-            async def profiles() -> List[Dict]:
-                return await read_supplement(
-                    self._load_entity_profiles(all_scopes, focus_query), base_deadline, [], "实体画像",
-                )
-
-            profiles_task = track(profiles())
+            profiles_task = track(read_supplement(
+                self._load_entity_profiles(all_scopes, focus_query), base_deadline, [], "实体画像",
+            ))
 
             if not query:
                 log("💾 被动召回: 无有效查询，回退近期记忆", tag="思维")
@@ -244,17 +258,18 @@ class MemoryRetriever:
             plan_budget = plan_budget_seconds(recall_timeout, remaining=cutoff - t0)
 
             plan = RetrievalPlan(queries=[query] if query else [])
-            mention_tags: List[str] = []
-            cognee_busy = False
             probe_enabled = fire_probe and get_config_bool("memory_probe_enabled", True)
             probe_task: asyncio.Task[None] | None = None
             collect_evidence = probe_enabled and self._rerank_client is None and wants_evidence_followup(entity_scope)
             window = calendar_window(focus_query, latest_user_text(conversation))
-            base_vec = query_vec
-            native_candidates: list[MemorySearchResult] = []
             evidence_candidates: list[MemorySearchResult] | None = (
                 [] if fire_probe and self._rerank_client is None and (lookup_focus(entity_scope) or collect_evidence
                       or (probe_enabled and current_recall_policy(entity_scope).level == "deep")) else None)
+
+            search = RecallSearch(
+                self._store, self._embedder, self._cognee_config, query, k, min_score,
+                reference_dirs, query_vec, query_vec_task, evidence_candidates,
+            )
 
             async def _complete_probe() -> None:
                 try:
@@ -265,197 +280,43 @@ class MemoryRetriever:
                 except Exception as exc:
                     log(f"首轮深探失败: {exc}", "DEBUG", tag="记忆")
 
-            def with_coverage(messages: List[Dict]) -> List[Dict]:
-                guide = calendar_guide(focus_query, latest_user_text(conversation))
-                if not guide and messages and not lookup_focus(entity_scope):
-                    guide = interval_guide(focus_query)
-                if guide:
-                    messages.append({"role": "system", "content": guide})
-                if cognee_busy:
-                    messages.append({"role": "system", "content": (
-                        "[系统注入·召回范围] Cognee 索引正在写入或恢复，本轮保留已完成的原生记忆检索，"
-                        "未等待图谱。这不表示图谱中没有相关事实；若回答仍需图谱或跨实体证据，"
-                        "请说明资料覆盖范围，并在索引空闲后主动 recall 补查。")})
-                return messages
+            async def planned_recall() -> List[MemorySearchResult]:
+                nonlocal plan, probe_task, cutoff
+                from .recall_fast import search_local
 
-            # 检索规划 + 查询提及识别 + 多路检索并行（都在检索关键路径上）
-            # 规划：轻量 LLM 把对话尾部转成结构化计划（多查询/实体/是否深探，
-            # 含实体→图谱节点解析），失败/超预算回退原查询单发——召回由 LLM 决策
-            # 而非被动关键词匹配
-            # 提及识别：对话中提到的已知实体/话题 → 标签（主评分与联想种子）
-            async def _mentions() -> List[str]:
-                try:
-                    return await self._store.extract_query_mentions(query)
-                except Exception as exc:
-                    log(f"查询提及识别失败: {exc}", "DEBUG", tag="思维")
-                    return []
-
-            async def _planned_recall() -> List[MemorySearchResult]:
-                nonlocal plan, mention_tags, probe_task, cutoff
                 if loop.time() >= cutoff:
-                    from .recall_fast import search_local
                     return await search_local(self, query, deadline=cutoff)
-                # 规划与检索并行：原查询 lane 先行（复用预计算 query_vec，零
-                # embed 成本），规划慢/超预算只损失多查询增强，不再挤占检索
-                # 预算；计划 lanes 在规划完成后增量追加
-                plan_task = track(
-                    self.plan_retrieval(query, timeout=plan_budget))
-                # 提及识别是本地 FTS 查询（毫秒级），先完成供全部 lane 共享标签
-                mention_tags = await read_supplement(_mentions(), base_deadline, [], "提及识别")
+                plan_task = track(self.plan_retrieval(query, timeout=plan_budget))
+                search.mentions = await read_supplement(search.extract_mentions(), base_deadline, [], "提及识别")
                 if loop.time() >= cutoff:
-                    from .recall_fast import search_local
                     return await search_local(self, query, deadline=cutoff)
-                partial_lanes: dict[asyncio.Future, List[MemorySearchResult]] = {}
-
-                async def native_search(q: str, pool_size: int) -> list[MemorySearchResult]:
-                    nonlocal base_vec
-                    # 只有原生检索依赖本地向量，Cognee 可以直接用查询文本启动。
-                    if q == query and query_vec_task is not None:
-                        vec = await read_shared_vector(query_vec_task)
-                    elif q == query and query_vec is not None:
-                        vec = query_vec
-                    else:
-                        vec = await self._embedder.embed_query(q)
-                    if q == query:
-                        base_vec = vec
-                    hits = await self._store.search_unified(
-                        query=q, query_vec=vec, query_tags=mention_tags or None, limit=pool_size,
-                        min_score=min_score, exclude_note_dirs=reference_dirs,
-                        evidence_candidates=evidence_candidates if q == query else None,
-                    )
-                    if evidence_candidates is not None and q == query:
-                        native_candidates.extend(hits[:CANDIDATE_LIMIT])
-                    return hits
-
-                async def _query_search(
-                    q: str, *, targeted: bool = False,
-                    remote_after: asyncio.Future[List[MemorySearchResult]] | None = None,
-                ) -> List[MemorySearchResult]:
-                    nonlocal cognee_busy
-                    owner = asyncio.current_task()
-
-                    def preserve(results: List[MemorySearchResult]) -> None:
-                        if owner is not None:
-                            partial_lanes[owner] = results
-
-                    from .cognee.fusion import RecallDiagnostics, federated_search
-                    from .cognee.runtime import get_cognee_client
-                    cognee_config = self._cognee_config()
-                    diagnostic = RecallDiagnostics()
-                    try:
-                        return await federated_search(
-                            native_search(q, k * cognee_config.recall_pool_multiplier),
-                            query=q,
-                            client=get_cognee_client(),
-                            config=cognee_config,
-                            limit=k,
-                            query_tags=mention_tags or None,
-                            node_names=plan.node_keys if targeted else None,
-                            on_results=preserve,
-                            resolve_sources=self._store.resolve_memory_references,
-                            diagnostics=diagnostic,
-                            remote_after=remote_after,
-                        )
-                    finally:
-                        cognee_busy |= diagnostic.cognee == "busy"
-
-                # 多窗口补充：以最近一条用户消息为焦点查询（即时窗口，捕捉当前
-                # 话题）；焦点不参与共识计数，与计划查询重复时仅多一次 embed
-                # （融合按 key 去重，重复无害）
-                async def _focus_search() -> List[MemorySearchResult]:
-                    focus_vec = await self._embedder.embed_query(focus_query)
-                    return await self._store.search_unified(
-                        query=focus_query,
-                        query_vec=focus_vec,
-                        limit=k,
-                        min_score=min_score,
-                        exclude_note_dirs=reference_dirs,
-                    )
-
-                # 基础 lane：原查询恒先行（计划全换词也只做增强，不替换基础
-                # 检索角度）
-                base_task = track(_query_search(query))
-                focus_task = (
-                    track(_focus_search())
-                    if focus_query and focus_query != query else None)
-
+                base = track(search.federated(query))
+                focus = track(search.focus(focus_query)) if focus_query and focus_query != query else None
                 try:
-                    # 外兜底比 plan_retrieval 内预算宽 1s：内部超时正常自收口，
-                    # 此层仅防规划自身失控（内部机制失效/被替换）
                     plan = await asyncio.wait_for(plan_task, timeout=min(plan_budget + 1.0, max(0.0, cutoff - loop.time())))
-                except asyncio.TimeoutError:
-                    log(f"💾 检索规划超时（{plan_budget:.1f}s），回退原查询",
-                        "WARNING", tag="思维")
-                    plan = RetrievalPlan(queries=[query] if query else [])
-                # 未使用的规划时间不转给慢检索、重排或深探。
+                except TimeoutError:
+                    log(f"检索规划超时（{plan_budget:.1f}s），回退原查询", "WARNING", tag="思维")
                 cutoff = min(cutoff, loop.time() + search_window)
                 if plan_ready is not None and not plan_ready.done():
                     plan_ready.set_result(list(plan.queries))
                 if probe_enabled:
                     probe_task = track(_complete_probe())
-                # 计划 lanes：同串已由基础 lane 覆盖（query_vec 复用零开销），
-                # 跳过；首条异于原查询的计划查询带实体定向（首条即原查询时
-                # 本轮放弃定向，node_keys 邻域仍供深探）
-                targeted_used = False
-                plan_lane_tasks: List[asyncio.Future] = []
-                primary_plan_task = base_task if plan.queries and plan.queries[0] == query else None
-                for q in dict.fromkeys(plan.queries[:3]):
-                    if not q or q == query:
+                planned: list[SearchTask] = []
+                primary = base if plan.queries and plan.queries[0] == query else None
+                for text in dict.fromkeys(plan.queries[:3]):
+                    if not text or text == query:
                         continue
-                    task = track(_query_search(
-                        q, targeted=not targeted_used,
-                        remote_after=primary_plan_task if probe_enabled and plan.deep_needed else None,
+                    task = track(search.federated(
+                        text, node_names=plan.node_keys if not planned else None,
+                        remote_after=primary if probe_enabled and plan.deep_needed else None,
                     ))
-                    plan_lane_tasks.append(task)
-                    if primary_plan_task is None:
-                        primary_plan_task = task
-                    targeted_used = True
-                # 共识段在前（merge_consensus 按前 N 条 lane 计数），基础与
-                # 焦点 lane 只参与合并竞争
-                all_lanes: List[asyncio.Future] = [
-                    *plan_lane_tasks, base_task,
-                    *([] if focus_task is None else [focus_task])]
-                # 非破坏式收尾：到点只收割已落地 lane（asyncio.wait 不取消在途
-                # 任务，取消动作显式做），慢路/挂死路不再拖垮或丢弃整轮召回
-                _done, pending = await asyncio.wait(
-                    all_lanes, timeout=max(0.0, cutoff - loop.time()))
-                lanes: List[List[MemorySearchResult]] = []
-                n_plan_landed = 0
-                for i, t in enumerate(all_lanes):
-                    if t in pending:
-                        partial = partial_lanes.get(t)
-                        if partial:
-                            lanes.append(partial)
-                            if i < len(plan_lane_tasks):
-                                n_plan_landed += 1
-                        continue
-                    exc = t.exception()
-                    if exc is not None:
-                        log(f"召回检索 lane 失败: {exc}", "DEBUG", tag="思维")
-                        continue
-                    lanes.append(t.result())
-                    if i < len(plan_lane_tasks):
-                        n_plan_landed += 1
-                if pending:
-                    for t in pending:
-                        t.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    if lanes:
-                        log(f"💾 被动召回部分超时（{loop.time() - t0:.1f}s）："
-                            f"{len(lanes)}/{len(all_lanes)} 路检索完成，取已落地结果",
-                            "DEBUG", tag="思维")
-                    else:
-                        log(f"💾 被动召回超时（{loop.time() - t0:.1f}s），回退近期记忆",
-                            "WARNING", tag="思维")
-                        try:
-                            from . import metrics
-                            metrics.incr("recall.timeout")
-                        except Exception:
-                            pass
-                return self.merge_consensus(
-                    lanes, limit=k * 2, consensus_lanes=n_plan_landed)
+                    planned.append(task)
+                    primary = primary or task
+                lanes, count = await search.collect(planned, base, focus, cutoff)
+                return self.merge_consensus(lanes, limit=k * 2, consensus_lanes=count)
 
-            results = await _planned_recall()
+            results = await planned_recall()
+            native_candidates = search.native_candidates
 
             async def optional(
                 operation: Callable[[], Awaitable[List[MemorySearchResult]]], fallback: List[MemorySearchResult],
@@ -476,13 +337,13 @@ class MemoryRetriever:
             results = boost_scope_matches(results, scope_tags_from_entity_scopes(all_scopes))
 
             # 关联扩展：沿标签网络发现一跳关联记忆（想到一件事 → 联想到相关的事）
-            results = await optional(lambda: self._expand_associations(results, limit=k, extra_seeds=mention_tags), results)
+            results = await optional(lambda: self._expand_associations(results, limit=k, extra_seeds=search.mentions), results)
 
             if self._rerank_client and len(results) > 1:
                 results = await optional(lambda: self._apply_rerank(query, results, k), results)
 
             if window:
-                results = await optional(lambda: include_calendar_sources(self._store, window, focus_query, results, k, base_vec), results)
+                results = await optional(lambda: include_calendar_sources(self._store, window, focus_query, results, k, search.base_vec), results)
 
             if not results:
                 log("💾 统一搜索无结果，回退近期记忆", tag="思维")
@@ -492,7 +353,7 @@ class MemoryRetriever:
                 entity_msgs = await profiles_task
                 if probe_task is not None:
                     await probe_task
-                return entity_msgs, with_coverage(pinned_msgs + fallback)
+                return entity_msgs, _with_coverage(pinned_msgs + fallback, focus_query, conversation, entity_scope, search.cognee_busy)
 
             # 隐式反馈：仅对 memories 表结果更新访问计数
             mem_ids = [
@@ -553,7 +414,7 @@ class MemoryRetriever:
                 path_str = f" {r.path}" if r.path else ""
                 log(f"  💡 {src_label}{tag_str}{path_str} score={r.score:.2f}: {r.snippet[:50]}", tag="思维")
 
-            return entity_msgs, with_coverage(memory_msgs)
+            return entity_msgs, _with_coverage(memory_msgs, focus_query, conversation, entity_scope, search.cognee_busy)
         finally:
             if plan_ready is not None and not plan_ready.done():
                 plan_ready.set_result([])

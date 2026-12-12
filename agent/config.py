@@ -51,7 +51,7 @@ _MIND_CONFIGS = {
         },
         "heartbeat_busy_defer_seconds": {
             "title": "心跳忙碌延后间隔",
-            "description": "心跳忙碌延后轮询间隔（AI 回复/反思执行中时按此间隔轮询，空闲后立即补跑心跳）",
+            "description": "主思维忙碌时延后提交心跳的秒数，也是已受理后台工作让路给新消息的宽限期",
             "default": 60.0,
             "advanced": True,
             "min": 5,
@@ -242,6 +242,12 @@ _MIND_CONFIGS = {
             "default": 50,
             "advanced": True,
         },
+        "cross_channel_narrative_max_chars": {
+            "description": "跨会话通知每轮共享字符预算，超出时仅提示摘要并保留未读，0 关闭",
+            "default": 12000,
+            "advanced": True,
+            "unit": "字符",
+        },
         "cross_channel_narrative_max_items": {
             "description": "实时感知的其他待回复会话数上限（群聊仅 @ AI，私聊正常感知）",
             "default": 3,
@@ -389,6 +395,7 @@ class MindConfig:
     cross_channel_recall_max_results: int = 3
     cross_channel_recall_scan_limit: int = 50
     cross_channel_narrative_max_items: int = 3
+    cross_channel_narrative_max_chars: int = 12000
     # 工具系统提示规则（每条一行，注入到 LLM system prompt）；实际内容由 mind_config.json 提供
     tool_system_rules: List[str] = field(default_factory=list)
 

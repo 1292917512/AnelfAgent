@@ -7,11 +7,11 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List
 
+from agent.task.files import definition_files, definition_path, locate_definition, write_definition
 from core.log import log
 from core.path import ConfigPaths
 from services._runtime import get_runtime
@@ -78,13 +78,17 @@ def _sanitize_folder(folder: str) -> str:
 
 
 def _task_path(name: str, folder: str = "") -> Path:
-    if "/" in name or "\\" in name or name in {".", ".."}:
-        raise TaskServiceError("非法的任务名称", status_code=400)
-    base = _tasks_dir() / folder if folder else _tasks_dir()
-    resolved = base.resolve()
-    if not resolved.is_relative_to(_tasks_dir().resolve()):
-        raise TaskServiceError("非法的任务文件夹路径", status_code=400)
-    return resolved / f"{name}.json"
+    try:
+        return definition_path(_tasks_dir(), name, folder)
+    except ValueError as exc:
+        raise TaskServiceError(str(exc)) from exc
+
+
+def _locate_task(name: str) -> Path:
+    try:
+        return locate_definition(_tasks_dir(), name)
+    except ValueError as exc:
+        raise TaskServiceError(str(exc), status_code=409) from exc
 
 
 def _task_folder_of(json_file: Path) -> str:
@@ -185,10 +189,7 @@ class TaskService:
 
         _ensure_tasks_dir()
         tasks: List[Dict[str, Any]] = []
-        for json_file in sorted(_tasks_dir().rglob("*.json")):
-            # 跳过任务运行数据文件（如 <name>.handoff.json），与 TaskRegistry.reload 同口径
-            if json_file.name.endswith(".handoff.json"):
-                continue
+        for json_file in definition_files(_tasks_dir()):
             try:
                 data = _normalize_task(json.loads(json_file.read_text("utf-8")))
                 data["folder"] = _task_folder_of(json_file)
@@ -230,7 +231,6 @@ class TaskService:
             TaskStorageError: 文件写入失败。
         """
         from agent.task.registry import task_files_lock
-        from core.file_utils import atomic_write_text
 
         _ensure_tasks_dir()
         folder = _sanitize_folder(str(payload.get("folder") or ""))
@@ -252,10 +252,9 @@ class TaskService:
 
         try:
             async with task_files_lock:
-                if p.exists():
+                if p.exists() or _locate_task(name).exists():
                     raise TaskServiceError(f"任务 [{name}] 已存在", status_code=409)
-                p.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_text(p, json.dumps(task_data, ensure_ascii=False, indent=2))
+                write_definition(p, task_data)
         except TaskServiceError:
             raise
         except Exception as e:
@@ -286,6 +285,8 @@ class TaskService:
         old_folder = _sanitize_folder(folder)
         async with task_files_lock:
             existing = _load_task(name, old_folder)
+            if updates.get("name", name) != name or _locate_task(name).resolve() != _task_path(name, old_folder):
+                raise TaskServiceError("更新任务时名称必须与原定义一致", status_code=409)
             provided_fields = set(updates)
             updates = dict(updates)
             new_folder = _sanitize_folder(updates.pop("folder")) if "folder" in updates else None
@@ -309,20 +310,13 @@ class TaskService:
                 raise TaskServiceError(f"任务 [{name}] 在目标文件夹已存在", status_code=409)
 
             try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                # 先写临时文件再 os.replace 原子替换；移动场景写新成功后才删旧，
-                # 写新失败时旧文件保持不动（tmp 清理后抛出）
-                tmp = target.with_name(target.name + ".tmp")
-                try:
-                    tmp.write_text(
-                        json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8"
-                    )
-                    os.replace(tmp, target)
-                except Exception:
-                    tmp.unlink(missing_ok=True)
-                    raise
+                write_definition(target, existing)
                 if moving:
-                    _task_path(name, old_folder).unlink()
+                    try:
+                        _task_path(name, old_folder).unlink()
+                    except OSError:
+                        target.unlink()
+                        raise
             except Exception as e:
                 raise TaskStorageError("写入任务配置", e) from e
 
@@ -347,8 +341,11 @@ class TaskService:
                 p.unlink()
             except Exception as e:
                 raise TaskStorageError("删除任务", e) from e
+            still_defined = any(path.stem == name for path in definition_files(_tasks_dir()))
 
         self.reload_registry()
+        if still_defined:
+            return
         self._remove_task_schedule(name)
         self._clear_task_history(name)
 

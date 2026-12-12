@@ -64,6 +64,7 @@ def wire_runtime(
     from agent.skills.execution import check_required_skills
     from agent.skills.tools import SkillToolDeps, skill_tools_port
     from agent.storage.conversation_fold import fold_data_port
+    from agent.task.tools import task_engine_port
     from core.tool_preconditions import tool_precondition_port
     from entities.sticker.worker import image_index_worker_port
     tool_precondition_port.set(partial(check_required_skills, skills.store))
@@ -71,6 +72,7 @@ def wire_runtime(
 
     # 思维工具组（scheduler / session_tools / short_term_tools 共用）
     mind_port.set(mind)
+    task_engine_port.set(mind.heartbeat_engine)
     from agent.execution_control import execution_control_port, execution_stop_handler
     execution_control_port.set(execution_stop_handler(mind, delegation_manager))
 

@@ -158,6 +158,7 @@ class HeartbeatEngine:
         self._seed_declared_schedules()
         self.executor = TaskExecutor(mind, memory)
         self._total_ticks: int = 0
+        self._due_since: dict[str, int] = {}
         self._event_archive_after = ""
         self._task_failures: Dict[str, int] = {}
         # 定时任务连续失败达上限后的"今日放弃"台账（任务名 → 放弃日期）：
@@ -413,12 +414,7 @@ class HeartbeatEngine:
         except Exception as e:
             log(f"定时提醒检查失败: {e}", "DEBUG", tag="心跳")
 
-        # 回复优先：用户回复进行中时本 tick 只做维护与提醒，不启动新任务。
-        # 任务上下文是启动时刻的快照（对话历史周期内不重读），与在途回复
-        # 并发会双方各认为「还没回复」而对同一问题双答（2026-09-14 双发
-        # 事故）。让路语义与心跳忙碌延后一致：不递增任何计数器，回复收尾后的
-        # 下个 tick 自然补跑（调度层防线；出站层见
-        # agent/channel/outbound_guard.py）。
+        # 回复时只做维护，不累计到期拍数。
         good_runs: dict[str, float] | None = None
         if not self.mind.is_reply and any(s.mode == ScheduleMode.SCHEDULED for s in self.config.task_schedules):
             try:
@@ -435,6 +431,8 @@ class HeartbeatEngine:
         # 计数器脏标记：无 heartbeat/idle 模式调度且未执行任务时跳过落盘
         dirty = False
         today_str = datetime.now().strftime("%Y-%m-%d")
+        candidates: list[tuple[int, int, TaskDefinition]] = []
+        due: dict[str, int] = {}
 
         for idx, schedule in enumerate(self.config.task_schedules):
             task = self.task_registry.get(schedule.task_name)
@@ -460,10 +458,9 @@ class HeartbeatEngine:
             if schedule.mode == ScheduleMode.HEARTBEAT:
                 schedule.beat_count += 1
                 dirty = True
-                if schedule.beat_count >= schedule.every_n_beats and pending_task is None:
-                    pending_task = task
-                    pending_schedule_idx = idx
-
+                if schedule.beat_count < schedule.every_n_beats:
+                    continue
+                first_due = self._total_ticks - (schedule.beat_count - schedule.every_n_beats)
             elif schedule.mode == ScheduleMode.SCHEDULED:
                 # 连续失败达上限的定时任务今日不再重试（跨日自动恢复）
                 if self._task_giveup_dates.get(schedule.task_name) == today_str:
@@ -471,9 +468,17 @@ class HeartbeatEngine:
                 if good_runs is None:
                     continue
                 last_good_ts = good_runs.get(schedule.task_name, 0.0)
-                if self._is_scheduled_now(schedule.schedule_times, last_good_ts) and pending_task is None:
-                    pending_task = task
-                    pending_schedule_idx = idx
+                if not self._is_scheduled_now(schedule.schedule_times, last_good_ts):
+                    continue
+                first_due = self._due_since.get(task.name, self._total_ticks)
+            else:
+                continue
+            due[task.name] = first_due
+            candidates.append((first_due, idx, task))
+
+        self._due_since = due
+        if candidates:
+            _, pending_schedule_idx, pending_task = min(candidates, key=lambda item: item[:2])
 
         # 空闲评估：本 tick 无其他到期任务时，idle 调度按连续空闲拍数触发。
         if pending_task is None:
@@ -559,6 +564,7 @@ class HeartbeatEngine:
             # 执行期间任务工具/Web 保存可能触发 reload 换掉 self.config，
             # 用执行前缓存的引用会把复位写进孤儿对象（丢失后任务被立即重跑）。
             # 定时任务的"今日已跑"无需在此记账：执行历史在任务终态已原子落盘
+            self._due_since.pop(pending_task.name, None)
             current = self.config.get_schedule(pending_task.name)
             if current is not None:
                 if current.mode == ScheduleMode.HEARTBEAT:
@@ -1183,6 +1189,11 @@ class HeartbeatEngine:
                 return True
         return False
 
+    def overdue_beats(self, name: str) -> int:
+        """达到执行条件后尚未获得执行机会的拍数。"""
+        since = self._due_since.get(name)
+        return self._total_ticks - since + 1 if since is not None else 0
+
     def get_status(self) -> Dict[str, Any]:
         """返回心跳引擎运行状态。"""
         activity_ts = float(getattr(self.mind, "last_activity_ts", 0.0) or 0.0)
@@ -1197,6 +1208,7 @@ class HeartbeatEngine:
             "schedules": [
                 {
                     **s.to_dict(),
+                    "overdue_beats": self.overdue_beats(s.task_name),
                     "task_exists": self.task_registry.get(s.task_name) is not None,
                     "task_enabled": (self.task_registry.get(s.task_name) or TaskDefinition(name="")).enabled,
                     "model_id": s.model_id,

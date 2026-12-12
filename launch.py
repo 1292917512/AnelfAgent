@@ -201,9 +201,10 @@ def main(argv: list[str] | None = None) -> None:
     set_log_level(args.log_level)
     _setup_faulthandler()
 
+    app = create_application(args)
     try:
-        asyncio.run(create_application(args).run())
-    except (KeyboardInterrupt, SystemExit):
+        asyncio.run(app.run())
+    except KeyboardInterrupt:
         pass
 
     from core.lifecycle import RESTART_EXIT_CODE, Lifecycle
@@ -213,6 +214,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(RESTART_EXIT_CODE)
+    if app.last_startup is not None and not app.last_startup.success:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

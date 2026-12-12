@@ -332,3 +332,42 @@ class TestReplyToolJournal:
 
         assert build_reply_journal(SimpleNamespace(), "s") is None
         assert build_reply_journal(SimpleNamespace(conversation_data=None), "") is None
+
+
+async def test_restarting_twice_before_reply_keeps_mention_without_duplicate_history(conv_data, monkeypatch):
+    from agent.messages import MessageGroupUser
+    from agent.mind.execution.recovery import restore_inbox
+    from agent.mind.prefrontal_cortex import PrefrontalCortex
+
+    monkeypatch.setattr("agent.mind.execution.recovery.collect_crash_context", lambda: "")
+    db = conv_data.router.sqlite
+    mention = MessageGroupUser(uid="1", group_id="2", adapter_key="qq", to_me=True, text_content="请查报告")
+    chatter = MessageGroupUser(uid="3", group_id="2", adapter_key="qq", text_content="收到", trigger_mind=False)
+    for message in (mention, chatter):
+        await conv_data.add_conversation_record_by_everything(message)
+    await db.record_reply_checkpoint(mention.entity_scope, adapter_key="qq", phase="reply")
+    for _ in range(2):
+        mind = SimpleNamespace(conversation_data=conv_data, pfc=PrefrontalCortex(SimpleNamespace(), conv_data))
+        await restore_inbox(mind)
+        assert mind.pfc.get_unread_count(mention.entity_scope) == 1
+        assert mind.pfc.get_pending_signal(mention.entity_scope).to_me
+        assert mind.pfc.get_pending_signal(mention.entity_scope).recovered
+        assert await db.count_conversation(scope_type="group", scope_id=mention.scope_id) == 3
+    await mind.pfc.acknowledge_delivery(mention.entity_scope, frozenset({mention._conversation_row_id}))
+    await restore_inbox(mind)
+    assert not mind.pfc.has_pending_tasks()
+
+
+@pytest.mark.parametrize(("reason", "closing", "settled"), [
+    ("completed", False, {1}),
+    ("interrupted", False, {1, 2}),
+    ("interrupted", True, set()),
+    ("failed", False, set()),
+    ("budget_exhausted", False, set()),
+])
+def test_input_settlement_distinguishes_stop_from_restart(reason, closing, settled):
+    from agent.mind.execution.reply_finalize import _settled_inputs
+
+    mind = SimpleNamespace(interrupts=SimpleNamespace(closing=closing))
+    target = SimpleNamespace(_reply_input_ids=frozenset({2}))
+    assert _settled_inputs(mind, target, {"observed_inputs": {1}, "reason": reason}) == settled

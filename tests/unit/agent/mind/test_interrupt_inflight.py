@@ -92,7 +92,7 @@ async def test_stop_during_context_preparation_closes_work_and_reports_cancelled
 
     monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", prepare)
     completed = AsyncMock()
-    monkeypatch.setattr(loop, "complete_reply", completed)
+    monkeypatch.setattr("agent.mind.execution.reply_finalize.complete_reply", completed)
     events = []
 
     async def finish(payload):

@@ -17,9 +17,10 @@ from agent.mind.autonomous import MindPhase
 from agent.mind.execution.loop import think_loop
 from agent.mind.execution.messages import (
     _consume_pending_for_scope,
+    conversation_input_ids,
     snapshot_watermark,
 )
-from agent.mind.execution.reply_finalize import complete_reply, fail_reply
+from agent.mind.execution.reply_finalize import fail_reply, finish_think
 from agent.mind.execution.reply_journal import clear_settled_reply
 from agent.mind.execution.state import ThinkMode
 from agent.mind.execution.tool_execution import _await_with_abort
@@ -103,7 +104,7 @@ async def reply_entry(
                          completion=completion)
     except Exception as exc:
         await fail_reply(mind, anything, exc, completion=completion)
-    return completion.get("reason") != "failed"
+    return completion.get("reason") == "completed"
 
 
 async def reply_loop(
@@ -188,14 +189,12 @@ async def reply_loop(
                     anything, f"[系统] 本次回复在准备上下文时被中断（{reason}），尚未开始模型和工具执行。",
                     role="system",
                 )
-                await complete_reply(mind, anything, "", 0, completion=completion, turn_id=activity.turn_id)
+                await finish_think(mind, anything, [], 0, completion=completion, turn_id=activity.turn_id)
                 return
             active_tools, base_messages = prepared
-            # 历史快照已覆盖该 scope 当前全部消息：消费到达时入队的待处理条目，
-            # 避免快照内消息在周期结束后另起周期导致重复回复
             if anything:
                 through_ts, activity.through_message_id = snapshot_watermark(base_messages)
-                _consume_pending_for_scope(mind, anything, through_ts=through_ts)
+                _consume_pending_for_scope(mind, scope, through_ts, conversation_input_ids(base_messages))
             options: dict[str, Any] = {"push_watermark": push_watermark} if push_watermark else {}
             await think_loop(
                 mind,

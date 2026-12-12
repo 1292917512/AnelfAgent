@@ -82,7 +82,7 @@ async def test_scheduled_plugin_file_confirmed_once_across_restore(manager, plug
         return "Report delivered"
 
     mind = SimpleNamespace(reflect=reflect, last_activity_ts=0.0, is_reply=False)
-    monkeypatch.setattr("agent.task.executor.coordinator.prepare_recollection", AsyncMock(return_value=[]))
+    monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", AsyncMock(return_value=[]))
     monkeypatch.setattr("agent.mind.tools.scheduler.check_due_reminders", AsyncMock())
     monkeypatch.setattr(HeartbeatEngine, "_run_maintenance", AsyncMock())
     monkeypatch.setattr("agent.heartbeat.engine.get_heartbeat_config", lambda: HeartbeatConfig(

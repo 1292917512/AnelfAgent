@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from agent.heartbeat.log import append_entry as _hb_append
 from agent.memory.memory_types import MemoryEntry, MemoryType
@@ -20,6 +20,7 @@ from agent.mind.autonomous import Decision, DecisionType, MindPhase
 from agent.mind.execution.reply import run_owned_reply
 from agent.task.reflection import SELF_REFLECTION_TASK
 from core.log import log
+from core.tool_results import extract_error_text
 
 if TYPE_CHECKING:
     from agent.mind.mind import Mind
@@ -35,15 +36,15 @@ async def execute_decision(mind: Mind, decision: Decision) -> bool:
     elif decision.type == DecisionType.REFLECT:
         return bool(await execute_reflect(mind, decision))
     elif decision.type == DecisionType.REMEMBER:
-        await execute_remember(mind, decision)
+        return await execute_remember(mind, decision)
     elif decision.type == DecisionType.PROACTIVE:
         return await execute_proactive(mind, decision)
     elif decision.type == DecisionType.TOOL_ACTION:
-        await execute_tool_action(mind, decision)
+        return await execute_tool_action(mind, decision)
     elif decision.type == DecisionType.PLAN:
-        await execute_plan(mind, decision)
+        return await execute_plan(mind, decision)
     elif decision.type == DecisionType.SELF_TASK:
-        await execute_self_task(mind, decision)
+        return await execute_self_task(mind, decision)
     return True
 
 
@@ -79,14 +80,14 @@ async def execute_reflect(mind: Mind, decision: Optional[Decision] = None) -> in
             mind.driver.request_cycle()
 
 
-async def execute_remember(mind: Mind, decision: Decision) -> None:
+async def execute_remember(mind: Mind, decision: Decision) -> bool:
     """将决策内容存入语义记忆——与 memorize 工具同一套去重裁决管线。
 
     save honesty：裁决结果写入心跳日志（模型在后续自省/心跳中可见），
     重复跳过/合并更新都不是"新记一条"，避免静默吞没导致的谎报。
     """
     if not decision.content or not mind.memory_store:
-        return
+        return False
     from agent.memory import metrics
     store = mind.memory_store
     content = decision.content
@@ -107,7 +108,7 @@ async def execute_remember(mind: Mind, decision: Decision) -> None:
             metrics.incr("write.dedup_rule_skip")
             log("AI 主动记忆裁决: 重复跳过（规则）", tag="思维")
             _hb_append(f"主动记忆裁决: 与既有记忆重复，未写入 - {content[:60]}")
-            return
+            return True
 
         # 第二级：LLM 语义裁决（store / skip / update / merge）
         from agent.memory.dedup import RetainedDuplicate, commit_dedup_target, gather_dedup_candidates, judge_write
@@ -120,12 +121,12 @@ async def execute_remember(mind: Mind, decision: Decision) -> None:
         if isinstance(committed, RetainedDuplicate) or (action == "skip" and not verdict.get("target_id")):
             log(f"AI 主动记忆裁决: 重复跳过（{verdict.get('reason', '语义重复')}）", tag="思维")
             _hb_append(f"主动记忆裁决: 已有等价记忆，未写入 - {content[:60]}")
-            return
+            return True
         if committed is not None:
             wake_embedding_worker()
             log(f"AI 主动记忆裁决: 合并更新到记忆 #{committed.id}", tag="思维")
             _hb_append(f"主动记忆裁决: 已合并更新既有记忆 #{committed.id} - {content[:60]}")
-            return
+            return True
         if action == "merge" and verdict.get("target_ids"):
             merge_ids = [int(i) for i in verdict["target_ids"]]
             keep_id = await store.merge_memories(
@@ -135,7 +136,7 @@ async def execute_remember(mind: Mind, decision: Decision) -> None:
                 wake_embedding_worker()
                 log(f"AI 主动记忆裁决: 合并 {len(merge_ids)} 条为记忆 #{keep_id}", tag="思维")
                 _hb_append(f"主动记忆裁决: 已合并为记忆 #{keep_id} - {content[:60]}")
-                return
+                return True
 
         entry = MemoryEntry(
             memory_type=MemoryType.SEMANTIC,
@@ -147,10 +148,11 @@ async def execute_remember(mind: Mind, decision: Decision) -> None:
         wake_embedding_worker()
         log(f"AI 主动记忆: 已记住 #{mid}: {content[:80]}", tag="思维")
         _hb_append(f"主动记忆裁决: 已记住 #{mid} - {content[:60]}")
+        return True
     except Exception as exc:
-        # 裁决管线故障不应杀死决策执行：记日志并放弃本次记忆（不静默谎报）
         log(f"AI 主动记忆失败: {exc}", "WARNING", tag="思维")
         _hb_append(f"主动记忆裁决: 写入失败（{exc}），未记住 - {content[:60]}")
+        return False
 
 
 async def execute_proactive(mind: Mind, decision: Decision) -> bool:
@@ -190,11 +192,34 @@ async def execute_proactive(mind: Mind, decision: Decision) -> bool:
     return await run_owned_reply(mind, anything, phase="proactive")
 
 
-async def execute_tool_action(mind: Mind, decision: Decision) -> None:
+async def _run_action(
+    mind: Mind, decision: Decision, messages: list[dict], label: str, **options: Any,
+) -> bool:
+    """统一记录内部执行终态，保留中断和未确认工具操作的核验线索。"""
+    completion: dict[str, Any] = {}
+    try:
+        output = await mind.reflect(messages, completion=completion, **options)
+        reason = str(completion.get("reason") or "unknown")
+        if reason == "completed" and not output and any(
+            extract_error_text(msg.get("content", ""))
+            for msg in completion.get("messages", []) if msg.get("role") == "tool"
+        ):
+            reason = "工具失败或结果未知"
+    except Exception as exc:
+        reason = f"执行异常 {exc}"
+    ok = reason == "completed"
+    result = "执行结束" if ok else f"未确认完成（{reason}），续做前核验已有操作"
+    detail = f"{label}{result}: {decision.content[:80]}"
+    _hb_append(detail)
+    log(detail, "DEBUG" if ok else "WARNING", tag="思维")
+    return ok
+
+
+async def execute_tool_action(mind: Mind, decision: Decision) -> bool:
     """自主执行工具操作：进入思维循环，AI 自主选择并调用工具。"""
     content = decision.content or ""
     if not content:
-        return
+        return False
 
     action_prompt = (
         f"你需要执行以下操作：{content}\n"
@@ -215,21 +240,17 @@ async def execute_tool_action(mind: Mind, decision: Decision) -> None:
             mind.char.get_personality_msg()
             + [{"role": "user", "content": action_prompt}]
     )
-    try:
-        await mind.reflect(messages, adapter_key=target.adapter_key if can_notify and target else "",
-                           allow_output_tools=not decision.target or can_notify)
-        _hb_append(f"工具操作: {content[:60]}")
-        log(f"AI 自主工具操作完成: {content[:60]}", tag="思维")
-    except Exception as exc:
-        _hb_append(f"工具操作失败: {content[:40]} - {exc}")
-        log(f"AI 自主工具操作失败: {exc}", "WARNING", tag="思维")
+    return await _run_action(
+        mind, decision, messages, "工具操作", adapter_key=target.adapter_key if can_notify and target else "",
+        allow_output_tools=not decision.target or can_notify,
+    )
 
 
-async def execute_plan(mind: Mind, decision: Decision) -> None:
+async def execute_plan(mind: Mind, decision: Decision) -> bool:
     """执行规划决策：构建规划 prompt 并进入思考循环。"""
     content = decision.content or ""
     if not content:
-        return
+        return False
 
     memory_msgs: List[Dict] = []
     if mind.retriever:
@@ -253,24 +274,16 @@ async def execute_plan(mind: Mind, decision: Decision) -> None:
             + memory_msgs
             + [{"role": "user", "content": plan_prompt}]
     )
-    try:
-        await mind.reflect(
-            messages,
-            tool_tags=["planning"],
-            extra_blocked_tools={"present_plan"},
-        )
-        _hb_append(f"规划执行: {content[:60]}")
-        log(f"AI 规划执行: {content[:60]}", "DEBUG", tag="思维")
-    except Exception as exc:
-        _hb_append(f"规划失败: {content[:40]} - {exc}")
-        log(f"AI 规划执行失败: {exc}", "WARNING", tag="思维")
+    return await _run_action(
+        mind, decision, messages, "规划", tool_tags=["planning"], extra_blocked_tools={"present_plan"},
+    )
 
 
-async def execute_self_task(mind: Mind, decision: Decision) -> None:
+async def execute_self_task(mind: Mind, decision: Decision) -> bool:
     """AI 自主执行待办任务：进入思维循环完成任务。"""
     content = decision.content or ""
     if not content:
-        return
+        return False
 
     task_prompt = (
         f"你有一个待办任务需要完成：{content}\n"
@@ -280,13 +293,7 @@ async def execute_self_task(mind: Mind, decision: Decision) -> None:
             mind.char.get_personality_msg()
             + [{"role": "user", "content": task_prompt}]
     )
-    try:
-        await mind.reflect(messages)
-        _hb_append(f"自主任务完成: {content[:60]}")
-        log(f"AI 自主任务完成: {content[:60]}", tag="思维")
-    except Exception as exc:
-        _hb_append(f"自主任务失败: {content[:40]} - {exc}")
-        log(f"AI 自主任务失败: {exc}", "WARNING", tag="思维")
+    return await _run_action(mind, decision, messages, "自主任务")
 
 
 async def _target_is_empty_conversation(scope: str) -> bool:
@@ -353,6 +360,8 @@ def _build_target_message(scope: str, signal: PendingSignal | None = None) -> Ev
     else:
         message = MessageAssistant(uid=target_id, adapter_key=adapter, session_id=session_id)
     if signal:
+        message._reply_input_ids = signal.row_ids
+        message._reply_recovered = signal.recovered
         message._trace_message_id = signal.message_id
         message._trace_input_preview = signal.preview
         message.reply_reasoning = signal.reply_reasoning

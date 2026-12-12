@@ -193,7 +193,7 @@ class TestGetHeartbeatLogTool:
         monkeypatch.setattr(hb_log, "_log_path", lambda: tmp_path / "heartbeat.md")
         hb_log.write_log(task_names=["demo"], exec_results=["REPLY 成功"])
 
-        from agent.memory.tools import get_heartbeat_log
+        from agent.heartbeat.tools import get_heartbeat_log
         raw = await get_heartbeat_log(2)
         data = json.loads(raw)
         assert data["ok"] is True
@@ -203,6 +203,6 @@ class TestGetHeartbeatLogTool:
         import agent.heartbeat.log as hb_log
         monkeypatch.setattr(hb_log, "_log_path", lambda: tmp_path / "heartbeat.md")
 
-        from agent.memory.tools import get_heartbeat_log
+        from agent.heartbeat.tools import get_heartbeat_log
         data = json.loads(await get_heartbeat_log())
         assert data["ok"] is True and data["count"] == 0

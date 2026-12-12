@@ -83,7 +83,7 @@ class FakePFC:
     def get_adapter_key(self, scope: str) -> str:
         return self.adapter_keys.get(scope, "")
 
-    def consume_scope_task(self, scope, *, through_ts=None) -> bool:
+    def consume_scope_task(self, scope, *, through_ts=None, row_ids=None) -> bool:
         return True
 
     def collect_images(self, scope: str, *, through_id: int) -> nullcontext[dict]:

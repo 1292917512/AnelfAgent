@@ -117,9 +117,12 @@ class TestTaskCrud:
         assert r.json()["folder"] == ""
 
     def test_update_move_conflict_409(self, client: TestClient, sample_task: dict) -> None:
-        """仅在真正移动且目标位置已有同名任务时才返回 409。"""
-        client.post("/api/config/tasks", json=sample_task)
-        client.post("/api/config/tasks", json={**sample_task, "folder": "daily"})
+        """拒绝新建重名任务；升级前已有的重名原件也不能互相覆盖。"""
+        assert client.post("/api/config/tasks", json=sample_task).status_code == 201
+        assert client.post("/api/config/tasks", json={**sample_task, "folder": "daily"}).status_code == 409
+        legacy = Path("tasks/daily/demo_task.json")
+        legacy.parent.mkdir()
+        legacy.write_bytes(Path("tasks/demo_task.json").read_bytes())
 
         r = client.put(
             "/api/config/tasks/demo_task",

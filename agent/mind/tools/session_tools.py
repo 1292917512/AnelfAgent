@@ -125,7 +125,9 @@ async def list_sessions() -> str:
     seen: set[str] = set()
 
     # 未读会话（待处理队列）
-    for scope, _uid, _gid, preview in mind.pfc.peek_all_tasks():
+    for position, (scope, _uid, _gid, preview) in enumerate(mind.pfc.peek_all_tasks(), start=1):
+        signal = mind.pfc.get_pending_signal(scope)
+        since = signal.first_unread_ts_ns if signal else 0
         seen.add(scope)
         act = activities.get(scope, {})
         sessions.append({
@@ -133,6 +135,8 @@ async def list_sessions() -> str:
             "label": _scope_label(scope),
             "channel": mind.pfc.get_adapter_key(scope) or act.get("adapter_key", ""),
             "unread": mind.pfc.get_unread_count(scope),
+            "queue_position": position,
+            "waiting_seconds": max(0, int(now - since / 1e9)) if since else 0,
             "preview": preview or act.get("last_preview", ""),
             "is_current": scope == current,
         })
@@ -173,12 +177,12 @@ async def list_sessions() -> str:
 
 @deferred_tool(
     group="session", tags=["always"], source="mind.session",
-    description="请求处理指定会话。主自主工作中，本批工具完成后先用目标会话独立上下文回复，再自动返回原任务继续；"
+    description="请求处理指定会话。主回复或自主工作中，本批工具结束后用目标会话独立上下文回复，再自动返回继续；"
                 "其他执行中仅排队，当前上下文和默认收件人不变。按返回的 status 判断，无需重复调用。"
                 "scope 格式：user_qq:123 / group_qq:456 / user_webui:u#chat_id。",
 )
 async def switch_session(scope: str, reason: str = "") -> str:
-    """请求指定会话的独立回复；主自主工作可在批次边界让路并恢复。
+    """请求独立回复；主工作可在批次边界让路并恢复。
 
     Args:
         scope: 目标会话标识（user_qq:123 / group_qq:456 / user_webui:u#chat_id，可由 list_sessions 获取）
@@ -209,7 +213,7 @@ async def switch_session(scope: str, reason: str = "") -> str:
             "hint": "该会话正在处理中，无需重复切换",
         }, ensure_ascii=False)
 
-    if scope not in mind.pfc.pending_user.queue and scope not in mind.pfc.pending_group.queue:
+    if not mind.pfc.has_pending_scope(scope):
         preview = _snapshot_activities(mind.pfc).get(scope, {}).get("last_preview", "")
         prompt = "[会话切换] 你主动切换到该会话处理消息"
         if reason:

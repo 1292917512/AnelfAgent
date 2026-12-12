@@ -15,7 +15,7 @@ tick() 单次心跳：
      决策续期/删除——目标规划适应长期工作，系统不做基于时间的自动清理）
      + cognee 压缩/空会话清扫等按期触发的维护项
   2. 遍历 task_schedules，递增 beat_count
-  3. 选取一个到期任务 → TaskExecutor.run() → 结果记入心跳日志
+  3. 选取等待最久的到期任务 → TaskExecutor.run() → 结果记入心跳日志
   4. 持久化计数器到 config/heartbeat.json
 ```
 
@@ -76,9 +76,11 @@ tick() 单次心跳：
 - **手动 tick 合并**：`MindDriver.submit_tick()` 在手动 tick 排队或执行期间收到的请求共用
   一次 `engine.tick()` 的结果或异常，不额外递增节拍或执行到期任务；单个等待者取消不影响
   其他等待者，关停取消全部等待者。该批次结束后再次提交才执行下一次手动 tick
-- **心跳忙碌延后**（`assistant._heartbeat_loop`）：主 Driver 有正在执行或已受理的工作时
-  不整轮跳过，按 `heartbeat_busy_defer_seconds`（默认 60s，热读取）短间隔轮询，空闲后
-  立即补跑；被延后的 tick 不递增任何计数器
+- **心跳忙碌延后**　主 Driver 忙时延后一次 `heartbeat_busy_defer_seconds`（默认 60 秒）再受理。
+  消息周期通常优先。具名任务、手动 tick 或心跳受理后等待超过同一宽限期，下一次选择时优先执行
+  其中等待最久的一项。已开始的工作仍串行收尾。
+- **到期顺序**　每拍最多运行一个任务。按拍调度使用超期拍数，定时任务记录本次进程内首次符合条件的拍次。
+  同拍到期按配置顺序选择。没有普通到期任务时再检查 idle 条件。AI 可用 `list_tasks` 查看超期拍数。
 - **同任务排队去重**：引擎 `_task_inflight` 集合（asyncio 单线程 check-then-set 无竞态）——
   `claim_task` 在排队前认领（queued 与 running 共用同一集合），tick 选 task 时跳过 inflight
   名称，手动连点/Web trigger/AI 触发/事件触发/tick 五路径共用；关停时未开始的认领随
@@ -119,8 +121,10 @@ idle 模式及其空闲计数原样保留，仍可显式手动触发。任务定
 - **模型**（`model.py`）：TaskDefinition / TaskResult；任务产出允许的记忆类型集合单点定义
   （`TASK_MEMORY_TYPES`：reflection/semantic/episodic），from_dict 与 create/update_task 校验同源，
   非法值抛错显式暴露（不静默钳制）
-- **注册表**（`registry.py`）：config/tasks/*.json 加载/CRUD；reload 跳过 `*.handoff.json` 等
-  运行数据文件
+- **任务身份**　`files.py` 统一定位和原子写入。AI 工具、Web 与注册表递归读取 `config/tasks/`，
+  排除 `*.handoff.json`。名称在所有文件夹内唯一，移动文件夹不改变调度和历史归属。
+  旧目录存在同名定义时保留文件、历史与调度配置，暂停该名称的执行并记录冲突路径。
+  核实内容并移除多余定义或改名后重新加载。
 - **执行器**（`executor.py`）：LLM 调用 + 结果存储；`task_lean_context` 精简上下文（人设+工具+
   永久记忆+任务指令，环境便签/召回/状态由任务按规则经工具取回——任务间共享稳定前缀、每轮
   prompt 更小）。最后一条任务消息先给版本信息、正文和执行规则，再附本次执行时间、上次交接与

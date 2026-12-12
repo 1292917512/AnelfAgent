@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 
 from agent.context.observation import observe_preparation
 from agent.context.preparation import model_context
+from agent.judgment.evidence import latest_user_text
 from agent.memory import recall_context  # noqa: F401
 from agent.memory.recall_policy import current_recall_policy
 from agent.messages import CharType
@@ -48,9 +49,12 @@ async def prepare_recollection(
         conversation_list, anything, scope=entity_scope, adapter=current_adapter, lean=lean,
         reply_effort=reply_effort,
     )
-    if (not lean and anything and anything.char_type == CharType.USER and inputs.recall_level in {"fast", "deep"}
+    if (not lean and anything and inputs.recall_level in {"fast", "deep"}
             and not current_recall_policy(entity_scope).tags):
-        name = mind.heartbeat_engine.task_registry.mentioned_name(anything.text_content)
+        incoming = anything.text_content if anything.char_type == CharType.USER else latest_user_text([
+            msg for msg in conversation_list if msg.get("_source", {}).get("id") in anything._reply_input_ids
+        ])
+        name = mind.heartbeat_engine.task_registry.mentioned_name(incoming) if incoming else ""
         if name:
             hint = (f'[任务原件] {name} 的执行结果、登记文件版本和送达回执可查 task_history(task_name="{name}")。'
                     '若未加载，调用 list_entity_methods(group="memory", method="task_history")。')

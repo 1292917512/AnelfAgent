@@ -91,3 +91,32 @@ class TestSweepEmptyConversations:
         second = await sqlite.sweep_empty_conversations()
         assert first["scopes"] == 1
         assert second == {"scopes": 0, "messages": 0, "summaries": 0, "checkpoints": 0}
+
+
+async def test_sweep_preserves_fresh_conversation_as_a_whole(sqlite: SqliteBackend) -> None:
+    old = time.time_ns() - 7200 * 10**9
+    await _seed(sqlite, "user", "qq:old", ["system"], ts_ns=old)
+    await _seed(sqlite, "user", "qq:new", ["assistant"], ts_ns=old)
+    await _seed(sqlite, "user", "qq:new", ["system"], ts_ns=time.time_ns())
+    await sqlite.record_reply_checkpoint("user_qq:new", adapter_key="qq", phase="reply")
+    await sqlite.upsert_conversation_summary(scope_type="user", scope_id="qq:new", summary="keep",
+                                             watermarks={}, folded_count=1)
+    report = await sqlite.sweep_empty_conversations()
+    assert report == dict(scopes=1, messages=1, summaries=0, checkpoints=0, reply_tool_journal=0)
+    assert await sqlite.count_conversation(scope_type="user", scope_id="qq:new") == 2
+    assert await sqlite.get_conversation_summary(scope_type="user", scope_id="qq:new")
+    assert [r["scope_key"] for r in await sqlite.load_reply_checkpoints()] == ["user_qq:new"]
+
+
+async def test_embedding_backfill_cannot_overwrite_concurrent_edit(sqlite: SqliteBackend) -> None:
+    row_id = await sqlite.insert_conversation(scope_type="user", scope_id="qq:new", role="user", content="old")
+    assert row_id
+
+    class Embedder:
+        async def embed_text(self, texts: list[str]) -> list[list[float]]:
+            if texts == ["old"]:
+                await sqlite.update_conversation_message(row_id, "new")
+            return [[0.5, 0.1]]
+
+    assert await sqlite.backfill_conversation_embeddings(Embedder()) == 0
+    assert await sqlite.backfill_conversation_embeddings(Embedder()) == 1

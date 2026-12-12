@@ -29,6 +29,7 @@ class WorkReceipt:
     iterations: int = 0
     interrupted: bool = False
     checkpoint_ns: int = 0
+    input_ids: frozenset[int] = frozenset()
 
 
 class WorkCoverage(StrEnum):
@@ -98,6 +99,21 @@ async def consume_checkpoint(db: aiosqlite.Connection, scope: str) -> None:
     await db.execute("DELETE FROM reply_checkpoints WHERE scope_key=?", (scope,))
 
 
+async def acknowledge_inputs(db: aiosqlite.Connection, scope: str, row_ids: frozenset[int]) -> None:
+    """只结算本会话实际覆盖的行，相关会话和迟到的消息各自保留。"""
+    if not row_ids:
+        return
+    kind, adapter, base, session = parse_entity_scope(scope)
+    if not kind:
+        return
+    scope_id = build_scope_id(adapter, base, "#" + session if session else "")
+    await db.executemany(
+        "UPDATE conversation_messages SET reply_pending=0 "
+        "WHERE id=? AND scope_type=? AND scope_id=? AND reply_pending=1",
+        [(row_id, kind, scope_id) for row_id in row_ids],
+    )
+
+
 async def attach_receipt(db: aiosqlite.Connection, row_id: int, work: WorkReceipt) -> None:
     """与父消息共用调用方事务，按原登记顺序保留有界的操作预览。"""
     count_row = await (await db.execute(
@@ -129,6 +145,7 @@ async def attach_receipt(db: aiosqlite.Connection, row_id: int, work: WorkReceip
                 SELECT message_row FROM reply_work_history WHERE scope_key=? ORDER BY message_row DESC LIMIT -1 OFFSET ?
             )
         """, (work.scope, HISTORY_DEPTH))
+    await acknowledge_inputs(db, work.scope, work.input_ids)
     if work.checkpoint_ns:
         await consume_checkpoint(db, work.scope)
     else:

@@ -77,6 +77,11 @@ class InterruptRegistry:
         """指定任务是否正在执行回复或隔离反思，用于区分协作收尾与普通 worker 取消。"""
         return task is not None and task in self._tasks.values()
 
+    @property
+    def closing(self) -> bool:
+        """关停触发的协作中断需要保留未完成来信。"""
+        return self._closing
+
     def quiesce(self) -> None:
         """封闭新思维执行并唤醒所有在途会话；只能在所属事件循环调用。"""
         if self._closing:

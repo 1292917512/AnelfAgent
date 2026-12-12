@@ -42,12 +42,19 @@ def _user_initiated(messages: List[Dict]) -> bool:
     return False
 
 
-def _consume_pending_for_scope(mind: "Mind", anything: "Everything", through_ts: int) -> None:
-    """消费当前 scope 的待处理队列条目（新消息已并入当前循环，无需另起周期）。"""
-    try:
-        mind.pfc.consume_scope_task(anything.entity_scope, through_ts=through_ts)
-    except Exception as exc:
-        log(f"消费待处理队列失败: {exc}", "DEBUG", tag="思维")
+def conversation_input_ids(messages: List[Dict]) -> frozenset[int]:
+    """只从会话原文读取用户消息行号。"""
+    return frozenset(
+        int(source["id"]) for message in messages
+        if message.get("role") == "user" and (source := message.get("_source"))
+        and source.get("origin") == "conversation" and source.get("id")
+    )
+
+
+def _consume_pending_for_scope(
+    mind: Mind, scope: str, through_ts: int, row_ids: frozenset[int],
+) -> None:
+    mind.pfc.consume_scope_task(scope, through_ts=through_ts, row_ids=row_ids)
 
 
 async def _fetch_new_messages(
@@ -130,7 +137,10 @@ async def _merge_new_messages(ctx: ExecutionContext, state: RoundState) -> bool:
             ctx.active_tools = await mind.tool_assembly.get_active_tool_schemas(
                 ctx.adapter_key, scope=ctx.anything.entity_scope if ctx.anything else "",
             )
-    _consume_pending_for_scope(mind, ctx.anything, through_ts=state.last_merged_ts)
+    _consume_pending_for_scope(
+        mind, getattr(ctx.anything, "entity_scope", ctx.current_scope), state.last_merged_ts,
+        conversation_input_ids(ctx.base_messages + ctx.tool_chain),
+    )
     log(f"并入 {len(merged)} 条循环期间新消息到当前上下文", tag="思维")
     if updates:
         ctx.execution_steps.append(
@@ -175,7 +185,7 @@ async def _merge_pushes(ctx: ExecutionContext, state: RoundState) -> None:
                            "_source": {"origin": "push"}})
     # 消费对应的待处理队列条目，避免当前轮结束后又空转一个周期
     try:
-        mind.pfc.consume_scope_task(ctx.current_scope, through_ts=state.last_merged_ts)
+        mind.pfc.consume_scope_task(ctx.current_scope, through_ts=state.last_merged_ts, row_ids=frozenset())
     except Exception as exc:
         log(f"消费推送待处理队列失败: {exc}", "DEBUG", tag="思维")
     log(f"并入 {len(texts)} 条实体推送到当前上下文", tag="思维")

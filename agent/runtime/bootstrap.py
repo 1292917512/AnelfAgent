@@ -21,6 +21,7 @@ class BK:
     CHANNEL = result_key("init_channel_system")
     PERSONA = result_key("init_persona")
     MEMORY = result_key("init_memory")
+    INBOX = result_key("recover_unanswered")
 
 
 # 持有后台任务引用，避免 fire-and-forget 任务被 GC 提前回收
@@ -258,6 +259,7 @@ def create_bootstrap() -> FlowMachine:
         import agent.audio.worker  # noqa: F401
         import agent.channel.manage_tools  # noqa: F401
         import agent.channel.output_tools  # noqa: F401
+        import agent.heartbeat.tools  # noqa: F401
         import agent.memory.conversation_tools  # noqa: F401
         import agent.memory.graph.tools  # noqa: F401
         import agent.memory.profile_tools  # noqa: F401
@@ -468,7 +470,19 @@ def create_bootstrap() -> FlowMachine:
         )
         return runtime
 
-    @machine.node(skip_on_error=False, depends_on=["assemble_runtime"])
+    @machine.node(skip_on_error=True, depends_on=["assemble_runtime"])
+    async def recover_unanswered():
+        """在接收新请求前恢复上次会话进度，防止新检查点被当作崩溃残留。"""
+        from agent.mind.execution.recovery import restore_inbox
+        from agent.runtime.singleton import require_runtime
+
+        try:
+            return await restore_inbox(require_runtime().mind)
+        except Exception as exc:
+            log(f"启动回复恢复失败，保留未处理输入: {exc}", "ERROR", tag="启动")
+            return "", 0
+
+    @machine.node(skip_on_error=False, depends_on=["assemble_runtime", "recover_unanswered"])
     async def start_agent():
         """启动 AgentApp 事件循环和 Assistant 心跳。"""
         from agent.runtime.agent_app import get_agent_app
@@ -593,9 +607,11 @@ def create_bootstrap() -> FlowMachine:
             start_channel_supervisor,
             stop_channel_supervisor,
         )
+        from agent.runtime.singleton import require_runtime
         from core.lifecycle import Lifecycle
 
         cm = get_channel_manager()
+        mind = require_runtime().mind
         start_task: asyncio.Task[None] | None = None
 
         async def _start_channels() -> None:
@@ -604,6 +620,8 @@ def create_bootstrap() -> FlowMachine:
             async def _run() -> None:
                 try:
                     await cm.start_all()
+                    if mind.pfc.has_pending_tasks():
+                        mind.driver.request_cycle()
                     log("全部频道启动流程完成", tag="启动")
                 except Exception as exc:
                     log(f"频道后台启动异常: {exc}", "ERROR", tag="启动")
@@ -642,78 +660,8 @@ def create_bootstrap() -> FlowMachine:
         )
 
     @machine.node(skip_on_error=True, depends_on=["start_agent"])
-    async def recover_unanswered():
-        """启动恢复（后台执行，不阻塞 bootstrap 收尾与 WebUI 端口开放）：
-
-        1. 未回复消息补回：feel() 先把消息写入 DB 再入内存队列，进程在
-           "已收到未回复"窗口期重启后，消息在 DB 里但回复触发器已丢——
-           扫描各 scope 最后一条消息，若是窗口期内的真用户消息则重新入队，
-           让她"醒来后看到错过的消息"（复用提醒 catch-up 范式）。
-        2. PFC 待办 replay：pending_tasks 表中未消费的画像分析/通用任务
-           重新入队（消费时才删行，replay 后再次崩溃也不丢）。
-        """
-        _spawn_background(_recover_unanswered(), name="recover-unanswered")
-
-    async def _recover_unanswered() -> None:
-        try:
-            await _do_recover_unanswered()
-        except Exception as exc:
-            log(f"启动恢复失败: {exc}", "ERROR", tag="启动")
-
-    async def _do_recover_unanswered() -> None:
-        import time
-
-        from agent.runtime.singleton import require_runtime
-        from core.config import get_config_bool, get_config_float
-
-        rt = require_runtime()
-        mind = rt.mind
-        sqlite = rt.data_center.sqlite
-
-        # ---- B: PFC 待办 replay ----
-        if get_config_bool("pfc_persist_enabled", True):
-            rows = await sqlite.load_pending_tasks()
-            if rows:
-                restored = mind.pfc.restore_persisted_tasks(rows)
-                if restored:
-                    log(f"PFC 待办已恢复: {restored} 条", tag="启动")
-
-        # ---- A: 未回复消息补回 ----
-        if not get_config_bool("recovery_unanswered_enabled", True):
-            return
-        max_age_hours = get_config_float("recovery_max_age_hours", 24.0)
-        cutoff_ns = time.time_ns() - int(max_age_hours * 3600 * 1e9)
-
-        from agent.context.message_schema import is_genuine_user_message
-
-        last_msgs = await sqlite.list_scopes_with_last_message()
-        recovered = 0
-        for row in last_msgs:
-            if row["role"] != "user" or row["ts_ns"] < cutoff_ns:
-                continue
-            # 入库时 trigger_mind=False 的消息（如 require_mention 下非 @ 群消息）
-            # 当时就被判定为不触发思考，重启恢复不应补回
-            if not row.get("trigger_mind", True):
-                continue
-            if not is_genuine_user_message({"role": "user", "content": row["content"]}):
-                continue
-            scope = f"{row['scope_type']}_{row['scope_id']}"
-            preview = row["content"][:300]
-            await mind.pfc.enqueue_reply(
-                scope, row["adapter_key"], preview,
-                f"[系统] 进程重启前你收到了这条消息但尚未回复（对话历史中可见其完整内容）：\n"
-                f"{preview}\n请现在补回处理。",
-            )
-            recovered += 1
-        if recovered:
-            log(f"未回复消息恢复: {recovered} 个 scope 重新入队", tag="启动")
-            mind.driver.request_cycle()
-
-    @machine.node(skip_on_error=True, depends_on=["start_agent"])
     async def recover_interrupted():
-        """崩溃尾部恢复（后台执行）：扫描上一次进程崩溃/SIGKILL 残留的
-        回复检查点，向对应会话注入"上次被中断"元消息（写 DB，下次会话可见）。
-        与 recover_unanswered 职责分离：这里只保证模型知道上次中断了。"""
+        """后台恢复委托与工作流，会话检查点已在开放入口前完成核对。"""
         _spawn_background(_recover_interrupted(), name="recover-interrupted")
 
     async def _recover_interrupted() -> None:
@@ -721,17 +669,10 @@ def create_bootstrap() -> FlowMachine:
         if not get_config_bool("recovery_interrupted_enabled", True):
             return
         from agent.delegation.recovery import recover_interrupted_delegations
-        from agent.mind.execution.recovery import (
-            collect_crash_context,
-            recover_interrupted_replies,
-        )
         from agent.runtime.singleton import require_runtime
         try:
             mind = require_runtime().mind
-            # 消费上次崩溃状态（守护脚本写入 + 系统崩溃报告关联），仅注入一次
-            crash_context = collect_crash_context()
-            recovered = await recover_interrupted_replies(mind.conversation_data.router, crash_context)
-            # 委托崩溃恢复同范式：账本未闭合条目 → 中断元消息（独立于回复检查点）
+            crash_context, recovered = machine.get(BK.INBOX) or ("", 0)
             await recover_interrupted_delegations(mind, is_live=require_runtime().delegation_manager.is_running)
             # 工作流崩溃收敛同范式：running 残留 → stopped(interrupted)，可续跑
             from agent.workflow.recovery import recover_interrupted_workflows

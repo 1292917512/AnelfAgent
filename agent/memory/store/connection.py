@@ -184,10 +184,7 @@ class MemoryConnectionManager:
         # 与 get_db 的健康检查/重建共用同一把锁，避免关闭途中被其他协程复用
         async with self.connect_lock:
             if self.db:
-                try:
-                    await self.db.close()
-                except Exception as exc:
-                    log(f"记忆库连接关闭异常: {exc}", "DEBUG", tag="记忆")
+                await self.db.close()
                 self.db = None
 
     async def _load_vec_extension(self, db: aiosqlite.Connection) -> bool:

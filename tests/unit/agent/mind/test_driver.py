@@ -846,3 +846,34 @@ async def test_shutdown_drains_interrupted_reply_and_checkpoint_before_releasing
     await asyncio.wait_for(closing, 2)
     assert events == ["interrupted", "checkpoint_cleared"]
     assert not mind.driver.is_busy
+
+
+async def test_waiting_work_gets_a_turn_during_continuous_message_cycles(decision_clock):
+    mind = _fake_mind()
+    order = []
+
+    async def cycle(*, is_heartbeat: bool) -> None:
+        order.append("message")
+        if len(order) < 4:
+            decision_clock[0] += mind.config.heartbeat_busy_defer_seconds
+            mind.driver.request_cycle()
+
+    async def run_task(*args, **kwargs):
+        order.append("task")
+
+    async def tick(**kwargs):
+        order.append("heartbeat")
+        return []
+
+    mind._autonomous_cycle = cycle
+    mind.heartbeat_engine.run_claimed_task = run_task
+    mind.heartbeat_engine.tick = tick
+    try:
+        mind.driver.submit_task("check")
+        mind.driver.request_cycle(is_heartbeat=True)
+        mind.driver.request_cycle()
+        await asyncio.wait_for(mind.driver.when_idle(), 2)
+        assert order == ["message", "task", "heartbeat", "message"]
+        assert mind.driver.waiting_seconds() == {}
+    finally:
+        await mind.driver.close()

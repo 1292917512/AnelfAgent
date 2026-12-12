@@ -1,23 +1,8 @@
-"""崩溃尾部修复 — 让中断对模型可读。
+"""在接收新消息前恢复未结算来信、检查点和操作回执。
 
-think_loop 进行中的状态目前只有内存标记（``mind._active_scopes``），进程
-崩溃/SIGKILL 时随进程蒸发——重启后模型不知道上一轮执行到哪、哪个工具没
-返回、回复发了一半。本模块补上这一环：
-
-- 回复执行时向 ``reply_checkpoints`` 表写检查点，正常/协作中断结束后清除；
-- 启动时 ``recover_interrupted_replies`` 扫描残留检查点，向对应会话注入
-  "[系统] 上一次回复被意外中断"元消息（写 DB，下次会话可见），随后删除行。
-
-中断元消息、工作回执与检查点消费在同一事务提交，失败后可重新恢复。与 recover_unanswered（未回复消息补回）职责分离：这里只
-保证模型知道上次中断了，是否补回回复由消息补回机制决定。
-
-Model Experience 三行声明：
-① 模型看到什么——中断元消息（role=system 写 DB，随对话历史可见）附崩溃
-   上下文（约 10 行文本）；无检查点的崩溃经 PushHub 走既有推送通道（volatile
-   层短期记忆）。
-② token 影响——增量，仅崩溃后首轮可见（每次 ≤ 数百 token），无崩溃时为零。
-③ 缓存影响——元消息写 DB 属 conversation 层纯追加；推送走 volatile 尾部动态
-   区，均不破前缀缓存。
+模型看到中断说明与操作结果，恢复来信沿用原始历史。
+Token 影响：中断时增加一条有界说明，不为待回复消息复制正文。
+缓存影响：历史只追加，稳定前缀不变。
 """
 
 from __future__ import annotations
@@ -27,13 +12,36 @@ from typing import TYPE_CHECKING
 from core.log import log
 
 if TYPE_CHECKING:
+    from agent.mind.mind import Mind
     from agent.storage.storage_router import StorageRouter
 
 # 注入的中断元消息（文案对齐 think_loop._handle_interrupt 的协作中断提示）
 INTERRUPTED_NOTICE = (
     "[系统] 上一次回复在执行中被意外中断（进程重启），"
-    "未完成的操作已放弃。如需继续，请基于对话历史重新发起。"
+    "已有操作可能生效，请先核对执行记录和实际结果，再决定如何继续，避免重复操作。"
 )
+
+
+async def restore_inbox(mind: Mind) -> tuple[str, int]:
+    """先补回中断事实，再按未确认的原始消息恢复队列，不向历史重复写入唤醒消息。"""
+    import time
+
+    from core.config import get_config_bool, get_config_float
+
+    router = mind.conversation_data.router
+    crash, interrupted = "", 0
+    if get_config_bool("recovery_interrupted_enabled", True):
+        crash = collect_crash_context()
+        interrupted = await recover_interrupted_replies(router, crash)
+    if get_config_bool("pfc_persist_enabled", True):
+        mind.pfc.restore_persisted_tasks(await router.sqlite.load_pending_tasks())
+    if get_config_bool("recovery_unanswered_enabled", True):
+        hours = get_config_float("recovery_max_age_hours", 24.0)
+        rows = await router.sqlite.pending_replies(time.time_ns() - int(hours * 3600 * 1e9))
+        restored = sum(mind.pfc.restore_input(row) for row in rows)
+        if restored:
+            log(f"已恢复 {restored} 条未结算来信", tag="启动")
+    return crash, interrupted
 
 
 def collect_crash_context() -> str:
@@ -68,8 +76,7 @@ async def recover_interrupted_replies(router: StorageRouter, crash_context: str 
     """扫描崩溃残留的回复检查点，注入中断元消息并清除。返回处理的 scope 数。
 
     crash_context 非空时（上一次是崩溃而非正常重启），随元消息附带崩溃信息，
-    让模型知道上次为何中断。在 bootstrap 的 recover_interrupted 节点（后台）
-    调用；任何异常吞掉并记日志，绝不影响启动流程（fail-open）。
+    让模型知道上次为何中断。在 bootstrap 的 recover_unanswered 节点调用；任何异常吞掉并记日志，绝不影响启动流程（fail-open）。
     """
     try:
         return await _do_recover(router, crash_context)

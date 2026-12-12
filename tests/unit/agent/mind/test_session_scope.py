@@ -99,7 +99,7 @@ class TestPfcScopeQueues:
         await pfc.add_task(second)
         for watermark in (0, 100):
             assert not pfc.consume_scope_task(first.entity_scope, through_ts=watermark)
-            assert pfc.get_unread_count(first.entity_scope) == 2
+            assert pfc.get_unread_count(first.entity_scope) == (2 if watermark == 0 else 1)
         assert pfc.consume_scope_task(first.entity_scope, through_ts=200)
         assert not pfc.peek_all_tasks()
 

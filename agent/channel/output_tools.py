@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
+from agent.messages import build_entity_scope
 from agent.messages.media import MediaMessage
 from core.entity import EntityRegistry
 from core.latebind import LateBinding
@@ -26,7 +27,7 @@ from core.tool_errors import ErrorCause, error_from_exception
 from core.tool_registry import deferred_tool
 from core.tool_results import extract_error_text
 
-from .delivery import DeliveryMode, delivery_tags, delivery_watermark, record_delivery
+from .delivery import DeliveryMode, confirm_delivery, delivery_inputs, delivery_tags
 from .outbound_guard import guard_empty_conversation, guard_outbound, note_outbound
 
 EntityRegistry.register_group_order("output", 0)
@@ -315,6 +316,7 @@ async def execute_send_action(
         session_id: str = "",
         delivery_mode: DeliveryMode = "channel",
         file_path: str = "",
+        reply_to_message_id: str = "",
 ) -> str:
     """统一发送执行管道：校验 → 目标解析 → 出站事实面 → 调用频道 → 历史固化 → 日志。
 
@@ -335,7 +337,7 @@ async def execute_send_action(
         scope_type, scope_id = _resolve_conversation_scope(
             channel_id, resolved_target_id, channel_type, session_id,
         )
-        target_scope = f"{scope_type}_{scope_id}"
+        target_scope = build_entity_scope(scope_type, "", scope_id)
         from agent.mind.tool_activation import ToolActivationManager
         thinker = ToolActivationManager.current_scope()
         # 空会话拦截：目标会话从未收到过对方消息时拒绝（对空会话发起
@@ -346,7 +348,7 @@ async def execute_send_action(
         rejection = guard_outbound(target_scope, thinker)
         if rejection:
             return _delivery_rejection(rejection, target_scope, delivery_mode)
-        seen_through = delivery_watermark(target_scope)
+        observed = delivery_inputs(target_scope, reply_to_message_id=reply_to_message_id)
         raw = await invoke(ch, resolved_target_id, channel_type, session_id)
         parsed, ok = _check_send_result(raw, channel_id, target_id)
         parsed["delivery"] = delivery_tags(
@@ -366,7 +368,7 @@ async def execute_send_action(
             if file_path:
                 from agent.artifacts import confirm_file_delivery
                 confirm_file_delivery(file_path, target_scope, parsed.get("message_id"))
-            record_delivery(target_scope, through_ts=seen_through)
+            await confirm_delivery(target_scope, observed)
             note_outbound(target_scope, thinker, outbound_preview or operation)
             media = MediaMessage.model_validate(parsed["media"]) if parsed.get("media") else None
             if record_content or media is not None:
@@ -497,6 +499,7 @@ async def send_text_to_channel(
         success_suffix=f" ({len(content)}字)",
         outbound_preview=content[:80],
         record_content=content,
+        reply_to_message_id=reply_to_message_id,
         session_id=session_id,
         delivery_mode=delivery_mode,
     )
@@ -534,7 +537,7 @@ async def _speak_if_on_call(channel_id: str, target_id: str, content: str) -> st
             channel_id, target_id, "private", "",
         )
         # 规范 entity scope（user_webui:u1 形态；引擎侧基座匹配吸收 #session 后缀）
-        target_scope = f"{scope_type}_{scope_id}" if scope_type and scope_id else scope_id
+        target_scope = build_entity_scope(scope_type, "", scope_id) if scope_type and scope_id else scope_id
         out = await engine.speak_to_scope(target_scope, content)
         if out.get("spoken"):
             return "spoken" + ("-appended" if out.get("appending") else "")

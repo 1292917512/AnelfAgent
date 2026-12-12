@@ -1,6 +1,6 @@
 """执行轮次的上下文准备与发送快照组装。
 
-模型可见：主回复与主自主工作感知待回复消息；自主工作可选择先回复再继续，隔离执行仅接收任务与显式转向。
+模型可见：主回复与自主工作可在工具批次后选择切换会话，返回时显示处理进度与积压时间。
 Token：复用动态通知与正常回复调用；恢复只追加执行状态，显式 skill 标签沿用正文预算。
 缓存：对话只追加执行链；通知与实时状态仍在动态尾部，不改稳定前缀。
 """
@@ -94,8 +94,13 @@ async def prepare_round_context(
     if mode == ThinkMode.REPLY or ctx.attend_conversations:
         from agent.mind.cross_channel import build_cross_channel_narrative
         try:
-            cross_messages = await build_cross_channel_narrative(mind, ctx.current_scope)
-            if cross_messages and ctx.attend_conversations:
+            remaining = None
+            if mind.compressor is not None and state.last_input_tokens:
+                remaining = mind.compressor.threshold_tokens() - state.last_input_tokens
+            cross_messages = await build_cross_channel_narrative(
+                mind, getattr(anything, "entity_scope", ctx.current_scope), remaining_tokens=remaining,
+            )
+            if cross_messages and ctx.attend_conversations and mode == ThinkMode.REFLECT:
                 cross_messages.append({
                     "role": "system", "_layer": "provider", "_source": {"origin": "session_attention"},
                     "content": "[自主工作中的新消息] 请自行判断是否现在处理以上会话，也可先继续当前工作。"
@@ -108,6 +113,21 @@ async def prepare_round_context(
             await emit_cross_channel_updates(cross_messages, state.observed_cross_messages, state.iteration + 1)
         except Exception as exc:
             log(f"跨会话上下文读取失败: {exc}", "WARNING", tag="思维")
+
+    if mode == ThinkMode.REPLY and getattr(anything, "_reply_recovered", False):
+        provider_msgs.append({
+            "role": "system", "_layer": "provider", "_source": {"origin": "recovered_input"},
+            "content": "[重启恢复] 该会话有未结算来信。先核对历史、已执行操作和投递回执，只继续未完成的部分。",
+        })
+
+    if ctx.attend_conversations:
+        waiting = mind.driver.waiting_seconds()
+        if waiting and max(waiting.values()) >= 5:
+            delays = "，".join(f"{kind} 等待 {sec} 秒" for kind, sec in waiting.items())
+            provider_msgs.append({
+                "role": "system", "_layer": "provider", "_source": {"origin": "work_waiting"},
+                "content": f"[排队工作] {delays}。由主循环调度，无需重复提交。",
+            })
 
     # 合并新消息可能重建媒体工具目录，以本次模型请求的最终目录为准。
     catalog = () if ctx.summary_only else ctx.active_tools
@@ -147,10 +167,15 @@ async def prepare_round_context(
 
 
 async def attend_pending_conversations(ctx: ExecutionContext, state: RoundState) -> None:
-    """让主自主工作在完整工具批次后处理其选中的会话，并记录恢复事实。"""
-    outcomes, aborted = await _await_with_abort(
-        ctx.mind.driver.service_session_attention(ctx.current_scope), ctx.abort_event,
-    )
+    """在完整工具批次后处理选中的会话，并记录恢复事实。"""
+    if not ctx.mind.driver.has_session_attention(ctx.current_scope):
+        return
+    work = ctx.mind.driver.service_session_attention(ctx.current_scope)
+    if ctx.mode == ThinkMode.REPLY:
+        # 暂停的会话收到停止请求时保留其信号，不取消另一个会话已经开始的操作。
+        outcomes, aborted = await work, False
+    else:
+        outcomes, aborted = await _await_with_abort(work, ctx.abort_event)
     if aborted:
         state.interrupted = True
         state.completion_reason = "interrupted"

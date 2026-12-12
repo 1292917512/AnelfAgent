@@ -9,7 +9,7 @@ LLM 钩子 / 工作流 ask / Minecraft 自主轮次），它们不经本调度�
 被即时唤醒取代时不重复触发。任务在排队前即认领（queued 与 running 共用
 任务在飞集合），未开始的认领在关停时释放。
 
-模型可见：主自主工作可感知外部待办，并选择在工具批次结束后处理指定会话再继续。
+模型可见：顶层回复和自主工作可感知外部待办，并选择在工具批次结束后处理指定会话再继续。
 Token：感知复用动态通知；切换复用正常回复调用，恢复仅追加执行结果。
 缓存：保留原执行的消息与工具链，通知和恢复事实不改稳定前缀。
 """
@@ -37,6 +37,7 @@ class _TaskRequest:
     name: str
     trigger: str
     future: "asyncio.Future[Optional[str]]"
+    submitted_at: float
 
 
 class MindDriver:
@@ -50,6 +51,8 @@ class MindDriver:
         self._idle.set()
         self._cycle_requested = False
         self._heartbeat_requested = False
+        self._heartbeat_since = 0.0
+        self._tick_since = 0.0
         self._task_requests: "deque[_TaskRequest]" = deque()
         self._tick_requested = False
         self._tick_waiters: List["asyncio.Future[List[str]]"] = []
@@ -89,9 +92,10 @@ class MindDriver:
 
     @contextmanager
     def conversation_attention(self, scope: str) -> Iterator[bool]:
-        """仅主 worker 的顶层内部执行可自主让路；隔离任务和嵌套回复不继承。"""
+        """仅主 worker 的顶层工作能主动切换。被选中的会话不可递归让路。"""
         enabled = (bool(scope) and not self._closed and asyncio.current_task() is self._worker
-                   and not self._mind._active_scopes and not self._attention_scope)
+                   and not self._attention_scope
+                   and (not self._mind._active_scopes or self._mind._active_scopes == {scope}))
         if not enabled:
             yield False
             return
@@ -110,6 +114,9 @@ class MindDriver:
             self._attention_targets.append(scope)
         return True
 
+    def has_session_attention(self, origin: str) -> bool:
+        return bool(self._attention_targets) and self._attention_scope == origin and not self._closed
+
     async def service_session_attention(self, origin: str) -> list[tuple[str, bool]]:
         """安全批次边界串行回复所选待办，随后返回原执行，不重放原工作。"""
         if not origin or origin != self._attention_scope or self._closed:
@@ -121,9 +128,7 @@ class MindDriver:
         outcomes: list[tuple[str, bool]] = []
         targets, self._attention_targets = self._attention_targets, []
         for scope in targets:
-            if scope in self._mind._active_scopes or not any(
-                pending == scope for pending, *_ in self._mind.pfc.peek_all_tasks()
-            ):
+            if scope in self._mind._active_scopes or not self._mind.pfc.has_pending_scope(scope):
                 continue
             previous_work, previous_reflecting = self._current_work, self._mind._reflecting
             self._current_work = "cycle"
@@ -150,6 +155,8 @@ class MindDriver:
         if self._closed:
             return
         if is_heartbeat:
+            if not self._heartbeat_requested:
+                self._heartbeat_since = monotonic()
             self._heartbeat_requested = True
             self._request_wake()
             return
@@ -166,6 +173,8 @@ class MindDriver:
         if self._closed:
             future.cancel()
             return future
+        if not self._tick_requested:
+            self._tick_since = monotonic()
         self._tick_waiters.append(future)
         self._tick_requested = True
         self._request_wake()
@@ -183,7 +192,7 @@ class MindDriver:
             engine.release_task_claim(task_name)
             return False, "主思维调度已关闭", None
         future: "asyncio.Future[Optional[str]]" = asyncio.get_running_loop().create_future()
-        self._task_requests.append(_TaskRequest(task_name, trigger, future))
+        self._task_requests.append(_TaskRequest(task_name, trigger, future, monotonic()))
         self._request_wake()
         return True, "任务已受理，正在后台执行", future
 
@@ -191,6 +200,9 @@ class MindDriver:
         """等待当前与已受理的即时工作全部结束（延迟续轮不算活跃工作）。"""
         while self.is_busy:
             await self._idle.wait()
+            worker = self._worker
+            if worker is not None and worker.done() and not worker.cancelled():
+                worker.result()
 
     def quiesce(self) -> None:
         """停止受理与续轮；在途会话走协作中断，其余等待可直接取消。"""
@@ -280,16 +292,38 @@ class MindDriver:
             self._current_work = ""
             self._idle.set()
 
+    def _waiting_work(self) -> list[tuple[str, float]]:
+        """返回已受理的各类工作及最早受理时刻，同龄时优先具名任务。"""
+        waiting = []
+        if self._task_requests:
+            waiting.append(("task", self._task_requests[0].submitted_at))
+        if self._tick_requested:
+            waiting.append(("tick", self._tick_since))
+        if self._heartbeat_requested:
+            waiting.append(("heartbeat", self._heartbeat_since))
+        return waiting
+
+    def waiting_seconds(self) -> dict[str, int]:
+        now = monotonic()
+        return {kind: max(0, int(now - since)) for kind, since in self._waiting_work()}
+
     async def _run_next(self) -> None:
-        """取下一件工作并串行执行；取件优先级为用户周期 > 具名任务 > 手动 tick > 心跳。"""
+        """默认消息优先；后台工作等待超过一个忙碌宽限期后按受理顺序让出一次机会。"""
         request: Optional[_TaskRequest] = None
-        if self._cycle_requested:
+        waiting = self._waiting_work()
+        overdue = ""
+        if waiting:
+            kind, since = min(waiting, key=lambda entry: entry[1])
+            grace = max(5.0, self._mind.config.heartbeat_busy_defer_seconds)
+            if monotonic() - since >= grace:
+                overdue = kind
+        if self._cycle_requested and not overdue:
             self._cycle_requested = False
             work = "cycle"
-        elif self._task_requests:
+        elif overdue == "task" or not overdue and self._task_requests:
             request = self._task_requests.popleft()
             work = f"task:{request.name}"
-        elif self._tick_requested:
+        elif overdue == "tick" or not overdue and self._tick_requested:
             work = "tick"
         else:
             self._heartbeat_requested = False

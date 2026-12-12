@@ -72,11 +72,13 @@ def _make_engine(
         _reset_phase_if_idle=Mock(),
         pfc=SimpleNamespace(pending_analysis=[]),
     )
+    from agent.config import MindConfig
     from agent.mind.driver import MindDriver
     from agent.mind.interrupt import InterruptRegistry
     mind.interrupts = InterruptRegistry()
     mind._reply_idle_event = asyncio.Event()
     mind._reply_idle_event.set()
+    mind.config = MindConfig()
     mind.driver = MindDriver(mind)
     config = HeartbeatConfig(task_schedules=schedules)
 
@@ -611,3 +613,20 @@ class TestReplyPriorityGate:
 
         await engine.tick()
         engine._run_maintenance.assert_awaited_once()
+
+
+@pytest.mark.parametrize("intervals", [(1, 1), (1, 3), (2, 2, 3)])
+async def test_due_tasks_share_one_execution_slot_per_tick(monkeypatch, intervals) -> None:
+    schedules = [TaskSchedule(task_name=f"t{i}", mode=ScheduleMode.HEARTBEAT, every_n_beats=n)
+                 for i, n in enumerate(intervals)]
+    engine, _ = _make_engine(schedules, {s.task_name: _task(s.task_name) for s in schedules}, monkeypatch)
+    counts = dict.fromkeys((s.task_name for s in schedules), 0)
+    for _ in range(12):
+        names = await engine.tick()
+        assert len(names) <= 1
+        for name in names:
+            counts[name] += 1
+            assert not engine.overdue_beats(name)
+    assert min(counts.values()) > 0
+    if intervals == (1, 1):
+        assert list(counts.values()) == [6, 6]

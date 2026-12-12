@@ -551,7 +551,8 @@ class TestGate:
         check_ordinals = [n["ordinal"] for n in nodes if n["step_key"] == "check"]
         assert check_ordinals == [1, 2]
 
-    async def test_gate_exhausted_fails(self, engine, fake_manager, monkeypatch, approve_all):
+    @pytest.mark.parametrize("limit, retries", [(1, 2), (2, 0), (2, 2)])
+    async def test_gate_exhausted_fails(self, engine, fake_manager, monkeypatch, approve_all, limit, retries):
         tool = _fake_tool_results([{"exit_code": 1}])
         monkeypatch.setattr("core.entity.EntityRegistry.execute_tool", tool)
 
@@ -559,12 +560,53 @@ class TestGate:
             "name": "把关失败",
             "steps": [{
                 "key": "check", "kind": "tool", "tool": "shell", "args": {},
-                "gate": {"field": "exit_code", "equals": 0, "max_rounds": 2},
+                "retries": retries, "gate": {"field": "exit_code", "equals": 0, "max_rounds": limit},
             }],
         })
         run = await wait_run_terminal(engine.journal, summary["run_id"])
         assert run["status"] == wf_journal.FAILED
         assert "门控未通过" in run["failure_json"]
+        assert len(tool.calls) == limit
+        assert len(fake_manager.calls) == limit - 1
+        node = await engine.journal.get_node(summary["run_id"], "check", limit)
+        assert node["status"] == wf_journal.NODE_FAILED and "门控未通过" in node["error_text"]
+
+    @pytest.mark.parametrize("repair_done", [True, False])
+    async def test_resume_gate_requires_matching_repair_and_original_budget(
+        self, engine, fake_manager, monkeypatch, approve_all, repair_done,
+    ):
+        tool = _fake_tool_results([{"error": "暂时不可用"}, {"verified": False}, {"verified": False}, {"verified": True}])
+        monkeypatch.setattr("core.entity.EntityRegistry.execute_tool", tool)
+        monkeypatch.setattr("agent.workflow.engine._RETRY_BACKOFF_SECONDS", 0)
+        reached = asyncio.Event()
+        repair = engine._run_repair
+
+        async def pause(*args):
+            if repair_done:
+                await repair(*args)
+            reached.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(engine, "_run_repair", pause)
+        first = await engine.start({"name": "门控续跑", "steps": [{
+            "key": "check", "kind": "tool", "tool": "shell", "args": {}, "retries": 2,
+            "gate": {"field": "verified", "equals": True, "max_rounds": 3},
+        }]})
+        run_id = first["run_id"]
+        await asyncio.wait_for(reached.wait(), 3)
+        assert len(tool.calls) == 2
+        assert engine.stop(run_id)["ok"]
+        assert (await wait_run_terminal(engine.journal, run_id))["status"] == wf_journal.STOPPED
+        monkeypatch.setattr(engine, "_run_repair", repair)
+        await engine.resume(run_id)
+        run = await wait_run_terminal(engine.journal, run_id)
+        assert run["status"] == wf_journal.FAILED
+        assert len(tool.calls) == (3 if repair_done else 2)
+        assert len(fake_manager.calls) == int(repair_done)
+        if repair_done:
+            assert (await engine.journal.get_node(run_id, "check#repair", 2))["status"] == wf_journal.NODE_COMPLETED
+        else:
+            assert "修复回执" in run["failure_json"]
 
     async def test_tool_error_result_fails_step(self, engine, fake_manager,
                                                 monkeypatch, approve_all):

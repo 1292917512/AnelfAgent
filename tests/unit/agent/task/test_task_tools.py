@@ -285,3 +285,36 @@ class TestTaskOptionalOverrides:
         raw = await task_tools.update_task("keep_me", reasoning_effort="turbo")
         assert "error" in json.loads(raw)
         assert task_tools._task_path("keep_me").read_text("utf-8") == before
+
+
+async def test_web_folder_and_ai_share_one_task_identity(monkeypatch) -> None:
+    from agent.task.registry import TaskRegistry
+    from services.task import TaskService, TaskServiceError
+
+    service = TaskService()
+    monkeypatch.setattr(service, "reload_registry", lambda: None)
+    payload = {"name": "daily_report", "folder": "reports/daily", "prompt": "旧任务"}
+    await service.create_task(payload)
+    assert TaskRegistry().get("daily_report").folder == "reports/daily"
+    assert json.loads(await task_tools.update_task("daily_report", prompt="新任务"))["ok"]
+    assert service.get_task("daily_report", "reports/daily")["prompt"] == "新任务"
+    assert json.loads(await task_tools.set_task_schedule("daily_report", "heartbeat", every_n_beats=3))["ok"]
+    assert "error" in json.loads(await task_tools.create_task("daily_report", "重复"))
+    with pytest.raises(TaskServiceError) as exc:
+        await service.create_task({**payload, "folder": "other"})
+    assert exc.value.status_code == 409
+    assert json.loads(await task_tools.delete_task("daily_report"))["ok"]
+    assert not TaskRegistry().list_all()
+
+
+async def test_duplicate_definitions_do_not_silently_replace_or_delete_each_other() -> None:
+    root = task_tools._tasks_dir()
+    for folder in ("first", "second"):
+        path = root / folder / "same.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"name": "same", "prompt": folder}), encoding="utf-8")
+    from agent.task.registry import TaskRegistry
+    registry = TaskRegistry()
+    assert registry.get("same") is None and registry.task_file_exists("same")
+    assert "error" in json.loads(await task_tools.delete_task("same"))
+    assert len(list(root.rglob("same.json"))) == 2

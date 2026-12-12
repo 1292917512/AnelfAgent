@@ -1,14 +1,8 @@
-"""任务定义与心跳调度的 AI 自管理工具。
+"""任务定义、调度、执行与工作回执工具。
 
-补齐规划体系的自下而上通道：AI 可以把反复出现的规划沉淀为任务定义
-（config/tasks/*.json），并自主绑定/调整心跳调度（heartbeat.json）。
-与 Web 管理面（web/routers/config.py）走同一份配置文件与热重载路径，
-两侧改动互相可见。工具挂 group="planning"，须在 planning 组激活
-之前 import 本模块（deferred 注册按组弹出）。
-
-模型可见：任务可显式登记工作区文件，工具结果返回路径与大小。
-Token 影响：按调用返回一个文件摘要。
-缓存影响：产物清单只在工具结果中出现。
+模型可见：按需查询任务进度、延后拍数、产物与送达回执。
+Token 影响：有积压时额外返回一个计数，查询历史沿用现有上限。
+缓存影响：保持工具名称及分组，运行状态只进入工具结果。
 """
 
 from __future__ import annotations
@@ -18,13 +12,15 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from core.latebind import LateBinding
 from core.log import log
 from core.path import ConfigPaths
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
+from .files import locate_definition, write_definition
 from .model import (
     TASK_MEMORY_TYPES,
     _normalize_reasoning_effort,
@@ -32,6 +28,11 @@ from .model import (
     parse_task_time,
 )
 
+if TYPE_CHECKING:
+    from agent.heartbeat.engine import HeartbeatEngine
+
+
+task_engine_port: LateBinding["HeartbeatEngine"] = LateBinding("task.heartbeat")
 _TASK_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _TASK_MEMORY_TYPES = {mt.value for mt in TASK_MEMORY_TYPES}
 _SCHEDULE_MODES = {"heartbeat", "scheduled", "idle", "manual"}
@@ -83,32 +84,25 @@ def _tasks_dir() -> Path:
 
 
 def _task_path(name: str) -> Path:
-    return _tasks_dir() / f"{name}.json"
+    return locate_definition(_tasks_dir(), name)
 
 
 def _reload_engine() -> None:
     """热重载任务注册表与心跳调度（运行时不可用时静默跳过）。"""
     try:
-        from agent.runtime.singleton import require_runtime
-        require_runtime().mind.heartbeat_engine.reload()
+        if task_engine_port.bound:
+            task_engine_port.get().reload()
     except Exception as exc:
         log(f"任务热重载跳过（运行时不可用）: {exc}", "DEBUG", tag="任务")
 
 
-def _load_task_data(name: str) -> Optional[Dict[str, Any]]:
-    path = _task_path(name)
+def _load_task_data(path: Path) -> Optional[Dict[str, Any]]:
     if not path.exists():
         return None
-    try:
-        return json.loads(path.read_text("utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return None
-
-
-def _write_task_data(name: str, data: Dict[str, Any]) -> None:
-    from core.file_utils import atomic_write_text
-    _tasks_dir().mkdir(parents=True, exist_ok=True)
-    atomic_write_text(_task_path(name), json.dumps(data, ensure_ascii=False, indent=2))
+    data = json.loads(path.read_text("utf-8"))
+    if not isinstance(data, dict) or not data.get("name"):
+        raise ValueError(f"任务定义无效 [{path.name}]")
+    return data
 
 
 def _split_csv(value: str) -> List[str]:
@@ -195,7 +189,8 @@ async def create_task(
                 return tool_error(str(ve), cause=ErrorCause.PARAM, retryable=False)
         from .registry import task_files_lock
         async with task_files_lock:
-            if _task_path(name).exists():
+            path = _task_path(name)
+            if path.exists():
                 return tool_error(
                     f"任务 [{name}] 已存在，修改请用 update_task",
                     cause=ErrorCause.STATE, retryable=False,
@@ -229,7 +224,7 @@ async def create_task(
                 data["expires_at"] = normalized_expiry
             if normalized_trigger:
                 data["trigger_event"] = normalized_trigger
-            _write_task_data(name, data)
+            write_definition(path, data)
         _reload_engine()
         log(f"🛠 AI 创建任务: {name}", tag="任务")
         return json.dumps({
@@ -296,7 +291,8 @@ async def update_task(
     try:
         from .registry import task_files_lock
         async with task_files_lock:
-            data = _load_task_data(name)
+            path = _task_path(name)
+            data = _load_task_data(path)
             if data is None:
                 return tool_error(f"任务 [{name}] 不存在", cause=ErrorCause.NOT_FOUND, retryable=False)
             if memory_type and memory_type not in _TASK_MEMORY_TYPES:
@@ -384,7 +380,7 @@ async def update_task(
                 return tool_error("没有任何字段需要更新", cause=ErrorCause.PARAM, retryable=False)
 
             data["updated_at"] = time.time()
-            _write_task_data(name, data)
+            write_definition(path, data)
         _reload_engine()
         log(f"🛠 AI 更新任务: {name} ({', '.join(changed)})", tag="任务")
         return json.dumps({"ok": True, "task": name, "changed": changed}, ensure_ascii=False)
@@ -463,7 +459,7 @@ async def set_task_schedule(
                 f"mode 须为 {sorted(_SCHEDULE_MODES)} 之一",
                 cause=ErrorCause.PARAM, retryable=False,
             )
-        if _load_task_data(task_name) is None:
+        if _load_task_data(_task_path(task_name)) is None:
             return tool_error(
                 f"任务 [{task_name}] 不存在，先用 create_task 创建",
                 cause=ErrorCause.NOT_FOUND, retryable=False,
@@ -518,3 +514,119 @@ async def set_task_schedule(
         }, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action="设置任务调度")
+
+
+@deferred_tool(
+    group="memory",
+    tags=["core", "heartbeat"],
+    source="mind.memory",
+    description=(
+        "列出所有可执行的任务（含每个任务最近一次执行概况：时间/时长/状态/触发来源）。"
+        "任务是预定义的流程化工作，可按名称触发执行；需要历次执行明细用 task_history。"
+    ),
+)
+async def list_tasks() -> str:
+    """列出所有可执行的任务。"""
+    try:
+        engine = task_engine_port.get()
+        tasks = engine.task_registry.list_info()
+        from agent.task.history import get_summary
+
+        summary = await asyncio.to_thread(get_summary)
+        for item in tasks:
+            name = str(item["name"])
+            if waiting := engine.overdue_beats(name):
+                item["overdue_beats"] = waiting
+            last = summary.get(name)
+            if last is not None:
+                item["last_run"] = _with_readable_time(last)
+        return json.dumps({"total": len(tasks), "tasks": tasks}, ensure_ascii=False)
+    except Exception as e:
+        return error_from_exception(e, action="列出任务")
+
+
+def _with_readable_time(record: Dict[str, Any]) -> Dict[str, Any]:
+    """执行概况副本附可读时间文本（epoch 保留，模型直接读文本）。"""
+    readable = dict(record)
+    started_at = float(record.get("started_at") or 0.0)
+    if started_at > 0:
+        readable["started_at_text"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(started_at))
+    return readable
+
+
+@deferred_tool(
+    group="memory",
+    tags=["core", "heartbeat"],
+    source="mind.task",
+    description=(
+        "查看指定任务最近几次的执行记录（每次的开始时间/耗时/状态/触发来源/"
+        "产物版本/已确认的送达回执/错误）。核对产物是否改写或通知是否送达时先查此处。"
+    ),
+)
+async def task_history(task_name: str) -> str:
+    """查看任务执行历史（新→旧）。
+
+    Args:
+        task_name: 任务名称（通过 list_tasks 获取）
+    """
+    try:
+        from agent.artifacts import describe_artifacts, history_for_scope
+        from agent.memory.note_references import Reference
+        from agent.task.history import format_duration_ms, get_history
+        from core.conversation_scope import current_scope
+
+        rows = await asyncio.to_thread(get_history, task_name, with_ids=True)
+        records = [history_for_scope(row, current_scope()) for row in rows]
+        await asyncio.to_thread(describe_artifacts, records)
+        if not records:
+            return json.dumps(
+                {
+                    "ok": True,
+                    "task": task_name,
+                    "count": 0,
+                    "records": [],
+                    "message": "该任务暂无执行记录（可能从未执行过，或记录已被任务删除清理）",
+                },
+                ensure_ascii=False,
+            )
+        rendered = []
+        for rec in records:
+            item = _with_readable_time(rec)
+            if record_id := item.pop("record_id", ""):
+                item["reference"] = Reference("task", (task_name, record_id)).key
+            item["duration_text"] = format_duration_ms(int(rec.get("duration_ms") or 0))
+            rendered.append(item)
+        return json.dumps(
+            {
+                "ok": True,
+                "task": task_name,
+                "count": len(rendered),
+                "records": rendered,
+            },
+            ensure_ascii=False,
+        )
+    except Exception as e:
+        return error_from_exception(e, action="查询任务执行历史")
+
+
+@deferred_tool(
+    group="memory",
+    tags=["core", "heartbeat"],
+    source="mind.memory",
+    description=(
+        "按名称执行指定任务。任务在后台异步执行，可通过 list_tasks 查看可用任务。"
+        "任务执行期间会调用工具完成具体工作（如整理画像、清理记忆等）。"
+    ),
+)
+async def execute_task(task_name: str) -> str:
+    """按名称执行指定任务（后台异步，立即返回受理结果）。
+
+    Args:
+        task_name: 任务名称（通过 list_tasks 获取）
+    """
+    try:
+        engine = task_engine_port.get()
+        ok, message = engine.start_task_background(task_name)
+        return json.dumps({"ok": ok, "task": task_name, "message": message}, ensure_ascii=False)
+    except Exception as e:
+        return error_from_exception(e, action="执行任务")

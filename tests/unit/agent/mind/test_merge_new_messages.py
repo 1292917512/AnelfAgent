@@ -31,6 +31,7 @@ def _ctx(consumed: list) -> SimpleNamespace:
         mode=ThinkMode.REPLY,
         anything=SimpleNamespace(entity_scope="user_web:u1"),
         mind=SimpleNamespace(pfc=pfc, reply_reasoning=ReplyReasoning(pfc)),
+        base_messages=[],
         tool_chain=[],
         execution_steps=[],
         current_scope="user_web:u1",

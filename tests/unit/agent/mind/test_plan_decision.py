@@ -35,3 +35,23 @@ async def test_plan_uses_goal_management_tools_without_present_plan(
     assert "不执行目标中的任务" in prompt
     assert "create_goal" in prompt
     assert "end_reply" not in prompt
+
+
+@pytest.mark.parametrize("kind", [DecisionType.PLAN, DecisionType.SELF_TASK, DecisionType.TOOL_ACTION])
+@pytest.mark.parametrize("reason", ["completed", "interrupted", "budget_exhausted", "raise", "failed_tool"])
+async def test_action_reports_actual_outcome(monkeypatch, kind, reason):
+    from agent.mind.decisions import execute_decision
+
+    async def reflect(messages, *, completion, **kwargs):
+        if reason == "raise":
+            raise RuntimeError("offline")
+        if reason == "failed_tool":
+            completion.update(reason="completed", messages=[{"role": "tool", "content": '{"error":"failed"}'}])
+            return ""
+        completion["reason"] = reason
+        return "中间进度"
+
+    monkeypatch.setattr("agent.mind.decisions._hb_append", lambda text: None)
+    mind = SimpleNamespace(retriever=None, char=SimpleNamespace(get_personality_msg=list), reflect=reflect)
+    ok = await execute_decision(mind, Decision(type=kind, content="记录进度"))
+    assert ok is (reason == "completed")

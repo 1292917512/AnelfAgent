@@ -70,3 +70,26 @@ async def test_cancel_rolls_back_before_next_write():
             await db.execute("INSERT INTO t VALUES ('valid')")
         async with db.execute("SELECT value FROM t") as cursor:
             assert await cursor.fetchall() == [("valid",)]
+
+
+async def test_model_reads_never_see_an_uncommitted_memory(store, monkeypatch) -> None:
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+
+    started, release = asyncio.Event(), asyncio.Event()
+    row = []
+
+    async def fail_audit(db, row_id, *args, **kwargs):
+        row.append(row_id)
+        started.set()
+        await release.wait()
+        raise OSError("audit unavailable")
+
+    monkeypatch.setattr(store, "_record_audit", fail_audit)
+    writer = asyncio.create_task(store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="未提交")))
+    await asyncio.wait_for(started.wait(), 5)
+    reads = asyncio.gather(store.get(row[0]), store.list_recent())
+    await asyncio.sleep(0.01)
+    release.set()
+    with pytest.raises(OSError, match="audit unavailable"):
+        await writer
+    assert await asyncio.wait_for(reads, 2) == [None, []]

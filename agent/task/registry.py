@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from core.log import log
 from core.path import ConfigPaths
 
+from .files import definition_files, write_definition
 from .model import TaskDefinition
 
 # 任务文件写锁：AI 工具（agent/task/tools.py）与 Web API（web/routers/config.py）
@@ -38,19 +39,23 @@ class TaskRegistry:
         self._file_stems.clear()
         if not self._dir.is_dir():
             return 0
-        for json_file in sorted(self._dir.rglob("*.json")):
-            # 跳过任务运行数据文件（如 <name>.handoff.json）——不是任务定义，
-            # 解析必然失败且每次 reload 产生 WARNING 噪音
-            if json_file.name.endswith(".handoff.json"):
-                continue
+        conflicts: set[str] = set()
+        for json_file in definition_files(self._dir):
             self._file_stems.add(json_file.stem)
             try:
                 data: Dict[str, Any] = json.loads(json_file.read_text("utf-8"))
                 task = TaskDefinition.from_dict(data)
                 folder = json_file.parent.relative_to(self._dir).as_posix()
                 task.folder = "" if folder == "." else folder
+                self._file_stems.add(task.name)
+                if task.name in conflicts:
+                    continue
                 if task.name in self._tasks:
-                    log(f"任务名称冲突 [{task.name}] ({json_file})，后者覆盖前者", "WARNING", tag="任务")
+                    conflicts.add(task.name)
+                    previous = self._paths.pop(task.name)
+                    del self._tasks[task.name]
+                    log(f"任务名称冲突 [{task.name}]，暂停调度：{previous}、{json_file}", "WARNING", tag="任务")
+                    continue
                 self._tasks[task.name] = task
                 self._paths[task.name] = json_file
             except Exception as exc:
@@ -141,8 +146,7 @@ class TaskRegistry:
                 log(f"任务文件读取失败 [{path.name}]: {exc}", "WARNING", tag="任务")
                 return False
             data.update(fields)
-            from core.file_utils import atomic_write_text
-            atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+            write_definition(path, data)
         task = self._tasks.get(name)
         if task is not None:
             try:

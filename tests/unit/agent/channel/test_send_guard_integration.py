@@ -97,6 +97,7 @@ class TestGuardIntegration:
     async def test_cross_reply_consumes_only_answered_pending_scope(self, new_message, receipt, observed_role) -> None:
         from unittest.mock import MagicMock
 
+        from agent.mind.pending_inputs import PendingInput
         from agent.mind.prefrontal_cortex import PendingSignal, PrefrontalCortex
         from agent.storage.data_center import EverythingData
 
@@ -104,22 +105,26 @@ class TestGuardIntegration:
         owner = "user_webui:web_user#one"
         for scope in (owner, _SCOPE):
             work.pending_user.append(scope)
-            work._pending_signals[scope] = PendingSignal(created_ts_ns=100)
+            work._pending_signals[scope] = PendingSignal()
+            work._pending_signals[scope].record(PendingInput(100, "已读", "qq", row_id=1))
         async def invoke(*_args):
             if new_message:
-                work._pending_signals[_SCOPE] = PendingSignal(created_ts_ns=200)
+                work._pending_signals[_SCOPE].record(PendingInput(50, "晚入库", "qq", row_id=2))
                 observe_delivery_context([{"_source": {"origin": "cross_channel_narrative", "scope": _SCOPE,
-                                                       "role": "user", "ts_ns": 200}}])
+                                                       "role": "user", "id": 2, "ts_ns": 50}}])
             return receipt
 
-        with capture_deliveries(owner, acknowledge=lambda scope, ts: work.consume_scope_task(scope, through_ts=ts)):
+        with capture_deliveries(owner, acknowledge=work.acknowledge_delivery):
             observe_delivery_context([{"_source": {"origin": "cross_channel_narrative", "scope": _SCOPE,
-                                                   "role": observed_role, "ts_ns": 100}}])
+                                                   "role": observed_role, "id": 1, "ts_ns": 100}}])
             await execute_send_action(channel_id="qq", target_id="1292917512", operation="消息", invoke=invoke)
             assert delivery_count() == 0
         answered = not new_message and receipt.get("success") is True and observed_role == "user"
         assert (_SCOPE not in work.pending_user.queue) is answered
         assert owner in work.pending_user.queue
+        if new_message and receipt.get("success") is True:
+            assert work.get_pending_signal(_SCOPE).row_ids == frozenset({2})
+            assert work.get_unread_count(_SCOPE) == 1
 
     async def test_reflect_blocked_by_active_reply(self) -> None:
         outbound_guard.bind_reply_scopes(lambda: frozenset({_SCOPE}))
@@ -436,3 +441,38 @@ class TestSessionInheritance:
         result, _ch = await _send("hi", record_content="hi")
         assert json.loads(result)["success"] is not False
         assert recorded["session_id"] == ""
+
+
+async def test_quoted_cross_reply_only_settles_the_selected_speaker(monkeypatch, sqlite):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from agent.config import MindConfig
+    from agent.messages import MessageGroupUser
+    from agent.mind.cross_channel import build_cross_channel_narrative
+    from agent.mind.prefrontal_cortex import PrefrontalCortex
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    pfc = PrefrontalCortex(MagicMock(), data)
+    mind = SimpleNamespace(pfc=pfc, config=MindConfig(), conversation_data=data)
+    owner = "user_webui:1"
+    for uid in ("11", "22"):
+        msg = MessageGroupUser(uid=uid, group_id="3", adapter_key="qq", adapter_message_id="m" + uid,
+                               text_content="请确认" + uid, to_me=True)
+        await data.add_conversation_record_by_everything(msg)
+    for row in await sqlite.pending_replies(0):
+        pfc.restore_input(row)
+    scope = msg.entity_scope
+    assert pfc.get_unread_count(scope) == 2
+    channel = _Channel()
+    monkeypatch.setattr(output_tools, "_validate_channel", lambda cid: (channel, None))
+    monkeypatch.setattr(output_tools, "_resolve_send_target", lambda *_: ("3", "group", ""))
+    monkeypatch.setattr(output_tools, "_record_sent_reply", AsyncMock(return_value=True))
+    with capture_deliveries(owner, acknowledge=pfc.acknowledge_delivery):
+        observe_delivery_context(await build_cross_channel_narrative(mind, owner))
+        result = await output_tools.send_message("qq", scope, "确认第一项", reply_to_message_id="m11")
+        assert json.loads(result)["success"]
+    assert pfc.get_unread_count(scope) == 1
+    assert [uid for uid, _ in pfc.get_group_recent_senders(scope)] == ["22"]
+    assert [row["id"] for row in await sqlite.pending_replies(0)] == [msg._conversation_row_id]

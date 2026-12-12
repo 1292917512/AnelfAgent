@@ -116,6 +116,10 @@ journal 保存完整的非敏感回执，模型背景、运行概要和详情预
 或关停先回收子任务再发布终态。步骤超时覆盖排队、权限检查和执行；尚未执行与结果未知分别报告，
 未知效果不自动重试。显式 `context` 与依赖结果一起进入委托及输入指纹，续聊也传入当前背景。
 
+工具设有门控时，`gate.max_rounds` 限制工具总执行次数，首次执行、错误重试和修复后重跑均计入。
+`retries` 只约束普通失败重试。工具正常返回但验收未通过时记录 `gate-rejected`，保留未通过的原因。
+续跑沿用原尝试序号，只有对应修复已经完成且仍有剩余次数时才执行下一轮。
+
 | 机制 | 位置 | 说明 |
 |------|------|------|
 | 工作流规格 | `agent/workflow/spec.py` | 步骤 kind=ask（goal/agent_name/continue_from 续聊）/ tool（tool/args/gate 门控）；校验一次性收集全部错误（key 唯一、依赖已知、无环、gate 仅 tool、continue_from 指向 ask 且构成隐式依赖边）；canonical JSON + sha256 指纹 |

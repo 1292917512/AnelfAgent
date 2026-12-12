@@ -38,7 +38,16 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.approval.types import ApprovalResult
 from agent.workflow import journal as wf_journal
-from agent.workflow.contracts import bind_input, check_gate, content_digest, input_digest, receipt_origin, step_input
+from agent.workflow.contracts import (
+    accepts_result,
+    bind_input,
+    check_gate,
+    content_digest,
+    execution_limit,
+    input_digest,
+    receipt_origin,
+    step_input,
+)
 from agent.workflow.journal import (
     NODE_COMPLETED,
     NODE_FAILED,
@@ -473,13 +482,6 @@ class WorkflowEngine:
         preview = {**input_desc, "context": f"<{len(context)} 字符>"} if step.kind == "ask" else input_desc
         input_json = _bounded(sanitize_text(json.dumps(preview, ensure_ascii=False)), _INPUT_PREVIEW_CHARS)
 
-        def _gate_passes(result_text: str) -> bool:
-            """缓存结算前的门控复验：门不过的成果不可当完成（继续修复+重跑）。"""
-            if step.kind != "tool" or step.gate is None:
-                return True
-            ok, _actual = check_gate(result_text, step.gate)
-            return ok
-
         # 旧摘要只用于原 run 的规格核验；修订复用要求完整依赖绑定。
         prior = existing.get(step.key)
         imported = imports.get(step.key)
@@ -515,7 +517,7 @@ class WorkflowEngine:
                                                      "历史结果不完整或已脱敏，无法安全复用；请核验实际结果后修订运行",
                                                      outcome_unknown=step.kind == "tool")
                 cached_result = str(prior.get("result_text") or "")
-                if submission is None and _gate_passes(cached_result):
+                if submission is None and accepts_result(step, cached_result):
                     results[step.key] = cached_result
                     if prior.get("delegation_id"):
                         state.delegation_ids[step.key] = str(prior["delegation_id"])
@@ -523,7 +525,13 @@ class WorkflowEngine:
                                              NODE_COMPLETED, cached=True)
                     return _StepOutcome(status=NODE_COMPLETED, result=cached_result, cached=True,
                                         result_origin=receipt_origin(prior))
-                # 门控未过的历史轮：不当完成，换新 ordinal 进修复+重跑循环
+                if submission is None:
+                    prior_repair = existing.get(f"{step.key}#repair")
+                    if int(prior["ordinal"]) >= execution_limit(step):
+                        return _StepOutcome(status=NODE_FAILED, error="门控未通过，执行次数已达上限")
+                    if (not prior_repair or prior_repair["status"] != NODE_COMPLETED
+                            or prior_repair["ordinal"] != prior["ordinal"]):
+                        return _StepOutcome(status=NODE_FAILED, error="门控未通过，缺少本轮已完成的修复回执，请核验后修订")
             elif prior["status"] == NODE_FAILED and submission is None:
                 return _StepOutcome(status=NODE_FAILED,
                                     error=str(prior.get("error_text") or "历史失败（重放）"))
@@ -550,7 +558,7 @@ class WorkflowEngine:
                                              "旧格式修订回执缺少可核验的依赖来源，不能自动复用或重派；请先核验实际结果",
                                              outcome_unknown=step.kind == "tool")
         if submission is None and imported is not None and imported["status"] == NODE_COMPLETED and imported["input_hash"] == input_hash \
-                and _gate_passes(str(imported.get("result_text") or "")):
+                and accepts_result(step, str(imported.get("result_text") or "")):
             ordinal = await self._journal.next_ordinal(run_id, step.key)
             await self._journal.admit_node(run_id, step.key, ordinal, step.kind,
                                            input_hash, input_json)
@@ -574,13 +582,14 @@ class WorkflowEngine:
             else await self._journal.next_ordinal(run_id, step.key)
 
         gate_cfg = step.gate if step.kind == "tool" else None
-        # 执行预算：门控轮次（tool）或单次，加上通用失败重试预算
-        max_attempts = (int(gate_cfg.max_rounds) if gate_cfg is not None else 1) \
-            + int(step.retries)
-        retries_left = int(step.retries)
-        attempt = 0
-        while attempt < max_attempts:
-            attempt += 1
+        limit = execution_limit(step)
+        retries_left = step.retries
+        if prior is not None and retries_left and ordinal > 1:
+            retries_left -= sum(
+                node["step_key"] == step.key and node["status"] == NODE_FAILED
+                for node in await self._journal.nodes_of_run(run_id)
+            )
+        while ordinal <= limit:
             if state.stopping():
                 return _StepOutcome(status="cancelled", error="停止请求")
             await self._journal.admit_node(run_id, step.key, ordinal, step.kind,
@@ -604,6 +613,16 @@ class WorkflowEngine:
                                          error=_bounded(outcome.error, 400))
                 return outcome
             stored_result = redact_tool_result(outcome.result, sensitive_result=outcome.sensitive_result)
+            gate_error = ""
+            if outcome.status == NODE_COMPLETED and gate_cfg is not None:
+                passed, actual = check_gate(outcome.result, gate_cfg)
+                actual_view = "<敏感结果>" if outcome.sensitive_result else actual
+                if not passed:
+                    gate_error = _bounded(
+                        f"门控未通过：{gate_cfg.field} 期望 {gate_cfg.equals!r}，实际 {actual_view!r}", 2000,
+                    )
+                    if ordinal >= limit:
+                        outcome.status, outcome.error, outcome.retryable = NODE_FAILED, gate_error, False
             await self._journal.settle_node(
                 run_id, step.key, ordinal,
                 result_text=stored_result,
@@ -619,41 +638,27 @@ class WorkflowEngine:
             await self._emit_settled(run_id, step.key, ordinal, outcome.status,
                                      error=_bounded(outcome.error, 400))
 
-            if outcome.status == NODE_COMPLETED and gate_cfg is not None:
-                ok, actual = check_gate(outcome.result, gate_cfg)
-                actual_view = "<敏感结果>" if outcome.sensitive_result else actual
-                if ok:
-                    results[step.key] = outcome.result
+            if gate_error and gate_cfg is not None:
+                await self._journal.append_event(run_id, "gate-rejected", {
+                    "key": step.key, "ordinal": ordinal, "error": gate_error,
+                })
+                if ordinal >= limit:
                     return outcome
-                if attempt < max_attempts:
-                    repair = await self._run_repair(run_id, step, state,
-                                                    gate_cfg, actual_view, outcome.result)
-                    if repair.status == "cancelled":
-                        return repair
-                    if repair.status != NODE_COMPLETED:
-                        return _StepOutcome(
-                            status=NODE_FAILED,
-                            error=f"门控未通过且修复委托失败: {repair.error}")
-                    ordinal = await self._journal.next_ordinal(run_id, step.key)
-                    continue
-                return _StepOutcome(
-                    status=NODE_FAILED,
-                    error=_bounded(
-                        f"门控未通过：{gate_cfg.field} 期望 {gate_cfg.equals!r}，"
-                        f"实际 {actual_view!r}；末轮结果：{stored_result}", 2000),
-                )
+                repair = await self._run_repair(run_id, step, state, gate_cfg, actual_view, outcome.result, ordinal)
+                if repair.status == "cancelled":
+                    return repair
+                if repair.status != NODE_COMPLETED:
+                    return _StepOutcome(status=NODE_FAILED, error=f"门控未通过且修复委托失败: {repair.error}")
+                ordinal += 1
+                continue
 
             if outcome.status == NODE_COMPLETED:
                 results[step.key] = outcome.result
                 return outcome
-            if outcome.status == "cancelled":
-                return outcome
-
-            # 失败：重试预算内换 ordinal 再跑，否则本步失败
-            if retries_left > 0 and outcome.retryable:
+            if retries_left > 0 and ordinal < limit and outcome.retryable and not outcome.outcome_unknown:
                 retries_left -= 1
                 await asyncio.sleep(_RETRY_BACKOFF_SECONDS)
-                ordinal = await self._journal.next_ordinal(run_id, step.key)
+                ordinal += 1
                 continue
             return outcome
         return _StepOutcome(status=NODE_FAILED, error="执行预算耗尽")
@@ -715,7 +720,7 @@ class WorkflowEngine:
 
     async def _run_repair(
             self, run_id: str, step: WorkflowStepSpec, state: _RunState,
-            gate: GateSpec, actual: Any, last_result: str,
+            gate: GateSpec, actual: Any, last_result: str, ordinal: int,
     ) -> _StepOutcome:
         """门控失败后的修复委托（独立 repair 节点行，成功后主步骤重跑）。"""
         goal = (gate.repair_goal or "").strip() or (
@@ -725,7 +730,6 @@ class WorkflowEngine:
         context = _bounded(last_result, _REPAIR_CONTEXT_CHARS)
         key = f"{step.key}#repair"
         input_hash = input_digest({"goal": goal, "context": context, "repair_for": step.key})
-        ordinal = await self._journal.next_ordinal(run_id, key)
         await self._journal.admit_node(run_id, key, ordinal, "repair", input_hash,
                                        _bounded(goal, _INPUT_PREVIEW_CHARS))
         await self._journal.append_event(run_id, "node-admitted", {

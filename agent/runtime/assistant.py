@@ -98,7 +98,7 @@ class AgentAssistant:
             return self._heartbeat_interval
 
     def _busy_defer_seconds(self) -> float:
-        """心跳忙碌延后轮询间隔（配置 heartbeat_busy_defer_seconds，热读取）。"""
+        """心跳忙碌时的受理宽限期（配置 heartbeat_busy_defer_seconds，热读取）。"""
         try:
             from agent.config import get_config_provider
             return max(5.0, get_config_provider().mind.heartbeat_busy_defer_seconds)
@@ -137,7 +137,7 @@ class AgentAssistant:
                     continue  # 间隔配置已变更：立即按新值重算休眠
                 except asyncio.TimeoutError:
                     pass
-                while self._mind_busy():
+                if self._mind_busy():
                     await asyncio.sleep(self._busy_defer_seconds())
                 try:
                     await self.mind.execute_mind(is_heartbeat=True)

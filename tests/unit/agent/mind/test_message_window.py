@@ -312,7 +312,7 @@ class _QueuedMind(FakeMind):
     async def reply(self, anything: Everything, *, adapter_key: str = "") -> bool:
         with think_session(self.tool_assembly, anything.entity_scope):
             base = await self.conversation_data.get_conversation_record_by_everything(anything)
-            await run_think_loop(self, anything=anything, base_messages=base)
+            await run_think_loop(self, anything=anything, base_messages=base, completion={})
         return True
 
     async def execute_tool(self, tc: ToolCall) -> str:
@@ -601,10 +601,10 @@ class TestThinkLoopMerge:
         mind = _MergeMind(conv_data)
         mind.model_invoker = CrossReplyModel(mind)
         work = _attach_pending_work(mind)
-        await work.add_task(other)
         for message in (current, other):
             await conv_data.add_conversation_record_by_everything(message)
             work.observe_channel(message, window_minutes=mind.config.cross_channel_window_minutes)
+        await work.add_task(other)
         token = bind_scope(current.entity_scope)
         try:
             await run_think_loop(mind, anything=current,
@@ -625,8 +625,8 @@ class TestThinkLoopMerge:
         messages = [MessageUser(uid="1", adapter_key=adapter, text_content=text)
                     for adapter, text in [("qq", "仍可感知的消息"), ("telegram", "暂时无法恢复的消息")]]
         for message in messages:
-            await mind.pfc.add_task(message)
             await conv_data.add_conversation_record_by_everything(message)
+            await mind.pfc.add_task(message)
             work.observe_channel(message, window_minutes=mind.config.cross_channel_window_minutes)
         sqlite = conv_data.router.sqlite
         await sqlite.fetch_live_conversation(scope_type="user", scope_id=messages[0].scope_id, limit=30)
@@ -923,3 +923,37 @@ class TestInterjectionGuardrailReset:
         from agent.mind.guardrails import GuardrailConfig, GuardrailController
         ctl = GuardrailController(GuardrailConfig(enabled=True))
         assert not _maybe_reset_guardrail_for_interjection(ctl, [])
+
+
+async def test_top_level_reply_can_yield_once_and_resume_without_crossing_recipients(conv_data, monkeypatch):
+    from agent.mind.tools.ports import mind_port
+    from core.conversation_scope import current_scope
+
+    mind = _QueuedMind(conv_data)
+    assistant = AgentAssistant(mind, heartbeat_enabled=False)
+    first = MessageUser(uid="1", adapter_key="webui", text_content="写报告")
+    second = MessageGroupUser(uid="2", group_id="3", adapter_key="qq", to_me=True, text_content="补充数据")
+    order = []
+
+    async def invoke(inputs, *args, **kwargs):
+        scope = current_scope()
+        order.append(scope)
+        if len(order) == 1:
+            await assistant.feel(second)
+            return tool_result("", ["switch_session"], json.dumps({"scope": second.entity_scope}))
+        if scope == second.entity_scope:
+            assert not mind.driver.request_session_attention(first.entity_scope, origin=scope)
+        return tool_result("", ["send_message", "end_reply"])
+
+    monkeypatch.setattr(mind.model_invoker, "invoke", invoke)
+    mind_port.set(mind)
+    try:
+        await assistant.feel(first)
+        await asyncio.wait_for(mind.driver.when_idle(), 5)
+        assert order == [first.entity_scope, second.entity_scope, first.entity_scope]
+        assert mind.delivered_scopes == [second.entity_scope, first.entity_scope]
+        assert not await conv_data.router.sqlite.pending_replies(0)
+        assert not mind.pfc.has_pending_tasks() and not mind._active_scopes
+    finally:
+        await assistant.stop()
+        mind_port.unbind()

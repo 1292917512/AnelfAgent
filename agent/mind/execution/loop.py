@@ -100,9 +100,9 @@ async def think_loop(
         try:
             driver = getattr(mind, "driver", None)
             attention = (driver.conversation_attention(ctx.current_scope)
-                         if mode == ThinkMode.REFLECT and driver is not None else nullcontext(False))
+                         if driver is not None and hasattr(driver, "conversation_attention") else nullcontext(False))
             with skill_execution(), curation_window(), capture_deliveries(
-                ctx.current_scope, acknowledge=lambda scope, ts: mind.pfc.consume_scope_task(scope, through_ts=ts),
+                ctx.current_scope, acknowledge=lambda scope, ids: mind.pfc.acknowledge_delivery(scope, ids),
             ), attention as ctx.attend_conversations:
                 await _run_think_rounds(ctx, state, safety_limit, start_time, recollection)
         except Exception:
@@ -219,6 +219,9 @@ async def _run_think_rounds(
         if result is None:
             continue
 
+        if mode == ThinkMode.REPLY and ctx.completion is not None:
+            from agent.mind.execution.messages import conversation_input_ids
+            ctx.completion.setdefault("observed_inputs", set()).update(conversation_input_ids(llm_messages))
         state.consecutive_overflow_compressions = 0
         state.record_usage(result.usage)
         await _emit_context_usage(ctx, state, result.reasoning_effort)

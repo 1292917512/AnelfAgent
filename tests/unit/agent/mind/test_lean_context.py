@@ -20,7 +20,7 @@ async def test_only_current_named_task_routes_to_its_receipts(tmp_path, monkeypa
 
     from agent.context.inputs import RecollectionInputs
     from agent.memory.recall_policy import RecallPolicy
-    from agent.messages import MessageUser
+    from agent.messages import MessageAssistant, MessageUser
     from agent.task.registry import TaskRegistry
 
     for name in ("audit_batch", "mail_batch"):
@@ -41,6 +41,18 @@ async def test_only_current_named_task_routes_to_its_receipts(tmp_path, monkeypa
         await prepare_recollection(mind, prior, MessageUser(uid="u", adapter_key="webui", text_content=text), lean=lean)
         assert inputs.recall_notice.startswith("原召回说明")
         assert ('task_history(task_name="audit_batch")' in inputs.recall_notice) == expected
+
+        target = MessageAssistant(uid="u", adapter_key="webui")
+        target._reply_input_ids = frozenset({2})
+        inputs.recall_notice = ""
+        history = [{"role": "user", "content": "mail_batch", "_source": {"origin": "conversation", "id": 1}},
+                   {"role": "user", "content": text, "_source": {"origin": "conversation", "id": 2}}]
+        await prepare_recollection(mind, history, target, lean=lean)
+        assert ('task_history(task_name="audit_batch")' in inputs.recall_notice) == expected
+        target._reply_input_ids = frozenset()
+        inputs.recall_notice = ""
+        await prepare_recollection(mind, history, target, lean=lean)
+        assert "task_history" not in inputs.recall_notice
 
 
 class _FileCache:

@@ -17,12 +17,14 @@ from core.log import log
 from core.sqlite_utils import required_row
 from core.tags import etag_all, get_time_tag, tag_label
 
+from . import conversation_maintenance
 from .conversation_search import ConversationSearch
 from .profile_store import ProfileStore, init_profile_operations, profile_revision
 from .work_history import (
     WorkReceipt,
     WorkRecord,
     accept_settlement,
+    acknowledge_inputs,
     attach_receipt,
     consume_checkpoint,
     init_work_history,
@@ -241,6 +243,7 @@ class SqliteBackend:
                   ts_ns INTEGER NOT NULL,
                   adapter_key TEXT NOT NULL DEFAULT '',
                   trigger_mind INTEGER NOT NULL DEFAULT 1,
+                  reply_pending INTEGER NOT NULL DEFAULT 0,
                   embedding_blob BLOB
                 );
                 """
@@ -375,6 +378,11 @@ class SqliteBackend:
             )
             cursor = await db.execute("PRAGMA table_info(conversation_messages)")
             message_cols = {row[1] for row in await cursor.fetchall()}
+            if "reply_pending" not in message_cols:
+                await conversation_maintenance.upgrade_reply_progress(db)
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_reply_pending ON conversation_messages(ts_ns) WHERE reply_pending=1"
+            )
             if "media_json" not in message_cols:
                 await db.execute(
                     "ALTER TABLE conversation_messages ADD COLUMN media_json TEXT NOT NULL DEFAULT ''"
@@ -420,10 +428,7 @@ class SqliteBackend:
         async with self._conn_lock:
             self.invalidate_conversation_windows()
             if self._db:
-                try:
-                    await self._db.close()
-                except Exception:
-                    log("close 异常已忽略", "DEBUG")
+                await self._db.close()
                 self._db = None
 
     async def _ensure_init(self) -> None:
@@ -564,7 +569,10 @@ class SqliteBackend:
         work: WorkReceipt | None = None,
     ) -> int | None:
         """在同一写锁内判重并追加，返回持久化行号；未插入时返回 None。"""
+        from agent.context.message_schema import is_genuine_user_message
+
         ts_ns = ts_ns or time.time_ns()
+        pending = trigger_mind and is_genuine_user_message({"role": role, "content": content})
         async with self._write_tx() as db:
             if work is not None:
                 if role != "system" or work.scope != build_entity_scope(scope_type, "", scope_id):
@@ -578,9 +586,10 @@ class SqliteBackend:
             ):
                 return None
             cursor = await db.execute(
-                "INSERT INTO conversation_messages(scope_type, scope_id, role, content, ts_ns, adapter_key, trigger_mind, media_json) VALUES(?,?,?,?,?,?,?,?)",
-                (scope_type, scope_id, role, content, int(ts_ns), adapter_key or "", 1 if trigger_mind else 0,
-                 media.model_dump_json() if media else ""),
+                "INSERT INTO conversation_messages(scope_type, scope_id, role, content, ts_ns, adapter_key, "
+                "trigger_mind, media_json, reply_pending) VALUES(?,?,?,?,?,?,?,?,?)",
+                (scope_type, scope_id, role, content, int(ts_ns), adapter_key or "", int(trigger_mind),
+                 media.model_dump_json() if media else "", int(pending)),
             )
             row_id = cursor.lastrowid
             assert row_id is not None
@@ -645,31 +654,28 @@ class SqliteBackend:
                     return True
         return False
 
-    async def list_scopes_with_last_message(self) -> list[dict]:
-        """列出每个 scope 的最后一条消息（启动时未回复恢复扫描用）。
-
-        返回 [{scope_type, scope_id, role, content, adapter_key, trigger_mind, ts_ns}]。
-        """
+    async def pending_replies(self, cutoff_ns: int) -> list[dict]:
+        """保留仍需处理的原始输入，排除已折叠的分支。读取本身不确认。"""
         db = await self._get_db()
-        cursor = await db.execute(
-            """
-            SELECT m.scope_type, m.scope_id, m.role, m.content, m.adapter_key, m.trigger_mind, m.ts_ns
-            FROM conversation_messages m
-            JOIN (
-              SELECT scope_type, scope_id, MAX(ts_ns) AS max_ts, MAX(id) AS max_id
-              FROM conversation_messages GROUP BY scope_type, scope_id
-            ) t ON m.scope_type=t.scope_type AND m.scope_id=t.scope_id AND m.id=t.max_id
-            """
-        )
-        rows = list(await cursor.fetchall())
-        return [
-            {
-                "scope_type": r[0], "scope_id": r[1], "role": r[2],
-                "content": r[3], "adapter_key": r[4] or "",
-                "trigger_mind": bool(r[5]), "ts_ns": r[6],
-            }
-            for r in rows
-        ]
+        async with self._write_lock, db.execute("""
+            SELECT id, scope_type, scope_id, adapter_key, ts_ns, substr(content, 1, 600)
+            FROM conversation_messages AS m
+            WHERE reply_pending=1 AND ts_ns >= ? AND NOT EXISTS (
+                SELECT 1 FROM conversation_folds AS f
+                WHERE f.scope_type=m.scope_type AND f.scope_id=m.scope_id
+                  AND f.active=1 AND m.id BETWEEN f.from_msg_id AND f.to_msg_id
+            ) ORDER BY ts_ns, id
+        """, (cutoff_ns,)) as cursor:
+            return [dict(id=r[0], scope_type=r[1], scope_id=r[2], adapter_key=r[3], ts_ns=r[4], content=r[5])
+                    for r in await cursor.fetchall()]
+
+    async def acknowledge_inputs(self, scope: str, row_ids: frozenset[int]) -> None:
+        """按原会话和本轮实际覆盖的行号幂等确认，同一上下文里的关联会话独立结算。"""
+        if not row_ids:
+            return
+        async with self._write_tx() as db:
+            await acknowledge_inputs(db, scope, row_ids)
+            await db.commit()
 
     async def fetch_conversation(
         self, *, scope_type: str, scope_id: str, limit: int, role: str | None = None,
@@ -1718,26 +1724,12 @@ class SqliteBackend:
         if not rows:
             return 0
 
-        from agent.memory.memory_utils import pack_embedding
-
         vecs = await embedder.embed_text([row[1] for row in rows])  # type: ignore[attr-defined]
         if len(vecs) != len(rows):
             return 0
-
-        count = 0
-        # 多步写持锁：整批 UPDATE + commit 与其他写入互斥，避免半成品批次被提前落盘
-        async with self._write_lock:
-            for row, vec in zip(rows, vecs, strict=False):
-                if not vec:
-                    continue
-                await db.execute(
-                    "UPDATE conversation_messages SET embedding_blob=? WHERE id=?",
-                    (pack_embedding(vec), row[0]),
-                )
-                count += 1
-            if count:
-                await db.commit()
-            log(f"对话 embedding 批量回填: {count} 条", "DEBUG", tag="存储")
+        async with self._write_tx() as db:
+            count = await conversation_maintenance.save_embeddings(db, [(r[0], r[1]) for r in rows], vecs)
+            await db.commit()
         return count
 
     async def search_conversation_vector(
@@ -1812,74 +1804,13 @@ class SqliteBackend:
             self._conversation_windows.pop((scope_type, scope_id), None)
             return cursor.rowcount
 
-    async def sweep_empty_conversations(self, *, min_age_seconds: int = 3600) -> dict:
-        """清除空会话（从未有过 user 角色消息的会话）的消息/摘要/回复检查点。
-
-        min_age_seconds 宽限窗口内的会话不动（刚写入的一次性通知可能正被
-        回复周期消费）；消息删除用 NOT EXISTS 单语句守卫，与并发到达的首条
-        用户消息无竞态。返回 {"scopes", "messages", "summaries", "checkpoints"}。
-        """
-        db = await self._get_db()
+    async def sweep_empty_conversations(self, *, min_age_seconds: int = 3600) -> dict[str, int]:
+        """仅清理整个会话都已过期、从未出现用户发言的历史及关联记录。"""
         cutoff_ns = time.time_ns() - int(max(0, min_age_seconds) * 1e9)
-        cursor = await db.execute(
-            """
-            SELECT scope_type, scope_id FROM conversation_messages
-            GROUP BY scope_type, scope_id
-            HAVING SUM(CASE WHEN role='user' THEN 1 ELSE 0 END) = 0 AND MAX(ts_ns) < ?
-            """,
-            (cutoff_ns,),
-        )
-        empty_scopes = [(r[0], r[1]) for r in await cursor.fetchall()]
-        report = {"scopes": len(empty_scopes), "messages": 0, "summaries": 0, "checkpoints": 0}
-        if not empty_scopes:
-            return report
-
-        # 多语句删除 + 单次 commit 整体持锁：并发写路径的 commit 不会把
-        # 半成品批次（先删摘要后删消息的中间态）提前落盘
-        async with self._write_lock:
-            cursor = await db.execute(
-                """
-                DELETE FROM conversation_summary WHERE NOT EXISTS (
-                  SELECT 1 FROM conversation_messages m
-                  WHERE m.scope_type=conversation_summary.scope_type
-                    AND m.scope_id=conversation_summary.scope_id AND m.role='user'
-                )
-                """
-            )
-            report["summaries"] = cursor.rowcount or 0
-            cursor = await db.execute(
-                """
-                DELETE FROM reply_checkpoints WHERE NOT EXISTS (
-                  SELECT 1 FROM conversation_messages m
-                  WHERE m.scope_type || '_' || m.scope_id = reply_checkpoints.scope_key
-                    AND m.role='user'
-                )
-                """
-            )
-            report["checkpoints"] = cursor.rowcount or 0
-            cursor = await db.execute(
-                """
-                DELETE FROM reply_tool_journal WHERE NOT EXISTS (
-                  SELECT 1 FROM conversation_messages m
-                  WHERE m.scope_type || '_' || m.scope_id = reply_tool_journal.scope_key
-                    AND m.role='user'
-                )
-                """
-            )
-            report["reply_tool_journal"] = cursor.rowcount or 0
-            cursor = await db.execute(
-                """
-                DELETE FROM conversation_messages WHERE ts_ns < ? AND NOT EXISTS (
-                  SELECT 1 FROM conversation_messages u
-                  WHERE u.scope_type=conversation_messages.scope_type
-                    AND u.scope_id=conversation_messages.scope_id AND u.role='user'
-                )
-                """,
-                (cutoff_ns,),
-            )
-            report["messages"] = cursor.rowcount or 0
+        async with self._write_tx() as db:
+            scopes, report = await conversation_maintenance.sweep_empty(db, cutoff_ns)
             await db.commit()
-            for scope in empty_scopes:
+            for scope in scopes:
                 self._conversation_windows.pop(scope, None)
         return report
 
