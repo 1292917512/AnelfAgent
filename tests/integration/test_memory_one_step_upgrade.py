@@ -32,6 +32,11 @@ def _fingerprints(path: Path, tables: dict[str, str]) -> dict[str, str]:
         return result
 
 
+def _message_columns(path: Path) -> list[str]:
+    with sqlite3.connect(path) as db:
+        return [row[1] for row in db.execute("PRAGMA table_info(conversation_messages)")]
+
+
 async def _exercise(root: Path, mode: str) -> None:
     from agent.memory import notes, rules_doc
     from agent.memory.auto_capture import AutoCapturePipeline, CaptureOutcome
@@ -84,7 +89,7 @@ async def _exercise(root: Path, mode: str) -> None:
             mid = await store.add(row)
             for i in range(3):
                 await main.append_conversation(scope_type="group", scope_id="qq:42", role="user",
-                                               ts_ns=i + 10, content=f"synthetic message {i}")
+                                               ts_ns=i + 10, content=f"[uid:7] synthetic message {i}")
             messages = await main.fetch_conversation_with_id(scope_type="group", scope_id="qq:42", after_id=0)
             batch = CaptureBatch(rows=messages[1:], background=messages[:1], next_item=1, failures=1,
                                  items=[CaptureItem(content="captured first"), CaptureItem(content="captured second")])
@@ -108,6 +113,7 @@ async def _exercise(root: Path, mode: str) -> None:
                      "reference": reference, "topic_revision": notes.read_note_snapshot(topic_key)[1],
                      "topic_sha": hashlib.sha256(topic.read_bytes()).hexdigest(),
                      "index": _fingerprints(volumes[1], {"files": "*", "chunks": "*", "embedding_cache": "*"}),
+                     "message_columns": _message_columns(volumes[0]),
                      "messages": _fingerprints(volumes[0], {"conversation_messages": "*"}),
                      "memory": _fingerprints(volumes[1], {"memories": "*", "capture_cursors": "*", "memory_audit": "*"})}
             checkpoint.write_text(json.dumps(proof), encoding="utf-8")
@@ -124,7 +130,11 @@ async def _exercise(root: Path, mode: str) -> None:
             _swap_tree(root / "previous-notes.tar.gz", restored, whole_replace=False)
             assert (restored / "owner.md").read_bytes() == b"owner's note\n"
             assert sibling.read_bytes() == b"post-backup note"
-        assert proof["messages"] == _fingerprints(volumes[0], {"conversation_messages": "*"})
+        original = proof["message_columns"]
+        assert set(_message_columns(volumes[0])) == set(original) | {"reply_pending"}
+        assert proof["messages"] == _fingerprints(volumes[0], {"conversation_messages": ",".join(original)})
+        expected = [1, 2, 3] if "reply_pending" in original else [3]
+        assert [row["id"] for row in await main.pending_replies(0)] == expected
         from agent.storage.work_history import WorkCoverage
         legacy = await main.recent_work("user_webui:upgrade")
         assert len(legacy) == 1 and legacy[0].coverage == WorkCoverage.SUMMARY
