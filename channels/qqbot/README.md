@@ -16,7 +16,7 @@
 
 | 场景 | Anelf 目标 | 消息能力 |
 | --- | --- | --- |
-| QQ 单聊 | `c2c.USER_OPENID` | 收发文本、图片、语音、视频、文件，回复及撤回 |
+| QQ 单聊 | `c2c.USER_OPENID` | 收发文本、图片、语音、视频、文件，回复及撤回，Markdown 可挂键盘模板或自定义按钮 |
 | QQ 群聊 | `group.GROUP_OPENID` | 同上，Markdown 支持 @ 成员，文本或 Markdown 支持 @ 全体；可按权限查询群资料和分页成员，以及设置或解除成员禁言 |
 | QQ 频道子频道 | `channel.CHANNEL_ID` | 文本、图片、回复、撤回、发表或移除表情回应、子频道信息 |
 | QQ 频道私信 | `dm.DM_GUILD_ID.USER_ID` | 文本、图片、回复、撤回。使用私信事件的虚拟 Guild ID；发送者身份与私信会话分开保存 |
@@ -29,7 +29,7 @@
 
 使用 `qqbot_open_direct_message` 可从共同频道 ID 和成员 ID 获取私信目标，再通过 Anelf 的发送工具发消息。群成员禁言与消息撤回走 Anelf 敏感操作门控，平台也会检查机器人权限。
 
-`qqbot_send_markdown` 可发送 Markdown 和键盘模板，`reply_to_message_id` 与普通发送共用回复引用规则。`qqbot_upload_markdown_material` 将本地图片上传为当前机器人可复用的 `qqbot-media://` 素材；另有分页查询和删除工具。按钮和快捷菜单点击进入对应会话，使用事件外层 ID 回复，使用互动对象 ID 回应客户端。`qqbot_send_card` 在群聊或单聊发送图文卡片。[QQ 素材管理](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/material-management.html)
+`qqbot_send_markdown` 可发送 Markdown，并在单聊或群聊的消息末尾挂键盘模板（`keyboard_id`）或自定义按钮（`buttons`，最多 5 行、每行 5 个，两者二选一）；`reply_to_message_id` 与普通发送共用回复引用规则。指令按钮点击后替用户发送 `data` 并引用原消息，回调按钮的 `data` 经互动事件回传，跳转按钮打开 `data` 链接。`qqbot_upload_markdown_material` 将本地图片上传为当前机器人可复用的 `qqbot-media://` 素材；另有分页查询和删除工具。按钮和快捷菜单点击进入对应会话，使用事件外层 ID 回复，使用互动对象 ID 回应客户端；回调按钮需在订阅中启用互动事件。`qqbot_send_card` 在群聊或单聊发送图文卡片。[消息按钮](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/trans/msg-btn.html) · [QQ 素材管理](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/material-management.html)
 
 提及统一使用 `[at_uid:ID]`（全体为 `[at_uid:all]`），由本频道编码为平台的 `<qqbot-at-user id="ID" />` 或 `<qqbot-at-everyone />`。ID 使用当前会话的 OpenID，不能与普通 QQ 的数字账号互换。按[官方文本链能力表](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/trans/text-chain.html)：
 

@@ -309,6 +309,75 @@ async def test_button_event_ack_and_template_reply(bot: BotFixture, monkeypatch:
     }
 
 
+_BUTTON_ROWS = [[{"label": "开做", "data": "/开做", "visited_label": "已选", "style": 0},
+                 {"label": "观察", "data": "/观察", "kind": "callback"}],
+                [{"label": "看片", "data": "https://example.test/v", "kind": "link"}]]
+
+
+async def test_custom_keyboard_encodes_declared_buttons(bot: BotFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    channel, traffic = bot
+    monkeypatch.setattr(channel, "on_message", AsyncMock())
+    await channel.dispatch(group_event())
+    before = len(traffic)
+    result = json.loads(await channel.send_markdown("group.group1", "选一个", buttons=_BUTTON_ROWS))
+    assert result["success"] and len(traffic) == before + 1
+    body = json.loads(traffic[-1].content)
+    assert body["markdown"] == {"content": "选一个"} and body["msg_type"] == 2 and body["msg_id"] == "incoming"
+    first, second = body["keyboard"]["content"]["rows"]
+    command, callback, link = first["buttons"][0], first["buttons"][1], second["buttons"][0]
+    tips = {button["action"].pop("unsupport_tips") for button in (command, callback, link)}
+    assert len(tips) == 1 and all(tips)
+    assert [button["id"] for button in (command, callback, link)] == ["1", "2", "3"]
+    assert command == {
+        "id": "1", "render_data": {"label": "开做", "visited_label": "已选", "style": 0},
+        "action": {"type": 2, "permission": {"type": 2}, "data": "/开做", "enter": True, "reply": True},
+    }
+    assert callback["render_data"] == {"label": "观察", "visited_label": "观察", "style": 1}
+    assert callback["action"] == {"type": 1, "permission": {"type": 2}, "data": "/观察"}
+    assert link["action"] == {"type": 0, "permission": {"type": 2}, "data": "https://example.test/v"}
+    request = SendRequest(adapter_key="qqbot", channel=Target("group", "group1").channel,
+                          segments=[SendSegment(content="选一个" * 20)], parse_mode="markdown",
+                          extra={"buttons": [[{"label": "补一句", "data": "/补充", "enter": False}]]})
+    assert channel._sender is not None
+    assert (await channel._sender.send(request, 50, gateway_online=True)).success
+    bodies = [json.loads(req.content) for req in traffic[before + 1:]]
+    assert len(bodies) == 2 and "keyboard" not in bodies[0]
+    assert bodies[1]["keyboard"]["content"]["rows"] == [{"buttons": [{
+        "id": "1", "render_data": {"label": "补一句", "visited_label": "补一句", "style": 1},
+        "action": {"type": 2, "permission": {"type": 2}, "data": "/补充", "unsupport_tips": tips.pop(),
+                   "enter": False, "reply": True},
+    }]}]
+    assert json.loads(await channel.send_markdown("group.group1", "不带按钮", buttons=[]))["success"]
+    assert "keyboard" not in json.loads(traffic[-1].content)
+
+
+@pytest.mark.parametrize(("address", "extra", "hint"), [
+    ("dm.g.p", {"buttons": _BUTTON_ROWS}, "单聊或群聊"),
+    ("group.g", {"keyboard_id": "keyboard", "buttons": _BUTTON_ROWS}, "二选一"),
+    ("group.g", {"buttons": [[]]}, "自定义按钮"),
+    ("group.g", {"buttons": _BUTTON_ROWS[:1] * 6}, "自定义按钮"),
+    ("group.g", {"buttons": [[{"label": "a", "data": "/a"}] * 6]}, "自定义按钮"),
+    ("group.g", {"buttons": [[{"label": " ", "data": "/a"}]]}, "自定义按钮"),
+    ("group.g", {"buttons": [[{"label": "a", "data": ""}]]}, "自定义按钮"),
+    ("group.g", {"buttons": [[{"label": "a", "data": "/a", "kind": "url"}]]}, "自定义按钮"),
+    ("group.g", {"buttons": [[{"label": "a", "data": "/a", "text": "a"}]]}, "自定义按钮"),
+    ("group.g", {"buttons": [["/a"]]}, "自定义按钮"),
+])
+async def test_invalid_custom_keyboard_is_rejected_before_any_send(
+    bot: BotFixture, address: str, extra: dict[str, Any], hint: str,
+) -> None:
+    channel, traffic = bot
+    request = SendRequest(adapter_key="qqbot", channel=Target.parse(address).channel,
+                          segments=[SendSegment(type=SegmentType.IMAGE, file_path="https://example.test/first.png"),
+                                    SendSegment(content="选一个")], parse_mode="markdown", extra=extra)
+    before = len(traffic)
+    assert channel._sender is not None
+    with pytest.raises(ValueError, match=hint):
+        await channel._sender.send(request, 4000, gateway_online=True)
+    assert len(traffic) == before
+
+
+
 @pytest.mark.parametrize("address,mode,member,expected", [
     ("group.g", None, "peer", None),
     ("group.g", "markdown", "peer", '<qqbot-at-user id="peer" />'),

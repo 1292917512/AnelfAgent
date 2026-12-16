@@ -6,10 +6,11 @@ import time
 from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from agent.channel.schemas import SegmentType, SendRequest, SendResponse, SendSegment
 from core.tool_context import request_trace
@@ -21,6 +22,30 @@ from .text import render_text, text_chunks, text_segments
 
 _MEDIA = {SegmentType.IMAGE: 1, SegmentType.VIDEO: 2, SegmentType.AUDIO: 3,
           SegmentType.VOICE: 3, SegmentType.FILE: 4}
+_BUTTON_ACTIONS = {"link": 0, "callback": 1, "command": 2}
+_BUTTON_HINT = "自定义按钮应为 1–5 行、每行 1–5 个，各含非空的 label 与 data；kind 取 command、callback 或 link"
+_UNSUPPORT_TIPS = "当前 QQ 版本不支持该按钮，请升级后重试"
+
+
+class KeyboardButton(BaseModel):
+    """自定义按钮的简化声明，平台必填的样式、权限与兼容提示由频道补齐。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    label: str = Field(min_length=1)
+    data: str = Field(min_length=1)
+    kind: Literal["command", "callback", "link"] = Field(
+        default="command",
+        description="点击即替用户发送 data 并引用原消息；callback 的 data 经互动事件回传，需订阅 interactions；"
+                    "link 打开 data 链接")
+    visited_label: str = Field(default="", description="点击后的按钮文字，留空沿用 label")
+    style: Literal[0, 1] = Field(default=1, description="0 灰色线框，1 蓝色线框")
+    enter: bool = Field(default=True, description="仅指令按钮：点击后直接发送；为 false 时只填入输入框")
+
+
+ButtonRows = Annotated[list[Annotated[list[KeyboardButton], Field(min_length=1, max_length=5)]],
+                       Field(min_length=1, max_length=5)]
+_BUTTONS = TypeAdapter(ButtonRows)
 
 
 @dataclass
@@ -124,6 +149,32 @@ class Replies:
         return Reply(self.anchor(target, explicit), reference)
 
 
+def _custom_keyboard(target: Target, declared: Any) -> dict[str, Any]:
+    """把按行声明的按钮编码为平台自定义键盘；目标或声明不合法时抛错，使整条消息在出站前被拒。"""
+    if target.kind not in {"c2c", "group"}:
+        raise ValueError("自定义按钮仅限 QQ 单聊或群聊")
+    try:
+        rows = _BUTTONS.validate_python(declared)
+    except ValidationError as exc:
+        raise ValueError(_BUTTON_HINT) from exc
+    lines: list[list[dict[str, Any]]] = []
+    number = 0
+    for row in rows:
+        line: list[dict[str, Any]] = []
+        for button in row:
+            number += 1
+            action: dict[str, Any] = {"type": _BUTTON_ACTIONS[button.kind], "permission": {"type": 2},
+                                      "data": button.data, "unsupport_tips": _UNSUPPORT_TIPS}
+            if button.kind == "command":
+                action.update(enter=button.enter, reply=True)
+            line.append({"id": str(number),
+                         "render_data": {"label": button.label, "visited_label": button.visited_label or button.label,
+                                         "style": button.style},
+                         "action": action})
+        lines.append(line)
+    return {"content": {"rows": [{"buttons": line} for line in lines]}}
+
+
 class Sender:
     def __init__(self, api: QQAPI, replies: Replies) -> None:
         self.api = api
@@ -187,8 +238,14 @@ class Sender:
             if target.kind in {"group", "c2c"}:
                 body["msg_type"] = 2 if markdown else 0
             keyboard_id = request.extra.get("keyboard_id")
-            if keyboard_id and index == len(chunks) - 1:
-                body["keyboard"] = {"id": str(keyboard_id)}
+            buttons = request.extra.get("buttons")
+            if keyboard_id and buttons:
+                raise ValueError("keyboard_id 与 buttons 只能二选一")
+            if index == len(chunks) - 1:
+                if keyboard_id:
+                    body["keyboard"] = {"id": str(keyboard_id)}
+                elif buttons:
+                    body["keyboard"] = _custom_keyboard(target, buttons)
             yield body
 
     async def _post(self, target: Target, reply: Reply, body: dict[str, Any],

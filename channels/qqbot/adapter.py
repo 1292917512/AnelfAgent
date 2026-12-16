@@ -3,6 +3,7 @@
 模型经 Anelf 消息管线看到消息、附件和引用摘要；channel_policy 说明各会话的提及方式。
 频道规则增加约百余 token，消息与按需发现的工具按实际内容计量。
 使用既有入站和出站层，规则位于历史后的频道策略层，不改写稳定前缀。
+自定义按钮只扩展 send_markdown 的参数 schema（约一千字符，随该工具装配计量），同样不触碰稳定前缀。
 """
 
 import asyncio
@@ -37,7 +38,7 @@ from .client import QQAPI, QQAPIError
 from .config import QQBotConfig
 from .events import Target, identifier, parse_event, reference_id
 from .gateway import Gateway
-from .send import Replies, Sender
+from .send import ButtonRows, Replies, Sender
 from .tools import QQBotTools
 from .webhook import CALLBACK_PATH, Webhook
 from .webhook import build_router as build_router
@@ -252,13 +253,19 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
     def _media_tool_result(self, resp: SendResponse) -> str:
         return resp.model_dump_json(exclude_none=True)
 
-    @channel_tool(outbound=True, description="向 QQ 会话发送 Markdown，群成员提及使用 [at_uid:OpenID]，支持回复引用和键盘模板")
-    async def send_markdown(self, chat_id: str, content: str, keyboard_id: str = "", session_id: str = "",
+    @channel_tool(outbound=True, description="向 QQ 会话发送 Markdown，群成员提及使用 [at_uid:OpenID]，支持回复引用、键盘模板和自定义按钮")
+    async def send_markdown(self, chat_id: str, content: str, keyboard_id: str = "",
+                            buttons: ButtonRows | None = None, session_id: str = "",
                             reply_to_message_id: str = "") -> str:
-        """发送 Markdown，支持 [at_uid:成员OpenID] 和显式回复引用；键盘模板需平台权限。"""
+        """发送 Markdown，支持 [at_uid:成员OpenID] 和显式回复引用。
+
+        Args:
+            keyboard_id: 平台审批的键盘模板 ID，与 buttons 二选一，模板需平台权限。
+            buttons: 自定义按钮，按行声明，仅单聊和群聊可用；kind 默认 command，点击即发送 data 并引用本消息。
+        """
         return await self.send_text(chat_id, content, parse_mode="markdown", session_id=session_id,
                                     reply_to=reply_to_message_id or None,
-                                    keyboard_id=keyboard_id)
+                                    keyboard_id=keyboard_id, buttons=buttons)
 
     @channel_tool(outbound=True, description="向 QQ 单聊或群聊发送带封面和跳转链接的图文卡片")
     async def send_card(self, chat_id: str, title: str, content: str, url: str, pic_url: str, session_id: str = "") -> str:
