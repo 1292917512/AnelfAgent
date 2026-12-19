@@ -43,6 +43,7 @@ export async function mockApi(page: Page | BrowserContext, { seedAppearance = tr
       "/memory/files/content": { content: "Research notes" },
       "/status/logs": { logs: [], count: 0 },
       "/status/log-stats": { total: 0, by_level: {}, by_tag: {} },
+      "/chat/memory-mode": "normal",
       "/chat/bot-name": { name: "AnelfAgent" },
       "/chat/history": [],
       "/chat/chats": { chats: [] },

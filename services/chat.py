@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
+import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -10,6 +12,8 @@ from typing import Any, Dict, List, Optional
 from agent.llm.reply_reasoning import ReplyPreference
 from agent.messages import build_entity_scope
 from agent.messages.media import MediaMessage
+from agent.storage.session_state import MemoryMode, Receipt
+from agent.storage.session_state import RequestConflict as RequestConflict
 from core.log import log
 from core.path import ConfigPaths
 from core.tags import replace_tags, tag_label
@@ -235,7 +239,7 @@ class ChatService:
         workspace_context: WorkspaceContext | None = None,
         message_id: str = "",
         reply_reasoning: ReplyPreference | None = None,
-    ) -> None:
+    ) -> Receipt:
         """组装并发送 WebUI 聊天消息（图片/文件附件 → ImageContent/MessageSegment）。"""
         from agent.channel.schemas import MessageSegment, SegmentType
         from agent.llm.types import ImageContent
@@ -303,17 +307,38 @@ class ChatService:
         if workspace_context is not None:
             text = inject_workspace_context(text, workspace_context.model_dump())
 
-        await self.send_message(
-            text,
-            images=image_contents,
-            media_segments=media_segments if media_segments else None,
-            user_id=user_id,
-            user_name=user_name,
-            chat_id=chat_id,
-            adapter_key="webui",
-            message_id=message_id,
-            reply_reasoning=reply_reasoning,
-        )
+        scope = build_entity_scope("user", "webui", user_id, chat_id or "")
+        sessions = require_runtime().data_center.sqlite.sessions if message_id else None
+        if sessions:
+            body = json.dumps([message, images or [], files or [], user_name,
+                               workspace_context.model_dump(mode="json") if workspace_context else None,
+                               reply_reasoning.model_dump(mode="json") if reply_reasoning else None],
+                              ensure_ascii=False, sort_keys=True)
+            fingerprint = hashlib.sha256(body.encode()).hexdigest()
+            if not await sessions.reserve(scope, message_id, fingerprint):
+                return await sessions.receipt(scope, message_id)
+        try:
+            await self.send_message(
+                text, images=image_contents, media_segments=media_segments or None,
+                user_id=user_id, user_name=user_name, chat_id=chat_id, adapter_key="webui",
+                message_id=message_id, reply_reasoning=reply_reasoning,
+            )
+        except Exception:
+            if sessions:
+                await sessions.failed(scope, message_id)
+            raise
+        return Receipt(status="queued", row_id=None, turn_id="")
+
+    async def receipt(self, chat_id: str, message_id: str, user_id: str) -> Receipt:
+        scope = build_entity_scope("user", "webui", user_id, "" if chat_id == "default" else chat_id)
+        return await require_runtime().data_center.sqlite.sessions.receipt(scope, message_id)
+
+    async def memory_mode(self, chat_id: str, mode: MemoryMode | None = None) -> MemoryMode:
+        scope = self.scope_for_chat(chat_id)
+        sessions = require_runtime().data_center.sqlite.sessions
+        if mode is not None:
+            await sessions.set_mode(scope, mode)
+        return await sessions.mode(scope)
 
     @staticmethod
     def scope_for_chat(chat_id: str) -> str:
@@ -335,6 +360,7 @@ class ChatService:
         rows = await rt.data_center.sqlite.recent_work(scope, HISTORY_DEPTH)
         return [{"row_id": row.row_id, "timestamp": row.ts_ns / 1e9, "coverage": row.coverage,
                  "summary": bounded_text(row.summary, 16_384 // len(rows)),
+                 "request": row.request, "follow_up": row.follow_up,
                  **({"reference": Reference("work", (scope, str(row.row_id), str(row.ts_ns))).key}
                     if row.coverage != WorkCoverage.SUMMARY else {})} for row in rows]
 

@@ -51,8 +51,9 @@ class _FakeSqlite:
         self._rows = rows
 
     async def fetch_conversation_with_id(
-        self, *, scope_type, scope_id, limit=100, before_id=None, after_id=None,
+        self, *, scope_type, scope_id, limit=100, before_id=None, after_id=None, for_memory=False,
     ):
+        assert for_memory
         if after_id is not None:
             return [r for r in self._rows if r["id"] > after_id][:limit]
         rows = [r for r in self._rows if before_id is None or r["id"] < before_id]

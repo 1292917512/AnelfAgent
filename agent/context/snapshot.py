@@ -77,6 +77,7 @@ class ContextSnapshot:
     """
 
     def __init__(self) -> None:
+        self._tool_baselines: dict[tuple[str, str], dict[str, int]] = {}
         self._armed: bool = False
         self._continuous: bool = False
         self._snapshot: Optional[Dict[str, Any]] = None
@@ -164,8 +165,23 @@ class ContextSnapshot:
             # 按请求口径估算：消息与工具 schema 分开记录，便于区分上下文正文
             # 和工具目录对输入 token/缓存的贡献；这里只做观测，不改写模型请求。
             message_tokens = ContextCompressor.estimate_tokens(messages)
-            tool_schema_tokens = ContextCompressor.estimate_tool_tokens(tools)
-            estimated_tokens = ContextCompressor.estimate_request_tokens(messages, tools)
+            from core.entity import EntityRegistry
+
+            costs = ContextCompressor.tool_token_costs(tools)
+            tool_schema_tokens = sum(costs)
+            estimated_tokens = message_tokens + tool_schema_tokens
+            baseline_key = (scope, kind)
+            previous = self._tool_baselines.pop(baseline_key, None)
+            tool_costs = []
+            for name, tokens in zip(tool_names, costs, strict=True):
+                entity = EntityRegistry.get(name)
+                tool_costs.append({
+                    "name": name, "group": entity.group if entity else "", "tokens": tokens,
+                    "added": previous is not None and name not in previous,
+                })
+            self._tool_baselines[baseline_key] = dict(zip(tool_names, costs, strict=True))
+            if len(self._tool_baselines) > 64:
+                self._tool_baselines.pop(next(iter(self._tool_baselines)))
             prefix_break = self._compute_prefix_break(sections)
             cache = self._build_cache_block(sections)
             # 每消息估算只供本次 prefix_break 计算，不能随快照落盘。
@@ -185,6 +201,8 @@ class ContextSnapshot:
                 "message_count": len(messages),
                 "tool_count": len(tools) if tools else 0,
                 "tool_names": tool_names,
+                "tool_costs": tool_costs,
+                "tool_token_delta": tool_schema_tokens - sum(previous.values()) if previous is not None else None,
                 "tools": tools or [],
                 "sections": sections,
                 "prefix_break": prefix_break,

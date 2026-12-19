@@ -21,7 +21,7 @@ from .conversation_visibility import VISIBLE_MESSAGE
 
 def _history_range(scope_type: str, scope_id: str, skip_recent: int) -> tuple[str, list[str | int]]:
     """精确跳过最近 N 行，时间相同时用入库行号确定先后。"""
-    predicate = "m.scope_type=? AND m.scope_id=? AND m.role IN ('user','assistant')"
+    predicate = "m.memory_excluded=0 AND m.scope_type=? AND m.scope_id=? AND m.role IN ('user','assistant')"
     params: list[str | int] = [scope_type, scope_id]
     if skip_recent > 0:
         predicate += """ AND (m.ts_ns,m.id) <= (

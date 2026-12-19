@@ -45,10 +45,17 @@ async def prepare_recollection(
 
     entity_scope = anything.entity_scope if anything else ""
     current_adapter = getattr(anything, "adapter_key", "") or ""
-    inputs = await mind.recollection.collect(
-        conversation_list, anything, scope=entity_scope, adapter=current_adapter, lean=lean,
-        reply_effort=reply_effort,
-    )
+    from agent.context.inputs import RecollectionInputs
+    from agent.memory.access import effective_mode
+
+    inputs = RecollectionInputs(recall_level="off")
+    if effective_mode(entity_scope) != "off":
+        inputs = await mind.recollection.collect(
+            conversation_list, anything, scope=entity_scope, adapter=current_adapter, lean=lean,
+            reply_effort=reply_effort,
+        )
+        if effective_mode(entity_scope) == "off":
+            inputs = RecollectionInputs(recall_level="off")
     if (not lean and anything and inputs.recall_level in {"fast", "deep"}
             and not current_recall_policy(entity_scope).tags):
         incoming = anything.text_content if anything.char_type == CharType.USER else latest_user_text([

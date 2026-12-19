@@ -4,6 +4,7 @@
 ``memory_tools_port`` 晚绑定端口分发（工具 import 时注册、拿不到构造参数；
 由 agent.runtime.wiring 统一施绑）。
 
+Model Experience：本轮私密处理通过现有召回工具声明，增量为一个可选字段和工具结果，动态选择不改前缀。
 Model Experience：召回和联想统一返回出处、时间语义与材料指针；get_memory 可读出处与修订前摘录的版本。
 每条结果增加短出处字段，不新增模型调用；仅进入工具结果，不触碰稳定前缀。
 数据集目录工具读取最近确认的观测值及忙碌状态，增加几十 token，不调用模型、不改变前缀。
@@ -148,12 +149,13 @@ def _current_scope_tag() -> str:
     group="memory",
     tags=["always"],
     source="mind.memory",
-    description="调整本轮召回策略 off/tags/fast/deep 与首轮深探开关；不会在执行中自动重启召回。不影响手动 recall。全局默认通过 update_entity_config 修改 memory_recall_level。",
+    description="调整本轮召回策略 off/tags/fast/deep 与首轮深探开关；不会在执行中自动重启召回。临时、敏感或不宜保存时自主设 private=true，本轮只读，不放宽会话限制。",
 )
-async def set_recall_policy(level: str, tags: str = "", background: bool = True) -> str:
+async def set_recall_policy(level: str, tags: str = "", background: bool = True, private: bool = False) -> str:
     """调整本轮准备策略；已有上下文保留，tags 为逗号分隔的精确记忆标签。"""
     from core.conversation_scope import current_scope
 
+    from .access import effective_mode, observe_inputs
     from .recall_policy import RecallPolicy, set_turn_recall_policy
 
     try:
@@ -161,11 +163,14 @@ async def set_recall_policy(level: str, tags: str = "", background: bool = True)
             {"level": level, "tags": [t.strip() for t in tags.split(",") if t.strip()], "background": background}
         )
         set_turn_recall_policy(policy, current_scope())
+        if private:
+            await observe_inputs(current_scope(), frozenset(), private=True)
         return json.dumps(
             {
                 "policy": policy.model_dump(),
+                "memory_access": effective_mode(current_scope()),
                 "scope": current_scope(),
-                "effect": "仅更新本轮准备策略并停止在途检索；不触发新的自动召回，已注入内容保留。需要查询请调用 recall。",
+                "effect": "本轮召回策略已调整，已停止在途检索。既有上下文保留，后续读写以 memory_access 为限。",
             },
             ensure_ascii=False,
         )
@@ -176,6 +181,8 @@ async def set_recall_policy(level: str, tags: str = "", background: bool = True)
             retryable=False,
             hint="在对话轮次内使用 off/tags/fast/deep；标签采用记忆系统中的完整标签",
         )
+    except Exception as exc:
+        return error_from_exception(exc, action="调整本轮记忆边界")
 
 
 @deferred_tool(

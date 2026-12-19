@@ -128,6 +128,9 @@ async def _invoke_llm_round(
     rejected = ctx.rejected_image_inputs.get(model_name)
     request = strip_image_inputs_for_recovery(llm_messages, rejected) if rejected else llm_messages
 
+    from core.activity import mark_turn
+    mark_turn("ready")
+
     async def invoke(messages: List[Dict]) -> ChatResult:
         options = ctx.options
         if ctx.mode is ThinkMode.REPLY:

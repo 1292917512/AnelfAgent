@@ -390,3 +390,20 @@ test("Jev and model progress settle on the matching terminal delta even when the
   await expect(page.locator(".activity-model").getByText("Thinking High", { exact: true })).toBeVisible();
   await expect(page.locator(".activity-model").getByText("Cached 70%", { exact: true })).toBeVisible();
 });
+
+test("an unavailable memory setting can retry without replacing the conversation or its draft", async ({ page }) => {
+  let available = false;
+  await page.route("**/api/chat/memory-mode?*", route => available
+    ? route.fulfill({ json: "read-only" })
+    : route.fulfill({ status: 503, json: { detail: "Memory temporarily unavailable" } }));
+  await page.goto("/webui/");
+  await openWebChat(page);
+  const message = page.getByRole("textbox", { name: "Message", exact: true });
+  await message.fill("Keep this draft");
+  const retry = page.getByRole("button", { name: /Long-term memory.*Retry/ });
+  await expect(retry).toBeVisible();
+  available = true;
+  await retry.click();
+  await expect(page.getByRole("combobox", { name: "Long-term memory" })).toHaveValue("read-only");
+  await expect(message).toHaveValue("Keep this draft");
+});

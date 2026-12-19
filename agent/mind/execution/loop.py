@@ -12,7 +12,7 @@ import time
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Dict, List, Optional, Set
 
-from agent.channel.delivery import capture_deliveries
+from agent.channel.delivery import capture_deliveries, delivered_inputs, observe_reply_inputs
 from agent.memory.graph.curation import curation_window
 from agent.mind.execution.completion import _handle_interrupt, _handle_security_leak, _handle_summary_round
 from agent.mind.execution.model import _invoke_llm_round
@@ -104,13 +104,19 @@ async def think_loop(
             with skill_execution(), curation_window(), capture_deliveries(
                 ctx.current_scope, acknowledge=lambda scope, ids: mind.pfc.acknowledge_delivery(scope, ids),
             ), attention as ctx.attend_conversations:
-                await _run_think_rounds(ctx, state, safety_limit, start_time, recollection)
+                try:
+                    await _run_think_rounds(ctx, state, safety_limit, start_time, recollection)
+                finally:
+                    if mode == ThinkMode.REPLY and ctx.completion is not None:
+                        ctx.completion["delivered_inputs"] = delivered_inputs()
         except Exception:
             state.completion_reason = "failed"
             raise
         finally:
             if mode == ThinkMode.REPLY:
                 activity.through_message_id = max(activity.through_message_id, state.last_merged_id)
+            if state.prepared is not None:
+                await state.prepared.close()
             await recollection.close()
             activity.status = "cancelled" if state.interrupted else state.completion_reason
             if state.completion_reason == "budget_exhausted":
@@ -221,7 +227,12 @@ async def _run_think_rounds(
 
         if mode == ThinkMode.REPLY and ctx.completion is not None:
             from agent.mind.execution.messages import conversation_input_ids
-            ctx.completion.setdefault("observed_inputs", set()).update(conversation_input_ids(llm_messages))
+            ids = conversation_input_ids(llm_messages)
+            from agent.memory.access import observe_inputs
+            await observe_inputs(ctx.current_scope, ids)
+            observe_reply_inputs(ids)
+            ctx.completion.setdefault("observed_inputs", set()).update(ids)
+        state.pending_start = None
         state.consecutive_overflow_compressions = 0
         state.record_usage(result.usage)
         await _emit_context_usage(ctx, state, result.reasoning_effort)
@@ -244,6 +255,9 @@ async def _run_think_rounds(
         elif not tool_calls:
             outcome = await _handle_text_only_round(ctx, state, result)
         else:
+            if any(tc.name not in {"end_reply", "compress_context"} for tc in tool_calls):
+                from agent.mind.execution.prepared import PreparedSummary
+                PreparedSummary.start(ctx, state)
             outcome = await _handle_tool_round(
                 ctx, state, result, tool_calls, early_runner=early_runner,
             )

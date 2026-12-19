@@ -14,6 +14,8 @@ import type {
   DelegationProgress,
   RunningDelegation,
   WorkHistoryRecord,
+  MemoryMode,
+  MessageReceipt,
 } from "@/lib/types";
 import i18n from "@/i18n";
 import type { WorkspaceContext } from "@/lib/types";
@@ -40,10 +42,16 @@ export const authApi = {
 export const chatApi = {
   updateReplyReasoning: (chatId: string, modelId: string, effort?: ReplyPreference["effort"]) =>
     api.put<{ ok: boolean }>("/chat/reply-reasoning", { chat_id: chatId, model_id: modelId, effort: effort ?? null }),
+  memoryMode: (chatId: string, signal?: AbortSignal) =>
+    api.get<MemoryMode>("/chat/memory-mode", { params: { chat_id: chatId }, signal, errorFeedback: "local" }),
+  setMemoryMode: (chatId: string, mode: MemoryMode) =>
+    api.put<MemoryMode>("/chat/memory-mode", { chat_id: chatId, mode }),
+  receipt: (chatId: string, cid: string) =>
+    api.get<MessageReceipt>("/chat/receipt", { params: { chat_id: chatId, message_id: cid }, errorFeedback: "local" }),
   workHistory: (chatId: string, signal?: AbortSignal) =>
     api.get<WorkHistoryRecord[]>("/chat/work-history", { params: { chat_id: chatId }, signal }),
   send: (message: string, userId = "web_user", userName?: string, files?: string[], chatId?: string, context?: WorkspaceContext, messageId?: string, reasoning?: ReplyPreference) =>
-    api.post("/chat/send", {
+    api.post<MessageReceipt>("/chat/send", {
       message,
       user_id: userId,
       user_name: userName ?? i18n.t("user", { ns: "chat" }),

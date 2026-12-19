@@ -46,6 +46,9 @@ async def _precompact_flush(mind: "Mind", current_scope: str) -> bool:
         pass
     if not current_scope:
         return False
+    from agent.memory.access import effective_mode
+    if effective_mode(current_scope) != "normal":
+        return False
     # think_loop 的 scope 是 entity_scope 形态（user_qq:123），
     # auto_capture 游标键为 user:qq:123
     scope_key = current_scope.replace("_", ":", 1)
@@ -81,6 +84,7 @@ async def _compress_context(
         tool_chain: List[Dict],
         scope: str,
         tools: Optional[List[Dict]] = None,
+        prepared: tuple[List[Dict], List[Dict]] | None = None,
 ) -> tuple[List[Dict], List[Dict]]:
     """执行上下文压缩（保头保尾 + 中间摘要），返回新的 (base_messages, tool_chain)。
 
@@ -93,7 +97,7 @@ async def _compress_context(
     """
     try:
         async with activity_step("context_summary"):
-            new_base, new_chain = await mind.compressor.compress_messages(
+            new_base, new_chain = prepared or await mind.compressor.compress_messages(
                 base_messages, tool_chain,
                 scope=scope,
                 summarizer=mind.model_invoker.summarize_text,
@@ -103,6 +107,8 @@ async def _compress_context(
         mind.compressor._record_compress_result(False)
         log(f"上下文压缩失败: {exc}", "WARNING", tag="压缩")
         raise
+    if new_base is base_messages and new_chain is tool_chain:
+        return base_messages, tool_chain
     mind.compressor._record_compress_result(True)
     # 压缩整体重写前缀 = 已知断裂：登记后下次校验重建基线（不误报漂移），
     # 快照/命中率列表据因标识"压缩"而非"平台波动"
@@ -186,11 +192,19 @@ async def _handle_overflow(
         f"LLM 上下文超限，执行紧急压缩 (第 {state.consecutive_overflow_compressions} 次)",
         "WARNING", tag="压缩",
     )
+    end = state.pending_start if state.pending_start is not None else len(ctx.tool_chain)
+    history, pending = ctx.tool_chain[:end], ctx.tool_chain[end:]
     async with mind.compressor.scope_lock(ctx.current_scope):
-        ctx.base_messages, ctx.tool_chain = await _compress_context(
-            mind, ctx.base_messages, ctx.tool_chain, ctx.current_scope,
+        base, chain = await _compress_context(
+            mind, ctx.base_messages, history, ctx.current_scope,
             tools=ctx.active_tools,
         )
+    if (ctx.base_messages, history) == (base, chain):
+        log("上下文已超限且没有可压缩的历史，停止重复提交相同请求", "WARNING", tag="压缩")
+        return False
+    ctx.base_messages, ctx.tool_chain = base, chain + pending
+    if pending:
+        state.pending_start = len(chain)
     # 紧急压缩后旧真用量已失真，清零防止下轮误判再次溢出
     state.last_input_tokens = 0
     ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮: 上下文超限，已紧急压缩")

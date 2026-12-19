@@ -170,6 +170,7 @@ class AgentApp:
         当调用方与 AgentApp 不在同一事件循环时（如 Telegram 独立线程），
         自动使用 run_coroutine_threadsafe 进行跨循环线程安全提交。
         """
+        received_ns = time.time_ns()
         resolved_message_id = message_id or uuid.uuid4().hex[:16]
         # 多会话 chat_id：调用方显式提供时作为 entity_scope 后缀（实现多会话隔离）；
         # 未提供时回退到旧行为：群聊 scope 用 group_id 区分，单聊为空。
@@ -190,6 +191,7 @@ class AgentApp:
             "to_me": to_me,
             "adapter_key": adapter_key,
             "message_id": resolved_message_id,
+            "received_ns": received_ns,
             "session_id": resolved_session_id,
             "reply_to_id": reply_to_id,
             "reply_content": reply_content,
@@ -273,6 +275,13 @@ class AgentApp:
                 log(f"AgentApp 处理事件异常: {event.type} -> {exc}", "ERROR")
                 await event_bus.emit(EVENT_ERROR_OCCURRED, {"error": str(exc), "event_type": event.type})
                 if event.type == "message" and event.payload.get("adapter_key") == "webui":
+                    from agent.messages import build_entity_scope
+                    scope = build_entity_scope("user", "webui", str(event.payload.get("user_id", "")),
+                                               str(event.payload.get("session_id", "")))
+                    try:
+                        await self.runtime.data_center.sqlite.sessions.failed(scope, event.payload.get("message_id", ""))
+                    except Exception as failure:
+                        log(f"记录入站失败状态时异常: {failure}", "WARNING")
                     await event_bus.emit(EVENT_CHAT_BROADCAST, {
                         "event": "message_failed",
                         "message_id": event.payload.get("message_id", ""),
@@ -358,5 +367,6 @@ def _build_message_everything(payload: dict[str, Any]) -> Everything:
             trigger_mind=trigger_mind,
             message_kind=message_kind,
         )
+    msg._received_ns = int(payload.get("received_ns") or msg.created_ts_ns)
     msg.reply_reasoning = payload.get("reply_reasoning")
     return msg

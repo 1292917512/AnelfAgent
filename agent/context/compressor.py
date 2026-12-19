@@ -16,7 +16,7 @@
 
 Model Experience:
 - 模型看到什么：自动折叠或摘要由容量阈值触发；容量充足且未请求手动压缩时保留已呈现的原文。
-- token 影响：原文保留至容量需要释放时，清理后重新评估占用，避免重复压缩。
+- token 影响：接近阈值时每次回复可提前调用一次摘要模型；只在实际采用后缩短输入。
 - 缓存影响：容量充足时不因调用次数改写工具链前缀；完整压缩仍登记合法断裂。
 """
 from __future__ import annotations
@@ -84,6 +84,7 @@ class CompressionConfig:
     max_consecutive_failures: int = 3
     # 前缀复用摘要：摘要调用复用主对话前缀（system+tools+消息）以命中 KV 缓存
     prefix_reuse: bool = True
+    prepare_ahead: bool = True
 
     @classmethod
     def from_config_manager(cls) -> "CompressionConfig":
@@ -99,6 +100,7 @@ class CompressionConfig:
             user_max_chars=get_config_int("compression_user_max_chars", 2000),
             microcompact_chain_threshold=get_config_int("compression_microcompact_threshold", 40),
             microcompact_keep_recent=get_config_int("compression_microcompact_keep", 6),
+            prepare_ahead=get_config_bool("compression_prepare_ahead", True),
             prefix_reuse=get_config_bool("compression_prefix_reuse", True),
         )
 
@@ -599,28 +601,31 @@ class ContextCompressor:
         快照与容量诊断需要按请求口径覆盖工具 schema；工具 schema 不属于
         messages，因此不能复用 ``estimate_tokens`` 的消息结构开销。
         """
-        if not tools:
-            return 0
+        return sum(ContextCompressor.tool_token_costs(tools))
+
+    @staticmethod
+    def tool_token_costs(tools: Optional[List[Dict]]) -> list[int]:
+        """按请求顺序分摊工具开销，字符估算法的余数累积到下一项。"""
         parts: List[str] = []
-        total_chars = 0
-        for tool in tools:
+        for tool in tools or []:
             try:
                 part = json.dumps(tool, ensure_ascii=False, sort_keys=True, default=str)
             except (TypeError, ValueError):
                 part = str(tool)
             parts.append(part)
-        total_chars = sum(len(part) for part in parts)
         enc = _get_tiktoken_encoding()
         if enc is not None:
             try:
                 cache = ContextCompressor._token_est_cache
-                return (
-                    sum(ContextCompressor._encode_part(enc, part, cache) for part in parts)
-                    + _TOKENS_PER_TOOL * len(tools)
-                )
-            except Exception:
-                pass
-        return total_chars // _CHARS_PER_TOKEN + _TOKENS_PER_TOOL * len(tools)
+                return [ContextCompressor._encode_part(enc, part, cache) + _TOKENS_PER_TOOL for part in parts]
+            except Exception as exc:
+                log(f"工具分词回退字符估算: {exc}", "DEBUG")
+        costs = []
+        remainder = 0
+        for part in parts:
+            tokens, remainder = divmod(len(part) + remainder, _CHARS_PER_TOKEN)
+            costs.append(tokens + _TOKENS_PER_TOOL)
+        return costs
 
     @staticmethod
     def estimate_request_tokens(
@@ -713,6 +718,10 @@ class ContextCompressor:
         tokens = max(last_input_tokens, self.estimate_tokens(messages))
         return tokens >= threshold
 
+    def can_prepare(self, scope: str) -> bool:
+        """手动指定焦点、停用或熔断时禁止采用预生成摘要。"""
+        return self.config.enabled and self.config.prepare_ahead and not self._broken and scope not in self._manual_requests
+
     def request_manual(self, scope: str, focus_topic: str = "") -> None:
         """请求手动压缩（下一轮 LLM 调用前生效），可指定保留焦点主题。"""
         self._manual_requests[scope] = focus_topic
@@ -749,6 +758,7 @@ class ContextCompressor:
             *,
             scope: str = "",
             focus_topic: str = "",
+            preview: bool = False,
             summarizer: Optional[Callable[[str], Any]] = None,
             tools: Optional[List[Dict]] = None,
     ) -> Tuple[List[Dict], List[Dict]]:
@@ -767,7 +777,7 @@ class ContextCompressor:
             (新的 base_messages, 新的 tool_chain)
         """
         # 手动请求的焦点优先（compress_context 工具登记，本轮消费）
-        manual_focus = self.pop_manual_focus(scope) if scope else None
+        manual_focus = self.pop_manual_focus(scope) if scope and not preview else None
         if manual_focus is not None:
             focus_topic = manual_focus
         before_tokens = self.estimate_tokens(base_messages + tool_chain)
@@ -888,14 +898,14 @@ class ContextCompressor:
                 "WARNING", tag="压缩",
             )
 
-        after_tokens = self.estimate_tokens(new_base + new_chain)
+        if not preview:
+            self.commit_summary(scope, before_tokens, self.estimate_tokens(new_base + new_chain))
+        return new_base, new_chain
+
+    def commit_summary(self, scope: str, before_tokens: int, after_tokens: int) -> None:
+        """仅在采用摘要时更新统计和前缀状态。"""
         self.metrics.record(before_tokens, after_tokens)
-        log(
-            f"上下文压缩完成: {before_tokens} -> {after_tokens} tokens "
-            f"(压缩 {len(middle)} 条, 保留用户原话 {len(preserved_users)} 条, "
-            f"比率 {self.metrics.last_ratio})",
-            tag="压缩",
-        )
+        log(f"上下文压缩完成: {before_tokens} -> {after_tokens} tokens", tag="压缩")
 
         # 6. 压缩后使 Prompt 层缓存失效（volatile 层内容已变化）
         try:
@@ -903,8 +913,6 @@ class ContextCompressor:
             prompt_cache_manager.invalidate(scope)
         except Exception:
             log("compress_messages 异常已忽略", "DEBUG")
-
-        return new_base, new_chain
 
     @staticmethod
     def _find_incomplete_group(messages: List[Dict]) -> Optional[str]:
@@ -1304,6 +1312,11 @@ _COMPRESSION_CONFIGS = {
         "compression_enabled": {
             "description": "是否启用上下文自动压缩",
             "default": True,
+        },
+        "compression_prepare_ahead": {
+            "description": "接近压缩阈值时在工具等待期间预备一次历史摘要，可能增加一次摘要调用",
+            "default": True,
+            "advanced": True,
         },
         "compression_prefix_reuse": {
             "description": "压缩摘要调用复用主对话前缀（system+tools+消息）以命中 KV 缓存；"

@@ -79,6 +79,11 @@
     "stableAll": "Byte-identical to last capture: prefix fully stable (low hit rate ⇒ provider-side variance)"
   },
   "tools": {
+    "filter": "Filter tools sent in this request",
+    "other": "Ungrouped",
+    "new": "New",
+    "delta": "Change {{delta}}",
+    "estimate": "~{{tokens}} tokens",
     "title": "Tools"
   },
   "cache": {
@@ -109,6 +114,7 @@
     "pressure": "The input is approaching the model limit. Reserve room for tool results and the reply."
   },
   "diagnostics": {
+    "timing": {"title": "Since receipt", "queued": "Queued", "started": "Started", "recall": "Recall started", "recalled": "Recall ready", "ready": "Request ready", "model": "Model dispatched", "first_output": "First output", "delivered": "First delivery"},
     "scope": "Conversation scope",
     "all": "All recent conversations and tasks",
     "auto": "Auto refresh",

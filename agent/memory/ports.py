@@ -40,7 +40,7 @@ class CaptureSource(Protocol):
 
     async def fetch_conversation_with_id(
         self, *, scope_type: str, scope_id: str, limit: int = 100,
-        before_id: int | None = None, after_id: int | None = None,
+        before_id: int | None = None, after_id: int | None = None, for_memory: bool = False,
     ) -> list[dict[str, Any]]: ...
 
 

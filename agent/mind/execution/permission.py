@@ -70,6 +70,9 @@ async def check_tool_permission(
         if result.notice:
             _push_approval_reminder(mind, scope, result.notice)
         if result.allowed:
+            from agent.memory.access import memory_denial
+            if denial := memory_denial(tc.name, scope):
+                return blocked(denial, "denied")
             return None
         error, outcome = result.reason, result.outcome
     except Exception as exc:

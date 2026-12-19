@@ -22,7 +22,16 @@ export interface ChatMeta {
 
 // ── 聊天消息与分桶状态（chat-store） ──
 
+export type MemoryMode = "normal" | "read-only" | "off";
+export interface MessageReceipt {
+  status: "queued" | "accepted" | "running" | "completed" | "delivered" | "failed" | "interrupted" | "unknown";
+  row_id: number | null;
+  turn_id: string;
+}
+
 export interface WorkHistoryRecord {
+  request?: string;
+  follow_up?: string;
   reference?: string;
   row_id: number;
   timestamp: number;

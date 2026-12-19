@@ -53,6 +53,25 @@ def activity_owner(*, kind: str, label: str, owner_id: str = "", scope: str = ""
 
 
 @dataclass
+class TurnTiming:
+    """从收到输入起计算单调时间偏移，嵌套执行独立计时。"""
+    origin: float
+    offsets: dict[str, int] = field(default_factory=dict)
+
+    def mark(self, name: str) -> None:
+        self.offsets.setdefault(name, max(0, round((time.monotonic() - self.origin) * 1000)))
+
+
+_timing: ContextVar[TurnTiming | None] = ContextVar("turn_timing", default=None)
+
+
+def mark_turn(name: str) -> None:
+    timing = _timing.get()
+    if timing is not None:
+        timing.mark(name)
+
+
+@dataclass
 class ActivityHandle:
     """执行轮次的最终状态。"""
 
@@ -94,7 +113,7 @@ async def activity_step(name: str) -> AsyncIterator[ActivityStep]:
 async def activity_scope(
     turn_id: str, scope: str, *, label: str = "", kind: str = "reflection",
     trigger: str = "", initiator: ActivityInitiator | None = None,
-    can_stop: bool = False, message_id: str = "",
+    can_stop: bool = False, message_id: str = "", received_ns: int = 0, queued_ns: int = 0,
 ) -> AsyncIterator[ActivityHandle]:
     """为并行及嵌套执行绑定独立轮次，并在所有退出路径发出终态。"""
     parent_id = current_activity_id.get()
@@ -102,6 +121,13 @@ async def activity_scope(
     lineage = activity_ancestors.set(ancestors)
     token = current_activity_id.set(turn_id)
     handle = ActivityHandle(turn_id=turn_id)
+    timing = None
+    if kind == "conversation" and received_ns:
+        timing = TurnTiming(time.monotonic() - max(0, time.time_ns() - received_ns) / 1e9)
+        if queued_ns >= received_ns:
+            timing.offsets["queued"] = round((queued_ns - received_ns) / 1e6)
+        timing.mark("started")
+    clock_token = _timing.set(timing)
     try:
         await event_bus.emit(EVENT_ACTIVITY_STARTED, {
             "turn_id": turn_id, "scope": scope, "started_at": handle.started_at,
@@ -123,8 +149,10 @@ async def activity_scope(
         try:
             await event_bus.emit(EVENT_ACTIVITY_FINISHED, {
                 "turn_id": turn_id, "status": handle.status, "error": handle.error, "limit": handle.limit,
+                **({"timing_ms": dict(timing.offsets)} if timing else {}),
                 **({"through_message_id": handle.through_message_id} if handle.through_message_id else {}),
             })
         finally:
+            _timing.reset(clock_token)
             current_activity_id.reset(token)
             activity_ancestors.reset(lineage)

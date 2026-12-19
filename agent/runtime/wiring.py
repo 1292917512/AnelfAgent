@@ -51,6 +51,7 @@ def wire_runtime(
 
     from agent.channel.output_tools import conversation_data_port
     from agent.delegation.delegate_tool import delegation_manager_port
+    from agent.memory.access import sessions_port
     from agent.memory.auto_capture import auto_capture_port
     from agent.memory.cognee.runtime import cognee_client_port, cognee_coordinator_port
     from agent.memory.embedding.worker import attach_pending_backlogs, embedding_worker_port
@@ -101,6 +102,7 @@ def wire_runtime(
     image_index_submit_port.set(submit_image)
 
     # 思维与技能服务（工具层经端口消费）
+    sessions_port.set(data_center.sqlite.sessions)
     compressor_port.set(mind.compressor)
     delegation_manager_port.set(delegation_manager)
     auto_capture_port.set(auto_capture_pipeline)

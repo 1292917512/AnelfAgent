@@ -50,6 +50,8 @@ class WorkRecord:
     iterations: int
     coverage: WorkCoverage
     summary: str
+    request: str = ""
+    follow_up: str = ""
 
     def preview(self) -> dict[str, str]:
         """供主动读取原件时附带的有界回执片段。"""
@@ -71,6 +73,9 @@ async def init_work_history(db: aiosqlite.Connection) -> None:
             coverage TEXT NOT NULL, summary TEXT NOT NULL
         )
     """)
+    columns = await db.execute_fetchall("PRAGMA table_info(reply_work_history)")
+    if not any(row[1] == "input_rows" for row in columns):
+        await db.execute("ALTER TABLE reply_work_history ADD COLUMN input_rows TEXT NOT NULL DEFAULT '[]'")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_work_scope ON reply_work_history(scope_key,message_row DESC)")
     await db.execute("""
         CREATE TRIGGER IF NOT EXISTS work_parent_deleted AFTER DELETE ON conversation_messages
@@ -140,8 +145,18 @@ async def attach_receipt(db: aiosqlite.Connection, row_id: int, work: WorkReceip
             lines.append(f"#{number} {name}({args}) [{status}] → {result}")
         summary = f"已登记 {count} 条操作\n" + "\n".join(lines)
     if summary:
-        await db.execute("INSERT INTO reply_work_history(message_row,scope_key,iterations,coverage,summary) VALUES(?,?,?,?,?)",
-                         (row_id, work.scope, work.iterations, coverage, bounded_text(summary)))
+        kind, adapter, base, session = parse_entity_scope(work.scope)
+        sid = build_scope_id(adapter, base, "#" + session if session else "")
+        inputs = await db.execute_fetchall(
+            "SELECT id FROM conversation_messages WHERE scope_type=? AND scope_id=? AND role='user' "
+            "AND reply_pending=1 AND memory_excluded=0 AND id IN (SELECT value FROM json_each(?)) ORDER BY id",
+            (kind, sid, json.dumps(sorted(work.input_ids))),
+        ) if work.input_ids else []
+        await db.execute(
+            "INSERT INTO reply_work_history(message_row,scope_key,iterations,coverage,summary,input_rows) "
+            "VALUES(?,?,?,?,?,?)", (row_id, work.scope, work.iterations, coverage, bounded_text(summary),
+                                    json.dumps([r[0] for r in inputs])),
+        )
         await db.execute("""
             DELETE FROM reply_work_history WHERE message_row IN (
                 SELECT message_row FROM reply_work_history WHERE scope_key=? ORDER BY message_row DESC LIMIT -1 OFFSET ?
@@ -183,4 +198,36 @@ async def recent_work(db: aiosqlite.Connection, scope: str, turns: int, *, row_i
         AND NOT EXISTS (SELECT 1 FROM settled s WHERE s.id=h.id)
         ORDER BY 1 DESC LIMIT ?
     """, (kind, sid, *key, scope, kind, sid, *key, len(_HISTORY_HEADER), _HISTORY_HEADER, limit))).fetchall()
-    return [WorkRecord(row[0], row[1], row[2], WorkCoverage(row[3]), row[4]) for row in rows]
+    records: list[WorkRecord] = []
+    for row in rows:
+        request = follow_up = ""
+        if row[3] != WorkCoverage.SUMMARY and not row_id:
+            request, follow_up = await _dialogue_evidence(db, kind, sid, scope, row[0])
+        records.append(WorkRecord(row[0], row[1], row[2], WorkCoverage(row[3]), row[4], request, follow_up))
+    return records
+
+
+async def _dialogue_evidence(
+    db: aiosqlite.Connection, kind: str, sid: str, scope: str, parent: int,
+) -> tuple[str, str]:
+    """回查当前仍可见的触发原文和下一轮之前的反馈，先后关系不代表用户已经验收。"""
+    rows = await db.execute_fetchall("""
+        WITH work AS (SELECT input_rows FROM reply_work_history WHERE message_row=? AND scope_key=?),
+        next_work AS (SELECT MIN(message_row) AS boundary FROM reply_work_history WHERE scope_key=? AND message_row>?),
+        requests AS (
+            SELECT id,content,0 AS later FROM conversation_messages
+            WHERE scope_type=? AND scope_id=? AND role='user' AND memory_excluded=0
+              AND id IN (SELECT value FROM json_each((SELECT input_rows FROM work))) ORDER BY id DESC LIMIT 4
+        ), replies AS (
+            SELECT id,content,1 AS later FROM conversation_messages
+            WHERE scope_type=? AND scope_id=? AND role='user' AND memory_excluded=0
+              AND id>? AND id<COALESCE((SELECT boundary FROM next_work), 9223372036854775807)
+            ORDER BY id DESC LIMIT 4
+        )
+        SELECT * FROM requests UNION ALL SELECT * FROM replies ORDER BY id
+    """, (parent, scope, scope, parent, kind, sid, kind, sid, parent))
+
+    def excerpt(later: bool) -> str:
+        return bounded_text("\n".join(f"#{rid} {text}" for rid, text, after in rows if bool(after) == later), 800)
+
+    return excerpt(False), excerpt(True)

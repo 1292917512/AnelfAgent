@@ -159,6 +159,8 @@ class ExecutionDiagnostics:
         if run is None:
             return
         now = time.monotonic()
+        if payload.get("timing_ms"):
+            run.data["timing_ms"] = dict(payload["timing_ms"])
         run.data.update(status=payload["status"], duration_ms=round(max(0, now - run.clock) * 1000),
                         error=preview(payload.get("error")))
         for step in run.steps.values():

@@ -264,6 +264,7 @@ class ContextProviderRegistry:
         *,
         fresh: bool = False,
         focus: str = "",
+        exclude_groups: frozenset[str] = frozenset(),
     ) -> Tuple[List[VolatileClip], List[ProviderMetric]]:
         """返回当前最新快照；缓存超过新鲜度阈值时内联并发重收。
 
@@ -279,8 +280,8 @@ class ContextProviderRegistry:
         Returns:
             (clips, metrics) — clips 是注入单元（文本+可选媒体附件）列表，metrics 是监督指标。
         """
-        if fresh or focus:
-            clips, metrics = await cls._collect_background(scope, budget, focus)
+        if fresh or focus or exclude_groups:
+            clips, metrics = await cls._collect_background(scope, budget, focus, exclude_groups)
             return list(clips), list(metrics)
         last = cls._last_collect.get(scope, {})
         stale = (
@@ -315,7 +316,8 @@ class ContextProviderRegistry:
             store.popitem(last=False)
 
     @classmethod
-    async def _collect_background(cls, scope: str, budget: int, focus: str = "") -> Tuple[List[VolatileClip], List[ProviderMetric]]:
+    async def _collect_background(cls, scope: str, budget: int, focus: str = "",
+                                  exclude_groups: frozenset[str] = frozenset()) -> Tuple[List[VolatileClip], List[ProviderMetric]]:
         """收集一轮所有匹配 scope 的 provider 快照并写入缓存。
 
         全部 provider 并发采集，慢项的取消与收尾不占用本轮等待预算。
@@ -324,7 +326,7 @@ class ContextProviderRegistry:
         try:
             metas = [
                 meta for meta in cls.get_all()
-                if cls.is_active(meta) and cls._match_scope(meta.scope_filter, scope)
+                if meta.group not in exclude_groups and cls.is_active(meta) and cls._match_scope(meta.scope_filter, scope)
             ]
             deadline = asyncio.get_running_loop().time() + _PROVIDE_TIMEOUT_SECONDS
             results = await asyncio.gather(*(cls._safe_provide(meta, scope, focus, deadline) for meta in metas))

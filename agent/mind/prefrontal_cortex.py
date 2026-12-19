@@ -535,6 +535,9 @@ class PrefrontalCortex:
         db = self._persist_db()
         if db is not None:
             await db.acknowledge_inputs(scope, row_ids)
+            if hasattr(db, "sessions"):
+                from core.activity import current_activity_id
+                await db.sessions.progress(scope, row_ids, current_activity_id.get(), "delivered")
 
     async def pop_analysis_task(self) -> Optional[EntityData]:
         if not self.pending_analysis.is_empty():

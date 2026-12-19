@@ -26,6 +26,8 @@ class PendingInput:
     reply_reasoning: ReplyPreference | None = None
     recall_policy: RecallPolicy | None = None
     sender: tuple[str, str] | None = None
+    received_ns: int = 0
+    queued_ns: int = 0
 
     @classmethod
     def from_message(cls, message: Everything) -> PendingInput:
@@ -37,6 +39,7 @@ class PendingInput:
             sender = (str(message.uid), getattr(message, "user_name", "") or "")
         return cls(
             message.created_ts_ns, message.get_text_content()[:300], message.adapter_key,
+            received_ns=message._received_ns or message.created_ts_ns, queued_ns=message._queued_ns,
             row_id=message._conversation_row_id, kind=kind, to_me=to_me,
             addressed=not kind and (not group or to_me), message_id=message.adapter_message_id,
             reply_reasoning=message.reply_reasoning, recall_policy=message.recall_policy, sender=sender,

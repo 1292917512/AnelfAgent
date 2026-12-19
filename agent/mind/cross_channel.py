@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from agent.judgment.evidence import conversation_evidence, dialogue_messages
 from agent.judgment.gate import assess_optional_work
+from agent.memory.access import mode_for
 from agent.memory.embedding import read_shared_vector
 from agent.memory.memory_retriever import MemoryRetriever
 from agent.messages import build_entity_scope, is_conversation_scope, parse_entity_scope
@@ -181,7 +182,7 @@ async def _recall_candidates(
     cutoff = time.time() - mc.cross_channel_window_minutes * 60
     activities = {scope: activity for snapshot in pfc.channel_snapshots.values()
                   for scope, activity in snapshot.active_scopes.items()
-                  if scope != current_scope and activity.last_time >= cutoff and is_conversation_scope(scope)}
+                  if scope != current_scope and mode_for(scope) == "normal" and activity.last_time >= cutoff and is_conversation_scope(scope)}
     linked: set[str] = set()
     kind, adapter, identity, _ = parse_entity_scope(user_scope or current_scope)
     if kind == "user" and adapter:
@@ -196,7 +197,7 @@ async def _recall_candidates(
             if build_entity_scope(scope_kind, scope_adapter, scope_identity) in linked:
                 linked.add(scope)
     for scope in linked:
-        if scope != current_scope:
+        if scope != current_scope and mode_for(scope) == "normal":
             activities.setdefault(scope, ScopeActivity())
     return [(scope, activities[scope], scope in linked)
             for scope in sorted(activities, key=lambda key: (key not in linked, -activities[key].last_time, key))[:5]]
@@ -271,7 +272,7 @@ async def build_cross_channel_narrative(
         return []
     pfc = mind.pfc
     pending = [(scope, signal) for scope, *_ in pfc.peek_all_tasks()
-               if scope != current_scope and is_conversation_scope(scope)
+               if scope != current_scope and mode_for(scope) == "normal" and is_conversation_scope(scope)
                and (signal := pfc.get_pending_signal(scope)) is not None
                and signal.last_addressed_ts_ns >= max(1, signal.first_unread_ts_ns)]
     loaded: list[tuple[str, _Notice]] = []

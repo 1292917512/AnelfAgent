@@ -1,7 +1,7 @@
 """执行轮次的上下文准备与发送快照组装。
 
-模型可见：主回复与自主工作可在工具批次后选择切换会话，返回时显示处理进度与积压时间。
-Token：复用动态通知与正常回复调用；恢复只追加执行状态，显式 skill 标签沿用正文预算。
+模型可见：同一轮保留最新来信和转向，按会话边界显示记忆限制；切回时显示处理进度与积压时间。
+Token：受限会话增加一行提示，最终预算包含工具目录与轮中新增内容。
 缓存：对话只追加执行链；通知与实时状态仍在动态尾部，不改稳定前缀。
 """
 
@@ -23,6 +23,39 @@ from core.activity import activity_step
 from core.log import log
 
 
+async def _compact_history(ctx: ExecutionContext, state: RoundState, history_end: int) -> bool:
+    """只重写已处理的历史，保留轮中新增的指令和消费水位。返回是否被中止。"""
+    mind = ctx.mind
+    scope = ctx.current_scope
+
+    async def compress() -> None:
+        async with activity_step("context_compress"), mind.compressor.scope_lock(scope):
+            async with activity_step("memory_flush"):
+                if await _precompact_flush(mind, scope):
+                    ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮前: 压缩前已沉淀待定记忆")
+            history = ctx.tool_chain[:history_end]
+            pending = ctx.tool_chain[history_end:]
+            candidate = getattr(state, "prepared", None)
+            ready = await candidate.take(ctx, history) if candidate else None
+            base, chain = await _compress_context(
+                mind, ctx.base_messages, history, scope, tools=ctx.active_tools, prepared=ready,
+            )
+            if base is ctx.base_messages and chain is history:
+                return
+            ctx.base_messages, ctx.tool_chain = base, chain + pending
+            if pending:
+                state.pending_start = len(chain)
+            state.last_input_tokens = 0
+            ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮前: 上下文已压缩")
+
+    try:
+        _, aborted = await _await_with_abort(compress(), ctx.abort_event)
+        return aborted
+    except Exception as exc:
+        log(f"上下文压缩失败，本轮不压缩继续: {exc}", "WARNING", tag="压缩")
+        return False
+
+
 async def prepare_round_context(
     ctx: ExecutionContext, state: RoundState, safety_limit: int, start_time: float,
     recollection: DialogueRecollection,
@@ -30,45 +63,25 @@ async def prepare_round_context(
     """完成压缩和动态媒体准备后，合并实时消息并组装本次调用的输入。"""
     mind, anything, mode = ctx.mind, ctx.anything, ctx.mode
     execution_steps = ctx.execution_steps
+    compressor = mind.compressor
+    attempted = False
     compression_input_tokens = state.last_input_tokens
-    # 只有容量达到既有压缩阈值才清理旧结果，调用次数不代表上下文压力。
-    if mind.compressor is not None and mind.compressor.should_compress(
-        ctx.base_messages + ctx.tool_chain, last_input_tokens=state.last_input_tokens,
+    pending_start = getattr(state, "pending_start", None)
+    if pending_start is None and compressor is not None and compressor.should_compress(
+        ctx.base_messages + ctx.tool_chain, last_input_tokens=state.last_input_tokens, scope=ctx.current_scope,
     ):
         before = ContextCompressor.estimate_tokens(ctx.tool_chain)
-        if mind.compressor.microcompact(ctx.tool_chain):
+        candidate = getattr(state, "prepared", None)
+        if (candidate is None or candidate.used) and compressor.microcompact(ctx.tool_chain):
             saved = max(0, before - ContextCompressor.estimate_tokens(ctx.tool_chain))
-            # 扣除已释放的正文，保留供应商统计中工具 schema 等本地估算外的占用。
             compression_input_tokens = max(0, state.last_input_tokens - saved)
-
-    # 上下文压缩：溢出风险（或手动请求）时压缩中间轮次
-    if mind.compressor is not None and mind.compressor.should_compress(
-        ctx.base_messages + ctx.tool_chain,
-        last_input_tokens=compression_input_tokens,
-        scope=ctx.current_scope,
-    ):
-        async def compress() -> None:
-            async with activity_step("context_compress"), mind.compressor.scope_lock(ctx.current_scope):
-                async with activity_step("memory_flush"):
-                    flushed = await _precompact_flush(mind, ctx.current_scope)
-                if flushed:
-                    execution_steps.append(f"→ 第{state.iteration + 1}轮前: 压缩前已沉淀待定记忆")
-                ctx.base_messages, ctx.tool_chain = await _compress_context(
-                    mind, ctx.base_messages, ctx.tool_chain, ctx.current_scope, tools=ctx.active_tools,
-                )
-
-        try:
-            _, aborted = await _await_with_abort(compress(), ctx.abort_event)
-            if aborted:
-                return [], False
-        except Exception as exc:
-            # 估算/手动触发的压缩失败不应杀死整轮回复：
-            # 本轮不压缩继续（硬溢出路径由 _handle_overflow 另行处理，保留原语义）
-            log(f"上下文压缩失败，本轮不压缩继续: {exc}", "WARNING", tag="压缩")
-        else:
-            # 压缩后旧真用量已失真，清零避免下轮以过期值重复触发压缩
-            state.last_input_tokens = 0
-            execution_steps.append(f"→ 第{state.iteration + 1}轮前: 上下文已压缩")
+        attempted = compressor.should_compress(
+            ctx.base_messages + ctx.tool_chain, last_input_tokens=compression_input_tokens, scope=ctx.current_scope,
+        )
+        if attempted and await _compact_history(ctx, state, len(ctx.tool_chain)):
+            return [], False
+    history_end = len(ctx.tool_chain) if pending_start is None else pending_start
+    from agent.memory.access import effective_mode
 
     latest_input = latest_user_text(ctx.base_messages + ctx.tool_chain)
     provider_msgs = await collect_provider_messages(getattr(mind.models.llm, "config", None), ctx.current_scope, latest_input)
@@ -78,11 +91,23 @@ async def prepare_round_context(
             deep_probe_hub.acknowledge(ctx.current_scope, message["content"])
 
     await _merge_new_messages(ctx, state)
-    recollection.offer(ctx.base_messages + ctx.tool_chain, watermark=(state.last_merged_ts, state.last_merged_id))
+    memory_mode = effective_mode(ctx.current_scope)
+    if memory_mode != "off":
+        recollection.offer(ctx.base_messages + ctx.tool_chain, watermark=(state.last_merged_ts, state.last_merged_id))
+    else:
+        deep_probe_hub.stop(ctx.current_scope)
+        provider_msgs = [m for m in provider_msgs if m.get("_source", {}).get("provider")
+                         not in {"memory_hub", "memory_deep_probe", "recall_policy"}]
+    if memory_mode != "normal":
+        provider_msgs.append({"role": "system", "_layer": "provider", "_source": {"origin": "memory_access"},
+                              "content": ("本会话长期记忆只读，勿保存本次内容。" if memory_mode == "read-only"
+                                          else "本会话已关闭长期记忆，依据当前对话与工作回执自主处理。")})
     # 并入循环期间到达的实体推送（[push:] 系统通知，轮内弹窗）
     await _merge_pushes(ctx, state)
     # 并入转向指令（子代理步骤边界；主会话未绑定 drain 时零开销）
     _merge_steered_messages(ctx, state)
+    if len(ctx.tool_chain) > history_end:
+        state.pending_start = history_end
 
     if ctx.skill_context is not None:
         latest_input = latest_user_text(ctx.base_messages + ctx.tool_chain)
@@ -91,7 +116,7 @@ async def prepare_round_context(
                           and isinstance(message.get("content"), str)]
         provider_msgs.extend(await ctx.skill_context.build(latest_input, provider_texts, scope=ctx.current_scope))
 
-    if mode == ThinkMode.REPLY or ctx.attend_conversations:
+    if memory_mode != "off" and (mode == ThinkMode.REPLY or ctx.attend_conversations):
         from agent.mind.cross_channel import build_cross_channel_narrative
         try:
             remaining = None
@@ -158,6 +183,12 @@ async def prepare_round_context(
     llm_messages = (
         ctx.base_messages + ctx.tool_chain + provider_msgs + [exec_context]
     )
+    if compressor is not None and not attempted:
+        estimated = ContextCompressor.estimate_request_tokens(llm_messages, list(catalog))
+        if compressor.should_compress([], last_input_tokens=estimated, scope=ctx.current_scope):
+            if await _compact_history(ctx, state, history_end):
+                return [], False
+            llm_messages = ctx.base_messages + ctx.tool_chain + provider_msgs + [exec_context]
     deep_probe_hub.acknowledge_base(ctx.current_scope, llm_messages)
     from agent.context.observation import emit_recollection_update
     state.observed_recollection = await emit_recollection_update(provider_msgs, state.observed_recollection)

@@ -76,8 +76,11 @@ class ContextPreparation:
             LAYER_STABLE_TOOLS,
             prompt_cache_manager,
         )
+        from agent.memory.access import effective_mode
+
+        private = effective_mode(scope) == "off"
         notes_path = get_notes_path()
-        static_guide, _ = self._file_cache.get_or_load(
+        static_guide, _ = ("", False) if private else self._file_cache.get_or_load(
             notes_path, build_static_guide, dependencies=(get_skills_note_path(),),
         )
         persona_hash = prompt_cache_manager.compute_hash(
@@ -96,6 +99,8 @@ class ContextPreparation:
         )
 
         # --- context 层：动态便签 + 文件索引（lean 模式只留永久记忆块） ---
+        if private:
+            return persona_text, tools_text, "", persona_hit, tools_hit, False, "", ""
         if lean:
             status_text = ""
             heartbeat_text = ""

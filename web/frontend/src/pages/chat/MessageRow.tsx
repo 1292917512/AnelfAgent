@@ -1,4 +1,5 @@
 import { memo, useState } from "react";
+import { ReceiptStatus } from "./SessionControls";
 import { useTranslation } from "react-i18next";
 import { GitFork, Mic, Copy, Volume2 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -70,6 +71,7 @@ export const MessageRow = memo(function MessageRow({ msg, foldPivot }: { msg: Ch
             )}
             title={msg.timestamp}
           >
+            {isUser && msg.cid && <ReceiptStatus cid={msg.cid} />}
             {isUser && msg.cid && <button type="button" onClick={() => copyMessageToDraft(msg.cid!)}
               className="text-muted hover:text-accent" title={t("copyToDraft")} aria-label={t("copyToDraft")}><Copy size={12} /></button>}
             {canFold && (

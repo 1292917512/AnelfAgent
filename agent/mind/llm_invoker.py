@@ -196,6 +196,7 @@ class ModelInvoker:
         # 任务首轮的结构性低命中不再被误读为主对话缓存故障；scope 与 kind
         # 共同构成变更对比的前缀族键（跨族对比会把族间差异误标为层漂移）
         from agent.context.snapshot import context_snapshot
+        from core.activity import mark_turn
         capture = await context_snapshot.try_capture(
             messages, tools, model_name, kind=purpose, scope=_guard_scope,
             prefix_drift=prefix_drift, legal_break=legal_break, call_id=call_id,
@@ -249,6 +250,8 @@ class ModelInvoker:
         })
 
         async def dispatched(model: str, effort: str) -> None:
+            if purpose == "reply":
+                mark_turn("model")
             await event_bus.emit(EVENT_THINKING_LLM_DISPATCH, {
                 "call_id": call_id, "model": model, "reasoning_effort": effort,
             })
@@ -317,6 +320,8 @@ class ModelInvoker:
                 error=exc, duration_ms=(time.monotonic() - t0) * 1000,
             )
             raise
+        if purpose == "reply" and (result.content or result.reasoning_content or result.tool_calls):
+            mark_turn("first_output")
         elapsed_ms = (time.monotonic() - t0) * 1000
         result.reasoning_effort = requests.reasoning_effort
         await context_snapshot.complete(capture, model=result.model or model_name, usage=result.usage)
@@ -534,6 +539,8 @@ class ModelInvoker:
                 except StopAsyncIteration:
                     break
                 if ttft_ms is None and delta.has_output:
+                    from core.activity import mark_turn
+                    mark_turn("first_output")
                     ttft_ms = (time.monotonic() - started) * 1000
                 if delta.early_tool_calls and on_tool_call_ready is not None:
                     for call in delta.early_tool_calls:

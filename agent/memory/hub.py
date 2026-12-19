@@ -81,6 +81,9 @@ async def load_hub_block(store: "MemoryStore") -> str:
 def register_provider(store: "MemoryStore") -> None:
     """由组合根绑定存储；每次模型调用读取权威条目，不保留第二份工作状态。"""
     async def provide(scope: str) -> str | None:
+        from .access import effective_mode
+        if effective_mode(scope) == "off":
+            return None
         return await load_hub_block(store) or None
 
     ContextProviderRegistry.register(ProviderMeta(

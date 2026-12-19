@@ -148,6 +148,8 @@ export interface ContextSnapshotData {
   message_count: number;
   tool_count: number;
   tool_names: string[];
+  tool_costs?: { name: string; group: string; tokens: number; added: boolean }[];
+  tool_token_delta?: number | null;
   tools: unknown[];
   sections: SnapshotSection[];
   /** 全局前缀断链点（null/缺省 = 无基线） */
@@ -253,6 +255,7 @@ export interface DiagnosticStep {
 }
 
 export interface DiagnosticRun {
+  timing_ms?: Record<string, number>;
   id: string;
   scope: string;
   origin_scope: string;

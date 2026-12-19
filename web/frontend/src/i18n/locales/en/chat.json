@@ -1,4 +1,8 @@
 {
+  "memoryAccess": {"label": "Long-term memory", "normal": "Anelf decides", "read-only": "Read only", "off": "Off", "hint": "Controls long-term memory only. Chat history remains and previously sent content cannot be withdrawn."},
+  "receipt": {"label": "Check message status", "queued": "Queued", "accepted": "Accepted", "running": "Running", "completed": "Completed", "delivered": "Delivery confirmed", "failed": "Failed", "interrupted": "Interrupted", "unknown": "Unconfirmed"},
+  "requestEvidence": "Original request",
+  "followUpEvidence": "Later messages, relevance unconfirmed",
   "placeholder": "Write a message or use @ for files…",
   "send": "Send",
   "clear": "Clear",

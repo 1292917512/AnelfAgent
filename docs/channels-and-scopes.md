@@ -275,3 +275,12 @@ exactly-once 或持久化 webhook 重试；完整接入步骤与交付边界见�
   定时 digest 任务（AI 读 `github_get_daily_digest` 汇总静默事件，有事通知无事记心跳日志）
 - **测试**：`channels/github/tests/`（隔离纪律：状态存储类构造接受 `directory` 参数，
   测试一律落临时目录，绝不写真实数据目录）
+
+## Web 消息受理与回执
+
+`POST /api/chat/send` 可携带客户端生成的 `message_id`。相同 Web 会话下，同编号且正文、附件引用、
+工作区快照和思考选项相同的请求返回已有状态；编号相同但请求内容不同返回 409。其他频道保留编辑语义。
+在用户消息旁查询回执，或调用 `GET /api/chat/receipt` 并传入 `chat_id` 和 `message_id`。
+`queued` 表示等待入库，`accepted` 表示已有原消息行，`running` 表示正在处理，`completed` 表示执行完成，
+`delivered` 表示有频道确认。重启后未确定的状态标为 `unknown`，应先核对历史、工作回执和外部实际效果。
+回执随原行删除；没有落库行的预留在启动时清理超过一天的记录。查询不会重新发送消息。

@@ -35,6 +35,8 @@ class _DeliveryCapture:
     acknowledge: Acknowledge | None = None
     count: int = 0
     active: bool = True
+    inputs: frozenset[int] = frozenset()
+    delivered: frozenset[int] = frozenset()
 
 
 _capture: ContextVar[_DeliveryCapture | None] = ContextVar("delivery_capture", default=None)
@@ -83,10 +85,24 @@ def delivery_inputs(scope: str, *, reply_to_message_id: str = "") -> frozenset[i
     return matches if len(matches) == 1 else frozenset()
 
 
+def observe_reply_inputs(ids: frozenset[int]) -> None:
+    capture = _capture.get()
+    if capture and capture.active:
+        capture.inputs |= ids
+
+
+def delivered_inputs() -> frozenset[int]:
+    capture = _capture.get()
+    return capture.delivered if capture and capture.active else frozenset()
+
+
 def record_delivery(scope: str) -> None:
     """记录当前会话已成功发送的次数。"""
     capture = _capture.get()
     if capture and capture.active and scope == capture.scope:
+        from core.activity import mark_turn
+        mark_turn("delivered")
+        capture.delivered |= capture.inputs
         capture.count += 1
 
 

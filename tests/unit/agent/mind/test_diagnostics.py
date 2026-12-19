@@ -27,6 +27,28 @@ def diagnostics():
     store.stop()
 
 
+async def test_turn_offsets_end_at_confirmed_delivery(diagnostics, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.channel.delivery import capture_deliveries, record_delivery
+    from core.activity import mark_turn
+
+    clock = [10.0]
+    monkeypatch.setattr("core.activity.time", SimpleNamespace(monotonic=lambda: clock[0], time_ns=lambda: 4_000_000))
+    async with activity_scope("timed", "test", kind="conversation", received_ns=1_000_000, queued_ns=2_000_000):
+        with capture_deliveries("test"):
+            clock[0] += 0.1
+            mark_turn("model")
+            record_delivery("other")
+            clock[0] += 0.2
+            mark_turn("first_output")
+            clock[0] += 0.3
+            record_delivery("test")
+            clock[0] += 1
+            record_delivery("test")
+    assert diagnostics.snapshot()["runs"][0]["timing_ms"] == {
+        "queued": 1, "started": 3, "model": 103, "first_output": 303, "delivered": 603,
+    }
+
+
 async def test_parallel_calls_are_correlated_and_duration_is_wall_time(diagnostics, monkeypatch):
     clock = [10.0]
     monkeypatch.setattr("agent.mind.diagnostics.time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 1000 + clock[0]))

@@ -31,7 +31,7 @@ beforeEach(() => {
   vi.spyOn(chatApi, "history").mockResolvedValue(response([]));
   vi.spyOn(chatApi, "folds").mockResolvedValue(response({ folds: [] }));
   vi.spyOn(chatApi, "delegations").mockResolvedValue(response({ running: [] }));
-  vi.spyOn(chatApi, "send").mockResolvedValue(response({}));
+  vi.spyOn(chatApi, "send").mockResolvedValue(response({ status: "queued" as const, row_id: null, turn_id: "" }));
   vi.spyOn(useActivityStore.getState(), "load").mockResolvedValue();
   vi.spyOn(useActivityStore.getState(), "reconcile").mockImplementation(() => useActivityStore.getState().load());
   useActivityStore.setState({ runs: [], error: null });

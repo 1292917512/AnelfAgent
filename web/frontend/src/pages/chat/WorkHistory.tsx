@@ -33,7 +33,9 @@ function Receipts({ chatId }: { chatId: string }) {
   return <div className="space-y-2">{query.data.map(record => (
     <details key={record.row_id} className="rounded-md bg-secondary px-3 py-2 text-sm">
       <summary className="cursor-pointer">{new Date(record.timestamp * 1000).toLocaleString()} · {t(`workCoverage.${record.coverage}`)}</summary>
+      {record.request && <p className="mt-2 whitespace-pre-wrap break-words text-xs">{t("requestEvidence")} · {record.request}</p>}
       <pre className="mt-2 whitespace-pre-wrap break-words text-xs">{record.summary}</pre>
+      {record.follow_up && <p className="mt-2 whitespace-pre-wrap break-words text-xs">{t("followUpEvidence")} · {record.follow_up}</p>}
       {record.reference && <MemoryNavigationPanel reference={record.reference} chatId={chatId} />}
     </details>
   ))}</div>;

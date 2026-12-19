@@ -16,7 +16,13 @@ from sse_starlette.sse import EventSourceResponse
 from core.path import upload_url_for
 from services import ChatService, UiService
 from services.chat import UPLOAD_DIR as _UPLOAD_DIR
-from services.chat import ReplyPreference, clean_message_for_display, normalize_web_scope_id
+from services.chat import (
+    MemoryMode,
+    ReplyPreference,
+    RequestConflict,
+    clean_message_for_display,
+    normalize_web_scope_id,
+)
 from services.chat import classify_file_type as _classify_file
 from services.workspace_context import WorkspaceContext
 from web.routers._errors import server_error
@@ -130,6 +136,31 @@ class SendMessageRequest(BaseModel):
 class SendMessageResponse(BaseModel):
     ok: bool = True
     error: str = ""
+    status: str = "queued"
+    row_id: int | None = None
+    turn_id: str = ""
+
+
+class ChatMemoryRequest(BaseModel):
+    chat_id: str = Field(min_length=1)
+    mode: MemoryMode
+
+
+@router.get("/memory-mode")
+async def get_memory_mode(chat_id: str = Query("default", min_length=1)) -> MemoryMode:
+    return await _chat_svc.memory_mode(chat_id)
+
+
+@router.put("/memory-mode")
+async def set_memory_mode(req: ChatMemoryRequest) -> MemoryMode:
+    return await _chat_svc.memory_mode(req.chat_id, req.mode)
+
+
+@router.get("/receipt")
+async def message_receipt(message_id: str = Query(min_length=1, max_length=64),
+                          chat_id: str = "default", user_id: str = "web_user") -> SendMessageResponse:
+    receipt = await _chat_svc.receipt(chat_id, message_id, user_id)
+    return SendMessageResponse(**receipt)
 
 
 @router.post("/upload", form_limits={"max_files": 1, "max_fields": 0})
@@ -185,7 +216,7 @@ async def serve_uploaded_file(file_type: str, filename: str) -> Any:
 @router.post("/send", response_model=SendMessageResponse)
 async def send_message(req: SendMessageRequest) -> SendMessageResponse:
     try:
-        await _chat_svc.send_web_message(
+        receipt = await _chat_svc.send_web_message(
             req.message,
             images=req.images,
             files=req.files,
@@ -196,7 +227,9 @@ async def send_message(req: SendMessageRequest) -> SendMessageResponse:
             message_id=req.message_id,
             reply_reasoning=req.reply_reasoning,
         )
-        return SendMessageResponse()
+        return SendMessageResponse(**receipt)
+    except RequestConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(503, str(exc)) from exc
     except ValueError as exc:

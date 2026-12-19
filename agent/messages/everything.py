@@ -85,6 +85,8 @@ class Everything(Nothing):
     _conversation_row_id: int = PrivateAttr(default=0)
     _reply_input_ids: frozenset[int] = PrivateAttr(default=frozenset())
     _reply_recovered: bool = PrivateAttr(default=False)
+    _received_ns: int = PrivateAttr(default=0)
+    _queued_ns: int = PrivateAttr(default=0)
     _trace_message_id: str = PrivateAttr(default="")
     _trace_input_preview: str = PrivateAttr(default="")
 

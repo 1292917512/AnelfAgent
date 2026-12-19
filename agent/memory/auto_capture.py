@@ -19,7 +19,7 @@
 
 Model Experience：内部提取器收到编号的新消息、有限旧背景和真实发言者；同一次提取每条事实最多附 200 字原句；
 平台事件单独标明，AI 自述不得作为执行证据；可选既有主题词表只帮助复用标签，不改变事实归属。
-Token：每批最多 12 条、通常不超过 12000 字符；单条超长消息保持完整，词表默认最多 80 词。
+Token：操作回执仅作内部提取背景，本批最多两条、每条 600 字符。每批最多 12 条、通常不超过 12000 字符；单条超长消息保持完整，词表默认最多 80 词。
 缓存：内部辅助调用，不改变主对话稳定前缀；已保存结果恢复时不重复提取。
 """
 
@@ -68,6 +68,8 @@ _EXTRACT_PROMPT = """\
 每行一条消息：[时间] 发言者: 内容。发言者带身份标注（称呼[uid:xxx] 或 [uid:xxx]），
 群聊中不同 uid 是不同的人——必须分清每句话是谁说的，不得张冠李戴。
 平台事件、平台通知和系统消息不是用户发言，不据其会话身份填写 speaker。
+同一件事结合背景核对请求、结果和用户最后的验收或纠正，保留回滚、否定与未决状态。
+仅相邻不意味着同一任务，没有明确反馈不得推断验收成功。已结束的工作只有包含长期有效的结论才值得记忆。
 AI 的计划、推测和自述不是执行证据；保留条件、否定与不确定性，不把「准备做」写成「已完成」。
 本批最多输出 {max_items} 条；没有值得提取的内容时输出 []。
 
@@ -230,7 +232,7 @@ class AutoCapturePipeline:
             batch = await sqlite.fetch_conversation_with_id(
                 scope_type=scope_type,
                 scope_id=scope_id,
-                limit=_PENDING_BATCH_SIZE,
+                limit=_PENDING_BATCH_SIZE, for_memory=True,
                 after_id=cursor,
             )
             if not batch:
@@ -277,9 +279,19 @@ class AutoCapturePipeline:
         should_yield: Callable[[], bool] | None = None,
     ) -> CaptureOutcome:
         """消费一个有界批次；失败检查点保留，终止的批次写入审计。"""
+        from .access import mode_for, sessions_port
+
+        scope = build_entity_scope(scope_type, "", scope_id)
+        if mode_for(scope) != "normal":
+            return CaptureOutcome.IDLE
         scope_key = f"{scope_type}:{scope_id}"
         journal = self._journal
         state = await journal.load(scope_key)
+        if state.batch is not None and sessions_port.bound:
+            ids = tuple(int(r["id"]) for r in (*state.batch.rows, *state.batch.background))
+            if await sessions_port.get().excluded(ids):
+                state.batch = None
+                await journal.save(scope_key, state)
         if state.batch is None:
             rows = await self._fetch_pending(sqlite, scope_type, scope_id, state.last_msg_id)
             if not rows:
@@ -303,11 +315,12 @@ class AutoCapturePipeline:
             background = await sqlite.fetch_conversation_with_id(
                 scope_type=scope_type,
                 scope_id=scope_id,
-                limit=3,
+                limit=3, for_memory=True,
                 before_id=int(selected[0]["id"]),
             )
             state.batch = CaptureBatch(
-                rows=selected, background=[r for r in background if r["role"] in ("user", "assistant")]
+                rows=selected, background=[r for r in background if r["role"] in ("user", "assistant")
+                                           or r.get("work_receipt")]
             )
             await journal.save(scope_key, state)
         batch = state.batch
@@ -316,7 +329,12 @@ class AutoCapturePipeline:
 
         metrics.incr("capture.batches")
         try:
-            stored = await self._consume_batch(scope_key, state, messages, should_yield=should_yield)
+            def paused() -> bool:
+                return mode_for(scope) != "normal" or bool(should_yield and should_yield())
+
+            if mode_for(scope) != "normal":
+                return CaptureOutcome.YIELDED
+            stored = await self._consume_batch(scope_key, state, messages, should_yield=paused)
         except asyncio.CancelledError:
             # 关停不是提取失败；重复重启不能耗尽重试额度或推进消息游标。
             await journal.save(scope_key, state)
@@ -372,7 +390,9 @@ class AutoCapturePipeline:
         assert batch is not None
         journal = self._journal
         if batch.items is None:
-            batch.items = await self._extract(messages, batch.background) if should_extract(messages) else []
+            receipts = [r for r in batch.rows if r.get("work_receipt")][-2:]
+            context = [*batch.background, *receipts]
+            batch.items = await self._extract(messages, context) if should_extract(messages) else []
             await journal.save(scope_key, state)
             if should_yield is not None and should_yield():
                 return 0
@@ -414,6 +434,10 @@ class AutoCapturePipeline:
         def render(msg: dict[str, Any], *, background: bool = False) -> str:
             day = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(msg["ts_ns"]) / 1e9))
             who = (_extract_speaker(msg["content"])[0] or "用户") if msg["role"] == "user" else "AI"
+            if msg.get("work_receipt"):
+                from core.sanitizer import sanitize_text
+                excerpt = truncate_middle(sanitize_text(msg["content"]), 600)
+                return f"[{day}] 已登记操作摘要（仅作背景，需与来信核对，不能据此推断验收）：{excerpt}"
             content = strip_message_meta_tags(msg["content"])
             return f"[{day}] {who}: {truncate_middle(content, 2000) if background else content}"
 

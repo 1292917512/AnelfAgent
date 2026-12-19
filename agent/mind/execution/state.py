@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from agent.mind.background.tasks import (
         BackgroundTaskRegistry,
     )
+    from agent.mind.execution.prepared import PreparedSummary
     from agent.mind.guardrails import GuardrailController
     from agent.mind.mind import Mind
     from agent.skills.tag_context import SkillTagContext
@@ -48,6 +49,7 @@ class RoundOutcome(str, Enum):
 class RoundState:
     """think_loop 的回合可变状态（计数器/水位/预算，每轮更新）。"""
 
+    prepared: PreparedSummary | None = None
     iteration: int = 0
     # 本轮上下文准备完毕时固定，动态提示、流中提前执行和最终批次共用。
     available_tool_names: frozenset[str] = frozenset()
@@ -55,6 +57,7 @@ class RoundState:
     consecutive_tool_errors: int = 0
     consecutive_security_leaks: int = 0
     consecutive_overflow_compressions: int = 0
+    pending_start: int | None = None  # 尚未获得模型响应的新增消息在工具链中的起点
     reflect_text_rounds: int = 0
     # 当前回复流程是否已有输出工具成功送达。
     output_sent: bool = False

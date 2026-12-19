@@ -72,6 +72,10 @@ class ApprovalGate:
         - 仅异常与高风险结论增加有界尾部文本，常规放行不增加 token。
         - 不修改 stable prompt，主对话前缀缓存保持稳定。
         """
+        from agent.memory.access import memory_denial
+
+        if denial := memory_denial(tool_name, scope):
+            return ApprovalResult(False, "denied", denial)
         scope_type, adapter, identity, session = parse_entity_scope(scope)
         channel_id = channel_id or adapter
         chat_id = chat_id or session or identity or scope

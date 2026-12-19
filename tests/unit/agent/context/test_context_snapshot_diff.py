@@ -46,6 +46,14 @@ class TestSectionDiff:
         assert data["tool_schema_tokens"] > 0
         assert data["estimated_tokens"] == data["message_tokens"] + data["tool_schema_tokens"]
         assert "_message_token_counts" not in json.dumps(data)
+        assert sum(item["tokens"] for item in data["tool_costs"]) == data["tool_schema_tokens"]
+        assert data["tool_token_delta"] is None
+        await snapshot.arm()
+        await snapshot.try_capture(messages, [*tools, {"function": {"name": "read_file"}}], "fake")
+        second = snapshot.get()
+        assert second is not None
+        assert [item["name"] for item in second["tool_costs"] if item["added"]] == ["read_file"]
+        assert second["tool_token_delta"] == second["tool_schema_tokens"] - data["tool_schema_tokens"]
 
     async def test_sensitive_results_are_hidden_without_changing_cache_measurements(
         self, snapshot: ContextSnapshot, tmp_path,

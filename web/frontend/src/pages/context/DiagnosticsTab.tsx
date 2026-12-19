@@ -74,6 +74,14 @@ export function DiagnosticsTab() {
             </div>
             <span className="shrink-0 text-xs tabular-nums text-muted" title={t("diagnostics.wallTime")}>{formatDurationMs(run.duration_ms)}</span>
           </header>
+          {run.timing_ms && <dl aria-label={t("diagnostics.timing.title")}
+            className="flex flex-wrap gap-x-4 gap-y-1 border-b border-border px-4 py-2 text-xs text-muted">
+            <div className="w-full font-medium">{t("diagnostics.timing.title")}</div>
+            {Object.entries(run.timing_ms).map(([name, ms]) => <div key={name}>
+              <dt>{t(`diagnostics.timing.${name}`, { defaultValue: name })}</dt>
+              <dd className="font-mono text-foreground">{formatDurationMs(ms)}</dd>
+            </div>)}
+          </dl>}
           <div className="divide-y divide-border/60">
             {rows.map((step) => {
               const Icon = icons[step.kind];

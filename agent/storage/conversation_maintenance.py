@@ -46,7 +46,7 @@ async def save_embeddings(
         return 0
     cursor = await db.executemany(
         "UPDATE conversation_messages SET embedding_blob=? "
-        "WHERE id=? AND content=? AND embedding_blob IS NULL", updates,
+        "WHERE id=? AND content=? AND memory_excluded=0 AND embedding_blob IS NULL", updates,
     )
     return cursor.rowcount
 

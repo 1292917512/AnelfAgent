@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
 import type { ContextSnapshotData } from "@/lib/types";
+import { ToolCosts } from "@/components/context/ToolCosts";
 import { SnapshotSectionBlock } from "@/components/common/SnapshotBlocks";
 import { ContextWindow } from "./ContextWindow";
 import { ChevronDown, ChevronRight, Zap } from "lucide-react";
@@ -107,13 +108,7 @@ export function SnapshotDetail({ snapshot }: SnapshotDetailProps) {
           <span>{t("tools.title")} ({snapshot.tool_count})</span>
         </button>
         {showTools && (
-          <div className="px-3 pb-3 flex flex-wrap gap-1">
-            {snapshot.tool_names.map((name) => (
-              <span key={name} className="px-1.5 py-0.5 rounded bg-elevated border border-border text-[10px] font-mono text-foreground/70">
-                {name}
-              </span>
-            ))}
-          </div>
+          <ToolCosts snapshot={snapshot} />
         )}
       </div>
 

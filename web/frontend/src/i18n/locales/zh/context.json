@@ -79,6 +79,11 @@
     "stableAll": "与上次快照逐字节一致：全前缀稳定，本轮理论上应全量命中（命中低 ⇒ 供应商侧波动）"
   },
   "tools": {
+    "filter": "筛选本次请求的工具",
+    "other": "未分组",
+    "new": "新增",
+    "delta": "较上次 {{delta}}",
+    "estimate": "约 {{tokens}} tokens",
     "title": "工具清单"
   },
   "cache": {
@@ -109,6 +114,7 @@
     "pressure": "输入接近模型上限，需要为工具结果和回复保留空间。"
   },
   "diagnostics": {
+    "timing": {"title": "距收到消息", "queued": "入队", "started": "开始处理", "recall": "开始召回", "recalled": "召回完成", "ready": "请求就绪", "model": "模型派发", "first_output": "首个有效输出", "delivered": "首次确认投递"},
     "scope": "会话范围",
     "all": "全部近期会话与任务",
     "auto": "自动刷新",

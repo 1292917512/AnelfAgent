@@ -169,6 +169,7 @@ class Mind:
             if should_enqueue:
                 # 外部消息入队时重置自动续轮退避。
                 self._auto_cycle_retry = 0
+                anything._queued_ns = time.time_ns()
                 await self.pfc.add_task(anything)
         finally:
             # 感知处理完成边界：未入队/中断/异常路径不会有后续周期覆盖

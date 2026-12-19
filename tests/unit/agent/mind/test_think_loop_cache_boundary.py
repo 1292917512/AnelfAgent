@@ -91,6 +91,78 @@ class TestThinkLoopChainBreakpoint:
             assert (receipt["content"] == ContextCompressor._MICROCOMPACT_PLACEHOLDER) is enabled
             assert f"输入 {input_tokens:,} tokens" in build_context.call_args_list[1].kwargs["cache_hint"]
 
+    async def test_final_budget_protects_interjection(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from agent.mind.execution import round_context
+
+        mind = FakeMind(rounds=[tool_result("", ["end_reply"], '{"silent": true}')])
+        mind.compressor = ContextCompressor(
+            SimpleNamespace(get_context_length=lambda: 30_000, get_max_output=lambda: 0), CompressionConfig(),
+        )
+        incoming = "更正 " * 24_000 + "先别执行"
+        async def merge(ctx, state) -> bool:
+            ctx.tool_chain.append({"role": "user", "content": incoming})
+            return True
+
+        summarizer = AsyncMock(return_value=(_base(), []))
+        monkeypatch.setattr(round_context, "_merge_new_messages", merge)
+        monkeypatch.setattr(round_context, "_compress_context", summarizer)
+        monkeypatch.setattr(round_context, "_precompact_flush", AsyncMock(return_value=False))
+        await run_think_loop(mind, chain=_read_chain(), base_messages=_base())
+        summarizer.assert_awaited_once()
+        assert all(m.get("content") != incoming for m in summarizer.await_args.args[2])
+        assert sum(m.get("content") == incoming for m in mind.sent_messages[0]) == 1
+
+    async def test_overflow_keeps_unanswered_messages_until_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from agent.mind.execution import compression
+        from agent.mind.execution.state import RoundState
+
+        history = _read_chain()
+        incoming = [{"role": "user", "content": str(i)} for i in range(50)]
+        incoming.append({"role": "user", "content": "先别执行"})
+        ctx = SimpleNamespace(
+            mind=SimpleNamespace(compressor=ContextCompressor(SimpleNamespace(), CompressionConfig())),
+            current_scope="check", base_messages=_base(), tool_chain=history + incoming,
+            active_tools=[], execution_steps=[],
+        )
+        state = RoundState(pending_start=len(history))
+        summarize = AsyncMock(return_value=(_base(), []))
+        monkeypatch.setattr(compression, "_compress_context", summarize)
+        overflow = RuntimeError("maximum context length exceeded")
+        assert await compression._handle_overflow(ctx, state, overflow)
+        assert summarize.await_args.args[2] == history
+        assert state.pending_start == 0 and ctx.tool_chain == incoming
+        assert not await compression._handle_overflow(ctx, state, overflow)
+        assert summarize.await_args.args[2] == []
+        assert ctx.tool_chain == incoming
+
+    @pytest.mark.parametrize("invalidate", [False, True])
+    async def test_prepared_summary_only_commits_matching_history(self, invalidate: bool) -> None:
+        from agent.mind.execution.prepared import PreparedSummary
+        from agent.mind.execution.state import RoundState, ThinkMode
+
+        mind = FakeMind()
+        mind.compressor = ContextCompressor(
+            SimpleNamespace(get_context_length=lambda: 100_000, get_max_output=lambda: 0), CompressionConfig(),
+        )
+        mind.model_invoker.summarize_text = AsyncMock(return_value="已读文件")
+        ctx = SimpleNamespace(mind=mind, mode=ThinkMode.REPLY, current_scope="test", base_messages=_base(),
+                              tool_chain=_read_chain(), active_tools=[])
+        state = RoundState(last_input_tokens=70_000)
+        PreparedSummary.start(ctx, state)
+        assert state.prepared
+        await state.prepared.job
+        assert mind.compressor.metrics.total_compressions == 0
+        if invalidate:
+            ctx.tool_chain[1]["content"] = "原文已修改"
+        ctx.tool_chain.append({"role": "user", "content": "继续"})
+        result = await state.prepared.take(ctx, ctx.tool_chain)
+        if invalidate:
+            assert result is None and mind.compressor.metrics.total_compressions == 0
+        else:
+            assert result and result[1][-1]["content"] == "继续"
+            assert mind.compressor.metrics.total_compressions == 1
+        await state.prepared.close()
+
     async def test_deployment_completion_is_dynamic_state_without_changing_conversation(self, monkeypatch, tmp_path):
         from agent.retrieval.deployment import RetrievalDeployment
         from agent.retrieval.deployment_context import deployment_context

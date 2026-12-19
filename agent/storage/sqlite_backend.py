@@ -7,12 +7,13 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, NotRequired, Optional, TypedDict, Unpack
+from typing import Any, AsyncIterator, NotRequired, Optional, TypedDict, Unpack
 
 import aiosqlite
 
 from agent.messages import build_entity_scope
 from agent.messages.media import MediaMessage
+from agent.storage.session_state import SessionState, accept_message, init_session_state
 from core.log import log
 from core.sqlite_utils import escape_like, required_row
 from core.tags import etag_all, get_time_tag, tag_label
@@ -131,6 +132,7 @@ class SqliteBackend:
         self._conversation_generation = 0
         self._last_health_check = 0.0
         self._search = ConversationSearch(self._get_db)
+        self.sessions = SessionState(self._get_db, self._write_tx)
         self.profiles = ProfileStore(self._get_db, self._write_tx)
         self._register_embedding_backlog()
 
@@ -384,6 +386,7 @@ class SqliteBackend:
             )
             cursor = await db.execute("PRAGMA table_info(conversation_messages)")
             message_cols = {row[1] for row in await cursor.fetchall()}
+            await init_session_state(db, message_cols)
             if "reply_pending" not in message_cols:
                 await conversation_maintenance.upgrade_reply_progress(db)
             await db.execute(
@@ -427,6 +430,7 @@ class SqliteBackend:
             self._initialized = True
 
         # scope 迁移（user_version 幂等）：旧格式键统一回填 adapter 维度
+        await self.sessions.load(db)
         await self._retry_scope_migration(db)
 
     async def close(self) -> None:
@@ -556,6 +560,8 @@ class SqliteBackend:
         if not row_ids or max_chars <= 0 or limit <= 0:
             return []
         window = await self._conversation_window(scope_type, scope_id)
+        excluded = await self.sessions.excluded(row_ids)
+        row_ids = tuple(key for key in row_ids if key not in excluded)
         by_id = {row["id"]: row for row in window.rows if row["role"] == "user"}
         result: list[ConversationRow] = []
         remaining = max_chars
@@ -611,6 +617,10 @@ class SqliteBackend:
         from agent.context.message_schema import is_genuine_user_message
 
         ts_ns = ts_ns or time.time_ns()
+        from agent.memory.access import effective_mode
+
+        origin_scope = build_entity_scope(scope_type, "", scope_id)
+        excluded = effective_mode(origin_scope) != "normal"
         pending = trigger_mind and is_genuine_user_message({"role": role, "content": content})
         async with self._write_tx() as db:
             if work is not None:
@@ -626,12 +636,17 @@ class SqliteBackend:
                 return None
             cursor = await db.execute(
                 "INSERT INTO conversation_messages(scope_type, scope_id, role, content, ts_ns, adapter_key, "
-                "trigger_mind, media_json, reply_pending) VALUES(?,?,?,?,?,?,?,?,?)",
+                "trigger_mind, media_json, reply_pending, memory_excluded) "
+                "VALUES(?,?,?,?,?,?,?,?,?,? OR EXISTS(SELECT 1 FROM session_memory WHERE scope=?))",
                 (scope_type, scope_id, role, content, int(ts_ns), adapter_key or "", int(trigger_mind),
-                 media.model_dump_json() if media else "", int(pending)),
+                 media.model_dump_json() if media else "", int(pending), int(excluded), origin_scope),
             )
             row_id = cursor.lastrowid
             assert row_id is not None
+            if excluded or self.sessions.known_mode(origin_scope) != "normal":
+                self.sessions.has_exclusions = True
+            if adapter_key == "webui" and message_id and role == "user":
+                await accept_message(db, scope_type, scope_id, message_id, row_id)
             if work is not None:
                 await attach_receipt(db, row_id, work)
             await db.commit()
@@ -1389,6 +1404,7 @@ class SqliteBackend:
         ts_to_ns: int | None = None,
         keyword: str = "",
         before_ts_ns: int | None = None,
+        for_memory: bool = False,
     ) -> list[dict]:
         """获取会话记录（含 row id，用于定向删除与翻页/增量拉取）。
 
@@ -1401,6 +1417,19 @@ class SqliteBackend:
         db = await self._get_db()
         where = ["scope_type=?", "scope_id=?"]
         params: list = [scope_type, scope_id]
+        fields = "id, role, content, ts_ns, media_json"
+        if for_memory:
+            where.append("memory_excluded=0")
+            fields += ", EXISTS(SELECT 1 FROM reply_work_history w WHERE w.message_row=conversation_messages.id)"
+
+        def result_row(row: aiosqlite.Row) -> dict[str, Any]:
+            result = {"id": row[0], "role": row[1], "content": row[2], "ts_ns": row[3]}
+            if row[4]:
+                result["media"] = json.loads(row[4])
+            if for_memory and row[5]:
+                result["work_receipt"] = True
+            return result
+
         if keyword:
             where.append("instr(lower(content), lower(?)) > 0")
             params.append(keyword)
@@ -1414,13 +1443,12 @@ class SqliteBackend:
             where.append("id>?")
             params.append(int(after_id))
             cursor = await db.execute(
-                f"SELECT id, role, content, ts_ns, media_json FROM conversation_messages "
+                f"SELECT {fields} FROM conversation_messages "
                 f"WHERE {' AND '.join(where)} ORDER BY id ASC LIMIT ?",
                 (*params, int(limit)),
             )
             rows = list(await cursor.fetchall())
-            return [{"id": r[0], "role": r[1], "content": r[2], "ts_ns": r[3],
-                     **({"media": json.loads(r[4])} if r[4] else {})} for r in rows]
+            return [result_row(row) for row in rows]
         if before_id is not None and before_ts_ns is not None:
             where.append("(ts_ns, id) < (?, ?)")
             params.extend((before_ts_ns, before_id))
@@ -1428,14 +1456,13 @@ class SqliteBackend:
             where.append("id<?")
             params.append(int(before_id))
         cursor = await db.execute(
-            f"SELECT id, role, content, ts_ns, media_json FROM conversation_messages "
+            f"SELECT {fields} FROM conversation_messages "
             f"WHERE {' AND '.join(where)} ORDER BY ts_ns DESC, id DESC LIMIT ?",
             (*params, int(limit)),
         )
         rows = list(await cursor.fetchall())
         rows.reverse()
-        return [{"id": r[0], "role": r[1], "content": r[2], "ts_ns": r[3],
-                 **({"media": json.loads(r[4])} if r[4] else {})} for r in rows]
+        return [result_row(row) for row in rows]
 
     async def count_conversation(self, *, scope_type: str, scope_id: str) -> int:
         """统计该 scope 的对话消息总数（含窗口外历史，溢出提示感知用）。"""
@@ -1592,7 +1619,7 @@ class SqliteBackend:
     async def count_pending_conversation_embeddings(self, max_age_days: int = 30) -> int:
         """统计时间窗内待回填向量的对话消息数（统计口径与回填条件一致）。"""
         db = await self._get_db()
-        conditions = ["embedding_blob IS NULL", "role IN ('user','assistant')"]
+        conditions = ["memory_excluded=0", "embedding_blob IS NULL", "role IN ('user','assistant')"]
         params: list = []
         if max_age_days > 0:
             conditions.append("ts_ns >= ?")
@@ -1630,7 +1657,7 @@ class SqliteBackend:
         """
         db = await self._get_db()
 
-        conditions = ["embedding_blob IS NULL", "role IN ('user','assistant')"]
+        conditions = ["memory_excluded=0", "embedding_blob IS NULL", "role IN ('user','assistant')"]
         params: list = []
         if scope_type and scope_id:
             conditions.append("scope_type=? AND scope_id=?")

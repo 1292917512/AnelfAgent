@@ -34,8 +34,15 @@ async def collect_provider_messages(config: "LLMClientConfig | None", scope: str
       stable 层媒体规则已教会 AI 用对应工具处理标签）——不静默丢媒体。
     """
     try:
+        from agent.memory.access import MEMORY_GROUPS, effective_mode
         from core.context_provider import ContextProviderRegistry
-        clips, _metrics = await ContextProviderRegistry.collect(scope, fresh=True, focus=focus)
+
+        if effective_mode(scope) == "off":
+            clips, _metrics = await ContextProviderRegistry.collect(
+                scope, fresh=True, focus=focus, exclude_groups=MEMORY_GROUPS,
+            )
+        else:
+            clips, _metrics = await ContextProviderRegistry.collect(scope, fresh=True, focus=focus)
         vision = bool(config is not None and getattr(config, "supports_vision", False))
 
         messages: List[Dict] = []
