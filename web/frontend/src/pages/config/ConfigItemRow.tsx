@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { ArrowUpRight, Check, Loader2, RotateCcw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { ConfigMetaItem } from "@/lib/types";
@@ -18,7 +19,7 @@ interface ConfigItemRowProps {
 }
 
 /** 通用配置行：描述/key 信息区（点击开详情抽屉）+ 类型分发控件 + 保存反馈 + 重置。 */
-export function ConfigItemRow({ item, highlight, onOpenDetail }: ConfigItemRowProps) {
+export const ConfigItemRow = memo(function ConfigItemRow({ item, highlight, onOpenDetail }: ConfigItemRowProps) {
   const { t } = useTranslation("config");
   const { save, saving, saved, error } = useConfigSave(item.key);
 
@@ -97,11 +98,11 @@ export function ConfigItemRow({ item, highlight, onOpenDetail }: ConfigItemRowPr
         className="min-w-[180px] flex-1 text-left group"
         title={t("detail.open")}
       >
-        <div className="text-sm text-heading group-hover:text-accent transition-colors">
+        <div className="text-sm font-medium text-heading group-hover:text-accent transition-colors wrap-anywhere">
           {label}
         </div>
-        {item.title && item.description !== item.title && <p className="mt-1 text-xs leading-relaxed text-muted">{item.description}</p>}
-        <div className="text-xs text-muted font-mono truncate">{item.key}</div>
+        {item.title && item.description !== item.title && <p className="mt-1 text-[13px] leading-relaxed text-muted wrap-anywhere">{item.description}</p>}
+        <div className="mt-1 truncate font-mono text-[11px] text-muted">{item.key}</div>
         <ConfigSource item={item} />
       </button>
 
@@ -126,4 +127,4 @@ export function ConfigItemRow({ item, highlight, onOpenDetail }: ConfigItemRowPr
       {error && <p role="alert" className="w-full text-sm text-danger">{apiErrorMessage(error, t("common:error"))}</p>}
     </div>
   );
-}
+});

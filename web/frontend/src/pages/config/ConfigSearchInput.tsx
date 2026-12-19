@@ -17,16 +17,16 @@ export function ConfigSearchInput({ initialQuery, onSearch }: { initialQuery: st
     onSearch(value);
   }
 
-  return <div className="relative">
+  return <div className="relative min-w-0 flex-1">
     <Search size={15} aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
-    <input ref={input} type="text" value={draft} aria-label={t("searchPlaceholder")} placeholder={t("searchPlaceholder")}
+    <input ref={input} type="text" value={draft} aria-label={t("searchPlaceholder")} placeholder={t("searchHint")}
       onChange={event => update(event.currentTarget.value)}
       onCompositionStart={() => { composing.current = true; }}
       onCompositionEnd={event => { composing.current = false; update(event.currentTarget.value); }}
-      className="w-full bg-card border border-border rounded-md pl-9 pr-9 py-2 text-sm text-foreground outline-none focus:border-ring placeholder:text-muted" />
+      className="h-11 w-full bg-card border border-border rounded-xl pl-10 pr-11 text-sm text-foreground outline-none focus:border-ring focus:ring-2 focus:ring-accent/15 placeholder:text-muted" />
     {draft !== "" && <button type="button" aria-label={t("common:clear")}
       onClick={() => { composing.current = false; update(""); input.current?.focus(); }}
-      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-foreground">
+      className="absolute right-0 top-0 grid h-11 w-11 place-items-center text-muted hover:text-foreground">
       <X size={15} />
     </button>}
   </div>;

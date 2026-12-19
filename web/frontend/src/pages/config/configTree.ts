@@ -1,71 +1,57 @@
 import type { ConfigMetaGroup, ConfigMetaItem } from "@/lib/types";
 
-export interface ConfigSectionNode {
-  /** 完整分组 key（module/section） */
-  group: string;
-  items: ConfigMetaItem[];
+export interface ConfigSectionNode extends ConfigMetaGroup {
+  label: string;
+  moduleLabel: string;
 }
 
 export interface ConfigModuleNode {
-  /** 模块 key（group 的第一段，无 `/` 时归入 other） */
   module: string;
+  label: string;
   sections: ConfigSectionNode[];
 }
 
-/** 将扁平 groups 组装为 模块 → 分组 两级树，按 i18n 资源 key 顺序排序（未列出排最后）。 */
-export function buildConfigTree(
-  groups: ConfigMetaGroup[],
-  moduleOrder: string[],
-  sectionOrder: string[],
-): ConfigModuleNode[] {
-  const modules = new Map<string, ConfigSectionNode[]>();
-  for (const g of groups) {
-    const module = g.group.includes("/") ? (g.group.split("/")[0] ?? "other") : "other";
-    const sections = modules.get(module) ?? [];
-    sections.push({ group: g.group, items: g.items });
-    modules.set(module, sections);
+type Labels = { modules?: Record<string, string>; sections?: Record<string, string> };
+
+function orderOf(labels: Record<string, string> = {}) {
+  const positions = new Map(Object.keys(labels).map((key, index) => [key, index]));
+  return (key: string) => positions.get(key) ?? positions.size;
+}
+
+/** 目录、检索和深链使用同一份本地化元数据。索引不读取配置值。 */
+export function configCatalog(groups: ConfigMetaGroup[], labels: Labels = {}) {
+  const modules = new Map<string, ConfigModuleNode>();
+  for (const group of groups) {
+    const name = group.group.includes("/") ? group.group.split("/")[0]! : "other";
+    const module: ConfigModuleNode = modules.get(name) ?? { module: name, label: labels.modules?.[name] ?? name, sections: [] };
+    const label = labels.sections?.[group.group] ?? group.group.split("/").pop() ?? group.group;
+    module.sections.push({ ...group, label, moduleLabel: module.label });
+    modules.set(name, module);
   }
 
-  const byOrder = (order: string[]) => (a: string, b: string) => {
-    const ia = order.indexOf(a);
-    const ib = order.indexOf(b);
-    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
-  };
-
-  return [...modules.entries()]
-    .sort((a, b) => byOrder(moduleOrder)(a[0], b[0]))
-    .map(([module, sections]) => ({
-      module,
-      sections: [...sections].sort((a, b) => byOrder(sectionOrder)(a.group, b.group)),
+  const moduleOrder = orderOf(labels.modules);
+  const sectionOrder = orderOf(labels.sections);
+  const tree = [...modules.values()].sort((a, b) => moduleOrder(a.module) - moduleOrder(b.module));
+  const sections = tree.flatMap((module) =>
+    module.sections.sort((a, b) => sectionOrder(a.group) - sectionOrder(b.group)));
+  const byGroup = new Map(sections.map((section) => [section.group, section]));
+  const rows = sections.flatMap((section) => {
+    const path = [section.moduleLabel, section.label, section.group].join(" ").toLowerCase();
+    return section.items.map((item) => ({
+      section, item,
+      configured: item.value_source === "configured" || item.value_source === "environment",
+      text: [path, item.key, item.title, item.description].join(" ").toLowerCase(),
     }));
+  });
+  const byKey = new Map(rows.map((row) => [row.item.key, row]));
+  return {
+    tree, byKey, byGroup, first: sections[0], total: rows.length,
+    configured: rows.filter((row) => row.configured).length,
+    search(query: string, configured: boolean) {
+      const terms = query.trim().toLowerCase().split(/\s+/);
+      return rows.filter((row) => (!configured || row.configured) && terms.every((term) => row.text.includes(term)));
+    },
+  };
 }
 
-/** 在树中定位配置项所属分组 */
-export function findGroupOfKey(tree: ConfigModuleNode[], key: string): string | null {
-  for (const m of tree) {
-    for (const s of m.sections) {
-      if (s.items.some((i) => i.key === key)) return s.group;
-    }
-  }
-  return null;
-}
-
-/** 跨全部分组检索（key / 描述，大小写不敏感） */
-export function searchConfigItems(
-  tree: ConfigModuleNode[],
-  query: string,
-): ConfigSectionNode[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return [];
-  const results: ConfigSectionNode[] = [];
-  for (const m of tree) {
-    for (const s of m.sections) {
-      const items = s.items.filter(
-        (i) =>
-          i.key.toLowerCase().includes(q) || i.description.toLowerCase().includes(q) || !!i.title?.toLowerCase().includes(q),
-      );
-      if (items.length > 0) results.push({ group: s.group, items });
-    }
-  }
-  return results;
-}
+export type ConfigMatch = { section: ConfigSectionNode; item: ConfigMetaItem };

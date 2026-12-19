@@ -50,3 +50,25 @@ test("config search keeps IME preedit intact and publishes only confirmed text",
   await expect(input).toBeFocused();
   await expect(page).toHaveURL(/\/config\?group=mind%2Fcore&ref=ime$/);
 });
+
+test("group search pages the full catalog and filters explicit settings without indexing values", async ({ page }) => {
+  const items = Array.from({ length: 61 }, (_, index) => ({
+    key: "test_" + index, title: "Limit " + index, description: "Maximum entries", type: "integer", value: 79123,
+    default: 79123, editable: true, value_source: index === 60 ? "environment" : index === 1 ? "configured" : "default",
+  }));
+  await page.route("**/api/config/meta", route => route.fulfill({ json: { groups: [{ group: "mind/core", items }] } }));
+  await page.goto("/webui/config?q=core%20limit");
+  const rows = page.locator(".config-item");
+  await expect(rows).toHaveCount(30);
+  await expect(page.getByText("61 matches")).toBeVisible();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(rows.first()).toContainText("Limit 30");
+  await page.getByRole("button", { name: "Configured (2)" }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.last()).toContainText("Limit 60");
+  await page.reload();
+  await expect(rows).toHaveCount(2);
+  await page.getByRole("textbox", { name: /Search config/ }).fill("79123");
+  await expect(rows).toHaveCount(0);
+  await expect(page.getByText("No matching config items")).toBeVisible();
+});

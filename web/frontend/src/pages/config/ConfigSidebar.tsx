@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Brain, ChevronDown, ChevronRight, Database, GitBranch, Globe, HardDrive,
@@ -18,6 +18,7 @@ const MODULE_ICONS: Record<string, React.ComponentType<{ size?: number | string 
   skills: Sparkles,
   delegation: GitBranch,
   channel: Radio,
+  adapter: Radio,
   network: Globe,
   system: Settings,
   entity: Package,
@@ -35,13 +36,24 @@ interface ConfigSidebarProps {
 }
 
 /** 配置中心左侧模块树：模块（可折叠）→ 分组。 */
-export function ConfigSidebar({ tree, active, onSelect }: ConfigSidebarProps) {
+export const ConfigSidebar = memo(function ConfigSidebar({ tree, active, onSelect }: ConfigSidebarProps) {
   const { t } = useTranslation("config");
-  const activeModule = active?.includes("/") ? active.split("/")[0] : null;
+  const activeModule = active ? active.includes("/") ? active.split("/")[0] : "other" : null;
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const nav = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const container = nav.current;
+    const current = container?.querySelector<HTMLElement>("[aria-current]");
+    if (!container || !current) return;
+    const bounds = container.getBoundingClientRect();
+    const item = current.getBoundingClientRect();
+    if (item.top < bounds.top || item.bottom > bounds.bottom) {
+      container.scrollTop += item.top - bounds.top - (bounds.height - item.height) / 2;
+    }
+  }, [active]);
 
   return (
-    <nav className="space-y-1">
+    <nav ref={nav} className="config-tree space-y-1" aria-label={t("selectGroup")}>
       {tree.map((m) => {
         const Icon = MODULE_ICONS[m.module] ?? MoreHorizontal;
         // 单分组模块：点击模块名直接选中该分组，无需再展开一层
@@ -51,6 +63,8 @@ export function ConfigSidebar({ tree, active, onSelect }: ConfigSidebarProps) {
           <div key={m.module}>
             <button
               type="button"
+              aria-expanded={single ? undefined : !isCollapsed}
+              aria-current={single?.group === active ? "true" : undefined}
               onClick={() => {
                 if (single) onSelect(single.group);
                 else setCollapsed((c) => ({ ...c, [m.module]: !isCollapsed }));
@@ -64,7 +78,7 @@ export function ConfigSidebar({ tree, active, onSelect }: ConfigSidebarProps) {
             >
               <Icon size={16} />
               <span className="flex-1 text-left truncate">
-                {t(`modules.${m.module}`, { defaultValue: m.module })}
+                {m.label}
               </span>
               {!single && (isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />)}
             </button>
@@ -74,6 +88,7 @@ export function ConfigSidebar({ tree, active, onSelect }: ConfigSidebarProps) {
                 {m.sections.map((s) => (
                   <button
                     key={s.group}
+                    aria-current={active === s.group ? "true" : undefined}
                     type="button"
                     onClick={() => onSelect(s.group)}
                     className={cn(
@@ -84,7 +99,7 @@ export function ConfigSidebar({ tree, active, onSelect }: ConfigSidebarProps) {
                     )}
                   >
                     <span className="truncate">
-                      {t(`sections.${s.group}`, { defaultValue: s.group.split("/")[1] ?? s.group })}
+                      {s.label}
                     </span>
                     <span className="text-[11px] text-muted font-mono">{s.items.length}</span>
                   </button>
@@ -96,4 +111,4 @@ export function ConfigSidebar({ tree, active, onSelect }: ConfigSidebarProps) {
       })}
     </nav>
   );
-}
+});

@@ -25,7 +25,48 @@
 .tool-source-card.is-active { border-color: var(--accent); background: var(--accent-subtle); box-shadow: 0 0 0 1px var(--accent); }
 .tool-source-icon { display: grid; flex-shrink: 0; place-items: center; width: 36px; height: 36px; border-radius: 10px; color: var(--accent); background: var(--bg-elevated); }
 @media (max-width: 1100px) { .tool-source-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.config-item-control { margin-left: auto; }
+.config-tree {
+  position: sticky;
+  top: 12px;
+  width: clamp(190px, 19vw, 252px);
+  max-height: max(190px, min(70dvh, calc(100dvh - 160px)));
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 9px;
+}
+.config-tree button { min-height: 34px; text-align: start; }
+.config-tree button[aria-current] { background: var(--accent-subtle); color: var(--accent); box-shadow: inset 3px 0 var(--accent); }
+.config-tree button[aria-current] > span { color: inherit; }
+.config-counts, .config-section-title { align-items: center; gap: 10px; }
+.config-counts { display: flex; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.config-counts span + span { padding-inline-start: 10px; border-inline-start: 1px solid var(--border-strong); }
+.config-filters { display: flex; align-items: stretch; gap: 10px; }
+.config-filters .filter-chip { padding-inline: 14px; border-radius: 12px; font-size: 13px; }
+.config-filters [aria-pressed="true"] { background: var(--accent-subtle); border-color: var(--accent); color: var(--accent); }
+.config-section-title { color: var(--text-strong); font-weight: 600; font-size: 16px; overflow-wrap: anywhere; }
+.config-section-title > span { color: var(--muted); font-size: 13px; font-weight: 400; }
+.config-section-title > span::after { content: "/"; margin-inline-start: 10px; color: var(--muted); }
+.config-section-title small { font-size: 12px; font-weight: 500; color: var(--accent); background: var(--accent-subtle); padding: 1px 8px; border-radius: 7px; }
+.config-section { gap: 0; border-radius: 14px; border: 1px solid var(--border); background: var(--card); }
+.config-section > * { border: 0; border-radius: 0; }
+.config-section > :first-child { border-top-left-radius: inherit; border-top-right-radius: inherit; }
+.config-section > :last-child { border-bottom-left-radius: inherit; border-bottom-right-radius: inherit; }
+.config-section > * + * { border-top: 1px solid var(--border); }
+.config-section .config-item[data-config-highlight] { box-shadow: inset 3px 0 var(--accent); background: var(--accent-subtle); }
+.config-section .config-item { min-width: 0; padding: 14px 18px; }
+.config-section .config-item:not([data-config-highlight]):focus-within { background: var(--bg-hover); }
+.config-item-control { margin-left: auto; align-items: center; }
+.config-item-control > button[title] { min-width: 32px; min-height: 32px; display: grid; place-items: center; }
+@media (max-width: 767px) {
+  .config-section .config-item { padding: 12px; gap: 8px; }
+  .config-filters .filter-chip { max-width: 42%; font-size: 12px; padding-inline: 9px; }
+  .config-counts { font-size: 12px; }
+}
+
 .config-item-control > input, .config-item-control > select { min-height: 36px; }
 @media (max-width: 767px) {
   .channel-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: .35rem; }
