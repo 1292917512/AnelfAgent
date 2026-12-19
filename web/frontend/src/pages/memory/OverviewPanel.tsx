@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { memoryApi } from "@/lib/api";
 import { Card } from "@/components/common/Card";
+import { MemoryDistribution } from "./MemoryDistribution";
 import { StatCard } from "@/components/common/StatCard";
 import { Link } from "react-router-dom";
 import { Trash2, RefreshCw, AlertTriangle, MessagesSquare, LibraryBig, NotebookPen, ChevronRight } from "lucide-react";
@@ -51,10 +52,8 @@ export function OverviewPanel() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["memoryHealth"] }),
   });
 
-  const typeCounts = health?.type_counts ?? {};
   const warnings = health?.warnings ?? [];
-  const warnThreshold = health?.warn_threshold || 200;
-  const pendingVectors = health?.embedding_pending?.total || 0;
+  const pendingVectors = health?.embedding_pending?.total;
   const domains = health?.embedding_domains || {};
   const domainValue = (d?: { model?: string; dims?: number | null }) =>
     d?.model ? `${d.model}${d.dims ? ` (${t("dimsValue", { dims: d.dims })})` : ""}` : t("common:unavailable");
@@ -64,16 +63,16 @@ export function OverviewPanel() {
 
   return (
     <div className="space-y-4">
-      <nav aria-label={t("archive.browse")} className="grid gap-3 md:grid-cols-3">
+      <nav aria-label={t("archive.browse")} className="grid gap-2 md:grid-cols-3 md:gap-3">
         {([
           { tab: "conv", Icon: MessagesSquare, color: "bg-accent-subtle text-accent" },
           { tab: "ltm", Icon: LibraryBig, color: "bg-accent2-subtle text-accent2" },
           { tab: "daily", Icon: NotebookPen, color: "bg-ok-subtle text-ok" },
         ] as const).map(({ tab, Icon, color }) => (
-          <Link key={tab} to={`?tab=${tab}`} className="group flex min-w-0 items-center gap-3 rounded-xl border border-border bg-card p-4 shadow-sm transition-colors hover:border-accent/60 hover:bg-elevated">
-            <span className={`grid size-11 shrink-0 place-items-center rounded-xl ${color}`}><Icon size={21} /></span>
+          <Link key={tab} to={`?tab=${tab}`} className="group flex min-w-0 items-center gap-3 rounded-xl border border-border bg-card px-3 py-2 shadow-sm md:p-4 transition-colors hover:border-accent/60 hover:bg-elevated">
+            <span className={`grid size-9 shrink-0 place-items-center rounded-xl md:size-11 ${color}`}><Icon size={21} /></span>
             <div className="min-w-0 flex-1"><span className="font-semibold text-heading">{t(`tabs.${tab}`)}</span>
-              <p className="mt-1 text-xs leading-relaxed text-muted">{t(`archive.shortcuts.${tab}`)}</p></div>
+              <p className="text-xs leading-relaxed md:mt-1 text-muted">{t(`archive.shortcuts.${tab}`)}</p></div>
             <ChevronRight size={16} className="shrink-0 text-muted group-hover:text-accent" />
           </Link>
         ))}
@@ -88,12 +87,7 @@ export function OverviewPanel() {
             <RefreshCw size={14} /> {t("rebuildVectors")}
           </Button>
         }>
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3 mb-4">
-            {Object.entries(typeCounts).map(([type, count]) => (
-              <StatCard key={type} label={type} value={String(count)}
-                variant={count >= warnThreshold ? "danger" : count >= warnThreshold * 0.7 ? "warn" : "default"} />
-            ))}
-          </div>
+          <MemoryDistribution counts={health.type_counts ?? {}} threshold={health.warn_threshold || 200} />
           {warnings.length > 0 && (
             <div className="space-y-2 mb-4">
               {warnings.map((w) => (
@@ -104,18 +98,18 @@ export function OverviewPanel() {
               ))}
             </div>
           )}
-          <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-            <StatCard label={t("embeddingText")} value={domainValue(domains.text)}
+          <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
+            <StatCard compact label={t("embeddingText")} value={domainValue(domains.text)}
               variant={domains.text?.available ? "ok" : domains.text?.model ? "warn" : "default"} />
-            <StatCard label={t("embeddingVision")} value={domainValue(domains.vision)}
+            <StatCard compact label={t("embeddingVision")} value={domainValue(domains.vision)}
               variant={domains.vision?.available ? "ok" : domains.vision?.model ? "warn" : "default"} />
-            <StatCard label={t("ftsSearch")} value={health.fts_available ? t("common:available") : t("common:unavailable")}
+            <StatCard compact label={t("ftsSearch")} value={health.fts_available ? t("common:available") : t("common:unavailable")}
               variant={health.fts_available ? "ok" : "default"} />
-            <StatCard label={t("fileIndex")} value={t("filesChunks", { files: health.files || 0, chunks: health.chunks || 0 })} />
-            <StatCard label={t("cache")} value={t("cacheEntries", { count: health.embedding_cache || 0 })} />
-            <StatCard label={t("pendingVectors")}
-              value={pendingVectors > 0 ? t("pendingVectorsCount", { count: pendingVectors }) : t("pendingVectorsSynced")}
-              variant={pendingVectors > 0 ? (health.embedding_available ? "default" : "warn") : "ok"} />
+            <StatCard compact label={t("fileIndex")} value={t("filesChunks", { files: health.files || 0, chunks: health.chunks || 0 })} />
+            <StatCard compact label={t("cache")} value={t("cacheEntries", { count: health.embedding_cache || 0 })} />
+            <StatCard compact label={t("pendingVectors")}
+              value={pendingVectors == null ? t("common:unavailable") : pendingVectors > 0 ? t("pendingVectorsCount", { count: pendingVectors }) : t("pendingVectorsSynced")}
+              variant={pendingVectors == null ? "default" : pendingVectors > 0 ? (health.embedding_available ? "default" : "warn") : "ok"} />
           </div>
         </Card>
       )}
@@ -128,12 +122,12 @@ export function OverviewPanel() {
         ) : undefined
       }>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-          <StatCard label={t("cogneeInstalled")} value={cogneeAvailability?.installed ? (cogneeAvailability.version || t("common:available")) : t("common:unavailable")}
+          <StatCard compact label={t("cogneeInstalled")} value={cogneeAvailability?.installed ? (cogneeAvailability.version || t("common:available")) : t("common:unavailable")}
             variant={cogneeAvailability?.installed ? "ok" : "default"} />
-          <StatCard label={t("cogneeReady")} value={cogneeAvailability?.ready ? t("common:available") : t("common:unavailable")}
+          <StatCard compact label={t("cogneeReady")} value={cogneeAvailability?.ready ? t("common:available") : t("common:unavailable")}
             variant={cogneeAvailability?.ready ? "ok" : "default"} />
-          <StatCard label={t("syncPending")} value={String(cogneeSync?.pending || 0)} />
-          <StatCard label={t("syncFailed")} value={String(cogneeSync?.failed || 0)}
+          <StatCard compact label={t("syncPending")} value={String(cogneeSync?.pending || 0)} />
+          <StatCard compact label={t("syncFailed")} value={String(cogneeSync?.failed || 0)}
             variant={(cogneeSync?.failed || 0) > 0 ? "danger" : "default"} />
         </div>
       </Card>}
@@ -163,7 +157,7 @@ export function OverviewPanel() {
         {indexStatus ? (
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
             {Object.entries(indexStatus).map(([k, v]) => (
-              <StatCard key={k} label={t(`indexLabels.${k}`, { defaultValue: k })} value={typeof v === "boolean" ? (v ? t("common:available") : t("common:unavailable")) : String(v)}
+              <StatCard compact key={k} label={t(`indexLabels.${k}`, { defaultValue: k })} value={typeof v === "boolean" ? (v ? t("common:available") : t("common:unavailable")) : String(v)}
                 variant={typeof v === "boolean" ? (v ? "ok" : "default") : undefined} />
             ))}
           </div>

@@ -15,7 +15,7 @@ import type {
   GraphPath,
   MemoryDocument, MemoryNavigationPage, MemorySource, RecallTestResult,
   MemoryFileInfo, NoteSnapshot,
-  MemoryHealth, MemoryIndexSyncResult,
+  MemoryHealth, MemoryIndexSyncResult, MemoryListItem, MemorySearchHit,
   ProbeStatus,
   UnifiedTag,
 } from "@/lib/types";
@@ -70,10 +70,12 @@ export const memoryApi = {
       api.delete(`/memory/ltm/${id}`, { params: { expected_version: expectedVersion }, errorFeedback: "local" }),
     clear: (memoryType?: string) => api.delete("/memory/ltm", { params: { memory_type: memoryType } }),
     stats: () => api.get("/memory/ltm/stats"),
-    search: (query: string, tags?: string, limit = 20) =>
-      api.get("/memory/ltm/search", { params: { query, tags, limit } }),
-    paginated: (page = 1, pageSize = 50, memoryType?: string) =>
-      api.get("/memory/ltm/paginated", { params: { page, page_size: pageSize, memory_type: memoryType } }),
+    search: (query: string, { signal, tags, limit = 20 }: { signal?: AbortSignal; tags?: string; limit?: number } = {}) =>
+      api.get<MemorySearchHit[]>("/memory/ltm/search", { params: { query, tags, limit }, signal, errorFeedback: "local" }),
+    paginated: (page = 1, pageSize = 50, memoryType?: string, signal?: AbortSignal) =>
+      api.get<{ items: MemoryListItem[]; total: number; pages: number }>("/memory/ltm/paginated", {
+        params: { page, page_size: pageSize, memory_type: memoryType }, signal, errorFeedback: "local",
+      }),
     merge: (ids: number[], content: string) =>
       api.post("/memory/ltm/merge", { ids, content }),
     evidence: (id: number, signal: "confirm" | "dispute") =>

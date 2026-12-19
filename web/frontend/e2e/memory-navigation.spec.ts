@@ -177,3 +177,40 @@ test("a tag opens its source on demand and distinguishes an unfinished index fro
   await source.getByRole("link", { name: "View long-term memory list" }).click();
   await expect(source).toHaveURL(/\/memory\?tab=ltm$/);
 });
+
+test("memory distribution opens a filtered page and only submitted drafts run a global search", async ({ page }) => {
+  const searches: string[] = [];
+  await page.route("**/api/memory/health", route => route.fulfill({ json: { total_memories: 51, type_counts: { semantic: 51 } } }));
+  await page.route("**/api/memory/ltm/paginated?*", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const content = `${params.get("memory_type")} page ${params.get("page")}`;
+    return route.fulfill({ json: { items: [{ id: 9, content, type: "semantic" }], pages: 2, total: 51 } });
+  });
+  await page.route("**/api/memory/ltm/search?*", route => {
+    const query = new URL(route.request().url()).searchParams.get("query") ?? "";
+    searches.push(query);
+    if (searches.length === 2) return route.fulfill({ status: 409, json: { detail: "Index unavailable" } });
+    return route.fulfill({ json: [{ id: "doc:12", source: "file", snippet: `Match for ${query}`, score: 0.8 }] });
+  });
+  await page.goto("/webui/memory");
+  await page.getByRole("link", { name: /Semantic.*51/ }).click();
+  await expect(page.getByRole("combobox", { name: "Memory type" })).toHaveValue("semantic");
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(page.getByText("semantic page 2")).toBeVisible();
+  const search = page.getByPlaceholder("Search memories...");
+  await search.fill("release");
+  await search.press("Enter");
+  await expect(page.getByText("Match for release", { exact: true })).toBeVisible();
+  await search.pressSequentially(" plan");
+  await search.dispatchEvent("compositionstart");
+  await search.press("Enter");
+  await search.dispatchEvent("compositionend");
+  await expect(page.getByText("Match for release", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Search all sources" }).click();
+  await expect(page.getByText("Index unavailable")).toBeVisible();
+  await page.getByRole("button", { name: "Retry" }).click();
+  await expect(page.getByText("Match for release plan")).toBeVisible();
+  await page.getByRole("button", { name: "Clear", exact: true }).click();
+  await expect(page.getByText("semantic page 2")).toBeVisible();
+  expect(searches).toEqual(["release", "release plan", "release plan"]);
+});

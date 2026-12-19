@@ -84,6 +84,7 @@ test("memory editing loads full text and refreshes operation history after savin
   await page.route("**/api/memory/**", async route => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/timeline")) return route.fulfill({ json: { items: submitted ? [{ id: 1, memory_id: 12, action: "update", actor: "web", detail: "Saved full memory", timestamp: 1700000000, data: {} }] : [], next_cursor: null, retention_days: 30 } });
+    if (path.endsWith("/search")) return route.fulfill({ json: [] });
     if (path.endsWith("/paginated")) return route.fulfill({ json: { items: [{ id: 12, type: "semantic", content: "Short preview", importance: 0.6, version: 7 }], total: 1, pages: 1 } });
     if (path.endsWith("/12")) {
       if (route.request().method() === "PUT") {
@@ -96,8 +97,17 @@ test("memory editing loads full text and refreshes operation history after savin
   });
   await page.goto("/webui/memory?tab=ltm");
   await page.getByRole("button", { name: "Edit", exact: true }).click();
-  await expect(page.getByRole("textbox", { name: "Memory content" })).toHaveValue(fullText);
+  const editor = page.getByRole("textbox", { name: "Memory content" });
+  await expect(editor).toHaveValue(fullText);
+  const draft = fullText + "Confirmed.";
+  await editor.fill(draft);
+  const search = page.getByPlaceholder("Search memories...");
+  await search.fill("other");
+  await search.press("Enter");
+  await expect(page.getByText("No memories", { exact: true })).toBeVisible();
+  await search.fill("");
+  await expect(editor).toHaveValue(draft);
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText("Saved full memory", { exact: true })).toBeVisible();
-  expect(submitted).toEqual(expect.objectContaining({ content: fullText, expected_version: 7 }));
+  expect(submitted).toEqual(expect.objectContaining({ content: draft, expected_version: 7 }));
 });

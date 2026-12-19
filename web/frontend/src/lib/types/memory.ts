@@ -476,6 +476,27 @@ export interface EntityProfile {
   conv_update_num: number;
 }
 
+export interface MemoryListItem {
+  id: string | number;
+  type: string;
+  content: string;
+  source: string;
+  importance: number;
+  tags: string[];
+  access_count: number;
+  version: number;
+}
+
+export interface MemorySearchHit {
+  id: string;
+  snippet: string;
+  source: string;
+  memory_type: string;
+  score: number;
+  tags: string[];
+  version?: number;
+}
+
 export interface MemoryRecord {
   id: number;
   content: string;

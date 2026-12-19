@@ -1,10 +1,11 @@
+import { memo } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { memoryApi } from "@/lib/api";
 import { apiErrorMessage } from "@/lib/api/client";
 import { Card } from "@/components/common/Card";
 
-export function MemoryTimeline({ memoryId = 0 }: { memoryId?: string | number }) {
+export const MemoryTimeline = memo(function MemoryTimeline({ memoryId = 0 }: { memoryId?: string | number }) {
   const { t } = useTranslation("memory");
   const query = useInfiniteQuery({
     queryKey: ["memoryTimeline", memoryId], initialPageParam: 0,
@@ -25,4 +26,4 @@ export function MemoryTimeline({ memoryId = 0 }: { memoryId?: string | number })
     </li>)}</ol>
     {query.hasNextPage && <button disabled={query.isFetchingNextPage} className="text-xs text-accent mt-3" onClick={() => query.fetchNextPage()}>{t("operationMore")}</button>}
   </Card>;
-}
+});
