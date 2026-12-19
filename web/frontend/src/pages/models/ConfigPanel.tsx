@@ -5,7 +5,7 @@ import { Plus, RefreshCw, Server, Trash2 } from "lucide-react";
 import { modelsApi, providersApi } from "@/lib/api";
 import type { ProviderConfig } from "@/lib/types";
 import { ListToolbar } from "@/components/common/ListToolbar";
-import { ResourceCard, ResourceDetail, ResourceGrid } from "@/components/common/ResourceDirectory";
+import { ResourceCard, ResourceDetail, PagedResourceGrid } from "@/components/common/ResourceDirectory";
 import { useDetailSelection } from "@/hooks/useDetailSelection";
 import { Button, EmptyState, ConfirmDialog, toast } from "@/components/ui";
 import { AsyncState, PageSkeleton, QueryError } from "@/components/common/AsyncState";
@@ -18,6 +18,7 @@ export function ConfigPanel() {
   const qc = useQueryClient();
   const detail = useDetailSelection("provider");
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
   const [showNewProvider, setShowNewProvider] = useState(false);
   const [deleting, setDeleting] = useState<ProviderConfig | null>(null);
 
@@ -57,15 +58,16 @@ export function ConfigPanel() {
         backLabel={t("providersAndModels")} onBack={detail.close}>
         {provider ? <ProviderDetail provider={provider} /> : <EmptyState title={t("common:noMatches")} />}
       </ResourceDetail> : <>
-        <ListToolbar search={search} onSearch={setSearch} count={matches.length}>
+        <ListToolbar search={search} onSearch={value => { setSearch(value); setPage(1); }} count={matches.length}>
           <Button size="sm" variant="ghost" loading={reloadMut.isPending} onClick={() => reloadMut.mutate()} title={t("reloadFromDiskHint")}>
             <RefreshCw size={15} />{t("reloadFromDisk")}</Button>
           <Button size="sm" variant="primary" onClick={() => setShowNewProvider(true)}><Plus size={15} />{t("addProvider")}</Button>
         </ListToolbar>
-        <ResourceGrid>{matches.map(p => <ResourceCard key={p.id} id={p.id} title={p.name || p.id} description={p.api_type}
+        <PagedResourceGrid items={matches} page={page} onPage={setPage}>{p => <ResourceCard key={p.id} id={p.id} title={p.name || p.id} description={p.api_type}
           icon={Server} onOpen={() => detail.open(p.id)} meta={t("nModels", { count: p.model_count })}
-          actions={<Button size="icon" variant="ghost" title={t("deleteProvider")} onClick={() => setDeleting(p)}><Trash2 size={14} /></Button>} />)}</ResourceGrid>
-        {!matches.length && <EmptyState icon={Server} title={t(keyword ? "common:noMatches" : "noProviders")} />}
+          actions={<Button size="icon" variant="ghost" title={t("deleteProvider")} onClick={() => setDeleting(p)}><Trash2 size={14} /></Button>} />}</PagedResourceGrid>
+        {!matches.length && <EmptyState icon={Server} title={t(keyword ? "common:noMatches" : "noProviders")}
+          description={!keyword && t("firstProviderHint")} />}
       </>}
     </AsyncState>
     {showNewProvider && <Suspense fallback={<PageSkeleton />}><ProviderForm onClose={() => setShowNewProvider(false)} /></Suspense>}

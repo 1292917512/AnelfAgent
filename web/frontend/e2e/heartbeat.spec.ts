@@ -163,3 +163,29 @@ test("schedule cards keep frequency edits across the directory and submit the or
   await expect(save).toBeDisabled();
   expect(patch?.task_schedules).toEqual([{ task_name: task.name, mode: "manual" }]);
 });
+
+test("large task directories keep the current page and focus after reading a result", async ({ page }) => {
+  const entries = Array.from({ length: 48 }, (_, index) => ({ ...task, name: "batch-" + index, display_name: "Batch " + index }));
+  await page.route("**/api/config/tasks", route => route.fulfill({ json: [...entries, task] }));
+  await page.goto("/webui/tasks");
+  const cards = page.locator(".resource-card");
+  await expect(cards).toHaveCount(24);
+  const next = page.getByRole("button", { name: "Next", exact: true });
+  await next.click();
+  await expect(cards.first()).toContainText("Batch 24");
+  await next.click();
+  const review = page.getByRole("button", { name: /Daily review Summarize/ });
+  await review.click();
+  await expect(page.locator(".resource-detail")).toBeVisible();
+  await page.goBack();
+  await expect(review).toBeFocused();
+  const input = page.getByRole("searchbox");
+  await input.fill("batch");
+  await expect(cards.first()).toContainText("Batch 0");
+  await input.fill("batch-45");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toContainText("Batch 45");
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await expect(input).toBeFocused();
+  await expect(cards).toHaveCount(24);
+});

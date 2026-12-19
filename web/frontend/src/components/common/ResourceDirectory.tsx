@@ -1,10 +1,21 @@
 import { Suspense, useLayoutEffect, useRef, type ReactNode } from "react";
 import { ArrowLeft, ChevronRight, type LucideIcon } from "lucide-react";
 import { PageSkeleton } from "./AsyncState";
+import { PagedList } from "./PagedList";
 import "@/styles/resource-directory.css";
 
 export function ResourceGrid({ children }: { children: ReactNode }) {
   return <div className="resource-grid">{children}</div>;
+}
+
+export function PagedResourceGrid<T>({ items, page, onPage, children }: {
+  items: readonly T[]; page: number; onPage: (page: number) => void; children: (item: T) => ReactNode;
+}) {
+  return (
+    <PagedList items={items} page={page} onPage={onPage} pageSize={24}>
+      {visible => <ResourceGrid>{visible.map(children)}</ResourceGrid>}
+    </PagedList>
+  );
 }
 
 export function ResourceCard({ id, title, description, meta, icon: Icon, onOpen, actions }: {

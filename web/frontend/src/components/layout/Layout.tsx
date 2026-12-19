@@ -38,7 +38,7 @@ export function Layout() {
       <div className="app-frame flex min-w-0 flex-1 flex-col">
         <Header />
         <ModelSetupGuide />
-        <main id="main-content" tabIndex={-1} className={cn("min-h-0 flex-1 outline-none", route?.workspace ? "overflow-hidden" : "page-scroll overflow-y-auto overscroll-contain px-4 py-6 md:px-8 md:py-8")}>
+        <main id="main-content" tabIndex={-1} className={cn("min-h-0 flex-1 outline-none", route?.workspace ? "overflow-hidden" : "page-scroll overflow-y-auto overscroll-contain px-4 py-4 md:px-8 md:py-6")}>
           <Outlet />
         </main>
         <MobileNav />

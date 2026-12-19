@@ -4,9 +4,9 @@ import { useTranslation } from "react-i18next";
 import { Play, Trash2, Pencil, Plus, ListChecks } from "lucide-react";
 import { tasksApi } from "@/lib/api";
 import type { TaskConfig } from "@/lib/types";
-import { ResourceCard, ResourceGrid, ResourceDetail } from "@/components/common/ResourceDirectory";
+import { ResourceCard, PagedResourceGrid, ResourceDetail } from "@/components/common/ResourceDirectory";
 import { useDetailSelection } from "@/hooks/useDetailSelection";
-import { Button, ConfirmDialog, Select } from "@/components/ui";
+import { Button, ConfirmDialog, EmptyState, Select } from "@/components/ui";
 import { ListToolbar } from "@/components/common/ListToolbar";
 import { AsyncState, PageSkeleton, QueryError } from "@/components/common/AsyncState";
 import { taskIdentity } from "./task-identity";
@@ -19,6 +19,7 @@ export function TasksPanel() {
   const { t } = useTranslation(["appconfig", "common"]);
   const client = useQueryClient();
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
   const [status, setStatus] = useState("all");
   const [editor, setEditor] = useState<{ task: TaskConfig | null } | null>(null);
   const detail = useDetailSelection("task");
@@ -43,8 +44,8 @@ export function TasksPanel() {
     <Button size="icon" variant="ghost" title={t("common:delete")} onClick={() => { remove.reset(); setDeleting(task); }}><Trash2 size={14} /></Button>
   </>;
   return <div className="space-y-4">
-    {!detail.selected && <ListToolbar search={search} onSearch={setSearch} count={tasks.data ? matches.length : undefined}>
-      <Select aria-label={t("common:status")} value={status} onChange={(event) => setStatus(event.target.value)}>
+    {!detail.selected && <ListToolbar search={search} onSearch={value => { setSearch(value); setPage(1); }} count={tasks.data ? matches.length : undefined}>
+      <Select aria-label={t("common:status")} value={status} onChange={event => { setStatus(event.target.value); setPage(1); }}>
         <option value="all">{t("common:all")}</option><option value="enabled">{t("tasks.enableTask")}</option><option value="disabled">{t("tasks.disabled")}</option>
       </Select>
       <Button variant="primary" onClick={() => setEditor({ task: null })}><Plus size={15} />{t("tasks.addTask")}</Button>
@@ -59,11 +60,11 @@ export function TasksPanel() {
           <TaskDetail task={selected} /><TaskHistoryList name={selected.name} t={t} />
         </div>}
       </ResourceDetail> : <>
-        {!matches.length && <p className="py-12 text-center text-muted">{t(needle || status !== "all" ? "common:noMatches" : "tasks.empty")}</p>}
-        <ResourceGrid>{matches.map(task => <ResourceCard key={taskIdentity(task)} id={taskIdentity(task)} icon={ListChecks}
+        {!matches.length && <EmptyState icon={ListChecks} title={t(needle || status !== "all" ? "common:noMatches" : "tasks.empty")} />}
+        <PagedResourceGrid items={matches} page={page} onPage={setPage}>{task => <ResourceCard key={taskIdentity(task)} id={taskIdentity(task)} icon={ListChecks}
           title={task.display_name || task.name} description={task.description} onOpen={() => detail.open(taskIdentity(task))}
           meta={<><span>{[task.folder, task.name].filter(Boolean).join("/")}{!task.enabled && " · " + t("tasks.disabled")}</span>
-            {task.last_run && <LastRunLine lastRun={task.last_run} t={t} />}</>} actions={actions(task)} />)}</ResourceGrid>
+            {task.last_run && <LastRunLine lastRun={task.last_run} t={t} />}</>} actions={actions(task)} />}</PagedResourceGrid>
       </>}
     </AsyncState>
     {editor && <Suspense fallback={<PageSkeleton />}><TaskEditor task={editor.task} onClose={saved => {
