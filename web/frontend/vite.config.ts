@@ -1,4 +1,5 @@
 import { defineConfig, normalizePath, type Plugin } from "vite";
+import { pageLocales } from "./src/i18n/page-locales";
 import react from "@vitejs/plugin-react-swc";
 import tailwindcss from "@tailwindcss/postcss";
 import path from "path";
@@ -133,7 +134,8 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const file = normalizePath(id);
-          const locale = file.match(/\/locales\/(zh|en)(?:\/[^/]+)?\.json$/);
+          const locale = file.match(/\/locales\/(zh|en)(?:\/([^/]+))?\.json$/);
+          if (locale?.[2] && file.includes("/web/frontend/src/i18n/") && pageLocales.has(locale[2])) return "pages-" + locale[1];
           if (locale && !file.endsWith("/common.json") && (file.includes("/web/frontend/src/i18n/") || file.includes("/entities/"))) return `locales-${locale[1]}`;
           if (/\/(?:entities\/[^/]+\/panels|channels\/[^/]+\/frontend)\/contributions\.ts$/.test(file)) return "module-manifests";
           for (const [chunk, packages] of Object.entries(vendorChunks)) {

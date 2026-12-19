@@ -414,6 +414,7 @@ test("language chunks preserve cold reload, module names and repeated switching"
   await page.getByRole("button", { name: "English", exact: true }).click();
   await expect(page.getByRole("button", { name: "Appearance & language", exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
+  await expect(page.getByRole("heading", { name: "Configuration", exact: true })).toBeVisible();
   await expect(page.getByRole("switch")).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: "Bot token" })).toBeVisible();
   expect(errors).toEqual([]);

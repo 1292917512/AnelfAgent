@@ -2,11 +2,16 @@ import i18n, { type BackendModule, type ResourceLanguage } from "i18next";
 import { initReactI18next } from "react-i18next";
 import LanguageDetector from "i18next-browser-languagedetector";
 import { entityLocaleNamespaces, loadEntityLocale } from "@/lib/entity-plugin-locales";
+import { pageLocales } from "./page-locales";
 import zhCommon from "./locales/zh/common.json";
 import enCommon from "./locales/en/common.json";
 
 const modules = import.meta.glob<{ default: ResourceLanguage }>(["./locales/*/*.json", "!./locales/*/common.json"]);
-const namespaces = [...new Set(["common", ...Object.keys(modules).map((path) => path.split("/").pop()!.slice(0, -5)), ...entityLocaleNamespaces])];
+const namespaces = new Set(["common", ...entityLocaleNamespaces]);
+for (const path of Object.keys(modules)) {
+  const name = path.split("/").pop()!.slice(0, -5);
+  if (!pageLocales.has(name)) namespaces.add(name);
+}
 
 /** Vite 资源经 i18next 后端协议加载，语言切换沿用其等待、回退与并发协调。 */
 const backend: BackendModule = {
@@ -32,7 +37,7 @@ export const i18nReady = new Promise<void>((resolve, reject) => {
     resources: { zh: { common: zhCommon }, en: { common: enCommon } },
     partialBundledLanguages: true,
     fallbackLng: "zh", supportedLngs: ["zh", "en"], load: "languageOnly",
-    defaultNS: "common", ns: namespaces,
+    defaultNS: "common", ns: [...namespaces],
     interpolation: { escapeValue: false },
     detection: { order: ["localStorage"], caches: ["localStorage"] },
   }, (error: unknown) => { if (error) reject(error); else resolve(); });

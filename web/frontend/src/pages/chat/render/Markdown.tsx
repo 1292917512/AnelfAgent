@@ -1,6 +1,5 @@
-import { Children, createElement, isValidElement, memo, useEffect, useMemo, useState, type ReactNode } from "react";
-import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { Children, createElement, isValidElement, lazy, memo, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
+import type { Components, ExtraProps } from "react-markdown";
 import { Check, Copy, ExternalLink, Link2 } from "lucide-react";
 import { useLightbox } from "./Lightbox";
 import { highlightCode } from "@/lib/shiki";
@@ -9,6 +8,15 @@ import { useInViewport } from "@/lib/useInViewport";
 import { resolveDocumentReference } from "@/lib/file-reference";
 import type { WorkspaceFileRef } from "@/lib/workspace-file";
 import { FileReferenceLink } from "./FileReferenceLink";
+
+const MarkdownDocument = lazy(() => import("./MarkdownDocument"));
+
+/** 仅放行无标记的单行段落。链接、转义、缩进、列表及结构化标签都交给 GFM。 */
+function plainParagraphs(content: string): string[] | null {
+  const paragraphs = content.split("\n\n");
+  return paragraphs.every((line) => /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ,.!?，。！？：；、（）…“”‘’]*$/u.test(line)
+    && !/^\d{1,9}\.|www\./i.test(line)) ? paragraphs : null;
+}
 
 /** 从 URL 提取域名（失败返回空串） */
 function domainOf(href: string): string {
@@ -123,6 +131,7 @@ interface MarkdownProps {
 /** 统一 Markdown 渲染：GFM + 代码高亮 + 链接卡片 + 图片灯箱（memo：content 稳定时不重解析） */
 export const Markdown = memo(function Markdown({ content, renderText, fileBase, live = false }: MarkdownProps) {
   const { lightbox, openLightbox } = useLightbox();
+  const paragraphs = useMemo(() => plainParagraphs(content), [content]);
   const components = useMemo<Components>(() => {
     const text = (children: ReactNode) => renderText
       ? Children.map(children, (child) => typeof child === "string" ? renderText(child) : child)
@@ -173,12 +182,10 @@ export const Markdown = memo(function Markdown({ content, renderText, fileBase, 
         [&_:not(pre)>code]:bg-elevated [&_:not(pre)>code]:px-1 [&_:not(pre)>code]:py-0.5 [&_:not(pre)>code]:rounded
         [&_hr]:border-border [&_img]:rounded-md [&_img]:max-w-full"
     >
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={components}
-      >
-        {content}
-      </ReactMarkdown>
+      {paragraphs ? paragraphs.map((line, index) => <p key={index}>{renderText ? renderText(line) : line}</p>) :
+        <Suspense fallback={<p className="whitespace-pre-wrap">{content}</p>}>
+          <MarkdownDocument components={components} content={content} />
+        </Suspense>}
       {lightbox}
     </div>
   );

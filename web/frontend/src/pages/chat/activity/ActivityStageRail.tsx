@@ -1,20 +1,35 @@
 import { PopoverContent } from "@/components/ui/PopoverContent";
-import { useEffect, useMemo, useState, type RefObject } from "react";
+import { memo, useEffect, useMemo, useState, type RefObject } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { useTranslation } from "react-i18next";
 import type { ActivitySegment } from "./activity-stream";
 import { activityStages, type ActivityStage } from "./activity-stages";
 
-function StageMarker({ stage, active, navigate }: { stage: ActivityStage; active: boolean; navigate: () => void }) {
+interface StageNavigation {
+  scroll: RefObject<HTMLDivElement>;
+  onNavigate: () => void;
+}
+
+const StageMarker = memo(function StageMarker({ active, scroll, onNavigate, setActive, ...stage }:
+  Omit<ActivityStage, "entryIds"> & StageNavigation & { active: boolean; setActive: (id: string) => void }) {
   const { t } = useTranslation("workbench");
   const [open, setOpen] = useState(false);
+  function navigate() {
+    setOpen(false);
+    const root = scroll.current;
+    const element = root?.querySelector<HTMLElement>(`[data-activity-run="${CSS.escape(stage.runId)}"] [data-activity-entry="${CSS.escape(stage.entryId)}"]`);
+    if (!root || !element) return;
+    onNavigate();
+    setActive(stage.id);
+    root.scrollTo({ top: root.scrollTop + element.getBoundingClientRect().top - root.getBoundingClientRect().top - 12, behavior: "auto" });
+  }
   const label = `${t(`activity.stages.${stage.kind}`)} · ${stage.preview || stage.title}`;
   return <Popover.Root open={open} onOpenChange={setOpen}>
     <Popover.Anchor asChild><button type="button" className="activity-stage-marker" aria-label={label}
       aria-current={active ? "step" : undefined} data-running={stage.running} data-failed={stage.failed}
       onPointerEnter={(event) => { if (event.pointerType === "mouse") setOpen(true); }}
       onPointerLeave={() => setOpen(false)} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}
-      onClick={() => { setOpen(false); navigate(); }}><span /></button></Popover.Anchor>
+      onClick={navigate}><span /></button></Popover.Anchor>
     <PopoverContent side="right" sideOffset={6} collisionPadding={12}
       className="activity-stage-preview" aria-label={label} onOpenAutoFocus={(event) => event.preventDefault()} onCloseAutoFocus={(event) => event.preventDefault()}
       onPointerEnter={() => setOpen(true)} onPointerLeave={() => setOpen(false)}>
@@ -22,10 +37,10 @@ function StageMarker({ stage, active, navigate }: { stage: ActivityStage; active
       <p>{stage.title}</p><small>{stage.preview}</small>
     </PopoverContent>
   </Popover.Root>;
-}
+});
 
 /** 阶段定位暂停自动跟随；悬停只读轻量预览，不挂载工具或 Markdown 详情。 */
-export function ActivityStageRail({ segments, scroll, onNavigate }: { segments: ActivitySegment[]; scroll: RefObject<HTMLDivElement>; onNavigate: () => void }) {
+export function ActivityStageRail({ segments, scroll, onNavigate }: { segments: ActivitySegment[] } & StageNavigation) {
   const { t } = useTranslation("workbench");
   const stages = useMemo(() => activityStages(segments), [segments]);
   const [active, setActive] = useState("");
@@ -52,12 +67,7 @@ export function ActivityStageRail({ segments, scroll, onNavigate }: { segments: 
   }, [scroll, signature]);
   if (!stages.length) return null;
   return <nav className="activity-stage-rail" aria-label={t("activity.stages.title")}>
-    {stages.map((stage) => <StageMarker key={stage.id} stage={stage} active={active === stage.id} navigate={() => {
-      const root = scroll.current;
-      const element = root?.querySelector<HTMLElement>(`[data-activity-run="${CSS.escape(stage.runId)}"] [data-activity-entry="${CSS.escape(stage.entryId)}"]`);
-      if (!root || !element) return;
-      onNavigate(); setActive(stage.id);
-      root.scrollTo({ top: root.scrollTop + element.getBoundingClientRect().top - root.getBoundingClientRect().top - 12, behavior: "auto" });
-    }} />)}
+    {stages.map(({ entryIds: _ids, ...stage }) =>
+      <StageMarker key={stage.id} {...stage} active={active === stage.id} scroll={scroll} onNavigate={onNavigate} setActive={setActive} />)}
   </nav>;
 }

@@ -13,6 +13,20 @@ export interface PluginLocales {
 }
 
 export function registerPluginI18n(ns: string, locales: PluginLocales): void {
-  i18n.addResourceBundle("zh", ns, locales.zh, true, true);
-  i18n.addResourceBundle("en", ns, locales.en, true, true);
+  for (const language of ["zh", "en"] as const) {
+    const merge = () => {
+      i18n.addResourceBundle(language, ns, locales[language], true, true);
+    };
+    if (!i18n.options.ns?.includes(ns) || i18n.hasResourceBundle(language, ns)) {
+      merge();
+      continue;
+    }
+    // 提前写入部分字段会让 i18next 跳过该语言整份核心文案。
+    const afterLoad = () => {
+      if (!i18n.hasResourceBundle(language, ns)) return;
+      i18n.off("languageChanged", afterLoad);
+      merge();
+    };
+    i18n.on("languageChanged", afterLoad);
+  }
 }

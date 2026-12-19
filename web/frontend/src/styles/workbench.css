@@ -15,8 +15,8 @@
 .chat-tab { border-color: transparent; border-radius: 9px; min-height: 32px; }
 .conversation-body { padding: 0 24px 20px; }
 .message-list { padding-block: 24px; scrollbar-gutter: stable; }
-.message-list > * { max-width: 860px; margin-inline: auto; }
-.message-list > * + * { margin-top: 20px; }
+.message-items { display: flow-root; min-height: 100%; width: 100%; max-width: 860px; margin-inline: auto; }
+.message-items > * + * { margin-top: 20px; }
 .conversation-fold {
   display: flex;
   flex-wrap: wrap;
@@ -88,9 +88,10 @@
 .composer-tools > :is(button, .app-button):not(.composer-model) { flex-shrink: 0; }
 .composer-model { min-width: 0; max-width: 180px; gap: 5px; padding-inline: 6px; background: transparent; border-color: transparent; }
 .composer-submit { margin-inline-start: auto; }
+.message-items:has(> .conversation-welcome) { display: flex; flex-direction: column; }
 .conversation-welcome {
   display: flex;
-  min-height: 100%;
+  flex: 1;
   flex-direction: column;
   align-items: center;
   justify-content: center;
@@ -153,7 +154,7 @@
   .panel-close { width: 44px; height: 44px; }
   .conversation-body { padding-inline: 12px; padding-bottom: 10px; }
   .message-list { padding-block: 18px; }
-  .message-list > * + * { margin-top: 18px; }
+  .message-items > * + * { margin-top: 18px; }
   .message-content.is-user { max-width: 94%; }
   .chat-tabs button { min-height: 36px; min-width: 32px; }
   .editor-tabs button { min-height: 40px; min-width: 36px; }

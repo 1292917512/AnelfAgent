@@ -41,6 +41,7 @@ export function MessageList() {
   const wasExpanded = useRef(expanded);
   const loadEarlier = useChatStore((s) => s.loadEarlier);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const initialLoad = useRef(true);
   // 滚动锚定：prepend 更早历史时保持视口位置不跳动
   const prevFirstKey = useRef<string | null>(null);
@@ -99,6 +100,7 @@ export function MessageList() {
       if (nearBottomRef.current && !initialLoad.current && !prependAnchor.current) el.scrollTop = el.scrollHeight;
     });
     observer?.observe(el);
+    if (contentRef.current) observer?.observe(contentRef.current);
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       observer?.disconnect();
@@ -155,51 +157,53 @@ export function MessageList() {
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div ref={scrollRef} style={{ overflowAnchor: expanded ? "auto" : "none" }} className="message-list flex-1 overflow-y-auto overscroll-contain min-h-0">
-        <HistoryStatus />
-        {!sseConnected && (
-          <div className="flex justify-center" data-testid="sse-reconnect-banner">
-            <div className="inline-flex items-center gap-1.5 text-[11px] text-warn rounded-full bg-warn-subtle px-3 py-1">
-              <Loader2 size={11} className="animate-spin" />
-              {t("stream.connectionLost")}
+        <div ref={contentRef} className="message-items">
+          <HistoryStatus />
+          {!sseConnected && (
+            <div className="flex justify-center" data-testid="sse-reconnect-banner">
+              <div className="inline-flex items-center gap-1.5 text-[11px] text-warn rounded-full bg-warn-subtle px-3 py-1">
+                <Loader2 size={11} className="animate-spin" />
+                {t("stream.connectionLost")}
+              </div>
             </div>
-          </div>
-        )}
-        {hasMore && (
-          <div className="flex justify-center">
-            <button
-              onClick={() => void loadPrevious()}
-              disabled={loadingEarlier}
-              className="inline-flex items-center gap-1.5 text-[11px] text-muted hover:text-foreground transition-colors disabled:opacity-50 rounded-full bg-elevated px-3 py-1"
-            >
-              {loadingEarlier && <Loader2 size={11} className="animate-spin" />}
-              {t("loadEarlier")}
-            </button>
-          </div>
-        )}
-        {historyLoaded && timeline.length === 0 && (
-          <div className="conversation-welcome">
-            <MessagesSquare size={26} strokeWidth={1.6} className="text-accent" aria-hidden="true" />
-            <h3>{t("welcomeTitle")}</h3>
-            <p>{t("startConversation")}</p>
-            <div className="welcome-actions">
-              <button type="button" onClick={() => useWorkbenchStore.getState().showSurface("files")}><FolderOpen size={16} />{t("welcomeFiles")}</button>
-              <button type="button" onClick={() => useWorkbenchStore.getState().setActiveTab("tasks")}><ListChecks size={16} />{t("welcomeTasks")}</button>
+          )}
+          {hasMore && (
+            <div className="flex justify-center">
+              <button
+                onClick={() => void loadPrevious()}
+                disabled={loadingEarlier}
+                className="inline-flex items-center gap-1.5 text-[11px] text-muted hover:text-foreground transition-colors disabled:opacity-50 rounded-full bg-elevated px-3 py-1"
+              >
+                {loadingEarlier && <Loader2 size={11} className="animate-spin" />}
+                {t("loadEarlier")}
+              </button>
             </div>
-          </div>
-        )}
-        {timeline.map((entry) => {
-          if (entry.kind === "fold") {
-            return <FoldChip key={entry.key} fold={entry.data.fold} messages={entry.data.messages} />;
-          }
-          return (
-            <MessageRow
-              key={entry.key}
-              msg={entry.data}
-              foldPivot={entry.data.id != null && foldIndex.pivots.has(entry.data.id)}
-            />
-          );
-        })}
-        <ActivityRow />
+          )}
+          {historyLoaded && timeline.length === 0 && (
+            <div className="conversation-welcome">
+              <MessagesSquare size={26} strokeWidth={1.6} className="text-accent" aria-hidden="true" />
+              <h3>{t("welcomeTitle")}</h3>
+              <p>{t("startConversation")}</p>
+              <div className="welcome-actions">
+                <button type="button" onClick={() => useWorkbenchStore.getState().showSurface("files")}><FolderOpen size={16} />{t("welcomeFiles")}</button>
+                <button type="button" onClick={() => useWorkbenchStore.getState().setActiveTab("tasks")}><ListChecks size={16} />{t("welcomeTasks")}</button>
+              </div>
+            </div>
+          )}
+          {timeline.map((entry) => {
+            if (entry.kind === "fold") {
+              return <FoldChip key={entry.key} fold={entry.data.fold} messages={entry.data.messages} />;
+            }
+            return (
+              <MessageRow
+                key={entry.key}
+                msg={entry.data}
+                foldPivot={entry.data.id != null && foldIndex.pivots.has(entry.data.id)}
+              />
+            );
+          })}
+          <ActivityRow />
+        </div>
       </div>
     {expanded && <button type="button" onClick={showLatest} className="absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-2 text-xs text-accent shadow-md"><ArrowDown size={13} />{t("showLatest")}</button>}
     </div>

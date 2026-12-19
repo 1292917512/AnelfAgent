@@ -19,7 +19,7 @@ it("requires a review basis and submits the revision that was displayed", async 
   const user = userEvent.setup();
   const view = render(<RelationFormModal open edge={edge} onSubmit={onSubmit} onClose={onClose} />);
   try {
-    await user.selectOptions(screen.getByRole("combobox"), "verified");
+    await user.selectOptions(await screen.findByRole("combobox"), "verified");
     const submit = screen.getByRole("button", { name: "确定" });
     await user.click(submit);
     expect(onSubmit).not.toHaveBeenCalled();

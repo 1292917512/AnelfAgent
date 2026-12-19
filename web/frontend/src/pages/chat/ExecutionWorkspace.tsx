@@ -66,7 +66,8 @@ function ActivityFeed({ epoch, runs, clearing, onClear }: { epoch: string; runs:
   const visibleRuns = useMemo(() => (selectedFamily?.runs ?? page?.runs ?? []).filter((run) => run.kind !== "hook" || !page?.runs.some((parent) => parent.entries.some((entry) => entry.kind === "hook" && entry.activity_ids?.includes(run.id)))), [selectedFamily, page]);
   const segments = useMemo(() => currentPage ? activitySegments(visibleRuns,
     Object.entries(expanded).filter(([, value]) => value.current && value.open).map(([id]) => id)) : [], [visibleRuns, currentPage, expanded]);
-  const pinPage = useCallback(() => { if (page) setSelected(page.id); }, [page]);
+  const pageId = page?.id;
+  const pinPage = useCallback(() => { if (pageId) setSelected(pageId); }, [pageId]);
   const releasePage = useCallback(() => setSelected(null), []);
   const { scroll, content, following, pause: pauseFollowing, resume, handlers } = useActivityFollow(`${page?.id}:${family}:${Math.max(0, ...visibleRuns.map((run) => run.revision))}`, pinPage, currentPage, initial.position,
     (position) => useActivityViewStore.getState().save(epoch, { ...view.current,
