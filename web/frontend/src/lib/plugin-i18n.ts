@@ -13,11 +13,13 @@ export interface PluginLocales {
 }
 
 export function registerPluginI18n(ns: string, locales: PluginLocales): void {
+  // addResourceBundle 会注册命名空间，两种语言必须使用写入前的同一个判断。
+  const extendsNamespace = i18n.options.ns?.includes(ns);
   for (const language of ["zh", "en"] as const) {
     const merge = () => {
       i18n.addResourceBundle(language, ns, locales[language], true, true);
     };
-    if (!i18n.options.ns?.includes(ns) || i18n.hasResourceBundle(language, ns)) {
+    if (!extendsNamespace || i18n.hasResourceBundle(language, ns)) {
       merge();
       continue;
     }
