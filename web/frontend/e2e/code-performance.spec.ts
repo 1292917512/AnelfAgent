@@ -25,7 +25,11 @@ test("code-heavy history rendering metrics", async ({ page, context }, info) => 
   await openWebChat(page);
   await expect(page.locator(".message-list [data-message-key]")).toHaveCount(40);
   const readyMs = Date.now() - start;
-  await expect(page.locator(".message-list .shiki").last()).toBeAttached({ timeout: 20000 });
+  const latest = page.locator(".message-list [data-message-key]").last();
+  await expect(latest.locator(".shiki")).toBeAttached({ timeout: 20000 });
+  const highlightMs = Date.now() - start;
+  await expect(latest.locator(".shiki")).toContainText("result_119");
+  expect(await latest.evaluate(row => row.scrollWidth <= row.clientWidth + 1)).toBe(true);
   await page.waitForTimeout(5000);
   await expect(page.locator(".message-list .shiki").last()).toBeInViewport();
   await cdp.send("HeapProfiler.collectGarbage");
@@ -36,7 +40,7 @@ test("code-heavy history rendering metrics", async ({ page, context }, info) => 
     longTasks: Reflect.get(window, "renderTasks") as number[],
     frames: Reflect.get(window, "renderFrames") as number[],
   }));
-  const report = { readyMs, heapMiB: heap.usedSize / 1024 / 1024, ...dom,
+  const report = { readyMs, highlightMs, heapMiB: heap.usedSize / 1024 / 1024, ...dom,
     highlighted: await page.locator(".message-list .shiki").count(),
     taskSeconds: metrics.metrics.find((m) => m.name === "TaskDuration")?.value ?? 0,
     longTasks: timing.longTasks.length, longestTaskMs: Math.max(0, ...timing.longTasks),

@@ -18,6 +18,14 @@ function plainParagraphs(content: string): string[] | null {
     && !/^\d{1,9}\.|www\./i.test(line)) ? paragraphs : null;
 }
 
+/** GFM 加载时按源码换行展示围栏代码，避免先对整页代码做段落折行。 */
+function MarkdownFallback({ content }: { content: string }) {
+  const fenced = content.includes("```") || content.includes("~~~");
+  return <p className={fenced ? "overflow-x-auto whitespace-pre font-mono text-[12.5px] leading-[1.6]" : "whitespace-pre-wrap"}>
+    {content}
+  </p>;
+}
+
 /** 从 URL 提取域名（失败返回空串） */
 function domainOf(href: string): string {
   try {
@@ -183,7 +191,7 @@ export const Markdown = memo(function Markdown({ content, renderText, fileBase, 
         [&_hr]:border-border [&_img]:rounded-md [&_img]:max-w-full"
     >
       {paragraphs ? paragraphs.map((line, index) => <p key={index}>{renderText ? renderText(line) : line}</p>) :
-        <Suspense fallback={<p className="whitespace-pre-wrap">{content}</p>}>
+        <Suspense fallback={<MarkdownFallback content={content} />}>
           <MarkdownDocument components={components} content={content} />
         </Suspense>}
       {lightbox}
