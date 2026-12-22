@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from wf_helpers import FakeDelegationManager, make_stub_mind
 
 from core.path import ConfigPaths
 
 
+@pytest.fixture()
+def workflow_db_path(tmp_path: Path) -> str:
+    return str(tmp_path / "workflow.sqlite3")
+
+
 @pytest.fixture(autouse=True)
-def _isolate_workflow_paths(tmp_path, monkeypatch: pytest.MonkeyPatch):
+def _isolate_workflow_paths(tmp_path: Path, workflow_db_path: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """隔离工作流库与委托日志目录（ConfigPaths 解析真实目录，须显式重定向）。"""
-    monkeypatch.setattr(ConfigPaths, "WORKFLOW_DB", str(tmp_path / "workflow.sqlite3"))
+    monkeypatch.setattr(ConfigPaths, "WORKFLOW_DB", workflow_db_path)
     monkeypatch.setattr(ConfigPaths, "DELEGATION_DIR", str(tmp_path / "delegations"))
-    yield
 
 
 @pytest.fixture()

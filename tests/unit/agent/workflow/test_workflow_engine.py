@@ -476,6 +476,11 @@ class TestFailure:
 
 
 class TestGate:
+    @pytest.fixture()
+    def workflow_db_path(self) -> str:
+        """门控验证同一连接内的状态转换，跨连接恢复与持久性另用文件库验证。"""
+        return ":memory:"
+
     @pytest.mark.parametrize("result,field,expected,passed", [
         ('{}', 'value', None, False),
         ('{"value":null}', 'value', None, True),
