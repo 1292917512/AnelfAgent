@@ -63,7 +63,7 @@ from agent.workflow.spec import (
     spec_hash,
     topo_layers,
 )
-from agent.workflow.tool_receipts import await_tool_receipt, with_permission_notice
+from agent.workflow.tool_receipts import await_tool_receipt, step_receipt, with_permission_notice
 from core.config import get_config_bool, get_config_int, register_configs_safe
 from core.conversation_scope import bind_scope, reset_scope
 from core.log import log
@@ -492,15 +492,21 @@ class WorkflowEngine:
         submission = None
         if step.kind == "tool" and source is not None:
             text = str(source.get("result_text") or "")
+            payload = parse_tool_result_json(text)
             awaiting = source["dispatch_state"] == "accepted" or (
                 (source["status"] == NODE_COMPLETED or source["dispatch_state"] == "unknown") and step.completion == "result"
-                and pending_task_ids(parse_tool_result_json(text)) is not None)
+                and pending_task_ids(payload) is not None)
             if awaiting:
                 if not source["result_complete"] or (not prior and source["input_hash"] != input_hash):
                     return await self._refuse_receipt(run_id, step, source, input_hash, input_json,
                                                      "工具已受理，历史凭据或依赖不足以核验；请先核验实际结果",
                                                      outcome_unknown=True)
                 submission = text
+            elif (source["status"] == NODE_COMPLETED and source["result_complete"]
+                  and source["input_hash"] == input_hash and step_receipt(step, payload).issue):
+                return await self._refuse_receipt(run_id, step, source, input_hash, input_json,
+                                                 "历史工具结果未确认，不能复用或自动重派；请先核验实际状态",
+                                                 outcome_unknown=True)
         if prior is not None:
             if prior["input_hash"] not in (input_hash, input_digest(input_desc)[:12]):
                 error = (f"重放偏移：步骤 {step.key} 的 journal 记录与规格推导不一致"
@@ -897,16 +903,13 @@ class WorkflowEngine:
             return _StepOutcome(status=NODE_FAILED, error=f"步骤超时（{timeout:g}s），{detail}: {step.tool}",
                                 result=submission or "", sensitive_result=sensitive,
                                 retryable=not started, outcome_unknown=started)
-        unknown = isinstance(parsed, dict) and parsed.get("outcome") == "unknown"
-        error = extract_error_text(parsed) or ("工具结果未确认" if unknown else "")
-        if error:
-            retryable = isinstance(parsed, dict) and parsed.get("retryable") is not False and not unknown
-            return _StepOutcome(status=NODE_FAILED, error=error[:4000], result=submission if unknown else result,
+        receipt = step_receipt(step, parsed)
+        if issue := receipt.issue:
+            unknown = receipt.status == "unknown"
+            retryable = (receipt.status == "error" and isinstance(parsed, dict)
+                         and parsed.get("retryable") is not False and bool(extract_error_text(parsed)))
+            return _StepOutcome(status=NODE_FAILED, error=issue[:4000], result=submission if unknown else result,
                                 retryable=retryable, outcome_unknown=unknown, sensitive_result=sensitive)
-        if (step.completion == "result" and isinstance(parsed, dict) and parsed.get("mode") == "completed"
-                and parsed.get("completion_ready") is False):
-            return _StepOutcome(status=NODE_FAILED, error="委托已结束但未满足完成条件，请核验后续跑",
-                                result=result, retryable=False, sensitive_result=sensitive)
         return _StepOutcome(status=NODE_COMPLETED, result=result, sensitive_result=sensitive)
 
     async def _request_approval(self, step: WorkflowStepSpec, run: Dict[str, Any]) -> ApprovalResult:

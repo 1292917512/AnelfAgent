@@ -100,6 +100,9 @@ class TestAtomicChainAppend:
 
         async def execute(mind, tc, iteration, anything=None):
             invoked.append(tc.id)
+            if tc.id == "wait":
+                return json.dumps({"ok": True, "reason": "completed", "done": True,
+                                   "task_success": True, "completion_ready": True})
             return json.dumps(receipt if tc.id == "send" else {"ok": True})
 
         monkeypatch.setattr(tl, "execute_one_tool", execute)

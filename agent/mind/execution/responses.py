@@ -17,8 +17,9 @@ from agent.context.message_schema import preserve_reasoning_fields
 from agent.context.tool_pairing import latest_tool_results, tool_result_functions
 from agent.mind.execution.state import ExecutionContext, RoundOutcome, RoundState
 from agent.mind.tools.core import END_REPLY_TOOL_NAME
+from agent.operation_results import operation_receipt
 from core.log import log
-from core.tool_results import extract_error_text, parse_tool_result_json
+from core.tool_results import parse_tool_result_json
 
 if TYPE_CHECKING:
     from agent.llm import ChatResult, ToolCall
@@ -137,7 +138,8 @@ def _round_failures(tool_chain: list[dict], tool_calls: list["ToolCall"]) -> _Ro
         if message is None:
             continue
         matched += 1
-        if error := extract_error_text(message.get("content", "")):
+        payload = parse_tool_result_json(message.get("content") or "")
+        if error := operation_receipt(call.name, payload).error:
             if len(error) > _ERROR_BRIEF_MAX:
                 error = error[:_ERROR_BRIEF_MAX] + "…"
             briefs.append(f"{call.name}: {error}")

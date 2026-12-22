@@ -111,6 +111,17 @@ def test_wait_recovers_the_task_outcome_instead_of_the_query_status(result: dict
     assert label in report.summary
 
 
+def test_confirmed_ok_receipt_agrees_with_delivery_preview() -> None:
+    from agent.channel.delivery import delivery_tags
+    from agent.messages import build_entity_scope
+
+    scope = build_entity_scope("group", "qqbot", "delivery-test")
+    payload = {"ok": True, "delivery": delivery_tags("channel", "sent", scope)}
+    report = build_execution_report(_operations(("send_message", json.dumps(payload))), [])
+    assert report.facts == [{"name": "send_message", "success": True}]
+    assert "已发送" in report.summary and "未确认送达" not in report.summary
+
+
 def test_unconfirmed_send_never_leaks_body_or_claims_delivery() -> None:
     chain = _operations(("send_message", "private body"))
     chain[0]["tool_calls"][0]["function"]["arguments"] = '{"content":"private body"'

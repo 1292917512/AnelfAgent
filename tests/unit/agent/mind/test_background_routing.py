@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from agent.mind.background.routing import on_task_alert, on_task_unclaimed
+from agent.mind.background.tasks import BackgroundTaskRegistry
+from agent.mind.execution.background import _format_task_completions
 from agent.mind.prefrontal_cortex import PrefrontalCortex
 
 
@@ -22,9 +24,32 @@ def _fake_mind() -> SimpleNamespace:
     )
 
 
+async def test_finished_delegation_requires_confirmation_in_all_notifications() -> None:
+    mind = _fake_mind()
+    registry = BackgroundTaskRegistry()
+    notices = []
+    registry.set_unclaimed_callback(lambda *args: notices.append(args))
+    try:
+        scope = "_global"
+        task_id = registry.register(scope, "delegation", "检查变更")
+        registry.complete(task_id, True, "仍需验证", completion_ready=False)
+        assert len(notices) == 1
+        await on_task_unclaimed(mind, *notices[0])
+        prompt = mind.pfc.add_temporary.call_args.args[0]["content"]
+        assert "待核验" in prompt and "后台任务完成" not in prompt and "后台任务失败" not in prompt
+        joined = _format_task_completions(registry.completed(scope), [])
+        assert f"({task_id})：待核验" in joined and "[后台任务完成]" not in joined
+        output = registry.read_task_output(scope, task_id)
+        assert output["task_success"] is True and output["completion_ready"] is False
+        assert registry.snapshot(scope)["completed"][0]["completion_ready"] is False
+        assert registry.terminate(scope, task_id)["completion_ready"] is False
+    finally:
+        await registry.close()
+
+
 @pytest.mark.parametrize("scope", ["user_qq:1", "group_qq:2"])
-@pytest.mark.parametrize("success", [True, False])
-async def test_completion_keeps_waking_without_new_user_input(scope: str, success: bool) -> None:
+@pytest.mark.parametrize(("success", "label"), [(True, "完成"), (False, "失败"), (None, "待核验")])
+async def test_completion_keeps_waking_without_new_user_input(scope: str, success: bool | None, label: str) -> None:
     mind = _fake_mind()
     queue = mind.pfc.pending_group if scope.startswith("group_") else mind.pfc.pending_user
     append = mind.pfc._conversation_data.router.append
@@ -42,9 +67,9 @@ async def test_completion_keeps_waking_without_new_user_input(scope: str, succes
     assert saved["scope_type"] == scope.split("_", 1)[0]
     assert saved["scope_id"] == scope.split("_", 1)[1]
     assert saved["role"] == "system" and saved["trigger_mind"] is False
-    assert ("[后台任务完成]" if success else "[后台任务失败]") in saved["content"]
+    assert f"[后台任务{label}]" in saved["content"]
     assert "结果 4" in saved["content"]
-    if not success:
+    if success is False:
         assert "是否告知用户" in saved["content"] and "是否重试，由你判断" in saved["content"]
 
 

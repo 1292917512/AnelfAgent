@@ -18,9 +18,9 @@ from agent.messages import (
 )
 from agent.mind.autonomous import Decision, DecisionType, MindPhase
 from agent.mind.execution.reply import run_owned_reply
+from agent.operation_results import tool_receipts
 from agent.task.reflection import SELF_REFLECTION_TASK
 from core.log import log
-from core.tool_results import extract_error_text
 
 if TYPE_CHECKING:
     from agent.mind.mind import Mind
@@ -190,8 +190,7 @@ async def _run_action(
         output = await mind.reflect(messages, completion=completion, **options)
         reason = str(completion.get("reason") or "unknown")
         if reason == "completed" and not output and any(
-            extract_error_text(msg.get("content", ""))
-            for msg in completion.get("messages", []) if msg.get("role") == "tool"
+            receipt.issue for receipt in tool_receipts(completion.get("messages", []))
         ):
             reason = "工具失败或结果未知"
     except Exception as exc:

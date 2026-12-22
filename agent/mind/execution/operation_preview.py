@@ -13,7 +13,7 @@ from typing import Any
 from agent.channel.delivery import is_delivery_tool
 from agent.context.tool_pairing import tool_result_functions
 from agent.messages.execution_summary import format_execution_summary
-from agent.mind.execution.receipts import operation_status
+from agent.operation_results import operation_receipt
 from core.sanitizer import sanitize_text
 from core.tags import etag_all
 from core.tool_results import (
@@ -75,7 +75,7 @@ def _preview(tool: str, result: str, payload: dict[str, Any], status: ToolResult
     error = extract_error_text(payload)
     detail = f"：{error[:160]}" if error else ""
     if is_delivery_tool(tool):
-        sent = payload.get("success") is True and status == "ok"
+        sent = status == "ok"
         tags = dict(etag_all(str(payload.get("delivery", ""))))
         target = tags.get("delivery_scope") or payload.get("target_id", "")
         label = "已发送" if sent else "未确认送达"
@@ -106,6 +106,8 @@ def _preview(tool: str, result: str, payload: dict[str, Any], status: ToolResult
             return f"任务 {payload['task_id']} 仍在执行"
         if payload.get("done") is True and payload.get("task_success") is False:
             return f"任务 {payload['task_id']} 已结束但执行失败"
+        if payload.get("done") is True and payload.get("completion_ready") is False:
+            return f"任务 {payload['task_id']} 已结束，未满足完成条件"
     return result
 
 
@@ -114,7 +116,7 @@ def result_preview(tool: str, result: str, *, sensitive_result: bool = False) ->
     safe = redact_tool_result(result, sensitive_result=sensitive_result)
     parsed = parse_tool_result_json(safe)
     payload = parsed if isinstance(parsed, dict) else {}
-    status = operation_status(tool, payload)
+    status = operation_receipt(tool, payload).status
     return status, _preview(tool, safe, payload, status)[:200]
 
 

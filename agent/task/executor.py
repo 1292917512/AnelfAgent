@@ -21,10 +21,10 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.llm.response_parsing import clean_internal_output
 from agent.memory.memory_types import MemoryEntry, MemoryType
+from agent.operation_results import tool_receipts
 from core.async_helper import finish_owned
 from core.event_bus import EVENT_THINKING_INTROSPECTION, event_bus
 from core.log import log
-from core.tool_results import extract_error_text
 
 from .model import TaskDefinition, TaskResult, format_task_time
 
@@ -125,11 +125,9 @@ class TaskExecutor:
                     extra_note=extra_note, completion=completion, trigger=trigger,
                 )
             reason = str(completion.get("reason") or "unknown")
-            tool_results = [m for m in completion.get("messages", [])
-                            if isinstance(m, dict) and m.get("role") == "tool"]
-            failures = [extract_error_text(m.get("content", "")) for m in tool_results]
-            unconfirmed = reason != "completed" or (not content and any(failures))
-            synthesized_tool_result = not bool(content) and bool(tool_results)
+            tool_results = list(tool_receipts(completion.get("messages", []))) if not content else []
+            unconfirmed = reason != "completed" or any(receipt.issue for receipt in tool_results)
+            synthesized_tool_result = bool(tool_results)
             if unconfirmed:
                 detail = f"执行终态为 {reason}" if reason != "completed" else "缺少总结且存在失败或未知的工具回执"
                 return await incomplete(detail, reason if reason != "completed" else "failed", content)

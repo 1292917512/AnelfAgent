@@ -1,5 +1,9 @@
-"""后台任务等待与完成事实的轮内接续。"""
+"""后台任务等待与完成事实的轮内接续。
 
+模型可见：等待前反馈未确认操作或新消息，任务结束时区分失败、待核验和成功。
+Token 影响：推迟等待时返回约 60 个 token 的回执，不追加模型请求。
+缓存影响：只进入当轮工具结果和动态消息，不改稳定前缀。
+"""
 
 from __future__ import annotations
 
@@ -8,6 +12,7 @@ from typing import TYPE_CHECKING, List
 
 from agent.mind.execution.messages import _fetch_new_messages
 from core.log import log
+from core.tool_errors import ErrorCause, tool_error
 
 if TYPE_CHECKING:
     from agent.messages import Everything
@@ -17,6 +22,17 @@ if TYPE_CHECKING:
         TaskCompletion,
     )
     from agent.mind.mind import Mind
+
+
+def deferred_wait(*, needs_attention: bool, new_input: bool) -> str | None:
+    """等待前先反馈需要决策的新事实，后台执行权仍归任务自身。"""
+    if not needs_attention and not new_input:
+        return None
+    reason = "同批已有失败或未确认回执" if needs_attention else "本轮决策期间有新消息到达"
+    return tool_error(
+        f"{reason}，本次未进入等待", cause=ErrorCause.STATE, code="WAIT_DEFERRED", retryable=True,
+        hint="后台任务未取消。先核对回执和来信，未知结果勿重复执行；需要时可再次等待。",
+    )
 
 
 def _format_running_tasks(tasks: List["BackgroundTaskInfo"]) -> str:
@@ -29,9 +45,10 @@ def _format_task_completions(
         running: List["BackgroundTaskInfo"],
 ) -> str:
     """后台任务完成事件注入文本（system 角色，保持消息交替规范）。"""
-    lines = ["[后台任务完成] 你等待的后台任务已结束："]
+    header = "后台任务完成" if all(c.completion_ready for c in completions) else "后台任务回执"
+    lines = [f"[{header}] 你等待的后台任务已结束："]
     for c in completions:
-        status = "成功" if c.success else "失败"
+        status = c.outcome_label
         lines.append(f"- {c.description[:60]} ({c.task_id})：{status}")
         if c.summary:
             lines.append(f"  结果：{c.summary[:800]}")

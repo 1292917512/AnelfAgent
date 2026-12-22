@@ -9,11 +9,22 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+from agent.operation_results import OperationReceipt, operation_receipt
 from core.tool_errors import ErrorCause, tool_error
 from core.tool_results import PresentedToolResult, extract_error_text, parse_tool_result_json
 
 if TYPE_CHECKING:
     from agent.mind.background.tasks import BackgroundTaskRegistry
+    from agent.workflow.spec import WorkflowStepSpec
+
+
+def step_receipt(step: WorkflowStepSpec, payload: object) -> OperationReceipt:
+    """新执行和历史复用遵循相同交付要求。显式只需提交时可接收尚待验收的委托。"""
+    receipt = operation_receipt(step.tool, payload)
+    if (step.completion == "accepted" and receipt.status == "incomplete"
+            and isinstance(payload, dict) and payload.get("mode") == "completed"):
+        return OperationReceipt("accepted")
+    return receipt
 
 
 async def await_tool_receipt(

@@ -126,6 +126,12 @@ def _named_calls(*names: str) -> list[ToolCall]:
 
 
 class TestCollectRoundErrorBriefs:
+    def test_wait_failure_is_reported_but_timeout_does_not_consume_error_budget(self) -> None:
+        calls = _named_calls("wait_background_tasks")
+        failed = _round_failures(_chain('{"ok":true,"reason":"completed","task_success":false}'), calls)
+        assert failed.all_failed and "执行失败" in failed.briefs[0]
+        assert not _round_failures(_chain('{"ok":true,"reason":"timeout","done":false}'), calls).all_failed
+
     def test_briefs_with_tool_names_in_call_order(self) -> None:
         chain = _chain('{"error": "a"}', '{"error": "b"}')
         briefs = _round_failures(chain, _named_calls("alpha", "beta")).briefs

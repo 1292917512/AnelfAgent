@@ -15,13 +15,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, AbstractSet, Any, Dict, List, Optional, Set
 
 from agent.context.message_schema import preserve_reasoning_fields
+from agent.mind.execution.background import deferred_wait
 from agent.mind.execution.permission import check_tool_permission
-from agent.mind.execution.receipts import deferred_wait, operation_status
 from agent.mind.execution.responses import _strip_think_blocks
 from agent.mind.execution.result_pipeline import ToolResultPipeline
 from agent.mind.execution.vision import _append_multimodal_result, split_multimodal_result
 from agent.mind.guardrails import canonical_tool_arguments
 from agent.mind.tools.core import END_REPLY_TOOL_NAME
+from agent.operation_results import operation_receipt
 from core.async_helper import finish_owned
 from core.cancellation import ToolCancelled
 from core.entity import EntityRegistry
@@ -430,9 +431,9 @@ async def execute_tool_calls(
         output_str = output if isinstance(output, str) else str(output)
         output_str, images = split_multimodal_result(output_str)
         payload = parse_tool_result_json(output_str)
-        outcome = operation_status(tc.name, payload)
+        outcome, result_error = operation_receipt(tc.name, payload)
         succeeded = (outcome in {"ok", "accepted"} and tc.id not in blocked_results and tc.id not in cancelled_calls
-                     and not was_exception and not extract_error_text(payload))
+                     and not was_exception and not result_error)
         sensitive_result = tc.id in sensitive_results and succeeded
         process_failed = False
         try:
@@ -638,8 +639,7 @@ async def execute_one_tool(
             else:
                 result = denied
             payload = parse_tool_result_json(result)
-            result_error = extract_error_text(payload)
-            outcome = operation_status(tc.name, payload)
+            outcome, result_error = operation_receipt(tc.name, payload)
     except Exception as exc:
         result = error_from_exception(exc, action=f"工具 {tc.name} 执行")
     finally:

@@ -11,9 +11,10 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from agent.channel.delivery import is_delivery_tool
 from agent.mind.execution.operation_preview import result_preview, safe_arguments
+from agent.operation_results import operation_receipt
 from core.log import log
 from core.sanitizer import sanitize_text
-from core.tool_results import parse_tool_result_json, tool_result_status
+from core.tool_results import parse_tool_result_json
 
 if TYPE_CHECKING:
     from agent.mind.mind import Mind
@@ -35,7 +36,7 @@ def _recovery_status(row: dict) -> str:
     status = row.get("status", "ok")
     head = row.get("result_head") or ""
     if status == "ok" and head.lstrip().startswith("{"):
-        return tool_result_status(parse_tool_result_json(head))
+        return operation_receipt(row.get("tool_name", ""), parse_tool_result_json(head)).status
     return status
 
 
@@ -79,7 +80,7 @@ class ReplyToolJournal:
             return ""
         lines = ["中断前本轮已执行的操作及派发记录："]
         statuses = [_recovery_status(row) for row in rows]
-        priority = {"dispatched": 2, "unknown": 2, "accepted": 1, "incomplete": 1}
+        priority = {"dispatched": 2, "unknown": 2, "accepted": 1, "incomplete": 1, "error": 1}
         # 保留最近的未确认操作，最终展示仍按执行序。
         selected = sorted(range(len(rows)), key=lambda i: (priority.get(statuses[i], 0), i), reverse=True)
         for i in sorted(selected[:_RENDER_MAX_ROWS]):

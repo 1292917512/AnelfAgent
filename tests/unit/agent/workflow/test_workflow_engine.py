@@ -481,6 +481,46 @@ class TestGate:
         """门控验证同一连接内的状态转换，跨连接恢复与持久性另用文件库验证。"""
         return ":memory:"
 
+    @pytest.mark.parametrize(("tool", "receipt", "issue"), [
+        ("wait_background_tasks", {"ok": True, "reason": "completed", "task_success": False}, "执行失败"),
+        ("wait_background_tasks", {"ok": True, "reason": "timeout", "done": False}, "未满足完成条件"),
+        ("wait_background_tasks", {"ok": True}, "未满足完成条件"),
+        ("wait_background_tasks", {"ok": True, "reason": "completed", "completion_ready": False}, "未满足完成条件"),
+        ("send_message", {"ok": True, "status": "queued"}, "未确认"),
+        ("wait_background_tasks", {"ok": True, "reason": "completed", "task_success": True, "completion_ready": True}, ""),
+    ])
+    async def test_downstream_requires_confirmed_operation(self, engine, approve_all, monkeypatch, tool, receipt, issue):
+        invoke = _fake_tool_results([receipt, {"ok": True}])
+        monkeypatch.setattr("core.entity.EntityRegistry.execute_tool", invoke)
+        run = await engine.start({"name": "交付", "steps": [
+            {"key": "check", "kind": "tool", "tool": tool, "args": {}, "retries": 2},
+            {"key": "publish", "kind": "tool", "tool": "publish", "args": {}, "depends_on": ["check"]},
+        ]})
+        terminal = await wait_run_terminal(engine.journal, run["run_id"])
+        assert [call["tool"] for call in invoke.calls] == ([tool] if issue else [tool, "publish"])
+        assert terminal["status"] == (wf_journal.FAILED if issue else wf_journal.COMPLETED)
+        node = await engine.journal.get_node(run["run_id"], "check", 1)
+        assert json.loads(node["result_text"]) == receipt
+        assert node["dispatch_state"] == ("unknown" if tool == "send_message" else "settled")
+        if issue:
+            assert issue in node["error_text"]
+
+    async def test_revision_does_not_reuse_an_unconfirmed_send_or_resend(self, engine, approve_all, monkeypatch):
+        from agent.channel.delivery import delivery_tags
+        from agent.messages import build_entity_scope
+
+        scope = build_entity_scope("group", "qqbot", "delivery-test")
+        invoke = _fake_tool_results([{"ok": True, "delivery": delivery_tags("channel", "sent", scope)}])
+        monkeypatch.setattr("core.entity.EntityRegistry.execute_tool", invoke)
+        spec = {"name": "发送", "steps": [{"key": "send", "kind": "tool", "tool": "send_message", "args": {}}]}
+        parent = await engine.start(spec)
+        assert (await wait_run_terminal(engine.journal, parent["run_id"]))["status"] == wf_journal.COMPLETED
+        await engine.journal.settle_node(parent["run_id"], "send", 1, result_text='{"ok":true,"status":"queued"}')
+        child = await engine.start(spec, resume_of=parent["run_id"])
+        terminal = await wait_run_terminal(engine.journal, child["run_id"])
+        assert terminal["status"] == wf_journal.FAILED and "未确认" in terminal["failure_json"]
+        assert len(invoke.calls) == 1
+
     @pytest.mark.parametrize("result,field,expected,passed", [
         ('{}', 'value', None, False),
         ('{"value":null}', 'value', None, True),

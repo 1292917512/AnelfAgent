@@ -11,7 +11,7 @@
   通过 should_abort 传入），不阻塞事件循环。
 - 进程内实现：后台任务本身是 asyncio.Task，进程退出即失效，无持久化需求。
 
-模型可见：单任务回执用 ok 表示操作成功，task_success 表示任务终态，运行中为 null。
+模型可见：单任务回执用 ok 表示操作成功，task_success 表示执行成败，completion_ready 表示满足完成条件。
 Token：状态摘要有界，完整结果按 ID 查询；等待不调用模型轮询。
 缓存：后台状态仅在动态区和工具结果中更新，不修改稳定前缀。
 """
@@ -91,6 +91,13 @@ class TaskCompletion:
     notification: CompletionNotification = CompletionNotification.ALWAYS
     completion_ready: bool = True
 
+    @property
+    def outcome_label(self) -> str:
+        """成功执行的任务仍可能缺少验收证据。"""
+        if not self.success:
+            return "失败"
+        return "成功" if self.completion_ready else "待核验，未满足完成条件"
+
 
 @dataclass
 class _TaskRecord:
@@ -158,15 +165,16 @@ class BackgroundTaskRegistry:
         # 运行时注入主循环，工作线程完成任务时经 call_soon_threadsafe 回到循环。
         self._loop = loop
         # 运行时接入轮外完成回调；注册表不依赖思维宿主。
-        self._on_unclaimed: Optional[Callable[[str, str, str, bool], Any]] = None
+        self._on_unclaimed: Optional[Callable[[str, str, str, bool | None], Any]] = None
         # 超时提醒回调（任务超过预期时长仍在运行时触发，不改变任务状态）
         self._on_alert: Optional[Callable[[str, str, str, str], Any]] = None
 
-    def set_unclaimed_callback(self, callback: Callable[[str, str, str, bool], Any]) -> None:
+    def set_unclaimed_callback(self, callback: Callable[[str, str, str, bool | None], Any]) -> None:
         """注册轮外完成回调（无等待者时触发新 REPLY 周期）。
 
         Args:
             callback: (scope, description, summary, success) -> None 或协程
+                success 为 None 表示执行结束但仍需核验。
                 （协程在主循环上 ensure_future；_finish 总在主循环执行）。
                 非 conversation scope（_global / reflect:*）也回调，由接收方
                 决定兜底去向（全局短期记忆桶）——完成事实不因 scope 静默丢弃。
@@ -401,7 +409,8 @@ class BackgroundTaskRegistry:
             return {"ok": False, "error": f"任务不存在: {task_id}"}
         if rec.info.scope != (scope or "_global"):
             return {"ok": False, "error": f"任务 {task_id} 不属于当前会话"}
-        facts = {"task_success": rec.success if rec.done else None, "notification": rec.info.notification.value,
+        facts = {"task_success": rec.success if rec.done else None, "completion_ready": rec.completion_ready,
+                 "notification": rec.info.notification.value,
                  "evidence": rec.evidence.read(after_sequence),
                  "elapsed_seconds": max(0, int((rec.finished_at or time.time()) - rec.info.started_at)),
                  "progress": self.progress(task_id), "summary": rec.summary, "alert": rec.alert}
@@ -489,7 +498,7 @@ class BackgroundTaskRegistry:
         event = self._events.get(rec.info.scope)
         if event is not None:
             event.set()
-        status = "成功" if success else "失败"
+        status = rec.to_completion().outcome_label
         log(
             f"后台任务完成: {task_id} ({status}) "
             f"{'轮内会合' if claimed else '轮外通知'}",
@@ -511,7 +520,8 @@ class BackgroundTaskRegistry:
         try:
             result = self._on_unclaimed(
                 rec.info.scope, rec.info.description,
-                tag_label("task_id", rec.info.task_id) + " " + rec.summary[:1500], rec.success,
+                tag_label("task_id", rec.info.task_id) + " " + rec.summary[:1500],
+                None if rec.success and not rec.completion_ready else rec.success,
             )
         except Exception as exc:
             rec.delivered = False
@@ -583,7 +593,7 @@ class BackgroundTaskRegistry:
         if rec.done:
             return {
                 "ok": True, "terminated": False, "already_finished": True,
-                "task_success": rec.success, "summary": rec.summary[:200],
+                "task_success": rec.success, "completion_ready": rec.completion_ready, "summary": rec.summary[:200],
             }
         if rec.killer is None:
             return {"ok": False, "error": f"任务 {task_id} 不支持终止（无终止句柄）"}
@@ -665,6 +675,7 @@ class BackgroundTaskRegistry:
                     "kind": c.kind,
                     "description": c.description,
                     "success": c.success,
+                    "completion_ready": c.completion_ready,
                     "summary": c.summary[:500],
                     "finished_at": c.finished_at,
                     "notification": c.notification.value,

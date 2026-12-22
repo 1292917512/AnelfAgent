@@ -271,11 +271,21 @@ async def test_incomplete_execution_preserves_progress_without_certifying_or_mem
     assert "partial" in task_history.get_last_settled_runs()
 
 
-@pytest.mark.parametrize("receipt, expected", [('{"error":"failed"}', "incomplete"), ('{"outcome":"unknown","success":false}', "incomplete"), ('{"ok":true}', "no_output")])
-async def test_no_summary_does_not_turn_tool_invocation_count_into_success(receipt, expected):
+@pytest.mark.parametrize(("name", "receipt", "expected"), [
+    ("tool", '{"error":"failed"}', "incomplete"),
+    ("tool", '{"outcome":"unknown","success":false}', "incomplete"),
+    ("wait_background_tasks", '{"ok":true,"reason":"completed","task_success":false}', "incomplete"),
+    ("wait_background_tasks", '{"ok":true,"reason":"timeout","done":false}', "incomplete"),
+    ("send_message", '{"ok":true,"status":"queued"}', "incomplete"),
+    ("tool", '{"ok":true}', "no_output"),
+])
+async def test_no_summary_does_not_turn_tool_invocation_count_into_success(name, receipt, expected):
     mind = _fake_mind()
     async def run(*args, **kwargs):
-        kwargs["completion"].update(reason="completed", messages=[{"role": "tool", "content": receipt}])
+        kwargs["completion"].update(reason="completed", messages=[
+            {"role": "assistant", "tool_calls": [{"id": "a", "function": {"name": name}}]},
+            {"role": "tool", "tool_call_id": "a", "content": receipt},
+        ])
         return ""
     mind.reflect.side_effect = run
     result = await TaskExecutor(mind, mind).run(TaskDefinition(name="receipts", prompt="p", save_result_to_memory=False))

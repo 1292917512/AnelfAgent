@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 async def on_task_unclaimed(
-    mind: Mind, scope: str, description: str, summary: str, success: bool = True,
+    mind: Mind, scope: str, description: str, summary: str, success: bool | None = True,
 ) -> None:
     """后台任务轮外完成回调：完成事实写对话历史并排入回复队列触发新 REPLY。
 
@@ -28,12 +28,14 @@ async def on_task_unclaimed(
     会话通知不依赖心跳或新的用户输入，完成事实入队后尝试唤醒主模型，
     由主模型结合目标与结果决定继续、重试、回复或结束。
     """
-    header = "[后台任务失败]" if not success else "[后台任务完成]"
+    label = {True: "后台任务完成", False: "后台任务失败", None: "后台任务待核验"}[success]
     prompt = (
-        f"{header} {description}\n"
+        f"[{label}] {description}\n"
         f"结果：{summary[:800]}\n"
     )
-    if not success:
+    if success is None:
+        prompt += "任务执行已结束，但未满足完成条件。先核验已有进展，避免重复执行。\n"
+    elif not success:
         prompt += (
             "任务以失败收场——失败原因见上方结果；"
             "是否告知用户（send_message）、是否重试，由你判断。\n"
@@ -46,7 +48,7 @@ async def on_task_unclaimed(
     await mind.pfc.enqueue_reply(
         scope,
         mind.pfc.get_adapter_key(scope),
-        f"后台任务{'失败' if not success else '完成'}: {description[:60]}",
+        f"{label}: {description[:60]}",
         prompt,
     )
     mind.driver.request_cycle()
