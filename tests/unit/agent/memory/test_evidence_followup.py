@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from agent.judgment import ChoiceAnswer, JudgmentReport, JudgmentSource
 from agent.memory import evidence_followup as followup
+from agent.memory import evidence_sources as sources
 from agent.memory.memory_types import MemoryEntry, MemorySearchResult, MemoryType
 from agent.memory.recall_format import format_recall_line
 
@@ -31,7 +32,7 @@ def _select(monkeypatch, term):
         answer = ChoiceAnswer(choice=key, probabilities={k: float(k == key) for k in options}, confidence=1)
         return JudgmentReport(source=JudgmentSource.TYPESAFE, answers={"target": answer})
     mock = AsyncMock(side_effect=judge)
-    monkeypatch.setattr(followup, "get_judgment_engine", lambda: SimpleNamespace(judge=mock))
+    monkeypatch.setattr(sources, "get_judgment_engine", lambda: SimpleNamespace(judge=mock))
     return mock
 
 
@@ -43,7 +44,7 @@ async def test_named_join_respects_both_ends_and_declines_a_second_employer(stor
     spare = await _add(store, "An unconnected diary.")
     base = [anchor, decoy, spare]
     judge = AsyncMock()
-    monkeypatch.setattr(followup, "get_judgment_engine", judge)
+    monkeypatch.setattr(sources, "get_judgment_engine", judge)
     async def lookup(pool):
         return await followup.follow_evidence(store, query, "", pool, base, limit=3,
                                               deadline=asyncio.get_running_loop().time() + 2, mode="local")
@@ -207,10 +208,56 @@ async def test_existing_pair_precedes_distractors_without_displacing_protected_s
     graph = MemorySearchResult(id="graph:1", source="cognee_graph", snippet="Independent graph", score=.9)
     base = [first, graph, anchor, other, support]
     choice = _select(monkeypatch, "cobalt")
-    result = await _run(store, [first, anchor, other], base)
+    # 固定排序场景的可用时间，预算耗尽和取消另行验证。
+    loop = asyncio.get_running_loop()
+    with patch.object(loop, "time", return_value=loop.time()):
+        result = await _run(store, [first, anchor, other], base)
     assert [h.id for h in result] == [anchor.id, graph.id, support.id, first.id, other.id]
     assert result[2].provenance["via_memory"] == anchor.id and not support.provenance.get("via_memory")
     choice.assert_awaited_once()
+
+
+@pytest.mark.parametrize("step", ["followup", "review"])
+async def test_preparation_exhausting_budget_never_dispatches_a_model(step, monkeypatch):
+    hit = MemorySearchResult(id="mem:1", snippet="The cobalt lock failed.", score=.8)
+    judge = AsyncMock(return_value=JudgmentReport(source=JudgmentSource.TYPESAFE, answers={}))
+    loop = asyncio.get_running_loop()
+    with patch.object(loop, "time", return_value=loop.time()) as clock:
+        deadline = clock.return_value + 1
+
+        def load_budget() -> int:
+            clock.return_value = deadline
+            return 8000
+
+        monkeypatch.setattr(sources, "auto_input_budget", load_budget)
+        monkeypatch.setattr(sources, "get_judgment_engine", lambda: SimpleNamespace(judge=judge))
+        if step == "followup":
+            assert await followup._choose("Why?", "", [hit], deadline) is None
+        else:
+            assert await sources._assess("Why?", "", {hit.id: hit}, deadline) == {}
+    judge.assert_not_awaited()
+
+
+async def test_judgment_receives_only_remaining_time_and_late_choice_is_ignored(monkeypatch):
+    hit = MemorySearchResult(id="mem:1", snippet="The cobalt lock failed.", score=.8)
+    choice = _select(monkeypatch, "cobalt")
+    decide = choice.side_effect
+    loop = asyncio.get_running_loop()
+    with patch.object(loop, "time", return_value=loop.time()) as clock:
+        deadline = clock.return_value + 1
+
+        def load_budget() -> int:
+            clock.return_value += .25
+            return 8000
+
+        async def late(*args, **kwargs):
+            clock.return_value = deadline
+            return await decide(*args, **kwargs)
+
+        choice.side_effect = late
+        monkeypatch.setattr(sources, "auto_input_budget", load_budget)
+        assert await followup._choose("Why?", "", [hit], deadline) is None
+    assert choice.await_args.kwargs["timeout"] == pytest.approx(.75)
 
 
 @pytest.mark.parametrize("changed", ["source", "support"])
@@ -264,7 +311,7 @@ async def test_optional_judgment_leaves_original_order_and_skips_search(store, m
             probabilities = {k: 1 / len(options) for k in options}
         return JudgmentReport(source=JudgmentSource.TYPESAFE, answers={} if reason == "partial" else {
             "target": ChoiceAnswer(choice=key, probabilities=probabilities, confidence=1)})
-    monkeypatch.setattr(followup, "get_judgment_engine", lambda: SimpleNamespace(judge=judge))
+    monkeypatch.setattr(sources, "get_judgment_engine", lambda: SimpleNamespace(judge=judge))
     search = AsyncMock()
     monkeypatch.setattr(store, "search_fts", search)
     assert await _run(store, base, base) is base

@@ -8,22 +8,19 @@ Token 影响为一次有界原生判断。最多在现有结果名额内补齐�
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from agent.judgment import ChoiceAnswer, ChoiceQuestion, EntryValue, JsonValue, get_judgment_engine
-from agent.judgment.evidence import auto_input_budget, evidence_json
-from core.hooks import current_hook_run
+from agent.judgment import ChoiceAnswer, ChoiceQuestion, EntryValue, JsonValue
 from core.log import log
 from core.sanitizer import sanitize_text
 
 from .event_time import event_day
 from .evidence_routes import EvidenceRoute, compatible_subjects, explicit_pair
-from .evidence_sources import current_sources, ordinary_source, promote_sources
+from .evidence_sources import current_sources, judge_evidence, ordinary_source, promote_sources
 from .evidence_terms import UNCERTAIN, WHY, attribute_terms, named_terms, role_apposition, role_attribute_matches
 from .memory_types import MemorySearchResult, excerpt
 from .provenance import origins_from
@@ -110,17 +107,10 @@ async def _choose(query: str, scope: str, pool: list[MemorySearchResult], deadli
             targets[key] = _Clue(hit, word, distinct)
     if not targets:
         return None
-    facts = evidence_json({"question": query, "scope": scope, "records": records})
     question = ChoiceQuestion(instructions=_INSTRUCTIONS, criteria=options)
-    remaining = deadline - asyncio.get_running_loop().time()
-    if remaining <= 0 or len(facts) + len(question.model_dump_json()) > auto_input_budget():
+    report = await judge_evidence(query, scope, records, {"target": question}, deadline)
+    if report is None:
         return None
-    if run := current_hook_run.get():
-        run.model_calls = (run.model_calls or 0) + 1
-    report = await get_judgment_engine().judge(
-        json.loads(facts), {"target": question},
-        native_only=True, timeout=remaining,
-    )
     answer = report.answers.get("target")
     if isinstance(answer, ChoiceAnswer) and (answer.selected_probability(options) or 0) > 0.5:
         return targets.get(answer.choice)
