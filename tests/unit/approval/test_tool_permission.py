@@ -51,8 +51,13 @@ async def test_cancelled_model_request_propagates(gate):
         await check_tool_permission(SimpleNamespace(name="t", id="1", arguments="{}"), None, "reflect")
 
 
-@pytest.mark.parametrize("arguments", ["[]", "null", "broken JSON"])
+@pytest.mark.parametrize("arguments", ["[]", "null", "broken JSON", '{"query":"private","_timeout": }', '{"n":5,}'])
 async def test_malformed_arguments_do_not_skip_permissions(gate, arguments):
     result = await check_tool_permission(SimpleNamespace(name="t", id="1", arguments=arguments), None, "reflect")
-    assert json.loads(result)["permission_outcome"] == "invalid_arguments"
+    error = json.loads(result)
+    assert error["permission_outcome"] == "invalid_arguments"
+    assert error["cause"] == "param" and error["code"] == "TOOL_ARGUMENTS_INVALID"
+    assert "尚未执行" in error["hint"] and "private" not in result
+    if "_timeout" in arguments:
+        assert "第 1 行" in error["error"] and "列" in error["error"]
     gate.check.assert_not_awaited()

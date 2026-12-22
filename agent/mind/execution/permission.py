@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING, Optional
 
 from core.log import log
+from core.tool_arguments import invalid_arguments, parse_tool_arguments
 
 if TYPE_CHECKING:
     from agent.llm.types import ToolCall
@@ -53,13 +54,10 @@ async def check_tool_permission(
             if not hook_outcome.allowed:
                 return blocked(f"工具调用被 hook 阻塞: {hook_outcome.reason}", "hook_blocked")
 
-
         try:
-            tool_args = json.loads(tc.arguments) if tc.arguments else {}
-        except (ValueError, TypeError):
-            return blocked("工具参数必须是有效 JSON 对象", "invalid_arguments")
-        if not isinstance(tool_args, dict):
-            return blocked("工具参数必须是 JSON 对象", "invalid_arguments")
+            tool_args = parse_tool_arguments(tc.arguments)
+        except (ValueError, TypeError) as exc:
+            return invalid_arguments(exc, permission_outcome="invalid_arguments")
         result = await get_approval_gate().check(
             tool_name=tc.name, tool_args=tool_args, reason=f"AI 调用工具 {tc.name}", scope=scope,
             channel_id=str(getattr(anything, "adapter_key", "") or ""),

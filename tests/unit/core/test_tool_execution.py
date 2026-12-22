@@ -12,6 +12,7 @@ import pytest
 from core.cancellation import ExecutionSignal, ToolCancelled, execution_signal
 from core.entity import EntityRegistry
 from core.event_bus import EVENT_TRACE_CALL_END, EVENT_TRACE_CALL_START, event_bus
+from core.tool_arguments import parse_tool_arguments
 from core.tool_context import tool_request
 from core.tool_schema import extract_tool_params
 
@@ -43,6 +44,15 @@ async def test_invalid_arguments_fail_before_invocation(execution: AsyncMock, ar
     assert end.args[0] == EVENT_TRACE_CALL_END
     assert result["diagnostic"]["call_id"] == end.args[1]["call_id"] == start.args[1]["call_id"]
     assert end.args[1]["success"] is False
+
+
+def test_valid_arguments_skip_repair_and_invalid_values_are_never_guessed(monkeypatch):
+    example = {"text": 'https://example.org/x,y/ // 引号 " 和逗号 ,} 不能改动'}
+    assert parse_tool_arguments('{"n": 2, // note\n}', repair=True) == {"n": 2}
+    with pytest.raises(json.JSONDecodeError):
+        parse_tool_arguments('{"query":"q", "_timeout": }', repair=True)
+    monkeypatch.setattr("core.tool_arguments._repair_json_arguments", lambda _: pytest.fail("unexpected repair"))
+    assert parse_tool_arguments(json.dumps(example), repair=True) == example
 
 
 async def test_reported_failure_keeps_request_and_call_identity(execution: AsyncMock) -> None:

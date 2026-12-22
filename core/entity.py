@@ -19,7 +19,6 @@ import difflib
 import inspect
 import json
 import math
-import re
 import threading
 import uuid
 from abc import ABC
@@ -39,15 +38,9 @@ from core.observation import ExecutionObservation
 from core.registration import caller_module, record_mapping, record_undo
 from core.sanitizer import sanitize_text
 from core.tags import tag_label
+from core.tool_arguments import invalid_arguments, parse_tool_arguments
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_results import extract_error_text, parse_tool_result_json, redact_tool_result
-
-# ======================================================================
-# JSON 容错修复
-# ======================================================================
-
-# 非法控制字符（\x00-\x1f 中排除 \t \n \r）
-_CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 async def _run_sync_tool(name: str, func: Callable[..., Any], kwargs: Dict[str, Any]) -> Any:
@@ -77,61 +70,6 @@ async def _run_sync_tool(name: str, func: Callable[..., Any], kwargs: Dict[str, 
                     receipt = error_from_exception(exc, action=f"工具 {name} 收尾")
                 raise ToolCancelled(receipt) from None
         raise
-
-
-def repair_json_arguments(arguments: str) -> str:
-    """对 LLM 生成的 JSON 参数做常见容错修复。
-
-    处理 LLM function calling 输出的高频格式错误：
-    - 移除 } / ] 前的尾部逗号
-    - 移除 // 单行注释
-    - 移除非法控制字符
-
-    注释与尾逗号清理仅在字符串字面量之外进行，
-    避免破坏字符串值内容（如 URL 中的 //）。
-    """
-    if not arguments:
-        return arguments
-
-    out: List[str] = []
-    i, n = 0, len(arguments)
-    in_string = False
-    while i < n:
-        ch = arguments[i]
-        if in_string:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(arguments[i + 1])
-                i += 1
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-            out.append(ch)
-        elif ch == "/" and arguments[i + 1:i + 2] == "/":
-            # 字符串外的 // 注释：跳过至行尾
-            while i < n and arguments[i] not in "\r\n":
-                i += 1
-            continue
-        elif ch == ",":
-            # 字符串外的尾部逗号：下一个非空白字符是 } 或 ] 时丢弃
-            j = i + 1
-            while j < n and arguments[j] in " \t\r\n":
-                j += 1
-            if j < n and arguments[j] in "}]":
-                i += 1
-                continue
-            out.append(ch)
-        else:
-            out.append(ch)
-        i += 1
-
-    return _CTRL_CHAR_RE.sub("", "".join(out))
-
-
-# ======================================================================
-# 类型定义
-# ======================================================================
 
 
 class EntityType(Enum):
@@ -1298,44 +1236,27 @@ class EntityRegistry:
             return tool_error(f"工具无执行函数: {name}", cause=ErrorCause.STATE, retryable=False, code="TOOL_UNAVAILABLE", hint="检查模块是否已完成注册")
 
         try:
-            repaired = repair_json_arguments(arguments) if arguments else "{}"
-            kwargs = json.loads(repaired) if arguments else {}
-        except json.JSONDecodeError as e:
-            preview = arguments[:_JSON_ERROR_PREVIEW_LEN] if arguments else ""
-            return tool_error(f"参数 JSON 解析失败: {e}", cause=ErrorCause.PARAM,
-                              retryable=False, code="TOOL_ARGUMENTS_INVALID", args_preview=preview,
-                              hint="按工具 schema 提供 JSON 对象")
-        if not isinstance(kwargs, dict):
-            return tool_error("工具参数必须是 JSON 对象", cause=ErrorCause.PARAM,
-                              retryable=False, code="TOOL_ARGUMENTS_INVALID",
-                              hint="使用参数名作为键；无参数时传 {}")
+            kwargs = parse_tool_arguments(arguments, repair=True)
+        except (ValueError, TypeError) as exc:
+            preview = arguments[:_JSON_ERROR_PREVIEW_LEN] if isinstance(exc, json.JSONDecodeError) else None
+            return invalid_arguments(exc, args_preview=preview)
 
-        # 按 schema 声明类型矫正参数（LLM 可能传错 JSON 类型，如数字 ID 按 number 传递）
-        if isinstance(kwargs, dict):
-            # 解开模型先验产生的嵌套包装（{"tool_args": "{...}"}）
-            kwargs = _unwrap_nested_arguments(entity.meta.get("params") or [], kwargs)
-            kwargs = _coerce_kwargs_types(entity.meta.get("params") or [], kwargs)
-            # 矫正失败的非法值在此拦截，给 AI 清晰反馈而非工具内部 TypeError
-            type_error = _validate_param_types(entity.meta.get("params") or [], kwargs)
-            if type_error:
-                return tool_error(f"参数类型错误: {type_error}", cause=ErrorCause.PARAM,
-                                  retryable=False, code="TOOL_ARGUMENTS_INVALID",
-                                  hint="请按工具 schema 声明的类型传参后重试")
-            # schema 未声明的参数对不接收 **kwargs 的工具必然崩溃成 TypeError，
-            # 提前拦截并返回正确参数列表，避免 AI 盲猜参数名反复失败
-            if not _func_accepts_var_kwargs(entity.func):
-                declared = {p.name for p in entity.meta.get("params") or []}
-                declared.add("_timeout")
-                unknown = sorted(k for k in kwargs if k not in declared)
-                if unknown:
-                    log(
-                        f"工具参数拦截: {name} 收到未知参数 {unknown}",
-                        "WARNING", tag="实体",
-                    )
-                    return tool_error(f"参数错误: 工具 {name} 不接受参数 {unknown}",
-                                      cause=ErrorCause.PARAM, retryable=False, code="TOOL_ARGUMENTS_INVALID",
-                                      valid_params=sorted(declared - {"_timeout"}),
-                                      hint="请仅使用 valid_params 列出的参数名修正后重试")
+        params = entity.meta.get("params") or []
+        kwargs = _coerce_kwargs_types(params, _unwrap_nested_arguments(params, kwargs))
+        type_error = _validate_param_types(params, kwargs)
+        if type_error:
+            return tool_error(f"参数类型错误: {type_error}", cause=ErrorCause.PARAM,
+                              retryable=False, code="TOOL_ARGUMENTS_INVALID",
+                              hint="请按工具 schema 声明的类型传参后重试")
+        if not _func_accepts_var_kwargs(entity.func):
+            declared = {p.name for p in params}
+            unknown = sorted(kwargs.keys() - declared - {"_timeout"})
+            if unknown:
+                log(f"工具参数拦截: {name} 收到未知参数 {unknown}", "WARNING", tag="实体")
+                return tool_error(f"参数错误: 工具 {name} 不接受参数 {unknown}",
+                                  cause=ErrorCause.PARAM, retryable=False, code="TOOL_ARGUMENTS_INVALID",
+                                  valid_params=sorted(declared),
+                                  hint="请仅使用 valid_params 列出的参数名修正后重试")
 
         # 优先级: AI 传入 > 装饰器定义 > 全局默认
         ai_timeout = kwargs.pop("_timeout", None)
