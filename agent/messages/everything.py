@@ -95,18 +95,6 @@ class Everything(Nothing):
         """返回 scope 类型：'user' 或 'group'。"""
         return "user"
 
-    def _session_suffix(self, base_id: str) -> str:
-        """返回 session 后缀（``"#chat_id"``），非子会话时返回空串。
-
-        仅当 session_id 是真正的子会话标识（非空且不同于自然 scope id）时才拼后缀：
-        webui 多标签页 chat_id 产生新键；telegram 私聊（session_id==uid）/
-        群聊（session_id==group_id）与默认会话保持不变，保证 DB 键连续。
-        """
-        session = str(self.session_id or "")
-        if session and session != base_id:
-            return f"#{session}"
-        return ""
-
     @property
     def scope_id(self) -> str:
         """返回 scope 标识（``{adapter}:{uid}`` 形式，含子会话后缀）。
@@ -114,8 +102,7 @@ class Everything(Nothing):
         adapter 维度隔离不同频道的同号实体（如 QQ uid 与 WebUI uid 碰撞）；
         adapter_key 缺失时退化为裸 base id，保证兜底路径可用。
         """
-        base = str(self.uid)
-        return build_scope_id(self.adapter_key, base, self._session_suffix(base))
+        return build_session_scope_id(self.adapter_key, str(self.uid), self.session_id)
 
     @property
     def entity_scope(self) -> str:
@@ -197,17 +184,23 @@ class EverythingGroup(Everything):
     def scope_id(self) -> str:
         """群聊以 group_id 为基，私聊回退 uid；统一带 adapter 前缀与子会话后缀。"""
         base = str(self.group_id) if self.is_group_scope else str(self.uid)
-        return build_scope_id(self.adapter_key, base, self._session_suffix(base))
+        return build_session_scope_id(self.adapter_key, base, self.session_id)
 
 
 def build_scope_id(adapter: str, base_id: str, session_suffix: str = "") -> str:
     """构造 scope_id：``{adapter}:{base_id}{session_suffix}``。
 
     adapter 为空时退化为 ``{base_id}{session_suffix}``（旧格式，兜底路径）。
-    ``session_suffix`` 由调用方按 ``_session_suffix`` 规则生成（``"#chat_id"`` 或空串）。
+    已解析的存储后缀按原样保留，给定原始会话编号时用 build_session_scope_id。
     """
     prefix = f"{adapter}:" if adapter else ""
     return f"{prefix}{base_id}{session_suffix}"
+
+
+def build_session_scope_id(adapter: str, base_id: str, session_id: str) -> str:
+    """自然会话使用频道原生标识，只有不同的子会话才追加后缀。"""
+    suffix = f"#{session_id}" if session_id and session_id != base_id else ""
+    return build_scope_id(adapter, base_id, suffix)
 
 
 def build_entity_scope(scope_type: str, adapter: str, base_id: str, session_id: str = "") -> str:
@@ -216,8 +209,14 @@ def build_entity_scope(scope_type: str, adapter: str, base_id: str, session_id: 
     全仓禁止手工 f-string 拼 scope，一律经此函数，保证格式单点定义。
     session_id 为空或与 base_id 相同（自然会话）时不拼后缀。
     """
-    suffix = f"#{session_id}" if session_id and session_id != base_id else ""
-    return f"{scope_type}_{build_scope_id(adapter, base_id, suffix)}"
+    return f"{scope_type}_{build_session_scope_id(adapter, base_id, session_id)}"
+
+
+def parse_scope_id(raw_id: str) -> tuple[str, str, str]:
+    """先分离子会话，避免将会话编号中的冒号误判为频道前缀。"""
+    identity, _, session = raw_id.partition("#")
+    adapter, sep, base = identity.partition(":")
+    return (adapter, base, session) if sep else ("", identity, session)
 
 
 def parse_entity_scope(scope: str) -> tuple[str, str, str, str]:
@@ -232,13 +231,7 @@ def parse_entity_scope(scope: str) -> tuple[str, str, str, str]:
     scope_type, raw_id = scope.split("_", 1)
     if scope_type not in ("user", "group") or not raw_id:
         return "", "", "", ""
-    adapter = ""
-    if ":" in raw_id:
-        adapter, raw_id = raw_id.split(":", 1)
-    if "#" in raw_id:
-        base_id, session_id = raw_id.split("#", 1)
-    else:
-        base_id, session_id = raw_id, ""
+    adapter, base_id, session_id = parse_scope_id(raw_id)
     if not base_id:
         return "", "", "", ""
     return scope_type, adapter, base_id, session_id

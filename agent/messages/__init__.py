@@ -9,8 +9,10 @@ from .everything import (
     Nothing,
     build_entity_scope,
     build_scope_id,
+    build_session_scope_id,
     is_conversation_scope,
     parse_entity_scope,
+    parse_scope_id,
 )
 from .presets import (
     MessageAssistant,
@@ -38,8 +40,10 @@ __all__ = [
     "CharacterAgent",
     "EntityData",
     "parse_entity_scope",
+    "parse_scope_id",
     "build_entity_scope",
     "build_scope_id",
+    "build_session_scope_id",
     "is_conversation_scope",
 ]
 

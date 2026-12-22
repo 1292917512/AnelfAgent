@@ -117,7 +117,7 @@ class DatabaseRowEditor:
                         "SELECT scope_type,scope_id FROM conversation_messages WHERE rowid=?", (rowid,),
                     )
                     for row in rows:
-                        await invalidate_summary(conn, row[0], row[1])
+                        await invalidate_summary(conn, row[0], row[1], changed_id=rowid)
                 yield
         finally:
             # commit 取消时可能已落盘；窗口必须重新取数而非猜测事务结果。

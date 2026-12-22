@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.llm.reply_reasoning import ReplyPreference
-from agent.messages import build_entity_scope
+from agent.messages import build_entity_scope, build_session_scope_id, parse_scope_id
 from agent.messages.media import MediaMessage
 from agent.storage.session_state import MemoryMode, Receipt
 from agent.storage.session_state import RequestConflict as RequestConflict
@@ -27,14 +27,12 @@ _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"}
 _AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".amr", ".opus"}
 _VIDEO_EXTS = {".mp4", ".avi", ".mkv", ".mov", ".webm", ".flv"}
 
-def normalize_web_scope_id(scope_id: str) -> str:
-    """webui 历史查询的 scope_id 归一化：裸 user_id 自动补 adapter 前缀。"""
-    sid = (scope_id or "").strip()
-    if not sid:
-        return "webui:web_user"
-    if ":" in sid.split("#", 1)[0]:
-        return sid
-    return f"webui:{sid}"
+
+def normalize_web_scope_id(scope_id: str, chat_id: str | None = None) -> str:
+    """历史与换向沿用发送端的自然会话规则，也接受已解析的存储键。"""
+    adapter, base, session = parse_scope_id(scope_id.strip() or "web_user")
+    target = chat_id if chat_id and chat_id != "default" else session
+    return build_session_scope_id(adapter or "webui", base, target)
 
 
 def clean_message_for_display(msg: Dict[str, Any]) -> Dict[str, Any]:
@@ -433,17 +431,7 @@ class ChatService:
             raise RuntimeError("服务尚未就绪")
         scope = normalize_web_scope_id(scope_id)
         sqlite = rt.data_center.sqlite
-        rows = await sqlite.fetch_conversation_from_id("user", scope, from_message_id)
-        if not rows or rows[0]["id"] != int(from_message_id):
-            raise ValueError(f"消息 {from_message_id} 在该会话中不存在")
-        foldable = rows[1:]
-        if not foldable:
-            raise ValueError("该消息之后没有可折叠的消息")
-        for f in await sqlite.list_conversation_folds("user", scope):
-            if f["from_msg_id"] == from_message_id:
-                raise ValueError(f"该处已有生效中的折叠 #{f['id']}")
-            if f["from_msg_id"] < from_message_id <= f["to_msg_id"]:
-                raise ValueError(f"该消息已在折叠段 #{f['id']} 内，请先恢复该折叠")
+        foldable = await sqlite.redirect_material("user", scope, from_message_id)
 
         summary = ""
         material = self._render_fold_material(foldable)
@@ -464,7 +452,7 @@ class ChatService:
         fold_id = await sqlite.create_conversation_fold(
             scope_type="user", scope_id=scope,
             from_msg_id=int(from_message_id), to_msg_id=foldable[-1]["id"],
-            summary=summary, folded_count=len(foldable),
+            summary=summary, folded_count=len(foldable), expected=foldable,
         )
         log(f"会话 {scope} 换向折叠 #{fold_id}：{len(foldable)} 条消息", tag="聊天")
         from agent.context.prefix_guard import note_scope_legal_break

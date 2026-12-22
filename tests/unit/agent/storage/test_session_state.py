@@ -2,11 +2,12 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from agent.memory.access import effective_mode, memory_boundary, memory_denial, observe_inputs, sessions_port
+from agent.memory.memory_store import MemoryStore
 from agent.messages import MessageUser
 from agent.mind.prefrontal_cortex import PrefrontalCortex
 from agent.mind.tools import session_tools
@@ -16,7 +17,7 @@ from agent.storage.sqlite_backend import SqliteBackend
 from agent.storage.storage_router import StorageRouter
 from agent.storage.work_history import WorkReceipt
 from core.entity import EntityRegistry
-from services.chat import ChatService
+from services.chat import ChatService, normalize_web_scope_id
 
 
 def incoming(cid: str, text: str, session: str = "check") -> MessageUser:
@@ -95,6 +96,68 @@ async def _enqueue(data: ConversationData, msg: MessageUser) -> int:
     return msg._conversation_row_id
 
 
+async def test_capture_waits_for_web_settlement_without_skipping_later_inputs(
+    sqlite: SqliteBackend, store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent.memory.auto_capture as capture
+    from agent.memory.capture_state import CaptureItem
+
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    msg = incoming("withdraw", "错误代号 blueferry")
+    scope = msg.entity_scope
+    row = await _enqueue(data, msg)
+    later = await _enqueue(data, incoming("replace", "实际代号 greenferry"))
+    assert await sqlite.count_pending_conversation_embeddings() == 0
+    source = {"scope_type": "user", "scope_id": msg.scope_id}
+    rows = await sqlite.fetch_conversation_with_id(**source)
+    await sqlite.acknowledge_inputs(scope, frozenset({later}), turn_id="second")
+    assert await sqlite.count_pending_conversation_embeddings() == 1
+    embedder = SimpleNamespace(embed_text=AsyncMock(return_value=[[1.0, 0.0]]))
+    assert await sqlite.backfill_conversation_embeddings(embedder) == 1
+    assert embedder.embed_text.await_args.args[0] == [rows[1]["content"]]
+    monkeypatch.setattr(sessions_port, "_box", [sqlite.sessions])
+    pipeline = capture.AutoCapturePipeline(SimpleNamespace(memory_store=store, embedder=None), sqlite)
+    extraction = AsyncMock(return_value=[CaptureItem(content="实际代号 greenferry", source_index=0, quote="greenferry")])
+    monkeypatch.setattr(pipeline, "_extract", extraction)
+    monkeypatch.setattr(capture, "judge_write", AsyncMock(return_value={"action": "store"}))
+    monkeypatch.setattr(capture, "get_config_bool", lambda key, default=True: key == "memory_auto_capture_enabled")
+    await pipeline.run()
+    extraction.assert_not_awaited()
+    assert not await sqlite.sessions.valid_sources(rows)
+    assert {r["id"] for r in await sqlite.pending_replies(0)} == {row}
+    assert (await sqlite.sessions.cancel_queued(scope, "withdraw"))["status"] == "cancelled"
+    await pipeline.run()
+    extraction.assert_awaited_once()
+    assert [r["id"] for r in extraction.await_args.args[0]] == [later]
+    assert not await store.search_unified("blueferry")
+    assert await store.search_unified("greenferry")
+
+
+async def test_running_and_recoverable_web_inputs_wait_for_final_receipt(sqlite: SqliteBackend) -> None:
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    msg = incoming("wait", "恢复后继续处理")
+    ids = frozenset({await _enqueue(data, msg)})
+    await sqlite.sessions.claim(msg.entity_scope, ids, "original")
+    other = MessageUser(uid="42", adapter_key="qq", text_content="单独约定", to_me=True)
+    assert await data.add_conversation_record_by_everything(other)
+
+    async def eligible(db: SqliteBackend, sid: str) -> set[int]:
+        rows = await db.fetch_conversation_with_id(scope_type="user", scope_id=sid, after_id=0, for_memory=True)
+        return {m["id"] for m in rows}
+
+    assert not await eligible(sqlite, msg.scope_id)
+    assert await eligible(sqlite, other.scope_id) == {other._conversation_row_id}
+    await sqlite.close()
+    restarted = SqliteBackend(sqlite.db_path)
+    try:
+        assert (await restarted.sessions.receipt(msg.entity_scope, "wait"))["status"] == "unknown"
+        assert not await eligible(restarted, msg.scope_id)
+        await restarted.acknowledge_inputs(msg.entity_scope, ids, turn_id="resumed")
+        assert await eligible(restarted, msg.scope_id) == ids
+    finally:
+        await restarted.close()
+
+
 @pytest.mark.parametrize("stage", ["before", "queued", "accepted"])
 async def test_cancel_is_durable_and_scoped(sqlite: SqliteBackend, stage: str) -> None:
     from agent.mind.interrupt import InterruptRegistry
@@ -124,6 +187,10 @@ async def test_cancel_is_durable_and_scoped(sqlite: SqliteBackend, stage: str) -
         from services.chat import clean_message_for_display
         history, = await sqlite.fetch_conversation_with_id(scope_type="user", scope_id=msg.scope_id)
         assert clean_message_for_display(history)["delivery"] == "cancelled"
+        assert not await sqlite.fetch_conversation(scope_type="user", scope_id=msg.scope_id, limit=1)
+        assert not await sqlite.fetch_conversation_from_id("user", msg.scope_id, history["id"])
+        assert not await sqlite.find_conversation_by_message_id("stop")
+        assert await sqlite.count_pending_conversation_embeddings() == 0
     assert await sqlite.sessions.reserve(incoming("stop", "其他", "other").entity_scope, "stop", "synthetic")
 
 
@@ -168,9 +235,12 @@ async def test_exclusion_survives_delayed_reply(sqlite: SqliteBackend, monkeypat
         assert effective_mode(scope) == "normal"
 
 
-@pytest.mark.parametrize("chat_id, user_id", [(None, "web_user"), ("default", "web_user"), ("default", "custom")])
+@pytest.mark.parametrize("chat_id, user_id", [
+    (None, "web_user"), ("default", "web_user"), ("default", "custom"), ("web_user", "web_user"),
+    ("thread", "custom"), ("work:12", "web_user"),
+])
 async def test_default_chat_has_one_scope(sqlite: SqliteBackend, chat_id: str | None, user_id: str) -> None:
-    """默认会话写入、回执、记忆设置应解析为同一会话。"""
+    """发送、历史、回执和记忆设置必须定位到同一会话。"""
     svc = ChatService()
     runtime = SimpleNamespace(data_center=SimpleNamespace(sqlite=sqlite))
     data = ConversationData(StorageRouter(sqlite=sqlite))
@@ -185,10 +255,13 @@ async def test_default_chat_has_one_scope(sqlite: SqliteBackend, chat_id: str | 
     with patch("services.chat.require_runtime", return_value=runtime), patch.object(
         svc, "send_message", side_effect=deliver,
     ):
-        await svc.memory_mode("default", "off", user_id)
+        await svc.memory_mode(chat_id or "default", "off", user_id)
         await svc.send_web_message("合成消息", chat_id=chat_id, message_id="m", user_id=user_id)
-        found = await svc.receipt("default", "m", user_id)
+        found = await svc.receipt(chat_id or "default", "m", user_id)
         target, = admitted
+        assert target.scope_id == normalize_web_scope_id(user_id, chat_id)
+        assert target.scope_id == normalize_web_scope_id(target.scope_id, chat_id)
+        assert target.scope_id == normalize_web_scope_id(target.scope_id.removeprefix("webui:"))
         observed = (found["status"], await sqlite.sessions.mode(target.entity_scope))
         assert observed == ("accepted", "off")
 

@@ -2,11 +2,53 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 
 import aiosqlite
 
 from agent.messages import build_entity_scope
+
+from .conversation_visibility import PENDING_RECEIPT
+
+_NEEDS_VECTOR = "memory_excluded=0 AND embedding_blob IS NULL AND role IN ('user','assistant')"
+
+
+async def init_message_indexes(db: aiosqlite.Connection, columns: set[str]) -> None:
+    """补齐旧库缺失的消息列，再创建只覆盖待处理行的索引。"""
+    if "trigger_mind" not in columns:
+        await db.execute("ALTER TABLE conversation_messages ADD COLUMN trigger_mind INTEGER NOT NULL DEFAULT 0")
+    if "reply_pending" not in columns:
+        await _upgrade_reply_progress(db)
+    if "media_json" not in columns:
+        await db.execute("ALTER TABLE conversation_messages ADD COLUMN media_json TEXT NOT NULL DEFAULT ''")
+    if "embedding_blob" not in columns:
+        await db.execute("ALTER TABLE conversation_messages ADD COLUMN embedding_blob BLOB")
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reply_pending ON conversation_messages(ts_ns) WHERE reply_pending=1"
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pending_source ON conversation_messages(scope_type,scope_id) "
+        "WHERE reply_pending=1"
+    )
+    await db.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_embedding_queue ON conversation_messages(ts_ns) WHERE {_NEEDS_VECTOR}"
+    )
+
+
+def embedding_filter(
+    max_age_days: int, scope_type: str = "", scope_id: str = "",
+) -> tuple[str, list[str | int]]:
+    """计数和消费使用相同的索引条件与回执状态。"""
+    conditions = [_NEEDS_VECTOR, f"NOT ({PENDING_RECEIPT})"]
+    params: list[str | int] = []
+    if scope_type and scope_id:
+        conditions.append("scope_type=? AND scope_id=?")
+        params.extend((scope_type, scope_id))
+    if max_age_days > 0:
+        conditions.append("ts_ns>=?")
+        params.append(time.time_ns() - max_age_days * 86_400 * 10**9)
+    return " AND ".join(conditions), params
 
 
 async def sweep_empty(
@@ -51,7 +93,7 @@ async def save_embeddings(
     return cursor.rowcount
 
 
-async def upgrade_reply_progress(db: aiosqlite.Connection) -> None:
+async def _upgrade_reply_progress(db: aiosqlite.Connection) -> None:
     """旧库只继承原恢复规则能够确认的末行，避免把历史对话重新派发。"""
     from agent.context.message_schema import is_genuine_user_message
 

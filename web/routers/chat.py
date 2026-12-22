@@ -249,7 +249,7 @@ async def get_history(
 ) -> List[Dict[str, Any]]:
     if before_id is not None and after_id is not None:
         raise HTTPException(422, "before_id and after_id cannot be combined")
-    effective_scope = _fold_scope(scope_id, chat_id)
+    effective_scope = normalize_web_scope_id(scope_id, chat_id)
     raw = await _chat_svc.load_history(scope_id=effective_scope, limit=limit, before_id=before_id, after_id=after_id)
     return [clean_message_for_display(m) for m in raw]
 
@@ -272,18 +272,12 @@ class UnfoldRequest(BaseModel):
     fold_id: int
 
 
-def _fold_scope(scope_id: str, chat_id: Optional[str]) -> str:
-    """fold 系列端点的 scope 拼接（与 /history 同一规则）。"""
-    base_scope = normalize_web_scope_id(scope_id)
-    return f"{base_scope}#{chat_id}" if chat_id and chat_id != "default" else base_scope
-
-
 @router.post("/fold")
 async def fold_conversation(req: FoldRequest) -> Dict[str, Any]:
     """换向折叠：from_message_id 之后的消息折叠出上下文（DB 保留可恢复）。"""
     try:
         return await _chat_svc.fold_conversation(
-            scope_id=_fold_scope(req.scope_id, req.chat_id),
+            scope_id=normalize_web_scope_id(req.scope_id, req.chat_id),
             from_message_id=req.from_message_id,
         )
     except ValueError as exc:
@@ -306,7 +300,7 @@ async def list_folds(
 ) -> Dict[str, Any]:
     """列出该会话生效中的折叠段（前端折叠 chip 数据源）。"""
     folds = await _chat_svc.list_conversation_folds(
-        scope_id=_fold_scope(scope_id, chat_id)
+        scope_id=normalize_web_scope_id(scope_id, chat_id)
     )
     return {"folds": folds}
 

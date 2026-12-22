@@ -13,7 +13,7 @@ import aiosqlite
 
 from agent.messages import build_entity_scope, build_scope_id, parse_entity_scope
 from agent.session_memory import MemoryMode as MemoryMode
-from agent.storage.conversation_visibility import VISIBLE_MESSAGE
+from agent.storage.conversation_visibility import PENDING_RECEIPT, VISIBLE_MESSAGE
 
 
 class Receipt(TypedDict):
@@ -123,12 +123,13 @@ class SessionState:
 
     async def valid_sources(self, rows: list[dict]) -> bool:
         """复核冻结批次的原文、可见性和记忆限制。"""
-        db = await self._connection()
         expected = {int(r["id"]): r["content"] for r in rows}
-        actual = await db.execute_fetchall(
-            f"SELECT m.id,m.content FROM conversation_messages m WHERE memory_excluded=0 AND {VISIBLE_MESSAGE} "
-            "AND m.id IN (SELECT value FROM json_each(?))", (json.dumps(list(expected)),),
-        )
+        async with self._writer() as db:
+            actual = await db.execute_fetchall(
+                f"SELECT m.id,m.content FROM conversation_messages m WHERE memory_excluded=0 AND {VISIBLE_MESSAGE} "
+                f"AND NOT ({PENDING_RECEIPT}) AND m.id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(expected)),),
+            )
         return {r[0]: r[1] for r in actual} == expected
 
     async def excluded(self, ids: tuple[int, ...]) -> frozenset[int]:
@@ -178,7 +179,7 @@ class SessionState:
 
     async def cancel_queued(self, scope: str, cid: str) -> Receipt:
         """与认领、入库共用写锁。迟到的同编号请求只返回取消事实。"""
-        async with self._writer() as db:
+        async with self.commit_lock(scope), self._writer() as db:
             if not cid:
                 pending = list(await db.execute_fetchall(
                     "SELECT cid FROM chat_receipts WHERE scope=? AND status IN ('queued','accepted') LIMIT 2",
@@ -201,7 +202,7 @@ class SessionState:
                 "SELECT status,row_id,turn_id FROM chat_receipts WHERE scope=? AND cid=?", (scope, cid),
             )
             if row[0] == "cancelled" and row[1] is not None:
-                await db.execute("UPDATE conversation_messages SET reply_pending=0,memory_excluded=1,"
+                await db.execute("UPDATE conversation_messages SET reply_pending=0,memory_excluded=MAX(memory_excluded,1),"
                                  "embedding_blob=NULL WHERE id=?", (row[1],))
                 self.has_exclusions = True
                 self._invalidate()

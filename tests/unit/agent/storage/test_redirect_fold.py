@@ -145,6 +145,70 @@ class TestFoldService:
         monkeypatch.setattr(chat_mod, "get_runtime", lambda: rt)
         monkeypatch.setattr(chat_mod, "is_ready", lambda: True)
 
+    async def test_cancelled_rows_never_enter_redirect_prompt_or_fallback(self, sqlite, monkeypatch) -> None:
+        from unittest.mock import AsyncMock
+
+        from agent.messages import MessageUser
+        from agent.storage.storage_router import StorageRouter
+        from services import chat
+
+        self._runtime(sqlite, monkeypatch)
+        summarize = AsyncMock(return_value="")
+        monkeypatch.setattr(chat.get_runtime().mind.model_invoker, "summarize_text", summarize)
+        data = ConversationData(StorageRouter(sqlite=sqlite))
+        anchor, = await _seed(sqlite, ["a1"])
+
+        async def send(cid: str) -> int:
+            msg = MessageUser(uid="web_user", adapter_key="webui", session_id="c1", adapter_message_id=cid,
+                              text_content="撤销 CORAL-731", to_me=True)
+            assert await sqlite.sessions.reserve(msg.entity_scope, cid, cid)
+            assert await data.add_conversation_record_by_everything(msg)
+            if cid != "pending":
+                await sqlite.sessions.cancel_queued(msg.entity_scope, cid)
+            return msg._conversation_row_id
+
+        await send("first")
+        svc = chat.ChatService()
+        with pytest.raises(ValueError, match="没有可折叠"):
+            await svc.fold_conversation(scope_id=_SCOPE[1], from_message_id=anchor)
+        summarize.assert_not_awaited()
+        last, = await _seed(sqlite, ["a2"])
+        await send("tail")
+        pending = await send("pending")
+        result = await svc.fold_conversation(scope_id=_SCOPE[1], from_message_id=anchor)
+        assert result["folded_count"] == 1 and "a2" in result["summary"]
+        assert "CORAL-731" not in str(summarize.await_args)
+        assert (await sqlite.list_conversation_folds(*_SCOPE))[0]["to_msg_id"] == last
+        assert [m["id"] for m in await sqlite.pending_window(*_SCOPE)] == [pending]
+
+    async def test_redirect_rechecks_read_range_but_allows_appends(self, sqlite, monkeypatch) -> None:
+        from services import chat
+
+        self._runtime(sqlite, monkeypatch)
+        anchor, later = await _seed(sqlite, ["a1", "a2"])
+
+        async def edit(prompt: str) -> str:
+            await sqlite.update_conversation_message(later, "修订正文")
+            return "已经过时"
+
+        async def append(prompt: str) -> str:
+            await _seed(sqlite, ["a3"])
+            return "仅折叠修订正文"
+
+        invoker = chat.get_runtime().mind.model_invoker
+        monkeypatch.setattr(invoker, "summarize_text", edit)
+        with pytest.raises(ValueError, match="变化"):
+            await chat.ChatService().fold_conversation(scope_id=_SCOPE[1], from_message_id=anchor)
+        assert not await sqlite.list_conversation_folds(*_SCOPE)
+        monkeypatch.setattr(invoker, "summarize_text", append)
+        await chat.ChatService().fold_conversation(scope_id=_SCOPE[1], from_message_id=anchor)
+        rows = await sqlite.fetch_conversation_multi(scopes=[_SCOPE], limit=10)
+        assert "仅折叠修订正文" in rows[1]["content"] and rows[-1]["content"] == "a3"
+        await sqlite.update_conversation_message(later, "二次修订")
+        rows = await sqlite.fetch_conversation_multi(scopes=[_SCOPE], limit=10)
+        assert "仅折叠修订正文" not in str(rows) and "二次修订" not in str(rows)
+        assert "换向折叠" in rows[1]["content"]
+
     async def test_fold_creates_range_and_summary(self, sqlite, monkeypatch) -> None:
         from services.chat import ChatService
         self._runtime(sqlite, monkeypatch)

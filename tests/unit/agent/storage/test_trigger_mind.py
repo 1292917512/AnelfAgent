@@ -112,16 +112,20 @@ class TestDataCenterPassthrough:
             await sqlite.close()
 
 
-async def test_upgrade_only_restores_legacy_tail_and_never_reopens_confirmed_input(tmp_path) -> None:
+@pytest.mark.parametrize("has_trigger", [True, False])
+async def test_upgrade_only_restores_legacy_tail_and_never_reopens_confirmed_input(tmp_path, has_trigger: bool) -> None:
     import sqlite3
 
     path = tmp_path / "old.sqlite3"
     db = sqlite3.connect(path)
     db.execute("""CREATE TABLE conversation_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT, scope_type TEXT, scope_id TEXT, role TEXT, content TEXT,
-        ts_ns INTEGER, adapter_key TEXT, trigger_mind INTEGER, embedding_blob BLOB)""")
-    db.executemany("INSERT INTO conversation_messages VALUES(NULL,'user',?,?,'[uid:1] hello',100,'qq',1,NULL)",
+        ts_ns INTEGER, adapter_key TEXT)""")
+    db.executemany("INSERT INTO conversation_messages VALUES(NULL,'user',?,?,'[uid:1] hello',100,'qq')",
                    [("qq:1", "user"), ("qq:1", "assistant"), ("qq:2", "user"), ("qq:3", "system")])
+    if has_trigger:
+        db.execute("ALTER TABLE conversation_messages ADD COLUMN trigger_mind INTEGER DEFAULT 1")
+        db.execute("ALTER TABLE conversation_messages ADD COLUMN embedding_blob BLOB")
     db.commit()
     db.close()
     for attempt in range(2):
@@ -130,9 +134,10 @@ async def test_upgrade_only_restores_legacy_tail_and_never_reopens_confirmed_inp
             assert await backend.count_conversation(scope_type="user", scope_id="qq:1") == 2
             conn = await backend._get_db()
             indexes = await conn.execute_fetchall("PRAGMA index_list(conversation_messages)")
-            assert [r[1] for r in indexes].count("idx_conversation_scope_row") == 1
+            assert {"idx_conversation_scope_row", "idx_embedding_queue"} <= {r[1] for r in indexes}
+            assert await backend.count_pending_conversation_embeddings(max_age_days=0) == 3
             rows = await backend.pending_replies(0)
-            if attempt == 0:
+            if has_trigger and attempt == 0:
                 assert [r["scope_id"] for r in rows] == ["qq:2"]
                 await backend.acknowledge_inputs("user_qq:2", frozenset({rows[0]["id"]}))
             else:

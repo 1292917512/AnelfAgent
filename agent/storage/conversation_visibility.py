@@ -16,8 +16,9 @@ _ACTIVE_FOLD = """
     WHERE f.scope_type=m.scope_type AND f.scope_id=m.scope_id AND f.active=1
       AND m.id > f.from_msg_id AND m.id <= f.to_msg_id
 """
-_NOT_CANCELLED = "NOT EXISTS (SELECT 1 FROM chat_receipts c WHERE c.row_id=m.id AND c.status='cancelled')"
-VISIBLE_MESSAGE = f"{_NOT_CANCELLED} AND NOT EXISTS (SELECT 1 {_ACTIVE_FOLD})"
+CANCELLED = "EXISTS (SELECT 1 FROM chat_receipts c WHERE c.row_id=m.id AND c.status='cancelled')"
+VISIBLE_MESSAGE = f"NOT {CANCELLED} AND NOT EXISTS (SELECT 1 {_ACTIVE_FOLD})"
+PENDING_RECEIPT = "m.reply_pending=1 AND EXISTS (SELECT 1 FROM chat_receipts c WHERE c.row_id=m.id)"
 
 # 允许从更早处重新换向。嵌套时只保留最外层标记，并以段尾行号推进水位。
 _WINDOW = f"""
@@ -25,8 +26,42 @@ _WINDOW = f"""
     LEFT JOIN conversation_folds AS fold ON fold.id = (
         SELECT f.id {_ACTIVE_FOLD} ORDER BY f.from_msg_id, f.id LIMIT 1
     )
-    WHERE {_NOT_CANCELLED} AND (fold.id IS NULL OR m.id=fold.to_msg_id)
+    WHERE NOT {CANCELLED} AND (fold.id IS NULL OR m.id=fold.to_msg_id)
 """
+
+
+async def redirect_material(
+    db: aiosqlite.Connection, kind: str, sid: str, anchor: int, *, through_id: int | None = None,
+) -> list[dict]:
+    """按原文行号读取可放弃的连续窗口，嵌套分支只读标记，未结算的来信留在窗口外。"""
+    existing = await db.execute_fetchall(
+        "SELECT id,from_msg_id FROM conversation_folds WHERE scope_type=? AND scope_id=? AND active=1 "
+        "AND from_msg_id<=? AND to_msg_id>=? ORDER BY from_msg_id LIMIT 1", (kind, sid, anchor, anchor),
+    )
+    if existing:
+        (fold_id, start), = existing
+        if start == anchor:
+            raise ValueError(f"该处已有生效中的折叠 #{fold_id}")
+        raise ValueError(f"该消息已在折叠段 #{fold_id} 内，请先恢复该折叠")
+    async with db.execute(f"""
+        SELECT m.id,m.role,CASE WHEN fold.id IS NULL THEN m.content ELSE fold.summary END,
+               fold.id,m.reply_pending
+        {_WINDOW} AND m.scope_type=? AND m.scope_id=? AND m.id>=? AND (? IS NULL OR m.id<=?)
+        ORDER BY m.id LIMIT 2000
+    """, (kind, sid, anchor, through_id, through_id)) as cursor:
+        first = await cursor.fetchone()
+        if not first or first[0] != anchor:
+            raise ValueError(f"消息 {anchor} 在该会话中不存在或不可见")
+        rows = []
+        async for row_id, role, content, fold_id, pending in cursor:
+            if pending and fold_id is None:
+                break
+            if fold_id is not None:
+                role, content = "system", f"已折叠的分支：{content}"
+            rows.append({"id": row_id, "role": role, "content": content})
+    if not rows:
+        raise ValueError("该消息之后没有可折叠的消息")
+    return rows
 
 
 def _bounds(scopes: list[tuple[str, str]], watermarks: dict | None,
@@ -93,13 +128,18 @@ async def window_count(
         f"SELECT 1 FROM conversation_folds WHERE active=1 AND ({keys}) LIMIT 1",
         [part for scope in scopes for part in scope],
     )
-    source = _WINDOW + " AND" if folded else f"FROM conversation_messages AS m WHERE {_NOT_CANCELLED} AND"
+    source = _WINDOW + " AND" if folded else f"FROM conversation_messages AS m WHERE NOT {CANCELLED} AND"
     cursor = await db.execute(f"SELECT COUNT(*) {source} ({bounds})", params)
     return int(required_row(await cursor.fetchone())[0])
 
 
-async def invalidate_summary(db: aiosqlite.Connection, kind: str, sid: str) -> None:
+async def invalidate_summary(db: aiosqlite.Connection, kind: str, sid: str, *, changed_id: int | None = None) -> None:
     """在原文变更事务内丢弃相关摘要，包含引用这个别名的合并摘要。"""
+    if changed_id is not None:
+        await db.execute(
+            "UPDATE conversation_folds SET summary='' WHERE scope_type=? AND scope_id=? AND active=1 "
+            "AND from_msg_id<? AND to_msg_id>=?", (kind, sid, changed_id, changed_id),
+        )
     await db.execute("""
         DELETE FROM conversation_summary WHERE (scope_type=? AND scope_id=?)
         OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(watermarks_json) THEN watermarks_json ELSE '{}' END)

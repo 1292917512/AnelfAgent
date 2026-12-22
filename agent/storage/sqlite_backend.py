@@ -7,7 +7,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, NotRequired, Optional, TypedDict, Unpack
+from typing import TYPE_CHECKING, Any, AsyncIterator, NotRequired, Optional, TypedDict, Unpack
 
 import aiosqlite
 
@@ -15,12 +15,20 @@ from agent.messages import build_entity_scope
 from agent.messages.media import MediaMessage
 from agent.storage.session_state import SessionState, accept_message, init_session_state
 from core.log import log
-from core.sqlite_utils import escape_like, required_row
+from core.sqlite_utils import escape_like
 from core.tags import etag_all, get_time_tag, tag_label
 
 from . import conversation_maintenance
 from .conversation_search import ConversationSearch
-from .conversation_visibility import VISIBLE_MESSAGE, fetch_window, invalidate_summary, window_count
+from .conversation_visibility import (
+    CANCELLED,
+    PENDING_RECEIPT,
+    VISIBLE_MESSAGE,
+    fetch_window,
+    invalidate_summary,
+    redirect_material,
+    window_count,
+)
 from .profile_store import ProfileStore, init_profile_operations, profile_revision
 from .work_history import (
     WorkReceipt,
@@ -32,6 +40,9 @@ from .work_history import (
     init_work_history,
     recent_work,
 )
+
+if TYPE_CHECKING:
+    from agent.memory.embedding import Embedder
 
 # 连接健康检查节流间隔（秒）：避免每次 _get_db 都执行 SELECT 1
 _HEALTH_CHECK_INTERVAL = 30.0
@@ -144,7 +155,7 @@ class SqliteBackend:
         except Exception as exc:
             log(f"对话 embedding backlog 注册失败: {exc}", "DEBUG")
 
-    async def _conversation_backfill(self, embedder: object, batch_size: int) -> int:
+    async def _conversation_backfill(self, embedder: Embedder, batch_size: int) -> int:
         """EmbeddingWorker backlog 处理器：按配置批量回填对话消息向量。"""
         from core.config import get_config_int
         conv_batch = get_config_int("conv_recall_backfill_batch", batch_size)
@@ -387,19 +398,7 @@ class SqliteBackend:
             cursor = await db.execute("PRAGMA table_info(conversation_messages)")
             message_cols = {row[1] for row in await cursor.fetchall()}
             await init_session_state(db, message_cols)
-            if "reply_pending" not in message_cols:
-                await conversation_maintenance.upgrade_reply_progress(db)
-            await db.execute(
-                "CREATE INDEX IF NOT EXISTS idx_reply_pending ON conversation_messages(ts_ns) WHERE reply_pending=1"
-            )
-            await db.execute(
-                "CREATE INDEX IF NOT EXISTS idx_pending_source ON conversation_messages(scope_type,scope_id) "
-                "WHERE reply_pending=1"
-            )
-            if "media_json" not in message_cols:
-                await db.execute(
-                    "ALTER TABLE conversation_messages ADD COLUMN media_json TEXT NOT NULL DEFAULT ''"
-                )
+            await conversation_maintenance.init_message_indexes(db, message_cols)
             # id 水位线列：同 ts_ns 并列的消息靠 id 决胜，避免边界消息永久不可见
             cursor = await db.execute("PRAGMA table_info(conversation_summary)")
             summary_cols = {row[1] for row in await cursor.fetchall()}
@@ -776,8 +775,8 @@ class SqliteBackend:
         cursor = await db.execute(
             f"""
             SELECT id, role, content, ts_ns
-            FROM conversation_messages
-            WHERE scope_type=? AND scope_id=? {role_filter}
+            FROM conversation_messages AS m
+            WHERE scope_type=? AND scope_id=? {role_filter} AND {VISIBLE_MESSAGE}
             ORDER BY ts_ns DESC, id DESC
             LIMIT ?
             """,
@@ -882,6 +881,12 @@ class SqliteBackend:
     # 换向折叠（conversation_folds）
     # ------------------------------------------------------------------
 
+    async def redirect_material(self, kind: str, sid: str, anchor: int) -> list[dict]:
+        """获取换向摘要素材，生成摘要时不持有数据库锁。"""
+        db = await self._get_db()
+        async with self._write_lock:
+            return await redirect_material(db, kind, sid, anchor)
+
     async def create_conversation_fold(
         self,
         *,
@@ -891,9 +896,15 @@ class SqliteBackend:
         to_msg_id: int,
         summary: str,
         folded_count: int,
+        expected: list[dict] | None = None,
     ) -> int:
         """登记一次换向折叠（from_msg_id 之后、to_msg_id 及之前的消息段），返回 fold id。"""
         async with self._write_tx() as db:
+            if expected is not None:
+                await db.execute("BEGIN IMMEDIATE")
+                current = await redirect_material(db, scope_type, scope_id, from_msg_id, through_id=to_msg_id)
+                if current != expected:
+                    raise ValueError("折叠范围内的原文发生变化，请重新确认")
             cursor = await db.execute(
                 """
                 INSERT INTO conversation_folds(
@@ -966,11 +977,11 @@ class SqliteBackend:
     async def fetch_conversation_from_id(
         self, scope_type: str, scope_id: str, from_id: int, *, limit: int = 2000
     ) -> list[dict]:
-        """取 scope 内 id >= from_id 的消息（升序；换向折叠的范围确定与摘要素材）。"""
+        """按行号升序读取原始记录，供指定来源核验。"""
         db = await self._get_db()
         cursor = await db.execute(
-            "SELECT id, role, content, ts_ns FROM conversation_messages "
-            "WHERE scope_type=? AND scope_id=? AND id >= ? ORDER BY id ASC LIMIT ?",
+            "SELECT id, role, content, ts_ns FROM conversation_messages AS m "
+            f"WHERE scope_type=? AND scope_id=? AND id >= ? AND NOT {CANCELLED} ORDER BY id ASC LIMIT ?",
             (scope_type, scope_id, int(from_id), int(limit)),
         )
         return [
@@ -1488,8 +1499,10 @@ class SqliteBackend:
         if for_memory:
             where.extend(("memory_excluded=0", VISIBLE_MESSAGE))
             fields += ", EXISTS(SELECT 1 FROM reply_work_history w WHERE w.message_row=m.id)"
+            if after_id is not None:
+                fields += f", ({PENDING_RECEIPT})"
         elif not visible_only:
-            fields += ", EXISTS(SELECT 1 FROM chat_receipts c WHERE c.row_id=m.id AND c.status='cancelled')"
+            fields += f", {CANCELLED}"
 
         def result_row(row: aiosqlite.Row) -> dict[str, Any]:
             result = {"id": row[0], "role": row[1], "content": row[2], "ts_ns": row[3]}
@@ -1513,27 +1526,28 @@ class SqliteBackend:
         if after_id is not None:
             where.append("id>?")
             params.append(int(after_id))
-            cursor = await db.execute(
-                f"SELECT {fields} FROM conversation_messages AS m "
-                f"WHERE {' AND '.join(where)} ORDER BY id ASC LIMIT ?",
-                (*params, int(limit)),
-            )
-            rows = list(await cursor.fetchall())
-            return [result_row(row) for row in rows]
-        if before_id is not None and before_ts_ns is not None:
+        elif before_id is not None and before_ts_ns is not None:
             where.append("(ts_ns, id) < (?, ?)")
             params.extend((before_ts_ns, before_id))
         elif before_id is not None:
             where.append("id<?")
             params.append(int(before_id))
-        cursor = await db.execute(
-            f"SELECT {fields} FROM conversation_messages AS m "
-            f"WHERE {' AND '.join(where)} ORDER BY ts_ns DESC, id DESC LIMIT ?",
-            (*params, int(limit)),
-        )
-        rows = list(await cursor.fetchall())
-        rows.reverse()
-        return [result_row(row) for row in rows]
+        order = "id ASC" if after_id is not None else "ts_ns DESC, id DESC"
+        sql = f"SELECT {fields} FROM conversation_messages AS m WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?"
+        if for_memory and after_id is not None:
+            # 共享连接须读到消息和回执同时入库的快照。捕获游标停在可撤回的第一行之前。
+            async with self._write_lock:
+                rows = await db.execute_fetchall(sql, (*params, int(limit)))
+            page = []
+            for row in rows:
+                if row[6]:
+                    break
+                page.append(result_row(row))
+            return page
+        records = list(await db.execute_fetchall(sql, (*params, int(limit))))
+        if after_id is None:
+            records.reverse()
+        return [result_row(row) for row in records]
 
     async def count_conversation(self, *, scope_type: str, scope_id: str) -> int:
         """统计该 scope 的对话消息总数（含窗口外历史，溢出提示感知用）。"""
@@ -1596,7 +1610,7 @@ class SqliteBackend:
 
         needle = tag_label("message_id", message_id)
         db = await self._get_db()
-        conditions = ["content LIKE ?"]
+        conditions = ["content LIKE ?", f"NOT {CANCELLED}"]
         params: list = [f"%{needle}%"]
         if scope_type and scope_id:
             conditions.append("scope_type=? AND scope_id=?")
@@ -1604,7 +1618,7 @@ class SqliteBackend:
         params.append(max(1, int(candidate_limit)))
 
         cursor = await db.execute(
-            "SELECT id, scope_type, scope_id, role, content, ts_ns FROM conversation_messages "
+            "SELECT id, scope_type, scope_id, role, content, ts_ns FROM conversation_messages AS m "
             f"WHERE {' AND '.join(conditions)} ORDER BY ts_ns DESC LIMIT ?",
             params,
         )
@@ -1690,16 +1704,10 @@ class SqliteBackend:
     async def count_pending_conversation_embeddings(self, max_age_days: int = 30) -> int:
         """统计时间窗内待回填向量的对话消息数（统计口径与回填条件一致）。"""
         db = await self._get_db()
-        conditions = ["memory_excluded=0", "embedding_blob IS NULL", "role IN ('user','assistant')"]
-        params: list = []
-        if max_age_days > 0:
-            conditions.append("ts_ns >= ?")
-            params.append(int((time.time() - max_age_days * 86400) * 1e9))
-        cursor = await db.execute(
-            f"SELECT COUNT(*) FROM conversation_messages WHERE {' AND '.join(conditions)}",
-            params,
-        )
-        return int(required_row(await cursor.fetchone())[0])
+        where, params = conversation_maintenance.embedding_filter(max_age_days)
+        async with self._write_lock:
+            row, = await db.execute_fetchall(f"SELECT COUNT(*) FROM conversation_messages AS m WHERE {where}", params)
+        return int(row[0])
 
     async def clear_conversation_embeddings(self) -> int:
         """清空全部对话消息向量（切换 embedding 模型后由后台 worker 重建）。"""
@@ -1713,7 +1721,7 @@ class SqliteBackend:
 
     async def backfill_conversation_embeddings(
         self,
-        embedder: object,
+        embedder: Embedder,
         *,
         scope_type: str = "",
         scope_id: str = "",
@@ -1728,26 +1736,16 @@ class SqliteBackend:
         """
         db = await self._get_db()
 
-        conditions = ["memory_excluded=0", "embedding_blob IS NULL", "role IN ('user','assistant')"]
-        params: list = []
-        if scope_type and scope_id:
-            conditions.append("scope_type=? AND scope_id=?")
-            params.extend([scope_type, scope_id])
-        if max_age_days > 0:
-            conditions.append("ts_ns >= ?")
-            params.append(int((time.time() - max_age_days * 86400) * 1e9))
-        params.append(batch_size)
-
-        cursor = await db.execute(
-            f"SELECT id, content FROM conversation_messages "
-            f"WHERE {' AND '.join(conditions)} LIMIT ?",
-            params,
-        )
-        rows = list(await cursor.fetchall())
+        where, params = conversation_maintenance.embedding_filter(max_age_days, scope_type, scope_id)
+        async with self._write_lock:
+            rows = list(await db.execute_fetchall(
+                f"SELECT id, content FROM conversation_messages AS m WHERE {where} ORDER BY ts_ns, id LIMIT ?",
+                (*params, batch_size),
+            ))
         if not rows:
             return 0
 
-        vecs = await embedder.embed_text([row[1] for row in rows])  # type: ignore[attr-defined]
+        vecs = await embedder.embed_text([row[1] for row in rows])
         if len(vecs) != len(rows):
             return 0
         async with self._write_tx() as db:
@@ -1791,7 +1789,7 @@ class SqliteBackend:
         async with self._write_tx() as db:
             deleted = await db.execute("DELETE FROM conversation_messages WHERE id=? RETURNING scope_type,scope_id", (row_id,))
             if scope := await deleted.fetchone():
-                await invalidate_summary(db, scope[0], scope[1])
+                await invalidate_summary(db, scope[0], scope[1], changed_id=row_id)
             await db.commit()
             self.invalidate_conversation_windows()
 
@@ -1815,7 +1813,7 @@ class SqliteBackend:
                 # 共享连接上的后续操作（如迁移的 VACUUM INTO 会因事务中报错）
                 await db.commit()
                 return False
-            await invalidate_summary(db, scope[0], scope[1])
+            await invalidate_summary(db, scope[0], scope[1], changed_id=row_id)
             await db.commit()
             self.invalidate_conversation_windows()
         from agent.memory.embedding import wake_embedding_worker
