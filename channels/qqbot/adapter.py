@@ -260,8 +260,12 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
         """发送 Markdown，支持 [at_uid:成员OpenID] 和显式回复引用。
 
         Args:
+            chat_id: 目标 QQ 会话或用户 ID
+            content: Markdown 正文，提及时填成员 OpenID
             keyboard_id: 平台审批的键盘模板 ID，与 buttons 二选一，模板需平台权限。
-            buttons: 自定义按钮，按行声明，仅单聊和群聊可用；kind 默认 command，点击即发送 data 并引用本消息。
+            buttons: 自定义按钮，按行声明，仅单聊和群聊可用。kind 默认 command，点击即发送 data 并引用本消息
+            session_id: 频道私信的会话目标，普通群聊或单聊省略
+            reply_to_message_id: 需要引用的原消息 ID，普通发送时省略
         """
         return await self.send_text(chat_id, content, parse_mode="markdown", session_id=session_id,
                                     reply_to=reply_to_message_id or None,

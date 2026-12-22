@@ -16,6 +16,9 @@ Model Experience：指定标签可显式穿透归档并查看状态；forget 返
 Token effect：每条归档结果增加时间与原因，拒绝归档时增加短提示，无新增模型调用。
 Cache effect：只进入工具结果，不改变召回范围或稳定前缀。
 合并工具只报告实际重定向的编号，另列跳过项。每个跳过项增加几个 token，仅影响工具结果。
+模型可见：召回参数说明区分关键词、硬过滤和查询深度，标签筛选无结果时提示核实范围。
+Token 影响：复用现有工具定义，空结果提示约 50 token，无额外模型调用。
+缓存影响：注册说明固定，筛选反馈仅随本次工具结果发送，不改对话前缀。
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ from .note_references import Reference
 from .probe import deep_probe_hub
 from .provenance import merge_metadata, note_origin, recall_provenance, visible_provenance
 from .recall_format import format_recall_result
+from .recall_search import prepare_query
 from .store.tag_intel import ASSOC_PREFIXES, ENTITY_PREFIXES
 from .tag_gate import enforce_tag_gate
 
@@ -206,21 +210,12 @@ async def memorize(
     """将一条关键信息存入长期记忆。
 
     Args:
-        content: 要记住的内容（简洁扼要，一两句话）
-        tags: 标签，逗号分隔。前缀：type:(fact/event/permanent) user:频道:uid group:频道:id topic:主题 project:项目 skill:技能名 tag:自定义标签 goal:目标id。
-            与某目标相关的记忆打 goal:xxx 标签，可在目标视角串联召回
-        importance: 重要性 0-1，按校准表取值：0.9+ 身份级事实（姓名/生日/住址/重要关系、
-            用户明确说"记住这个"）；0.8 长期偏好与习惯、重要约定与承诺；0.7 阶段性计划
-            与近期动态；0.6 一般偏好线索；0.5 弱线索。主体是已相识的人时身份/关系级从高档。
-            permanent 类型自动设为 1.0
-        sensitivity: 私密度。normal（默认）/ private（他人私事）/ secret（高度敏感）；
-            私事参与召回照常，转述边界见「记忆体系铁律」
-        temporal_scope: 时间语义，仅事件/状态类填写：state=持续状态（如"在上海出差"，
-            超期自动按过去时转述并降权）/ episode=一次性事件 / pattern=反复模式（默认）。
-            稳定事实（fact）不填
-        linked_to: 关联记忆 ID，逗号分隔（可选，最多 5 条）。仅挂「本条纠正/补充/
-            依赖哪条既有记忆」的具体关系（如纠错教训挂被纠正的旧条目）——recall 命中
-            关联方时会一跳带出本条；同主题关联是标签共现的职责，不要用 linked_to
+        content: 一两句话写清主体和事实
+        tags: 逗号分隔。支持 type:fact/event/permanent、user:频道:uid、group:频道:id、topic:主题、project:项目、skill:技能、tag:自定义、goal:目标id
+        importance: 0–1。身份关系或明确要求记住用 0.9 以上，长期偏好或约定 0.8，近期计划 0.7，一般线索 0.6，弱线索 0.5。permanent 自动为 1
+        sensitivity: normal（默认）、private（私事）、secret（高度敏感），转述见记忆体系铁律
+        temporal_scope: 稳定事实留空。持续状态用 state，单次事件用 episode，反复模式用 pattern
+        linked_to: 被本条纠正、补充或依赖的记忆 ID，最多 5 个，逗号分隔。仅同主题用标签
 
     Returns:
         JSON 字符串。verdict 为落盘裁决：stored（新写入）/ updated（更新既有记忆）/
@@ -459,16 +454,17 @@ async def _upsert_permanent(content: str, tag_list: list[str], importance: float
     group="memory",
     tags=["always"],
     source="mind.memory",
-    description="检索缺少的历史事实。已有原文足够即可作答；同一问题只发一次查询，看结果再决定补查。"
-    "shallow 查明确事实，deep 追关系和因果，overview 含 deep 并综合有效摘要。"
-    "tags 只加权；filter_tags/全部、filter_any/任一、filter_not/排除限定范围。标签可查 memory_index。"
-    "按 mem:ID 用 get_memory 回读；便签按章节行号读。score 表示排序，图谱综合和关联线索须核对原文。"
-    "按发生日查询用 memory_index(activity_from, activity_to)。partial/native_only 表示覆盖有限，conflicts 须先核对。"
-    "forgotten 中 archived 可恢复，tombstone 仅余墓碑。",
+    description="缺少历史证据时检索一次，按结果补查。通常只传 query 和 depth，按要求补充 limit、min_score。"
+    "没有明确要求限定标签时，三个 filter_* 均为空字符串。普通关键词或人名写入 query。全局摘要已就绪时直接用 overview。"
+    "按编号查 get_memory，按发生日查 memory_index。分数用于排序，图谱及 conflicts 须核对原文。"
+    "partial/native_only 覆盖有限。archived 可恢复，tombstone 仅留痕迹。",
     schema_extra={
-        "depth": {"enum": ["shallow", "deep", "overview"]},
+        "depth": {"enum": ["shallow", "deep", "overview"], "default": "shallow"},
         "limit": {"minimum": 1, "maximum": 20},
         "min_score": {"minimum": 0, "maximum": 1},
+        "filter_tags": {"default": ""},
+        "filter_any": {"default": ""},
+        "filter_not": {"default": ""},
     },
 )
 async def recall(
@@ -484,18 +480,14 @@ async def recall(
     """在长期记忆中语义搜索（同时检索 memories 表和 MD 文件索引）。
 
     Args:
-        query: 一次写出完整信息需求（自然语言）；内部扩展检索，不必拆成多条相近查询并行调用
-        tags: 可选标签加权，逗号分隔（如 user:123），命中加分但不过滤
-        limit: 最大返回数量，默认 5
-        min_score: 最低相关度过滤（0-1，相对最高分归一化）。默认 0 不过滤；
-            需要精确模式减少噪音时建议 0.5~0.7，只保留高相关记忆
-        depth: 召回深度。shallow（默认）快速混合检索；deep 追加知识图谱检索、
-            扩大候选池并做二跳标签联想，覆盖更全但更慢；overview 使用已刷新的全局摘要综合回答，
-            摘要失效时退回事实检索。一次选择一档，收到结果后再按缺失信息补查。
-        filter_tags: 硬过滤标签，逗号分隔。结果必须包含全部指定标签；
-            末尾 /* 匹配该标签及 / 分隔的后代。便签按同一小节的显式标签匹配。
-        filter_any: 至少包含其中一个标签，逗号分隔。
-        filter_not: 排除包含任一指定标签的结果，逗号分隔。
+        query: 完整的自然语言问题，写明已知对象与要查的事实
+        depth: 具体事实、位置、偏好、数值用 shallow（默认）。仅需串联多条事实追溯关系或因果用 deep。用已刷新摘要综合全局主题才选 overview
+        limit: 明确要求返回几条，就填该数，否则默认 5
+        min_score: 如要求相关度至少 0.8 就填 0.8，默认 0
+        tags: 可省略。已有标签加权，逗号分隔
+        filter_tags: 只查一个标签或要求多个标签同时匹配时填这里，逗号分隔，末尾 /* 含后代。未指定填 ""
+        filter_any: 仅限要求两个以上指定标签任选其一。单个标签用 filter_tags，关键词写进 query。默认填 ""
+        filter_not: 硬过滤，仅限明确指定要排除的标签，逗号分隔。未指定填 ""
     """
     try:
         deps = _deps()
@@ -511,7 +503,6 @@ async def recall(
                 retryable=False,
                 hint="depth 使用 shallow/deep/overview，limit 为 1–20，min_score 为 0–1",
             )
-        tag_list = _normalize_tags(tags) or None
         from .tag_query import TagQuery
 
         tag_query = TagQuery(
@@ -520,16 +511,9 @@ async def recall(
             none_of=tuple(_normalize_tags(filter_not)),
         )
         hard_tags = tag_query.active
-        is_deep = depth.strip().lower() in {"deep", "overview"}
+        is_deep = depth in {"deep", "overview"}
 
-        # 查询提及识别：查询文本中提到的已知实体/话题自动转为标签加权
-        mention_tags = await store.extract_query_mentions(query)
-        if mention_tags:
-            tag_list = list(dict.fromkeys((tag_list or []) + mention_tags))
-
-        query_vec = None
-        if deps.embedder:
-            query_vec = await deps.embedder.embed_query(query)
+        tag_list, query_vec = await prepare_query(store, deps.embedder, query, _normalize_tags(tags))
 
         from .cognee.config import load_cognee_config
         from .cognee.fusion import RecallDiagnostics, federated_search
@@ -551,36 +535,35 @@ async def recall(
         # 实体标签 → 图谱节点：邻域查询（relations 字段）与 cognee node_name
         # 定向检索共用——聊天对象明确时定向检索精度远高于泛化语义检索
         node_keys = entity_node_keys(tag_list, entity_scope, adapter=_current_scope_adapter())
-        # 遗忘层兜底与主检索并行：归档（可恢复）+ 墓碑（仅痕迹）统一打分
         diagnostics = RecallDiagnostics()
         lexical_sources: list[MemorySearchResult] | None = [] if is_deep and not hard_tags and min_score == 0 else None
-        results, forgotten = await asyncio.gather(
-            federated_search(
-                store.search_unified(
-                    query=query,
-                    query_vec=query_vec,
-                    query_tags=tag_list,
-                    limit=limit * pool_multiplier,
-                    tag_query=tag_query, evidence_candidates=lexical_sources,
-                ),
+        primary = federated_search(
+            store.search_unified(
                 query=query,
-                client=get_cognee_client(),
-                config=cognee_config,
-                limit=limit,
-                tag_query=tag_query,
+                query_vec=query_vec,
                 query_tags=tag_list,
-                deep=is_deep,
-                overview=depth == "overview",
-                diagnostics=diagnostics,
-                resolve_sources=store.resolve_memory_references,
-                node_names=list(dict.fromkeys((tag_list or []) + node_keys)) or None,
+                limit=limit * pool_multiplier,
+                tag_query=tag_query, evidence_candidates=lexical_sources,
             ),
-            store.search_forgotten(
-                query,
-                query_vec,
-                limit=get_config_int("memory_forgotten_recall_limit", 3),
-            ),
+            query=query,
+            client=get_cognee_client(),
+            config=cognee_config,
+            limit=limit,
+            tag_query=tag_query,
+            query_tags=tag_list,
+            deep=is_deep,
+            overview=depth == "overview",
+            diagnostics=diagnostics,
+            resolve_sources=store.resolve_memory_references,
+            node_names=list(dict.fromkeys((tag_list or []) + node_keys)) or None,
         )
+        if hard_tags:
+            results, forgotten = await primary, []
+        else:
+            results, forgotten = await asyncio.gather(
+                primary,
+                store.search_forgotten(query, query_vec, limit=get_config_int("memory_forgotten_recall_limit", 3)),
+            )
 
         if min_score > 0:
             results = [r for r in results if r.score >= min_score]
@@ -611,7 +594,7 @@ async def recall(
         forgotten_items = [
             item
             for item in forgotten
-            if not hard_tags and (item["score"] >= archive_min or (main_empty and item["score"] >= 0.25))
+            if item["score"] >= archive_min or (main_empty and item["score"] >= 0.25)
         ]
         forgotten_out = [_format_forgotten_item(item) for item in forgotten_items]
 
@@ -657,6 +640,11 @@ async def recall(
                 "count": len(items),
                 "depth": depth,
                 "retrieval": diagnostics.result(),
+                **(
+                    {"filter_hint": "本次限定了标签，未找到匹配记录。filter_tags/filter_any/filter_not 只匹配标签。"
+                                    "用 memory_index 核实标签，仅按关键词查询时可移入 query。"}
+                    if hard_tags and main_empty else {}
+                ),
                 **(
                     {
                         "retrieval_hint": "本次未覆盖完整图谱，保留已找到的原生证据。索引未就绪/有积压可查看 cognee_status；空结果不代表事实不存在。"
@@ -1523,8 +1511,7 @@ async def retry_cognee_sync() -> str:
     group="memory",
     tags=["core"],
     source="mind.memory",
-    description="读取最近确认的当前代际 Cognee 数据集及 summary_ready，不等待后台同步。"
-    "catalog_ready=false 表示目录尚未初始化，不代表没有数据。用于选择摘要或冲突审查目标；人物/项目筛选用 recall 标签参数。",
+    description="查维护用的当前 Cognee 数据集名称和 summary_ready。catalog_ready=false 表示目录尚未初始化。查事实、关系或使用现有摘要直接调用 recall。",
 )
 async def list_cognee_datasets() -> str:
     """列出 Cognee datasets。"""
@@ -1825,9 +1812,9 @@ async def delete_entity_profile(scope_type: str, scope_id: str, revision: str) -
     """删除指定实体的画像。
 
     Args:
-        revision: get_entity_profile 返回的编辑基线
         scope_type: 范围类型（user/group/agent）；自画像用 agent + self
         scope_id: 用户 ID 或群组 ID（格式 ``{频道}:{id}``，如 qq:123；传裸 id 时按当前会话频道解析）
+        revision: get_entity_profile 返回的编辑基线
     """
     try:
         from agent.memory.profiles import ProfileWriter
@@ -1859,11 +1846,11 @@ async def update_entity_profile(
     """更新指定实体的画像内容。
 
     Args:
-        reason: 本次修订的依据和理由
-        revision: get_entity_profile 返回的编辑基线
         scope_type: 范围类型（user/group/agent）；自画像用 agent + self
         scope_id: 用户 ID 或群组 ID（格式 ``{频道}:{id}``，如 qq:123；传裸 id 时按当前会话频道解析）
         personality: 新的画像内容（Markdown 格式的结构化描述）
+        revision: get_entity_profile 返回的编辑基线
+        reason: 本次修订的依据和理由
     """
     try:
         if not personality.strip():

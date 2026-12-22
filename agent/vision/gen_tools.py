@@ -150,9 +150,8 @@ async def recognize_image(image_path: str = "", prompt: str = "", provider: str 
     Args:
         image_path: 图片的本地路径、HTTP(S) URL 或 Data URL
         prompt: 具体识别目标及必要背景，如"逐行提取报错文字"；识图模型不会继承当前会话
-        background: 辅助识别是否后台执行，默认 true；false 同步返回描述。原生看图不受影响。
-        provider: auto 优先由视觉主模型直接看图，否则走配置的辅助识别链；也可指定提供者名
-            （可用值见 vision_config(action="providers")，随组件增删变化）
+        provider: auto 优先由视觉主模型看图，否则走辅助识别。可用 vision_config(action="providers") 查提供者名
+        background: 辅助识别默认后台执行，false 同步返回描述。原生看图不受影响
     """
     return await _recognize_visual(image_path, prompt, provider, kwargs, background=background)
 
@@ -169,8 +168,8 @@ async def recognize_video(video_path: str = "", prompt: str = "", provider: str 
     Args:
         video_path: 视频的绝对路径或 URL
         prompt: 可选的分析提示，如"总结视频里发生的事情"
-        background: 默认 true 后台识别并通知所属会话；false 同步返回描述。
         provider: auto（默认，按该模型类型的优先级与切换设置路由）或指定提供者名
+        background: 默认后台识别并通知所属会话，false 同步返回描述
     """
     return await _recognize_visual(video_path, prompt, provider, kwargs, background=background)
 

@@ -255,6 +255,17 @@ class TestRecallSourceMarking:
 
 
 class TestFilterTags:
+    async def test_label_lookup_failure_does_not_remove_explicit_filter(
+        self, bound_store, store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        await store.add(_entry("anchor 发布", ["project:jade"]))
+        await store.add(_entry("anchor 测试", ["project:other"]))
+        monkeypatch.setattr(store, "extract_query_mentions", AsyncMock(side_effect=OSError("unavailable")))
+        result = json.loads(await bound_store.recall("anchor", filter_tags="project:jade"))
+        assert [row["content"] for row in result["results"]] == ["anchor 发布"]
+
     async def test_boolean_hierarchy_filters_and_verifiable_result_contract(self, bound_store, store):
         mid = await store.add(_entry("taganchor " + "事实" * 200, ["project:alpha/backend", "role:owner"]))
         await store.add(_entry("taganchor 旧事实", ["project:alpha/backend", "role:owner", "state:old"]))
@@ -272,13 +283,22 @@ class TestFilterTags:
         result = json.loads(await bound_store.recall("query", **arguments))
         assert "error" in result and "results" not in result
 
-    async def test_hard_filter_excludes_mismatched(self, bound_store, store: MemoryStore) -> None:
+    async def test_hard_filter_excludes_mismatched(self, bound_store, store: MemoryStore, monkeypatch) -> None:
+        from unittest.mock import AsyncMock
+
+        forgotten = AsyncMock(return_value=[])
+        monkeypatch.setattr(store, "search_forgotten", forgotten)
         await store.add(_entry("catnote 猫的记忆", ["user:1", "topic:猫"]))
         await store.add(_entry("catnote 另一条猫记忆", ["user:2", "topic:猫"]))
         result = json.loads(await bound_store.recall("catnote", filter_tags="user:1"))
         contents = [r["content"] for r in result["results"]]
         assert any("猫的记忆" in c for c in contents)
         assert not any("另一条" in c for c in contents)
+        empty = json.loads(await bound_store.recall("catnote", filter_any="catnote", depth="deep"))
+        assert empty["results"] == empty["related"] == []
+        assert "filter_any" in empty["filter_hint"]
+        assert "filter_hint" not in result
+        forgotten.assert_not_awaited()
 
     async def test_soft_tags_do_not_filter(self, bound_store, store: MemoryStore) -> None:
         await store.add(_entry("catnote 猫的记忆甲", ["user:1", "topic:猫"]))

@@ -191,25 +191,11 @@ async def judge(questions: list[dict[str, Any]], state: str = "", context_mode: 
     拆成独立问题并共用状态。
 
     Args:
-        model_id: 判断模型 ID，留空按优先级自动回退；显式指定则只用该原生模型。通过 list_judgment_models 查询、configure_judgment 管理
-        questions: 问题数组，每项 {"id", "type", "instructions", "criteria"}：
-            id 自取（结果按此键返回，不发给模型）；
-            type 为 choice/score/noul/box；box 指明目标和图片序号，返回归一化边界；
-            instructions 为评判指令（字符串，需精确语义时可给结构化对象）；
-            criteria 按题型：choice=选项名→描述字典（选项要互相拉开边界，
-                列表可能不全覆盖时加 other 项）；score=等级描述的有序数组
-                （Jev 至多 10 级，阿里 2~255 级）；noul 可省略，边界
-                模糊时给 {"true": ..., "false": ...} 定义两侧语义
-        state: 被评判的内容（纯文本，或 JSON 字符串——结构化内容的问题里
-            可用 `字段路径` 引用嵌套数据）。与 context_mode 非 none 互斥
-        images: 所有题目共享的有序图片列表，支持工作区路径、HTTP(S) URL 和图片 Data URL；
-            题目可引用第一张、第二张图片。图片只会发往显式启用视觉的原生模型。
-        context_mode: 评判上下文来源。none（默认）= 只评判显式传入的 state；
-            conversation = 注入当前会话最近消息（评判用户意图/情绪/分派等
-            对话内容的常态选择，不必把消息抄进 state）；
-            full = 注入当前会话窗口全量消息 + 折叠摘要（**慎用**：输入
-            token 成本高、长上下文稀释判断注意力，仅在判断确实依赖
-            完整对话脉络时使用）
+        questions: 每项一个判断。choice 选项要能区分，必要时加 other。score 按等级排序。box 指明目标和图片序号
+        state: 待判断的文本或 JSON 字符串，提供时 context_mode 必须为 none
+        context_mode: none（默认）使用 state 或图片，conversation 读取近期消息，full 另含完整窗口与折叠摘要，成本较高
+        model_id: 留空按优先级回退，指定时只用该原生模型。可用 list_judgment_models 查询
+        images: 按顺序共享的图片路径、HTTP(S) URL 或 Data URL，只发给已启用视觉的原生模型
 
     返回 answers：每题含概率分布；choice/score 另有 confidence
     （分布集中度，峰值=1 均匀=0）——高置信可直接行动，低置信宜向用户

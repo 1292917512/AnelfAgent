@@ -55,7 +55,7 @@ from .recall_policy import (
     reference_note_dirs,
     wants_evidence_followup,
 )
-from .recall_search import RecallSearch, SearchTask
+from .recall_search import RecallSearch, SearchTask, prepare_query
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.tag_intel import ASSOC_PREFIXES
 
@@ -742,9 +742,7 @@ class MemoryRetriever:
         # 查询提及识别出的实体/话题标签参与全部 lane 加权）
         t0 = _time.perf_counter()
         planned_queries = [q for q in plan.queries[:3] if q and len(q.strip()) >= 4] or [query]
-        mention_tags = await self._store.extract_query_mentions(query) if query else []
-        query_tags = list(dict.fromkeys(tags + mention_tags)) or None
-        query_vec = await self._embedder.embed_query(query) if query else None
+        query_tags, query_vec = await prepare_query(self._store, self._embedder, query, tags)
         pool_limit = limit * cognee_config.recall_pool_multiplier * (2 if deep else 1)
         reference_dirs = reference_note_dirs()
 

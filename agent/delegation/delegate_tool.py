@@ -69,22 +69,15 @@ async def delegate_task(
     """委托子任务给子代理执行。
 
     Args:
-        goal: 子任务目标（单个任务时必填）
-        context: 背景上下文（子代理只能看到 goal+context，看不到主对话）
-        tasks: 并行任务数组的 JSON 字符串，如 [{"goal":"...","context":"..."}, ...]（提供时忽略 goal）；
-            每项可用 "agent" 指定子代理档案、"difficulty" 指定难度（缺省继承顶层参数）
-        role: 子代理角色：leaf（默认，不可再委托）/ orchestrator（可再委托，有深度限制）
-        background: true 立即返回任务 ID；false 最多等待 30 秒，等待到期仍继续执行。
-            超时仅提醒，可查询进度、等待或主动停止；单个与批量任务均适用
-        max_iterations: 子代理迭代预算（轮次）；0 沿用配置，默认不设上限，正数显式限制
-        difficulty: 难度挡位，等价于指定内置档案 agent_name：1=easy（简单，检索/格式化等机械任务）
-            2=medium（中等，常规分析/执行）3=hard（困难，复杂推理/多步规划）。
-            0/不传=使用默认模型。只需按难度标注，无需关心具体模型。
-        agent_name: 子代理档案名（优先于 difficulty）：档案携带有序模型候选池（首个可用者生效），
-            适合已知某模型更适合某类工作的场景。档案用 create_sub_agent 管理、
-            list_sub_agents 查看（内置 easy/medium/hard 也可直接指定）。
-        fork_context: 是否把主对话近期记录（最近 20 条只读快照）带给子代理，
-            适合"接着当前话题深查"类任务；默认不带（子代理只看 goal+context）
+        goal: 单任务的目标
+        context: 完成任务所需的背景，默认不共享主对话
+        tasks: 并行任务的 JSON 数组字符串，传入后忽略顶层 goal。每项必填 goal，可传 context、agent、difficulty、role、fork_context
+        role: leaf（默认）独立完成，orchestrator 可在深度限制内继续委托
+        background: true 立即返回任务 ID，false 最多等 30 秒。超时后任务继续，可查询进度或停止
+        max_iterations: 正数限制迭代轮次，0 沿用配置
+        difficulty: 0 默认模型，1 简单检索或格式化，2 常规分析或执行，3 复杂推理或规划
+        agent_name: 指定子代理档案，优先于 difficulty。按档案顺序选首个可用模型
+        fork_context: true 附上父会话最近至多 20 条消息的只读文本快照，默认 false
     """
     if not _delegation_enabled():
         return tool_error(
@@ -201,8 +194,7 @@ async def send_to_agent(
     Args:
         delegation_id: 目标委托 ID（delegate_task 返回 / check_background_tasks 查看）
         message: 指令内容（需求变更、补充约束等；应明确说明要调整什么）
-        deliver_as: steer（默认，步骤边界注入——改变进行中的工作）/
-            after（收束边界注入——子代理本要结束时追加续跑）
+        deliver_as: steer（默认）在下一步前调整进行中的任务，after 在任务收尾时追加工作
     """
     if not _delegation_enabled():
         return tool_error(

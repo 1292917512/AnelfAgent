@@ -844,8 +844,7 @@ def search_files(path: str = ".", pattern: str = "*", content_pattern: str = "",
     Args:
         path: 搜索目录或单个文件（相对于工作区根或绝对路径）
         pattern: 文件/目录名 glob，如 'graph'、'*.png'（任意深度）；含 / 时匹配相对路径
-        content_pattern: 文件内容正则（可选）。提供时返回匹配的文件及命中行，
-            如 'def \\w+\\('、'TODO'
+        content_pattern: 文件内容正则，提供时返回匹配文件及命中行
         max_results: 最大返回数量，默认 50，范围 1~200
     """
     try:
@@ -976,11 +975,8 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
 
     Args:
         command: 要执行的 shell 命令字符串
-        timeout: 预期时长（秒）。0 = 自动（前台默认 120，后台默认 1800）。
-            前台到时返回失败结果；后台超过该时长系统提醒你并附最新进度
-            （不自动终止），是否终止由你决定
-        run_in_background: 是否后台执行（构建/训练等长任务）。立即返回任务 ID
-            和输出文件路径，完成后系统自动通知；期间可用 read_file 查看进度
+        timeout: 秒数，0 用默认值。前台到时失败，后台到时只提醒
+        run_in_background: true 立即返回任务 ID 和输出文件路径，可用 read_file 看进度，完成后自动通知
     """
     # 容忍模型传入字符串形式的布尔值
     run_in_background = coerce_bool_arg(run_in_background, False)

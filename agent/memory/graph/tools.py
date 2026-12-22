@@ -141,8 +141,7 @@ async def graph_add_relation(
         symmetric: 是否对称关系（朋友/同事等为 true；喜欢/属于等为 false）
         strength: 关系强度 0-1（反映置信度，默认 0.7）
         evidence: 证据摘要（从哪段对话/哪条记忆得出，必填更佳，便于日后核实）
-        source_memory_id: 溯源的记忆 id（可选，0 表示无）。关系从某条记忆得出时必传——
-            形成图谱→记忆双向溯源（后续 get_memory 可回查关系出处）；对话直出的关系留 0
+        source_memory_id: 关系来自记忆时必填来源 ID，直接来自对话时留 0
     """
     graph = _graph()
     if graph is None:

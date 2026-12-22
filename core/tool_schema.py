@@ -1,9 +1,9 @@
 """
 工具参数 Schema 提取（签名 → ToolParam 列表）。
 
-模型可见：常驻工具展示完整定义，其他已装配方法提供类型和约束，详细说明可按名查询。
-Token 影响：低频方法省去说明、示例与标题，保留原生参数校验信息。
-缓存影响：同一注册定义生成固定签名，查看详情不会改写签名。
+模型可见：常驻工具和按名查询返回完整参数说明，含缩进续行。其余方法仅展示类型和约束。
+Token 影响：续行只计入完整说明，每项通常增加十几个 token，精简签名不变。
+缓存影响：说明只取自注册时的静态文档，运行中的按名查询不会改写签名。
 
 从函数/绑定方法签名与 docstring 自动推导 LLM 工具参数：
 - 跳过 self/cls 与 *args/**kwargs
@@ -102,43 +102,47 @@ def extract_tool_params(func: Callable) -> List[ToolParam]:
                 adapter=adapter,
             )
         )
+    if doc_params and doc_params.keys() == {param.name for param in params}:
+        order = {name: index for index, name in enumerate(doc_params)}
+        params.sort(key=lambda param: (not param.required, order[param.name]))
     return params
 
 
 def parse_docstring_args(docstring: str) -> Dict[str, str]:
-    """从 docstring 提取参数描述（支持 Google style / Sphinx style）。"""
+    """按缩进归并 Google 与 Sphinx 参数说明，避免把示例或返回值解析成参数。"""
     result: Dict[str, str] = {}
-    if not docstring:
-        return result
-
-    lines = docstring.split("\n")
     in_args = False
-
-    for line in lines:
-        stripped = line.strip()
-
-        if stripped.lower() in ("args:", "arguments:", "parameters:"):
-            in_args = True
+    current = ""
+    indent = 0
+    for line in docstring.expandtabs().splitlines():
+        text = line.strip()
+        if not text:
             continue
-
-        if in_args and stripped and not stripped.startswith("-") and ":" not in stripped:
-            if not line.startswith((" ", "\t")):
+        level = len(line) - len(line.lstrip())
+        if current and level > indent:
+            result[current] = f"{result[current]} {text}".lstrip()
+            continue
+        current = ""
+        if text.lower() in {"args:", "arguments:", "parameters:"}:
+            in_args = True
+            indent = level
+            continue
+        if text.startswith(":param "):
+            in_args = False
+            key, sep, value = text[7:].partition(":")
+            name = key.strip().rpartition(" ")[2]
+        elif in_args and level >= indent:
+            key, sep, value = text.lstrip("- ").partition(":")
+            name = key.partition("(")[0].strip()
+            if name.lower() in {"returns", "yields", "raises", "examples", "notes"} and not value:
                 in_args = False
                 continue
-
-        if in_args and ":" in stripped:
-            key, _, desc = stripped.partition(":")
-            key = key.strip().lstrip("-").strip()
-            if key and not key.startswith("*"):
-                result[key] = desc.strip()
-
-        if stripped.startswith(":param "):
-            rest = stripped[7:]
-            key, _, desc = rest.partition(":")
-            key = key.strip()
-            if key:
-                result[key] = desc.strip()
-
+        else:
+            in_args = False
+            continue
+        if sep and name.isidentifier():
+            current, indent = name, level
+            result[name] = value.strip()
     return result
 
 

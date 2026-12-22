@@ -11,7 +11,7 @@ import pytest
 from pydantic import BaseModel, Field
 
 from core.entity import EntityRegistry
-from core.tool_schema import extract_tool_params, native_tool_signature
+from core.tool_schema import extract_tool_params, native_tool_signature, parse_docstring_args
 
 
 class Target(BaseModel):
@@ -34,6 +34,50 @@ def registered_probe():
     )
     yield
     EntityRegistry.unregister("_schema_probe")
+
+
+def test_argument_descriptions_keep_continuations_and_stop_at_sections() -> None:
+    def example(query: str, depth: str) -> None:
+        """查询。
+
+        Args:
+            query (str): 完整问题
+                示例: 标记 project:jade
+            depth: shallow 查事实，
+                deep 追关系，
+                overview 综合摘要。
+
+        Returns:
+            depth: 实际范围
+        """
+
+    assert {p.name: p.description for p in extract_tool_params(example)} == {
+        "query": "完整问题 示例: 标记 project:jade",
+        "depth": "shallow 查事实， deep 追关系， overview 综合摘要。",
+    }
+    assert parse_docstring_args("Arguments:\n- mode: 可选\n  续行\n- tags: user:x") == {
+        "mode": "可选 续行", "tags": "user:x",
+    }
+    assert parse_docstring_args(":param str key: a:b\n    c:d\n:type key: str\n:param n: 1") == {
+        "key": "a:b c:d", "n": "1",
+    }
+
+
+def test_complete_argument_docs_control_display_without_changing_positional_calls() -> None:
+    def search(query: str, limit: int = 5, depth: str = "shallow") -> tuple[str, int, str]:
+        """查询。
+
+        Args:
+            depth: 搜索深度
+            query: 问题
+            limit: 条数上限
+        """
+        return query, limit, depth
+
+    assert [p.name for p in extract_tool_params(search)] == ["query", "depth", "limit"]
+    assert search("q", 3, "deep") == search(query="q", depth="deep", limit=3)
+    search.__doc__ = "Args:\n    depth: 搜索深度"
+    assert [p.name for p in extract_tool_params(search)] == ["query", "limit", "depth"]
 
 
 def test_nested_schema_and_optional_array():

@@ -54,8 +54,7 @@ async def voice_to_text(audio_source: str = "", ingest: bool = False, **kwargs: 
 
     Args:
         audio_source: 音频文件的本地路径（如 workspace/uploads/voice/xxx.ogg）或 URL
-        ingest: true 时同时入音源库（逐段声纹识别/建档，话语可被 transcript_search
-            检索、可回听）；频道语音等值得留存的内容开启
+        ingest: true 将音频入库并识别声纹，供 transcript_search 检索和回听
     """
     if not audio_source:
         audio_source = kwargs.get("path", "") or kwargs.get("file_path", "") or kwargs.get("url", "")

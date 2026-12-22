@@ -27,6 +27,27 @@ if TYPE_CHECKING:
 SearchTask = asyncio.Task[list[MemorySearchResult]]
 
 
+async def _query_mentions(store: MemoryStore, query: str) -> list[str]:
+    try:
+        return await store.extract_query_mentions(query)
+    except Exception as exc:
+        log(f"查询提及识别失败: {exc}", "DEBUG", tag="思维")
+        return []
+
+
+async def prepare_query(
+    store: MemoryStore, embedder: Embedder | None, query: str, tags: list[str],
+) -> tuple[list[str] | None, list[float] | None]:
+    """主动召回与诊断共用查询准备，显式权重标签优先于自动识别的提及。"""
+    if not query:
+        return tags or None, None
+    if embedder is None:
+        mentions, vector = await _query_mentions(store, query), None
+    else:
+        mentions, vector = await asyncio.gather(_query_mentions(store, query), embedder.embed_query(query))
+    return list(dict.fromkeys(tags + mentions)) or None, vector
+
+
 @dataclass(slots=True)
 class RecallSearch:
     """只持有本轮共享的候选、向量和诊断。任务所有权与截止时间由召回入口管理。"""
@@ -48,11 +69,7 @@ class RecallSearch:
     selection: AutoRecall = field(default_factory=AutoRecall)
 
     async def extract_mentions(self) -> list[str]:
-        try:
-            return await self.store.extract_query_mentions(self.query)
-        except Exception as exc:
-            log(f"查询提及识别失败: {exc}", "DEBUG", tag="思维")
-            return []
+        return await _query_mentions(self.store, self.query)
 
     async def native(self, query: str, pool_size: int) -> list[MemorySearchResult]:
         primary = query == self.query

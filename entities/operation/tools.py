@@ -60,17 +60,18 @@ async def desktop_act(
 
     Args:
         action: click/double_click/right_click/move/drag/scroll/type/hotkey/key
-        x/y: 目标坐标（click/dblclick/rightclick/move/drag 起点）
-        x2/y2: drag 终点坐标
-        frame_ref: 截图的引用，坐标按返回的原图尺寸计；省略时使用绝对桌面坐标
+        x: 目标或拖动起点的横坐标
+        y: 目标或拖动起点的纵坐标
+        x2: 拖动终点的横坐标
+        y2: 拖动终点的纵坐标
         text: type 动作的文本（仅 ASCII，中文走剪贴板+hotkey 粘贴）
         keys: hotkey 组合（"ctrl+s"）或 key 单键（"enter"）
         amount: scroll 滚动格数（正上负下）
         button: 鼠标键（left/right/middle）
         duration: move/drag 滑动时长秒
         interval: type 逐字间隔秒
-        verify: 动作后自动看屏验证——auto=按配置（默认开）/ on=强制 / off=跳过
-            （纯 move/scroll 类可 off 省 token；点击/输入类建议保持验证）
+        verify: 看屏验证，auto 按配置，on 强制，off 跳过。点击或输入建议验证
+        frame_ref: 截图引用，按原图像素定位。省略时使用绝对桌面坐标
     """
     gate = _runtime_gate()
     if gate:
