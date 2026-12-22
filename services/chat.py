@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.llm.reply_reasoning import ReplyPreference
 from agent.messages import build_entity_scope, build_session_scope_id, parse_scope_id
+from agent.messages.execution_summary import EXECUTION_HEADER, parse_execution_summary
 from agent.messages.media import MediaMessage
 from agent.storage.session_state import MemoryMode, Receipt
 from agent.storage.session_state import RequestConflict as RequestConflict
@@ -58,7 +59,7 @@ def clean_message_for_display(msg: Dict[str, Any]) -> Dict[str, Any]:
     # 避免正文中的类标签片段干扰后续清洗导致前缀丢失
     head = content.strip()
     kind: Optional[str] = None
-    if head.startswith("[已执行操作摘要]"):
+    if head.startswith(EXECUTION_HEADER):
         kind = "tool_summary"
     elif head.startswith(("[系统]", "[执行步骤]")):
         kind = "system_notice"
@@ -74,7 +75,6 @@ def clean_message_for_display(msg: Dict[str, Any]) -> Dict[str, Any]:
     if kind:
         result["kind"] = kind
     if kind == "tool_summary":
-        from agent.mind.execution.reply_finalize import parse_execution_summary
         summary = parse_execution_summary(content)
         if summary is not None:
             result["summary"] = summary

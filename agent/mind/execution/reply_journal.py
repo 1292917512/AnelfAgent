@@ -9,16 +9,15 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Optional
 
-from agent.mind.execution.operation_preview import result_preview
+from agent.mind.execution.operation_preview import result_preview, safe_arguments
 from core.log import log
 from core.sanitizer import sanitize_text
-from core.tool_results import parse_tool_result_json, redact_tool_result
+from core.tool_results import parse_tool_result_json, tool_result_status
 
 if TYPE_CHECKING:
     from agent.mind.mind import Mind
 
 _ARG_HEAD_CHARS = 400
-_RESULT_HEAD_CHARS = 240
 _RENDER_MAX_ROWS = 12
 _RENDER_ARG_CHARS = 80
 _RENDER_RESULT_CHARS = 120
@@ -26,23 +25,16 @@ _RENDER_RESULT_CHARS = 120
 
 def _argument_preview(tool: str, arguments: str) -> str:
     if tool == "send_message":
-        try:
-            params = json.loads(arguments)
-        except ValueError:
-            params = None
-        arguments = json.dumps({k: v for k, v in params.items() if k != "content"},
-                               ensure_ascii=False) if isinstance(params, dict) else ""
+        params = safe_arguments(tool, arguments)
+        return json.dumps(params, ensure_ascii=False)[:_ARG_HEAD_CHARS] if isinstance(params, dict) else ""
     return sanitize_text(arguments)[:_ARG_HEAD_CHARS]
 
 
 def _recovery_status(row: dict) -> str:
     status = row.get("status", "ok")
     head = row.get("result_head") or ""
-    if status == "ok" and '"accepted"' in head:
-        # 旧账本仅在结果摘要中保存受理状态。
-        payload = parse_tool_result_json(head)
-        if isinstance(payload, dict) and payload.get("status") == "accepted":
-            return "accepted"
+    if status == "ok" and head.lstrip().startswith("{"):
+        return tool_result_status(parse_tool_result_json(head))
     return status
 
 
@@ -67,8 +59,9 @@ class ReplyToolJournal:
         if not self._scope_key:
             return
         try:
-            safe_result = redact_tool_result(result, sensitive_result=sensitive_result)
-            head = result_preview(tool, safe_result)[:_RESULT_HEAD_CHARS]
+            observed, head = result_preview(tool, result, sensitive_result=sensitive_result)
+            if status == "ok":
+                status = observed
             if row_id is None:
                 await self._sqlite.append_reply_tool_row(
                     self._scope_key, tool, _argument_preview(tool, arguments), head, status,
@@ -85,7 +78,7 @@ class ReplyToolJournal:
             return ""
         lines = ["中断前本轮已执行的操作及派发记录："]
         statuses = [_recovery_status(row) for row in rows]
-        priority = {"dispatched": 2, "unknown": 2, "accepted": 1}
+        priority = {"dispatched": 2, "unknown": 2, "accepted": 1, "incomplete": 1}
         # 保留最近的未确认操作，最终展示仍按执行序。
         selected = sorted(range(len(rows)), key=lambda i: (priority.get(statuses[i], 0), i), reverse=True)
         for i in sorted(selected[:_RENDER_MAX_ROWS]):
@@ -98,7 +91,9 @@ class ReplyToolJournal:
             if status == "dispatched":
                 lines.append(f"{entry} → 已登记派发，结果未确认，继续前先核对实际状态")
             elif status == "accepted":
-                lines.append(f"{entry} → accepted（已受理，最终状态待核对）")
+                head = (row.get("result_head") or "")[:_RENDER_RESULT_CHARS]
+                label = head if head.startswith(("已受理", "部分失败")) else "已受理，最终状态待核对"
+                lines.append(f"{entry} → accepted（{label}）")
             elif status == "ok":
                 lines.append(entry)
             else:

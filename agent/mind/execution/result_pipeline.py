@@ -5,7 +5,7 @@
 2. 威胁扫描与守卫检查：依据完整结果生成不可信警告和纠正指引
 3. 预算截断：按模型上下文窗口动态截断（agent.mind.result_budget）
 4. 整轮预算：本轮结果总量超限后进一步收紧
-5. 失败回执与指引：保留关键错误并追加安全/守卫提示
+5. 操作回执与指引：保留错误、在途任务编号和核验状态，追加安全/守卫提示
 
 模型可见：权限放行后的 sensitive_result 成功结果保留明文；展示回执只认可最终保留的正文。
 Token 影响：内部展示回执不增加模型文本；所有文本格式共用单条与整轮预算，不按内容猜测另行限长。
@@ -28,7 +28,13 @@ from agent.mind.result_budget import (
 from core.latebind import LateBinding
 from core.log import log
 from core.tags import tag_label
-from core.tool_results import THREAT_WARNING_PREFIX, PresentedToolResult, extract_error_text
+from core.tool_results import (
+    THREAT_WARNING_PREFIX,
+    PresentedToolResult,
+    extract_error_text,
+    parse_tool_result_json,
+    tool_result_status,
+)
 
 if TYPE_CHECKING:
     from agent.mind.guardrails import GuardrailController
@@ -111,7 +117,6 @@ class ToolResultPipeline:
             output, preserve_sensitive=sensitive_result and not extract_error_text(output),
         )
         warning = self._threat_warning(tool_name, output)
-        error_summary = _error_summary(output)
         guidance = ""
 
         if self._guardrail is not None and not skip_guardrail:
@@ -122,8 +127,8 @@ class ToolResultPipeline:
 
         final = self._truncate(tool_name, output, sensitive_result=sensitive_result)
         final = self._enforce_turn_budget(tool_name, final, len(output), sensitive_result=sensitive_result)
-        if error_summary is not None and final != output:
-            final = error_summary
+        if final != output:
+            final = _receipt_summary(output, final) or final
         final = warning + final + guidance
         if isinstance(source_output, PresentedToolResult):
             source_output.acknowledge(final)
@@ -272,19 +277,42 @@ class ToolResultPipeline:
 # ----------------------------------------------------------------------
 
 
-def _error_summary(output: str) -> Optional[str]:
-    """保留失败归因与可执行指引，约束超长错误的反馈成本。"""
-    try:
-        payload = json.loads(output)
-    except (json.JSONDecodeError, TypeError):
+_TASK_FIELDS = (
+    "status", "mode", "background", "task_id", "done", "task_success", "completion_ready",
+    "needs_review", "completed", "succeeded", "failed", "total", "delegation_ids", "pending_ids",
+)
+
+
+def _receipt_summary(output: str, trimmed: str) -> str | None:
+    """正文预算耗尽时保留诊断与任务状态。编号只保留完整值，不生成截短的查询句柄。"""
+    payload = parse_tool_result_json(output)
+    if not isinstance(payload, dict):
         return None
-    if not isinstance(payload, dict) or not (error := extract_error_text(payload)):
+    error = extract_error_text(payload)
+    if not error and tool_result_status(payload) == "ok" and not ("task_id" in payload and "done" in payload):
         return None
-    summary: Dict[str, Any] = {key: value[:500] if isinstance(value, str) else value
-               for key in ("error", "cause", "hint", "retryable", "code", "diagnostic", "outcome", "background_may_continue")
-               if isinstance(value := payload.get(key), (str, bool))}
-    if "error" not in summary:
+    if not error and trimmed.startswith("{"):
+        retained = parse_tool_result_json(trimmed)
+        if isinstance(retained, dict) and all(retained.get(k) == payload.get(k) for k in _TASK_FIELDS):
+            return None
+    summary: dict[str, Any] = {
+        key: value[:500] if isinstance(value, str) else value
+        for key in ("error", "cause", "hint", "retryable", "code", "diagnostic", "outcome",
+                    "background_may_continue", "ok", "success")
+        if isinstance(value := payload.get(key), (str, bool))
+    }
+    if error and "error" not in summary:
         summary["error"] = error[:500]
+    for key in _TASK_FIELDS:
+        value = payload.get(key)
+        if key == "task_success" and key in payload and value is None:
+            summary[key] = None
+        elif isinstance(value, (bool, int)) or (isinstance(value, str) and len(value) <= 160):
+            summary[key] = value
+        elif key in {"delegation_ids", "pending_ids"} and isinstance(value, list):
+            summary[key] = [item for item in value[:16] if isinstance(item, str) and len(item) <= 160]
+    if trimmed.startswith("<persisted-output>"):
+        summary["persisted_output"] = trimmed.split("\n", 2)[1][:500]
     if isinstance(payload.get("diagnostic"), dict):
         summary["diagnostic"] = {key: str(value)[:200] for key, value in payload["diagnostic"].items()
                                  if key in {"tool", "call_id", "request_id", "scope", "message_id"}}
@@ -370,8 +398,8 @@ def _truncate_json_output(tool_name: str, output: str, limit: int) -> Optional[s
     }
     if isinstance(parsed, dict):
         for k in ("error", "cause", "hint", "retryable", "code", "diagnostic", "outcome", "background_may_continue",
-                  "success", "ok", "delivery", "status", "total", "completed", "failed", "group_id", "_end_reply",
-                  "task_id", "done", "task_success", "timed_out", "truncated"):
+                  "success", "ok", "delivery", "group_id", "_end_reply",
+                  *_TASK_FIELDS, "timed_out", "truncated"):
             if k in parsed:
                 summary[k] = parsed[k][:500] if isinstance(parsed[k], str) else _trim_json_value(parsed[k])
         summary["keys"] = list(parsed.keys())[:20]

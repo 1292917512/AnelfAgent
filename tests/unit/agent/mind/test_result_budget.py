@@ -50,6 +50,24 @@ class TestResolveLimit:
 
 
 class TestTruncateWithBudget:
+    @pytest.mark.parametrize("receipt", [
+        {"status": "accepted", "success": True, "task_id": "queued-2"},
+        {"mode": "background", "delegation_ids": ["a", "b"], "pending_ids": ["b"], "completion_ready": False},
+        {"mode": "completed", "ok": True, "completion_ready": False, "needs_review": 2},
+        {"outcome": "unknown", "retryable": False},
+        {"task_id": "job", "ok": True, "done": True, "task_success": False},
+        {"task_id": "job", "ok": True, "done": False, "task_success": None},
+    ])
+    def test_task_evidence_survives_turn_exhaustion(self, receipt: dict) -> None:
+        import json
+
+        pipeline = ToolResultPipeline(8000)
+        pipeline._turn_used_chars = 16_000
+        text = pipeline.process("worker", "{}", json.dumps({"body": "x" * 10000, **receipt}))
+        result = json.loads(text)
+        assert receipt.items() <= result.items()
+        assert result["_truncated"] and "body" not in result
+
     @pytest.mark.parametrize(("name", "status"), [
         ("check_background_tasks", {"ok": True, "task_id": "job", "done": True, "task_success": False}),
         ("search_files", {"timed_out": True, "truncated": True}),

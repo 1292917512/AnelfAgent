@@ -327,6 +327,21 @@ class TestReplyToolJournal:
         assert "update_device({}) → 已登记派发" in text
         assert "legacy_device({}) → accepted" in text
 
+    async def test_replay_prioritizes_pending_handles_and_incomplete_results(self, conv_data) -> None:
+        from agent.mind.execution.reply_journal import ReplyToolJournal
+
+        store = conv_data.router.sqlite
+        journal = ReplyToolJournal(store, "user_qq:1")
+        await store.append_reply_tool_row("user_qq:1", "old", "{}", '{"status":"accepted"}', "ok")
+        await journal.record("delegate", "{}", '{"mode":"background","ok":false,"delegation_ids":["a","b"],'
+                             '"pending_ids":["b"],"failed":1}')
+        await journal.record("evaluate", "{}", '{"ok":true,"mode":"completed","completion_ready":false}')
+        for _ in range(12):
+            await journal.record("read_file", "{}", "ok")
+        text = await journal.render()
+        assert "old({}) → accepted" in text and "未满足完成条件" in text
+        assert "部分失败" in text and "任务 b" in text and "任务 a" not in text
+
     async def test_build_journal_none_without_storage(self) -> None:
         from agent.mind.execution.reply_journal import build_reply_journal
 

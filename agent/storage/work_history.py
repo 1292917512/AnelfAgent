@@ -14,13 +14,13 @@ from enum import StrEnum
 import aiosqlite
 
 from agent.messages import build_scope_id, parse_entity_scope
+from agent.messages.execution_summary import EXECUTION_HEADER
 from agent.storage.conversation_visibility import VISIBLE_MESSAGE
 from agent.storage.session_state import progress_receipts
 from core.sqlite_utils import required_row
 
 HISTORY_DEPTH = 8
 _MAX_BYTES = 16_384
-_HISTORY_HEADER = "[已执行操作摘要]"
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,7 +212,7 @@ async def recent_work(db: aiosqlite.Connection, scope: str, turns: int, *, row_i
         WHERE h.role='system' AND substr(h.content,1,?)=?
         AND NOT EXISTS (SELECT 1 FROM settled s WHERE s.id=h.id)
         ORDER BY 1 DESC LIMIT ?
-    """, (kind, sid, *key, scope, kind, sid, *key, len(_HISTORY_HEADER), _HISTORY_HEADER, limit))).fetchall()
+    """, (kind, sid, *key, scope, kind, sid, *key, len(EXECUTION_HEADER), EXECUTION_HEADER, limit))).fetchall()
     records: list[WorkRecord] = []
     for row in rows:
         request = follow_up = ""

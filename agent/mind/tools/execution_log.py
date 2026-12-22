@@ -14,7 +14,7 @@ from agent.messages import is_conversation_scope
 from agent.mind.tools.ports import mind_port
 from agent.storage.work_history import HISTORY_DEPTH, WorkCoverage, bounded_text
 from core.conversation_scope import current_scope
-from core.tool_errors import error_from_exception
+from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
 
@@ -32,7 +32,8 @@ async def get_execution_log(turns: int = 1) -> str:
     """
     scope = current_scope()
     if not is_conversation_scope(scope):
-        return "当前无会话上下文，无法查询执行日志。自主任务可按名称查 task_history。"
+        return tool_error("当前无会话上下文，无法查询执行日志。", cause=ErrorCause.STATE,
+                          hint="自主任务可按名称查 task_history。", retryable=False)
     try:
         rows = await mind_port.get().conversation_data.router.sqlite.recent_work(scope, turns)
     except Exception as exc:

@@ -8,7 +8,13 @@ import json
 import pytest
 
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
-from core.tool_results import extract_error_text
+from core.tool_results import extract_error_text, pending_task_ids, tool_result_status
+
+
+def test_uncertain_outcome_cannot_certify_pending_task() -> None:
+    payload = {"status": "accepted", "task_id": "job", "outcome": "unknown"}
+    assert pending_task_ids(payload) is None
+    assert tool_result_status(payload) == "unknown"
 
 
 def _parse(result: str) -> dict:

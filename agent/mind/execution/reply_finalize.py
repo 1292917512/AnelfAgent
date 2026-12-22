@@ -8,67 +8,14 @@ Token：仅失败时增加一条有界记录；缓存：写会话尾部，不触
 
 from __future__ import annotations
 
-import json
-import re
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
-from agent.context.tool_pairing import tool_result_functions
-from agent.mind.execution.operation_preview import result_preview
+from agent.messages.execution_summary import EXECUTION_HEADER, compact_summary_for_history
+from agent.mind.execution.operation_preview import ExecutionReport, build_execution_report
 from agent.storage.work_history import WorkReceipt
 from core.event_bus import EVENT_AFTER_REPLY, event_bus
 from core.log import log
-from core.tool_results import extract_error_text, redact_tool_messages
-
-# 入库简版保留的尾部条数（历史每次窗口加载都计费，只留近期操作）
-_HISTORY_TAIL_LINES = 5
-# 完整摘要供工作查询与技能评审使用，超出预算时保留头尾。
-_EXEC_SUMMARY_MAX_CHARS = 16000
-_EXEC_SUMMARY_HEADER = "[已执行操作摘要]"
-# 摘要行格式（生成与解析同模块维护，展示层不自行猜测格式）
-_SUMMARY_LINE_RE = re.compile(r"^#\d+\s+(?P<call>.*)\s*→\s*(?P<result>.*)$")
-_SUMMARY_COUNT_RE = re.compile(r"共执行\s*(\d+)\s*次")
-
-
-def parse_execution_summary(content: str) -> Optional[Dict[str, Any]]:
-    """把执行摘要解析为结构化条目（非执行摘要消息返回 None）。
-
-    call 段贪婪匹配到行内最后一个 →：工具参数（如 memorize 正文）可能自带 →，
-    生成端的分隔符是行末 result 前那一个。
-    """
-    text = (content or "").strip()
-    if not text.startswith(_EXEC_SUMMARY_HEADER):
-        return None
-    lines = text.splitlines()
-    entries: List[Dict[str, str]] = []
-    for line in lines[1:]:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        m = _SUMMARY_LINE_RE.match(stripped)
-        if m:
-            entries.append({"call": m["call"].strip(), "result": m["result"].strip()})
-        else:
-            entries.append({"call": stripped, "result": ""})
-    count_match = _SUMMARY_COUNT_RE.search(lines[0])
-    return {
-        "count": int(count_match.group(1)) if count_match else len(entries),
-        "entries": entries,
-    }
-
-
-def _compact_summary_for_history(summary: str) -> str:
-    """把完整执行摘要裁剪为入库简版（统计头 + 最近几条 + 查询指引）。"""
-    lines = summary.splitlines()
-    if len(lines) <= _HISTORY_TAIL_LINES + 1:
-        return summary
-    omitted = len(lines) - 1 - _HISTORY_TAIL_LINES
-    return "\n".join(
-        [
-            f"{lines[0]}（此处仅列最近 {_HISTORY_TAIL_LINES} 条，"
-            f"此前 {omitted} 条已省略，完整清单可调用 get_execution_log 查看）：",
-            *lines[-_HISTORY_TAIL_LINES:],
-        ]
-    )
+from core.tool_results import redact_tool_messages
 
 if TYPE_CHECKING:
     from agent.messages import Everything
@@ -107,17 +54,18 @@ async def finish_think(
     turn_id 为本次思维会话标识（与增量事件同源）：EVENT_AFTER_REPLY 携带它，
     实时语音引擎据此归因结算（旧轮迟到的完成事件不再误杀新一轮语音流）。
     """
-    execution_summary = _build_execution_summary(tool_chain, execution_steps)
+    report = build_execution_report(tool_chain, execution_steps)
+    execution_summary = report.summary
     scope = getattr(anything, "entity_scope", "")
     from agent.channel.delivery import delivered_inputs
 
     input_ids = _settled_inputs(mind, anything, completion)
     sent = delivered_inputs()
     interrupted = bool(completion and completion.get("reason") == "interrupted")
-    if execution_summary.startswith(_EXEC_SUMMARY_HEADER):
+    if execution_summary.startswith(EXECUTION_HEADER):
         await mind.conversation_data.append_context(
             anything,
-            _compact_summary_for_history(execution_summary), role="system",
+            compact_summary_for_history(execution_summary), role="system",
             work=WorkReceipt(
                 scope, execution_summary, iterations, input_ids=input_ids,
                 interrupted=interrupted, turn_id=turn_id, delivered=sent,
@@ -133,98 +81,11 @@ async def finish_think(
     await complete_reply(
         mind, anything, "", iterations,
         error=bool(completion and completion.get("reason") == "failed"),
-        tool_chain=tool_chain,
-        execution_summary=execution_summary,
+        report=report,
         completion=completion,
         turn_id=turn_id, tool_order=tool_order,
     )
 
-
-def _execution_facts(tool_chain: Optional[List[Dict]]) -> list[dict[str, Any]]:
-    """提取本轮已返回结果的调用事实，不把历史调用算入本轮。"""
-    if not tool_chain:
-        return []
-    functions = tool_result_functions(tool_chain)
-    return [{"name": functions[i].get("name", ""),
-             "success": not bool(extract_error_text(message.get("content", "")))}
-            for i, message in enumerate(tool_chain) if i in functions]
-
-
-def _call_preview(function: dict[str, Any]) -> str:
-    """保留有界参数预览，发送正文已独立入库。"""
-    name = function.get("name", "?")
-    arguments = function.get("arguments", "") or ""
-    try:
-        parsed = json.loads(arguments)
-    except (ValueError, TypeError):
-        parsed = None
-    preview = str(arguments)
-    if isinstance(parsed, dict):
-        preview = ", ".join(f"{k}={v}" for k, v in parsed.items() if name != "send_message" or k != "content")
-    if len(preview) > 200:
-        preview = preview[:200] + "…"
-    return f"{name}({preview})"
-
-
-def _build_execution_summary(
-    tool_chain: Optional[List[Dict]],
-    execution_steps: List[str],
-) -> str:
-    """从工具链构建完整执行摘要；无工具结果时回退到步骤日志。
-
-    摘要同时用于工作回执（get_execution_log 查询）与
-    EVENT_AFTER_REPLY.execution_summary（SkillReviewer 契约）；
-    入库历史由 ``_compact_summary_for_history`` 裁剪为尾部简版。
-    """
-    if tool_chain:
-        safe_chain = redact_tool_messages(tool_chain)
-        functions = tool_result_functions(safe_chain)
-        result_lines: List[str] = []
-        for index, msg in enumerate(safe_chain):
-            if msg.get("role") != "tool":
-                continue
-            tool_idx = len(result_lines) + 1
-            call_sig = _call_preview(functions[index]) if index in functions else f"tool#{tool_idx}"
-            result = result_preview(call_sig, msg.get("content") or "")
-            result_lines.append(f"  #{tool_idx} {call_sig} → {result}")
-
-        if result_lines:
-            # 总量截断：多轮长会话的工具摘要可能上万字符，保头保尾 + 中间省略
-            summary_body = "\n".join(result_lines)
-            if len(summary_body) > _EXEC_SUMMARY_MAX_CHARS:
-                head_lines: List[str] = []
-                used = 0
-                for line in result_lines:
-                    if used + len(line) > _EXEC_SUMMARY_MAX_CHARS // 2:
-                        break
-                    head_lines.append(line)
-                    used += len(line)
-                tail_lines: List[str] = []
-                used = 0
-                for line in reversed(result_lines):
-                    if used + len(line) > _EXEC_SUMMARY_MAX_CHARS // 2:
-                        break
-                    tail_lines.append(line)
-                    used += len(line)
-                omitted = len(result_lines) - len(head_lines) - len(tail_lines)
-                summary_body = (
-                    "\n".join(head_lines)
-                    + f"\n  …（中间 {omitted} 条已省略）…\n"
-                    + "\n".join(reversed(tail_lines))
-                )
-            return (
-                f"[已执行操作摘要] 本轮共执行 {len(result_lines)} 次工具\n"
-                + summary_body
-            )
-
-    if execution_steps:
-        return "[执行步骤]\n" + "\n".join(execution_steps[-20:])
-    return ""
-
-
-# ==================================================================
-# 回复完成与状态清理
-# ==================================================================
 
 async def fail_reply(
         mind: Mind, anything: Everything, exc: Exception, *, completion: Optional[Dict] = None,
@@ -253,7 +114,7 @@ async def fail_reply(
                                                     work=WorkReceipt(anything.entity_scope, record, interrupted=True))
     finally:
         await complete_reply(mind, anything, detail, 0, error=True,
-                             execution_summary=record, completion=completion,
+                             report=ExecutionReport(record, []), completion=completion,
                              turn_id=(completion or {}).get("turn_id", ""))
 
 
@@ -264,8 +125,7 @@ async def complete_reply(
         iterations: int,
         *,
         error: bool = False,
-        tool_chain: Optional[List[Dict]] = None,
-        execution_summary: str = "",
+        report: ExecutionReport | None = None,
         completion: Optional[Dict] = None,
         turn_id: str = "",
         tool_order: tuple[str, ...] = (),
@@ -288,6 +148,7 @@ async def complete_reply(
 
     mind.set_phase(MindPhase.REPLYING)
     content = (content or "").strip()
+    execution_summary = report.summary if report else ""
 
     # 会话用量账本：REPLY 完成 turns+1 并把该会话累计增量落盘
     # （fail-open：统计失败绝不影响回复完成路径）
@@ -328,7 +189,7 @@ async def complete_reply(
         "error": error,
         "reason": "failed" if error else (completion or {}).get("reason", "completed"),
         "execution_summary": execution_summary,
-        "executed_tools": _execution_facts(tool_chain),
+        "executed_tools": report.facts if report else [],
         "messages": reply_messages,
         "tools": (completion or {}).get("tools"),
         **({"tool_order": tool_order} if tool_order else {}),

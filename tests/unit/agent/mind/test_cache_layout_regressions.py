@@ -9,7 +9,7 @@ import pytest
 
 from agent.context.compressor import ContextCompressor
 from agent.context.message_schema import normalize_for_send
-from agent.mind.execution.reply_finalize import _build_execution_summary
+from agent.mind.execution.operation_preview import build_execution_report
 
 
 class TestNormalizeNonMutating:
@@ -185,17 +185,16 @@ class TestCollapseDupHints:
 class TestExecutionSummaryCap:
     def test_idless_provider_receipts_keep_their_own_arguments_and_outcomes(self) -> None:
         from agent.llm.response_parsing import _parse_tool_calls
-        from agent.mind.execution.reply_finalize import _execution_facts
 
         chain = []
         for name, path, result in [("write_file", "a", "saved"), ("read_file", "b", '{"error":"missing"}')]:
             call, = _parse_tool_calls([{"name": name, "input": {"path": path}}])
             chain.append({"role": "assistant", "tool_calls": [call.raw]})
             chain.append({"role": "tool", "tool_call_id": call.id, "content": result})
-        assert _execution_facts(chain) == [
+        assert build_execution_report(chain, []).facts == [
             {"name": "write_file", "success": True}, {"name": "read_file", "success": False},
         ]
-        summary = _build_execution_summary(chain, [])
+        summary = build_execution_report(chain, []).summary
         assert "write_file(path=a)" in summary and "read_file(path=b)" in summary
 
     def test_long_args_truncated(self) -> None:
@@ -209,7 +208,7 @@ class TestExecutionSummaryCap:
             },
             {"role": "tool", "tool_call_id": "c1", "content": "ok"},
         ]
-        summary = _build_execution_summary(chain, [])
+        summary = build_execution_report(chain, []).summary
         assert "长" * 1000 not in summary
         assert "…" in summary
 
@@ -227,7 +226,7 @@ class TestExecutionSummaryCap:
                 "role": "tool", "tool_call_id": f"c{i}",
                 "content": "结果" * 150,
             })
-        summary = _build_execution_summary(chain, [])
+        summary = build_execution_report(chain, []).summary
         # 完整版上限 16000，超出部分保头保尾 + 中间省略
         # （入库历史另有简版尾部裁剪，见 test_execution_log）
         assert len(summary) < 16600

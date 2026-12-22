@@ -33,7 +33,7 @@ from core.event_bus import (
 from core.log import log
 from core.observation import ExecutionObservation
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
-from core.tool_results import extract_error_text, parse_tool_result_json, pending_task_ids, redact_tool_result
+from core.tool_results import extract_error_text, parse_tool_result_json, redact_tool_result, tool_result_status
 
 if TYPE_CHECKING:
     from agent.llm import ChatResult, ToolCall
@@ -420,8 +420,9 @@ async def execute_tool_calls(
             output = error_from_exception(output, action=f"工具 {tc.name} 执行")
         output_str = output if isinstance(output, str) else str(output)
         output_str, images = split_multimodal_result(output_str)
+        payload = parse_tool_result_json(output_str)
         succeeded = (tc.id not in blocked_results and tc.id not in cancelled_calls
-                     and not was_exception and not extract_error_text(output_str))
+                     and not was_exception and not extract_error_text(payload))
         sensitive_result = tc.id in sensitive_results and succeeded
         process_failed = False
         try:
@@ -466,13 +467,7 @@ async def execute_tool_calls(
             elif tc.id in cancelled_calls or process_failed:
                 status = "unknown"
             else:
-                payload = parse_tool_result_json(output_str)
-                if isinstance(payload, dict) and payload.get("outcome") == "unknown":
-                    status = "unknown"
-                elif succeeded and pending_task_ids(payload) is not None:
-                    status = "accepted"
-                else:
-                    status = "ok" if succeeded else "error"
+                status = tool_result_status(payload)
             await journal.record(tc.name, tc.arguments or "", final_output, status=status,
                                  sensitive_result=sensitive_result, row_id=dispatch_rows.get(tc.id))
 

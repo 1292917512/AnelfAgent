@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from typing import Any, Optional, Self
+from typing import Any, Literal, Optional, Self
 
 from core.sanitizer import sanitize_text
 
@@ -80,9 +80,12 @@ def parse_tool_result_json(text: str) -> Optional[Any]:
         return None
 
 
+ToolResultStatus = Literal["ok", "error", "accepted", "unknown", "incomplete"]
+
+
 def pending_task_ids(payload: Any) -> tuple[str, ...] | None:
     """识别异步受理回执。空元组表示工具尚未提供可核验的任务句柄。"""
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("outcome") == "unknown":
         return None
     if payload.get("mode") == "background" and "delegation_ids" in payload:
         ids = payload.get("delegation_ids")
@@ -93,6 +96,24 @@ def pending_task_ids(payload: Any) -> tuple[str, ...] | None:
     if not isinstance(ids, list) or not all(isinstance(key, str) and key.strip() for key in ids):
         return ()
     return tuple(dict.fromkeys(ids))
+
+
+def tool_result_status(payload: Any) -> ToolResultStatus:
+    """根据已解析回执区分调用失败、仍需核实和已完成。部分派发时保留在途事实。"""
+    if not isinstance(payload, dict):
+        return "ok"
+    if payload.get("outcome") == "unknown":
+        return "unknown"
+    pending = pending_task_ids(payload)
+    if pending:
+        return "accepted"
+    if extract_error_text(payload):
+        return "error"
+    if pending is not None:
+        return "accepted"
+    if payload.get("mode") == "completed" and payload.get("completion_ready") is False:
+        return "incomplete"
+    return "ok"
 
 
 def extract_error_text(payload: Any) -> str:

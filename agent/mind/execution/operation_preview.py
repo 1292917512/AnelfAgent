@@ -1,26 +1,137 @@
-"""工作记录与会话摘要共用的有界结果预览。"""
+"""将工具调用与回执配对，供工作记录、技能评审和中断恢复共用。
 
+模型可见：结果预览区分已受理、结果未知、未满足完成条件和失败，保留可核对的任务编号。
+Token 影响：单条参数和结果各约 200 字符，省略重复正文。
+缓存影响：仅进入会话历史和恢复记录，不触碰稳定前缀。
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any
+
+from agent.context.tool_pairing import tool_result_functions
+from agent.messages.execution_summary import format_execution_summary
+from core.sanitizer import sanitize_text
 from core.tags import etag_all
-from core.tool_results import extract_error_text, parse_tool_result_json
+from core.tool_results import (
+    ToolResultStatus,
+    extract_error_text,
+    parse_tool_result_json,
+    pending_task_ids,
+    redact_tool_result,
+    tool_result_status,
+)
 
 
-def result_preview(call_sig: str, result: str) -> str:
-    """生成操作摘要中的工具结果预览。
+@dataclass(frozen=True, slots=True)
+class ExecutionReport:
+    summary: str
+    facts: list[dict[str, Any]]
 
-    send_message 的结果 JSON 含完整回复 content（已记录为 assistant），
-    此处只保留发送状态，避免与 assistant 记录重复。
-    """
-    if call_sig.partition("(")[0] in {"get_execution_log", "get_conversation_diagnostics", "navigate_memory"}:
-        return "已查阅"
-    if call_sig.partition("(")[0] == "send_message":
-        parsed = parse_tool_result_json(result)
-        if isinstance(parsed, dict):
-            error = extract_error_text(parsed)
-            ok = parsed.get("success") is True and not error and parsed.get("outcome") != "unknown"
-            tags = dict(etag_all(str(parsed.get("delivery", ""))))
-            target = tags.get("delivery_scope") or parsed.get("target_id", "")
-            status = "已发送" if ok else "未确认送达"
-            detail = f"：{error[:160]}" if error else ""
-            return status + (f" -> {target}" if target else "") + detail
-        return "未确认送达"
-    return result[:200]
+
+def safe_arguments(tool: str, arguments: str) -> dict[str, Any] | str:
+    """发送正文已独立入库，无法解析其参数时也不保留原文。"""
+    text = sanitize_text(arguments)
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        if tool == "send_message":
+            parsed.pop("content", None)
+        return parsed
+    return "" if tool == "send_message" else text
+
+
+def _call_preview(name: str, arguments: str) -> str:
+    params = safe_arguments(name, arguments)
+    preview = ", ".join(f"{k}={v}" for k, v in params.items()) if isinstance(params, dict) else params
+    if len(preview) > 200:
+        preview = preview[:200] + "…"
+    return f"{name}({preview})"
+
+
+def _task_handles(payload: dict[str, Any]) -> str:
+    ids = payload.get("pending_ids") or pending_task_ids(payload) or []
+    if not isinstance(ids, (list, tuple)):
+        return ""
+    handles = []
+    remaining = 80
+    for key in ids:
+        if not isinstance(key, str) or len(key) > remaining:
+            break
+        handles.append(key)
+        remaining -= len(key) + 2
+    if not handles:
+        return ""
+    omitted = " 等" if len(handles) < len(ids) else ""
+    return f"（任务 {', '.join(handles)}{omitted}）"
+
+
+def _preview(tool: str, result: str, payload: dict[str, Any], status: ToolResultStatus) -> str:
+    error = extract_error_text(payload)
+    detail = f"：{error[:160]}" if error else ""
+    if tool == "send_message":
+        sent = payload.get("success") is True and status == "ok"
+        tags = dict(etag_all(str(payload.get("delivery", ""))))
+        target = tags.get("delivery_scope") or payload.get("target_id", "")
+        label = "已发送" if sent else "未确认送达"
+        if status == "unknown":
+            label += "（结果未知，请先核对投递记录）"
+        return label + (f" -> {target}" if target else "") + detail
+    if status == "accepted":
+        label = "部分失败，仍有任务待核对" if error else "已受理，最终状态待核对"
+        return label + _task_handles(payload) + detail
+    if status == "unknown":
+        return "结果未确认，继续前先核对实际状态" + detail
+    if status == "incomplete":
+        return "未满足完成条件，请核验结果"
+    if error:
+        return "执行失败" + detail
+    if tool in {"get_execution_log", "get_conversation_diagnostics", "navigate_memory"}:
+        return "已查阅（查询成功）" if payload.get("ok") is True else "已查阅"
+    if payload.get("task_id"):
+        if payload.get("done") is False:
+            return f"任务 {payload['task_id']} 仍在执行"
+        if payload.get("done") is True and payload.get("task_success") is False:
+            return f"任务 {payload['task_id']} 已结束但执行失败"
+    return result
+
+
+def result_preview(tool: str, result: str, *, sensitive_result: bool = False) -> tuple[ToolResultStatus, str]:
+    """只从可入库的回执生成预览，避免重复记录发送正文或敏感内容。"""
+    safe = redact_tool_result(result, sensitive_result=sensitive_result)
+    parsed = parse_tool_result_json(safe)
+    payload = parsed if isinstance(parsed, dict) else {}
+    status = tool_result_status(payload)
+    if tool == "send_message" and status == "ok" and payload.get("success") is not True:
+        status = "unknown"
+    return status, _preview(tool, safe, payload, status)[:200]
+
+
+def build_execution_report(
+    tool_chain: list[dict[str, Any]] | None, execution_steps: list[str],
+) -> ExecutionReport:
+    """每个已配对结果仅入账一次，未决调用不向技能评审声明成功。"""
+    entries = []
+    facts: list[dict[str, Any]] = []
+    if tool_chain:
+        functions = tool_result_functions(tool_chain)
+        for index, message in enumerate(tool_chain):
+            if index not in functions:
+                continue
+            function = functions[index]
+            name = function.get("name", "?")
+            status, preview = result_preview(
+                name, message.get("content") or "", sensitive_result=message.get("_sensitive_result") is True,
+            )
+            entries.append((_call_preview(name, function.get("arguments") or ""), preview))
+            if status in {"ok", "error"}:
+                facts.append({"name": name, "success": status == "ok"})
+            else:
+                facts.append({"name": name, "success": None, "status": status})
+    if entries:
+        return ExecutionReport(format_execution_summary(entries), facts)
+    steps = "[执行步骤]\n" + "\n".join(execution_steps[-20:]) if execution_steps else ""
+    return ExecutionReport(steps, [])

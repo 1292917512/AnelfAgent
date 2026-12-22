@@ -85,7 +85,8 @@ class TestToolFlow:
     async def test_reveal_permission_to_model_and_redacted_records(self, service, monkeypatch, approved):
         from agent.approval.types import ApprovalResult
         from agent.llm.types import ChatResult, ToolCall
-        from agent.mind.execution.reply_finalize import _build_execution_summary, complete_reply
+        from agent.mind.execution.operation_preview import build_execution_report
+        from agent.mind.execution.reply_finalize import complete_reply
         from agent.mind.execution.reply_journal import ReplyToolJournal
         from agent.mind.execution.tool_execution import execute_tool_calls
         from core.config import ConfigManager
@@ -123,9 +124,10 @@ class TestToolFlow:
                     if event.args[0] in {EVENT_THINKING_TOOL_END, EVENT_TRACE_CALL_END}]
         assert password not in json.dumps(observed, ensure_ascii=False)
         assert password not in str(sink.append_reply_tool_row.call_args)
-        assert password not in _build_execution_summary(chain, [])
+        report = build_execution_report(chain, [])
+        assert password not in report.summary
         assert password not in json.dumps(redact_tool_messages(chain), ensure_ascii=False)
-        await complete_reply(mind, None, "", 1, tool_chain=chain, completion={"messages": chain})
+        await complete_reply(mind, None, "", 1, report=report, completion={"messages": chain})
         after_reply = next(event.args[1] for event in events.await_args_list if event.args[0] == EVENT_AFTER_REPLY)
         assert password not in json.dumps(after_reply["messages"], ensure_ascii=False)
         assert (password in chain[-1]["content"]) is approved

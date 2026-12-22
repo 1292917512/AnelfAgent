@@ -7,8 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from agent.memory import conversation_tools
+from agent.messages.execution_summary import compact_summary_for_history, parse_execution_summary
+from agent.mind.execution.operation_preview import build_execution_report
 from agent.mind.execution.recovery import recover_interrupted_replies
-from agent.mind.execution.reply_finalize import _compact_summary_for_history
 from agent.mind.tools.execution_log import get_execution_log
 from agent.mind.tools.ports import mind_port
 from agent.storage.sqlite_backend import SqliteBackend
@@ -26,16 +27,97 @@ async def _append(db: SqliteBackend, suffix: str, summary: str) -> bool:
     from agent.messages import build_entity_scope, build_scope_id
     scope = build_entity_scope("user", "webui", "anelf", suffix)
     return await db.append_conversation(scope_type="user", scope_id=build_scope_id("webui", "anelf", "#" + suffix),
-                                        role="system", content=_compact_summary_for_history(summary),
+                                        role="system", content=compact_summary_for_history(summary),
                                         work=WorkReceipt(scope, summary))
 
 
 def test_history_compact() -> None:
-    assert _compact_summary_for_history(_full_summary(5)) == _full_summary(5)
+    assert compact_summary_for_history(_full_summary(5)) == _full_summary(5)
     full = _full_summary(25)
-    compact = _compact_summary_for_history(full).splitlines()
+    compact = compact_summary_for_history(full).splitlines()
     assert len(compact) == 6 and "get_execution_log" in compact[0] and "此前 20 条已省略" in compact[0]
     assert compact[1:] == full.splitlines()[-5:]
+
+
+def _operations(*receipts: tuple[str, str]) -> list[dict]:
+    return [
+        {"role": "assistant", "tool_calls": [
+            {"id": str(i), "function": {"name": name, "arguments": json.dumps({"query": "a → b\nc"})}}
+            for i, (name, _) in enumerate(receipts)
+        ]},
+        *({"role": "tool", "tool_call_id": str(i), "content": text} for i, (_, text) in enumerate(receipts)),
+    ]
+
+
+def test_history_counts_operations_instead_of_output_lines() -> None:
+    chain = _operations(*[(f"op{i}", "first\nsecond → result\n" * 6) for i in range(9)])
+    chain += [dict(chain[-1], content="duplicate"), {"role": "tool", "tool_call_id": "lost", "content": "orphan"}]
+    full = build_execution_report(chain, []).summary
+    assert "duplicate" not in full and "orphan" not in full
+    compact = compact_summary_for_history(full)
+    parsed = parse_execution_summary(compact)
+    assert parsed and parsed["count"] == 9 and "此前 4 条" in compact
+    assert [item["call"].partition("(")[0] for item in parsed["entries"]] == [f"op{i}" for i in range(4, 9)]
+    assert all("second → result" in item["result"] for item in parsed["entries"])
+
+
+def test_large_summary_reports_actual_omissions_after_both_limits() -> None:
+    chain = _operations(*[("read", "记录" * 250) for _ in range(120)])
+    compact = compact_summary_for_history(build_execution_report(chain, []).summary)
+    assert "此前 115 条已省略" in compact
+    assert len(compact.splitlines()) == 6 and "#116 " in compact and "#120 " in compact
+
+
+@pytest.mark.parametrize("name", ["get_execution_log", "get_conversation_diagnostics", "navigate_memory"])
+def test_lookup_preview_distinguishes_failure_from_success(name: str) -> None:
+    chain = _operations((name, '{"error":"对象不存在"}'), (name, '{"ok":true,"body":"old log"}'))
+    summary = build_execution_report(chain, []).summary
+    assert "对象不存在" in summary
+    assert summary.count("已查阅") == 1 and "old log" not in summary
+
+
+async def test_log_without_scope_is_a_state_error() -> None:
+    token = bind_scope("")
+    try:
+        result = await get_execution_log()
+    finally:
+        reset_scope(token)
+    assert json.loads(result)["cause"] == "state"
+    report = build_execution_report(_operations(("get_execution_log", result)), [])
+    assert report.facts[0]["success"] is False and "已查阅" not in report.summary
+
+
+def test_query_success_does_not_hide_task_failure_or_running_state() -> None:
+    chain = _operations(
+        ("check_background_tasks", '{"ok":true,"task_id":"a","done":true,"task_success":false}'),
+        ("check_background_tasks", '{"ok":true,"task_id":"b","done":false,"task_success":null}'),
+    )
+    report = build_execution_report(chain, [])
+    assert all(item["success"] is True for item in report.facts)
+    assert "任务 a 已结束但执行失败" in report.summary and "任务 b 仍在执行" in report.summary
+
+
+def test_unconfirmed_send_never_leaks_body_or_claims_delivery() -> None:
+    chain = _operations(("send_message", "private body"))
+    chain[0]["tool_calls"][0]["function"]["arguments"] = '{"content":"private body"'
+    report = build_execution_report(chain, [])
+    assert "private body" not in report.summary and "未确认送达" in report.summary
+    assert report.facts == [{"name": "send_message", "success": None, "status": "unknown"}]
+
+
+@pytest.mark.parametrize(("payload", "status", "label"), [
+    ({"success": True, "status": "accepted", "task_id": "job42"}, "accepted", "已受理"),
+    ({"ok": True, "mode": "background", "delegation_ids": ["job42"]}, "accepted", "已受理"),
+    ({"ok": True, "mode": "completed", "completion_ready": False}, "incomplete", "未满足完成条件"),
+    ({"outcome": "unknown"}, "unknown", "结果未确认"),
+])
+def test_unsettled_operation_never_certifies_success(payload: dict, status: str, label: str) -> None:
+    chain = _operations(("worker", json.dumps({"details": "x" * 420, **payload})))
+    assert build_execution_report(chain, []).facts == [{"name": "worker", "status": status, "success": None}]
+    summary = build_execution_report(chain, []).summary
+    assert label in summary
+    if status == "accepted":
+        assert "job42" in summary
 
 
 async def test_work_survives_restart_and_parent_controls_visibility(tmp_path, monkeypatch) -> None:
