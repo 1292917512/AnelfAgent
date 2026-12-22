@@ -57,6 +57,7 @@ from .recall_policy import (
 )
 from .recall_search import RecallSearch, SearchTask, prepare_query
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
+from .store.ranking import AutoRecall
 from .store.tag_intel import ASSOC_PREFIXES
 
 if TYPE_CHECKING:
@@ -270,6 +271,7 @@ class MemoryRetriever:
             search = RecallSearch(
                 self._store, self._embedder, self._cognee_config, query, k, min_score,
                 reference_dirs, query_vec, query_vec_task, evidence_candidates,
+                selection=AutoRecall(focus=focus_query),
             )
 
             async def _complete_probe() -> None:

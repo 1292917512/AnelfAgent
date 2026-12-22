@@ -308,12 +308,12 @@ def projection_content_hash(payload: Dict[str, Any]) -> str:
 
 def build_fts_query(raw: str) -> Optional[str]:
     """构建 FTS5 查询：分词（jieba，降级 bigram）+ 短语引用，OR 组合。"""
+    from .identifiers import literal_phrases
     from .tokenizer import tokenize_for_query
 
     tokens = tokenize_for_query(raw)
-    if not tokens:
-        return None
-    return " OR ".join(f'"{t}"' for t in tokens)
+    tokens.extend(dict.fromkeys(literal_phrases(raw)))
+    return " OR ".join(f'"{t}"' for t in tokens) or None
 
 
 def extract_like_keywords(query: str) -> list[str]:

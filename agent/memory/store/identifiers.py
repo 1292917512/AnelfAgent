@@ -1,0 +1,105 @@
+"""在现有分词索引上识别编号和月日，不把孤立数字当成完整编号。
+
+模型可见：自动召回按当前问题区分同类编号，保留跨会话旁证与主动检索。
+Token 影响：减少相似编号造成的干扰，不增加召回限额或模型调用。
+缓存影响：只影响动态检索材料，不改稳定前缀。
+"""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
+from enum import Enum, auto
+from typing import NamedTuple
+
+_DIGIT = re.compile("[0-9]")
+_LITERAL = re.compile(
+    r"(?<![a-z0-9_#-])(?:"
+    r"(?P<day>[0-9]{1,2}月[0-9]{1,2}[日号])|(?P<ordinal>(?<!月)[0-9]{1,4}号)"
+    r"|[a-z]{1,16}(?P<sep>[-_#])?[0-9]{1,18}[a-z]?)"
+    r"(?![a-z0-9_#-]|\.[0-9])", re.ASCII | re.IGNORECASE,
+)
+_LABEL = re.compile(r"([一-鿿]{2}|[a-zA-Z]{3,})\s*$")
+_SPLIT = re.compile(r"[-_#]|(?=[月日号])|(?<=月)")
+
+
+def literal_phrases(text: str) -> Iterator[str]:
+    """只补充分词后会拆开的短语，如 R-1 对应相邻的 R 和 1。"""
+    if not _DIGIT.search(text):
+        return
+    for match in _LITERAL.finditer(text):
+        if match["sep"] or match["day"] or match["ordinal"]:
+            yield _SPLIT.sub(" ", match[0])
+
+
+class _Subject(NamedTuple):
+    separator: str
+    label: str
+
+
+def _subject(text: str, match: re.Match[str]) -> _Subject | None:
+    """同一格式还须有共同的紧邻称谓，如「工单 Z-1」或「1号机房」。"""
+    if match["ordinal"]:
+        label = text[match.end():match.end() + 2]
+        return _Subject("号", label) if re.fullmatch("[一-鿿]{2}", label) else None
+    prefix = _LABEL.search(text[max(0, match.start() - 24):match.start()])
+    return _Subject(match["sep"] or "", prefix[1].lower()) if prefix else None
+
+
+class LiteralMatch(Enum):
+    EXACT = auto()
+    OTHER_DAY = auto()
+    COMPETING_CODE = auto()
+
+
+def _extract(text: str) -> tuple[dict[str, _Subject | None], set[tuple[int, int]]]:
+    codes: dict[str, _Subject | None] = {}
+    days: set[tuple[int, int]] = set()
+    for match in _LITERAL.finditer(text):
+        if match["day"]:
+            month, day = match[0][:-1].split("月")
+            days.add((int(month), int(day)))
+        else:
+            code = match[0].lower()
+            if not codes.get(code):
+                codes[code] = _subject(text, match)
+    return codes, days
+
+
+def literal_matches(query: str, focus: str, contents: Iterable[str]) -> dict[str, LiteralMatch]:
+    """只比较焦点与本路查询共有的编号。单一候选和同一编号的多份副本仍可作旁证。"""
+    if not _DIGIT.search(focus):
+        return {}
+    wanted, dates = _extract(focus)
+    if focus != query:
+        active, days = _extract(query)
+        wanted = {code: subject for code, subject in wanted.items() if code in active}
+        dates &= days
+    if not wanted and not dates:
+        return {}
+
+    subjects = set(wanted.values())
+    matches: dict[str, LiteralMatch] = {}
+    groups: dict[_Subject, dict[str, str]] = defaultdict(dict)
+    for body in dict.fromkeys(contents):
+        if not _DIGIT.search(body):
+            continue
+        codes, days = _extract(body)
+        if dates and days and dates.isdisjoint(days):
+            matches[body] = LiteralMatch.OTHER_DAY
+        elif not wanted.keys().isdisjoint(codes) or (not wanted and dates and days):
+            matches[body] = LiteralMatch.EXACT
+        for code, subject in codes.items():
+            if subject and subject in subjects:
+                groups[subject][body] = code
+
+    for subject, group in groups.items():
+        values = set(group.values())
+        # 未分隔的字母数字组合也可能是版本或型号，查不到本号时保留其他版本。
+        if len(values) < 2 or (not subject.separator and values.isdisjoint(wanted)):
+            continue
+        for body, code in group.items():
+            if code not in wanted and matches.get(body) is not LiteralMatch.EXACT:
+                matches[body] = LiteralMatch.COMPETING_CODE
+    return matches

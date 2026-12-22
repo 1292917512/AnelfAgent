@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass
 from itertools import pairwise
 
+from .identifiers import LiteralMatch, literal_matches
+
 _TERM = re.compile(r"(?=([一-鿿]{2}))|([a-z0-9]{2,})")
 _NEIGHBOURS = 10
 
@@ -45,9 +47,10 @@ def _support(terms: tuple[str, ...], content: str) -> tuple[float, bool]:
 
 @dataclass(slots=True)
 class AutoRecall:
-    """同一次被动召回共享拒绝计数，避免把舍弃的弱证据又用近期记忆补满。"""
+    """共享最新用户焦点与拒绝计数，避免把舍弃的弱证据又用近期记忆补满。"""
 
     discarded: int = 0
+    focus: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,14 +62,19 @@ class Relevance:
     background: float | None
     terms: tuple[str, ...]
     related: frozenset[str]
+    literals: dict[str, LiteralMatch]
 
     @classmethod
-    def for_query(cls, query: str, candidates: list[tuple[float, float, str]]) -> Relevance:
+    def for_query(
+        cls, query: str, candidates: list[tuple[float, float, str]], *, auto: AutoRecall | None = None,
+    ) -> Relevance:
         best_text = max((text for _, text, _ in candidates), default=0.0)
+        focus = auto.focus if auto else query
+        literals = literal_matches(query, focus, (body for _, _, body in candidates)) if best_text else {}
         # 复制到多个会话的同一条材料可能有完全相同的向量，不能由这些副本填满背景样本。
         scores = sorted({v for v, _, _ in candidates if v > 0}, reverse=True)
         if not scores:
-            return cls(0.0, best_text, None, (), frozenset())
+            return cls(0.0, best_text, None, (), frozenset(), literals)
         peak = scores[0]
         background = scores[_NEIGHBOURS - 1] if len(scores) >= _NEIGHBOURS else None
         terms = _terms(query) if best_text else ()
@@ -75,17 +83,26 @@ class Relevance:
         related = frozenset(_terms(seed[:700])).difference(terms) if seed and background is not None else frozenset()
         if len(terms) > 64:
             terms = terms[:16] + terms[-48:]
-        return cls(peak, best_text, background, terms, related)
+        return cls(peak, best_text, background, terms, related, literals)
 
     def parts(
         self, vector: float, text: float, content: str, auto: AutoRecall | None, *, pending: bool = False,
     ) -> tuple[float, float] | None:
         """返回归一化的向量和全文贡献。仅自动召回可舍弃候选，同时约束其追证材料。"""
         lexical = text / self.best_text if self.best_text else 0.0
+        match = self.literals.get(content) if self.literals else None
+        if match is LiteralMatch.COMPETING_CODE and auto is not None:
+            auto.discarded += 1
+            return None
+        # 日期可能是参照点，主动检索也可查相似编号。只折减词面贡献，保留语义距离。
+        if match is LiteralMatch.COMPETING_CODE or match is LiteralMatch.OTHER_DAY:
+            lexical *= 0.5
         if pending or not self.peak:
             return 0.0, lexical
         semantic = vector / self.peak
-        weight, anchored = _support(self.terms, content) if text else (1.0, False)
+        weight, anchored = 1.0, match is LiteralMatch.EXACT
+        if text and not anchored:
+            weight, anchored = _support(self.terms, content)
         if self.background is not None and self.background < vector and semantic < 0.9 and self.related:
             if len(self.related.intersection(_terms(content[:700]))) >= 3:
                 return min(0.9, semantic * 1.05), lexical * weight

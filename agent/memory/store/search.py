@@ -557,7 +557,7 @@ class SearchEngine:
         relevance = Relevance.for_query(query, [
             (vec if w_vec else 0.0, text if w_fts else 0.0, entry.content)
             for entry, vec, text in candidates.values()
-        ])
+        ], auto=auto_recall)
         # 缺席通道的权重按比例分给有候选的通道。
         w_vec_a = w_vec if relevance.peak else 0.0
         w_fts_a = w_fts if relevance.best_text else 0.0
@@ -700,7 +700,7 @@ class SearchEngine:
         relevance = Relevance.for_query(query, [
             (ch["vec_score"] if w_vec else 0.0, ch["text_score"] if w_chunk_text else 0.0, ch.get("snippet", ""))
             for ch in chunk_candidates.values()
-        ])
+        ], auto=auto_recall)
         if not relevance.peak and relevance.best_text:
             w_vec, w_chunk_text = 0.0, w_vec + w_chunk_text
         elif not relevance.best_text and relevance.peak:

@@ -89,7 +89,7 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
         if query:
             candidates: list[MemorySearchResult] | None = [] if lookup_focus(scope) and retriever._rerank_client is None else None
             hits = await search_local(retriever, query, tags=policy.tags, window=window, deadline=deadline,
-                                      evidence_candidates=candidates,
+                                      evidence_candidates=candidates, auto_recall=AutoRecall(focus=focus),
                                       query_vec_task=query_vec_task)
             hits = boost_scope_matches(hits, scope_tags_from_entity_scopes([scope, *related_scopes]))
             if candidates and not window:
