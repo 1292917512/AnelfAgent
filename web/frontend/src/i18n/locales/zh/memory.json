@@ -62,7 +62,7 @@
   "operationMore": "加载更早记录",
   "profileSavedPending": "画像已保存，记忆镜像等待同步；系统会继续恢复，无需重复提交。",
   "profileSaveFailed": "画像保存失败，草稿已保留",
-  "profileDraftStale": "画像已被其他操作更新，草稿已保留。请先复制需要的内容，取消编辑后读取最新画像再修订。",
+  "profileDraftStale": "画像已更新，请将上方的草稿与下方的最新内容核对后再保存。",
   "operationActions": {
     "create": "创建",
     "update": "更新",
@@ -758,5 +758,8 @@
   },
   "operationRetry": "重试同步",
   "operationRetryFailed": "同步重试失败",
-  "editMemoryContent": "记忆正文"
+  "editMemoryContent": "记忆正文",
+  "editConflict": "这条记忆已更新，请核对最新内容。你的修改仍保留在编辑框中。",
+  "editKeepChanges": "保留我的改动，基于版本 {{version}} 继续",
+  "editSaveFailed": "记忆保存失败"
 }

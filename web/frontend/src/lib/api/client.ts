@@ -28,6 +28,10 @@ api.interceptors.response.use((response) => response, (error: unknown) => {
   return Promise.reject(error);
 });
 
+export function isApiConflict(error: unknown): boolean {
+  return axios.isAxiosError(error) && error.response?.status === 409;
+}
+
 function detailMessage(value: unknown): string | undefined {
   if (typeof value === "string" && value.trim()) return value;
   if (Array.isArray(value)) {

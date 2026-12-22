@@ -520,6 +520,13 @@ export interface MemoryRecord {
   version: number;
 }
 
+export interface MemoryEdit {
+  base: MemoryRecord;
+  content: string;
+  importance: number;
+  error?: unknown;
+}
+
 export type MemorySource =
   | { status: "active" | "archived"; reference: string; content: string; tags: string[]; version?: number; merge_blocked?: boolean;
       timestamp: number; provenance: MemoryProvenance; sensitivity: string;

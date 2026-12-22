@@ -34,10 +34,15 @@ test("profile edits preserve drafts on conflict and expose recoverable history",
   await expect(page.getByRole("button", { name: "Retry sync", exact: true })).toBeVisible();
   await expect(page.getByRole("textbox", { name: "Entity Profiles", exact: true })).toHaveValue("My careful draft");
   await page.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.getByRole("alert").filter({ hasText: "Profile changed" })).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "Profile changed" })).toHaveText(/Compare your draft/);
+  await expect(page.getByText("Profile changed, reload before editing")).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: "Entity Profiles", exact: true })).toHaveValue("My careful draft");
   expect(submitted).toMatchObject({ personality: "My careful draft", revision: "r1" });
   await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+  await expect(page.getByText("Concurrent AI revision", { exact: true }).last()).toBeVisible();
+  await page.getByRole("button", { name: "Continue editing against this version" }).click();
+  await expect(page.getByRole("textbox", { name: "Entity Profiles", exact: true })).toHaveValue("My careful draft");
+  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(page.getByText("Concurrent AI revision", { exact: true }).last()).toBeVisible();
   await page.getByRole("button", { name: "Retry sync", exact: true }).click();

@@ -11,6 +11,46 @@ from agent.memory.memory_types import MemoryEntry, MemoryType
 from web.routers.memory import router
 
 
+async def test_edit_receipt_uses_committed_version_and_skips_vector_reads(store: MemoryStore, monkeypatch) -> None:
+    from agent.memory.store import _shared
+
+    monkeypatch.setattr("services.memory.require_runtime", lambda: SimpleNamespace(memory_store=store))
+    mid = await store.add(MemoryEntry(
+        content="完整条件" * 500, memory_type=MemoryType.SEMANTIC, importance=0.7,
+        metadata={"origins": [{"kind": "note"}]}, tags=["topic:a"], embedding=[0.5, 0.25],
+    ))
+    endpoint = f"/memory/ltm/{mid}"
+    app = FastAPI()
+    app.include_router(router)
+    before = await store.get(mid)
+    async with AsyncClient(transport=ASGITransport(app), base_url="http://test") as http:
+        with monkeypatch.context() as patch:
+            def unexpected(_: bytes) -> None:
+                raise AssertionError("编辑不需要解码向量")
+
+            patch.setattr(_shared, "unpack_embedding", unexpected)
+            edit = (await http.get(endpoint, params={"view": "edit"})).json()
+            assert edit == before.model_dump(mode="json", include={"id", "content", "memory_type", "importance", "version", "tags"})
+            body = {"content": edit["content"], "importance": 0.7, "expected_version": edit["version"]}
+            same = await http.put(endpoint, json=body)
+            assert same.json() == {"ok": True, "version": before.version}
+            body["importance"] = 0.8
+            changed = await http.put(endpoint, json=body)
+            assert changed.json() == {"ok": True, "version": before.version + 1}
+            assert (await http.put(endpoint, json=body)).status_code == 409
+        record = await store.get(mid)
+        assert record.embedding == before.embedding and record.metadata == before.metadata
+        assert record.importance == 0.8 and record.tags == before.tags
+
+
+async def test_create_requires_available_memory_store(monkeypatch) -> None:
+    monkeypatch.setattr("services.memory.require_runtime", lambda: SimpleNamespace(memory_store=None))
+    app = FastAPI()
+    app.include_router(router)
+    async with AsyncClient(transport=ASGITransport(app), base_url="http://test") as http:
+        assert (await http.post("/memory/ltm", json={"content": "待保存的事实"})).status_code == 503
+
+
 async def test_merge_commits_exact_selection_or_preserves_every_source(store: MemoryStore, monkeypatch) -> None:
     runtime = SimpleNamespace(memory_store=store, embedder=None)
     monkeypatch.setattr("services.memory.require_runtime", lambda: runtime)
@@ -45,7 +85,12 @@ async def test_merge_commits_exact_selection_or_preserves_every_source(store: Me
         merged = await http.post(endpoint, json=body)
         assert merged.json() == {"ok": True, "keep_id": first, "merged_from": [other]}
         assert (await store.get(first)).content == body["content"]
-        assert (await store.get(other)).metadata["merged_into"] == first
+        retired = await store.get(other)
+        assert retired.metadata["merged_into"] == first
+        detail = f"/memory/ltm/{other}"
+        assert (await http.get(detail, params={"view": "edit"})).status_code == 404
+        assert (await http.put(detail, json={"content": "过期草稿", "expected_version": retired.version})).status_code == 404
+        assert await store.get(other) == retired
         assert (await http.post(endpoint, json=body)).status_code == 409
         runtime.memory_store = None
         assert (await http.post(endpoint, json=body)).status_code == 503

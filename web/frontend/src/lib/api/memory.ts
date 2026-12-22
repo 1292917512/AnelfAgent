@@ -61,12 +61,14 @@ export const memoryApi = {
   ltm: {
     list: (memoryType?: string, limit = 200) =>
       api.get("/memory/ltm", { params: { memory_type: memoryType, limit } }),
-    get: (id: number) => api.get<MemoryRecord>(`/memory/ltm/${id}`),
+    get: (id: number, signal?: AbortSignal) =>
+      api.get<MemoryRecord>(`/memory/ltm/${id}`, { params: { view: "edit" }, signal, errorFeedback: "local" }),
     source: (id: string) => api.get<MemorySource>(`/memory/ltm/${id}/source`, { errorFeedback: "local" }),
     create: (content: string, memoryType = "semantic", importance = 0.5, tags?: string[]) =>
-      api.post("/memory/ltm", { content, memory_type: memoryType, importance, tags }),
+      api.post<{ id: number }>("/memory/ltm", { content, memory_type: memoryType, importance, tags }, { errorFeedback: "local" }),
     update: (id: number, content: string, importance: number, expectedVersion: number, tags?: string[]) =>
-      api.put(`/memory/ltm/${id}`, { content, importance, tags, expected_version: expectedVersion }),
+      api.put<{ ok: true; version: number }>(`/memory/ltm/${id}`,
+        { content, importance, tags, expected_version: expectedVersion }, { errorFeedback: "local" }),
     delete: (id: number, expectedVersion: number) =>
       api.delete(`/memory/ltm/${id}`, { params: { expected_version: expectedVersion }, errorFeedback: "local" }),
     clear: (memoryType?: string) => api.delete("/memory/ltm", { params: { memory_type: memoryType } }),
@@ -140,7 +142,8 @@ export const memoryApi = {
   }),
   notes: {
     read: () => api.get<NoteSnapshot & { path: string }>("/memory/notes"),
-    write: (content: string, expected_revision: string) => api.put<{ revision: string }>("/memory/notes", { content, expected_revision }),
+    write: (content: string, expected_revision: string) =>
+      api.put<{ revision: string }>("/memory/notes", { content, expected_revision }, { errorFeedback: "local" }),
   },
   rules: {
     get: () => api.get<{ content: string }>("/memory/rules"),
@@ -149,7 +152,8 @@ export const memoryApi = {
   files: {
     list: () => api.get<MemoryFileInfo[]>("/memory/files"),
     read: (path: string) => api.get<NoteSnapshot>("/memory/files/content", { params: { path } }),
-    write: (path: string, content: string, expected_revision: string) => api.put<{ revision: string }>("/memory/files/content", { path, content, expected_revision }),
+    write: (path: string, content: string, expected_revision: string) =>
+      api.put<{ revision: string }>("/memory/files/content", { path, content, expected_revision }, { errorFeedback: "local" }),
     delete: ({ path, revision }: MemoryFileInfo) => api.delete("/memory/files", { params: { path, expected_revision: revision } }),
   },
   index: {

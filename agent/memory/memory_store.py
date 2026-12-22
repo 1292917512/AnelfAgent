@@ -354,10 +354,10 @@ class MemoryStore(BaseEntity):
             entry.id = await self._insert_entry(db, entry, actor)
         return entry, True
 
-    async def get(self, memory_id: int) -> Optional[MemoryEntry]:
+    async def get(self, memory_id: int, *, with_embedding: bool = True) -> Optional[MemoryEntry]:
         db = await self._get_db()
         async with self._conn.write_lock:
-            return await self._fetch_entry(db, memory_id)
+            return await self._fetch_entry(db, memory_id, with_embedding=with_embedding)
 
     @staticmethod
     async def _fetch_entry(db: aiosqlite.Connection, memory_id: int, *, with_embedding: bool = True) -> Optional[MemoryEntry]:

@@ -62,7 +62,7 @@
   "operationMore": "Load earlier operations",
   "profileSavedPending": "Profile saved; memory sync is pending. Recovery will continue automatically. No need to resubmit.",
   "profileSaveFailed": "Could not save the profile. Your draft is preserved.",
-  "profileDraftStale": "Another operation updated this profile. Your draft is preserved. Copy any needed text, cancel editing, and revise the latest profile.",
+  "profileDraftStale": "This profile changed. Compare your draft with the latest saved text below.",
   "operationActions": {
     "create": "Created",
     "update": "Updated",
@@ -758,5 +758,8 @@
   },
   "operationRetry": "Retry sync",
   "operationRetryFailed": "Sync retry failed",
-  "editMemoryContent": "Memory content"
+  "editMemoryContent": "Memory content",
+  "editConflict": "This memory changed. Review the latest version below. Your edits are still in the editor.",
+  "editKeepChanges": "Keep my changes on version {{version}}",
+  "editSaveFailed": "Could not save memory"
 }

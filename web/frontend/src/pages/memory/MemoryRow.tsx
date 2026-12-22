@@ -1,9 +1,11 @@
 import { memo } from "react";
-import { Check, Pencil, Save, ThumbsDown, Trash2, X } from "lucide-react";
+import { Check, Pencil, ThumbsDown, Trash2, X } from "lucide-react";
+import { MemoryEditor } from "./MemoryEditor";
+import type { EditDispatch } from "./useMemoryEdits";
 import { useTranslation } from "react-i18next";
 import { MemoryRecordLink, MemoryTagLink } from "@/components/common/MemorySourceLink";
 import { Button } from "@/components/ui/Button";
-import type { MemoryListItem, MemoryRecord, MemorySearchHit, MergeCandidate } from "@/lib/types";
+import type { MemoryListItem, MemoryEdit, MemorySearchHit, MergeCandidate } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { memoryType, typeColor } from "./memoryTypes";
 
@@ -13,12 +15,12 @@ interface RowProps {
   item: MemoryListItem | MemorySearchHit;
   localId?: string;
   selected: boolean;
-  editing?: MemoryRecord;
+  editing?: MemoryEdit;
   busy: boolean;
   onSelect: (candidate: MergeCandidate) => void;
   onEdit: (id: number) => void;
-  onDraft: (record?: MemoryRecord) => void;
-  onSave: (record: MemoryRecord) => void;
+  onDraft: EditDispatch;
+  onSave: (record: MemoryEdit) => void;
   onDelete: (revision: Revision) => void;
   onEvidence: (input: { id: number; signal: "confirm" | "dispute" }) => void;
 }
@@ -63,7 +65,7 @@ export const MemoryRow = memo(function MemoryRow({
               className="hover:text-danger" onClick={() => onEvidence({ id, signal: "dispute" })}><ThumbsDown size={16} /></Button>
           </>}
           <Button size="icon" variant="ghost" title={t(editing ? "common:cancel" : "common:edit")}
-            disabled={disabled || type === "entity"} onClick={() => editing ? onDraft() : onEdit(id)}>
+            disabled={disabled || type === "entity"} onClick={() => editing ? onDraft({ type: "close", id }) : onEdit(id)}>
             {editing ? <X size={15} /> : <Pencil size={15} />}
           </Button>
           <Button size="icon" variant="ghost" title={t("common:delete")} className="hover:text-danger"
@@ -71,7 +73,7 @@ export const MemoryRow = memo(function MemoryRow({
             onClick={() => onDelete({ id, version })}><Trash2 size={15} /></Button>
         </div>
       </div>
-      {editing ? <MemoryEditor record={editing} busy={busy} onDraft={onDraft} onSave={onSave} /> : (
+      {editing ? <MemoryEditor draft={editing} busy={busy} onDraft={onDraft} onSave={onSave} /> : (
         <p className="my-1.5 whitespace-pre-wrap text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]">
           {content}
         </p>
@@ -86,25 +88,3 @@ export const MemoryRow = memo(function MemoryRow({
     </article>
   );
 });
-
-function MemoryEditor({ record, busy, onDraft, onSave }: Pick<RowProps, "busy" | "onDraft" | "onSave"> & { record: MemoryRecord }) {
-  const { t } = useTranslation("memory");
-  const { content, importance } = record;
-  return (
-    <div className="my-2 space-y-2">
-      <textarea aria-label={t("editMemoryContent")} value={content} onChange={e => onDraft({ ...record, content: e.target.value })}
-        rows={3} className="form-control w-full resize-y px-3 py-2" />
-      <div className="flex flex-wrap items-center gap-2">
-        <label className="flex items-center gap-2 text-xs text-muted">{t("importanceLabel")}
-          <input type="number" step="0.01" min="0" max="1" value={importance} onChange={e => onDraft({ ...record, importance: Number(e.target.value) })}
-            className="form-control w-20 px-2 py-1" />
-        </label>
-        <Button variant="primary" size="sm" className="ml-auto"
-          disabled={busy || !content.trim() || importance < 0 || importance > 1}
-          onClick={() => onSave(record)}>
-          <Save size={14} /> {t("common:save")}
-        </Button>
-      </div>
-    </div>
-  );
-}

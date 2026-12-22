@@ -7,11 +7,12 @@ import { memoryApi } from "@/lib/api";
 import { useState } from "react";
 import { useLocation } from "react-router-dom";
 import type { NoteSnapshot } from "@/lib/types";
-import { apiErrorMessage } from "@/lib/api/client";
+import { apiErrorMessage, isApiConflict } from "@/lib/api/client";
 import { useUnsavedChanges } from "@/components/common/UnsavedChanges";
 import { AsyncState } from "@/components/common/AsyncState";
 import { Card } from "@/components/common/Card";
 import { Button, Textarea } from "@/components/ui";
+import { RevisionReview } from "./RevisionReview";
 
 export const MAIN_NOTE_PATH = "memory/memory.md";
 type EditorProps = { path: string; title?: string; hint?: string; placeholder?: string };
@@ -73,7 +74,7 @@ function Editor({ path, source, title, hint, placeholder }: EditorProps & { sour
     </div>
   }>
     {!draft && !!source.conclusions?.length && <ul aria-label={t("navigation.conclusions")} className="mb-2 text-sm">
-      {source.conclusions.map(row => <li key={row.line} className={row.status === "current" ? "text-muted" : "text-warning"}>
+      {source.conclusions.map(row => <li key={row.line} className={row.status === "current" ? "text-muted" : "text-warn"}>
         <NoteSourceLink path={path} line={row.line}>L{row.line}</NoteSourceLink>{" · "}
         {t(`navigation.conclusionState.${row.status}`)}
         {row.review_references?.map(ref => <span key={ref}> · <MemoryRecordLink reference={ref} /></span>)}
@@ -85,12 +86,11 @@ function Editor({ path, source, title, hint, placeholder }: EditorProps & { sour
         setDraft(content === source.content ? null : { content, revision: draft?.revision ?? source.revision });
       }}
       rows={20} className="w-full min-h-[45vh] resize-y font-mono text-sm leading-relaxed" />
-    {save.error && <p role="alert" className="text-sm text-danger">{apiErrorMessage(save.error, t("common:requestFailed"))}</p>}
-    {stale && <div className="mt-2 space-y-2 text-sm">
-      <p className="text-warning">{t("noteConflict")}</p>
-      <pre className="max-h-48 overflow-auto whitespace-pre-wrap">{source.content || t("noteEmpty")}</pre>
-      <Button size="sm" onClick={() => { setDraft({ ...draft, revision: source.revision }); save.reset(); }}>{t("noteUseRevision")}</Button>
-    </div>}
+    {save.error && !(stale && isApiConflict(save.error)) &&
+      <p role="alert" className="text-sm text-danger">{apiErrorMessage(save.error, t("common:requestFailed"))}</p>}
+    {stale && <RevisionReview message={t("noteConflict")} content={source.content || t("noteEmpty")}
+      label={t("noteUseRevision")} disabled={save.isPending}
+      onAccept={() => { setDraft({ ...draft, revision: source.revision }); save.reset(); }} />}
     <p className="mt-2 text-xs text-muted" role="status">{draft ? t("common:unsavedChanges") : save.isSuccess ? t("common:saved") : path}</p>
     {hint && <p className="mt-2 text-xs text-muted">{hint}</p>}
   </Card>;

@@ -51,6 +51,7 @@ test("a note conflict preserves the draft until the user compares the new revisi
   const save = page.getByRole("button", { name: "Save", exact: true });
   await save.click();
   await expect(page.getByText("second", { exact: true })).toBeVisible();
+  await expect(page.getByText("File changed", { exact: true })).toHaveCount(0);
   await expect(editor).toHaveValue("my draft");
   await expect(save).toBeDisabled();
   await page.getByRole("button", { name: "Continue editing against this version" }).click();

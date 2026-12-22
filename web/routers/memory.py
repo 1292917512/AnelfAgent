@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Awaitable, Iterator
-from typing import Annotated, Any, Callable, Dict, List, Optional
+from typing import Annotated, Any, Callable, Dict, List, Literal, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, File, HTTPException, Path, Query, UploadFile
@@ -249,8 +249,8 @@ async def recall_test(req: RecallTestRequest) -> Dict[str, Any]:
 
 
 @router.get("/ltm/{mem_id}")
-async def get_ltm(mem_id: int) -> Dict[str, Any]:
-    result = await _mem_svc.get_ltm(mem_id)
+async def get_ltm(mem_id: int, view: Literal["full", "edit"] = "full") -> Dict[str, Any]:
+    result = await _mem_svc.get_ltm(mem_id, edit=view == "edit")
     if result is None:
         raise HTTPException(404, "记忆不存在")
     return result
@@ -277,6 +277,8 @@ class CreateLTMRequest(BaseModel):
 @router.post("/ltm")
 async def create_ltm(req: CreateLTMRequest) -> Dict[str, Any]:
     mem_id = await _mem_svc.create_ltm(req.content, req.memory_type, req.importance, req.tags)
+    if mem_id is None:
+        raise HTTPException(503, "记忆系统未初始化")
     return {"id": mem_id}
 
 
@@ -291,12 +293,14 @@ class UpdateLTMRequest(BaseModel):
 async def update_ltm(mem_id: int, req: UpdateLTMRequest) -> Dict[str, Any]:
     from services.memory import ProfileConflict
     try:
-        ok = await _mem_svc.update_ltm(mem_id, req.content, req.importance, req.tags, expected_version=req.expected_version)
+        version = await _mem_svc.update_ltm(
+            mem_id, req.content, req.importance, req.tags, expected_version=req.expected_version,
+        )
     except ProfileConflict as exc:
         raise HTTPException(409, str(exc)) from exc
-    if not ok:
+    if version is None:
         raise HTTPException(404, "记忆不存在")
-    return {"ok": True}
+    return {"ok": True, "version": version}
 
 
 class EvidenceLTMRequest(BaseModel):

@@ -6,7 +6,7 @@ import { useMemoryMerge } from "./useMemoryMerge";
 import { useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import type { MemoryRecord } from "@/lib/types";
+import { useMemoryEdits } from "./useMemoryEdits";
 import { memoryApi } from "@/lib/api";
 import { Card } from "@/components/common/Card";
 import { QueryError } from "@/components/common/AsyncState";
@@ -42,7 +42,6 @@ function MemoryList() {
   const [page, setPage] = useState(1);
   const [query, setQuery] = useState("");
   const isSearching = !!query;
-  const [editing, setEditing] = useState<MemoryRecord>();
   const [showCreate, setShowCreate] = useState(false);
   const [newContent, setNewContent] = useState("");
   const [newType, setNewType] = useState("semantic");
@@ -78,23 +77,15 @@ function MemoryList() {
     }
   };
   const merge = useMemoryMerge(refresh);
-  const readForEdit = useMutation({
-    mutationFn: (id: number) => memoryApi.ltm.get(id).then(r => r.data),
-    onSuccess: record => setEditing(record),
-  });
+  const edits = useMemoryEdits(refresh);
   const deleteMutation = useMutation({
     mutationFn: ({ id, version }: { id: number; version: number }) => memoryApi.ltm.delete(id, version),
     onSuccess: (_, { id }) => {
-      if (editing?.id === id) setEditing(undefined);
+      edits.dispatch({ type: "close", id });
       merge.remove(id);
       return queryClient.invalidateQueries({ queryKey: ["goals"] });
     },
     onSettled: refresh,
-  });
-  const updateMutation = useMutation({
-    mutationFn: ({ id, content, importance, version }: MemoryRecord) =>
-      memoryApi.ltm.update(id, content, importance, version),
-    onSuccess: () => { refresh(); setEditing(undefined); },
   });
   const createMutation = useMutation({
     mutationFn: () => memoryApi.ltm.create(newContent, newType, newImportance),
@@ -106,8 +97,7 @@ function MemoryList() {
     onSuccess: refresh,
   });
 
-  const busy = readForEdit.isPending || updateMutation.isPending || deleteMutation.isPending
-    || merge.pending || evidenceMutation.isPending;
+  const busy = edits.pending || deleteMutation.isPending || merge.pending || evidenceMutation.isPending;
   const subtitle = isSearching
     ? [t("searchResults"), search.data?.length].filter(value => value != null).join(" · ")
     : list.data ? `${t("totalMemories", { count: list.data.total })} · ${page}/${totalPages}` : undefined;
@@ -125,7 +115,7 @@ function MemoryList() {
             <Merge size={14} /> {t("mergeSelected")} ({merge.selected.size})
           </Button>
         )}
-        <Button size="sm" variant="primary" onClick={() => setShowCreate(!showCreate)}>
+        <Button size="sm" variant="primary" disabled={createMutation.isPending} onClick={() => setShowCreate(!showCreate)}>
           <Plus size={14} /> {t("common:create")}
         </Button>
       </>}>
@@ -135,7 +125,7 @@ function MemoryList() {
         {merge.open && <MemoryMergePanel merge={merge} busy={busy} />}
 
         {showCreate && (
-          <div className="mb-4 p-3 rounded-md bg-elevated border border-accent space-y-2">
+          <fieldset disabled={createMutation.isPending} className="min-w-0 mb-4 p-3 rounded-md bg-elevated border border-accent space-y-2">
             <div className="flex flex-wrap gap-2">
               <Select value={newType} aria-label={t("memoryTypeFilter")} onChange={event => setNewType(event.target.value)}>
                 {memoryTypes.filter(type => type !== "entity").map(type => <option key={type} value={type}>{t(type)}</option>)}
@@ -147,16 +137,18 @@ function MemoryList() {
             </div>
             <textarea value={newContent} onChange={(e) => setNewContent(e.target.value)} rows={3} placeholder={t("memoryContent")}
               className="w-full bg-card border border-input rounded-md px-3 py-2 text-sm text-foreground outline-none focus:border-ring resize-y" />
+            {createMutation.error && <QueryError compact title={t("editSaveFailed")} error={createMutation.error} />}
             <div className="flex justify-end gap-2">
               <Button size="sm" variant="ghost" onClick={() => setShowCreate(false)}>{t("common:cancel")}</Button>
-              <Button size="sm" variant="primary" onClick={() => createMutation.mutate()}
-                disabled={createMutation.isPending || !newContent.trim() || newImportance < 0 || newImportance > 1}>
+              <Button size="sm" variant="primary" loading={createMutation.isPending} onClick={() => createMutation.mutate()}
+                disabled={!newContent.trim() || newImportance < 0 || newImportance > 1}>
                 {t("common:create")}
               </Button>
             </div>
-          </div>
+          </fieldset>
         )}
 
+        {edits.readError && <QueryError compact error={edits.readError} />}
         {deleteMutation.error && <QueryError compact error={deleteMutation.error} />}
         {results.isError && <QueryError compact error={results.error} retry={() => void results.refetch()} />}
         {results.isPending && <p role="status" className="text-sm text-muted">{t("common:loading")}</p>}
@@ -167,8 +159,7 @@ function MemoryList() {
             const id = Number(localId);
             return <MemoryRow key={`${item.source}:${item.id}`} item={item} localId={localId}
               selected={merge.selected.has(id)} onSelect={merge.toggle} busy={busy}
-              editing={editing?.id === id ? editing : undefined}
-              onEdit={readForEdit.mutate} onDraft={setEditing} onSave={updateMutation.mutate}
+              editing={edits.drafts.get(id)} onDraft={edits.dispatch} onEdit={edits.open} onSave={edits.save}
               onDelete={deleteMutation.mutate} onEvidence={evidenceMutation.mutate} />;
           })}
         </div>

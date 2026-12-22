@@ -127,13 +127,16 @@ class MemoryService:
             memory_type=_parse_memory_type(memory_type), limit=limit,
         )
 
-    async def get_ltm(self, mem_id: int) -> Optional[Dict[str, Any]]:
+    async def get_ltm(self, mem_id: int, *, edit: bool = False) -> Optional[Dict[str, Any]]:
         rt = require_runtime()
         store = rt.memory_store
         if not store:
             return None
-        entry = await store.get(mem_id)
-        return entry.model_dump(mode="json") if entry is not None else None
+        entry = await store.get(mem_id, with_embedding=not edit)
+        if entry is None or (edit and entry.metadata.get("merged_into")):
+            return None
+        fields = {"id", "memory_type", "content", "importance", "tags", "version"} if edit else None
+        return entry.model_dump(mode="json", include=fields)
 
     async def read_source(self, mem_id: int) -> dict[str, Any] | None:
         """按 Agent 的 mem:ID 规则回读出处，只投影页面需要的字段。"""
@@ -185,21 +188,22 @@ class MemoryService:
     async def update_ltm(
         self, mem_id: int, content: str, importance: float = 0.5, tags: Optional[List[str]] = None,
         *, expected_version: int,
-    ) -> bool:
+    ) -> int | None:
+        """返回写入事务确认的版本。正文和属性均未变化时版本保持不变。"""
         rt = require_runtime()
         store = rt.memory_store
         if not store:
-            return False
-        entry = await store.get(mem_id)
-        if not entry:
-            return False
+            return None
+        entry = await store.get(mem_id, with_embedding=False)
+        if not entry or entry.metadata.get("merged_into"):
+            return None
         entry.content = content
         entry.importance = importance
         if tags is not None:
             entry.tags = tags
         if not await store.update(entry, actor="web", expected_version=expected_version):
             raise ProfileConflict("记忆已变化，请重新读取后修改")
-        return True
+        return entry.version
 
     async def memory_timeline(self, memory_id: int = 0, before_id: int = 0, limit: int = 30) -> dict[str, Any]:
         store = require_runtime().memory_store
@@ -236,11 +240,13 @@ class MemoryService:
             raise ProfileConflict("反思已变化，请重新读取后反馈")
         return {"ok": True, "score": round(evidence.evidence_score(entry), 3)}
 
-    async def create_ltm(self, content: str, memory_type: str = "semantic", importance: float = 0.5, tags: Optional[List[str]] = None) -> int:
+    async def create_ltm(
+        self, content: str, memory_type: str = "semantic", importance: float = 0.5, tags: Optional[List[str]] = None,
+    ) -> int | None:
         rt = require_runtime()
         store = rt.memory_store
         if not store:
-            return -1
+            return None
         from agent.memory.memory_types import MemoryEntry, MemoryType
         mt = _parse_memory_type(memory_type) or MemoryType.SEMANTIC
         entry = MemoryEntry(content=content, memory_type=mt, importance=importance, source="webui", tags=tags or [])
