@@ -401,28 +401,32 @@ async def test_cancel_inside_large_file_cleans_partial_and_keeps_source(sandbox,
     assert (await _wait_op("testnotes"))["state"] == "done"
 
 
-async def test_cancel_waiting_for_cognee_does_not_wait_for_batch(sandbox, monkeypatch):
+@pytest.mark.parametrize("cancel_task", [False, True])
+async def test_cancel_waiting_for_cognee_does_not_wait_for_batch(sandbox, monkeypatch, cancel_task):
     from agent.memory.cognee.coordinator import CogneeCoordinator
     from services.volume_artifacts import OperationCancelled, check_cancel
 
     coordinator = object.__new__(CogneeCoordinator)
     coordinator._stopping = False
     coordinator._task = asyncio.create_task(asyncio.sleep(30))
-    coordinator._idle_job = None
-    coordinator._idle_done = asyncio.Event()
+    coordinator._idle_window = None
     coordinator._wake = asyncio.Event()
     monkeypatch.setattr("agent.memory.cognee.runtime.get_cognee_coordinator", lambda: coordinator)
     state = {"cancel_requested": False}
     job = asyncio.sleep(0)
     waiter = asyncio.create_task(run_snapshot(lambda: job, lambda: check_cancel(state)))
     await asyncio.sleep(0)
-    state["cancel_requested"] = True
+    if cancel_task:
+        waiter.cancel()
+    else:
+        state["cancel_requested"] = True
     try:
-        with pytest.raises(OperationCancelled):
+        with pytest.raises(asyncio.CancelledError if cancel_task else OperationCancelled):
             await asyncio.wait_for(waiter, 1)
-        assert coordinator._idle_job is None
+        assert coordinator._idle_window is None
         assert job.cr_frame is None
     finally:
+        job.close()
         coordinator._task.cancel()
         await asyncio.gather(coordinator._task, return_exceptions=True)
 

@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from typing import Any, Callable, Optional
+from collections.abc import Awaitable, Callable
+from typing import Any, Optional, TypeVar
 
 from core.activity import activity_owner, activity_scope, activity_step
+from core.async_helper import wait_for_event
 from core.log import log
 
 from ..memory_store import MemoryStore
@@ -23,6 +25,16 @@ from .storage import cognee_storage_stats
 from .types import CogneeMaintenanceStatus, CogneeSyncStatus
 from .write_breaker import WriteBreaker
 from .writer import ProjectionWriter
+
+_T = TypeVar("_T")
+
+
+class _IdleWindow:
+    """同步循环排空队列后通知请求方，直到请求方释放静默窗口。"""
+
+    def __init__(self) -> None:
+        self.ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.released = asyncio.Event()
 
 
 class CogneeCoordinator:
@@ -54,10 +66,7 @@ class CogneeCoordinator:
         self._last_cleanup_ns: int | None = None
         self._maintenance_cost_ns = 0
         self._cleanup_pressure = CleanupPressure()
-        # 空闲窗口作业（run_in_idle_window 提交，worker 在队列排空后执行）
-        self._idle_job: Optional[Any] = None
-        self._idle_done = asyncio.Event()
-        self._idle_started = False
+        self._idle_window: _IdleWindow | None = None
         # 写盘熔断（暂停投影认领与自动压缩，冷却到期自动恢复）
         self._breaker = self._build_breaker()
         self._pause_until_ns = 0
@@ -174,12 +183,6 @@ class CogneeCoordinator:
             await asyncio.gather(self._maintenance_task, return_exceptions=True)
             self._maintenance_task = None
         self._maintenance_status = None
-        # 唤醒可能仍在等待空闲窗口作业的调用方，避免关停悬挂
-        if self._idle_job is not None:
-            if asyncio.iscoroutine(self._idle_job):
-                self._idle_job.close()
-            self._idle_job = asyncio.CancelledError("cognee worker 已关闭")
-            self._idle_done.set()
         async with self._projection_lock:
             log("Cognee 上层任务已停止，正在回收独立索引工作进程", tag="关停")
             await self.client.close()
@@ -331,67 +334,45 @@ class CogneeCoordinator:
         self._maintenance_task.add_done_callback(finished)
         return self._maintenance_task
 
-    async def run_in_idle_window(self, job: Any, *, check_cancel: Callable[[], None] | None = None) -> Any:
-        """在队列排空后的空闲窗口执行 job（协程，与写入互斥）。
-
-        供存储卷备份/迁移等需要 cognee 数据树静默期的操作使用：
-        worker 存活时提交作业并等待其在空闲窗口执行完毕（作业与批次
-        串行，投影锁同时隔离手动维护）；worker 未运行时持锁执行。
-        """
-        if self._stopping:
-            if asyncio.iscoroutine(job):
-                job.close()
-            self._require_open()
-        if not (self._task and not self._task.done()):
-            try:
-                async with self._projection_lock:
-                    self._require_open()
-                    async with self.client.idle_snapshot():
-                        return await job
-            finally:
-                if asyncio.iscoroutine(job):
-                    job.close()
-        if self._idle_job is not None:
-            if asyncio.iscoroutine(job):
-                job.close()
-            raise RuntimeError("已有空闲窗口作业排队中")
-        self._idle_done.clear()
-        self._idle_started = False
-        self._idle_job = job
-        self.wake()
-        while not self._idle_done.is_set():
-            if check_cancel is not None and not self._idle_started:
-                try:
-                    check_cancel()
-                except Exception:
-                    self._idle_job = None
-                    if asyncio.iscoroutine(job):
-                        job.close()
-                    raise
-            try:
-                await asyncio.wait_for(self._idle_done.wait(), timeout=0.2)
-            except TimeoutError:
-                continue
-        result = self._idle_job
-        self._idle_job = None
-        if isinstance(result, BaseException):
-            raise result
-        return result
-
-    async def _run_idle_job(self) -> None:
-        """worker 侧：执行排队的空闲作业并唤醒等待方（异常原样回传）。"""
-        job = self._idle_job
-        if job is None:
-            return
-        self._idle_started = True
+    async def run_in_idle_window(
+        self, job: Awaitable[_T], *, check_cancel: Callable[[], None] | None = None,
+    ) -> _T:
+        """在投影队列空闲时隔离写入与召回。作业由请求方持有，取消时一并收回。"""
+        window = None
         try:
+            self._require_open()
+            if self._idle_window is not None:
+                raise RuntimeError("已有空闲窗口作业排队中")
+            self._idle_window = window = _IdleWindow()
+            if self.is_running:
+                self.wake()
+            while self._task and not self._task.done() and not window.ready.done():
+                if check_cancel is not None:
+                    check_cancel()
+                await asyncio.wait(
+                    (window.ready, self._task), timeout=0.2 if check_cancel is not None else None,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
             async with self._projection_lock:
+                if self._stopping:
+                    raise asyncio.CancelledError("Cognee 同步已关闭")
+                if check_cancel is not None:
+                    check_cancel()
                 async with self.client.idle_snapshot():
-                    self._idle_job = await job
-        except BaseException as exc:
-            self._idle_job = exc
+                    return await job
         finally:
-            self._idle_done.set()
+            if window is not None:
+                self._idle_window = None
+                window.released.set()
+            if asyncio.iscoroutine(job):
+                job.close()
+
+    async def _open_idle_window(self) -> None:
+        window = self._idle_window
+        if window is not None:
+            if not window.ready.done():
+                window.ready.set_result(None)
+            await window.released.wait()
 
     async def retry_failed(self) -> int:
         self._require_open()
@@ -500,6 +481,7 @@ class CogneeCoordinator:
     async def _worker(self) -> None:
         recovering = True
         while not self._closing:
+            self._wake.clear()
             try:
                 # 宿主保证单消费者：新 worker 无在途批次，可立即续跑中断任务。
                 await self.store.requeue_stale_cognee_sync(0 if recovering else self._stale_after_seconds())
@@ -528,22 +510,15 @@ class CogneeCoordinator:
                         await self._maybe_compact(busy=consumed)
                     if consumed:
                         continue
-                # 空闲作业是用户显式请求（备份/迁移），不受熔断阻断
-                await self._run_idle_job()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self._last_error = _error_text(exc)
                 log(f"Cognee 同步循环异常: {self._last_error}", "WARNING", tag="思维")
 
-            self._wake.clear()
-            try:
-                await asyncio.wait_for(
-                    self._wake.wait(),
-                    timeout=self.config.sync_interval_seconds,
-                )
-            except asyncio.TimeoutError:
-                pass  # 超时属正常等待结束（正常控制流，非异常）
+            if not self._closing:
+                await self._open_idle_window()
+                await wait_for_event(self._wake, self.config.sync_interval_seconds)
 
     async def _maybe_compact(self, *, busy: bool = False) -> None:
         """提交后的增长压力提前触发版本清理，时间兜底和独立冷却限制维护占比。"""

@@ -797,7 +797,7 @@ async def test_worker_preserves_pending_until_models_are_ready(
 
     claim = AsyncMock(wraps=store.claim_cognee_sync_batch)
     monkeypatch.setattr(store, "claim_cognee_sync_batch", claim)
-    monkeypatch.setattr(coordinator, "_run_idle_job", mark_idle)
+    monkeypatch.setattr(coordinator, "_open_idle_window", mark_idle)
     monkeypatch.setattr(coordinator, "_process_entries", process_and_notify)
     monkeypatch.setattr(coordinator, "_maybe_compact", AsyncMock())
     monkeypatch.setattr("agent.memory.cognee.coordinator.cognee_storage_stats.schedule_refresh", Mock())
@@ -852,7 +852,7 @@ async def test_startup_failure_remains_observable_and_worker_resumes_without_los
     monkeypatch.setattr(coordinator.rebuild, "initialize", prepare_projection)
     if failure_stage == "catalog":
         monkeypatch.setattr(client, "available_datasets", AsyncMock(side_effect=OSError("moved catalog is locked")))
-    monkeypatch.setattr(coordinator, "_run_idle_job", mark_idle)
+    monkeypatch.setattr(coordinator, "_open_idle_window", mark_idle)
     monkeypatch.setattr(coordinator, "_maybe_compact", AsyncMock())
     monkeypatch.setattr("agent.memory.cognee.coordinator.cognee_storage_stats.schedule_refresh", Mock())
     try:
@@ -1600,19 +1600,74 @@ async def test_manual_maintenance_cannot_overlap_projection(store, operation) ->
     client = _FakeCogneeClient()
     client.improve = AsyncMock(return_value={"stages": [{"stage": "global_context_index", "status": "completed"}]})
     coordinator = CogneeCoordinator(store, client, CogneeConfig(write_breaker_enabled=False))
+
+    async def offer_window():
+        await coordinator._wake.wait()
+        await coordinator._open_idle_window()
+
+    if operation == "idle_queued":
+        coordinator._task = asyncio.create_task(offer_window())
     async with coordinator._projection_lock:
         if operation == "improve":
             task = asyncio.create_task(coordinator.improve("anelf_global"))
-        elif operation == "idle_inline":
-            task = asyncio.create_task(coordinator.run_in_idle_window(client.improve()))
         else:
-            coordinator._idle_job = client.improve()
-            task = asyncio.create_task(coordinator._run_idle_job())
+            task = asyncio.create_task(coordinator.run_in_idle_window(client.improve()))
         await asyncio.sleep(0)
         assert not task.done()
         client.improve.assert_not_awaited()
     await task
+    if coordinator._task:
+        await coordinator._task
     client.improve.assert_awaited_once()
+
+
+async def test_cancelled_snapshot_releases_worker_even_if_index_is_unavailable(store):
+    client = _FakeCogneeClient()
+    client.initialize = AsyncMock(side_effect=OSError("index unavailable"))
+    coordinator = CogneeCoordinator(store, client, CogneeConfig(sync_interval_seconds=60))
+    coordinator._task = asyncio.create_task(coordinator._worker())
+    entered = asyncio.Event()
+
+    async def long_snapshot():
+        assert coordinator._projection_lock.locked()
+        entered.set()
+        await asyncio.Event().wait()
+
+    waiter = asyncio.create_task(coordinator.run_in_idle_window(long_snapshot()))
+    try:
+        async with asyncio.timeout(3):
+            await entered.wait()
+            with pytest.raises(RuntimeError, match="排队"):
+                await coordinator.run_in_idle_window(asyncio.sleep(0))
+            calls = client.initialize.await_count
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            assert await coordinator.run_in_idle_window(asyncio.sleep(0, result="next")) == "next"
+            assert client.initialize.await_count > calls
+            assert coordinator.is_running
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        await coordinator.close()
+
+
+async def test_queued_snapshot_runs_after_sync_is_disabled(store):
+    client = _FakeCogneeClient()
+    client.reconfigure = Mock()
+    coordinator = CogneeCoordinator(store, client, CogneeConfig())
+    coordinator._task = asyncio.create_task(asyncio.Event().wait())
+    snapshot = AsyncMock(return_value="backup")
+    waiter = asyncio.create_task(coordinator.run_in_idle_window(snapshot()))
+    try:
+        async with asyncio.timeout(2):
+            await coordinator._wake.wait()
+            snapshot.assert_not_awaited()
+            await coordinator._apply_configuration(CogneeConfig(enabled=False))
+            assert await waiter == "backup"
+            snapshot.assert_awaited_once()
+    finally:
+        await coordinator.close()
 
 
 @pytest.mark.parametrize("ready,dataset", [(False, "anelf_global"), (True, "anelf_old_global")])
