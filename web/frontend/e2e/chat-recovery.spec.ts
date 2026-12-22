@@ -126,6 +126,47 @@ test("chat pages load on demand, preserve the reading anchor and catch up beyond
   await page.screenshot({ path: test.info().outputPath("bounded-chat-history.png") });
 });
 
+for (const mode of ["automatic", "manual"]) {
+  test(`${mode} receipt checks settle an already loaded input cancelled on a different client`, async ({ page }) => {
+    await installEventStream(page);
+    await page.clock.install();
+    let cid = "";
+    let submissions = 0;
+    let checks = 0;
+    await page.route("**/api/chat/send", route => {
+      cid = route.request().postDataJSON().message_id;
+      submissions++;
+      return route.fulfill({ json: { status: "queued", row_id: null, turn_id: "" } });
+    });
+    await page.route("**/api/chat/history*", route => {
+      const after = Number(new URL(route.request().url()).searchParams.get("after_id"));
+      return route.fulfill({ json: cid && after < 70 ? [
+        { id: 70, cid, role: "user", content: "Check cancellation", ts: 1 },
+      ] : [] });
+    });
+    await page.route("**/api/chat/receipt*", route => {
+      expect(new URL(route.request().url()).searchParams.get("message_id")).toBe(cid);
+      checks++;
+      return route.fulfill({ json: { status: "cancelled", row_id: 70, turn_id: "" } });
+    });
+    await page.goto("/webui/");
+    await openWebChat(page);
+    const chat = page.getByRole("region", { name: "Web chat", exact: true });
+    const input = chat.getByRole("textbox", { name: "Message", exact: true });
+    await input.fill("Check cancellation");
+    await chat.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(chat.locator('[data-message-key="msg-70-user"]')).toBeVisible();
+    await input.fill("Preserve this draft");
+    if (mode === "manual") await chat.getByRole("button", { name: "Check message status" }).click();
+    else await page.clock.fastForward(10_500);
+    await expect(chat.getByText("Cancelled", { exact: true })).toBeVisible();
+    await expect(chat.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
+    await page.clock.fastForward(21_000);
+    await expect(input).toHaveValue("Preserve this draft");
+    expect([checks, submissions]).toEqual([1, 1]);
+  });
+}
+
 test("a closed connection recovers missed Web replies and runtime without reloading or resending", async ({ page }) => {
   let recovered = false;
   let messageId = "";

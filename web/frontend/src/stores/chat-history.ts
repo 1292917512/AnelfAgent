@@ -36,9 +36,11 @@ function mergeHistory(local: ChatMessage[], incoming: ChatHistoryMessage[]): Cha
 export function compactHistory(bucket: ChatBucket, limit = RECENT_MESSAGE_LIMIT): Partial<ChatBucket> {
   const persisted = bucket.messages.filter((message) => message.id != null);
   if (persisted.length <= limit) return {};
-  const keep = new Set(persisted.slice(-limit));
-  const messages = bucket.messages.filter((message) => message.id == null || keep.has(message));
-  return { messages, earliestId: Math.min(...messages.flatMap((message) => message.id != null ? [message.id] : [])), hasMore: true };
+  const recent = persisted.slice(-limit);
+  const keep = new Set(recent);
+  const messages = bucket.messages.filter((message) => message.id == null || message.awaitingReply || keep.has(message));
+  // 单独保留的待处理消息可能远早于连续窗口，不能把翻页游标推进到它的位置。
+  return { messages, earliestId: Math.min(...recent.flatMap(message => message.id ?? [])), hasMore: true };
 }
 
 /** Serializes history requests per conversation and preserves messages received during loading. */
@@ -72,7 +74,8 @@ export function createChatHistory(context: HistoryContext) {
           context.update(id, (bucket) => {
             const merged = mergeHistory(bucket.messages, data);
             const messages = merged.length === bucket.messages.length && merged.every((message, index) => message === bucket.messages[index]) ? bucket.messages : merged;
-            const ids = messages.flatMap((message) => message.id != null ? [message.id] : []);
+            const ids = data.flatMap(message => message.id != null ? [message.id] : []);
+            if (bucket.earliestId != null) ids.push(bucket.earliestId);
             return { messages, earliestId: ids.length ? Math.min(...ids) : undefined,
               latestId: Math.max(bucket.latestId ?? 0, receivedId), historyExpanded: mode === "earlier" || bucket.historyExpanded,
               historyLoaded: true,

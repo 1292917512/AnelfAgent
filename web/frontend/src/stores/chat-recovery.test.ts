@@ -32,6 +32,7 @@ beforeEach(() => {
   vi.spyOn(chatApi, "folds").mockResolvedValue(response({ folds: [] }));
   vi.spyOn(chatApi, "delegations").mockResolvedValue(response({ running: [] }));
   vi.spyOn(chatApi, "send").mockResolvedValue(response({ status: "queued" as const, row_id: null, turn_id: "" }));
+  vi.spyOn(chatApi, "receipt").mockResolvedValue(response({ status: "accepted" as const, row_id: 70, turn_id: "" }));
   vi.spyOn(useActivityStore.getState(), "load").mockResolvedValue();
   vi.spyOn(useActivityStore.getState(), "reconcile").mockImplementation(() => useActivityStore.getState().load());
   useActivityStore.setState({ runs: [], error: null });
@@ -170,6 +171,79 @@ it("checks accepted input immediately and keeps waiting beyond two minutes when 
   expect(chatApi.delegations).toHaveBeenCalledTimes(delegations);
   expect(chatApi.send).toHaveBeenCalledOnce();
   expect(sources).toHaveLength(1);
+});
+
+it("reconciles cancellation of an already loaded row and stops polling without a terminal event", async () => {
+  const store = useChatStore.getState();
+  store.startSSE();
+  await store.send("Remote cancel", "User");
+  const cid = store.active().sendingCid!;
+  vi.mocked(chatApi.history).mockResolvedValueOnce(response([{ id: 70, cid, role: "user", content: "Remote cancel" }]));
+  await store.refreshAfterReconnect("A");
+  expect(store.active().messages[0]?.id).toBe(70);
+  vi.mocked(chatApi.receipt).mockClear().mockResolvedValue(response({ status: "cancelled", row_id: 70, turn_id: "" }));
+  await vi.advanceTimersByTimeAsync(31_500);
+  expect(chatApi.receipt).toHaveBeenCalledExactlyOnceWith("A", cid);
+  expect(store.active()).toMatchObject({ sending: false, sendingSince: null, messages: [{ cid, delivery: "cancelled" }] });
+  expect(chatApi.send).toHaveBeenCalledOnce();
+});
+
+it("joins manual and automatic receipt checks, preserving the newer message and the other chat", async () => {
+  const store = useChatStore.getState();
+  store.startSSE();
+  await store.send("First", "User");
+  const first = store.active().sendingCid!;
+  const cancelled = response({ status: "cancelled" as const, row_id: 70, turn_id: "" });
+  let resolve!: (result: typeof cancelled) => void;
+  vi.mocked(chatApi.receipt).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  await vi.advanceTimersByTimeAsync(10_000);
+  const check = store.checkReceipt("A", first);
+  await store.send("Next", "User");
+  const second = store.active().sendingCid;
+  store.setActiveChat("B");
+  await store.loadHistory("B");
+  resolve(cancelled);
+  expect(await check).toBe("cancelled");
+  expect(chatApi.receipt).toHaveBeenCalledOnce();
+  const original = useChatStore.getState().buckets.A!;
+  expect(original.messages[0]?.delivery).toBe("cancelled");
+  expect(original).toMatchObject({ sending: true, sendingCid: second });
+  expect(store.active().messages).toHaveLength(0);
+});
+
+it("recovers the previous pending message if the latest is cancelled, including through reconnect", async () => {
+  const store = useChatStore.getState();
+  store.startSSE();
+  await store.send("Unanswered", "User");
+  const previous = store.active().sendingCid!;
+  await store.send("Discard", "User");
+  const latest = store.active().sendingCid!;
+  vi.mocked(chatApi.receipt).mockResolvedValueOnce(response({ status: "cancelled", row_id: 71, turn_id: "" }));
+  await store.refreshAfterReconnect("A");
+  expect(store.active()).toMatchObject({ sending: true, sendingCid: previous });
+  expect(store.active().messages.find(m => m.cid === latest)?.delivery).toBe("cancelled");
+  vi.mocked(chatApi.receipt).mockRejectedValueOnce(new Error("offline"));
+  expect(await store.checkReceipt("A", previous)).toBe("unknown");
+  expect(store.active().sending).toBe(true);
+  vi.mocked(chatApi.receipt).mockResolvedValueOnce(response({ status: "completed", row_id: 70, turn_id: "t" }));
+  await vi.advanceTimersByTimeAsync(10_001);
+  expect(store.active().sending).toBe(false);
+  expect(chatApi.send).toHaveBeenCalledTimes(2);
+});
+
+it.each(["delivered", "interrupted", "failed"] as const)("applies %s only to the matching input, keeping a live run", async status => {
+  const store = useChatStore.getState();
+  store.startSSE();
+  await store.send("Still working", "User");
+  const cid = store.active().sendingCid!;
+  const run = { ...completedRun("A"), status: "running" as const, ended_at: null, message_id: cid, can_stop: true };
+  useActivityStore.setState({ runs: [run] });
+  vi.mocked(chatApi.receipt).mockResolvedValueOnce(response({ status, row_id: 42, turn_id: "live" }));
+  expect(await store.checkReceipt("A", cid)).toBe(status);
+  sources[0]?.dispatchEvent(new MessageEvent("message_failed", { data: JSON.stringify({ chat_id: "A", message_id: cid }) }));
+  expect(store.active().messages[0]?.delivery).toBe(status);
+  expect(store.active().sending).toBe(false);
+  expect(useActivityStore.getState().runs).toEqual([run]);
 });
 
 it("reconnects once with backoff when an activity delta has no connection baseline", async () => {

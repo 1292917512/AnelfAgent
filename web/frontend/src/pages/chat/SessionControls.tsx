@@ -42,17 +42,15 @@ export function MemoryAccess({ chatId }: { chatId: string }) {
   </label>;
 }
 
-export function ReceiptStatus({ cid }: { cid: string }) {
+export function ReceiptStatus({ cid, resolved }: { cid: string; resolved?: boolean }) {
   const { t } = useTranslation("chat");
   const [result, setResult] = useState<MessageReceipt["status"]>();
   const [busy, setBusy] = useState(false);
   async function check() {
     setBusy(true);
     try {
-      const { data } = await chatApi.receipt(useChatStore.getState().activeChatId, cid);
-      setResult(data.status);
-    } catch {
-      setResult("unknown");
+      const { activeChatId, checkReceipt } = useChatStore.getState();
+      setResult(await checkReceipt(activeChatId, cid));
     } finally {
       setBusy(false);
     }
@@ -60,6 +58,6 @@ export function ReceiptStatus({ cid }: { cid: string }) {
   return <button type="button" title={t("receipt.label")} aria-label={t("receipt.label")}
     disabled={busy} onClick={() => void check()} className="flex items-center gap-1 text-muted hover:text-accent">
     <ReceiptText size={12} />
-    <span aria-live="polite">{busy ? "…" : result && t(`receipt.${result}`)}</span>
+    <span aria-live="polite">{busy ? "…" : !resolved && result && t(`receipt.${result}`)}</span>
   </button>;
 }

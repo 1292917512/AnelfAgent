@@ -38,6 +38,7 @@ export interface ChatSseContext {
   setContextUsage: (usage: ContextUsage, chatId: string) => void;
   onTurnEnd?: (chatId: string, messageId?: string) => void;
   onActivityEnd?: (chatId: string) => void;
+  onSubmissionFailed?: (chatId: string, cid: string) => void;
   onRuntimeIdle?: () => void;
 }
 
@@ -123,11 +124,7 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
   listen("message_failed", (event) => {
     try {
       const data = JSON.parse(event.data) as { chat_id?: string; message_id: string };
-      const id = routeChatId(data);
-      updateBucket(id, (bucket) => ({
-        messages: bucket.messages.map((message) => message.cid === data.message_id ? { ...message, delivery: "failed" } : message),
-      }));
-      ctx.onActivityEnd?.(id);
+      if (data.message_id) ctx.onSubmissionFailed?.(routeChatId(data), data.message_id);
     } catch { /* Ignore invalid event data. */ }
   });
 

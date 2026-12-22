@@ -28,6 +28,7 @@ export interface MessageReceipt {
   row_id: number | null;
   turn_id: string;
 }
+export type FinalReceipt = Extract<MessageReceipt["status"], "cancelled" | "failed" | "completed" | "interrupted" | "delivered">;
 
 export interface WorkHistoryRecord {
   request?: string;
@@ -57,7 +58,8 @@ export interface ChatMessage {
   /** epoch 秒：历史消息来自后端 ts_ns，本地/SSE 消息为到达时刻；时间线合排用 */
   ts?: number;
   id?: number;
-  delivery?: "submitting" | "submitted" | "failed" | "cancelled" | "unknown";
+  delivery?: "submitting" | "submitted" | "unknown" | FinalReceipt;
+  awaitingReply?: boolean;
   cid?: string;
   media_type?: string;
   url?: string;

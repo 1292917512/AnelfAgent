@@ -98,12 +98,14 @@ it("preserves an unconfirmed submission and reconciles its existing client id wi
   vi.spyOn(chatApi, "folds").mockResolvedValue({ ...accepted, data: { folds: [] } });
   vi.spyOn(chatApi, "delegations").mockResolvedValue({ ...accepted, data: { running: [] } });
   vi.spyOn(chatApi, "send").mockRejectedValue(new AxiosError("Timeout", "ECONNABORTED"));
+  vi.spyOn(chatApi, "receipt").mockResolvedValue({ ...accepted, data: { status: "accepted", row_id: 12, turn_id: "" } });
   vi.spyOn(chatApi, "history").mockResolvedValue({ ...accepted, data: [] });
   await useChatStore.getState().send("First", "User");
   const message = useChatStore.getState().buckets.A?.messages[0];
   expect(message).toMatchObject({ role: "user", content: "First", delivery: "unknown" });
   vi.mocked(chatApi.history).mockResolvedValue({ ...accepted, data: [{ id: 12, cid: message?.cid, role: "user", content: "First", ts: 1 }] });
   await useChatStore.getState().refreshAfterReconnect("A");
+  expect(chatApi.receipt).toHaveBeenCalledExactlyOnceWith("A", message?.cid);
   expect(useChatStore.getState().buckets.A?.messages).toEqual([expect.objectContaining({ id: 12, cid: message?.cid, delivery: "submitted" })]);
   expect(chatApi.send).toHaveBeenCalledOnce();
 });

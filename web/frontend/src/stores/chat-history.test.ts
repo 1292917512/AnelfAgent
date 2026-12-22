@@ -50,6 +50,19 @@ it("reconciles a submitted message by its client id without duplicating it or lo
   expect(buckets.A?.messages).toEqual([expect.objectContaining({ id: 8, cid: "client", content: "Message [note](./note.txt)" })]);
 });
 
+it("retains earlier pending input without skipping history between that input and the loaded page", async () => {
+  const history = makeHistory();
+  const pending = { id: 3, role: "user", content: "Pending", awaitingReply: true };
+  const messages = [pending, ...[70, 71, 72].map(id => ({ id, role: "assistant", content: String(id) }))];
+  const bucket = { ...emptyBucket(), historyLoaded: true, messages };
+  buckets.A = { ...bucket, ...compactHistory(bucket, 2) };
+  expect(buckets.A.messages.map(message => message.id)).toEqual([3, 71, 72]);
+  expect(buckets.A.earliestId).toBe(71);
+  vi.mocked(chatApi.history).mockResolvedValueOnce(response([{ id: 70, role: "assistant", content: "70" }]));
+  await history.earlier("A");
+  expect(buckets.A.earliestId).toBe(70);
+});
+
 it("coalesces reconnect refreshes after an in-flight history response", async () => {
   const history = makeHistory();
   let release!: (data: AxiosResponse<ChatHistoryMessage[]>) => void;

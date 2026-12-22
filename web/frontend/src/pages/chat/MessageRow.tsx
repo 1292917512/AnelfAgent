@@ -1,5 +1,6 @@
 import { memo, useState } from "react";
 import { ReceiptStatus } from "./SessionControls";
+import { isFinalReceipt } from "@/stores/chat-receipts";
 import { useTranslation } from "react-i18next";
 import { GitFork, Mic, Copy, Volume2 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -52,7 +53,10 @@ export const MessageRow = memo(function MessageRow({ msg, foldPivot }: { msg: Ch
               msg.delivery === "failed" && "border border-danger/50",
             )}
           >
-            {isUser && msg.delivery && <p className={cn("mb-1 text-xs", msg.delivery === "failed" ? "text-danger" : "text-muted")} role="status">{t(`delivery.${msg.delivery}`)}</p>}
+            {isUser && msg.delivery && <p className={cn("mb-1 text-xs", msg.delivery === "failed" ? "text-danger" : "text-muted")} role="status">
+              {msg.delivery === "completed" || msg.delivery === "interrupted" || msg.delivery === "delivered"
+                ? t(`receipt.${msg.delivery}`) : t(`delivery.${msg.delivery}`)}
+            </p>}
             {msg.voice && (
               <div className="flex items-center gap-1 text-xs text-muted mb-1">
                 {msg.voice === "transcript"
@@ -71,7 +75,7 @@ export const MessageRow = memo(function MessageRow({ msg, foldPivot }: { msg: Ch
             )}
             title={msg.timestamp}
           >
-            {isUser && msg.cid && <ReceiptStatus cid={msg.cid} />}
+            {isUser && msg.cid && <ReceiptStatus cid={msg.cid} resolved={isFinalReceipt(msg.delivery)} />}
             {isUser && msg.cid && <button type="button" onClick={() => copyMessageToDraft(msg.cid!)}
               className="text-muted hover:text-accent" title={t("copyToDraft")} aria-label={t("copyToDraft")}><Copy size={12} /></button>}
             {canFold && (
