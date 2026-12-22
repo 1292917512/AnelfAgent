@@ -24,11 +24,15 @@ _LABEL = re.compile(r"([一-鿿]{2}|[a-zA-Z]{3,})\s*$")
 _SPLIT = re.compile(r"[-_#]|(?=[月日号])|(?<=月)")
 
 
+def literal_tokens(text: str) -> Iterator[re.Match[str]]:
+    """按原文位置匹配完整编号或日期，避免小编号命中长编号前缀。"""
+    if _DIGIT.search(text):
+        yield from _LITERAL.finditer(text)
+
+
 def literal_phrases(text: str) -> Iterator[str]:
     """只补充分词后会拆开的短语，如 R-1 对应相邻的 R 和 1。"""
-    if not _DIGIT.search(text):
-        return
-    for match in _LITERAL.finditer(text):
+    for match in literal_tokens(text):
         if match["sep"] or match["day"] or match["ordinal"]:
             yield _SPLIT.sub(" ", match[0])
 

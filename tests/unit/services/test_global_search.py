@@ -37,7 +37,7 @@ async def test_memory_hits_keep_their_original_reference_and_line(
 ) -> None:
     monkeypatch.setattr("services.memory.require_runtime", lambda: SimpleNamespace(memory_store=store, embedder=None))
     monkeypatch.setattr("agent.memory.cognee.runtime.get_cognee_client", lambda: None)
-    mid = await store.add(MemoryEntry(content="背景" * 203 + " Project amberledger milestone", memory_type=MemoryType.SEMANTIC))
+    mid = await store.add(MemoryEntry(content="背景" * 503 + " Project amberledger milestone", memory_type=MemoryType.SEMANTIC))
     await store.upsert_chunks([{
         "id": "chapter", "path": "guides/events.md", "start_line": 7, "end_line": 8, "hash": "event",
         "text": "A" * 405 + "\nCheck amberledger on Wednesday.", "updated_ns": 17,

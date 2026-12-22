@@ -220,9 +220,9 @@ def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
         **({"memory_id": int(reference.split(":", 1)[1])} if reference else {}),
         "evidence_kind": "graph_synthesis" if result.source == "cognee_graph" else
                          "source_chunk" if result.source == "cognee_chunk" else result.source,
-        "truncated": len(result.snippet) > 300,
+        "truncated": result.snippet_truncated or len(result.snippet) > 300,
         "id": reference or result.id, "source": result.source,
-        "content": excerpt(result.snippet, 300), "type": result.memory_type or "",
+        "content": result.display_text(300), "type": result.memory_type or "",
         "tags": result.tags, "score": round(result.score, 3),
         "provenance": provenance,
         **({"time": format_memory_time(result.timestamp)} if result.timestamp else {}),
@@ -237,7 +237,7 @@ async def format_recall_line(graph: Optional["GraphStore"], result: MemorySearch
                              max_chars: int = 500, marker: str = "💡",
                              nodes: Mapping[str, Any] | None = None) -> str:
     """自动召回和后台补充共用的事实行，文件保留实际片段位置。"""
-    snippet = excerpt(result.snippet, max_chars)
+    snippet = result.display_text(max_chars)
     if result.provenance.get("lookup_support") == "index" and (ref := result.memory_reference()):
         snippet = f"原文索引，可用 get_memory(memory_id={ref.removeprefix('mem:')}) 回读。"
     if result.source == "file":

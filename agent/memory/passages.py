@@ -12,7 +12,9 @@ from dataclasses import dataclass
 
 from core.sanitizer import sanitize_for_context, truncate_middle
 from core.tags import strip_functional_tags, strip_message_meta_tags
-from core.text_passage import select_matching_passage
+from core.text_passage import matching_span, select_matching_passage
+
+from .store.identifiers import literal_tokens
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,6 +22,7 @@ class PassageQuery:
     """排名与摘录使用同一组完整查询词和相同匹配边界。"""
 
     pattern: re.Pattern[str] | None
+    identifiers: frozenset[str] = frozenset()
 
     @classmethod
     def from_text(cls, text: str) -> PassageQuery:
@@ -37,7 +40,18 @@ class PassageQuery:
             rf"(?<![a-zA-Z0-9]){re.escape(word)}(?![a-zA-Z0-9])" if word.isascii() else re.escape(word)
             for word in sorted(words, key=lambda word: (-len(word), word))
         ]
-        return cls(re.compile("|".join(patterns), re.IGNORECASE) if patterns else None)
+        return cls(
+            re.compile("|".join(patterns), re.IGNORECASE) if patterns else None,
+            frozenset(match[0].casefold() for match in literal_tokens(focus)),
+        )
+
+    def evidence_span(self, text: str, *, limit: int) -> tuple[int, int] | None:
+        """先定位完整编号和日期，再按查询词覆盖选取上下文。"""
+        if self.identifiers:
+            matches = (m for m in literal_tokens(text) if m[0].casefold() in self.identifiers)
+            if span := matching_span(matches, max_chars=limit):
+                return span
+        return matching_span(self._matches(text), max_chars=limit)
 
     def _matches(self, text: str) -> Iterator[re.Match[str]]:
         return self.pattern.finditer(text) if self.pattern else iter(())

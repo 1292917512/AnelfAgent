@@ -26,7 +26,7 @@ from core.hooks import current_hook_run
 from core.log import log
 
 from .hub import HUB_TAG
-from .memory_types import GOAL_SOURCE, MemorySearchResult, MemoryType, excerpt
+from .memory_types import GOAL_SOURCE, MemorySearchResult, MemoryType
 from .provenance import origins_from
 from .recall_policy import LookupFocus, lookup_focus
 from .store.tokenizer import tokenize_for_query
@@ -99,7 +99,7 @@ async def _assess(query: str, scope: str, sources: dict[str, MemorySearchResult]
     questions: dict[str, Question] = {}
     for i, hit in enumerate(sources.values()):
         key = f"f{i + 1}"
-        records[key] = {"text": excerpt(hit.snippet, 350), "tags": list(hit.tags),
+        records[key] = {"text": hit.display_text(350), "tags": list(hit.tags),
                         "date": hit.provenance.get("activity_date", ""),
                         "sources": [origin.scope for origin in origins_from(hit.provenance)]}
         questions[key] = ChoiceQuestion(

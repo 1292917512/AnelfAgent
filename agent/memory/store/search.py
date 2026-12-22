@@ -25,6 +25,7 @@ from core.sqlite_utils import escape_like
 from ..event_time import matches_event_day
 from ..memory_types import MemoryEntry, MemorySearchResult, MemoryType
 from ..memory_utils import pack_embedding, rank_embedding_blobs
+from ..passages import PassageQuery
 from ..provenance import visible_captures
 from ..tag_query import TagQuery
 from ._shared import (
@@ -51,6 +52,12 @@ from .connection import MemoryConnectionManager, fetch_count
 from .file_index import FileIndexStore
 from .ranking import AutoRecall, Relevance
 from .tag_intel import TagIntelligence
+
+
+def _memory_hits(rows: list[tuple[MemoryEntry, float]], query: str) -> list[MemorySearchResult]:
+    """仅长正文需要定位命中位置，同批次共用分词和匹配器。"""
+    focus = PassageQuery.from_text(query) if any(len(entry.content) > 300 for entry, _ in rows) else None
+    return [MemorySearchResult.from_entry(entry, score, focus=focus) for entry, score in rows]
 
 
 # 混合评分权重：动态配置（core.config 注册表），默认值见文件底部注册
@@ -610,7 +617,7 @@ class SearchEngine:
             # 文本高位可包含尚无向量的新记忆。两路复用本次评分，硬过滤和最低分仍然生效。
             source_ids = dict.fromkeys(entry.id for entry, _ in [*fts_results[:3], *vec_results[:10]])
             eligible = {entry.id: (entry, score) for entry, score in results if entry.id in source_ids}
-            evidence_candidates.extend(MemorySearchResult.from_entry(*eligible[mid]) for mid in source_ids if mid in eligible)
+            evidence_candidates.extend(_memory_hits([eligible[mid] for mid in source_ids if mid in eligible], query))
         results = results[:limit]
         # 通道贡献观测：终选结果按分通道最高者计数（memory_stats 查询，不进上下文）
         try:
@@ -733,10 +740,7 @@ class SearchEngine:
                     )
                 )
 
-        unified: list[MemorySearchResult] = []
-        for entry, score in mem_results:
-            unified.append(MemorySearchResult.from_entry(entry, score))
-
+        unified = _memory_hits(mem_results, query)
         unified.extend(chunk_results)
         unified.sort(key=lambda r: r.score, reverse=True)
         return (await visible_captures(unified, evidence=evidence_candidates))[:limit]

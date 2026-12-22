@@ -6,6 +6,7 @@ import pytest
 
 from agent.memory.cognee.fusion import recall_projection
 from agent.memory.cognee.types import CogneeRecallItem
+from agent.memory.memory_store import MemoryStore
 from agent.memory.recall_format import format_memory_line, format_memory_time
 
 # ==================================================================
@@ -194,6 +195,42 @@ def test_bounded_origin_display_does_not_mutate_full_lineage() -> None:
     assert visible["origin_count"] == 5 and len(visible["origins"]) == 3
     assert len(origins_from(provenance)) == 5
     assert origins_from({"origins": [{"kind": "agent_note", "scope": "user_qq:1", "started_at": 1e100}]}) == []
+
+
+@pytest.mark.parametrize("position", [150, 372, 603, 846, 1280])
+async def test_long_memory_keeps_matching_fact_at_each_output_budget(store: MemoryStore, position: int) -> None:
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+    from agent.memory.recall_format import format_recall_line, format_recall_result
+    from agent.memory.store.ranking import AutoRecall
+
+    fact = "amberledger belongs to warehouse D, not B."
+    content = ("background " * 150)[:position] + "\n" + fact + "\n" + "appendix " * 115
+    mid = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content=content, tags=["group:qq:8"]))
+    hits = await store.search_unified("amberledger", auto_recall=AutoRecall(focus="amberledger"))
+    hit, = hits
+    assert hit.id == f"mem:{mid}" and len(hit.snippet) <= 700
+    assert fact in hit.snippet
+    tool = format_recall_result(hit)
+    assert fact in tool["content"] and len(tool["content"]) <= 300
+    assert tool["truncated"] and tool["tags"] == ["group:qq:8"]
+    for budget in (300, 500):
+        line = await format_recall_line(None, hit, max_chars=budget)
+        assert fact in line and f"mem:{mid}" in line
+    original = await store.get(mid)
+    assert original is not None and original.content == content
+
+
+async def test_identifier_in_long_memory_is_not_displaced_by_a_similar_code(store: MemoryStore) -> None:
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+    from agent.memory.recall_format import format_recall_result
+
+    fact = "工单 RD-11 已转交西区，不能按旧址投递。"
+    content = "工单 RD-114 已转交东区。" + "其他记录。" * 230 + fact
+    await store.add(MemoryEntry(content=content, memory_type=MemoryType.SEMANTIC))
+    hit, = await store.search_unified("工单 RD-11 转交哪里？")
+    output = format_recall_result(hit)
+    assert fact in output["content"] and "RD-114" not in output["content"]
+    assert output["truncated"]
 
 
 @pytest.mark.parametrize("scope", ["reflect:de8b4383", "reflect:", "reflect:invalid", "invalid"])

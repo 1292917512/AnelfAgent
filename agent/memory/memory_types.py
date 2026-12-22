@@ -1,4 +1,9 @@
-"""记忆数据结构定义。"""
+"""记忆数据结构与检索摘录。
+
+模型看到查询命中附近的原文和省略标记，二次裁剪保留同一处证据。
+Token 沿用各出口的字符预算，不增加模型请求。
+缓存只涉及动态召回，不修改稳定前缀，定位偏移不进入序列化结果。
+"""
 
 from __future__ import annotations
 
@@ -11,6 +16,9 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from core.text_passage import passage_around
+
+from .passages import PassageQuery
 from .topic_conclusions import ConclusionPassage
 
 
@@ -87,6 +95,9 @@ class MemorySearchResult(BaseModel):
     end_line: int = 0
     snippet: str
     """摘要文本（最多 700 字符）。"""
+    snippet_span: tuple[int, int] | None = Field(default=None, exclude=True)
+    """命中范围相对当前摘录的字符偏移，供不同输出预算复用。"""
+    snippet_truncated: bool = Field(default=False, exclude=True)
     score: float
     source: Literal["file", "memory", "cognee_graph", "cognee_chunk"] = "memory"
     """来源类型：本地记忆、文件块或 Cognee 图/向量结果。"""
@@ -112,16 +123,33 @@ class MemorySearchResult(BaseModel):
 
     @classmethod
     def from_entry(cls, entry: MemoryEntry, score: float, *, max_chars: int = 700,
-                   flags: Optional[Dict[str, Any]] = None) -> MemorySearchResult:
+                   flags: Optional[Dict[str, Any]] = None, focus: PassageQuery | None = None) -> MemorySearchResult:
         """所有本地召回分支共用的出处映射。"""
         from .provenance import recall_provenance
 
+        text = entry.content
+        budget = min(300, max_chars)
+        span = focus.evidence_span(text, limit=budget) if focus and len(text) > budget else None
+        if span and max_chars >= 3:
+            window = passage_around(text, *span, max_chars=max_chars)
+            snippet = window.text
+            offset = window.start - int(window.start > 0)
+            span = (span[0] - offset, min(span[1], window.end) - offset)
+        else:
+            snippet = excerpt(text, max_chars)
         return cls(
-            id=f"mem:{entry.id}", snippet=excerpt(entry.content, max_chars), score=score,
+            id=f"mem:{entry.id}", snippet=snippet, score=score,
+            snippet_span=span, snippet_truncated=len(text) > max_chars,
             memory_type=entry.memory_type.value, version=entry.version, tags=list(entry.tags), timestamp=entry.timestamp,
             sensitivity=str(entry.metadata.get("sensitivity", "normal")), merge_blocked=entry.merge_blocked,
             provenance={**recall_provenance(entry.metadata, source=entry.source), **(flags or {})},
         )
+
+    def display_text(self, limit: int) -> str:
+        """在输出预算内保留同一处事实，无命中时沿用原文开头。"""
+        if self.snippet_span and len(self.snippet) > limit and limit >= 3:
+            return passage_around(self.snippet, *self.snippet_span, max_chars=limit).text
+        return excerpt(self.snippet, limit)
 
     def memory_reference(self) -> str:
         """返回可追溯到主库的 ID；图谱综合回答不冒充原始记忆。"""

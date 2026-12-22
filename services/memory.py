@@ -69,17 +69,21 @@ def _parse_memory_type(type_str: Optional[str]):
 
 
 def _search_hit(result: MemorySearchResult, query: str) -> dict[str, Any]:
-    passage = select_passage(result.snippet, (query,), max_chars=300)
     hit: dict[str, Any] = {
-        "id": result.id, "snippet": passage.text, "score": round(result.score, 3),
+        "id": result.id, "score": round(result.score, 3),
         "source": result.source, "memory_type": result.memory_type or "",
         "tags": result.tags, "path": result.path, "dataset": result.dataset_name,
         "provenance": {**result.provenance, "origins": [], **visible_provenance(result.provenance)},
     }
     if ref := result.memory_reference():
         hit["reference"] = ref
-    if result.source == "file" and result.start_line > 0:
-        hit["start_line"], hit["end_line"] = passage.line_range(result.snippet, result.start_line)
+    if result.snippet_span:
+        hit["snippet"] = result.display_text(300)
+    else:
+        passage = select_passage(result.snippet, (query,), max_chars=300)
+        hit["snippet"] = passage.text
+        if result.source == "file" and result.start_line > 0:
+            hit["start_line"], hit["end_line"] = passage.line_range(result.snippet, result.start_line)
     if result.version is not None:
         hit["version"] = result.version
     if result.merge_blocked:
@@ -393,7 +397,7 @@ class MemoryService:
                 **({"memory_ref": ref} if (ref := r.memory_reference()) else {}),
                 "source": r.source,
                 "score": round(r.score, 3),
-                "content": r.snippet[:500],
+                "content": r.display_text(500),
                 "type": r.memory_type or "",
                 "tags": r.tags,
                 "dataset": r.dataset_name,

@@ -68,6 +68,12 @@ def select_matching_passage(text: str, matches: Iterable[re.Match[str]], *, max_
     """在同一原文上的有序匹配中选择覆盖不同词最多的窗口，保持原文偏移。"""
     if len(text) <= max_chars:
         return passage_around(text, 0, len(text), max_chars=max_chars)
+    start, end = matching_span(matches, max_chars=max_chars) or (0, 0)
+    return passage_around(text, start, end, max_chars=max_chars)
+
+
+def matching_span(matches: Iterable[re.Match[str]], *, max_chars: int) -> tuple[int, int] | None:
+    """返回命中词本身的范围，供不同长度的原文窗口保留同一组证据。"""
     window: deque[tuple[int, int, str]] = deque()
     counts: Counter[str] = Counter()
     best_count, start, end = 0, 0, 0
@@ -82,4 +88,4 @@ def select_matching_passage(text: str, matches: Iterable[re.Match[str]], *, max_
                 del counts[removed]
         if len(counts) > best_count:
             best_count, start, end = len(counts), window[0][0], match.end()
-    return passage_around(text, start, end, max_chars=max_chars)
+    return (start, end) if best_count else None

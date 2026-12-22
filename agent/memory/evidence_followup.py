@@ -22,7 +22,7 @@ from .event_time import event_day
 from .evidence_routes import EvidenceRoute, compatible_subjects, explicit_pair
 from .evidence_sources import current_sources, judge_evidence, ordinary_source, promote_sources
 from .evidence_terms import UNCERTAIN, WHY, attribute_terms, named_terms, role_apposition, role_attribute_matches
-from .memory_types import MemorySearchResult, excerpt
+from .memory_types import MemorySearchResult
 from .provenance import origins_from
 from .scope_tags import scope_tags_from_entity_scopes
 from .store.tokenizer import tokenize_for_query
@@ -87,7 +87,7 @@ async def _choose(query: str, scope: str, pool: list[MemorySearchResult], deadli
     words: list[dict[str, str]] = []
     frequency: Counter[str] = Counter()
     for i, hit in enumerate(pool, 1):
-        text = sanitize_text(excerpt(hit.snippet, 400))
+        text = sanitize_text(hit.display_text(400))
         records[str(i)] = {"text": text, "tags": list(hit.tags), "event_day": hit.provenance.get("activity_date", ""),
                            "sources": [origin.scope for origin in origins_from(hit.provenance)]}
         sentence = _SENTENCE_END.split(text.strip(), maxsplit=1)[0]
