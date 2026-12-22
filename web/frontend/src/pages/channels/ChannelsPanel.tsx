@@ -2,7 +2,8 @@ import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { adaptersApi, apiErrorMessage, configMetaApi } from "@/lib/api";
-import type { ConfigMetaGroup, ConfigMetaItem, ConfigValues } from "@/lib/types";
+import { applyConfigUpdates, configMetaQuery } from "@/lib/config-queries";
+import type { ConfigFieldState, ConfigMetaItem, ConfigValues } from "@/lib/types";
 import { ArrowLeft, Save, CheckCircle, Info, RefreshCw, RotateCcw } from "lucide-react";
 import * as Popover from "@radix-ui/react-popover";
 import { PopoverContent } from "@/components/ui/PopoverContent";
@@ -35,9 +36,7 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
     queryKey: ["adapters"], queryFn: () => adaptersApi.list().then((r) => r.data),
     refetchInterval: 5000, throwOnError: false,
   });
-  const metadata = useQuery({
-    queryKey: ["configMeta"], queryFn: () => configMetaApi.list().then((r) => r.data), throwOnError: false,
-  });
+  const metadata = useQuery(configMetaQuery);
   const { configs, source } = useMemo(() => {
     const configs: Record<string, ConfigMetaItem[]> = {};
     const source: ConfigValues = {};
@@ -48,8 +47,6 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
     }
     return { configs, source };
   }, [metadata.data]);
-  const draft = useDraft(source);
-  useUnsavedChanges(draft.dirty);
   const toggle = useMutation({
     mutationFn: adaptersApi.toggle,
     onSettled: () => Promise.all([
@@ -64,36 +61,33 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
         if (!entries.length) return [];
         if (CHANNEL_SETTINGS_COMPONENTS[channel]) {
           const submitted = Object.fromEntries(entries);
-          return [configMetaApi.saveChannel(channel, submitted).then(({ data }) => ({ submitted, values: data.values }))];
+          return [configMetaApi.saveChannel(channel, submitted).then(({ data }) => ({ submitted, updates: data.updates }))];
         }
         return entries.map(([key, value]) => configMetaApi.save(key, value).then(({ data }) => ({
-          submitted: { [key]: value }, values: data.value === undefined ? {} : { [key]: data.value },
+          submitted: { [key]: value }, updates: data.updates,
         })));
       });
       const results = await Promise.allSettled(writes);
       const accepted: ConfigValues = {};
-      const persisted: ConfigValues = {};
+      const updates: ConfigFieldState[] = [];
       let error = "";
       for (const result of results) {
         if (result.status === "rejected") error ||= apiErrorMessage(result.reason, t("saveIncomplete"));
         else {
           Object.assign(accepted, result.value.submitted);
-          Object.assign(persisted, result.value.values);
+          if (result.value.updates) updates.push(...result.value.updates);
         }
       }
-      return { accepted, persisted, error };
+      await applyConfigUpdates(client, Object.keys(accepted), updates);
+      return { accepted, error };
     },
-    onSuccess: ({ accepted, persisted, error }) => {
-      client.setQueryData<{ groups: ConfigMetaGroup[] }>(["configMeta"], (current) => current && ({
-        groups: current.groups.map((group) => ({
-          ...group, items: group.items.map((item) => Object.prototype.hasOwnProperty.call(persisted, item.key) ? { ...item, value: persisted[item.key] } : item),
-        })),
-      }));
+    onSuccess: ({ accepted, error }) => {
       draft.acknowledge(accepted);
-      void client.invalidateQueries({ queryKey: ["configMeta"] });
       if (!error) showSaved();
     },
   });
+  const draft = useDraft(source, save.isPending ? save.variables : undefined);
+  useUnsavedChanges(draft.dirty);
   const reload = useChannelReload();
   const apply = useMutation({
     mutationFn: async ({ key, connect }: { key: string; connect: boolean }) => {
@@ -111,7 +105,11 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
     ]),
   });
   const busy = toggle.isPending || reload.isPending || save.isPending || apply.isPending;
-  const update = (key: string, value: unknown) => { draft.update(key, value); resetSaved(); };
+  const update = (key: string, value: unknown) => {
+    draft.update(key, value);
+    if (save.data?.error) save.reset();
+    resetSaved();
+  };
   const visibleConfigs = (key: string) => (configs[key] ?? []).filter(item => {
     const gate = item.schema?.visible_when;
     return !gate || draft.values[`${key}_${gate}`] === true;
@@ -186,6 +184,7 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
       </AsyncState>
       {(draft.dirty || saved) && <div className="resource-savebar">
         {draft.dirty ? <>
+          {save.data?.error && <p role="alert" className="flex-1 basis-52 text-sm text-danger wrap-anywhere">{save.data.error}</p>}
           <Button size="sm" onClick={draft.reset} disabled={busy}><RotateCcw size={14} />{t("common:reset")}</Button>
           <Button variant="primary" size="sm" onClick={() => save.mutate(draft.patch)} disabled={busy} loading={save.isPending}>
             <Save size={14} />{t("saveConfig")} ({draft.dirtyKeys.length})

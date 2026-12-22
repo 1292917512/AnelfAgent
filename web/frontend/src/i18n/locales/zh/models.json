@@ -48,7 +48,6 @@
     "missing": "以下问题未获得答案：{{ids}}",
     "defaultChain": "默认聊天模型链",
     "timeout": "超时 {{seconds}}s",
-    "advanced": "高级配置（{{count}}）",
     "connection": "服务商连接",
     "connectionHint": "云端与本地服务共用连接配置；按下方优先级故障回退，只使用你加入候选的模型。",
     "localGuide": "StartLux GGUF 服务部署说明",

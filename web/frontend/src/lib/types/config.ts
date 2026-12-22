@@ -167,3 +167,7 @@ export interface ConfigMetaGroup {
   group: string;
   items: ConfigMetaItem[];
 }
+
+export type ConfigFieldState = Pick<ConfigMetaItem,
+  "key" | "value" | "editable" | "environment_variable" | "value_source" | "options"
+>;

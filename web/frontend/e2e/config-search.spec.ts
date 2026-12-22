@@ -56,18 +56,35 @@ test("group search pages the full catalog and filters explicit settings without 
     key: "test_" + index, title: "Limit " + index, description: "Maximum entries", type: "integer", value: 79123,
     default: 79123, editable: true, value_source: index === 60 ? "environment" : index === 1 ? "configured" : "default",
   }));
-  await page.route("**/api/config/meta", route => route.fulfill({ json: { groups: [{ group: "mind/core", items }] } }));
+  let reads = 0;
+  await page.route("**/api/config/meta", route => {
+    reads++;
+    return route.fulfill({ json: { groups: [{ group: "mind/core", items }] } });
+  });
+  await page.route("**/api/config/meta/test_30", route => {
+    const field = items[30]!;
+    field.value = Math.min(route.request().postDataJSON().value, 80000);
+    field.value_source = "configured";
+    return route.fulfill({ json: { status: "ok", key: field.key, value: field.value, updates: [field] } });
+  });
   await page.goto("/webui/config?q=core%20limit");
   const rows = page.locator(".config-item");
   await expect(rows).toHaveCount(30);
+  await expect(page.getByText("1 group", { exact: true })).toBeVisible();
   await expect(page.getByText("61 matches")).toBeVisible();
   await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect(rows.first()).toContainText("Limit 30");
-  await page.getByRole("button", { name: "Configured (2)" }).click();
-  await expect(rows).toHaveCount(2);
+  const number = rows.first().getByRole("spinbutton");
+  await number.fill("81000");
+  await number.press("Enter");
+  await expect(number).toHaveValue("80000");
+  await page.getByRole("button", { name: "Configured (3)" }).click();
+  await expect(rows).toHaveCount(3);
+  expect(reads).toBe(1);
   await expect(rows.last()).toContainText("Limit 60");
   await page.reload();
-  await expect(rows).toHaveCount(2);
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(1).getByRole("spinbutton")).toHaveValue("80000");
   await page.getByRole("textbox", { name: /Search config/ }).fill("79123");
   await expect(rows).toHaveCount(0);
   await expect(page.getByText("No matching config items")).toBeVisible();

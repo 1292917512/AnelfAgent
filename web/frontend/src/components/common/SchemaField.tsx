@@ -59,9 +59,14 @@ export function ChoiceField({ options, value, label, disabled, onChange, optionL
   </fieldset>;
 }
 
-export function JsonField({ value, label, disabled, onChange }: {
-  value: unknown; label: string; disabled?: boolean; onChange: (value: unknown) => void;
-}) {
+type JsonFieldProps = { value: unknown; label: string; disabled?: boolean } & (
+  | { onChange: (value: unknown) => void }
+  | { onCommit: (value: unknown, onCommitted: () => void) => void }
+);
+
+/** 本地表单同步接收修改，自动保存时等服务端确认后再释放草稿。 */
+export function JsonField(props: JsonFieldProps) {
+  const { value, label, disabled } = props;
   const { t } = useTranslation("config");
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState(false);
@@ -70,10 +75,21 @@ export function JsonField({ value, label, disabled, onChange }: {
       value={draft ?? JSON.stringify(value ?? null, null, 2)} onChange={event => {
         setDraft(event.target.value);
         setError(false);
+        event.target.setCustomValidity("");
       }} onBlur={event => {
         if (draft === null) return;
-        try { const parsed: unknown = JSON.parse(draft); onChange(parsed); setDraft(null); setError(false); event.target.setCustomValidity(""); }
-        catch { setError(true); event.target.setCustomValidity(t("schema.invalidJson")); }
+        let parsed: unknown;
+        try { parsed = JSON.parse(draft); }
+        catch {
+          setError(true);
+          event.target.setCustomValidity(t("schema.invalidJson"));
+          return;
+        }
+        if ("onCommit" in props) props.onCommit(parsed, () => setDraft(null));
+        else {
+          props.onChange(parsed);
+          setDraft(null);
+        }
       }} />
     {error && <p role="alert" className="text-xs text-danger">{t("schema.invalidJson")}</p>}
   </div>;

@@ -48,7 +48,6 @@
     "missing": "No answer for: {{ids}}",
     "defaultChain": "default chat chain",
     "timeout": "timeout {{seconds}}s",
-    "advanced": "Advanced ({{count}})",
     "connection": "Provider connection",
     "connectionHint": "Cloud and local services share the same connection settings. Only candidates listed below participate in automatic failover.",
     "localGuide": "StartLux GGUF deployment guide",

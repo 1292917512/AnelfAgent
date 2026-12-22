@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { audioApi, configMetaApi } from "@/lib/api";
+import { audioApi } from "@/lib/api";
+import { saveConfigField } from "@/lib/config-queries";
 import type { AudioStatus } from "@/lib/types";
 import { Input, LoadingBlock, toast } from "@/components/ui";
 import { Mic } from "lucide-react";
@@ -44,7 +45,7 @@ export function VoiceSessionPanel() {
   }, [status, t]);
 
   const saveMut = useMutation({
-    mutationFn: ({ key, value }: { key: string; value: number }) => configMetaApi.save(key, value),
+    mutationFn: ({ key, value }: { key: string; value: number }) => saveConfigField(queryClient, key, value),
     onSuccess: () => {
       toast.success(t("saved"));
       queryClient.invalidateQueries({ queryKey: ["audioStatus"] });

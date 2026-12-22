@@ -25,6 +25,17 @@ describe("configuration drafts", () => {
     act(() => result.current.acknowledge({ a: 1 }));
     expect(result.current.patch).toEqual({ b: 2 });
   });
+  it("preserves a user reversion to the original value while another value is being saved", () => {
+    const submitted = { mode: "direct" };
+    const { result, rerender } = renderHook(({ mode, saving }) =>
+      useDraft({ mode }, saving ? submitted : undefined), { initialProps: { mode: "system", saving: false } });
+    act(() => result.current.update("mode", "direct"));
+    rerender({ mode: "system", saving: true });
+    act(() => result.current.update("mode", "system"));
+    act(() => result.current.acknowledge(submitted));
+    rerender({ mode: "direct", saving: false });
+    expect(result.current.patch).toEqual({ mode: "system" });
+  });
   it("does not mark restored values as dirty", () => {
     const { result } = renderHook(() => useDraft({ value: [1, 2] }));
     act(() => result.current.update("value", [1, 3]));

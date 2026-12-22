@@ -13,6 +13,7 @@ export function useConfigFocus(key: string | null, ready: boolean, revision: unk
       const element = document.getElementById(configItemId(key));
       if (!element) return;
       focused.current = { navigation: location.key, key };
+      if (element.contains(document.activeElement)) return;
       element.focus({ preventScroll: true });
       element.scrollIntoView({ block: "center", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
     });

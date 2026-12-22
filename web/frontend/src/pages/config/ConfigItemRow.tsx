@@ -21,7 +21,7 @@ interface ConfigItemRowProps {
 /** 通用配置行：描述/key 信息区（点击开详情抽屉）+ 类型分发控件 + 保存反馈 + 重置。 */
 export const ConfigItemRow = memo(function ConfigItemRow({ item, highlight, onOpenDetail }: ConfigItemRowProps) {
   const { t } = useTranslation("config");
-  const { save, saving, saved, error } = useConfigSave(item.key);
+  const { save, saving, saved, error } = useConfigSave(item.key, item.related_key);
 
   const value = item.value;
   const isDefault = JSON.stringify(value) === JSON.stringify(item.default);
@@ -31,7 +31,7 @@ export const ConfigItemRow = memo(function ConfigItemRow({ item, highlight, onOp
   const control = (() => {
     if (item.type === "json") {
       return item.options ? <ChoiceField value={value} options={item.options} label={label} disabled={disabled} onChange={save} />
-        : <JsonField value={value} label={label} disabled={disabled} onChange={save} />;
+        : <JsonField value={value} label={label} disabled={disabled} onCommit={save} />;
     }
     if (item.type === "boolean") {
       return <SwitchField label={label} value={!!value} disabled={disabled} onCommit={save} />;
@@ -87,6 +87,7 @@ export const ConfigItemRow = memo(function ConfigItemRow({ item, highlight, onOp
       tabIndex={-1}
       data-config-highlight={highlight || undefined}
       data-config-type={item.type}
+      data-config-compact={((item.type === "integer" || item.type === "float") && !item.unit && !item.related_key) || undefined}
       className={cn(
         "config-item flex flex-wrap items-center gap-3 p-4 rounded-xl border bg-card transition-colors",
         highlight ? "border-accent/40 bg-accent-subtle" : "border-border",
@@ -102,7 +103,14 @@ export const ConfigItemRow = memo(function ConfigItemRow({ item, highlight, onOp
           {label}
         </div>
         {item.title && item.description !== item.title && <p className="mt-1 text-[13px] leading-relaxed text-muted wrap-anywhere">{item.description}</p>}
-        <div className="mt-1 truncate font-mono text-[11px] text-muted">{item.key}</div>
+        <div className="mt-1 flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-muted">
+          {item.value_source === "configured" && (
+            <span className="size-1.5 shrink-0 rounded-full bg-accent" title={t("configuredField")}>
+              <span className="sr-only">{t("configuredField")}</span>
+            </span>
+          )}
+          <span className="truncate">{item.key}</span>
+        </div>
         <ConfigSource item={item} />
       </button>
 

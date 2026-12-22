@@ -3,7 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { FileJson, Plus, Save } from "lucide-react";
 import { useUnsavedChanges } from "@/components/common/UnsavedChanges";
-import { configMetaApi, hooksApi } from "@/lib/api";
+import { hooksApi } from "@/lib/api";
+import { saveConfigField } from "@/lib/config-queries";
 import type { HookEntry } from "@/lib/types";
 import { Card } from "@/components/common/Card";
 import { Badge, Button, LoadingBlock, Switch } from "@/components/ui";
@@ -26,7 +27,7 @@ export function HooksPanel() {
     if (query.data && !dirty) setDraft(query.data.hooks);
   }, [query.data, dirty]);
   const toggle = useMutation({
-    mutationFn: (value: boolean) => configMetaApi.save("hooks_enabled", value),
+    mutationFn: (value: boolean) => saveConfigField(client, "hooks_enabled", value),
     onSuccess: () => client.invalidateQueries({ queryKey: ["hooks-config"] }),
     onError: () => toast.error(t("hooks.toggleSaveFailed")),
   });

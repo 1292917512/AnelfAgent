@@ -10,7 +10,8 @@ import { PaletteResults } from "./PaletteResults";
 import { PaletteActions } from "./PaletteActions";
 import { groupCls, itemCls } from "./paletteStyles";
 import { getNavigation } from "@/lib/navigation";
-import { configMetaApi, searchApi } from "@/lib/api";
+import { searchApi } from "@/lib/api";
+import { configMetaQuery } from "@/lib/config-queries";
 import { configHref } from "@/lib/config-navigation";
 import type { GlobalSearchResult } from "@/lib/types";
 
@@ -26,11 +27,9 @@ export function CommandPalette() {
 
   // 配置项索引（⌘K 直接定位配置，跳转 /config?key= 深链）
   const { data: configMeta } = useQuery({
-    queryKey: ["configMeta"],
-    queryFn: () => configMetaApi.list().then((r) => r.data),
+    ...configMetaQuery,
     staleTime: 60_000,
     enabled: open,
-    throwOnError: false,
   });
   const configItems = useMemo(
     () => (configMeta?.groups ?? []).flatMap((g) => g.items),

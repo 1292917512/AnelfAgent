@@ -1,9 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Check, Brain } from "lucide-react";
-import { configMetaApi } from "@/lib/api";
+import { configMetaQuery, saveConfigField } from "@/lib/config-queries";
+import { apiErrorMessage } from "@/lib/api/client";
+import { QueryError } from "@/components/common/AsyncState";
+import { ConfigSource } from "@/components/common/ConfigSource";
 import { Card } from "@/components/common/Card";
-import { Button, LoadingBlock, Switch } from "@/components/ui";
+import { LoadingBlock, Switch } from "@/components/ui";
 import { toast } from "@/stores/toast-store";
 import { cn } from "@/lib/utils";
 import { Link } from "react-router-dom";
@@ -14,30 +17,24 @@ const LEVELS = ["off", "tags", "fast", "deep"] as const;
 export function RecallPolicyPanel() {
   const { t } = useTranslation("settings");
   const client = useQueryClient();
-  const query = useQuery({
-    queryKey: ["config-meta"],
-    queryFn: () => configMetaApi.list().then((r) => r.data),
-  });
+  const query = useQuery(configMetaQuery);
   const items = query.data?.groups.flatMap((group) => group.items) ?? [];
-  const level =
-    items.find((item) => item.key === "memory_recall_level")?.value ?? "deep";
-  const background =
-    items.find((item) => item.key === "memory_recall_background")?.value ??
-    true;
+  const level = items.find((item) => item.key === "memory_recall_level");
+  const background = items.find((item) => item.key === "memory_recall_background");
   const save = useMutation({
     mutationFn: ({ key, value }: { key: string; value: unknown }) =>
-      configMetaApi.save(key, value),
+      saveConfigField(client, key, value),
     onSuccess: () => {
-      client.invalidateQueries({ queryKey: ["config-meta"] });
       toast.success(t("common:saved"));
     },
-    onError: () => toast.error(t("hooks.saveFailed")),
+    onError: (error) => toast.error(apiErrorMessage(error, t("common:requestFailed"))),
   });
-  if (query.isError)
-    return <Button onClick={() => query.refetch()}>{t("common:retry")}</Button>;
+  if (query.isError && !query.data)
+    return <QueryError error={query.error} retry={() => void query.refetch()} />;
   if (query.isPending) return <LoadingBlock />;
   return (
     <Card title={t("recallPolicy.title")} subtitle={t("recallPolicy.subtitle")}>
+      {query.error && <QueryError compact error={query.error} retry={() => void query.refetch()} />}
       <div
         role="group"
         aria-label={t("recallPolicy.title")}
@@ -47,19 +44,21 @@ export function RecallPolicyPanel() {
           <button
             key={value}
             type="button"
-            aria-pressed={level === value}
-            disabled={save.isPending}
-            onClick={() => save.mutate({ key: "memory_recall_level", value })}
+            aria-pressed={level?.value === value}
+            disabled={save.isPending || !level?.editable}
+            onClick={() => {
+              if (value !== level?.value) save.mutate({ key: "memory_recall_level", value });
+            }}
             className={cn(
               "rounded-xl border p-4 text-left transition-colors disabled:opacity-60",
-              level === value
+              level?.value === value
                 ? "border-accent/50 bg-accent/10"
                 : "border-border bg-elevated/30 hover:border-accent/30",
             )}
           >
             <span className="flex items-center justify-between text-sm font-semibold text-heading">
               {t(`recallPolicy.levels.${value}.title`)}
-              {level === value ? (
+              {level?.value === value ? (
                 <Check size={16} className="text-accent" />
               ) : (
                 <Brain size={16} className="text-muted" />
@@ -71,10 +70,11 @@ export function RecallPolicyPanel() {
           </button>
         ))}
       </div>
+      {level && <ConfigSource item={level} />}
       <div className="mt-5 flex items-start gap-3 rounded-xl bg-elevated/40 p-4">
         <Switch
-          checked={background === true}
-          disabled={save.isPending}
+          checked={background?.value === true}
+          disabled={save.isPending || !background?.editable}
           label={t("recallPolicy.background")}
           onChange={(value) =>
             save.mutate({ key: "memory_recall_background", value })
@@ -85,6 +85,7 @@ export function RecallPolicyPanel() {
           <p className="mt-1 text-xs leading-6 text-muted">
             {t("recallPolicy.backgroundHint")}
           </p>
+          {background && <ConfigSource item={background} />}
         </div>
       </div>
       <p className="mt-4 text-xs leading-6 text-muted">

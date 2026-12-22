@@ -2,7 +2,8 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Plus, Trash2 } from "lucide-react";
-import { apiErrorMessage, configMetaApi, visionApi } from "@/lib/api";
+import { apiErrorMessage, visionApi } from "@/lib/api";
+import { configMetaQuery, saveConfigField } from "@/lib/config-queries";
 import { CapabilityChainPanel } from "@/components/common/CapabilityChainPanel";
 import { AsyncState } from "@/components/common/AsyncState";
 import { Card } from "@/components/common/Card";
@@ -27,17 +28,16 @@ function StylePresetsPanel() {
   const client = useQueryClient();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const query = useQuery({ queryKey: ["configMeta"], queryFn: () => configMetaApi.list().then((r) => r.data), throwOnError: false });
+  const query = useQuery(configMetaQuery);
   const value: unknown = query.data?.groups.flatMap((g) => g.items).find((item) => item.key === "vision_style_presets")?.value;
   const presets: Record<string, string> = {};
   if (value && typeof value === "object" && !Array.isArray(value)) {
     for (const [key, description] of Object.entries(value)) if (typeof description === "string") presets[key] = description;
   }
   const save = useMutation({
-    mutationFn: ({ next }: { next: Record<string, string>; added?: boolean }) => configMetaApi.save("vision_style_presets", next),
-    onSuccess: async (_, variables) => {
+    mutationFn: ({ next }: { next: Record<string, string>; added?: boolean }) => saveConfigField(client, "vision_style_presets", next),
+    onSuccess: (_, variables) => {
       if (variables.added) { setName(""); setDescription(""); }
-      await client.invalidateQueries({ queryKey: ["configMeta"] });
     },
   });
   const duplicate = Object.prototype.hasOwnProperty.call(presets, name.trim());

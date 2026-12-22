@@ -5,6 +5,7 @@ import { createMemoryRouter, Outlet, RouterProvider } from "react-router-dom";
 import { AxiosHeaders } from "axios";
 import { beforeEach, expect, it, vi } from "vitest";
 import { configMetaApi } from "@/lib/api";
+import { applyConfigUpdates, configMetaQuery } from "@/lib/config-queries";
 import { configHref, configItemId } from "@/lib/config-navigation";
 import type { ConfigMetaItem } from "@/lib/types";
 import { ConfigLink } from "@/components/common/ConfigLink";
@@ -43,6 +44,74 @@ it("encodes keys and groups once without assuming a deployment base path", () =>
   expect(url.searchParams.get("group")).toBe(target.group);
   expect(configHref({ group: "network/proxy" })).toBe("/config?group=network%2Fproxy");
   expect(configHref({ page: "models" })).toBe("/models");
+});
+
+it("applies the effective value and linked fields without refetching or changing unrelated items", async () => {
+  const key = "max_tool_iterations";
+  const updates = [
+    { ...item(key, "Maximum tool rounds", true), value: 15 },
+    { ...item("max_conversation_size", "Window size"), editable: false, options: [""] },
+  ];
+  const save = vi.spyOn(configMetaApi, "save").mockResolvedValue({
+    ...response, data: { key, value: 15, status: "ok", updates },
+  });
+  const { client } = open("/webui/config?key=" + key);
+  const input = await screen.findByRole<HTMLInputElement>("spinbutton", { name: "Maximum tool rounds" });
+  const user = userEvent.setup();
+  const untouched = client.getQueryData(configMetaQuery.queryKey)?.groups[1]?.items[1];
+  await user.clear(input);
+  await user.type(input, "16{Enter}");
+  await waitFor(() => expect(input.value).toBe("15"));
+  expect(save).toHaveBeenCalledWith(key, 16);
+  expect(configMetaApi.list).toHaveBeenCalledTimes(1);
+  const cached = client.getQueryData(configMetaQuery.queryKey);
+  expect(cached?.groups[1]?.items[0]).toMatchObject({ editable: false, options: [""] });
+  expect(cached?.groups[1]?.items[1]).toBe(untouched);
+  await user.clear(input);
+  await user.type(input, "20{Enter}");
+  await waitFor(() => expect(input.value).toBe("15"));
+  expect(save).toHaveBeenLastCalledWith(key, 20);
+});
+
+it.each([
+  { type: "password", value: "****", draft: "example", display: "****" },
+  { type: "json", value: { limit: 10 }, draft: '{"limit":100}', display: '{\n  "limit": 10\n}' },
+])("retains the failed $type draft until the server acknowledges an effective value", async ({ type, value, draft, display }) => {
+  const key = "provider_option";
+  const field = { ...item(key, "Provider option"), type, value, default: "" };
+  vi.mocked(configMetaApi.list).mockResolvedValue({ ...response, data: { groups: [{ group: "mind/core", items: [field] }] } });
+  const save = vi.spyOn(configMetaApi, "save").mockRejectedValueOnce(new Error("offline")).mockResolvedValue({
+    ...response, data: { key, value, status: "ok", updates: [field] },
+  });
+  open("/webui/config?key=" + key);
+  const input = await screen.findByLabelText<HTMLInputElement | HTMLTextAreaElement>("Provider option");
+  const user = userEvent.setup();
+  await user.clear(input);
+  await user.paste(draft);
+  await user.tab();
+  expect((await screen.findByRole("alert")).textContent).toContain("offline");
+  expect(input.value).toBe(draft);
+  await user.click(input);
+  await user.tab();
+  await waitFor(() => expect(input.value).toBe(display));
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("discards a background response started before a save and preserves independent concurrent writes", async () => {
+  const client = new QueryClient();
+  const { queryKey } = configMetaQuery;
+  client.setQueryData(queryKey, response.data);
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const refresh = client.fetchQuery({ queryKey, queryFn: async () => { await gate; return response.data; } }).catch(() => null);
+  const first = { ...item("max_tool_iterations", "Maximum tool rounds", true), value: 13 };
+  const second = { ...item("max_conversation_size", "Window size"), value: 25 };
+  await Promise.all([applyConfigUpdates(client, [first.key], [first]), applyConfigUpdates(client, [second.key], [second])]);
+  release();
+  await refresh;
+  expect(client.getQueryData(queryKey)?.groups.map((group) => group.items[0]?.value)).toEqual([13, 25]);
+  client.clear();
 });
 
 it("opens the actual limit setting after loading, expands advanced fields and supports Back", async () => {

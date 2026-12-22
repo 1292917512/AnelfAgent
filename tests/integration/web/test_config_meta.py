@@ -207,6 +207,28 @@ class TestSaveMeta:
         r = client.put("/api/config/meta/no_such_key_xyz", json={"value": 1})
         assert r.status_code == 404
 
+    def test_receipt_includes_effective_state_of_dependent_fields_only(self, client, monkeypatch) -> None:
+        from web.routers import config_meta
+
+        ConfigRegistry.register(ConfigItem("meta_model", "测试", "当前模型", "one"))
+        ConfigRegistry.register(ConfigItem("meta_effort", "其他组", "推理档位", "high",
+                                           tag="reasoning:chat", related_key="meta_model"))
+        monkeypatch.setattr(config_meta.ModelService, "effort_options",
+                            lambda self, kind, model: ["", "high"] if model == "one" else [""])
+
+        for model in ("two", "one"):
+            response = client.put("/api/config/meta/meta_model", json={"value": model})
+            assert response.status_code == 200
+            updates = {item["key"]: item for item in response.json()["updates"]}
+            assert set(updates) == {"meta_model", "meta_effort"}
+            assert updates["meta_model"]["value_source"] == "configured"
+            assert updates["meta_effort"]["value"] == ("high" if model == "one" else "")
+            assert updates["meta_effort"]["editable"] is (model == "one")
+            groups = client.get("/api/config/meta").json()["groups"]
+            current = {item["key"]: item for group in groups for item in group["items"]}
+            for key, state in updates.items():
+                assert state == {field: current[key][field] for field in state}
+
     def test_type_coercion(self, client) -> None:
         ConfigRegistry.register(ConfigItem(
             key="meta_test_int", group="测试组",
@@ -295,6 +317,8 @@ class TestPasswordMeta:
         r = client.put(f"/api/config/meta/{secret_config}", json={"value": "abcd****5678"})
         assert r.status_code == 200
         assert r.json().get("unchanged") is True
+        assert r.json()["updates"][0]["value"] == "abcd****5678"
+        assert "abcd1234efgh5678" not in r.text
         assert ConfigManager.get(secret_config) == "abcd1234efgh5678"
 
     def test_put_new_value_replaces(self, client, secret_config) -> None:
@@ -303,3 +327,4 @@ class TestPasswordMeta:
         assert ConfigManager.get(secret_config) == "new-token-0001"
         assert "new-token-0001" not in r.text
         assert r.json()["value"] == "new-****0001"
+        assert r.json()["updates"][0]["value"] == "new-****0001"

@@ -2,7 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { configMetaApi } from "@/lib/api";
+import { configMetaQuery } from "@/lib/config-queries";
 import { PageContainer, PageHeader } from "@/components/common/PageContainer";
 import { ListFilter, SlidersHorizontal } from "lucide-react";
 import { configCatalog } from "./config/configTree";
@@ -56,11 +56,7 @@ export default function Config() {
   }, { replace: true, state: { ...location.state, configSearchEntry: searchEntry } });
   const [detailKey, setDetailKey] = useState<string | null>(null);
   const openDetail = useCallback((item: ConfigMetaItem) => setDetailKey(item.key), [setDetailKey]);
-  const { data, isPending, error, refetch } = useQuery({
-    queryKey: ["configMeta"],
-    queryFn: () => configMetaApi.list().then((r) => r.data),
-    throwOnError: false,
-  });
+  const { data, isPending, error, refetch } = useQuery(configMetaQuery);
   const labels = i18n.getResourceBundle(i18n.resolvedLanguage ?? i18n.language, "config");
   const catalog = useMemo(() => configCatalog(data?.groups ?? [], labels), [data, labels]);
   const detail = detailKey ? catalog.byKey.get(detailKey) : undefined;

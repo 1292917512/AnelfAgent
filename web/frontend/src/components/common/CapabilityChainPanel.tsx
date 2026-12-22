@@ -2,7 +2,8 @@ import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ArrowDown, ArrowUp, Check, RotateCcw, Save, X } from "lucide-react";
-import { apiErrorMessage, configMetaApi } from "@/lib/api";
+import { apiErrorMessage } from "@/lib/api";
+import { saveConfigField } from "@/lib/config-queries";
 import type { CapabilityStatus } from "@/lib/types";
 import { Card } from "./Card";
 import { Badge, Button, Select } from "@/components/ui";
@@ -22,12 +23,9 @@ export function CapabilityChainPanel({ status, caps, configKey, ns, queryKey }: 
   const overrides = draft ?? status.overrides;
   const dirty = draft !== null;
   const save = useMutation({
-    mutationFn: (value: Record<string, string[]>) => configMetaApi.save(configKey, value),
+    mutationFn: (value: Record<string, string[]>) => saveConfigField(client, configKey, value),
     onSuccess: async () => {
-      await Promise.all([
-        client.invalidateQueries({ queryKey: [queryKey] }),
-        client.invalidateQueries({ queryKey: ["configMeta"] }),
-      ]);
+      await client.invalidateQueries({ queryKey: [queryKey] });
       setDraft(null);
     },
   });

@@ -1,7 +1,8 @@
 import { useState, useCallback, useMemo } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { configMetaApi, modelsApi } from "@/lib/api";
+import { modelsApi } from "@/lib/api";
+import { configMetaQuery } from "@/lib/config-queries";
 import { QueryError } from "@/components/common/AsyncState";
 import { FallbackPolicyRow } from "./FallbackPolicyRow";
 import { cn } from "@/lib/utils";
@@ -152,10 +153,8 @@ export function PrioritiesPanel() {
 
   const { data: priorities = {} } = usePriorities();
   const policyQuery = useQuery({
-    queryKey: ["configMeta"],
-    queryFn: () => configMetaApi.list().then((r) => r.data),
+    ...configMetaQuery,
     select: (data) => data.groups.find((group) => group.group === "models/fallback")?.items ?? [],
-    throwOnError: false,
   });
   const policy = policyQuery.data?.find((item) => item.tag === activeType);
 

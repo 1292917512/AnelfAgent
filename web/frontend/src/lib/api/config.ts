@@ -2,6 +2,7 @@
 
 import { api } from "./client";
 import type {
+  ConfigFieldState,
   ConfigMetaGroup,
   ConfigValues,
   HeartbeatConfigView,
@@ -65,9 +66,13 @@ export const tasksApi = {
 // Workspace 文件浏览/编辑（root: workspace 工作区 / project 项目根，规则一致仅基准不同）
 
 export const configMetaApi = {
-  list: () => api.get<{ groups: ConfigMetaGroup[] }>("/config/meta"),
+  list: (signal?: AbortSignal) => api.get<{ groups: ConfigMetaGroup[] }>("/config/meta", { signal }),
   saveChannel: (channel: string, values: ConfigValues) =>
-    api.put<{ values: ConfigValues }>(`/config/meta/channels/${encodeURIComponent(channel)}`, values),
+    api.put<{ values: ConfigValues; updates: ConfigFieldState[] }>(
+      `/config/meta/channels/${encodeURIComponent(channel)}`, values, { errorFeedback: "local" },
+    ),
   save: (key: string, value: unknown) =>
-    api.put<{ status: string; key: string; value?: unknown; unchanged?: boolean }>(`/config/meta/${encodeURIComponent(key)}`, { value }),
+    api.put<{ status: string; key: string; value?: unknown; unchanged?: boolean; updates: ConfigFieldState[] }>(
+      `/config/meta/${encodeURIComponent(key)}`, { value }, { errorFeedback: "local" },
+    ),
 };

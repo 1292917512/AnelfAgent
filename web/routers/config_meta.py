@@ -12,6 +12,7 @@ PUT  /api/config/meta/channels/{channel_id}  原子保存一个频道的配置�
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, HTTPException
@@ -43,8 +44,8 @@ def _options(item: ConfigItem) -> list[str] | None:
     return item.enum_options
 
 
-def _serialize_item(item: ConfigItem) -> Dict[str, Any]:
-    """将 ConfigItem 序列化为前端可用的元数据（PASSWORD 类型值掩码）。"""
+def _field_state(item: ConfigItem) -> dict[str, Any]:
+    """列表和保存回执共用生效值、掩码、可编辑状态与动态选项。"""
     environment = ConfigManager.environment_override(item.key)
     options = _options(item)
     value = _display_value(item)
@@ -52,15 +53,28 @@ def _serialize_item(item: ConfigItem) -> Dict[str, Any]:
         value = ""
     return {
         "key": item.key,
-        "description": item.description or item.key,
-        "title": item.title,
-        "type": item.type_name,
         "value": value,
-        "default": item.default_value,
         "editable": item.editable and environment is None and not (item.tag.startswith("reasoning:") and options == [""]),
         "environment_variable": environment,
         "value_source": "environment" if environment else "configured" if ConfigManager.has(item.key) else "default",
         "options": options,
+    }
+
+
+def _updated_fields(keys: Iterable[str]) -> list[dict[str, Any]]:
+    """直接依赖已保存字段的选项随同返回，避免客户端猜测模型支持的档位。"""
+    changed = set(keys)
+    return [_field_state(item) for item in ConfigRegistry.get_all_items()
+            if item.key in changed or item.related_key in changed]
+
+
+def _serialize_item(item: ConfigItem, mind_fields: frozenset[str] | None = None) -> Dict[str, Any]:
+    return {
+        **_field_state(item),
+        "description": item.description or item.key,
+        "title": item.title,
+        "type": item.type_name,
+        "default": item.default_value,
         "schema": item.schema,
         "advanced": item.advanced,
         "min": item.min_value,
@@ -69,7 +83,7 @@ def _serialize_item(item: ConfigItem) -> Dict[str, Any]:
         "unit": item.unit,
         "tag": item.tag,
         "related_key": item.related_key,
-        "source": "mind" if item.key in _mind_fields() else "config_manager",
+        "source": "mind" if item.key in (mind_fields if mind_fields is not None else _mind_fields()) else "config_manager",
     }
 
 
@@ -77,8 +91,9 @@ def _serialize_item(item: ConfigItem) -> Dict[str, Any]:
 async def get_config_meta() -> Dict[str, Any]:
     """返回全部配置项元数据（按组组织）。"""
     groups: List[Dict[str, Any]] = []
+    mind_fields = _mind_fields()
     for group_name, items in ConfigRegistry.get_grouped_items().items():
-        serialized = [_serialize_item(item) for item in items]
+        serialized = [_serialize_item(item, mind_fields) for item in items]
         if serialized:
             groups.append({"group": group_name, "items": serialized})
     return {"groups": groups}
@@ -127,7 +142,7 @@ async def save_channel_draft(channel_id: str, values: Dict[str, Any]) -> Dict[st
         raise HTTPException(400, str(exc)) from None
     except Exception as exc:
         raise server_error("保存频道配置", exc) from exc
-    return {"values": {key: _display_value(items[key]) for key in values}}
+    return {"values": {key: _display_value(items[key]) for key in values}, "updates": _updated_fields(values)}
 
 
 @router.put("/meta/{key}")
@@ -138,7 +153,7 @@ async def save_config_meta(key: str, data: ConfigValueUpdate) -> Dict[str, Any]:
         raise HTTPException(404, f"配置项不存在: {key}")
     patch = _validated_update(item, data.value)
     if not patch:
-        return {"status": "ok", "key": key, "unchanged": True}
+        return {"status": "ok", "key": key, "unchanged": True, "updates": [_field_state(item)]}
 
     if key in _mind_fields():
         # MindConfig 字段：走 save_mind_config 保证双轨同步 + 实时生效
@@ -152,4 +167,4 @@ async def save_config_meta(key: str, data: ConfigValueUpdate) -> Dict[str, Any]:
         except Exception as exc:
             raise server_error("保存配置", exc) from exc
 
-    return {"status": "ok", "key": key, "value": _display_value(item)}
+    return {"status": "ok", "key": key, "value": _display_value(item), "updates": _updated_fields(patch)}

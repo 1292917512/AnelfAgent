@@ -5,6 +5,7 @@ import type { ConfigMetaItem } from "@/lib/types";
 import { Drawer } from "@/components/common/Drawer";
 import { Badge } from "@/components/ui";
 import { useConfigSave } from "./useConfigSave";
+import { apiErrorMessage } from "@/lib/api/client";
 import { ConfigSource } from "@/components/common/ConfigSource";
 
 interface ConfigDetailDrawerProps {
@@ -18,8 +19,8 @@ function ValueBlock({ label, value }: { label: string; value: unknown }) {
   return (
     <div>
       <div className="text-xs text-muted mb-1">{label}</div>
-      <div className="px-3 py-2 rounded-md bg-bg border border-border text-sm font-mono text-foreground break-all">
-        {value === null || value === undefined || value === "" ? "—" : String(value)}
+      <div className="whitespace-pre-wrap px-3 py-2 rounded-md bg-bg border border-border text-sm font-mono text-foreground break-all">
+        {value == null || value === "" ? "—" : typeof value === "object" ? JSON.stringify(value, null, 2) : String(value)}
       </div>
     </div>
   );
@@ -33,7 +34,7 @@ export function ConfigDetailDrawer({ item, group, onClose }: ConfigDetailDrawerP
 function ConfigDetailSession({ item, group, onClose }: ConfigDetailDrawerProps & { item: ConfigMetaItem }) {
   const session = useDialogSession(onClose);
   const { t } = useTranslation("config");
-  const { save, saving } = useConfigSave(item?.key ?? "");
+  const { save, saving, error } = useConfigSave(item.key, item.related_key);
 
   const isDefault = JSON.stringify(item.value) === JSON.stringify(item.default);
 
@@ -64,6 +65,7 @@ function ConfigDetailSession({ item, group, onClose }: ConfigDetailDrawerProps &
         <ValueBlock label={t("detail.value")} value={item.value} />
         <ConfigSource item={item} />
         <ValueBlock label={t("detail.default")} value={item.default} />
+        {error && <p className="text-sm text-danger" role="alert">{apiErrorMessage(error, t("common:error"))}</p>}
 
         {item.type === "range" && item.min !== null && item.max !== null && (
           <div className="text-xs text-muted">

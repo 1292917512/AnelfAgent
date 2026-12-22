@@ -109,7 +109,9 @@ test("channel partial saves retain failed fields and changes made during saving"
   const wait = new Promise<void>((resolve) => { release = resolve; });
   await page.route("**/api/config/meta/telegram_bot_token", async (route) => {
     await wait;
-    await route.fulfill({ json: { status: "ok", key: "telegram_bot_token", value: "new-****cret" } });
+    const key = "telegram_bot_token";
+    const value = "new-****cret";
+    await route.fulfill({ json: { status: "ok", key, value, updates: [{ key, value, value_source: "configured" }] } });
   });
   await page.route("**/api/config/meta/telegram_proxy_mode", (route) => route.fulfill({ status: 400, json: { detail: "Invalid proxy" } }));
   await page.goto("/webui/channels");
@@ -122,10 +124,26 @@ test("channel partial saves retain failed fields and changes made during saving"
   await page.getByRole("button", { name: /Save Config|Save config|Save configuration/ }).click();
   await tokenInput.fill("newer-secret");
   release?.();
-  await expect(page.getByText("Invalid proxy")).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "Invalid proxy" })).toBeVisible();
   await expect(tokenInput).toHaveValue("newer-secret");
   await expect(proxyInput).toHaveValue("proxy");
   await expect(page.getByRole("button", { name: /Save Config|Save config|Save configuration/ })).toContainText("(2)");
+
+  let complete: () => void = () => {};
+  const second = new Promise<void>((resolve) => { complete = resolve; });
+  await page.route("**/api/config/meta/telegram_proxy_mode", async (route) => {
+    await second;
+    const key = "telegram_proxy_mode";
+    await route.fulfill({ json: { status: "ok", key, value: "proxy", updates: [{ key, value: "proxy", value_source: "configured" }] } });
+  });
+  const saving = page.waitForRequest("**/api/config/meta/telegram_proxy_mode");
+  await page.getByRole("button", { name: /Save Config|Save config|Save configuration/ }).click();
+  await saving;
+  await proxyInput.selectOption("system");
+  complete();
+  await expect(tokenInput).toHaveValue("new-****cret");
+  await expect(proxyInput).toHaveValue("system");
+  await expect(page.getByRole("button", { name: /Save Config|Save config|Save configuration/ })).toContainText("(1)");
 });
 
 test("tabs preserve deep links and browser history", async ({ page }) => {

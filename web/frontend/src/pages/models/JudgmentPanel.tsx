@@ -1,14 +1,14 @@
-import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { ChevronDown, ChevronRight, FlaskConical } from "lucide-react";
-import { configMetaApi, judgmentApi } from "@/lib/api";
-import type { ConfigMetaItem, JudgmentChannel } from "@/lib/types";
+import { FlaskConical } from "lucide-react";
+import { judgmentApi } from "@/lib/api";
+import { configMetaQuery } from "@/lib/config-queries";
+import type { JudgmentChannel } from "@/lib/types";
 import { Badge, Button, type BadgeVariant } from "@/components/ui";
-import { ConfigItemRow } from "@/pages/config/ConfigItemRow";
+import { QueryError } from "@/components/common/AsyncState";
+import { ConfigGroupFields } from "@/pages/config/RegisteredConfigPanel";
 import { JudgmentTestResultCard } from "./judgment/JudgmentTestResultCard";
 import { JudgmentProviders } from "./judgment/JudgmentProviders";
-import { ConfigDetailDrawer } from "@/pages/config/ConfigDetailDrawer";
 
 /** 判断能力的统一配置组（与后端 agent/judgment/configs.py 对应） */
 const CONFIG_GROUP = "judgment/core";
@@ -27,6 +27,7 @@ function JudgmentConnection({ revision }: { revision: string }) {
   const statusQuery = useQuery({
     queryKey: ["judgmentStatus", revision],
     queryFn: () => judgmentApi.status().then((r) => r.data),
+    throwOnError: false,
   });
   const testMutation = useMutation({
     mutationFn: () => judgmentApi.test().then((r) => r.data),
@@ -83,47 +84,22 @@ function JudgmentConnection({ revision }: { revision: string }) {
 
 /** Jev 服务连接与策略配置，字段由统一配置元数据驱动。 */
 export function JudgmentPanel() {
-  const { t } = useTranslation("models");
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [detailItem, setDetailItem] = useState<ConfigMetaItem | null>(null);
-  const configQuery = useQuery({
-    queryKey: ["configMeta"],
-    queryFn: () => configMetaApi.list().then((r) => r.data),
+  const config = useQuery(configMetaQuery);
+  const section = config.data?.groups.find((group) => group.group === CONFIG_GROUP);
+  const catalog = useQuery({
+    queryKey: ["judgmentCatalog"],
+    queryFn: () => judgmentApi.catalog().then((r) => r.data),
+    refetchInterval: 5000,
+    throwOnError: false,
   });
-  const items = configQuery.data?.groups.find((g) => g.group === CONFIG_GROUP)?.items ?? [];
-  const basicItems = items.filter((item) => !item.advanced);
-  const advancedItems = items.filter((item) => item.advanced);
-  const catalogQuery = useQuery({ queryKey: ["judgmentCatalog"], queryFn: () => judgmentApi.catalog().then((r) => r.data), refetchInterval: 5000 });
-  const revision = `${configQuery.dataUpdatedAt}:${catalogQuery.data?.revision ?? "0"}`;
+  const revision = `${config.dataUpdatedAt}:${catalog.data?.revision ?? "0"}`;
 
   return (
     <div className="space-y-4">
-      <JudgmentProviders catalog={catalogQuery.data} error={catalogQuery.error} revision={revision} />
-      {configQuery.isSuccess && <JudgmentConnection key={revision} revision={revision} />}
-
-      <div className="space-y-2">
-        {basicItems.map((item) => (
-          <ConfigItemRow key={item.key} item={item} onOpenDetail={setDetailItem} />
-        ))}
-        {advancedItems.length > 0 && (
-          <>
-            <button
-              type="button"
-              onClick={() => setShowAdvanced((v) => !v)}
-              className="inline-flex items-center gap-1 text-xs text-muted hover:text-foreground transition-colors"
-            >
-              {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              {t("judgment.advanced", { count: advancedItems.length })}
-            </button>
-            {showAdvanced &&
-              advancedItems.map((item) => (
-                <ConfigItemRow key={item.key} item={item} onOpenDetail={setDetailItem} />
-              ))}
-          </>
-        )}
-      </div>
-
-      <ConfigDetailDrawer item={detailItem} group={CONFIG_GROUP} onClose={() => setDetailItem(null)} />
+      <JudgmentProviders catalog={catalog.data} error={catalog.error} revision={revision} />
+      {config.error && <QueryError compact error={config.error} retry={() => void config.refetch()} />}
+      {config.data && <JudgmentConnection key={revision} revision={revision} />}
+      {section && <ConfigGroupFields {...section} />}
     </div>
   );
 }

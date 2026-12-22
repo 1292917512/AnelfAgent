@@ -37,21 +37,23 @@ export function ModelField({ value, allowEmpty, label, disabled, onCommit }: Com
 
 export function NumberField({ value, isFloat, unit, min, max, label, disabled, onCommit }: CommonProps & {
   value: number; isFloat?: boolean; unit?: string; min?: number; max?: number;
-  onCommit: (value: number) => void;
+  onCommit: (value: number, onCommitted: () => void) => void;
 }) {
-  const [text, setText] = useState(String(value));
-  useEffect(() => setText(String(value)), [value]);
+  const [draft, setDraft] = useState<string | null>(null);
+  const text = draft ?? String(value);
+  useEffect(() => setDraft(null), [value]);
   const commit = () => {
-    if (!text.trim() || !Number.isFinite(Number(text))) { setText(String(value)); return; }
+    if (!text.trim() || !Number.isFinite(Number(text))) { setDraft(null); return; }
     let parsed = isFloat ? Number(text) : Math.trunc(Number(text));
     if (min !== undefined) parsed = Math.max(min, parsed);
     if (max !== undefined) parsed = Math.min(max, parsed);
-    setText(String(parsed));
-    if (parsed !== value) onCommit(parsed);
+    if (parsed === value) { setDraft(null); return; }
+    setDraft(String(parsed));
+    onCommit(parsed, () => setDraft(null));
   };
-  return <span className="flex items-center gap-1.5">
+  return <span className="config-number flex min-w-0 items-center gap-1.5">
     <input type="number" aria-label={label} value={text} disabled={disabled} min={min} max={max}
-      step={isFloat ? "any" : 1} onChange={(event) => setText(event.target.value)} onBlur={commit}
+      step={isFloat ? "any" : 1} onChange={(event) => setDraft(event.target.value)} onBlur={commit}
       onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
       className={cn(INPUT_CLS, "w-28")} />
     {unit && <span className="text-xs text-muted shrink-0">{unit}</span>}
@@ -59,18 +61,21 @@ export function NumberField({ value, isFloat, unit, min, max, label, disabled, o
 }
 
 type TextFieldProps = CommonProps & {
-  value: string; multiline?: boolean; password?: boolean; onCommit: (value: string) => void;
+  value: string; multiline?: boolean; password?: boolean; onCommit: (value: string, onCommitted: () => void) => void;
 };
 
 export function TextField({ value, multiline, password, label, disabled, onCommit }: TextFieldProps) {
-  const [text, setText] = useState(value);
-  useEffect(() => setText(value), [value]);
-  const commit = () => { if (text !== value) onCommit(text); };
-  const props = { "aria-label": label, value: text, disabled, onBlur: commit, className: cn(INPUT_CLS, "w-48 max-w-full") };
+  const [draft, setDraft] = useState<string | null>(null);
+  useEffect(() => setDraft(null), [value]);
+  const commit = () => {
+    if (draft === null || draft === value) { setDraft(null); return; }
+    onCommit(draft, () => setDraft(null));
+  };
+  const props = { "aria-label": label, value: draft ?? value, disabled, onBlur: commit, className: cn(INPUT_CLS, "w-48 max-w-full") };
   return multiline
-    ? <textarea {...props} className={cn(INPUT_CLS, "min-h-32 w-full resize-y font-mono leading-relaxed")} rows={5} onChange={(event) => setText(event.target.value)} />
+    ? <textarea {...props} className={cn(INPUT_CLS, "min-h-32 w-full resize-y font-mono leading-relaxed")} rows={5} onChange={(event) => setDraft(event.target.value)} />
     : <input {...props} type={password ? "password" : "text"} autoComplete={password ? "new-password" : "off"}
-      onChange={(event) => setText(event.target.value)}
+      onChange={(event) => setDraft(event.target.value)}
       onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />;
 }
 

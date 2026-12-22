@@ -29,9 +29,7 @@ export function ConfigFormPanel({ title, subtitle, fields, queryKey, fetchFn, sa
   const { t } = useTranslation(["common", "appconfig"]);
   const client = useQueryClient();
   const query = useQuery({ queryKey: [queryKey], queryFn: fetchFn, throwOnError: false });
-  const draft = useDraft(query.data ?? {});
   const [saved, triggerSaved] = useCopyFeedback(2000);
-  useUnsavedChanges(draft.dirty);
   const mutation = useMutation({
     mutationFn: saveFn,
     onSuccess: (_data, submitted) => {
@@ -42,6 +40,8 @@ export function ConfigFormPanel({ title, subtitle, fields, queryKey, fetchFn, sa
       triggerSaved();
     },
   });
+  const draft = useDraft(query.data ?? {}, mutation.isPending ? mutation.variables : undefined);
+  useUnsavedChanges(draft.dirty);
   return (
     <Card title={title} subtitle={subtitle}>
       <AsyncState pending={query.isPending} error={!query.data ? query.error : undefined} retry={() => void query.refetch()}>

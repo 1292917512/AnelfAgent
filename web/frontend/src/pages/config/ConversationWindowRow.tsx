@@ -2,6 +2,8 @@ import { useTranslation } from "react-i18next";
 import type { ConfigMetaItem } from "@/lib/types";
 import { Check, Loader2, RotateCcw } from "lucide-react";
 import { useConfigSave } from "./useConfigSave";
+import { apiErrorMessage } from "@/lib/api/client";
+import { ConfigSource } from "@/components/common/ConfigSource";
 import { NumberField, RangeField } from "./fields";
 
 interface ConversationWindowRowProps {
@@ -20,16 +22,17 @@ export function ConversationWindowRow({ sizeItem, percentItem }: ConversationWin
 
   const pct = Number(percentItem.value ?? percentItem.default ?? 33);
   const keep = Math.max(1, Math.min(size - 1, Math.round((size * pct) / 100)));
-  const total = size + keep; // 触发折叠时的窗口（M+x）
+  const total = size + keep;
   const keepPct = (keep / total) * 100;
-  const isDefault =
-    size === Number(sizeItem.default) && pct === Number(percentItem.default);
+  const resetSize = sizeItem.editable && size !== Number(sizeItem.default);
+  const resetPct = percentItem.editable && pct !== Number(percentItem.default);
   const saving = sizeSave.saving || pctSave.saving;
-  const saved = sizeSave.saved || pctSave.saved;
+  const error = sizeSave.error ?? pctSave.error;
+  const saved = !saving && !error && (sizeSave.saved || pctSave.saved);
 
   const reset = () => {
-    sizeSave.save(Number(sizeItem.default));
-    pctSave.save(Number(percentItem.default));
+    if (resetSize) sizeSave.save(Number(sizeItem.default));
+    if (resetPct) pctSave.save(Number(percentItem.default));
   };
 
   return (
@@ -42,11 +45,11 @@ export function ConversationWindowRow({ sizeItem, percentItem }: ConversationWin
         <div className="flex items-center gap-2 shrink-0">
           {saving && <Loader2 size={14} className="animate-spin text-muted" />}
           {saved && <Check size={15} className="text-ok" />}
-          {!isDefault && (
+          {(resetSize || resetPct) && (
             <button
               title={t("resetToDefault")}
               onClick={reset}
-              disabled={saving || !sizeItem.editable || !percentItem.editable}
+              disabled={saving}
               className="p-1.5 rounded-md text-muted hover:text-foreground hover:bg-hover transition-colors"
             >
               <RotateCcw size={14} />
@@ -56,13 +59,11 @@ export function ConversationWindowRow({ sizeItem, percentItem }: ConversationWin
       </div>
 
       <div className="flex items-center gap-4 flex-wrap">
-        {/* 总窗口条数 */}
         <label className="flex items-center gap-1.5 text-xs text-muted">
           {t("window.size")}
           <NumberField value={size} label={t("window.size")} min={sizeItem.min ?? 2} max={sizeItem.max ?? undefined}
             disabled={sizeSave.saving || !sizeItem.editable} onCommit={sizeSave.save} />
         </label>
-        {/* 保留比例滑条（拖动预览、松手提交） */}
         <label className="flex items-center gap-2 flex-1 min-w-48 text-xs text-muted">
           {t("window.keepPercent")}
           <span className="flex-1">
@@ -81,7 +82,10 @@ export function ConversationWindowRow({ sizeItem, percentItem }: ConversationWin
         </label>
       </div>
 
-      {/* 折叠段比例可视化 */}
+      <ConfigSource item={sizeItem} />
+      <ConfigSource item={percentItem} />
+      {error && <p role="alert" className="text-sm text-danger">{apiErrorMessage(error, t("common:error"))}</p>}
+
       <div>
         <div className="flex h-2.5 rounded-full overflow-hidden bg-secondary">
           <div

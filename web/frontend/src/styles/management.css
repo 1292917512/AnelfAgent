@@ -51,7 +51,7 @@
 .config-section-title > span { color: var(--muted); font-size: 13px; font-weight: 400; }
 .config-section-title > span::after { content: "/"; margin-inline-start: 10px; color: var(--muted); }
 .config-section-title small { font-size: 12px; font-weight: 500; color: var(--accent); background: var(--accent-subtle); padding: 1px 8px; border-radius: 7px; }
-.config-section { gap: 0; border-radius: 14px; border: 1px solid var(--border); background: var(--card); }
+.config-section { gap: 0; grid-template-columns: minmax(0, 1fr); border-radius: 14px; border: 1px solid var(--border); background: var(--card); }
 .config-section > * { border: 0; border-radius: 0; }
 .config-section > :first-child { border-top-left-radius: inherit; border-top-right-radius: inherit; }
 .config-section > :last-child { border-bottom-left-radius: inherit; border-bottom-right-radius: inherit; }
@@ -92,4 +92,11 @@
   .config-item[data-config-type="boolean"] > button { min-height: 44px; }
   .config-item[data-config-type="boolean"] .config-item-control { width: auto; gap: 4px; align-items: center; }
   .config-item[data-config-type="boolean"] > a, .config-item[data-config-type="boolean"] > [role="alert"] { grid-column: 1 / -1; }
+  .config-item-control .config-number input { min-width: 0; font-variant-numeric: tabular-nums; }
+}
+@media (min-width: 368px) and (max-width: 767px) {
+  .config-item[data-config-compact] { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .config-item[data-config-compact] .config-item-control { gap: 4px; }
+  .config-item[data-config-compact] .config-number input { width: 6.25rem; padding-inline: 8px; }
+  .config-item[data-config-compact] > [role="alert"] { grid-column: 1 / -1; }
 }
