@@ -7,6 +7,7 @@ import threading
 from collections import deque
 from typing import Any, AsyncGenerator
 
+from core.async_helper import wait_for_event
 from core.log import LogRecord, add_listener, query_log_buffer, remove_listener
 
 
@@ -42,9 +43,7 @@ async def stream_logs(*, debug: bool = False, limit: int = 200) -> AsyncGenerato
         seen = {entry["seq"] for entry in snapshot}
         yield "snapshot", {"logs": snapshot}
         while True:
-            try:
-                await asyncio.wait_for(ready.wait(), timeout=25)
-            except asyncio.TimeoutError:
+            if not await wait_for_event(ready, 25):
                 yield "ping", {}
                 continue
             with lock:

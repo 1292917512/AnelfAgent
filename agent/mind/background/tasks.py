@@ -30,6 +30,7 @@ from typing import Any, Awaitable, Callable, Coroutine, Dict, Iterator, List, Op
 
 from agent.mind.background.evidence import TaskEvidence
 from core.activity import EVENT_BACKGROUND_TASK_UPDATED, activity_ancestors, current_activity_id
+from core.async_helper import wait_for_event
 from core.cancellation import get_execution_signal
 from core.event_bus import event_bus
 from core.log import log
@@ -770,10 +771,7 @@ class BackgroundTaskRegistry:
                 if remaining <= 0:
                     return WaitResult(reason="timeout")
                 event.clear()
-                try:
-                    await asyncio.wait_for(event.wait(), timeout=min(_POLL_INTERVAL, remaining))
-                except asyncio.TimeoutError:
-                    pass  # 超时属正常等待结束（正常控制流，非异常）
+                await wait_for_event(event, min(_POLL_INTERVAL, remaining))
                 if should_abort is not None and await should_abort():
                     return WaitResult(reason="interrupted")
         finally:

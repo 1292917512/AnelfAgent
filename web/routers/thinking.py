@@ -66,15 +66,15 @@ async def thinking_stream(request: Request) -> EventSourceResponse:
                 if await request.is_disconnected():
                     break
                 try:
-                    payload = await asyncio.wait_for(queue.get(), timeout=30.0)
-                    event_type = payload.get("event", "update")
-                    data = payload.get("data", {})
-                    yield {
-                        "event": event_type,
-                        "data": json.dumps(data, ensure_ascii=False, default=str),
-                    }
-                except asyncio.TimeoutError:
+                    async with asyncio.timeout(30):
+                        payload = await queue.get()
+                except TimeoutError:
                     yield {"event": "ping", "data": ""}
+                    continue
+                yield {
+                    "event": payload.get("event", "update"),
+                    "data": json.dumps(payload.get("data", {}), ensure_ascii=False, default=str),
+                }
         finally:
             thinking_tracer.unsubscribe(queue)
 

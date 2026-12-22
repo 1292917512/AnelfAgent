@@ -198,8 +198,9 @@ def build_router(adapter: HttpApiChannel) -> APIRouter:
                     if await request.is_disconnected():
                         break
                     try:
-                        data = await asyncio.wait_for(sub.queue.get(), timeout=30.0)
-                    except asyncio.TimeoutError:
+                        async with asyncio.timeout(30):
+                            data = await sub.queue.get()
+                    except TimeoutError:
                         yield {"event": "ping", "data": ""}
                         continue
                     if not data:  # 频道关停唤醒信号

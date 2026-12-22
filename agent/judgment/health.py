@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from agent.judgment.client import SystemOneClient
 from agent.judgment.types import JudgmentError
+from core.async_helper import wait_for_event
 from core.config import get_config_float
 from core.sanitizer import sanitize_text
 from core.tool_errors import ErrorCause
@@ -150,10 +151,7 @@ class JudgmentHealth:
                 await asyncio.gather(*(self._recheck(mid, state) for mid, state in ready[:4]))
                 continue
             wait = max(0.1, min((state.retry_at - now for _, state in due), default=3600))
-            try:
-                await asyncio.wait_for(self._changed.wait(), timeout=wait)
-            except TimeoutError:
-                continue
+            await wait_for_event(self._changed, wait)
 
     async def _recheck(self, model_id: str, state: ModelHealth) -> None:
         from agent.judgment.engine import load_config

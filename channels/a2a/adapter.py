@@ -23,6 +23,7 @@ from agent.channel.schemas import AdapterMessage, ChannelUser, SendRequest, Send
 from channels._shared.callbacks import active
 from channels._shared.incoming import incoming
 from channels._shared.service_channel import ServiceChannel, body_bytes
+from core.async_helper import wait_for_event
 from core.http_endpoints import self_authenticated
 
 from .config import A2AConfig
@@ -231,10 +232,7 @@ class A2AChannel(ServiceChannel[A2AConfig]):
             if task["status"]["state"] in _PENDING:
                 await self._enqueue(owner, task)
             while not cfg.get("returnImmediately") and task["status"]["state"] in _PENDING:
-                try:
-                    await asyncio.wait_for(self._changed.wait(), min(5, self.config.task_timeout))
-                except TimeoutError:
-                    pass
+                await wait_for_event(self._changed, min(5, self.config.task_timeout))
                 task = await self._task(owner, task["id"])
             return {"task": trim(task, cfg.get("historyLength"))}
 

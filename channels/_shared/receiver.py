@@ -26,7 +26,8 @@ class ReceivingChannel(ServiceChannel[C]):
     async def connect_events(self) -> None:
         self._ready.clear()
         self._receiver = asyncio.create_task(self._run_receiver(), name=self.channel_id + "-receiver")
-        await asyncio.wait_for(self._ready.wait(), 45)
+        async with asyncio.timeout(45):
+            await self._ready.wait()
 
     async def disconnect_events(self) -> None:
         if self._receiver:

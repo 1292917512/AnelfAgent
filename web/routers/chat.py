@@ -380,10 +380,13 @@ async def chat_stream(request: Request) -> EventSourceResponse:
                 if sub.dead or await request.is_disconnected():
                     break
                 try:
-                    msg = encoder.encode(await asyncio.wait_for(sub.queue.get(), timeout=30.0))
-                    yield {"event": msg.get("event", "message"), "data": json.dumps(msg, ensure_ascii=False)}
-                except asyncio.TimeoutError:
+                    async with asyncio.timeout(30):
+                        raw = await sub.queue.get()
+                except TimeoutError:
                     yield {"event": "ping", "data": ""}
+                    continue
+                msg = encoder.encode(raw)
+                yield {"event": msg.get("event", "message"), "data": json.dumps(msg, ensure_ascii=False)}
         finally:
             realtime_hub.unsubscribe(sub)
 

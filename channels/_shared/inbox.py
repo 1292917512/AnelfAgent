@@ -10,6 +10,7 @@ from pathlib import Path
 import aiosqlite
 
 from agent.channel.schemas import AdapterMessage
+from core.async_helper import wait_for_event
 from core.log import log
 
 
@@ -46,10 +47,11 @@ class ChannelInbox:
     async def put(self, key: str, message: AdapterMessage) -> None:
         if self._closed or not key:
             raise RuntimeError("收件箱不可用")
-        await self.db.execute(
+        cursor = await self.db.execute(
             "INSERT OR IGNORE INTO messages(event,body) VALUES (?,?)", (key, message.model_dump_json())
         )
-        self._wake.set()
+        if cursor.rowcount:
+            self._wake.set()
 
     async def remember(self, address: str, data: str) -> None:
         await self.db.execute(
@@ -97,7 +99,7 @@ class ChannelInbox:
 
     async def _run(self) -> None:
         prune_at = 0.0
-        while True:
+        while not self._closed:
             self._wake.clear()
             try:
                 now = time.time()
@@ -111,10 +113,7 @@ class ChannelInbox:
                 ) as cursor:
                     row = await cursor.fetchone()
                 if row is None or row[3] > now:
-                    try:
-                        await asyncio.wait_for(self._wake.wait(), min(300, row[3] - now) if row else 300)
-                    except TimeoutError:
-                        pass
+                    await wait_for_event(self._wake, min(300, row[3] - now) if row else 300)
                     continue
                 key, body, attempts, _ = row
                 try:

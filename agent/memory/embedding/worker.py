@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from typing import Awaitable, Callable, Dict, Optional
 
+from core.async_helper import wait_for_event
 from core.config import get_config_float, get_config_int, register_configs_safe
 from core.latebind import LateBinding
 from core.log import log
@@ -183,10 +184,7 @@ class EmbeddingWorker:
                 await self._sleep_backoff()
                 continue
 
-            try:
-                await asyncio.wait_for(self._wake.wait(), timeout=self._interval_seconds)
-            except asyncio.TimeoutError:
-                pass  # 超时属正常等待结束（正常控制流，非异常）
+            await wait_for_event(self._wake, self._interval_seconds)
 
     async def _drain_once(self) -> int:
         """每个已注册 backlog 各处理一批，返回本轮补全的向量总数。"""
@@ -202,7 +200,4 @@ class EmbeddingWorker:
         """embedder 故障时的指数退避（2s 起，上限 300s），期间仍响应关闭。"""
         self._backoff_seconds = min(300.0, max(2.0, self._backoff_seconds * 2))
         self._wake.clear()
-        try:
-            await asyncio.wait_for(self._wake.wait(), timeout=self._backoff_seconds)
-        except asyncio.TimeoutError:
-            pass  # 超时属正常等待结束（正常控制流，非异常）
+        await wait_for_event(self._wake, self._backoff_seconds)

@@ -96,7 +96,8 @@ class MattermostChannel(ServiceChannel[MattermostConfig]):
     async def connect_events(self) -> None:
         self._ready.clear()
         self._watch = asyncio.create_task(self._listen(), name="mattermost-gateway")
-        await asyncio.wait_for(self._ready.wait(), 30)
+        async with asyncio.timeout(30):
+            await self._ready.wait()
 
     async def disconnect_events(self) -> None:
         if self._watch:

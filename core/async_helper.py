@@ -61,6 +61,15 @@ def spawn(coro: Coroutine[Any, Any, Any], *, name: str = "") -> asyncio.Task:
     return task
 
 
+async def wait_for_event(event: asyncio.Event | asyncio.Condition, timeout: float) -> bool:
+    """等待唤醒，超时返回 False。直接在当前任务等待，让同时到达的外部取消仍能传播。"""
+    try:
+        async with asyncio.timeout(timeout):
+            return await event.wait()
+    except TimeoutError:
+        return False
+
+
 async def finish_owned(task: asyncio.Future[T]) -> T:
     """重复取消仍先收束已拥有的资源，随后向调用方传播取消。"""
     cancelled = False

@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 from agent.messages import Everything
 from agent.mind.mind import Mind
+from core.async_helper import wait_for_event
 from core.log import log
 
 DEFAULT_HEARTBEAT_INTERVAL = 300.0
@@ -132,11 +133,8 @@ class AgentAssistant:
                 self._interval_wake.clear()
                 interval = self._current_heartbeat_interval()
                 self._applied_interval = interval
-                try:
-                    await asyncio.wait_for(self._interval_wake.wait(), timeout=interval)
+                if await wait_for_event(self._interval_wake, interval):
                     continue  # 间隔配置已变更：立即按新值重算休眠
-                except asyncio.TimeoutError:
-                    pass
                 if self._mind_busy():
                     await asyncio.sleep(self._busy_defer_seconds())
                 try:

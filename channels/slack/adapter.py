@@ -134,7 +134,8 @@ class SlackChannel(ServiceChannel[SlackConfig]):
         if self.config.mode == "socket":
             self._ready.clear()
             self._socket = asyncio.create_task(self._socket_loop(), name="slack-socket")
-            await asyncio.wait_for(self._ready.wait(), 30)
+            async with asyncio.timeout(30):
+                await self._ready.wait()
 
     async def disconnect_events(self) -> None:
         if self._socket:

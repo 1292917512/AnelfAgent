@@ -14,6 +14,7 @@ from telegram.ext import ExtBot
 from telegram.request import BaseRequest, HTTPXRequest
 
 from agent.channel.channel_types import ChannelStatus
+from core.async_helper import wait_for_event
 from core.log import log
 
 from .errors import get_retry_after
@@ -104,10 +105,7 @@ class PollingBot(ExtBot[None]):
             remaining = self._deadline + _POLL_STALL - monotonic()
             if remaining <= 0:
                 raise RuntimeError(f"getUpdates 轮询任务无进展 ({self.polling_health().detail or '未知原因'})")
-            try:
-                await asyncio.wait_for(stop.wait(), remaining)
-            except TimeoutError:
-                continue
+            await wait_for_event(stop, remaining)
 
     async def get_updates(
         self,
