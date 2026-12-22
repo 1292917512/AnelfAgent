@@ -4,13 +4,15 @@ import { Card } from "@/components/common/Card";
 import { QueryError } from "@/components/common/AsyncState";
 import type { ThinkingSnapshot } from "@/lib/types";
 
-export function PendingTasks({ snapshot, loading, error, retry }: { snapshot: ThinkingSnapshot | null; loading: boolean; error: Error | null; retry: () => void }) {
+export function PendingTasks({ snapshot, wait, loading, error, retry }: { snapshot: ThinkingSnapshot | null; wait: number; loading: boolean; error: Error | null; retry: () => void }) {
   const { t } = useTranslation("status");
   const items = [
     ...(snapshot?.pending_messages ?? []).map((item) => ({ ...item, type: item.adapter_key || t("message") })),
     ...(snapshot?.general_tasks ?? []),
   ];
-  return <Card title={t("pendingTasks")} actions={<Inbox size={16} className="text-muted" />}>
+  return <Card title={t("pendingTasks")} actions={wait > 0
+    ? <span className="text-xs text-muted tabular-nums">{t("oldestWait", { seconds: wait })}</span>
+    : <Inbox size={16} className="text-muted" />}>
     <div className="overview-pending">
       {items.map((item, index) => <div key={`${item.scope}-${index}`}>
         <span className="overview-pending-type">{item.type}</span>

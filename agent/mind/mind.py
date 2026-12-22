@@ -120,7 +120,7 @@ class Mind:
             except RuntimeError:
                 pass
 
-    def _reset_phase_if_idle(self) -> None:
+    def _reset_phase_if_idle(self, *, resuming_maintenance: bool = False) -> None:
         """无活跃思维工作时把阶段归零 IDLE（phase 的唯一复位点）。
 
         活跃事实源三元组：回复会话（_active_scopes）/ 进行中 reflect
@@ -136,7 +136,7 @@ class Mind:
             if self.phase is MindPhase.REPLYING:
                 self.set_phase(MindPhase.INTROSPECTING)
             return
-        if not self.driver.is_running:
+        if resuming_maintenance or not self.driver.is_running:
             self.set_phase(MindPhase.IDLE)
 
     # 消息感知入口

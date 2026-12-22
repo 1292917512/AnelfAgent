@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/Badge";
 import { cn } from "@/lib/utils";
 import {
   Plug,
+  Clock3,
   Radio,
   ScrollText,
   CheckCircle2,
@@ -42,7 +43,7 @@ const SEVERITY_ICON: Record<Severity, string> = {
 };
 
 /** 总览页「需要注意」区块：聚合异常日志、MCP/通道故障等需要人工关注的问题 */
-export function AttentionPanel() {
+export function AttentionPanel({ delayedSeconds }: { delayedSeconds: number }) {
   const { t } = useTranslation(["dashboard", "common"]);
 
   const status = useQuery(runtimeStatusQuery());
@@ -80,6 +81,14 @@ export function AttentionPanel() {
       severity: "danger",
       icon: AlertTriangle,
       title: t("attention.notReady"),
+    });
+  }
+
+  if (delayedSeconds) {
+    items.push({
+      key: "waiting-message", severity: "warn", icon: Clock3,
+      title: t("status:directWait", { seconds: delayedSeconds }),
+      desc: t("attention.checkExecution"), to: "/",
     });
   }
 

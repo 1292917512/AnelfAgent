@@ -58,6 +58,7 @@ class PendingSignal:
     message_id: str = ""
     created_ts_ns: int = 0
     first_unread_ts_ns: int = 0
+    first_direct_queued_ns: int = 0
     last_addressed_ts_ns: int = 0
     last_chat_ts_ns: int = 0
     reply_reasoning: ReplyPreference | None = None
@@ -89,6 +90,8 @@ class PendingSignal:
             self.first_unread_ts_ns = min(self.first_unread_ts_ns or item.ts, item.ts)
         if item.addressed:
             self.last_addressed_ts_ns = max(self.last_addressed_ts_ns, item.ts)
+            queued = item.queued_ns or item.received_ns or item.ts
+            self.first_direct_queued_ns = min(self.first_direct_queued_ns or queued, queued)
         if not item.kind and item.ts >= self.last_chat_ts_ns:
             self.last_chat_ts_ns = item.ts
             self.reply_reasoning = item.reply_reasoning

@@ -35,6 +35,29 @@ async function logStream(page: Page, entries: LogEntry[]) {
   }, entries);
 }
 
+test("a delayed direct message overrides idle until the inbox drains", async ({ page }) => {
+  let queued = true;
+  await page.route("**/api/status/", (route) => route.fulfill({ json: { ready: true, status: {
+    mind_phase: "idle", queue_size: 0, pending_sessions: queued ? 1 : 0, oldest_direct_wait_seconds: queued ? 48 : 0,
+  } } }));
+  await page.route("**/api/status/thinking", (route) => route.fulfill({ json: {
+    pending_messages: queued ? [{ scope: "user_qq:test", adapter_key: "qq", preview: "Please check delivery" }] : [],
+    general_tasks: [],
+  } }));
+  await page.goto("/webui/dashboard");
+  const phase = page.locator(".overview-status h2");
+  await expect(phase).toHaveText("Message queued");
+  await expect(page.locator(".overview-pending")).toContainText("Please check delivery");
+  await expect(page.getByText("Longest direct wait · 48s")).toBeVisible();
+  const warning = page.getByRole("link", { name: /mention has been waiting for 48s/ });
+  await expect(warning).toBeVisible();
+  await expect(page.getByText("All systems normal, no issues found")).toHaveCount(0);
+  queued = false;
+  await expect(phase).toHaveText("Idle", { timeout: 8000 });
+  await expect(warning).toHaveCount(0);
+  await expect(page.locator(".overview-pending")).toContainText("No pending tasks");
+});
+
 test("overview prioritizes delegations and makes nested history traceable", async ({ page }, info) => {
   const now = 1791604800;
   let phase = "tool_executing";

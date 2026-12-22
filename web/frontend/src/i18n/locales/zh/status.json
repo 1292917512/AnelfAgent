@@ -15,6 +15,8 @@
   "stm": "短期记忆",
   "pending": "待处理",
   "pendingTasks": "待处理任务",
+  "directWait": "有私聊或群提及已等待 {{seconds}} 秒",
+  "oldestWait": "私聊或提及最长等待 {{seconds}} 秒",
   "message": "消息",
   "analysis": "分析",
   "entitiesWaiting": "{{count}} 个实体待分析",
@@ -45,6 +47,7 @@
   "noMatchingLogs": "无匹配日志",
   "phaseLabels": {
     "idle": "空闲",
+    "queued": "消息待处理",
     "accepting": "接收中",
     "deciding": "决策中",
     "recalling": "回忆中",

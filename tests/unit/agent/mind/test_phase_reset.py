@@ -104,6 +104,20 @@ class TestResetPhaseIfIdle:
 
 
 class TestExecuteMindPhaseReset:
+    async def test_resuming_maintenance_releases_finished_reply_phase(self) -> None:
+        mind = _bare_mind()
+
+        async def reply(*, is_heartbeat: bool) -> None:
+            mind.set_phase(MindPhase.REPLYING)
+
+        mind._autonomous_cycle = reply
+        mind.driver._running = True
+        mind.driver._current_work = "tick"
+        mind.driver._cycle_requested.set()
+        await mind.driver._maintenance_checkpoint()
+        assert mind.driver.current_work == "tick" and mind.driver.is_running
+        assert mind.phase is MindPhase.IDLE
+
     async def test_cycle_end_resets_deciding(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """心跳 idle 决策路径：周期内标记 DECIDING，锁释放后归零。"""
         now = [0.0]

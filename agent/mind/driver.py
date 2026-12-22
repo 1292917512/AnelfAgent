@@ -435,5 +435,6 @@ class MindDriver:
                 self._mind._schedule_next_cycle("用户周期异常后仍有待办", backoff=True)
         finally:
             self._current_work = previous
+            self._mind._reset_phase_if_idle(resuming_maintenance=True)
         if self._closed:
             raise asyncio.CancelledError

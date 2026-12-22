@@ -24,6 +24,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from agent.llm.types import ImageContent
@@ -672,6 +673,19 @@ class PrefrontalCortex:
 
     def has_pending_scope(self, scope: str) -> bool:
         return scope in self.pending_user.seen or scope in self.pending_group.seen
+
+    def pending_inbox_stats(self) -> tuple[int, int]:
+        """会话排队数与最早私聊或群提及的等待秒数，不读取消息正文和历史。"""
+        count = len(self.pending_user) + len(self.pending_group)
+        if not count:
+            return 0, 0
+        now = time.time_ns()
+        oldest = min((
+            signal.first_direct_queued_ns
+            for scope in chain(self.pending_user.queue, self.pending_group.queue)
+            if (signal := self._pending_signals.get(scope)) and signal.first_direct_queued_ns > 0
+        ), default=now)
+        return count, max(0, (now - oldest) // 1_000_000_000)
 
     def has_pending_tasks(self) -> bool:
         return (

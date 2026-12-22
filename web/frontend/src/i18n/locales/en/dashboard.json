@@ -30,6 +30,7 @@
     "okShort": "OK",
     "allClear": "All systems normal, no issues found",
     "notReady": "Agent is not ready",
+    "checkExecution": "View current execution and pending messages",
     "mcpDown": "MCP server \"{{name}}\" is not connected",
     "channelError": "Channel \"{{name}}\" is in error state",
     "repeated": "Repeated {{count}} times in recent logs"

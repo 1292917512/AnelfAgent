@@ -9,6 +9,8 @@ export interface AgentStatusResponse {
     last_message_time: number;
     last_error: string;
     queue_size: number;
+    pending_sessions?: number;
+    oldest_direct_wait_seconds?: number;
   } | null;
 }
 

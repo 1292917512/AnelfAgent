@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Brain, ChevronDown, Clock3, Eye, Inbox, MessageSquare, Send, Server, Wrench } from "lucide-react";
 import { useNow } from "@/hooks/useNow";
-import { runtimeComponentsQuery, runtimeStatusQuery, runtimeThinkingQuery } from "@/lib/runtime-queries";
+import { runtimeComponentsQuery, runtimeInbox, runtimeIsIdle, runtimeStatusQuery, runtimeThinkingQuery } from "@/lib/runtime-queries";
 import { SectionBoundary } from "@/components/common/SectionBoundary";
 import { QueryError } from "@/components/common/AsyncState";
 import { Card } from "@/components/common/Card";
@@ -17,7 +17,7 @@ import { ServicesPanel } from "./ServicesPanel";
 import { PendingTasks } from "./PendingTasks";
 
 const PHASE_STEPS = [
-  { key: "observe", icon: Eye, phases: ["accepting", "recalling"] },
+  { key: "observe", icon: Eye, phases: ["accepting", "queued", "recalling"] },
   { key: "think", icon: Brain, phases: ["deciding", "introspecting", "llm_calling"] },
   { key: "execute", icon: Wrench, phases: ["tool_executing"] },
   { key: "deliver", icon: Send, phases: ["replying"] },
@@ -38,12 +38,12 @@ export function OverviewPanel() {
   const { t } = useTranslation(["dashboard", "status", "common"]);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const statusQuery = useQuery(runtimeStatusQuery());
-  const thinkingQuery = useQuery({ ...runtimeThinkingQuery(), refetchInterval: statusQuery.data?.status?.mind_phase === "idle" ? 10_000 : 3000 });
+  const thinkingQuery = useQuery({ ...runtimeThinkingQuery(), refetchInterval: runtimeIsIdle(statusQuery.data?.status) ? 10_000 : 3000 });
   const components = useQuery({ ...runtimeComponentsQuery(), refetchInterval: 10_000 });
   const statusInfo = statusQuery.isSuccess ? statusQuery.data.status : undefined;
-  const phase = statusInfo?.mind_phase;
-  const thinking = thinkingQuery.isSuccess ? thinkingQuery.data : null;
-  const pendingTotal = thinking?.pending_messages && thinking.general_tasks ? thinking.pending_messages.length + thinking.general_tasks.length : "—";
+  const { count, wait, delayed, snapshot: thinking } = runtimeInbox(statusQuery, thinkingQuery);
+  const phase = statusInfo?.mind_phase === "idle" && (count || statusInfo.queue_size) ? "queued" : statusInfo?.mind_phase;
+  const pendingTotal = count !== undefined && thinking?.general_tasks ? count + thinking.general_tasks.length : "—";
   const tools = components.isSuccess ? components.data.structured?.tools : undefined;
   const health = statusQuery.isPending ? "loading" : statusQuery.isError ? "serviceUnavailable" : statusQuery.data?.ready ? "running" : "notReady";
 
@@ -81,8 +81,8 @@ export function OverviewPanel() {
         </div>
       </div>
       <div className="overview-inbox">
-        <SectionBoundary><AttentionPanel /></SectionBoundary>
-        <PendingTasks snapshot={thinking} loading={thinkingQuery.isPending} error={thinkingQuery.error} retry={() => void thinkingQuery.refetch()} />
+        <SectionBoundary><AttentionPanel delayedSeconds={delayed ? wait : 0} /></SectionBoundary>
+        <PendingTasks snapshot={thinking} wait={wait} loading={thinkingQuery.isPending || (!!count && !thinking?.pending_messages?.length)} error={thinkingQuery.error} retry={() => void thinkingQuery.refetch()} />
       </div>
       <SectionBoundary><DelegationsPanel /></SectionBoundary>
       <Card className="overview-details !p-0">
