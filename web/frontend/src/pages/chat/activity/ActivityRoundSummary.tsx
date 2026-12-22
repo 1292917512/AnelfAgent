@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { ArrowUpRight, Bot, Brain, ListChecks, MessageCircle, Zap } from "lucide-react";
+import { AlertCircle, ArrowUpRight, Bot, Brain, ListChecks, MessageCircle, Zap } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { ActivitySummaryProps } from "@/lib/ui-contributions";
 import { InlineContributions } from "@/components/extensions/ContributionSlot";
@@ -7,6 +7,7 @@ import { formatElapsedCompact } from "@/lib/format";
 import { useNow } from "@/hooks/useNow";
 import { ActivityPlanDetails } from "./ActivityPlan";
 import { ActivityInspector } from "./ActivityInspector";
+import { ActivityToolIssue } from "./ActivityToolIssue";
 import { ActivitySourceLabel } from "./ActivityReferences";
 import { activitySummary, type ActivityDelegate } from "./activity-summary";
 import { ActivityRunStatus } from "./ActivityRunStatus";
@@ -50,6 +51,13 @@ export function ActivityRoundSummary({ run, runs, onReveal }: ActivitySummaryPro
     </button>
     <ActivityRunStatus run={run} runs={runs} />
     <div className="activity-summary-actions">
+      {summary.issues.length > 0 && <ActivityInspector title={t("activity.summary.issues")}
+        preview={t("activity.summary.issueCount", { count: summary.issues.length })}
+        className="activity-summary-action activity-issue-action" trigger={<><AlertCircle size={15} /><span>{summary.issues.length}</span></>}>
+        <p className="activity-note">{t("activity.summary.issueHistory")}</p>
+        <ul className="activity-summary-list">{summary.issues.map(({ run: owner, entry }) =>
+          <ActivityToolIssue key={`${owner.id}:${entry.id}`} entry={entry} owner={owner} />)}</ul>
+      </ActivityInspector>}
       {summary.delegates.length > 0 && <ActivityInspector title={t("activity.summary.delegates")} preview={t("activity.summary.delegateCount", { count: summary.delegates.length })}
         className="activity-summary-action" trigger={<><Bot size={15} /><span>{summary.delegates.length}</span></>}>
         <p className="activity-summary-parent">{title}</p><ActivitySourceLabel source={run.source} />

@@ -1,7 +1,8 @@
-import { Brain, Check, ChevronDown, Loader2, AlertCircle, Bot, ArrowUpRight } from "lucide-react";
+import { Brain, Check, Clock3, ChevronDown, Loader2, AlertCircle, Bot, ArrowUpRight } from "lucide-react";
 import { memo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ActivityEntry } from "@/lib/types/activity";
+import { activityToolStatus, isToolIssue } from "@/lib/activity-data";
 import { formatElapsedCompact } from "@/lib/format";
 import { useNow } from "@/hooks/useNow";
 import { Markdown } from "../render/Markdown";
@@ -84,14 +85,17 @@ export const ActivityEntryView = memo(function ActivityEntryView({ entry, though
     </div>;
   }
   const duration = entry.status === "running" ? Math.max(0, now - entry.ts * 1000) : entry.duration_ms;
-  return <div className={cn("activity-tool", entry.status === "error" && "is-error")}>
+  const status = activityToolStatus(entry);
+  const issue = isToolIssue(entry);
+  return <div className={cn("activity-tool", issue && "is-error")}>
     <ActivityInspector title={entry.name} preview={(entry.result || entry.arguments).slice(0, 400)} className="activity-tool-trigger" trigger={<>
-      {entry.status === "running" ? <Loader2 size={15} className="animate-spin text-accent" /> : entry.status === "done" ? <Check size={15} className="text-ok" /> : <AlertCircle size={15} className="text-warn" />}
+      {entry.status === "running" ? <Loader2 size={15} className="animate-spin text-accent" /> : status === "done" ? <Check size={15} className="text-ok" />
+        : issue || status === "interrupted" ? <AlertCircle size={15} className="text-warn" /> : <Clock3 size={15} className="text-muted" />}
       <span className="min-w-0 flex-1 truncate font-mono" title={entry.name}>{entry.name}</span>
-      <span className="text-xs tabular-nums text-muted">{t(`activity.status.${entry.status}`)}{duration != null && ` · ${durationLabel(duration)}`}</span>
+      <span className="text-xs tabular-nums text-muted">{t(`activity.status.${status}`)}{duration != null && ` · ${durationLabel(duration)}`}</span>
       <ArrowUpRight size={14} className="shrink-0 text-muted" />
     </>}>
-        <div className="activity-inspection-meta"><span>{t(`activity.status.${entry.status}`)}</span>{duration != null && <span>{durationLabel(duration)}</span>}</div>
+        <div className="activity-inspection-meta"><span>{t(`activity.status.${status}`)}</span>{duration != null && <span>{durationLabel(duration)}</span>}</div>
         <ActivityTargets targets={entry.targets} />
         <ToolDetails entry={entry} />
     </ActivityInspector>

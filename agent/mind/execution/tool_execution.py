@@ -449,9 +449,12 @@ async def execute_tool_calls(
         if sensitive_result and not process_failed:
             batch_msgs[-1]["_sensitive_result"] = True
         if tc.id in blocked_results or process_failed:
+            deferred = (not process_failed and tc.name == "wait_background_tasks"
+                        and isinstance(payload, dict) and payload.get("code") == "WAIT_DEFERRED")
             await event_bus.emit(EVENT_THINKING_TOOL_END, {
                 "tool_id": tc.id, "tool_name": tc.name, "arguments": tc.arguments or "", "iteration": iteration,
                 "result": final_output, "success": False, "duration_ms": 0,
+                "outcome": "deferred" if deferred else "error",
             })
         # 多模态工具结果：候选图片注入上下文，让视觉模型直接看到
         try:
@@ -619,6 +622,7 @@ async def execute_one_tool(
     denied = None
     dispatched = False
     result_error = ""
+    outcome = "error"
     try:
         with observation:
             denied = await check_tool_permission(tc, anything, tool_scope, mind)
@@ -633,7 +637,9 @@ async def execute_one_tool(
                 result = await EntityRegistry.execute_tool_call(tc)
             else:
                 result = denied
-            result_error = extract_error_text(result)
+            payload = parse_tool_result_json(result)
+            result_error = extract_error_text(payload)
+            outcome = operation_status(tc.name, payload)
     except Exception as exc:
         result = error_from_exception(exc, action=f"工具 {tc.name} 执行")
     finally:
@@ -644,7 +650,8 @@ async def execute_one_tool(
         details = ({"error": str(error), "result": observed_result, "success": False} if error is not None else {
             "result_preview": observed_result[:300], "result": observed_result[:ACTIVITY_TEXT_LIMIT],
             "result_truncated": len(result or "") > ACTIVITY_TEXT_LIMIT,
-            "error": result_error, "success": not bool(result_error),
+            "error": result_error, "outcome": outcome,
+            "success": not result_error and outcome not in {"error", "unknown"},
         })
         if observation.cancelled:
             details.update(cancelled=True, error=("工具调用已取消，执行结果未确认" if dispatched

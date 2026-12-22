@@ -331,6 +331,12 @@
       "cancelled": "Cancelled",
       "interrupted": "Interrupted",
       "budget_exhausted": "Execution limit reached",
+      "unknown": "Unconfirmed",
+      "accepted": "Accepted",
+      "incomplete": "Not completed",
+      "deferred": "Wait deferred",
+      "waitTimeout": "Wait timed out",
+      "taskFailed": "Task failed",
       "partial": "Partially completed",
       "deleted": "Removed"
     },
@@ -415,6 +421,9 @@
     "allSessions": "All conversations",
     "summary": {
       "delegates": "Round subagents",
+      "issues": "Tool issues this round",
+      "issueCount": "Failed or unconfirmed calls this round · {{count}}",
+      "issueHistory": "Newest first. A later attempt may have succeeded. Check the receipt before repeating an action.",
       "plans": "Execution plans",
       "awaitingRun": "Waiting to start",
       "delegateCount": "{{count}} subagents, including nested delegation",

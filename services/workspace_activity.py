@@ -465,6 +465,12 @@ class WorkspaceActivityService:
             return
         result = sanitize_text(str(payload.get("result") or payload.get("result_preview") or payload.get("error") or ""))
         status = "interrupted" if payload.get("cancelled") else "done" if payload.get("success") else "error"
+        outcome = payload.get("outcome")
+        if status != "interrupted" and (outcome in ("unknown", "deferred") or
+                                        (status == "done" and outcome in ("accepted", "incomplete"))):
+            entry["outcome"] = outcome
+        else:
+            entry.pop("outcome", None)
         entry.update(status=status, result=result[:MAX_TEXT],
                      truncated=entry.get("truncated", False) or bool(payload.get("result_truncated")) or len(result) > MAX_TEXT,
                      duration_ms=payload.get("duration_ms", 0))

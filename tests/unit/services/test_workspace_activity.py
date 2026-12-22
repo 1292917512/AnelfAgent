@@ -824,6 +824,30 @@ async def test_structured_tool_failure_is_rendered_as_failure(activity, monkeypa
     assert "retryable" in entry["result"]
 
 
+@pytest.mark.parametrize(("name", "payload", "status", "outcome"), [
+    ("send_message", {"ok": True}, "error", "unknown"),
+    ("send_message", {"outcome": "unknown", "error": "connection lost"}, "error", "unknown"),
+    ("wait_background_tasks", {"ok": True, "reason": "timeout", "done": False}, "done", "incomplete"),
+    ("wait_background_tasks", {"ok": True, "reason": "completed", "task_success": False}, "error", None),
+    ("wait_background_tasks", {"ok": True, "reason": "completed", "task_success": True, "completion_ready": True}, "done", None),
+    ("launch", {"ok": True, "status": "accepted", "task_id": "t"}, "done", "accepted"),
+])
+async def test_activity_reports_operation_even_when_lookup_returns_ok(activity, monkeypatch, name, payload, status, outcome):
+    import json
+
+    from agent.llm.types import ToolCall
+    from agent.mind.execution.tool_execution import execute_one_tool
+
+    service, _ = activity
+    monkeypatch.setattr("agent.mind.execution.tool_execution.check_tool_permission", AsyncMock(return_value=None))
+    monkeypatch.setattr("core.entity.EntityRegistry.execute_tool_call", AsyncMock(return_value=json.dumps(payload)))
+    mind = SimpleNamespace(set_phase=lambda _: None, memory_store=None)
+    async with activity_scope("receipt", "group_qq:42"):
+        await execute_one_tool(mind, ToolCall(id="op", name=name, arguments="{}"), 0)
+    entry = service.snapshot()["runs"][0]["entries"][0]
+    assert (entry["status"], entry.get("outcome")) == (status, outcome)
+
+
 async def test_cancelled_child_closes_parent_delegation_entry(activity):
     service, _ = activity
     async with activity_scope("parent", "group_qq:42"):

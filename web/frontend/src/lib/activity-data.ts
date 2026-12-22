@@ -1,4 +1,18 @@
 import type { SkillMCPStatus } from "./types";
+import type { ActivityEntry } from "./types/activity";
+
+export function activityToolStatus(entry: Extract<ActivityEntry, { kind: "tool" }>) {
+  if (entry.name === "wait_background_tasks" && entry.result) {
+    const receipt = activityRecord(entry.result);
+    if (entry.outcome === "incomplete" && receipt.reason === "timeout") return "waitTimeout";
+    if (entry.status === "error" && receipt.task_success === false) return "taskFailed";
+  }
+  return entry.outcome ?? entry.status;
+}
+
+export function isToolIssue(entry: Extract<ActivityEntry, { kind: "tool" }>) {
+  return entry.status === "error" && entry.outcome !== "deferred";
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);

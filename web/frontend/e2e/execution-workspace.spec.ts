@@ -265,6 +265,38 @@ test("reasoning completion and execution outcome remain distinct across live upd
   await expect(execution.locator(".activity-run-outcome .activity-run-status")).toHaveAttribute("data-tone", "error");
 });
 
+test("failed delivery stays inspectable without treating a deferred wait or timeout as another failure", async ({ page }, info) => {
+  const ts = Date.now() / 1000 - 15;
+  const tool = { kind: "tool" as const, arguments: "{}", targets: [], request_id: "request", ts };
+  const run = activity("delivery", { entries: [
+    { ...tool, id: "send", name: "send_message", status: "error", duration_ms: 7,
+      result: JSON.stringify({ error: "Delivery was rejected", hint: "Use Markdown to mention a group member" }) },
+    { ...tool, id: "deferred", name: "wait_background_tasks", status: "error", outcome: "deferred", ts: ts + 1 },
+    { ...tool, id: "accepted", name: "launch", status: "done", outcome: "accepted", ts: ts + 2 },
+    { ...tool, id: "wait", name: "wait_background_tasks", status: "done", outcome: "incomplete", ts: ts + 3,
+      result: JSON.stringify({ ok: true, done: false, reason: "timeout" }) },
+    { ...tool, id: "verify", name: "send_message", status: "error", outcome: "unknown", ts: ts + 4,
+      result: JSON.stringify({ error: "Delivery could not be verified" }) },
+  ] });
+  await page.route(/\/api\/workspace\/activity(?:\?.*)?$/, (route) => route.fulfill({ json: { epoch: "test", revision: 2, runs: [run] } }));
+  await page.goto("/webui/");
+  const execution = page.getByRole("region", { name: "Global execution", exact: true });
+  const issues = execution.getByRole("button", { name: "View details: Tool issues this round" });
+  await expect(issues).toHaveText("2");
+  await expect(execution.locator(".activity-tool-trigger")).toHaveText([
+    /send_messageFailed/, /Wait deferred/, /Accepted/, /Wait timed out/, /Unconfirmed/,
+  ]);
+  await expect(execution.locator(".activity-tool .text-ok")).toHaveCount(0);
+  await expect(execution.locator(".activity-heading")).toBeInViewport();
+  await page.screenshot({ path: info.outputPath("delivery-outcomes.png"), animations: "disabled" });
+  await issues.click();
+  const dialog = page.getByRole("dialog", { name: "Tool issues this round" });
+  await expect(dialog.getByText("Delivery was rejected")).toBeVisible();
+  await expect(dialog.getByText("Delivery could not be verified")).toBeVisible();
+  await dialog.locator("summary").last().click();
+  await expect(dialog.getByText("Use Markdown to mention a group member")).toBeVisible();
+});
+
 test("context evidence, tagged results and cache facts remain readable on narrow screens", async ({ page }) => {
   const run = activity("evidence", { entries: [
     { id: "context", kind: "context", status: "done", duration_ms: 2300, ts: Date.now() / 1000, block_count: 1,

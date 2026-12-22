@@ -331,6 +331,12 @@
       "cancelled": "已取消",
       "interrupted": "已中断",
       "budget_exhausted": "已达执行上限",
+      "unknown": "结果未确认",
+      "accepted": "已受理",
+      "incomplete": "尚未完成",
+      "deferred": "暂缓等待",
+      "waitTimeout": "等待超时",
+      "taskFailed": "任务失败",
       "partial": "部分完成",
       "deleted": "已移除"
     },
@@ -415,6 +421,9 @@
     "allSessions": "全部会话",
     "summary": {
       "delegates": "本轮子代理",
+      "issues": "本轮工具异常",
+      "issueCount": "本轮有 {{count}} 次调用失败或结果未确认",
+      "issueHistory": "按时间倒序显示失败或未确认的调用。后续操作可能已成功，重复执行前请核对回执。",
       "plans": "执行计划",
       "awaitingRun": "等待开始执行",
       "delegateCount": "{{count}} 个子代理，含嵌套委派",

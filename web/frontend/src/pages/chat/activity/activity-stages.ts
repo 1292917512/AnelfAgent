@@ -1,4 +1,5 @@
 import type { ActivityEntry } from "@/lib/types/activity";
+import { isToolIssue } from "@/lib/activity-data";
 import type { ActivitySegment } from "./activity-stream";
 
 export type StageKind = "context" | "model" | "tool" | "text" | "plan" | "notice" | "phase";
@@ -15,7 +16,7 @@ export function activityStages(segments: ActivitySegment[]): ActivityStage[] {
       const kind: StageKind = entry.kind === "thinking" ? "model" : entry.kind === "file" || entry.kind === "delegation" || entry.kind === "background" ? "tool" : entry.kind;
       const last = stages[stages.length - 1];
       const running = "status" in entry && entry.status === "running";
-      const failed = "status" in entry && ["error", "failed", "blocked"].includes(entry.status);
+      const failed = entry.kind === "tool" ? isToolIssue(entry) : "status" in entry && ["error", "failed", "blocked"].includes(entry.status);
       if (last && last.runId === segment.run.id && last.kind === kind && kind !== "model") {
         last.count++;
         last.entryIds.push(entry.id);

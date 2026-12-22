@@ -62,6 +62,7 @@
 .activity-round-origin { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
 .activity-summary-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
 .activity-summary-action { gap: 5px; padding: 0 7px; font-size: 12px; font-variant-numeric: tabular-nums; background: var(--panel); }
+.activity-inspect.activity-issue-action { color: var(--warn); background: var(--warn-subtle); }
 .activity-summary-parent { color: var(--text-strong); font-weight: 500; }
 .activity-summary-list { display: grid; }
 .activity-summary-delegate { padding-block: 16px; min-width: 0; }
