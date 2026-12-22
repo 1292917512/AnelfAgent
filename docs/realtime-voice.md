@@ -50,6 +50,12 @@
 
 ## 实时引擎（agent/realtime/）
 
+Web 端由 `RealtimeVoiceClient` 管理通话和握手，`RealtimeAudio` 管理设备和播放时钟。
+一次通话只申请一次采集设备。初始握手拒绝或超时会释放设备，接通后意外掉线才静音并尝试重挂。
+显式挂断或页面卸载会取消握手与重试，之后才返回的输入轨道立即停止。
+采集工作单元 `pcm-capture.worklet.ts` 在音频线程按 60ms 打包小端 PCM16 和电平读数，
+主线程只在连接就绪且符合当前通话模式时上送。
+
 全双工语音对话：会话状态机 LISTENING/THINKING/SPEAKING + 轮次令牌（turn_id 贯穿 ASR 定稿→思维→
 TTS→播放帧）+ 租约。播放链 `PcmResampler` 边界连续重采样（相位/尾样本跨块延续）+ 有界
 PlaybackQueue（满时丢最旧音频帧；audio_chunk/audio_done 帧对，final 帧永不被挤掉）。

@@ -6,9 +6,9 @@ import { useChatStore } from "@/stores/chat-store";
 import { toast } from "@/components/ui";
 
 const STATE_LABEL: Record<RtState, string> = {
-  listening: "chat.call.stateListening",
-  thinking: "chat.call.stateThinking",
-  speaking: "chat.call.stateSpeaking",
+  listening: "call.stateListening",
+  thinking: "call.stateThinking",
+  speaking: "call.stateSpeaking",
 };
 
 const STATE_COLOR: Record<RtState, string> = {
@@ -18,6 +18,7 @@ const STATE_COLOR: Record<RtState, string> = {
 };
 
 const MODE_STORAGE_KEY = "realtime_call_mode";
+const METER = [0.15, 0.35, 0.55, 0.75, 0.92];
 
 interface CallState {
   active: boolean;
@@ -28,7 +29,7 @@ interface CallState {
   callMode: CallMode;
   pttPressed: boolean;
   partial: string;
-  level: number;
+  activeBars: number;
   volume: number;
   start: () => Promise<void>;
   stop: () => void;
@@ -54,23 +55,27 @@ export function RealtimeCallProvider({ children }: { children: React.ReactNode }
   });
   const [pttPressed, setPttPressed] = useState(false);
   const [partial, setPartial] = useState("");
-  const [level, setLevel] = useState(0);
+  const [activeBars, setActiveBars] = useState(0);
   const [volume, setVolume] = useState(1);
   const clientRef = useRef<RealtimeVoiceClient | null>(null);
   const chatId = useChatStore((s) => s.activeChatId);
 
   const stop = () => {
-    clientRef.current?.stop();
+    const client = clientRef.current;
     clientRef.current = null;
+    client?.stop();
     setActive(false);
+    setConnecting(false);
     setPartial("");
     setState("listening");
     setFinalizing(false);
     setPttPressed(false);
-    setLevel(0);
+    setActiveBars(0);
   };
 
   const setCallMode = (m: CallMode) => {
+    if (m === callMode) return;
+    setPttPressed(false);
     setCallModeState(m);
     localStorage.setItem(MODE_STORAGE_KEY, m);
     clientRef.current?.setCallMode(m);
@@ -87,13 +92,15 @@ export function RealtimeCallProvider({ children }: { children: React.ReactNode }
   };
 
   const start = async () => {
+    if (clientRef.current) return;
     setConnecting(true);
     const client = new RealtimeVoiceClient({
       onState: (s) => {
         setState(s);
         if (s !== "listening") setFinalizing(false);
       },
-      onLevel: (l) => setLevel(l),
+      onLevel: (level) => setActiveBars(METER.filter((threshold) => level >= threshold).length),
+      onReconnecting: setConnecting,
       onPartial: (text) => setPartial(text),
       onFinalizing: () => setFinalizing(true),
       onFinal: () => {
@@ -105,24 +112,21 @@ export function RealtimeCallProvider({ children }: { children: React.ReactNode }
         if (lvl === "info") toast.info(msg);
         else toast.error(msg);
       },
-      onClose: () => {
-        setActive(false);
-        setPartial("");
-        setFinalizing(false);
-        setPttPressed(false);
-        setLevel(0);
-      },
+      onClose: stop,
     }, {
       chatId: chatId === "default" ? "" : chatId,
       callMode,
     });
+    clientRef.current = client;
+    client.setOutputVolume(volume);
     try {
       await client.start();
-      clientRef.current = client;
-      client.setOutputVolume(volume);
+      if (clientRef.current !== client) return;
       setActive(true);
     } catch (err) {
-      const e = err as { name?: string; message?: string };
+      if (clientRef.current !== client) return;
+      stop();
+      const e = err instanceof Error ? err : undefined;
       let msg = t("call.startFailed");
       if (e?.name === "NotAllowedError") msg = t("call.micDenied");
       else if (e?.name === "NotFoundError") msg = t("call.micNotFound");
@@ -131,16 +135,19 @@ export function RealtimeCallProvider({ children }: { children: React.ReactNode }
       else if (e?.name === "Error" && e.message && e.message !== "Failed to fetch") msg = e.message;
       toast.error(msg);
     } finally {
-      setConnecting(false);
+      if (clientRef.current === client) setConnecting(false);
     }
   };
 
-  useEffect(() => () => stop(), []);
+  useEffect(() => () => {
+    clientRef.current?.stop();
+    clientRef.current = null;
+  }, []);
 
   return (
     <CallCtx.Provider value={{
       active, connecting, state, finalizing, callMode, pttPressed, partial,
-      level, volume, start, stop,
+      activeBars, volume, start, stop,
       setVolume: (v: number) => {
         setVolume(v);
         clientRef.current?.setOutputVolume(v);
@@ -157,13 +164,15 @@ export function RealtimeCallToggle() {
   const { t } = useTranslation("chat");
   const call = useCall();
   if (!call) return null;
+  const started = call.active || call.connecting;
+  const label = started ? t("call.hangup") : t("call.startTitle");
   return (
     <button
-      onClick={() => void (call.active ? call.stop() : call.start())}
-      disabled={call.connecting}
-      className={`flex items-center justify-center w-9 h-9 rounded-md transition-colors disabled:opacity-60 ${
+      onClick={() => void (started ? call.stop() : call.start())}
+      aria-label={label}
+      className={`flex items-center justify-center w-9 h-9 rounded-md transition-colors ${
         call.active ? "text-accent" : "text-muted hover:text-accent hover:bg-hover"}`}
-      title={call.active ? t("call.hangup") : t("call.startTitle")}
+      title={label}
     >
       {call.connecting ? <Loader2 size={18} className="animate-spin" /> : <Headphones size={18} />}
     </button>
@@ -184,13 +193,13 @@ export function RealtimeCallPanel() {
     <div className="mb-2 rounded-lg border border-border bg-elevated px-3 py-2 space-y-1.5">
       <div className="flex items-center gap-2 flex-wrap">
         <span className={`w-2 h-2 rounded-full animate-pulse ${STATE_COLOR[call.state]}`} />
-        <span className="text-xs font-medium text-foreground">{statusLabel}</span>
+        <span className="text-xs font-medium text-foreground">{call.connecting ? t("call.connecting") : statusLabel}</span>
         <div className="flex items-center gap-[2px] h-3" title={t("call.micLevel")}>
-          {[0.15, 0.35, 0.55, 0.75, 0.92].map((th) => (
+          {METER.map((th, index) => (
             <span
               key={th}
               className={`w-[3px] rounded-sm transition-colors ${
-                call.level >= th ? "bg-green-500" : "bg-border"}`}
+                index < call.activeBars ? "bg-green-500" : "bg-border"}`}
               style={{ height: `${4 + th * 8}px` }}
             />
           ))}
