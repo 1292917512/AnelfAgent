@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Optional
 
+from agent.channel.delivery import is_delivery_tool
 from agent.mind.execution.operation_preview import result_preview, safe_arguments
 from core.log import log
 from core.sanitizer import sanitize_text
@@ -24,7 +25,7 @@ _RENDER_RESULT_CHARS = 120
 
 
 def _argument_preview(tool: str, arguments: str) -> str:
-    if tool == "send_message":
+    if is_delivery_tool(tool):
         params = safe_arguments(tool, arguments)
         return json.dumps(params, ensure_ascii=False)[:_ARG_HEAD_CHARS] if isinstance(params, dict) else ""
     return sanitize_text(arguments)[:_ARG_HEAD_CHARS]

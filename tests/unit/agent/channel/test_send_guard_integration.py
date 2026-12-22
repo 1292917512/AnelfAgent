@@ -170,6 +170,9 @@ class TestGuardIntegration:
 
     @pytest.mark.parametrize("receipt, status", [
         ({"status": "queued"}, "unknown"),
+        ({"success": True, "status": "queued"}, "unknown"),
+        ({"ok": True, "status": "accepted", "task_id": "q1"}, "unknown"),
+        ({"ok": True, "background": True, "task_id": "job"}, "unknown"),
         ({"success": True, "outcome": "unknown"}, "unknown"),
         ({"success": False, "error": "频道断开"}, "failed"),
     ])
@@ -443,7 +446,8 @@ class TestSessionInheritance:
         assert recorded["session_id"] == ""
 
 
-async def test_quoted_cross_reply_only_settles_the_selected_speaker(monkeypatch, sqlite):
+@pytest.mark.parametrize("specialized", [False, True])
+async def test_quoted_cross_reply_only_settles_the_selected_speaker(monkeypatch, sqlite, specialized: bool):
     from unittest.mock import AsyncMock, MagicMock
 
     from agent.config import MindConfig
@@ -471,7 +475,18 @@ async def test_quoted_cross_reply_only_settles_the_selected_speaker(monkeypatch,
     monkeypatch.setattr(output_tools, "_record_sent_reply", AsyncMock(return_value=True))
     with capture_deliveries(owner, acknowledge=pfc.acknowledge_delivery):
         observe_delivery_context(await build_cross_channel_narrative(mind, owner))
-        result = await output_tools.send_message("qq", scope, "确认第一项", reply_to_message_id="m11")
+        if specialized:
+            from agent.channel.tool_bridge import _run_outbound
+
+            async def send_rich(chat_id: str, content: str, reply_to_message_id: str) -> dict:
+                assert reply_to_message_id == "m11"
+                return {"success": True}
+
+            result = await _run_outbound("qq", "send_rich", send_rich, {
+                "target_id": scope, "content": "确认第一项", "reply_to_message_id": "m11",
+            })
+        else:
+            result = await output_tools.send_message("qq", scope, "确认第一项", reply_to_message_id="m11")
         assert json.loads(result)["success"]
     assert pfc.get_unread_count(scope) == 1
     assert [uid for uid, _ in pfc.get_group_recent_senders(scope)] == ["22"]

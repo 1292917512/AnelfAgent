@@ -151,6 +151,71 @@ async def test_interim_and_final_switches_are_independent(anything, sender, inte
         (["我正在查询"] if interim else []) + (["查到的结果是 42。"] if final else []))
 
 
+@pytest.mark.parametrize("status", ["sent", "failed", "unknown"])
+async def test_channel_specific_delivery_cannot_end_the_round_without_confirmation(
+    anything, sender, status: str,
+) -> None:
+    from core.entity import EntityRegistry
+
+    tool = "example_channel_send_rich"
+    assert EntityRegistry.register_tool(tool, lambda: None, meta={"outbound": True})
+    token = bind_scope(_SCOPE)
+    try:
+        first = tool_result("过程内容", [tool, "end_reply"])
+        receipt = {"success": status == "sent", "delivery": delivery_tags("channel", status, _SCOPE)}
+        mind = FakeMind(rounds=[first, tool_result("", ["end_reply"])], default_text=None,
+                        tool_results={tool: json.dumps(receipt)})
+        await run_think_loop(mind, anything=anything)
+        assert mind.llm_calls == (1 if status == "sent" else 2)
+        if status != "sent":
+            assert "未接受同批 end_reply" in str(mind.sent_messages[1])
+        sender.assert_not_called()
+    finally:
+        reset_scope(token)
+        EntityRegistry.unregister(tool)
+
+
+@pytest.mark.parametrize("phase", ["model", "tool", "implicit"])
+async def test_arrival_before_wait_is_seen_without_cancelling_the_background_job(
+    anything, sender, monkeypatch, phase: str,
+) -> None:
+    from helpers.think_loop_fakes import FakeModelInvoker
+
+    from agent.mind.background.tasks import BackgroundTaskRegistry
+
+    original = FakeModelInvoker.invoke
+
+    async def invoke(self, *args, **kwargs):
+        result = await original(self, *args, **kwargs)
+        if self._mind.llm_calls == 1 and phase != "tool":
+            self._mind.pfc.message_revision += 1
+        return result
+
+    class IncomingMind(FakeMind):
+        async def execute_tool(self, tc):
+            if tc.name == "recall":
+                self.pfc.message_revision += 1
+            return await super().execute_tool(tc)
+
+    monkeypatch.setattr(FakeModelInvoker, "invoke", invoke)
+    tools = ["recall", "wait_background_tasks"] if phase == "tool" else ["wait_background_tasks"]
+    first = text_result("任务已启动。") if phase == "implicit" else tool_result("", tools)
+    mind = IncomingMind(rounds=[first, tool_result("", ["end_reply"])], default_text=None)
+    mind.background_tasks = BackgroundTaskRegistry()
+    task = mind.background_tasks.register(_SCOPE, "delegation", "执行中")
+    token = bind_scope(_SCOPE)
+    try:
+        await asyncio.wait_for(run_think_loop(mind, anything=anything), 2)
+        assert mind.llm_calls == 2 and "wait_background_tasks" not in mind.executed_tools
+        if phase != "implicit":
+            assert "WAIT_DEFERRED" in str(mind.sent_messages[1])
+        assert [job.task_id for job in mind.background_tasks.running(_SCOPE)] == [task]
+    finally:
+        mind.background_tasks.complete(task, True, "done")
+        await mind.background_tasks.close()
+        reset_scope(token)
+
+
 async def test_review_overlaps_tools_and_receipt_follows_atomic_batch(anything, sender, monkeypatch):
     ConfigManager.set("send_interim_text", True)
     tool_started = asyncio.Event()

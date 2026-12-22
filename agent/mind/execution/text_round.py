@@ -116,7 +116,8 @@ async def _handle_text_only_round(
             current_bg = bg.running(ctx.current_scope, joinable_only=True)
             running_ids = {task.task_id for task in current_bg}
             completed_during_delivery = any(task.task_id not in running_ids for task in running_bg)
-            if new_user or completed_during_delivery:
+            newer_request = state.message_revision is not None and ctx.mind.pfc.message_revision != state.message_revision
+            if new_user or newer_request or completed_during_delivery:
                 if state.reply_delivery_status != "unknown":
                     state.auto_reply_blocked = False
                 state.iteration += 1

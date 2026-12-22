@@ -80,6 +80,41 @@ class TestAtomicChainAppend:
         assert tool_chain[1]["tool_call_id"] == "a"
         assert tool_chain[2]["tool_call_id"] == "b"
 
+    @pytest.mark.parametrize(("name", "receipt", "should_wait"), [
+        ("send_message", {"success": False, "error": "提及格式错误"}, False),
+        ("send_message", {"success": False, "outcome": "unknown"}, False),
+        ("send_message", {"success": True}, False),
+        ("send_message", {"success": True, "delivery": "confirmed"}, True),
+        ("run_shell_command", {"ok": False, "error": "执行超时"}, False),
+        ("run_shell_command", {"status": "accepted", "task_id": "job"}, True),
+    ])
+    async def test_background_wait_cannot_hide_an_earlier_failure(
+        self, mock_mind, monkeypatch, name: str, receipt: dict, should_wait: bool,
+    ) -> None:
+        from agent.channel.delivery import delivery_tags
+        from agent.messages import build_entity_scope
+
+        if receipt.get("delivery") == "confirmed":
+            receipt = {**receipt, "delivery": delivery_tags("channel", "sent", build_entity_scope("group", "fake", "1"))}
+        invoked: list[str] = []
+
+        async def execute(mind, tc, iteration, anything=None):
+            invoked.append(tc.id)
+            return json.dumps(receipt if tc.id == "send" else {"ok": True})
+
+        monkeypatch.setattr(tl, "execute_one_tool", execute)
+        chain: list[dict] = []
+        calls = [_tc(name, "send"), _tc("other", "read"), _tc("wait_background_tasks", "wait")]
+        aborted, succeeded = await tl.execute_tool_calls(
+            mock_mind, chain, SimpleNamespace(content=""), calls, 1, available_tool_names={c.name for c in calls},
+        )
+        assert not aborted and [m["tool_call_id"] for m in chain[1:]] == ["send", "read", "wait"]
+        assert invoked == (["send", "read", "wait"] if should_wait else ["send", "read"])
+        assert (calls[-1] in succeeded) == should_wait
+        if not should_wait:
+            deferred = json.loads(chain[-1]["content"])
+            assert deferred["code"] == "WAIT_DEFERRED" and "未取消" in deferred["hint"]
+
     async def test_inline_image_survives_text_budget_and_is_not_repeated(self, mock_mind, monkeypatch):
         from agent.llm.config import LLMClientConfig
 

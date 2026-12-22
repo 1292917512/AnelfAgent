@@ -53,6 +53,7 @@ class RoundState:
     iteration: int = 0
     # 本轮上下文准备完毕时固定，动态提示、流中提前执行和最终批次共用。
     available_tool_names: frozenset[str] = frozenset()
+    message_revision: int | None = None
     consecutive_empty_calls: int = 0
     consecutive_tool_errors: int = 0
     consecutive_security_leaks: int = 0

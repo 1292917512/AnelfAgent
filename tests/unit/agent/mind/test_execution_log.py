@@ -97,6 +97,20 @@ def test_query_success_does_not_hide_task_failure_or_running_state() -> None:
     assert "任务 a 已结束但执行失败" in report.summary and "任务 b 仍在执行" in report.summary
 
 
+@pytest.mark.parametrize(("result", "expected", "label"), [
+    ({"reason": "timeout", "done": False}, None, "等待超时"),
+    ({"reason": "alert", "done": False}, None, "进度提醒"),
+    ({"reason": "interrupted", "done": False}, None, "等待中断"),
+    ({"reason": "completed", "done": True, "task_success": False}, False, "执行失败"),
+    ({"reason": "completed", "done": True, "task_success": True, "completion_ready": False}, None, "未满足完成条件"),
+])
+def test_wait_recovers_the_task_outcome_instead_of_the_query_status(result: dict, expected: bool | None, label: str):
+    payload = {"task_id": "job9", "ok": True, **result}
+    report = build_execution_report(_operations(("wait_background_tasks", json.dumps(payload))), [])
+    assert report.facts[0]["success"] is expected
+    assert label in report.summary
+
+
 def test_unconfirmed_send_never_leaks_body_or_claims_delivery() -> None:
     chain = _operations(("send_message", "private body"))
     chain[0]["tool_calls"][0]["function"]["arguments"] = '{"content":"private body"'

@@ -10,8 +10,10 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from agent.channel.delivery import is_delivery_tool
 from agent.context.tool_pairing import tool_result_functions
 from agent.messages.execution_summary import format_execution_summary
+from agent.mind.execution.receipts import operation_status
 from core.sanitizer import sanitize_text
 from core.tags import etag_all
 from core.tool_results import (
@@ -20,7 +22,6 @@ from core.tool_results import (
     parse_tool_result_json,
     pending_task_ids,
     redact_tool_result,
-    tool_result_status,
 )
 
 
@@ -38,10 +39,11 @@ def safe_arguments(tool: str, arguments: str) -> dict[str, Any] | str:
     except ValueError:
         parsed = None
     if isinstance(parsed, dict):
-        if tool == "send_message":
-            parsed.pop("content", None)
+        if is_delivery_tool(tool):
+            for key in ("content", "text", "caption"):
+                parsed.pop(key, None)
         return parsed
-    return "" if tool == "send_message" else text
+    return "" if is_delivery_tool(tool) else text
 
 
 def _call_preview(name: str, arguments: str) -> str:
@@ -72,7 +74,7 @@ def _task_handles(payload: dict[str, Any]) -> str:
 def _preview(tool: str, result: str, payload: dict[str, Any], status: ToolResultStatus) -> str:
     error = extract_error_text(payload)
     detail = f"：{error[:160]}" if error else ""
-    if tool == "send_message":
+    if is_delivery_tool(tool):
         sent = payload.get("success") is True and status == "ok"
         tags = dict(etag_all(str(payload.get("delivery", ""))))
         target = tags.get("delivery_scope") or payload.get("target_id", "")
@@ -80,6 +82,14 @@ def _preview(tool: str, result: str, payload: dict[str, Any], status: ToolResult
         if status == "unknown":
             label += "（结果未知，请先核对投递记录）"
         return label + (f" -> {target}" if target else "") + detail
+    if tool == "wait_background_tasks" and payload.get("task_id"):
+        task = f"任务 {payload['task_id']}"
+        if payload.get("done") is False:
+            reason = {"timeout": "等待超时", "interrupted": "等待中断", "alert": "进度提醒"}.get(
+                str(payload.get("reason", "")), "本次未等到结果")
+            return f"{task} {reason}，未取得终态"
+        if payload.get("task_success") is False:
+            return task + " 已结束但执行失败"
     if status == "accepted":
         label = "部分失败，仍有任务待核对" if error else "已受理，最终状态待核对"
         return label + _task_handles(payload) + detail
@@ -104,9 +114,7 @@ def result_preview(tool: str, result: str, *, sensitive_result: bool = False) ->
     safe = redact_tool_result(result, sensitive_result=sensitive_result)
     parsed = parse_tool_result_json(safe)
     payload = parsed if isinstance(parsed, dict) else {}
-    status = tool_result_status(payload)
-    if tool == "send_message" and status == "ok" and payload.get("success") is not True:
-        status = "unknown"
+    status = operation_status(tool, payload)
     return status, _preview(tool, safe, payload, status)[:200]
 
 

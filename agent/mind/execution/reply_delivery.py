@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from agent.channel.delivery import DeliveryStatus, delivery_tags
+from agent.channel.delivery import DeliveryStatus, confirmed_delivery_scope, delivery_tags, is_delivery_tool
 from agent.channel.output_tools import send_text_to_channel
 from agent.context.tool_pairing import latest_tool_results
 from agent.judgment.engine import get_judgment_engine, load_config
@@ -174,9 +174,7 @@ async def deliver_reply(
             ))
             raise
         payload = parse_tool_result_json(result)
-        tags = dict(etag_all(str(payload.get("delivery", "")))) if isinstance(payload, dict) else {}
-        if (isinstance(payload, dict) and payload.get("success") is True and not extract_error_text(payload)
-                and tags.get("delivery_status") == "sent" and tags.get("delivery_scope") == scope):
+        if confirmed_delivery_scope(payload) == scope:
             status, reason = "sent", reason + "；频道已确认发送"
         else:
             status = "unknown" if isinstance(payload, dict) and payload.get("outcome") == "unknown" else "failed"
@@ -215,33 +213,26 @@ async def publish_delivery(ctx: ExecutionContext, state: RoundState, result: Rep
 
 def batch_deliveries_confirmed(ctx: ExecutionContext, calls: list[ToolCall]) -> bool:
     """同批发送全部有明确送达回执才接受收束；失败、未知和缺失回执保留处理机会。"""
-    from agent.mind.tools.core import OUTPUT_TOOL_NAMES
-
     results = latest_tool_results(ctx.tool_chain)
     for call in calls:
         if call.name == "end_reply":
             break
-        if call.name not in OUTPUT_TOOL_NAMES:
+        if not is_delivery_tool(call.name):
             continue
         message = results.get(call.id)
         payload = parse_tool_result_json(str(message.get("content", ""))) if message else None
-        if not isinstance(payload, dict) or payload.get("success") is False:
-            return False
-        tags = dict(etag_all(str(payload.get("delivery", ""))))
-        if tags.get("delivery_status") != "sent" or not tags.get("delivery_scope"):
+        if not confirmed_delivery_scope(payload):
             return False
     return True
 
 
 def observe_send_results(ctx: ExecutionContext, state: RoundState, calls: list[ToolCall]) -> None:
     """当前会话的发送尝试抑制重复自动投递；其他会话的回执不改变本会话状态。"""
-    from agent.mind.tools.core import OUTPUT_TOOL_NAMES
-
     results = latest_tool_results(ctx.tool_chain)
     for call in calls:
         if call.name == "end_reply":
             break
-        if call.name not in OUTPUT_TOOL_NAMES:
+        if not is_delivery_tool(call.name):
             if state.reply_delivery_status != "unknown":
                 state.auto_reply_blocked = False
             continue
@@ -254,6 +245,10 @@ def observe_send_results(ctx: ExecutionContext, state: RoundState, calls: list[T
         tags = dict(etag_all(str(payload.get("delivery", ""))))
         if tags.get("delivery_scope") != ctx.current_scope:
             continue
-        status = tags.get("delivery_status", "unknown")
         state.auto_reply_blocked = True
-        state.reply_delivery_status = "sent" if status == "sent" else "failed" if status == "failed" else "unknown"
+        if confirmed_delivery_scope(payload):
+            state.reply_delivery_status = "sent"
+        elif tags.get("delivery_status") == "failed" and payload.get("outcome") != "unknown":
+            state.reply_delivery_status = "failed"
+        else:
+            state.reply_delivery_status = "unknown"

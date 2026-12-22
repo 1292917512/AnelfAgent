@@ -27,7 +27,7 @@ from core.tool_errors import ErrorCause, error_from_exception
 from core.tool_registry import deferred_tool
 from core.tool_results import extract_error_text
 
-from .delivery import DeliveryMode, confirm_delivery, delivery_inputs, delivery_tags
+from .delivery import DeliveryMode, confirm_delivery, confirms_send, delivery_inputs, delivery_tags
 from .outbound_guard import guard_empty_conversation, guard_outbound, note_outbound
 
 EntityRegistry.register_group_order("output", 0)
@@ -281,8 +281,7 @@ def _check_send_result(raw: Any, channel_id: str, target_id: str) -> tuple[dict,
     parsed["channel_id"] = channel_id
     parsed["target_id"] = target_id
     error = extract_error_text(parsed)
-    confirmed = parsed.get("success") is True or parsed.get("ok") is True
-    ok = confirmed and not error and parsed.get("outcome") != "unknown"
+    ok = confirms_send(parsed)
     parsed["success"] = ok
     if not ok and not error:
         parsed["error"] = "频道未返回可确认的发送回执，消息是否送达未知"

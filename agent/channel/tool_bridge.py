@@ -316,6 +316,15 @@ def _serialize_params(entity: Any) -> List[Dict[str, Any]]:
     ]
 
 
+def _tool_metadata(*, sensitive: bool, outbound: bool) -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
+    if sensitive:
+        metadata["risk"] = "CRITICAL"
+    if outbound:
+        metadata["outbound"] = True
+    return metadata
+
+
 def _register_specific_tool(channel_id: str, bound: Callable, meta: ChannelToolMeta) -> bool:
     """注册频道特有工具：显式名称原样生效，缺省 ``{channel_id}_{方法名}``。"""
     if meta.name:
@@ -337,7 +346,7 @@ def _register_specific_tool(channel_id: str, bound: Callable, meta: ChannelToolM
         source=f"channel.{channel_id}",
         catalog_brief=meta.catalog_brief,
         check_fn=_sensitive_check if meta.sensitive else None,
-        meta={"risk": "CRITICAL"} if meta.sensitive else None,
+        meta=_tool_metadata(sensitive=meta.sensitive, outbound=meta.outbound),
     )
     if ok:
         _specific_tools.setdefault(channel_id, []).append(tool_name)
@@ -396,6 +405,7 @@ async def _run_outbound(
         invoke=_invoke,
         outbound_preview=content[:80] if content else tool_name,
         record_content=content,
+        reply_to_message_id=str(kwargs.get("reply_to_message_id") or ""),
         session_id=str(kwargs.get("session_id") or ""),
     )
     return result
@@ -454,7 +464,7 @@ def _rebuild_common_tool(cap_value: str) -> bool:
         source="channel.auto",
         catalog_brief="、".join(briefs),
         check_fn=_sensitive_check if sensitive else None,
-        meta={"risk": "CRITICAL"} if sensitive else None,
+        meta=_tool_metadata(sensitive=sensitive, outbound=cap_value in _OUTBOUND_CAPABILITIES),
     )
     if ok:
         _apply_persisted_state(cap_value)

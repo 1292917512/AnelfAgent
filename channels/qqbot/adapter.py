@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import html
 import time
 from collections import OrderedDict
 from contextlib import suppress
@@ -32,6 +33,7 @@ from agent.channel.schemas import (
 from agent.messages import build_scope_id
 from core.log import log
 from core.sanitizer import sanitize_text
+from core.tags import etag_all
 from core.tool_errors import error_from_exception
 
 from .client import QQAPI, QQAPIError
@@ -53,8 +55,9 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
     _Configs = QQBotConfig
     reply_policy = ReplyPolicy(instructions=(
         "QQ 官方机器人使用 OpenID，不能与普通 QQ 的数字账号互换。普通回复用 send_message，"
-        "可指定 reply_to_message_id，不必额外 @ 对方。group.* 群聊需要 @ 指定成员时，"
-        "用 qqbot_send_markdown，content 使用 [at_uid:成员OpenID]；channel.* 子频道的文本和 Markdown 均支持提及。"
+        "可指定 reply_to_message_id，不必额外 @ 对方。group.* 群聊用 send_message 提及指定成员时，"
+        "content 写 [at_uid:成员OpenID]，自动按 Markdown 投递；显式排版或键盘用 qqbot_send_markdown。"
+        "channel.* 子频道的文本和 Markdown 均支持提及。"
         "不要自行拼接平台提及标签。@全体用 [at_uid:all]，受平台权限和频次限制；单聊与频道私信不支持提及。"
     ))
     capabilities = {
@@ -244,6 +247,11 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
     async def send_text(self, chat_id: str, text: str, *, reply_to: str | None = None,
                         parse_mode: str | None = None, silent: bool = False, channel_type: str = "private",
                         **kwargs: Any) -> str:
+        if (parse_mode is None and chat_id.startswith("group.")
+                and any(key == "at_uid" and uid != "all" for key, uid in etag_all(text))):
+            # 群成员提及只支持 Markdown。仍转义普通正文里的平台标签，发送前一次定型。
+            parse_mode = "markdown"
+            text = html.escape(text, quote=False)
         request = self._build_send_request(chat_id, [SendSegment(content=text)], reply_to=reply_to,
                                            parse_mode=parse_mode, silent=silent, channel_type=channel_type,
                                            extra=kwargs)

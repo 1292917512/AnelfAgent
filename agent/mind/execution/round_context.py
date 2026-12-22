@@ -92,6 +92,8 @@ async def prepare_round_context(
         if message.get("_source", {}).get("provider") == "memory_deep_probe":
             deep_probe_hub.acknowledge(ctx.current_scope, message["content"])
 
+    if mode == ThinkMode.REPLY or ctx.attend_conversations:
+        state.message_revision = mind.pfc.message_revision
     await _merge_new_messages(ctx, state)
     memory_mode = effective_mode(ctx.current_scope)
     if memory_mode != "off":

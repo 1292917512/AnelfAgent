@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, List, Optional
 
-from agent.channel.delivery import delivery_count, delivery_tags
+from agent.channel.delivery import delivery_count, delivery_tags, is_delivery_tool
 from agent.mind.execution.completion import _finish_round, _handle_interrupt
 from agent.mind.execution.messages import (
     merge_after_messages,
@@ -21,7 +21,7 @@ from agent.mind.execution.responses import (
 from agent.mind.execution.state import ExecutionContext, RoundOutcome, RoundState, ThinkMode
 from agent.mind.execution.tool_execution import ToolCallBatch, _await_with_abort, _EarlyToolRunner, execute_tool_calls
 from agent.mind.silence import should_suppress
-from agent.mind.tools.core import END_REPLY_TOOL_NAME, OUTPUT_TOOL_NAMES
+from agent.mind.tools.core import END_REPLY_TOOL_NAME
 from core.log import log
 
 if TYPE_CHECKING:
@@ -62,6 +62,7 @@ async def _handle_tool_round(
     # end_reply 是收束信号而非工作工具：纯 end_reply 批次不构成"打断"，
     # 已收集的连续文本段即最终结论，必须保留（同批正文在下方收束处理纳入）
     called = {tc.name for tc in tool_calls}
+    sends = any(is_delivery_tool(name) for name in called)
     batch = ToolCallBatch.from_calls(tool_calls)
     tool_calls = batch.calls
     pure_end_reply = called == {END_REPLY_TOOL_NAME} and not batch.conflicts
@@ -78,7 +79,7 @@ async def _handle_tool_round(
     delivery_task = None
     sent_before = delivery_count()
     if (ctx.mode == ThinkMode.REPLY and text and not should_suppress(text)
-            and not _END_REPLY_TEXT_RE.match(text) and not (called & (OUTPUT_TOOL_NAMES | {END_REPLY_TOOL_NAME}))):
+            and not _END_REPLY_TEXT_RE.match(text) and not sends and END_REPLY_TOOL_NAME not in called):
         if state.reply_delivery_status != "unknown":
             state.auto_reply_blocked = False
         delivery_task = asyncio.create_task(_await_with_abort(deliver_reply(
@@ -90,7 +91,7 @@ async def _handle_tool_round(
             guardrail=guardrail, pipeline=ctx.pipeline, blocked_tools=ctx.blocked_tools,
             available_tool_names=state.available_tool_names, scope=ctx.current_scope,
             abort_event=ctx.abort_event, early=early_runner, journal=ctx.journal,
-            base_messages=ctx.base_messages,
+            base_messages=ctx.base_messages, message_revision=state.message_revision,
         )
         if delivery_task is not None:
             receipt, aborted = await delivery_task
@@ -188,7 +189,7 @@ async def _handle_tool_round(
         })
 
     if end_requested:
-        if called & OUTPUT_TOOL_NAMES:
+        if sends:
             from agent.mind.execution.reply_delivery import batch_deliveries_confirmed
 
             if batch.conflicts or not batch_deliveries_confirmed(ctx, tool_calls):

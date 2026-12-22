@@ -13,11 +13,42 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal
 
+from core.entity import EntityRegistry
 from core.log import log
-from core.tags import tag_label
+from core.tags import etag_all, tag_label
+from core.tool_results import tool_result_status
 
 DeliveryMode = Literal["internal", "channel", "auto", "event", "silent"]
 DeliveryStatus = Literal["pending", "sent", "failed", "unknown", "skipped"]
+
+
+OUTPUT_TOOL_NAMES = frozenset({"send_message", "send_photo", "send_voice", "send_file"})
+
+
+def is_delivery_tool(name: str) -> bool:
+    """通用输出与频道自声明的投递工具共享回执判断，不按工具名猜测。"""
+    if name in OUTPUT_TOOL_NAMES:
+        return True
+    entry = EntityRegistry.get(name)
+    return entry is not None and entry.meta.get("outbound") is True
+
+
+def confirms_send(payload: Mapping[str, object]) -> bool:
+    """明确成功且无冲突。排队或异步受理只确认请求进入通道。"""
+    if not (payload.get("success") is True or payload.get("ok") is True):
+        return False
+    unsettled = {"queued", "accepted", "pending", "running", "unknown", "failed", "cancelled", "error"}
+    if any(str(payload.get(key, "")).lower() in unsettled for key in ("status", "outcome")):
+        return False
+    return tool_result_status(payload) == "ok"
+
+
+def confirmed_delivery_scope(payload: object) -> str:
+    """仅明确成功且带投递目标的回执能确认送达。"""
+    if not isinstance(payload, dict) or not confirms_send(payload):
+        return ""
+    tags = dict(etag_all(str(payload.get("delivery", ""))))
+    return tags.get("delivery_scope", "") if tags.get("delivery_status") == "sent" else ""
 
 
 def delivery_tags(mode: DeliveryMode, status: DeliveryStatus, scope: str = "") -> str:

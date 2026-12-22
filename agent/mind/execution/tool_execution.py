@@ -1,6 +1,6 @@
 """工具批次预检、并发执行、中断与结果落账。
 
-模型看到：按调用顺序产生的工具结果，目录外调用和派发登记失败均返回未执行原因。
+模型看到：按调用顺序产生的工具结果，前序失败或投递未确认时立即返回回执，后续等待可在核对后单独发起。
 Token 影响：流式顺序约束不新增消息，被拦截的调用增加一条有界回执。
 缓存影响：回执写入当前轮工具结果，工具目录与稳定前缀可复用。
 """
@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, AbstractSet, Any, Dict, List, Optional, Set
 
 from agent.context.message_schema import preserve_reasoning_fields
 from agent.mind.execution.permission import check_tool_permission
+from agent.mind.execution.receipts import deferred_wait, operation_status
 from agent.mind.execution.responses import _strip_think_blocks
 from agent.mind.execution.result_pipeline import ToolResultPipeline
 from agent.mind.execution.vision import _append_multimodal_result, split_multimodal_result
@@ -33,7 +34,7 @@ from core.event_bus import (
 from core.log import log
 from core.observation import ExecutionObservation
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
-from core.tool_results import extract_error_text, parse_tool_result_json, redact_tool_result, tool_result_status
+from core.tool_results import extract_error_text, parse_tool_result_json, redact_tool_result
 
 if TYPE_CHECKING:
     from agent.llm import ChatResult, ToolCall
@@ -284,6 +285,7 @@ async def execute_tool_calls(
         early: Optional[_EarlyToolRunner] = None,
         journal: Optional["ReplyToolJournal"] = None,
         base_messages: Optional[List[Dict]] = None,
+        message_revision: int | None = None,
 ) -> tuple[bool, list[ToolCall]]:
     """执行工具调用并将 assistant + tool 消息追加到 tool_chain。
 
@@ -367,7 +369,13 @@ async def execute_tool_calls(
         await finish_owned(asyncio.create_task(persist()))
         started.add(tc.id)
 
+    needs_attention = False
+
     async def _run_one(tc: ToolCall) -> str:
+        if tc.name == "wait_background_tasks" and tc.id not in blocked_results:
+            new_input = message_revision is not None and mind.pfc.message_revision != message_revision
+            if reason := deferred_wait(needs_attention=needs_attention, new_input=new_input):
+                blocked_results[tc.id] = reason
         if tc.id in blocked_results:
             return blocked_results[tc.id]
         if early_prefix is not None:
@@ -414,6 +422,7 @@ async def execute_tool_calls(
 
     async def _emit(tc: ToolCall, output: Any) -> None:
         """单调用结果加工落链（真实输出/异常统一归因映射）+ 多模态展开 + 落账。"""
+        nonlocal needs_attention
         was_exception = isinstance(output, BaseException)
         if was_exception:
             # 统一走归因映射（超时/网络/权限…），不裸抛 str(exc)
@@ -421,7 +430,8 @@ async def execute_tool_calls(
         output_str = output if isinstance(output, str) else str(output)
         output_str, images = split_multimodal_result(output_str)
         payload = parse_tool_result_json(output_str)
-        succeeded = (tc.id not in blocked_results and tc.id not in cancelled_calls
+        outcome = operation_status(tc.name, payload)
+        succeeded = (outcome in {"ok", "accepted"} and tc.id not in blocked_results and tc.id not in cancelled_calls
                      and not was_exception and not extract_error_text(payload))
         sensitive_result = tc.id in sensitive_results and succeeded
         process_failed = False
@@ -455,7 +465,9 @@ async def execute_tool_calls(
             final_output += "\n" + error_from_exception(exc, action=f"工具 {tc.name} 图片加载")
             batch_msgs[-1]["content"] = final_output
             log(f"多模态工具结果展开失败: {exc}", "ERROR", tag="思维")
-        if succeeded and not process_failed:
+        if not succeeded or process_failed:
+            needs_attention = True
+        else:
             successful_calls.append(tc)
             if tc.name == "list_entity_methods":
                 mind.tool_assembly.record_method_lookup(output_str, available_tool_names, scope=scope)
@@ -467,7 +479,7 @@ async def execute_tool_calls(
             elif tc.id in cancelled_calls or process_failed:
                 status = "unknown"
             else:
-                status = tool_result_status(payload)
+                status = outcome
             await journal.record(tc.name, tc.arguments or "", final_output, status=status,
                                  sensitive_result=sensitive_result, row_id=dispatch_rows.get(tc.id))
 

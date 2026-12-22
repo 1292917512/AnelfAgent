@@ -124,8 +124,12 @@ class TestBackgroundTaskRegistry:
             await asyncio.sleep(0)
             await pfc.add_task(MessageUser(uid="2", adapter_key="qq", text_content="another request"))
             result = json.loads(await asyncio.wait_for(waiter, 1))
-            assert result["reason"] == "interrupted"
+            assert result["reason"] == "interrupted" and result["task_id"] == task_id
+            assert not result["done"] and result["task_success"] is None
             assert registry.running("user_webui:1")[0].task_id == task_id
+            registry.complete(task_id, False, "backend failed")
+            ended = json.loads(await background.wait_background_tasks(task_id))
+            assert ended["done"] and ended["task_success"] is False and ended["reason"] == "completed"
             assert pfc.peek_all_tasks()[0][0] == "user_qq:2"
         finally:
             reset_scope(token)

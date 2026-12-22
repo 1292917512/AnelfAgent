@@ -377,6 +377,16 @@ class TestOutboundPipeline:
         yield
         outbound_guard._recent.clear()
 
+    def test_declared_and_common_senders_share_delivery_checks(self, channel_manager) -> None:
+        from agent.channel.delivery import is_delivery_tool
+
+        cm, created = channel_manager
+        _make(cm, created)
+        assert is_delivery_tool("fake_send_poke")
+        assert is_delivery_tool("forward_message")
+        assert not is_delivery_tool("delete_message")
+        assert not is_delivery_tool("fake_do_special")
+
     @pytest.mark.asyncio
     async def test_specific_outbound_routes_through_pipeline(self, channel_manager) -> None:
         """outbound 特有工具：经 execute_send_action（登记 + 历史固化），频道方法被调用。"""

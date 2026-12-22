@@ -1,7 +1,7 @@
 """会话后台任务的查询、等待和终止接口，不依赖子代理是否启用。
 
-模型可见：工具返回任务 ID、终态、耗时与结果，等待超时只表示仍未完成。
-Token：等待期间不调用模型；完成结果按需读取。
+模型可见：工具返回任务 ID、结束原因与独立的任务成功状态，等待超时不代表后台失败。
+Token：等待期间不调用模型；回执附加约 30 token 的任务状态。
 缓存：只更新工具链与动态状态，不修改稳定上下文前缀。
 """
 from __future__ import annotations
@@ -63,9 +63,12 @@ async def wait_background_tasks(task_id: str, timeout: float = 30) -> str:
         result = await mind.background_tasks.wait_any(
             scope, min(120, max(0, timeout)), interrupted, task_id=task_id,
         )
-        return json.dumps({"ok": True, "reason": result.reason,
+        completed = result.completions[0] if result.completions else None
+        return json.dumps({"ok": True, "reason": result.reason, "task_id": task_id, "done": completed is not None,
+                           "task_success": completed.success if completed else None,
+                           "completion_ready": completed.completion_ready if completed else False,
                            "completions": [asdict(item) for item in result.completions],
-                           "hint": "只有 completed 表示完成；timeout/interrupted/alert 不取消后台任务。alert 表示有进度提醒，请查询当前执行情况。"},
+                           "hint": "ok 仅表示查询成功。核对 task_success 和 completion_ready；等待超时、中断或提醒不取消任务。"},
                           ensure_ascii=False)
     except Exception as exc:
         return error_from_exception(exc, action="等待后台任务")

@@ -218,7 +218,11 @@ exactly-once 或持久化 webhook 重试；完整接入步骤与交付边界见�
 
 发送工具经 `execute_send_action` 返回 `delivery` 标签串。频道必须返回明确的 `success=true`
 或 `ok=true`，且不存在错误或 `outcome=unknown`，才能登记回执并写入已发送历史；空结果、
-非结构化结果与仅表示排队的结果均为未确认，不应盲目重发。
+非结构化结果与仅表示排队的结果均为未确认，不应盲目重发。通用投递能力和频道声明
+`outbound=True` 的工具在注册表保留投递属性，与内置发送工具共用同批收束和回执检查。
+显式引用 `reply_to_message_id` 只结算已观察且唯一匹配的跨会话来信。
+同批已有失败或未确认回执，或生成与执行期间有新私聊或群提及时，后续
+`wait_background_tasks` 立即反馈 `WAIT_DEFERRED`，任务本身不取消，AI 可在核对后再次等待。
 
 默认频道由 `think_session` 按当前 scope 绑定，内部反思绑定为空；嵌套执行退出时恢复外层绑定。
 不从全局待处理队列猜测频道，跨会话动态感知也不改变路由。`list_sessions` 的 `space` 区分

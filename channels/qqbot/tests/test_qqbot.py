@@ -432,7 +432,9 @@ async def test_markdown_mentions_keep_explicit_reply_reference(bot: BotFixture, 
     await channel.dispatch(event)
     await channel.dispatch({**event, "d": {**event["d"], "id": "newer"}})
     before = len(traffic)
-    rejected = json.loads(await channel.send_text("group.group1", "[at_uid:member1] 技术分析", reply_to="incoming"))
+    rejected = json.loads(await channel.send_text(
+        "group.group1", "[at_uid:member1] 技术分析", reply_to="incoming", parse_mode="text",
+    ))
     assert not rejected["success"] and "qqbot_send_markdown" in rejected["error"]
     assert len(traffic) == before
     result = json.loads(await channel.send_markdown(
@@ -444,6 +446,25 @@ async def test_markdown_mentions_keep_explicit_reply_reference(bot: BotFixture, 
         "keyboard": {"id": "keyboard"}, "msg_id": "incoming", "msg_seq": 1,
         "message_reference": {"message_id": "REFIDX_original="},
     }
+
+
+@pytest.mark.parametrize(("content", "expected", "markdown"), [
+    ("[at_uid:member1] 技术分析 <原文> & 回复", '<qqbot-at-user id="member1" /> 技术分析 &lt;原文&gt; &amp; 回复', True),
+    ("回复 [at_uid:one] 和 [at_uid:two]", '回复 <qqbot-at-user id="one" /> 和 <qqbot-at-user id="two" />', True),
+    ("[at_uid:all] 提醒", "<qqbot-at-everyone /> 提醒", False),
+    ("不提及 <原文>", "不提及 &lt;原文&gt;", False),
+])
+async def test_plain_group_send_uses_one_supported_body_and_retains_reply(
+    bot: BotFixture, content: str, expected: str, markdown: bool,
+) -> None:
+    channel, traffic = bot
+    before = len(traffic)
+    receipt = json.loads(await channel.send_text("group.group1", content, reply_to="incoming"))
+    assert receipt["success"] and len(traffic) == before + 1
+    body = json.loads(traffic[-1].content)
+    assert body["msg_id"] == "incoming" and body["msg_seq"] == 1
+    assert body["msg_type"] == (2 if markdown else 0)
+    assert (body["markdown"] if markdown else body)["content"] == expected
 
 
 @pytest.mark.parametrize("invalid_part", ["text", "media", "at", "card"])

@@ -33,9 +33,9 @@
 
 提及统一使用 `[at_uid:ID]`（全体为 `[at_uid:all]`），由本频道编码为平台的 `<qqbot-at-user id="ID" />` 或 `<qqbot-at-everyone />`。ID 使用当前会话的 OpenID，不能与普通 QQ 的数字账号互换。按[官方文本链能力表](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/trans/text-chain.html)：
 
-- QQ 群聊 @ 指定成员须使用 `qqbot_send_markdown`；@ 全体支持文本及 Markdown，受群管理权限和频次限制。
+- QQ 群聊用 `send_message` 提及成员时，在正文写 `[at_uid:成员OpenID]`，适配器在发送前选择 Markdown 并保留回复引用。需要显式排版或键盘时使用 `qqbot_send_markdown`。@ 全体支持文本及 Markdown，受群管理权限和频次限制。
 - 频道文字子频道的文本、Markdown 和图片说明支持提及；单聊、频道私信及图文卡片不支持。
-- 普通回复可以使用回复引用，无需额外 @。不支持的提及组合在上传或发送前返回错误，不自动改变消息格式；群媒体说明中的提及应单独发送为 Markdown。
+- 普通回复可以使用回复引用，无需额外 @。显式指定的格式保持原样。不支持的提及组合在上传或发送前返回错误，群媒体说明中的提及应单独发送为 Markdown。
 
 相邻同格式的 AT 与文本段合为正文，独立文本段保留各自的消息边界；正文分段保持提及标签和转义实体完整。频道规则经既有 `channel_policy` 动态层告知模型，不改动稳定前缀。
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+from agent.channel.delivery import OUTPUT_TOOL_NAMES
 from agent.mind.tool_activation import ToolActivationManager
 from core.entity import EntityRegistry
 from core.latebind import LateBinding
@@ -21,7 +22,6 @@ if TYPE_CHECKING:
     from agent.mind.tool_assembly import ToolAssembly
 
 END_REPLY_TOOL_NAME = "end_reply"
-OUTPUT_TOOL_NAMES = frozenset({"send_message", "send_photo", "send_voice", "send_file"})
 _REFLECT_ALWAYS_BLOCKED = frozenset({"schedule_reply"})
 
 compressor_port: LateBinding[ContextCompressor] = LateBinding("compressor")
