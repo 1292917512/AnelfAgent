@@ -143,6 +143,18 @@ class SessionState:
         )
         return frozenset(row[0] for row in rows)
 
+    async def cancelled_sources(self, ids: tuple[int, ...]) -> dict[int, tuple[str, float]]:
+        """只确认有取消回执的原文。只读、临时会话等其他排除策略不代表事实撤销。"""
+        if not self.has_exclusions or not ids:
+            return {}
+        db = await self._connection()
+        rows = await db.execute_fetchall(
+            "SELECT m.id,c.scope,m.ts_ns FROM chat_receipts c JOIN conversation_messages m ON m.id=c.row_id "
+            "WHERE c.status='cancelled' AND c.row_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        )
+        return {row[0]: (row[1], row[2] / 1e9) for row in rows}
+
     async def receipt(self, scope: str, cid: str) -> Receipt:
         db = await self._connection()
         async with db.execute("SELECT status,row_id,turn_id FROM chat_receipts WHERE scope=? AND cid=?",

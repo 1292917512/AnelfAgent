@@ -133,6 +133,55 @@ async def test_capture_waits_for_web_settlement_without_skipping_later_inputs(
     assert await store.search_unified("greenferry")
 
 
+async def test_cancelled_sources_do_not_reenter_recall_after_upgrade(
+    sqlite: SqliteBackend, store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.memory.embedding import Embedder
+    from agent.memory.memory_retriever import MemoryRetriever
+    from agent.memory.memory_types import MemoryEntry, MemorySearchResult, MemoryType
+    from agent.memory.provenance import capture_origin, merge_metadata
+
+    monkeypatch.setattr(sessions_port, "_box", [sqlite.sessions])
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    msg = incoming("withdrawn", "旧版自动捕获的 coho")
+    row_id = await _enqueue(data, msg)
+    old = capture_origin(msg.entity_scope, [{"id": row_id, "ts_ns": msg.created_ts_ns}])
+    elsewhere = capture_origin(incoming("other", "", "second").entity_scope, [{"id": row_id}])
+    different_time = capture_origin(msg.entity_scope, [{"id": row_id, "ts_ns": msg.created_ts_ns + 10**9}])
+    shared = merge_metadata(elsewhere, old)
+
+    async def record(text: str, metadata: dict, source: str = "auto_capture") -> int:
+        return await store.add(MemoryEntry(content=text, source=source, metadata=metadata,
+                                           memory_type=MemoryType.SEMANTIC))
+
+    retired = await record("coho obsoletefact", old)
+    keep = [
+        await record("coho independent", shared),
+        await record("coho anotherchannel", elsewhere),
+        await record("coho differenttime", different_time),
+        await record("coho handwritten", old, "webui"),
+        await record("coho noattribution", {}),
+    ]
+    original = await store.search_unified("coho")
+    assert len(original) == 6
+    await sqlite.sessions.cancel_queued(msg.entity_scope, "withdrawn")
+    evidence: list[MemorySearchResult] = []
+    hits = await store.search_unified("coho", evidence_candidates=evidence)
+    assert {r.id for r in hits} == {f"mem:{mid}" for mid in keep}
+    kept = next(r for r in hits if r.id == f"mem:{keep[0]}")
+    assert kept.provenance["origins"] == elsewhere["origins"]
+    assert all(r.id != f"mem:{retired}" for r in evidence)
+    assert {r.id for r in await store.resolve_memory_references(original)} == {r.id for r in hits}
+
+    fallback = await MemoryRetriever(store, Embedder())._fallback_recent(10)
+    assert "obsoletefact" not in str(fallback) and "independent" in str(fallback)
+    entry = await store.get(retired)
+    assert entry is not None
+    entry.content = "coho humanrevision"
+    assert await store.update(entry, expected_version=entry.version, actor="web")
+    assert await store.search_unified("humanrevision")
+
+
 async def test_running_and_recoverable_web_inputs_wait_for_final_receipt(sqlite: SqliteBackend) -> None:
     data = ConversationData(StorageRouter(sqlite=sqlite))
     msg = incoming("wait", "恢复后继续处理")

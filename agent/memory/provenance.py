@@ -1,6 +1,6 @@
 """记忆出处的保存、校验与读取，不从主题或人物标签猜测发言来源。
 
-模型看到摘要的材料会话、消息范围和记录方式；缺失出处明确标为未知。
+模型看到摘要的材料会话、消息范围和记录方式。出处未知时明确标注，来源全部撤销的自动首稿不注入。
 每条召回只展示简短来源，完整材料指针按 mem ID 读取；不新增模型调用。
 出处随动态召回和工具结果进入上下文，不改变稳定前缀的装配位置。
 """
@@ -9,9 +9,15 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from typing import Annotated, Any, Literal
+from itertools import chain
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_validator
+
+from agent.session_memory import sessions_port
+
+if TYPE_CHECKING:
+    from .memory_types import MemorySearchResult
 
 
 class MemoryOrigin(BaseModel):
@@ -64,6 +70,58 @@ def origins_from(metadata: Mapping[str, Any]) -> list[MemoryOrigin]:
         if origin.scope and origin not in origins:
             origins.append(origin)
     return origins
+
+
+def _all_cancelled(origin: MemoryOrigin, cancelled: Mapping[int, tuple[str, float]]) -> bool:
+    if origin.kind != "conversation_summary" or not origin.message_ids:
+        return False
+    for mid in origin.message_ids:
+        record = cancelled.get(mid)
+        if record is None or record[0] != origin.scope:
+            return False
+        if (origin.started_at and record[1] < origin.started_at) or (origin.ended_at and record[1] > origin.ended_at):
+            return False
+    return True
+
+
+async def visible_captures(
+    hits: list[MemorySearchResult], *, evidence: list[MemorySearchResult] | None = None,
+) -> list[MemorySearchResult]:
+    """批量复核历史自动提取的首版记录。只有全部材料确定撤销才从本轮结果和追证池移除。"""
+    if not sessions_port.bound or not sessions_port.get().has_exclusions:
+        return hits
+    origins: dict[str, list[MemoryOrigin]] = {}
+    for hit in chain(hits, evidence or ()):
+        if (hit.source == "memory" and hit.version == 1 and hit.provenance.get("recorded_by") == "auto_capture"
+                and hit.memory_type in {"semantic", "episodic"} and hit.id not in origins):
+            if sources := origins_from(hit.provenance):
+                origins[hit.id] = sources
+    if not origins:
+        return hits
+    ids = tuple({mid for sources in origins.values() for origin in sources for mid in origin.message_ids})
+    cancelled = await sessions_port.get().cancelled_sources(ids)
+    if not cancelled:
+        return hits
+
+    def retain(items: list[MemorySearchResult]) -> list[MemorySearchResult]:
+        visible: list[MemorySearchResult] = []
+        for hit in items:
+            sources = origins.get(hit.id) if hit.source == "memory" and hit.version == 1 else None
+            if sources:
+                kept = [o for o in sources if not _all_cancelled(o, cancelled)]
+                if not kept:
+                    continue
+                if len(kept) < len(sources):
+                    attribution = dict(hit.provenance, origins=[
+                        o.model_dump(exclude_defaults=True, exclude={"capture_key"}) for o in kept
+                    ])
+                    hit = hit.model_copy(update={"provenance": attribution})
+            visible.append(hit)
+        return visible
+
+    if evidence:
+        evidence[:] = retain(evidence)
+    return retain(hits)
 
 
 def capture_origin(

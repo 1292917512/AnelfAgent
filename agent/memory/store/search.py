@@ -24,6 +24,7 @@ from core.sqlite_utils import escape_like
 
 from ..memory_types import MemoryEntry, MemorySearchResult
 from ..memory_utils import pack_embedding, rank_embedding_blobs
+from ..provenance import visible_captures
 from ..tag_query import TagQuery
 from ._shared import (
     ACTIVITY_DAY_SQL,
@@ -736,7 +737,7 @@ class SearchEngine:
 
         unified.extend(chunk_results)
         unified.sort(key=lambda r: r.score, reverse=True)
-        return unified[:limit]
+        return (await visible_captures(unified, evidence=evidence_candidates))[:limit]
 
     # ------------------------------------------------------------------
     # 遗忘层兜底检索（归档 + 墓碑："似曾相识"通道）
@@ -929,7 +930,7 @@ class SearchEngine:
                     if key in result.provenance:
                         fresh.provenance[key] = result.provenance[key]
                 resolved.append(fresh)
-        return resolved
+        return await visible_captures(resolved)
 
     async def find_duplicate_content(
         self, content: str, *, tags: list[str], activity_date: str | None = None,

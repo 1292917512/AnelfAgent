@@ -44,6 +44,7 @@ from .note_navigation import expand_note_hits
 from .passages import PassageQuery
 from .probe import deep_probe_hub
 from .probe_render import RecallDelta
+from .provenance import visible_captures
 from .recall_format import format_recall_line, interval_guide, load_entity_nodes, render_profile_excerpt
 from .recall_policy import (
     current_recall_policy,
@@ -909,6 +910,7 @@ class MemoryRetriever:
 
         from core.sanitizer import sanitize_for_context
         results = await expand_note_hits(self._store, results, scope)
+        results = await visible_captures(results)
         facts: list[RecallDelta] = []
         pinned_lines: list[str] = []
         mem_lines: list[str] = []
