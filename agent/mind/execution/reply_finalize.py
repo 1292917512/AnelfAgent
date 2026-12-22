@@ -12,6 +12,7 @@ import json
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from agent.context.tool_pairing import tool_result_functions
 from agent.mind.execution.operation_preview import result_preview
 from agent.storage.work_history import WorkReceipt
 from core.event_bus import EVENT_AFTER_REPLY, event_bus
@@ -141,13 +142,28 @@ async def finish_think(
 
 def _execution_facts(tool_chain: Optional[List[Dict]]) -> list[dict[str, Any]]:
     """提取本轮已返回结果的调用事实，不把历史调用算入本轮。"""
-    calls = {call.get("id"): call.get("function", {}).get("name", "")
-             for message in tool_chain or [] if message.get("role") == "assistant"
-             for call in message.get("tool_calls") or []}
-    return [{"name": calls[message["tool_call_id"]],
+    if not tool_chain:
+        return []
+    functions = tool_result_functions(tool_chain)
+    return [{"name": functions[i].get("name", ""),
              "success": not bool(extract_error_text(message.get("content", "")))}
-            for message in tool_chain or []
-            if message.get("role") == "tool" and message.get("tool_call_id") in calls]
+            for i, message in enumerate(tool_chain) if i in functions]
+
+
+def _call_preview(function: dict[str, Any]) -> str:
+    """保留有界参数预览，发送正文已独立入库。"""
+    name = function.get("name", "?")
+    arguments = function.get("arguments", "") or ""
+    try:
+        parsed = json.loads(arguments)
+    except (ValueError, TypeError):
+        parsed = None
+    preview = str(arguments)
+    if isinstance(parsed, dict):
+        preview = ", ".join(f"{k}={v}" for k, v in parsed.items() if name != "send_message" or k != "content")
+    if len(preview) > 200:
+        preview = preview[:200] + "…"
+    return f"{name}({preview})"
 
 
 def _build_execution_summary(
@@ -161,43 +177,16 @@ def _build_execution_summary(
     入库历史由 ``_compact_summary_for_history`` 裁剪为尾部简版。
     """
     if tool_chain:
-        call_map: Dict[str, str] = {}  # tool_call_id → "name(args_preview)"
         safe_chain = redact_tool_messages(tool_chain)
-        for msg in safe_chain:
-            if msg.get("role") == "assistant":
-                for tc in msg.get("tool_calls") or []:
-                    tc_id = tc.get("id", "")
-                    fn = tc.get("function", {})
-                    name = fn.get("name", "?")
-                    args_raw = fn.get("arguments", "") or ""
-                    try:
-                        args_obj = json.loads(args_raw)
-                        # send_message 的 content 是 AI 回复本体（已记录为 assistant），
-                        # 摘要中剔除避免与 assistant 记录重复
-                        if name == "send_message":
-                            args_obj = {k: v for k, v in args_obj.items() if k != "content"}
-                        args_preview = ", ".join(
-                            f"{k}={v}" for k, v in args_obj.items()
-                        )
-                    except Exception:
-                        args_preview = args_raw
-                    # 参数值截断：长文本参数（update_skill content 等）全量进摘要
-                    # 会让入库历史膨胀（摘要持久化在 DB，每次窗口加载都计费）
-                    if len(args_preview) > 200:
-                        args_preview = args_preview[:200] + "…"
-                    call_map[tc_id] = f"{name}({args_preview})"
-
+        functions = tool_result_functions(safe_chain)
         result_lines: List[str] = []
-        tool_idx = 0
-        for msg in safe_chain:
-            if msg.get("role") == "tool":
-                tool_idx += 1
-                tc_id = msg.get("tool_call_id", "")
-                call_sig = call_map.get(tc_id, f"tool#{tool_idx}")
-                result = result_preview(
-                    call_map.get(tc_id, ""), msg.get("content") or "",
-                )
-                result_lines.append(f"  #{tool_idx} {call_sig} → {result}")
+        for index, msg in enumerate(safe_chain):
+            if msg.get("role") != "tool":
+                continue
+            tool_idx = len(result_lines) + 1
+            call_sig = _call_preview(functions[index]) if index in functions else f"tool#{tool_idx}"
+            result = result_preview(call_sig, msg.get("content") or "")
+            result_lines.append(f"  #{tool_idx} {call_sig} → {result}")
 
         if result_lines:
             # 总量截断：多轮长会话的工具摘要可能上万字符，保头保尾 + 中间省略

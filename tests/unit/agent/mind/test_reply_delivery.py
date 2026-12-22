@@ -15,6 +15,26 @@ from core.conversation_scope import bind_scope, reset_scope
 _SCOPE = "user_qq:1"
 
 
+def test_missing_send_does_not_reuse_a_previous_confirmation():
+    from types import SimpleNamespace
+
+    from agent.llm import ToolCall
+    from agent.mind.execution.reply_delivery import batch_deliveries_confirmed, observe_send_results
+
+    call = ToolCall(id="tc_0", name="send_message", arguments="{}")
+    request = {"role": "assistant", "tool_calls": [{"id": call.id, "function": {"name": call.name}}]}
+    receipt = {"role": "tool", "tool_call_id": call.id, "content": json.dumps({
+        "success": True, "delivery": delivery_tags("channel", "sent", _SCOPE),
+    })}
+    ctx = SimpleNamespace(tool_chain=[request, receipt, request], current_scope=_SCOPE)
+    state = SimpleNamespace(auto_reply_blocked=False, reply_delivery_status="")
+    assert not batch_deliveries_confirmed(ctx, [call])
+    observe_send_results(ctx, state, [call])
+    assert not state.auto_reply_blocked
+    ctx.tool_chain.extend([receipt, {"role": "user", "content": "image"}])
+    assert batch_deliveries_confirmed(ctx, [call])
+
+
 @pytest.fixture
 def sender(monkeypatch):
     """隔离原生审核；投递编排用例默认获得明确允许的回执。"""

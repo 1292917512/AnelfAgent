@@ -32,6 +32,17 @@ def _chain(pairs: int, tool_name: str = "read_file", content_len: int = 500) -> 
 
 
 class TestMicrocompact:
+    def test_reused_id_preserves_writes_and_labels_each_result_by_its_own_call(self):
+        c = _compressor(microcompact_chain_threshold=4, microcompact_keep_recent=1, tool_result_fold_keep=1)
+        chain = _chain(1, "write_file") + _chain(1) + _chain(1)
+        chain[1]["content"] = "committed " * 40
+        assert "[工具结果] write_file: committed" in c._render_for_summary(chain)
+        assert "write_file: committed" in c._fold_tail_tool_results(chain)[1]["content"]
+        assert c.microcompact(chain) == 1
+        assert chain[1]["content"] == "committed " * 40
+        assert chain[3]["content"] == c._MICROCOMPACT_PLACEHOLDER
+        assert chain[5]["content"] == "x" * 500
+
     def test_old_readonly_results_cleared(self):
         c = _compressor(microcompact_chain_threshold=10, microcompact_keep_recent=2)
         chain = _chain(6)  # 12 条消息

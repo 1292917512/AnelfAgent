@@ -73,6 +73,22 @@ async def test_parallel_calls_are_correlated_and_duration_is_wall_time(diagnosti
     assert not result["active_steps"]
 
 
+async def test_reused_tool_id_and_late_receipt_are_bound_to_their_iteration(diagnostics):
+    async with activity_scope("same-call", "reflect:test"):
+        first = {"tool_id": "tc_0", "iteration": 0, "tool_name": "first"}
+        second = {"tool_id": "tc_0", "iteration": 1, "tool_name": "second"}
+        await event_bus.emit("thinking_tool_start", first)
+        await event_bus.emit("thinking_tool_start", second)
+        await event_bus.emit("thinking_tool_end", {**second, "success": True, "result": "ok"})
+        await event_bus.emit("thinking_tool_end", {**first, "success": False, "error": "late"})
+        await event_bus.emit("thinking_tool_end", {**first, "iteration": 2, "tool_name": "third", "success": False})
+    steps = diagnostics.snapshot()["runs"][0]["steps"]
+    assert [(step["name"], step["status"]) for step in steps] == [
+        ("first", "failed"), ("second", "completed"), ("third", "failed"),
+    ]
+    assert len({step["id"] for step in steps}) == 3
+
+
 async def test_nested_and_concurrent_scopes_do_not_mix(diagnostics):
     async def run(turn, scope):
         with tool_request(scope=scope):

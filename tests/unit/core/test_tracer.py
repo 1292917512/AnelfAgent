@@ -49,6 +49,19 @@ async def test_span_terminal_state_and_original_exception(tracer, error, status)
     assert node.duration_ms >= 0
 
 
+async def test_reused_provider_id_cannot_complete_another_tool_node(tracer):
+    first = {"tool_id": "tc_0", "iteration": 0, "tool_name": "first"}
+    second = {"tool_id": "tc_0", "iteration": 1, "tool_name": "second"}
+    async with thinking_session({}):
+        await event_bus.emit("thinking_tool_start", first)
+        await event_bus.emit("thinking_tool_start", second)
+        await event_bus.emit("thinking_tool_end", {**second, "success": True})
+        await event_bus.emit("thinking_tool_end", {**first, "success": False})
+    tools = [node for node in _only_session(tracer).nodes if node.type == NodeType.TOOL_CALL]
+    assert [node.status for node in tools] == [NodeStatus.ERROR, NodeStatus.COMPLETED]
+    assert tools[0].id != tools[1].id
+
+
 async def test_cancelled_tool_is_not_shown_as_completed_or_failed(tracer):
     async with thinking_session({"scope": "user_qq:1"}):
         await event_bus.emit("thinking_tool_start", {"tool_id": "cancelled", "tool_name": "inspect"})

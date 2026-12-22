@@ -134,6 +134,9 @@ bootstrap 不重复维护这些声明的导入清单。
 `RoundOutcome`。`loop` 只编排阶段：中断检查、工具目录刷新、`round_context` 准备、`model` 调用、
 输出恢复与安全检查，再分发到 `text_round` / `tool_round` / `completion`。
 `tool_execution` 负责批次权限、并发和中断，`result_pipeline` 负责回执处理，`reply_delivery` 负责投递事实。
+工具调用 ID 只在一次模型响应内配对。`agent/context/tool_pairing.py` 为发送、压缩和工作回执提供
+同批结果，允许后续响应复用原始 ID。执行步骤用 `core.activity.tool_step_id` 区分轮次，
+工具开始和结束事件携带同一个 `iteration`，迟到的回执仍归发起轮次。
 主回复的串行工具在审批放行后先提交派发记录，取得行号后执行，回执更新同一行。
 恢复时需核对仅有派发意图或受理回执的操作。初始历史与轮内并入均以会话行号绑定入站图片，
 只取当前快照范围内的附件。

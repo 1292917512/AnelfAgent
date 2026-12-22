@@ -12,6 +12,7 @@ import time
 from typing import Any, Callable
 
 from agent.mind.background.tasks import BackgroundTaskRegistry
+from core.activity import tool_step_id
 
 
 class DelegationProgress:
@@ -70,7 +71,7 @@ class DelegationProgress:
             self.model_calls += 1
             self.phase, self.operation = "model", str(payload.get("model", ""))
         elif kind in ("tool_start", "tool_end"):
-            tool_id = str(payload.get("tool_id", ""))
+            tool_id = tool_step_id(payload)
             tool = str(payload.get("tool_name", ""))
             if kind == "tool_start":
                 self.tool_calls += 1
@@ -80,7 +81,7 @@ class DelegationProgress:
             self.phase = "tool" if self._tools else "processing"
             self.operation = ", ".join(self._tools.values())[:200]
             if self.registry is not None:
-                keys = ("tool_id", "tool_name", "arguments", "result", "error", "success",
+                keys = ("tool_id", "iteration", "tool_name", "arguments", "result", "error", "success",
                         "cancelled", "duration_ms", "arguments_truncated", "result_truncated")
                 self.registry.record_evidence(self.task_id, kind, **{key: payload[key] for key in keys if key in payload})
         elif kind == "llm_end":

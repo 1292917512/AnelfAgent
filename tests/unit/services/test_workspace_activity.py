@@ -465,6 +465,22 @@ async def test_slow_subscriber_receives_latest_completion_and_independent_runs(a
         realtime_hub.unsubscribe(sub)
 
 
+async def test_tool_id_reuse_keeps_prior_results_and_stream_identity(activity):
+    service, _ = activity
+    async with activity_scope("reuse", "reflect:test"):
+        for name in ("write_file", "read_file", "denied"):
+            await event_bus.emit("thinking_llm_start", {"model": "local"})
+            call = {"tool_id": "tc_0", "tool_name": name}
+            if name != "denied":
+                await event_bus.emit("thinking_tool_start", call)
+            await event_bus.emit("thinking_tool_end", {**call, "success": name != "denied", "result": name})
+    tools = [entry for entry in service.get_run("reuse")["entries"] if entry["kind"] == "tool"]
+    assert [(t["name"], t.get("result"), t["status"]) for t in tools] == [
+        ("write_file", "write_file", "done"), ("read_file", "read_file", "done"), ("denied", "denied", "error"),
+    ]
+    assert len({t["id"] for t in tools}) == 3
+
+
 async def test_fallback_reset_only_replaces_current_generation(activity):
     service, _ = activity
     async with activity_scope("run", "user_webui:web_user#chat1"):

@@ -8,7 +8,7 @@ import uuid
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Iterator, Literal, TypedDict
+from typing import Any, AsyncIterator, Iterator, Literal, TypedDict
 
 from core.event_bus import event_bus
 from core.log import current_log_actor
@@ -25,6 +25,11 @@ ACTIVITY_TEXT_LIMIT = 16000
 current_activity_id: ContextVar[str] = ContextVar("activity_id", default="")
 activity_ancestors: ContextVar[tuple[str, ...]] = ContextVar("activity_ancestors", default=())
 current_activity_owner: ContextVar[dict[str, str] | None] = ContextVar("activity_owner", default=None)
+
+
+def tool_step_id(payload: dict[str, Any], generation: int = 0) -> str:
+    """工具 ID 仅在一次模型响应内唯一，展示步骤还需区分执行轮次。"""
+    return f'tool:{payload.get("iteration", generation)}:{payload.get("tool_id", "")}'
 
 
 class ActivityInitiator(TypedDict):

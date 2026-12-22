@@ -183,6 +183,21 @@ class TestCollapseDupHints:
 
 
 class TestExecutionSummaryCap:
+    def test_idless_provider_receipts_keep_their_own_arguments_and_outcomes(self) -> None:
+        from agent.llm.response_parsing import _parse_tool_calls
+        from agent.mind.execution.reply_finalize import _execution_facts
+
+        chain = []
+        for name, path, result in [("write_file", "a", "saved"), ("read_file", "b", '{"error":"missing"}')]:
+            call, = _parse_tool_calls([{"name": name, "input": {"path": path}}])
+            chain.append({"role": "assistant", "tool_calls": [call.raw]})
+            chain.append({"role": "tool", "tool_call_id": call.id, "content": result})
+        assert _execution_facts(chain) == [
+            {"name": "write_file", "success": True}, {"name": "read_file", "success": False},
+        ]
+        summary = _build_execution_summary(chain, [])
+        assert "write_file(path=a)" in summary and "read_file(path=b)" in summary
+
     def test_long_args_truncated(self) -> None:
         chain = [
             {

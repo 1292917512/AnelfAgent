@@ -20,6 +20,7 @@ from core.activity import (
     EVENT_ACTIVITY_UPDATE,
     EVENT_BACKGROUND_TASK_UPDATED,
     current_activity_id,
+    tool_step_id,
 )
 from core.event_bus import (
     EVENT_DELEGATION_RESOLVED,
@@ -447,28 +448,34 @@ class WorkspaceActivityService:
                                    "truncated": len(content) > MAX_TEXT or bool(payload.get("reasoning_truncated" if kind == "thinking" else "content_truncated"))})
         self._changed(run)
 
+    def _tool_entry(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
+        """按执行轮次定位调用；派发前被拒绝的工具可能只有终态事件。"""
+        if not payload.get("tool_id") or payload.get("tool_name") == "end_reply":
+            return None
+        key = tool_step_id(payload, run["generation"])
+        entry = next((item for item in reversed(run["entries"]) if item["kind"] == "tool" and item["id"] == key), None)
+        if entry is not None or not payload.get("tool_name"):
+            return entry
+        name = str(payload["tool_name"])
+        arguments = str(payload.get("arguments") or payload.get("arguments_preview", ""))
+        entry = {
+            "id": key, "kind": "tool", "name": name, "owner": tool_presentation_owner(name),
+            "arguments": sanitize_text(arguments)[:MAX_TEXT], "targets": tool_targets(arguments, name),
+            "request_id": str((payload.get("request") or {}).get("request_id", "")),
+            "truncated": bool(payload.get("arguments_truncated")) or len(arguments) > MAX_TEXT, "status": "running",
+        }
+        self._append(run, entry)
+        return entry
+
     async def _tool_start(self, payload: dict[str, Any]) -> None:
         run = self._get(payload)
-        if run is None or not payload.get("tool_id") or not payload.get("tool_name") or payload["tool_name"] == "end_reply":
-            return
-        self._append(run, {"id": str(payload["tool_id"]), "kind": "tool", "name": str(payload["tool_name"]),
-                           "owner": tool_presentation_owner(str(payload["tool_name"])),
-                           "arguments": sanitize_text(str(payload.get("arguments") or payload.get("arguments_preview", "")))[:MAX_TEXT],
-                           "targets": tool_targets(str(payload.get("arguments") or payload.get("arguments_preview", "")), str(payload["tool_name"])),
-                           "request_id": str((payload.get("request") or {}).get("request_id", "")),
-                           "truncated": bool(payload.get("arguments_truncated")) or len(str(payload.get("arguments", ""))) > MAX_TEXT, "status": "running"})
-        self._changed(run)
+        if run is not None and self._tool_entry(run, payload) is not None:
+            self._changed(run)
 
     async def _tool_end(self, payload: dict[str, Any]) -> None:
         run = self._get(payload)
-        if run is None:
+        if run is None or (entry := self._tool_entry(run, payload)) is None:
             return
-        entry = next((item for item in run["entries"] if item["id"] == payload.get("tool_id")), None)
-        if entry is None:
-            await self._tool_start(payload)
-            entry = next((item for item in run["entries"] if item["id"] == payload.get("tool_id")), None)
-            if entry is None:
-                return
         result = sanitize_text(str(payload.get("result") or payload.get("result_preview") or payload.get("error") or ""))
         status = "interrupted" if payload.get("cancelled") else "done" if payload.get("success") else "error"
         entry.update(status=status, result=result[:MAX_TEXT],

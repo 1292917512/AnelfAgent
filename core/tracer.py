@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, AsyncIterator, Dict, List, Optional
 
+from core.activity import tool_step_id
 from core.event_bus import (
     EVENT_ADAPTER_STARTED,
     EVENT_ADAPTER_STOPPED,
@@ -157,7 +158,7 @@ class _SessionFlow:
     """单个会话内的进行中节点配对状态（按会话隔离，并发会话互不干扰）。"""
 
     llm_nodes: Dict[str, str] = field(default_factory=dict)    # model -> node_id
-    tool_nodes: Dict[str, str] = field(default_factory=dict)   # tool_id -> node_id
+    tool_nodes: Dict[str, str] = field(default_factory=dict)
     round_id: Optional[str] = None
     llm_id: Optional[str] = None
     intro_id: Optional[str] = None
@@ -685,12 +686,11 @@ class Tracer:
             )
 
     async def _on_tool_start(self, payload: Dict[str, Any]) -> None:
-        tid = payload.get("tool_id", uuid.uuid4().hex[:8])
-        nid = f"tool_{tid}"
+        nid = f"tool_{uuid.uuid4().hex[:12]}"
         tool_name = payload.get("tool_name", "?")
         flow = self._flow()
         if flow:
-            flow.tool_nodes[tid] = nid
+            flow.tool_nodes[tool_step_id(payload)] = nid
         self._add_node(TraceNode(
             id=nid,
             type=NodeType.TOOL_CALL,
@@ -701,9 +701,8 @@ class Tracer:
         ))
 
     async def _on_tool_end(self, payload: Dict[str, Any]) -> None:
-        tid = payload.get("tool_id", "")
         flow = self._flow()
-        nid = flow.tool_nodes.pop(tid, None) if flow else None
+        nid = flow.tool_nodes.pop(tool_step_id(payload), None) if flow else None
         if nid:
             success = payload.get("success", True)
             status = NodeStatus.WARNING if payload.get("cancelled") else NodeStatus.COMPLETED if success else NodeStatus.ERROR

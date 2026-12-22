@@ -33,6 +33,7 @@ from weakref import WeakValueDictionary
 
 from agent.context.message_schema import is_genuine_user_message
 from agent.context.ports import CompressionHost
+from agent.context.tool_pairing import orphan_tool_call_ids, tool_result_functions
 from core.log import log
 from core.tool_results import extract_error_text
 
@@ -367,18 +368,12 @@ class ContextCompressor:
         ]
         keep = self.config.microcompact_keep_recent
         clearable = tool_msg_indexes[:-keep] if len(tool_msg_indexes) > keep else []
-        # 建立 tool_call_id → 工具名映射（向前找 assistant 的 tool_calls）
-        call_names: Dict[str, str] = {}
-        for m in tool_chain:
-            if m.get("role") == "assistant" and m.get("tool_calls"):
-                for tc in m["tool_calls"]:
-                    if isinstance(tc, dict) and tc.get("id"):
-                        call_names[tc["id"]] = (tc.get("function") or {}).get("name", "")
+        functions = tool_result_functions(tool_chain)
         cleared = 0
         first_index: Optional[int] = None
         for i in clearable:
             msg = tool_chain[i]
-            name = call_names.get(msg.get("tool_call_id", ""), "")
+            name = functions.get(i, {}).get("name", "")
             if name not in self._MICROCOMPACTABLE_TOOLS:
                 continue
             content = msg.get("content")
@@ -925,19 +920,8 @@ class ContextCompressor:
     @staticmethod
     def _find_incomplete_group(messages: List[Dict]) -> Optional[str]:
         """返回首个结果不完整的 tool_call id（全部配对完整则 None）。"""
-        pending: List[str] = []
-        for m in messages:
-            if m.get("tool_calls"):
-                pending.extend(
-                    tcid
-                    for tc in m.get("tool_calls") or []
-                    if isinstance(tc, dict) and (tcid := tc.get("id"))
-                )
-            elif m.get("role") == "tool":
-                tcid = m.get("tool_call_id")
-                if tcid in pending:
-                    pending.remove(tcid)
-        return pending[0] if pending else None
+        missing = orphan_tool_call_ids(messages)
+        return missing[0] if missing else None
 
     @staticmethod
     def _repair_head_orphans(
@@ -1214,21 +1198,15 @@ class ContextCompressor:
         渲染结果经统一出向边界清洗：对话内容可能包含用户粘贴的密钥、
         孤代理字符，直接喂给摘要模型有泄漏与 400 双重风险。
         """
-        # 工具名映射：tool_call_id → 工具名（折叠结果时标注来源）
-        name_map: Dict[str, str] = {}
-        for msg in messages:
-            for tc in msg.get("tool_calls") or []:
-                fn = tc.get("function", {}) if isinstance(tc, dict) else {}
-                name_map[tc.get("id", "")] = fn.get("name", "?")
-
+        functions = tool_result_functions(messages)
         lines: List[str] = []
         seen_tool_outputs: set = set()
-        for msg in messages:
+        for index, msg in enumerate(messages):
             role = msg.get("role", "?")
             content = msg.get("content")
             if role == "tool":
                 lines.append(ContextCompressor._fold_tool_result_line(
-                    name_map.get(msg.get("tool_call_id", ""), "tool"),
+                    functions.get(index, {}).get("name", "tool"),
                     content, seen_tool_outputs,
                 ))
                 continue
@@ -1270,17 +1248,13 @@ class ContextCompressor:
         if len(tool_positions) <= self.config.tool_result_fold_keep:
             return tail
         fold_set = set(tool_positions[: len(tool_positions) - self.config.tool_result_fold_keep])
-        name_map: Dict[str, str] = {}
-        for msg in tail:
-            for tc in msg.get("tool_calls") or []:
-                fn = tc.get("function", {}) if isinstance(tc, dict) else {}
-                name_map[tc.get("id", "")] = fn.get("name", "?")
+        functions = tool_result_functions(tail)
         seen: set = set()
         folded: List[Dict] = []
         for i, msg in enumerate(tail):
             if i in fold_set:
                 line = self._fold_tool_result_line(
-                    name_map.get(msg.get("tool_call_id", ""), "tool"),
+                    functions.get(i, {}).get("name", "tool"),
                     msg.get("content"), seen,
                 )
                 folded.append({**msg, "content": line})

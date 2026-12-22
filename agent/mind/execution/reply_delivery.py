@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from agent.channel.delivery import DeliveryStatus, delivery_tags
 from agent.channel.output_tools import send_text_to_channel
+from agent.context.tool_pairing import latest_tool_results
 from agent.judgment.engine import get_judgment_engine, load_config
 from agent.judgment.evidence import auto_input_budget, conversation_evidence, evidence_json
 from agent.judgment.types import (
@@ -216,7 +217,7 @@ def batch_deliveries_confirmed(ctx: ExecutionContext, calls: list[ToolCall]) -> 
     """同批发送全部有明确送达回执才接受收束；失败、未知和缺失回执保留处理机会。"""
     from agent.mind.tools.core import OUTPUT_TOOL_NAMES
 
-    results = {message.get("tool_call_id"): message for message in ctx.tool_chain if message.get("role") == "tool"}
+    results = latest_tool_results(ctx.tool_chain)
     for call in calls:
         if call.name == "end_reply":
             break
@@ -236,7 +237,7 @@ def observe_send_results(ctx: ExecutionContext, state: RoundState, calls: list[T
     """当前会话的发送尝试抑制重复自动投递；其他会话的回执不改变本会话状态。"""
     from agent.mind.tools.core import OUTPUT_TOOL_NAMES
 
-    results = {message.get("tool_call_id"): message for message in ctx.tool_chain if message.get("role") == "tool"}
+    results = latest_tool_results(ctx.tool_chain)
     for call in calls:
         if call.name == "end_reply":
             break

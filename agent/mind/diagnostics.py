@@ -19,6 +19,7 @@ from core.activity import (
     EVENT_ACTIVITY_STARTED,
     EVENT_ACTIVITY_UPDATE,
     current_activity_id,
+    tool_step_id,
 )
 from core.event_bus import (
     EVENT_THINKING_LLM_END,
@@ -60,6 +61,7 @@ class _Run:
     data: dict[str, Any]
     clock: float
     steps: dict[tuple[str, str], _Step] = field(default_factory=dict)
+    generation: int = 0
 
     def is_active(self) -> bool:
         return self.data["status"] == "running" or any(step.data["status"] in {"running", "queued"} for step in self.steps.values())
@@ -169,7 +171,10 @@ class ExecutionDiagnostics:
 
     async def _model_start(self, payload: dict[str, Any]) -> None:
         run = self._get(payload)
-        if run is not None and payload.get("call_id"):
+        if run is None:
+            return
+        run.generation += 1
+        if payload.get("call_id"):
             step = self._step(run, payload["call_id"], "model", payload.get("model", ""), payload)
             step.data["purpose"] = preview(payload.get("purpose"))
 
@@ -188,16 +193,25 @@ class ExecutionDiagnostics:
             usage={key: usage[key] for key in ("total_input_tokens", "completion_tokens", "cache_read_input_tokens", "cache_observable") if key in usage},
         )
 
-    async def _tool_start(self, payload: dict[str, Any]) -> None:
+    def _tool_step(self, payload: dict[str, Any]) -> _Step | None:
         run = self._get(payload)
-        if run is not None and payload.get("tool_id"):
-            step = self._step(run, payload["tool_id"], "tool", payload.get("tool_name", ""), payload)
-            step.data["arguments"] = preview(payload.get("arguments") or payload.get("arguments_preview"))
-            step.data["truncated"] = bool(payload.get("arguments_truncated")) or len(str(payload.get("arguments") or payload.get("arguments_preview") or "")) > PREVIEW_LIMIT
+        if run is None or not payload.get("tool_id"):
+            return None
+        key = tool_step_id(payload, run.generation)
+        step = run.steps.get(("tool", key))
+        if step is not None or not payload.get("tool_name"):
+            return step
+        step = self._step(run, key, "tool", payload["tool_name"], payload)
+        arguments = str(payload.get("arguments") or payload.get("arguments_preview") or "")
+        step.data["arguments"] = preview(arguments)
+        step.data["truncated"] = bool(payload.get("arguments_truncated")) or len(arguments) > PREVIEW_LIMIT
+        return step
+
+    async def _tool_start(self, payload: dict[str, Any]) -> None:
+        self._tool_step(payload)
 
     async def _tool_end(self, payload: dict[str, Any]) -> None:
-        run = self._get(payload)
-        step = run.steps.get(("tool", payload.get("tool_id", ""))) if run else None
+        step = self._tool_step(payload)
         if step is None:
             return
         result = ("" if step.data["name"] == "get_conversation_diagnostics"

@@ -188,6 +188,37 @@ def _assistant_with_calls(*ids: str) -> dict:
 
 
 class TestPairingRepair:
+    def test_reused_id_never_borrows_a_result_from_another_round(self):
+        from agent.context.message_schema import orphan_tool_call_ids
+
+        receipt = {"role": "tool", "tool_call_id": "tc_0", "content": "second"}
+        messages = [
+            {**receipt, "content": "before any call"},
+            _assistant_with_calls("tc_0"),
+            _assistant_with_calls("tc_0"),
+            {"role": "system", "content": "unrelated notice"},
+            receipt,
+            {**receipt, "content": "duplicate"},
+            _assistant_with_calls("tc_0"),
+        ]
+        assert orphan_tool_call_ids(messages) == ["tc_0", "tc_0"]
+        paired = ensure_tool_result_pairing(messages)
+        assert [msg["role"] for msg in paired] == ["assistant", "tool", "assistant", "tool", "system", "assistant", "tool"]
+        assert paired[3] is receipt
+        assert "中断" in paired[1]["content"] and "中断" in paired[-1]["content"]
+        assert ensure_tool_result_pairing(paired) == paired
+        assert orphan_tool_call_ids(paired) == []
+
+    def test_synthetic_id_does_not_capture_a_real_receipt(self):
+        assistant = _assistant_with_calls("", "tc_synth_1")
+        receipt = {"role": "tool", "tool_call_id": "tc_synth_1", "content": "real"}
+        paired = ensure_tool_result_pairing([assistant, receipt])
+        synthetic, real = paired[0]["tool_calls"]
+        assert synthetic["id"] != real["id"] == "tc_synth_1"
+        assert assistant["tool_calls"][0]["id"] == ""
+        assert {msg["tool_call_id"] for msg in paired[1:]} == {real["id"], synthetic["id"]}
+        assert receipt in paired
+
     def test_missing_result_synthesized(self):
         messages = [
             {"role": "user", "content": "hi"},

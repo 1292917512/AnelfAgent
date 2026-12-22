@@ -13,9 +13,8 @@ from agent.mind.execution.messages import (
 )
 from agent.mind.execution.responses import (
     _END_REPLY_TEXT_RE,
-    _check_tool_results_all_errors,
-    _collect_round_error_briefs,
     _reply_tool_results,
+    _round_failures,
     _strip_think_blocks,
     should_end_reply,
 )
@@ -123,12 +122,10 @@ async def _handle_tool_round(
     except Exception:
         pass
 
-    # 检测本轮工具结果是否全部为错误
-    all_errors = _check_tool_results_all_errors(tool_chain, tool_calls)
-    if all_errors:
+    failures = _round_failures(tool_chain, tool_calls)
+    detail = "; ".join(failures.briefs)
+    if failures.all_failed:
         state.consecutive_tool_errors += 1
-        briefs = _collect_round_error_briefs(tool_chain, tool_calls)
-        detail = "; ".join(briefs) if briefs else "工具返回失败但未提供错误详情"
         log(
             f"本轮工具调用全部失败 (轮次 {state.iteration + 1}, "
             f"连续 {state.consecutive_tool_errors} 轮): {detail}",
@@ -141,8 +138,7 @@ async def _handle_tool_round(
         mind.tool_assembly.record_tool_use(tc.name)
 
     tool_names = ", ".join(tc.name for tc in tool_calls)
-    failures = _collect_round_error_briefs(tool_chain, tool_calls)
-    outcome = "；失败：" + "; ".join(failures) if failures else "；结果见对应工具回执"
+    outcome = "；失败：" + detail if detail else "；结果见对应工具回执"
     execution_steps.append(f"→ 第{state.iteration + 1}轮: 调用工具 [{tool_names}]{outcome}")
 
     if ctx.mode == ThinkMode.REPLY:

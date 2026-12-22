@@ -10,10 +10,11 @@ Model Experience:
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Dict, List
+from typing import TYPE_CHECKING, Dict, List, NamedTuple
 
 from agent.channel.reply_policy import ReplyToolResult
 from agent.context.message_schema import preserve_reasoning_fields
+from agent.context.tool_pairing import latest_tool_results, tool_result_functions
 from agent.mind.execution.state import ExecutionContext, RoundOutcome, RoundState
 from agent.mind.tools.core import END_REPLY_TOOL_NAME
 from core.log import log
@@ -118,70 +119,29 @@ def _detect_token_leak(result: "ChatResult", tool_calls: List["ToolCall"]) -> bo
     return False
 
 
-def _check_tool_results_all_errors(
-        tool_chain: List[Dict],
-        tool_calls: List["ToolCall"],
-) -> bool:
-    """检测最近一批工具调用结果是否全部为错误。
-
-    从 tool_chain 末尾查找与本轮 tool_calls 对应的 role=tool 消息，
-    判断每条结果是否包含 error 关键信号。全部为错误时返回 True。
-    """
-    tc_ids = {tc.id for tc in tool_calls}
-    if not tc_ids:
-        return False
-
-    results: List[str] = []
-    for msg in reversed(tool_chain):
-        if msg.get("role") != "tool":
-            # 已开始收集后遇到非 tool 消息 = 到达轮次边界；
-            # 未开始收集时的尾部非 tool 消息是多模态注入的 user 消息，跳过
-            if results:
-                break
-            continue
-        if msg.get("tool_call_id") in tc_ids:
-            content = msg.get("content", "")
-            results.append(content if isinstance(content, str) else "")
-
-    return bool(results) and all(extract_error_text(result) for result in results)
-
-
 _ERROR_BRIEF_MAX = 150
 
 
-def _collect_round_error_briefs(
-        tool_chain: List[Dict],
-        tool_calls: List["ToolCall"],
-) -> List[str]:
-    """收集本轮失败工具的「工具名: 错误摘要」列表。
+class _RoundFailures(NamedTuple):
+    all_failed: bool
+    briefs: list[str]
 
-    遍历规则与 _check_tool_results_all_errors 一致（跳过尾部多模态注入消息）。
-    摘要按固定长度截断，供日志快速定位错误来源。
-    """
-    tc_ids = {tc.id for tc in tool_calls}
-    if not tc_ids:
-        return []
-    tc_names = {tc.id: tc.name for tc in tool_calls}
 
-    briefs: List[str] = []
-    matched_any = False
-    for msg in reversed(tool_chain):
-        if msg.get("role") != "tool":
-            if matched_any:
-                break
+def _round_failures(tool_chain: list[dict], tool_calls: list["ToolCall"]) -> _RoundFailures:
+    """每条回执只解析一次，计数与失败提示共用本批实际返回的结果。"""
+    results = latest_tool_results(tool_chain)
+    matched = 0
+    briefs: list[str] = []
+    for call in tool_calls:
+        message = results.get(call.id)
+        if message is None:
             continue
-        tc_id = msg.get("tool_call_id")
-        if tc_id not in tc_ids:
-            continue
-        matched_any = True
-        content = msg.get("content", "")
-        err = extract_error_text(content if isinstance(content, str) else "")
-        if err:
-            if len(err) > _ERROR_BRIEF_MAX:
-                err = err[:_ERROR_BRIEF_MAX] + "…"
-            briefs.append(f"{tc_names.get(tc_id, '?')}: {err}")
-    briefs.reverse()  # 恢复调用顺序
-    return briefs
+        matched += 1
+        if error := extract_error_text(message.get("content", "")):
+            if len(error) > _ERROR_BRIEF_MAX:
+                error = error[:_ERROR_BRIEF_MAX] + "…"
+            briefs.append(f"{call.name}: {error}")
+    return _RoundFailures(matched > 0 and len(briefs) == matched, briefs)
 
 
 def _append_assistant_msg(
@@ -210,16 +170,13 @@ def _append_assistant_msg(
 
 def _reply_tool_results(tool_chain: List[Dict]) -> list[ReplyToolResult]:
     """按实际调用 ID 配对已返回事实，不解析模型正文或结束备注。"""
-    names: dict[str, str] = {}
+    functions = tool_result_functions(tool_chain)
     results: list[ReplyToolResult] = []
-    for message in tool_chain:
-        if message.get("role") == "assistant":
-            for call in message.get("tool_calls") or []:
-                names[call.get("id", "")] = call.get("function", {}).get("name", "")
-        elif message.get("role") == "tool":
+    for index, message in enumerate(tool_chain):
+        if index in functions:
             content = message.get("content")
             results.append(ReplyToolResult(
-                names.get(message.get("tool_call_id", ""), ""),
+                functions[index].get("name", ""),
                 parse_tool_result_json(content) if isinstance(content, str) else None,
             ))
     return results

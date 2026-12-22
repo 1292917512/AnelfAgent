@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from agent.mind.background.tasks import BackgroundTaskRegistry
-from core.activity import EVENT_ACTIVITY_FINISHED, EVENT_ACTIVITY_STARTED, current_activity_id
+from core.activity import EVENT_ACTIVITY_FINISHED, EVENT_ACTIVITY_STARTED, current_activity_id, tool_step_id
 from core.event_bus import (
     EVENT_THINKING_LLM_END,
     EVENT_THINKING_LLM_START,
@@ -70,10 +70,10 @@ class HookProgress:
         if current_hook_run.get() is self.run:
             if self._registry is not None:
                 self._registry.record_evidence(self.run.task_id, "tool_start", tool_id=payload.get("tool_id"),
-                                               activity_id=current_activity_id.get(),
+                                               activity_id=current_activity_id.get(), iteration=payload.get("iteration"),
                                                tool=payload.get("tool_name"), arguments=payload.get("arguments"),
                                                truncated=payload.get("arguments_truncated", False))
-            self._tools[str(payload.get("tool_id", ""))] = str(payload.get("tool_name", ""))
+            self._tools[tool_step_id(payload)] = str(payload.get("tool_name", ""))
             self.run.tool_calls = (self.run.tool_calls or 0) + 1
             await self.update("tool", str(payload.get("tool_name", "")))
 
@@ -81,13 +81,13 @@ class HookProgress:
         if current_hook_run.get() is self.run:
             if self._registry is not None:
                 self._registry.record_evidence(self.run.task_id, "tool_end", tool_id=payload.get("tool_id"),
-                                               activity_id=current_activity_id.get(),
+                                               activity_id=current_activity_id.get(), iteration=payload.get("iteration"),
                                                tool=payload.get("tool_name"), result=payload.get("result"),
                                                error=payload.get("error"), success=payload.get("success"),
                                                cancelled=bool(payload.get("cancelled")),
                                                duration_ms=payload.get("duration_ms"),
                                                truncated=payload.get("result_truncated", False))
-            self._tools.pop(str(payload.get("tool_id", "")), None)
+            self._tools.pop(tool_step_id(payload), None)
             await self.update("tool" if self._tools else "processing", next(iter(self._tools.values()), ""))
 
     async def delta(self, payload: dict[str, Any]) -> None:

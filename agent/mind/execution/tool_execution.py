@@ -439,7 +439,7 @@ async def execute_tool_calls(
             batch_msgs[-1]["_sensitive_result"] = True
         if tc.id in blocked_results or process_failed:
             await event_bus.emit(EVENT_THINKING_TOOL_END, {
-                "tool_id": tc.id, "tool_name": tc.name, "arguments": tc.arguments or "",
+                "tool_id": tc.id, "tool_name": tc.name, "arguments": tc.arguments or "", "iteration": iteration,
                 "result": final_output, "success": False, "duration_ms": 0,
             })
         # 多模态工具结果：候选图片注入上下文，让视觉模型直接看到
@@ -595,7 +595,7 @@ async def execute_one_tool(
     mind.set_phase(MindPhase.TOOL_EXECUTING)
     tool_scope = getattr(anything, "entity_scope", "") if anything is not None else ""
     identity = {"actor": current_log_actor(), "request": request_trace(),
-                "scope": tool_scope, "tool_name": tc.name, "tool_id": tc.id}
+                "scope": tool_scope, "tool_name": tc.name, "tool_id": tc.id, "iteration": iteration}
     entity = EntityRegistry.get(tc.name)
     sensitive_result = entity is not None and entity.meta.get("sensitive_result") is True
     await event_bus.emit(EVENT_TOOL_EXECUTED, {"tool": tc.name, "iteration": iteration})
@@ -604,7 +604,6 @@ async def execute_one_tool(
         "arguments_preview": tc.arguments[:300] if tc.arguments else "",
         "arguments": (tc.arguments or "")[:ACTIVITY_TEXT_LIMIT],
         "arguments_truncated": len(tc.arguments or "") > ACTIVITY_TEXT_LIMIT,
-        "iteration": iteration,
     })
     log(f"执行工具: {tc.name}", tag="思维")
 

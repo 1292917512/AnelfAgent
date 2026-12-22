@@ -1,4 +1,4 @@
-"""工具结果全错判定（think_loop._check_tool_results_all_errors）单元测试。
+"""工具结果判定与失败摘要。
 
 重点覆盖加工管线附加文本（威胁扫描前缀 / 守卫警告后缀）破坏整体
 json.loads 时，宽松解析仍能识别错误结果，避免连续错误计数被误清零。
@@ -19,7 +19,7 @@ from agent.judgment.engine import JudgmentConfig
 from agent.judgment.types import ChoiceAnswer, JudgmentReport, JudgmentSource
 from agent.llm.types import ToolCall
 from agent.mind.execution import tool_recovery
-from agent.mind.execution.responses import _check_tool_results_all_errors, _collect_round_error_briefs
+from agent.mind.execution.responses import _round_failures
 from agent.mind.execution.state import ThinkMode
 from core.config import ConfigManager
 from core.tool_results import parse_tool_result_json
@@ -84,7 +84,7 @@ class TestParseToolResultJson:
     ])
     def test_json_inside_plain_text_is_not_a_failed_receipt(self, text: str) -> None:
         assert parse_tool_result_json(text) is None
-        assert not _check_tool_results_all_errors(_chain(text), _calls(1))
+        assert not _round_failures(_chain(text), _calls(1)).all_failed
 
     def test_json_array(self) -> None:
         assert parse_tool_result_json("[1, 2]") == [1, 2]
@@ -93,31 +93,31 @@ class TestParseToolResultJson:
 class TestCheckToolResultsAllErrors:
     def test_all_error_dicts(self) -> None:
         chain = _chain('{"error": "a"}', '{"success": false}')
-        assert _check_tool_results_all_errors(chain, _calls(2)) is True
+        assert _round_failures(chain, _calls(2)).all_failed is True
 
     def test_guardrail_suffix_still_counts_as_error(self) -> None:
         """守卫 warn 追加的指引文本不应把真错误误判为成功。"""
         chain = _chain('{"error": "a"}\n\n[工具守卫警告: 请勿重复]')
-        assert _check_tool_results_all_errors(chain, _calls(1)) is True
+        assert _round_failures(chain, _calls(1)).all_failed is True
 
     def test_threat_prefix_still_counts_as_error(self) -> None:
         chain = _chain('[安全警告] 不可信数据。\n{"error": "a"}')
-        assert _check_tool_results_all_errors(chain, _calls(1)) is True
+        assert _round_failures(chain, _calls(1)).all_failed is True
 
     def test_any_success_resets(self) -> None:
         chain = _chain('{"error": "a"}', '{"success": true}')
-        assert _check_tool_results_all_errors(chain, _calls(2)) is False
+        assert _round_failures(chain, _calls(2)).all_failed is False
 
     def test_plain_text_counts_as_non_error(self) -> None:
         chain = _chain("工具返回的纯文本结果")
-        assert _check_tool_results_all_errors(chain, _calls(1)) is False
+        assert _round_failures(chain, _calls(1)).all_failed is False
 
     def test_empty_calls(self) -> None:
-        assert _check_tool_results_all_errors(_chain('{"error": "a"}'), []) is False
+        assert _round_failures(_chain('{"error": "a"}'), []).all_failed is False
 
     def test_results_collected_via_json_dumps(self) -> None:
         chain = _chain(json.dumps({"error": "x"}, ensure_ascii=False))
-        assert _check_tool_results_all_errors(chain, _calls(1)) is True
+        assert _round_failures(chain, _calls(1)).all_failed is True
 
 
 def _named_calls(*names: str) -> list[ToolCall]:
@@ -128,12 +128,12 @@ def _named_calls(*names: str) -> list[ToolCall]:
 class TestCollectRoundErrorBriefs:
     def test_briefs_with_tool_names_in_call_order(self) -> None:
         chain = _chain('{"error": "a"}', '{"error": "b"}')
-        briefs = _collect_round_error_briefs(chain, _named_calls("alpha", "beta"))
+        briefs = _round_failures(chain, _named_calls("alpha", "beta")).briefs
         assert briefs == ["alpha: a", "beta: b"]
 
     def test_success_false_without_error_key(self) -> None:
         chain = _chain('{"success": false}')
-        briefs = _collect_round_error_briefs(chain, _named_calls("alpha"))
+        briefs = _round_failures(chain, _named_calls("alpha")).briefs
         assert briefs == ["alpha: 工具返回失败但未提供错误详情"]
 
     def test_ok_false_extracts_stderr(self) -> None:
@@ -142,12 +142,12 @@ class TestCollectRoundErrorBriefs:
             {"ok": False, "stdout": "", "stderr": "Connection closed by 127.0.0.1 port 7897"},
             ensure_ascii=False,
         ))
-        briefs = _collect_round_error_briefs(chain, _named_calls("run_shell_command"))
+        briefs = _round_failures(chain, _named_calls("run_shell_command")).briefs
         assert briefs == ["run_shell_command: Connection closed by 127.0.0.1 port 7897"]
 
     def test_long_error_truncated(self) -> None:
         chain = _chain(json.dumps({"error": "x" * 300}, ensure_ascii=False))
-        briefs = _collect_round_error_briefs(chain, _named_calls("alpha"))
+        briefs = _round_failures(chain, _named_calls("alpha")).briefs
         assert len(briefs) == 1
         assert briefs[0] == f"alpha: {'x' * 150}…"
 
@@ -155,8 +155,8 @@ class TestCollectRoundErrorBriefs:
         chain = _chain(json.dumps({"ok": False, "exit_code": 1,
                                    "stdout": "NO_SUDO\n/mihomo", "stderr": ""}))
         calls = _named_calls("ssh_exec")
-        assert _check_tool_results_all_errors(chain, calls) is True
-        assert _collect_round_error_briefs(chain, calls) == [
+        assert _round_failures(chain, calls).all_failed is True
+        assert _round_failures(chain, calls).briefs == [
             "ssh_exec: 命令退出码 1；stdout: NO_SUDO /mihomo",
         ]
 
@@ -164,7 +164,7 @@ class TestCollectRoundErrorBriefs:
         """尾部多模态注入的 user 消息不影响收集（与全错判定遍历规则一致）。"""
         chain = _chain('{"error": "a"}')
         chain.append({"role": "user", "content": "图片注入"})
-        briefs = _collect_round_error_briefs(chain, _named_calls("alpha"))
+        briefs = _round_failures(chain, _named_calls("alpha")).briefs
         assert briefs == ["alpha: a"]
 
     def test_round_boundary_stops_collection(self) -> None:
@@ -176,16 +176,16 @@ class TestCollectRoundErrorBriefs:
         ]
         calls = [ToolCall(id="tc0", name="alpha", arguments="{}"),
                  ToolCall(id="old0", name="beta", arguments="{}")]
-        briefs = _collect_round_error_briefs(chain, calls)
+        briefs = _round_failures(chain, calls).briefs
         assert briefs == ["alpha: a"]
 
     def test_successful_result_not_in_briefs(self) -> None:
         chain = _chain('{"error": "a"}', '{"success": true}')
-        briefs = _collect_round_error_briefs(chain, _named_calls("alpha", "beta"))
+        briefs = _round_failures(chain, _named_calls("alpha", "beta")).briefs
         assert briefs == ["alpha: a"]
 
     def test_empty_calls(self) -> None:
-        assert _collect_round_error_briefs(_chain('{"error": "a"}'), []) == []
+        assert _round_failures(_chain('{"error": "a"}'), []).briefs == []
 
 
 @pytest.fixture
