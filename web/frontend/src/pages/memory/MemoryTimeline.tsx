@@ -9,8 +9,9 @@ export const MemoryTimeline = memo(function MemoryTimeline({ memoryId = 0 }: { m
   const { t } = useTranslation("memory");
   const query = useInfiniteQuery({
     queryKey: ["memoryTimeline", memoryId], initialPageParam: 0,
-    queryFn: ({ pageParam }) => memoryApi.timeline(memoryId, pageParam).then(r => r.data),
+    queryFn: ({ pageParam, signal }) => memoryApi.timeline(memoryId, pageParam, signal).then(r => r.data),
     getNextPageParam: page => page.next_cursor ?? undefined,
+    throwOnError: false,
   });
   const items = query.data?.pages.flatMap(page => page.items) ?? [];
   return <Card title={t("memoryTimeline")} subtitle={t("memoryTimelineHint", { days: query.data?.pages[0]?.retention_days ?? 30 })}

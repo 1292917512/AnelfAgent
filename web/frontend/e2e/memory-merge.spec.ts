@@ -3,6 +3,9 @@ import { expect, test } from "./fixtures";
 test("merging memories keeps the draft and requires review of changed sources", async ({ page }, info) => {
   let current = 1;
   let attempts = 0;
+  await page.route("**/api/memory/timeline?*", route => route.fulfill({
+    status: 503, json: { detail: "Timeline unavailable" },
+  }));
   await page.route("**/api/memory/ltm/paginated?*", route => route.fulfill({ json: { pages: 1, total: 3, items: [
     { id: 1, type: "semantic", content: current === 1 ? "Delivery on Friday" : "Delivery on Monday", version: current },
     { id: 2, type: "permanent", content: "Keep this record", version: 1, merge_blocked: true },
@@ -42,6 +45,7 @@ test("merging memories keeps the draft and requires review of changed sources", 
   const submit = page.getByRole("button", { name: "Merge", exact: true });
   await draft.fill("Blue cover on Friday");
   await submit.click();
+  await expect(page.getByRole("alert").filter({ hasText: "Timeline unavailable" })).toBeVisible();
   await expect(page.getByText("Delivery on Monday")).toBeVisible();
   await expect(draft).toHaveValue("Blue cover on Friday");
   await expect(submit).toBeDisabled();
@@ -49,7 +53,7 @@ test("merging memories keeps the draft and requires review of changed sources", 
   await page.getByRole("button", { name: "Use version 2" }).click();
   await draft.fill("Blue cover on Monday");
   await submit.click();
-  await expect(page.getByRole("alert")).toContainText("Merge incomplete");
+  await expect(page.getByRole("alert").filter({ hasText: "Merge incomplete" })).toBeVisible();
   await expect(draft).toHaveValue("Blue cover on Monday");
   await expect(select(8)).toBeChecked();
   await submit.click();

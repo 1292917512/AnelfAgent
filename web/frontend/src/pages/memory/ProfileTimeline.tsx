@@ -13,7 +13,9 @@ function OperationDetail({ id }: { id: string }) {
   const { t } = useTranslation("memory");
   const [view, setView] = useState("diff");
   const { data, isPending, error } = useQuery({
-    queryKey: ["profileOperation", id], queryFn: () => memoryApi.entities.operation(id).then(r => r.data),
+    queryKey: ["profileOperation", id],
+    queryFn: ({ signal }) => memoryApi.entities.operation(id, signal).then(r => r.data),
+    throwOnError: false,
   });
   if (isPending) return <p>{t("common:loading")}</p>;
   if (error) return <p role="alert">{apiErrorMessage(error, t("timelineLoadFailed"))}</p>;
@@ -65,8 +67,9 @@ export function ProfileTimeline({ scopeType = "", scopeId = "" }: { scopeType?: 
   const { t } = useTranslation("memory");
   const query = useInfiniteQuery({
     queryKey: ["profileTimeline", scopeType, scopeId], initialPageParam: 0,
-    queryFn: ({ pageParam }) => memoryApi.entities.timeline(scopeType, scopeId, pageParam).then(r => r.data),
+    queryFn: ({ pageParam, signal }) => memoryApi.entities.timeline(scopeType, scopeId, pageParam, signal).then(r => r.data),
     getNextPageParam: page => page.next_cursor ?? undefined,
+    throwOnError: false,
   });
   const items = query.data?.pages.flatMap(page => page.items) ?? [];
   return <Card title={t("profileTimeline")} subtitle={t("profileTimelineHint")} actions={

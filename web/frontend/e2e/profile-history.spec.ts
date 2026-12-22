@@ -4,10 +4,14 @@ test("profile edits preserve drafts on conflict and expose recoverable history",
   const profile = { scope_type: "agent", scope_id: "self", personality: "Existing profile", revision: "r1", conv_num: 1200, conv_update_num: 17, updated_ts_ns: 123 };
   const operation = { id: 1, operation_id: "operation-1", scope_type: "agent", scope_id: "self", action: "update", actor: "reflection_promote", reason: "Verified evidence", source_memory_id: 42, created_at: 1700000000, synced: false, error: "Temporary sync failure" };
   let submitted: unknown;
+  let historyOnline = false;
   await page.route("**/api/memory/entities**", async route => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith("/aliases")) return route.fulfill({ json: [] });
-    if (url.pathname.endsWith("/timeline")) return route.fulfill({ json: { items: [operation], next_cursor: null } });
+    if (url.pathname.endsWith("/timeline")) {
+      if (!historyOnline) return route.fulfill({ status: 503, json: { detail: "Profile timeline offline" } });
+      return route.fulfill({ json: { items: [operation], next_cursor: null } });
+    }
     if (url.pathname.endsWith("/sync")) {
       operation.synced = true; operation.error = "";
       return route.fulfill({ json: { revision: "r2", changed: false, synced: true } });
@@ -24,6 +28,11 @@ test("profile edits preserve drafts on conflict and expose recoverable history",
   await page.getByRole("button", { name: /self \(agent\)/ }).click();
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   await page.getByRole("textbox", { name: "Entity Profiles", exact: true }).fill("My careful draft");
+  await expect(page.getByText("Profile timeline offline", { exact: true })).toBeVisible();
+  historyOnline = true;
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Retry sync", exact: true })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Entity Profiles", exact: true })).toHaveValue("My careful draft");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("alert").filter({ hasText: "Profile changed" })).toBeVisible();
   await expect(page.getByRole("textbox", { name: "Entity Profiles", exact: true })).toHaveValue("My careful draft");

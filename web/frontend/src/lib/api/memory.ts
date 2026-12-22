@@ -119,9 +119,12 @@ export const memoryApi = {
       api.put<ProfileWriteResult>("/memory/entities", { scope_type: scopeType, scope_id: scopeId, personality, revision }, { errorFeedback: "local" }),
     delete: (scopeType: string, scopeId: string, revision: string) =>
       api.post<ProfileWriteResult>("/memory/entities/delete", { scope_type: scopeType, scope_id: scopeId, revision }, { errorFeedback: "local" }),
-    timeline: (scopeType = "", scopeId = "", beforeId = 0) =>
-      api.get<OperationPage<ProfileOperation>>("/memory/entities/timeline", { params: { scope_type: scopeType, scope_id: scopeId, before_id: beforeId } }),
-    operation: (id: string) => api.get<ProfileOperationDetail>(`/memory/entities/operations/${encodeURIComponent(id)}`),
+    timeline: (scopeType = "", scopeId = "", beforeId = 0, signal?: AbortSignal) =>
+      api.get<OperationPage<ProfileOperation>>("/memory/entities/timeline", {
+        params: { scope_type: scopeType, scope_id: scopeId, before_id: beforeId }, signal,
+      }),
+    operation: (id: string, signal?: AbortSignal) =>
+      api.get<ProfileOperationDetail>(`/memory/entities/operations/${encodeURIComponent(id)}`, { signal }),
     sync: (id: string) => api.post<ProfileWriteResult>(`/memory/entities/operations/${encodeURIComponent(id)}/sync`, null, { errorFeedback: "local" }),
     aliases: () => api.get<EntityAlias[]>("/memory/entities/aliases"),
     link: (srcType: string, srcId: string, tgtType: string, tgtId: string) =>
@@ -132,8 +135,8 @@ export const memoryApi = {
     unlink: (scopeType: string, scopeId: string) =>
       api.post("/memory/entities/unlink", { scope_type: scopeType, scope_id: scopeId }),
   },
-  timeline: (memoryId: string | number = 0, beforeId = 0) => api.get<OperationPage<MemoryOperation>>("/memory/timeline", {
-    params: { memory_id: memoryId, before_id: beforeId },
+  timeline: (memoryId: string | number = 0, beforeId = 0, signal?: AbortSignal) => api.get<OperationPage<MemoryOperation>>("/memory/timeline", {
+    params: { memory_id: memoryId, before_id: beforeId }, signal,
   }),
   notes: {
     read: () => api.get<NoteSnapshot & { path: string }>("/memory/notes"),
