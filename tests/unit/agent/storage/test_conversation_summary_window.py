@@ -9,12 +9,14 @@ from __future__ import annotations
 import asyncio
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from agent.storage import conversation_fold
 from agent.storage.conversation_fold import ConversationFolder
 from agent.storage.data_center import ConversationData
+from agent.storage.sqlite_backend import SqliteBackend
 from agent.storage.storage_router import StorageDomain, StorageRouter
 
 # 测试窗口参数：M=6，x=2（折叠周期 4 条）
@@ -384,3 +386,79 @@ class TestFoldHysteresis:
         await _append(conv_data, ["mx"], start_ts=time.time_ns() + 1000)
         await conv_data.get_conversation_record_by_everything(_anything())
         assert len(scheduled) == 1
+
+
+@pytest.mark.parametrize("times", [(1, 1, 1, 1), (4, 1, 2, 3)], ids=["same-time", "late-arrival"])
+async def test_fold_covers_exactly_the_selected_rows(
+    sqlite: SqliteBackend, monkeypatch: pytest.MonkeyPatch, times: tuple[int, ...],
+) -> None:
+    """4 条中折叠 3 条，检查折叠材料和剩余窗口两边的并集。"""
+
+    msg = _anything()
+    data = ConversationData(StorageRouter(sqlite=sqlite), max_size=3)
+    monkeypatch.setattr(conversation_fold, "fold_hysteresis", lambda: 1)
+    monkeypatch.setattr(conversation_fold, "raw_min_messages", lambda: 1)
+    kind, sid = msg.scope_type, msg.scope_id
+    rows = {f"EXAMPLE_{n}" for n in range(len(times))}
+    for n, ts in enumerate(times):
+        await sqlite.insert_conversation(scope_type=kind, scope_id=sid, role="assistant",
+                                     ts_ns=1_700_000_000_000_000_000 + ts, content=f"EXAMPLE_{n}")
+    folder = conversation_fold.ConversationFolder()
+    summarize = AsyncMock(return_value="已归纳三条")
+    monkeypatch.setattr(folder, "_resolve_summarizer", AsyncMock(return_value=summarize))
+    await folder._fold_locked(data, kind, sid, [(kind, sid)], {}, {})
+    await folder.aclose()
+    assert summarize.await_count == 1
+    folded = {text for text in rows if text in summarize.await_args.args[0]}
+    assert len(folded) == 3
+    left = {r["content"] for r in await data.get_conversation_record_by_everything(msg)}
+    assert not folded.intersection(left)
+    assert folded | left == rows, (folded, left)
+
+
+@pytest.mark.parametrize("when", ["after", "inflight"])
+async def test_clear_invalidates_summary(
+    sqlite: SqliteBackend, monkeypatch: pytest.MonkeyPatch, when: str,
+) -> None:
+    """清空会话后，检查完成的旧摘要和仍在计算的候选摘要。"""
+
+    data = ConversationData(StorageRouter(sqlite=sqlite), max_size=3)
+    msg = _anything()
+    kind, sid = msg.scope_type, msg.scope_id
+    monkeypatch.setattr(conversation_fold, "raw_min_messages", lambda: 1)
+    monkeypatch.setattr(conversation_fold, "fold_hysteresis", lambda: 1)
+    for text in ["CLEAR-OLD-ROUTE", "other", "more", "tail"]:
+        await sqlite.insert_conversation(scope_type=kind, scope_id=sid, role="assistant", content=text)
+
+    async def summarize(prompt: str) -> str:
+        assert "CLEAR-OLD-ROUTE" in prompt
+        if when == "inflight":
+            assert await sqlite.clear_conversation(scope_type=kind, scope_id=sid) == 4
+        return "CLEAR-OLD-ROUTE"
+
+    folder = conversation_fold.ConversationFolder()
+    monkeypatch.setattr(folder, "_resolve_summarizer", AsyncMock(return_value=summarize))
+    await folder._fold_locked(data, kind, sid, [(kind, sid)], {}, {})
+    await folder.aclose()
+    if when == "after":
+        assert (await data.get_conversation_summary(msg) or {}).get("summary") == "CLEAR-OLD-ROUTE"
+        assert await sqlite.clear_conversation(scope_type=kind, scope_id=sid) == 4
+    assert await data.get_conversation_record_by_everything(msg) == []
+    assert (await data.get_conversation_summary(msg) or {}).get("summary", "") == ""
+
+
+async def test_late_summary_cannot_replace_newer_watermark(sqlite: SqliteBackend) -> None:
+    async def save(text: str, version: int | None) -> bool:
+        return await sqlite.upsert_conversation_summary(
+            scope_type="user", scope_id="1", summary=text, watermarks={"user:1": 1},
+            folded_count=1, expected_version=version,
+        )
+
+    assert await save("首次", -1)
+    first = await sqlite.get_conversation_summary(scope_type="user", scope_id="1")
+    assert first
+    assert not await save("首次的迟到结果", -1)
+    assert await save("新材料", first["updated_ts_ns"])
+    assert not await save("过期", first["updated_ts_ns"])
+    current = await sqlite.get_conversation_summary(scope_type="user", scope_id="1")
+    assert current and current["summary"] == "新材料"

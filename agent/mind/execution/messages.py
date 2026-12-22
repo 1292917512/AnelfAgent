@@ -65,13 +65,22 @@ async def _fetch_new_messages(
 ) -> list[ConversationRow]:
     """从实时会话窗口读取当前历史快照之后的收发消息与系统事实。"""
     try:
-        return await mind.conversation_data.router.sqlite.fetch_live_conversation(
+        rows = await mind.conversation_data.router.sqlite.fetch_live_conversation(
             scope_type=anything.scope_type, scope_id=anything.scope_id, after_id=since_id, after_ts=since_ts,
             limit=None,
         )
     except Exception as exc:
         log(f"获取新消息失败: {exc}", "DEBUG", tag="思维")
         return []
+
+    from core.activity import current_activity_id
+    turn_id = current_activity_id.get()
+    incoming = frozenset(m["id"] for m in rows if m["role"] == "user")
+    if incoming and turn_id and anything.adapter_key == "webui":
+        cancelled = await mind.conversation_data.router.sqlite.sessions.claim(anything.entity_scope, incoming, turn_id)
+        anything._reply_input_ids |= incoming - cancelled
+        rows = [m for m in rows if m["id"] not in cancelled]
+    return rows
 
 
 def _maybe_reset_guardrail_for_interjection(guardrail, new_msgs: Sequence[Mapping[str, object]]) -> bool:
@@ -101,6 +110,11 @@ async def _merge_new_messages(ctx: ExecutionContext, state: RoundState) -> bool:
     )
     if not merged:
         return False
+    incoming = frozenset(m["id"] for m in merged if m.get("role") == "user" and m.get("id"))
+    if incoming:
+        from agent.memory.access import observe_inputs
+
+        await observe_inputs(ctx.current_scope, incoming)
     receipts = {message["content"] for message in ctx.tool_chain
                 if message.get("_source", {}).get("origin") == "reply_delivery"
                 and isinstance(message.get("content"), str)}
@@ -121,7 +135,7 @@ async def _merge_new_messages(ctx: ExecutionContext, state: RoundState) -> bool:
         log("用户插话，重置工具守卫链", "DEBUG", tag="守卫")
     state.last_merged_ts = max(state.last_merged_ts, max(m["ts_ns"] for m in merged))
     state.last_merged_id = max(state.last_merged_id, max(m.get("id", 0) for m in merged))
-    merged_media = mind.pfc.collect_media(scope=ctx.current_scope)
+    merged_media = mind.pfc.collect_media(scope=ctx.current_scope, through_id=state.last_merged_id)
     with mind.pfc.collect_images(ctx.current_scope, through_id=state.last_merged_id) as merged_images:
         if merged_images:
             ctx.tool_chain = await apply_vision(

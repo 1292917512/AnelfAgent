@@ -160,8 +160,25 @@ class TestThinkLoopChainBreakpoint:
             assert result is None and mind.compressor.metrics.total_compressions == 0
         else:
             assert result and result[1][-1]["content"] == "继续"
-            assert mind.compressor.metrics.total_compressions == 1
+            assert mind.compressor.metrics.total_compressions == 0
+            from agent.mind.execution.compression import _compress_context
+            base, _ = await _compress_context(mind, ctx.base_messages, ctx.tool_chain, "test", prepared=result)
+            assert base is result[0] and mind.compressor.metrics.total_compressions == 1
+            state.prepared.finish("adopted")
         await state.prepared.close()
+        assert mind.compressor.metrics.prepared_adopted == int(not invalidate)
+        assert mind.compressor.metrics.prepared_dropped == ({"changed": 1} if invalidate else {})
+
+    async def test_rehydration_cannot_commit_larger_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from agent.mind.execution import compression
+
+        mind = FakeMind()
+        mind.compressor = ContextCompressor(SimpleNamespace(), CompressionConfig())
+        base, chain = _base(), _read_chain()
+        monkeypatch.setattr(compression, "_rehydrate_recent_files", lambda _: "恢复文件" * 50_000)
+        result = await compression._compress_context(mind, base, chain, "test", prepared=(base, []))
+        assert result == (base, chain)
+        assert mind.compressor.metrics.total_compressions == 0
 
     async def test_deployment_completion_is_dynamic_state_without_changing_conversation(self, monkeypatch, tmp_path):
         from agent.retrieval.deployment import RetrievalDeployment

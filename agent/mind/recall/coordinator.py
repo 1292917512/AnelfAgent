@@ -46,7 +46,11 @@ async def prepare_recollection(
     entity_scope = anything.entity_scope if anything else ""
     current_adapter = getattr(anything, "adapter_key", "") or ""
     from agent.context.inputs import RecollectionInputs
-    from agent.memory.access import effective_mode
+    from agent.memory.access import effective_mode, observe_inputs
+
+    pending = frozenset(m["_source"]["id"] for m in conversation_list if m.get("_source", {}).get("pending"))
+    if pending:
+        await observe_inputs(entity_scope, pending)
 
     inputs = RecollectionInputs(recall_level="off")
     if effective_mode(entity_scope) != "off":

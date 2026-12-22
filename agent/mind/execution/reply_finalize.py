@@ -108,19 +108,27 @@ async def finish_think(
     """
     execution_summary = _build_execution_summary(tool_chain, execution_steps)
     scope = getattr(anything, "entity_scope", "")
+    from agent.channel.delivery import delivered_inputs
+
     input_ids = _settled_inputs(mind, anything, completion)
+    sent = delivered_inputs()
+    interrupted = bool(completion and completion.get("reason") == "interrupted")
     if execution_summary.startswith(_EXEC_SUMMARY_HEADER):
         await mind.conversation_data.append_context(
             anything,
             _compact_summary_for_history(execution_summary), role="system",
             work=WorkReceipt(
                 scope, execution_summary, iterations, input_ids=input_ids,
-                interrupted=bool(completion and completion.get("reason") == "interrupted"),
+                interrupted=interrupted, turn_id=turn_id, delivered=sent,
             ) if scope else None,
         )
     elif scope and input_ids:
-        await mind.conversation_data.router.sqlite.acknowledge_inputs(scope, input_ids)
+        await mind.conversation_data.router.sqlite.acknowledge_inputs(
+            scope, input_ids, turn_id=turn_id, delivered=sent, interrupted=interrupted,
+        )
 
+    if completion is not None:
+        completion["settled_inputs"] = input_ids
     await complete_reply(
         mind, anything, "", iterations,
         error=bool(completion and completion.get("reason") == "failed"),

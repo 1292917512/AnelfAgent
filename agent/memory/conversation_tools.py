@@ -4,8 +4,8 @@
 conversation 表）的 AI 工具面；sqlite 访问与 scope 归一化复用 tools 的
 共享辅助，embedding 经 memory_tools_port 晚绑定获取。
 
-模型主动读取本会话消息时，可在原摘要行看到已核验的工作回执片段。
-最多附两行、每行 800 字节，无新增模型调用。
+模型可按本会话行号回读原文，原摘要行附有已核验的工作回执片段。
+回读消耗一条原文的 token，回执最多附两行、每行 800 字节，无新增模型调用。
 详情只随工具结果返回，原会话历史与缓存前缀沿用原文。
 """
 
@@ -60,16 +60,17 @@ async def list_conversations() -> str:
     group="memory", tags=["core", "heartbeat", "always"], source="mind.memory",
     description=(
         "读取最近对话原话。省略范围读取当前会话（含线程）及已登记的操作摘要。"
-        "查其他会话时用 list_conversations 给出的完整范围。"
+        "用 row_id 核对当前会话的原文。查其他会话时用 list_conversations 给出的完整范围。"
     ),
 )
-async def get_conversation(scope_type: str = "", scope_id: str = "", limit: int = 30) -> str:
+async def get_conversation(scope_type: str = "", scope_id: str = "", limit: int = 30, row_id: int = 0) -> str:
     """获取指定用户或群组的最近对话记录。
 
     Args:
         scope_type: 目标类型 user 或 group，与 scope_id 一起省略时使用当前会话。
         scope_id: 目标完整标识（含可选 #会话后缀），裸 ID 按当前频道解析。
         limit: 最大返回条数，默认 30，最大 100
+        row_id: 当前会话原文行号，省略时按条数读取。
     """
     try:
         sqlite = _get_sqlite()
@@ -82,8 +83,12 @@ async def get_conversation(scope_type: str = "", scope_id: str = "", limit: int 
             return tool_error("缺少完整会话范围", cause=ErrorCause.PARAM, retryable=False,
                               hint="使用 list_conversations 给出的 scope_type 和 scope_id。")
         scope_id = _read_scope_id(scope_type, scope_id)
+        scope = build_entity_scope(scope_type, "", scope_id)
+        if row_id and scope != active_scope:
+            return tool_error("仅可按行号回读当前会话", cause=ErrorCause.PARAM, retryable=False)
         records = await sqlite.fetch_conversation_with_id(
-            scope_type=scope_type, scope_id=scope_id, limit=limit,
+            scope_type=scope_type, scope_id=scope_id, limit=limit, visible_only=True, row_id=row_id,
+            for_memory=scope != active_scope,
         )
         items: list[dict[str, Any]] = []
         for r in records:
@@ -93,7 +98,6 @@ async def get_conversation(scope_type: str = "", scope_id: str = "", limit: int 
                 "content": r["content"],
                 "time": _format_conversation_time(int(r["ts_ns"])),
             })
-        scope = build_entity_scope(scope_type, "", scope_id)
         result: dict[str, Any] = {"scope": f"{scope_type}:{scope_id}", "count": len(items), "messages": items}
         if scope == active_scope:
             await _attach_work_previews(sqlite, scope, items)

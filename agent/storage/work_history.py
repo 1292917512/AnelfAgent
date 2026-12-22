@@ -14,6 +14,8 @@ from enum import StrEnum
 import aiosqlite
 
 from agent.messages import build_scope_id, parse_entity_scope
+from agent.storage.conversation_visibility import VISIBLE_MESSAGE
+from agent.storage.session_state import progress_receipts
 from core.sqlite_utils import required_row
 
 HISTORY_DEPTH = 8
@@ -31,6 +33,8 @@ class WorkReceipt:
     interrupted: bool = False
     checkpoint_ns: int = 0
     input_ids: frozenset[int] = frozenset()
+    turn_id: str = ""
+    delivered: frozenset[int] = frozenset()
 
 
 class WorkCoverage(StrEnum):
@@ -105,7 +109,10 @@ async def consume_checkpoint(db: aiosqlite.Connection, scope: str) -> None:
     await db.execute("DELETE FROM reply_checkpoints WHERE scope_key=?", (scope,))
 
 
-async def acknowledge_inputs(db: aiosqlite.Connection, scope: str, row_ids: frozenset[int]) -> None:
+async def acknowledge_inputs(
+    db: aiosqlite.Connection, scope: str, row_ids: frozenset[int], *, turn_id: str = "",
+    delivered: frozenset[int] = frozenset(), interrupted: bool = False,
+) -> None:
     """只结算本会话实际覆盖的行，相关会话和迟到的消息各自保留。"""
     if not row_ids:
         return
@@ -113,11 +120,16 @@ async def acknowledge_inputs(db: aiosqlite.Connection, scope: str, row_ids: froz
     if not kind:
         return
     scope_id = build_scope_id(adapter, base, "#" + session if session else "")
+    if adapter == "webui" and (turn_id or delivered):
+        await progress_receipts(db, scope, row_ids & delivered, turn_id, "delivered")
+        await progress_receipts(db, scope, row_ids - delivered, turn_id, "interrupted" if interrupted else "completed")
     # NOT INDEXED 保留整数主键查找，避免优化器按 scope 索引扫描整段历史。
     await db.execute(
         "UPDATE conversation_messages NOT INDEXED SET reply_pending=0 "
-        "WHERE scope_type=? AND scope_id=? AND reply_pending=1 AND id IN (SELECT value FROM json_each(?))",
-        (kind, scope_id, json.dumps(list(row_ids))),
+        "WHERE scope_type=? AND scope_id=? AND reply_pending=1 AND id IN (SELECT value FROM json_each(?)) "
+        "AND NOT EXISTS (SELECT 1 FROM chat_receipts c WHERE c.row_id=conversation_messages.id "
+        "AND c.status='running' AND c.turn_id<>? AND ?<>'')",
+        (kind, scope_id, json.dumps(list(row_ids)), turn_id, turn_id),
     )
 
 
@@ -148,9 +160,11 @@ async def attach_receipt(db: aiosqlite.Connection, row_id: int, work: WorkReceip
         kind, adapter, base, session = parse_entity_scope(work.scope)
         sid = build_scope_id(adapter, base, "#" + session if session else "")
         inputs = await db.execute_fetchall(
-            "SELECT id FROM conversation_messages WHERE scope_type=? AND scope_id=? AND role='user' "
-            "AND reply_pending=1 AND memory_excluded=0 AND id IN (SELECT value FROM json_each(?)) ORDER BY id",
-            (kind, sid, json.dumps(sorted(work.input_ids))),
+            "SELECT m.id FROM conversation_messages m WHERE scope_type=? AND scope_id=? AND role='user' "
+            f"AND reply_pending=1 AND memory_excluded=0 AND {VISIBLE_MESSAGE} "
+            "AND NOT EXISTS (SELECT 1 FROM chat_receipts c WHERE c.row_id=m.id AND c.status='running' "
+            "AND c.turn_id<>? AND ?<>'') AND m.id IN (SELECT value FROM json_each(?)) ORDER BY m.id",
+            (kind, sid, work.turn_id, work.turn_id, json.dumps(sorted(work.input_ids))),
         ) if work.input_ids else []
         await db.execute(
             "INSERT INTO reply_work_history(message_row,scope_key,iterations,coverage,summary,input_rows) "
@@ -162,7 +176,8 @@ async def attach_receipt(db: aiosqlite.Connection, row_id: int, work: WorkReceip
                 SELECT message_row FROM reply_work_history WHERE scope_key=? ORDER BY message_row DESC LIMIT -1 OFFSET ?
             )
         """, (work.scope, HISTORY_DEPTH))
-    await acknowledge_inputs(db, work.scope, work.input_ids)
+    await acknowledge_inputs(db, work.scope, work.input_ids, turn_id=work.turn_id,
+                             delivered=work.delivered, interrupted=work.interrupted)
     if work.checkpoint_ns:
         await consume_checkpoint(db, work.scope)
     else:
@@ -186,11 +201,11 @@ async def recent_work(db: aiosqlite.Connection, scope: str, turns: int, *, row_i
     rows = await (await db.execute(f"""
         WITH history AS (
             SELECT id,ts_ns,role,content FROM conversation_messages AS m
-            WHERE scope_type=? AND scope_id=? {condition} ORDER BY ts_ns DESC LIMIT 160
+            WHERE scope_type=? AND scope_id=? AND {VISIBLE_MESSAGE} {condition} ORDER BY ts_ns DESC LIMIT 160
         ), settled AS (
             SELECT m.id,m.ts_ns,w.iterations,w.coverage,w.summary FROM reply_work_history w
             JOIN conversation_messages m ON m.id=w.message_row
-            WHERE w.scope_key=? AND m.scope_type=? AND m.scope_id=? AND m.role='system' {condition}
+            WHERE w.scope_key=? AND m.scope_type=? AND m.scope_id=? AND m.role='system' AND {VISIBLE_MESSAGE} {condition}
         )
         SELECT * FROM settled UNION ALL
         SELECT h.id,h.ts_ns,0,'summary',h.content FROM history h
@@ -211,16 +226,16 @@ async def _dialogue_evidence(
     db: aiosqlite.Connection, kind: str, sid: str, scope: str, parent: int,
 ) -> tuple[str, str]:
     """回查当前仍可见的触发原文和下一轮之前的反馈，先后关系不代表用户已经验收。"""
-    rows = await db.execute_fetchall("""
+    rows = await db.execute_fetchall(f"""
         WITH work AS (SELECT input_rows FROM reply_work_history WHERE message_row=? AND scope_key=?),
         next_work AS (SELECT MIN(message_row) AS boundary FROM reply_work_history WHERE scope_key=? AND message_row>?),
         requests AS (
-            SELECT id,content,0 AS later FROM conversation_messages
-            WHERE scope_type=? AND scope_id=? AND role='user' AND memory_excluded=0
+            SELECT id,content,0 AS later FROM conversation_messages AS m
+            WHERE scope_type=? AND scope_id=? AND role='user' AND memory_excluded=0 AND {VISIBLE_MESSAGE}
               AND id IN (SELECT value FROM json_each((SELECT input_rows FROM work))) ORDER BY id DESC LIMIT 4
         ), replies AS (
-            SELECT id,content,1 AS later FROM conversation_messages
-            WHERE scope_type=? AND scope_id=? AND role='user' AND memory_excluded=0
+            SELECT id,content,1 AS later FROM conversation_messages AS m
+            WHERE scope_type=? AND scope_id=? AND role='user' AND memory_excluded=0 AND {VISIBLE_MESSAGE}
               AND id>? AND id<COALESCE((SELECT boundary FROM next_work), 9223372036854775807)
             ORDER BY id DESC LIMIT 4
         )

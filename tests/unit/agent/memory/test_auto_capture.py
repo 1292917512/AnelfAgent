@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from agent.memory.auto_capture import parse_extraction, should_extract
-from agent.memory.capture_state import CaptureOutcome
+from agent.memory.capture_state import CaptureOutcome, CaptureState
+from agent.memory.memory_store import MemoryStore
+from agent.storage.sqlite_backend import SqliteBackend
 
 
 class TestShouldExtract:
@@ -540,7 +542,7 @@ async def test_capture_yields_after_durable_item_and_foreground_flush_can_resume
     outcome = await pipeline._process_scope(_FakeSqlite(_rows(1)), "user", "qq:123", every_n=5,
                                              idle_seconds=0, now=time.time(), should_yield=lambda: waiting)
     assert outcome is CaptureOutcome.YIELDED
-    assert not pipeline._scope_locks["user:qq:123"].locked()
+    assert not (lock := pipeline._scope_locks.get("user:qq:123")) or not lock.locked()
     state = await pipeline._journal.load("user:qq:123")
     assert state.last_msg_id == 0 and state.batch.next_item == 1 and state.batch.failures == 0
     if restart:
@@ -614,7 +616,7 @@ async def test_foreground_flush_and_new_arrival_during_yield_resume_one_journal(
         nonlocal waiting, flushed
         if not waiting:
             return
-        assert not pipeline._scope_locks["user:arbitrary:shared#window"].locked()
+        assert not (lock := pipeline._scope_locks.get("user:arbitrary:shared#window")) or not lock.locked()
         flushed = True
         assert await pipeline._process_scope(sqlite, "user", "arbitrary:shared#window", every_n=5,
                                                idle_seconds=0, now=time.time()) is CaptureOutcome.COMPLETED
@@ -630,3 +632,50 @@ async def test_foreground_flush_and_new_arrival_during_yield_resume_one_journal(
     assert sorted(e.content for e in await store.list_recent(limit=10)) == ["first fact", "new fact during reply", "second fact"]
     state = await pipeline._journal.load("user:arbitrary:shared#window")
     assert state.batch is None and state.last_msg_id == 2
+
+async def test_restrict_while_capture_is_judging(
+    sqlite: SqliteBackend, store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent.memory.auto_capture as ac
+    from agent.memory.access import sessions_port
+    from agent.memory.capture_state import CaptureItem
+    from agent.messages import MessageUser
+
+    msg = MessageUser(uid="42", adapter_key="qq", text_content="下个月准备技术分享")
+    monkeypatch.setattr(sessions_port, "_box", [sqlite.sessions])
+    await sqlite.append_conversation(scope_type="user", scope_id=msg.scope_id, role="user", content=msg.text_content)
+    pipeline = ac.AutoCapturePipeline(SimpleNamespace(memory_store=store, embedder=None), sqlite)
+    monkeypatch.setattr(pipeline, "_extract", AsyncMock(return_value=[CaptureItem(content=msg.text_content)]))
+    monkeypatch.setattr(ac, "gather_dedup_candidates", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ac, "get_config_bool", lambda key, default=True: False)
+
+    async def judge(*args: object, **kwargs: object) -> dict[str, str]:
+        await sqlite.sessions.set_mode(msg.entity_scope, "off")
+        return {"action": "store"}
+
+    monkeypatch.setattr(ac, "judge_write", judge)
+    status = await pipeline._process_scope(sqlite, "user", msg.scope_id, every_n=1, idle_seconds=0, now=time.time())
+    assert status == CaptureOutcome.IDLE
+    assert not await store.list_recent(limit=5)
+
+
+async def test_capture_bounds_idle_scan_and_finds_new_work(
+    sqlite: SqliteBackend, store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent.memory.auto_capture as ac
+
+    pipeline = ac.AutoCapturePipeline(SimpleNamespace(memory_store=store, embedder=None), sqlite)
+    monkeypatch.setattr(ac, "get_config_int", lambda key, default: 5 if key.endswith("max_scopes") else default)
+    monkeypatch.setattr(ac, "get_config_bool", lambda key, default=True: key == "memory_auto_capture_enabled")
+    monkeypatch.setattr(pipeline, "_extract", AsyncMock(return_value=[]))
+    for n in range(64):
+        sid = f"qq:{n}"
+        rid = await sqlite.insert_conversation(scope_type="user", scope_id=sid, role="user", content="旧材料")
+        assert rid
+        await pipeline._journal.save("user:" + sid, CaptureState(last_msg_id=rid))
+    await sqlite.append_conversation(scope_type="user", scope_id="qq:z", role="user", content="刚收到的有效新消息", ts_ns=1)
+    with patch.object(pipeline, "_process_scope", wraps=pipeline._process_scope) as scans:
+        await pipeline.run()
+        assert scans.await_count <= 20
+    assert (await pipeline._journal.load("user:qq:z")).last_msg_id > 0
+    assert not pipeline._scope_locks

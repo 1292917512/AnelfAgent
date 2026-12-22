@@ -217,50 +217,55 @@ async def _run_think_rounds(
         )
         if ctx.summary_only:
             early_runner.abandon()
-        # 超时/上下文超限已在 _invoke_llm_round 内注入恢复提示或紧急压缩
-        result = await _invoke_llm_round(
-            ctx, state, llm_messages, require_tools, early_runner=early_runner,
-        )
-        early_runner.abandon()
-        if result is None:
-            continue
-
-        if mode == ThinkMode.REPLY and ctx.completion is not None:
-            from agent.mind.execution.messages import conversation_input_ids
-            ids = conversation_input_ids(llm_messages)
-            from agent.memory.access import observe_inputs
-            await observe_inputs(ctx.current_scope, ids)
-            observe_reply_inputs(ids)
-            ctx.completion.setdefault("observed_inputs", set()).update(ids)
-        state.pending_start = None
-        state.consecutive_overflow_compressions = 0
-        state.record_usage(result.usage)
-        await _emit_context_usage(ctx, state, result.reasoning_effort)
-
-        # max_output_tokens 截断恢复：长度截断时注入续写提示
-        if _handle_length_recovery(ctx, state, result) is RoundOutcome.CONTINUE:
-            continue
-
-        tool_calls = resolve_tool_calls(result)
-
-        # 安全检测：AI 输出复述了会话令牌 → 注入纠正提示重试
-        outcome = await _handle_security_leak(ctx, state, result, tool_calls)
-        if outcome is RoundOutcome.BREAK:
-            return
-        if outcome is RoundOutcome.CONTINUE:
-            continue
-
-        if ctx.summary_only:
-            outcome = await _handle_summary_round(ctx, state, result, tool_calls)
-        elif not tool_calls:
-            outcome = await _handle_text_only_round(ctx, state, result)
-        else:
-            if any(tc.name not in {"end_reply", "compress_context"} for tc in tool_calls):
-                from agent.mind.execution.prepared import PreparedSummary
-                PreparedSummary.start(ctx, state)
-            outcome = await _handle_tool_round(
-                ctx, state, result, tool_calls, early_runner=early_runner,
+        try:
+            # 超时/上下文超限已在 _invoke_llm_round 内注入恢复提示或紧急压缩
+            result = await _invoke_llm_round(
+                ctx, state, llm_messages, require_tools, early_runner=early_runner,
             )
+            early_runner.abandon()
+            if result is None:
+                continue
+
+            if mode == ThinkMode.REPLY and ctx.completion is not None:
+                from agent.mind.execution.messages import conversation_input_ids
+                ids = conversation_input_ids(llm_messages)
+                if anything and getattr(anything, "_reply_input_ids", None) and ctx.adapter_key == "webui":
+                    ids &= anything._reply_input_ids
+                from agent.memory.access import observe_inputs
+                await observe_inputs(ctx.current_scope, ids)
+                observe_reply_inputs(ids)
+                ctx.completion.setdefault("observed_inputs", set()).update(ids)
+            state.pending_start = None
+            state.consecutive_overflow_compressions = 0
+            state.record_usage(result.usage)
+            await _emit_context_usage(ctx, state, result.reasoning_effort)
+
+            # max_output_tokens 截断恢复：长度截断时注入续写提示
+            if _handle_length_recovery(ctx, state, result) is RoundOutcome.CONTINUE:
+                continue
+
+            tool_calls = resolve_tool_calls(result)
+
+            # 安全检测：AI 输出复述了会话令牌 → 注入纠正提示重试
+            outcome = await _handle_security_leak(ctx, state, result, tool_calls)
+            if outcome is RoundOutcome.BREAK:
+                return
+            if outcome is RoundOutcome.CONTINUE:
+                continue
+
+            if ctx.summary_only:
+                outcome = await _handle_summary_round(ctx, state, result, tool_calls)
+            elif not tool_calls:
+                outcome = await _handle_text_only_round(ctx, state, result)
+            else:
+                if any(tc.name not in {"end_reply", "compress_context"} for tc in tool_calls):
+                    from agent.mind.execution.prepared import PreparedSummary
+                    PreparedSummary.start(ctx, state)
+                outcome = await _handle_tool_round(
+                    ctx, state, result, tool_calls, early_runner=early_runner,
+                )
+        finally:
+            await early_runner.close()
         if ctx.attend_conversations and not state.interrupted:
             await attend_pending_conversations(ctx, state)
             if await _handle_interrupt(ctx, state):

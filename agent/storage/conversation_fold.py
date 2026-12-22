@@ -32,6 +32,7 @@ import asyncio
 import time
 from collections import OrderedDict, deque
 from typing import TYPE_CHECKING, Awaitable, Callable, Dict, List, Optional, Tuple
+from weakref import WeakValueDictionary
 
 from core.latebind import LateBinding
 from core.log import log
@@ -166,7 +167,7 @@ class ConversationFolder:
     """对话折叠调度器（每 scope 锁 + 失败退避 + LLM 增量摘要 + 折后预热钩子）。"""
 
     def __init__(self) -> None:
-        self._locks: Dict[str, asyncio.Lock] = {}
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._last_failure: Dict[str, float] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._scheduled: set[str] = set()
@@ -270,6 +271,7 @@ class ConversationFolder:
         watermark_ids: Optional[Dict[str, int]] = None,
     ) -> None:
         sqlite = conv_data.router.sqlite
+        generation = sqlite.conversation_generation
         max_size = conv_data.max_size
         raw_min = min(raw_min_messages(), max_size - 1)
         trigger = max_size + fold_hysteresis()
@@ -315,7 +317,7 @@ class ConversationFolder:
         old_dropped = int((old or {}).get("dropped_count", 0) or 0)
         # 并发守卫：若水位线已被其他折叠推进，放弃本次（下次触发会基于新水位线）
         current_marks = (old or {}).get("watermarks", {})
-        if old is not None and current_marks != watermarks:
+        if current_marks != watermarks or (watermark_ids is not None and (old or {}).get("watermark_ids", {}) != watermark_ids):
             return
 
         # 推进各成员 scope 水位线到本次折叠的最大 ts_ns / 最大 id（先算好，成败都用）
@@ -361,17 +363,18 @@ class ConversationFolder:
                 "WARNING", tag="存储",
             )
 
-        await asyncio.wait_for(
+        committed = await asyncio.wait_for(
             sqlite.upsert_conversation_summary(
                 scope_type=sum_type, scope_id=sum_id,
                 summary=new_summary, watermarks=new_marks,
                 folded_count=old_folded + (len(folded_rows) if succeeded else 0),
                 dropped_count=old_dropped,
-                watermark_ids=new_id_marks,
+                watermark_ids=new_id_marks, expected_generation=generation,
+                expected_version=(old or {}).get("updated_ts_ns", -1),
             ),
             timeout=_DB_OP_TIMEOUT,
         )
-        if succeeded:
+        if committed and succeeded:
             log(
                 f"对话折叠完成: {scope_type}:{scope_id} 折叠 {len(folded_rows)} 条 "
                 f"(累计 {old_folded + len(folded_rows)} 条)",

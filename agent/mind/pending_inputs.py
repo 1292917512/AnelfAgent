@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from agent.llm.reply_reasoning import ReplyPreference
+from agent.session_memory import session_preview
 
 if TYPE_CHECKING:
     from agent.memory.recall_policy import RecallPolicy
@@ -38,7 +39,7 @@ class PendingInput:
         if group and not kind and message.uid and message.uid != "0":
             sender = (str(message.uid), getattr(message, "user_name", "") or "")
         return cls(
-            message.created_ts_ns, message.get_text_content()[:300], message.adapter_key,
+            message.created_ts_ns, session_preview(message.entity_scope, message.get_text_content()[:300]), message.adapter_key,
             received_ns=message._received_ns or message.created_ts_ns, queued_ns=message._queued_ns,
             row_id=message._conversation_row_id, kind=kind, to_me=to_me,
             addressed=not kind and (not group or to_me), message_id=message.adapter_message_id,

@@ -17,6 +17,7 @@ import time
 from typing import TYPE_CHECKING, Any, Dict, List
 
 from agent.messages import is_conversation_scope, parse_entity_scope
+from agent.session_memory import session_preview
 from core.entity import EntityRegistry
 from core.log import log
 from core.tool_errors import ErrorCause, tool_error
@@ -101,7 +102,7 @@ def _snapshot_activities(pfc: PrefrontalCortex) -> Dict[str, Dict[str, Any]]:
             result[scope] = {
                 "adapter_key": activity.adapter_key or adapter_key,
                 "last_time": activity.last_time,
-                "last_preview": activity.last_preview,
+                "last_preview": session_preview(scope, activity.last_preview),
             }
     return result
 
@@ -137,7 +138,7 @@ async def list_sessions() -> str:
             "unread": mind.pfc.get_unread_count(scope),
             "queue_position": position,
             "waiting_seconds": max(0, int(now - since / 1e9)) if since else 0,
-            "preview": preview or act.get("last_preview", ""),
+            "preview": session_preview(scope, preview or act.get("last_preview", "")),
             "is_current": scope == current,
         })
 

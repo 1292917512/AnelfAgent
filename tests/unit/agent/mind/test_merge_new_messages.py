@@ -24,7 +24,7 @@ def _msgs(n: int, chars: int = 0) -> list:
 def _ctx(consumed: list) -> SimpleNamespace:
     pfc = SimpleNamespace(
         collect_images=lambda scope, *, through_id: nullcontext({}),
-        collect_media=lambda scope=None: [],
+        collect_media=lambda scope=None, *, through_id: [],
         consume_scope_task=lambda scope, **kwargs: consumed.append(scope),
     )
     return SimpleNamespace(

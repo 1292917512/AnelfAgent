@@ -522,13 +522,15 @@ async def classify_reflection_feedback(
         raise ValueError("反馈结果未完整覆盖本批候选")
     applied = 0
     from . import metrics
-    for entry in pending_review:
-        verdict = verdicts[int(entry.id or 0)]
-        record_user_feedback(entry, verdict)
-        if not await store.update(entry, actor="reflection_lifecycle", expected_version=entry.version):
-            raise RuntimeError(f"反馈写入冲突 #{entry.id}")
-        applied += 1
-        metrics.incr(f"reflection.feedback_{verdict}")
+    from .access import capture_commit
+    async with capture_commit(scope_key, messages):
+        for entry in pending_review:
+            verdict = verdicts[int(entry.id or 0)]
+            record_user_feedback(entry, verdict)
+            if not await store.update(entry, actor="reflection_lifecycle", expected_version=entry.version):
+                raise RuntimeError(f"反馈写入冲突 #{entry.id}")
+            applied += 1
+            metrics.incr(f"reflection.feedback_{verdict}")
     if applied:
         log(f"反思反馈回流 [{scope_key}]: {applied} 条", "DEBUG", tag=_LOG_TAG)
     return applied

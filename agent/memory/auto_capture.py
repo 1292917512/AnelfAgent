@@ -33,6 +33,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Any, Dict, List, Tuple
+from weakref import WeakValueDictionary
 
 from agent.messages import build_entity_scope, parse_entity_scope
 from core.config import get_config_bool, get_config_int, register_configs_safe
@@ -40,6 +41,7 @@ from core.latebind import LateBinding, WireError
 from core.log import log
 from core.tags import tag_label
 
+from .access import CapturePaused, capture_commit, mode_for, sessions_port
 from .capture_state import CaptureBatch, CaptureItem, CaptureJournal, CaptureOutcome, CaptureState
 from .dedup import (
     RetainedDuplicate,
@@ -156,7 +158,7 @@ class AutoCapturePipeline:
     def __init__(self, memory: MemoryHost, source: CaptureSource) -> None:
         self._memory = memory
         self._source = source
-        self._scope_locks: Dict[str, asyncio.Lock] = {}
+        self._scope_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._last_scope: tuple[str, str] | None = None
 
     @property
@@ -176,32 +178,41 @@ class AutoCapturePipeline:
         store = self._memory.memory_store
         if not store:
             return
+        sqlite = self._source
+        every_n = max(1, get_config_int("memory_auto_capture_every_n", 5))
+        idle_seconds = max(30, get_config_int("memory_auto_capture_idle_seconds", 600))
+        max_scopes = max(1, get_config_int("memory_auto_capture_max_scopes", 5))
+        scan_limit = 4 * max_scopes
         try:
-            sqlite = self._source
-            # 轻量枚举（无 COUNT）：每 tick 调用，避免全表 GROUP BY
-            scopes = await sqlite.list_conversation_scope_keys()
+            # 为轮转保留至少一个处理名额，避免持续繁忙的来源挤占所有心跳。
+            priority = await self._journal.pending_scopes(max_scopes - 1)
+            if len(priority) < max_scopes - 1:
+                recent = await sqlite.list_conversation_scope_keys(limit=max_scopes - 1 - len(priority), recent=True)
+                priority.extend((r["scope_type"], r["scope_id"]) for r in recent)
+            page = await sqlite.list_conversation_scope_keys(after=self._last_scope, limit=scan_limit)
+            if not page and self._last_scope is not None:
+                self._last_scope = None
+                page = await sqlite.list_conversation_scope_keys(limit=scan_limit)
         except Exception as exc:
             log(f"自动捕获 scope 枚举失败: {exc}", "DEBUG", tag="记忆")
             return
 
-        every_n = max(1, get_config_int("memory_auto_capture_every_n", 5))
-        idle_seconds = max(30, get_config_int("memory_auto_capture_idle_seconds", 600))
-        max_scopes = max(1, get_config_int("memory_auto_capture_max_scopes", 5))
-
         processed = 0
         now = time.time()
-        keys = [(str(scope["scope_type"]), str(scope["scope_id"])) for scope in scopes]
-        if self._last_scope in keys:
-            start = keys.index(self._last_scope) + 1
-            scopes = scopes[start:] + scopes[:start]
-        for scope in scopes:
-            if processed >= max_scopes:
+        keys = priority + [(r["scope_type"], r["scope_id"]) for r in page]
+        seen: set[tuple[str, str]] = set()
+        for index, key in enumerate(keys):
+            if processed >= max_scopes or len(seen) >= scan_limit:
                 break
+            if index >= len(priority):
+                self._last_scope = key
+            if key in seen:
+                continue
+            seen.add(key)
             try:
-                self._last_scope = (scope["scope_type"], scope["scope_id"])
                 while True:
                     outcome = await self._process_scope(
-                        sqlite, scope["scope_type"], scope["scope_id"],
+                        sqlite, *key,
                         every_n=every_n, idle_seconds=idle_seconds, now=now, should_yield=should_yield,
                     )
                     # _process_scope 已退出锁和事务，用户压缩时可安全刷新同一会话。
@@ -213,7 +224,7 @@ class AutoCapturePipeline:
                     processed += 1
             except Exception as exc:
                 log(
-                    f"自动捕获失败 [{scope['scope_type']}:{scope['scope_id']}]: {exc}",
+                    f"自动捕获失败 [{key[0]}:{key[1]}]: {exc}",
                     "DEBUG",
                     tag="记忆",
                 )
@@ -279,7 +290,6 @@ class AutoCapturePipeline:
         should_yield: Callable[[], bool] | None = None,
     ) -> CaptureOutcome:
         """消费一个有界批次；失败检查点保留，终止的批次写入审计。"""
-        from .access import mode_for, sessions_port
 
         scope = build_entity_scope(scope_type, "", scope_id)
         if mode_for(scope) != "normal":
@@ -288,8 +298,7 @@ class AutoCapturePipeline:
         journal = self._journal
         state = await journal.load(scope_key)
         if state.batch is not None and sessions_port.bound:
-            ids = tuple(int(r["id"]) for r in (*state.batch.rows, *state.batch.background))
-            if await sessions_port.get().excluded(ids):
+            if not await sessions_port.get().valid_sources([*state.batch.rows, *state.batch.background]):
                 state.batch = None
                 await journal.save(scope_key, state)
         if state.batch is None:
@@ -335,6 +344,8 @@ class AutoCapturePipeline:
             if mode_for(scope) != "normal":
                 return CaptureOutcome.YIELDED
             stored = await self._consume_batch(scope_key, state, messages, should_yield=paused)
+        except CapturePaused:
+            return CaptureOutcome.IDLE
         except asyncio.CancelledError:
             # 关停不是提取失败；重复重启不能耗尽重试额度或推进消息游标。
             await journal.save(scope_key, state)
@@ -401,7 +412,8 @@ class AutoCapturePipeline:
             key = batch.item_key(scope_key, batch.next_item)
             if not await journal.has_item(key):
                 stored += await self._store_item(
-                    scope_key, messages, batch.items[batch.next_item], key, background=batch.background
+                    scope_key, messages, batch.items[batch.next_item], key, background=batch.background,
+                    sources=[*batch.rows, *batch.background],
                 )
             batch.next_item += 1
             await journal.save(scope_key, state)
@@ -420,6 +432,8 @@ class AutoCapturePipeline:
             if get_config_bool("memory_auto_capture_extract_relations", True):
                 try:
                     await self._extract_relations(scope_key, messages)
+                except CapturePaused:
+                    raise
                 except Exception as exc:
                     log(f"关系提取失败 [{scope_key}]: {exc}", "WARNING", tag="记忆")
             batch.relations_done = True
@@ -479,6 +493,7 @@ class AutoCapturePipeline:
         key: str,
         *,
         background: list[dict[str, Any]] | None = None,
+        sources: list[dict[str, Any]] | None = None,
     ) -> int:
         """保存一个提取结果及其出处；写入失败交由批次检查点处理。"""
         store = self._journal.store
@@ -528,29 +543,33 @@ class AutoCapturePipeline:
                 tag="记忆",
             )
         day = dedup_day(tags, metadata)
-        if day and await store.retain_exact_duplicate(item.content, tags, metadata, activity_date=day) is not None:
-            return 0
+        sources = sources if sources is not None else messages
+        if day:
+            async with capture_commit(scope_key, sources):
+                if await store.retain_exact_duplicate(item.content, tags, metadata, activity_date=day) is not None:
+                    return 0
         candidates = await gather_dedup_candidates(store, self._memory.embedder, item.content, activity_date=day)
         decision = await judge_write(item.content, candidates, tags=tags)
-        committed = await commit_dedup_target(
-            store, decision, item.content, tags, actor="auto_capture", metadata=metadata,
-        )
-        if isinstance(committed, RetainedDuplicate):
-            return 0
-        if committed is not None:
+        async with capture_commit(scope_key, sources):
+            committed = await commit_dedup_target(
+                store, decision, item.content, tags, actor="auto_capture", metadata=metadata,
+            )
+            if isinstance(committed, RetainedDuplicate):
+                return 0
+            if committed is not None:
+                return 1
+            await store.add(
+                MemoryEntry(
+                    memory_type=MemoryType.EPISODIC if item.type == "event" else MemoryType.SEMANTIC,
+                    content=item.content,
+                    source="auto_capture",
+                    tags=tags,
+                    importance=item.importance,
+                    metadata=metadata,
+                ),
+                actor="auto_capture",
+            )
             return 1
-        await store.add(
-            MemoryEntry(
-                memory_type=MemoryType.EPISODIC if item.type == "event" else MemoryType.SEMANTIC,
-                content=item.content,
-                source="auto_capture",
-                tags=tags,
-                importance=item.importance,
-                metadata=metadata,
-            ),
-            actor="auto_capture",
-        )
-        return 1
 
     async def _extract_relations(
         self,
@@ -579,7 +598,8 @@ class AutoCapturePipeline:
             log(f"关系抽取调用失败 [{scope_key}]: {exc}", "DEBUG", tag="记忆")
             return 0
         candidates = parse_relation_candidates(raw or "")
-        return await store_relation_candidates(store.graph, candidates, messages, scope_key)
+        async with capture_commit(scope_key, messages):
+            return await store_relation_candidates(store.graph, candidates, messages, scope_key)
 
 
 auto_capture_port: LateBinding["AutoCapturePipeline"] = LateBinding("memory.auto_capture")

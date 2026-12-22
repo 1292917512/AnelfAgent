@@ -57,6 +57,8 @@ async def test_work_survives_restart_and_parent_controls_visibility(tmp_path, mo
         monkeypatch.setattr(conversation_tools, "_get_sqlite", lambda: db)
         same = json.loads(await conversation_tools.get_conversation("user", scope))["messages"]
         assert json.loads(await conversation_tools.get_conversation())["messages"] == same
+        original = json.loads(await conversation_tools.get_conversation(row_id=same[0]["id"]))["messages"]
+        assert len(original) == 1 and original[0]["content"] == same[0]["content"]
         parent = json.loads(await conversation_tools.get_conversation("user", "webui:anelf"))
         assert parent["messages"] == [] and "hint" in parent
         previews = [item["work_receipt"] for item in same if "work_receipt" in item]

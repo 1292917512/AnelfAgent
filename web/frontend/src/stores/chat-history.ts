@@ -25,7 +25,7 @@ function mergeHistory(local: ChatMessage[], incoming: ChatHistoryMessage[]): Cha
     if (!existing) return message;
     matched.add(existing);
     const merged: ChatMessage = { ...existing, ...message, content: existing.content };
-    if (existing.delivery === "submitting" || existing.delivery === "unknown") merged.delivery = "submitted";
+    if (!message.delivery && (existing.delivery === "submitting" || existing.delivery === "unknown")) merged.delivery = "submitted";
     return replaceEqualDeep(existing, merged);
   });
   messages.push(...local.filter((message) => !matched.has(message)));

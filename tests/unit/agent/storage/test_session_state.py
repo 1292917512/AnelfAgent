@@ -2,21 +2,25 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from agent.memory.access import effective_mode, memory_boundary, memory_denial, observe_inputs, sessions_port
 from agent.messages import MessageUser
+from agent.mind.prefrontal_cortex import PrefrontalCortex
+from agent.mind.tools import session_tools
 from agent.storage.data_center import ConversationData
 from agent.storage.session_state import RequestConflict
 from agent.storage.sqlite_backend import SqliteBackend
 from agent.storage.storage_router import StorageRouter
 from agent.storage.work_history import WorkReceipt
 from core.entity import EntityRegistry
+from services.chat import ChatService
 
 
-def incoming(cid: str, text: str) -> MessageUser:
-    return MessageUser(uid="web_user", adapter_key="webui", session_id="check", adapter_message_id=cid,
+def incoming(cid: str, text: str, session: str = "check") -> MessageUser:
+    return MessageUser(uid="web_user", adapter_key="webui", session_id=session, adapter_message_id=cid,
                        text_content=text, to_me=True)
 
 
@@ -83,3 +87,222 @@ async def test_restricted_rows_stay_private_after_reopening(sqlite: SqliteBacken
                                              row_ids=(msg._conversation_row_id,), max_chars=100, limit=1)
     assert not visible
     assert len(await sqlite.fetch_conversation_with_id(scope_type="user", scope_id=msg.scope_id)) == 3
+
+
+async def _enqueue(data: ConversationData, msg: MessageUser) -> int:
+    assert await data.router.sqlite.sessions.reserve(msg.entity_scope, msg.adapter_message_id, "synthetic")
+    assert await data.add_conversation_record_by_everything(msg)
+    return msg._conversation_row_id
+
+
+@pytest.mark.parametrize("stage", ["before", "queued", "accepted"])
+async def test_cancel_is_durable_and_scoped(sqlite: SqliteBackend, stage: str) -> None:
+    from agent.mind.interrupt import InterruptRegistry
+
+    msg = incoming("stop", "准备一份说明")
+    scope = msg.entity_scope
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    pfc = PrefrontalCortex(SimpleNamespace())
+    mind = SimpleNamespace(interrupts=InterruptRegistry(), pfc=pfc)
+    runtime = SimpleNamespace(mind=mind, data_center=SimpleNamespace(sqlite=sqlite))
+    if stage == "accepted":
+        await _enqueue(data, msg)
+        row, = await sqlite.pending_replies(0)
+        assert pfc.restore_input(row)
+    elif stage == "queued":
+        assert await sqlite.sessions.reserve(scope, "stop", "synthetic")
+    with patch("services.chat.get_runtime", return_value=runtime):
+        stop = await ChatService().interrupt_chat("check", "" if stage == "accepted" else "stop")
+    assert stop["cancelled_input"] and not pfc.has_pending_scope(scope)
+    await sqlite.close()
+    assert not await sqlite.sessions.reserve(scope, "stop", "synthetic")
+    assert not await data.add_conversation_record_by_everything(msg)
+    assert (await sqlite.sessions.receipt(scope, "stop"))["status"] == "cancelled"
+    assert await sqlite.pending_replies(0) == []
+    assert not await data.get_conversation_record_by_everything(msg)
+    if stage == "accepted":
+        from services.chat import clean_message_for_display
+        history, = await sqlite.fetch_conversation_with_id(scope_type="user", scope_id=msg.scope_id)
+        assert clean_message_for_display(history)["delivery"] == "cancelled"
+    assert await sqlite.sessions.reserve(incoming("stop", "其他", "other").entity_scope, "stop", "synthetic")
+
+
+async def test_settlement_is_owned_by_exact_turn(sqlite: SqliteBackend) -> None:
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    first, second = incoming("a", "整理清单"), incoming("b", "修改标题")
+    scope = first.entity_scope
+    a = frozenset({await _enqueue(data, first)})
+    await sqlite.sessions.claim(scope, a, "A")
+    await sqlite.acknowledge_inputs(scope, a, turn_id="late-turn", delivered=a)
+    assert {r["id"] for r in await sqlite.pending_replies(0)} == a
+    await sqlite.insert_conversation(scope_type="user", scope_id=first.scope_id, role="system", content="已整理",
+                                    work=WorkReceipt(scope, "已整理", input_ids=a, turn_id="A"))
+    await sqlite.close()
+    assert (await sqlite.sessions.receipt(scope, "a"))["status"] == "completed"
+    b = frozenset({await _enqueue(data, second)})
+    await sqlite.sessions.claim(scope, b, "B")
+    await sqlite.acknowledge_inputs(scope, a | b, turn_id="B", delivered=a | b)
+    assert (await sqlite.sessions.receipt(scope, "b"))["status"] == "delivered"
+    assert (await sqlite.sessions.receipt(scope, "a"))["turn_id"] == "A"
+    assert await sqlite.pending_replies(0) == []
+
+
+async def test_exclusion_survives_delayed_reply(sqlite: SqliteBackend, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sessions_port, "_box", [sqlite.sessions])
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    msg = incoming("private", "仅本轮使用代号 PINE")
+    scope = msg.entity_scope
+    await sqlite.sessions.set_mode(scope, "off")
+    ids = frozenset({await _enqueue(data, msg)})
+    await sqlite.sessions.set_mode(scope, "normal")
+    await sqlite.close()
+    with memory_boundary(scope, ids):
+        await observe_inputs(scope, ids)
+        assert effective_mode(scope) == "off"
+        await sqlite.insert_conversation(scope_type="user", scope_id=msg.scope_id,
+                                         role="assistant", content="收到，代号 PINE")
+    assert not await sqlite.fetch_conversation_with_id(scope_type="user", scope_id=msg.scope_id, for_memory=True)
+    await sqlite.acknowledge_inputs(scope, ids, turn_id="turn")
+    with memory_boundary(scope):
+        await observe_inputs(scope, ids)
+        assert effective_mode(scope) == "normal"
+
+
+@pytest.mark.parametrize("chat_id, user_id", [(None, "web_user"), ("default", "web_user"), ("default", "custom")])
+async def test_default_chat_has_one_scope(sqlite: SqliteBackend, chat_id: str | None, user_id: str) -> None:
+    """默认会话写入、回执、记忆设置应解析为同一会话。"""
+    svc = ChatService()
+    runtime = SimpleNamespace(data_center=SimpleNamespace(sqlite=sqlite))
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    admitted: list[MessageUser] = []
+
+    async def deliver(text: str, **kwargs: object) -> None:
+        sent = incoming(str(kwargs["message_id"]), text, str(kwargs["chat_id"] or ""))
+        sent.uid = str(kwargs["user_id"])
+        assert await data.add_conversation_record_by_everything(sent)
+        admitted.append(sent)
+
+    with patch("services.chat.require_runtime", return_value=runtime), patch.object(
+        svc, "send_message", side_effect=deliver,
+    ):
+        await svc.memory_mode("default", "off", user_id)
+        await svc.send_web_message("合成消息", chat_id=chat_id, message_id="m", user_id=user_id)
+        found = await svc.receipt("default", "m", user_id)
+        target, = admitted
+        observed = (found["status"], await sqlite.sessions.mode(target.entity_scope))
+        assert observed == ("accepted", "off")
+
+
+async def test_other_session_previews_respect_source_limits(sqlite: SqliteBackend, monkeypatch: pytest.MonkeyPatch) -> None:
+    """评估主动查询预览与自动跨会话通知是否使用同一来源规则。"""
+    monkeypatch.setattr(sessions_port, "_box", [sqlite.sessions])
+    msg = incoming("private", "仅在原会话展示 PINE-032")
+    await sqlite.sessions.set_mode(msg.entity_scope, "off")
+    pfc = PrefrontalCortex(SimpleNamespace())
+    pfc.observe_channel(msg, window_minutes=15)
+    with patch.object(session_tools, "_current_scope", return_value=incoming("other", "普通会话", "other").entity_scope), patch.object(
+        session_tools.mind_port, "_box", [SimpleNamespace(pfc=pfc)],
+    ):
+        result = await session_tools.list_sessions()
+    assert "PINE-032" not in result
+
+
+async def test_folded_path_not_reintroduced_as_feedback(sqlite: SqliteBackend) -> None:
+    """换向已隐藏的操作路线，不能再作为上一项工作的当前反馈返回。"""
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    msg = incoming("plan", "讨论方案")
+    row = await _enqueue(data, msg)
+    kind, sid = msg.scope_type, msg.scope_id
+    scope = msg.entity_scope
+    anchor = await sqlite.insert_conversation(scope_type=kind, scope_id=sid, role="system", content="已整理",
+                                         work=WorkReceipt(scope, "已整理", input_ids=frozenset({row})))
+    assert anchor
+    end = await _enqueue(data, incoming("discard", "采用 DISCARD-BASE 路线"))
+    await sqlite.create_conversation_fold(scope_type=kind, scope_id=sid, from_msg_id=anchor,
+                                      to_msg_id=end, folded_count=1, summary="已弃置旧路线")
+    window = await data.get_conversation_record_by_everything(msg)
+    assert not any("DISCARD-BASE" in r["content"] for r in window)
+    latest, = await sqlite.recent_work(scope)
+    assert "DISCARD-BASE" not in latest.follow_up
+
+
+async def test_fold_failure_does_not_strand_unanswered_input(
+    sqlite: SqliteBackend, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """模拟恢复积压，只有第一条是未处理来信。摘要失败后仍须能取到原文。"""
+    from unittest.mock import AsyncMock
+
+    from agent.storage import conversation_fold as fold
+
+    data = ConversationData(StorageRouter(sqlite=sqlite), max_size=30)
+    msg = incoming("cancel", "先暂停发布，等我确认")
+    pending = await _enqueue(data, msg)
+    kind, sid = msg.scope_type, msg.scope_id
+    for i in range(39):
+        await sqlite.insert_conversation(scope_type=kind, scope_id=sid, role="system", content=f"进度 {i}")
+    folder = fold.ConversationFolder()
+    summarize = AsyncMock(side_effect=TimeoutError("模拟摘要超时"))
+    monkeypatch.setattr(folder, "_resolve_summarizer", AsyncMock(return_value=summarize))
+    await folder._fold_locked(data, kind, sid, [(kind, sid)], {}, {})
+    await folder.aclose()
+    assert {r["id"] for r in await sqlite.pending_replies(0)} == {pending}
+    with patch.object(fold.conversation_folder, "maybe_schedule_fold"):
+        window = await data.get_conversation_record_by_everything(msg)
+    meta = await sqlite.get_conversation_summary(scope_type=kind, scope_id=sid)
+    assert sum(m["_source"]["id"] == pending for m in window) == 1, (pending, meta, len(window))
+
+
+async def test_cancel_during_interjection_claim_preserves_other_inputs(sqlite: SqliteBackend) -> None:
+    from agent.mind.execution.messages import _fetch_new_messages
+    from core.activity import activity_scope
+
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    first, second = incoming("cancel", "不应出现"), incoming("stay", "保留补充")
+    scope = first.entity_scope
+    cancelled = await _enqueue(data, first)
+    active = await _enqueue(data, second)
+    assert (await sqlite.sessions.cancel_queued(scope, ""))["status"] == "ambiguous"
+    # 将停止固定在读完窗口、向本轮认领之前。
+    claim = sqlite.sessions.claim
+
+    async def stop_then_claim(scope: str, ids: frozenset[int], turn_id: str) -> frozenset[int]:
+        assert ids == {cancelled, active}
+        await sqlite.sessions.cancel_queued(scope, "cancel")
+        return await claim(scope, ids, turn_id)
+
+    with patch.object(sqlite.sessions, "claim", side_effect=stop_then_claim):
+        async with activity_scope("turn", scope, kind="conversation"):
+            rows = await _fetch_new_messages(SimpleNamespace(conversation_data=data), first, 0)
+    assert [r["id"] for r in rows] == [active]
+    assert first._reply_input_ids == {active}
+    assert (await sqlite.sessions.receipt(scope, "stay"))["turn_id"] == "turn"
+    assert (await sqlite.sessions.receipt(scope, "cancel"))["status"] == "cancelled"
+
+
+async def test_oversize_input_stays_unsettled(sqlite: SqliteBackend) -> None:
+    from agent.storage.sqlite_backend import _LIVE_CHARS
+
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    msg = incoming("oversize", "内容" * (_LIVE_CHARS // 2))
+    rid = await _enqueue(data, msg)
+    with pytest.raises(ValueError, match="待回复原文超出会话容量"):
+        await data.get_conversation_record_by_everything(msg)
+    assert {r["id"] for r in await sqlite.pending_replies(0)} == {rid}
+
+
+async def test_stop_between_history_and_pending_snapshot(sqlite: SqliteBackend) -> None:
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    msg = incoming("withdrawn", "旧请求")
+    await _enqueue(data, msg)
+    snapshot = sqlite.pending_window
+    stop = True
+
+    async def cancel_before_pending(kind: str, sid: str) -> list[dict]:
+        nonlocal stop
+        if stop:
+            stop = False
+            await sqlite.sessions.cancel_queued(msg.entity_scope, "withdrawn")
+        return await snapshot(kind, sid)
+
+    with patch.object(sqlite, "pending_window", side_effect=cancel_before_pending):
+        assert not await data.get_conversation_record_by_everything(msg)

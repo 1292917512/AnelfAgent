@@ -42,3 +42,18 @@ it("retains the running state after a failed stop and allows retry", async () =>
   expect(useChatStore.getState().buckets.A?.sending).toBe(true);
   expect(useChatStore.getState().buckets.A?.interruptPending).toBe(false);
 });
+
+it.each([true, false])("cancels only the queued input even when a second send races it (%s)", async (next) => {
+  useActivityStore.setState({ runs: [] });
+  const first = { ...emptyBucket(), sending: true, sendingCid: "first", messages: [{ role: "user", cid: "first", content: "A" }] };
+  useChatStore.setState({ buckets: { A: first } });
+  const cancel = vi.spyOn(chatApi, "interrupt").mockResolvedValue({ ...response, data: { status: "ok", cancelled_input: true } });
+  const pending = useChatStore.getState().interrupt();
+  if (next) useChatStore.setState({ buckets: { A: { ...first, sendingCid: "second" } } });
+  await pending;
+  expect(cancel).toHaveBeenCalledExactlyOnceWith("A", "first");
+  const bucket = useChatStore.getState().buckets.A;
+  expect(bucket?.messages[0]?.delivery).toBe("cancelled");
+  expect(bucket?.sending).toBe(next);
+  expect(bucket?.sendingCid).toBe(next ? "second" : undefined);
+});

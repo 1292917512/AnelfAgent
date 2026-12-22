@@ -142,18 +142,19 @@ class SendMessageResponse(BaseModel):
 
 
 class ChatMemoryRequest(BaseModel):
+    user_id: str = "web_user"
     chat_id: str = Field(min_length=1)
     mode: MemoryMode
 
 
 @router.get("/memory-mode")
-async def get_memory_mode(chat_id: str = Query("default", min_length=1)) -> MemoryMode:
-    return await _chat_svc.memory_mode(chat_id)
+async def get_memory_mode(chat_id: str = Query("default", min_length=1), user_id: str = "web_user") -> MemoryMode:
+    return await _chat_svc.memory_mode(chat_id, user_id=user_id)
 
 
 @router.put("/memory-mode")
 async def set_memory_mode(req: ChatMemoryRequest) -> MemoryMode:
-    return await _chat_svc.memory_mode(req.chat_id, req.mode)
+    return await _chat_svc.memory_mode(req.chat_id, req.mode, req.user_id)
 
 
 @router.get("/receipt")
@@ -248,8 +249,7 @@ async def get_history(
 ) -> List[Dict[str, Any]]:
     if before_id is not None and after_id is not None:
         raise HTTPException(422, "before_id and after_id cannot be combined")
-    base_scope = normalize_web_scope_id(scope_id)
-    effective_scope = f"{base_scope}#{chat_id}" if chat_id else base_scope
+    effective_scope = _fold_scope(scope_id, chat_id)
     raw = await _chat_svc.load_history(scope_id=effective_scope, limit=limit, before_id=before_id, after_id=after_id)
     return [clean_message_for_display(m) for m in raw]
 
@@ -275,7 +275,7 @@ class UnfoldRequest(BaseModel):
 def _fold_scope(scope_id: str, chat_id: Optional[str]) -> str:
     """fold 系列端点的 scope 拼接（与 /history 同一规则）。"""
     base_scope = normalize_web_scope_id(scope_id)
-    return f"{base_scope}#{chat_id}" if chat_id else base_scope
+    return f"{base_scope}#{chat_id}" if chat_id and chat_id != "default" else base_scope
 
 
 @router.post("/fold")
@@ -342,13 +342,15 @@ async def cancel_plan(req: CancelPlanRequest) -> Dict[str, Any]:
 
 
 class InterruptRequest(BaseModel):
+    message_id: str = Field(default="", max_length=64)
+    user_id: str = "web_user"
     chat_id: str = "default"
 
 
 @router.post("/interrupt")
 async def interrupt_chat(req: InterruptRequest) -> Dict[str, Any]:
     """中断 Web 回复与所属后台工作，在途模型和工具通过协作式取消收束。"""
-    return await _chat_svc.interrupt_chat(req.chat_id)
+    return await _chat_svc.interrupt_chat(req.chat_id, req.message_id, req.user_id)
 
 
 @router.get("/delegations")

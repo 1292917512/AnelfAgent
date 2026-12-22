@@ -453,3 +453,40 @@ class TestEarlyToolRunner:
             [read, _tc("write_file", "same")], 0, available_tool_names=names, early=early)
         assert records == ["same"] and not successful
         assert len(chain) == 2 and json.loads(chain[1]["content"])["code"] == "CONFLICTING_TOOL_CALL_ID"
+
+
+async def test_failed_turn_drains_started_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模型流给出一个读工具后失败，检查主轮退出时任务是否仍存活。"""
+    from helpers.think_loop_fakes import FakeMind, run_think_loop
+
+    mind = FakeMind()
+    started = asyncio.Event()
+    tasks: list[asyncio.Task[object]] = []
+
+    async def read(*args: object, **kwargs: object) -> str:
+        task = asyncio.current_task()
+        assert task
+        tasks.append(task)
+        started.set()
+        await asyncio.Event().wait()
+        return "ok"
+
+    async def stream(*args: object, **kwargs: object) -> None:
+        ready = kwargs["on_tool_call_ready"]
+        assert callable(ready)
+        ready(SimpleNamespace(id="read-1", name="probe_read", arguments="{}"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        raise RuntimeError("模拟流中断")
+
+    monkeypatch.setattr(tl, "execute_one_tool", read)
+    monkeypatch.setattr(tl, "_concurrency_safe", lambda name: name == "probe_read")
+    monkeypatch.setattr(mind.model_invoker, "invoke", stream)
+    try:
+        with pytest.raises(RuntimeError, match="模拟流中断"):
+            await run_think_loop(mind, tools=[{"type": "function", "function": {"name": "probe_read"}}])
+        await asyncio.sleep(0)
+        assert tasks and all(task.done() for task in tasks), [task.get_name() for task in tasks if not task.done()]
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

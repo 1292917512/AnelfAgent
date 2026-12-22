@@ -84,6 +84,8 @@ def clean_message_for_display(msg: Dict[str, Any]) -> Dict[str, Any]:
         result["id"] = msg["id"]
     if client_id:
         result["cid"] = client_id
+        if msg.get("cancelled"):
+            result["delivery"] = "cancelled"
     ts_ns = msg.get("ts_ns")
     if ts_ns and isinstance(ts_ns, (int, float)) and ts_ns > 0:
         ts = ts_ns / 1e9 if ts_ns > 1e15 else ts_ns
@@ -307,7 +309,8 @@ class ChatService:
         if workspace_context is not None:
             text = inject_workspace_context(text, workspace_context.model_dump())
 
-        scope = build_entity_scope("user", "webui", user_id, chat_id or "")
+        chat_id = None if chat_id == "default" else chat_id
+        scope = self.scope_for_chat(chat_id or "default", user_id)
         sessions = require_runtime().data_center.sqlite.sessions if message_id else None
         if sessions:
             body = json.dumps([message, images or [], files or [], user_name,
@@ -330,20 +333,20 @@ class ChatService:
         return Receipt(status="queued", row_id=None, turn_id="")
 
     async def receipt(self, chat_id: str, message_id: str, user_id: str) -> Receipt:
-        scope = build_entity_scope("user", "webui", user_id, "" if chat_id == "default" else chat_id)
+        scope = self.scope_for_chat(chat_id, user_id)
         return await require_runtime().data_center.sqlite.sessions.receipt(scope, message_id)
 
-    async def memory_mode(self, chat_id: str, mode: MemoryMode | None = None) -> MemoryMode:
-        scope = self.scope_for_chat(chat_id)
+    async def memory_mode(self, chat_id: str, mode: MemoryMode | None = None, user_id: str = "web_user") -> MemoryMode:
+        scope = self.scope_for_chat(chat_id, user_id)
         sessions = require_runtime().data_center.sqlite.sessions
         if mode is not None:
             await sessions.set_mode(scope, mode)
         return await sessions.mode(scope)
 
     @staticmethod
-    def scope_for_chat(chat_id: str) -> str:
+    def scope_for_chat(chat_id: str, user_id: str = "web_user") -> str:
         """chat_id → entity scope（webui 频道固定用户维度的构造规则）。"""
-        return build_entity_scope("user", "webui", "web_user", "" if chat_id == "default" else chat_id)
+        return build_entity_scope("user", "webui", user_id, "" if chat_id == "default" else chat_id)
 
     def update_reply_reasoning(self, chat_id: str, model_id: str, effort: str | None) -> None:
         require_runtime().mind.reply_reasoning.update(self.scope_for_chat(chat_id), model_id, effort)
@@ -374,14 +377,27 @@ class ChatService:
         scope = self.scope_for_chat(chat_id)
         return await plan_tracker.cancel_plan(scope, plan_id, reason="用户取消")
 
-    async def interrupt_chat(self, chat_id: str) -> Dict[str, Any]:
+    async def interrupt_chat(self, chat_id: str, message_id: str = "", user_id: str = "web_user") -> Dict[str, Any]:
         """中断当前回复与所属后台工作；取消结果不自动唤醒新回复。"""
         rt = get_runtime()
         if rt is None:
             return {"status": "error", "error": "runtime 未就绪"}
-        scope = self.scope_for_chat(chat_id)
         from agent.execution_control import stop_execution
-        return await stop_execution(rt.mind, rt.delegation_manager, scope=scope,
+
+        scope = self.scope_for_chat(chat_id, user_id)
+        run_id = "" if message_id else rt.mind.interrupts.run_for_scope(scope)
+        if not run_id:
+            receipt = await rt.data_center.sqlite.sessions.cancel_queued(scope, message_id)
+            if receipt["status"] == "cancelled":
+                if receipt["row_id"] is not None and (pfc := getattr(rt.mind, "pfc", None)) is not None:
+                    pfc.discard_input(scope, receipt["row_id"])
+                return {"status": "ok", "cancelled_input": True}
+            if receipt["status"] == "ambiguous":
+                return {"status": "error", "error": "有多条排队消息，请指定消息编号"}
+            if receipt["status"] != "running" or not receipt["turn_id"]:
+                return {"status": "idle"}
+            run_id = receipt["turn_id"]
+        return await stop_execution(rt.mind, rt.delegation_manager, scope=scope, run_id=run_id,
                                     current_turn_only=True, reason="用户点击停止生成")
 
     # ------------------------------------------------------------------

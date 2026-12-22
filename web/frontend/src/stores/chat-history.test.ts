@@ -205,3 +205,12 @@ it("releases persisted history without discarding local state and aborts the pen
   await loading;
   expect(buckets.A?.messages).toHaveLength(0);
 });
+
+it("keeps the server cancellation when a lost send is reconciled by client id", async () => {
+  buckets.A!.messages.push({ role: "user", content: "A", cid: "first", delivery: "unknown" });
+  vi.mocked(chatApi.history).mockResolvedValueOnce(response([
+    { role: "user", content: "A", id: 11, cid: "first", delivery: "cancelled" },
+  ]));
+  await makeHistory().load();
+  expect(buckets.A?.messages).toEqual([expect.objectContaining({ id: 11, delivery: "cancelled" })]);
+});

@@ -75,13 +75,18 @@ class TestMicrocompact:
 
 
 class TestCircuitBreaker:
-    def test_broken_after_consecutive_failures(self):
+    def test_broken_after_consecutive_failures(self, monkeypatch: pytest.MonkeyPatch) -> None:
         c = _compressor(max_consecutive_failures=3)
         assert c.should_compress([], last_input_tokens=80000)
         for _ in range(3):
             c._record_compress_result(False)
-        assert c._broken
+        assert c._cooling_down("")
         assert not c.should_compress([], last_input_tokens=80000)
+        assert c.should_compress([], last_input_tokens=80000, scope="another")
+        monkeypatch.setattr("agent.context.compressor.time.monotonic", lambda: float("inf"))
+        assert c.should_compress([], last_input_tokens=80000)
+        c._record_compress_result(True)
+        assert not c._failures
 
     def test_success_resets_counter(self):
         c = _compressor(max_consecutive_failures=3)
@@ -89,7 +94,7 @@ class TestCircuitBreaker:
         c._record_compress_result(False)
         c._record_compress_result(True)
         c._record_compress_result(False)
-        assert not c._broken
+        assert not c._cooling_down("")
 
 
 class TestRehydration:

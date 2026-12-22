@@ -96,9 +96,9 @@ export const chatApi = {
       "/chat/chats", { params: { user_id: userId } },
     ),
   botName: () => api.get<{ name: string }>("/chat/bot-name"),
-  interrupt: (chatId?: string) =>
+  interrupt: (chatId?: string, messageId?: string) =>
     api.post<ActivityControlResult>(
-      "/chat/interrupt", { chat_id: chatId ?? "default" }, { errorFeedback: "local" },
+      "/chat/interrupt", { chat_id: chatId ?? "default", message_id: messageId }, { errorFeedback: "local" },
     ),
   delegations: (chatId?: string) =>
     api.get<{ running: RunningDelegation[] }>(

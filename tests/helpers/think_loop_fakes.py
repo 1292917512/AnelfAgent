@@ -89,7 +89,7 @@ class FakePFC:
     def collect_images(self, scope: str, *, through_id: int) -> nullcontext[dict]:
         return nullcontext({})
 
-    def collect_media(self, scope: str = "") -> list:
+    def collect_media(self, scope: str = "", *, through_id: int | None = None) -> list:
         return []
 
 class FakeToolAssembly:

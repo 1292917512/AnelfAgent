@@ -78,7 +78,7 @@ class DatabaseRowEditor:
             and stale_embedding_col == "embedding_blob"
             and assignments.get("embedding_blob") is None
         )
-        async with self._row_write(db_id, table, conn):
+        async with self._row_write(db_id, table, conn, rowid):
             cursor = await conn.execute(
                 f'UPDATE "{table}" SET {set_sql} WHERE rowid = ?',
                 (*assignments.values(), rowid),
@@ -97,17 +97,27 @@ class DatabaseRowEditor:
         require_database(db_id, DatabaseCapability.EDIT)
         conn = await self._sqlite.connection(db_id)
         await self._sqlite.writable_columns(conn, table)
-        async with self._row_write(db_id, table, conn):
+        async with self._row_write(db_id, table, conn, rowid):
             cursor = await conn.execute(f'DELETE FROM "{table}" WHERE rowid = ?', (rowid,))
         if cursor.rowcount == 0:
             raise DatabaseError(f"行不存在: rowid={rowid}", status_code=404)
         log(f"数据库管理: 删除行 {db_id}/{table} rowid={rowid}", "DEBUG", tag="数据库")
 
     @asynccontextmanager
-    async def _row_write(self, db_id: str, table: str, conn: aiosqlite.Connection) -> AsyncIterator[None]:
+    async def _row_write(
+        self, db_id: str, table: str, conn: aiosqlite.Connection, rowid: int | None = None,
+    ) -> AsyncIterator[None]:
         """提交行编辑；失败或取消时回滚，并使运行时会话窗口重新取数。"""
         try:
             async with self._sqlite.transaction(db_id, conn):
+                if db_id == "agent" and table == "conversation_messages" and rowid is not None:
+                    from agent.storage.conversation_visibility import invalidate_summary
+
+                    rows = await conn.execute_fetchall(
+                        "SELECT scope_type,scope_id FROM conversation_messages WHERE rowid=?", (rowid,),
+                    )
+                    for row in rows:
+                        await invalidate_summary(conn, row[0], row[1])
                 yield
         finally:
             # commit 取消时可能已落盘；窗口必须重新取数而非猜测事务结果。

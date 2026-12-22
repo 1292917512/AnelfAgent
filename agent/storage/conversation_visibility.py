@@ -16,7 +16,8 @@ _ACTIVE_FOLD = """
     WHERE f.scope_type=m.scope_type AND f.scope_id=m.scope_id AND f.active=1
       AND m.id > f.from_msg_id AND m.id <= f.to_msg_id
 """
-VISIBLE_MESSAGE = f"NOT EXISTS (SELECT 1 {_ACTIVE_FOLD})"
+_NOT_CANCELLED = "NOT EXISTS (SELECT 1 FROM chat_receipts c WHERE c.row_id=m.id AND c.status='cancelled')"
+VISIBLE_MESSAGE = f"{_NOT_CANCELLED} AND NOT EXISTS (SELECT 1 {_ACTIVE_FOLD})"
 
 # 允许从更早处重新换向。嵌套时只保留最外层标记，并以段尾行号推进水位。
 _WINDOW = f"""
@@ -24,7 +25,7 @@ _WINDOW = f"""
     LEFT JOIN conversation_folds AS fold ON fold.id = (
         SELECT f.id {_ACTIVE_FOLD} ORDER BY f.from_msg_id, f.id LIMIT 1
     )
-    WHERE (fold.id IS NULL OR m.id=fold.to_msg_id)
+    WHERE {_NOT_CANCELLED} AND (fold.id IS NULL OR m.id=fold.to_msg_id)
 """
 
 
@@ -51,22 +52,31 @@ async def fetch_window(
     if not scopes:
         return []
     bounds, params = _bounds(scopes, watermarks, watermark_ids)
-    direction = "ASC" if oldest else "DESC"
+    # 摘要按行号截取连续前缀，呈现才按时间排序，防止迟到消息推进水位跳过其他行。
+    order = "m.id ASC" if oldest else "m.ts_ns DESC, m.id DESC"
     cursor = await db.execute(f"""
         SELECT m.id, m.scope_type, m.scope_id, m.role,
-               CASE WHEN fold.id IS NULL THEN m.content END, m.ts_ns, fold.folded_count, fold.summary
+               CASE WHEN fold.id IS NULL THEN m.content END, m.ts_ns, fold.folded_count, fold.summary, m.reply_pending
         {_WINDOW} AND ({bounds})
-        ORDER BY m.ts_ns {direction}, m.id {direction} LIMIT ?
+        ORDER BY {order} LIMIT ?
     """, (*params, limit))
     rows = []
-    for row_id, kind, scope_id, role, content, ts, count, summary in await cursor.fetchall():
+    blocked: set[tuple[str, str]] = set()
+    for row_id, kind, scope_id, role, content, ts, count, summary, pending in await cursor.fetchall():
+        if oldest:
+            if pending and count is None:
+                blocked.add((kind, scope_id))
+            if (kind, scope_id) in blocked:
+                continue
         if count is not None:
             role = "system"
             content = (f"[换向折叠] 用户从此处换了方向：其后 {count} 条消息"
                        f"已折叠（不再回放进上下文，可在数据库查看/恢复）。"
                        f"弃置路径摘要：{summary or '（无）'}")
         rows.append(dict(id=row_id, scope_type=kind, scope_id=scope_id, role=role, content=content, ts_ns=ts))
-    if not oldest:
+    if oldest:
+        rows.sort(key=lambda item: (item["ts_ns"], item["id"]))
+    else:
         rows.reverse()
     return rows
 
@@ -83,6 +93,17 @@ async def window_count(
         f"SELECT 1 FROM conversation_folds WHERE active=1 AND ({keys}) LIMIT 1",
         [part for scope in scopes for part in scope],
     )
-    source = _WINDOW + " AND" if folded else "FROM conversation_messages AS m WHERE"
+    source = _WINDOW + " AND" if folded else f"FROM conversation_messages AS m WHERE {_NOT_CANCELLED} AND"
     cursor = await db.execute(f"SELECT COUNT(*) {source} ({bounds})", params)
     return int(required_row(await cursor.fetchone())[0])
+
+
+async def invalidate_summary(db: aiosqlite.Connection, kind: str, sid: str) -> None:
+    """在原文变更事务内丢弃相关摘要，包含引用这个别名的合并摘要。"""
+    await db.execute("""
+        DELETE FROM conversation_summary WHERE (scope_type=? AND scope_id=?)
+        OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(watermarks_json) THEN watermarks_json ELSE '{}' END)
+                   WHERE key=?)
+        OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(watermark_ids_json) THEN watermark_ids_json ELSE '{}' END)
+                   WHERE key=?)
+    """, (kind, sid, f"{kind}:{sid}", f"{kind}:{sid}"))

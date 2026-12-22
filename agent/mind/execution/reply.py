@@ -13,7 +13,7 @@ import uuid
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
-from agent.memory.access import memory_boundary
+from agent.memory.access import memory_boundary, observe_inputs
 from agent.mind.autonomous import MindPhase
 from agent.mind.execution.loop import think_loop
 from agent.mind.execution.messages import (
@@ -51,7 +51,8 @@ async def run_owned_reply(mind: Mind, anything: Everything, *, phase: Literal["r
     mind._active_scopes.add(scope)
     mind._reply_idle_event.clear()
     try:
-        with memory_boundary(scope, getattr(anything, "_reply_input_ids", frozenset())), mind.reply_reasoning.turn(scope, mind.models.llm, anything.reply_reasoning):
+        with memory_boundary(scope), mind.reply_reasoning.turn(scope, mind.models.llm, anything.reply_reasoning):
+            await observe_inputs(scope, getattr(anything, "_reply_input_ids", frozenset()))
             try:
                 await mind.conversation_data.router.sqlite.record_reply_checkpoint(
                     scope, adapter_key=adapter, phase=phase,
@@ -110,14 +111,18 @@ async def reply_entry(
         await fail_reply(mind, anything, exc, completion=completion)
     finally:
         if sessions is not None:
-            covered = initial_ids | frozenset(completion.get("observed_inputs", ()))
-            delivered = frozenset(completion.get("delivered_inputs", ()))
+            observed = frozenset(completion.get("observed_inputs", ()))
+            covered = getattr(anything, "_reply_input_ids", initial_ids) | observed
+            covered -= frozenset(completion.get("settled_inputs", ()))
+            delivered = covered & frozenset(completion.get("delivered_inputs", ()))
             turn_id = str(completion.get("turn_id", ""))
-            reason = completion.get("reason")
-            status = "completed" if reason == "completed" else "interrupted" if reason == "interrupted" else "unknown"
+            # 正常结算在原消息事务内完成。未确认的来信仍可恢复。
             try:
-                await sessions.progress(scope, delivered, turn_id, "delivered")
-                await sessions.progress(scope, covered - delivered, turn_id, status)
+                if delivered:
+                    await mind.conversation_data.router.sqlite.acknowledge_inputs(
+                        scope, delivered, turn_id=turn_id, delivered=delivered,
+                    )
+                await sessions.progress(scope, covered - delivered, turn_id, "unknown")
             except Exception as exc:
                 log(f"更新会话回执失败: {exc}", "WARNING")
     return completion.get("reason") == "completed"
@@ -164,7 +169,13 @@ async def reply_loop(
                 completion["turn_id"] = activity.turn_id
             if adapter_key == "webui" and getattr(anything, "_reply_input_ids", None):
                 sessions = mind.conversation_data.router.sqlite.sessions
-                await sessions.progress(scope, anything._reply_input_ids, activity.turn_id, "running")
+                cancelled = await sessions.claim(scope, anything._reply_input_ids, activity.turn_id)
+                anything._reply_input_ids -= cancelled
+                if not anything._reply_input_ids:
+                    activity.status = "cancelled"
+                    if completion is not None:
+                        completion["reason"] = "interrupted"
+                    return
             _interrupts = getattr(mind, "interrupts", None)
             # 推送水位必须在 base 快照之前读取：快照与水位读取之间的到达窗口内，
             # 推送既未进入 base、又被 drain_inflight 按 seq≤水位丢弃，导致吞推送。
@@ -177,16 +188,30 @@ async def reply_loop(
                     push_watermark = 0
 
             async def prepare() -> tuple[List[Dict], List[Dict]]:
-                pending_media = mind.pfc.collect_media(scope=scope)
+                pending_media = (mind.pfc.collect_media(scope=scope, through_id=max(anything._reply_input_ids))
+                                 if adapter_key == "webui" and getattr(anything, "_reply_input_ids", None)
+                                 else mind.pfc.collect_media(scope=scope))
                 if pending_media:
                     from agent.mind.execution.media_pipeline import process_segments
                     media_texts = await process_segments(pending_media, scope)
                     if media_texts:
                         await mind.conversation_data.append_context(anything, "\n".join(media_texts))
                 mark_turn("recall")
-                messages = await coordinator.prepare_recollection(
-                    mind, anything=anything, reply_effort=effort,
-                )
+                conversation = None
+                if adapter_key == "webui" and getattr(anything, "_reply_input_ids", None):
+                    conversation = await mind.conversation_data.get_conversation_record_by_everything(anything)
+                    pending = frozenset(m["_source"]["id"] for m in conversation if m.get("_source", {}).get("pending"))
+                    extra = pending - anything._reply_input_ids
+                    if extra:
+                        cancelled = await mind.conversation_data.router.sqlite.sessions.claim(scope, extra, activity.turn_id)
+                        conversation = [m for m in conversation if m.get("_source", {}).get("id") not in cancelled]
+                        anything._reply_input_ids |= extra - cancelled
+                if conversation is None:
+                    messages = await coordinator.prepare_recollection(mind, anything=anything, reply_effort=effort)
+                else:
+                    messages = await coordinator.prepare_recollection(
+                        mind, conversation_list=conversation, anything=anything, reply_effort=effort,
+                    )
                 mark_turn("recalled")
                 _, through_id = snapshot_watermark(messages)
                 with mind.pfc.collect_images(scope, through_id=through_id) as pending_images:

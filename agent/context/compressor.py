@@ -15,7 +15,7 @@
 - 压缩后使 Prompt 层缓存失效（volatile 层内容已变化）
 
 Model Experience:
-- 模型看到什么：自动折叠或摘要由容量阈值触发；容量充足且未请求手动压缩时保留已呈现的原文。
+- 模型看到什么：待回复原文不截断，已处理长文保留带行号的首尾摘录。自动折叠或摘要由容量阈值触发；容量充足且未请求手动压缩时保留已呈现的原文。
 - token 影响：接近阈值时每次回复可提前调用一次摘要模型；只在实际采用后缩短输入。
 - 缓存影响：容量充足时不因调用次数改写工具链前缀；完整压缩仍登记合法断裂。
 """
@@ -27,8 +27,9 @@ import json
 import re
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from weakref import WeakValueDictionary
 
 from agent.context.message_schema import is_genuine_user_message
 from agent.context.ports import CompressionHost
@@ -115,6 +116,11 @@ class CompressionMetrics:
     last_ratio: float = 0.0
     last_at: float = 0.0
     failures: int = 0
+    prepared_started: int = 0
+    prepared_adopted: int = 0
+    prepared_ms: int = 0
+    prepared_input_estimate: int = 0
+    prepared_dropped: dict[str, int] = field(default_factory=dict)
 
     def record(self, before: int, after: int) -> None:
         self.total_compressions += 1
@@ -131,6 +137,11 @@ class CompressionMetrics:
             "last_ratio": self.last_ratio,
             "last_at": self.last_at,
             "failures": self.failures,
+            "prepared_started": self.prepared_started,
+            "prepared_adopted": self.prepared_adopted,
+            "prepared_ms": self.prepared_ms,
+            "prepared_input_estimate": self.prepared_input_estimate,
+            "prepared_dropped": dict(self.prepared_dropped),
         }
 
 
@@ -296,10 +307,9 @@ class ContextCompressor:
         # scope → focus_topic（空串表示无焦点全量压缩）
         self._manual_requests: Dict[str, str] = {}
         # per-scope 压缩锁：同一 scope 的压缩串行，其他 scope 互不阻塞
-        self._scope_locks: Dict[str, asyncio.Lock] = {}
+        self._scope_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         # 连续失败熔断（连续 3 次失败后停止尝试）
-        self._consecutive_failures = 0
-        self._broken = False
+        self._failures: OrderedDict[str, tuple[int, float]] = OrderedDict()
 
     @property
     def config(self) -> CompressionConfig:
@@ -469,16 +479,22 @@ class ContextCompressor:
                     first_index = i
         return _RewriteOutcome(cleared, first_index)
 
-    def _record_compress_result(self, success: bool) -> None:
-        """记录压缩成败，连续失败达阈值熔断。"""
+    def _cooling_down(self, scope: str) -> bool:
+        return self._failures.get(scope, (0, 0.0))[1] > time.monotonic()
+
+    def _record_compress_result(self, success: bool, scope: str = "") -> None:
+        """只对当前会话退避，冷却后允许下一次尝试。"""
+        count, _ = self._failures.pop(scope, (0, 0.0))
         if success:
-            self._consecutive_failures = 0
             return
-        self._consecutive_failures += 1
-        if self._consecutive_failures >= self.config.max_consecutive_failures:
-            self._broken = True
-            log(f"上下文压缩连续失败 {self._consecutive_failures} 次，已熔断（本会话不再尝试）",
-                "WARNING", tag="压缩")
+        count += 1
+        retry = 0.0
+        if count >= self.config.max_consecutive_failures:
+            retry = time.monotonic() + 60
+            log(f"会话 {scope} 压缩连续失败 {count} 次，暂停 60 秒", "WARNING", tag="压缩")
+        self._failures[scope] = count, retry
+        if len(self._failures) > 256:
+            self._failures.popitem(last=False)
 
     # ------------------------------------------------------------------
     # 溢出检测
@@ -708,7 +724,7 @@ class ContextCompressor:
             scope: str = "",
     ) -> bool:
         """判断是否需要压缩（真实用量优先，估算兜底；支持手动请求）。"""
-        if not self.config.enabled or self._broken:
+        if not self.config.enabled or self._cooling_down(scope):
             return False
         if scope and scope in self._manual_requests:
             return True
@@ -720,7 +736,7 @@ class ContextCompressor:
 
     def can_prepare(self, scope: str) -> bool:
         """手动指定焦点、停用或熔断时禁止采用预生成摘要。"""
-        return self.config.enabled and self.config.prepare_ahead and not self._broken and scope not in self._manual_requests
+        return self.config.enabled and self.config.prepare_ahead and not self._cooling_down(scope) and scope not in self._manual_requests
 
     def request_manual(self, scope: str, focus_topic: str = "") -> None:
         """请求手动压缩（下一轮 LLM 调用前生效），可指定保留焦点主题。"""
@@ -731,21 +747,9 @@ class ContextCompressor:
         """消费该 scope 的手动压缩请求，返回焦点主题（无请求返回 None）。"""
         return self._manual_requests.pop(scope, None)
 
-    _SCOPE_LOCKS_MAX = 256  # per-scope 锁表容量上限（防长运行进程按 scope 无限累积）
-
     def scope_lock(self, scope: str) -> asyncio.Lock:
-        """取该 scope 的压缩锁（惰性创建，容量有界，优先淘汰空闲锁）。"""
-        lock = self._scope_locks.get(scope)
-        if lock is None:
-            if len(self._scope_locks) >= self._SCOPE_LOCKS_MAX:
-                for key, old in list(self._scope_locks.items()):
-                    if not old.locked():
-                        self._scope_locks.pop(key, None)
-                    if len(self._scope_locks) < self._SCOPE_LOCKS_MAX:
-                        break
-            lock = asyncio.Lock()
-            self._scope_locks[scope] = lock
-        return lock
+        """持有者和等待者保留强引用，最后一个使用者退出后可回收。"""
+        return self._scope_locks.setdefault(scope, asyncio.Lock())
 
     # ------------------------------------------------------------------
     # 压缩执行
@@ -759,6 +763,7 @@ class ContextCompressor:
             scope: str = "",
             focus_topic: str = "",
             preview: bool = False,
+            defer_commit: bool = False,
             summarizer: Optional[Callable[[str], Any]] = None,
             tools: Optional[List[Dict]] = None,
     ) -> Tuple[List[Dict], List[Dict]]:
@@ -855,7 +860,7 @@ class ContextCompressor:
             summary = await self._summarize(
                 middle, summarizer,
                 focus_topic=focus_topic, previous_summary=previous_summary,
-                prefix_messages=prefix_messages, tools=tools,
+                prefix_messages=prefix_messages, tools=tools, preview=preview,
             )
 
         # 4. 清理尾部孤儿 tool 消息（其 assistant 调用已被压缩），
@@ -865,6 +870,9 @@ class ContextCompressor:
 
         # 5. 重组：头部 system + 保首轮 + 压缩反馈 + 保留的用户原话 + 保尾轮
         new_base = head_system + head
+        user_note = ("下方长消息仅保留首尾，涉及省略部分时可按行号核对原文。"
+                     if any((m.get("_source") or {}).get("excerpt") for m in preserved_users)
+                     else "期间用户的原话完整保留在下方。")
         if summary:
             feedback_content = (
                 f"{_COMPRESSION_FEEDBACK_PREFIX} 为节省上下文空间，之前 {compressed_count} 条对话已压缩为以下摘要。"
@@ -872,13 +880,13 @@ class ContextCompressor:
                 f"{summary}"
             )
             if preserved_users:
-                feedback_content += "\n（该时段内用户的原话未压缩，已完整保留在下方）"
+                feedback_content += "\n" + user_note
             new_base.append({"role": "system", "content": feedback_content,
                              "_source": {"origin": "compression"}})
         elif preserved_users:
             new_base.append({"role": "system", "content": (
                 f"{_COMPRESSION_FEEDBACK_PREFIX} 为节省上下文空间，早期 {compressed_count} 条执行过程已省略，"
-                "期间用户的原话完整保留在下方。"
+                f"{user_note}"
             ), "_source": {"origin": "compression"}})
         new_base += preserved_users
         # 文件清单消息：独立承载，不随摘要文本衰减；下次压缩时经
@@ -898,7 +906,7 @@ class ContextCompressor:
                 "WARNING", tag="压缩",
             )
 
-        if not preview:
+        if not preview and not defer_commit:
             self.commit_summary(scope, before_tokens, self.estimate_tokens(new_base + new_chain))
         return new_base, new_chain
 
@@ -993,6 +1001,7 @@ class ContextCompressor:
             focus_topic: str = "",
             previous_summary: str = "",
             prefix_messages: Optional[List[Dict]] = None,
+            preview: bool = False,
             tools: Optional[List[Dict]] = None,
     ) -> str:
         """生成中间轮次摘要（LLM 优先，失败回退确定性拼接）。
@@ -1015,13 +1024,15 @@ class ContextCompressor:
         # 前缀复用路径（辅助调用复用主对话前缀，命中供应商 KV 缓存）
         if prefix_messages and tools:
             try:
+                if preview:
+                    self.metrics.prepared_input_estimate += self.estimate_request_tokens(prefix_messages, tools)
                 text = await self._summarize_with_prefix(
                     prefix_messages, tools, focus_directive, previous_block,
                 )
                 if text:
                     return text
             except Exception as exc:
-                self.metrics.failures += 1
+                self.metrics.failures += int(not preview)
                 log(
                     f"前缀复用摘要失败，回退文本渲染路径: {exc}",
                     "WARNING", tag="压缩",
@@ -1037,14 +1048,15 @@ class ContextCompressor:
             return fallback
 
         async def _call(batch: List[Dict]) -> str:
-            result = summarizer(
-                _SUMMARY_PROMPT.format(
-                    max_chars=self.config.summary_max_chars,
-                    conversation=self._render_for_summary(batch),
-                    focus_directive=focus_directive,
-                    previous_block=previous_block,
-                )
+            prompt = _SUMMARY_PROMPT.format(
+                max_chars=self.config.summary_max_chars,
+                conversation=self._render_for_summary(batch),
+                focus_directive=focus_directive,
+                previous_block=previous_block,
             )
+            if preview:
+                self.metrics.prepared_input_estimate += self.estimate_tokens([{"role": "user", "content": prompt}])
+            result = summarizer(prompt)
             if hasattr(result, "__await__"):
                 result = await result
             return (getattr(result, "content", None) or str(result or "")).strip()
@@ -1071,7 +1083,7 @@ class ContextCompressor:
             if text:
                 return text[: self.config.summary_max_chars]
         except Exception as exc:
-            self.metrics.failures += 1
+            self.metrics.failures += int(not preview)
             log(f"压缩摘要生成失败，回退确定性摘要: {exc}", "WARNING", tag="压缩")
         fallback = self._fallback_summary(middle)
         if previous_summary:
@@ -1173,18 +1185,21 @@ class ContextCompressor:
         单条超 user_max_chars 时截断兜底，防超大粘贴常驻上下文；
         非纯文本内容（视觉图片 block 列表等）不抽出，随摘要处理。
         """
-        if not self.config.keep_user_messages:
-            return [], middle
         preserved: List[Dict] = []
         rest: List[Dict] = []
         for msg in middle:
-            if is_genuine_user_message(msg):
+            source = msg.get("_source") or {}
+            if msg.get("role") == "user" and (source.get("pending") or source.get("excerpt")):
+                preserved.append(msg)
+            elif self.config.keep_user_messages and is_genuine_user_message(msg):
                 content = msg["content"]
                 limit = self.config.user_max_chars
                 if limit > 0 and len(content) > limit:
-                    msg = {**msg, "content": (
-                        content[:limit] + f"…（原文 {len(content)} 字符，已截断）"
-                    )}
+                    ref = f"，可用 get_conversation(row_id={source['id']}) 回读" if source.get("id") else ""
+                    half = limit // 2
+                    marker = f"…（中间已截断，原文 {len(content)} 字符{ref}）…"
+                    msg = {**msg, "content": content[:half] + marker + content[-(limit - half):],
+                           "_source": {**source, "excerpt": True}}
                 preserved.append(msg)
             else:
                 rest.append(msg)

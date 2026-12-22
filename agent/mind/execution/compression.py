@@ -85,6 +85,7 @@ async def _compress_context(
         scope: str,
         tools: Optional[List[Dict]] = None,
         prepared: tuple[List[Dict], List[Dict]] | None = None,
+        pending: Optional[List[Dict]] = None,
 ) -> tuple[List[Dict], List[Dict]]:
     """执行上下文压缩（保头保尾 + 中间摘要），返回新的 (base_messages, tool_chain)。
 
@@ -101,24 +102,30 @@ async def _compress_context(
                 base_messages, tool_chain,
                 scope=scope,
                 summarizer=mind.model_invoker.summarize_text,
-                tools=tools,
+                tools=tools, defer_commit=True,
             )
     except Exception as exc:
-        mind.compressor._record_compress_result(False)
+        mind.compressor._record_compress_result(False, scope)
         log(f"上下文压缩失败: {exc}", "WARNING", tag="压缩")
         raise
     if new_base is base_messages and new_chain is tool_chain:
         return base_messages, tool_chain
-    mind.compressor._record_compress_result(True)
-    # 压缩整体重写前缀 = 已知断裂：登记后下次校验重建基线（不误报漂移），
-    # 快照/命中率列表据因标识"压缩"而非"平台波动"
-    from agent.context.prefix_guard import prefix_guard
-    prefix_guard.note_legal_break(scope, "compress")
+    mind.compressor._record_compress_result(True, scope)
     async with activity_step("file_restore"):
         rehydrated = await asyncio.to_thread(_rehydrate_recent_files, scope)
     if rehydrated:
         new_chain = [*new_chain, {"role": "system", "content": rehydrated,
                                   "_source": {"origin": "rehydration"}}]
+    # 仅比较发生变化的历史和相同的尾部与工具，文件恢复和媒体都计入最终预算。
+    suffix = pending or []
+    before = mind.compressor.estimate_request_tokens(base_messages + tool_chain + suffix, tools)
+    after = mind.compressor.estimate_request_tokens(new_base + new_chain + suffix, tools)
+    if after >= before:
+        log(f"压缩后没有节省输入，保留原文 ({before} -> {after})", "DEBUG", tag="压缩")
+        return base_messages, tool_chain
+    mind.compressor.commit_summary(scope, before, after)
+    from agent.context.prefix_guard import prefix_guard
+    prefix_guard.note_legal_break(scope, "compress")
     return new_base, new_chain
 
 
@@ -197,7 +204,7 @@ async def _handle_overflow(
     async with mind.compressor.scope_lock(ctx.current_scope):
         base, chain = await _compress_context(
             mind, ctx.base_messages, history, ctx.current_scope,
-            tools=ctx.active_tools,
+            tools=ctx.active_tools, pending=pending,
         )
     if (ctx.base_messages, history) == (base, chain):
         log("上下文已超限且没有可压缩的历史，停止重复提交相同请求", "WARNING", tag="压缩")

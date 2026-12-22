@@ -211,7 +211,7 @@ class _MergeMemory(FakePFC):
         images, self.pending_images = self.pending_images, {}
         return nullcontext(images)
 
-    def collect_media(self, scope: str = "") -> list:
+    def collect_media(self, scope: str = "", *, through_id: int | None = None) -> list:
         self.media_drained += 1
         media, self.pending_media = self.pending_media, []
         return media

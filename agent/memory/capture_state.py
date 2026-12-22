@@ -71,6 +71,15 @@ class CaptureJournal:
     def __init__(self, store: MemoryStore) -> None:
         self.store = store
 
+    async def pending_scopes(self, limit: int) -> list[tuple[str, str]]:
+        """优先恢复尚有在途批次的会话。"""
+        db = await self.store._get_db()
+        rows = await db.execute_fetchall(
+            "SELECT scope_key FROM capture_cursors WHERE pending_json<>'' ORDER BY updated_ns LIMIT ?", (limit,),
+        )
+        scopes = (row[0].partition(":") for row in rows)
+        return [(kind, sid) for kind, sep, sid in scopes if sep]
+
     async def load(self, scope: str) -> CaptureState:
         db = await self.store._get_db()
         cursor = await db.execute(

@@ -296,14 +296,18 @@ class TestUserMessagePreservation:
         compressible = [
             self._user("首轮"),
             {"role": "assistant", "content": "回答 " + "内容" * 100},
-            self._user("粘贴" * 100),
+            {**self._user("粘贴" * 100 + "最终要求，先不要发布"), "_source": {"origin": "conversation", "id": 42}},
             {"role": "assistant", "content": "回答2 " + "内容" * 100},
             self._user("最近"),
             {"role": "assistant", "content": "回答3"},
         ]
         new_base, _ = await c.compress_messages(base, compressible, scope="s")
         preserved = [m for m in new_base if m.get("role") == "user" and "已截断" in str(m.get("content", ""))]
-        assert preserved and len(preserved[0]["content"]) < 130
+        excerpt = preserved[0]["content"]
+        assert "row_id=42" in excerpt and excerpt.endswith("最终要求，先不要发布") and len(excerpt) < 150
+        assert all("完整保留" not in m["content"] for m in new_base)
+        original = {**compressible[2], "_source": {"origin": "conversation", "id": 42, "pending": True}}
+        assert c._extract_user_messages([original])[0] == [original]
 
     async def test_disabled_falls_back_to_summary(self) -> None:
         """keep_user_messages=False 时退回旧行为：user 消息一并进摘要。"""

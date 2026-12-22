@@ -149,12 +149,22 @@ export const useChatStore = create<ChatState>((set, get) => {
     onLoaded: (id) => { void refreshDetails(id); },
   });
 
+  function markCancelled(chatId: string, cid: string): void {
+    const bucket = get().buckets[chatId];
+    if (!bucket) return;
+    if (bucket.sendingCid === cid) clearSendWatchdog(chatId);
+    updateBucket(chatId, (current) => ({
+      ...(current.sendingCid === cid ? { sending: false, sendingSince: null, sendingCid: undefined } : {}),
+      messages: current.messages.map((message) => message.cid === cid ? { ...message, delivery: "cancelled" } : message),
+    }));
+  }
+
   function settleSubmission(chatId: string, finishedCid?: string): void {
     const bucket = get().buckets[chatId];
     if (!bucket?.sending) return;
     const current = bucket.sendingCid ? bucket.messages.find((msg) => msg.cid === bucket.sendingCid)
       : [...bucket.messages].reverse().find((msg) => msg.role === "user");
-    if ((finishedCid && finishedCid === bucket.sendingCid) || current?.delivery === "failed"
+    if ((finishedCid && finishedCid === bucket.sendingCid) || current?.delivery === "failed" || current?.delivery === "cancelled"
       || submissionFinished(useActivityStore.getState().runs, chatId, current)) {
       clearSendWatchdog(chatId);
       updateBucket(chatId, () => ({ sending: false, sendingSince: null, sendingCid: undefined }));
@@ -341,16 +351,17 @@ export const useChatStore = create<ChatState>((set, get) => {
     interrupt: async () => {
       const chatId = get().activeChatId;
       const run = activeChatRun(useActivityStore.getState().runs, chatId);
+      const cid = get().buckets[chatId]?.sendingCid;
       if (get().buckets[chatId]?.interruptPending || run?.control === "stopping") return;
       updateBucket(chatId, () => ({ interruptPending: true }));
       try {
         const r = run ? await workspaceApi.controlActivity(run.id, "stop")
-          : await chatApi.interrupt(chatId === DEFAULT_CHAT_ID ? undefined : chatId);
+          : await chatApi.interrupt(chatId === DEFAULT_CHAT_ID ? undefined : chatId, cid);
         if (r.data.status === "error") throw new Error(r.data.error || i18n.t("activity.control.failed", { ns: "workbench" }));
         const failed = r.data.background?.filter((task) => !task.ok).length ?? 0;
         if (failed) toast.error(i18n.t("activity.control.backgroundPending", { ns: "workbench", count: failed }));
-        // 无进行中的回复/子代理：本地直接复位发送态，避免空等 turn_end
-        if (r.data?.status === "idle") {
+        if (r.data.cancelled_input && cid) markCancelled(chatId, cid);
+        if (!run && r.data.status === "idle" && !cid && !get().buckets[chatId]?.sendingCid) {
           clearSendWatchdog(chatId);
           updateBucket(chatId, () => ({ sending: false, sendingSince: null, sendingCid: undefined }));
         }
@@ -552,7 +563,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       armSendWatchdog(chatId, checkPendingReply);
 
       try {
-        await chatApi.send(
+        const response = await chatApi.send(
           text.trim() || " ",
           "web_user",
           userName,
@@ -562,6 +573,10 @@ export const useChatStore = create<ChatState>((set, get) => {
           messageId,
           ...(reasoning ? [reasoning] as const : []),
         );
+        if (response?.data?.status === "cancelled") {
+          markCancelled(chatId, messageId);
+          return false;
+        }
         if (get().buckets[chatId]) updateBucket(chatId, (current) => ({
           inputDraft: current.inputDraft === text ? "" : current.inputDraft,
           messages: current.messages.map((message) => message.cid === messageId && message.delivery === "submitting" ? { ...message, delivery: "submitted" } : message),
@@ -569,10 +584,11 @@ export const useChatStore = create<ChatState>((set, get) => {
         if (stream.active) void syncConversation(chatId);
         return true;
       } catch (error) {
+        if (get().buckets[chatId]?.messages.some((msg) => msg.cid === messageId && msg.delivery === "cancelled")) return false;
         if (axios.isAxiosError(error) && !error.response && !axios.isCancel(error)) {
           if (get().buckets[chatId]) updateBucket(chatId, (current) => ({
             inputDraft: current.inputDraft === text ? "" : current.inputDraft,
-            messages: current.messages.map((message) => message.cid === messageId ? { ...message, delivery: "unknown" } : message),
+            messages: current.messages.map((message) => message.cid === messageId && message.delivery !== "cancelled" ? { ...message, delivery: "unknown" } : message),
           }));
           void history.refresh(chatId);
           return false;

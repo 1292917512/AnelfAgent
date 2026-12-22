@@ -388,6 +388,9 @@ class MemoryConnectionManager:
         """)
         await self._ensure_column(db, "capture_cursors", "counted_msg_id", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column(db, "capture_cursors", "pending_json", "TEXT NOT NULL DEFAULT ''")
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_capture_pending ON capture_cursors(updated_ns) WHERE pending_json<>''"
+        )
 
         # ---- 工具错误追踪表 ----
         await db.execute("""

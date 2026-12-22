@@ -24,7 +24,7 @@ export interface ChatMeta {
 
 export type MemoryMode = "normal" | "read-only" | "off";
 export interface MessageReceipt {
-  status: "queued" | "accepted" | "running" | "completed" | "delivered" | "failed" | "interrupted" | "unknown";
+  status: "queued" | "accepted" | "running" | "completed" | "delivered" | "failed" | "interrupted" | "cancelled" | "unknown";
   row_id: number | null;
   turn_id: string;
 }
@@ -57,7 +57,7 @@ export interface ChatMessage {
   /** epoch 秒：历史消息来自后端 ts_ns，本地/SSE 消息为到达时刻；时间线合排用 */
   ts?: number;
   id?: number;
-  delivery?: "submitting" | "submitted" | "failed" | "unknown";
+  delivery?: "submitting" | "submitted" | "failed" | "cancelled" | "unknown";
   cid?: string;
   media_type?: string;
   url?: string;
@@ -357,6 +357,7 @@ export type ChatSseEventData = ChatSseEventMap[ChatSseEventName];
 
 /** 历史消息（GET /chat/history 返回项） */
 export interface ChatHistoryMessage {
+  delivery?: "cancelled";
   id?: number;
   cid?: string;
   role: string;

@@ -38,8 +38,10 @@ async def _compact_history(ctx: ExecutionContext, state: RoundState, history_end
             candidate = getattr(state, "prepared", None)
             ready = await candidate.take(ctx, history) if candidate else None
             base, chain = await _compress_context(
-                mind, ctx.base_messages, history, scope, tools=ctx.active_tools, prepared=ready,
+                mind, ctx.base_messages, history, scope, tools=ctx.active_tools, prepared=ready, pending=pending,
             )
+            if ready is not None and candidate is not None:
+                candidate.finish("no_gain" if base is ctx.base_messages and chain is history else "adopted")
             if base is ctx.base_messages and chain is history:
                 return
             ctx.base_messages, ctx.tool_chain = base, chain + pending

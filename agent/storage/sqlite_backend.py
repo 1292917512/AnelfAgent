@@ -20,7 +20,7 @@ from core.tags import etag_all, get_time_tag, tag_label
 
 from . import conversation_maintenance
 from .conversation_search import ConversationSearch
-from .conversation_visibility import VISIBLE_MESSAGE, fetch_window, window_count
+from .conversation_visibility import VISIBLE_MESSAGE, fetch_window, invalidate_summary, window_count
 from .profile_store import ProfileStore, init_profile_operations, profile_revision
 from .work_history import (
     WorkReceipt,
@@ -132,7 +132,7 @@ class SqliteBackend:
         self._conversation_generation = 0
         self._last_health_check = 0.0
         self._search = ConversationSearch(self._get_db)
-        self.sessions = SessionState(self._get_db, self._write_tx)
+        self.sessions = SessionState(self._get_db, self._write_tx, self.invalidate_conversation_windows)
         self.profiles = ProfileStore(self._get_db, self._write_tx)
         self._register_embedding_backlog()
 
@@ -392,6 +392,10 @@ class SqliteBackend:
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_reply_pending ON conversation_messages(ts_ns) WHERE reply_pending=1"
             )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pending_source ON conversation_messages(scope_type,scope_id) "
+                "WHERE reply_pending=1"
+            )
             if "media_json" not in message_cols:
                 await db.execute(
                     "ALTER TABLE conversation_messages ADD COLUMN media_json TEXT NOT NULL DEFAULT ''"
@@ -617,10 +621,11 @@ class SqliteBackend:
         from agent.context.message_schema import is_genuine_user_message
 
         ts_ns = ts_ns or time.time_ns()
-        from agent.memory.access import effective_mode
+        from agent.session_memory import effective_mode
 
         origin_scope = build_entity_scope(scope_type, "", scope_id)
-        excluded = effective_mode(origin_scope) != "normal"
+        mode = effective_mode(origin_scope)
+        excluded = 2 if mode == "off" else int(mode != "normal")
         pending = trigger_mind and is_genuine_user_message({"role": role, "content": content})
         async with self._write_tx() as db:
             if work is not None:
@@ -630,6 +635,18 @@ class SqliteBackend:
                     if work.checkpoint_ns:
                         await self._discard_recovered_checkpoint(db, work)
                     return None
+                # 恢复记录可能在新进程生成，不能只靠本轮任务上下文继承原文限制。
+                if self.sessions.has_exclusions and (work.input_ids or work.checkpoint_ns):
+                    source, = await db.execute_fetchall(
+                        "SELECT MAX(memory_excluded) FROM conversation_messages WHERE scope_type=? AND scope_id=? "
+                        "AND reply_pending=1 AND (? OR id IN (SELECT value FROM json_each(?)))",
+                        (scope_type, scope_id, bool(work.checkpoint_ns), json.dumps(list(work.input_ids))),
+                    )
+                    excluded = max(excluded, source[0] or 0)
+            if adapter_key == "webui" and role == "user" and message_id and await db.execute_fetchall(
+                "SELECT 1 FROM chat_receipts WHERE scope=? AND cid=? AND status='cancelled'", (origin_scope, message_id),
+            ):
+                return None
             if message_id and await self._conversation_has_duplicate(
                 db, scope_type, scope_id, role, message_id, content, ts_ns,
             ):
@@ -637,9 +654,11 @@ class SqliteBackend:
             cursor = await db.execute(
                 "INSERT INTO conversation_messages(scope_type, scope_id, role, content, ts_ns, adapter_key, "
                 "trigger_mind, media_json, reply_pending, memory_excluded) "
-                "VALUES(?,?,?,?,?,?,?,?,?,? OR EXISTS(SELECT 1 FROM session_memory WHERE scope=?))",
+                "VALUES(?,?,?,?,?,?,?,?,?,MAX(?,COALESCE((SELECT CASE mode WHEN 'off' THEN 2 ELSE 1 END "
+                "FROM session_memory WHERE scope=?),0)))",
                 (scope_type, scope_id, role, content, int(ts_ns), adapter_key or "", int(trigger_mind),
-                 media.model_dump_json() if media else "", int(pending), int(excluded), origin_scope),
+                 media.model_dump_json() if media else "", int(pending),
+                 excluded, origin_scope),
             )
             row_id = cursor.lastrowid
             assert row_id is not None
@@ -708,24 +727,44 @@ class SqliteBackend:
                     return True
         return False
 
+    async def pending_window(self, kind: str, sid: str) -> list[dict]:
+        """只补本会话仍有效的未结算原文，不受摘要水位和窗口条数限制。"""
+        db = await self._get_db()
+        rows = await db.execute_fetchall(f"""
+            SELECT id, role, content, ts_ns FROM conversation_messages AS m
+            WHERE reply_pending=1 AND scope_type=? AND scope_id=? AND {VISIBLE_MESSAGE} LIMIT ?
+        """, (kind, sid, _LIVE_MESSAGES + 1))
+        rows = list(rows)
+        if len(rows) > _LIVE_MESSAGES or sum(len(r[2]) for r in rows) > _LIVE_CHARS:
+            raise ValueError("待回复原文超出会话容量，已保留待办，请核对后缩小处理范围")
+        return [dict(id=r[0], role=r[1], content=r[2], ts_ns=r[3]) for r in rows]
+
+    @property
+    def conversation_generation(self) -> int:
+        """历史改写使在途折叠失效，正常追加保留版本。"""
+        return self._conversation_generation
+
     async def pending_replies(self, cutoff_ns: int) -> list[dict]:
         """保留仍需处理的原始输入，排除已折叠的分支。读取本身不确认。"""
         db = await self._get_db()
         async with self._write_lock, db.execute(f"""
-            SELECT id, scope_type, scope_id, adapter_key, ts_ns, substr(content, 1, 600)
+            SELECT id, scope_type, scope_id, adapter_key, ts_ns, substr(content, 1, 600), memory_excluded
             FROM conversation_messages AS m
             WHERE reply_pending=1 AND ts_ns >= ? AND {VISIBLE_MESSAGE}
             ORDER BY ts_ns, id
         """, (cutoff_ns,)) as cursor:
-            return [dict(id=r[0], scope_type=r[1], scope_id=r[2], adapter_key=r[3], ts_ns=r[4], content=r[5])
+            return [dict(id=r[0], scope_type=r[1], scope_id=r[2], adapter_key=r[3], ts_ns=r[4], content=r[5], memory_excluded=bool(r[6]))
                     for r in await cursor.fetchall()]
 
-    async def acknowledge_inputs(self, scope: str, row_ids: frozenset[int]) -> None:
+    async def acknowledge_inputs(
+        self, scope: str, row_ids: frozenset[int], *, turn_id: str = "", delivered: frozenset[int] = frozenset(),
+        interrupted: bool = False,
+    ) -> None:
         """按原会话和本轮实际覆盖的行号幂等确认，同一上下文里的关联会话独立结算。"""
         if not row_ids:
             return
         async with self._write_tx() as db:
-            await acknowledge_inputs(db, scope, row_ids)
+            await acknowledge_inputs(db, scope, row_ids, turn_id=turn_id, delivered=delivered, interrupted=interrupted)
             await db.commit()
 
     async def fetch_conversation(
@@ -760,10 +799,11 @@ class SqliteBackend:
     async def get_conversation_summary(
         self, *, scope_type: str, scope_id: str
     ) -> Optional[dict]:
-        """读取对话摘要行，返回 {summary, watermarks, watermark_ids, folded_count, dropped_count} 或 None。"""
+        """读取摘要、来源水位和提交版本，供下一次折叠核对。"""
         db = await self._get_db()
         cursor = await db.execute(
-            "SELECT summary, watermarks_json, watermark_ids_json, folded_count, dropped_count FROM conversation_summary "
+            "SELECT summary, watermarks_json, watermark_ids_json, folded_count, dropped_count, updated_ts_ns "
+            "FROM conversation_summary "
             "WHERE scope_type=? AND scope_id=?",
             (scope_type, scope_id),
         )
@@ -789,6 +829,7 @@ class SqliteBackend:
             "watermark_ids": _parse_marks(row[2]),
             "folded_count": int(row[3] or 0),
             "dropped_count": int(row[4] or 0),
+            "updated_ts_ns": int(row[5]),
         }
 
     async def upsert_conversation_summary(
@@ -801,32 +842,41 @@ class SqliteBackend:
         folded_count: int,
         dropped_count: int = 0,
         watermark_ids: Optional[dict] = None,
-    ) -> None:
+        expected_generation: int | None = None,
+        expected_version: int | None = None,
+    ) -> bool:
         """写入/更新对话摘要行（摘要 + 各成员 scope 水位线 + 折叠/丢弃计数）。"""
         import json as _json
         async with self._write_tx() as db:
-            await db.execute(
+            if expected_generation is not None and expected_generation != self._conversation_generation:
+                return False
+            cursor = await db.execute(
                 """
                 INSERT INTO conversation_summary(
                     scope_type, scope_id, summary, watermarks_json, watermark_ids_json,
                     folded_count, dropped_count, updated_ts_ns
-                ) VALUES(?,?,?,?,?,?,?,?)
+                ) SELECT ?,?,?,?,?,?,?,?
+                WHERE ? IS NULL OR COALESCE((
+                    SELECT updated_ts_ns FROM conversation_summary WHERE scope_type=? AND scope_id=?
+                ), -1)=?
                 ON CONFLICT(scope_type, scope_id) DO UPDATE SET
                   summary=excluded.summary,
                   watermarks_json=excluded.watermarks_json,
                   watermark_ids_json=excluded.watermark_ids_json,
                   folded_count=excluded.folded_count,
                   dropped_count=excluded.dropped_count,
-                  updated_ts_ns=excluded.updated_ts_ns
+                  updated_ts_ns=MAX(conversation_summary.updated_ts_ns+1,excluded.updated_ts_ns)
                 """,
                 (
                     scope_type, scope_id, summary,
                     _json.dumps(watermarks, ensure_ascii=False),
                     _json.dumps(watermark_ids or {}, ensure_ascii=False),
                     int(folded_count), int(dropped_count), time.time_ns(),
+                    expected_version, scope_type, scope_id, expected_version,
                 ),
             )
             await db.commit()
+            return cursor.rowcount == 1
 
     # ------------------------------------------------------------------
     # 换向折叠（conversation_folds）
@@ -854,8 +904,9 @@ class SqliteBackend:
                 (scope_type, scope_id, int(from_msg_id), int(to_msg_id),
                  summary, int(folded_count), time.time_ns()),
             )
+            await invalidate_summary(db, scope_type, scope_id)
+            self.invalidate_conversation_windows()
             await db.commit()
-            self._conversation_windows.pop((scope_type, scope_id), None)
             return int(cursor.lastrowid or 0)
 
     async def list_conversation_folds(
@@ -906,11 +957,11 @@ class SqliteBackend:
                 (int(fold_id),),
             )
             scope = await cursor.fetchone()
+            if scope is not None:
+                await invalidate_summary(db, scope[0], scope[1])
+                self.invalidate_conversation_windows()
             await db.commit()
-            if scope is None:
-                return False
-            self._conversation_windows.pop((scope[0], scope[1]), None)
-            return True
+            return scope is not None
 
     async def fetch_conversation_from_id(
         self, scope_type: str, scope_id: str, from_id: int, *, limit: int = 2000
@@ -1350,14 +1401,23 @@ class SqliteBackend:
             for r in await cursor.fetchall()
         ]
 
-    async def list_conversation_scope_keys(self) -> list[dict]:
-        """列出所有会话 scope（不含计数）：每 tick 的自动捕获扫描用，
-        避免对全表做 COUNT GROUP BY（消息表是增长最快的表）。"""
+    async def list_conversation_scope_keys(
+        self, *, after: tuple[str, str] | None = None, limit: int = -1, recent: bool = False,
+    ) -> list[dict]:
+        """按会话键游标取页。近期候选只检查表尾固定数量的行。"""
         db = await self._get_db()
-        cursor = await db.execute(
-            "SELECT DISTINCT scope_type, scope_id FROM conversation_messages"
-        )
-        rows = list(await cursor.fetchall())
+        if recent:
+            rows = await db.execute_fetchall(
+                "SELECT scope_type,scope_id FROM (SELECT scope_type,scope_id,id,memory_excluded "
+                "FROM conversation_messages ORDER BY id DESC LIMIT ?) WHERE memory_excluded=0 "
+                "GROUP BY scope_type,scope_id ORDER BY MAX(id) DESC LIMIT ?", (limit * 4, limit),
+            )
+        else:
+            rows = await db.execute_fetchall(
+                "SELECT DISTINCT scope_type,scope_id FROM conversation_messages "
+                "WHERE (scope_type,scope_id)>(?,?) ORDER BY scope_type,scope_id LIMIT ?",
+                (*(after or ("", "")), limit),
+            )
         return [{"scope_type": r[0], "scope_id": r[1]} for r in rows]
 
     async def list_user_chat_sessions(self, user_id: str) -> list[dict]:
@@ -1405,6 +1465,8 @@ class SqliteBackend:
         keyword: str = "",
         before_ts_ns: int | None = None,
         for_memory: bool = False,
+        visible_only: bool = False,
+        row_id: int = 0,
     ) -> list[dict]:
         """获取会话记录（含 row id，用于定向删除与翻页/增量拉取）。
 
@@ -1417,10 +1479,17 @@ class SqliteBackend:
         db = await self._get_db()
         where = ["scope_type=?", "scope_id=?"]
         params: list = [scope_type, scope_id]
+        if row_id:
+            where.append("m.id=?")
+            params.append(row_id)
+        if visible_only and not for_memory:
+            where.append(VISIBLE_MESSAGE)
         fields = "id, role, content, ts_ns, media_json"
         if for_memory:
-            where.append("memory_excluded=0")
-            fields += ", EXISTS(SELECT 1 FROM reply_work_history w WHERE w.message_row=conversation_messages.id)"
+            where.extend(("memory_excluded=0", VISIBLE_MESSAGE))
+            fields += ", EXISTS(SELECT 1 FROM reply_work_history w WHERE w.message_row=m.id)"
+        elif not visible_only:
+            fields += ", EXISTS(SELECT 1 FROM chat_receipts c WHERE c.row_id=m.id AND c.status='cancelled')"
 
         def result_row(row: aiosqlite.Row) -> dict[str, Any]:
             result = {"id": row[0], "role": row[1], "content": row[2], "ts_ns": row[3]}
@@ -1428,6 +1497,8 @@ class SqliteBackend:
                 result["media"] = json.loads(row[4])
             if for_memory and row[5]:
                 result["work_receipt"] = True
+            elif not for_memory and not visible_only and row[5]:
+                result["cancelled"] = True
             return result
 
         if keyword:
@@ -1443,7 +1514,7 @@ class SqliteBackend:
             where.append("id>?")
             params.append(int(after_id))
             cursor = await db.execute(
-                f"SELECT {fields} FROM conversation_messages "
+                f"SELECT {fields} FROM conversation_messages AS m "
                 f"WHERE {' AND '.join(where)} ORDER BY id ASC LIMIT ?",
                 (*params, int(limit)),
             )
@@ -1456,7 +1527,7 @@ class SqliteBackend:
             where.append("id<?")
             params.append(int(before_id))
         cursor = await db.execute(
-            f"SELECT {fields} FROM conversation_messages "
+            f"SELECT {fields} FROM conversation_messages AS m "
             f"WHERE {' AND '.join(where)} ORDER BY ts_ns DESC, id DESC LIMIT ?",
             (*params, int(limit)),
         )
@@ -1718,7 +1789,9 @@ class SqliteBackend:
     async def delete_conversation_by_id(self, row_id: int) -> None:
         """按 id 删除单条会话记录。"""
         async with self._write_tx() as db:
-            await db.execute("DELETE FROM conversation_messages WHERE id=?", (row_id,))
+            deleted = await db.execute("DELETE FROM conversation_messages WHERE id=? RETURNING scope_type,scope_id", (row_id,))
+            if scope := await deleted.fetchone():
+                await invalidate_summary(db, scope[0], scope[1])
             await db.commit()
             self.invalidate_conversation_windows()
 
@@ -1733,14 +1806,16 @@ class SqliteBackend:
         """
         async with self._write_tx() as db:
             cursor = await db.execute(
-                "UPDATE conversation_messages SET content=?, embedding_blob=NULL WHERE id=?",
+                "UPDATE conversation_messages SET content=?, embedding_blob=NULL WHERE id=? RETURNING scope_type,scope_id",
                 (new_content, row_id),
             )
-            if cursor.rowcount == 0:
+            scope = await cursor.fetchone()
+            if scope is None:
                 # 未命中也要提交：UPDATE 已隐式开启事务，挂着不交会污染
                 # 共享连接上的后续操作（如迁移的 VACUUM INTO 会因事务中报错）
                 await db.commit()
                 return False
+            await invalidate_summary(db, scope[0], scope[1])
             await db.commit()
             self.invalidate_conversation_windows()
         from agent.memory.embedding import wake_embedding_worker
@@ -1756,8 +1831,9 @@ class SqliteBackend:
                 "DELETE FROM conversation_messages WHERE scope_type=? AND scope_id=?",
                 (scope_type, scope_id),
             )
+            await invalidate_summary(db, scope_type, scope_id)
+            self.invalidate_conversation_windows()
             await db.commit()
-            self._conversation_windows.pop((scope_type, scope_id), None)
             return cursor.rowcount
 
     async def sweep_empty_conversations(self, *, min_age_seconds: int = 3600) -> dict[str, int]:
@@ -1766,8 +1842,8 @@ class SqliteBackend:
         async with self._write_tx() as db:
             scopes, report = await conversation_maintenance.sweep_empty(db, cutoff_ns)
             await db.commit()
-            for scope in scopes:
-                self._conversation_windows.pop(scope, None)
+            if scopes:
+                self.invalidate_conversation_windows()
         return report
 
     async def list_entity_profiles(self) -> list[dict]:

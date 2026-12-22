@@ -119,6 +119,7 @@ export interface ActivityDelta {
 export interface ActivityControlResult {
   status: "ok" | "idle" | "accepted" | "error";
   error?: string;
+  cancelled_input?: boolean;
   background?: { ok: boolean; error?: string }[];
   interrupted?: boolean;
   cancelled_delegations?: number;

@@ -1,6 +1,6 @@
 {
   "memoryAccess": {"label": "长期记忆", "normal": "由 Anelf 决定", "read-only": "只读", "off": "关闭", "hint": "仅控制长期记忆。聊天历史保留，已发送的内容无法撤回。"},
-  "receipt": {"label": "查询消息回执", "queued": "排队中", "accepted": "已入库", "running": "执行中", "completed": "执行已结束", "delivered": "已确认投递", "failed": "受理失败", "interrupted": "已中断", "unknown": "结果待核实"},
+  "receipt": {"cancelled": "已取消", "label": "查询消息回执", "queued": "排队中", "accepted": "已入库", "running": "执行中", "completed": "执行已结束", "delivered": "已确认投递", "failed": "受理失败", "interrupted": "已中断", "unknown": "结果待核实"},
   "requestEvidence": "原始来信",
   "followUpEvidence": "后续来信，需核对是否相关",
   "placeholder": "输入消息，@ 引用文件…",
@@ -138,6 +138,7 @@
   "addMessage": "追加消息",
   "copyToDraft": "复制到草稿（原消息保留）",
   "delivery": {
+    "cancelled": "已取消",
     "submitting": "正在提交…",
     "submitted": "已提交",
     "failed": "接收失败，可复制到草稿后重试",

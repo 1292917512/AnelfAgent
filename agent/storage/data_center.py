@@ -194,10 +194,24 @@ class ConversationData:
     async def get_conversation_record_by_everything(self, anything: Everything) -> list[dict]:
         scope_type, scope_id = self._scope_of(anything)
         scopes = await self.related_conversation_scopes(scope_type, scope_id)
-        rows = await self._fetch_window_rows(scope_type, scope_id, scopes)
+        sqlite = self.router.sqlite
+        for _ in range(2):
+            generation = sqlite.conversation_generation
+            rows = await self._fetch_window_rows(scope_type, scope_id, scopes)
+            pending = await sqlite.pending_window(scope_type, scope_id)
+            if generation == sqlite.conversation_generation:
+                break
+        else:
+            raise RuntimeError("会话历史在读取期间反复变更，已保留未处理来信")
+        pending_ids = {row["id"] for row in pending}
+        if pending:
+            seen = {row["id"] for row in rows}
+            rows.extend(row for row in pending if row["id"] not in seen)
+            rows.sort(key=lambda row: (row["ts_ns"], row["id"]))
         return [
             {"role": row["role"], "content": row["content"], "_source": {
                 "origin": "conversation", "id": int(row.get("id", 0)),
+                **({"pending": True} if row.get("id") in pending_ids else {}),
                 "ts_ns": int(row.get("ts_ns", 0)),
             }}
             for row in rows

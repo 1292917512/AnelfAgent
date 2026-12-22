@@ -30,6 +30,7 @@ from agent.llm.types import ImageContent
 from agent.messages import EntityData, Everything, EverythingGroup, build_entity_scope
 from agent.mind.autonomous import MindTask, TaskType
 from agent.mind.pending_inputs import PendingInput, PendingSignal
+from agent.session_memory import session_preview
 from agent.storage.data_center import EverythingData
 from agent.utils.unique_queue import UniqueQueue
 from core.async_helper import spawn
@@ -51,6 +52,7 @@ class ScopeActivity:
 
     last_time: float = 0.0
     last_preview: str = ""
+    last_row_id: int = 0
     adapter_key: str = ""
 
 
@@ -93,7 +95,7 @@ class PrefrontalCortex:
         self.pending_analysis: UniqueQueue[tuple[Union[int, str], Union[int, str], str]] = UniqueQueue()
         # 按 scope 分桶的待处理媒体（跨频道并行不串台）
         self._pending_images: dict[str, dict[int, list[ImageContent]]] = {}
-        self._pending_media: dict[str, list] = {}
+        self._pending_media: dict[str, dict[int, list]] = {}
 
         # scope → 最新消息信号（预览 / adapter 路由 / to_me / 消息类别）/ 未读计数
         self._pending_signals: dict[str, PendingSignal] = {}
@@ -117,7 +119,8 @@ class PrefrontalCortex:
         snap.last_message_time = now
         activity = snap.active_scopes.setdefault(scope, ScopeActivity())
         activity.last_time = now
-        activity.last_preview = preview
+        activity.last_preview = session_preview(scope, preview)
+        activity.last_row_id = getattr(anything, "_conversation_row_id", 0)
         activity.adapter_key = adapter_key
         window = window_minutes * 60
         snap.active_scopes = {
@@ -398,7 +401,7 @@ class PrefrontalCortex:
         if anything.images and anything._conversation_row_id:
             self._pending_images.setdefault(scope, {})[anything._conversation_row_id] = list(anything.images)
         if hasattr(anything, "media_segments") and anything.media_segments:
-            self._pending_media.setdefault(scope, []).extend(anything.media_segments)
+            self._pending_media.setdefault(scope, {}).setdefault(anything._conversation_row_id, []).extend(anything.media_segments)
 
         message_kind = anything.message_kind or "chat"
         signal = self._pending_signals.get(scope) or PendingSignal()
@@ -521,7 +524,7 @@ class PrefrontalCortex:
         to_me = tags.get("to_me") == "1"
         uid = tags.get("uid", "")
         signal.record(PendingInput(
-            row["ts_ns"], row["content"][:300], row["adapter_key"],
+            row["ts_ns"], "" if row.get("memory_excluded") else row["content"][:300], row["adapter_key"],
             row_id=row["id"], recovered=True, to_me=to_me, addressed=not group or to_me,
             message_id=tags.get("message_id", ""),
             sender=(uid, tags.get("name", "")) if group and uid and uid != "0" else None,
@@ -534,10 +537,20 @@ class PrefrontalCortex:
         self.consume_scope_task(scope, row_ids=row_ids)
         db = self._persist_db()
         if db is not None:
-            await db.acknowledge_inputs(scope, row_ids)
-            if hasattr(db, "sessions"):
-                from core.activity import current_activity_id
-                await db.sessions.progress(scope, row_ids, current_activity_id.get(), "delivered")
+            from core.activity import current_activity_id
+            await db.acknowledge_inputs(scope, row_ids, turn_id=current_activity_id.get(), delivered=row_ids)
+
+    def discard_input(self, scope: str, row_id: int) -> None:
+        """仅移除明确撤销的来信及其附件。"""
+        self.consume_scope_task(scope, row_ids=frozenset({row_id}))
+        for bucket in (self._pending_images, self._pending_media):
+            if scope in bucket:
+                bucket[scope].pop(row_id, None)
+                if not bucket[scope]:
+                    del bucket[scope]
+        snapshot = next((snap for snap in self.channel_snapshots.values() if scope in snap.active_scopes), None)
+        if snapshot and snapshot.active_scopes[scope].last_row_id == row_id:
+            snapshot.active_scopes.pop(scope, None)
 
     async def pop_analysis_task(self) -> Optional[EntityData]:
         if not self.pending_analysis.is_empty():
@@ -572,7 +585,7 @@ class PrefrontalCortex:
     def get_pending_message_previews(self) -> Dict[str, Tuple[str, str]]:
         """待处理消息预览快照：{scope: (preview, adapter_key)}。"""
         return {
-            scope: (signal.preview, signal.adapter_key)
+            scope: (session_preview(scope, signal.preview), signal.adapter_key)
             for scope, signal in self._pending_signals.items()
         }
 
@@ -609,11 +622,11 @@ class PrefrontalCortex:
         for scope in self.pending_user.queue:
             _, _, uid, _ = parse_entity_scope(scope)
             signal = self._pending_signals.get(scope)
-            result.append((scope, uid, "0", signal.preview if signal else ""))
+            result.append((scope, uid, "0", session_preview(scope, signal.preview) if signal else ""))
         for scope in self.pending_group.queue:
             _, _, gid, _ = parse_entity_scope(scope)
             signal = self._pending_signals.get(scope)
-            result.append((scope, "0", gid, signal.preview if signal else ""))
+            result.append((scope, "0", gid, session_preview(scope, signal.preview) if signal else ""))
         return sorted(result, key=lambda item: (
             self._pending_signals[item[0]].first_unread_ts_ns
             if item[0] in self._pending_signals else 0
@@ -715,8 +728,12 @@ class PrefrontalCortex:
         if not pending and self._pending_images.get(scope) is pending:
             del self._pending_images[scope]
 
-    def collect_media(self, scope: str = "") -> list:
+    def collect_media(self, scope: str = "", *, through_id: int | None = None) -> list:
         """收集并清空指定 scope 的待处理媒体片段（无 scope 时取默认桶）。"""
         key = scope or "_default"
-        media = self._pending_media.pop(key, [])
-        return media
+        bucket = self._pending_media.get(key, {})
+        ready = [rid for rid in bucket if through_id is None or rid <= through_id]
+        parts = [part for rid in ready for part in bucket.pop(rid)]
+        if not bucket:
+            self._pending_media.pop(key, None)
+        return parts

@@ -175,30 +175,24 @@ class _EarlyToolRunner:
             return e
 
     def abandon(self, *, cancel: bool = False) -> None:
-        """关闭提交入口；未被工具批回收的任务静默收尾（cancel=True 时中止）。
-
-        中断路径 cancel=True（只读调用，中止无副作用风险）；轮次正常
-        结束后残留任务（结果被丢弃的轮次）让其自然完成并消费终态。
-        """
+        """关闭提交入口，轮次退出时统一回收任务。"""
         self._closed = True
-        for task in self._tasks.values():
-            if cancel and not task.done():
-                task.cancel()
-            task.add_done_callback(_consume_task_result)
+        if cancel:
+            for task in self._tasks.values():
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+
+    async def close(self) -> None:
+        """等待所有已启动的只读调用结束，包括被放弃的流式结果。"""
+        self.abandon(cancel=True)
+        if self._tasks:
+            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
 
     def executing_ids(self) -> Set[str]:
         """已开始执行的调用 id 集（含提前分发者，中断占位语义用）。"""
         return set(self._started)
 
 _EARLY_MISS = object()
-
-
-def _consume_task_result(task: asyncio.Task) -> None:
-    """消费已完成任务的终态，防 fire-and-forget 未等待告警。"""
-    if task.cancelled():
-        return
-    if task.exception() is not None:
-        log(f"提前执行任务异常: {task.exception()}", "DEBUG", tag="思维")
 
 
 def _precheck_tool_call(
