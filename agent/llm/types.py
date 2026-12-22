@@ -245,6 +245,11 @@ class ToolCall:
     arguments: str
     raw: dict[str, Any] = field(default_factory=dict)
 
+    @classmethod
+    def from_function(cls, call_id: str, name: str, arguments: str) -> ToolCall:
+        """执行参数和写入助手历史的原始调用使用相同的身份与参数。"""
+        return cls(call_id, name, arguments, cls.wire_raw(call_id, name, arguments))
+
     @staticmethod
     def wire_raw(call_id: str, name: str, arguments: str) -> dict[str, Any]:
         """构造 OpenAI 线格式的 tool_call raw 结构。

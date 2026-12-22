@@ -8,21 +8,20 @@ Model Experience:
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
+from agent.llm.chat_tool_calls import ToolBuffers, ToolCallStream
+from agent.llm.chat_tool_calls import parse_tool_calls as _parse_tool_calls
 from agent.llm.types import (
     ChatResult,
     ChatStreamDelta,
-    ToolCall,
     UsageInfo,
     _usage_int,
     cache_tokens_from_usage,
     usage_has_cache_fields,
     usage_prompt_includes_cache,
 )
-from core.log import log
 
 _THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
@@ -231,7 +230,7 @@ class _ThinkingAccumulator:
 
 async def _iter_stream(
     stream: Any,
-    tc_bufs: Dict[int, Dict[str, str]],
+    tc_bufs: ToolBuffers,
     usage_sink: Optional[Dict[str, int]] = None,
 ) -> AsyncGenerator[ChatStreamDelta, None]:
     """解析 LiteLLM 流，并保留跨 chunk 的工具与推理缓冲。"""
@@ -239,31 +238,23 @@ async def _iter_stream(
     # 长度与第一块无关，共享单一缓冲会把短块整块跳过、推理静默丢失）
     rd_bufs: Dict[int, str] = {}
     thinking_acc = _ThinkingAccumulator()
-    # 只提交从 0 开始的连续完整前缀，未到齐的低位调用可能是写操作。
-    next_early_index = 0
+    tool_stream = ToolCallStream(tc_bufs)
+    finished = False
     async for chunk in stream:
         choices = getattr(chunk, "choices", None) or []
-        if not choices:
-            stream_usage = _merge_sink(
-                _usage_from_object(getattr(chunk, "usage", None)), usage_sink,
-            )
-            if stream_usage:
-                yield ChatStreamDelta(usage=stream_usage)
+        chunk_usage = _merge_sink(
+            _usage_from_object(getattr(chunk, "usage", None)), usage_sink,
+        )
+        # 末帧之后仍可能收到单独的用量，不能重新开启工具批次。
+        if finished or not choices:
+            if chunk_usage:
+                yield ChatStreamDelta(usage=chunk_usage)
             continue
         choice = choices[0]
         delta = getattr(choice, "delta", None)
         finish = getattr(choice, "finish_reason", None) or ""
-        if delta is None:
-            # finish 落在无 delta 的 chunk 上：仍要完成工具缓冲收尾，
-            # 否则这批 tool_calls 会滞留到流尾被误判为残缺丢弃
-            if finish in ("tool_calls", "stop") and tc_bufs:
-                completed = _complete_tool_buffers(tc_bufs)
-                tc_bufs.clear()
-                yield ChatStreamDelta(
-                    tool_calls=completed, finish_reason="tool_calls",
-                    thinking_blocks=thinking_acc.thinking_blocks(),
-                    reasoning_details=thinking_acc.reasoning_details(),
-                )
+        finished = bool(finish)
+        if delta is None and not finish and not chunk_usage:
             continue
         content = getattr(delta, "content", None) or ""
         thinking_acc.feed(delta)
@@ -281,54 +272,9 @@ async def _iter_stream(
                     reasoning += text[len(prev):]
                     rd_bufs[pos] = text
 
-        early_ready: list[ToolCall] = []
-        for tc_chunk in getattr(delta, "tool_calls", None) or []:
-            # 部分 provider 会把 index 返回为字符串，统一强转 int，
-            # 避免混合类型 key 在 sorted() 时炸 TypeError
-            idx = _normalize_tc_index(
-                getattr(tc_chunk, "index", None), len(tc_bufs)
-            )
-            buf = tc_bufs.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-            tc_id = getattr(tc_chunk, "id", None)
-            if tc_id:
-                buf["id"] = tc_id
-            func = getattr(tc_chunk, "function", None)
-            if func:
-                if getattr(func, "name", None):
-                    buf["name"] = func.name
-                arguments = getattr(func, "arguments", None)
-                if arguments:
-                    buf["arguments"] += str(arguments)
-        # 更高索引标记了调用边界，低位缺口要等后续片段补齐。
-        highest_index = max(tc_bufs) if getattr(delta, "tool_calls", None) else -1
-        while next_early_index < highest_index:
-            pending = tc_bufs.get(next_early_index)
-            call = _early_complete_call(pending) if pending is not None else None
-            if call is None:
-                break
-            early_ready.append(call)
-            next_early_index += 1
-
-        completed_tools = (
-            _complete_tool_buffers(tc_bufs)
-            if finish in ("tool_calls", "stop") and tc_bufs
-            else []
-        )
-        if completed_tools:
-            tc_bufs.clear()
-        elif finish == "length" and tc_bufs:
-            log(
-                f"流式输出达到长度上限，丢弃 {len(tc_bufs)} 个不完整的 tool_call 缓冲",
-                "WARNING", tag="模型",
-            )
-            tc_bufs.clear()
-        # usage 通常在最终 chunk：带 finish 的 chunk 或无 choices 的 usage-only
-        # chunk（上方分支）；但部分端点（阿里 anthropic 网关）会在 finish chunk
-        # 之后再发一个带空 choice、finish=None 的 usage chunk——
-        # 只要 chunk 携带 usage 就一律透传，避免静默丢弃
-        chunk_usage = _merge_sink(
-            _usage_from_object(getattr(chunk, "usage", None)), usage_sink,
-        )
+        fragments = getattr(delta, "tool_calls", None)
+        early_ready = tool_stream.feed(fragments, final=finished) if fragments else []
+        completed_tools = tool_stream.finish(finish) if finished and tc_bufs else []
         yield ChatStreamDelta(
             content=content,
             tool_calls=completed_tools,
@@ -340,59 +286,6 @@ async def _iter_stream(
             reasoning_details=thinking_acc.reasoning_details() if finish else None,
         )
 
-def _normalize_tc_index(raw: Any, fallback: int) -> int:
-    """将流式 tool_call 的 index 归一化为 int，非法值回退为 fallback。"""
-    if raw is None:
-        return 0
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return fallback
-
-def _early_complete_call(buf: Dict[str, str]) -> Optional[ToolCall]:
-    """缓冲是否可提前发射：id/name 齐备且 arguments 是完整 JSON。
-
-    "更高 index 已出现"只证明模型推进到了下一个调用，参数本身必须
-    自证完整（能解析即闭合）——协议不保证低位片段永不回补，无法解析
-    的缓冲留给最终批次。空参数（""）与"参数未到"不可区分，保守不发射。
-    """
-    if not buf["id"] or not buf["name"] or not buf["arguments"]:
-        return None
-    try:
-        json.loads(buf["arguments"])
-    except (json.JSONDecodeError, ValueError):
-        return None
-    return ToolCall(
-        id=buf["id"],
-        name=buf["name"],
-        arguments=buf["arguments"],
-        raw=ToolCall.wire_raw(buf["id"], buf["name"], buf["arguments"]),
-    )
-
-
-def _complete_tool_buffers(
-    tc_bufs: Dict[int, Dict[str, str]],
-) -> list[ToolCall]:
-    result: list[ToolCall] = []
-    for _, buf in sorted(tc_bufs.items()):
-        if not buf["name"]:
-            log(
-                f"丢弃无名流式 tool_call 片段: id={buf['id']} args={buf['arguments'][:120]}",
-                "WARNING", tag="模型",
-            )
-            continue
-        call_id = buf["id"] or f"tc_{len(result)}"
-        result.append(ToolCall(
-            id=call_id,
-            name=buf["name"],
-            arguments=buf["arguments"],
-            raw=ToolCall.wire_raw(call_id, buf["name"], buf["arguments"]),
-        ))
-    return result
-
-# ------------------------------------------------------------------
-# 响应解析
-# ------------------------------------------------------------------
 
 def _parse_response(resp: Any) -> ChatResult:
     """将 litellm 统一响应解析为 ChatResult（含 usage）。"""
@@ -488,63 +381,3 @@ def _extract_reasoning(msg: Any, raw_response: Optional[dict] = None) -> str:
     content = getattr(msg, "content", "") or ""
     m = _THINK_TAG_RE.search(content)
     return m.group(1).strip() if m else ""
-
-def _parse_tool_calls(raw_tool_calls: Any) -> list[ToolCall]:
-    """解析 tool_calls，兼容 OpenAI 对象 / dict / anthropic tool_use 原始形态。
-
-    部分 anthropic 桥接端点返回的 tool_call 结构不标准（function 为 dict、
-    或 name 位于顶层），此处做多形态兜底；名字缺失的调用丢弃并输出原始
-    结构日志，避免空调用在思维循环中反复失败。
-    """
-    if not raw_tool_calls:
-        return []
-    result: list[ToolCall] = []
-    for i, tc in enumerate(raw_tool_calls):
-        raw_dict: dict = {}
-        if hasattr(tc, "model_dump"):
-            try:
-                raw_dict = tc.model_dump()
-            except Exception:
-                raw_dict = {}
-        elif isinstance(tc, dict):
-            raw_dict = tc
-
-        func = getattr(tc, "function", None)
-        if func is None and isinstance(tc, dict):
-            func = tc.get("function")
-
-        func_name: Any = None
-        func_args: Any = None
-        if isinstance(func, dict):
-            func_name = func.get("name")
-            func_args = func.get("arguments")
-        elif func is not None:
-            func_name = getattr(func, "name", None)
-            func_args = getattr(func, "arguments", None)
-        else:
-            # anthropic tool_use 原始形态：{type: "tool_use", name, input}
-            func_name = raw_dict.get("name")
-            func_args = raw_dict.get("input") if "input" in raw_dict else raw_dict.get("arguments")
-
-        name = func_name.strip() if isinstance(func_name, str) else ""
-        if not name:
-            log(
-                f"丢弃无名 tool_call（端点返回结构异常）: {json.dumps(raw_dict, ensure_ascii=False)[:300]}",
-                "WARNING", tag="模型",
-            )
-            continue
-
-        args_str = func_args if isinstance(func_args, str) else json.dumps(
-            func_args if func_args is not None else {}, ensure_ascii=False,
-        )
-        tc_id = getattr(tc, "id", None) or raw_dict.get("id") or f"tc_{i}"
-        result.append(ToolCall(
-            id=str(tc_id),
-            name=name,
-            arguments=args_str,
-            # raw 必须是规范形态（含 id）：think_loop 用 raw 拼装 assistant 历史
-            # 消息的 tool_calls 字段，缺 id 会破坏与 tool 响应的配对（端点用
-            # <name>:<index> 重建内部 ID 后报错）
-            raw=ToolCall.wire_raw(str(tc_id), name, args_str),
-        ))
-    return result

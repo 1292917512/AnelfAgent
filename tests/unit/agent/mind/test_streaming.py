@@ -154,7 +154,7 @@ class TestStreamAggregation:
     def test_tool_call_raw_is_wire_format(self):
         """流式 tool_calls 的 raw 必须是完整线格式（think_loop 拼装 assistant 历史依赖）。"""
         tcs = LLMClient._complete_tool_buffers({
-            0: {"id": "call_abc", "name": "read_file", "arguments": '{"path":"a"}'},
+            0: {"id": "call_abc", "name": "read_file", "arguments": ['{"path":', '"a"}']},
         })
         raw = tcs[0].raw
         assert raw["id"] == "call_abc"
@@ -177,6 +177,31 @@ class TestStreamAggregation:
 
 
 class TestStreamFallback:
+    async def test_ambiguous_tool_fragments_recover_once_before_tool_dispatch(self) -> None:
+        client = _fake_stream_client([])
+
+        async def chunks():
+            for ident, name, part in [("a", "read", '{"text":'), ("b", "send", '"x"}')]:
+                func = SimpleNamespace(name=name, arguments=part)
+                call = SimpleNamespace(index=0, id=ident, function=func)
+                delta = SimpleNamespace(tool_calls=[call])
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=delta)])
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=None, finish_reason="tool_calls")])
+
+        client.chat_stream = lambda *a, **kw: LLMClient._iter_stream(chunks(), {})
+        recovered = ToolCall.from_function("c", "read", '{"text":"x"}')
+        client.chat = AsyncMock(return_value=ChatResult(content="", tool_calls=[recovered], finish_reason="tool_calls"))
+        mind = _mind_stub(client)
+        mind.config = SimpleNamespace(llm_timeout=30, log_ai_output=False)
+        mind.llm_manager = None
+        early: list[ToolCall] = []
+        result = await mind.model_invoker.invoke(
+            [{"role": "user", "content": "read x"}], None, stream=True, on_tool_call_ready=early.append,
+        )
+        client.chat.assert_awaited_once()
+        assert early == []
+        assert result.tool_calls == [recovered]
+
     async def test_mid_stream_failure_falls_back(self, monkeypatch):
         """流式中途失败 → invoke(stream=True) 回退非流式。"""
         client = _fake_stream_client(

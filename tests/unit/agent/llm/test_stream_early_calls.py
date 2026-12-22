@@ -9,6 +9,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import List
 
+import pytest
+
 import agent.llm.response_parsing as rp
 
 
@@ -22,7 +24,7 @@ def test_signature_only_thinking_block_survives_stream() -> None:
     ]
 
 
-def _frag(idx: int, call_id: str = "", name: str = "", args: str = "") -> SimpleNamespace:
+def _frag(idx: int | None, call_id: str = "", name: str = "", args: str = "") -> SimpleNamespace:
     return SimpleNamespace(
         index=idx, id=call_id,
         function=SimpleNamespace(name=name, arguments=args),
@@ -55,6 +57,75 @@ async def _gen(chunks: List[SimpleNamespace]):
 
 def _early_ids(deltas) -> List[str]:
     return [c.id for d in deltas for c in d.early_tool_calls]
+
+
+async def test_unindexed_calls_in_separate_litellm_chunks_keep_their_arguments() -> None:
+    from litellm.types.utils import Delta
+
+    def unindexed(call_id: str, name: str, args: str) -> SimpleNamespace:
+        chunk = _chunk()
+        chunk.choices[0].delta = Delta(tool_calls=[
+            {"id": call_id, "function": {"name": name, "arguments": args}},
+        ])
+        return chunk
+
+    chunks = [
+        unindexed("a", "lookup", '{"q":"A"}'),
+        unindexed("b", "inspect", '{"path":'),
+        _chunk([_frag(0, args='"B"}')]),
+        _finish_chunk(),
+    ]
+    deltas = [d async for d in rp._iter_stream(_gen(chunks), {})]
+    assert not _early_ids(deltas)
+    assert [(c.id, c.name, c.arguments) for c in deltas[-1].tool_calls] == [
+        ("a", "lookup", '{"q":"A"}'), ("b", "inspect", '{"path":"B"}'),
+    ]
+
+
+async def test_conflicting_fragments_never_form_a_different_valid_call() -> None:
+    for second in [
+        _frag(0, "b", "deliver", '"B"}'),
+        _frag(0, "a", "deliver", '"B"}'),
+        _frag(0, "b", "lookup", '"B"}'),
+    ]:
+        chunks = [_chunk([_frag(0, "a", "lookup", '{"text":')]), _chunk([second]), _finish_chunk()]
+        with pytest.raises(ValueError, match="tool_call"):
+            async for delta in rp._iter_stream(_gen(chunks), {}):
+                assert not delta.early_tool_calls and not delta.tool_calls
+
+
+async def test_parallel_fragment_without_index_requires_a_unique_id() -> None:
+    first = _chunk([_frag(0, "a", "lookup", '{"a":'), _frag(1, "b", "inspect", '{"b":')])
+    chunks = [first, _chunk([_frag(None, "b", args="2}"), _frag(None, "a", args="1}")]), _finish_chunk()]
+    deltas = [d async for d in rp._iter_stream(_gen(chunks), {})]
+    assert [(c.id, c.arguments) for c in deltas[-1].tool_calls] == [("a", '{"a":1}'), ("b", '{"b":2}')]
+    chunks[1] = _chunk([_frag(None, args="2}")])
+    with pytest.raises(ValueError, match="tool_call"):
+        async for delta in rp._iter_stream(_gen(chunks), {}):
+            assert not delta.early_tool_calls and not delta.tool_calls
+
+
+async def test_generated_ids_avoid_later_explicit_ids_without_rewriting_real_duplicates() -> None:
+    ids = ["", "tc_0", "", "tc_2", "tc_2"]
+    fragments = [_frag(i, ident, f"action_{i}", "{}") for i, ident in enumerate(ids)]
+    chunks = [_chunk(fragments), _finish_chunk()]
+    deltas = [d async for d in rp._iter_stream(_gen(chunks), {})]
+    calls = rp._parse_tool_calls(fragments)
+    assert deltas[-1].tool_calls == calls
+    assert [c.id for c in calls if c.id in {"tc_0", "tc_2"}] == ["tc_0", "tc_2", "tc_2"]
+    assert len({c.id for c in calls}) == 4
+    assert all(c.id == c.raw["id"] for c in calls)
+
+
+async def test_empty_terminal_delta_keeps_usage_and_discards_truncated_buffers() -> None:
+    finish = _finish_chunk()
+    finish.choices[0].finish_reason = "length"
+    finish.usage = SimpleNamespace(prompt_tokens=8, completion_tokens=2, total_tokens=10)
+    chunks = [_chunk([_frag(0, "a", "lookup", "{}")]), finish, _finish_chunk()]
+    deltas = [d async for d in rp._iter_stream(_gen(chunks), {})]
+    assert not any(d.tool_calls for d in deltas)
+    assert deltas[1].finish_reason == "length"
+    assert deltas[1].usage and deltas[1].usage.total_tokens == 10
 
 
 class TestEarlyEmission:

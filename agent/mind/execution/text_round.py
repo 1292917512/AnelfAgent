@@ -88,8 +88,7 @@ async def _handle_text_only_round(
         # 幻觉文本本身不留痕，上下文与执行摘要看到的都是正确格式，不强化文本形态调用
         if ctx.mode == ThinkMode.REPLY and _END_REPLY_TEXT_RE.match(raw_text):
             call_id = f"call_end_reply_{uuid4().hex}"
-            call = ToolCall(id=call_id, name=END_REPLY_TOOL_NAME, arguments="{}",
-                            raw=ToolCall.wire_raw(call_id, END_REPLY_TOOL_NAME, "{}"))
+            call = ToolCall.from_function(call_id, END_REPLY_TOOL_NAME, "{}")
             normalized = replace(result, content="", tool_calls=[call])
             return await _handle_tool_round(ctx, state, normalized, normalized.tool_calls)
         _append_assistant_msg(tool_chain, result, raw_text, tools_present=bool(ctx.active_tools))

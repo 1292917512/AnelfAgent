@@ -22,6 +22,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Set
 import httpx
 import litellm
 
+from agent.llm import chat_tool_calls as _tc
 from agent.llm import model_info as _mi
 from agent.llm import probe as _probe
 from agent.llm import response_parsing as _rp
@@ -1151,7 +1152,7 @@ class LLMClient(BaseEntity):
         kwargs = self._build_kwargs(messages, options, tools, tool_choice, stream=True)
         kwargs["stream_options"] = {"include_usage": True}
         stream: Any = None
-        tc_bufs: Dict[int, Dict[str, str]] = {}
+        tc_bufs: _tc.ToolBuffers = {}
         last_finish = ""
         try:
             stream = await self._start_completion(kwargs, request_observer)
@@ -1182,13 +1183,13 @@ class LLMClient(BaseEntity):
     # ------------------------------------------------------------------
 
     _iter_stream = staticmethod(_rp._iter_stream)
-    _normalize_tc_index = staticmethod(_rp._normalize_tc_index)
-    _complete_tool_buffers = staticmethod(_rp._complete_tool_buffers)
+    _normalize_tc_index = staticmethod(_tc.normalize_tc_index)
+    _complete_tool_buffers = staticmethod(_tc.complete_tool_buffers)
     _parse_response = staticmethod(_rp._parse_response)
     _extract_usage = staticmethod(_rp._extract_usage)
     _usage_from_object = staticmethod(_rp._usage_from_object)
     _extract_reasoning = staticmethod(_rp._extract_reasoning)
-    _parse_tool_calls = staticmethod(_rp._parse_tool_calls)
+    _parse_tool_calls = staticmethod(_tc.parse_tool_calls)
 
     # ------------------------------------------------------------------
     # 多模态消息处理

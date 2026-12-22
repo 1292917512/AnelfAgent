@@ -95,12 +95,7 @@ def _tool_call_from_item(item: dict[str, Any]) -> Optional[ToolCall]:
         arguments = json.dumps(arguments, ensure_ascii=False)
     call_id = str(item.get("call_id") or item.get("id") or "") \
         or f"fc_{name}_{uuid.uuid4().hex[:8]}"
-    return ToolCall(
-        id=call_id,
-        name=name,
-        arguments=arguments,
-        raw=ToolCall.wire_raw(call_id, name, arguments),
-    )
+    return ToolCall.from_function(call_id, name, arguments)
 
 
 def _extract_text_and_tools(output: list[Any]) -> tuple[str, str, list[ToolCall]]:
