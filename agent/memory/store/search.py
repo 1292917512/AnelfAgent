@@ -22,12 +22,14 @@ from typing import Any, Dict, Optional
 from core.log import log
 from core.sqlite_utils import escape_like
 
-from ..memory_types import MemoryEntry, MemorySearchResult
+from ..event_time import matches_event_day
+from ..memory_types import MemoryEntry, MemorySearchResult, MemoryType
 from ..memory_utils import pack_embedding, rank_embedding_blobs
 from ..provenance import visible_captures
 from ..tag_query import TagQuery
 from ._shared import (
     ACTIVITY_DAY_SQL,
+    CONTENT_KEY_SQL,
     MEM_COLUMNS,
     MEM_COLUMNS_NO_EMB,
     build_fts_query,
@@ -935,23 +937,23 @@ class SearchEngine:
     async def find_duplicate_content(
         self, content: str, *, tags: list[str], activity_date: str | None = None,
     ) -> MemoryEntry | None:
-        """精确匹配正文、整组标签和已知发生日，重复多次的事件不受 FTS 前五项截断。"""
+        """字面判重只看完整正文、标签集合及事件日期，不受分词与检索名次影响。"""
+        db = await self._conn.get_db()
         tag_set = set(tags)
-        if activity_date is not None:
-            db = await self._conn.get_db()
-            async with db.execute(
-                f"SELECT {MEM_COLUMNS_NO_EMB} FROM memories WHERE type='episodic' AND importance>0 AND content=? "
-                "AND CASE WHEN json_valid(metadata_json) AND json_type(metadata_json)='object' "
-                "THEN coalesce(json_extract(metadata_json,'$.activity_date'),'') END=? "
-                "ORDER BY id", (content, activity_date),
-            ) as cursor:
-                async for row in cursor:
-                    entry = row_to_entry(row, with_embedding=False)
-                    if set(entry.tags) == tag_set:
-                        return entry
-            return None
-        results = await self.search_fts(content, limit=5)
-        return next((entry for entry, _ in results if entry.content == content and set(entry.tags) == tag_set), None)
+        async with db.execute(
+            f"SELECT {MEM_COLUMNS_NO_EMB} FROM memories WHERE importance>0 "
+            f"AND {CONTENT_KEY_SQL.format(value='content')}={CONTENT_KEY_SQL.format(value='?1')} "
+            "AND content=?1 ORDER BY id", (content,),
+        ) as cursor:
+            async for row in cursor:
+                entry = row_to_entry(row, with_embedding=False)
+                if entry.merge_blocked or set(entry.tags) != tag_set:
+                    continue
+                if activity_date is not None and entry.memory_type != MemoryType.EPISODIC:
+                    continue
+                if matches_event_day(entry.metadata, activity_date):
+                    return entry
+        return None
 
 
 # ------------------------------------------------------------------

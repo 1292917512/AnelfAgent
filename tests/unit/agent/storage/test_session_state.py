@@ -136,6 +136,7 @@ async def test_capture_waits_for_web_settlement_without_skipping_later_inputs(
 async def test_cancelled_sources_do_not_reenter_recall_after_upgrade(
     sqlite: SqliteBackend, store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent.memory import dedup
     from agent.memory.embedding import Embedder
     from agent.memory.memory_retriever import MemoryRetriever
     from agent.memory.memory_types import MemoryEntry, MemorySearchResult, MemoryType
@@ -175,6 +176,10 @@ async def test_cancelled_sources_do_not_reenter_recall_after_upgrade(
 
     fallback = await MemoryRetriever(store, Embedder())._fallback_recent(10)
     assert "obsoletefact" not in str(fallback) and "independent" in str(fallback)
+    assert not await store.has_duplicate_content("coho obsoletefact", tags=[])
+    candidates = await dedup.gather_dedup_candidates(store, None, "obsoletefact")
+    assert all(item.id != retired for item in candidates)
+    assert await dedup.apply_update(store, retired, "coho obsoletefact 补充", expected_version=1) is None
     entry = await store.get(retired)
     assert entry is not None
     entry.content = "coho humanrevision"

@@ -102,7 +102,6 @@ def _store(**overrides) -> SimpleNamespace:
     base = dict(
         has_duplicate_content=AsyncMock(return_value=False),
         add=AsyncMock(return_value=1),
-        merge_memories=AsyncMock(return_value=9),
         get=AsyncMock(return_value=None),
         update=AsyncMock(return_value=True),
         get_tool_error_stats=AsyncMock(return_value=[]),

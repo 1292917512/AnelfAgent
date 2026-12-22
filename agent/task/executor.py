@@ -352,7 +352,7 @@ class TaskExecutor:
         """将任务结果存入 MemoryStore，写入前经两级去重治理（与 memorize 同一管线）。
 
         第一级规则判重零成本拦截字面重复；命中第二级 LLM 语义裁决
-        （store/skip/update/merge），事实演进合并进既有记忆而非新增矛盾记录。
+        （store/skip/update），事实演进合并进既有记忆而非新增矛盾记录。
         任务产出先由同次判断确认长期价值；判断失败时仅保留执行历史摘要，避免把运行汇报写成认知。
         """
         store = self.memory.memory_store
@@ -377,25 +377,13 @@ class TaskExecutor:
         candidates = await gather_dedup_candidates(store, self.memory.embedder, content)
         verdict = await judge_write(content, candidates, tags=result.tags, task_result=True)
         committed = await commit_dedup_target(store, verdict, content, result.tags, actor=f"task:{result.task_name}")
-        action = verdict.get("action", "store")
-        if isinstance(committed, RetainedDuplicate) or (action == "skip" and not verdict.get("target_id")):
+        if isinstance(committed, RetainedDuplicate) or (verdict["action"] == "skip" and not verdict.get("target_id")):
             log(f"任务结果不新增长期记忆: [{result.task_name}] {verdict.get('reason', '已有等价记忆')}", tag="任务")
             return
         if committed is not None:
             wake_embedding_worker()
             log(f"任务结果合并更新到记忆 #{committed.id}: [{result.task_name}]", tag="任务")
             return
-        if action == "merge" and verdict.get("target_ids"):
-            merge_ids = [int(i) for i in verdict["target_ids"]]
-            keep_id = await store.merge_memories(
-                merge_ids, str(verdict.get("content") or content),
-                actor=f"task:{result.task_name}",
-            )
-            if keep_id:
-                wake_embedding_worker()
-                log(f"任务结果合并 {len(merge_ids)} 条为记忆 #{keep_id}: [{result.task_name}]",
-                    tag="任务")
-                return
 
         entry = MemoryEntry(
             memory_type=result.memory_type,

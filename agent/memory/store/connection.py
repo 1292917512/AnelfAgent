@@ -17,7 +17,7 @@ import aiosqlite
 
 from core.log import log
 
-from ._shared import ACTIVITY_DAY_SQL
+from ._shared import ACTIVITY_DAY_SQL, CONTENT_KEY_SQL
 from .reference_index import init_reference_index
 
 # 连接健康检查节流间隔（秒）：避免每次 get_db 都执行 SELECT 1
@@ -227,6 +227,8 @@ class MemoryConnectionManager:
         await db.execute(f"CREATE INDEX IF NOT EXISTS idx_mem_event_day ON memories(({ACTIVITY_DAY_SQL}),id) "
                          f"WHERE importance>0 AND ({ACTIVITY_DAY_SQL}) IS NOT NULL")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_mem_access ON memories(access_count);")
+        await db.execute(f"CREATE INDEX IF NOT EXISTS idx_mem_exact ON memories({CONTENT_KEY_SQL.format(value='content')}) "
+                         "WHERE importance>0")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_mem_vector_ready ON memories(id) "
                          "WHERE importance>0 AND embedding_blob IS NOT NULL")
         # version 列迁移：内容修订版本号（update +1），审计与冲突排查用

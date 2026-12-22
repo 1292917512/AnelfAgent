@@ -110,15 +110,14 @@ async def execute_remember(mind: Mind, decision: Decision) -> bool:
             _hb_append(f"主动记忆裁决: 与既有记忆重复，未写入 - {content[:60]}")
             return True
 
-        # 第二级：LLM 语义裁决（store / skip / update / merge）
+        # 第二级：LLM 语义裁决（store / skip / update）
         from agent.memory.dedup import RetainedDuplicate, commit_dedup_target, gather_dedup_candidates, judge_write
         candidates = await gather_dedup_candidates(store, mind.embedder, content)
         verdict = await judge_write(content, candidates, tags=tags)
 
         from agent.memory.embedding import wake_embedding_worker
         committed = await commit_dedup_target(store, verdict, content, tags, actor="decision_executor")
-        action = verdict.get("action", "store")
-        if isinstance(committed, RetainedDuplicate) or (action == "skip" and not verdict.get("target_id")):
+        if isinstance(committed, RetainedDuplicate) or (verdict["action"] == "skip" and not verdict.get("target_id")):
             log(f"AI 主动记忆裁决: 重复跳过（{verdict.get('reason', '语义重复')}）", tag="思维")
             _hb_append(f"主动记忆裁决: 已有等价记忆，未写入 - {content[:60]}")
             return True
@@ -127,16 +126,6 @@ async def execute_remember(mind: Mind, decision: Decision) -> bool:
             log(f"AI 主动记忆裁决: 合并更新到记忆 #{committed.id}", tag="思维")
             _hb_append(f"主动记忆裁决: 已合并更新既有记忆 #{committed.id} - {content[:60]}")
             return True
-        if action == "merge" and verdict.get("target_ids"):
-            merge_ids = [int(i) for i in verdict["target_ids"]]
-            keep_id = await store.merge_memories(
-                merge_ids, str(verdict.get("content") or content), actor="decision_executor",
-            )
-            if keep_id:
-                wake_embedding_worker()
-                log(f"AI 主动记忆裁决: 合并 {len(merge_ids)} 条为记忆 #{keep_id}", tag="思维")
-                _hb_append(f"主动记忆裁决: 已合并为记忆 #{keep_id} - {content[:60]}")
-                return True
 
         entry = MemoryEntry(
             memory_type=MemoryType.SEMANTIC,

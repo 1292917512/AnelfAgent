@@ -46,25 +46,20 @@ from core.log import log
 from . import metrics
 from .event_time import dedup_day, matches_event_day
 from .memory_store import MemoryStore
-from .memory_types import GOAL_SOURCE, MemoryEntry, MemoryType
+from .memory_types import MemoryEntry
+from .provenance import cancelled_capture_ids, merge_metadata
 
-# 判重候选准入排除项（系统独占维护的条目不参与语义合并）：
-# - 画像由画像系统覆盖维护，permanent 走 upsert；
-# - 规划条目（goal source）的 content 是结构化 JSON，合并会破坏结构
-#   并让目标凭空消失（含 goal:{id} 标签的 memorize 极易命中）。
-_EXCLUDED_TYPES = {MemoryType.ENTITY, MemoryType.PERMANENT}
-_EXCLUDED_SOURCES = {GOAL_SOURCE}
+WriteAction = Literal["store", "skip", "update"]
 
 
 class WriteDecision(TypedDict):
     """写入裁决。针对已有条目的裁决附上判断时看到的目标及版本。"""
 
-    action: str
+    action: WriteAction
     target_id: NotRequired[int]
     expected_version: NotRequired[int]
     content: NotRequired[str]
     reason: NotRequired[str]
-    target_ids: NotRequired[list[int]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,12 +67,6 @@ class RetainedDuplicate:
     """已校验目标版本并提交此次重复来源的回执。"""
 
     memory_id: int
-
-
-def _mergeable(entry: MemoryEntry) -> bool:
-    """判重候选准入：排除系统独占维护的条目（类型与来源双口径）。"""
-    return (entry.memory_type not in _EXCLUDED_TYPES and entry.source not in _EXCLUDED_SOURCES
-            and entry.importance > 0 and not entry.metadata.get("merged_into"))
 
 
 async def light_llm(
@@ -165,7 +154,7 @@ async def gather_dedup_candidates(
     for lane in await asyncio.gather(text_lane(), vector_lane()):
         seen: set[int] = set()
         for rank, (entry, _score) in enumerate(lane, start=1):
-            if not entry.id or not _mergeable(entry) or entry.id in seen:
+            if not entry.id or entry.merge_blocked or entry.id in seen:
                 continue
             if not matches_event_day(entry.metadata, activity_date):
                 continue
@@ -174,7 +163,9 @@ async def gather_dedup_candidates(
             if previous is None or entry.version > previous.version:
                 merged[entry.id] = entry
             ranks[entry.id] = ranks.get(entry.id, 0.0) + 1.0 / (60 + rank)
-    ordered = sorted(merged, key=lambda key: (-ranks[key], -merged[key].timestamp, key))
+    withdrawn = await cancelled_capture_ids(merged.values())
+    ordered = sorted((key for key in merged if key not in withdrawn),
+                     key=lambda key: (-ranks[key], -merged[key].timestamp, key))
     return [merged[key] for key in ordered[:limit]]
 
 
@@ -231,7 +222,7 @@ def _build_judgment_questions(previews: List[Dict[str, Any]]) -> Dict[str, Quest
 class _WritePlan:
     """当前答案支持的安全动作。必要信息不足时允许判断引擎复核。"""
 
-    action: Literal["store", "skip", "update"]
+    action: WriteAction
     target: MemoryEntry | None = None
     needs_review: bool = False
 
@@ -365,17 +356,16 @@ async def commit_dedup_target(
     action = decision.get("action", "store")
     metrics.incr(f"write.dedup_llm_{action}")
     target = decision.get("target_id")
-    if not target or action not in ("skip", "update"):
-        return None
-    target_id = int(target)
     version = decision.get("expected_version")
-    if action == "skip" and version:
-        if await store.retain_duplicate_origin(target_id, version, metadata or {},
+    if not target or not version:
+        return None
+    if action == "skip":
+        if await store.retain_duplicate_origin(target, version, metadata or {},
                                                activity_date=dedup_day(tags, metadata or {})):
-            return RetainedDuplicate(target_id)
+            return RetainedDuplicate(target)
     if action == "update":
         return await apply_update(
-            store, target_id, str(decision.get("content") or content), tags,
+            store, target, str(decision.get("content") or content), tags,
             actor=actor, metadata=metadata, expected_version=version,
         )
     return None
@@ -393,12 +383,13 @@ async def apply_update(
 ) -> Optional[MemoryEntry]:
     """应用更新，拒绝覆盖判断期间已改变的目标；调用方保留新事实并单独写入。"""
     target = await store.get(target_id)
-    if target is None or not _mergeable(target) or (expected_version is not None and target.version != expected_version):
+    if target is None or target.merge_blocked or (expected_version is not None and target.version != expected_version):
         return None
     if not matches_event_day(target.metadata, dedup_day(extra_tags or [], metadata or {})):
         return None
+    if await cancelled_capture_ids([target]):
+        return None
     merged_tags = list(dict.fromkeys(target.tags + extra_tags)) if extra_tags else target.tags
-    from .provenance import merge_metadata
 
     merged_metadata = merge_metadata(target.metadata, metadata or {})
     if target.content == merged_content and merged_tags == target.tags and merged_metadata == target.metadata:

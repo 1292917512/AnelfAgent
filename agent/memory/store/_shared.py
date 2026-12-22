@@ -24,6 +24,9 @@ MEM_COLUMNS = (
     "migrated, version"
 )
 
+# 取中段避开模板首尾，索引只负责缩小范围，查询仍须比较完整正文。
+CONTENT_KEY_SQL = "substr({value},max(1,length({value})/2-5),10)"
+
 # 无向量列清单：评分/投影/遗忘扫描等不需要向量的路径使用，
 # 避免逐行 unpack_embedding 的无效 IO 与 CPU
 MEM_COLUMNS_NO_EMB = (

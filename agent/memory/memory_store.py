@@ -1751,17 +1751,16 @@ class MemoryStore(BaseEntity):
         self, memory_id: int, version: int, metadata: dict[str, Any], *, activity_date: str | None = None,
     ) -> bool:
         """按判断时所见版本提交出处，只修改元数据，保留并发访问产生的热度。"""
-        from .provenance import merge_metadata
+        from .provenance import cancelled_capture_ids, merge_metadata
 
         db = await self._get_db()
         async with self._tx(db):
             # 取得 SQLite 写锁使无元数据变化的“已保存”回执也有明确的提交时点。
             await db.execute("BEGIN IMMEDIATE")
-            entry = await self._fetch_entry(db, memory_id)
-            if (entry is None or entry.version != version or entry.importance <= 0
-                    or merged_redirect_target(entry.metadata) or entry.source == GOAL_SOURCE
+            entry = await self._fetch_entry(db, memory_id, with_embedding=False)
+            if (entry is None or entry.version != version or entry.merge_blocked
                     or not matches_event_day(entry.metadata, activity_date)
-                    or entry.memory_type in (MemoryType.ENTITY, MemoryType.PERMANENT)):
+                    or await cancelled_capture_ids([entry])):
                 return False
             merged = merge_metadata(entry.metadata, {
                 key: metadata[key] for key in ("origins", "sensitivity") if key in metadata

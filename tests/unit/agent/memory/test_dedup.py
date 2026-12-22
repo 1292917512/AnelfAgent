@@ -30,6 +30,33 @@ async def test_literal_gate_preserves_corrections_and_conditions(store, old, new
     assert not await store.has_duplicate_content(old, tags=[*tags, "project:蓝鸢"])
 
 
+async def test_exact_match_ignores_search_rank_and_compares_the_entire_text(store) -> None:
+    prefix = "日程" * 60
+    content = f"{prefix}写入月报"
+    ids = [
+        await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content=content,
+                                    tags=["topic:月报", f"user:qq:{i}"]))
+        for i in range(12)
+    ]
+    for idx, mid in enumerate(ids):
+        tags = [f"user:qq:{idx}", "topic:月报"]
+        assert await store.retain_exact_duplicate(content, tags, {}) == mid
+        assert not await store.has_duplicate_content(f"{prefix}不写入月报", tags=tags)
+    await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="🟩", tags=["topic:信号"]))
+    assert await store.has_duplicate_content("🟩", tags=["topic:信号"])
+
+
+async def test_dedup_cannot_change_a_protected_memory(store) -> None:
+    content = "云杉工作室的发版约定"
+    mid = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content=content,
+                                      metadata={"protected": True}))
+    assert await dedup.apply_update(store, mid, "未确认的修订", expected_version=1) is None
+    assert not await dedup.gather_dedup_candidates(store, None, content)
+    assert not await store.retain_duplicate_origin(mid, 1, {"sensitivity": "secret"})
+    entry = await store.get(mid)
+    assert entry.content == content and entry.version == 1
+
+
 async def test_apply_update_rejects_stale_judgment_without_changing_current_fact(store) -> None:
     mid = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="林舟住在杭州。", embedding=[1, 0]))
     judged = await store.get(mid)

@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from itertools import chain
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_va
 from agent.session_memory import sessions_port
 
 if TYPE_CHECKING:
-    from .memory_types import MemorySearchResult
+    from .memory_types import MemoryEntry, MemorySearchResult
 
 
 class MemoryOrigin(BaseModel):
@@ -84,6 +84,27 @@ def _all_cancelled(origin: MemoryOrigin, cancelled: Mapping[int, tuple[str, floa
     return True
 
 
+def _is_capture(source: object, version: int | None, kind: str | None) -> bool:
+    return source == "auto_capture" and version == 1 and kind in {"semantic", "episodic"}
+
+
+async def _cancelled_sources(groups: Iterable[list[MemoryOrigin]]) -> Mapping[int, tuple[str, float]]:
+    ids = tuple({mid for sources in groups for origin in sources for mid in origin.message_ids})
+    return await sessions_port.get().cancelled_sources(ids) if ids else {}
+
+
+async def cancelled_capture_ids(entries: Iterable[MemoryEntry]) -> set[int]:
+    """判断和提交时均排除已失去全部来源的首稿，避免旧内容借合并进入新版本。"""
+    if not sessions_port.bound or not sessions_port.get().has_exclusions:
+        return set()
+    origins = {
+        entry.id: origins_from(entry.metadata) for entry in entries
+        if entry.id and _is_capture(entry.source, entry.version, entry.memory_type.value)
+    }
+    cancelled = await _cancelled_sources(origins.values())
+    return {mid for mid, sources in origins.items() if sources and all(_all_cancelled(o, cancelled) for o in sources)}
+
+
 async def visible_captures(
     hits: list[MemorySearchResult], *, evidence: list[MemorySearchResult] | None = None,
 ) -> list[MemorySearchResult]:
@@ -92,14 +113,11 @@ async def visible_captures(
         return hits
     origins: dict[str, list[MemoryOrigin]] = {}
     for hit in chain(hits, evidence or ()):
-        if (hit.source == "memory" and hit.version == 1 and hit.provenance.get("recorded_by") == "auto_capture"
-                and hit.memory_type in {"semantic", "episodic"} and hit.id not in origins):
+        if (hit.source == "memory" and hit.id not in origins
+                and _is_capture(hit.provenance.get("recorded_by"), hit.version, hit.memory_type)):
             if sources := origins_from(hit.provenance):
                 origins[hit.id] = sources
-    if not origins:
-        return hits
-    ids = tuple({mid for sources in origins.values() for origin in sources for mid in origin.message_ids})
-    cancelled = await sessions_port.get().cancelled_sources(ids)
+    cancelled = await _cancelled_sources(origins.values())
     if not cancelled:
         return hits
 
