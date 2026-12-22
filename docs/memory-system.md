@@ -240,6 +240,11 @@ Web 聊天标题栏的长期记忆选项按会话保存。正常时 Anelf 自主
 保留原有优先级、并发和超时规则，配置失效期间完成的旧请求不回填文本查询缓存。
 
 低延迟召回的画像/精确标签读取与本地混合检索并行，标签过滤与固定记忆规则保持一致。
+记忆与便签在各自的候选池内独立校准。向量和全文都有结果时，按词面覆盖、连续短语和顺序
+分配全文贡献。两路都命中的首条原文可为近邻中的配套材料提供有限加权，不递归扩展。
+自动召回在向量样本充足时参考近邻的分差，跳过既无充分词面支持又缺乏语义区分度的候选。
+这类材料不回流到追证池，全部被舍弃时不会用近期记忆补满。主动查询、精确标签命中和
+永久记忆仍可用。向量尚未回填的强全文命中沿用原有保护，纯文本检索保持原评分。
 每批结果的身份名称统一批量查询，同步召回与后台补充共用格式化实现；查询失败仍保留
 频道、身份 ID、时间和隐私标记。不跨轮缓存身份映射，避免名称或归属变更后继续使用旧值。
 
@@ -373,7 +378,7 @@ SDK 可导入 `RecallPolicy`、`recall_options`、`set_turn_recall_policy`。
 | 机制 | 位置 | 说明 |
 |------|------|------|
 | LLM 检索规划 | `memory_retriever.plan_retrieval`（公开 API，受 `memory_query_rewrite_enabled` 门控） | 轻量 LLM（light_llm 通道，可经 `memory_light_model` 指定）把对话尾部转成结构化计划 `{queries(1-3 互补), entities, deep_needed, rationale}`，失败/超时回退原查询单发（预算 `memory_plan_budget_seconds`，0 = 按召回总超时 40% 份额派生）。多计划查询并行经 federated_search 后 `merge_consensus` 融合：同键（anelf_memory_id / 内容哈希）取最高分，≥2 查询命中 ×1.1 共识加成。计划实体经 `GraphStore.resolve_nodes_for_tags` 解析为图谱节点 → 原生一跳邻域 + cognee `node_name` 定向检索 |
-| 召回预算与规划并行 | `memory_retriever` recall 路径 | 检索规划与多路检索**并行**：原查询 lane 先行（复用预计算 query_vec 零 embed），规划慢/超预算只损失多查询增强；总时限经 `asyncio.wait` **非破坏式收尾**——到点只收割已落地 lane，已落地的基础/焦点/计划 lane 照常融合返回；联邦 lane 通过增量快照保留先完成的原生/远端结果，慢通道取消不丢弃已完成事实，全空才回退近期记忆 |
+| 召回预算与规划并行 | `memory_retriever` recall 路径 | 原查询复用预计算向量，规划和多路检索并行。到达预算时融合已完成的基础、焦点和计划查询，联邦检索通过快照保留先完成的原生或远端结果。全部为空且未主动舍弃弱证据时回退近期记忆 |
 | 首轮深探 + provider 快照 | `agent/memory/probe.py`（DeepProbeHub + RecallLedger + provider `memory_deep_probe`） | 回复路径（`fire_probe=True`）复用已有规划，在剩余召回预算内并发读取本地关系与 Cognee CHUNKS / GRAPH_COMPLETION。规划明确要求深探时，若同轮原生 Jev 在完整材料上已高置信确认需要历史事实和历史关联，则沿用肯定判断。否则仍按原规则独立预判。`collect` 返回前收束全部读取，超时保留已完成事实。轮中补充由 mind 协调；provider（priority 34、`memory_probe_inject` 门控）只读内存快照，回复结束清理，不改稳定前缀。 |
 | 召回账本（三键防重复） | `probe.RecallLedger`（记忆键由 `MemorySearchResult.content_key` 定义） | per-reply 三键集合（结果 id / 图谱边 id / 完整片段与归属组合），三条召回通道共用：基底层注入、AI recall 工具返回（tools.py 记账）、首轮深探渲染前查账——一次回复内同一事实只出现一次；`begin_reply` 重置 |
 | cognee 检索面 | `cognee/fusion.py` + `cognee/config.py` | 查询标签与完整 node_key 参与 NodeSet 定向通道；`recall_projection` 只从结构化元数据恢复归属，不把用户正文解析成管理字段。深类型（GRAPH_COMPLETION 等）只经首轮探针与 recall 工具（显式）发生，被动召回保持轻量 |

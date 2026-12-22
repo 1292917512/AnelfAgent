@@ -41,7 +41,7 @@ def rank_embedding_blobs(
 ) -> list[tuple[int, float]]:
     """批量精确评分，返回 (原位置, 分数) 前 limit 项，同分保留输入顺序。
 
-    BLOB 只建立 float32 视图，累计使用 float64；不逐行构造 Python 浮点列表。
+    批内拼接的 BLOB 共用一个 float32 视图，用 float64 累加，无需扩展整页矩阵。
     损坏、异维或非有限向量不作为证据，零模向量得分为 0。
     调用方按页传入，内存随页大小而非库大小增长。
     """
@@ -52,15 +52,16 @@ def rank_embedding_blobs(
         query_norm = np.linalg.norm(query)
     if not np.isfinite(query_norm):
         return []
-    vectors = [(i, np.frombuffer(blob, dtype=np.float32)) for i, blob in enumerate(blobs)
+    vectors = [(i, blob) for i, blob in enumerate(blobs)
                if blob is not None and len(blob) == len(query_vec) * 4]
     if not vectors:
         return []
-    matrix = np.stack([vector for _, vector in vectors]).astype(np.float64)
+    buffer = b"".join(blob for _, blob in vectors)
+    matrix = np.frombuffer(buffer, dtype=np.float32).reshape(len(vectors), len(query_vec))
     # einsum 避免小批次触发多线程 BLAS，与其它召回线程争抢计算资源。
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        dots = np.einsum("ij,j->i", matrix, query)
-        norms = np.sqrt(np.einsum("ij,ij->i", matrix, matrix)) * query_norm
+        dots = np.einsum("ij,j->i", matrix, query, dtype=np.float64)
+        norms = np.sqrt(np.einsum("ij,ij->i", matrix, matrix, dtype=np.float64)) * query_norm
         scores = np.divide(dots, norms, out=np.zeros(len(vectors)), where=norms > 0)
     valid = np.isfinite(dots) & np.isfinite(norms)
     np.clip(scores, -1.0, 1.0, out=scores)

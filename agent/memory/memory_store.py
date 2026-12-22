@@ -55,6 +55,7 @@ from .store.connection import MemoryConnectionManager, fetch_count
 from .store.file_index import FileIndexStore
 from .store.merge import MergeConflict, MergeReceipt, MergeRejected, select_merge
 from .store.projection_state import ProjectionStateStore
+from .store.ranking import AutoRecall
 from .store.reference_index import ReferenceIndex
 from .store.search import SearchEngine
 from .store.tag_intel import ENTITY_PREFIXES
@@ -1673,6 +1674,7 @@ class MemoryStore(BaseEntity):
         *,
         exclude_note_dirs: tuple[str, ...] = (),
         evidence_candidates: list[MemorySearchResult] | None = None,
+        auto_recall: AutoRecall | None = None,
     ) -> list[MemorySearchResult]:
         """统一搜索：同时检索 memories 表和 chunks 表，合并排序返回。"""
         return await self._search.search_unified(
@@ -1685,6 +1687,7 @@ class MemoryStore(BaseEntity):
             tag_query=tag_query,
             exclude_note_dirs=exclude_note_dirs,
             evidence_candidates=evidence_candidates,
+            auto_recall=auto_recall,
         )
 
     async def resolve_memory_references(self, results: list[MemorySearchResult]) -> list[MemorySearchResult]:

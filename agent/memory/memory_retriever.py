@@ -285,11 +285,11 @@ class MemoryRetriever:
                 from .recall_fast import search_local
 
                 if loop.time() >= cutoff:
-                    return await search_local(self, query, deadline=cutoff)
+                    return await search_local(self, query, deadline=cutoff, auto_recall=search.selection)
                 plan_task = track(self.plan_retrieval(query, timeout=plan_budget))
                 search.mentions = await read_supplement(search.extract_mentions(), base_deadline, [], "提及识别")
                 if loop.time() >= cutoff:
-                    return await search_local(self, query, deadline=cutoff)
+                    return await search_local(self, query, deadline=cutoff, auto_recall=search.selection)
                 base = track(search.federated(query))
                 focus = track(search.focus(focus_query)) if focus_query and focus_query != query else None
                 try:
@@ -346,9 +346,13 @@ class MemoryRetriever:
                 results = await optional(lambda: include_calendar_sources(self._store, window, focus_query, results, k, search.base_vec), results)
 
             if not results:
-                log("💾 统一搜索无结果，回退近期记忆", tag="思维")
                 pinned = await self._load_permanent_pins([])
-                fallback = await self._fallback_recent(k, scope=entity_scope)
+                if search.selection.discarded:
+                    log(f"💾 跳过 {search.selection.discarded} 条弱相关候选，保留固定记忆", tag="思维")
+                    fallback = []
+                else:
+                    log("💾 统一搜索无结果，回退近期记忆", tag="思维")
+                    fallback = await self._fallback_recent(k, scope=entity_scope)
                 pinned_msgs = await self._format_unified_results(pinned, scope=entity_scope) if pinned else []
                 entity_msgs = await profiles_task
                 if probe_task is not None:

@@ -17,6 +17,7 @@ from core.log import log
 from .embedding import read_shared_vector
 from .evidence_followup import CANDIDATE_LIMIT
 from .memory_types import MemorySearchResult
+from .store.ranking import AutoRecall
 
 if TYPE_CHECKING:
     from .cognee.config import CogneeConfig
@@ -44,6 +45,7 @@ class RecallSearch:
     native_candidates: list[MemorySearchResult] = field(default_factory=list)
     partial: dict[SearchTask, list[MemorySearchResult]] = field(default_factory=dict)
     cognee_busy: bool = False
+    selection: AutoRecall = field(default_factory=AutoRecall)
 
     async def extract_mentions(self) -> list[str]:
         try:
@@ -66,6 +68,7 @@ class RecallSearch:
             query=query, query_vec=vec, query_tags=self.mentions or None, limit=pool_size,
             min_score=self.min_score, exclude_note_dirs=self.reference_dirs,
             evidence_candidates=self.evidence if primary else None,
+            auto_recall=self.selection,
         )
         if self.evidence is not None and primary:
             self.native_candidates.extend(hits[:CANDIDATE_LIMIT])
@@ -100,7 +103,7 @@ class RecallSearch:
         vec = await self.embedder.embed_query(query)
         return await self.store.search_unified(
             query=query, query_vec=vec, limit=self.limit, min_score=self.min_score,
-            exclude_note_dirs=self.reference_dirs,
+            exclude_note_dirs=self.reference_dirs, auto_recall=self.selection,
         )
 
     async def collect(

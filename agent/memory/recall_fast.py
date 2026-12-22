@@ -20,6 +20,7 @@ from .memory_types import MemorySearchResult
 from .recall_format import interval_guide
 from .recall_policy import RecallPolicy, lookup_focus, read_supplement, reference_note_dirs
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
+from .store.ranking import AutoRecall
 
 if TYPE_CHECKING:
     from .memory_retriever import MemoryRetriever
@@ -29,6 +30,7 @@ async def search_local(retriever: MemoryRetriever, query: str, *,
                        tags: tuple[str, ...] = (), deadline: float | None = None,
                        window: tuple[date, date] | None = None,
                        evidence_candidates: list[MemorySearchResult] | None = None,
+                       auto_recall: AutoRecall | None = None,
                        query_vec_task: asyncio.Future[list[float] | None] | None = None) -> list[MemorySearchResult]:
     """有界向量等待后执行本地混合检索，精确标签同时约束全文与向量结果。"""
     k, min_score = retriever.recall_limits()
@@ -48,6 +50,7 @@ async def search_local(retriever: MemoryRetriever, query: str, *,
         require_tags=list(tags) or None, limit=k, min_score=min_score,
         exclude_note_dirs=reference_note_dirs(),
         evidence_candidates=evidence_candidates,
+        auto_recall=auto_recall or AutoRecall(),
     )
     if window and not tags and (deadline is None or loop.time() < deadline):
         try:
