@@ -113,10 +113,11 @@ class TestBackgroundTaskRegistry:
         from core.conversation_scope import bind_scope, reset_scope
 
         entity = SimpleNamespace(add_conversations_num=lambda: 0, personality={}, uid=0)
-        pfc = PrefrontalCortex(everything_data=SimpleNamespace(get_anything=AsyncMock(return_value=entity)))
         registry = BackgroundTaskRegistry()
+        pfc = PrefrontalCortex(everything_data=SimpleNamespace(get_anything=AsyncMock(return_value=entity)),
+                               on_direct_input=registry.wake_input_waiters)
         background.mind_port.set(SimpleNamespace(pfc=pfc, background_tasks=registry, interrupts=InterruptRegistry()))
-        monkeypatch.setattr("agent.mind.background.tasks._POLL_INTERVAL", 0.01)
+        monkeypatch.setattr("agent.mind.background.tasks._POLL_INTERVAL", 60)
         task_id = registry.register("user_webui:1", "vision", "read image")
         token = bind_scope("user_webui:1")
         try:
@@ -127,6 +128,7 @@ class TestBackgroundTaskRegistry:
             assert result["reason"] == "interrupted" and result["task_id"] == task_id
             assert not result["done"] and result["task_success"] is None
             assert registry.running("user_webui:1")[0].task_id == task_id
+            assert not registry._waiters and not registry._wait_targets
             registry.complete(task_id, False, "backend failed")
             ended = json.loads(await background.wait_background_tasks(task_id))
             assert ended["done"] and ended["task_success"] is False and ended["reason"] == "completed"
@@ -134,6 +136,25 @@ class TestBackgroundTaskRegistry:
         finally:
             reset_scope(token)
             background.mind_port.unbind()
+            await registry.close()
+
+    async def test_new_input_only_wakes_interruptible_waiters_and_keeps_workflow_claim(self) -> None:
+        registry = BackgroundTaskRegistry()
+        task_id = registry.register("_global", "vision", "A")
+        workflow = asyncio.create_task(registry.wait_for_results("_global", [task_id]))
+        chat = asyncio.create_task(registry.wait_any("_global", 30, AsyncMock(return_value=True), task_id=task_id))
+        try:
+            await asyncio.sleep(0)
+            registry.wake_input_waiters()
+            assert (await asyncio.wait_for(chat, 1)).reason == "interrupted"
+            assert not workflow.done()
+            registry.complete(task_id, True, "ready")
+            result, = await asyncio.wait_for(workflow, 1)
+            assert result.summary == "ready" and not registry._waiters and not registry._wait_targets
+        finally:
+            for pending in (chat, workflow):
+                pending.cancel()
+            await asyncio.gather(chat, workflow, return_exceptions=True)
             await registry.close()
 
     async def test_selected_wait_does_not_claim_other_tasks(self) -> None:

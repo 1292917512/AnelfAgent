@@ -155,7 +155,7 @@ class BackgroundTaskRegistry:
     def __init__(self, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
         self._records: Dict[str, _TaskRecord] = {}
         self._admission_lock = threading.RLock()
-        self._events: Dict[str, asyncio.Event] = {}
+        self._waiters: dict[str, dict[asyncio.Event, bool]] = {}
         self._alert_revision = 0
         self._wait_targets: dict[str, list[str]] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -495,9 +495,7 @@ class BackgroundTaskRegistry:
         )
         if not claimed or claimed_override is True:
             rec.delivered = True
-        event = self._events.get(rec.info.scope)
-        if event is not None:
-            event.set()
+        self._wake_scope(rec.info.scope)
         status = rec.to_completion().outcome_label
         log(
             f"后台任务完成: {task_id} ({status}) "
@@ -560,9 +558,7 @@ class BackgroundTaskRegistry:
         rec.alerted_progress_at = float(self.progress(task_id).get("updated_at", rec.info.started_at))
         self._alert_revision += 1
         rec.alert_revision = self._alert_revision
-        event = self._events.get(rec.info.scope)
-        if event is not None:
-            event.set()
+        self._wake_scope(rec.info.scope)
         if self._on_alert is None:
             return
         try:
@@ -688,6 +684,30 @@ class BackgroundTaskRegistry:
     # 等待原语
     # ------------------------------------------------------------------
 
+    def _wake_scope(self, scope: str) -> None:
+        for event in self._waiters.get(scope, {}):
+            event.set()
+
+    def wake_input_waiters(self) -> None:
+        """跨频道来信唤醒可中断的等待。是否退出仍由各等待点按消息水位判断。"""
+        for listeners in self._waiters.values():
+            for event, interruptible in listeners.items():
+                if interruptible:
+                    event.set()
+
+    @contextmanager
+    def _listen(self, scope: str, *, interruptible: bool) -> Iterator[asyncio.Event]:
+        """各自消费唤醒信号，取消或超时后立即解绑，即使任务仍在运行。"""
+        event = asyncio.Event()
+        listeners = self._waiters.setdefault(scope, {})
+        listeners[event] = interruptible
+        try:
+            yield event
+        finally:
+            listeners.pop(event)
+            if not listeners:
+                self._waiters.pop(scope)
+
     @contextmanager
     def reserve_results(self, scope: str, task_ids: Sequence[str]) -> Iterator[None]:
         """有界等待期间保留指定结果；退出时未领取的完成事实恢复正常通知。"""
@@ -695,6 +715,12 @@ class BackgroundTaskRegistry:
             rec = self._records.get(task_id)
             if rec is None or rec.info.scope != scope:
                 raise ValueError("任务不存在或不属于当前会话")
+        with self._reserve_targets(scope, task_ids):
+            yield
+
+    @contextmanager
+    def _reserve_targets(self, scope: str, task_ids: Sequence[str]) -> Iterator[None]:
+        """空任务 ID 匹配任意可会合任务。最后一个等待者离开时交还未领取的结果。"""
         targets = self._wait_targets.setdefault(scope, [])
         targets.extend(task_ids)
         try:
@@ -742,8 +768,8 @@ class BackgroundTaskRegistry:
     ) -> WaitResult:
         """挂起等待该 scope 任一后台任务或指定任务完成。
 
-        1 秒粒度轮询，每轮检查 should_abort（中断信号/新消息到达），
-        超时或被打断时安全返回，不消费任何完成事件。
+        完成、提醒与定向来信直接唤醒。仅有中断判定时保留定期检查，
+        以覆盖未经过输入队列的消息与中断信号。
 
         Args:
             scope: 对话 scope
@@ -758,11 +784,10 @@ class BackgroundTaskRegistry:
             if rec.done:
                 rec.delivered = True
                 return WaitResult(reason="completed", completions=[rec.to_completion()])
-        event = self._events.setdefault(scope, asyncio.Event())
         alert_revision = self._alert_revision
-        self._wait_targets.setdefault(scope, []).append(task_id)
         deadline = time.monotonic() + max(0.0, timeout)
-        try:
+        with (self._reserve_targets(scope, (task_id,)),
+              self._listen(scope, interruptible=should_abort is not None) as event):
             while True:
                 selected = self._records.get(task_id) if task_id else None
                 fresh = ([selected] if selected and selected.done else []) if task_id else [
@@ -781,22 +806,10 @@ class BackgroundTaskRegistry:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return WaitResult(reason="timeout")
+                await wait_for_event(event, min(_POLL_INTERVAL, remaining) if should_abort is not None else remaining)
                 event.clear()
-                await wait_for_event(event, min(_POLL_INTERVAL, remaining))
                 if should_abort is not None and await should_abort():
                     return WaitResult(reason="interrupted")
-        finally:
-            self._wait_targets[scope].remove(task_id)
-            if not self._wait_targets[scope]:
-                self._wait_targets.pop(scope)
-            for rec in self._collect_undelivered(scope):
-                if not any(target == rec.info.task_id or (not target and rec.info.joinable)
-                           for target in self._wait_targets.get(scope, [])):
-                    self._notify(rec)
-            # scope 无等待者且无运行中任务时回收事件与计数，防按 scope 无限累积
-            if scope not in self._wait_targets and not self.running(scope):
-                if not self._collect_undelivered(scope):
-                    self._events.pop(scope, None)
 
     # ------------------------------------------------------------------
     # 内部

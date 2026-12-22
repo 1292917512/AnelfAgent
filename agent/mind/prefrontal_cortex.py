@@ -21,7 +21,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -89,6 +89,7 @@ class PrefrontalCortex:
             everything_data: EverythingData,
             conversation_data: Optional["ConversationData"] = None,
             *, tool_assembly: Optional["ToolAssembly"] = None,
+            on_direct_input: Callable[[], None] | None = None,
     ) -> None:
         # 短期记忆按 scope 分桶（跨会话隔离，避免并行会话互相串内容）；
         # 无 scope 的写入进 "_default" 全局桶，读取时与本 scope 桶合并。
@@ -107,6 +108,7 @@ class PrefrontalCortex:
         self._pending_signals: dict[str, PendingSignal] = {}
         self.channel_snapshots: dict[str, ChannelSnapshot] = {}
         self.message_revision = 0
+        self._on_direct_input = on_direct_input
 
         # 通用任务（错误反馈、AI 自主任务、画像分析等）
         self._general_tasks: dict[str, MindTask] = {}
@@ -403,6 +405,8 @@ class PrefrontalCortex:
         """将消息加入待处理队列，收集附带媒体，触发画像分析检查。"""
         if anything.scope_type != "group" or bool(getattr(anything, "to_me", False)):
             self.message_revision += 1
+            if self._on_direct_input is not None:
+                self._on_direct_input()
         scope = anything.entity_scope
         row_id = anything._conversation_row_id
         if row_id and (anything.images or anything.media_segments):

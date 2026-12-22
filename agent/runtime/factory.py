@@ -67,14 +67,15 @@ def create_mind(runtime: AgentRuntime) -> Mind:
     skill_store = get_skill_store()
     plugin_registry = get_plugin_manager().registry
     tool_assembly = ToolAssembly(channel_manager)
-    pfc = PrefrontalCortex(everything_data, conversation_data, tool_assembly=tool_assembly)
+    background_tasks = BackgroundTaskRegistry(loop=loop)
+    pfc = PrefrontalCortex(everything_data, conversation_data, tool_assembly=tool_assembly,
+                           on_direct_input=background_tasks.wake_input_waiters)
     context = ContextAssembly(
         pfc, tool_assembly, channel_manager, conversation_data,
         skill_store, plugin_registry,
     )
     skill_matcher = SkillMatcher(skill_store, embedder)
     runtime.skills = SkillRuntime(skill_store, skill_matcher, SkillCurator(skill_store, skill_matcher.index))
-    background_tasks = BackgroundTaskRegistry(loop=loop)
     retriever = None
     if memory_store is not None:
         profiles = ProfileWriter(everything_data, memory_store)
