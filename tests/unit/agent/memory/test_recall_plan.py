@@ -6,6 +6,8 @@ import pytest
 
 from agent.memory.memory_retriever import MemoryRetriever
 from agent.memory.memory_types import MemorySearchResult, RetrievalPlan
+from agent.memory.retrieval_plan import parse_plan_json
+from core.hooks import HookMode, hook_execution
 
 
 class _NullEmbedder:
@@ -211,22 +213,22 @@ async def test_disabled_probe_keeps_all_planned_remote_queries_independent(store
 
 def test_parse_plan_json_plain() -> None:
     raw = '{"queries": ["阿辰 火锅", "阿辰 口味"], "entities": ["阿辰"], "deep_needed": true, "rationale": "涉及人物"}'
-    parsed = MemoryRetriever._parse_plan_json(raw)
+    parsed = parse_plan_json(raw)
     assert parsed is not None
     assert parsed["deep_needed"] is True
 
 
 def test_parse_plan_json_embedded_in_prose() -> None:
     raw = '好的，这是计划：\n{"queries": ["q1"], "entities": [], "deep_needed": false}\n以上。'
-    parsed = MemoryRetriever._parse_plan_json(raw)
+    parsed = parse_plan_json(raw)
     assert parsed is not None
     assert parsed["queries"] == ["q1"]
 
 
 def test_parse_plan_json_invalid_returns_none() -> None:
-    assert MemoryRetriever._parse_plan_json("not json at all") is None
-    assert MemoryRetriever._parse_plan_json('{"broken": ') is None
-    assert MemoryRetriever._parse_plan_json('[]') is None
+    assert parse_plan_json("not json at all") is None
+    assert parse_plan_json('{"broken": ') is None
+    assert parse_plan_json('[]') is None
 
 
 # ==================================================================
@@ -241,26 +243,81 @@ async def test_plan_retrieval_parses_llm_output(store, monkeypatch) -> None:
         '"entities": ["阿辰"], "deep_needed": true, "time_sensitive": true, "rationale": "人物偏好类问题"}',
     )
     retriever = _retriever(store)
-    plan = await retriever.plan_retrieval("这是一段足够长的对话上下文" * 4)
+    plan = await retriever.plan_retrieval("阿辰近来吃火锅的偏好改过吗？")
     assert plan.queries == ["阿辰 喜欢 什么", "阿辰 口味 偏好"]
     assert plan.entities == ["阿辰"]
     assert plan.deep_needed is True
     assert plan.time_sensitive is True
 
 
-@pytest.mark.parametrize(("payload", "queries", "entities"), [
-    ('{"queries":" 部署方案 ", "entities":" 青山项目 ", "deep_needed":"false"}', ["部署方案"], ["青山项目"]),
-    ('{"queries":["甲方案", " 甲方案 ", null, "乙方案", "丙方案", "丁方案"], '
+@pytest.mark.parametrize(("source", "payload", "queries", "entities"), [
+    ("青山项目如何部署？", '{"queries":" 部署方案 ", "entities":" 青山项目 ", "deep_needed":"false"}', ["部署方案"], ["青山项目"]),
+    ("小白、张三、李四、赵五、王六各自的方案", '{"queries":["甲方案", " 甲方案 ", null, "乙方案", "丙方案", "丁方案"], '
      '"entities":["小白", "小白", "张三", "李四", "赵五", "王六"]}',
      ["甲方案", "乙方案", "丙方案"], ["小白", "张三", "李四", "赵五"]),
-    ('{"queries":{"错误键":1}, "entities":["青山项目"], "time_sensitive":"false"}', ["原始请求"], ["青山项目"]),
-    ('{"queries":["有效查询"], "entities":null}', ["有效查询"], []),
+    ("青山项目进展", '{"queries":{"错误键":1}, "entities":["青山项目"], "time_sensitive":"false"}', ["青山项目进展"], ["青山项目"]),
+    ("原始请求", '{"queries":["有效查询"], "entities":null}', ["有效查询"], []),
 ])
-async def test_plan_fields_are_independent_and_keep_distinct_phrases(store, monkeypatch, payload, queries, entities):
+async def test_plan_fields_are_independent_and_keep_distinct_phrases(store, monkeypatch, source, payload, queries, entities):
     _patch_light_llm(monkeypatch, payload)
-    plan = await _retriever(store).plan_retrieval("原始请求")
+    plan = await _retriever(store).plan_retrieval(source)
     assert plan.queries == queries and plan.entities == entities
     assert not plan.deep_needed and not plan.time_sensitive
+
+
+async def test_plan_only_targets_graph_nodes_actually_mentioned(store, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    _patch_light_llm(monkeypatch, '{"queries":["Starship 延期原因"],'
+                                  '"entities":["SpaceX","Sam","ZX-991","Starship","王林","ZX-9917"]}')
+    resolve = AsyncMock(return_value=[{"node_key": "project:starship", "label": "Starship"}])
+    monkeypatch.setattr(store.graph, "resolve_nodes_for_tags", resolve)
+    plan = await _retriever(store).plan_retrieval("王林提到的 STARSHIP 和 ZX-9917 Sample 是什么关系？")
+    assert plan.entities == ["Starship", "王林", "ZX-9917"]
+    resolve.assert_awaited_once_with(plan.entities, limit=4)
+    assert plan.node_keys == ["project:starship"]
+
+
+async def test_graph_timeout_keeps_ready_plan_and_releases_lookup(store, monkeypatch):
+    import asyncio
+
+    closed = asyncio.Event()
+
+    async def slow(*args, **kwargs):
+        try:
+            await asyncio.sleep(30)
+        finally:
+            closed.set()
+
+    _patch_light_llm(monkeypatch, '{"queries":["小北 偏好"],"entities":["小北"],"time_sensitive":true}')
+    monkeypatch.setattr(store.graph, "resolve_nodes_for_tags", slow)
+    async with hook_execution("memory.recall", "context_prepare", HookMode.SYNC) as run:
+        plan = await _retriever(store).plan_retrieval("小北最近改过口味吗？", timeout=.05)
+    assert closed.is_set() and plan.queries == ["小北 偏好"] and plan.time_sensitive
+    assert plan.node_keys == [] and plan.node_labels == []
+    assert "图谱定位超时" in run.detail and "小北" not in run.detail
+
+
+async def test_plan_observes_only_final_payload_and_reports_counts(store, monkeypatch):
+    _patch_light_llm(monkeypatch, '\ufeff<think>{"queries":["草稿"]}</think>\n```json\n{"queries":["最终查询"]}\n```')
+    async with hook_execution("memory.recall", "context_prepare", HookMode.SYNC) as run:
+        plan = await _retriever(store).plan_retrieval("内部原文")
+    assert plan.queries == ["最终查询"]
+    assert "检索规划" in run.detail and "1 路查询" in run.detail
+    assert not any(word in run.detail for word in ("草稿", "最终查询", "内部原文"))
+
+
+@pytest.mark.parametrize("raw", [
+    '<think>{"queries":["思考草稿"]}</think>',
+    '<thinking>{"queries":["思考草稿"]}',
+    '[{"queries":["错误层级"]}]',
+    '结果：[ {"queries":["错误层级"]} ]',
+    '```json\n{"queries":["未闭合"]}',
+])
+async def test_plan_rejects_drafts_and_incomplete_envelopes(store, monkeypatch, raw):
+    _patch_light_llm(monkeypatch, raw)
+    plan = await _retriever(store).plan_retrieval("原文")
+    assert plan.queries == ["原文"]
 
 
 @pytest.mark.parametrize("stage", ["associations", "rerank"])

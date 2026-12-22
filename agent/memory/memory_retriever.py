@@ -56,6 +56,7 @@ from .recall_policy import (
     wants_evidence_followup,
 )
 from .recall_search import RecallSearch, SearchTask, prepare_query
+from .retrieval_plan import build_retrieval_plan
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.ranking import AutoRecall
 from .store.tag_intel import ASSOC_PREFIXES
@@ -69,38 +70,6 @@ if TYPE_CHECKING:
 DEFAULT_TOP_K = 5
 DEFAULT_MIN_SCORE = 0.1
 _T = TypeVar("_T")
-
-_PLAN_PROMPT = (
-    "分析以下对话上下文，为记忆检索制定计划，只输出 JSON（不要解释）：\n"
-    '{"queries": ["适合记忆检索的查询1", "查询2"], "entities": ["对话中提到的实体名"], '
-    '"deep_needed": false, "time_sensitive": false, "rationale": "一句依据"}\n'
-    "规则：\n"
-    "- queries：1-3 条互补的关键词组合/短句（覆盖不同检索角度，不重复，首条为主查询）\n"
-    "- entities：对话中明确提到的人名/称呼/项目名/话题（最多 4 个，没有就空数组）\n"
-    "- deep_needed：仅当涉及\"谁和谁是什么关系/历史渊源\"、多实体交叉、或明确回忆过去事件时为 true\n"
-    "- rationale：一句话说明判断依据\n\n"
-    "- time_sensitive：检索需要区分事件发生时间、近期变化或历史版本时为 true\n"
-    "对话上下文：\n"
-)
-
-
-def _plan_terms(value: object, *, limit: int, max_chars: int | None = None) -> list[str]:
-    """保留有序、不重复的完整短语，单个字符串按一条处理，异常字段不影响其他字段。"""
-    if isinstance(value, str):
-        value = [value]
-    if not isinstance(value, list):
-        return []
-    terms: list[str] = []
-    for item in value:
-        if not isinstance(item, str):
-            continue
-        term = item.strip()
-        if not term or term in terms or (max_chars is not None and len(term) > max_chars):
-            continue
-        terms.append(term)
-        if len(terms) == limit:
-            break
-    return terms
 
 
 def _with_coverage(
@@ -565,98 +534,10 @@ class MemoryRetriever:
         return ""
 
     async def plan_retrieval(
-        self, query: str, *, timeout: Optional[float] = None,
+        self, query: str, *, timeout: float | None = None,
     ) -> RetrievalPlan:
-        """检索规划：轻量 LLM 把对话尾部转成结构化检索计划（失败回退单查询）。
-
-        取代旧版纯改写：多查询互补扩大召回面（共识命中加成），实体名驱动
-        图谱解析与 cognee 定向检索，deep_needed 决定是否首轮深探——
-        召回由 LLM 决策而非被动关键词匹配。解析全路径容错；返回的
-        plan 已完成实体→图谱节点解析（node_keys/node_labels 就绪）。
-
-        timeout 为本次规划的墙钟预算（LLM 调用与实体解析合计），None 时取
-        memory_plan_budget_seconds 配置；超时返回原查询回退
-        计划并记 WARNING。
-        """
-        fallback = RetrievalPlan(queries=[query] if query else [])
-        try:
-            from core.config import get_config_bool
-            if not get_config_bool("memory_query_rewrite_enabled", True):
-                return fallback
-        except Exception:
-            return fallback
-        budget = timeout if timeout is not None else plan_budget_seconds()
-        try:
-            return await asyncio.wait_for(
-                self._plan_with_llm(query, fallback), timeout=budget)
-        except asyncio.TimeoutError:
-            log(f"💾 检索规划超时（{budget:.1f}s），回退原查询", "WARNING", tag="思维")
-            return fallback
-
-    async def _plan_with_llm(
-        self, query: str, fallback: RetrievalPlan,
-    ) -> RetrievalPlan:
-        """规划执行体：LLM 产出结构化计划 + 实体解析为图谱节点（分段容错）。"""
-        plan = fallback
-        try:
-            from .dedup import light_llm
-            raw = await light_llm(_PLAN_PROMPT + query, purpose="检索规划")
-            parsed = self._parse_plan_json(raw)
-            if parsed is not None:
-                plan = RetrievalPlan(
-                    queries=_plan_terms(parsed.get("queries"), limit=3, max_chars=200) or fallback.queries,
-                    entities=_plan_terms(parsed.get("entities"), limit=4),
-                    deep_needed=parsed.get("deep_needed") is True,
-                    time_sensitive=parsed.get("time_sensitive") is True,
-                    rationale=str(parsed.get("rationale", ""))[:200],
-                )
-                try:
-                    from . import metrics
-                    metrics.incr("recall.planned")
-                except Exception:
-                    pass
-                log(
-                    f"💾 检索规划: {len(plan.queries)} 查询, 实体 {plan.entities or '无'}, "
-                    f"深探={'是' if plan.deep_needed else '否'}",
-                    "DEBUG", tag="思维",
-                )
-        except Exception as exc:
-            log(f"检索规划失败，回退原查询: {exc}", "DEBUG", tag="思维")
-        if plan.entities:
-            try:
-                plan.node_keys, plan.node_labels = await self._resolve_plan_entities(plan.entities)
-            except Exception as exc:
-                log(f"规划实体图谱解析失败: {exc}", "DEBUG", tag="思维")
-        return plan
-
-    @staticmethod
-    def _parse_plan_json(raw: str) -> Optional[Dict[str, Any]]:
-        """宽松解析规划 LLM 输出：截取首个 JSON 对象，格式不符返回 None。"""
-        import json as _json
-        text = (raw or "").strip()
-        start = text.find("{")
-        end = text.rfind("}")
-        if start < 0 or end <= start:
-            return None
-        try:
-            data = _json.loads(text[start:end + 1])
-        except _json.JSONDecodeError:
-            return None
-        return data if isinstance(data, dict) else None
-
-    async def _resolve_plan_entities(self, names: List[str]) -> Tuple[List[str], List[str]]:
-        """规划实体名 → 图谱节点（node_keys 邻域查询 + node_labels 定向检索）。"""
-        nodes = await self._store.graph.resolve_nodes_for_tags(names, limit=4)
-        keys: List[str] = []
-        labels: List[str] = []
-        for node in nodes:
-            key = str(node.get("node_key", ""))
-            if key and key not in keys:
-                keys.append(key)
-            label = str(node.get("label", "")).strip()
-            if label and label not in labels:
-                labels.append(label)
-        return keys, labels
+        """为被动召回和主动诊断生成查询。规划与图谱定位共用同一预算。"""
+        return await build_retrieval_plan(self._store, query, timeout)
 
     @staticmethod
     def merge_consensus(

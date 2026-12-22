@@ -396,7 +396,8 @@ SDK 可导入 `RecallPolicy`、`recall_options`、`set_turn_recall_policy`。
 
 | 机制 | 位置 | 说明 |
 |------|------|------|
-| LLM 检索规划 | `memory_retriever.plan_retrieval`（公开 API，受 `memory_query_rewrite_enabled` 门控） | 轻量 LLM（light_llm 通道，可经 `memory_light_model` 指定）把对话尾部转成结构化计划 `{queries(1-3 互补), entities, deep_needed, rationale}`，失败/超时回退原查询单发（预算 `memory_plan_budget_seconds`，0 = 按召回总超时 40% 份额派生）。多计划查询并行经 federated_search 后 `merge_consensus` 融合：同键（anelf_memory_id / 内容哈希）取最高分，≥2 查询命中 ×1.1 共识加成。计划实体经 `GraphStore.resolve_nodes_for_tags` 解析为图谱节点 → 原生一跳邻域 + cognee `node_name` 定向检索 |
+| LLM 检索规划 | `MemoryRetriever.plan_retrieval` → `retrieval_plan.build_retrieval_plan`，受 `memory_query_rewrite_enabled` 控制 | `light_llm`（可用 `memory_light_model` 指定）按最新需求生成 1–3 条互补 `queries`，按需标记 `entities`、`deep_needed`、`time_sensitive`。单一目标无需同义改写。检索规划与图谱定位共用 `memory_plan_budget_seconds`（0 时按召回总超时的 40% 派生）。计划无效或生成超时时使用原查询，图谱超时时保留已经生成的查询与时间意图。`memory.recall` 记录规划耗时、查询数与回退阶段，不记录查询正文。 |
+| 计划执行 | `MemoryRetriever.merge_consensus`、`GraphStore.resolve_nodes_for_tags` | 多路查询并行经 `federated_search` 检索，同键（anelf_memory_id / 内容哈希）取最高分，≥2 条计划查询命中时给予 ×1.1 共识加成。图谱实体只使用对话原文明示的名字，解析后用于原生一跳邻域与 cognee `node_name` 定向检索。 |
 | 召回预算与规划并行 | `memory_retriever` recall 路径 | 原查询复用预计算向量，规划和多路检索并行。到达预算时融合已完成的基础、焦点和计划查询，联邦检索通过快照保留先完成的原生或远端结果。全部为空且未主动舍弃弱证据时回退近期记忆 |
 | 首轮深探 + provider 快照 | `agent/memory/probe.py`（DeepProbeHub + RecallLedger + provider `memory_deep_probe`） | 回复路径（`fire_probe=True`）复用已有规划，在剩余召回预算内并发读取本地关系与 Cognee CHUNKS / GRAPH_COMPLETION。规划明确要求深探时，若同轮原生 Jev 在完整材料上已高置信确认需要历史事实和历史关联，则沿用肯定判断。否则仍按原规则独立预判。`collect` 返回前收束全部读取，超时保留已完成事实。轮中补充由 mind 协调；provider（priority 34、`memory_probe_inject` 门控）只读内存快照，回复结束清理，不改稳定前缀。 |
 | 召回账本（三键防重复） | `probe.RecallLedger`（记忆键由 `MemorySearchResult.content_key` 定义） | per-reply 三键集合（结果 id / 图谱边 id / 完整片段与归属组合），三条召回通道共用：基底层注入、AI recall 工具返回（tools.py 记账）、首轮深探渲染前查账——一次回复内同一事实只出现一次；`begin_reply` 重置 |

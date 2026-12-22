@@ -97,7 +97,8 @@ class Recollection:
                             query_vec_task=vector_task, fire_probe=policy.background, plan_ready=plan_ready,
                             deadline=search_deadline,
                         )
-                    run.detail = f"{policy.level} · {len(result.profiles)} 个画像块 · {len(result.memories)} 个记忆块"
+                    counts = f"{len(result.profiles)} 个画像块 · {len(result.memories)} 个记忆块"
+                    run.detail = " · ".join(filter(None, (policy.level, run.detail, counts)))
                 log(f"语义召回: {len(result.memories)} 条, 画像: {len(result.profiles)} 条", tag="思维")
             if not plan_ready.done():
                 plan_ready.set_result([])

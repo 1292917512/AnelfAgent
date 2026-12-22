@@ -33,8 +33,8 @@ def clean_internal_output(text: str) -> str:
     return re.sub(r"</?(?:minimax|invoke|parameter)[^>]*>", "", text).strip()
 
 
-def parse_internal_array(raw: str) -> list[Any]:
-    """解包完整的内部模型数组，不从说明、思考或截断的输出里猜测结果。"""
+def unwrap_internal_json(raw: str) -> str:
+    """只移除结构化输出外部的思考块和代码围栏，不修改 JSON 字符串中的原文。"""
     text = raw.strip().removeprefix("\ufeff").lstrip()
     if not text:
         raise ValueError("模型未返回正文")
@@ -52,6 +52,12 @@ def parse_internal_array(raw: str) -> list[Any]:
         text = text[3:-3].strip()
         if text[:4].lower() == "json":
             text = text[4:].lstrip()
+    return text
+
+
+def parse_internal_array(raw: str) -> list[Any]:
+    """解包完整的内部模型数组，不从说明、思考或截断的输出里猜测结果。"""
+    text = unwrap_internal_json(raw)
     try:
         items = json.loads(text)
     except json.JSONDecodeError as exc:
