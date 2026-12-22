@@ -54,6 +54,7 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
       client.invalidateQueries({ queryKey: ["configMeta"] }),
     ]),
   });
+  const draft = useDraft(source);
   const save = useMutation({
     mutationFn: async (patch: ConfigValues) => {
       const writes = Object.entries(configs).flatMap(([channel, items]) => {
@@ -85,8 +86,8 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
       draft.acknowledge(accepted);
       if (!error) showSaved();
     },
+    onSettled: draft.finishSave,
   });
-  const draft = useDraft(source, save.isPending ? save.variables : undefined);
   useUnsavedChanges(draft.dirty);
   const reload = useChannelReload();
   const apply = useMutation({
@@ -94,7 +95,7 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
       const patch = Object.fromEntries((configs[key] ?? []).filter((item) => item.key in draft.patch)
         .map((item) => [item.key, draft.patch[item.key]]));
       if (Object.keys(patch).length) {
-        const { error } = await save.mutateAsync(patch);
+        const { error } = await save.mutateAsync(draft.beginSave(patch));
         if (error) throw new Error(error);
       }
       if (connect) await adaptersApi.start(key);
@@ -104,10 +105,10 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
       client.invalidateQueries({ queryKey: ["configMeta"] }),
     ]),
   });
-  const busy = toggle.isPending || reload.isPending || save.isPending || apply.isPending;
+  const busy = toggle.isPending || reload.isPending || draft.saving || apply.isPending;
   const update = (key: string, value: unknown) => {
     draft.update(key, value);
-    if (save.data?.error) save.reset();
+    if (!draft.saving && save.data?.error) save.reset();
     resetSaved();
   };
   const visibleConfigs = (key: string) => (configs[key] ?? []).filter(item => {
@@ -184,9 +185,9 @@ export function ChannelsPanel({ onOpenTools, expanded, onOpen, onBack, search, o
       </AsyncState>
       {(draft.dirty || saved) && <div className="resource-savebar">
         {draft.dirty ? <>
-          {save.data?.error && <p role="alert" className="flex-1 basis-52 text-sm text-danger wrap-anywhere">{save.data.error}</p>}
+          {!draft.saving && save.data?.error && <p role="alert" className="flex-1 basis-52 text-sm text-danger wrap-anywhere">{save.data.error}</p>}
           <Button size="sm" onClick={draft.reset} disabled={busy}><RotateCcw size={14} />{t("common:reset")}</Button>
-          <Button variant="primary" size="sm" onClick={() => save.mutate(draft.patch)} disabled={busy} loading={save.isPending}>
+          <Button variant="primary" size="sm" onClick={() => save.mutate(draft.beginSave())} disabled={busy} loading={draft.saving}>
             <Save size={14} />{t("saveConfig")} ({draft.dirtyKeys.length})
           </Button>
         </> : <span role="status" className="flex items-center gap-1 text-sm text-ok"><CheckCircle size={15} />{t("savedOk")}</span>}

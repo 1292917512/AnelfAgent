@@ -30,6 +30,7 @@ export function ConfigFormPanel({ title, subtitle, fields, queryKey, fetchFn, sa
   const client = useQueryClient();
   const query = useQuery({ queryKey: [queryKey], queryFn: fetchFn, throwOnError: false });
   const [saved, triggerSaved] = useCopyFeedback(2000);
+  const draft = useDraft(query.data ?? {});
   const mutation = useMutation({
     mutationFn: saveFn,
     onSuccess: (_data, submitted) => {
@@ -39,21 +40,21 @@ export function ConfigFormPanel({ title, subtitle, fields, queryKey, fetchFn, sa
       extraInvalidateKeys?.forEach((key) => void client.invalidateQueries({ queryKey: [key] }));
       triggerSaved();
     },
+    onSettled: draft.finishSave,
   });
-  const draft = useDraft(query.data ?? {}, mutation.isPending ? mutation.variables : undefined);
   useUnsavedChanges(draft.dirty);
   return (
     <Card title={title} subtitle={subtitle}>
       <AsyncState pending={query.isPending} error={!query.data ? query.error : undefined} retry={() => void query.refetch()}>
-        <form onSubmit={(event) => { event.preventDefault(); if (draft.dirty && !mutation.isPending) mutation.mutate(draft.patch); }}>
+        <form onSubmit={(event) => { event.preventDefault(); if (draft.dirty && !draft.saving) mutation.mutate(draft.beginSave()); }}>
           <ConfigFields fields={fields} values={draft.values} onChange={draft.update}
             advancedLabel={advancedLabel} confirmBooleanChanges={confirmBooleanChanges} note={note} />
           <div className="sticky bottom-0 z-10 mt-5 flex flex-wrap items-center gap-3 border-t border-border bg-card py-4">
-            <Button type="submit" variant="primary" disabled={!draft.dirty} loading={mutation.isPending}>
+            <Button type="submit" variant="primary" disabled={!draft.dirty} loading={draft.saving}>
               {saved && !draft.dirty ? <Check size={15} /> : <Save size={15} />}
               {saved && !draft.dirty ? t("actions.saved", { ns: "appconfig" }) : t("save")}
             </Button>
-            <Button onClick={draft.reset} disabled={!draft.dirty || mutation.isPending}><RotateCcw size={14} />{t("reset")}</Button>
+            <Button onClick={draft.reset} disabled={!draft.dirty || draft.saving}><RotateCcw size={14} />{t("reset")}</Button>
             {draft.dirty && <span className="text-xs text-warn">{t("unsavedChanges")}</span>}
             {mutation.error && <p role="alert" className="w-full text-sm text-danger">{apiErrorMessage(mutation.error, t("requestFailed"))}</p>}
             {note && <p className="text-xs text-muted">{note}</p>}

@@ -6,6 +6,7 @@ import { expect, it, vi } from "vitest";
 import { Modal, ConfirmDialog } from "./Modal";
 import { PopoverContent } from "./PopoverContent";
 import { useDialogSession } from "@/hooks/useDialogSession";
+import { DialogSurface } from "./DialogSurface";
 
 function Nested() {
   const [parent, setParent] = useState(false);
@@ -28,6 +29,28 @@ it("Escape closes only the top dialog and restores focus", async () => {
   await user.keyboard("{Escape}");
   await waitFor(() => expect(document.activeElement).toBe(screen.getByText("Open parent")));
 });
+it("dismisses the newly focused dialog even before its parent releases the escape listener", async () => {
+  const user = userEvent.setup();
+  const parent = vi.fn();
+  const child = vi.fn();
+  function Host() {
+    const [open, setOpen] = useState(false);
+    return <Modal open title="Parent" onClose={parent}>
+      <button onClick={() => setOpen(true)}>Preview</button>
+      <DialogSurface open={open} title="Child" onClose={child}>
+        <button onFocus={(event) => event.currentTarget.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+        )}>Zoom</button>
+      </DialogSurface>
+    </Modal>;
+  }
+  render(<Host />);
+  await user.click(screen.getByRole("button", { name: "Preview" }));
+  await screen.findByRole("button", { name: "Zoom" });
+  expect(child).toHaveBeenCalledOnce();
+  expect(parent).not.toHaveBeenCalled();
+});
+
 it("does not dismiss the editor when Escape closes help with focus still on the trigger", async () => {
   const user = userEvent.setup();
   const close = vi.fn();

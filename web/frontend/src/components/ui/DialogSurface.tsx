@@ -21,12 +21,14 @@ const PLACEMENT = {
   fullscreen: "inset-0 h-dvh",
 };
 
+// 切换焦点时，Radix 的捕获监听器可能还在父层。由实际获得焦点的弹窗消费本次 Esc。
+const surfaceEscapes = new WeakSet<KeyboardEvent>();
+
 export function DialogSurface({
   open, onClose, title, children, className, placement = "center", dismissible = true, onAfterClose,
 }: DialogSurfaceProps) {
   const returnFocus = useRef<HTMLElement | null>(null);
   const surface = useRef<HTMLDivElement>(null);
-  const escape = useRef<KeyboardEvent | null>(null);
   useEffect(() => {
     if (!open || typeof CSS === "undefined" || !CSS.supports("selector(select:open)")) return;
     // Radix 在 document 捕获阶段取消 Esc 的默认行为；原生选择器先消费该键才能正常收起。
@@ -61,13 +63,11 @@ export function DialogSurface({
             if (!open) onAfterClose?.();
           }}
           onEscapeKeyDown={(event) => {
-            // Radix 在捕获阶段分派给顶层。焦点仍在帮助按钮时，父层不能再处理浮层已消费的 Esc。
-            if (!event.defaultPrevented) escape.current = event;
+            if (!event.defaultPrevented) surfaceEscapes.add(event);
             event.preventDefault();
           }}
           onKeyDown={(event) => {
-            if (event.key !== "Escape" || (event.defaultPrevented && escape.current !== event.nativeEvent)) return;
-            escape.current = null;
+            if (event.key !== "Escape" || (event.defaultPrevented && !surfaceEscapes.has(event.nativeEvent))) return;
             if (event.target instanceof Element && (event.target.closest('[role="menu"]')
               || event.target.closest('[role="dialog"]') !== event.currentTarget)) return;
             event.preventDefault();

@@ -27,14 +27,29 @@ describe("configuration drafts", () => {
   });
   it("preserves a user reversion to the original value while another value is being saved", () => {
     const submitted = { mode: "direct" };
-    const { result, rerender } = renderHook(({ mode, saving }) =>
-      useDraft({ mode }, saving ? submitted : undefined), { initialProps: { mode: "system", saving: false } });
+    const { result, rerender } = renderHook(({ mode }) => useDraft({ mode }), { initialProps: { mode: "system" } });
     act(() => result.current.update("mode", "direct"));
-    rerender({ mode: "system", saving: true });
-    act(() => result.current.update("mode", "system"));
-    act(() => result.current.acknowledge(submitted));
-    rerender({ mode: "direct", saving: false });
+    act(() => {
+      expect(result.current.beginSave()).toEqual(submitted);
+      result.current.update("mode", "system");
+    });
     expect(result.current.patch).toEqual({ mode: "system" });
+    act(() => result.current.acknowledge(submitted));
+    rerender({ mode: "direct" });
+    act(() => result.current.finishSave());
+    expect(result.current.patch).toEqual({ mode: "system" });
+  });
+  it("releases a reverted value after the server rejects an update", () => {
+    const { result, rerender } = renderHook(({ mode }) => useDraft({ mode }), { initialProps: { mode: "system" } });
+    act(() => result.current.update("mode", "proxy"));
+    act(() => {
+      result.current.beginSave();
+      result.current.update("mode", "system");
+    });
+    act(() => result.current.finishSave());
+    expect(result.current.dirty).toBe(false);
+    rerender({ mode: "remote" });
+    expect(result.current.values.mode).toBe("remote");
   });
   it("does not mark restored values as dirty", () => {
     const { result } = renderHook(() => useDraft({ value: [1, 2] }));
