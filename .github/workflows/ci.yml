@@ -23,6 +23,7 @@ jobs:
       frontend: ${{ steps.filter.outputs.frontend }}
       desktop: ${{ steps.filter.outputs.desktop }}
       matrix: ${{ steps.filter.outputs.matrix }}
+      linux: ${{ steps.filter.outputs.linux }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,16 +90,15 @@ jobs:
 
   # 测试按模块矩阵分腿：每条腿只跑自己的套件，UI 上按模块独立呈现
   tests:
-    name: ${{ matrix.python == '3.11' && 'coverage' || 'tests' }} (${{ matrix.suite.name }})
+    name: ${{ matrix.python == '3.11' && 'coverage' || 'tests' }} (${{ matrix.name }})
     needs: changes
-    if: needs.changes.outputs.matrix != '[]'
+    if: needs.changes.outputs.linux != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false  # 一个模块红不取消其余模块腿，保留完整失败面
       matrix:
-        suite: ${{ fromJSON(needs.changes.outputs.matrix) }}
-        python: ['3.11', '3.12']
+        include: ${{ fromJSON(needs.changes.outputs.linux) }}
     env:
       UV_PYTHON: ${{ matrix.python }}
     steps:
@@ -114,9 +114,9 @@ jobs:
       # paths 为空（all 腿）时走 pyproject testpaths 全量收集。
       # 失败行转 ::error 注解——注解经公开 API 可读（日志需登录），
       # 未登录也能定位失败用例。
-      - name: Pytest (${{ matrix.suite.name }})
+      - name: Pytest (${{ matrix.name }})
         env:
-          SUITE_PATHS: ${{ matrix.suite.paths }}
+          SUITE_PATHS: ${{ matrix.paths }}
           # CPython 3.12 的分支追踪会显著拖慢大型字典模块的导入。
           PYTEST_ADDOPTS: ${{ matrix.python == '3.11' && '--cov --cov-report=xml' || '' }}
         run: |
@@ -134,7 +134,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pytest-linux-${{ matrix.suite.name }}-${{ matrix.python }}
+          name: pytest-linux-${{ matrix.name }}-${{ matrix.python }}
           path: |
             pytest.log
             test-results.xml
@@ -145,7 +145,7 @@ jobs:
         if: always() && matrix.python == '3.11'
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-${{ matrix.suite.name }}
+          name: coverage-${{ matrix.name }}
           path: coverage.xml
           retention-days: 7
           if-no-files-found: ignore

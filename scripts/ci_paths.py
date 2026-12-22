@@ -26,6 +26,10 @@ APP_DATA = {
     "app/downloads.json", "app/install-requirements.json", "app/repositories.json",
     "app/tool-releases.json", "app/runtime-requirements.txt",
 }
+LINUX_PLATFORM_PATHS = (
+    "tests/integration", "tests/unit/core", "tests/unit/agent/hooks", "tests/unit/agent/memory",
+    "entities/filesystem", "entities/ssh", "entities/vault", "app/tests",
+)
 FRONTEND = re.compile(
     r"^web/frontend/|^channels/[^/]+/frontend/|^entities/.+\.(?:tsx?|mts|css)\Z"
     r"|^entities/[^/]+/panels/|^(?:eslint\.config\.mjs|\.nvmrc)\Z",
@@ -104,10 +108,26 @@ def select_jobs(changed: set[str], root: Path, *, run_all: bool = False) -> Gate
     }
 
 
+def linux_matrix(suites: list[dict[str, str]], changed: set[str], *, push: bool) -> list[dict[str, str]]:
+    """普通推送由 Windows 运行 3.12 单元回归，Linux 补齐平台差异与集成用例。"""
+    split = push and bool(changed) and not (changed & (CI_FILES | BACKEND_FILES | APP_DATA))
+    matrix = []
+    for suite in suites:
+        matrix.append({**suite, "python": "3.11"})
+        if split and suite["name"] == "all":
+            matrix.append({"name": "linux-platform", "paths": " ".join(LINUX_PLATFORM_PATHS), "python": "3.12"})
+        else:
+            matrix.append({**suite, "python": "3.12"})
+    return matrix
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true")
     args = parser.parse_args()
     paths = set() if args.all else {os.fsdecode(p) for p in sys.stdin.buffer.read().split(b"\0") if p}
-    for key, value in select_jobs(paths, Path.cwd(), run_all=args.all).items():
+    jobs = select_jobs(paths, Path.cwd(), run_all=args.all)
+    for key, value in jobs.items():
         print(f"{key}={json.dumps(value, separators=(',', ':'))}")
+    linux = linux_matrix(jobs["matrix"], paths, push=os.getenv("GITHUB_EVENT_NAME") == "push")
+    print(f"linux={json.dumps(linux, separators=(',', ':'))}")

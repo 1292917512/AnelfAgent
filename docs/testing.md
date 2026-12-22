@@ -84,7 +84,11 @@ JSON 报告与截图保存在测试产物中。此测量隔离模型和网络延
   `core/`、`agent/`、`tests/`、启动入口、Python 版本和依赖锁等横切改动触发全量测试。
   services 和 web 后端各有专属任务。频道运行时脚本和负载也触发对应模块回归。
   `acp/` 或 `channels/http_api/` 的 Python 改动运行 `tests/unit/acp`，召回评测脚本和语料改动运行对应回归。
-  Linux 在 Python 3.11 和 3.12 上运行相同用例，分支覆盖率报告由 3.11 生成。
+  Linux 由 Python 3.11 运行选定套件并收集分支覆盖率。普通后端推送选中 `all` 时，Python 3.12
+  由 Windows 跑单元、模块与应用套件，Linux 补跑集成、进程、文件系统和存储等跨平台套件。
+  新增只在 Linux 生效的测试时检查 `scripts/ci_paths.py` 的 `LINUX_PLATFORM_PATHS`。
+  PR、手动运行、比较基线缺失，以及 CI、解释器、依赖锁或启动入口变化时，Linux 两版执行相同套件。
+  已按模块缩小的测试仍在两个版本运行。本地默认用仓库指定版本，版本相关变更再补测另一版本。
 - `frontend` 覆盖 `web/frontend/`、`channels/*/frontend/`、实体面板及其资源，
   以及根目录的 `eslint.config.mjs`、`.nvmrc`。Linux 和 Windows 各运行一次静态检查、模块与组件回归。
   浏览器回归由两个 Linux runner 并行运行，每个分片使用本机的生产构建和两个 Playwright worker。

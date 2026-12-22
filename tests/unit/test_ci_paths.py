@@ -4,7 +4,29 @@ from pathlib import Path
 
 import pytest
 
-from scripts.ci_paths import select_jobs
+from scripts.ci_paths import linux_matrix, select_jobs
+
+
+def test_backend_push_keeps_coverage_and_all_platform_suites(tmp_path: Path) -> None:
+    changed = {"agent/mind/driver.py", "tests/unit/agent/mind/test_background_wait.py"}
+    jobs = select_jobs(changed, tmp_path)
+    coverage, platform = linux_matrix(jobs["matrix"], changed, push=True)
+    assert jobs["python"] and coverage == {"name": "all", "paths": "", "python": "3.11"}
+    assert platform["python"] == "3.12" and platform["name"] == "linux-platform"
+    paths = platform["paths"].split()
+    assert {"tests/integration", "tests/unit/core", "tests/unit/agent/memory", "app/tests"} <= set(paths)
+    assert all((Path(__file__).resolve().parents[2] / path).is_dir() for path in paths)
+
+
+@pytest.mark.parametrize(("paths", "push"), [
+    (set(), True), ({"uv.lock"}, True), ({"pyproject.toml"}, True), ({".python-version"}, True),
+    ({"launch.py"}, True), ({"scripts/ci_paths.py"}, True), ({"agent/mind/driver.py"}, False),
+])
+def test_cross_version_boundaries_keep_full_linux_matrix(tmp_path: Path, paths: set[str], push: bool) -> None:
+    suites = select_jobs(paths, tmp_path, run_all=not paths)["matrix"]
+    assert linux_matrix(suites, paths, push=push) == [
+        {"name": "all", "paths": "", "python": version} for version in ("3.11", "3.12")
+    ]
 
 
 def test_mixed_modules_schedule_each_suite_once(tmp_path: Path) -> None:
@@ -62,6 +84,10 @@ def test_path_selects_gates(tmp_path: Path, path: str, python: bool, frontend: b
     jobs = select_jobs({path}, tmp_path)
     assert (jobs["python"], jobs["frontend"], jobs["desktop"]) == (python, frontend, desktop)
     assert [entry["name"] for entry in jobs["matrix"]] == ([suite] if suite else [])
+    if suite != "all":
+        assert linux_matrix(jobs["matrix"], {path}, push=True) == [
+            {**entry, "python": version} for entry in jobs["matrix"] for version in ("3.11", "3.12")
+        ]
 
 
 def test_missing_baseline_runs_all_gates_even_for_empty_input(tmp_path: Path) -> None:
