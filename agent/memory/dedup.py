@@ -113,7 +113,15 @@ async def light_llm(
         timeout=timeout,
         stream=True,
     )
-    return (getattr(result, "content", "") or "").strip()
+    finish = getattr(result, "finish_reason", "")
+    if finish in {"length", "max_tokens", "content_filter", "incomplete", "error"}:
+        raise ValueError(f"轻量模型输出未完成 (finish_reason={finish})")
+    content = (result.content or "").strip()
+    if not content:
+        if getattr(result, "reasoning_content", ""):
+            raise ValueError("轻量模型只返回了思考，缺少正文")
+        raise ValueError("轻量模型未返回正文")
+    return content
 
 
 async def gather_dedup_candidates(

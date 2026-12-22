@@ -8,6 +8,7 @@ Model Experience:
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
@@ -30,6 +31,34 @@ def clean_internal_output(text: str) -> str:
     """取得内部模型任务的正文，移除思考块与模型包装标签，保留正文换行。"""
     text = _THINK_TAG_RE.sub("", text)
     return re.sub(r"</?(?:minimax|invoke|parameter)[^>]*>", "", text).strip()
+
+
+def parse_internal_array(raw: str) -> list[Any]:
+    """解包完整的内部模型数组，不从说明、思考或截断的输出里猜测结果。"""
+    text = raw.strip().removeprefix("\ufeff").lstrip()
+    if not text:
+        raise ValueError("模型未返回正文")
+    thinking = re.match(r"<(think|thinking)>", text, re.IGNORECASE)
+    if thinking:
+        end = re.search(rf"</{thinking[1]}>", text, re.IGNORECASE)
+        if end is None:
+            raise ValueError("模型思考块未闭合")
+        text = text[end.end():].lstrip()
+        if not text:
+            raise ValueError("模型只返回了思考块")
+    if text.startswith("```"):
+        if not text.endswith("```") or len(text) < 6:
+            raise ValueError("模型代码块不完整或含额外正文")
+        text = text[3:-3].strip()
+        if text[:4].lower() == "json":
+            text = text[4:].lstrip()
+    try:
+        items = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"无效 JSON 数组（{len(text)} 字符，第 {exc.lineno} 行第 {exc.colno} 列）") from None
+    if not isinstance(items, list):
+        raise ValueError("模型输出须为 JSON 数组")
+    return items
 
 
 def install_usage_tap(stream: Any) -> Optional[Dict[str, Any]]:

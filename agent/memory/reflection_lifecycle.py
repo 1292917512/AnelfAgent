@@ -31,11 +31,11 @@ Token：内部调用沿用候选池与消息批次上限，保留末尾限定条
 
 from __future__ import annotations
 
-import json
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Set
 
+from agent.llm.response_parsing import parse_internal_array
 from core.config import get_config_bool, get_config_float, get_config_int, register_configs_safe
 from core.log import log
 from core.tags import etag_all
@@ -449,9 +449,7 @@ _FEEDBACK_PROMPT = """\
 
 def _parse_feedback(raw: str) -> Dict[int, str]:
     """严格解析反馈；缺项、重复 ID 和非法态度均不是用户忽略。"""
-    data = json.loads(raw)
-    if not isinstance(data, list):
-        raise ValueError("反馈必须为 JSON 数组")
+    data = parse_internal_array(raw)
     result: Dict[int, str] = {}
     for item in data:
         if not isinstance(item, dict) or type(item.get("id")) is not int:

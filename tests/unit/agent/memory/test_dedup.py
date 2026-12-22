@@ -166,6 +166,22 @@ async def test_light_llm_uses_stream_channel(monkeypatch: pytest.MonkeyPatch) ->
     assert manager.messages == [{"role": "user", "content": "裁决提示词"}]
 
 
+@pytest.mark.parametrize(("finish", "content", "thinking", "reason"), [
+    ("length", "[]", "", "length"),
+    ("content_filter", "部分内容", "", "content_filter"),
+    ("stop", " ", "private-thought", "思考"),
+    ("stop", "", "", "正文"),
+])
+async def test_light_llm_rejects_incomplete_or_missing_body(monkeypatch, finish, content, thinking, reason):
+    response = SimpleNamespace(finish_reason=finish, content=content, reasoning_content=thinking)
+    manager = SimpleNamespace(chat_with_fallback=AsyncMock(return_value=response))
+    monkeypatch.setattr("agent.llm.get_llm_manager", lambda: manager)
+    monkeypatch.setattr(dedup, "get_config", lambda key, default="": default)
+    with pytest.raises(ValueError, match=reason) as error:
+        await dedup.light_llm("提取")
+    assert "private-thought" not in str(error.value)
+
+
 @pytest.mark.asyncio
 async def test_light_llm_applies_judge_reasoning_effort(
     monkeypatch: pytest.MonkeyPatch,

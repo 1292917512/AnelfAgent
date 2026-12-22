@@ -34,7 +34,22 @@ class TestParseExtraction:
         assert items[0].content == "主人不吃辣" and items[0].importance == 0.8
         assert parse_extraction("[]", max_items=6) == []
 
-    @pytest.mark.parametrize("raw", ["没有可提取内容", '{"content":"错误根节点"}',
+    @pytest.mark.parametrize("wrapper", [
+        "\ufeff{}", "```json\n{}\n```", "```JSON\r\n{}\r\n```", "```\n{}\n```",
+        "<think>草稿示例 []</think>\n{}", "<thinking>草稿</thinking>\n```json\n{}\n```",
+    ])
+    def test_only_unwrap_complete_model_envelopes(self, wrapper: str) -> None:
+        from agent.memory.reflection_lifecycle import _parse_feedback
+
+        content = "引用里有 <think>字面值</think> 和 ```json"
+        result = parse_extraction(wrapper.format(json.dumps([{"content": content}])), max_items=1)
+        assert result[0].content == content
+        assert _parse_feedback(wrapper.format('[{"id":7,"verdict":"denied"}]')) == {7: "denied"}
+
+    @pytest.mark.parametrize("raw", [
+        "", " \n", "<think>[]</think>", "<think>未闭合\n[]", "```json\n[]", "```json\n[]\n``` 后记",
+        "说明 []", "[]\n[]", "```yaml\n[]\n```", "```json\n[]\n```\n```json\n[]\n```",
+        "没有可提取内容", '{"content":"错误根节点"}',
         '[{"content":null}]', '[{"content":"正常内容","type":"weird"}]',
         '[{"content":"正常内容","importance":99}]', '[{"content":"主人喜欢猫",}]'])
     def test_invalid_output_is_failure(self, raw: str) -> None:
@@ -451,6 +466,30 @@ async def test_invalid_output_is_bounded_across_restart_and_new_arrivals(capture
     monkeypatch.setattr(ac, "light_llm", AsyncMock(return_value="[]"))
     assert await _process(pipeline, _rows(2)) is CaptureOutcome.COMPLETED
     assert (await pipeline._journal.load("user:qq:123")).last_msg_id == 2
+
+
+@pytest.mark.parametrize(("stage", "raw"), [
+    ("extract", ""), ("extract", "private-text"), ("extract", '[{"content":"private-text","type":"invalid"}]'),
+    ("feedback", "[]"),
+])
+async def test_failed_model_output_is_diagnosed_and_resumed_once(capture, store, monkeypatch, stage, raw):
+    from agent.memory import reflection_lifecycle as feedback
+
+    ac, pipeline = capture
+    classify = AsyncMock(side_effect=[json.JSONDecodeError("invalid", "private-text", 0), 0])
+    monkeypatch.setattr(ac, "get_config_bool", lambda key, default=True: key == "memory_reflection_feedback_enabled")
+    if stage == "feedback":
+        monkeypatch.setattr(feedback, "classify_reflection_feedback", classify)
+    model = AsyncMock(side_effect=[raw, '```json\n[{"content":"记住周五开会"}]\n```'])
+    monkeypatch.setattr(ac, "light_llm", model)
+    assert await _process(pipeline, _rows(1)) is CaptureOutcome.FAILED
+    db = await store._get_db()
+    row = await (await db.execute("SELECT detail FROM memory_audit WHERE action='capture_failed'")).fetchone()
+    assert json.loads(row[0])["stage"] == stage and "private-text" not in row[0]
+    assert (await pipeline._journal.load("user:qq:123")).last_msg_id == 0
+    assert await _process(pipeline, _rows(1)) is CaptureOutcome.COMPLETED
+    assert model.await_count == (1 if stage == "feedback" else 2)
+    assert (await pipeline._journal.load("user:qq:123")).last_msg_id == 1
 
 
 async def test_empty_extraction_still_classifies_feedback(capture, monkeypatch):

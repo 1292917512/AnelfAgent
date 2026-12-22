@@ -50,6 +50,17 @@ class CaptureBatch(BaseModel):
     feedback_done: bool = False
     relations_done: bool = False
 
+    @property
+    def pending_stage(self) -> str:
+        """依检查点定位待处理阶段，空提取与尚未提取分开。"""
+        if self.items is None:
+            return "extract"
+        if self.next_item < len(self.items):
+            return "store"
+        if not self.feedback_done:
+            return "feedback"
+        return "relations" if not self.relations_done else "checkpoint"
+
     def item_key(self, scope: str, index: int) -> str:
         payload = [scope, [row["id"] for row in self.rows], index]
         return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
