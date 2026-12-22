@@ -25,7 +25,7 @@ export function ProbeStatusCard() {
               </span>
             )}
             {probe.enabled && !probe.inject_enabled && (
-              <span className="rounded bg-elevated border border-border px-2 py-0.5 text-xs text-warning">
+              <span className="rounded bg-elevated border border-border px-2 py-0.5 text-xs text-warn">
                 {t("cognee.probeInjectOff")}
               </span>
             )}
@@ -46,7 +46,7 @@ export function ProbeStatusCard() {
                   <div className="flex items-center gap-2 text-xs text-muted">
                     <span className="font-mono">{s.scope || "(global)"}</span>
                     {s.running && (
-                      <span className="text-warning">{t("cognee.probeRunning")}</span>
+                      <span className="text-warn">{t("cognee.probeRunning")}</span>
                     )}
                     <span className="ml-auto">{s.rendered_chars} chars · {s.age_seconds}s</span>
                   </div>

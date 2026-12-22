@@ -158,7 +158,7 @@ export function DomainCard({ domain, onSaveConfig }: DomainCardProps) {
           {actionEntries.map(([name, action]) => (
             <span
               key={name}
-              className="rounded border border-border bg-background px-1.5 py-0.5 text-[10px] text-muted"
+              className="rounded border border-border bg-bg px-1.5 py-0.5 text-[10px] text-muted"
               title={action.value_hint || action.description}
             >
               {action.description || name}

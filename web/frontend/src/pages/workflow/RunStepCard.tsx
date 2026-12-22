@@ -14,7 +14,7 @@ export function RunStepCard({ step, nodes, running }: { step: WorkflowStep; node
   const status = latest ? attemptStatus(latest, running) : (running ? "pending" : "notRun");
   const Icon = status === "completed" ? CheckCircle2 : status === "failed" ? XCircle : status === "running" ? Loader2 : Clock3;
   const dependencies = [...new Set([...(step.depends_on ?? []), ...(step.continue_from ? [step.continue_from] : [])])];
-  return <details className="group rounded-lg border border-border bg-background" open={status === "failed" || status === "running" || undefined}>
+  return <details className="group rounded-lg border border-border bg-bg" open={status === "failed" || status === "running" || undefined}>
     <summary className="flex cursor-pointer list-none items-start gap-3 p-3">
       <Icon size={17} className={status === "completed" ? "mt-0.5 shrink-0 text-ok" : status === "failed" ? "mt-0.5 shrink-0 text-danger" : status === "running" ? "mt-0.5 shrink-0 animate-spin text-accent" : "mt-0.5 shrink-0 text-muted"} />
       <div className="min-w-0 flex-1">

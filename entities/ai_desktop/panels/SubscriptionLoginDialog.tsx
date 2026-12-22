@@ -98,7 +98,7 @@ export function SubscriptionLoginDialog({ onClose }: { onClose: () => void }) {
         ? <img src={image} alt={t("subscription.loginQr")} className="h-56 w-56 rounded-xl bg-white p-3" />
         : <div className="flex h-40 items-center justify-center">
           {busy ? <Loader2 className="h-9 w-9 animate-spin text-accent" />
-            : state === "complete" ? <CheckCircle2 className="h-9 w-9 text-success" />
+            : state === "complete" ? <CheckCircle2 className="h-9 w-9 text-ok" />
               : <QrCode className="h-9 w-9 text-muted" />}
         </div>}
       <p role="status" className="text-sm">{t(`subscription.loginStates.${state}`)}</p>

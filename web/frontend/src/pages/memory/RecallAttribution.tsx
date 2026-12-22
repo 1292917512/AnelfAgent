@@ -34,7 +34,7 @@ export function RecallAttribution({ item }: { item: RecallTestItem }) {
         {item.source === "memory" && <RecallEvidencePath provenance={item.provenance} reference={reference} />}
         <MemoryOrigins provenance={item.provenance} />
         {item.tags.length > 0 && <div className="flex flex-wrap gap-1">
-          {item.tags.map((tag) => <span key={tag} className="rounded bg-surface px-1.5 py-0.5"><MemoryTagLink tag={tag} /></span>)}
+          {item.tags.map((tag) => <span key={tag} className="rounded bg-card px-1.5 py-0.5"><MemoryTagLink tag={tag} /></span>)}
         </div>}
       </div>}
     </details>

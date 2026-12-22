@@ -22,7 +22,7 @@ export function BatchProgress({ active, stale }: { active: CogneeBatchProgress; 
       <span>{t("cognee.progress.batch", { count: active.items, attempt: active.attempt })}</span>
       <span>{t(`cognee.progress.stages.${active.stage}`, { defaultValue: active.stage })}</span>
     </div>
-    {cleanup ? <div className="space-y-3 rounded-lg bg-surface/60 p-3">
+    {cleanup ? <div className="space-y-3 rounded-lg bg-elevated/60 p-3">
       <dl className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div><dt className="text-xs text-muted">{t("cognee.progress.cleanupDocuments")}</dt>
           <dd className="mt-1 text-xl font-semibold text-heading tabular-nums">{cleanup.completed} / {cleanup.total}</dd></div>
@@ -38,7 +38,7 @@ export function BatchProgress({ active, stale }: { active: CogneeBatchProgress; 
       <p className="text-xs text-muted">{t("cognee.progress.cleanupHint")}</p>
       {cleanup.completed === cleanup.total && <p role="status" className="text-sm text-accent">{t("cognee.progress.cleanupAwaitingCommit")}</p>}
     </div> : <>
-    <dl className={`grid grid-cols-1 ${hasFragments ? "sm:grid-cols-3" : "sm:grid-cols-2"} gap-3 rounded-lg bg-surface/60 p-3`}>
+    <dl className={`grid grid-cols-1 ${hasFragments ? "sm:grid-cols-3" : "sm:grid-cols-2"} gap-3 rounded-lg bg-elevated/60 p-3`}>
       <div><dt className="text-xs text-muted">{t("cognee.progress.actualDocuments")}</dt>
         <dd className="mt-1 text-xl font-semibold text-heading tabular-nums">{documents ? `${documents.completed ?? "—"} / ${documents.total}` : unknown}</dd></div>
       {hasFragments && <div><dt className="text-xs text-muted">{t("cognee.progress.actualFragments")}</dt>

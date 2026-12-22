@@ -91,7 +91,7 @@ function ChatDropZoneInner({ children, className }: { children: ReactNode; class
           aria-hidden
           className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-lg border-2 border-dashed border-accent/60 bg-accent/10"
         >
-          <div className="flex items-center gap-2 rounded-full bg-popover/90 px-3 py-1.5 text-xs text-accent shadow-sm backdrop-blur-sm">
+          <div className="flex items-center gap-2 rounded-full bg-card/90 px-3 py-1.5 text-xs text-accent shadow-sm backdrop-blur-sm">
             <FileUp size={13} />
             {t("dropToAttach")}
           </div>

@@ -21,7 +21,7 @@ export function ManagedDatabaseCard({ database: db }: { database: DbInfo }) {
         <div className="sm:col-span-2 min-w-0"><dt className="text-muted text-xs">{t("db.path")}</dt><dd className="font-mono text-xs break-all">{db.path}</dd></div>
       </dl>
       <p className="text-xs text-muted">{t("db.snapshotNote")}</p>
-      {db.needs_restart && <p className="text-xs text-warning">{t("db.pathPending")}</p>}
+      {db.needs_restart && <p className="text-xs text-warn">{t("db.pathPending")}</p>}
       {db.error && <p role="alert" className="text-xs text-danger">{t("db.observationFailed")}: {db.error}</p>}
       <div className="flex flex-wrap gap-3 text-sm">
         {managementUrl && <Link className="text-accent hover:underline" to={managementUrl}>{t("db.openManagement", { owner: db.managed_by })}</Link>}

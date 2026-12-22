@@ -120,7 +120,7 @@ export function RelationFormModal({ open, onClose, edge, presetSubject, onSubmit
           <>
             <label className="block text-xs text-muted">
               {t("form.verification")} · {t(`verification.${edge?.verification}`)}
-              <select className="mt-1 block w-full rounded border border-border bg-surface p-2"
+              <select className="mt-1 block w-full rounded border border-border bg-elevated p-2"
                 value={verification} onChange={(e) => setVerification(e.target.value)}>
                 <option value="">{t("form.noReview")}</option>
                 {["pending", "verified", "disputed", "rejected"].map((value) => (

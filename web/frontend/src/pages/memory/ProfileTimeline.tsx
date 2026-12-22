@@ -51,7 +51,7 @@ function Operation({ item }: { item: ProfileOperation }) {
       <time>{new Date(item.created_at * 1000).toLocaleString()}</time>
       <span>{item.actor}</span><span>{item.scope_type}:{item.scope_id}</span>
       <span>{t(`operationActions.${item.action}`, { defaultValue: item.action })}</span>
-      <span className={item.synced ? "text-ok" : "text-warning"}>{t(item.synced ? "operationSynced" : "operationPending")}</span>
+      <span className={item.synced ? "text-ok" : "text-warn"}>{t(item.synced ? "operationSynced" : "operationPending")}</span>
     </div>
     {item.reason && <p className="text-sm break-words">{item.reason}</p>}
     {item.source_memory_id && <p className="text-xs text-muted">{t("operationSource")}: <MemoryRecordLink reference={item.source_memory_id} /></p>}

@@ -86,7 +86,7 @@ export function RelocateDialog({ open, onClose, volume, onChanged }: Props) {
         {check && (
           <div className="space-y-1.5 text-xs">
             {check.ok ? (
-              <p className="flex items-center gap-1.5 text-success">
+              <p className="flex items-center gap-1.5 text-ok">
                 <CheckCircle2 size={13} />
                 {t("storage.checkOk", { size: formatSize(check.required_bytes) })}
               </p>
@@ -98,7 +98,7 @@ export function RelocateDialog({ open, onClose, volume, onChanged }: Props) {
               ))
             )}
             {check.warnings.map((w) => (
-              <p key={w} className="flex items-center gap-1.5 text-warning">
+              <p key={w} className="flex items-center gap-1.5 text-warn">
                 <AlertTriangle size={13} /> {t(`storage.warning.${w}`)}
               </p>
             ))}
@@ -124,7 +124,7 @@ export function RelocateDialog({ open, onClose, volume, onChanged }: Props) {
           </div>
         )}
         {done && (
-          <p className="flex items-center gap-1.5 text-xs text-warning">
+          <p className="flex items-center gap-1.5 text-xs text-warn">
             <AlertTriangle size={13} /> {t("volumes.needsRestart")}
           </p>
         )}

@@ -69,7 +69,7 @@ export function SqlTransferDialog({ mode, onClose, volume, onChanged }: Props) {
         </p>
 
         {items.length === 0 ? (
-          <p className="text-xs text-warning">{t("volumes.sql.noConnections")}</p>
+          <p className="text-xs text-warn">{t("volumes.sql.noConnections")}</p>
         ) : (
           <>
             <label className="flex items-center gap-2 text-xs text-heading">
@@ -128,7 +128,7 @@ export function SqlTransferDialog({ mode, onClose, volume, onChanged }: Props) {
           </div>
         )}
         {done && op.result?.needs_restart && (
-          <p className="text-xs text-warning">{t("volumes.needsRestart")}</p>
+          <p className="text-xs text-warn">{t("volumes.needsRestart")}</p>
         )}
         {failed && op?.error && (
           <p className="text-xs text-danger">{t("volumes.opFailed", { error: op.error })}</p>

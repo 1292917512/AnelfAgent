@@ -34,7 +34,7 @@ export function GenerateThinking({ model, generation, editor = false, saved = tr
       {t(pending ? "effortGenerating" : configured ? "effortRegenerate" : "effortGenerate")}
     </Button>
     {(!saved || !model.enabled) && !configured && <p className="text-xs text-muted">{t("effortSaveFirst")}</p>}
-    {generation.isSuccess && editor && saved && <p role="status" className="text-xs text-success">
+    {generation.isSuccess && editor && saved && <p role="status" className="text-xs text-ok">
       {t("effortGenerated", { levels: generation.data.reasoning_levels?.join(" · ") })}
     </p>}
     {generation.error && <p role="alert" className="break-words text-xs text-danger">

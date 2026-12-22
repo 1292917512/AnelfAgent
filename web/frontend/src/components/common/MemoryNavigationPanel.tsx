@@ -94,7 +94,7 @@ export function MemorySourcePage({ reference, chatId }: { reference: string; cha
           <ul>{citations.map(row => <li key={JSON.stringify([row.path, row.line, row.target])}>
             <NoteSourceLink path={row.path} line={row.line}>{row.path}:{row.line} {row.heading}</NoteSourceLink>
             {direction === "outgoing" && <> · {link(row.target, preview(row.resource)?.slice(0, 90) || label(row.target))}</>}
-            {row.source_state && <span className={row.source_state === "current" ? "text-muted" : "text-warning"}>
+            {row.source_state && <span className={row.source_state === "current" ? "text-muted" : "text-warn"}>
               {" · "}{row.source_version ? t("navigation.conclusionVersion", { version: row.source_version }) + " · " : ""}
               {t(`navigation.conclusionState.${row.source_state}`)}</span>}
             {row.review_reference && <> · {link(row.review_reference)}</>}

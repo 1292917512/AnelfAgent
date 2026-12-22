@@ -37,7 +37,7 @@ function SourceGroup({ source, items }: { source: RecallTestItem["source"]; item
         <div key={item.id} className="rounded-md border border-border bg-elevated p-2.5 text-sm">
           <div className="flex items-start justify-between gap-2">
             <p className="flex-1 break-words whitespace-pre-wrap text-heading">{item.content}</p>
-            <span className="flex-shrink-0 rounded bg-surface px-1.5 py-0.5 font-mono text-xs text-muted">
+            <span className="flex-shrink-0 rounded bg-card px-1.5 py-0.5 font-mono text-xs text-muted">
               {item.score.toFixed(3)}
             </span>
           </div>
@@ -45,7 +45,7 @@ function SourceGroup({ source, items }: { source: RecallTestItem["source"]; item
             {item.dataset && <span className="font-mono">{item.dataset}</span>}
             {item.path && <span className="truncate max-w-64">{item.path}</span>}
             {item.tags.slice(0, 4).map((tag) => (
-              <span key={tag} className="rounded bg-surface px-1.5 py-0.5"><MemoryTagLink tag={tag} /></span>
+              <span key={tag} className="rounded bg-card px-1.5 py-0.5"><MemoryTagLink tag={tag} /></span>
             ))}
           </div>
           <RecallAttribution item={item} />
@@ -164,7 +164,7 @@ export function RecallTester({ preset = "all" }: { preset?: "all" | "cognee" }) 
                 </p>
               )}
               <div className="flex items-center gap-2 text-xs">
-                <span className={result.plan.deep_needed ? "text-warning" : "text-muted"}>
+                <span className={result.plan.deep_needed ? "text-warn" : "text-muted"}>
                   {t("recall.deepNeeded")}: {result.plan.deep_needed ? t("recall.yes") : t("recall.no")}
                 </span>
                 {result.plan.rationale && (
@@ -179,10 +179,10 @@ export function RecallTester({ preset = "all" }: { preset?: "all" | "cognee" }) 
               {result.cognee.enabled && result.cognee.recall_enabled ? <div className="flex flex-wrap gap-1.5 text-xs text-muted">
                 <span>{t("recall.cogneeScope")}</span>
                 {result.cognee.datasets.map((d) => (
-                  <span key={d} className="rounded bg-surface px-1.5 py-0.5 font-mono">{d}</span>
+                  <span key={d} className="rounded bg-card px-1.5 py-0.5 font-mono">{d}</span>
                 ))}
                 {result.cognee.search_types.map((s) => (
-                  <span key={s} className="rounded bg-surface px-1.5 py-0.5 font-mono">{s}</span>
+                  <span key={s} className="rounded bg-card px-1.5 py-0.5 font-mono">{s}</span>
                 ))}
               </div> : <p className="text-xs text-muted">{t("recall.cogneeOff")}</p>}
               <p className="text-xs text-muted">

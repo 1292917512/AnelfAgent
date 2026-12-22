@@ -62,7 +62,7 @@ export function JudgmentProviderEditor({ id = "", provider, onClose }: Props) {
           <option value="typesafe">{t("judgment.protocols.typesafe")}</option><option value="aliyun">{t("judgment.protocols.aliyun")}</option>
         </Select></label>
         <label className="block space-y-1.5 text-xs text-muted">{t("judgment.serviceUrl")}<Input placeholder={protocol === "aliyun" ? "https://…/compatible-mode/v1" : "https://api.typesafe.ai"} value={url} onChange={(e) => setUrl(e.target.value)} /></label>
-        <div className="space-y-2 rounded-xl border border-border bg-surface p-3">
+        <div className="space-y-2 rounded-xl border border-border bg-elevated p-3">
           <label className="flex min-h-9 cursor-pointer items-center gap-2.5 text-sm text-heading">
             <input type="checkbox" className="accent-accent" checked={useProxy} onChange={(event) => setUseProxy(event.target.checked)} />
             {t("judgment.useProxy")}

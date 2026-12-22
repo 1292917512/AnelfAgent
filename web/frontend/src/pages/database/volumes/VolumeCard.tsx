@@ -92,7 +92,7 @@ export function VolumeCard({ volume, onChanged }: Props) {
       </div>
 
       {(volume.needs_restart || volume.pending_restore || done) && (
-        <div className="flex items-center justify-between gap-2 rounded border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-[11px] text-warning">
+        <div className="flex items-center justify-between gap-2 rounded border border-warn/40 bg-warn-subtle px-2.5 py-1.5 text-[11px] text-warn">
           <span>
             {volume.pending_restore
               ? t("volumes.pendingOne")
@@ -124,9 +124,9 @@ export function VolumeCard({ volume, onChanged }: Props) {
           )}
         </div>
       )}
-      {statusError && <p role="alert" className="text-xs text-warning">{t("volumes.statusFailed")}</p>}
+      {statusError && <p role="alert" className="text-xs text-warn">{t("volumes.statusFailed")}</p>}
       {op?.state === "cancelled" && <p className="text-xs text-muted">{t("volumes.cancelled")}</p>}
-      {op?.state === "done" && op.op === "backup" && <p className="text-xs text-success">{t("volumes.backupDone")}</p>}
+      {op?.state === "done" && op.op === "backup" && <p className="text-xs text-ok">{t("volumes.backupDone")}</p>}
       {failed && op?.error && (
         <p className="text-[11px] text-danger">{t("volumes.opFailed", { error: op.error })}</p>
       )}

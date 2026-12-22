@@ -38,7 +38,7 @@ export function RetrievalDeploymentPanel() {
   return <AsyncState pending={state.isPending} error={!data && state.error} retry={() => void state.refetch()}>
     {data && <div className="space-y-5">
       <p className="text-sm text-muted">{t("deployment.scope")}</p>
-      {!data.available && <div role="status" className="rounded-lg border border-warning/30 bg-warning/5 p-3 text-sm">
+      {!data.available && <div role="status" className="rounded-lg border border-warn/30 bg-warn/5 p-3 text-sm">
         <p>{t("deployment.missing")}</p>
         <a className="mt-2 inline-block text-accent underline" href="https://docs.docker.com/engine/install/" target="_blank" rel="noreferrer">{t("deployment.install")}</a>
       </div>}

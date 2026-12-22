@@ -139,7 +139,7 @@ export function ConnectionDialog({ open, onClose, connection }: Props) {
         </div>
         <p className="text-[11px] text-muted">{t("conn.passwordHint")}</p>
         {testResult && (
-          <p className={`text-xs ${testResult.ok ? "text-success" : "text-danger"}`}>
+          <p className={`text-xs ${testResult.ok ? "text-ok" : "text-danger"}`}>
             {testResult.text}
           </p>
         )}

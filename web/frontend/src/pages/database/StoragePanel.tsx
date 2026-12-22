@@ -66,14 +66,14 @@ export function StoragePanel() {
       </div>
 
       {envBlocked && (
-        <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-warning">
+        <div className="flex items-start gap-2 rounded-md border border-warn/40 bg-warn-subtle p-3 text-xs text-warn">
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
           <span>{t("storage.envWarning", { value: location.env_override })}</span>
         </div>
       )}
 
       {migration?.state === "done" && (
-        <div className="flex items-start gap-2 rounded-md border border-success/40 bg-success/10 p-3 text-xs text-success">
+        <div className="flex items-start gap-2 rounded-md border border-ok/40 bg-ok-subtle p-3 text-xs text-ok">
           <CheckCircle2 size={14} className="mt-0.5 shrink-0" />
           <span>{t("storage.restartHint", { target: migration.target })}</span>
         </div>
@@ -114,7 +114,7 @@ export function StoragePanel() {
         {check && (
           <div className="space-y-1.5 text-xs">
             {check.ok ? (
-              <p className="flex items-center gap-1.5 text-success">
+              <p className="flex items-center gap-1.5 text-ok">
                 <CheckCircle2 size={13} />
                 {t("storage.checkOk", { size: formatSize(check.required_bytes) })}
               </p>
@@ -126,7 +126,7 @@ export function StoragePanel() {
               ))
             )}
             {check.warnings.map((w) => (
-              <p key={w} className="flex items-center gap-1.5 text-warning">
+              <p key={w} className="flex items-center gap-1.5 text-warn">
                 <AlertTriangle size={13} /> {t(`storage.warning.${w}`)}
               </p>
             ))}

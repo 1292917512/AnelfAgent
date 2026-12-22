@@ -90,7 +90,7 @@ export function HealthCard({ db }: { db: string }) {
               onClick={() => optimizeMut.mutate([s.action])}
               className={
                 s.level === "warn"
-                  ? "flex items-center gap-1 rounded-full border border-warning/40 bg-warning/10 px-2.5 py-1 text-[11px] text-warning hover:bg-warning/20 transition-colors disabled:opacity-50"
+                  ? "flex items-center gap-1 rounded-full border border-warn/40 bg-warn-subtle px-2.5 py-1 text-[11px] text-warn hover:bg-warn/20 transition-colors disabled:opacity-50"
                   : "flex items-center gap-1 rounded-full border border-border bg-elevated px-2.5 py-1 text-[11px] text-muted hover:text-foreground transition-colors disabled:opacity-50"
               }
             >

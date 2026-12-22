@@ -16,7 +16,7 @@ function runStatusMeta(status: string, t: Tf) {
     case "no_output":
       return { text: t("tasks.runStatusNoOutput"), cls: "text-muted" };
     case "incomplete":
-      return { text: t("tasks.runStatusIncomplete"), cls: "text-warning" };
+      return { text: t("tasks.runStatusIncomplete"), cls: "text-warn" };
     case "error":
       return { text: t("tasks.runStatusError"), cls: "text-danger" };
     default:

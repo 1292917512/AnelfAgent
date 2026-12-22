@@ -41,7 +41,7 @@ export function VolumePanel() {
         const next = new URLSearchParams(current); next.delete("volume"); return next;
       })}>{t("volumes.showAll")}</Button>}
       {pending && (
-        <div className="flex items-start justify-between gap-3 rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-warning">
+        <div className="flex items-start justify-between gap-3 rounded-md border border-warn/40 bg-warn-subtle p-3 text-xs text-warn">
           <span className="flex items-start gap-2">
             <AlertTriangle size={14} className="mt-0.5 shrink-0" />
             {t("volumes.pendingBanner", { volumes: pending })}
