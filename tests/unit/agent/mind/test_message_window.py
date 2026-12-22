@@ -8,11 +8,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import time
 from collections import Counter
 from contextlib import nullcontext
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List
 from unittest.mock import AsyncMock
@@ -78,6 +80,39 @@ async def conv_data(sqlite):
 
 
 class TestConversationOrdering:
+    async def test_inline_image_replay_keeps_the_reference_and_original_pixels(self, conv_data, tmp_path, monkeypatch):
+        from agent.llm.llm_client import LLMClientConfig
+        from agent.mind.execution.vision import apply_vision
+        from core.path import ConfigPaths
+
+        monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path / "upload[1]")
+        encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        uri = f"data:image/png;base64,{encoded}"
+        msg = MessageUser(uid=7, adapter_key="webui", adapter_message_id="photo", text_content="这是什么",
+                          images=[ImageContent(data=uri, is_url=True)])
+        assert await conv_data.add_conversation_record_by_everything(msg)
+        replay = msg.model_copy(update={"created_ts_ns": time.time_ns(),
+                                        "images": [ImageContent(data=encoded)]})
+        assert not await conv_data.add_conversation_record_by_everything(replay)
+        history = await conv_data.get_conversation_record_by_everything(msg)
+        assert len(history) == 1 and encoded not in history[0]["content"]
+        source = Path(dict(etag_all(history[0]["content"]))["media_path"])
+        assert source.read_bytes() == base64.b64decode(encoded)
+        assert list(source.parent.iterdir()) == [source]
+        mind = FakeMind(rounds=[])
+        mind.models.llm = SimpleNamespace(config=LLMClientConfig(name="v", supports_vision=True))
+        request = await apply_vision(mind, history, {msg._conversation_row_id: msg.images})
+        text, picture = request[0]["content"]
+        assert text["text"] == history[0]["content"]
+        assert picture["image_url"]["url"] == uri
+        changed = msg.model_copy(update={"created_ts_ns": time.time_ns(),
+                                         "images": [ImageContent(data=uri[:-4] + "AAAA")]})
+        assert await conv_data.add_conversation_record_by_everything(changed)
+        updated = await conv_data.get_conversation_record_by_everything(changed)
+        assert len(updated) == 2
+        assert Path(dict(etag_all(updated[1]["content"]))["media_path"]) != source
+        assert source.read_bytes() == base64.b64decode(encoded)
+
     async def test_write_uses_arrival_ts(self, conv_data) -> None:
         """入库 ts_ns 为消息到达时间，保证历史严格按到达时序排列。"""
         arrival = time.time_ns() - 30 * 1_000_000_000

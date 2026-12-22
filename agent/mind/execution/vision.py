@@ -7,43 +7,20 @@ Token：工具内联图片与文字分离；当前上下文中的相同原图不
 
 from __future__ import annotations
 
-import asyncio
 import json
-import os
-import uuid
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Dict, List
 
 from agent.context.media import build_image_blocks
+from agent.llm.image_utils import image_attachment_source, may_be_inline_image
 from agent.llm.types import ImageContent
-from agent.messages.media import media_path_reference
+from agent.messages.media import media_path_reference, media_reference
 from core.log import log
 from core.tool_results import parse_tool_result_json
 
 if TYPE_CHECKING:
     from agent.messages import Everything
     from agent.mind.mind import Mind
-
-
-# 内联 base64 图片数据的长度上限：超过则转存为文件路径（防上下文膨胀）
-_MAX_INLINE_IMAGE_DATA = 500
-
-
-def save_base64_image(b64_data: str, mime_type: str = "image/jpeg") -> str:
-    """将 base64 图片数据保存为文件，返回路径。"""
-    import base64
-    import time as _time
-
-    from core.path import ConfigPaths
-
-    ext = "jpg" if "jpeg" in mime_type else mime_type.split("/")[-1] if "/" in mime_type else "jpg"
-    upload_dir = os.path.join(str(ConfigPaths.UPLOAD_DIR), "image")
-    os.makedirs(upload_dir, exist_ok=True)
-    fname = f"vision_{int(_time.time() * 1000)}_{uuid.uuid4().hex[:6]}.{ext}"
-    fpath = os.path.join(upload_dir, fname)
-    with open(fpath, "wb") as f:
-        f.write(base64.b64decode(b64_data))
-    return fpath
 
 
 def _direct_image_target(messages: list[dict], anything: Everything) -> int:
@@ -76,6 +53,7 @@ async def apply_vision(
     if not images_by_row and not direct:
         return messages
     config = getattr(mind.models.llm, "config", None)
+    vision = config is not None and getattr(config, "supports_vision", False)
     result = list(messages)
     direct_index = _direct_image_target(result, direct[0]) if direct else None
     for i, message in enumerate(result):
@@ -89,20 +67,23 @@ async def apply_vision(
         if not images:
             continue
         content = message.get("content", "")
-        if config is not None and getattr(config, "supports_vision", False):
+        if isinstance(content, str):
+            for img in images:
+                if len(img.data) <= len(content) and may_be_inline_image(img):
+                    original = media_path_reference(img.data)
+                    if original in content:
+                        path = await image_attachment_source(img)
+                        content = content.replace(original, media_path_reference(path))
+                        continue
+                if not vision and source.get("origin") == "reply_input":
+                    content += "\n" + media_reference("image", await image_attachment_source(img))
+        if config is not None and vision:
             blocks = await build_image_blocks(images, config, [*existing_messages, *result])
             parts = list(content) if isinstance(content, list) else []
             if isinstance(content, str) and content:
                 parts.append({"type": "text", "text": content})
-            result[i] = {**message, "content": parts + blocks}
-        elif isinstance(content, str):
-            for img in images:
-                if not img.is_url and len(img.data) > _MAX_INLINE_IMAGE_DATA:
-                    original = media_path_reference(img.data)
-                    if original in content:
-                        path = await asyncio.to_thread(save_base64_image, img.data, img.mime_type)
-                        content = content.replace(original, media_path_reference(path))
-            result[i] = {**message, "content": content}
+            content = parts + blocks
+        result[i] = {**message, "content": content}
     return result
 
 

@@ -151,6 +151,21 @@ class TestEnsureBase64Report:
         prepared, fallbacks, failed = await ensure_base64_report([ImageContent(source)])
         assert not prepared and not fallbacks and len(failed) == 1
 
+    async def test_oversized_inline_image_stays_out_of_both_text_and_vision(self, tmp_path, monkeypatch) -> None:
+        from agent.llm import image_utils
+        from agent.llm.types import ImageContent
+        from core.path import ConfigPaths
+
+        monkeypatch.setattr(image_utils, "_MAX_IMAGE_DOWNLOAD_BYTES", 512)
+        monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
+        payload = base64.b64encode(b"x" * 600).decode()
+        images = [ImageContent(data=payload), ImageContent(data="data:image/jpeg;base64," + payload)]
+        for image in images:
+            assert await image_utils.image_attachment_source(image) == "图片数据无效"
+        prepared, fallbacks, failed = await image_utils.ensure_base64_report(images)
+        assert not prepared and not fallbacks and len(failed) == 2
+        assert not list(tmp_path.iterdir())
+
 
 async def test_download_enforces_limit_before_reading_entire_response(monkeypatch: pytest.MonkeyPatch) -> None:
     import httpx

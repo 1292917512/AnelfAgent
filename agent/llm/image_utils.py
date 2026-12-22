@@ -1,16 +1,24 @@
-"""图片处理工具：加载、压缩、格式转换。"""
+"""图片加载、转存、压缩与格式转换。
+
+模型可见：内联附件的正文保留可复用的路径，视觉块仍使用原图。
+Token 影响：图片数据不再同时作为长文本和视觉输入。
+缓存影响：相同图片使用稳定路径，仅随消息追加，不影响系统前缀。
+"""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import mimetypes
 from pathlib import Path
 from typing import List, Optional
 
 from agent.llm.types import ImageContent, VideoContent
+from core.file_utils import atomic_write_bytes
 from core.network import async_network_client
+from core.path import ConfigPaths
 
 _MAX_LONG_EDGE = 1568
 _MAX_IMAGE_KB = 1024
@@ -110,7 +118,10 @@ async def download_image_to_base64(url: str, timeout: float = 30.0) -> Optional[
 
 
 # 常见图片格式的 base64 魔数前缀（避免把短 base64 误判为文件路径）
-_BASE64_MAGIC_PREFIXES = ("/9j/", "iVBOR", "R0lGOD", "UklGR", "Qk2", "SUkq")
+_IMAGE_SUFFIXES = {
+    "/9j/": ".jpg", "iVBOR": ".png", "R0lGOD": ".gif", "UklGR": ".webp", "Qk2": ".bmp", "SUkq": ".tiff",
+}
+_BASE64_MAGIC_PREFIXES = tuple(_IMAGE_SUFFIXES)
 
 # 常见视频扩展名（用于把视频文件从图片识别链路分流到视频识别链路）
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".flv", ".wmv", ".3gp"}
@@ -196,47 +207,83 @@ PREPARED_URL_FALLBACK = "url_fallback"  # URL 下载失败，保留原 URL 交�
 PREPARED_FAILED = "failed"            # 本地路径加载失败，图片被丢弃
 
 
-def _load_inline_image(img: ImageContent) -> ImageContent:
-    """解析并校验图片 Data URL，返回可压缩的 Base64 图片。"""
-    header, separator, data = img.data.partition(",")
-    if not separator or not header.startswith("data:image/") or not header.endswith(";base64"):
-        raise ValueError("图片 Data URL 必须使用 data:image/<格式>;base64,<数据>")
+def _decode_inline_image(img: ImageContent) -> tuple[ImageContent, bytes]:
+    """内联数据与 Data URL 共用格式、体积校验，返回原始编码及解码字节。"""
+    data = img.data
+    if data.startswith("data:"):
+        header, separator, data = data.partition(",")
+        if not separator or not header.startswith("data:image/") or not header.endswith(";base64"):
+            raise ValueError("图片 Data URL 必须使用 data:image/<格式>;base64,<数据>")
+        img = ImageContent(data=data, mime_type=header[5:-7])
     if len(data) > ((_MAX_IMAGE_DOWNLOAD_BYTES + 2) // 3) * 4:
         raise ValueError("图片超过体积上限")
     raw = base64.b64decode(data, validate=True)
     if not raw or len(raw) > _MAX_IMAGE_DOWNLOAD_BYTES:
         raise ValueError("图片为空或超过体积上限")
-    return ImageContent(data=data, mime_type=header[5:-7])
+    return img, raw
 
 
-async def _prepare_one(img: ImageContent) -> "tuple[Optional[ImageContent], str]":
-    """处理单张图片，返回 (图片, 状态)；失败状态返回 (None, PREPARED_FAILED)。"""
-    from core.log import log as _log
+def _persist_inline_image(image: ImageContent) -> str:
+    if _looks_like_file_path(image.data):
+        return image.data
+    decoded, raw = _decode_inline_image(image)
+    suffix = next((ext for prefix, ext in _IMAGE_SUFFIXES.items() if decoded.data.startswith(prefix)), None)
+    if not suffix:
+        suffix = mimetypes.guess_extension(decoded.mime_type) or ".jpg"
+        if suffix not in {*_IMAGE_SUFFIXES.values(), ".avif"}:
+            suffix = ".jpg"
+    digest = hashlib.sha256(raw).hexdigest()[:32]
+    target = Path(ConfigPaths.UPLOAD_DIR) / "image" / f"inbound_{digest}{suffix}"
+    if not target.is_file() or target.stat().st_size != len(raw) or target.read_bytes() != raw:
+        atomic_write_bytes(target, raw)
+    return target.as_posix()
 
-    if img.data.startswith("data:"):
-        try:
-            loaded = await asyncio.to_thread(_load_inline_image, img)
-        except ValueError as exc:
-            _log(f"ensure_base64: 图片 Data URL 无效: {exc}", "WARNING", tag="媒体")
-            return None, PREPARED_FAILED
-    elif img.is_url:
+
+def may_be_inline_image(image: ImageContent) -> bool:
+    """短图按编码特征判断，长路径由工作线程进一步确认。"""
+    if image.data.startswith("data:"):
+        return True
+    if image.is_url or image.data.startswith(("http://", "https://")):
+        return False
+    return len(image.data) > 500 or image.data.startswith(_BASE64_MAGIC_PREFIXES)
+
+
+async def image_attachment_source(image: ImageContent) -> str:
+    """仅转存内联图片，重投复用文件名以维持消息判重，远程引用不触发下载。"""
+    if not may_be_inline_image(image):
+        return image.data
+    try:
+        return await asyncio.to_thread(_persist_inline_image, image)
+    except ValueError as exc:
+        from core.log import log
+        log(f"内联图片不可用: {exc}", "WARNING", tag="媒体")
+        return "图片数据无效"
+
+
+def _prepare_local_image(image: ImageContent) -> ImageContent:
+    """文件读取、内联数据校验与压缩在同一工作线程内完成。"""
+    if _looks_like_file_path(image.data):
+        image = load_image_from_path(image.data)
+    elif may_be_inline_image(image):
+        image = _decode_inline_image(image)[0]
+    return optimize_for_vision(image)
+
+
+async def _prepare_one(img: ImageContent) -> tuple[ImageContent | None, str]:
+    """处理单张图片，加载失败不影响同一条消息的其他图片。"""
+    from core.log import log
+
+    if img.is_url and not img.data.startswith("data:"):
         converted = await download_image_to_base64(img.data)
         if converted is None:
-            _log(f"ensure_base64: URL 下载失败，保留原 URL 兜底 ({img.data[:80]})",
-                 "DEBUG", tag="媒体")
+            log(f"图片下载失败，保留原 URL 兜底 ({img.data[:80]})", "DEBUG", tag="媒体")
             return img, PREPARED_URL_FALLBACK
-        loaded = converted
-    elif _looks_like_file_path(img.data):
-        try:
-            loaded = await asyncio.to_thread(load_image_from_path, img.data)
-        except Exception as exc:
-            _log(f"ensure_base64: 图片加载失败，已丢弃 ({img.data}): {exc}",
-                 "WARNING", tag="媒体")
-            return None, PREPARED_FAILED
-    else:
-        loaded = img
-    # PIL 解码/缩放/重编码是 CPU 密集操作，放工作线程不阻塞事件循环
-    return await asyncio.to_thread(optimize_for_vision, loaded), PREPARED_OK
+        return await asyncio.to_thread(optimize_for_vision, converted), PREPARED_OK
+    try:
+        return await asyncio.to_thread(_prepare_local_image, img), PREPARED_OK
+    except Exception as exc:
+        log(f"图片加载失败: {str(exc)[:160]}", "WARNING", tag="媒体")
+        return None, PREPARED_FAILED
 
 
 async def ensure_base64_report(
