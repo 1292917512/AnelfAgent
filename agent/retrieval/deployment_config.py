@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import re
 import secrets
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -82,7 +82,7 @@ def operation_lock(root: Path) -> Iterator[None]:
             handle.flush()
         handle.seek(0)
         try:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 import msvcrt
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             else:
@@ -93,7 +93,7 @@ def operation_lock(root: Path) -> Iterator[None]:
         try:
             yield
         finally:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
             else:

@@ -246,14 +246,15 @@ class HeartbeatConfig:
             log(f"心跳配置加载失败，使用默认值: {exc}", "WARNING", tag="心跳")
             return cls()
         pending = raw.get("_pending_schedule") if isinstance(raw, dict) else None
-        recoverable = (
+        recoverable = False
+        if (
             isinstance(pending, dict)
             and isinstance(pending.get("revision"), str) and bool(pending["revision"])
             and isinstance(pending.get("config"), dict)
-        )
-        if recoverable:
+        ):
             from agent.config import get_config_provider
 
+            recoverable = True
             if get_config_provider().has_heartbeat_revision(pending["revision"]):
                 raw = pending["config"]
         try:

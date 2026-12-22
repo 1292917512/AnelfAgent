@@ -191,7 +191,7 @@ warn_redundant_casts = true
 warn_unreachable = true
 strict_optional = true
 check_untyped_defs = true
-exclude = "(\\.venv|workspace|web/frontend|config|tests|app/(build|dist))"
+exclude = '(^|/)(\.venv|workspace|web/frontend|config|tests|app/(build|dist))(/|$)'
 
 [[tool.mypy.overrides]]
 module = "core.*"

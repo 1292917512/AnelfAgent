@@ -8,11 +8,12 @@ ConfigRegistry（组 adapter/acfun，键 acfun_<field>），值统一存 ConfigM
 from __future__ import annotations
 
 from pydantic import Field
+from pydantic.config import JsonDict
 
 from agent.channel.base import ChannelConfig
 
-_PASSWORD = {"value_type": "password"}
-_TEXT = {"value_type": "text"}
+_PASSWORD: JsonDict = {"value_type": "password"}
+_TEXT: JsonDict = {"value_type": "text"}
 
 
 class AcfunConfig(ChannelConfig):

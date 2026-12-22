@@ -69,7 +69,7 @@ def _clone(source: Path, target: Path) -> bool:
     """优先文件系统块共享；硬链接会让写入污染恢复点，禁止作为替代。"""
     if sys.platform == "darwin":
         return _darwin_library().clonefile(os.fsencode(source), os.fsencode(target), 0) == 0
-    if sys.platform.startswith("linux"):
+    elif sys.platform.startswith("linux"):
         import fcntl
 
         try:
@@ -78,7 +78,9 @@ def _clone(source: Path, target: Path) -> bool:
             return True
         except OSError:
             target.unlink(missing_ok=True)
-    return False
+            return False
+    else:
+        return False
 
 
 class IndexCheckpoints:

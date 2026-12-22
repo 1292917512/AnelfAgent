@@ -7,10 +7,14 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.config import JsonDict
 
 from agent.channel.base import ChannelConfig
 
 from .catalog import EVENT_OPTIONS, MESSAGE_FIELDS, validate_events
+
+_EVENT_OPTIONS: JsonDict = {"options": [*EVENT_OPTIONS]}
+_MESSAGE_OPTIONS: JsonDict = {"options": [*MESSAGE_FIELDS]}
 
 DEFAULT_EVENTS = [
     "push", "issues", "issue_comment", "pull_request", "pull_request_review",
@@ -59,9 +63,9 @@ class RepoSubscription(BaseModel):
     owner: str = Field(description="仓库所有者", pattern=r"^[A-Za-z0-9_.-]+$")
     repo: str = Field(description="仓库名称", pattern=r"^[A-Za-z0-9_.-]+$")
     events: list[str] = Field(default_factory=list, description="订阅事件；空选沿用默认",
-                             json_schema_extra={"options": EVENT_OPTIONS})
+                             json_schema_extra=_EVENT_OPTIONS)
     message_fields: list[str] | None = Field(default=None, description="推送内容；未设置时沿用默认，空选只推送标题",
-                                             json_schema_extra={"options": MESSAGE_FIELDS})
+                                             json_schema_extra=_MESSAGE_OPTIONS)
     branches: list[str] = Field(default_factory=list, description="分支过滤；空列表接收全部，支持 glob")
     poll_interval_sec: int = Field(default=0, ge=0, description="轮询间隔秒；0 沿用默认")
     priority_boost: bool = Field(default=False, description="常规事件立即推送")
@@ -97,9 +101,9 @@ class GitHubConfig(ChannelConfig):
     default_poll_interval_sec: int = Field(default=300, ge=60, description="默认轮询间隔秒")
     poll_max_pages: int = Field(default=3, ge=1, le=10, description="每次轮询最大页数")
     default_events: list[str] = Field(default_factory=lambda: list(DEFAULT_EVENTS), description="默认订阅事件",
-                                      json_schema_extra={"options": EVENT_OPTIONS})
+                                      json_schema_extra=_EVENT_OPTIONS)
     message_fields: list[str] = Field(default_factory=lambda: list(MESSAGE_FIELDS), description="默认推送内容",
-                                      json_schema_extra={"options": MESSAGE_FIELDS})
+                                      json_schema_extra=_MESSAGE_OPTIONS)
     webhook_secret: str = Field(default="", description="默认 Webhook 验签密钥",
                                 json_schema_extra={"value_type": "password"})
     webhook_queue_size: int = Field(default=500, ge=10, le=100000, description="持久事件队列容量；满时拒收并保留已有事件")
@@ -120,7 +124,7 @@ class GitHubConfig(ChannelConfig):
     reply_relay: str = Field(default="webui:web_user", description="回复转述目标，格式为 adapter:target")
     repos: list[RepoSubscription] = Field(default_factory=list, description="仓库订阅")
     account_events: list[str] = Field(default_factory=list, description="无仓库的账户/安装事件；空选不接收",
-                                     json_schema_extra={"options": EVENT_OPTIONS})
+                                     json_schema_extra=_EVENT_OPTIONS)
     allow_write: bool = Field(default=False, description="允许 GitHub 写操作；仍须通过统一审批")
     rate_limit_reserve: int = Field(default=500, ge=0, description="轮询预留配额；最多占账户总配额的 10%")
 
@@ -189,7 +193,9 @@ _SECTIONS = {
 }
 for _name, _field in GitHubConfig.model_fields.items():
     _section = next((section for section, names in _SECTIONS.items() if _name in names), "reception")
-    _field.json_schema_extra = {**(_field.json_schema_extra or {}), "section": _section, "tag": _section}
+    _extra = _field.json_schema_extra
+    if not callable(_extra):
+        _field.json_schema_extra = {**(_extra or {}), "section": _section, "tag": _section}
 
 GitHubConfig.model_rebuild(force=True)
 CONFIG_MODEL = GitHubConfig
