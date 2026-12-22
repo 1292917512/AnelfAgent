@@ -27,6 +27,30 @@ def _run(command: str, timeout: int = 30):
     return json.loads(tools.run_shell_command(command, timeout=timeout))
 
 
+async def test_default_shell_deadline_leaves_time_for_partial_receipt(workspace, monkeypatch) -> None:
+    from time import monotonic
+
+    from core.cancellation import current_tool_deadline
+    from core.command import CommandResult
+    from core.entity import EntityRegistry
+
+    deadlines: list[float] = []
+
+    def timeout(command: str, *, timeout_sec: int, keep_partial_output: bool, **kwargs: object) -> CommandResult:
+        assert timeout_sec == 120 and keep_partial_output
+        deadlines.append((current_tool_deadline.get() or 0) - monotonic())
+        return CommandResult(False, "已扫描 3 项", "命令超时 (120s)\n中断", timed_out=True)
+
+    monkeypatch.setattr("core.command.run_command", timeout)
+    receipt = json.loads(await EntityRegistry.execute_tool("run_shell_command", '{"command":"echo progress"}'))
+    assert len(deadlines) == 1 and deadlines[0] > 120
+    assert not receipt["ok"] and receipt["cause"] == "timeout"
+    assert receipt["timed_out"] and receipt["timeout_seconds"] == 120 and "returncode" not in receipt
+    assert receipt["retryable"] is False and receipt["outcome"] == "unknown"
+    assert "已扫描 3 项" in receipt["stdout"] and "中断" in receipt["stderr"]
+    assert "run_in_background" in receipt["hint"]
+
+
 def test_python_timeout_does_not_claim_safe_retry(workspace, monkeypatch):
     from unittest.mock import Mock
 

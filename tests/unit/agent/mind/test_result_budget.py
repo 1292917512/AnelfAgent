@@ -56,7 +56,7 @@ class TestTruncateWithBudget:
         {"mode": "completed", "ok": True, "completion_ready": False, "needs_review": 2},
         {"outcome": "unknown", "retryable": False},
         {"task_id": "job", "ok": True, "done": True, "task_success": False},
-        {"task_id": "job", "ok": True, "done": False, "task_success": None},
+        {"task_id": "job", "ok": True, "done": False, "task_success": None, "reason": "timeout"},
     ])
     def test_task_evidence_survives_turn_exhaustion(self, receipt: dict) -> None:
         import json
@@ -100,6 +100,21 @@ class TestTruncateWithBudget:
         assert result["retryable"] is False and result["background_may_continue"] is True
         assert result["error"] == "Timeout" and result["hint"] == "Check operation state before retrying"
         assert len(result.get("details", "")) == 0
+
+    def test_timeout_progress_and_complete_paths_survive_exhausted_budget(self) -> None:
+        import json
+
+        pipeline = ToolResultPipeline(8000)
+        pipeline._turn_used_chars = 16_000
+        payload = {
+            "error": "超时", "timed_out": True, "timeout_seconds": 120, "outcome": "unknown", "retryable": False,
+            "stdout": "已开始" + "x" * 10000 + "已完成 3 项", "stderr": "警告", "persisted": "dir/progress.log",
+        }
+        saved = json.loads(pipeline.process("run_shell_command", "{}", json.dumps(payload)))
+        assert saved["timed_out"] and saved["timeout_seconds"] == 120 and saved["outcome"] == "unknown"
+        assert saved["stderr"] == "警告" and saved["persisted"] == "dir/progress.log"
+        assert saved["stdout"].startswith("已开始") and saved["stdout"].endswith("已完成 3 项")
+        assert len(saved["stdout"]) <= 400
 
     def test_error_recovery_fields_survive_json_compaction(self) -> None:
         import json

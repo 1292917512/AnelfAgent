@@ -27,6 +27,7 @@ from agent.mind.result_budget import (
 )
 from core.latebind import LateBinding
 from core.log import log
+from core.sanitizer import truncate_middle
 from core.tags import tag_label
 from core.tool_results import (
     THREAT_WARNING_PREFIX,
@@ -280,6 +281,7 @@ class ToolResultPipeline:
 _TASK_FIELDS = (
     "status", "mode", "background", "task_id", "done", "task_success", "completion_ready",
     "needs_review", "completed", "succeeded", "failed", "total", "delegation_ids", "pending_ids",
+    "reason", "timed_out", "timeout_seconds",
 )
 
 
@@ -307,10 +309,17 @@ def _receipt_summary(output: str, trimmed: str) -> str | None:
         value = payload.get(key)
         if key == "task_success" and key in payload and value is None:
             summary[key] = None
-        elif isinstance(value, (bool, int)) or (isinstance(value, str) and len(value) <= 160):
+        elif isinstance(value, (bool, int, float)) or (isinstance(value, str) and len(value) <= 160):
             summary[key] = value
         elif key in {"delegation_ids", "pending_ids"} and isinstance(value, list):
             summary[key] = [item for item in value[:16] if isinstance(item, str) and len(item) <= 160]
+    if payload.get("timed_out") is True and payload.get("outcome") == "unknown":
+        for key in ("stdout", "stderr"):
+            if isinstance(part := payload.get(key), str) and part:
+                summary[key] = truncate_middle(part, 320, head_ratio=0.35)
+        for key in ("persisted", "persisted_stderr"):
+            if isinstance(path := payload.get(key), str) and 0 < len(path) <= 500:
+                summary[key] = path
     if trimmed.startswith("<persisted-output>"):
         summary["persisted_output"] = trimmed.split("\n", 2)[1][:500]
     if isinstance(payload.get("diagnostic"), dict):
@@ -399,7 +408,7 @@ def _truncate_json_output(tool_name: str, output: str, limit: int) -> Optional[s
     if isinstance(parsed, dict):
         for k in ("error", "cause", "hint", "retryable", "code", "diagnostic", "outcome", "background_may_continue",
                   "success", "ok", "delivery", "group_id", "_end_reply",
-                  *_TASK_FIELDS, "timed_out", "truncated"):
+                  *_TASK_FIELDS, "truncated"):
             if k in parsed:
                 summary[k] = parsed[k][:500] if isinstance(parsed[k], str) else _trim_json_value(parsed[k])
         summary["keys"] = list(parsed.keys())[:20]

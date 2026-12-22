@@ -17,8 +17,8 @@ Model Experience（run_shell_command 便签键空间守卫 + 失败归因 notes�
 - 模型看到什么：命令 token 触碰记忆便签树（便签索引键误作相对路径，或路径解析
   进便签树）时执行前直接拒绝，返回 guard=memory_notes 结构化错误与 notes 工具
   路由指引（不消耗一次执行）；其余失败命令命中归因模式时，结果 notes 附带事实
-  陈述（键空间归属、解释器为 uv venv 且不含 pip，无操作建议）
-- token 影响：拦截/失败时 +50~200 字符，属 tool_chain 尾部动态区
+  陈述（键空间归属、解释器为 uv venv 且不含 pip）。前台超时保留已捕获的部分输出和未确认状态。
+- token 影响：拦截/失败时 +50~200 字符，部分输出沿用正常截断和落盘上限，属 tool_chain 尾部动态区
 - 缓存影响：不触碰任何前缀层（notes 在工具结果内，volatile 语义）
 
 Model Experience（写操作成功结果 location 标注）:
@@ -168,7 +168,8 @@ truncated=true 表示结果不完整；timed_out=true 表示扫描预算耗尽�
 内容搜索的 coverage 表示当前过滤范围内的覆盖情况；有跳过或读取失败时，零匹配不能证明内容不存在。
 自动跳过噪声目录（node_modules/.git/__pycache__ 等，search_exclude_dirs 可配置）；内容模式额外跳过二进制与超大文件（>2MB）。"""
 
-_SHELL_PROMPT = """在系统 shell 中执行命令并返回输出。
+_FOREGROUND_TIMEOUT = 120
+_SHELL_PROMPT = f"""在系统 shell 中执行命令并返回输出。
 
 工作目录:
 - 相对路径基于当前 Shell 目录，初始为工作区根目录（见系统提示 [运行环境]）；文件工具相对路径始终基于工作区根。
@@ -179,7 +180,7 @@ _SHELL_PROMPT = """在系统 shell 中执行命令并返回输出。
 - 每条命令独立进程（环境变量/alias 不保留）；POSIX 前台命令的 cd 对后续调用生效，沙箱下漂出工作区自动重置。
 - Windows 或后台命令的 cd 只影响本次进程。回执 cwd 是本次启动目录，shell_cwd 是后续调用目录。
 - 输出超 30000 字符自动落盘，返回预览和文件路径（用 read_file 查看）。
-- 超时由 timeout 参数指定：前台默认 120 秒（到时返回失败结果）；run_in_background=True 后台执行
+- 前台默认 {_FOREGROUND_TIMEOUT} 秒，超时返回部分输出，先核对已发生的操作。大目录统计等耗时命令优先 run_in_background=True，后台执行
   不受强制超时——超过预期时长（默认 1800 秒）系统会提醒你并附最新进度，是否终止由你决定
   （terminate_background_task）。
 
@@ -961,7 +962,8 @@ def _missing_module_hint(stdout: str, stderr: str) -> Optional[str]:
     return "注意: 当前 python3 是 uv 创建的 venv（不含 pip）"
 
 
-@tool(name="run_shell_command", group="os", tags=["always"], description=_SHELL_PROMPT)
+@tool(name="run_shell_command", group="os", tags=["always"], description=_SHELL_PROMPT,
+      timeout=_FOREGROUND_TIMEOUT + 15)
 @track_fs_op("command")
 def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = False) -> str:
     """在系统 shell 中执行命令并返回输出结果。
@@ -1018,8 +1020,7 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
             background_result.update(cwd=cwd, shell_cwd=cwd, workspace_root=ws_root)
             return json.dumps(background_result, ensure_ascii=False)
 
-        # 前台缺省沿用历史默认 120s；显式值钳制在 1s~24h
-        timeout = 120 if timeout <= 0 else min(max(1, int(timeout)), 86400)
+        timeout = _FOREGROUND_TIMEOUT if timeout <= 0 else min(max(1, int(timeout)), 86400)
 
         pwd_file = ""
         run_cmd = command
@@ -1028,7 +1029,7 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
             run_cmd, pwd_file = shell_state.wrap_command_capture_pwd(command)
 
         # 环境变量卫生（NO_COLOR/pager/locale）由 core.command.run_command 统一注入
-        result = run_command(run_cmd, timeout_sec=timeout, cwd=cwd, strip_output=False)
+        result = run_command(run_cmd, timeout_sec=timeout, cwd=cwd, strip_output=False, keep_partial_output=True)
 
         notes: List[str] = []
         if is_posix:
@@ -1043,6 +1044,12 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
             "shell_cwd": shell_state.get_cwd(ws_root, sandbox=_SANDBOX),
             "workspace_root": ws_root,
         }
+        if result.timed_out:
+            return tool_error(
+                f"命令超过 {timeout} 秒，输出可能不完整", cause=ErrorCause.TIMEOUT, retryable=False,
+                outcome="unknown", timed_out=True, timeout_seconds=timeout, **payload,
+                hint="先核对部分输出和已发生的操作，勿直接重跑。耗时工作可用 run_in_background=true，按返回的任务 ID 查看进度。",
+            )
         if result.returncode is not None:
             payload["returncode"] = result.returncode
         # 失败反馈保留退出码语义，并针对已知路径错误提供恢复指引。

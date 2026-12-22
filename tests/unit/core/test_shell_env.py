@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from unittest.mock import Mock
 
@@ -25,6 +26,20 @@ def test_expected_exit_keeps_failure_semantics_without_warning_or_raw_output(mon
                          shell=False, expected_returncodes=(3,))
     assert not result.ok and result.returncode == 4
     assert any(call.args[1] == "WARNING" for call in log.call_args_list)
+
+
+def test_timeout_returns_unfinished_output_only_when_requested(monkeypatch) -> None:
+    expired = subprocess.TimeoutExpired("cmd", 2, output="  进度\n".encode(), stderr=b"warning\n")
+    run = Mock(side_effect=expired)
+    monkeypatch.setattr("core.command._run_with_group_kill", run)
+    monkeypatch.setattr("core.command.subprocess.run", run)
+    default = run_command("cmd", timeout_sec=2)
+    assert default.timed_out and not default.ok and default.returncode is None
+    assert default.stdout == "" and default.stderr == "命令超时 (2s)"
+    partial = run_command("cmd", timeout_sec=2, keep_partial_output=True, strip_output=False)
+    assert partial.timed_out and not partial.ok and partial.returncode is None
+    assert partial.stdout == "  进度\n" and partial.stderr == "命令超时 (2s)\nwarning\n"
+    assert run_command("cmd", timeout_sec=2, keep_partial_output=True).stdout == "进度"
 
 
 def test_command_output_preserves_utf8_and_native_windows_errors(monkeypatch):

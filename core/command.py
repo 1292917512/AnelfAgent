@@ -42,6 +42,7 @@ class CommandResult:
     stderr: str
     # 原始退出码（被异常拦截的路径为 None）：hook 类调用方按码路由
     returncode: Optional[int] = None
+    timed_out: bool = False
 
 
 def terminate_process_group(proc: "subprocess.Popen", grace_seconds: float = 2.0) -> None:
@@ -93,7 +94,7 @@ def _run_with_group_kill(command: Union[str, List[str]], timeout_sec: float,
 def run_command(command: Union[str, List[str]], timeout_sec: int = 300, env_vars: Optional[Dict[str, str]] = None,
                 shell: Optional[bool] = None, cwd: Optional[str] = None,
                 stdin_data: Optional[str] = None, *, expected_returncodes: Collection[int] = (),
-                strip_output: bool = True) -> CommandResult:
+                strip_output: bool = True, keep_partial_output: bool = False) -> CommandResult:
     """执行系统命令
 
     Args:
@@ -105,6 +106,7 @@ def run_command(command: Union[str, List[str]], timeout_sec: int = 300, env_vars
         stdin_data: 可选，写入子进程 stdin 的文本（hook 类调用经此传 JSON payload）
         expected_returncodes: 调用方处理的预期非零状态，记调试日志但不改变 ok 或返回码
         strip_output: 去掉输出首尾空白；需要保存完整输出的调用方可关闭
+        keep_partial_output: 超时时保留已读取的输出，仅供能区分部分结果的调用方使用
 
     Returns:
         CommandResult: 执行结果
@@ -187,9 +189,18 @@ def run_command(command: Union[str, List[str]], timeout_sec: int = 300, env_vars
             returncode=result.returncode,
         )
 
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         log(f"⏰ 命令执行超时 ({timeout_sec}s): {cmd_str[:50]}{'...' if len(cmd_str) > 50 else ''}", "WARNING")
-        return CommandResult(False, "", f"命令超时 ({timeout_sec}s)")
+        message = f"命令超时 ({timeout_sec}s)"
+        if not keep_partial_output:
+            return CommandResult(False, "", message, timed_out=True)
+
+        def partial(raw: bytes | str | None) -> str:
+            text = decode_command_output(raw) if isinstance(raw, bytes) else raw or ""
+            return text.strip() if strip_output else text
+
+        error = partial(exc.stderr)
+        return CommandResult(False, partial(exc.stdout), message + ("\n" + error if error else ""), timed_out=True)
     except FileNotFoundError:
         log(f"命令未找到: {cmd_str[:50]}{'...' if len(cmd_str) > 50 else ''}", "DEBUG")
         return CommandResult(False, "", f"命令未找到: {cmd_str.split()[0] if cmd_str else ''}")
