@@ -303,7 +303,7 @@ async def test_observed_preparation_and_tools_keep_concurrent_scopes_and_termina
 
 async def test_skill_facts_survive_entry_eviction_and_only_promote_successful_reads(activity, monkeypatch):
     service, _ = activity
-    monkeypatch.setattr("services.workspace_activity.MAX_ENTRIES", 2)
+    monkeypatch.setattr("services.activity_entries.MAX_ENTRIES", 2)
     async with activity_scope("skill-run", "user_qq:1"):
         mcp_state = {"name": "deploy", "configured": True, "enabled": True, "connected": True, "activation": "sleeping", "tool_count": 2}
         facts = [{"name": "deploy-check", "mode": "candidate", "description": "Inspect first", "score": 0.4,
@@ -481,6 +481,101 @@ async def test_tool_id_reuse_keeps_prior_results_and_stream_identity(activity):
     assert len({t["id"] for t in tools}) == 3
 
 
+async def test_stream_text_stays_current_and_redacted_across_reads_and_end(activity):
+    from core.sanitizer import sanitize_text
+
+    service, frames = activity
+    first = "test sk-" + "a" * 32
+    async with activity_scope("stream", "reflect:test"):
+        await event_bus.emit("assistant_delta", {"delta": first})
+        snapshot = service.snapshot()
+        await event_bus.emit("assistant_delta", {"delta": "tail"})
+        await event_bus.emit("assistant_delta", {"delta": " ✅"})
+        delta = service.snapshot(epoch=snapshot["epoch"], since_revision=snapshot["revision"])
+        current = service.get_run("stream")
+        assert delta["runs"] == [current]
+        assert current["revision"] == snapshot["revision"] + 2
+        assert current["entries"][0]["content"] == sanitize_text(first + "tail ✅")
+        assert snapshot["runs"][0]["entries"][0]["content"] == sanitize_text(first)
+        await event_bus.emit("assistant_delta", {"reasoning": True, "delta": "inspect"})
+        await event_bus.emit("assistant_delta", {"reasoning": True, "delta": " again"})
+        await event_bus.emit("thinking_tool_start", {"tool_id": "inspect", "tool_name": "read_file"})
+        await event_bus.emit("assistant_delta", {"delta": "finished"})
+    assert frames[-1]["run"] == service.get_run("stream")
+    assert [e.get("content") for e in frames[-1]["run"]["entries"]] == [
+        sanitize_text(first + "tail ✅"), "inspect again", None, "finished",
+    ]
+    assert "tail" not in json.dumps(frames)
+
+
+async def test_stream_rechecks_limits_when_tool_results_grow_during_output(activity):
+    from core.activity import ACTIVITY_TEXT_LIMIT
+
+    service, _ = activity
+    async with activity_scope("long", "reflect:test"):
+        for i in range(15):
+            await event_bus.emit("thinking_tool_end", {"tool_id": str(i), "tool_name": "read_file",
+                                                       "success": True, "result": "r" * 15000})
+        await event_bus.emit("thinking_tool_start", {"tool_id": "late", "tool_name": "read_file"})
+        await event_bus.emit("assistant_delta", {"delta": "first"})
+        await event_bus.emit("assistant_delta", {"delta": " second"})
+        await event_bus.emit("thinking_tool_end", {"tool_id": "late", "success": True, "result": "s" * 15500})
+        early = service.get_run("long")
+        assert early["entries"][-1]["content"] == "first second"
+        assert not early["truncated"]
+        await event_bus.emit("assistant_delta", {"delta": "x" * ACTIVITY_TEXT_LIMIT + " end"})
+        latest = service.get_run("long")
+        assert latest["truncated"] and len(latest["entries"]) == len(early["entries"]) - 1
+        assert latest["entries"][-1]["truncated"]
+        assert latest["entries"][-1]["content"] == "x" * (ACTIVITY_TEXT_LIMIT - 4) + " end"
+        assert early["entries"][-1]["content"] == "first second"
+
+
+async def test_stream_frames_keep_their_own_history_after_tool_completion_and_reset(activity):
+    service, frames = activity
+
+    async def frame(text: str):
+        await event_bus.emit("assistant_delta", {"delta": text})
+        service._pending["live"].cancel()
+        service._flush("live")
+        return frames[-1]["run"]["entries"]
+
+    async with activity_scope("live", "reflect:test"):
+        await event_bus.emit("thinking_tool_start", {"tool_id": "a", "tool_name": "read_file"})
+        first = await frame("one")
+        copy = service.get_run("live")
+        copy["entries"][0]["status"] = "edited"
+        next_frame = await frame(" two")
+        assert first[0] is next_frame[0] and first[0]["status"] == "running"
+        assert first[-1]["content"] == "one" and next_frame[-1]["content"] == "one two"
+        await event_bus.emit("thinking_tool_end", {"tool_id": "a", "success": True, "result": "saved"})
+        completed = await frame(" three")
+        assert completed[0]["result"] == "saved" and "result" not in first[0]
+        assert completed == service.snapshot()["runs"][0]["entries"]
+        await event_bus.emit("assistant_delta", {"delta": "discard me"})
+        await event_bus.emit("assistant_delta", {"reset": True})
+        fallback = await frame("replacement")
+        assert [entry.get("content") for entry in fallback] == [None, "replacement"]
+        assert completed[-1]["content"] == "one two three"
+    assert frames[-1]["run"]["entries"] == fallback
+
+
+async def test_pending_stream_and_old_timer_cannot_reappear_after_eviction(activity, monkeypatch):
+    service, frames = activity
+    monkeypatch.setattr("services.workspace_activity.MAX_RUNS", 1)
+    await service._start({"turn_id": "first"})
+    await service._delta({"turn_id": "first", "delta": "evicted"})
+    timer = service._pending["first"]
+    await service._start({"turn_id": "second"})
+    assert timer.cancelled()
+    await service._start({"turn_id": "first"})
+    await service._delta({"turn_id": "first", "delta": "only retained"})
+    service.stop()
+    assert frames[-1]["run"]["entries"][-1]["content"] == "only retained"
+    assert frames[-1]["run"]["status"] == "interrupted"
+    assert not service._entries._tails
+
+
 async def test_fallback_reset_only_replaces_current_generation(activity):
     service, _ = activity
     async with activity_scope("run", "user_webui:web_user#chat1"):
@@ -595,7 +690,8 @@ async def test_snapshot_is_detached_and_subscription_is_idempotent(activity):
 
 
 async def test_process_records_and_content_are_bounded(activity):
-    from services.workspace_activity import MAX_RUN_TEXT, MAX_RUNS, _text_size
+    from services.activity_entries import MAX_RUN_TEXT, text_size
+    from services.workspace_activity import MAX_RUNS
 
     service, _ = activity
     for index in range(MAX_RUNS + 10):
@@ -606,7 +702,7 @@ async def test_process_records_and_content_are_bounded(activity):
                                  "tool_name": "read_file", "result": "x" * 16000, "success": True})
     current = service.snapshot()["runs"][-1]
     assert current["truncated"] is True
-    assert _text_size(current["entries"]) <= MAX_RUN_TEXT
+    assert text_size(current["entries"]) <= MAX_RUN_TEXT
     restarted = WorkspaceActivityService()
     assert restarted.snapshot()["runs"] == []
     assert restarted.snapshot()["epoch"] != service.snapshot()["epoch"]
@@ -673,7 +769,7 @@ async def test_long_background_run_does_not_keep_unrelated_finished_history(acti
 async def test_clear_history_keeps_unsettled_family_until_background_work_finishes(activity, status):
     service, _ = activity
     async with activity_scope("parent", "user_webui:1"):
-        service._append(service._runs["parent"], {"kind": "delegation", "status": status})
+        service._entries.append(service._runs["parent"], {"kind": "delegation", "status": status})
         async with activity_scope("finished-child", "reflect:child"):
             pass
     async with activity_scope("latest", "user_webui:1"):

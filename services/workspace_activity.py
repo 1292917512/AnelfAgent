@@ -42,6 +42,7 @@ from core.hooks import EVENT_HOOK_EXECUTION
 from core.realtime_hub import publish
 from core.sanitizer import sanitize_text
 from core.stream_events import EVENT_ASSISTANT_DELTA, EVENT_FILE_DIFF
+from services.activity_entries import ActivityEntries
 from services.activity_presentation import (
     presentation_label,
     relative_workspace_path,
@@ -52,20 +53,7 @@ from services.activity_presentation import (
 from services.activity_skills import mcp_status_facts, merge_skill_evidence, record_skill_read
 
 MAX_RUNS = 20
-MAX_ENTRIES = 120
-MAX_RUN_TEXT = 256_000
 MAX_TEXT = ACTIVITY_TEXT_LIMIT
-
-
-def _text_size(value: Any) -> int:
-    """计算过程记录持有的文本量，不创建序列化副本。"""
-    if isinstance(value, str):
-        return len(value)
-    if isinstance(value, dict):
-        return sum(_text_size(item) for item in value.values())
-    if isinstance(value, list):
-        return sum(_text_size(item) for item in value)
-    return 0
 
 
 class WorkspaceActivityService:
@@ -73,6 +61,7 @@ class WorkspaceActivityService:
 
     def __init__(self) -> None:
         self._runs: dict[str, dict[str, Any]] = {}
+        self._entries = ActivityEntries()
         self._revision = 0
         self._epoch = uuid.uuid4().hex
         self._started = False
@@ -131,6 +120,8 @@ class WorkspaceActivityService:
         """返回脱敏快照；同进程增量只复制变化轮次，并附存续 ID 以同步淘汰。"""
         incremental = epoch == self._epoch and since_revision is not None and 0 <= since_revision <= self._revision
         runs = [run for run in self._runs.values() if not incremental or run["revision"] > since_revision]
+        for run in runs:
+            self._entries.prepare(run)
         snapshot: dict[str, Any] = {"epoch": self._epoch, "revision": self._revision, "runs": deepcopy(runs)}
         if incremental:
             snapshot["retained_ids"] = list(self._runs)
@@ -139,7 +130,10 @@ class WorkspaceActivityService:
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         """读取单轮快照；控制操作不持有展示状态的可变引用。"""
         run = self._runs.get(run_id)
-        return deepcopy(run) if run is not None else None
+        if run is None:
+            return None
+        self._entries.prepare(run)
+        return deepcopy(run)
 
     def latest_conversation(self, scope: str) -> str | None:
         """返回会话最近轮次，避免旧页面操作作用于后续执行。"""
@@ -172,10 +166,7 @@ class WorkspaceActivityService:
         if not removed:
             return self.snapshot()
         for run_id in removed:
-            self._runs.pop(run_id)
-            timer = self._pending.pop(run_id, None)
-            if timer:
-                timer.cancel()
+            self._discard(run_id)
         self._revision += 1
         snapshot = self.snapshot()
         publish({"event": "activity_snapshot", **snapshot})
@@ -184,13 +175,17 @@ class WorkspaceActivityService:
     def _get(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         return self._runs.get(str(payload.get("turn_id") or current_activity_id.get()))
 
+    def _discard(self, run_id: str) -> None:
+        self._runs.pop(run_id)
+        self._entries.discard(run_id)
+        if timer := self._pending.pop(run_id, None):
+            timer.cancel()
+
     def _changed(self, run: dict[str, Any], *, immediate: bool = False) -> None:
-        entries = run["entries"]
-        size = _text_size(entries)
-        while len(entries) > MAX_ENTRIES or (size > MAX_RUN_TEXT and len(entries) > 1):
-            index = next((i for i, entry in enumerate(entries) if entry.get("status") not in {"running", "queued"}), 0)
-            size -= _text_size(entries.pop(index))
-            run["truncated"] = True
+        self._entries.prepare(run, changed=True)
+        self._queue(run, immediate=immediate)
+
+    def _queue(self, run: dict[str, Any], *, immediate: bool = False) -> None:
         self._revision += 1
         run["revision"] = self._revision
         run["updated_at"] = time.time()
@@ -208,18 +203,11 @@ class WorkspaceActivityService:
         run = self._runs.get(run_id)
         if run is not None:
             publish({"event": "activity" if run["status"] == "running" else "activity_end",
-                     "epoch": self._epoch, "run": deepcopy(run)},
+                     "epoch": self._epoch, "run": self._entries.frame(run)},
                     supersedes=lambda frame: frame.get("event") in {"activity", "activity_end"}
                     and frame.get("epoch") == self._epoch
                     and frame.get("run", {}).get("id") == run_id
                     and frame["run"]["revision"] <= run["revision"])
-
-    def _append(self, run: dict[str, Any], entry: dict[str, Any]) -> None:
-        run["entry_count"] += 1
-        entry.setdefault("id", f'{run["id"]}:{run["entry_count"]}')
-        entry.setdefault("ts", time.time())
-        entry.setdefault("generation", run["generation"])
-        run["entries"].append(entry)
 
     async def _phase_change(self, payload: dict[str, Any]) -> None:
         """所有回复与后台思维工作释放后，通知状态面核对可能过期的忙碌快照。"""
@@ -259,10 +247,7 @@ class WorkspaceActivityService:
         while len(self._runs) > MAX_RUNS:
             key = next((key for key, item in self._runs.items() if item["status"] != "running"
                         and not any(entry.get("status") == "running" for entry in item["entries"])), next(iter(self._runs)))
-            self._runs.pop(key)
-            timer = self._pending.pop(key, None)
-            if timer:
-                timer.cancel()
+            self._discard(key)
         self._changed(run, immediate=True)
 
     async def _finish(self, payload: dict[str, Any]) -> None:
@@ -294,7 +279,7 @@ class WorkspaceActivityService:
         entry = next((item for item in run["entries"] if item["id"] == payload["id"]), None)
         if entry is None:
             entry = {"id": str(payload["id"]), "kind": "phase", "name": str(payload["name"]), "ts": payload["ts"]}
-            self._append(run, entry)
+            self._entries.append(run, entry)
         entry.update(status=payload["status"], duration_ms=payload.get("duration_ms", 0),
                      detail=sanitize_text(str(payload.get("detail", "")))[:1200],
                      error=sanitize_text(str(payload.get("error", "")))[:1200])
@@ -308,7 +293,7 @@ class WorkspaceActivityService:
                       if item["kind"] == "hook" and item["id"] == payload["id"]), None)
         if entry is None:
             entry = {"kind": "hook", "id": str(payload["id"]), "ts": payload["started_at"]}
-            self._append(run, entry)
+            self._entries.append(run, entry)
         entry.update({key: sanitize_text(str(payload.get(key, "")))[:1200]
                       for key in ("name", "event", "mode", "status", "detail", "source", "scope")})
         entry["duration_ms"] = payload.get("duration_ms", 0)
@@ -325,7 +310,7 @@ class WorkspaceActivityService:
                       if item["kind"] == "context" and item["status"] == "running"), None)
         if entry is None:
             entry = {"kind": "context", "status": "running", "blocks": [], "block_count": 0}
-            self._append(run, entry)
+            self._entries.append(run, entry)
         remaining = MAX_TEXT
         blocks = []
         for block in payload.get("blocks", [])[:16]:
@@ -369,39 +354,37 @@ class WorkspaceActivityService:
             remaining -= len(content)
         if not items:
             return
-        self._append(run, {"kind": "notice", "origin": payload["origin"],
-                           "iteration": payload["iteration"], "items": items,
-                           "count": payload["count"], "deferred": payload.get("deferred", 0),
-                           "truncated": bool(payload.get("truncated")) or remaining < 0})
+        self._entries.append(run, {
+            "kind": "notice", "origin": payload["origin"],
+            "iteration": payload["iteration"], "items": items,
+            "count": payload["count"], "deferred": payload.get("deferred", 0),
+            "truncated": bool(payload.get("truncated")) or remaining < 0,
+        })
         self._changed(run)
 
     async def _delta(self, payload: dict[str, Any]) -> None:
         run = self._get(payload)
         if run is None or run["status"] != "running":
             return
-        entries = run["entries"]
         if payload.get("reset"):
-            run["entries"] = [entry for entry in entries if entry["kind"] not in {"thinking", "text"}
+            self._entries.discard(run["id"])
+            run["entries"] = [entry for entry in run["entries"] if entry["kind"] not in {"thinking", "text"}
                               or entry.get("generation") != run["generation"]]
+        elif delta := payload.get("delta"):
+            self._entries.extend(run, "thinking" if payload.get("reasoning") else "text", str(delta))
         else:
-            if not payload.get("delta"):
-                return
-            kind = "thinking" if payload.get("reasoning") else "text"
-            if not entries or entries[-1]["kind"] != kind:
-                self._append(run, {"kind": kind, "content": ""})
-            entry = run["entries"][-1]
-            text = entry["content"] + str(payload.get("delta", ""))
-            entry["content"] = sanitize_text(text[-MAX_TEXT:])
-            entry["truncated"] = entry.get("truncated", False) or len(text) > MAX_TEXT
-        self._changed(run)
+            return
+        self._queue(run)
 
     async def _llm_start(self, payload: dict[str, Any]) -> None:
         run = self._get(payload)
         if run is None:
             return
         run["generation"] += 1
-        self._append(run, {"kind": "model", "name": str(payload.get("model", "")), "status": "running",
-                           "call_id": str(payload.get("call_id", "")), "purpose": str(payload.get("purpose", ""))})
+        self._entries.append(run, {
+            "kind": "model", "name": str(payload.get("model", "")), "status": "running",
+            "call_id": str(payload.get("call_id", "")), "purpose": str(payload.get("purpose", "")),
+        })
         self._changed(run)
 
     @staticmethod
@@ -427,6 +410,8 @@ class WorkspaceActivityService:
             return
         model = self._model_entry(run, payload)
         generation = model["generation"] if model else run["generation"]
+        if generation == run["generation"]:
+            self._entries.finish(run["id"])
         entries = [entry for entry in run["entries"] if entry.get("generation") == generation]
         if model:
             if payload.get("model"):
@@ -444,8 +429,10 @@ class WorkspaceActivityService:
         for kind, field in (() if payload.get("purpose") == "compress" else (("thinking", "reasoning_content"), ("text", "content"))):
             content = str(payload.get(field) or "")
             if content and not any(entry["kind"] == kind for entry in entries):
-                self._append(run, {"kind": kind, "generation": generation, "content": sanitize_text(content)[:MAX_TEXT],
-                                   "truncated": len(content) > MAX_TEXT or bool(payload.get("reasoning_truncated" if kind == "thinking" else "content_truncated"))})
+                self._entries.append(run, {
+                    "kind": kind, "generation": generation, "content": sanitize_text(content)[:MAX_TEXT],
+                    "truncated": len(content) > MAX_TEXT or bool(payload.get("reasoning_truncated" if kind == "thinking" else "content_truncated")),
+                })
         self._changed(run)
 
     def _tool_entry(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -464,7 +451,7 @@ class WorkspaceActivityService:
             "request_id": str((payload.get("request") or {}).get("request_id", "")),
             "truncated": bool(payload.get("arguments_truncated")) or len(arguments) > MAX_TEXT, "status": "running",
         }
-        self._append(run, entry)
+        self._entries.append(run, entry)
         return entry
 
     async def _tool_start(self, payload: dict[str, Any]) -> None:
@@ -497,7 +484,7 @@ class WorkspaceActivityService:
         run = self._get(payload)
         if run is None:
             return
-        self._append(run, entry)
+        self._entries.append(run, entry)
         self._changed(run)
 
     def _find_entry(self, kind: str, entry_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
@@ -520,7 +507,7 @@ class WorkspaceActivityService:
             entry = {"kind": "background", "id": task_id, "ts": payload["started_at"],
                      "task_kind": str(payload["kind"]), "status": "running",
                      "description": sanitize_text(str(payload["description"]))[:300]}
-            self._append(run, entry)
+            self._entries.append(run, entry)
         if entry["status"] != "running":
             return
         entry.update(status=payload["status"], result=sanitize_text(str(payload["result"]))[:MAX_TEXT])
@@ -532,10 +519,12 @@ class WorkspaceActivityService:
         run = self._get(payload)
         if run is None:
             return
-        self._append(run, {"kind": "delegation", "id": str(payload["delegation_id"]),
-                           "goal": sanitize_text(str(payload.get("goal", "")))[:2000],
-                           "agent": str(payload.get("agent") or payload.get("role") or ""),
-                           "status": "queued", "background": bool(payload.get("background"))})
+        self._entries.append(run, {
+            "kind": "delegation", "id": str(payload["delegation_id"]),
+            "goal": sanitize_text(str(payload.get("goal", "")))[:2000],
+            "agent": str(payload.get("agent") or payload.get("role") or ""),
+            "status": "queued", "background": bool(payload.get("background")),
+        })
         self._changed(run)
 
     async def _delegation_end(self, payload: dict[str, Any]) -> None:
@@ -558,13 +547,15 @@ class WorkspaceActivityService:
         run = self._get(payload)
         if run is None:
             return
-        self._append(run, {"kind": "plan", "id": str(payload["plan_id"]),
-                           "goal": sanitize_text(str(payload.get("goal", "")))[:2000],
-                           "files": sanitize_text(str(payload.get("files", "")))[:2000],
-                           "risks": sanitize_text(str(payload.get("risks", "")))[:2000],
-                           "steps": [{"content": sanitize_text(str(s.get("content", "")))[:2000],
-                                      "status": str(s.get("status", "pending")), "note": ""}
-                                     for s in payload.get("steps", [])[:80]], "status": "running"})
+        self._entries.append(run, {
+            "kind": "plan", "id": str(payload["plan_id"]),
+            "goal": sanitize_text(str(payload.get("goal", "")))[:2000],
+            "files": sanitize_text(str(payload.get("files", "")))[:2000],
+            "risks": sanitize_text(str(payload.get("risks", "")))[:2000],
+            "steps": [{"content": sanitize_text(str(s.get("content", "")))[:2000],
+                       "status": str(s.get("status", "pending")), "note": ""}
+                      for s in payload.get("steps", [])[:80]], "status": "running",
+        })
         self._changed(run)
 
     async def _plan_step(self, payload: dict[str, Any]) -> None:

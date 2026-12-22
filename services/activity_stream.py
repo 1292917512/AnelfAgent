@@ -43,9 +43,9 @@ class ActivityStreamEncoder:
         appended = []
         for entry in run["entries"]:
             old = entries.get(entry["id"])
-            if old == entry:
+            if old is entry or old == entry:
                 continue
-            if (old is not None and entry["kind"] in {"text", "thinking"}
+            if (old is not None and entry["kind"] in {"text", "thinking"} and old["kind"] == entry["kind"]
                     and entry["content"].startswith(old["content"])
                     and {key: value for key, value in entry.items() if key != "content"}
                     == {key: value for key, value in old.items() if key != "content"}):
