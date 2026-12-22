@@ -3,7 +3,7 @@ import { Check, Pencil, Save, ThumbsDown, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { MemoryRecordLink, MemoryTagLink } from "@/components/common/MemorySourceLink";
 import { Button } from "@/components/ui/Button";
-import type { MemoryListItem, MemoryRecord, MemorySearchHit } from "@/lib/types";
+import type { MemoryListItem, MemoryRecord, MemorySearchHit, MergeCandidate } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { memoryType, typeColor } from "./memoryTypes";
 
@@ -15,7 +15,7 @@ interface RowProps {
   selected: boolean;
   editing?: MemoryRecord;
   busy: boolean;
-  onSelect: (id: number) => void;
+  onSelect: (candidate: MergeCandidate) => void;
   onEdit: (id: number) => void;
   onDraft: (record?: MemoryRecord) => void;
   onSave: (record: MemoryRecord) => void;
@@ -34,14 +34,18 @@ export const MemoryRow = memo(function MemoryRow({
   const type = memoryType(rawType);
   const reflection = editable && item.tags?.includes("type:reflection");
   const disabled = busy || !editable;
+  const content = "content" in item ? item.content : item.snippet;
+  const blocked = !editable || !Number.isSafeInteger(version) || version < 1 || item.merge_blocked
+    || type === "permanent" || type === "entity";
 
   return (
     <article className={cn("min-w-0 rounded-xl border p-3 transition-colors",
       selected ? "border-accent bg-accent-subtle" : "border-border bg-elevated hover:border-border-strong")}>
       <div className="flex flex-wrap items-center justify-between gap-1">
         <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted">
-          <input type="checkbox" className="size-4 accent-accent" disabled={disabled} checked={selected}
-            aria-label={t("selectMemory", { id: localId ?? item.id })} onChange={() => onSelect(id)} />
+          <input type="checkbox" className="size-4 accent-accent disabled:opacity-40" disabled={busy || (blocked && !selected)}
+            checked={selected} aria-label={t("selectMemory", { id: localId ?? item.id })}
+            title={blocked ? t("mergeBlocked") : undefined} onChange={() => onSelect({ id, version, content })} />
           {rawType && <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
             {type && <span aria-hidden className={cn("size-2 rounded-full", typeColor[type])} />}
             {type ? t(type) : rawType}
@@ -49,6 +53,7 @@ export const MemoryRow = memo(function MemoryRow({
           <span className="min-w-0 break-all tabular-nums">{localId
             ? <MemoryRecordLink reference={localId}>#{localId}</MemoryRecordLink>
             : `#${item.id}`}</span>
+          {blocked && editable && <span title={t("mergeBlocked")}>{t("cannotMerge")}</span>}
         </div>
         <div className="ml-auto flex items-center">
           {reflection && <>
@@ -68,7 +73,7 @@ export const MemoryRow = memo(function MemoryRow({
       </div>
       {editing ? <MemoryEditor record={editing} busy={busy} onDraft={onDraft} onSave={onSave} /> : (
         <p className="my-1.5 whitespace-pre-wrap text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]">
-          {"content" in item ? item.content : item.snippet}
+          {content}
         </p>
       )}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted tabular-nums">

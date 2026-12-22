@@ -59,6 +59,14 @@ class MemoryEntry(BaseModel):
     """显式穿透查询的归档时间；0 表示活跃条目，不改变持久化内容。"""
     archive_reason: str = ""
 
+    @property
+    def merge_blocked(self) -> bool:
+        """系统维护的记录与已退出召回的条目不能参与合并。"""
+        from .evidence import is_protected
+
+        return (self.importance <= 0 or bool(self.metadata.get("merged_into")) or is_protected(self)
+                or self.memory_type is MemoryType.ENTITY or self.source == GOAL_SOURCE)
+
     def to_message(self) -> Dict[str, str]:
         """转换为 LLM messages 格式。"""
         return {"role": "system", "content": self.content}
@@ -86,6 +94,7 @@ class MemorySearchResult(BaseModel):
     """原始 MemoryType 值（仅 memory 来源有值）。"""
     version: int | None = Field(default=None, exclude=True)
     """本地记忆搜索命中时的版本，供管理界面提交所见修订。"""
+    merge_blocked: bool = Field(default=False, exclude=True)
     note_signature: tuple[int, int, int, int, int] | None = Field(default=None, exclude=True)
     """本次命中原件的文件标识，仅供融合、重排后的修订复核。"""
     note_references: tuple[int, ...] = Field(default=(), exclude=True)
@@ -110,7 +119,7 @@ class MemorySearchResult(BaseModel):
         return cls(
             id=f"mem:{entry.id}", snippet=excerpt(entry.content, max_chars), score=score,
             memory_type=entry.memory_type.value, version=entry.version, tags=list(entry.tags), timestamp=entry.timestamp,
-            sensitivity=str(entry.metadata.get("sensitivity", "normal")),
+            sensitivity=str(entry.metadata.get("sensitivity", "normal")), merge_blocked=entry.merge_blocked,
             provenance={**recall_provenance(entry.metadata, source=entry.source), **(flags or {})},
         )
 

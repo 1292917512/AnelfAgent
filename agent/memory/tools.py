@@ -15,6 +15,7 @@ Model Experience：召回和联想统一返回出处、时间语义与材料指�
 Model Experience：指定标签可显式穿透归档并查看状态；forget 返回活动目标保护原因。
 Token effect：每条归档结果增加时间与原因，拒绝归档时增加短提示，无新增模型调用。
 Cache effect：只进入工具结果，不改变召回范围或稳定前缀。
+合并工具只报告实际重定向的编号，另列跳过项。每个跳过项增加几个 token，仅影响工具结果。
 """
 
 from __future__ import annotations
@@ -1691,8 +1692,8 @@ async def merge_memories(memory_ids: str, merged_content: str) -> str:
         if not merged_content.strip():
             return tool_error("合并内容不能为空", cause=ErrorCause.PARAM, retryable=False)
 
-        keep_id = await deps.store.merge_memories(ids, merged_content, actor="tool:merge")
-        if not keep_id:
+        receipt = await deps.store.merge_with_receipt(ids, merged_content, actor="tool:merge")
+        if not receipt:
             return tool_error(
                 "合并失败：可合并的记忆不足（不存在，或为永久记忆/画像/规划等系统独占条目）",
                 cause=ErrorCause.NOT_FOUND,
@@ -1702,12 +1703,15 @@ async def merge_memories(memory_ids: str, merged_content: str) -> str:
 
         wake_embedding_worker()
 
+        handled = {receipt.keep_id, *receipt.merged_from}
+        skipped = [i for i in dict.fromkeys(ids) if i not in handled]
         return json.dumps(
             {
                 "ok": True,
-                "keep_id": keep_id,
-                "merged_from": [i for i in ids if i != keep_id],
-                "message": f"已合并为一条（存活 id={keep_id}，其余 id 已重定向到本条）",
+                "keep_id": receipt.keep_id,
+                "merged_from": receipt.merged_from,
+                "skipped": skipped,
+                "message": f"合并成功，{len(receipt.merged_from)} 条记忆已重定向到 #{receipt.keep_id}",
             },
             ensure_ascii=False,
         )

@@ -191,6 +191,22 @@ class TestMergeIntoKeep:
 
 
 class TestMergeMemories:
+    async def test_tool_reports_only_committed_redirects(self, store: MemoryStore, monkeypatch) -> None:
+        import json
+        from types import SimpleNamespace
+
+        from agent.memory import tools
+
+        monkeypatch.setattr(tools, "_deps", lambda: SimpleNamespace(store=store))
+        keep = await store.add(_entry("主记录", importance=0.9))
+        other = await store.add(_entry("附加记录", importance=0.3))
+        fixed = await store.add(_entry("永久记录", memory_type=MemoryType.PERMANENT))
+        result = json.loads(await tools.merge_memories(f"{other},{keep},{fixed},{other},999999", "综合事实"))
+        assert result["ok"] and result["keep_id"] == keep and result["merged_from"] == [other]
+        assert result["skipped"] == [fixed, 999999]
+        assert (await store.get(fixed)).content == "永久记录"
+        assert (await store.resolve(other))["entry"].id == keep
+
     async def test_highest_effective_score_survives(self, store: MemoryStore) -> None:
         weak_id = await store.add(_entry("弱条目", importance=0.3, age_hours=90 * 24))
         strong_id = await store.add(_entry("强条目", importance=0.9, access_count=10))

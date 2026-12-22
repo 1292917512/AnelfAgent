@@ -15,6 +15,8 @@ from agent.memory.note_references import file_reference
 from agent.memory.notes import NoteConflict as NoteConflict
 from agent.memory.profiles import ProfileWriter
 from agent.memory.provenance import visible_provenance
+from agent.memory.store.merge import MergeConflict as MergeConflict
+from agent.memory.store.merge import MergeRejected as MergeRejected
 from agent.memory.topic_conclusions import mask_conclusions, read_topic_evidence
 from agent.planning import goals as goal_ops
 from agent.planning.goals import GoalConflict as GoalConflict
@@ -149,7 +151,7 @@ class MemoryService:
             neighbors = await memory_neighbors(store, entry, "", limit=8)
             result.update({key: value for key, value in neighbors.items() if value})
             result.update(reference=f"mem:{entry.id}", content=entry.content, tags=entry.tags, version=entry.version,
-                          timestamp=entry.timestamp, provenance=visible_provenance(entry.metadata),
+                          timestamp=entry.timestamp, provenance=visible_provenance(entry.metadata), merge_blocked=entry.merge_blocked,
                           sensitivity=entry.metadata.get("sensitivity", "normal"))
         elif status == "archived":
             row = resolution["row"]
@@ -304,6 +306,7 @@ class MemoryService:
                 "id": r.id, "snippet": r.snippet[:300], "score": round(r.score, 3),
                 "source": r.source, "memory_type": r.memory_type or "",
                 **({"version": r.version} if r.version is not None else {}),
+                **({"merge_blocked": True} if r.merge_blocked else {}),
                 "tags": r.tags, "path": r.path, "dataset": r.dataset_name,
                 "provenance": {**r.provenance, "origins": [], **visible_provenance(r.provenance)},
             }
@@ -390,15 +393,17 @@ class MemoryService:
             "timings": outcome["timings"],
         }
 
-    async def merge_ltm(self, ids: List[int], content: str) -> Dict[str, Any]:
-        rt = require_runtime()
-        store = rt.memory_store
+    async def merge_ltm(self, ids: list[int], content: str, expected_versions: dict[int, int]) -> dict[str, Any]:
+        from agent.memory.embedding import wake_embedding_worker
+
+        store = require_runtime().memory_store
         if not store:
-            return {"error": "记忆系统未初始化"}
-        keep_id = await store.merge_memories(ids, content, actor="web")
-        if not keep_id:
-            return {"error": "合并失败"}
-        return {"ok": True, "keep_id": keep_id, "merged_from": [i for i in ids if i != keep_id]}
+            raise RuntimeError("记忆系统未初始化")
+        receipt = await store.merge_with_receipt(ids, content, actor="web", expected_versions=expected_versions)
+        if receipt is None:
+            raise MergeRejected("至少需要两条有效记忆才能合并")
+        wake_embedding_worker()
+        return {"ok": True, "keep_id": receipt.keep_id, "merged_from": list(receipt.merged_from)}
 
     # ==================================================================
     # 会话记录

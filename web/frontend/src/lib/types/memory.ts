@@ -477,6 +477,7 @@ export interface EntityProfile {
 }
 
 export interface MemoryListItem {
+  merge_blocked?: boolean;
   id: string | number;
   type: string;
   content: string;
@@ -488,6 +489,7 @@ export interface MemoryListItem {
 }
 
 export interface MemorySearchHit {
+  merge_blocked?: boolean;
   id: string;
   snippet: string;
   source: string;
@@ -495,6 +497,18 @@ export interface MemorySearchHit {
   score: number;
   tags: string[];
   version?: number;
+}
+
+export interface MergeCandidate {
+  id: number;
+  version: number;
+  content: string;
+}
+
+export interface MemoryMergeReceipt {
+  ok: true;
+  keep_id: number;
+  merged_from: number[];
 }
 
 export interface MemoryRecord {
@@ -507,7 +521,7 @@ export interface MemoryRecord {
 }
 
 export type MemorySource =
-  | { status: "active" | "archived"; reference: string; content: string; tags: string[]; version?: number;
+  | { status: "active" | "archived"; reference: string; content: string; tags: string[]; version?: number; merge_blocked?: boolean;
       timestamp: number; provenance: MemoryProvenance; sensitivity: string;
       citing_notes?: { path: string; line: number; heading: string }[]; linked_from?: string[] }
   | { status: "tombstone"; reference: string; gist: string | null; gist_withheld: boolean; redirect_ref?: string }

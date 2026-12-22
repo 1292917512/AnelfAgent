@@ -1044,7 +1044,8 @@ user、group 和 agent:self；`profile_history` 按需查看来源、理由、�
 
 | 机制 | 位置 | 说明 |
 |------|------|------|
-| 合并语义统一 | `memory_store.merge_into_keep`（唯一底层） | keep（有效分最高者）原地演进（标签并集/访问累加/max 重要性/可选合成内容，version+1），drop 软标记 importance=0 + `metadata.merged_into` 退出全部召回后入既有归档/物删生命周期。protected/ENTITY 画像/规划条目双向准入（不可作 keep 也不可作 drop） |
+| 合并语义统一 | `memory_store.merge_with_receipt` 与 `store/merge.py` | 写事务内批量读取候选，指定或按有效分选择存活条目，合并标签、访问次数、最高重要性与出处。被吸收条目退出召回并保留重定向。工具分别报告实际合并与跳过的 ID。永久、受保护、画像与规划条目不参与合并。 |
+| 手动合并 | `POST /memory/ltm/merge` | `ids`、`expected_versions`（各 ID 对应所见版本）和 `content` 整组提交。缺版本返回 428，选择无效返回 422，来源有变返回 409 和 `detail.changed_ids`。保留草稿，核对新版本后再提交。 |
 | 自动去重边界 | `consolidator` + `merge_into_keep(expected_versions=...)` | 向量相似仅用于寻找候选；正文、来源、标签和元数据均一致才自动合并。事务内复核所有候选版本，期间有修改则取消合并，保留新事实与不同出处 |
 | mem:ID 分层解析 | `memory_store.resolve` + get/update/forget 工具 | 五态：active（含重定向落地）/ merged（链过深）/ archived（可恢复）/ tombstone（gist + redirect_to）/ missing——被合并的旧 id 沿 `merged_into` 链（限 3 跳防环）解析到存活条目，便签与图谱中的 mem:ID 永不失效；变更类操作遇非活跃条目显式引导（防改僵尸） |
 | 谱系审计 | `memory_audit` 表（`actor` 列）+ `list_audit` | 全变更路径（add/update/delete/archive/merge/restore）带触发方归因（tool:*/auto_capture/consolidator/heartbeat_*/task:*/web/planning/reflection*）；出口：get_memory 附最近 5 条事件、`GET /memory/timeline?memory_id={id}`（游标分页）；30 天保留（长期谱系走 metadata merged_from/into） |

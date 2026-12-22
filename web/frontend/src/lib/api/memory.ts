@@ -16,6 +16,7 @@ import type {
   MemoryDocument, MemoryNavigationPage, MemorySource, RecallTestResult,
   MemoryFileInfo, NoteSnapshot,
   MemoryHealth, MemoryIndexSyncResult, MemoryListItem, MemorySearchHit,
+  MergeCandidate, MemoryMergeReceipt,
   ProbeStatus,
   UnifiedTag,
 } from "@/lib/types";
@@ -76,8 +77,11 @@ export const memoryApi = {
       api.get<{ items: MemoryListItem[]; total: number; pages: number }>("/memory/ltm/paginated", {
         params: { page, page_size: pageSize, memory_type: memoryType }, signal, errorFeedback: "local",
       }),
-    merge: (ids: number[], content: string) =>
-      api.post("/memory/ltm/merge", { ids, content }),
+    merge: (selection: MergeCandidate[], content: string) =>
+      api.post<MemoryMergeReceipt>("/memory/ltm/merge", {
+        ids: selection.map(item => item.id), content,
+        expected_versions: Object.fromEntries(selection.map(item => [item.id, item.version])),
+      }, { errorFeedback: "local" }),
     evidence: (id: number, signal: "confirm" | "dispute") =>
       api.post(`/memory/ltm/${id}/evidence`, { signal }),
   },

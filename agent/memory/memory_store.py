@@ -53,6 +53,7 @@ from .store._shared import (
 from .store.cognee_queue import ENTRY_KIND_MEMORY, CogneeSyncQueue
 from .store.connection import MemoryConnectionManager, fetch_count
 from .store.file_index import FileIndexStore
+from .store.merge import MergeConflict, MergeReceipt, MergeRejected, select_merge
 from .store.projection_state import ProjectionStateStore
 from .store.reference_index import ReferenceIndex
 from .store.search import SearchEngine
@@ -1296,83 +1297,37 @@ class MemoryStore(BaseEntity):
         extra_tags: Optional[list[str]] = None,
         expected_versions: Optional[Dict[int, int]] = None,
     ) -> Optional[int]:
-        """合并记忆：keep 原地演进，drop 软标记重定向（importance=0 + merged_into）。
-
-        keep 继承 drop 的标签并集、访问计数与最高重要性；new_content 非空且与
-        现值不同时内容一并演进（语义合并），否则保持原文（高相似对内容等价语义）。
-        drop 不物理删除——importance 置 0 退出全部召回与联想通道（各检索路径
-        均带 importance>0 过滤），metadata 记 merged_into 供 resolve 重定向，
-        随后进入既有归档/物删生命周期。protected（PERMANENT/宪法级）、ENTITY
-        画像与规划条目由系统独占维护，不可作 drop（混入时剔除并继续合并其余）。
-        返回 keep id；keep 不存在或无合法 drop 返回 None。
-        """
-        keep = await self.get(keep_id)
-        if keep is None or keep.id is None:
-            return None
-        from .evidence import is_protected
-
-        if is_protected(keep) or keep.memory_type is MemoryType.ENTITY or keep.source == GOAL_SOURCE:
-            log(f"记忆合并拒绝以系统独占条目 #{keep_id} 为存活方", "DEBUG", tag="记忆")
-            return None
-        drops: list[MemoryEntry] = []
-        for did in dict.fromkeys(drop_ids):
-            if did == keep_id:
-                continue
-            entry = await self.get(did)
-            if entry is None or entry.id is None:
-                continue
-            if is_protected(entry) or entry.memory_type is MemoryType.ENTITY or entry.source == GOAL_SOURCE:
-                log(f"记忆合并跳过系统独占条目 #{did}", "DEBUG", tag="记忆")
-                continue
-            drops.append(entry)
-        if not drops:
-            return None
-
-        from .provenance import merge_metadata
-
-        sources = [keep.metadata, *(d.metadata for d in drops)]
-        lineage: list[dict[str, Any]] = [
-            {key: m[key] for key in ("origins", "sensitivity") if key in m} for m in sources[1:]
-        ]
-        keep.metadata = merge_metadata(keep.metadata, *lineage, metadata or {})
-        if metadata:
-            sources.append(metadata)
-        for key in ("activity_date", "temporal_scope"):
-            if len({str(m.get(key, "")) for m in sources}) > 1:
-                keep.metadata.pop(key, None)
-        keep.tags = list(dict.fromkeys(keep.tags + [t for d in drops for t in d.tags] + (extra_tags or [])))
-        keep.metadata["merged_from"] = list(
-            dict.fromkeys(
-                [i for i in keep.metadata.get("merged_from", []) if isinstance(i, int)]
-                + [d.id for d in drops if d.id is not None]
+        """指定存活记录；自动去重判断过期时放弃本组，保留所有新事实。"""
+        try:
+            receipt = await self.merge_with_receipt(
+                [keep_id, *drop_ids], new_content, keep_id=keep_id, actor=actor, metadata=metadata,
+                extra_tags=extra_tags, expected_versions=expected_versions,
             )
-        )
-        content_changed = bool(new_content) and new_content != keep.content
-        if content_changed:
-            keep.content = str(new_content)
-            keep.embedding = None
+        except (MergeConflict, MergeRejected):
+            return None
+        return receipt.keep_id if receipt else None
 
+    async def merge_with_receipt(
+        self, ids: list[int], content: str | None, *, keep_id: int | None = None, actor: str = "",
+        metadata: dict[str, Any] | None = None, extra_tags: list[str] | None = None,
+        expected_versions: dict[int, int] | None = None,
+    ) -> MergeReceipt | None:
+        """合并为有效分最高或指定的记忆，只返回本次提交的重定向。"""
+        if keep_id is None and not (content and content.strip()):
+            raise MergeRejected("合并内容不能为空")
         db = await self._get_db()
         async with self._tx(db):
-            # 锁定后核对整组判断基线。访问计数和重要性独立于正文版本，取提交时的值。
             await db.execute("BEGIN IMMEDIATE")
-            access_count = 0
-            importance = 0.0
-            for candidate in [keep, *drops]:
-                row = await (await db.execute(
-                    "SELECT version, access_count, importance FROM memories WHERE id=? "
-                    "AND importance>0 AND json_extract(metadata_json,'$.merged_into') IS NULL", (candidate.id,),
-                )).fetchone()
-                expected = (expected_versions or {}).get(candidate.id or 0, candidate.version)
-                if row is None or int(row["version"]) != expected:
-                    return None
-                access_count += int(row["access_count"])
-                importance = max(importance, float(row["importance"]))
-            keep.access_count, keep.importance = access_count, importance
+            plan = await select_merge(db, ids, keep_id=keep_id, expected_versions=expected_versions)
+            if plan is None:
+                return None
+            plan.combine(content.strip() if content else None, metadata, extra_tags)
+            keep, drops = plan.keep, plan.drops
+            assert keep.id is not None
             await db.execute(
                 "UPDATE memories SET content=?, importance=?, metadata_json=?, tags_json=?, "
                 "access_count=?, version=version+1"
-                + (", embedding_blob=NULL" if content_changed else "")
+                + (", embedding_blob=NULL" if plan.content_changed else "")
                 + " WHERE id=?",
                 (
                     keep.content,
@@ -1383,14 +1338,14 @@ class MemoryStore(BaseEntity):
                     keep.id,
                 ),
             )
-            if content_changed:
+            if plan.content_changed:
                 await self._conn.vec_upsert_memory(db, keep.id, None)
             await self._conn.fts_upsert_memory(db, keep.id, keep.content)
             await self._record_audit(
                 db,
                 keep.id,
                 "merge",
-                f"吸收 {[d.id for d in drops]}" + ("，内容合成演进" if content_changed else ""),
+                f"吸收 {[d.id for d in drops]}" + ("，内容合成演进" if plan.content_changed else ""),
                 actor=actor,
             )
             await self._cognee.enqueue_sync(
@@ -1400,7 +1355,8 @@ class MemoryStore(BaseEntity):
                 entry_projection_payload(keep, keep.id),
             )
             for d in drops:
-                drop_id = d.id or 0
+                drop_id = d.id
+                assert drop_id is not None
                 d.metadata["merged_into"] = keep.id
                 await db.execute(
                     "UPDATE memories SET importance=0, metadata_json=?, version=version+1 WHERE id=?",
@@ -1415,8 +1371,9 @@ class MemoryStore(BaseEntity):
                 )
                 # drop 退出 cognee 检索面：其内容已由 keep 的投影承载
                 await self._cognee.enqueue_sync(db, drop_id, "delete")
-        log(f"🔗 记忆合并: {[d.id for d in drops]} → keep id={keep.id}", tag="思维")
-        return keep.id
+        receipt = MergeReceipt(keep.id, tuple(d.id for d in drops if d.id is not None))
+        log(f"记忆合并: {receipt.merged_from} → #{receipt.keep_id}", tag="思维")
+        return receipt
 
     async def resolve(self, memory_id: int, *, with_embedding: bool = True) -> Dict[str, Any]:
         """mem:ID 分层解析：active / merged / archived / tombstone / missing。
@@ -1883,12 +1840,12 @@ class MemoryStore(BaseEntity):
         total = await self.count(memory_type)
         offset = (max(1, page) - 1) * page_size
 
-        sql = f"SELECT {_MEM_COLUMNS} FROM memories WHERE 1=1"
+        sql = f"SELECT {_MEM_COLUMNS_NO_EMB} FROM memories WHERE 1=1"
         params: list[Any] = []
         if memory_type:
             sql += " AND type=?"
             params.append(memory_type.value)
-        sql += " ORDER BY ts_ns DESC LIMIT ? OFFSET ?"
+        sql += " ORDER BY ts_ns DESC, id DESC LIMIT ? OFFSET ?"
         params.extend([page_size, offset])
 
         cursor = await db.execute(sql, params)
@@ -1896,7 +1853,7 @@ class MemoryStore(BaseEntity):
 
         items = []
         for r in rows:
-            entry = row_to_entry(r)
+            entry = row_to_entry(r, with_embedding=False)
             items.append(
                 {
                     "id": entry.id,
@@ -1908,6 +1865,7 @@ class MemoryStore(BaseEntity):
                     "tags": entry.tags,
                     "access_count": entry.access_count,
                     "version": entry.version,
+                    "merge_blocked": entry.merge_blocked,
                 }
             )
 
@@ -1930,40 +1888,13 @@ class MemoryStore(BaseEntity):
         metadata: Optional[Dict[str, Any]] = None,
         extra_tags: Optional[list[str]] = None,
     ) -> int:
-        """将多条记忆合并为一条：有效分最高者原地演进为合并文本，其余软标记并入。
-
-        合并不消灭 id：keep 保留原 id 与全部外部指针（便签 mem:ID / 图谱溯源），
-        drop 的 mem:ID 经 resolve 重定向到 keep。返回 keep id；
-        可合并条目不足两条或无合法 drop 返回 0。
-        """
+        """按有效分选择存活记录，返回其 ID；可合并条目不足两条时返回 0。"""
         if not ids or not merged_content.strip():
             return 0
-        from .evidence import is_protected
-
-        mergeable: list[MemoryEntry] = []
-        for i in dict.fromkeys(ids):
-            entry = await self.get(i)
-            if (
-                entry is not None
-                and entry.id is not None
-                and not is_protected(entry)
-                and entry.memory_type is not MemoryType.ENTITY
-                and entry.source != GOAL_SOURCE
-            ):
-                mergeable.append(entry)
-        if len(mergeable) < 2:
-            return 0
-        keep = max(mergeable, key=lambda e: self.compute_effective_score(e))
-        drop_ids = [e.id for e in mergeable if e.id != keep.id and e.id is not None]
-        result = await self.merge_into_keep(
-            keep.id or 0,
-            drop_ids,
-            new_content=merged_content.strip(),
-            actor=actor,
-            metadata=metadata,
-            extra_tags=extra_tags,
+        receipt = await self.merge_with_receipt(
+            ids, merged_content, actor=actor, metadata=metadata, extra_tags=extra_tags,
         )
-        return result or 0
+        return receipt.keep_id if receipt else 0
 
     async def cleanup_low_importance(self, threshold: float = 0.05, max_age_hours: float = 24 * 90) -> int:
         """清理极低重要性老记忆：移入归档（软删除，可 restore），而非物理删除。

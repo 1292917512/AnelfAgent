@@ -1,6 +1,8 @@
 import { Select } from "@/components/ui/Select";
 import { Button } from "@/components/ui/Button";
-import { useCallback, useState } from "react";
+import { useState } from "react";
+import { MemoryMergePanel } from "./MemoryMergePanel";
+import { useMemoryMerge } from "./useMemoryMerge";
 import { useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -45,9 +47,6 @@ function MemoryList() {
   const [newContent, setNewContent] = useState("");
   const [newType, setNewType] = useState("semantic");
   const [newImportance, setNewImportance] = useState(0.5);
-  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
-  const [mergeContent, setMergeContent] = useState("");
-  const [showMerge, setShowMerge] = useState(false);
   const list = useQuery({
     queryKey: ["ltmPaginated", page, memType],
     queryFn: ({ signal }) => memoryApi.ltm.paginated(page, LTM_PAGE_SIZE, memType, signal).then(r => r.data),
@@ -78,6 +77,7 @@ function MemoryList() {
       queryClient.invalidateQueries({ queryKey: [key] });
     }
   };
+  const merge = useMemoryMerge(refresh);
   const readForEdit = useMutation({
     mutationFn: (id: number) => memoryApi.ltm.get(id).then(r => r.data),
     onSuccess: record => setEditing(record),
@@ -86,11 +86,7 @@ function MemoryList() {
     mutationFn: ({ id, version }: { id: number; version: number }) => memoryApi.ltm.delete(id, version),
     onSuccess: (_, { id }) => {
       if (editing?.id === id) setEditing(undefined);
-      setSelectedIds(previous => {
-        const next = new Set(previous);
-        next.delete(id);
-        return next;
-      });
+      merge.remove(id);
       return queryClient.invalidateQueries({ queryKey: ["goals"] });
     },
     onSettled: refresh,
@@ -104,26 +100,14 @@ function MemoryList() {
     mutationFn: () => memoryApi.ltm.create(newContent, newType, newImportance),
     onSuccess: () => { refresh(); setShowCreate(false); setNewContent(""); },
   });
-  const mergeMutation = useMutation({
-    mutationFn: () => memoryApi.ltm.merge(Array.from(selectedIds), mergeContent),
-    onSuccess: () => { refresh(); setSelectedIds(new Set()); setShowMerge(false); setMergeContent(""); },
-  });
   const evidenceMutation = useMutation({
     mutationFn: ({ id, signal }: { id: number; signal: "confirm" | "dispute" }) =>
       memoryApi.ltm.evidence(id, signal).then((r) => r.data),
     onSuccess: refresh,
   });
 
-  const toggleSelect = useCallback((id: number) => {
-    setSelectedIds(previous => {
-      const next = new Set(previous);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
   const busy = readForEdit.isPending || updateMutation.isPending || deleteMutation.isPending
-    || mergeMutation.isPending || evidenceMutation.isPending;
+    || merge.pending || evidenceMutation.isPending;
   const subtitle = isSearching
     ? [t("searchResults"), search.data?.length].filter(value => value != null).join(" · ")
     : list.data ? `${t("totalMemories", { count: list.data.total })} · ${page}/${totalPages}` : undefined;
@@ -136,9 +120,9 @@ function MemoryList() {
           <option value="">{t("allTypes")}</option>
           {memoryTypes.map(type => <option key={type} value={type}>{t(type)}</option>)}
         </Select>
-        {selectedIds.size >= 2 && (
-          <Button size="sm" onClick={() => setShowMerge(true)}>
-            <Merge size={14} /> {t("mergeSelected")} ({selectedIds.size})
+        {(merge.selected.size >= 2 || merge.content) && (
+          <Button size="sm" disabled={busy} onClick={() => merge.setOpen(true)}>
+            <Merge size={14} /> {t("mergeSelected")} ({merge.selected.size})
           </Button>
         )}
         <Button size="sm" variant="primary" onClick={() => setShowCreate(!showCreate)}>
@@ -148,18 +132,7 @@ function MemoryList() {
         <MemorySearch query={query} onSearch={setQuery} />
         {query && <p role="status" className="mb-3 truncate text-xs text-muted" title={query}>{t("searchAll")} · {query}</p>}
 
-        {showMerge && selectedIds.size >= 2 && (
-          <div className="mb-4 p-3 rounded-md bg-elevated border border-[var(--ok)] space-y-2">
-            <p className="text-xs text-muted">{t("mergePrompt", { count: selectedIds.size })} (ID: {Array.from(selectedIds).join(", ")})</p>
-            <textarea value={mergeContent} onChange={(e) => setMergeContent(e.target.value)} rows={3} placeholder={t("mergeInputPlaceholder")}
-              className="w-full bg-card border border-input rounded-md px-3 py-2 text-sm text-foreground outline-none focus:border-ring resize-y" />
-            <div className="flex justify-end gap-2">
-              <Button size="sm" variant="ghost" onClick={() => setShowMerge(false)}>{t("common:cancel")}</Button>
-              <Button size="sm" variant="primary" onClick={() => mergeMutation.mutate()}
-                disabled={busy || !mergeContent.trim()}>{t("common:merge")}</Button>
-            </div>
-          </div>
-        )}
+        {merge.open && <MemoryMergePanel merge={merge} busy={busy} />}
 
         {showCreate && (
           <div className="mb-4 p-3 rounded-md bg-elevated border border-accent space-y-2">
@@ -193,7 +166,7 @@ function MemoryList() {
             const localId = !isSearching || item.source === "memory" ? memoryRecordId(item.id) : undefined;
             const id = Number(localId);
             return <MemoryRow key={`${item.source}:${item.id}`} item={item} localId={localId}
-              selected={selectedIds.has(id)} onSelect={toggleSelect} busy={busy}
+              selected={merge.selected.has(id)} onSelect={merge.toggle} busy={busy}
               editing={editing?.id === id ? editing : undefined}
               onEdit={readForEdit.mutate} onDraft={setEditing} onSave={updateMutation.mutate}
               onDelete={deleteMutation.mutate} onEvidence={evidenceMutation.mutate} />;

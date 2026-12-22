@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Awaitable, Iterator
-from typing import Any, Callable, Dict, List, Optional
+from typing import Annotated, Any, Callable, Dict, List, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, File, HTTPException, Path, Query, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, PositiveInt, StrictInt
 from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse
 
@@ -322,14 +322,25 @@ async def apply_ltm_evidence(mem_id: int, req: EvidenceLTMRequest) -> Dict[str, 
 
 
 class MergeLTMRequest(BaseModel):
-    ids: list[int]
+    ids: list[Annotated[StrictInt, Field(gt=0, le=2**63-1)]] = Field(min_length=2)
     content: str
+    expected_versions: dict[PositiveInt, Annotated[StrictInt, Field(gt=0)]] | None = None
 
 
 @router.post("/ltm/merge")
-@_runtime_fallback(_FALLBACK_ERROR)
 async def merge_ltm(req: MergeLTMRequest) -> Dict[str, Any]:
-    return await _mem_svc.merge_ltm(req.ids, req.content)
+    from services.memory import MergeConflict, MergeRejected
+
+    if req.expected_versions is None:
+        raise HTTPException(428, "请刷新页面，按所选记忆的版本提交")
+    try:
+        return await _mem_svc.merge_ltm(req.ids, req.content, req.expected_versions)
+    except MergeConflict as exc:
+        raise HTTPException(409, {"message": str(exc), "changed_ids": exc.changed_ids}) from exc
+    except MergeRejected as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 async def _delete_result(operation: Awaitable[bool]) -> Dict[str, bool]:

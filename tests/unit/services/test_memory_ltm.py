@@ -11,6 +11,46 @@ from agent.memory.memory_types import MemoryEntry, MemoryType
 from web.routers.memory import router
 
 
+async def test_merge_commits_exact_selection_or_preserves_every_source(store: MemoryStore, monkeypatch) -> None:
+    runtime = SimpleNamespace(memory_store=store, embedder=None)
+    monkeypatch.setattr("services.memory.require_runtime", lambda: runtime)
+    first = await store.add(MemoryEntry(content="项目周五交付", memory_type=MemoryType.SEMANTIC, importance=0.9))
+    other = await store.add(MemoryEntry(content="项目采用蓝色封面", memory_type=MemoryType.SEMANTIC, importance=0.3))
+    fixed = await store.add(MemoryEntry(content="不可覆盖", memory_type=MemoryType.PERMANENT))
+    protected = await store.add(MemoryEntry(content="保留原文", memory_type=MemoryType.SEMANTIC,
+                                            metadata={"protected": True}))
+    app = FastAPI()
+    app.include_router(router)
+    async with AsyncClient(transport=ASGITransport(app), base_url="http://test") as http:
+        endpoint = "/memory/ltm/merge"
+        messages = (await http.get("/memory/ltm/paginated")).json()["items"]
+        versions = {m["id"]: m["version"] for m in messages}
+        assert {m["id"] for m in messages if m.get("merge_blocked")} == {protected, fixed}
+        selection = [first, other]
+        body = {"ids": selection, "content": "周五交付蓝色封面"}
+        assert (await http.post(endpoint, json=body)).status_code == 428
+        body["expected_versions"] = {i: versions[i] for i in selection}
+        for invalid in ({"content": "  "}, {"ids": [first, first]}, {"expected_versions": {first: versions[first]}},
+                        {"ids": [*selection, fixed, protected], "expected_versions": versions}):
+            assert (await http.post(endpoint, json={**body, **invalid})).status_code == 422
+        edited = await store.get(first)
+        edited.content = "项目改为下周一交付"
+        assert await store.update(edited, expected_version=versions[first])
+        before = {i: await store.get(i) for i in versions}
+        conflict = await http.post(endpoint, json=body)
+        assert conflict.status_code == 409 and conflict.json()["detail"]["changed_ids"] == [first]
+        assert {i: await store.get(i) for i in versions} == before
+        body["expected_versions"][first] = before[first].version
+        body["content"] = "下周一交付蓝色封面"
+        merged = await http.post(endpoint, json=body)
+        assert merged.json() == {"ok": True, "keep_id": first, "merged_from": [other]}
+        assert (await store.get(first)).content == body["content"]
+        assert (await store.get(other)).metadata["merged_into"] == first
+        assert (await http.post(endpoint, json=body)).status_code == 409
+        runtime.memory_store = None
+        assert (await http.post(endpoint, json=body)).status_code == 503
+
+
 async def test_ltm_detail_serializes_entry_and_preserves_read_only_contract(store: MemoryStore, monkeypatch) -> None:
     monkeypatch.setattr("services.memory.require_runtime", lambda: SimpleNamespace(memory_store=store))
     mid = await store.add(MemoryEntry(
