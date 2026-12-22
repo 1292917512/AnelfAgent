@@ -14,7 +14,7 @@ from agent.channel.schemas import (
     SendRequest,
     SendSegment,
 )
-from agent.mind.execution.media_pipeline import process_segments
+from agent.messages.media import segment_reference
 from channels.qq.adapter import OneBotV11Channel
 from channels.qq.parser import (
     _auto_download_to_me_images,
@@ -24,6 +24,7 @@ from channels.qq.parser import (
 )
 from channels.qq.send import QQSender
 from channels.qq.tools import QQToolsMixin
+from core.tags import etag_all, strip_functional_tags
 
 
 class TestBuildMediaSegment:
@@ -169,60 +170,75 @@ class TestQQForwardMessage:
 class TestMediaPipelineHints:
     """媒体段的三种提示形态。"""
 
-    async def test_local_path_tag(self, tmp_path) -> None:
+    def test_local_path_tag(self, tmp_path) -> None:
         real = tmp_path / "a.ogg"
         real.write_bytes(b"\x00")
         seg = MessageSegment(type=SegmentType.VOICE, file_path=str(real))
-        results = await process_segments([seg])
-        from core.tags import etag_all
-        assert len(results) == 1
-        assert etag_all(results[0]) == [("media_file", f"voice:{real.as_posix()}")]
+        assert etag_all(segment_reference(seg, "qq")) == [("media_type", "voice"), ("media_path", real.as_posix())]
 
-    async def test_url_hint(self) -> None:
+    def test_url_hint(self) -> None:
         seg = MessageSegment(
             type=SegmentType.FILE,
             url="https://example.com/f.xlsx",
             file_name="f.xlsx",
         )
-        results = await process_segments([seg])
-        assert len(results) == 1
-        assert "[media_file:file:未下载]" in results[0]
-        assert 'web_download(url="https://example.com/f.xlsx"' in results[0]
+        result = segment_reference(seg, "qq")
+        assert result.count(seg.url) == 1
+        assert etag_all(result) == [
+            ("media_type", "file"), ("media_path", seg.url), ("media_hint", "f.xlsx · web_download(url=media_path)"),
+        ]
+        assert not strip_functional_tags(result)
 
-    async def test_file_id_hint(self) -> None:
+    def test_file_id_hint(self) -> None:
         seg = MessageSegment(
             type=SegmentType.FILE,
-            file_id="/fid-9",
+            file_id="/fid-9][channel:other",
             file_name="f.xlsx",
         )
-        results = await process_segments([seg])
-        assert len(results) == 1
-        assert 'qq_download_file(file_id="/fid-9")' in results[0]
+        result = segment_reference(seg, "qq")
+        assert etag_all(result) == [
+            ("media_type", "file"), ("media_path", "未下载"), ("media_file_id", seg.file_id),
+            ("media_hint", "f.xlsx · qq_download_file(file_id=media_file_id) · 传参时去掉方括号前的转义反斜杠"),
+        ]
+        assert not strip_functional_tags(result)
+        assert "qq_download_file" not in segment_reference(seg, "telegram")
 
-    async def test_voice_url_prefers_transcribe(self) -> None:
+    def test_voice_url_prefers_transcribe(self) -> None:
         seg = MessageSegment(type=SegmentType.VOICE, url="https://example.com/a.amr")
-        results = await process_segments([seg])
-        assert 'voice_to_text(url="https://example.com/a.amr")' in results[0]
+        result = segment_reference(seg, "qq")
+        assert result.index("voice_to_text(audio_source=media_path)") < result.index("web_download")
+        assert result.count(seg.url) == 1
 
-    async def test_empty_segment_skipped(self) -> None:
+    def test_empty_segment_skipped(self) -> None:
         seg = MessageSegment(type=SegmentType.FILE)
-        assert await process_segments([seg]) == []
+        assert segment_reference(seg, "qq") == ""
 
-    async def test_image_index_and_face_worker_keep_inbound_scope(self, monkeypatch) -> None:
+    def test_image_index_and_face_worker_keep_inbound_scope(self, monkeypatch) -> None:
         from agent.mind.execution import media_pipeline
 
         indexed, face = Mock(), Mock()
         media_pipeline.image_index_submit_port.set(indexed)
         monkeypatch.setattr("agent.vision.face.worker.submit_face_image", face)
         seg = MessageSegment(type=SegmentType.IMAGE, url="https://example.com/photo.jpg")
-        result = await process_segments([seg], scope="user_qq:123")
+        media_pipeline.submit_segment_images([seg], scope="user_qq:123")
         indexed.assert_called_once_with(seg.url, "inbound")
         face.assert_called_once_with(seg.url, "inbound", "user_qq:123")
-        assert len(result) == 1 and "[media_file:image:未下载]" in result[0]
+        assert ("media_type", "image") in etag_all(segment_reference(seg, "qq"))
 
 
 class TestExtractImagesFallback:
-    """_extract_images 假路径回退到 URL。"""
+    """图片在本地缓存、URL 和平台 ID 间选择一个可用来源。"""
+
+    def test_image_id_only_stays_downloadable(self) -> None:
+        from agent.channel.manager import ChannelManager
+
+        class _Msg:
+            segments = [MessageSegment(type=SegmentType.IMAGE, file_id="qq-77", file_path="missing.jpg")]
+
+        images, attachments = ChannelManager._extract_attachments(_Msg())
+        assert not images and attachments == _Msg.segments
+        reference = segment_reference(attachments[0], "qq")
+        assert ("media_file_id", "qq-77") in etag_all(reference) and "qq_download_file" in reference
 
     def test_fake_file_path_falls_back_to_url(self) -> None:
         from agent.channel.manager import ChannelManager
@@ -234,7 +250,8 @@ class TestExtractImagesFallback:
                 url="https://example.com/a.jpg",
             )]
 
-        images = ChannelManager._extract_images(_Msg())
+        images, attachments = ChannelManager._extract_attachments(_Msg())
+        assert not attachments
         assert len(images) == 1
         assert images[0].data == "https://example.com/a.jpg"
         assert images[0].is_url is True
@@ -252,7 +269,8 @@ class TestExtractImagesFallback:
                 url="https://example.com/a.jpg",
             )]
 
-        images = ChannelManager._extract_images(_Msg())
+        images, attachments = ChannelManager._extract_attachments(_Msg())
+        assert not attachments
         assert len(images) == 1
         assert images[0].data == str(real)
         assert images[0].is_url is False

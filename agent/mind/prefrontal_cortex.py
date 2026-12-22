@@ -38,12 +38,19 @@ from core.log import log
 from core.tags import etag_all
 
 if TYPE_CHECKING:
+    from agent.channel.schemas import MessageSegment
     from agent.mind.tool_assembly import ToolAssembly
     from agent.storage.data_center import ConversationData
     from agent.storage.sqlite_backend import SqliteBackend
 
 
 _PREVIEW_TAG_RE = re.compile(r"\[[^\]]*\]")
+
+
+@dataclass(slots=True)
+class _Attachments:
+    images: list[ImageContent]
+    segments: list[MessageSegment]
 
 
 @dataclass
@@ -93,9 +100,7 @@ class PrefrontalCortex:
         self.pending_user: UniqueQueue[str] = UniqueQueue()
         self.pending_group: UniqueQueue[str] = UniqueQueue()
         self.pending_analysis: UniqueQueue[tuple[Union[int, str], Union[int, str], str]] = UniqueQueue()
-        # 按 scope 分桶的待处理媒体（跨频道并行不串台）
-        self._pending_images: dict[str, dict[int, list[ImageContent]]] = {}
-        self._pending_media: dict[str, dict[int, list]] = {}
+        self._attachments: dict[str, dict[int, _Attachments]] = {}
 
         # scope → 最新消息信号（预览 / adapter 路由 / to_me / 消息类别）/ 未读计数
         self._pending_signals: dict[str, PendingSignal] = {}
@@ -398,10 +403,11 @@ class PrefrontalCortex:
         if anything.scope_type != "group" or bool(getattr(anything, "to_me", False)):
             self.message_revision += 1
         scope = anything.entity_scope
-        if anything.images and anything._conversation_row_id:
-            self._pending_images.setdefault(scope, {})[anything._conversation_row_id] = list(anything.images)
-        if hasattr(anything, "media_segments") and anything.media_segments:
-            self._pending_media.setdefault(scope, {}).setdefault(anything._conversation_row_id, []).extend(anything.media_segments)
+        row_id = anything._conversation_row_id
+        if row_id and (anything.images or anything.media_segments):
+            self._attachments.setdefault(scope, {})[row_id] = _Attachments(
+                list(anything.images), list(anything.media_segments),
+            )
 
         message_kind = anything.message_kind or "chat"
         signal = self._pending_signals.get(scope) or PendingSignal()
@@ -539,15 +545,13 @@ class PrefrontalCortex:
         if db is not None:
             from core.activity import current_activity_id
             await db.acknowledge_inputs(scope, row_ids, turn_id=current_activity_id.get(), delivered=row_ids)
+        self._release_attachments(scope, row_ids)
 
     def discard_input(self, scope: str, row_id: int) -> None:
         """仅移除明确撤销的来信及其附件。"""
-        self.consume_scope_task(scope, row_ids=frozenset({row_id}))
-        for bucket in (self._pending_images, self._pending_media):
-            if scope in bucket:
-                bucket[scope].pop(row_id, None)
-                if not bucket[scope]:
-                    del bucket[scope]
+        row_ids = frozenset({row_id})
+        self.consume_scope_task(scope, row_ids=row_ids)
+        self._release_attachments(scope, row_ids)
         snapshot = next((snap for snap in self.channel_snapshots.values() if scope in snap.active_scopes), None)
         if snapshot and snapshot.active_scopes[scope].last_row_id == row_id:
             snapshot.active_scopes.pop(scope, None)
@@ -717,23 +721,24 @@ class PrefrontalCortex:
     # 媒体收集
     # ==================================================================
 
-    @contextmanager
-    def collect_images(self, scope: str, *, through_id: int) -> Iterator[dict[int, list[ImageContent]]]:
-        """取本次快照覆盖的图片；成功并入后消费，准备中断或加载失败时保留。"""
-        pending = self._pending_images.get(scope, {})
-        ready = {row_id: images for row_id, images in pending.items() if row_id <= through_id}
-        yield ready
-        for row_id in ready:
-            pending.pop(row_id, None)
-        if not pending and self._pending_images.get(scope) is pending:
-            del self._pending_images[scope]
+    def _release_attachments(self, scope: str, row_ids: frozenset[int]) -> None:
+        pending = self._attachments.get(scope)
+        if pending:
+            for row_id in row_ids:
+                pending.pop(row_id, None)
+            if not pending:
+                del self._attachments[scope]
 
-    def collect_media(self, scope: str = "", *, through_id: int | None = None) -> list:
-        """收集并清空指定 scope 的待处理媒体片段（无 scope 时取默认桶）。"""
-        key = scope or "_default"
-        bucket = self._pending_media.get(key, {})
-        ready = [rid for rid in bucket if through_id is None or rid <= through_id]
-        parts = [part for rid in ready for part in bucket.pop(rid)]
-        if not bucket:
-            self._pending_media.pop(key, None)
-        return parts
+    @contextmanager
+    def collect_attachments(
+        self, scope: str, *, row_ids: frozenset[int],
+    ) -> Iterator[tuple[dict[int, list[ImageContent]], list[MessageSegment]]]:
+        """只消费成功并入当前快照的附件；准备失败时整批保留。"""
+        pending = self._attachments.get(scope, {})
+        ready = {key: item for key, item in pending.items() if key in row_ids}
+        yield (
+            {key: item.images for key, item in ready.items() if item.images},
+            [segment for item in ready.values() for segment in item.segments],
+        )
+        if ready:
+            self._release_attachments(scope, frozenset(ready))

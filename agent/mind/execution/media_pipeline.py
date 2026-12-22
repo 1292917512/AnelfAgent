@@ -1,94 +1,67 @@
-"""Convert media segments to path-based tags.
+"""按原始消息行装配图片与媒体工具。
 
-Media files are referenced by local path when available; otherwise the
-tag carries the remote URL or platform file_id plus a download hint, so
-AI can fetch the file on demand (web_download / qq_download_file) and
-then process it with tools (recognize_image, voice_to_text, read_file, etc.).
-
-Model input: local paths and download hints use the shared tag codec.
-Token impact: forward slashes avoid redundant Windows path escapes.
-Cache impact: media tags remain in appended messages, outside the stable prefix.
+模型可见：首轮与插话共用发送者自己的附件引用，视觉模型同时收到对应原图。
+Token 影响：省去重复的媒体系统消息，不为附件单独发起模型请求。
+缓存影响：仅处理当前新增输入，已发送的前缀不变。
 """
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
-from typing import TYPE_CHECKING, Callable, List, Sequence
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
+from agent.messages.media import segment_source
+from agent.mind.execution.vision import apply_vision
+from core.config import get_config_bool
 from core.latebind import LateBinding
 from core.log import log
 
 if TYPE_CHECKING:
     from agent.channel.schemas import MessageSegment
+    from agent.llm.types import ImageContent
+    from agent.messages import Everything
+    from agent.mind.mind import Mind
 
-#: 图片索引投递函数端口（agent → entities 跨层桥，wiring 以
-#: entities.sticker.worker.submit_image 施绑；未施绑时跳过索引投递）
+
 image_index_submit_port: LateBinding[Callable[[str, str], None]] = LateBinding(
     "mind.image_index_submit",
 )
 
 
-async def process_segments(segments: Sequence[MessageSegment], scope: str = "") -> List[str]:
-    """Convert media segments to tag strings for LLM context.
-
-    Returns list of strings like '[media_file:voice:workspace/uploads/voice/xxx.ogg]'.
-    Segments without a local file emit a download hint instead of a fake path.
-    ``scope`` 是当前会话 entity_scope，透传给人脸 worker 作 face_scope 打标依据。
-    """
-    from core.tags import tag_label
-
-    results: List[str] = []
-    for seg in segments:
-        seg_type = seg.type.value if hasattr(seg.type, "value") else str(seg.type)
-        file_path = getattr(seg, "file_path", "") or ""
-        url = getattr(seg, "url", "") or ""
-        file_id = getattr(seg, "file_id", "") or ""
-        file_name = getattr(seg, "file_name", "") or ""
-
-        # 图片索引失败不影响消息管线，远端 URL 由 worker 按需下载。
-        if seg_type == "image":
-            try:
-                from core.config import get_config_bool
-                if get_config_bool("image_index_enabled", True) and image_index_submit_port.bound:
-                    candidate = file_path if file_path and os.path.isfile(file_path) else url
-                    if candidate:
-                        image_index_submit_port.get()(candidate, "inbound")
-            except Exception:
-                log("process_segments 异常已忽略", "DEBUG")
-
-            # 人脸 worker 接收会话归属，识别失败不影响入站处理。
-            try:
-                from agent.vision.face.worker import submit_face_image
-                candidate = file_path if file_path and os.path.isfile(file_path) else url
-                if candidate:
-                    submit_face_image(candidate, "inbound", scope or "")
-            except Exception:
-                log("人脸识别投递异常已忽略", "DEBUG")
-
-        if file_path and os.path.isfile(file_path):
-            tag_text = tag_label("media_file", f"{seg_type}:{Path(file_path).as_posix()}")
-            results.append(tag_text)
-            log(f"media tag: [{seg_type}] {file_path}", "DEBUG", tag="媒体")
+def submit_segment_images(segments: Sequence[MessageSegment], scope: str) -> None:
+    """图片段沿用会话归属投递给索引和人脸 worker，单个服务失败不影响回复。"""
+    for segment in segments:
+        if segment.type != "image" or not (source := segment_source(segment)):
             continue
+        try:
+            if image_index_submit_port.bound and get_config_bool("image_index_enabled", True):
+                image_index_submit_port.get()(source, "inbound")
+        except Exception as exc:
+            log(f"图片索引投递失败: {exc}", "DEBUG")
+        try:
+            from agent.vision.face.worker import submit_face_image
 
-        if not url and not file_id:
-            continue
+            submit_face_image(source, "inbound", scope)
+        except Exception as exc:
+            log(f"人脸识别投递失败: {exc}", "DEBUG")
 
-        name_part = f" 文件名: {file_name}" if file_name else ""
-        if url.startswith(("http://", "https://")):
-            dl = f'web_download(url="{url}"' + (
-                f', filename="{file_name}"' if file_name else "") + ")"
-            if seg_type in ("voice", "audio"):
-                hint = f'识别: voice_to_text(url="{url}")（留存入音源库加 ingest=true） 或下载: {dl}'
-            else:
-                hint = f"下载: {dl}"
-        else:
-            hint = f'下载: qq_download_file(file_id="{file_id}")'
-        tag_text = (
-            f"{tag_label('media_file', f'{seg_type}:未下载')}{name_part} | {hint}"
-        )
-        results.append(tag_text)
-        log(f"media tag: [{seg_type}] 未下载 ({file_name or file_id or url})", "DEBUG", tag="媒体")
 
-    return results
+async def prepare_inbound_media(
+    mind: Mind, messages: list[dict], *, scope: str, adapter_key: str, row_ids: frozenset[int],
+    active_tools: list[dict] | None = None, existing_messages: Sequence[dict] = (),
+    direct: tuple[Everything, list[ImageContent]] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """按本次快照刷新工具，普通文本插话复用在用的工具集。"""
+    with mind.pfc.collect_attachments(scope, row_ids=row_ids) as (images, segments):
+        if images or segments or direct:
+            mind.tool_assembly.activate_media_tools(direct[1] if direct else images, segments)
+            active_tools = None
+        if active_tools is None:
+            active_tools = await mind.tool_assembly.get_active_tool_schemas(adapter_key, scope=scope)
+        if images or direct:
+            messages = await apply_vision(
+                mind, messages, images, existing_messages=existing_messages, direct=direct,
+            )
+        if segments:
+            submit_segment_images(segments, scope)
+        return active_tools, messages

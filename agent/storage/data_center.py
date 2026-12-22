@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Optional, Union
 
 from agent.messages import EntityData, Everything, build_entity_scope, build_scope_id
+from agent.messages.media import media_reference, segment_reference
 from agent.storage.sqlite_backend import SqliteBackend
 from agent.storage.storage_router import StorageDomain, StorageRouter
 from agent.storage.work_history import WorkReceipt
@@ -419,34 +420,11 @@ class ConversationData:
         role = str(msg.get("role", "user"))
         content = str(msg.get("content", ""))
 
-        # 将媒体文件路径以标签形式追加到 content 中
-        # 使用 [media_type:xxx][media_path:yyy] 格式，避免路径中的冒号造成解析问题
-        media_lines: list[str] = []
-
-        # 图片
-        if anything.images:
-            for img in anything.images:
-                path = img.data
-                if path:
-                    media_lines.append(f"[media_type:image][media_path:{path}]")
-
-        # 其他媒体（语音、音频、视频、文件）
-        if hasattr(anything, "media_segments") and anything.media_segments:
-            for seg in anything.media_segments:
-                seg_type = getattr(seg, "type", None)
-                file_path = getattr(seg, "file_path", "") or getattr(seg, "url", "")
-                file_id = getattr(seg, "file_id", "")
-                if seg_type and (file_path or file_id):
-                    type_name = seg_type.value if hasattr(seg_type, "value") else str(seg_type)
-                    line = f"[media_type:{type_name}]"
-                    if file_path:
-                        line += f"[media_path:{file_path}]"
-                    else:
-                        line += "[media_path:未下载]"
-                    if file_id:
-                        line += f"[media_file_id:{file_id}]"
-                    media_lines.append(line)
-
+        media_lines = [media_reference("image", img.data) for img in anything.images if img.data]
+        media_lines.extend(
+            line for segment in anything.media_segments
+            if (line := segment_reference(segment, anything.adapter_key))
+        )
         if media_lines:
             content = content + "\n" + "\n".join(media_lines)
 

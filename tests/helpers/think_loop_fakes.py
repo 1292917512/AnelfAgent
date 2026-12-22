@@ -86,11 +86,8 @@ class FakePFC:
     def consume_scope_task(self, scope, *, through_ts=None, row_ids=None) -> bool:
         return True
 
-    def collect_images(self, scope: str, *, through_id: int) -> nullcontext[dict]:
-        return nullcontext({})
-
-    def collect_media(self, scope: str = "", *, through_id: int | None = None) -> list:
-        return []
+    def collect_attachments(self, scope: str, *, row_ids: frozenset[int]) -> nullcontext[tuple[dict, list]]:
+        return nullcontext(({}, []))
 
 class FakeToolAssembly:
     """活跃工具目录与更新版本替身。"""

@@ -109,7 +109,7 @@ def strip_message_meta_tags(text: str) -> str:
 
 # 功能性标签（媒体/交互/生成请求）：富媒体频道由独立结构携带，纯文本界面整段剥离
 _FUNC_TAG_NAMES = (
-    "media_file", "media_type", "media_path", "media_file_id",
+    "media_file", "media_type", "media_path", "media_file_id", "media_hint",
     "json_card", "tts", "video_gen", "at_uid", "forward",
 )
 
@@ -262,6 +262,9 @@ media_path_tag = Tag(
 media_file_id_tag = Tag(
     tag_name="media_file_id",
     tag_name_desc="平台文件 ID，可据此按需下载到本地后再分析",
+)
+media_hint_tag = Tag(
+    tag_name="media_hint", tag_name_desc="当前附件的文件名与可用工具参数提示", visible_to_llm=False,
 )
 
 # 附件引用标签（用户拖入对话的工作区/项目文件与目录锚点）

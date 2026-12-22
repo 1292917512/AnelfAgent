@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, Optional, Type
+from typing import TYPE_CHECKING, Any, Dict, Optional, Type
 
 from core.entity import BaseEntity, EntityRegistry, EntityType
 from core.log import log
@@ -15,6 +15,11 @@ from core.tags import strip_message_meta_tags
 
 from .base import BaseChannel, ChannelStatus
 from .config import channels_dir, config_key, is_channel_enabled, register_channel_schema
+
+if TYPE_CHECKING:
+    from agent.llm.types import ImageContent
+
+    from .schemas import AdapterMessage, MessageSegment
 
 
 def list_configured_channels() -> Dict[str, bool]:
@@ -325,8 +330,7 @@ class ChannelManager(BaseEntity):
 
         from .schemas import ChannelType as CT
 
-        images = self._extract_images(message)
-        media_segments = self._extract_media_segments(message)
+        images, media_segments = self._extract_attachments(message)
 
         await get_agent_app().send_message(
             user_id=user_id,
@@ -430,35 +434,24 @@ class ChannelManager(BaseEntity):
         return None
 
     @staticmethod
-    def _extract_images(message: Any) -> list:
-        import os
-
+    def _extract_attachments(message: AdapterMessage) -> tuple[list[ImageContent], list[MessageSegment]]:
+        """可读取的图片交给视觉模型，仅有平台 ID 的图片保留为可下载的附件。"""
         from agent.llm.types import ImageContent
+        from agent.messages.media import segment_source
 
         from .schemas import SegmentType
 
-        images: list = []
-        for seg in getattr(message, "segments", []):
-            if seg.type != SegmentType.IMAGE:
-                continue
-            file_path = getattr(seg, "file_path", "")
-            url = getattr(seg, "url", "")
-            if file_path and os.path.isfile(file_path):
-                images.append(ImageContent(data=file_path, is_url=False))
-            elif url:
-                is_url = url.startswith("http://") or url.startswith("https://")
-                images.append(ImageContent(data=url, is_url=is_url))
-        return images
-
-    @staticmethod
-    def _extract_media_segments(message: Any) -> list:
-        """提取非图片类媒体段（语音、音频、视频、文件）。"""
-        from .schemas import SegmentType
-        media_types = {SegmentType.VOICE, SegmentType.AUDIO, SegmentType.VIDEO, SegmentType.FILE}
-        return [
-            seg for seg in getattr(message, "segments", [])
-            if seg.type in media_types
-        ]
+        images: list[ImageContent] = []
+        attachments: list[MessageSegment] = []
+        for segment in message.segments:
+            if segment.type == SegmentType.IMAGE:
+                if source := segment_source(segment):
+                    images.append(ImageContent(data=source, is_url=source.startswith(("http://", "https://"))))
+                elif segment.file_id:
+                    attachments.append(segment)
+            elif segment.type in (SegmentType.VOICE, SegmentType.AUDIO, SegmentType.VIDEO, SegmentType.FILE):
+                attachments.append(segment)
+        return images, attachments
 
     def get_status_info(self) -> Dict[str, Any]:
         return {

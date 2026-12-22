@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Dict, List
 
 from agent.context.media import build_image_blocks
 from agent.llm.types import ImageContent
+from agent.messages.media import media_path_reference
 from core.log import log
 from core.tool_results import parse_tool_result_json
 
@@ -97,10 +98,10 @@ async def apply_vision(
         elif isinstance(content, str):
             for img in images:
                 if not img.is_url and len(img.data) > _MAX_INLINE_IMAGE_DATA:
-                    original = f"[media_path:{img.data}]"
+                    original = media_path_reference(img.data)
                     if original in content:
                         path = await asyncio.to_thread(save_base64_image, img.data, img.mime_type)
-                        content = content.replace(original, f"[media_path:{path}]")
+                        content = content.replace(original, media_path_reference(path))
             result[i] = {**message, "content": content}
     return result
 

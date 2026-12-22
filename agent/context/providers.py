@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Dict, List, Optional
 
 from agent.context.media import build_image_blocks
+from agent.messages.media import media_reference
 from core.log import log
 
 if TYPE_CHECKING:
@@ -57,8 +58,7 @@ async def collect_provider_messages(config: "LLMClientConfig | None", scope: str
                         is_url=m.is_url,
                     ))
                 else:
-                    # 降级路径：媒体以标签引用注入（与对话历史的媒体标签同构）
-                    ref_lines.append(f"[media_type:{m.kind}][media_path:{m.data}]")
+                    ref_lines.append(media_reference(m.kind, m.data))
             text = clip.text
             if ref_lines:
                 refs = " ".join(ref_lines)
@@ -76,9 +76,7 @@ async def collect_provider_messages(config: "LLMClientConfig | None", scope: str
                 messages.append(media_msg)
             else:
                 # 全部加载/下载失败：降级为标签引用，不静默丢图
-                refs = " ".join(
-                    f"[media_type:image][media_path:{i.data}]" for i in images
-                )
+                refs = " ".join(media_reference("image", i.data) for i in images)
                 messages.append({
                     "role": "system",
                     "content": f"[环境媒体] {refs}（画面加载失败，未能直注）",

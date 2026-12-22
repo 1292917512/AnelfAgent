@@ -28,11 +28,12 @@ from helpers.think_loop_fakes import (
     tool_result,
 )
 
+from agent.channel.schemas import MessageSegment, SegmentType
 from agent.llm.types import ChatResult, ImageContent, ToolCall
 from agent.messages import Everything, MessageGroupUser, MessageUser
 from agent.mind.autonomous import MindPhase
 from agent.mind.driver import MindDriver
-from agent.mind.execution.messages import snapshot_watermark
+from agent.mind.execution.messages import _user_initiated, snapshot_watermark
 from agent.mind.execution.state import ThinkMode
 from agent.mind.interrupt import InterruptRegistry
 from agent.mind.mind import Mind
@@ -40,7 +41,7 @@ from agent.mind.think_session import think_session
 from agent.runtime.assistant import AgentAssistant
 from agent.storage.data_center import ConversationData
 from agent.storage.storage_router import StorageDomain, StorageRouter
-from core.tags import format_time, get_time_tag
+from core.tags import etag_all, format_time, get_time_tag, strip_functional_tags
 
 # ------------------------------------------------------------------
 # 到达时间戳与时间标签
@@ -197,24 +198,17 @@ class _MergeMemory(FakePFC):
     def __init__(self) -> None:
         super().__init__()
         self.consumed: List[int] = []
-        self.images_drained = 0
-        self.media_drained = 0
+        self.attachments_collected: list[frozenset[int]] = []
         self.pending_images: dict = {}
-        self.pending_media: list = []
 
     def consume_scope_task(self, scope, **kwargs) -> bool:
         self.consumed.append(scope)
         return True
 
-    def collect_images(self, scope: str, *, through_id: int) -> nullcontext[dict]:
-        self.images_drained += 1
+    def collect_attachments(self, scope: str, *, row_ids: frozenset[int]) -> nullcontext[tuple[dict, list]]:
+        self.attachments_collected.append(row_ids)
         images, self.pending_images = self.pending_images, {}
-        return nullcontext(images)
-
-    def collect_media(self, scope: str = "", *, through_id: int | None = None) -> list:
-        self.media_drained += 1
-        media, self.pending_media = self.pending_media, []
-        return media
+        return nullcontext((images, []))
 
 class _MergeTools(FakeToolAssembly):
     def __init__(self) -> None:
@@ -464,6 +458,80 @@ async def test_message_during_explicit_end_is_handled_by_the_next_admitted_cycle
 
 
 class TestThinkLoopMerge:
+    async def test_attachments_follow_visible_rows_across_interrupt_and_delivery(self, conv_data):
+        mind = FakeMind(rounds=[])
+        work = _attach_pending_work(mind)
+        stamp = time.time_ns()
+        first, second, other = messages = [
+            MessageUser(uid="1", adapter_key=adapter, created_ts_ns=stamp, text_content="附件",
+                        images=[ImageContent(data=f"/photos/{name}.png")],
+                        media_segments=[MessageSegment(type=SegmentType.FILE, file_id=name)])
+            for adapter, name in (("qq", "a"), ("qq", "b"), ("telegram", "c"))
+        ]
+        for message in messages:
+            assert await conv_data.add_conversation_record_by_everything(message)
+            await work.add_task(message)
+        all_ids = frozenset(m._conversation_row_id for m in messages)
+        scope = first.entity_scope
+        with pytest.raises(asyncio.CancelledError):
+            with work.collect_attachments(scope, row_ids=all_ids) as (images, segments):
+                assert len(images) == len(segments) == 2
+                raise asyncio.CancelledError
+        with work.collect_attachments(scope, row_ids=frozenset({second._conversation_row_id})) as (images, segments):
+            assert images == {second._conversation_row_id: second.images}
+            assert segments == second.media_segments
+        with work.collect_attachments(scope, row_ids=all_ids) as (images, segments):
+            assert images == {first._conversation_row_id: first.images}
+            assert segments == first.media_segments
+        await work.acknowledge_delivery(other.entity_scope, frozenset({other._conversation_row_id}))
+        for current in (scope, other.entity_scope):
+            with work.collect_attachments(current, row_ids=all_ids) as remaining:
+                assert remaining == ({}, [])
+
+    async def test_attachment_keeps_user_turn_and_owner_during_recall(self, conv_data, monkeypatch, tmp_path):
+        from helpers.think_loop_fakes import current_fake_mind
+
+        from agent.mind.execution.reply import reply_loop
+
+        mind = FakeMind(rounds=[tool_result("", ["end_reply"])])
+        mind.conversation_data = conv_data
+        work = _attach_pending_work(mind)
+        path = tmp_path / "计划[二].txt"
+        path.write_text("项目计划", encoding="utf-8")
+        first = MessageGroupUser(uid=1, group_id="team", adapter_key="qq", to_me=True, text_content="核对计划",
+                                 media_segments=[MessageSegment(type=SegmentType.FILE, file_path=str(path))])
+        url = "https://example.com/agenda.ogg"
+        late = MessageGroupUser(uid=2, group_id="team", adapter_key="qq", to_me=True, text_content="再听录音",
+                                media_segments=[MessageSegment(type=SegmentType.VOICE, url=url)])
+        initial = []
+
+        async def receive(message):
+            assert await conv_data.add_conversation_record_by_everything(message)
+            await work.add_task(message)
+
+        async def recollect(_mind, *, anything, reply_effort=None):
+            initial.extend(await conv_data.get_conversation_record_by_everything(anything))
+            await receive(late)
+            return initial.copy()
+
+        await receive(first)
+        monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", recollect)
+        token = current_fake_mind.set(mind)
+        try:
+            await reply_loop(mind, first)
+        finally:
+            current_fake_mind.reset(token)
+
+        assert _user_initiated(initial)
+        inputs = [m for m in mind.sent_messages[0] if m.get("_source", {}).get("origin") == "conversation"]
+        assert [m["role"] for m in inputs] == ["user", "user"]
+        first_text, late_text = (m["content"] for m in inputs)
+        assert ("media_path", path.as_posix()) in etag_all(first_text)
+        assert "计划[" not in strip_functional_tags(first_text)
+        assert url not in first_text and late_text.count(url) == 1
+        assert "voice_to_text(audio_source=media_path)" in late_text
+        assert "voice_to_text" not in strip_functional_tags(late_text)
+
     async def test_reply_preserves_each_image_owner_across_snapshot_and_merge(self, conv_data, monkeypatch):
         from helpers.think_loop_fakes import current_fake_mind
 
@@ -487,9 +555,10 @@ class TestThinkLoopMerge:
         for m in messages[:2]:
             await receive(m)
 
+        initial_ids = frozenset(m._conversation_row_id for m in messages[:2])
         with pytest.raises(asyncio.CancelledError):
-            with work.collect_images(messages[0].entity_scope, through_id=messages[1]._conversation_row_id) as preparing:
-                assert len(preparing) == 2
+            with work.collect_attachments(messages[0].entity_scope, row_ids=initial_ids) as (preparing, segments):
+                assert preparing.keys() == initial_ids and not segments
                 raise asyncio.CancelledError
 
         async def recollect(_mind, *, anything, reply_effort=None):
@@ -800,8 +869,8 @@ class TestThinkLoopMerge:
         # 待处理条目已消费（不会另起周期重复回复）
         assert mind.pfc.consumed == ["user_1"]
         # 待处理媒体已清空（媒体标签随内容并入，不残留到后续周期）
-        assert mind.pfc.images_drained == 1
-        assert mind.pfc.media_drained == 1
+        assert len(mind.pfc.attachments_collected) == 1
+        assert mind.pfc.attachments_collected[0]
 
     async def test_snapshot_covered_message_not_remerged(self, conv_data) -> None:
         """快照已覆盖的消息（ts <= 水位）不重复并入。"""

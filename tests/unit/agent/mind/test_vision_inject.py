@@ -166,10 +166,12 @@ class TestApplyVisionNonVisionModel:
     async def test_large_base64_saved_to_file(
             self, monkeypatch: pytest.MonkeyPatch, tmp_path,
     ) -> None:
-        saved = str(tmp_path / "vision_saved.jpg")
+        from core.tags import etag_all
+
+        saved = tmp_path / "vision[1].jpg"
         monkeypatch.setattr(
             "agent.mind.execution.vision.save_base64_image",
-            lambda data, mime_type="image/jpeg": saved,
+            lambda data, mime_type="image/jpeg": str(saved),
         )
         big_b64 = base64.b64encode(b"x" * 600).decode("utf-8")
         config = LLMClientConfig(name="t", supports_vision=False)
@@ -181,7 +183,8 @@ class TestApplyVisionNonVisionModel:
             _make_mind(config), messages, {1: [ImageContent(data=big_b64)]},
         )
 
-        assert result[0]["content"] == f"看图 [media_path:{saved}]"
+        assert result[0]["content"].startswith("看图 ")
+        assert etag_all(result[0]["content"]) == [("media_path", saved.as_posix())]
         assert result[1] == messages[1]
 
     async def test_small_images_untouched(self) -> None:

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 from agent.memory.access import memory_boundary, observe_inputs
 from agent.mind.autonomous import MindPhase
 from agent.mind.execution.loop import think_loop
+from agent.mind.execution.media_pipeline import prepare_inbound_media
 from agent.mind.execution.messages import (
     _consume_pending_for_scope,
     conversation_input_ids,
@@ -25,7 +26,6 @@ from agent.mind.execution.reply_finalize import fail_reply, finish_think
 from agent.mind.execution.reply_journal import clear_settled_reply
 from agent.mind.execution.state import ThinkMode
 from agent.mind.execution.tool_execution import _await_with_abort
-from agent.mind.execution.vision import apply_vision
 from agent.mind.recall import coordinator
 from agent.mind.think_session import think_session
 from core.activity import activity_scope, mark_turn
@@ -188,14 +188,6 @@ async def reply_loop(
                     push_watermark = 0
 
             async def prepare() -> tuple[List[Dict], List[Dict]]:
-                pending_media = (mind.pfc.collect_media(scope=scope, through_id=max(anything._reply_input_ids))
-                                 if adapter_key == "webui" and getattr(anything, "_reply_input_ids", None)
-                                 else mind.pfc.collect_media(scope=scope))
-                if pending_media:
-                    from agent.mind.execution.media_pipeline import process_segments
-                    media_texts = await process_segments(pending_media, scope)
-                    if media_texts:
-                        await mind.conversation_data.append_context(anything, "\n".join(media_texts))
                 mark_turn("recall")
                 conversation = None
                 if adapter_key == "webui" and getattr(anything, "_reply_input_ids", None):
@@ -213,16 +205,10 @@ async def reply_loop(
                         mind, conversation_list=conversation, anything=anything, reply_effort=effort,
                     )
                 mark_turn("recalled")
-                _, through_id = snapshot_watermark(messages)
-                with mind.pfc.collect_images(scope, through_id=through_id) as pending_images:
-                    if images or pending_images or pending_media:
-                        mind.tool_assembly.activate_media_tools(images or pending_images, pending_media)
-                    tools = await mind.tool_assembly.get_active_tool_schemas(adapter_key, scope=scope)
-                    if pending_images or images:
-                        messages = await apply_vision(
-                            mind, messages, pending_images, direct=(anything, images) if images else None,
-                        )
-                return tools, messages
+                return await prepare_inbound_media(
+                    mind, messages, scope=scope, adapter_key=adapter_key,
+                    row_ids=conversation_input_ids(messages), direct=(anything, images) if images else None,
+                )
 
             prepared, aborted = await _await_with_abort(
                 prepare(), _interrupts.event(scope) if _interrupts is not None and scope else None,

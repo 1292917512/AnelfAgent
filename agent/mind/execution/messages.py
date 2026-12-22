@@ -12,8 +12,8 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Dict, List
 
 from agent.context.message_schema import is_genuine_user_message
+from agent.mind.execution.media_pipeline import prepare_inbound_media
 from agent.mind.execution.state import ExecutionContext, RoundState, ThinkMode
-from agent.mind.execution.vision import apply_vision
 from core.log import log
 
 if TYPE_CHECKING:
@@ -121,31 +121,26 @@ async def _merge_new_messages(ctx: ExecutionContext, state: RoundState) -> bool:
     updates = [message for message in merged
                if not (message["role"] == "system" and isinstance(message.get("content"), str)
                        and message["content"] in receipts)]
+    additions = []
     for m in updates:
         content = m["content"]
         # 孤代理字符在并入入口清洗一次（发送边界的全量扫描是兜底；
         # 入口清洗同时保证 FTS/embedding/摘要链路拿到干净文本）
         if isinstance(content, str) and has_surrogates(content):
             content = clean_surrogates(content)
-        ctx.tool_chain.append({"role": m["role"], "content": content,
-                               "_source": {"origin": "conversation", "id": m.get("id", 0), "ts_ns": m["ts_ns"]}})
+        additions.append({"role": m["role"], "content": content,
+                          "_source": {"origin": "conversation", "id": m.get("id", 0), "ts_ns": m["ts_ns"]}})
+    ctx.active_tools, additions = await prepare_inbound_media(
+        mind, additions, scope=ctx.current_scope, adapter_key=ctx.adapter_key,
+        row_ids=incoming, active_tools=ctx.active_tools, existing_messages=ctx.base_messages + ctx.tool_chain,
+    )
+    ctx.tool_chain.extend(additions)
     if _maybe_reset_guardrail_for_interjection(ctx.guardrail, merged):
         mind.reply_reasoning.on_interjection(ctx.current_scope)
         state.consecutive_tool_errors = 0
         log("用户插话，重置工具守卫链", "DEBUG", tag="守卫")
     state.last_merged_ts = max(state.last_merged_ts, max(m["ts_ns"] for m in merged))
     state.last_merged_id = max(state.last_merged_id, max(m.get("id", 0) for m in merged))
-    merged_media = mind.pfc.collect_media(scope=ctx.current_scope, through_id=state.last_merged_id)
-    with mind.pfc.collect_images(ctx.current_scope, through_id=state.last_merged_id) as merged_images:
-        if merged_images:
-            ctx.tool_chain = await apply_vision(
-                mind, ctx.tool_chain, merged_images, existing_messages=ctx.base_messages,
-            )
-        if merged_images or merged_media:
-            mind.tool_assembly.activate_media_tools(merged_images, merged_media)
-            ctx.active_tools = await mind.tool_assembly.get_active_tool_schemas(
-                ctx.adapter_key, scope=ctx.anything.entity_scope if ctx.anything else "",
-            )
     _consume_pending_for_scope(
         mind, getattr(ctx.anything, "entity_scope", ctx.current_scope), state.last_merged_ts,
         conversation_input_ids(ctx.base_messages + ctx.tool_chain),
