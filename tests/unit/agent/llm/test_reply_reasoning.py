@@ -191,31 +191,6 @@ async def test_probe_protects_manual_contract_and_detects_concurrent_changes(tmp
     assert manager.get_client("a").reply_efforts.switch_only
 
 
-async def test_probe_responses_uses_actual_payload_and_keeps_old_config_on_failure(tmp_path, monkeypatch):
-    manager = LLMManager(str(tmp_path / "models.json"))
-    manager.add_provider("p")
-    manager.add_model("p", "a", "test", supports_reasoning=True, chat_protocol="responses")
-    client = manager.get_client("a")
-    fail = False
-
-    async def stream(self, messages, *, options, request_observer):
-        assert self is not client and not self.config.builtin_tools
-        payload = self._build_responses_kwargs(messages, options, None, None)["extra"]
-        if fail:
-            raise TimeoutError()
-        await request_observer.record(payload, RESPONSES, "openai")
-        yield ChatStreamDelta(content="OK", finish_reason="stop")
-
-    monkeypatch.setattr(LLMClient, "chat_stream", stream)
-    await manager.generate_thinking("a")
-    assert client.reply_efforts.levels == CANONICAL_EFFORTS
-    fail = True
-    with pytest.raises(ValueError, match="超时"):
-        await manager.generate_thinking("a", regenerate=True)
-    assert client.reply_efforts.levels == CANONICAL_EFFORTS
-    assert not effort_choices(client.config, CHAT).levels
-
-
 async def test_rejected_or_unsaved_regeneration_leaves_last_working_contract(tmp_path, monkeypatch):
     path = tmp_path / "models.json"
     manager = LLMManager(str(path))

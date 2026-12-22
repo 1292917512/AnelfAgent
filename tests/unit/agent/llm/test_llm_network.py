@@ -82,12 +82,8 @@ async def test_openai_protocols_share_transport(settings, monkeypatch, operation
     assert not {"client", "http_client", "proxy_mode"}.intersection(requests[0][2])
 
 
-@pytest.mark.parametrize("stream", [False, True])
-async def test_registered_responses_effort_reaches_http_body(tmp_path, settings, monkeypatch, stream: bool) -> None:
-    """在 LiteLLM 转换后验收档位，不能只检查转换前的请求参数。"""
-    from agent.llm.llm_manager import LLMManager
-    from agent.llm.reasoning import CANONICAL_EFFORTS, standard_thinking
-
+@pytest.fixture
+def responses_requests(settings, monkeypatch):
     requests = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -99,12 +95,68 @@ async def test_registered_responses_effort_reaches_http_body(tmp_path, settings,
                         "content": [{"type": "output_text", "text": "ok", "annotations": []}]}],
         }
         if body.get("stream"):
-            event = {"type": "response.completed", "sequence_number": 1, "response": response}
+            events = [
+                {"type": "response.output_text.delta", "sequence_number": 1, "delta": "ok",
+                 "item_id": "msg_1", "output_index": 0, "content_index": 0},
+                {"type": "response.completed", "sequence_number": 2, "response": response},
+            ]
             return httpx.Response(200, headers={"content-type": "text/event-stream"},
-                                  content=f"event: response.completed\ndata: {json.dumps(event)}\n\n")
+                                  content="".join(f"data: {json.dumps(event)}\n\n" for event in events))
         return httpx.Response(200, json=response)
 
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    return requests
+
+
+async def test_probe_responses_uses_actual_payload_and_keeps_old_config_on_failure(tmp_path, monkeypatch, responses_requests) -> None:
+    from agent.llm.llm_manager import LLMManager
+    from agent.llm.protocol import ChatProtocol
+    from agent.llm.reasoning import CANONICAL_EFFORTS
+    from agent.llm.reply_reasoning import effort_choices
+
+    manager = LLMManager(str(tmp_path / "models.json"))
+    manager.add_provider("p", base_url="https://reasoning.example.test/v1", api_key="test-fixture")
+    manager.add_model("p", "a", "anelf-probe-reasoner", supports_reasoning=True, chat_protocol="responses")
+    client = manager.get_client("a")
+    real_stream = LLMClient.chat_stream
+    fail = False
+
+    async def stream(self, messages, *, options, request_observer):
+        assert self is not client and not self.config.builtin_tools
+        if fail:
+            raise TimeoutError()
+        async for delta in real_stream(self, messages, options=options, request_observer=request_observer):
+            yield delta
+
+    monkeypatch.setattr(LLMClient, "chat_stream", stream)
+    await manager.generate_thinking("a")
+    assert client.reply_efforts.levels == CANONICAL_EFFORTS
+    assert len(responses_requests) == len(CANONICAL_EFFORTS)
+    fail = True
+    with pytest.raises(ValueError, match="超时"):
+        await manager.generate_thinking("a", regenerate=True)
+    assert client.reply_efforts.levels == CANONICAL_EFFORTS
+    assert not effort_choices(client.config, ChatProtocol.CHAT_COMPLETIONS).levels
+    await manager.close()
+
+
+async def test_response_probe_rejects_success_without_an_effort_on_the_wire(responses_requests) -> None:
+    from agent.llm.protocol import ChatProtocol
+    from agent.llm.reasoning_probe import UnverifiedEffort, verify_effort
+
+    cfg = LLMClientConfig(model="gpt-4.1", supports_reasoning=True, chat_protocol="responses",
+                          base_url="https://reasoning.example.test/v1", api_key="test-fixture")
+    with pytest.raises(UnverifiedEffort):
+        await verify_effort(cfg, ChatProtocol.RESPONSES, "high")
+    assert responses_requests == [("/v1/responses", None)]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_registered_responses_effort_reaches_http_body(tmp_path, responses_requests, stream: bool) -> None:
+    """在 LiteLLM 转换后验收档位，不能只检查转换前的请求参数。"""
+    from agent.llm.llm_manager import LLMManager
+    from agent.llm.reasoning import CANONICAL_EFFORTS, standard_thinking
+
     manager = LLMManager(str(tmp_path / "models.json"))
     manager._apply_config({"providers": [{
         "id": "p", "api_type": "openai", "base_url": "https://reasoning.example.test/v1",
@@ -126,7 +178,7 @@ async def test_registered_responses_effort_reaches_http_body(tmp_path, settings,
                     assert (await client.chat(messages, options=options)).content == "ok"
     finally:
         await manager.close()
-    assert requests == [
+    assert responses_requests == [
         *(("/v1/responses", {"effort": value}) for value in ("none", "minimal", "low", "medium", "high", "xhigh", "max")),
         ("/v1/responses", None),
     ]

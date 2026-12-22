@@ -8,15 +8,18 @@ Token 影响：仅主动生成时最多验证七档，每档限制 512 个输出
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import aclosing
 from dataclasses import replace
+
+import httpx
 
 from core.entity import EntityRegistry
 
 from .config import LLMClientConfig
 from .llm_client import LLMClient
-from .protocol import ChatProtocol
-from .reasoning import CANONICAL_EFFORTS, standard_thinking
+from .protocol import ChatProtocol, TransportMode
+from .reasoning import CANONICAL_EFFORTS, standard_thinking, to_litellm_effort
 from .request_observation import RequestObservation
 from .resilience import ErrorCategory, classify_llm_error
 
@@ -33,7 +36,27 @@ async def verify_effort(cfg: LLMClientConfig, protocol: ChatProtocol, effort: st
     ))
     observation = RequestObservation(capture_fields=False)
     text = False
+    native_responses = False
+    wire_effort: str | None = None
+
+    async def check_request(request: httpx.Request) -> None:
+        """只核对独立探测客户端最后一次请求的档位，不保存请求内容。"""
+        nonlocal wire_effort
+        wire_effort = None
+        try:
+            body = json.loads(await request.aread())
+        except ValueError:
+            return
+        reasoning = body.get("reasoning") if isinstance(body, dict) else None
+        if isinstance(reasoning, dict):
+            wire_effort = reasoning.get("effort")
+
     try:
+        if protocol == ChatProtocol.RESPONSES:
+            responses = probe.responses_client()
+            if responses.route.transport == TransportMode.NATIVE:
+                responses.http_handler.client.event_hooks["request"].append(check_request)
+                native_responses = True
         async with asyncio.timeout(30), aclosing(probe.chat_stream(
             [{"role": "user", "content": "Reply with only OK."}],
             options={"reasoning_effort": effort, "max_tokens": 512}, request_observer=observation,
@@ -44,6 +67,8 @@ async def verify_effort(cfg: LLMClientConfig, protocol: ChatProtocol, effort: st
                 if chunk.finish_reason in {"length", "content_filter", "error"}:
                     raise UnverifiedEffort("验证回复不完整，无法确认该档位")
                 text |= bool(chunk.content.strip())
+        if native_responses and wire_effort != to_litellm_effort(effort):
+            raise UnverifiedEffort("Responses 最终请求未携带指定思考档位")
         if observation.protocol != protocol or observation.reasoning_effort != effort or not text:
             raise UnverifiedEffort("未确认思考参数已发送并返回有效正文")
     finally:
