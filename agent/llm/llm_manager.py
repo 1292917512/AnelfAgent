@@ -18,8 +18,6 @@ from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Concatenate, Dict, List, NamedTuple, Optional, ParamSpec, TypeVar
 
-import litellm
-
 from agent.delegation.profile import (
     BUILTIN_AGENT_NAMES,
     DIFFICULTY_AGENTS,
@@ -42,6 +40,7 @@ from agent.llm.llm_client import (
     LLMNotConfiguredError,
     ModelType,
 )
+from agent.llm.model_info import CustomModelCatalog
 from agent.llm.reasoning import REASONING_FIELDS, endpoint_key, standard_thinking
 from agent.llm.reasoning_probe import detect_efforts
 from agent.llm.reply_reasoning import effort_choices, validate_reply_defaults
@@ -96,6 +95,7 @@ class LLMManager(BaseEntity):
         self._providers: Dict[str, ProviderConfig] = {}
         self._provider_order: List[str] = []
         self._clients: Dict[str, LLMClient] = {}
+        self._model_catalog = CustomModelCatalog()
         self._type_priorities: Dict[str, List[str]] = {}
         self._default_chat: str = ""
         # 配置加载失败的原始错误（get_default 报错时附带，避免根因被掩埋）
@@ -283,41 +283,9 @@ class LLMManager(BaseEntity):
         self._register_unknown_models()
 
     def _register_unknown_models(self) -> None:
-        """将 litellm 未收录的自定义模型注册到模型信息表，使 get_model_info 可查。
-
-        通过公开 API register_model 注册（而非直接改写 model_cost 字典），
-        由 litellm 负责失效其内部的小写索引与 get_model_info LRU 缓存。
-        """
-        custom_models: Dict[str, Dict[str, Any]] = {}
-        for client in self._clients.values():
-            cfg = client.config
-            model_key = cfg.litellm_model
-            # register_model 会以去前缀名入库，两种形式都已存在则跳过，
-            # 避免重复注册或将零值合并进内置同名条目
-            if model_key in litellm.model_cost or model_key.split("/", 1)[-1] in litellm.model_cost:
-                continue
-            entry: Dict[str, Any] = {
-                "input_cost_per_token": 0,
-                "output_cost_per_token": 0,
-                "cache_creation_input_token_cost": 0,
-                "cache_read_input_token_cost": 0,
-                "litellm_provider": model_key.split("/", 1)[0],
-                "mode": cfg.model_types[0] if cfg.model_types else "chat",
-                "supports_function_calling": cfg.supports_tools,
-                "supports_vision": cfg.supports_vision,
-            }
-            # 上下文窗口是模型属性，输出预算仅在显式配置时声明
-            if cfg.context_window:
-                entry["max_tokens"] = cfg.context_window
-                entry["max_input_tokens"] = cfg.context_window
-            if cfg.max_tokens:
-                entry.setdefault("max_tokens", cfg.max_tokens)
-                entry["max_output_tokens"] = cfg.max_tokens
-            custom_models[model_key] = entry
-        if not custom_models:
-            return
-        litellm.register_model(custom_models)
-        info(f"已注册 {len(custom_models)} 个自定义模型到 litellm 模型信息表", tag="模型")
+        count = self._model_catalog.sync(client.config for client in self._clients.values())
+        if count:
+            info(f"已同步 {count} 个自定义模型到 LiteLLM 模型信息表", tag="模型")
 
     @_config_write
     def save_config(self, *, sub_agents: Optional[Dict[str, SubAgentProfile]] = None) -> bool:
@@ -1170,6 +1138,8 @@ class LLMManager(BaseEntity):
                 proxy_mode=updated.proxy_mode,
                 media_protocol=updated.media_protocol,
             )
+        if updated.api_type != prov.api_type:
+            self._register_unknown_models()
         return True
 
     @_config_write
@@ -1289,6 +1259,7 @@ class LLMManager(BaseEntity):
                 prov.model_order = provider_row["model_order"]
         client = LLMClient(config=cfg)
         self._clients[model_id] = client
+        self._register_unknown_models()
         self._type_priorities = priorities
         self._default_chat = default
         if "chat" in cfg.model_types and not cfg.supports_tools:
@@ -1480,6 +1451,8 @@ class LLMManager(BaseEntity):
         document.update(type_priorities=priorities, default_chat=default)
         self._write_config(document)
         client.update_config(**changes)
+        if changes.keys() & {"model", "supports_reasoning"}:
+            self._register_unknown_models()
         self._type_priorities = priorities
         self._default_chat = default
         if not desired.can_be_default_chat:

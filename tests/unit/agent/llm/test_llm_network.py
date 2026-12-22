@@ -82,6 +82,56 @@ async def test_openai_protocols_share_transport(settings, monkeypatch, operation
     assert not {"client", "http_client", "proxy_mode"}.intersection(requests[0][2])
 
 
+@pytest.mark.parametrize("stream", [False, True])
+async def test_registered_responses_effort_reaches_http_body(tmp_path, settings, monkeypatch, stream: bool) -> None:
+    """在 LiteLLM 转换后验收档位，不能只检查转换前的请求参数。"""
+    from agent.llm.llm_manager import LLMManager
+    from agent.llm.reasoning import CANONICAL_EFFORTS, standard_thinking
+
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append((request.url.path, body.get("reasoning")))
+        response = {
+            "id": "resp_1", "object": "response", "created_at": 1, "model": body["model"], "status": "completed",
+            "output": [{"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}]}],
+        }
+        if body.get("stream"):
+            event = {"type": "response.completed", "sequence_number": 1, "response": response}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=f"event: response.completed\ndata: {json.dumps(event)}\n\n")
+        return httpx.Response(200, json=response)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    manager = LLMManager(str(tmp_path / "models.json"))
+    manager._apply_config({"providers": [{
+        "id": "p", "api_type": "openai", "base_url": "https://reasoning.example.test/v1",
+        "api_key": "test-fixture", "proxy_mode": "proxy",
+        "models": [{"id": name, "model": f"anelf-test-{name}-{stream}", "chat_protocol": "responses",
+                    "supports_reasoning": enabled, "thinking": standard_thinking(CANONICAL_EFFORTS)}
+                   for name, enabled in (("reasoner", True), ("plain", False))],
+    }]})
+    try:
+        messages = [{"role": "user", "content": "hi"}]
+        for name, levels in (("reasoner", CANONICAL_EFFORTS), ("plain", ("high",))):
+            client = manager.get_enabled_client(name)
+            assert client is not None
+            for effort in levels:
+                options = {"reasoning_effort": effort}
+                if stream:
+                    assert [delta async for delta in client.chat_stream(messages, options=options)]
+                else:
+                    assert (await client.chat(messages, options=options)).content == "ok"
+    finally:
+        await manager.close()
+    assert requests == [
+        *(("/v1/responses", {"effort": value}) for value in ("none", "minimal", "low", "medium", "high", "xhigh", "max")),
+        ("/v1/responses", None),
+    ]
+
+
 async def test_unbound_litellm_callers_route_via_system_policy(settings, monkeypatch):
     """无模型上下文的 litellm 直调方（cognee 记忆投影等）仍可用且按全局代理策略路由。"""
     import litellm

@@ -460,6 +460,28 @@ def test_custom_model_uses_explicit_context_window(tmp_path) -> None:
     assert litellm.model_cost[client.config.litellm_model]["max_input_tokens"] == 128000
 
 
+async def test_custom_reasoning_tracks_live_changes_and_shared_model_names(tmp_path: Path) -> None:
+    import litellm
+
+    key = "openai/anelf-test-routing-capability"
+    manager = LLMManager(str(tmp_path / "models.json"))
+    try:
+        manager.add_provider("p")
+        manager.add_model("p", "first", key, supports_reasoning=False, context_window=32768)
+        assert litellm.model_cost[key]["supports_reasoning"] is False
+        assert manager.update_model("first", supports_reasoning=True)
+        assert litellm.model_cost[key]["supports_reasoning"] is True
+        assert litellm.model_cost[key]["max_input_tokens"] == 32768
+        manager.add_model("p", "second", key, supports_reasoning=False)
+        assert litellm.model_cost[key]["supports_reasoning"] is True
+        assert manager.update_model("first", supports_reasoning=False)
+        assert litellm.model_cost[key]["supports_reasoning"] is False
+        assert manager.update_model("second", supports_reasoning=True)
+        assert litellm.model_cost[key]["supports_reasoning"] is True
+    finally:
+        await manager.close()
+
+
 @pytest.mark.asyncio
 async def test_close_closes_all_clients(tmp_path) -> None:
     manager = LLMManager(str(tmp_path / "llm.json"))
