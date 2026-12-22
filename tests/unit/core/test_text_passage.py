@@ -1,8 +1,10 @@
 """检索窗口保留证据、原文位置与字符预算。"""
 
+import re
+
 import pytest
 
-from core.text_passage import passage_around, select_passage
+from core.text_passage import matching_span, passage_around, select_passage
 
 
 @pytest.mark.parametrize("term", ["目标证据", "needle", "İstanbul"])
@@ -19,6 +21,12 @@ def test_distinct_terms_beat_repeated_noise() -> None:
     text = "alpha " * 150 + "\n" + "padding " * 100 + "\nalpha beta gamma\n"
     passage = select_passage(text, ["alpha", "beta", "gamma"], max_chars=70)
     assert "alpha beta gamma" in passage.text
+
+
+def test_priority_window_drops_expired_terms_and_breaks_ties_by_coverage() -> None:
+    text = "A A A" + " " * 50 + "w x y z" + " " * 50 + "A x y"
+    span = matching_span(re.finditer("[A-Za-z]", text), max_chars=12, preferred=frozenset({"a"}))
+    assert span == (len(text) - 5, len(text))
 
 
 def test_window_never_discards_match_to_align_lines() -> None:

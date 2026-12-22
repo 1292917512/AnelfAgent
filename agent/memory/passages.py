@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
 
 from core.sanitizer import sanitize_for_context, truncate_middle
 from core.tags import strip_functional_tags, strip_message_meta_tags
@@ -48,10 +49,31 @@ class PassageQuery:
     def evidence_span(self, text: str, *, limit: int) -> tuple[int, int] | None:
         """先定位完整编号和日期，再按查询词覆盖选取上下文。"""
         if self.identifiers:
-            matches = (m for m in literal_tokens(text) if m[0].casefold() in self.identifiers)
-            if span := matching_span(matches, max_chars=limit):
-                return span
+            matches = literal_tokens(text, wanted=self.identifiers)
+            if first := next(matches, None):
+                if not (second := next(matches, None)):
+                    return first.span()
+                terms = self._evidence_terms(text, chain((first, second), matches), limit)
+                return matching_span(terms, max_chars=limit, preferred=self.identifiers)
         return matching_span(self._matches(text), max_chars=limit)
+
+    def _evidence_terms(
+        self, text: str, anchors: Iterator[re.Match[str]], limit: int,
+    ) -> Iterator[re.Match[str]]:
+        """只搜索能与编号同窗的词。邻近窗口合并，完整编号内部不再分词。"""
+        if self.pattern is None:
+            yield from anchors
+            return
+        start = 0
+        for anchor in anchors:
+            if not start or anchor.start() - start > 2 * limit:
+                if start:
+                    yield from self.pattern.finditer(text, start, start + limit)
+                start = max(0, anchor.start() - limit)
+            yield from self.pattern.finditer(text, start, anchor.start())
+            yield anchor
+            start = anchor.end()
+        yield from self.pattern.finditer(text, start, start + limit)
 
     def _matches(self, text: str) -> Iterator[re.Match[str]]:
         return self.pattern.finditer(text) if self.pattern else iter(())

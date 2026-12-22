@@ -233,6 +233,32 @@ async def test_identifier_in_long_memory_is_not_displaced_by_a_similar_code(stor
     assert output["truncated"]
 
 
+def test_matching_identifiers_keep_original_positions_and_full_boundaries() -> None:
+    from agent.memory.store.identifiers import literal_tokens
+
+    text = "rd-114 RD-11A RD-11 rd-1 RD-1/rd-11 11号库 1号库 6月1号 301047 3010478 301047元"
+    wanted = frozenset({"rd-1", "rd-11", "1号", "301047"})
+    expected = [m.span() for m in literal_tokens(text) if m[0].casefold() in wanted]
+    found = list(literal_tokens(text, wanted=wanted))
+    assert [m.span() for m in found] == expected
+    assert [m[0] for m in found] == ["RD-11", "rd-1", "RD-1", "rd-11", "1号", "301047"]
+
+
+async def test_repeated_identifier_prefers_evidence_for_current_question(store: MemoryStore) -> None:
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+    from agent.memory.recall_format import format_recall_result
+
+    intake = "工单 RD-11 受理地点在南区。"
+    result = "工单 RD-11 复核结论为合格。"
+    content = intake + "常规记录。" * 230 + result
+    await store.add(MemoryEntry(content=content, memory_type=MemoryType.SEMANTIC))
+    for field, expected, unrelated in (("复核结论", result, intake), ("受理地点", intake, result)):
+        hit, = await store.search_unified(f"工单 RD-11 的{field}是什么？")
+        output = format_recall_result(hit)
+        assert expected in output["content"] and unrelated not in output["content"]
+        assert output["truncated"]
+
+
 @pytest.mark.parametrize("scope", ["reflect:de8b4383", "reflect:", "reflect:invalid", "invalid"])
 def test_material_origin_rejects_internal_and_invalid_scopes(scope: str) -> None:
     from pydantic import ValidationError

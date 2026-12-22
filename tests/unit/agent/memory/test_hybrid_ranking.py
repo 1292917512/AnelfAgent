@@ -139,6 +139,65 @@ async def _fast(store: MemoryStore, *texts: str) -> str:
     return "\n".join(m["content"] for m in results)
 
 
+@pytest.mark.parametrize(("label", "codes", "missing"), [
+    ("登记单", ("AA430102", "AA430103"), "AA430101"),
+    ("档案", ("639120", "639102"), "639012"),
+    ("箱号", ("K07", "K70"), "K77"),
+])
+async def test_missing_serial_excludes_conflicting_records_but_allows_explicit_lookup(
+    store: MemoryStore, label: str, codes: tuple[str, str], missing: str,
+) -> None:
+    query = f"{label} {missing} 由谁保管？"
+    a = await _add(store, f"{label} {codes[0]}由林月保管。", .95, "group:qq:8")
+    assert "林月" in await _fast(store, query)
+    b = await _add(store, f"{label} {codes[1]}由陈青保管。", .90, "user:webui:3")
+    assert not await _fast(store, query)
+    assert {h.id for h in await store.search_unified(query, _QUERY)} == {f"mem:{a}", f"mem:{b}"}
+    exact = await _fast(store, f"{label} {codes[1]} 由谁保管？")
+    assert "陈青" in exact and "林月" not in exact
+
+
+@pytest.mark.parametrize(("first", "second", "target"), [
+    ("金额 12345 元", "金额 23456 元", "金额 18000 元"),
+    ("总计 10500 人", "总计 20000 人", "总计 18000 人"),
+    ("版本 V01", "版本 V02", "版本 V03"),
+])
+async def test_numeric_comparisons_keep_neighboring_values(
+    store: MemoryStore, first: str, second: str, target: str,
+) -> None:
+    await _add(store, f"之前的记录为{first}。", .90)
+    await _add(store, f"之前的记录为{second}。", .88)
+    answer = await _fast(store, f"{target} 和之前的记录比较如何？")
+    assert first in answer and second in answer
+
+
+async def test_quantities_versions_and_distinct_families_remain_evidence(store: MemoryStore) -> None:
+    await _add(store, "工程预算 23000元。", .86)
+    await _add(store, "工程预算 23456元。", .88)
+    await _add(store, "软件版本 V11 支持导出。", .90)
+    await _add(store, "软件版本 V12 支持合并。", .87)
+    assert "23456" in await _fast(store, "工程预算 25678元够用吗？")
+    assert "V11" in await _fast(store, "软件版本 V13 之前的版本支持导出吗？")
+    await _add(store, "登记单 T313131 需要另附文件。", .94)
+    await _add(store, "登记单 T313132 需要另附文件。", .98)
+    assert "V12" in await _fast(store, "登记单 T313130 和软件版本 V12 分别有什么要求？")
+
+
+async def test_shared_number_in_another_series_requires_supporting_context(store: MemoryStore) -> None:
+    from agent.memory.store.ranking import AutoRecall
+
+    await _add(store, "工单 RD-14 由方怡跟进。", .87)
+    await _add(store, "工单 RD-15 由薛安跟进。", .86)
+    unrelated = await _add(store, "16号仓库的值班人员是吴童。", .96, "group:qq:14")
+    related = await _add(store, "16号仓库需先核对工单再放货。", .81, "user:webui:3")
+    query = "谁来跟进工单 RD-16？"
+    for vector in (_QUERY, None):
+        hits = await store.search_unified(query, vector, auto_recall=AutoRecall(focus=query))
+        assert [hit.id for hit in hits] == [f"mem:{related}"]
+        assert any(h.id == f"mem:{unrelated}" for h in await store.search_unified(query, vector))
+    assert "吴童" in await _fast(store, "16号仓库的值班人员是谁？")
+
+
 async def test_reference_selection_preserves_multiple_targets_and_past_topics(store: MemoryStore) -> None:
     await _add(store, "3号仓库由胡晓值守。", .7, "group:qq:8")
     await _add(store, "1号仓库由林月值守。", .8, "user:webui:3")

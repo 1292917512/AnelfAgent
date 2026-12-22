@@ -72,20 +72,28 @@ def select_matching_passage(text: str, matches: Iterable[re.Match[str]], *, max_
     return passage_around(text, start, end, max_chars=max_chars)
 
 
-def matching_span(matches: Iterable[re.Match[str]], *, max_chars: int) -> tuple[int, int] | None:
-    """返回命中词本身的范围，供不同长度的原文窗口保留同一组证据。"""
+def matching_span(
+    matches: Iterable[re.Match[str]], *, max_chars: int, preferred: frozenset[str] = frozenset(),
+) -> tuple[int, int] | None:
+    """优先覆盖更多不同的重点词，再比较总覆盖。重点词按 casefold 后的词面传入。"""
     window: deque[tuple[int, int, str]] = deque()
     counts: Counter[str] = Counter()
-    best_count, start, end = 0, 0, 0
+    priority = start = end = 0
+    best = (0, 0)
     for match in matches:
         key = match.group().casefold()
         window.append((match.start(), match.end(), key))
         counts[key] += 1
+        if counts[key] == 1 and key in preferred:
+            priority += 1
         while len(window) > 1 and match.end() - window[0][0] > max_chars - 2:
             _, _, removed = window.popleft()
             counts[removed] -= 1
             if not counts[removed]:
                 del counts[removed]
-        if len(counts) > best_count:
-            best_count, start, end = len(counts), window[0][0], match.end()
-    return (start, end) if best_count else None
+                if removed in preferred:
+                    priority -= 1
+        score = priority, len(counts)
+        if score > best:
+            best, start, end = score, window[0][0], match.end()
+    return (start, end) if best[1] else None

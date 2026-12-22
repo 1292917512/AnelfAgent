@@ -71,6 +71,14 @@ class Relevance:
         best_text = max((text for _, text, _ in candidates), default=0.0)
         focus = auto.focus if auto else query
         literals = literal_matches(query, focus, (body for _, _, body in candidates)) if best_text else {}
+        if auto is not None and LiteralMatch.NUMBER_OVERLAP in literals.values():
+            context = tuple(term for term in _terms(focus) if not term.isdigit())
+            for body, match in literals.items():
+                if match is not LiteralMatch.NUMBER_OVERLAP:
+                    continue
+                folded = body.casefold()
+                if not any(_position(folded, term) >= 0 for term in context):
+                    literals[body] = LiteralMatch.COMPETING_CODE
         # 复制到多个会话的同一条材料可能有完全相同的向量，不能由这些副本填满背景样本。
         scores = sorted({v for v, _, _ in candidates if v > 0}, reverse=True)
         if not scores:
