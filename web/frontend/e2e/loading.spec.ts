@@ -1,5 +1,40 @@
 import { test, expect } from "./fixtures";
 
+test("sign-in and the workspace do not preload inactive pages or channel plugins", async ({ page }) => {
+  const scripts: string[] = [];
+  page.on("request", (request) => {
+    if (request.resourceType() === "script") scripts.push(new URL(request.url()).pathname);
+  });
+  await page.route("**/api/auth/check", (route) => route.fulfill({ json: { required: true, authenticated: false } }));
+  await page.route("**/api/auth/login", (route) => route.fulfill({ json: {} }));
+  await page.goto("/webui/");
+  const password = page.getByPlaceholder("Enter access password");
+  await expect(password).toBeVisible();
+  expect(scripts.some((url) => /\/(?:Chat-[^/]+\.js|Chat\.tsx)$/.test(url))).toBe(false);
+  await password.fill("test");
+  await page.getByRole("button", { name: "Sign In" }).click();
+  await expect(page.locator(".activity-empty")).toBeVisible();
+  expect(scripts.some((url) => /\/(?:pages-(?:memory|capabilities|management)|channel-manifests)-/.test(url))).toBe(false);
+});
+
+test("missing page translations fall back or offer a working refresh", async ({ page }) => {
+  await page.addInitScript(() => sessionStorage.setItem("anelf:chunk-reload-at", String(Date.now())));
+  const english = /\/(?:assets\/pages-memory-en-[^/]+\.js|locales\/en\/memory\.json)(?:\?.*)?$/;
+  const chinese = /\/(?:assets\/pages-memory-zh-[^/]+\.js|locales\/zh\/memory\.json)(?:\?.*)?$/;
+  await page.route(english, (route) => route.abort());
+  await page.goto("/webui/memory");
+  await expect(page.getByRole("tab", { name: "总览", exact: true })).toBeVisible();
+  await page.route(chinese, (route) => route.abort());
+  await page.reload();
+  const alert = page.getByRole("alert").filter({ hasText: "Failed to load page" });
+  await expect(alert).toBeVisible();
+  await expect(page.getByText("tabs.overview", { exact: true })).toHaveCount(0);
+  await page.unroute(english);
+  await page.unroute(chinese);
+  await alert.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(page.getByRole("tab", { name: "Overview", exact: true })).toBeVisible();
+});
+
 test("dialogs use short motion without animating layout and respect reduced motion", async ({ page }) => {
   await page.goto("/webui/tasks");
   const edit = page.getByRole("button", { name: "Edit", exact: true });

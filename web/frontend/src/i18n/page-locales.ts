@@ -1,2 +1,9 @@
-/** 只通过 useTranslation 访问的页面文案，与启动时需要的跨页文案分开打包。 */
-export const pageLocales = new Set(["approvals", "channels", "data", "graph", "retrieval", "sound", "vision", "workflow"]);
+/** 页面首次使用时加载，构建和运行时共用分组。跨页组件需显式声明使用的命名空间。 */
+const groups = {
+  memory: ["memory", "graph"],
+  management: ["appconfig", "approvals", "channels", "entities", "heartbeat", "mcp", "personas", "tags", "workflow"],
+  capabilities: ["capabilities", "data", "retrieval", "sound", "vision"],
+};
+
+export const pageLocales = new Map(Object.entries(groups).flatMap(([group, names]) =>
+  names.map((name) => [name, group] as const)));

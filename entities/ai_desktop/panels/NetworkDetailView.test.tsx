@@ -11,7 +11,7 @@ it("distinguishes unknown, failed and reachable proxy observations without probi
     enabled: true, default_enabled: true, refresh_interval: 0, last_refresh: null, last_error: "",
     configs: [], current_content: null, detail: { network: { enabled: true, mode: "fallback", proxies: ["http://proxy.test:7890"], observations: [] } } };
   const { rerender } = render(<MemoryRouter><NetworkDetailView mod={mod} /></MemoryRouter>);
-  expect(screen.getByRole("link").getAttribute("href")).toBe("/config?group=network%2Fproxy");
+  expect((await screen.findByRole("link")).getAttribute("href")).toBe("/config?group=network%2Fproxy");
   expect(screen.queryByText(/ConnectTimeout/)).toBeNull();
   mod.detail.network!.observations = [
     { proxy: "http://proxy.test:7890", target: "https://api.test", state: "failed", error_code: "ConnectTimeout", status_code: null, observed_at: 1000, changed_at: 1000, failures: 1, recovered: false },

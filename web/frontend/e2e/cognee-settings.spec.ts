@@ -284,9 +284,11 @@ test("Cognee settings separate deadlines and preserve overrides across edits and
   }
   expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
   await models.getByRole("button", { name: "Help: Model request timeout (seconds)", exact: true }).click();
-  await expect(page.getByRole("dialog", { name: "Model request timeout (seconds)", exact: true })).toContainText("Leave blank to inherit");
+  const help = page.getByRole("dialog", { name: "Model request timeout (seconds)", exact: true });
+  await expect(help).toContainText("Leave blank to inherit");
   await page.keyboard.press("Escape");
-  await expect(dialog).toBeVisible();
+  await expect(help).toBeHidden();
+  await expect(dialog).toHaveAttribute("data-state", "open");
   await page.screenshot({ path: info.outputPath("cognee-model-layout.png"), animations: "disabled" });
   await unlock.click();
   await expect(unlock).not.toBeChecked();

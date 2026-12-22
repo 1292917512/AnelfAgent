@@ -1,8 +1,10 @@
 import { useState } from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it } from "vitest";
+import * as Popover from "@radix-ui/react-popover";
+import { expect, it, vi } from "vitest";
 import { Modal, ConfirmDialog } from "./Modal";
+import { PopoverContent } from "./PopoverContent";
 import { useDialogSession } from "@/hooks/useDialogSession";
 
 function Nested() {
@@ -26,6 +28,26 @@ it("Escape closes only the top dialog and restores focus", async () => {
   await user.keyboard("{Escape}");
   await waitFor(() => expect(document.activeElement).toBe(screen.getByText("Open parent")));
 });
+it("does not dismiss the editor when Escape closes help with focus still on the trigger", async () => {
+  const user = userEvent.setup();
+  const close = vi.fn();
+  render(<Modal open title="Editor" onClose={close}>
+    <Popover.Root>
+      <Popover.Trigger>Help</Popover.Trigger>
+      <PopoverContent aria-label="Details" onOpenAutoFocus={(event) => event.preventDefault()}>Instructions</PopoverContent>
+    </Popover.Root>
+  </Modal>);
+  const trigger = screen.getByRole("button", { name: "Help" });
+  await user.click(trigger);
+  await screen.findByRole("dialog", { name: "Details" });
+  expect(document.activeElement).toBe(trigger);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Details" })).toBeNull());
+  expect(close).not.toHaveBeenCalled();
+  await user.keyboard("{Escape}");
+  expect(close).toHaveBeenCalledOnce();
+});
+
 it("cannot dismiss an in-flight confirmation", async () => {
   let closed = false;
   const user = userEvent.setup();

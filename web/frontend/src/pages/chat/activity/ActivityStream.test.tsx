@@ -10,7 +10,7 @@ const drawEntry = vi.hoisted(() => vi.fn());
 vi.mock("./ActivityEntryView", () => ({ ActivityEntryView: () => { drawEntry(); return null; } }));
 afterEach(() => { vi.useRealTimers(); });
 
-it("follows structured recall sources and preserves graph syntheses as historical text", () => {
+it("follows structured recall sources and preserves graph syntheses as historical text", async () => {
   const result = JSON.stringify({
     results: [{ source: "cognee_graph", id: "mem:9", content: "Graph synthesis", memory_id: 9 }],
     related: [{ source: "memory", id: "mem:9007199254740993", memory_id: 9007199254740992, content: "Related fact",
@@ -19,7 +19,7 @@ it("follows structured recall sources and preserves graph syntheses as historica
   });
   const view = (toolName: string) => <MemoryRouter><ActivityToolResult toolName={toolName} result={result} /></MemoryRouter>;
   const { rerender } = render(view("recall"));
-  expect(screen.getByText("Graph synthesis")).toBeTruthy();
+  expect(await screen.findByText("Graph synthesis")).toBeTruthy();
   expect(screen.getByText("Related fact")).toBeTruthy();
   expect(screen.getByRole("link", { name: /works_for/ })).toBeTruthy();
   expect(screen.getAllByRole("link").map(link => link.getAttribute("href"))).toEqual([

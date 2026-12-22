@@ -1,8 +1,10 @@
 import { render, screen } from "@testing-library/react";
-import { expect, it } from "vitest";
+import { beforeAll, expect, it } from "vitest";
 import i18n from "@/i18n";
 import type { CogneeBatchProgress } from "@/lib/types";
 import { BatchProgress } from "./BatchProgress";
+
+beforeAll(async () => { await i18n.loadNamespaces("memory"); });
 
 const documents = { total: 206, completed: 26, fragments: 202, fragments_completed: 22, last_completed_at: 1398 };
 const active: CogneeBatchProgress = {
@@ -12,8 +14,7 @@ const active: CogneeBatchProgress = {
   pipeline: { status: "DATASET_PROCESSING_STARTED", completed_items: 1, total_items: 2885, current_stage: "" },
 };
 
-it("shows actual batch completions even while SDK traversal is stuck at one", async () => {
-  await i18n.changeLanguage("en");
+it("shows actual batch completions even while SDK traversal is stuck at one", () => {
   const { container, rerender } = render(<BatchProgress active={active} stale={false} />);
   expect(screen.getByText("26 / 206")).toBeTruthy();
   expect(screen.getByText("22 / 202")).toBeTruthy();
@@ -25,8 +26,7 @@ it("shows actual batch completions even while SDK traversal is stuck at one", as
   expect(screen.getByRole("progressbar").getAttribute("max")).toBe("206");
 });
 
-it("does not turn an unavailable observation into zero or a deadlock warning", async () => {
-  await i18n.changeLanguage("en");
+it("does not turn an unavailable observation into zero or a deadlock warning", () => {
   const { rerender } = render(<BatchProgress active={{ ...active, documents: null, quiet_seconds: 600 }} stale={false} />);
   expect(screen.queryByRole("progressbar")).toBeNull();
   expect(screen.queryByText(/No new batch completion marker/)).toBeNull();
@@ -41,8 +41,7 @@ it("does not turn an unavailable observation into zero or a deadlock warning", a
   expect(screen.queryByRole("progressbar")).toBeNull();
 });
 
-it("distinguishes extracted documents from safe commit and suppresses stale inactivity warnings", async () => {
-  await i18n.changeLanguage("en");
+it("distinguishes extracted documents from safe commit and suppresses stale inactivity warnings", () => {
   const { rerender } = render(<BatchProgress active={{ ...active, quiet_seconds: 600 }} stale />);
   expect(screen.queryByText(/No new batch completion marker/)).toBeNull();
   rerender(<BatchProgress active={{ ...active, documents: { ...documents, completed: 206,
@@ -51,8 +50,7 @@ it("distinguishes extracted documents from safe commit and suppresses stale inac
   expect(screen.queryByText(/No new batch completion marker/)).toBeNull();
 });
 
-it("shows real cleanup progress and keeps cleanup separate from publication", async () => {
-  await i18n.changeLanguage("en");
+it("shows real cleanup progress and keeps cleanup separate from publication", () => {
   const cleanup = { total: 385, completed: 186, last_completed_at: 1400 };
   const { rerender } = render(<BatchProgress active={{ ...active, stage: "replace_projection", cleanup }} stale={false} />);
   expect(screen.getByText("186 / 385")).toBeTruthy();

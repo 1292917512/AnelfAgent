@@ -17,8 +17,8 @@ it("offers retry for a missing consumer and startup errors while preserving stal
     <ProjectionStatusCard sync={state} updatedAt={0} stale={stale} enabled onRetry={retry} retrying={false} />
   </QueryClientProvider>;
   const { rerender } = render(view(sync));
-  const label = i18n.t("memory:retryFailedSync");
-  fireEvent.click(screen.getByRole("button", { name: label }));
+  const label = "Retry Failed";
+  fireEvent.click(await screen.findByRole("button", { name: label }));
   expect(retry).toHaveBeenCalledOnce();
   expect(screen.getByText(/moved index validation failed/)).toBeTruthy();
   rerender(view(sync, true));

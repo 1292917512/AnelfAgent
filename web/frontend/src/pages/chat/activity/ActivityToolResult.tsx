@@ -27,7 +27,7 @@ function RecallSource({ item }: { item: Record<string, unknown> }) {
 
 /** 优先展示结构化回执中的正文与纠错提示，原始数据保留供完整核验。 */
 export function ActivityToolResult({ result, toolName }: { result: string; toolName?: string }) {
-  const { t } = useTranslation("workbench");
+  const { t } = useTranslation(toolName === "recall" ? ["workbench", "memory"] : "workbench");
   let payload: unknown;
   try { payload = JSON.parse(result); } catch { payload = null; }
   if (!record(payload)) return <div className="activity-result-text"><Markdown content={result} renderText={renderTaggedText} /></div>;

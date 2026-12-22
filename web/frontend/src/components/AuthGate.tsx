@@ -1,6 +1,6 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { useAuthStore } from "@/stores/auth-store";
+import { canOpenApp, useAuthStore } from "@/stores/auth-store";
 import { useAppStore } from "@/stores/app-store";
 import { Button, Input, Spinner } from "@/components/ui";
 import { Lock } from "lucide-react";
@@ -8,15 +8,11 @@ import { QueryError } from "./common/AsyncState";
 
 export function AuthGate({ children }: { children: ReactNode }) {
   const { t } = useTranslation("common");
-  const { checked, required, authenticated, unavailable, error, checkAuth, login } =
-    useAuthStore();
+  const auth = useAuthStore();
+  const { checked, unavailable, error, checkAuth, login } = auth;
   const branding = useAppStore((s) => s.branding);
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    checkAuth();
-  }, [checkAuth]);
 
   if (!checked) {
     return (
@@ -30,7 +26,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
     return <div className="flex min-h-dvh items-center justify-center bg-bg p-6"><div className="w-full max-w-md"><QueryError error={new Error(error)} retry={() => void checkAuth()} /></div></div>;
   }
 
-  if (!required || authenticated) {
+  if (canOpenApp(auth)) {
     return <>{children}</>;
   }
 

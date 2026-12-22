@@ -9,11 +9,11 @@ import { Dock, LeftDock } from "./chat/Dock";
 import { WorkbenchToolbar } from "./chat/WorkbenchToolbar";
 import { resolveWorkbenchLayout } from "@/lib/workbench-layout";
 
+import ExecutionWorkspace from "./chat/ExecutionWorkspace";
 import { WebConversation } from "./chat/WebConversation";
 import { DialogSurface } from "@/components/ui/DialogSurface";
 
 const FileEditor = lazy(() => import("./chat/FileEditor").then((m) => ({ default: m.FileEditor })));
-const ExecutionWorkspace = lazy(() => import("./chat/ExecutionWorkspace"));
 
 const LAYOUT_KEY = "anelf:workbench-layout:";
 
@@ -82,7 +82,9 @@ export default function Chat() {
       <WorkbenchPanels key={layoutRevision} layoutId={layoutId}>
         {filesInline && <><Panel id="files" defaultSize={256} minSize={240} maxSize="35%"><LeftDock /></Panel><ResizeHandle id="files-separator" /></>}
         {editorInline && <><Panel id="editor" defaultSize="45%" minSize={420}>{editor(false)}</Panel>{!executionHidden && <ResizeHandle id="editor-separator" />}</>}
-        {!executionHidden && <Panel id="execution" minSize={Math.min(500, size?.width ?? 500)}><Suspense fallback={<div className="p-6 text-sm text-muted">{t("common:loading")}</div>}><ExecutionWorkspace /></Suspense></Panel>}
+        {!executionHidden && <Panel id="execution" minSize={Math.min(500, size?.width ?? 500)}>
+          <Suspense fallback={<div className="p-6 text-sm text-muted">{t("common:loading")}</div>}><ExecutionWorkspace /></Suspense>
+        </Panel>}
         {chatInline && <>{!executionHidden && <ResizeHandle id="chat-separator" />}<Panel id="chat" defaultSize={chatExpanded ? "100%" : 380} minSize={360} maxSize={chatExpanded ? "100%" : "45%"}><WebConversation onClose={toggleChat} /></Panel></>}
         {dockInline && <><ResizeHandle id="dock-separator" /><Panel id="dock" defaultSize={340} minSize={320} maxSize="40%"><Dock /></Panel></>}
       </WorkbenchPanels>

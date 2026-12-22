@@ -83,6 +83,19 @@ function moduleFrontendsPlugin(): Plugin {
 }
 
 const projectRoot = normalizePath(path.resolve(__dirname, "../.."));
+function sharedChunk(id: string): string | undefined {
+  if (/\/channels\/[^/]+\/frontend\/index\.tsx?$/.test(id)) return "channel-manifests";
+  const local = id.split("/web/frontend/src/")[1];
+  if (!local) return;
+  if (local.startsWith("components/ui/")
+    || /^components\/common\/(TabBar|TabStrip|Card|StatCard|Drawer|Pagination|PagedList)\./.test(local)
+    || /^hooks\/use(CopyFeedback|DialogSession|Now|ElementSize|RouteTab)\./.test(local)) return "shared-controls";
+  if (/^components\/common\/(MemorySourceLink|RecallEvidencePath|FileVersionDetails)\./.test(local)) return "memory-links";
+  if (/^pages\/chat\/render\/(Lightbox|MediaBubble|MediaPreview)\./.test(local)
+    || /^components\/(activity\/ToolPresentation|common\/DiffView|skills\/SkillMCPStatus)\./.test(local)
+    || /^lib\/(format|reply-reasoning)\./.test(local)) return "activity-content";
+}
+
 const vendorChunks: Record<string, readonly string[]> = {
   "icons": ["lucide-react"],
   "i18n-vendor": ["i18next", "react-i18next", "i18next-browser-languagedetector"],
@@ -134,10 +147,16 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const file = normalizePath(id);
+          // 启动器也依赖预加载函数，避免它把带注册副作用的频道入口带进首屏。
+          if (id === "\0vite/preload-helper.js") return "module-manifests";
           const locale = file.match(/\/locales\/(zh|en)(?:\/([^/]+))?\.json$/);
-          if (locale?.[2] && file.includes("/web/frontend/src/i18n/") && pageLocales.has(locale[2])) return "pages-" + locale[1];
-          if (locale && !file.endsWith("/common.json") && (file.includes("/web/frontend/src/i18n/") || file.includes("/entities/"))) return `locales-${locale[1]}`;
+          if (locale?.[2] && file.includes("/web/frontend/src/i18n/") && locale[2] !== "common") {
+            const group = pageLocales.get(locale[2]);
+            return group ? `pages-${group}-${locale[1]}` : `locales-${locale[1]}`;
+          }
           if (/\/(?:entities\/[^/]+\/panels|channels\/[^/]+\/frontend)\/contributions\.ts$/.test(file)) return "module-manifests";
+          const shared = sharedChunk(file);
+          if (shared) return shared;
           for (const [chunk, packages] of Object.entries(vendorChunks)) {
             if (packages.some((name) => file.includes(`/node_modules/${name}/`))) return chunk;
           }

@@ -31,7 +31,7 @@ export function GraphNodeDrawer({
   node, nodes, edges, onClose, onAddRelation, onEditEdge, onDeleteEdge,
   onDeleteNode, onRenameNode, onMergeNode,
 }: Props) {
-  const { t } = useTranslation("graph");
+  const { t } = useTranslation(["graph", "memory"]);
   const [editingLabel, setEditingLabel] = useState(false);
   const [labelDraft, setLabelDraft] = useState("");
   const [mergeOpen, setMergeOpen] = useState(false);

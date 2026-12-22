@@ -16,6 +16,10 @@ interface AuthState {
 
 let pendingCheck: Promise<void> | null = null;
 
+export function canOpenApp(state: AuthState): boolean {
+  return state.checked && !state.unavailable && (!state.required || state.authenticated);
+}
+
 export const useAuthStore = create<AuthState>((set) => ({
   checked: false, required: true, authenticated: false, unavailable: false, error: "",
   checkAuth: () => {

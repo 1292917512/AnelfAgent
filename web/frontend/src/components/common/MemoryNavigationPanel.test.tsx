@@ -29,8 +29,9 @@ it("reads on demand and follows typed sources, pages and the original line", asy
   render(<MemoryRouter><QueryClientProvider client={new QueryClient()}>
     <MemoryNavigationPanel reference="anelf-ref:tag/project%3Aorchid" chatId="dock" />
   </QueryClientProvider></MemoryRouter>);
+  const toggle = await screen.findByText("原件与引用");
   expect(get).not.toHaveBeenCalled();
-  await user.click(screen.getByText("原件与引用"));
+  await user.click(toggle);
   expect((await screen.findByRole("link", { name: /dock.md:9/ })).getAttribute("href")).toContain("#L9");
   expect(screen.getByText(/结论引用 v3.*结论待复核/)).toBeTruthy();
   await user.click(await screen.findByRole("button", { name: "mem:42" }));

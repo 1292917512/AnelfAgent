@@ -1,8 +1,6 @@
 import i18n from "i18next";
 import { panelLocales } from "@/generated/entity-panel-locales";
 
-export const entityLocaleNamespaces = [...new Set(panelLocales.map((entry) => entry.name))];
-
 /** 模块文案由所属目录加载，注册名称合入核心命名空间；保持原有深合并与覆盖语义。 */
 export async function loadEntityLocale(language: string, namespace: string): Promise<void> {
   const entry = panelLocales.find((item) => item.lang === language && item.name === namespace);

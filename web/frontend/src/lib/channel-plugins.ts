@@ -1,6 +1,7 @@
 /** 频道清单按需初始化，登录和设置组件仍由各频道独立懒加载。 */
 import { lazy, type ComponentType, type LazyExoticComponent, type ReactNode } from "react";
 import { channelPluginLoaders } from "@/generated/channel-plugins";
+import { isChunkLoadError } from "./chunk-recovery";
 import type { ConfigMetaItem } from "@/lib/types";
 
 export interface ChannelSettingsProps {
@@ -41,16 +42,19 @@ export function initChannelPlugins(): Promise<void> {
 }
 
 async function loadChannelPlugins(): Promise<void> {
+  let chunkError: unknown;
   await Promise.all(
     Object.entries(channelPluginLoaders).map(async ([key, load]) => {
       try {
         const mod = await load();
         plugins.set(key, mod.default);
       } catch (error) {
+        if (isChunkLoadError(error)) chunkError = error;
         console.error(`[channel-plugins] 频道插件加载失败已跳过: ${key}`, error);
       }
     }),
   );
+  if (!plugins.size && chunkError) throw chunkError;
   for (const [key, plugin] of plugins) {
     if (plugin.login) {
       CHANNEL_LOGIN_COMPONENTS[key] = lazy(plugin.login);

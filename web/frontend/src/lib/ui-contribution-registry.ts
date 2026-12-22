@@ -15,3 +15,7 @@ export function initUiContributions(): Promise<void> {
 export function getUiContributions<S extends UiSlot>(slot: S): readonly RegisteredContribution<S>[] {
   return entries.filter((entry): entry is RegisteredContribution<S> => entry.slot === slot);
 }
+
+export function contributionNamespaces(items: readonly RegisteredContribution[]) {
+  return [...new Set(items.flatMap(({ title, description }) => description ? [title.ns, description.ns] : [title.ns]))];
+}

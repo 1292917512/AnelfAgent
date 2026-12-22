@@ -1,6 +1,6 @@
 import { Component, Suspense, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { getUiContributions } from "@/lib/ui-contribution-registry";
+import { contributionNamespaces, getUiContributions } from "@/lib/ui-contribution-registry";
 import type { RegisteredContribution, UiSlot, UiSlotProps } from "@/lib/ui-contributions";
 import { Card } from "@/components/common/Card";
 
@@ -43,7 +43,7 @@ export function ContributionContent({ entry, componentProps, fallback, pending }
 }
 
 function Contribution({ entry }: { entry: RegisteredContribution<"workspace.tools" | "dashboard.cards" | "dashboard.actions" | "audio.identify.after"> }) {
-  const { t } = useTranslation("extensions");
+  const { t } = useTranslation(contributionNamespaces([entry]));
   return <Card title={t(entry.title.key, { ns: entry.title.ns })}
     subtitle={entry.description ? t(entry.description.key, { ns: entry.description.ns }) : undefined}>
     <ContributionContent entry={entry} componentProps={{}} />

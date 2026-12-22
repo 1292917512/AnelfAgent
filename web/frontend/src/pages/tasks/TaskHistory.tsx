@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { QueryError } from "@/components/common/AsyncState";
 import { FileVersionDetails } from "@/components/common/FileVersionDetails";
 import { tasksApi, workspaceApi } from "@/lib/api";
@@ -53,6 +54,7 @@ export function LastRunLine({ lastRun, t }: {
 
 /** 展开区的执行记录列表（挂载时拉取，仅在展开且非编辑态渲染） */
 export function TaskHistoryList({ name, t }: { name: string; t: Tf }) {
+  const { t: memory } = useTranslation("memory");
   const { data: records = [], isLoading, error, refetch } = useQuery({
     queryKey: ["task-history", name],
     queryFn: ({ signal }) => tasksApi.history(name, signal).then((r) => r.data), throwOnError: false,
@@ -83,11 +85,11 @@ export function TaskHistoryList({ name, t }: { name: string; t: Tf }) {
                   <span className="text-muted">{runTriggerLabel(rec.trigger, t)}</span>
                 </div>
                 {rec.artifacts?.map((file) => <div key={file.path} className="mt-1 break-all">
-                  <a className="text-accent underline" href={workspaceApi.rawUrl(file.path)} title={t("memory:navigation.downloadCurrent")} download>{file.path}</a>
-                  {file.file_state && <p className="text-muted">{t(`memory:navigation.fileStates.${file.file_state}`)}</p>}
+                  <a className="text-accent underline" href={workspaceApi.rawUrl(file.path)} title={memory("navigation.downloadCurrent")} download>{file.path}</a>
+                  {file.file_state && <p className="text-muted">{memory(`navigation.fileStates.${file.file_state}`)}</p>}
                   {file.revision && file.current_revision && <FileVersionDetails recorded={file.revision} current={file.current_revision} />}
-                  {!file.receipts.length && <p className="text-muted">{t("memory:navigation.noReceipt")}</p>}
-                  {!!file.receipts.length && <p className="text-muted">{t("memory:navigation.receiptVersion")}</p>}
+                  {!file.receipts.length && <p className="text-muted">{memory("navigation.noReceipt")}</p>}
+                  {!!file.receipts.length && <p className="text-muted">{memory("navigation.receiptVersion")}</p>}
                   {file.receipts.map((receipt) => <p key={JSON.stringify(receipt)} className="text-muted">
                     {t("tasks.fileDelivered", { scope: receipt.scope })} {receipt.message_id}
                   </p>)}

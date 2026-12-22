@@ -14,12 +14,11 @@ it("keeps provenance collapsed and distinguishes the subject from the material c
     provenance: { via_note: "memory/projects/guide.md:4",
       origins: [{ kind: "conversation_summary", scope: "group_qq:3", message_ids: [41, 42] }] },
   };
-  const { container } = render(<MemoryRouter><RecallAttribution item={item} /></MemoryRouter>);
+  render(<MemoryRouter><RecallAttribution item={item} /></MemoryRouter>);
+  const summary = await screen.findByText(/归属与出处.*mem:7/, { selector: "summary" });
   expect(screen.queryByText("group_qq:3")).toBeNull();
   expect(screen.queryByText("user:telegram:2")).toBeNull();
   expect(screen.queryByText(/guide\.md/)).toBeNull();
-  const summary = container.querySelector("summary");
-  if (!summary) throw new Error("Missing attribution control");
   const user = userEvent.setup();
   await user.click(summary);
   await waitFor(() => expect(screen.getByText("group_qq:3")).toBeTruthy());

@@ -9,7 +9,7 @@ import { useChatStore } from "./stores/chat-store";
 import { useThinkingStore } from "./stores/thinking-store";
 import { useAppStore } from "./stores/app-store";
 import { configApi, warnApiError } from "./lib/api";
-import { CORE_ROUTES } from "./lib/core-routes";
+import { CORE_ROUTES, WEBUI_BASE } from "./lib/core-routes";
 import { RouteErrorBoundary } from "./components/RouteErrorBoundary";
 import { PageSkeleton } from "./components/common/AsyncState";
 import { NotFound } from "./components/layout/NotFound";
@@ -38,7 +38,7 @@ export function createAppRoutes() {
   return [{
     element: <ApplicationLayout />,
     children: [
-      ...CORE_ROUTES.map(({ path, page: Page }) => ({ path, element: <PageBoundary><Page /></PageBoundary> })),
+      ...CORE_ROUTES.map(({ path, page: { Component: Page } }) => ({ path, element: <PageBoundary><Page /></PageBoundary> })),
       ...getUiContributions("app.routes").map(({ path, Component: Page }) => ({ path, element: <PageBoundary><Page /></PageBoundary> })),
       { path: "*", element: <NotFound /> },
     ],
@@ -46,7 +46,7 @@ export function createAppRoutes() {
 }
 
 function AuthenticatedApp() {
-  const [router] = useState(() => createBrowserRouter(createAppRoutes(), { basename: "/webui" }));
+  const [router] = useState(() => createBrowserRouter(createAppRoutes(), { basename: WEBUI_BASE }));
   const client = useQueryClient();
   useEffect(() => {
     useChatStore.getState().startSSE(() => refreshBusyRuntime(client));
