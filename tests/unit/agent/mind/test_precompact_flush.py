@@ -103,7 +103,8 @@ class TestFlushScopeCapture:
         class _FakePipeline:
             _source = object()
 
-            async def _process_scope(self, sqlite, scope_type, scope_id, *, every_n, idle_seconds, now):
+            async def _process_scope(self, sqlite, scope_type, scope_id, *, every_n, idle_seconds, now, skip_if_busy):
+                assert skip_if_busy
                 calls.update(scope_type=scope_type, scope_id=scope_id, idle_seconds=idle_seconds)
                 return outcome
 

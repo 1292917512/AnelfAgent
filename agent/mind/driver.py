@@ -3,6 +3,7 @@
 架构不变量：主 Mind 同一时刻至多一个顶层思维工作在执行——多频道多用户
 共享同一个 PFC 态势与这一个 worker；并行只属于显式隔离执行体（子代理 /
 LLM 钩子 / 工作流 ask / Minecraft 自主轮次），它们不经本调度器。
+独立的记忆捕获不执行主思维，等待模型期间由原 worker 处理入队消息。
 
 受理语义：request_cycle / submit_tick / submit_task 只登记并唤醒，忙碌
 期间的唤醒被锁存、当前工作结束后继续 drain；延迟续轮由统一计时器管理，
@@ -24,6 +25,7 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING, List, Optional
 
+from agent.heartbeat.maintenance import MaintenanceWindow
 from core.log import log
 
 if TYPE_CHECKING:
@@ -49,7 +51,8 @@ class MindDriver:
         self._wake = asyncio.Event()
         self._idle = asyncio.Event()
         self._idle.set()
-        self._cycle_requested = False
+        self._cycle_requested = asyncio.Event()
+        self._maintenance = MaintenanceWindow(self._cycle_requested, self._maintenance_checkpoint)
         self._heartbeat_requested = False
         self._heartbeat_since = 0.0
         self._tick_since = 0.0
@@ -82,7 +85,7 @@ class MindDriver:
 
     def _has_admitted_work(self) -> bool:
         """是否已有已受理待执行的主工作（方法形态避免类型收窄误判）。"""
-        return self._cycle_requested or self._heartbeat_requested \
+        return self._cycle_requested.is_set() or self._heartbeat_requested \
             or bool(self._task_requests) or self._tick_requested
 
     @property
@@ -160,11 +163,11 @@ class MindDriver:
             self._heartbeat_requested = True
             self._request_wake()
             return
-        if delay > 0 and not self._cycle_requested:
+        if delay > 0 and not self._cycle_requested.is_set():
             self._schedule_delayed_cycle(delay)
             return
         self._cancel_delayed_cycle()
-        self._cycle_requested = True
+        self._cycle_requested.set()
         self._request_wake()
 
     def submit_tick(self) -> "asyncio.Future[List[str]]":
@@ -213,7 +216,7 @@ class MindDriver:
                         or self._mind.interrupts.owns_task(self._worker))
         self._mind.interrupts.quiesce()
         self._cancel_delayed_cycle()
-        self._cycle_requested = False
+        self._cycle_requested.clear()
         self._heartbeat_requested = False
         self._tick_requested = False
         for future in self._tick_waiters:
@@ -270,7 +273,7 @@ class MindDriver:
         self._delayed_due = 0.0
         if self._closed:
             return
-        self._cycle_requested = True
+        self._cycle_requested.set()
         self._request_wake()
 
     async def _run(self) -> None:
@@ -278,7 +281,13 @@ class MindDriver:
             while not self._closed:
                 if self.is_busy:
                     self._idle.clear()
-                    await self._run_next()
+                    try:
+                        await self._run_next()
+                    except asyncio.CancelledError:
+                        worker = asyncio.current_task()
+                        if self._closed or worker is None or worker.cancelling():
+                            raise
+                        log("主工作内部取消，继续处理已受理的工作", "DEBUG", tag="思维")
                     continue
                 self._idle.set()
                 self._wake.clear()
@@ -317,8 +326,8 @@ class MindDriver:
             grace = max(5.0, self._mind.config.heartbeat_busy_defer_seconds)
             if monotonic() - since >= grace:
                 overdue = kind
-        if self._cycle_requested and not overdue:
-            self._cycle_requested = False
+        if self._cycle_requested.is_set() and not overdue:
+            self._cycle_requested.clear()
             work = "cycle"
         elif overdue == "task" or not overdue and self._task_requests:
             request = self._task_requests.popleft()
@@ -338,9 +347,8 @@ class MindDriver:
                 await self._run_task(request)
             elif work == "heartbeat":
                 self._interleaved_cycle = False
-                await self._mind.heartbeat_engine.tick(
-                    checkpoint=self._maintenance_checkpoint, should_yield=self._user_waiting)
-                if self._cycle_requested or self._interleaved_cycle:
+                await self._mind.heartbeat_engine.tick(maintenance=self._maintenance)
+                if self._cycle_requested.is_set() or self._interleaved_cycle:
                     log("心跳任务已收束，先处理新消息；自主决策留待后续周期", "DEBUG", tag="思维")
                 elif not self._closed and self._autonomous_decision_due():
                     await self._mind._autonomous_cycle(is_heartbeat=True)
@@ -371,8 +379,7 @@ class MindDriver:
     async def _run_tick(self) -> None:
         try:
             self._interleaved_cycle = False
-            executed = await self._mind.heartbeat_engine.tick(
-                checkpoint=self._maintenance_checkpoint, should_yield=self._user_waiting)
+            executed = await self._mind.heartbeat_engine.tick(maintenance=self._maintenance)
         except asyncio.CancelledError:
             for future in self._tick_waiters:
                 if not future.done():
@@ -408,16 +415,13 @@ class MindDriver:
         if not request.future.done():
             request.future.set_result(result)
 
-    def _user_waiting(self) -> bool:
-        return self._cycle_requested
-
     async def _maintenance_checkpoint(self) -> None:
-        """安全边界内串行处理一次新消息，随后从当前维护阶段继续。"""
+        """由主 worker 串行处理一次新消息，随后从当前维护阶段继续。"""
         if self._closed:
             raise asyncio.CancelledError
-        if not self._cycle_requested:
+        if not self._cycle_requested.is_set():
             return
-        self._cycle_requested = False
+        self._cycle_requested.clear()
         self._interleaved_cycle = True
         previous = self._current_work
         self._current_work = "cycle"
@@ -431,3 +435,5 @@ class MindDriver:
                 self._mind._schedule_next_cycle("用户周期异常后仍有待办", backoff=True)
         finally:
             self._current_work = previous
+        if self._closed:
+            raise asyncio.CancelledError

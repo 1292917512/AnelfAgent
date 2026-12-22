@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -49,6 +48,7 @@ from .config import ScheduleMode, current_interval_seconds, get_heartbeat_config
 
 if TYPE_CHECKING:
     from agent.heartbeat.config import TaskSchedule
+    from agent.heartbeat.maintenance import MaintenanceWindow
     from agent.memory.ports import MaintenanceHost
     from agent.messages import EntityData
     from agent.mind.mind import Mind
@@ -384,25 +384,17 @@ class HeartbeatEngine:
     # ------------------------------------------------------------------
 
     async def tick(
-        self, *, checkpoint: Callable[[], Awaitable[None]] | None = None,
-        should_yield: Callable[[], bool] | None = None,
+        self, *, maintenance: MaintenanceWindow | None = None,
     ) -> List[str]:
         """在主 Driver 内执行一次心跳，返回本次执行的任务名列表。
 
         每次心跳只执行一个到期任务（避免长任务阻塞），计数器随评估递增并持久化；
         回复进行中让路时不递增。
         """
-        return await self._tick_inner(checkpoint=checkpoint, should_yield=should_yield)
-
-    async def _tick_inner(
-        self, *, checkpoint: Callable[[], Awaitable[None]] | None = None,
-        should_yield: Callable[[], bool] | None = None,
-    ) -> List[str]:
-        """tick 实际逻辑（由主 Driver 串行调用，无需自持互斥）。"""
         self._total_ticks += 1
         executed: List[str] = []
 
-        await self._run_maintenance(checkpoint=checkpoint, should_yield=should_yield)
+        await self._run_maintenance(maintenance=maintenance)
         await self._disable_expired_tasks()
         await self._delete_expired_tasks()
 
@@ -739,13 +731,12 @@ class HeartbeatEngine:
             log(f"空闲折叠扫描失败: {e}", "DEBUG", tag="心跳")
 
     async def _run_maintenance(
-        self, *, checkpoint: Callable[[], Awaitable[None]] | None = None,
-        should_yield: Callable[[], bool] | None = None,
+        self, *, maintenance: MaintenanceWindow | None = None,
     ) -> None:
-        """执行维护流水线，调度回调只在已提交的安全边界运行。"""
+        """执行分段维护，主循环独占来信处理。"""
         from .maintenance import run_maintenance
 
-        await run_maintenance(self, checkpoint=checkpoint, should_yield=should_yield)
+        await run_maintenance(self, maintenance=maintenance)
 
     async def _sweep_empty_conversations_if_due(self) -> None:
         """空会话周期清理：启动后首个心跳执行一次，此后按配置间隔。"""

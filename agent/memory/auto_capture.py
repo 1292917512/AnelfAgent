@@ -278,9 +278,12 @@ class AutoCapturePipeline:
         idle_seconds: int,
         now: float,
         should_yield: Callable[[], bool] | None = None,
+        skip_if_busy: bool = False,
     ) -> CaptureOutcome:
-        """串行消费一个会话批次，返回实际消费结果。"""
+        """按会话串行捕获。压缩前的可选刷新不排在已在途的同一批次之后。"""
         lock = self._scope_locks.setdefault(f"{scope_type}:{scope_id}", asyncio.Lock())
+        if skip_if_busy and lock.locked():
+            return CaptureOutcome.YIELDED
         async with lock:
             return await self._process_scope_locked(
                 sqlite,
@@ -660,6 +663,7 @@ async def flush_scope_capture(mind: MemoryHost, scope_key: str) -> bool:
         every_n=every_n,
         idle_seconds=0,
         now=time.time(),
+        skip_if_busy=True,
     )
     return outcome is CaptureOutcome.COMPLETED
 

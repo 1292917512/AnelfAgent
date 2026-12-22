@@ -469,18 +469,104 @@ async def test_close_releases_running_and_queued_task_claims() -> None:
     assert mind.heartbeat_engine.claimed == set()
 
 
+@pytest.mark.parametrize("manual", [False, True])
+async def test_admitted_messages_survive_cancelled_tick_dependency(manual: bool) -> None:
+    mind = _fake_mind()
+
+    async def tick(**kwargs: Any) -> None:
+        mind.driver.request_cycle()
+        cancelled = asyncio.get_running_loop().create_future()
+        cancelled.cancel()
+        await cancelled
+
+    mind.heartbeat_engine.tick.side_effect = tick
+    try:
+        waiter = mind.driver.submit_tick() if manual else None
+        if not manual:
+            mind.driver.request_cycle(is_heartbeat=True)
+        await asyncio.wait_for(mind.driver.when_idle(), 2)
+        assert waiter is None or waiter.cancelled()
+        mind._autonomous_cycle.assert_awaited_once_with(is_heartbeat=False)
+        assert not mind.driver.is_busy
+    finally:
+        await mind.driver.close()
+
+
+@pytest.mark.parametrize("close_while_waiting", [False, True])
+async def test_driver_serves_messages_during_capture_without_replaying_it(
+    monkeypatch: pytest.MonkeyPatch, close_while_waiting: bool,
+) -> None:
+    from agent.heartbeat.maintenance import MaintenanceWindow
+
+    mind = _fake_mind()
+    started, release, committed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    replied, finish_reply, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    events: list[str] = []
+
+    async def capture(memory: Any, *, checkpoint: Any, should_yield: Any) -> None:
+        events.append("extract")
+        started.set()
+        try:
+            await release.wait()
+            assert should_yield()
+            events.append("committed")
+            committed.set()
+            await checkpoint()
+            events.append("resumed")
+        finally:
+            cleaned.set()
+
+    async def tick(*, maintenance: MaintenanceWindow) -> list[str]:
+        await maintenance.capture(mind)
+        return ["done"]
+
+    async def cycle(*, is_heartbeat: bool) -> None:
+        assert not is_heartbeat and asyncio.current_task() is mind.driver._worker
+        assert mind.driver.current_work == "cycle"
+        events.append("reply")
+        replied.set()
+        await finish_reply.wait()
+
+    monkeypatch.setattr("agent.memory.auto_capture.run_auto_capture", capture)
+    mind.heartbeat_engine.tick.side_effect = tick
+    mind._autonomous_cycle.side_effect = cycle
+    try:
+        waiter = mind.driver.submit_tick()
+        await asyncio.wait_for(started.wait(), 2)
+        for _ in range(3):
+            mind.driver.request_cycle()
+        await asyncio.wait_for(replied.wait(), 2)
+        joined = mind.driver.submit_tick()
+        assert events == ["extract", "reply"] and not joined.done()
+        if close_while_waiting:
+            await asyncio.wait_for(mind.driver.close(), 2)
+            assert waiter.cancelled() and joined.cancelled()
+        else:
+            release.set()
+            await asyncio.wait_for(committed.wait(), 2)
+            assert events[-1] == "committed" and not waiter.done()
+            finish_reply.set()
+            await asyncio.wait_for(mind.driver.when_idle(), 2)
+            assert waiter.result() == joined.result() == ["done"]
+            assert events == ["extract", "reply", "committed", "resumed"]
+        assert cleaned.is_set()
+        mind.heartbeat_engine.tick.assert_awaited_once()
+    finally:
+        await mind.driver.close()
+
+
 async def test_maintenance_checkpoint_services_messages_serially_and_preserves_merged_tick():
     mind = _fake_mind()
     entered, release = asyncio.Event(), asyncio.Event()
     user_started, user_release = asyncio.Event(), asyncio.Event()
     events = []
 
-    async def tick(*, checkpoint, should_yield):
+    async def tick(*, maintenance):
         events.append("maintenance_committed")
         entered.set()
         await release.wait()
-        assert should_yield()
-        await checkpoint()
+        assert maintenance.pending.is_set()
+        await maintenance.checkpoint()
         events.append("maintenance_resumed")
         return ["scheduled"]
 
@@ -533,13 +619,13 @@ async def test_multichannel_bursts_during_maintenance_are_never_lost_or_parallel
         finally:
             active -= 1
 
-    async def tick(*, checkpoint, should_yield):
+    async def tick(*, maintenance):
         for scope in scopes:
             (mind.pfc.pending_group if scope.startswith("group_") else mind.pfc.pending_user).append(scope)
             for _ in range(4):
                 mind.driver.request_cycle()
-            assert should_yield()
-            await checkpoint()
+            assert maintenance.pending.is_set()
+            await maintenance.checkpoint()
             assert active == 0
         return []
 
@@ -563,10 +649,10 @@ async def test_close_during_interleaved_reply_cancels_tick_without_resuming_writ
         entered.set()
         await asyncio.Event().wait()
 
-    async def tick(*, checkpoint, should_yield):
+    async def tick(*, maintenance):
         nonlocal resumed
         mind.driver.request_cycle()
-        await checkpoint()
+        await maintenance.checkpoint()
         resumed = True
         return []
 
@@ -673,14 +759,14 @@ async def test_message_arriving_in_interleaved_reply_is_latched_for_next_boundar
             entered.set()
             await release.wait()
 
-    async def tick(*, checkpoint, should_yield):
+    async def tick(*, maintenance):
         stages.append("committed first")
         mind.pfc.pending_user.append(scope)
         mind.driver.request_cycle()
-        await checkpoint()
+        await maintenance.checkpoint()
         stages.append("committed second")
-        assert should_yield()
-        await checkpoint()
+        assert maintenance.pending.is_set()
+        await maintenance.checkpoint()
         stages.append("finished")
         return stages.copy()
 
@@ -758,10 +844,10 @@ async def test_failed_interleaved_reply_keeps_work_and_recovers_without_repeatin
             raise RuntimeError("model unavailable before consuming message")
         assert mind.pfc.pending_user.popleft() == scope
 
-    async def tick(*, checkpoint, should_yield):
+    async def tick(*, maintenance):
         stages.append("before")
         mind.driver.request_cycle()
-        await checkpoint()
+        await maintenance.checkpoint()
         stages.append("after")
         return ["maintenance complete"]
 

@@ -1,13 +1,15 @@
-"""心跳维护流水线：在已完成阶段的安全边界交回主调度器。
+"""心跳维护流水线：分段处理维护工作，独立的记忆捕获等待期间响应来信。
 
-模型看到：原有维护、捕获与画像结果，待办消息可在阶段之间先得到处理。
+模型看到：原有维护、捕获与画像结果，待办消息可在捕获等待期间先得到处理。
 Token：不增加模型调用，不重跑已完成阶段。
-缓存：不改变稳定提示词；调度回调不在数据库事务或捕获锁内执行。
+缓存：不改变稳定提示词；捕获检查点独立于主对话，调度回调不持有捕获锁。
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, Optional
 
 from core.log import log
@@ -15,19 +17,58 @@ from core.log import log
 from . import log as hb_log
 
 if TYPE_CHECKING:
+    from agent.memory.ports import MemoryHost
+
     from .engine import HeartbeatEngine
 
 
+@dataclass(frozen=True, slots=True)
+class MaintenanceWindow:
+    """主 worker 负责响应来信，独立的捕获任务只在检查点等待主工作。"""
+
+    pending: asyncio.Event
+    checkpoint: Callable[[], Awaitable[None]]
+
+    async def capture(self, memory: MemoryHost) -> None:
+        """保持单个捕获在途。回复期间允许当前步骤提交，释放会话锁后暂停后续步骤。"""
+        from agent.memory.auto_capture import run_auto_capture
+
+        resume = asyncio.Event()
+        resume.set()
+
+        async def wait_for_resume() -> None:
+            await resume.wait()
+
+        capture = asyncio.create_task(
+            run_auto_capture(memory, checkpoint=wait_for_resume, should_yield=lambda: not resume.is_set()),
+            name="heartbeat.capture",
+        )
+        wake = asyncio.create_task(self.pending.wait())
+        try:
+            while not capture.done():
+                await asyncio.wait((capture, wake), return_when=asyncio.FIRST_COMPLETED)
+                if capture.done():
+                    break
+                resume.clear()
+                await self.checkpoint()
+                resume.set()
+                wake = asyncio.create_task(self.pending.wait())
+            await capture
+        finally:
+            wake.cancel()
+            capture.cancel()
+            await asyncio.gather(wake, capture, return_exceptions=True)
+
+
 async def run_maintenance(
-    engine: HeartbeatEngine, *, checkpoint: Callable[[], Awaitable[None]] | None = None,
-    should_yield: Callable[[], bool] | None = None,
+    engine: HeartbeatEngine, *, maintenance: MaintenanceWindow | None = None,
 ) -> None:
     """依次维护，各阶段独立容错，取消持续向上传播。"""
     from core.config import get_config_bool
 
     async def boundary() -> None:
-        if checkpoint is not None:
-            await checkpoint()
+        if maintenance is not None:
+            await maintenance.checkpoint()
 
     try:
         if get_config_bool("auto_consolidate_enabled", True):
@@ -105,9 +146,12 @@ async def run_maintenance(
 
     # 自动记忆捕获：对话达轮数阈值或静默空闲时提取事实进长期记忆
     try:
-        from agent.memory.auto_capture import run_auto_capture
+        if maintenance is not None:
+            await maintenance.capture(engine.memory)
+        else:
+            from agent.memory.auto_capture import run_auto_capture
 
-        await run_auto_capture(engine.memory, checkpoint=checkpoint, should_yield=should_yield)
+            await run_auto_capture(engine.memory)
     except Exception as e:
         log(f"自动记忆捕获失败: {e}", "DEBUG", tag="心跳")
 
@@ -139,7 +183,7 @@ async def run_maintenance(
     await boundary()
 
     # 主便签记忆状态区块：让 AI 随时了解自己的记忆情况（内容不变时不写）
-    await engine._write_memory_status(consolidate_report, None if checkpoint is not None else type_counts)
+    await engine._write_memory_status(consolidate_report, None if maintenance is not None else type_counts)
 
     # 主便签心跳态势区块：让 AI 在任意会话了解自身调度与任务运行情况
     # （内容不变时不写；不含逐拍计数，保证任务未执行期间字节稳定）

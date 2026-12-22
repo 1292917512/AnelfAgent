@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from types import SimpleNamespace
@@ -625,6 +626,42 @@ async def test_capture_scan_rotates_across_channels_with_continuous_new_messages
     await pipeline.run()
     states = [await pipeline._journal.load("user:" + scope) for scope in ("qq:42", "telegram:42")]
     assert all(state.last_msg_id > 0 for state in states)
+
+
+async def test_precompact_flush_skips_same_scope_while_extraction_is_in_flight(
+    capture, sqlite: SqliteBackend, store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.heartbeat.maintenance import MaintenanceWindow
+
+    ac, _ = capture
+    memory = SimpleNamespace(memory_store=store, embedder=None)
+    pipeline = ac.AutoCapturePipeline(memory, sqlite)
+    pending, release = asyncio.Event(), asyncio.Event()
+    journal = pipeline._journal
+    scope = "user:qq:123"
+
+    async def extract(*args, **kwargs) -> str:
+        pending.set()
+        await release.wait()
+        return '[{"content":"只应写入一次"}]'
+
+    async def reply() -> None:
+        pending.clear()
+        assert (await journal.load(scope)).batch is not None
+        assert not await asyncio.wait_for(ac.flush_scope_capture(memory, scope), 1)
+        release.set()
+
+    model = AsyncMock(side_effect=extract)
+    monkeypatch.setattr(ac, "light_llm", model)
+    monkeypatch.setattr(ac, "_pipeline", lambda: pipeline)
+    monkeypatch.setattr(ac, "get_config_bool", lambda key, default=True: key == "memory_auto_capture_enabled")
+    await sqlite.append_conversation(scope_type="user", scope_id="qq:123", role="user",
+                                     content="请记住周五开会", ts_ns=1)
+    await asyncio.wait_for(MaintenanceWindow(pending, reply).capture(memory), 3)
+    assert release.is_set() and model.await_count == 1
+    assert len(await store.list_recent(limit=10)) == 1
+    state = await journal.load(scope)
+    assert state.batch is None and state.last_msg_id == 1
 
 
 async def test_foreground_flush_and_new_arrival_during_yield_resume_one_journal(store, sqlite, monkeypatch):
