@@ -19,12 +19,13 @@ from core.tags import DEFAULT_TIME_FORMAT, etag_all
 from .hub import HUB_TAG
 from .memory_types import MemorySearchResult
 from .navigation import accessible
+from .store.identifiers import FULL_DATE
 from .store.tokenizer import tokenize_for_query
 
 if TYPE_CHECKING:
     from .memory_store import MemoryStore
 
-_LITERAL = re.compile(r"(?<![A-Za-z0-9_-])(\d{4})(?:-(\d{2})-(\d{2})|年(\d{1,2})月(\d{1,2})日)(?![A-Za-z0-9_-])")
+_LITERAL = re.compile(rf"(?<![A-Za-z0-9_-]){FULL_DATE}(?![A-Za-z0-9_-])")
 _RELATIVE = re.compile(
     r"(?P<day>\byesterday\b|昨天|昨日)|(?P<week>\blast week\b|(?<!上)上(?:周|星期)(?![一二三四五六日天末]))"
     r"|(?P<month>\blast month\b|(?<!上)上个?月)", re.IGNORECASE,

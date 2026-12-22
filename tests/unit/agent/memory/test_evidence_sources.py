@@ -37,7 +37,7 @@ async def _add(store: MemoryStore, text: str, *, tags: tuple[str, ...] = (),
 async def test_evidence_candidates_reuse_filtered_search_without_changing_results(store, monkeypatch):
     match = await _add(store, "Earlier delivery attempt.", tags=("topic:alpha",))
     await _add(store, "Other parcel.", tags=("topic:beta",))
-    monkeypatch.setattr("agent.memory.store.search.time_decay", lambda _timestamp: 1.)
+    monkeypatch.setattr("agent.memory.store.search.time_decay", lambda _timestamp, **kwargs: 1.)
     search = AsyncMock(wraps=store._search.search_vector)
     monkeypatch.setattr(store._search, "search_vector", search)
     args = dict(query="parcel", query_vec=[1., 0.], require_tags=["topic:alpha"], limit=1)
@@ -55,7 +55,7 @@ async def test_evidence_candidates_reuse_filtered_search_without_changing_result
 
 
 async def test_strong_text_match_stays_visible_while_its_vector_is_pending(store, monkeypatch):
-    monkeypatch.setattr("agent.memory.store.search.time_decay", lambda _: 1.)
+    monkeypatch.setattr("agent.memory.store.search.time_decay", lambda _, **kwargs: 1.)
     for index in range(18):
         await _add(store, f"Routine inspection of cabinet {index}.")
     mid = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="Kestrel watchdog lost power."))

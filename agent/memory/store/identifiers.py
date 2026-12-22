@@ -16,15 +16,18 @@ from typing import NamedTuple
 _DIGIT = re.compile("[0-9]")
 _SERIAL = re.compile(r"[0-9]{5}")
 _PADDED = re.compile(r"[a-z]+0[0-9]")
+_SERIES = re.compile(r"[a-z]+[-_#]")
+FULL_DATE = r"(\d{4})(?:-(\d{2})-(\d{2})|年(\d{1,2})月(\d{1,2})日)"
 _LITERAL = re.compile(
     r"(?<![a-z0-9_#-])(?:"
-    r"(?P<day>[0-9]{1,2}月[0-9]{1,2}[日号])|(?P<ordinal>(?<!月)[0-9]{1,4}号)"
+    rf"(?P<day>{FULL_DATE}|[0-9]{{1,2}}月[0-9]{{1,2}}[日号])"
+    r"|(?P<ordinal>(?<!月)[0-9]{1,4}号)"
     r"|(?P<number>(?<![.,:/+])[0-9]{5,18})(?![.,][0-9]|\s*[年月日号元万亿人%％])"
     r"|[a-z]{1,16}(?P<sep>[-_#])?[0-9]{1,18}[a-z]?)"
     r"(?![a-z0-9_#-]|\.[0-9])", re.ASCII | re.IGNORECASE,
 )
 _LABEL = re.compile(r"([一-鿿]{2}|[a-zA-Z]{3,})\s*$")
-_SPLIT = re.compile(r"[-_#]|(?=[月日号])|(?<=月)")
+_SPLIT = re.compile(r"[-_#]|(?=[年月日号])|(?<=[年月])")
 
 
 def literal_tokens(text: str, *, wanted: frozenset[str] | None = None) -> Iterator[re.Match[str]]:
@@ -77,18 +80,17 @@ def _subject(text: str, match: re.Match[str]) -> _Subject | None:
 
 class LiteralMatch(Enum):
     EXACT = auto()
-    OTHER_DAY = auto()
+    ALTERNATIVE = auto()
     COMPETING_CODE = auto()
     NUMBER_OVERLAP = auto()
 
 
-def _extract(text: str) -> tuple[dict[str, _Subject | None], set[tuple[int, int]]]:
+def _extract(text: str) -> tuple[dict[str, _Subject | None], set[tuple[int, ...]]]:
     codes: dict[str, _Subject | None] = {}
-    days: set[tuple[int, int]] = set()
+    days: set[tuple[int, ...]] = set()
     for match in _LITERAL.finditer(text):
         if match["day"]:
-            month, day = match[0][:-1].split("月")
-            days.add((int(month), int(day)))
+            days.add(tuple(map(int, re.findall("[0-9]+", match[0]))))
         else:
             code = match[0].lower()
             if not codes.get(code):
@@ -98,6 +100,13 @@ def _extract(text: str) -> tuple[dict[str, _Subject | None], set[tuple[int, int]
 
 def _digits(code: str) -> str:
     return "".join(filter(str.isdigit, code))
+
+
+def _share_day(wanted: set[tuple[int, ...]], found: set[tuple[int, ...]]) -> bool:
+    """未给年份时可按月日匹配；两边都有年份时必须同年。"""
+    return not wanted.isdisjoint(found) or any(
+        day[-2:] in wanted for day in found
+    ) or any(day[-2:] in found for day in wanted)
 
 
 def literal_matches(query: str, focus: str, contents: Iterable[str]) -> dict[str, LiteralMatch]:
@@ -113,7 +122,10 @@ def literal_matches(query: str, focus: str, contents: Iterable[str]) -> dict[str
         return {}
 
     subjects = set(wanted.values())
-    number = _digits(next(iter(wanted))) if len(wanted) == 1 else ""
+    target = next(iter(wanted)) if len(wanted) == 1 else ""
+    number = _digits(target)
+    series = _SERIES.match(target)
+    alternatives: set[str] = set()
     overlaps: set[str] = set()
     matches: dict[str, LiteralMatch] = {}
     groups: dict[_Subject, list[tuple[str, str]]] = defaultdict(list)
@@ -121,16 +133,22 @@ def literal_matches(query: str, focus: str, contents: Iterable[str]) -> dict[str
         if not _DIGIT.search(body):
             continue
         codes, days = _extract(body)
-        if dates and days and dates.isdisjoint(days):
-            matches[body] = LiteralMatch.OTHER_DAY
+        if dates and days and not _share_day(dates, days):
+            matches[body] = LiteralMatch.ALTERNATIVE
         elif not wanted.keys().isdisjoint(codes) or (not wanted and dates and days):
             matches[body] = LiteralMatch.EXACT
+        elif series and any(code.startswith(series[0]) for code in codes):
+            alternatives.add(body)
         for code, subject in codes.items():
             if subject and subject in subjects:
                 groups[subject].append((code, body))
             elif subject and number and _digits(code) == number:
                 overlaps.add(body)
 
+    # 无共同称谓的同系列编号也可能是版本。仅在本号确实命中时降权，不排除旁证。
+    if alternatives and LiteralMatch.EXACT in matches.values():
+        for body in alternatives:
+            matches[body] = LiteralMatch.ALTERNATIVE
     targets = set(wanted)
     for subject, group in groups.items():
         if not subject.distinguishes({code for code, _ in group}, targets):

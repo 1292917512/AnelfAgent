@@ -8,7 +8,8 @@ Token 影响：只减少低置信候选，不增加模型调用或召回预算�
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from itertools import pairwise
 
 from .identifiers import LiteralMatch, literal_matches
@@ -47,10 +48,11 @@ def _support(terms: tuple[str, ...], content: str) -> tuple[float, bool]:
 
 @dataclass(slots=True)
 class AutoRecall:
-    """共享最新用户焦点与拒绝计数，避免把舍弃的弱证据又用近期记忆补满。"""
+    """各路查询共享焦点、计分时钟与拒绝计数，避免先完成的请求因时差占优。"""
 
     discarded: int = 0
     focus: str = ""
+    as_of: float = field(default_factory=time.time)
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +105,7 @@ class Relevance:
             auto.discarded += 1
             return None
         # 日期可能是参照点，主动检索也可查相似编号。只折减词面贡献，保留语义距离。
-        if match is LiteralMatch.COMPETING_CODE or match is LiteralMatch.OTHER_DAY:
+        if match is LiteralMatch.COMPETING_CODE or match is LiteralMatch.ALTERNATIVE:
             lexical *= 0.5
         if pending or not self.peak:
             return 0.0, lexical

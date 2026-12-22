@@ -207,12 +207,40 @@ async def test_reference_selection_preserves_multiple_targets_and_past_topics(st
     assert "章涛" in await _fast(store, "1号仓库由谁值守？", "还有哪些仓库由其他人值守？")
 
 
+async def test_multilane_time_decay_is_stable_and_future_notes_do_not_gain_weight(store: MemoryStore) -> None:
+    from agent.memory.store._shared import file_temporal_decay
+    from agent.memory.store.ranking import AutoRecall
+
+    start = 1_700_000_000.0
+    await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="归档计划", timestamp=start))
+    policy = AutoRecall(focus="归档计划", as_of=start)
+    first = await store.search_unified("归档计划", auto_recall=policy)
+    second = await store.search_unified("归档计划", auto_recall=policy)
+    later = await store.search_unified("归档计划", auto_recall=AutoRecall(focus=policy.focus, as_of=start + 86400))
+    assert first[0].score == second[0].score > later[0].score
+    assert file_temporal_decay("memory/events/2030-01-01.md", now=start) == 1
+    assert 0 < file_temporal_decay("memory/events/2023-11-01.md", now=start) < 1
+
+
 async def test_days_are_soft_evidence_not_exclusive_filters(store: MemoryStore) -> None:
     first = await _add(store, "潜水活动6月1号改在沙滩见面。", .7)
     second = await _add(store, "6月11号潜水活动在码头集合。", .8)
     assert (await store.search_unified("6月1号潜水集合位置？"))[0].id == f"mem:{first}"
     hits = await store.search_unified("6月1号和6月11号的潜水地点有区别吗？")
     assert {hit.id for hit in hits} == {f"mem:{first}", f"mem:{second}"}
+
+
+@pytest.mark.parametrize(("query", "wanted", "similar"), [
+    ("ZX-9917 交付地址", "订单 ZX-9917 已确定交付到银河大道 35 号。", "ZX-9918 交付地址为车站东路。"),
+    ("2026-11-12 故障记录", "王林在 2026-11-12 记下的故障原因是供电问题。", "2026-11-11 的故障记录已经关闭。"),
+])
+async def test_exact_identifiers_rank_ahead_of_more_similar_unlabelled_alternatives(
+    store: MemoryStore, query: str, wanted: str, similar: str,
+) -> None:
+    right = await _add(store, wanted, .86)
+    other = await _add(store, similar, .91)
+    hits = await store.search_unified(query, _QUERY)
+    assert [hit.id for hit in hits] == [f"mem:{right}", f"mem:{other}"]
 
 
 async def test_amounts_and_earlier_versions_are_not_competing_ids(store: MemoryStore) -> None:

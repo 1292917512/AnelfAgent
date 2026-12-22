@@ -65,6 +65,10 @@ def get_memory_config_value(field: str, default: Any = None) -> Any:
         return default
 
 
+def decay_half_life_hours() -> float:
+    return max(1.0, float(get_memory_config_value("memory_time_decay_days", 30)) * 24)
+
+
 def time_decay(
     ts: float,
     half_life_hours: Optional[float] = None,
@@ -72,9 +76,8 @@ def time_decay(
 ) -> float:
     """基于时间的衰减因子，越新越接近 1（艾宾浩斯式半衰期指数衰减）。"""
     if half_life_hours is None:
-        days = float(get_memory_config_value("memory_time_decay_days", 30))
-        half_life_hours = max(1.0, days * 24)
-    age_hours = ((now or time.time()) - ts) / 3600.0
+        half_life_hours = decay_half_life_hours()
+    age_hours = ((time.time() if now is None else now) - ts) / 3600.0
     return 0.5 ** (max(0.0, age_hours) / half_life_hours)
 
 
@@ -113,7 +116,7 @@ _DATED_PATH_RE = re.compile(r"(?:^|/)memory/(?:events/)?(\d{4})-(\d{2})-(\d{2})\
 _HALF_LIFE_DAYS = 30
 
 
-def file_temporal_decay(path: str) -> float:
+def file_temporal_decay(path: str, *, now: float | None = None) -> float:
     """文件级时间衰减：常青文件不衰减，memory/events/YYYY-MM-DD.md 按日期衰减。"""
     normalized = path.replace("\\", "/").lstrip("./")
     if normalized in ("MEMORY.md", "memory.md"):
@@ -125,8 +128,7 @@ def file_temporal_decay(path: str) -> float:
         try:
             from datetime import datetime, timezone
             file_date = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
-            age_days = (datetime.now(tz=timezone.utc) - file_date).total_seconds() / 86400
-            return 0.5 ** (age_days / _HALF_LIFE_DAYS)
+            return time_decay(file_date.timestamp(), _HALF_LIFE_DAYS * 24, now)
         except (ValueError, OverflowError):
             pass
     return 1.0

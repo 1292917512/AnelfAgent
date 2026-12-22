@@ -35,6 +35,7 @@ from ._shared import (
     MEM_COLUMNS_NO_EMB,
     build_fts_query,
     compute_effective_score,
+    decay_half_life_hours,
     entry_projection_payload,
     extract_like_keywords,
     file_temporal_decay,
@@ -583,6 +584,8 @@ class SearchEngine:
             entry.id for entry, score in fts_results[:3]
             if score >= 0.5 and (not entry.embedding if pending is None else entry.id in pending)
         }
+        now = auto_recall.as_of if auto_recall else time.time()
+        half_life = decay_half_life_hours()
         for entry, vec_score, text_score in candidates.values():
             tag_score = idf_tag_score(q_tags, entry.tags, tag_df, total_docs) if q_tags else 0.0
             awaiting = self._conn.fts_available and entry.id in text_only and not vec_score
@@ -598,13 +601,13 @@ class SearchEngine:
             if awaiting and w_vec_a and w_fts_a:
                 semantic = (fts_part + tag_part) / (w_fts_a + w_tag_a)
 
-            recency = time_decay(entry.timestamp)
+            recency = time_decay(entry.timestamp, half_life_hours=half_life, now=now)
             freq = frequency_boost(entry.access_count, max_access)
             decay = recency * w_recency + freq * w_frequency + entry.importance * w_importance
 
             # temporal_scope 时间语义：超期 state/episode（状态已变/事件已过）
             # 整体降权——不再以"现状"的排位被召回，聊往事时仍可低权命中
-            final = (semantic * w_semantic + decay * w_decay) * temporal_weight(entry.metadata, entry.timestamp)
+            final = (semantic * w_semantic + decay * w_decay) * temporal_weight(entry.metadata, entry.timestamp, now=now)
             if bypass_threshold or final >= min_score:
                 results.append((entry, final))
                 contributions = {"vec": vec_part, "fts": fts_part, "tag": tag_part}
@@ -720,7 +723,7 @@ class SearchEngine:
             if parts is None:
                 continue
             semantic = parts[0] * w_vec + parts[1] * w_chunk_text
-            decay_mult = file_temporal_decay(ch.get("path", ""))
+            decay_mult = file_temporal_decay(ch.get("path", ""), now=auto_recall.as_of if auto_recall else None)
             final = semantic * decay_mult
             if final >= min_score:
                 chunk_results.append(
