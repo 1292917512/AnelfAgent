@@ -1,9 +1,9 @@
 import { workspaceFileId } from "@/lib/workspace-file";
 import { fileReferenceMarkdown } from "@/lib/file-reference";
 import { useFileEditorStore } from "@/stores/file-editor-store";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import CodeMirror from "@uiw/react-codemirror";
+import CodeMirror, { ExternalChange } from "@uiw/react-codemirror";
 import type { ViewUpdate } from "@codemirror/view";
 import { workspaceApi } from "@/lib/api";
 import type { WorkspaceFileKind } from "@/lib/types";
@@ -22,6 +22,8 @@ import { FileEditorToolbar } from "./FileEditorToolbar";
 import { FileEditorContent } from "./FileEditorContent";
 import { FileEditorFooter } from "./FileEditorFooter";
 import { defaultViewMode, langExtension, type ViewMode } from "./fileEditorUtils";
+
+const editorSetup = { lineNumbers: true, foldGutter: true, highlightActiveLine: true };
 
 /** 工作区文件编辑器：多标签侧栏（非模态）+ CodeMirror + Markdown 预览 + 对话操作 */
 export function FileEditor({ overlay = false }: { overlay?: boolean }) {
@@ -155,12 +157,18 @@ export function FileEditor({ overlay = false }: { overlay?: boolean }) {
     }).catch(() => { /* 剪贴板不可用时忽略 */ });
   }, [cur, setCopied]);
 
-  /** 编辑器选区变化 → 写入工作台状态（ui_state 上报的数据源） */
-  const reportSelection = useCallback((path: string, vu: ViewUpdate) => {
-    const setSelection = useWorkbenchStore.getState().setSelection;
+  const extensions = useMemo(() => langExtension(openFilePath ?? ""), [openFilePath]);
+
+  /** 只回写本地编辑。外部同步和选区共用更新事件，避免延迟回填覆盖后续输入。 */
+  const onEditorUpdate = useCallback((vu: ViewUpdate) => {
+    if (!openFilePath || (!vu.docChanged && !vu.selectionSet)) return;
+    if (vu.docChanged && !vu.transactions.some((tr) => tr.annotation(ExternalChange))) {
+      updateDraft(vu.state.doc.toString());
+    }
+    const { selection, setSelection } = useWorkbenchStore.getState();
     const sel = vu.state.selection.main;
     if (sel.empty) {
-      setSelection(null);
+      if (selection) setSelection(null);
       return;
     }
     const doc = vu.state.doc;
@@ -168,12 +176,12 @@ export function FileEditor({ overlay = false }: { overlay?: boolean }) {
     const endLine = doc.lineAt(sel.to).number;
     const content = vu.state.sliceDoc(sel.from, sel.to);
     setSelection({
-      path,
+      path: openFilePath,
       root: curRoot,
       ranges: [{ start_line: startLine, end_line: endLine }],
       content,
     });
-  }, [curRoot]);
+  }, [openFilePath, curRoot, updateDraft]);
 
   // 面板收起时清空选区（关闭编辑器即无「当前选区」语义）
   useEffect(() => {
@@ -187,13 +195,12 @@ export function FileEditor({ overlay = false }: { overlay?: boolean }) {
     <CodeMirror
       key={activeFileId}
       value={cur.draft}
-      onChange={updateDraft}
-      onUpdate={(vu) => reportSelection(cur.file.path, vu)}
-      extensions={langExtension(cur.file.path)}
+      onUpdate={onEditorUpdate}
+      extensions={extensions}
       theme={theme}
       height="100%"
       style={{ height: "100%", fontSize: 13 }}
-      basicSetup={{ lineNumbers: true, foldGutter: true, highlightActiveLine: true }}
+      basicSetup={editorSetup}
     />
   );
 

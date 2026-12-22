@@ -24,16 +24,22 @@ export function useFileSession(file: WorkspaceFileRef | undefined) {
   const saveInFlight = useRef(false);
   const conflictRequest = useRef(0);
   useEffect(() => () => { conflictRequest.current += 1; }, []);
-  const revision = useChangesStore((state) => id ? state.fileVersions[id] ?? 0 : 0);
+  const revision = useChangesStore((state) => id ? state.fileVersions.get(id) ?? 0 : 0);
+  const needsRead = useFileEditorStore(({ tabs }) => {
+    if (!id) return false;
+    const tab = tabs.get(id);
+    return !tab || (tab.draft === tab.file.content && (tab.loadedRevision ?? 0) !== revision);
+  });
+
+  useEffect(() => {
+    setSaveError(null);
+    setSavedId(null);
+  }, [id, revision]);
 
   useEffect(() => {
     setLoadError(null);
-    setSaveError(null);
     setLoading(false);
-    setSavedId(null);
-    if (!id || !path) return;
-    const current = useFileEditorStore.getState().tabs.get(id);
-    if (current && (!revision || current.draft !== current.file.content)) return;
+    if (!id || !path || !needsRead) return;
     const controller = new AbortController();
     setLoading(true);
     workspaceApi.read(path, root, controller.signal).then(({ data }) => {
@@ -41,12 +47,12 @@ export function useFileSession(file: WorkspaceFileRef | undefined) {
       useFileEditorStore.getState().setTabs((tabs) => {
         const latest = tabs.get(id);
         if (latest && latest.draft !== latest.file.content) return tabs;
-        return new Map(tabs).set(id, { file: data, draft: data.content });
+        return new Map(tabs).set(id, { file: data, draft: data.content, loadedRevision: revision });
       });
     }).catch((error: unknown) => { if (!controller.signal.aborted) setLoadError(error); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [id, path, root, attempt, revision]);
+  }, [id, path, root, attempt, revision, needsRead]);
 
   async function readConflict(target: FileConflict): Promise<void> {
     const ticket = ++conflictRequest.current;
@@ -66,15 +72,19 @@ export function useFileSession(file: WorkspaceFileRef | undefined) {
     const targetId = workspaceFileId(target);
     const tab = useFileEditorStore.getState().tabs.get(targetId);
     if (!tab || saveInFlight.current) return;
+    // 输入只变更 draft。关闭重开或重新载入后，即使路径相同也已是另一份文件。
+    const stillCurrent = () => useFileEditorStore.getState().tabs.get(targetId)?.file === tab.file;
     saveInFlight.current = true;
     setSaving(true);
     setSaveError(null);
     try {
       const { data } = await workspaceApi.write(target.path, tab.draft, target.root, expected);
+      if (!stillCurrent()) return;
       useFileEditorStore.getState().acknowledge(targetId, data);
       setSavedId(targetId);
       setConflict(null);
     } catch (error) {
+      if (!stillCurrent()) return;
       if (axios.isAxiosError(error) && error.response?.status === 409) {
         await readConflict({ id: targetId, ref: target, remote: undefined, error: null });
       } else setSaveError(error);

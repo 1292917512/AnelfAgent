@@ -8,7 +8,7 @@ import { useWorkbenchStore } from "@/stores/workbench-store";
 import { ConfirmDialog } from "@/components/ui";
 import { useFileTreeStore } from "./file-tree-store";
 import { chainTailPath, compactChains, filterChangedTree, findNode, treeChildren } from "./file-tree-utils";
-import { useTreeChangesStore } from "@/stores/tree-changes-store";
+import { useChangesStore } from "@/stores/changes-store";
 import { useElementSize } from "@/hooks/useElementSize";
 import { FileTreeContext, FileTreeNode, FileTreeRow } from "./FileTreeNode";
 import { registerTreeRoot, sharedDndManager } from "../tree-dnd";
@@ -40,7 +40,7 @@ export function FileTree({ root, onUpload, changedOnly }: Props) {
   const collapseSeq = useFileTreeStore((s) => s.collapseSeq);
   const previousCollapseSeq = useRef(collapseSeq);
   const fileTreeFocus = useWorkbenchStore((s) => s.fileTreeFocus);
-  const changeEntries = useTreeChangesStore((s) => s.entries);
+  const changes = useChangesStore((s) => changedOnly && root === "workspace" ? s.tree : null);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<WorkspaceNode | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -57,9 +57,9 @@ export function FileTree({ root, onUpload, changedOnly }: Props) {
   // 展示数据：原始树 →（只看变更过滤）→ 目录链压缩（纯函数派生，store 保持真实结构）
   const displayData = useMemo(() => {
     if (tree.children === null) return null;
-    const filtered = changedOnly ? filterChangedTree(tree.children, changeEntries) : tree.children;
+    const filtered = changes ? filterChangedTree(tree.children, changes) : tree.children;
     return compactChains(filtered);
-  }, [tree.children, changedOnly, changeEntries]);
+  }, [tree.children, changes]);
 
   useTreeChangeRefresh(root);
 

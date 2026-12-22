@@ -155,8 +155,8 @@ Modal / Drawer 通过 `open` 驱动 Radix Presence；Popover Content 使用 `flo
 | @提及 | `chat/mention/` + ChatInput | 输入框 `@` 触发文件模糊搜索（200ms 防抖 + 陈旧结果丢弃）；选中写 `[name](./path)` markdown 链接（路径信号，不预读内容，AI 用 read_file 自取）；`./` 前缀防渲染器误当协议；气泡侧 MentionMarkdown 还原为可点击文件 chip |
 | 粘贴占位符 | ChatInput.handlePaste | 大段文本（≥400 字符）转 `[Pasted Content N chars]` 占位符 + 全文作为 txt 附件 |
 | 工作区上下文注入 | `services/workspace_context.py` + workbench-store + FileEditor | 发送时把「当前文件/选中代码（行列+内容）/打开标签页」渲染为固定前缀块注入；格式与回放清洗同一约定（REQUEST_DELIMITER 分隔符，历史渲染 rsplit 取用户原文）；预算：选区 40k/标签 100/合计 20k 字符。注入放消息动态区不触碰前缀缓存；失败降级不阻塞发送 |
-| 改动集面板 | `stores/changes-store.ts` + `render/ChangesCard.tsx` | EVENT_FILE_DIFF 按 turn 累积为「本轮改动 N 个文件」可折叠卡片沉淀进消息历史；点击单文件展开 diff、「open」跳编辑器 |
-| 编辑器联动刷新 | FileEditor 订阅 fileVersions | AI 改文件后已打开标签自动刷新磁盘内容（有未保存草稿时不覆盖） |
+| 改动集面板 | `activity/activity-changes.ts` + `ActivityChanges.tsx` | 从当前执行及关联子任务的文件步骤按路径聚合，保留每次改动的来源。展开文件后按需查看差异或打开编辑器 |
+| 编辑器联动刷新 | `stores/changes-store.ts` + `useFileSession.ts` | 刷新信号按根和路径隔离，移动文件同时通知新旧路径。标签记录上次成功读取的修订，保留未保存草稿，撤销到原文后读取等待中的最新修订 |
 | 审批语义化 | ApprovalPreview + ApprovalDialog | 审批弹窗按工具类型分发渲染：edit/write 出极简 diff（红绿行）、shell 出命令全文+cwd、delete/create 出受影响路径列表；识别不出走通用参数兜底 |
 
 ## 工作区展示层
@@ -301,7 +301,7 @@ HTTP 查询始终返回独立快照。结束、重试、切换步骤和淘汰轮
 
 | 机制 | 位置 | 说明 |
 |------|------|------|
-| 树的活性（变更装饰） | `stores/tree-changes-store.ts` + FileTreeNode 徽章/闪现 | file_diff SSE → 树装饰 store（path→+a/-r 累计，200 条 FIFO；与 changes-store 分工：后者面向「一轮回复」turn 结束清空，本 store 面向「工作区当前状态」不消退）。文件行尾 +a/-r、目录聚合子树计数、变更节点高亮闪现（reduced-motion 降级）、已加载目录防抖 600ms 局部刷新（上限 8 目录/批）、「只看变更」过滤。**AI 编辑只落 workspace 根，project 根一律不装饰**（防同名路径误标） |
+| 文件树变更 | `stores/changes-store.ts` + `FileTreeNode` | 工作区的 `file_diff` 与编辑器刷新共用一次修订。保留最近改动的 200 个路径，累计增删行数，写入和淘汰时更新祖先目录计数。行按路径订阅，只有「只看变更」需要过滤整棵树。每 600ms 最多刷新 8 个已加载目录，重命名同时刷新来源和目标目录。项目根不显示工作区徽章 |
 | 树手感 | `file-tree-utils.ts`（compactChains/chainTailPath）+ FileTree 派生渲染 | 单子目录链压缩（节点 id 取最深路径，懒加载/右键/拖拽语义自动指向链尾）；吸顶面包屑；滚动渐隐 mask（onScroll 直写 CSS 变量零重渲染）。store 始终保存真实树结构，压缩/过滤仅为渲染期 useMemo 派生 |
 | 思考进思维链（不落上下文） | llm_invoker LLM_END 载荷 + `render/ThinkingBlock.tsx` | 思考全文（8000 字符有界截断）随 LLM_END 进 tracer 内存会话——**不落 conversation_messages、不进 LLM 上下文**。流式区：思考中展开跟随滚动，正文到达自动折叠；reply/media/turn_end 时随消息固化（纯前端内存态，仅留最近 5 轮，刷新即消失） |
 | 思维链面板可用性 | thinking-store + TracePanel 会话切换器 | **心跳/内省永不自动抢占面板**（autoFollow 只跟用户正看的对话链路）；会话切换器（最近 20 条，类型徽标：对话/心跳/内省/子代理），历史会话经 REST 拉全量（切换竞态守卫） |

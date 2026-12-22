@@ -11,6 +11,7 @@ import {
   FileVideo,
 } from "lucide-react";
 import type { WorkspaceNode } from "@/lib/types";
+import type { TreeChanges } from "@/stores/changes-store";
 
 /** 取父目录路径（顶层返回 ""） */
 export function parentPath(path: string): string {
@@ -118,16 +119,15 @@ export function chainTailPath(node: WorkspaceNode): string {
  */
 export function filterChangedTree(
   nodes: WorkspaceNode[],
-  changed: Record<string, unknown>,
+  changed: TreeChanges,
 ): WorkspaceNode[] {
-  const dirHasChange = (p: string) => Object.keys(changed).some((k) => k.startsWith(p + "/"));
   const walk = (list: WorkspaceNode[]): WorkspaceNode[] =>
     list.flatMap((n) => {
       if (n.type === "dir") {
-        if (!dirHasChange(n.path)) return [];
+        if (!changed.directories.has(n.path)) return [];
         return [{ ...n, children: n.children ? walk(n.children) : n.children }];
       }
-      return changed[n.path] !== undefined ? [n] : [];
+      return changed.entries.has(n.path) ? [n] : [];
     });
   return walk(nodes);
 }

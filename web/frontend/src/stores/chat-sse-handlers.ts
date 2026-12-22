@@ -30,7 +30,6 @@ import { useDelegationStore } from "./delegation-store";
 import { usePlanStore } from "./plan-store";
 import { useWorkbenchStore } from "./workbench-store";
 import { useChangesStore } from "./changes-store";
-import { useTreeChangesStore } from "@/stores/tree-changes-store";
 import { touchSendWatchdog, nextCid, DEFAULT_CHAT_ID } from "./chat-shared";
 
 export interface ChatSseContext {
@@ -263,8 +262,7 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
     try {
       const data = JSON.parse(event.data) as SseFileDiffEvent;
       if (typeof data.path !== "string" || !data.path) return;
-      useChangesStore.getState().bumpFileVersion(data.path);
-      useTreeChangesStore.getState().record(data);
+      useChangesStore.getState().record(data);
     } catch { /* Ignore invalid event data. */ }
   });
 

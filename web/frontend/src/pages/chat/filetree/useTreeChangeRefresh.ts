@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import type { WorkspaceRoot } from "@/lib/types";
-import { useTreeChangesStore, type TreeChangeEntry } from "@/stores/tree-changes-store";
+import { useChangesStore } from "@/stores/changes-store";
 import { useFileTreeStore } from "./file-tree-store";
 import { findNode, parentPath } from "./file-tree-utils";
 
@@ -11,7 +11,6 @@ const REFRESH_MAX_DIRS = 8;
 export function useTreeChangeRefresh(root: WorkspaceRoot): void {
   useEffect(() => {
     if (root !== "workspace") return;
-    let seen: Record<string, TreeChangeEntry> = {};
     const pending = new Set<string>();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let flushing = false;
@@ -35,19 +34,21 @@ export function useTreeChangeRefresh(root: WorkspaceRoot): void {
         schedule();
       }
     };
-    const collect = (entries: Record<string, TreeChangeEntry>) => {
-      for (const [path, entry] of Object.entries(entries)) {
-        if (entry.revision === seen[path]?.revision) continue;
-        const directories = [parentPath(path)];
-        if (entry.move_from) directories.push(parentPath(entry.move_from));
-        for (const directory of directories) if (loaded(directory)) pending.add(directory);
-      }
-      // Hold only the bounded current snapshot, including evictions and same-millisecond edits.
-      seen = entries;
-      schedule();
+    const collect = (path: string) => {
+      const directory = parentPath(path);
+      if (!pending.has(directory) && loaded(directory)) pending.add(directory);
     };
-    collect(useTreeChangesStore.getState().entries);
-    const unsubscribe = useTreeChangesStore.subscribe((state) => collect(state.entries));
+    for (const entry of useChangesStore.getState().tree.entries.values()) {
+      collect(entry.path);
+      if (entry.move_from) collect(entry.move_from);
+    }
+    schedule();
+    const unsubscribe = useChangesStore.subscribe(({ tree }, previous) => {
+      if (tree === previous.tree || !tree.latest) return;
+      collect(tree.latest.path);
+      if (tree.latest.move_from) collect(tree.latest.move_from);
+      schedule();
+    });
     return () => { active = false; clearTimeout(timer); pending.clear(); unsubscribe(); };
   }, [root]);
 }

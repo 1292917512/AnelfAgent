@@ -218,6 +218,42 @@ test("file drafts survive panel collapse and stay isolated between roots", async
   await expect(editor).toHaveText("Project draft");
 });
 
+test("undoing a local draft applies the latest file change before the next edit", async ({ page }) => {
+  await installEventStream(page);
+  await page.clock.install();
+  let version = 1;
+  let reads = 0;
+  await page.route("**/api/workspace/file?*", (route) => {
+    reads++;
+    return route.fulfill({ json: { path: "note.txt", name: "note.txt", content: `Revision ${version}`,
+      version: `v${version}`, size: 10, modified: version, binary: false, truncated: false } });
+  });
+  await page.goto("/webui/");
+  await page.getByRole("button", { name: "Workspace files", exact: true }).click();
+  await page.getByRole("treeitem").filter({ hasText: "note.txt" }).click();
+  const editor = page.locator(".cm-content");
+  await expect(editor).toHaveText("Revision 1");
+  await editor.click();
+  await page.keyboard.press("ControlOrMeta+A");
+  await page.keyboard.insertText("Local draft");
+  version = 2;
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("test-activity", { detail: {
+    event: "file_diff", data: { path: "note.txt", additions: 1, removals: 1 },
+  } })));
+  await expect(editor).toHaveText("Local draft");
+  expect(reads).toBe(1);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(editor).toHaveText("Revision 2");
+  await page.keyboard.press("ControlOrMeta+A");
+  await page.keyboard.insertText("Next draft");
+  await page.clock.runFor(1000);
+  await expect(editor).toHaveText("Next draft");
+  expect(reads).toBe(2);
+  const saved = page.waitForRequest((req) => req.method() === "PUT" && req.url().endsWith("/workspace/file"));
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  expect((await saved).postDataJSON()).toMatchObject({ content: "Next draft", expected_version: "v2" });
+});
+
 test("failed workspace file reads can be retried without reopening the tab", async ({ page }) => {
   let failing = true;
   await page.route("**/api/workspace/file?*", (route) => failing
@@ -284,6 +320,11 @@ test("continuous file changes refresh the visible tree before traffic stops and 
   }
   await expect.poll(() => reads).toBeGreaterThan(2);
   await expect(page.getByRole("treeitem")).toContainText(`updated-${reads}.txt`);
+  const filter = page.getByRole("button", { name: "Changes only", exact: true });
+  await filter.click();
+  await expect(page.getByText("Showing changes only (20 files)", { exact: true })).toBeVisible();
+  await expect(page.getByRole("treeitem")).toHaveCount(0);
+  await filter.click();
   if (isMobile) await page.getByRole("dialog", { name: "Workspace files", exact: true }).getByRole("button", { name: "Close", exact: true }).click();
   else await page.getByRole("button", { name: "Workspace files", exact: true }).click();
   await page.clock.runFor(1000);

@@ -5,7 +5,6 @@ import { attachChatSseHandlers } from "./chat-sse-handlers";
 import { emptyBucket } from "./chat-shared";
 import { useActivityStore } from "./activity-store";
 import { useChangesStore } from "./changes-store";
-import { useTreeChangesStore } from "./tree-changes-store";
 import { useFileEditorStore } from "./file-editor-store";
 import { workspaceFileId } from "@/lib/workspace-file";
 
@@ -69,30 +68,43 @@ it("keeps media identity and ignores replayed frames, including history arriving
 it("bounds file signal history while preserving open editors and repeated edits within one millisecond", () => {
   const events = new EventTarget();
   const detach = attachChatSseHandlers(events as EventSource, { updateBucket: vi.fn(), getActiveChatId: () => "default", setContextUsage: vi.fn() }, () => true, vi.fn());
-  useChangesStore.setState({ fileVersions: {}, revision: 0 });
-  useTreeChangesStore.getState().clear();
+  useChangesStore.setState(useChangesStore.getInitialState());
   const file = { path: "open.md", name: "open.md", content: "saved", version: "v1", size: 5, modified: 0, binary: false, truncated: false };
   useFileEditorStore.setState({ tabs: new Map([[workspaceFileId({ root: "workspace", path: file.path }), { file, draft: "Keep draft" }]]) });
   const emit = (path: string) => events.dispatchEvent(new MessageEvent("file_diff", { data: JSON.stringify({ path, additions: 1, removals: 0 }) }));
   try {
     emit("open.md");
     const openId = workspaceFileId({ path: "open.md", root: "workspace" });
-    const revision = useChangesStore.getState().fileVersions[openId];
+    const revision = useChangesStore.getState().fileVersions.get(openId);
     for (let i = 0; i < 1500; i++) emit(`part-${i}.ts`);
-    expect(Object.keys(useChangesStore.getState().fileVersions)).toHaveLength(512);
-    expect(Object.keys(useTreeChangesStore.getState().entries)).toHaveLength(200);
-    expect(useChangesStore.getState().fileVersions[openId]).toBe(revision);
+    expect(useChangesStore.getState().fileVersions.size).toBe(512);
+    expect(useChangesStore.getState().tree.entries.size).toBe(200);
+    expect(useChangesStore.getState().fileVersions.get(openId)).toBe(revision);
     emit("open.md");
-    expect(useChangesStore.getState().fileVersions[openId]).toBeGreaterThan(revision!);
-    const entry = useTreeChangesStore.getState().entries["open.md"]!;
+    expect(useChangesStore.getState().fileVersions.get(openId)).toBeGreaterThan(revision!);
+    const entry = useChangesStore.getState().tree.entries.get("open.md")!;
     emit("open.md");
-    expect(useTreeChangesStore.getState().entries["open.md"]).toMatchObject({ ts: entry.ts, additions: 2 });
-    expect(useTreeChangesStore.getState().entries["open.md"]!.revision).toBeGreaterThan(entry.revision);
+    expect(useChangesStore.getState().tree.entries.get("open.md")).toMatchObject({ ts: entry.ts, additions: 2 });
+    expect(useChangesStore.getState().tree.entries.get("open.md")!.revision).toBeGreaterThan(entry.revision);
     expect([...useFileEditorStore.getState().tabs.values()][0]?.draft).toBe("Keep draft");
   } finally {
-    detach(); useFileEditorStore.setState({ tabs: new Map() }); useTreeChangesStore.getState().clear();
-    useChangesStore.setState({ fileVersions: {}, revision: 0 });
+    detach(); useFileEditorStore.setState({ tabs: new Map() });
+    useChangesStore.setState(useChangesStore.getInitialState());
   }
+});
+
+it("refreshes both workspace paths after a move without touching the project editor", () => {
+  const events = new EventTarget();
+  const detach = attachChatSseHandlers(events as EventSource, { updateBucket: vi.fn(), getActiveChatId: () => "default", setContextUsage: vi.fn() }, () => true, vi.fn());
+  const from = "source/tasks/plan.md";
+  const to = "archive/tasks/plan.md";
+  try {
+    events.dispatchEvent(new MessageEvent("file_diff", { data: JSON.stringify({ path: to, move_from: from, additions: 1, removals: 0 }) }));
+    const versions = useChangesStore.getState().fileVersions;
+    expect(versions.get(workspaceFileId({ root: "workspace", path: to }))).toBeGreaterThan(0);
+    expect(versions.get(workspaceFileId({ root: "workspace", path: from }))).toBeGreaterThan(0);
+    expect(versions.get(workspaceFileId({ root: "project", path: from }))).toBeUndefined();
+  } finally { detach(); useChangesStore.setState(useChangesStore.getInitialState()); }
 });
 
 it("rebuilds connection deltas independently of newer HTTP snapshots and never duplicates text", () => {

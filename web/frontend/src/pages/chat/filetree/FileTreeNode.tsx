@@ -9,7 +9,7 @@ import { workspaceMediaKind, isPreviewableBinary } from "@/lib/workspace-kind";
 import { useWorkbenchStore } from "@/stores/workbench-store";
 import { useFileTreeStore } from "./file-tree-store";
 import { fileIcon } from "./file-tree-utils";
-import { dirChangeCount, useTreeChangesStore } from "@/stores/tree-changes-store";
+import { useChangesStore } from "@/stores/changes-store";
 
 /** FileTree 向节点行下发的上下文（react-arborist 行渲染器不支持自定义 props） */
 export interface FileTreeContextValue {
@@ -74,8 +74,6 @@ export function FileTreeNode(props: NodeRendererProps<WorkspaceNode>) {
   const activeFileId = useWorkbenchStore((s) => s.activeFileId);
   const openFile = useWorkbenchStore((s) => s.openFile);
   const loading = useFileTreeStore((s) => s.loadingDirs[`${root}:${node.data.path}`] === true);
-  const changeEntries = useTreeChangesStore((s) => s.entries);
-  const flashSeq = useTreeChangesStore((s) => s.entries[node.data.path]?.revision ?? 0);
 
   const data = node.data;
   const isDir = data.type === "dir";
@@ -85,11 +83,11 @@ export function FileTreeNode(props: NodeRendererProps<WorkspaceNode>) {
   const openable = isDir || !data.binary || workspaceMediaKind(data.name) !== null || isPreviewableBinary(data.name);
   const { Icon, className: iconClass } = fileIcon(data.name);
 
-  // 变更徽章：AI 编辑只会落在工作区根（project 根不装饰，避免同名路径误标）；
-  // 文件取自身 +a/-r，目录聚合子树变更数
   const decorate = root === "workspace";
-  const selfChange = decorate && !isDir ? (changeEntries[data.path] ?? null) : null;
-  const subTreeChanges = decorate && isDir ? dirChangeCount(changeEntries, data.path) : 0;
+  const change = useChangesStore((s) => decorate ? s.tree.entries.get(data.path) : undefined);
+  const subTreeChanges = useChangesStore((s) => decorate && isDir ? s.tree.directories.get(data.path) ?? 0 : 0);
+  const selfChange = isDir ? null : change;
+  const flashSeq = change?.revision;
 
   // 变更闪现：seq 变化时播放一次高亮动画（仅工作区根）
   const [flashing, setFlashing] = useState(false);

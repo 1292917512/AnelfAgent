@@ -2,7 +2,7 @@ import { create } from "zustand";
 import type { WorkspaceFile } from "@/lib/types";
 import { workspaceFileId, type WorkspaceFileRef } from "@/lib/workspace-file";
 
-export interface TabState { file: WorkspaceFile; draft: string }
+export interface TabState { file: WorkspaceFile; draft: string; loadedRevision?: number }
 interface FileEditorState {
   tabs: Map<string, TabState>;
   setTabs: (update: (tabs: Map<string, TabState>) => Map<string, TabState>) => void;

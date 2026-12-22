@@ -15,7 +15,7 @@ import type { WorkspaceRoot } from "@/lib/types";
 import { useWorkbenchStore } from "@/stores/workbench-store";
 import { useFileTreeStore } from "./file-tree-store";
 import { FileTreeSearch } from "./FileTreeSearch";
-import { hasTreeChanges, useTreeChangesStore } from "@/stores/tree-changes-store";
+import { useChangesStore } from "@/stores/changes-store";
 import { FileTree } from "./FileTree";
 
 /** 工具栏图标按钮 */
@@ -53,7 +53,7 @@ export function FileTreePanel() {
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const uploadDirRef = useRef("");
   const truncated = useFileTreeStore((s) => s.trees[root].truncated);
-  const changeEntries = useTreeChangesStore((s) => s.entries);
+  const changeCount = useChangesStore((s) => root === "workspace" ? s.tree.entries.size : 0);
   const store = useFileTreeStore.getState();
 
   // 变更过滤只对 workspace 根有意义：切根时复位（按钮在 project 根禁用，防止卡在开态）
@@ -126,7 +126,7 @@ export function FileTreePanel() {
             title={t("files.changedOnly")}
             aria-label={t("files.changedOnly")}
             aria-pressed={changedOnly}
-            disabled={root !== "workspace" || !hasTreeChanges(changeEntries)}
+            disabled={changeCount === 0}
             onClick={() => setChangedOnly((v) => !v)}
             className={cn(
               "flex min-h-9 items-center justify-center rounded transition-colors disabled:opacity-40 disabled:hover:bg-transparent",
@@ -154,7 +154,7 @@ export function FileTreePanel() {
 
       <div className="px-3 py-1.5 border-t border-border text-[10px] text-muted shrink-0 truncate">
         {changedOnly
-          ? t("files.changedOnlyHint", { count: Object.keys(changeEntries).length })
+          ? t("files.changedOnlyHint", { count: changeCount })
           : truncated
             ? t("files.truncated")
             : t("files.dragHint")}
