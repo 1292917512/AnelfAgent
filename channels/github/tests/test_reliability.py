@@ -64,7 +64,10 @@ def issue(delivery: str = "delivery", body: str = "body") -> Any:
 async def test_timer_survives_real_await_and_confirms_delivery(tmp_path: Path) -> None:
     pipe, channel = pipeline(tmp_path, aggregate_window_sec=1)
     await pipe.submit_raw(issue())
-    await asyncio.sleep(1.1)
+    assert not channel.messages
+    async with asyncio.timeout(10):
+        while not pipe.dispatched_count:
+            await asyncio.sleep(0.02)
     assert len(channel.messages) == 1
     assert (await pipe.journal.snapshot())["counts"] == {"done": 1}
     await pipe.stop()

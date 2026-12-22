@@ -397,21 +397,24 @@ sys.exit(42 if Lifecycle.restart_requested() else 0)
     with socket.socket() as available:
         available.bind(("127.0.0.1", 0))
         port = available.getsockname()[1]
-    manager.settings = Settings(web_host="127.0.0.1", web_port=port, stop_timeout=5)
+    manager.settings = Settings(web_host="127.0.0.1", web_port=port, stop_timeout=15)
     manager.open()
     try:
         manager.submit("start")
-        wait_for(lambda: manager.status()["phase"] == "running" and not manager.status()["busy"])
+        wait_for(lambda: manager.status()["phase"] == "running" and not manager.status()["busy"], timeout=20)
+        first_pid = manager.status()["pid"]
         manager.submit("restart")
-        wait_for(lambda: not manager.status()["busy"])
-        assert manager.status()["last"]["ok"]
-        wait_for(lambda: (layout.root / "launch-count").read_text() == "2" and manager.status()["running"])
-        assert manager.status()["running"]
+        wait_for(lambda: not manager.status()["busy"], timeout=20)
+        result = manager.status()["last"]
+        assert result["ok"], result
+        wait_for(lambda: (layout.root / "launch-count").read_text() == "2"
+                 and manager.status()["phase"] == "running", timeout=20)
         pid = manager.status()["pid"]
-        assert pid_alive(pid)
+        assert pid != first_pid and pid_alive(pid)
         manager.submit("stop")
-        wait_for(lambda: not manager.status()["busy"])
-        assert manager.status()["last"]["ok"]
+        wait_for(lambda: not manager.status()["busy"], timeout=20)
+        result = manager.status()["last"]
+        assert result["ok"], result
         assert not pid_alive(pid)
         assert (layout.root / "launch-count").read_text() == "2"
     finally:

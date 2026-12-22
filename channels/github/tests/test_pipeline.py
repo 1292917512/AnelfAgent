@@ -7,7 +7,6 @@ IMMEDIATE 冲刷顺序 / 安静时段降级 / 重点仓升级 / @提及升级 /
 
 from __future__ import annotations
 
-import asyncio
 import tempfile
 import time
 from typing import Any, List
@@ -107,11 +106,11 @@ class TestRouting:
 
     async def test_normal_buffered_then_aggregated(self) -> None:
         pipeline, channel, _, _ = _make_pipeline(
-            GitHubConfig(repos=[_sub()], aggregate_window_sec=0))
+            GitHubConfig(repos=[_sub()], aggregate_window_sec=999))
         await pipeline.submit_raw(_issue_event(1))
         await pipeline.submit_raw(_issue_event(2))
         assert channel.dispatched == []  # 窗内不派发
-        await asyncio.sleep(1.2)
+        await pipeline.flush_all()
         assert len(channel.dispatched) == 1
         text = channel.dispatched[0][1]
         assert "汇总" in text and "2 条" in text
@@ -195,11 +194,11 @@ class TestRouting:
 
     async def test_push_coalescing_same_branch(self) -> None:
         pipeline, channel, _, _ = _make_pipeline(
-            GitHubConfig(repos=[_sub()], aggregate_window_sec=0))
+            GitHubConfig(repos=[_sub()], aggregate_window_sec=999))
         await pipeline.submit_raw(_push_event(msg="c1"))
         await pipeline.submit_raw(_push_event(msg="c2"))
         await pipeline.submit_raw(_push_event(msg="c3"))
-        await asyncio.sleep(1.2)
+        await pipeline.flush_all()
         assert len(channel.dispatched) == 1
         text = channel.dispatched[0][1]
         assert "聚合" in text and "3 个 commit" in text
@@ -216,10 +215,12 @@ class TestRouting:
         await pipeline.stop()
 
     async def test_push_coalescing_keeps_different_and_unknown_actors_separate(self) -> None:
-        pipeline, channel, _, _ = _make_pipeline(GitHubConfig(repos=[_sub()], aggregate_window_sec=0))
+        pipeline, channel, _, _ = _make_pipeline(GitHubConfig(repos=[_sub()], aggregate_window_sec=999))
         for actor in ("alice", "bob", "", ""):
             await pipeline.submit_raw(_push_event(actor=actor, msg=f"commit by {actor or 'unknown'}"))
+        assert not channel.dispatched
         await pipeline.flush_all()
+        assert len(channel.dispatched) == 1
         text = channel.dispatched[0][1]
         assert "4 条" in text
         assert "by alice" in text and "by bob" in text
