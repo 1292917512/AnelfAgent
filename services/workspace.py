@@ -12,11 +12,12 @@ import hashlib
 import os
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict, Protocol
 
 from core.file_utils import atomic_write_bytes, file_write_lock
 from core.log import log
 from core.path import project_root
+from services.workspace_files import MAX_READ_BYTES, SKIP_DIRS, DirectoryTree, is_binary, search_files
 
 
 class UploadStream(Protocol):
@@ -25,7 +26,6 @@ class UploadStream(Protocol):
     async def read(self, n: int = -1) -> bytes: ...
     async def close(self) -> None: ...
 
-MAX_READ_BYTES = 512 * 1024
 _MAX_WRITE_BYTES = 2 * 1024 * 1024
 _MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 _TREE_MAX_ENTRIES = 500
@@ -34,15 +34,6 @@ _PROJECT_TREE_MAX_ENTRIES = 3000
 # 保证任何目录都能被逐层展开到
 _DIR_MAX_CHILDREN = 500
 _SEARCH_MAX_RESULTS = 30
-_SEARCHABLE_EXTS = {
-    ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".md", ".txt", ".yaml", ".yml",
-    ".toml", ".cfg", ".ini", ".html", ".css", ".xml", ".sh", ".sql", ".csv",
-}
-_SKIP_DIRS = {"__pycache__", ".git", "node_modules", ".venv", "venv", "dist", "build"}
-
-_TEXT_EXTS = _SEARCHABLE_EXTS | {
-    ".log", ".env", ".gitignore", ".dockerfile", ".conf", ".prompt",
-}
 
 
 class WorkspaceError(Exception):
@@ -112,90 +103,11 @@ class WorkspaceService:
         base = self.resolve(path, root)
         if not os.path.isdir(base):
             raise WorkspaceError(404, "目录不存在")
-        budget = [_PROJECT_TREE_MAX_ENTRIES if root == "project" else _TREE_MAX_ENTRIES]
-        stats: Dict[str, bool] = {"truncated": False}
-        children = self._list_dir(base, depth=depth, budget=budget, stats=stats, root=base_root, free=True)
-        return {
-            "path": "" if base == base_root else self.rel(base, root=base_root),
-            "children": children,
-            "truncated": stats["truncated"],
-        }
-
-    def _list_dir(
-        self,
-        dir_abs: str,
-        *,
-        depth: int,
-        budget: List[int],
-        stats: Dict[str, bool],
-        root: str = "",
-        free: bool = False,
-    ) -> List[Dict[str, Any]]:
-        """列出一层目录（文件夹优先，按名称排序），按需递归。free 语义同 _entry。"""
-        try:
-            names = sorted(os.listdir(dir_abs), key=lambda n: (not os.path.isdir(os.path.join(dir_abs, n)), n.lower()))
-        except OSError:
-            return []
-        nodes: List[Dict[str, Any]] = []
-        for name in names:
-            if name.startswith("."):
-                continue
-            if len(nodes) >= _DIR_MAX_CHILDREN:
-                stats["truncated"] = True
-                break
-            node = self._entry(os.path.join(dir_abs, name), depth=depth, budget=budget, stats=stats, root=root, free=free)
-            if node is None:
-                continue
-            nodes.append(node)
-        return nodes
-
-    def _entry(
-        self,
-        abs_path: str,
-        *,
-        depth: int,
-        budget: List[int],
-        stats: Dict[str, bool],
-        root: str = "",
-        free: bool = False,
-    ) -> Optional[Dict[str, Any]]:
-        """构建单个目录树条目。
-
-        budget[0] 为剩余全局配额（仅递归展开的层级消耗）；free=True 的层（请求目标
-        的直接子级）不消耗配额，保证逐层懒加载永远拿得到完整的一层。stats["truncated"]
-        记录本次请求是否发生过任何截断（配额耗尽或单层超限）。
-        """
-        if not free:
-            if budget[0] <= 0:
-                stats["truncated"] = True
-                return None
-            budget[0] -= 1
-        name = os.path.basename(abs_path)
-        try:
-            st = os.stat(abs_path)
-        except OSError:
-            return None
-        is_dir = os.path.isdir(abs_path)
-        if is_dir and name in _SKIP_DIRS:
-            return None
-        node: Dict[str, Any] = {
-            "name": name,
-            "path": self.rel(abs_path, root=root),
-            "type": "dir" if is_dir else "file",
-            "modified": int(st.st_mtime),
-        }
-        if is_dir:
-            node["has_children"] = _dir_has_visible_children(abs_path)
-            if depth > 0 and node["has_children"]:
-                ch = self._list_dir(abs_path, depth=depth - 1, budget=budget, stats=stats, root=root)
-                # 空列表不挂 children 键：has_children=True 且 children=[] 是配额截断
-                # 产物（第二层耗尽），缺席表示「有子项、未展开」，由前端懒加载补齐
-                if ch:
-                    node["children"] = ch
-        else:
-            node["size"] = st.st_size
-            node["binary"] = is_binary(abs_path)
-        return node
+        budget = _PROJECT_TREE_MAX_ENTRIES if root == "project" else _TREE_MAX_ENTRIES
+        tree = DirectoryTree(budget, _DIR_MAX_CHILDREN)
+        relative = "" if base == base_root else self.rel(base, root=base_root)
+        children = tree.read(base, relative, depth)
+        return {"path": relative, "children": children, "truncated": tree.truncated}
 
     # ------------------------------------------------------------------
     # 文件读写
@@ -336,7 +248,7 @@ class WorkspaceService:
         if not os.path.isdir(target_dir):
             raise WorkspaceError(404, "目标目录不存在")
         name = os.path.basename(filename or "").strip()
-        if not name or name.startswith(".") or name in _SKIP_DIRS:
+        if not name or name.startswith(".") or name in SKIP_DIRS:
             raise WorkspaceError(400, "非法文件名")
         fp = os.path.join(target_dir, name)
         if os.path.exists(fp):
@@ -381,65 +293,4 @@ class WorkspaceService:
 
     def search_files(self, q: str, limit: int = _SEARCH_MAX_RESULTS, root: str = "workspace") -> Dict[str, Any]:
         """在指定根内执行文件名 + 内容搜索（同步实现，调用方负责 to_thread）。"""
-        query = q.lower()
-        base = self.resolve_root(root)
-        name_hits: List[Dict[str, Any]] = []
-        content_hits: List[Dict[str, Any]] = []
-
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
-            for fname in filenames:
-                if fname.startswith("."):
-                    continue
-                fp = os.path.join(dirpath, fname)
-                rel = self.rel(fp, root=base)
-                if query in fname.lower():
-                    name_hits.append({"path": rel, "name": fname, "match": "name"})
-                    if len(name_hits) >= limit:
-                        break
-                ext = Path(fname).suffix.lower()
-                if ext not in _SEARCHABLE_EXTS or len(content_hits) >= limit:
-                    continue
-                try:
-                    if os.path.getsize(fp) > MAX_READ_BYTES:
-                        continue
-                    text = Path(fp).read_text("utf-8", errors="ignore")
-                except OSError:
-                    continue
-                idx = text.lower().find(query)
-                if idx >= 0:
-                    start = max(0, idx - 40)
-                    snippet = text[start:idx + len(q) + 60].replace("\n", " ")
-                    content_hits.append({"path": rel, "name": fname, "match": "content", "snippet": snippet})
-            if len(name_hits) >= limit and len(content_hits) >= limit:
-                break
-
-        return {"query": q, "files": (name_hits + content_hits)[:limit]}
-
-
-def is_binary(path: str) -> bool:
-    """通过扩展名与内容采样判断是否为二进制文件。"""
-    ext = Path(path).suffix.lower()
-    if ext in _TEXT_EXTS:
-        return False
-    try:
-        with open(path, "rb") as f:
-            chunk = f.read(1024)
-        return b"\x00" in chunk
-    except OSError:
-        return True
-
-
-def _dir_has_visible_children(dir_abs: str) -> bool:
-    """目录是否含有可见子项（与树渲染同一过滤口径：隐藏项 / _SKIP_DIRS 不算）。"""
-    try:
-        with os.scandir(dir_abs) as it:
-            for e in it:
-                if e.name.startswith("."):
-                    continue
-                if e.is_dir(follow_symlinks=False) and e.name in _SKIP_DIRS:
-                    continue
-                return True
-    except OSError:
-        pass
-    return False
+        return {"query": q, "files": search_files(self.resolve_root(root), q, limit)}

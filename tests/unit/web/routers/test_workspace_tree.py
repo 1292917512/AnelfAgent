@@ -71,6 +71,16 @@ class TestGetTree:
         assert result["path"] == "sub"
         assert [c["name"] for c in result["children"]] == ["a.txt"]
 
+    async def test_skipped_directories_do_not_consume_prefetch_budget(
+        self, ws: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        (ws / "sub" / "node_modules").mkdir()
+        monkeypatch.setattr(ws_mod, "_TREE_MAX_ENTRIES", 1)
+        result = await get_tree(path="", depth=1, root="workspace")
+        sub = next(item for item in result["children"] if item["name"] == "sub")
+        assert result["truncated"] is False
+        assert [child["path"] for child in sub["children"]] == ["sub/a.txt"]
+
     async def test_subdir_named_like_workspace_keeps_its_path(self, ws: Path) -> None:
         nested = ws / ws.name
         nested.mkdir()
@@ -200,6 +210,36 @@ class TestSearchFiles:
         (ws / "anelf-report.txt").write_text("x")
         result = await search_files(q="anelf", limit=30, root="workspace")
         assert any(h["path"] == "anelf-report.txt" and h["match"] == "name" for h in result["files"])
+
+    async def test_each_path_has_one_place_and_exact_names_beat_early_substrings(self, ws: Path) -> None:
+        (ws / "old-budget.md.bak").write_text("x")
+        (ws / "sub" / "budget.md").write_text("budget.md")
+        (ws / "notes.txt").write_text("See budget.md")
+        result = await search_files(q="budget.md", limit=3, root="workspace")
+        assert [(hit["path"], hit["match"]) for hit in result["files"]] == [
+            ("sub/budget.md", "name"), ("old-budget.md.bak", "name"), ("notes.txt", "content"),
+        ]
+        assert result["files"][-1]["snippet"] == "See budget.md"
+        limited = await search_files(q="budget.md", limit=1, root="workspace")
+        assert limited["files"] == result["files"][:1]
+
+    async def test_relative_path_disambiguates_same_filename_without_content_reads(
+        self, ws: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        (ws / "budget.md").write_text("old")
+        (ws / "sub" / "budget.md").write_text("new")
+        reads: list[Path] = []
+        read = Path.read_text
+
+        def tracked(path: Path, encoding: str, errors: str) -> str:
+            reads.append(path)
+            return read(path, encoding, errors)
+
+        monkeypatch.setattr(Path, "read_text", tracked)
+        for term in ("sub/budget", r"sub\budget.md", "./sub/BUDGET.md"):
+            result = await search_files(q=term, limit=1, root="workspace")
+            assert [hit["path"] for hit in result["files"]] == ["sub/budget.md"]
+        assert reads == []
 
     async def test_project_root(self, ws, tmp_path, monkeypatch) -> None:
         proot = tmp_path / "proj"
