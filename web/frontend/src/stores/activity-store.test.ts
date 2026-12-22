@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ActivityRun } from "@/lib/types/activity";
+import type { ActivityDelta, ActivityRun } from "@/lib/types/activity";
+import { ActivityStreamDecoder } from "@/lib/activity-stream";
 import { useActivityStore } from "./activity-store";
 import { api } from "@/lib/api/client";
 
@@ -10,6 +11,37 @@ const run = (id: string, revision: number, status = "running"): ActivityRun => (
 });
 beforeEach(() => { vi.clearAllMocks(); useActivityStore.setState({ epoch: "", snapshotRevision: 0, syncedAt: 0, checkedAt: 0, runs: [], loaded: false, loading: false, clearing: false, error: null }); });
 afterEach(() => { vi.useRealTimers(); });
+
+it("rejects ambiguous patches without advancing the stream baseline", () => {
+  const decoder = new ActivityStreamDecoder();
+  const text = { id: "a", kind: "text" as const, content: "A", ts: 1 };
+  const other = { ...text, id: "b", content: "B" };
+  const baseline = decoder.receive("p", { ...run("r", 1), entries: [text, other], entry_count: 2 });
+  const delta: ActivityDelta = {
+    epoch: "p", base_revision: 1, run: { id: "r", revision: 2 }, entries: [], appends: [],
+  };
+  const append = { id: "b", text: "2" };
+  for (const patch of [
+    { entries: [{ ...text, id: "unlisted" }] },
+    { entries: [text, text] },
+    { entry_order: ["a", "a"] },
+    { entry_order: ["a"], appends: [append] },
+    { entries: [other], appends: [append] },
+    { appends: [append, append] },
+    { appends: [{ id: "lost", text: "x" }] },
+  ]) expect(decoder.apply({ ...delta, ...patch })).toBeNull();
+
+  const updated = decoder.apply({ ...delta, appends: [append] })!;
+  expect(updated.entries[0]).toBe(text);
+  expect(updated.entries[1]).toMatchObject({ content: "B2" });
+  expect(baseline.entries).toEqual([text, other]);
+  const meta = decoder.apply({ ...delta, base_revision: 2, run: { id: "r", revision: 3, status: "completed" } })!;
+  expect(meta.entries).toBe(updated.entries);
+  const reordered = decoder.apply({ ...delta, base_revision: 3, run: { id: "r", revision: 4 },
+    entry_order: ["b", "c", "a"], entries: [{ ...text, id: "c" }], appends: [{ id: "a", text: "1" }],
+  })!;
+  expect(reordered.entries).toEqual([{ ...other, content: "B2" }, { ...text, id: "c" }, { ...text, content: "A1" }]);
+});
 
 it("merges HTTP deltas, removes evicted rounds and keeps newer live updates without resending old content", async () => {
   const store = useActivityStore.getState();
@@ -40,6 +72,9 @@ it("retains the entry list for metadata-only revisions and replaces it for conte
   store.receive("p", { ...record, revision: 3, entries: [{ ...record.entries[0]!, content: "Changed" }] });
   expect(useActivityStore.getState().runs[0]!.entries).not.toBe(original);
   expect(useActivityStore.getState().runs[0]!.entries[0]).toMatchObject({ content: "Changed" });
+  const changed = useActivityStore.getState().runs[0]!.entries[0]!;
+  store.receive("p", { ...record, revision: 4, entries: [{ ...changed, id: "other" }, { ...changed }] });
+  expect(useActivityStore.getState().runs[0]!.entries[1]).toBe(changed);
 });
 
 it("bounds snapshot recovery even while another channel continues streaming", async () => {

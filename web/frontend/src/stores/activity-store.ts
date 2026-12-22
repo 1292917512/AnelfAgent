@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { replaceEqualDeep } from "@tanstack/react-query";
 import { api } from "@/lib/api/client";
 import { hasActiveWork } from "@/lib/chat-activity";
-import type { ActivityRun, ActivitySnapshot } from "@/lib/types/activity";
+import type { ActivityEntry, ActivityRun, ActivitySnapshot } from "@/lib/types/activity";
 
 function retainRuns(runs: ActivityRun[]): ActivityRun[] {
   const ordered = [...runs].sort((a, b) => a.started_at - b.started_at || a.id.localeCompare(b.id));
@@ -13,18 +13,34 @@ function retainRuns(runs: ActivityRun[]): ActivityRun[] {
   return ordered;
 }
 
-/** 按步骤身份复用未变化的内容，截断和重排不会让已完成结果反复渲染。 */
+/** 只有位置变化时才按 ID 建索引，流式正文直接沿用解码器的未变步骤。 */
+function reconcileEntries(previous: ActivityEntry[], incoming: ActivityEntry[]): ActivityEntry[] {
+  if (previous === incoming) return previous;
+  let byId: Map<string, ActivityEntry> | undefined;
+  let merged: ActivityEntry[] | undefined;
+  let unchanged = previous.length === incoming.length;
+  for (let i = 0; i < incoming.length; i++) {
+    const entry = incoming[i]!;
+    const before = previous[i];
+    if (before === entry) continue;
+    if (before?.id !== entry.id) byId ??= new Map(previous.map((item) => [item.id, item]));
+    const value = replaceEqualDeep(byId ? byId.get(entry.id) : before, entry);
+    if (value !== before) unchanged = false;
+    if (value !== entry) {
+      merged ??= incoming.slice();
+      merged[i] = value;
+    }
+  }
+  return unchanged ? previous : merged ?? incoming;
+}
+
 function reconcileRun(previous: ActivityRun | undefined, incoming: ActivityRun): ActivityRun {
   if (!previous) return incoming;
-  const entries = new Map(previous.entries.map((entry) => [entry.id, entry]));
-  const reconciled = incoming.entries.map((entry) => replaceEqualDeep(entries.get(entry.id), entry));
-  return {
-    ...incoming,
-    source: replaceEqualDeep(previous.source, incoming.source),
-    skills: replaceEqualDeep(previous.skills, incoming.skills),
-    entries: reconciled.length === previous.entries.length && reconciled.every((entry, index) => entry === previous.entries[index])
-      ? previous.entries : reconciled,
-  };
+  const entries = reconcileEntries(previous.entries, incoming.entries);
+  const source = replaceEqualDeep(previous.source, incoming.source);
+  const skills = replaceEqualDeep(previous.skills, incoming.skills);
+  if (entries === incoming.entries && source === incoming.source && skills === incoming.skills) return incoming;
+  return { ...incoming, source, skills, entries };
 }
 
 interface ActivityState {
