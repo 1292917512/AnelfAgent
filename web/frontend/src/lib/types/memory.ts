@@ -491,6 +491,10 @@ export interface MemoryListItem {
 export interface MemorySearchHit {
   merge_blocked?: boolean;
   id: string;
+  reference?: string;
+  path?: string;
+  start_line?: number;
+  end_line?: number;
   snippet: string;
   source: string;
   memory_type: string;

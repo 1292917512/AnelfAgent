@@ -21,6 +21,11 @@ class TextPassage:
     start: int
     end: int
 
+    def line_range(self, source: str, first_line: int) -> tuple[int, int]:
+        """原文中的闭区间行号，末尾换行不占用下一行。"""
+        start = first_line + source.count("\n", 0, self.start)
+        return start, start + source.count("\n", self.start, max(self.start, self.end - 1))
+
 
 def passage_around(text: str, start: int, end: int, *, max_chars: int) -> TextPassage:
     """在预算内保留指定证据，优先完整行，超长证据明确截断。"""
@@ -52,6 +57,10 @@ def select_passage(text: str, terms: Iterable[str], *, max_chars: int = 500) -> 
     if not words:
         return passage_around(text, 0, 0, max_chars=max_chars)
     pattern = re.compile("|".join(re.escape(word) for word in words), re.IGNORECASE)
+    if len(words) == 1:
+        match = pattern.search(text)
+        start, end = match.span() if match else (0, 0)
+        return passage_around(text, start, end, max_chars=max_chars)
     return select_matching_passage(text, pattern.finditer(text), max_chars=max_chars)
 
 

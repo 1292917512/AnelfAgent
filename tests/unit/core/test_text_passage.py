@@ -46,6 +46,14 @@ def test_oversized_match_stays_bounded() -> None:
     assert len(passage.text) <= 30
 
 
+@pytest.mark.parametrize(("text", "lines"), [
+    ("", (7, 7)), ("标题\n", (7, 7)), ("a\nb\n", (7, 8)), ("a" * 130 + "\nb\nc\n", (8, 9)),
+])
+def test_line_range_tracks_only_the_visible_source(text: str, lines: tuple[int, int]) -> None:
+    passage = select_passage(text, ("b",), max_chars=50)
+    assert passage.line_range(text, 7) == lines
+
+
 def test_passage_keeps_adjacent_qualification_and_original_text() -> None:
     evidence = "约束：不要对所有站点启用代理。\nssh_exec 默认直连，仅在调用参数明确要求时使用代理。"
     text = "背景信息\n" * 100 + evidence + "\n其他内容\n" * 100

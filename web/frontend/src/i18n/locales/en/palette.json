@@ -6,6 +6,7 @@
   "group_nav": "Navigation",
   "group_actions": "Quick Actions",
   "group_config": "Config Items",
+  "moreConfig": "Show more settings",
   "result_memory": "Memory",
   "result_conversation": "Chat",
   "result_file": "File",
@@ -18,5 +19,6 @@
   "action_logout": "Log out",
   "menu": "Menu",
   "searching": "Searching content…",
+  "searchPartial": "Some sources are unavailable. Open global search to retry.",
   "searchFailed": "Content search is unavailable. Pages and settings are still searchable."
 }

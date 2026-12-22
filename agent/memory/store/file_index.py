@@ -64,7 +64,7 @@ def _passages(results: list[Dict[str, Any]], query: str, notes_root: Path | None
             passage, anchor = note_passage(text, terms, item["start_line"])
             passages[item["id"]] = (text, passage)
             item["note_anchor"] = anchor
-            item["note_end"] = item["start_line"] + text.count("\n", 0, max(passage.start, passage.end - 1))
+            _, item["note_end"] = passage.line_range(text, item["start_line"])
             if claims and notes_root is not None:
                 item["note_conclusion"] = ConclusionPassage.select(passage.text, claims)
     if notes_root is not None:
@@ -84,8 +84,7 @@ def _passages(results: list[Dict[str, Any]], query: str, notes_root: Path | None
             "chunk_end_line": result["end_line"],
             "truncated": passage.start > 0 or passage.end < len(text),
         }
-        result["start_line"] = origin + text.count("\n", 0, passage.start)
-        result["end_line"] = origin + text.count("\n", 0, max(passage.start, passage.end - 1))
+        result["start_line"], result["end_line"] = passage.line_range(text, origin)
         result["snippet"] = passage.text
     return results
 

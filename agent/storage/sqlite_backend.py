@@ -1570,14 +1570,14 @@ class SqliteBackend:
         return await cursor.fetchone() is not None
 
     async def search_conversation_global(self, keyword: str, *, limit: int = 20) -> list[dict]:
-        """跨 scope 关键词搜索会话消息（LIKE 匹配，按时间倒序）。"""
-        if not keyword:
+        """按字面关键词跨会话查询，同一时间优先返回后写入的消息。"""
+        if not keyword or limit <= 0:
             return []
         db = await self._get_db()
         cursor = await db.execute(
             "SELECT id, scope_type, scope_id, role, content, ts_ns FROM conversation_messages "
-            "WHERE content LIKE ? ORDER BY ts_ns DESC LIMIT ?",
-            (f"%{keyword}%", int(limit)),
+            "WHERE content LIKE ? ESCAPE '\\' ORDER BY ts_ns DESC, id DESC LIMIT ?",
+            (f"%{escape_like(keyword)}%", int(limit)),
         )
         rows = list(await cursor.fetchall())
         return [

@@ -1,4 +1,5 @@
 import type { LogEntry } from "./logs";
+import type { MemorySearchHit } from "./memory";
 
 export interface WorkspaceContext {
   active_file: string | null;
@@ -37,9 +38,12 @@ export interface WorkspaceSearchHit {
   snippet?: string;
 }
 
+export type SearchGroup = "memory" | "logs" | "files" | "conversations";
+
 export interface GlobalSearchResult {
   query: string;
-  memory: { id: number; snippet: string; memory_type: string; tags: string[]; score: number }[];
+  unavailable?: SearchGroup[];
+  memory: MemorySearchHit[];
   logs: LogEntry[];
   files: WorkspaceSearchHit[];
   conversations: { id: number; scope: string; role: string; snippet: string; time: string }[];

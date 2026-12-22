@@ -6,6 +6,7 @@
   "group_nav": "页面导航",
   "group_actions": "快捷操作",
   "group_config": "配置项",
+  "moreConfig": "显示更多配置项",
   "result_memory": "记忆",
   "result_conversation": "会话",
   "result_file": "文件",
@@ -18,5 +19,6 @@
   "action_logout": "退出登录",
   "menu": "菜单",
   "searching": "正在搜索内容…",
+  "searchPartial": "部分来源暂不可用，可在全局搜索中重试。",
   "searchFailed": "内容搜索暂不可用，仍可搜索功能和配置项。"
 }

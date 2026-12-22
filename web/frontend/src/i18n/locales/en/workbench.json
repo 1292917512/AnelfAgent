@@ -67,6 +67,7 @@
     "placeholder": "Global search: memory / logs / files / chats…",
     "searching": "Searching…",
     "hint": "Type a keyword to search all data sources at once",
+    "partial": "Temporarily unavailable · {{sources}}",
     "noResults": "No results found",
     "groups": {
       "memory": "Memory",

@@ -67,6 +67,7 @@
     "placeholder": "全局搜索：记忆 / 日志 / 文件 / 会话…",
     "searching": "搜索中…",
     "hint": "输入关键词，一次搜索全部数据源",
+    "partial": "以下来源暂不可用 · {{sources}}",
     "noResults": "没有找到匹配结果",
     "groups": {
       "memory": "记忆",

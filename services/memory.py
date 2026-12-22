@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional
 from uuid import uuid4
 
-from agent.memory.memory_types import GOAL_SOURCE
+from agent.memory.memory_types import GOAL_SOURCE, MemorySearchResult
 from agent.memory.note_references import file_reference
 from agent.memory.notes import NoteConflict as NoteConflict
 from agent.memory.profiles import ProfileWriter
@@ -26,6 +26,7 @@ from core.async_helper import finish_owned
 from core.file_utils import atomic_binary_writer
 from core.log import log
 from core.tags import strip_message_meta_tags
+from core.text_passage import select_passage
 from services._runtime import require_runtime
 from services.workspace_context import strip_workspace_context
 
@@ -65,6 +66,25 @@ def _parse_memory_type(type_str: Optional[str]):
         return MemoryType(type_str)
     except ValueError:
         return None
+
+
+def _search_hit(result: MemorySearchResult, query: str) -> dict[str, Any]:
+    passage = select_passage(result.snippet, (query,), max_chars=300)
+    hit: dict[str, Any] = {
+        "id": result.id, "snippet": passage.text, "score": round(result.score, 3),
+        "source": result.source, "memory_type": result.memory_type or "",
+        "tags": result.tags, "path": result.path, "dataset": result.dataset_name,
+        "provenance": {**result.provenance, "origins": [], **visible_provenance(result.provenance)},
+    }
+    if ref := result.memory_reference():
+        hit["reference"] = ref
+    if result.source == "file" and result.start_line > 0:
+        hit["start_line"], hit["end_line"] = passage.line_range(result.snippet, result.start_line)
+    if result.version is not None:
+        hit["version"] = result.version
+    if result.merge_blocked:
+        hit["merge_blocked"] = True
+    return hit
 
 
 class MemoryService:
@@ -307,17 +327,7 @@ class MemoryService:
             query_tags=tag_list,
             resolve_sources=store.resolve_memory_references,
         )
-        return [
-            {
-                "id": r.id, "snippet": r.snippet[:300], "score": round(r.score, 3),
-                "source": r.source, "memory_type": r.memory_type or "",
-                **({"version": r.version} if r.version is not None else {}),
-                **({"merge_blocked": True} if r.merge_blocked else {}),
-                "tags": r.tags, "path": r.path, "dataset": r.dataset_name,
-                "provenance": {**r.provenance, "origins": [], **visible_provenance(r.provenance)},
-            }
-            for r in results
-        ]
+        return [_search_hit(result, query) for result in results]
 
     def get_probe_status(self) -> Dict[str, Any]:
         """异步深探观测面：开关/计数器/各 scope 渲染状态（诊断注入是否发生）。"""

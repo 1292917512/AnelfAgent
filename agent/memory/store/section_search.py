@@ -41,9 +41,9 @@ def section_passages(root: Path, rows: list[dict[str, Any]], query: str) -> list
             if files:
                 provenance["file_references"] = files[:2]
             folded = body.casefold()
+            first_line, last_line = passage.line_range(text, start)
             found.append({"id": f"{path}#L{start}", "path": path,
-                          "start_line": start + text.count("\n", 0, passage.start),
-                          "end_line": start + text.count("\n", 0, max(passage.start, passage.end - 1)),
+                          "start_line": first_line, "end_line": last_line,
                           "snippet": passage.text, "note_signature": note.signature, "provenance": provenance,
                           "note_references": tuple(dict.fromkeys(int(ref.parts[0]) for ref in refs if ref.kind == "memory"))[:4],
                           "note_conclusion": ConclusionPassage.select(passage.text, claims),

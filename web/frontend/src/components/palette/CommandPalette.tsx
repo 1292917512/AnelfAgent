@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { useQuery } from "@tanstack/react-query";
 import { Command } from "cmdk";
-import { Search, SlidersHorizontal } from "lucide-react";
+import { Search } from "lucide-react";
 import { useAppStore } from "@/stores/app-store";
 import { useWorkbenchStore } from "@/stores/workbench-store";
 import { PaletteResults } from "./PaletteResults";
@@ -11,8 +10,8 @@ import { PaletteActions } from "./PaletteActions";
 import { groupCls, itemCls } from "./paletteStyles";
 import { getNavigation } from "@/lib/navigation";
 import { searchApi } from "@/lib/api";
-import { configMetaQuery } from "@/lib/config-queries";
-import { configHref } from "@/lib/config-navigation";
+import { PaletteConfig } from "./PaletteConfig";
+import { paletteFilter } from "./paletteFilter";
 import type { GlobalSearchResult } from "@/lib/types";
 
 /** 全局命令面板（⌘K / Ctrl+K）：页面导航 + 快捷操作 + 全局搜索 */
@@ -24,17 +23,6 @@ export function CommandPalette() {
   const [results, setResults] = useState<GlobalSearchResult | null>(null);
   const seqRef = useRef(0);
   const [searchState, setSearchState] = useState<"idle" | "loading" | "error">("idle");
-
-  // 配置项索引（⌘K 直接定位配置，跳转 /config?key= 深链）
-  const { data: configMeta } = useQuery({
-    ...configMetaQuery,
-    staleTime: 60_000,
-    enabled: open,
-  });
-  const configItems = useMemo(
-    () => (configMeta?.groups ?? []).flatMap((g) => g.items),
-    [configMeta],
-  );
 
   const navigate = useNavigate();
   const { t } = useTranslation("palette");
@@ -57,7 +45,7 @@ export function CommandPalette() {
       searchApi
         .global(q, 5, controller.signal)
         .then((r) => {
-          if (seq === seqRef.current) { setResults(r.data); setSearchState("idle"); }
+          if (seq === seqRef.current) { setResults({ ...r.data, query: q }); setSearchState("idle"); }
         })
         .catch(() => {
           if (seq === seqRef.current && !controller.signal.aborted) { setResults(null); setSearchState("error"); }
@@ -83,13 +71,15 @@ export function CommandPalette() {
   };
 
   const hasResults =
-    results !== null &&
+    results?.query === query.trim() &&
     (results.memory.length > 0 ||
       results.conversations.length > 0 ||
+      results.logs.length > 0 ||
+      !!results.unavailable?.length ||
       results.files.length > 0);
 
   return (
-    <Command label={t("label")} loop className="flex min-h-0 flex-col">
+    <Command label={t("label")} filter={paletteFilter} loop className="flex min-h-0 flex-col">
       <div className="integrated-field palette-search flex items-center gap-3 px-4 border-b border-border">
         <Search size={16} className="shrink-0 text-muted" />
         <Command.Input
@@ -105,13 +95,14 @@ export function CommandPalette() {
       </div>
 
       {searchState !== "idle" && <p role={searchState === "error" ? "alert" : "status"} className="px-4 py-2 text-xs text-muted">{t(searchState === "loading" ? "searching" : "searchFailed")}</p>}
+      {!!results?.unavailable?.length && <p role="status" className="px-4 py-2 text-xs text-muted">{t("searchPartial")}</p>}
       <Command.List className="min-h-0 max-h-[52dvh] overflow-y-auto overscroll-contain p-2">
-        <Command.Empty className="px-3 py-6 text-center text-sm text-muted">
+        {searchState === "idle" && <Command.Empty className="px-3 py-6 text-center text-sm text-muted">
           {t("empty")}
-        </Command.Empty>
+        </Command.Empty>}
 
         {hasResults && results && (
-          <PaletteResults results={results} query={query.trim()} onGo={go} onOpenSearchPanel={openSearchPanel} />
+          <PaletteResults results={results} onGo={go} onOpenSearchPanel={openSearchPanel} />
         )}
 
         <Command.Group heading={t("group_nav")} className={groupCls}>
@@ -138,26 +129,7 @@ export function CommandPalette() {
 
         <PaletteActions onClose={close} onOpenSearchPanel={openSearchPanel} />
 
-        {/* 配置项索引：仅在输入查询时参与过滤，跳转配置中心深链 */}
-        {query.trim().length > 0 && (
-          <Command.Group heading={t("group_config")} className={groupCls}>
-            {configItems.map((item) => (
-              <Command.Item
-                key={item.key}
-                value={`${item.description} ${item.key}`}
-                keywords={[item.key]}
-                className={itemCls}
-                onSelect={() => go(configHref({ key: item.key }))}
-              >
-                <SlidersHorizontal size={15} className="shrink-0 text-muted" />
-                <span>{item.description}</span>
-                <span className="ml-auto shrink-0 text-[10px] font-mono text-muted">
-                  {item.key}
-                </span>
-              </Command.Item>
-            ))}
-          </Command.Group>
-        )}
+        <PaletteConfig open={open} query={query} onGo={go} />
       </Command.List>
     </Command>
   );

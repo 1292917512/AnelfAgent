@@ -57,3 +57,11 @@ async def test_keyword_search_treats_identifier_as_literal(sqlite):
     for token in ("build_alpha", "build%alpha"):
         hits = await sqlite.search_conversation_keyword("user", "qq:1", [token], skip_recent=0)
         assert [r["content"] for r in hits] == ["使用 " + token]
+
+
+async def test_global_search_matches_literals_across_channels_and_breaks_time_ties(sqlite):
+    for scope, value in (("qq:42", "build_25%"), ("telegram:42", "buildX250"), ("webui:42#work", "BUILD_25%")):
+        await sqlite.append_conversation(scope_type="user", scope_id=scope, role="user", content=value, ts_ns=73)
+    hits = await sqlite.search_conversation_global("build_25%")
+    assert [hit["scope_id"] for hit in hits] == ["webui:42#work", "qq:42"]
+    assert await sqlite.search_conversation_global("build_25%", limit=1) == hits[:1]

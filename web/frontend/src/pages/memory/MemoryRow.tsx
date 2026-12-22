@@ -3,7 +3,8 @@ import { Check, Pencil, ThumbsDown, Trash2, X } from "lucide-react";
 import { MemoryEditor } from "./MemoryEditor";
 import type { EditDispatch } from "./useMemoryEdits";
 import { useTranslation } from "react-i18next";
-import { MemoryRecordLink, MemoryTagLink } from "@/components/common/MemorySourceLink";
+import { MemoryRecordLink, MemorySourceLink, MemoryTagLink } from "@/components/common/MemorySourceLink";
+import { memorySearchTarget } from "@/lib/memory-navigation";
 import { Button } from "@/components/ui/Button";
 import type { MemoryListItem, MemoryEdit, MemorySearchHit, MergeCandidate } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -37,6 +38,7 @@ export const MemoryRow = memo(function MemoryRow({
   const reflection = editable && item.tags?.includes("type:reflection");
   const disabled = busy || !editable;
   const content = "content" in item ? item.content : item.snippet;
+  const target = "snippet" in item && !localId ? memorySearchTarget(item) : undefined;
   const blocked = !editable || !Number.isSafeInteger(version) || version < 1 || item.merge_blocked
     || type === "permanent" || type === "entity";
 
@@ -54,7 +56,7 @@ export const MemoryRow = memo(function MemoryRow({
           </span>}
           <span className="min-w-0 break-all tabular-nums">{localId
             ? <MemoryRecordLink reference={localId}>#{localId}</MemoryRecordLink>
-            : `#${item.id}`}</span>
+            : <MemorySourceLink to={target?.href}>{target?.label ?? `#${item.id}`}</MemorySourceLink>}</span>
           {blocked && editable && <span title={t("mergeBlocked")}>{t("cannotMerge")}</span>}
         </div>
         <div className="ml-auto flex items-center">

@@ -1,3 +1,5 @@
+import type { MemorySearchHit } from "./types";
+
 /** 保留 SQLite 整数的十进制精度，数字来源已丢失精度时不能用作定位。 */
 export function memoryRecordId(value: unknown): string | undefined {
   if (typeof value !== "string" && !(typeof value === "number" && Number.isSafeInteger(value))) return;
@@ -7,6 +9,18 @@ export function memoryRecordId(value: unknown): string | undefined {
 
 export function eventNoteDate(path: string): string | undefined {
   return /^memory\/events\/(\d{4}-\d{2}-\d{2})\.md$/.exec(path)?.[1];
+}
+
+/** 仅已核实的主库引用和受管便签可直达原文。 */
+export function memorySearchTarget(hit: MemorySearchHit) {
+  if (hit.source === "file" && hit.path) {
+    const label = hit.start_line ? `${hit.path}:${hit.start_line}` : hit.path;
+    return { label, href: noteHref(hit.path, hit.start_line) };
+  }
+  if ((hit.source === "memory" || hit.source === "cognee_chunk") && hit.reference?.startsWith("mem:")) {
+    return { label: hit.reference, href: memoryReferenceHref(hit.reference) };
+  }
+  return { label: hit.id };
 }
 
 /** 已有原文优先进入专用阅读页，其他原生引用沿只读导航查询。 */
