@@ -1,63 +1,74 @@
-/** 提及面板状态（输入框 @ 触发，防抖搜索 workspace 文件） */
-
-import { useEffect, useRef, useState } from "react";
-import { workspaceApi } from "@/lib/api";
+import { useId, useMemo, useState, type KeyboardEvent, type RefObject } from "react";
+import { fileReferenceMarkdown } from "@/lib/file-reference";
 import type { WorkspaceSearchHit } from "@/lib/types";
+import { useWorkspaceSearch } from "../useWorkspaceSearch";
 
-export interface MentionState {
-  /** 面板是否打开 */
-  open: boolean;
-  /** @ 后的查询词（不含 @） */
-  query: string;
-  /** @ 在文本中的起始下标（选中后按 [start, cursor) 替换） */
-  start: number;
-  /** 候选列表 */
-  items: WorkspaceSearchHit[];
-  loading: boolean;
-  /** 键盘高亮下标 */
-  activeIndex: number;
+function detectMention(text: string, cursor: number) {
+  if (cursor <= 0 || cursor > text.length || /\s/.test(text.charAt(cursor - 1))) return null;
+  const start = text.lastIndexOf("@", cursor - 1);
+  if (start < 0 || (start > 0 && !/\s/.test(text.charAt(start - 1)))) return null;
+  const query = text.slice(start + 1, cursor);
+  return /\s/.test(query) ? null : { query, start };
 }
 
-const DEBOUNCE_MS = 200;
-const MAX_ITEMS = 30;
+export function useMention(
+  chatId: string, input: string, setInput: (value: string) => void, ref: RefObject<HTMLTextAreaElement | null>,
+) {
+  const id = useId();
+  const [caret, setCaret] = useState({ chatId, offset: 0, index: 0, dismissed: false });
+  const cursor = caret.chatId === chatId && !caret.dismissed ? caret.offset : 0;
+  const mention = useMemo(() => detectMention(input, cursor), [input, cursor]);
+  const { hits: items = [], waiting, error } = useWorkspaceSearch(mention?.query ?? "", "workspace", 200);
+  const activeIndex = caret.index < items.length ? caret.index : 0;
+  const selected = items[activeIndex];
 
-/** 从光标位置向前找最近的 @ 触发词（@ 前须是行首/空白，防邮箱等误触发） */
-export function detectMention(text: string, cursor: number): { query: string; start: number } | null {
-  const head = text.slice(0, cursor);
-  const at = head.lastIndexOf("@");
-  if (at < 0) return null;
-  const prev = at > 0 ? head[at - 1] : "";
-  if (prev && !/\s/.test(prev)) return null;
-  const query = head.slice(at + 1);
-  // 查询词里出现空白/换行即退出提及态
-  if (/[\s]/.test(query)) return null;
-  return { query, start: at };
-}
+  function setIndex(index: number) {
+    if (index !== caret.index) setCaret({ ...caret, index });
+  }
 
-/** 提及搜索 Hook：query 变化防抖调用 workspace 搜索，丢弃陈旧结果 */
-export function useMentionSearch(query: string, open: boolean) {
-  const [items, setItems] = useState<WorkspaceSearchHit[]>([]);
-  const [loading, setLoading] = useState(false);
-  const pendingRef = useRef("");
+  function trackSelection(element: HTMLTextAreaElement, edited = false) {
+    const offset = element.selectionStart === element.selectionEnd ? element.selectionStart : 0;
+    // 部分浏览器在方向键或 Escape 后重复触发相同光标位置的 select。
+    setCaret(current => !edited && current.chatId === chatId && current.offset === offset
+      ? current : { chatId, offset, index: 0, dismissed: false });
+  }
 
-  useEffect(() => {
-    if (!open) {
-      setItems([]);
-      setLoading(false);
-      return;
+  function pick(hit: WorkspaceSearchHit) {
+    if (!mention) return;
+    const link = fileReferenceMarkdown({ path: hit.path, root: "workspace", isDir: false }, hit.name);
+    const next = input.slice(0, mention.start) + link + input.slice(cursor);
+    const pos = mention.start + link.length;
+    setInput(next);
+    setCaret({ ...caret, offset: pos, dismissed: true });
+    requestAnimationFrame(() => {
+      const element = ref.current;
+      if (!element || element.value !== next) return;
+      element.focus();
+      element.setSelectionRange(pos, pos);
+    });
+  }
+
+  function handleKey(event: KeyboardEvent) {
+    if (!mention) return false;
+    const { key } = event;
+    if (key === "Escape") {
+      setCaret({ ...caret, dismissed: true });
+      event.stopPropagation();
+    } else if (selected && (key === "ArrowDown" || key === "ArrowUp")) {
+      setIndex((activeIndex + (key === "ArrowDown" ? 1 : -1) + items.length) % items.length);
+    } else if (selected && (key === "Tab" || key === "Enter") && !event.shiftKey) {
+      pick(selected);
+    } else if (!waiting || key !== "Enter" || event.shiftKey) {
+      return false;
     }
-    pendingRef.current = query;
-    setLoading(true);
-    const timer = setTimeout(() => {
-      workspaceApi.search(query, MAX_ITEMS).then((r) => {
-        // 丢弃陈旧结果（query 已变）
-        if (pendingRef.current !== query) return;
-        setItems(r.data.files ?? []);
-        setLoading(false);
-      }).catch(() => setLoading(false));
-    }, DEBOUNCE_MS);
-    return () => clearTimeout(timer);
-  }, [query, open]);
+    event.preventDefault();
+    return true;
+  }
 
-  return { items, loading };
+  return {
+    panel: mention && { id, query: mention.query, items, loading: waiting, error, activeIndex, onPick: pick, onHover: setIndex },
+    controls: mention && { "aria-controls": id, "aria-activedescendant": selected ? `${id}-${activeIndex}` : undefined },
+    handleKey,
+    trackSelection,
+  };
 }

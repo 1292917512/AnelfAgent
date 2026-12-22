@@ -95,6 +95,8 @@
     "spoken": "Spoken aloud"
   },
   "mention": {
+    "label": "Workspace files",
+    "hint": "Type a file name to search the workspace",
     "searching": "Searching workspace files…",
     "empty": "No matching files"
   },

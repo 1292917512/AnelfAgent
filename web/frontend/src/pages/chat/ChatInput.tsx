@@ -1,15 +1,13 @@
 import { useTranslation } from "react-i18next";
 import { Paperclip, Send, Square } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { Button } from "@/components/ui";
 import { useChatStore } from "@/stores/chat-store";
 import { useWorkbenchStore } from "@/stores/workbench-store";
-import type { WorkspaceSearchHit } from "@/lib/types";
 import { RealtimeCallPanel, RealtimeCallToggle } from "./RealtimeCallBar";
-import { detectMention, useMentionSearch } from "./mention/useMention";
+import { useMention } from "./mention/useMention";
 import { MentionPanel } from "./mention/MentionPanel";
 import { WorkspaceContextPreview } from "./WorkspaceContextPreview";
-import { fileReferenceMarkdown } from "@/lib/file-reference";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { ModelSelect } from "@/components/models/ModelSelect";
 import { useReplyReasoning, WorkspaceReasoning } from "./WorkspaceReasoning";
@@ -48,28 +46,7 @@ export function ChatInput() {
   const draftSeq = useWorkbenchStore((s) => s.draftSeq);
   const consumeDraft = useWorkbenchStore((s) => s.consumeDraft);
 
-  const [cursor, setCursor] = useState(0);
-  const [activeIndex, setActiveIndex] = useState(0);
-  const [dismissedMention, setDismissedMention] = useState<string | null>(null);
-  const mentionKey = JSON.stringify([chatId, input, cursor]);
-  const mention = useMemo(() => dismissedMention === mentionKey ? null : detectMention(input, cursor), [input, cursor, dismissedMention, mentionKey]);
-  const { items: mentionItems, loading: mentionLoading } = useMentionSearch(
-    mention?.query ?? "", mention !== null,
-  );
-  useEffect(() => { setActiveIndex(0); }, [mention?.query]);
-
-  const pickMention = useCallback((hit: WorkspaceSearchHit) => {
-    if (!mention) return;
-    const link = fileReferenceMarkdown({ path: hit.path, root: "workspace", isDir: false }, hit.name);
-    const next = input.slice(0, mention.start) + link + input.slice(cursor);
-    setInput(next);
-    const pos = mention.start + link.length;
-    setCursor(pos);
-    requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      inputRef.current?.setSelectionRange(pos, pos);
-    });
-  }, [input, mention, cursor, setInput]);
+  const mention = useMention(chatId, input, setInput, inputRef);
 
   // AI ui_compose 草稿注入
   useEffect(() => {
@@ -103,30 +80,7 @@ export function ChatInput() {
   }, [input, send, t, preference]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.nativeEvent.isComposing) return;
-    // 提及面板打开时优先消化导航键
-    if (mention && mentionItems.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setActiveIndex((i) => (i + 1) % mentionItems.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setActiveIndex((i) => (i - 1 + mentionItems.length) % mentionItems.length);
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        pickMention(mentionItems[activeIndex]!);
-        return;
-      }
-      if (e.key === "Escape") {
-        setDismissedMention(mentionKey);
-        e.preventDefault();
-        return;
-      }
-    }
+    if (e.nativeEvent.isComposing || mention.handleKey(e)) return;
     if (e.key === "Enter" && !e.shiftKey && (!touchInput || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       handleSend();
@@ -174,15 +128,7 @@ export function ChatInput() {
       <div className="mb-1 flex justify-end empty:hidden"><ContextChip /></div>
 
       <div className="composer-card relative border border-input rounded-2xl bg-card focus-within:border-ring transition-colors">
-        {mention && (
-          <MentionPanel
-            items={mentionItems}
-            loading={mentionLoading}
-            activeIndex={activeIndex}
-            onPick={pickMention}
-            onHover={setActiveIndex}
-          />
-        )}
+        {mention.panel && <MentionPanel {...mention.panel} />}
         <PendingAttachments files={pendingFiles} onRemove={removeFile} />
         <textarea
           id="web-chat-input"
@@ -190,11 +136,13 @@ export function ChatInput() {
           value={input}
           onChange={(e) => {
             setInput(e.target.value);
-            setCursor(e.target.selectionStart ?? e.target.value.length);
+            mention.trackSelection(e.currentTarget, true);
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          onSelect={(e) => setCursor(e.currentTarget.selectionStart)}
+          onSelect={e => mention.trackSelection(e.currentTarget)}
+          aria-autocomplete="list"
+          {...mention.controls}
           aria-label={t("messageInput")}
           placeholder={t("placeholder")}
           title={touchInput ? undefined : t("keyboardHint")}

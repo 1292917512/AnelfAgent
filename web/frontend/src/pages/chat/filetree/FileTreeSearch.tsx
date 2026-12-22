@@ -1,8 +1,7 @@
-import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
-import { workspaceApi } from "@/lib/api";
+import { useWorkspaceSearch } from "../useWorkspaceSearch";
 import type { WorkspaceRoot } from "@/lib/types";
 import { useWorkbenchStore } from "@/stores/workbench-store";
 import { QueryError } from "@/components/common/AsyncState";
@@ -12,18 +11,7 @@ import { fileIcon } from "./file-tree-utils";
 export function FileTreeSearch({ root, onDone }: { root: WorkspaceRoot; onDone: () => void }) {
   const { t } = useTranslation("workbench");
   const [input, setInput] = useState("");
-  const [query, setQuery] = useState("");
-  useEffect(() => {
-    const timer = setTimeout(() => setQuery(input.trim()), 300);
-    return () => clearTimeout(timer);
-  }, [input]);
-  const search = useQuery({
-    queryKey: ["workspace-search", root, query],
-    queryFn: ({ signal }) => workspaceApi.search(query, 30, root, signal).then((response) => response.data.files),
-    enabled: !!query && query === input.trim(), throwOnError: false,
-  });
-  const waiting = input.trim() !== query || search.isFetching;
-  const hits = !waiting && query ? search.data : undefined;
+  const { waiting, hits, error, retry } = useWorkspaceSearch(input, root, 300);
   return <div className="flex h-full min-h-0 flex-col">
     <div className="shrink-0 border-b border-border px-2 py-2">
       <input autoFocus value={input} onChange={(event) => setInput(event.target.value)}
@@ -32,8 +20,8 @@ export function FileTreeSearch({ root, onDone }: { root: WorkspaceRoot; onDone: 
     </div>
     <div className="min-h-0 flex-1 overflow-y-auto p-2">
       {waiting && <p role="status" className="flex items-center gap-2 px-2 py-3 text-xs text-muted"><Loader2 size={13} className="animate-spin" />{t("files.loading")}</p>}
-      {!waiting && search.error && <QueryError compact error={search.error} retry={() => void search.refetch()} />}
-      {!query && !waiting && <p className="p-2 text-xs text-muted">{t("files.searchHint")}</p>}
+      {error && <QueryError compact error={error} retry={retry} />}
+      {!input.trim() && <p className="p-2 text-xs text-muted">{t("files.searchHint")}</p>}
       {hits?.length === 0 && <p className="p-2 text-xs text-muted">{t("files.searchEmpty")}</p>}
       {hits?.map((hit) => {
         const { Icon, className } = fileIcon(hit.name);
