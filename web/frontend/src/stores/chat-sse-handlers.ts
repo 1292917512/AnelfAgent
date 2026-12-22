@@ -2,6 +2,7 @@
 import type {
   ChatBucket,
   ChatMessage,
+  ChatSseEventMap,
   ContextUsage,
   DelegationNode,
   PlanRecord,
@@ -129,48 +130,37 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
   });
 
 
-  // 实时通话：用户语音转写定稿 → 聊天流（语音形态消息）
-  listen("voice_transcript", (e) => {
+  const receiveText = (role: "user" | "assistant") => (event: MessageEvent<string>) => {
     try {
-      const data = JSON.parse(e.data) as { content: string; chat_id?: string };
+      const data = JSON.parse(event.data) as SseReplyEvent;
+      if (typeof data.content !== "string") return;
       const chatId = routeChatId(data);
-      updateBucket(chatId, (b) => ({
-        messages: [
-          ...b.messages,
-          { role: "user", content: data.content, cid: nextCid(), ts: Date.now() / 1000, voice: "transcript" as const },
-        ],
-      }));
-    } catch {
-      /* 忽略畸形帧 */
-    }
-  });
-
-  // 实时通话：AI 回复已同步语音播出 → 标记最近一条 assistant 消息
-  listen("voice_spoken", () => {
-    updateBucket(ctx.getActiveChatId(), (b) => {
-      const idx = [...b.messages].reverse().findIndex((m) => m.role === "assistant");
-      if (idx === -1) return {};
-      const real = b.messages.length - 1 - idx;
-      const messages = [...b.messages];
-      const target = messages[real];
-      if (target) messages[real] = { ...target, voice: "spoken" as const };
-      return { messages };
-    });
-  });
-
-  listen("reply", (e) => {
-    try {
-      const data = JSON.parse(e.data) as SseReplyEvent;
-      const chatId = routeChatId(data);
-      const isBackground = chatId !== ctx.getActiveChatId();
-      updateBucket(chatId, (b) => {
-        const msg: ChatMessage = { role: "assistant", content: data.content, cid: nextCid(), ts: Date.now() / 1000 };
-        return {
-          messages: [...b.messages, msg],
-          unread: isBackground ? b.unread + 1 : b.unread,
-        };
+      const cid = typeof data.cid === "string" && data.cid ? data.cid : nextCid();
+      const incoming = role === "assistant" && chatId !== ctx.getActiveChatId();
+      updateBucket(chatId, (bucket) => {
+        if (data.cid && bucket.messages.some((message) => message.cid === cid)) return {};
+        const message: ChatMessage = { role, content: data.content, cid, ts: Date.now() / 1000 };
+        if (role === "user") message.voice = "transcript";
+        return { messages: [...bucket.messages, message], unread: bucket.unread + Number(incoming) };
       });
-    } catch { /* ignore */ }
+    } catch { /* Ignore invalid event data. */ }
+  };
+  listen("voice_transcript", receiveText("user"));
+  listen("reply", receiveText("assistant"));
+
+  listen("voice_spoken", (event) => {
+    try {
+      const data = JSON.parse(event.data) as ChatSseEventMap["voice_spoken"];
+      if (typeof data.cid !== "string" || !data.cid) return;
+      updateBucket(routeChatId(data), (bucket) => {
+        const index = bucket.messages.findIndex((message) => message.role === "assistant" && message.cid === data.cid);
+        const target = bucket.messages[index];
+        if (!target || target.voice === "spoken") return {};
+        const messages = [...bucket.messages];
+        messages[index] = { ...target, voice: "spoken" };
+        return { messages };
+      });
+    } catch { /* Ignore invalid event data. */ }
   });
 
   listen("turn_end", (e) => {

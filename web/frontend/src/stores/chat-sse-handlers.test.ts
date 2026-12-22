@@ -12,6 +12,36 @@ import { workspaceFileId } from "@/lib/workspace-file";
 beforeEach(() => { vi.useFakeTimers(); useActivityStore.setState({ epoch: "", snapshotRevision: 0, runs: [] }); });
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
+it("attributes late speech to the original reply and reconciles replayed transcripts by id", () => {
+  const events = new EventTarget();
+  const buckets = new Map<string, ChatBucket>();
+  const detach = attachChatSseHandlers(events as EventSource, {
+    updateBucket: (id, patch) => {
+      const bucket = buckets.get(id) ?? emptyBucket();
+      buckets.set(id, { ...bucket, ...patch(bucket) });
+    },
+    getActiveChatId: () => "other", setContextUsage: vi.fn(),
+  }, () => true, vi.fn());
+  const emit = (event: string, chat_id: string, cid: string) => events.dispatchEvent(
+    new MessageEvent(event, { data: JSON.stringify({ chat_id, cid, content: "相同正文" }) }));
+  try {
+    emit("voice_transcript", "original", "user");
+    emit("voice_transcript", "original", "user");
+    emit("reply", "original", "one");
+    emit("reply", "original", "one");
+    emit("reply", "original", "two");
+    emit("reply", "other", "three");
+    emit("voice_spoken", "original", "one");
+    emit("voice_spoken", "original", "missing");
+    emit("voice_spoken", "original", "");
+    expect(buckets.get("other")?.messages[0]?.voice).toBeUndefined();
+    expect(buckets.get("original")?.messages.map(({ cid, voice }) => [cid, voice])).toEqual([
+      ["user", "transcript"], ["one", "spoken"], ["two", undefined],
+    ]);
+    expect(buckets.get("original")?.unread).toBe(2);
+  } finally { detach(); }
+});
+
 it("keeps media identity and ignores replayed frames, including history arriving first", () => {
   const events = new EventTarget();
   let bucket: ChatBucket = emptyBucket();

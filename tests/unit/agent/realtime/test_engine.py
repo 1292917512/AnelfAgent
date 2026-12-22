@@ -252,6 +252,52 @@ class TestSilentFailurePaths:
         finally:
             await engine.stop("c1")
 
+    async def test_speaker_identity_never_owns_the_pending_reply(self, app, monkeypatch) -> None:
+        engine = RealtimeEngine()
+        session = await engine.start("speaker", _delivery(), FakeSink().as_sink(), RATE)
+        other = VoiceDelivery(user_id="42", user_name="嘉宾", adapter_key="qq")
+        peer = await engine.start("other", other, FakeSink().as_sink(), RATE)
+
+        async def fail(**kwargs: object) -> None:
+            raise RuntimeError("runtime not ready")
+
+        try:
+            await engine.user_turn(peer, "先前的问题")
+            peer_scope = engine._scope_of(peer)
+            monkeypatch.setattr(app, "send_message", fail)
+            await engine.user_turn(session, "提问", speaker={"entity_scope": peer_scope})
+            assert engine._pending.keys() == {peer_scope}
+            assert engine._pending[peer_scope]["session"] is peer
+            assert session.state is SessionState.LISTENING
+        finally:
+            await engine.stop("speaker")
+            await engine.stop("other")
+
+    async def test_late_delivery_error_leaves_new_turn_intact(self, app, monkeypatch) -> None:
+        engine = RealtimeEngine()
+        session = await engine.start("overlap", _delivery(), FakeSink().as_sink(), RATE)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def deliver(content: str, **kwargs: object) -> None:
+            if content == "第一轮":
+                entered.set()
+                await release.wait()
+                raise RuntimeError("late failure")
+
+        monkeypatch.setattr(app, "send_message", deliver)
+        early = asyncio.create_task(engine.user_turn(session, "第一轮", turn_id=1))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            await engine.user_turn(session, "第二轮", turn_id=2)
+            release.set()
+            await early
+            assert engine._pending[engine._scope_of(session)]["turn_id"] == 2
+            assert session.state is SessionState.THINKING
+        finally:
+            release.set()
+            await early
+            await engine.stop("overlap")
+
     async def test_send_message_failure_recovers(self, app) -> None:
         """思维投递失败：rt_error 提示 + 状态回收（不断连不卡死）。"""
         async def _boom(**kwargs):
@@ -403,35 +449,34 @@ class TestSendMessageAutoRoute:
         sink = FakeSink()
         await engine.start("c-ar", _delivery(), sink.as_sink(), RATE)
         try:
-            spoken: list[tuple[str, str]] = []
+            spoken: list[tuple[str, str, str]] = []
 
-            async def fake_speak(scope: str, text: str, voice: str = ""):
-                spoken.append((scope, text))
+            async def fake_speak(scope: str, text: str, *, cid: str) -> dict[str, int]:
+                spoken.append((scope, text, cid))
                 return {"spoken": True, "turn_id": 1}
 
             monkeypatch.setattr(engine, "speak_to_scope", fake_speak)
-            note = await output_tools._speak_if_on_call("webui", "u1", "你好呀")
+            note = await output_tools._speak_if_on_call("user_webui:u1#home", "你好呀", "reply")
             assert note == "spoken"
-            assert spoken and spoken[0] == ("user_webui:u1", "你好呀")
+            assert spoken == [("user_webui:u1#home", "你好呀", "reply")]
         finally:
             await engine.stop("c-ar")
 
     async def test_route_skipped_without_call(self, app) -> None:
         from agent.channel import output_tools
 
-        note = await output_tools._speak_if_on_call("webui", "u1", "你好")
+        note = await output_tools._speak_if_on_call("user_webui:u1", "你好", "")
         assert note == ""
 
     async def test_route_skipped_for_other_channel(self, app) -> None:
+        from agent.channel import output_tools
         from agent.realtime.engine import get_realtime_engine
 
         engine = get_realtime_engine()
         sink = FakeSink()
         await engine.start("c-ar2", _delivery(), sink.as_sink(), RATE)
         try:
-            note = await __import__(
-                "agent.channel.output_tools", fromlist=["_speak_if_on_call"]
-            )._speak_if_on_call("qq", "12345", "你好")
+            note = await output_tools._speak_if_on_call("user_qq:12345", "你好", "")
             assert note == ""
         finally:
             await engine.stop("c-ar2")
@@ -440,18 +485,30 @@ class TestSendMessageAutoRoute:
 class TestVoiceFormEvents:
     """语音形态事件：用户转写进聊天流、AI 回复标记播出（webui 频道）。"""
 
-    async def test_transcript_broadcast_on_webui(self, app) -> None:
-        from agent.realtime.engine import get_realtime_engine
+    async def test_chat_events_keep_the_original_message_and_window(self, app) -> None:
+        from core.event_bus import EVENT_CHAT_BROADCAST, event_bus
 
-        engine = get_realtime_engine()
-        sink = FakeSink()
-        await engine.start("c-vc", _delivery(), sink.as_sink(), RATE)
+        engine = RealtimeEngine()
+        delivery = VoiceDelivery(user_id="u1", session_id="chat7", adapter_key="webui")
+        session = await engine.start("c-vc", delivery, FakeSink().as_sink(), RATE)
+        frames: list[dict[str, str]] = []
+
+        async def capture(payload: dict[str, str]) -> None:
+            frames.append(payload)
+
+        event_bus.on(EVENT_CHAT_BROADCAST, capture)
         try:
-
-            session = engine.session_for_scope("user_webui:u1")
-            assert session is not None
-            await engine._broadcast_transcript(session, "你好呀")
+            await engine.user_turn(session, "你好呀")
+            assert frames[0]["chat_id"] == "chat7"
+            assert frames[0]["cid"] == app.messages[0]["message_id"]
+            assert frames[0]["content"] == app.messages[0]["content"]
+            await engine.speak_to_scope("user_webui:u1#other", "提醒", cid="answer-1")
+            await _wait_for(lambda: any(frame["event"] == "voice_spoken" for frame in frames))
+            assert frames[-1]["chat_id"] == "other"
+            assert frames[-1]["cid"] == "answer-1"
+            assert frames[-1]["scope_id"] == "user_webui:u1#other"
         finally:
+            event_bus.off(EVENT_CHAT_BROADCAST, capture)
             await engine.stop("c-vc")
 
     async def test_no_broadcast_for_other_channel(self, app) -> None:
@@ -463,7 +520,7 @@ class TestVoiceFormEvents:
                 user_id="u1", adapter_key="qq"),
             sample_rate=RATE,
             sink=FakeSink().as_sink())
-        await get_realtime_engine()._broadcast_transcript(session, "hi")
+        await get_realtime_engine()._broadcast_transcript(session, "hi", "q1")
 
 
 class TestSpeakArbitration:
@@ -654,6 +711,7 @@ class TestSpeakArbitration:
             assert session.state is SessionState.SPEAKING
             # 宽限期内新一轮增量到达 → 并入/重开语音流，宽限任务取消
             await engine._on_delta({"scope": "user_webui:u1", "delta": "答二", "turn_id": "t2"})
+            assert not engine._settle_tasks
             await engine._on_after_reply({"scope": "user_webui:u1", "turn_id": "t2"})
             await _wait_for(lambda: session_playback_idle(engine, "c-s3"))
             dones = [p for name, p in sink.events if name == "audio_done"
@@ -669,7 +727,7 @@ class TestSpeakArbitration:
         session = await engine.start("c-s4", _delivery(), sink.as_sink(), RATE)
         spoken_log: list[str] = []
 
-        async def _fake_broadcast(sess, text):
+        async def _fake_broadcast(scope: str, text: str, cid: str) -> None:
             spoken_log.append(text)
 
         monkeypatch.setattr(RealtimeEngine, "_broadcast_voice_spoken",
@@ -775,6 +833,24 @@ class TestSessionReattach:
         assert "user_webui:u1#chat7" in engine._pending
         assert engine.session_for_scope("user_webui:u1#chat7") is session
         await engine.stop("conn-e2")
+
+    async def test_fallback_follows_the_same_pending_turn_after_reattach(self, app, monkeypatch) -> None:
+        monkeypatch.setattr("agent.realtime.engine._SETTLE_GRACE_SECONDS", 0.05)
+        engine = RealtimeEngine()
+        session = await engine.start("first", _delivery(), FakeSink().as_sink(), RATE)
+        try:
+            await engine.user_turn(session, "等回复")
+            scope = engine._scope_of(session)
+            await engine._on_delta({"scope": scope, "delta": "回答", "turn_id": "current"})
+            await engine._on_after_reply({"scope": scope, "turn_id": "earlier"})
+            settle = engine._settle_tasks[scope]
+            delivery = VoiceDelivery(user_id="u1", session_id="chat7", adapter_key="webui")
+            await engine.start("next", delivery, FakeSink().as_sink(), RATE)
+            await settle
+            assert not engine._settle_tasks
+            assert engine._pending[engine._scope_of(session)]["settled_turn"] == "current"
+        finally:
+            await engine.stop(session.owner)
 
     async def test_sample_rate_mismatch_rebuilds(self, app) -> None:
         engine = RealtimeEngine()

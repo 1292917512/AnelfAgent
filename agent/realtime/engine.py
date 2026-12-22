@@ -24,7 +24,9 @@ import asyncio
 import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+from uuid import uuid4
 
+from agent.messages import build_entity_scope, build_scope_id, parse_entity_scope
 from agent.realtime.arbiter import (
     PRIORITY_REPLY,
     PRIORITY_SPEAK,
@@ -126,7 +128,7 @@ class RealtimeEngine:
 
     @staticmethod
     def _identity(delivery: VoiceDelivery) -> str:
-        return f"{delivery.adapter_key}:{delivery.user_id}"
+        return build_scope_id(delivery.adapter_key, delivery.user_id)
 
     async def start(
         self,
@@ -802,7 +804,6 @@ class RealtimeEngine:
             await session.sink.send_event("rt_final", {
                 "text": transcript, "turn_id": turn_id,
             })
-            await self._broadcast_transcript(session, transcript)
             recording_path = await self._keep_recording(session, turn_id, buffered)
             await self.user_turn(
                 session, transcript, segments, speaker,
@@ -816,7 +817,7 @@ class RealtimeEngine:
             await self._close_asr(asr)
 
     @staticmethod
-    async def _broadcast_transcript(session: RealtimeSession, text: str) -> None:
+    async def _broadcast_transcript(session: RealtimeSession, text: str, message_id: str) -> None:
         """用户语音转写定稿 → 频道聊天流（语音轮在消息流双向呈现）。"""
         if session.delivery.adapter_key != "webui" or not text.strip():
             return
@@ -826,11 +827,12 @@ class RealtimeEngine:
             await event_bus.emit(EVENT_CHAT_BROADCAST, {
                 "event": "voice_transcript",
                 "role": "user",
+                "cid": message_id,
                 "content": text,
                 "chat_id": session.delivery.session_id,
             })
-        except Exception:
-            pass
+        except Exception as exc:
+            log(f"语音转写广播失败: {exc}", "DEBUG", tag=_LOG_TAG)
 
     async def _speaker_facts(
         self, pcm: bytes, sample_rate: int,
@@ -979,26 +981,29 @@ class RealtimeEngine:
         await session.set_state(SessionState.THINKING)
         scope = self._scope_of(session)
         self._cancel_settle_fallback(scope)
-        self._pending[scope] = {
+        pending: Dict[str, Any] = {
             "session": session, "turn_id": turn_id,
             "mind_turn": None, "settled_turn": None, "superseded": False,
             "streamed_text": "",
         }
+        self._pending[scope] = pending
         delivery = session.delivery
+        message_id = uuid4().hex[:16]
+        await self._broadcast_transcript(session, transcript, message_id)
         content = transcript
         if speaker:
             tag = (f"[语音 说话人:{speaker['name']} 置信:{speaker['similarity']}]"
                    if speaker.get("name")
                    else "[语音 说话人:未注册]")
-            scope = str(speaker.get("entity_scope") or "")
-            if scope:
-                # 机器可解析的召回键：思维层据此自动召回该实体的画像/关系/记忆
+            speaker_scope = str(speaker.get("entity_scope") or "")
+            if speaker_scope:
                 from core.tags import tag_label
-                tag += tag_label("speaker_scope", scope)
+                tag += tag_label("speaker_scope", speaker_scope)
             content = f"{tag} {transcript}"
         try:
             from agent.runtime.agent_app import get_agent_app
             await get_agent_app().send_message(
+                message_id=message_id,
                 user_id=delivery.user_id,
                 content=content,
                 user_name=delivery.user_name,
@@ -1007,8 +1012,12 @@ class RealtimeEngine:
                 session_id=delivery.session_id,
             )
         except Exception as exc:
-            self._pending.pop(scope, None)
             log(f"语音用户消息投递失败: {exc}", "WARNING", tag=_LOG_TAG)
+            scope = self._scope_of(session)
+            if self._pending.get(scope) is not pending:
+                return
+            self._pending.pop(scope)
+            self._cancel_settle_fallback(scope)
             await session.sink.send_event("rt_error", {
                 "level": "error",
                 "message": "这轮语音没能送进思维（运行时未就绪），请再说一次",
@@ -1060,16 +1069,9 @@ class RealtimeEngine:
         self._bus_hooked = True
 
     def _scope_of(self, session: RealtimeSession) -> str:
-        """会话对应的思维 scope（webui 用户域；多会话 chat_id 后缀）。
-
-        与 Everything 的 scope 构建同一约定：session_id 与 user_id 相同
-        时不加后缀（历史默认会话 scope=user_{uid}）。
-        """
+        """通话对应的用户会话，含 WebUI 子会话。"""
         delivery = session.delivery
-        base = f"user_{delivery.adapter_key}:{delivery.user_id}"
-        if delivery.session_id and delivery.session_id != delivery.user_id:
-            base = f"{base}#{delivery.session_id}"
-        return base
+        return build_entity_scope("user", delivery.adapter_key, delivery.user_id, delivery.session_id)
 
     def session_for_scope(self, scope: str) -> Optional[RealtimeSession]:
         """按思维 scope 找通话会话（频道消息自动语音路由的挂接点）。
@@ -1077,13 +1079,13 @@ class RealtimeEngine:
         基座匹配：#session 会话后缀不参与比较——发送侧解析的目标 scope
         不带后缀时同样命中（多会话通话中主动消息不静默丢失）。
         """
-        base = scope.split("#", 1)[0]
-        for session in self._sessions.values():
-            if self._scope_of(session).split("#", 1)[0] == base:
-                return session
-        return None
+        kind, adapter, user_id, _ = parse_entity_scope(scope)
+        if kind != "user" or not user_id:
+            return None
+        owner = self._by_user.get(build_scope_id(adapter, user_id))
+        return self._sessions.get(owner) if owner is not None else None
 
-    async def speak_to_scope(self, scope: str, text: str, voice: str = "") -> Dict[str, Any]:
+    async def speak_to_scope(self, scope: str, text: str, voice: str = "", *, cid: str = "") -> Dict[str, Any]:
         """把一段文本播给 scope 对应的通话会话（send_message 自动语音路由）。
 
         状态感知：用户说话中不插播（消息以文字送达，返回 spoken=False）；
@@ -1129,7 +1131,7 @@ class RealtimeEngine:
 
         u = session.lane.submit(
             turn_id=turn_id, priority=PRIORITY_SPEAK, source="speak",
-            starter=_starter, on_spoken=self._make_spoken_notifier(session, body),
+            starter=_starter, on_spoken=self._make_spoken_notifier(scope, body, cid),
         )
         self._note_spoken(session, body)
         log(f"主动播报开管 [{self._scope_of(session)}] #{u.uid} turn={turn_id}: "
@@ -1137,17 +1139,18 @@ class RealtimeEngine:
         return {"spoken": True, "appending": appending, "turn_id": turn_id}
 
     def _make_spoken_notifier(
-        self, session: RealtimeSession, text: str,
+        self, scope: str, text: str, cid: str,
     ) -> Callable[[Utterance], Awaitable[None]]:
-        """主动播报的自然播完回调：广播 voice_spoken（形态标记与实际播出对齐）。"""
+        """播报排队时固定文字消息的会话，播放期间即使重挂也不改投其他窗口。"""
         async def _on_spoken(_u: Utterance) -> None:
-            await self._broadcast_voice_spoken(session, text)
+            await self._broadcast_voice_spoken(scope, text, cid)
         return _on_spoken
 
     @staticmethod
-    async def _broadcast_voice_spoken(session: RealtimeSession, text: str) -> None:
+    async def _broadcast_voice_spoken(scope: str, text: str, cid: str) -> None:
         """语音播出完成 → 频道聊天流（前端标记对应回复为已语音播出）。"""
-        if session.delivery.adapter_key != "webui" or not text.strip():
+        _, adapter, _, chat_id = parse_entity_scope(scope)
+        if adapter != "webui" or not text.strip():
             return
         try:
             from core.event_bus import EVENT_CHAT_BROADCAST, event_bus
@@ -1155,11 +1158,13 @@ class RealtimeEngine:
             await event_bus.emit(EVENT_CHAT_BROADCAST, {
                 "event": "voice_spoken",
                 "role": "assistant",
+                "cid": cid,
+                "chat_id": chat_id,
                 "content": text[:80],
-                "scope_id": f"user_{session.delivery.adapter_key}:{session.delivery.user_id}",
+                "scope_id": scope,
             })
-        except Exception:
-            pass
+        except Exception as exc:
+            log(f"语音播出回执广播失败: {exc}", "DEBUG", tag=_LOG_TAG)
 
     async def _on_delta(self, payload: Dict[str, Any]) -> None:
         scope = str(payload.get("scope", ""))
@@ -1179,10 +1184,10 @@ class RealtimeEngine:
             return
         mind_turn = payload.get("turn_id")
         settled_turn = pending.get("settled_turn")
+        self._cancel_settle_fallback(scope)
         if pending["mind_turn"] is None or (settled_turn and mind_turn != settled_turn):
             # 首增量，或上一回复结算后的新一轮增量（连续语音轮的回复依次到达）：
             # 开新管线新单元——车道会先终结任何在播的主动播报（回复优先）
-            self._cancel_settle_fallback(scope)
             pending["settled_turn"] = None
             pending["mind_turn"] = mind_turn
             pending["streamed_text"] = ""
@@ -1236,7 +1241,7 @@ class RealtimeEngine:
         turn = str(payload.get("turn_id", "") or "")
         adopted = pending.get("mind_turn")
         if adopted and turn and turn != adopted:
-            self._arm_settle_fallback(scope)
+            self._arm_settle_fallback(scope, session, pending)
             return
         await self._settle_reply(scope, session, pending)
 
@@ -1256,23 +1261,24 @@ class RealtimeEngine:
             # 纯工具轮/空回复（无任何增量文本）：未开声即收尾
             await session.set_state(SessionState.LISTENING)
 
-    def _arm_settle_fallback(self, scope: str) -> None:
-        """宽限结算：归因失败后延迟强制结算（新增量到达会取消本任务）。"""
+    def _arm_settle_fallback(
+        self, scope: str, session: RealtimeSession, pending: Dict[str, Any],
+    ) -> None:
+        """宽限任务跟随通话重挂，且只能结算启动时对应的轮次。"""
         existing = self._settle_tasks.get(scope)
         if existing is not None and not existing.done():
             return
 
         async def _later() -> None:
             await asyncio.sleep(_SETTLE_GRACE_SECONDS)
-            self._settle_tasks.pop(scope, None)
-            pending = self._pending.get(scope)
-            if not pending or pending.get("superseded"):
+            current = self._scope_of(session)
+            if self._settle_tasks.get(current) is not asyncio.current_task():
                 return
-            session: RealtimeSession = pending["session"]
-            if session.closed:
+            self._settle_tasks.pop(current)
+            if session.closed or self._pending.get(current) is not pending or pending.get("superseded"):
                 return
-            log(f"回复完成事件归因失败，宽限后结算 [{scope}]", "DEBUG", tag=_LOG_TAG)
-            await self._settle_reply(scope, session, pending)
+            log(f"回复完成事件归因失败，宽限后结算 [{current}]", "DEBUG", tag=_LOG_TAG)
+            await self._settle_reply(current, session, pending)
 
         self._settle_tasks[scope] = asyncio.create_task(
             _later(), name=f"rt.settle.{scope}")

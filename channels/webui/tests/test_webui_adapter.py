@@ -102,6 +102,7 @@ class TestOnlineGate:
         assert captured[0]["event"] == "reply"
         assert captured[0]["content"] == "你好"
         assert captured[0]["chat_id"] == "s1"
+        assert result["_voice_cid"] == captured[0]["cid"]
 
     async def test_desktop_client_alone_counts_offline(self, channel, captured):
         """webui 频道只认 web 客户端（desktop 订阅不计入在线判定）。"""

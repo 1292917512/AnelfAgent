@@ -236,6 +236,7 @@ export interface SseEventBase {
 
 export interface SseReplyEvent extends SseEventBase {
   content: string;
+  cid?: string;
 }
 
 export type SseTurnEndEvent = SseEventBase & { message_id?: string; turn_id?: string };
@@ -332,6 +333,8 @@ export interface SseDelegationResolvedEvent extends SseEventBase {
 /** SSE 事件名 → data 类型的判别映射（事件名为判别字段） */
 export interface ChatSseEventMap {
   reply: SseReplyEvent;
+  voice_transcript: SseReplyEvent;
+  voice_spoken: SseEventBase & { cid: string };
   turn_end: SseTurnEndEvent;
   media: SseMediaEvent;
   extension: SseExtensionEvent;

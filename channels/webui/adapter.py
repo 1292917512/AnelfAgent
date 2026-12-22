@@ -169,14 +169,16 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
         offline = self._offline_error()
         if offline is not None:
             return offline
+        cid = uuid4().hex
         delivered = await self._broadcast("reply", {
+            "cid": cid,
             "content": text,
             "media_type": "text",
             "chat_id": self._resolve_chat_id(chat_id, kwargs),
         })
         if not delivered:
             return json.dumps({"success": False, "error": "没有 WebUI 订阅者接收此回复"}, ensure_ascii=False)
-        return json.dumps({"success": True}, ensure_ascii=False)
+        return json.dumps({"success": True, "_voice_cid": cid}, ensure_ascii=False)
 
     async def send_photo(self, chat_id: str, photo: str, caption: str = "", **kwargs: Any) -> str:
         return await self._send_media(chat_id, photo, "image", caption, **kwargs)

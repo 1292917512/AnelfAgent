@@ -128,8 +128,10 @@ StreamingAsrSession 协议（accept_pcm → partial/final 事件 + commit 定稿
   （`output_tools._speak_if_on_call` → `engine.speak_to_scope`）自动路由——通话会话的消息同步 TTS
   播出（她在说→追加队列；思考/空闲→新播报；用户说话中→不插播仅文字送达，结果注记 voice 字段）。
   AI 无需感知通话状态，无专用语音工具（voice 组仅 realtime_status）
-- **语音形态消息**：用户语音转写定稿与 AI 语音播出均进频道聊天流（voice_transcript/voice_spoken
-  事件 → 前端消息气泡，形态徽标）；对话历史同桶（语音轮与文字轮对记忆/上下文一视同仁）
+- **语音形态消息**沿用频道聊天流。转写定稿的 `voice_transcript.cid` 与进入思维和历史的消息编号相同。
+  主动播报完成时，`voice_spoken` 携带文字回复原本的 `chat_id` 与 `cid`，只标记对应气泡。
+  语音路由仍按频道和用户查找通话，切换窗口、重挂和插话不改变这条回执的归属。
+  说话人实体只参与召回，投递失败和超时收尾由原始语音轮次处理。
 - **说话人标注**：语音轮次附说话人标注（声纹只读识别，命中已知人标注 `[语音 说话人:名 置信:x]`，
   未命中标注未注册；绑定了实体时追加机器可解析的 `[speaker_scope:...]` 标签驱动记忆召回，见
   [声纹分册](audio-voiceprint.md)；realtime_speaker_annotate 可关）

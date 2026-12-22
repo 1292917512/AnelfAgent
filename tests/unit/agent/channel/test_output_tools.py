@@ -191,10 +191,11 @@ async def test_text_uses_same_pipeline_and_live_history(sqlite, monkeypatch, sco
     review = AsyncMock(side_effect=AssertionError("发送工具不应经过正文审核"))
     monkeypatch.setattr(reply_delivery, "assess_reply", review)
 
-    channel = SimpleNamespace(status=ChannelStatus.RUNNING, send_text=AsyncMock(return_value={"ok": True}),
+    channel = SimpleNamespace(status=ChannelStatus.RUNNING, send_text=AsyncMock(return_value={"ok": True, "_voice_cid": "sent"}),
                               conversation_scope_for_target=lambda tid, ct: None)
     monkeypatch.setattr(output_tools, "_get_channel", lambda cid: channel if cid == adapter else None)
-    monkeypatch.setattr(output_tools, "_speak_if_on_call", AsyncMock(return_value=""))
+    speak = AsyncMock(return_value="spoken")
+    monkeypatch.setattr(output_tools, "_speak_if_on_call", speak)
     data = ConversationData(StorageRouter(sqlite=sqlite))
     monkeypatch.setattr(output_tools, "conversation_data_port", SimpleNamespace(bound=True, get=lambda: data))
     monkeypatch.setattr("agent.channel.outbound_guard._recent", {})
@@ -215,6 +216,8 @@ async def test_text_uses_same_pipeline_and_live_history(sqlite, monkeypatch, sco
         reset_scope(token)
     kwargs = {"channel_type": kind, **({"session_id": session} if session else {})}
     channel.send_text.assert_awaited_once_with(target, "答案[at_uid:1]", **kwargs)
+    speak.assert_awaited_once_with(scope, "答案[at_uid:1]", "sent")
+    assert result["voice"] == "spoken" and "_voice_cid" not in result
     assert dict(etag_all(result["delivery"])) == {
         "delivery_mode": "channel" if explicit else "auto", "delivery_status": "sent", "delivery_scope": scope,
     }

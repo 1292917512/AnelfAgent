@@ -313,6 +313,7 @@ async def execute_send_action(
         success_suffix: str = "",
         outbound_preview: str = "",
         record_content: str = "",
+        speak_on_call: bool = False,
         session_id: str = "",
         delivery_mode: DeliveryMode = "channel",
         file_path: str = "",
@@ -351,6 +352,7 @@ async def execute_send_action(
         observed = delivery_inputs(target_scope, reply_to_message_id=reply_to_message_id)
         raw = await invoke(ch, resolved_target_id, channel_type, session_id)
         parsed, ok = _check_send_result(raw, channel_id, target_id)
+        voice_cid = parsed.pop("_voice_cid", "")
         parsed["delivery"] = delivery_tags(
             delivery_mode, "sent" if ok else "unknown" if parsed.get("outcome") == "unknown" else "failed",
             target_scope,
@@ -381,6 +383,10 @@ async def execute_send_action(
                     parsed["history_saved"] = saved
                     if not saved:
                         parsed["warning"] = "媒体已推送，但聊天历史保存失败，刷新后无法恢复；不要重复发送。"
+            if speak_on_call:
+                spoken = await _speak_if_on_call(target_scope, record_content, voice_cid)
+                if spoken:
+                    parsed["voice"] = spoken
             log(f"{operation}已发送: [{channel_id}] -> {target_id}{success_suffix}", tag="通道")
         else:
             log(f"{operation}发送失败: [{channel_id}] -> {target_id}: {parsed.get('error', '?')}", "WARNING", tag="通道")
@@ -470,13 +476,7 @@ async def send_text_to_channel(
             "delivery": delivery_tags(delivery_mode, "failed"),
         }, ensure_ascii=False)
 
-    resolved_channel_type = "private"
-    resolved_target = target_id
-
     async def _invoke(ch: Any, resolved_target_id: str, channel_type: str, session: str) -> Any:
-        nonlocal resolved_channel_type, resolved_target
-        resolved_channel_type = channel_type
-        resolved_target = resolved_target_id
         log(f"调用 {channel_id}.send_text({resolved_target_id}, {channel_type}, {content[:50]}...)", "DEBUG", tag="通道")
         kwargs: dict[str, Any] = {"channel_type": channel_type}
         if reply_to_message_id:
@@ -490,7 +490,7 @@ async def send_text_to_channel(
         if reply_to_message_id:
             parsed["reply_to_message_id"] = reply_to_message_id
 
-    result = await execute_send_action(
+    return await execute_send_action(
         channel_id=channel_id,
         target_id=target_id,
         operation="消息",
@@ -499,46 +499,19 @@ async def send_text_to_channel(
         success_suffix=f" ({len(content)}字)",
         outbound_preview=content[:80],
         record_content=content,
+        speak_on_call=True,
         reply_to_message_id=reply_to_message_id,
         session_id=session_id,
         delivery_mode=delivery_mode,
     )
 
-    # 通话自动语音路由：该会话正在实时通话中时，消息同时 TTS 播给电话
-    spoken_note = ""
-    try:
-        if json.loads(result).get("success") is True:
-            spoken_note = await _speak_if_on_call(channel_id, resolved_target, content)
-    except (json.JSONDecodeError, TypeError):
-        log("_speak_if_on_call 判定异常已忽略", "DEBUG")
-    if spoken_note:
-        try:
-            parsed_result = json.loads(result)
-            if isinstance(parsed_result, dict):
-                parsed_result["voice"] = spoken_note
-                result = json.dumps(parsed_result, ensure_ascii=False)
-        except json.JSONDecodeError:
-            pass
-    return result
 
-
-async def _speak_if_on_call(channel_id: str, target_id: str, content: str) -> str:
-    """目标会话在通话中则把消息同步播出；返回给 AI 的状态注记（空=无需注记）。
-
-    呈现形态归频道：AI 只管发消息，通话感知由出口层完成——用户说话中
-    不插播（消息以文字送达），其余状态经播报车道依序播出（回复流优先）。
-    voice_spoken 由引擎在实际播出完成时广播（取消/失败不标记）。
-    """
+async def _speak_if_on_call(target_scope: str, content: str, cid: str) -> str:
+    """文字送达后复用同一会话和回执播报。播出失败不改变文字送达结果。"""
     try:
         from agent.realtime.engine import get_realtime_engine
 
-        engine = get_realtime_engine()
-        scope_type, scope_id = _resolve_conversation_scope(
-            channel_id, target_id, "private", "",
-        )
-        # 规范 entity scope（user_webui:u1 形态；引擎侧基座匹配吸收 #session 后缀）
-        target_scope = build_entity_scope(scope_type, "", scope_id) if scope_type and scope_id else scope_id
-        out = await engine.speak_to_scope(target_scope, content)
+        out = await get_realtime_engine().speak_to_scope(target_scope, content, cid=cid)
         if out.get("spoken"):
             return "spoken" + ("-appended" if out.get("appending") else "")
         return ""
