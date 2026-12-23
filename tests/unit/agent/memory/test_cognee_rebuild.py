@@ -1389,6 +1389,7 @@ async def test_retry_groups_keep_all_fragments_of_each_source_together(coordinat
 def test_publication_budget_counts_only_changed_parts_and_retirement(document_limit, character_limit):
     from agent.memory.cognee.documents import ProjectionDocument
     from agent.memory.cognee.writer import _publication_groups, _source_cost
+    from agent.memory.store.projection_state import ProjectionBaseline
 
     item = {"queue_id": 1, "payload": {}, "attempts": 0}
     retained = [(item, ProjectionDocument("old" * 100, f"hash-{i}", {}, part_key=f"part-{i}")) for i in range(10)]
@@ -1401,8 +1402,35 @@ def test_publication_budget_counts_only_changed_parts_and_retirement(document_li
     assert _source_cost(retained, mapping, {"id-0"}) == (4, 400)
     config = CogneeConfig(sync_max_documents_per_group=document_limit,
                           sync_max_characters_per_group=character_limit)
-    groups = list(_publication_groups([*retained, second, third], {1: mapping, 2: None, 3: None}, config))
+    groups = list(_publication_groups([*retained, second, third], ProjectionBaseline({1: mapping}, {}, {}), config))
     assert [[entry[0]["queue_id"] for entry in group] for group in groups] == [[1] * 10 + [2], [3]]
+
+
+async def test_projection_handles_one_unreadable_source_without_leaving_peers_in_flight(coordinator, store):
+    ids = [await store.add(MemoryEntry(content=f"本地事实 {i}", memory_type=MemoryType.SEMANTIC)) for i in range(2)]
+    db = await store._get_db()
+    async with store._conn.tx(db):
+        await db.execute("UPDATE memories SET metadata_json='invalid' WHERE id=?", (ids[0],))
+    await coordinator._process_batch(await store.claim_cognee_sync_batch(10))
+    assert await store.get_cognee_sync_status() == {"failed": 1, "pending": 0, "synced": 1}
+    [issue] = (await coordinator.sync_issues())["items"]
+    assert issue["entry_id"] == ids[0]
+    assert await store.get_cognee_mapping(ids[1])
+
+
+async def test_inventory_backfill_and_publication_do_not_decode_vectors(coordinator, store, monkeypatch):
+    await store.add(MemoryEntry(
+        content="可同步的记忆", memory_type=MemoryType.SEMANTIC, embedding=[.1, .2], tags=["topic:project"],
+    ))
+    await store.add(MemoryEntry(content="计划", memory_type=MemoryType.SEMANTIC, source="goal", embedding=[.3, .4]))
+    unpack = Mock(side_effect=AssertionError("投影不读取向量"))
+    monkeypatch.setattr("agent.memory.store._shared.unpack_embedding", unpack)
+    assert await store.cognee_inventory_counts() == {"memories": 1, "graph_nodes": 0, "excluded_memories": 1}
+    assert await store.enqueue_cognee_backfill() == 1
+    await coordinator._process_batch(await store.claim_cognee_sync_batch(10))
+    audit = await store.projection_state.audit()
+    assert audit["mapped"] == 1 and not audit["missing_or_stale"]
+    unpack.assert_not_called()
 
 
 @pytest.mark.parametrize("operation", ["upsert", "delete"])

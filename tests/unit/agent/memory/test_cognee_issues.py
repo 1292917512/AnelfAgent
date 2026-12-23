@@ -128,17 +128,26 @@ async def test_cannot_skip_withdrawal_or_inflight_retry(store: MemoryStore, coor
     assert (await coordinator.status()).processing == 1
 
 
-async def test_new_update_supersedes_old_failure(store: MemoryStore, coordinator: CogneeCoordinator):
+@pytest.mark.parametrize("restart", [False, True])
+async def test_new_update_supersedes_interrupted_or_failed_sync(
+    store: MemoryStore, coordinator: CogneeCoordinator, restart: bool,
+):
     entry_id = await _add(store)
     [old] = await store.claim_cognee_sync_batch(1)
+    await store.projection_state.stage([("memory", entry_id, "global", "unconfirmed")])
     entry = await store.get(entry_id)
+    assert entry is not None
     entry.content = "latest"
     assert await store.update(entry)
-    await store.fail_cognee_sync(old["queue_id"], _LEGACY, max_retries=1, retry_delay_seconds=0)
+    if restart:
+        await store.close()
+        await store.requeue_stale_cognee_sync(0)
+    else:
+        await store.fail_cognee_sync(old["queue_id"], _LEGACY, max_retries=1, retry_delay_seconds=0)
     assert not (await coordinator.sync_issues())["items"]
     [latest] = await store.claim_cognee_sync_batch(2)
     assert latest["queue_id"] > old["queue_id"] and latest["payload"]["content"] == "latest"
-
+    assert (await store.projection_state.staged("memory", entry_id))[0]["data_id"] == "unconfirmed"
 
 
 async def test_importance_changes_preserve_skips_and_do_not_reset_retries(store: MemoryStore, coordinator: CogneeCoordinator):

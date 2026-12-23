@@ -20,11 +20,11 @@ from core.log import log
 from ..memory_store import MemoryStore
 from ..projection import PROJECTION_VERSION, canonical_tags, memory_is_projectable, projection_dataset
 from ..projection_documents import MappedDocument, expand_mapping, mapped_documents
-from ..store._shared import entry_projection_payload
 from ..store.cognee_queue import ENTRY_KIND_GRAPH_NODE
+from ..store.projection_state import ProjectionBaseline
 from .config import CogneeConfig
 from .documents import ProjectionDocument, memory_document
-from .errors import error_text, retryable
+from .errors import error_text, issue_reason, retryable
 from .ports import ProjectionBackend
 from .progress import ProjectionProgress
 from .wire import InputDocument
@@ -51,44 +51,47 @@ class ProjectionWriter:
         if not batch:
             return
         self.last_error = ""
-        await self._process(batch)
-
-    async def _process(self, batch: list[dict[str, Any]]) -> None:
         availability = await self.client.initialize()
         if not availability.ready:
             for item in batch:
                 await self._fail(item, availability.reason or "Cognee 未就绪")
             return
 
-        deletes = [item for item in batch if item["operation"] == "delete"]
-        upserts = [item for item in batch if item["operation"] == "upsert"]
-
-        memory_upserts: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        baseline = await self.store.projection_state.publication_baseline([item["queue_id"] for item in batch])
+        deletes: list[dict[str, Any]] = []
+        memories: list[ProjectionEntry] = []
         graph_upserts: list[dict[str, Any]] = []
-        for item in upserts:
-            if item["entry_kind"] != ENTRY_KIND_GRAPH_NODE:
-                latest = await self.store.get(item["entry_id"])
-                if latest is None:
-                    deletes.append(item)
-                    continue
-                item = {**item, "payload": {**entry_projection_payload(latest, item["entry_id"]),
-                                           "force": bool(item["payload"].get("force"))}}
+        for item in batch:
+            if item["operation"] == "delete":
+                deletes.append(item)
+                continue
             if item["entry_kind"] == ENTRY_KIND_GRAPH_NODE:
                 if self.config.project_graph_enabled:
                     graph_upserts.append(item)
                 else:
                     await self._complete_without_projection(item)
-            elif not memory_is_projectable(item["payload"]):
-                deletes.append(item)
-            elif self.config.project_memories_enabled:
-                memory_upserts[self.memory_dataset].append(item)
-            else:
+                continue
+
+            try:
+                payload = baseline.memory_payload(item["entry_id"])
+                if payload is None or not memory_is_projectable(payload):
+                    deletes.append(item)
+                    continue
+                payload["force"] = bool(item["payload"].get("force"))
+                document = memory_document(payload) if self.config.project_memories_enabled else None
+            except Exception as exc:
+                await self._fail(item, exc)
+                continue
+            if document is None or (not payload["force"] and baseline.matches(item["queue_id"], document.fingerprint)):
                 await self._complete_without_projection(item)
-        await self._process_deletes(deletes)
-        for dataset_name, items in memory_upserts.items():
-            await self._process_upsert_group(dataset_name, items)
+            else:
+                memories.append(({**item, "payload": payload}, document))
+
+        await self._process_deletes(deletes, baseline)
+        if memories:
+            await self._push_projection_groups(self.memory_dataset, memories, baseline, graph=False)
         if graph_upserts:
-            await self._process_graph_upserts(graph_upserts)
+            await self._process_graph_upserts(graph_upserts, baseline)
 
     async def _complete_without_projection(self, item: dict[str, Any]) -> None:
         """无需投影的条目完成出队，保留已发布映射。"""
@@ -96,13 +99,13 @@ class ProjectionWriter:
             item["queue_id"], item["entry_id"], entry_kind=item["entry_kind"],
         )
 
-    async def _process_deletes(self, items: list[dict[str, Any]]) -> None:
+    async def _process_deletes(self, items: list[dict[str, Any]], baseline: ProjectionBaseline) -> None:
         """汇总实际退役目标并按共享预算发布，不为每条无效来源分别复制恢复点。"""
         targets: dict[int, set[tuple[str, str]]] = {}
         costs: dict[int, tuple[int, int]] = {}
         for item in items:
             try:
-                selected = await self._superseded_targets(item)
+                selected = await self._superseded_targets(baseline, item["queue_id"])
                 if selected:
                     queue_id = int(item["queue_id"])
                     targets[queue_id], costs[queue_id] = selected, (len(selected), 0)
@@ -120,7 +123,7 @@ class ProjectionWriter:
                         # 基线验收后才登记在途删除；发布与映射确认之间中断也可幂等续跑。
                         retiring: list[tuple[str, int, str, str]] = []
                         for item in group:
-                            mapping = await self.store.get_cognee_mapping(item["entry_id"], entry_kind=item["entry_kind"])
+                            mapping = baseline.mappings.get(item["queue_id"])
                             if mapping:
                                 retiring.extend((item["entry_kind"], item["entry_id"], document["dataset_name"], document["data_id"])
                                                 for document in expand_mapping(mapping))
@@ -152,10 +155,10 @@ class ProjectionWriter:
         log(f"Cognee 旧文档清理完成: {len(ordered)} 篇，耗时 {time.monotonic() - started:.1f}s", "DEBUG", tag="存储")
 
     async def _superseded_targets(
-        self, item: dict[str, Any], *, keep: set[tuple[str, str]] | None = None,
+        self, baseline: ProjectionBaseline, queue_id: int, *, keep: set[tuple[str, str]] | None = None,
     ) -> set[tuple[str, str]]:
-        """在协调器互斥窗口内解析实际删除目标；空集合不启动索引写事务。"""
-        previous = await self.store.get_cognee_mapping(item["entry_id"], entry_kind=item["entry_kind"])
+        """定位被替换的旧文档，当前组新增的文档全部由 keep 保留。"""
+        previous = baseline.mappings.get(queue_id)
         keep = keep or set()
         targets: set[tuple[str, str]] = set()
         for document in expand_mapping(previous) if previous else []:
@@ -163,88 +166,59 @@ class ProjectionWriter:
                 if not document.get("dataset_id") or not document.get("data_id"):
                     raise RuntimeError("缺少 Cognee dataset/data ID，无法安全删除")
                 targets.add((document["dataset_id"], document["data_id"]))
-        attempts = [row for row in await self.store.projection_state.staged(item["entry_kind"], item["entry_id"])
-                    if (row["dataset_name"], row["data_id"]) not in keep]
+        attempts = baseline.staged.get(queue_id, set()) - keep
         if attempts:
             datasets = {str(_value(row, "name", "")): str(_value(row, "id", ""))
                         for row in await self.client.list_datasets()}
-            for row in attempts:
-                if dataset_id := datasets.get(row["dataset_name"]):
-                    targets.add((dataset_id, row["data_id"]))
+            for dataset_name, data_id in attempts:
+                if dataset_id := datasets.get(dataset_name):
+                    targets.add((dataset_id, data_id))
         return targets
-
-    async def _process_upsert_group(
-        self,
-        dataset_name: str,
-        items: list[dict[str, Any]],
-    ) -> None:
-        entries: list[ProjectionEntry] = []
-        for item in items:
-            document = memory_document(item["payload"])
-            mapping = await self.store.get_cognee_mapping(item["entry_id"], entry_kind=item["entry_kind"])
-            if (not item["payload"].get("force") and mapping
-                    and mapping.get("content_hash") == document.fingerprint
-                    and not await self.store.projection_state.staged(item["entry_kind"], item["entry_id"])):
-                await self._complete_without_projection(item)
-            else:
-                entries.append((item, document))
-        if entries:
-            await self._push_projection_groups(dataset_name, entries, graph=False)
 
     @property
     def relations_dataset(self) -> str:
         """当前代际的关系文档分区，归属保留在文档标签及出处。"""
         return projection_dataset(self.client.projection_namespace or self.config.dataset_prefix, graph=True)
 
-    async def _process_graph_upserts(self, items: list[dict[str, Any]]) -> None:
+    async def _process_graph_upserts(self, items: list[dict[str, Any]], baseline: ProjectionBaseline) -> None:
         """读取一致的邻域及出处快照；证据变化重投影，强度变化不重投影。"""
-        grouped: dict[str, list[ProjectionEntry]] = defaultdict(list)
+        entries: list[ProjectionEntry] = []
         deletes: list[dict[str, Any]] = []
         for item in items:
-            mapping = await self.store.get_cognee_mapping(item["entry_id"], entry_kind=item["entry_kind"])
-            projection = await self.store.graph.projection_fragments_snapshot(
-                item["entry_id"], fragmented=bool(mapped_documents(mapping)))
+            mapping = baseline.mappings.get(item["queue_id"])
+            try:
+                projection = await self.store.graph.projection_fragments_snapshot(
+                    item["entry_id"], fragmented=bool(mapped_documents(mapping)))
+            except Exception as exc:
+                await self._fail(item, exc)
+                continue
             if projection is None:
                 # 节点已归档/不存在：按删除处理
                 deletes.append(item)
                 continue
             fingerprint, fragments = projection
-            if (not item["payload"].get("force") and mapping
-                    and str(mapping.get("content_hash") or "") == fingerprint
-                    and not await self.store.projection_state.staged(item["entry_kind"], item["entry_id"])):
-                # 投影已是最新：仅移除队列条目，映射与投影保持原样
-                await self.store.complete_cognee_sync(
-                    item["queue_id"],
-                    item["entry_id"],
-                    entry_kind=item["entry_kind"],
-                )
+            if not item["payload"].get("force") and baseline.matches(item["queue_id"], fingerprint):
+                await self._complete_without_projection(item)
                 continue
-            dataset = self.relations_dataset
             for key, text, digest, attribution in fragments:
-                grouped[dataset].append(({**item, "projection_hash": fingerprint},
-                    ProjectionDocument(text, digest, attribution, part_key=key)))
-        await self._process_deletes(deletes)
-        for dataset_name, entries in grouped.items():
-            await self._push_projection_groups(dataset_name, entries, graph=True)
+                entries.append(({**item, "projection_hash": fingerprint},
+                                ProjectionDocument(text, digest, attribution, part_key=key)))
+        await self._process_deletes(deletes, baseline)
+        if entries:
+            await self._push_projection_groups(self.relations_dataset, entries, baseline, graph=True)
 
     async def _push_projection_groups(
-        self, dataset_name: str, entries: list[ProjectionEntry], *, graph: bool,
+        self, dataset_name: str, entries: list[ProjectionEntry], baseline: ProjectionBaseline, *, graph: bool,
     ) -> None:
         """按文档量与重试次数限制发布组；同一来源保留完整事务边界。"""
         published = False
         sources = {int(item["queue_id"]): item for item, _ in entries}
-        mappings = {int(item["queue_id"]): await self.store.get_cognee_mapping(
-            item["entry_id"], entry_kind=item["entry_kind"])
-            for item in sources.values()}
-        attempted = {int(item["queue_id"]): {row["data_id"] for row in
-                     await self.store.projection_state.staged(item["entry_kind"], item["entry_id"])}
-                     for item in sources.values()}
-        for group in _publication_groups(entries, mappings, self.config, attempted=attempted):
+        for group in _publication_groups(entries, baseline, self.config):
             group_sources = {int(item["queue_id"]): item for item, _document in group}
             with self.progress.batch(list(group_sources.values())):
-                published |= await self._push_projection_group(dataset_name, group, graph=graph)
+                published |= await self._push_projection_group(dataset_name, group, baseline, graph=graph)
         if published:
-            with self.progress.batch(list({int(item["queue_id"]): item for item, _document in entries}.values())):
+            with self.progress.batch(list(sources.values())):
                 self.progress.stage("enhance", dataset_name=dataset_name, timeout=self.config.pipeline_timeout_seconds)
                 try:
                     await self._after_write(dataset_name)
@@ -255,6 +229,7 @@ class ProjectionWriter:
         self,
         dataset_name: str,
         entries: list[ProjectionEntry],
+        baseline: ProjectionBaseline,
         *,
         graph: bool,
     ) -> bool:
@@ -272,11 +247,10 @@ class ProjectionWriter:
             for index, (item, document) in enumerate(entries):
                 queue_id = int(item["queue_id"])
                 if queue_id not in sources:
-                    mapping = await self.store.get_cognee_mapping(item["entry_id"], entry_kind=item["entry_kind"])
+                    mapping = baseline.mappings.get(item["queue_id"])
                     if mapping:
                         existing.update((str(row["dataset_id"]), str(row["data_id"])) for row in expand_mapping(mapping))
-                    attempted.update((row["dataset_name"], row["data_id"]) for row in
-                                     await self.store.projection_state.staged(item["entry_kind"], item["entry_id"]))
+                    attempted.update(baseline.staged.get(queue_id, ()))
                 sources[queue_id].append(index)
                 payload = item["payload"]
                 metadata = {
@@ -338,7 +312,7 @@ class ProjectionWriter:
                 for indices in sources.values():
                     item = entries[indices[0]][0]
                     keep = {(dataset_name, str(_value(data_items[index], "data_id", ""))) for index in indices}
-                    targets.update(await self._superseded_targets(item, keep=keep))
+                    targets.update(await self._superseded_targets(baseline, item["queue_id"], keep=keep))
                 await self._delete_targets(targets)
             # 发布前绝不更新权威映射；分片清单与来源总指纹在原生事务内一起确认。
             for indices in sources.values():
@@ -386,8 +360,7 @@ class ProjectionWriter:
 
 
 def _publication_groups(
-    entries: list[ProjectionEntry], mappings: dict[int, dict[str, Any] | None], config: CogneeConfig,
-    *, attempted: dict[int, set[str]] | None = None,
+    entries: list[ProjectionEntry], baseline: ProjectionBaseline, config: CogneeConfig,
 ) -> Iterator[list[ProjectionEntry]]:
     """按变更文档数及正文长度装箱；单个超限来源独占一组，不拆散原子映射。"""
     sources: dict[int, list[ProjectionEntry]] = defaultdict(list)
@@ -396,7 +369,8 @@ def _publication_groups(
     costs: dict[int, tuple[int, int]] = {}
     for queue_id, source in sources.items():
         try:
-            costs[queue_id] = _source_cost(source, mappings[queue_id], (attempted or {}).get(queue_id))
+            attempted = {data_id for _, data_id in baseline.staged.get(queue_id, ())}
+            costs[queue_id] = _source_cost(source, baseline.mappings.get(queue_id), attempted)
         except ValueError:
             # 损坏映射独占一组，由已有写入异常边界报告，不滞留已认领条目。
             costs[queue_id] = (config.sync_max_documents_per_group + 1, 0)
@@ -408,10 +382,18 @@ def _source_groups(
     items: list[dict[str, Any]], costs: dict[int, tuple[int, int]], config: CogneeConfig,
 ) -> Iterator[list[dict[str, Any]]]:
     """新增与退役共用组预算、失败次数和来源原子性，不混合首次与重试任务。"""
-    cohorts: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    cohorts: dict[tuple[int, bool], list[dict[str, Any]]] = defaultdict(list)
     for item in items:
-        cohorts[max(0, int(item.get("attempts", 0)))].append(item)
-    for attempts, cohort in cohorts.items():
+        attempts = max(0, int(item.get("attempts", 0)))
+        # 最后一次内容类重试按来源确认，避免同批另一条被拒时误判正常来源。
+        isolate = (attempts > 0 and attempts + 1 >= config.max_retries
+                   and issue_reason(item.get("last_error", "")) in {"policy", "context"})
+        cohorts[attempts, isolate].append(item)
+    for (attempts, isolate), cohort in cohorts.items():
+        if isolate:
+            for item in cohort:
+                yield [item]
+            continue
         divisor = 1 << min(attempts, len(cohort).bit_length())
         width = max(1, (len(cohort) + divisor - 1) // divisor)
         group: list[dict[str, Any]] = []

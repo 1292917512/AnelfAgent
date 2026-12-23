@@ -19,17 +19,16 @@ import aiosqlite
 from core.log import log
 
 from ..projection import memory_is_projectable
-from ._shared import (
-    MEM_COLUMNS,
-    entry_projection_payload,
-    projection_content_hash,
-    row_to_entry,
-)
+from ._shared import MEM_COLUMNS_NO_EMB, projection_content_hash, row_projection_payload
 from .connection import MemoryConnectionManager, fetch_count
 
 # 投影条目类型
 ENTRY_KIND_MEMORY = "memory"
 ENTRY_KIND_GRAPH_NODE = "graph_node"
+_SUPERSEDED = (
+    "EXISTS (SELECT 1 FROM cognee_sync_queue AS newer WHERE newer.entry_kind=old.entry_kind "
+    "AND newer.entry_id=old.entry_id AND newer.id>old.id)"
+)
 
 
 class CogneeSyncQueue:
@@ -189,7 +188,7 @@ class CogneeSyncQueue:
         now_ns = time.time_ns()
         async with self._conn.tx(db):
             cursor = await db.execute(
-                "SELECT id, entry_kind, entry_id, operation, payload_json, attempts "
+                "SELECT id, entry_kind, entry_id, operation, payload_json, attempts, last_error "
                 "FROM cognee_sync_queue WHERE status='pending' AND next_retry_ns<=? "
                 "ORDER BY id LIMIT ?", (now_ns, max(1, limit)),
             )
@@ -216,6 +215,7 @@ class CogneeSyncQueue:
                 "operation": str(row["operation"]),
                 "payload": payload,
                 "attempts": int(row["attempts"]),
+                "last_error": str(row["last_error"] or ""),
             })
         return result
 
@@ -223,11 +223,15 @@ class CogneeSyncQueue:
         """回收卡死的投影任务：processing 超过阈值时间的重置为 pending。
 
         worker 认领后若进程退出或任务被取消，条目会永远卡在 processing。
-        本方法将其重新入队（不增加 attempts——并非执行失败而是被中断）。
+        有后续变更时由新条目接管未确认文档，否则复用原条目及失败次数。
         """
         db = await self._conn.get_db()
         cutoff_ns = time.time_ns() - int(stale_after_seconds * 1e9)
         async with self._conn.tx(db):
+            await db.execute(
+                "DELETE FROM cognee_sync_queue AS old WHERE status='processing' "
+                f"AND updated_ns<=? AND {_SUPERSEDED}", (cutoff_ns,),
+            )
             cursor = await db.execute(
                 "UPDATE cognee_sync_queue SET status='pending', updated_ns=? "
                 "WHERE status='processing' AND updated_ns<=?",
@@ -291,9 +295,7 @@ class CogneeSyncQueue:
         async with self._conn.tx(db):
             # 在途写入失败时，新版内容或撤回可能已经入队，旧任务不能在其后重放。
             await db.execute(
-                "DELETE FROM cognee_sync_queue AS old WHERE old.id=? AND EXISTS ("
-                "SELECT 1 FROM cognee_sync_queue AS newer WHERE newer.id>old.id "
-                "AND newer.entry_kind=old.entry_kind AND newer.entry_id=old.entry_id)",
+                f"DELETE FROM cognee_sync_queue AS old WHERE old.id=? AND {_SUPERSEDED}",
                 (queue_id,),
             )
             now = time.time_ns()
@@ -420,14 +422,13 @@ class CogneeSyncQueue:
         db = await self._conn.get_db()
         queued = 0
         async with self._conn.tx(db):
-            sql = (f"SELECT {MEM_COLUMNS} FROM memories WHERE id>? ORDER BY id LIMIT ?"
+            sql = (f"SELECT {MEM_COLUMNS_NO_EMB} FROM memories WHERE id>? ORDER BY id LIMIT ?"
                    if kind == ENTRY_KIND_MEMORY else
                    "SELECT id FROM graph_nodes WHERE archived=0 AND id>? ORDER BY id LIMIT ?")
             rows = list(await (await db.execute(sql, (after, max(1, limit)))).fetchall())
             for row in rows:
                 after = int(row["id"])
-                payload = (entry_projection_payload(row_to_entry(row), after)
-                           if kind == ENTRY_KIND_MEMORY else {"node_id": after})
+                payload = row_projection_payload(row) if kind == ENTRY_KIND_MEMORY else {"node_id": after}
                 if kind == ENTRY_KIND_MEMORY and not memory_is_projectable(payload):
                     continue
                 await self.enqueue_sync(db, after, "upsert", payload, entry_kind=kind, force=True)
@@ -437,8 +438,15 @@ class CogneeSyncQueue:
     async def eligible_counts(self) -> dict[str, int]:
         """预览与实际回填使用同一资格判定。"""
         db = await self._conn.get_db()
-        rows = list(await (await db.execute(f"SELECT {MEM_COLUMNS} FROM memories")).fetchall())
-        memories = sum(memory_is_projectable(entry_projection_payload(row_to_entry(r), int(r["id"])))
-                       for r in rows)
+        rows = await db.execute_fetchall("SELECT source,importance,metadata_json FROM memories")
+        memories = excluded = 0
+        for row in rows:
+            if memory_is_projectable({
+                "source": row["source"], "importance": row["importance"],
+                "metadata": json.loads(row["metadata_json"] or "{}"),
+            }):
+                memories += 1
+            else:
+                excluded += 1
         graph = await fetch_count(db, "SELECT COUNT(*) FROM graph_nodes WHERE archived=0")
-        return {"memories": memories, "graph_nodes": graph, "excluded_memories": len(rows) - memories}
+        return {"memories": memories, "graph_nodes": graph, "excluded_memories": excluded}

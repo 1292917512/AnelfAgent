@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sqlite3
 import time
 from typing import Any, Dict, Optional
 
@@ -262,6 +263,11 @@ def entry_projection_payload(entry: MemoryEntry, memory_id: int) -> Dict[str, An
         "metadata": entry.metadata,
         "tags": entry.tags,
     }
+
+
+def row_projection_payload(row: sqlite3.Row) -> dict[str, Any]:
+    """同步、回填和覆盖审计共用同一份投影字段，无需加载或解包向量。"""
+    return entry_projection_payload(row_to_entry(row, with_embedding=False), int(row["id"]))
 
 
 def merged_redirect_target(metadata: Any) -> Optional[int]:

@@ -432,6 +432,9 @@ class MemoryConnectionManager:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_cognee_queue_ready ON cognee_sync_queue(status, next_retry_ns, id);"
         )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cognee_queue_source ON cognee_sync_queue(entry_kind, entry_id);"
+        )
         await db.execute("""
             CREATE TABLE IF NOT EXISTS cognee_entry_map (
                 entry_kind TEXT NOT NULL DEFAULT 'memory',

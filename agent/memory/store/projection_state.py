@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 import time
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,11 +17,28 @@ from pydantic import BaseModel, Field
 
 from ..graph.store import GraphStore
 from ..projection import PROJECTION_VERSION, memory_is_projectable
-from ._shared import MEM_COLUMNS, entry_projection_payload, projection_content_hash, row_to_entry
+from ._shared import MEM_COLUMNS_NO_EMB, projection_content_hash, row_projection_payload
 from .cognee_queue import CogneeSyncQueue
 from .connection import MemoryConnectionManager
 
 _STATE_KEY = "cognee_projection"
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionBaseline:
+    """本批次写入前的原文、映射和未确认文档。仅在投影互斥窗口内复用。"""
+
+    mappings: dict[int, dict[str, Any]]
+    staged: dict[int, set[tuple[str, str]]]
+    _memories: dict[int, sqlite3.Row]
+
+    def memory_payload(self, entry_id: int) -> dict[str, Any] | None:
+        row = self._memories.get(entry_id)
+        return row_projection_payload(row) if row is not None else None
+
+    def matches(self, queue_id: int, fingerprint: str) -> bool:
+        mapping = self.mappings.get(queue_id)
+        return mapping is not None and mapping.get("content_hash") == fingerprint and not self.staged.get(queue_id)
 
 
 class ProjectionState(BaseModel):
@@ -121,6 +141,33 @@ class ProjectionStateStore:
         db = await self._conn.get_db()
         return [dict(r) for r in await (await db.execute("SELECT * FROM cognee_entry_map")).fetchall()]
 
+    async def publication_baseline(self, queue_ids: list[int]) -> ProjectionBaseline:
+        """读取限定批次的发布基线，不联结分片清单和未确认文档以免重复展开。"""
+        db = await self._conn.get_db()
+        ids = (json.dumps(queue_ids),)
+        async with self._conn.write_lock:
+            memories = await db.execute_fetchall(
+                f"SELECT {MEM_COLUMNS_NO_EMB} FROM memories WHERE id IN ("
+                "SELECT entry_id FROM cognee_sync_queue WHERE entry_kind='memory' AND operation='upsert' "
+                "AND id IN (SELECT value FROM json_each(?)))", ids,
+            )
+            mappings = await db.execute_fetchall(
+                "SELECT q.id AS queue_id, m.* FROM cognee_sync_queue q "
+                "JOIN cognee_entry_map m USING(entry_kind, entry_id) WHERE q.id IN (SELECT value FROM json_each(?))",
+                ids,
+            )
+            attempts = await db.execute_fetchall(
+                "SELECT q.id AS queue_id, a.dataset_name, a.data_id FROM cognee_sync_queue q "
+                "JOIN cognee_projection_attempts a USING(entry_kind, entry_id) "
+                "WHERE q.id IN (SELECT value FROM json_each(?))", ids,
+            )
+        staged: dict[int, set[tuple[str, str]]] = defaultdict(set)
+        for row in attempts:
+            staged[row["queue_id"]].add((row["dataset_name"], row["data_id"]))
+        return ProjectionBaseline(
+            {row["queue_id"]: dict(row) for row in mappings}, staged, {row["id"]: row for row in memories},
+        )
+
     async def publication_sources(self) -> list[dict[str, Any]]:
         """无在途写入的权威映射用于提交验收；崩溃后未确认批次由稳定 ID 续跑。"""
         db = await self._conn.get_db()
@@ -221,10 +268,10 @@ class ProjectionStateStore:
         async with self._conn.write_lock:
             revision = await self._revision(db)
         expected: dict[tuple[str, int], str] = {}
-        rows = await (await db.execute(f"SELECT {MEM_COLUMNS} FROM memories")).fetchall()
+        rows = await db.execute_fetchall(f"SELECT {MEM_COLUMNS_NO_EMB} FROM memories")
         for row in rows:
             entry_id = int(row["id"])
-            payload = entry_projection_payload(row_to_entry(row), entry_id)
+            payload = row_projection_payload(row)
             if memory_is_projectable(payload):
                 expected[("memory", entry_id)] = projection_content_hash(payload)
         nodes = await (await db.execute("SELECT id FROM graph_nodes WHERE archived=0")).fetchall()
@@ -264,11 +311,11 @@ class ProjectionStateStore:
                 entry_id = int(raw_id)
                 if kind == "memory":
                     row = await (await db.execute(
-                        f"SELECT {MEM_COLUMNS} FROM memories WHERE id=?", (entry_id,),
+                        f"SELECT {MEM_COLUMNS_NO_EMB} FROM memories WHERE id=?", (entry_id,),
                     )).fetchone()
                     if row is None:
                         raise ValueError("待修复记忆已不存在，请重新审计")
-                    payload = entry_projection_payload(row_to_entry(row), entry_id)
+                    payload = row_projection_payload(row)
                 elif kind == "graph_node":
                     payload = {"node_id": entry_id}
                 else:

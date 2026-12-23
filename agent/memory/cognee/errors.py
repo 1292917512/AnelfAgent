@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+from collections.abc import Iterator
 
 from pydantic import ValidationError
 
@@ -15,11 +17,35 @@ _PERMANENT_ERRORS = frozenset({
 _POLICY_ERRORS = frozenset({"ContentPolicyFilterError", "ContentPolicyViolationError"})
 _SOURCE_ERRORS = _POLICY_ERRORS | {"ContextWindowExceededError"}
 _POLICY_MESSAGE = "模型服务拒绝本次内容抽取，保留原始记录"
+_POLICY_CODE = re.compile(r"""["'](?:code|type)["']\s*:\s*["'](?:cyber_policy|content_policy_violation)["']""")
+
+
+def _causes(error: BaseException) -> Iterator[BaseException]:
+    """流水线逐项失败时使用 first_error，避免跨进程后只剩统一的 422。"""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        nested = getattr(current, "first_error", None)
+        if isinstance(nested, BaseException) and id(nested) not in seen:
+            current = nested
+            continue
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _error_class(exc: BaseException) -> str:
+    cause = getattr(exc, "error_class", None) or type(exc).__name__
+    if cause in {"BadRequestError", "CogneePipelineError", "CognifyFailedError"}:
+        detail = getattr(exc, "error_message", None) or str(exc)
+        if issue_reason(detail) == "policy":
+            return "ContentPolicyViolationError"
+    return cause
 
 
 def issue_reason(message: str) -> str:
     """旧队列仅保存包装后的异常文本。对外只提供可行动的分类。"""
-    if any(name in message for name in _POLICY_ERRORS) or '"cyber_policy"' in message:
+    if any(name in message for name in _POLICY_ERRORS) or _POLICY_CODE.search(message):
         return "policy"
     if "ContextWindowExceededError" in message:
         return "context"
@@ -42,14 +68,11 @@ def visible_error(message: str) -> str:
 
 def retryable(error: BaseException, *, multiple_sources: bool = False) -> bool:
     """按异常链分类。内容相关拒绝只允许多来源批次按现有预算缩小范围。"""
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
+    for current in _causes(error):
         if isinstance(current, (ValueError, TypeError, asyncio.CancelledError)):
             return False
         error_type = type(current).__name__
-        cause = getattr(current, "error_class", None)
+        cause = _error_class(current)
         if error_type in _SOURCE_ERRORS or cause in _SOURCE_ERRORS:
             return multiple_sources
         if error_type in _PERMANENT_ERRORS or cause in _PERMANENT_ERRORS:
@@ -59,8 +82,6 @@ def retryable(error: BaseException, *, multiple_sources: bool = False) -> bool:
         pipeline_wrapper = error_type in {"PipelineRunFailedError", "CognifyFailedError"}
         if not pipeline_wrapper and isinstance(status, int) and 400 <= status < 500 and status not in {408, 409, 429}:
             return False
-        nested = getattr(current, "first_error", None)
-        current = nested if isinstance(nested, BaseException) else current.__cause__ or current.__context__
     return True
 
 
@@ -89,15 +110,16 @@ def safe_output_error(exc: Exception) -> Exception:
 
 def error_details(exc: BaseException) -> tuple[str, str]:
     """分别保留重试分类和错误正文，跨进程传输时不重复拼接异常类型。"""
+    exc = next(_causes(exc))
     name = type(exc).__name__
-    cause = getattr(exc, "error_class", None)
-    if (cause or name) in _POLICY_ERRORS:
-        return cause or name, _POLICY_MESSAGE
-    if cause and hasattr(exc, "error_message"):
+    cause = _error_class(exc)
+    if cause in _POLICY_ERRORS:
+        return cause, _POLICY_MESSAGE
+    if hasattr(exc, "error_message"):
         message = getattr(exc, "error_message", None) or "底层未提供错误详情"
         dataset = getattr(exc, "dataset_name", None)
         return cause, message + (f"（数据集: {dataset}）" if dataset else "")
-    return cause or name, str(exc).strip().removeprefix(f"{name}: ")
+    return cause, str(exc).strip().removeprefix(f"{name}: ")
 
 
 def error_text(exc: BaseException) -> str:
