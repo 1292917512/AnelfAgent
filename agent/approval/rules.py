@@ -36,9 +36,9 @@ def rules_path() -> str:
 
 
 # 命令执行类工具：参数 glob 的比对对象是命令字符串
-COMMAND_TOOLS = frozenset({"run_shell_command", "python_exec"})
+COMMAND_TOOLS = frozenset({"run_shell_command", "python_exec", "shell_terminal", "ssh_exec", "ssh_terminal"})
 # 通配放行不能跨复合命令边界
-COMPOUND_CMD_RE = re.compile(r"&&|\|\||[;|\n\r]|`\s*[^`]|\$\(")
+COMPOUND_CMD_RE = re.compile(r"[;&|\n\r]|`\s*[^`]|\$\(")
 
 
 class PermissionEffect(str, Enum):

@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import asyncssh
 import pytest
 
+from core.lifecycle import Lifecycle
+from entities import _terminal
+from entities.ssh import tools
 from entities.ssh.manager import SshConnectionManager
 from entities.ssh.store import SshConfigStore
 
@@ -24,6 +29,15 @@ async def local_ssh(tmp_path: Path):
     async def respond(process: asyncssh.SSHServerProcess[bytes]) -> None:
         command = process.command or ""
         calls.append(command)
+        if process.term_type:
+            process.stdout.write(b"ready> ")
+            while data := await process.stdin.read(8192):
+                if data == b"exit\r":
+                    process.exit(9)
+                    return
+                process.stderr.write(b"ack:")
+                process.stdout.write(data.replace(b"\x03", b"interrupt").strip() + b"\n")
+            return
         if "wait-for-eof" in command:
             await process.stdin.read()
             process.stdout.write(b"eof")
@@ -42,7 +56,7 @@ async def local_ssh(tmp_path: Path):
 
     async with await asyncssh.create_server(
         _LocalServer, "127.0.0.1", 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
-        process_factory=respond, encoding=None,
+        process_factory=respond, encoding=None, line_editor=False,
     ) as server:
         store = SshConfigStore(str(tmp_path / "ssh.json"))
         await store.save({"name": "local", "host": "127.0.0.1", "port": server.get_port(),
@@ -68,6 +82,40 @@ async def test_ssh_closes_unused_stdin(local_ssh) -> None:
     manager, _ = local_ssh
     result = await manager.execute("wait-for-eof", timeout=1)
     assert result["ok"] and result["stdout"] == "eof"
+
+
+async def test_interactive_ssh_reuses_only_its_channel_and_never_replays(local_ssh, monkeypatch) -> None:
+    manager, calls = local_ssh
+    pool = _terminal.TerminalPool(manager.open_terminal, tools.authorize_terminal)
+    permit = AsyncMock(return_value={"allowed": True})
+    monkeypatch.setattr(_terminal, "check_tool_permission", permit)
+    monkeypatch.setattr(tools, "get_ssh_manager", lambda: manager)
+    monkeypatch.setitem(Lifecycle._instances, "ssh_terminal", pool)
+
+    async def call(action: str, key: str = "", **args):
+        return json.loads(await tools.ssh_terminal(action, key, **args))
+
+    try:
+        opened = await call("open", name="local")
+        assert "ready>" in opened["output"]
+        key = opened["terminal_id"]
+        reply = await call("send", key, command="第一行")
+        assert "第一行" in reply["output"] and "ack:" in reply["output"]
+        assert (await call("read", key, wait_ms=0))["output"] == ""
+        assert "interrupt" in (await call("interrupt", key))["output"]
+        assert (await call("send", key, command="exit"))["shell_exit_code"] == 9
+        assert permit.await_args.args[1]["name"] == "local"
+        assert (await call("close", key))["ok"]
+        assert (await manager.execute("wait-for-eof"))["ok"]
+
+        key = (await call("open", name="local"))["terminal_id"]
+        await manager.disconnect("local")
+        result = await call("read", key)
+        assert result["outcome"] == "unknown" and result["state"] == "lost"
+        assert (await call("send", key, command="no"))["cause"] == "state"
+        assert len(calls) == 3
+    finally:
+        await pool.close()
 
 
 async def test_ssh_timeout_preserves_facts_and_does_not_replay(local_ssh) -> None:

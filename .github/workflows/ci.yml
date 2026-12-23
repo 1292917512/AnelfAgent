@@ -241,6 +241,7 @@ jobs:
           uv run --no-sync pytest --tb=short -q \
             tests/unit/core/test_process.py tests/unit/core/test_shell_env.py \
             entities/filesystem/tests/test_shell_tool.py entities/filesystem/tests/test_shell_background.py \
+            entities/filesystem/tests/test_interactive_terminal.py entities/filesystem/tests/test_child_guard.py \
             entities/ssh/tests/test_ssh_loopback.py
       - name: Upload native diagnostics
         if: always()

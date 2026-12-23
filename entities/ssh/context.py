@@ -86,4 +86,6 @@ class SshOpsProvider:
     """SSH 操作态势（本会话操作的主机 / 远程目录与说明文档 / 最近操作）。"""
 
     async def provide(self, scope: str) -> Optional[str]:
-        return ops_state.render_scope(scope)
+        from entities._terminal import terminal_context
+
+        return terminal_context("ssh_terminal", scope, ops_state.render_scope(scope))

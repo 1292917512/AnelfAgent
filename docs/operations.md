@@ -18,7 +18,7 @@ Electron APP、本机 Web 管理、环境安装和发布流程见[启动器说�
 | 关停预算与存储保护 | `core/lifecycle.py` + `core/application.py` | 先同步触发 `on_quiesce` 封闭工作入口，再前置钩子和逆序清理；关停不新建记忆模型提取，持久化进度交后续心跳恢复。各组件记录开始与结束耗时。默认 45s 总预算只裁剪普通组件；`critical_cleanup=True` 的存储即使预算耗尽或外层取消仍等待关闭，失败则保留进程、依赖及实例锁并告警。Cognee 候选工作进程树可撤回并有界回收，不等同于强杀宿主；原生库仍须正常关闭。重复 SIGINT/SIGTERM 不升级强杀；后置解锁只在关键存储全部关闭后执行 |
 | Web 绑定 fail-fast | `web/server.py::WebServerService._serve` | uvicorn 绑定失败不苟活——检测 `server.started` 请求优雅关停，半活实例（Agent 在跑而 WebUI 不可达）不再存活 |
 | 实时引擎入 Lifecycle | bootstrap 注册 `realtime_engine`（cleanup=shutdown_all_sessions） | 进程退出不依赖 WS 断连的隐式清理；每会话有界（5s）收尾 |
-| 子进程看护 | `entities/filesystem/child_guard.py` + shell_background 登记 | 后台 shell（独立进程组）的 owner-death 守卫：pgid 登记 logs/shell_children.json，启动清扫上次实例孤儿（SIGTERM→5s→SIGKILL 整组），关停终止全部在册子进程；裸 create_task 收编（async_helper.spawn 受管） |
+| 子进程看护 | `entities/filesystem/child_guard.py` + shell_background 登记 | 后台命令在数据目录 runtime/shell_children.json 登记子进程与宿主的 PID 和创建时间。启动只回收身份吻合且宿主已退出的任务，关停只回收本实例的任务。身份无法核实时禁止按编号杀进程 |
 
 同步工具关停时等待工作线程退出，避免先关闭其使用的存储；不会继续发起下一轮 LLM。
 构建工具在请求重启前再次检查会话停止信号，已中断的构建完成后不会重新拉起服务。
@@ -120,6 +120,14 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
 
 ## 实体操作态势注入（entities/_ops.py + 文件/SSH 追踪）
 
+- **持续终端**（`shell_terminal` / `ssh_terminal`）适合需要保留环境、回答交互提示的工作。
+  open 可带首行命令，返回的 terminal_id 只在当前会话和当前运行实例内有效。send 发送单行并回车，
+  read 按顺序取走新增文本，interrupt 发 Ctrl+C，close 释放终端。list 可找回尚未关闭的终端。
+  每次输入按原命令工具重新检查权限。终端不用于输入密码或密钥。不要把收到输入、暂时安静或远端
+  断开解释成命令成功。退出码属于整个 Shell，需要逐命令退出码时使用一次性命令。
+  每种终端每会话最多 4 个，单实例最多 16 个，每个保留最近 65536 个未读字符，溢出回报
+  dropped_chars。心跳回收已结束且五分钟未使用的会话记录，工作中的程序由 Anelf 决定何时关闭。
+  本地使用 POSIX PTY 或 ConPTY，SSH 复用连接并新开独立 PTY 通道，互不覆盖一次性命令目录。
 - **本地命令**（`core/process.py`、`entities/filesystem/foreground.py`）按进程组或 Job 回收子进程。
   Shell 和 Python 前台执行使用文件分流，按块处理长输出，保留首尾和可读取的全文路径。
   中断和超时返回已收到的内容并标记结果未知。后台命令到达预期时长只提醒，由 Anelf 决定是否终止。

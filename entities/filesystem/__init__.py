@@ -16,8 +16,11 @@ def register_lifecycle() -> None:
     import asyncio
 
     from core.lifecycle import Lifecycle
+    from entities._terminal import TerminalPool
 
     from .child_guard import sweep_stale_children, terminate_all_children
+    from .local_terminal import open_local_terminal
+    from .tools import authorize_terminal
 
     async def _sweep() -> None:
         await asyncio.to_thread(sweep_stale_children)
@@ -30,3 +33,5 @@ def register_lifecycle() -> None:
         on_start=_sweep,
         cleanup=_terminate,
     )
+    terminals = TerminalPool(open_local_terminal, authorize_terminal)
+    Lifecycle.register("shell_terminal", terminals, cleanup=terminals.close, on_tick=terminals.prune)

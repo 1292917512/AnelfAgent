@@ -27,6 +27,7 @@ from core.config import get_config, get_config_bool, get_config_int, register_co
 from core.log import log
 from entities._ops import ToolOp, track_ops
 from entities._sdk import context_provider
+from entities._terminal import terminal_context
 
 from . import shell_state
 
@@ -288,4 +289,4 @@ def track_fs_op(*target_params: str):
 )
 async def fs_ops_provider(scope: str) -> Optional[str]:
     """文件操作态势（当前目录 / 目录说明文档 / 最近操作）。"""
-    return render_session(scope)
+    return terminal_context("shell_terminal", scope, render_session(scope))

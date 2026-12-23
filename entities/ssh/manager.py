@@ -34,9 +34,11 @@ from core.config import ConfigManager, expand_env_refs, get_config_bool, get_con
 from core.log import log
 from core.tool_results import extract_error_text
 from entities._sdk import ErrorCause, NetworkRoute, ProxyMode, open_proxy_socket, resolve_socket_route, tool_error
+from entities._terminal import Target
 
 from .output import OutputWindow, drain_output
 from .store import SshConfigStore, get_ssh_store
+from .terminal import RemoteTerminal
 
 # 连接状态常量
 STATUS_DISCONNECTED = "disconnected"
@@ -457,6 +459,11 @@ class SshConnectionManager:
         managed = self._managed(name)
         assert managed.conn is not None
         return managed.conn
+
+    async def open_terminal(self, target: Target) -> RemoteTerminal:
+        """复用连接路由，仅在显式打开时建立 PTY，断线不接管其他通道。"""
+        conn = await self._ensure_connected(target.name, target.route)
+        return await RemoteTerminal.open(conn)
 
     async def _open_process(
         self, conn: asyncssh.SSHClientConnection, command: str, target: str,

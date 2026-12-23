@@ -25,6 +25,7 @@ from entities._sdk import (
     tool,
     tool_error,
 )
+from entities._terminal import Action, Target, command_permission, terminal_tool
 
 from .manager import SshCommandInterrupted, get_ssh_manager
 from .ops_state import track_ssh_op
@@ -60,6 +61,46 @@ def _gate() -> str:
             hint="如需使用，请在实体详情页配置中开启 ssh_ai_enabled",
         )
     return ""
+
+
+async def authorize_terminal(target: Target, command: str | None) -> str:
+    """每次输入按绑定的主机与路由复核 SSH 开关及命令权限。"""
+    return _gate() or await command_permission(
+        "ssh_exec", "login shell" if command is None else command,
+        name=target.name, proxy_mode=target.route, raw=True,
+    )
+
+
+@tool(name="ssh_terminal", group="ssh", timeout=90, allow_sleep=True, sleep_brief=_SLEEP_BRIEF)
+async def ssh_terminal(action: Action, terminal_id: str = "", command: str = "", name: str = "",
+                       proxy_mode: ProxyMode | None = None, wait_ms: int = 500, max_chars: int = 4000) -> str:
+    """在已配置主机上打开持续的 SSH 终端，适用于需要保留环境或回答提示的操作。
+
+    每次输入一行，不要输入凭据。送达不等于执行完成，先读回结果。断线后不会自动重连或重放。
+    关闭只释放通道，不能证明远程任务已终止。单条非交互命令用 ssh_exec。
+
+    Args:
+        action: open 打开，send 输入，read 读取新增输出，interrupt 发送 Ctrl+C，close 关闭，list 列出
+        terminal_id: 除 open/list 外必填，使用本会话返回的终端标识
+        command: open 可带首行，send 自动回车，空串只按回车
+        name: 仅 open 指定连接，省略用默认连接
+        proxy_mode: 仅 open 指定路由，省略跟随 SSH 配置
+        wait_ms: 最多等待新输出的毫秒数，0~10000
+        max_chars: 本次最多取回的字符数，1~16000
+    """
+    if action != "close" and (error := _gate()):
+        return error
+    try:
+        target = None
+        if action == "open":
+            target = Target(get_ssh_manager().resolve_name(name), route=proxy_mode)
+        elif name or proxy_mode is not None:
+            return tool_error("只能在打开终端时指定主机和路由", cause=ErrorCause.PARAM)
+        return await terminal_tool("ssh_terminal", action, terminal_id, command, wait_ms, max_chars, target)
+    except ValueError as exc:
+        return tool_error(str(exc), cause=ErrorCause.PARAM)
+    except Exception as exc:
+        return _conn_error(exc, action="打开 SSH 终端")
 
 
 @tool(name="ssh_list", group="ssh", concurrency_safe=True,
@@ -100,7 +141,7 @@ async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str
     work_dir 是已确认目录，requested_work_dir 是本次请求的起点。关闭跟踪
     或捕获失败时，不把请求目录当作实际目录；下次从登录起点重新执行。
 
-    每次调用都是远端默认 shell 的新非交互会话，标准输入关闭。长输出仅保留首尾，
+    每次调用都是远端默认 shell 的新非交互会话，标准输入关闭。需持续交互时用 ssh_terminal。长输出仅保留首尾，
     超时保留已收到的部分，结果未知时先核实远程状态。export、别名、
     虚拟环境激活不跨调用保留，需要在同一条命令中设置。login_user 是 SSH
     登录身份，不代表 sudo 权限；系统与 shell 未确认时先用只读命令核实。

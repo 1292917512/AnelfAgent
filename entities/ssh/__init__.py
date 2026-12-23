@@ -122,10 +122,15 @@ register_configs_safe({
 def register_lifecycle() -> None:
     """注册连接管理器生命周期（进程退出时关闭所有连接）。"""
     from core.lifecycle import Lifecycle
+    from entities._terminal import TerminalPool
 
     from .manager import get_ssh_manager
+    from .tools import authorize_terminal
+
     manager = get_ssh_manager()
     Lifecycle.register("ssh_manager", manager, cleanup=manager.close_all)
+    terminals = TerminalPool(manager.open_terminal, authorize_terminal)
+    Lifecycle.register("ssh_terminal", terminals, cleanup=terminals.close, on_tick=terminals.prune)
 
 
 from . import context, tools  # noqa: F401, E402  # 注册上下文提供者 + 触发 @tool 注册

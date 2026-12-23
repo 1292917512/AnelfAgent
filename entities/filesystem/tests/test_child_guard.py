@@ -43,6 +43,37 @@ class TestRegisterUnregister:
 
 
 class TestSweep:
+    def test_reused_pid_damaged_records_and_other_live_hosts(self, registry_file, monkeypatch):
+        from unittest.mock import Mock
+
+        import psutil
+
+        proc = _spawn_sleeper()
+        terminate = Mock()
+        monkeypatch.setattr(child_guard, "_terminate_group", terminate)
+        try:
+            child_guard.register_child(proc.pid, "另一个实例")
+            data = child_guard._load()
+            entry = data[str(proc.pid)]
+            assert entry["created"] == psutil.Process(proc.pid).create_time()
+            owner = psutil.Process().parent()
+            assert owner
+            entry.update(boot_id=owner.pid, boot_created=owner.create_time())
+            child_guard._save(data)
+            assert child_guard.sweep_stale_children() == child_guard.terminate_all_children() == 0
+            assert child_guard._load() == data
+
+            entry["created"] -= 3600
+            entry["boot_id"] = 999999999
+            data.update({"bad": None, "7": {"pid": "abc"}, "12": {"pid": 12}})
+            child_guard._save(data)
+            assert child_guard.sweep_stale_children() == 0 and child_guard._load() == {}
+            terminate.assert_not_called()
+            assert proc.poll() is None
+        finally:
+            proc.kill()
+            proc.wait()
+
     def test_stale_group_swept(self, registry_file):
         """上次实例遗留的活进程组被终止并清账。"""
         proc = _spawn_sleeper()
@@ -50,7 +81,7 @@ class TestSweep:
             child_guard.register_child(proc.pid, "孤儿任务")
             # 伪装成上次实例登记（boot_id 不同）
             data = child_guard._load()
-            data[str(proc.pid)]["boot_id"] = -1
+            data[str(proc.pid)]["boot_id"] = 999999999
             child_guard._save(data)
 
             swept = child_guard.sweep_stale_children()

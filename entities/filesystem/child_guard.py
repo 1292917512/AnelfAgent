@@ -1,39 +1,34 @@
-"""后台 shell 子进程看护 — owner-death 守卫与关停清扫。
-
-后台 shell 以独立进程组运行（``start_new_session``，宿主崩溃不波及），
-代价是宿主退出/崩溃后子进程成为孤儿继续跑。本模块用登记文件补上这层：
-
-- **登记**：启动时把进程组号追加到 ``logs/shell_children.json``，等待
-  线程结束（自然/被终止）后移除；
-- **启动清扫**：进程起来时扫描登记文件——仍存活且不是当前进程子进程
-  的组，就是上次实例的孤儿：SIGTERM → 5s 宽限 → SIGKILL（整组）；
-- **关停清扫**：优雅退出时终止全部在册子进程（AI 明确信任的长任务
-  语义是"宿主死后继续"，但那是崩溃场景；正常退出不该留孤儿）。
-
-POSIX 用 killpg 整组击杀；Windows 无进程组语义，退化为 taskkill /T
-（登记照常，清扫尽力而为）。
-"""
+"""后台子进程看护。只有子进程身份可核对且原宿主已退出时才执行跨启动清扫。"""
 
 from __future__ import annotations
 
 import json
 import os
 import signal
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict
 
+import psutil
+
 from core.log import log
+from core.path import ConfigPaths
 
 _REGISTRY_LOCK = threading.Lock()
 """登记文件读-改-写锁：启动/结束/清扫可能来自不同线程（等待线程）。"""
 
 
 def _registry_path() -> Path:
-    return Path(__file__).resolve().parents[2] / "logs" / "shell_children.json"
+    return Path(ConfigPaths.SHELL_CHILDREN)
+
+
+def _birth(pid: int) -> float | None:
+    try:
+        return psutil.Process(pid).create_time()
+    except (psutil.Error, OSError, ValueError, OverflowError):
+        return None
 
 
 def register_child(pgid: int, description: str) -> None:
@@ -42,7 +37,7 @@ def register_child(pgid: int, description: str) -> None:
         data = _load()
         data[str(pgid)] = {
             "pid": pgid, "desc": description[:60],
-            "started_at": time.time(), "boot_id": os.getpid(),
+            "created": _birth(pgid), "boot_id": os.getpid(), "boot_created": _birth(os.getpid()),
         }
         _save(data)
 
@@ -58,8 +53,12 @@ def unregister_child(pgid: int) -> None:
 def _load() -> Dict[str, Any]:
     p = _registry_path()
     try:
-        return json.loads(p.read_text("utf-8"))
-    except Exception:
+        entries = json.loads(p.read_text("utf-8"))
+        return entries if isinstance(entries, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        log(f"无法读取后台进程登记: {exc}", "DEBUG", tag="后台")
         return {}
 
 
@@ -74,95 +73,97 @@ def _save(data: Dict[str, Any]) -> None:
         log(f"后台子进程登记写盘失败: {exc}", "DEBUG", tag="后台")
 
 
-def _alive(pgid: int) -> bool:
+def _matches(pid: int, created: float) -> bool:
+    """确认仍是登记的进程组组长。不能验证身份时不发送信号。"""
+    if pid <= 1 or pid == os.getpid() or not created or _birth(pid) != created:
+        return False
     if sys.platform == "win32":
-        import psutil
-        return psutil.pid_exists(pgid)
+        return True
     else:
         try:
-            os.killpg(pgid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True  # 组存在但无权发信号——按存活处理（不误清登记）
-        except OSError:
+            return os.getpgid(pid) == pid
+        except (OSError, OverflowError):
             return False
 
 
-def _terminate_group(pgid: int, *, grace_seconds: float = 5.0) -> None:
-    """终止一个进程组：SIGTERM → 宽限 → SIGKILL（尽力而为，失败只记日志）。"""
-    if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/PID", str(pgid), "/T", "/F"],
-            capture_output=True, timeout=10, check=False,
-        )
-        return
-    else:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            return
-        deadline = time.monotonic() + grace_seconds
-        while time.monotonic() < deadline:
-            if not _alive(pgid):
-                return
-            time.sleep(0.2)
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+def _terminate_group(pid: int, created: float, grace_seconds: float = 5.0) -> bool:
+    """临发信号再次核对身份，遇到退出或权限变化时停止。"""
+    try:
+        root = psutil.Process(pid)
+        if not _matches(pid, created) or root.create_time() != created:
+            return False
+        if sys.platform == "win32":
+            # psutil 的 kill 会复核进程创建时间，避免另起按裸 PID 寻址的命令。
+            for child in reversed(root.children(recursive=True)):
+                try:
+                    child.kill()
+                except psutil.NoSuchProcess:
+                    continue
+            root.kill()
+        else:
+            os.killpg(pid, signal.SIGTERM)
+            deadline = time.monotonic() + grace_seconds
+            while time.monotonic() < deadline:
+                if not root.is_running() or root.status() == psutil.STATUS_ZOMBIE:
+                    break
+                time.sleep(.05)
+            if _birth(pid) in (None, created):
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    return True
+        return True
+    except (psutil.Error, OSError, ValueError, OverflowError) as exc:
+        log(f"后台进程回收中止: {pid} - {exc}", "DEBUG", tag="后台")
+        return False
+
+
+def _sweep(*, shutdown: bool) -> int:
+    with _REGISTRY_LOCK:
+        snapshot = _load()
+    removed: list[str] = []
+    count = 0
+    for key, entry in snapshot.items():
+        pid = entry.get("pid") if isinstance(entry, dict) else None
+        if (not isinstance(pid, int) or str(pid) != key or not _matches(pid, entry.get("created", 0))):
+            removed.append(key)
+            continue
+        owner = entry.get("boot_id")
+        birth = entry.get("boot_created")
+        if not isinstance(owner, int) or owner <= 0 or not birth:
+            removed.append(key)
+            continue
+        if shutdown:
+            if owner != os.getpid() or _birth(owner) != birth:
+                continue
+        else:
+            try:
+                if psutil.Process(owner).create_time() == birth:
+                    continue
+            except psutil.NoSuchProcess:
+                log(f"后台进程 {pid} 的宿主已退出", "DEBUG", tag="后台")
+            except (psutil.Error, OSError, ValueError, OverflowError):
+                continue
+        if _terminate_group(pid, entry["created"]):
+            count += 1
+            removed.append(key)
+    if removed:
+        with _REGISTRY_LOCK:
+            data = _load()
+            for key in removed:
+                if key in data and data[key] == snapshot[key]:
+                    del data[key]
+            _save(data)
+    if count:
+        log(f"清扫后台子进程组 {count} 个", "INFO", tag="后台")
+    return count
 
 
 def sweep_stale_children() -> int:
-    """启动清扫：清掉上次实例遗留的孤儿子进程组（返回清除数）。
-
-    判据：组仍存活 且 登记的 boot_id ≠ 当前进程 pid（自己登记的由等待
-    线程照常管理，不在此处干预）。登记文件里已死的组直接清账。
-    """
-    current_boot = os.getpid()
-    swept = 0
-    with _REGISTRY_LOCK:
-        data = _load()
-        stale: Dict[str, Any] = {}
-        mutated = False
-        for key, entry in list(data.items()):
-            pgid = int(entry.get("pid", 0) or 0)
-            if pgid <= 0:
-                data.pop(key)
-                mutated = True
-                continue
-            if not _alive(pgid):
-                data.pop(key)
-                mutated = True
-                continue
-            if int(entry.get("boot_id", 0) or 0) == current_boot:
-                continue  # 本次启动内登记的，等待线程在管
-            stale[key] = entry
-        if mutated:
-            _save(data)
-    for key, entry in stale.items():
-        pgid = int(entry["pid"])
-        log(f"清扫上次实例遗留的后台子进程组 {pgid}: {entry.get('desc', '')}", "INFO", tag="后台")
-        _terminate_group(pgid)
-        with _REGISTRY_LOCK:
-            data = _load()
-            data.pop(key, None)
-            _save(data)
-        swept += 1
-    return swept
+    """启动时只清理已失去宿主的进程组。"""
+    return _sweep(shutdown=False)
 
 
 def terminate_all_children() -> int:
-    """关停清扫：终止全部在册子进程（优雅退出不留孤儿）。"""
-    with _REGISTRY_LOCK:
-        data = _load()
-        live = {k: e for k, e in data.items()
-                if int(e.get("pid", 0) or 0) > 0 and _alive(int(e["pid"]))}
-    for _key, entry in live.items():
-        _terminate_group(int(entry["pid"]))
-    if live:
-        with _REGISTRY_LOCK:
-            _save({})
-        log(f"关停清扫后台子进程: {len(live)} 个", "INFO", tag="后台")
-    return len(live)
+    """关停时只回收本次运行所登记的进程组。"""
+    return _sweep(shutdown=True)

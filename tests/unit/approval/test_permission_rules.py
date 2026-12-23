@@ -85,6 +85,14 @@ class TestEvaluateOrdering:
 class TestCompoundFailClosed:
     """命令类 allow 规则的复合命令 fail-closed（``npm *`` 的 ``*`` 不跨复合边界）。"""
 
+    @pytest.mark.parametrize("name", ["run_shell_command", "shell_terminal", "ssh_exec", "ssh_terminal"])
+    def test_terminal_compound_boundaries_and_command_denials(self, name: str) -> None:
+        allow = _rule(f"{name}(echo *)", PermissionEffect.ALLOW)
+        deny = _rule(f"{name}(echo blocked*)", PermissionEffect.DENY)
+        assert allow.matches(name, {"command": "echo OK"})
+        assert not allow.matches(name, {"command": "echo OK & echo another"})
+        assert deny.matches(name, {"command": "echo blocked", "terminal_id": "id"})
+
     def test_wildcard_allow_not_match_compound_command(self):
         rs = PermissionRuleSet(rules=[
             _rule("run_shell_command(npm *)", PermissionEffect.ALLOW),

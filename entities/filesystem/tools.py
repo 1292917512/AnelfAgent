@@ -34,6 +34,7 @@ Model Experience（文件发现与路径反馈）:
 - token 影响：读取与发现工具 schema 为固定开销，读取工具约数百 token；路径回执约增 50~200 token。
 - 缓存影响：schema/说明在加载后稳定，目录事实只进入工具结果尾部，不逐轮重写前缀。
 
+shell_terminal 保留交互程序，每次仅读取增量，活跃会话在动态区仅报告标识、状态与未读量。
 Shell 返回实际命令解释器和前后工作目录（约 5 个额外 token）。Shell 与 Python 超限输出在工具结果中呈现首尾和完整文本路径。每路预览最多约 2000 字符，
 只占动态工具结果。Python 超时沿统一错误契约反馈结果未知与状态核查指引。
 """
@@ -58,6 +59,7 @@ from entities._sdk import (
     tool,
     tool_error,
 )
+from entities._terminal import Action, Target, command_permission, terminal_tool
 from entities.filesystem import edit_utils, file_state, notes_guard
 from entities.filesystem.change_events import FileSnapshot, capture_file, emit_file_change
 from entities.filesystem.ops_context import track_fs_op
@@ -179,6 +181,7 @@ _SHELL_PROMPT = f"""在系统 shell 中执行命令并返回输出。
 执行环境:
 - 默认使用 {'cmd.exe（跨盘用 cd /d）' if os.name == 'nt' else '/bin/sh'}，shell 可选本机已安装的 {'cmd/powershell/pwsh' if os.name == 'nt' else 'sh/bash/zsh/pwsh'}。每条命令独立进程。
 - 前台 cd 跨调用保留，CMD 和 PowerShell 只在成功时更新。work_dir 可指定一次性起点（相对 workspace），不改变后续目录。
+- 保留环境变量、运行交互程序或继续输入时可用 shell_terminal。
 - 后台 cd 仅本次生效，沙箱下漂出工作区自动重置。回执 cwd 是本次启动目录，shell_cwd 是后续调用目录。
 - 输出超 30000 字符自动落盘，返回预览和文件路径（用 read_file 查看）。
 - 前台默认 {_FOREGROUND_TIMEOUT} 秒，超时返回部分输出，先核对已发生的操作。大目录统计等耗时命令优先 run_in_background=True，后台执行
@@ -963,6 +966,86 @@ def _missing_module_hint(stdout: str, stderr: str) -> Optional[str]:
     return "注意: 当前 python3 是 uv 创建的 venv（不含 pip）"
 
 
+def _shell_violation(command: str, ws_root: str, cwd: str) -> str:
+    """一次性命令、后台任务和交互输入使用同一份工作区及便签检查。"""
+    # 沙箱预检：拦截漂出 workspace 的写操作（配置 sandbox_shell_write_check 可关）
+    if _SANDBOX and _shell_write_check_enabled():
+        from entities.filesystem.shell_guard import check_command_safety
+        violation = check_command_safety(command, ws_root)
+        if violation:
+            return tool_error(
+                f"沙箱拦截: {violation}。"
+                "沙箱开启时不允许向 workspace 外写入。"
+                "请改用 workspace 内路径，或由管理员关闭沙箱/该检查。",
+                cause=ErrorCause.PERMISSION, retryable=False,
+                sandbox_violation=True,
+            )
+
+    if notes_guard.in_notes_root(os.path.realpath(cwd)):
+        return notes_guard.shell_violation_error(notes_guard.ShellViolation(cwd, "notes_path"))
+
+    # 便签键空间守卫：键误用（注定 ENOENT）与便签树直接路径访问在执行前拦截，
+    # 返回 notes 工具路由指引，不消耗一次执行（前台/后台同纪律）
+    notes_violation = notes_guard.find_shell_violation(command, cwd)
+    if notes_violation:
+        return notes_guard.shell_violation_error(notes_violation)
+    return ""
+
+
+async def authorize_terminal(target: Target, command: str | None) -> str:
+    """打开和提交每一行时重新核验当前目录与命令权限。"""
+    from .paths import check_sandbox
+
+    _load_config()
+    root = _ws_root()
+    if _SANDBOX and not check_sandbox(target.cwd, root):
+        return tool_error("交互终端已离开工作区，请关闭并重新打开", cause=ErrorCause.PERMISSION, retryable=False)
+    line = target.name if command is None else command
+    if violation := _shell_violation(line, root, target.cwd):
+        return violation
+    return await command_permission("run_shell_command", line, shell=target.name, work_dir=target.cwd)
+
+
+@tool(name="shell_terminal", group="os", timeout=60)
+async def shell_terminal(action: Action, terminal_id: str = "", command: str = "", shell: str = "",
+                         work_dir: str = "", wait_ms: int = 500, max_chars: int = 4000) -> str:
+    """按需打开持续的本机终端。仅需单次命令或后台日志时用 run_shell_command。
+
+    同一终端保留目录、环境和交互程序。一次发送一行，输入送达不保证执行完成。
+    先读取提示和状态再决定下一步，不要输入凭据。任务结束后 close 释放。
+
+    Args:
+        action: open 打开，send 输入，read 读取新增输出，interrupt 发送 Ctrl+C，close 关闭，list 列出
+        terminal_id: 除 open/list 外必填，使用本会话返回的终端标识
+        command: open 可带首行，send 自动回车，空串只按回车
+        shell: 仅 open 指定本机可用解释器
+        work_dir: 仅 open 指定工作区内起点，不改变一次性命令目录
+        wait_ms: 最多等待新输出的毫秒数，0~10000
+        max_chars: 本次最多取回的字符数，1~16000
+    """
+    from core.shell_env import resolve_shell
+
+    from .shell_state import get_cwd
+
+    try:
+        target = None
+        if action == "open":
+            _load_config()
+            root = _ws_root()
+            os.makedirs(root, exist_ok=True)
+            cwd = safe_path(work_dir) if work_dir else get_cwd(root, sandbox=_SANDBOX)
+            if not os.path.isdir(cwd):
+                return tool_error("终端工作目录不存在", cause=ErrorCause.NOT_FOUND, outcome="not_started")
+            target = Target(resolve_shell(shell, interactive=True).name, cwd)
+        elif shell or work_dir:
+            return tool_error("只能在打开终端时指定解释器和工作目录", cause=ErrorCause.PARAM)
+        return await terminal_tool("shell_terminal", action, terminal_id, command, wait_ms, max_chars, target)
+    except ValueError as exc:
+        return tool_error(str(exc), cause=ErrorCause.PARAM)
+    except Exception as exc:
+        return error_from_exception(exc, action="打开本机终端")
+
+
 @tool(name="run_shell_command", group="os", tags=["always"], description=_SHELL_PROMPT,
       timeout=_FOREGROUND_TIMEOUT + 15)
 @track_fs_op("command")
@@ -997,32 +1080,13 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
         ws_root = _ws_root()
         interpreter = resolve_shell(shell)
 
-        # 沙箱预检：拦截漂出 workspace 的写操作（配置 sandbox_shell_write_check 可关）
-        if _SANDBOX and _shell_write_check_enabled():
-            from entities.filesystem.shell_guard import check_command_safety
-            violation = check_command_safety(command, ws_root)
-            if violation:
-                return tool_error(
-                    f"沙箱拦截: {violation}。"
-                    "沙箱开启时不允许向 workspace 外写入。"
-                    "请改用 workspace 内路径，或由管理员关闭沙箱/该检查。",
-                    cause=ErrorCause.PERMISSION, retryable=False,
-                    sandbox_violation=True,
-                )
-
         os.makedirs(ws_root, exist_ok=True)
         initial = shell_state.get_cwd(ws_root, sandbox=_SANDBOX)
         cwd = safe_path(work_dir) if work_dir else initial
         if not os.path.isdir(cwd):
             return tool_error("命令工作目录不存在", cause=ErrorCause.NOT_FOUND, cwd=cwd, outcome="not_started")
-        if notes_guard.in_notes_root(os.path.realpath(cwd)):
-            return notes_guard.shell_violation_error(notes_guard.ShellViolation(cwd, "notes_path"))
-
-        # 便签键空间守卫：键误用（注定 ENOENT）与便签树直接路径访问在执行前拦截，
-        # 返回 notes 工具路由指引，不消耗一次执行（前台/后台同纪律）
-        notes_violation = notes_guard.find_shell_violation(command, cwd)
-        if notes_violation:
-            return notes_guard.shell_violation_error(notes_violation)
+        if violation := _shell_violation(command, ws_root, cwd):
+            return violation
 
         if run_in_background:
             # 0 = 自动：后台缺省预期时长由 launch_background 读

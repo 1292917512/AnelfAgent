@@ -93,7 +93,7 @@ def launch_background(command: str, cwd: str, workspace: str,
             registry.attach_output_file(task_id, output_file)
         else:
             task_id = f"local-{proc.pid}"
-        register_child(proc.pid, desc)
+        register_child(proc.pid, "shell")
         threading.Thread(
             target=_wait_and_complete,
             args=(child, output_file, task_id, registry, timeout_sec, killed),

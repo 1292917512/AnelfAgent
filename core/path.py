@@ -530,6 +530,7 @@ _PATH_SPECS: Dict[str, Tuple[str, str]] = {
     "COGNEE_DATA_DIR": ("data", "cognee"),
     "HEARTBEAT_LOG": ("data", "heartbeat.md"),
     "TASK_HISTORY": ("data", "task_history.json"),
+    "SHELL_CHILDREN": ("data", "runtime/shell_children.json"),
     "DELEGATION_DIR": ("data", "delegations"),
     "WORKFLOW_DB": ("data", "workflow.sqlite3"),
     "SQLITE_DB": ("data", "data/agent.sqlite3"),
