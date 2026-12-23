@@ -403,14 +403,15 @@ class TestAcceptFeelPhaseReset:
             mind._active_scopes.add(message.entity_scope)
             mind.phase = MindPhase.REPLYING
 
-        async def queued_after_observation(_message):
+        async def queued_after_observation(_message, *, on_queued):
+            assert on_queued == mind.driver.request_cycle
             snapshot = mind.pfc.channel_snapshots["webui"]
             assert snapshot.active_scopes[message.entity_scope].last_preview == text
 
         mind.pfc.add_task.side_effect = queued_after_observation
         await mind.accept_feel(message)
         mind.conversation_data.add_conversation_record_by_everything.assert_awaited_once_with(message)
-        mind.pfc.add_task.assert_awaited_once_with(message)
+        mind.pfc.add_task.assert_awaited_once_with(message, on_queued=mind.driver.request_cycle)
         assert mind.interrupts.pending_scopes() == []
         assert mind.phase is (MindPhase.REPLYING if active else MindPhase.IDLE)
 

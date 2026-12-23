@@ -31,6 +31,7 @@ from agent.llm.types import ImageContent
 from agent.messages import EntityData, Everything, EverythingGroup, build_entity_scope
 from agent.mind.autonomous import MindTask, TaskType
 from agent.mind.pending_inputs import PendingInput, PendingSignal
+from agent.mind.perception import optional_input_step
 from agent.session_memory import session_preview
 from agent.storage.data_center import EverythingData
 from agent.utils.unique_queue import UniqueQueue
@@ -401,12 +402,8 @@ class PrefrontalCortex:
         if channel:
             self.set_adapter_key(scope, channel)
 
-    async def add_task(self, anything: Everything) -> None:
-        """将消息加入待处理队列，收集附带媒体，触发画像分析检查。"""
-        if anything.scope_type != "group" or bool(getattr(anything, "to_me", False)):
-            self.message_revision += 1
-            if self._on_direct_input is not None:
-                self._on_direct_input()
+    async def add_task(self, anything: Everything, *, on_queued: Callable[[], None] | None = None) -> None:
+        """来信、媒体和工具就绪后同步通知调度器，再进行可独立失败的画像维护。"""
         scope = anything.entity_scope
         row_id = anything._conversation_row_id
         if row_id and (anything.images or anything.media_segments):
@@ -414,20 +411,29 @@ class PrefrontalCortex:
                 list(anything.images), list(anything.media_segments),
             )
 
-        message_kind = anything.message_kind or "chat"
+        item = PendingInput.from_message(anything)
         signal = self._pending_signals.get(scope) or PendingSignal()
-        signal.record(PendingInput.from_message(anything))
+        signal.record(item)
         self._pending_signals[scope] = signal
-        if isinstance(anything, EverythingGroup) and anything.is_group_scope:
-            self.pending_group.append(scope)
-            if message_kind == "chat":
-                await self._handle_group_message(anything)
-        else:
-            self.pending_user.append(scope)
+        group = anything if isinstance(anything, EverythingGroup) and anything.is_group_scope else None
+        (self.pending_group if group else self.pending_user).append(scope)
 
-        if message_kind == "chat":
+        with optional_input_step(anything, "工具标签"):
+            self._scan_message_tags(str(anything))
+        if not group or item.to_me:
+            self.message_revision += 1
+            if self._on_direct_input is not None:
+                with optional_input_step(anything, "唤醒等待"):
+                    self._on_direct_input()
+        if on_queued is not None:
+            on_queued()
+        if item.kind:
+            return
+        if group:
+            with optional_input_step(anything, "群画像"):
+                await self._handle_group_message(group)
+        with optional_input_step(anything, "用户画像"):
             await self._handle_user_message(anything)
-        self._scan_message_tags(str(anything))
 
     def _scan_message_tags(self, content: str) -> None:
         """按消息标签唤醒工具（显式映射，全部唤醒语义在此声明）。

@@ -56,22 +56,7 @@ class AgentAssistant:
     async def feel(self, anything: Everything) -> None:
         """消息到达入口：立即感知写入，再锁存一次主周期唤醒。"""
         self._ensure_started()
-        for attempt in (0, 1):
-            try:
-                await self.mind.accept_feel(anything)
-                break
-            except Exception as exc:
-                if attempt == 0:
-                    # 瞬时故障（SQLite 写竞争等）退避重试一次；上游频道均无重试，
-                    # 直接丢弃就是消息丢失
-                    log(f"消息感知失败，退避重试: {exc}", "WARNING", tag="运行时")
-                    await asyncio.sleep(0.5)
-                    continue
-                # 感知写入失败的消息不再唤醒：accept_feel 未生效意味着该消息
-                # 未进入对话历史/PFC，唤醒只会让 Mind 基于缺失上下文决策
-                log(f"消息感知处理失败（重试后仍失败）: {exc}", "ERROR", tag="运行时")
-                raise
-        self.mind.driver.request_cycle()
+        await self.mind.accept_feel(anything)
 
     def _ensure_started(self) -> None:
         if self._heartbeat_enabled and (not self._heartbeat_task or self._heartbeat_task.done()):

@@ -13,14 +13,13 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
-from agent.messages import EverythingGroup
 from agent.mind.autonomous import MindPhase
 from agent.mind.cycle import run_cycle
 from agent.mind.driver import MindDriver
 from agent.mind.execution.reflect import reflect_entry
 from agent.mind.execution.reply import reply_entry
 from agent.mind.interrupt import InterruptRegistry
-from agent.mind.perception import should_enqueue_external_message
+from agent.mind.perception import optional_input_step, persist_inbound, should_enqueue_external_message
 from agent.mind.reply_reasoning import ReplyReasoning
 from core.event_bus import (
     EVENT_THINKING_PHASE_CHANGE,
@@ -150,27 +149,18 @@ class Mind:
                 self.set_phase(MindPhase.ACCEPTING)
             preview = str(anything)[:80] if anything else ""
             log(f"感知输入: {preview}", tag="思维")
-            if not await self.conversation_data.add_conversation_record_by_everything(anything):
+            if not await persist_inbound(self.conversation_data, anything):
                 return
-            self.pfc.observe_channel(
-                anything, window_minutes=self.config.cross_channel_window_minutes,
-            )
-
-            should_enqueue = should_enqueue_external_message(anything, reflecting=self._reflecting)
-            if (
-                    not should_enqueue
-                    and bool(getattr(anything, "trigger_mind", True))
-                    and self._reflecting
-                    and isinstance(anything, EverythingGroup)
-                    and anything.message_kind != "chat"
-                    and not bool(getattr(anything, "to_me", False))
-            ):
-                log(f"反思中忽略未指向机器人的群事件: {anything.entity_scope}", "DEBUG", tag="思维")
-            if should_enqueue:
+            with optional_input_step(anything, "频道快照"):
+                self.pfc.observe_channel(anything, window_minutes=self.config.cross_channel_window_minutes)
+            if should_enqueue_external_message(anything, reflecting=self._reflecting):
                 # 外部消息入队时重置自动续轮退避。
                 self._auto_cycle_retry = 0
                 anything._queued_ns = time.time_ns()
-                await self.pfc.add_task(anything)
+                await self.pfc.add_task(anything, on_queued=self.driver.request_cycle)
+                # 首次画像加载可能晚于回复结束，补唤醒仅处理仍待办的工作。
+                if not self.driver.is_busy and self.pfc.peek_general_tasks():
+                    self.driver.request_cycle()
         finally:
             # 感知处理完成边界：未入队/中断/异常路径不会有后续周期覆盖
             # ACCEPTING；已入队时周期未抢锁则先归零、周期启动再覆盖

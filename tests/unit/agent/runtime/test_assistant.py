@@ -9,40 +9,79 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from agent.messages import MessageGroupUser, MessageUser
+from agent.mind.mind import Mind
+from agent.mind.prefrontal_cortex import PrefrontalCortex
 from agent.runtime.assistant import AgentAssistant
 
 
-class TestFeelAdmission:
-    @staticmethod
-    def _fake_mind(calls: list[str]) -> Any:
-        return SimpleNamespace(
-            accept_feel=AsyncMock(side_effect=lambda _anything: calls.append("accept")),
-            driver=SimpleNamespace(
-                is_running=False, current_work="", request_cycle=lambda: calls.append("wake"),
-                close=AsyncMock(),
-            ),
-        )
+def _admission_mind(*, work: str = "") -> Any:
+    mind = Mind.__new__(Mind)
+    mind.config = SimpleNamespace(cross_channel_window_minutes=30)
+    mind._active_scopes = set()
+    mind._reflect_depth = 0
+    mind._reflecting = bool(work)
+    mind.driver = SimpleNamespace(is_running=bool(work), is_busy=bool(work), current_work=work, request_cycle=Mock(), close=AsyncMock())
+    mind.channel_manager = SimpleNamespace(reply=AsyncMock())
+    mind.conversation_data = SimpleNamespace(add_conversation_record_by_everything=AsyncMock(return_value=True))
+    mind.set_phase = Mock()
+    mind._reset_phase_if_idle = Mock()
+    entity = SimpleNamespace(add_conversations_num=lambda: 0, personality={})
+    mind.pfc = PrefrontalCortex(SimpleNamespace(get_anything=AsyncMock(return_value=entity)))
+    return mind
 
-    async def test_feel_persists_before_driver_wake(self) -> None:
-        calls: list[str] = []
-        mind = self._fake_mind(calls)
+
+class TestFeelAdmission:
+    async def test_transient_write_failure_retries_before_admission(self) -> None:
+        mind = _admission_mind()
+        write = mind.conversation_data.add_conversation_record_by_everything
+        write.side_effect = [OSError("busy"), True]
         assistant = AgentAssistant(mind, heartbeat_enabled=False)
-        await assistant.feel(object())
-        assert calls == ["accept", "wake"]
+        message = MessageUser(uid="1", adapter_key="qq", text_content="确认一次")
+        await assistant.feel(message)
+        assert write.await_count == 2 and mind.pfc.get_unread_count(message.entity_scope) == 1
+        mind.driver.request_cycle.assert_called_once()
 
     async def test_failed_perception_does_not_wake_driver(self) -> None:
-        mind = SimpleNamespace(
-            accept_feel=AsyncMock(side_effect=RuntimeError("write failed")),
-            driver=SimpleNamespace(
-                is_running=False, current_work="", request_cycle=Mock(),
-                close=AsyncMock(),
-            ),
-        )
+        mind = _admission_mind()
+        write = mind.conversation_data.add_conversation_record_by_everything
+        write.side_effect = RuntimeError("write failed")
         assistant = AgentAssistant(mind, heartbeat_enabled=False)
         with pytest.raises(RuntimeError, match="write failed"):
-            await assistant.feel(object())
-        assert mind.accept_feel.await_count == 2
+            await assistant.feel(MessageUser(uid="1", adapter_key="qq", text_content="无法入库"))
+        assert write.await_count == 2 and not mind.pfc.has_pending_tasks()
         mind.driver.request_cycle.assert_not_called()
+
+    async def test_optional_steps_fail_independently_after_group_message_commit(self) -> None:
+        mind = _admission_mind()
+        mind.pfc.observe_channel = Mock(side_effect=OSError())
+        mind.pfc._scan_message_tags = Mock(side_effect=ValueError())
+        mind.pfc._handle_group_message = AsyncMock(side_effect=OSError())
+        message = MessageGroupUser(uid="2", group_id="1", adapter_key="qq", to_me=True, text_content="定向")
+        await AgentAssistant(mind, heartbeat_enabled=False).feel(message)
+        mind.conversation_data.add_conversation_record_by_everything.assert_awaited_once()
+        mind.driver.request_cycle.assert_called_once()
+        mind.pfc.everything_data.get_anything.assert_awaited_once_with("1", "2", "qq")
+        assert mind.pfc.has_pending_scope(message.entity_scope) and mind.pfc.message_revision == 1
+
+    async def test_cancellation_after_admission_is_not_swallowed_or_retried(self) -> None:
+        mind = _admission_mind()
+        mind.pfc.everything_data.get_anything.side_effect = asyncio.CancelledError
+        message = MessageUser(uid="1", adapter_key="qq", text_content="等待中止")
+        with pytest.raises(asyncio.CancelledError):
+            await AgentAssistant(mind, heartbeat_enabled=False).feel(message)
+        mind.conversation_data.add_conversation_record_by_everything.assert_awaited_once()
+        mind.driver.request_cycle.assert_called_once()
+
+    @pytest.mark.parametrize("trigger", [True, False])
+    async def test_duplicate_or_nontrigger_input_does_not_wake_driver(self, trigger: bool) -> None:
+        mind = _admission_mind()
+        mind.conversation_data.add_conversation_record_by_everything.return_value = not trigger
+        assistant = AgentAssistant(mind, heartbeat_enabled=False)
+        await assistant.feel(MessageUser(uid="1", adapter_key="qq", text_content="仅记录", trigger_mind=trigger))
+        mind.driver.request_cycle.assert_not_called()
+        assert not mind.pfc.has_pending_tasks()
+        assert bool(mind.pfc.channel_snapshots) == (not trigger)
 
 
 class TestBusyAdmission:
@@ -50,20 +89,13 @@ class TestBusyAdmission:
 
     @pytest.mark.parametrize("work", ["", "cycle", "heartbeat", "tick", "task:self_reflection"])
     async def test_busy_messages_are_admitted_without_automatic_reply(self, work: str) -> None:
-        from agent.messages import MessageUser
-
-        mind = SimpleNamespace(
-            accept_feel=AsyncMock(), _active_scopes=set(), _reflecting=True,
-            channel_manager=SimpleNamespace(reply=AsyncMock()),
-            driver=SimpleNamespace(is_running=bool(work), current_work=work,
-                                   request_cycle=Mock(), close=AsyncMock()),
-        )
+        mind = _admission_mind(work=work)
         assistant = AgentAssistant(mind, heartbeat_enabled=False)
         try:
             for uid in ("1", "1", "2"):
                 await assistant.feel(MessageUser(uid=uid, adapter_key="qq", text_content="补充消息"))
-            await asyncio.sleep(0)
-            assert mind.accept_feel.await_count == mind.driver.request_cycle.call_count == 3
+            assert mind.conversation_data.add_conversation_record_by_everything.await_count == mind.driver.request_cycle.call_count == 3
+            assert mind.pfc.pending_inbox_stats()[0] == 2
             mind.channel_manager.reply.assert_not_called()
         finally:
             await assistant.stop()

@@ -43,40 +43,27 @@ class EverythingData:
         uid: Union[int, str] = 0,
         adapter_key: str = "",
     ) -> EntityData:
-        if uid not in (0, "0", None):
-            user_key = build_entity_scope("user", adapter_key, str(uid))
-            async with self._lock_for(user_key):
-                if user_key not in self.entities:
-                    entity = EntityData(uid=uid, group_id=group_id, adapter_key=adapter_key)
-                    # 先加载自身 scope 的计数，再通过 alias 加载 primary 的画像
-                    own_data = await self.router.get_one(
-                        StorageDomain.ENTITY_PROFILE,
-                        scope_type="user",
-                        scope_id=build_scope_id(adapter_key, str(uid)),
-                    )
-                    primary_data = await self._load_primary_profile(
-                        "user", build_scope_id(adapter_key, str(uid))
-                    )
-                    self._restore_entity_with_alias(entity, own_data, primary_data)
-                    self.add_anything(entity)
-        group_key = build_entity_scope("group", adapter_key, str(group_id))
-        async with self._lock_for(group_key):
-            if group_key not in self.entities:
-                entity = EntityData(uid=0, group_id=group_id, adapter_key=adapter_key)
-                own_data = await self.router.get_one(
-                    StorageDomain.ENTITY_PROFILE,
-                    scope_type="group",
-                    scope_id=build_scope_id(adapter_key, str(group_id)),
-                )
-                primary_data = await self._load_primary_profile(
-                    "group", build_scope_id(adapter_key, str(group_id))
-                )
-                self._restore_entity_with_alias(entity, own_data, primary_data)
-                self.add_anything(entity)
-
-        if uid not in (0, "0", None):
-            return self.entities[build_entity_scope("user", adapter_key, str(uid))]
-        return self.entities[group_key]
+        """仅加载请求的身份。群聊中的发言人和群本身独立缓存。"""
+        is_user = uid not in (0, "0", None)
+        kind = "user" if is_user else "group"
+        base = str(uid if is_user else group_id)
+        key = build_entity_scope(kind, adapter_key, base)
+        cached = self.entities.get(key)
+        if cached is not None:
+            return cached
+        async with self._lock_for(key):
+            cached = self.entities.get(key)
+            if cached is not None:
+                return cached
+            scope_id = build_scope_id(adapter_key, base)
+            entity = EntityData(uid=uid if is_user else 0, group_id=group_id, adapter_key=adapter_key)
+            own_data = await self.router.get_one(
+                StorageDomain.ENTITY_PROFILE, scope_type=kind, scope_id=scope_id,
+            )
+            primary_data = await self._load_primary_profile(kind, scope_id)
+            self._restore_entity_with_alias(entity, own_data, primary_data)
+            self.add_anything(entity)
+            return entity
 
     async def _load_primary_profile(self, scope_type: str, scope_id: str) -> Optional[dict]:
         """若存在 alias 映射，加载 primary 的画像数据。"""

@@ -7,6 +7,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from unittest.mock import AsyncMock
+
 import pytest
 
 from agent.messages.characters import EntityData
@@ -38,6 +41,17 @@ async def everything_data(sqlite):
 
 
 class TestEverythingDataRoundTrip:
+    async def test_concurrent_user_loads_never_read_an_unrequested_group(self, everything_data, monkeypatch) -> None:
+        read = AsyncMock(wraps=everything_data.router.get_one)
+        monkeypatch.setattr(everything_data.router, "get_one", read)
+        loaded = await asyncio.gather(*(everything_data.get_anything(group, 123, "qq") for group in range(12)))
+        assert all(user is loaded[0] for user in loaded)
+        assert list(everything_data.entities.values()) == [loaded[0]]
+        assert read.await_count == 1
+        assert read.await_args.kwargs == {"scope_type": "user", "scope_id": "qq:123"}
+        group = await everything_data.get_anything(12, 0, "qq")
+        assert group is not loaded[0] and read.await_count == 2
+
     async def test_group_message_user_roundtrip(self, everything_data) -> None:
         """群消息场景：get_anything(群号, uid) 两次调用命中同一 user 域键。"""
         first = await everything_data.get_anything(390320020, 1292917512, "qq")

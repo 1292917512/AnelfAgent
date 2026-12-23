@@ -167,58 +167,81 @@ class TestConversationOrdering:
 # feel() 到达即感知
 # ------------------------------------------------------------------
 
-class _RecordingMind:
-    """记录 accept_feel 调用顺序的最小 Mind 替身。"""
-
-    def __init__(self) -> None:
-        self.calls: List[str] = []
-        self.is_reflecting = False
-        self.is_reply = False
-        self.pfc = SimpleNamespace(
-            pending_analysis=SimpleNamespace(is_empty=lambda: True),
-            peek_general_tasks=lambda: [],
-        )
-        self.driver = SimpleNamespace(
-            is_busy=False, is_running=False, current_work="",
-            request_cycle=lambda: self.calls.append("wake"), close=AsyncMock(),
-        )
-
-    async def accept_feel(self, anything) -> None:
-        self.calls.append("accept_feel")
-
-
-
 class TestFeelImmediateAccept:
-    async def test_feel_accepts_before_wake(self) -> None:
-        """feel() 先感知（写历史 + 入 PFC 队列）再唤醒 Driver，不等 Mind 空闲。"""
-        from agent.runtime.assistant import AgentAssistant
+    @pytest.mark.parametrize("message_id", ["", "platform-id"])
+    async def test_committed_input_wakes_before_slow_profile_and_survives_failure(self, conv_data, message_id: str) -> None:
+        mind = _QueuedMind(conv_data)
+        assistant = AgentAssistant(mind, heartbeat_enabled=False)
+        message = MessageUser(uid="1", adapter_key="qq", text_content="收到一次", adapter_message_id=message_id)
+        started, release = asyncio.Event(), asyncio.Event()
+        seen: list[frozenset[int]] = []
 
-        mind = _RecordingMind()
-        assistant = AgentAssistant(mind, heartbeat_enabled=False)  # type: ignore[arg-type]
-        msg = MessageUser(uid=1)
-        msg.set_text_content("你好")
-        await assistant.feel(msg)
+        async def profile(*args: object) -> None:
+            await release.wait()
+            raise OSError("profile unavailable")
 
-        assert mind.calls == ["accept_feel", "wake"]
-        await assistant.stop()
+        async def cycle(*, is_heartbeat: bool) -> None:
+            seen.append(mind.pfc.get_pending_signal(message.entity_scope).row_ids)
+            started.set()
 
-    async def test_feel_reports_accept_failure_without_enqueuing(self) -> None:
-        """感知重试仍失败时向调用方传播异常，且不入队触发思考。"""
-        from agent.runtime.assistant import AgentAssistant
-
-        class _FailingMind(_RecordingMind):
-            async def accept_feel(self, anything) -> None:
-                await super().accept_feel(anything)
-                raise RuntimeError("db down")
-
-        mind = _FailingMind()
-        assistant = AgentAssistant(mind, heartbeat_enabled=False)  # type: ignore[arg-type]
-        msg = MessageUser(uid=1)
-        msg.set_text_content("你好")
+        mind.pfc.everything_data.get_anything = profile
+        mind._autonomous_cycle = cycle
+        accepting = asyncio.create_task(assistant.feel(message))
         try:
-            with pytest.raises(RuntimeError, match="db down"):
-                await assistant.feel(msg)
-            assert mind.calls == ["accept_feel", "accept_feel"]
+            await asyncio.wait_for(started.wait(), 2)
+            assert not accepting.done()
+            original = message._conversation_row_id
+            assert original > 0
+            rows = await conv_data.router.sqlite.fetch_conversation(scope_type="user", scope_id="qq:1", limit=5)
+            assert [row["id"] for row in rows] == [original]
+            release.set()
+            await accepting
+            assert message._conversation_row_id == original
+            await mind.driver.when_idle()
+            assert seen == [frozenset({original})]
+            assert mind.pfc.get_unread_count(message.entity_scope) == 1
+            assert len(await conv_data.router.sqlite.pending_replies(0)) == 1
+        finally:
+            release.set()
+            await asyncio.gather(accepting, return_exceptions=True)
+            await assistant.stop()
+
+    async def test_first_profile_finishing_after_the_reply_schedules_only_remaining_work(self, conv_data) -> None:
+        mind = _QueuedMind(conv_data)
+        assistant = AgentAssistant(mind, heartbeat_enabled=False)
+        message = MessageUser(uid="1", adapter_key="qq", text_content="首次来信")
+        batches: list[tuple[int, int]] = []
+
+        async def profile(*args: object) -> SimpleNamespace:
+            await asyncio.wait_for(mind.driver.when_idle(), 2)
+            return SimpleNamespace(uid=message.uid, identity_scope=message.entity_scope, personality={},
+                                   add_conversations_num=lambda: 1)
+
+        async def cycle(*, is_heartbeat: bool) -> None:
+            batches.append((mind.pfc.get_unread_count(message.entity_scope), len(mind.pfc.peek_general_tasks())))
+            mind.pfc.consume_scope_task(message.entity_scope)
+
+        mind._autonomous_cycle = cycle
+        mind.pfc.everything_data.get_anything = profile
+        try:
+            await assistant.feel(message)
+            await asyncio.wait_for(mind.driver.when_idle(), 2)
+            assert batches == [(1, 0), (0, 1)]
+        finally:
+            await assistant.stop()
+
+    async def test_post_commit_error_does_not_replay_history(self, conv_data, monkeypatch: pytest.MonkeyPatch) -> None:
+        mind = _QueuedMind(conv_data)
+        assistant = AgentAssistant(mind, heartbeat_enabled=False)
+        message = MessageUser(uid="1", adapter_key="qq", text_content="保留待处理")
+        failure = AsyncMock(side_effect=RuntimeError("queue unavailable"))
+        monkeypatch.setattr(mind.pfc, "add_task", failure)
+        try:
+            with pytest.raises(RuntimeError, match="queue unavailable"):
+                await assistant.feel(message)
+            failure.assert_awaited_once()
+            assert not mind.driver.is_busy
+            assert len(await conv_data.router.sqlite.pending_replies(0)) == 1
         finally:
             await assistant.stop()
 
