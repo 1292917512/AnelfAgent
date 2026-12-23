@@ -499,13 +499,18 @@ class WebServerService:
         self._server: Optional[uvicorn.Server] = None
         self._task: Optional[asyncio.Task[None]] = None
         self._stop_timeout = stop_timeout
+        self._stopping = asyncio.Event()
 
     async def start(self) -> None:
         """创建后台服务任务（host/port 从 config/webui.json 读取）。"""
+        if self._task and not self._task.done():
+            return
+        self._stopping.clear()
         self._task = asyncio.create_task(self._serve(), name="agent.web_server")
 
     async def stop(self) -> None:
         """请求优雅关停并等待退出，超时强制取消。"""
+        self._stopping.set()
         if self._server is not None:
             self._server.should_exit = True
         task = self._task
@@ -519,29 +524,30 @@ class WebServerService:
             log(f"Web 服务器关停异常: {exc}", "WARNING")
 
     async def _serve(self) -> None:
-        host, port = _load_server_config()
-        await register_webui_channel()
-
-        app = create_app()
-        config = uvicorn.Config(app, host=host, port=port, log_level="warning")
-        server = _QuietServer(config)
-        self._server = server
-
-        local_url = f"http://127.0.0.1:{port}"
-        log(f"WebUI 已启动: {local_url}  (监听 {host}:{port}，局域网可访问)")
+        if self._stopping.is_set():
+            return
         try:
+            host, port = _load_server_config()
+            await register_webui_channel()
+            if self._stopping.is_set():
+                return
+            # 给 ASGI 的请求排空设置独立期限，在宿主强制取消前留出 lifespan 清理时间。
+            config = uvicorn.Config(
+                create_app(), host=host, port=port, log_level="warning",
+                timeout_graceful_shutdown=min(3, max(0, int(self._stop_timeout - 1))),
+            )
+            server = _QuietServer(config)
+            self._server = server
+            log(f"WebUI 正在监听 {host}:{port}，本机入口 http://127.0.0.1:{port}")
             await server.serve()
-        except Exception as e:
-            log(f"Web 服务器运行异常: {e}", "ERROR")
-            self._request_fail_fast(f"Web 服务器异常退出: {e}")
+            if not self._stopping.is_set():
+                self._request_fail_fast(f"WebUI 意外停止监听 {host}:{port}，进程将退出")
+        except (SystemExit, Exception) as exc:
+            # uvicorn 在端口绑定失败时可能抛出 SystemExit，仍须由宿主逆序收尾。
+            if not self._stopping.is_set():
+                self._request_fail_fast(f"Web 服务器异常退出: {type(exc).__name__}: {exc}")
         finally:
             self._server = None
-            # 绑定失败 uvicorn 不抛异常（serve 静默返回）：半活实例（Agent
-            # 在跑而 WebUI 不可达）不可接受，请求优雅关停由外层守护决策
-            if not server.started:
-                self._request_fail_fast(
-                    f"WebUI 未能监听 {host}:{port}（端口被占用或配置错误），进程将退出"
-                )
 
     def _request_fail_fast(self, reason: str) -> None:
         """半活实例熔断：请求进程优雅关停（外层守护按退出码决策重试）。"""
