@@ -30,22 +30,21 @@ def _only_zombies(pgid: int) -> bool:
     getpgid = getattr(os, "getpgid", None)
     if getpgid is None:
         return False
-    found = False
     try:
+        # 组长的 PID 已知。退出后 getpgid 可能先返回 ESRCH，而进程表仍保留僵尸记录。
+        if psutil.Process(pgid).status() != psutil.STATUS_ZOMBIE:
+            return False
         for pid in psutil.pids():
             try:
-                if pid <= 0 or getpgid(pid) != pgid:
+                if pid <= 0 or pid == pgid or getpgid(pid) != pgid:
                     continue
                 if psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
                     return False
-                found = True
-            except psutil.ZombieProcess:
-                found = True
             except (ProcessLookupError, psutil.NoSuchProcess):
                 continue
     except (OSError, psutil.Error):
         return False
-    return found
+    return True
 
 
 def signal_process_group(pgid: int, sig: int) -> None:

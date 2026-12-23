@@ -116,6 +116,40 @@ class TestSweep:
 
 
 class TestTerminateAll:
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX 进程组")
+    def test_group_leader_exits_before_term_ignoring_member(self, registry_file):
+        import psutil
+
+        def live(process):
+            try:
+                return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                return False
+
+        child_code = ("import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                      "print(os.getpid(),flush=True); time.sleep(30)")
+        leader_code = ("import sys,subprocess,time; "
+                       f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); time.sleep(30)")
+        proc = subprocess.Popen([sys.executable, "-c", leader_code], start_new_session=True, stdout=subprocess.PIPE)
+        member = None
+        try:
+            member = psutil.Process(int(proc.stdout.readline()))
+            child_guard.register_child(proc.pid, "同组子进程")
+            assert child_guard.terminate_all_children() == 1
+            proc.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            while live(member):
+                assert time.monotonic() < deadline
+                time.sleep(.05)
+            assert not child_guard._load()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            if member and live(member):
+                member.kill()
+            proc.stdout.close()
+
     def test_shutdown_terminates_live_children(self, registry_file):
         """关停清扫终止在册子进程并清空登记。"""
         proc = _spawn_sleeper()

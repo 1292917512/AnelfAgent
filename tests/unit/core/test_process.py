@@ -19,13 +19,29 @@ def test_group_permission_error_requires_confirmed_zombies(monkeypatch):
     from core import process
 
     statuses = {11: psutil.STATUS_ZOMBIE, 12: psutil.STATUS_RUNNING}
-    system = SimpleNamespace(killpg=Mock(side_effect=PermissionError("denied")), getpgid=lambda _: 11)
+    def group(pid):
+        if pid == 11:
+            raise ProcessLookupError
+        return 11
+
+    def process_by_id(pid):
+        if pid not in statuses:
+            raise psutil.NoSuchProcess(pid)
+        return SimpleNamespace(status=lambda: statuses[pid])
+
+    system = SimpleNamespace(killpg=Mock(side_effect=PermissionError("denied")), getpgid=group)
     monkeypatch.setattr(process, "os", system)
     monkeypatch.setattr(psutil, "pids", lambda: list(statuses))
-    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(status=lambda: statuses[pid]))
+    monkeypatch.setattr(psutil, "Process", process_by_id)
     with pytest.raises(PermissionError):
         process.signal_process_group(11, 9)
+    statuses[11] = psutil.STATUS_RUNNING
+    with pytest.raises(PermissionError):
+        process.signal_process_group(11, 9)
+    statuses[11] = psutil.STATUS_ZOMBIE
     statuses[12] = psutil.STATUS_ZOMBIE
+    process.signal_process_group(11, 9)
+    monkeypatch.setattr(psutil, "pids", lambda: [12])
     process.signal_process_group(11, 9)
     system.getpgid = Mock(side_effect=PermissionError("unknown"))
     with pytest.raises(PermissionError):

@@ -89,11 +89,13 @@ def _matches(pid: int, created: float) -> bool:
 
 def _terminate_group(pid: int, created: float, grace_seconds: float = 5.0) -> bool:
     """临发信号再次核对身份，遇到退出或权限变化时停止。"""
+    stage = "核实身份"
     try:
         root = psutil.Process(pid)
         if not _matches(pid, created) or root.create_time() != created:
             return False
         if sys.platform == "win32":
+            stage = "终止子进程树"
             # psutil 的 kill 会复核进程创建时间，避免另起按裸 PID 寻址的命令。
             for child in reversed(root.children(recursive=True)):
                 try:
@@ -102,20 +104,23 @@ def _terminate_group(pid: int, created: float, grace_seconds: float = 5.0) -> bo
                     continue
             root.kill()
         else:
+            stage = "通知进程组退出"
             signal_process_group(pid, signal.SIGTERM)
+            stage = "等待组长退出"
             deadline = time.monotonic() + grace_seconds
             while time.monotonic() < deadline:
                 if not root.is_running() or root.status() == psutil.STATUS_ZOMBIE:
                     break
                 time.sleep(.05)
             if _birth(pid) in (None, created):
+                stage = "清理进程组剩余成员"
                 try:
                     signal_process_group(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     return True
         return True
     except (psutil.Error, OSError, ValueError, OverflowError) as exc:
-        log(f"后台进程回收中止: {pid} - {exc}", "DEBUG", tag="后台")
+        log(f"后台进程回收中止（{stage}）: {pid} - {exc}", "DEBUG", tag="后台")
         return False
 
 
