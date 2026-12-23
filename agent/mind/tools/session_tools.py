@@ -128,7 +128,7 @@ async def list_sessions() -> str:
     # 未读会话（待处理队列）
     for position, (scope, _uid, _gid, preview) in enumerate(mind.pfc.peek_all_tasks(), start=1):
         signal = mind.pfc.get_pending_signal(scope)
-        since = signal.first_unread_ts_ns if signal else 0
+        since = signal.waiting_since_ns if signal else 0
         seen.add(scope)
         act = activities.get(scope, {})
         sessions.append({

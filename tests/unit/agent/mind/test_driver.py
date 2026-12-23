@@ -934,6 +934,38 @@ async def test_shutdown_drains_interrupted_reply_and_checkpoint_before_releasing
     assert not mind.driver.is_busy
 
 
+async def test_overdue_tasks_do_not_drain_ahead_of_waiting_direct_inputs(decision_clock: list[float]) -> None:
+    mind = _fake_mind()
+    order: list[str] = []
+
+    async def run_task(name: str, *, trigger: str) -> str:
+        order.append(name)
+        mind.heartbeat_engine.release_task_claim(name)
+        return name
+
+    async def cycle(*, is_heartbeat: bool) -> None:
+        order.append("message")
+        if order.count("message") < 3:
+            mind.driver.request_cycle()
+        else:
+            assert mind.pfc.consume_scope_task(build_entity_scope("user", "qq", "1"))
+
+    mind._autonomous_cycle = cycle
+    mind.heartbeat_engine.run_claimed_task = run_task
+    try:
+        jobs = [mind.driver.submit_task(name)[2] for name in ("first", "second", "third", "last")]
+        decision_clock[0] += mind.config.heartbeat_busy_defer_seconds + 1
+        assert mind.pfc.restore_input(dict(id=1, ts_ns=1, scope_type="user", scope_id="qq:1",
+                                           adapter_key="qq", content="请看一下"))
+        mind.driver.request_cycle()
+        await asyncio.wait_for(mind.driver.when_idle(), 2)
+        assert order == ["first", "message", "second", "message", "third", "message", "last"]
+        assert [job.result() for job in jobs] == ["first", "second", "third", "last"]
+        assert not mind.heartbeat_engine.claimed
+    finally:
+        await mind.driver.close()
+
+
 async def test_waiting_work_gets_a_turn_during_continuous_message_cycles(decision_clock):
     mind = _fake_mind()
     order = []

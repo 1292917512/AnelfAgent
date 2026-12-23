@@ -64,6 +64,7 @@ class MindDriver:
         self._running = False
         self._current_work = ""
         self._closed = False
+        self._background_served = False
         self._interleaved_cycle = False
         self._last_autonomous_decision_at = monotonic()
         self._attention_scope = ""
@@ -326,7 +327,10 @@ class MindDriver:
             grace = max(5.0, self._mind.config.heartbeat_busy_defer_seconds)
             if monotonic() - since >= grace:
                 overdue = kind
-        if self._cycle_requested.is_set() and not overdue:
+        # 有定向来信时，连续到期的后台任务每执行一项就归还一次消息周期。
+        if self._cycle_requested.is_set() and (
+            not overdue or (self._background_served and self._mind.pfc.has_pending_direct_input())
+        ):
             self._cycle_requested.clear()
             work = "cycle"
         elif overdue == "task" or not overdue and self._task_requests:
@@ -338,6 +342,7 @@ class MindDriver:
             self._heartbeat_requested = False
             work = "heartbeat"
 
+        self._background_served = work != "cycle"
         self._running = True
         self._current_work = work
         try:

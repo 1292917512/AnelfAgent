@@ -637,7 +637,7 @@ class PrefrontalCortex:
             signal = self._pending_signals.get(scope)
             result.append((scope, "0", gid, session_preview(scope, signal.preview) if signal else ""))
         return sorted(result, key=lambda item: (
-            self._pending_signals[item[0]].first_unread_ts_ns
+            self._pending_signals[item[0]].waiting_since_ns
             if item[0] in self._pending_signals else 0
         ))
 
@@ -678,17 +678,22 @@ class PrefrontalCortex:
     def has_pending_scope(self, scope: str) -> bool:
         return scope in self.pending_user.seen or scope in self.pending_group.seen
 
+    def _direct_queue_times(self) -> Iterator[int]:
+        for scope in chain(self.pending_user.queue, self.pending_group.queue):
+            signal = self._pending_signals.get(scope)
+            if signal and signal.first_direct_queued_ns > 0:
+                yield signal.first_direct_queued_ns
+
+    def has_pending_direct_input(self) -> bool:
+        return any(self._direct_queue_times())
+
     def pending_inbox_stats(self) -> tuple[int, int]:
         """会话排队数与最早私聊或群提及的等待秒数，不读取消息正文和历史。"""
         count = len(self.pending_user) + len(self.pending_group)
         if not count:
             return 0, 0
         now = time.time_ns()
-        oldest = min((
-            signal.first_direct_queued_ns
-            for scope in chain(self.pending_user.queue, self.pending_group.queue)
-            if (signal := self._pending_signals.get(scope)) and signal.first_direct_queued_ns > 0
-        ), default=now)
+        oldest = min(self._direct_queue_times(), default=now)
         return count, max(0, (now - oldest) // 1_000_000_000)
 
     def has_pending_tasks(self) -> bool:

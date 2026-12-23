@@ -120,6 +120,40 @@ async def test_pending_chat_options_survive_notifications_without_changing_their
     assert resolve_reply_target(mind, scope) is None
 
 
+@pytest.mark.parametrize("followup", ["chat", "system"])
+async def test_mention_survives_a_newer_preview_until_acknowledged(
+    monkeypatch: pytest.MonkeyPatch, followup: str,
+) -> None:
+    from agent.mind import cycle
+    from agent.mind.cross_channel import build_cross_channel_narrative
+
+    pfc = _pfc()
+    mind = SimpleNamespace(pfc=pfc, _active_scopes=set(), config=SimpleNamespace(
+        cross_channel_enabled=True, cross_channel_narrative_max_items=3, cross_channel_narrative_max_chars=900,
+    ))
+    group = dict(uid="1", group_id="100", adapter_key="qq")
+    await pfc.add_task(MessageGroupUser(**group, text_content="早先闲聊", created_ts_ns=10))
+    mention = MessageGroupUser(**group, to_me=True, text_content="定向问题", adapter_message_id="request", created_ts_ns=100)
+    mention._queued_ns = 110
+    await pfc.add_task(mention)
+    scope = mention.entity_scope
+    await pfc.add_task(MessageGroupUser(**group, text_content="后续内容", message_kind=followup, created_ts_ns=200))
+    assert pfc.get_pending_signal(scope).preview == "后续内容"
+    assert pfc.get_pending_signal(scope).waiting_since_ns == 110
+    monkeypatch.setattr(cycle, "gather_situation", AsyncMock(side_effect=AssertionError("不应等待元决策")))
+    monkeypatch.setattr(cycle, "active_goal_lines", AsyncMock(side_effect=AssertionError("不应等待目标查询")))
+    dispatch = AsyncMock()
+    monkeypatch.setattr(cycle, "execute_decisions", dispatch)
+    await cycle.run_cycle(mind, {})
+    assert [decision.target for decision in dispatch.await_args.args[3]] == [scope]
+    narrative = await build_cross_channel_narrative(mind, MessageUser(uid="2", adapter_key="webui").entity_scope)
+    assert "定向问题" in str(narrative) and "后续内容" not in str(narrative)
+    target = resolve_reply_target(mind, scope)
+    assert (target._received_ns, target._queued_ns) == (100, 110)
+    assert (target._trace_message_id, target._trace_input_preview) == ("request", "定向问题")
+    assert not pfc.has_pending_scope(scope)
+
+
 async def test_consumed_chat_options_do_not_leak_to_a_later_notice() -> None:
     pfc = _pfc()
     pfc.append_notification = AsyncMock(return_value=True)
@@ -151,6 +185,19 @@ class TestCrossChannelIsolation:
         await pfc.add_task(MessageGroupUser(uid="2", group_id="42", adapter_key="qq", to_me=True,
                                            text_content="old", created_ts_ns=100))
         assert [row[0] for row in pfc.peek_all_tasks()] == ["group_qq:42", "user_webui:1"]
+
+    async def test_older_chatter_or_recovery_does_not_backdate_a_new_question(self) -> None:
+        pfc = _pfc()
+        assert pfc.restore_input(dict(id=1, ts_ns=10, scope_type="group", scope_id="qq:42", adapter_key="qq",
+                                      content="普通群聊"))
+        private = MessageUser(uid="1", adapter_key="webui", text_content="先问", created_ts_ns=50)
+        mention = MessageGroupUser(uid="2", group_id="42", adapter_key="qq", to_me=True,
+                                   text_content="后问", created_ts_ns=100)
+        await pfc.add_task(mention)
+        await pfc.add_task(private)
+        assert [row[0] for row in pfc.peek_all_tasks()] == [private.entity_scope, mention.entity_scope]
+        target = resolve_reply_target(SimpleNamespace(pfc=pfc, _active_scopes=set()), mention.entity_scope)
+        assert target._reply_recovered and target._received_ns == 100
 
     async def test_reply_target_keeps_diagnostic_message_id_out_of_model_and_reply_to(self) -> None:
         pfc = _pfc()

@@ -224,11 +224,11 @@ async def _read_notice(mind: Mind, scope: str, signal: PendingSignal, budget: in
               + tag_label("scope", scope) + tag_label("channel", adapter))
     ids = signal.addressed_ids()
     if not ids:
-        if signal.preview and not signal.kind and (kind == "user" or signal.to_me):
+        if (item := signal.latest_addressed) and item.preview:
             return _Notice([{
-                "role": "system", "content": header + "\n[会话通知预览，发送者详情未加载] " + signal.preview[:80],
+                "role": "system", "content": header + "\n[会话通知预览，发送者详情未加载] " + item.preview[:80],
                 "_layer": "provider", "_source": {"origin": "session_notification", "scope": scope,
-                                                   "ts_ns": signal.created_ts_ns},
+                                                   "ts_ns": item.ts},
             }], 1)
         return _Notice([], 0)
     prefix = header + tag_label("role", "user") + "\n"
@@ -297,7 +297,7 @@ async def build_cross_channel_narrative(
             if "id" in source:
                 if source["id"] not in signal.inputs:
                     continue
-            elif source["ts_ns"] < signal.first_unread_ts_ns:
+            elif source["ts_ns"] != signal.last_addressed_ts_ns:
                 continue
             unseen.append(message)
         if unseen:
@@ -314,7 +314,7 @@ async def build_cross_channel_narrative(
     bodies: list[dict[str, Any]] = []
     now = time.time_ns()
     for scope, signal, notice in visible:
-        wait = max(0, (now - signal.first_unread_ts_ns) // 1_000_000_000)
+        wait = max(0, (now - signal.waiting_since_ns) // 1_000_000_000)
         label = f"\n{tag_label('scope', scope)} 有新消息待处理，{notice.count} 条，已等待 {wait} 秒"
         if signal.recovered:
             label += "（重启恢复，先核对已有操作）"

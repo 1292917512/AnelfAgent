@@ -59,7 +59,7 @@ class PendingSignal:
     created_ts_ns: int = 0
     first_unread_ts_ns: int = 0
     first_direct_queued_ns: int = 0
-    last_addressed_ts_ns: int = 0
+    latest_addressed: PendingInput | None = field(default=None, repr=False)
     last_chat_ts_ns: int = 0
     reply_reasoning: ReplyPreference | None = None
     recall_policy: RecallPolicy | None = None
@@ -68,6 +68,23 @@ class PendingSignal:
     @property
     def row_ids(self) -> frozenset[int]:
         return frozenset(key for key in self.inputs if key > 0)
+
+    @property
+    def last_addressed_ts_ns(self) -> int:
+        return self.latest_addressed.ts if self.latest_addressed else 0
+
+    @property
+    def waiting_since_ns(self) -> int:
+        """有定向来信时，排队时长不计入更早的群聊闲谈。"""
+        return self.first_direct_queued_ns or self.first_unread_ts_ns
+
+    def timing_input(self) -> PendingInput | None:
+        """从本进程最早收到的定向来信计时，未被点名的会话才用普通输入。"""
+        return min(
+            (item for item in self.inputs.values() if item.received_ns and not item.recovered
+             and (item.addressed or self.latest_addressed is None)),
+            key=lambda item: item.received_ns, default=None,
+        )
 
     def addressed_ids(self) -> tuple[int, ...]:
         """私聊和群聊 @ 的持久化行号快照，先读最新更正，时间并列时以后入库为准。"""
@@ -89,7 +106,8 @@ class PendingSignal:
         if item.kind != "system":
             self.first_unread_ts_ns = min(self.first_unread_ts_ns or item.ts, item.ts)
         if item.addressed:
-            self.last_addressed_ts_ns = max(self.last_addressed_ts_ns, item.ts)
+            if item.ts >= self.last_addressed_ts_ns:
+                self.latest_addressed = item
             queued = item.queued_ns or item.received_ns or item.ts
             self.first_direct_queued_ns = min(self.first_direct_queued_ns or queued, queued)
         if not item.kind and item.ts >= self.last_chat_ts_ns:

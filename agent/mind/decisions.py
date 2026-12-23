@@ -347,13 +347,13 @@ def _build_target_message(scope: str, signal: PendingSignal | None = None) -> Ev
         message = MessageAssistant(uid=target_id, adapter_key=adapter, session_id=session_id)
     if signal:
         message._reply_input_ids = signal.row_ids
-        first = min(signal.inputs.values(), key=lambda item: item.received_ns, default=None)
-        if first and not first.recovered:
+        if first := signal.timing_input():
             message._received_ns = first.received_ns
             message._queued_ns = first.queued_ns
         message._reply_recovered = signal.recovered
-        message._trace_message_id = signal.message_id
-        message._trace_input_preview = signal.preview
+        trace = signal.latest_addressed or signal
+        message._trace_message_id = trace.message_id
+        message._trace_input_preview = trace.preview
         message.reply_reasoning = signal.reply_reasoning
         message.recall_policy = signal.recall_policy
     return message

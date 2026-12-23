@@ -76,8 +76,9 @@ async def run_cycle(mind: "Mind", end_payload: Dict[str, Any], *, is_heartbeat: 
 
     def addressed(scope: str) -> bool:
         signal = mind.pfc.get_pending_signal(scope)
-        return (signal is None or signal.kind in {"", "chat"}) and (
-            parse_entity_scope(scope)[0] == "user" or bool(signal and signal.to_me))
+        if signal and signal.inputs:
+            return signal.latest_addressed is not None
+        return parse_entity_scope(scope)[0] == "user" and (not signal or signal.kind in {"", "chat"})
 
     direct = [
         PendingMessage(scope=scope, uid=uid, group_id=gid, preview=preview,
@@ -320,7 +321,7 @@ async def gather_situation(mind: "Mind", *, is_heartbeat: bool = False) -> Situa
         pending.append(PendingMessage(
             scope=scope, uid=uid, group_id=group_id,
             preview=preview,
-            timestamp=signal.first_unread_ts_ns / 1e9 if signal and signal.first_unread_ts_ns else time.time(),
+            timestamp=signal.waiting_since_ns / 1e9 if signal and signal.waiting_since_ns else time.time(),
             adapter_key=adapter_key,
             to_me=signal.to_me if signal else False,
             kind=signal.kind if signal else "",
