@@ -6,11 +6,13 @@ import json
 import os
 import sys
 import threading
+import time
 from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 
 # 以脚本启动，避免导入实体包触发宿主注册与模型依赖。
 from desktop_actions import ActionStopped, DesktopActions
+from desktop_platform import require_input_access, window_anchor
 from desktop_takeover import InputMonitor
 
 if TYPE_CHECKING:
@@ -19,6 +21,24 @@ if TYPE_CHECKING:
 
 class FrameChanged(Exception):
     """定位用的截屏几何信息已经失效。"""
+
+
+class TargetCheck:
+    """输入前和长动作中复核焦点，限制窗口查询频率。"""
+
+    def __init__(self, frame: dict[str, Any]) -> None:
+        self.window = frame["window"]
+        self.expires = frame["expires"]
+        self.last_checked = 0.0
+
+    def __call__(self) -> None:
+        if time.time() > self.expires:
+            raise FrameChanged("截图引用已过期，请重新调用 vision_look")
+        now = time.monotonic()
+        if self.window and now - self.last_checked >= 0.08:
+            if window_anchor() != self.window:
+                raise FrameChanged("前台窗口或位置已变化，请重新调用 vision_look")
+            self.last_checked = now
 
 
 def map_frame_points(screen: MSS, action: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -32,16 +52,20 @@ def map_frame_points(screen: MSS, action: str, params: dict[str, Any]) -> dict[s
         raise FrameChanged("显示器布局已变化，请重新调用 vision_look")
     bounds = monitors[frame["monitor"]]
     width, height = frame["width"], frame["height"]
-    if width <= 0 or height <= 0 or screen.grab(bounds).size != (width, height):
+    if action in {"type", "hotkey", "key"}:
+        return params
+    full_width, full_height = frame["full_size"] or (width, height)
+    if width <= 0 or height <= 0 or screen.grab(bounds).size != (full_width, full_height):
         raise FrameChanged("截屏像素尺寸已变化，请重新调用 vision_look")
+    offset_x, offset_y = frame["region"][:2] if frame["region"] else (0, 0)
     mapped = dict(params)
     for suffix in (("", "2") if action == "drag" else ("",)):
         x_key, y_key = "x" + suffix, "y" + suffix
         x, y = int(params.get(x_key, 0)), int(params.get(y_key, 0))
         if not (0 <= x < width and 0 <= y < height):
             raise ValueError("坐标超出截图原图尺寸")
-        x = bounds["left"] + x * bounds["width"] // width
-        y = bounds["top"] + y * bounds["height"] // height
+        x = bounds["left"] + (offset_x + x) * bounds["width"] // full_width
+        y = bounds["top"] + (offset_y + y) * bounds["height"] // full_height
         if not any(m["left"] <= x < m["left"] + m["width"] and
                    m["top"] <= y < m["top"] + m["height"] for m in monitors[1:]):
             raise ValueError("坐标位于显示器之间的空白区域")
@@ -79,7 +103,14 @@ def main() -> None:
                 # Windows 在 pyautogui 导入前建立与截屏端一致的 per-monitor DPI 模式。
                 from mss import MSS
                 screen = resources.enter_context(MSS())
-            import pyautogui
+            if action != "release":
+                require_input_access()
+            try:
+                import pyautogui
+            except Exception as exc:
+                if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+                    raise PermissionError("未连接 X11 桌面，请检查 DISPLAY；当前输入后端不支持纯 Wayland") from exc
+                raise
 
             engine = DesktopActions(pyautogui, stop, emit)
             if action == "probe":
@@ -92,10 +123,16 @@ def main() -> None:
                     monitor.start()
                 if screen is not None:
                     params = map_frame_points(screen, action, params)
+                    engine.check_target = TargetCheck(params["_screen_frame"])
                 engine.run(action, params)
         outcome["status"] = "completed"
     except FrameChanged as exc:
-        outcome.update(status="not_started", cause="state", error=str(exc))
+        outcome.update(status="failed" if engine and engine.started else "not_started", cause="state", error=str(exc))
+    except PermissionError as exc:
+        if engine is not None and engine.started:
+            outcome.update(status="failed", cause="permission", error=str(exc))
+        else:
+            outcome.update(status="not_started", cause="permission", error=str(exc), input_released=True)
     except ActionStopped:
         outcome["status"] = "cancelled"
     except Exception as exc:
@@ -115,7 +152,7 @@ def main() -> None:
         outcome["input_outcome"] = (
             "completed" if outcome["status"] == "completed" else
             "not_started" if engine is None or not engine.started else
-            "partial" if outcome["status"] == "cancelled" else "unknown"
+            "partial" if outcome["status"] == "cancelled" or outcome.get("cause") == "state" else "unknown"
         )
         emit(outcome)
         done.set()

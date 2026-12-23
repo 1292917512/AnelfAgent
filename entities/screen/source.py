@@ -19,5 +19,19 @@ class ScreenSource(VisualSource):
     poll_interval = 1.0  # 标记轮询型（实际间隔读 vision_watch_interval_s 配置）
     can_capture = True
 
+    def __init__(self) -> None:
+        self._last: CapturedFrame | None = None
+
     async def capture(self) -> Optional[CapturedFrame]:
-        return await capture_screen(get_config_int("screen_monitor", 1))
+        return await self.capture_view(None, None, False)
+
+    async def capture_view(self, monitor: int | None, region: tuple[int, int, int, int] | None,
+                           active_window: bool, *, expected: CapturedFrame | None = None) -> CapturedFrame:
+        """只保留上次采样的指纹与路径，不在内存中常驻屏幕原图。"""
+        if monitor is None:
+            monitor = 0 if active_window else get_config_int("screen_monitor", 1)
+        frame = await capture_screen(monitor, region=region, window_only=active_window, previous=self._last,
+                                     expected=expected)
+        if self._last is None or frame.captured_at >= self._last.captured_at:
+            self._last = frame
+        return frame

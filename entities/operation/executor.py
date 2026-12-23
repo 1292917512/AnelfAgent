@@ -72,6 +72,8 @@ def seconds_since_activity() -> float:
 
 
 def _record(op_id: str, kind: str, args: Dict[str, Any], outcome: Dict[str, Any]) -> None:
+    if op_id == "desktop.type":
+        args = {"characters": len(str(args.get("text", "")))}
     _history.append({
         "op": op_id, "kind": kind,
         "args": json.dumps(args, ensure_ascii=False)[:200],

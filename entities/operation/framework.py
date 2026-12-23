@@ -74,7 +74,7 @@ DESKTOP_ACTIONS: List[DesktopAction] = [
         "text（仅 ASCII——pyautogui 限制；中文等非 ASCII 请先写入剪贴板再 "
         "desktop.hotkey 粘贴）、interval（逐字间隔秒）",
     ),
-    DesktopAction("desktop.hotkey", "组合键", "keys（如 \"ctrl+s\"、\"ctrl+shift+t\"）"),
+    DesktopAction("desktop.hotkey", "组合键", "keys（如 \"primary+s\"，macOS 为 Command，其他平台为 Ctrl）"),
     DesktopAction("desktop.key", "单键", "keys（如 \"enter\"、\"escape\"、\"down\"）"),
 ]
 

@@ -21,11 +21,12 @@ from core.cancellation import ToolCancelled, get_execution_signal
 from core.config import get_config_bool, get_config_int
 from core.tool_context import request_trace
 from core.tool_errors import ErrorCause, tool_error
-from entities._sdk import resolve_screen_frame
+from entities._sdk import CapturedFrame, resolve_screen_frame
 
+from .desktop_actions import primary_modifier
 from .desktop_process import run_worker
 
-Observer = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+Observer = Callable[[dict[str, Any], CapturedFrame | None], Awaitable[dict[str, Any]]]
 
 
 def runtime_ready() -> bool:
@@ -77,6 +78,7 @@ class DesktopController:
         active = self.active
         return {"state": active.phase if active else ("human" if self.human else "idle"),
                 "human": self.human, "revision": self.revision,
+                "platform": sys.platform, "primary_modifier": primary_modifier(sys.platform),
                 "automatic_takeover": sys.platform == "win32" and get_config_bool("operation_user_takeover", True),
                 "active": {"operation_id": active.operation_id, "scope": active.scope, "run_id": active.run_id,
                            "completed": active.progress["completed"], "total": active.progress["total"]} if active else None}
@@ -119,7 +121,7 @@ class DesktopController:
             await request_execution_stop(run_id=active.run_id, reason=active.reason)
 
     async def probe(self) -> dict[str, Any]:
-        if time.monotonic() - self._probe_at < 30 and self._probe:
+        if time.monotonic() - self._probe_at < 30 and self._probe.get("available"):
             return self._probe
         try:
             result = await asyncio.wait_for(run_worker("probe", {}, stop=asyncio.Event(), update=lambda _: None), 3)
@@ -139,18 +141,23 @@ class DesktopController:
             return failure(install_hint(), status="not_started", missing_runtime=True)
         params = dict(params)
         params.pop("_screen_frame", None)
-        if params.get("frame_ref") and action not in {"key", "hotkey", "type"}:
+        frame = None
+        if params.get("frame_ref"):
             frame = resolve_screen_frame(params["frame_ref"])
-            if frame is None:
+            max_age = max(5, min(600, get_config_int("operation_frame_max_age_seconds", 120)))
+            if frame is None or not 0 <= time.time() - frame.captured_at <= max_age or not frame.file_current():
                 return failure("截图引用已失效，请重新调用 vision_look", status="not_started",
                                input_outcome="not_started", completed=0)
-            params["_screen_frame"] = {"monitors": frame.monitors, "monitor": frame.monitor,
-                                       "width": frame.width, "height": frame.height}
+            params["_screen_frame"] = {
+                "monitors": frame.monitors, "monitor": frame.monitor, "region": frame.region,
+                "width": frame.width, "height": frame.height, "full_size": frame.full_size,
+                "window": frame.window.anchor if frame.window else None, "expires": frame.captured_at + max_age,
+            }
         active = ActiveAction(uuid.uuid4().hex, signal.scope if signal else request_trace().get("scope", ""),
                               signal.run_id if signal else "")
         self.active = active
         self.revision += 1
-        task = asyncio.create_task(self._perform(active, action, params, observer))
+        task = asyncio.create_task(self._perform(active, action, params, observer, frame))
         cancelled = False
         try:
             while not task.done():
@@ -169,7 +176,7 @@ class DesktopController:
             active.done.set()
 
     async def _perform(self, active: ActiveAction, action: str, params: dict[str, Any],
-                       observer: Observer | None) -> dict[str, Any]:
+                       observer: Observer | None, frame: CapturedFrame | None) -> dict[str, Any]:
         signal = get_execution_signal()
 
         async def watch() -> None:
@@ -220,12 +227,15 @@ class DesktopController:
                 result["result"] = "输入步骤已发出；目标应用是否达到预期需看屏确认"
             if observer and result["ok"] and not active.stop.is_set():
                 active.phase = "verifying"
-                observing = asyncio.ensure_future(observer(result))
+                observing = asyncio.ensure_future(observer(result, frame))
                 stopping = asyncio.create_task(active.stop.wait())
                 try:
                     completed, _ = await asyncio.wait({observing, stopping}, return_when=asyncio.FIRST_COMPLETED)
                     if observing in completed:
-                        result = observing.result()
+                        try:
+                            result = observing.result()
+                        except Exception:
+                            result["verification"] = "unavailable"
                     else:
                         result["verification"] = "cancelled"
                 finally:

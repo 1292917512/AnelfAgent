@@ -3,7 +3,9 @@
 注入的唯一入口是 ``ingest``——本地捕获（watcher/工具）与外部帧
 （router 推送 / 未来桌面壳 WS 上行）都经此汇入，缓冲与注入逻辑与
 帧来源无关。采样按捕获时间排序，判变与最近一次内容变化的帧比较。
-模型看到最新采样的年龄，静态画面在同一请求内不重复注入；仅影响动态视觉上下文。
+模型可见最新采样的年龄与本机桌面定位引用。
+Token 仅在内容或定位环境变化时增加一帧，静态轮询不挤掉定位引用。
+缓存仅影响动态视觉上下文，不改稳定前缀。
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from core.log import log
 from .capture import CapturedFrame, grid_change_ratio, grid_dhash
 
 _LOG_TAG = "视觉"
+_MAX_EXTERNAL_SOURCES = 64
 
 
 @dataclass(slots=True)
@@ -37,9 +40,14 @@ class VisionFrame:
     height: int = 0
     cells: list[int] = field(default_factory=list)
     frame_ref: str = ""
-    screen_capture: CapturedFrame | None = None
+    capture: CapturedFrame | None = None
     received_at: float = 0.0
     arrival_order: int = 0
+
+    @property
+    def screen_capture(self) -> CapturedFrame | None:
+        """仅本机截屏可作为输入定位依据。"""
+        return self.capture if self.source == "screen" and self.capture and self.capture.monitors else None
 
     @property
     def capture_order(self) -> tuple[float, float, int]:
@@ -91,6 +99,14 @@ class VisionBuffer:
         frame = self.latest
         return frame.captured_at if frame else 0.0
 
+    async def ingest_capture(self, source: str, frame: CapturedFrame, *, sampled: bool = False,
+                             received_at: float | None = None, arrival_order: int | None = None) -> tuple[VisionFrame, bool]:
+        """主动看屏和定时取帧共用定位信息，外部推送无权提供本机坐标。"""
+        return await self.ingest(
+            frame.path, source, width=frame.width, height=frame.height, captured_at=frame.captured_at,
+            capture=frame, sampled=sampled, received_at=received_at, arrival_order=arrival_order,
+        )
+
     async def ingest(
         self,
         path: str,
@@ -99,7 +115,8 @@ class VisionBuffer:
         width: int = 0,
         height: int = 0,
         captured_at: Optional[float] = None,
-        screen_capture: CapturedFrame | None = None,
+        capture: CapturedFrame | None = None,
+        sampled: bool = False,
         received_at: float | None = None,
         arrival_order: int | None = None,
     ) -> tuple[VisionFrame, bool]:
@@ -115,18 +132,24 @@ class VisionBuffer:
         if arrival_order is None:
             arrival_order = self.reserve_arrival_order()
         try:
-            cells = await asyncio.to_thread(grid_dhash, path)
+            cells = (list(capture.cells) if capture and capture.cells
+                     else await asyncio.to_thread(grid_dhash, path))
         except Exception as exc:
             log(f"帧哈希失败按变化处理: {exc}", "DEBUG", tag=_LOG_TAG)
             cells = []
         frame = VisionFrame(
             path=path, captured_at=captured_at, received_at=received_at, arrival_order=arrival_order, source=source,
-            width=width, height=height, cells=cells, screen_capture=screen_capture,
-            frame_ref=uuid.uuid4().hex if screen_capture is not None else "",
+            width=width, height=height, cells=cells, capture=capture,
         )
+        if frame.screen_capture is not None:
+            frame.frame_ref = uuid.uuid4().hex
         state = self.sources.get(source)
         if state is None:
-            self.sources[source] = SourceFrames(deque([frame], maxlen=self._ring_size), frame, received_at)
+            if source.startswith("external:"):
+                external = [k for k in self.sources if k.startswith("external:")]
+                if len(external) >= _MAX_EXTERNAL_SOURCES:
+                    del self.sources[min(external, key=lambda k: self.sources[k].last_received_at)]
+            self.sources[source] = SourceFrames(deque([frame], maxlen=self._ring_size), frame, received_at, arrival_order)
             changed = True
         else:
             state.last_received_at = max(state.last_received_at, received_at)
@@ -134,11 +157,26 @@ class VisionBuffer:
                 # 保留仍在窗口内的迟到帧供 frame_ref 查询，当前画面和判变基准均不回退。
                 state.recent = deque(sorted((*state.recent, frame), key=lambda f: f.capture_order), maxlen=self._ring_size)
                 return frame, False
+            previous = state.latest.capture
+            changed = (
+                (previous is None) != (capture is None)
+                or (state.latest.width, state.latest.height) != (width, height)
+                or (previous is not None and capture is not None and (
+                    previous.monitor != capture.monitor or previous.monitors != capture.monitors
+                    or previous.full_size != capture.full_size or previous.region != capture.region
+                    or previous.window != capture.window
+                ))
+                or self._is_changed(state.last_change.cells, cells)
+            )
+            if (sampled and not changed and previous and capture and previous.fingerprint
+                    and previous.fingerprint == capture.fingerprint and previous.path == path):
+                frame.frame_ref = state.latest.frame_ref
+                state.recent[-1] = frame
+                return frame, False
             state.recent.append(frame)
-            changed = self._is_changed(state.last_change.cells, cells)
             if changed:
                 state.last_change = frame
-                state.revision += 1
+                state.revision = arrival_order
         if changed:
             # 人脸旁路：内容级变化帧投递人脸 worker（face_watch_enabled 门控在
             # submit_face_image 内判定，默认关闭；fire-and-forget 不阻塞判变路径）

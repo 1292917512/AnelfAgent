@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import threading
 import time
@@ -18,6 +19,7 @@ from agent.vision import (
     get_vision_watcher,
 )
 from agent.vision.capture import grid_change_ratio, hamming
+from tests.helpers.vision import small_frame
 
 
 class FakeSource(VisualSource):
@@ -70,6 +72,25 @@ def fake_hash(monkeypatch: pytest.MonkeyPatch):
         return [0xFFFFFFFFFFFFFFFF if n % 2 else 0] * (grid * grid)
     monkeypatch.setattr(buffer_mod, "grid_dhash", _fake)
     return _fake
+
+
+async def test_unchanged_pixels_on_a_different_monitor_need_a_new_target(fake_hash):
+    from agent.vision.context import VisionProvider
+
+    provider = VisionProvider()
+    buffer = get_vision_buffer()
+    monitors = [{"left": x, "top": 0, "width": 320, "height": 200} for x in (0, 0, 320)]
+    for monitor in (1, 2):
+        frame = CapturedFrame("same.jpg", 640, 400, time.time(), monitor, monitors)
+        captured, changed = await buffer.ingest_capture("screen", frame)
+        snap = await provider.provide("test")
+        assert changed and snap and snap.media
+        assert f"frame_ref={captured.frame_ref}" in snap.content and "640x400" in snap.content
+        again = await provider.provide("test")
+        assert again and not again.media
+    await buffer.ingest("external.jpg", "camera")
+    snap = await provider.provide("other")
+    assert snap and snap.content.count("frame_ref=") == 1
 
 
 class TestFramework:
@@ -288,7 +309,7 @@ class TestContextProvider:
         assert await provider.provide("scope") is None
 
     @pytest.mark.parametrize("first_capture", [10, 11])
-    async def test_simultaneous_external_pushes_keep_distinct_files(self, fake_hash, tmp_path, monkeypatch, first_capture):
+    async def test_simultaneous_external_pushes_keep_distinct_files(self, tmp_path, monkeypatch, first_capture):
         from pathlib import Path
 
         from core.path import ConfigPaths
@@ -297,23 +318,66 @@ class TestContextProvider:
         ready, release = asyncio.Event(), threading.Event()
         loop = asyncio.get_running_loop()
         write_bytes = Path.write_bytes
+        blue, red = small_frame(), small_frame(color="red")
+        originals = [base64.b64decode(f) for f in (blue, red)]
 
         def write_first_late(path: Path, data: bytes) -> int:
-            if data == b"a":
+            if data == originals[0]:
                 loop.call_soon_threadsafe(ready.set)
                 assert release.wait(5)
             return write_bytes(path, data)
 
         monkeypatch.setattr(Path, "write_bytes", write_first_late)
-        first = asyncio.create_task(framework_mod.push_external_frame("cam", "YQ==", captured_at=first_capture))
+        first = asyncio.create_task(framework_mod.push_external_frame("cam", blue, captured_at=first_capture))
         try:
             await asyncio.wait_for(ready.wait(), 5)
-            second = await framework_mod.push_external_frame("cam", "Yg==", captured_at=11)
+            second = await framework_mod.push_external_frame("cam", red, captured_at=11)
         finally:
             release.set()
         earlier = await first
-        assert [Path(f["path"]).read_bytes() for f in (earlier, second)] == [b"a", b"b"]
+        assert [Path(f["path"]).read_bytes() for f in (earlier, second)] == originals
         assert get_vision_buffer().sources["external:cam"].latest.path == second["path"]
+
+    async def test_external_push_has_dimensions_and_is_readable_from_both_catalogs(self, tmp_path, monkeypatch):
+        from agent.vision import tools
+        from core.path import ConfigPaths
+        from services.vision import VisionServiceFacade
+
+        monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
+        initial = await framework_mod.push_external_frame("会议室", small_frame())
+        again = await framework_mod.push_external_frame("会议室", small_frame())
+        assert initial["changed"] and not again["changed"] and again["path"] == initial["path"]
+        assert len(list((tmp_path / "vision").iterdir())) == 1
+        for catalog in (VisionServiceFacade().sources(), json.loads(tools.vision_sources())):
+            assert catalog["sources"][0]["key"] == "external:会议室"
+            assert not catalog["sources"][0]["can_capture"]
+        result = json.loads(await tools.vision_look("external:会议室"))
+        assert result["image_size"] == [96, 48] and result["images"] == [initial["path"]]
+        assert "frame_ref" not in result
+        assert json.loads(await tools.vision_look("external:会议室", monitor=0))["cause"] == "param"
+        await tools.vision_source_set("external:会议室", False)
+        assert json.loads(await tools.vision_look("external:会议室"))["cause"] == "state"
+        assert not get_vision_buffer().sources
+        assert json.loads(await tools.vision_source_set("external:会议室", True))["enabled"]
+
+    async def test_invalid_images_and_timestamps_never_enter_the_buffer(self, tmp_path, monkeypatch):
+        from core.path import ConfigPaths
+        monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
+        for content in ("YQ==", small_frame("JPEG")):
+            with pytest.raises(ValueError):
+                await framework_mod.push_external_frame("cam", content)
+        for source in ("cam,other", "cam\n[inject]", "a" * 65):
+            with pytest.raises(ValueError):
+                await framework_mod.push_external_frame(source, small_frame())
+        with pytest.raises(ValueError):
+            await framework_mod.push_external_frame("cam", small_frame(), captured_at=time.time() * 1000)
+        assert not get_vision_buffer().sources and not list(tmp_path.iterdir())
+
+    async def test_external_buffer_bound_preserves_local_sources(self, fake_hash, monkeypatch):
+        monkeypatch.setattr(buffer_mod, "_MAX_EXTERNAL_SOURCES", 2)
+        for key in ("external:a", "screen", "external:b", "external:c"):
+            await get_vision_buffer().ingest("/tmp/fake_1.jpg", key)
+        assert set(get_vision_buffer().sources) == {"screen", "external:b", "external:c"}
 
     async def test_frame_batch_and_request_history_are_bounded(self, fake_hash):
         from agent.vision.context import VisionProvider
@@ -392,10 +456,17 @@ class TestSourceActivation:
     async def test_source_set_tool_roundtrip(self) -> None:
         import agent.vision.tools as tools_mod
         framework_mod.register_source(FakeSource())
-        body = json.loads(tools_mod.vision_source_set("fake", False))
+        watcher = get_vision_watcher()
+        assert await watcher.start("fake", 2.5) is None
+        assert watcher.source_status("fake")["interval_override_s"] == 2.5
+        assert await watcher.start("fake", float("inf"))
+        assert watcher.source_status("fake")["interval_override_s"] == 2.5
+        body = json.loads(await tools_mod.vision_source_set("fake", False))
+        assert not watcher.watching("fake")
         assert body["enabled"] is False
         assert "fake" in body["disabled_sources"]
-        body = json.loads(tools_mod.vision_source_set("fake", True))
+        body = json.loads(await tools_mod.vision_source_set("fake", True))
+        assert not watcher.watching("fake")
         assert body["enabled"] is True
         assert "fake" not in body["disabled_sources"]
 

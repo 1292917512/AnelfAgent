@@ -14,9 +14,12 @@ Token：动作回执约增加 100–200 token；看屏沿用现有图像预算�
 from __future__ import annotations
 
 import json
+from typing import Any
 
+from core.entity import EntityRegistry
 from core.log import log
-from entities._sdk import ErrorCause, tool, tool_error, vision_look
+from core.tool_preconditions import tool_precondition_port
+from entities._sdk import CapturedFrame, ErrorCause, check_tool_permission, tool, tool_error, vision_look
 
 from . import desktop, executor, framework
 
@@ -39,7 +42,8 @@ def _runtime_gate() -> str:
 @tool(
     group="operation", tags=["always"],
     description="执行桌面操控动作（click/double_click/right_click/move/drag/scroll/type/"
-                "hotkey/key），成功后默认自动看屏。按截图定位时传 vision_look 返回的 frame_ref 和原图像素坐标。",
+                "hotkey/key），成功后默认自动看屏。按已见截图的 frame_ref 和原图像素定位。"
+                "跨平台快捷键用 primary+s 等（macOS Command，其他平台 Ctrl），显式 ctrl 保持原义。",
 )
 async def desktop_act(
     action: str,
@@ -65,17 +69,19 @@ async def desktop_act(
         x2: 拖动终点的横坐标
         y2: 拖动终点的纵坐标
         text: type 动作的文本（仅 ASCII，中文走剪贴板+hotkey 粘贴）
-        keys: hotkey 组合（"ctrl+s"）或 key 单键（"enter"）
+        keys: hotkey 组合（"primary+s"）或 key 单键（"enter"）
         amount: scroll 滚动格数（正上负下）
         button: 鼠标键（left/right/middle）
         duration: move/drag 滑动时长秒
         interval: type 逐字间隔秒
         verify: 看屏验证，auto 按配置，on 强制，off 跳过。点击或输入建议验证
-        frame_ref: 截图引用，按原图像素定位。省略时使用绝对桌面坐标
+        frame_ref: 截图引用，按返回图片的像素定位，键盘也复核窗口。省略时使用绝对桌面坐标
     """
     gate = _runtime_gate()
     if gate:
         return gate
+    if verify.strip().lower() not in {"auto", "on", "off"}:
+        return tool_error("verify 须为 auto/on/off", cause=ErrorCause.PARAM, retryable=False)
     known = {a.id.split(".", 1)[1] for a in framework.DESKTOP_ACTIONS}
     if action not in known:
         return tool_error(
@@ -104,19 +110,33 @@ def _should_verify(verify: str) -> bool:
     return get_config_bool("operation_desktop_verify", True)
 
 
-async def _with_screen_verify(outcome: dict) -> dict:
+async def _with_screen_verify(outcome: dict[str, Any], original: CapturedFrame | None) -> dict[str, Any]:
     """动作结果附最新屏幕帧（多模态工具结果契约：顶层 _multimodal+images）。
 
     捕获失败显式标记；取得截图不表示目标动作已验证成功。
     """
     try:
-        frame_raw = await vision_look(source="screen")
+        view: dict[str, Any] = {"source": "screen"}
+        if original is not None:
+            view["monitor"] = original.monitor
+            if original.region is not None:
+                view["region"] = list(original.region)
+        if (not await EntityRegistry.get_active_tools(["vision_look"])
+                or (tool_precondition_port.bound and tool_precondition_port.get()("vision_look"))):
+            return {**outcome, "verification": "unavailable"}
+        permission = await check_tool_permission("vision_look", view, "桌面操作后回看所选屏幕区域")
+        if not permission["allowed"]:
+            return {**outcome, "verification": "denied", "verification_error": permission["reason"][:200]}
+        frame_raw = await vision_look(expected=original, **view)
         frame = json.loads(frame_raw)
         if isinstance(frame, dict) and frame.get("_multimodal"):
             return {**outcome, "verification": "captured", "_multimodal": True,
                     "images": frame.get("images", []),
-                    **({"frame_ref": frame["frame_ref"]} if frame.get("frame_ref") else {}),
+                    **{k: frame[k] for k in ("frame_ref", "monitor", "monitor_count", "image_size", "region",
+                                             "full_size", "window_bound", "changed_since_last") if k in frame},
                     "text": f"输入已发出，请核对后续画面。{frame.get('text', '')}"}
+        if isinstance(frame, dict) and frame.get("error"):
+            return {**outcome, "verification": "unavailable", "verification_error": str(frame["error"])[:200]}
     except Exception as exc:
         log(f"看屏验证失败（回退纯结果）: {exc}", "DEBUG", tag=_LOG_TAG)
     return {**outcome, "verification": "unavailable"}

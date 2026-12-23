@@ -16,12 +16,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import pytest
 from fastapi.testclient import TestClient
 
-import agent.vision.buffer as buffer_mod
 import agent.vision.framework as framework_mod
 from agent.vision import get_vision_buffer
 from channels.http_api.adapter import ChatRequest, HttpApiChannel, ImageItem, MediaItem
 from channels.http_api.config import HttpApiConfig
 from core.config import ConfigManager
+from tests.helpers.vision import small_frame
 
 
 @pytest.fixture(autouse=True)
@@ -39,11 +39,6 @@ def clean_state():
     get_vision_buffer().reset()
     for key, value in saved_cfg.items():
         ConfigManager.set(f"http_api_{key}", value)
-
-
-@pytest.fixture
-def fake_hash(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(buffer_mod, "grid_dhash", lambda path, grid=4: [0] * (grid * grid))
 
 
 @pytest.fixture
@@ -219,12 +214,12 @@ class TestSessionContexts:
 
 
 class TestVisionPushEndpoint:
-    def test_push_ok(self, fake_hash, tmp_path, monkeypatch) -> None:
+    def test_push_ok(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setattr("core.path.ConfigPaths.UPLOAD_DIR", str(tmp_path), raising=False)
         channel = HttpApiChannel()
         resp = _client(channel).post("/api/vision/push", json={
             "source": "doorbell",
-            "image_base64": base64.b64encode(b"\xff\xd8\xff\xd9").decode(),
+            "image_base64": small_frame("JPEG"),
             "mime_type": "image/jpeg",
         })
         assert resp.status_code == 200
@@ -233,7 +228,7 @@ class TestVisionPushEndpoint:
         assert get_vision_buffer().latest_by_source.get("external:doorbell") is not None
 
     def test_push_requires_auth_when_token_configured(
-            self, fake_hash, tmp_path, monkeypatch) -> None:
+            self, tmp_path, monkeypatch) -> None:
         monkeypatch.setattr("core.path.ConfigPaths.UPLOAD_DIR", str(tmp_path), raising=False)
         ConfigManager.set("http_api_api_token", "secret")
         channel = HttpApiChannel()
@@ -245,12 +240,12 @@ class TestVisionPushEndpoint:
         assert "未认证" in resp.json()["error"]
         resp = client.post(
             "/api/vision/push",
-            json={"source": "cam", "image_base64": "eA==", "mime_type": "image/png"},
+            json={"source": "cam", "image_base64": small_frame(), "mime_type": "image/png"},
             headers={"x-api-token": "secret"},
         )
         assert resp.json()["status"] == "ok"
 
-    def test_push_rejected_when_source_disabled(self, fake_hash, tmp_path, monkeypatch) -> None:
+    def test_push_rejected_when_source_disabled(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setattr("core.path.ConfigPaths.UPLOAD_DIR", str(tmp_path), raising=False)
         framework_mod.set_enabled("external:doorbell", False)
         channel = HttpApiChannel()
@@ -681,7 +676,7 @@ class TestChatEndpoint:
         assert channel._check_auth(_req("token=wrong")) is False
         assert channel._check_auth(_req()) is False
 
-    def test_ws_binary_frame_rejected_not_dropped(self, fake_hash, tmp_path, monkeypatch) -> None:
+    def test_ws_binary_frame_rejected_not_dropped(self, tmp_path, monkeypatch) -> None:
         """二进制帧回错误帧不断连（推流契约是 JSON 文本帧）。"""
         monkeypatch.setattr("core.path.ConfigPaths.UPLOAD_DIR", str(tmp_path), raising=False)
         channel = HttpApiChannel()
@@ -691,7 +686,7 @@ class TestChatEndpoint:
             assert ack["status"] == "error" and "文本" in ack["error"]
             ws.send_text(json.dumps({
                 "source": "cam", "mime_type": "image/png",
-                "image_base64": base64.b64encode(b"x").decode(),
+                "image_base64": small_frame(),
             }))
             assert json.loads(ws.receive_text())["status"] == "ok"
 
@@ -778,12 +773,12 @@ def test_discovery_uses_declared_default_and_respects_overrides(
 
 
 class TestVisionStreamWs:
-    def test_stream_frames_ingested(self, fake_hash, tmp_path, monkeypatch) -> None:
+    def test_stream_frames_ingested(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setattr("core.path.ConfigPaths.UPLOAD_DIR", str(tmp_path), raising=False)
         channel = HttpApiChannel()
         frame = {
             "source": "cam1",
-            "image_base64": base64.b64encode(b"\xff\xd8\xff\xd9").decode(),
+            "image_base64": small_frame("JPEG"),
             "mime_type": "image/jpeg",
         }
         with _client(channel).websocket_connect("/api/vision/stream") as ws:
@@ -799,7 +794,7 @@ class TestVisionStreamWs:
             assert json.loads(ws.receive_text())["status"] == "ok"
         assert get_vision_buffer().latest_by_source.get("external:cam1") is not None
 
-    def test_stream_requires_auth(self, fake_hash, tmp_path, monkeypatch) -> None:
+    def test_stream_requires_auth(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setattr("core.path.ConfigPaths.UPLOAD_DIR", str(tmp_path), raising=False)
         ConfigManager.set("http_api_api_token", "secret")
         channel = HttpApiChannel()
@@ -809,7 +804,7 @@ class TestVisionStreamWs:
                 pass
         assert exc_info.value.code == 4401
         with _client(channel).websocket_connect("/api/vision/stream?token=secret") as ws:
-            ws.send_text(json.dumps({"source": "cam", "image_base64": "eA=="}))
+            ws.send_text(json.dumps({"source": "cam", "image_base64": small_frame()}))
             assert json.loads(ws.receive_text())["status"] == "ok"
 
 

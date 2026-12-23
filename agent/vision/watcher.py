@@ -15,7 +15,7 @@ from core.config import get_config_float
 from core.log import log
 
 from .buffer import get_vision_buffer
-from .framework import VisualSource, get_source
+from .framework import VisualSource, get_source, is_enabled
 
 _LOG_TAG = "视觉"
 
@@ -35,9 +35,8 @@ class VisionWatcher:
     def watching_sources(self) -> list[str]:
         return sorted(k for k in self._tasks if self.watching(k))
 
-    async def start(self, source_key: str) -> Optional[str]:
+    async def start(self, source_key: str, interval: float = 0) -> Optional[str]:
         """开始监视指定源；源不存在/已停用/不支持轮询时返回错误文案（成功 None）。"""
-        from .framework import is_enabled
         source = get_source(source_key)
         if source is None:
             return f"视觉源不存在: {source_key}"
@@ -45,12 +44,15 @@ class VisionWatcher:
             return f"视觉源已停用: {source_key}（先在视觉页签或经 vision_source_set 激活）"
         if not source.can_capture or source.poll_interval <= 0:
             return f"视觉源 {source_key} 不支持轮询监视（即时型/外部推送源）"
+        if interval != 0 and not 1 <= interval <= 60:
+            return "监视间隔须为 1–60 秒，0 使用全局配置"
         if self.watching(source_key):
+            self._stats[source_key]["interval_override_s"] = interval
             return None
         self._register_lifecycle()
         self._stats[source_key] = {
             "started_at": time.time(), "last_capture_at": 0.0,
-            "last_error": "", "capture_count": 0,
+            "last_error": "", "capture_count": 0, "interval_override_s": interval,
         }
         self._tasks[source_key] = asyncio.create_task(
             self._loop(source), name=f"vision.watcher.{source_key}",
@@ -96,18 +98,16 @@ class VisionWatcher:
         stats = self._stats[source.key]
         while True:
             # 源被注销（组件热拔除）即退出：任务不得围着孤儿源空转
-            if get_source(source.key) is not source:
+            if get_source(source.key) is not source or not is_enabled(source.key):
                 log(f"视觉源已注销，监视循环退出: {source.key}", "DEBUG", tag=_LOG_TAG)
                 return
-            interval = get_config_float("vision_watch_interval_s", 5.0)
+            interval = stats["interval_override_s"] or max(1.0, get_config_float("vision_watch_interval_s", 5.0))
             try:
                 frame = await source.capture()
+                if get_source(source.key) is not source or not is_enabled(source.key):
+                    return
                 if frame is not None:
-                    _f, changed = await get_vision_buffer().ingest(
-                        frame.path, source.key,
-                        width=frame.width, height=frame.height,
-                        captured_at=frame.captured_at,
-                    )
+                    _f, changed = await get_vision_buffer().ingest_capture(source.key, frame, sampled=True)
                     stats["capture_count"] += 1
                     stats["last_capture_at"] = time.time()
                     if consecutive_errors:

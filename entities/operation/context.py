@@ -13,7 +13,7 @@ Web 端操作执行）才注入，窗口随每次执行滑动续期，静默期�
 
 段内逐条渲染、超预算跳过该条继续（skip-not-stop），绝不半截截断。
 
-模型可见：已有操作态势中补充控制权与部分进度。
+模型可见：已有操作态势中补充平台、主修饰键、控制权与部分进度。
 Token：仍受 800 token 总预算限制，近期历史不扩容。
 缓存：只在动态上下文追加，不改变稳定前缀。
 """
@@ -35,9 +35,9 @@ _BUDGET_OPERATIONS = 1400
 _BUDGET_RECENT = 420
 
 _DESKTOP_GUIDE = (
-    "桌面操控纪律：先 vision_look 看屏，按原图像素定位并带 frame_ref 调用 desktop_act（默认回看验证）"
-    " → 小步推进不盲操作；执行遵循统一权限与审批规则；"
-    "desktop.type 仅 ASCII（中文经剪贴板+hotkey 粘贴）；"
+    "桌面操控：按已见本机截图的原图像素和 frame_ref 调用 desktop_act，过期或不确定时用 vision_look。"
+    "独立查询可同轮调用；依赖画面、声音或命令结果的下一步，等回执后再决定。"
+    "type 仅 ASCII，应用粘贴快捷键为 primary+v；"
     "停止/接管后先看屏核实，输入进度不代表目标应用完成，不重放已发出的输入。"
 )
 
@@ -116,9 +116,11 @@ class OperationProvider:
         has_desktop = any(
             s.kind == framework.KIND_DESKTOP and s.enabled for s in specs
         )
+        state = desktop_exec.get_controller().state()
         sections = [
             _render_guide(desktop_ready and has_desktop),
-            f"桌面控制: {desktop_exec.get_controller().state()['state']}；详情与控制版本用 operation_status 查询。",
+            f"桌面控制: {state['state']}（{state['platform']}，primary={state['primary_modifier']}，"
+            f"自动接管={'开' if state['automatic_takeover'] else '关'}），详情与版本用 operation_status 查询。",
             _render_operations(specs),
             _render_recent(),
         ]

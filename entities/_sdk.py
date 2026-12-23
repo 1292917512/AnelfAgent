@@ -146,7 +146,7 @@ __all__ = [
     "detect_silences", "split_wav", "merge_to_wav",
     "register_vision_source", "unregister_vision_source", "vision_ingest_frame",
     "vision_look", "resolve_screen_frame",
-    "VisualSource", "CapturedFrame",
+    "VisualSource", "CapturedFrame", "frame_cells",
     "register_visual_provider", "unregister_visual_provider",
     "register_sound_provider", "unregister_sound_provider",
     "register_retrieval_provider", "unregister_retrieval_provider",
@@ -695,7 +695,7 @@ from agent.audio.ffmpeg import (  # noqa: E402
 # ------------------------------------------------------------------
 # 视觉桥接（延迟导入 agent.vision）
 # ------------------------------------------------------------------
-from agent.vision.capture import CapturedFrame  # noqa: E402  # 桥层再导出
+from agent.vision.capture import CapturedFrame, frame_cells  # noqa: E402  # 桥层再导出
 from agent.vision.framework import VisualSource  # noqa: E402  # 桥层再导出
 
 
@@ -739,10 +739,12 @@ def resolve_screen_frame(frame_ref: str) -> CapturedFrame | None:
     return get_vision_buffer().screen_capture_for(frame_ref)
 
 
-async def vision_look(source: str = "screen") -> str:
+async def vision_look(source: str = "screen", *, monitor: int | None = None,
+                      region: list[int] | None = None, active_window: bool = False,
+                      expected: CapturedFrame | None = None) -> str:
     """立即查看指定视觉源的画面（多模态结果契约：顶层 _multimodal+images）。"""
-    from agent.vision.tools import vision_look as _vision_look
-    return await _vision_look(source=source)
+    from agent.vision.tools import look
+    return await look(source, monitor, region, active_window, expected=expected)
 
 
 # ------------------------------------------------------------------

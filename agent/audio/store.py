@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS audio_segments (
 );
 CREATE INDEX IF NOT EXISTS idx_seg_speaker_ts ON audio_segments(speaker_id, ts_ns);
 CREATE INDEX IF NOT EXISTS idx_seg_ts ON audio_segments(ts_ns);
-CREATE INDEX IF NOT EXISTS idx_seg_read ON audio_segments(read);
+CREATE INDEX IF NOT EXISTS idx_seg_read_ts ON audio_segments(read, ts_ns DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_seg_recording ON audio_segments(recording_path);
 
 CREATE TABLE IF NOT EXISTS speakers (
@@ -302,7 +302,7 @@ class AudioStore:
         self.fts_available = False
         # 上下文摘要缓存（写路径置脏，provide 时按需重算，稳态零 I/O）
         self._summary_cache: Optional[Dict[str, Any]] = None
-        self._summary_dirty = True
+        self._summary_revision = 0
 
     # ------------------------------------------------------------------
     # 连接与 schema
@@ -398,7 +398,8 @@ class AudioStore:
         await self._get_db()
 
     def _mark_dirty(self) -> None:
-        self._summary_dirty = True
+        self._summary_revision += 1
+        self._summary_cache = None
 
     @staticmethod
     def _wake_embedding_worker() -> None:
@@ -1656,8 +1657,9 @@ class AudioStore:
 
     async def summary(self) -> Dict[str, Any]:
         """上下文注入用摘要（内存缓存 + 写路径置脏，稳态零 I/O）。"""
-        if self._summary_cache is not None and not self._summary_dirty:
+        if self._summary_cache is not None:
             return self._summary_cache
+        revision = self._summary_revision
         db = await self._get_db()
         cursor = await db.execute(
             "SELECT id, speaker_key, name, role, entity_scope FROM speakers "
@@ -1670,14 +1672,24 @@ class AudioStore:
         cursor = await db.execute(
             "SELECT COUNT(*) AS c FROM speakers WHERE archived=0 AND status='pending'")
         pending = int(_scalar(await cursor.fetchone(), "c"))
-        unread = await self.unread_count()
-        self._summary_cache = {
+        cursor = await db.execute(
+            "SELECT id, ts_ns, start_ms, end_ms, "
+            "(SELECT COUNT(*) FROM audio_segments WHERE read=0) AS unread "
+            "FROM audio_segments WHERE read=0 ORDER BY ts_ns DESC, id DESC LIMIT 1")
+        latest = await cursor.fetchone()
+        summary = {
             "identities": identities,
             "pending_count": pending,
-            "unread_count": unread,
+            "unread_count": int(latest["unread"]) if latest else 0,
+            "latest_unread": {
+                "id": int(latest["id"]), "ts_ns": int(latest["ts_ns"]),
+                "duration_ms": max(0, latest["end_ms"] - latest["start_ms"]),
+            } if latest else None,
         }
-        self._summary_dirty = False
-        return self._summary_cache
+        # 读取期间如果刚好有新片段或已读变更，不把旧快照写回缓存。
+        if revision == self._summary_revision:
+            self._summary_cache = summary
+        return summary
 
 
 # ------------------------------------------------------------------

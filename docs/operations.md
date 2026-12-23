@@ -108,10 +108,13 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
   部分完成信息，输入完成不代表目标应用达到预期。释放未确认时保留用户控制权；先核对桌面，
   再决定后续动作。历史仍为进程内最多 50 条，不新增持久化版本或迁移旧数据。
 - **看屏验证联动**：desktop_act(verify=auto/on/off) → `_sdk.vision_look("screen")` 视觉桥——动作
-  成功后按多模态契约附最新画面帧；captured 仅表示取得截图，unavailable 表示未取得，业务结果由 AI 判断。
-  用截图定位时，将 `vision_look` 或回看返回的 `frame_ref` 连同原图像素坐标传给 `desktop_act`。
-  工作进程在输入前校验显示器布局和像素尺寸，再转换为桌面坐标。引用过期、布局改变或坐标越界时须重新看屏。
-  省略引用沿用绝对桌面坐标，键盘操作无需截图。
+  成功后经视觉工具权限检查再回看。captured 表示取得截图，denied 表示拒绝回看，unavailable 表示未取得，
+  业务结果由 AI 判断。回看沿用所见屏幕与区域，局部取景期间换窗口会停止回看。
+  将 `vision_look` 或回看返回的 `frame_ref` 连同图片内像素坐标传给 `desktop_act`，局部图以左上角为原点。
+  工作进程复核显示器布局、指针定位所需像素尺寸及可用的前台窗口身份，再转换为桌面坐标。
+  引用须仍在帧缓冲且不超过 `operation_frame_max_age_seconds`（默认 120 秒）。失效时须重新观察。
+  键盘传引用时也核对焦点，长输入中途换窗口会保留部分回执。省略引用时指针使用绝对桌面坐标，
+  键盘直接作用于当前前台。跨平台快捷键用 `primary+s` 等，macOS 对应 Command，其他平台对应 Ctrl。
 - **按需态势注入**（provider：operation，priority 36）：仅操作活跃窗口内有执行才注入
   （operation_context_window_seconds 默认 600s 滑动续期），静默期零注入；分段预算 + skip-not-stop；
   未关联 server 的工具清单不进注入

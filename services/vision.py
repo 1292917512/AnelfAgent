@@ -83,7 +83,11 @@ class VisionServiceFacade:
             (state for name, state in buffer.sources.items() if is_enabled(name)),
             key=lambda state: state.latest.capture_order, default=None,
         )
-        if state is None or not os.path.isfile(state.latest.path):
+        if state is None:
+            return None
+        if state.latest.capture is not None and state.latest.capture.file_stamp:
+            return state.latest.path if state.latest.capture.file_current() else None
+        if not os.path.isfile(state.latest.path):
             return None
         return state.latest.path
 
@@ -94,7 +98,7 @@ class VisionServiceFacade:
 
     async def watch(self, action: str, source: str, interval: float = 0) -> Dict[str, Any]:
         """监视开关与源启停（页签控制；与 vision_watch/vision_source_set 工具同语义）。"""
-        from agent.vision.framework import is_enabled, set_enabled
+        from agent.vision.framework import set_enabled
         watcher = get_vision_watcher()
         if action == "enable":
             set_enabled(source, True)
@@ -105,13 +109,7 @@ class VisionServiceFacade:
                 await watcher.stop(source)
             return {"watching": watcher.watching_sources(), "enabled": False}
         if action == "start":
-            if not is_enabled(source):
-                raise ValueError(f"视觉源已停用: {source}（先激活再监视）")
-            if interval > 0:
-                from core.config import ConfigManager
-                ConfigManager.set("vision_watch_interval_s", interval)
-                ConfigManager.save()
-            error = await watcher.start(source)
+            error = await watcher.start(source, interval)
             if error:
                 raise ValueError(error)
         elif action == "stop":

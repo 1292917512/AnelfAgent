@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -10,6 +11,11 @@ from typing import Any
 
 class ActionStopped(Exception):
     """停止后不再发出输入。"""
+
+
+def primary_modifier(platform: str) -> str:
+    """跨平台应用快捷键的主修饰键，显式 Ctrl 等按键保持原义。"""
+    return "command" if platform == "darwin" else "ctrl"
 
 
 class DesktopActions:
@@ -24,6 +30,7 @@ class DesktopActions:
         self.completed = 0
         self.total = 0
         self.started = False
+        self.check_target: Callable[[], None] | None = None
 
     def report(self) -> None:
         self.emit({"event": "progress", "completed": self.completed, "total": self.total,
@@ -32,6 +39,10 @@ class DesktopActions:
     def check(self, delay: float = 0) -> None:
         if self.stop.wait(delay):
             raise ActionStopped
+        if self.check_target is not None:
+            self.check_target()
+            if self.stop.is_set():
+                raise ActionStopped
         self.started = True
 
     def step(self, fn: Callable[[], Any]) -> None:
@@ -83,8 +94,13 @@ class DesktopActions:
         keys = [k.strip().lower() for k in str(params.get("keys", "")).split("+") if k.strip()]
         if action == "type" and (not text or not text.isascii() or len(text) > 10000):
             raise ValueError("type 需要 1–10000 个 ASCII 字符；其他文本请使用剪贴板粘贴")
-        if action in {"key", "hotkey"} and (not keys or len(keys) > 8 or any(k not in b.KEYBOARD_KEYS for k in keys)):
-            raise ValueError("keys 必须为有效键名，组合键最多 8 个")
+        if action in {"key", "hotkey"}:
+            keys = [primary_modifier(sys.platform) if k == "primary" else k for k in keys]
+            if not keys or len(keys) > 8 or len(set(keys)) != len(keys):
+                raise ValueError("keys 须包含 1–8 个不重复的键名")
+            # 全局键名表跨平台共用；没有本机映射时 PyAutoGUI 会静默跳过按键。
+            if any(not b.isValidKey(k) for k in keys):
+                raise ValueError("当前桌面不支持此键名，跨平台应用快捷键可用 primary 作为主修饰键")
         if action == "key" and len(keys) != 1:
             raise ValueError("key 仅接受一个键；组合键使用 hotkey")
         amount = int(params.get("amount", 0))
@@ -103,12 +119,14 @@ class DesktopActions:
             for i in range(1, steps + 1):
                 self.step(lambda: b.moveTo(round(start_x + (end_x - start_x) * i / steps),
                                           round(start_y + (end_y - start_y) * i / steps)))
-                self.check(duration / steps)
+                if i < steps and self.stop.wait(duration / steps):
+                    raise ActionStopped
         elif action == "type":
             self.total = len(text)
             for char in text:
                 self.step(lambda: b.write(char))
-                self.check(interval)
+                if self.completed < self.total and self.stop.wait(interval):
+                    raise ActionStopped
         elif action in {"key", "hotkey"}:
             self.total = 1
             for key in keys:

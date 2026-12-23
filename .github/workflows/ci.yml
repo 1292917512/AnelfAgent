@@ -234,7 +234,7 @@ jobs:
           uv run --no-sync pytest "$NATIVE_INDEX_TEST" -n 2 --maxschedchunk=1 --tb=short --junitxml=index-tests.xml > index-tests.log 2>&1 || status=$?
           tail -40 index-tests.log
           exit "$status"
-      - name: Native command, cancellation and SSH contracts
+      - name: Native command, SSH, vision and isolated desktop contracts
         run: |
           export ANELF_CONFIG_DIR="$RUNNER_TEMP/anelf-tests/config"
           export ANELF_DATA_DIR="$RUNNER_TEMP/anelf-tests/data"
@@ -242,7 +242,8 @@ jobs:
             tests/unit/core/test_process.py tests/unit/core/test_shell_env.py \
             entities/filesystem/tests/test_shell_tool.py entities/filesystem/tests/test_shell_background.py \
             entities/filesystem/tests/test_interactive_terminal.py entities/filesystem/tests/test_child_guard.py \
-            entities/ssh/tests/test_ssh_loopback.py
+            entities/ssh/tests/test_ssh_loopback.py \
+            entities/operation/tests/test_desktop_execution.py tests/unit/agent/vision/test_vision.py
       - name: Upload native diagnostics
         if: always()
         uses: actions/upload-artifact@v4

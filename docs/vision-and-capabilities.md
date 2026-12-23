@@ -9,6 +9,11 @@
   `_sdk.register_vision_source` 接入，外部帧经 `framework.push_external_frame` 统一入口汇入
   缓冲（三个门：web 端 POST /api/vision/push、http_api 频道 POST /api/vision/push 与
   WS /api/vision/stream 持续推流，契约一致）
+- **外部源回看** 以 `source="project-ui"` 推入第一帧后，Web 与 AI 可列出 `external:project-ui`，
+  用 `vision_look(source="external:project-ui")` 查看最新帧、尺寸与采集年龄。外部图片无本机桌面定位引用。
+  名称最长 64 字符，支持文字、数字、空格、点、下划线、@ 和短横线。传静态 PNG、JPEG 或 WebP，
+  格式需与 MIME 匹配，单帧限 20 MiB、4000 万像素。时间填 Unix 秒，不得超前本机时间一分钟。
+  缓冲最多保留 64 个外部源，满后淘汰最久未接收的源。停用记录独立保留，重新启用后等待新的推送。
 - **buffer**（分源判变）/ **watcher**（轮询循环）/ **capture**（帧契约 + 分块 dHash）/ **context**
   （变化驱动注入 + 注入轨迹）：视觉状态行与变化帧经 vision provider 注入（vision_context_inject
   可关），按会话与执行请求独立记录已见帧。首次读取或内容变化时最多补充三个源的画面，
@@ -16,6 +21,12 @@
   外部推送以本地收帧时间判活。每个源按捕获时间维护最新采样。捕获时间相同再比较本地接收时间，
   两者均相同时按进入管线的先后排序。状态行分别展示采样年龄和画面变化年龄。
   迟到帧可在有界历史内查询，静态采样刷新画面年龄，同一请求的图片去重以最近的内容变化为准。
+  判变同时比较局部梯度、色块和屏幕定位信息。静态轮询核对像素指纹和原图文件后复用图片与定位引用。
+  监视间隔参数只覆盖当前源本次监视（1–60 秒），传 0 恢复读取全局配置。停用源会等待监视结束。
+- **本机取景** 用 `vision_look(monitor=2, region=[80,40,160,64])` 观察副屏原图内的局部像素。
+  monitor 从 1 开始，0 表示虚拟桌面，省略时使用配置。也可用 `active_window=true` 截取当前前台窗口
+  所在的屏幕矩形，默认在整个虚拟桌面内求交，画面仍可能包含浮层或遮挡。无法定位时停止。
+  显示器选择仅对本次有效。返回的 `image_size`、`frame_ref` 可直接用于桌面定位，见 [操作](operations.md)。
 - **工具**（vision 组，deferred bootstrap 激活）：vision_look/watch/sources + 生成系列
   （recognize_image/recognize_video/generate_image/edit_image/generate_video 常驻 always + 任务管理
   与 vision_config 配置工具 core）

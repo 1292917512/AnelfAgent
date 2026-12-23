@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import base64
-
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import agent.vision.buffer as buffer_mod
 import agent.vision.framework as framework_mod
 from agent.vision import VisualSource, get_vision_buffer
+from tests.helpers.vision import small_frame
 from web.routers.vision import router as vision_router
 
 
@@ -43,11 +41,6 @@ def client():
         yield test_client
 
 
-@pytest.fixture
-def fake_hash(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(buffer_mod, "grid_dhash", lambda path, grid=4: [0] * (grid * grid))
-
-
 class TestStatusAndSources:
     def test_status_shape(self, client: TestClient) -> None:
         resp = client.get("/api/vision/status")
@@ -64,7 +57,7 @@ class TestStatusAndSources:
 
 
 class TestWatch:
-    def test_start_stop_watch(self, client: TestClient, fake_hash) -> None:
+    def test_start_stop_watch(self, client: TestClient) -> None:
         framework_mod.register_source(FakeSource())
         resp = client.post("/api/vision/watch", json={"action": "start", "source": "fake"})
         assert resp.status_code == 200
@@ -78,11 +71,11 @@ class TestWatch:
 
 
 class TestPush:
-    def test_push_frame(self, client: TestClient, fake_hash, tmp_path, monkeypatch) -> None:
+    def test_push_frame(self, client: TestClient, tmp_path, monkeypatch) -> None:
         monkeypatch.setattr("core.path.ConfigPaths.UPLOAD_DIR", str(tmp_path), raising=False)
         resp = client.post("/api/vision/push", json={
             "source": "doorbell",
-            "image_base64": base64.b64encode(b"\xff\xd8\xff\xd9").decode(),
+            "image_base64": small_frame("JPEG"),
             "mime_type": "image/jpeg",
         })
         assert resp.status_code == 200
@@ -110,7 +103,7 @@ class TestLatest:
 
 
 class TestSourceActivationApi:
-    def test_disable_then_watch_rejected(self, client: TestClient, fake_hash) -> None:
+    def test_disable_then_watch_rejected(self, client: TestClient) -> None:
         framework_mod.register_source(FakeSource())
         resp = client.post("/api/vision/watch", json={"action": "disable", "source": "fake"})
         assert resp.status_code == 200
@@ -132,7 +125,7 @@ class TestSourceActivationApi:
         assert entry["enabled"] is False
 
     def test_push_rejected_when_external_source_disabled(
-        self, client: TestClient, fake_hash,
+        self, client: TestClient,
     ) -> None:
         framework_mod.set_enabled("external:doorbell", False)
         resp = client.post("/api/vision/push", json={

@@ -8,7 +8,13 @@ CapturedFrame 是视觉源组件的取帧契约；grid dHash 是内容级变化�
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from core.desktop_window import WindowGeometry
+
+if TYPE_CHECKING:
+    from PIL.Image import Image as PillowImage
 
 
 @dataclass(slots=True)
@@ -22,6 +28,27 @@ class CapturedFrame:
     monitor: int = 0
     monitors: list[dict[str, Any]] | None = None
     """本机截屏时的完整显示布局，索引 0 为虚拟桌面。"""
+    full_size: tuple[int, int] | None = None
+    region: tuple[int, int, int, int] | None = None
+    """原图内裁剪区域 (x, y, width, height)，单位为物理像素。"""
+    window: WindowGeometry | None = None
+    cells: tuple[int, ...] = ()
+    fingerprint: bytes = b""
+    file_stamp: tuple[int, int] | None = None
+
+    @staticmethod
+    def stamp(path: Path) -> tuple[int, int] | None:
+        """记录原图文件的大小和纳秒修改时间。"""
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_size, stat.st_mtime_ns
+
+    def file_current(self) -> bool:
+        """原始定位图被删除或替换后，不再复用它的像素与坐标。"""
+        stamp = self.stamp(Path(self.path))
+        return stamp is not None and (self.file_stamp is None or self.file_stamp == stamp)
 
 
 def grid_dhash(path: str, grid: int = 4) -> list[int]:
@@ -34,29 +61,33 @@ def grid_dhash(path: str, grid: int = 4) -> list[int]:
     from PIL import Image
 
     with Image.open(path) as img:
-        gray = img.convert("L").resize((grid * 9, grid * 8))
-    px = gray.load()
-    if px is None:
-        return []
+        return frame_cells(img, grid)
+
+
+def frame_cells(image: PillowImage, grid: int = 4) -> list[int]:
+    """同一次缩小完成梯度与色块采样，避免纯色画面梯度相同导致漏判。"""
+    from PIL import Image
+
+    small = image.resize((grid * 9, grid * 8), Image.Resampling.BOX, reducing_gap=2.0).convert("RGB")
+    gray = small.convert("L").tobytes()
+    colors = small.resize((grid, grid), Image.Resampling.BOX).tobytes()
     cells: list[int] = []
     for gy in range(grid):
         for gx in range(grid):
-            bits = 0
+            # 高 24 位为该格平均 RGB，低 64 位为相邻像素差值的符号。
+            index = (gy * grid + gx) * 3
+            bits = int.from_bytes(colors[index:index+3], "big")
             for y in range(8):
+                start = (gy * 8 + y) * grid * 9 + gx * 9
                 for x in range(8):
-                    bits <<= 1
-                    left = px[gx * 9 + x, gy * 8 + y]
-                    right = px[gx * 9 + x + 1, gy * 8 + y]
-                    # "L" 模式像素恒为 int（PIL 类型标注为 union，此处收窄）
-                    if int(left) > int(right):  # type: ignore[arg-type]
-                        bits |= 1
+                    bits = (bits << 1) | (gray[start + x] > gray[start + x + 1])
             cells.append(bits)
     return cells
 
 
 def hamming(a: int, b: int) -> int:
     """两个 dHash 的汉明距离。"""
-    return bin(a ^ b).count("1")
+    return (a ^ b).bit_count()
 
 
 def grid_change_ratio(
@@ -65,5 +96,14 @@ def grid_change_ratio(
     """变化格占比（两帧同网格哈希的逐格汉明距离超阈值的比例）。"""
     if not old or not new or len(old) != len(new):
         return 1.0
-    changed = sum(1 for a, b in zip(old, new, strict=True) if hamming(a, b) > cell_threshold)
+
+    def changed_cell(a: int, b: int) -> bool:
+        if a == b:
+            return False
+        mask = (1 << 64) - 1
+        if hamming(a & mask, b & mask) > cell_threshold:
+            return True
+        return any(abs(((a >> shift) & 255) - ((b >> shift) & 255)) >= 36 for shift in (64, 72, 80))
+
+    changed = sum(changed_cell(a, b) for a, b in zip(old, new, strict=True))
     return changed / len(old)

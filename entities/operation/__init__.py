@@ -50,6 +50,10 @@ register_configs_safe({
             "description": "桌面动作及回看总预算；超时先请求释放输入，再回收工作进程",
             "default": 30, "min": 5, "max": 120, "unit": "秒", "advanced": True,
         },
+        "operation_frame_max_age_seconds": {
+            "description": "使用截图定位的最长时效。超过后需重新观察，输入不会自动重试",
+            "default": 120, "min": 5, "max": 600, "unit": "秒", "advanced": True,
+        },
         "operation_user_takeover": {
             "description": "在支持的平台检测用户物理输入并停止桌面动作（当前支持 Windows）；"
                            "其他平台仍可在桌面操作页显式接管",

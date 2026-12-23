@@ -7,7 +7,7 @@
 
 Model Experience：
 - 模型看到什么：有活跃视觉源时每轮看到"[视觉]"状态行（system 消息），
-  首次读取或画面变化时看到带来源标签的图片（每轮最多三帧）；
+  首次读取或画面变化时看到带来源标签的图片（每轮最多三帧），本机截图随图附定位引用（约 40 token）；
 - token 影响：状态行约 30-80 token；画面帧经 ensure_base64_report 压缩，
   同一请求不重复携带未变化的画面；
 - 缓存影响：位于 volatile 尾部动态区（工具链后、exec_context 前），
@@ -92,9 +92,16 @@ class VisionProvider:
             frame = state.latest
             if seen.get(frame.source) == state.revision:
                 continue
+            if frame.capture and frame.capture.file_stamp and not frame.capture.file_current():
+                continue
             seen[frame.source] = state.revision
             changed.append(frame)
-            text += f"\n{frame.source} " + tag_label("media_type", "image") + tag_label("media_path", frame.path)
+            target = ""
+            if frame.source == "screen" and frame.frame_ref and frame.screen_capture is not None:
+                crop = "局部图" if frame.screen_capture.region else "原图"
+                target = (f" 屏幕 {frame.screen_capture.monitor}，desktop_act 按{crop}像素定位，"
+                          f"frame_ref={frame.frame_ref}")
+            text += f"\n{frame.source}{target} " + tag_label("media_type", "image") + tag_label("media_path", frame.path)
             if len(changed) == 3:
                 break
         media = [ContextMedia.image(frame.path) for frame in changed]
