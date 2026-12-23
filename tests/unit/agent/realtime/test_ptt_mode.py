@@ -30,6 +30,33 @@ async def _ptt_turn(engine: RealtimeEngine, frames: int = 30, conn: str = "c1") 
     await engine.ptt_release(conn)
 
 
+async def test_simultaneous_handoffs_do_not_inherit_unreleased_audio(app) -> None:
+    engine = RealtimeEngine()
+    old, second, last = FakeSink(), FakeSink(), FakeSink()
+    session = await engine.start("a", make_delivery(), old.as_sink(), RATE, CallMode.PTT)
+    try:
+        await engine.ptt_press("a")
+        await engine.accept_pcm("a", pcm_tone(400))
+        assert session.pcm_buffer
+        await asyncio.gather(
+            engine.start("b", make_delivery(), second.as_sink(), RATE, CallMode.PTT),
+            engine.start("c", make_delivery(), last.as_sink(), RATE, CallMode.PTT),
+        )
+        assert session.owner == "c" and engine.owns("c")
+        assert not engine.owns("a") and not engine.owns("b")
+        assert not session.ptt_active and not session.pcm_buffer
+        for sink in (old, second):
+            assert any(name == "rt_error" and data.get("closed") for name, data in sink.events)
+        await engine.ptt_release("a")
+        await engine.accept_pcm("c", pcm_tone(400))
+        assert not session.pcm_buffer
+        await _ptt_turn(engine, conn="c")
+        await _wait_for(lambda: len(app.messages) == 1)
+        assert session.turn_id == 2
+    finally:
+        await engine.shutdown_all_sessions()
+
+
 class TestPttTurns:
     async def test_press_frames_release_delivers(self, app) -> None:
         """按下→喂帧→松开：正常收束投递（与自由模式同一管线）。"""

@@ -50,6 +50,16 @@ class AudioService:
             return None
         return await provider.embed(audio_path)
 
+    async def speaker_embed_pcm(self, pcm: bytes, sample_rate: int) -> Optional[List[float]]:
+        """实时音频仅在已有可用声纹提供者时写临时文件。"""
+        from .pcm import temporary_wav
+
+        provider = await get_audio_registry().resolve(KIND_VOICEPRINT)
+        if provider is None:
+            return None
+        async with temporary_wav(pcm, sample_rate) as wav:
+            return await provider.embed(wav)
+
     async def ingest_payload(
         self, payload: IngestPayload,
     ) -> IngestResult:

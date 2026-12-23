@@ -31,10 +31,8 @@ async function requestAudio({ source, mode }: CaptureOptions): Promise<MediaStre
   }
   if (!navigator.mediaDevices?.getUserMedia) throw new DOMException("Microphone", "NotSupportedError");
   const id = preferredMicrophone();
-  // 单次采集没有通话下行，保留原始动态范围，避免语音增强误删字音。
-  const processing = mode === "clip"
-    ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-    : { echoCancellation: true, noiseSuppression: true };
+  // 通话回声参考来自浏览器的播放设备。级联链已有可配置的降噪和增益，避免重复处理。
+  const processing = { echoCancellation: mode !== "clip", noiseSuppression: false, autoGainControl: false };
   return navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, ...processing, ...(id && { deviceId: { exact: id } }) },
   });
@@ -120,9 +118,10 @@ export class AudioInput {
       });
       this.node = node;
       node.onprocessorerror = ended;
-      node.port.onmessage = ({ data }: MessageEvent<CaptureFrame & { generation: number } | "flushed">) => {
-        if (data === "flushed") this.flushed?.();
-        else if (this.enabled && this.generation === data.generation) receive(data);
+      node.port.onmessage = ({ data }: MessageEvent<CaptureFrame & { generation: number } | { flushed: number }>) => {
+        if ("flushed" in data) {
+          if (this.generation === data.flushed) this.flushed?.();
+        } else if (this.enabled && this.generation === data.generation) receive(data);
       };
       input.connect(node);
       node.connect(context.destination);
@@ -134,22 +133,35 @@ export class AudioInput {
 
   enable(enabled: boolean): void {
     if (!this.node || enabled === this.enabled) return;
+    this.flushed?.();
     this.enabled = enabled;
     this.stream?.getAudioTracks().forEach((track) => { track.enabled = enabled; });
     this.node.port.postMessage({ enabled, generation: ++this.generation });
   }
 
-  /** 收取不足一个整帧的尾音，工作线程异常时也按时释放设备。 */
+  /** 立即关麦，只接收音频线程已经采到的尾音。挂断或换代可取消等待。 */
+  async flush(): Promise<void> {
+    const node = this.node;
+    if (!node || !this.enabled) return;
+    const generation = this.generation;
+    this.stream?.getAudioTracks().forEach((track) => { track.enabled = false; });
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        if (this.flushed === done) this.flushed = undefined;
+        resolve();
+      };
+      const timer = setTimeout(done, 250);
+      this.flushed = done;
+      try { node.port.postMessage({ flush: generation }); }
+      catch { done(); }
+    });
+    if (this.node === node && this.generation === generation) this.enable(false);
+  }
+
   async finish(): Promise<void> {
     const node = this.node;
-    if (node && this.enabled) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 250);
-        this.flushed = () => { clearTimeout(timer); resolve(); };
-        try { node.port.postMessage("flush"); }
-        catch { clearTimeout(timer); resolve(); }
-      });
-    }
+    await this.flush();
     if (this.node === node) this.stop();
   }
 

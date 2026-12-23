@@ -150,8 +150,12 @@ class TestFinishExclusivity:
             async def _produce() -> None:
                 try:
                     if lane.is_active(u):
+                        u.produced = 1
                         lane.finish(u, push_final=lambda x: None)
                         lane.finish(u, push_final=lambda x: None)  # 二次收尾 no-op
+                        assert fired == []
+                        await lane.confirm(u)
+                        await lane.confirm(u)
                 finally:
                     lane.settled(u)
             return asyncio.create_task(_produce())

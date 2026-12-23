@@ -26,6 +26,7 @@ from typing import Optional, Protocol, runtime_checkable
 
 import numpy as np
 
+from agent.audio.pcm import PcmWindow
 from core.audio_frames import EnergyVad
 from core.config import get_config, get_config_float, get_config_int
 from core.log import log
@@ -54,6 +55,11 @@ class TurnDetector(Protocol):
         """当前是否处于语音段内。"""
         ...
 
+    @property
+    def voiced_ms(self) -> float:
+        """连续有声样本时长，排除收尾静音与语义等待。"""
+        ...
+
     def reset(self) -> None:
         """重置状态（新监听轮开始）。"""
         ...
@@ -77,6 +83,10 @@ class EnergyTurnDetector:
     def in_speech(self) -> bool:
         return self._in_speech
 
+    @property
+    def voiced_ms(self) -> float:
+        return self._speech_ms if self._in_speech else 0.0
+
     def reset(self) -> None:
         self._vad = EnergyVad(floor_min=get_config_float("voice_vad_floor_min", 100.0))
         self._speech_ms = 0.0
@@ -95,6 +105,7 @@ class EnergyTurnDetector:
                 return TurnEvent.SPEECH_START
             return TurnEvent.NONE
         if self._in_speech:
+            self._speech_ms = 0.0
             self._silence_ms += frame_ms
             if self._silence_ms >= silence_ms:
                 self._in_speech = False
@@ -135,6 +146,10 @@ class SileroTurnDetector:
     @property
     def in_speech(self) -> bool:
         return self._in_speech
+
+    @property
+    def voiced_ms(self) -> float:
+        return self._above_ms if self._in_speech else 0.0
 
     def reset(self) -> None:
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
@@ -178,6 +193,7 @@ class SileroTurnDetector:
                     self._below_ms = 0.0
                     event = TurnEvent.SPEECH_START
             else:
+                self._above_ms = 0.0 if prob < close_prob else self._above_ms + window_ms
                 self._below_ms = self._below_ms + window_ms if prob < close_prob else 0.0
                 if self._below_ms >= silence_ms:
                     self._in_speech = False
@@ -339,7 +355,7 @@ class SmartTurnTurnDetector:
     def __init__(self, base: TurnDetector, sample_rate: int = 16000) -> None:
         self._base = base
         self._sample_rate = sample_rate
-        self._audio = np.empty(0, dtype=np.float32)
+        self._audio = PcmWindow()
         self._candidate = False
         self._silence_ms = 0.0
         self._last_eval_ms = 0.0
@@ -352,17 +368,26 @@ class SmartTurnTurnDetector:
     def in_speech(self) -> bool:
         return self._in_speech
 
+    @property
+    def voiced_ms(self) -> float:
+        return self._base.voiced_ms
+
     def reset(self) -> None:
         self._base.reset()
         self._candidate = False
         self._silence_ms = 0.0
         self._last_eval_ms = 0.0
         self._in_speech = False
-        self._eval_future = None
+        self._clear_candidate()
+        self._audio.clear()
+
+    def _clear_candidate(self) -> None:
+        if self._eval_future is not None:
+            self._eval_future.cancel()
+            self._eval_future = None
 
     def _append(self, pcm: bytes) -> None:
-        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-        self._audio = np.concatenate((self._audio, samples))[-SmartTurnRuntime.MAX_SAMPLES:]
+        self._audio.append(pcm, SmartTurnRuntime.MAX_SAMPLES * 2)
 
     def _schedule_eval(self) -> None:
         """提交一次语义裁决到专用线程（在途不重复提交；快照音频防竞争）。
@@ -376,9 +401,10 @@ class SmartTurnTurnDetector:
         if self._eval_future is not None:
             return
         runtime = _get_smart_turn()
-        if runtime is None or self._audio.size == 0:
+        if runtime is None or not self._audio:
             return
-        snapshot = self._audio.copy()
+        snapshot = np.frombuffer(bytes(self._audio), dtype="<i2").astype(np.float32)
+        snapshot *= 1.0 / 32768.0
 
         def _run() -> bool:
             prob = runtime.predict(snapshot)
@@ -425,6 +451,7 @@ class SmartTurnTurnDetector:
             if event == TurnEvent.SPEECH_START:
                 self._candidate = False
                 self._silence_ms = 0.0
+                self._clear_candidate()
                 return TurnEvent.NONE
             if event == TurnEvent.SPEECH_END:
                 event = TurnEvent.NONE  # 基座重复触发，以语义裁决为准
@@ -443,8 +470,7 @@ class SmartTurnTurnDetector:
             self._in_speech = True
         elif event == TurnEvent.SPEECH_END:
             if self._degraded or _get_smart_turn() is None:
-                self._in_speech = False
-                return TurnEvent.SPEECH_END  # 模型不可用：退化为基座行为
+                return self._end()
             self._in_speech = True  # 候选期仍算语音段内
             self._candidate = True
             self._silence_ms = 0.0
@@ -455,6 +481,8 @@ class SmartTurnTurnDetector:
         return event
 
     def _end(self) -> str:
+        self._clear_candidate()
+        self._audio.clear()
         self._candidate = False
         self._in_speech = False
         self._silence_ms = 0.0

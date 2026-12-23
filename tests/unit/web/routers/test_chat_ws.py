@@ -55,6 +55,15 @@ class TestStatusFrame:
 
 
 class TestDispatch:
+    @pytest.mark.parametrize("frame", [
+        {"action": "ptt_state", "active": "false"},
+        {"action": "voice_start", "sample_rate": 0},
+        {"action": "voice_start", "mode": "realtime", "sample_rate": 44100},
+    ])
+    async def test_invalid_voice_controls_rejected(self, ws, frame):
+        await _dispatch(ws, "c1", _sub(), frame, "u", "n", "")
+        assert ws.sent[0]["message"]["code"] == ERR_INVALID_PAYLOAD
+
     async def test_ping_pong(self, ws):
         await _dispatch(ws, "c1", _sub(), {"action": "ping", "request_id": "r1"}, "u", "n", "")
         assert ws.sent == [{"type": "pong", "request_id": "r1"}]

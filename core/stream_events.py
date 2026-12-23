@@ -36,6 +36,8 @@ class AssistantDeltaPayload(TypedDict, total=False):
 
     scope: str            # 对话 scope（通道据此路由）
     turn_id: str          # 本轮思维会话标识（前端聚合 key）
+    message_id: str       # 触发本轮的频道消息，与回复完成事件同源
+    reset: bool           # 原流作废，后续增量重新开始
     delta: str            # 文本增量
     accumulated: str      # 截至目前累计文本（供迟到订阅者对齐）
     reasoning: bool       # 是否为推理（thinking）增量

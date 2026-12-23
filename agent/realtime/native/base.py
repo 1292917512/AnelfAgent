@@ -40,12 +40,24 @@ class NativeRealtimeClient(Protocol):
     input_rate: int
     """客户端期望的麦克风 PCM16 采样率（引擎据此重采样喂入）。"""
 
-    async def connect(self) -> None:
-        """建立通道并完成会话初始化（模型/音色/转写配置）。"""
+    async def connect(self, *, manual: bool = False) -> None:
+        """收到提供方的初始化确认后才能收音。manual 为按键划分轮次。"""
+        ...
+
+    async def update_mode(self, *, manual: bool) -> bool:
+        """在线切换断句方式。需要重建连接时返回 False。"""
+        ...
+
+    async def begin_input(self) -> None:
+        """有效按键输入的第一块音频即将发送。"""
         ...
 
     async def send_audio(self, pcm: bytes) -> None:
         """喂入一块麦克风 PCM16（采样率须为 input_rate）。"""
+        ...
+
+    async def end_input(self) -> None:
+        """提交一次已发送的按键输入。"""
         ...
 
     def events(self) -> AsyncIterator[NativeEvent]:
@@ -53,7 +65,7 @@ class NativeRealtimeClient(Protocol):
         ...
 
     async def interrupt(self) -> None:
-        """截断当前回复（barge-in：停止当前音频产出并清空输入缓冲）。"""
+        """按键插话时停止当前回复生成。"""
         ...
 
     async def close(self) -> None:

@@ -78,11 +78,17 @@ class ModelTtsProvider:
             text, model=config.model or config.name, voice=voice,
         )) as chunks:
             async for rate, block in chunks:
+                if resampler is not None and resampler.source_rate != rate:
+                    if tail := resampler.flush():
+                        yield tail
+                    resampler = None
                 if resampler is None:
                     resampler = PcmResampler(rate, sample_rate)
                 pcm = resampler.feed(block)
                 if pcm:
                     yield pcm
+        if resampler is not None and (tail := resampler.flush()):
+            yield tail
 
 
 OpenAiTtsProvider = ModelTtsProvider

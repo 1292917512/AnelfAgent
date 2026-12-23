@@ -46,12 +46,16 @@ class Utterance:
     turn_id: int
     priority: int
     source: str
-    """reply（回复流）/ speak（主动播报）——诊断与状态展示用。"""
+    """reply（回复流）/ native（原生回复）/ speak（主动播报）。"""
     task: Optional["asyncio.Task[None]"] = None
     superseded: bool = False
     """被抢占/打断/会话关闭取代：不再写帧、不再收尾。"""
+    sealed: bool = False
+    """生产已结束，收束帧已入队。"""
+    incomplete: bool = False
+    """传输丢帧或合成中断时不得广播完整播放。"""
     spoken: bool = False
-    """自然播完（收束帧已入队）——voice_spoken 语义的唯一判据。"""
+    """当前连接已完成播放确认。"""
     on_spoken: Optional[Callable[["Utterance"], Awaitable[None]]] = None
     """自然播完回调（语音形态标记等）；取消/失败不触发。"""
     produced: int = 0
@@ -65,7 +69,7 @@ class SpeakLane:
     _seq: int = 0
     _queue: List[Utterance] = field(default_factory=list)
     _active: Optional[Utterance] = None
-    _starters: Dict[int, StarterFn] = field(default_factory=dict)
+    _starters: Dict[int, StarterFn | None] = field(default_factory=dict)
     """排队单元的启动器挂账（uid → starter）：轮到时取用后即销。"""
     _live: Set["asyncio.Task[None]"] = field(default_factory=set)
     """在产任务集合（强引用防 GC + 关停时有界结算的对象）。"""
@@ -84,13 +88,14 @@ class SpeakLane:
         turn_id: int,
         priority: int,
         source: str,
-        starter: StarterFn,
+        starter: StarterFn | None,
         on_spoken: Optional[Callable[[Utterance], Awaitable[None]]] = None,
     ) -> Utterance:
         """登记播报单元并按车道策略启动或排队。
 
         回复（更高优先级）抢占在播的低优先级单元；其余情形排队等待
-        当前单元自然收尾。车道空闲时立即启动（starter 就地建任务）。
+        当前单元自然收尾。原生通道由会话事件泵持有，starter 为 None，
+        它在收到提供方的结束事件时交还车道，不额外创建生产任务。
         """
         self._seq += 1
         u = Utterance(
@@ -115,27 +120,23 @@ class SpeakLane:
         self._advance()
 
     def finish(self, u: Utterance, *, push_final: Callable[[Utterance], None]) -> bool:
-        """活动单元的自然收尾：入队收束帧（audio_done）并触发 spoken 回调。
-
-        push_final 由调用方注入（携带播放队列与 turn 语义）；非活动单元
-        （已被取代）返回 False 不收尾——收尾权独占是"不重复 audio_done"
-        的根基。spoken 回调只触发一次。
-        """
-        if not self.is_active(u) or u.spoken:
+        """仅活动单元可入队一次收束帧，实际完成由下行通道确认。"""
+        if not self.is_active(u) or u.sealed:
             return False
-        u.spoken = True
+        u.sealed = True
         push_final(u)
-        if u.on_spoken is not None:
-            callback = u.on_spoken
-
-            async def _notify() -> None:
-                try:
-                    await callback(u)
-                except Exception as exc:
-                    log(f"播报完成回调失败 #{u.uid}: {exc}", "DEBUG", tag=_LOG_TAG)
-
-            asyncio.get_running_loop().create_task(_notify())
         return True
+
+    async def confirm(self, u: Utterance) -> None:
+        """仅完整送达的播放单元可标记已播，重复回执无效。"""
+        if not u.sealed or not u.produced or u.spoken or u.superseded or u.incomplete:
+            return
+        u.spoken = True
+        if u.on_spoken is not None:
+            try:
+                await u.on_spoken(u)
+            except Exception as exc:
+                log(f"播报完成回调失败 #{u.uid}: {exc}", "DEBUG", tag=_LOG_TAG)
 
     def reset(self) -> None:
         """打断/会话关闭：活动单元取代并取消，队列整体作废。"""
@@ -151,6 +152,13 @@ class SpeakLane:
             if not task.done():
                 task.cancel()
 
+    def discard_reply(self) -> None:
+        """流式回复作废时只撤回当前回复，保留独立的排队播报。"""
+        active = self._active
+        if active is not None and active.source == "reply":
+            self._supersede(active, reason="回复流重置")
+            self.settled(active)
+
     async def settle(self, timeout: float = 2.0) -> None:
         """重置车道并有界等待全部在产任务退出（会话关闭的收尾保障）。"""
         self.reset()
@@ -163,7 +171,7 @@ class SpeakLane:
 
     @staticmethod
     def _is_running(u: Utterance) -> bool:
-        return not u.superseded and u.task is not None and not u.task.done()
+        return not u.superseded and (u.task is None or not u.task.done())
 
     def _advance(self) -> None:
         """推进车道：无活动单元时按 (priority, uid) 取下一个排队单元启动。"""
@@ -175,9 +183,10 @@ class SpeakLane:
             return
         self._queue.sort(key=lambda u: (u.priority, u.uid))
         nxt = self._queue.pop(0)
-        starter = self._starters.pop(nxt.uid, None)
-        assert starter is not None, "排队单元必有启动器挂账（reset 原子清空队列与挂账）"
+        starter = self._starters.pop(nxt.uid)
         self._active = nxt
+        if starter is None:
+            return
         nxt.task = starter(nxt)
         self._live.add(nxt.task)
         nxt.task.add_done_callback(self._live.discard)

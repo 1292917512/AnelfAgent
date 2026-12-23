@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Dict, Optional
 
 from agent.voice.preprocess import PcmPreprocessor, create_preprocessor
-from core.audio_frames import AudioFrame, EnergyVad
+from core.audio_frames import AudioFrame, AudioFrameError, EnergyVad
 from core.config import register_configs_safe
 from core.latebind import LateBinding, WireError
 from core.log import log
@@ -202,6 +202,8 @@ class VoiceSessionManager:
         session = self._sessions.get(owner)
         if session is None or session.connection_id != connection_id:
             return  # 无租约的帧静默丢弃（客户端协议错误由控制面拒绝，不逐帧报错）
+        if frame.sample_rate != session.sample_rate:
+            raise AudioFrameError("音频帧与会话采样率不一致")
         silence_ms, _min_ms, max_s = self._cfg()
 
         pcm = frame.pcm

@@ -15,9 +15,9 @@
   下行 `{"type", ...}` 数据帧 + `{"type":"status"}` 结构化错误帧（错误码封闭集见模块头）。
   action：ping/send_message/interrupt/ui_answer/ui_state_report/voice_start/voice_end + 音频会话别名。
   client=desktop 单槽位「最新连接赢」（CONNECTION_SUPERSEDED 踢旧防双写），client=web 多开不踢；
-  鉴权 cookie `_anelf_token` 或 `?token=`（WS 不经 BaseHTTPMiddleware，自校验）
+  鉴权 cookie `_anelf_token` 或 `?token=`（WS 在握手时独立校验）
 - **二进制音频帧**（`core/audio_frames.py`）：magic 4 字节 + LE uint32 采样率 + PCM16，采样率白名单
-  {16000,24000,48000}，单帧 120ms 漂移门；坏帧只丢帧不关连接。Web 实时语音与桌面壳共用同一帧格式
+  {16000,24000,48000}。单帧最多 120 ms，帧头必须与握手采样率一致，丢弃坏帧时保持连接。Web 实时语音与桌面壳共用同一帧格式
 - **WS 语音数据面**：voice_start 增加 mode=realtime——sink 挂本连接订阅队列（JSON 事件走下行泵，
   音频帧以 __audio__ 标记转二进制 PCM 帧直发，满时丢最旧保最新）；voice_end/断连统一收尾（实时优先）；
   **麦克风单会话纪律**（成段录音与实时通话互斥，双向 VoiceLeaseBusy）
@@ -31,7 +31,7 @@
 
 - **输入预处理链**（`agent/voice/preprocess.py`）：谱减降噪 → 自动增益 → 限幅：流式 STFT
   （sqrt-Hann 50% 重叠 OLA）纯 numpy 零依赖。降噪静音帧学稳态噪声谱（连续帧确认防开头语音误学）、
-  语音帧超减抑制；AGC 语音帧向目标响度、静音帧保持增益（不放大底噪）；限幅峰值软顶。
+  有声帧减去稳态噪声。增益跟踪跨音节响度和峰值，缓慢提升弱声，强音快速收紧。限幅按固定跳距执行。
   voice_denoise / voice_agc 独立开关，全关字节直通零开销；flush() 收尾冲刷
 - **端点检测**（`agent/voice/turn_detection.py`）：TurnDetector 协议 + 梯队实现（voice_turn_detector
   默认 auto：smart_turn→silero→energy 缺失自动降级）：
@@ -54,9 +54,11 @@ Web 端由 `RealtimeVoiceClient` 管理通话和握手，`RealtimeAudio` 管理�
 一次通话只申请一次采集设备。初始握手拒绝或超时会释放设备，接通后意外掉线才静音并尝试重挂。
 显式挂断或页面卸载会取消握手与重试，之后才返回的输入轨道立即停止。
 `AudioInput` 按标签页选用麦克风。若所选设备不可用，手动更换
-或切回系统默认即可。通话请求回声消除和降噪，单独录音则请求关闭浏览器的语音增强。
+或切回系统默认即可。通话由浏览器消除播放回声，级联模式通过 `voice_denoise` 和 `voice_agc`
+控制降噪和增益。单独录音请求关闭浏览器的语音增强。
 优先让浏览器按 16 kHz 采集。设备只接受原生采样率时，`pcm-capture.worklet.ts` 在音频线程
-跨块重采样，按 60 ms 打包单声道小端 PCM16 和电平读数。重新开麦时丢弃静音前的半帧。
+跨块重采样，按 60 ms 打包单声道小端 PCM16 和电平读数。点按支持指针、空格和回车。松开或失焦后先关麦，
+再发送已采集的尾音与 `ptt_state` 松开事件。重新开麦会忽略上一轮迟到的音频帧。
 主线程只在连接就绪且符合当前通话模式时上送。积压超过约一秒时提示用户，恢复后只送新帧。
 
 ### 主动采集片段
@@ -69,9 +71,18 @@ WebUI 的声音总览可录制麦克风或浏览器允许共享的播放音频�
 60 ms。来源为 `microphone` 或 `shared`，采集时刻用 `started_ms` 传入。原音留存需要同时满足
 `keep=true` 和 `realtime_keep_recordings`。转写仅进入[音频库](audio-voiceprint.md)，不启动通话。
 
-全双工语音对话：会话状态机 LISTENING/THINKING/SPEAKING + 轮次令牌（turn_id 贯穿 ASR 定稿→思维→
-TTS→播放帧）+ 租约。播放链 `PcmResampler` 边界连续重采样（相位/尾样本跨块延续）+ 有界
-PlaybackQueue（满时丢最旧音频帧；audio_chunk/audio_done 帧对，final 帧永不被挤掉）。
+### 播放确认和打断
+
+状态机在 LISTENING、THINKING 和 SPEAKING 之间切换。`turn_id` 跟随一轮用户语音的转写和回复。
+TTS 音频按最多 120 ms 分块，生产端等待有界队列空位。原生音频满载时优先丢弃旧音频，
+保留打断和收束信号。打断同时撤回 WebSocket 排队中的旧音频，浏览器停止已排播的音源。
+
+WebUI 的 `voice_start` 携带 `playback_ack: true`。服务端以 `audio_done` 和唯一
+`playback_id` 结束下发，浏览器等本段所有音源自然结束再发 `voice_play_end`，携带原
+`turn_id`、`playback_id` 和已播放样本数 `samples`。连接、轮次、编号与样本数全部匹配，
+且合成完整时，才能标记 `confirmed`。这表示浏览器完成排播，无法判断用户是否听见。
+不支持回执的客户端仍以完整下发为准，标记 `sent`。打断、缺帧、超时或者零产出都不会
+触发 `voice_spoken`。断线宽限期间写端暂停，重挂时只续发待播数据。
 
 ### 级联管线（默认模式）
 
@@ -81,25 +92,34 @@ TTS 管线 → 下行音频帧；回复文本照常走频道事件流（语音�
 
 ### 原生三方言（realtime_mode=native）
 
-`agent/realtime/native/`（base/openai/gemini/qwen）：OpenAI Realtime、Gemini Live 与千问实时语音
-（默认 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.0-realtime-plus`，Bearer 鉴权，
-PCM 输入 16 kHz，输出 24 kHz）。`realtime_<方言>_model` 可填本地模型 ID 或远端模型名，
-`realtime_<方言>_ws_base` 可覆盖完整 WS 地址。连接解析在握手前将远端模型、供应商地址和账号绑定；
+默认级联模式让语音和文字共用 Anelf 的人格、记忆与工具。选择原生模式时，音频交给提供方直接回复。
+`realtime_native_instructions` 可指定原生会话指令，留空时从人格档案取简述。原生会话不会读到
+本地的全部记忆、工具结果和后续动态上下文。
+
+| 方言 | 默认模型 | 点按收尾 | 切换断句 |
+|---|---|---|---|
+| [OpenAI Realtime](https://developers.openai.com/api/docs/guides/realtime-conversations) | `gpt-realtime-2.1` | 24 kHz PCM，提交缓冲后请求回复 | 更新当前会话的 `audio.input.turn_detection` |
+| [Gemini Live](https://ai.google.dev/api/live) | `gemini-4-live` | 16 kHz PCM，用 `activityStart` 和 `activityEnd` 划分整段 | 重新握手配置活动检测 |
+| [千问实时语音](https://help.aliyun.com/zh/model-studio/fun-audiochat-client-events) | `qwen-audio-3.0-realtime-plus` | 16 kHz PCM，提交缓冲后请求回复 | 首帧后不可修改断句方式，重新握手 |
+
+`realtime_<方言>_model` 可填本地模型 ID 或远端模型名，显式选择优先于默认值。
+`realtime_<方言>_ws_base` 可覆盖完整 WS 地址。握手前绑定远端模型、供应商地址和账号。
 地址覆盖只复用协议安全级别、主机和端口均匹配的密钥。多个账号共用端点时使用本地模型 ID。
 官方百炼端点还支持组件凭据 `dashscope` 和环境变量 `DASHSCOPE_API_KEY`。
-提供方 speech_started 事件驱动引擎打断；
-系统指令缺省从人格档案组装（realtime_native_instructions 可覆盖）；native 为最低延迟形态但
-人格/记忆不经思维链，由会话指令注入人格简述。引擎零改动——方言实现 NativeRealtimeClient 协议
-即插即用。千问方言错误分级：invalid_request_error 不断连（DEBUG 忽略），server_error 才收线
+
+`native/transport.py` 等待提供方确认会话，就绪后才允许收音。事件泵直接读取有界 WebSocket 缓冲。
+`native/call.py` 管理点按开头与重采样尾样本。点按达到 `voice_min_utterance_ms`（原生下限 100 ms）
+才发送，换端时放弃尚未松键的输入。重新握手会提示提供方对话已重置，不重放旧音频。
+服务端断线时发 `rt_error`，仅 `closed: true` 结束本地通话并释放麦克风。
 
 ### 仲裁与收束
 
 | 机制 | 位置 | 说明 |
 |------|------|------|
 | 播报车道 | `agent/realtime/arbiter.py`（SpeakLane/Utterance）+ `RealtimeSession.lane` | 会话内全部 TTS 播报的串行化、优先级与归因：①单工车道——同一时刻至多一个「生产中」单元写播放队列，多来源绝不交错；②优先级抢占——回复抢占在播主动消息（取消其生产并清空未播音频，回复即时开声），主动消息绝不抢回复、彼此 FIFO 全播；③归因收尾——单元持单调 uid 逐块自检，被取代者不写帧/不迁状态/不重复 audio_done |
-| 回复完成归因 | `reply_finalize.py`（EVENT_AFTER_REPLY 带 turn_id）+ `engine._on_after_reply/_settle_reply` | 完成事件按 mind turn 归因结算：对得上立即收尾语音流；归因不上宽限观察（1.5s，新增量到达即取消）后兜底结算——绝不因归因失败让回复「说不停」，也不误杀新一轮语音流 |
-| 语音收束离线化 | `engine._spawn_finalize` + `session.finalize_task` | ASR 定稿/声纹识别/入轮在后台任务执行，麦克风帧流不被定稿阻塞（收束期间到达的新语音进新一轮）；先就地摘下 ASR 会话并快照缓冲再走网络调用；收束任务串行链防两段语音乱序 |
-| barge-in 回声防护 | `engine._arm_barge_in_check` | 播放/思考中听到的语音不立即打断：先持续观察 realtime_barge_in_onset_ms（默认 250ms），仍是语音才确认打断；确认窗内收束的短促碎响按回声丢弃——扬声器回声多为碎响，持续开口才是真打断 |
+| 回复完成归因 | `reply_finalize.py`（EVENT_AFTER_REPLY 带 turn_id）+ `engine._on_after_reply/_settle_reply` | 增量和完成事件先剔除本通话已失效的语音消息编号，再按思维轮归因结算。对得上立即收尾语音流；归因不上宽限观察（1.5s，新增量到达即取消）后兜底结算——绝不因归因失败让回复「说不停」，也不误杀新一轮语音流 |
+| 语音收束 | `StreamingTurn` 和 `engine._spawn_finalize` | 实时收音不等待网络。前后两段可分别定稿，按实际说话顺序投递给同一个思维入口。 |
+| 插话确认 | `engine._route_cascade_frame` | 连续有声的样本达到 `realtime_barge_in_onset_ms` 才触发，静音收尾和网络等待不计入。点按时直接确认。 |
 | 静默失败纪律 | `engine.py` | 一切失败必须下行成事件：无 ASR 启动拒绝、无 TTS 降级警告、空转写收帧、思维投递失败、回复出错、原生通道错误、TTS 零产出；纯工具轮 after_reply 后状态必回收 LISTENING；TTS 句级超时防提供者挂起；客户端 start 等 voice_ack 握手 |
 | 通话路由补全 | `engine.session_for_scope`（基座匹配，#session 后缀不阻断）+ voice_spoken 移交引擎 | 多会话通话中主动消息不静默不播；voice_spoken 在实际播出完成时广播。轮末纯文本不在 deliver_text 重复路由——级联模式下回复增量已流入 TTS 车道（语音出口唯二：增量流 / send_message 自动路由） |
 | 会话续命 | `engine._reattach` + `_by_user` 身份索引 + `realtime_reconnect_grace_seconds`（默认 5s） | 同一用户重新 voice_start 时接续既有会话而非重建：轮次令牌、端点检测与预处理状态、播放队列、车道与挂起回复全保留（chat_id 变化时挂起回复随迁）。断开后会话保留等重挂，超窗自动收线；宽限任务按用户身份去重。客户端意外断连按 400ms×次数 退避重连三次，显式挂断不重连 |
@@ -107,18 +127,21 @@ PCM 输入 16 kHz，输出 24 kHz）。`realtime_<方言>_model` 可填本地模
 ## 流式 ASR（agent/audio/streaming.py + entities/audiosync/）
 
 StreamingAsrSession 协议（accept_pcm → partial/final 事件 + commit 定稿 + close 收口）。
-链优先级：Qwen 实时转写（裸 WS，manual 提交=本地端点单一裁决）→ FunASR 滚动窗（仅展示辅助）→
-无流式提供者时引擎退化为整段缓冲转写。关键纪律：
+流式提供者按注册优先级解析。一次收音可经过千问实时转写、百炼流式识别或 FunASR 滚动窗。
+已定稿的分句按顺序合并。部分字幕只服务界面。无流式提供者、帧处理失败或定稿为空时，
+用本段原音尝试整段转写。
 
 - **一轮语音一条连接**（会话随轮生灭、commit 后即关——跨轮共享连接会让新一轮首帧混入上轮待
   commit 缓冲，造成定稿串字）；凭据按端点归属解析（llm_clients 同 host 供应商 → 组件凭据 →
   环境变量，经 _sdk 桥不越层），显式绕过环境代理
-- **帧泵零阻塞**：引擎 `_feed_asr` 只入队，网络转写在每会话消费任务中执行（同步转写会致泵上
-  永久积压）；commit 经队列哨兵保序（定稿必在全部已喂帧之后），future 回传有界 20s
-- **代际安全**：`_spawn_finalize` 在帧泵内同步摘下本轮 ASR 会话/队列/音频/轮次号，新轮起始必开
-  新一代——哨兵跨代会把新代提前定稿、旧代结果串进新轮；ASR 会话开/闭所有权归引擎
-- **前滚回补**：收听态未入段帧留 ~300ms 前滚痕，onset 确认开轮时回补进 ASR 与整段缓冲
-  （确认吃掉的首音节不丢）
+- **有界收音**　`agent/realtime/recognition.py` 的 `StreamingTurn` 保存单段 PCM。
+  提供者按游标读取，缓慢时合并相邻小帧。段长受 `voice_max_utterance_s` 限制，
+  按住说话或连续长句达到上限时接续下一段。短按未达到最短时长不启动转写。
+- **顺序与收尾**　端点收束时先冲刷预处理尾音并封口，再开启下一轮。每段的流式任务独自管理
+  开启、提交与释放，过期字幕不标给新轮。单会话最多保留四个待交付段，过载会提示。
+  挂断时取消全部转写与收束任务。
+- **开头语音**　按采样数保留最近约 300 ms，按实际起始和插话确认窗扩展。
+  确认后只回补一次。语义端点检测仅在判断收束时复制最近八秒的音频快照。
 
 ## TTS 管线（agent/tts/）
 
@@ -154,8 +177,8 @@ StreamingAsrSession 协议（accept_pcm → partial/final 事件 + commit 定稿
 - **说话人标注**：语音轮次附说话人标注（声纹只读识别，命中已知人标注 `[语音 说话人:名 置信:x]`，
   未命中标注未注册；绑定了实体时追加机器可解析的 `[speaker_scope:...]` 标签驱动记忆召回，见
   [声纹分册](audio-voiceprint.md)；realtime_speaker_annotate 可关）
-- **通话状态注入**（`agent/realtime/context.py`，volatile 层）：通话期间注入挂载的通话频道信息与
-  自动播报说明 + 「先应声再干活」训诫（工具/长任务前先 send_message 应一声再执行，工具轮静默即
-  通话卡顿）；无通话零注入
+- **通话状态注入**　`agent/realtime/context.py` 在动态区提供通话模式、收音、转写、
+  播放和重连状态。使用 `realtime_status` 可以查看当前通话的回执。Anelf 自行决定是否先回应、
+  何时调用工具和如何表达。挂断后不注入。
 - **通话入口**：聊天输入区通话条（`pages/chat/RealtimeCallBar.tsx`：开关/状态灯/实时转写/输入电平/
   输出音量）；声音页只保留能力管理面

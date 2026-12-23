@@ -197,7 +197,9 @@ class TestAsr:
         events = await session.accept_pcm(b"\x00" * 3200, 16000)
         # 假实现 send 即回调 partial
         assert any(e.kind == "partial" and e.text == "你好世界" for e in events)
-        finals = await session.close()
+        finals = await session.commit()
+        assert await session.close() == []
+        assert fake_sdk["recognition"].count({"op": "stop"}) == 1
         assert any(e.kind == "final" and e.text == "你好世界" for e in finals)
 
     async def test_nonstream_segments_shape(

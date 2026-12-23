@@ -58,6 +58,11 @@ export class RealtimeVoiceClient {
   private mode: CallMode;
   private pttPressed = false;
   private congested = false;
+  private inputMode: CallMode = "free";
+  private inputOpen = false;
+  private releasing = false;
+  private latestTurn = 0;
+  private captionRole = "";
 
   constructor(
     private cb: RealtimeVoiceCallbacks,
@@ -80,7 +85,7 @@ export class RealtimeVoiceClient {
     this.call = call;
     try {
       await this.audio.start(call.signal, ({ frame, level }) => {
-        if (!this.shouldSendAudio() || this.socket?.readyState !== WebSocket.OPEN) return;
+        if (!this.inputOpen || this.socket?.readyState !== WebSocket.OPEN) return;
         // 不让过期语音跟在新一轮输入后到达。队列恢复后只发送新帧。
         const queued = this.socket.bufferedAmount;
         if (queued > CAPTURE_RATE * 2) {
@@ -115,6 +120,8 @@ export class RealtimeVoiceClient {
     if (chatId) url.searchParams.set("chat_id", chatId);
     const ws = new WebSocket(url);
     this.socket = ws;
+    this.latestTurn = 0;
+    this.captionRole = "";
     ws.binaryType = "arraybuffer";
 
     let sentMode = this.mode;
@@ -135,11 +142,16 @@ export class RealtimeVoiceClient {
         ws.onopen = () => {
           sentMode = this.mode;
           ws.send(JSON.stringify({
-            action: "voice_start", mode: "realtime", sample_rate: CAPTURE_RATE, input_type: "audio",
+            action: "voice_start", mode: "realtime", sample_rate: CAPTURE_RATE, input_type: "audio", playback_ack: true,
             user_id: userId, user_name: userName, chat_id: chatId, call_mode: sentMode,
           }));
         };
         ws.onmessage = (event) => {
+          if (ws !== this.socket) return;
+          if (event.data instanceof ArrayBuffer) {
+            this.audio.play(event.data);
+            return;
+          }
           if (typeof event.data !== "string") return;
           const message = parseEvent(event.data);
           if (!message) return;
@@ -170,11 +182,11 @@ export class RealtimeVoiceClient {
     ws.onclose = () => {
       if (this.socket !== ws || signal.aborted) return;
       this.closeSocket();
-      this.updateMic();
+      this.cb.onPartial?.("");
       void this.reconnect(signal);
     };
-    if (sentMode !== this.mode) this.send({ action: "call_mode", call_mode: this.mode });
-    if (this.pttPressed) this.send({ action: "ptt_state", active: true });
+    this.inputMode = sentMode;
+    if (sentMode === "ptt" && !this.pttPressed) this.send({ action: "ptt_state", active: false });
     this.updateMic();
   }
 
@@ -214,28 +226,43 @@ export class RealtimeVoiceClient {
     }
   }
 
-  private shouldSendAudio(): boolean {
-    return this.active && (this.mode === "free" || this.pttPressed);
-  }
-
+  /** 本地按键可随时改变。上行按旧轮尾音、松开、切模式、下一次按下的顺序发送。 */
   private updateMic(): void {
-    const enabled = this.shouldSendAudio();
+    const ws = this.socket;
+    if (!ws || !this.active || this.releasing) return;
+    const enabled = this.mode === "free" || this.pttPressed;
+    if (this.inputOpen && (this.inputMode !== this.mode || !enabled)) {
+      this.releasing = true;
+      void this.audio.flushMic().then(() => {
+        if (ws !== this.socket) return;
+        this.inputOpen = false;
+        this.releasing = false;
+        if (this.inputMode === "ptt") this.send({ action: "ptt_state", active: false });
+        this.cb.onLevel?.(0);
+        this.updateMic();
+      });
+      return;
+    }
+    if (this.inputMode !== this.mode) {
+      this.inputMode = this.mode;
+      this.send({ action: "call_mode", call_mode: this.mode });
+    }
+    if (enabled === this.inputOpen) return;
+    this.inputOpen = enabled;
+    if (enabled && this.mode === "ptt") this.send({ action: "ptt_state", active: true });
     this.audio.enableMic(enabled);
-    if (!enabled) this.cb.onLevel?.(0);
   }
 
   setCallMode(mode: CallMode): void {
     if (mode === this.mode) return;
-    this.pttUp();
+    this.pttPressed = false;
     this.mode = mode;
-    this.send({ action: "call_mode", call_mode: mode });
     this.updateMic();
   }
 
   pttDown(): void {
     if (this.mode !== "ptt" || this.pttPressed) return;
     this.pttPressed = true;
-    this.send({ action: "ptt_state", active: true });
     this.updateMic();
   }
 
@@ -243,10 +270,32 @@ export class RealtimeVoiceClient {
     if (!this.pttPressed) return;
     this.pttPressed = false;
     this.updateMic();
-    this.send({ action: "ptt_state", active: false });
+  }
+
+  private finishPlayback(msg: RtEvent): void {
+    const ws = this.socket;
+    const turnId = Number(msg.turn_id ?? 0);
+    if (msg.interrupted) {
+      this.audio.interrupt();
+      this.cb.onAudioDone?.(turnId, true);
+      return;
+    }
+    this.audio.finishPlayback((samples) => {
+      if (!ws || ws !== this.socket || ws.readyState !== WebSocket.OPEN) return;
+      if (typeof msg.playback_id === "string") {
+        ws.send(JSON.stringify({
+          action: "voice_play_end", turn_id: turnId, playback_id: msg.playback_id, samples,
+        }));
+      }
+      this.cb.onAudioDone?.(turnId, false);
+    });
   }
 
   private handleEvent(msg: RtEvent): void {
+    if (["rt_partial", "rt_finalizing", "rt_final", "rt_state"].includes(msg.type) && typeof msg.turn_id === "number") {
+      if (msg.turn_id < this.latestTurn) return;
+      this.latestTurn = msg.turn_id;
+    }
     switch (msg.type) {
       case "rt_state":
         if (msg.state === "listening" || msg.state === "thinking" || msg.state === "speaking") {
@@ -254,17 +303,21 @@ export class RealtimeVoiceClient {
         }
         break;
       case "rt_partial":
+        this.captionRole = String(msg.role ?? "user");
         this.cb.onPartial?.(String(msg.text ?? ""));
         break;
       case "rt_finalizing":
         this.cb.onFinalizing?.();
         break;
       case "rt_final":
+        if (this.captionRole === "assistant" && msg.role === "assistant") {
+          this.captionRole = "";
+          this.cb.onPartial?.("");
+        }
         this.cb.onFinal?.(String(msg.text ?? ""), msg.role ? String(msg.role) : undefined);
         break;
       case "audio_done":
-        if (msg.interrupted) this.audio.interrupt();
-        this.cb.onAudioDone?.(Number(msg.turn_id ?? 0), Boolean(msg.interrupted));
+        this.finishPlayback(msg);
         break;
       case "reply":
         // 思维回复定稿（与语音同轮）：进轮次日志
@@ -274,6 +327,10 @@ export class RealtimeVoiceClient {
         this.cb.onError?.(
           String(msg.message ?? i18n.t("voiceChannelError", { ns: "chat" })),
           msg.level ? String(msg.level) : undefined);
+        if (msg.closed === true) {
+          this.stop();
+          this.cb.onClose?.();
+        }
         break;
       case "status":
         this.cb.onError?.(statusDetail(msg));
@@ -289,12 +346,18 @@ export class RealtimeVoiceClient {
     this.active = false;
     const ws = this.socket;
     this.socket = undefined;
+    this.inputOpen = false;
+    this.releasing = false;
+    this.audio.enableMic(false);
+    this.audio.interrupt();
+    this.cb.onLevel?.(0);
     if (!ws) return;
     ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
     ws.close();
   }
 
   stop(): void {
+    if (!this.call) return;
     this.call?.abort();
     this.call = undefined;
     this.pttPressed = false;

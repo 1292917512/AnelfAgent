@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 def _make_delta_emitter(
         current_scope: str,
         turn_id: str,
+        message_id: str = "",
 ) -> Callable[[str, bool], Awaitable[None]]:
     """构造流式过程事件发射器（增量事件供通道订阅，webui 流式渲染）。
 
@@ -37,6 +38,7 @@ def _make_delta_emitter(
             await event_bus.emit(EVENT_ASSISTANT_DELTA, {
                 "scope": current_scope,
                 "turn_id": turn_id,
+                "message_id": message_id,
                 "delta": delta,
                 "accumulated": accumulated[key],
                 "reasoning": reasoning,
@@ -50,6 +52,7 @@ def _make_delta_emitter(
             await event_bus.emit(EVENT_ASSISTANT_DELTA, {
                 "scope": current_scope,
                 "turn_id": turn_id,
+                "message_id": message_id,
                 "reset": True,
             })
         except Exception:
@@ -159,7 +162,10 @@ async def _prepare_think_context(
         guardrail=guardrail,
         pipeline=pipeline,
         turn_id=turn_id,
-        delta_emitter=_make_delta_emitter(current_scope, turn_id),
+        delta_emitter=_make_delta_emitter(
+            current_scope, turn_id,
+            str(getattr(anything, "_trace_message_id", "") or getattr(anything, "adapter_message_id", "") or ""),
+        ),
         abort_event=abort_event,
         journal=journal,
         blocked_tools=frozenset(blocked_tools or ()),

@@ -610,10 +610,9 @@ class TestSpeakArbitration:
                 name == "audio_done" and not p.get("interrupted")
                 for name, p in sink.events))
 
-            aa = sum(1 for pcm, _ in sink.audio if b"\xaa" in pcm)
-            bb = sum(1 for pcm, _ in sink.audio if b"\xbb" in pcm)
-            assert produced["reply"] == 6 and bb == 6      # 回复全部播出
-            assert aa < produced["speak"]                 # 主动播报未播帧被抢占清场
+            output = b"".join(pcm for pcm, _ in sink.audio)
+            assert produced["reply"] == 6 and output.endswith(b"\xbb" * (240 * 2 * 6))
+            assert output.count(b"\xaa") < produced["speak"] * 240 * 2
         finally:
             await engine.stop("c-s2")
 
@@ -969,7 +968,7 @@ class TestGenerationSafety:
             # 轮 2 立即起始（轮 1 后台定稿未必已跑）：必开新一代
             for _ in range(50):
                 await engine.accept_pcm("c1", pcm_tone(20))
-            assert len(provider.sessions) == 2
+            await _wait_for(lambda: len(provider.sessions) == 2)
             for _ in range(60):
                 await engine.accept_pcm("c1", pcm_silence(20))
             await _wait_for(lambda: len([
@@ -1011,7 +1010,7 @@ class TestGenerationSafety:
         await engine.start("c1", _delivery(), sink.as_sink(), RATE)
         try:
             await speak_one_turn(engine, "c1")
-            await _wait_for(lambda: provider.sessions[0].commits == 1)
+            await _wait_for(lambda: bool(provider.sessions) and provider.sessions[0].commits == 1)
             frame_bytes = RATE * 2 * 20 // 1000  # 20ms/帧
             # 50 帧语音全量 + onset 前导回补 > 纯语音总量；
             # 无回补时 ASR 只能收到 onset 确认后的 ~44 帧

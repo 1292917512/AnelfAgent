@@ -1,13 +1,19 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RealtimeVoiceClient } from "./realtime-voice";
 
-const audio = vi.hoisted(() => ({ start: vi.fn(), stop: vi.fn(), enableMic: vi.fn() }));
+const audio = vi.hoisted(() => ({
+  start: vi.fn(), stop: vi.fn(), enableMic: vi.fn(), flushMic: vi.fn(),
+  interrupt: vi.fn(), finishPlayback: vi.fn(),
+}));
 vi.mock("./realtime-audio", () => ({
   CAPTURE_RATE: 16000,
   RealtimeAudio: class {
     start = audio.start;
     stop = audio.stop;
     enableMic = audio.enableMic;
+    flushMic = audio.flushMic;
+    interrupt = audio.interrupt;
+    finishPlayback = audio.finishPlayback;
   },
 }));
 
@@ -29,6 +35,10 @@ class Socket {
 
   ack(active: boolean) {
     this.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "voice_ack", active }) }));
+  }
+
+  receive(message: object) {
+    this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(message) }));
   }
 }
 
@@ -56,6 +66,28 @@ it.each(["reject", "timeout", "close"])("releases input without reconnecting aft
   expect(client.isActive).toBe(false);
 });
 
+it("clears native captions and releases the microphone only on a terminal error", async () => {
+  const onClose = vi.fn();
+  const onPartial = vi.fn();
+  const client = new RealtimeVoiceClient({ onPartial, onClose });
+  const started = client.start();
+  await vi.advanceTimersByTimeAsync(0);
+  const ws = sockets[0]!;
+  ws.ack(true);
+  await started;
+  ws.receive({ type: "rt_partial", role: "assistant", text: "收到" });
+  ws.receive({ type: "rt_final", role: "assistant", text: "收到了" });
+  expect(onPartial.mock.calls).toEqual([["收到"], [""]]);
+  ws.receive({ type: "rt_error", level: "warn", message: "短暂中断" });
+  expect(client.isActive).toBe(true);
+  ws.receive({ type: "rt_error", closed: true, message: "提供方已结束通话" });
+  client.stop();
+  expect(client.isActive).toBe(false);
+  expect(audio.stop).toHaveBeenCalledOnce();
+  expect(onClose).toHaveBeenCalledOnce();
+  expect(sockets).toHaveLength(1);
+});
+
 it("cancels a pending acknowledgement and releases the server session", async () => {
   const client = new RealtimeVoiceClient({});
   const started = client.start();
@@ -66,6 +98,61 @@ it("cancels a pending acknowledgement and releases the server session", async ()
   expect(sockets[0]?.close).toHaveBeenCalledOnce();
   expect(audio.stop).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("flushes the last pressed frame before release and orders a quick second press", async () => {
+  const client = new RealtimeVoiceClient({}, { callMode: "ptt" });
+  const started = client.start();
+  await vi.advanceTimersByTimeAsync(0);
+  const ws = sockets[0];
+  const args = audio.start.mock.calls[0];
+  if (!ws || !args) throw new Error("Missing connection");
+  ws.ack(true);
+  await started;
+  ws.send.mockClear();
+  let release: (() => void) | undefined;
+  audio.flushMic.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+  client.pttDown();
+  client.pttUp();
+  client.pttDown();
+  const tail = new ArrayBuffer(320);
+  args[1]({ frame: tail, level: 0.15 });
+  expect(ws.send).toHaveBeenCalledTimes(2);
+  release?.();
+  await vi.advanceTimersByTimeAsync(0);
+  const press = JSON.stringify({ action: "ptt_state", active: true });
+  const up = JSON.stringify({ action: "ptt_state", active: false });
+  expect(ws.send.mock.calls).toEqual([[press], [tail], [up], [press]]);
+  client.stop();
+});
+
+it("keeps newer captions and reports rendered samples only to the original socket", async () => {
+  const onPartial = vi.fn();
+  const onFinal = vi.fn();
+  const client = new RealtimeVoiceClient({ onPartial, onFinal });
+  const started = client.start();
+  await vi.advanceTimersByTimeAsync(0);
+  const ws = sockets[0];
+  if (!ws) throw new Error("Missing socket");
+  ws.ack(true);
+  await started;
+  expect(JSON.parse(ws.send.mock.calls[0]?.[0]).playback_ack).toBe(true);
+  ws.send.mockClear();
+  ws.receive({ type: "rt_partial", turn_id: 2, text: "新" });
+  ws.receive({ type: "rt_partial", turn_id: 1, text: "旧" });
+  ws.receive({ type: "rt_final", turn_id: 1, text: "旧" });
+  expect(onPartial.mock.calls).toEqual([["新"]]);
+  expect(onFinal).not.toHaveBeenCalled();
+  ws.receive({ type: "audio_done", playback_id: "a", turn_id: 2 });
+  expect(ws.send).not.toHaveBeenCalled();
+  const finish = audio.finishPlayback.mock.calls[0]?.[0];
+  finish(960);
+  expect(JSON.parse(ws.send.mock.calls[0]?.[0])).toEqual({
+    action: "voice_play_end", turn_id: 2, playback_id: "a", samples: 960,
+  });
+  client.stop();
+  finish(960);
+  expect(ws.send).toHaveBeenCalledTimes(2); // 回执和挂断
 });
 
 it("bounds microphone backlog, resumes with fresh samples and ends on device loss", async () => {

@@ -16,6 +16,10 @@ agent/realtime/arbiter.py），barge-in 后旧轮增量不再送 TTS（文本照
 命中"通话中消息自动播报"——同一文本两条独立 TTS 路径各播一遍。
 speak_to_scope 因此对命中当前回复流已播文本的播报按同文跳过
 （_pending 累积回复流文本，判定见 _dedup_key）。
+
+模型看到按原序提交的语音定稿，原生通道沿用显式人格和自定义指令。
+Token 开销与有效转写长度有关，短按和转写中间结果不进思维。
+缓存只追加本轮消息与通话动态状态，稳定前缀不携带插话或播放事件。
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from agent.messages import build_entity_scope, build_scope_id, parse_entity_scope
 from agent.realtime.arbiter import (
@@ -32,17 +37,18 @@ from agent.realtime.arbiter import (
     PRIORITY_SPEAK,
     Utterance,
 )
-from agent.realtime.playback import PlaybackFrame
+from agent.realtime.recognition import StreamingTurn
 from agent.realtime.session import CallMode, RealtimeSession, RealtimeSink, SessionState
 from agent.voice.session import VoiceDelivery, VoiceLeaseBusy
 from agent.voice.turn_detection import TurnEvent
+from core.audio_frames import ALLOWED_SAMPLE_RATES, AudioFrameError
 from core.config import get_config_bool, get_config_float, get_config_int
 from core.log import log
 
 _LOG_TAG = "实时语音"
 
-# ASR 喂帧队列的定稿哨兵（保序：commit 必在全部已入队帧之后处理）
-_ASR_COMMIT = object()
+# 转写服务长时间无响应时限制每个会话在途的整段录音数
+_MAX_FINALIZERS = 4
 
 # 回复完成事件归因失败时的宽限观察窗：期间有新增量则并入同一语音流，
 # 无则强制结算（有界失败恢复——绝不因归因不上而让回复"说不停"）
@@ -87,25 +93,6 @@ def _is_noise_transcript(text: str) -> bool:
     return is_noise_text(text)
 
 
-async def _pcm_to_temp_wav(pcm: bytes, sample_rate: int, prefix: str) -> str:
-    """PCM16 写临时 WAV（声纹提取/整段 ASR 的文件输入形态；调用方负责删除）。"""
-    import os
-    import tempfile
-    import wave
-
-    def _write() -> str:
-        fd, path = tempfile.mkstemp(prefix=prefix, suffix=".wav")
-        with os.fdopen(fd, "wb") as f:
-            with wave.open(f, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(sample_rate)
-                wf.writeframes(pcm)
-        return path
-
-    return await asyncio.to_thread(_write)
-
-
 class RealtimeEngine:
     """实时语音引擎（进程内单例，经 get_realtime_engine 获取）。"""
 
@@ -121,6 +108,7 @@ class RealtimeEngine:
         self._grace_tasks: Dict[str, asyncio.Task] = {}
         """用户身份 → 断连宽限收线任务（重挂即取消）。"""
         self._bus_hooked = False
+        self._starts: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     # ------------------------------------------------------------------
     # 会话生命周期
@@ -144,20 +132,34 @@ class RealtimeEngine:
         队列、挂起回复原样保留，播放写任务换到新连接），不再整段重建；
         通话模式以本次呼叫的选择为准（前端是用户意图载体）。
         """
+        identity = self._identity(delivery)
+        async with self._starts.setdefault(identity, asyncio.Lock()):
+            return await self._start(owner, delivery, sink, sample_rate, call_mode, identity)
+
+    async def _start(
+        self, owner: str, delivery: VoiceDelivery, sink: RealtimeSink,
+        sample_rate: int, call_mode: CallMode, identity: str,
+    ) -> RealtimeSession:
+        if sample_rate not in ALLOWED_SAMPLE_RATES:
+            raise AudioFrameError("不支持的通话采样率")
         if owner in self._sessions:
             raise VoiceLeaseBusy(f"已有进行中的实时语音会话（owner={owner}）")
         if not get_config_bool("realtime_enabled", True):
             raise RuntimeError("实时语音已停用（realtime_enabled）")
         from core.config import get_config
 
-        identity = self._identity(delivery)
         old_owner = self._by_user.get(identity)
         if old_owner is not None and old_owner != owner:
             session = self._sessions.get(old_owner)
             if session is not None and not session.closed \
                     and session.sample_rate == sample_rate:
-                await self._reattach(session, owner=owner, delivery=delivery, sink=sink)
-                await self.set_call_mode(owner, call_mode)
+                try:
+                    await self._reattach(session, owner=owner, delivery=delivery, sink=sink)
+                    await self.set_call_mode(owner, call_mode)
+                except (Exception, asyncio.CancelledError):
+                    if self._sessions.get(session.owner) is session:
+                        await self.stop(session.owner)
+                    raise
                 return session
             # 会话已亡/采样率变了（检测器与预处理链按率构建）：旧账清掉走全新会话
             if session is not None:
@@ -173,21 +175,17 @@ class RealtimeEngine:
         session.start_writer(get_config_int("realtime_playback_rate", 48000))
         self._sessions[owner] = session
         self._by_user[identity] = owner
-        if mode == "native":
-            try:
+        try:
+            if mode == "native":
                 await self._start_native(session)
-            except Exception:
-                # 连接失败不留半截会话（否则重试撞租约）
-                self._sessions.pop(owner, None)
-                self._by_user.pop(identity, None)
-                await session.close()
-                raise
-        else:
-            self._hook_event_bus()
-        # 初始状态帧：连接建立即知会话状态（set_state 同态早退不覆盖此帧）
-        await session.sink.send_event("rt_state", {
-            "state": SessionState.LISTENING.value, "turn_id": session.turn_id,
-        })
+            else:
+                self._hook_event_bus()
+            await session.sink.send_event("rt_state", {
+                "state": SessionState.LISTENING.value, "turn_id": session.turn_id,
+            })
+        except (Exception, asyncio.CancelledError):
+            await self.stop(owner)
+            raise
         log(f"实时语音会话开始: owner={owner} rate={sample_rate} mode={mode}",
             "DEBUG", tag=_LOG_TAG)
         return session
@@ -210,12 +208,35 @@ class RealtimeEngine:
 
         old_owner = session.owner
         old_scope = self._scope_of(session)
+        old_sink = session.sink if session.connected else None
+        grace = self._grace_tasks.pop(self._identity(delivery), None)
+        if grace is not None and not grace.done():
+            grace.cancel()
+        await session.pause_writer()
+        if self._sessions.get(old_owner) is not session or session.closed:
+            raise RuntimeError("原通话已经结束，请重新呼叫")
         self._sessions.pop(old_owner, None)
         self._sessions[owner] = session
         session.owner = owner
         session.delivery = delivery
         session.sink = sink
         self._by_user[self._identity(delivery)] = owner
+        if old_sink is not None and old_sink is not sink:
+            try:
+                await old_sink.send_event("rt_error", {
+                    "level": "info", "message": "通话已由另一端接续", "closed": True,
+                })
+            except Exception as exc:
+                log(f"原通话端已离线: {type(exc).__name__}", "DEBUG", tag=_LOG_TAG)
+
+        if session.ptt_active:
+            session.ptt_active = False
+            if session.native is not None:
+                await session.native.discard_input()
+            if session.asr_session is not None:
+                session.asr_session.task.cancel()
+                session.asr_session = None
+            session.preprocessor.reset()
 
         # scope 变化（切换会话重绑）：挂起回复与结算宽限随迁
         new_scope = self._scope_of(session)
@@ -226,18 +247,11 @@ class RealtimeEngine:
             if task is not None:
                 self._settle_tasks[new_scope] = task
 
-        # 播放写任务换到新连接：停旧起新，队列内容不动（掉线期间音频接续播）
-        if session.writer_task is not None and not session.writer_task.done():
-            session.writer_task.cancel()
-        session.start_writer(get_config_int("realtime_playback_rate", 48000))
-
-        grace = self._grace_tasks.pop(self._identity(delivery), None)
-        if grace is not None and not grace.done():
-            grace.cancel()
         # 强制状态帧同步新端（set_state 同态早退不发）
         await session.sink.send_event("rt_state", {
             "state": session.state.value, "turn_id": session.turn_id, "resumed": True,
         })
+        session.start_writer(get_config_int("realtime_playback_rate", 48000))
         log(f"实时语音会话重挂: {old_owner} → {owner} (turn={session.turn_id})",
             "INFO", tag=_LOG_TAG)
 
@@ -269,6 +283,7 @@ class RealtimeEngine:
 
         self._grace_tasks[identity] = asyncio.create_task(
             _expire(), name=f"rt.grace.{identity}")
+        await session.pause_writer()
 
     async def stop(self, owner: str) -> None:
         """结束实时语音会话（幂等；显式挂断与宽限超时共用）。"""
@@ -284,15 +299,6 @@ class RealtimeEngine:
         scope = self._scope_of(session)
         self._pending.pop(scope, None)
         self._cancel_settle_fallback(scope)
-        pump = getattr(session, "_native_pump_task", None)
-        if pump is not None and not pump.done():
-            pump.cancel()
-        native = getattr(session, "_native_client", None)
-        if native is not None:
-            try:
-                await native.close()
-            except Exception:
-                pass
         await session.close()
         log(f"实时语音会话结束: owner={owner}", "DEBUG", tag=_LOG_TAG)
 
@@ -306,6 +312,13 @@ class RealtimeEngine:
 
     def owns(self, owner: str) -> bool:
         return owner in self._sessions
+
+    def playback_finished(self, owner: str, turn_id: int, key: str, samples: int) -> bool:
+        """只接受当前连接正在等待的播放回执。"""
+        session = self._sessions.get(owner)
+        if session is None or session.closed or session.receipt is None:
+            return False
+        return session.receipt.receive(turn_id, key, samples)
 
     def active_session(self) -> Optional[RealtimeSession]:
         """当前活动的语音会话（至多一条优先返回；无则 None）。"""
@@ -347,7 +360,7 @@ class RealtimeEngine:
     async def _start_native(self, session: RealtimeSession) -> None:
         """建立提供方原生实时通道并启动事件泵。"""
         from agent.realtime.native import create_native_client
-        from agent.realtime.playback import PcmResampler
+        from agent.realtime.native.call import NativeCall
         from agent.tts import realtime_voice
         from core.config import get_config
         provider = str(get_config("realtime_native_provider", "openai") or "openai")
@@ -356,13 +369,8 @@ class RealtimeEngine:
             voice=realtime_voice(),
             instructions=self._native_instructions(),
         )
-        await client.connect()
-        session._native_client = client
-        if client.input_rate != session.sample_rate:
-            session._native_resampler = PcmResampler(
-                session.sample_rate, client.input_rate)
-        session._native_pump_task = asyncio.create_task(
-            self._native_pump(session, client), name=f"rt.native.pump.{session.owner}")
+        session.native = NativeCall(session, client, self.stop)
+        await session.native.start()
 
     def _native_instructions(self) -> str:
         """原生模式的系统指令：配置优先，缺省从人格档案组装（语音对话风格约束）。"""
@@ -380,254 +388,180 @@ class RealtimeEngine:
         parts = [p for p in (
             f"你是{name}。" if name else "",
             persona,
-            "正在进行实时语音对话：回复简短口语化，一次不超过三句话；"
-            "不要用 markdown、列表、代码块或表情符号——你说的每句话都会被朗读出来。",
+            "此刻在语音通话中，回复会被朗读。请按对话需要掌握节奏和长短，用自然口语表达。",
         ) if p]
         return "\n".join(parts)
-
-    async def _native_pump(self, session: RealtimeSession, client: Any) -> None:
-        """原生通道事件 → 播放队列 / 状态机 / 转写展示。"""
-        from agent.realtime.playback import PlaybackFrame
-        try:
-            async for event in client.events():
-                if session.closed:
-                    return
-                if event.kind == "audio":
-                    if session.state is SessionState.LISTENING:
-                        session.next_turn()
-                    await session.set_state(SessionState.SPEAKING)
-                    session.playback.push(PlaybackFrame(
-                        pcm=event.pcm, sample_rate=event.sample_rate,
-                        turn_id=session.turn_id))
-                elif event.kind == "speech_started":
-                    await client.interrupt()
-                    await session.interrupt()
-                elif event.kind == "transcript":
-                    await session.sink.send_event(
-                        "rt_final" if event.final else "rt_partial",
-                        {"text": event.text, "role": event.role,
-                         "turn_id": session.turn_id})
-                elif event.kind == "turn_complete":
-                    session.playback.finish(session.turn_id)
-                elif event.kind == "error":
-                    log(f"原生通道错误 [{session.owner}]: {event.message}",
-                        "WARNING", tag=_LOG_TAG)
-                    await session.sink.send_event("rt_error", {
-                        "level": "error",
-                        "message": f"语音通道中断: {event.message[:120]}",
-                    })
-                    await self.stop(session.owner)
-                    return
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log(f"原生事件泵异常: {exc}", "WARNING", tag=_LOG_TAG)
 
     # ------------------------------------------------------------------
     # 帧路由（麦克风 → 端点检测 → ASR）
     # ------------------------------------------------------------------
 
-    async def accept_pcm(self, owner: str, pcm: bytes) -> None:
-        """接收一帧麦克风 PCM16（无会话的帧静默丢弃）。"""
+    async def accept_pcm(self, owner: str, pcm: bytes, *, sample_rate: int | None = None) -> None:
+        """接收一帧协商采样率的 PCM16；连接切换后旧帧无效。"""
         session = self._sessions.get(owner)
-        if session is None or session.closed:
+        if session is None or session.closed or not pcm:
             return
-        native = getattr(session, "_native_client", None)
-        if native is not None:
-            resampler = getattr(session, "_native_resampler", None)
-            if resampler is not None:
-                pcm = resampler.feed(pcm)
-                if not pcm:
-                    return
-            await native.send_audio(pcm)
+        if sample_rate is not None and sample_rate != session.sample_rate:
+            raise AudioFrameError("音频帧与会话采样率不一致")
+        ptt = session.call_mode is CallMode.PTT
+        if ptt and not session.ptt_active:
             return
-        if session.call_mode is CallMode.PTT:
-            await self._route_ptt_frame(session, pcm)
+        if session.native is not None:
+            await session.native.feed(pcm)
             return
-        await self._route_cascade_frame(session, pcm)
+        pcm = session.preprocessor.feed(pcm)
+        if not pcm:
+            return
+        if not ptt:
+            await self._route_cascade_frame(session, pcm)
+        else:
+            await self._feed_asr(session, pcm)
 
     async def _route_cascade_frame(self, session: RealtimeSession, pcm: bytes) -> None:
-        """自由通话帧路由：预处理 → 端点检测 → 按事件开收轮次 → 喂 ASR。"""
-        pcm = session.preprocessor.feed(pcm)
-        if not pcm:
-            return  # 预处理链内部缓冲未凑满一帧
-        event = session.detector.accept_pcm(pcm)
-        if event is TurnEvent.SPEECH_START:
-            await self._on_speech_start(session)
-        if session.detector.in_speech or session.asr_session is not None:
+        """有声样本确认插话；等待收尾静音或网络停顿都不能补足确认时长。"""
+        detector = session.detector
+        event = detector.accept_pcm(pcm)
+        if event == TurnEvent.SPEECH_START:
+            if session.state is SessionState.LISTENING:
+                await self._begin_user_turn(session)
+            else:
+                session.barge_pending = get_config_bool("realtime_barge_in", True)
+                if not session.barge_pending:
+                    session.pre_roll.clear()
+        if session.barge_pending:
+            onset_ms = get_config_int("realtime_barge_in_onset_ms", 250)
+            if detector.voiced_ms >= onset_ms:
+                session.barge_pending = False
+                if session.state is not SessionState.LISTENING:
+                    await self._barge_in(session, preserve_input=True)
+                await self._begin_user_turn(session)
+
+        if session.asr_session is not None:
             await self._feed_asr(session, pcm)
-        elif session.state is SessionState.LISTENING:
-            # 未入段的收听态帧留前滚痕：onset 确认后随 _begin_user_turn 回补
-            session.pre_roll.append(pcm)
-            cap = session.sample_rate * 2 * _PRE_ROLL_MS // 1000
-            total = sum(len(f) for f in session.pre_roll)
-            while total > cap and session.pre_roll:
-                total -= len(session.pre_roll.popleft())
-        elif session.pre_roll:
-            session.pre_roll.clear()  # 非收听态的留痕无消费方（防陈旧前滚串轮）
-        if event is TurnEvent.SPEECH_END:
+        elif event != TurnEvent.SPEECH_END and (not detector.in_speech or session.barge_pending):
+            # 留住确认窗及此前一小段音频，按实际采样数截断，帧大小可以变化。
+            before = max(_PRE_ROLL_MS, get_config_int("voice_onset_ms", 120) + 120)
+            if session.barge_pending:
+                before += get_config_int("realtime_barge_in_onset_ms", 250)
+            cap = session.sample_rate * min(before, 3000) // 1000 * 2
+            session.pre_roll.append(pcm, cap)
+        if event == TurnEvent.SPEECH_END:
+            session.barge_pending = False
+            session.pre_roll.clear()
             self._spawn_finalize(session)
 
-    async def _route_ptt_frame(self, session: RealtimeSession, pcm: bytes) -> None:
-        """点按通话帧路由：仅按下期收音（预处理 → 喂 ASR；端点检测旁路，
-        按住期间的停顿不截断）。"""
-        if not session.ptt_active:
-            return  # 未按下：帧直接丢弃（服务端门控，与客户端发送门控双保险）
-        pcm = session.preprocessor.feed(pcm)
-        if not pcm:
-            return
-        await self._feed_asr(session, pcm)
-
     async def set_call_mode(self, owner: str, mode: CallMode) -> None:
-        """通话中切换模式：自由→点按收束在说的轮次；点按→自由按松开处理。"""
+        """模式切换时只收束已经接纳的语音，丢弃未确认的回声与前滚。"""
         session = self._sessions.get(owner)
         if session is None or session.closed or session.call_mode is mode:
             return
-        session.pre_roll.clear()  # 前滚帧只服务当前模式的轮次起始（防陈旧留痕串轮）
-        if mode is CallMode.PTT:
-            session.call_mode = mode
-            session.ptt_active = False
-            if session.detector.in_speech:
-                # 自由轮进行中：按当前帧收束，检测器复位防状态滞留
-                session.detector.reset()
-                self._spawn_finalize(session)
-        else:
-            was_active = session.ptt_active
-            session.call_mode = mode
-            session.ptt_active = False
-            if was_active:
-                self._spawn_finalize(session)
+        session.call_mode = mode
+        session.ptt_active = session.barge_pending = False
+        if session.native is not None:
+            await session.native.switch()
+            return
+        session.pre_roll.clear()
+        self._spawn_finalize(session)
+        session.detector.reset()
+        session.preprocessor.reset()
 
     async def ptt_press(self, owner: str) -> None:
-        """点按按下：开始收音（播放/思考中按下=立即打断拿发言权，按钮即确认）。"""
+        """点按开始收音，按键本身就是插话确认。"""
         session = self._sessions.get(owner)
         if session is None or session.closed \
                 or session.call_mode is not CallMode.PTT or session.ptt_active:
             return
-        if session.state is not SessionState.LISTENING:
+        if session.native is not None:
+            await session.native.press()
+        elif session.state is not SessionState.LISTENING:
             await self._barge_in(session)
         session.ptt_active = True
-        await self._begin_user_turn(session)
+        if session.native is None:
+            await self._begin_user_turn(session)
 
     async def ptt_release(self, owner: str) -> None:
-        """点按松开：收束定稿。"""
+        """点按松开，结算本次按下期间收到的音频。"""
         session = self._sessions.get(owner)
         if session is None or session.closed \
                 or session.call_mode is not CallMode.PTT or not session.ptt_active:
             return
         session.ptt_active = False
+        if session.native is not None:
+            await session.native.release()
+            return
         self._spawn_finalize(session)
 
-    def _spawn_finalize(self, session: RealtimeSession) -> None:
-        """语音收束离线化：同步摘下本轮 ASR 代际与音频，定稿/声纹/入轮后台执行。
-
-        摘下是帧泵内的同步动作（零等待）：此后到达的新语音起始必开新一代
-        ASR（见 _begin_user_turn），上一代的帧、COMMIT 哨兵与定稿结果永不
-        跨代串流。后台任务串行链：等上一段收束处理落地（上限 10s）再处理
-        本段，防止两段连续语音的定稿与用户轮乱序。
-        """
-        if session.barge_in_task is not None and not session.barge_in_task.done():
-            # 打断确认窗口内就收束了——短促碎响（扬声器回声），丢弃不成轮
-            session.barge_in_task.cancel()
-            session.barge_in_task = None
-            session.pcm_buffer.clear()
+    async def _begin_user_turn(self, session: RealtimeSession, *, continuation: bool = False) -> None:
+        """为一段音频分配轮次，绑定其转写事件的归属。"""
+        if session.asr_session is not None:
             return
+        if len(session.finalizers) >= _MAX_FINALIZERS:
+            session.pre_roll.clear()
+            await session.sink.send_event("rt_error", {
+                "level": "warn", "message": "转写积压，这段未接收，请稍后再说一次",
+            })
+            return
+        turn_id = session.next_turn()
+
+        async def _partial(text: str) -> None:
+            if session.closed or session.turn_id != turn_id or session.asr_session is None:
+                return
+            try:
+                await session.sink.send_event("rt_partial", {"text": text, "turn_id": turn_id})
+            except Exception as exc:
+                log(f"部分转写下行失败: {type(exc).__name__}", "DEBUG", tag=_LOG_TAG)
+
+        asr = StreamingTurn(session.owner, turn_id, session.sample_rate, _partial, continuation=continuation)
+        session.asr_session = asr
+        session.asr_tasks.add(asr.task)
+        asr.task.add_done_callback(session.asr_tasks.discard)
+        if session.pre_roll:
+            asr.feed(bytes(session.pre_roll)[-asr.max_bytes:])
+            session.pre_roll.clear()
+
+    async def _feed_asr(self, session: RealtimeSession, pcm: bytes) -> None:
+        """超过单段上限就切段，按住继续说或连续长句均保留后续样本。"""
         asr = session.asr_session
-        session.asr_session = None
-        asr_queue = session.asr_queue
-        # 冲刷预处理链的滞留样本（整段兜底与声纹识别吃到完整音频）
-        tail = session.preprocessor.flush()
-        if tail:
-            session.pcm_buffer.extend(tail)
-        buffered = bytes(session.pcm_buffer)
-        session.pcm_buffer.clear()
-        if asr is None and not buffered:
-            return  # 无语音内容的空收束（检测器抖动/点按误触），不排队不占轮
-        turn_id = session.turn_id
+        if asr is None:
+            return
+        room = max(0, asr.max_bytes - len(asr.pcm))
+        if len(pcm) <= room:
+            asr.feed(pcm)
+            return
+        asr.feed(pcm[:room])
+        self._spawn_finalize(session, continuing=True)
+        await self._begin_user_turn(session, continuation=True)
+        if session.asr_session is not None:
+            session.asr_session.feed(pcm[room:])
+
+    def _spawn_finalize(self, session: RealtimeSession, *, continuing: bool = False) -> None:
+        """同步封口。提供者立即开始定稿，转写交付按原音顺序串行。"""
+        asr, session.asr_session = session.asr_session, None
+        if asr is None:
+            return
+        if not continuing:
+            asr.feed(session.preprocessor.flush())
+        asr.seal()
         prev = session.finalize_task
 
         async def _run() -> None:
-            if prev is not None and not prev.done():
-                try:
-                    await asyncio.wait({prev}, timeout=10.0)
-                except Exception:
-                    pass
-            if session.closed:
-                await self._close_asr(asr)
-                return
             try:
-                await self._on_speech_end(
-                    session, asr=asr, asr_queue=asr_queue,
-                    buffered=buffered, turn_id=turn_id)
+                if prev is not None and not prev.done():
+                    await asyncio.wait({prev})
+                if not session.closed:
+                    await self._on_speech_end(session, asr)
             except Exception as exc:
                 log(f"语音收束处理异常: {exc}", "WARNING", tag=_LOG_TAG)
+            finally:
+                if not asr.task.done() and not asr.task.cancelling():
+                    asr.task.cancel()
 
-        session.finalize_task = asyncio.create_task(
-            _run(), name=f"rt.finalize.{session.owner}")
+        task = asyncio.create_task(_run(), name=f"rt.finalize.{session.owner}.{asr.turn_id}")
+        session.finalize_task = task
+        session.finalizers.add(task)
+        task.add_done_callback(session.finalizers.discard)
 
-    @staticmethod
-    async def _close_asr(asr: Any) -> None:
-        """收口一代 ASR 会话：开/闭全程归引擎所有，不依赖提供方自闭合。"""
-        if asr is None:
-            return
-        try:
-            await asr.close()
-        except Exception:
-            pass
-
-    async def _on_speech_start(self, session: RealtimeSession) -> None:
-        """自由模式语音起始：非收听态走打断确认窗，收听态直接开轮。
-
-        回声防护：她说话/思考中听到的语音不立即打断——先持续观察
-        realtime_barge_in_onset_ms，仍是语音才打断（扬声器回声多为
-        短促碎响，持续开口才是真打断）；确认前收束的按回声丢弃。
-        """
-        if session.state is not SessionState.LISTENING:
-            if not get_config_bool("realtime_barge_in", True):
-                return
-            self._arm_barge_in_check(session)
-            return
-        await self._begin_user_turn(session)
-
-    async def _begin_user_turn(self, session: RealtimeSession) -> None:
-        """开启用户轮次（轮次令牌 +1 并开流式 ASR）：自由模式检测器起始、
-        打断确认、点按按下三个轮次入口的统一出口。
-
-        起始确认前的前滚帧随开轮回补（pcm_buffer 与新一代 ASR 同序：
-        先回补帧后本帧），onset 确认吃掉的前导语音回到转写输入。
-        """
-        session.next_turn()
-        pre_roll = b"".join(session.pre_roll)
-        session.pre_roll.clear()
-        if pre_roll:
-            session.pcm_buffer.extend(pre_roll)
-        if session.asr_session is None:
-            session.asr_session = await self._open_asr(session)
-        if pre_roll and session.asr_session is not None:
-            session.asr_queue.put_nowait(pre_roll)
-
-    def _arm_barge_in_check(self, session: RealtimeSession) -> None:
-        """排定打断确认（在途确认不重复排；确认窗口内收束由 _on_speech_end 取消）。"""
-        if session.barge_in_task is not None and not session.barge_in_task.done():
-            return
-        onset_ms = get_config_int("realtime_barge_in_onset_ms", 250)
-
-        async def _confirm() -> None:
-            try:
-                await asyncio.sleep(onset_ms / 1000)
-                if session.closed or not session.detector.in_speech:
-                    return
-                await self._barge_in(session)
-                await self._begin_user_turn(session)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log(f"打断确认异常: {exc}", "DEBUG", tag=_LOG_TAG)
-
-        session.barge_in_task = asyncio.create_task(
-            _confirm(), name=f"rt.bargein.{session.owner}")
-
-    async def _barge_in(self, session: RealtimeSession) -> None:
+    async def _barge_in(self, session: RealtimeSession, *, preserve_input: bool = False) -> None:
         """打断当前轮：车道重置、播放清空、旧思维轮增量不再送 TTS。"""
         scope = self._scope_of(session)
         self._cancel_settle_fallback(scope)
@@ -637,124 +571,36 @@ class RealtimeEngine:
             self._pending[scope] = pending
             # 被打断的回复已播部分同样进回声事实源（残段也可能被录回）
             self._note_spoken(session, str(pending.get("streamed_text", "")))
-        await session.interrupt()
+        await session.interrupt(preserve_input=preserve_input)
         log(f"barge-in: owner={session.owner} → turn {session.turn_id}",
             "DEBUG", tag=_LOG_TAG)
 
-    async def _open_asr(self, session: RealtimeSession) -> Any:
-        """开启流式 ASR 会话；无流式提供者退化为整段缓冲（定稿时整段转写）。
-
-        每代会话配一条新队列与一个新消费任务（队列/任务随代际轮换）：
-        上一轮积压帧与 COMMIT 哨兵永远属于上一轮，新旧消费者互不竞争——
-        跨轮抢哨兵会把新会话提前定稿、把上轮结果路由进下轮（幻影串轮）。
-        """
-        from agent.audio import get_audio_registry
-        from agent.audio.streaming import KIND_ASR_STREAM
-        provider = await get_audio_registry().resolve(KIND_ASR_STREAM)
-        if provider is None:
-            return None  # pcm_buffer 兜底路径
+    async def _on_speech_end(self, session: RealtimeSession, asr: StreamingTurn) -> None:
+        """仅有效音频进入转写和说话人识别；无效或空结果显式清理对应界面。"""
+        turn_id = asr.turn_id
+        if not asr.valid:
+            await session.sink.send_event("rt_final", {
+                "text": "", "turn_id": turn_id, "discarded": True,
+            })
+            return
+        buffered = bytes(asr.pcm)
+        audio_ms = len(buffered) * 1000 // (asr.rate * 2)
+        await session.sink.send_event("rt_finalizing", {"turn_id": turn_id})
+        speaker_task = asyncio.create_task(self._speaker_facts(buffered, asr.rate))
         try:
-            asr = provider.open_session(session.sample_rate)
-        except Exception as exc:
-            # 会话开启失败（凭据/连接竞态）：降级整段缓冲转写，不炸帧泵
-            log(f"流式 ASR 会话开启失败（降级整段兜底）: {exc}", "DEBUG", tag=_LOG_TAG)
-            return None
-        session.asr_queue = asyncio.Queue()
-        consumer = asyncio.create_task(
-            self._asr_consume(session, asr, session.asr_queue),
-            name=f"rt.asr.{session.owner}")
-        session.asr_consumers.add(consumer)
-        consumer.add_done_callback(session.asr_consumers.discard)
-        session.asr_consumer = consumer
-        return asr
-
-    async def _feed_asr(self, session: RealtimeSession, pcm: bytes) -> None:
-        """语音帧送 ASR：入队零阻塞（网络转写在消费任务执行），原始音频留存兜底。"""
-        session.pcm_buffer.extend(pcm)
-        if session.asr_session is not None:
-            session.asr_queue.put_nowait(pcm)
-
-    async def _asr_consume(
-        self,
-        session: RealtimeSession,
-        asr: Any,
-        queue: "asyncio.Queue",
-    ) -> None:
-        """ASR 消费任务：按序喂帧（partial 转发展示），commit 哨兵触发定稿并回传。
-
-        帧泵只入队（_feed_asr），本任务独占本代 ASR 会话的网络调用——滚动窗
-        转写 1.4s/帧的耗时不再阻塞麦克风帧路由。会话与队列在启动时绑定
-        （代际引用），绝不读 session 的当前代字段（跨轮抢哨兵的根因）。
-        """
-        while True:
-            item = await queue.get()
-            if isinstance(item, tuple) and item[0] is _ASR_COMMIT:
-                fut = item[1]
-                try:
-                    events = await asr.commit()
-                except Exception as exc:
-                    if not fut.done():
-                        fut.set_exception(exc)
-                    return
-                if not fut.done():
-                    fut.set_result(events)
-                return
             try:
-                events = await asr.accept_pcm(item, session.sample_rate)
-            except Exception as exc:
-                log(f"流式 ASR 帧处理失败: {exc}", "DEBUG", tag=_LOG_TAG)
-                continue
-            for event in events:
-                if event.kind == "partial" and event.text:
-                    try:
-                        await session.sink.send_event("rt_partial", {
-                            "text": event.text, "turn_id": session.turn_id,
-                        })
-                    except Exception:
-                        pass  # 下行断连不杀消费任务（哨兵仍须被处理）
-
-    async def _on_speech_end(
-        self,
-        session: RealtimeSession,
-        *,
-        asr: Any,
-        asr_queue: "asyncio.Queue",
-        buffered: bytes,
-        turn_id: int,
-    ) -> None:
-        """一段收束语音的定稿与入轮（后台收束任务中执行）。
-
-        只消费 _spawn_finalize 同步摘下的代际产物（ASR 会话/喂帧队列/音频/
-        轮次号）——执行期间到达的新语音帧属于新一代，与本轮零串扰。
-        """
-        speaker_task = asyncio.create_task(
-            self._speaker_facts(buffered, session.sample_rate))
-        try:
-            audio_ms = len(buffered) * 1000 // max(1, session.sample_rate * 2)
-            real_speech = audio_ms >= get_config_int("voice_min_utterance_ms", 300)
-            if real_speech:
-                # 转写中间态：定稿期间前端可区分「收听中」与「转写中」
-                await session.sink.send_event("rt_finalizing", {"turn_id": turn_id})
-            transcript = ""
-            segments: List[Dict[str, Any]] = []
-            if asr is not None:
+                events = await asyncio.wait_for(asyncio.shield(asr.task), timeout=20.0)
+            except TimeoutError:
+                asr.task.cancel()
+                events = []
+            transcript = " ".join(e.text.strip() for e in events)
+            segments = [segment for e in events for segment in e.segments]
+            if not transcript:
                 try:
-                    # commit 经本代喂帧队列保序（定稿必在全部已喂帧之后）；
-                    # 有界等待防 ASR 侧挂死
-                    loop = asyncio.get_running_loop()
-                    fut = loop.create_future()
-                    asr_queue.put_nowait((_ASR_COMMIT, fut))
-                    events = await asyncio.wait_for(fut, timeout=20.0)
-                except Exception as exc:
-                    log(f"流式 ASR 定稿失败（降级整段）: {exc}", "DEBUG", tag=_LOG_TAG)
-                    events = []
-                for event in events:
-                    if event.kind == "final":
-                        transcript = event.text
-                        segments = event.segments
-            if not transcript and buffered:
-                transcript, segments = await self._whole_transcribe(
-                    buffered, session.sample_rate)
+                    async with asyncio.timeout(20.0):
+                        transcript, segments = await self._whole_transcribe(buffered, asr.rate)
+                except TimeoutError:
+                    log("整段转写超时", "WARNING", tag=_LOG_TAG)
             transcript = transcript.strip()
             noise_only = bool(transcript) and _is_noise_transcript(transcript)
             if not transcript or noise_only:
@@ -766,11 +612,11 @@ class RealtimeEngine:
                         "DEBUG", tag=_LOG_TAG)
                 else:
                     log(f"语音轮定稿为空（丢弃）: turn={turn_id} audio_ms={audio_ms}",
-                        "WARNING" if real_speech else "DEBUG", tag=_LOG_TAG)
+                        "WARNING", tag=_LOG_TAG)
                 await session.sink.send_event("rt_final", {
                     "text": "", "turn_id": turn_id, "discarded": True,
                 })
-                if real_speech and not noise_only:
+                if not noise_only and session.turn_id == turn_id:
                     await session.sink.send_event("rt_error", {
                         "level": "info",
                         "message": "这段没听清，请再说一遍",
@@ -785,17 +631,11 @@ class RealtimeEngine:
                     "text": "", "turn_id": turn_id, "discarded": True,
                 })
                 return
-            if not real_speech:
-                # 低于最短有效语音时长：误触发丢弃（voice_min_utterance_ms 的
-                # 语义贯通到实时链路，点按误触与碎响短段不骚扰思维）
-                log(f"语音轮低于最短时长（丢弃）: turn={turn_id} "
-                    f"audio_ms={audio_ms} text={transcript[:20]!r}", "DEBUG", tag=_LOG_TAG)
-                await session.sink.send_event("rt_final", {
-                    "text": "", "turn_id": turn_id, "discarded": True,
-                })
-                return
-            # 说话人只读识别（仅有效语音轮；标注谁在说话，应对由 AI 决定）
-            facts = await speaker_task
+            # 声纹识别可降级，不能无限推迟已完成的转写。
+            try:
+                facts = await asyncio.wait_for(speaker_task, timeout=2.0)
+            except TimeoutError:
+                facts = None
             speaker = (facts or {}).get("briefing")
             # 流式 ASR 不带分段时合成单段（定稿文本即本段全部内容）——
             # 实时轮次不因提供方差异而中断音源库入库
@@ -814,7 +654,7 @@ class RealtimeEngine:
         finally:
             if not speaker_task.done():
                 speaker_task.cancel()
-            await self._close_asr(asr)
+            await asyncio.gather(speaker_task, return_exceptions=True)
 
     @staticmethod
     async def _broadcast_transcript(session: RealtimeSession, text: str, message_id: str) -> None:
@@ -844,19 +684,16 @@ class RealtimeEngine:
         仅做向量提取与匹配查询，建档/样本累积由 ingest 统一负责；
         无声纹提供者/库中无人/识别失败均降级为 None 字段（不阻塞语音轮）。
         """
-        from core.config import get_config_bool
         if not pcm:
             return None
         annotate = get_config_bool("realtime_speaker_annotate", True)
-        wav_path = ""
         try:
             from agent.audio import get_audio_store
             from agent.audio.channels import normalize_channel
             from agent.audio.matcher import match_vector
             from agent.audio.service import get_audio_service
 
-            wav_path = await _pcm_to_temp_wav(pcm, sample_rate, "rt_spk_")
-            vector = await get_audio_service().speaker_embed(wav_path)
+            vector = await get_audio_service().speaker_embed_pcm(pcm, sample_rate)
             if not vector:
                 return None
             if not annotate:
@@ -866,14 +703,6 @@ class RealtimeEngine:
         except Exception as exc:
             log(f"说话人识别失败（跳过标注）: {exc}", "DEBUG", tag=_LOG_TAG)
             return None
-        finally:
-            if wav_path:
-                from asyncio import to_thread
-                from os import unlink
-                try:
-                    await to_thread(unlink, wav_path)
-                except OSError:
-                    pass
         best = candidates[0] if candidates else None
         if not best or not best.get("matched"):
             return {"vector": vector, "briefing": {"name": "", "similarity": 0.0, "entity_scope": ""}}
@@ -933,26 +762,20 @@ class RealtimeEngine:
         self, pcm: bytes, sample_rate: int,
     ) -> tuple[str, List[Dict[str, Any]]]:
         """整段 ASR 兜底（无流式提供者时）：PCM → 临时 WAV → 整段转写。"""
-        import os
+        from agent.audio import get_audio_registry, get_audio_service
+        from agent.audio.pcm import temporary_wav
+        from agent.audio.providers import KIND_ASR
 
-        try:
-            wav_path = await _pcm_to_temp_wav(pcm, sample_rate, "rt_asr_")
-        except Exception as exc:
-            log(f"整段 ASR 临时文件失败: {exc}", "DEBUG", tag=_LOG_TAG)
+        if not get_audio_registry().list(KIND_ASR):
             return "", []
         try:
-            from agent.audio import get_audio_service
-            segments = await get_audio_service().transcribe(wav_path)
+            async with temporary_wav(pcm, sample_rate) as wav_path:
+                segments = await get_audio_service().transcribe(wav_path)
             text = " ".join(s["text"].strip() for s in segments if s["text"].strip())
             return text, segments
         except Exception as exc:
-            log(f"整段 ASR 失败: {exc}", "DEBUG", tag=_LOG_TAG)
+            log(f"整段 ASR 失败: {type(exc).__name__}", "DEBUG", tag=_LOG_TAG)
             return "", []
-        finally:
-            try:
-                os.unlink(wav_path)
-            except OSError:
-                pass
 
     # ------------------------------------------------------------------
     # 用户轮次（统一入口进思维 + TTS 回复）
@@ -978,17 +801,21 @@ class RealtimeEngine:
         turn_id 为定稿摘轮时的轮次号（0 = 读会话当前轮次）。
         """
         turn_id = turn_id or session.turn_id
-        await session.set_state(SessionState.THINKING)
         scope = self._scope_of(session)
-        self._cancel_settle_fallback(scope)
+        message_id = uuid4().hex[:16]
+        session.voice_inputs.append(message_id)
         pending: Dict[str, Any] = {
-            "session": session, "turn_id": turn_id,
+            "session": session, "turn_id": turn_id, "message_id": message_id,
             "mind_turn": None, "settled_turn": None, "superseded": False,
             "streamed_text": "",
         }
-        self._pending[scope] = pending
+        # 早一段的定稿仍按原序进思维，不能把正在说下一句的会话改回思考态。
+        if turn_id >= session.turn_id:
+            session.turn_id = turn_id
+            self._cancel_settle_fallback(scope)
+            self._pending[scope] = pending
+            await session.set_state(SessionState.THINKING)
         delivery = session.delivery
-        message_id = uuid4().hex[:16]
         await self._broadcast_transcript(session, transcript, message_id)
         content = transcript
         if speaker:
@@ -1096,7 +923,7 @@ class RealtimeEngine:
         session = self.session_for_scope(scope)
         if session is None or session.closed or not text.strip():
             return {"spoken": False, "reason": "no-session"}
-        if session.detector.in_speech:
+        if session.receiving_voice:
             return {"spoken": False, "reason": "user-speaking"}
 
         from agent.tts import realtime_voice
@@ -1114,7 +941,7 @@ class RealtimeEngine:
                         "DEBUG", tag=_LOG_TAG)
                     return {"spoken": False, "reason": "reply-stream"}
         turn_id = session.turn_id
-        appending = session.lane.active is not None or session.playback.pending_finals > 0
+        appending = session.lane.active is not None or not session.playback.empty or session.receipt is not None
         if session.state is not SessionState.SPEAKING:
             await session.set_state(SessionState.SPEAKING)
         session.last_say_error = ""
@@ -1164,24 +991,43 @@ class RealtimeEngine:
         except Exception as exc:
             log(f"语音播出回执广播失败: {exc}", "DEBUG", tag=_LOG_TAG)
 
-    async def _on_delta(self, payload: Dict[str, Any]) -> None:
-        scope = str(payload.get("scope", ""))
+    def _reply_for(self, scope: str, payload: Dict[str, Any]) -> Dict[str, Any] | None:
+        """识别同一通话中已被取代的语音输入，文字与工具续写仍按当前会话处理。"""
         pending = self._pending.get(scope)
         if not pending or pending.get("superseded"):
+            return None
+        session: RealtimeSession = pending["session"]
+        if session.closed or session.turn_id != pending["turn_id"]:
+            return None
+        origin = payload.get("message_id")
+        if origin and origin != pending["message_id"] and origin in session.voice_inputs:
+            return None
+        return pending
+
+    async def _on_delta(self, payload: Dict[str, Any]) -> None:
+        scope = str(payload.get("scope", ""))
+        pending = self._reply_for(scope, payload)
+        if pending is None:
+            return
+        session: RealtimeSession = pending["session"]
+        mind_turn = payload.get("turn_id")
+        settled_turn = pending.get("settled_turn")
+        if settled_turn and mind_turn == settled_turn:
             return
         if payload.get("reset"):
-            # 流式失败回退重试：已下发增量作废、全量文本随后重发，
-            # 已播文本累积同步清空（与同文去重的比较基准保持一致）
-            pending["streamed_text"] = ""
+            if pending["mind_turn"] == mind_turn and session.tts_pipeline is not None:
+                self._cancel_settle_fallback(scope)
+                session.tts_pipeline.cancel()
+                session.tts_pipeline = None
+                session.cancel_playback()
+                session.lane.discard_reply()
+                pending.update(mind_turn=None, settled_turn=None, streamed_text="")
+                if session.lane.active is None:
+                    await session.set_state(SessionState.THINKING)
             return
         delta = str(payload.get("delta", ""))
         if not delta or payload.get("reasoning"):
             return
-        session: RealtimeSession = pending["session"]
-        if session.closed:
-            return
-        mind_turn = payload.get("turn_id")
-        settled_turn = pending.get("settled_turn")
         self._cancel_settle_fallback(scope)
         if pending["mind_turn"] is None or (settled_turn and mind_turn != settled_turn):
             # 首增量，或上一回复结算后的新一轮增量（连续语音轮的回复依次到达）：
@@ -1209,7 +1055,7 @@ class RealtimeEngine:
                 "DEBUG", tag=_LOG_TAG)
             if active is not None and active.priority > PRIORITY_REPLY:
                 # 抢占了在播主动播报：未播音频不再排空，回复即时开声
-                session.playback.drop_pending()
+                session.cancel_playback()
             await session.set_state(SessionState.SPEAKING)
         elif pending["mind_turn"] != mind_turn:
             # 新一轮思维轮（如工具调用后的续写）：并入同一语音回复流
@@ -1226,12 +1072,10 @@ class RealtimeEngine:
         兜底结算。pending 不弹出——连续语音轮的新增量可重开语音流。
         """
         scope = str(payload.get("scope", ""))
-        pending = self._pending.get(scope)
-        if not pending or pending.get("superseded"):
+        pending = self._reply_for(scope, payload)
+        if pending is None:
             return
         session: RealtimeSession = pending["session"]
-        if session.closed:
-            return
         if payload.get("error"):
             await session.sink.send_event("rt_error", {
                 "level": "warn", "message": "这轮回复出错了，可以再说一次",
@@ -1296,7 +1140,7 @@ class RealtimeEngine:
         def _finish() -> None:
             """作为活动单元入队收束帧（被取代时车道拒绝，no-op）。"""
             session.lane.finish(
-                u, push_final=lambda ut: session.playback.finish(ut.turn_id))
+                u, push_final=lambda ut: session.playback.finish(ut.turn_id, ut))
 
         try:
             async for rate, chunk in pipeline.stream():
@@ -1304,9 +1148,12 @@ class RealtimeEngine:
                         or not session.lane.is_active(u):
                     pipeline.cancel()
                     return
-                u.produced += 1
-                session.playback.push(PlaybackFrame(
-                    pcm=chunk, sample_rate=rate, turn_id=u.turn_id))
+                if chunk:
+                    await session.playback.write(chunk, rate, u)
+                    u.produced += 1
+            if pipeline.incomplete:
+                u.incomplete = True
+                session.last_say_error = "语音合成未完整输出"
             if u.produced == 0:
                 if not session.closed:
                     session.last_say_error = "全部 TTS 提供者不可用"
@@ -1328,6 +1175,7 @@ class RealtimeEngine:
             raise
         except Exception as exc:
             log(f"TTS 管线异常: {exc}", "WARNING", tag=_LOG_TAG)
+            u.incomplete = True
             # 已产出部分照常收束（音频完整结束），零产出按空收束规则
             if not session.closed and session.lane.is_active(u) \
                     and (u.produced > 0 or session.playback.pending_finals == 0):

@@ -8,8 +8,6 @@ Token 开销为最新未读提示中约 10 个来源 token，原音和转写按�
 from __future__ import annotations
 
 import asyncio
-import os
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -17,7 +15,7 @@ from typing import Any
 from agent.audio import get_audio_service, get_audio_store
 from agent.audio.channels import CAPTURE_SOURCES
 from agent.audio.ingest import is_noise_text
-from agent.audio.pcm import write_wav
+from agent.audio.pcm import temporary_wav
 from agent.audio.schemas import IngestPayload, SegmentIn
 from core.async_helper import finish_owned
 from core.audio_frames import AUDIO_FRAME_HEADER_SIZE, AudioFrameError, decode_audio_frame
@@ -66,9 +64,7 @@ async def analyze_capture(payload: bytes, source: str, started_ms: int, keep: bo
         return empty
 
     service = get_audio_service()
-    with tempfile.TemporaryDirectory(prefix="anelf_capture_") as tmp:
-        wav = os.path.join(tmp, "capture.wav")
-        await finish_owned(asyncio.create_task(asyncio.to_thread(write_wav, wav, pcm, _RATE)))
+    async with temporary_wav(pcm, _RATE) as wav:
         async with asyncio.timeout(90):
             raw = await service.transcribe(wav, source_time=str(start))
 

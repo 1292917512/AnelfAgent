@@ -29,14 +29,13 @@ class FakeWs:
     async def send(self, data: str) -> None:
         self.sent.append(json.loads(data))
 
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self) -> str:
-        try:
-            return self._incoming.get_nowait()
-        except asyncio.QueueEmpty:
-            raise StopAsyncIteration from None
+    async def recv(self) -> str:
+        if not hasattr(self, "_ready"):
+            self._ready = True
+            if "setup" in self.sent[0]:
+                return '{"setupComplete": {}}'
+            return '{"type":"session.updated"}'
+        return await self._incoming.get()
 
     async def close(self) -> None:
         self.closed = True
@@ -60,6 +59,27 @@ async def _collect(client, count: int):
 
 
 class TestOpenAiRealtime:
+    async def test_cancelled_turn_does_not_finish_new_playback(self) -> None:
+        ws = FakeWs([
+            {"type": "response.created"},
+            {"type": "input_audio_buffer.speech_started"},
+            {"type": "response.output_audio.delta", "delta": "AQI="},
+            {"type": "response.done", "response": {"status": "cancelled"}},
+            {"type": "response.created"},
+            {"type": "response.output_audio_transcript.delta", "delta": "收到"},
+            {"type": "response.output_audio_transcript.delta", "delta": "了"},
+            {"type": "response.output_audio.delta", "delta": "AwQ="},
+            {"type": "response.done", "response": {"status": "completed"}},
+        ])
+        client = OpenAiRealtimeClient(api_key="sk-test", ws_factory=_factory(ws))
+        await client.connect()
+        events = await _collect(client, 5)
+        assert [event.kind for event in events] == [
+            "speech_started", "transcript", "transcript", "audio", "turn_complete",
+        ]
+        assert events[2].text == "收到了" and events[3].pcm == bytes([3, 4])
+        assert len(ws.sent) == 1
+
     async def test_connect_sends_session_update(self) -> None:
         ws = FakeWs([])
         client = OpenAiRealtimeClient(
@@ -71,7 +91,13 @@ class TestOpenAiRealtime:
         assert ws.kwargs["proxy"] is None
         update = ws.sent[0]
         assert update["type"] == "session.update"
-        assert update["session"]["input_audio_format"] == "pcm16"
+        assert "OpenAI-Beta" not in ws.kwargs["additional_headers"]
+        assert update["session"]["type"] == "realtime"
+        assert update["session"]["output_modalities"] == ["audio"]
+        assert update["session"]["audio"]["input"]["format"] == {"type": "audio/pcm", "rate": 24000}
+        await client.update_mode(manual=True)
+        assert ws.sent[-2]["type"] == "input_audio_buffer.clear"
+        assert ws.sent[-1]["session"]["audio"]["input"]["turn_detection"] is None
 
     async def test_send_audio_appends_base64(self) -> None:
         ws = FakeWs([])
@@ -89,21 +115,24 @@ class TestOpenAiRealtime:
              "delta": base64.b64encode(pcm).decode()},
             {"type": "conversation.item.input_audio_transcription.completed",
              "transcript": "你好"},
-            {"type": "input_audio_buffer.speech_started"},
             {"type": "response.done"},
+            {"type": "input_audio_buffer.speech_started"},
         ])
         client = OpenAiRealtimeClient(api_key="sk-test", ws_factory=_factory(ws))
         await client.connect()
         events = await _collect(client, 4)
         assert events[0].kind == "audio" and events[0].pcm == pcm
         assert events[1].kind == "transcript" and events[1].role == "user"
-        assert events[2].kind == "speech_started"
-        assert events[3].kind == "turn_complete"
+        assert events[2].kind == "turn_complete"
+        assert events[3].kind == "speech_started"
 
     async def test_interrupt_sends_cancel(self) -> None:
         ws = FakeWs([])
         client = OpenAiRealtimeClient(api_key="sk-test", ws_factory=_factory(ws))
         await client.connect()
+        await client.interrupt()
+        assert ws.sent[-1]["type"] == "session.update"
+        await client.end_input()
         await client.interrupt()
         assert ws.sent[-1]["type"] == "response.cancel"
 
@@ -121,15 +150,15 @@ class TestGeminiLive:
         assert "key=gm-test" in ws.url
         assert ws.kwargs["proxy"] is None
         setup = ws.sent[0]["setup"]
-        assert setup["generation_config"]["response_modalities"] == ["AUDIO"]
+        assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
 
     async def test_send_audio_media_chunk(self) -> None:
         ws = FakeWs([])
         client = GeminiLiveClient(api_key="gm-test", ws_factory=_factory(ws))
         await client.connect()
         await client.send_audio(b"\x01\x02" * 100)
-        chunk = ws.sent[-1]["realtime_input"]["media_chunks"][0]
-        assert chunk["mime_type"] == "audio/pcm;rate=16000"
+        chunk = ws.sent[-1]["realtimeInput"]["audio"]
+        assert chunk["mimeType"] == "audio/pcm;rate=16000"
         assert base64.b64decode(chunk["data"]) == b"\x01\x02" * 100
 
     async def test_event_dispatch(self) -> None:
@@ -148,7 +177,7 @@ class TestGeminiLive:
         assert events[0].kind == "audio" and events[0].pcm == pcm
         assert events[1].kind == "transcript" and events[1].role == "user"
         assert events[2].kind == "speech_started"
-        assert events[3].kind == "turn_complete"
+        assert events[3].kind == "transcript" and events[3].text == "你好" and events[3].final
 
 
 class TestQwenRealtime:
@@ -235,8 +264,8 @@ class TestQwenRealtime:
              "transcript": "你好"},
             {"type": "response.audio_transcript.done",
              "transcript": "你好，有什么可以帮你的吗？"},
-            {"type": "input_audio_buffer.speech_started"},
             {"type": "response.done"},
+            {"type": "input_audio_buffer.speech_started"},
         ])
         client = QwenRealtimeClient(api_key="sk-test", ws_factory=_factory(ws))
         await client.connect()
@@ -249,25 +278,26 @@ class TestQwenRealtime:
         assert events[2].text == "你好" and events[2].final
         assert events[3].kind == "transcript" and events[3].role == "assistant"
         assert events[3].final
-        assert events[4].kind == "speech_started"
-        assert events[5].kind == "turn_complete"
+        assert events[4].kind == "turn_complete"
+        assert events[5].kind == "speech_started"
 
-    async def test_client_error_dropped_server_error_fatal(self) -> None:
+    async def test_cancel_race_is_benign_but_configuration_errors_are_visible(self) -> None:
         ws = FakeWs([
-            {"type": "error", "error": {
-                "type": "invalid_request_error", "message": "状态不允许"}},
-            {"type": "error", "error": {
-                "type": "server_error", "message": "LLM 连接失败"}},
+            {"type": "error", "error": {"code": "response_cancel_not_active"}},
+            {"type": "error", "error": {"type": "invalid_request_error", "message": "private"}},
         ])
         client = QwenRealtimeClient(api_key="sk-test", ws_factory=_factory(ws))
         await client.connect()
         events = await _collect(client, 1)
-        assert events[0].kind == "error" and "LLM" in events[0].message
+        assert events[0].kind == "error" and "private" not in events[0].message
 
     async def test_interrupt_sends_cancel(self) -> None:
         ws = FakeWs([])
         client = QwenRealtimeClient(api_key="sk-test", ws_factory=_factory(ws))
         await client.connect()
+        await client.interrupt()
+        assert ws.sent[-1]["type"] == "session.update"
+        await client.end_input()
         await client.interrupt()
         assert ws.sent[-1]["type"] == "response.cancel"
 

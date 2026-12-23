@@ -157,6 +157,8 @@ class TestOfferLatest:
         q: asyncio.Queue[dict] = asyncio.Queue(maxsize=2)
         q.put_nowait({"event": "rt_state", "state": "listening"})
         q.put_nowait({"event": "rt_final", "text": "旧"})
+        realtime_hub.offer_latest(q, {"__audio__": True, "pcm": b"late"}, self._droppable)
+        realtime_hub.offer_latest(q, {"event": "rt_partial", "text": "字幕"}, self._droppable)
         realtime_hub.offer_latest(
             q, {"event": "rt_final", "text": "新"}, self._droppable)
         assert q.get_nowait()["text"] == "旧"

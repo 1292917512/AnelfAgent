@@ -77,6 +77,23 @@ class TestDenoise:
             out += pre.feed(pcm[i:i + 1920])
         # 输出 = 输入 - 内部滞留（≤ 一个帧长）
         assert 0 <= len(pcm) - len(out) <= 2 * pre._stft.frame_size
+        assert len(out + pre.flush()) == len(pcm)
+        assert pre.flush() == b""
+
+    @pytest.mark.parametrize("sample_count", [1, 79, 256, 771, 6209])
+    def test_stream_boundaries_preserve_samples_and_headroom(self, sample_count: int) -> None:
+        samples = 0.23 * np.sin(2 * np.pi * 220 * np.arange(sample_count) / RATE)
+        samples[0], samples[-1] = 0.56, -0.56
+        pcm = to_pcm(samples)
+        output = []
+        for size in (160, 1920, len(pcm)):
+            pre = PcmPreprocessor(RATE)
+            data = b"".join(pre.feed(pcm[i:i + size]) for i in range(0, len(pcm), size))
+            output.append(data + pre.flush())
+        assert output[0] == output[1] == output[2]
+        waveform = np.frombuffer(output[0], dtype="<i2")
+        assert waveform.size == sample_count
+        assert abs(int(waveform[0])) > 12000 and abs(int(waveform[-1])) > 12000
 
 
 class TestAgcAndLimiter:

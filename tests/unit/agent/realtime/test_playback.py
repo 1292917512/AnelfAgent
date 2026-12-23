@@ -57,6 +57,9 @@ class TestPcmResampler:
         expected = PcmResampler(src, dst).feed(data)
         rs = PcmResampler(src, dst)
         assert b"".join(rs.feed(data[i:i + 2]) for i in range(0, len(data), 2)) == expected
+        assert len(expected + rs.flush()) == 2 * math.ceil(len(data) // 2 * dst / src)
+        assert rs.flush() == b""
+        assert rs.feed(data) == expected
 
     def test_empty_feed(self) -> None:
         rs = PcmResampler(16000, 48000)
@@ -97,6 +100,26 @@ class TestPlaybackQueue:
         q.clear()
         assert await q.read() is None
         assert q.generation == 1
+
+    async def test_overflow_keeps_existing_end_and_interrupt(self) -> None:
+        q = PlaybackQueue()
+        q.clear()
+        q.finish(2)
+        for i in range(q._MAX_FRAMES + 10):
+            q.push(PlaybackFrame(bytes([i]), 48000))
+        assert await q.read() is None
+        end = await q.read()
+        assert end is not None and end.final and end.turn_id == 2
+        assert q.pending_finals == 0
+        q.clear()
+        for i in range(q._MAX_FRAMES + 3):
+            q.finish(i)
+        q.push(PlaybackFrame(b"x", 48000))
+        assert await q.read() is None
+        assert q.pending_finals == q._MAX_FRAMES - 1
+        while not q.empty:
+            assert (await q.read()).final
+        assert q.pending_finals == 0
 
     async def test_drop_pending_discards_frames_without_sentinel(self) -> None:
         """抢占清场：待播帧与收束帧全部丢弃，不放打断哨兵、不动 generation。"""

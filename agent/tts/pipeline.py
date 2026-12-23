@@ -36,6 +36,7 @@ class TtsPipeline:
         self._sentences: asyncio.Queue[Optional[str]] = asyncio.Queue()
         self._tasks: set[asyncio.Task[TtsStream | None]] = set()
         self._cancelled = False
+        self.incomplete = False
 
     def feed(self, delta: str) -> None:
         """推入 LLM 增量文本（经朗读清洗 + 断句入队）。"""
@@ -103,7 +104,8 @@ class TtsPipeline:
                     if self.is_cancelled():
                         break
                     if chain is None:
-                        chain = await get_tts_registry().available_chain()
+                        async with asyncio.timeout(timeout):
+                            chain = await get_tts_registry().available_chain()
                     task = asyncio.create_task(self._prepare(sentence, chain, timeout), name="tts.sentence")
                     self._tasks.add(task)
                     pending.put_nowait(task)
@@ -122,14 +124,22 @@ class TtsPipeline:
                         return
                     raise
                 self._tasks.discard(task)
-                if stream is not None:
+                if stream is None:
+                    self.incomplete = True
+                else:
                     async with aclosing(stream):
                         try:
-                            async for chunk in stream.chunks:
+                            while True:
+                                # 超时只统计等待提供者的时间，排播背压不占合成预算。
+                                async with asyncio.timeout(timeout):
+                                    chunk = await anext(stream.chunks, None)
+                                if chunk is None:
+                                    break
                                 if self.is_cancelled():
                                     return
                                 yield stream.sample_rate, chunk
                         except Exception as exc:
+                            self.incomplete = True
                             log(f"句子播放中断，继续下一句: {exc}", "WARNING", tag=_LOG_TAG)
                 slots.release()
             await producer

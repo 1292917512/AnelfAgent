@@ -53,13 +53,13 @@ class TestIngestWiring:
         """流式 ASR 无分段时合成单段入库；分段缺向量时用轮级声纹回填。"""
         from agent.audio import service as audio_service_mod
 
-        async def _embed(self, path: str):
+        async def _embed(self, pcm: bytes, sample_rate: int):
             return [0.1, 0.2, 0.3]
 
         async def _match(store, vector, channel=""):
             return []
 
-        monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed", _embed)
+        monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed_pcm", _embed)
         monkeypatch.setattr("agent.audio.matcher.match_vector", _match)
 
         engine = RealtimeEngine()

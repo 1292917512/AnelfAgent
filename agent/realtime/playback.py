@@ -1,103 +1,114 @@
-"""播放链 — 重采样与分帧、有序播放队列、打断清空。
-
-两个部件：
-- PcmResampler：PCM16 流式重采样（任意源率 → 播放率，默认 24k→48k）。
-  跨块边界连续：块尾未取样的输入尾部与分数相位留在实例里，下一块
-  接着上块的最后位置继续——整流听感等同一次性重采样，无块间咔哒声。
-  线性插值（语音带宽下质量足够，零依赖纯 numpy 向量实现）。
-- PlaybackQueue：单会话有序播放队列。TTS 块经重采样后按合成块的天然
-  边界入队（帧时长随块，不设上限——编码与播放端均无时长约束），
-  WS 写任务逐帧取出下发；打断（barge-in）时 clear() 清空待发帧
-  并放置打断哨兵——读侧立即跳到下一轮的音频，听感"立刻闭嘴"。
-
-帧对协议：audio_chunk（数据帧，可丢弃类——队列满时丢最旧保最新）与
-audio_done（收束帧，必达——标记一轮音频自然结束或被打断）。
-"""
+"""单会话播放队列与客户端播完回执。音频按时长分块，打断和收束优先于数据帧。"""
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
-from typing import Optional
+from collections import deque
+from dataclasses import dataclass, field
+from uuid import uuid4
 
 from agent.audio.pcm import PcmResampler as PcmResampler
+from agent.realtime.arbiter import Utterance
+from core.audio_frames import MAX_FRAME_DURATION_MS
+
+
+@dataclass(slots=True)
+class PlaybackReceipt:
+    """一次收束只对应一个连接上的一段声音，回执须匹配编号和实际播放样本数。"""
+
+    turn_id: int
+    samples: int
+    key: str = field(default_factory=lambda: uuid4().hex)
+    result: asyncio.Future[bool] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
+
+    def receive(self, turn_id: int, key: str, samples: int) -> bool:
+        if self.result.done() or key != self.key or turn_id != self.turn_id:
+            return False
+        self.result.set_result(self.samples == samples)
+        return True
 
 
 @dataclass(slots=True)
 class PlaybackFrame:
-    """一帧待播放音频（audio_chunk/audio_done 帧对的载荷）。"""
+    """一帧音频或收束标记，保留归属单元以跟踪缺帧和确认。"""
 
     pcm: bytes
     sample_rate: int
     turn_id: int = 0
     final: bool = False
-    """audio_done 语义：该轮音频的自然收束帧（打断不走这里，走 clear）。"""
+    unit: Utterance | None = None
 
 
 class PlaybackQueue:
-    """单会话有序播放队列（有界，满时丢最旧音频帧保最新）。"""
+    """单写端有界队列。合成端可等待空位，实时通道满时先舍弃旧音频。"""
 
-    _MAX_FRAMES = 100  # 100 × 120ms ≈ 12s 缓冲上限
+    _MAX_FRAMES = 100  # 100 × 120 ms
 
     def __init__(self) -> None:
-        self._queue: asyncio.Queue[Optional[PlaybackFrame]] = asyncio.Queue(
-            maxsize=self._MAX_FRAMES)
+        self._queue: deque[PlaybackFrame | None] = deque()
+        self._ready = asyncio.Event()
+        self._space = asyncio.Event()
         self._generation = 0
         self._pending_finals = 0
-        """已入队未被写任务消费的收束帧数——"队列是否还有待排空收尾"的判据。"""
+
+    async def write(self, pcm: bytes, rate: int, unit: Utterance) -> None:
+        """TTS 大块拆帧。队列满时给下行写任务让出执行权，避免挤掉同一段的前半句。"""
+        step = rate * MAX_FRAME_DURATION_MS // 1000 * 2
+        if step <= 0 or len(pcm) % 2:
+            raise ValueError("无效的 TTS 音频格式")
+        generation = self._generation
+        for start in range(0, len(pcm), step):
+            while len(self._queue) >= self._MAX_FRAMES:
+                self._space.clear()
+                await self._space.wait()
+            if generation != self._generation or unit.superseded:
+                return
+            self.push(PlaybackFrame(pcm[start:start + step], rate, unit.turn_id, unit=unit))
 
     def push(self, frame: PlaybackFrame) -> None:
-        """入队一帧；满时丢最旧音频帧（final 帧永远不被挤掉）。"""
-        while True:
-            try:
-                self._queue.put_nowait(frame)
-                return
-            except asyncio.QueueFull:
-                try:
-                    self._queue.get_nowait()  # 丢最旧（音频延迟比丢帧更伤体验）
-                except asyncio.QueueEmpty:
-                    pass
+        """即时帧不阻塞。收束密集时保留打断信号，按实际出入队维护收束计数。"""
+        if len(self._queue) >= self._MAX_FRAMES:
+            for i, old in enumerate(self._queue):
+                if old is not None and not old.final:
+                    if old.unit is not None:
+                        old.unit.incomplete = True
+                    del self._queue[i]
+                    break
+            else:
+                if not frame.final:
+                    if frame.unit is not None:
+                        frame.unit.incomplete = True
+                    return
+                # 队列仅剩收束事件（至多一个打断，始终在队首）。
+                del self._queue[1 if self._queue[0] is None else 0]
+                self._pending_finals -= 1
+        self._pending_finals += int(frame.final)
+        self._queue.append(frame)
+        self._ready.set()
 
-    def finish(self, turn_id: int) -> None:
-        """放置该轮的自然收束帧（audio_done）。"""
-        self._pending_finals += 1
-        self.push(PlaybackFrame(pcm=b"", sample_rate=0, turn_id=turn_id, final=True))
+    def finish(self, turn_id: int, unit: Utterance | None = None) -> None:
+        self.push(PlaybackFrame(b"", 0, turn_id, final=True, unit=unit))
 
     def clear(self) -> None:
-        """打断清空：丢弃全部待发帧并放置打断哨兵（读侧立即收到 None）。"""
+        """中止当前播放并让下行写任务发出 interrupted 收束。"""
+        self.drop_pending()
         self._generation += 1
-        self._pending_finals = 0
-        while not self._queue.empty():
-            try:
-                self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-        try:
-            self._queue.put_nowait(None)
-        except asyncio.QueueFull:
-            pass
+        self._queue.append(None)
+        self._ready.set()
 
     def drop_pending(self) -> None:
-        """抢占清场：丢弃全部待发帧（含收束帧，不放打断哨兵）。
+        self._queue.clear()
+        self._pending_finals = 0
+        self._space.set()
 
-        回复抢占主动播报时调用——被取代单元的未播音频不再排空，
-        新音频紧接当前已下发帧直落，回复即时开声。
-        """
-        dropped_finals = 0
-        while True:
-            try:
-                frame = self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            if frame is not None and frame.final:
-                dropped_finals += 1
-        self._pending_finals = max(0, self._pending_finals - dropped_finals)
-
-    async def read(self) -> Optional[PlaybackFrame]:
-        """读下一帧；None = 打断哨兵（调用方发 interrupted 收束）。"""
-        frame = await self._queue.get()
+    async def read(self) -> PlaybackFrame | None:
+        while not self._queue:
+            self._ready.clear()
+            await self._ready.wait()
+        frame = self._queue.popleft()
         if frame is not None and frame.final:
-            self._pending_finals = max(0, self._pending_finals - 1)
+            self._pending_finals -= 1
+        self._space.set()
         return frame
 
     @property
@@ -107,3 +118,7 @@ class PlaybackQueue:
     @property
     def pending_finals(self) -> int:
         return self._pending_finals
+
+    @property
+    def empty(self) -> bool:
+        return not self._queue

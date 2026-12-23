@@ -18,11 +18,9 @@ import base64
 from typing import Any, Dict, List, Optional
 
 from core.config import ConfigManager
-from core.log import log
+from entities._sdk import AsrEvent
 
 from . import sdk
-
-_LOG_TAG = "百炼"
 
 # 多模态生成端点（音频 data URI 内联，与 agent.llm 的 DashScope ASR 适配器同协议）
 _MULTIMODAL_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
@@ -194,49 +192,36 @@ class _DashScopeStreamSession:
         await sdk.run_sync(self._recognition.start)
         self._started = True
 
-    async def accept_pcm(self, pcm: bytes, sample_rate: int) -> List[Any]:
-        from entities._sdk import AsrEvent
-
-        if self._finished or not pcm:
-            return []
-        await self._ensure_started()
-        # SDK 的 WS 发送为短阻塞（~100ms 帧量级），线程化避免拖事件循环
-        await sdk.run_sync(self._recognition.send_audio_frame, pcm)
+    def _drain(self) -> List[AsrEvent]:
         events: List[AsrEvent] = []
         queue = self._queue
         while queue is not None and not queue.empty():
             kind, text = queue.get_nowait()
-            if kind == "final":
-                events.append(AsrEvent(kind="final", text=text))
-            elif kind == "partial":
-                events.append(AsrEvent(kind="partial", text=text))
-            elif kind == "error":
-                log(f"百炼流式识别错误: {text}", "WARNING", tag=_LOG_TAG)
+            if kind == "error":
+                raise RuntimeError("百炼流式识别失败")
+            if kind in ("partial", "final") and text:
+                events.append(AsrEvent(kind=kind, text=text))
         return events
 
-    async def close(self) -> List[Any]:
-        from entities._sdk import AsrEvent
+    async def accept_pcm(self, pcm: bytes, sample_rate: int) -> List[AsrEvent]:
+        if self._finished or not pcm:
+            return []
+        await self._ensure_started()
+        await sdk.run_sync(self._recognition.send_audio_frame, pcm)
+        return self._drain()
 
+    async def commit(self) -> List[AsrEvent]:
+        """等待 SDK 停止并收齐回调线程发出的末批分句。"""
         if self._finished:
             return []
         self._finished = True
-        events: List[AsrEvent] = []
         if self._recognition is not None and self._started:
-            try:
-                await sdk.run_sync(self._recognition.stop)
-            except Exception as exc:
-                log(f"百炼流式识别收尾异常: {exc}", "DEBUG", tag=_LOG_TAG)
-        # stop 触发的尾批 final 事件入队后再收
-        queue = self._queue
-        if queue is not None:
+            await sdk.run_sync(self._recognition.stop)
             await asyncio.sleep(0)
-            for _ in range(60):
-                if queue.empty():
-                    break
-                kind, text = queue.get_nowait()
-                if kind == "final" and text:
-                    events.append(AsrEvent(kind="final", text=text))
-        return events
+        return self._drain()
+
+    async def close(self) -> List[AsrEvent]:
+        return await self.commit()
 
 
 class DashScopeStreamAsrProvider:

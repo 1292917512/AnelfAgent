@@ -29,11 +29,12 @@ class PcmCapture extends AudioWorkletProcessor {
     if (!Number.isInteger(this.rate) || this.rate < 8000 || this.rate > 48000) throw new RangeError("Invalid PCM rate");
     this.samplesPerFrame = Math.round(this.rate * 0.06);
     this.frame = startFrame(this.rate, this.samplesPerFrame);
-    this.port.onmessage = ({ data }: MessageEvent<"flush" | { enabled: boolean; generation: number }>) => {
-      if (data === "flush") {
+    this.port.onmessage = ({ data }: MessageEvent<{ flush: number } | { enabled: boolean; generation: number }>) => {
+      if ("flush" in data) {
+        if (data.flush !== this.generation) return;
         this.enabled = false;
         if (this.count) this.sendFrame();
-        this.port.postMessage("flushed");
+        this.port.postMessage({ flushed: this.generation });
         return;
       }
       this.enabled = data.enabled;

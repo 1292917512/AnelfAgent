@@ -45,6 +45,68 @@ test("hanging up while waiting for input stops a late track without connecting",
   await expect(page.getByTitle("Start realtime voice call (this chat)")).toBeVisible();
 });
 
+test("playback reports the sample count and never acknowledges interrupted audio", async ({ page }) => {
+  const receipts: { playback_id: string; turn_id: number; samples: number }[] = [];
+  let negotiated = false;
+  const silence = Buffer.alloc(8 + 2 * 1920);
+  silence.write("NEKO");
+  silence.writeUInt32LE(16000, 4);
+  await page.routeWebSocket("**/api/chat/ws**", (socket) => {
+    socket.onMessage((raw) => {
+      if (typeof raw !== "string") return;
+      const command = JSON.parse(raw);
+      if (command.action === "voice_start") {
+        negotiated = command.playback_ack;
+        socket.send(JSON.stringify({ type: "voice_ack", active: true }));
+        socket.send(silence);
+        socket.send(JSON.stringify({ type: "audio_done", turn_id: 1, playback_id: "cancel" }));
+        socket.send(JSON.stringify({ type: "audio_done", turn_id: 1, interrupted: true }));
+        socket.send(silence);
+        socket.send(silence);
+        socket.send(JSON.stringify({ type: "audio_done", turn_id: 2, playback_id: "current" }));
+      } else if (command.action === "voice_play_end") {
+        receipts.push(command);
+      }
+    });
+  });
+  await openCall(page);
+  await expect.poll(() => receipts).toEqual([
+    { action: "voice_play_end", turn_id: 2, playback_id: "current", samples: 3840 },
+  ]);
+  expect(negotiated).toBe(true);
+  await page.getByTitle("Hang up").click();
+  await expect.poll(() => tracks(page)).toEqual(["ended"]);
+});
+
+test("keyboard PTT stops on focus loss and stops sending microphone frames", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("realtime_call_mode", "ptt"));
+  let pressed = false;
+  let frames = 0;
+  let leaks = 0;
+  await page.routeWebSocket("**/api/chat/ws**", (socket) => {
+    socket.onMessage((raw) => {
+      if (typeof raw !== "string") {
+        if (!pressed) leaks++;
+        frames++;
+        return;
+      }
+      const command = JSON.parse(raw);
+      if (command.action === "voice_start") socket.send(JSON.stringify({ type: "voice_ack", active: true }));
+      if (command.action === "ptt_state") pressed = command.active;
+    });
+  });
+  await openCall(page);
+  await page.getByRole("button", { name: "Hold to talk" }).focus();
+  await page.keyboard.down("Space");
+  await expect.poll(() => frames).toBeGreaterThan(1);
+  await page.getByRole("button", { name: "PTT", exact: true }).focus();
+  await expect.poll(() => pressed).toBe(false);
+  await page.keyboard.up("Space");
+  await expect.poll(() => page.evaluate(() => window.testVoiceTracks[0]?.enabled)).toBe(false);
+  await page.getByTitle("Hang up").click();
+  expect(leaks).toBe(0);
+});
+
 test("a dropped call resumes once with the same microphone and valid PCM frames", async ({ page }) => {
   const starts: number[] = [];
   const frames: Buffer[] = [];

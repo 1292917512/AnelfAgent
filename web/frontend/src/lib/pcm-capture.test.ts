@@ -14,8 +14,8 @@ it.each([16000, 44100, 48000])("converts %i Hz blocks to exact 60 ms voice frame
   let processor: Processor | undefined;
   vi.stubGlobal("sampleRate", rate);
   vi.stubGlobal("AudioWorkletProcessor", class {
-    port = { postMessage: (data: typeof frames[number] | "flushed") => {
-      if (data === "flushed") flushed = true;
+    port = { postMessage: (data: typeof frames[number] | { flushed: number }) => {
+      if ("flushed" in data) flushed = data.flushed === 3;
       else frames.push(data);
     } };
   });
@@ -44,7 +44,9 @@ it.each([16000, 44100, 48000])("converts %i Hz blocks to exact 60 ms voice frame
   processor.process([[input]]);
   processor.port.onmessage({ data: { enabled: true, generation: 3 } });
   processor.process([[new Float32Array(rate / 50).fill(-0.5)]]);
-  processor.port.onmessage({ data: "flush" });
+  processor.port.onmessage({ data: { flush: 1 } });
+  expect(flushed).toBe(false);
+  processor.port.onmessage({ data: { flush: 3 } });
   processor.process([[input]]);
   expect(flushed).toBe(true);
   expect(frames).toHaveLength(51);
@@ -108,7 +110,7 @@ it("releases a late permission grant and keeps the explicitly selected microphon
   cancel.abort();
   await pending;
   expect(getUserMedia).toHaveBeenCalledWith(expect.objectContaining({ audio: expect.objectContaining({
-    deviceId: { exact: "external-input" }, echoCancellation: true, noiseSuppression: true,
+    deviceId: { exact: "external-input" }, echoCancellation: true, noiseSuppression: false, autoGainControl: false,
   }) }));
   expect(track.stop).toHaveBeenCalledOnce();
 });

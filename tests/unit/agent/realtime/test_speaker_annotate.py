@@ -16,11 +16,11 @@ pytestmark = pytest.mark.usefixtures("clean_registries")
 def no_voiceprint(monkeypatch: pytest.MonkeyPatch):
     """声纹识别不可用（无提供者）：标注静默缺失，不阻塞语音轮。"""
 
-    async def _no_embed(self, path: str):
+    async def _no_embed(self, pcm: bytes, sample_rate: int):
         return None
 
     from agent.audio import service as audio_service_mod
-    monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed", _no_embed)
+    monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed_pcm", _no_embed)
 
 
 class TestSpeakerAnnotation:
@@ -28,7 +28,7 @@ class TestSpeakerAnnotation:
         """命中已知说话人：消息前缀 [语音 说话人:名 置信:x]。"""
         from agent.audio import service as audio_service_mod
 
-        async def _embed(self, path: str):
+        async def _embed(self, pcm: bytes, sample_rate: int):
             return [0.1, 0.2, 0.3]
 
         async def _match(store, vector, channel=""):
@@ -36,7 +36,7 @@ class TestSpeakerAnnotation:
                      "speaker_key": "spk_1", "similarity": 0.87,
                      "entity_scope": "user:qq:456"}]
 
-        monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed", _embed)
+        monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed_pcm", _embed)
         monkeypatch.setattr("agent.audio.matcher.match_vector", _match)
 
         engine = RealtimeEngine()
@@ -57,14 +57,14 @@ class TestSpeakerAnnotation:
         """未命中：标注 未注册（多环境多人对话中即新面孔，识别建档由音频库负责）。"""
         from agent.audio import service as audio_service_mod
 
-        async def _embed(self, path: str):
+        async def _embed(self, pcm: bytes, sample_rate: int):
             return [0.1, 0.2, 0.3]
 
         async def _match(store, vector, channel=""):
             return [{"matched": False, "id": 2, "name": "临时",
                      "speaker_key": "spk_tmp", "similarity": 0.3}]
 
-        monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed", _embed)
+        monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed_pcm", _embed)
         monkeypatch.setattr("agent.audio.matcher.match_vector", _match)
 
         engine = RealtimeEngine()
@@ -100,10 +100,10 @@ class TestSpeakerAnnotation:
             staticmethod(lambda k, d=None: (
                 False if k == "realtime_speaker_annotate" else real_get(k, d))))
 
-        async def _embed(self, path: str):
+        async def _embed(self, pcm: bytes, sample_rate: int):
             return [0.1]
 
-        monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed", _embed)
+        monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed_pcm", _embed)
         engine = RealtimeEngine()
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)
@@ -118,10 +118,10 @@ class TestSpeakerAnnotation:
         """识别抛异常：静默跳过标注，语音轮照常进思维。"""
         from agent.audio import service as audio_service_mod
 
-        async def _boom(self, path: str):
+        async def _boom(self, pcm: bytes, sample_rate: int):
             raise RuntimeError("voiceprint backend down")
 
-        monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed", _boom)
+        monkeypatch.setattr(audio_service_mod.AudioService, "speaker_embed_pcm", _boom)
         engine = RealtimeEngine()
         sink = FakeSink()
         await engine.start("c1", make_delivery(), sink.as_sink(), RATE)

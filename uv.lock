@@ -265,6 +265,7 @@ dependencies = [
     { name = "twilio" },
     { name = "uiautomation", marker = "sys_platform == 'win32'" },
     { name = "uvicorn" },
+    { name = "websockets" },
     { name = "yarl" },
 ]
 
@@ -353,6 +354,7 @@ requires-dist = [
     { name = "twilio", specifier = ">=9,<10" },
     { name = "uiautomation", marker = "sys_platform == 'win32'", specifier = ">=2.0.20,<3" },
     { name = "uvicorn", specifier = ">=0.30.0" },
+    { name = "websockets", specifier = ">=15" },
     { name = "yarl", specifier = ">=1.24.5" },
 ]
 

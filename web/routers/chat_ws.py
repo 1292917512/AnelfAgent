@@ -15,7 +15,7 @@ action 清单（v1）：ping / send_message / interrupt / ui_answer /
 ui_state_report / voice_start / voice_end；音频会话别名
 start_session(input_type=audio) / end_session。
 
-鉴权：BaseHTTPMiddleware 不覆盖 WS，本端点自校验——与 HTTP 面同一
+鉴权：本端点在 WebSocket 握手时自行校验，使用与 HTTP 面同一
 token 体系（cookie _anelf_token 或 ?token= 查询参数）。
 """
 
@@ -28,7 +28,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from core import realtime_hub
-from core.audio_frames import AudioFrameError, decode_audio_frame
+from core.audio_frames import ALLOWED_SAMPLE_RATES, AudioFrameError, decode_audio_frame
 from core.log import log
 from services.activity_stream import ActivityStreamEncoder
 
@@ -193,11 +193,10 @@ async def _handle_binary(websocket: WebSocket, conn_id: str, data: bytes) -> Non
     """二进制帧 = 音频数据面（PCM 帧）；坏帧只丢帧不关连接。"""
     try:
         frame = decode_audio_frame(data)
+        from services.voice import get_voice_service
+        await get_voice_service().accept_frame(conn_id, frame)
     except AudioFrameError as exc:
         log(f"坏音频帧: {exc}", "DEBUG", tag=_LOG_TAG)
-        return
-    from services.voice import get_voice_service
-    await get_voice_service().accept_frame(conn_id, frame)
 
 
 async def _dispatch(
@@ -276,8 +275,13 @@ async def _dispatch(
                 ))
                 return
             from services.voice import CallMode, VoiceLeaseBusy, get_voice_service
+            realtime = frame.get("mode") == "realtime"
+            sample_rate = frame.get("sample_rate", 16000 if realtime else 48000)
+            if not isinstance(sample_rate, int) or sample_rate not in ALLOWED_SAMPLE_RATES:
+                await websocket.send_json(_status(ERR_INVALID_PAYLOAD, "不支持的音频采样率", request_id))
+                return
             try:
-                if str(frame.get("mode", "")) == "realtime":
+                if realtime:
                     raw_call_mode = str(frame.get("call_mode", "free") or "free")
                     if raw_call_mode not in ("free", "ptt"):
                         await websocket.send_json(_status(
@@ -297,14 +301,20 @@ async def _dispatch(
                             _is_droppable_frame)
 
                     async def _send_event(name: str, payload: Dict[str, Any]) -> None:
-                        realtime_hub.offer_latest(
-                            sub.queue, {"event": name, **payload}, _is_droppable_frame)
+                        if name == "audio_done" and payload.get("interrupted"):
+                            realtime_hub.remove_superseded(
+                                sub.queue, lambda event: bool(event.get("__audio__")))
+                        item = {"event": name, **payload}
+                        if not _is_droppable_frame(item):
+                            item = realtime_hub.TerminalFrame(item)
+                        realtime_hub.offer_latest(sub.queue, item, _is_droppable_frame)
 
                     await get_voice_service().start_realtime(
                         conn_id,
                         sink=RealtimeSink(
-                            send_audio=_send_audio, send_event=_send_event),
-                        sample_rate=int(frame.get("sample_rate", 16000)),
+                            send_audio=_send_audio, send_event=_send_event,
+                            playback_ack=frame.get("playback_ack") is True),
+                        sample_rate=sample_rate,
                         user_id=str(frame.get("user_id") or user_id),
                         user_name=str(frame.get("user_name") or user_name),
                         chat_id=str(frame.get("chat_id") or chat_id),
@@ -313,7 +323,7 @@ async def _dispatch(
                 else:
                     await get_voice_service().start(
                         conn_id,
-                        sample_rate=int(frame.get("sample_rate", 48000)),
+                        sample_rate=sample_rate,
                         user_id=str(frame.get("user_id") or user_id),
                         user_name=str(frame.get("user_name") or user_name),
                         chat_id=str(frame.get("chat_id") or chat_id),
@@ -322,6 +332,19 @@ async def _dispatch(
                 await websocket.send_json(_status(ERR_VOICE_SESSION_BUSY, str(exc), request_id))
                 return
             await ack("voice_ack", ok=True, active=True)
+
+        elif action == "voice_play_end":
+            from services.voice import get_voice_service
+
+            key, turn_id, samples = frame.get("playback_id"), frame.get("turn_id"), frame.get("samples")
+            if (not isinstance(key, str) or not 1 <= len(key) <= 64
+                    or type(turn_id) is not int or turn_id < 0
+                    or type(samples) is not int or samples < 0):
+                await websocket.send_json(_status(ERR_INVALID_PAYLOAD, "无效的播放回执", request_id))
+                return
+            accepted = get_voice_service().playback_finished(conn_id, turn_id, key, samples)
+            if request_id:
+                await ack("voice_play_end_ack", ok=accepted)
 
         elif action == "call_mode":
             # 通话中切换自由/点按模式
@@ -339,7 +362,11 @@ async def _dispatch(
         elif action == "ptt_state":
             # 点按通话按键：active=True 按下开始收音，False 松开收束
             from services.voice import get_voice_service
-            await get_voice_service().ptt_event(conn_id, bool(frame.get("active")))
+            active = frame.get("active")
+            if not isinstance(active, bool):
+                await websocket.send_json(_status(ERR_INVALID_PAYLOAD, "active 必须是布尔值", request_id))
+                return
+            await get_voice_service().ptt_event(conn_id, active)
             await ack("ptt_state_ack", ok=True)
 
         elif action in ("voice_end", "end_session"):

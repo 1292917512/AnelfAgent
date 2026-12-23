@@ -37,6 +37,10 @@ class WebDeliveryFrame(dict[str, Any]):
     web_deliveries: int = 0
 
 
+class TerminalFrame(dict[str, Any]):
+    """由连接层直接入队的关键事件，后续广播不能用普通增量替换。"""
+
+
 @dataclass
 class Subscriber:
     """一个实时事件订阅者（一条 SSE 或 WebSocket 连接）。"""
@@ -114,7 +118,7 @@ def publish(
         if sub.dead or not _accepts(sub, event_name):
             continue
         if supersedes is not None:
-            _remove_superseded(sub.queue, supersedes)
+            remove_superseded(sub.queue, supersedes)
         try:
             sub.queue.put_nowait(event)
             delivered += int(count_kind is None or sub.client_kind == count_kind)
@@ -140,7 +144,7 @@ def publish(
     return delivered
 
 
-def _remove_superseded(
+def remove_superseded(
     queue: asyncio.Queue[Dict[str, Any]],
     supersedes: Callable[[Dict[str, Any]], bool],
 ) -> None:
@@ -163,7 +167,7 @@ def _shed_oldest_droppable(sub: Subscriber) -> bool:
             item = sub.queue.get_nowait()
         except asyncio.QueueEmpty:
             break
-        if not shed and str(item.get("event", "")) not in TERMINAL_EVENTS:
+        if not shed and not isinstance(item, TerminalFrame) and str(item.get("event", "")) not in TERMINAL_EVENTS:
             shed = True  # 丢最旧的一帧增量
             continue
         kept.append(item)
@@ -183,8 +187,7 @@ def offer_latest(
     """有界队列保最新入队（实时帧直挂订阅队列的通道用，如语音 sink）。
 
     队列满时先丢最旧的可丢帧（is_droppable 命中者，如音频帧/partial）腾位；
-    一帧可丢的都没有（极端堆积）才丢最旧帧——关键事件帧不可静默消失，
-    否则前端会永远停在旧状态。
+    全是关键事件时，丢弃新来的增量；新关键事件仍按时间替换最旧关键事件。
     """
     while True:
         try:
@@ -193,6 +196,8 @@ def offer_latest(
         except asyncio.QueueFull:
             pass
         if not _shed_oldest_matching(queue, is_droppable):
+            if is_droppable(item):
+                return
             try:
                 queue.get_nowait()
             except asyncio.QueueEmpty:

@@ -187,7 +187,8 @@ class TestProviderFailover:
         if switch:
             assert stream is not None and stream.sample_rate == 16000
             async with aclosing(stream):
-                assert b"".join([c async for c in stream.chunks]) == b"\x34\x12" * 1600
+                # 2401 个 24k 样本覆盖 1601 个 16k 输出点，最后一个点须在流结束时补齐。
+                assert b"".join([c async for c in stream.chunks]) == b"\x34\x12" * 1601
             assert requests == ["remote-a", "remote-b", "download"]
         else:
             assert stream is None and requests == ["remote-a"]
@@ -307,6 +308,7 @@ class TestPipeline:
         chunks = [chunk async for _, chunk in pipe.stream()]
         assert chunks == [b"\x00\x01" * 100] * 2
         assert provider.calls == 2
+        assert pipe.incomplete
 
     async def test_failed_sentence_skipped_others_continue(self) -> None:
         get_tts_registry().register(FakeProvider("p", 10, fail_first=True))

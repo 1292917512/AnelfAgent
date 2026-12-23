@@ -52,7 +52,7 @@ class VoiceService:
     async def accept_frame(self, connection_id: str, frame: AudioFrame) -> None:
         """转发一条音频帧（实时会话优先；无租约时 manager 内静默丢弃）。"""
         if get_realtime_engine().owns(connection_id):
-            await get_realtime_engine().accept_pcm(connection_id, frame.pcm)
+            await get_realtime_engine().accept_pcm(connection_id, frame.pcm, sample_rate=frame.sample_rate)
             return
         await get_voice_manager().accept_frame(connection_id, connection_id, frame)
 
@@ -101,6 +101,10 @@ class VoiceService:
             sample_rate=sample_rate,
             call_mode=call_mode,
         )
+
+    def playback_finished(self, connection_id: str, turn_id: int, key: str, samples: int) -> bool:
+        """确认实际播放到尾部的下行音频。"""
+        return get_realtime_engine().playback_finished(connection_id, turn_id, key, samples)
 
     async def set_call_mode(self, connection_id: str, mode: CallMode) -> None:
         """通话中切换自由/点按模式（无会话静默忽略）。"""

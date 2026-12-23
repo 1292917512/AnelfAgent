@@ -91,6 +91,16 @@ export function RealtimeCallProvider({ children }: { children: React.ReactNode }
     clientRef.current?.pttUp();
   };
 
+  useEffect(() => {
+    if (!pttPressed) return;
+    window.addEventListener("blur", releasePtt);
+    document.addEventListener("visibilitychange", releasePtt);
+    return () => {
+      window.removeEventListener("blur", releasePtt);
+      document.removeEventListener("visibilitychange", releasePtt);
+    };
+  }, [pttPressed]);
+
   const start = async () => {
     if (clientRef.current) return;
     setConnecting(true);
@@ -103,7 +113,8 @@ export function RealtimeCallProvider({ children }: { children: React.ReactNode }
       onReconnecting: setConnecting,
       onPartial: (text) => setPartial(text),
       onFinalizing: () => setFinalizing(true),
-      onFinal: () => {
+      onFinal: (_, role) => {
+        if (role === "assistant") return;
         setPartial("");
         setFinalizing(false);
       },
@@ -242,7 +253,18 @@ export function RealtimeCallPanel() {
       </div>
       {call.callMode === "ptt" && (
         <button
+          aria-pressed={call.pttPressed}
+          onKeyDown={(e) => {
+            if (e.key !== " " && e.key !== "Enter") return;
+            e.preventDefault();
+            if (!e.repeat) call.pressPtt();
+          }}
+          onKeyUp={(e) => {
+            if (e.key === " " || e.key === "Enter") call.releasePtt();
+          }}
+          onBlur={call.releasePtt}
           onPointerDown={(e) => {
+            if (!e.isPrimary || e.button !== 0) return;
             e.preventDefault();
             call.pressPtt();
           }}
