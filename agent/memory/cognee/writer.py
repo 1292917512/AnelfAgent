@@ -22,10 +22,9 @@ from ..projection import PROJECTION_VERSION, canonical_tags, memory_is_projectab
 from ..projection_documents import MappedDocument, expand_mapping, mapped_documents
 from ..store._shared import entry_projection_payload
 from ..store.cognee_queue import ENTRY_KIND_GRAPH_NODE
-from .adapters import retryable
 from .config import CogneeConfig
 from .documents import ProjectionDocument, memory_document
-from .errors import error_text
+from .errors import error_text, retryable
 from .ports import ProjectionBackend
 from .progress import ProjectionProgress
 from .wire import InputDocument
@@ -357,27 +356,31 @@ class ProjectionWriter:
             return True
         except Exception as exc:
             self.last_error = error_text(exc)
+            failed = {int(item["queue_id"]): item for item, _ in entries}
+            first = next(iter(failed.values()))
+            queue = f"queue_id={first['queue_id']}，" if len(failed) == 1 else ""
             log(
                 f"Cognee 同步失败 [stage:{stage}][dataset:{dataset_name}] "
-                f"{len({int(item['queue_id']) for item, _ in entries})} 条来源 / {len(entries)} 篇文档，"
+                f"{queue}第 {int(first.get('attempts', 0)) + 1} 次，"
+                f"{len(failed)} 条来源 / {len(entries)} 篇文档，"
                 f"耗时 {time.monotonic() - started:.1f}s: {self.last_error}",
                 "WARNING", tag="思维",
             )
-            failed: set[int] = set()
-            for item, _document in entries:
-                if item["queue_id"] not in failed:
-                    await self._fail(item, exc)
-                    failed.add(item["queue_id"])
+            for item in failed.values():
+                await self._fail(item, exc, multiple_sources=len(failed) > 1)
             return False
 
-    async def _fail(self, item: dict[str, Any], error: str | Exception) -> None:
+    async def _fail(
+        self, item: dict[str, Any], error: str | Exception, *, multiple_sources: bool = False,
+    ) -> None:
         self.last_error = error_text(error) if isinstance(error, Exception) else error
+        can_retry = not isinstance(error, Exception) or retryable(error, multiple_sources=multiple_sources)
         attempts = int(item.get("attempts", 0))
         delay = min(300.0, 2.0 ** min(attempts, 8))
         await self.store.fail_cognee_sync(
             item["queue_id"],
             self.last_error,
-            max_retries=self.config.max_retries if not isinstance(error, Exception) or retryable(error) else 1,
+            max_retries=self.config.max_retries if can_retry else 1,
             retry_delay_seconds=delay,
         )
 

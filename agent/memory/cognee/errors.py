@@ -1,8 +1,43 @@
-"""统一异常摘要，不依赖 SDK 类型或业务协调器。"""
+"""统一异常摘要与重试判定，不依赖 SDK 类型或业务协调器。"""
 
 from __future__ import annotations
 
+import asyncio
+
 from pydantic import ValidationError
+
+_PERMANENT_ERRORS = frozenset({
+    "ValueError", "TypeError", "AuthenticationError", "PermissionDeniedError", "NotFoundError",
+    "BadRequestError", "UnprocessableEntityError", "LLMPaymentRequiredError",
+    "BudgetExceededError", "ValidationError",
+    "IncompleteOutputException", "InstructorRetryException",
+})
+_POLICY_ERRORS = frozenset({"ContentPolicyFilterError", "ContentPolicyViolationError"})
+_SOURCE_ERRORS = _POLICY_ERRORS | {"ContextWindowExceededError"}
+
+
+def retryable(error: BaseException, *, multiple_sources: bool = False) -> bool:
+    """按异常链分类。内容相关拒绝只允许多来源批次按现有预算缩小范围。"""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (ValueError, TypeError, asyncio.CancelledError)):
+            return False
+        error_type = type(current).__name__
+        cause = getattr(current, "error_class", None)
+        if error_type in _SOURCE_ERRORS or cause in _SOURCE_ERRORS:
+            return multiple_sources
+        if error_type in _PERMANENT_ERRORS or cause in _PERMANENT_ERRORS:
+            return False
+        status = getattr(current, "status_code", None)
+        # Cognee 的流水线包装统一使用 422；重试依据应是它携带的根因。
+        pipeline_wrapper = error_type in {"PipelineRunFailedError", "CognifyFailedError"}
+        if not pipeline_wrapper and isinstance(status, int) and 400 <= status < 500 and status not in {408, 409, 429}:
+            return False
+        nested = getattr(current, "first_error", None)
+        current = nested if isinstance(nested, BaseException) else current.__cause__ or current.__context__
+    return True
 
 
 class CogneeConfigError(ValueError):
@@ -32,6 +67,8 @@ def error_details(exc: BaseException) -> tuple[str, str]:
     """分别保留重试分类和错误正文，跨进程传输时不重复拼接异常类型。"""
     name = type(exc).__name__
     cause = getattr(exc, "error_class", None)
+    if (cause or name) in _POLICY_ERRORS:
+        return cause or name, "模型服务拒绝本次内容抽取，保留原始记录"
     if cause and hasattr(exc, "error_message"):
         message = getattr(exc, "error_message", None) or "底层未提供错误详情"
         dataset = getattr(exc, "dataset_name", None)
@@ -43,6 +80,8 @@ def error_text(exc: BaseException) -> str:
     """生成可见的错误描述，空消息保留异常类型。"""
     name = type(exc).__name__
     cause, message = error_details(exc)
+    if cause in _POLICY_ERRORS:
+        return f"{cause}: {message}"
     if cause != name and hasattr(exc, "error_message"):
         name = f"{name}: {cause}"
     return f"{name}: {message}" if message else name

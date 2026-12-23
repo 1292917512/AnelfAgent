@@ -2317,6 +2317,52 @@ async def test_search_cognee_parses_projection_and_backfills_tags() -> None:
     assert r.tags == ["user:qq:1", "topic:火锅"]
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_policy_rejection_stops_at_one_source_and_preserves_other_projections(store, monkeypatch, mixed):
+    from agent.memory.cognee.types import CogneePipelineError
+
+    store.set_cognee_projection_enabled(True)
+    rejected = await store.add(MemoryEntry(content="first record", memory_type=MemoryType.SEMANTIC))
+    if mixed:
+        other = await store.add(MemoryEntry(content="unrelated record", memory_type=MemoryType.SEMANTIC))
+    groups = []
+    client = _FakeCogneeClient()
+    add = client.add
+
+    async def collect(data, **kwargs):
+        groups.append({int(item["external_metadata"]["anelf_memory_id"]) for item in data})
+        return await add(data, **kwargs)
+
+    async def extract(**kwargs):
+        if rejected in groups[-1]:
+            raise CogneePipelineError("worker", "ContentPolicyViolationError", "private request text")
+
+    client.add = collect
+    client.cognify = extract
+    coordinator = CogneeCoordinator(store, client, CogneeConfig())
+    now = time.time_ns()
+    monkeypatch.setattr("agent.memory.store.cognee_queue.time.time_ns", lambda: now)
+    for _ in range(6):
+        batch = await store.claim_cognee_sync_batch(10)
+        if not batch:
+            break
+        await coordinator._process_batch(batch)
+        now += 600_000_000_000
+
+    assert groups.count({rejected}) == 1
+    assert await store.get_cognee_sync_status() == {"pending": 0, "failed": 1, "synced": int(mixed)}
+    if mixed:
+        assert (await store.get_cognee_mapping(other))["data_id"] == f"data-{other}"
+    assert await store.get_cognee_mapping(rejected) is None
+    assert (await store.get(rejected)).content == "first record"
+    status = await coordinator.status()
+    assert "ContentPolicyViolationError" in status.last_error and "private request text" not in status.last_error
+    assert await store.retry_failed_cognee_sync() == 1
+    client.cognify = AsyncMock()
+    await coordinator._process_batch(await store.claim_cognee_sync_batch(10))
+    assert (await store.get_cognee_mapping(rejected))["data_id"] == f"data-{rejected}"
+
+
 async def test_projection_failure_keeps_legacy_data_and_permanent_error_stops_retry(store):
     store.set_cognee_projection_enabled(True)
     entry_id = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="new version"))
@@ -2366,6 +2412,7 @@ async def test_cognify_timeout_keeps_projection_pending_and_retries_same_documen
     assert "422" not in coordinator._last_error
     assert "raise_on_error=False" not in coordinator._last_error
     assert "stage:cognify" in warning.call_args.args[0]
+    assert "queue_id=" in warning.call_args.args[0] and "第 1 次" in warning.call_args.args[0]
     assert "耗时" in warning.call_args.args[0]
     # 重启之后未解决的超时仍来自持久队列，而不是进程内 last_error。
     restarted = CogneeCoordinator(store, client, CogneeConfig())
@@ -2403,7 +2450,7 @@ def test_existing_embedding_data_adopts_identity_without_rebuilding(tmp_path):
 
 
 def test_retry_policy_rejects_permanent_nested_failures():
-    from agent.memory.cognee.adapters import retryable
+    from agent.memory.cognee.errors import retryable
 
     wrapped = RuntimeError("pipeline failed")
     wrapped.__cause__ = ValueError("invalid JSON")
@@ -2412,9 +2459,12 @@ def test_retry_policy_rejects_permanent_nested_failures():
     assert retryable(TimeoutError("temporary"))
 
 
-@pytest.mark.parametrize("error_class,expected", [("TimeoutError", True), ("AuthenticationError", False)])
+@pytest.mark.parametrize("error_class,expected", [
+    ("TimeoutError", True), ("AuthenticationError", False), ("ContentPolicyViolationError", False),
+    ("ContentPolicyFilterError", False), ("ContextWindowExceededError", False), ("RateLimitError", True),
+])
 async def test_pipeline_retry_uses_root_cause_instead_of_wrapper_status(monkeypatch, error_class, expected):
-    from agent.memory.cognee.adapters import retryable
+    from agent.memory.cognee.errors import retryable
     from agent.memory.cognee.types import CogneePipelineError
 
     wrapper = type("CognifyFailedError", (RuntimeError,), {"status_code": 422, "error_class": error_class})

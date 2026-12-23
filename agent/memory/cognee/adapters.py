@@ -20,7 +20,7 @@ from pydantic import Field
 from tenacity import retry_if_exception, stop_after_attempt
 
 from .chat_routing import uses_responses
-from .errors import safe_output_error
+from .errors import retryable, safe_output_error
 
 if TYPE_CHECKING:
     from cognee.shared.data_models import KnowledgeGraph
@@ -30,33 +30,6 @@ QueryCache = dict[tuple[int, tuple[str, ...]], asyncio.Task[list[list[float]]]]
 _query_cache: ContextVar[QueryCache | None] = ContextVar(
     "cognee_query_embeddings", default=None,
 )
-_PERMANENT_ERRORS = frozenset({
-    "ValueError", "TypeError", "AuthenticationError", "PermissionDeniedError", "NotFoundError",
-    "BadRequestError", "UnprocessableEntityError", "LLMPaymentRequiredError",
-    "BudgetExceededError", "ContentPolicyFilterError", "ValidationError",
-    "IncompleteOutputException", "InstructorRetryException",
-})
-
-
-def retryable(error: BaseException) -> bool:
-    """按异常链分类：鉴权、配额、参数与结构化校验失败需修复后显式重试。"""
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, (ValueError, TypeError, asyncio.CancelledError)):
-            return False
-        error_type = type(current).__name__
-        if error_type in _PERMANENT_ERRORS or getattr(current, "error_class", None) in _PERMANENT_ERRORS:
-            return False
-        status = getattr(current, "status_code", None)
-        # Cognee 的流水线包装统一使用 422；重试依据应是它携带的根因。
-        pipeline_wrapper = error_type in {"PipelineRunFailedError", "CognifyFailedError"}
-        if not pipeline_wrapper and isinstance(status, int) and 400 <= status < 500 and status not in {408, 409, 429}:
-            return False
-        nested = getattr(current, "first_error", None)
-        current = nested if isinstance(nested, BaseException) else current.__cause__ or current.__context__
-    return True
 
 
 @asynccontextmanager
