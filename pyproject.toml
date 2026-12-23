@@ -257,6 +257,18 @@ source_modules = ["channels"]
 forbidden_modules = ["web", "services"]
 
 [[tool.importlinter.contracts]]
+name = "频道运行时通过 agent.channel 使用媒体和模型能力"
+type = "forbidden"
+source_modules = ["channels"]
+forbidden_modules = ["agent.media_api", "agent.capabilities", "agent.vision", "agent.audio", "agent.llm"]
+allow_indirect_imports = true
+# 离线安装脚本维护模型配置，白盒测试可直接检查内部状态。
+ignore_imports = [
+    "channels.*.scripts.** -> agent.llm.llm_manager",
+    "channels.*.tests.** -> agent.**",
+]
+
+[[tool.importlinter.contracts]]
 name = "services 不依赖 web"
 type = "forbidden"
 source_modules = ["services"]

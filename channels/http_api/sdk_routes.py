@@ -18,8 +18,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from pydantic_core import to_jsonable_python
 
+from agent.channel import ModelAPI, get_model_api
 from agent.channel.context import bind_current_channel, reset_current_channel
-from agent.llm.model_api import ModelAPI, get_model_api
 from core.conversation_scope import bind_scope, reset_scope
 from core.entity import EntityRegistry
 from core.tool_context import tool_request
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 MODEL_OPERATIONS = (
     "chat", "describe_images", "describe_video", "embed", "embed_multimodal",
     "transcribe", "text_to_speech", "rerank", "generate_image", "edit_image",
-    "generate_video", "generate_music", "judge",
+    "generate_video", "query_video_task", "generate_music", "judge",
 )
 
 

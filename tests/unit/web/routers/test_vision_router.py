@@ -127,10 +127,12 @@ class TestSourceActivationApi:
     def test_push_rejected_when_external_source_disabled(
         self, client: TestClient,
     ) -> None:
-        framework_mod.set_enabled("external:doorbell", False)
+        assert client.post("/api/vision/watch", json={"action": "disable", "source": "external:doorbell"}).is_success
+        assert not framework_mod.is_enabled("external:doorbell")
         resp = client.post("/api/vision/push", json={
             "source": "doorbell",
             "image_base64": "eA==", "mime_type": "image/jpeg",
         })
         assert resp.status_code == 400
-        framework_mod.set_enabled("external:doorbell", True)
+        assert client.post("/api/vision/watch", json={"action": "enable", "source": "external:doorbell"}).is_success
+        assert framework_mod.is_enabled("external:doorbell")

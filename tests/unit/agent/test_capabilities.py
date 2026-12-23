@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Dict
 
 import pytest
@@ -57,6 +58,92 @@ def router(monkeypatch: pytest.MonkeyPatch):
 
 
 class TestChainSemantics:
+    @pytest.mark.parametrize(("domain", "cap"), [("visual", "understand"), ("sound", "tts")])
+    def test_extension_owns_a_shared_implementation_and_cannot_remove_another(
+        self, domain, cap, monkeypatch,
+    ):
+        from types import ModuleType
+
+        from agent.audio import capabilities as audio
+        from agent.media_api import unregister_media_components
+        from agent.vision import capabilities as vision
+
+        monkeypatch.setattr(audio, "_router", None)
+        monkeypatch.setattr(vision, "_router", None)
+        router = vision.get_visual_router() if domain == "visual" else audio.get_sound_router()
+        models = router.get("models")
+        provider = _FakeProvider("reader", frozenset({cap}))
+        adapter = ModuleType("channels.fixture.adapter")
+        other = ModuleType("entities.fixture.provider")
+        for module, sdk in [(adapter, "agent.channel"), (other, "entities._sdk")]:
+            exec(f"from {sdk} import register_{domain}_provider as register, "
+                 f"unregister_{domain}_provider as unregister", module.__dict__)
+            module.provider = provider
+        exec("register(provider)", adapter.__dict__)
+        assert router.get("reader") is provider
+        with pytest.raises(ValueError, match="已占用"):
+            exec("register(provider)", other.__dict__)
+        other.reserved = _FakeProvider("models", frozenset({cap}))
+        with pytest.raises(ValueError, match="已占用"):
+            exec("register(reserved)", other.__dict__)
+        exec("unregister('reader'); unregister('models')", other.__dict__)
+        unregister_media_components("entities.fixture")
+        assert router.get("reader") is provider and router.get("models") is models
+        unregister_media_components("channels.fixture")
+        assert not router.get("reader") and router.get("models") is models
+
+    @pytest.mark.parametrize(("domain", "cap", "other"), [
+        ("vision", "understand", "image_edit"), ("sound", "tts", "music"),
+    ])
+    async def test_settings_share_validation_and_do_not_rewrite_other_chains(
+        self, domain, cap, other, monkeypatch,
+    ):
+        from agent.audio import capabilities as audio
+        from agent.audio.gen_tools import sound_config
+        from agent.vision import capabilities as vision
+        from agent.vision.gen_tools import vision_config
+        from core.config import ConfigManager, ConfigRegistry
+
+        monkeypatch.setattr(audio, "_router", None)
+        monkeypatch.setattr(vision, "_router", None)
+        configure = vision_config if domain == "vision" else sound_config
+        router = vision.get_visual_router() if domain == "vision" else audio.get_sound_router()
+        router.register(_FakeProvider("local", frozenset({cap})))
+        router.register(_FakeProvider("other", frozenset({other})))
+        key = f"provider_priority.{cap}"
+        config = ConfigRegistry.get_item(router.config_key)
+        stored = {other: ["offline"]}
+        ConfigManager.set(router.config_key, stored)
+        for bad in ["null", "1", "{}", '["auto"]', '[" "]', "[1]", '["missing"]', '["other"]']:
+            assert json.loads(await configure("set", key, bad))["cause"] == "param"
+        assert ConfigManager.get(router.config_key) == stored
+        for bad_chain in [None, 1, {}, ["auto"], [""], [1]]:
+            with pytest.raises(ValueError):
+                config.coerce_value({cap: bad_chain})
+        normalized = {cap: ["local", "models"], **stored}
+        assert config.coerce_value({cap: [" local ", "local", "models"], **stored}) == normalized
+        result = json.loads(await configure("set", key, " local,local,models "))
+        assert result["chain"] == ["local", "models"]
+        assert json.loads(await configure("get"))["config"]["provider_priority"] == normalized
+        assert json.loads(await configure("set", key, "[]"))["chain"] == router.default_chain(cap)
+        assert ConfigManager.get(router.config_key) == stored
+        monkeypatch.setattr(ConfigManager, "environment_override", staticmethod(lambda _: "ANELF_MANAGED"))
+        assert json.loads(await configure("set", key, "models"))["cause"] == "config"
+        assert ConfigManager.get(router.config_key) == stored
+
+    async def test_malformed_override_does_not_enable_auto_dispatch(self, router, monkeypatch):
+        from core.config import ConfigManager
+
+        monkeypatch.setattr(ConfigManager, "get", staticmethod(lambda *_: {"tts": ["models", None]}))
+        impl = _FakeProvider("models", frozenset({"tts", "music"}))
+        router.register(impl)
+        status = router.status(["tts", "music"])
+        assert status["chains"] == {"tts": [], "music": ["models"]}
+        assert status["config_errors"]["tts"] == router.availability("tts")["config_error"]
+        assert (await router.run("tts", "合成"))["cause"] == "config"
+        assert not impl.calls
+        assert (await router.run("tts", "合成", provider="models"))["success"]
+
     def test_component_auto_joins_default_chain(self, router):
         """未显式配置链时，已注册组件自动追加到默认链尾（即插即用）。"""
         router.register(_FakeProvider("models", frozenset({"tts"})))

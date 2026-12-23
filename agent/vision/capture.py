@@ -7,11 +7,13 @@ CapturedFrame 是视觉源组件的取帧契约；grid dHash 是内容级变化�
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from weakref import finalize
 
 from core.desktop_window import WindowGeometry
+from core.log import log
 
 if TYPE_CHECKING:
     from PIL.Image import Image as PillowImage
@@ -35,6 +37,8 @@ class CapturedFrame:
     cells: tuple[int, ...] = ()
     fingerprint: bytes = b""
     file_stamp: tuple[int, int] | None = None
+    temporary_file: StreamFrameFile | None = field(default=None, repr=False, compare=False)
+    """仅 SDK 直播帧持有。重复采样、预览和后台读取共享同一份临时文件。"""
 
     @staticmethod
     def stamp(path: Path) -> tuple[int, int] | None:
@@ -49,6 +53,32 @@ class CapturedFrame:
         """原始定位图被删除或替换后，不再复用它的像素与坐标。"""
         stamp = self.stamp(Path(self.path))
         return stamp is not None and (self.file_stamp is None or self.file_stamp == stamp)
+
+
+class StreamFrameFile:
+    """直播缓存文件随最后一个使用方释放。已给对话的图片须保留原路径。"""
+
+    def __init__(self, path: Path, stamp: tuple[int, int]) -> None:
+        self._path = str(path)
+        self._cleanup = finalize(self, self._discard, path.absolute(), stamp)
+
+    def __fspath__(self) -> str:
+        return self._path
+
+    def __str__(self) -> str:
+        return self._path
+
+    def retain(self) -> None:
+        """图片进入对话或工具结果后，按普通上传文件保留。"""
+        self._cleanup.detach()
+
+    @staticmethod
+    def _discard(path: Path, stamp: tuple[int, int]) -> None:
+        try:
+            if CapturedFrame.stamp(path) == stamp and not path.is_symlink():
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            log(f"临时直播帧释放失败: {exc}", "DEBUG", tag="视觉")
 
 
 def grid_dhash(path: str, grid: int = 4) -> list[int]:

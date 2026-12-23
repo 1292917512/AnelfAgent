@@ -166,7 +166,8 @@ HTTP 协议使用 `skills` 字段，接入方无需在文本里编写标签。�
 ### SDK 模型与工具
 
 模型 `operation` 支持 `chat`、`describe_images`、`describe_video`、`embed`、`embed_multimodal`、
-`transcribe`、`text_to_speech`、`rerank`、`generate_image`、`edit_image`、`generate_video`、`generate_music`、`judge`。
+`transcribe`、`text_to_speech`、`rerank`、`generate_image`、`edit_image`、`generate_video`、
+`query_video_task`、`generate_music`、`judge`。
 JSON 参数从 `ModelAPI` 签名派生；示例 `POST /api/sdk/models/chat`：
 
 ```json
@@ -175,6 +176,14 @@ JSON 参数从 `ModelAPI` 签名派生；示例 `POST /api/sdk/models/chat`：
 
 返回 `{status, result}`，保留模型身份与用量，移除供应商 `raw`；字节输入用 base64，字节输出为 URL-safe base64。
 模型直调不继承 Agent 上下文、不自动执行工具；SDK `stream=true` 仍返回聚合结果，过程流使用聊天 SSE。
+
+图片或视频请求返回 HTTP 502 且 `outcome="unknown"` 时，服务端可能已接受请求，请勿重复提交。
+视频回执若带有 `task_id` 和 `model_id`，将这两个值原样传给
+`POST /api/sdk/models/query_video_task` 即可从原模型查询进度和下载地址。例如
+
+```json
+{"task_id":"job-42","model_id":"video-main"}
+```
 
 先查询工具目录，再按 schema 调用 `POST /api/sdk/tools/{name}`：
 

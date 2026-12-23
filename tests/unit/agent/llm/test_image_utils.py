@@ -167,7 +167,11 @@ class TestEnsureBase64Report:
         assert not list(tmp_path.iterdir())
 
 
-async def test_download_enforces_limit_before_reading_entire_response(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("kind", ["image", "video"])
+@pytest.mark.parametrize("advertised", [True, False])
+async def test_download_enforces_limit_before_reading_entire_response(
+    monkeypatch: pytest.MonkeyPatch, kind: str, advertised: bool,
+) -> None:
     import httpx
 
     from agent.llm import image_utils
@@ -185,11 +189,14 @@ async def test_download_enforces_limit_before_reading_entire_response(monkeypatc
             self.closed = True
 
     stream = Stream()
+    headers = {"content-length": str(5 * 64 * 1024)} if advertised else {}
     client = httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda request: httpx.Response(200, stream=stream),
+        lambda request: httpx.Response(200, stream=stream, headers=headers),
     ))
     monkeypatch.setattr(image_utils, "async_network_client", lambda **_: client)
-    monkeypatch.setattr(image_utils, "_MAX_IMAGE_DOWNLOAD_BYTES", 64 * 1024)
-    assert await image_utils.download_image_to_base64("https://test.invalid/image") is None
-    assert stream.reads == 2 and stream.closed and client.is_closed
+    monkeypatch.setattr(image_utils, f"_MAX_{kind.upper()}_DOWNLOAD_BYTES", 64 * 1024)
+    download = image_utils.download_image_to_base64 if kind == "image" else image_utils.download_video_to_base64
+    assert await download("https://test.invalid/media") is None
+    assert stream.reads == (0 if advertised else 2)
+    assert stream.closed and client.is_closed
 

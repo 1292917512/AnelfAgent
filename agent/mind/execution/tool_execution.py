@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, AbstractSet, Any, Dict, List, Optional, Set
 
+from agent.context.media import tool_image_target
 from agent.context.message_schema import preserve_reasoning_fields
 from agent.mind.execution.background import deferred_wait
 from agent.mind.execution.permission import check_tool_permission
@@ -636,7 +637,9 @@ async def execute_one_tool(
                     denied = tool_error("派发记录无法保存，工具未执行", cause=ErrorCause.STATE, retryable=True)
             if denied is None:
                 dispatched = True
-                result = await EntityRegistry.execute_tool_call(tc)
+                client = getattr(getattr(mind, "models", None), "llm", None)
+                with tool_image_target(getattr(client, "config", None)):
+                    result = await EntityRegistry.execute_tool_call(tc)
             else:
                 result = denied
             payload = parse_tool_result_json(result)

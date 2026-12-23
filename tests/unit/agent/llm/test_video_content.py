@@ -69,6 +69,15 @@ class TestIsVideoPath:
 
 
 class TestLoadVideoFromPath:
+    def test_oversized_video_is_rejected_before_encoding(self, tmp_path, monkeypatch) -> None:
+        from agent.llm import image_utils
+
+        monkeypatch.setattr(image_utils, "_MAX_VIDEO_DOWNLOAD_BYTES", 3)
+        clip = tmp_path / "clip.mp4"
+        clip.write_bytes(b"abcd")
+        with pytest.raises(ValueError, match="视频超过体积上限"):
+            load_video_from_path(clip)
+
     def test_loads_base64_with_mime(self, tmp_path) -> None:
         f = tmp_path / "clip.mp4"
         f.write_bytes(b"\x00\x01\x02")
@@ -124,6 +133,24 @@ class _FakeHttp:
 
 
 class TestDescribeVideo:
+    @pytest.mark.parametrize(("kind", "endpoint", "target", "payload"), [
+        (API_TYPE_OPENAI, "/v1/responses", "/v1/chat/completions",
+         {"choices": [{"finish_reason": "length", "message": {"content": "截断"}}]}),
+        (API_TYPE_ANTHROPIC, "/v4/chat/completions", "/v4/messages",
+         {"stop_reason": "max_tokens", "content": [{"type": "text", "text": "截断"}]}),
+    ])
+    async def test_video_reuses_protocol_root_and_rejects_partial_results(
+        self, monkeypatch, kind, endpoint, target, payload,
+    ) -> None:
+        config = _make_config(kind)
+        config.base_url = "https://example.com/proxy" + endpoint
+        client = LLMClient(config)
+        fake = _FakeHttp(_FakeResponse(200, payload))
+        monkeypatch.setattr(client, "_direct_http", lambda: fake)
+        with pytest.raises(RuntimeError, match="未完整结束"):
+            await client.describe_video(VideoContent(data="QUJD"))
+        assert fake.last_url == "https://example.com/proxy" + target
+
     @pytest.mark.asyncio
     async def test_anthropic_direct_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """anthropic 端点绕过 litellm 直连 /v1/messages，发原生 video block。"""

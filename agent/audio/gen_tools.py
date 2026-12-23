@@ -5,10 +5,15 @@
 
 provider 参数：auto（默认，按优先级和该模型类型的切换设置路由）或指定
 提供者名；可用值与能力优先级经 sound_config(action="providers") 查看。
+
+模型可见：生成回执提供音频路径和大小，保存失败与远端未生成分开报告。
+Token：音频字节不进入文字结果，失败只附简短诊断。
+缓存：结果仅进入工具链，不修改稳定前缀。
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import mimetypes
@@ -17,6 +22,8 @@ from dataclasses import asdict
 from typing import Any, Dict, List, Optional
 
 from agent.audio.capabilities import SOUND_CAPABILITIES, get_sound_router
+from agent.capabilities import error_payload
+from agent.capability_config import set_provider_priority
 from agent.utils import workspace as ws
 from core.config import get_config_bool
 from core.network import async_network_client
@@ -28,6 +35,27 @@ _group = "audio"
 
 def _dumps(out: Dict[str, Any]) -> str:
     return json.dumps(out, ensure_ascii=False)
+
+
+async def _save_audio(out: dict[str, Any], *, kind: str = "audio", preview: bool = False) -> None:
+    """音频 I/O 不占用对话事件循环，预览写入失败时仍保留音色 ID。"""
+    audio = out.pop("trial_audio_bytes" if preview else "audio_bytes", None)
+    if not out.get("success") or not isinstance(audio, bytes):
+        return
+    try:
+        path = await asyncio.to_thread(ws.save_audio, audio, kind=kind)
+        out["preview_file_path" if preview else "file_path"] = path
+        if not preview:
+            out["size_bytes"] = len(audio)
+    except (OSError, ValueError) as exc:
+        out.update(error_payload(f"音频已生成，保存失败（{type(exc).__name__}）", cause=ErrorCause.STATE,
+                                 outcome="generated", retryable=False, hint="请检查存储空间和写入权限，勿自动重新生成"))
+
+
+def _reference_audio(path: str) -> str:
+    mime = mimetypes.guess_type(path)[0] or "audio/mpeg"
+    with open(path, "rb") as file:
+        return f"data:{mime};base64,{base64.b64encode(file.read()).decode('ascii')}"
 
 
 def _check_provider(provider: str) -> Optional[str]:
@@ -208,10 +236,10 @@ async def text_to_voice(
             if not os.path.exists(resolved):
                 return tool_error(f"参考音频文件不存在: {audio_value}",
                                   cause=ErrorCause.NOT_FOUND, retryable=False)
-            mime_type = mimetypes.guess_type(os.path.basename(resolved))[0] or "audio/mpeg"
-            with open(resolved, "rb") as f:
-                raw = f.read()
-            audio_value = f"data:{mime_type};base64,{base64.b64encode(raw).decode()}"
+            try:
+                audio_value = await asyncio.to_thread(_reference_audio, resolved)
+            except OSError as exc:
+                return error_from_exception(exc, action="读取参考音频")
         references = [{"audio": audio_value, "text": reference_text}]
 
     out = await get_sound_router().run(
@@ -219,10 +247,7 @@ async def text_to_voice(
         text=text, voice=voice, references=references,
         emotion=emotion, speed=speed, pitch=pitch, language_boost=language_boost,
     )
-    if out.get("success") and isinstance(out.get("audio_bytes"), bytes):
-        audio_bytes = out.pop("audio_bytes")
-        out["file_path"] = ws.save_audio(audio_bytes)
-        out["size_bytes"] = len(audio_bytes)
+    await _save_audio(out)
     return _dumps(out)
 
 
@@ -256,7 +281,7 @@ async def clone_voice(
             async with async_network_client(timeout=60.0) as hc:
                 resp = await hc.get(audio_path, follow_redirects=True)
                 resp.raise_for_status()
-            resolved = os.path.abspath(ws.save_audio(resp.content, fmt="mp3", prefix="clone_src"))
+            resolved = os.path.abspath(await asyncio.to_thread(ws.save_audio, resp.content, prefix="clone_src"))
         except Exception as e:
             return error_from_exception(e, action="下载克隆源音频")
         source_url = audio_path  # 需公网 URL 的提供者（如百炼复刻）直用源链接
@@ -301,9 +326,7 @@ async def design_voice(prompt: str, preview_text: str = "", voice_id: str = "", 
         op="design", prompt=prompt, preview_text=preview_text, voice_id=voice_id.strip(),
     )
     if out.get("success"):
-        trial = out.pop("trial_audio_bytes", None)
-        if isinstance(trial, bytes):
-            out["preview_file_path"] = ws.save_audio(trial)
+        await _save_audio(out, preview=True)
         out.setdefault("hint", f"音色 '{out.get('voice_id')}' 已生成，可在 text_to_voice 的 voice 参数中使用")
     return _dumps(out)
 
@@ -394,10 +417,7 @@ async def generate_music(
         "music", "音乐生成", provider=provider or "auto",
         op="generate", prompt=prompt, lyrics=lyrics, is_instrumental=bool(is_instrumental),
     )
-    if out.get("success") and isinstance(out.get("audio_bytes"), bytes):
-        audio_bytes = out.pop("audio_bytes")
-        out["file_path"] = ws.save_audio(audio_bytes, kind="music")
-        out["size_bytes"] = len(audio_bytes)
+    await _save_audio(out, kind="music")
     return _dumps(out)
 
 
@@ -528,7 +548,6 @@ async def sound_config(action: str = "capabilities", key: str = "", value: str =
 
     音色与场景指派归 voice_preset 工具（音色库增删改查），不在本工具。
     """
-    from agent.config import save_config_value
     from core.config import ConfigManager
 
     action = action.strip().lower() or "capabilities"
@@ -536,7 +555,7 @@ async def sound_config(action: str = "capabilities", key: str = "", value: str =
 
     if action == "get":
         return _dumps({"success": True, "config": {
-            "provider_priority": ConfigManager.get("sound_provider_priority", {}),
+            "provider_priority": ConfigManager.get(router.config_key, {}),
         }})
     if action == "providers":
         return _dumps({"success": True, **router.status(list(SOUND_CAPABILITIES))})
@@ -560,21 +579,7 @@ async def sound_config(action: str = "capabilities", key: str = "", value: str =
                     "providers": providers_info,
                 }
                 continue
-            chain = router.chain(cap)
-            providers_info = []
-            available = False
-            for name in chain:
-                impl = router.get(name)
-                if impl is None or cap not in impl.capabilities:
-                    providers_info.append({"name": name, "configured": False, "note": "不支持该能力"})
-                    continue
-                try:
-                    ready = impl.is_configured(cap)
-                except Exception:
-                    ready = False
-                providers_info.append({"name": name, "configured": ready})
-                available = available or ready
-            matrix[cap] = {**guide, "chain": chain, "available": available, "providers": providers_info}
+            matrix[cap] = {**guide, **router.availability(cap)}
         return _dumps({
             "success": True,
             "capabilities": matrix,
@@ -589,25 +594,7 @@ async def sound_config(action: str = "capabilities", key: str = "", value: str =
     key = key.strip()
 
     if key.startswith("provider_priority."):
-        cap = key.split(".", 1)[1].strip()
-        if cap not in SOUND_CAPABILITIES:
-            return tool_error(f"未知能力名: {cap}", cause=ErrorCause.PARAM, retryable=False,
-                              hint=f"可选: {' / '.join(SOUND_CAPABILITIES)}")
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            parsed = [p.strip() for p in value.split(",") if p.strip()]
-        names = router.names()
-        if not isinstance(parsed, list) or any(not isinstance(p, str) or p not in names for p in parsed):
-            return tool_error(
-                f"provider_priority 值非法: {value}",
-                cause=ErrorCause.PARAM, retryable=False,
-                hint=f"提供者可选: {' / '.join(names)}，示例 '[\"models\"]'",
-            )
-        priority = dict(ConfigManager.get("sound_provider_priority", {}) or {})
-        priority[cap] = list(parsed)
-        save_config_value("sound_provider_priority", priority)
-        return _dumps({"success": True, "key": key, "chain": router.chain(cap)})
+        return set_provider_priority(router, SOUND_CAPABILITIES, key, value)
 
     return tool_error(f"不支持的配置键: {key}", cause=ErrorCause.PARAM, retryable=False,
                       hint="可选: provider_priority.<能力>；具体服务配置请查询所属实体工具")

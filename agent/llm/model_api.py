@@ -60,6 +60,11 @@ class ModelAPI:
         """列出已启用的模型配置 ID，顺序与 Web 模型优先级一致。"""
         return [client.config.name for client in self.manager.get_all_by_type(ModelType(model_type))]
 
+    def list_video_understanding_models(self) -> list[str]:
+        """列出可接收视频的视觉模型，供取流前检查与状态展示使用。"""
+        return [client.config.name for client in self.manager.get_all_by_type(ModelType.VISION)
+                if client.config.supports_video]
+
     async def chat(
         self, messages: list[dict[str, Any]], *, model_id: str = "",
         model_type: ModelType | str = ModelType.CHAT,
@@ -97,10 +102,7 @@ class ModelAPI:
 
         if not images:
             raise ValueError("images 不能为空")
-        sources = [
-            ImageContent(image.data, image.mime_type, False) if image.data.startswith("data:") else image
-            for image in images
-        ]
+        sources = [ImageContent.from_source(image.data, image.mime_type) for image in images]
         prepared: list[ImageContent] | None = None
         failed: list[str] = []
 
@@ -245,6 +247,8 @@ class ModelAPI:
         model_id: str = "", timeout: float | None = None,
     ) -> ModelResult[str]:
         """提交视频生成并等待结果；轮询与协议差异由媒体客户端处理。"""
+        # 在持有 task_id 的调用层执行总时限，超时才能原样返回可查询的任务。
+        validate_timeout(timeout)
         return await execute_media(
             self.manager, ModelType.VIDEO,
             lambda model, client: client.generate_video(
@@ -252,8 +256,40 @@ class ModelAPI:
                 last_frame_image=last_frame_image, subject_reference=subject_reference,
                 duration=duration, resolution=resolution, ratio=ratio,
                 prompt_optimizer=prompt_optimizer, fast_pretreatment=fast_pretreatment,
-                aigc_watermark=aigc_watermark,
+                aigc_watermark=aigc_watermark, timeout=timeout,
+            ), model_id=model_id,
+        )
+
+    async def query_video_task(
+        self, task_id: str, *, model_id: str = "", timeout: float | None = None,
+    ) -> ModelResult[dict[str, Any]]:
+        """按原配置查询既有视频任务，不重新创建任务。"""
+        return await execute_media(
+            self.manager, ModelType.VIDEO,
+            lambda model, client: client.query_video_task(task_id, model=model),
+            model_id=model_id, timeout=timeout,
+        )
+
+    async def list_video_tasks(
+        self, *, page_num: int = 1, page_size: int = 20, status: str = "",
+        model_id: str = "", timeout: float | None = None,
+    ) -> ModelResult[dict[str, Any]]:
+        """列出视频任务，提供 model_id 时只访问该模型。"""
+        return await execute_media(
+            self.manager, ModelType.VIDEO,
+            lambda model, client: client.list_video_tasks(
+                model=model, page_num=page_num, page_size=page_size, status=status,
             ), model_id=model_id, timeout=timeout,
+        )
+
+    async def cancel_video_task(
+        self, task_id: str, *, model_id: str = "", timeout: float | None = None,
+    ) -> ModelResult[dict[str, Any]]:
+        """按原配置取消或删除视频任务。"""
+        return await execute_media(
+            self.manager, ModelType.VIDEO,
+            lambda model, client: client.cancel_or_delete_video_task(task_id, model=model),
+            model_id=model_id, timeout=timeout,
         )
 
     async def generate_music(

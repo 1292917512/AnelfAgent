@@ -118,6 +118,10 @@ class TestVisualProvider:
             await MiniMaxVisualProvider().run(
                 "understand", image_path="/tmp/a.mp4", prompt="描述",
             )
+        with pytest.raises(CapabilityNotSupported):
+            await MiniMaxVisualProvider().run(
+                "understand", image_path="https://example.com/feed?id=42", prompt="描述", is_video=True,
+            )
 
     async def test_image_gen_preserves_size_for_protocol_adapter(self, fake_client):
         out = await MiniMaxVisualProvider().run(

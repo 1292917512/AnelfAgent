@@ -4,8 +4,6 @@ import { AsyncState } from "@/components/common/AsyncState";
 import { audioApi } from "@/lib/api";
 import { CapabilityChainPanel } from "@/components/common/CapabilityChainPanel";
 
-const CAPS = ["tts", "voice_mgmt", "music"];
-
 export function SoundGenerationPanel() {
   const query = useQuery({
     queryKey: ["soundCapabilities"], throwOnError: false,
@@ -19,8 +17,6 @@ export function SoundGenerationPanel() {
       {status &&
       <CapabilityChainPanel
         status={status}
-        caps={CAPS}
-        configKey="sound_provider_priority"
         ns="sound"
         queryKey="soundCapabilities"
       />}

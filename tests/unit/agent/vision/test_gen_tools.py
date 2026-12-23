@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any, Dict
 
 import pytest
 
 import agent.vision.gen_tools as gen_tools
+from agent.context.media import can_present_tool_image, tool_image_target
+from agent.llm.config import LLMClientConfig
 from agent.vision.gen_tools import recognize_image, recognize_video
 
 
@@ -24,14 +27,13 @@ async def test_recognition_provider_policy_round_trip_rejects_invalid_timeout():
     assert not json.loads(await gen_tools.vision_config("get"))["config"]["understand_provider_policy"]
 
 
-async def test_default_background_recognition_retains_scope_and_result(local_image, chain_spy, monkeypatch):
+async def test_default_background_recognition_retains_scope_and_result(local_image, chain_spy):
     from agent.mind.background.tasks import BackgroundTaskRegistry
     from agent.mind.tools.ports import mind_port
     from core.conversation_scope import bind_scope, reset_scope
 
     registry = BackgroundTaskRegistry()
     mind_port.set(SimpleNamespace(background_tasks=registry))
-    monkeypatch.setattr(gen_tools, "_main_model_supports_vision", lambda: False)
     token = bind_scope("user_webui:1#image")
     try:
         result = json.loads(await recognize_image(local_image, prompt="读错误文字"))
@@ -87,20 +89,26 @@ def chain_spy(monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
     return state
 
 
-class TestMainModelVisionProbe:
-    """能力探针的真实路径（不经 monkeypatch 替身）。"""
-
-    def test_runtime_uninitialized_returns_false(self) -> None:
-        """运行时未初始化（get_runtime 返回 None）→ False，走识别链。"""
-        assert gen_tools._main_model_supports_vision() is False
+async def test_only_compatible_tool_result_receivers_get_the_original(local_image, chain_spy):
+    remote = "https://example.com/a.png"
+    with tool_image_target(LLMClientConfig(supports_vision=True, vision_format="url")):
+        assert json.loads(await recognize_image(remote))["_multimodal"]
+        assert not chain_spy["called"]
+        for source in [local_image, "data:image/png;base64,aW1hZ2U="]:
+            assert json.loads(await recognize_image(source, background=False))["description"] == "一只猫"
+        with tool_image_target(LLMClientConfig(supports_vision=False)):
+            assert not can_present_tool_image(remote)
+        assert can_present_tool_image(remote)
+    assert not can_present_tool_image(remote)
 
 
 class TestDirectInjectFastPath:
     """主模型具备视觉能力：跳过识别链，直接按 _multimodal 约定回注原图。"""
 
     @pytest.fixture(autouse=True)
-    def _vision_main_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(gen_tools, "_main_model_supports_vision", lambda: True)
+    def _vision_main_model(self) -> Iterator[None]:
+        with tool_image_target(LLMClientConfig(supports_vision=True)):
+            yield
 
     async def test_skips_chain_and_injects(
             self, local_image: str, chain_spy: Dict[str, Any],
@@ -153,10 +161,6 @@ class TestDirectInjectFastPath:
 class TestVisionChainFallback:
     """主模型无视觉能力：走视觉模型链，返回文字描述。"""
 
-    @pytest.fixture(autouse=True)
-    def _non_vision_main_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(gen_tools, "_main_model_supports_vision", lambda: False)
-
     async def test_chain_description_returned(
             self, local_image: str, chain_spy: Dict[str, Any],
     ) -> None:
@@ -188,12 +192,19 @@ class TestVisionChainFallback:
 class TestRecognizeVideo:
     """recognize_video 独立工具入口：视频始终走识别链，不直注主模型。"""
 
+    async def test_video_without_filename_uses_video_route(self, chain_spy: Dict[str, Any]) -> None:
+        url = "https://example.com/media?id=42"
+        with tool_image_target(LLMClientConfig(supports_vision=True, vision_format="url")):
+            out = json.loads(await recognize_video(background=False, video_path=url))
+        assert chain_spy["kwargs"]["is_video"] and chain_spy["kwargs"]["image_path"] == url
+        assert chain_spy["label"] == "视频识别" and "_multimodal" not in out
+
     async def test_video_uses_chain_even_with_vision_main_model(
-            self, monkeypatch: pytest.MonkeyPatch, local_video: str, chain_spy: Dict[str, Any],
+            self, local_video: str, chain_spy: Dict[str, Any],
     ) -> None:
         """主模型有视觉也不直注（视频无法注入本地 block），走视频识别链。"""
-        monkeypatch.setattr(gen_tools, "_main_model_supports_vision", lambda: True)
-        out = json.loads(await recognize_video(background=False, video_path="workspace/clip.mp4"))
+        with tool_image_target(LLMClientConfig(supports_vision=True)):
+            out = json.loads(await recognize_video(background=False, video_path="workspace/clip.mp4"))
 
         assert chain_spy["called"] is True
         assert chain_spy["capability"] == "understand"

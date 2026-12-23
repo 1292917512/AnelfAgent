@@ -29,7 +29,7 @@ DECLARATIONS = '''
 from entities._sdk import (
     tool, entity, register_tts_provider, register_audio_provider,
     register_visual_provider, register_retrieval_provider, register_vision_source,
-    register_audio_source_fetcher,
+    open_vision_stream, register_audio_source_fetcher,
 )
 from core.config import ConfigManager, register_configs
 from core.context_provider import ContextProviderRegistry, ProviderMeta
@@ -60,6 +60,7 @@ register_audio_provider(provider)
 register_visual_provider(provider)
 register_retrieval_provider(provider)
 register_vision_source(provider)
+stream = open_vision_stream("room", display_name="room")
 register_audio_source_fetcher("_registration_probe", receive)
 ContextProviderRegistry.register(ProviderMeta(name="_registration_probe", provide_fn=receive))
 Lifecycle.register("_registration_probe", provider)
@@ -97,6 +98,7 @@ def assert_detached():
     assert NAME not in [provider.name for provider in providers.list_providers()]
     assert NAME not in list_source_fetchers()
     assert get_source(NAME) is None
+    assert get_source(f"entity:{NAME}:room") is None
     assert Lifecycle.get(NAME) is None
 
 
@@ -116,9 +118,12 @@ raise RuntimeError("invalid module")
 
 async def test_successful_module_unloads_its_registered_capabilities(importer):
     assert hotplug.load_entity(NAME)
+    stream = get_source(f"entity:{NAME}:room")
+    assert stream is not None and stream.enabled
     hotplug._entity_lifecycles[NAME] = {NAME}
     assert EntityRegistry.exists(NAME)
     await hotplug.unload_entity(NAME)
+    assert not stream.enabled
     assert_detached()
 
 

@@ -14,8 +14,7 @@ from typing import Any, Dict, Optional
 from core.config import get_config_float
 from core.log import log
 
-from .buffer import get_vision_buffer
-from .framework import VisualSource, get_source, is_enabled
+from .framework import VisualSource, capture_source, get_source, is_enabled
 
 _LOG_TAG = "视觉"
 
@@ -24,7 +23,8 @@ class VisionWatcher:
     """视觉源监视循环（进程内单例，经 get_vision_watcher 获取）。"""
 
     def __init__(self) -> None:
-        self._tasks: Dict[str, asyncio.Task] = {}
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._retiring: dict[asyncio.Task[None], str] = {}
         self._lifecycle_registered = False
         self._stats: Dict[str, Dict[str, Any]] = {}
 
@@ -34,6 +34,40 @@ class VisionWatcher:
 
     def watching_sources(self) -> list[str]:
         return sorted(k for k in self._tasks if self.watching(k))
+
+    def forget(self, source_key: str) -> None:
+        """注销时立即摘除旧实例，避免同名新源沿用旧监视任务和统计。"""
+        self._stats.pop(source_key, None)
+        self._cancel(source_key)
+
+    def _cancel(self, source_key: str) -> None:
+        task = self._tasks.pop(source_key, None)
+        if task is not None and not task.done():
+            loop = task.get_loop()
+            if loop.is_closed():
+                return
+            try:
+                current = asyncio.get_running_loop()
+            except RuntimeError:
+                current = None
+            if loop is current:
+                self._retire(task, source_key)
+            else:
+                loop.call_soon_threadsafe(self._retire, task, source_key)
+
+    def _retire(self, task: asyncio.Task[None], source_key: str) -> None:
+        """同步注销立即释放名称，异步停用和宿主关闭仍可等待取帧器清理。"""
+        self._retiring[task] = source_key
+        task.add_done_callback(self._retiring.pop)
+        task.cancel()
+
+    async def _drain(self, source_key: str | None = None) -> None:
+        loop = asyncio.get_running_loop()
+        tasks = [task for task, key in self._retiring.items()
+                 if (source_key is None or key == source_key)
+                 and task.get_loop() is loop and task is not asyncio.current_task()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def start(self, source_key: str, interval: float = 0) -> Optional[str]:
         """开始监视指定源；源不存在/已停用/不支持轮询时返回错误文案（成功 None）。"""
@@ -50,32 +84,27 @@ class VisionWatcher:
             self._stats[source_key]["interval_override_s"] = interval
             return None
         self._register_lifecycle()
-        self._stats[source_key] = {
+        stats: dict[str, Any] = {
             "started_at": time.time(), "last_capture_at": 0.0,
             "last_error": "", "capture_count": 0, "interval_override_s": interval,
         }
+        self._stats[source_key] = stats
         self._tasks[source_key] = asyncio.create_task(
-            self._loop(source), name=f"vision.watcher.{source_key}",
+            self._loop(source, stats), name=f"vision.watcher.{source_key}",
         )
         log(f"视觉监视已开始: {source_key}", "DEBUG", tag=_LOG_TAG)
         return None
 
     async def stop(self, source_key: str) -> None:
         """停止监视指定源（幂等）。"""
-        task = self._tasks.pop(source_key, None)
-        if task is None:
-            return
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        log(f"视觉监视已停止: {source_key}", "DEBUG", tag=_LOG_TAG)
+        self._cancel(source_key)
+        await self._drain(source_key)
 
     async def stop_all(self) -> None:
         """停止全部监视（Lifecycle 清理钩子）。"""
         for key in list(self._tasks):
-            await self.stop(key)
+            self._cancel(key)
+        await self._drain()
 
     def status(self) -> Dict[str, Any]:
         return {
@@ -93,9 +122,8 @@ class VisionWatcher:
         Lifecycle.register("vision.watcher", self, cleanup=self.stop_all)
         self._lifecycle_registered = True
 
-    async def _loop(self, source: VisualSource) -> None:
+    async def _loop(self, source: VisualSource, stats: dict[str, Any]) -> None:
         consecutive_errors = 0
-        stats = self._stats[source.key]
         while True:
             # 源被注销（组件热拔除）即退出：任务不得围着孤儿源空转
             if get_source(source.key) is not source or not is_enabled(source.key):
@@ -103,11 +131,9 @@ class VisionWatcher:
                 return
             interval = stats["interval_override_s"] or max(1.0, get_config_float("vision_watch_interval_s", 5.0))
             try:
-                frame = await source.capture()
-                if get_source(source.key) is not source or not is_enabled(source.key):
-                    return
-                if frame is not None:
-                    _f, changed = await get_vision_buffer().ingest_capture(source.key, frame, sampled=True)
+                capture = await capture_source(source, sampled=True)
+                if capture is not None:
+                    _f, changed = capture
                     stats["capture_count"] += 1
                     stats["last_capture_at"] = time.time()
                     if consecutive_errors:

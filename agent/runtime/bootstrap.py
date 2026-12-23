@@ -284,9 +284,11 @@ def create_bootstrap() -> FlowMachine:
         from agent.memory.graph.tools import _resolve_alias
         from agent.memory.notes import register_notes_tools
         from agent.tts.builtin import register_builtin_tts_providers
+        from agent.vision.framework import bind_source_config
         from core.tool_registry import activate_group
         register_models_asr()
         register_builtin_tts_providers()
+        bind_source_config()
 
         mem = machine.get(BK.MEMORY)
         # 关系图谱别名解析桥（store 侧接线，工具依赖经 wiring 端口施绑）

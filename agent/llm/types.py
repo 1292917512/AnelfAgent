@@ -12,6 +12,11 @@ class ImageContent:
     mime_type: str = "image/jpeg"
     is_url: bool = False
 
+    @classmethod
+    def from_source(cls, source: str, mime_type: str = "image/jpeg") -> ImageContent:
+        """解析未准备的图片引用。文件、内联编码和 Data URL 均需要 Base64 能力。"""
+        return cls(source, mime_type, source.startswith(("https://", "http://")))
+
     def to_openai_block(self, *, flat_url: bool = False) -> dict[str, Any]:
         """转换为 image_url content block。
 

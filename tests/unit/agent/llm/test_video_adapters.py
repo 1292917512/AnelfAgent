@@ -395,7 +395,7 @@ class TestDashScopeVideoAdapter:
         assert failed.error == "content filter"
 
         no_url = adapter.parse_query_result({"output": {"task_status": "SUCCEEDED"}})
-        assert no_url.status == "failed"
+        assert no_url.status == "succeeded" and not no_url.video_url
 
     def test_host_rule(self) -> None:
         adapter = resolve_video_adapter(

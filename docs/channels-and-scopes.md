@@ -5,6 +5,9 @@
 
 ## 频道适配器基础
 
+- 频道从 `agent.channel` 导入 `open_vision_stream`、`get_model_api` 等媒体与模型接口。
+  直播、远程画面或摄像头可按需提供抽样帧，无需向会话持续发消息。
+  频道停止时关闭流，重载时同名旧流的在途帧自动失效，见[接入示例](vision-and-capabilities.md#频道和实体接入)。
 - 目录自动发现 + 热插拔 `sync_channels`（对账范式，见[架构分册](architecture-reference.md)）
 - 继承 BaseChannel，声明 `channel_id` / `display_name` / `capabilities` / `metadata` / `_Configs`；
   实现 `start` / `stop` / `forward_message` / `get_self_info` / `get_channel_info` /

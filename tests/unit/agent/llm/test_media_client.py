@@ -148,10 +148,11 @@ async def test_image_uses_model_timeout_options_and_quantity(monkeypatch: pytest
         transport=httpx.MockTransport(respond), timeout=kwargs["timeout"],
     ))
     client = MediaClient.from_config(LLMClientConfig(
-        name="images", base_url="https://images.test/v1", api_key="key", model="generic-image",
+        name="images", base_url="https://images.test/v1/responses", api_key="key", model="generic-image",
         media_protocol="openai", timeout=650, extra_body={"quality": "high", "output_format": "png"},
     ))
     await client.generate_image("draw", model="generic-image", n=3, options={"quality": "medium"})
+    assert str(sent[0].url) == "https://images.test/v1/images/generations"
     assert sent[0].extensions["timeout"]["read"] == 650
     assert json.loads(sent[0].content) == {"model": "generic-image", "prompt": "draw", "n": 3,
                                          "size": "1024x1024", "quality": "medium", "output_format": "png"}
@@ -242,3 +243,82 @@ async def test_streamed_pcm_aligns_samples_and_closes_upstream_on_interrupt(monk
         assert await anext(chunks) == (24000, b"ab")
         assert await anext(chunks) == (24000, b"cdef")
     assert upstream.closed
+
+
+async def test_concurrent_media_files_use_distinct_names_and_do_not_overwrite(tmp_path, monkeypatch):
+    import asyncio
+    from pathlib import Path
+
+    from agent.utils import media_files, workspace
+
+    monkeypatch.setattr(workspace, "get_workspace_root", lambda: str(tmp_path))
+    monkeypatch.setattr(media_files.time, "time_ns", lambda: 1000)
+    source = "data:image/png;base64,YQ=="
+    paths = await asyncio.gather(*(workspace.save_images([source]) for _ in range(6)))
+    saved = {Path(group[0]) for group in paths}
+    assert len(saved) == 6 and all(p.read_bytes() == b"a" for p in saved)
+    audio = workspace.save_audio(b"first")
+    other = MediaClient.save_audio_file(b"second", str(tmp_path / "uploads" / "audio"))
+    assert Path(audio).read_bytes() == b"first" and Path(other).read_bytes() == b"second"
+
+
+async def test_partial_image_save_keeps_successful_files_without_replaying(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from agent.utils import workspace
+    from agent.vision.gen_tools import _save_results
+
+    requests: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path == "/gone":
+            return httpx.Response(410)
+        return httpx.Response(200, content=b"file", headers={"content-type": "image/webp"})
+
+    monkeypatch.setattr(workspace, "get_workspace_root", lambda: str(tmp_path))
+    monkeypatch.setattr(workspace, "async_network_client",
+                        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    out = {"success": True, "image_results": ["https://cdn/gone", "data:image/png;base64,YQ==", "https://cdn/saved"]}
+    await _save_results(out)
+    assert requests == ["/gone", "/saved"] and "image_results" not in out
+    assert out["outcome"] == "generated" and not out["retryable"] and not out["success"]
+    assert out["failed_indices"] == [1]
+    saved = [Path(path) for path in out["file_paths"]]
+    assert [file.read_bytes() for file in saved] == [b"a", b"file"]
+    assert saved[1].suffix == ".webp"
+
+
+@pytest.mark.parametrize("stop", ["complete", "disconnect", "cancel"])
+async def test_video_stream_is_published_atomically(tmp_path, monkeypatch, stop):
+    import asyncio
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+
+    chunk = b"v" * (256 * 1024)
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield chunk
+            assert not list(tmp_path.glob("*.mp4")) and list(tmp_path.glob("*.tmp"))
+            if stop == "disconnect":
+                raise httpx.ReadError("interrupted")
+            if stop == "cancel":
+                raise asyncio.CancelledError
+            yield b"end"
+
+    client = MediaClient("https://api.example/v1", "provider-key")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert "authorization" not in request.headers
+        return httpx.Response(200, stream=Stream())
+
+    monkeypatch.setattr(client, "_http_client", lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    save = client.download_and_save_video("https://cdn/file", str(tmp_path))
+    if stop == "complete":
+        assert Path(await save).read_bytes() == chunk + b"end"
+        assert not list(tmp_path.glob("*.tmp"))
+    else:
+        with pytest.raises(httpx.ReadError if stop == "disconnect" else asyncio.CancelledError):
+            await save
+        assert not list(tmp_path.iterdir())

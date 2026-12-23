@@ -1,14 +1,15 @@
 """视觉核心能力 — 可插拔视觉源框架、帧缓冲、监视循环、画面上下文注入。
 
-划分纪律（核心由 Agent 集成，来源由实体组件承担）：
-- framework.py：视觉源组件基类与注册表——具体来源（屏幕、摄像头、外部
-  推送桥等）以组件形式从实体经 entities._sdk.register_vision_source 注册；
+频道与实体从各自的 SDK 使用同一份媒体接口：
+- framework.py / inputs.py：视觉源注册、设备取帧与组件画面流；
+- control.py：Web 和模型共用的视觉源目录、启停与监视规则；
 - buffer.py / watcher.py：帧缓冲（分源判变）与轮询监视循环；
 - context.py / tools.py：AI 工具组（deferred，bootstrap 激活）与
   变化驱动的画面上下文注入；
 - capture.py：帧数据契约与分块 dHash 变化检测算法。
 """
 
+from agent.capability_config import provider_policies, provider_priorities
 from agent.vision.buffer import VisionBuffer, VisionFrame, get_vision_buffer
 from agent.vision.capture import CapturedFrame
 from agent.vision.framework import VisualSource, all_sources, get_source, register_source
@@ -27,6 +28,12 @@ __all__ = [
     "get_vision_watcher",
     "register_source",
 ]
+
+
+def _validate_priorities(value: object) -> dict[str, list[str]]:
+    from agent.vision.capabilities import VISUAL_CAPABILITIES
+    return provider_priorities(value, VISUAL_CAPABILITIES)
+
 
 # 核心配置项：分组名 vision，配置中心与视觉页签配置 tab 自动可见
 register_configs_safe({
@@ -52,12 +59,14 @@ register_configs_safe({
             "default": "",
         },
         "vision_provider_priority": {
-            "description": "视觉能力提供者优先级链（JSON 字典 {能力: [提供者]}，能力: understand/image_gen/image_edit/video；留空自动）",
+            "description": "视觉组件顺序。默认由 models 使用模型页的协议和优先级，独立组件按注册顺序加入。仅需指定组件时填写。",
+            "validator": _validate_priorities,
             "default": {},
             "value_type": "json",
             "advanced": True,
         },
         "vision_understand_provider_policy": {
+            "validator": provider_policies,
             "description": "辅助识别按提供者配置总时限（秒）及失败后是否尝试下一提供者，例如 {\"models\": {\"timeout\": 90, \"fallback\": true}}；顺序由 understand 优先级链决定。",
             "default": {}, "value_type": "json", "advanced": True,
         },

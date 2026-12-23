@@ -18,6 +18,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from itertools import count
 from typing import Optional
+from weakref import WeakValueDictionary
 
 from core.config import get_config_float, get_config_int
 from core.log import log
@@ -26,6 +27,12 @@ from .capture import CapturedFrame, grid_change_ratio, grid_dhash
 
 _LOG_TAG = "视觉"
 _MAX_EXTERNAL_SOURCES = 64
+
+
+class SourceLifetime:
+    """同一源正在进行的取帧共享此标记，停用后即使重开也不能提交旧帧。"""
+
+    revoked: bool = False
 
 
 @dataclass(slots=True)
@@ -43,6 +50,11 @@ class VisionFrame:
     capture: CapturedFrame | None = None
     received_at: float = 0.0
     arrival_order: int = 0
+
+    def retain(self) -> None:
+        """让已发布的原图引用在离开环形缓冲后仍可用。"""
+        if self.capture and self.capture.temporary_file:
+            self.capture.temporary_file.retain()
 
     @property
     def screen_capture(self) -> CapturedFrame | None:
@@ -68,6 +80,10 @@ class SourceFrames:
     def latest(self) -> VisionFrame:
         return self.recent[-1]
 
+    def received_recently(self, now: float) -> bool:
+        """画面即使静止，只要最近十分钟仍有采样就属于活跃输入。"""
+        return now - self.last_received_at < 600
+
 
 class VisionBuffer:
     """视觉帧缓冲（进程内单例，经 get_vision_buffer 获取）。"""
@@ -76,6 +92,17 @@ class VisionBuffer:
         self.sources: dict[str, SourceFrames] = {}
         self._ring_size = max(1, ring_size)
         self._arrival_sequence = count(1)
+        self._pending: WeakValueDictionary[str, SourceLifetime] = WeakValueDictionary()
+
+    def track(self, source: str) -> SourceLifetime:
+        """仅在接收方持有标记时保留，避免长期记录已结束的直播间。"""
+        return self._pending.setdefault(source, SourceLifetime())
+
+    def discard(self, source: str) -> None:
+        """撤销在途帧，清空该源的历史、定位引用和判变基准。"""
+        if pending := self._pending.pop(source, None):
+            pending.revoked = True
+        self.sources.pop(source, None)
 
     def reserve_arrival_order(self) -> int:
         """在首次异步写盘或计算哈希之前为这次收帧登记顺序。"""
@@ -131,12 +158,17 @@ class VisionBuffer:
             raise ValueError("捕获时间必须为有限值")
         if arrival_order is None:
             arrival_order = self.reserve_arrival_order()
-        try:
-            cells = (list(capture.cells) if capture and capture.cells
-                     else await asyncio.to_thread(grid_dhash, path))
-        except Exception as exc:
-            log(f"帧哈希失败按变化处理: {exc}", "DEBUG", tag=_LOG_TAG)
-            cells = []
+        if capture and capture.cells:
+            cells = list(capture.cells)
+        else:
+            pending = self.track(source)
+            try:
+                cells = await asyncio.to_thread(grid_dhash, path)
+            except Exception as exc:
+                log(f"帧哈希失败按变化处理: {exc}", "DEBUG", tag=_LOG_TAG)
+                cells = []
+            if pending.revoked:
+                raise RuntimeError("处理画面期间视觉源已停止或更换")
         frame = VisionFrame(
             path=path, captured_at=captured_at, received_at=received_at, arrival_order=arrival_order, source=source,
             width=width, height=height, cells=cells, capture=capture,
@@ -148,7 +180,7 @@ class VisionBuffer:
             if source.startswith("external:"):
                 external = [k for k in self.sources if k.startswith("external:")]
                 if len(external) >= _MAX_EXTERNAL_SOURCES:
-                    del self.sources[min(external, key=lambda k: self.sources[k].last_received_at)]
+                    self.discard(min(external, key=lambda k: self.sources[k].last_received_at))
             self.sources[source] = SourceFrames(deque([frame], maxlen=self._ring_size), frame, received_at, arrival_order)
             changed = True
         else:
@@ -182,7 +214,8 @@ class VisionBuffer:
             # submit_face_image 内判定，默认关闭；fire-and-forget 不阻塞判变路径）
             try:
                 from agent.vision.face.worker import submit_face_image
-                submit_face_image(path, f"vision:{source}")
+                media = capture.temporary_file if capture and capture.temporary_file else path
+                submit_face_image(media, f"vision:{source}")
             except Exception:
                 log("人脸旁路投递异常已忽略", "DEBUG", tag=_LOG_TAG)
         return frame, changed
@@ -205,6 +238,8 @@ class VisionBuffer:
 
     def reset(self) -> None:
         """清空缓冲（测试用）。"""
+        for source in list(self._pending):
+            self.discard(source)
         self.sources.clear()
 
 

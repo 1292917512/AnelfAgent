@@ -157,6 +157,26 @@ async def test_vision_chat_does_not_escape_its_model_pool(manager: LLMManager) -
     chat.chat.assert_not_awaited()
 
 
+async def test_derived_vision_membership_matches_for_automatic_and_pinned_calls(manager: LLMManager) -> None:
+    chat = add(manager, "camera", "chat", supports_vision=True, vision_format="url")
+    add(manager, "text", "chat")
+    manager._type_priorities["vision"] = ["camera"]
+    chat.describe_images = AsyncMock(return_value="picture")
+    api = ModelAPI(manager)
+    images = [ImageContent("https://example.com/a.png")]
+    assert api.list_models("vision") == ["camera"]
+    for model_id in ("", "camera"):
+        assert (await api.describe_images(images, model_id=model_id)).model_id == "camera"
+        assert chat.describe_images.await_args.args[0][0].is_url
+        with pytest.raises(LLMNotConfiguredError):
+            await api.describe_images([ImageContent("local.jpeg", is_url=True)], model_id=model_id)
+    chat.config.enabled = False
+    for model_id in ("camera", "text"):
+        with pytest.raises(LLMNotConfiguredError):
+            await api.describe_images(images, model_id=model_id)
+    assert chat.describe_images.await_count == 2
+
+
 async def test_explicit_model_is_validated_and_pinned(manager: LLMManager) -> None:
     primary = add(manager, "primary", "chat")
     fallback = add(manager, "fallback", "chat")
@@ -180,7 +200,8 @@ async def test_media_fallback_keeps_each_providers_credentials(
 ) -> None:
     add(manager, "disabled", "tts", enabled=False)
     add(manager, "first", "tts")
-    add(manager, "second", "tts", extra_headers={"X-Project": "channel-test"})
+    second = add(manager, "second", "tts", extra_headers={"X-Project": "channel-test"})
+    second.config.base_url += "/chat/completions/"
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -201,6 +222,7 @@ async def test_media_fallback_keeps_each_providers_credentials(
     assert result.value == b"audio"
     assert result.model_id == "second" and result.model == "remote-second"
     assert [request.url.host for request in requests] == ["first.example", "second.example"]
+    assert [request.url.path for request in requests] == ["/v1/audio/speech"] * 2
     assert [request.headers["Authorization"] for request in requests] == [
         "Bearer credential-first", "Bearer credential-second",
     ]
@@ -285,7 +307,7 @@ async def test_generate_image_tool_obeys_policy_before_saving(
     add(manager, "primary", "image_gen")
     add(manager, "backup", "image_gen")
     monkeypatch.setattr(capabilities, "_router", None)
-    monkeypatch.setattr(capabilities, "_mgr", lambda: manager)
+    monkeypatch.setattr("agent.llm.model_api.get_llm_manager", lambda: manager)
     error = RuntimeError("HTTP 503")
     generate = AsyncMock(side_effect=[error, error, ["generated"]])
     save = AsyncMock(return_value=["result.png"])
@@ -302,6 +324,75 @@ async def test_generate_image_tool_obeys_policy_before_saving(
     save.assert_awaited_once_with(["generated"])
 
 
+@pytest.mark.parametrize("mode", ["timeout", "missing_url", "poll_error", "rejected"])
+async def test_video_task_recovery_does_not_create_a_second_video(manager, monkeypatch, mode):
+    from agent.llm.adapter_base import MediaOutcomeUnknown
+    from agent.vision import capabilities, gen_tools
+
+    for name in ("original", "backup"):
+        add(manager, name, "video", media_protocol="openai")
+    ConfigManager.set("model_fallback_video", True)
+    monkeypatch.setattr(capabilities, "_router", None)
+    monkeypatch.setattr("agent.llm.model_api.get_llm_manager", lambda: manager)
+    monkeypatch.setattr("agent.llm.media_client._VIDEO_POLL_INTERVAL", 0.002)
+    submitted: list[str] = []
+    queried: list[str] = []
+    recovering = False
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        name = request.url.host.split(".")[0]
+        assert request.headers["Authorization"] == f"Bearer credential-{name}"
+        if request.method == "POST":
+            submitted.append(name)
+            if name == "backup":
+                return httpx.Response(200, json={"video": {"url": "https://cdn/backup.mp4"}})
+            return httpx.Response(200, json={"id": "job-42"})
+        assert request.url.path.endswith("/videos/generations/job-42")
+        queried.append(name)
+        if not recovering:
+            if mode == "timeout":
+                await asyncio.Event().wait()
+            if mode == "rejected":
+                return httpx.Response(200, json={"status": "failed"})
+            if mode == "poll_error":
+                return httpx.Response(403, json={"message": "no link yet"})
+            return httpx.Response(200, json={"status": "succeeded"})
+        return httpx.Response(200, json={"status": "succeeded", "video": {"url": "https://cdn/found.mp4"}})
+
+    monkeypatch.setattr(MediaClient, "_http_client",
+                        lambda self, timeout=None: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    if mode == "rejected":
+        result = await ModelAPI(manager).generate_video("test")
+        assert result.model_id == "backup" and submitted == ["original", "backup"]
+        return
+    if mode == "timeout":
+        with pytest.raises(MediaOutcomeUnknown) as exc:
+            await ModelAPI(manager).generate_video("test", timeout=0.1)
+        identity = exc.value.references
+    else:
+        receipt = json.loads(await gen_tools.generate_video("test"))
+        assert receipt["outcome"] == "unknown" and not receipt["retryable"]
+        identity = {key: receipt[key] for key in ("task_id", "model_id")}
+    assert identity == {"task_id": "job-42", "model_id": "original"}
+    recovering = True
+    manager._type_priorities["video"].reverse()
+    found = json.loads(await gen_tools.query_video_task(**identity, download=False))
+    assert found["video_url"] == "https://cdn/found.mp4" and found["model_id"] == "original"
+    assert submitted == ["original"] and set(queried) == {"original"}
+
+
+async def test_cancelled_video_poll_propagates_cancellation_and_never_switches(manager, monkeypatch):
+    add(manager, "first", "video")
+    add(manager, "backup", "video")
+    ConfigManager.set("model_fallback_video", True)
+    submit = AsyncMock(return_value={"id": "job"})
+    monkeypatch.setattr(MediaClient, "_send", submit)
+    monkeypatch.setattr(MediaClient, "_poll_video", AsyncMock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        await ModelAPI(manager).generate_video("test")
+    submit.assert_awaited_once()
+
+
 async def test_unknown_image_outcome_stops_model_and_provider_fallback(manager, monkeypatch) -> None:
     from agent.llm.adapter_base import MediaOutcomeUnknown
     from agent.vision import capabilities, gen_tools
@@ -310,7 +401,7 @@ async def test_unknown_image_outcome_stops_model_and_provider_fallback(manager, 
     add(manager, "backup", "image_gen")
     ConfigManager.set("model_fallback_image_gen", True)
     monkeypatch.setattr(capabilities, "_router", None)
-    monkeypatch.setattr(capabilities, "_mgr", lambda: manager)
+    monkeypatch.setattr("agent.llm.model_api.get_llm_manager", lambda: manager)
     call = AsyncMock(side_effect=MediaOutcomeUnknown("remote outcome unknown"))
     monkeypatch.setattr(MediaClient, "generate_image", call)
     out = json.loads(await gen_tools.generate_image("draw", n=2, reference_images=["https://cdn/a.png", "https://cdn/b.png"]))

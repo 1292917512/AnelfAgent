@@ -1323,6 +1323,8 @@ class LLMClient(BaseEntity):
     def _parse_video_describe_text(self, data: Dict[str, Any]) -> str:
         """按协议形态从视频识别响应中提取文本。"""
         if self.config.api_type == API_TYPE_ANTHROPIC:
+            if data.get("stop_reason") in ("max_tokens", "refusal"):
+                raise RuntimeError(f"视频识别未完整结束（stop_reason={data['stop_reason']}）")
             return "".join(
                 block.get("text", "")
                 for block in data.get("content", [])
@@ -1331,6 +1333,8 @@ class LLMClient(BaseEntity):
         choices = data.get("choices") or []
         if not choices:
             return ""
+        if choices[0].get("finish_reason") in ("length", "content_filter"):
+            raise RuntimeError(f"视频识别未完整结束（finish_reason={choices[0]['finish_reason']}）")
         content = (choices[0].get("message") or {}).get("content")
         if isinstance(content, str):
             return content.strip()

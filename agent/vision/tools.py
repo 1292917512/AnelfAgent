@@ -18,32 +18,36 @@ import json
 from typing import Any
 
 from core.entity import EntityRegistry
-from core.tool_errors import ErrorCause, tool_error
+from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
-from .buffer import get_vision_buffer
+from .buffer import VisionFrame, get_vision_buffer
 from .capture import CapturedFrame
-from .framework import all_sources, get_source, is_enabled, set_enabled
-from .watcher import get_vision_watcher
+from .control import change_source_state, source_catalog, watch_source
+from .framework import all_sources, capture_source, disabled_sources, get_source, is_enabled
 
 EntityRegistry.register_group_order("vision", 40)
 
 
-def _frame_result(path: str, note: str, changed: bool, frame_ref: str = "", frame: CapturedFrame | None = None) -> str:
+def _frame_result(frame: VisionFrame, note: str, changed: bool, *, age: int | None = None) -> str:
+    frame.retain()
     location: dict[str, Any] = {}
-    if frame_ref and frame is not None:
-        location = {
-            "frame_ref": frame_ref, "monitor": frame.monitor, "monitor_count": len(frame.monitors or []) - 1,
-            "image_size": (frame.width, frame.height), "window_bound": frame.window is not None,
-        }
-        if frame.region is not None:
-            location.update(region=frame.region, full_size=frame.full_size)
+    if frame.width and frame.height:
+        location["image_size"] = [frame.width, frame.height]
+    if age is not None:
+        location["captured_age_s"] = age
+    screen = frame.screen_capture
+    if frame.frame_ref and screen is not None:
+        location.update(frame_ref=frame.frame_ref, monitor=screen.monitor,
+                        monitor_count=len(screen.monitors or []) - 1, window_bound=screen.window is not None)
+        if screen.region is not None:
+            location.update(region=screen.region, full_size=screen.full_size)
             note += "，desktop_act 按此局部图片左上角为原点定位"
     return json.dumps({
         "_multimodal": True,
         "text": note,
-        "images": [path],
-        "path": path,
+        "images": [frame.path],
+        "path": frame.path,
         "changed_since_last": changed,
         **location,
     }, ensure_ascii=False)
@@ -89,10 +93,10 @@ async def look(source: str, monitor: int | None, region: list[int] | None, activ
                 or any(type(n) is not int for n in region)):
             return tool_error("region 需要四个整数 [左, 上, 宽, 高]，不能与 active_window 同用", cause=ErrorCause.PARAM)
         rect = region[0], region[1], region[2], region[3]
-    buffer = get_vision_buffer()
     if src.can_capture:
         try:
-            frame = await src.capture_view(monitor, rect, active_window, expected=expected) if view else await src.capture()
+            capture = await capture_source(src, monitor=monitor, region=rect, active_window=active_window,
+                                           expected=expected)
         except ValueError as exc:
             return tool_error(f"画面取景无效: {exc}", cause=ErrorCause.PARAM if view else ErrorCause.CONFIG, retryable=False)
         except RuntimeError as exc:
@@ -102,18 +106,12 @@ async def look(source: str, monitor: int | None, region: list[int] | None, activ
                 f"画面捕获失败: {exc}", cause=ErrorCause.PERMISSION,
                 hint="检查系统屏幕录制/摄像头权限与该源的连接状态", retryable=False,
             )
-        if frame is None:
+        if capture is None:
             return tool_error(f"视觉源 {source} 当前无画面", cause=ErrorCause.STATE, retryable=True)
-        if not is_enabled(source) or get_source(source) is not src:
-            return tool_error("捕获期间视觉源已停止或更换", cause=ErrorCause.STATE, retryable=False)
-        buffered, changed = await buffer.ingest_capture(source, frame)
-        return _frame_result(
-            frame.path,
-            f"已获取 {src.display_name} 画面（原图 {frame.width}x{frame.height}）",
-            changed, buffered.frame_ref, frame,
-        )
+        frame, changed = capture
+        return _frame_result(frame, f"已获取 {src.display_name} 画面（原图 {frame.width}x{frame.height}）", changed)
     # 外部推送源：取该源最新帧（附帧年龄——AI 判断画面时效的依据）
-    state = buffer.sources.get(source)
+    state = get_vision_buffer().sources.get(source)
     if state is None:
         return tool_error(
             f"外部视觉源 {source} 尚无推送画面", cause=ErrorCause.STATE, retryable=True,
@@ -123,12 +121,7 @@ async def look(source: str, monitor: int | None, region: list[int] | None, activ
     if latest.capture is not None and not latest.capture.file_current():
         return tool_error("原始画面文件已失效，请等待下一帧", cause=ErrorCause.STATE, retryable=True)
     age_s = max(0, int(time.time() - latest.captured_at))
-    result = json.loads(_frame_result(
-        latest.path, f"{source} 最新推送画面（{age_s} 秒前捕获）", False))
-    result["captured_age_s"] = age_s
-    if latest.width and latest.height:
-        result["image_size"] = [latest.width, latest.height]
-    return json.dumps(result, ensure_ascii=False)
+    return _frame_result(latest, f"{source} 最新推送画面（{age_s} 秒前捕获）", False, age=age_s)
 
 
 @deferred_tool(group="vision")
@@ -140,23 +133,14 @@ async def vision_watch(action: str = "status", source: str = "screen", interval:
         source: 视觉源 key（默认 screen；仅轮询型源可监视）
         interval: 此源本次监视间隔秒数 1–60（0 读取全局配置，默认 5s）
     """
-    watcher = get_vision_watcher()
     action = action.strip().lower()
-
-    if action == "start":
-        error = await watcher.start(source, interval)
-        if error:
-            return tool_error(error, cause=ErrorCause.PARAM, retryable=False)
-        return json.dumps({"success": True, "watching": watcher.watching_sources()}, ensure_ascii=False)
-    if action == "stop":
-        await watcher.stop(source)
-        return json.dumps({"success": True, "watching": watcher.watching_sources()}, ensure_ascii=False)
-    if action == "status":
-        return json.dumps(watcher.status(), ensure_ascii=False, default=str)
-    return tool_error(
-        f"未知 action: {action}", cause=ErrorCause.PARAM,
-        hint="可选 start/stop/status", retryable=False,
-    )
+    try:
+        result = await watch_source(action, source, interval)
+    except ValueError as exc:
+        return tool_error(str(exc), cause=ErrorCause.PARAM, retryable=False, hint="可选 start/stop/status")
+    if action != "status":
+        result["success"] = True
+    return json.dumps(result, ensure_ascii=False, default=str)
 
 
 @deferred_tool(group="vision")
@@ -167,17 +151,15 @@ async def vision_source_set(source: str, enabled: bool = True) -> str:
         source: 视觉源 key（经 vision_sources 查看）
         enabled: true 激活 / false 停用（默认 true）
     """
-    src = get_source(source)
-    if src is None:
-        known = ", ".join(s.key for s in all_sources()) or "（无）"
-        return tool_error(
-            f"视觉源不存在: {source}", cause=ErrorCause.NOT_FOUND,
-            hint=f"可用源: {known}", retryable=False,
-        )
-    set_enabled(source, enabled)
-    if not enabled:
-        await get_vision_watcher().stop(source)
-    from .framework import disabled_sources
+    try:
+        await change_source_state(source, enabled)
+    except ValueError as exc:
+        if get_source(source) is None:
+            known = ", ".join(s.key for s in all_sources()) or "（无）"
+            return tool_error(str(exc), cause=ErrorCause.NOT_FOUND, hint=f"可用源: {known}", retryable=False)
+        return tool_error(str(exc), cause=ErrorCause.CONFIG, retryable=False)
+    except Exception as exc:
+        return error_from_exception(exc, action="保存视觉源开关")
     return json.dumps({
         "source": source, "enabled": enabled,
         "disabled_sources": sorted(disabled_sources()),
@@ -187,20 +169,5 @@ async def vision_source_set(source: str, enabled: bool = True) -> str:
 @deferred_tool(group="vision", concurrency_safe=True)
 def vision_sources() -> str:
     """列出全部视觉源（类型/能力/激活与监视状态/最新帧时间）。"""
-    watcher = get_vision_watcher()
-    buffer = get_vision_buffer()
-    out = []
-    for src in all_sources():
-        state = buffer.sources.get(src.key)
-        latest = state.latest if state else None
-        out.append({
-            "key": src.key,
-            "display_name": src.display_name,
-            "description": src.description,
-            "pollable": src.poll_interval > 0 and src.can_capture,
-            "can_capture": src.can_capture,
-            "enabled": is_enabled(src.key),
-            "watching": watcher.watching(src.key),
-            "latest_at": latest.captured_at if latest else None,
-        })
+    out = source_catalog()
     return json.dumps({"sources": out, "count": len(out)}, ensure_ascii=False)

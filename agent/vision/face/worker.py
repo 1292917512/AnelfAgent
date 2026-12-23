@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Optional, Tuple
+from collections import OrderedDict
+from typing import Optional
 
 from core.config import get_config_bool
 from core.log import log
@@ -28,10 +29,10 @@ class FaceIngestWorker:
     """后台串行识别任务：队列驱动，逐张处理（引擎调用天然限流）。"""
 
     def __init__(self) -> None:
-        self._queue: asyncio.Queue[Tuple[str, str, str]] = asyncio.Queue(maxsize=200)
+        self._queue: asyncio.Queue[tuple[str | os.PathLike[str], str, str]] = asyncio.Queue(maxsize=200)
         self._task: Optional[asyncio.Task[None]] = None
         self._closing = False
-        self._seen: set[str] = set()  # 进程内去重（path/url 级）
+        self._seen: OrderedDict[str, None] = OrderedDict()
 
     async def start(self) -> None:
         if self._task is None:
@@ -46,18 +47,24 @@ class FaceIngestWorker:
             except asyncio.CancelledError:
                 pass  # 取消属正常关闭流程（正常控制流，非异常）
             self._task = None
+        while not self._queue.empty():
+            self._queue.get_nowait()
+        self._seen.clear()
 
-    def submit(self, path_or_url: str, source: str = "", scope: str = "") -> None:
-        if self._closing or not path_or_url or path_or_url in self._seen:
-            return
-        self._seen.add(path_or_url)
-        if len(self._seen) > 5000:
-            # 防内存膨胀：保留最近一半（set 无序，简单重建）
-            self._seen = set(list(self._seen)[-2500:])
+    def submit(self, path_or_url: str | os.PathLike[str], source: str = "", scope: str = "") -> bool:
+        """队列持有临时帧至识别结束，去重表只记路径。"""
+        path = os.fspath(path_or_url)
+        if self._closing or not path or path in self._seen:
+            return False
         try:
             self._queue.put_nowait((path_or_url, source, scope))
         except asyncio.QueueFull:
             log("人脸入库队列已满，丢弃新投递", "DEBUG", tag=_LOG_TAG)
+            return False
+        self._seen[path] = None
+        if len(self._seen) > 5000:
+            self._seen.popitem(last=False)
+        return True
 
     async def _loop(self) -> None:
         while not self._closing:
@@ -69,11 +76,13 @@ class FaceIngestWorker:
             except asyncio.CancelledError:
                 raise
             try:
-                await self._ingest_one(path_or_url, source, scope)
+                await self._ingest_one(os.fspath(path_or_url), source, scope)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log(f"人脸入库失败 {path_or_url[:80]}: {exc}", "DEBUG", tag=_LOG_TAG)
+                log(f"人脸入库失败 {os.fspath(path_or_url)[:80]}: {exc}", "DEBUG", tag=_LOG_TAG)
+            finally:
+                del path_or_url
 
     async def _localize(self, path_or_url: str) -> str:
         """URL 下载到 uploads；本地路径原样返回。失败返回空串。"""
@@ -114,7 +123,7 @@ def get_face_worker() -> Optional[FaceIngestWorker]:
     return _worker
 
 
-def submit_face_image(path_or_url: str, source: str = "", scope: str = "") -> bool:
+def submit_face_image(path_or_url: str | os.PathLike[str], source: str = "", scope: str = "") -> bool:
     """投递一张图片到人脸入库队列（worker 未创建/自动识别关闭时 no-op）。
 
     Returns:
@@ -126,5 +135,4 @@ def submit_face_image(path_or_url: str, source: str = "", scope: str = "") -> bo
         return False
     if source == "inbound" and not get_config_bool("face_auto_ingest", True):
         return False
-    _worker.submit(path_or_url, source, scope)
-    return True
+    return _worker.submit(path_or_url, source, scope)

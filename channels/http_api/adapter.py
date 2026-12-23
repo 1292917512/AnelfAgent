@@ -658,8 +658,7 @@ class HttpApiChannel(BaseChannel[HttpApiConfig]):
         from fastapi.responses import JSONResponse
         from starlette.exceptions import HTTPException as StarletteHTTPException
 
-        from agent.llm.adapter_base import MediaOutcomeUnknown
-        from agent.llm.model_api import JudgmentError, LLMNotConfiguredError, ModelCallError
+        from agent.channel import JudgmentError, LLMNotConfiguredError, MediaOutcomeUnknown, ModelCallError
         from core.tool_errors import ErrorCause, error_from_exception, tool_error
 
         from .context_routes import build_context_router
@@ -696,7 +695,7 @@ class HttpApiChannel(BaseChannel[HttpApiConfig]):
                            422 if isinstance(exc, ValueError) else 500)
             error = tool_error(
                 str(exc), cause=ErrorCause.NETWORK, retryable=False, outcome="unknown",
-                hint="请求可能已生成并计费，请先核查服务端结果，勿自动重新生成",
+                hint="请求可能已生成并计费，请先核查服务端结果，勿自动重新生成", **exc.references,
             ) if isinstance(exc, MediaOutcomeUnknown) else error_from_exception(exc)
             return JSONResponse({"status": "error", **json.loads(error)}, status_code=status_code,
                                 headers={"X-Request-ID": getattr(request.state, "request_id", "")})

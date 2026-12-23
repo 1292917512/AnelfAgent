@@ -211,5 +211,7 @@
   "lastChange": "Last frame change",
   "toggleSource": "Enable {{name}}",
   "idle": "Idle",
-  "noSources": "No vision sources. Enable an entity that provides visual input to view it here."
+  "recentFrame": "Recent frame",
+  "lastReceived": "Last frame received · {{age}}",
+  "noSources": "No vision sources. Enable a channel or entity with visual input, or push a frame from an external source."
 }

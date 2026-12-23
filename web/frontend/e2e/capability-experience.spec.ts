@@ -507,8 +507,10 @@ test("capability editing preserves automatic chains and failed edits", async ({ 
   let overrides: Record<string, string[]> = {};
   const defaults = { tts: ["models", "minimax"], voice_mgmt: ["minimax"], music: ["models"] };
   await page.route("**/api/audio/capabilities", (route) => route.fulfill({ json: {
+    priority_key: "sound_provider_priority",
     providers: [
-      { name: "models", capabilities: ["tts", "music"], configured: { tts: true, music: true }, details: {} },
+      { name: "models", capabilities: ["tts", "music"], configured: { tts: true, music: true },
+        details: { tts: { model_type: "tts", model_ids: ["local-a", "local-b"], fallback: false } } },
       { name: "minimax", capabilities: ["tts", "voice_mgmt"], configured: { tts: true, voice_mgmt: true }, details: {} },
     ], defaults, overrides, chains: { ...defaults, ...overrides },
   } satisfies CapabilityStatus }));
@@ -522,6 +524,7 @@ test("capability editing preserves automatic chains and failed edits", async ({ 
     await route.fulfill({ json: { status: "ok" } });
   });
   await page.goto("/webui/sound?tab=generation");
+  await expect(page.getByText("Model order · local-a → local-b · Fallback off")).toBeVisible();
   await page.getByRole("button", { name: "Move MiniMax up" }).and(page.locator(":enabled")).click();
   await page.getByRole("button", { name: "Save priority", exact: true }).click();
   await expect(page.getByRole("alert").filter({ hasText: "Configuration storage unavailable" }).first()).toBeVisible();
@@ -539,14 +542,20 @@ test("capability editing preserves automatic chains and failed edits", async ({ 
 
 test("vision preview targets sources and metadata preserves non-numeric config", async ({ page }, info) => {
   const now = Date.now() / 1000;
-  const frame = { path: "workspace/uploads/camera.png", source: "external:desk", captured_at: now, width: 640, height: 360 };
+  const frame = { path: "workspace/uploads/camera.png", source: "external:desk", captured_at: now, width: 640, height: 360, revision: 42, last_received_at: now };
+  const desk = { key: frame.source, display_name: "Desk camera", description: "Workspace camera", pollable: false, can_capture: false, enabled: true, watching: false, active: true };
+  const room = { ...desk, key: "channel:sample:live", display_name: "Live room", active: false };
+  let live = false;
+  let catalogRequests = 0;
   await page.route("**/api/vision/status", (route) => route.fulfill({ json: {
     watching: [], sources: {}, latest: frame, frames: { [frame.source]: frame }, last_change_at: now,
+    source_catalog: live ? [desk, room] : [desk],
     injection: { active: true, provider: "vision", last_text_inject_at: now, last_media_inject: null },
   } }));
-  await page.route("**/api/vision/sources", (route) => route.fulfill({ json: { sources: [
-    { key: frame.source, display_name: "Desk camera", description: "Workspace camera", pollable: false, can_capture: false, enabled: true, watching: false },
-  ] } }));
+  await page.route("**/api/vision/sources", (route) => {
+    catalogRequests += 1;
+    return route.fulfill({ json: { sources: [desk] } });
+  });
   const imageUrls: URL[] = [];
   await page.route("**/api/vision/latest?*", (route) => {
     imageUrls.push(new URL(route.request().url()));
@@ -563,7 +572,15 @@ test("vision preview targets sources and metadata preserves non-numeric config",
   await expect(page.getByAltText("Latest frame")).toBeVisible();
   await expect.poll(() => imageUrls.length).toBeGreaterThan(0);
   expect(imageUrls[0]?.searchParams.get("source")).toBe("external:desk");
-  expect(imageUrls[0]?.searchParams.has("v")).toBe(true);
+  expect(imageUrls[0]?.searchParams.get("v")).toBe("42-0");
+  await expect(page.getByText("Recent frame", { exact: true })).toBeVisible();
+  live = true;
+  await page.getByTitle("Refresh", { exact: true }).click();
+  await expect(page.getByText(room.key, { exact: true })).toBeVisible();
+  expect(catalogRequests).toBe(0);
+  live = false;
+  await page.getByTitle("Refresh", { exact: true }).click();
+  await expect(page.getByText(room.key, { exact: true })).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("vision-overview.png"), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   const accessibility = await new AxeBuilder({ page }).include("main").withTags(["wcag2a", "wcag2aa"]).analyze();

@@ -9,15 +9,13 @@ import { AsyncState } from "@/components/common/AsyncState";
 import { Card } from "@/components/common/Card";
 import { Button, Input } from "@/components/ui";
 
-const CAPS = ["understand", "image_gen", "image_edit", "video"];
-
 export function VisionCapabilitiesPanel() {
   const query = useQuery({
     queryKey: ["visionCapabilities"], queryFn: () => visionApi.capabilities().then((r) => r.data), throwOnError: false,
   });
   return <div className="space-y-6">
     <AsyncState pending={query.isPending} error={query.error} retry={() => void query.refetch()}>
-      {query.data && <CapabilityChainPanel status={query.data} caps={CAPS} configKey="vision_provider_priority" ns="vision" queryKey="visionCapabilities" />}
+      {query.data && <CapabilityChainPanel status={query.data} ns="vision" queryKey="visionCapabilities" />}
     </AsyncState>
     <StylePresetsPanel />
   </div>;

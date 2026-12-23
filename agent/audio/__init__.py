@@ -23,6 +23,7 @@ from agent.audio.providers import (
 from agent.audio.schemas import IngestPayload, IngestResult, SegmentIn
 from agent.audio.service import AudioNotConfigured, AudioService, get_audio_service
 from agent.audio.store import AudioStore, get_audio_store
+from agent.capability_config import provider_priorities
 from core.config import register_configs_safe
 
 __all__ = [
@@ -41,6 +42,12 @@ __all__ = [
     "get_audio_service",
     "get_audio_store",
 ]
+
+
+def _validate_priorities(value: object) -> dict[str, list[str]]:
+    from agent.audio.capabilities import SOUND_CAPABILITIES
+    return provider_priorities(value, SOUND_CAPABILITIES)
+
 
 # 核心配置项：分组名 audio，配置中心与音频页签配置 tab 自动可见
 register_configs_safe({
@@ -145,7 +152,8 @@ register_configs_safe({
             "default": "ffmpeg",
         },
         "sound_provider_priority": {
-            "description": "声音能力提供者优先级链（JSON 字典 {能力: [提供者]}，能力: tts/voice_mgmt/music；留空自动）",
+            "description": "声音组件顺序。默认由 models 使用模型页的协议和优先级，独立组件按注册顺序加入。仅需指定组件时填写。",
+            "validator": _validate_priorities,
             "default": {},
             "value_type": "json",
             "advanced": True,

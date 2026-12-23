@@ -1008,6 +1008,26 @@ class TestSdkPortal:
         assert result["hint"] and response.headers["X-Request-ID"]
         generate.assert_awaited_once()
 
+    def test_sdk_preserves_task_identity_and_can_query_the_same_model(self, monkeypatch) -> None:
+        from unittest.mock import AsyncMock
+
+        from agent.channel import MediaOutcomeUnknown, ModelResult
+
+        unknown = MediaOutcomeUnknown("等待超时", task_id="task-42")
+        unknown.model_id = "original"
+        query = AsyncMock(return_value=ModelResult({"status": "processing"}, "original", "model"))
+        monkeypatch.setattr("channels.http_api.sdk_routes.get_model_api", lambda: SimpleNamespace(
+            generate_video=AsyncMock(side_effect=unknown), query_video_task=query,
+        ))
+        client = _client(HttpApiChannel())
+        result = client.post("/api/sdk/models/generate_video", json={"prompt": "test"}).json()
+        assert result["outcome"] == "unknown" and result["retryable"] is False
+        assert result["task_id"] == "task-42" and result["model_id"] == "original"
+        args = {"task_id": result["task_id"], "model_id": result["model_id"]}
+        response = client.post("/api/sdk/models/query_video_task", json=args)
+        assert response.json()["result"]["value"]["status"] == "processing"
+        query.assert_awaited_once_with(**args, timeout=None)
+
     def test_sdk_models_keep_typed_media_and_encode_binary_results(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 

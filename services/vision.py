@@ -8,7 +8,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from agent.vision import all_sources, get_vision_buffer, get_vision_watcher
+from agent.vision import get_vision_buffer, get_vision_watcher
+from agent.vision.control import change_source_state, source_catalog, watch_source
 from agent.vision.face import engine as face_engine
 from agent.vision.face import get_face_store
 from agent.vision.face import matcher as face_matcher
@@ -17,6 +18,7 @@ from agent.vision.face.engine import (  # noqa: F401  # 门面再导出（web �
     FaceEngineError,
     FaceEngineNotConfigured,
 )
+from agent.vision.framework import disabled_sources
 
 _FACE_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -25,17 +27,18 @@ class VisionServiceFacade:
     """视觉页签的数据聚合（监视状态 + 源清单 + 帧推送 + 注入情况）。"""
 
     def status(self) -> Dict[str, Any]:
-        from agent.vision.framework import is_enabled
-
         buffer = get_vision_buffer()
-        available = {source: state for source, state in buffer.sources.items() if is_enabled(source)}
+        disabled = disabled_sources()
+        available = {source: state for source, state in buffer.sources.items() if source not in disabled}
         frames = {source: {"path": state.latest.path, "source": source, "captured_at": state.latest.captured_at,
+                           "revision": state.revision,
                            "width": state.latest.width, "height": state.latest.height,
                            "last_received_at": state.last_received_at, "last_change_at": state.last_change.captured_at}
                   for source, state in available.items()}
         newest = max(available.values(), key=lambda state: state.latest.capture_order, default=None)
         return {
             **get_vision_watcher().status(),
+            "source_catalog": source_catalog(disabled=disabled),
             "latest": frames[newest.latest.source] if newest else None,
             "frames": frames,
             "last_change_at": max((state.last_change.captured_at for state in available.values()), default=None),
@@ -59,34 +62,28 @@ class VisionServiceFacade:
         return {"provider": "", "active": False}
 
     def sources(self) -> Dict[str, Any]:
-        from agent.vision.framework import is_enabled
-        watcher = get_vision_watcher()
-        return {
-            "sources": [{
-                "key": s.key, "display_name": s.display_name,
-                "description": s.description,
-                "pollable": s.poll_interval > 0 and s.can_capture,
-                "can_capture": s.can_capture,
-                "enabled": is_enabled(s.key),
-                "watching": watcher.watching(s.key),
-            } for s in all_sources()],
-        }
+        return {"sources": source_catalog()}
 
     def latest_frame(self, source: str = "") -> Optional[str]:
         """最新一帧的文件路径（source 指定源；不存在/文件已删返回 None）。"""
-        from agent.vision.framework import is_enabled
+        file = self.preview_file(source)
+        return os.fspath(file) if file is not None else None
 
+    def preview_file(self, source: str = "") -> str | os.PathLike[str] | None:
+        """预览响应在发送完毕前持有文件，避免直播源换帧造成文件失效。"""
         buffer = get_vision_buffer()
-        if source and not is_enabled(source):
+        disabled = disabled_sources()
+        if source in disabled:
             return None
         state = buffer.sources.get(source) if source else max(
-            (state for name, state in buffer.sources.items() if is_enabled(name)),
+            (state for name, state in buffer.sources.items() if name not in disabled),
             key=lambda state: state.latest.capture_order, default=None,
         )
         if state is None:
             return None
-        if state.latest.capture is not None and state.latest.capture.file_stamp:
-            return state.latest.path if state.latest.capture.file_current() else None
+        capture = state.latest.capture
+        if capture is not None and capture.file_stamp:
+            return (capture.temporary_file or state.latest.path) if capture.file_current() else None
         if not os.path.isfile(state.latest.path):
             return None
         return state.latest.path
@@ -98,25 +95,12 @@ class VisionServiceFacade:
 
     async def watch(self, action: str, source: str, interval: float = 0) -> Dict[str, Any]:
         """监视开关与源启停（页签控制；与 vision_watch/vision_source_set 工具同语义）。"""
-        from agent.vision.framework import set_enabled
-        watcher = get_vision_watcher()
-        if action == "enable":
-            set_enabled(source, True)
-            return {"watching": watcher.watching_sources(), "enabled": True}
-        if action == "disable":
-            set_enabled(source, False)
-            if watcher.watching(source):
-                await watcher.stop(source)
-            return {"watching": watcher.watching_sources(), "enabled": False}
-        if action == "start":
-            error = await watcher.start(source, interval)
-            if error:
-                raise ValueError(error)
-        elif action == "stop":
-            await watcher.stop(source)
-        elif action != "status":
-            raise ValueError(f"未知 action: {action}")
-        return {"watching": watcher.watching_sources()}
+        if action in ("enable", "disable"):
+            enabled = action == "enable"
+            await change_source_state(source, enabled)
+            return {"watching": get_vision_watcher().watching_sources(), "enabled": enabled}
+        result = await watch_source(action, source, interval)
+        return {"watching": result["watching"]}
 
     async def push_frame(
         self, source: str, image_base64: str, mime_type: str,

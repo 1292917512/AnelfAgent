@@ -6,19 +6,22 @@
 provider 参数：auto（默认，按优先级和该模型类型的切换设置路由）或指定
 提供者名；可用值与能力优先级经 vision_config(action="providers") 查看。
 
-Model Experience：视觉主模型通过工具回注原图；本地路径、URL、Data URL 共用此路由，辅助识图按会话通知。
-Token：只传图片与必要分析要求，不复制会话历史；后台摘要有界，完整结果按 ID 查询。
+Model Experience：工具结果接收方能加载原图时直接回注，否则由识别链返回文字，辅助识图按会话通知。
+Token：只传图片与必要分析要求，保存失败仅报告序号及已保存路径，不回显原始编码。
 缓存：工具说明为静态声明；结果进入工具链或动态状态，不修改稳定前缀。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from typing import Any, Dict, Optional
 
-from agent.capabilities import ProviderPolicy
+from agent.capabilities import error_payload
+from agent.capability_config import ProviderPolicy, save_tool_config, set_provider_priority
 from agent.utils import workspace as ws
+from agent.utils.media_files import ImageSaveError
 from agent.vision.capabilities import (
     VISUAL_CAPABILITIES,
     apply_style,
@@ -35,6 +38,25 @@ def _dumps(out: Dict[str, Any]) -> str:
     return json.dumps(out, ensure_ascii=False)
 
 
+async def _save_results(out: dict[str, Any]) -> None:
+    """生成和保存结果分开报告。下载失败不应触发再次生成。"""
+    if not out.get("success"):
+        return
+    try:
+        if isinstance(out.get("image_results"), list):
+            out["file_paths"] = await ws.save_images(out.pop("image_results"))
+        elif out.get("video_url"):
+            out["file_path"] = await ws.save_video(out["video_url"])
+        return
+    except ImageSaveError as exc:
+        out.update(file_paths=exc.saved, failed_indices=exc.failed)
+        detail = str(exc)
+    except Exception as exc:
+        detail = f"本地保存失败（{type(exc).__name__}）"
+    out.update(error_payload(f"远端已生成，{detail}", cause=ErrorCause.STATE, retryable=False,
+                             outcome="generated", hint="请核查已有产物和保存位置，勿自动重新生成"))
+
+
 def _check_provider(provider: str) -> Optional[str]:
     """校验 provider 参数合法性，非法返回错误 JSON。"""
     names = get_visual_router().names()
@@ -47,21 +69,12 @@ def _check_provider(provider: str) -> Optional[str]:
     return None
 
 
-def _main_model_supports_vision() -> bool:
-    """主对话模型是否具备视觉能力（与 think_loop 图片注入门控同源：
-    运行时未就绪返回 None → False 走识别链）。"""
-    from agent.runtime.singleton import get_runtime
-    rt = get_runtime()
-    client = getattr(rt, "llm", None) if rt is not None else None
-    return bool(getattr(getattr(client, "config", None), "supports_vision", False))
-
-
 # ==================================================================
 # 图片/视频理解
 # ==================================================================
 
 async def _recognize_visual(media_path: str, prompt: str, provider: str, kwargs: Dict[str, str],
-                            *, background: bool) -> str:
+                            *, background: bool, video: bool = False) -> str:
     """recognize_image / recognize_video 共用的识别流程：参数归一 → 沙箱校验 → 直注或识别链。"""
     if not media_path:
         media_path = (
@@ -83,8 +96,11 @@ async def _recognize_visual(media_path: str, prompt: str, provider: str, kwargs:
         return err
     provider = provider or "auto"
 
+    from agent.context.media import can_present_tool_image
     from agent.llm.image_utils import is_video_path
-    is_video = is_video_path(media_path)
+    is_video = video or is_video_path(media_path)
+    if is_video and media_path.startswith("data:"):
+        return tool_error("视频识别需要文件路径或 HTTP(S) 地址", cause=ErrorCause.PARAM, retryable=False)
     is_remote = media_path.startswith(("http://", "https://", "data:image/"))
     if not is_remote:
         try:
@@ -100,7 +116,7 @@ async def _recognize_visual(media_path: str, prompt: str, provider: str, kwargs:
     desc_prompt = prompt or (
         "请简要描述这个视频的内容。" if is_video else "请简要描述这张图片的内容。"
     )
-    if not is_video and provider == "auto" and _main_model_supports_vision():
+    if not is_video and provider == "auto" and can_present_tool_image(media_path):
         return _dumps({
             "success": True,
             "image_path": media_path,
@@ -111,7 +127,7 @@ async def _recognize_visual(media_path: str, prompt: str, provider: str, kwargs:
     async def recognize() -> str:
         out = await get_visual_router().run(
             "understand", "视频识别" if is_video else "图片识别", provider=provider,
-            image_path=media_path, prompt=desc_prompt,
+            image_path=media_path, prompt=desc_prompt, **({"is_video": True} if is_video else {}),
         )
         if out.get("success"):
             # 长 OCR 结果在后台通知中可能被截断，先展示实际路由与失败原因。
@@ -142,10 +158,9 @@ async def recognize_image(image_path: str = "", prompt: str = "", provider: str 
                           background: bool = True, **kwargs: str) -> str:
     """识别/分析图片内容（视频请用 recognize_video）。支持本地文件、URL 或图片 Data URL。
 
-    主模型具备视觉能力时：本地路径、URL、Data URL 均不调用识别链，原图
-    直接注入工具链尾部（动态区，不动前缀缓存），当前上下文已有图片直接复用。
-    已呈现图片的 OCR 和细节分析由主模型完成；显式指定 provider 才强制走识别链。
-    主模型无视觉能力时：默认后台识别，返回任务 ID，结果经所属会话的内部通知送达。
+    当前主模型支持图片的传输格式时直接看原图，已呈现的图片可直接复用。
+    仅接受 URL 的主模型无法直收本地文件和 Data URL。主模型无法直收或显式指定
+    provider 时走辅助识别，默认返回后台任务 ID，结果经所属会话的内部通知送达。
 
     Args:
         image_path: 图片的本地路径、HTTP(S) URL 或 Data URL
@@ -171,7 +186,7 @@ async def recognize_video(video_path: str = "", prompt: str = "", provider: str 
         provider: auto（默认，按该模型类型的优先级与切换设置路由）或指定提供者名
         background: 默认后台识别并通知所属会话，false 同步返回描述
     """
-    return await _recognize_visual(video_path, prompt, provider, kwargs, background=background)
+    return await _recognize_visual(video_path, prompt, provider, kwargs, background=background, video=True)
 
 
 # ==================================================================
@@ -235,8 +250,7 @@ async def generate_image(
             prompt=prompt, image_size=image_size, n=n, num_inference_steps=num_inference_steps,
             reference_images=images, options=options,
         )
-        if out.get("success") and isinstance(out.get("image_results"), list):
-            out["file_paths"] = await ws.save_images(out.pop("image_results"))
+        await _save_results(out)
         return _dumps(out)
     except Exception as exc:
         return error_from_exception(exc, action="图片生成")
@@ -278,7 +292,7 @@ async def edit_image(
             num_inference_steps=num_inference_steps, image_size=image_size, n=n, options=options,
         )
         if out.get("success") and isinstance(out.get("image_results"), list):
-            out["file_paths"] = await ws.save_images(out.pop("image_results"))
+            await _save_results(out)
             out["source_images"] = ["inline image" if src.startswith("data:") else src for src in images]
             if image_path:
                 out["source_image"] = "inline image" if image_path.startswith("data:") else image_path
@@ -328,15 +342,20 @@ async def generate_video(
     duration = duration or int(get_default_param("video_duration", 0) or 0)
     resolution = resolution or str(get_default_param("video_resolution", ""))
 
+    def prepare_frames() -> tuple[str, str, list[str]]:
+        first = ws.to_image_value(first_frame_image or image_url) if (first_frame_image or image_url) else ""
+        last = ws.to_image_value(last_frame_image) if last_frame_image else ""
+        return first, last, [ws.to_image_value(item) for item in ws.parse_subject_reference(subject_reference)]
+
     try:
-        first_frame = ws.to_image_value(first_frame_image or image_url) if (first_frame_image or image_url) else ""
-        last_frame = ws.to_image_value(last_frame_image) if last_frame_image else ""
-        subjects = [ws.to_image_value(item) for item in ws.parse_subject_reference(subject_reference)]
+        first_frame, last_frame, subjects = await asyncio.to_thread(prepare_frames)
     except ValueError as e:
         return tool_error(str(e), cause=ErrorCause.PERMISSION, retryable=False,
                           hint="请使用工作目录（workspace）内的路径")
     except FileNotFoundError as e:
         return tool_error(str(e), cause=ErrorCause.NOT_FOUND, retryable=False)
+    except OSError as e:
+        return error_from_exception(e, action="读取视频参考图")
 
     out = await get_visual_router().run(
         "video", "视频生成", provider=provider or "auto",
@@ -344,38 +363,44 @@ async def generate_video(
         first_frame_image=first_frame, last_frame_image=last_frame,
         subject_reference=subjects, duration=duration, resolution=resolution, ratio=ratio,
     )
-    if out.get("success") and out.get("video_url"):
-        out["file_path"] = await ws.save_video(out["video_url"])
+    await _save_results(out)
     return _dumps(out)
 
 
+async def _video_task(label: str, op: str, provider: str, model_id: str, **params: Any) -> dict[str, Any]:
+    """已知模型归属时，任务号仅发送给该模型。"""
+    if model_id:
+        if provider not in ("", "auto", "models") or not model_id.strip():
+            return error_payload("model_id 仅可指定 models 的有效配置 ID", cause=ErrorCause.PARAM, retryable=False)
+        provider = "models"
+        params["model_id"] = model_id.strip()
+    return await get_visual_router().run("video", label, provider=provider or "auto", op=op, **params)
+
+
 @deferred_tool(name="query_video_task", group=_group, tags=["core"], timeout=300.0)
-async def query_video_task(task_id: str, download: bool = True, provider: str = "auto") -> str:
+async def query_video_task(task_id: str, download: bool = True, provider: str = "auto", model_id: str = "") -> str:
     """查询视频生成任务状态；任务成功时可下载视频到本地并返回文件路径。
 
     Args:
         task_id: 视频任务 ID（由创建任务响应或任务列表获得）
         download: 任务成功时是否下载视频到本地（默认是）
         provider: auto（默认，按该模型类型的优先级与切换设置路由）或指定提供者名
+        model_id: 有创建回执时传原模型配置 ID，只在原模型查询
     """
     if not task_id.strip():
         return tool_error("未提供 task_id", cause=ErrorCause.PARAM, retryable=False)
-    err = _check_provider(provider)
-    if err:
-        return err
     from core.tool_schema import coerce_bool_arg
     download = coerce_bool_arg(download, True)
 
-    out = await get_visual_router().run(
-        "video", "视频任务查询", provider=provider or "auto", op="query", task_id=task_id.strip(),
-    )
-    if out.get("success") and out.get("status") == "succeeded" and download and out.get("video_url"):
-        out["file_path"] = await ws.save_video(out["video_url"])
+    out = await _video_task("视频任务查询", "query", provider, model_id, task_id=task_id.strip())
+    if download and out.get("status") == "succeeded":
+        await _save_results(out)
     return _dumps(out)
 
 
 @deferred_tool(name="list_video_tasks", group=_group, tags=["core"])
-async def list_video_tasks(page_num: int = 1, page_size: int = 20, status: str = "", provider: str = "auto") -> str:
+async def list_video_tasks(page_num: int = 1, page_size: int = 20, status: str = "",
+                           provider: str = "auto", model_id: str = "") -> str:
     """分页查询近 7 天的视频生成任务列表（仅支持的协议生效）。
 
     Args:
@@ -383,32 +408,26 @@ async def list_video_tasks(page_num: int = 1, page_size: int = 20, status: str =
         page_size: 每页条数
         status: 可选状态过滤：queued/running/succeeded/failed/cancelled/expired
         provider: auto（默认，按该模型类型的优先级与切换设置路由）或指定提供者名
+        model_id: 可选的模型配置 ID，只列出该模型的任务
     """
-    err = _check_provider(provider)
-    if err:
-        return err
-    return _dumps(await get_visual_router().run(
-        "video", "视频任务列表", provider=provider or "auto",
-        op="list", page_num=max(1, int(page_num)), page_size=max(1, int(page_size)), status=status.strip(),
+    return _dumps(await _video_task(
+        "视频任务列表", "list", provider, model_id,
+        page_num=max(1, int(page_num)), page_size=max(1, int(page_size)), status=status.strip(),
     ))
 
 
 @deferred_tool(name="cancel_video_task", group=_group, tags=["core"])
-async def cancel_video_task(task_id: str, provider: str = "auto") -> str:
+async def cancel_video_task(task_id: str, provider: str = "auto", model_id: str = "") -> str:
     """取消排队中的视频任务（不计费）或删除已终结的任务记录（仅支持的协议生效）。
 
     Args:
         task_id: 视频任务 ID
         provider: auto（默认，按该模型类型的优先级与切换设置路由）或指定提供者名
+        model_id: 有创建回执时传原模型配置 ID，只在原模型取消
     """
     if not task_id.strip():
         return tool_error("未提供 task_id", cause=ErrorCause.PARAM, retryable=False)
-    err = _check_provider(provider)
-    if err:
-        return err
-    return _dumps(await get_visual_router().run(
-        "video", "视频任务取消", provider=provider or "auto", op="cancel", task_id=task_id.strip(),
-    ))
+    return _dumps(await _video_task("视频任务取消", "cancel", provider, model_id, task_id=task_id.strip()))
 
 
 # ==================================================================
@@ -440,7 +459,6 @@ async def vision_config(action: str = "capabilities", key: str = "", value: str 
             understand_provider_policy.<提供者名>（JSON 对象，可设 timeout 秒数、fallback 布尔值，{} 恢复默认）
         value: set 时必填，配置值（provider_priority 用 JSON 数组字符串）
     """
-    from agent.config import save_config_value
     from core.config import ConfigManager
 
     action = action.strip().lower() or "capabilities"
@@ -448,7 +466,7 @@ async def vision_config(action: str = "capabilities", key: str = "", value: str 
 
     if action == "get":
         return _dumps({"success": True, "config": {
-            "provider_priority": ConfigManager.get("vision_provider_priority", {}),
+            "provider_priority": ConfigManager.get(router.config_key, {}),
             "understand_provider_policy": ConfigManager.get("vision_understand_provider_policy", {}),
             "default_image_size": get_default_param("image_size", "1024x1024"),
             "default_video_resolution": get_default_param("video_resolution", ""),
@@ -461,21 +479,7 @@ async def vision_config(action: str = "capabilities", key: str = "", value: str 
         from agent.vision.guide import VISUAL_CAPABILITY_GUIDE
         matrix: Dict[str, Any] = {}
         for cap, guide in VISUAL_CAPABILITY_GUIDE.items():
-            chain = router.chain(cap)
-            providers_info = []
-            available = False
-            for name in chain:
-                impl = router.get(name)
-                if impl is None or cap not in impl.capabilities:
-                    providers_info.append({"name": name, "configured": False, "note": "不支持该能力"})
-                    continue
-                try:
-                    ready = impl.is_configured(cap)
-                except Exception:
-                    ready = False
-                providers_info.append({"name": name, "configured": ready})
-                available = available or ready
-            matrix[cap] = {**guide, "chain": chain, "available": available, "providers": providers_info}
+            matrix[cap] = {**guide, **router.availability(cap)}
         return _dumps({
             "success": True,
             "capabilities": matrix,
@@ -509,49 +513,38 @@ async def vision_config(action: str = "capabilities", key: str = "", value: str 
             policies[name] = options
         else:
             policies.pop(name, None)
-        save_config_value("vision_understand_provider_policy", policies)
-        return _dumps({"success": True, "key": key, "value": options})
+        return save_tool_config("vision_understand_provider_policy", policies, key=key, value=options)
 
     if key in _SCALAR_KEYS:
+        from core.config import ConfigRegistry
+
         config_key = _SCALAR_KEYS[key]
-        parsed: Any = int(value) if key == "default_video_duration" else str(value)
-        save_config_value(config_key, parsed)
-        return _dumps({"success": True, "key": key, "value": parsed})
+        item = ConfigRegistry.get_item(config_key)
+        if item is None:
+            return tool_error(f"配置项未注册: {config_key}", cause=ErrorCause.CONFIG, retryable=False)
+        try:
+            parsed = item.clamp(item.coerce_value(value))
+        except ValueError as exc:
+            return tool_error(str(exc), cause=ErrorCause.PARAM, retryable=False)
+        return save_tool_config(config_key, parsed, key=key, value=parsed)
 
     if key.startswith("style_presets."):
         name = key.split(".", 1)[1].strip()
         if not name:
             return tool_error("style_presets 键必须带预设名，如 style_presets.nekomimi_maid",
                               cause=ErrorCause.PARAM, retryable=False)
-        presets = dict(ConfigManager.get("vision_style_presets", {}) or {})
+        current = ConfigManager.get("vision_style_presets", {})
+        if not isinstance(current, dict):
+            return tool_error("风格预设配置须为 JSON 对象", cause=ErrorCause.CONFIG, retryable=False)
+        presets = current.copy()
         if str(value).strip():
             presets[name] = str(value)
         else:
             presets.pop(name, None)
-        save_config_value("vision_style_presets", presets)
-        return _dumps({"success": True, "key": key, "style_presets": presets})
+        return save_tool_config("vision_style_presets", presets, key=key, style_presets=presets)
 
     if key.startswith("provider_priority."):
-        cap = key.split(".", 1)[1].strip()
-        if cap not in VISUAL_CAPABILITIES:
-            return tool_error(f"未知能力名: {cap}", cause=ErrorCause.PARAM, retryable=False,
-                              hint=f"可选: {' / '.join(VISUAL_CAPABILITIES)}")
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            parsed = [p.strip() for p in value.split(",") if p.strip()]
-        names = router.names()
-        unknown = [p for p in parsed if isinstance(p, str) and p not in names]
-        if not isinstance(parsed, list) or unknown:
-            return tool_error(
-                f"provider_priority 值非法: {value}",
-                cause=ErrorCause.PARAM, retryable=False,
-                hint=f"提供者可选: {' / '.join(names)}，示例 '[\"models\"]'",
-            )
-        priority = dict(ConfigManager.get("vision_provider_priority", {}) or {})
-        priority[cap] = list(parsed)
-        save_config_value("vision_provider_priority", priority)
-        return _dumps({"success": True, "key": key, "chain": router.chain(cap)})
+        return set_provider_priority(router, VISUAL_CAPABILITIES, key, value)
 
     return tool_error(f"不支持的配置键: {key}", cause=ErrorCause.PARAM, retryable=False,
                       hint="可选: default_image_size / default_video_resolution / "

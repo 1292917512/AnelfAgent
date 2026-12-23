@@ -59,7 +59,7 @@ _LATEST_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
 async def latest(source: str = "") -> FileResponse:
     """最新一帧画面预览（默认全局最新；source 指定源）。"""
     import os
-    path = _vision.latest_frame(source)
+    path = _vision.preview_file(source)
     if path is None:
         raise HTTPException(404, "尚无画面")
     mime = _LATEST_MIME.get(os.path.splitext(path)[1].lower(), "image/jpeg")

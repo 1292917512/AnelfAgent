@@ -6,13 +6,11 @@
 
 from __future__ import annotations
 
-import base64
 import json
-import mimetypes
 import os
-import time
 from typing import Callable, List, NamedTuple
 
+from agent.utils import media_files
 from core.latebind import LateBinding
 from core.network import async_network_client
 
@@ -65,13 +63,10 @@ def to_image_value(path_or_url: str) -> str:
     """将图片输入规范化为 URL 或 data:base64；本地路径做沙箱校验并读文件转码。"""
     if path_or_url.startswith(("http://", "https://", "data:image/", "mm_file://")):
         return path_or_url
-    resolved = resolve_workspace_path(path_or_url)
-    if not os.path.exists(resolved):
-        raise FileNotFoundError(f"图片不存在: {path_or_url}")
-    mime_type = mimetypes.guess_type(os.path.basename(resolved))[0] or "image/png"
-    with open(resolved, "rb") as f:
-        raw = f.read()
-    return f"data:{mime_type};base64,{base64.b64encode(raw).decode()}"
+    from agent.llm.image_utils import load_image_from_path
+
+    image = load_image_from_path(resolve_workspace_path(path_or_url), fallback_mime="image/png")
+    return f"data:{image.mime_type};base64,{image.data}"
 
 
 def parse_subject_reference(value: str) -> List[str]:
@@ -90,57 +85,23 @@ def parse_subject_reference(value: str) -> List[str]:
 
 
 def _upload_dir(kind: str) -> str:
-    save_dir = os.path.join(os.path.abspath(get_workspace_root()), "uploads", kind)
-    os.makedirs(save_dir, exist_ok=True)
-    return save_dir
-
-
-def _rel(path: str) -> str:
-    return os.path.relpath(path, os.getcwd()).replace("\\", "/")
+    return os.path.join(os.path.abspath(get_workspace_root()), "uploads", kind)
 
 
 def save_audio(audio_bytes: bytes, fmt: str = "mp3", prefix: str = "gen", kind: str = "audio") -> str:
-    """保存音频到 workspace/uploads/<kind>/，返回相对路径。"""
-    fname = f"{prefix}_{int(time.time() * 1000)}.{fmt}"
-    fpath = os.path.join(_upload_dir(kind), fname)
-    with open(fpath, "wb") as f:
-        f.write(audio_bytes)
-    return _rel(fpath)
+    """保存音频到工作区相应的媒体目录。"""
+    return media_files.save_bytes(audio_bytes, _upload_dir(kind), f".{fmt}", prefix)
 
 
 async def save_images(image_results: List[str], prefix: str = "gen") -> List[str]:
-    """下载/解码图片结果（URL 或 data:base64）保存到 workspace/uploads/image/。"""
-
-    saved: List[str] = []
-    for i, src in enumerate(image_results):
-        if src.startswith("data:image/"):
-            header, b64 = src.split(",", 1)
-            img_bytes = base64.b64decode(b64)
-            ext = ".webp" if "webp" in header else ".png" if "png" in header else ".jpg"
-        else:
-            async with async_network_client(timeout=60.0) as client:
-                resp = await client.get(src, follow_redirects=True)
-                resp.raise_for_status()
-                img_bytes = resp.content
-                ct = resp.headers.get("content-type", "image/png")
-                ext = ".webp" if "webp" in ct else ".png" if "png" in ct else ".jpg"
-        fname = f"{prefix}_{int(time.time() * 1000)}_{i}{ext}"
-        fpath = os.path.join(_upload_dir("image"), fname)
-        with open(fpath, "wb") as f:
-            f.write(img_bytes)
-        saved.append(_rel(fpath))
-    return saved
+    """按生成顺序保存图片到工作区。"""
+    return await media_files.save_images(
+        image_results, _upload_dir("image"), lambda timeout: async_network_client(timeout=timeout), prefix,
+    )
 
 
 async def save_video(video_url: str, prefix: str = "gen") -> str:
-    """下载视频保存到 workspace/uploads/video/，返回相对路径。"""
-
-    async with async_network_client(timeout=300.0) as client:
-        resp = await client.get(video_url, follow_redirects=True)
-        resp.raise_for_status()
-        data = resp.content
-    fname = f"{prefix}_{int(time.time() * 1000)}.mp4"
-    fpath = os.path.join(_upload_dir("video"), fname)
-    with open(fpath, "wb") as f:
-        f.write(data)
-    return _rel(fpath)
+    """将视频流式保存到工作区。"""
+    return await media_files.save_video(
+        video_url, _upload_dir("video"), lambda timeout: async_network_client(timeout=timeout), prefix,
+    )

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any, Dict, Optional, Type
 
+from agent.media_api import unregister_media_components
 from core.entity import BaseEntity, EntityRegistry, EntityType
 from core.log import log
 from core.registration import import_registered_module, registration_transaction
@@ -131,6 +132,8 @@ class ChannelManager(BaseEntity):
         """回收实例、监听和工具；替换实例时保留启停意图与已学习的路由。"""
         channel = self._channels.pop(channel_id, None)
         if channel:
+            if not replacing:
+                unregister_media_components(f"channels.{channel_id}")
             try:
                 from core.config import ConfigManager
                 ConfigManager.remove_listener(channel._config_key_prefix, channel._on_config_changed)
@@ -267,6 +270,8 @@ class ChannelManager(BaseEntity):
             channel._status = ChannelStatus.ERROR
             log(f"频道停止失败: {channel_id} -> {exc}", "ERROR", tag="通道")
             return False
+        finally:
+            unregister_media_components(f"channels.{channel_id}")
 
     async def activate_channel(self, channel_id: str) -> bool:
         """动态加载并启动一个未注册的频道（启动期因 enabled=false 被跳过的频道）。

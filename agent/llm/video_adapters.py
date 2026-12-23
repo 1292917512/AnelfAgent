@@ -9,11 +9,19 @@ MediaClient 不感知具体差异，统一通过适配器构建请求、解析�
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.llm.adapter_base import AdapterRegistry, AdapterRequest, check_base_resp, host_root
+
+
+def validate_video_task_id(task_id: str) -> str:
+    """任务号必须能安全用作单个 URL 路径段，不允许改变协议的请求路径。"""
+    if not re.fullmatch(r"[A-Za-z0-9._~:=+-]{1,512}", task_id) or task_id in {".", ".."}:
+        raise ValueError("无效的视频任务编号")
+    return task_id
 
 
 @dataclass(slots=True)
@@ -41,7 +49,7 @@ VideoGenRequest = AdapterRequest
 class VideoTaskState:
     """归一化的视频任务状态。"""
 
-    status: str  # processing / succeeded / failed
+    status: str  # 远端任务状态 processing / succeeded / failed，下载地址由客户端独立核验
     video_url: str = ""
     error: str = ""
     file_id: str = ""
@@ -133,8 +141,6 @@ class OpenAIVideoAdapter(VideoGenAdapter):
         status = result.get("status", "")
         if status in ("succeeded", "complete", "Succeed"):
             video_url = _extract_openai_video_url(result)
-            if not video_url:
-                return VideoTaskState(status="failed", error=f"任务完成但未返回视频地址: {result}", raw=result)
             return VideoTaskState(status="succeeded", video_url=video_url, raw=result)
         if status in ("failed", "error", "Failed"):
             return VideoTaskState(status="failed", error=f"视频生成失败: {result}", raw=result)
@@ -313,8 +319,6 @@ class MiniMaxV2Adapter(VideoGenAdapter):
         status = task.get("status", "")
         if status == "succeeded":
             video_url = (task.get("content") or {}).get("url", "")
-            if not video_url:
-                return VideoTaskState(status="failed", error=f"任务完成但未返回视频地址: {result}", raw=result)
             return VideoTaskState(status="succeeded", video_url=video_url, raw=result)
         if status in ("failed", "cancelled", "expired"):
             error = task.get("error") or {}
@@ -417,8 +421,6 @@ class DashScopeVideoAdapter(VideoGenAdapter):
         status = output.get("task_status", "")
         if status == "SUCCEEDED":
             video_url = output.get("video_url", "")
-            if not video_url:
-                return VideoTaskState(status="failed", error=f"任务完成但未返回视频地址: {result}", raw=result)
             return VideoTaskState(status="succeeded", video_url=video_url, raw=result)
         if status in ("FAILED", "CANCELED", "UNKNOWN"):
             error = output.get("message", "") or f"视频任务 {status}"

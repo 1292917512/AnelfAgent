@@ -70,10 +70,10 @@ class MiniMaxVisualProvider:
             return await self._image_edit(**kwargs)
         raise CapabilityNotSupported(f"minimax 组件不支持能力 '{capability}'")
 
-    async def _understand(self, *, image_path: str, prompt: str) -> Dict[str, Any]:
+    async def _understand(self, *, image_path: str, prompt: str, is_video: bool = False) -> Dict[str, Any]:
         from entities._sdk import is_video_path
         from entities.minimax.client import image_to_data_url
-        if is_video_path(image_path):
+        if is_video or is_video_path(image_path):
             # understand_image 仅接受图片格式，视频不在本组件能力内
             raise CapabilityNotSupported("minimax 组件不支持视频识别")
         client = _client()

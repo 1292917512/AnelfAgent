@@ -211,5 +211,7 @@
   "lastChange": "最近画面变化",
   "toggleSource": "启用 {{name}}",
   "idle": "待机",
-  "noSources": "暂无视觉源，启用提供视觉能力的实体后可在此查看。"
+  "recentFrame": "近期有画面",
+  "lastReceived": "最近收到画面 · {{age}}",
+  "noSources": "暂无视觉源。启用能提供画面的频道或实体，也可从外部推送画面。"
 }

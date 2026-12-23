@@ -51,6 +51,18 @@ audio_bytes = audio.value
   `native_only=True` 禁止普通聊天模型回退；不设置时遵循判断配置。SDK 不自动注入当前会话，
   调用方按任务提供必要上下文，不跨会话读取隐含状态。判断答案的否定不是故障，不会因答案为否而重试。
 - `list_models("vision")` 等接口仅列出按优先级排列的已启用配置 ID，不暴露密钥或发起联网检查。
+  带 `supports_vision` 的对话模型自动加入视觉候选。自动选择和指定 `model_id` 都使用
+  `routing_types` 判定能力，无需再复制一份视觉模型配置。
+  `list_video_understanding_models()` 进一步筛出声明 `supports_video` 的视觉模型。
+- 频道与实体均通过所在 SDK 的 `get_model_api()` 使用这些能力。视觉和声音工具默认复用
+  同一模型协议和配置，独立组件的选择与模型排序分层，详见[能力路由](vision-and-capabilities.md#配置边界)。
+  供应商地址已经写到 `/chat/completions`、`/responses` 或 `/messages` 时，
+  切换媒体端点会先移除原操作路径，保留网关前缀。
+- `generate_video` 的 `timeout` 覆盖提交、轮询和获取下载地址。生成结果未确认时，
+  `MediaOutcomeUnknown.references` 携带已知的本地模型和任务编号。拿到两项后可用
+  `await api.query_video_task(**exc.references)` 查回进度，避免重复创建。进程内还可调用
+  `list_video_tasks` 和 `cancel_video_task`，传入原 `model_id` 可固定账户。
+  HTTP SDK 仅公开生成和查询，见 [HTTP 频道](../channels/http_api/README.md#sdk-模型与工具)。
 
 模型配置管理、调用协议、韧性重试、用量口径与内部辅助调用的现状说明。修改 `agent/llm/`、
 `entities/model_control/` 或用量统计时按需阅读；缓存排查见[上下文缓存分册](context-cache.md)。

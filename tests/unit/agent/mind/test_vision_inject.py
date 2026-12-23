@@ -33,6 +33,19 @@ def _make_messages() -> List[Dict]:
 class TestApplyVisionDirectInject:
     """视觉模型按会话行号把图片注入发送者的消息。"""
 
+    async def test_url_only_model_gets_remote_image_and_usable_local_references(self, tmp_path, monkeypatch):
+        from core.path import ConfigPaths
+
+        monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
+        config = LLMClientConfig(name="url", supports_vision=True, vision_format="url")
+        images = [ImageContent(data="https://example.com/frame.png"), ImageContent(data="/tmp/a.jpg", is_url=True),
+                  ImageContent(data=f"data:image/jpeg;base64,{_TINY_B64}")]
+        content = (await apply_vision(_make_mind(config), _make_messages(), {1: images}))[-1]["content"]
+        assert [b["image_url"]["url"] for b in content if b["type"] == "image_url"] == [images[0].data]
+        notice = content[-1]["text"]
+        assert "recognize_image" in notice and "/tmp/a.jpg" in notice and _TINY_B64 not in notice
+        assert next(tmp_path.rglob("inbound_*.jpg")).as_posix() in notice
+
     async def test_base64_image_injected_as_block(self) -> None:
         config = LLMClientConfig(name="v", supports_vision=True, vision_format="base64")
         messages = _make_messages()

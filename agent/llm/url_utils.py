@@ -85,9 +85,11 @@ def join_endpoint(base_url: str, path: str) -> str:
     tail = path.rsplit("/", 1)[-1]
     if tail and lower.endswith("/" + tail.lower()):
         return base
+    # 同一配置也可用于其他协议，例如视频理解复用填有 /responses 的连接。
+    base, _ = split_endpoint_suffix(base)
     # base 以 /vN 结尾且 path 自带版本前缀：剥离 path 的版本段防双版本
     # （覆盖 Z.AI /v4 这类非 v1 渠道）
-    if _VERSION_TAIL_RE.search(lower):
+    if _VERSION_TAIL_RE.search(base):
         stripped = _VERSION_HEAD_RE.sub("", path)
         if stripped and stripped != path:
             return base + stripped

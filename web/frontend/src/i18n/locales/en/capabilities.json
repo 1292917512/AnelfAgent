@@ -1,5 +1,9 @@
 {
-  "hint": "Automatic mode follows registered components. Reordering or changing members creates a custom chain. Failed calls try the next provider. Configured means prerequisites are present, not that a remote service is currently reachable.",
+  "hint": "Automatic mode uses the protocols and priority set in Models. Change this order to prefer a separate component or limit which providers can run. Model settings and provider policies control fallback.",
+  "modelOrder": "Model order · {{models}}",
+  "fallbackOn": "Fallback allowed",
+  "fallbackOff": "Fallback off",
+  "invalidChain": "Automatic calls are paused for this invalid order. Restore automatic selection or choose providers again.",
   "automatic": "Automatic", "custom": "Custom order", "readyChain": "First: {{name}} · {{count}} configured",
   "unavailable": "No configured providers in this chain", "configured": "Configured", "notConfigured": "Needs configuration",
   "missing": "Component not registered", "moveUp": "Move {{name}} up", "moveDown": "Move {{name}} down", "remove": "Remove {{name}} from chain",

@@ -7,12 +7,39 @@ Token：相同图像内容在当前上下文中只保留一份，避免重复视
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Literal
 
 from agent.llm import image_utils
 from agent.llm.config import LLMClientConfig
 from agent.llm.types import ImageContent
+from agent.messages.media import media_reference
+
+_image_target: ContextVar[Literal["none", "url", "all"]] = ContextVar("tool_image_target", default="none")
+
+
+@contextmanager
+def tool_image_target(config: LLMClientConfig | None) -> Iterator[None]:
+    """将本次工具结果接收方的图片输入能力传入工具，不向工具传递客户端或凭据。"""
+    target: Literal["none", "url", "all"] = "none"
+    if config is not None and config.supports_vision:
+        if config.supports_base64_vision:
+            target = "all"
+        elif config.supports_url_vision:
+            target = "url"
+    token = _image_target.set(target)
+    try:
+        yield
+    finally:
+        _image_target.reset(token)
+
+
+def can_present_tool_image(source: str) -> bool:
+    """Base64 接收方可由上下文代为下载，纯 URL 接收方仅接受网络图片。"""
+    target = _image_target.get()
+    return target == "all" or (target == "url" and source.startswith(("https://", "http://")))
 
 
 def _already_present(
@@ -51,12 +78,11 @@ async def build_image_blocks(
 ) -> list[dict[str, Any]]:
     """按传输能力准备原图，省略当前上下文已有的图片并明确报告加载失败。"""
     sources = list({
-        (image.data, image.mime_type): ImageContent(
-            image.data, image.mime_type, image.data.startswith(("http://", "https://")),
-        )
+        (image.data, image.mime_type): ImageContent.from_source(image.data, image.mime_type)
         for image in images
     }.values())
     duplicates = 0
+    references: list[str] = []
     if config.supports_base64_vision:
         prepared, fallbacks, failed = await image_utils.ensure_base64_report(sources)
         if not config.supports_url_vision:
@@ -65,7 +91,14 @@ async def build_image_blocks(
             fallbacks = []
     else:
         prepared = [image for image in sources if image.is_url]
-        failed = [image_utils.image_reference_text(image)[:80] for image in sources if not image.is_url]
+        failed = []
+        for image in sources:
+            if not image.is_url:
+                path = await image_utils.image_attachment_source(image, invalid="")
+                if not path:
+                    failed.append(image_utils.image_reference_text(image)[:80])
+                else:
+                    references.append(media_reference("image", path))
         fallbacks = []
     seen = _already_present(prepared, existing_messages)
     blocks: list[dict[str, Any]] = []
@@ -77,6 +110,9 @@ async def build_image_blocks(
         seen.add(key)
         blocks.append(image.to_openai_block(flat_url=config.use_flat_image_url))
     notices: list[str] = []
+    if references:
+        notices.append("当前对话模型只接收网络图片，以下原图未直传，需要时可用 recognize_image 查看。"
+                       + " ".join(references))
     if duplicates:
         notices.append(f"{duplicates} 张相同图片已在当前上下文中，请直接查看已有原图，无需再次识别。")
     if fallbacks:

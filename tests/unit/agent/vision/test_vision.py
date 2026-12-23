@@ -252,6 +252,206 @@ class TestTools:
         assert json.loads(raw)["success"] is True
 
 
+class TestComponentInput:
+    async def test_live_ring_releases_unseen_files_but_keeps_preview_tools_and_context(self, tmp_path, monkeypatch):
+        from pathlib import Path
+
+        from agent.channel import open_vision_stream, vision_look
+        from agent.vision.context import VisionProvider
+        from core.path import ConfigPaths
+        from services.vision import VisionServiceFacade
+
+        monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
+        stream = open_vision_stream("room", mime_type="image/png")
+
+        async def push(color: str) -> Path:
+            receipt = await stream.push(base64.b64decode(small_frame("PNG", color)))
+            assert receipt
+            return Path(receipt["path"])
+
+        first = await push("blue")
+        assert await push("blue") == first
+        preview = VisionServiceFacade().preview_file(stream.key)
+        assert preview and Path(preview) == first
+        by_tool = await push("red")
+        assert json.loads(await vision_look(stream.key))["images"] == [str(by_tool)]
+        by_context = await push("green")
+        assert (await VisionProvider().provide("scope")).media
+        for i in range(20):
+            await push("black" if i % 2 else "white")
+        await asyncio.sleep(0)
+        assert len(list((tmp_path / "vision").iterdir())) == 5 + 3
+        stream.close()
+        assert set((tmp_path / "vision").iterdir()) == {first, by_tool, by_context}
+        del preview
+        assert not first.exists()
+
+    async def test_live_frame_is_held_during_background_use(self, tmp_path, monkeypatch):
+        from pathlib import Path
+
+        from agent.channel import open_vision_stream
+        from agent.vision.face import worker
+        from core.config import ConfigManager
+        from core.path import ConfigPaths
+
+        monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
+        processor = worker.FaceIngestWorker()
+        monkeypatch.setattr(worker, "_worker", processor)
+        ConfigManager.set("face_watch_enabled", True)
+        stream = open_vision_stream("room")
+        receipt = await stream.push(base64.b64decode(small_frame("JPEG")))
+        stream.close()
+        await asyncio.sleep(0)
+        assert Path(receipt["path"]).exists()
+        await processor.close()
+        assert not Path(receipt["path"]).exists()
+
+    async def test_config_reload_revokes_a_frame_still_being_hashed(self, monkeypatch):
+        from agent.channel import vision_look
+        from core.config import ConfigManager
+
+        started, release = threading.Event(), threading.Event()
+
+        def slow_hash(_path: str) -> list[int]:
+            started.set()
+            assert release.wait(5)
+            return [0] * 16
+
+        framework_mod.bind_source_config()
+        framework_mod.register_source(FakeSource())
+        monkeypatch.setattr(buffer_mod, "grid_dhash", slow_hash)
+        pending = asyncio.create_task(vision_look("fake"))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            ConfigManager.set_persisted({"vision_disabled_sources": "fake"})
+            ConfigManager.set_persisted({"vision_disabled_sources": ""})
+        finally:
+            release.set()
+        assert json.loads(await pending)["cause"] == "state"
+        assert "fake" not in get_vision_buffer().sources
+        assert json.loads(await vision_look("fake"))["image_size"] == [100, 80]
+
+    async def test_stream_catalog_and_frame_lifetime(self, tmp_path, monkeypatch):
+        from agent import channel
+        from agent.vision.context import VisionProvider
+        from agent.vision.tools import vision_sources
+        from core.path import ConfigPaths
+        from entities import _sdk
+        from services.vision import VisionServiceFacade
+
+        monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
+        assert channel.open_vision_stream is _sdk.open_vision_stream
+        portal = VisionServiceFacade()
+        stream = channel.open_vision_stream("live", display_name="测试直播")
+        picture = base64.b64decode(small_frame("JPEG"))
+        assert json.loads(await _sdk.vision_look(stream.key))["cause"] == "state"
+        with pytest.raises(ValueError):
+            await stream.push(b"invalid")
+        first = await stream.push(picture)
+        assert first and first["changed"] and first["source"] == stream.key
+        assert portal.sources()["sources"] == json.loads(vision_sources())["sources"]
+        assert portal.latest_frame(stream.key) == first["path"]
+        provider = VisionProvider()
+        snap = await provider.provide("scope")
+        assert snap and stream.key in snap.content and len(snap.media) == 1
+        again = await stream.push(picture)
+        assert again and not again["changed"] and again["path"] == first["path"]
+        assert not (await provider.provide("scope")).media
+        view = json.loads(await channel.vision_look(stream.key))
+        assert view["images"] == [first["path"]] and "frame_ref" not in view
+        await portal.watch("disable", stream.key)
+        assert not stream.enabled and await stream.push(picture) is None
+        assert portal.latest_frame(stream.key) is None
+        await portal.watch("enable", stream.key)
+        assert stream.enabled and (await stream.push(picture))["changed"]
+        stream.close()
+        assert not stream.enabled and await provider.provide("scope") is None
+
+    async def test_read_callback_is_lazy_and_watcher_stops_on_replacement(self, tmp_path, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        from agent.channel import open_vision_stream, vision_look
+        from core.path import ConfigPaths
+
+        monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
+        read = AsyncMock(return_value=base64.b64decode(small_frame("WEBP")))
+        stream = open_vision_stream("live", mime_type="image/webp", read=read)
+        read.assert_not_awaited()
+        result = json.loads(await vision_look(stream.key))
+        assert result["_multimodal"] and result["images"][0].endswith(".webp")
+        read.assert_awaited_once()
+        watcher = get_vision_watcher()
+        assert await watcher.start(stream.key) is None
+        async with asyncio.timeout(3):
+            while watcher.source_status(stream.key)["capture_count"] == 0:
+                await asyncio.sleep(0.01)
+        current = open_vision_stream("live")
+        stream.close()
+        assert not watcher.watching(stream.key) and not stream.enabled and current.enabled
+        assert current.key not in get_vision_buffer().sources
+
+    async def test_observations_share_one_reader_and_disable_drains_it(self):
+        from agent.channel import open_vision_stream
+        from agent.vision.control import change_source_state
+
+        started, cleaned = asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        async def read() -> bytes | None:
+            nonlocal calls
+            calls += 1
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                cleaned.set()
+            return None
+
+        stream = open_vision_stream("camera", read=read)
+        watcher = get_vision_watcher()
+        async with asyncio.timeout(3):
+            assert await watcher.start(stream.key) is None
+            await started.wait()
+            queued = asyncio.create_task(stream.capture())
+            await asyncio.sleep(0)
+            assert calls == 1
+            await change_source_state(stream.key, False)
+            assert cleaned.is_set()
+            await change_source_state(stream.key, True)
+            assert await queued is None and calls == 1
+        assert stream.enabled and not watcher.watching(stream.key)
+
+    @pytest.mark.parametrize("replace", [True, False])
+    async def test_queued_frame_cannot_resurrect_a_replaced_or_disabled_source(self, replace, tmp_path, monkeypatch):
+        from agent.channel import open_vision_stream
+        from core.path import ConfigPaths
+
+        monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
+        started, release = asyncio.Event(), asyncio.Event()
+        prepare = framework_mod.prepare_image
+
+        async def blocked(*args):
+            started.set()
+            await release.wait()
+            return await prepare(*args)
+
+        monkeypatch.setattr(framework_mod, "prepare_image", blocked)
+        picture = base64.b64decode(small_frame("JPEG"))
+        old = open_vision_stream("room")
+        pending = asyncio.create_task(old.push(picture))
+        await asyncio.wait_for(started.wait(), 3)
+        assert await old.push(picture) is None
+        if replace:
+            open_vision_stream("room")
+        else:
+            framework_mod.set_enabled(old.key, False)
+            framework_mod.set_enabled(old.key, True)
+        release.set()
+        assert await pending is None
+        assert old.key not in get_vision_buffer().sources
+
+
 class TestContextProvider:
     async def test_parallel_scopes_and_new_requests_each_receive_frames(self, fake_hash):
         import asyncio
@@ -394,6 +594,24 @@ class TestContextProvider:
             await provider.provide(f"scope_{i}")
         assert len(provider._seen) == 200
 
+    async def test_fast_feeds_leave_room_for_unseen_and_waiting_frames(self, fake_hash):
+        from agent.vision.context import VisionProvider
+
+        provider = VisionProvider()
+        buffer = get_vision_buffer()
+        await buffer.ingest("/tmp/fake_1.jpg", "quiet")
+        for cycle in range(3):
+            for source in ("live1", "live2", "live3"):
+                await buffer.ingest(f"/tmp/fake_{cycle}.jpg", source)
+            view = await provider.provide("scope")
+            assert view and len(view.media) == 3
+            names = provider.injection_status()["last_media_inject"]["sources"]
+            if cycle == 1:
+                assert names[0] == "quiet"
+                waiting = ({"live1", "live2", "live3"} - set(names)).pop()
+            if cycle == 2:
+                assert names[0] == waiting
+
     async def test_no_active_source_no_injection(self) -> None:
         from agent.vision.context import VisionProvider
         provider = VisionProvider()
@@ -422,12 +640,12 @@ class TestWatcherUnregisteredExit:
         framework_mod.register_source(src)
         watcher = get_vision_watcher()
         assert await watcher.start("fake") is None
+        task = watcher._tasks["fake"]
         framework_mod.unregister_source("fake")
-        task = watcher._tasks.get("fake")
-        assert task is not None
-        import asyncio
-        await asyncio.wait_for(task, timeout=2.0)  # 循环到点自检退出
-        assert task.done()
+        assert not watcher.watching("fake") and not watcher.source_status("fake")
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+        assert task.cancelled()
 
 
 class TestSourceActivation:

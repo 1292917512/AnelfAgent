@@ -13,6 +13,16 @@ from core.registration import belongs_to, record_undo
 class MediaOutcomeUnknown(RuntimeError):
     """非幂等媒体请求已发送但未确认结果；禁止自动换模型或提供者重复提交。"""
 
+    def __init__(self, message: str, *, task_id: str = "") -> None:
+        super().__init__(message)
+        self.task_id = task_id
+        self.model_id = ""
+
+    @property
+    def references(self) -> dict[str, str]:
+        """只返回已确认的任务号与本地模型 ID，方便按原账户查回任务。"""
+        return {k: v for k, v in (("model_id", self.model_id), ("task_id", self.task_id)) if v}
+
 
 @dataclass(slots=True)
 class AdapterRequest:

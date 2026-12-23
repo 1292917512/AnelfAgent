@@ -58,8 +58,8 @@ async def collect_provider_messages(
             for m in clip.media:
                 source = m.data
                 if m.kind == "image":
-                    image = ImageContent(data=source, mime_type=m.mime_type or "image/jpeg", is_url=m.is_url)
-                    if vision:
+                    image = ImageContent.from_source(source, m.mime_type or "image/jpeg")
+                    if vision and config is not None and (config.supports_base64_vision or image.is_url):
                         images.append(image)
                         continue
                     source = await image_attachment_source(image)

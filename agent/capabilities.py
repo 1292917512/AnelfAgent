@@ -4,7 +4,7 @@
 - 核心层定义 ``CapabilityProvider`` 协议与 ``CapabilityRouter`` 路由；
 - 内部模型利用：各领域内置名为 ``models`` 的提供者，桥接模型配置
   （llm_clients.json）中对应类型的模型优先级链；
-- 第三方组件：实体经 entities._sdk 的注册桥把同名协议的提供者挂进路由，
+- 第三方组件：频道经 agent.channel、实体经 entities._sdk 把同一协议的提供者挂进路由，
   未显式配置优先级链时自动加入链尾（即插即用）；
 
 解析语义：
@@ -20,33 +20,20 @@ Model Experience：能力状态区分自动链与显式配置，失败结果保�
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
+from collections.abc import Callable
+from typing import Any, Dict, List, NamedTuple, Optional, Protocol, Tuple, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
-
+from agent.capability_config import ProviderPolicy, provider_chain
 from agent.llm.adapter_base import MediaOutcomeUnknown
+from core.config import ConfigManager
 from core.log import log
-from core.registration import record_mapping
+from core.registration import belongs_to, record_mapping
 from core.sanitizer import sanitize_text
 from core.tool_errors import ErrorCause
-
-if TYPE_CHECKING:
-    from agent.llm.config import ModelType
-    from agent.llm.llm_manager import LLMManager
-    from agent.llm.media_client import MediaClient
 
 
 class ProviderUnavailable(Exception):
     """提供者未配置/不可用，路由器跳过并尝试下一提供者。"""
-
-
-class ProviderPolicy(BaseModel):
-    """单个提供者的尝试时限及失败后是否继续优先级链。"""
-
-    model_config = ConfigDict(frozen=True, strict=True, extra="forbid", allow_inf_nan=False)
-    timeout: float | None = Field(default=None, gt=0)
-    fallback: bool = True
 
 
 class CapabilityNotSupported(Exception):
@@ -61,31 +48,12 @@ class ProviderChainError(RuntimeError):
         self.model_errors = model_errors
 
 
-async def run_media_capability(
-    manager: LLMManager,
-    kind: ModelType,
-    invoke: Callable[[str, MediaClient], Awaitable[Dict[str, Any]]],
-) -> Dict[str, Any]:
-    """将统一媒体调用的模型身份、配置缺失与失败明细映射到能力提供者接口。"""
-    from agent.llm.llm_client import LLMNotConfiguredError
-    from agent.llm.model_execution import ModelCallError, execute_media
-
-    try:
-        result = await execute_media(manager, kind, invoke)
-    except LLMNotConfiguredError as exc:
-        raise ProviderUnavailable(str(exc)) from exc
-    except ModelCallError as exc:
-        raise ProviderChainError(str(exc), exc.errors) from exc
-    result.value.setdefault("model", result.model)
-    return result.value
-
-
 @runtime_checkable
 class CapabilityProvider(Protocol):
     """能力提供者协议：声明能力集合，按能力执行调用。"""
 
     name: str
-    capabilities: frozenset
+    capabilities: frozenset[str]
 
     def is_configured(self, capability: str) -> bool:
         """该能力所需的凭据/模型是否就绪。未就绪时路由器跳过本提供者。"""
@@ -141,6 +109,11 @@ def classify_provider_errors(errors: Dict[str, str]) -> Tuple[ErrorCause, bool, 
     return (ErrorCause.NETWORK, True, "可稍后重试，或在配置中调整该能力的提供者优先级")
 
 
+class _Registration(NamedTuple):
+    owner: str
+    provider: CapabilityProvider
+
+
 class CapabilityRouter:
     """能力路由器：提供者注册表 + 配置化优先级链 + 失败降级分发。
 
@@ -157,8 +130,8 @@ class CapabilityRouter:
         allow_fallback: Callable[[str], bool],
         provider_policy: Callable[[str, str], ProviderPolicy] | None = None,
     ) -> None:
-        self._providers: Dict[str, CapabilityProvider] = {}
-        self._config_key = config_key
+        self._providers: dict[str, _Registration] = {}
+        self.config_key = config_key
         self._default_chain = list(default_chain)
         self._log_tag = log_tag
         self._allow_fallback = allow_fallback
@@ -168,23 +141,36 @@ class CapabilityRouter:
     # 注册表
     # ------------------------------------------------------------------
 
-    def register(self, provider: CapabilityProvider) -> None:
-        """注册提供者（同名覆盖，组件热重载安全）。"""
+    def register(self, provider: CapabilityProvider, *, owner: str = "") -> None:
+        """同一组件重载可替换自身。SDK 声明按调用模块归属，允许复用共享实现类。"""
         name = getattr(provider, "name", "")
-        if not name:
-            raise ValueError("能力提供者缺少 name")
+        if not isinstance(name, str) or not name or name.strip() != name or name == "auto":
+            raise ValueError("能力提供者名称无效")
         caps = getattr(provider, "capabilities", None)
-        if not caps:
+        if not caps or isinstance(caps, str) or any(not isinstance(cap, str) or not cap for cap in caps):
             raise ValueError(f"能力提供者 {name} 未声明 capabilities")
-        record_mapping(self._providers, name, owner=type(provider).__module__)
-        self._providers[name] = provider
+        existing = self._providers.get(name)
+        if owner and (name in self._default_chain or (existing and existing.owner != owner)):
+            raise ValueError(f"能力提供者名称已占用: {name}")
+        owner = owner or type(provider).__module__
+        record_mapping(self._providers, name, owner=owner)
+        self._providers[name] = _Registration(owner, provider)
         log(f"能力提供者已注册: {name} ({sorted(caps)})", "DEBUG", tag=self._log_tag)
 
-    def unregister(self, name: str) -> None:
-        self._providers.pop(name, None)
+    def unregister(self, name: str, *, owner: str = "") -> None:
+        existing = self._providers.get(name)
+        if existing and (not owner or existing.owner == owner):
+            self._providers.pop(name)
+
+    def unregister_by_module(self, module: str) -> None:
+        """移除指定模块注册的提供者，其他组件继续服务。"""
+        for name, registration in list(self._providers.items()):
+            if belongs_to(registration.owner, module):
+                self.unregister(name, owner=registration.owner)
 
     def get(self, name: str) -> Optional[CapabilityProvider]:
-        return self._providers.get(name)
+        entry = self._providers.get(name)
+        return entry.provider if entry else None
 
     def names(self) -> List[str]:
         return list(self._providers)
@@ -199,34 +185,58 @@ class CapabilityRouter:
         配置显式给出非空链时严格按配置（可用于排除组件）；否则为默认链
         + 声明了该能力且未列入的已注册提供者（组件自动入链，即插即用）。
         """
-        from core.config import ConfigManager
+        return self._override(capability) or self.default_chain(capability)
 
-        configured = ConfigManager.get(self._config_key, None)
-        if isinstance(configured, dict):
-            chain = configured.get(capability)
-            if isinstance(chain, list) and chain:
-                return list(dict.fromkeys(str(p) for p in chain))
-        return self.default_chain(capability)
+    def _override(self, capability: str) -> list[str]:
+        configured = ConfigManager.get(self.config_key, {})
+        if configured is None:
+            return []
+        if not isinstance(configured, dict):
+            raise ValueError(f"{self.config_key} 必须是按能力索引的 JSON 对象")
+        return provider_chain(configured.get(capability, []))
+
+    def availability(self, capability: str) -> dict[str, Any]:
+        """面向 AI 的能力矩阵行，省略详细配置并保留不可用原因。"""
+        try:
+            chain = self.chain(capability)
+        except ValueError as exc:
+            return {"chain": [], "available": False, "providers": [], "config_error": str(exc)}
+        providers = []
+        for name in chain:
+            info: dict[str, Any] = {"name": name, "configured": False}
+            impl = self.get(name)
+            if impl is None or capability not in impl.capabilities:
+                info["note"] = "提供者未注册" if impl is None else "不支持该能力"
+            else:
+                try:
+                    info["configured"] = impl.is_configured(capability)
+                except Exception:
+                    info["note"] = "可用性检查失败"
+            providers.append(info)
+        return {"chain": chain, "available": any(p["configured"] for p in providers), "providers": providers}
 
     def default_chain(self, capability: str) -> List[str]:
         """返回自动模式下的提供者顺序，不读取显式覆盖。"""
         base = list(self._default_chain)
-        for name, provider in self._providers.items():
-            if name not in base and capability in getattr(provider, "capabilities", ()):
+        for name, entry in self._providers.items():
+            if name not in base and capability in entry.provider.capabilities:
                 base.append(name)
         return base
 
     def status(self, capabilities: List[str]) -> Dict[str, Any]:
         """各提供者的能力配置状态 + 各能力生效链（面板展示与排障）。"""
-        from core.config import ConfigManager
-
-        configured = ConfigManager.get(self._config_key, {})
-        overrides = {
-            cap: list(dict.fromkeys(str(name) for name in chain))
-            for cap, chain in configured.items() if isinstance(chain, list) and chain
-        } if isinstance(configured, dict) else {}
+        overrides: dict[str, list[str]] = {}
+        config_errors: dict[str, str] = {}
+        defaults = {cap: self.default_chain(cap) for cap in capabilities}
+        for cap in capabilities:
+            try:
+                if chain := self._override(cap):
+                    overrides[cap] = chain
+            except ValueError as exc:
+                config_errors[cap] = str(exc)
         providers: List[Dict[str, Any]] = []
-        for name, provider in self._providers.items():
+        for name, registration in self._providers.items():
+            provider = registration.provider
             caps: Dict[str, bool] = {}
             details: Dict[str, Any] = {}
             for cap in sorted(provider.capabilities):
@@ -248,9 +258,11 @@ class CapabilityRouter:
             })
         return {
             "providers": providers,
-            "chains": {cap: self.chain(cap) for cap in capabilities},
+            "priority_key": self.config_key,
+            "chains": {cap: [] if cap in config_errors else overrides.get(cap, defaults[cap]) for cap in capabilities},
             "overrides": overrides,
-            "defaults": {cap: self.default_chain(cap) for cap in capabilities},
+            "defaults": defaults,
+            **({"config_errors": config_errors} if config_errors else {}),
         }
 
     # ------------------------------------------------------------------
@@ -267,7 +279,7 @@ class CapabilityRouter:
         """按优先级链执行能力调用，返回结果 dict（成功含 success=True，失败含 error）。"""
         explicit = bool(provider and provider != "auto")
         if explicit:
-            impl = self._providers.get(provider)
+            impl = self.get(provider)
             if impl is None:
                 return error_payload(
                     f"未知提供者: {provider}",
@@ -275,7 +287,7 @@ class CapabilityRouter:
                     hint=f"可选: auto / {' / '.join(self._providers)}",
                 )
             if capability not in impl.capabilities:
-                supporters = [n for n, p in self._providers.items() if capability in p.capabilities]
+                supporters = [n for n, entry in self._providers.items() if capability in entry.provider.capabilities]
                 return error_payload(
                     f"提供者 '{provider}' 不支持能力 '{capability}'",
                     cause=ErrorCause.PARAM, retryable=False,
@@ -284,7 +296,11 @@ class CapabilityRouter:
                 )
             chain = [provider]
         else:
-            chain = self.chain(capability)
+            try:
+                chain = self.chain(capability)
+            except ValueError as exc:
+                return error_payload(f"{capability} 的优先级配置无效：{exc}",
+                                     cause=ErrorCause.CONFIG, retryable=False)
 
         chain_fallback = not explicit and self._allow_fallback(capability)
         errors: Dict[str, str] = {}
@@ -292,7 +308,7 @@ class CapabilityRouter:
         skipped: Dict[str, str] = {}
 
         for name in chain:
-            impl = self._providers.get(name)
+            impl = self.get(name)
             if impl is None:
                 skipped[name] = "提供者未注册"
                 continue
@@ -315,10 +331,13 @@ class CapabilityRouter:
             try:
                 async with asyncio.timeout(policy.timeout):
                     result = await impl.run(capability, **kwargs)
+                if result.get("outcome") == "unknown":
+                    return {**result, "success": False, "retryable": False, "provider": name, "capability": capability,
+                            "error": sanitize_text(str(result.get("error") or "远端结果未知，请先核查原任务"))[:200]}
                 if result.get("error") or result.get("success") is False:
                     detail = sanitize_text(str(result.get("error") or "提供者返回失败，但未说明原因"))[:200]
                     errors[name] = detail
-                    if not allow_fallback or result.get("outcome") == "unknown":
+                    if not allow_fallback:
                         return {**result, "success": False, "error": detail,
                                 "provider": name, "capability": capability}
                     continue
@@ -337,7 +356,7 @@ class CapabilityRouter:
                 return error_payload(
                     sanitize_text(str(exc)), cause=ErrorCause.NETWORK, retryable=False,
                     outcome="unknown", provider=name, capability=capability,
-                    hint="请求可能已生成并计费，请先核查服务端结果，勿自动重新生成",
+                    hint="请求可能已生成并计费，请先核查服务端结果，勿自动重新生成", **exc.references,
                 )
             except (CapabilityNotSupported, ProviderUnavailable) as exc:
                 skipped[name] = sanitize_text(str(exc))[:200]

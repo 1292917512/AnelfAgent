@@ -40,30 +40,39 @@ def _resolve_image_path(path: str) -> Path:
     return p
 
 
-def load_image_from_path(path: str | Path) -> ImageContent:
+def _encode_media(raw: bytes | bytearray) -> str:
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _load_visual_file(path: str | Path, label: str, limit: int) -> tuple[Path, str]:
+    """读取前检查体积，读取时也不超过初始大小，避免仍在写入的文件耗尽内存。"""
+    source = _resolve_image_path(str(path))
+    if not source.exists():
+        raise FileNotFoundError(f"{label}路径不存在: {source}")
+    if not source.is_file():
+        raise IsADirectoryError(f"路径不是文件: {source}")
+    size = source.stat().st_size
+    if size > limit:
+        raise ValueError(f"{label}超过体积上限（{limit // 1024 // 1024}MB）: {source}")
+    with source.open("rb") as stream:
+        raw = stream.read(size + 1)
+    if not raw or len(raw) != size:
+        raise ValueError(f"{label}文件为空或读取期间已改变")
+    return source, _encode_media(raw)
+
+
+def load_image_from_path(path: str | Path, *, fallback_mime: str = "image/jpeg") -> ImageContent:
     """从文件路径加载图片并转为 base64 ImageContent（相对路径自动按工作区解析）。"""
-    p = _resolve_image_path(str(path))
-    if not p.exists():
-        raise FileNotFoundError(f"图片路径不存在: {p}")
-    if not p.is_file():
-        raise IsADirectoryError(f"路径不是文件: {p}")
-    if p.stat().st_size > _MAX_IMAGE_DOWNLOAD_BYTES:
-        raise ValueError(f"图片超过体积上限（{_MAX_IMAGE_DOWNLOAD_BYTES // 1024 // 1024}MB）: {p}")
-
-    mime_type, _ = mimetypes.guess_type(str(p))
-    if not mime_type or not mime_type.startswith("image/"):
-        mime_type = "image/jpeg"
-
-    data = base64.b64encode(p.read_bytes()).decode("utf-8")
-    return ImageContent(data=data, mime_type=mime_type)
+    source, data = _load_visual_file(path, "图片", _MAX_IMAGE_DOWNLOAD_BYTES)
+    mime = mimetypes.guess_type(str(source))[0] or ""
+    return ImageContent(data=data, mime_type=mime if mime.startswith("image/") else fallback_mime)
 
 
 def load_image_from_bytes(
     raw: bytes, mime_type: str = "image/jpeg",
 ) -> ImageContent:
     """从字节数据创建 ImageContent。"""
-    data = base64.b64encode(raw).decode("utf-8")
-    return ImageContent(data=data, mime_type=mime_type)
+    return ImageContent(data=_encode_media(raw), mime_type=mime_type)
 
 
 # 下载/读取的体积上限（防异常 URL 或超大文件一次性吃满内存；
@@ -94,27 +103,39 @@ def is_corrupt_inline_image(source: str) -> bool:
     return False
 
 
-async def download_image_to_base64(url: str, timeout: float = 30.0) -> Optional[ImageContent]:
-    """在总时限和体积上限内流式下载图片，失败返回 None。"""
+async def _download_visual(url: str, timeout: float, limit: int, label: str) -> tuple[str, str] | None:
+    """按已解码的字节数限制响应，包含连接、重定向与传输的总时限。"""
+    from core.log import log
 
     try:
         async with asyncio.timeout(timeout):
             async with async_network_client(timeout=timeout, follow_redirects=True) as client:
                 async with client.stream("GET", url) as resp:
                     resp.raise_for_status()
+                    size = resp.headers.get("content-length", "")
+                    if size.isdecimal() and int(size) > limit:
+                        raise ValueError(f"{label}超过体积上限")
                     raw = bytearray()
                     async for chunk in resp.aiter_bytes(chunk_size=64 * 1024):
-                        if len(raw) + len(chunk) > _MAX_IMAGE_DOWNLOAD_BYTES:
-                            raise ValueError("图片超过体积上限")
+                        if len(raw) + len(chunk) > limit:
+                            raise ValueError(f"{label}超过体积上限")
                         raw.extend(chunk)
-                    mime = resp.headers.get("content-type", "image/jpeg").split(";", 1)[0].strip()
-                    if not mime.startswith("image/"):
-                        mime = "image/jpeg"
-                return await asyncio.to_thread(load_image_from_bytes, bytes(raw), mime)
-    except Exception as e:
-        from core.log import log as _log
-        _log(f"图片下载失败 ({url[:80]}): {e}", "DEBUG", tag="媒体")
+                    if not raw:
+                        raise ValueError(f"{label}响应为空")
+                    mime = resp.headers.get("content-type", "").partition(";")[0].strip().lower()
+            return await asyncio.to_thread(_encode_media, raw), mime
+    except Exception as exc:
+        log(f"{label}下载失败 ({type(exc).__name__})", "DEBUG", tag="媒体")
         return None
+
+
+async def download_image_to_base64(url: str, timeout: float = 30.0) -> Optional[ImageContent]:
+    """在总时限和体积上限内流式下载图片，失败返回 None。"""
+    result = await _download_visual(url, timeout, _MAX_IMAGE_DOWNLOAD_BYTES, "图片")
+    if result is None:
+        return None
+    data, mime = result
+    return ImageContent(data=data, mime_type=mime if mime.startswith("image/") else "image/jpeg")
 
 
 # 常见图片格式的 base64 魔数前缀（避免把短 base64 误判为文件路径）
@@ -135,38 +156,20 @@ def is_video_path(path: str) -> bool:
 
 def load_video_from_path(path: str | Path) -> VideoContent:
     """从文件路径加载视频并转为 base64 VideoContent（相对路径自动按工作区解析）。"""
-    p = _resolve_image_path(str(path))
-    if not p.exists():
-        raise FileNotFoundError(f"视频路径不存在: {p}")
-    if not p.is_file():
-        raise IsADirectoryError(f"路径不是文件: {p}")
-
-    mime_type, _ = mimetypes.guess_type(str(p))
-    if not mime_type or not mime_type.startswith("video/"):
-        mime_type = "video/mp4"
-
-    data = base64.b64encode(p.read_bytes()).decode("utf-8")
-    return VideoContent(data=data, mime_type=mime_type)
+    source, data = _load_visual_file(path, "视频", _MAX_VIDEO_DOWNLOAD_BYTES)
+    mime = mimetypes.guess_type(str(source))[0] or ""
+    return VideoContent(data=data, mime_type=mime if mime.startswith("video/") else "video/mp4")
 
 
 async def download_video_to_base64(url: str, timeout: float = 120.0) -> Optional[VideoContent]:
-    """下载 URL 视频并转为 base64 VideoContent。"""
-
-    try:
-        async with async_network_client(timeout=timeout, follow_redirects=True) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            content_type = resp.headers.get("content-type", "")
-            mime = content_type.split(";")[0].strip()
-            if not mime.startswith("video/"):
-                guessed, _ = mimetypes.guess_type(url.split("?", 1)[0])
-                mime = guessed if guessed and guessed.startswith("video/") else "video/mp4"
-            data = base64.b64encode(resp.content).decode("utf-8")
-            return VideoContent(data=data, mime_type=mime)
-    except Exception as e:
-        from core.log import log as _log
-        _log(f"视频下载失败 ({url[:80]}): {e}", "DEBUG", tag="媒体")
+    """按与本地视频相同的体积上限下载，避免在事件循环中编码大文件。"""
+    result = await _download_visual(url, timeout, _MAX_VIDEO_DOWNLOAD_BYTES, "视频")
+    if result is None:
         return None
+    data, mime = result
+    if not mime.startswith("video/"):
+        mime = mimetypes.guess_type(url.partition("?")[0])[0] or ""
+    return VideoContent(data=data, mime_type=mime if mime.startswith("video/") else "video/mp4")
 
 
 def _looks_like_file_path(data: str) -> bool:
@@ -259,7 +262,7 @@ def image_reference_text(image: ImageContent) -> str:
     return "[内联图片]" if may_be_inline_image(image) else image.data
 
 
-async def image_attachment_source(image: ImageContent) -> str:
+async def image_attachment_source(image: ImageContent, *, invalid: str = "图片数据无效") -> str:
     """仅转存内联图片，重投复用文件名以维持消息判重，远程引用不触发下载。"""
     if not may_be_inline_image(image):
         return image.data
@@ -268,7 +271,7 @@ async def image_attachment_source(image: ImageContent) -> str:
     except ValueError as exc:
         from core.log import log
         log(f"内联图片不可用: {exc}", "WARNING", tag="媒体")
-        return "图片数据无效"
+        return invalid
 
 
 def _prepare_local_image(image: ImageContent) -> ImageContent:

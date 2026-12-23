@@ -1,6 +1,8 @@
 /** 视觉能力与人脸识别类型（/vision、/face API）。 */
 
 export interface CapabilityStatus {
+  priority_key: string;
+  config_errors?: Record<string, string>;
   providers: {
     name: string;
     capabilities: string[];
@@ -20,6 +22,8 @@ export interface VisionSourceInfo {
   can_capture: boolean;
   enabled: boolean;
   watching: boolean;
+  active?: boolean;
+  latest_at?: number | null;
 }
 
 // Face（人脸识别 · 核心视觉的眼睛记忆：人物档案 / 识别 / 出现事件）
@@ -200,6 +204,9 @@ export interface VisionFrameInfo {
   path: string;
   source: string;
   captured_at: number;
+  revision?: number;
+  last_received_at?: number;
+  last_change_at?: number;
   width: number;
   height: number;
 }
@@ -207,6 +214,7 @@ export interface VisionFrameInfo {
 export interface VisionStatus {
   watching: string[];
   sources: Record<string, VisionSourceStatus>;
+  source_catalog?: VisionSourceInfo[];
   latest?: VisionFrameInfo | null;
   frames: Record<string, VisionFrameInfo>;
   last_change_at?: number | null;

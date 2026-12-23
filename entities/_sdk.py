@@ -69,6 +69,28 @@ from agent.llm.model_api import (
     VideoContent,
     get_model_api,
 )
+from agent.media_api import (
+    CapabilityNotSupported,
+    CapabilityProvider,
+    CapturedFrame,
+    FrameReader,
+    ProviderUnavailable,
+    VisionReceipt,
+    VisionStream,
+    VisualSource,
+    frame_cells,
+    open_vision_stream,
+    push_external_frame,
+    register_sound_provider,
+    register_vision_source,
+    register_visual_provider,
+    resolve_screen_frame,
+    unregister_sound_provider,
+    unregister_vision_source,
+    unregister_visual_provider,
+    vision_ingest_frame,
+    vision_look,
+)
 from agent.memory.recall_policy import RecallPolicy, recall_options, set_turn_recall_policy
 from core.cancellation import ExecutionSignal, ToolCancelled, current_tool_deadline, get_execution_signal
 from core.context_provider import context_provider
@@ -145,7 +167,7 @@ __all__ = [
     "PreprocessError", "probe", "ensure_16k_mono_wav", "mean_volume_db",
     "detect_silences", "split_wav", "merge_to_wav",
     "register_vision_source", "unregister_vision_source", "vision_ingest_frame",
-    "vision_look", "resolve_screen_frame",
+    "vision_look", "resolve_screen_frame", "open_vision_stream", "push_external_frame", "FrameReader", "VisionStream", "VisionReceipt",
     "VisualSource", "CapturedFrame", "frame_cells",
     "register_visual_provider", "unregister_visual_provider",
     "register_sound_provider", "unregister_sound_provider",
@@ -692,103 +714,6 @@ from agent.audio.ffmpeg import (  # noqa: E402
     split_wav,
 )
 
-# ------------------------------------------------------------------
-# 视觉桥接（延迟导入 agent.vision）
-# ------------------------------------------------------------------
-from agent.vision.capture import CapturedFrame, frame_cells  # noqa: E402  # 桥层再导出
-from agent.vision.framework import VisualSource  # noqa: E402  # 桥层再导出
-
-
-def register_vision_source(source: VisualSource) -> None:
-    """注册视觉源组件（屏幕/摄像头/外部画面桥等接入核心视觉框架）。
-
-    source 需声明 key/display_name，并按类型声明 poll_interval（>0 轮询型，
-    watcher 定频采帧）与 can_capture（即时取帧能力）；外部推送型源帧经
-    vision_ingest_frame 或 POST /api/vision/push 汇入同一缓冲。
-    """
-    from agent.vision.framework import register_source
-    register_source(source)
-
-
-def unregister_vision_source(key: str) -> None:
-    """注销视觉源组件（实体热拔除时调用）。"""
-    from agent.vision.framework import unregister_source
-    unregister_source(key)
-
-
-async def vision_ingest_frame(
-    path: str,
-    source: str,
-    *,
-    width: int = 0,
-    height: int = 0,
-    captured_at: Optional[float] = None,
-) -> tuple:
-    """外部帧汇入视觉缓冲统一入口（判变 + 注入轨迹），返回 (帧, 是否内容级变化)。"""
-    from agent.vision.buffer import get_vision_buffer
-    return await get_vision_buffer().ingest(
-        path, source, width=width, height=height, captured_at=captured_at)
-
-
-def resolve_screen_frame(frame_ref: str) -> CapturedFrame | None:
-    """按本机截屏工具返回的引用取得仍可用于输入定位的原帧。"""
-    from agent.vision.buffer import get_vision_buffer
-    from agent.vision.framework import get_source, is_enabled
-    if get_source("screen") is None or not is_enabled("screen"):
-        return None
-    return get_vision_buffer().screen_capture_for(frame_ref)
-
-
-async def vision_look(source: str = "screen", *, monitor: int | None = None,
-                      region: list[int] | None = None, active_window: bool = False,
-                      expected: CapturedFrame | None = None) -> str:
-    """立即查看指定视觉源的画面（多模态结果契约：顶层 _multimodal+images）。"""
-    from agent.vision.tools import look
-    return await look(source, monitor, region, active_window, expected=expected)
-
-
-# ------------------------------------------------------------------
-# 能力组件桥接（视觉生成 / 声音合成 / 检索提供者接入核心路由）
-# ------------------------------------------------------------------
-from agent.capabilities import (  # noqa: E402  # 桥层再导出（组件实现契约）
-    CapabilityNotSupported,
-    CapabilityProvider,
-    ProviderUnavailable,
-)
-
-
-def register_visual_provider(provider: CapabilityProvider) -> None:
-    """注册视觉能力提供者（图片/视频理解、图像生成/编辑、视频生成组件）。
-
-    provider 需满足 agent.capabilities.CapabilityProvider 协议
-    （name/capabilities + is_configured + run），能力名:
-    understand / image_gen / image_edit / video。
-    """
-    from agent.vision.capabilities import get_visual_router
-    get_visual_router().register(provider)
-
-
-def unregister_visual_provider(name: str) -> None:
-    """注销视觉能力提供者（组件热拔除时调用）。"""
-    from agent.vision.capabilities import get_visual_router
-    get_visual_router().unregister(name)
-
-
-def register_sound_provider(provider: CapabilityProvider) -> None:
-    """注册声音能力提供者（一次性语音合成/音色管理/音乐生成组件）。
-
-    provider 需满足 agent.capabilities.CapabilityProvider 协议，能力名:
-    tts / voice_mgmt / music。
-    """
-    from agent.audio.capabilities import get_sound_router
-    get_sound_router().register(provider)
-
-
-def unregister_sound_provider(name: str) -> None:
-    """注销声音能力提供者（组件热拔除时调用）。"""
-    from agent.audio.capabilities import get_sound_router
-    get_sound_router().unregister(name)
-
 
 def register_retrieval_provider(provider: RetrievalProvider) -> None:
     """注册检索提供者（联网检索/网页读取/仓库文档组件）。
@@ -821,24 +746,18 @@ def assert_module_components_idle(module: str) -> None:
 
 def unregister_module_components(module: str) -> None:
     """移除模块在能力路由中的声明；资源由 Lifecycle 先行关闭。"""
-    from agent.audio.capabilities import get_sound_router
     from agent.audio.providers import get_audio_registry
     from agent.audio.source_fetch import unregister_source_fetchers_by_module
     from agent.hooks_llm.spec import HookRegistry
     from agent.llm.image_adapters import unregister_image_adapters_by_module
+    from agent.media_api import unregister_media_components
     from agent.memory.embedding.worker import unregister_embedding_backlogs
     from agent.retrieval import providers
     from agent.tts.providers import get_tts_registry
-    from agent.vision.capabilities import get_visual_router
-    from agent.vision.framework import all_sources, unregister_source
     from core.provider_keys import unregister_provider_keys_by_module
     from core.registration import belongs_to
 
-    for router in (get_visual_router(), get_sound_router()):
-        for name in router.names():
-            provider = router.get(name)
-            if provider is not None and belongs_to(type(provider).__module__, module):
-                router.unregister(name)
+    unregister_media_components(module)
     audio = get_audio_registry()
     for audio_provider in audio.list():
         if belongs_to(type(audio_provider).__module__, module):
@@ -850,9 +769,6 @@ def unregister_module_components(module: str) -> None:
     for retrieval_provider in providers.list_providers():
         if belongs_to(type(retrieval_provider).__module__, module):
             providers.unregister(retrieval_provider.name)
-    for source in all_sources():
-        if belongs_to(type(source).__module__, module):
-            unregister_source(source.key)
     for spec in HookRegistry.list_all():
         if belongs_to(spec.handler.__module__, module):
             HookRegistry.unregister(spec.name)

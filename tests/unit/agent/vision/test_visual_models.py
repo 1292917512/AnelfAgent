@@ -9,7 +9,6 @@ import litellm
 import pytest
 
 import agent.llm.image_utils as image_utils
-import agent.vision.capabilities as caps_mod
 from agent.llm.types import ImageContent
 from agent.vision.capabilities import ModelsVisualProvider
 
@@ -48,7 +47,7 @@ class _FakeVisionClient:
 def _patch_mgr(monkeypatch: pytest.MonkeyPatch, clients: list) -> None:
     """装配最小模型管理器桩。"""
     monkeypatch.setattr(
-        caps_mod, "_mgr",
+        "agent.llm.model_api.get_llm_manager",
         lambda: SimpleNamespace(get_all_by_type=lambda _t: clients, safe_error=lambda exc, _c: str(exc)),
     )
 
@@ -224,6 +223,8 @@ class TestVisionVideoRouting:
         monkeypatch.setattr(provider, "_run_video_understand", _fake_run_video)
         out = await provider._run_understand("https://example.com/a.webm?x=1", "描述")
         assert out["description"] == "ok"
+        out = await provider._run_understand("https://example.com/watch?id=42", "描述", is_video=True)
+        assert out["description"] == "ok"
 
 
 class _FakeVideoClient:
@@ -247,7 +248,7 @@ class TestVideoCandidateFilter:
     @staticmethod
     def _patch_env(monkeypatch: pytest.MonkeyPatch, clients: list) -> None:
         monkeypatch.setattr(
-            caps_mod, "_mgr",
+            "agent.llm.model_api.get_llm_manager",
             lambda: SimpleNamespace(get_all_by_type=lambda _mt: clients, safe_error=lambda exc, _c: str(exc)),
         )
         monkeypatch.setattr(

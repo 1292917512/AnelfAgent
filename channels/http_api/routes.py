@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Dict
 
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 
+from agent.channel import push_external_frame
 from agent.channel.group_trigger import sample_unmentioned_group_message
 from agent.channel.schemas import (
     AdapterChannel,
@@ -218,7 +219,6 @@ def build_router(adapter: HttpApiChannel) -> APIRouter:
         """外部视觉源推送一帧（与主 web 端 /api/vision/push 同一缓冲入口）。"""
         if not adapter._check_auth(request):
             return {"status": "error", "error": "未认证：缺少或错误的 API Token"}
-        from agent.vision.framework import push_external_frame
         try:
             result = await push_external_frame(
                 req.source, req.image_base64, req.mime_type, req.captured_at)
@@ -237,7 +237,6 @@ def build_router(adapter: HttpApiChannel) -> APIRouter:
             await websocket.close(code=4401)
             return
         await websocket.accept()
-        from agent.vision.framework import push_external_frame
         try:
             while True:
                 message = await websocket.receive()

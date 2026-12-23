@@ -5,6 +5,7 @@ AI 通过两级发现机制按需使用频道功能。
 """
 
 from agent.execution_control import request_execution_stop
+from agent.llm.adapter_base import MediaOutcomeUnknown
 from agent.llm.model_api import (
     ChatResult,
     ChoiceQuestion,
@@ -24,6 +25,27 @@ from agent.llm.model_api import (
     ScoreQuestion,
     VideoContent,
     get_model_api,
+)
+from agent.media_api import (
+    CapabilityNotSupported,
+    CapabilityProvider,
+    CapturedFrame,
+    FrameReader,
+    ProviderUnavailable,
+    VisionReceipt,
+    VisionStream,
+    VisualSource,
+    frame_cells,
+    open_vision_stream,
+    push_external_frame,
+    register_sound_provider,
+    register_vision_source,
+    register_visual_provider,
+    unregister_sound_provider,
+    unregister_vision_source,
+    unregister_visual_provider,
+    vision_ingest_frame,
+    vision_look,
 )
 from core.cancellation import ExecutionSignal, ToolCancelled, get_execution_signal
 from core.network import (
@@ -77,7 +99,13 @@ __all__ = [
     "request_execution_stop", "get_execution_signal", "ExecutionSignal", "ToolCancelled",
     "CredentialField", "register_provider_key", "get_provider_key", "list_provider_keys",
     "set_provider_key", "set_provider_fields",
-    "get_model_api", "ModelAPI", "ModelType", "ModelResult", "ModelCallError", "LLMNotConfiguredError",
+    "open_vision_stream", "push_external_frame", "FrameReader", "VisionStream", "VisionReceipt",
+    "register_vision_source", "unregister_vision_source", "vision_ingest_frame", "vision_look",
+    "VisualSource", "CapturedFrame", "frame_cells",
+    "register_visual_provider", "unregister_visual_provider",
+    "register_sound_provider", "unregister_sound_provider",
+    "CapabilityProvider", "ProviderUnavailable", "CapabilityNotSupported",
+    "get_model_api", "ModelAPI", "ModelType", "ModelResult", "ModelCallError", "LLMNotConfiguredError", "MediaOutcomeUnknown",
     "ChatResult", "ImageContent", "VideoContent", "MusicResult",
     "ChoiceQuestion", "NoulQuestion", "NoulCriteria", "ScoreQuestion", "Question",
     "JsonValue", "JudgmentReport", "JudgmentError",

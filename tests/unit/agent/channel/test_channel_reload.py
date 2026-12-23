@@ -101,6 +101,29 @@ async def _version(cid: str = "reload_demo") -> str:
     return str(json.loads(result)["version"])
 
 
+async def test_streams_follow_channel_restart_rollback_and_stop(runtime):
+    from agent.vision.framework import get_source
+
+    root, manager, _ = runtime
+    declaration = "from agent.channel import open_vision_stream; self.feed = open_vision_stream('main')"
+    for cid in ("reload_demo", "reload_other"):
+        _write_channel(root, cid, start=declaration)
+        await manager.reload_channel(cid)
+    old = manager.get("reload_demo").feed
+    other = manager.get("reload_other").feed
+    assert old.key == "channel:reload_demo:main" and other.key == "channel:reload_other:main"
+    assert old.enabled and other.enabled
+    _write_channel(root, "reload_demo", start=declaration + "; raise RuntimeError('failed')")
+    with pytest.raises(RuntimeError):
+        await manager.reload_channel("reload_demo")
+    current = manager.get("reload_demo").feed
+    old.close()
+    assert current is not old and not old.enabled
+    assert get_source(old.key) is current and other.enabled
+    assert await manager.stop_channel("reload_demo")
+    assert get_source(old.key) is None and other.enabled
+
+
 async def test_reload_refreshes_private_dependencies_tools_and_config_without_restarting_others(runtime):
     root, manager, watcher = runtime
     previous = manager.get("reload_demo")

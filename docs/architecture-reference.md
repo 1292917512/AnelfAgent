@@ -60,6 +60,10 @@ services → web | channels → web/services | entities → agent/services/web/c
 services 的间接依赖）。注意：本地与 CI 的 import-linter 版本可能不同（新版会检出惰性
 in-function import 违层），实体里写 `from agent.` 之前先想到 _sdk 桥，并以新版工具验证。
 
+媒体扩展接口由 `agent.channel` 和 `entities._sdk` 对外提供。频道运行时代码通过前者使用
+模型、画面输入、视觉和声音能力，实体通过后者使用相同契约。直播与摄像头组件负责提供采样，
+核心负责统一接收和呈现，接入示例见[视觉源框架](vision-and-capabilities.md#频道和实体接入)。
+
 ## 进程宿主与生命周期
 
 入口 `launch.py` 是薄组合根：装配 `Application` 后 `app.run()` 三段式运行（启动流程 → 等待关停信号
@@ -196,6 +200,7 @@ from entities._sdk import tool, entity                     # 工具注册
 from entities._sdk import get_llm_manager                   # LLM 访问
 from entities._sdk import push_notify                       # 向 AI 推送系统通知（[push:] 标签）
 from entities._sdk import load_image_from_path              # 图片加载
+from entities._sdk import get_model_api, open_vision_stream # 模型调用与组件画面接入
 from entities._sdk import get_image_content_class, get_model_type_enum
 from entities._sdk import get_embedder, wake_embedding_worker, register_embedding_backlog
 from entities._sdk import download_media_to_uploads         # URL 媒体落盘 uploads
@@ -397,6 +402,10 @@ AI 用 `list_marketplaces` 查看来源，用 `toggle_marketplace(name, enabled)
 | 文件 | 职责 |
 |------|------|
 | `agent/mind/mind.py` | 思维核心、自主循环 |
+| `agent/media_api.py` | 频道与实体共享的媒体接口和组件归属管理 |
+| `agent/vision/inputs.py` / `agent/vision/control.py` | 组件推帧和按需取帧，Web 和工具共用的源目录与启停 |
+| `agent/capabilities.py` / `agent/capability_config.py` | 组件发现、执行、配置校验与回退策略 |
+| `agent/model_provider.py` | 将模型接口适配为视觉与声音提供者 |
 | `agent/mind/prefrontal_cortex.py` / `tool_assembly.py` | PFC 与工具目录分别持有状态；上下文通过各自只读视图消费 |
 | `agent/mind/autonomous.py` | 决策类型、态势模型、元决策 prompt |
 | `agent/context/prompt_layers.py` | Prompt 分层缓存（stable/context/volatile + PromptCacheManager） |

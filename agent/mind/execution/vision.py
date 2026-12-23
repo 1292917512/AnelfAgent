@@ -102,8 +102,7 @@ def split_multimodal_result(output: str) -> tuple[str, list[ImageContent]]:
     if not isinstance(references, list):
         return output, []
     unique = dict.fromkeys(p for p in references if isinstance(p, str) and p)
-    images = [ImageContent(data=p, is_url=p.startswith(("http://", "https://")))
-              for p in list(unique)[:_MAX_TOOL_RESULT_IMAGES]]
+    images = [ImageContent.from_source(p) for p in list(unique)[:_MAX_TOOL_RESULT_IMAGES]]
     parsed["images"] = [image_reference_text(image) for image in images]
     if len(unique) > len(images):
         parsed["omitted_images"] = len(unique) - len(images)

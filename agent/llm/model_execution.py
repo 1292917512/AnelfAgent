@@ -56,7 +56,7 @@ def select_candidates(
     """未指定模型时按类型排序；显式 ID 只允许匹配类型的已启用模型。"""
     if model_id:
         client = manager.get_client_by_id(model_id)
-        candidates = [client] if client and model_type.value in client.config.model_types else []
+        candidates = [client] if client and model_type.value in client.config.routing_types else []
     else:
         candidates = manager.get_all_by_type(model_type)
     if accepts is not None:
@@ -95,17 +95,20 @@ async def execute_candidates(
                 value = await invoke(client)
             media_details = getattr(value, "details", None)
             details = dict(media_details) if isinstance(media_details, dict) else {}
-            if errors and model_type is ModelType.VISION:
+            if errors:
                 details["model_fallback_errors"] = dict(errors)
             return ModelResult(
                 value, client.config.name, client.config.model,
                 details=details,
             )
-        except MediaOutcomeUnknown:
+        except MediaOutcomeUnknown as exc:
+            exc.model_id = client.config.name
             raise
         except Exception as exc:
             if isinstance(exc, TimeoutError) and model_type in (ModelType.IMAGE_GEN, ModelType.IMAGE_EDIT):
-                raise MediaOutcomeUnknown("图片请求超时，远端结果未知，请勿自动重试") from exc
+                unknown = MediaOutcomeUnknown("图片请求超时，远端结果未知，请勿自动重试")
+                unknown.model_id = client.config.name
+                raise unknown from exc
             policy_rejects += classify_llm_error(exc).category is ErrorCategory.CONTENT_POLICY
             detail = manager.safe_error(exc, client).strip() or type(exc).__name__
             errors[client.config.name] = f"{type(exc).__name__}: {detail}"[:500]

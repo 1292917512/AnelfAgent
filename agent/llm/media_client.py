@@ -6,7 +6,7 @@ Constructed from LLMClientConfig by LLMManager.
 视频生成的协议差异由 agent.llm.video_adapters 中的适配器收口，
 语音识别的协议差异由 agent.llm.asr_adapters 中的适配器收口。
 
-模型可见：重排仅接受与本次候选对应的有效评分，异常交由模型链或召回方回退。
+模型可见：重排只接受有效评分。视频生成结果未知时返回已取得的任务编号，供原模型查询。
 Token：正常调用预算不变；无效响应沿既有候选链回退，不追加主模型调用。
 缓存：媒体调用独立于主会话，不改上下文前缀。
 """
@@ -14,17 +14,13 @@ Token：正常调用预算不变；无效响应沿既有候选链回退，不追
 from __future__ import annotations
 
 import asyncio
-import base64
 import io
 import math
-import mimetypes
 import os
-import time
 import wave
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import replace
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -34,6 +30,7 @@ from agent.llm.adapter_base import AdapterRequest, MediaOutcomeUnknown
 from agent.llm.asr_adapters import AsrAdapter, resolve_asr_adapter
 from agent.llm.config import LLMClientConfig
 from agent.llm.image_adapters import ImageGenAdapter, ImageGenParams, ImageResults, resolve_image_adapter
+from agent.llm.image_utils import load_image_from_path
 from agent.llm.music_adapters import MusicAdapter, MusicParams, MusicResult, resolve_music_adapter
 from agent.llm.speech.wav import finalize_wav
 from agent.llm.speech_adapters import (
@@ -41,12 +38,15 @@ from agent.llm.speech_adapters import (
     SpeechParams,
     resolve_speech_adapter,
 )
+from agent.llm.url_utils import split_endpoint_suffix
 from agent.llm.video_adapters import (
     VideoGenAdapter,
     VideoGenParams,
     VideoTaskState,
     resolve_video_adapter,
+    validate_video_task_id,
 )
+from agent.utils import media_files
 from core.log import log
 from core.network import ProxyMode, async_network_client
 
@@ -84,7 +84,7 @@ class MediaClient:
     ) -> None:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("媒体请求 timeout 必须为有限正数")
-        self._base_url = base_url.rstrip("/")
+        self._base_url, _ = split_endpoint_suffix(base_url)
         # host 规则匹配的适配器依赖 netloc 非空；缺 scheme 会静默落到兜底适配器
         if self._base_url and not self._base_url.startswith(("http://", "https://")):
             raise ValueError(f"媒体端点 base_url 缺少 http(s):// 前缀: {base_url!r}")
@@ -558,6 +558,7 @@ class MediaClient:
         prompt_optimizer: Optional[bool] = None,
         fast_pretreatment: Optional[bool] = None,
         aigc_watermark: Optional[bool] = None,
+        timeout: float | None = None,
     ) -> str:
         """提交视频生成任务并轮询直至完成，返回视频 URL。
 
@@ -578,17 +579,32 @@ class MediaClient:
             fast_pretreatment=fast_pretreatment,
             aigc_watermark=aigc_watermark,
         )
-        submit_result = await self._send(adapter.build_create_request(self._base_url, params))
-
-        task_id = adapter.extract_task_id(submit_result)
-        if not task_id:
-            video_url = adapter.extract_sync_url(submit_result)
-            if video_url:
-                return video_url
-            raise ValueError(f"视频任务创建响应中无任务 ID: {submit_result}")
-
-        state = await self._poll_video(adapter, task_id)
-        return await self._resolve_state_url(adapter, state)
+        request = adapter.build_create_request(self._base_url, params)
+        task_id = ""
+        try:
+            async with asyncio.timeout(timeout if timeout is not None else _VIDEO_MAX_POLL * _VIDEO_POLL_INTERVAL):
+                result = await self._send(request)
+                if not isinstance(result, dict):
+                    raise ValueError("视频响应必须为 JSON 对象")
+                task_id = str(adapter.extract_task_id(result) or "")
+                if not task_id:
+                    video_url = adapter.extract_sync_url(result)
+                    if video_url:
+                        return video_url
+                    raise ValueError("未收到任务编号或视频地址")
+                state = await self._poll_video(adapter, validate_video_task_id(task_id))
+                if state.status == "succeeded":
+                    return await self._resolve_state_url(adapter, state)
+        except MediaOutcomeUnknown:
+            raise
+        except Exception as exc:
+            # 协议或服务端明确拒绝创建时仍可按设置切换。已创建的任务不能因查询失败重新提交。
+            if not task_id and not isinstance(exc, (TimeoutError, httpx.TransportError, ValueError)):
+                raise
+            raise MediaOutcomeUnknown(
+                f"视频任务结果未知（{type(exc).__name__}），请核查原任务，勿自动重试", task_id=task_id,
+            ) from exc
+        raise RuntimeError(state.error or "视频生成失败")
 
     async def _poll_video(self, adapter: VideoGenAdapter, task_id: str) -> VideoTaskState:
         """轮询视频生成状态直至成功或失败。"""
@@ -612,10 +628,8 @@ class MediaClient:
                     continue
                 self._check_resp(resp)
                 state = adapter.parse_query_result(resp.json())
-                if state.status == "succeeded":
+                if state.status in ("succeeded", "failed"):
                     return state
-                if state.status == "failed":
-                    raise RuntimeError(state.error or "视频生成失败")
                 log(f"video poll: task={task_id} processing", "DEBUG", tag="媒体")
 
         raise TimeoutError(f"视频生成超时（{_VIDEO_MAX_POLL * _VIDEO_POLL_INTERVAL}s 内未完成）")
@@ -635,7 +649,7 @@ class MediaClient:
     async def query_video_task(self, task_id: str, *, model: str = "") -> Dict[str, Any]:
         """查询一次视频任务状态，返回归一化结果（成功时含视频 URL）。"""
         adapter = self._video_adapter(model)
-        result = await self._send(adapter.build_query_request(self._base_url, task_id))
+        result = await self._send(adapter.build_query_request(self._base_url, validate_video_task_id(task_id)))
         state = adapter.parse_query_result(result)
         out: Dict[str, Any] = {"status": state.status, "task_id": task_id}
         if state.status == "succeeded":
@@ -662,7 +676,7 @@ class MediaClient:
     async def cancel_or_delete_video_task(self, task_id: str, *, model: str = "") -> Dict[str, Any]:
         """取消排队中的任务或删除已终结的任务记录（仅部分协议支持）。"""
         adapter = self._video_adapter(model)
-        result = await self._send(adapter.build_delete_request(self._base_url, task_id))
+        result = await self._send(adapter.build_delete_request(self._base_url, validate_video_task_id(task_id)))
         return adapter.parse_delete_result(result)
 
     # ------------------------------------------------------------------
@@ -727,9 +741,8 @@ class MediaClient:
                     if path.startswith(adapter.reference_schemes):
                         images.append(path)
                     else:
-                        raw = await asyncio.to_thread(Path(path).read_bytes)
-                        mime = mimetypes.guess_type(path)[0] or "image/png"
-                        images.append(f"data:{mime};base64,{base64.b64encode(raw).decode()}")
+                        image = await asyncio.to_thread(load_image_from_path, path, fallback_mime="image/png")
+                        images.append(f"data:{image.mime_type};base64,{image.data}")
                 req = adapter.build_request(self._base_url, replace(params, images=tuple(images)))
                 submitted = True
                 if req.payload and req.payload.get("stream"):
@@ -771,58 +784,16 @@ class MediaClient:
         save_dir: str,
     ) -> List[str]:
         """下载图片 URL 或解码 base64，保存到 save_dir，返回相对路径列表。"""
-        os.makedirs(save_dir, exist_ok=True)
-        saved: List[str] = []
-        async with self._http_client(timeout=60.0) as client:
-            for i, src in enumerate(image_results):
-                ts = int(time.time() * 1000)
-                if src.startswith("data:image/"):
-                    header, b64 = src.split(",", 1)
-                    img_bytes = base64.b64decode(b64)
-                    ext = ".webp" if "webp" in header else ".png" if "png" in header else ".jpg"
-                else:
-                    resp = await client.get(src, follow_redirects=True)
-                    self._check_resp(resp)
-                    img_bytes = resp.content
-                    ct = resp.headers.get("content-type", "image/png")
-                    ext = ".webp" if "webp" in ct else ".png" if "png" in ct else ".jpg"
-                fname = f"gen_{ts}_{i}{ext}"
-                fpath = os.path.join(save_dir, fname)
-                with open(fpath, "wb") as f:
-                    f.write(img_bytes)
-                rel = os.path.relpath(fpath, os.getcwd()).replace("\\", "/")
-                saved.append(rel)
-                log(f"图片已保存: {rel} ({len(img_bytes)} bytes)", "DEBUG", tag="媒体")
-        return saved
+        return await media_files.save_images(image_results, save_dir, self._http_client)
 
     async def download_and_save_video(self, video_url: str, save_dir: str) -> str:
-        """下载视频 URL 保存到 save_dir，返回相对路径。"""
-        os.makedirs(save_dir, exist_ok=True)
-        async with self._http_client(timeout=300.0) as client:
-            resp = await client.get(video_url, follow_redirects=True)
-            self._check_resp(resp)
-            video_bytes = resp.content
-        fname = f"gen_{int(time.time() * 1000)}.mp4"
-        fpath = os.path.join(save_dir, fname)
-        with open(fpath, "wb") as f:
-            f.write(video_bytes)
-        rel = os.path.relpath(fpath, os.getcwd()).replace("\\", "/")
-        log(f"视频已保存: {rel} ({len(video_bytes)} bytes)", "DEBUG", tag="媒体")
-        return rel
+        """按此模型的网络策略保存视频。"""
+        return await media_files.save_video(video_url, save_dir, self._http_client)
 
-    # ------------------------------------------------------------------
-    # Utility: save audio to workspace
-    # ------------------------------------------------------------------
     @staticmethod
     def save_audio_file(audio_bytes: bytes, save_dir: str, suffix: str = ".mp3") -> str:
-        """保存音频字节到 save_dir，返回相对路径。"""
-        os.makedirs(save_dir, exist_ok=True)
-        fpath = os.path.join(save_dir, f"gen_{int(time.time() * 1000)}{suffix}")
-        with open(fpath, "wb") as f:
-            f.write(audio_bytes)
-        rel = os.path.relpath(fpath, os.getcwd()).replace("\\", "/")
-        log(f"音频已保存: {rel} ({len(audio_bytes)} bytes)", "DEBUG", tag="媒体")
-        return rel
+        """保存音频字节到 save_dir，返回可引用路径。"""
+        return media_files.save_bytes(audio_bytes, save_dir, suffix)
 
     async def download_to_bytes(self, url: str) -> bytes:
         """Download URL content to bytes（走客户端代理/超时配置）。"""
