@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, AsyncIterator, Iterator, Literal, TypedDict
 
 from core.event_bus import event_bus
@@ -30,6 +32,13 @@ current_activity_owner: ContextVar[dict[str, str] | None] = ContextVar("activity
 def tool_step_id(payload: dict[str, Any], generation: int = 0) -> str:
     """工具 ID 仅在一次模型响应内唯一，展示步骤还需区分执行轮次。"""
     return f'tool:{payload.get("iteration", generation)}:{payload.get("tool_id", "")}'
+
+
+def model_step_status(payload: Mapping[str, Any]) -> Literal["cancelled", "failed", "completed"]:
+    """模型取消和失败可能没有异常文本，终态以显式结果为准。"""
+    if payload.get("cancelled"):
+        return "cancelled"
+    return "failed" if payload.get("success") is False or payload.get("error") else "completed"
 
 
 class ActivityInitiator(TypedDict):
@@ -68,6 +77,14 @@ class TurnTiming:
 
 
 _timing: ContextVar[TurnTiming | None] = ContextVar("turn_timing", default=None)
+
+
+def current_turn_offsets(turn_id: str) -> Mapping[str, int] | None:
+    """给同一轮次的观测者提供实时只读视图，不在事件中传递可变对象。"""
+    timing = _timing.get()
+    if timing is None or current_activity_id.get() != turn_id:
+        return None
+    return MappingProxyType(timing.offsets)
 
 
 def mark_turn(name: str) -> None:

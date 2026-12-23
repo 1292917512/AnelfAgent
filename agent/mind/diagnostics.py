@@ -9,16 +9,19 @@ from __future__ import annotations
 
 import time
 import uuid
-from copy import deepcopy
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from agent.mind.reply_latency import ReplyLatency
 from core.activity import (
     EVENT_ACTIVITY_CONTEXT,
     EVENT_ACTIVITY_FINISHED,
     EVENT_ACTIVITY_STARTED,
     EVENT_ACTIVITY_UPDATE,
     current_activity_id,
+    current_turn_offsets,
+    model_step_status,
     tool_step_id,
 )
 from core.event_bus import (
@@ -50,7 +53,10 @@ class _Step:
     clock: float
 
     def snapshot(self, now: float) -> dict[str, Any]:
-        data = deepcopy(self.data)
+        data = self.data.copy()
+        for field_name in ("usage", "delivery"):
+            if field_name in data:
+                data[field_name] = data[field_name].copy()
         if data["status"] in {"running", "queued"}:
             data["duration_ms"] = round(max(0, now - self.clock) * 1000)
         return data
@@ -60,11 +66,30 @@ class _Step:
 class _Run:
     data: dict[str, Any]
     clock: float
+    live_offsets: Mapping[str, int] | None = None
     steps: dict[tuple[str, str], _Step] = field(default_factory=dict)
     generation: int = 0
 
     def is_active(self) -> bool:
         return self.data["status"] == "running" or any(step.data["status"] in {"running", "queued"} for step in self.steps.values())
+
+    def snapshot(self, now: float, steps: int) -> dict[str, Any]:
+        data = self.data.copy()
+        if data["status"] == "running":
+            data["duration_ms"] = round(max(0, now - self.clock) * 1000)
+        if self.live_offsets:
+            timing = data["timing_ms"] = dict(self.live_offsets)
+            last = next(reversed(timing))
+            data["live_checkpoint"] = {
+                "name": last, "elapsed_ms": max(0, data["duration_ms"] + timing["started"] - timing[last]),
+            }
+        elif "timing_ms" in data:
+            data["timing_ms"] = data["timing_ms"].copy()
+        retained = list(self.steps.values())
+        data["steps"] = [step.snapshot(now) for step in retained[-steps:]]
+        data["omitted_steps"] = data["step_count"] - len(data["steps"])
+        data["active_steps"] = [step.snapshot(now) for step in retained if step.data["status"] in {"running", "queued"}]
+        return data
 
 
 class ExecutionDiagnostics:
@@ -72,6 +97,7 @@ class ExecutionDiagnostics:
 
     def __init__(self) -> None:
         self._runs: dict[str, _Run] = {}
+        self._latency = ReplyLatency()
         self._started = False
         self.epoch = uuid.uuid4().hex
         self.evicted = 0
@@ -93,36 +119,35 @@ class ExecutionDiagnostics:
         event_bus.off_by_owner("execution-diagnostics")
         self._started = False
         self._runs.clear()
+        self._latency.clear()
         self.evicted = 0
         self.epoch = uuid.uuid4().hex
 
     def scopes(self) -> list[str]:
         return list(dict.fromkeys(
             str(run.data["origin_scope"] or run.data["scope"])
-            for run in reversed(list(self._runs.values()))
+            for run in reversed(self._runs.values())
         ))
 
     def snapshot(self, *, scope: str = "", turn_id: str = "", limit: int = 3, steps: int = 12) -> dict[str, Any]:
         """按会话或轮次查询；步骤按执行顺序返回，未保留部分显式标记。"""
         now = time.monotonic()
-        selected = [run for run in reversed(list(self._runs.values()))
+        selected = [run for run in reversed(self._runs.values())
                     if (not scope or scope in {run.data["scope"], run.data["origin_scope"]})
                     and (not turn_id or turn_id == run.data["id"])]
         current = current_activity_id.get()
-        selected.sort(key=lambda run: run.data["id"] != current)
-        results = []
-        for run in selected[:max(1, min(limit, 10))]:
-            data = deepcopy(run.data)
-            if data["status"] == "running":
-                data["duration_ms"] = round(max(0, now - run.clock) * 1000)
-            retained = list(run.steps.values())
-            data["steps"] = [step.snapshot(now) for step in retained[-max(1, min(steps, MAX_STEPS)):]]
-            data["omitted_steps"] = data["step_count"] - len(data["steps"])
-            data["active_steps"] = [step.snapshot(now) for step in retained if step.data["status"] in {"running", "queued"}]
-            results.append(data)
-        return {"epoch": self.epoch, "observed_at": time.time(), "collecting": self._started, "current_turn_id": current,
-                "retention": {"runs": MAX_RUNS, "steps_per_run": MAX_STEPS, "evicted_runs": self.evicted},
-                "matching_runs": len(selected), "active_run_ids": [run.data["id"] for run in selected if run.is_active()], "runs": results}
+        selected.sort(key=lambda run: (run.data["id"] != current, run.live_offsets is None))
+        max_steps = max(1, min(steps, MAX_STEPS))
+        results = [run.snapshot(now, max_steps) for run in selected[:max(1, min(limit, 10))]]
+        result = {
+            "epoch": self.epoch, "observed_at": time.time(), "collecting": self._started, "current_turn_id": current,
+            "retention": {"runs": MAX_RUNS, "steps_per_run": MAX_STEPS, "evicted_runs": self.evicted},
+            "matching_runs": len(selected), "active_run_ids": [run.data["id"] for run in selected if run.is_active()],
+            "runs": results,
+        }
+        if not turn_id and (latency := self._latency.snapshot(scope)):
+            result["reply_latency_ms"] = latency
+        return result
 
     def _get(self, payload: dict[str, Any]) -> _Run | None:
         return self._runs.get(str(payload.get("turn_id") or current_activity_id.get()))
@@ -150,7 +175,7 @@ class ExecutionDiagnostics:
             "parent_id": str(payload.get("parent_id", "")), "kind": str(payload.get("kind", "reflection")),
             "trigger": preview(payload.get("trigger")), "label": preview(payload.get("label")),
             "status": "running", "started_at": time.time(), "duration_ms": 0, "step_count": 0,
-        }, clock=time.monotonic())
+        }, clock=time.monotonic(), live_offsets=current_turn_offsets(key))
         while len(self._runs) > MAX_RUNS:
             oldest = next((key for key, run in self._runs.items() if not run.is_active()), next(iter(self._runs)))
             self._runs.pop(oldest)
@@ -158,11 +183,14 @@ class ExecutionDiagnostics:
 
     async def _finish(self, payload: dict[str, Any]) -> None:
         run = self._get(payload)
-        if run is None:
+        if run is None or run.data["status"] != "running":
             return
         now = time.monotonic()
+        run.live_offsets = None
         if payload.get("timing_ms"):
             run.data["timing_ms"] = dict(payload["timing_ms"])
+            if run.data["kind"] == "conversation":
+                self._latency.record(run.data["scope"], run.data["timing_ms"])
         run.data.update(status=payload["status"], duration_ms=round(max(0, now - run.clock) * 1000),
                         error=preview(payload.get("error")))
         for step in run.steps.values():
@@ -185,7 +213,7 @@ class ExecutionDiagnostics:
             return
         usage = payload.get("usage") or {}
         step.data.update(
-            name=preview(payload.get("model")), status="failed" if payload.get("error") else "completed",
+            name=preview(payload.get("model")), status=model_step_status(payload),
             duration_ms=payload.get("duration_ms", 0), ttft_ms=payload.get("ttft_ms"),
             reasoning_effort=payload.get("reasoning_effort"),
             error=preview(payload.get("error")), preview=preview(payload.get("content") or payload.get("content_preview")),

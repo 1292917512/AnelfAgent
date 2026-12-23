@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { PageSkeleton, QueryError } from "@/components/common/AsyncState";
 import { downloadJson } from "./downloadJson";
+import { ReplyLatencyPanel, TurnTimeline } from "./ReplyTiming";
 
 const icons = { model: Brain, tool: Terminal, context: Timer, hook: Workflow, delivery: Send };
 
@@ -42,16 +43,17 @@ export function DiagnosticsTab() {
   return <section className="space-y-4">
     <div className="flex flex-wrap items-center gap-3">
       <Select aria-label={t("diagnostics.scope")} value={scope} onChange={(event) => { setScope(event.target.value); setExpanded(null); setDetailOpen(false); }}
-        className="min-w-0 max-w-full flex-1">
+        className="w-full min-w-0 sm:w-auto sm:flex-1">
         <option value="">{t("diagnostics.all")}</option>
         {Array.from(new Set([...(data?.scopes ?? []), ...(scope ? [scope] : [])])).filter(Boolean).map((item) => <option key={item} value={item}>{item}</option>)}
       </Select>
-      <label className="flex items-center gap-2 text-xs text-muted"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} />{t("diagnostics.auto")}</label>
+      <label className="mr-auto flex items-center gap-2 text-xs text-muted sm:mr-0"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} />{t("diagnostics.auto")}</label>
       <Button size="icon" title={t("diagnostics.refresh")} onClick={() => void query.refetch()} disabled={query.isFetching}><RefreshCw size={15} /></Button>
       <Button size="icon" title={t("monitor.export")} disabled={!data} onClick={() => data && downloadJson(data, "conversation-diagnostics.json")}><Download size={15} /></Button>
     </div>
-    <p className="text-xs leading-relaxed text-muted">{t("diagnostics.description")}</p>
-    <code className="block break-all text-xs text-muted">GET /api/context/recent · get_conversation_diagnostics</code>
+    <p className="text-xs leading-relaxed text-muted">{t("diagnostics.description")}{" "}
+      <code className="hidden break-all sm:inline">GET /api/context/recent · get_conversation_diagnostics</code>
+    </p>
     {query.isPending && <PageSkeleton />}
     {query.error && <QueryError error={query.error} retry={() => void query.refetch()} />}
     {data && <>
@@ -60,6 +62,7 @@ export function DiagnosticsTab() {
         <span>{t("diagnostics.observed", { time: new Date(data.observed_at * 1000).toLocaleTimeString() })}</span>
         <span>{t("diagnostics.retention", { count: data.retention.runs })}</span>
       </div>
+      {data.reply_latency_ms && <ReplyLatencyPanel stats={data.reply_latency_ms} />}
       {expanded && <Button size="sm" onClick={() => { setExpanded(null); setDetailOpen(false); }}>{t("diagnostics.back")}</Button>}
       {!data.runs.length && <p className="py-8 text-center text-sm text-muted">{t("diagnostics.empty")}</p>}
       {data.runs.map((run) => {
@@ -67,21 +70,14 @@ export function DiagnosticsTab() {
         const rows = [...run.active_steps.filter((step) => !visible.has(`${step.kind}:${step.id}`)), ...run.steps];
         return <article key={run.id} className="overflow-hidden rounded-xl border border-border bg-card">
           <header className="flex items-start gap-3 border-b border-border px-4 py-3">
-            <span className={cn("mt-1.5 h-2 w-2 shrink-0 rounded-full", run.status === "running" ? "bg-accent" : run.status === "failed" ? "bg-warn" : "bg-ok")} />
+            <span className={cn("mt-1.5 h-2 w-2 shrink-0 rounded-full", run.status === "running" ? "bg-accent" : run.status === "completed" ? "bg-ok" : "bg-warn")} />
             <div className="min-w-0 flex-1">
               <div className="mb-1 flex flex-wrap gap-2 text-xs text-muted"><span>{t(`diagnostics.kind.${run.kind}`, { defaultValue: run.kind })} · {status(run.status)}</span><span className="break-all">{run.origin_scope || run.scope}</span></div>
               <h3 className="line-clamp-2 break-words text-sm font-medium text-heading">{run.label || run.trigger || run.id}</h3>
             </div>
             <span className="shrink-0 text-xs tabular-nums text-muted" title={t("diagnostics.wallTime")}>{formatDurationMs(run.duration_ms)}</span>
           </header>
-          {run.timing_ms && <dl aria-label={t("diagnostics.timing.title")}
-            className="flex flex-wrap gap-x-4 gap-y-1 border-b border-border px-4 py-2 text-xs text-muted">
-            <div className="w-full font-medium">{t("diagnostics.timing.title")}</div>
-            {Object.entries(run.timing_ms).map(([name, ms]) => <div key={name}>
-              <dt>{t(`diagnostics.timing.${name}`, { defaultValue: name })}</dt>
-              <dd className="font-mono text-foreground">{formatDurationMs(ms)}</dd>
-            </div>)}
-          </dl>}
+          {run.timing_ms && <TurnTimeline offsets={run.timing_ms} checkpoint={run.live_checkpoint} />}
           <div className="divide-y divide-border/60">
             {rows.map((step) => {
               const Icon = icons[step.kind];
@@ -90,7 +86,7 @@ export function DiagnosticsTab() {
                 <Icon size={14} className="shrink-0 text-muted" />
                 <span className="min-w-0 flex-1 truncate font-mono">{["context", "delivery"].includes(step.kind) ? t(`diagnostics.kind.${step.kind}`) : step.name}</span>
                 {step.kind === "model" && <span className="hidden shrink-0 text-muted sm:inline">{t("diagnostics.cache")} {cacheRate(step)}</span>}
-                <span className={cn("shrink-0", ["failed", "error"].includes(step.status) ? "text-warn" : "text-muted")}>{status(step.status)}</span>
+                <span className={cn("shrink-0", ["failed", "error", "cancelled", "interrupted"].includes(step.status) ? "text-warn" : "text-muted")}>{status(step.status)}</span>
                 <span className="w-14 shrink-0 text-right tabular-nums text-muted">{formatDurationMs(step.duration_ms)}</span>
                 <ArrowUpRight size={12} className="shrink-0 text-muted" />
               </button>;

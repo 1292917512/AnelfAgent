@@ -256,6 +256,7 @@ export interface DiagnosticStep {
 
 export interface DiagnosticRun {
   timing_ms?: Record<string, number>;
+  live_checkpoint?: { name: string; elapsed_ms: number };
   id: string;
   scope: string;
   origin_scope: string;
@@ -273,7 +274,14 @@ export interface DiagnosticRun {
   active_steps: DiagnosticStep[];
 }
 
+export interface ReplyLatency {
+  capacity: number;
+  turns: number;
+  phases: Record<string, { count: number; p50: number; max: number; p95?: number }>;
+}
+
 export interface ConversationDiagnostics {
+  reply_latency_ms?: ReplyLatency;
   epoch: string;
   observed_at: number;
   collecting: boolean;

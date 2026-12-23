@@ -47,6 +47,88 @@ async def test_turn_offsets_end_at_confirmed_delivery(diagnostics, monkeypatch: 
     assert diagnostics.snapshot()["runs"][0]["timing_ms"] == {
         "queued": 1, "started": 3, "model": 103, "first_output": 303, "delivered": 603,
     }
+    assert diagnostics.snapshot()["reply_latency_ms"]["phases"] == {
+        "ingress": {"count": 1, "p50": 1, "max": 1},
+        "queue": {"count": 1, "p50": 2, "max": 2},
+        "first_output": {"count": 1, "p50": 200, "max": 200},
+        "after_output": {"count": 1, "p50": 300, "max": 300},
+        "delivery": {"count": 1, "p50": 603, "max": 603},
+    }
+
+
+async def test_live_checkpoint_is_visible_outside_the_turn_without_counting_an_unfinished_reply(
+    diagnostics, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.activity import current_activity_id, mark_turn
+
+    now = [10.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0], time_ns=lambda: 5_000_000, time=lambda: now[0])
+    monkeypatch.setattr("core.activity.time", clock)
+    monkeypatch.setattr("agent.mind.diagnostics.time", clock)
+    async with activity_scope("live", "chat", kind="conversation", received_ns=1_000_000):
+        now[0] += 1
+        mark_turn("recall")
+        for i in range(4):
+            async with activity_scope(f"child-{i}", "other"):
+                mark_turn("first_output")
+        now[0] += 2
+        token = current_activity_id.set("")
+        try:
+            data = diagnostics.snapshot(limit=1)
+        finally:
+            current_activity_id.reset(token)
+        assert "reply_latency_ms" not in data
+        live = data["runs"][0]
+        assert live["id"] == "live"
+        assert live["timing_ms"] == {"started": 4, "recall": 1004}
+        assert live["live_checkpoint"] == {"name": "recall", "elapsed_ms": 2000}
+        live["timing_ms"].clear()
+        mark_turn("recalled")
+    result = diagnostics.snapshot(scope="chat")
+    assert "live_checkpoint" not in result["runs"][0]
+    result["runs"][0]["timing_ms"].clear()
+    assert diagnostics.snapshot(scope="chat")["runs"][0]["timing_ms"]["recalled"] == 3004
+    assert result["reply_latency_ms"]["phases"]["recall"] == {"count": 1, "p50": 2000, "max": 2000}
+    assert "delivery" not in result["reply_latency_ms"]["phases"]
+
+
+async def test_reply_latency_scope_retention_and_insufficient_samples(diagnostics) -> None:
+    from agent.mind.reply_latency import MAX_TIMED_REPLIES
+
+    for i in range(MAX_TIMED_REPLIES + 1):
+        scope = "chat" if i <= 20 else "other"
+        async with activity_scope(str(i), scope, kind="conversation"):
+            timing = {"queued": 1, "started": i + 1, "recall": i + 5, "recalled": i + 4}
+            if i > 1:
+                timing["delivered"] = i * 10
+            await event_bus.emit("activity_finished", {"turn_id": str(i), "status": "completed", "timing_ms": timing})
+    for i in range(MAX_RUNS):
+        async with activity_scope(f"reflect-{i}", "chat"):
+            pass
+    assert diagnostics.snapshot()["reply_latency_ms"]["turns"] == MAX_TIMED_REPLIES
+    summary = recent_diagnostics(None, scope="chat", limit=1, store=diagnostics)["reply_latency_ms"]
+    assert summary["turns"] == 20
+    assert summary["phases"]["queue"] == {"count": 20, "p50": 10, "p95": 19, "max": 20}
+    assert summary["phases"]["delivery"] == {"count": 19, "p50": 110, "max": 200}
+    assert "recall" not in summary["phases"]
+    assert "reply_latency_ms" not in diagnostics.snapshot(turn_id="reflect-1")
+    assert "reply_latency_ms" not in diagnostics.snapshot(scope="other-chat")
+    diagnostics.stop()
+    assert "reply_latency_ms" not in diagnostics.snapshot()
+
+
+async def test_model_terminal_status_and_nested_snapshot_isolation(diagnostics) -> None:
+    async with activity_scope("turn", "chat"):
+        for cancelled in (False, True):
+            identity = {"call_id": str(cancelled), "model": "demo"}
+            await event_bus.emit("thinking_llm_start", identity)
+            await event_bus.emit("thinking_llm_end", {
+                **identity, "cancelled": cancelled, "success": False, "error": "", "usage": {"total_input_tokens": 12},
+            })
+    steps = diagnostics.snapshot()["runs"][0]["steps"]
+    assert [step["status"] for step in steps] == ["failed", "cancelled"]
+    steps[0]["usage"].clear()
+    assert diagnostics.snapshot()["runs"][0]["steps"][0]["usage"] == {"total_input_tokens": 12}
 
 
 async def test_parallel_calls_are_correlated_and_duration_is_wall_time(diagnostics, monkeypatch):

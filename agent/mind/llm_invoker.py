@@ -309,7 +309,7 @@ class ModelInvoker:
                 **trace,
                 "model": failed_model,
                 "duration_ms": round((time.monotonic() - t0) * 1000),
-                "error": str(exc),
+                "error": str(exc) or type(exc).__name__,
                 "cancelled": cancelled,
                 "reasoning_effort": requests.reasoning_effort,
                 "success": False,

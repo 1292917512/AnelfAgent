@@ -20,6 +20,7 @@ from core.activity import (
     EVENT_ACTIVITY_UPDATE,
     EVENT_BACKGROUND_TASK_UPDATED,
     current_activity_id,
+    model_step_status,
     tool_step_id,
 )
 from core.event_bus import (
@@ -418,7 +419,8 @@ class WorkspaceActivityService:
                 model["name"] = str(payload["model"])
             if payload.get("reasoning_effort") is not None:
                 model["reasoning_effort"] = payload["reasoning_effort"]
-            model.update(status="interrupted" if payload.get("cancelled") else "error" if payload.get("error") else "done",
+            status = {"cancelled": "interrupted", "failed": "error", "completed": "done"}[model_step_status(payload)]
+            model.update(status=status,
                          error=sanitize_text(str(payload.get("error", "")))[:MAX_TEXT],
                          duration_ms=payload.get("duration_ms", 0), ttft_ms=payload.get("ttft_ms"))
             usage = payload.get("usage") or {}

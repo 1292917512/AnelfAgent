@@ -114,6 +114,28 @@
     "pressure": "The input is approaching the model limit. Reserve room for tool results and the reply."
   },
   "diagnostics": {
+    "latency": {
+      "title": "Reply latency",
+      "observed": "Delivery confirmed in this scope for {{delivered}} / {{turns}} turns",
+      "median": "Median {{time}}",
+      "phase": "Phase",
+      "count": "N",
+      "p50": "Median",
+      "p95": "P95",
+      "max": "Max",
+      "last": "{{time}} since “{{phase}}”",
+      "note": "Filtered from the last {{capacity}} finished timed turns. Bars compare phase medians. P95 requires 20 samples. First output may be reasoning or tool arguments. A missing receipt does not prove delivery failed.",
+      "stages": {
+        "ingress": "Receipt to queue",
+        "queue": "In queue",
+        "before_recall": "Start to recall",
+        "recall": "Context and recall",
+        "preparation": "Request preparation",
+        "first_output": "Dispatch to first output",
+        "after_output": "First output to delivery",
+        "delivery": "Receipt to first delivery"
+      }
+    },
     "timing": {"title": "Since receipt", "queued": "Queued", "started": "Started", "recall": "Recall started", "recalled": "Recall ready", "ready": "Request ready", "model": "Model dispatched", "first_output": "First output", "delivered": "First delivery"},
     "scope": "Conversation scope",
     "all": "All recent conversations and tasks",

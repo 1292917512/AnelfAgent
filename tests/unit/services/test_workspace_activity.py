@@ -576,6 +576,17 @@ async def test_pending_stream_and_old_timer_cannot_reappear_after_eviction(activ
     assert not service._entries._tails
 
 
+async def test_empty_exception_message_does_not_make_a_model_failure_successful(activity):
+    service, _ = activity
+    async with activity_scope("empty-error", "chat"):
+        for cancelled in (True, False):
+            identity = {"model": "demo", "call_id": str(cancelled)}
+            await event_bus.emit("thinking_llm_start", identity)
+            await event_bus.emit("thinking_llm_end", {**identity, "success": False, "error": "", "cancelled": cancelled})
+    entries = service.get_run("empty-error")["entries"]
+    assert [entry["status"] for entry in entries if entry["kind"] == "model"] == ["interrupted", "error"]
+
+
 async def test_fallback_reset_only_replaces_current_generation(activity):
     service, _ = activity
     async with activity_scope("run", "user_webui:web_user#chat1"):
