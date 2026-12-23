@@ -6,10 +6,17 @@
 
 小窗口模型自动收紧预算，防止大结果撑爆上下文；
 关键工具（pinned）的结果不截断，避免丢失核心交互信息。
+
+模型可见：批量工具说明只展示完整定义，超预算的名称列入 omitted_methods。
+Token 影响：沿用单条和整轮预算，不重复返回部分参数。
+缓存影响：仅调整当前工具回执，不改变已有工具定义和历史消息。
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+
+from core.tool_results import parse_tool_result_json
 
 _CHARS_PER_TOKEN = 4
 _PER_RESULT_WINDOW_FRACTION = 0.15
@@ -64,3 +71,27 @@ def resolve_result_limit(tool_name: str, budget: ResultBudget) -> int:
     if tool_name in PINNED_TOOLS:
         return 0
     return budget.per_result_chars
+
+
+def fit_method_details(output: str, limit: int) -> str | None:
+    """按最终额度整体取舍方法，跳过过大项后仍尝试后续项。"""
+    payload = parse_tool_result_json(output)
+    if not isinstance(payload, dict) or not isinstance(details := payload.get("method_details"), list):
+        return None
+    if not all(isinstance(item, dict) and isinstance(item.get("name"), str) for item in details):
+        return None
+    kept: list[dict] = []
+    omitted = [item["name"] for item in details]
+    payload.update(method_details=kept, omitted_methods=omitted)
+    # 先预留所有名称。把名称换成完整定义后，两组数组的分隔符总数只会减少。
+    remaining = limit - len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    if remaining < 0:
+        return json.dumps({"_truncated": True, "hint": "方法列表超出余额，请分批查询。"}, ensure_ascii=False)
+    for item in details:
+        size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+        cost = size - len(json.dumps(item["name"], ensure_ascii=False))
+        if cost <= remaining:
+            kept.append(item)
+            omitted.remove(item["name"])
+            remaining -= cost
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

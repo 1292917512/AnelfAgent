@@ -11,6 +11,7 @@ import json
 import pytest
 
 from agent.mind.tool_activation import tool_activation
+from agent.mind.tool_assembly import ToolAssembly
 from core.config import ConfigManager
 from core.conversation_scope import bind_scope, reset_scope
 from core.entity import EntityRegistry
@@ -32,6 +33,35 @@ class TestListEntityMethodsSleepState:
             assert any(m["name"] == "lq_sleepy" for m in result["methods"])
         finally:
             EntityRegistry.unregister("lq_sleepy")
+
+    async def test_batch_discovery_respects_sleep_and_check_fn(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from entities.entity_query.tools import list_entity_methods
+
+        group, scope = "lq_sleep_batch", "lq_batch_scope"
+        names = ["lq_first", "lq_second", "lq_gated"]
+        monkeypatch.setattr("core.tool_gate.is_gate_enabled", lambda: True)
+        for name in names:
+            _register(group, name, allow_sleep=True, sleep_brief="批量查询",
+                      check_fn=(lambda: False) if name == names[-1] else None)
+        tools = ToolAssembly()
+        token = bind_scope(scope)
+        try:
+            before = await tools.get_active_tool_schemas(scope=scope)
+            version = tools.tools_version
+            receipt = list_entity_methods(group, methods=names)
+            assert json.loads(receipt)["sleeping"] is True
+            tools.record_method_lookup(receipt, set(), scope=scope)
+            assert tools.tools_version == version + 1
+            assert set(tools.get_discovered_tool_names(scope)) == set(names)
+            assert await tools.get_active_tool_schemas(scope=scope) == before
+            tool_activation.activate(group, rounds=3, scope=scope)
+            after = await tools.get_active_tool_schemas(scope=scope)
+            assert {s["function"]["name"] for s in after}.intersection(names) == set(names[:2])
+        finally:
+            reset_scope(token)
+            tool_activation.clear_scope(scope)
+            for name in names:
+                EntityRegistry.unregister(name)
 
     @pytest.mark.parametrize("sticky", [True, False])
     def test_activated_group_reports_actual_expiry_mode(self, monkeypatch, sticky: bool) -> None:

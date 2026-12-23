@@ -50,6 +50,24 @@ class TestResolveLimit:
 
 
 class TestTruncateWithBudget:
+    def test_batch_method_details_survive_per_result_and_turn_limits(self) -> None:
+        import json
+
+        pipeline = ToolResultPipeline(8000)
+        for _ in range(2):
+            pipeline.process("other", "{}", "x" * 7000)
+        # medium 符合单条上限，却放不进整轮余额。small 必须仍有机会展示。
+        sizes = (("large", 9000), ("medium", 7500), ("small", 1000))
+        details = [{"name": name, "description": "测" * size} for name, size in sizes]
+        output = json.dumps({"group": "g", "method_details": details, "unavailable_methods": ["missing"]},
+                            ensure_ascii=False)
+        text = pipeline.process("list_entity_methods", "{}", output)
+        assert len(text) <= 2000
+        shown = json.loads(text)
+        assert shown["method_details"] == [details[-1]]
+        assert set(shown["omitted_methods"]) == {"large", "medium"}
+        assert shown["unavailable_methods"] == ["missing"]
+
     @pytest.mark.parametrize("receipt", [
         {"status": "accepted", "success": True, "task_id": "queued-2"},
         {"mode": "background", "delegation_ids": ["a", "b"], "pending_ids": ["b"], "completion_ready": False},

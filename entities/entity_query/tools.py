@@ -1,14 +1,16 @@
 """实体系统自省工具 — 查询实体目录和方法详情。
 
-模型可见：分组列出方法名与简述，点名查询返回该方法的完整注册定义。
-Token 影响：分组浏览省去全部参数定义，详细参数按单个方法读取。
-缓存影响：索引与详情进入工具结果，浏览索引保持原生工具列表稳定。
+模型可见：分组列出简表，点名查询返回同组方法的完整定义，未命中项单列。
+Token 影响：每次最多八项，共享一次分组提示和结果预算，重复名称只返回一份。
+缓存影响：简表不扩充原生工具列表，首次点名的方法经门控后追加。
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Dict
+from typing import Annotated, Any, Dict
+
+from pydantic import Field
 
 from entities._sdk import (
     ErrorCause,
@@ -78,13 +80,37 @@ def query_entities(keyword: str = "", include_disabled: bool = False) -> str:
         return error_from_exception(e, action="查询实体目录")
 
 
+_METHOD_LIMIT = 8
+_MethodNames = Annotated[list[str], Field(min_length=1, max_length=_METHOD_LIMIT)]
+
+
+def _method_details(group: str, names: list[str], *, single: bool) -> str | None:
+    """只取点名的已启用方法。全部未命中时由调用方区分分组错误与方法错误。"""
+    from core.entity import EntityRegistry
+
+    schemas = EntityRegistry.get_tool_schema_by_names(names, group=group)
+    if not schemas:
+        return None
+    response: dict[str, Any] = {"group": group, **_sleep_state(group)}
+    if single:
+        response["method"] = schemas[0]["function"]
+    else:
+        details = [schema["function"] for schema in schemas]
+        response["method_details"] = details
+        found = {item["name"] for item in details}
+        if missing := [name for name in names if name not in found]:
+            response["unavailable_methods"] = missing
+    return json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+
+
 @tool(name="list_entity_methods", concurrency_safe=True, group="entity", tags=["always"])
-def list_entity_methods(group: str, method: str = "") -> str:
-    """浏览分组方法简表，或点名读取一项的完整说明与参数，供下一轮按权限原生调用。
+def list_entity_methods(group: str, method: str = "", methods: _MethodNames | None = None) -> str:
+    """浏览分组简表，或读取同组一个或多个方法的说明与参数，下一轮按实际可用列表调用。
 
     Args:
-        group: 实体分组名称（如 os、environment、memory、web 等，完整列表见 query_entities 返回的目录）
-        method: 精确方法名，可从 query_entities 或分组简表取得。留空只浏览。
+        group: query_entities 返回的分组名。只传此项时浏览方法简表
+        method: 单个精确方法名，与 methods 二选一
+        methods: 同组 1–8 个精确方法名，按顺序去重。omitted_methods 可单独再查
     """
     try:
         import difflib
@@ -94,6 +120,22 @@ def list_entity_methods(group: str, method: str = "") -> str:
 
         group = group.strip()
         method = method.strip()
+        if methods is not None:
+            if method:
+                return tool_error("method 和 methods 只能填一项", cause=ErrorCause.PARAM, retryable=False)
+            if (not isinstance(methods, list) or not 1 <= len(methods) <= _METHOD_LIMIT
+                    or any(not isinstance(name, str) or not name.strip() for name in methods)):
+                return tool_error(f"methods 需要 1–{_METHOD_LIMIT} 个非空方法名", cause=ErrorCause.PARAM,
+                                  retryable=False)
+            names = list(dict.fromkeys(name.strip() for name in methods))
+        else:
+            names = [method] if method else []
+
+        if names:
+            details = _method_details(group, names, single=methods is None)
+            if details is not None:
+                return details
+
         entities = EntityRegistry.get_by_group(group)
         tools = [
             e for e in entities
@@ -112,22 +154,18 @@ def list_entity_methods(group: str, method: str = "") -> str:
                               group=group, available_groups=available,
                               did_you_mean=suggestions or None)
 
-        if method:
-            schemas = EntityRegistry.get_tool_schema_by_names([method], group=group)
-            if not schemas:
-                return tool_error(f"分组 '{group}' 中没有已启用的方法 '{method}'",
-                                  cause=ErrorCause.NOT_FOUND, retryable=False,
-                                  hint="省略 method 浏览该组方法名，或用 query_entities 搜索所属分组。")
-            return json.dumps({"group": group, "method": schemas[0]["function"], **_sleep_state(group)},
-                              ensure_ascii=False)
+        if names:
+            return tool_error(f"分组 '{group}' 中没有匹配的已启用方法", cause=ErrorCause.NOT_FOUND,
+                              retryable=False, unavailable_methods=names,
+                              hint="只传 group 浏览该组方法名，或用 query_entities 搜索所属分组。")
 
-        methods = [{"name": item.name, "description": item.brief_description} for item in tools]
+        index = [{"name": item.name, "description": item.brief_description} for item in tools]
         return json.dumps({
             "group": group,
             "description": EntityRegistry.get_group_description(group),
             **_sleep_state(group),
-            "method_count": len(methods),
-            "methods": methods,
+            "method_count": len(index),
+            "methods": index,
         }, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action="查询实体方法")

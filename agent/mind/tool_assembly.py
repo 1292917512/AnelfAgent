@@ -10,9 +10,9 @@
 - 活跃工具集合并（always + 频道 + 标签 + 热召回 + 动态发现 + 已激活分组）
   经沉睡过滤与 check_fn 门控后按相关性排序
 
-模型可见：任务可按名称预载原生方法，成功查询单项详情后可按权限调用该方法。
-Token 影响：每次点名最多追加一份工具定义，分组浏览只产生索引回执。
-缓存影响：浏览和重复查看已有方法保留目录，临时发现沿用原有排序与门控。
+模型可见：点名查询实际返回的方法，下一轮可按权限调用。浏览简表不会装配整组。
+Token 影响：同批只追加此前不可见的有效方法，受结果预算省略的项不追加。
+缓存影响：同一批新方法只递增一次目录版本，沿用原有排序与门控。
 """
 
 from __future__ import annotations
@@ -199,20 +199,28 @@ class ToolAssembly:
         return self._scope_discovered_tools.get(scope, ()) if scope else self._discovered_tools
 
     def record_method_lookup(self, result: str, available_tool_names: Set[str], *, scope: str) -> None:
-        """从成功的单方法回执登记本轮尚不可见的工具，重新装配时仍经过门控。"""
+        """只登记最终回执中点名返回的有效方法，简表、缺失及省略列表不参与发现。"""
         receipt = parse_tool_result_json(result)
-        if not isinstance(receipt, dict) or not isinstance(method := receipt.get("method"), dict):
+        if not isinstance(receipt, dict) or not isinstance(group := receipt.get("group"), str):
             return
-        name, group = method.get("name"), receipt.get("group")
-        if not isinstance(name, str) or not isinstance(group, str) or name in available_tool_names:
+        details = [receipt["method"]] if "method" in receipt else receipt.get("method_details")
+        if not isinstance(details, list):
             return
-        if not EntityRegistry.get_tool_schema_by_names([name], group=group):
+        known = self.get_discovered_tool_names(scope)
+        names = {
+            name for item in details
+            if isinstance(item, dict) and isinstance(name := item.get("name"), str)
+            and name not in available_tool_names and name not in known
+        }
+        if not names:
+            return
+        schemas = EntityRegistry.get_tool_schema_by_names(sorted(names), group=group)
+        if not schemas:
             return
         self._touch_scope(scope)
         discovered = self._scope_discovered_tools.setdefault(scope, set()) if scope else self._discovered_tools
-        if name not in discovered:
-            discovered.add(name)
-            self._tools_version += 1
+        discovered.update(schema["function"]["name"] for schema in schemas)
+        self._tools_version += 1
 
     def _touch_scope(self, scope: str) -> None:
         """保留最近 128 个会话的工具目录，限制跨回复缓存占用。"""

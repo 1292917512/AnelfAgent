@@ -2,7 +2,7 @@
 
 模型看到：按调用顺序产生的工具结果，前序失败或投递未确认时立即返回回执，后续等待可在核对后单独发起。
 Token 影响：流式顺序约束不新增消息，被拦截的调用增加一条有界回执。
-缓存影响：回执写入当前轮工具结果，工具目录与稳定前缀可复用。
+缓存影响：按最终回执登记点名的方法，保留已有工具顺序和稳定前缀。
 """
 
 
@@ -475,7 +475,7 @@ async def execute_tool_calls(
         else:
             successful_calls.append(tc)
             if tc.name == "list_entity_methods":
-                mind.tool_assembly.record_method_lookup(output_str, available_tool_names, scope=scope)
+                mind.tool_assembly.record_method_lookup(final_output, available_tool_names, scope=scope)
         if journal is not None:
             if tc.id in blocked_results:
                 status = "blocked"

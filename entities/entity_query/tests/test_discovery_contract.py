@@ -82,12 +82,67 @@ async def test_find_tool_from_brief_before_loading_methods(deferred: bool, monke
         assert await EntityRegistry.execute_tool(name, '{"options":{"mode":"fast"}}') == "fast"
         assert assembly.build_tools_block() == prompt
 
+        version = tools.tools_version
+        batch = await lookup({"group": group, "methods": [other, name, " " + other, "query_entities"]})
+        assert [d["name"] for d in batch["method_details"]] == [other, name]
+        assert batch["method_details"][1] == detail["method"]
+        assert batch["unavailable_methods"] == ["query_entities"]
+        assert tools.tools_version == version + 1
+        extended = await tools.get_active_tool_schemas(scope=scope)
+        assert extended[:-1] == selected and extended[-1]["function"]["name"] == other
+        assert await tools.get_active_tool_schemas(scope="discovery-unrelated") == initial
+        assert other in {s["function"]["name"] for s in await tools.get_reflect_tool_schemas(scope=scope)}
+        await lookup({"group": group, "methods": [other, name]})
+        assert tools.tools_version == version + 1
+        assert assembly.build_tools_block() == prompt
+
         assert EntityRegistry.set_enabled(name, False, persist=False)
+        assert (await lookup({"group": group, "methods": [name]}))["cause"] == "not_found"
+        assert name not in {s["function"]["name"] for s in await tools.get_active_tool_schemas(scope=scope)}
         assert brief not in assembly.build_tools_block()
         assert not json.loads(query_entities(brief))["results"]
     finally:
         EntityRegistry.unregister(name)
         EntityRegistry.unregister(other)
+
+
+async def test_method_batch_rejects_ambiguous_or_oversized_requests() -> None:
+    for args in (
+        {"methods": []}, {"methods": [" "]}, {"methods": ["query_entities"], "method": "query_entities"},
+        {"methods": ["query_entities"] * 9}, {"methods": [2]}, {"methods": "query_entities"},
+    ):
+        result = await EntityRegistry.execute_tool("list_entity_methods", json.dumps({"group": "entity", **args}))
+        assert json.loads(result)["cause"] == "param"
+
+
+async def test_batch_loads_only_complete_schemas_within_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.mind.execution.result_pipeline import ToolResultPipeline
+
+    group = "bounded_lookup"
+    big, small, missing = "large_probe", "small_probe", "disabled_probe"
+    for name in big, small, missing:
+        EntityRegistry.register_tool(name=name, group=group, func=lambda: "ok",
+                                     description="x" * 55_000 if name == big else "small")
+    try:
+        assert EntityRegistry.set_enabled(missing, False, persist=False)
+        tools = ToolAssembly()
+        mind = Mock(tool_assembly=tools, memory_store=None)
+        monkeypatch.setattr("agent.mind.execution.tool_execution.check_tool_permission", AsyncMock(return_value=None))
+        args = json.dumps({"group": group, "methods": [big, missing, small]})
+        call = ToolCall("batch", "list_entity_methods", args, ToolCall.wire_raw("batch", "list_entity_methods", args))
+        chain: list[dict] = []
+        await execute_tool_calls(mind, chain, ChatResult(""), [call], 0, scope="budget",
+                                 available_tool_names={"list_entity_methods"}, pipeline=ToolResultPipeline(8000))
+        shown = json.loads(chain[-1]["content"])
+        assert len(chain[-1]["content"]) <= 8000
+        assert shown["method_details"] == [EntityRegistry.get_tool_schema_by_names([small])[0]["function"]]
+        assert shown["omitted_methods"] == [big]
+        assert shown["unavailable_methods"] == [missing]
+        assert set(tools.get_discovered_tool_names("budget")) == {small}
+        assert not tools.get_discovered_tool_names("")
+    finally:
+        for name in big, small, missing:
+            EntityRegistry.unregister(name)
 
 
 def test_discovery_preserves_nested_schema_and_enum() -> None:
