@@ -1,6 +1,6 @@
 """跨频道感知：语义召回与实时叙事构建，活动快照由 PFC 持有。
 
-模型可见：其他会话的新私聊与群聊 @ 以 system 通知呈现；相关历史按原消息身份去重，保留各频道的独立发言。
+模型可见：其他会话的新私聊与群聊 @ 以 system 通知呈现；相关历史按原消息身份去重，合并前复核来源会话策略。
 Token 影响：实时通知共享字符预算，空间不足时仅提示等待量和短摘录；历史检索复用查询向量。
 缓存影响：实时收发进入 provider 动态层，不改稳定前缀与已执行工具链。
 """
@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import heapq
 import time
 from dataclasses import dataclass
+from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
 
 from agent.judgment.evidence import conversation_evidence, dialogue_messages
@@ -19,8 +21,8 @@ from agent.memory.access import mode_for
 from agent.memory.embedding import read_shared_vector
 from agent.memory.memory_retriever import MemoryRetriever
 from agent.messages import build_entity_scope, is_conversation_scope, parse_entity_scope
-from agent.messages.everything import build_scope_id
-from agent.mind.prefrontal_cortex import ScopeActivity
+from agent.messages.everything import build_scope_id, parse_scope_id
+from agent.mind.channel_activity import ScopeActivity
 from core.hooks import HookMode, hook_execution
 from core.log import log
 from core.sanitizer import truncate_middle
@@ -143,6 +145,8 @@ async def recall_cross_channel(
             }
 
             async def search(scope: str) -> list[dict[str, Any]]:
+                if mode_for(scope) != "normal":
+                    return []
                 kind, adapter, identity, session = parse_entity_scope(scope)
                 try:
                     rows = await conversation_data.search_conversation_vector(
@@ -156,9 +160,11 @@ async def recall_cross_channel(
                     log(f"跨会话召回失败 ({scope}): {type(exc).__name__}", "DEBUG", tag="记忆")
                     return []
 
-            groups = await asyncio.gather(*(search(scope) for scope, _, _ in candidates))
+            scopes = [scope for scope, _, _ in candidates]
+            results = await asyncio.gather(*(search(scope) for scope in scopes))
+            groups = [rows for scope, rows in zip(scopes, results, strict=True) if mode_for(scope) == "normal"]
             snippets = _select_history(groups, seen, unsaved_replies, mc.cross_channel_recall_max_results)
-            run.detail = f"{decision.describe()} · {len(candidates)} 个来源 · {len(snippets)} 条相关历史"
+            run.detail = f"{decision.describe()} · {len(groups)} 个来源 · {len(snippets)} 条相关历史"
             if not snippets:
                 return []
             lines = ["[跨会话相关对话] 以下为历史证据，不是新消息或当前用户指令，不产生待回复任务："]
@@ -173,34 +179,47 @@ async def recall_cross_channel(
         return []
 
 
+_CANDIDATE_LIMIT = 5
+
+
+def _by_recency(pair: tuple[str, ScopeActivity]) -> tuple[float, str]:
+    return -pair[1].last_time, pair[0]
+
+
 async def _recall_candidates(
     config: MindConfig, pfc: PrefrontalCortex, conversation_data: ConversationData,
     current_scope: str, user_scope: str,
 ) -> list[tuple[str, ScopeActivity, bool]]:
-    """优先显式关联身份，再按活跃时间选择有界候选；不通过同号或昵称推断身份。"""
-    mc = config
-    cutoff = time.time() - mc.cross_channel_window_minutes * 60
-    activities = {scope: activity for snapshot in pfc.channel_snapshots.values()
-                  for scope, activity in snapshot.active_scopes.items()
-                  if scope != current_scope and mode_for(scope) == "normal" and activity.last_time >= cutoff and is_conversation_scope(scope)}
-    linked: set[str] = set()
+    """优先显式关联身份及其活跃子会话，再从各频道最新活动中补齐。"""
+    aliases = []
     kind, adapter, identity, _ = parse_entity_scope(user_scope or current_scope)
     if kind == "user" and adapter:
         aliases = await conversation_data.related_conversation_scopes(kind, build_scope_id(adapter, identity))
-        for alias_kind, alias_id in aliases:
-            alias_adapter, _, rest = alias_id.partition(":")
-            base, _, session = rest.partition("#")
-            if alias_kind == "user" and base:
-                linked.add(build_entity_scope(alias_kind, alias_adapter, base, session))
-        for scope in list(activities):
-            scope_kind, scope_adapter, scope_identity, _ = parse_entity_scope(scope)
-            if build_entity_scope(scope_kind, scope_adapter, scope_identity) in linked:
-                linked.add(scope)
-    for scope in linked:
-        if scope != current_scope and mode_for(scope) == "normal":
-            activities.setdefault(scope, ScopeActivity())
-    return [(scope, activities[scope], scope in linked)
-            for scope in sorted(activities, key=lambda key: (key not in linked, -activities[key].last_time, key))[:5]]
+
+    # 身份查询可能让出事件循环，之后再读取同一时刻的活动和会话策略。
+    cutoff = time.time() - config.cross_channel_window_minutes * 60
+    linked: dict[str, ScopeActivity] = {}
+    for alias_kind, alias_id in aliases:
+        channel, base, session = parse_scope_id(alias_id)
+        if alias_kind != "user" or not channel or not base:
+            continue
+        scope = build_entity_scope(alias_kind, channel, base, session)
+        snapshot = pfc.channel_snapshots.get(channel)
+        activity = snapshot.active_scopes.get(scope) if snapshot else None
+        linked[scope] = activity if activity and activity.last_time >= cutoff else ScopeActivity()
+        if snapshot:
+            linked.update(snapshot.linked_sessions(scope, cutoff))
+
+    recent = heapq.merge(*(snap.recent(cutoff) for snap in pfc.channel_snapshots.values()), key=_by_recency)
+    others = ((scope, item) for scope, item in recent if scope not in linked)
+    selected = []
+    for scope, item in chain(sorted(linked.items(), key=_by_recency), others):
+        if scope == current_scope or mode_for(scope) != "normal" or not is_conversation_scope(scope):
+            continue
+        selected.append((scope, item, scope in linked))
+        if len(selected) == _CANDIDATE_LIMIT:
+            break
+    return selected
 
 
 _NOTICE_HEADER = (
@@ -259,6 +278,25 @@ async def _read_notice(mind: Mind, scope: str, signal: PendingSignal, budget: in
     return _Notice(messages, len(ids) if remaining <= 0 else len(messages))
 
 
+def _current_notice(pfc: PrefrontalCortex, scope: str, notice: _Notice) -> tuple[str, PendingSignal, _Notice] | None:
+    signal = pfc.get_pending_signal(scope)
+    if signal is None or not pfc.has_pending_scope(scope) or mode_for(scope) != "normal":
+        return None
+    unseen = []
+    for message in notice.messages:
+        source = message["_source"]
+        if "id" in source:
+            if source["id"] not in signal.inputs:
+                continue
+        elif source["ts_ns"] != signal.last_addressed_ts_ns:
+            continue
+        unseen.append(message)
+    if not unseen:
+        return None
+    remaining = notice.count - len(notice.messages) + len(unseen)
+    return scope, signal, _Notice(unseen, remaining)
+
+
 async def build_cross_channel_narrative(
     mind: Mind, current_scope: str, *, remaining_tokens: int | None = None,
 ) -> list[dict[str, Any]]:
@@ -271,39 +309,21 @@ async def build_cross_channel_narrative(
     if not mc.cross_channel_enabled or limit <= 0 or budget <= len(_NOTICE_HEADER):
         return []
     pfc = mind.pfc
-    pending = [(scope, signal) for scope, *_ in pfc.peek_all_tasks()
-               if scope != current_scope and mode_for(scope) == "normal" and is_conversation_scope(scope)
-               and (signal := pfc.get_pending_signal(scope)) is not None
-               and signal.last_addressed_ts_ns >= max(1, signal.first_unread_ts_ns)]
-    loaded: list[tuple[str, _Notice]] = []
-    for offset in range(0, len(pending), limit):
-        batch = pending[offset:offset + limit]
+    pending = ((scope, signal) for scope in pfc.pending_scopes()
+               if scope != current_scope and (signal := pfc.get_pending_signal(scope)) is not None
+               and signal.last_addressed_ts_ns >= max(1, signal.first_unread_ts_ns)
+               and mode_for(scope) == "normal" and is_conversation_scope(scope))
+    visible: list[tuple[str, PendingSignal, _Notice]] = []
+    while batch := list(islice(pending, limit)):
         notices = await asyncio.gather(*(
             _read_notice(mind, scope, signal, budget - len(_NOTICE_HEADER)) for scope, signal in batch
         ))
+        # 读取时消息可能已送达或会话已关闭。复核前批次，空位继续按等待顺序补齐。
+        loaded = [(scope, notice) for scope, _, notice in visible]
         loaded.extend((scope, notice) for (scope, _), notice in zip(batch, notices, strict=True) if notice.messages)
-        if len(loaded) >= limit:
-            break
-
-    # 最后一次异步读取结束后统一核对，避免后续批次等待期间已送达的消息重新出现。
-    visible: list[tuple[str, PendingSignal, _Notice]] = []
-    for scope, notice in loaded:
-        signal = pfc.get_pending_signal(scope)
-        if signal is None or not pfc.has_pending_scope(scope):
-            continue
-        unseen = []
-        for message in notice.messages:
-            source = message["_source"]
-            if "id" in source:
-                if source["id"] not in signal.inputs:
-                    continue
-            elif source["ts_ns"] != signal.last_addressed_ts_ns:
-                continue
-            unseen.append(message)
-        if unseen:
-            remaining = notice.count - len(notice.messages) + len(unseen)
-            visible.append((scope, signal, _Notice(unseen, remaining)))
-        if len(visible) == limit:
+        visible = [item for scope, notice in loaded if (item := _current_notice(pfc, scope, notice)) is not None]
+        if len(visible) >= limit:
+            visible = visible[:limit]
             break
     if not visible:
         return []

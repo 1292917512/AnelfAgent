@@ -23,13 +23,14 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from agent.llm.types import ImageContent
 from agent.messages import EntityData, Everything, EverythingGroup, build_entity_scope
 from agent.mind.autonomous import MindTask, TaskType
+from agent.mind.channel_activity import ChannelSnapshot, ScopeActivity
 from agent.mind.pending_inputs import PendingInput, PendingSignal
 from agent.mind.perception import optional_input_step
 from agent.session_memory import session_preview
@@ -53,24 +54,6 @@ _PREVIEW_TAG_RE = re.compile(r"\[[^\]]*\]")
 class _Attachments:
     images: list[ImageContent]
     segments: list[MessageSegment]
-
-
-@dataclass
-class ScopeActivity:
-    """单个会话的近期活动快照。"""
-
-    last_time: float = 0.0
-    last_preview: str = ""
-    last_row_id: int = 0
-    adapter_key: str = ""
-
-
-@dataclass
-class ChannelSnapshot:
-    """频道活动快照，仅用于内存中的会话发现与召回。"""
-
-    last_message_time: float = 0.0
-    active_scopes: dict[str, ScopeActivity] = field(default_factory=dict)
 
 
 def _pfc_persist_enabled() -> bool:
@@ -124,17 +107,15 @@ class PrefrontalCortex:
             return
         preview = _PREVIEW_TAG_RE.sub("", anything.get_text_content()[:80]).strip()[:50]
         now = time.time()
-        snap = self.channel_snapshots.setdefault(adapter_key, ChannelSnapshot())
-        snap.last_message_time = now
-        activity = snap.active_scopes.setdefault(scope, ScopeActivity())
-        activity.last_time = now
-        activity.last_preview = session_preview(scope, preview)
-        activity.last_row_id = getattr(anything, "_conversation_row_id", 0)
-        activity.adapter_key = adapter_key
+        snap = self.channel_snapshots.get(adapter_key)
+        if snap is None:
+            snap = ChannelSnapshot()
+            self.channel_snapshots[adapter_key] = snap
         window = window_minutes * 60
-        snap.active_scopes = {
-            key: value for key, value in snap.active_scopes.items() if now - value.last_time < window
-        }
+        snap.observe(scope, ScopeActivity(
+            last_time=now, last_preview=session_preview(scope, preview),
+            last_row_id=getattr(anything, "_conversation_row_id", 0), adapter_key=adapter_key,
+        ), window)
         self.channel_snapshots = {
             key: value for key, value in self.channel_snapshots.items()
             if key == adapter_key or now - value.last_message_time < window
@@ -565,7 +546,7 @@ class PrefrontalCortex:
         self._release_attachments(scope, row_ids)
         snapshot = next((snap for snap in self.channel_snapshots.values() if scope in snap.active_scopes), None)
         if snapshot and snapshot.active_scopes[scope].last_row_id == row_id:
-            snapshot.active_scopes.pop(scope, None)
+            snapshot.discard(scope)
 
     async def pop_analysis_task(self) -> Optional[EntityData]:
         if not self.pending_analysis.is_empty():
@@ -625,6 +606,14 @@ class PrefrontalCortex:
     # 态势感知 / 路由
     # ==================================================================
 
+    def pending_scopes(self) -> list[str]:
+        """按等待时间快照排队会话，无需解析身份或读取正文。"""
+        def waiting_since(scope: str) -> int:
+            signal = self._pending_signals.get(scope)
+            return signal.waiting_since_ns if signal else 0
+
+        return sorted(chain(self.pending_user.queue, self.pending_group.queue), key=waiting_since)
+
     def peek_all_tasks(self) -> List[Tuple[str, str, str, str]]:
         """查看所有待处理消息任务（不消费）。
 
@@ -634,18 +623,12 @@ class PrefrontalCortex:
         from agent.messages import parse_entity_scope
 
         result: List[Tuple[str, str, str, str]] = []
-        for scope in self.pending_user.queue:
-            _, _, uid, _ = parse_entity_scope(scope)
+        for scope in self.pending_scopes():
+            _, _, identity, _ = parse_entity_scope(scope)
+            uid, gid = (identity, "0") if scope in self.pending_user.seen else ("0", identity)
             signal = self._pending_signals.get(scope)
-            result.append((scope, uid, "0", session_preview(scope, signal.preview) if signal else ""))
-        for scope in self.pending_group.queue:
-            _, _, gid, _ = parse_entity_scope(scope)
-            signal = self._pending_signals.get(scope)
-            result.append((scope, "0", gid, session_preview(scope, signal.preview) if signal else ""))
-        return sorted(result, key=lambda item: (
-            self._pending_signals[item[0]].waiting_since_ns
-            if item[0] in self._pending_signals else 0
-        ))
+            result.append((scope, uid, gid, session_preview(scope, signal.preview) if signal else ""))
+        return result
 
     def consume_scope_task(
         self, scope: str, *, through_ts: int | None = None, row_ids: frozenset[int] | None = None,

@@ -293,6 +293,22 @@ class TestCrossChannelIsolation:
         assert not work.has_pending_tasks()
 
 
+def test_channel_touch_preserves_in_flight_preview_and_expires_by_last_update(monkeypatch):
+    pfc = _pfc()
+    message = MessageUser(uid="1", adapter_key="qq", text_content="原文")
+    clock = [100.]
+    monkeypatch.setattr("agent.mind.prefrontal_cortex.time.time", lambda: clock[0])
+    pfc.observe_channel(message, window_minutes=1)
+    snapshot = pfc.channel_snapshots["qq"]
+    old = snapshot.active_scopes[message.entity_scope]
+    for timestamp, uid in ((110, "2"), (120, "1"), (115, "3"), (175, "4")):
+        clock[0] = timestamp
+        pfc.observe_channel(MessageUser(uid=uid, adapter_key="qq", text_content="新消息"), window_minutes=1)
+    assert old.last_preview == "原文"
+    assert set(snapshot.active_scopes) == {"user_qq:1", "user_qq:4"}
+    assert snapshot.active_scopes[message.entity_scope].last_preview == "新消息"
+
+
 async def test_live_awareness_only_includes_unhandled_directed_messages(sqlite, monkeypatch):
     from agent.config import MindConfig
     from agent.mind.cross_channel import build_cross_channel_narrative
@@ -348,6 +364,32 @@ async def test_live_awareness_only_includes_unhandled_directed_messages(sqlite, 
     assert "再次提问" in str(await build_cross_channel_narrative(mind, "user_webui:web_user#a"))
 
 
+async def test_notice_slot_is_reused_when_first_source_changes_during_read(sqlite, monkeypatch):
+    from agent.config import MindConfig
+    from agent.mind.cross_channel import build_cross_channel_narrative
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+
+    storage = ConversationData(StorageRouter(sqlite=sqlite))
+    mind = SimpleNamespace(config=MindConfig(cross_channel_narrative_max_items=1), pfc=_pfc(), conversation_data=storage)
+    for uid in ("1", "2"):
+        message = MessageUser(uid=uid, adapter_key="qq", text_content="问题" + uid)
+        await storage.add_conversation_record_by_everything(message)
+        await mind.pfc.add_task(message)
+    original = sqlite.fetch_live_inputs
+    excluded = set()
+
+    async def read(**kwargs):
+        excluded.add("user_qq:1")
+        return await original(**kwargs)
+
+    monkeypatch.setattr(sqlite, "fetch_live_inputs", read)
+    monkeypatch.setattr("agent.mind.cross_channel.mode_for", lambda scope: "off" if scope in excluded else "normal")
+    notices = await build_cross_channel_narrative(mind, "user_webui:1")
+    assert "问题2" in str(notices) and "问题1" not in str(notices)
+    assert mind.pfc.has_pending_scope("user_qq:1") and mind.pfc.has_pending_scope("user_qq:2")
+
+
 async def test_history_candidates_use_explicit_aliases_and_recent_topics(sqlite, monkeypatch):
     from agent.config import MindConfig
     from agent.mind.cross_channel import _recall_candidates
@@ -368,6 +410,65 @@ async def test_history_candidates_use_explicit_aliases_and_recent_topics(sqlite,
     assert "user_webui:123#b" in {scope for scope, _, _ in candidates}
     assert "group_qq:5" not in {scope for scope, _, _ in candidates}
     assert "user_webui:123#b" not in linked
+
+
+async def test_candidates_follow_alias_lookup_and_include_older_linked_sessions(monkeypatch):
+    from agent.config import MindConfig
+    from agent.mind.cross_channel import _recall_candidates
+
+    pfc = _pfc()
+    now = time.time()
+    monkeypatch.setattr("agent.mind.prefrontal_cortex.time.time", lambda: now)
+    linked = MessageUser(uid="123", adapter_key="webui", session_id="desk:1", text_content="早前的关联对话")
+    linked._conversation_row_id = 12
+    pfc.observe_channel(linked, window_minutes=30)
+    now += 1
+    for uid in "987654321":
+        pfc.observe_channel(MessageUser(uid=uid, adapter_key="qq"), window_minutes=30)
+    excluded = set()
+    monkeypatch.setattr("agent.mind.cross_channel.mode_for", lambda scope: "off" if scope in excluded else "normal")
+
+    async def aliases(*_):
+        nonlocal now
+        excluded.add("user_qq:1")
+        now += 1
+        pfc.observe_channel(MessageUser(uid="10", adapter_key="qq"), window_minutes=30)
+        return [("user", "webui:123"), ("user", "unroutable#desk:2")]
+
+    storage = SimpleNamespace(related_conversation_scopes=aliases)
+    rows = await _recall_candidates(MindConfig(), pfc, storage, "user_qq:4", "")
+    assert [(scope, same) for scope, _, same in rows] == [
+        (linked.entity_scope, True), ("user_webui:123", True), ("user_qq:10", False),
+        ("user_qq:2", False), ("user_qq:3", False),
+    ]
+    pfc.discard_input(linked.entity_scope, linked._conversation_row_id)
+    rows = await _recall_candidates(MindConfig(), pfc, storage, "user_qq:4", "")
+    assert [scope for scope, _, same in rows if same] == ["user_webui:123"]
+
+
+async def test_recall_rechecks_session_after_parallel_reads(monkeypatch):
+    from agent.config import MindConfig
+    from agent.judgment.gate import WorkDecision
+    from agent.mind.cross_channel import recall_cross_channel
+
+    pfc = _pfc()
+    for uid in ("1", "2"):
+        pfc.observe_channel(MessageUser(uid=uid, adapter_key="qq"), window_minutes=30)
+    excluded = set()
+    monkeypatch.setattr("agent.mind.cross_channel.mode_for", lambda scope: "off" if scope in excluded else "normal")
+    monkeypatch.setattr("agent.mind.cross_channel.assess_optional_work", AsyncMock(return_value=WorkDecision(True, "test")))
+
+    async def search(kind, scope, vector, **kwargs):
+        if scope == "qq:2":
+            excluded.add("user_qq:1")
+        return [{"id": int(scope[-1]), "content": "历史记录", "role": "user", "score": .9, "ts_ns": 2}]
+
+    storage = SimpleNamespace(related_conversation_scopes=AsyncMock(return_value=[]), search_conversation_vector=search)
+    result = await recall_cross_channel(
+        [{"role": "user", "content": "帮我查一下之前的项目排期和实施方案"}], "user_webui:3",
+        config=MindConfig(), pfc=pfc, conversation_data=storage, embedder=SimpleNamespace(available=True), query_vec=[1.],
+    )
+    assert "user_qq:2" in str(result) and "user_qq:1" not in str(result)
 
 
 @pytest.mark.parametrize("proceed", [False, True])
