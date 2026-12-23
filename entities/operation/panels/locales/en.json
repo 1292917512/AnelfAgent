@@ -14,11 +14,13 @@
     "failed": "Desktop control failed", "result": "Execution state", "progress": "Input steps dispatched",
     "process": "Worker exited", "released": "Owned inputs released", "verification": "Follow-up screen",
     "confirmed": "Confirmed", "unknown": "Unconfirmed",
-    "automatic": "Windows physical input takeover is enabled; user input stops the action.",
-    "manual": "Explicit takeover is available; take over before using the desktop.",
+    "automatic": "Automatic takeover is on. External input stops the action.",
+    "manual": "Manual takeover is available. Take over before using the desktop.",
+    "host": "Host", "modifier": "Primary shortcut key", "outcome": "Input result",
+    "inputs": {"completed": "Dispatched", "partial": "Partially dispatched", "not_started": "No input", "unknown": "Outcome unknown"},
     "evidence": "Dispatched inputs and screenshots do not prove the application goal succeeded. Returning control does not replay actions.",
     "states": {"idle": "Idle", "human": "User in control", "starting": "Starting", "running": "AI operating", "verifying": "Capturing screen", "stopping": "Stopping and releasing inputs", "completed": "Inputs dispatched", "cancelled": "Stopped", "failed": "Failed", "unknown": "Outcome unknown", "not_started": "Not started"},
-    "verify": {"captured": "Screen captured; AI must assess", "skipped": "Not requested", "cancelled": "Capture cancelled", "unavailable": "Screen unavailable"}
+    "verify": {"captured": "Screen captured; AI must assess", "skipped": "Not requested", "cancelled": "Capture cancelled", "unavailable": "Screen unavailable", "denied": "Screen access denied"}
   },
   "title": "Operations",
   "subtitle": "Desktop control & MCP operation links: status, annotations, toggles and testing",

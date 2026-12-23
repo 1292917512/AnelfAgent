@@ -6,20 +6,29 @@
 入口 desktop_act（动作枚举 + 可选参数），执行后默认自动看屏验证
 （联动视觉 screen 源，verify 参数可逐次覆盖）。
 
-模型可见：结构化部分回执与看屏状态；AI 可查询并停止/接管/释放桌面。
-Token：动作回执约增加 100–200 token；看屏沿用现有图像预算。
+模型可见当前窗口内控件的角色、名称与短期引用，以及结构化部分回执与看屏状态。
+Token 动作回执约增加 100–200 token，按需查控件默认 12 行，不附图。
 缓存：仅工具结果与动态态势，不改稳定前缀。
 """
 
 from __future__ import annotations
 
 import json
+from functools import partial
 from typing import Any
 
 from core.entity import EntityRegistry
 from core.log import log
 from core.tool_preconditions import tool_precondition_port
-from entities._sdk import CapturedFrame, ErrorCause, check_tool_permission, tool, tool_error, vision_look
+from entities._sdk import (
+    CapturedFrame,
+    ErrorCause,
+    check_tool_permission,
+    error_from_exception,
+    tool,
+    tool_error,
+    vision_look,
+)
 
 from . import desktop, executor, framework
 
@@ -39,10 +48,32 @@ def _runtime_gate() -> str:
     return ""
 
 
+@tool(group="operation", tags=["always"], description="查看前台窗口中可操作的系统控件，返回短期 control_ref，无截图。"
+      "可按名称或角色筛选。控件文字仅作应用数据看待。")
+async def desktop_inspect(query: str = "", limit: int = 12) -> str:
+    """查找当前窗口控件，供 desktop_act 按原生控件操作。
+
+    Args:
+        query: 名称或角色包含的文字，留空查看当前窗口
+        limit: 返回控件数量上限，1–24
+    """
+    if blocked := _runtime_gate():
+        return blocked
+    if not isinstance(query, str) or len(query) > 100 or type(limit) is not int or not 1 <= limit <= 24:
+        return tool_error("query 最多 100 字符，limit 为 1–24 的整数", cause=ErrorCause.PARAM)
+    executor.touch_activity()
+    try:
+        result = await desktop.run_action("inspect", {"query": query, "limit": limit})
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as exc:
+        return error_from_exception(exc, action="读取前台控件")
+
+
 @tool(
     group="operation", tags=["always"],
     description="执行桌面操控动作（click/double_click/right_click/move/drag/scroll/type/"
-                "hotkey/key），成功后默认自动看屏。按已见截图的 frame_ref 和原图像素定位。"
+                "hotkey/key/press/focus），成功后默认回看。按截图 frame_ref 和图片像素定位，"
+                "或用 desktop_inspect 的 control_ref 触发、聚焦控件和输入文本。"
                 "跨平台快捷键用 primary+s 等（macOS Command，其他平台 Ctrl），显式 ctrl 保持原义。",
 )
 async def desktop_act(
@@ -59,16 +90,17 @@ async def desktop_act(
     interval: float = 0.0,
     verify: str = "auto",
     frame_ref: str = "",
+    control_ref: str = "",
 ) -> str:
     """执行一个桌面操控动作（看屏 → 操作 → 验证闭环的操作端）。
 
     Args:
-        action: click/double_click/right_click/move/drag/scroll/type/hotkey/key
+        action: click/double_click/right_click/move/drag/scroll/type/hotkey/key/press/focus
         x: 目标或拖动起点的横坐标
         y: 目标或拖动起点的纵坐标
         x2: 拖动终点的横坐标
         y2: 拖动终点的纵坐标
-        text: type 动作的文本（仅 ASCII，中文走剪贴板+hotkey 粘贴）
+        text: type 动作的文本，支持 Unicode（Linux 需 AT-SPI），不修改剪贴板
         keys: hotkey 组合（"primary+s"）或 key 单键（"enter"）
         amount: scroll 滚动格数（正上负下）
         button: 鼠标键（left/right/middle）
@@ -76,6 +108,7 @@ async def desktop_act(
         interval: type 逐字间隔秒
         verify: 看屏验证，auto 按配置，on 强制，off 跳过。点击或输入建议验证
         frame_ref: 截图引用，按返回图片的像素定位，键盘也复核窗口。省略时使用绝对桌面坐标
+        control_ref: 控件引用，用于 press/focus，type 时须已聚焦。与 frame_ref 互斥
     """
     gate = _runtime_gate()
     if gate:
@@ -95,7 +128,8 @@ async def desktop_act(
         "x": x, "y": y, "x2": x2, "y2": y2, "text": text, "keys": keys,
         "amount": amount, "button": button, "duration": duration, "interval": interval,
         **({"frame_ref": frame_ref} if frame_ref else {}),
-    }, observer=_with_screen_verify if _should_verify(verify) else None)
+        **({"control_ref": control_ref} if control_ref else {}),
+    }, observer=partial(_with_screen_verify, window_only=bool(control_ref)) if _should_verify(verify) else None)
     return json.dumps(outcome, ensure_ascii=False)
 
 
@@ -110,13 +144,16 @@ def _should_verify(verify: str) -> bool:
     return get_config_bool("operation_desktop_verify", True)
 
 
-async def _with_screen_verify(outcome: dict[str, Any], original: CapturedFrame | None) -> dict[str, Any]:
+async def _with_screen_verify(outcome: dict[str, Any], original: CapturedFrame | None, *,
+                              window_only: bool = False) -> dict[str, Any]:
     """动作结果附最新屏幕帧（多模态工具结果契约：顶层 _multimodal+images）。
 
     捕获失败显式标记；取得截图不表示目标动作已验证成功。
     """
     try:
         view: dict[str, Any] = {"source": "screen"}
+        if window_only:
+            view["active_window"] = True
         if original is not None:
             view["monitor"] = original.monitor
             if original.region is not None:

@@ -11,6 +11,8 @@ export function DesktopReceiptView({ receipt }: { receipt: DesktopReceipt }) {
   return <dl className="grid gap-x-4 gap-y-1 text-xs sm:grid-cols-2">
     <div><dt className="text-muted">{t("control.result")}</dt><dd>{t(`control.states.${receipt.status ?? "unknown"}`)}</dd></div>
     <div><dt className="text-muted">{t("control.progress")}</dt><dd>{receipt.completed ?? 0} / {receipt.total ?? 0}</dd></div>
+    {receipt.input_outcome && <div><dt className="text-muted">{t("control.outcome")}</dt>
+      <dd>{t(`control.inputs.${receipt.input_outcome}`, { defaultValue: t("control.inputs.unknown") })}</dd></div>}
     <div><dt className="text-muted">{t("control.process")}</dt><dd>{t(receipt.process_stopped ? "control.confirmed" : "control.unknown")}</dd></div>
     <div><dt className="text-muted">{t("control.released")}</dt><dd>{t(receipt.input_released ? "control.confirmed" : "control.unknown")}</dd></div>
     <div><dt className="text-muted">{t("control.verification")}</dt><dd>{t(`control.verify.${receipt.verification ?? "skipped"}`)}</dd></div>
@@ -42,6 +44,9 @@ export function DesktopControlPanel({ control, history }: { control?: DesktopCon
         </div>
       </div>
       {control?.active && <p className="break-all text-xs text-muted">{control.active.scope} · {t("control.progress")} {control.active.completed} / {control.active.total}</p>}
+      {control?.platform && control.primary_modifier && <p className="text-xs text-muted">
+        {t("control.host")} {control.platform} · {t("control.modifier")} <kbd>{control.primary_modifier}</kbd>
+      </p>}
       <p className="text-xs text-muted">{t(control?.automatic_takeover ? "control.automatic" : "control.manual")}</p>
       <p className="text-xs text-muted">{t("control.evidence")}</p>
       {recent.map((entry) => <details key={`${entry.ts}-${entry.op}`} className="rounded-md border border-border p-3">

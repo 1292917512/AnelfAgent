@@ -98,6 +98,9 @@ JSON 报告与截图保存在测试产物中。此测量隔离模型和网络延
   桌面和 Web 任务按系统、架构和 Playwright 浏览器版本共用下载缓存。
 - `windows-unit-tests` 使用隔离的配置和数据目录运行单元与模块测试。涉及启动器或后端全量回归时，
   同时运行 `app/tests`，覆盖实际 Windows 批处理入口。
+- Linux 桌面回环在专用 Xvfb 与独立 D-Bus 会话中运行。X11 窗口确认收到局部截图对应的点击与键盘事件，
+  GTK 窗口验证 AT-SPI 控件调用。仅此隔离步骤设置 `ANELF_TEST_XVFB=1`，日常测试不向用户桌面发送输入。
+  macOS 原生测试创建 AX 值和 Quartz 键盘事件，在投递前截获，不依赖用户授权。
 - `macos-index-recovery` 和 `windows-index-recovery` 各用两个 worker 离线验证真实 Ladybug
   进程中断、文件系统快照恢复及升级兼容契约。Windows 普通回归同时运行，两个任务通过同一个
   `NATIVE_INDEX_TEST` 路径划分用例，诊断日志和 JUnit 报告各自上传。`windows-tests` 汇总本次

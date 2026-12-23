@@ -130,6 +130,18 @@ jobs:
           tail -40 pytest.log
           exit $status
 
+      - name: Isolated X11 and AT-SPI round trips
+        if: matrix.python == '3.12' && (matrix.name == 'all' || matrix.name == 'linux-platform' || matrix.name == 'entity-operation' || matrix.name == 'entities-all')
+        env:
+          ANELF_TEST_XVFB: '1'
+        run: |
+          if ! /usr/bin/python3 -c 'import gi; gi.require_version("Gtk", "3.0")' || ! command -v xvfb-run || ! dpkg -s at-spi2-core >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends xvfb xauth dbus-daemon at-spi2-core python3-gi gir1.2-gtk-3.0
+          fi
+          xvfb-run -a -s "-screen 0 1024x768x24" dbus-run-session -- \
+            uv run --no-sync pytest --tb=short -q entities/operation/tests/test_desktop_x11.py
+
       - name: Upload test diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -243,7 +255,8 @@ jobs:
             entities/filesystem/tests/test_shell_tool.py entities/filesystem/tests/test_shell_background.py \
             entities/filesystem/tests/test_interactive_terminal.py entities/filesystem/tests/test_child_guard.py \
             entities/ssh/tests/test_ssh_loopback.py \
-            entities/operation/tests/test_desktop_execution.py tests/unit/agent/vision/test_vision.py
+            entities/operation/tests/test_desktop_execution.py entities/operation/tests/test_desktop_native.py \
+            tests/unit/agent/vision/test_vision.py
       - name: Upload native diagnostics
         if: always()
         uses: actions/upload-artifact@v4

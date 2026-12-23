@@ -71,9 +71,10 @@ DESKTOP_ACTIONS: List[DesktopAction] = [
     ),
     DesktopAction(
         "desktop.type", "输入文本",
-        "text（仅 ASCII——pyautogui 限制；中文等非 ASCII 请先写入剪贴板再 "
-        "desktop.hotkey 粘贴）、interval（逐字间隔秒）",
+        "text（支持系统 Unicode 输入，Linux 需要 AT-SPI）、interval（逐字间隔秒），可指定已聚焦的 control_ref",
     ),
+    DesktopAction("desktop.press", "触发控件", "control_ref（由 desktop_inspect 获取，执行控件原生动作）"),
+    DesktopAction("desktop.focus", "聚焦控件", "control_ref（由 desktop_inspect 获取）"),
     DesktopAction("desktop.hotkey", "组合键", "keys（如 \"primary+s\"，macOS 为 Command，其他平台为 Ctrl）"),
     DesktopAction("desktop.key", "单键", "keys（如 \"enter\"、\"escape\"、\"down\"）"),
 ]

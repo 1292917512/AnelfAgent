@@ -5,8 +5,10 @@ from __future__ import annotations
 import math
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
+
+TARGET_REFRESH = .08
 
 
 class ActionStopped(Exception):
@@ -16,6 +18,25 @@ class ActionStopped(Exception):
 def primary_modifier(platform: str) -> str:
     """跨平台应用快捷键的主修饰键，显式 Ctrl 等按键保持原义。"""
     return "command" if platform == "darwin" else "ctrl"
+
+
+def text_chunks(text: str, *, single: bool) -> Iterator[str]:
+    """按字符边界分块，最多 16 个 UTF-16 码元，换行和制表仍是单个按键。"""
+    start = units = 0
+    for i, char in enumerate(text):
+        width = 2 if ord(char) > 0xFFFF else 1
+        if single or char in "\n\r\t":
+            if i > start:
+                yield text[start:i]
+            yield char
+            start, units = i + 1, 0
+        else:
+            if units + width > 16:
+                yield text[start:i]
+                start, units = i, 0
+            units += width
+    if start < len(text):
+        yield text[start:]
 
 
 class DesktopActions:
@@ -31,6 +52,7 @@ class DesktopActions:
         self.total = 0
         self.started = False
         self.check_target: Callable[[], None] | None = None
+        self.write_text: Callable[[str], None] | None = None
 
     def report(self) -> None:
         self.emit({"event": "progress", "completed": self.completed, "total": self.total,
@@ -90,10 +112,16 @@ class DesktopActions:
         if not math.isfinite(duration) or not math.isfinite(interval):
             raise ValueError("时长必须为有限数字")
         duration, interval = max(0, min(duration, 3)), max(0, min(interval, .5))
-        text = str(params.get("text", ""))
+        text = str(params.get("text", "")).replace("\r\n", "\n").replace("\r", "\n")
         keys = [k.strip().lower() for k in str(params.get("keys", "")).split("+") if k.strip()]
-        if action == "type" and (not text or not text.isascii() or len(text) > 10000):
-            raise ValueError("type 需要 1–10000 个 ASCII 字符；其他文本请使用剪贴板粘贴")
+        if action == "type":
+            if not 1 <= len(text) <= 10_000:
+                raise ValueError("type 需要 1–10000 个字符")
+            if any((ord(c) < 32 and c not in "\r\n\t") or 127 <= ord(c) < 160
+                   or 0xD800 <= ord(c) <= 0xDFFF for c in text):
+                raise ValueError("type 包含不支持的控制字符或不完整的 Unicode 字符")
+            if self.write_text is None and not text.isascii():
+                raise PermissionError("当前桌面未提供 Unicode 输入能力，未修改剪贴板")
         if action in {"key", "hotkey"}:
             keys = [primary_modifier(sys.platform) if k == "primary" else k for k in keys]
             if not keys or len(keys) > 8 or len(set(keys)) != len(keys):
@@ -123,9 +151,21 @@ class DesktopActions:
                     raise ActionStopped
         elif action == "type":
             self.total = len(text)
-            for char in text:
-                self.step(lambda: b.write(char))
-                if self.completed < self.total and self.stop.wait(interval):
+            for chunk in text_chunks(text, single=bool(interval) or self.write_text is None):
+                self.check()
+                changes_focus = chunk in ("\n", "\t")
+                if changes_focus:
+                    b.press("tab" if chunk == "\t" else "enter")
+                elif self.write_text is None:
+                    b.write(chunk)
+                else:
+                    b.failSafeCheck()
+                    self.write_text(chunk)
+                self.completed += len(chunk)
+                self.report()
+                # Tab 和回车可能切换目标。下一块文字前留出应用响应和重新核对焦点的时间。
+                delay = max(interval, TARGET_REFRESH) if changes_focus and self.check_target else interval
+                if self.completed < self.total and self.stop.wait(delay):
                     raise ActionStopped
         elif action in {"key", "hotkey"}:
             self.total = 1

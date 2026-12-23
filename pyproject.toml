@@ -82,6 +82,10 @@ dependencies = [
     # 桌面操控执行器（entities/operation/desktop.py；实体能力声明依赖，
     # macOS 另需系统辅助功能授权，Linux 无显示环境时动作返回结构化失败）
     "pyautogui>=0.9.54",
+    # 各系统的控件树与文本输入只在桌面工作进程按需加载。
+    "uiautomation>=2.0.20,<3 ; sys_platform == 'win32'",
+    "pyobjc-framework-applicationservices>=11 ; sys_platform == 'darwin'",
+    "jeepney>=0.9,<1 ; sys_platform == 'linux'",
     # Cognee 适配器的有限重试策略（复用库已有依赖，不另建重试循环）。
     "tenacity>=9.1.4,<10",
     "filelock>=4.3.2",

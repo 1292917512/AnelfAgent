@@ -1,15 +1,33 @@
-"""Windows 实体输入接管：只辨别非注入事件，不收集键值、不拦截用户输入。
+"""桌面输入接管。只识别输入来源，不收集键值或拦截用户事件。
 
-低级钩子在专用消息循环中运行；回调仅置位事件，避免阻塞桌面消息链。
-其他系统提供显式接管入口，不声称支持自动识别。
+Windows 检查物理输入标志，macOS 有监听权限时检查事件来源进程。
+回调只设置停止标志。系统未提供来源信息时仍可显式接管。
 """
 
 from __future__ import annotations
 
 import ctypes
+import importlib
+import os
 import sys
 import threading
 from ctypes import wintypes
+from typing import Any
+
+
+def automatic_takeover_supported() -> bool:
+    """只预检权限，不向系统发起授权请求。"""
+    platform = sys.platform
+    if platform == "darwin":
+        try:
+            graphics = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            check = graphics.CGPreflightListenEventAccess
+            check.argtypes = []
+            check.restype = ctypes.c_bool
+            return bool(check())
+        except (AttributeError, OSError):
+            return False
+    return platform == "win32"
 
 
 def physical_input(kind: str, flags: int) -> bool:
@@ -29,7 +47,7 @@ class InputMonitor:
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
-        if sys.platform == "win32":
+        if automatic_takeover_supported():
             self.thread.start()
             if not self.ready.wait(2) or self.error:
                 self.close()
@@ -40,7 +58,49 @@ class InputMonitor:
         if self.thread.is_alive():
             self.thread.join(1)
 
+    def _listen_mac(self) -> None:
+        quartz = importlib.import_module("Quartz")
+        cf = importlib.import_module("CoreFoundation")
+        pid = os.getpid()
+        types = ("KeyDown", "FlagsChanged", "LeftMouseDown", "RightMouseDown", "OtherMouseDown",
+                 "MouseMoved", "LeftMouseDragged", "RightMouseDragged", "OtherMouseDragged", "ScrollWheel")
+        mask = sum(1 << getattr(quartz, "kCGEvent" + name) for name in types)
+
+        def observe(proxy: Any, kind: int, event: Any, info: Any) -> Any:
+            if kind in (quartz.kCGEventTapDisabledByTimeout, quartz.kCGEventTapDisabledByUserInput):
+                self.stop.set()
+            elif quartz.CGEventGetIntegerValueField(event, quartz.kCGEventSourceUnixProcessID) != pid:
+                self.taken.set()
+                self.stop.set()
+            return event
+
+        tap = quartz.CGEventTapCreate(quartz.kCGSessionEventTap, quartz.kCGHeadInsertEventTap,
+                                      quartz.kCGEventTapOptionListenOnly, mask, observe, None)
+        if tap is None:
+            raise PermissionError("无法启动 macOS 接管，请检查「隐私与安全性 → 输入监控」")
+        loop = cf.CFRunLoopGetCurrent()
+        source = cf.CFMachPortCreateRunLoopSource(None, tap, 0)
+        cf.CFRunLoopAddSource(loop, source, cf.kCFRunLoopDefaultMode)
+        try:
+            quartz.CGEventTapEnable(tap, True)
+            self.ready.set()
+            while not self.closed.is_set() and not self.stop.is_set():
+                cf.CFRunLoopRunInMode(cf.kCFRunLoopDefaultMode, .025, True)
+        finally:
+            quartz.CGEventTapEnable(tap, False)
+            cf.CFRunLoopRemoveSource(loop, source, cf.kCFRunLoopDefaultMode)
+            cf.CFMachPortInvalidate(tap)
+
     def _run(self) -> None:
+        platform = sys.platform
+        if platform == "darwin":
+            try:
+                self._listen_mac()
+            except Exception as exc:
+                self.error = str(exc)
+                self.stop.set()
+                self.ready.set()
+            return
         if sys.platform == "win32":
             user32 = ctypes.WinDLL("user32", use_last_error=True)
             callback_type = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p)
@@ -95,5 +155,5 @@ class InputMonitor:
                 for handle in hooks:
                     user32.UnhookWindowsHookEx(handle)
         else:
-            self.error = "自动输入接管仅支持 Windows"
+            self.error = "系统不支持自动识别输入来源"
             self.ready.set()

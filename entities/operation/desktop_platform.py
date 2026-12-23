@@ -3,6 +3,14 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
+from contextlib import ExitStack
+
+from desktop_native.controls import Backend, open_backend
+
+
+def control_backend(resources: ExitStack) -> Backend:
+    return open_backend(resources)
 
 
 def require_input_access() -> None:
@@ -23,3 +31,18 @@ def window_anchor() -> list[int] | None:
 
     window = active_window()
     return window.anchor if window else None
+
+
+def text_writer(text: str, resources: ExitStack) -> Callable[[str], None] | None:
+    """只在需要输入文本时加载平台接口，工作进程退出时关闭连接。"""
+    platform = sys.platform
+    if platform == "win32":
+        from desktop_native.text import windows_writer
+        return windows_writer()
+    if platform == "darwin":
+        from desktop_native.text import macos_writer
+        return macos_writer()
+    if platform.startswith("linux") and not text.isascii():
+        from desktop_native.linux import Atspi
+        return Atspi(resources).write
+    return None

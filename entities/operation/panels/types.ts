@@ -59,6 +59,8 @@ export interface DesktopReceipt {
 
 export interface DesktopControl {
   state: string;
+  platform?: string;
+  primary_modifier?: string;
   human: boolean;
   revision: number;
   automatic_takeover: boolean;

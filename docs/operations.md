@@ -100,11 +100,13 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
   `desktop_control(action, revision)` 与 Web `/api/entity/operation/control` 共用控制器；
   stop 停止当前操作，takeover 停止并保留用户控制权，release 交回 AI，不自动重放。
   revision 取自 `operation_status` 的 `desktop.control`，过期请求拒绝执行。
-- **物理输入**：`desktop_takeover.py` 在 Windows 区分物理输入和注入输入，检测到用户操作即停止；
-  不保存键值，也不阻止用户输入。其他系统提供显式接管和 pyautogui FAILSAFE。
+- **用户接管**。Windows 区分物理输入和注入输入。macOS 已授权「输入监控」时，
+  只在动作期间监听事件来源，来自执行进程以外的输入会停止动作。
+  两种方式都不保存键值或阻止用户输入。缺少权限或平台不支持时，先在操作页显式接管。
   `operation_user_takeover` 控制自动接管，`operation_action_timeout_seconds` 为动作及回看总预算
   （默认 30 秒）。两项均由模块配置注册，Web 与 AI 共用配置入口。
-- **执行回执**：记录已发出的输入步骤、工作进程退出、输入释放与后续画面状态。取消或异常保留
+- **执行回执**。记录已发出的输入步骤、工作进程退出、输入释放与后续画面状态。
+  `input_outcome` 区分未开始、部分发出、全部发出和结果未知。取消或异常保留
   部分完成信息，输入完成不代表目标应用达到预期。释放未确认时保留用户控制权；先核对桌面，
   再决定后续动作。历史仍为进程内最多 50 条，不新增持久化版本或迁移旧数据。
 - **看屏验证联动**：desktop_act(verify=auto/on/off) → `_sdk.vision_look("screen")` 视觉桥——动作
@@ -115,10 +117,22 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
   引用须仍在帧缓冲且不超过 `operation_frame_max_age_seconds`（默认 120 秒）。失效时须重新观察。
   键盘传引用时也核对焦点，长输入中途换窗口会保留部分回执。省略引用时指针使用绝对桌面坐标，
   键盘直接作用于当前前台。跨平台快捷键用 `primary+s` 等，macOS 对应 Command，其他平台对应 Ctrl。
+- **按控件操作**。`desktop_inspect(query="", limit=12)` 读取当前前台窗口的可操作控件，
+  按角色或名称筛选，最多返回 24 个。结果提供 `control_ref`、动作和焦点状态，
+  遇到系统标记的密码字段会跳过。控件名称属于应用内容。遍历受时间、深度和节点数限制，
+  `truncated` 表明可能还有其他控件。观察不附图，不读取输入框的值。
+  在同一会话用 `desktop_act(action="press", control_ref=...)` 触发控件，
+  或用 `focus` 聚焦，再用 `type` 向已聚焦的可编辑控件输入。
+  `control_ref` 与 `frame_ref` 互斥，共用时效配置。停止、接管或服务重启后需重新查询控件。
+  执行前按原路径复核窗口、控件身份和动作。发生变化时停止，由 Anelf 决定是否重新观察。
+- **系统接口**。Windows 使用 UI Automation 和 Unicode 键盘事件。
+  macOS 的辅助功能授权用于 AX 控件及 Quartz 输入，屏幕录制、输入监控各自单独授权。
+  Linux 控件依赖桌面会话的 AT-SPI 和 D-Bus，坐标与键盘输入需要 X11，非 ASCII 文本还需 AT-SPI。
+  应用的辅助功能支持可能不同，按需结合取景和回执判断效果。文本输入不会读写剪贴板。
 - **按需态势注入**（provider：operation，priority 36）：仅操作活跃窗口内有执行才注入
   （operation_context_window_seconds 默认 600s 滑动续期），静默期零注入；分段预算 + skip-not-stop；
   未关联 server 的工具清单不进注入
-- **AI 工具面**：desktop_act / desktop_control / list_operations / register_mcp_operation / remove / update /
+- **AI 工具面**：desktop_inspect / desktop_act / desktop_control / list_operations / register_mcp_operation / remove / update /
   operation_status（operation 组）
 
 ## 实体操作态势注入（entities/_ops.py + 文件/SSH 追踪）

@@ -23,11 +23,9 @@ async def run_worker(
     result: dict[str, Any] = {"status": "unknown", "input_released": False}
     if stop.is_set():
         return {"status": "not_started", "input_released": True}
-    env = None
-    if "_screen_frame" in params:
-        # 脚本子进程仅需导入轻量的 core.display_layout，不经过实体发现。
-        roots = [str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH", "")]
-        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, roots))}
+    # 子进程直接加载轻量的显示与窗口模块，不经过实体发现。
+    roots = [str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH", "")]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, roots))}
     async with managed_process(
         sys.executable, "-u", str(WORKER), stdin=asyncio.subprocess.PIPE, env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=65536,
