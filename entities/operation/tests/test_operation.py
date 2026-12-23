@@ -83,8 +83,8 @@ class TestExecutor:
         )
         calls: list = []
 
-        async def _call(tool: str, args: dict) -> str:
-            calls.append((tool, args))
+        async def _call(tool: str, args: dict, server: str, original: str) -> str:
+            calls.append((tool, args, server, original))
             return json.dumps({"success": True, "result": "干完了"})
 
         gateway = executor.McpGateway(
@@ -96,7 +96,7 @@ class TestExecutor:
 
         outcome = await executor.execute("mcp.srv.do_thing", {"k": 1})
         assert outcome["ok"] is True and outcome["result"] == "干完了"
-        assert calls == [("srv__do_thing", {"k": 1})]
+        assert calls == [("srv__do_thing", {"k": 1}, "srv", "")]
         entry = executor.history(1)[0]
         assert entry["op"] == "mcp.srv.do_thing" and entry["ok"] is True
         assert executor.seconds_since_activity() < 5  # 执行触发活跃窗口
@@ -109,7 +109,7 @@ class TestExecutor:
     async def test_mcp_error_result_maps_to_failure(self, operations_file, monkeypatch, payload):
         framework.register_mcp_operation(server="srv", tool="srv__bad")
 
-        async def _call(tool: str, args: dict) -> str:
+        async def _call(tool: str, args: dict, server: str, original: str) -> str:
             return json.dumps(payload)
 
         gateway = executor.McpGateway(
@@ -177,3 +177,131 @@ class TestContextProvider:
         snap = await OperationProvider().provide("scope")
         text = (snap.content if snap else "") or ""
         assert "huge" not in text
+
+
+async def test_link_uses_same_persisted_schema_and_route_for_web_and_ai(operations_file, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from helpers.mcp_fakes import make_tool
+
+    from entities.mcp.bridge import MCPBridge
+    from entities.operation import tools
+    from entities.operation.service import OperationService
+
+    bridge = MCPBridge()
+    server = "catalog-test"
+    original = "anelf.catalog__select"
+    try:
+        bridge._sessions[server] = object()
+        tool, = bridge._register_tool_entries(server, [make_tool(original, input_schema={
+            "type": "object", "required": ["name"], "properties": {"name": {"type": "string"}},
+        })])
+        call = AsyncMock(return_value="done")
+        monkeypatch.setattr(bridge, "_call_bound_tool", call)
+        gateway = executor.McpGateway(bridge.call_tool, bridge.get_connected_servers, bridge.list_available_servers)
+        monkeypatch.setattr(executor, "mcp_gateway", lambda: gateway)
+        svc = OperationService()
+        assert "error" in json.loads(tools.register_mcp_operation(server, "select"))
+        linked = json.loads(tools.register_mcp_operation(server, original, "选择"))
+        op_id = linked["op_id"]
+        assert linked["params"] == svc.mcp_tools(server)[0]["params"]
+        stored = framework.get_operation(op_id)
+        assert stored.params[0]["name"] == "name" and stored.original_tool == original
+        assert json.loads(tools.update_operation(op_id, enabled=False))["ok"]
+        assert json.loads(tools.update_operation(op_id, note="更新"))["ok"]
+        assert not framework.get_operation(op_id).enabled
+        assert svc.register_mcp(server, tool, "新名称")["op_id"] == op_id
+        assert not (await svc.execute(op_id))["ok"]
+        assert svc.update(op_id, enabled=True, note=None)["ok"]
+        assert (await svc.execute(op_id, {"name": "ok"}))["ok"]
+        call.assert_awaited_once_with(server, original, {"name": "ok"})
+        bridge._tool_server_map[tool] = "other"
+        assert (await svc.execute(op_id))["retryable"] is False
+        assert call.await_count == 1
+    finally:
+        if "tool" in locals():
+            bridge._tool_server_map[tool] = server
+        bridge._sessions.clear()
+        bridge._cleanup_server_entities(server)
+        bridge.shutdown()
+
+
+def test_storage_failure_is_not_success_or_permission_reset(operations_file, monkeypatch):
+    from entities.operation import tools
+    from entities.operation.service import OperationService
+
+    operations_file.write_text("invalid", encoding="utf-8")
+    assert not framework.get_operation("desktop.click").enabled
+    assert "error" in json.loads(tools.update_operation("desktop.click", enabled=True))
+    assert operations_file.read_text(encoding="utf-8") == "invalid"
+    operations_file.write_text("{}", encoding="utf-8")
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(framework, "atomic_write_text", fail)
+    assert "error" in json.loads(tools.update_operation("desktop.click", enabled=False))
+    assert not OperationService().update("desktop.click", enabled=False, note="test")["ok"]
+
+
+async def test_status_pages_without_reprobing_or_repeating_mcp_content(operations_file, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from entities.operation import tools
+
+    owners = {f"server{i}": [f"tool{n}" for n in range(73)] for i in range(15)}
+    gateway = executor.McpGateway(
+        call=AsyncMock(), connected_servers=lambda: owners,
+        server_status=lambda: [{"name": name, "url": "private-url"} for name in owners],
+    )
+    monkeypatch.setattr(executor, "mcp_gateway", lambda: gateway)
+    probe = AsyncMock(return_value={"desktop": {}})
+    monkeypatch.setattr(executor, "local_status", probe)
+    executor._record("mcp.test", "mcp", {"arg": "private-arg"}, {"ok": True, "result": "private-body"})
+    raw = await tools.operation_status()
+    page = json.loads(raw)["mcp"]
+    assert "private-" not in raw
+    assert len(page["servers"]) == 12 and len(page["more_tools"]) == 12
+    assert sum(map(len, page["tools"].values())) == 32
+    last = json.loads(await tools.operation_status(offset=page["next_offset"]))["mcp"]
+    assert len(last["servers"]) == 3 and "next_offset" not in last
+    seen = []
+    offset = 0
+    while True:
+        page = json.loads(await tools.operation_status("server14", offset))["mcp"]
+        seen.extend(page["tools"]["server14"])
+        if "next_offset" not in page:
+            break
+        offset = page["next_offset"]
+        assert offset == len(seen) <= len(owners["server14"])
+    assert seen == owners["server14"]
+    assert json.loads(await tools.operation_status(offset=-1))["cause"] == "param"
+    assert json.loads(await tools.operation_status("missing"))["cause"] == "not_found"
+    probe.assert_awaited_once()
+
+
+def test_recent_actions_use_receipts_and_most_recent_successful_route(monkeypatch):
+    from collections import deque
+    from unittest.mock import AsyncMock
+
+    from entities.operation.context import _render_operations, _render_recent
+
+    monkeypatch.setattr(executor, "_history", deque())
+    ops = [framework.OperationSpec(id=f"mcp.test.{tool}", kind="mcp", title=tool, description="",
+                                   server="test", tool=tool) for tool in ("offline", "b", "a")]
+    gateway = executor.McpGateway(AsyncMock(), lambda: {"test": ["a", "b"]}, lambda: [])
+    monkeypatch.setattr(executor, "mcp_gateway", lambda: gateway)
+    for tool in ("a", "b", "a"):
+        executor._record(f"mcp.test.{tool}", "mcp", {}, {
+            "error": "remote-body", "outcome": "unknown", "retryable": False, "status": "external-text",
+        })
+    executor._record("desktop.type", "desktop", {}, {
+        "status": "cancelled", "completed": 1, "total": 2, "input_outcome": "partial",
+        "verification": "cancelled", "input_released": False,
+    })
+    rendered = _render_operations(ops)
+    assert rendered.index("mcp.test.a") < rendered.index("mcp.test.b") < rendered.index("mcp.test.offline")
+    assert "未确认可用" in rendered
+    recent = _render_recent()
+    assert "remote-body" not in recent and "external-text" not in recent
+    assert all(word in recent for word in ("结果未知", "不可自动重试", "1/2", "输入释放未确认", "partial"))

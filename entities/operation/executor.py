@@ -31,8 +31,8 @@ _MCP_RESULT_CHARS = 2000
 class McpGateway(NamedTuple):
     """MCP 桥的编程调用面。"""
 
-    call: Callable[[str, Dict[str, Any]], Awaitable[str]]
-    """按注册工具名调用（返回渲染文本或 tool_error JSON）。"""
+    call: Callable[[str, Dict[str, Any], str, str], Awaitable[str]]
+    """按注册工具名调用，同时校验服务与原始工具名。"""
     connected_servers: Callable[[], Dict[str, List[str]]]
     """已连接 server → 注册工具名列表。"""
     server_status: Callable[[], List[Dict[str, Any]]]
@@ -52,7 +52,8 @@ def mcp_gateway() -> Optional[McpGateway]:
             connected_servers=bridge.get_connected_servers,
             server_status=bridge.list_available_servers,
         )
-    except Exception:
+    except Exception as exc:
+        log(f"MCP 网关未就绪: {exc}", "DEBUG", tag=_LOG_TAG)
         return None
 
 
@@ -63,27 +64,35 @@ _last_activity: float = 0.0
 
 def touch_activity() -> None:
     global _last_activity
-    _last_activity = time.time()
+    _last_activity = time.monotonic()
 
 
 def seconds_since_activity() -> float:
     """距最近一次操作执行的秒数（从未执行返回 inf）。"""
-    return (time.time() - _last_activity) if _last_activity else float("inf")
+    return (time.monotonic() - _last_activity) if _last_activity else float("inf")
 
 
 def _record(op_id: str, kind: str, args: Dict[str, Any], outcome: Dict[str, Any]) -> None:
     if op_id == "desktop.type":
         args = {"characters": len(str(args.get("text", "")))}
+    if kind == framework.KIND_MCP:
+        receipt: Dict[str, Any] = {}
+        if outcome.get("outcome") == "unknown":
+            receipt["outcome"] = "unknown"
+        if outcome.get("retryable") is False:
+            receipt["retryable"] = False
+    else:
+        receipt = {key: outcome[key] for key in (
+            "operation_id", "status", "completed", "total", "process_stopped", "input_released",
+            "input_outcome", "verification",
+        ) if key in outcome}
     _history.append({
         "op": op_id, "kind": kind,
         "args": json.dumps(args, ensure_ascii=False)[:200],
         "ok": bool(outcome.get("ok")),
         "detail": str(outcome.get("result") or outcome.get("error") or "")[:300],
         "ts": time.time(),
-        "receipt": {key: outcome[key] for key in (
-            "operation_id", "status", "completed", "total", "process_stopped", "input_released",
-            "input_outcome", "verification",
-        ) if key in outcome},
+        "receipt": receipt,
     })
 
 
@@ -110,7 +119,7 @@ async def execute(op_id: str, args: Optional[Dict[str, Any]] = None, *,
             outcome = {"ok": False, "error": "MCP 网关未就绪（无 MCP server 或桥未初始化）"}
         else:
             try:
-                raw = await gateway.call(spec.tool, args)
+                raw = await gateway.call(spec.tool, args, spec.server, spec.original_tool)
                 parsed = parse_tool_result_json(raw)
                 error = extract_error_text(parsed)
                 if error and isinstance(parsed, dict):
@@ -135,19 +144,12 @@ def history(limit: int = 10) -> List[Dict[str, Any]]:
     return entries
 
 
-async def status() -> Dict[str, Any]:
-    """运行态：桌面执行器可用性、活跃窗口、MCP servers、操作计数、近期历史。"""
+async def local_status() -> Dict[str, Any]:
+    """桌面执行器可用性、活跃窗口与操作计数。"""
     from core.config import get_config_bool, get_config_int
 
     specs = framework.list_operations()
     desktop_status = await desktop.get_controller().probe()
-    gateway = mcp_gateway()
-    servers: List[Dict[str, Any]] = []
-    if gateway is not None:
-        try:
-            servers = gateway.server_status()
-        except Exception as exc:
-            log(f"MCP 状态获取失败: {exc}", "DEBUG", tag=_LOG_TAG)
     window = max(0, get_config_int("operation_context_window_seconds", 600))
     since = seconds_since_activity()
     return {
@@ -161,11 +163,24 @@ async def status() -> Dict[str, Any]:
             "seconds_since_activity": None if since == float("inf") else round(since),
             "context_injecting": since <= window,
         },
-        "mcp": {"available": gateway is not None, "servers": servers},
         "counts": {
             "operations": len(specs),
             "enabled": sum(1 for s in specs if s.enabled),
             "mcp_registered": sum(1 for s in specs if s.kind == framework.KIND_MCP),
         },
-        "history": history(10),
     }
+
+
+async def status() -> Dict[str, Any]:
+    """Web 运行态保留完整服务信息与执行记录。"""
+    result = await local_status()
+    gateway = mcp_gateway()
+    servers: List[Dict[str, Any]] = []
+    if gateway is not None:
+        try:
+            servers = gateway.server_status()
+        except Exception as exc:
+            log(f"MCP 状态获取失败: {exc}", "DEBUG", tag=_LOG_TAG)
+    result["mcp"] = {"available": gateway is not None, "servers": servers}
+    result["history"] = history(10)
+    return result

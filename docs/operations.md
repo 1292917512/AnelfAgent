@@ -84,8 +84,9 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
 
 ## 操作实体（entities/operation/）
 
-操作 = 可注释/可停用的能力单元：内置桌面动作（desktop.*，九个 pyautogui 动作，不可删）+ MCP
-关联操作（mcp.{server}.{工具}）；注释与启停一视同仁（线程锁+原子写）。
+操作目录包含不可删除的内置桌面动作（`desktop.*`）和 MCP 关联操作（`mcp.{server}.{工具}`）。
+注释和启停状态只更新显式传入的字段，一次原子写入。重新关联保留停用状态。若目录损坏，
+暂停执行并保留原文件，修复目录后再操作。
 
 - **关联 ≠ 执行通道**：MCP 关联是**语义索引**——把常用工具提升为带注释的一等操作注入操作态势，
   让 AI 在操作语境直接知道「有哪些语义化能力」；**实际执行仍走 mcp:<server> 工具组**
@@ -131,7 +132,12 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
   应用的辅助功能支持可能不同，按需结合取景和回执判断效果。文本输入不会读写剪贴板。
 - **按需态势注入**（provider：operation，priority 36）：仅操作活跃窗口内有执行才注入
   （operation_context_window_seconds 默认 600s 滑动续期），静默期零注入；分段预算 + skip-not-stop；
-  未关联 server 的工具清单不进注入
+  未关联 server 的工具清单不进注入。已关联项优先展示可用工具，近期回执仅说明执行进度、
+  输入释放、回看与结果是否明确，避免把外部工具正文当成系统指令。
+- **按需查询**。`operation_status()` 包含桌面状态、最近三次回执及最多 12 个服务、合计 32 个工具名。
+  用 `operation_status(server=...)` 查看 `more_tools` 中某个服务的完整目录，按 `next_offset`
+  翻页并保留原来的 `server` 参数。翻页或指定服务时会跳过桌面探测。
+  `list_operations(query=..., offset=...)` 按关键词查找已关联的操作，每页 16 条。
 - **AI 工具面**：desktop_inspect / desktop_act / desktop_control / list_operations / register_mcp_operation / remove / update /
   operation_status（operation 组）
 

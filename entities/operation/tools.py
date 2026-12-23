@@ -6,8 +6,8 @@
 入口 desktop_act（动作枚举 + 可选参数），执行后默认自动看屏验证
 （联动视觉 screen 源，verify 参数可逐次覆盖）。
 
-模型可见当前窗口内控件的角色、名称与短期引用，以及结构化部分回执与看屏状态。
-Token 动作回执约增加 100–200 token，按需查控件默认 12 行，不附图。
+模型可见窗口控件、结构化动作回执与分页工具清单，不重复返回历史参数和正文。
+Token 动作回执约增加 100–200 token，清单每页至多 12 个服务、32 个工具名或 16 个操作。
 缓存：仅工具结果与动态态势，不改稳定前缀。
 """
 
@@ -30,7 +30,7 @@ from entities._sdk import (
     vision_look,
 )
 
-from . import desktop, executor, framework
+from . import catalog, desktop, executor, framework
 
 _LOG_TAG = "操作"
 
@@ -192,19 +192,28 @@ async def desktop_control(action: str, revision: int) -> str:
 
 @tool(
     group="operation", tags=["always"],
-    description="列出全部操作（内置桌面动作 + 关联的 MCP 操作），含注释与参数说明。",
+    description="查操作目录（桌面与关联的 MCP 操作），可按名称、用途或服务过滤。每页 16 条。",
 )
-def list_operations() -> str:
-    """列出操作目录（id/类型/说明/注释/启停）。"""
-    specs = framework.list_operations()
+def list_operations(query: str = "", offset: int = 0) -> str:
+    """按需查操作。
+
+    Args:
+        query: 标识、名称、服务或用途的关键词
+        offset: 从 0 开始，翻页使用上次的 next_offset
+    """
+    if offset < 0:
+        return tool_error("offset 不能为负", cause=ErrorCause.PARAM, retryable=False)
+    term = query.strip().casefold()
+    specs = [s for s in framework.list_operations() if not term or term in
+             " ".join((s.id, s.title, s.server, s.tool, s.description, s.annotation)).casefold()]
     lines = []
-    for s in specs:
+    for s in specs[offset:offset + 16]:
         state = "启用" if s.enabled else "停用"
-        note = f"｜注: {s.annotation}" if s.annotation else ""
-        server = f"｜工具组 mcp:{s.server}" if s.kind == framework.KIND_MCP else ""
-        lines.append(
-            f"- {s.id}（{s.kind}/{state}）{s.title}: {s.description[:120]}{server}{note}"
-        )
+        note = f"｜注: {s.annotation[:120]}" if s.annotation else ""
+        server = f"｜工具组 mcp:{s.server} · {s.tool}" if s.kind == framework.KIND_MCP else ""
+        lines.append(f"- {s.id}（{s.kind}/{state}）{s.title[:80]}: {s.description[:120]}{server}{note}")
+    if offset + 16 < len(specs):
+        lines.append(f"共 {len(specs)} 个操作，next_offset={offset + 16}")
     return "\n".join(lines) or "（无操作）"
 
 
@@ -221,83 +230,78 @@ def register_mcp_operation(server: str, tool: str, note: str = "") -> str:
         tool: 工具名（operation_status 可查已连接 server 的工具清单）
         note: 语义注释（如"打开网页"——操作态势注入的主体内容）
     """
-    gateway = executor.mcp_gateway()
-    if gateway is None:
-        return tool_error(
-            "MCP 网关未就绪（无 MCP server 或桥未初始化）",
-            cause=ErrorCause.STATE, retryable=False,
-        )
-    connected = gateway.connected_servers()
-    if server not in connected:
-        return tool_error(
-            f"server 未连接: {server}（已连接: {', '.join(connected) or '无'}）",
-            cause=ErrorCause.STATE, retryable=False,
-        )
-    registered = connected[server]
-    matched = next((t for t in registered if t == tool or t.rsplit("__", 1)[-1] == tool), "")
-    if not matched:
-        return tool_error(
-            f"工具不存在: {tool}（该 server 共 {len(registered)} 个工具，"
-            "operation_status 可查全清单）",
-            cause=ErrorCause.PARAM, retryable=False,
-        )
-    description, params = _tool_meta(matched)
-    spec = framework.register_mcp_operation(
-        server=server, tool=matched, annotation=note,
-        description=description, params=params,
-    )
+    try:
+        spec = catalog.link_tool(server, tool, note)
+    except (RuntimeError, ValueError) as exc:
+        return tool_error(str(exc), cause=ErrorCause.STATE if isinstance(exc, RuntimeError) else ErrorCause.PARAM,
+                          retryable=False)
+    except Exception as exc:
+        return error_from_exception(exc, action="关联 MCP 操作")
     log(f"MCP 操作已关联: {spec.id}", "INFO", tag=_LOG_TAG)
     return json.dumps({
-        "ok": True, "op_id": spec.id, "params": params,
-        "note": f"已关联为语义索引；执行时激活工具组 mcp:{server} 调用 {matched}",
+        "ok": True, "op_id": spec.id, "params": spec.params, "enabled": spec.enabled,
+        "note": f"已关联为语义索引；执行时激活工具组 mcp:{server} 调用 {spec.tool}",
     }, ensure_ascii=False)
 
 
 @tool(group="operation")
 def remove_operation(op_id: str) -> str:
     """移除一个关联的 MCP 操作（内置桌面动作不可删）。"""
-    ok = framework.remove_operation(op_id)
-    return json.dumps({"ok": ok, "error": "" if ok else "操作不存在或不可删除"},
-                      ensure_ascii=False)
+    try:
+        if not framework.remove_operation(op_id):
+            return tool_error("操作不存在或不可删除", cause=ErrorCause.NOT_FOUND, retryable=False)
+        return json.dumps({"ok": True, "op_id": op_id}, ensure_ascii=False)
+    except Exception as exc:
+        return error_from_exception(exc, action="移除操作")
 
 
 @tool(group="operation")
-def update_operation(op_id: str, note: str = "", enabled: bool = True) -> str:
-    """更新操作的注释与启停（note 空串清除注释）。"""
-    spec = framework.get_operation(op_id)
-    if spec is None:
-        return json.dumps({"ok": False, "error": f"操作不存在: {op_id}"}, ensure_ascii=False)
-    framework.set_annotation(op_id, note)
-    framework.set_enabled(op_id, enabled)
-    return json.dumps({"ok": True, "op_id": op_id, "note": note, "enabled": enabled},
-                      ensure_ascii=False)
+def update_operation(op_id: str, note: str | None = None, enabled: bool | None = None) -> str:
+    """只更新传入的注释与启停状态，note 空串清除注释。"""
+    try:
+        if not framework.update_operation(op_id, note=note, enabled=enabled):
+            return tool_error(f"操作不存在: {op_id}", cause=ErrorCause.NOT_FOUND, retryable=False)
+        return json.dumps({"ok": True, "op_id": op_id,
+                           **({"note": note} if note is not None else {}),
+                           **({"enabled": enabled} if enabled is not None else {})}, ensure_ascii=False)
+    except Exception as exc:
+        return error_from_exception(exc, action="更新操作")
 
 
 @tool(
     group="operation", tags=["always"],
-    description="操作运行态：桌面执行器/活跃窗口/已连接 MCP servers 与工具清单/最近执行历史。",
+    description="查询桌面控制权、近期回执与 MCP 服务。用 server 查看单个服务的工具，用 next_offset 翻页。",
 )
-async def operation_status() -> str:
-    """查询操作运行态与已连接 MCP server 的工具清单。"""
-    status = await executor.status()
-    gateway = executor.mcp_gateway()
-    if gateway is not None:
-        try:
-            status["mcp"]["tools"] = gateway.connected_servers()
-        except Exception:
-            pass
-    return json.dumps(status, ensure_ascii=False)
+async def operation_status(server: str = "", offset: int = 0) -> str:
+    """查询操作状态。指定服务或翻页时只查 MCP 目录。
 
-
-def _tool_meta(registered_name: str) -> tuple:
-    """从实体注册表取工具描述与参数 schema（关联快照用）。"""
+    Args:
+        server: MCP 服务名（如 more_tools 中的名称）。空时按服务分页，指定后按工具分页
+        offset: 从 0 开始，续查时使用对应 next_offset
+    """
+    if offset < 0:
+        return tool_error("offset 不能为负", cause=ErrorCause.PARAM, retryable=False)
     try:
-        from core.entity import EntityRegistry, EntityType
-
-        for meta in EntityRegistry.get_by_type(EntityType.TOOL):
-            if meta.name == registered_name:
-                params = list((meta.meta or {}).get("params") or [])
-                return meta.description or "", params
+        status: dict[str, Any] = {}
+        if not server and not offset:
+            status = await executor.local_status()
+            status["history"] = [
+                {key: item[key] for key in ("op", "ok", "receipt", "ts")} for item in executor.history(3)
+            ]
+        gateway = executor.mcp_gateway()
+        try:
+            page = catalog.inventory_page(
+                gateway.server_status() if gateway else [], gateway.connected_servers() if gateway else {},
+                server, offset,
+            )
+            status["mcp"] = {"available": gateway is not None, **page}
+        except ValueError as exc:
+            return tool_error(str(exc), cause=ErrorCause.NOT_FOUND, retryable=False)
+        except Exception as exc:
+            if not status:
+                raise
+            log(f"MCP 状态获取失败: {exc}", "DEBUG", tag=_LOG_TAG)
+            status["mcp"] = {"available": False, "servers": [], "error": "状态获取失败"}
+        return json.dumps(status, ensure_ascii=False, separators=(",", ":"))
     except Exception as exc:
-        log(f"工具元数据获取失败: {exc}", "DEBUG", tag=_LOG_TAG)
-    return "", []
+        return error_from_exception(exc, action="查询操作状态")

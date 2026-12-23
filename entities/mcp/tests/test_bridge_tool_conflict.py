@@ -146,6 +146,7 @@ def test_override_by_internal_yields_prefixed_mcp_tool(bridge: MCPBridge) -> Non
     renamed = EntityRegistry.get(f"{_PROBE_SERVER_B}__{_PROBE}")
     assert renamed is not None and renamed.source == "mcp"
     assert renamed.group == f"mcp:{_PROBE_SERVER_B}"
+    assert _PROBE not in bridge._tool_server_map
     assert bridge._tool_server_map[f"{_PROBE_SERVER_B}__{_PROBE}"] == _PROBE_SERVER_B
     assert bridge._tool_original_names[f"{_PROBE_SERVER_B}__{_PROBE}"] == _PROBE
     EntityRegistry.unregister(f"{_PROBE_SERVER_B}__{_PROBE}")
@@ -220,3 +221,43 @@ def test_registry_cross_source_collision_preserves_existing() -> None:
     assert entity is not None
     assert entity.source == "internal"
     EntityRegistry.unregister(_PROBE)
+
+
+async def test_registered_proxy_keeps_route_separate_from_remote_arguments(bridge: MCPBridge) -> None:
+    import json
+    from unittest.mock import AsyncMock
+
+    bridge._register_tool_entries(_PROBE_SERVER_A, [make_tool(_PROBE)])
+    bridge._register_tool_entries(_PROBE_SERVER_B, [make_tool(_PROBE_FETCH)])
+    proxy = EntityRegistry.get(_PROBE).func
+    route = AsyncMock(return_value="ok")
+    bridge._call_bound_tool = route
+    bridge._sessions.update({_PROBE_SERVER_A: object(), _PROBE_SERVER_B: object()})
+    try:
+        assert await proxy(_name=_PROBE_FETCH, n=1) == "ok"
+        route.assert_awaited_once_with(_PROBE_SERVER_A, _PROBE, {"_name": _PROBE_FETCH, "n": 1})
+        bridge._tool_server_map[_PROBE] = _PROBE_SERVER_B
+        assert json.loads(await proxy())["retryable"] is False
+        bridge._tool_server_map[_PROBE] = _PROBE_SERVER_A
+        bridge._tool_original_names[_PROBE] = "changed"
+        assert json.loads(await proxy())["retryable"] is False
+        assert route.await_count == 1
+    finally:
+        bridge._sessions.clear()
+
+
+def test_tool_inventory_groups_in_order_and_keeps_empty_connections(bridge: MCPBridge) -> None:
+    from entities.mcp.config import MCPServerConfig
+
+    bridge.config.servers = [MCPServerConfig(name=name) for name in ("a", "empty", "b", "off")]
+    bridge._sessions.update({"b": object(), "empty": object(), "a": object()})
+    bridge._tool_server_map.update({"first": "a", "stale": "old", "single": "b", "second": "a"})
+    try:
+        groups = bridge.get_connected_servers()
+        assert list(groups) == ["b", "empty", "a"]
+        assert groups == {"b": ["single"], "empty": [], "a": ["first", "second"]}
+        assert [(s["name"], s["tool_count"]) for s in bridge.list_available_servers()] == [
+            ("a", 2), ("empty", 0), ("b", 1), ("off", 0),
+        ]
+    finally:
+        bridge._sessions.clear()

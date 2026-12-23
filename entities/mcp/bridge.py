@@ -27,7 +27,7 @@
 
 依赖：mcp>=2.2（pyproject 硬依赖，SDK 字段一律 snake_case 直读）。
 
-模型可见：执行中断与超时反馈结果未知，重连不会重放原操作。
+模型可见：执行中断与超时反馈结果未知，重连不会重放原操作，绑定变化时拒绝误调。
 Token 影响：失败回执增加少量状态字段，不追加提示消息。
 缓存影响：仅当前工具结果，不修改稳定前缀。
 """
@@ -37,7 +37,8 @@ from __future__ import annotations
 import json
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from collections import Counter
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from mcp import types
 
@@ -157,23 +158,20 @@ class MCPBridge:
         if not old.group.startswith("mcp:"):
             return False
         server_name = old.group[len("mcp:"):]
-        original = self._tool_original_names.get(old.name, old.name)
+        with self._lock:
+            if self._tool_server_map.get(old.name) != server_name:
+                return False
+            original = self._tool_original_names.get(old.name, old.name)
         prefixed = _sanitize_tool_name(f"{server_name}__{original}")
         reserved = EntityRegistry.get(prefixed)
         if reserved is not None:
-            return reserved.owner == f"mcp:{server_name}"
+            return False
 
-        bridge = self
-
-        async def _proxy(_name: str = prefixed, **kwargs: Any) -> str:
-            return await bridge.call_tool(_name, kwargs)
-
-        meta = {"mcp_original_name": original}
-        if "timeout" in old.meta:
-            meta["timeout"] = old.meta["timeout"]
+        meta = {key: old.meta[key] for key in ("timeout", "concurrency_safe") if key in old.meta}
+        meta["mcp_original_name"] = original
         if not EntityRegistry.register_tool(
             name=prefixed,
-            func=_proxy,
+            func=self._tool_proxy(prefixed, server_name, original),
             description=old.description,
             group=old.group,
             params=old.meta.get("params") or [],
@@ -186,15 +184,22 @@ class MCPBridge:
         ):
             return False
         with self._lock:
+            self._tool_server_map.pop(old.name, None)
+            self._tool_original_names.pop(old.name, None)
             self._tool_server_map[prefixed] = server_name
             self._tool_original_names[prefixed] = original
         from core.registration import record_undo
 
         def undo() -> None:
-            EntityRegistry.unregister(prefixed)
             with self._lock:
+                if self._tool_server_map.get(prefixed) != server_name:
+                    return
                 self._tool_server_map.pop(prefixed, None)
                 self._tool_original_names.pop(prefixed, None)
+                self._tool_server_map[old.name] = server_name
+                if old.name != original:
+                    self._tool_original_names[old.name] = original
+            self._unregister_owned(prefixed, server_name)
         record_undo(undo, owner=getattr(new.func, "__module__", ""))
         log(f"MCP 工具让位改名: '{old.name}' → '{prefixed}'（原名由 {new.source} 来源保留）",
             "WARNING")
@@ -390,11 +395,11 @@ class MCPBridge:
 
     def get_connected_servers(self) -> Dict[str, List[str]]:
         with self._lock:
-            session_names = list(self._sessions.keys())
+            result: Dict[str, List[str]] = {name: [] for name in self._sessions}
             tsm = dict(self._tool_server_map)
-        result: Dict[str, List[str]] = {}
-        for name in session_names:
-            result[name] = [t for t, s in tsm.items() if s == name]
+        for tool, server in tsm.items():
+            if server in result:
+                result[server].append(tool)
         return result
 
     def get_last_errors(self) -> Dict[str, str]:
@@ -412,21 +417,21 @@ class MCPBridge:
         with self._lock:
             servers_snapshot = list(self.config.servers)
             session_names = set(self._sessions.keys())
-            tsm = dict(self._tool_server_map)
+            owners = tuple(self._tool_server_map.values())
             errors = dict(self._last_errors)
             channel_only = set(self._channel_only)
         mask = is_sanitize_enabled()
+        counts = Counter(owners)
         servers: List[Dict[str, Any]] = []
         for srv in servers_snapshot:
             connected = srv.name in session_names
-            tool_count = sum(1 for s in tsm.values() if s == srv.name)
             display_url = srv.url or srv.command
             servers.append({
                 "name": srv.name,
                 "url": sanitize_text(display_url) if mask else display_url,
                 "enabled": srv.enabled,
                 "connected": connected,
-                "tool_count": tool_count,
+                "tool_count": counts[srv.name],
                 "last_error": errors.get(srv.name, ""),
                 "plugin": srv.plugin,
                 "channel_only": srv.name in channel_only,
@@ -447,12 +452,29 @@ class MCPBridge:
             )
         return await self._call_bound_tool(server_name, tool_name, arguments)
 
-    async def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
-        """代理执行 MCP tool call（调度到 MCP 事件循环执行）。"""
+    def _tool_proxy(self, registered: str, server: str, original: str) -> Callable[..., Awaitable[str]]:
+        """路由保留在闭包中，远端参数名不参与工具选择。"""
+        async def invoke(**kwargs: Any) -> str:
+            return await self.call_tool(registered, kwargs, server, original)
+
+        return invoke
+
+    async def call_tool(
+        self, tool_name: str, arguments: Dict[str, Any],
+        expected_server: str = "", expected_original: str = "",
+    ) -> str:
+        """在同一快照中核对注册名、归属与原始工具名，再调度到桥接事件循环。"""
         with self._lock:
             server_name = self._tool_server_map.get(tool_name)
             has_session = server_name in self._sessions if server_name else False
             original_name = self._tool_original_names.get(tool_name, tool_name)
+        if ((expected_server and server_name != expected_server)
+                or (expected_original and original_name != expected_original)):
+            return tool_error(
+                f"MCP 工具绑定已变化: {tool_name}，未执行",
+                cause=ErrorCause.STATE, retryable=False,
+                hint="请重新查询该服务当前的工具清单和参数",
+            )
         if not server_name or not has_session:
             return tool_error(
                 f"MCP 工具未找到对应 server: {tool_name}",
@@ -684,14 +706,14 @@ class MCPBridge:
                 self._tool_server_map.pop(t, None)
                 self._tool_original_names.pop(t, None)
         for t in tools:
-            self._unregister_owned(t)
+            self._unregister_owned(t, name)
         try:
             EntityRegistry.unregister(f"mcp:{name}")
         except (KeyError, ValueError):
             log("_cleanup_server_entities 异常已忽略", "DEBUG")
 
     @staticmethod
-    def _unregister_owned(reg_name: str) -> None:
+    def _unregister_owned(reg_name: str, server_name: str) -> None:
         """注销 MCP 注册名——注册表当前归属非 MCP 来源时跳过。
 
         同名内置/频道工具可能在 MCP 注册后覆盖了该名字（如 output 组的
@@ -699,7 +721,7 @@ class MCPBridge:
         注销会误杀覆盖者并让其永远缺席（注册只在启动装配时发生一次）。
         """
         entry = EntityRegistry.get(reg_name)
-        if entry is not None and entry.source != "mcp":
+        if entry is not None and (entry.source != "mcp" or entry.group != f"mcp:{server_name}"):
             log(f"MCP 清理跳过 '{reg_name}'：注册名已被 {entry.source} 来源覆盖，归属保护",
                 "WARNING")
             return
@@ -1015,7 +1037,7 @@ class MCPBridge:
                 with self._lock:
                     self._tool_server_map.pop(reg, None)
                     self._tool_original_names.pop(reg, None)
-                self._unregister_owned(reg)
+                self._unregister_owned(reg, server_name)
             if added:
                 srv = self._find_server_config(server_name)
                 call_timeout = srv.call_timeout if srv else _DEFAULT_CALL_TIMEOUT
@@ -1145,7 +1167,6 @@ class MCPBridge:
         registered: List[str] = []
         for t in tools:
             t_name, t_params = _parse_mcp_tool(t)
-            bridge = self
 
             reg_name = _sanitize_tool_name(t_name)
             if EntityRegistry.exists(reg_name):
@@ -1165,12 +1186,9 @@ class MCPBridge:
             if t.annotations and t.annotations.read_only_hint:
                 tool_meta["concurrency_safe"] = True
 
-            async def _proxy(_name: str = reg_name, **kwargs: Any) -> str:
-                return await bridge.call_tool(_name, kwargs)
-
             if not EntityRegistry.register_tool(
                 name=reg_name,
-                func=_proxy,
+                func=self._tool_proxy(reg_name, server_name, t_name),
                 description=clip_description(t.description or t_name),
                 group=f"mcp:{server_name}",
                 params=t_params,

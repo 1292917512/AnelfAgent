@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.file_utils import atomic_write_text
 from core.log import log
 from core.path import ConfigPaths
 
@@ -41,6 +42,8 @@ class OperationSpec:
     """MCP 操作所属 server 名。"""
     tool: str = ""
     """MCP 操作对应的注册工具名（桥的 call_tool 入口）。"""
+    original_tool: str = ""
+    """注册时的服务端原名，老配置没有此字段时仍核对所属服务。"""
     params: List[Dict[str, Any]] = field(default_factory=list)
     """MCP 工具的参数 schema 快照（注册时落盘，执行侧展示用）。"""
     removable: bool = True
@@ -112,26 +115,21 @@ def _migrate_legacy_store() -> None:
 
 
 def _load_store() -> Dict[str, Any]:
-    p = _store_path()
     try:
-        data = json.loads(p.read_text("utf-8"))
-        return data if isinstance(data, dict) else {}
+        data = json.loads(_store_path().read_text("utf-8"))
     except FileNotFoundError:
         return {}
-    except Exception as exc:
-        log(f"操作存储加载失败: {exc}", "WARNING", tag="操作")
-        return {}
+    if (not isinstance(data, dict)
+            or not isinstance(data.get("annotations", {}), dict)
+            or not isinstance(data.get("mcp_operations", []), list)
+            or not isinstance(data.get("disabled", []), list)
+            or not all(isinstance(item, str) for item in data.get("disabled", []))):
+        raise ValueError("操作目录格式不正确")
+    return data
 
 
 def _save_store(data: Dict[str, Any]) -> None:
-    p = _store_path()
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
-        tmp.replace(p)
-    except Exception as exc:
-        log(f"操作存储保存失败: {exc}", "WARNING", tag="操作")
+    atomic_write_text(_store_path(), json.dumps(data, ensure_ascii=False, indent=1))
 
 
 def _mcp_specs(raw: Any) -> List[OperationSpec]:
@@ -148,6 +146,7 @@ def _mcp_specs(raw: Any) -> List[OperationSpec]:
                 annotation=str(item.get("annotation", "")),
                 enabled=bool(item.get("enabled", True)),
                 server=str(item["server"]), tool=str(item["tool"]),
+                original_tool=str(item.get("original_tool") or ""),
                 params=list(item.get("params") or [])[:16],
             ))
         except (KeyError, TypeError) as exc:
@@ -157,8 +156,12 @@ def _mcp_specs(raw: Any) -> List[OperationSpec]:
 
 def list_operations() -> List[OperationSpec]:
     """全部操作目录（内置在前，含注释/停用 override 与 MCP 注册项）。"""
-    with _STORE_LOCK:
-        data = _load_store()
+    try:
+        with _STORE_LOCK:
+            data = _load_store()
+    except (OSError, ValueError) as exc:
+        log(f"操作目录读取失败，暂停执行: {exc}", "WARNING", tag="操作")
+        data = {"disabled": [a.id for a in DESKTOP_ACTIONS]}
     annotations = data.get("annotations") or {}
     disabled = set(data.get("disabled") or [])
 
@@ -182,96 +185,102 @@ def get_operation(op_id: str) -> Optional[OperationSpec]:
     return None
 
 
-def _mutate(mutator) -> None:
+def update_operation(op_id: str, *, note: str | None = None, enabled: bool | None = None) -> bool:
+    """单次原子更新，只修改显式指定的属性。"""
     with _STORE_LOCK:
         data = _load_store()
-        mutator(data)
-        _save_store(data)
+        if any(action.id == op_id for action in DESKTOP_ACTIONS):
+            if note is not None:
+                annotations = data.setdefault("annotations", {})
+                if note:
+                    annotations[op_id] = note
+                else:
+                    annotations.pop(op_id, None)
+            if enabled is not None:
+                disabled = set(data.get("disabled", []))
+                if enabled:
+                    disabled.discard(op_id)
+                else:
+                    disabled.add(op_id)
+                data["disabled"] = sorted(disabled)
+        else:
+            item = next((entry for entry in data.get("mcp_operations", [])
+                         if isinstance(entry, dict) and entry.get("id") == op_id), None)
+            if item is None:
+                return False
+            if note is not None:
+                item["annotation"] = note
+            if enabled is not None:
+                item["enabled"] = enabled
+        if note is not None or enabled is not None:
+            _save_store(data)
+        return True
 
 
 def set_annotation(op_id: str, note: str) -> bool:
-    """改注释（内置与 MCP 操作通用；空串清除）。"""
-    if get_operation(op_id) is None:
-        return False
-
-    def _apply(data: Dict[str, Any]) -> None:
-        annotations = data.setdefault("annotations", {})
-        if note:
-            annotations[op_id] = note
-        else:
-            annotations.pop(op_id, None)
-        for item in data.get("mcp_operations") or []:
-            if isinstance(item, dict) and item.get("id") == op_id:
-                item["annotation"] = note
-
-    _mutate(_apply)
-    return True
+    """改注释（内置与 MCP 操作通用，空串清除）。"""
+    return update_operation(op_id, note=note)
 
 
 def set_enabled(op_id: str, enabled: bool) -> bool:
     """启停操作（停用后不进上下文注入，AI 执行被拒）。"""
-    if get_operation(op_id) is None:
-        return False
-
-    def _apply(data: Dict[str, Any]) -> None:
-        disabled = set(data.get("disabled") or [])
-        if enabled:
-            disabled.discard(op_id)
-        else:
-            disabled.add(op_id)
-        data["disabled"] = sorted(disabled)
-        for item in data.get("mcp_operations") or []:
-            if isinstance(item, dict) and item.get("id") == op_id:
-                item["enabled"] = enabled
-
-    _mutate(_apply)
-    return True
+    return update_operation(op_id, enabled=enabled)
 
 
 def register_mcp_operation(
     *,
     server: str,
     tool: str,
+    original_tool: str = "",
     title: str = "",
     annotation: str = "",
     description: str = "",
     params: Optional[List[Dict[str, Any]]] = None,
 ) -> OperationSpec:
     """把一个 MCP 工具注册为操作（同 id 覆盖更新）。"""
-    op_id = f"mcp.{server}.{tool.rsplit('__', 1)[-1]}"
+    label = tool if original_tool == tool else tool.removeprefix(f"{server}__")
+    op_id = f"mcp.{server}.{label}"
     spec = OperationSpec(
         id=op_id, kind=KIND_MCP,
-        title=title or tool.rsplit("__", 1)[-1],
+        title=title or label,
         description=description[:400],
         annotation=annotation,
-        enabled=True, server=server, tool=tool,
+        enabled=True, server=server, tool=tool, original_tool=original_tool,
         params=(params or [])[:16],
     )
 
-    def _apply(data: Dict[str, Any]) -> None:
-        entries = [e for e in (data.get("mcp_operations") or [])
-                   if isinstance(e, dict) and e.get("id") != op_id]
-        entries.append(asdict(spec))
-        data["mcp_operations"] = entries
-
-    _mutate(_apply)
+    with _STORE_LOCK:
+        data = _load_store()
+        entries = data.setdefault("mcp_operations", [])
+        for index, item in enumerate(entries):
+            if not isinstance(item, dict) or item.get("server") != server:
+                continue
+            prior_name = item.get("original_tool")
+            same = prior_name == original_tool if prior_name and original_tool else item.get("tool") == tool
+            if same and item.get("id"):
+                spec.id = str(item["id"])
+                spec.enabled = bool(item.get("enabled", True))
+                entries[index] = asdict(spec)
+                break
+        else:
+            if any(isinstance(e, dict) and e.get("id") == op_id for e in entries):
+                raise ValueError(f"操作标识已被其他工具占用: {op_id}")
+            entries.append(asdict(spec))
+        _save_store(data)
     return spec
 
 
 def remove_operation(op_id: str) -> bool:
     """移除 MCP 注册操作（内置动作不可删）。"""
-    spec = get_operation(op_id)
-    if spec is None or not spec.removable:
-        return False
-
-    def _apply(data: Dict[str, Any]) -> None:
-        data["mcp_operations"] = [
-            e for e in (data.get("mcp_operations") or [])
-            if not (isinstance(e, dict) and e.get("id") == op_id)
-        ]
-
-    _mutate(_apply)
-    return True
+    with _STORE_LOCK:
+        data = _load_store()
+        entries = data.get("mcp_operations", [])
+        remaining = [e for e in entries if not (isinstance(e, dict) and e.get("id") == op_id)]
+        if len(remaining) == len(entries):
+            return False
+        data["mcp_operations"] = remaining
+        _save_store(data)
+        return True
 
 
 # 导入期一次性迁移历史存储（真实路径执行，幂等；测试 monkeypatch 在其后不受影响）

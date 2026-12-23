@@ -13,7 +13,7 @@ Web 端操作执行）才注入，窗口随每次执行滑动续期，静默期�
 
 段内逐条渲染、超预算跳过该条继续（skip-not-stop），绝不半截截断。
 
-模型可见：已有操作态势中补充平台、主修饰键、控制权与部分进度。
+模型可见：平台、主修饰键、控制权、关联工具的可用性和结构化进度，不注入执行正文。
 Token：仍受 800 token 总预算限制，近期历史不扩容。
 缓存：只在动态上下文追加，不改变稳定前缀。
 """
@@ -25,6 +25,7 @@ from typing import List, Optional
 
 from core.config import get_config_int
 from core.context_provider import ProviderSnapshot
+from core.log import log
 from entities._sdk import context_provider
 
 from . import executor, framework
@@ -51,25 +52,38 @@ def _render_operations(specs: List[framework.OperationSpec]) -> str:
     ops = [s for s in specs if s.kind == framework.KIND_MCP and s.enabled]
     if not ops:
         return ""
-    recent_order = {h["op"]: i for i, h in enumerate(executor.history(50))}
-    ops.sort(key=lambda s: (not s.annotation, recent_order.get(s.id, 999)))
+    recent_order: dict[str, int] = {}
+    for index, item in enumerate(executor.history(50)):
+        recent_order.setdefault(item["op"], index)
+    gateway = executor.mcp_gateway()
+    try:
+        connected = gateway.connected_servers() if gateway else {}
+    except Exception as exc:
+        log(f"关联工具状态获取失败: {exc}", "DEBUG", tag="操作")
+        connected = {}
+    available = {name: set(connected.get(name, [])) for name in {s.server for s in ops}}
+    ops.sort(key=lambda s: (s.tool not in available[s.server], not s.annotation, recent_order.get(s.id, 999)))
 
     lines: List[str] = [
-        "关联操作（语义索引——执行经对应 mcp 工具组，activate_tool_group 激活）：",
+        "关联操作（按需用 activate_tool_group 激活对应组）：",
     ]
     used = len(lines[0])
     omitted = 0
     for spec in ops:
-        params = ",".join(str(p.get("name", "")) for p in spec.params[:5]) or "无参数"
-        note = spec.annotation or spec.description[:40] or spec.title
-        line = f"- {spec.id}：{note}（参数: {params}｜工具组 mcp:{spec.server}）"
+        params = ",".join(str(p.get("name", ""))[:48] for p in spec.params[:5] if isinstance(p, dict))
+        note = " ".join(spec.annotation.split())[:120]
+        line = f"- {spec.id} {note}（mcp:{spec.server}"
+        if spec.tool in available[spec.server]:
+            line += f" · {spec.tool}({params})）"
+        else:
+            line += " · 当前未确认可用）"
         if used + len(line) > _BUDGET_OPERATIONS:
             omitted += 1
             continue
         lines.append(line)
         used += len(line)
     if omitted:
-        lines.append(f"（另有 {omitted} 个关联操作省略，list_operations 可查全量）")
+        lines.append(f"（另有 {omitted} 个关联操作省略，list_operations 可按需查找）")
     return "\n".join(lines)
 
 
@@ -82,13 +96,24 @@ def _render_recent() -> str:
     used = len(lines[0])
     for entry in entries:
         mark = "✓" if entry.get("ok") else "✗"
-        detail = str(entry.get("detail", ""))[:60]
-        line = f"- {mark} {entry['op']}: {detail}"
+        line = f"- {mark} {entry['op']}"
         receipt = entry.get("receipt", {})
-        if receipt:
-            line += f" ({receipt.get('status', '')} {receipt.get('completed', 0)}/{receipt.get('total', 0)})"
+        if "status" in receipt:
+            line += f" {receipt['status']}"
+        if "completed" in receipt and "total" in receipt:
+            line += f" {receipt['completed']}/{receipt['total']}"
+        if receipt.get("input_outcome") and receipt["input_outcome"] != receipt.get("status"):
+            line += f" 输入={receipt['input_outcome']}"
+        if receipt.get("input_released") is False:
+            line += " 输入释放未确认"
+        if receipt.get("verification") not in (None, "skipped"):
+            line += f" 回看={receipt['verification']}"
+        if receipt.get("outcome") == "unknown":
+            line += " 结果未知"
+        if receipt.get("retryable") is False:
+            line += " 不可自动重试"
         if used + len(line) > _BUDGET_RECENT:
-            break
+            continue
         lines.append(line)
         used += len(line)
     return "\n".join(lines) if len(lines) > 1 else ""
