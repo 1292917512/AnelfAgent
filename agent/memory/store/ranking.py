@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from itertools import pairwise
 
-from .identifiers import LiteralMatch, literal_matches
+from .identifiers import LiteralMatch, conflicting_names, literal_matches
 
 _TERM = re.compile(r"(?=([一-鿿]{2}))|([a-z0-9]{2,})")
 _NEIGHBOURS = 10
@@ -46,6 +46,25 @@ def _support(terms: tuple[str, ...], content: str) -> tuple[float, bool]:
     return weight, anchored
 
 
+def _mark_conflicts(
+    query: str, focus: str, candidates: list[tuple[float, float, str]], literals: dict[str, LiteralMatch],
+) -> None:
+    """只在自动召回中抑制证据相互冲突的候选，显式检索仍可找回原文。"""
+    if LiteralMatch.CONFLICT in literals.values() and LiteralMatch.EXACT not in literals.values():
+        context = tuple(term for term in _terms(focus) if not term.isdigit())
+        peak = max(v for v, _, _ in candidates)
+        for vector, text, body in candidates:
+            # 不能把已排除的编号当作语义支点，用较远且无正文支持的近邻补齐名额。
+            if literals.get(body) is not LiteralMatch.NUMBER_OVERLAP and (text or vector >= 0.9 * peak):
+                continue
+            folded = body.casefold()
+            if not any(_position(folded, term) >= 0 for term in context):
+                literals[body] = LiteralMatch.CONFLICT
+    if len(candidates) >= 3:
+        for body in conflicting_names(query, focus, (body for _, text, body in candidates if text)):
+            literals.setdefault(body, LiteralMatch.CONFLICT)
+
+
 @dataclass(slots=True)
 class AutoRecall:
     """各路查询共享焦点、计分时钟与拒绝计数，避免先完成的请求因时差占优。"""
@@ -73,14 +92,15 @@ class Relevance:
         best_text = max((text for _, text, _ in candidates), default=0.0)
         focus = auto.focus if auto else query
         literals = literal_matches(query, focus, (body for _, _, body in candidates)) if best_text else {}
-        if auto is not None and LiteralMatch.NUMBER_OVERLAP in literals.values():
-            context = tuple(term for term in _terms(focus) if not term.isdigit())
-            for body, match in literals.items():
-                if match is not LiteralMatch.NUMBER_OVERLAP:
-                    continue
-                folded = body.casefold()
-                if not any(_position(folded, term) >= 0 for term in context):
-                    literals[body] = LiteralMatch.COMPETING_CODE
+        if auto is not None and best_text:
+            _mark_conflicts(query, focus, candidates, literals)
+        if LiteralMatch.EXACT in literals.values():
+            # 近似编号和相邻版本的词面命中，不能压低本号及上下文材料的相对分数。
+            similar = (LiteralMatch.ALTERNATIVE, LiteralMatch.CONFLICT)
+            best_text = max(
+                (score for _, score, body in candidates if score and literals.get(body) not in similar),
+                default=best_text,
+            )
         # 复制到多个会话的同一条材料可能有完全相同的向量，不能由这些副本填满背景样本。
         scores = sorted({v for v, _, _ in candidates if v > 0}, reverse=True)
         if not scores:
@@ -89,7 +109,8 @@ class Relevance:
         background = scores[_NEIGHBOURS - 1] if len(scores) >= _NEIGHBOURS else None
         terms = _terms(query) if best_text else ()
         # 两路共同命中的近邻可为补充材料提供线索。只用首条原文，避免候选间递归传播。
-        seed = next((body for v, text, body in candidates if v == peak and text), "")
+        seed = next((body for v, text, body in candidates if v == peak and text
+                     and literals.get(body) is not LiteralMatch.CONFLICT), "")
         related = frozenset(_terms(seed[:700])).difference(terms) if seed and background is not None else frozenset()
         if len(terms) > 64:
             terms = terms[:16] + terms[-48:]
@@ -99,13 +120,13 @@ class Relevance:
         self, vector: float, text: float, content: str, auto: AutoRecall | None, *, pending: bool = False,
     ) -> tuple[float, float] | None:
         """返回归一化的向量和全文贡献。仅自动召回可舍弃候选，同时约束其追证材料。"""
-        lexical = text / self.best_text if self.best_text else 0.0
+        lexical = min(1.0, text / self.best_text) if self.best_text else 0.0
         match = self.literals.get(content) if self.literals else None
-        if match is LiteralMatch.COMPETING_CODE and auto is not None:
+        if match is LiteralMatch.CONFLICT and auto is not None:
             auto.discarded += 1
             return None
         # 日期可能是参照点，主动检索也可查相似编号。只折减词面贡献，保留语义距离。
-        if match is LiteralMatch.COMPETING_CODE or match is LiteralMatch.ALTERNATIVE:
+        if match is LiteralMatch.CONFLICT or match is LiteralMatch.ALTERNATIVE:
             lexical *= 0.5
         if pending or not self.peak:
             return 0.0, lexical

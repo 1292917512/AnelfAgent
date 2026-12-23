@@ -1,7 +1,7 @@
-"""在现有分词索引上识别编号和月日，不把孤立数字当成完整编号。
+"""利用已有索引和候选原文区分编号、版本、月日和相近名称。
 
-模型可见：自动召回按当前问题区分同类编号，保留跨会话旁证与主动检索。
-Token 影响：减少相似编号造成的干扰，不增加召回限额或模型调用。
+模型可见：自动召回按当前问题区分同类编号和近名条目，版本相邻的材料仍可比较。
+Token 影响：减少混淆材料，不增加召回限额或模型调用。
 缓存影响：只影响动态检索材料，不改稳定前缀。
 """
 
@@ -17,12 +17,14 @@ _DIGIT = re.compile("[0-9]")
 _SERIAL = re.compile(r"[0-9]{5}")
 _PADDED = re.compile(r"[a-z]+0[0-9]")
 _SERIES = re.compile(r"[a-z]+[-_#]")
+_NAME_ROW = re.compile(r"([一-鿿]{2})([一-鿿]{4})")
 FULL_DATE = r"(\d{4})(?:-(\d{2})-(\d{2})|年(\d{1,2})月(\d{1,2})日)"
 _LITERAL = re.compile(
     r"(?<![a-z0-9_#-])(?:"
     rf"(?P<day>{FULL_DATE}|[0-9]{{1,2}}月[0-9]{{1,2}}[日号])"
     r"|(?P<ordinal>(?<!月)[0-9]{1,4}号)"
     r"|(?P<number>(?<![.,:/+])[0-9]{5,18})(?![.,][0-9]|\s*[年月日号元万亿人%％])"
+    r"|(?P<version>v[0-9]{1,6}(?:\.[0-9]{1,6}){1,3})"
     r"|[a-z]{1,16}(?P<sep>[-_#])?[0-9]{1,18}[a-z]?)"
     r"(?![a-z0-9_#-]|\.[0-9])", re.ASCII | re.IGNORECASE,
 )
@@ -68,6 +70,8 @@ class _Subject(NamedTuple):
 
 def _subject(text: str, match: re.Match[str]) -> _Subject | None:
     """同一格式还须有共同的紧邻称谓，如「工单 Z-1」或「1号机房」。"""
+    if match["version"]:
+        return None
     if match["ordinal"]:
         label = text[match.end():match.end() + 2]
         return _Subject("号", label) if re.fullmatch("[一-鿿]{2}", label) else None
@@ -81,7 +85,7 @@ def _subject(text: str, match: re.Match[str]) -> _Subject | None:
 class LiteralMatch(Enum):
     EXACT = auto()
     ALTERNATIVE = auto()
-    COMPETING_CODE = auto()
+    CONFLICT = auto()
     NUMBER_OVERLAP = auto()
 
 
@@ -123,7 +127,8 @@ def literal_matches(query: str, focus: str, contents: Iterable[str]) -> dict[str
 
     subjects = set(wanted.values())
     target = next(iter(wanted)) if len(wanted) == 1 else ""
-    number = _digits(target)
+    version = "." in target
+    number = "" if version else _digits(target)
     series = _SERIES.match(target)
     alternatives: set[str] = set()
     overlaps: set[str] = set()
@@ -137,7 +142,9 @@ def literal_matches(query: str, focus: str, contents: Iterable[str]) -> dict[str
             matches[body] = LiteralMatch.ALTERNATIVE
         elif not wanted.keys().isdisjoint(codes) or (not wanted and dates and days):
             matches[body] = LiteralMatch.EXACT
-        elif series and any(code.startswith(series[0]) for code in codes):
+        elif (series and any(code.startswith(series[0]) for code in codes)) or (
+            version and any("." in code for code in codes)
+        ):
             alternatives.add(body)
         for code, subject in codes.items():
             if subject and subject in subjects:
@@ -145,7 +152,7 @@ def literal_matches(query: str, focus: str, contents: Iterable[str]) -> dict[str
             elif subject and number and _digits(code) == number:
                 overlaps.add(body)
 
-    # 无共同称谓的同系列编号也可能是版本。仅在本号确实命中时降权，不排除旁证。
+    # 有精确命中时降低相邻版本的词面贡献，仍保留对比证据。
     if alternatives and LiteralMatch.EXACT in matches.values():
         for body in alternatives:
             matches[body] = LiteralMatch.ALTERNATIVE
@@ -155,9 +162,42 @@ def literal_matches(query: str, focus: str, contents: Iterable[str]) -> dict[str
             continue
         for code, body in group:
             if code not in wanted and matches.get(body) is not LiteralMatch.EXACT:
-                matches[body] = LiteralMatch.COMPETING_CODE
-    # 目标系列已经有明确对照但缺少本号，不同系列的数字相同仍需上下文支持。
-    if overlaps and LiteralMatch.COMPETING_CODE in matches.values() and LiteralMatch.EXACT not in matches.values():
+                matches[body] = LiteralMatch.CONFLICT
+    # 同一系列已有明确对照但缺少本号，补查称谓与编号之间夹有量词的记录。
+    if target and LiteralMatch.CONFLICT in matches.values() and LiteralMatch.EXACT not in matches.values():
+        if series and (subject := wanted[target]):
+            nearby = re.compile(re.escape(subject.label) + r"[一-鿿]{0,2}\s*" + re.escape(series[0]), re.IGNORECASE)
+            for body in alternatives:
+                if nearby.search(body):
+                    matches[body] = LiteralMatch.CONFLICT
         for body in overlaps:
             matches.setdefault(body, LiteralMatch.NUMBER_OVERLAP)
     return matches
+
+
+def conflicting_names(query: str, focus: str, contents: Iterable[str]) -> Iterator[str]:
+    """重复名录中两字各自命中不同名称，不能拼出新主体。多目标、通用问法和孤例保留。"""
+    if len(focus) < 4:
+        return
+    groups: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for body in contents:
+        row = _NAME_ROW.match(body)
+        if row and row[2][:2] in focus:
+            groups[row[2]].append((row[1], body))
+    for header, group in groups.items():
+        if len(group) < 3:
+            continue
+        label = header[:2]
+        pos = focus.find(label)
+        if pos < 2 or focus.count(label) != 1:
+            continue
+        target = focus[pos - 2:pos]
+        names = {name for name, _ in group}
+        if len(names) < 3 or target + label not in query:
+            continue
+        if any(name in focus or name in query for name in names):
+            continue
+        if any(name[0] == target[0] for name in names) and any(name[1] == target[1] for name in names):
+            for _, body in group:
+                if target not in body:
+                    yield body

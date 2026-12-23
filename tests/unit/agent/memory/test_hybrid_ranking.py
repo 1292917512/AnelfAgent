@@ -254,6 +254,55 @@ async def test_amounts_and_earlier_versions_are_not_competing_ids(store: MemoryS
     assert "HD-4" in await _fast(store, "HD-5 镜头上一代还生产遮光罩吗？")
 
 
+async def test_dotted_version_is_a_soft_exact_anchor(store: MemoryStore) -> None:
+    exact = await _add(store, "客户端 v3.2 默认关闭推送。", .76)
+    patch = await _add(store, "客户端 v3.2.1 已开启推送。", .86)
+    await _add(store, "客户端 v3.20 已开启推送。", .89)
+    query = "V3.2 开启推送了吗？"
+    assert (await store.search_unified(query, _QUERY))[0].id == f"mem:{exact}"
+    comparison = await _fast(store, "比较客户端 v3.2 和 v3.2.1 的推送设置")
+    assert "默认关闭" in comparison and "v3.2.1 已开启" in comparison
+    assert any(hit.id == f"mem:{patch}" for hit in await store.search_unified("v3.2.2 之前的推送设置", _QUERY))
+
+
+async def test_similar_named_rows_do_not_create_a_missing_subject(store: MemoryStore) -> None:
+    from agent.memory.store.ranking import AutoRecall
+
+    for index, name in enumerate(("江北", "江东", "湖南")):
+        await _add(store, f"{name}书院的值班室在{index + 1}号楼。", .85 + index / 100, f"topic:{name}")
+    query = "江南书院的值班室在哪？"
+    assert not await _fast(store, query)
+    assert await store.search_unified(query, _QUERY)
+    assert await store.search_unified(query, _QUERY, require_tags=["topic:江北"], auto_recall=AutoRecall(focus=query))
+    assert "江北书院" in await _fast(store, "江北书院的值班室在哪？")
+    assert "湖南书院" in await _fast(store, "江南书院和湖南书院有多远？")
+    assert "江北书院" in await _fast(store, "江北和江南书院的值班室在哪里？")
+    assert "江北书院" in await _fast(store, "哪些书院有值班室？")
+    await _add(store, "江东书院的值班室曾经接待过江南书院访客。", .87)
+    assert "江南书院访客" in await _fast(store, query)
+
+
+async def test_missing_series_preserves_context_but_not_unrelated_vector_fallback(store: MemoryStore) -> None:
+    from agent.memory.store.ranking import AutoRecall
+
+    for number in (35, 39):
+        await _add(store, f"标本 XR_{number} 须冷藏。", .9)
+    await _add(store, "常温保存的标本有 XR_31。", .94)
+    await _add(store, "抽屉里放着档案卡片。", .61)
+    related = await _add(store, "标本均应存放在二号楼。", .7)
+    query = "标本 XR_3 需要存放在哪里？"
+    hits = await store.search_unified(query, _QUERY, auto_recall=AutoRecall(focus=query))
+    assert [h.id for h in hits] == [f"mem:{related}"]
+
+
+def test_versions_exclude_decimals_and_cannot_match_a_longer_release() -> None:
+    from agent.memory.store.identifiers import literal_tokens
+
+    text = "预算 12.30，设备 V2.7 和 v2.70，服务地址 127.0.0.1，SDK v2.7.1。"
+    assert [m[0] for m in literal_tokens(text)] == ["V2.7", "v2.70", "v2.7.1"]
+    assert [m[0] for m in literal_tokens(text, wanted=frozenset({"v2.7"}))] == ["V2.7"]
+
+
 async def test_date_in_common_does_not_override_different_ticket_in_notes(store: MemoryStore, tmp_path: Path) -> None:
     from agent.memory.memory_sync import index_single_file
 
