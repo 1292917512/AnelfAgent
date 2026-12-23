@@ -558,8 +558,14 @@ class ContextCompressor:
                     parts.append(json.dumps(tc, ensure_ascii=False))
                 except (TypeError, ValueError):
                     log("estimate_tokens 异常已忽略", "DEBUG")
-            # 同一段思考可能同时出现在两种协议载体；只取较大的文本量。
+            # 同一段思考可能同时出现在多种协议载体，只取较大的文本量。
             reasoning_variants: List[List[str]] = []
+            reasoning = msg.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                reasoning_variants.append([reasoning])
+            encrypted = msg.get("encrypted_content")
+            if isinstance(encrypted, str):
+                media_tokens += len(encrypted) // _CHARS_PER_TOKEN
             details = msg.get("reasoning_details") or []
             if isinstance(details, list):
                 reasoning_variants.append([
@@ -588,6 +594,9 @@ class ContextCompressor:
             if isinstance(output, list):
                 for item in output:
                     if isinstance(item, dict) and item.get("type") == "reasoning":
+                        for part in item.get("summary") or []:
+                            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                                parts.append(part["text"])
                         encrypted = item.get("encrypted_content")
                         if isinstance(encrypted, str):
                             media_tokens += len(encrypted) // _CHARS_PER_TOKEN

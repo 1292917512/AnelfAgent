@@ -13,8 +13,8 @@
 由 litellm 在 API 边界吸收）；ChatMessage 等模型用于构造、校验与测试。
 
 Model Experience:
-- 模型看到什么：带工具请求保留推理详情；签名思考块和 Responses 原生输出项随执行链回传。
-- token 影响：仅有推理载体时增加轮内输入；无工具请求省去 reasoning_details。
+- 模型看到什么：带工具请求保留模型返回的原生推理文本或详情；签名思考块和 Responses 原生输出项随执行链回传。
+- token 影响：按原始长度增加轮内输入，无工具请求省去推理文本与详情。
 - 缓存影响：仅追加动态执行链，不修改稳定前缀。
 """
 from __future__ import annotations
@@ -210,38 +210,33 @@ def is_genuine_user_message(msg: Dict) -> bool:
 
 def preserve_reasoning_fields(msg: Dict[str, Any], result: "ChatResult",
                               tools_present: bool = False) -> None:
-    """从 ChatResult 提取推理字段到 assistant 消息，维持多轮思维链。
+    """保留原生推理载体，不能把展示用的摘要或正文里的思考标签当作回传字段。"""
+    raw = result.raw
+    message: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        choices = raw.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            candidate = choices[0].get("message")
+            if isinstance(candidate, dict):
+                message = candidate
 
-    litellm 统一返回 OpenAI 格式，按协议覆盖两种载体：
-    - reasoning_details：OpenRouter 风格，litellm 请求侧原样回传。
-      请求带工具时回传；不带工具的请求无需传回详情。
-    - thinking_blocks：Anthropic 协议 thinking 块（含 signature/redacted），
-      litellm 请求侧据此重构 thinking 块（交错思考 + tool_use 场景必需）。
-      签名块语义微妙，保持无条件保留（不随本参数收紧，单独评估）
-    双源取值：流式聚合字段（thinking_blocks/reasoning_details）优先，
-    非流式回退 raw 响应体——两载体行为一致。均以响应实际存在为条件，
-    不返回推理字段的模型行为不变。
-
-    """
-    rd = getattr(result, "reasoning_details", None)
-    tb = getattr(result, "thinking_blocks", None)
-    raw = getattr(result, "raw", None)
-    if (rd is None or tb is None) and raw:
-        try:
-            choices = raw.get("choices")
-            if choices and isinstance(choices, list):
-                message = choices[0].get("message", {})
-                if isinstance(message, dict):
-                    if rd is None:
-                        rd = message.get("reasoning_details")
-                    if tb is None:
-                        tb = message.get("thinking_blocks")
-        except (IndexError, AttributeError, TypeError):
-            pass
-    if tools_present and rd:
-        msg["reasoning_details"] = rd
-    if tb:
-        msg["thinking_blocks"] = tb
-    output = getattr(result, "responses_output", None)
+    details = result.reasoning_details or message.get("reasoning_details")
+    blocks = result.thinking_blocks or message.get("thinking_blocks")
+    output = result.responses_output
+    fields: dict[str, Any] = {}
+    if tools_present and details:
+        fields["reasoning_details"] = details
+    if blocks:
+        fields["thinking_blocks"] = blocks
     if output:
-        msg["responses_output"] = output
+        fields["responses_output"] = output
+    if tools_present and not fields and (msg.get("content") or msg.get("tool_calls")):
+        # 流式聚合没有 raw。非流式的展示文本可能来自 <think>，只取原字段。
+        text = result.reasoning_content if raw is None else message.get("reasoning_content")
+        if result.encrypted_content:
+            fields["encrypted_content"] = result.encrypted_content
+        elif isinstance(text, str) and text:
+            fields["reasoning_content"] = text
+    if fields and result.reasoning_origin:
+        msg["_reasoning_origin"] = result.reasoning_origin
+    msg.update(fields)

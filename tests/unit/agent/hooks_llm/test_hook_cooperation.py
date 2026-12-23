@@ -121,6 +121,7 @@ async def test_complete_transcript_keeps_tools_nested_content_and_cache_layers()
                 {"role": "tool", "tool_call_id": "c1", "content": "full evidence"}]
     tools = [{"type": "function", "function": {"name": "get_skill", "parameters": {"type": "object"}}}]
     original, original_tools = deepcopy(messages), deepcopy(tools)
+    messages[1].update(_reasoning_origin="parent", encrypted_content="opaque", reasoning_content="private-thought")
     seen = []
 
     async def handler(ctx):

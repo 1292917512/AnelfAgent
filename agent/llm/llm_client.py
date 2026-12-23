@@ -60,11 +60,20 @@ from agent.llm.protocol import ChatProtocol, is_native_responses_provider
 from agent.llm.reasoning import (
     REASONING_FIELDS,
     effort_field,
+    endpoint_key,
     normalize_effort,
     parse_thinking_spec,
     resolve_thinking_value,
     set_nested_field,
     to_litellm_effort,
+)
+from agent.llm.reasoning_replay import (
+    REPLAY_PARAMETERS,
+    add_anthropic_beta,
+    apply_chat_replay,
+    apply_responses_replay,
+    messages_for_replay,
+    remove_rejected_replay,
 )
 from agent.llm.reply_reasoning import EffortChoices, ReplyPreference, effort_choices, model_effort
 from agent.llm.request_observation import RequestObservation
@@ -232,8 +241,11 @@ class LLMClient(BaseEntity):
         """
         from agent.llm.prompt_cache import anthropic_ttl_beta_headers
         headers = anthropic_ttl_beta_headers(self.config.api_type)
-        if self.config.extra_headers:
-            headers.update(self.config.extra_headers)
+        for name, value in (self.config.extra_headers or {}).items():
+            if self.config.api_type == API_TYPE_ANTHROPIC and name.lower() == "anthropic-beta":
+                add_anthropic_beta(headers, value)
+            else:
+                headers[name] = value
         if headers:
             kwargs["extra_headers"] = headers
 
@@ -407,26 +419,31 @@ class LLMClient(BaseEntity):
         学习结果本次运行内缓存，同模型后续请求直接规避，实现新模型零配置
         自适应。每类修复各自收敛，循环不会无限重试。
         """
-        original = kwargs.get("messages")
-        if (original and self.config.cache_system_prompt and not self._learned_no_system_cache
-                and self.config.api_type == API_TYPE_OPENAI and self.config.has_type(ModelType.CHAT)):
-            from agent.llm.prompt_cache import cache_system_prefix
-            kwargs["messages"] = cache_system_prefix(original)
         while True:
+            request = kwargs
+            if (kwargs.get("messages") and self.config.cache_system_prompt and not self._learned_no_system_cache
+                    and self.config.api_type == API_TYPE_OPENAI and self.config.has_type(ModelType.CHAT)):
+                from agent.llm.prompt_cache import cache_system_prefix
+                cached = cache_system_prefix(kwargs["messages"])
+                if cached is not kwargs["messages"]:
+                    request = {**kwargs, "messages": cached}
             try:
                 if request_observer is not None:
                     await request_observer.record(
-                        kwargs, ChatProtocol.CHAT_COMPLETIONS, self.config.api_type,
+                        request, ChatProtocol.CHAT_COMPLETIONS, self.config.api_type,
                         thinking=self.config.thinking_for(ChatProtocol.CHAT_COMPLETIONS),
                     )
                 with model_network(self._get_http_client()):
-                    return await litellm.acompletion(**kwargs)
+                    return await litellm.acompletion(**request)
             except Exception as exc:
-                if (kwargs.get("messages") is not original and getattr(exc, "status_code", None) in (400, 422)
+                if (request is not kwargs and getattr(exc, "status_code", None) in (400, 422)
                         and "cache_control" in str(exc).lower()):
-                    kwargs["messages"] = original
                     self._learned_no_system_cache = True
                     info(f"LLMClient [{self.config.name}] 端点拒绝 cache_control，已恢复原消息并重试", tag="模型")
+                    continue
+                if rejected := remove_rejected_replay(self.config, kwargs, exc):
+                    self._learned_dropped_params.add(rejected)
+                    info(f"LLMClient [{self.config.name}] 端点拒绝 {rejected}，已移除该扩展并重试", tag="模型")
                     continue
                 if self._learn_tool_choice_rejection(exc, kwargs):
                     kwargs["tool_choice"] = "auto"
@@ -498,11 +515,7 @@ class LLMClient(BaseEntity):
         self._ensure_configured()
         params = self._gen_params(options)
         effort = self._resolve_effort(params)
-        adapted = [
-            {key: value for key, value in message.items() if key != "responses_output"}
-            if "responses_output" in message else message
-            for message in self._adapt_messages(messages)
-        ]
+        adapted = self._adapt_messages(messages)
 
         kwargs: Dict[str, Any] = {
             "model": self.config.litellm_model,
@@ -557,6 +570,7 @@ class LLMClient(BaseEntity):
             kwargs["extra_body"] = existing
         self._merge_request_params(kwargs, _RESERVED_REQUEST_PARAMS)
         self._apply_extra_headers(kwargs)
+        apply_chat_replay(self.config, kwargs, self._learned_dropped_params)
 
         return kwargs
 
@@ -652,6 +666,9 @@ class LLMClient(BaseEntity):
         update_model_config 将修复固化为持久配置，避免重启后重踩。
         """
         issues: List[str] = []
+        for field in REPLAY_PARAMETERS:
+            if field in self._learned_dropped_params:
+                issues.append(f"端点拒绝 {field}，已停用该推理回传扩展")
         if self._learned_no_system_cache:
             issues.append("端点拒绝 cache_control，已停用系统提示词显式缓存（可关闭 cache_system_prompt）")
         if self._learned_no_forced_tool_choice:
@@ -903,7 +920,7 @@ class LLMClient(BaseEntity):
         """构建 Responses create/stream 共享的调用参数（含思考等级映射）。"""
         from agent.llm.responses.client import convert_chat_tools, messages_to_responses_input
 
-        adapted = self._adapt_messages(messages)
+        adapted = messages_for_replay(self._adapt_messages(messages), self.config, ChatProtocol.RESPONSES)
         instructions, input_payload = messages_to_responses_input(adapted)
         params = self._gen_params(options)
         effort = self._resolve_effort(params, ChatProtocol.RESPONSES)
@@ -928,6 +945,7 @@ class LLMClient(BaseEntity):
         self._drop_learned_params(create_kwargs)
         if effort:
             create_kwargs["extra"] = {"reasoning": {"effort": to_litellm_effort(effort)}}
+        apply_responses_replay(self.config, messages, create_kwargs)
         from agent.llm.prompt_cache import session_cache_key
         cache_key = session_cache_key()
         if cache_key:
@@ -988,11 +1006,14 @@ class LLMClient(BaseEntity):
             tool_choice: Optional[Any] = None,
             request_observer: RequestObservation | None = None,
     ) -> ChatResult:
+        origin = endpoint_key(self.config, ChatProtocol.RESPONSES)
         create_kwargs = self._build_responses_kwargs(messages, options, tools, tool_choice)
         if request_observer is not None:
             create_kwargs["request_observer"] = request_observer
         result = await self._start_responses_create(create_kwargs)
-        return result.to_chat_result()
+        parsed = result.to_chat_result()
+        parsed.reasoning_origin = origin
+        return parsed
 
     async def _chat_stream_via_responses(
             self,
@@ -1014,6 +1035,7 @@ class LLMClient(BaseEntity):
         """
         from agent.llm.responses.client import _tool_call_from_item, parse_responses_payload
 
+        origin = endpoint_key(self.config, ChatProtocol.RESPONSES)
         stream_kwargs = self._build_responses_kwargs(messages, options, tools, tool_choice)
         if request_observer is not None:
             stream_kwargs["request_observer"] = request_observer
@@ -1061,6 +1083,7 @@ class LLMClient(BaseEntity):
                             finish_reason=chat_result.finish_reason or "stop",
                             usage=chat_result.usage,
                             responses_output=chat_result.responses_output,
+                            reasoning_origin=origin,
                         )
                     elif event.type in ("response.failed", "response.error", "error"):
                         result = parse_responses_payload(event.data.get("response") or event.data)
@@ -1102,13 +1125,16 @@ class LLMClient(BaseEntity):
             except Exception as exc:
                 if not self._should_fallback_from_responses(exc):
                     raise
+        origin = endpoint_key(self.config, ChatProtocol.CHAT_COMPLETIONS)
         kwargs = self._build_kwargs(messages, options, tools, tool_choice)
         debug(
             f"LLM chat: {self.config.litellm_model}, msgs={len(kwargs['messages'])}",
             tag="模型",
         )
         resp = await self._start_completion(kwargs, request_observer)
-        return self._parse_response(resp)
+        parsed = self._parse_response(resp)
+        parsed.reasoning_origin = origin
+        return parsed
 
     # ------------------------------------------------------------------
     # ChatModel 协议：chat_stream
@@ -1149,6 +1175,7 @@ class LLMClient(BaseEntity):
                 # 已产出增量则禁止回退（重来会重复下发内容）
                 if yielded_any or not self._should_fallback_from_responses(exc):
                     raise
+        origin = endpoint_key(self.config, ChatProtocol.CHAT_COMPLETIONS)
         kwargs = self._build_kwargs(messages, options, tools, tool_choice, stream=True)
         kwargs["stream_options"] = {"include_usage": True}
         stream: Any = None
@@ -1160,6 +1187,8 @@ class LLMClient(BaseEntity):
             async for delta in network_stream(self._get_http_client(), self._iter_stream(stream, tc_bufs, sink)):
                 if delta.finish_reason:
                     last_finish = delta.finish_reason
+                if delta.finish_reason or delta.reasoning_content or delta.encrypted_content:
+                    delta.reasoning_origin = origin
                 yield delta
         finally:
             if stream is not None:

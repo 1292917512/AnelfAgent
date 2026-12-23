@@ -81,8 +81,10 @@ class ResponseResult:
             raw=self.raw,
             usage=self.usage.to_usage_info() if self.usage else None,
             model=self.model,
+            # SDK 给缺失的可选字段补 None，回放时不能把它们变成 status: null 等非法输入。
             responses_output=(
-                list(self.output) if any(item.get("type") == "reasoning" for item in self.output)
+                [{k: v for k, v in item.items() if v is not None} for item in self.output]
+                if self.tool_calls or any(item.get("type") == "reasoning" for item in self.output)
                 else None
             ),
         )

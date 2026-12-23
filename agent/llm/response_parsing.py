@@ -1,7 +1,7 @@
 """聊天响应解析：litellm 流式增量聚合、tool_calls 缓冲合并与 ChatResult 构建。
 
 Model Experience:
-- 模型看到什么：完整签名思考块在后续执行轮次原样回传。
+- 模型看到什么：原生推理文本、密文或签名思考块在后续工具轮原样回传。
 - token 影响：签名本身不提供文本，额外输入由实际载体决定。
 - 缓存影响：仅附加执行链消息，不修改稳定前缀。
 """
@@ -91,6 +91,10 @@ def install_usage_tap(stream: Any) -> Optional[Dict[str, Any]]:
 
     async def _tapped() -> AsyncGenerator[Any, None]:
         async for raw_chunk in raw:
+            # 仅含密文的扩展帧可能被 LiteLLM 当作空增量过滤，暂存至下一有效帧。
+            choices = getattr(raw_chunk, "choices", None)
+            if choices and (encrypted := _encrypted_content(getattr(choices[0], "delta", None))):
+                sink["encrypted_content"] = encrypted
             usage = getattr(raw_chunk, "usage", None)
             if usage is not None:
                 sink["seen"] = True
@@ -263,10 +267,19 @@ class _ThinkingAccumulator:
         return [self._rd_latest[pos] for pos in sorted(self._rd_latest)]
 
 
+def _encrypted_content(message: Any) -> str:
+    """取完整的 Chat 推理密文，非流式扩展字段可能被 SDK 收入 provider_specific_fields。"""
+    encrypted = getattr(message, "encrypted_content", None)
+    extensions = getattr(message, "provider_specific_fields", None)
+    if not encrypted and isinstance(extensions, dict):
+        encrypted = extensions.get("encrypted_content")
+    return encrypted if isinstance(encrypted, str) else ""
+
+
 async def _iter_stream(
     stream: Any,
     tc_bufs: ToolBuffers,
-    usage_sink: Optional[Dict[str, int]] = None,
+    usage_sink: Optional[Dict[str, Any]] = None,
 ) -> AsyncGenerator[ChatStreamDelta, None]:
     """解析 LiteLLM 流，并保留跨 chunk 的工具与推理缓冲。"""
     # reasoning_details 逐块累积缓冲（块间独立：第二个 detail 块的文本
@@ -310,12 +323,14 @@ async def _iter_stream(
         fragments = getattr(delta, "tool_calls", None)
         early_ready = tool_stream.feed(fragments, final=finished) if fragments else []
         completed_tools = tool_stream.finish(finish) if finished and tc_bufs else []
+        encrypted = usage_sink.pop("encrypted_content", "") if usage_sink else ""
         yield ChatStreamDelta(
             content=content,
             tool_calls=completed_tools,
             early_tool_calls=early_ready,
             finish_reason=finish,
             reasoning_content=reasoning,
+            encrypted_content=encrypted or _encrypted_content(delta),
             usage=chunk_usage,
             thinking_blocks=thinking_acc.thinking_blocks() if finish else None,
             reasoning_details=thinking_acc.reasoning_details() if finish else None,
@@ -345,6 +360,7 @@ def _parse_response(resp: Any) -> ChatResult:
         tool_calls=_parse_tool_calls(getattr(msg, "tool_calls", None)),
         finish_reason=getattr(choice, "finish_reason", None) or "",
         reasoning_content=_extract_reasoning(msg, raw_dict),
+        encrypted_content=_encrypted_content(msg),
         raw=raw_dict,
         usage=usage,
         model=getattr(resp, "model", "") or "",

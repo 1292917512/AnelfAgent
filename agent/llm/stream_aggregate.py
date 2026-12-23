@@ -1,13 +1,12 @@
 """流式增量聚合 — ChatStreamDelta 累积为 ChatResult。
 
-供 LLMManager 内部调用的流式通道使用（如折叠摘要）。与 llm_invoker 的
-主对话聚合（on_delta 上报 / 事件发射 / 频道标签清洗）职责不同，本模块
-只做纯累积：思考中不出结果的调用方只关心最终文本与用量。
+主对话和模型管理器共享正文、工具、推理载体、用量与首响应计时。
+增量回调、事件与频道标签清洗由调用方负责。
 
 Model Experience:
-- 模型看到什么：无 prompt 层变化；仅把内部辅助调用从非流式改为流式通道。
-- token 影响：流式本身不改变 token 用量（usage 经 stream_options.include_usage 同口径回传）。
-- 缓存影响：内部调用为独立小请求，不共享主对话前缀，不触碰任何前缀层。
+- 模型看到什么：后续工具轮可沿原协议接收聚合后的推理字段。
+- token 影响：聚合不产生新文本，回传计入后续输入。
+- 缓存影响：只处理输出增量，不触碰前缀层。
 """
 
 from __future__ import annotations
@@ -31,12 +30,15 @@ class StreamAggregator:
         self._thinking_blocks: Optional[List[dict]] = None
         self._reasoning_details: Optional[List[dict]] = None
         self._responses_output: Optional[List[dict]] = None
+        self._reasoning_origin = ""
+        self._encrypted_content = ""
         self._started = time.monotonic()
         self._first_delta_at: Optional[float] = None
 
-    def feed(self, delta: ChatStreamDelta) -> None:
-        """累积片段；首个有效内容锚定 TTFT，排除空保活与用量包。"""
-        if self._first_delta_at is None and delta.has_output:
+    def feed(self, delta: ChatStreamDelta) -> bool:
+        """累积片段，返回是否收到首个有效输出，排除空保活与用量包。"""
+        first = self._first_delta_at is None and delta.has_output
+        if first:
             self._first_delta_at = time.monotonic()
         if delta.content:
             self._content_parts.append(delta.content)
@@ -54,6 +56,11 @@ class StreamAggregator:
             self._reasoning_details = delta.reasoning_details
         if delta.responses_output:
             self._responses_output = delta.responses_output
+        if delta.reasoning_origin:
+            self._reasoning_origin = delta.reasoning_origin
+        if delta.encrypted_content:
+            self._encrypted_content = delta.encrypted_content
+        return first
 
     def build(self, model: str = "") -> ChatResult:
         """产出聚合结果（raw 为 None：流式路径无原始响应体）。"""
@@ -71,6 +78,8 @@ class StreamAggregator:
             thinking_blocks=self._thinking_blocks,
             reasoning_details=self._reasoning_details,
             responses_output=self._responses_output,
+            reasoning_origin=self._reasoning_origin,
+            encrypted_content=self._encrypted_content,
         )
 
 

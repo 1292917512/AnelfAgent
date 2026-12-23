@@ -14,6 +14,11 @@
   启动扫描未闭合条目 → 注入"上次被中断"元消息（recovery.py 消费），
   扫描时闭合，同一条中断最多通知一次。
 
+Model Experience:
+- 续跑模型看到脱敏的正文、工具调用和回执，不继承上次调用的协议私有推理。
+- Token 影响随省去的推理载体长度变化。
+- 仅处理任务交接快照，不改当前任务的稳定缓存前缀。
+
 按保留天数清理进度与 transcript，并按闭合时间原子压缩账本，保留所有未结委托。
 追加账本时触发清理，同一目录最多每十分钟执行一次。写入错误记录日志，委托继续执行。
 """
@@ -27,6 +32,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from agent.llm.reasoning_replay import detached_message
 from core.config import get_config_int
 from core.file_utils import atomic_binary_writer, atomic_write_text, file_write_lock
 from core.log import log
@@ -151,7 +157,7 @@ def save_transcript(data: Dict[str, Any]) -> bool:
     try:
         payload = dict(data)
         if isinstance(messages := payload.get("messages"), list):
-            payload["messages"] = redact_tool_messages(messages)
+            payload["messages"] = redact_tool_messages([detached_message(m) for m in messages])
         encoded = json.dumps(payload, ensure_ascii=False)
         if len(encoded.encode("utf-8")) > TRANSCRIPT_MAX_BYTES:
             payload["messages"] = None

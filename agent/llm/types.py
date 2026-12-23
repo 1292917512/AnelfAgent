@@ -281,13 +281,15 @@ class ChatStreamDelta:
     thinking_blocks: Optional[list[dict[str, Any]]] = None
     reasoning_details: Optional[list[dict[str, Any]]] = None
     responses_output: Optional[list[dict[str, Any]]] = None
+    reasoning_origin: str = ""
+    encrypted_content: str = field(default="", repr=False)
 
     @property
     def has_output(self) -> bool:
         """是否包含模型输出；空保活、角色和用量包不算首响应。"""
         return bool(self.content or self.reasoning_content or self.tool_calls
                     or self.early_tool_calls or self.thinking_blocks or self.reasoning_details
-                    or self.responses_output)
+                    or self.responses_output or self.encrypted_content)
 
 
 @dataclass(slots=True)
@@ -309,6 +311,9 @@ class ChatResult:
     responses_output: Optional[list[dict[str, Any]]] = None
     # 逻辑调用最终实际下发的思考档位。空串表示模型默认，None 表示未观测。
     reasoning_effort: str | None = None
+    # 当前执行链内的端点与协议指纹，防止故障切换时跨模型回传推理。
+    reasoning_origin: str = ""
+    encrypted_content: str = field(default="", repr=False)
 
 
 @dataclass(slots=True)

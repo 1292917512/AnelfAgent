@@ -1,7 +1,6 @@
 """reasoning 字段条件回传（message_schema.preserve_reasoning_fields）单元测试。
 
-锁定：带工具请求保留 reasoning_details，即使模型本轮只输出文本；
-无工具请求省去该字段。thinking_blocks 的签名块始终保留。
+带工具请求保留原生推理文本或详情，签名块始终保留。
 双源取值：流式聚合字段优先，非流式回退 raw 响应体。
 """
 
@@ -22,6 +21,28 @@ def _result(reasoning: str = "思考过程", details: bool = True, blocks: bool 
 
 
 class TestConditionalPassback:
+    def test_native_text_preserves_whitespace_and_does_not_create_a_synthetic_reply(self) -> None:
+        text = "  步骤一\n步骤二  "
+        raw = {"choices": [{"message": {"reasoning_content": text}}]}
+        for result in (ChatResult(content="答", reasoning_content=text), ChatResult(content="答", raw=raw)):
+            chain: list[dict] = []
+            _append_assistant_msg(chain, result, "答", tools_present=True)
+            _append_assistant_msg(chain, result, "答", tools_present=False)
+            _append_assistant_msg(chain, result, "", tools_present=True)
+            assert chain == [
+                {"role": "assistant", "content": "答", "reasoning_content": text},
+                {"role": "assistant", "content": "答"},
+            ]
+
+    def test_no_replay_from_inline_display_or_responses_summary(self) -> None:
+        msg: dict = {"role": "assistant", "content": "答"}
+        raw = {"choices": [{"message": {"content": "<think>显示</think>答"}}]}
+        preserve_reasoning_fields(msg, ChatResult(content="答", raw=raw, reasoning_content="显示"), True)
+        assert "reasoning_content" not in msg
+        native = [{"type": "reasoning", "encrypted_content": "opaque"}]
+        preserve_reasoning_fields(msg, ChatResult(content="答", reasoning_content="摘要", responses_output=native), True)
+        assert msg["responses_output"] == native and "reasoning_content" not in msg
+
     def test_tools_present_keeps_both(self) -> None:
         msg: dict = {"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]}
         preserve_reasoning_fields(msg, _result(), tools_present=True)
@@ -92,6 +113,7 @@ class TestStreamingAggregatedFields:
         )
         preserve_reasoning_fields(msg, result, tools_present=True)
         assert msg["reasoning_details"] == [{"type": "reasoning", "text": "思考过程"}]
+        assert "reasoning_content" not in msg
         assert msg["thinking_blocks"][0]["signature"] == "sig"
 
     def test_streaming_plain_turn_drops_details(self) -> None:

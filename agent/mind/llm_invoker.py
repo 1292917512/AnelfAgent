@@ -502,18 +502,9 @@ class ModelInvoker:
         merged_options.pop("_model_id", None)
         final_options = merged_options or None
 
-        from agent.llm.types import ChatResult as _ChatResult
+        from agent.llm.stream_aggregate import StreamAggregator
 
-        content_parts: List[str] = []
-        reasoning_parts: List[str] = []
-        tool_calls: List[Any] = []
-        usage = None
-        finish_reason = ""
-        thinking_blocks: Optional[List[dict]] = None
-        reasoning_details: Optional[List[dict]] = None
-        responses_output: Optional[List[dict]] = None
-        ttft_ms: Optional[float] = None
-        started = time.monotonic()
+        aggregator = StreamAggregator()
         observation = observation_kwargs(request_observer)
         client = runtime.llm
         stream_iter = client.chat_stream(
@@ -538,54 +529,27 @@ class ModelInvoker:
                         delta = await _await_model(anext(stream_iter), abort_task)
                 except StopAsyncIteration:
                     break
-                if ttft_ms is None and delta.has_output:
+                if aggregator.feed(delta):
                     from core.activity import mark_turn
                     mark_turn("first_output")
-                    ttft_ms = (time.monotonic() - started) * 1000
                 if delta.early_tool_calls and on_tool_call_ready is not None:
                     for call in delta.early_tool_calls:
                         on_tool_call_ready(call)
-                if delta.content:
-                    content_parts.append(delta.content)
-                    if on_delta is not None:
+                if on_delta is not None:
+                    if delta.content:
                         await on_delta(delta.content, False)
-                if delta.reasoning_content:
-                    reasoning_parts.append(delta.reasoning_content)
-                    if on_delta is not None:
+                    if delta.reasoning_content:
                         await on_delta(delta.reasoning_content, True)
-                if delta.tool_calls:
-                    tool_calls.extend(delta.tool_calls)
-                if delta.usage is not None:
-                    usage = delta.usage
-                if delta.finish_reason:
-                    finish_reason = delta.finish_reason
-                if delta.thinking_blocks:
-                    thinking_blocks = delta.thinking_blocks
-                if delta.reasoning_details:
-                    reasoning_details = delta.reasoning_details
-                if delta.responses_output:
-                    responses_output = delta.responses_output
         finally:
             if abort_task is not None:
                 abort_task.cancel()
                 await asyncio.gather(abort_task, return_exceptions=True)
             await _close_agen(stream_iter)
-        content = "".join(content_parts)
-        if content:
+        result = aggregator.build(model=client.config.model)
+        if result.content:
             from core.tags import rm_unless_text
-            content = rm_unless_text(content)
-        return _ChatResult(
-            content=content,
-            tool_calls=tool_calls,
-            finish_reason=finish_reason,
-            reasoning_content="".join(reasoning_parts),
-            usage=usage,
-            model=client.config.model,
-            ttft_ms=ttft_ms,
-            thinking_blocks=thinking_blocks,
-            reasoning_details=reasoning_details,
-            responses_output=responses_output,
-        )
+            result.content = rm_unless_text(result.content)
+        return result
 
     async def summarize_text(self, prompt: str) -> str:
         """生成摘要文本（供对话折叠/上下文压缩等内部流程使用）。

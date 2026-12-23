@@ -67,13 +67,14 @@ class TestThreshold:
 
     def test_estimate_tokens_includes_visible_reasoning_once(self) -> None:
         text = "思考步骤" * 1000
-        msg = {"role": "assistant", "content": "答", "reasoning_details": [{"text": text}],
+        msg = {"role": "assistant", "content": "答", "reasoning_content": text, "reasoning_details": [{"text": text}],
                "thinking_blocks": [{"type": "thinking", "thinking": text, "signature": "sig"}]}
         with_both = ContextCompressor.estimate_tokens([msg])
         with_one = ContextCompressor.estimate_tokens([
             {key: value for key, value in msg.items() if key != "thinking_blocks"}
         ])
-        assert with_both == with_one
+        plain = {"role": "assistant", "content": "答", "reasoning_content": text}
+        assert with_both == with_one == ContextCompressor.estimate_tokens([plain])
         assert with_both > 1000
 
     def test_estimate_tokens_includes_encrypted_reasoning(self) -> None:

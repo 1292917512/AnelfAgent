@@ -38,6 +38,9 @@ def _field_digests(params: dict[str, Any]) -> dict[str, Any]:
 def _fingerprint(kwargs: dict[str, Any]) -> dict[str, Any]:
     fields = _field_digests(kwargs)
     body = kwargs.get("extra_body")
+    # 原生回放时 input 由同一对象交给 SDK 合并，避免重复散列整条工具链。
+    if isinstance(body, dict) and "input" in body and body["input"] is kwargs.get("input"):
+        body = {key: value for key, value in body.items() if key != "input"}
     if isinstance(body, dict) and (overrides := _field_digests(body)):
         fields["extra_body"] = overrides
     return fields

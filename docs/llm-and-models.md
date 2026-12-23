@@ -161,10 +161,23 @@ audio_bytes = audio.value
 - base_url 以 `/responses`、`/chat/completions` 结尾时 URL 推断优先于配置（`resolved_chat_protocol`）；
   bridge 的唯一正当用途 = 非 openai 系 api_type 的 Responses 暴露
 
-Responses 返回 `reasoning` item 时，当前执行链保留同一响应的全部原生 `output` item，下一轮调用
-按原序回放，再追加工具结果；这样 `function_call` 的 `id` 与 `call_id` 均维持端点原值。流式路径
-从完成事件的 `output` 取终态项，不使用未完成的增量项。普通 chat_completions 请求在 LLM 边界
-剥离该原生字段；执行链完成后也不写入持久会话历史。
+### 工具调用与交错思考
+
+支持工具和推理的模型在工具轮默认回传本轮原生推理。模型自行决定何时思考、调用工具或直接回答。
+这项适配不增加模型调用，不指定工具，不调整思考档位。服务端可能将历史推理计入后续输入用量。
+
+- Chat Completions 在原 assistant 消息上回传 `reasoning_content`。支持百炼保留开关的端点在有历史推理时
+  自动补充 `preserve_thinking`，显式设置优先。摘要模式用 `encrypted_content` 续推，密文按轮保留。
+  正文中的 `<think>` 文本和展示摘要不能替代原生字段。
+- Responses 对带推理或工具调用的响应按原顺序回放完整 `output`，再追加工具结果。
+  流式调用取完成事件的快照。对返回特殊 ID 的兼容网关，在同一连接上保留原生推理项与调用 ID。
+- 结构化 `reasoning_details` 与带签名的 `thinking_blocks` 沿用原协议，避免重复发送纯文本。
+  Anthropic 手动思考模式在带工具时合并交错思考与缓存请求头，adaptive 模式沿用服务端行为。
+
+执行链内按实际模型、连接与协议核对来源，切换频道不会清空同一任务的工具链。
+切换模型、后台钩子或子代理续跑保留正文和工具回执，剥离原任务专属推理。
+网关明确拒收扩展时，只移除被拒的字段并在当前客户端记录限制。排查时同时核对后续请求与工具结果配对，
+不要仅凭思考面板或最终回答判断回传成功。
 
 ### Responses 网关会话
 
@@ -243,7 +256,7 @@ Jev 自动调节默认关闭，需要至少两个有区别的可用档位。工�
 | 图片载荷解析恢复 | `agent/llm/image_recovery.py` + `agent/mind/execution/model.py` | 多图请求被拒绝时先隔离可确认损坏的内联图，再按需尝试兼容格式和文字证据。发送副本按图片引用标记缺失位置，同次执行中的新图仍可投送，原图和工具回执保留在执行记录中。 |
 | 自适应退避 | `agent/llm/retry.py`（jittered_backoff） | 指数退避 + 抖动 |
 | Retry-After 采信 | `retry.py::parse_retry_after` | litellm RateLimitError 携带 headers；支持秒数/HTTP 日期/毫秒变体。退避取 max(服务端指令, 本地抖动指数)；服务端要求 >60s（`RETRY_AFTER_WAIT_CAP`）视为本轮放弃当前候选转回退链 |
-| 回退候选消息适配 | `llm_manager._messages_for_candidate` | Anthropic 线产生的协议专属字段（缓存断点 + 签名思考块）回退到 OpenAI 兼容端点时全剥（零拷贝快径，无字段原样返回、非破坏副本）；**reasoning_details 是 OpenRouter 风格字段不在剥离列**（DeepSeek 工具轮回放必需） |
+| 回退候选消息适配 | `llm_manager._messages_for_candidate` 和 `reasoning_replay` | 非 Anthropic 候选移除缓存断点和签名思考块。发送时核对推理来源与实际出站协议，不改写原始消息链。 |
 | 内部调用流式空闲超时 | `llm_manager.chat_with_fallback(stream=True)` + `agent/llm/stream_aggregate.py` | 内部辅助调用（折叠/压缩摘要）可切流式通道：**每 chunk 独立空闲超时**（思考/输出增量都算活动），完全静默才判死；deadline 仅在尝试开始前/重试决策时检查。流式失败同样进错误分类/退避/回退链；聚合含 TTFT 与 usage |
 
 ## 用量与观测

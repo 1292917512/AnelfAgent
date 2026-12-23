@@ -1,6 +1,7 @@
 """经真实 LiteLLM 序列化与 HTTP 传输验证模型代理，不访问外部供应商。"""
 import asyncio
 import json
+from typing import Any
 
 import httpx
 import pytest
@@ -14,6 +15,137 @@ def settings(monkeypatch):
     values = {"proxy_enabled": True, "http_proxy": "http://proxy.test:7890"}
     monkeypatch.setattr(ConfigManager, "get", staticmethod(lambda key, default=None: values.get(key, default)))
     return values
+
+
+@pytest.mark.parametrize("mode", ["chat_completions", "responses", "encrypted"])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_tool_reasoning_roundtrip_on_wire(
+    settings: dict, monkeypatch: pytest.MonkeyPatch, mode: str, stream: bool,
+) -> None:
+    """工具轮回传穿过真实 LiteLLM 转换，在 HTTP 层验证内容、配对与来源隔离。"""
+    from agent.context.message_schema import normalize_for_send, preserve_reasoning_fields
+    from agent.llm.stream_aggregate import aggregate_with_idle_timeout
+
+    requests: list[dict[str, Any]] = []
+    encrypted = mode == "encrypted"
+    protocol = "chat_completions" if encrypted else mode
+    ciphertext = "opaque+ab/XY=="
+    text = " A\nB "
+    function = {"name": "lookup", "arguments": "{}"}
+    tool_call = {"id": "call_1", "type": "function", "function": function}
+    native = [
+        {"type": "reasoning", "id": "rs_a0123456-1234-4abc-8123-0123456789ab",
+         "summary": [{"type": "summary_text", "text": text}]},
+        {"type": "function_call", "id": "native_1", "call_id": "call_1", **function},
+    ]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        data: dict[str, Any] = {"id": "resp_1", "model": body["model"], "created": 1}
+        if protocol == "responses":
+            data.update(object="response", created_at=1, status="completed", output=native)
+            frames = [{"type": "response.completed", "sequence_number": 1, "response": data}]
+        else:
+            message: dict[str, Any] = {"role": "assistant", "content": None, "reasoning_content": text, "tool_calls": [tool_call]}
+            if encrypted:
+                message["encrypted_content"] = ciphertext
+            data.update(object="chat.completion", choices=[{"index": 0, "message": message, "finish_reason": "tool_calls"}])
+            frames = [
+                {**data, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                for delta, finish in [
+                    ({"role": "assistant", "reasoning_content": text[:2]}, None),
+                    ({"reasoning_content": text[2:]}, None),
+                    ({"encrypted_content": ciphertext} if encrypted else {}, None),
+                    ({"tool_calls": [{"index": 0, **tool_call}]}, None),
+                    ({}, "tool_calls"),
+                ]
+            ]
+        if not body.get("stream"):
+            return httpx.Response(200, json=data)
+        content = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content + "data: [DONE]\n\n")
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    extra = {"custom": "keep"}
+    if encrypted:
+        extra["thinking_display"] = "summarized"
+    client = LLMClient(LLMClientConfig(
+        model="gpt-5-mini", chat_protocol=protocol, supports_reasoning=True, api_key="test-fixture",
+        base_url="https://reasoning.example.test/v1", extra_body=extra,
+    ))
+    history: list[dict] = [{"role": "user", "content": "查询"}]
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    try:
+        if stream:
+            result = await aggregate_with_idle_timeout(client.chat_stream(history, tools=tools), idle_timeout=10)
+        else:
+            result = await client.chat(history, tools=tools)
+        assistant = {"role": "assistant", "content": result.content, "tool_calls": [result.tool_calls[0].raw]}
+        preserve_reasoning_fields(assistant, result, tools_present=True)
+        assert assistant["_reasoning_origin"]
+        history.extend([assistant, {"role": "tool", "tool_call_id": "call_1", "content": "23"}])
+        await client.chat(normalize_for_send(history), tools=tools)
+        client.update_config(base_url="https://backup.example.test/v1")
+        await client.chat(normalize_for_send(history), tools=tools)
+    finally:
+        await client.close()
+
+    first, second, backup = requests
+    assert bool(first.get("stream")) is stream
+    assert "_reasoning_origin" not in json.dumps(requests)
+    assert second["custom"] == "keep"
+    if protocol == "responses":
+        assert second["input"][1:3] == native
+        assert [x["type"] for x in backup["input"][1:]] == ["function_call", "function_call_output"]
+        assert second["input"][-1]["call_id"] == backup["input"][-1]["call_id"] == "call_1"
+    else:
+        if encrypted:
+            assert second["preserve_thinking"] is True
+            assert second["messages"][1]["encrypted_content"] == ciphertext
+            assert "reasoning_content" not in second["messages"][1]
+        else:
+            assert second["messages"][1]["reasoning_content"] == text
+        assert not {"reasoning_content", "encrypted_content"}.intersection(backup["messages"][1])
+        assert second["messages"][-1] == backup["messages"][-1] == history[-1]
+
+
+async def test_anthropic_signed_thinking_roundtrip(settings: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.context.message_schema import preserve_reasoning_fields
+
+    blocks = [
+        {"type": "thinking", "thinking": "checking", "signature": "signed-block"},
+        {"type": "tool_use", "name": "lookup", "id": "toolu_1", "input": {}},
+    ]
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5",
+            "content": blocks, "stop_reason": "tool_use", "usage": {"input_tokens": 10, "output_tokens": 4},
+        })
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    client = LLMClient(LLMClientConfig(
+        api_type="anthropic", model="claude-sonnet-4-5", chat_protocol="chat_completions",
+        api_key="test-fixture", base_url="https://signed.example.test/v1", max_tokens=4096,
+        supports_reasoning=True, request_params={"thinking": {"type": "enabled", "budget_tokens": 1024}},
+    ))
+    history: list[dict] = [{"role": "user", "content": "查"}]
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    try:
+        result = await client.chat(history, tools=tools)
+        assistant = {"role": "assistant", "content": None, "tool_calls": [result.tool_calls[0].raw]}
+        preserve_reasoning_fields(assistant, result, tools_present=True)
+        history.extend([assistant, {"role": "tool", "tool_call_id": "toolu_1", "content": "23"}])
+        await client.chat(history, tools=tools)
+    finally:
+        await client.close()
+    assert all("interleaved-thinking-2025-05-14" in req.headers.get("anthropic-beta", "") for req in requests)
+    messages = json.loads(requests[1].content)["messages"]
+    assert messages[1]["content"] == blocks
+    assert messages[2]["content"][0]["tool_use_id"] == "toolu_1"
 
 
 @pytest.mark.parametrize("api_type", ["openai", "anthropic"])

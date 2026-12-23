@@ -44,10 +44,14 @@ class TestTranscript:
             {"role": "tool", "tool_call_id": "secret-call", "content": '{"notes":"raw-secret"}',
              "_sensitive_result": True},
         ]
+        messages[0].update(_reasoning_origin="source", reasoning_content="private-thought",
+                           responses_output=[{"type": "function_call", "arguments": "raw-secret"}])
         assert journal.save_transcript({"delegation_id": "sensitive", "messages": messages})
         saved = journal.transcript_path("sensitive").read_text(encoding="utf-8")
         assert "raw-secret" not in saved and "input-secret" not in saved
         assert "_sensitive_result" not in saved
+        assert "_reasoning_origin" not in saved and "private-thought" not in saved
+        assert messages[0]["reasoning_content"] == "private-thought"
         assert messages[1]["content"] == '{"notes":"raw-secret"}'
         assert journal.load_transcript("sensitive") is not None
 

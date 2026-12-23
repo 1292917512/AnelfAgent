@@ -290,7 +290,7 @@ class TestTTFT:
                                       ChatStreamDelta(early_tool_calls=[ToolCall("id", "inspect", "{}")])])
     async def test_keepalive_and_usage_do_not_count_as_first_output(self, monkeypatch, output):
         clock = 10.0
-        monkeypatch.setattr("agent.mind.llm_invoker.time", SimpleNamespace(monotonic=lambda: clock))
+        monkeypatch.setattr("agent.llm.stream_aggregate.time", SimpleNamespace(monotonic=lambda: clock))
 
         async def stream(*args, **kwargs):
             nonlocal clock
