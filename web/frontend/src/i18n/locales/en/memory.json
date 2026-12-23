@@ -482,6 +482,7 @@
     "enhanceCompleted": "Enhancement completed; source evidence preserved",
     "issues": {
       "title": "Sync issues ({{count}})",
+      "openSource": "Review {{source}} in a new tab",
       "memory": "Memory #{{id}}",
       "graph_node": "Graph node #{{id}}",
       "attempts": "Queue #{{id}} · Attempts {{attempts}}",

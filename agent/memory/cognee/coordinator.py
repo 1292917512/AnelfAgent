@@ -13,6 +13,7 @@ from core.async_helper import wait_for_event
 from core.log import log
 
 from ..memory_store import MemoryStore
+from ..note_references import Reference
 from ..projection import projection_dataset
 from ..store.projection_state import ProjectionState
 from .cleanup_policy import CleanupPressure, VersionFootprint
@@ -385,10 +386,18 @@ class CogneeCoordinator:
         for row in rows[:size]:
             reason = issue_reason(row.pop("last_error"))
             revision = str(row.pop("updated_ns"))
+            memory_id = row.pop("memory_id")
+            node_key = row.pop("node_key")
+            reference = ""
+            if memory_id is not None:
+                reference = Reference("memory", (str(memory_id),)).key
+            elif node_key:
+                reference = Reference("entity", (node_key,)).key
             actions = [] if row["status"] == "processing" else ["retry"]
             if actions and row["operation"] == "upsert":
                 actions.append("skip")
-            items.append({**row, "reason": reason, "revision": revision, "actions": actions})
+            items.append({**row, "reason": reason, "revision": revision, "actions": actions,
+                          "reference": reference if Reference.parse(reference) else None})
         return {"items": items, "next_after": items[-1]["queue_id"] if len(rows) > size else None}
 
     async def resolve_issue(self, queue_id: int, revision: str, action: str) -> dict[str, Any]:

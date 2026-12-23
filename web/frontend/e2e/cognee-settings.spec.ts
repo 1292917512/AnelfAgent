@@ -1,14 +1,14 @@
-import { expect } from "@playwright/test";
-import { test } from "./fixtures";
+import AxeBuilder from "@axe-core/playwright";
+import { test, expect } from "./fixtures";
 import type { CogneeSettingField } from "../src/lib/types";
 
 test("Cognee exposes individual failures on demand and confirms only the selected write", async ({ page }, info) => {
   const revision = "1798001000123456789";
   const items = [
     { queue_id: 41, entry_id: 913, entry_kind: "memory", operation: "upsert", reason: "policy",
-      status: "failed", attempts: 1, revision, actions: ["retry", "skip"] },
+      reference: "mem:913", status: "failed", attempts: 1, revision, actions: ["retry", "skip"] },
     { queue_id: 52, entry_id: 20, entry_kind: "graph_node", operation: "delete", reason: "timeout",
-      status: "failed", attempts: 5, revision, actions: ["retry"] },
+      reference: "anelf-ref:entity/topic%3Ablue", status: "failed", attempts: 5, revision, actions: ["retry"] },
   ];
   let reads = 0;
   const writes: unknown[] = [];
@@ -33,6 +33,11 @@ test("Cognee exposes individual failures on demand and confirms only the selecte
   expect(reads).toBe(0);
   await toggle.click();
   await expect(page.getByText(/The model declined/)).toBeVisible();
+  const source = page.getByRole("link", { name: /Review Memory #913/ });
+  await expect(source).toHaveAttribute("href", "/webui/memory?tab=ltm&memory=913");
+  await expect(source).toHaveAttribute("target", "_blank");
+  await expect(page.getByRole("link", { name: /Review Graph node #20/ }))
+    .toHaveAttribute("href", "/webui/memory?tab=ltm&reference=anelf-ref%3Aentity%2Ftopic%253Ablue");
   const skip = page.getByRole("button", { name: "Skip this sync" });
   await expect(skip).toHaveCount(1);
   await skip.scrollIntoViewIfNeeded();
@@ -41,6 +46,7 @@ test("Cognee exposes individual failures on demand and confirms only the selecte
   await skip.click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("queue #41");
+  await expect(dialog.getByRole("link", { name: /Review Memory #913/ })).toBeVisible();
   await dialog.getByRole("button", { name: "Cancel" }).click();
   expect(writes).toHaveLength(0);
   await skip.click();
@@ -50,6 +56,41 @@ test("Cognee exposes individual failures on demand and confirms only the selecte
   await page.getByRole("button", { name: "Retry item" }).click();
   await expect(page.getByText(/Queue #52 is queued again/)).toBeVisible();
   expect(writes).toEqual([{ id: 41, revision, action: "skip" }, { id: 52, revision, action: "retry" }]);
+});
+
+test("Cognee blocks a stale confirmation after another client handles the write", async ({ page }, info) => {
+  await page.addInitScript(() => { localStorage.setItem("i18nextLng", "zh"); localStorage.setItem("theme", "dark"); });
+  if (info.project.name === "mobile") await page.setViewportSize({ width: 360, height: 780 });
+  const item = { queue_id: 41, entry_id: 913, entry_kind: "memory", operation: "upsert", reason: "policy",
+    reference: "mem:913", status: "failed", attempts: 1, revision: "1798001000123456789", actions: ["retry", "skip"] };
+  const writes: unknown[] = [];
+  await page.route("**/api/memory/cognee/status", route => route.fulfill({ json: {
+    availability: { installed: true, enabled: true, ready: true },
+    sync: { enabled: true, running: true, pending: 0, processing: 0, failed: 1, synced: 302 },
+  } }));
+  await page.route("**/api/memory/cognee/issues?*", route => route.fulfill({ json: { items: [item], next_after: null } }));
+  await page.route("**/api/memory/cognee/issues/41", route => {
+    writes.push(route.request().postDataJSON());
+    item.revision = "1798001000123456790";
+    item.attempts++;
+    return route.fulfill({ status: 409, json: { detail: "同步项已变更" } });
+  });
+  await page.goto("/webui/memory?tab=cognee");
+  await page.getByRole("button", { name: "同步异常（1）" }).click();
+  await page.getByRole("button", { name: "跳过本次" }).click();
+  const dialog = page.getByRole("dialog");
+  const confirm = dialog.getByRole("button", { name: "跳过本次" });
+  await confirm.click();
+  await expect(dialog.getByRole("alert")).toContainText("状态已变化");
+  await expect(confirm).toBeDisabled();
+  await expect(dialog.getByRole("link", { name: "在新标签页核对记忆 #913" })).toBeVisible();
+  expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  const axe = await new AxeBuilder({ page }).include('[role="dialog"]').withTags(["wcag2a", "wcag2aa", "wcag21aa"]).analyze();
+  expect(axe.violations.map(v => [v.id, v.nodes.map(n => n.failureSummary)])).toEqual([]);
+  await page.screenshot({ path: info.outputPath("cognee-review-zh.png"), animations: "disabled" });
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await expect(page.getByText("队列 #41 · 已尝试 2 次")).toBeVisible();
+  expect(writes).toEqual([{ action: "skip", revision: "1798001000123456789" }]);
 });
 
 test("Cognee cleanup progress advances without claiming the index is already committed", async ({ page }, info) => {

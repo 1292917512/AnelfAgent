@@ -482,6 +482,7 @@
     "enhanceCompleted": "增强已完成；原始证据保持不变",
     "issues": {
       "title": "同步异常（{{count}}）",
+      "openSource": "在新标签页核对{{source}}",
       "memory": "记忆 #{{id}}",
       "graph_node": "关系节点 #{{id}}",
       "attempts": "队列 #{{id}} · 已尝试 {{attempts}} 次",

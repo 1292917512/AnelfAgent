@@ -228,6 +228,7 @@ export interface CogneeSyncIssue {
   queue_id: number;
   entry_kind: "memory" | "graph_node";
   entry_id: number;
+  reference: string | null;
   operation: "upsert" | "delete";
   status: "pending" | "processing" | "failed";
   attempts: number;

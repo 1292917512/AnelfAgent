@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 from fastapi import FastAPI
+from helpers.graph import add_verified_relation
 
 from agent.memory import cognee_tools
 from agent.memory.cognee import runtime
@@ -16,6 +17,7 @@ from agent.memory.cognee.config import CogneeConfig
 from agent.memory.cognee.coordinator import CogneeCoordinator
 from agent.memory.memory_store import MemoryStore
 from agent.memory.memory_types import MemoryEntry, MemoryType
+from agent.memory.note_references import Reference
 from web.routers.memory import router
 
 _LEGACY = 'CogneePipelineError: Cognee worker 失败: ContentPolicyViolationError: {"code":"cyber_policy","message":"secret"}'
@@ -59,6 +61,7 @@ async def test_web_skip_preserves_source_and_previous_mapping(store: MemoryStore
         page = await client.get("/memory/cognee/issues")
         [item, _] = page.json()["items"]
         assert item["queue_id"] == queue_id and item["reason"] == "policy"
+        assert item["reference"] == f"mem:{entry_id}"
         assert "secret" not in page.text and "revised text" not in page.text
         endpoint = f"/memory/cognee/issues/{queue_id}"
         req = {"revision": item["revision"], "action": "skip"}
@@ -98,6 +101,25 @@ async def test_ai_retry_paginates_and_never_resumes_paused_sync(store: MemorySto
     assert queued["queue_id"] == args[0] and queued["attempts"] == 0
 
 
+async def test_graph_issue_points_to_the_source_without_reading_or_retrying_it(
+    store: MemoryStore, coordinator: CogneeCoordinator,
+):
+    await add_verified_relation(store.graph, "topic:蓝鸢", "部署在", "topic:南京", evidence="internal evidence")
+    batch = await store.claim_cognee_sync_batch(10)
+    for item in batch:
+        await store.fail_cognee_sync(item["queue_id"], _LEGACY, max_retries=1, retry_delay_seconds=0)
+    result = await cognee_tools.cognee_status()
+    issues = json.loads(result)["issues"]["items"]
+    assert len(issues) == 2
+    assert "internal evidence" not in result and "node_key" not in result
+    for issue in issues:
+        ref = Reference.from_input(issue["reference"])
+        assert ref and ref.kind == "entity"
+        node = await store.graph.get_node(ref.parts[0])
+        assert node and node["id"] == issue["entry_id"]
+    assert (await coordinator.status()).failed == 2
+
+
 async def test_retry_and_skip_compete_for_same_backoff(store: MemoryStore, coordinator: CogneeCoordinator):
     await _add(store)
     queue_id = await _reject(store, retries=5)
@@ -119,6 +141,7 @@ async def test_cannot_skip_withdrawal_or_inflight_retry(store: MemoryStore, coor
     queue_id = await _reject(store)
     [item] = (await coordinator.sync_issues())["items"]
     assert item["operation"] == "delete" and item["actions"] == ["retry"]
+    assert item["reference"] is None
     with pytest.raises(ValueError):
         await coordinator.resolve_issue(queue_id, item["revision"], "skip")
     await coordinator.resolve_issue(queue_id, item["revision"], "retry")

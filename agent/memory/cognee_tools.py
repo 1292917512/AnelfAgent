@@ -1,7 +1,7 @@
 """Cognee 的状态、单条同步处置和索引维护工具。
 
-模型可见：状态按需返回失败来源编号、原因类别和可用操作，不含原文或供应商回显。
-Token 影响：每页最多 10 条异常，单条约 70 token，无新增模型调用。
+模型可见：状态按需返回来源编号、只读引用、原因类别和可用操作，不含原文或供应商回显。
+Token 影响：每页最多 10 条异常，典型单条约 80 token，实体引用另受导航长度限制，无新增模型调用。
 缓存影响：仅工具定义固定，异常与处置回执随当次工具结果返回，不写入已缓存的对话前缀。
 """
 
@@ -30,7 +30,8 @@ def _cognee_not_ready() -> str:
     group="memory",
     tags=["core", "heartbeat"],
     source="mind.memory",
-    description="查询 Cognee 状态与同步异常。issues 含来源、版本与可执行操作，按 next_after 翻页。",
+    description="查询 Cognee 状态与同步异常。issues 含来源、版本和可用操作，按 next_after 翻页。"
+    "可用 navigate_memory(reference) 核对来源，查看不会触发重试。",
 )
 async def cognee_status(after: int = 0) -> str:
     """查看 Cognee 可选后端状态。

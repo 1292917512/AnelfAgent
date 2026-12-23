@@ -349,8 +349,11 @@ class CogneeSyncQueue:
         """按稳定编号读出失败与退避中的条目，不读取原文负载。"""
         db = await self._conn.get_db()
         rows = await (await db.execute(
-            "SELECT id AS queue_id,entry_kind,entry_id,operation,status,attempts,updated_ns,last_error "
-            "FROM cognee_sync_queue WHERE id>? AND attempts>0 ORDER BY id LIMIT ?",
+            "SELECT q.id AS queue_id, q.entry_kind, q.entry_id, q.operation, q.status, q.attempts, "
+            "q.updated_ns, q.last_error, m.id AS memory_id, n.node_key FROM cognee_sync_queue q "
+            "LEFT JOIN memories m ON q.entry_kind='memory' AND m.id=q.entry_id "
+            "LEFT JOIN graph_nodes n ON q.entry_kind='graph_node' AND n.id=q.entry_id "
+            "WHERE q.id>? AND q.attempts>0 ORDER BY q.id LIMIT ?",
             (after, limit),
         )).fetchall()
         return [dict(row) for row in rows]

@@ -8,7 +8,7 @@ import { memoryRecordId, memoryReferenceHref, memoryTagHref, noteHref } from "@/
 export function MemorySourceLink({ to, label, children }: { to?: string; label?: string; children: ReactNode }) {
   if (!to) return <>{children}</>;
   return <Link to={to} target="_blank" rel="noreferrer" aria-label={label} title={label}
-    className="text-accent underline-offset-2 hover:underline break-words">
+    className="text-accent underline decoration-accent/60 underline-offset-2 hover:decoration-accent break-words">
     {children}<ArrowUpRight size={12} aria-hidden="true" className="ml-0.5 inline" />
   </Link>;
 }
