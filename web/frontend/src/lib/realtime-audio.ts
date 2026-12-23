@@ -1,41 +1,21 @@
-import captureModule from "./pcm-capture.worklet.ts?worker&url";
+import { AudioInput, type CaptureFrame } from "./audio-input";
 
-export const CAPTURE_RATE = 16000;
-export interface CaptureFrame { frame: ArrayBuffer; level: number }
+export { CAPTURE_RATE, type CaptureFrame } from "./audio-input";
 
 /** 一次通话持有一个采集链和一个播放时钟，重连期间静音并复用设备。 */
 export class RealtimeAudio {
-  private stream?: MediaStream;
-  private capture?: AudioContext;
-  private node?: AudioWorkletNode;
+  private readonly input = new AudioInput();
   private playback?: AudioContext;
   private gain?: GainNode;
   private playTime = 0;
   private volume = 1;
 
-  async start(signal: AbortSignal, receive: (frame: CaptureFrame) => void): Promise<void> {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-    });
-    if (signal.aborted) {
-      stream.getTracks().forEach((track) => track.stop());
-      return;
-    }
-    this.stream = stream;
-    this.enableMic(false);
-    const context = new AudioContext({ sampleRate: CAPTURE_RATE });
-    this.capture = context;
-    await context.audioWorklet.addModule(captureModule);
-    if (signal.aborted) return;
-    const node = new AudioWorkletNode(context, "pcm-capture");
-    this.node = node;
-    node.port.onmessage = (event: MessageEvent<CaptureFrame>) => receive(event.data);
-    context.createMediaStreamSource(stream).connect(node);
-    node.connect(context.destination);
+  start(signal: AbortSignal, receive: (frame: CaptureFrame) => void, onEnded?: () => void): Promise<void> {
+    return this.input.start(signal, receive, { onEnded });
   }
 
   enableMic(enabled: boolean): void {
-    this.stream?.getAudioTracks().forEach((track) => { track.enabled = enabled; });
+    this.input.enable(enabled);
   }
 
   setVolume(volume: number): void {
@@ -49,7 +29,8 @@ export class RealtimeAudio {
     const rate = view.getUint32(4, true);
     if (view.getUint32(0) !== 0x4e454b4f || ![16000, 24000, 48000].includes(rate)) return;
     if (!this.playback) {
-      this.playback = new AudioContext({ sampleRate: rate });
+      // AudioBuffer 自带采样率，由浏览器转换到输出设备的实际频率。
+      this.playback = new AudioContext();
       this.gain = this.playback.createGain();
       this.gain.gain.value = this.volume;
       this.gain.connect(this.playback.destination);
@@ -74,16 +55,7 @@ export class RealtimeAudio {
   }
 
   stop(): void {
-    if (this.node) {
-      this.node.port.onmessage = null;
-      this.node.port.close();
-      this.node.disconnect();
-      this.node = undefined;
-    }
-    this.stream?.getTracks().forEach((track) => track.stop());
-    this.stream = undefined;
-    void this.capture?.close().catch(() => undefined);
-    this.capture = undefined;
+    this.input.stop();
     this.interrupt();
   }
 }

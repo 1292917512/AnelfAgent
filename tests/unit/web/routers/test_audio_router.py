@@ -37,6 +37,120 @@ def client():
         yield test_client
 
 
+class TestCaptureApi:
+    headers = {"content-type": "application/octet-stream"}
+
+    @pytest.mark.parametrize(("source", "keep", "allowed"), [
+        ("shared", True, True), ("microphone", False, True), ("shared", True, False),
+    ])
+    async def test_capture_is_observation_and_only_retained_clips_can_be_replayed(
+        self, client, tmp_path, monkeypatch, _isolate_audio_library, source, keep, allowed,
+    ):
+        import json
+        import wave
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from agent.audio import get_audio_registry, tools
+        from agent.audio.context import AudioStatusProvider
+        from core.audio_frames import encode_audio_frame
+        from core.config import ConfigManager
+
+        store = _isolate_audio_library
+        ConfigManager.set("realtime_keep_recordings", allowed)
+        monkeypatch.setattr("core.path.workspace_root", lambda: str(tmp_path))
+        monkeypatch.setattr("agent.audio.listen.workspace_root", lambda: str(tmp_path))
+        observed = []
+
+        async def transcribe(path, *, source_time):
+            with wave.open(path) as wav:
+                assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (16000, 1, 2)
+                observed.append((Path(path), wav.getnframes(), source_time))
+            return [{"start_ms": 60, "end_ms": 245, "text": "会议材料", "vector": vec(1)}]
+
+        provider = SimpleNamespace(name="offline", transcribe=transcribe)
+        monkeypatch.setattr(get_audio_registry(), "resolve", AsyncMock(return_value=provider))
+        pcm = encode_audio_frame(b"\x01\x02" * 960, 16000) * 4 + encode_audio_frame(b"\x03\x04" * 80, 16000)
+        res = client.post("/api/audio/capture", params={"source": source, "started_ms": 1000, "keep": keep},
+                          content=pcm, headers=self.headers)
+        assert res.status_code == 200, res.text
+        result = res.json()
+        segment_id, = result["ids"]
+        assert result["duration_ms"] == 245 and result["retained"] is (keep and allowed)
+        assert not observed[0][0].exists() and observed[0][1:] == (3920, "1000")
+        context = await AudioStatusProvider().provide("test")
+        assert f"segment_id={segment_id}" in context.content and "会议材料" not in context.content
+        assert ("voice_listen" in context.content) is result["retained"]
+        inspected = json.loads(await tools.segment_context(segment_id))
+        assert "观察素材" in inspected["source"] and inspected["segment"]["device_source"] == "browser_" + source
+        assert inspected["segment"]["speaker_id"] is None
+        assert inspected["segment"]["ts_ns"] == 1060 * 1_000_000
+        assert inspected["segment"]["transcript"] == "会议材料"
+        replay = json.loads(await tools.voice_listen(segment_id, apply=True))
+        if result["retained"]:
+            assert replay["fresh_text"] == "会议材料" and not replay["applied"]
+            assert observed[-1][1:] == (2960, "1060")
+            assert Path(replay["clip_path"]).is_file() and replay["speaker_fresh"] is None
+            original = Path(inspected["segment"]["recording_path"])
+            assert original.parent == Path(replay["clip_path"]).parent
+            original.unlink()
+            assert (json.loads(await tools.voice_listen(segment_id)))["cause"] == "state"
+        else:
+            assert replay["cause"] == "state" and len(observed) == 1
+        assert (await store.stats())["speakers"] == 0
+        assert len(await store.list_recording_paths()) == int(result["retained"])
+
+    def test_bad_frames_and_silence_do_not_reach_provider(self, client, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        from agent.audio import get_audio_service
+        from core.audio_frames import encode_audio_frame
+        from services.audio import MAX_CAPTURE_BYTES
+
+        transcribe = AsyncMock()
+        monkeypatch.setattr(get_audio_service(), "transcribe", transcribe)
+        url = "/api/audio/capture?source=shared"
+        silence = encode_audio_frame(bytes(1920), 16000) * 4
+        wrong_rate = encode_audio_frame(bytes(1920), 24000) * 4
+        for payload, status in [(silence[:100], 422), (wrong_rate, 422), (silence[:-1], 422),
+                                (bytes(MAX_CAPTURE_BYTES + 1), 413), (bytes(6000), 422)]:
+            assert client.post(url, headers=self.headers, content=payload).status_code == status
+        assert client.post(url, content=silence).status_code == 415
+        assert client.post("/api/audio/capture?source=user", headers=self.headers, content=silence).status_code == 422
+        assert client.post(url, headers=self.headers, content=silence).json()["segments"] == 0
+        transcribe.assert_not_called()
+
+    @pytest.mark.parametrize("step", ["provider", "manifest"])
+    async def test_capture_failure_has_no_recording_or_partial_transcript(
+        self, client, tmp_path, monkeypatch, _isolate_audio_library, step,
+    ):
+        from unittest.mock import AsyncMock
+
+        from agent.audio import get_audio_service
+        from core.audio_frames import encode_audio_frame
+        from core.config import ConfigManager
+
+        ConfigManager.set("realtime_keep_recordings", True)
+        monkeypatch.setattr("core.path.workspace_root", lambda: str(tmp_path))
+        store = _isolate_audio_library
+        failure = RuntimeError("private diagnostic text")
+        transcribe = AsyncMock(return_value=[
+            {"start_ms": 0, "end_ms": 85, "text": "第一条"}, {"start_ms": 85, "end_ms": 170, "text": "第二条"},
+        ])
+        if step == "provider":
+            transcribe.side_effect = failure
+        else:
+            monkeypatch.setattr(store, "mark_recording", AsyncMock(side_effect=failure))
+        monkeypatch.setattr(get_audio_service(), "transcribe", transcribe)
+        response = client.post("/api/audio/capture?source=microphone&keep=true", headers=self.headers,
+                               content=encode_audio_frame(b"\x01\x02" * 960, 16000) * 3)
+        assert response.status_code == 500 and str(failure) not in response.text
+        assert not list(tmp_path.rglob("*.wav"))
+        assert not await store.list_recording_paths()
+        assert (await store.list_segments())["total"] == 0
+
+
 class TestSpeakerApi:
     async def test_crud_flow(self, client: TestClient) -> None:
         # 注册走 AI 工具同路径（matcher.enroll_samples；向量直传 HTTP 端点已裁撤）

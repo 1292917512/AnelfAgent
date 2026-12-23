@@ -57,6 +57,7 @@ export class RealtimeVoiceClient {
   private active = false;
   private mode: CallMode;
   private pttPressed = false;
+  private congested = false;
 
   constructor(
     private cb: RealtimeVoiceCallbacks,
@@ -80,8 +81,22 @@ export class RealtimeVoiceClient {
     try {
       await this.audio.start(call.signal, ({ frame, level }) => {
         if (!this.shouldSendAudio() || this.socket?.readyState !== WebSocket.OPEN) return;
+        // 不让过期语音跟在新一轮输入后到达。队列恢复后只发送新帧。
+        const queued = this.socket.bufferedAmount;
+        if (queued > CAPTURE_RATE * 2) {
+          if (!this.congested) this.cb.onError?.(i18n.t("call.slowUpload", { ns: "chat" }), "info");
+          this.congested = true;
+          return;
+        }
+        if (this.congested && queued > CAPTURE_RATE / 2) return;
+        this.congested = false;
         this.socket.send(frame);
         this.cb.onLevel?.(level);
+      }, () => {
+        if (this.call !== call) return;
+        this.stop();
+        this.cb.onError?.(i18n.t("call.micEnded", { ns: "chat" }));
+        this.cb.onClose?.();
       });
       if (!call.signal.aborted) await this.connect(call.signal);
     } catch (error) {
@@ -142,6 +157,7 @@ export class RealtimeVoiceClient {
     }
     if (signal.aborted) return;
     this.active = true;
+    this.congested = false;
     ws.onmessage = (event) => {
       if (ws !== this.socket) return;
       if (event.data instanceof ArrayBuffer) {

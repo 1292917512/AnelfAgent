@@ -16,7 +16,8 @@ class TestAudioStatusProvider:
         import time
 
         store = get_audio_store()
-        latest = await store.add_segment(transcript="不要直接注入文本", ts_ns=time.time_ns(), end_ms=1820)
+        latest = await store.add_segment(transcript="不要直接注入文本", ts_ns=time.time_ns(), end_ms=1820,
+                                         recording_path="/recording")
         older = await store.add_segment(transcript="迟到数据", ts_ns=time.time_ns() - 90_000_000_000)
         provider = AudioStatusProvider()
         snap = await provider.provide("test")
@@ -26,6 +27,7 @@ class TestAudioStatusProvider:
         await store.mark_read([latest])
         snap = await provider.provide("test")
         assert snap and f"segment_id={older}" in snap.content
+        assert "voice_listen" not in snap.content and "speaker_update" not in snap.content
         await store.mark_read([older])
         assert await provider.provide("test") is None
 

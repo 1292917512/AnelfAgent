@@ -41,7 +41,7 @@ export function RecordingsPanel() {
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Badge variant={recording.status === "done" ? "ok" : recording.status === "error" ? "danger" : "neutral"}>{t("recordings.status." + recording.status, { defaultValue: recording.status })}</Badge>
           <span className="flex-1 text-xs text-muted">{t("recordings.meta", { files: recording.file_count, segments: recording.segments })}</span>
-          <InlineContributions slot="audio.recording.actions" componentProps={{ path: recording.path }} />
+          <InlineContributions slot="audio.recording.actions" componentProps={{ path: recording.path, kind: recording.kind }} />
           <Button size="sm" variant="ghost" className="text-danger" onClick={() => { remove.reset(); setTarget(recording.path); }}>{t("recordings.delete")}</Button>
         </div>
         {recording.error && <p className="mt-2 break-words text-xs text-danger">{recording.error}</p>}

@@ -32,7 +32,7 @@ export function ContributionContent({ entry, componentProps, fallback, pending }
     content = <Content payload={componentProps.payload} />;
   } else if (entry.slot === "audio.recording.actions" && "path" in componentProps) {
     const Content = entry.Component;
-    content = <Content path={componentProps.path} />;
+    content = <Content path={componentProps.path} kind={componentProps.kind} />;
   } else if (entry.slot !== "chat.message" && entry.slot !== "audio.recording.actions" && entry.slot !== "activity.tool" && entry.slot !== "activity.summary.actions" && entry.slot !== "credentials.editor") {
     const Content = entry.Component;
     content = <Content />;

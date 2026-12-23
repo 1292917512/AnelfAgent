@@ -27,6 +27,18 @@ audiosync/dashscope 实体时按需阅读；实时通话链路见[实时语音�
   sound_config 配置工具 core；voice_to_text 统一进核心 ASR 链（内部 ModelsAsrProvider 桥接 asr
   模型链）。能力路由框架见[能力路由分册](vision-and-capabilities.md)
 
+## 观察与回听
+
+浏览器提交的麦克风和共享播放音频分别标记为 `browser_microphone` 和 `browser_shared`。
+它们经配置的 ASR 服务转写，作为观察素材入库。入库和回听均跳过声纹匹配与建档。
+没有声纹的批次共用一次分词调度和一次 SQL 写入。动态上下文只提示最新未读片段的编号、
+来源、时间和时长。Anelf 可用 `segment_context` 取得原文及相邻片段，`radius` 为每侧 1 至 12 条。
+同录制与前后十分钟的其他音源分开返回，邻段截短后仍可按编号读取原文。
+
+已留存的片段可用 `voice_listen` 回听。通话和浏览器采集只从本机原音读取，回听切片与原音
+同日到期。到期清理在下次留存时触发，`realtime_recording_retention_days=0` 关闭自动清理。
+原音到期不会删除转写。音源同步组件的消失检测和重建只管理文件及文件夹镜像。
+
 ## 声纹体系（一人一档案 + 信道感知）
 
 工业界主流方案（多段注册 → 聚合鲁棒表示 → 信道补偿 → 低学习率动态更新）：

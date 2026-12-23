@@ -39,6 +39,7 @@ import numpy as np
 from core.config import get_config, get_config_float
 from core.log import log
 
+from .schemas import IngestPayload, SegmentIn
 from .vectors import blend, cosine, sample_weight, unit_rows
 
 _LOG_TAG = "音频"
@@ -453,10 +454,11 @@ class AudioStore:
         row = await cursor.fetchone()
         return self._row_to_recording(row) if row else None
 
-    async def list_recording_paths(self) -> List[str]:
-        """全部已登记录制单元路径（镜像删除判定的差集来源）。"""
+    async def list_recording_paths(self, *, kinds: tuple[str, ...] = ()) -> List[str]:
+        """按来源种类列出登记路径。空元组表示全部。"""
         db = await self._get_db()
-        cursor = await db.execute("SELECT path FROM recordings")
+        where = " WHERE kind IN (" + ",".join("?" for _ in kinds) + ")" if kinds else ""
+        cursor = await db.execute("SELECT path FROM recordings" + where, kinds)
         return [r["path"] for r in await cursor.fetchall()]
 
     async def mark_recording(
@@ -470,18 +472,21 @@ class AudioStore:
         status: str = "done",
         error: str = "",
         segments: int = 0,
+        files: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
-        """登记/更新录制单元处理结果。status: done | no_speech | error。"""
+        """登记录制结果。提供文件清单时一起写入，省略则保留原清单。"""
         db = await self._get_db()
+        manifest = json.dumps(files, ensure_ascii=False) if files is not None else None
         await db.execute(
             "INSERT INTO recordings(path, kind, fingerprint, started_ns, file_count, "
-            "status, error, segments, synced_ns) VALUES(?,?,?,?,?,?,?,?,?) "
+            "status, error, segments, synced_ns, files_json) VALUES(?,?,?,?,?,?,?,?,?,coalesce(?,'[]')) "
             "ON CONFLICT(path) DO UPDATE SET kind=excluded.kind, "
             "fingerprint=excluded.fingerprint, started_ns=excluded.started_ns, "
             "file_count=excluded.file_count, status=excluded.status, "
-            "error=excluded.error, segments=excluded.segments, synced_ns=excluded.synced_ns",
+            "error=excluded.error, segments=excluded.segments, synced_ns=excluded.synced_ns, "
+            "files_json=coalesce(?,recordings.files_json)",
             (path, kind, fingerprint, started_ns, file_count,
-             status, error, segments, time.time_ns()))
+             status, error, segments, time.time_ns(), manifest, manifest))
         await db.commit()
 
     async def set_recording_files(self, path: str, files: List[Dict[str, Any]]) -> None:
@@ -1084,6 +1089,34 @@ class AudioStore:
         "FROM audio_segments seg LEFT JOIN speakers spk ON spk.id=seg.speaker_id"
     )
 
+    async def add_transcripts(
+        self, payload: IngestPayload, segments: List[SegmentIn], base_ns: int,
+    ) -> List[int]:
+        """无声纹的转写共用一次分词调度和单条写入，避免同一段录音只入库一半。"""
+        if not segments:
+            return []
+
+        def prepare() -> str:
+            from agent.memory.store.tokenizer import tokenize_for_index
+            return json.dumps([
+                [s.start_ms, s.end_ms, s.part_start_ms, s.text, tokenize_for_index(s.text), s.timestamp_ns(base_ns)]
+                for s in segments
+            ], ensure_ascii=False)
+
+        rows = await asyncio.to_thread(prepare)
+        db = await self._get_db()
+        inserted = await db.execute_fetchall(
+            "INSERT INTO audio_segments(recording_path, source_file, device_source, start_ms, end_ms, "
+            "part_start_ms, transcript, transcript_tokens, ts_ns, created_at) "
+            "SELECT ?, ?, ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), "
+            "json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), "
+            "json_extract(value,'$[5]'), ? FROM json_each(?) ORDER BY key RETURNING id",
+            (payload.recording_path, payload.source_file, payload.device_source, time.time(), rows))
+        ids = sorted(int(row["id"]) for row in inserted)
+        await db.commit()
+        self._mark_dirty()
+        return ids
+
     async def add_segment(
         self,
         *,
@@ -1346,6 +1379,41 @@ class AudioStore:
             self._mark_dirty()
             return True
         return False
+
+    async def surrounding_segments(
+        self, segment: Dict[str, Any], *, same_recording: bool, radius: int,
+    ) -> List[Dict[str, Any]]:
+        """以时间与编号定位两侧相邻片段，同源上下文和跨来源的十分钟窗口互斥。"""
+        path = segment["recording_path"]
+        if same_recording and not path:
+            return []
+        ts = int(segment["ts_ns"])
+        db = await self._get_db()
+        filters, values = [], []
+        if path:
+            filters.append("s.recording_path=?" if same_recording else "s.recording_path<>?")
+            values.append(path)
+        if not same_recording:
+            window = 600 * 1_000_000_000
+            filters.append("s.ts_ns BETWEEN ? AND ?")
+            values.extend((ts - window, ts + window))
+        items: List[Dict[str, Any]] = []
+        for relation, direction in (("<", "DESC"), (">", "ASC")):
+            cursor = await db.execute(
+                "SELECT s.id, s.ts_ns, s.device_source, s.speaker_id, p.name AS speaker_name, "
+                "substr(s.transcript,1,241) AS transcript FROM audio_segments s "
+                "LEFT JOIN speakers p ON p.id=s.speaker_id WHERE " + " AND ".join(filters)
+                + f" AND (s.ts_ns,s.id) {relation} (?,?) "
+                f"ORDER BY s.ts_ns {direction}, s.id {direction} LIMIT ?",
+                (*values, ts, segment["id"], radius))
+            for row in await cursor.fetchall():
+                item = {k: row[k] for k in row.keys() if row[k] not in (None, "")}
+                if len(item.get("transcript", "")) > 240:
+                    item["transcript"] = item["transcript"][:240] + "…"
+                items.append(item)
+            if relation == "<":
+                items.reverse()
+        return items
 
     async def list_segments(
         self,
@@ -1673,7 +1741,7 @@ class AudioStore:
             "SELECT COUNT(*) AS c FROM speakers WHERE archived=0 AND status='pending'")
         pending = int(_scalar(await cursor.fetchone(), "c"))
         cursor = await db.execute(
-            "SELECT id, ts_ns, start_ms, end_ms, "
+            "SELECT id, ts_ns, start_ms, end_ms, device_source, recording_path, "
             "(SELECT COUNT(*) FROM audio_segments WHERE read=0) AS unread "
             "FROM audio_segments WHERE read=0 ORDER BY ts_ns DESC, id DESC LIMIT 1")
         latest = await cursor.fetchone()
@@ -1683,6 +1751,7 @@ class AudioStore:
             "unread_count": int(latest["unread"]) if latest else 0,
             "latest_unread": {
                 "id": int(latest["id"]), "ts_ns": int(latest["ts_ns"]),
+                "device_source": latest["device_source"], "has_recording": bool(latest["recording_path"]),
                 "duration_ms": max(0, latest["end_ms"] - latest["start_ms"]),
             } if latest else None,
         }

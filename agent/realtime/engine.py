@@ -1048,12 +1048,10 @@ class RealtimeEngine:
                     store = get_audio_store()
                     await store.mark_recording(
                         recording_path, kind="realtime", file_count=1,
-                        status="done", segments=len(segments))
-                    await store.set_recording_files(
-                        recording_path,
-                        [{"path": recording_path, "duration_s": duration_s}])
-            except Exception:
-                pass
+                        status="done", segments=len(segments),
+                        files=[{"path": recording_path, "duration_s": duration_s}])
+            except Exception as exc:
+                log(f"通话片段或回听清单入库失败: {type(exc).__name__}", "WARNING", tag=_LOG_TAG)
 
     # ------------------------------------------------------------------
     # 回复增量 → TTS（event_bus 监听，全局一次挂接）

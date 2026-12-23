@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button, ConfirmDialog, toast } from "@/components/ui";
 import { audiosyncApi } from "./api";
-export default function RebuildRecording({ path }: { path: string }) {
+export default function RebuildRecording({ path, kind }: { path: string; kind?: string }) {
   const { t } = useTranslation("audiosync");
   const queryClient = useQueryClient();
   const [rebuildTarget, setRebuildTarget] = useState<string | null>(null);
@@ -28,6 +28,7 @@ export default function RebuildRecording({ path }: { path: string }) {
     },
   });
 
+  if (kind && kind !== "file" && kind !== "folder") return null;
   return <>
     <Button size="sm" variant="secondary" className="shrink-0" disabled={rebuildMut.isPending} onClick={() => setRebuildTarget(path)}>{t("recordings.rebuild")}</Button>
       <ConfirmDialog

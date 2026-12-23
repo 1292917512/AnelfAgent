@@ -31,6 +31,12 @@ class SegmentIn(BaseModel):
     part_start_ms: int = Field(
         default=0, ge=0, description="本批在整体合并音频中的起点（源音源回听定位用）")
 
+    def timestamp_ns(self, base_ns: int) -> int:
+        """录音绝对时间优先，其余用本批基准叠加段内偏移。"""
+        if self.abs_start_ms is not None:
+            return self.abs_start_ms * 1_000_000
+        return base_ns + self.start_ms * 1_000_000
+
 
 class IngestPayload(BaseModel):
     """一次音频处理结果的推送载荷。"""

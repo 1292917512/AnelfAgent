@@ -7,7 +7,8 @@
       → 短段策略（时长 < audio_min_segment_ms 的段声纹不可靠：
           只做转写留存（speaker=NULL），不匹配不建档；attach 模式
           挂到同录制前一段的说话人）
-      → 逐段 matcher.identify（已知人命中回写 + 样本累积/锚折叠
+      → 无声纹整批转写一次写入，不做身份推断
+      → 含声纹时逐段 matcher.identify（已知人命中回写 + 样本累积/锚折叠
           / 新人建临时档案）
       → store.add_segment（未读收件箱 +1）
       → wake_embedding_worker（后台回填转写文本向量）
@@ -23,8 +24,8 @@ from core.config import get_config_bool, get_config_int
 from core.log import log
 
 from . import matcher
-from .channels import normalize_channel
-from .schemas import IngestPayload, IngestResult, IngestResultItem
+from .channels import CAPTURE_SOURCES, normalize_channel
+from .schemas import IngestPayload, IngestResult, IngestResultItem, SegmentIn
 from .store import AudioStore, get_audio_store
 
 _LOG_TAG = "音频"
@@ -65,17 +66,34 @@ async def ingest_payload(
     store = store or get_audio_store()
     base_ts_ns = int(payload.ts * 1_000_000_000) if payload.ts else time.time_ns()
     skip_noise = get_config_bool("audio_skip_noise_segments", True)
+    segments = [s for s in payload.segments if not skip_noise or not is_noise_text(s.text)]
+    skipped = len(payload.segments) - len(segments)
+    if not segments:
+        return IngestResult(ingested=0, skipped=skipped, results=[])
+    if payload.device_source in CAPTURE_SOURCES or not any(s.vector for s in segments):
+        ids = await store.add_transcripts(payload, segments, base_ts_ns)
+        results = [IngestResultItem(
+            segment_id=sid, speaker_id=None, speaker_key="", speaker_name="", similarity=0, is_new_speaker=False,
+        ) for sid in ids]
+    else:
+        results = await _identify_segments(store, payload, segments, base_ts_ns)
+    try:
+        from agent.memory.embedding import wake_embedding_worker
+        wake_embedding_worker()
+    except Exception as exc:
+        log(f"embedding worker 唤醒失败: {exc}", "DEBUG", tag=_LOG_TAG)
+    return IngestResult(ingested=len(results), skipped=skipped, results=results)
+
+
+async def _identify_segments(
+    store: AudioStore, payload: IngestPayload, segments: List[SegmentIn], base_ts_ns: int,
+) -> List[IngestResultItem]:
+    """有声纹时按原顺序更新身份和锚，短段可沿用同录制的相邻身份。"""
     min_ms = _min_segment_ms()
     channel = normalize_channel(payload.device_source)
 
     results: List[IngestResultItem] = []
-    skipped = 0
-    for seg in payload.segments:
-        # 噪音段：纯标点/空白 → 整体跳过（不建档不计片段）
-        if skip_noise and is_noise_text(seg.text):
-            skipped += 1
-            continue
-
+    for seg in segments:
         speaker_id: Optional[int] = None
         speaker_key = ""
         speaker_name = ""
@@ -97,8 +115,6 @@ async def ingest_payload(
             is_new = bool(identified["is_new"])
             sample_added = bool(identified.get("sample_added"))
 
-        segment_ts_ns = (seg.abs_start_ms * 1_000_000) if seg.abs_start_ms is not None \
-            else base_ts_ns + seg.start_ms * 1_000_000
         segment_id = await store.add_segment(
             recording_path=payload.recording_path,
             source_file=payload.source_file,
@@ -110,7 +126,7 @@ async def ingest_payload(
             is_new_speaker=is_new,
             similarity=similarity,
             transcript=seg.text,
-            ts_ns=segment_ts_ns,
+            ts_ns=seg.timestamp_ns(base_ts_ns),
         )
         if speaker_id is not None and sample_added:
             # 样本挂接片段：录制删除时级联清理声纹样本（仅本次新增的样本，
@@ -150,11 +166,4 @@ async def ingest_payload(
                         item.speaker_name = str(target_speaker["name"])
                     last_known = target
 
-    if results:
-        try:
-            from agent.memory.embedding import wake_embedding_worker
-            wake_embedding_worker()
-        except Exception as exc:
-            log(f"embedding worker 唤醒失败: {exc}", "DEBUG", tag=_LOG_TAG)
-
-    return IngestResult(ingested=len(results), skipped=skipped, results=results)
+    return results

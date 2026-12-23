@@ -393,6 +393,25 @@ class TestRebuild:
 
 
 class TestPreview:
+    async def test_only_mirrored_recordings_participate_in_sync_and_rebuild(
+        self, store: AudioStore, watch_dir, mock_pipeline,
+    ) -> None:
+        paths = [str(watch_dir / "call.wav"), str(watch_dir / "capture.wav")]
+        _write(paths[0])
+        for path, kind in zip(paths, ("realtime", "capture"), strict=True):
+            await store.mark_recording(path, kind=kind)
+            await store.add_segment(recording_path=path, transcript="保留")
+        watcher = AudioSyncWatcher()
+        report = await watcher.preview()
+        assert report["synced"] == {} and report["pending"] == []
+        scan = await watcher.sync_now()
+        assert scan["deleted"] == scan["new"] == 0
+        rebuilt = await watcher.rebuild(paths)
+        assert [r["outcome"] for r in rebuilt["results"]] == ["excluded", "excluded"]
+        assert set(await store.list_recording_paths()) == set(paths)
+        assert (await store.stats())["segments"] == 2
+        assert not mock_pipeline["transcribe"]
+
     async def test_pending_diff(
         self, store: AudioStore, watch_dir, mock_pipeline,
     ) -> None:

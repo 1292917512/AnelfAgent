@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Tuple
 
 from core.log import log
@@ -20,6 +21,12 @@ _LOG_TAG = "音频"
 SourceFetcher = Callable[[str], Awaitable[Tuple[str, bool]]]
 
 _FETCHERS: List[Dict[str, Any]] = []
+
+
+def live_recordings_dir() -> Path:
+    """本机留存的通话、浏览器原音和回听切片共享同一按日清理范围。"""
+    from core.path import workspace_root
+    return Path(workspace_root()) / "uploads" / "realtime"
 
 
 def register_source_fetcher(name: str, fetcher: SourceFetcher, priority: int = 50) -> None:

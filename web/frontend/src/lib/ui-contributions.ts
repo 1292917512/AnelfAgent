@@ -16,7 +16,7 @@ export interface UiSlotProps {
   "system.restart": Record<string, never>;
   "audio.overview.cards": Record<string, never>;
   "audio.identify.after": Record<string, never>;
-  "audio.recording.actions": { path: string };
+  "audio.recording.actions": { path: string; kind?: string };
   "chat.message": { payload: JsonObject };
   "activity.tool": { entry: Extract<ActivityEntry, { kind: "tool" }>; view: "summary" | "detail"; fallback: ReactNode };
   "activity.summary.actions": { run: ActivityRun; runs: readonly ActivityRun[]; onReveal: (id: string) => void };

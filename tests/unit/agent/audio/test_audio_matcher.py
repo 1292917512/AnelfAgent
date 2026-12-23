@@ -202,6 +202,33 @@ class TestConfirmAndMerge:
 
 
 class TestIngest:
+    async def test_transcript_batch_preserves_order_time_and_atomicity(self, store: AudioStore) -> None:
+        import sqlite3
+
+        payload = IngestPayload(
+            device_source="browser_shared", ts=500, source_file="a.wav",
+            segments=[
+                SegmentIn(text="开会", start_ms=500, end_ms=2600, part_start_ms=500, vector=vec(1)),
+                SegmentIn(text="。"),
+                SegmentIn(text="资料", abs_start_ms=11000, start_ms=2700, end_ms=3500),
+            ],
+        )
+        db = await store._get_db()
+        await db.execute("CREATE TRIGGER break_batch BEFORE INSERT ON audio_segments "
+                         "WHEN new.transcript='资料' BEGIN SELECT RAISE(ABORT, 'reject'); END")
+        with pytest.raises(sqlite3.IntegrityError, match="reject"):
+            await ingest_payload(payload, store=store)
+        assert (await store.list_segments())["total"] == 0
+        await db.execute("DROP TRIGGER break_batch")
+        result = await ingest_payload(payload, store=store)
+        assert (result.ingested, result.skipped) == (2, 1)
+        one, two = [await store.get_segment(item.segment_id) for item in result.results]
+        assert one and two and one["speaker_id"] is None and two["speaker_id"] is None
+        assert (one["transcript"], one["part_start_ms"], one["ts_ns"]) == ("开会", 500, 500_500_000_000)
+        assert (two["transcript"], two["ts_ns"]) == ("资料", 11_000_000_000)
+        assert len(await store.search_segments("开会")) == 1
+        assert (await store.stats())["speakers"] == 0
+
     async def test_ingest_known_and_new(self, store: AudioStore) -> None:
         s = await matcher.enroll(store, "张三", vec(0))
         payload = IngestPayload(

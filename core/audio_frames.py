@@ -22,10 +22,11 @@ AUDIO_FRAME_MAGIC = b"NEKO"  # 协议魔数（与前端客户端约定，不可�
 # 采样率白名单（Hz）：16k 覆盖 ASR 采集，24k/48k 覆盖高质量采集与播放链路
 ALLOWED_SAMPLE_RATES = frozenset({16000, 24000, 48000})
 
-# 单帧时长上限（毫秒）：采集端契约是 10-30ms 帧，120ms 留 4x 余量做漂移门
+# 单帧时长上限（毫秒），Web 采集端按 60ms 分帧。
 MAX_FRAME_DURATION_MS = 120
 
 _HEADER = struct.Struct("<4sI")
+AUDIO_FRAME_HEADER_SIZE = _HEADER.size
 
 
 class AudioFrameError(ValueError):

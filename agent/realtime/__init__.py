@@ -95,12 +95,12 @@ register_configs_safe({
             "default": 0.8, "min": 0.5, "max": 1.0, "advanced": True,
         },
         "realtime_keep_recordings": {
-            "description": "是否留存轮次录音（workspace/uploads/realtime/ 按日分目录；"
-                           "留存后实时片段在音源库可回听/订正/重转写）",
+            "description": "允许留存通话录音和用户选择保留的浏览器采集原音，供回听和订正。"
+                           "保存在 workspace/uploads/realtime/ 的日期目录中",
             "default": True,
         },
         "realtime_recording_retention_days": {
-            "description": "轮次录音保留天数（到期随下次留存惰性清理，0 = 不清理）",
+            "description": "通话与浏览器采集原音保留天数（到期随下次留存清理，0 = 不清理）",
             "default": 7, "unit": "天", "min": 0, "max": 365, "advanced": True,
         },
         "realtime_context_inject": {

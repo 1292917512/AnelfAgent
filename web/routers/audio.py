@@ -6,14 +6,17 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
-from fastapi import APIRouter, Body, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel
 
+from core.log import log
 from services.audio import (
+    MAX_CAPTURE_BYTES,
     AudioNotConfigured,
     AudioServiceFacade,
+    CaptureError,
     ConfirmRequest,
     MarkReadRequest,
     MergeRequest,
@@ -113,6 +116,32 @@ async def analyze(req: AnalyzeRequest) -> Dict[str, Any]:
         raise HTTPException(404, str(exc)) from exc
     except AudioNotConfigured as exc:
         raise HTTPException(503, str(exc)) from exc
+
+
+@router.post("/capture")
+async def capture(
+    request: Request, source: Literal["microphone", "shared"],
+    started_ms: int = Query(default=0, ge=0), keep: bool = False,
+) -> Dict[str, Any]:
+    """提交 16 kHz 单声道采集帧，最长一分钟，原音留存须明确开启。"""
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/octet-stream":
+        raise HTTPException(415, "需要二进制音频帧")
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MAX_CAPTURE_BYTES:
+            raise HTTPException(413, "录音超过一分钟上限")
+        data.extend(chunk)
+    try:
+        return await _audio.capture(bytes(data), source=source, started_ms=started_ms, keep=keep)
+    except CaptureError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except AudioNotConfigured as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(504, "录音转写超时") from exc
+    except Exception as exc:
+        log(f"处理浏览器录音失败: {type(exc).__name__}", "ERROR", tag="音频")
+        raise HTTPException(500, "处理录音失败，请检查识别服务和音频库状态") from exc
 
 
 # ── 声纹身份（说话人） ────────────────────────────────────────────

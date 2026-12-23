@@ -6,18 +6,24 @@
 - 沿清单累计时长找到覆盖该区间的源文件（经 source_fetch 统一取回：
   本地直读 / 组件远程下载），单文件直切、跨文件先并后切，
   得到与入库时完全一致的音频切片
+
+模型回听时看到转写对比和切片路径，浏览器观察到的声音保留来源且不推断身份。
+Token 只在回听结果中增加来源，省去观察素材的声纹候选。
+缓存仅涉及工具结果，不改稳定前缀。
 """
 
 from __future__ import annotations
 
 import os
 import tempfile
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from core.log import log
 from core.path import workspace_root
 
 from . import ffmpeg, matcher, source_fetch
+from .channels import CAPTURE_SOURCES, normalize_channel
 from .providers import KIND_ASR, get_audio_registry
 from .service import get_audio_service
 from .store import AudioStore
@@ -58,6 +64,7 @@ def _overlapping_files(
 
 async def build_clip(
     segment: Dict[str, Any], manifest: List[Dict[str, Any]],
+    *, local_only: bool = False,
 ) -> Tuple[str, List[str]]:
     """构建片段音频切片。返回 (clip_wav_path, 待清理临时文件列表)。
 
@@ -77,10 +84,15 @@ async def build_clip(
     try:
         fetched: List[Dict[str, Any]] = []
         for item in overlapping:
-            try:
-                local, is_temp = await source_fetch.fetch_source(item["path"])
-            except FileNotFoundError as exc:
-                raise ListenError(str(exc)) from exc
+            if local_only:
+                local, is_temp = item["path"], False
+                if not os.path.isfile(local):
+                    raise ListenError("此录音原音已过期或文件已移除")
+            else:
+                try:
+                    local, is_temp = await source_fetch.fetch_source(item["path"])
+                except FileNotFoundError as exc:
+                    raise ListenError(str(exc)) from exc
             if is_temp:
                 temps.append(local)
             fetched.append({**item, "local": local})
@@ -88,7 +100,8 @@ async def build_clip(
         first = fetched[0]
         clip_start = start_s - float(first["file_offset_s"])
         clip_end = end_s - float(first["file_offset_s"])
-        fd, clip_path = tempfile.mkstemp(prefix="audio_clip_", suffix=".wav")
+        folder = Path(first["local"]).parent if local_only else _clips_dir()
+        fd, clip_path = tempfile.mkstemp(prefix="audio_clip_", suffix=".wav", dir=folder)
         os.close(fd)
         temps.append(clip_path)
 
@@ -106,7 +119,7 @@ async def build_clip(
             await ffmpeg.split_wav(merged, max(0.0, clip_start),
                                    max(clip_start + 0.05, clip_end), clip_path)
         return clip_path, temps
-    except Exception:
+    except BaseException:
         for tmp in temps:
             try:
                 os.unlink(tmp)
@@ -138,18 +151,26 @@ async def listen_segment(
         raise ListenError(f"片段不存在: {segment_id}")
     recording_path = str(segment.get("recording_path") or "")
     if not recording_path:
-        raise ListenError("该片段无录制单元归属（非同步入库），无法回听")
+        raise ListenError("该片段没有留存可回听的原音")
     recording = await store.get_recording(recording_path)
     if not recording:
         raise ListenError(f"录制单元已不存在: {recording_path}")
 
-    clip_path, temps = await build_clip(segment, recording["files"])
+    local_only = recording["kind"] in {"capture", "realtime"}
+    if local_only:
+        # 回听切片必须跟随原音到期。禁止从清单重定向到其他目录。
+        path = Path(recording_path).resolve()
+        day = path.parent.name
+        if (len(day) != 8 or not day.isdigit() or path.parent.parent != source_fetch.live_recordings_dir().resolve()
+                or len(recording["files"]) != 1 or recording["files"][0]["path"] != recording_path):
+            raise ListenError("录音清单与本机留存路径不一致")
+    clip_path, temps = await build_clip(segment, recording["files"], local_only=local_only)
     try:
         source_time = str(int(segment["ts_ns"]) // 1_000_000)
         try:
             fresh_segments = await get_audio_service().transcribe(
                 clip_path, source_time=source_time)
-        except Exception:
+        except BaseException:
             # 转写失败：切片已无消费方，一并清理（防临时文件泄漏）
             if clip_path in temps:
                 try:
@@ -166,13 +187,13 @@ async def listen_segment(
                     pass
 
     fresh_text = " ".join(s["text"].strip() for s in fresh_segments if s["text"].strip())
-    fresh_vector = next((s["vector"] for s in fresh_segments if s.get("vector")), None)
+    source = CAPTURE_SOURCES.get(segment["device_source"])
+    fresh_vector = None if source else next((s["vector"] for s in fresh_segments if s.get("vector")), None)
 
     # 切片留存到 workspace（AI 可用其他多媒体工具继续处理）
-    keep_path = os.path.join(_clips_dir(), f"clip_{segment_id}.wav")
+    keep_path = os.path.join(os.path.dirname(clip_path), f"clip_{segment_id}.wav")
     try:
-        import shutil
-        shutil.move(clip_path, keep_path)
+        os.replace(clip_path, keep_path)
     except OSError:
         keep_path = clip_path
 
@@ -187,10 +208,11 @@ async def listen_segment(
         "speaker_fresh": None,
         "applied": False,
     }
+    if source:
+        result["source"] = f"{source}，仅作观察素材"
     if segment["speaker_id"]:
         result["speaker_now"] = await store.get_speaker(int(segment["speaker_id"]))
     if fresh_vector:
-        from .channels import normalize_channel
         candidates = await matcher.match_vector(
             store, fresh_vector,
             channel=normalize_channel(str(segment.get("device_source") or "")),

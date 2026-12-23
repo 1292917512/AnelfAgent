@@ -6,7 +6,7 @@ AI 每轮推理时即可感知"音频库里有哪些已确认说话人、谁的�
 稳态零 I/O。
 
 Model Experience：
-- 模型看到身份、绑定、待处理计数及最新未读片段编号、时长和录制时间，按编号查询或回听。
+- 模型看到身份、绑定、待处理计数及最新未读片段来源、编号、时长和录制时间，按编号查询或回听。
 - 最新片段提示约 40 token，不自动附加转写或音频。
 - 名称与绑定只渲染一次，总预算仍为 300 token；待处理计数优先。
 - 位于工具链后的动态区，摘要未变时复用内存，不改稳定前缀。
@@ -20,6 +20,7 @@ from typing import Optional
 from core.context_provider import ProviderSnapshot, context_provider
 from core.tags import tag_label
 
+from .channels import CAPTURE_SOURCES
 from .store import get_audio_store
 
 
@@ -42,20 +43,29 @@ class AudioStatusProvider:
         lines = []
         parts = []
         if pending:
-            parts.append(f"待确认新声纹 {pending} 人")
+            parts.append(f"待确认新声纹 {pending} 人，可用 speaker_segments 核对、speaker_update 确认归属")
         if unread:
-            parts.append(f"未读语音记录 {unread} 条")
+            parts.append(f"未读语音记录 {unread} 条，可用 transcript_search 检索")
         if parts:
-            hint = "；".join(parts)
-            lines.append(
-                f"[音频库] {hint} —— 可用 transcript_search / speaker_segments 检索，"
-                f"speaker_update 确认归属")
+            lines.append("[音频库] " + "；".join(parts))
         if latest := summary.get("latest_unread"):
             age = (time.time_ns() - latest["ts_ns"]) // 1_000_000_000
-            when = f"录于 {age} 秒前" if age >= 0 else "录制时间晚于本机时间"
+            if latest["ts_ns"] <= 0:
+                when = "录制时间未知"
+            elif age < 0:
+                when = "录制时间晚于本机时间"
+            elif age < 60:
+                when = f"录于 {age} 秒前"
+            elif age < 3600:
+                when = f"录于 {age // 60} 分钟前"
+            else:
+                when = "录于 " + time.strftime("%Y-%m-%d %H:%M", time.localtime(latest["ts_ns"] // 1_000_000_000))
             duration = f"，{latest['duration_ms']}ms" if latest["duration_ms"] else ""
-            lines.append(f"最新未读 segment_id={latest['id']}（{when}{duration}），"
-                         "可用 segment_context 查上下文，有原始音源时用 voice_listen 回听。")
+            source = CAPTURE_SOURCES.get(latest.get("device_source", ""))
+            origin = f"{source}，仅作观察素材，" if source else ""
+            listen = "，原音可用时用 voice_listen 回听" if latest["has_recording"] else ""
+            lines.append(f"最新未读 segment_id={latest['id']}（{origin}{when}{duration}），"
+                         f"可用 segment_context 查上下文{listen}。")
         if identities:
             roster = []
             for identity in identities:

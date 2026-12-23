@@ -149,14 +149,14 @@ function RecordingCard({
           <span className="text-xs text-danger truncate max-w-48">{recording.error}</span>
         )}
         <div className="flex-1" />
-        <Button
+        {(recording.kind === "file" || recording.kind === "folder") && <Button
           size="sm" variant="ghost"
           title={t("recordings.rebuild")}
           disabled={rebuilding}
           onClick={onRebuild}
         >
           <RefreshCw size={13} className={rebuilding ? "animate-spin" : ""} />
-        </Button>
+        </Button>}
         <Button size="sm" variant="ghost" onClick={onDelete}>
           <Trash2 size={13} />
         </Button>

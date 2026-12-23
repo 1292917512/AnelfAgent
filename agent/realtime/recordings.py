@@ -1,4 +1,4 @@
-"""实时通话录音留存：轮次 PCM 落盘 + 到期滚动清理。
+"""实时通话与浏览器授权采集的 PCM 留存和按日清理。
 
 留存使实时轮次在音源库中可回听/订正/重转写（入库载荷携带 recording_path）。
 文件按日分目录存放 workspace/uploads/realtime/<YYYYMMDD>/；每次留存顺带按
@@ -12,38 +12,37 @@ import asyncio
 import os
 import re
 import time
-import wave
 
+from agent.audio import source_fetch
+from agent.audio.pcm import write_wav
 from core.config import get_config_bool, get_config_int
 from core.log import log
 
 _LOG_TAG = "实时语音"
 
 
-def _recordings_dir(day: str = "") -> str:
-    from core.path import workspace_root
-    base = os.path.join(workspace_root(), "uploads", "realtime")
-    return os.path.join(base, day) if day else base
-
-
-async def save_turn_recording(owner: str, turn_id: int, pcm: bytes, sample_rate: int) -> str:
+async def save_turn_recording(owner: str, turn_id: int | None, pcm: bytes, sample_rate: int) -> str:
     """轮次 PCM 留存为 WAV；开关关闭/音频为空/写失败均返回空串（不阻塞收束）。"""
     if not pcm or not get_config_bool("realtime_keep_recordings", True):
         return ""
     day = time.strftime("%Y%m%d")
     safe_owner = re.sub(r"[^0-9A-Za-z_\-]", "_", owner)[:40] or "anon"
-    name = f"{safe_owner}_t{turn_id}_{int(time.time())}.wav"
+    turn = f"_t{turn_id}" if turn_id is not None else ""
+    name = f"{safe_owner}{turn}_{time.time_ns()}.wav"
 
     def _write() -> str:
-        dir_path = _recordings_dir(day)
-        os.makedirs(dir_path, exist_ok=True)
-        path = os.path.join(dir_path, name)
-        with wave.open(path, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(sample_rate)
-            wf.writeframes(pcm)
-        return path
+        base = source_fetch.live_recordings_dir()
+        dir_path = base / day
+        dir_path.mkdir(parents=True, exist_ok=True)
+        if dir_path.resolve().parent != base.resolve():
+            raise OSError("录音目录越界")
+        path = dir_path / name
+        try:
+            write_wav(str(path), pcm, sample_rate)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return str(path)
 
     try:
         path = await asyncio.to_thread(_write)
@@ -63,7 +62,7 @@ async def sweep_expired() -> None:
     def _sweep() -> None:
         import shutil
 
-        base = _recordings_dir()
+        base = source_fetch.live_recordings_dir()
         try:
             entries = os.listdir(base)
         except OSError:
@@ -76,8 +75,9 @@ async def sweep_expired() -> None:
                 day_ts = time.mktime(time.strptime(entry, "%Y%m%d"))
             except (ValueError, OverflowError):
                 continue
-            if day_ts < cutoff:
-                shutil.rmtree(os.path.join(base, entry), ignore_errors=True)
+            directory = base / entry
+            if day_ts < cutoff and directory.resolve() == base.resolve() / entry:
+                shutil.rmtree(directory, ignore_errors=True)
 
     try:
         await asyncio.to_thread(_sweep)

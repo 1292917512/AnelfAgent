@@ -665,8 +665,8 @@ async def audio_get_recording(path: str) -> Any:
     return await get_audio_store().get_recording(path)
 
 
-async def audio_list_recording_paths() -> list:
-    return await get_audio_store().list_recording_paths()
+async def audio_list_recording_paths(*, kinds: tuple[str, ...] = ()) -> list[str]:
+    return await get_audio_store().list_recording_paths(kinds=kinds)
 
 
 async def audio_mark_recording(path: str, **kwargs: Any) -> None:

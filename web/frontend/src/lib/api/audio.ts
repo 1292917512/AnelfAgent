@@ -15,6 +15,8 @@ import type {
   AudioSpeakerUpdatePayload,
   AudioStatus,
   CapabilityStatus,
+  CaptureResult,
+  CaptureSource,
   VoicePresetEntry,
   VoicePresetOverview,
   VoicePresetPayload,
@@ -25,6 +27,11 @@ export const audioApi = {
   stats: () => api.get<AudioLibraryStats>("/audio/stats"),
   capabilities: () => api.get<CapabilityStatus>("/audio/capabilities"),
   analyze: (path: string) => api.post<{ segments: number }>("/audio/analyze", { path }),
+  capture: (frames: Blob, source: CaptureSource, startedMs: number, keep: boolean) =>
+    api.post<CaptureResult>("/audio/capture", frames, {
+      params: { source, started_ms: startedMs, keep }, timeout: 100_000, errorFeedback: "local",
+      headers: { "Content-Type": "application/octet-stream" },
+    }),
   // 声纹身份
   speakers: (params?: { status?: string; keyword?: string; limit?: number; offset?: number }, signal?: AbortSignal) =>
     api.get<AudioSpeakerListResult>("/audio/speakers", { params, signal }),

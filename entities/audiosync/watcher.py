@@ -40,6 +40,7 @@ from .framework import AudioSyncSource, active_source
 from .outbound import notify_ingested
 
 _LOG_TAG = "音源同步"
+_SOURCE_KINDS = ("folder", "file")
 _DEFAULT_EXTENSIONS = ".wav,.mp3,.m4a,.flac,.ogg,.amr,.wma,.aac,.mp4,.mkv,.mov"
 
 
@@ -325,6 +326,9 @@ class AudioSyncWatcher:
         pending: List[Dict[str, Any]] = []
         for unit in units:
             known = await _sdk.audio_get_recording(unit["path"])
+            if known and known["kind"] not in _SOURCE_KINDS:
+                excluded_count += 1
+                continue
             if known and known["fingerprint"] == unit["fingerprint"]:
                 if known["status"] == "error":
                     reason = "retry"
@@ -343,11 +347,11 @@ class AudioSyncWatcher:
             })
 
         synced: Dict[str, int] = {}
-        for path in await _sdk.audio_list_recording_paths():
+        for path in await _sdk.audio_list_recording_paths(kinds=_SOURCE_KINDS):
             record = await _sdk.audio_get_recording(path)
             if record:
                 synced[record["status"]] = synced.get(record["status"], 0) + 1
-        return {"busy": False, "error": "", "nas_total": len(units),
+        return {"busy": False, "error": "", "nas_total": len(all_units) - excluded_count,
                 "pending": pending, "synced": synced, "excluded": excluded_count}
 
     # ------------------------------------------------------------------
@@ -379,6 +383,11 @@ class AudioSyncWatcher:
                     results.append({"path": path, "outcome": "excluded",
                                     "detail": "命中同步排除规则"})
                     continue
+                known = await _sdk.audio_get_recording(path)
+                if known and known["kind"] not in _SOURCE_KINDS:
+                    results.append({"path": path, "outcome": "excluded",
+                                    "detail": "此录制不由目录同步管理"})
+                    continue
                 removed = await _sdk.audio_delete_recording(path)
                 unit = unit_map.get(path)
                 if not unit:
@@ -405,7 +414,7 @@ class AudioSyncWatcher:
 
         # 镜像删除：登记有而来源无 → 级联删除本地资源（排除规则内的路径不动）
         current_paths = {u["path"] for u in units}
-        for stale in await _sdk.audio_list_recording_paths():
+        for stale in await _sdk.audio_list_recording_paths(kinds=_SOURCE_KINDS):
             if stale not in current_paths and not is_excluded(stale):
                 removed = await _sdk.audio_delete_recording(stale)
                 summary["deleted"] += 1
@@ -418,6 +427,9 @@ class AudioSyncWatcher:
         try:
             for unit in units:
                 known = await _sdk.audio_get_recording(unit["path"])
+                if known and known["kind"] not in _SOURCE_KINDS:
+                    summary["scanned"] -= 1
+                    continue
                 if known and known["fingerprint"] == unit["fingerprint"] \
                         and known["status"] != "error":
                     continue

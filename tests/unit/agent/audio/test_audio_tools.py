@@ -21,6 +21,29 @@ def store(_isolate_audio_library):
 
 
 class TestTools:
+    async def test_context_follows_time_and_recording_without_duplicates(self, store):
+        from agent.audio.consolidate import similarity_map
+
+        for n in range(5):
+            await matcher.enroll(store, f"测试 {n}", vec(n))
+        expected = (await similarity_map(store, status=""))["speakers"][0]
+        origin = 700_000_000_000
+        old = await store.add_segment(transcript="无关", ts_ns=1)
+        unbound = await store.add_segment(transcript="独立", ts_ns=origin)
+        first, middle, last = [await store.add_segment(
+            recording_path="same", transcript=str(i), ts_ns=origin, speaker_id=expected["id"],
+        ) for i in range(3)]
+        other = await store.add_segment(transcript="长" * 300, ts_ns=origin+1)
+        body = json.loads(await tools_mod.segment_context(middle, radius=1))
+        assert body["similar_speakers"] == expected["top_similar"]
+        assert [s["id"] for s in body["recording_segments"]] == [first, last]
+        assert [s["id"] for s in body["time_neighbors"]] == [unbound, other]
+        assert len(body["time_neighbors"][-1]["transcript"]) == 241
+        loose = json.loads(await tools_mod.segment_context(unbound))
+        assert loose["recording_segments"] == []
+        assert old not in [s["id"] for s in loose["time_neighbors"]]
+        assert json.loads(await tools_mod.segment_context(unbound, radius=0))["cause"] == "param"
+
     async def test_speaker_update_confirm_flow(self, store) -> None:
         tmp = (await matcher.identify(store, vec(2)))["speaker"]
         raw = await tools_mod.speaker_update(str(tmp["id"]), name="王五", status="confirmed")

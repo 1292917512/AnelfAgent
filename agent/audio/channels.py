@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+CAPTURE_SOURCES = {"browser_microphone": "浏览器麦克风", "browser_shared": "共享播放声音"}
+
 _PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("voip", ("realtime", "voip", "call", "webrtc", "通话")),
     ("phone", ("phone", "tel", "电话", "手机")),

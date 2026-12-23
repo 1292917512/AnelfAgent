@@ -91,9 +91,6 @@ class TestIngestWiring:
             async def mark_recording(self, path: str, **kwargs) -> None:
                 store_calls.append(("mark", path, kwargs))
 
-            async def set_recording_files(self, path: str, files) -> None:
-                store_calls.append(("files", path, files))
-
         monkeypatch.setattr(
             "agent.audio.get_audio_store", lambda: _StubStore(), raising=False)
 
@@ -103,16 +100,17 @@ class TestIngestWiring:
         try:
             await speak_one_turn(engine)
             await _wait_for(lambda: len(ingest_spy) == 1)
-            await _wait_for(lambda: any(c[0] == "files" for c in store_calls))
+            await _wait_for(lambda: bool(store_calls))
             payload = ingest_spy[0]
             assert payload.recording_path.endswith(".wav")
             assert payload.source_file == payload.recording_path
             import os
             assert os.path.exists(payload.recording_path)
             # 录制单元清单：单文件即本 WAV，回听定位契约
-            files_call = next(c for c in store_calls if c[0] == "files")
-            assert files_call[2][0]["path"] == payload.recording_path
-            assert files_call[2][0]["duration_s"] > 0
+            assert len(store_calls) == 1
+            manifest = store_calls[0][2]["files"]
+            assert manifest[0]["path"] == payload.recording_path
+            assert manifest[0]["duration_s"] > 0
         finally:
             ConfigManager.set("realtime_keep_recordings", False)
             await engine.stop("c1")

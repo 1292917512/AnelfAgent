@@ -28,7 +28,10 @@ from agent.audio.schemas import (  # noqa: F401  # 门面再导出（web 层请�
     SpeakerBindRequest,
     SpeakerUpdateRequest,
 )
-from core.config import ConfigManager
+from agent.realtime.capture import MAX_CAPTURE_BYTES as MAX_CAPTURE_BYTES
+from agent.realtime.capture import MAX_CAPTURE_MS, analyze_capture
+from agent.realtime.capture import CaptureError as CaptureError
+from core.config import ConfigManager, get_config_bool, get_config_int
 from core.log import log
 from core.sanitizer import sanitize_text
 
@@ -104,6 +107,9 @@ class AudioServiceFacade:
         return {
             "providers": providers,
             "asr_available": any(p["available"] for p in providers if p["kind"] == KIND_ASR),
+            "capture": {"max_ms": MAX_CAPTURE_MS,
+                        "can_retain": get_config_bool("realtime_keep_recordings", True),
+                        "retention_days": get_config_int("realtime_recording_retention_days", 7)},
             "voiceprint_available": any(
                 p["available"] for p in providers if p["kind"] == KIND_VOICEPRINT),
             "tts_providers": tts_providers,
@@ -195,6 +201,10 @@ class AudioServiceFacade:
             raise FileNotFoundError(f"文件不在上传目录内或不存在: {path}")
         return await get_audio_service().transcribe_and_store(
             real, device_source="web")
+
+    async def capture(self, payload: bytes, *, source: str, started_ms: int, keep: bool) -> Dict[str, Any]:
+        """用户显式提交的环境声音仅用于听觉检索。"""
+        return await analyze_capture(payload, source, started_ms, keep)
 
     async def transcribe_upload(
         self, filename: str, content: bytes, source_time: str = "",

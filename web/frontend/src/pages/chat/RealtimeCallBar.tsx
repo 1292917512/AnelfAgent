@@ -129,6 +129,7 @@ export function RealtimeCallProvider({ children }: { children: React.ReactNode }
       const e = err instanceof Error ? err : undefined;
       let msg = t("call.startFailed");
       if (e?.name === "NotAllowedError") msg = t("call.micDenied");
+      else if (e?.name === "OverconstrainedError") msg = t("call.selectedMicMissing");
       else if (e?.name === "NotFoundError") msg = t("call.micNotFound");
       else if (e?.name === "NotReadableError") msg = t("call.micBusy");
       else if (!navigator.mediaDevices?.getUserMedia) msg = t("call.micInsecure");

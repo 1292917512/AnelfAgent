@@ -45,7 +45,23 @@ export interface VoiceEndpointStatus {
   models: Record<string, "ready" | "missing">;
 }
 
+export type CaptureSource = "microphone" | "shared";
+
+export interface CaptureSettings {
+  max_ms: number;
+  can_retain: boolean;
+  retention_days: number;
+}
+
+export interface CaptureResult {
+  segments: number;
+  ids: number[];
+  retained: boolean;
+  duration_ms: number;
+}
+
 export interface AudioStatus {
+  capture?: CaptureSettings;
   providers: AudioProviderInfo[];
   asr_available: boolean;
   voiceprint_available: boolean;

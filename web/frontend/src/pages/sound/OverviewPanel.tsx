@@ -7,6 +7,7 @@ import { Badge, Button } from "@/components/ui";
 import { AsyncState, QueryError } from "@/components/common/AsyncState";
 import { Card } from "@/components/common/Card";
 import { AudioIntakePanel } from "./AudioIntakePanel";
+import { BrowserCapturePanel } from "./BrowserCapturePanel";
 import { RecordingsPanel } from "./RecordingsPanel";
 
 export function AudioOverviewPanel() {
@@ -48,6 +49,7 @@ export function AudioOverviewPanel() {
           </div>
           {!providers.length && <p className="text-sm text-muted">{t("noProviders")}</p>}
         </Card>
+        {status.capture && <BrowserCapturePanel settings={status.capture} available={status.asr_available} />}
         <AudioIntakePanel available={status.asr_available} />
         </div>
         <div className="space-y-4">

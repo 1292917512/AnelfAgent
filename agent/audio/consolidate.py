@@ -127,6 +127,27 @@ async def find_merge_clusters(
     return clusters
 
 
+async def similar_speakers(store: AudioStore, speaker_id: int, *, limit: int = 3) -> List[Dict[str, Any]]:
+    """单个说话人的相邻锚。只计算一行余弦，避免构造完整分布图。"""
+    import heapq
+
+    ids, matrix = await store.speaker_anchor_matrix()
+    if speaker_id not in ids:
+        return []
+    scores = matrix @ matrix[ids.index(speaker_id)]
+    ranked = heapq.nlargest(limit, (i for i, sid in enumerate(ids) if sid != speaker_id),
+                           key=lambda i: round(float(scores[i]), 4))
+    threshold = merge_threshold()
+    result = []
+    for i in ranked:
+        speaker = await store.get_speaker(ids[i])
+        if speaker is not None:
+            score = round(float(scores[i]), 4)
+            result.append({"id": ids[i], "speaker_key": speaker["speaker_key"], "name": speaker["name"],
+                           "status": speaker["status"], "similarity": score, "mergable": score >= threshold})
+    return result
+
+
 async def similarity_map(
     store: AudioStore,
     *,

@@ -16,9 +16,12 @@ import re
 import tempfile
 from typing import Any, Dict, Optional
 
+from core.async_helper import finish_owned
 from core.config import get_config
 from core.log import log
 from core.process import managed_process
+
+from .pcm import copy_wav_interval, pcm_wav_info
 
 
 class PreprocessError(RuntimeError):
@@ -37,8 +40,9 @@ def _ffmpeg_bin() -> str:
 def _ffprobe_bin() -> str:
     configured = str(get_config("audio_ffmpeg_bin", "ffmpeg") or "").strip()
     # 同目录下的 ffprobe（ffmpeg 与 ffprobe 通常成对安装）
-    if configured and os.sep in configured:
-        candidate = os.path.join(os.path.dirname(configured), "ffprobe")
+    if configured and os.path.dirname(configured):
+        suffix = ".exe" if configured.lower().endswith(".exe") else ""
+        candidate = os.path.join(os.path.dirname(configured), "ffprobe" + suffix)
         if os.path.isfile(candidate):
             return candidate
     return "ffprobe"
@@ -57,7 +61,11 @@ async def _run(cmd: list[str], *, allow_failure: bool = False) -> tuple[int, byt
 
 
 async def probe(src_path: str) -> dict:
-    """ffprobe 探测音频流信息：{sample_rate, channels, codec_name, format_name, duration_s}。"""
+    """标准 PCM16 WAV 只读文件头，其他格式再使用 ffprobe。"""
+    if src_path.lower().endswith((".wav", ".wave")):
+        wav = await asyncio.to_thread(pcm_wav_info, src_path)
+        if wav is not None:
+            return wav
     _, stdout = await _run([
         _ffprobe_bin(), "-v", "quiet", "-print_format", "json",
         "-show_streams", "-show_format", src_path,
@@ -121,6 +129,12 @@ async def detect_silences(
 
 async def split_wav(src_path: str, start_s: float, end_s: float, out_path: str) -> None:
     """从 WAV 中截取 [start_s, end_s) 区间（PCM 流拷贝，帧级精确）。"""
+    try:
+        copy = asyncio.create_task(asyncio.to_thread(copy_wav_interval, src_path, start_s, end_s, out_path))
+        if await finish_owned(copy):
+            return
+    except (OSError, ValueError) as exc:
+        raise PreprocessError(f"音频切片失败: {exc}") from exc
     await _run([
         _ffmpeg_bin(), "-y", "-v", "error",
         "-ss", f"{start_s:.3f}", "-to", f"{end_s:.3f}",

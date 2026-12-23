@@ -1,7 +1,73 @@
-"""PCM16 流式重采样，共用于实时输入、语音合成和播放。"""
+"""PCM16 流式重采样与标准 WAV 的无损读写。"""
 from __future__ import annotations
 
+import os
+import struct
+import wave
+from typing import Any
+
 import numpy as np
+
+
+def write_wav(path: str, pcm: bytes, rate: int) -> None:
+    """写入单声道有符号小端 PCM16。"""
+    if len(pcm) % 2 or rate <= 0:
+        raise ValueError("无效的 PCM16 数据或采样率")
+    with wave.open(path, "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(rate)
+        output.writeframes(pcm)
+
+
+def _open_pcm_wav(path: str) -> wave.Wave_read | None:
+    try:
+        size = os.path.getsize(path)
+        source = wave.open(path, "rb")
+    except (OSError, EOFError, wave.Error, struct.error):
+        return None
+    if (source.getcomptype() != "NONE" or source.getsampwidth() != 2 or source.getframerate() <= 0
+            or not 0 < source.getnframes() * source.getnchannels() * 2 <= size):
+        source.close()
+        return None
+    return source
+
+
+def pcm_wav_info(path: str) -> dict[str, Any] | None:
+    """仅读取标准 PCM16 WAV 头部，其他格式交给媒体工具探测。"""
+    source = _open_pcm_wav(path)
+    if source is None:
+        return None
+    with source:
+        return {"sample_rate": source.getframerate(), "channels": source.getnchannels(), "codec_name": "pcm_s16le",
+                "format_name": "wav", "duration_s": source.getnframes() / source.getframerate()}
+
+
+def copy_wav_interval(path: str, start: float, end: float, dest: str) -> bool:
+    """按帧边界拷贝标准 WAV 的区间，用有界内存处理长录音。"""
+    source = _open_pcm_wav(path)
+    if source is None:
+        return False
+    with source:
+        if os.path.exists(dest) and os.path.samefile(path, dest):
+            raise ValueError("音频切片不能覆盖原文件")
+        rate = source.getframerate()
+        first = max(0, round(start * rate))
+        remaining = min(source.getnframes(), round(end * rate)) - first
+        if remaining <= 0:
+            raise ValueError("截取范围内没有音频")
+        source.setpos(first)
+        with wave.open(dest, "wb") as output:
+            output.setparams(source.getparams())
+            output.setnframes(remaining)
+            while remaining:
+                count = min(remaining, 32768)
+                chunk = source.readframes(count)
+                if len(chunk) != count * 2 * source.getnchannels():
+                    raise ValueError("WAV 音频数据不完整")
+                output.writeframesraw(chunk)
+                remaining -= count
+    return True
 
 
 class PcmResampler:
