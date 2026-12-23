@@ -55,7 +55,7 @@ async def test_running_hook_is_inspectable_cancellable_and_scope_local():
             await executor.dispatch("after_reply", [LLMHookSpec("skill_review", "after_reply", handler, route_output=False)], {"scope": "user_qq:1"})
             await ready.wait()
         task = registry.running("user_qq:1")[0]
-        progress = registry.read_task_output("user_qq:1", task.task_id)
+        progress = await registry.read_task_output("user_qq:1", task.task_id)
         assert progress["progress"]["phase"] == "tool"
         assert progress["progress"]["operation"] == "get_skill"
         assert progress["progress"]["model_calls"] == 1
@@ -64,7 +64,7 @@ async def test_running_hook_is_inspectable_cancellable_and_scope_local():
         assert "get_skill" in background_context(registry, "user_qq:1")
         assert background_context(registry, "user_webui:1") == ""
         assert not registry.terminate("user_webui:1", task.task_id)["ok"]
-        assert not registry.read_task_output("user_webui:1", task.task_id)["ok"]
+        assert not (await registry.read_task_output("user_webui:1", task.task_id))["ok"]
         runs = projection.snapshot()["runs"]
         hook = next(entry for entry in runs[0]["entries"] if entry["kind"] == "hook")
         assert hook["activity_ids"] == ["review-child"]
@@ -171,14 +171,14 @@ async def test_hook_evidence_is_scoped_sanitized_and_cursor_readable():
     executor = HookExecutor(SimpleNamespace(background_tasks=registry))
     await executor.dispatch("after_reply", [LLMHookSpec("review", "after_reply", handler, mode=HookMode.SYNC)], {"scope": "user_qq:1"})
     task_id = registry.completed("user_qq:1")[0].task_id
-    result = registry.read_task_output("user_qq:1", task_id)
+    result = await registry.read_task_output("user_qq:1", task_id)
     events = result["evidence"]["events"]
     assert len(events) == 2
     assert "private-value" not in str(events)
     assert events[1]["error"] == "missing skill" and events[1]["duration_ms"] == 12
     assert events[1]["truncated"] is True
-    assert not registry.read_task_output("user_webui:1", task_id)["ok"]
-    assert registry.read_task_output("user_qq:1", task_id, after_sequence=result["evidence"]["next_sequence"])["evidence"]["events"] == []
+    assert not (await registry.read_task_output("user_webui:1", task_id))["ok"]
+    assert (await registry.read_task_output("user_qq:1", task_id, after_sequence=result["evidence"]["next_sequence"]))["evidence"]["events"] == []
 
 
 async def test_stall_alert_is_coalesced_does_not_cancel_and_stops_on_completion():
@@ -208,14 +208,14 @@ async def test_stall_alert_is_coalesced_does_not_cancel_and_stops_on_completion(
     assert registry._records[task_id].stall_timer is None
 
 
-def test_evidence_eviction_is_explicit_and_reads_do_not_steal_other_readers():
+async def test_evidence_eviction_is_explicit_and_reads_do_not_steal_other_readers():
     registry = BackgroundTaskRegistry()
     task_id = registry.register("user_qq:1", "llm_hook", "review")
     for index in range(40):
         registry.record_evidence(task_id, "tool_end", result=str(index))
-    first = registry.read_task_output("user_qq:1", task_id)["evidence"]
+    first = (await registry.read_task_output("user_qq:1", task_id))["evidence"]
     assert first["history_evicted"] and len(first["events"]) == 32
-    assert registry.read_task_output("user_qq:1", task_id)["evidence"] == first
+    assert (await registry.read_task_output("user_qq:1", task_id))["evidence"] == first
 
 
 def test_registered_config_is_live_persistent_and_shared_with_web():

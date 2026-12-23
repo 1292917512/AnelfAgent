@@ -103,6 +103,51 @@ def deliver_mock(monkeypatch):
 # ==================================================================
 
 class TestBackgroundTaskRegistry:
+    async def test_directed_wait_ignores_other_alerts_and_previews_only_new_bytes(self, tmp_path) -> None:
+        import json
+
+        from agent.mind.interrupt import InterruptRegistry
+        from agent.mind.tools import background
+        from core.conversation_scope import bind_scope, reset_scope
+
+        scope = "user_webui:1"
+        registry = BackgroundTaskRegistry()
+        background.mind_port.set(SimpleNamespace(pfc=SimpleNamespace(message_revision=0),
+                                                 background_tasks=registry, interrupts=InterruptRegistry()))
+        token = bind_scope(scope)
+        task = registry.register(scope, "shell", "build")
+        unrelated = registry.register(scope, "shell", "test")
+        path = tmp_path / "build.log"
+        path.write_text("好" * 340, encoding="utf-8")
+        registry.attach_output_file(task, str(path))
+        registry.attach_progress(task, lambda: {"phase": "running"})
+        try:
+            assert await registry.wait_progress("user_webui:2", task) == {}
+            waiter = asyncio.create_task(background.wait_background_tasks(task, timeout=3))
+            await asyncio.sleep(0)
+            registry.alert_timeout(unrelated, "unrelated")
+            await asyncio.sleep(0.02)
+            assert not waiter.done()
+            registry.alert_timeout(task, "target")
+            result = json.loads(await asyncio.wait_for(waiter, 1))
+            assert result["reason"] == "alert" and result["task_success"] is None
+            assert result["phase"] == "running" and result["output_tail"] == "好" * 320
+            assert result["output_bytes"] == 1020 and not result["done"]
+            repeated = json.loads(await background.wait_background_tasks(task, timeout=0))
+            assert repeated["reason"] == "timeout" and "output_tail" not in repeated
+            delta = json.loads(await background.check_background_tasks(task))
+            assert delta["delta"] == "好" * 340
+            with path.open("ab") as stream:
+                stream.write("下一步".encode("utf-8"))
+            assert (await registry.wait_progress(scope, task))["output_tail"] == "下一步"
+            path.unlink()
+            missing = json.loads(await background.wait_background_tasks(task, timeout=0))
+            assert missing["reason"] == "timeout" and "output_bytes" not in missing
+        finally:
+            reset_scope(token)
+            background.mind_port.unbind()
+            await registry.close()
+
     async def test_explicit_wait_yields_to_new_cross_channel_message_without_cancelling(self, monkeypatch) -> None:
         import json
 

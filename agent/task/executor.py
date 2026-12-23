@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.llm.response_parsing import clean_internal_output
 from agent.memory.memory_types import MemoryEntry, MemoryType
-from agent.operation_results import tool_receipts
+from agent.operation_results import review_operations
 from core.async_helper import finish_owned
 from core.event_bus import EVENT_THINKING_INTROSPECTION, event_bus
 from core.log import log
@@ -125,15 +125,15 @@ class TaskExecutor:
                     extra_note=extra_note, completion=completion, trigger=trigger,
                 )
             reason = str(completion.get("reason") or "unknown")
-            tool_results = list(tool_receipts(completion.get("messages", []))) if not content else []
-            unconfirmed = reason != "completed" or any(receipt.issue for receipt in tool_results)
-            synthesized_tool_result = bool(tool_results)
+            review = review_operations(completion.get("messages", [])) if not content else None
+            unconfirmed = reason != "completed" or (review is not None and review.unresolved)
+            synthesized_tool_result = bool(review and review.receipt_count)
             if unconfirmed:
                 detail = f"执行终态为 {reason}" if reason != "completed" else "缺少总结且存在失败或未知的工具回执"
                 return await incomplete(detail, reason if reason != "completed" else "failed", content)
             if not content:
-                if tool_results:
-                    content = (f"任务 [{task.name}] 本轮有 {len(tool_results)} 条工具回执，无文本总结；"
+                if review and review.receipt_count:
+                    content = (f"任务 [{task.name}] 本轮有 {review.receipt_count} 条工具回执，无文本总结；"
                                "具体操作效果需结合回执核验。")
                 else:
                     log(f"任务 [{task.name}] 无产出", tag="任务")

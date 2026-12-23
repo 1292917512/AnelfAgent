@@ -56,7 +56,8 @@ class TestTruncateWithBudget:
         {"mode": "completed", "ok": True, "completion_ready": False, "needs_review": 2},
         {"outcome": "unknown", "retryable": False},
         {"task_id": "job", "ok": True, "done": True, "task_success": False},
-        {"task_id": "job", "ok": True, "done": False, "task_success": None, "reason": "timeout"},
+        {"task_id": "job", "ok": True, "done": False, "task_success": None, "reason": "timeout",
+         "output_bytes": 0, "elapsed_seconds": 30, "phase": "running"},
     ])
     def test_task_evidence_survives_turn_exhaustion(self, receipt: dict) -> None:
         import json

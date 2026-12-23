@@ -281,7 +281,7 @@ class ToolResultPipeline:
 _TASK_FIELDS = (
     "status", "mode", "background", "task_id", "done", "task_success", "completion_ready",
     "needs_review", "completed", "succeeded", "failed", "total", "delegation_ids", "pending_ids",
-    "reason", "timed_out", "timeout_seconds",
+    "reason", "timed_out", "timeout_seconds", "elapsed_seconds", "output_bytes", "phase",
 )
 
 

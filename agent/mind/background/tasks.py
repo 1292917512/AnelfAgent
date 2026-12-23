@@ -29,6 +29,7 @@ from enum import Enum
 from typing import Any, Awaitable, Callable, Coroutine, Dict, Iterator, List, Optional, Sequence
 
 from agent.mind.background.evidence import TaskEvidence
+from agent.mind.background.output import TaskOutput
 from core.activity import EVENT_BACKGROUND_TASK_UPDATED, activity_ancestors, current_activity_id
 from core.async_helper import wait_for_event
 from core.cancellation import get_execution_signal
@@ -112,8 +113,7 @@ class _TaskRecord:
     finished_at: float = 0.0
     # 已送达：完成事件已通过轮内注入或轮外通知送达 AI，wait_any 不再重复返回
     delivered: bool = False
-    # 任务输出文件（可选，如后台 shell 的日志）——增量读取游标的数据源
-    output_file: Optional[str] = None
+    output: TaskOutput | None = None
     # 终止句柄（可选）：AI 经 terminate_background_task 决策终止时调用，
     # 返回是否受理；终态仍由生产者的完成路径登记（终态通知照常送达）
     killer: Optional[Callable[[], bool]] = None
@@ -160,8 +160,6 @@ class BackgroundTaskRegistry:
         self._wait_targets: dict[str, list[str]] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
         self._closing = False
-        # task_id -> 增量输出已消费的字节偏移（read_task_output 单游标）
-        self._output_cursors: Dict[str, int] = {}
         # 运行时注入主循环，工作线程完成任务时经 call_soon_threadsafe 回到循环。
         self._loop = loop
         # 运行时接入轮外完成回调；注册表不依赖思维宿主。
@@ -355,53 +353,38 @@ class BackgroundTaskRegistry:
     # ------------------------------------------------------------------
     # 增量输出读取（单游标消费型：每次只返回上次读取之后的新增输出）
     # ------------------------------------------------------------------
-    # task_id -> 已消费的字节偏移。游标留在注册表侧（生产者只管写文件），
-    # 单读者语义：一个任务只有一个模型读者，每次读取只返回自上次以来的增量，
-    # 轮询长任务输出不再全量重发。进程内生命周期与任务一致（重启即新任务）。
 
     def attach_output_file(self, task_id: str, output_file: str) -> None:
         """为任务关联输出文件（启动方调用，read_task_output 的数据源）。"""
         rec = self._records.get(task_id)
-        if rec is not None and output_file:
-            rec.output_file = output_file
+        if rec is not None and output_file and (rec.output is None or rec.output.path != output_file):
+            rec.output = TaskOutput(output_file)
 
-    @staticmethod
-    def _cut_utf8(data: bytes, max_chars: int) -> "tuple[bytes, bool]":
-        """按码点数在字节边界截断，返回 (截断字节, 是否截断)。
+    async def wait_progress(self, scope: str, task_id: str) -> dict[str, Any]:
+        """只在本次等待未得到终态时提供观测值。日志不可读不改变等待结论。"""
+        rec = self._records.get(task_id)
+        if rec is None or rec.info.scope != (scope or "_global") or rec.done:
+            return {}
+        facts: dict[str, Any] = {"elapsed_seconds": max(0, int(rec.info.elapsed))}
+        progress = self.progress(task_id)
+        if phase := progress.get("phase"):
+            facts["phase"] = str(phase)[:80]
+        if rec.output is not None:
+            try:
+                async with asyncio.timeout(0.25):
+                    facts.update(await rec.output.preview())
+            except (OSError, TimeoutError) as exc:
+                log(f"后台任务 {task_id} 暂无输出预览: {exc}", "DEBUG", tag="后台")
+        return facts
 
-        逐码点步进（按 UTF-8 首字节推断序列长度），保证游标按字节精确推进、
-        不在多字节字符中间切断。
-        """
-        count = 0
-        i = 0
-        n = len(data)
-        while i < n:
-            if count >= max_chars:
-                return data[:i], True
-            b = data[i]
-            if b < 0x80:
-                step = 1
-            elif b & 0xE0 == 0xC0:
-                step = 2
-            elif b & 0xF0 == 0xE0:
-                step = 3
-            elif b & 0xF8 == 0xF0:
-                step = 4
-            else:
-                step = 1  # 非法首字节按单字节消费（配合 errors=replace 语义）
-            if i + step > n:
-                return data[:i], True
-            i += step
-            count += 1
-        return data, False
-
-    def read_task_output(self, scope: str, task_id: str, max_chars: int = 8000,
-                         *, after_sequence: int = 0) -> Dict[str, Any]:
+    async def read_task_output(
+        self, scope: str, task_id: str, max_chars: int = 8000, *, after_sequence: int = 0,
+    ) -> dict[str, Any]:
         """消费任务自上次读取以来的增量输出（单游标，读后即推进）。
 
         Returns:
             {"ok": True, "task_id", "delta", "consumed_bytes", "truncated", "done"} 或
-            {"ok": False, "error"}（任务不存在 / 跨会话 / 无输出文件 / 读取失败）。
+            {"ok": False, "error"}（任务不存在 / 跨会话 / 读取失败）。
             delta 为空串表示暂无新输出（轮询正常态）。
         """
         rec = self._records.get(task_id)
@@ -414,29 +397,18 @@ class BackgroundTaskRegistry:
                  "evidence": rec.evidence.read(after_sequence),
                  "elapsed_seconds": max(0, int((rec.finished_at or time.time()) - rec.info.started_at)),
                  "progress": self.progress(task_id), "summary": rec.summary, "alert": rec.alert}
-        if not rec.output_file:
+        if rec.output is None:
             return {"ok": True, "task_id": task_id, "done": rec.done, **facts,
                     "hint": "evidence 为有界操作证据；传 after_sequence=next_sequence 获取后续记录。耗时或暂无进展不代表失败。通知遵循 notification 策略。"}
-        offset = self._output_cursors.get(task_id, 0)
+        done = rec.done
         try:
-            with open(rec.output_file, "rb") as f:
-                f.seek(offset)
-                chunk = f.read(max_chars * 4 + 16)
-        except OSError as exc:
+            output = await rec.output.read(max_chars, complete=done)
+        except (OSError, ValueError) as exc:
             return {"ok": False, "error": f"读取任务输出失败: {exc}"}
-        # 回退尾部可能不完整的多字节序列（文件仍在写入时最后一字符可能被截半）
-        consumed, truncated = self._cut_utf8(chunk, max_chars)
-        delta = consumed.decode("utf-8", errors="replace").replace("\r\n", "\n")
-        self._output_cursors[task_id] = offset + len(consumed)
         return {
-            "ok": True,
-            "task_id": task_id,
-            "done": rec.done,
-            **facts,
-            "delta": delta,
-            "consumed_bytes": offset + len(consumed),
-            "truncated": truncated,
-            "hint": "delta 为本次新增输出（消费型读取，重复调用不会重发旧内容）；truncated=true 表示还有未读。" if delta else "暂无新输出，可稍后再查或等待完成通知。",
+            "ok": True, "task_id": task_id, "done": done, **facts, **output,
+            "hint": "delta 为新增输出，truncated=true 表示仍有未读字节。" if output["delta"] or done
+                    else "暂无新输出，可稍后再查或等待完成通知。",
         }
 
     def complete(
@@ -800,8 +772,11 @@ class BackgroundTaskRegistry:
                         reason="completed",
                         completions=[rec.to_completion() for rec in fresh],
                     )
-                if any(rec.alert_revision > alert_revision and rec.info.scope == scope
-                       for rec in self._snapshot_records()):
+                if selected is not None:
+                    if selected.alert_revision > alert_revision:
+                        return WaitResult(reason="alert")
+                elif not task_id and any(rec.alert_revision > alert_revision and rec.info.scope == scope
+                                         for rec in self._snapshot_records()):
                     return WaitResult(reason="alert")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -838,4 +813,3 @@ class BackgroundTaskRegistry:
         done.sort(key=lambda rec: rec.finished_at)
         for rec in done[: len(done) - _MAX_COMPLETED_PER_SCOPE]:
             self._records.pop(rec.info.task_id, None)
-            self._output_cursors.pop(rec.info.task_id, None)

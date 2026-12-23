@@ -95,12 +95,12 @@ async def test_execution_timeout_only_alerts_and_wakes_waiter_with_shared_progre
     h.alert.assert_awaited_once()
     await asyncio.sleep(0.07)
     h.alert.assert_awaited_once()
-    ai = h.registry.read_task_output(SCOPE, did)
+    ai = await h.registry.read_task_output(SCOPE, did)
     ui = h.manager.running_snapshot(SCOPE)[0]
     assert not ai["done"] and ai["progress"]["overdue"] and ui["overdue"]
     assert ai["progress"]["current_tool"] == ui["current_tool"] == "probe"
     assert ai["evidence"] and ai["alert"]
-    assert not h.registry.read_task_output(SCOPE, did)["delta"]  # 进度快照不依赖日志消费游标
+    assert not (await h.registry.read_task_output(SCOPE, did))["delta"]  # 进度快照不依赖日志消费游标
     h.release.set()
     result = await task
     assert result.success and journal.load_transcript(did)
@@ -164,7 +164,7 @@ async def test_new_channel_message_interrupts_delegate_wait_without_cancelling_o
     assert payload["reason"] == "interrupted" and payload["pending_ids"] == [did]
     assert not task.done() and not h.stopping.is_set()
     assert h.registry.running(SCOPE)[0].task_id == did
-    assert not h.registry.read_task_output(incoming.entity_scope, did)["ok"]
+    assert not (await h.registry.read_task_output(incoming.entity_scope, did))["ok"]
     assert h.mind.pfc.peek_all_tasks()[0][0] == incoming.entity_scope
     assert "另一频道有最新要求" not in json.dumps(h.seen, ensure_ascii=False)
     token = bind_usage_scope(incoming.entity_scope)
@@ -194,7 +194,7 @@ async def test_explicit_stop_waits_for_drain_preserves_transcript_and_follow_up(
     await asyncio.wait_for(h.stopping.wait(), 2)
     assert not task.done() and h.registry.running(SCOPE)
     assert h.manager.running_snapshot(SCOPE)[0]["cancel_requested"]
-    assert h.registry.read_task_output(SCOPE, did)["progress"]["phase"] == "stopping"
+    assert (await h.registry.read_task_output(SCOPE, did))["progress"]["phase"] == "stopping"
     h.drained.set()
     result = await task
     assert result.cancelled and result.cancel_source == source and result.completed_reason == "interrupted"

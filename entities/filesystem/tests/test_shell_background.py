@@ -14,6 +14,14 @@ from agent.mind.background.tasks import BackgroundTaskRegistry
 from entities.filesystem import shell_background, tools
 
 
+def test_summary_limits_characters_not_bytes_and_waits_for_split_utf8(tmp_path):
+    path = tmp_path / "output.log"
+    text = "构建通过🌍" * 610
+    path.write_bytes(text.encode("utf-8") + b"\xf0\x9f")
+    assert shell_background._tail(str(path), 2000, complete=False) == text[-2000:]
+    assert shell_background._tail(str(path), 2000) == text[-1999:] + "�"
+
+
 @pytest.fixture()
 def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(tools, "_load_config", lambda: None)

@@ -1,7 +1,7 @@
 """会话后台任务的查询、等待和终止接口，不依赖子代理是否启用。
 
 模型可见：工具返回任务 ID、结束原因与独立的任务成功状态，等待超时不代表后台失败。
-Token：等待期间不调用模型；回执附加约 30 token 的任务状态。
+Token：等待期间不调用模型；超时或提醒仅附带阶段、耗时和最多 320 字符新增预览。
 缓存：只更新工具链与动态状态，不修改稳定上下文前缀。
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ async def check_background_tasks(task_id: str = "", after_sequence: int = 0) -> 
         return tool_error("后台任务系统未就绪", cause=ErrorCause.STATE, retryable=True)
     registry = mind_port.get().background_tasks
     scope = current_owner_scope()
-    result = (registry.read_task_output(scope, task_id, after_sequence=after_sequence)
+    result = (await registry.read_task_output(scope, task_id, after_sequence=after_sequence)
               if task_id else registry.snapshot(scope))
     if result.get("ok") is False:
         return tool_error(result["error"], cause=ErrorCause.NOT_FOUND, retryable=False)
@@ -39,7 +39,7 @@ async def check_background_tasks(task_id: str = "", after_sequence: int = 0) -> 
 
 @deferred_tool(group="thinking", tags=["always"], source="mind.background", timeout=125)
 async def wait_background_tasks(task_id: str, timeout: float = 30) -> str:
-    """挂起等待指定后台任务，不消耗模型轮次；超时不取消任务。
+    """挂起等待指定后台任务，不消耗模型轮次。超时不取消任务，新增输出预览不影响后续增量查询。
 
     Args:
         task_id: 当前会话的后台任务 ID，不能等待自身。
@@ -64,7 +64,10 @@ async def wait_background_tasks(task_id: str, timeout: float = 30) -> str:
             scope, min(120, max(0, timeout)), interrupted, task_id=task_id,
         )
         completed = result.completions[0] if result.completions else None
+        progress = (await mind.background_tasks.wait_progress(scope, task_id)
+                    if result.reason in {"timeout", "alert"} and completed is None else {})
         return json.dumps({"ok": True, "reason": result.reason, "task_id": task_id, "done": completed is not None,
+                           **progress,
                            "task_success": completed.success if completed else None,
                            "completion_ready": completed.completion_ready if completed else False,
                            "completions": [asdict(item) for item in result.completions],

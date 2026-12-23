@@ -27,6 +27,7 @@ import time
 from typing import Any, Dict, Optional, TextIO
 
 from core.command import terminate_process_group
+from core.command_output import read_output
 from core.config import get_config_int
 from core.log import log
 from core.tool_errors import error_from_exception
@@ -167,7 +168,7 @@ def _wait_and_complete(proc: subprocess.Popen, out_fp, output_file: str,
         detail = (
             f"已运行 {time.time() - started_at:.0f}s（预期 {expected_sec:.0f}s），"
             f"还在勤勤恳恳地跑。最近输出：\n"
-            f"{_tail(output_file, _ALERT_TAIL_CHARS) or '（暂无输出）'}"
+            f"{_tail(output_file, _ALERT_TAIL_CHARS, complete=False) or '（暂无输出）'}"
         )
         if registry is not None:
             registry.alert_timeout(task_id, detail)
@@ -188,14 +189,10 @@ def _wait_and_complete(proc: subprocess.Popen, out_fp, output_file: str,
     log(f"后台 shell 任务结束: {task_id} ({head})", tag="后台")
 
 
-def _tail(path: str, max_chars: int) -> str:
-    """读取文件尾部摘录。"""
+def _tail(path: str, max_chars: int, *, complete: bool = True) -> str:
+    """读取最近的完整字符，日志消失不影响退出状态上报。"""
     try:
-        size = os.path.getsize(path)
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            if size > max_chars:
-                f.seek(size - max_chars)
-            return f.read().strip()
+        return read_output(path, max_chars, tail=True, complete=complete).text.strip()
     except OSError:
         return ""
 

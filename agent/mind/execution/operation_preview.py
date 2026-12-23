@@ -87,7 +87,12 @@ def _preview(tool: str, result: str, payload: dict[str, Any], status: ToolResult
         if payload.get("done") is False:
             reason = {"timeout": "等待超时", "interrupted": "等待中断", "alert": "进度提醒"}.get(
                 str(payload.get("reason", "")), "本次未等到结果")
-            return f"{task} {reason}，未取得终态"
+            elapsed = payload.get("elapsed_seconds")
+            size = payload.get("output_bytes")
+            detail = f"，已运行 {elapsed} 秒" if isinstance(elapsed, int) else ""
+            if isinstance(size, int):
+                detail += f"，输出 {size} 字节"
+            return f"{task} {reason}{detail}，未取得终态"
         if payload.get("task_success") is False:
             return task + " 已结束但执行失败"
     if status == "accepted":

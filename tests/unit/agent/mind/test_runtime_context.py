@@ -237,14 +237,14 @@ async def test_reply_hands_order_to_skill_review_only_on_completion(anything, fi
         mind.reflect.assert_not_awaited()
 
 
-def test_old_hook_results_leave_dynamic_tail_but_remain_queryable(monkeypatch):
+async def test_old_hook_results_leave_dynamic_tail_but_remain_queryable(monkeypatch):
     registry = BackgroundTaskRegistry()
     task_id = registry.register("user_qq:1", "llm_hook", "review")
     registry.complete(task_id, False, "old failure")
     finished = registry.completed("user_qq:1")[0].finished_at
     monkeypatch.setattr("agent.mind.background.context.time.time", lambda: finished + 301)
     assert background_context(registry, "user_qq:1") == ""
-    assert registry.read_task_output("user_qq:1", task_id)["summary"] == "old failure"
+    assert (await registry.read_task_output("user_qq:1", task_id))["summary"] == "old failure"
 
 @pytest.mark.parametrize("outcome", ["complete", "timeout", "cancel"])
 async def test_reply_clock_covers_jev_and_finishes_on_all_paths(monkeypatch, outcome):

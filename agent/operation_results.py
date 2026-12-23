@@ -6,7 +6,6 @@ Token 影响：仅异常时补充一句简短原因，不增加模型调用。
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
 from typing import Any, NamedTuple
 
 from agent.channel.delivery import confirmed_delivery_scope, is_delivery_tool
@@ -47,11 +46,35 @@ def operation_receipt(name: str, payload: object) -> OperationReceipt:
     return OperationReceipt("ok")
 
 
-def tool_receipts(messages: list[dict[str, Any]]) -> Iterator[OperationReceipt]:
-    """按调用所在轮次识别工具，缺配对时仍保留回执本身的失败信息。"""
+class OperationReview(NamedTuple):
+    receipt_count: int
+    unresolved: bool
+
+
+def review_operations(messages: list[dict[str, Any]]) -> OperationReview:
+    """无总结时核对整轮证据。只有同任务后续明确完成，才能消解先前的临时等待。"""
     functions = tool_result_functions(messages)
+    count = 0
+    pending: set[str] = set()
+    unresolved = False
     for index, message in enumerate(messages):
-        if message.get("role") == "tool":
-            name = functions.get(index, {}).get("name") or message.get("name") or ""
-            content = message.get("content")
-            yield operation_receipt(name, parse_tool_result_json(content) if isinstance(content, str) else content)
+        if message.get("role") != "tool":
+            continue
+        count += 1
+        name = functions.get(index, {}).get("name") or message.get("name") or ""
+        content = message.get("content")
+        payload = parse_tool_result_json(content) if isinstance(content, str) else content
+        receipt = operation_receipt(name, payload)
+        if name == "wait_background_tasks" and index in functions and isinstance(payload, dict):
+            task_id = payload.get("task_id")
+            if isinstance(task_id, str) and task_id.strip():
+                if (receipt.status == "incomplete" and payload.get("done") is False
+                        and payload.get("task_success") is None
+                        and payload.get("reason") in ("timeout", "alert", "interrupted")):
+                    pending.add(task_id)
+                    continue
+                if receipt.status == "ok" and payload.get("done") is True:
+                    pending.discard(task_id)
+        if receipt.issue or (receipt.status == "accepted" and is_delivery_tool(name)):
+            unresolved = True
+    return OperationReview(count, unresolved or bool(pending))

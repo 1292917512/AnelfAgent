@@ -277,6 +277,7 @@ async def test_incomplete_execution_preserves_progress_without_certifying_or_mem
     ("wait_background_tasks", '{"ok":true,"reason":"completed","task_success":false}', "incomplete"),
     ("wait_background_tasks", '{"ok":true,"reason":"timeout","done":false}', "incomplete"),
     ("send_message", '{"ok":true,"status":"queued"}', "incomplete"),
+    ("send_message", '{"ok":true,"status":"accepted","task_id":"q"}', "incomplete"),
     ("tool", '{"ok":true}', "no_output"),
 ])
 async def test_no_summary_does_not_turn_tool_invocation_count_into_success(name, receipt, expected):
@@ -292,6 +293,32 @@ async def test_no_summary_does_not_turn_tool_invocation_count_into_success(name,
     assert result is not None
     assert "副作用已完成" not in result.content
     assert task_history.get_history("receipts")[0]["status"] == expected
+
+
+@pytest.mark.parametrize(("second_id", "first_reason", "status"), [
+    ("a", "timeout", "no_output"), ("a", "alert", "no_output"), ("a", "interrupted", "no_output"),
+    ("b", "timeout", "incomplete"), ("a", "completed", "incomplete"),
+])
+async def test_only_matched_wait_resolves_transient_receipt(second_id, first_reason, status):
+    mind = _fake_mind()
+    messages = []
+    for task_id, reason, success in [("a", first_reason, False), (second_id, "completed", True)]:
+        done = reason == "completed"
+        messages.extend([
+            {"role": "assistant", "tool_calls": [{"id": "reused", "function": {"name": "wait_background_tasks"}}]},
+            {"role": "tool", "tool_call_id": "reused", "content": json.dumps({
+                "task_id": task_id, "ok": True, "reason": reason, "done": done,
+                "task_success": success if done else None, "completion_ready": success,
+            })},
+        ])
+
+    async def run(*args, **kwargs):
+        kwargs["completion"].update(reason="completed", messages=messages)
+        return ""
+
+    mind.reflect.side_effect = run
+    await TaskExecutor(mind, mind).run(TaskDefinition(name="waits", prompt="p", save_result_to_memory=False))
+    assert task_history.get_history("waits")[0]["status"] == status
 
 
 async def test_cancellation_records_uncertainty_without_success_or_retry():

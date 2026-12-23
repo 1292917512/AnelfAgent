@@ -39,7 +39,7 @@ async def test_finished_delegation_requires_confirmation_in_all_notifications() 
         assert "待核验" in prompt and "后台任务完成" not in prompt and "后台任务失败" not in prompt
         joined = _format_task_completions(registry.completed(scope), [])
         assert f"({task_id})：待核验" in joined and "[后台任务完成]" not in joined
-        output = registry.read_task_output(scope, task_id)
+        output = await registry.read_task_output(scope, task_id)
         assert output["task_success"] is True and output["completion_ready"] is False
         assert registry.snapshot(scope)["completed"][0]["completion_ready"] is False
         assert registry.terminate(scope, task_id)["completion_ready"] is False
