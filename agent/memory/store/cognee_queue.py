@@ -20,15 +20,12 @@ from core.log import log
 
 from ..projection import memory_is_projectable
 from ._shared import MEM_COLUMNS_NO_EMB, projection_content_hash, row_projection_payload
+from .cognee_recovery import SUPERSEDED_SQL, recover_interrupted
 from .connection import MemoryConnectionManager, fetch_count
 
 # 投影条目类型
 ENTRY_KIND_MEMORY = "memory"
 ENTRY_KIND_GRAPH_NODE = "graph_node"
-_SUPERSEDED = (
-    "EXISTS (SELECT 1 FROM cognee_sync_queue AS newer WHERE newer.entry_kind=old.entry_kind "
-    "AND newer.entry_id=old.entry_id AND newer.id>old.id)"
-)
 
 
 class CogneeSyncQueue:
@@ -228,16 +225,7 @@ class CogneeSyncQueue:
         db = await self._conn.get_db()
         cutoff_ns = time.time_ns() - int(stale_after_seconds * 1e9)
         async with self._conn.tx(db):
-            await db.execute(
-                "DELETE FROM cognee_sync_queue AS old WHERE status='processing' "
-                f"AND updated_ns<=? AND {_SUPERSEDED}", (cutoff_ns,),
-            )
-            cursor = await db.execute(
-                "UPDATE cognee_sync_queue SET status='pending', updated_ns=? "
-                "WHERE status='processing' AND updated_ns<=?",
-                (time.time_ns(), cutoff_ns),
-            )
-        requeued = cursor.rowcount or 0
+            requeued = await recover_interrupted(db, cutoff_ns=cutoff_ns)
         if requeued:
             log(f"Cognee 投影队列回收卡死任务: {requeued} 条", "WARNING", tag="思维")
         return requeued
@@ -295,7 +283,7 @@ class CogneeSyncQueue:
         async with self._conn.tx(db):
             # 在途写入失败时，新版内容或撤回可能已经入队，旧任务不能在其后重放。
             await db.execute(
-                f"DELETE FROM cognee_sync_queue AS old WHERE old.id=? AND {_SUPERSEDED}",
+                f"DELETE FROM cognee_sync_queue AS old WHERE old.id=? AND {SUPERSEDED_SQL}",
                 (queue_id,),
             )
             now = time.time_ns()

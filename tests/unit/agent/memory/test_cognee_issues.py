@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from unittest.mock import Mock
 
 import httpx
@@ -151,9 +153,9 @@ async def test_cannot_skip_withdrawal_or_inflight_retry(store: MemoryStore, coor
     assert (await coordinator.status()).processing == 1
 
 
-@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("recovery", ["failure", "stale", "restart"])
 async def test_new_update_supersedes_interrupted_or_failed_sync(
-    store: MemoryStore, coordinator: CogneeCoordinator, restart: bool,
+    store: MemoryStore, coordinator: CogneeCoordinator, recovery: str,
 ):
     entry_id = await _add(store)
     [old] = await store.claim_cognee_sync_batch(1)
@@ -162,8 +164,14 @@ async def test_new_update_supersedes_interrupted_or_failed_sync(
     assert entry is not None
     entry.content = "latest"
     assert await store.update(entry)
-    if restart:
+    if recovery == "restart":
         await store.close()
+        fresh = MemoryStore(store._db_path)
+        try:
+            assert (await fresh.get_cognee_sync_status())["pending"] == 1
+        finally:
+            await fresh.close()
+    elif recovery == "stale":
         await store.requeue_stale_cognee_sync(0)
     else:
         await store.fail_cognee_sync(old["queue_id"], _LEGACY, max_retries=1, retry_delay_seconds=0)
@@ -171,6 +179,36 @@ async def test_new_update_supersedes_interrupted_or_failed_sync(
     [latest] = await store.claim_cognee_sync_batch(2)
     assert latest["queue_id"] > old["queue_id"] and latest["payload"]["content"] == "latest"
     assert (await store.projection_state.staged("memory", entry_id))[0]["data_id"] == "unconfirmed"
+
+
+async def test_memory_only_queue_upgrades_once_and_preserves_pending_withdrawal(store: MemoryStore):
+    with closing(sqlite3.connect(store._db_path)) as db, db:
+        db.executescript("""
+            CREATE TABLE cognee_sync_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, memory_id INTEGER NOT NULL, operation TEXT NOT NULL,
+                payload_json TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL,
+                next_retry_ns INTEGER NOT NULL, last_error TEXT NOT NULL, created_ns INTEGER NOT NULL, updated_ns INTEGER NOT NULL
+            );
+            CREATE TABLE cognee_memory_map (
+                memory_id INTEGER PRIMARY KEY, dataset_name TEXT NOT NULL, dataset_id TEXT NOT NULL,
+                data_id TEXT NOT NULL, synced_ns INTEGER NOT NULL
+            );
+            INSERT INTO cognee_memory_map VALUES(7,'global','original','published',3);
+            INSERT INTO cognee_sync_queue VALUES(40,7,'upsert','{}','pending',0,0,'',1,2);
+            INSERT INTO cognee_sync_queue VALUES(41,7,'delete','{}','processing',1,0,'TimeoutError',4,5);
+        """)
+    [item] = await store.claim_cognee_sync_batch(10)
+    assert (item["queue_id"], item["entry_kind"], item["entry_id"], item["attempts"]) == (41, "memory", 7, 1)
+    assert item["operation"] == "delete" and item["last_error"] == "TimeoutError"
+    assert (await store.get_cognee_mapping(7))["data_id"] == "published"
+    await store.complete_cognee_sync(41, 7, delete_mapping=True)
+    await store.close()
+    fresh = MemoryStore(store._db_path)
+    try:
+        assert not await fresh.get_cognee_mapping(7)
+        assert not await fresh.claim_cognee_sync_batch(10)
+    finally:
+        await fresh.close()
 
 
 async def test_importance_changes_preserve_skips_and_do_not_reset_retries(store: MemoryStore, coordinator: CogneeCoordinator):

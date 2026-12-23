@@ -18,6 +18,7 @@ import aiosqlite
 from core.log import log
 
 from ._shared import ACTIVITY_DAY_SQL, CONTENT_KEY_SQL
+from .cognee_recovery import init_cognee_queue
 from .reference_index import init_reference_index
 
 # 连接健康检查节流间隔（秒）：避免每次 get_db 都执行 SELECT 1
@@ -415,27 +416,6 @@ class MemoryConnectionManager:
         # ---- Cognee 异步投影队列与 ID 映射 ----
         # entry_kind 区分投影条目类型：memory（记忆）/ graph_node（关系节点）
         await db.execute("""
-            CREATE TABLE IF NOT EXISTS cognee_sync_queue (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                entry_kind TEXT NOT NULL DEFAULT 'memory',
-                entry_id INTEGER NOT NULL,
-                operation TEXT NOT NULL,
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                status TEXT NOT NULL DEFAULT 'pending',
-                attempts INTEGER NOT NULL DEFAULT 0,
-                next_retry_ns INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT '',
-                created_ns INTEGER NOT NULL,
-                updated_ns INTEGER NOT NULL
-            );
-        """)
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_cognee_queue_ready ON cognee_sync_queue(status, next_retry_ns, id);"
-        )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_cognee_queue_source ON cognee_sync_queue(entry_kind, entry_id);"
-        )
-        await db.execute("""
             CREATE TABLE IF NOT EXISTS cognee_entry_map (
                 entry_kind TEXT NOT NULL DEFAULT 'memory',
                 entry_id INTEGER NOT NULL,
@@ -477,8 +457,7 @@ class MemoryConnectionManager:
             "TEXT NOT NULL DEFAULT ''",
         )
         await self._ensure_column(db, "cognee_entry_map", "documents_json", "TEXT NOT NULL DEFAULT '[]'")
-        # 上次进程异常退出时可能遗留 processing，启动后安全重试。
-        await db.execute("UPDATE cognee_sync_queue SET status='pending' WHERE status='processing'")
+        await init_cognee_queue(db)
 
         # ---- 关系图谱（权威存储；cognee 仅为其投影层） ----
         # 节点：实体型（user/group，key 与实体 scope 标签同构）+ 自由型（person/topic/...）
