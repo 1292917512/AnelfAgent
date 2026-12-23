@@ -16,11 +16,12 @@ import uvicorn
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette._utils import get_route_path
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Match, Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from core.http_endpoints import handles_own_auth
 from core.log import log
@@ -272,13 +273,28 @@ _AUTH_EXEMPT = frozenset({
 })
 
 
-class _AuthMiddleware(BaseHTTPMiddleware):
-    """API 密码保护中间件。仅拦截 /api/* 请求，SPA 静态文件不受影响。"""
+class _AuthMiddleware:
+    """只读 HTTP 请求头和路由信息，原样转发上下行 ASGI 流与断连信号。"""
 
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        path = request.url.path
-        if not path.startswith("/api/") or path in _AUTH_EXEMPT:
-            return await call_next(request)
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            path = get_route_path(scope)
+            if path.startswith(("/api/", "/v1")):
+                error = self._authorize(Request(scope), path)
+                if error is not None:
+                    await error(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    def _authorize(request: Request, path: str) -> JSONResponse | None:
+        if path.startswith("/v1"):
+            return _bearer_error(request)
+        if path in _AUTH_EXEMPT:
+            return None
 
         module_routes: dict[str, list[Route]] = getattr(request.app.state, "module_auth_routes", {})
         for prefix, routes in module_routes.items():
@@ -288,47 +304,33 @@ class _AuthMiddleware(BaseHTTPMiddleware):
                 matched, _ = route.matches(request.scope)
                 if matched == Match.FULL:
                     if handles_own_auth(route.endpoint):
-                        return await call_next(request)
+                        return None
                     break
 
         try:
             password = _load_auth_password()
         except AuthConfigurationError:
             return JSONResponse({"error": "auth_configuration_unavailable"}, status_code=503)
-        if not password:
-            return await call_next(request)
-
-        token = request.cookies.get("_anelf_token", "")
-        if token == _make_token(password):
-            return await call_next(request)
-
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if password and request.cookies.get("_anelf_token", "") != _make_token(password):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return None
 
 
-class _V1BearerAuthMiddleware(BaseHTTPMiddleware):
-    """保护 /v1/* 的独立 Bearer API Key 鉴权。"""
-
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        path = request.url.path
-        if not path.startswith("/v1"):
-            return await call_next(request)
-        if request.method == "OPTIONS":
-            return await call_next(request)
-
-        authorization = request.headers.get("authorization", "")
-        token = extract_bearer_token(authorization)
-        if not verify_bearer_api_key(token):
-            return JSONResponse(
-                {
-                    "error": {
-                        "message": "Invalid API key",
-                        "type": "invalid_request_error",
-                        "code": "invalid_api_key",
-                    }
-                },
-                status_code=401,
-            )
-        return await call_next(request)
+def _bearer_error(request: Request) -> JSONResponse | None:
+    """独立校验 /v1 的 Bearer API Key。"""
+    if request.method == "OPTIONS":
+        return None
+    token = extract_bearer_token(request.headers.get("authorization", ""))
+    if verify_bearer_api_key(token):
+        return None
+    return JSONResponse(
+        {"error": {
+            "message": "Invalid API key",
+            "type": "invalid_request_error",
+            "code": "invalid_api_key",
+        }},
+        status_code=401,
+    )
 
 
 def _register_domain_error_handlers(app: FastAPI) -> None:
@@ -371,7 +373,6 @@ def create_app() -> FastAPI:
     _ensure_strict_password()
     _register_domain_error_handlers(app)
     app.add_middleware(_AuthMiddleware)
-    app.add_middleware(_V1BearerAuthMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],

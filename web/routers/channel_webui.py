@@ -167,7 +167,7 @@ async def proxy_channel_webui(channel_id: str, request: Request, path: str = "")
 @router.websocket("/{channel_id}/webui/{path:path}")
 async def proxy_channel_webui_ws(websocket: WebSocket, channel_id: str, path: str = "") -> None:
     """桥接频道 WebUI 的 WebSocket 连接（鉴权与 HTTP 代理一致）。"""
-    # BaseHTTPMiddleware 不覆盖 ws scope，这里手动执行与 _AuthMiddleware 同等的校验
+    # WebSocket 在握手时独立校验，与 HTTP API 使用相同的身份凭据。
     import hmac
 
     from web.server import _load_auth_password, _make_token

@@ -10,6 +10,41 @@ from core.path import ConfigPaths
 from web import server
 
 
+async def test_http_auth_preserves_disconnect_and_does_not_consume_body() -> None:
+    from starlette.types import Message, Receive, Scope, Send
+
+    calls = []
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        pytest.fail(f"客户端已断开，不应伪造响应 {message}")
+
+    async def stream(scope: Scope, incoming: Receive, outgoing: Send) -> None:
+        assert incoming is receive and outgoing is send
+        calls.append(await incoming())
+
+    middleware = server._AuthMiddleware(stream)
+    await middleware({"type": "http", "path": "/webui/assets/app.js"}, receive, send)
+    assert calls == [{"type": "http.disconnect"}]
+
+
+def test_v1_uses_bearer_independently_of_webui_cookie(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(server, "verify_bearer_api_key", lambda token: token == "local-test")
+    client.cookies.set("_anelf_token", server._make_token("test-secret"))
+    rejected = client.get("/v1/missing")
+    assert rejected.status_code == 401 and rejected.json()["error"]["code"] == "invalid_api_key"
+    assert client.get("/v1/missing", headers={"Authorization": "Bearer local-test"}).status_code == 404
+    assert client.options("/v1/missing").status_code == 404
+
+
+def test_mounted_api_uses_the_same_path_as_the_router(client: TestClient):
+    mounted = TestClient(client.app, root_path="/anelf")
+    assert mounted.get("/anelf/api/missing").status_code == 401
+    assert mounted.get("/anelf/v1/missing").status_code == 401
+
+
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     dist = tmp_path / "dist"
