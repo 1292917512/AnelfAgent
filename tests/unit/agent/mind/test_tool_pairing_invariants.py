@@ -246,24 +246,32 @@ class TestAtomicChainAppend:
 
         async def fake_execute(mind, tc, iteration, anything=None):
             if tc.name == "recognize_image":
-                return json.dumps({"_multimodal": True, "text": "t", "images": ["x.png"]})
+                data = base64.b64encode(f"image-{tc.id}".encode()).decode()
+                return json.dumps({"_multimodal": True, "text": "t", "images": ["data:image/png;base64," + data]})
             return json.dumps({"tool": tc.name})
 
-        async def fake_append(mind, target, images, **kwargs):
-            if images:
-                target.append({"role": "user", "content": [{"type": "text", "text": "img"}]})
+        from agent.context.message_schema import normalize_for_send
+        from agent.llm.config import LLMClientConfig
+
+        mock_mind.models = SimpleNamespace(llm=SimpleNamespace(config=LLMClientConfig(name="v", supports_vision=True)))
 
         monkeypatch.setattr(tl, "execute_one_tool", fake_execute)
-        monkeypatch.setattr(tl, "_append_multimodal_result", fake_append)
 
         tool_chain: List[dict] = []
         result = SimpleNamespace(content="")
-        calls = [_tc("recognize_image", "a"), _tc("run_shell_command", "b")]
+        calls = [_tc("recognize_image", "a"), _tc("run_shell_command", "b"), _tc("recognize_image", "c")]
+        calls[-1].arguments = '{"image_id":"c"}'
         await tl.execute_tool_calls(mock_mind, tool_chain, result, calls, 1,
                                     available_tool_names={"recognize_image", "run_shell_command"})
-        assert [m["role"] for m in tool_chain] == ["assistant", "tool", "tool", "user"]
-        assert tool_chain[1]["tool_call_id"] == "a"
-        assert tool_chain[2]["tool_call_id"] == "b"
+        assert [m["role"] for m in tool_chain] == ["assistant", "tool", "tool", "tool", "user", "user"]
+        assert [m["tool_call_id"] for m in tool_chain[1:4]] == ["a", "b", "c"]
+        assert [m["_source"]["position"] for m in tool_chain[4:]] == [1, 3]
+        for message, name in zip(tool_chain[4:], ("a", "c"), strict=True):
+            assert base64.b64encode(f"image-{name}".encode()).decode() in str(message["content"][1])
+        wire = normalize_for_send(tool_chain)
+        for position in (1, 3):
+            assert f"第 {position} 项 recognize_image" in str(wire)
+        assert "_source" not in str(wire) and "_layer" not in str(wire)
 
 
 class TestLengthRecoveryPairing:

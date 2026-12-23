@@ -83,6 +83,17 @@ class TestSectionDiff:
         assert updated is not None
         assert next(item for item in updated["sections"] if item["layer"] == "tool_chain")["changed"] is True
 
+        messages.append({
+            "role": "user", "_layer": "tool_chain", "_sensitive_result": True,
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,temporary-image"}}],
+        })
+        await snapshot.arm()
+        assert await snapshot.try_capture(messages, [], "fake")
+        assert "temporary-image" not in json.dumps(snapshot.get())
+        assert "temporary-image" in str(messages[-1])
+        for path in tmp_path.glob("snapshot_*.json"):
+            assert "temporary-image" not in path.read_text(encoding="utf-8")
+
     async def test_first_capture_no_baseline(self, snapshot: ContextSnapshot) -> None:
         """首次快照无基线：changed 为 None。"""
         await snapshot.arm()

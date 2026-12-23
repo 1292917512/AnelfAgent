@@ -85,8 +85,11 @@ async def prepare_round_context(
     history_end = len(ctx.tool_chain) if pending_start is None else pending_start
     from agent.memory.access import effective_mode
 
-    latest_input = latest_user_text(ctx.base_messages + ctx.tool_chain)
-    provider_msgs = await collect_provider_messages(getattr(mind.models.llm, "config", None), ctx.current_scope, latest_input)
+    current_messages = ctx.base_messages + ctx.tool_chain
+    latest_input = latest_user_text(current_messages)
+    provider_msgs = await collect_provider_messages(
+        getattr(mind.models.llm, "config", None), ctx.current_scope, latest_input, current_messages,
+    )
     from agent.memory.probe import deep_probe_hub
     for message in provider_msgs:
         if message.get("_source", {}).get("provider") == "memory_deep_probe":

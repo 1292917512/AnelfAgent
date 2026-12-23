@@ -1,25 +1,30 @@
 """实时环境快照的文本与媒体消息构建。
 
-模型可见：各提供者的最新快照与媒体，保留来源和层标记。
-Token：沿用媒体上限与降级引用，不新增内容或调用。
+模型可见：各提供者的最新快照与媒体，已在本次消息中的画面只提示复用。
+Token：每次最多三张环境图，省去与工具或入站附件重合的视觉输入。
 缓存：仍位于工具链之后、执行状态之前，不修改历史前缀。
 """
 
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Optional
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.context.media import build_image_blocks
+from agent.llm.image_utils import image_attachment_source, image_reference_text
+from agent.llm.types import ImageContent
 from agent.messages.media import media_reference
 from core.log import log
 
 if TYPE_CHECKING:
-    from agent.llm import ImageContent
     from agent.llm.config import LLMClientConfig
 
 
-async def collect_provider_messages(config: "LLMClientConfig | None", scope: str, focus: str = "") -> List[Dict]:
+async def collect_provider_messages(
+    config: LLMClientConfig | None, scope: str, focus: str = "",
+    existing_messages: Sequence[Mapping[str, Any]] = (),
+) -> List[Dict]:
     """收集上下文提供者的当前最新快照，封装为注入消息列表。
 
     注入位置在工具链之后、exec_context 之前（每轮组装点调用）：
@@ -51,14 +56,16 @@ async def collect_provider_messages(config: "LLMClientConfig | None", scope: str
         for clip in clips:
             ref_lines: List[str] = []
             for m in clip.media:
-                if m.kind == "image" and vision:
-                    from agent.llm.types import ImageContent
-                    images.append(ImageContent(
-                        data=m.data, mime_type=m.mime_type or "image/jpeg",
-                        is_url=m.is_url,
-                    ))
-                else:
-                    ref_lines.append(media_reference(m.kind, m.data))
+                source = m.data
+                if m.kind == "image":
+                    image = ImageContent(data=source, mime_type=m.mime_type or "image/jpeg", is_url=m.is_url)
+                    if vision:
+                        images.append(image)
+                        continue
+                    source = await image_attachment_source(image)
+                ref = media_reference(m.kind, source)
+                if ref not in clip.text and ref not in ref_lines:
+                    ref_lines.append(ref)
             text = clip.text
             if ref_lines:
                 refs = " ".join(ref_lines)
@@ -71,12 +78,12 @@ async def collect_provider_messages(config: "LLMClientConfig | None", scope: str
                     "_source": {"origin": "context_provider", "provider": clip.source},
                 })
         if images and config is not None:
-            media_msg = await build_provider_media_message(images, config)
+            media_msg = await build_provider_media_message(images, config, existing_messages)
             if media_msg is not None:
                 messages.append(media_msg)
             else:
                 # 全部加载/下载失败：降级为标签引用，不静默丢图
-                refs = " ".join(media_reference("image", i.data) for i in images)
+                refs = " ".join(media_reference("image", image_reference_text(i)) for i in images[:_MAX_PROVIDER_IMAGES])
                 messages.append({
                     "role": "system",
                     "content": f"[环境媒体] {refs}（画面加载失败，未能直注）",
@@ -106,6 +113,7 @@ def _sample_head_middle_tail(images: List["ImageContent"], limit: int) -> List["
 async def build_provider_media_message(
         images: List["ImageContent"],
         config: "LLMClientConfig",
+        existing_messages: Sequence[Mapping[str, Any]] = (),
 ) -> Optional[Dict]:
     """把 provider 快照附带的画面组一条 user 角色多模态注入消息（视觉模型）。
 
@@ -114,14 +122,21 @@ async def build_provider_media_message(
     图在文前（时间序=相关性序），位置在工具链之后、exec_context 之前，
     不触碰 stable/历史前缀缓存。无有效画面时返回 None（调用方不追加）。
     """
-    sampled = _sample_head_middle_tail(images, _MAX_PROVIDER_IMAGES)
-    blocks = await build_image_blocks(sampled, config)
+    unique = list({image.data: image for image in images}.values())
+    sampled = _sample_head_middle_tail(unique, _MAX_PROVIDER_IMAGES)
+    blocks = await build_image_blocks(sampled, config, existing_messages)
     image_count = sum(block["type"] == "image_url" for block in blocks)
     if not image_count:
+        # 已有原图时只附复用或失败说明，避免把重复图片误报为加载失败。
+        if existing_messages and blocks:
+            return {
+                "role": "system", "content": " ".join(block["text"] for block in blocks),
+                "_layer": "provider", "_source": {"origin": "context_provider"},
+            }
         return None
     notes: List[str] = []
-    if len(images) > len(sampled):
-        notes.append(f"共 {len(images)} 张，抽样展示 {len(sampled)} 张（头/中/尾）")
+    if len(unique) > len(sampled):
+        notes.append(f"共 {len(unique)} 张，抽样展示 {len(sampled)} 张（头/中/尾）")
     note_text = f"（{'；'.join(notes)}）" if notes else ""
     blocks.append({
         "type": "text",

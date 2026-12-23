@@ -414,3 +414,60 @@ class TestToolImageInjection:
             _make_mind(LLMClientConfig(name="t", supports_vision=False)), chain, [ImageContent(data=_TINY_B64)],
         )
         assert chain == []
+
+
+async def test_provider_reuses_tool_frame_only_while_present(tmp_path, monkeypatch):
+    from core.context_provider import ContextMedia, ContextProviderRegistry, VolatileClip
+
+    path = tmp_path / "screen.jpg"
+    path.write_bytes(base64.b64decode(_TINY_B64))
+    clip = VolatileClip("画面已更新", [ContextMedia.image(str(path))], "vision")
+
+    async def collect(*args, **kwargs):
+        return [clip], []
+
+    monkeypatch.setattr(ContextProviderRegistry, "collect", collect)
+    config = LLMClientConfig(name="v", supports_vision=True)
+    previous = []
+    await _append_multimodal_result(_make_mind(config), previous, [ImageContent(data=str(path))])
+    original = copy.deepcopy(previous)
+    result = await providers.collect_provider_messages(config, "scope", existing_messages=previous)
+    assert previous == original
+    assert "image_url" not in str(result) and "加载失败" not in str(result)
+    assert "画面已更新" in str(result)
+    path.write_bytes(b"changed-image-bytes")
+    result = await providers.collect_provider_messages(config, "scope", existing_messages=previous)
+    assert "image_url" in str(result)
+    path.write_bytes(base64.b64decode(_TINY_B64))
+    result = await providers.collect_provider_messages(config, "scope")
+    assert "image_url" in str(result)
+
+
+def test_inline_tool_image_never_leaks_into_text_receipt() -> None:
+    encoded = base64.b64encode(b"frame" * 1024).decode()
+    output = json.dumps({"_multimodal": True, "images": [encoded], "image_path": encoded})
+    receipt, images = split_multimodal_result(output)
+    assert len(receipt) < 160 and images[0].data == encoded
+
+
+async def test_text_provider_uses_local_reference_and_bounds_image_receipts(tmp_path, monkeypatch):
+    from core.context_provider import ContextMedia, ContextProviderRegistry, VolatileClip
+    from core.path import ConfigPaths
+
+    monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
+    inline = f"data:image/png;base64,{_TINY_B64}"
+    clip = VolatileClip("屏幕", [ContextMedia.image(inline)] * 2, "vision")
+
+    async def collect(*args, **kwargs):
+        return [clip], []
+
+    monkeypatch.setattr(ContextProviderRegistry, "collect", collect)
+    result = await providers.collect_provider_messages(LLMClientConfig(name="t", supports_vision=False), "scope")
+    saved, = (tmp_path / "image").iterdir()
+    assert saved.read_bytes() == base64.b64decode(_TINY_B64)
+    assert result[0]["content"].count(saved.name) == 1 and _TINY_B64 not in str(result)
+    path = "/folder" * 90 + "/long.jpg"
+    refs = [_TINY_B64, _TINY_B64, path, *(f"shot{i}.jpg" for i in range(8))]
+    receipt, images = split_multimodal_result(json.dumps({"_multimodal": True, "images": refs}))
+    assert _TINY_B64 not in receipt and path in receipt
+    assert len(images) == 6 and json.loads(receipt)["omitted_images"] == 4

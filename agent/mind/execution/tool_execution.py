@@ -459,10 +459,11 @@ async def execute_tool_calls(
             })
         # 多模态工具结果：候选图片注入上下文，让视觉模型直接看到
         try:
-            if images and not process_failed and tc.id not in blocked_results:
+            if images and not process_failed and tc.id not in blocked_results and tc.id not in cancelled_calls:
                 await _await_with_abort(_append_multimodal_result(
                     mind, multimodal_msgs, images,
                     existing_messages=[*(base_messages or []), *tool_chain],
+                    tool_name=tc.name, position=len(batch_msgs), sensitive_result=tc.id in sensitive_results,
                 ), abort_event)
         except Exception as exc:
             process_failed = True

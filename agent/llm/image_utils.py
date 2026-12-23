@@ -171,9 +171,11 @@ async def download_video_to_base64(url: str, timeout: float = 120.0) -> Optional
 
 def _looks_like_file_path(data: str) -> bool:
     """Detect if data string is a local file path rather than base64."""
-    if data.startswith(_BASE64_MAGIC_PREFIXES) or data.startswith("data:"):
+    if data.startswith("data:"):
         return False
-    if "/" not in data and "\\" not in data:
+    if "." in data or "\\" in data or ":" in data:
+        return True
+    if data.startswith(_BASE64_MAGIC_PREFIXES) or "/" not in data:
         return False
     # 真实存在的路径优先（长度不设限：长路径也是路径）；
     # 不存在时按 base64 特征二次判断，
@@ -240,12 +242,21 @@ def _persist_inline_image(image: ImageContent) -> str:
 
 
 def may_be_inline_image(image: ImageContent) -> bool:
-    """短图按编码特征判断，长路径由工作线程进一步确认。"""
+    """短图按编码特征判断，含明确路径字符的本地引用保留原路径。"""
     if image.data.startswith("data:"):
         return True
     if image.is_url or image.data.startswith(("http://", "https://")):
         return False
-    return len(image.data) > 500 or image.data.startswith(_BASE64_MAGIC_PREFIXES)
+    data = image.data
+    if "." in data or "\\" in data or ":" in data:
+        return False
+    return (len(data) > 500 or data.startswith(_BASE64_MAGIC_PREFIXES)
+            or (len(data) >= 16 and len(data) % 4 == 0 and data.endswith("=")))
+
+
+def image_reference_text(image: ImageContent) -> str:
+    """工具回执与错误提示可以携带路径或地址，但不回显图片编码。"""
+    return "[内联图片]" if may_be_inline_image(image) else image.data
 
 
 async def image_attachment_source(image: ImageContent) -> str:
@@ -263,10 +274,9 @@ async def image_attachment_source(image: ImageContent) -> str:
 def _prepare_local_image(image: ImageContent) -> ImageContent:
     """文件读取、内联数据校验与压缩在同一工作线程内完成。"""
     if _looks_like_file_path(image.data):
-        image = load_image_from_path(image.data)
-    elif may_be_inline_image(image):
-        image = _decode_inline_image(image)[0]
-    return optimize_for_vision(image)
+        return optimize_for_vision(load_image_from_path(image.data))
+    decoded, raw = _decode_inline_image(image)
+    return _optimize_decoded(decoded, raw)
 
 
 async def _prepare_one(img: ImageContent) -> tuple[ImageContent | None, str]:
@@ -306,7 +316,7 @@ async def ensure_base64_report(
             prepared.append(loaded)
             url_fallbacks.append(img.data[:80])
         else:
-            failed.append(img.data[:80])
+            failed.append(image_reference_text(img)[:80])
     return prepared, url_fallbacks, failed
 
 
@@ -333,7 +343,15 @@ def optimize_for_vision(
         raw = base64.b64decode(image.data)
     except Exception:
         return image
+    return _optimize_decoded(image, raw, max_long_edge, max_kb)
 
+
+def _optimize_decoded(
+    image: ImageContent, raw: bytes, max_long_edge: int = _MAX_LONG_EDGE, max_kb: int = _MAX_IMAGE_KB,
+) -> ImageContent:
+    """已校验的内联图片复用解码结果。"""
+    if image.mime_type == "image/gif":
+        return image
     try:
         from PIL import Image as PILImage
     except ImportError:
@@ -361,7 +379,7 @@ def optimize_for_vision(
 
         if needs_resize:
             scale = max_long_edge / max(w, h)
-            img = img.resize((int(w * scale), int(h * scale)), PILImage.Resampling.LANCZOS)
+            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), PILImage.Resampling.LANCZOS)
 
         if img.mode in ("RGBA", "P", "LA"):
             img = img.convert("RGB")

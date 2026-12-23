@@ -56,7 +56,9 @@ def redact_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
     for message in messages:
         copied = dict(message)
         sensitive_result = copied.pop("_sensitive_result", False) is True
-        if message.get("role") == "tool" and isinstance(content := message.get("content"), str):
+        if sensitive_result and isinstance(message.get("content"), list):
+            copied["content"] = _SENSITIVE_RESULT_PLACEHOLDER
+        elif message.get("role") == "tool" and isinstance(content := message.get("content"), str):
             copied["content"] = redact_tool_result(content, sensitive_result=sensitive_result)
         if calls := message.get("tool_calls"):
             copied["tool_calls"] = [

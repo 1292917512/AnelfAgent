@@ -15,9 +15,33 @@ from agent.llm.config import LLMClientConfig
 from agent.llm.types import ImageContent
 
 
-def _image_key(url: str) -> str:
-    """内联图按编码内容判重，远程图按完整地址判重。"""
-    return url.partition(",")[2] if url.startswith("data:image/") else url
+def _already_present(
+    prepared: Sequence[ImageContent], messages: Sequence[Mapping[str, Any]],
+) -> set[str]:
+    """仅与候选编码做全量比较，不切片或复制历史中的大型 Data URL。"""
+    if not prepared or not messages:
+        return set()
+    candidates: dict[int, list[str]] = {}
+    for image in prepared:
+        candidates.setdefault(len(image.data), []).append(image.data)
+    seen: set[str] = set()
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "image_url":
+                continue
+            value = block.get("image_url")
+            url = value.get("url") if isinstance(value, dict) else value
+            if not isinstance(url, str):
+                continue
+            start = url.find(",") + 1 if url.startswith("data:image/") else 0
+            for data in candidates.get(len(url) - start, ()):
+                if url.endswith(data):
+                    seen.add(data)
+                    break
+    return seen
 
 
 async def build_image_blocks(
@@ -41,29 +65,17 @@ async def build_image_blocks(
             fallbacks = []
     else:
         prepared = [image for image in sources if image.is_url]
-        failed = [image.data[:80] for image in sources if not image.is_url]
+        failed = [image_utils.image_reference_text(image)[:80] for image in sources if not image.is_url]
         fallbacks = []
-    seen: set[str] = set()
-    for message in existing_messages:
-        content = message.get("content")
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if not isinstance(block, dict) or block.get("type") != "image_url":
-                continue
-            value = block.get("image_url")
-            url = value.get("url") if isinstance(value, dict) else value
-            if isinstance(url, str):
-                seen.add(_image_key(url))
+    seen = _already_present(prepared, existing_messages)
     blocks: list[dict[str, Any]] = []
     for image in prepared:
-        block = image.to_openai_block(flat_url=config.use_flat_image_url)
-        key = _image_key(image.data)
+        key = image.data
         if key in seen:
             duplicates += 1
             continue
         seen.add(key)
-        blocks.append(block)
+        blocks.append(image.to_openai_block(flat_url=config.use_flat_image_url))
     notices: list[str] = []
     if duplicates:
         notices.append(f"{duplicates} 张相同图片已在当前上下文中，请直接查看已有原图，无需再次识别。")

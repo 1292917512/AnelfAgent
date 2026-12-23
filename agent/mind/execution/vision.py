@@ -1,7 +1,7 @@
 """会话媒体处理：视觉模型直传、非视觉模型引用与图片转存。
 
-模型可见：入站图片和工具图片共用原图加载，失败明确提示，不另起识图调用。
-Token：工具内联图片与文字分离；当前上下文中的相同原图不重复注入。
+模型可见：入站图片归属发送者，工具图片注明调用的序号与名称，失败明确提示。
+Token：每个带图工具约增加十个标记，内联编码不进入文字，当前上下文中的原图只注入一次。
 缓存：入站图片保留消息归属，工具图片追加在整批回执之后，不改已有前缀。
 """
 
@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List
 
 from agent.context.media import build_image_blocks
-from agent.llm.image_utils import image_attachment_source, may_be_inline_image
+from agent.llm.image_utils import image_attachment_source, image_reference_text, may_be_inline_image
 from agent.llm.types import ImageContent
 from agent.messages.media import media_path_reference, media_reference
 from core.log import log
@@ -101,11 +101,15 @@ def split_multimodal_result(output: str) -> tuple[str, list[ImageContent]]:
     references = parsed.get("images")
     if not isinstance(references, list):
         return output, []
+    unique = dict.fromkeys(p for p in references if isinstance(p, str) and p)
     images = [ImageContent(data=p, is_url=p.startswith(("http://", "https://")))
-              for p in references if isinstance(p, str) and p][:_MAX_TOOL_RESULT_IMAGES]
-    parsed["images"] = ["[内联图片]" if image.data.startswith("data:") else image.data for image in images]
-    if isinstance(parsed.get("image_path"), str) and parsed["image_path"].startswith("data:"):
-        parsed["image_path"] = "[内联图片]"
+              for p in list(unique)[:_MAX_TOOL_RESULT_IMAGES]]
+    parsed["images"] = [image_reference_text(image) for image in images]
+    if len(unique) > len(images):
+        parsed["omitted_images"] = len(unique) - len(images)
+    path = parsed.get("image_path")
+    if isinstance(path, str):
+        parsed["image_path"] = image_reference_text(ImageContent(data=path))
     return json.dumps(parsed, ensure_ascii=False), images
 
 
@@ -115,6 +119,9 @@ async def _append_multimodal_result(
         images: list[ImageContent],
         *,
         existing_messages: Sequence[Mapping] = (),
+        tool_name: str = "",
+        position: int = 0,
+        sensitive_result: bool = False,
 ) -> None:
     """将工具原图或加载失败提示追加到批次尾部，已有原图只追加复用提示。"""
     if not images:
@@ -125,9 +132,13 @@ async def _append_multimodal_result(
 
     blocks = await build_image_blocks(images, config, [*existing_messages, *tool_chain])
     if blocks:
-        tool_chain.append({
-            "role": "user", "content": [{"type": "text", "text": "上方工具返回的图片，请结合调用要求查看。"}, *blocks],
-            "_layer": "tool_chain", "_source": {"origin": "tool_media"},
-        })
+        caption = f"本批第 {position} 项 {tool_name} 的图片。" if tool_name else "上方工具返回的图片。"
+        message: dict[str, Any] = {
+            "role": "user", "content": [{"type": "text", "text": caption}, *blocks],
+            "_layer": "tool_chain", "_source": {"origin": "tool_media", "tool": tool_name, "position": position},
+        }
+        if sensitive_result:
+            message["_sensitive_result"] = True
+        tool_chain.append(message)
     count = sum(block["type"] == "image_url" for block in blocks)
     log(f"多模态工具结果: 注入 {count} 张候选图片", "DEBUG", tag="思维")
