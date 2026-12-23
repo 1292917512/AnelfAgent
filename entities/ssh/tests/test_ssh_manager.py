@@ -23,11 +23,11 @@ from entities.ssh.manager import (
     STATUS_ERROR,
     SshCommandInterrupted,
     SshConnectionManager,
-    _decode_remote_text,
     _probe_tcp,
     compose_exec_command,
     extract_captured_pwd,
 )
+from entities.ssh.output import decode_remote_text
 from entities.ssh.store import SshConfigStore
 
 # 探测专项用例需要真实 _probe_tcp（autouse fixture 会替换模块属性）
@@ -57,8 +57,10 @@ class HangOpen:
 class WaitError:
     """命令执行阶段抛出的异常（命令已在远端启动）。"""
 
-    def __init__(self, exc: BaseException) -> None:
+    def __init__(self, exc: BaseException, stdout: str = "", stderr: str = "") -> None:
         self.exc = exc
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 class FakeProcess:
@@ -67,11 +69,16 @@ class FakeProcess:
     def __init__(self, outcome: Any) -> None:
         self._outcome = outcome
         self.closed = False
+        self.returncode = getattr(outcome, "returncode", None)
+        self.stdout, self.stderr = asyncio.StreamReader(), asyncio.StreamReader()
+        for stream, field in ((self.stdout, "stdout"), (self.stderr, "stderr")):
+            data = getattr(outcome, field, b"")
+            stream.feed_data(data.encode() if isinstance(data, str) else data)
+            stream.feed_eof()
 
-    async def wait(self, timeout: float | None = None) -> Any:
+    async def wait_closed(self) -> None:
         if isinstance(self._outcome, WaitError):
             raise self._outcome.exc
-        return self._outcome
 
     def close(self) -> None:
         self.closed = True
@@ -94,7 +101,7 @@ class FakeSftp:
 
 
 class FakeConn:
-    """模拟 asyncssh.SSHClientConnection（create_process + wait 两阶段）。"""
+    """模拟 asyncssh.SSHClientConnection 的会话创建与字节流。"""
 
     def __init__(self, run_outcomes: List[Any]) -> None:
         # 每个元素：FakeResult（成功）/ OpenError（打开失败）/ WaitError（执行中失败）
@@ -104,7 +111,7 @@ class FakeConn:
         self.sftp = FakeSftp()
         self.closed = False
 
-    async def create_process(self, command: str, **kwargs: Any) -> FakeProcess:
+    async def create_session(self, factory: Any, command: str, **kwargs: Any) -> tuple[MagicMock, FakeProcess]:
         self.run_commands.append(command)
         outcome = self._run_outcomes.pop(0)
         if isinstance(outcome, OpenError):
@@ -113,7 +120,7 @@ class FakeConn:
             await asyncio.sleep(30)
         process = FakeProcess(outcome)
         self.processes.append(process)
-        return process
+        return MagicMock(), process
 
     async def start_sftp_client(self) -> FakeSftp:
         return self.sftp
@@ -233,6 +240,35 @@ class TestProxyPolicy:
 
 
 class TestExecute:
+    @pytest.mark.parametrize("failure", [asyncssh.ConnectionLost("lost ack"), TimeoutError()])
+    async def test_lost_exec_ack_never_replays(self, manager, failure):
+        class LostAck(FakeConn):
+            async def create_session(self, factory, command, **kwargs):
+                channel = MagicMock()
+                channel.get_encoding.return_value = (None, "strict")
+                factory().connection_made(channel)
+                self.run_commands.append(command)
+                raise failure
+
+        connection = LostAck([])
+        with patch("entities.ssh.manager.asyncssh.connect", AsyncMock(return_value=connection)) as connect:
+            with pytest.raises(SshCommandInterrupted, match="可能已提交"):
+                await manager.execute("deploy")
+        assert len(connection.run_commands) == 1 and connect.await_count == 1
+
+    async def test_raw_call_uses_login_shell_without_mutating_posix_directory(self, manager):
+        connection = FakeConn([FakeResult(0, "__ANELF_PWD_BEGIN__/project__ANELF_PWD_END__\n"),
+                               FakeResult(0, "C:\\Users\\demo"), FakeResult()])
+        with patch("entities.ssh.manager.asyncssh.connect", AsyncMock(return_value=connection)):
+            await manager.execute("cd /project")
+            result = await manager.execute("echo %CD%", raw=True)
+            assert result["work_dir"] == result["requested_work_dir"] == "" and not result["work_dir_tracking"]
+            assert manager.get_snapshot("web")["work_dir"] == "/project"
+            with pytest.raises(ValueError, match="work_dir"):
+                await manager.execute("dir", raw=True, work_dir="other")
+            await manager.execute("ls")
+        assert connection.run_commands[1:] == ["echo %CD%", compose_exec_command("ls", "/project", True)]
+
     async def test_structured_result(self, manager: SshConnectionManager) -> None:
         fake = FakeConn([FakeResult(0, "hello\n", "")])
         with patch("entities.ssh.manager.asyncssh.connect", AsyncMock(return_value=fake)):
@@ -351,7 +387,7 @@ class TestExecute:
         self, manager: SshConnectionManager,
     ) -> None:
         """命令执行中断开（对端关机等）→ 立即抛 SshCommandInterrupted，不重连。"""
-        fake = FakeConn([WaitError(asyncssh.ConnectionLost("Connection reset by peer"))])
+        fake = FakeConn([WaitError(asyncssh.ConnectionLost("Connection reset by peer"), "完成 2 项", "warning")])
         connect_mock = AsyncMock(return_value=fake)
         with patch("entities.ssh.manager.asyncssh.connect", connect_mock):
             with pytest.raises(SshCommandInterrupted) as excinfo:
@@ -360,6 +396,7 @@ class TestExecute:
         assert err.connection == "web"
         assert "reset" in err.reason
         assert err.elapsed_ms >= 0
+        assert err.stdout == "完成 2 项" and err.stderr == "warning"
         # 关键断言：未做任何重连尝试
         assert connect_mock.call_count == 1
         snapshot = manager.get_snapshot("web")
@@ -367,11 +404,12 @@ class TestExecute:
         assert snapshot["status"] == STATUS_DISCONNECTED
 
     async def test_command_timeout_closes_process(self, manager: SshConnectionManager) -> None:
-        """命令超时 → 关闭执行通道（防远端进程在池化连接上滞留）并上抛超时。"""
+        """命令超时关闭执行通道，并与 Web 共用结果未知的回执。"""
         fake = FakeConn([WaitError(asyncio.TimeoutError())])
         with patch("entities.ssh.manager.asyncssh.connect", AsyncMock(return_value=fake)):
-            with pytest.raises(asyncio.TimeoutError):
-                await manager.execute("sleep 999")
+            result = await manager.execute("sleep 999")
+            assert result["timed_out"] and result["outcome"] == "unknown"
+            assert result["retryable"] is False
         assert fake.processes[0].closed is True
 
     async def test_cancellation_closes_process(self, manager: SshConnectionManager) -> None:
@@ -566,7 +604,7 @@ class TestComposeExecCommand:
         assert composed.startswith("cd '/my dir/app' && {")
 
     def test_tracking_disabled_legacy_concat(self) -> None:
-        assert compose_exec_command("ls", "/var/log", False) == "cd /var/log && ls"
+        assert compose_exec_command("ls; whoami", "/var/log", False) == "cd /var/log && {\nls; whoami\n}"
         assert compose_exec_command("ls", "", False) == "ls"
 
 
@@ -664,7 +702,7 @@ class TestWorkDirTracking:
         fake = FakeConn([FakeResult(0, "x", "")])
         with patch("entities.ssh.manager.asyncssh.connect", AsyncMock(return_value=fake)):
             result = await manager.execute("ls", work_dir="/var/log")
-        assert fake.run_commands == ["cd /var/log && ls"]
+        assert fake.run_commands == ["cd /var/log && {\nls\n}"]
         assert result["work_dir"] == ""
 
     async def test_disconnect_resets_work_dir(
@@ -733,11 +771,11 @@ class TestRunCapture:
     async def test_returns_stdout_when_connected(
         self, manager: SshConnectionManager,
     ) -> None:
-        fake = FakeConn([])
-        fake.run = AsyncMock(return_value=FakeResult(0, "captured", ""))
+        fake = FakeConn([FakeResult(0, "captured", ""), FakeResult(0, "文档" * 200000, "")])
         with patch("entities.ssh.manager.asyncssh.connect", AsyncMock(return_value=fake)):
             await manager.connect("web")
             out = await manager.run_capture("web", "cat AGENTS.md")
+            assert await manager.run_capture("web", "cat README.md") is None
         assert out == "captured"
 
     async def test_returns_none_when_not_connected(
@@ -748,8 +786,7 @@ class TestRunCapture:
     async def test_failure_returns_none(
         self, manager: SshConnectionManager,
     ) -> None:
-        fake = FakeConn([])
-        fake.run = AsyncMock(side_effect=OSError("链路抖动"))
+        fake = FakeConn([OpenError(OSError("链路抖动"))])
         with patch("entities.ssh.manager.asyncssh.connect", AsyncMock(return_value=fake)):
             await manager.connect("web")
             assert await manager.run_capture("web", "pwd") is None
@@ -762,32 +799,32 @@ class TestDecodeRemoteText:
         """GBK 编码的 Windows 中文错误（GBK 字节对常为合法 UTF-8 双字节
         序列，utf-8/replace 会静默产出希腊字母乱码）经矫正还原。"""
         data = "系统找不到指定的路径。\r\n".encode("gbk")
-        assert _decode_remote_text(data) == "系统找不到指定的路径。\r\n"
+        assert decode_remote_text(data) == "系统找不到指定的路径。\r\n"
 
     def test_gbk_mixed_content(self) -> None:
         data = "素材包（pmx 同目录贴图是否在）".encode("gbk")
-        assert _decode_remote_text(data) == "素材包（pmx 同目录贴图是否在）"
+        assert decode_remote_text(data) == "素材包（pmx 同目录贴图是否在）"
 
     def test_utf8_chinese_untouched(self) -> None:
         data = "文件不存在\n".encode("utf-8")
-        assert _decode_remote_text(data) == "文件不存在\n"
+        assert decode_remote_text(data) == "文件不存在\n"
 
     def test_utf8_emoji_untouched(self) -> None:
         data = "done ✅🐾\n".encode("utf-8")
-        assert _decode_remote_text(data) == "done ✅🐾\n"
+        assert decode_remote_text(data) == "done ✅🐾\n"
 
     def test_ascii_passthrough(self) -> None:
-        assert _decode_remote_text(b"total 42\n") == "total 42\n"
+        assert decode_remote_text(b"total 42\n") == "total 42\n"
 
     def test_binary_falls_back_to_replace(self) -> None:
         """真二进制：GB18030 结果无 CJK 不采信，回退 utf-8/replace。"""
-        out = _decode_remote_text(bytes([0x00, 0xFF, 0xFE, 0x01, 0x99, 0x88, 0x77]))
+        out = decode_remote_text(bytes([0x00, 0xFF, 0xFE, 0x01, 0x99, 0x88, 0x77]))
         assert isinstance(out, str)
 
     def test_str_and_none_passthrough(self) -> None:
-        assert _decode_remote_text("abc") == "abc"
-        assert _decode_remote_text(None) == ""
-        assert _decode_remote_text(b"") == ""
+        assert decode_remote_text("abc") == "abc"
+        assert decode_remote_text(None) == ""
+        assert decode_remote_text(b"") == ""
 
     async def test_execute_decodes_gbk_stdout(
         self, manager: SshConnectionManager,

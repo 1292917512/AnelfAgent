@@ -8,13 +8,16 @@ import os
 import platform
 import shutil
 import subprocess
+import time
 from collections.abc import Collection
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+from typing import IO, Any, Dict, List, Optional, Union
 
 from core.async_helper import dual_mode
+from core.cancellation import current_tool_deadline, get_execution_signal
 from core.log import log
-from core.shell_env import shell_env_defaults
+from core.process import OwnedProcess
+from core.shell_env import shell_environment
 
 # 版本信息输出的最大长度（超出截断并追加省略号）
 _VERSION_OUTPUT_MAX_LEN = 50
@@ -43,13 +46,13 @@ class CommandResult:
     # 原始退出码（被异常拦截的路径为 None）：hook 类调用方按码路由
     returncode: Optional[int] = None
     timed_out: bool = False
+    cancelled: bool = False
 
 
 def terminate_process_group(proc: "subprocess.Popen", grace_seconds: float = 2.0) -> None:
     """整组终止进程：SIGTERM → 宽限 → SIGKILL（POSIX 进程组，win32 退化单进程）。
 
-    要求 proc 以 start_new_session=True 启动（POSIX），否则只杀直接子进程。
-    供前台超时（_run_with_group_kill）与后台 shell 超时共用。
+    要求 proc 以 start_new_session=True 启动（POSIX）。即使组长先退出也要回收组内剩余成员。
     """
     import signal
     # killpg/SIGKILL 为 POSIX 独有：getattr 取用规避 typeshed 平台收窄
@@ -63,38 +66,71 @@ def terminate_process_group(proc: "subprocess.Popen", grace_seconds: float = 2.0
             proc.terminate()
         proc.wait(timeout=grace_seconds)
     except (ProcessLookupError, subprocess.TimeoutExpired, PermissionError):
+        if proc.poll() is None:
+            proc.kill()
+    if killpg is not None:
         try:
-            if killpg is not None:
-                killpg(proc.pid, sigkill)
-            else:
-                proc.kill()
-        except (ProcessLookupError, PermissionError):
-            log("terminate_process_group 异常已忽略", "DEBUG")
+            killpg(proc.pid, sigkill)
+        except ProcessLookupError:
+            return
+        except PermissionError as exc:
+            log(f"进程组回收权限不足: {exc}", "DEBUG")
 
 
 def _run_with_group_kill(command: Union[str, List[str]], timeout_sec: float,
                          run_kwargs: Dict[str, Any]) -> "subprocess.CompletedProcess[str]":
-    """POSIX 下以独立进程组执行，超时时 SIGTERM→SIGKILL 整组终止（防孙进程泄漏）。"""
+    """POSIX 通用命令以独立进程组运行，超时后回收整组。"""
     kwargs = dict(run_kwargs)
     if kwargs.pop("capture_output", False):
         kwargs["stdout"] = subprocess.PIPE
         kwargs["stderr"] = subprocess.PIPE
     stdin_data = kwargs.pop("input", None)
-    proc = subprocess.Popen(command, stdin=subprocess.PIPE if stdin_data is not None else None, **kwargs)
+    if stdin_data is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    with subprocess.Popen(command, **kwargs) as proc:
+        try:
+            stdout, stderr = proc.communicate(input=stdin_data, timeout=timeout_sec)
+            return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+        except subprocess.TimeoutExpired:
+            terminate_process_group(proc)
+            raise
+
+
+def _run_captured(command: str | list[str], timeout: float, cwd: str | None,
+                  env: dict[str, str], streams: tuple[IO[bytes], IO[bytes]]) -> CommandResult:
+    """将输出直接交给调用方文件；停止或预算用尽后先收回进程树再返回。"""
+    signal = get_execution_signal()
+    deadline = time.monotonic() + timeout
+    outer = current_tool_deadline.get()
+    if outer is not None:
+        deadline = min(deadline, outer)
+    if signal is not None and signal.cancelled:
+        return CommandResult(False, "", signal.reason, cancelled=True)
+    if time.monotonic() >= deadline:
+        return CommandResult(False, "", "命令启动前已超时", timed_out=True)
+    child = OwnedProcess(command, cwd=cwd, env=env, stdout=streams[0], stderr=streams[1])
     try:
-        stdout, stderr = proc.communicate(input=stdin_data, timeout=timeout_sec)
-        return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
-    except subprocess.TimeoutExpired:
-        terminate_process_group(proc)
-        proc.wait()
-        raise
+        while True:
+            if signal is not None and signal.cancelled:
+                return CommandResult(False, "", signal.reason, cancelled=True)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return CommandResult(False, "", "命令超时", timed_out=True)
+            try:
+                code = child.proc.wait(timeout=min(remaining, .1) if signal is not None else remaining)
+            except subprocess.TimeoutExpired:
+                continue
+            return CommandResult(code == 0, "", "", code)
+    finally:
+        child.close()
 
 
 @dual_mode
 def run_command(command: Union[str, List[str]], timeout_sec: int = 300, env_vars: Optional[Dict[str, str]] = None,
                 shell: Optional[bool] = None, cwd: Optional[str] = None,
                 stdin_data: Optional[str] = None, *, expected_returncodes: Collection[int] = (),
-                strip_output: bool = True, keep_partial_output: bool = False) -> CommandResult:
+                strip_output: bool = True, keep_partial_output: bool = False,
+                output_files: Optional[tuple[IO[bytes], IO[bytes]]] = None) -> CommandResult:
     """执行系统命令
 
     Args:
@@ -107,6 +143,7 @@ def run_command(command: Union[str, List[str]], timeout_sec: int = 300, env_vars
         expected_returncodes: 调用方处理的预期非零状态，记调试日志但不改变 ok 或返回码
         strip_output: 去掉输出首尾空白；需要保存完整输出的调用方可关闭
         keep_partial_output: 超时时保留已读取的输出，仅供能区分部分结果的调用方使用
+        output_files: 受管非交互命令的两路输出文件，调用方负责关闭和呈现，不把日志常驻内存
 
     Returns:
         CommandResult: 执行结果
@@ -116,18 +153,17 @@ def run_command(command: Union[str, List[str]], timeout_sec: int = 300, env_vars
         cmd_str = command if isinstance(command, str) else ' '.join(command)
 
         # 准备环境变量；oh-my-zsh 安装防护变量仅在 zsh 相关命令时注入
-        env = dict(os.environ)
+        env = shell_environment()
         if _is_zsh_related(command):
             env.update({"RUNZSH": "no", "CHSH": "no", "KEEP_ZSHRC": "yes"})
         if env_vars:
             env.update(env_vars)
-        # 环境变量卫生：NO_COLOR/pager/UTF-8 locale 兜底（用户显式值优先，
-        # 防 ANSI 色码混入输出与 pager 在管道下挂起）
-        for key, value in shell_env_defaults().items():
-            env.setdefault(key, value)
-
         # 自动判断shell模式
         use_shell = isinstance(command, str) if shell is None else shell
+        if output_files is not None:
+            if stdin_data is not None or use_shell != isinstance(command, str):
+                raise ValueError("输出文件模式仅接受非交互 Shell 字符串或直接执行的参数列表")
+            return _run_captured(command, timeout_sec, cwd, env, output_files)
 
         # 准备subprocess参数，在Windows下隐藏命令行窗口
         run_kwargs: Dict[str, Any] = {

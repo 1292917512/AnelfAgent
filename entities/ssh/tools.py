@@ -83,7 +83,8 @@ def ssh_list() -> str:
 @tool(name="ssh_exec", group="ssh", timeout=300,
       allow_sleep=True, sleep_brief=_SLEEP_BRIEF)
 @track_ssh_op("command")
-async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str = "", proxy_mode: ProxyMode | None = None) -> str:
+async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str = "",
+                   proxy_mode: ProxyMode | None = None, raw: bool = False) -> str:
     """在 SSH 连接上执行命令，返回结构化结果（exit_code/stdout/stderr/work_dir）。
 
     环境感知：可用连接、登录用户@主机、缺省执行目标与在线连接的当前远程
@@ -99,7 +100,8 @@ async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str
     work_dir 是已确认目录，requested_work_dir 是本次请求的起点。关闭跟踪
     或捕获失败时，不把请求目录当作实际目录；下次从登录起点重新执行。
 
-    每次调用都是远端默认 shell 的新非交互会话，不分配终端；export、别名、
+    每次调用都是远端默认 shell 的新非交互会话，标准输入关闭。长输出仅保留首尾，
+    超时保留已收到的部分，结果未知时先核实远程状态。export、别名、
     虚拟环境激活不跨调用保留，需要在同一条命令中设置。login_user 是 SSH
     登录身份，不代表 sudo 权限；系统与 shell 未确认时先用只读命令核实。
     非零退出码结合 stdout/stderr 判断，复合命令可能部分成功，不要直接整条重跑。
@@ -110,6 +112,7 @@ async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str
         timeout: 命令超时秒数，缺省使用实体配置的默认值（60秒）
         work_dir: 远程工作目录（可选，先 cd 再执行，并对后续命令生效）
         proxy_mode: 单次网络策略 direct/system/proxy；省略跟随 ssh_proxy_mode（默认直连）
+        raw: 原样交给远端登录 shell（如 CMD、PowerShell），本次不附加 POSIX 语法、不读写跟踪目录，与 work_dir 互斥
     """
     if error := _gate():
         return error
@@ -117,7 +120,7 @@ async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str
         return tool_error("命令不能为空", cause=ErrorCause.PARAM)
     try:
         result = await get_ssh_manager().execute(
-            command, name=name, timeout=float(timeout), work_dir=work_dir, proxy_mode=proxy_mode,
+            command, name=name, timeout=float(timeout), work_dir=work_dir, proxy_mode=proxy_mode, raw=raw,
         )
         return json.dumps(result, ensure_ascii=False)
     except SshCommandInterrupted as e:
@@ -125,7 +128,7 @@ async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str
             str(e), cause=ErrorCause.NETWORK, retryable=False, outcome="unknown",
             hint="命令可能已在远端启动：关机/重启场景这通常就是预期结果；"
                  "重跑前请先确认命令幂等或检查目标当前状态",
-            connection=e.connection, elapsed_ms=e.elapsed_ms,
+            connection=e.connection, elapsed_ms=e.elapsed_ms, stdout=e.stdout, stderr=e.stderr, truncated=e.truncated,
         )
     except ValueError as e:
         return tool_error(str(e), cause=ErrorCause.PARAM)

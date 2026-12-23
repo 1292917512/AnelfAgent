@@ -70,6 +70,7 @@ class ExecRequest(BaseModel):
     command: str = Field(..., min_length=1)
     timeout: int = Field(60, ge=1, le=600)
     work_dir: str = ""
+    raw: bool = False
     proxy_mode: ProxyMode | None = None
 
 
@@ -77,7 +78,7 @@ class ExecResult(BaseModel):
     """命令执行结果。"""
 
     ok: bool = False
-    exit_code: int = -1
+    exit_code: int | None = None
     stdout: str = ""
     stderr: str = ""
     connection: str = ""

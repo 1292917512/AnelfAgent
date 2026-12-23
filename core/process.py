@@ -7,12 +7,57 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 from core.async_helper import finish_owned
 from core.windows_process import WindowsProcessJob
+
+
+def isolation_options() -> dict[str, Any]:
+    """在启动前建立独立进程组，Windows 使用隐藏窗口和后续 Job 归属。"""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {"start_new_session": True}
+
+
+class OwnedProcess:
+    """非交互子进程的唯一所有者。前后台共用，等待线程和取消线程可同时收尾。"""
+
+    def __init__(self, command: str | list[str], **kwargs: Any) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
+        self._job: WindowsProcessJob | None = None
+        self.proc: subprocess.Popen[bytes] = subprocess.Popen(
+            command, shell=isinstance(command, str), stdin=subprocess.DEVNULL,
+            **isolation_options(), **kwargs,
+        )
+        if os.name == "nt" and self.proc.poll() is None:
+            try:
+                self._job = WindowsProcessJob(self.proc.pid)
+            except OSError:
+                # 极短的命令可能在 Job 绑定前已经退出。
+                if self.proc.poll() is None:
+                    self.proc.kill()
+                    self.proc.wait()
+                    raise
+
+    def close(self) -> None:
+        """关闭已拥有的完整进程组，包括父 Shell 先于子进程退出的情况。"""
+        with self._lock:
+            if self._closed:
+                return
+            if self._job is not None:
+                self._job.close()
+            elif sys.platform != "win32":
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self.proc.wait(timeout=5)
+            self._closed = True
 
 
 async def terminate_process_tree(proc: asyncio.subprocess.Process, job: WindowsProcessJob | None = None) -> None:
@@ -49,9 +94,8 @@ async def terminate_process_tree(proc: asyncio.subprocess.Process, job: WindowsP
 @asynccontextmanager
 async def managed_process(*command: str, shell: bool = False, **kwargs: Any) -> AsyncIterator[asyncio.subprocess.Process]:
     """独立进程组与隐藏窗口；创建、运行或读取被取消时均完成资源回收。"""
-    kwargs["start_new_session"] = os.name != "nt"
-    if os.name == "nt":
-        kwargs["creationflags"] = kwargs.get("creationflags", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    for option, value in isolation_options().items():
+        kwargs[option] = kwargs.get(option, 0) | value if option == "creationflags" else value
     if shell and len(command) != 1:
         raise ValueError("Shell 执行需要一条完整命令")
 

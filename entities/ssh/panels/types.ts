@@ -47,6 +47,7 @@ export interface SshConnectionUpdateRequest {
 
 export interface SshExecRequest {
   command: string;
+  raw?: boolean;
   timeout?: number;
   work_dir?: string;
   proxy_mode?: ProxyMode;
@@ -54,7 +55,7 @@ export interface SshExecRequest {
 
 export interface SshExecResult {
   ok: boolean;
-  exit_code: number;
+  exit_code: number | null;
   stdout: string;
   stderr: string;
   connection: string;

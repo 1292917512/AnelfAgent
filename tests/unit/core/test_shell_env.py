@@ -58,8 +58,8 @@ class TestShellEnvDefaults:
         assert env["PAGER"] == "cat"
         assert env["GIT_PAGER"] == "cat"
         assert env["GH_PAGER"] == "cat"
-        assert env["LANG"] == "C.UTF-8"
-        assert env["LC_ALL"] == "C.UTF-8"
+        expected = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+        assert env["LANG"] == env["LC_ALL"] == expected
 
     def test_returns_copy(self):
         a = shell_env_defaults()
@@ -68,7 +68,8 @@ class TestShellEnvDefaults:
 
 
 class TestRunCommandHygiene:
-    def test_defaults_injected(self):
+    def test_defaults_injected(self, monkeypatch):
+        monkeypatch.delenv("NO_COLOR", raising=False)
         # 卫生变量未被用户环境设置时，run_command 应注入默认值
         result = run_command(
             python_command("import os; print(os.environ.get('NO_COLOR', 'missing'), end='')"), shell=True, timeout_sec=10,
@@ -85,9 +86,10 @@ class TestRunCommandHygiene:
         assert result.ok
         assert result.stdout == "user-set"
 
-    def test_locale_defaults(self):
+    def test_locale_defaults(self, monkeypatch):
+        monkeypatch.delenv("LC_ALL", raising=False)
         result = run_command(
             python_command("import os; print(os.environ.get('LC_ALL', 'missing'), end='')"), shell=True, timeout_sec=10,
         )
         assert result.ok
-        assert result.stdout == "C.UTF-8"
+        assert result.stdout == shell_env_defaults()["LC_ALL"]

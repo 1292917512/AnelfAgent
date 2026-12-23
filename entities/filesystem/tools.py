@@ -34,7 +34,7 @@ Model Experience（文件发现与路径反馈）:
 - token 影响：读取与发现工具 schema 为固定开销，读取工具约数百 token；路径回执约增 50~200 token。
 - 缓存影响：schema/说明在加载后稳定，目录事实只进入工具结果尾部，不逐轮重写前缀。
 
-Shell 与 Python 超限输出在工具结果中呈现首尾和完整文本路径。每路预览最多约 2000 字符，
+Shell 返回实际命令解释器和前后工作目录（约 5 个额外 token）。Shell 与 Python 超限输出在工具结果中呈现首尾和完整文本路径。每路预览最多约 2000 字符，
 只占动态工具结果。Python 超时沿统一错误契约反馈结果未知与状态核查指引。
 """
 
@@ -177,8 +177,9 @@ _SHELL_PROMPT = f"""在系统 shell 中执行命令并返回输出。
 - 路径不存在时先获取新的目录证据，不要继续猜相似路径。访问区外用绝对路径并遵守沙箱限制。
 
 执行环境:
-- 每条命令独立进程（环境变量/alias 不保留）；POSIX 前台命令的 cd 对后续调用生效，沙箱下漂出工作区自动重置。
-- Windows 或后台命令的 cd 只影响本次进程。回执 cwd 是本次启动目录，shell_cwd 是后续调用目录。
+- 默认使用 {'cmd.exe（跨盘用 cd /d）' if os.name == 'nt' else '/bin/sh'}，shell 可选本机已安装的 {'cmd/powershell/pwsh' if os.name == 'nt' else 'sh/bash/zsh/pwsh'}。每条命令独立进程。
+- 前台 cd 跨调用保留，CMD 和 PowerShell 只在成功时更新。work_dir 可指定一次性起点（相对 workspace），不改变后续目录。
+- 后台 cd 仅本次生效，沙箱下漂出工作区自动重置。回执 cwd 是本次启动目录，shell_cwd 是后续调用目录。
 - 输出超 30000 字符自动落盘，返回预览和文件路径（用 read_file 查看）。
 - 前台默认 {_FOREGROUND_TIMEOUT} 秒，超时返回部分输出，先核对已发生的操作。大目录统计等耗时命令优先 run_in_background=True，后台执行
   不受强制超时——超过预期时长（默认 1800 秒）系统会提醒你并附最新进度，是否终止由你决定
@@ -965,11 +966,12 @@ def _missing_module_hint(stdout: str, stderr: str) -> Optional[str]:
 @tool(name="run_shell_command", group="os", tags=["always"], description=_SHELL_PROMPT,
       timeout=_FOREGROUND_TIMEOUT + 15)
 @track_fs_op("command")
-def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = False) -> str:
+def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = False,
+                      shell: str = "", work_dir: str = "") -> str:
     """在系统 shell 中执行命令并返回输出结果。
 
-    每次命令在独立进程中执行；POSIX 前台命令的工作目录跨调用持久，
-    Windows/后台命令的 cd 只影响本次进程。沙箱开启时目录漂出 workspace 自动重置。
+    前台命令在独立进程中执行并捕获工作目录，Windows 仅成功时更新。
+    后台命令的 cd 只影响本次进程。沙箱开启时目录漂出 workspace 自动重置。
     stdout 超过 30000 字符、stderr 超过 2000 字符时分别落盘，返回首尾预览和文件路径。
 
     工具偏好：搜文件用 search_files（而非 find/ls）、读文件用 read_file（而非 cat/head）、
@@ -979,15 +981,21 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
         command: 要执行的 shell 命令字符串
         timeout: 秒数，0 用默认值。前台到时失败，后台到时只提醒
         run_in_background: true 立即返回任务 ID 和输出文件路径，可用 read_file 看进度，完成后自动通知
+        shell: 本机解释器名称；缺省使用系统命令解释器
+        work_dir: 仅本次使用的起点，相对 workspace 或绝对路径
     """
     # 容忍模型传入字符串形式的布尔值
     run_in_background = coerce_bool_arg(run_in_background, False)
     try:
-        from core.command import run_command
+        from core.shell_env import resolve_shell
         from entities.filesystem import shell_state
+        from entities.filesystem.foreground import run_foreground
 
+        if not command.strip():
+            return tool_error("命令不能为空", cause=ErrorCause.PARAM, retryable=False)
         _load_config()
         ws_root = _ws_root()
+        interpreter = resolve_shell(shell)
 
         # 沙箱预检：拦截漂出 workspace 的写操作（配置 sandbox_shell_write_check 可关）
         if _SANDBOX and _shell_write_check_enabled():
@@ -1002,7 +1010,13 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
                     sandbox_violation=True,
                 )
 
-        cwd = shell_state.get_cwd(ws_root, sandbox=_SANDBOX)
+        os.makedirs(ws_root, exist_ok=True)
+        initial = shell_state.get_cwd(ws_root, sandbox=_SANDBOX)
+        cwd = safe_path(work_dir) if work_dir else initial
+        if not os.path.isdir(cwd):
+            return tool_error("命令工作目录不存在", cause=ErrorCause.NOT_FOUND, cwd=cwd, outcome="not_started")
+        if notes_guard.in_notes_root(os.path.realpath(cwd)):
+            return notes_guard.shell_violation_error(notes_guard.ShellViolation(cwd, "notes_path"))
 
         # 便签键空间守卫：键误用（注定 ENOENT）与便签树直接路径访问在执行前拦截，
         # 返回 notes 工具路由指引，不消耗一次执行（前台/后台同纪律）
@@ -1014,36 +1028,33 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
             # 0 = 自动：后台缺省预期时长由 launch_background 读
             # background_shell_alert_after 决定（超时提醒语义，不终止进程）
             background_result = launch_background(
-                command, cwd, ws_root,
+                command, cwd, ws_root, interpreter=interpreter,
                 timeout_sec=float(timeout) if timeout > 0 else 0.0,
             )
-            background_result.update(cwd=cwd, shell_cwd=cwd, workspace_root=ws_root)
+            background_result.update(cwd=cwd, shell_cwd=initial, workspace_root=ws_root, shell=interpreter.name)
             return json.dumps(background_result, ensure_ascii=False)
 
         timeout = _FOREGROUND_TIMEOUT if timeout <= 0 else min(max(1, int(timeout)), 86400)
 
-        pwd_file = ""
-        run_cmd = command
-        is_posix = os.name != "nt"
-        if is_posix:
-            run_cmd, pwd_file = shell_state.wrap_command_capture_pwd(command)
-
-        # 环境变量卫生（NO_COLOR/pager/locale）由 core.command.run_command 统一注入
-        result = run_command(run_cmd, timeout_sec=timeout, cwd=cwd, strip_output=False, keep_partial_output=True)
-
+        run_cmd, pwd_file = ((command, "") if work_dir else
+                             shell_state.wrap_command_capture_pwd(command, interpreter.name))
+        try:
+            result, output = run_foreground(interpreter.command(run_cmd), timeout=timeout, cwd=cwd, workspace=ws_root)
+        finally:
+            captured = shell_state.read_captured_pwd(pwd_file, interpreter.name) if pwd_file else None
         notes: List[str] = []
-        if is_posix:
-            captured = shell_state.read_captured_pwd(pwd_file)
-            if captured and shell_state.set_cwd(captured, ws_root, sandbox=_SANDBOX):
-                notes.append("注意: 工作目录已重置回 workspace 根目录（沙箱不允许漂出）")
+        if captured and result.returncode is not None and shell_state.set_cwd(captured, ws_root, sandbox=_SANDBOX):
+            notes.append("注意: 工作目录已重置回 workspace 根目录（沙箱不允许漂出）")
 
-        output = shell_state.present_command_output(result.stdout, result.stderr, ws_root, stderr_limit=2000)
         payload: Dict[str, Any] = {
             "ok": result.ok, **output,
-            "cwd": cwd,
+            "cwd": cwd, "shell": interpreter.name,
             "shell_cwd": shell_state.get_cwd(ws_root, sandbox=_SANDBOX),
             "workspace_root": ws_root,
         }
+        if result.cancelled:
+            return tool_error("命令已停止，先核对已有输出及产物", cause=ErrorCause.USER_CANCEL,
+                              retryable=False, cancelled=True, outcome="unknown", **payload)
         if result.timed_out:
             return tool_error(
                 f"命令超过 {timeout} 秒，输出可能不完整", cause=ErrorCause.TIMEOUT, retryable=False,
@@ -1062,7 +1073,7 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
                     "其他程序也可能仅在 stdout 报错。请结合命令语义和输出判断；"
                     "文件搜索优先 search_files，零匹配会返回正常查询结果。"
                 )
-            path_hint = shell_path_hint(result.stderr or "")
+            path_hint = shell_path_hint(output["stderr"])
             if path_hint:
                 payload["hint"] = path_hint
             redundant = _redundant_workspace_prefix(command, cwd)
@@ -1102,8 +1113,9 @@ def python_exec(code: str, timeout: int = 30) -> str:
         code: 要执行的 Python 代码
         timeout: 超时时间（秒），默认 30
     """
-    import subprocess
     import sys
+
+    from entities.filesystem.foreground import run_foreground
     try:
         _load_config()
         timeout = max(1, int(timeout))
@@ -1111,21 +1123,14 @@ def python_exec(code: str, timeout: int = 30) -> str:
         # 项目根为 cwd，AI 代码中的相对路径会误写项目根
         ws_abs = _ws_root()
         os.makedirs(ws_abs, exist_ok=True)
-        run_kwargs: Dict[str, Any] = {"cwd": ws_abs}
-        result = subprocess.run(
-            [sys.executable, "-c", code],
-            capture_output=True, text=True, timeout=timeout,
-            **run_kwargs,
-        )
-        from entities.filesystem import shell_state
-        return json.dumps({
-            "ok": result.returncode == 0,
-            **shell_state.present_command_output(result.stdout, result.stderr, ws_abs, stderr_limit=1000),
-            "returncode": result.returncode,
-        }, ensure_ascii=False)
-    except subprocess.TimeoutExpired as exc:
-        return error_from_exception(exc, action="执行 Python 代码",
-                                    hint="执行超时不代表没有副作用；先核对文件或目标状态，再决定续做范围。")
+        result, output = run_foreground([sys.executable, "-u", "-X", "utf8", "-c", code], timeout=timeout,
+                                        cwd=ws_abs, workspace=ws_abs, stderr_limit=1000)
+        if result.cancelled or result.timed_out:
+            return tool_error("Python 执行已停止" if result.cancelled else f"Python 执行超时 ({timeout}s)",
+                              cause=ErrorCause.USER_CANCEL if result.cancelled else ErrorCause.TIMEOUT,
+                              retryable=False, outcome="unknown", ok=False, timed_out=result.timed_out, **output,
+                              hint="先核对已有输出、文件或目标状态，再决定续做范围。")
+        return json.dumps({"ok": result.ok, **output, "returncode": result.returncode}, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action="执行 Python 代码")
 

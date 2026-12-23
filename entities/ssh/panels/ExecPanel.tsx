@@ -6,7 +6,7 @@ import { ConfigLink } from "@/components/common/ConfigLink";
 import { sshApi } from "./api";
 import { Card } from "@/components/common/Card";
 import { NetworkConfigLink } from "@/components/common/NetworkSettings";
-import { Select } from "@/components/ui";
+import { Select, Switch } from "@/components/ui";
 import type { ProxyMode } from "@/lib/types";
 import { toast } from "@/stores/toast-store";
 import type { SshExecResult } from "./types";
@@ -15,6 +15,7 @@ export function ExecPanel() {
   const { t } = useTranslation("ssh");
   const [selected, setSelected] = useState("");
   const [command, setCommand] = useState("");
+  const [raw, setRaw] = useState(false);
   const [timeout, setTimeout_] = useState(60);
   const [proxyMode, setProxyMode] = useState<ProxyMode | "">("");
   const [running, setRunning] = useState(false);
@@ -35,7 +36,8 @@ export function ExecPanel() {
     setResult(null);
     try {
       const res = await sshApi.exec(effectiveSelected, {
-        command: command.trim(), timeout, ...(proxyMode ? { proxy_mode: proxyMode } : {}),
+        command: raw ? command : command.trim(), timeout, ...(raw ? { raw } : {}),
+        ...(proxyMode ? { proxy_mode: proxyMode } : {}),
       });
       setResult(res.data);
     } catch (err) {
@@ -55,7 +57,8 @@ export function ExecPanel() {
               <label className="block text-xs font-medium text-muted mb-1">{t("exec.connection")}</label>
               <Select
                 value={effectiveSelected}
-                onChange={(e) => setSelected(e.target.value)}
+                disabled={running}
+                onChange={(e) => { setSelected(e.target.value); setRaw(false); setResult(null); }}
                 className="w-full"
               >
                 {connections.length === 0 && <option value="">{t("exec.noConnections")}</option>}
@@ -94,6 +97,10 @@ export function ExecPanel() {
               ))}
             </Select>
           </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+            <Switch checked={raw} onChange={setRaw} disabled={running} label={t("exec.raw")} />
+            <span>{t("exec.raw")}</span>
+          </div>
           <div>
             <label className="block text-xs font-medium text-muted mb-1">{t("exec.command")}</label>
             <div className="flex gap-2">
@@ -119,7 +126,11 @@ export function ExecPanel() {
       {result && (
         <Card
           title={t("exec.result")}
-          subtitle={`exit code: ${result.exit_code}${result.truncated ? ` · ${t("exec.truncated")}` : ""}`}
+          subtitle={[
+            result.exit_code == null ? t("exec.unknownExit") : `exit code: ${result.exit_code}`,
+            `${result.elapsed_ms} ms`,
+            result.truncated && t("exec.truncated"),
+          ].filter(Boolean).join(" · ")}
         >
           <div className="space-y-3">
             {(result.login_user || result.work_dir) && <dl className="flex flex-wrap gap-x-6 gap-y-2 text-xs">

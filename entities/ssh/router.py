@@ -17,7 +17,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from core.log import log
 
-from .manager import get_ssh_manager, subscribe_status, unsubscribe_status
+from .manager import SshCommandInterrupted, get_ssh_manager, subscribe_status, unsubscribe_status
 from .schemas import (
     ConnectionCreateRequest,
     ConnectionListResult,
@@ -159,10 +159,16 @@ def build_router() -> APIRouter:
     async def exec_command(name: str, req: ExecRequest) -> ExecResult:
         """在指定连接上执行命令（Web 端）。"""
         manager = get_ssh_manager()
+        if req.raw and req.work_dir.strip():
+            raise HTTPException(status_code=422, detail="原样执行不能同时指定 work_dir")
         try:
             result = await manager.execute(
-                req.command, name=name, timeout=float(req.timeout), work_dir=req.work_dir, proxy_mode=req.proxy_mode,
+                req.command, name=name, timeout=float(req.timeout), work_dir=req.work_dir, proxy_mode=req.proxy_mode, raw=req.raw,
             )
+        except SshCommandInterrupted as exc:
+            return ExecResult(connection=exc.connection, elapsed_ms=exc.elapsed_ms, error=str(exc),
+                              stdout=exc.stdout, stderr=exc.stderr, truncated=exc.truncated,
+                              hint="命令可能已提交，请先核实远端状态再决定是否重试。")
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
         except Exception as e:

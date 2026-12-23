@@ -120,6 +120,11 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
 
 ## 实体操作态势注入（entities/_ops.py + 文件/SSH 追踪）
 
+- **本地命令**（`core/process.py`、`entities/filesystem/foreground.py`）按进程组或 Job 回收子进程。
+  Shell 和 Python 前台执行使用文件分流，按块处理长输出，保留首尾和可读取的全文路径。
+  中断和超时返回已收到的内容并标记结果未知。后台命令到达预期时长只提醒，由 Anelf 决定是否终止。
+  `run_shell_command` 的 `shell` 参数只选本次解释器，`work_dir` 相对工作区或为绝对路径，
+  显式指定时不改后续工作目录。省略时沿用会话上次确认的目录，失效或超出已启用的沙箱时重置。
 - **操作回报装饰器**（`ToolOp` / `track_ops`）：工具执行后把操作事实（scope/工具/目标/成败/耗时）
   回报给实体的态势追踪器；实体侧以 `track_fs_op`/`track_ssh_op` 绑定，单点接入。
   失败判定复用 `core.tool_results`，退出码与 stdout/stderr 证据进入有界摘要，不另设判定规则
@@ -136,7 +141,9 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
   且有目标目录时（可能 cd 失败或命令提前 exit）清除持久目录；不把请求目录冒充已确认目录，非 POSIX 远端可关
 - **SSH 执行回执**：AI 与 Web 共用退出码、原始输出、登录身份、请求/已确认目录、网络策略与耗时。
   非零码通过统一错误设施附摘要与核查指引，不等同 SSH 断线，也不保证复合命令未生效；
-  执行中断线标记结果未知、不可盲目重试，取消时关闭执行通道
+  未发出执行请求时才允许重连重试一次。提交确认丢失、执行中断或超时标记结果未知，保留已收到的
+  有界输出。关闭通道不能证明远端任务已停止。`raw=true` 可向非 POSIX 登录 Shell 原样提交，
+  该次不使用、不更新已跟踪目录，不能同时指定 `work_dir`。
 
 ## 文件扫描与读取防线（entities/filesystem/scan.py）
 

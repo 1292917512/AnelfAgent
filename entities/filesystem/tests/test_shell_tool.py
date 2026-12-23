@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
+import shutil
 from pathlib import Path
 
 import pytest
@@ -25,6 +25,44 @@ def workspace(tmp_path, monkeypatch):
 
 def _run(command: str, timeout: int = 30):
     return json.loads(tools.run_shell_command(command, timeout=timeout))
+
+
+def test_project_directory_and_status_across_native_shells(workspace: Path) -> None:
+    project = workspace / "示例 project & docs"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname="anelf-check"\n', encoding="utf-8")
+    first = _run(f'cd "{project.name}"')
+    result = _run(python_command("import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['name'])"))
+    assert first["ok"] and Path(first["shell_cwd"]).samefile(project)
+    assert result["ok"] and result["stdout"] == "anelf-check"
+    assert result["shell"] == ("cmd" if os.name == "nt" else "sh")
+    assert _run(python_command("import sys; sys.exit(17)"))["returncode"] == 17
+    assert not _run("cd nowhere")["ok"]
+    assert Path(_run("echo ok")["cwd"]).samefile(project)
+    reset = _run("cd ../..")
+    assert Path(reset["shell_cwd"]).samefile(workspace) and "重置" in str(reset["notes"])
+
+
+def test_shell_timeout_reaps_descendant_and_keeps_progress(workspace: Path) -> None:
+    import time
+
+    import psutil
+
+    command = python_command("import os,time; print(os.getpid(),flush=True); time.sleep(5)")
+    started = time.monotonic()
+    receipt = _run(command, timeout=1)
+    elapsed = time.monotonic() - started
+    assert receipt["timed_out"] and receipt["outcome"] == "unknown"
+    assert elapsed < 4, elapsed
+    pid = int(receipt["stdout"])
+    try:
+        proc = psutil.Process(pid)
+        until = time.monotonic() + 2
+        while proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+            assert time.monotonic() < until, f"子进程 {pid} 未回收"
+            time.sleep(.02)
+    except psutil.NoSuchProcess:
+        return
 
 
 async def test_default_shell_deadline_leaves_time_for_partial_receipt(workspace, monkeypatch) -> None:
@@ -54,12 +92,56 @@ async def test_default_shell_deadline_leaves_time_for_partial_receipt(workspace,
 def test_python_timeout_does_not_claim_safe_retry(workspace, monkeypatch):
     from unittest.mock import Mock
 
-    run = Mock(side_effect=subprocess.TimeoutExpired("python", 1))
-    monkeypatch.setattr(subprocess, "run", run)
+    from core.command import CommandResult
+
+    run = Mock(return_value=CommandResult(False, "stage 1", "命令超时", timed_out=True))
+    monkeypatch.setattr("core.command.run_command", run)
     result = json.loads(tools.python_exec("write_then_wait()", timeout=1))
     assert result["cause"] == "timeout"
     assert result["retryable"] is False and result["outcome"] == "unknown"
+    assert result["stdout"] == "stage 1"
     run.assert_called_once()
+
+
+def test_explicit_interpreter_and_directory_are_scoped_to_one_command(workspace: Path) -> None:
+    nested = workspace / "nested"
+    nested.mkdir()
+    engine = "powershell" if os.name == "nt" else "bash"
+    command = "Write-Output $PWD.ProviderPath" if os.name == "nt" else "pwd"
+    result = json.loads(tools.run_shell_command(command, shell=engine, work_dir="nested"))
+    assert result["ok"] and result["shell"] == engine
+    assert Path(result["stdout"]).samefile(nested)
+    assert Path(result["shell_cwd"]).samefile(workspace)
+    for bad in ({"work_dir": ".."}, {"work_dir": "missing"}, {"shell": "unknown"}):
+        assert "error" in json.loads(tools.run_shell_command("echo unexpected", **bad))
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="需要 PowerShell Core")
+def test_powershell_retains_directory_and_reports_failures(workspace: Path) -> None:
+    child = workspace / "demo"
+    child.mkdir()
+    result = json.loads(tools.run_shell_command("Set-Location -LiteralPath demo", shell="pwsh"))
+    assert result["ok"] and Path(result["shell_cwd"]).samefile(child)
+    failure = json.loads(tools.run_shell_command("Get-Item -LiteralPath missing-item", shell="pwsh"))
+    assert not failure["ok"] and failure["returncode"] != 0 and "missing-item" in failure["stderr"]
+
+
+async def test_execution_signal_stops_shell_and_keeps_progress(workspace: Path) -> None:
+    import asyncio
+
+    from core.cancellation import ExecutionSignal, execution_signal
+
+    signal = ExecutionSignal("test", "run")
+    command = python_command("import time; print('started',flush=True); open('ready','w').close(); time.sleep(15)")
+    with execution_signal(signal):
+        task = asyncio.create_task(asyncio.to_thread(_run, command))
+        async with asyncio.timeout(8):
+            while not (workspace / "ready").exists():
+                await asyncio.sleep(.02)
+            signal.request("stop")
+            result = await task
+    assert result["cancelled"] and result["outcome"] == "unknown" and result["retryable"] is False
+    assert result["stdout"] == "started"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell 语义")
@@ -104,6 +186,11 @@ class TestShellCwd:
 
 
 class TestOutputPersistence:
+    def test_incomplete_codepoint_and_binary_tail_keep_status(self, workspace: Path) -> None:
+        result = _run(python_command("import sys; sys.stdout.buffer.write(b'a'*180000 + bytes([255,240,159]))"))
+        assert result["returncode"] == 0
+        assert Path(result["persisted"]).read_text(encoding="utf-8").endswith("��")
+
     @pytest.mark.parametrize("writable", [True, False])
     def test_failed_command_retains_stderr_cause_and_exit_status(self, workspace, writable):
         if not writable:

@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict
 
 import pytest
 
@@ -115,21 +114,9 @@ class TestPythonExecCwdAnchor:
         from entities.filesystem import paths as _paths
         from entities.filesystem import tools as fs_tools
 
-        captured: Dict[str, Any] = {}
-
-        class _FakeResult:
-            returncode = 0
-            stdout = ""
-            stderr = ""
-
-        def _fake_run(*args: Any, **kwargs: Any) -> _FakeResult:
-            captured.update(kwargs)
-            return _FakeResult()
-
-        monkeypatch.setattr("subprocess.run", _fake_run)
         monkeypatch.setattr(
             ConfigManager, "get",
             staticmethod(lambda key, default=None: False if key == "sandbox_enabled" else default),
         )
-        fs_tools.python_exec("print('hi')")
-        assert captured["cwd"] == _paths.get_workspace_root()
+        output = json.loads(fs_tools.python_exec("import os; print(os.getcwd())"))
+        assert output["ok"] and Path(output["stdout"]).samefile(_paths.get_workspace_root())

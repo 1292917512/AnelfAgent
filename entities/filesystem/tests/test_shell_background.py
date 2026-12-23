@@ -41,6 +41,19 @@ def registry(monkeypatch):
 
 
 class TestLaunchBackground:
+    def test_monitor_failure_reclaims_started_process(self, workspace, registry, monkeypatch):
+        from unittest.mock import Mock
+
+        import psutil
+
+        pids: list[int] = []
+        monkeypatch.setattr(shell_background, "register_child", lambda pid, _desc: pids.append(pid))
+        monkeypatch.setattr(threading.Thread, "start", Mock(side_effect=RuntimeError("thread limit")))
+        result = shell_background.launch_background(
+            python_command("import time; time.sleep(30)"), str(workspace), str(workspace))
+        assert result["outcome"] == "unknown" and not result["retryable"]
+        assert not registry.running("_global") and not psutil.pid_exists(pids[0])
+
     async def test_shutdown_rejects_launch_before_process_or_output_creation(self, workspace, registry, monkeypatch):
         from unittest.mock import Mock
 

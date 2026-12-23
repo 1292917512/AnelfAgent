@@ -257,7 +257,7 @@ def render_session(scope: str) -> Optional[str]:
     cwd = shell_state.get_cwd(workspace, scope, sandbox=bool(get_config("sandbox_enabled", True)))
     lines = [
         "[文件操作态势] 本会话正在操作本机文件（实时快照，停止操作后自动消失）",
-        f"当前 Shell 目录: {cwd}",
+        f"当前 Shell 目录: {cwd}（本机默认 {shell_state.DEFAULT_SHELL}）",
     ]
     docs = _collect_docs(session, cwd)
     if docs:

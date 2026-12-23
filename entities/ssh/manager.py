@@ -12,7 +12,7 @@
 
 状态变更经模块级订阅者队列广播，router.py 的 SSE 端点消费。
 
-模型可见：工具结果保留退出状态、诊断输出、登录身份及目录跟踪事实。
+模型可见：工具结果保留退出状态、诊断输出首尾、登录身份及目录跟踪事实，超时标明结果未知。
 Token 影响：每次结果增加少量执行元数据，失败时附有界摘要与核查指引。
 缓存影响：仅工具结果与既有动态态势更新，不修改稳定前缀，无额外远端探测。
 """
@@ -26,15 +26,16 @@ import re
 import shlex
 import socket
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 import asyncssh
 
 from core.config import ConfigManager, expand_env_refs, get_config_bool, get_config_int
 from core.log import log
 from core.tool_results import extract_error_text
-from entities._sdk import NetworkRoute, ProxyMode, open_proxy_socket, resolve_socket_route, tool_error
+from entities._sdk import ErrorCause, NetworkRoute, ProxyMode, open_proxy_socket, resolve_socket_route, tool_error
 
+from .output import OutputWindow, drain_output
 from .store import SshConfigStore, get_ssh_store
 
 # 连接状态常量
@@ -63,13 +64,12 @@ def compose_exec_command(command: str, work_dir: str, track_pwd: bool) -> str:
     """组装远端执行命令：可选 cd 前缀 + POSIX pwd 捕获尾块（保留原退出码）。
 
     cd 与捕获尾块同处一个 brace 组：cd 失败时整组不执行、无捕获标记
-    （调用方据此保持上次目录，cd 错误原样暴露），远端 shell 以原命令
-    退出码结束。track_pwd=False 时退化为简单的 cd 前缀拼接（兼容非
-    POSIX 远端，对应 ssh_work_dir_tracking 配置）。
+    （调用方据此清空失效目录，cd 错误原样暴露），远端 shell 以原命令
+    退出码结束。未启用跟踪且未指定目录时，原样传递命令。
     """
     directory = work_dir.strip()
     if not track_pwd:
-        return f"cd {shlex.quote(directory)} && {command}" if directory else command
+        return f"cd {shlex.quote(directory)} && {{\n{command}\n}}" if directory else command
     capture = (
         "__anelf_ec=$?\n"
         f'printf "\\n{_PWD_MARKER_BEGIN}%s{_PWD_MARKER_END}\\n" "$PWD"\n'
@@ -98,53 +98,6 @@ def extract_captured_pwd(stdout: str) -> Tuple[Optional[str], str]:
         cleaned = cleaned + ("\n" if cleaned else "") + remainder
     return (path or None), cleaned
 
-
-def _has_decode_anomaly(text: str) -> bool:
-    """检测 GBK 被误作 UTF-8 解码的典型特征。
-
-    GBK 字节对常为合法 UTF-8 双字节序列，解码结果是希腊/西里尔/希伯来/
-    亚美尼亚字母区的"伪文字"——shell 输出几乎不会合法出现这些区段，
-    连续出现即误判信号（阈值 2 容忍个别合法的数学符号等）。
-    """
-    suspect = 0
-    for ch in text:
-        code = ord(ch)
-        if code == 0xFFFD or 0x0370 <= code <= 0x05FF:
-            suspect += 1
-            if suspect >= 2:
-                return True
-    return False
-
-
-def _decode_remote_text(data: bytes | str | None) -> str:
-    """智能解码远端输出，矫正 Windows GBK 代码页中文乱码。
-
-    执行通道以 encoding=None 收发原始字节（asyncssh 的连接级 utf-8/replace
-    会在 GBK 字节对上静默产出希腊字母乱码，信息不可恢复，故解码在本地做）：
-    utf-8 严格解码成功且无乱码特征直接采用；否则尝试 GB18030（GBK 超集，
-    覆盖 Windows 中文代码页）；两路均不可用回退 utf-8/replace。
-    utf-8 解码失败时仅在 GB18030 结果确实含 CJK 才采信（GB18030 编码空间
-    过于宽松，任意二进制都能"解码"成功）。
-    """
-    if data is None or isinstance(data, str):
-        return data or ""
-    if not data:
-        return ""
-    text: Optional[str]
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        text = None
-    if text is not None and not _has_decode_anomaly(text):
-        return text
-    try:
-        gbk_text: Optional[str] = data.decode("gb18030")
-    except UnicodeDecodeError:
-        gbk_text = None
-    if gbk_text is not None and not _has_decode_anomaly(gbk_text):
-        if text is not None or any("\u4e00" <= ch <= "\u9fff" for ch in gbk_text):
-            return gbk_text
-    return text if text is not None else data.decode("utf-8", errors="replace")
 
 # SSE 订阅者队列（router.py 注册），广播失败仅告警不中断
 _subscribers: List[asyncio.Queue] = []
@@ -182,17 +135,21 @@ async def _probe_tcp(host: str, port: int) -> None:
 
 
 class SshCommandInterrupted(Exception):
-    """命令执行中 SSH 连接断开：命令已在远端启动，但执行结果未知。
+    """命令提交或执行期间 SSH 连接断开，执行结果未知。
 
     与会话建立阶段的失败不同，这类中断无法安全地自动重试——目标可能
     正在关机/重启（重连注定失败白等 connect 超时），且重跑整条命令会
     放大副作用与耗时。重试与否的决策交还调用方（AI/Web）。
     """
 
-    def __init__(self, connection: str, reason: str, elapsed_ms: int) -> None:
+    def __init__(self, connection: str, reason: str, elapsed_ms: int, *,
+                 stdout: str = "", stderr: str = "", truncated: bool = False) -> None:
         self.connection = connection
         self.reason = reason
         self.elapsed_ms = elapsed_ms
+        self.stdout = stdout
+        self.stderr = stderr
+        self.truncated = truncated
         super().__init__(
             f"连接 {connection} 在命令执行中（已运行 {elapsed_ms // 1000}s）断开: {reason}"
         )
@@ -502,21 +459,37 @@ class SshConnectionManager:
         return managed.conn
 
     async def _open_process(
-        self, conn: asyncssh.SSHClientConnection, command: str,
-    ) -> asyncssh.SSHClientProcess:
-        """打开执行通道，超时即判定连接死链。
+        self, conn: asyncssh.SSHClientConnection, command: str, target: str,
+    ) -> asyncssh.SSHClientProcess[bytes]:
+        """只在执行请求尚不可能发出时允许上层重试。
 
-        静默死链（主机断电/NAT 超时，无 RST）下 create_process 只能等
-        keepalive 判死（30s×3 起步）；以 ssh_connect_timeout 为界提前截断，
-        健康链路的通道打开远快于该值。
-
-        encoding=None 取原始字节流，输出解码由 _decode_remote_text 智能处理
-        （连接级 utf-8/replace 会把 GBK 中文毁成不可恢复的希腊字母乱码）。
+        AsyncSSH 在通道确认后、发送 exec 请求前调用 session_factory。
+        create_process 返回时已经等过远端确认，无法据它的异常判断是否已执行。
         """
-        return await asyncio.wait_for(
-            conn.create_process(command, encoding=None),
-            timeout=get_config_int("ssh_connect_timeout", 15),
-        )
+        started = time.monotonic()
+        pending: asyncssh.SSHClientProcess[bytes] | None = None
+
+        def factory() -> asyncssh.SSHClientProcess[bytes]:
+            nonlocal pending
+            pending = asyncssh.SSHClientProcess()
+            return pending
+
+        try:
+            async with asyncio.timeout(get_config_int("ssh_connect_timeout", 15)):
+                channel, session = await conn.create_session(factory, command, request_pty=False, encoding=None)
+                channel.write_eof()
+                # create_session 返回的 session 就是 factory 创建的实例。
+                return cast(asyncssh.SSHClientProcess[bytes], session)
+        except asyncio.CancelledError:
+            if pending is not None:
+                pending.close()
+            raise
+        except _SESSION_OPEN_EXCS as exc:
+            if pending is None:
+                raise
+            pending.close()
+            raise SshCommandInterrupted(target, "远端执行确认中断，命令可能已提交",
+                                        int((time.monotonic() - started) * 1000)) from exc
 
     async def execute(
         self,
@@ -525,6 +498,7 @@ class SshConnectionManager:
         timeout: float = 0,
         work_dir: str = "",
         proxy_mode: ProxyMode | None = None,
+        raw: bool = False,
     ) -> Dict[str, Any]:
         """在指定（或默认）连接上执行命令，返回结构化结果。
 
@@ -540,6 +514,8 @@ class SshConnectionManager:
         Raises:
             SshCommandInterrupted: 命令执行中连接断开（含对端关机/网络中断）。
         """
+        if raw and work_dir.strip():
+            raise ValueError("原样执行不能同时指定 work_dir，请用远端 shell 语法在命令中选择目录")
         target = self._resolve_name(name)
         conn = await self._ensure_connected(target, proxy_mode)
         managed = self._managed(target)
@@ -548,10 +524,10 @@ class SshConnectionManager:
         effective_timeout = timeout or get_config_int("ssh_default_timeout", int(_FALLBACK_CMD_TIMEOUT))
         # 远程工作目录跟踪（ssh_work_dir_tracking，POSIX pwd 捕获）：
         # 显式 work_dir 优先，其次上次捕获的持久目录，cd 因此对后续命令生效
-        track_pwd = get_config_bool("ssh_work_dir_tracking", True)
-        if not track_pwd:
+        track_pwd = not raw and get_config_bool("ssh_work_dir_tracking", True)
+        if not track_pwd and not raw:
             managed.work_dir = ""
-        effective_dir = work_dir.strip() or managed.work_dir
+        effective_dir = "" if raw else work_dir.strip() or managed.work_dir
         full_command = compose_exec_command(command, effective_dir, track_pwd)
 
         def _mark_disconnected() -> None:
@@ -562,75 +538,89 @@ class SshConnectionManager:
                 managed.status = STATUS_DISCONNECTED
             _broadcast_status(self, target, "status")
 
-        # 阶段一：打开执行通道。此阶段断线/超时 = 命令未开始，重试安全。
-        # create_process 拆分自 conn.run：以"命令是否已在远端启动"为界
-        # 区分可重试与不可重试，是断线路由的唯一依据。
-        try:
-            process = await self._open_process(conn, full_command)
-        except _SESSION_OPEN_EXCS as exc:
-            log(f"SSH 会话打开失败，重连后重试: {target} - {exc}", "DEBUG", tag="SSH")
-            if isinstance(exc, asyncio.TimeoutError):
-                # 静默死链无 RST，主动关闭旧句柄防滞留
-                conn.close()
-            _mark_disconnected()
+        # 只重试一次尚未建立通道的死连接，执行确认丢失由调用方核实。
+        for attempt in range(2):
             try:
-                conn = await self._ensure_connected(target, proxy_mode)
-                process = await self._open_process(conn, full_command)
-            except _SESSION_OPEN_EXCS as retry_exc:
-                if isinstance(retry_exc, asyncio.TimeoutError):
+                process = await self._open_process(conn, full_command, target)
+                break
+            except SshCommandInterrupted as exc:
+                if not isinstance(exc.__cause__, TimeoutError):
+                    _mark_disconnected()
+                raise
+            except _SESSION_OPEN_EXCS as exc:
+                if isinstance(exc, TimeoutError):
                     conn.close()
                 _mark_disconnected()
-                detail = str(retry_exc).strip() or type(retry_exc).__name__
-                raise ConnectionError(f"重连后仍无法建立会话: {detail}") from retry_exc
+                if attempt:
+                    detail = str(exc).strip() or type(exc).__name__
+                    raise ConnectionError(f"重连后仍无法建立会话: {detail}") from exc
+                log(f"SSH 通道打开失败，重连后重试: {target} - {exc}", "DEBUG", tag="SSH")
+                conn = await self._ensure_connected(target, proxy_mode)
 
         # 阶段二：等待命令完成。此阶段断线 = 命令被中途掐断，立即上抛。
         started = time.monotonic()
+        out, err = OutputWindow(_OUTPUT_LIMIT), OutputWindow(_OUTPUT_LIMIT // 2)
+        timed_out = False
         try:
-            result = await process.wait(timeout=effective_timeout)
+            async with asyncio.timeout(effective_timeout):
+                await drain_output(process, out, err)
         except asyncio.CancelledError:
             process.close()
             raise
-        except asyncio.TimeoutError:
-            # 关闭通道终止远端会话，防超时命令在池化连接上继续滞留
+        except TimeoutError:
+            # 关闭通道不能证明远端进程已停止。保留进度，禁止自动重放。
             process.close()
-            raise
+            timed_out = True
         except (asyncssh.ConnectionLost, asyncssh.DisconnectError) as exc:
             _mark_disconnected()
+            partial = out.decode()
+            if track_pwd:
+                _, partial = extract_captured_pwd(partial)
+            stdout, out_cut = out.preview(partial)
+            stderr, err_cut = err.preview(err.decode())
             raise SshCommandInterrupted(
                 connection=target,
                 reason=str(exc),
                 elapsed_ms=int((time.monotonic() - started) * 1000),
+                stdout=stdout, stderr=stderr, truncated=out_cut or err_cut,
             ) from exc
+        except Exception:
+            process.close()
+            raise
 
-        managed.last_used_at = int(time.time() * 1000)
-        stdout = _decode_remote_text(result.stdout)
-        stderr = _decode_remote_text(result.stderr)
+        current = managed.conn is conn
+        if current:
+            managed.last_used_at = int(time.time() * 1000)
+        stdout = out.decode()
+        stderr = err.decode()
+        exit_code = None if timed_out else process.returncode
         banner = _CHDIR_BANNER_RE.match(stderr)
         if banner:
-            managed.home_missing = banner.group(1)
+            if current:
+                managed.home_missing = banner.group(1)
             stderr = stderr[banner.end():]
-        elif managed.home_missing:
+        elif current and managed.home_missing and exit_code is not None:
             # 每条命令都是新会话：横幅消失即登录目录已修复
             managed.home_missing = ""
-        exit_code = result.returncode if result.returncode is not None else -1
+        confirmed_dir = ""
         if track_pwd:
             # 先提取捕获标记再截断（标记在 stdout 尾部，截断会误切）
             captured, stdout = extract_captured_pwd(stdout)
-            if captured:
-                managed.work_dir = captured
-            elif effective_dir:
-                # 有标记缺失且有目标目录 = cd 失败/命令提前退出：清除持久目录
-                # 自愈，下条命令从登录目录重新开始（cd 错误已在 stderr 暴露）
-                managed.work_dir = ""
-        truncated = len(stdout) > _OUTPUT_LIMIT or len(stderr) > _OUTPUT_LIMIT // 2
+            if exit_code is not None:
+                confirmed_dir = captured or ""
+                # 失效连接的迟到回执不能重写新连接的目录。
+                if current:
+                    managed.work_dir = confirmed_dir
+        stdout, out_cut = out.preview(stdout)
+        stderr, err_cut = err.preview(stderr)
         payload = {
             "ok": exit_code == 0,
             "exit_code": exit_code,
-            "stdout": stdout[:_OUTPUT_LIMIT],
-            "stderr": stderr[:_OUTPUT_LIMIT // 2],
+            "stdout": stdout,
+            "stderr": stderr,
             "connection": target,
-            "truncated": truncated,
-            "work_dir": managed.work_dir,
+            "truncated": out_cut or err_cut,
+            "work_dir": confirmed_dir,
             "requested_work_dir": effective_dir,
             "work_dir_tracking": track_pwd,
             "login_user": profile.get("username", ""),
@@ -638,6 +628,14 @@ class SshConnectionManager:
             "proxy_mode": route_mode,
             "elapsed_ms": int((time.monotonic() - started) * 1000),
         }
+        if exit_code is None:
+            return json.loads(tool_error(
+                f"SSH 命令超过 {effective_timeout:g} 秒" if timed_out else "SSH 通道关闭，未收到退出状态",
+                cause=ErrorCause.TIMEOUT if timed_out else ErrorCause.NETWORK,
+                outcome="unknown", retryable=False, timed_out=timed_out,
+                hint="输出可能不完整，远端命令可能仍在执行或已部分生效。先核对目标状态，再决定是否继续。",
+                **payload,
+            ))
         if exit_code != 0:
             return json.loads(tool_error(
                 extract_error_text(payload),
@@ -657,11 +655,19 @@ class SshConnectionManager:
         if managed is None or managed.status != STATUS_CONNECTED or managed.conn is None:
             return None
         try:
-            result = await asyncio.wait_for(managed.conn.run(command, encoding=None), timeout=timeout)
+            async with asyncio.timeout(timeout):
+                process = await self._open_process(managed.conn, command, name)
+                out = OutputWindow(65536)
+                try:
+                    await drain_output(process, out, OutputWindow(1024))
+                finally:
+                    process.close()
+                text, truncated = out.preview(out.decode())
+                # 文档依赖完整的边界标记，禁止将不相邻的片段拼成一份文档。
+                return text if not truncated and process.returncode == 0 else None
         except Exception as exc:
             log(f"SSH 辅助采集命令失败（已忽略）: {name} - {exc}", "DEBUG", tag="SSH")
             return None
-        return _decode_remote_text(result.stdout)
 
     async def upload(self, local_path: str, remote_path: str, name: str = "", proxy_mode: ProxyMode | None = None) -> Dict[str, Any]:
         """经 SFTP 上传本地文件到远程。"""

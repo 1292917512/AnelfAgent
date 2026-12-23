@@ -17,12 +17,14 @@ test("SSH route override keeps the saved default and exposes configuration links
   await page.route("**/api/entity/ssh/connections/test-host/exec", async (route) => {
     calls.push(route.request().postDataJSON());
     const failed = calls.length === 3;
+    const interrupted = calls.length === 2;
     await route.fulfill({ json: {
-      ok: !failed, exit_code: failed ? 1 : 0, stdout: failed ? "NO_SUDO\n/mihomo" : "test result",
-      stderr: "", connection: "test-host", truncated: false, work_dir: "/home/test",
-      requested_work_dir: "", work_dir_tracking: true, login_user: "test", host: "192.168.1.10",
+      ok: !failed && !interrupted, exit_code: interrupted ? null : failed ? 1 : 0,
+      stdout: interrupted ? "3 processed" : failed ? "NO_SUDO\n/mihomo" : "test result",
+      stderr: "", connection: "test-host", truncated: interrupted, work_dir: interrupted ? "" : "/home/test",
+      requested_work_dir: "", work_dir_tracking: !interrupted, login_user: "test", host: "192.168.1.10",
       proxy_mode: "direct", elapsed_ms: 23,
-      error: failed ? "Exit code 1; stdout: NO_SUDO /mihomo" : null,
+      error: interrupted ? "Command timed out" : failed ? "Exit code 1; stdout: NO_SUDO /mihomo" : null,
       hint: failed ? "The command may have partially succeeded. Check the result before retrying." : null,
     } });
   });
@@ -36,10 +38,18 @@ test("SSH route override keeps the saved default and exposes configuration links
   await run.click();
   await expect(page.getByText("test result", { exact: true })).toBeVisible();
   expect(calls[0]).not.toHaveProperty("proxy_mode");
+  expect(calls[0]).not.toHaveProperty("raw");
+  const raw = page.getByRole("switch", { name: /Run as entered/ });
+  await raw.click();
   await mode.selectOption("proxy");
   await run.click();
   await expect.poll(() => calls.length).toBe(2);
-  expect(calls[1]).toMatchObject({ proxy_mode: "proxy", command: "echo test" });
+  expect(calls[1]).toMatchObject({ proxy_mode: "proxy", command: "echo test", raw: true });
+  await expect(page.getByText("3 processed", { exact: true })).toBeVisible();
+  await expect(page.getByText(/No exit status received.*23 ms.*Middle of output omitted/)).toBeVisible();
+  await expect(page.getByRole("status")).toContainText("Command timed out");
+  await page.screenshot({ path: testInfo.outputPath("ssh-partial.png"), fullPage: true });
+  await raw.click();
   await mode.selectOption("direct");
   await run.click();
   await expect.poll(() => calls.length).toBe(3);

@@ -185,6 +185,8 @@ def _maybe_refresh_after_op(op: ToolOp, conn: str) -> None:
         return
     directory = ""
     if op.tool == "ssh_exec":
+        if op.arguments.get("raw"):
+            return
         snapshot = get_ssh_manager().get_snapshot(conn)
         directory = (snapshot or {}).get("work_dir") or ""
     elif op.tool == "ssh_upload":
@@ -252,7 +254,7 @@ def render_scope(scope: str) -> Optional[str]:
     docs_enabled = get_config_bool("ssh_remote_docs_enabled", True)
     max_entries = max(1, get_config_int("ssh_ops_max_entries", 8))
     lines = ["[SSH 操作态势] 本会话近期操作的远程主机（实时快照，停止操作后自动消失）"]
-    lines.append("执行环境：每次为远端默认 shell 的新非交互会话，无终端；"
+    lines.append("执行环境：每次为远端默认 shell 的新非交互会话，无终端，非 POSIX 远端可用 raw=true 原样执行；"
                  "export/别名/虚拟环境激活不跨调用保留。登录身份不代表 sudo 权限。")
     for name, _session, ops in fresh:
         snapshot = manager.get_snapshot(name) or {}

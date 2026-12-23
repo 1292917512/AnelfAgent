@@ -2,7 +2,7 @@
 
 设计语义：
 - 每条命令在独立进程中执行（无持久 shell），但工作目录跨命令持久
-- cwd 持久通过命令尾部追加 ``pwd -P`` 捕获实现
+- POSIX 通过 pwd -P 捕获，Windows 在 CMD 命令成功后通过 cd 捕获
 - cwd 漂出 workspace 或被删除时自动重置并附注
 - 模型可见输出有上限，超限完整输出落盘，返回预览 + 路径
 """
@@ -10,14 +10,17 @@
 from __future__ import annotations
 
 import os
+import shlex
 import tempfile
 import threading
-import time
-import uuid
 from typing import Dict, Optional
 
+from core.command import decode_command_output
 from core.log import log
+from core.shell_env import DEFAULT_SHELL
 from entities._sdk import get_current_scope
+
+from .paths import check_sandbox
 
 # 模型可见输出上限（默认 30000 字符）
 MAX_OUTPUT_CHARS = 30000
@@ -37,9 +40,9 @@ def get_cwd(workspace_root: str, scope: str = "", sandbox: bool = True) -> str:
     root = os.path.abspath(workspace_root)
     with _lock:
         cwd = _cwds.get(scope, root)
-    drifted = (cwd != root and not cwd.startswith(root + os.sep)) if sandbox else False
+    drifted = sandbox and not check_sandbox(cwd, root)
     if drifted or not os.path.isdir(cwd):
-        cwd = root if os.path.isdir(root) else os.path.expanduser("~")
+        cwd = root
         with _lock:
             _cwds[scope] = cwd
     return cwd
@@ -50,38 +53,51 @@ def set_cwd(cwd: str, workspace_root: str, scope: str = "", sandbox: bool = True
     scope = scope or get_current_scope()
     root = os.path.abspath(workspace_root)
     cwd = os.path.abspath(cwd)
-    drifted = (cwd != root and not cwd.startswith(root + os.sep)) if sandbox else False
+    drifted = sandbox and not check_sandbox(cwd, root)
     if drifted or not os.path.isdir(cwd):
-        fallback = root if os.path.isdir(root) else os.path.expanduser("~")
         with _lock:
-            _cwds[scope] = fallback
+            _cwds[scope] = root
         return True
     with _lock:
         _cwds[scope] = cwd
     return False
 
 
-def wrap_command_capture_pwd(command: str) -> "tuple[str, str]":
+def wrap_command_capture_pwd(command: str, shell: str = DEFAULT_SHELL) -> tuple[str, str]:
     """在命令尾部追加 pwd 捕获，返回 (包装后的命令, pwd 临时文件路径)。
 
-    保留原命令的退出码。仅用于 POSIX shell。
+    CMD 用 && 保留失败码，不能用无条件的 & cd 覆盖原状态。
     """
     fd, pwd_file = tempfile.mkstemp(prefix="anelf_pwd_", suffix=".txt")
     os.close(fd)
+    if shell == "cmd":
+        return f'{command}&&"%COMSPEC%" /d /u /c cd >"{pwd_file}"', pwd_file
+    if shell in {"powershell", "pwsh"}:
+        dest = pwd_file.replace("'", "''")
+        return (
+            f"{command}\n$__anelf_ok = $?\n"
+            "if (-not $__anelf_ok) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\n"
+            "if ($PWD.Provider.Name -eq 'FileSystem') { "
+            f"[IO.File]::WriteAllText('{dest}', $PWD.ProviderPath) }}\nexit 0", pwd_file,
+        )
     wrapped = (
         f"{command}\n"
         f"__anelf_ec=$?\n"
-        f'pwd -P > "{pwd_file}"\n'
+        f"pwd -P > {shlex.quote(pwd_file)}\n"
         f"exit $__anelf_ec"
     )
     return wrapped, pwd_file
 
 
-def read_captured_pwd(pwd_file: str) -> Optional[str]:
+def read_captured_pwd(pwd_file: str, shell: str = DEFAULT_SHELL) -> Optional[str]:
     """读取捕获的 pwd 并清理临时文件。"""
     try:
-        with open(pwd_file, "r", encoding="utf-8") as f:
-            return f.read().strip() or None
+        with open(pwd_file, "rb") as f:
+            data = f.read(65538)
+            if len(data) > 65536:
+                return None
+            text = data.decode("utf-16-le", errors="replace") if shell == "cmd" else decode_command_output(data)
+            return text.rstrip("\r\n") or None
     except OSError:
         return None
     finally:
@@ -91,44 +107,18 @@ def read_captured_pwd(pwd_file: str) -> Optional[str]:
             log("read_captured_pwd 异常已忽略", "DEBUG")
 
 
+def output_directory(workspace_root: str) -> str:
+    """获取可写入的工具结果目录，拒绝目录联接将内容转送到工作区外。"""
+    out_dir = os.path.join(os.path.abspath(workspace_root), ".tool-results")
+    if not check_sandbox(out_dir, workspace_root):
+        raise PermissionError("工具输出目录超出 workspace")
+    os.makedirs(out_dir, exist_ok=True)
+    return out_dir
+
+
 def persist_output(output: str, workspace_root: str) -> str:
     """把超限输出落盘到 workspace/.tool-results/，返回文件路径。"""
-    out_dir = os.path.join(os.path.abspath(workspace_root), ".tool-results")
-    os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"shell-{int(time.time())}-{uuid.uuid4().hex[:8]}.txt")
-    with open(path, "w", encoding="utf-8", newline="") as f:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", delete=False,
+                                     prefix="shell-", suffix=".txt", dir=output_directory(workspace_root)) as f:
         f.write(output)
-    return path
-
-
-def truncate_or_persist(output: str, workspace_root: str, *, limit: int = MAX_OUTPUT_CHARS) -> tuple[str, Optional[str]]:
-    """输出超上限时落盘，返回 (模型可见文本, 落盘路径或 None)。"""
-    if len(output) <= limit:
-        return output, None
-    half = min(PREVIEW_CHARS, limit) // 2
-    preview = f"{output[:half]}\n…\n{output[-half:]}"
-    try:
-        path = persist_output(output, workspace_root)
-    except OSError as exc:
-        log(f"命令完整输出保存失败: {exc}", "WARNING")
-        return f"完整输出未能保存（共 {len(output)} 字符）。首尾预览：\n{preview}", None
-    visible = (
-        f"<persisted-output>\n"
-        f"输出过大（{len(output)} 字符），完整输出已保存到: {path}\n"
-        f"首尾预览:\n{preview}\n"
-        f"</persisted-output>\n"
-        f"可使用 read_file 配合 offset/limit 查看完整内容。"
-    )
-    return visible, path
-
-
-def present_command_output(stdout: str, stderr: str, workspace_root: str, *, stderr_limit: int) -> dict[str, str]:
-    """在工具回执内分别呈现两路输出，超限时保存原文，小输出沿用简洁格式。"""
-    out, out_path = truncate_or_persist(stdout, workspace_root)
-    err, err_path = truncate_or_persist(stderr, workspace_root, limit=stderr_limit)
-    output = {"stdout": out.strip(), "stderr": err.strip()}
-    if out_path:
-        output["persisted"] = out_path
-    if err_path:
-        output["persisted_stderr"] = err_path
-    return output
+        return f.name

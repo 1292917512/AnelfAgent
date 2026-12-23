@@ -59,13 +59,15 @@
     "connection": "Target connection",
     "timeout": "Timeout (s)",
     "command": "Command",
+    "raw": "Run as entered without directory tracking (CMD, PowerShell)",
     "noConnections": "No connections",
     "run": "Run",
     "running": "Running…",
     "result": "Result",
     "loginIdentity": "SSH login identity",
     "workDir": "Confirmed remote directory",
-    "truncated": "Output truncated",
+    "truncated": "Middle of output omitted",
+    "unknownExit": "No exit status received",
     "noOutput": "Command produced no output"
   },
   "messages": {

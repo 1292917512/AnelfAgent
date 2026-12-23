@@ -74,6 +74,9 @@ def check_sandbox(resolved: str, workspace_root: str = "") -> bool:
 
     两侧均经 realpath 展开符号链接，防 workspace 内的符号链接逃逸到外部。
     """
-    root = os.path.realpath(workspace_root or get_workspace_root())
-    real = os.path.realpath(resolved)
-    return real == root or real.startswith(root + os.sep)
+    root = os.path.normcase(os.path.realpath(workspace_root or get_workspace_root()))
+    real = os.path.normcase(os.path.realpath(resolved))
+    try:
+        return os.path.commonpath((root, real)) == root
+    except ValueError:
+        return False  # 不同盘符
