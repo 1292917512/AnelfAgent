@@ -82,6 +82,7 @@ async def test_atspi_invokes_owned_gtk_button_and_hides_password(monkeypatch):
     monkeypatch.setenv("GDK_BACKEND", "x11")
     fixture = """
 import gi
+gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 window = Gtk.Window()
@@ -94,6 +95,7 @@ box.add(button)
 box.add(secret)
 window.add(box)
 window.show_all()
+print("shown")
 window.get_window().focus(Gdk.CURRENT_TIME)
 def ready():
     if not window.is_active():
@@ -105,6 +107,8 @@ Gtk.main()
 """
     async with managed_process("/usr/bin/python3", "-u", "-c", fixture, stdout=asyncio.subprocess.PIPE) as proc:
         assert proc.stdout is not None
+        # 首次加载 GTK 和启动辅助功能总线不占用窗口激活的时间预算。
+        assert await asyncio.wait_for(proc.stdout.readline(), 15) == b"shown\n"
         assert await asyncio.wait_for(proc.stdout.readline(), 5) == b"active\n"
         body = await tools.desktop_inspect()
         snapshot = json.loads(body)
