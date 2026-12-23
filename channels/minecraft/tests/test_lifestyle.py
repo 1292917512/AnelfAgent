@@ -92,12 +92,17 @@ async def test_lifestyle_hands_off_background_actions_without_polling_loop(
 
 
 @pytest.mark.asyncio
-async def test_lifestyle_handoff_cooldown_is_bounded() -> None:
+@pytest.mark.parametrize(("interval", "expected"), [(1, 5), (9, 9), (300, 15)])
+async def test_lifestyle_handoff_cooldown_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, interval: float, expected: float,
+) -> None:
+    now = 502.718
+    monkeypatch.setattr("channels.minecraft.lifestyle.time", SimpleNamespace(monotonic=lambda: now))
     lifestyle = MinecraftLifestyle(
         mcp_server=lambda: "custom-game",
         server_id=lambda: "local",
         enabled=lambda: True,
-        interval_seconds=lambda: 300,
+        interval_seconds=lambda: interval,
         idle_seconds=lambda: 30,
     )
     lifestyle._next_run = 0
@@ -107,7 +112,7 @@ async def test_lifestyle_handoff_cooldown_is_bounded() -> None:
 
     lifestyle._clear_task(task)
 
-    assert 0 < lifestyle._next_run - time.monotonic() <= 15
+    assert lifestyle._next_run == now + expected
 
 
 @pytest.mark.asyncio
