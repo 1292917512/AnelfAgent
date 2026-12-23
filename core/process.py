@@ -23,6 +23,43 @@ def isolation_options() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+def _only_zombies(pgid: int) -> bool:
+    """仅在已确认该组存在且每个成员都结束时成立，无法核对时保留原错误。"""
+    import psutil
+
+    getpgid = getattr(os, "getpgid", None)
+    if getpgid is None:
+        return False
+    found = False
+    try:
+        for pid in psutil.pids():
+            try:
+                if pid <= 0 or getpgid(pid) != pgid:
+                    continue
+                if psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
+                    return False
+                found = True
+            except psutil.ZombieProcess:
+                found = True
+            except (ProcessLookupError, psutil.NoSuchProcess):
+                continue
+    except (OSError, psutil.Error):
+        return False
+    return found
+
+
+def signal_process_group(pgid: int, sig: int) -> None:
+    """向独立 POSIX 进程组发信号。仅剩僵尸进程的组在部分系统上返回 EPERM。"""
+    killpg = getattr(os, "killpg", None)
+    if killpg is None or pgid <= 1:
+        raise ValueError("需要独立的 POSIX 进程组")
+    try:
+        killpg(pgid, sig)
+    except PermissionError:
+        if not _only_zombies(pgid):
+            raise
+
+
 class OwnedProcess:
     """非交互子进程的唯一所有者。前后台共用，等待线程和取消线程可同时收尾。"""
 
@@ -53,7 +90,7 @@ class OwnedProcess:
                 self._job.close()
             elif sys.platform != "win32":
                 try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
+                    signal_process_group(self.proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
             self.proc.wait(timeout=5)
@@ -79,7 +116,7 @@ async def terminate_process_tree(proc: asyncio.subprocess.Process, job: WindowsP
             if proc.returncode is None:
                 proc.kill()
         elif sys.platform != "win32":
-            os.killpg(proc.pid, signal.SIGKILL)
+            signal_process_group(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         if proc.returncode is None:
             proc.kill()

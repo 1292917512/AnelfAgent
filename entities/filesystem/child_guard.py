@@ -15,6 +15,7 @@ import psutil
 
 from core.log import log
 from core.path import ConfigPaths
+from core.process import signal_process_group
 
 _REGISTRY_LOCK = threading.Lock()
 """登记文件读-改-写锁：启动/结束/清扫可能来自不同线程（等待线程）。"""
@@ -101,7 +102,7 @@ def _terminate_group(pid: int, created: float, grace_seconds: float = 5.0) -> bo
                     continue
             root.kill()
         else:
-            os.killpg(pid, signal.SIGTERM)
+            signal_process_group(pid, signal.SIGTERM)
             deadline = time.monotonic() + grace_seconds
             while time.monotonic() < deadline:
                 if not root.is_running() or root.status() == psutil.STATUS_ZOMBIE:
@@ -109,7 +110,7 @@ def _terminate_group(pid: int, created: float, grace_seconds: float = 5.0) -> bo
                 time.sleep(.05)
             if _birth(pid) in (None, created):
                 try:
-                    os.killpg(pid, signal.SIGKILL)
+                    signal_process_group(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     return True
         return True

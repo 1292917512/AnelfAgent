@@ -16,7 +16,7 @@ from typing import IO, Any, Dict, List, Optional, Union
 from core.async_helper import dual_mode
 from core.cancellation import current_tool_deadline, get_execution_signal
 from core.log import log
-from core.process import OwnedProcess
+from core.process import OwnedProcess, signal_process_group
 from core.shell_env import shell_environment
 
 # 版本信息输出的最大长度（超出截断并追加省略号）
@@ -55,22 +55,20 @@ def terminate_process_group(proc: "subprocess.Popen", grace_seconds: float = 2.0
     要求 proc 以 start_new_session=True 启动（POSIX）。即使组长先退出也要回收组内剩余成员。
     """
     import signal
-    # killpg/SIGKILL 为 POSIX 独有：getattr 取用规避 typeshed 平台收窄
-    # （三平台 mypy 校验均无告警；win32 退化为 terminate/kill 单进程）
-    killpg = getattr(os, "killpg", None)
+    grouped = hasattr(os, "killpg")
     sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
     try:
-        if killpg is not None:
-            killpg(proc.pid, signal.SIGTERM)
+        if grouped:
+            signal_process_group(proc.pid, signal.SIGTERM)
         else:
             proc.terminate()
         proc.wait(timeout=grace_seconds)
     except (ProcessLookupError, subprocess.TimeoutExpired, PermissionError):
         if proc.poll() is None:
             proc.kill()
-    if killpg is not None:
+    if grouped:
         try:
-            killpg(proc.pid, sigkill)
+            signal_process_group(proc.pid, sigkill)
         except ProcessLookupError:
             return
         except PermissionError as exc:

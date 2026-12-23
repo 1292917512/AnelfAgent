@@ -10,6 +10,31 @@ import pytest
 from core.process import managed_process
 
 
+def test_group_permission_error_requires_confirmed_zombies(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import psutil
+
+    from core import process
+
+    statuses = {11: psutil.STATUS_ZOMBIE, 12: psutil.STATUS_RUNNING}
+    system = SimpleNamespace(killpg=Mock(side_effect=PermissionError("denied")), getpgid=lambda _: 11)
+    monkeypatch.setattr(process, "os", system)
+    monkeypatch.setattr(psutil, "pids", lambda: list(statuses))
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(status=lambda: statuses[pid]))
+    with pytest.raises(PermissionError):
+        process.signal_process_group(11, 9)
+    statuses[12] = psutil.STATUS_ZOMBIE
+    process.signal_process_group(11, 9)
+    system.getpgid = Mock(side_effect=PermissionError("unknown"))
+    with pytest.raises(PermissionError):
+        process.signal_process_group(11, 9)
+    statuses.clear()
+    with pytest.raises(PermissionError):
+        process.signal_process_group(11, 9)
+
+
 @pytest.mark.parametrize("output", [0, 2_000_000])
 async def test_cancel_reaps_child_and_pipe_buffers(output):
     entered = asyncio.Event()
