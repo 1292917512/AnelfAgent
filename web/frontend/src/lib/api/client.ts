@@ -11,6 +11,13 @@ export const api = axios.create({
   baseURL: "/api", timeout: 30_000, headers: { "Content-Type": "application/json" },
 });
 
+// 可取消的读取等到当前调用栈结束再由 Axios 检查 signal。
+// 同一轮渲染内已卸载的视图不会留下无用请求，写入仍按调用顺序立即发出。
+api.interceptors.request.use((config) => config, undefined, {
+  synchronous: false,
+  runWhen: ({ method, signal }) => method === "get" && !!signal,
+});
+
 export type ApiErrorHandler = (error: unknown) => void;
 let onError: ApiErrorHandler | null = null;
 let onUnauthorized: (() => void) | null = null;

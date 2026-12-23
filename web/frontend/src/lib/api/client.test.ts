@@ -1,4 +1,4 @@
-import { AxiosError, AxiosHeaders } from "axios";
+import { type AxiosAdapter, AxiosError, AxiosHeaders } from "axios";
 import { describe, expect, it, vi } from "vitest";
 import { api, apiErrorMessage, setApiErrorHandler, setUnauthorizedHandler } from "./client";
 import { memoryApi } from "./memory";
@@ -7,7 +7,24 @@ function responseError(data: unknown) {
   const config = { headers: new AxiosHeaders() };
   return new AxiosError("Request failed", "ERR_BAD_REQUEST", config, undefined, { data, status: 422, statusText: "Unprocessable", headers: {}, config });
 }
-describe("API errors", () => {
+describe("API client", () => {
+  it("skips reads cancelled during the current render without delaying writes or merging new reads", async () => {
+    const sent: string[] = [];
+    const adapter: AxiosAdapter = async (config) => {
+      sent.push(config.method ?? "");
+      return { data: {}, status: 200, statusText: "OK", headers: {}, config };
+    };
+    const abandoned = new AbortController();
+    const first = api.get("/target", { signal: abandoned.signal, adapter });
+    abandoned.abort();
+    const current = new AbortController();
+    const second = api.get("/target", { signal: current.signal, adapter });
+    const write = api.post("/target", {}, { signal: current.signal, adapter });
+    expect(sent).toEqual(["post"]);
+    await expect(first).rejects.toMatchObject({ code: "ERR_CANCELED" });
+    await Promise.all([second, write]);
+    expect(sent).toEqual(["post", "get"]);
+  });
   it("allows slow recall diagnostics without extending the timeout of ordinary requests", async () => {
     const original = api.defaults.adapter;
     const requests: { url?: string; timeout?: number; errorFeedback?: string }[] = [];
