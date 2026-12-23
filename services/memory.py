@@ -1008,6 +1008,22 @@ class MemoryService:
         return await coordinator.retry_failed() if coordinator else 0
 
     @staticmethod
+    async def cognee_sync_issues(after: int) -> dict[str, Any]:
+        from agent.memory.cognee.runtime import get_cognee_coordinator
+        coordinator = get_cognee_coordinator()
+        if coordinator is None:
+            raise RuntimeError("Cognee 运行时未初始化")
+        return await coordinator.sync_issues(after)
+
+    @staticmethod
+    async def resolve_cognee_sync(queue_id: int, revision: str, action: str) -> dict[str, Any]:
+        from agent.memory.cognee.runtime import get_cognee_coordinator
+        coordinator = get_cognee_coordinator()
+        if coordinator is None:
+            raise RuntimeError("Cognee 运行时未初始化")
+        return await coordinator.resolve_issue(queue_id, revision, action)
+
+    @staticmethod
     async def backfill_cognee(
         *,
         limit: int = 0,

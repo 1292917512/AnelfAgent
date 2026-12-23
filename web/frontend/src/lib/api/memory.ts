@@ -6,7 +6,7 @@ import type {
   CogneeChatModelConfig, CogneeChatTestResult, CogneeConfig, ConvMessage, ConvScope,
   CogneeCoverageRepairResult,
   CogneeDatasetCatalog,
-  CogneeStatus,
+  CogneeIssueAction, CogneeStatus, CogneeSyncIssue,
   GoalData, GoalUpdate,
   GraphData,
   GraphEdge,
@@ -29,6 +29,11 @@ export const memoryApi = {
   health: (signal?: AbortSignal) => api.get<MemoryHealth | { error: string }>("/memory/health", { signal, errorFeedback: "local" }),
   cognee: {
     status: () => api.get<CogneeStatus>("/memory/cognee/status"),
+    issues: (after: number) => api.get<{ items: CogneeSyncIssue[]; next_after: number | null }>(
+      "/memory/cognee/issues", { params: { after }, errorFeedback: "local" }),
+    resolveIssue: (item: CogneeSyncIssue, action: CogneeIssueAction) =>
+      api.post<{ queue_id: number; status: "queued" | "skipped" }>(
+        `/memory/cognee/issues/${item.queue_id}`, { revision: item.revision, action }, { errorFeedback: "local" }),
     getConfig: () => api.get<CogneeConfig>("/memory/cognee/config"),
     saveConfig: (data: Partial<CogneeConfig>) => api.put<CogneeConfig>("/memory/cognee/config", data),
     testChat: (draft: CogneeChatModelConfig) =>

@@ -19,6 +19,7 @@ from .cleanup_policy import CleanupPressure, VersionFootprint
 from .client import CogneeClient
 from .config import CogneeConfig
 from .errors import error_text as _error_text
+from .errors import issue_reason, visible_error
 from .rebuild import CogneeRebuild
 from .retirement import DatasetRetirement
 from .storage import cognee_storage_stats
@@ -279,7 +280,7 @@ class CogneeCoordinator:
                 self._pending_config.enabled and self._pending_config.sync_enabled)),
             configuration_pending=self.configuration_pending,
             configuration_error=self._configuration_error,
-            last_error=self._last_error or activity["last_error"],
+            last_error=visible_error(self._last_error or activity["last_error"]),
             last_compact_at=self.last_compact_at,
             last_compact_summary=self.last_compact_summary,
             maintenance=self._maintenance_status,
@@ -373,6 +374,38 @@ class CogneeCoordinator:
             if not window.ready.done():
                 window.ready.set_result(None)
             await window.released.wait()
+
+    async def sync_issues(self, after: int = 0) -> dict[str, Any]:
+        """小页查询未解决的失败。纳秒版本用字符串跨越浏览器整数精度边界。"""
+        if not 0 <= after < 2**63:
+            raise ValueError("无效的队列游标")
+        size = 10
+        rows = await self.store.cognee_sync_issues(after, size + 1)
+        items = []
+        for row in rows[:size]:
+            reason = issue_reason(row.pop("last_error"))
+            revision = str(row.pop("updated_ns"))
+            actions = [] if row["status"] == "processing" else ["retry"]
+            if actions and row["operation"] == "upsert":
+                actions.append("skip")
+            items.append({**row, "reason": reason, "revision": revision, "actions": actions})
+        return {"items": items, "next_after": items[-1]["queue_id"] if len(rows) > size else None}
+
+    async def resolve_issue(self, queue_id: int, revision: str, action: str) -> dict[str, Any]:
+        """按版本处理单条异常，不等待投影锁，不覆盖在途操作或更新后的来源。"""
+        self._require_open()
+        if (action not in {"retry", "skip"} or not 0 < queue_id < 2**63
+                or not revision.isascii() or not revision.isdecimal() or len(revision) > 19
+                or not 0 < int(revision) < 2**63):
+            raise ValueError("无效的队列编号、版本或操作")
+        if not await self.store.resolve_cognee_sync_issue(queue_id, int(revision), skip=action == "skip"):
+            raise ValueError("同步项已变更、正在处理或不允许此操作，请刷新队列")
+        if action == "retry":
+            self.client.reset_fault()
+            self._start_worker()
+        self.wake()
+        log(f"Cognee 单条同步 queue_id={queue_id} action={action}", tag="记忆")
+        return {"ok": True, "queue_id": queue_id, "status": "skipped" if action == "skip" else "queued"}
 
     async def retry_failed(self) -> int:
         self._require_open()
@@ -686,7 +719,6 @@ class CogneeCoordinator:
 
     async def _process_entries(self, batch: list[dict[str, Any]]) -> None:
         await self.writer.process(batch)
-        self._last_error = self.writer.last_error
 
     async def _maybe_improve(self, dataset_name: str) -> None:
         """按数据集防抖运行图谱增强；增强失败不影响已完成的投影。

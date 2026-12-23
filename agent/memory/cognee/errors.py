@@ -14,6 +14,30 @@ _PERMANENT_ERRORS = frozenset({
 })
 _POLICY_ERRORS = frozenset({"ContentPolicyFilterError", "ContentPolicyViolationError"})
 _SOURCE_ERRORS = _POLICY_ERRORS | {"ContextWindowExceededError"}
+_POLICY_MESSAGE = "模型服务拒绝本次内容抽取，保留原始记录"
+
+
+def issue_reason(message: str) -> str:
+    """旧队列仅保存包装后的异常文本。对外只提供可行动的分类。"""
+    if any(name in message for name in _POLICY_ERRORS) or '"cyber_policy"' in message:
+        return "policy"
+    if "ContextWindowExceededError" in message:
+        return "context"
+    if "TimeoutError" in message:
+        return "timeout"
+    if "RateLimitError" in message:
+        return "rate_limit"
+    if "AuthenticationError" in message or "PermissionDeniedError" in message:
+        return "access"
+    return "other"
+
+
+def visible_error(message: str) -> str:
+    """清除历史拒绝记录中的供应商回显，不修改原队列。"""
+    if issue_reason(message) == "policy":
+        cause = next((name for name in _POLICY_ERRORS if name in message), "ContentPolicyViolationError")
+        return f"{cause}: {_POLICY_MESSAGE}"
+    return message
 
 
 def retryable(error: BaseException, *, multiple_sources: bool = False) -> bool:
@@ -68,7 +92,7 @@ def error_details(exc: BaseException) -> tuple[str, str]:
     name = type(exc).__name__
     cause = getattr(exc, "error_class", None)
     if (cause or name) in _POLICY_ERRORS:
-        return cause or name, "模型服务拒绝本次内容抽取，保留原始记录"
+        return cause or name, _POLICY_MESSAGE
     if cause and hasattr(exc, "error_message"):
         message = getattr(exc, "error_message", None) or "底层未提供错误详情"
         dataset = getattr(exc, "dataset_name", None)

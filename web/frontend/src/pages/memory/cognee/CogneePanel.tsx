@@ -34,6 +34,7 @@ export function CogneePanel() {
   });
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ["cogneeStatus"] });
+    queryClient.invalidateQueries({ queryKey: ["cogneeIssues"] });
     queryClient.invalidateQueries({ queryKey: ["memoryHealth"] });
     queryClient.invalidateQueries({ queryKey: ["cogneeDatasets"] });
   };

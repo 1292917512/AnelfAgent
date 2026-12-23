@@ -508,11 +508,12 @@ async def test_real_projection_nodeset_collisions_rebuild_and_exact_recall(tmp_p
 async def test_real_model_selects_memory_tools(scenario, expected_tool, expected_arguments):
     """真实模型只生成调用，不执行维护或写入；工具 schema 与宿主注册共用。"""
     from agent.llm.llm_manager import LLMManager
+    from agent.memory import cognee_tools
     from agent.memory import tools as memory_tools
     from core.entity import EntityRegistry
     from core.tool_registry import activate_group
 
-    assert memory_tools.recall is not None
+    assert memory_tools.recall is not None and cognee_tools.cognee_status is not None
     activate_group("memory")
     schemas = EntityRegistry.get_tool_schema_by_names([
         "recall", "get_memory", "memory_index", "cognee_status", "list_cognee_datasets", "improve_cognee_dataset",

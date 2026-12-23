@@ -2407,10 +2407,11 @@ async def test_cognify_timeout_keeps_projection_pending_and_retries_same_documen
     assert await store.get_cognee_mapping(entry_id) is None
     assert await store.get_cognee_sync_status() == {"pending": 1, "failed": 0, "synced": 0}
     assert not await store.claim_cognee_sync_batch(10)
-    assert coordinator._last_error.count("CognifyFailedError:") == 1
-    assert "TimeoutError" in coordinator._last_error
-    assert "422" not in coordinator._last_error
-    assert "raise_on_error=False" not in coordinator._last_error
+    last_error = (await coordinator.status()).last_error
+    assert last_error.count("CognifyFailedError:") == 1
+    assert "TimeoutError" in last_error
+    assert "422" not in last_error
+    assert "raise_on_error=False" not in last_error
     assert "stage:cognify" in warning.call_args.args[0]
     assert "queue_id=" in warning.call_args.args[0] and "第 1 次" in warning.call_args.args[0]
     assert "耗时" in warning.call_args.args[0]
@@ -2426,7 +2427,7 @@ async def test_cognify_timeout_keeps_projection_pending_and_retries_same_documen
     await coordinator._process_batch(await store.claim_cognee_sync_batch(10))
     assert client.items[0]["data_id"] == client.items[1]["data_id"]
     assert await store.get_cognee_sync_status() == {"pending": 0, "failed": 0, "synced": 1}
-    assert coordinator._last_error == ""
+    assert (await coordinator.status()).last_error == ""
 
 
 def test_existing_embedding_data_adopts_identity_without_rebuilding(tmp_path):

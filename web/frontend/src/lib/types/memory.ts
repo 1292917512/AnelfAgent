@@ -222,6 +222,20 @@ export interface CogneeBatchProgress {
 
 export type CogneeMaintenanceAction = "cleanup" | "compact" | "backfill" | "rebuild" | "freshRebuild";
 
+export type CogneeIssueAction = "retry" | "skip";
+
+export interface CogneeSyncIssue {
+  queue_id: number;
+  entry_kind: "memory" | "graph_node";
+  entry_id: number;
+  operation: "upsert" | "delete";
+  status: "pending" | "processing" | "failed";
+  attempts: number;
+  revision: string;
+  reason: "policy" | "context" | "timeout" | "rate_limit" | "access" | "other";
+  actions: CogneeIssueAction[];
+}
+
 export interface CogneeStatus {
   retirement?: {
     running: boolean;

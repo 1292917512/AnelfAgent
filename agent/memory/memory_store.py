@@ -111,6 +111,7 @@ class MemoryStore(BaseEntity):
         get_volume_registry().mark_active("memory", self._db_path)
         self._conn = MemoryConnectionManager(self._db_path)
         self._cognee = CogneeSyncQueue(self._conn)
+        self._relax_after = 0
         # 独立数据库快照可离线检索；运行实例核对自己配置的便签原件。
         if notes_root is None and db_path is None:
             from .notes import get_memory_dir
@@ -370,10 +371,16 @@ class MemoryStore(BaseEntity):
         return row_to_entry(row, with_embedding=with_embedding)
 
     async def update_importance(self, memory_id: int, importance: float) -> None:
+        """重要性只在跨越活跃边界时影响图谱。保留已失败或被主动跳过的同版请求。"""
         db = await self._get_db()
         async with self._tx(db):
+            previous = await (await db.execute(
+                "SELECT importance FROM memories WHERE id=?", (memory_id,),
+            )).fetchone() if self._cognee.enabled else None
             await db.execute("UPDATE memories SET importance=? WHERE id=?", (importance, memory_id))
-            entry = await self._fetch_entry(db, memory_id)
+            if previous is None or (previous["importance"] > 0) == (importance > 0):
+                return
+            entry = await self._fetch_entry(db, memory_id, with_embedding=False)
             if entry:
                 await self._cognee.enqueue_sync(
                     db,
@@ -436,10 +443,11 @@ class MemoryStore(BaseEntity):
                 return False
 
             content_changed = str(old_row["content"]) != entry.content
-            if (not content_changed and not clear_embedding and new_embedding is None
-                    and float(old_row["importance"]) == entry.importance
-                    and json.loads(old_row["metadata_json"] or "{}") == entry.metadata
-                    and json.loads(old_row["tags_json"] or "[]") == entry.tags):
+            old_importance = float(old_row["importance"])
+            projection_changed = (content_changed or (old_importance > 0) != (entry.importance > 0)
+                                  or json.loads(old_row["metadata_json"] or "{}") != entry.metadata
+                                  or json.loads(old_row["tags_json"] or "[]") != entry.tags)
+            if not projection_changed and not clear_embedding and new_embedding is None and old_importance == entry.importance:
                 entry.version = old_version
                 return True
             set_clause = "content=?, importance=?, metadata_json=?, tags_json=?, version=version+1"
@@ -487,13 +495,12 @@ class MemoryStore(BaseEntity):
                     "operation_id": entry.metadata.get("lifecycle", {}).get("operation_id", ""),
                 },
             )
-            await self._cognee.enqueue_sync(
-                db,
-                entry.id,
-                "upsert",
-                entry_projection_payload(entry, entry.id),
-                previous_version=old_version,
-            )
+            if projection_changed:
+                await self._cognee.enqueue_sync(
+                    db, entry.id, "upsert", entry_projection_payload(entry, entry.id), previous_version=old_version,
+                )
+            else:
+                await self._cognee.enqueue_related_nodes(db, entry.id, verified_version=old_version)
 
         entry.version = old_version + 1
         if new_embedding is not None:
@@ -719,6 +726,12 @@ class MemoryStore(BaseEntity):
     async def retry_failed_cognee_sync(self) -> int:
         return await self._cognee.retry_failed()
 
+    async def cognee_sync_issues(self, after: int, limit: int) -> list[dict[str, Any]]:
+        return await self._cognee.issues(after, limit)
+
+    async def resolve_cognee_sync_issue(self, queue_id: int, revision: int, *, skip: bool) -> bool:
+        return await self._cognee.resolve_issue(queue_id, revision, skip=skip)
+
     async def enqueue_cognee_backfill(self, *, limit: int = 0) -> int:
         """显式将历史记忆加入投影队列；不会在启动时自动调用。"""
         return await self._cognee.enqueue_backfill(limit=limit)
@@ -762,46 +775,32 @@ class MemoryStore(BaseEntity):
         permanent 与已合并（importance=0）记忆豁免。
         检索练习效应：历史访问越多的记忆回归越慢（有效速率 ÷ (1 + ln(access_count))），
         常被想起的记忆更抗遗忘——访问 0/1 次的按原速率，10 次约 ÷3.3，25 次约 ÷4.2。
-        批量调整后对受影响条目补 cognee 投影（上限 200 条/轮，防投影风暴），
-        保证权威层与投影层不长期漂移。
+        松弛不改变活跃状态或投影内容，不触发图谱同步。
         Returns: 调整条数。
         """
         if rate <= 0:
             return 0
         db = await self._get_db()
         cutoff_ns = int((time.time() - stale_days * 86400) * 1e9)
-        where = "importance > 0.5 AND type != 'permanent' AND COALESCE(last_accessed_ns, ts_ns) < ?"
-        # 先取受影响行（投影同步需要条快照），再批量更新；
-        # 无向量列：投影负载不含 embedding，跳过多余解包
-        cursor = await db.execute(
-            f"SELECT {_MEM_COLUMNS_NO_EMB} FROM memories WHERE {where} LIMIT 500",
-            (cutoff_ns,),
-        )
-        affected = [row_to_entry(r, with_embedding=False) for r in await cursor.fetchall()]
-        if not affected:
-            return 0
+        limit = 500
         base_rate = min(rate, 1.0)
         async with self._tx(db):
-            # UPDATE 限定到快照 id 集合：快照 500 上限 vs 全量更新的范围差
-            # 会导致超出部分的变更永远拿不到投影补偿（权威/投影漂移）
-            for entry in affected:
-                shield = 1.0 + math.log(entry.access_count) if entry.access_count > 1 else 1.0
-                entry.importance = 0.5 + (entry.importance - 0.5) * (1.0 - base_rate / shield)
-            await db.executemany(
-                "UPDATE memories SET importance = ? WHERE id = ?",
-                [(entry.importance, entry.id) for entry in affected],
+            cursor = await db.execute(
+                "SELECT id,importance,access_count FROM memories WHERE id>? AND importance>0.5 "
+                "AND type!='permanent' AND COALESCE(NULLIF(last_accessed_ns,0),ts_ns)<? ORDER BY id LIMIT ?",
+                (self._relax_after, cutoff_ns, limit + 1),
             )
-            # 投影同步：用更新后的 importance 重建负载（封顶防风暴）
-            for entry in affected[:200]:
-                if entry.id is None:
-                    continue
-                await self._cognee.enqueue_sync(
-                    db,
-                    entry.id,
-                    "upsert",
-                    entry_projection_payload(entry, entry.id),
-                )
-        return len(affected)
+            rows = list(await cursor.fetchall())
+            updates = []
+            for row in rows[:limit]:
+                count = row["access_count"] or 0
+                shield = 1.0 + math.log(count) if count > 1 else 1.0
+                importance = 0.5 + (row["importance"] - 0.5) * (1.0 - base_rate / shield)
+                updates.append((importance, row["id"]))
+            if updates:
+                await db.executemany("UPDATE memories SET importance = ? WHERE id = ?", updates)
+        self._relax_after = updates[-1][1] if len(rows) > limit else 0
+        return len(updates)
 
     # ------------------------------------------------------------------
     # 遗忘机制（有效分评估 + 自动清理）

@@ -207,8 +207,23 @@ class TestSimilarMerge:
 
 
 class TestRelaxImportance:
+    async def test_never_accessed_uses_creation_time_and_visits_next_page(self, store: MemoryStore) -> None:
+        fresh = await store.add(_entry("新记忆", importance=0.9))
+        db = await store._get_db()
+        old = int((time.time() - 30 * 86400) * 1e9)
+        await db.executemany(
+            "INSERT INTO memories(type,content,importance,ts_ns) VALUES('semantic',?,0.9,?)",
+            [(f"旧记忆 {i}", old) for i in range(501)],
+        )
+        await db.commit()
+        assert await store.relax_importance(stale_days=14, rate=0.1) == 500
+        assert (await store.get(fresh)).importance == 0.9
+        assert await store.relax_importance(stale_days=14, rate=0.1) == 1
+        aged = await (await db.execute("SELECT COUNT(*) FROM memories WHERE importance < 0.9")).fetchone()
+        assert aged[0] == 501
+
     async def test_stale_high_importance_relaxed(self, store: MemoryStore) -> None:
-        mid = await store.add(_entry("强化过的记忆", importance=0.9))
+        mid = await store.add(_entry("强化过的记忆", importance=0.9, age_hours=24 * 20))
         adjusted = await store.relax_importance(stale_days=14, rate=0.1)
         assert adjusted == 1
         entry = await store.get(mid)
@@ -216,7 +231,7 @@ class TestRelaxImportance:
         assert entry.importance == pytest.approx(0.86, abs=0.001)
 
     async def test_recently_accessed_exempt(self, store: MemoryStore) -> None:
-        mid = await store.add(_entry("刚被想起的记忆", importance=0.9))
+        mid = await store.add(_entry("刚被想起的记忆", importance=0.9, age_hours=24 * 20))
         await store.record_access([mid])
         adjusted = await store.relax_importance(stale_days=14, rate=0.1)
         assert adjusted == 0
@@ -224,23 +239,23 @@ class TestRelaxImportance:
         assert entry.importance == pytest.approx(0.92, abs=0.001)
 
     async def test_permanent_exempt(self, store: MemoryStore) -> None:
-        await store.add(_entry("永久记忆", memory_type=MemoryType.PERMANENT, importance=1.0))
+        await store.add(_entry("永久记忆", memory_type=MemoryType.PERMANENT, importance=1.0, age_hours=24 * 20))
         assert await store.relax_importance(stale_days=14, rate=0.1) == 0
 
     async def test_below_baseline_untouched(self, store: MemoryStore) -> None:
-        mid = await store.add(_entry("低重要性记忆", importance=0.3))
+        mid = await store.add(_entry("低重要性记忆", importance=0.3, age_hours=24 * 20))
         assert await store.relax_importance(stale_days=14, rate=0.1) == 0
         entry = await store.get(mid)
         assert entry.importance == pytest.approx(0.3, abs=0.001)
 
     async def test_zero_rate_disabled(self, store: MemoryStore) -> None:
-        await store.add(_entry("记忆", importance=0.9))
+        await store.add(_entry("记忆", importance=0.9, age_hours=24 * 20))
         assert await store.relax_importance(stale_days=14, rate=0.0) == 0
 
     async def test_access_shield_slows_relax(self, store: MemoryStore) -> None:
         # 检索练习效应：历史访问越多的记忆回归越慢
-        plain_id = await store.add(_entry("很少想起", importance=0.9))
-        shielded_id = await store.add(_entry("常被想起", importance=0.9))
+        plain_id = await store.add(_entry("很少想起", importance=0.9, age_hours=24 * 20))
+        shielded_id = await store.add(_entry("常被想起", importance=0.9, age_hours=24 * 20))
         db = await store._get_db()
         await db.execute(
             "UPDATE memories SET access_count=20 WHERE id=?", (shielded_id,),

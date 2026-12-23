@@ -18,6 +18,7 @@ from web.routers.schemas import (
     CogneeChatModelUpdate,
     CogneeConfigUpdate,
     CogneeImproveRequest,
+    CogneeIssueRequest,
 )
 
 router = APIRouter(prefix="/memory", tags=["memory"])
@@ -99,6 +100,24 @@ async def test_cognee_chat(req: CogneeChatModelUpdate) -> Dict[str, Any]:
 @router.post("/cognee/retry")
 async def retry_cognee() -> Dict[str, Any]:
     return {"retried": await _mem_svc.retry_cognee_sync()}
+
+
+@router.get("/cognee/issues")
+async def cognee_sync_issues(after: Annotated[int, Query(ge=0, lt=2**63)] = 0) -> dict[str, Any]:
+    try:
+        return await _mem_svc.cognee_sync_issues(after)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/cognee/issues/{queue_id}")
+async def resolve_cognee_sync(
+    queue_id: Annotated[int, Path(gt=0, lt=2**63)], req: CogneeIssueRequest,
+) -> dict[str, Any]:
+    try:
+        return await _mem_svc.resolve_cognee_sync(queue_id, req.revision, req.action)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/cognee/rebuild")

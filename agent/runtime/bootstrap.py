@@ -260,6 +260,7 @@ def create_bootstrap() -> FlowMachine:
         import agent.channel.manage_tools  # noqa: F401
         import agent.channel.output_tools  # noqa: F401
         import agent.heartbeat.tools  # noqa: F401
+        import agent.memory.cognee_tools  # noqa: F401
         import agent.memory.conversation_tools  # noqa: F401
         import agent.memory.graph.tools  # noqa: F401
         import agent.memory.profile_tools  # noqa: F401

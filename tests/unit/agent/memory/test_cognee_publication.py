@@ -489,7 +489,7 @@ def test_generation_inventory_uses_committed_counts_and_keeps_unknowns_unknown(t
 
 
 async def test_dataset_tool_does_not_wait_for_active_index_write(tmp_path, monkeypatch):
-    from agent.memory.tools import list_cognee_datasets
+    from agent.memory.cognee_tools import list_cognee_datasets
 
     client = CogneeClient(CogneeConfig(data_root=str(tmp_path)))
     client.projection_namespace = "anelf"

@@ -1,5 +1,9 @@
 """HeartbeatEngine：心跳调度核心 — 周期性任务分发与内置维护。
 
+模型可见：记忆状态在有失败投影时提示数量和查询工具。
+Token 影响：异常时增加一行短提示，无新增模型调用。
+缓存影响：复用记忆状态区块，队列明细仅由工具按需返回。
+
 每次心跳（tick）：
 1. 内置维护（EntityAnalysis / MemoryHealth / 日志合并 / 实体计数持久化）
 2. 遍历 task_schedules 检查是否到达触发条件
@@ -822,10 +826,12 @@ class HeartbeatEngine:
 
                     coordinator = get_cognee_coordinator()
                     pending = 0
+                    failed = 0
                     paused_note = ""
                     if coordinator is not None:
                         status = await coordinator.status()
                         pending = getattr(status, "pending", 0) or 0
+                        failed = getattr(status, "failed", 0) or 0
                         if getattr(status, "paused", False):
                             until = time.strftime(
                                 "%H:%M",
@@ -833,6 +839,8 @@ class HeartbeatEngine:
                             )
                             paused_note = f"（写盘熔断暂停中，至 {until} 自动恢复）"
                     lines.append(f"- cognee 图谱：已启用，同步积压 {pending} 条{paused_note}")
+                    if failed:
+                        lines.append(f"- 图谱同步失败 {failed} 条，调用 cognee_status 查看来源与单条处理选项")
                 else:
                     lines.append("- cognee 图谱：未启用")
             except Exception:

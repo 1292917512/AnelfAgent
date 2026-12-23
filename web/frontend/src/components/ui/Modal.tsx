@@ -42,7 +42,7 @@ export function Modal({
 }
 
 export function ConfirmDialog({
-  open, onClose, onConfirm, title, message, confirmText, cancelText, danger = false, loading = false,
+  open, onClose, onConfirm, title, message, confirmText, cancelText, danger = false, loading = false, confirmDisabled = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -53,13 +53,14 @@ export function ConfirmDialog({
   cancelText?: ReactNode;
   danger?: boolean;
   loading?: boolean;
+  confirmDisabled?: boolean;
 }) {
   const { t } = useTranslation("common");
   return (
     <Modal open={open} onClose={onClose} title={title} width="max-w-md" dismissible={!loading}
       footer={<>
         <Button variant="secondary" disabled={loading} onClick={onClose}>{cancelText ?? t("cancel")}</Button>
-        <Button variant={danger ? "danger" : "primary"} loading={loading} onClick={onConfirm}>
+        <Button variant={danger ? "danger" : "primary"} loading={loading} disabled={confirmDisabled} onClick={onConfirm}>
           {confirmText ?? t("confirm")}
         </Button>
       </>}>

@@ -373,6 +373,26 @@ class TestManagedBlockProtection:
             notes.save_notes_content("# 主便签\n")
 
 
+async def test_memory_status_surfaces_only_actionable_cognee_failures(memory_dir: Path, store, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agent.heartbeat.engine import HeartbeatEngine
+    from agent.memory.cognee import config, runtime
+
+    status = SimpleNamespace(pending=0, failed=2, last_error="private response")
+    monkeypatch.setattr(config, "load_cognee_config", lambda: SimpleNamespace(enabled=True))
+    monkeypatch.setattr(runtime, "get_cognee_coordinator", lambda: SimpleNamespace(status=AsyncMock(return_value=status)))
+    engine = HeartbeatEngine.__new__(HeartbeatEngine)
+    engine.memory = SimpleNamespace(memory_store=store)
+    await engine._write_memory_status()
+    text = (memory_dir / "memory.md").read_text(encoding="utf-8")
+    assert "图谱同步失败 2 条" in text and "cognee_status" in text and "private response" not in text
+    status.failed = 0
+    await engine._write_memory_status()
+    assert "cognee_status" not in (memory_dir / "memory.md").read_text(encoding="utf-8")
+
+
 class TestStatusBlockTagOverview:
     async def test_tag_bloat_quiet_below_threshold(self, memory_dir: Path, store) -> None:
         """标签空间健康时不注入标签行（常态零占用）。"""

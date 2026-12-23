@@ -6,6 +6,7 @@ import { Button, Modal } from "@/components/ui";
 import type { CogneeProjectionState, CogneeStatus } from "@/lib/types";
 import { BatchProgress } from "./BatchProgress";
 import { SyncControl } from "./SyncControl";
+import { SyncIssues } from "./SyncIssues";
 import { CoverageRepair } from "./CoverageRepair";
 import { SyncQueueSummary } from "./SyncQueueSummary";
 
@@ -44,6 +45,7 @@ export function ProjectionStatusCard({ state, sync, updatedAt, stale, enabled, o
         </div>
         {stale && <p role="alert" className="text-danger">{t("cognee.progress.stale")}</p>}
         {sync && <SyncQueueSummary sync={sync} />}
+        {sync && <SyncIssues count={sync.failed + (sync.retrying ?? 0)} disabled={stale || retrying || !enabled} />}
         {phase === "requested" && state?.counts.memories === undefined && <p>{t("cognee.progress.inventoryPending")}</p>}
         {building && state && sync && <div className="rounded-lg border border-border bg-elevated p-3 space-y-2">
           <p className="text-base font-semibold text-heading">{t("cognee.progress.expected", { total })}</p>

@@ -47,6 +47,22 @@ class CogneeSyncQueue:
     def enabled(self) -> bool:
         return self._projection_enabled
 
+    async def enqueue_related_nodes(
+        self, db: aiosqlite.Connection, entry_id: int, *, verified_version: int | None = None,
+    ) -> None:
+        """原文投影相同时，只撤回因版本变动失去核验基线的关系。"""
+        if not self._projection_enabled:
+            return
+        sql = "SELECT subject_id,object_id FROM graph_edges WHERE source_memory_id=? AND archived=0"
+        params = [entry_id]
+        if verified_version is not None:
+            sql += (" AND json_extract(metadata_json,'$.verification.status')='verified'"
+                    " AND json_extract(metadata_json,'$.verification.source_version')=?")
+            params.append(verified_version)
+        rows = await (await db.execute(sql, params)).fetchall()
+        for node_id in sorted({int(node) for row in rows for node in row}):
+            await self.enqueue_sync(db, node_id, "upsert", {"node_id": node_id}, entry_kind=ENTRY_KIND_GRAPH_NODE)
+
     async def enqueue_sync(
         self,
         db: aiosqlite.Connection,
@@ -75,16 +91,7 @@ class CogneeSyncQueue:
             and await self._already_projected(db, entry_id, payload)
         )
         if entry_kind == ENTRY_KIND_MEMORY and (not unchanged or previous_version is not None):
-            # 原文指纹相同时，只有刚失去核验基线的边需要撤回旧投影。
-            sql = "SELECT subject_id,object_id FROM graph_edges WHERE source_memory_id=? AND archived=0"
-            params = [entry_id]
-            if unchanged and previous_version is not None:
-                sql += (" AND json_extract(metadata_json,'$.verification.status')='verified'"
-                        " AND json_extract(metadata_json,'$.verification.source_version')=?")
-                params.append(previous_version)
-            rows = await (await db.execute(sql, params)).fetchall()
-            for node_id in sorted({int(node) for row in rows for node in row}):
-                await self.enqueue_sync(db, node_id, "upsert", {"node_id": node_id}, entry_kind=ENTRY_KIND_GRAPH_NODE)
+            await self.enqueue_related_nodes(db, entry_id, verified_version=previous_version if unchanged else None)
         if unchanged:
             await db.execute(
                 "DELETE FROM cognee_sync_queue "
@@ -281,20 +288,21 @@ class CogneeSyncQueue:
         retry_delay_seconds: float,
     ) -> None:
         db = await self._conn.get_db()
-        cursor = await db.execute(
-            "SELECT attempts FROM cognee_sync_queue WHERE id=?", (queue_id,),
-        )
-        row = await cursor.fetchone()
-        if not row:
-            return
-        attempts = int(row["attempts"]) + 1
-        status = "failed" if attempts >= max_retries else "pending"
-        next_retry_ns = time.time_ns() + int(max(0.5, retry_delay_seconds) * 1e9)
         async with self._conn.tx(db):
+            # 在途写入失败时，新版内容或撤回可能已经入队，旧任务不能在其后重放。
             await db.execute(
-                "UPDATE cognee_sync_queue SET status=?, attempts=?, next_retry_ns=?, "
+                "DELETE FROM cognee_sync_queue AS old WHERE old.id=? AND EXISTS ("
+                "SELECT 1 FROM cognee_sync_queue AS newer WHERE newer.id>old.id "
+                "AND newer.entry_kind=old.entry_kind AND newer.entry_id=old.entry_id)",
+                (queue_id,),
+            )
+            now = time.time_ns()
+            next_retry_ns = now + int(max(0.5, retry_delay_seconds) * 1e9)
+            await db.execute(
+                "UPDATE cognee_sync_queue SET status=CASE WHEN attempts+1>=? THEN 'failed' ELSE 'pending' END, "
+                "attempts=attempts+1, next_retry_ns=?, "
                 "last_error=?, updated_ns=? WHERE id=?",
-                (status, attempts, next_retry_ns, error[:1000], time.time_ns(), queue_id),
+                (max_retries, next_retry_ns, error[:1000], now, queue_id),
             )
 
     async def get_mapping(
@@ -334,6 +342,33 @@ class CogneeSyncQueue:
             "next_retry_at": int(row["next_retry_ns"] or 0) / 1e9 if row else 0,
             "last_error": str(row["last_error"] or "") if row else "",
         }
+
+    async def issues(self, after: int, limit: int) -> list[dict[str, Any]]:
+        """按稳定编号读出失败与退避中的条目，不读取原文负载。"""
+        db = await self._conn.get_db()
+        rows = await (await db.execute(
+            "SELECT id AS queue_id,entry_kind,entry_id,operation,status,attempts,updated_ns,last_error "
+            "FROM cognee_sync_queue WHERE id>? AND attempts>0 ORDER BY id LIMIT ?",
+            (after, limit),
+        )).fetchall()
+        return [dict(row) for row in rows]
+
+    async def resolve_issue(self, queue_id: int, revision: int, *, skip: bool) -> bool:
+        """只处理查阅时的同一次失败，保留映射和未确认的后端清理目标。"""
+        db = await self._conn.get_db()
+        match = "WHERE id=? AND updated_ns=? AND attempts>0 AND status IN ('pending','failed')"
+        async with self._conn.tx(db):
+            if skip:
+                cursor = await db.execute(
+                    f"DELETE FROM cognee_sync_queue {match} AND operation='upsert'", (queue_id, revision),
+                )
+            else:
+                cursor = await db.execute(
+                    "UPDATE cognee_sync_queue SET status='pending', attempts=0, "
+                    f"next_retry_ns=0, last_error='', updated_ns=? {match}",
+                    (time.time_ns(), queue_id, revision),
+                )
+        return cursor.rowcount == 1
 
     async def reset(self) -> Dict[str, int]:
         """清空 cognee 投影队列与 ID 映射（清空重建 cognee 数据前调用）。

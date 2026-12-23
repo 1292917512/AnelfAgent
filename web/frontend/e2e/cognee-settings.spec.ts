@@ -2,6 +2,56 @@ import { expect } from "@playwright/test";
 import { test } from "./fixtures";
 import type { CogneeSettingField } from "../src/lib/types";
 
+test("Cognee exposes individual failures on demand and confirms only the selected write", async ({ page }, info) => {
+  const revision = "1798001000123456789";
+  const items = [
+    { queue_id: 41, entry_id: 913, entry_kind: "memory", operation: "upsert", reason: "policy",
+      status: "failed", attempts: 1, revision, actions: ["retry", "skip"] },
+    { queue_id: 52, entry_id: 20, entry_kind: "graph_node", operation: "delete", reason: "timeout",
+      status: "failed", attempts: 5, revision, actions: ["retry"] },
+  ];
+  let reads = 0;
+  const writes: unknown[] = [];
+  await page.route("**/api/memory/cognee/status", route => route.fulfill({ json: {
+    availability: { installed: true, enabled: true, ready: true },
+    sync: { enabled: false, running: false, pending: 0, processing: 0, failed: items.length, synced: 302 },
+  } }));
+  await page.route("**/api/memory/cognee/issues?*", route => {
+    reads++;
+    return route.fulfill({ json: { items, next_after: null } });
+  });
+  await page.route("**/api/memory/cognee/issues/*", route => {
+    const id = Number(route.request().url().split("/").pop());
+    const body = route.request().postDataJSON();
+    writes.push({ id, ...body });
+    items.splice(items.findIndex(item => item.queue_id === id), 1);
+    return route.fulfill({ json: { queue_id: id, status: body.action === "skip" ? "skipped" : "queued" } });
+  });
+  await page.goto("/webui/memory?tab=cognee");
+  const toggle = page.getByRole("button", { name: "Sync issues (2)" });
+  await expect(toggle).toBeVisible();
+  expect(reads).toBe(0);
+  await toggle.click();
+  await expect(page.getByText(/The model declined/)).toBeVisible();
+  const skip = page.getByRole("button", { name: "Skip this sync" });
+  await expect(skip).toHaveCount(1);
+  await skip.scrollIntoViewIfNeeded();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath("cognee-issues.png"), animations: "disabled" });
+  await skip.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("queue #41");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(writes).toHaveLength(0);
+  await skip.click();
+  await dialog.getByRole("button", { name: "Skip this sync" }).click();
+  await expect(page.getByText(/Skipped this write for queue #41/)).toBeVisible();
+  await expect(page.getByText("Memory #913", { exact: false })).toHaveCount(0);
+  await page.getByRole("button", { name: "Retry item" }).click();
+  await expect(page.getByText(/Queue #52 is queued again/)).toBeVisible();
+  expect(writes).toEqual([{ id: 41, revision, action: "skip" }, { id: 52, revision, action: "retry" }]);
+});
+
 test("Cognee cleanup progress advances without claiming the index is already committed", async ({ page }, info) => {
   let completed = 186;
   const total = 385;

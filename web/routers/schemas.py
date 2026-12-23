@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+
+class CogneeIssueRequest(BaseModel):
+    revision: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
+    action: Literal["retry", "skip"]
 
 
 class CogneeChatModelUpdate(BaseModel):
