@@ -151,3 +151,28 @@ async def test_native_terminal_shutdown_ends_foreground_child(terminal, tmp_path
                 await asyncio.sleep(.025)
     except psutil.NoSuchProcess:
         return
+
+
+@pytest.mark.skipif(os.name != "nt", reason="ConPTY 的进程退出与读流结束分离")
+async def test_terminal_exit_waits_for_trailing_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from unittest.mock import Mock
+
+    import winpty
+
+    pty = Mock(pid=1)
+    pty.isalive.return_value = False
+    pty.read.side_effect = ["", "last line", ""]
+    pty.iseof.side_effect = [False, True]
+    pty.get_exitstatus.return_value = 7
+    job = Mock()
+    monkeypatch.setattr(winpty, "PTY", Mock(return_value=pty))
+    monkeypatch.setattr(local_terminal, "WindowsProcessJob", Mock(return_value=job))
+    transport = await local_terminal.open_local_terminal(_terminal.Target("cmd", str(tmp_path)))
+    try:
+        assert await transport.read() == "last line"
+        assert await transport.read() == ""
+        assert transport.returncode == 7
+    finally:
+        await transport.close()
+    pty.cancel_io.assert_not_called()
+    job.close.assert_called_once()

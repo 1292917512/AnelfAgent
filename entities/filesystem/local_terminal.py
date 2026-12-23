@@ -58,6 +58,8 @@ if sys.platform == "win32":
 
         async def read(self) -> str:
             delay = .01
+            exited_at: float | None = None
+            loop = asyncio.get_running_loop()
             while True:
                 try:
                     text = self._pty.read(blocking=False)
@@ -67,8 +69,15 @@ if sys.platform == "win32":
                     if self._pty.isalive():
                         raise
                 if not self._pty.isalive():
-                    self.returncode = self._pty.get_exitstatus()
-                    return ""
+                    # Shell 退出时 ConPTY 仍可在传输最后的输出。只在读线程到达 EOF 后交还句柄。
+                    if self._pty.iseof():
+                        self.returncode = self._pty.get_exitstatus()
+                        return ""
+                    if exited_at is None:
+                        exited_at = loop.time()
+                    elif loop.time() - exited_at >= 2:
+                        raise TimeoutError("终端已退出，未能确认输出结束")
+                    delay = .01
                 self._written.clear()
                 try:
                     async with asyncio.timeout(delay):
@@ -88,10 +97,18 @@ if sys.platform == "win32":
         async def close(self) -> None:
             self._job.close()
             try:
-                self._pty.cancel_io()
+                if self.returncode is None:
+                    async with asyncio.timeout(2):
+                        while await self.read():
+                            await asyncio.sleep(0)
             except Exception as exc:
-                log(f"ConPTY 读写已结束: {exc}", "DEBUG")
-            self._pty = None
+                log(f"ConPTY 未正常结束，取消剩余读写: {exc}", "DEBUG")
+                try:
+                    self._pty.cancel_io()
+                except Exception as cancelled:
+                    log(f"ConPTY 读写已结束: {cancelled}", "DEBUG")
+            finally:
+                self._pty = None
 
 else:
     import codecs
