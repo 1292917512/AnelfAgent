@@ -44,15 +44,29 @@ class TestLaunchBackground:
     def test_monitor_failure_reclaims_started_process(self, workspace, registry, monkeypatch):
         from unittest.mock import Mock
 
-        import psutil
+        from core.process import OwnedProcess
 
-        pids: list[int] = []
-        monkeypatch.setattr(shell_background, "register_child", lambda pid, _desc: pids.append(pid))
+        started: list[OwnedProcess] = []
+        registered, unregistered = Mock(), Mock()
+
+        def spawn(command: str | list[str], **kwargs: object) -> OwnedProcess:
+            child = OwnedProcess(command, **kwargs)
+            started.append(child)
+            return child
+
+        monkeypatch.setattr(shell_background, "OwnedProcess", spawn)
+        monkeypatch.setattr(shell_background, "register_child", registered)
+        monkeypatch.setattr(shell_background, "unregister_child", unregistered)
         monkeypatch.setattr(threading.Thread, "start", Mock(side_effect=RuntimeError("thread limit")))
         result = shell_background.launch_background(
             python_command("import time; time.sleep(30)"), str(workspace), str(workspace))
         assert result["outcome"] == "unknown" and not result["retryable"]
-        assert not registry.running("_global") and not psutil.pid_exists(pids[0])
+        assert not registry.running("_global")
+        child, = started
+        registered.assert_called_once_with(child.proc.pid, "shell")
+        # 直接核对拥有的进程已完成 wait，避免按可能复用的 PID 推断存活。
+        assert child.proc.returncode is not None
+        unregistered.assert_called_once_with(child.proc.pid)
 
     async def test_shutdown_rejects_launch_before_process_or_output_creation(self, workspace, registry, monkeypatch):
         from unittest.mock import Mock
