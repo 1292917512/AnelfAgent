@@ -1063,35 +1063,44 @@ async def test_framework_failure_reaps_parallel_siblings_before_publishing_termi
 
 
 @pytest.mark.parametrize("safe", [False, True])
-async def test_tool_layer_respects_safety_and_engine_capacity(engine, monkeypatch, approve_all, safe):
+async def test_tool_layer_respects_safety_and_engine_capacity(engine, approve_all, safe):
     from core.config import ConfigManager
     from core.entity import EntityRegistry
+
     ConfigManager.set("workflow_max_parallel_steps", 2)
-    active = peak = 0
+    expected = 2 if safe else 1
+    total = 6
+    active = peak = calls = 0
     release = asyncio.Event()
-    entered = asyncio.Event()
-    async def work():
-        nonlocal active, peak
+    at_capacity = asyncio.Event()
+
+    async def work() -> str:
+        nonlocal active, peak, calls
         active += 1
+        calls += 1
         peak = max(peak, active)
-        entered.set()
+        if active == expected:
+            at_capacity.set()
         try:
             await release.wait()
             return '{"ok":true}'
         finally:
             active -= 1
+
     name = "workflow_capacity_probe"
     EntityRegistry.register_tool(name=name, func=work, group="test", meta={"concurrency_safe": safe})
     try:
         run = await engine.start({"name": "capacity", "steps": [
-            {"key": f"a{i}", "kind": "tool", "tool": name} for i in range(6)]})
-        await asyncio.wait_for(entered.wait(), 2)
-        # Read the owned tasks after every admitted dispatch has had a scheduling opportunity.
-        for _ in range(6):
-            await asyncio.sleep(0)
-        assert peak <= (2 if safe else 1)
-        release.set()
-        await wait_until(lambda: not engine.is_running(run["run_id"]))
+            {"key": f"a{i}", "kind": "tool", "tool": name} for i in range(total)]})
+        state = engine._runs[run["run_id"]]
+        # 用已进入工具体的数量和实际调度组判定并发，磁盘提交耗时不参与判定。
+        async with asyncio.timeout(30):
+            await at_capacity.wait()
+            assert len(state.step_tasks) == (total if safe else 1)
+            assert engine._slot().locked() is safe
+            release.set()
+            await state.task
+        assert (calls, peak, active) == (total, expected, 0)
         assert (await engine.journal.get_run(run["run_id"]))["status"] == wf_journal.COMPLETED
     finally:
         release.set()
