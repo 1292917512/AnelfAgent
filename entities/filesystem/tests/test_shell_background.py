@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
@@ -214,20 +215,25 @@ class TestLaunchBackground:
         assert completed and not completed[0].success
         assert "已被 AI 终止" in completed[0].summary
 
-    def test_owner_scope_registration(self, workspace, registry, monkeypatch):
-        """scope 穿透：后台任务登记到归属会话（委托链父会话优先），
-        完成通知才能路由回发起会话。"""
+    async def test_owner_scope_registration(self, workspace, monkeypatch):
+        """与运行时一致，在所属会话的事件循环中确认登记和结算。"""
+        registry = BackgroundTaskRegistry(loop=asyncio.get_running_loop())
+        monkeypatch.setattr(shell_background, "get_background_registry", lambda: registry)
         monkeypatch.setattr(shell_background, "get_owner_scope", lambda: "user_test:1")
-        # 命令需存活到断言之后：瞬时命令在快机器上可能先完成、任务已从 running 移出
-        shell_background.launch_background(python_command("import time; time.sleep(0.5); print('scoped')"), str(workspace), str(workspace))
-        assert len(registry.running("user_test:1")) == 1
+        result = shell_background.launch_background("echo scoped", str(workspace), str(workspace))
+        assert [info.task_id for info in registry.running("user_test:1")] == [result["task_id"]]
         assert registry.running("_global") == []
+        async with asyncio.timeout(5):
+            completed = await registry.wait_for_results("user_test:1", [result["task_id"]])
+        assert len(completed) == 1 and completed[0].success and "scoped" in completed[0].summary
+        await registry.close()
 
 
 class TestToolIntegration:
-    def test_run_shell_command_background(self, workspace, registry, monkeypatch):
+    @pytest.mark.parametrize("background", [True, "true"])
+    def test_run_shell_command_background(self, workspace, registry, monkeypatch, background):
         monkeypatch.setattr(shell_background, "get_owner_scope", lambda: "_global")
-        out = json.loads(tools.run_shell_command("echo bg_test", run_in_background=True))
+        out = json.loads(tools.run_shell_command("echo bg_test", run_in_background=background))
         assert out["background"] is True
         assert "task_id" in out
         deadline = time.time() + 5
@@ -262,13 +268,8 @@ class TestToolIntegration:
             time.sleep(0.05)
         assert not registry.running("_global")
 
-    def test_string_bool_tolerated(self, workspace, registry):
-        out = json.loads(tools.run_shell_command("echo x", run_in_background="true"))
-        assert out.get("background") is True
-
 
 async def test_simultaneous_shells_keep_independent_output_files(workspace, registry):
-    import asyncio
     first = shell_background.launch_background(python_command("print('FIRST_UNIQUE_OUTPUT')"), str(workspace), str(workspace))
     second = shell_background.launch_background(python_command("print('SECOND_UNIQUE_OUTPUT')"), str(workspace), str(workspace))
     assert first["output_file"] != second["output_file"]

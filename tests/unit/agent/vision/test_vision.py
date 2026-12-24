@@ -7,6 +7,7 @@ import base64
 import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -252,10 +253,17 @@ class TestTools:
         assert json.loads(raw)["success"] is True
 
 
+async def _assert_stream_files(directory: Path, expected: set[Path]) -> None:
+    """解码线程可能稍后释放临时引用。只等待多余文件消失，应保留的文件缺失时立即失败。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 3
+    while (present := set(directory.iterdir())) > expected and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+    assert present == expected
+
+
 class TestComponentInput:
     async def test_live_ring_releases_unseen_files_but_keeps_preview_tools_and_context(self, tmp_path, monkeypatch):
-        from pathlib import Path
-
         from agent.channel import open_vision_stream, vision_look
         from agent.vision.context import VisionProvider
         from core.path import ConfigPaths
@@ -277,18 +285,15 @@ class TestComponentInput:
         assert json.loads(await vision_look(stream.key))["images"] == [str(by_tool)]
         by_context = await push("green")
         assert (await VisionProvider().provide("scope")).media
-        for i in range(20):
-            await push("black" if i % 2 else "white")
-        await asyncio.sleep(0)
-        assert len(list((tmp_path / "vision").iterdir())) == 5 + 3
+        recent = [await push("black" if i % 2 else "white") for i in range(20)]
+        directory = tmp_path / "vision"
+        await _assert_stream_files(directory, {first, by_tool, by_context, *recent[-5:]})
         stream.close()
-        assert set((tmp_path / "vision").iterdir()) == {first, by_tool, by_context}
+        await _assert_stream_files(directory, {first, by_tool, by_context})
         del preview
-        assert not first.exists()
+        await _assert_stream_files(directory, {by_tool, by_context})
 
     async def test_live_frame_is_held_during_background_use(self, tmp_path, monkeypatch):
-        from pathlib import Path
-
         from agent.channel import open_vision_stream
         from agent.vision.face import worker
         from core.config import ConfigManager
@@ -304,7 +309,7 @@ class TestComponentInput:
         await asyncio.sleep(0)
         assert Path(receipt["path"]).exists()
         await processor.close()
-        assert not Path(receipt["path"]).exists()
+        await _assert_stream_files(tmp_path / "vision", set())
 
     async def test_config_reload_revokes_a_frame_still_being_hashed(self, monkeypatch):
         from agent.channel import vision_look
@@ -515,8 +520,6 @@ class TestContextProvider:
 
     @pytest.mark.parametrize("first_capture", [10, 11])
     async def test_simultaneous_external_pushes_keep_distinct_files(self, tmp_path, monkeypatch, first_capture):
-        from pathlib import Path
-
         from core.path import ConfigPaths
         monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path)
         monkeypatch.setattr(time, "time", lambda: 2000.0)
