@@ -19,8 +19,8 @@ TOOL_USAGE_RULES = (
     "缺少方法时，用 query_entities 按功能搜索，"
     "或用 list_entity_methods(group) 浏览方法名与简述。\n"
     "2. 用 list_entity_methods(group, method) 点名查详情，同组多项可用 methods=[...] 一次查询。"
-    "下一轮按实际工具列表调用。"
-    "所需方法受[可沉睡]分组限制时用 activate_tool_group 激活。"
+    "[可沉睡]分组默认休眠，所需方法未挂载时用 activate_tool_group 激活。"
+    "发现或激活后，等回执并按下一轮实际签名调用。"
 )
 
 PLAN_USAGE_RULES = (
@@ -63,5 +63,5 @@ CODE_ORCHESTRATION_RULES = (
     "print 的文本就是返回给你的结果\n"
     "- 脚本不能回复用户（send_message 等不可用）：回复在脚本外组织，持久化用便签/文件\n"
     "- 纯计算、不调用工具的短脚本直接用 python_exec，不必激活 code 分组；"
-    "本阶段用完可 deactivate_tool_group(group=\"code\") 关闭"
+    "确定不再需要时可用 deactivate_tool_group(group=\"code\") 关闭"
 )

@@ -157,7 +157,7 @@ def fix_empty_tool_call_content(messages: List[Dict]) -> List[Dict]:
 # - _layer：上下文分层标签（快照分类 / 缓存断点锚点用）
 # - _source：系统注入消息的结构化来源标记（归因 / 审计用）
 # - _sensitive_result：执行宿主标记的临时敏感结果（观测与持久化时隐藏原文）
-_STRIP_KEYS = ("_layer", "_source", "_sensitive_result")
+INTERNAL_MESSAGE_KEYS = ("_layer", "_source", "_sensitive_result")
 
 
 def normalize_for_send(messages: List[Dict]) -> List[Dict]:
@@ -170,8 +170,8 @@ def normalize_for_send(messages: List[Dict]) -> List[Dict]:
     # 注意必须非破坏式：llm_messages 与 ctx.base_messages 共享 dict 对象，
     # 原地 pop 会导致首轮发送后 base_messages 永久丢失分层标签（快照分类失真）
     stripped = [
-        {k: v for k, v in m.items() if k not in _STRIP_KEYS}
-        if any(k in m for k in _STRIP_KEYS) else m
+        {k: v for k, v in m.items() if k not in INTERNAL_MESSAGE_KEYS}
+        if any(k in m for k in INTERNAL_MESSAGE_KEYS) else m
         for m in messages
     ]
     return fix_empty_tool_call_content(

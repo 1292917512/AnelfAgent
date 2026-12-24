@@ -1,4 +1,5 @@
 import { Select } from "@/components/ui/Select";
+import { CacheRequestDetail } from "@/components/context/CacheMetrics";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -119,6 +120,7 @@ export function DiagnosticsTab() {
           <dt>{t("diagnostics.input")}</dt><dd>{detail.usage?.total_input_tokens?.toLocaleString() ?? "—"}</dd>
           <dt>{t("diagnostics.output")}</dt><dd>{detail.usage?.completion_tokens?.toLocaleString() ?? "—"}</dd>
         </dl>}
+        {detail.cache_request && <CacheRequestDetail request={detail.cache_request} />}
         {detail.delivery && <p className="break-all text-accent">{t("diagnostics.delivery")} · {status(detail.delivery.status ?? "unknown")} · {detail.delivery.scope}</p>}
         {[["arguments", detail.arguments], ["preview", detail.preview], ["error", detail.error]].map(([key, value]) => value && <div key={key}>
           <h4 className="mb-2 text-xs text-muted">{t(`diagnostics.${key}`)}</h4><pre className="whitespace-pre-wrap break-words rounded-lg bg-elevated p-3 text-xs leading-relaxed">{value}</pre>

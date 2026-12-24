@@ -19,7 +19,8 @@ export function ContextChip() {
   if (!usage) return null;
 
   const pct = usage.threshold > 0 && usage.percent != null ? Math.min(999, Math.round(usage.percent)) : null;
-  const tokens = formatTokensCompact(usage.tokens);
+  const estimate = usage.tokens_estimated ? "≈" : "";
+  const tokens = estimate + formatTokensCompact(usage.tokens);
   const observable = usage.cache_observable ?? (usage.cache_read_input_tokens ?? 0) > 0;
   const hitRate = observable ? usage.cache_hit_rate : undefined;
   return (
@@ -36,7 +37,7 @@ export function ContextChip() {
             : "border-border text-muted",
       )}
     >
-      {pct == null ? t("contextUsage.tokens", { tokens }) : t("contextUsage.label", { pct })}
+      {pct == null ? t("contextUsage.tokens", { tokens }) : t("contextUsage.label", { pct: estimate + pct })}
       {usage.reasoning_effort != null && <span className="ml-1">
         {t("contextUsage.effort", { level: modelText(effortKey(usage.reasoning_effort)) })}
       </span>}

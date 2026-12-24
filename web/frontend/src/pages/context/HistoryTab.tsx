@@ -27,6 +27,12 @@ function CacheHitBadge({ snapshot }: { snapshot: SnapshotListItem }) {
       </span>
     );
   }
+  const change = snapshot.cache_request?.tool_change;
+  if (change && change !== "initial" && change !== "stable") {
+    return <span className="rounded bg-accent-subtle px-1.5 py-px text-[10px] font-medium text-accent">
+      {pct}% · {t(`cache.changes.${change}`)}
+    </span>;
+  }
   if (pct < 70 && prefixStable === true) {
     return (
       <span

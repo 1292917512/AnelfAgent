@@ -76,7 +76,7 @@
     "breakPoint": "断链点",
     "breakDesc": "此前 ~{{tokens}}t 本轮可命中缓存，此后为本轮重写内容",
     "breakBanner": "断链点：{{label}} 第 {{index}} 条（0 起）——此前 ~{{tokens}}t 可命中，其后本轮重写",
-    "stableAll": "与上次快照逐字节一致：全前缀稳定，本轮理论上应全量命中（命中低 ⇒ 供应商侧波动）"
+    "stableAll": "本次捕获的消息未见变化。工具定义、路由和端点仍会影响缓存复用。"
   },
   "tools": {
     "filter": "筛选本次请求的工具",
@@ -92,7 +92,50 @@
     "callReadTokens": "本次命中 Tokens",
     "callWrittenTokens": "本次写入 Tokens",
     "avgHitRate": "捕获前 {{count}} 次主回复均值",
-    "stablePrefix": "本次可复用前缀（估算）",
+    "stablePrefix": "相同消息前缀（估算）",
+    "overview": "最近 {{count}} 次模型调用",
+    "breakdown": "按模型和阶段查看",
+    "weighted": "按输入量加权命中率",
+    "priorWeighted": "捕获前主回复加权命中率",
+    "average": "单次命中率均值",
+    "uncached": "未命中 Tokens",
+    "coverage": "可观测 / 全部",
+    "source": "模型与用途",
+    "ttft": "首个输出中位耗时",
+    "metricNote": "加权命中率按缓存读取量除以总输入量计算。缺少用量或缓存字段的调用不参与命中率和未命中量统计。首个输出包含思考或工具参数，仅统计有计时的请求。",
+    "shared": "前 {{count}} 项一致",
+    "attempts": "发送 {{count}} 次",
+    "gap": "距上次发送 {{duration}}",
+    "changedFields": "同时变化的参数有 {{fields}}",
+    "appendNote": "已有工具保持原顺序。若端点把工具放在消息前，末尾新增签名仍会影响后面的历史复用。",
+    "kind": {
+      "reply": "对话",
+      "reflect": "反思",
+      "internal": "内部调用"
+    },
+    "phase": {
+      "first": "首轮",
+      "follow_up": "后续轮次"
+    },
+    "changes": {
+      "initial": "首次观测",
+      "stable": "工具定义未变",
+      "append": "工具末尾追加",
+      "remove": "移除末尾工具",
+      "reorder": "工具重排",
+      "definition": "同名工具定义变化",
+      "membership": "工具集合变化",
+      "unknown": "工具变化不可观测"
+    },
+    "fields": {
+      "protocol": "协议",
+      "model": "模型",
+      "transport": "传输方式",
+      "endpoint": "端点",
+      "reasoning_effort": "思考档位",
+      "tool_choice": "工具选择",
+      "prompt_cache_key": "缓存键"
+    },
     "state": {
       "pending": "等待本次响应",
       "completed": "本次未返回用量",

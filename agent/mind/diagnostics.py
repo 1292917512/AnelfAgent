@@ -212,6 +212,8 @@ class ExecutionDiagnostics:
         if step is None:
             return
         usage = payload.get("usage") or {}
+        if cache_request := payload.get("cache_request"):
+            step.data["cache_request"] = cache_request
         step.data.update(
             name=preview(payload.get("model")), status=model_step_status(payload),
             duration_ms=payload.get("duration_ms", 0), ttft_ms=payload.get("ttft_ms"),

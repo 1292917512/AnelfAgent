@@ -382,20 +382,24 @@ exec_context 本轮执行状态（每轮全量重建）
    未声明 allow_sleep 的分组同样默认沉睡（always 标签工具豁免）——收缩 wire 工具 schema 体量的
    配置面杠杆，判定单一来源 `EntityRegistry.is_sleepable`
 
-- 工具集合版本元组 = (assembly, activation, EntityRegistry.version())——热同步/reload/WebUI 开关等
-  注册表增删后，**回复进行中**的下一轮即重建 active_tools；重建经追加式冻结保持前缀字节稳定
+- `ToolAssembly.catalog_revision(scope)` 比较注册表和沉睡配置、插件装卸、标签匹配、
+  本会话的发现与激活状态。其他会话的独立发现、续期不会触发当前轮重建。门控重新生效的工具
+  与新方法追加在仍可用的工具之后。工具目录变动与消息变动的观测口径见[上下文缓存](context-cache.md)。
 - **deferred 组激活时序纪律**：activate_group 对空组连组名都不登记——deferred 工具组只有模块被
   import 后才进 `_deferred_registry`，Mind 构造期激活的组（thinking/session/delegation）必须在
   assemble_runtime 提前导入清单中显式 import（守卫测试
   `tests/unit/agent/delegation/test_tool_registration.py`）
-- 工具激活状态按会话 scope 隔离；会话结束时按既定生命周期清理
+- 工具激活状态按会话 scope 隔离。常驻会话遵循粘性与到期配置。一次性反思退出后释放自身的
+  激活、显式关闭、冻结和发现记录，不改变父会话目录。
 - Mind 分派的本地函数调用以合并新消息后的工具目录及模式限制为准。动态工具态势只展示其中可调用的名字。
   流式提前执行与普通批次共用预检，目录外调用按原调用 ID 返回 `TOOL_UNAVAILABLE` 和未执行原因。
   提前执行仅覆盖协议已确认顺序的连续只读前缀，遇到串行工具或 `end_reply` 后由正式批次按序接管。
   本轮退出时关闭提交入口，取消并等待未领取的读取结束，正常返回、超时、中断和异常共用同一出口。
   成功的发现或激活从下一轮更新目录时生效。发现和结束指令均以工具成功回执为准，审批拒绝保留在调用链中。
-- **反思工具族合并**：无选择器的反思/任务循环复用回复级装配（`reflect_share_reply_tools` 默认开，
-  同族追加式冻结）——reply/默认 reflect 共享单一冻结数组族；带选择器的子代理档案仍走精简目录
+- 默认 `reflect_share_reply_tools` 开启。未指定选择器时反思复用回复装配规则，每个执行 scope
+  独立维护顺序。显式选择器走精简目录，传入父目录时重新核对可用性再沿用其顺序。
+- 需要返回结果的内部任务在结束时提交正文，结束备注只供内部记录。补交总结时继续携带同一工具目录，
+  容量估算包含签名，执行侧禁止新操作。动态执行提示只要求提交结果，不再引导调用结束或发送工具。
 
 ## 五、判断能力（agent/judgment，Jev 接入）
 

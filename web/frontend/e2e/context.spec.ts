@@ -46,9 +46,32 @@ test("cache history waits for its own response and keeps unlinked usage unknown"
 
 test("context is independent, shows window composition and follows server capture state", async ({ page }, info) => {
   let armed = false;
-  await page.route("**/api/context/snapshot", (route) => route.fulfill({ json: { status: { armed, continuous: false }, snapshot } }));
+  const provider_cache = {
+    sample_count: 3, missing_usage_count: 1, observable_count: 2, avg_cache_hit_rate: 0.45,
+    weighted_cache_hit_rate: 0.8212, uncached_input_tokens: 2345,
+    groups: [
+      { kind: "reply", phase: "first", model: "chat-model", protocol: "responses", sample_count: 2,
+        observable_count: 2, weighted_cache_hit_rate: 0.8212, uncached_input_tokens: 2345, median_ttft_ms: 880 },
+      { kind: "reflect", phase: "follow_up", model: "unmeasured", protocol: "chat_completions",
+        sample_count: 1, missing_usage_count: 1, observable_count: 0, weighted_cache_hit_rate: null },
+    ],
+  };
+  await page.route("**/api/context/snapshot", (route) => route.fulfill({ json: {
+    status: { armed, continuous: false, provider_cache }, snapshot,
+  } }));
   await page.route("**/api/context/snapshot/arm", (route) => { armed = true; return route.fulfill({ json: { armed } }); });
   await page.goto("/webui/context");
+  const overview = page.locator("summary").filter({ hasText: "Last 4 model calls" });
+  await expect(overview).toContainText("82.1%");
+  await expect(overview).toContainText("45%");
+  await expect(overview).toContainText("2 / 4");
+  await overview.click();
+  await expect(page.getByRole("row", { name: /chat-model/ })).toContainText("First round");
+  await expect(page.getByRole("row", { name: /unmeasured/ })).toContainText("—");
+  const groups = page.getByRole("table").filter({ hasText: "unmeasured" });
+  await expect(groups).toBeVisible();
+  expect(await groups.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await groups.screenshot({ path: info.outputPath("cache-groups.png") });
   const window = page.getByRole("region", { name: "Context window" });
   await expect(window).toContainText("50,000");
   await expect(window).toContainText("78,000 available");

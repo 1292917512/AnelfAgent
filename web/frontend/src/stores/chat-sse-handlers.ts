@@ -271,6 +271,7 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
       const data = JSON.parse(e.data) as SseContextUsageEvent;
       ctx.setContextUsage({
         tokens: data.tokens,
+        tokens_estimated: data.tokens_estimated,
         threshold: data.threshold,
         window: data.window,
         percent: data.percent,

@@ -169,8 +169,9 @@ async def prepare_round_context(
         adapter_key=ctx.adapter_key, safety_limit=safety_limit,
         available_tool_names=state.available_tool_names,
         anything=anything,
-        budget_hint=_token_budget_hint(ctx, state),
+        budget_hint="" if ctx.summary_only else _token_budget_hint(ctx, state),
         cache_hint=_cache_status_hint(state),
+        temporary_scope=mode == ThinkMode.REFLECT, summary_only=ctx.summary_only,
     )
     from agent.mind.tool_activation import current_owner_scope
     task_context = background_context(ctx.background, current_owner_scope() or ctx.current_scope)
@@ -186,12 +187,14 @@ async def prepare_round_context(
     append_execution_status(
         exec_context, background=task_context, reply=reply, delivery=delivery,
         output_blocked="send_message" in ctx.blocked_tools,
+        require_output=ctx.require_output, summary_only=ctx.summary_only,
     )
     llm_messages = (
         ctx.base_messages + ctx.tool_chain + provider_msgs + [exec_context]
     )
     if compressor is not None and not attempted:
-        estimated = ContextCompressor.estimate_request_tokens(llm_messages, list(catalog))
+        # 补交总结仍发送原目录以保持前缀，只禁止执行工具。窗口需计入实际签名。
+        estimated = ContextCompressor.estimate_request_tokens(llm_messages, ctx.active_tools)
         if compressor.should_compress([], last_input_tokens=estimated, scope=ctx.current_scope):
             if await _compact_history(ctx, state, history_end):
                 return [], False

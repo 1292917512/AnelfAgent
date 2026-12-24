@@ -227,11 +227,22 @@ class TestRequiredOutput:
         assert any(m.get("role") == "tool" and "字段不存在" in m.get("content", "")
                    for m in requests[-1][0])
 
-    async def test_empty_end_recovers_summary_from_existing_results(self) -> None:
+    async def test_empty_end_recovers_summary_from_existing_results(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from agent.context.compressor import CompressionConfig, ContextCompressor
+
+        estimate = Mock(wraps=ContextCompressor.estimate_request_tokens)
+        monkeypatch.setattr(ContextCompressor, "estimate_request_tokens", estimate)
         summary = '{"summary":"已核验木镐增加一把"}'
         mind = _reflect_mind([
             tool_result("", ["craft_item"]), end_reply_result(), text_result(summary),
         ])
+        mind.compressor = ContextCompressor(
+            SimpleNamespace(get_context_length=lambda: 30_000, get_max_output=lambda: 0),
+            CompressionConfig(),
+        )
         collected: list = []
         chain: list = []
         await run_think_loop(
@@ -242,6 +253,11 @@ class TestRequiredOutput:
         assert mind.executed_tools.count("craft_item") == 1
         assert mind.llm_calls == 3
         assert any(m.get("_source", {}).get("origin") == "output_recovery" for m in chain)
+        assert "reason 仅为内部备注" in mind.sent_messages[0][-1]["content"]
+        recovery = mind.sent_messages[-1][-1]["content"]
+        assert "本轮不调用任何工具" in recovery
+        assert "end_reply" not in recovery and "send_message" not in recovery
+        estimate.assert_any_call(mind.sent_messages[-1], mind.tool_assembly.schemas)
 
     async def test_recovery_blocks_streaming_and_batch_tools(self, monkeypatch) -> None:
         from agent.mind.execution import tool_execution

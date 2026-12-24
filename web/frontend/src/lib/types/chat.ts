@@ -157,6 +157,7 @@ export interface ConversationFold {
 
 export interface ContextUsage {
   tokens: number;
+  tokens_estimated?: boolean;
   threshold: number;
   window: number;
   percent: number | null;

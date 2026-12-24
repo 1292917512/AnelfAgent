@@ -9,7 +9,7 @@ AI 需要时调用 ``activate_tool_group`` 唤醒整个分组。粘性模式下�
 当前 scope 通过 contextvars 绑定，异步任务间互不串扰。
 
 模型看到：激活仅适用于目录标记[可沉睡]的分组；回执按实际模式说明常驻或到期。
-Token 影响：固定描述增量数十 token，激活结果沿用工具摘要。
+Token 影响：工具摘要使用紧凑 JSON，临时会话无需专门调用关闭工具。
 缓存影响：模式与轮数仅进工具结果，不注入稳定前缀；工具装配与顺序沿用原机制。
 """
 from __future__ import annotations
@@ -47,13 +47,19 @@ class ToolActivationManager:
 
     def __init__(self) -> None:
         self._scope_rounds: Dict[str, Dict[str, int]] = {}
-        # 版本号：每次激活/续期/消耗/清除时递增，供 think_loop 检测工具集变化
+        # 状态计数包含续期。目录只响应当前会话开关及全局成员变更。
         self._version: int = 0
+        self._membership_version = 0
 
     @property
     def version(self) -> int:
         """当前工具集版本号（激活/续期/消耗/清除时递增）。"""
         return self._version
+
+    def catalog_state(self, scope: str) -> tuple[int, tuple[tuple[str, bool], ...]]:
+        """只比较当前会话的开关和全局装卸，不随续期和其他会话刷新。"""
+        groups = self._scope_rounds.get(scope or self.current_scope(), {})
+        return self._membership_version, tuple((name, rounds > 0) for name, rounds in groups.items())
 
     @staticmethod
     def current_scope() -> str:
@@ -159,12 +165,9 @@ class ToolActivationManager:
             self._version += 1
 
     def notify_tools_changed(self) -> None:
-        """工具集成员变化通知（插件装卸载等不改激活状态的成员增删）。
-
-        递增版本号，驱动下一轮对话重组装工具 schema 并重算 stable 层指纹——
-        新增工具进入目录、注销工具从冻结数组滤除都依赖这次重建。
-        """
+        """插件装卸等全局成员变更后，通知各执行会话在下一轮重新装配。"""
         self._version += 1
+        self._membership_version += 1
 
 
 # 全局单例
@@ -211,7 +214,11 @@ def _activate_tool_group_tool(group: str, rounds: int = 0) -> str:
 
     final_rounds = tool_activation.activate(group, rounds or None)
     sticky = get_config_bool("tool_activation_sticky", True)
+    from agent.mind.scope_usage import is_ephemeral_scope
+
     duration = "当前会话内保持激活，不按轮数过期" if sticky else f"持续 {final_rounds} 轮对话"
+    if is_ephemeral_scope(current_scope()):
+        duration = "本次任务退出时自动回收，无需专门关闭"
 
     # 返回该分组的工具摘要，让 AI 立即了解可用方法（无需再查 list_entity_methods）
     tools_summary = []
@@ -233,7 +240,7 @@ def _activate_tool_group_tool(group: str, rounds: int = 0) -> str:
         "hint": f"分组已激活，{duration}。以下是该分组的工具摘要，"
                 "后续轮次可按权限原生调用，完整说明可用 list_entity_methods 传 method 或 methods 查询。",
         "tools": tools_summary,
-    }, ensure_ascii=False)
+    }, ensure_ascii=False, separators=(",", ":"))
 
 
 @deferred_tool(

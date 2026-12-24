@@ -36,6 +36,7 @@ from agent.context.ports import CompressionHost
 from agent.context.tool_pairing import orphan_tool_call_ids, tool_result_functions
 from core.log import log
 from core.tool_results import extract_error_text
+from core.tool_schema import ToolSchemaCache
 
 _CHARS_PER_TOKEN = 4
 _TOKENS_PER_MESSAGE = 4  # 每条消息的结构开销（参考 Mini-Agent / OpenAI 计数惯例）
@@ -623,28 +624,36 @@ class ContextCompressor:
         """
         return sum(ContextCompressor.tool_token_costs(tools))
 
-    @staticmethod
-    def tool_token_costs(tools: Optional[List[Dict]]) -> list[int]:
-        """按请求顺序分摊工具开销，字符估算法的余数累积到下一项。"""
-        parts: List[str] = []
-        for tool in tools or []:
+    _tool_costs: ToolSchemaCache[int] = ToolSchemaCache()
+
+    @classmethod
+    def tool_token_costs(cls, tools: Optional[List[Dict]]) -> list[int]:
+        """按请求顺序估算工具开销。自定义定义、协议副本和变更后的注册项重新核算。"""
+        if not tools:
+            return []
+        enc = _get_tiktoken_encoding()
+        if enc is not None:
+            try:
+                return cls._measure_tools(tools, enc)
+            except Exception as exc:
+                log(f"工具分词回退字符估算: {exc}", "DEBUG")
+        return cls._measure_tools(tools, None)
+
+    @classmethod
+    def _measure_tools(cls, tools: list[dict], enc: Any) -> list[int]:
+        def measure(tool: dict) -> int:
             try:
                 part = json.dumps(tool, ensure_ascii=False, sort_keys=True, default=str)
             except (TypeError, ValueError):
                 part = str(tool)
-            parts.append(part)
-        enc = _get_tiktoken_encoding()
-        if enc is not None:
-            try:
-                cache = ContextCompressor._token_est_cache
-                return [ContextCompressor._encode_part(enc, part, cache) + _TOKENS_PER_TOOL for part in parts]
-            except Exception as exc:
-                log(f"工具分词回退字符估算: {exc}", "DEBUG")
-        costs = []
+            return len(part) if enc is None else cls._encode_part(enc, part, cls._token_est_cache)
+
+        costs = cls._tool_costs.map(tools, measure, variant=enc)
         remainder = 0
-        for part in parts:
-            tokens, remainder = divmod(len(part) + remainder, _CHARS_PER_TOKEN)
-            costs.append(tokens + _TOKENS_PER_TOOL)
+        for index, size in enumerate(costs):
+            if enc is None:
+                size, remainder = divmod(size + remainder, _CHARS_PER_TOKEN)
+            costs[index] = size + _TOKENS_PER_TOOL
         return costs
 
     @staticmethod

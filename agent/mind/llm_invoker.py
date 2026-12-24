@@ -142,6 +142,7 @@ class ModelInvoker:
             stream: bool = False,
             on_delta: Optional[Any] = None,
             purpose: str = "reply",
+            iteration: int | None = None,
             cache_tail_anchor: bool = True,
             abort_event: Optional[asyncio.Event] = None,
             on_tool_call_ready: Optional[Any] = None,
@@ -162,25 +163,14 @@ class ModelInvoker:
         # 归因随快照落盘 records.jsonl（轻量观测版，不阻断调用）。
         # 须先于 try_capture 计算，归因才能并入本次快照。
         from agent.context.prefix_guard import prefix_guard
-        # scope 解析链：消息实体 scope（主回复）> 委托链绑定的父会话 scope
-        # （子代理 reflect，见 delegation_manager.bind_usage_scope）> 激活上下文
-        # scope。reflect 的一次性 scope 落到第三档时会被 scope_usage 丢弃
-        # （防孤儿行挤爆容量），前两档保证用量归属正确。
-        _guard_scope = ""
-        if anything is not None:
-            _guard_scope = getattr(anything, "entity_scope", "") or ""
-        if not _guard_scope:
-            try:
-                from agent.mind.scope_usage import current_usage_scope
-                _guard_scope = current_usage_scope()
-            except Exception:
-                _guard_scope = ""
-        if not _guard_scope:
-            try:
-                from agent.mind.tool_activation import ToolActivationManager
-                _guard_scope = ToolActivationManager.current_scope()
-            except Exception:
-                _guard_scope = ""
+        from agent.mind.scope_usage import current_usage_scope, is_ephemeral_scope
+        from core.conversation_scope import current_scope
+
+        # 委托调用的费用归父会话，前缀对比与空闲计时归实际执行会话。
+        active_scope = current_scope()
+        entity_scope = getattr(anything, "entity_scope", "")
+        usage_owner = entity_scope or current_usage_scope() or active_scope
+        _guard_scope = active_scope if is_ephemeral_scope(active_scope) else usage_owner
         prefix_drift = (
             prefix_guard.check(_guard_scope, messages, kind=purpose)
             if _guard_scope else None
@@ -197,10 +187,15 @@ class ModelInvoker:
         # 共同构成变更对比的前缀族键（跨族对比会把族间差异误标为层漂移）
         from agent.context.snapshot import context_snapshot
         from core.activity import mark_turn
-        capture = await context_snapshot.try_capture(
-            messages, tools, model_name, kind=purpose, scope=_guard_scope,
-            prefix_drift=prefix_drift, legal_break=legal_break, call_id=call_id,
-        )
+        try:
+            capture = await context_snapshot.try_capture(
+                messages, tools, model_name, kind=purpose, scope=_guard_scope,
+                prefix_drift=prefix_drift, legal_break=legal_break, call_id=call_id,
+                context_length=self.get_context_length,
+            )
+        except Exception as exc:
+            log(f"快照捕获失败，继续模型调用: {type(exc).__name__}", "DEBUG", tag="快照")
+            capture = None
 
         # 缓存断点装饰（唯一装饰点，_layer 标签尚存时按锚点表放置；
         # 按主客户端线型判定，回退候选的供应商适配在 llm_manager）
@@ -257,6 +252,9 @@ class ModelInvoker:
             })
 
         requests = capture.requests if capture is not None else RequestObservation(capture_fields=False)
+        requests.prefix = prefix_guard.request_prefix(_guard_scope, purpose)
+        if iteration is not None:
+            requests.phase = "first" if iteration == 0 else "follow_up"
         requests.on_dispatch = dispatched
         observation = observation_kwargs(requests)
         t0 = time.monotonic()
@@ -312,6 +310,7 @@ class ModelInvoker:
                 "error": str(exc) or type(exc).__name__,
                 "cancelled": cancelled,
                 "reasoning_effort": requests.reasoning_effort,
+                "cache_request": requests.cache_diagnostics(),
                 "success": False,
             })
             # 请求级审计：异常交换同样落盘（未开启时零开销）
@@ -324,10 +323,11 @@ class ModelInvoker:
             mark_turn("first_output")
         elapsed_ms = (time.monotonic() - t0) * 1000
         result.reasoning_effort = requests.reasoning_effort
-        await context_snapshot.complete(capture, model=result.model or model_name, usage=result.usage)
+        response_model = result.model or requests.model or model_name
+        await context_snapshot.complete(capture, model=response_model, usage=result.usage)
         # 请求级审计：规整后最终发送的 messages + 完整响应（未开启时零开销）
         await context_audit.record_exchange(
-            model=result.model or model_name, messages=messages, tools=tools,
+            model=response_model, messages=messages, tools=tools,
             result=result, duration_ms=elapsed_ms,
         )
         mc = runtime.config
@@ -337,11 +337,12 @@ class ModelInvoker:
             if result.content:
                 log(f"AI 输出: {result.content[:500]}", tag="思维")
         usage_data: Dict = {}
+        protocol = requests.protocol.value if requests.protocol else ""
         max_ctx = 0
         if result.usage:
             usage_data = {
                 "total_input_tokens": result.usage.total_input_tokens,
-                "cache_observable": result.usage.cache_observable,
+                "cache_observable": result.usage.cache_observable and result.usage.total_input_tokens > 0,
                 "prompt_tokens": result.usage.prompt_tokens,
                 "completion_tokens": result.usage.completion_tokens,
                 "total_tokens": result.usage.total_tokens,
@@ -350,11 +351,13 @@ class ModelInvoker:
                 "cache_hit_rate": round(result.usage.cache_hit_rate, 4),
             }
             from agent.context.cache_stats import cache_usage_tracker
-            cache_usage_tracker.record(result.usage, kind=purpose, model=result.model or model_name)
-            # 会话级用量累计（成本账本；fail-open，scope 取 prefix_guard 已算出的值）
-            if _guard_scope:
+            cache_usage_tracker.record(
+                result.usage, kind=purpose, model=response_model,
+                protocol=protocol, phase=requests.phase, ttft_ms=result.ttft_ms,
+            )
+            if usage_owner:
                 from agent.mind.scope_usage import scope_usage_stats
-                scope_usage_stats.record(_guard_scope, purpose, result.usage)
+                scope_usage_stats.record(usage_owner, purpose, result.usage)
             log(
                 f"LLM 用量: prompt={result.usage.prompt_tokens} "
                 f"cache_read={result.usage.cache_read_input_tokens} "
@@ -367,9 +370,12 @@ class ModelInvoker:
         else:
             # usage 缺失埋点：流式端点/网关未返回 usage 时缓存统计不可用
             from agent.context.cache_stats import cache_usage_tracker
-            cache_usage_tracker.record_missing(kind=purpose)
+            cache_usage_tracker.record_missing(
+                kind=purpose, model=response_model, protocol=protocol,
+                phase=requests.phase, ttft_ms=result.ttft_ms,
+            )
             log(
-                f"LLM 调用未返回 usage（{result.model or model_name}），"
+                f"LLM 调用未返回 usage（{response_model}），"
                 "缓存命中统计不可用；若为流式调用，端点可能未支持 include_usage",
                 "DEBUG", tag="思维",
             )
@@ -382,9 +388,10 @@ class ModelInvoker:
                 usage_percent = round(occupancy / max_ctx * 100, 1)
         payload: Dict[str, Any] = {
             **trace,
-            "model": result.model or model_name,
+            "model": response_model,
             "duration_ms": round(elapsed_ms),
             "reasoning_effort": result.reasoning_effort,
+            "cache_request": requests.cache_diagnostics(),
             # 首个有效输出前的端到端等待，不能单独当成供应商排队或 prefill 时间。
             "ttft_ms": round(result.ttft_ms) if result.ttft_ms is not None else None,
             "has_content": bool(result.content),

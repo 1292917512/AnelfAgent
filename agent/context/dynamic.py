@@ -1,6 +1,6 @@
 """动态执行提示的文本呈现；不读取或修改思维状态。
 
-模型可见：综合来信与工作结果的决策提示、本轮状态、发送事实与输出纪律；内部任务缺少所需工具时报告未执行的事项。
+模型可见：实时状态、发送事实和输出要求。补交总结时只提示提交正文，不再要求调用结束工具。
 Token：动态提示增量约百 token，无额外调用；一次性答复可同批发送并结束，省去仅用于结束的一次调用。
 缓存：只补充每轮动态尾部，不修改稳定前缀。
 """
@@ -30,7 +30,6 @@ _PROMPT_REFLECT_OUTPUT_DISCIPLINE = (
     "1. 需要执行动作时调用本轮提供的工具。所需工具无法发现或激活时，报告工具名和未执行事项，"
     "禁止用文字或占位 shell 命令模拟调用。\n"
     "2. 没有默认投递会话，普通正文只留在内部执行上下文，不会自动发送或记为用户已收到\n"
-    "3. 完成分析后调用 end_reply 结束本轮反思"
 )
 
 
@@ -63,16 +62,26 @@ def format_delivery_status(
 def append_execution_status(
     message: dict, *, background: str, reply: bool,
     delivery: str = "", output_blocked: bool = False,
+    require_output: bool = False, summary_only: bool = False,
 ) -> None:
     """按后台状态、发送事实、输出纪律的顺序补充动态执行块。"""
     if background:
         message["content"] += "\n" + background
     if reply:
-        message["content"] += "\n" + delivery
-    message["content"] += "\n" + (_PROMPT_REPLY_GUIDE if reply else _PROMPT_REFLECT_OUTPUT_DISCIPLINE)
-    if not reply:
-        message["content"] += "\n" + delivery_tags("internal", "pending") + (
-            "本次任务明确禁用对外发送。" if output_blocked else
-            "需要对外通知时可以显式调用 send_message，必须指定已核实的频道与会话并核对回执；"
-            "跨频道消息只是感知，不会改变本轮的投递目标。"
+        message["content"] += "\n" + delivery + "\n" + _PROMPT_REPLY_GUIDE
+        return
+    if summary_only:
+        message["content"] += (
+            "\n[输出纪律] 仅根据已有证据按任务约定输出最终正文。本轮不调用任何工具。"
         )
+        return
+    finish = (
+        "结束时按任务约定输出最终正文并调用 end_reply。reason 仅为内部备注，不能代替正文。"
+        if require_output else "完成分析后调用 end_reply 结束本轮反思"
+    )
+    message["content"] += "\n" + _PROMPT_REFLECT_OUTPUT_DISCIPLINE + "3. " + finish
+    message["content"] += "\n" + delivery_tags("internal", "pending") + (
+        "本次任务明确禁用对外发送。" if output_blocked else
+        "需要对外通知时可以显式调用 send_message，必须指定已核实的频道与会话并核对回执；"
+        "跨频道消息只是感知，不会改变本轮的投递目标。"
+    )

@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import { Camera, CameraOff, Download, Repeat, Trash2 } from "lucide-react";
 import { useContextSnapshot } from "@/hooks/useContextSnapshot";
 import { SnapshotDetail } from "@/components/context/SnapshotDetail";
+import { CacheOverview } from "@/components/context/CacheMetrics";
 import { PageSkeleton, QueryError } from "@/components/common/AsyncState";
 import { Button, Switch } from "@/components/ui";
 import { downloadJson } from "./downloadJson";
@@ -16,6 +17,7 @@ export function MonitorTab() {
   if (query.isPending) return <PageSkeleton />;
   return <div className="space-y-5">
     {(query.error || action.error) && <QueryError compact error={action.error ?? query.error} retry={() => { action.reset(); void query.refetch(); }} />}
+    <CacheOverview summary={query.data?.status.provider_cache} />
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3">
       <div className="flex items-center gap-2 text-xs text-muted">
         <Repeat size={15} /><Switch label={t("monitor.continuous")} checked={continuous} onChange={(value) => action.mutate(value)} disabled={action.isPending} />

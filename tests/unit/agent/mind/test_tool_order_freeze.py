@@ -115,6 +115,14 @@ class TestAppendOnlyFreeze:
         assert _names(out) == ["a"]
         assert "gone" in ta._frozen_tool_names  # 名单残留，不影响输出
 
+    def test_reenabled_tool_follows_the_surviving_prefix(self) -> None:
+        ta = _assembly_ta()
+        ta._apply_append_only_freeze([_schema(n) for n in ("a", "b", "c")], set())
+        active = ta._apply_append_only_freeze([_schema(n) for n in ("c", "d", "b")], set())
+        restored = ta._apply_append_only_freeze([_schema("a"), *active], set())
+        assert _names(active) == ["b", "c", "d"]
+        assert _names(restored) == ["b", "c", "d", "a"]
+
 
 class TestStableBlocks:
     def _assembly(self) -> ContextAssembly:
@@ -159,6 +167,32 @@ class TestStableBlocks:
         config.tool_system_rules.pop()
         ConfigManager.set("codebox_enabled", True)
         assert assembly.stable_fingerprint() == initial
+
+    def test_late_group_appends_without_rewriting_rules_or_existing_catalog(self) -> None:
+        from core.config import ConfigManager
+        from core.entity import EntityRegistry
+
+        assembly = self._assembly()
+        first, late = "freeze_first", "freeze_added"
+        try:
+            assert EntityRegistry.register_tool(first, str, group=first, catalog_brief="原分组")
+            before = assembly.build_tools_block("模型摘要")
+            assert EntityRegistry.register_tool(late, str, group=late, catalog_brief="新分组")
+            EntityRegistry.register_group_order(late, -100)
+            extended = assembly.build_tools_block("模型摘要")
+            assert extended == f"{before}\n- {late} (1) — 新分组"
+            assert EntityRegistry.set_enabled(late, False, persist=False)
+            assert assembly.build_tools_block("模型摘要") == before
+            assert EntityRegistry.set_enabled(late, True, persist=False)
+            assert assembly.build_tools_block("模型摘要") == extended
+            ConfigManager.set("tool_order_frozen", False)
+            reordered = assembly.build_tools_block("模型摘要")
+            assert reordered.index(late) < reordered.index(first)
+            assert reordered.startswith(before.partition("# 工具分组目录")[0])
+        finally:
+            ConfigManager.set("tool_order_frozen", True)
+            EntityRegistry.unregister_group(first)
+            EntityRegistry.unregister_group(late)
 
     def test_plugin_reload_preserves_snapshot_until_visible_content_changes(self) -> None:
         from core.entity import EntityRegistry
@@ -276,7 +310,7 @@ class TestReflectToolSchemas:
         from core.entity import EntityRegistry
 
         EntityRegistry.register_tool(name="ra_always", func=lambda: "ok", group="g_always", tags=["always"])
-        EntityRegistry.register_tool(name="ra_heartbeat", func=lambda: "ok", group="g_hb", tags=["heartbeat"])
+        EntityRegistry.register_tool(name="ra_heartbeat", func=lambda: "ok", group="g_hb", tags=["heartbeat", "test_prefix_tag"])
         EntityRegistry.register_tool(name="ra_core", func=lambda: "ok", group="g_core", tags=["core"])
         EntityRegistry.register_tool(
             name="ra_sleep", func=lambda: "ok", group="g_sleep",
@@ -293,6 +327,80 @@ class TestReflectToolSchemas:
         assert "ra_heartbeat" in names  # 默认选择器 heartbeat
         assert "ra_core" not in names   # 非常态标签不进精简目录
         assert "ra_sleep" not in names  # 沉睡分组未激活（门控与回复路径同纪律）
+
+    async def test_common_prefix_survives_hot_tag_selector_and_explicit_wake(self) -> None:
+        from core.entity import EntityRegistry
+
+        EntityRegistry.register_tool(name="zz_shared", group="g_always", func=lambda: "ok", tags=["always"])
+        try:
+            ta = ToolAssembly()
+            initial = await ta.get_active_tool_schemas(scope="plain")
+            assert "zz_shared" in _names(initial)
+            ta.record_tool_use("ra_core")
+            hot = await ta.get_active_tool_schemas(scope="hot")
+            ta.activate_by_tag("test_prefix_tag")
+            tagged = await ta.get_active_tool_schemas(scope="tagged")
+            task = await ta.get_reflect_tool_schemas(scope="task", selectors=["g_core", "g_sleep"])
+            for catalog, extra in (
+                (hot, {"ra_core"}), (tagged, {"ra_core", "ra_heartbeat"}), (task, {"ra_core", "ra_sleep"}),
+            ):
+                assert catalog[:len(initial)] == initial
+                assert set(_names(catalog[len(initial):])) == extra
+        finally:
+            EntityRegistry.unregister("zz_shared")
+
+    async def test_conditional_always_tool_does_not_split_common_prefix(self) -> None:
+        from core.entity import EntityRegistry
+        from core.tool_gate import tool_gate
+
+        name = "aa_prefix_condition"
+        available = True
+        assert EntityRegistry.register_tool(
+            name, lambda: "ok", tags=["always"], group="g_always", check_fn=lambda: available,
+        )
+        try:
+            ta = ToolAssembly()
+            enabled = await ta.get_active_tool_schemas(scope="enabled")
+            available = False
+            tool_gate.invalidate()
+            disabled = await ta.get_active_tool_schemas(scope="disabled")
+            assert name not in _names(disabled)
+            assert [tool for tool in enabled if tool["function"]["name"] != name] == disabled
+            common = _names(enabled)[:_names(enabled).index(name)]
+            assert "ra_always" in common and common == _names(disabled)[:len(common)]
+        finally:
+            EntityRegistry.unregister(name)
+            tool_gate.invalidate()
+
+    async def test_only_relevant_catalog_changes_trigger_refresh(self) -> None:
+        from agent.mind.tool_activation import tool_activation
+
+        ta = ToolAssembly()
+        a, b = "current-selection", "reflect:temporary-selection"
+        initial = ta.catalog_revision(a)
+        try:
+            ta.record_method_lookup(_CORE_METHOD_RECEIPT, set(), scope=b)
+            tool_activation.activate("g_sleep", scope=b)
+            assert ta.catalog_revision(a) == initial
+            ta.clear_dynamic_tools(b, force=True)
+            tool_activation.clear_scope(b)
+            assert ta.catalog_revision(a) == initial
+            ta.record_method_lookup(_CORE_METHOD_RECEIPT, set(), scope=a)
+            discovered = ta.catalog_revision(a)
+            assert discovered != initial
+            tool_activation.activate("g_sleep", scope=a)
+            awake = ta.catalog_revision(a)
+            assert awake != discovered
+            tool_activation.extend("g_sleep", scope=a)
+            assert ta.catalog_revision(a) == awake
+            tool_activation.deactivate("g_sleep", scope=a)
+            closed = ta.catalog_revision(a)
+            assert closed != awake
+            tool_activation.notify_tools_changed()
+            assert ta.catalog_revision(a) != closed
+        finally:
+            tool_activation.clear_scope(a)
+            tool_activation.clear_scope(b)
 
     async def test_exact_task_selector_preloads_one_native_method_and_keeps_sleep_gate(self) -> None:
         from agent.mind.tools.core import select_reflect_tools
@@ -463,6 +571,8 @@ class TestReflectToolSchemas:
         ta._tag_activated_tools.add("ra_core")
         ta.record_tool_use("ra_core")
         ta.record_method_lookup(_CORE_METHOD_RECEIPT, set(), scope="other")
+        ta.record_method_lookup(_CORE_METHOD_RECEIPT, set(), scope="")
+        assert _names(await ta.get_active_tool_schemas("game")) == ["ra_heartbeat"]
         first = await ta.get_active_tool_schemas("game", "game:1")
         assert _names(first) == ["ra_heartbeat"]
         ta.record_method_lookup(_CORE_METHOD_RECEIPT, set(_names(first)), scope="game:1")

@@ -9,6 +9,67 @@ from __future__ import annotations
 from agent.context.prefix_guard import PrefixGuard
 
 
+async def test_request_prefix_tracks_real_tools_without_capturing_messages():
+    from agent.llm.protocol import ChatProtocol
+    from agent.llm.request_observation import RequestObservation
+
+    guard = PrefixGuard()
+    chat = ChatProtocol.CHAT_COMPLETIONS
+    a = {"type": "function", "function": {"name": "a", "description": "private"}}
+    b = {"type": "function", "function": {"name": "b"}}
+    c = {"type": "function", "function": {"name": "c"}}
+    observer = RequestObservation(capture_fields=False, prefix=guard.request_prefix("chat", "reply"))
+
+    async def compare(tools, change, shared=None):
+        await observer.record({
+            "tools": tools, "messages": [object()], "model": "m", "prompt_cache_key": "private",
+        }, chat, "openai")
+        data = observer.cache_diagnostics()
+        assert data["tool_change"] == change and data.get("shared_tools") == shared
+        assert not observer.attempts and "private" not in str(data)
+
+    await compare([a], "initial")
+    await compare([a, b], "append", 1)
+    await compare([a, b], "stable", 2)
+    await compare([b, a], "reorder", 0)
+    await compare([b, c, a], "membership", 1)
+    await compare([b, c], "remove", 2)
+    c["function"]["parameters"] = {"type": "object", "properties": {"order": {"type": "number"}}}
+    await compare([b, c], "definition", 1)
+    await observer.record({
+        "model": "fallback", "api_base": "https://private.example", "tools": [a, b],
+        "extra_body": {"tools": [{"type": "function", "name": "b"}], "tool_choice": "none"},
+        "reasoning": {"effort": "low"},
+    }, ChatProtocol.RESPONSES, "openai")
+    data = observer.cache_diagnostics()
+    assert data["attempts"] == 8 and data["tool_count"] == 1 and "private" not in str(data)
+    assert set(data["changed_fields"]) == {
+        "model", "protocol", "endpoint", "reasoning_effort", "prompt_cache_key", "tool_choice",
+    }
+    assert guard.request_prefix("chat", "reflect") is not observer.prefix
+    assert guard.request_prefix("other", "reply") is not observer.prefix
+    assert guard.request_prefix("chat", "reply") is observer.prefix
+    guard.reset("chat")
+    assert guard.request_prefix("chat", "reply") is not observer.prefix
+
+
+async def test_request_observation_is_bounded_and_never_blocks_custom_tools():
+    from agent.llm.protocol import ChatProtocol
+    from agent.llm.request_observation import RequestObservation
+
+    guard = PrefixGuard()
+    for number in range(200):
+        guard.request_prefix(str(number), "reply")
+    assert len(guard._requests) == 128
+    observer = RequestObservation(prefix=guard.request_prefix("scope", "reply"))
+    await observer.record({"tools": [object()]}, ChatProtocol.CHAT_COMPLETIONS, "openai")
+    assert "observation_error" in observer.cache_diagnostics()
+    assert observer.attempts[0]["observation_error"] == "TypeError"
+    tools = iter([{"type": "web_search"}])
+    await observer.record({"tools": tools}, ChatProtocol.RESPONSES, "openai")
+    assert list(tools) == [{"type": "web_search"}]
+
+
 def _msg(layer: str, content: str, role: str = "system") -> dict:
     return {"role": role, "content": content, "_layer": layer}
 

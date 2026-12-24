@@ -16,6 +16,7 @@ from typing import Any, TypedDict
 
 from agent.llm.protocol import ChatProtocol, TransportMode
 from agent.llm.reasoning import dispatched_effort
+from agent.llm.request_prefix import RequestPrefix
 
 _PREFIX_FIELDS = ("instructions", "messages", "input", "tools", "tool_choice", "prompt_cache_key")
 
@@ -56,6 +57,10 @@ class RequestObservation:
     protocol: ChatProtocol | None = field(default=None, init=False)
     reasoning_effort: str | None = field(default=None, init=False)
     model: str = field(default="", init=False)
+    prefix: RequestPrefix | None = None
+    phase: str = ""
+    prefix_change: dict[str, Any] = field(default_factory=dict, init=False)
+    attempt_count: int = field(default=0, init=False)
 
     async def record(
         self, kwargs: dict[str, Any], protocol: ChatProtocol, api_type: str, *, transport: TransportMode | None = None,
@@ -68,6 +73,15 @@ class RequestObservation:
         self.protocol, self.reasoning_effort, self.model = protocol, effort, model
         if changed and self.on_dispatch:
             await self.on_dispatch(model, effort)
+        self.attempt_count += 1
+        if self.prefix is not None:
+            try:
+                self.prefix_change = self.prefix.compare(
+                    kwargs, protocol=protocol.value, api_type=api_type,
+                    transport=transport.value if transport else "", effort=effort,
+                )
+            except Exception as exc:
+                self.prefix_change = {"observation_error": type(exc).__name__}
         if not self.capture_fields:
             return
         attempt: dict[str, Any] = {
@@ -76,6 +90,8 @@ class RequestObservation:
         }
         if transport is not None:
             attempt["transport"] = transport.value
+        if self.prefix_change:
+            attempt["prefix_change"] = self.prefix_change
         try:
             attempt["fields"] = await asyncio.to_thread(_fingerprint, kwargs)
             if kwargs.get("api_base"):
@@ -84,6 +100,15 @@ class RequestObservation:
             # 高级客户端可接收非 JSON 对象；诊断失败不能改变真实请求的结果。
             attempt["observation_error"] = type(exc).__name__
         self.attempts.append(attempt)
+
+    def cache_diagnostics(self) -> dict[str, Any]:
+        """仅展示最终一次发送，重试的逐次差异留在详细快照。"""
+        if self.protocol is None:
+            return {}
+        return {
+            "protocol": self.protocol.value, "phase": self.phase,
+            "attempts": self.attempt_count, **self.prefix_change,
+        }
 
 
 class ObservationKwargs(TypedDict, total=False):

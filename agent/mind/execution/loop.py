@@ -144,22 +144,13 @@ async def _run_think_rounds(
 ) -> None:
     """轮次主循环：中断检查 → LLM 调用 → 阶段分发 → 终止判断。"""
     from agent.mind.autonomous import MindPhase
-    from agent.mind.tool_activation import tool_activation as _tool_act_mgr
-    from core.entity import EntityRegistry
 
     mind = ctx.mind
     anything = ctx.anything
     mode = ctx.mode
     execution_steps = ctx.execution_steps
 
-    # 工具集版本快照：每轮检查版本变化，变了就重建 active_tools（保持 prefix 缓存友好）。
-    # registry 版本覆盖运行期注册表增删（MCP 热同步/reload/entities 重载/WebUI 开关）——
-    # 否则粘性激活的 stay_awake 服务在回复进行中新增工具，要等下一个版本事件才可见
-    last_tools_version = (
-        mind.tool_assembly.tools_version,
-        _tool_act_mgr.version,
-        EntityRegistry.version(),
-    )
+    last_tools_version = mind.tool_assembly.catalog_revision(ctx.current_scope)
 
     while safety_limit <= 0 or state.iteration < safety_limit:
         # 中断检查点（协作式）：用户/守卫请求中断时安全收束
@@ -171,11 +162,7 @@ async def _run_think_rounds(
         # mind.reflect 初始装配同族）走回复级全量装配（追加式冻结保证
         # 前缀字节稳定）；带选择器的 REFLECT 走精简目录装配（与初始
         # 装配同一入口，重建不会退回全量、也不会丢失选择器工具）
-        cur_tools_version = (
-            mind.tool_assembly.tools_version,
-            _tool_act_mgr.version,
-            EntityRegistry.version(),
-        )
+        cur_tools_version = mind.tool_assembly.catalog_revision(ctx.current_scope)
         if cur_tools_version != last_tools_version:
             last_tools_version = cur_tools_version
             if mode is ThinkMode.REFLECT and ctx.reflect_tool_selectors:
@@ -238,7 +225,10 @@ async def _run_think_rounds(
             state.pending_start = None
             state.consecutive_overflow_compressions = 0
             state.record_usage(result.usage)
-            await _emit_context_usage(ctx, state, result.reasoning_effort)
+            await _emit_context_usage(
+                ctx, state, result.reasoning_effort,
+                fallback=None if result.usage and result.usage.total_input_tokens > 0 else llm_messages,
+            )
 
             # max_output_tokens 截断恢复：长度截断时注入续写提示
             if _handle_length_recovery(ctx, state, result) is RoundOutcome.CONTINUE:

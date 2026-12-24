@@ -27,7 +27,86 @@ def _messages(recall_content: str = "召回A") -> list[dict]:
     ]
 
 
+@pytest.mark.parametrize("tokenizer", [False, True])
+async def test_tool_costs_reuse_only_current_registered_definitions(monkeypatch, tokenizer: bool) -> None:
+    from collections import OrderedDict
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from agent.context import compressor
+    from core.entity import EntityRegistry
+    from core.tool_schema import ToolSchemaCache
+
+    cls = compressor.ContextCompressor
+    enc = SimpleNamespace(encode=list) if tokenizer else None
+    monkeypatch.setattr(compressor, "_get_tiktoken_encoding", lambda: enc)
+    monkeypatch.setattr(cls, "_token_est_cache", OrderedDict())
+    monkeypatch.setattr(cls, "_tool_costs", ToolSchemaCache())
+    name = "snapshot_schema_cost"
+    assert EntityRegistry.register_tool(name, lambda: "", description="first")
+    try:
+        tool, = await EntityRegistry.get_active_tool_schema_by_names([name])
+        tools = [tool, tool, tool, tool]
+        expected = cls.tool_token_costs(deepcopy(tools))
+        assert not cls._tool_costs._entries
+        assert cls.tool_token_costs(tools) == expected
+        assert cls.tool_token_costs(tools) == expected
+        assert list(cls._tool_costs._entries) == [id(tool)]
+        external = deepcopy(tool)
+        assert cls.tool_token_costs([external]) == expected[:1]
+        external["function"]["description"] = "longer description" * 20
+        assert cls.estimate_tool_tokens([external]) > expected[0]
+        assert list(cls._tool_costs._entries) == [id(tool)]
+        EntityRegistry.unregister(name)
+        assert EntityRegistry.register_tool(name, lambda: "", description="updated" * 20)
+        updated, = await EntityRegistry.get_active_tool_schema_by_names([name])
+        assert cls.estimate_tool_tokens([updated]) > expected[0]
+        assert list(cls._tool_costs._entries) == [id(updated)]
+    finally:
+        EntityRegistry.unregister(name)
+
+
 class TestSectionDiff:
+    async def test_order_and_layer_removal_are_visible_even_if_remaining_layers_match(
+        self, snapshot: ContextSnapshot,
+    ) -> None:
+        from agent.context.compressor import ContextCompressor
+
+        first, _, second, memory = _messages()
+        last = {**second, "content": "later"}
+        snapshot.set_continuous(True)
+        await snapshot.try_capture([first, second, memory, last], [], "fake")
+        await snapshot.try_capture([first, second, last, memory], [], "fake")
+        data = snapshot.get()
+        assert data and all(not section["changed"] for section in data["sections"])
+        assert data["prefix_break"]["index"] == 1
+        assert data["prefix_break"]["before_tokens"] == ContextCompressor.estimate_tokens([first, second])
+        await snapshot.try_capture([first, second, last], [], "fake")
+        data = snapshot.get()
+        assert data and data["prefix_break"]["layer"] == "memory"
+        assert data["prefix_break"]["before_tokens"] == data["message_tokens"]
+        summaries = {item["call_id"]: item for item in snapshot.list_snapshots()}
+        assert summaries[data["call_id"]]["prefix_stable"] is False
+
+    async def test_message_fields_change_section_digest_but_internal_tags_do_not(
+        self, snapshot: ContextSnapshot,
+    ) -> None:
+        msg = {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "function": {
+            "name": "lookup", "arguments": "{}",
+        }}]}
+        snapshot.set_continuous(True)
+        await snapshot.try_capture([msg], [], "fake")
+        await snapshot.try_capture([{**msg, "_source": "diagnostics", "_sensitive_result": True}], [], "fake")
+        assert snapshot.get()["sections"][0]["changed"] is False
+        msg["tool_calls"][0]["function"]["arguments"] = '{"n":1}'
+        await snapshot.try_capture([msg], [], "fake")
+        assert snapshot.get()["sections"][0]["changed"] is True
+        await snapshot.try_capture([{**msg, "reasoning_content": "hidden-sentinel"}], [], "fake")
+        data = snapshot.get()
+        assert data and data["sections"][0]["changed"] is True
+        assert data["prefix_break"]["before_tokens"] == 0
+        assert "hidden-sentinel" not in json.dumps(data)
+
     async def test_request_estimate_separates_message_and_tool_tokens(
         self, snapshot: ContextSnapshot,
     ) -> None:
@@ -534,4 +613,5 @@ class TestFamilyIsolation:
             await snapshot.arm()
             await snapshot.try_capture(
                 _messages(), [], "fake", kind="reflect", scope=f"reflect:{i}")
-        assert len(snapshot._last_section_hashes) <= mod._MAX_DIFF_FAMILIES * 4
+        assert len(snapshot._baselines) == mod._MAX_DIFF_FAMILIES
+        assert ("reflect:0", "reflect") not in snapshot._baselines

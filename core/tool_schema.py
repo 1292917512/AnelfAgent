@@ -16,11 +16,43 @@ Token 影响：续行只计入完整说明，每项通常增加十几个 token�
 from __future__ import annotations
 
 import inspect
-from typing import Any, Callable, Dict, List, get_type_hints
+from collections.abc import Callable, Sequence
+from typing import Any, Dict, Generic, List, TypeVar, get_type_hints
 
 from pydantic import TypeAdapter
 
-from core.entity import ToolParam
+from core.entity import EntityRegistry, ToolParam
+
+_T = TypeVar("_T")
+
+
+class ToolSchemaCache(Generic[_T]):
+    """按注册表版本复用只读定义的派生值，外部工具和协议副本始终按内容计算。"""
+
+    def __init__(self) -> None:
+        self._version: tuple[int, object] | None = None
+        self._entries: dict[int, tuple[dict, _T]] = {}
+
+    def map(
+        self, tools: Sequence[dict], derive: Callable[[dict], _T], *, variant: object = None,
+    ) -> list[_T]:
+        """每种派生算法使用独立实例，variant 标识编码器等额外依赖。"""
+        version = (EntityRegistry.version(), variant)
+        if self._version != version:
+            self._entries = {}
+            self._version = version
+        entries = self._entries
+        values: list[_T] = []
+        for tool in tools:
+            cached = entries.get(id(tool))
+            if cached is not None and cached[0] is tool:
+                values.append(cached[1])
+                continue
+            value = derive(tool)
+            if isinstance(tool, dict) and EntityRegistry.is_shared_tool_schema(tool):
+                entries[id(tool)] = (tool, value)
+            values.append(value)
+        return values
 
 
 def native_tool_signature(tool: dict[str, Any]) -> dict[str, Any]:

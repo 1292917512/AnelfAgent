@@ -12,6 +12,7 @@ import pytest
 from agent.llm.config import API_TYPE_ANTHROPIC, ModelType
 from agent.llm.llm_client import LLMClient, LLMClientConfig, LLMNotConfiguredError
 from agent.llm.llm_manager import LLMManager
+from agent.llm.request_observation import RequestObservation
 from agent.llm.types import ChatResult
 
 
@@ -402,7 +403,10 @@ async def test_previous_failure_uses_existing_candidate_recovery(tmp_path, monke
         result = await manager.chat_with_fallback(messages, **kwargs)
         assert result.content == ("backup" if prior_kind == "overflow" else "primary")
     selected = backup if prior_kind in {"overflow", "all_failed"} else primary
-    selected.chat.assert_awaited_once_with(messages, options={"temperature": 0.2}, tools=tools, tool_choice="auto")
+    selected.chat.assert_awaited_once_with(
+        messages, options={"temperature": 0.2}, tools=tools, tool_choice="auto",
+        request_observer=RequestObservation(capture_fields=False),
+    )
     smaller.chat.assert_not_awaited()
     if selected is backup:
         primary.chat.assert_not_awaited()
@@ -553,28 +557,34 @@ def test_error_redaction_removes_api_key(tmp_path) -> None:
 async def test_internal_purpose_usage_recorded(
     tmp_path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """内部辅助调用（guardian/summarize 等）的 usage 记入缓存统计与成本账本。"""
+    """内部调用分组来自实际发送的协议，缺失统计仍可看到独立的耗时。"""
+    from agent.context.cache_stats import CacheUsageTracker
+    from agent.llm.protocol import ChatProtocol
     from agent.llm.types import UsageInfo
 
     manager = LLMManager(str(tmp_path / "llm.json"))
     primary = _client("primary")
-    primary.chat = AsyncMock(return_value=ChatResult(
-        content="ok",
-        usage=UsageInfo(prompt_tokens=100, completion_tokens=10, total_tokens=110),
-    ))
-    recorded: list[dict] = []
-    monkeypatch.setattr(
-        "agent.context.cache_stats.cache_usage_tracker.record",
-        lambda usage, *, kind="reply", model="": recorded.append(
-            {"kind": kind, "model": model, "total": usage.total_tokens}),
-    )
+    measurements = CacheUsageTracker()
+    monkeypatch.setattr("agent.context.cache_stats.cache_usage_tracker", measurements)
+    samples = iter([UsageInfo(prompt_tokens=100, cache_read_input_tokens=12), None])
 
-    result = await manager.chat_with_fallback(
-        [{"role": "user", "content": "hi"}],
-        client=primary, max_retries=0, timeout=10, purpose="guardian",
-    )
-    assert result.content == "ok"
-    assert recorded == [{"kind": "guardian", "model": "primary-model", "total": 110}]
+    async def reply(messages, *, request_observer, **kwargs):
+        assert not request_observer.capture_fields
+        await request_observer.record({"model": "primary-model"}, ChatProtocol.RESPONSES, "openai")
+        return ChatResult(content="ok", usage=next(samples), ttft_ms=120)
+
+    primary.chat = reply
+    for _ in range(2):
+        result = await manager.chat_with_fallback(
+            [{"role": "user", "content": "hi"}],
+            client=primary, max_retries=0, timeout=10, purpose="guardian",
+        )
+        assert result.content == "ok"
+    group, = measurements.summary(grouped=True)["groups"]
+    assert group["kind"] == "guardian" and group["model"] == "primary-model"
+    assert group["protocol"] == "responses" and group["median_ttft_ms"] == 120
+    assert group["observable_count"] == group["missing_usage_count"] == 1
+    assert group["total_input_tokens"] == 100 and group["uncached_input_tokens"] == 88
 
 
 @pytest.mark.asyncio

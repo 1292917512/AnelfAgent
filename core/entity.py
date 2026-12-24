@@ -1089,6 +1089,14 @@ class EntityRegistry:
         return entity.group in groups
 
     @classmethod
+    def is_shared_tool_schema(cls, schema: Dict[str, Any]) -> bool:
+        """只有注册表持有的只读定义可按对象复用派生数据，外部副本须按内容计算。"""
+        function = schema.get("function")
+        if not isinstance(function, dict) or not isinstance(name := function.get("name"), str):
+            return False
+        return cls._schema_cache.get((name, False)) is schema or cls._schema_cache.get((name, True)) is schema
+
+    @classmethod
     def _get_tool_schema(cls, entity: EntityMetadata, *, signature_only: bool = False) -> Dict[str, Any]:
         """缓存同一注册定义的完整文档和原生签名，注册表版本变更时整体失效。
 

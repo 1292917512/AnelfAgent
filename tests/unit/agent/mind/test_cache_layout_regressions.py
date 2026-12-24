@@ -453,6 +453,35 @@ class TestCacheRateAggregation:
         stats = tracker.summary()
         assert stats["avg_cache_hit_rate"] == 0.65  # (0.8 + 0.5) / 2
         assert stats["avg_cache_hit_rate"] <= 1.0
+        assert stats["weighted_cache_hit_rate"] == 0.7143
+        assert stats["total_input_tokens"] == 350
+        assert stats["uncached_input_tokens"] == 100
+
+    def test_grouped_cache_coverage_and_zero_read(self) -> None:
+        from agent.context.cache_stats import CacheUsageTracker
+        from agent.llm.types import UsageInfo
+
+        tracker = CacheUsageTracker()
+        assert tracker.summary()["weighted_cache_hit_rate"] is None
+        first = dict(model="m", protocol="responses", phase="first")
+        tracker.record(UsageInfo(prompt_tokens=100), **first, ttft_ms=12)
+        tracker.record(UsageInfo(prompt_tokens=20, cache_read_input_tokens=12), **first, ttft_ms=16)
+        tracker.record(UsageInfo(prompt_tokens=9000, cache_observable=False), **first)
+        tracker.record(UsageInfo(prompt_tokens=5, cache_read_input_tokens=5), model="m", phase="follow_up")
+        tracker.record_missing(kind="reflect", ttft_ms=32, **first)
+        assert tracker.last() is None
+        stats = tracker.summary(grouped=True)
+        assert stats["total_input_tokens"] == 125 and stats["observable_count"] == 3
+        assert stats["weighted_cache_hit_rate"] == 0.136
+        recent, follow_up, missing = stats["groups"]
+        assert recent["protocol"] == "responses" and recent["phase"] == "first"
+        assert recent["weighted_cache_hit_rate"] == 0.1 and recent["median_ttft_ms"] == 14
+        assert recent["observable_count"] == 2 and recent["unobservable_count"] == 1
+        assert follow_up["weighted_cache_hit_rate"] == 1
+        assert missing["missing_usage_count"] == 1 and missing["weighted_cache_hit_rate"] is None
+        assert missing["median_ttft_ms"] == 32
+        assert tracker.summary(window=1)["weighted_cache_hit_rate"] is None
+        assert tracker.summary(kind="reply", window=1)["weighted_cache_hit_rate"] == 1
 
 
 class TestMcpSleepPolicy:

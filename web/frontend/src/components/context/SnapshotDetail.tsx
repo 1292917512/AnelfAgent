@@ -5,6 +5,7 @@ import type { ContextSnapshotData } from "@/lib/types";
 import { ToolCosts } from "@/components/context/ToolCosts";
 import { SnapshotSectionBlock } from "@/components/common/SnapshotBlocks";
 import { ContextWindow } from "./ContextWindow";
+import { cachePercent, CacheRequestDetail } from "./CacheMetrics";
 import { ChevronDown, ChevronRight, Zap } from "lucide-react";
 
 interface SnapshotDetailProps {
@@ -32,8 +33,8 @@ export function SnapshotDetail({ snapshot }: SnapshotDetailProps) {
         const call = snapshot.call_id && snapshot.cache.call?.call_id === snapshot.call_id
           ? snapshot.cache.call : null;
         const unobs = !!call?.unobservable;
-        const allUnobs = snapshot.cache.recent.unobservable_count === snapshot.cache.recent.sample_count
-          && snapshot.cache.recent.sample_count > 0;
+        const recent = snapshot.cache.recent;
+        const measured = recent.observable_count ?? recent.sample_count - (recent.unobservable_count ?? 0);
         return (
           <div className="p-3 rounded-lg bg-elevated border border-border space-y-2">
             <p className="text-xs font-semibold text-heading">{t("cache.title")}</p>
@@ -58,14 +59,16 @@ export function SnapshotDetail({ snapshot }: SnapshotDetailProps) {
               </div>}
               <div>
                 <p className="text-sm font-bold text-heading font-mono">
-                  {allUnobs ? "—" : snapshot.cache.recent.sample_count > 0
-                    ? `${Math.round(snapshot.cache.recent.avg_cache_hit_rate * 100)}%`
-                    : "—"}
+                  {cachePercent(measured ? recent.avg_cache_hit_rate : null)}
                 </p>
                 <p className="text-[10px] text-muted mt-0.5">
-                  {t("cache.avgHitRate", { count: snapshot.cache.recent.sample_count })}
+                  {t("cache.avgHitRate", { count: measured })}
                 </p>
               </div>
+              {recent.weighted_cache_hit_rate != null && <div>
+                <p className="text-sm font-bold text-heading font-mono">{cachePercent(recent.weighted_cache_hit_rate)}</p>
+                <p className="text-[10px] text-muted mt-0.5">{t("cache.priorWeighted")}</p>
+              </div>}
               <div>
                 <p className="text-sm font-bold text-heading font-mono">
                   {snapshot.cache.estimated_cacheable_prefix_tokens != null
@@ -83,6 +86,7 @@ export function SnapshotDetail({ snapshot }: SnapshotDetailProps) {
                 <p className="text-[10px] text-muted mt-0.5">{t("cache.expectedPrefix")}</p>
               </div>
             </div>
+            {snapshot.cache.request && <CacheRequestDetail request={snapshot.cache.request} />}
             {unobs && (
               <p className="text-[10px] text-muted">
                 {t("cache.unobservable", { model: call?.model ?? "" })}

@@ -304,12 +304,14 @@ it("retains context usage for background conversations without leaking it across
   const store = useChatStore.getState();
   store.startSSE();
   for (const [chat_id, tokens] of [["A", 900], ["B", 100]] as const) sources[0]?.dispatchEvent(new MessageEvent("context_usage", {
-    data: JSON.stringify({ chat_id, tokens, threshold: 1000, window: 2000, percent: tokens / 10 }),
+    data: JSON.stringify({ chat_id, tokens, tokens_estimated: chat_id === "A", threshold: 1000, window: 2000, percent: tokens / 10 }),
   }));
   store.setActiveChat("B");
   const state = useChatStore.getState();
   expect(state.buckets[state.activeChatId]?.contextUsage?.tokens).toBe(100);
   expect(state.buckets.A?.contextUsage?.tokens).toBe(900);
+  expect(state.buckets.A?.contextUsage?.tokens_estimated).toBe(true);
+  expect(state.buckets.B?.contextUsage?.tokens_estimated).toBe(false);
 });
 
 it.each(["full", "delta", "snapshot"] as const)("settles a late %s terminal after turn_end read a still-running Jev turn", async (mode) => {

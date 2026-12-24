@@ -34,6 +34,7 @@ async def test_cache_miss_and_effort_are_visible_without_a_known_window(monkeypa
     event, data = emit.await_args.args
     assert event == EVENT_CONTEXT_USAGE and data["percent"] == percent and data["tokens"] == 100
     assert data["cache_observable"] and data["cache_hit_rate"] == 0 and data["reasoning_effort"] == "low"
+    assert data["tokens_estimated"] is False
 
     runtime = HookRuntime(mind)
     forward = AsyncMock()
@@ -43,6 +44,27 @@ async def test_cache_miss_and_effort_are_visible_without_a_known_window(monkeypa
         forward.assert_awaited_once_with("context_pressure", data)
     else:
         forward.assert_not_awaited()
+
+
+async def test_missing_input_estimates_current_messages_and_tools_without_reusing_old_usage(monkeypatch) -> None:
+    from agent.context.compressor import ContextCompressor
+    from core.event_bus import event_bus
+
+    mind = SimpleNamespace(compressor=SimpleNamespace(threshold_tokens=lambda: 20000),
+                           model_invoker=SimpleNamespace(get_context_length=lambda: 30000))
+    tools = [{"type": "function", "function": {"name": "check", "description": "catalog"}}]
+    ctx = SimpleNamespace(mind=mind, current_scope="demo", base_messages=[], tool_chain=[], active_tools=tools)
+    current = [{"role": "user", "content": "current"}, {"role": "system", "content": "dynamic"}]
+    state = _state()
+    state.record_usage(None)
+    emit = AsyncMock()
+    monkeypatch.setattr(event_bus, "emit", emit)
+    await _emit_context_usage(ctx, state, fallback=current)
+    _, payload = emit.await_args.args
+    assert payload["tokens_estimated"] and not payload["cache_observable"]
+    assert payload["tokens"] == ContextCompressor.estimate_request_tokens(current, tools)
+    assert payload["tokens"] > ContextCompressor.estimate_tokens(current)
+    assert state.last_input_tokens == 22819
 
 
 class TestCacheStatusHint:

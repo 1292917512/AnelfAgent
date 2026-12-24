@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from agent.context.assembly import ContextAssembly
-from agent.messages import parse_entity_scope
+from agent.messages import build_entity_scope, parse_entity_scope
 from agent.messages.presets import MessageAssistant, MessageGroupUser, MessageUser
 from agent.mind.prefrontal_cortex import PrefrontalCortex
 from agent.mind.tool_assembly import ToolAssembly
@@ -390,3 +390,54 @@ def test_internal_session_releases_observation_state_even_on_failure():
             raise RuntimeError("interrupted")
     assert (scope, "reflect") not in prefix_guard._chains
     assert all(scope not in entry.scopes for entry in prompt_cache_manager._entries.values())
+
+
+async def test_reflect_releases_temporary_state_and_keeps_parent_on_cancel(monkeypatch, tmp_path):
+    import asyncio
+
+    import pytest
+
+    from agent.context import snapshot
+    from agent.llm.prompt_cache import _scope_last_call, observe_scope_idle, release_scope_idle
+    from agent.mind.think_session import think_session
+    from agent.mind.tool_activation import tool_activation
+    from agent.mind.tool_assembly import ToolAssembly
+
+    ta = ToolAssembly()
+    scope, child = build_entity_scope("user", "webui", "parent-test"), "reflect:child-test"
+    captures = snapshot.ContextSnapshot()
+    captures.set_continuous(True)
+    monkeypatch.setattr(snapshot, "context_snapshot", captures)
+    monkeypatch.setattr(snapshot, "_SNAPSHOT_DIR", str(tmp_path))
+    try:
+        with think_session(ta, scope, with_token=False):
+            tool_activation.activate("p")
+            observe_scope_idle(scope)
+            await ta.get_active_tool_schemas(scope=scope)
+            with pytest.raises(asyncio.CancelledError):
+                with think_session(ta, child):
+                    tool_activation.activate("a")
+                    tool_activation.deactivate("b")
+                    status = ContextAssembly(_pfc(), ta).build_execution_context(
+                        [], time.time(), 0, temporary_scope=True,
+                    )
+                    assert "任务退出自动回收" in status["content"] and "常驻" not in status["content"]
+                    recovery = ContextAssembly(_pfc(), ta).build_execution_context(
+                        [], time.time(), 2, safety_limit=3, temporary_scope=True, summary_only=True,
+                    )
+                    assert "end_reply" not in recovery["content"] and "已激活工具分组" not in recovery["content"]
+                    observe_scope_idle(child)
+                    tools = await ta.get_active_tool_schemas(scope=child)
+                    await captures.try_capture([{"role": "user", "content": "sample"}], tools, "m", scope=child)
+                    assert child not in ta._scope_order
+                    raise asyncio.CancelledError
+            assert not tool_activation.is_active("a", child)
+            assert not tool_activation.is_deactivated("b", child)
+            assert not captures._baselines
+            assert captures.get()["scope"] == child
+            assert child not in _scope_last_call and child not in ta._scope_frozen_tool_names
+        assert tool_activation.is_active("p", scope)
+        assert scope in _scope_last_call and scope in ta._scope_frozen_tool_names
+    finally:
+        tool_activation.clear_scope(scope)
+        release_scope_idle(scope)

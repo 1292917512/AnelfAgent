@@ -16,13 +16,15 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple, TypeVar
+from typing import Any, Dict, List, Literal, Optional
 
 from agent.context.cache_stats import cache_usage_record
 from agent.context.compressor import ContextCompressor
 from agent.context.pipeline import get_layer_meta, list_layer_metas
+from agent.context.prefix_guard import message_fingerprint
 from agent.llm.request_observation import RequestObservation
 from agent.llm.types import UsageInfo
 from core.file_utils import atomic_write_text
@@ -67,6 +69,21 @@ class SnapshotCapture:
     requests: RequestObservation = field(default_factory=RequestObservation)
 
 
+@dataclass
+class _SnapshotBaseline:
+    """仅保留工具名和按消息次序排列的层与指纹，不持有正文。"""
+
+    tools: frozenset[str]
+    tool_tokens: int
+    messages: list[tuple[str, str]] = field(default_factory=list)
+
+    def by_layer(self) -> dict[str, list[str]]:
+        result: dict[str, list[str]] = {}
+        for layer, digest in self.messages:
+            result.setdefault(layer, []).append(digest)
+        return result
+
+
 class ContextSnapshot:
     """上下文快照捕获器（单例）。
 
@@ -77,20 +94,11 @@ class ContextSnapshot:
     """
 
     def __init__(self) -> None:
-        self._tool_baselines: dict[tuple[str, str], dict[str, int]] = {}
+        self._baselines: dict[tuple[str, str], _SnapshotBaseline] = {}
         self._armed: bool = False
         self._continuous: bool = False
         self._snapshot: Optional[Dict[str, Any]] = None
         self._lock = asyncio.Lock()
-        # 上一次快照的 section 哈希（(scope, kind, layer) → sha1 前缀），用于
-        # 逐 section 变更对比。基线按前缀族（scope × 调用用途）分键——
-        # reply 与 reflect/任务的前缀构成不同（精简 stable、不同 tools 数组），
-        # 跨族对比会把"族间差异"误标为"层漂移"（每行都显示 stable 变更），
-        # 与 PrefixGuard 的 (scope, kind) 分键同一分类学
-        self._last_section_hashes: Dict[Tuple[str, str, str], str] = {}
-        # 上一次快照的逐消息哈希（(scope, kind, layer) → [sha1]），用于区块内
-        # "已缓存前缀 / 本轮新增"切分（追加式层的新增部分与既有前缀分开呈现）
-        self._last_msg_hashes: Dict[Tuple[str, str, str], List[str]] = {}
 
     @property
     def armed(self) -> bool:
@@ -132,6 +140,7 @@ class ContextSnapshot:
             prefix_drift: Optional[Dict[str, Any]] = None,
             legal_break: Optional[str] = None,
             call_id: str = "",
+            context_length: Callable[[], int] | None = None,
     ) -> Optional[SnapshotCapture]:
         """尝试捕获（在 ModelInvoker.invoke 中 normalize 前调用）。
 
@@ -153,15 +162,13 @@ class ContextSnapshot:
             if not oneshot and not self._continuous:
                 return None
 
-            sections = self._categorize(messages, (scope, kind))
             tool_names = [
                 (t.get("function", {}) or {}).get("name", "")
                 for t in (tools or [])
             ]
 
-            # 获取模型上下文窗口
-            model_context_window = self._get_model_context_window()
-
+            baseline_key = (scope, kind)
+            previous = self._baselines.get(baseline_key)
             # 按请求口径估算：消息与工具 schema 分开记录，便于区分上下文正文
             # 和工具目录对输入 token/缓存的贡献；这里只做观测，不改写模型请求。
             message_tokens = ContextCompressor.estimate_tokens(messages)
@@ -169,24 +176,22 @@ class ContextSnapshot:
 
             costs = ContextCompressor.tool_token_costs(tools)
             tool_schema_tokens = sum(costs)
+            current = _SnapshotBaseline(frozenset(tool_names), tool_schema_tokens)
+            sections, prefix_break = self._categorize(messages, current, previous)
             estimated_tokens = message_tokens + tool_schema_tokens
-            baseline_key = (scope, kind)
-            previous = self._tool_baselines.pop(baseline_key, None)
             tool_costs = []
             for name, tokens in zip(tool_names, costs, strict=True):
                 entity = EntityRegistry.get(name)
                 tool_costs.append({
                     "name": name, "group": entity.group if entity else "", "tokens": tokens,
-                    "added": previous is not None and name not in previous,
+                    "added": previous is not None and name not in previous.tools,
                 })
-            self._tool_baselines[baseline_key] = dict(zip(tool_names, costs, strict=True))
-            if len(self._tool_baselines) > 64:
-                self._tool_baselines.pop(next(iter(self._tool_baselines)))
-            prefix_break = self._compute_prefix_break(sections)
-            cache = self._build_cache_block(sections)
-            # 每消息估算只供本次 prefix_break 计算，不能随快照落盘。
-            for section in sections:
-                section.pop("_message_token_counts", None)
+            cache = self._build_cache_block(sections, prefix_break)
+            model_context_window = context_length() if context_length is not None else 0
+            self._baselines.pop(baseline_key, None)
+            self._baselines[baseline_key] = current
+            if len(self._baselines) > _MAX_DIFF_FAMILIES:
+                self._baselines.pop(next(iter(self._baselines)))
 
             self._snapshot = {
                 "call_id": call_id or uuid.uuid4().hex,
@@ -202,7 +207,7 @@ class ContextSnapshot:
                 "tool_count": len(tools) if tools else 0,
                 "tool_names": tool_names,
                 "tool_costs": tool_costs,
-                "tool_token_delta": tool_schema_tokens - sum(previous.values()) if previous is not None else None,
+                "tool_token_delta": tool_schema_tokens - previous.tool_tokens if previous is not None else None,
                 "tools": tools or [],
                 "sections": sections,
                 "prefix_break": prefix_break,
@@ -246,6 +251,8 @@ class ContextSnapshot:
                     call["call_id"] = snapshot["call_id"]
                     call["scope"] = snapshot["scope"]
                 snapshot["request_attempts"] = capture.requests.attempts
+                if request := capture.requests.cache_diagnostics():
+                    cache["request"] = request
                 snapshot["model"] = model
                 snapshot["completed_at"] = time.time()
                 cache.update(status=status, call=call)
@@ -271,13 +278,21 @@ class ContextSnapshot:
         """清除内存快照 + 解除布防 + 重置 section 变更基线。"""
         self._armed = False
         self._snapshot = None
-        self._last_section_hashes = {}
-        self._last_msg_hashes = {}
+        self._baselines.clear()
+
+    def release_scope(self, scope: str) -> None:
+        """回收一次性会话的对照基线，已捕获的快照仍可查阅。"""
+        for key in tuple(self._baselines):
+            if key[0] == scope:
+                del self._baselines[key]
 
     def get_status(self) -> Dict[str, Any]:
         """返回当前状态（API 用）。"""
+        from agent.context.cache_stats import cache_usage_tracker
+
         return {
             "armed": self._armed,
+            "provider_cache": cache_usage_tracker.summary(grouped=True),
             "continuous": self._continuous,
             "has_snapshot": self._snapshot is not None,
             "captured_at": self._snapshot.get("captured_at") if self._snapshot else None,
@@ -388,24 +403,6 @@ class ContextSnapshot:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _get_model_context_window() -> int:
-        """获取当前激活模型的上下文窗口大小。"""
-        try:
-            from agent.llm.llm_client import LLMClient
-            from agent.runtime.singleton import require_runtime
-            rt = require_runtime()
-            llm = rt.llm
-            if isinstance(llm, LLMClient):
-                info = LLMClient.get_model_info(llm.config.litellm_model)
-                ctx = info.get("max_input_tokens") or info.get("max_tokens") or 0
-                if not ctx:
-                    ctx = llm.config.context_window or 0
-                return ctx
-        except Exception:
-            log("_get_model_context_window 异常已忽略", "DEBUG")
-        return 0
-
-    @staticmethod
     def _save(snapshot: Dict[str, Any], *, filename: str = "") -> str:
         """保存快照到 JSON 文件，返回文件名。"""
         try:
@@ -450,10 +447,11 @@ class ContextSnapshot:
                 ]
                 prefix_stable: Optional[bool] = None
                 if prefix_flags:
-                    if all(f is False for f in prefix_flags):
-                        prefix_stable = True
-                    elif any(f is True for f in prefix_flags):
+                    broken_layer = (data.get("prefix_break") or {}).get("layer")
+                    if (broken_layer and broken_layer not in tail_layers) or any(f is True for f in prefix_flags):
                         prefix_stable = False
+                    elif all(f is False for f in prefix_flags):
+                        prefix_stable = True
                 result.append({
                     "filename": fname,
                     "call_id": data.get("call_id"),
@@ -464,6 +462,7 @@ class ContextSnapshot:
                     "model": data.get("model", ""),
                     "kind": data.get("kind", ""),
                     "prefix_stable": prefix_stable,
+                    "cache_request": cache.get("request"),
                     "legal_break": data.get("legal_break"),
                     "model_context_window": data.get("model_context_window", 0),
                     "estimated_tokens": data.get("estimated_tokens", 0),
@@ -529,21 +528,16 @@ class ContextSnapshot:
     # 分类
     # ------------------------------------------------------------------
 
+    @staticmethod
     def _categorize(
-            self,
-            messages: List[Dict],
-            family: Tuple[str, str] = ("", ""),
-    ) -> List[Dict[str, Any]]:
-        """按 _layer 标签将消息分类为 sections（含内容哈希与上次快照的变更对比）。
-
-        无标签消息按位置推断：进入工具链区域（出现 tool/带 tool_calls 的
-        assistant）后，未标记的 system 消息（纠正提示/通知等）归入 tool_chain。
-        层标签与变动率元数据来自 context.pipeline 注册中心（单一数据源）。
-        family 为 (scope, kind) 前缀族键：变更对比只与同族的上次快照进行。
-        """
+        messages: list[dict], current: _SnapshotBaseline, previous: _SnapshotBaseline | None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """按层汇总展示，按原始消息次序计算首个分歧，避免分组掩盖交错与删除。"""
         import hashlib
 
-        groups: Dict[str, List[Dict]] = {}
+        groups: dict[str, list[dict]] = {}
+        token_costs: list[int] = []
+        tokens_by_layer: dict[str, int] = {}
         in_chain = False
 
         for msg in messages:
@@ -568,6 +562,10 @@ class ContextSnapshot:
                     layer = "volatile"
 
             content = msg.get("content", "")
+            current.messages.append((layer, message_fingerprint(msg)))
+            tokens = ContextCompressor.estimate_tokens([msg])
+            token_costs.append(tokens)
+            tokens_by_layer[layer] = tokens_by_layer.get(layer, 0) + tokens
             groups.setdefault(layer, []).append({
                 "role": role,
                 "content": content,
@@ -575,43 +573,17 @@ class ContextSnapshot:
                 "tool_calls": msg.get("tool_calls"),
                 "tool_call_id": msg.get("tool_call_id"),
                 "_sensitive_result": msg.get("_sensitive_result") is True,
-                # 在丢弃供应商扩展字段前保留请求级 token 估算，避免 section
-                # 统计漏算 reasoning/media 等模型可见载体。
-                "_token_estimate": ContextCompressor.estimate_tokens([msg]),
             })
 
-        new_hashes: Dict[Tuple[str, str, str], str] = {}
-        new_msg_hashes: Dict[Tuple[str, str, str], List[str]] = {}
-        sections: List[Dict[str, Any]] = []
+        previous_layers = previous.by_layer() if previous is not None else {}
+        current_layers = current.by_layer()
+        sections: list[dict[str, Any]] = []
 
-        def _msg_hash(m: Dict) -> str:
-            payload = json.dumps(
-                {k: m.get(k) for k in ("role", "content", "tool_calls", "tool_call_id")},
-                ensure_ascii=False, sort_keys=True, default=str,
-            )
-            return hashlib.sha1(payload.encode("utf-8", errors="replace")).hexdigest()[:10]
-
-        def _make_section(layer: str, msgs: List[Dict]) -> Dict[str, Any]:
+        def _make_section(layer: str, msgs: list[dict]) -> dict[str, Any]:
             section_chars = sum(m["chars"] for m in msgs)
-            message_token_counts = [
-                int(m["_token_estimate"])
-                if isinstance(m.get("_token_estimate"), int)
-                else ContextCompressor.estimate_tokens([m])
-                for m in msgs
-            ]
-            visible_messages = [
-                {key: value for key, value in message.items() if key != "_token_estimate"}
-                for message in msgs
-            ]
-            digest = hashlib.sha1(
-                "".join(str(m["content"]) for m in msgs).encode("utf-8", errors="replace")
-            ).hexdigest()[:12]
-            key = (family[0], family[1], layer)
-            new_hashes[key] = digest
-            msg_hashes = [_msg_hash(m) for m in msgs]
-            new_msg_hashes[key] = msg_hashes
-            previous = self._last_section_hashes.get(key)
-            prev_msg_hashes = self._last_msg_hashes.get(key)
+            msg_hashes = current_layers[layer]
+            digest = hashlib.sha1("".join(msg_hashes).encode("ascii")).hexdigest()[:12]
+            prev_msg_hashes = previous_layers.get(layer)
             # 逐消息最长公共前缀：前 N 条与上次快照逐字节一致（可命中缓存），
             # 其后为本轮新增/变化；无基线为 None
             if prev_msg_hashes is None:
@@ -628,18 +600,17 @@ class ContextSnapshot:
                 "label": _layer_label(layer),
                 "count": len(msgs),
                 "chars": section_chars,
-                "estimated_tokens": sum(message_token_counts),
-                "_message_token_counts": message_token_counts,
+                "estimated_tokens": tokens_by_layer[layer],
                 "hash": digest,
                 # 与上一次快照对比：None=首次快照无基线，True/False=是否变更
-                "changed": None if previous is None else previous != digest,
+                "changed": None if prev_msg_hashes is None else prev_msg_hashes != msg_hashes,
                 # 区块内静态/动态切分（None=无基线）
                 "stable_count": stable_count,
                 "new_count": None if stable_count is None else len(msgs) - stable_count,
                 # 变动率元数据（注册中心；Web 展示缓存稳定性依据）
                 "volatility": meta.volatility if meta else None,
                 "volatility_label": meta.volatility_label if meta else None,
-                "messages": redact_tool_messages(visible_messages),
+                "messages": redact_tool_messages(msgs),
             }
 
         order = _layer_order()
@@ -652,44 +623,38 @@ class ContextSnapshot:
             if layer not in order:
                 sections.append(_make_section(layer, msgs))
 
-        # 更新该族的基线（重插保序实现 LRU 触达；超容量逐出最久未用的族——
-        # reflect 的一次性 scope 每次委托都是新族，无界累积会缓慢泄漏）
-        _update_baseline(self._last_section_hashes, new_hashes)
-        _update_baseline(self._last_msg_hashes, new_msg_hashes)
-        return sections
+        return sections, ContextSnapshot._compute_prefix_break(current, previous, token_costs)
 
     @staticmethod
-    def _compute_prefix_break(sections: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        """全局前缀断链点：按 wire 顺序首个字节分歧位置。
-
-        层首现（无基线）= 本层全量新增；层收缩（stable==count 但整层 hash
-        变化，如压缩删除尾部）在层末分叉。全部层均无基线（首次快照）返回
-        None；layer=None 表示与上次快照完全一致。
-        """
-        if not sections or all(s.get("stable_count") is None for s in sections):
+    def _compute_prefix_break(
+        current: _SnapshotBaseline, previous: _SnapshotBaseline | None, token_costs: list[int],
+    ) -> dict[str, Any] | None:
+        """按消息顺序比较，不把后续层或工具定义计入连续未变的消息开销。"""
+        if previous is None:
             return None
-        before_tokens = 0
-        for section in sections:
-            stable = section.get("stable_count")
-            message_token_counts = section.get("_message_token_counts")
-            if isinstance(message_token_counts, list):
-                stable_tokens = sum(message_token_counts[:stable or 0])
-            else:
-                stable_tokens = ContextCompressor.estimate_tokens(
-                    section["messages"][:stable or 0]
-                )
-            if stable is None or stable < section["count"] or section.get("changed") is True:
-                return {
-                    "layer": section["layer"],
-                    "label": section["label"],
-                    "index": stable or 0,
-                    "before_tokens": before_tokens + stable_tokens,
-                }
-            before_tokens += section["estimated_tokens"]
-        return {"layer": None, "label": None, "index": None, "before_tokens": before_tokens}
+        shared = 0
+        for (_, digest), (_, old_digest) in zip(current.messages, previous.messages, strict=False):
+            if digest != old_digest:
+                break
+            shared += 1
+        before = sum(token_costs[:shared])
+        if shared == len(current.messages) == len(previous.messages):
+            return {"layer": None, "label": None, "index": None, "before_tokens": before}
+        # 删除末尾或中间整层时，对照上一份快照定位已消失的消息。
+        order = current.messages
+        if shared == len(order) or (
+            len(order) < len(previous.messages)
+            and previous.messages[shared][0] != order[shared][0]
+        ):
+            order = previous.messages
+        layer = order[shared][0]
+        return {
+            "layer": layer, "label": _layer_label(layer),
+            "index": sum(name == layer for name, _ in order[:shared]), "before_tokens": before,
+        }
 
     @staticmethod
-    def _build_cache_block(sections: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def _build_cache_block(sections: list[dict[str, Any]], prefix_break: dict[str, Any] | None) -> dict[str, Any]:
         """构建待完成的观测区块和捕获前的聚合参考，不借用其他调用的用量。
 
         - estimated_cacheable_prefix_tokens：消息级断链点之前的全部 tokens
@@ -698,7 +663,6 @@ class ContextSnapshot:
         - expected_prefix_tokens：CACHEABLE_PREFIX_LAYERS 中消息的估算 tokens；
           不含工具 schema 和供应商适配，不保证真实缓存命中，也不用于推断平台故障。
         """
-        prefix_break = ContextSnapshot._compute_prefix_break(sections)
         if prefix_break is None:
             prefix_tokens: Optional[int] = None
         else:
@@ -723,15 +687,3 @@ class ContextSnapshot:
 
 # 全局单例
 context_snapshot = ContextSnapshot()
-
-
-_BaselineValue = TypeVar("_BaselineValue")
-
-
-def _update_baseline(store: Dict[Tuple[str, str, str], _BaselineValue],
-                     values: Dict[Tuple[str, str, str], _BaselineValue]) -> None:
-    for key, value in values.items():
-        store.pop(key, None)
-        store[key] = value
-    while len(store) > _MAX_DIFF_FAMILIES * 4:
-        store.pop(next(iter(store)))

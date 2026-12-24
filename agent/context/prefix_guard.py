@@ -25,6 +25,8 @@ import time
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.context.message_schema import INTERNAL_MESSAGE_KEYS
+from agent.llm.request_prefix import RequestPrefix
 from core.config import get_config
 from core.log import log
 
@@ -33,6 +35,7 @@ from core.log import log
 # （快照 expected_prefix_tokens 口径），本守卫层是其超集（多 conversation，
 # 用于捕捉历史层被意外改写）。
 _DEFAULT_GUARDED_LAYERS = ("stable", "summary", "conversation")
+_BASE_MESSAGE_KEYS = frozenset(("role", "content", *INTERNAL_MESSAGE_KEYS))
 
 # 合法断裂标记的携带窗口：覆盖折后/压后首轮调用及其失败重试链
 # （退避重试与首轮共享同一冷前缀，低命中同属合法重写代价）
@@ -46,27 +49,18 @@ def _guarded_layers() -> Tuple[str, ...]:
     return layers or _DEFAULT_GUARDED_LAYERS
 
 
-def _msg_fingerprint(msg: Dict) -> str:
-    """单条消息的规范化指纹串（role + 内容 + 工具配对键）。
+def message_fingerprint(msg: dict) -> str:
+    """消息层对照基准，覆盖角色、内容和供应商扩展，排除发送前剥离的内部标记。"""
+    from agent.context.prompt_layers import PromptCacheManager
 
-    content 可能为 str 或 block 列表（视觉图片），统一 json 序列化保证
-    结构变化可被哈希捕捉；extra 字段（_layer 之外的提供商扩展）一并纳入，
-    避免 cache_control 等字段的意外漂移逃过校验。
-    """
     content = msg.get("content")
-    if not isinstance(content, str):
-        try:
-            content = json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
-        except Exception:
-            content = str(content)
-    # _source 为系统注入来源标记（发送前剥离的元数据），不纳入指纹——
-    # 其出现/消失不改变发往 LLM 的字节，不应制造前缀断裂误报
-    extra = {k: v for k, v in msg.items() if k not in ("role", "content", "_layer", "_source")}
+    extra = {k: v for k, v in msg.items() if k not in _BASE_MESSAGE_KEYS}
     try:
-        extra_str = json.dumps(extra, ensure_ascii=False, sort_keys=True, default=str)
-    except Exception:
-        extra_str = str(sorted(extra.items()))
-    return f"{msg.get('role', '')}\x00{content}\x00{extra_str}"
+        data = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
+        fields = json.dumps(extra, ensure_ascii=False, sort_keys=True, default=str) if extra else ""
+    except (TypeError, ValueError):
+        data, fields = str(content), str(extra)
+    return PromptCacheManager.compute_hash(str(msg.get("role", "")), type(content).__name__, data, fields)
 
 
 class PrefixGuard:
@@ -77,12 +71,14 @@ class PrefixGuard:
     """
 
     _MAX_SCOPES = 1024
+    _MAX_REQUEST_PREFIXES = 128
 
     def __init__(self) -> None:
         # (scope, kind) → 上一次调用的前缀层哈希链 [(layer, msg_hash), ...]
         # 按调用用途分键：reply/reflect/compress 各自前缀族独立，
         # 避免主对话与辅助调用交替时跨族误报断裂
         self._chains: OrderedDict[Tuple[str, str], List[Tuple[str, str]]] = OrderedDict()
+        self._requests: OrderedDict[tuple[str, str], RequestPrefix] = OrderedDict()
         # scope → (合法断裂原因, 窗口截止时刻)：折叠与压缩是已知的前缀重写，
         # 登记后下次校验重建基线（不误报断裂），并把原因带给快照记录——
         # 缓存命中率列表借此与"平台波动"（前缀稳定但命中低）准确区分
@@ -94,15 +90,13 @@ class PrefixGuard:
     @staticmethod
     def _build_chain(messages: List[Dict], layers: Tuple[str, ...]) -> List[Tuple[str, str]]:
         """按消息顺序提取守卫层消息的 (layer, hash) 链。"""
-        from agent.context.prompt_layers import PromptCacheManager
         layer_set = set(layers)
         chain: List[Tuple[str, str]] = []
         for msg in messages:
             layer = msg.get("_layer")
             if layer not in layer_set:
                 continue
-            msg_hash = PromptCacheManager.compute_hash(_msg_fingerprint(msg))
-            chain.append((layer, msg_hash))
+            chain.append((layer, message_fingerprint(msg)))
         return chain
 
     def check(self, scope: str, messages: List[Dict], kind: str = "reply") -> Optional[Dict[str, Any]]:
@@ -166,13 +160,28 @@ class PrefixGuard:
 
         return None  # current 是 previous 的纯追加，前缀稳定
 
+    def request_prefix(self, scope: str, kind: str) -> RequestPrefix:
+        """只比较同一会话及用途的真实请求，限制目录签名在内存中的保留数。"""
+        key = (scope, kind)
+        baseline = self._requests.get(key)
+        if baseline is None:
+            baseline = self._requests[key] = RequestPrefix()
+            if len(self._requests) > self._MAX_REQUEST_PREFIXES:
+                self._requests.popitem(last=False)
+        else:
+            self._requests.move_to_end(key)
+        return baseline
+
     def reset(self, scope: Optional[str] = None) -> None:
         """清空基线（scope=None 清全部，否则清该 scope 下所有用途的基线）。
         压缩/折叠/人设切换后可主动重置，避免把已知的整体重写误报为断裂。"""
         if scope is None:
             self._chains.clear()
+            self._requests.clear()
             self._legal_breaks.clear()
         else:
+            for key in [k for k in self._requests if k[0] == scope]:
+                self._requests.pop(key)
             for key in [k for k in self._chains if k[0] == scope]:
                 self._chains.pop(key, None)
             self._legal_breaks.pop(scope, None)

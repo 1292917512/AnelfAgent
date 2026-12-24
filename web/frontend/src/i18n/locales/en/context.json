@@ -76,7 +76,7 @@
     "breakPoint": "prefix break",
     "breakDesc": "~{{tokens}}t before this point are cacheable this round; content after is rewritten",
     "breakBanner": "Prefix break: {{label}} message #{{index}} (0-based) — ~{{tokens}}t cacheable before, rewritten after",
-    "stableAll": "Byte-identical to last capture: prefix fully stable (low hit rate ⇒ provider-side variance)"
+    "stableAll": "No change in captured messages. Tool definitions, routing and the endpoint can still affect reuse."
   },
   "tools": {
     "filter": "Filter tools sent in this request",
@@ -92,7 +92,50 @@
     "callReadTokens": "This Call Cached Tokens",
     "callWrittenTokens": "Cache tokens written",
     "avgHitRate": "Prior {{count}} Reply Calls (avg.)",
-    "stablePrefix": "Reusable Prefix (est.)",
+    "stablePrefix": "Matching message prefix (est.)",
+    "overview": "Last {{count}} model calls",
+    "breakdown": "View by model and phase",
+    "weighted": "Input-weighted hit rate",
+    "priorWeighted": "Prior replies, input-weighted",
+    "average": "Mean hit rate per call",
+    "uncached": "Uncached tokens",
+    "coverage": "Measured / total",
+    "source": "Model and purpose",
+    "ttft": "Median time to first output",
+    "metricNote": "The weighted rate divides total cache reads by total input. Calls without usage or cache fields are excluded from rates and uncached totals. First output includes reasoning and tool arguments. Only timed calls contribute to the median.",
+    "shared": "{{count}} matching tools at the start",
+    "attempts": "{{count}} attempts",
+    "gap": "{{duration}} since last dispatch",
+    "changedFields": "Changed parameters include {{fields}}",
+    "appendNote": "Existing tools kept their order. If the endpoint places tools before messages, appending a tool can still interrupt reuse of the following history.",
+    "kind": {
+      "reply": "Reply",
+      "reflect": "Reflection",
+      "internal": "Internal"
+    },
+    "phase": {
+      "first": "First round",
+      "follow_up": "Follow-up"
+    },
+    "changes": {
+      "initial": "First observation",
+      "stable": "Tool definitions unchanged",
+      "append": "Tools appended",
+      "remove": "Trailing tools removed",
+      "reorder": "Tools reordered",
+      "definition": "Tool definition changed",
+      "membership": "Tool set changed",
+      "unknown": "Tool changes unavailable"
+    },
+    "fields": {
+      "protocol": "protocol",
+      "model": "model",
+      "transport": "transport",
+      "endpoint": "endpoint",
+      "reasoning_effort": "reasoning effort",
+      "tool_choice": "tool choice",
+      "prompt_cache_key": "cache key"
+    },
     "state": {
       "pending": "Awaiting this response",
       "completed": "No usage returned",

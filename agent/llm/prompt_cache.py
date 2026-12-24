@@ -23,6 +23,7 @@ litellm 透传事实（anthropic/chat/transformation.py + prompt_templates/facto
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
 from core.config import get_config, get_config_bool
@@ -38,11 +39,12 @@ _ANCHOR_LAYERS = ("stable",)
 # 历史锚点层（conversation 末尾，无历史时回退 summary；由配置门控）
 _HISTORY_ANCHOR_LAYERS = ("conversation", "summary")
 
-# 理论可命中前缀层（快照分析口径：这些层字节稳定，其 tokens 即预期 cache_read 下限）
+# 消息稳定层只用于窗口估算，无法保证端点实际可读的缓存量。
 CACHEABLE_PREFIX_LAYERS = ("stable", "summary")
 
 # scope 上次请求时间（自适应 TTL 用；进程内状态，单调时钟）
-_scope_last_call: Dict[str, float] = {}
+_MAX_IDLE_SCOPES = 2048
+_scope_last_call: OrderedDict[str, float] = OrderedDict()
 
 # 5m TTL 的视野：闲置超过该值意味着上一轮缓存已过期，本轮必然要重写
 _TTL_5M_HORIZON_SECONDS = 300.0
@@ -53,22 +55,22 @@ def observe_scope_idle(scope: str) -> float:
 
     供自适应 TTL 判定：IM 闲聊间隔经常超过 5m，上一轮 5m 缓存已失效，
     本轮重写时改用 1h TTL 可覆盖后续的慢节奏对话。
-    表容量有上限：超载时先清超过 1 小时的旧条目，仍超载则清空
-    （长闲置 scope 被清只是退回 5m 决策一次，不影响正确性）。
+    容量达到上限时只淘汰最久未请求的会话，保留其他会话的间隔。
     """
     if not scope:
         return 0.0
     import time
     now = time.monotonic()
-    if len(_scope_last_call) >= 2048:
-        stale = [k for k, ts in _scope_last_call.items() if now - ts > 3600]
-        for k in stale:
-            _scope_last_call.pop(k, None)
-        if len(_scope_last_call) >= 2048:
-            _scope_last_call.clear()
-    last = _scope_last_call.get(scope)
+    last = _scope_last_call.pop(scope, None)
     _scope_last_call[scope] = now
+    if len(_scope_last_call) > _MAX_IDLE_SCOPES:
+        _scope_last_call.popitem(last=False)
     return (now - last) if last is not None else 0.0
+
+
+def release_scope_idle(scope: str) -> None:
+    """释放一次性会话的请求时间，避免挤占常驻会话的 TTL 基线。"""
+    _scope_last_call.pop(scope, None)
 
 
 def cache_marker(api_type: str = "", idle_seconds: float = 0.0) -> Dict[str, Any]:

@@ -727,6 +727,9 @@ class LLMManager(BaseEntity):
                 if (previous_failure is not None and candidate is previous_failure[0]
                         and not classify_llm_error(previous_failure[1]).retryable):
                     raise previous_failure[1]
+                observer = request_observer
+                if record_usage and observer is None and isinstance(candidate, LLMClient):
+                    observer = RequestObservation(capture_fields=False)
                 result = await self._chat_candidate(
                     candidate,
                     candidate_messages,
@@ -736,14 +739,14 @@ class LLMManager(BaseEntity):
                     tool_choice=tool_choice,
                     max_retries=max_retries,
                     deadline=deadline,
-                    request_observer=request_observer,
+                    request_observer=observer,
                     timeout=timeout,
                     stream=stream,
                 )
                 if index:
                     info(f"{label} 回退成功", tag="模型")
                 if record_usage:
-                    self._record_internal_usage(result, candidate, purpose)
+                    self._record_internal_usage(result, candidate, purpose, observer)
                 return result
             except LLMNotConfiguredError:
                 raise
@@ -783,19 +786,23 @@ class LLMManager(BaseEntity):
         raise RuntimeError("没有可用的 LLM 候选模型")
 
     @staticmethod
-    def _record_internal_usage(result: ChatResult, client: LLMClient, purpose: str) -> None:
+    def _record_internal_usage(
+        result: ChatResult, client: LLMClient, purpose: str, observer: RequestObservation | None = None,
+    ) -> None:
         """把内部辅助调用的 usage 记入缓存命中统计与 scope 成本账本（fail-open）。
 
         与 ModelInvoker.invoke 的主对话记账同口径；agent.llm 不顶层依赖
         agent.mind（避免循环引用），此处延迟导入。
         """
-        if not result.usage:
-            return
         try:
             from agent.context.cache_stats import cache_usage_tracker
+            protocol = observer.protocol.value if observer and observer.protocol else ""
+            model = result.model or client.config.model
+            if result.usage is None:
+                cache_usage_tracker.record_missing(kind=purpose, model=model, protocol=protocol, ttft_ms=result.ttft_ms)
+                return
             cache_usage_tracker.record(
-                result.usage, kind=purpose,
-                model=result.model or client.config.model,
+                result.usage, kind=purpose, model=model, protocol=protocol, ttft_ms=result.ttft_ms,
             )
             from agent.mind.scope_usage import current_usage_scope, scope_usage_stats
             scope = current_usage_scope()

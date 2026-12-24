@@ -3,7 +3,7 @@
 一次思维会话（reply / reflect）的生命周期：
 1. 进入：绑定对话 scope（工具激活隔离）+ 生成一次性会话令牌（防注入）
 2. 进行：think_loop 多轮 LLM 调用
-3. 退出：消耗一轮工具分组激活周期 + 复位绑定 + 清理动态工具
+3. 退出：常驻会话消耗一轮激活周期，一次性会话释放工具和缓存基线
 
 reply 与 reflect 共用本管理器，避免散落的 bind/reset 样板代码。
 
@@ -47,14 +47,16 @@ def think_session(
         tool_assembly: 当前执行共用的工具装配器
         scope: 对话 scope（工具激活状态按 scope 隔离）
         with_token: 是否生成一次性会话令牌（reflect 等内部会话可关闭）
-        clear_dynamic_tools: 退出时是否清理动态工具（tag 激活 + 动态发现）
+        clear_dynamic_tools: 常驻会话退出时是否按粘性配置清理动态工具
     """
     from agent.channel.context import bind_current_channel, reset_current_channel
     from agent.messages import parse_entity_scope
+    from agent.mind.scope_usage import is_ephemeral_scope
     from agent.mind.tool_activation import tool_activation
     from agent.security.session_token import bind_token, generate_token, reset_token
     from core.conversation_scope import bind_scope, reset_scope
 
+    ephemeral = is_ephemeral_scope(scope)
     scope_token = bind_scope(scope)
     channel_token = bind_current_channel(parse_entity_scope(scope)[1] or None)
     usage_token = current_context_usage.set(None)
@@ -63,18 +65,22 @@ def think_session(
         yield scope
     finally:
         current_context_usage.reset(usage_token)
-        # 会话收尾：消耗一轮激活周期 → 复位绑定 → 清理动态工具
-        tool_activation.consume_round(scope)
+        if not ephemeral:
+            tool_activation.consume_round(scope)
         reset_scope(scope_token)
         if token_ctx is not None:
             reset_token(token_ctx)
         reset_current_channel(channel_token)
-        if not with_token:
+        if ephemeral:
             from agent.context.prefix_guard import prefix_guard
             from agent.context.prompt_layers import prompt_cache_manager
+            from agent.context.snapshot import context_snapshot
+            from agent.llm.prompt_cache import release_scope_idle
 
+            tool_activation.clear_scope(scope)
             prefix_guard.reset(scope)
             prompt_cache_manager.release_scope(scope)
-        if clear_dynamic_tools:
-            # 传入 scope：非主会话（如后台评审 reflect）不清理全局动态工具，避免踩踏
-            tool_assembly.clear_dynamic_tools(scope=scope, force=not with_token)
+            context_snapshot.release_scope(scope)
+            release_scope_idle(scope)
+        if ephemeral or clear_dynamic_tools:
+            tool_assembly.clear_dynamic_tools(scope=scope, force=ephemeral)

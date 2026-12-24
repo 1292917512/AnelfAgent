@@ -21,13 +21,7 @@ class PFCView(Protocol):
 
 
 class ToolContextView(Protocol):
-    """上下文所需的工具目录版本与当前会话激活态。"""
-
-    @property
-    def tools_version(self) -> int: ...
-
-    @property
-    def activation_version(self) -> int: ...
+    """动态执行上下文可读取的工具来源和当前会话激活态。"""
 
     @property
     def tag_activated_tools(self) -> set[str]: ...

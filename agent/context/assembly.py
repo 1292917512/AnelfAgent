@@ -9,8 +9,8 @@
 - 每轮执行上下文（轮次/工具态势/当前空间；跨会话通知独立放在动态区）
 
 模型看到：稳定目录按组汇总工具选填的功能短句，动态工具态势列出本轮可调用的方法。
-Token 影响：每条选填简介增加一个短句，参数随工具发现或激活提供。
-缓存影响：简介随注册表变化更新稳定工具块，分组激活与当前会话不改变简介。
+Token 影响：保留分组名和激活调用，省去每个可沉睡分组重复的操作说明。
+缓存影响：固定规则先于分组目录，开启冻结后新分组追加在目录末尾，激活不改变简介。
 """
 
 from __future__ import annotations
@@ -62,12 +62,16 @@ class _ToolPromptInputs(NamedTuple):
     system_rules: tuple[str, ...]
     memory_rules: str
     codebox_enabled: bool
+    freeze_groups: bool
 
     @classmethod
     def capture(cls) -> _ToolPromptInputs:
+        from core.config import get_config_bool
+
         version, sleep_groups = EntityRegistry.catalog_cache_key()
         rules = tuple(getattr(get_mind_config(), "tool_system_rules", ()))
-        return cls(version, sleep_groups, rules, _memory_rules_text(), _codebox_enabled())
+        freeze = get_config_bool("tool_order_deterministic", True) and get_config_bool("tool_order_frozen", True)
+        return cls(version, sleep_groups, rules, _memory_rules_text(), _codebox_enabled(), freeze)
 
 
 def _tool_activation_sticky() -> bool:
@@ -181,6 +185,7 @@ class ContextAssembly:
         # 插件注册表（名册注入来源）：未注入时不进插件名册，测试构造默认与磁盘隔离
         self._plugin_registry = plugin_registry
         self._tools_cache: tuple[tuple[object, ...], tuple[str, str]] | None = None
+        self._group_order: dict[str, int] = {}
         # 上下文构建管线：默认布局（动态在历史之后）+ legacy 回退布局
         self._pipeline = ContextPipeline(self)
         self._pipeline_legacy = ContextPipeline(self, volatility_overrides=_LEGACY_VOLATILITY)
@@ -205,15 +210,19 @@ class ContextAssembly:
     ) -> str:
         catalog = EntityRegistry.get_entity_catalog()
         if not catalog:
+            self._group_order.clear()
             return ""
 
-        lines = [*inputs.system_rules, "# 工具分组目录"]
+        # 首次沿用注册权重。后续只保留现有分组的位置，文案与计数始终取本次注册表。
+        if inputs.freeze_groups:
+            order = self._group_order
+            catalog = sorted(catalog, key=lambda item: order.get(item["group"], len(order)))
+            self._group_order = {entry["group"]: i for i, entry in enumerate(catalog)}
+        else:
+            self._group_order.clear()
 
-        # 可沉睡分组：目录文案保持静态（不随激活状态变化）——激活状态是
-        # 按 scope 隔离的动态量，嵌进 stable 块会导致文本随 scope/激活波动，
-        # 击穿缓存前缀；当前激活状态由 exec_context 的 [已激活工具分组] 呈现
+        lines = ["# 工具分组目录"]
         sleepable_groups = EntityRegistry.get_sleepable_groups(inputs.sleep_groups)
-
         for entry in catalog:
             group = entry["group"]
             desc = entry.get("description", "")
@@ -224,47 +233,26 @@ class ContextAssembly:
             if sleep_info:
                 lines.append(
                     f"- {group} ({entry['tool_count']}){desc_part} "
-                    f"[可沉睡] {sleep_info['brief']}"
-                    f"（完整工具默认沉睡，需要时调用 activate_tool_group(group=\"{group}\") 激活）"
+                    f"[可沉睡] {sleep_info['brief']} activate_tool_group(group=\"{group}\")"
                 )
             else:
                 lines.append(f"- {group} ({entry['tool_count']}){desc_part}")
 
-        if models_summary:
-            lines.append("")
-            lines.append(models_summary)
-
         media_rules = self._build_media_rules(direct_vision)
-        if media_rules:
-            lines.append("")
-            lines.append("# 多媒体处理")
-            lines.append(media_rules)
-
-        context_reading_rules = self._build_context_reading_rules()
-        if context_reading_rules:
-            lines.append("")
-            lines.append(context_reading_rules)
-
-        # 工具使用指引 + 计划前置 + 记忆铁律（静态引导，归入 stable 层冻结复用）
-        lines.append("")
-        lines.append(TOOL_USAGE_RULES)
-        lines.append("")
-        lines.append(PLAN_USAGE_RULES)
-        if inputs.memory_rules:
-            lines.append("")
-            lines.append(inputs.memory_rules)
-
-        lines.append("")
-        lines.append(PARALLEL_CALL_HINT)
-
-        lines.append("")
-        lines.append(BACKGROUND_TASK_HINT)
-
-        if inputs.codebox_enabled:
-            lines.append("")
-            lines.append(CODE_ORCHESTRATION_RULES)
-
-        return "\n".join(lines)
+        sections = (
+            "\n".join(inputs.system_rules),
+            f"# 多媒体处理\n{media_rules}" if media_rules else "",
+            self._build_context_reading_rules(),
+            TOOL_USAGE_RULES,
+            PLAN_USAGE_RULES,
+            inputs.memory_rules,
+            PARALLEL_CALL_HINT,
+            BACKGROUND_TASK_HINT,
+            CODE_ORCHESTRATION_RULES if inputs.codebox_enabled else "",
+            models_summary,
+            "\n".join(lines),
+        )
+        return "\n\n".join(filter(None, sections))
 
     @staticmethod
     def _build_context_reading_rules() -> str:
@@ -737,6 +725,8 @@ channel_id 和 target_id 取当前请求的频道与会话标签，群聊目标�
             anything: Optional["Everything"] = None,
             budget_hint: str = "",
             cache_hint: str = "",
+            temporary_scope: bool = False,
+            summary_only: bool = False,
     ) -> dict:
         """构建当前轮次的执行状态消息（轮次、耗时、工具态势、频道、历史步骤、待处理消息）。
 
@@ -769,7 +759,7 @@ channel_id 和 target_id 取当前请求的频道与会话标签，群聊目标�
             lines.append(f"[系统提示] {round_info}")
 
             # 剩余轮次警告（动态强度）
-            if remaining is not None:
+            if remaining is not None and not summary_only:
                 if remaining == 1:
                     lines.append(_FINAL_ROUND_WARNING)
                 elif remaining == 2:
@@ -813,13 +803,12 @@ channel_id 和 target_id 取当前请求的频道与会话标签，群聊目标�
             lines.append(cache_hint)
 
         # 沉睡分组激活状态（粘性模式轮数不递减，显示常驻；非粘性剩余最后一轮时提示续期）
-        active_groups = ta.active_groups()
+        active_groups = {} if summary_only else ta.active_groups()
         if active_groups:
-            if _tool_activation_sticky():
-                group_desc = ", ".join(
-                    f"{g}(常驻，deactivate_tool_group 可关闭)" for g in sorted(active_groups)
-                )
-                lines.append(f"[已激活工具分组] {group_desc}")
+            if temporary_scope or _tool_activation_sticky():
+                group_desc = ", ".join(sorted(active_groups))
+                duration = "任务退出自动回收" if temporary_scope else "常驻，deactivate_tool_group 可关闭"
+                lines.append(f"[已激活工具分组] {group_desc}（{duration}）")
             else:
                 group_desc = ", ".join(f"{g}(剩余{r}轮)" for g, r in sorted(active_groups.items()))
                 lines.append(f"[已激活工具分组] {group_desc}")

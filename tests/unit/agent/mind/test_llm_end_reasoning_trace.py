@@ -71,6 +71,55 @@ async def _capture(result: ChatResult) -> dict:
     return seen[-1]
 
 
+async def test_reflection_uses_private_baseline_without_changing_usage_owner(tmp_path, monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from agent.context import snapshot as snapshots
+    from agent.context.prefix_guard import prefix_guard
+    from agent.mind.scope_usage import bind_usage_scope, reset_usage_scope, scope_usage_stats
+    from agent.mind.think_session import think_session
+    from agent.mind.tool_assembly import ToolAssembly
+
+    observer = snapshots.ContextSnapshot()
+    observer.set_continuous(True)
+    monkeypatch.setattr(snapshots, "_SNAPSHOT_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshots, "context_snapshot", observer)
+    record = Mock()
+    monkeypatch.setattr(scope_usage_stats, "record", record)
+    parent, child = "test-parent", "reflect:billing"
+    result = _result("")
+    previous = prefix_guard.request_prefix(parent, "reflect")
+    token = bind_usage_scope(parent)
+    try:
+        with think_session(ToolAssembly(), child, with_token=False):
+            await _invoker(result).invoke([{"role": "user", "content": "test"}], None, purpose="reflect")
+            assert observer.get()["scope"] == child
+            assert observer.get()["model_context_window"] == 128000
+            assert (child, "reflect") in observer._baselines
+            assert (child, "reflect") in prefix_guard._requests
+        record.assert_called_once_with(parent, "reflect", result.usage)
+        assert not observer._baselines
+        assert (child, "reflect") not in prefix_guard._requests
+        assert prefix_guard.request_prefix(parent, "reflect") is previous
+        assert observer.list_records()[-1]["scope"] == child
+    finally:
+        reset_usage_scope(token)
+        prefix_guard.reset(parent)
+
+
+async def test_snapshot_failure_does_not_block_dispatch(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from agent.context.snapshot import context_snapshot
+
+    capture = AsyncMock(side_effect=OSError("snapshot unavailable"))
+    monkeypatch.setattr(context_snapshot, "try_capture", capture)
+    result = _result("")
+    reply = await _invoker(result).invoke([{"role": "user", "content": "test"}], None)
+    assert reply is result
+    capture.assert_awaited_once()
+
+
 class TestReasoningTracePayload:
     @pytest.mark.parametrize("stream", [False, True])
     async def test_snapshot_fingerprints_final_responses_request(self, tmp_path, monkeypatch, stream):
@@ -127,6 +176,9 @@ class TestReasoningTracePayload:
             "tools": [digest(tool) for tool in wire["tools"]], "prompt_cache_key": digest(wire["prompt_cache_key"]),
         }
         assert record["request_attempt_count"] == 1 and record["cache"]["call"]["cache_read_input_tokens"] == 10
+        assert record["cache"]["request"]["protocol"] == "responses"
+        assert record["cache"]["request"]["tool_count"] == 1
+        assert snapshot["cache"]["request"] == record["cache"]["request"]
         for secret in ("credential-for-test", "scope-for-test", "dynamic reminder"):
             assert secret not in json.dumps(attempt)
 

@@ -1,36 +1,38 @@
 """模型用量观测与动态预算、缓存提示。
 
-模型看到：已知预算与最近一次可观测的缓存统计，缺失用量时不沿用旧命中率。
+模型看到：真实用量优先，缺少输入量时按消息和工具签名估算。未报告的缓存统计不作提示。
 Token 影响：沿用短状态提示，无额外模型请求。
 缓存影响：提示位于动态执行区，面向 Web 的用量事件不进入历史前缀。
 """
 
-
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
-
+from agent.context.compressor import ContextCompressor
 from agent.mind.execution.state import ExecutionContext, RoundState
-from core.config import (
-    register_configs_safe,  # noqa: E402
-)
+from core.config import register_configs_safe
 from core.event_bus import event_bus
 from core.log import log
 from core.stream_events import EVENT_CONTEXT_USAGE
 
-if TYPE_CHECKING:
-    from agent.context.compressor import ContextCompressor
+
+def _window_input(ctx: ExecutionContext, state: RoundState, fallback: list[dict] | None = None) -> int:
+    """缺用量时用本次实际组装的消息和原生目录，保留压缩所需的独立用量锚点。"""
+    if fallback is None and state.last_input_tokens > 0:
+        return state.last_input_tokens
+    messages = fallback if fallback is not None else ctx.base_messages + ctx.tool_chain
+    return ContextCompressor.estimate_request_tokens(messages, ctx.active_tools)
 
 
-async def _emit_context_usage(ctx: ExecutionContext, state: RoundState, effort: str | None = None) -> None:
+async def _emit_context_usage(
+    ctx: ExecutionContext, state: RoundState, effort: str | None = None, *, fallback: list[dict] | None = None,
+) -> None:
     """上下文用量快照（usage 锚定：API 真实用量优先；供 webui 状态栏显示）。"""
     mind = ctx.mind
-    compressor: Optional["ContextCompressor"] = getattr(mind, "compressor", None)
+    compressor = getattr(mind, "compressor", None)
     if compressor is None:
         return
     try:
-        _tokens = state.last_input_tokens or compressor.estimate_tokens(
-            ctx.base_messages + ctx.tool_chain)
+        _tokens = _window_input(ctx, state, fallback)
         _threshold = compressor.threshold_tokens()
         _window = mind.model_invoker.get_context_length()
         from agent.mind.think_session import ContextUsage, current_context_usage
@@ -40,6 +42,7 @@ async def _emit_context_usage(ctx: ExecutionContext, state: RoundState, effort: 
             "scope": ctx.current_scope,
             "reasoning_effort": effort,
             "tokens": _tokens,
+            "tokens_estimated": fallback is not None or state.last_input_tokens <= 0,
             "threshold": _threshold,
             "window": _window,
             "percent": round(_tokens / _threshold * 100, 1) if _threshold > 0 else None,
@@ -86,8 +89,7 @@ def _token_budget_hint(ctx: ExecutionContext, state: RoundState) -> str:
         window = mind.model_invoker.get_context_length()
         if threshold <= 0 or window <= 0:
             return ""
-        tokens = state.last_input_tokens or compressor.estimate_tokens(
-            ctx.base_messages + ctx.tool_chain)
+        tokens = _window_input(ctx, state)
         if tokens <= 0:
             return ""
         if tokens / threshold >= _TOKEN_BUDGET_URGENT_RATIO:

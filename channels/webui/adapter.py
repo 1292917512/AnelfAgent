@@ -122,6 +122,7 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
         await self._broadcast_scoped("context_usage", {
             "scope": payload.get("scope", ""),
             "tokens": payload.get("tokens", 0),
+            "tokens_estimated": payload.get("tokens_estimated", False),
             "threshold": payload.get("threshold", 0),
             "window": payload.get("window", 0),
             "percent": payload.get("percent"),

@@ -55,7 +55,7 @@ def current_usage_scope() -> str:
     return usage_scope_var.get()
 
 
-def _is_ephemeral_scope(scope: str) -> bool:
+def is_ephemeral_scope(scope: str) -> bool:
     """一次性 scope（reflect:{uuid} 等）不建独立统计行。
 
     mind.reflect 每次生成一次性 scope 并经 think_session 绑定激活上下文，
@@ -85,7 +85,7 @@ class ScopeUsageStats:
         scope 不建独立行：委托链经 bind_usage_scope 绑定的父 scope 在
         llm_invoker 侧优先解析到此，无归属的一次性调用直接丢弃。
         """
-        if not scope or _is_ephemeral_scope(scope) or usage is None:
+        if not scope or is_ephemeral_scope(scope) or usage is None:
             return
         try:
             entry = self._acc.get(scope)
@@ -118,7 +118,7 @@ class ScopeUsageStats:
 
     def turn(self, scope: str) -> None:
         """一次 REPLY 完成（complete_reply 调用）：turns+1 并调度落盘。"""
-        if not scope or _is_ephemeral_scope(scope):
+        if not scope or is_ephemeral_scope(scope):
             return
         entry = self._acc.get(scope)
         if entry is None:

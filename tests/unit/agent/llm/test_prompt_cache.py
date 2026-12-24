@@ -628,6 +628,14 @@ class TestAdaptiveTTL:
         ConfigManager.set("prompt_cache_anthropic_ttl_auto", False)
         assert cache_marker("anthropic") == {"type": "ephemeral", "ttl": "1h"}
 
+    def test_idle_capacity_keeps_recent_scope(self, monkeypatch) -> None:
+        from agent.llm import prompt_cache
+
+        monkeypatch.setattr(prompt_cache, "_MAX_IDLE_SCOPES", 2)
+        for scope in ("hot", "cold", "hot", "new"):
+            prompt_cache.observe_scope_idle(scope)
+        assert list(prompt_cache._scope_last_call) == ["hot", "new"]
+
     def test_observe_scope_idle_tracks_gap(self) -> None:
         from agent.llm.prompt_cache import _scope_last_call, observe_scope_idle
         assert observe_scope_idle("user_tg:2") == 0.0  # 首次

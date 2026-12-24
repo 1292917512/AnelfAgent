@@ -100,6 +100,9 @@ class FakeToolAssembly:
     def clear_dynamic_tools(self, **kwargs) -> None:
         pass
 
+    def catalog_revision(self, scope: str) -> tuple[object, ...]:
+        return (self.tools_version,)
+
     def record_tool_use(self, name: str) -> None:
         pass
 
@@ -110,8 +113,6 @@ class FakeToolAssembly:
         pass
 
     async def get_active_tool_schemas(self, adapter_key: str = "", scope: str = "") -> list:
-        # think_loop 版本元组含 EntityRegistry.version()：注册表在测试过程中
-        # 被其他用例增删时会触发 active_tools 重建，打桩需提供该方法
         return self.schemas
 
     async def get_reflect_tool_schemas(
@@ -189,7 +190,7 @@ class FakeModelInvoker:
 
     async def invoke(
         self, messages, tools, anything=None, *, tool_choice=None, options=None,
-        stream=False, on_delta=None, purpose="reply", cache_tail_anchor=True,
+        stream=False, on_delta=None, purpose="reply", iteration=None, cache_tail_anchor=True,
         abort_event=None, on_tool_call_ready=None,
     ):
         mind = self._mind

@@ -140,6 +140,7 @@ async def _invoke_llm_round(
             tool_choice="required" if require_tools else None,
             options=options,
             purpose=ctx.mode.value,
+            iteration=state.iteration,
             stream=_streaming_enabled(),
             on_delta=ctx.delta_emitter,
             on_tool_call_ready=on_tool_call_ready,

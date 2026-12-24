@@ -3,13 +3,16 @@
 记录最近若干次 LLM 调用的真实缓存命中/写入 tokens（内存环形缓冲），
 供上下文快照、状态 API 展示真实缓存命中率。
 
-纯内存、零 I/O；usage 解析本身在 response_parsing 完成，此处仅聚合数值。
+模型可见：仅供状态 API 和快照读取，不注入上下文。
+Token 影响：零增量。
+缓存影响：独立保留按调用平均和按归一输入加权的读占比。
 """
 
 from __future__ import annotations
 
 import time
-from collections import deque
+from collections import defaultdict, deque
+from statistics import median
 from typing import Any, Deque, Dict, Optional
 
 from agent.llm.types import UsageInfo
@@ -23,7 +26,7 @@ def cache_usage_record(usage: UsageInfo, *, kind: str, model: str) -> Dict[str, 
         "ts": time.time(),
         "kind": kind,
         "model": model,
-        "unobservable": not usage.cache_observable,
+        "unobservable": not usage.cache_observable or usage.total_input_tokens <= 0,
         "prompt_tokens": usage.prompt_tokens,
         "total_input_tokens": usage.total_input_tokens,
         "cache_read_input_tokens": usage.cache_read_input_tokens,
@@ -36,7 +39,7 @@ class CacheUsageTracker:
     """最近 LLM 调用缓存用量的环形缓冲（全局单例）。
 
     按用途分桶（kind）：主对话（reply）与辅助调用（reflect 评审/心跳分析等）
-    分开统计——辅助调用无共享前缀，命中率为 0 属正常，混入主口径会误报。
+    分开统计，支持同时核对短调用频次、长请求的未缓存输入量及首个输出耗时。
     """
 
     def __init__(self) -> None:
@@ -44,66 +47,72 @@ class CacheUsageTracker:
         # 未返回 usage 的调用次数（区分"供应商不返 usage"与"返了但无缓存数据"）
         self.no_usage_count: int = 0
 
-    def record(self, usage: UsageInfo, *, kind: str = "reply", model: str = "") -> None:
-        """记录一次调用的缓存用量。
+    def record(
+        self, usage: UsageInfo, *, kind: str = "reply", model: str = "",
+        protocol: str = "", phase: str = "", ttft_ms: float | None = None,
+    ) -> None:
+        """一次逻辑调用只记录最终响应，协议取实际发出的最后一次请求。"""
+        sample = cache_usage_record(usage, kind=kind, model=model)
+        sample.update(protocol=protocol, phase=phase, ttft_ms=ttft_ms)
+        self._records.append(sample)
 
-        可观测性由解析层动态判定（usage.cache_observable：流式旁路按原始
-        chunk 的缓存字段存在性识别）：不可观测时前端显示"—"而非谎报 0%
-        （缓存实际仍在服务端生效，仅无法度量）。
-        """
-        self._records.append(cache_usage_record(usage, kind=kind, model=model))
-
-    def record_missing(self, *, kind: str = "reply") -> None:
-        """记录一次未返回 usage 的调用（流式端点/网关可能丢弃 usage）。"""
+    def record_missing(
+        self, *, kind: str = "reply", model: str = "", protocol: str = "", phase: str = "",
+        ttft_ms: float | None = None,
+    ) -> None:
+        """缺用量计入窗口覆盖情况，不参与命中率计算。"""
         self.no_usage_count += 1
+        self._records.append({
+            "kind": kind, "model": model, "protocol": protocol, "phase": phase, "missing": True, "ttft_ms": ttft_ms,
+        })
 
     def last(self, *, kind: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """最近一次调用的缓存用量（可按用途过滤；快照展示用）。"""
-        if kind is None:
-            return self._records[-1] if self._records else None
+        """最近一次调用未返回用量时，不借用上一次数据。"""
         for record in reversed(self._records):
-            if record["kind"] == kind:
-                return record
+            if kind is None or record["kind"] == kind:
+                return None if record.get("missing") else record
         return None
 
-    def summary(self, window: int = 20, *, kind: Optional[str] = None) -> Dict[str, Any]:
-        """最近 window 次调用的聚合统计（kind 指定时只统计该用途）。
-
-        unobservable（流式缺缓存字段）的记录不计入命中率均值——
-        它们无法度量，混入会把真实命中率拉向 0；单独计数展示。
-        """
-        records = list(self._records)
-        if kind is not None:
-            records = [r for r in records if r["kind"] == kind]
-        records = records[-window:]
-        if not records:
-            return {
-                "sample_count": 0,
-                "avg_cache_hit_rate": 0.0,
-                "total_prompt_tokens": 0,
-                "total_cache_read_tokens": 0,
-                "total_cache_creation_tokens": 0,
-                "unobservable_count": 0,
-                "no_usage_count": self.no_usage_count,
-            }
-        unobservable_count = sum(1 for r in records if r.get("unobservable"))
-        measurable = [r for r in records if not r.get("unobservable")]
-        total_prompt = sum(r["prompt_tokens"] for r in measurable)
-        total_read = sum(r["cache_read_input_tokens"] for r in measurable)
-        total_creation = sum(r["cache_creation_input_tokens"] for r in measurable)
-        # 均值按单次命中率算术平均（record 时经 UsageInfo.total_input_tokens
-        # 归一分母并钳到 ≤1.0），而非总 read/总 prompt——两种记账口径
-        # （prompt 含/不含缓存）混窗时总量重算会系统性失真
-        rates = [r["cache_hit_rate"] for r in measurable]
+    @staticmethod
+    def _aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
+        available = [r for r in records if not r.get("missing")]
+        measured = [r for r in available if not r["unobservable"]]
+        total_input = sum(r["total_input_tokens"] for r in measured)
+        total_read = sum(r["cache_read_input_tokens"] for r in measured)
+        timings = [r["ttft_ms"] for r in records if r["ttft_ms"] is not None]
         return {
-            "sample_count": len(records),
-            "avg_cache_hit_rate": round(sum(rates) / len(rates), 4) if rates else 0.0,
-            "total_prompt_tokens": total_prompt,
+            "sample_count": len(available),
+            "observable_count": len(measured),
+            "unobservable_count": len(available) - len(measured),
+            "missing_usage_count": len(records) - len(available),
+            "avg_cache_hit_rate": round(sum(r["cache_hit_rate"] for r in measured) / len(measured), 4) if measured else 0.0,
+            "weighted_cache_hit_rate": round(total_read / total_input, 4) if total_input else None,
+            "total_input_tokens": total_input,
+            "uncached_input_tokens": total_input - total_read,
+            "total_prompt_tokens": sum(r["prompt_tokens"] for r in measured),
             "total_cache_read_tokens": total_read,
-            "total_cache_creation_tokens": total_creation,
-            "unobservable_count": unobservable_count,
-            "no_usage_count": self.no_usage_count,
+            "total_cache_creation_tokens": sum(r["cache_creation_input_tokens"] for r in measured),
+            "median_ttft_ms": round(median(timings), 1) if timings else None,
         }
+
+    def summary(
+        self, window: int = 20, *, kind: str | None = None, grouped: bool = False,
+    ) -> dict[str, Any]:
+        """按用途筛选后截取最近窗口。分组仅按需构建，避免在每个快照中重复。"""
+        records = [r for r in self._records if kind is None or r["kind"] == kind]
+        records = records[-window:] if window > 0 else []
+        result = self._aggregate(records)
+        result["no_usage_count"] = self.no_usage_count
+        if grouped:
+            keys = ("kind", "phase", "model", "protocol")
+            groups: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
+            for record in records:
+                groups[tuple(record[key] for key in keys)].append(record)
+            result["groups"] = [
+                {**dict(zip(keys, group, strict=True)), **self._aggregate(samples)}
+                for group, samples in groups.items()
+            ]
+        return result
 
 
 # 全局单例

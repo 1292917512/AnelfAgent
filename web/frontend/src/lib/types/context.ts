@@ -108,6 +108,12 @@ export interface CacheCallRecord {
 export interface CacheStatsSummary {
   sample_count: number;
   avg_cache_hit_rate: number;
+  weighted_cache_hit_rate?: number | null;
+  observable_count?: number;
+  missing_usage_count?: number;
+  total_input_tokens?: number;
+  uncached_input_tokens?: number;
+  median_ttft_ms?: number | null;
   total_prompt_tokens: number;
   total_cache_read_tokens: number;
   total_cache_creation_tokens: number;
@@ -117,11 +123,33 @@ export interface CacheStatsSummary {
   unobservable_count?: number;
 }
 
+export interface CacheGroup extends Omit<CacheStatsSummary, "no_usage_count"> {
+  kind: string;
+  model: string;
+  protocol: string;
+  phase: string;
+}
+
+/** 实际发送参数相对同会话、同用途上次发送的差异，不含参数原值。 */
+export interface CacheRequest {
+  protocol: string;
+  phase: string;
+  attempts: number;
+  tool_change?: "initial" | "stable" | "append" | "remove" | "reorder" | "definition" | "membership";
+  tool_count?: number;
+  previous_tools?: number;
+  shared_tools?: number;
+  changed_fields?: string[];
+  gap_ms?: number;
+  observation_error?: string;
+}
+
 /** 快照的缓存观测区块 */
 export interface SnapshotCacheInfo {
   /** 缺省表示旧快照未关联响应，不能借用其他调用的用量 */
   status?: "pending" | "completed" | "failed" | "cancelled";
   call?: CacheCallRecord | null;
+  request?: CacheRequest;
   /** 捕获前最近 N 次主对话调用聚合，独立于本次调用 */
   recent: CacheStatsSummary;
   /** 最近 N 次全部调用聚合 */
@@ -159,6 +187,7 @@ export interface ContextSnapshotData {
 
 export interface SnapshotStatus {
   armed: boolean;
+  provider_cache?: CacheStatsSummary & { groups?: CacheGroup[] };
   /** 连续捕获模式（每次 LLM 调用都捕获快照） */
   continuous: boolean;
   has_snapshot: boolean;
@@ -204,6 +233,7 @@ export interface SnapshotResponse {
 }
 
 export interface SnapshotListItem {
+  cache_request?: CacheRequest | null;
   call_id?: string;
   scope?: string;
   cache_status?: SnapshotCacheInfo["status"] | "unlinked";
@@ -235,6 +265,7 @@ export interface SnapshotListItem {
   expected_prefix_tokens?: number | null;
 }
 export interface DiagnosticStep {
+  cache_request?: CacheRequest;
   id: string;
   kind: "model" | "tool" | "context" | "hook" | "delivery";
   name: string;
