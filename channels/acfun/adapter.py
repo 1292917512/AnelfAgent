@@ -7,11 +7,10 @@ AcFun 平台无实时私信推送能力（acfunsdk-ws 的 IM reader 为空桩且
 Model Experience 三行声明：
 1. 模型看到什么：AcFun 互动事件（评论回复/@/点赞/投蕉/系统通知）经 AdapterMessage
    进入会话；直播模式下上下文 provider（volatile 尾部动态区）注入房间实时快照
-   （连接状态/观众数/最近弹幕/礼物），点名弹幕与礼物事件触发思维；工具目录新增
+   （连接状态/观众数/最近弹幕/礼物/视觉源），可自主看画面或听取短时语音。工具目录新增
    acfun_* 组（channel_ops，频道注册时才挂载 schema）。
 2. token 影响：入站消息按正常会话计轮；直播状态块约 200-450 token（随弹幕窗口浮动，
-   live_recent_window 可调，直播模式关闭时零注入）；工具 schema 为增量（约 53 个窄参
-   数工具），频道未启用/未注册时零开销。
+   live_recent_window 可调，直播模式关闭时零注入）。图片与转写仅在观察时产生开销。
 3. 缓存影响：不触碰 stable/summary/conversation 前缀层；直播状态走 provider 层
    （VOL_SESSION+4，历史之后的尾部动态区），一轮滞后的后台快照，符合既有缓存纪律。
 """
@@ -40,6 +39,7 @@ from core.log import log
 from .client import AcfunClient
 from .config import AcfunConfig
 from .context import register_live_context_provider
+from .live.entry import EnterParams
 from .live.manager import LiveSessionManager
 from .poller import NotificationPoller
 from .send import send_channel_text
@@ -68,7 +68,7 @@ class AcfunChannel(AcfunToolsMixin, LiveHotReloadMixin, BaseChannel[AcfunConfig]
     }
     metadata = ChannelMetadata(
         name="AcFun",
-        description="AcFun 弹幕视频网频道（账号密码登录，通知轮询入站，评论/直播弹幕出站）",
+        description="AcFun 弹幕视频网频道（通知、评论、直播弹幕、按需观看与听取直播）",
         version="1.0.0",
         author="AnelfAgent",
         homepage="https://www.acfun.cn",
@@ -86,6 +86,9 @@ class AcfunChannel(AcfunToolsMixin, LiveHotReloadMixin, BaseChannel[AcfunConfig]
 
     def _reload_channel_config(self) -> bool:
         return BaseChannel.reload_config(self)
+
+    def _parse_rooms(self) -> list[str]:
+        return self.live_manager.configured_rooms()
 
     def __init__(self) -> None:
         self.client = AcfunClient()
@@ -135,15 +138,11 @@ class AcfunChannel(AcfunToolsMixin, LiveHotReloadMixin, BaseChannel[AcfunConfig]
         self._self_info = None
         log("AcFun: 频道已停止", tag="通道")
 
-    async def live_enter_params_async(self, uid: str) -> Optional[Dict[str, Any]]:
+    async def live_enter_params_async(self, uid: str) -> EnterParams | None:
         """连接层的进房参数回调（HTTP 调用经线程移出事件循环）。"""
         if not self.client.is_logined:
             return None
-        try:
-            return await self.client.run(self.client.live_enter_params, uid)
-        except Exception as exc:
-            log(f"AcFun直播: 进房参数获取失败 live:{uid}: {exc}", "WARNING", tag="通道")
-            return None
+        return await self.client.run(self.client.live_enter_params, uid)
 
     # ------------------------------------------------------------------
     # 发送
@@ -465,6 +464,8 @@ def build_router() -> Any:
         if channel is None:
             return {"success": False, "error_msg": "频道未注册（请先启用频道）"}
         result = await channel.live_manager.watch(body.uid)
+        if body.uid.strip() not in channel.live_manager.watched:
+            return {"success": False, "error_msg": result, "watched": channel.live_manager.watched}
         channel.persist_live_config(rooms=channel.live_manager.watched)
         return {"success": True, "result": result, "watched": channel.live_manager.watched}
 

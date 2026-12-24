@@ -5,6 +5,7 @@ import { apiErrorMessage } from "@/lib/api";
 import { acfunApi } from "../api";
 import { cn } from "@/lib/utils";
 import type { AcfunLiveRoom } from "../types";
+import { LiveMedia } from "./LiveMedia";
 import {
   Radio, Plus, X, Loader2, Wifi, WifiOff, RefreshCw, CircleOff, Eye, ThumbsUp, Citrus,
 } from "lucide-react";
@@ -70,6 +71,10 @@ function RoomCard({ room }: { room: AcfunLiveRoom }) {
           <span className="flex items-center gap-1"><Citrus size={11} /> {room.banana || "-"}</span>
           <span className="ml-auto">{t("live.danmaku5m", { count: room.danmaku_recent })}</span>
         </div>
+      )}
+
+      {room.media ? <LiveMedia uid={room.uid} media={room.media} /> : room.state === "connected" && (
+        <p className="text-[11px] text-muted">{t("live.visionMissing")}</p>
       )}
 
       {room.recent_danmaku.length > 0 && (
@@ -202,7 +207,7 @@ export default function AcfunLivePanel() {
           {watched.map((uid) => (
             <span key={uid} className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-secondary border border-border text-muted">
               live:{uid}
-              <button onClick={() => removeWatch(uid)} className="hover:text-danger transition-colors">
+              <button aria-label={t("live.removeRoom", { uid })} onClick={() => removeWatch(uid)} className="hover:text-danger transition-colors">
                 <X size={10} />
               </button>
             </span>

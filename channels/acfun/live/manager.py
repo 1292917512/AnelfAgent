@@ -6,12 +6,14 @@
 - 礼物/投蕉/关注/入团 → 完整派发，按 live_gift_trigger_mind 决定是否触发思维
 - 连接状态变更 → 系统消息派发进房间会话（重连耗尽/被踢/违规触发思维，其余仅记录）
 
-模型看到事件发起者与目标主播 UID，动态礼物摘要保留发起者 UID。
-每条增加少量身份文本，无额外模型调用，不改变稳定前缀。
+模型看到事件双方 UID 和可用的直播源标识，按需观察和听取共用已观察的房间。
+Token：每房间增加少量来源文本，不自动拉流或调用模型。
+缓存：仅影响工具结果和动态直播状态，不改变稳定前缀。
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections import deque
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional
@@ -20,6 +22,7 @@ from core.log import log
 
 from . import signals as live_signals
 from .connection import LiveRoomConnection, RoomState
+from .stream import SampleError
 
 if TYPE_CHECKING:
     from channels.acfun.adapter import AcfunChannel
@@ -59,23 +62,16 @@ class LiveSessionManager:
             return "直播模式已是该状态"
         self._mode = enabled
         if enabled:
-            cfg_rooms = self._parse_watch_config()
-            for uid in cfg_rooms:
-                if uid not in self._watched:
-                    self._watched.append(uid)
-            for uid in list(self._watched):
-                await self._connect_room(uid)
+            await self.sync_rooms()
             log(f"AcFun直播: 模式开启，观察 {len(self._rooms)} 个房间", tag="通道")
             return f"直播模式已开启（{len(self._rooms)} 个房间连接中）"
         await self._disconnect_all()
-        self._danmaku.clear()
-        self._gift_feed.clear()
         log("AcFun直播: 模式关闭，已断开全部连接并停止上下文注入", tag="通道")
         return "直播模式已关闭（连接已断开，上下文状态注入已停止）"
 
     async def watch(self, uid: str) -> str:
         uid = str(uid).strip()
-        if not uid.isdigit():
+        if not self._valid_uid(uid):
             return "无效的主播 UID"
         max_rooms = max(int(self._channel.config.live_max_rooms), 1)
         if uid not in self._watched:
@@ -97,14 +93,10 @@ class LiveSessionManager:
 
     async def sync_rooms(self) -> None:
         """按配置 watch 列表 diff 同步连接（新增建连，移除断开）；模式未开时仅同步列表。"""
-        want = self._parse_watch_config()
-        max_rooms = max(int(self._channel.config.live_max_rooms), 1)
-        for uid in want[:max_rooms]:
+        want = self.configured_rooms()
+        previous, self._watched = self._watched, want
+        for uid in previous:
             if uid not in self._watched:
-                self._watched.append(uid)
-        for uid in list(self._watched):
-            if uid not in want:
-                self._watched.remove(uid)
                 await self._disconnect_room(uid)
                 self._danmaku.pop(uid, None)
                 self._gift_feed.pop(uid, None)
@@ -116,9 +108,24 @@ class LiveSessionManager:
     # 房间连接管理
     # ------------------------------------------------------------------
 
-    def _parse_watch_config(self) -> List[str]:
+    @staticmethod
+    def _valid_uid(uid: str) -> bool:
+        return uid.isascii() and uid.isdigit() and len(uid) <= 20 and uid[0] != "0"
+
+    def configured_rooms(self) -> List[str]:
+        """热更和启动按同一顺序去重、限制房间数量。"""
         raw = str(getattr(self._channel.config, "live_watch_rooms", "") or "")
-        return [x.strip() for x in raw.split(",") if x.strip().isdigit()]
+        unique = dict.fromkeys(uid for part in raw.split(",") if self._valid_uid(uid := part.strip()))
+        return list(unique)[:max(int(self._channel.config.live_max_rooms), 1)]
+
+    async def listen(self, uid: str, seconds: int) -> dict[str, Any]:
+        """只允许听取当前已观察的房间，不能指定外部地址。"""
+        conn = self._rooms.get(uid.strip())
+        if not self._mode or conn is None:
+            raise SampleError("请开启直播模式并先观察该主播")
+        if conn.media is None:
+            raise SampleError("该直播间尚无可用音视频流，请查看 acfun_live_status")
+        return await conn.media.listen(seconds)
 
     async def _connect_room(self, uid: str) -> None:
         if uid in self._rooms and self._rooms[uid].running:
@@ -138,12 +145,16 @@ class LiveSessionManager:
 
     async def _disconnect_room(self, uid: str) -> None:
         conn = self._rooms.pop(uid, None)
+        self._gift_names.pop(uid, None)
         if conn is not None:
             await conn.stop()
 
     async def _disconnect_all(self) -> None:
-        for uid in list(self._rooms):
-            await self._disconnect_room(uid)
+        rooms, self._rooms = self._rooms, {}
+        self._gift_names.clear()
+        self._danmaku.clear()
+        self._gift_feed.clear()
+        await asyncio.gather(*(conn.stop() for conn in rooms.values()))
 
     async def stop(self) -> None:
         """频道关停：断开全部（模式状态保留，重启后按配置恢复）。"""
@@ -323,9 +334,10 @@ class LiveSessionManager:
                 "uid": uid,
                 "state": conn.state.value,
                 "detail": conn.state_detail,
-                "title": self._room_title(uid, conn),
-                "user_name": getattr(conn._params, "user_name", ""),  # noqa: SLF001
-                "uptime": (now - stats.connected_since) if stats.connected_since else 0,
+                "title": conn.title,
+                "user_name": conn.user_name,
+                "media": conn.media.snapshot() if conn.media is not None else None,
+                "uptime": (now - stats.connected_since) if conn.state == RoomState.CONNECTED else 0,
                 "watching": stats.watching,
                 "likes": stats.like_total,
                 "banana": stats.banana_total,
@@ -350,10 +362,6 @@ class LiveSessionManager:
             "rooms": rooms,
             "state_events": list(self._state_events)[-5:],
         }
-
-    def _room_title(self, uid: str, conn: LiveRoomConnection) -> str:
-        params = getattr(conn, "_params", None)
-        return getattr(params, "title", "") if params is not None else ""
 
     def _recent_danmaku_count(self, uid: str) -> int:
         buffer = self._danmaku.get(uid)

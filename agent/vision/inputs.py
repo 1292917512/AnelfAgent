@@ -56,6 +56,18 @@ class VisionStream(VisualSource):
         """在取流或编码前可检查此属性，停用、关闭或被替换后为 False。"""
         return get_source(self.key) is self and is_enabled(self.key)
 
+    @property
+    def watching(self) -> bool:
+        """当前实例是否正在被统一监视器轮询。"""
+        from .watcher import get_vision_watcher
+        return self.enabled and get_vision_watcher().watching(self.key)
+
+    @property
+    def revision(self) -> int | None:
+        """最新可预览画面的版本，停用、过期或未采集时为空。"""
+        state = get_vision_buffer().sources.get(self.key) if self.enabled else None
+        return state.revision if state is not None else None
+
     async def push(self, image: bytes, *, captured_at: float | None = None) -> VisionReceipt | None:
         """逐帧等待提交，忙碌或停用时跳过。回执路径为临时预览，归档请保留输入字节。"""
         if self._busy or not self.enabled:

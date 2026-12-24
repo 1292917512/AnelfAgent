@@ -38,8 +38,15 @@ async def publish(samples: AsyncIterable[bytes]) -> None:
   预览与后台读取结束后可释放。交给工具或对话的文件会保留。组件若要归档，应自行保存输入字节。
 - 可传入 `read=async_read_frame`，异步函数无参数，返回图片字节或 `None`。
   仅在主动观察或开启监视时调用，同一流串行读取。纯推送流通过 `vision_look` 回看最新采样。
+  `stream.watching` 表示此实例是否正在被轮询，`stream.revision` 是最近可预览画面的判变版本。
+  组件界面可将版本用于刷新预览，值为 `None` 时不请求图片。读取状态不会启动采样。
   特殊设备可实现 `VisualSource` 并通过 `register_vision_source` 注册，示例见
   [本机屏幕](../entities/screen/__init__.py)。只有本机截屏能产生桌面定位引用。
+- 短时语音可使用 `await transcribe_pcm(pcm, sample_rate=16000)`。参数是单声道 PCM16LE 字节与实际
+  采样率，返回分段转写文本，无语音时返回空串，无可用 ASR 服务时抛出 `ProviderUnavailable`。
+  调用复用现有 ASR 优先级和模型协议，临时 WAV 随调用释放，不执行声纹匹配或音频入库。
+  需要解码时通过 `ffmpeg_bin()` 获取统一配置。按需取帧和短时听取的组合见
+  [AcFun 直播](../channels/acfun/README.md)。
 
 ### 外部推送和观察
 

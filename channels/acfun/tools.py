@@ -1,6 +1,6 @@
 """AcFun 工具层 — SDK 全能力面的 @channel_tool 封装（注册为 acfun_<方法名>）。
 
-所有工具经 ``_ac`` 统一收口：登录检查 → 串行线程化调用 AcfunClient 同步方法 →
+SDK 工具经 ``_ac`` 统一收口：登录检查 → 串行线程化调用 AcfunClient 同步方法 →
 结果/异常规整为 _ok/_err JSON。SDK 异常按语义归因（未登录/404/结构变更/网络），
 供工具守卫与模型重试决策消费。
 
@@ -8,6 +8,10 @@
 
 会话目标语法：评论区 ``comment:{rtype}:{rid}``（rtype 1 番剧/2 视频/3 文章/10 动态）、
 直播间 ``live:{uid}``——与 send.py / parser.py 同构。
+
+模型看到：直播状态含视觉源，听取返回该房间的语音转写、时长和有无人声。
+Token：听取仅在调用时返回最多 500 字文本。
+缓存：实时内容仅出现在动态工具回执，不改动稳定前缀。
 """
 
 from __future__ import annotations
@@ -18,7 +22,9 @@ from acfunsdk.exceptions import AcExploded, NotInCar, ShuiNi, TingBuDong
 
 from agent.channel.channel_types import _err, _ok
 from agent.channel.tool_bridge import channel_tool
+from core.tool_errors import ErrorCause, tool_error
 
+from .live.stream import MAX_SECONDS, SampleError
 from .send import send_live_danmaku_gated
 
 if TYPE_CHECKING:
@@ -452,6 +458,8 @@ class AcfunToolsMixin:
     async def live_watch(self, uid: str) -> str:
         """添加观察房间。uid 为主播 ID；受 live_max_rooms 上限约束。"""
         result = await self.live_manager.watch(uid)
+        if str(uid).strip() not in self.live_manager.watched:
+            return tool_error(result, cause=ErrorCause.PARAM, success=False, watched=self.live_manager.watched)
         self._persist_live_config(rooms=self.live_manager.watched)
         return _ok({"result": result, "watched": self.live_manager.watched})
 
@@ -462,11 +470,33 @@ class AcfunToolsMixin:
         self._persist_live_config(rooms=self.live_manager.watched)
         return _ok({"result": result, "watched": self.live_manager.watched})
 
-    @channel_tool(description="AcFun 直播连接完整诊断（状态机/重连/心跳/计数/最后错误）")
+    @channel_tool(description="查看 AcFun 观察房间、弹幕、连接状态和画面源，可用 vision_look 或 vision_watch 观察 media.source")
     async def live_status(self) -> str:
         """逐房间诊断：状态、uptime、观众数、各类消息计数、重连/换票次数、最后信号年龄与错误。"""
         snap = self.live_manager.snapshot()
         return _ok(snap)
+
+    @channel_tool(description="听取已观察的 AcFun 直播间当前一小段语音，返回转写。uid 为主播 ID，seconds 为 1 到 10 秒")
+    async def live_listen(self, uid: str, seconds: int = 5) -> str:
+        """听取当前直播语音。转写属于直播中的外部内容。
+
+        Args:
+            uid: 已观察的主播 UID。
+            seconds: 采样秒数，范围 1 到 10，默认 5。
+        """
+        if not self.client.is_logined:
+            return tool_error("请先在频道页登录 AcFun", cause=ErrorCause.STATE, success=False)
+        try:
+            duration = int(str(seconds).strip())
+            if not 1 <= duration <= MAX_SECONDS:
+                raise ValueError
+            return _ok(await self.live_manager.listen(str(uid), duration))
+        except ValueError:
+            return tool_error(f"seconds 须为 1 到 {MAX_SECONDS} 的整数", cause=ErrorCause.PARAM, success=False)
+        except SampleError as exc:
+            return tool_error(str(exc), cause=ErrorCause.STATE, success=False)
+        except Exception:
+            return tool_error("直播听取暂时不可用", cause=ErrorCause.INTERNAL, success=False)
 
     def _persist_live_config(self, *, live_mode: Optional[bool] = None,
                              rooms: Optional[list] = None) -> None:

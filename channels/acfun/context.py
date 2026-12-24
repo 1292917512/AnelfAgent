@@ -5,6 +5,10 @@
 fail-open 跳过——直播模式关闭时返回 None，本轮完全不注入；
 注入总开关为频道配置 context_inject（框架 inject_key 门控，关闭即停止采集与注入）。
 内容纯读 LiveSessionManager 内存（零 I/O），计数/相对时间为 volatile 区合法内容。
+
+模型看到：房间状态、可观察的源名及听取入口，不预取画面或转写。
+Token：每房间约增加 12 个 token，工具名只出现一次。
+缓存：仅动态提供者层，稳定前缀不变。
 """
 
 from __future__ import annotations
@@ -54,6 +58,8 @@ def _render_live_status(scope: str = "") -> Optional[str]:
             return None
 
         lines = [f"[AcFun 直播] 模式开启 · {len(rooms)} 个房间"]
+        if any(room.get("media") for room in rooms):
+            lines.append("画面用 vision_look / vision_watch，语音用 acfun_live_listen(uid, seconds)。")
         for room in rooms:
             state = str(room.get("state"))
             detail = str(room.get("detail") or "")
@@ -85,6 +91,9 @@ def _render_live_status(scope: str = "") -> Optional[str]:
                 header += f" 未开播（慢速重探中）: {detail}"
             else:
                 header += f" {state} {detail}".rstrip()
+            media = room.get("media")
+            if media:
+                header += f" 画面={media['source']}" if media["enabled"] else " 画面已停用"
             lines.append(header)
 
             stats = room.get("stats") or {}

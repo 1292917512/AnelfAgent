@@ -29,6 +29,16 @@ export interface AcfunLiveRoomStats {
   last_signal_age?: number | null;
 }
 
+export interface AcfunLiveMedia {
+  source: string;
+  enabled: boolean;
+  watching: boolean;
+  revision: number | null;
+  frame_age: number | null;
+  listen_age: number | null;
+  errors: Partial<Record<"frame" | "listen", string>>;
+}
+
 export interface AcfunLiveRoom {
   uid: string;
   state: "disconnected" | "connecting" | "connected" | "reconnecting" | "closed" | "stopped";
@@ -42,6 +52,7 @@ export interface AcfunLiveRoom {
   danmaku_recent: number;
   recent_danmaku: AcfunLiveDanmakuItem[];
   recent_gifts: string[];
+  media?: AcfunLiveMedia | null;
   stats: AcfunLiveRoomStats;
 }
 

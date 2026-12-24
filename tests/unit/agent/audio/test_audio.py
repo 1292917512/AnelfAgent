@@ -149,6 +149,30 @@ class TestRegistry:
 
 
 class TestService:
+    async def test_component_transcription_uses_asr_and_discards_temporary_wav(self, monkeypatch):
+        import wave
+        from pathlib import Path
+
+        from agent import channel
+        from entities import _sdk
+
+        assert channel.transcribe_pcm is _sdk.transcribe_pcm and channel.ffmpeg_bin is _sdk.ffmpeg_bin
+        with pytest.raises(channel.ProviderUnavailable):
+            await channel.transcribe_pcm(bytes(320))
+        captured = []
+
+        async def inspect(path: str, source_time: str = "") -> list[dict[str, str]]:
+            captured.append(Path(path))
+            with wave.open(path) as audio:
+                assert (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) == (8000, 1, 2)
+            return [{"text": " 第一段"}, {"text": ""}, {"text": "第二段 "}]
+
+        provider = FakeAsr("local", 10)
+        monkeypatch.setattr(provider, "transcribe", inspect)
+        get_audio_registry().register(provider)
+        assert await channel.transcribe_pcm(bytes(320), 8000) == "第一段\n第二段"
+        assert len(captured) == 1 and not captured[0].exists()
+
     async def test_transcribe_via_provider(self):
         get_audio_registry().register(FakeAsr("f", 10))
         segments = await get_audio_service().transcribe("/tmp/a.wav")

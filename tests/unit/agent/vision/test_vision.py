@@ -377,17 +377,22 @@ class TestComponentInput:
         read = AsyncMock(return_value=base64.b64decode(small_frame("WEBP")))
         stream = open_vision_stream("live", mime_type="image/webp", read=read)
         read.assert_not_awaited()
+        assert not stream.watching and stream.revision is None
         result = json.loads(await vision_look(stream.key))
         assert result["_multimodal"] and result["images"][0].endswith(".webp")
+        revision = stream.revision
+        assert revision is not None
         read.assert_awaited_once()
         watcher = get_vision_watcher()
         assert await watcher.start(stream.key) is None
         async with asyncio.timeout(3):
             while watcher.source_status(stream.key)["capture_count"] == 0:
                 await asyncio.sleep(0.01)
+        assert stream.watching and stream.revision == revision
         current = open_vision_stream("live")
         stream.close()
         assert not watcher.watching(stream.key) and not stream.enabled and current.enabled
+        assert not stream.watching and stream.revision is None and current.revision is None
         assert current.key not in get_vision_buffer().sources
 
     async def test_observations_share_one_reader_and_disable_drains_it(self):

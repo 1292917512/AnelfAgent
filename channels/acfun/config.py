@@ -49,7 +49,7 @@ class AcfunConfig(ChannelConfig):
         default=1000, description="单条评论/弹幕最大长度，超出自动分段发送")
     live_mode: bool = Field(
         default=False,
-        description="直播模式（连接观察中的直播间，实时接收弹幕并注入上下文；AI 可经 acfun_live_mode 工具实时开关）")
+        description="直播模式（实时接收观察房间的弹幕，按需看画面或听取短时语音，AI 可经 acfun_live_mode 开关）")
     live_watch_rooms: str = Field(
         default="", description="观察的直播间主播 UID（逗号分隔，直播模式开启时连接）",
         json_schema_extra=_TEXT)

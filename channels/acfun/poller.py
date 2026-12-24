@@ -33,6 +33,7 @@ class NotificationPoller(BaseNotificationPoller):
     async def _handle_loop_error(self, exc: Exception, interval: int) -> Optional[str]:
         if isinstance(exc, NotInCar):
             log("AcFun: 登录态失效，轮询停止", "WARNING", tag="通道")
+            await self._channel.live_manager.stop()
             self._channel.on_login_expired()
             return _STOP
         return None

@@ -1,12 +1,13 @@
 """频道和实体共用的进程内媒体扩展接口。
 
-模型看到：视觉输入走现有源目录、看图工具与动态上下文，媒体提供者走已有能力路由。
-Token：扩展注册不注入工具或提示词，只有实际读取的内容进入结果。
+模型看到：视觉输入走现有源目录与动态上下文，短时语音经 ASR 链返回转写，由组件决定如何呈现。
+Token：注册不注入提示词，只有实际读取的图片和转写文本计入结果。
 缓存：注册信息与实时画面分离，不改动稳定前缀。
 """
 
 from __future__ import annotations
 
+from agent.audio.ffmpeg import ffmpeg_bin
 from agent.capabilities import CapabilityNotSupported, CapabilityProvider, ProviderUnavailable
 from agent.vision.capture import CapturedFrame, frame_cells
 from agent.vision.framework import (
@@ -33,6 +34,7 @@ __all__ = [
     "vision_ingest_frame", "vision_look", "resolve_screen_frame",
     "register_visual_provider", "unregister_visual_provider",
     "register_sound_provider", "unregister_sound_provider",
+    "ffmpeg_bin", "transcribe_pcm",
 ]
 
 
@@ -79,6 +81,27 @@ def open_vision_stream(name: str, *, display_name: str = "", mime_type: str = "i
     component = module.partition(".")[0] if kind != "component" else owner
     return VisionStream(f"{kind}:{component}", name, owner=owner, display_name=display_name,
                         mime_type=mime_type, read=read)
+
+
+async def transcribe_pcm(pcm: bytes, sample_rate: int = 16000) -> str:
+    """经统一 ASR 提供者链转写单声道 PCM16LE 短片段，不写音频库或识别声纹。
+
+    Args:
+        pcm: 有符号 16 位小端单声道采样。
+        sample_rate: 每秒采样数。
+
+    Returns:
+        分段文本，无语音时返回空串。没有可用 ASR 服务时抛出 ProviderUnavailable。
+    """
+    from agent.audio.pcm import temporary_wav
+    from agent.audio.service import AudioNotConfigured, get_audio_service
+
+    async with temporary_wav(pcm, sample_rate) as path:
+        try:
+            segments = await get_audio_service().transcribe(path)
+        except AudioNotConfigured as exc:
+            raise ProviderUnavailable(str(exc)) from exc
+    return "\n".join(text for seg in segments if (text := str(seg.get("text") or "").strip()))
 
 
 async def vision_look(source: str = "screen", *, monitor: int | None = None,

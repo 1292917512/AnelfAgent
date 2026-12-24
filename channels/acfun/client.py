@@ -22,7 +22,10 @@ from typing import Any, Callable, Dict, List, Optional, TypeVar
 from acfunsdk.exceptions import AcExploded, NotInCar, ShuiNi, TingBuDong
 from acfunsdk.source import AcSource
 
+from core.async_helper import finish_owned
 from core.log import log
+
+from .live.entry import EnterParams, fetch_enter_params, ws_credentials
 
 T = TypeVar("T")
 
@@ -45,9 +48,9 @@ class AcfunClient:
     # ------------------------------------------------------------------
 
     async def run(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-        """串行化地把同步 SDK 调用移出事件循环执行。"""
+        """串行执行同步 SDK 调用。取消等待时也须等线程退出，避免共享会话并发读写。"""
         async with self._lock:
-            return await asyncio.to_thread(fn, *args, **kwargs)
+            return await finish_owned(asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs)))
 
     @property
     def is_logined(self) -> bool:
@@ -799,36 +802,11 @@ class AcfunClient:
         """直播 websocket 建连凭据（klink 注册用；纯内存读）。"""
         if not self.is_logined:
             return None
-        tokens = self._acer.tokens or {}
-        ssecurity = tokens.get("ssecurity") or ""
-        token = tokens.get("api_st") or tokens.get("visitor_st") or ""
-        if not ssecurity or not token or not self._acer.did:
-            return None
-        return {
-            "uid": int(self._acer.uid or 0),
-            "did": str(self._acer.did),
-            "ssecurity": str(ssecurity),
-            "token": str(token),
-        }
+        return ws_credentials(self._acer)
 
-    def live_enter_params(self, uid: Any) -> Dict[str, Any]:
-        """直播间进房参数（startPlay 接口）：liveId / 票列表 / enterRoomAttach。"""
-        live_up = self._live_up(uid)
-        live = getattr(live_up, "live", None)
-        result: Dict[str, Any] = {
-            "is_open": False,
-            "title": live_up.title,
-            "user_name": live_up.username,
-        }
-        if live is not None and getattr(live, "is_open", False):
-            result.update({
-                "is_open": True,
-                "live_id": live.liveId,
-                "tickets": list(live.availableTickets or []),
-                "enter_room_attach": live.enterRoomAttach,
-                "is_author": str(uid) == str(self.uid),
-            })
-        return result
+    def live_enter_params(self, uid: str) -> EnterParams:
+        """从同一次 startPlay 获取连接和按需采样参数，仅限直播会话内部使用。"""
+        return fetch_enter_params(self.require_acer(), str(uid))
 
     def live_info(self, uid: Any) -> Dict[str, Any]:
         live_up = self._live_up(uid)

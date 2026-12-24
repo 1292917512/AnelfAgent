@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 from typing import Any, Dict, List
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -410,8 +411,10 @@ class TestPoller:
     async def test_login_expired_notifies_channel(self, data_dir):
         client = FakeClient(logined=False)
         channel = PollerChannel(client)
+        channel.live_manager = SimpleNamespace(stop=AsyncMock())
         poller = NotificationPoller(channel)
         await poller._loop()  # NotInCar → 通知频道并退出循环（不 sleep）
+        channel.live_manager.stop.assert_awaited_once()
         assert channel.login_expired is True
 
 

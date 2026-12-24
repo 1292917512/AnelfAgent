@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import gzip
 import json
@@ -9,15 +10,18 @@ import os
 import time
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from channels.acfun import context as live_context
 from channels.acfun.live import signals as live_signals
 from channels.acfun.live.connection import LiveRoomConnection, RoomState
+from channels.acfun.live.entry import EnterParams
 from channels.acfun.live.manager import LiveSessionManager
 from channels.acfun.live.protocol import (
     ENCRYPTION_SESSION_KEY,
+    DownstreamPayload,
     KlinkCodec,
     PacketHeader,
     ProtocolError,
@@ -353,6 +357,24 @@ def connected_off() -> None:
 
 
 class TestLiveSessionManager:
+    async def test_start_and_reload_apply_unique_room_budget(self):
+        channel = make_manager_channel(live_max_rooms=2, live_watch_rooms="1001,1001,invalid,1002,1003")
+        channel.live_enter_params_async = AsyncMock(return_value=EnterParams())
+        channel.client.live_ws_credentials = Mock()
+        manager = LiveSessionManager(channel)
+        try:
+            await manager.set_mode(True)
+            assert manager.watched == ["1001", "1002"]
+            assert len(manager.snapshot()["rooms"]) == 2
+            channel.config.live_max_rooms = 1
+            channel.config.live_watch_rooms = "1003,1001"
+            await manager.sync_rooms()
+            assert manager.watched == ["1003"]
+            assert [room["uid"] for room in manager.snapshot()["rooms"]] == ["1003"]
+        finally:
+            await manager.stop()
+        assert manager.snapshot()["rooms"] == []
+
     async def test_mode_toggle_without_rooms(self):
         channel = make_manager_channel()
         manager = LiveSessionManager(channel)
@@ -491,9 +513,68 @@ class TestLiveSessionManager:
 
 
 class TestLiveRoomConnection:
+    @pytest.mark.parametrize("suffix", ["", "Ack"])
+    async def test_wait_for_registration_before_entering_room(self, monkeypatch, suffix):
+        from channels.acfun.live import connection
+
+        ws = SimpleNamespace(send_bytes=AsyncMock(), close=AsyncMock(), closed=False)
+        session = SimpleNamespace(ws_connect=AsyncMock(return_value=ws), close=AsyncMock(), closed=False)
+        codec = Mock(has_session=True)
+        codec.register.return_value = b"register"
+        monkeypatch.setattr(connection.aiohttp, "ClientSession", lambda: session)
+        monkeypatch.setattr(connection, "KlinkCodec", lambda **_: codec)
+        conn = LiveRoomConnection(
+            "1001", enter_params_fn=AsyncMock(return_value=EnterParams(live_id="show")),
+            credentials_fn=lambda: {"uid": 1, "did": "", "ssecurity": "", "token": ""},
+            on_event=self._noop_event(), on_state=self._noop_state(),
+        )
+        try:
+            assert await conn._connect_and_enter()
+            ws.send_bytes.assert_awaited_once_with(b"register")
+            register = DownstreamPayload(command="Basic.Register" + suffix, header=PacketHeader(app_id=13),
+                                         payload_data=pb_field_bytes(2, b"fixture") + pb_field_varint(3, 1))
+            assert not await conn._handle_downlink(register, False)
+            assert not await conn._handle_downlink(register, False)
+            assert codec.cs_cmd.call_count == 1 and codec.cs_cmd.call_args.args[0] == "ZtLiveCsEnterRoom"
+            enter = DownstreamPayload(command="Global.ZtLiveInteractive.CsCmd" + suffix,
+                                      payload_data=pb_field_str(1, "ZtLiveCsEnterRoomAck"))
+            assert await conn._handle_downlink(enter, False)
+            assert conn.state == RoomState.CONNECTED and conn._heartbeat_seq == 1
+        finally:
+            await conn._teardown()
+        ws.close.assert_awaited_once()
+        session.close.assert_awaited_once()
+
+    async def test_failed_connection_releases_session_before_backoff(self, monkeypatch):
+        from channels.acfun.live import connection
+
+        retry = asyncio.Event()
+        session = SimpleNamespace(ws_connect=AsyncMock(side_effect=OSError("private address")),
+                                  close=AsyncMock(), closed=False)
+        monkeypatch.setattr(connection.aiohttp, "ClientSession", lambda: session)
+        monkeypatch.setattr(connection, "KlinkCodec", lambda **_: Mock())
+
+        async def state(uid: str, new_state: RoomState, detail: str) -> None:
+            if new_state == RoomState.RECONNECTING:
+                retry.set()
+
+        conn = LiveRoomConnection(
+            "1001", enter_params_fn=AsyncMock(return_value=EnterParams(live_id="show")),
+            credentials_fn=lambda: {"uid": 1, "did": "", "ssecurity": "", "token": ""},
+            on_event=self._noop_event(), on_state=state,
+        )
+        try:
+            conn.start()
+            await asyncio.wait_for(retry.wait(), 2)
+            session.close.assert_awaited_once()
+            assert "private" not in conn.stats.last_error and conn._session is None
+        finally:
+            await conn.stop()
+        assert conn.state == RoomState.STOPPED and not conn.running
+
     async def test_not_live_marks_closed(self):
-        async def enter_params(uid: str) -> Dict[str, Any]:
-            return {"is_open": False, "title": "未开播的标题"}
+        async def enter_params(uid: str) -> EnterParams:
+            return EnterParams(title="未开播的标题")
 
         states: List[tuple] = []
 
@@ -512,8 +593,8 @@ class TestLiveRoomConnection:
         assert "未开播" in states[-1][2]
 
     async def test_missing_credentials_raises(self):
-        async def enter_params(uid: str) -> Dict[str, Any]:
-            return {"is_open": True, "live_id": "lid", "tickets": ["t1"], "enter_room_attach": "a"}
+        async def enter_params(uid: str) -> EnterParams:
+            return EnterParams(live_id="lid", tickets=["t1"], enter_room_attach="a")
 
         conn = LiveRoomConnection(
             "1001", enter_params_fn=enter_params,
@@ -566,6 +647,7 @@ class TestLiveContextProvider:
                     "rooms": [{
                         "uid": "1001", "state": "connected", "detail": "晚间歌回",
                         "title": "晚间歌回", "user_name": "主播酱", "uptime": 750,
+                        "media": {"enabled": True, "source": "channel:acfun:room-1001"},
                         "watching": "1234", "likes": "56000", "banana": "78",
                         "danmaku_recent": 23,
                         "stats": {"danmaku": 100, "reconnects": 1, "last_signal_age": 3.0,
@@ -598,6 +680,7 @@ class TestLiveContextProvider:
         assert "观众≈1234" in text
         assert "acer甲" in text and "唱一首！" in text
         assert "礼物#8001" in text
+        assert "channel:acfun:room-1001" in text and "acfun_live_listen" in text
 
     def test_none_when_mode_off(self, monkeypatch):
         channel = make_manager_channel(live_mode=False)

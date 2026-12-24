@@ -15,15 +15,18 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 import aiohttp
 
+from core.async_helper import finish_owned
 from core.log import log
 
 from . import signals as live_signals
+from .entry import EnterParams
+from .media import LiveMedia
 from .protocol import (
     DownstreamPayload,
     KlinkCodec,
@@ -36,6 +39,7 @@ from .protocol import (
     parse_register_response,
     user_exit_body,
 )
+from .stream import Playback
 
 WS_ENDPOINTS = (
     "wss://klink-newproduct-ws2.kwaizt.com",
@@ -63,18 +67,6 @@ class RoomState(str, Enum):
 
 
 @dataclass
-class EnterParams:
-    """进房参数（startPlay HTTP 接口获得）。"""
-
-    live_id: str = ""
-    tickets: List[str] = field(default_factory=list)
-    enter_room_attach: str = ""
-    is_author: bool = False
-    title: str = ""
-    user_name: str = ""
-
-
-@dataclass
 class RoomStats:
     """连接诊断计数（acfun_live_status 工具与上下文注入的数据源）。"""
 
@@ -95,7 +87,7 @@ class RoomStats:
     banana_total: str = ""
 
 
-EnterParamsFn = Callable[[str], Awaitable[Optional[Dict[str, Any]]]]
+EnterParamsFn = Callable[[str], Awaitable[EnterParams | None]]
 CredentialsFn = Callable[[], Optional[Dict[str, Any]]]
 EventCallback = Callable[[str, "live_signals.LiveEvent"], Awaitable[None]]
 StateCallback = Callable[[str, RoomState, str], Awaitable[None]]
@@ -128,6 +120,7 @@ class LiveRoomConnection:
         self._ws: Optional[Any] = None
         self._codec: Optional[KlinkCodec] = None
         self._params = EnterParams()
+        self.media: LiveMedia | None = None
         self._ticket_index = 0
         self._endpoint_index = 0
         self._heartbeat_interval = _HEARTBEAT_DEFAULT_MS / 1000
@@ -139,6 +132,14 @@ class LiveRoomConnection:
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
+
+    @property
+    def title(self) -> str:
+        return self._params.title
+
+    @property
+    def user_name(self) -> str:
+        return self._params.user_name
 
     @property
     def running(self) -> bool:
@@ -155,43 +156,75 @@ class LiveRoomConnection:
         self._task = None
         if task is not None:
             task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+        await self._close_media()
+        if task is not None:
+            await finish_owned(asyncio.gather(task, return_exceptions=True))
         self._set_state(RoomState.STOPPED, "已停止")
 
     async def refresh_params_now(self) -> None:
         """外部要求立即重连（如 NEW_LIVE_OPENED 后）：标记参数失效，踢醒连接循环。"""
-        self._params = EnterParams()
+        await self._close_media()
         if self._ws is not None and not self._ws.closed:
             await self._safe_ws_close()
+        self._params = EnterParams()
+
+    async def _close_media(self) -> None:
+        media, self.media = self.media, None
+        if media is not None:
+            await finish_owned(asyncio.create_task(media.close()))
+
+    async def _renew_playback(self) -> Playback | None:
+        """签名失效时仅换取同一场直播的播放地址，不覆盖弹幕连接的票据。"""
+        media = self.media
+        params = await self._enter_params_fn(self.uid)
+        if media is None or media is not self.media:
+            return None
+        if params is None or params.live_id != media.live_id:
+            await self._safe_ws_close()
+            return None
+        return params.playback
+
+    async def _bind_media(self, playback: Playback | None) -> None:
+        """同场重连保持视觉监视，换场先撤销旧帧。无画面时弹幕独立工作。"""
+        if playback is None or not self._params.live_id:
+            await self._close_media()
+        elif self.media is not None and self.media.live_id == self._params.live_id:
+            self.media.playback = playback
+        else:
+            await self._close_media()
+            self.media = LiveMedia(self.uid, self._params.live_id, playback, self._renew_playback)
 
     # ------------------------------------------------------------------
     # 主循环
     # ------------------------------------------------------------------
 
     async def _run(self) -> None:
+        try:
+            await self._reconnect_loop()
+        finally:
+            await self._close_media()
+
+    async def _reconnect_loop(self) -> None:
         failures = 0
         while True:
             try:
                 connected = await self._connect_and_enter()
                 if connected:
-                    failures = 0
                     await self._listen()
                 # _listen 正常返回 = 连接断开（主播关播/服务端踢出已处理）
-            except asyncio.CancelledError:
-                await self._teardown()
-                raise
             except Exception as exc:
-                self.stats.last_error = f"{type(exc).__name__}: {exc}"
-                log(f"AcFun直播: 房间 {self.uid} 连接异常: {exc}", "WARNING", tag="通道")
+                self.stats.last_error = f"连接异常（{type(exc).__name__}）"
+                log(f"AcFun直播: 房间 {self.uid} {self.stats.last_error}", "WARNING", tag="通道")
+            finally:
+                await finish_owned(asyncio.create_task(self._teardown()))
 
             if self.state == RoomState.CLOSED:
                 # 主播未开播：慢速重探，不计失败
                 await asyncio.sleep(self._closed_retry)
                 continue
 
+            if self.state == RoomState.CONNECTED:
+                failures = 0
             failures += 1
             self.stats.reconnects += 1
             backoff = min(_BACKOFF_BASE * (2 ** min(failures - 1, 6)), _BACKOFF_CAP)
@@ -200,27 +233,21 @@ class LiveRoomConnection:
             await asyncio.sleep(backoff)
 
     async def _connect_and_enter(self) -> bool:
-        """取进房参数 → 连 ws → 注册 → 进房。返回是否成功进房。"""
+        """取进房参数并发送注册，收到服务端确认后才允许发送房间指令。"""
         self._set_state(RoomState.CONNECTING, "获取进房参数")
-        params = await self._enter_params_fn(self.uid)
-        if not params or not params.get("is_open"):
-            title = str((params or {}).get("title") or "")
-            self._set_state(RoomState.CLOSED, f"主播未开播 {title}".strip())
+        self._params = await self._enter_params_fn(self.uid) or EnterParams()
+        if not self._params.live_id:
+            await self._close_media()
+            self._set_state(RoomState.CLOSED, f"主播未开播 {self.title}".strip())
             await self._notify_state()
             return False
-        self._params = EnterParams(
-            live_id=str(params["live_id"]),
-            tickets=[str(t) for t in params.get("tickets") or []],
-            enter_room_attach=str(params.get("enter_room_attach") or ""),
-            is_author=bool(params.get("is_author")),
-            title=str(params.get("title") or ""),
-            user_name=str(params.get("user_name") or ""),
-        )
         self._ticket_index = 0
 
         credentials = self._credentials_fn()
         if not credentials:
+            await self._close_media()
             raise RuntimeError("AcFun 登录态不可用，无法建立直播连接")
+        await self._bind_media(self._params.playback)
         self._codec = KlinkCodec(
             uid=int(credentials["uid"]),
             did=str(credentials["did"]),
@@ -232,20 +259,14 @@ class LiveRoomConnection:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
         endpoint = WS_ENDPOINTS[self._endpoint_index % len(WS_ENDPOINTS)]
-        self._ws = await self._session.ws_connect(
-            endpoint, origin="https://live.acfun.cn", heartbeat=10.0,
-        )
         self._endpoint_index += 1
+        async with asyncio.timeout(15):
+            self._ws = await self._session.ws_connect(
+                endpoint, origin="https://live.acfun.cn", heartbeat=10.0,
+            )
 
         await self._send(self._codec.register())
-        await self._send(self._codec.client_config_get())
-        await self._send(self._codec.keepalive())
-        await self._send(self._codec.cs_cmd(
-            "ZtLiveCsEnterRoom",
-            enter_room_body(self._params.enter_room_attach, self._params.is_author),
-            self._params.live_id, self._current_ticket,
-        ))
-        self._set_state(RoomState.CONNECTING, "等待进房确认")
+        self._set_state(RoomState.CONNECTING, "等待注册确认")
         return True
 
     async def _listen(self) -> None:
@@ -255,17 +276,22 @@ class LiveRoomConnection:
             raise ConnectionError("直播 websocket 未建立")
         entered = False
         self._last_inbound_at = time.time()
+        enter_deadline = time.monotonic() + 30
         while True:
             in_room = entered and self._codec is not None and self._codec.has_session
-            timeout = self._heartbeat_interval if in_room else 30.0
+            if in_room:
+                await self._send_heartbeat()
+                timeout = max(0.1, self._last_heartbeat_sent_at + self._heartbeat_interval - time.time())
+            else:
+                timeout = enter_deadline - time.monotonic()
+                if timeout <= 0:
+                    raise TimeoutError("直播间进房确认超时")
             try:
-                msg = await ws.receive(timeout=timeout + 1.0)
+                msg = await ws.receive(timeout=timeout)
             except asyncio.TimeoutError:
                 if in_room and self._is_stale():
                     log(f"AcFun直播: 房间 {self.uid} 心跳超时判死，重连", "WARNING", tag="通道")
                     return
-                if in_room:
-                    await self._send_heartbeat()
                 continue
             if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
                 return
@@ -277,14 +303,17 @@ class LiveRoomConnection:
                 continue
             try:
                 down = codec.decode(bytes(msg.data))
-            except ProtocolError as exc:
-                self.stats.last_error = str(exc)
-                log(f"AcFun直播: 房间 {self.uid} 下行帧解析失败: {exc}", "DEBUG", tag="通道")
+            except ProtocolError:
+                if not self._registered:
+                    raise
+                self.stats.last_error = "下行帧解析失败"
+                log(f"AcFun直播: 房间 {self.uid} 下行帧解析失败", "DEBUG", tag="通道")
                 continue
             if down.is_error and down.command != "Push.ZtLiveInteractive.Message":
-                self.stats.last_error = f"{down.command}: {down.error_msg or down.error_code}"
-                log(f"AcFun直播: 房间 {self.uid} 下行错误 {down.command}: "
-                    f"{down.error_msg or down.error_code}", "WARNING", tag="通道")
+                self.stats.last_error = f"下行错误 code={down.error_code}"
+                if not entered:
+                    raise ProtocolError(self.stats.last_error)
+                continue
             entered = await self._handle_downlink(down, entered) or entered
 
     # ------------------------------------------------------------------
@@ -293,13 +322,26 @@ class LiveRoomConnection:
 
     async def _handle_downlink(self, down: DownstreamPayload, entered: bool) -> bool:
         command = down.command
-        if command == "Basic.RegisterAck":
+        if command in ("Basic.Register", "Basic.RegisterAck"):
+            if self._registered:
+                return entered
             sess_key, instance_id = parse_register_response(down.payload_data)
-            if self._codec is not None and down.header is not None:
-                self._codec.adopt_session(sess_key, instance_id, down.header.app_id)
+            if self._codec is None or down.header is None or not sess_key:
+                raise ProtocolError("直播注册回执不完整")
+            self._codec.adopt_session(sess_key, instance_id, down.header.app_id)
             self._registered = True
+            await self._send(self._codec.client_config_get())
+            await self._send(self._codec.keepalive())
+            await self._send(self._codec.cs_cmd(
+                "ZtLiveCsEnterRoom",
+                enter_room_body(self._params.enter_room_attach, self._params.is_author),
+                self._params.live_id, self._current_ticket,
+            ))
+            self._set_state(RoomState.CONNECTING, "等待进房确认")
             return entered
-        if command == "Global.ZtLiveInteractive.CsCmdAck":
+        if not self._registered:
+            return entered
+        if command in ("Global.ZtLiveInteractive.CsCmd", "Global.ZtLiveInteractive.CsCmdAck"):
             return await self._handle_cs_ack(down.payload_data, entered)
         if command == "Push.ZtLiveInteractive.Message":
             if self._codec is not None:
@@ -310,19 +352,18 @@ class LiveRoomConnection:
         return entered
 
     async def _handle_cs_ack(self, payload: bytes, entered: bool) -> bool:
-        ack_type, error_code, error_msg, ack_payload = parse_cs_cmd_ack(payload)
+        ack_type, error_code, _, ack_payload = parse_cs_cmd_ack(payload)
         if ack_type == "ZtLiveCsEnterRoomAck":
             if error_code:
-                log(f"AcFun直播: 房间 {self.uid} 进房失败 code={error_code} {error_msg}",
-                    "WARNING", tag="通道")
-                self.stats.last_error = f"进房失败 code={error_code}"
-                return entered
+                raise ProtocolError(f"进房失败 code={error_code}")
             self._heartbeat_interval = min(
                 max(parse_enter_room_ack(ack_payload) / 1000 or _HEARTBEAT_DEFAULT_MS / 1000,
                     _HEARTBEAT_MIN_MS / 1000),
                 _HEARTBEAT_MAX_MS / 1000,
             )
             self._heartbeat_seq = 0
+            self._last_heartbeat_sent_at = 0.0
+            self.stats.last_error = ""
             self._set_state(RoomState.CONNECTED, self._params.title)
             self.stats.connected_since = time.time()
             await self._notify_state()
@@ -374,6 +415,7 @@ class LiveRoomConnection:
         elif kind == live_signals.EVT_STATUS_CHANGED:
             change = event.extra.get("change")
             if change in ("live_closed", "live_banned"):
+                await self._close_media()
                 await self._event_cb(self.uid, event)
                 self._set_state(RoomState.CLOSED, "主播已下播" if change == "live_closed"
                                 else f"直播被封禁: {event.extra.get('reason', '')}")
@@ -421,7 +463,7 @@ class LiveRoomConnection:
         if self._codec is None:
             return
         now = time.time()
-        if now - self._last_heartbeat_sent_at < self._heartbeat_interval - 1.0:
+        if now - self._last_heartbeat_sent_at < self._heartbeat_interval:
             return
         self._last_heartbeat_sent_at = now
         self._heartbeat_seq += 1
@@ -438,6 +480,13 @@ class LiveRoomConnection:
         await self._ws.send_bytes(frame)
 
     async def _safe_ws_close(self) -> None:
+        try:
+            async with asyncio.timeout(2):
+                await self._leave_room()
+        except TimeoutError:
+            log(f"AcFun直播: 房间 {self.uid} 等待离场确认超时", "DEBUG", tag="通道")
+
+    async def _leave_room(self) -> None:
         if self._ws is not None and not self._ws.closed:
             try:
                 if self._registered and self._codec is not None:
@@ -446,22 +495,24 @@ class LiveRoomConnection:
                         self._params.live_id, self._current_ticket,
                     ))
                     await self._send(self._codec.unregister())
-            except Exception:
-                pass
+            except Exception as exc:
+                log(f"AcFun直播: 发送离场指令失败 {type(exc).__name__}", "DEBUG", tag="通道")
             try:
                 await self._ws.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                log(f"AcFun直播: 关闭直播连接失败 {type(exc).__name__}", "DEBUG", tag="通道")
 
     async def _teardown(self) -> None:
         await self._safe_ws_close()
         if self._session is not None and not self._session.closed:
             try:
                 await self._session.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                log(f"AcFun直播: 关闭直播会话失败 {type(exc).__name__}", "DEBUG", tag="通道")
         self._session = None
         self._ws = None
+        self._registered = False
+        self._codec = None
 
     def _set_state(self, state: RoomState, detail: str = "") -> None:
         self.state = state
