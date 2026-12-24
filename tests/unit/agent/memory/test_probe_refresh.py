@@ -167,8 +167,11 @@ async def test_fallback_facts_are_prepared_without_consuming_concurrent_probe(st
         assert not state.ledger.result_ids
 
     monkeypatch.setattr(hub, "_run", probe)
-    await retriever.recall_split([{"role": "user", "content": "不相关的全新话题需要调查"}],
-        entity_scope="user_qq:1", fire_probe=True)
+    # 同一时钟刻度跨过 512 秒边界，绝对截止时间转回相对时长可能向上舍入。
+    with monkeypatch.context() as clock:
+        clock.setattr(asyncio.get_running_loop(), "time", lambda: 511.7)
+        await retriever.recall_split([{"role": "user", "content": "不相关的全新话题需要调查"}],
+            entity_scope="user_qq:1", fire_probe=True)
     state = hub.state_for("user_qq:1")
     await state.task
     assert seen and {f"mem:{pin_id}", f"mem:{recent_id}"} <= state.prepared.result_ids

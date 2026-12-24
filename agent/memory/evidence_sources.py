@@ -34,6 +34,7 @@ from .store.tokenizer import tokenize_for_query
 if TYPE_CHECKING:
     from .memory_store import MemoryStore
 
+_EVIDENCE_WINDOW = 1.0
 _SUPPORT: dict[str, EntryValue] = {
     "direct": "本条明确对应所问对象和所问动作、结果或属性，直接回答问题。主题短语按寻找相关已发生的具体事件理解。",
     "related": "本条直接记载所求信息，但属于另一对象、时间或范围，只能作为有条件的线索。",
@@ -72,6 +73,12 @@ async def current_sources(store: MemoryStore, snapshots: list[MemorySearchResult
             and hit.content_key() == old.content_key()}
 
 
+def evidence_deadline(now: float, deadline: float | None) -> float:
+    """复核和追证各保留至多一秒，并为后续装配留出时间。"""
+    end = now + _EVIDENCE_WINDOW
+    return min(end, deadline - 0.15) if deadline is not None else end
+
+
 async def judge_evidence(
     query: str, scope: str, records: dict[str, JsonValue], questions: dict[str, Question], deadline: float,
 ) -> JudgmentReport | None:
@@ -84,7 +91,7 @@ async def judge_evidence(
         return None
     state = json.loads(facts)
     engine = get_judgment_engine()
-    remaining = deadline - loop.time()
+    remaining = min(_EVIDENCE_WINDOW, deadline - loop.time())
     if remaining <= 0:
         return None
     if run := current_hook_run.get():
@@ -181,7 +188,7 @@ async def review_sources(store: MemoryStore, query: str, scope: str, results: li
     if not eligible or not pool.keys() - {hit.id for hit in head}:
         return results
     loop = asyncio.get_running_loop()
-    end = min(loop.time() + 1., deadline - .15) if deadline is not None else loop.time() + 1.
+    end = evidence_deadline(loop.time(), deadline)
     if end <= loop.time():
         return results
     try:

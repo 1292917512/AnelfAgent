@@ -20,7 +20,7 @@ from core.sanitizer import sanitize_text
 
 from .event_time import event_day
 from .evidence_routes import EvidenceRoute, compatible_subjects, explicit_pair
-from .evidence_sources import current_sources, judge_evidence, ordinary_source, promote_sources
+from .evidence_sources import current_sources, evidence_deadline, judge_evidence, ordinary_source, promote_sources
 from .evidence_terms import UNCERTAIN, WHY, attribute_terms, named_terms, role_apposition, role_attribute_matches
 from .memory_types import MemorySearchResult
 from .provenance import origins_from
@@ -252,8 +252,7 @@ async def follow_evidence(store: MemoryStore, query: str, scope: str, candidates
         routes = {hit.id: hit for hit in [*extra, *routes.values()]}
     route_pool = list(routes.values())[:4]
     loop = asyncio.get_running_loop()
-    # 把最后的装配时间留给原有材料。
-    end = min(deadline - 0.15, loop.time() + 1.0)
+    end = evidence_deadline(loop.time(), deadline)
     if end <= loop.time():
         return results
     try:

@@ -208,9 +208,9 @@ async def test_existing_pair_precedes_distractors_without_displacing_protected_s
     graph = MemorySearchResult(id="graph:1", source="cognee_graph", snippet="Independent graph", score=.9)
     base = [first, graph, anchor, other, support]
     choice = _select(monkeypatch, "cobalt")
-    # 固定排序场景的可用时间，预算耗尽和取消另行验证。
+    # 固定在截止时间相减会向上舍入的时钟刻度，判断仍须遵守一秒上限。
     loop = asyncio.get_running_loop()
-    with patch.object(loop, "time", return_value=loop.time()):
+    with patch.object(loop, "time", return_value=511.7):
         result = await _run(store, [first, anchor, other], base)
     assert [h.id for h in result] == [anchor.id, graph.id, support.id, first.id, other.id]
     assert result[2].provenance["via_memory"] == anchor.id and not support.provenance.get("via_memory")

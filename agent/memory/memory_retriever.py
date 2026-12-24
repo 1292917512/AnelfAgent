@@ -247,7 +247,7 @@ class MemoryRetriever:
                 try:
                     await deep_probe_hub.collect(
                         scope=entity_scope, plan=plan, store=self._store, conversation=conversation,
-                        timeout=max(0.0, cutoff - loop.time()),
+                        timeout=min(search_window, max(0.0, cutoff - loop.time())),
                     )
                 except Exception as exc:
                     log(f"首轮深探失败: {exc}", "DEBUG", tag="记忆")
