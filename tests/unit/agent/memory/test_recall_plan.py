@@ -98,19 +98,19 @@ async def test_memory_postprocessing_does_not_wait_for_profiles(store, monkeypat
     retriever = _retriever(store)
     _patch_light_llm(monkeypatch, "{}")
     release_profile, processed = asyncio.Event(), asyncio.Event()
-    format_results = retriever._format_unified_results
+    format_results = retriever.format_results
 
     async def profile(scopes, focus):
         await release_profile.wait()
         return [{"content": "当前会话画像"}]
 
-    async def formatted(results, *, scope=""):
-        messages = await format_results(results, scope=scope)
+    async def formatted(results, *, scope="", deadline=None):
+        messages = await format_results(results, scope=scope, deadline=deadline)
         processed.set()
         return messages
 
     monkeypatch.setattr(retriever, "_load_entity_profiles", profile)
-    monkeypatch.setattr(retriever, "_format_unified_results", formatted)
+    monkeypatch.setattr(retriever, "format_results", formatted)
     task = asyncio.create_task(retriever.recall_split(
         [{"role": "user", "content": "航海项目发布地点是哪里"}]))
     try:

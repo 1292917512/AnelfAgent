@@ -35,8 +35,8 @@ async def prewarm_scope_cache(
     # 永久块（真实流程经召回提升进 context 层；预热不跑检索，直接取 pins 组装）
     permanent_text = ""
     if retriever is not None:
-        pinned = await retriever._load_permanent_pins([])
-        pin_msgs = await retriever._format_unified_results(pinned) if pinned else []
+        pinned = await retriever.load_permanent_pins()
+        pin_msgs = await retriever.format_results(pinned) if pinned else []
         permanent_text = str(pin_msgs[0]["content"]) if pin_msgs else ""
 
     layered = await context.preparation.build_layers(

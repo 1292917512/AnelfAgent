@@ -43,6 +43,32 @@ def test_cumulative_budget_only_records_presented_facts():
     assert len(state.rendered) <= 400
 
 
+def test_dialogue_correction_prioritizes_complete_new_facts_without_corrupting_ledgers():
+    hub = DeepProbeHub()
+    state = hub.begin_reply("user_qq:1")
+    state.buffer = RecallBuffer(400)
+    old = [RecallDelta("历史", f"原条件{i}" + "旧" * 81, f"mem:{i}") for i in range(3)]
+    assert hub.publish(state.scope, 0, old) == 3
+    hub.acknowledge(state.scope, old[1].text)
+    base = RecallDelta("首轮", "基础召回尚未装配", "mem:9")
+    hub.prepare_base(state.scope, [base])
+    state.revision += 1
+    fresh = [RecallDelta("补充", f"新条件{i}" + "新" * 87, f"mem:{i + 3}") for i in range(3)]
+    assert hub.publish(state.scope, 0, fresh) == 0
+    assert hub.publish(state.scope, 1, fresh + fresh) == 3
+    assert len(state.rendered) <= 400
+    assert all(fact.text in state.rendered for fact in fresh)
+    assert hub.unseen(state.scope, [*old, base, *fresh]) == [old[0], old[2]]
+    hub.acknowledge_base(state.scope, [])
+    assert hub.unseen(state.scope, [base]) == [base]
+    hub.acknowledge(state.scope, state.rendered)
+    assert state.ledger.result_ids == {"mem:1", "mem:3", "mem:4", "mem:5"}
+    previous = state.rendered
+    state.revision += 1
+    assert not hub.publish(state.scope, 2, [RecallDelta("补充", "长" * 900, "mem:6")])
+    assert state.rendered == previous
+
+
 def test_duplicate_candidates_within_one_batch_are_only_prepared_once():
     hub = DeepProbeHub()
     state = hub.begin_reply("user_qq:1")

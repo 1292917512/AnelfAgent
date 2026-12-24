@@ -549,12 +549,15 @@ class PrefrontalCortex:
             snapshot.discard(scope)
 
     async def pop_analysis_task(self) -> Optional[EntityData]:
-        if not self.pending_analysis.is_empty():
-            group_id, uid, adapter_key = self.pending_analysis.popleft()
-            key = self._analysis_task_keys.pop((group_id, uid, adapter_key), "")
-            self._persist_remove(key)
-            return await self.everything_data.get_anything(group_id, uid, adapter_key)
-        return None
+        """身份加载成功后再确认待办，读取失败保留原持久化键。"""
+        if self.pending_analysis.is_empty():
+            return None
+        with self.pending_analysis.claim_left() as entry:
+            entity = await self.everything_data.get_anything(*entry)
+            if entity is None:
+                raise LookupError("画像分析实体尚不可用")
+        self._persist_remove(self._analysis_task_keys.pop(entry, ""))
+        return entity
 
     # ==================================================================
     # 通用任务队列

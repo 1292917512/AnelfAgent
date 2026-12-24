@@ -271,7 +271,7 @@ class TestAttributionRendering:
             memory_type=MemoryType.SEMANTIC.value,
             tags=["user:qq:123"], timestamp=time.time(),
         )]
-        msgs = await r._format_unified_results(results)
+        msgs = await r.format_results(results)
         assert len(msgs) == 1
         content = msgs[0]["content"]
         assert "[uid:123]" in content and "喜欢摇滚乐" in content

@@ -68,8 +68,8 @@ class _FileCache:
 
 def _fake_mind(pins_text: str = "") -> SN:
     retriever = SN(
-        _load_permanent_pins=AsyncMock(return_value=[{"id": 1}] if pins_text else []),
-        _format_unified_results=AsyncMock(
+        load_permanent_pins=AsyncMock(return_value=[{"id": 1}] if pins_text else []),
+        format_results=AsyncMock(
             return_value=[{"role": "system", "content": pins_text}] if pins_text else []
         ),
     )
@@ -426,6 +426,31 @@ async def test_context_reads_overlap_and_skills_only_wait_for_plan(monkeypatch, 
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("stalled", ["summary", "pins"])
+async def test_lean_recall_bounds_slow_reader_and_preserves_other_material(stalled, monkeypatch):
+    mind = _fake_mind("固定规则")
+    inputs = mind.recollection
+    closed = asyncio.Event()
+
+    async def slow(*args):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(recall_inputs, "recall_timeout_seconds", lambda **kwargs: .05)
+    monkeypatch.setattr(recall_inputs, "extract_scopes_from_anything", lambda *args: [])
+    inputs.conversation_data = SN(get_conversation_summary=AsyncMock(return_value={"summary": "历史摘要"}))
+    if stalled == "pins":
+        inputs.retriever.load_permanent_pins = slow
+    else:
+        inputs.conversation_data.get_conversation_summary = slow
+    result = await asyncio.wait_for(inputs.collect([], SN(), scope="", adapter="", lean=True), 3)
+    assert closed.is_set()
+    assert ("固定规则" in str(result.memories)) == (stalled == "summary")
+    assert ("历史摘要" in str(result.summary)) == (stalled == "pins")
 
 
 async def test_optional_relation_timeout_preserves_completed_local_evidence(monkeypatch) -> None:

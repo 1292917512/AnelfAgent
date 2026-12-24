@@ -1,7 +1,8 @@
 """补充回忆的有界渲染，按消费会话去重并保留来源标签。
 
-模型可见：分节事实沿用记忆归属标签，超预算时提示主动 recall。
-Token 影响：整轮共享字符预算；缓存影响：未追加时输出字节不变。
+模型可见：新对话确认的相关事实在预算紧张时优先呈现，超预算提示主动 recall。
+Token 影响：新旧事实共享原有字符预算。
+缓存影响：只更新动态尾部，能追加时保留原有顺序。
 """
 
 from collections.abc import Callable
@@ -29,7 +30,7 @@ class RecallDelta:
 
 
 class RecallBuffer:
-    """按到达顺序追加事实，预算耗尽后保留已呈现的内容。"""
+    """追加补充事实，并按需为最新用户输入腾出位置。"""
 
     def __init__(self, max_chars: int) -> None:
         self.max_chars = max(400, max_chars)
@@ -38,7 +39,7 @@ class RecallBuffer:
         self._overflow = False
         self.facts: list[RecallDelta] = []
 
-    def append(self, delta: RecallDelta) -> bool:
+    def append(self, delta: RecallDelta, *, allow_excerpt: bool = True) -> bool:
         """接纳完整事实；首条过长时保留有界摘录，未呈现的条目不入账。"""
         text = sanitize_for_context(delta.text).strip()
         if not text:
@@ -48,13 +49,28 @@ class RecallBuffer:
         remaining = self.max_chars - len(_HEADER) - len(self._body) - len(prefix) - len(_OVERFLOW)
         if len(text) > remaining:
             self._overflow = True
-            if self._body or remaining < 80:
+            if not allow_excerpt or self._body or remaining < 80:
                 return False
             text = text[:remaining - 1] + "…"
         self._body += prefix + text
         self._section = delta.section
         self.facts.append(replace(delta, text=text))
         return True
+
+    def extend(self, incoming: list[RecallDelta], *, prioritize: bool) -> tuple["RecallBuffer", int]:
+        """正常追加。新一轮证据放不下时，优先完整新事实，再按原顺序回填旧事实。"""
+        previous = len(self.facts)
+        added = sum(self.append(delta) for delta in incoming)
+        if not prioritize or not previous or added == len(incoming):
+            return self, added
+        updated = RecallBuffer(self.max_chars)
+        accepted = sum(updated.append(delta, allow_excerpt=False) for delta in incoming)
+        if not accepted:
+            return self, added
+        for delta in self.facts[:previous]:
+            updated.append(delta)
+        updated._overflow |= self._overflow
+        return updated, accepted
 
     def render(self) -> str:
         """返回整个轮次的补充记忆；空缓冲不产生注入。"""

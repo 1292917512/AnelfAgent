@@ -1,14 +1,15 @@
 """低延迟召回：精确标签和本地混合检索，不调用规划模型或远端图谱。
 
-模型可见：沿用统一记忆格式与归属标签；固定记忆始终保留。
-Token 影响：结果复用 top_k 与记忆预算；缓存前缀不变。
+模型可见：统一标注记忆归属，慢查询不遮蔽已取得的画像、标签命中或永久记忆。
+Token 影响：复用已有 top_k 与记忆预算，合并相同出处。
+缓存影响：置顶内容按固定顺序装配，不随本轮命中更换。
 """
 
 from __future__ import annotations
 
 import asyncio
 from datetime import date
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from agent.judgment.evidence import latest_user_text
 from core.log import log
@@ -35,7 +36,11 @@ async def search_local(retriever: MemoryRetriever, query: str, *,
     """有界向量等待后执行本地混合检索，精确标签同时约束全文与向量结果。"""
     k, min_score = retriever.recall_limits()
     loop = asyncio.get_running_loop()
-    vector_deadline = min(deadline, loop.time() + 2) if deadline is not None else loop.time() + 2
+    now = loop.time()
+    if deadline is not None and now >= deadline:
+        return []
+    # 短预算下也保留无向量的本地全文检索机会。
+    vector_deadline = min(now + 2, now + (deadline - now) * 0.8) if deadline is not None else now + 2
     vector = None
     try:
         if loop.time() < vector_deadline:
@@ -45,19 +50,20 @@ async def search_local(retriever: MemoryRetriever, query: str, *,
     except Exception as exc:
         log(f"快速召回向量不可用，采用本地文本检索: {type(exc).__name__}", "DEBUG", tag="记忆")
         vector = None
-    hits = await retriever._store.search_unified(
-        query=query, query_vec=vector, query_tags=list(tags) or None,
-        require_tags=list(tags) or None, limit=k, min_score=min_score,
-        exclude_note_dirs=reference_note_dirs(),
-        evidence_candidates=evidence_candidates,
-        auto_recall=auto_recall or AutoRecall(),
+    hits = await read_supplement(
+        retriever._store.search_unified(
+            query=query, query_vec=vector, query_tags=list(tags) or None,
+            require_tags=list(tags) or None, limit=k, min_score=min_score,
+            exclude_note_dirs=reference_note_dirs(),
+            evidence_candidates=evidence_candidates,
+            auto_recall=auto_recall or AutoRecall(),
+        ),
+        deadline, [], "本地混合检索",
     )
     if window and not tags and (deadline is None or loop.time() < deadline):
-        try:
-            async with asyncio.timeout_at(deadline):
-                return await include_calendar_sources(retriever._store, window, query, hits, k, vector)
-        except TimeoutError:
-            pass
+        return await read_supplement(
+            include_calendar_sources(retriever._store, window, query, hits, k, vector), deadline, hits, "日历补查",
+        )
     return hits
 
 
@@ -81,7 +87,7 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
         )
 
     async def load_tags() -> None:
-        entries = await store.search_by_tags(list(policy.tags), limit=k)
+        entries = await read_supplement(store.search_by_tags(list(policy.tags), limit=k), deadline, [], "精确标签")
         tagged.extend(MemorySearchResult.from_entry(entry, 1) for entry in entries)
 
     async def search() -> None:
@@ -97,13 +103,13 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
             found.extend(hits)
 
     async with asyncio.TaskGroup() as tasks:
+        pins = tasks.create_task(read_supplement(retriever.load_permanent_pins(), deadline, [], "永久记忆"))
         if policy.level != "off":
             tasks.create_task(load_tags() if policy.tags else load_profiles())
             if policy.level == "fast":
                 tasks.create_task(search())
     results = list({item.id: item for item in [*tagged, *found]}.values())[:k]
-    pins = await retriever._load_permanent_pins(results)
-    messages: list[dict[str, Any]] = await retriever._format_unified_results([*pins, *results], scope=scope)
+    messages = await retriever.format_results([*pins.result(), *results], scope=scope, deadline=deadline)
     if window:
         messages.append({"role": "system", "content": calendar_guide(focus, message)})
     elif found and not lookup_focus(scope) and (guide := interval_guide(focus)):

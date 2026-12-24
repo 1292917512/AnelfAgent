@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Deque, Generic, TypeVar
 
 T = TypeVar("T")
@@ -19,6 +21,18 @@ class UniqueQueue(Generic[T]):
         if item not in self.seen:
             self.seen.add(item)
             self.queue.append(item)
+
+    @contextmanager
+    def claim_left(self) -> Iterator[T]:
+        """领取期间保持去重，正常退出才消费，异常或取消时放回队尾。"""
+        item = self.queue.popleft()
+        try:
+            yield item
+        except BaseException:
+            self.queue.append(item)
+            raise
+        else:
+            self.seen.remove(item)
 
     def popleft(self) -> T:
         if not self.queue:

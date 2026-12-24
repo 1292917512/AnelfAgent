@@ -17,7 +17,7 @@ def _result(rid: str, source: str, snippet: str, score: float = 0.9) -> MemorySe
 
 async def _format(results: list[MemorySearchResult]) -> list[dict]:
     # store/embedder 不参与无标签结果的格式化，传 None 即可
-    return await MemoryRetriever(None, None)._format_unified_results(results)  # type: ignore[arg-type]
+    return await MemoryRetriever(None, None).format_results(results)  # type: ignore[arg-type]
 
 
 class TestCrossSourceDedup:

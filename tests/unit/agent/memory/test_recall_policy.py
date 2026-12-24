@@ -1,10 +1,12 @@
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from agent.memory.memory_types import MemoryEntry, MemoryType
+from agent.memory.memory_retriever import MemoryRetriever
+from agent.memory.memory_types import MemoryEntry, MemorySearchResult, MemoryType
 from agent.memory.probe import deep_probe_hub
 from agent.memory.recall_fast import recall_local
 from agent.memory.recall_policy import (
@@ -300,13 +302,113 @@ async def test_concurrent_turns_isolate_overrides_and_cancel_probe():
     await asyncio.gather(first(), second())
 
 
+@pytest.mark.parametrize("stalled", ["search_unified", "search_by_tags", "list_recent", "get_nodes_by_keys"])
+async def test_local_timeout_preserves_sibling_evidence(stalled, monkeypatch):
+    """将实际进入慢分支的计时器提前到期，不依赖 CI 的调度精度。"""
+    pin = MemoryEntry(id=1, memory_type=MemoryType.PERMANENT, content="固定纪律", tags=["user:qq:1"])
+    tagged = MemoryEntry(id=2, memory_type=MemoryType.SEMANTIC, content="标签事实", tags=["project:test"])
+    hit = MemorySearchResult(id="mem:3", score=1, snippet="混合搜索事实")
+    graph = SimpleNamespace(get_nodes_by_keys=AsyncMock(return_value={}))
+    store = SimpleNamespace(graph=graph, list_recent=AsyncMock(return_value=[pin]),
+                            search_by_tags=AsyncMock(return_value=[tagged]), search_unified=AsyncMock(return_value=[hit]))
+    retriever = MemoryRetriever(store, SimpleNamespace(embed_query=AsyncMock(return_value=None)))
+    loop = asyncio.get_running_loop()
+    cutoff = loop.time() + 60
+    timer = asyncio.timeout_at
+    guards = {}
+
+    def instrument(when):
+        guards[asyncio.current_task()] = guard = timer(when)
+        return guard
+
+    cancelled = asyncio.Event()
+
+    async def slow(*args, **kwargs):
+        guard = guards[asyncio.current_task()]
+        assert guard.when() == cutoff
+        guard.reschedule(loop.time())
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(asyncio, "timeout_at", instrument)
+    monkeypatch.setattr(graph if stalled == "get_nodes_by_keys" else store, stalled, slow)
+    _, messages = await asyncio.wait_for(recall_local(
+        retriever, [{"role": "user", "content": "查一下这个项目之前的设计记录"}], scope="", related_scopes=[],
+        policy=RecallPolicy(level="fast", tags=("project:test",)), deadline=cutoff,
+    ), 3)
+    assert cancelled.is_set()
+    assert ("固定纪律" in str(messages)) == (stalled != "list_recent")
+    assert ("混合搜索事实" in str(messages)) == (stalled != "search_unified")
+    assert ("标签事实" in str(messages)) == (stalled != "search_by_tags")
+
+
+@pytest.mark.parametrize("failed", ["search_by_tags", "search_unified"])
+async def test_local_storage_error_keeps_the_other_lookup(failed):
+    async def unavailable(*args, **kwargs):
+        if failed == "search_by_tags":
+            raise sqlite3.OperationalError("database is locked")
+        raise OSError("file unavailable")
+
+    tagged = MemoryEntry(id=2, memory_type=MemoryType.SEMANTIC, content="标签事实", tags=["project:test"])
+    hit = MemorySearchResult(id="mem:3", score=1, snippet="混合搜索事实")
+    store = SimpleNamespace(graph=None, list_recent=AsyncMock(return_value=[]),
+                            search_by_tags=AsyncMock(return_value=[tagged]), search_unified=AsyncMock(return_value=[hit]))
+    setattr(store, failed, unavailable)
+    retriever = MemoryRetriever(store, SimpleNamespace(embed_query=AsyncMock(return_value=None)))
+    _, messages = await recall_local(
+        retriever, [{"role": "user", "content": "之前的设计记录"}], scope="", related_scopes=[],
+        policy=RecallPolicy(level="fast", tags=("project:test",)),
+    )
+    assert ("标签事实" in str(messages)) == (failed != "search_by_tags")
+    assert ("混合搜索事实" in str(messages)) == (failed != "search_unified")
+
+
+@pytest.mark.parametrize("error", [TimeoutError, sqlite3.OperationalError, OSError])
+async def test_unverified_capture_never_enters_recall_or_followup(monkeypatch, error):
+    from agent.memory import provenance
+    from agent.messages import build_entity_scope
+
+    store = SimpleNamespace(has_exclusions=True, cancelled_sources=AsyncMock(side_effect=error))
+    monkeypatch.setattr(provenance, "sessions_port", SimpleNamespace(bound=True, get=lambda: store))
+    origin = provenance.capture_origin(build_entity_scope("user", "qq", "1"), [{"id": 17}])
+    auto = MemorySearchResult(id="mem:1", score=1, snippet="自动记录", memory_type="semantic",
+                              version=1, provenance={"recorded_by": "auto_capture", **origin})
+    manual = MemorySearchResult(id="mem:2", score=1, snippet="独立事实")
+    evidence = [manual, auto]
+    hits = await provenance.visible_captures([auto, manual], evidence=evidence)
+    assert hits == evidence == [manual]
+
+
+async def test_pinned_prefix_is_stable_when_same_rule_is_retrieved(store, monkeypatch):
+    retriever = MemoryRetriever(store, SimpleNamespace(embed_query=AsyncMock(return_value=None)))
+    for text in ("旧规则", "当前规则"):
+        await store.add(MemoryEntry(memory_type=MemoryType.PERMANENT, content=text, tags=["type:permanent"]))
+    from core.config import ConfigManager
+    ConfigManager.set("memory_recall_permanent_pin", 1)
+    pin, = await retriever.load_permanent_pins()
+    assert pin.snippet == "当前规则"
+    expected = await retriever.format_results([pin])
+    result = pin.model_copy(update={"provenance": {}})
+    search = AsyncMock(side_effect=[[], [result]])
+    monkeypatch.setattr(store, "search_unified", search)
+    for _ in range(2):
+        _, messages = await recall_local(
+            retriever, [{"role": "user", "content": "查一下刚才提到的记录"}], scope="", related_scopes=[],
+            policy=RecallPolicy(level="fast"),
+        )
+        assert messages == expected
+    assert search.await_count == 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("level", ["off", "tags"])
 async def test_low_latency_modes_never_use_embedding_or_planner(level):
     store = SimpleNamespace(search_by_tags=AsyncMock(return_value=[MemoryEntry(id=42, memory_type=MemoryType.SEMANTIC, content="fact", tags=["project:test"])]), search_unified=AsyncMock())
     retriever = SimpleNamespace(_store=store, recall_limits=lambda: (5, .1),
-        _load_entity_profiles=AsyncMock(return_value=[]), _load_permanent_pins=AsyncMock(return_value=[]),
-        _format_unified_results=AsyncMock(return_value=[]), _embedder=SimpleNamespace(embed_query=AsyncMock()),
+        _load_entity_profiles=AsyncMock(return_value=[]), load_permanent_pins=AsyncMock(return_value=[]),
+        format_results=AsyncMock(return_value=[]), _embedder=SimpleNamespace(embed_query=AsyncMock()),
         plan_retrieval=AsyncMock())
     policy = RecallPolicy(level=level, tags=("project:test",) if level == "tags" else ())
     await recall_local(retriever, [], scope="user_qq:1", related_scopes=[], policy=policy)
@@ -315,7 +417,7 @@ async def test_low_latency_modes_never_use_embedding_or_planner(level):
     store.search_unified.assert_not_awaited()
     if level == "tags":
         store.search_by_tags.assert_awaited_once_with(["project:test"], limit=5)
-        result = retriever._format_unified_results.call_args.args[0][0]
+        result = retriever.format_results.call_args.args[0][0]
         assert result.id == "mem:42" and result.tags == ["project:test"]
     else:
         store.search_by_tags.assert_not_awaited()

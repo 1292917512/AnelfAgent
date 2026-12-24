@@ -91,7 +91,7 @@ class TestPermanentPinBlockInvariant:
             _result("mem:2", "上周五去看了演唱会", tags=["type:event"]),
             _result("file:1", "便签内容", source="file"),
         ]
-        messages = await retriever._format_unified_results(results)
+        messages = await retriever.format_results(results)
         pin_msgs = [m for m in messages if m["content"].startswith("[系统注入·永久记忆]")]
         assert len(pin_msgs) == 1, "永久记忆块必须且只能是一条独立消息"
         # pin 块不混入召回/检索内容；召回块不混入 pin 内容
@@ -104,13 +104,13 @@ class TestPermanentPinBlockInvariant:
     async def test_pin_block_byte_stable_across_calls(self, retriever):
         """同样的 pin 输入两次渲染字节一致（内容寻址缓存的前提）。"""
         results = [_result("mem:1", "主人不吃辣", pinned=True)]
-        first = await retriever._format_unified_results(results)
-        second = await retriever._format_unified_results(results)
+        first = await retriever.format_results(results)
+        second = await retriever.format_results(results)
         assert first[0]["content"] == second[0]["content"]
 
     @pytest.mark.asyncio
     async def test_no_pin_no_pin_message(self, retriever):
-        messages = await retriever._format_unified_results(
+        messages = await retriever.format_results(
             [_result("mem:2", "普通记忆")],
         )
         assert all(not m["content"].startswith("[系统注入·永久记忆]") for m in messages)
@@ -149,7 +149,7 @@ class TestRecallFailOpen:
             id="mem:9", snippet="无 provenance 的记忆", score=0.5,
             source="memory", memory_type="semantic", tags=[], timestamp=0.0,
         )
-        messages = await retriever._format_unified_results([r])
+        messages = await retriever.format_results([r])
         assert len(messages) == 1
         assert "无 provenance 的记忆" in messages[0]["content"]
 

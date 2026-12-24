@@ -115,7 +115,7 @@ async def test_review_uses_current_attributed_evidence_and_keeps_the_original_bu
         expected = [extra.id, first.id] if outcome == "direct" else [first.id, extra.id]
         assert [hit.id for hit in result] == expected
         assert next(hit for hit in result if hit.id == extra.id).provenance["lookup_support"] == outcome
-        block = (await MemoryRetriever(store, None)._format_unified_results(result, scope=scope))[0]["content"]
+        block = (await MemoryRetriever(store, None).format_results(result, scope=scope))[0]["content"]
         assert ("取值未知" in block or "该项未知" in block) == (outcome == "related")
     else:
         assert [hit.id for hit in result] == [first.id, second.id]
@@ -135,7 +135,7 @@ async def test_unconfirmed_pointer_remains_readable_without_consuming_the_eviden
     assert marked[1].provenance["lookup_support"] == "index"
     ledger = Mock()
     monkeypatch.setattr(deep_probe_hub, "prepare_base", ledger)
-    render = MemoryRetriever(store, None)._format_unified_results
+    render = MemoryRetriever(store, None).format_results
     text = (await render(marked))[0]["content"]
     pointer = f"get_memory(memory_id={clue.id[4:]})"
     assert pointer in text and "[uid:7]" in text and clue.snippet not in text

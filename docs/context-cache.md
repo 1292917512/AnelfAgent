@@ -124,9 +124,10 @@ Anelf 可用 `get_conversation(row_id=…)` 核对当前会话仍可见的原文
 1. **vol ≤ 30 禁入**：记忆召回/画像/关系/技能/状态/短期记忆内容块的 volatility 必须 > VOL_HISTORY(30)
    （stable/summary/conversation 是缓存前缀，一个字节变化即断裂）。新增 `@context_block` 时先想
    「这块多久变一次」
-2. **pin 块独立成消息**：永久记忆块与召回/检索块必须分消息返回（`_format_unified_results`），
-   recollection 的 startswith 提升只捕获纯永久块；合并成一条会把每轮变化的召回内容带进 context 层
-3. **时间戳只准日期粒度**：召回渲染用 `%m-%d`/`%Y-%m-%d`（`_format_memory_time`）；秒级/计数器类
+2. **pin 块独立成消息**：`MemoryRetriever.format_results` 先处理永久记忆，再对动态候选去重。
+   `recall_materials.render_recall_blocks` 分别生成两类消息。即便动态检索命中同一条规则，
+   置顶正文也应保持不变，避免动态内容进入固定层。
+3. **时间戳只准日期粒度**：召回渲染用 `%m-%d`/`%Y-%m-%d`（`recall_format.format_memory_time`）；秒级/计数器类
    易变字段不得进入任何注入块（状态计数器隔离在 status 层是刻意设计）
 4. **fail-open 不注入错误文案**：召回/画像/关系/技能匹配任一异常 → 该块为空（管线跳过空内容），
    禁止把异常文本写进上下文——错误文案每轮不同，等效于注入易变内容

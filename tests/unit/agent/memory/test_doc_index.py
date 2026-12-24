@@ -311,7 +311,7 @@ async def test_live_notes_validate_chunks_and_follow_only_current_section_eviden
             linked = await resolve_note_links(store, session_hits, build_entity_scope(kind, adapter, "42", window))
             assert [item.id for item in linked] == ([f"mem:{session_id}"] if expected else [])
         retriever = MemoryRetriever(store, embedder)
-        messages = await retriever._format_unified_results(hits, scope="group_qq:42")
+        messages = await retriever.format_results(hits, scope="group_qq:42")
         assert "window on Wednesday" in str(messages) and "private home address" not in str(messages)
         dialogue = [{"role": "user", "content": text} for text in ("prior question", "mercuryalias")]
         monkeypatch.setattr(retriever, "plan_retrieval", AsyncMock(return_value=RetrievalPlan(queries=["otherkey"])))
@@ -333,7 +333,7 @@ async def test_live_notes_validate_chunks_and_follow_only_current_section_eviden
         assert MemoryService.delete_memory_file(key, revision)
         assert pending[-1] == path and await store.get_file(key)
         assert not await store.search_unified("mercuryalias")
-        assert not await retriever._format_unified_results(hits, scope="user_qq:42")
+        assert not await retriever.format_results(hits, scope="user_qq:42")
         path.write_text("replacementkey", encoding="utf-8")
         assert not await store.search_unified("mercuryalias")
         await index_single_file(store, embedder, path, key)

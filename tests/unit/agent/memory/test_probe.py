@@ -348,14 +348,22 @@ async def test_plan_slowness_doesnt_starve_search(store, monkeypatch) -> None:
         memory_type=MemoryType.SEMANTIC, content="阿辰喜欢火锅，每周都要去吃一次",
     ))
 
+    from core.config import ConfigManager
+    ConfigManager.set("memory_plan_budget_seconds", 1)
+    cancelled = asyncio.Event()
+
     async def _slow_llm(prompt: str, **kwargs):
-        await asyncio.sleep(30)
-        return "{}"
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     monkeypatch.setattr(dedup_mod, "light_llm", _slow_llm)
     retriever = MemoryRetriever(store, _NullEmbedder())
     conversation = [{"role": "user", "content": "阿辰喜欢吃什么呀，我记得之前聊过"}]
-    _profile, memory_msgs = await retriever.recall_split(conversation)
+    _profile, memory_msgs = await asyncio.wait_for(retriever.recall_split(conversation), 5)
+    assert cancelled.is_set()
     assert "火锅" in _recall_text(memory_msgs)
 
 

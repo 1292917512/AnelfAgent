@@ -45,7 +45,8 @@ from .passages import PassageQuery
 from .probe import deep_probe_hub
 from .probe_render import RecallDelta
 from .provenance import visible_captures
-from .recall_format import format_recall_line, interval_guide, load_entity_nodes, render_profile_excerpt
+from .recall_format import interval_guide, load_entity_nodes, render_profile_excerpt
+from .recall_materials import render_recall_blocks
 from .recall_policy import (
     current_recall_policy,
     lookup_focus,
@@ -216,12 +217,11 @@ class MemoryRetriever:
                 self._load_entity_profiles(all_scopes, focus_query), base_deadline, [], "实体画像",
             ))
 
+            pins_task = track(read_supplement(self.load_permanent_pins(), base_deadline, [], "永久记忆"))
             if not query:
                 log("💾 被动召回: 无有效查询，回退近期记忆", tag="思维")
-                pinned = await self._load_permanent_pins([])
-                entity_msgs, fallback = await asyncio.gather(profiles_task, self._fallback_recent(k, scope=entity_scope))
-                pinned_msgs = await self._format_unified_results(pinned, scope=entity_scope) if pinned else []
-                return entity_msgs, pinned_msgs + fallback
+                fallback = await self._fallback_recent(k, scope=entity_scope, pins=await pins_task, deadline=cutoff)
+                return await profiles_task, fallback
 
             log(f"💾 被动召回: \"{query[:50]}\" (embedding={'是' if self._embedder.available else '否'})", tag="思维")
 
@@ -254,14 +254,12 @@ class MemoryRetriever:
 
             async def planned_recall() -> List[MemorySearchResult]:
                 nonlocal plan, probe_task, cutoff
-                from .recall_fast import search_local
-
                 if loop.time() >= cutoff:
-                    return await search_local(self, query, deadline=cutoff, auto_recall=search.selection)
+                    return []
                 plan_task = track(self.plan_retrieval(query, timeout=plan_budget))
                 search.mentions = await read_supplement(search.extract_mentions(), base_deadline, [], "提及识别")
                 if loop.time() >= cutoff:
-                    return await search_local(self, query, deadline=cutoff, auto_recall=search.selection)
+                    return []
                 base = track(search.federated(query))
                 focus = track(search.focus(focus_query)) if focus_query and focus_query != query else None
                 try:
@@ -295,11 +293,7 @@ class MemoryRetriever:
             ) -> List[MemorySearchResult]:
                 if loop.time() >= cutoff:
                     return fallback
-                try:
-                    async with asyncio.timeout_at(cutoff):
-                        return await operation()
-                except TimeoutError:
-                    return fallback
+                return await read_supplement(operation(), cutoff, fallback, "检索扩展")
 
             # 时间意图由检索规划判断，评分层只执行加权。
             if plan.time_sensitive:
@@ -318,18 +312,17 @@ class MemoryRetriever:
                 results = await optional(lambda: include_calendar_sources(self._store, window, focus_query, results, k, search.base_vec), results)
 
             if not results:
-                pinned = await self._load_permanent_pins([])
+                pinned = await pins_task
                 if search.selection.discarded:
                     log(f"💾 跳过 {search.selection.discarded} 条弱相关候选，保留固定记忆", tag="思维")
-                    fallback = []
+                    fallback = await self.format_results(pinned, scope=entity_scope, deadline=cutoff)
                 else:
                     log("💾 统一搜索无结果，回退近期记忆", tag="思维")
-                    fallback = await self._fallback_recent(k, scope=entity_scope)
-                pinned_msgs = await self._format_unified_results(pinned, scope=entity_scope) if pinned else []
+                    fallback = await self._fallback_recent(k, scope=entity_scope, pins=pinned, deadline=cutoff)
                 entity_msgs = await profiles_task
                 if probe_task is not None:
                     await probe_task
-                return entity_msgs, _with_coverage(pinned_msgs + fallback, focus_query, conversation, entity_scope, search.cognee_busy)
+                return entity_msgs, _with_coverage(fallback, focus_query, conversation, entity_scope, search.cognee_busy)
 
             # 隐式反馈：仅对 memories 表结果更新访问计数
             mem_ids = [
@@ -337,8 +330,8 @@ class MemoryRetriever:
                 for r in results
                 if r.source == "memory" and r.id.startswith("mem:")
             ]
-            if mem_ids:
-                await self._store.record_access(mem_ids)
+            if mem_ids and loop.time() < cutoff:
+                await read_supplement(self._store.record_access(mem_ids), cutoff, None, "访问统计")
 
             # 和便签回读一样，原文追证只补本轮材料，不改变原生召回的访问/遗忘反馈。
             if native_candidates and not window and not plan.time_sensitive and wants_evidence_followup(entity_scope):
@@ -370,12 +363,7 @@ class MemoryRetriever:
                 except (TimeoutError, OSError, sqlite3.Error) as exc:
                     log(f"便签关联文件暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
 
-            # 永久记忆置顶：主人教导/规则类记忆不参与打分竞争，每轮固定注入
-            pinned = await self._load_permanent_pins(results)
-            if pinned:
-                results = pinned + results
-
-            memory_msgs = await self._format_unified_results(results, scope=entity_scope)
+            memory_msgs = await self.format_results([*await pins_task, *results], scope=entity_scope, deadline=cutoff)
             entity_msgs = await profiles_task
             if probe_task is not None:
                 await probe_task
@@ -492,14 +480,15 @@ class MemoryRetriever:
         log(f"关系网络注入: {len(scopes)} 个 scope, {len(lines) - 1} 条关系", tag="思维")
         return [{"role": "system", "content": sanitize_for_context("\n".join(lines))}]
 
-    async def _fallback_recent(self, limit: int, *, scope: str = "") -> List[Dict]:
-        entries = await self._store.list_recent(limit=limit)
-        if entries:
-            log(f"💾 回退: 取最近 {len(entries)} 条记忆", tag="思维")
-        if not entries:
-            return []
-        results = [MemorySearchResult.from_entry(entry, 1) for entry in entries]
-        return await self._format_unified_results(results, scope=scope)
+    async def _fallback_recent(
+        self, limit: int, *, scope: str = "", pins: list[MemorySearchResult] | None = None,
+        deadline: float | None = None,
+    ) -> list[dict]:
+        results = list(pins or ())
+        if deadline is None or asyncio.get_running_loop().time() < deadline:
+            entries = await read_supplement(self._store.list_recent(limit=limit), deadline, [], "近期记忆")
+            results.extend(MemorySearchResult.from_entry(entry, 1) for entry in entries)
+        return await self.format_results(results, scope=scope, deadline=deadline)
 
     @staticmethod
     def _extract_query(conversation: List[Dict], max_chars: int = 500) -> str:
@@ -745,18 +734,12 @@ class MemoryRetriever:
         results.sort(key=lambda r: r.score, reverse=True)
         return results
 
-    async def _load_permanent_pins(
-        self, results: list[MemorySearchResult],
-    ) -> list[MemorySearchResult]:
-        """加载永久记忆置顶位（与召回结果按 id 去重，标记 pinned 供分区呈现）。"""
-        try:
-            from core.config import get_config_int
-            pin_limit = get_config_int("memory_recall_permanent_pin", 3)
-        except Exception:
-            pin_limit = 3
+    async def load_permanent_pins(self) -> list[MemorySearchResult]:
+        """永久块只依赖固定记忆。合并时优先按出处去重，不根据本轮查询替换置顶。"""
+        from core.config import get_config_int
+        pin_limit = get_config_int("memory_recall_permanent_pin", 3)
         if pin_limit <= 0:
             return []
-        existing = {r.id for r in results}
         try:
             entries = await self._store.list_recent(
                 limit=pin_limit * 2, memory_type=MemoryType.PERMANENT,
@@ -769,131 +752,31 @@ class MemoryRetriever:
         for e in reversed(entries):
             if HUB_TAG in e.tags:
                 continue
-            rid = f"mem:{e.id}"
-            if rid in existing:
-                continue
             out.append(MemorySearchResult.from_entry(e, 1, flags={"pinned": True}))
             if len(out) >= pin_limit:
                 break
         return out
 
-    async def _format_unified_results(self, results: list[MemorySearchResult], *, scope: str = "") -> List[Dict]:
-        """将统一搜索结果格式化为注入消息。
-
-        注入纪律：只保留对 AI 有信息量的内容——归因（谁的/什么主题）、正文、
-        记录时间；score/内部类型/来源数据集等调试信息只进 log 不进上下文。
-        跨来源内容去重：同一条记忆可能同时命中 memories 表与 cognee 图谱
-        通过原始 ID 或相同内容与归属去重，未知出处不借用当前会话身份。
-        """
+    async def format_results(
+        self, results: list[MemorySearchResult], *, scope: str = "", deadline: float | None = None,
+    ) -> list[dict]:
+        """按截止时间核验便签与撤回记录，保留不依赖慢读取的证据。"""
         results = [result for result in results if HUB_TAG not in result.tags]
         if not results:
             return []
-
-        from core.sanitizer import sanitize_for_context
-        results = await expand_note_hits(self._store, results, scope)
-        results = await visible_captures(results)
-        facts: list[RecallDelta] = []
-        pinned_lines: list[str] = []
-        mem_lines: list[str] = []
-        file_lines: list[str] = []
-        reviewed: list[MemorySearchResult] = []
-        pointers: dict[str, MemorySearchResult] = {}
-        dated_pairs: list[tuple[str, str]] = []
-        seen: set[str] = set()
-        seen_references: set[str] = set()
-        deduped = 0
-        nodes = await load_entity_nodes(
-            self._graph, (tag for result in results if result.source != "file" for tag in result.tags),
+        if any(hit.note_signature is not None for hit in results):
+            results = await read_supplement(
+                expand_note_hits(self._store, results, scope), deadline,
+                [hit for hit in results if hit.note_signature is None], "便签原文复核",
+            )
+        results = await visible_captures(results, deadline=deadline)
+        nodes = await read_supplement(
+            load_entity_nodes(self._graph, (tag for hit in results if hit.source != "file" for tag in hit.tags)),
+            deadline, {}, "记忆归属",
         )
-
-        for r in results:
-            reference = r.memory_reference()
-            if reference and r.provenance.get("lookup_support") == "index":
-                pointers[reference] = r
-                continue
-            key = r.content_key()
-            if (key and key in seen) or (reference and reference in seen_references):
-                deduped += 1
-                continue
-            if key:
-                seen.add(key)
-            if reference:
-                seen_references.add(reference)
-            pinned = bool(r.provenance.get("pinned")) if r.provenance else False
-            associated = bool(r.provenance.get("associated")) if r.provenance else False
-            marker = "📌" if pinned else ("🔗" if associated else "💡")
-            line = await format_recall_line(self._graph, r, marker=marker, nodes=nodes)
-            facts.append(RecallDelta("记忆", sanitize_for_context(line), reference or r.id, r.snippet, content_key=key))
-            if r.source == "file":
-                file_lines.append(line)
-                continue
-            if pinned:
-                pinned_lines.append(line)
-            else:
-                mem_lines.append(line)
-                if r.provenance.get("lookup_support"):
-                    reviewed.append(r)
-                if reference and r.provenance.get("via_memory_date") and (anchor := r.provenance.get("via_memory")):
-                    dated_pairs.append((anchor, reference))
-
-        # 原文索引不占“已读”账本，同批已有正文时也不再展示指针。
-        for ref, item in pointers.items():
-            if ref not in seen_references:
-                mem_lines.append(await format_recall_line(self._graph, item, nodes=nodes))
-
-        if deduped:
-            log(f"召回跨来源去重: 移除 {deduped} 条重复内容", "DEBUG", tag="思维")
-
-        # LLM 出向边界：统一脱敏（记忆中可能存过密钥/URL凭证）+ 孤代理清理 + 中部截断
-        from core.sanitizer import sanitize_for_context
-        # 永久记忆与召回/检索分消息返回：永久块字节稳定（仅增删时变化），
-        # 会被 recollection 提升进 context 层走内容寻址缓存；召回/检索逐条
-        # 消息变化，留在尾部动态区——合并成一条会把每轮变化的召回内容带进
-        # context 层，击穿其后摘要与对话历史的缓存前缀（实测每轮新回复
-        # 命中恒被截断在同一位置）
-        messages: List[Dict] = []
-        if pinned_lines:
-            messages.append({
-                "role": "system",
-                "content": sanitize_for_context(
-                    "[系统注入·永久记忆] 以下为永久记忆（主人教导/既定规则），始终生效：\n"
-                    + "\n".join(pinned_lines)
-                ),
-            })
-        dynamic_lines: list[str] = []
-        if mem_lines:
-            dynamic_lines.append(
-                "[系统注入·记忆召回] 以下为自动检索到的相关记忆，不代表当前任务进程，仅作参考"
-                "（💡=检索命中，🔗=联想线索；用归属标注核对涉及谁，动作和时间以原文为准。"
-                "近似姓名分列，合并身份须有别名依据。材料会话只指来源，投递看当前目标。"
-                "逐字引用、因果和跨条关系须回读原件；只见直接原因时可用原文中的部件或对象补查上游。出处未记录时不要猜测。"
-                "按 uid 区分发言者与涉及对象，勿张冠李戴。「私事」不外传）：\n"
-                + "\n".join(mem_lines)
-            )
-            for anchor, support in dated_pairs:
-                if anchor in seen_references:
-                    dynamic_lines.append(f"原文回查链 {anchor} → {support}。回答原因时，先交代前一条的直接原因，再交代后一条能印证的上游原因；"
-                                         "回答关系时沿中间对象核对两端。只问原因或关系时，省略日期与无关事件。"
-                                         "若同时问日期，请按直接记述该事件的条目给出，不把另一条材料的日期借过来。")
-            if reviewed:
-                if any(hit.provenance.get("lookup_focus") == "cue" for hit in reviewed):
-                    dynamic_lines.append("本轮主题是既往事件的查阅线索，按原文回答具体经过。仅在另有明确的新事实或写入请求时记忆。")
-                elif all(hit.provenance["lookup_support"] != "direct" for hit in reviewed):
-                    dynamic_lines.append("这批原文未确认所问对象和动作的取值。若补查也没有直接记录，明确回答该项未知，"
-                                         "只按实际对象附上已知值。旁证无法证明相邻动作之间的推论，包括用「可能、暗示、相当于」表述的推测。")
-        if file_lines:
-            dynamic_lines.append(
-                "[系统注入·知识检索] 以下为便签文件检索结果：\n"
-                + "\n".join(file_lines)
-            )
-        if dynamic_lines:
-            messages.append({
-                "role": "system",
-                "content": sanitize_for_context("\n\n".join(dynamic_lines)),
-            })
+        messages, facts = await render_recall_blocks(results, self._graph, nodes)
         deep_probe_hub.prepare_base(scope, facts)
         return messages
-
 
     async def _apply_rerank(
         self,

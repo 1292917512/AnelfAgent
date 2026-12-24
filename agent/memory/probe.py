@@ -85,6 +85,11 @@ class RecallLedger:
         key = content_key or normalized_content_key(snippet)
         return bool(key) and key in self.content_keys
 
+    def record_delta(self, delta: RecallDelta) -> None:
+        self.record_result(delta.result_id, delta.snippet, content_key=delta.content_key)
+        if delta.edge_id is not None:
+            self.edge_ids.add(delta.edge_id)
+
     def seen_delta(self, delta: RecallDelta) -> bool:
         """按记忆、内容与归属或关系边判断同一事实。"""
         return (self.seen_result(delta.result_id) or self.seen_content(delta.snippet, content_key=delta.content_key)
@@ -114,6 +119,14 @@ class _ProbeState:
     buffer: RecallBuffer = field(default_factory=lambda: RecallBuffer(
         get_config_int("memory_probe_max_chars", 1600),
     ))
+
+    def rebuild_prepared(self) -> None:
+        """只保留仍在基础上下文或补充缓冲区的候选，移出的未读项可再次召回。"""
+        self.prepared.reset()
+        for fact in self.base_facts:
+            self.prepared.record_delta(fact)
+        for fact in self.buffer.facts:
+            self.prepared.record_delta(fact)
 
 
 class DeepProbeHub:
@@ -236,9 +249,7 @@ class DeepProbeHub:
         for delta in state.buffer.facts:
             if delta.text not in content:
                 continue
-            state.ledger.record_result(delta.result_id, delta.snippet, content_key=delta.content_key)
-            if delta.edge_id is not None:
-                state.ledger.record_edges([delta.edge_id])
+            state.ledger.record_delta(delta)
 
     def prepare_base(self, scope: str, facts: Iterable[RecallDelta]) -> None:
         """暂存首轮候选，准备期间去重，但不计作已经呈现。"""
@@ -248,11 +259,8 @@ class DeepProbeHub:
         base = RecallLedger()
         for fact in facts:
             state.base_facts.append(fact)
-            base.record_result(fact.result_id, fact.snippet, content_key=fact.content_key)
-            state.prepared.record_result(fact.result_id, fact.snippet, content_key=fact.content_key)
-            if fact.edge_id is not None:
-                base.record_edges([fact.edge_id])
-                state.prepared.record_edges([fact.edge_id])
+            base.record_delta(fact)
+            state.prepared.record_delta(fact)
         # 深探可能先返回同一事实；仅暂存重叠项，最终基础上下文被裁剪时仍可补回。
         state.overlaps.extend(fact for fact in state.buffer.facts if base.seen_delta(fact))
         state.buffer = state.buffer.filtered(lambda fact: not base.seen_delta(fact))
@@ -267,15 +275,9 @@ class DeepProbeHub:
                     if m.get("role") == "system" and isinstance(m.get("content"), str)]
         for fact in state.base_facts:
             if any(fact.text in text for text in contents):
-                state.ledger.record_result(fact.result_id, fact.snippet, content_key=fact.content_key)
-                if fact.edge_id is not None:
-                    state.ledger.record_edges([fact.edge_id])
+                state.ledger.record_delta(fact)
         state.base_facts.clear()
-        state.prepared.reset()
-        for fact in state.buffer.facts:
-            state.prepared.record_result(fact.result_id, fact.snippet, content_key=fact.content_key)
-            if fact.edge_id is not None:
-                state.prepared.record_edges([fact.edge_id])
+        state.rebuild_prepared()
         overlaps, state.overlaps = state.overlaps, []
         self._publish(state, state.revision, overlaps)
 
@@ -287,10 +289,10 @@ class DeepProbeHub:
         return [delta for delta in deltas
                 if not any(ledger.seen_delta(delta) for ledger in (state.ledger, state.prepared))]
 
-    def publish(self, scope: str, revision: int, deltas: Iterable[RecallDelta]) -> bool:
-        """对话协调者提交本轮有效的增量，失效或已结束的回复拒绝写入。"""
+    def publish(self, scope: str, revision: int, deltas: Iterable[RecallDelta]) -> int:
+        """发布已确认的对话增量，返回本次实际纳入的数量，不把替换算成零增长。"""
         state = self.state_for(scope)
-        return self._publish(state, revision, deltas) if state is not None else False
+        return self._publish(state, revision, deltas, prioritize=revision > 0) if state else 0
 
     def snapshot(self) -> List[Dict[str, object]]:
         """观测快照：各 scope 的深探状态（在途任务/渲染规模/预览），诊断注入是否发生。"""
@@ -365,22 +367,28 @@ class DeepProbeHub:
     def _is_current(self, state: _ProbeState, revision: int) -> bool:
         return self._states.get(state.scope) is state and state.revision == revision
 
-    def _publish(self, state: _ProbeState, revision: int, deltas: Iterable[RecallDelta]) -> bool:
-        """仅接纳当前检索版本的结果，在同一无等待步骤内渲染并记账。"""
+    def _publish(
+        self, state: _ProbeState, revision: int, deltas: Iterable[RecallDelta], *, prioritize: bool = False,
+    ) -> int:
+        """在同一无等待步骤内去重、编排预算和更新待呈现账本。"""
         if not self._is_current(state, revision):
-            return False
-        previous = state.rendered
+            return 0
+        batch = RecallLedger()
+        fresh = []
         for delta in deltas:
-            if not self.unseen(state.scope, [delta]):
+            if any(ledger.seen_delta(delta) for ledger in (state.ledger, state.prepared, batch)):
                 continue
-            if state.buffer.append(delta):
-                if delta.edge_id is not None:
-                    state.prepared.record_edges([delta.edge_id])
-                state.prepared.record_result(delta.result_id, delta.snippet, content_key=delta.content_key)
-        state.rendered = state.buffer.render()
-        if state.rendered and state.rendered != previous:
+            batch.record_delta(delta)
+            fresh.append(delta)
+        if not fresh:
+            return 0
+        state.buffer, added = state.buffer.extend(fresh, prioritize=prioritize)
+        state.rebuild_prepared()
+        rendered = state.buffer.render()
+        if rendered and rendered != state.rendered:
             self._metrics("probe.injected")
-        return True
+        state.rendered = rendered
+        return added
 
     async def _probe(self, state: _ProbeState, plan: RetrievalPlan, store: "MemoryStore",
                      *, revision: int | None = None) -> None:
@@ -393,7 +401,8 @@ class DeepProbeHub:
         remote = asyncio.create_task(self._collect_cognee(state, plan, store, revision=revision))
         try:
             relations = await local
-            if self._publish(state, revision, relations):
+            self._publish(state, revision, relations)
+            if self._is_current(state, revision):
                 await remote
         finally:
             for task in (local, remote):

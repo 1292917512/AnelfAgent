@@ -35,6 +35,53 @@ async def conv_data(tmp_path):
     await sqlite.close()
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_profile_claim_survives_failure_and_cancellation(conv_data, monkeypatch, cancel):
+    from agent.mind.prefrontal_cortex import PrefrontalCortex
+    from core.config import ConfigManager
+
+    ConfigManager.set("pfc_persist_enabled", True)
+    db = conv_data.router.sqlite
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def load(_group, uid, _adapter):
+        if uid == "first":
+            entered.set()
+            await release.wait()
+            raise OSError("资料暂不可用")
+        return SimpleNamespace(uid=uid)
+
+    pending = []
+    monkeypatch.setattr("agent.mind.prefrontal_cortex.spawn",
+                        lambda coro, *, name: pending.append(asyncio.create_task(coro, name=name)))
+    pfc = PrefrontalCortex(SimpleNamespace(get_anything=load), conv_data)
+    for uid in ("first", "second"):
+        pfc.requeue_analysis(0, uid, "qq")
+    await asyncio.gather(*pending)
+    before = await db.load_pending_tasks()
+    assert len(before) == 2
+    taking = asyncio.create_task(pfc.pop_analysis_task())
+    await asyncio.wait_for(entered.wait(), 2)
+    pfc.requeue_analysis(0, "first", "qq")
+    if cancel:
+        taking.cancel()
+    else:
+        release.set()
+    with pytest.raises(asyncio.CancelledError if cancel else OSError):
+        await taking
+    await asyncio.gather(*pending)
+    assert await db.load_pending_tasks() == before
+    assert (await pfc.pop_analysis_task()).uid == "second"
+    await asyncio.gather(*pending)
+    restored = PrefrontalCortex(SimpleNamespace(get_anything=AsyncMock(return_value=SimpleNamespace(uid="first"))), conv_data)
+    assert restored.restore_persisted_tasks(await db.load_pending_tasks()) == 1
+    assert (await restored.pop_analysis_task()).uid == "first"
+    assert await restored.pop_analysis_task() is None
+    await asyncio.gather(*pending)
+    assert not await db.load_pending_tasks()
+
+
 class TestReplyCheckpoints:
     async def test_record_and_load(self, conv_data) -> None:
         sqlite = conv_data.router.sqlite

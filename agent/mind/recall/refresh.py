@@ -82,11 +82,24 @@ class DialogueRecollection:
             self.task = asyncio.create_task(self._work(), name=f"memory.dialogue.{self.scope}")
             state.task = self.task
 
-    async def close(self) -> None:
-        """回复结束即取消并回收工作者，不为迟到回忆另起模型调用。"""
+    def acknowledge(self, messages: list[dict], providers: list[dict]) -> None:
+        """仅依据同一回复最终装配的正文确认可见事实。"""
+        if self.state is None or deep_probe_hub.state_for(self.scope) is not self.state:
+            return
+        for message in providers:
+            if message.get("_source", {}).get("provider") == "memory_deep_probe":
+                deep_probe_hub.acknowledge(self.scope, message["content"])
+        deep_probe_hub.acknowledge_base(self.scope, messages)
+
+    def stop(self) -> None:
+        """只撤销本轮仍在运行的增量召回。"""
         self.pending = None
         if self.state is not None and deep_probe_hub.state_for(self.scope) is self.state:
             deep_probe_hub.stop(self.scope)
+
+    async def close(self) -> None:
+        """回复结束即取消并回收工作者，不为迟到回忆另起模型调用。"""
+        self.stop()
         if self.task is not None:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
@@ -124,10 +137,7 @@ class DialogueRecollection:
                         if self._current(revision) and decision.run:
                             if decision.selected is not None:
                                 candidates = [candidates[index] for index in decision.selected]
-                            candidates = deep_probe_hub.unseen(self.scope, candidates)
-                            before = len(self.state.buffer.facts) if self.state else 0
-                            deep_probe_hub.publish(self.scope, revision, candidates)
-                            added = len(self.state.buffer.facts) - before if self.state else 0
+                            added = deep_probe_hub.publish(self.scope, revision, candidates)
                             run.detail = f"已准备 {added} 项补充资料；下次模型调用按上下文预算读取" if added else "补充快照预算已满或候选已覆盖，未增加内容"
                         else:
                             run.detail = decision.reason if self._current(revision) else "对话已更新，未采用旧线索结果"

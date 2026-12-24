@@ -104,7 +104,9 @@ class Recollection:
                 plan_ready.set_result([])
 
         async def skills() -> None:
-            planned_queries = await asyncio.shield(plan_ready) if policy.level == "deep" else []
+            planned_queries = await read_supplement(
+                asyncio.shield(plan_ready), search_deadline, [], "技能查询计划",
+            ) if policy.level == "deep" else []
             skill_deadline = min(search_deadline, asyncio.get_running_loop().time() + search_window)
             result.skills = await read_supplement(
                 match_skills(self.skills, query, query_vec_task=vector_task, scope=scope,
@@ -143,8 +145,9 @@ class Recollection:
 
         async def pins() -> None:
             if self.retriever is not None:
-                pinned = await self.retriever._load_permanent_pins([])
-                result.memories = await self.retriever._format_unified_results(pinned, scope=scope) if pinned else []
+                pinned = await read_supplement(self.retriever.load_permanent_pins(), deadline, [], "永久记忆")
+                if pinned:
+                    result.memories = await self.retriever.format_results(pinned, scope=scope, deadline=deadline)
 
         async def repeat_hint() -> None:
             if anything is None:
@@ -162,7 +165,9 @@ class Recollection:
         async def summary() -> str:
             if anything:
                 try:
-                    result.summary = await self.conversation_data.get_conversation_summary(anything)
+                    result.summary = await read_supplement(
+                        self.conversation_data.get_conversation_summary(anything), deadline, None, "对话摘要",
+                    )
                 except Exception as exc:
                     log(f"对话摘要获取失败: {exc}", "DEBUG", tag="思维")
             return str((result.summary or {}).get("summary", ""))

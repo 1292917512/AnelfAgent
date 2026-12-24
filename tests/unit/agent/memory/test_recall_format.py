@@ -114,7 +114,7 @@ async def test_batch_attribution_looks_up_each_identity_once(store, monkeypatch,
     expected = [await format_memory_line(store.graph, snippet=r.snippet, tags=r.tags,
                                         sensitivity=r.sensitivity, reference=r.id) for r in results]
     lookup.reset_mock()
-    messages = await MemoryRetriever(store, None)._format_unified_results(results)
+    messages = await MemoryRetriever(store, None).format_results(results)
     lookup.assert_awaited_once_with(["user:qq:1", "user:webui:1"])
     assert "\n".join(expected) in messages[0]["content"]
     lookup.reset_mock()
@@ -149,7 +149,7 @@ async def test_projection_roundtrip_preserves_attribution_and_privacy(store) -> 
     assert projected.sensitivity == "private"
     assert projected.timestamp == entry.timestamp
     for result in (native, projected):
-        text = (await MemoryRetriever(store, None)._format_unified_results([result]))[0]["content"]
+        text = (await MemoryRetriever(store, None).format_results([result]))[0]["content"]
         assert "mem:7" in text and "[channel:qq][uid:123]" in text
         assert "材料[scope:group_qq:789]" in text
         assert "发生于 2023-11-13" in text and "过去时·可能已变" in text and "私事" in text

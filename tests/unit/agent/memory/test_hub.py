@@ -88,7 +88,7 @@ class TestPinsExclusion:
             memory_type=MemoryType.PERMANENT, content="pinrule 核心规则",
             tags=["type:permanent", "topic:规则"], importance=1.0,
         ))
-        pins = await retriever._load_permanent_pins([])
+        pins = await retriever.load_permanent_pins()
         assert pins, "普通永久记忆应出现在 pins 中"
         assert all(hub.HUB_TAG not in (p.tags or []) for p in pins)
         assert any("pinrule" in p.snippet for p in pins)
@@ -114,7 +114,7 @@ class TestPinsExclusion:
 
         assert await retriever._load_entity_profiles(["user_qq:1"]) == []
         injected = [
-            await retriever._format_unified_results(results),
+            await retriever.format_results(results),
             await retriever._fallback_recent(5),
         ]
         for messages in injected:
