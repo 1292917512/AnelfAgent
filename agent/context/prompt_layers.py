@@ -31,6 +31,7 @@ LAYER_CONTEXT = "context"
 
 # 缓存条目上限（LRU 淘汰）
 _MAX_CACHED_ENTRIES = 256
+DEFERRED_TOOL_MIN_HISTORY = 8192
 
 
 @dataclass
@@ -327,6 +328,13 @@ _PROMPT_CACHE_CONFIGS = {
         "tool_order_frozen": {
             "description": "确定性模式下保留已有顺序。热召回只参与首轮，新方法和新分组各自在目录末尾追加，失效项移除。关闭后按本轮候选和分组权重重排。",
             "default": True,
+        },
+        "tool_deferred_models": {
+            "description": f"首轮历史估算达到 {DEFERRED_TOOL_MIN_HISTORY} token 时，新增简单方法通过固定入口调用，签名随回执提供。"
+                           "以逗号分隔 OpenAI 兼容模型名，可加 responses: 或 chat_completions: 限定协议，留空关闭。"
+                           "常驻、频道和复杂工具仍直接调用。",
+            "default": "responses:qwen3.8-flash",
+            "advanced": True,
         },
         "tool_dynamic_sticky": {
             "description": "空闲后保留常驻会话的标签、动态发现和工具顺序。关闭后在会话结束时清理。一次性反思始终回收自身状态。",

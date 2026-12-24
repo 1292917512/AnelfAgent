@@ -1,7 +1,8 @@
 """思维模型调用：统一重试、回退、流式聚合、选项合并与摘要。
 
-模型输入与输出契约不变；流式失败交由统一恢复链分类，减少不可重试请求的重复调用。
-不增加提示 token，不修改上下文或稳定缓存前缀。
+模型看到当轮请求目录和原始调用回放，执行、追踪与继承使用真实方法。
+Token 影响由工具视图核算，调用器不增加提示消息。
+缓存观测使用实际协议请求，临时签名不会进入子任务的继承目录。
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol
 
 from agent.context import audit as context_audit
@@ -28,7 +30,9 @@ if TYPE_CHECKING:
     from agent.config import MindConfig
     from agent.llm import ChatModel
     from agent.llm.llm_manager import LLMManager
+    from agent.llm.types import ToolCall
     from agent.messages import Everything
+    from agent.mind.execution.tool_view import ToolView
 
 # 思维链展示的思考全文字符上限：超长思考（如长链推理）截断驻留，
 # 防止单节点把 tracer 内存会话与 SSE 广播撑爆
@@ -145,7 +149,8 @@ class ModelInvoker:
             iteration: int | None = None,
             cache_tail_anchor: bool = True,
             abort_event: Optional[asyncio.Event] = None,
-            on_tool_call_ready: Optional[Any] = None,
+            on_tool_call_ready: Callable[[ToolCall], None] | None = None,
+            tool_view: ToolView | None = None,
     ) -> ChatResult:
         """统一 LLM 调用（带重试、模型回退和事件追踪）。
 
@@ -155,6 +160,9 @@ class ModelInvoker:
         原样重发），缓存装饰省略链尾增量锚点以免写入永不命中的条目。
         """
         runtime = self._runtime
+        registered_tools = tools
+        if tool_view is not None and tool_view.tools is not None:
+            tools = tool_view.tools
         model_name = runtime.llm.config.model if isinstance(runtime.llm, LLMClient) else "unknown"
         call_id = uuid.uuid4().hex
 
@@ -251,6 +259,10 @@ class ModelInvoker:
                 "call_id": call_id, "model": model, "reasoning_effort": effort,
             })
 
+        def dispatch_ready(call: ToolCall) -> None:
+            if on_tool_call_ready is not None:
+                on_tool_call_ready(tool_view.resolve(call) if tool_view else call)
+
         requests = capture.requests if capture is not None else RequestObservation(capture_fields=False)
         requests.prefix = prefix_guard.request_prefix(_guard_scope, purpose)
         if iteration is not None:
@@ -265,12 +277,16 @@ class ModelInvoker:
                     result = await self.chat_stream_once(
                         messages, tools,
                         tool_choice=tool_choice, options=options, on_delta=on_delta,
-                        on_tool_call_ready=on_tool_call_ready, abort_event=abort_event, **observation,
+                        on_tool_call_ready=dispatch_ready if on_tool_call_ready else None,
+                        abort_event=abort_event, **observation,
                     )
                 except LLMCallAborted:
                     # 中断不是故障：不回退非流式（重试会让用户刹车失效并重复计费）
                     raise
                 except Exception as stream_exc:
+                    if tool_view is not None and tool_view.is_schema_error(stream_exc):
+                        # 先由执行循环恢复主模型的原生目录，避免对其他模型重复发送被拒绝的入口。
+                        raise
                     log(f"流式调用失败，进入统一恢复: {stream_exc}", "DEBUG", tag="思维")
                     # 已下发的增量文本在重试全量文本到达后会重复显示，先通知通道重置
                     reset_fn = getattr(on_delta, "reset", None) if on_delta is not None else None
@@ -330,6 +346,8 @@ class ModelInvoker:
             model=response_model, messages=messages, tools=tools,
             result=result, duration_ms=elapsed_ms,
         )
+        if tool_view is not None and result.tool_calls:
+            result.tool_calls = [tool_view.resolve(call) for call in result.tool_calls]
         mc = runtime.config
         if mc.log_ai_output:
             if result.reasoning_content:
@@ -413,8 +431,8 @@ class ModelInvoker:
         # 它是钩子面的快照源，无条件携带会让每次 LLM 调用都为潜在消费者
         # 付常驻成本（一次多轮回复十余次调用）；零钩子时完全零开销
         if _llm_end_transcript_hook_registered():
-            payload["messages"] = hook_messages
-            payload["tools"] = tools
+            payload["messages"] = tool_view.for_inheritance(hook_messages) if tool_view else hook_messages
+            payload["tools"] = registered_tools
         await event_bus.emit(EVENT_THINKING_LLM_END, payload)
         return result
 

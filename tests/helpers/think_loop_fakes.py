@@ -191,14 +191,17 @@ class FakeModelInvoker:
     async def invoke(
         self, messages, tools, anything=None, *, tool_choice=None, options=None,
         stream=False, on_delta=None, purpose="reply", iteration=None, cache_tail_anchor=True,
-        abort_event=None, on_tool_call_ready=None,
+        abort_event=None, on_tool_call_ready=None, tool_view=None,
     ):
         mind = self._mind
         mind.llm_calls += 1
         mind.tool_choices.append(tool_choice)
         mind.sent_messages.append(list(messages))
         if mind._rounds:
-            return mind._rounds.pop(0)
+            result = mind._rounds.pop(0)
+            if tool_view and result.tool_calls:
+                result.tool_calls = [tool_view.resolve(call) for call in result.tool_calls]
+            return result
         if mind.default_text is None:
             raise IndexError("脚本轮次耗尽（FakeMind 未提供 default_text）")
         return text_result(mind.default_text)

@@ -19,8 +19,8 @@ def _window_input(ctx: ExecutionContext, state: RoundState, fallback: list[dict]
     """缺用量时用本次实际组装的消息和原生目录，保留压缩所需的独立用量锚点。"""
     if fallback is None and state.last_input_tokens > 0:
         return state.last_input_tokens
-    messages = fallback if fallback is not None else ctx.base_messages + ctx.tool_chain
-    return ContextCompressor.estimate_request_tokens(messages, ctx.active_tools)
+    messages = fallback if fallback is not None else ctx.base_messages + state.tool_view.render(ctx.tool_chain)
+    return ContextCompressor.estimate_request_tokens(messages, state.tool_view.tools or ctx.active_tools)
 
 
 async def _emit_context_usage(

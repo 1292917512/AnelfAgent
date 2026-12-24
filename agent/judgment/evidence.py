@@ -1,6 +1,6 @@
 """自动判断的有界会话证据。
 
-模型看到：优先保留最新用户请求及连续补充，再提供送达和执行证据；保留身份与摘录标记。
+模型看到：优先保留最新用户请求及连续补充，再提供送达和实际分派的方法及其参数；保留身份与摘录标记。
 Token：沿用共享字符预算，短消息不因固定条数被丢弃；排除媒体载荷和重复正文，不另调用模型摘要。
 缓存：只生成判断输入，不修改主模型上下文或历史前缀。
 """
@@ -72,9 +72,10 @@ def _text(message: Mapping[str, Any], limit: int) -> tuple[str, bool]:
     calls = message.get("tool_calls")
     shortened = False
     if isinstance(calls, list):
+        from agent.context.tool_pairing import executed_function
+
         for call in calls[:4]:
-            function = call.get("function") if isinstance(call, dict) else None
-            if not isinstance(function, dict):
+            if not isinstance(call, dict) or not (function := executed_function(message, call)):
                 continue
             arguments = function.get("arguments")
             preview = truncate_middle(arguments, 200) if isinstance(arguments, str) else ""
@@ -124,7 +125,7 @@ def conversation_excerpt(
         role, origin = message.get("role"), _origin(message)
         if (role not in {"user", "assistant", "tool"}
                 or message.get("_layer") not in {None, "", "conversation"}
-                or origin not in {"", "conversation", "steer"}):
+                or origin not in {"", "conversation", "steer", "tool_dispatch"}):
             continue
         if not message.get("content") and not message.get("tool_calls"):
             continue

@@ -144,6 +144,7 @@ async def _invoke_llm_round(
             stream=_streaming_enabled(),
             on_delta=ctx.delta_emitter,
             on_tool_call_ready=on_tool_call_ready,
+            tool_view=state.tool_view if state.tool_view.tools else None,
             abort_event=ctx.abort_event,
         )
 
@@ -153,6 +154,8 @@ async def _invoke_llm_round(
         except (LLMCallAborted, asyncio.TimeoutError):
             raise
         except Exception as exc:
+            if state.tool_view.fallback_on_schema_error(exc):
+                return None
             if not is_image_input_error(exc, request):
                 raise
         result, detail = await _recover_image_input_error(

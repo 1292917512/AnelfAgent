@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
 from agent.channel.delivery import DeliveryStatus
 from agent.mind.execution.result_pipeline import ToolResultPipeline
+from agent.mind.execution.tool_view import ToolView
 
 if TYPE_CHECKING:
     from agent.llm import UsageInfo
@@ -53,6 +54,7 @@ class RoundState:
     iteration: int = 0
     # 本轮上下文准备完毕时固定，动态提示、流中提前执行和最终批次共用。
     available_tool_names: frozenset[str] = frozenset()
+    tool_view: ToolView = field(default_factory=ToolView)
     message_revision: int | None = None
     consecutive_empty_calls: int = 0
     consecutive_tool_errors: int = 0

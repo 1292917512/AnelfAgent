@@ -285,7 +285,7 @@ class _MergeTools(FakeToolAssembly):
 class _MergeModel(FakeModelInvoker):
     async def invoke(self, messages, tools, anything=None, *, tool_choice=None, options=None,
         stream=False, on_delta=None, purpose="reply", iteration=None, cache_tail_anchor=True,
-        abort_event=None, on_tool_call_ready=None):
+        abort_event=None, on_tool_call_ready=None, tool_view=None):
         self._mind.llm_calls += 1
         self._mind.sent_messages.append(list(messages))
         return ChatResult(content="", tool_calls=[ToolCall(id="c1", name="end_reply", arguments="{}")], model="fake")

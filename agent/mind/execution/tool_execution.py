@@ -332,6 +332,13 @@ async def execute_tool_calls(
         "content": _strip_think_blocks(result.content or ""),
         "tool_calls": [tc.raw for tc in tool_calls],
     }
+    # 回放必须保持原始调用与推理项配对，压缩和执行核对使用解包后的真实方法。
+    resolved = {
+        tc.id: {"name": tc.name, "arguments": tc.arguments} for tc in tool_calls
+        if (wire_name := (tc.raw.get("function") or {}).get("name")) and wire_name != tc.name
+    }
+    if resolved:
+        assistant_msg["_source"] = {"origin": "tool_dispatch", "resolved": resolved}
     preserve_reasoning_fields(assistant_msg, result, tools_present=True)
 
     # 守卫执行前检查：已知必败/无进展的调用直接返回合成结果，不执行真实工具

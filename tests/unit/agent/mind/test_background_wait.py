@@ -426,7 +426,7 @@ class TestBackgroundTaskRegistry:
 class _WaitModel(FakeModelInvoker):
     async def invoke(self, messages, tools, anything=None, *, tool_choice=None, options=None,
         stream=False, on_delta=None, purpose="reply", iteration=None, cache_tail_anchor=True,
-        abort_event=None, on_tool_call_ready=None):
+        abort_event=None, on_tool_call_ready=None, tool_view=None):
         self._mind.llm_calls += 1
         if self._mind.llm_calls == 1:
             return text_result(self._mind._wait_text)

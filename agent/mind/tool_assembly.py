@@ -115,6 +115,7 @@ class ToolAssembly:
         self._discovered_tools: set[str] = set()
         self._scope_discovered_tools: dict[str, set[str]] = {}
         self._scope_frozen_tool_names: dict[str, list[str]] = {}
+        self._scope_extensions: dict[str, frozenset[str]] = {}
         self._scope_order: dict[str, None] = {}
         # 跨会话的变更计数供查询，轮内重建按 catalog_revision 判断。
         self._tools_version: int = 0
@@ -279,8 +280,12 @@ class ToolAssembly:
         while len(self._scope_order) > 128:
             oldest = next(iter(self._scope_order))
             self._scope_order.pop(oldest)
-            self._scope_discovered_tools.pop(oldest, None)
-            self._scope_frozen_tool_names.pop(oldest, None)
+            self._drop_scope_catalog(oldest)
+
+    def _drop_scope_catalog(self, scope: str) -> None:
+        self._scope_discovered_tools.pop(scope, None)
+        self._scope_frozen_tool_names.pop(scope, None)
+        self._scope_extensions.pop(scope, None)
 
     def clear_when_idle(self, active_scopes: Set[str], idle: asyncio.Event) -> None:
         """在所有回复退出后清理目录；共享活跃集合随会话更新，后台等待只登记一次。"""
@@ -308,8 +313,7 @@ class ToolAssembly:
         if not force and get_config_bool("tool_dynamic_sticky", True):
             return
         if scope:
-            self._scope_discovered_tools.pop(scope, None)
-            self._scope_frozen_tool_names.pop(scope, None)
+            self._drop_scope_catalog(scope)
             self._scope_order.pop(scope, None)
             self._tools_version += 1
             return
@@ -317,6 +321,7 @@ class ToolAssembly:
         self._discovered_tools.clear()
         self._scope_discovered_tools.clear()
         self._scope_frozen_tool_names.clear()
+        self._scope_extensions.clear()
         self._scope_order.clear()
         self._frozen_tool_names.clear()
         self._tools_version += 1
@@ -380,14 +385,29 @@ class ToolAssembly:
 
         return all_schemas
 
+    def extension_names(self, scope: str) -> frozenset[str]:
+        """仅由点名查询或分组激活追加的候选名，实际可用性仍以请求当轮的目录为准。"""
+        return self._scope_extensions.get(scope, frozenset())
+
     def _add_dynamic(self, selection: _ToolSelection, scope: str, *, restricted: bool = False) -> None:
         from agent.mind.tool_activation import tool_activation
 
         discovered = () if restricted and not scope else self.get_discovered_tool_names(scope)
+        groups = tool_activation.active_groups(scope)
+        previous = self.extension_names(scope)
+        if not (discovered or groups or previous):
+            return
+        existing = set(selection.names)
         if discovered:
             selection.add(EntityRegistry.get_tool_schema_by_names(sorted(discovered)), "discovered", scoped=True)
-        for group in tool_activation.active_groups(scope):
+        for group in groups:
             selection.add(EntityRegistry.get_tool_schemas_by_group(group), f"activated:{group}", scoped=True)
+        if scope:
+            # 冻结结转中已有的常规工具不能因为后来激活同组而降级。
+            frozen = set(self._scope_frozen_tool_names.get(scope, ()))
+            retained = (previous & frozen) - existing
+            added = selection.names.keys() - existing - frozen
+            self._scope_extensions[scope] = retained.union(added)
 
     async def _get_scoped_tool_schemas(
         self, initial_tools: tuple[str, ...], tool_groups: tuple[str, ...], scope: str,

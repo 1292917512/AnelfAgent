@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 
@@ -40,13 +40,24 @@ def latest_tool_results(messages: list[dict[str, Any]]) -> dict[str, dict[str, A
     return results
 
 
+def executed_function(message: Mapping[str, Any], call: dict[str, Any]) -> dict[str, Any]:
+    """请求保持原始协议，执行事实优先取同一响应中本地分派的真实方法。"""
+    source = message.get("_source")
+    if isinstance(source, dict) and source.get("origin") == "tool_dispatch":
+        resolved = source.get("resolved")
+        if isinstance(resolved, dict) and isinstance(function := resolved.get(call.get("id")), dict):
+            return function
+    function = call.get("function")
+    return function if isinstance(function, dict) else {}
+
+
 def tool_result_functions(messages: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
     """按结果消息下标返回实际调用的函数描述，孤立或重复回执不产生执行事实。"""
     result: dict[int, dict[str, Any]] = {}
     for start, positions in _tool_groups(messages):
         for call in messages[start]["tool_calls"]:
             if isinstance(call, dict) and (index := positions.get(call.get("id", ""))) is not None:
-                result.setdefault(index, call.get("function") or {})
+                result.setdefault(index, executed_function(messages[start], call))
     return result
 
 

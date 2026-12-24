@@ -15,7 +15,7 @@
 - 压缩后使 Prompt 层缓存失效（volatile 层内容已变化）
 
 Model Experience:
-- 模型看到什么：待回复原文不截断，已处理长文保留带行号的首尾摘录。自动折叠或摘要由容量阈值触发；容量充足且未请求手动压缩时保留已呈现的原文。
+- 模型看到什么：操作摘要与文件清单采用实际分派的方法。待回复原文不截断，已处理长文保留带行号的首尾摘录。自动折叠或摘要由容量阈值触发；容量充足且未请求手动压缩时保留已呈现的原文。
 - token 影响：接近阈值时每次回复可提前调用一次摘要模型；只在实际采用后缩短输入。
 - 缓存影响：容量充足时不因调用次数改写工具链前缀；完整压缩仍登记合法断裂。
 """
@@ -33,7 +33,7 @@ from weakref import WeakValueDictionary
 
 from agent.context.message_schema import is_genuine_user_message
 from agent.context.ports import CompressionHost
-from agent.context.tool_pairing import orphan_tool_call_ids, tool_result_functions
+from agent.context.tool_pairing import executed_function, orphan_tool_call_ids, tool_result_functions
 from core.log import log
 from core.tool_results import extract_error_text
 from core.tool_schema import ToolSchemaCache
@@ -216,7 +216,7 @@ def _extract_file_operations(messages: List[Dict]) -> Dict[str, List[str]]:
         for tc in msg.get("tool_calls") or []:
             if not isinstance(tc, dict):
                 continue
-            fn = tc.get("function") or {}
+            fn = executed_function(msg, tc)
             name = fn.get("name", "")
             if name not in _FILE_LIST_TOOLS:
                 continue
@@ -1231,7 +1231,7 @@ class ContextCompressor:
             if isinstance(content, str) and content:
                 lines.append(f"[{role}] {content[:500]}")
             for tc in msg.get("tool_calls") or []:
-                fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+                fn = executed_function(msg, tc) if isinstance(tc, dict) else {}
                 lines.append(f"[tool_call] {fn.get('name', '?')}({str(fn.get('arguments', ''))[:200]})")
         from core.sanitizer import sanitize_for_context
         return sanitize_for_context("\n".join(lines), max_chars=24_000)
@@ -1289,7 +1289,7 @@ class ContextCompressor:
             if msg.get("role") == "user" and isinstance(msg.get("content"), str)
         ]
         tool_names = [
-            (tc.get("function", {}) or {}).get("name", "")
+            executed_function(msg, tc).get("name", "")
             for msg in messages
             for tc in (msg.get("tool_calls") or [])
             if isinstance(tc, dict)

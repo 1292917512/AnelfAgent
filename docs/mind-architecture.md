@@ -305,7 +305,7 @@ Web 发送、回执、停止和记忆设置共用用户与会话标识。省略�
 传 `methods` 可一次点名同组 1 至 8 个方法。两者互斥。批量回执的 `method_details` 按请求顺序去重，
 部分未命中的名称列入 `unavailable_methods`，超出预算的列入 `omitted_methods`，后者可以单独再查。
 只有最终回执里展示的有效方法才参与下一轮装配，仍需通过沉睡、启用状态和前置条件检查。
-已经可用的方法直接调用。`always` 工具保留说明，其他已装配方法的原生签名保留参数名、类型与约束，
+已装配方法保留参数名、类型与约束，`always` 工具保留说明，
 完整文档按需进入工具结果。同一方法的签名由注册声明决定，重复查看、调用次数与父轮交接均不改变它。
 沉睡方法仍经 `activate_tool_group` 显式激活。激活只接受目录标记 `[可沉睡]` 的分组。粘性模式下回执以
 `sticky=true` 表示不按轮数到期；非粘性模式才报告剩余轮数。当前状态只进入工具结果与
@@ -377,8 +377,8 @@ exec_context 本轮执行状态（每轮全量重建）
 
 1. **check_fn 门控**：工具声明的前置条件检查（30s TTL 缓存 + 60s 瞬态故障宽限），不通过则不出现在 schema
 2. **沉睡/激活**：`allow_sleep=True` + `sleep_brief` 的工具默认沉睡（目录中仅展示 brief），AI 调用
-   `activate_tool_group` 唤醒，`deactivate_tool_group` 显式关闭（双向阀；关闭重构 tools 数组，缓存
-   前缀重写一次），按 scope 隔离、按轮次消耗。配置名单 `tool_sleep_groups`（逗号分隔分组）可让
+   `activate_tool_group` 唤醒，`deactivate_tool_group` 显式关闭，按 scope 隔离、按轮次消耗。
+   关闭时移除对应原生定义或动态签名。配置名单 `tool_sleep_groups`（逗号分隔分组）可让
    未声明 allow_sleep 的分组同样默认沉睡（always 标签工具豁免）——收缩 wire 工具 schema 体量的
    配置面杠杆，判定单一来源 `EntityRegistry.is_sleepable`
 
@@ -391,6 +391,10 @@ exec_context 本轮执行状态（每轮全量重建）
   `tests/unit/agent/delegation/test_tool_registration.py`）
 - 工具激活状态按会话 scope 隔离。常驻会话遵循粘性与到期配置。一次性反思退出后释放自身的
   激活、显式关闭、冻结和发现记录，不改变父会话目录。
+- `execution/tool_view.py` 按模型与历史长度构造请求视图。长会话可通过固定入口调用本轮新增的简单方法，
+  原始签名随发现回执进入请求，装配器仍返回完整可用目录。模型调用器在流式分派和最终批次共用解包规则。
+  回放使用供应商原始调用，`tool_result_functions` 按本轮实际分派的方法核对结果。
+  启用条件和回退策略见[动态工具与历史缓存](context-cache.md#动态工具与历史缓存)。
 - Mind 分派的本地函数调用以合并新消息后的工具目录及模式限制为准。动态工具态势只展示其中可调用的名字。
   流式提前执行与普通批次共用预检，目录外调用按原调用 ID 返回 `TOOL_UNAVAILABLE` 和未执行原因。
   提前执行仅覆盖协议已确认顺序的连续只读前缀，遇到串行工具或 `end_reply` 后由正式批次按序接管。

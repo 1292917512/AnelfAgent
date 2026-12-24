@@ -102,8 +102,7 @@ class ToolActivationManager:
     def deactivate(self, group: str, scope: str = "") -> bool:
         """关闭激活分组（双向阀），返回是否确实处于激活。
 
-        关闭会重构 tools 数组（位于请求最前），其后全部缓存前缀重写一次——
-        仅当确认本阶段不再使用该分组时关闭；频繁开关比常驻更伤缓存。
+        原生目录变动会影响后续历史的缓存复用。动态签名模式移除相应的签名批次。
         """
         scope = scope or self.current_scope()
         groups = self._scope_rounds.setdefault(scope, {})
@@ -238,7 +237,7 @@ def _activate_tool_group_tool(group: str, rounds: int = 0) -> str:
         "sticky": sticky,
         **({} if sticky else {"active_rounds": final_rounds}),
         "hint": f"分组已激活，{duration}。以下是该分组的工具摘要，"
-                "后续轮次可按权限原生调用，完整说明可用 list_entity_methods 传 method 或 methods 查询。",
+                "后续按本轮实际工具签名调用，完整说明可用 list_entity_methods 传 method 或 methods 查询。",
         "tools": tools_summary,
     }, ensure_ascii=False, separators=(",", ":"))
 

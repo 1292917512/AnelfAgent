@@ -1,7 +1,7 @@
 """执行轮次的上下文准备与发送快照组装。
 
 模型可见：同一轮保留最新来信和转向，按会话边界显示记忆限制；切回时显示处理进度与积压时间。
-Token：受限会话增加一行提示，最终预算包含工具目录与轮中新增内容。
+Token：受限会话或固定入口增加一行提示，最终预算包含工具目录与轮中新增内容。
 缓存：对话只追加执行链；通知与实时状态仍在动态尾部，不改稳定前缀。
 """
 
@@ -11,6 +11,7 @@ from agent.channel.delivery import observe_delivery_context
 from agent.context.compressor import ContextCompressor
 from agent.context.dynamic import append_execution_status, format_delivery_status
 from agent.context.providers import collect_provider_messages
+from agent.context.usage_rules import DEFERRED_TOOL_ORDER_HINT
 from agent.judgment.evidence import latest_user_text
 from agent.mind.background.context import background_context
 from agent.mind.execution.compression import _compress_context, _precompact_flush
@@ -164,6 +165,7 @@ async def prepare_round_context(
     # 合并新消息可能重建媒体工具目录，以本次模型请求的最终目录为准。
     catalog = () if ctx.summary_only else ctx.active_tools
     state.available_tool_names = frozenset(tool["function"]["name"] for tool in catalog) - ctx.blocked_tools
+    state.tool_view.prepare(ctx)
     exec_context = mind.context.build_execution_context(
         execution_steps, start_time, state.iteration,
         adapter_key=ctx.adapter_key, safety_limit=safety_limit,
@@ -189,16 +191,21 @@ async def prepare_round_context(
         output_blocked="send_message" in ctx.blocked_tools,
         require_output=ctx.require_output, summary_only=ctx.summary_only,
     )
-    llm_messages = (
-        ctx.base_messages + ctx.tool_chain + provider_msgs + [exec_context]
-    )
+    if state.tool_view.tools and not ctx.summary_only:
+        exec_context["content"] += "\n" + DEFERRED_TOOL_ORDER_HINT
+
+    def request_messages() -> list[dict]:
+        chain = ctx.tool_chain if ctx.summary_only else state.tool_view.render(ctx.tool_chain)
+        return ctx.base_messages + chain + provider_msgs + [exec_context]
+
+    llm_messages = request_messages()
     if compressor is not None and not attempted:
         # 补交总结仍发送原目录以保持前缀，只禁止执行工具。窗口需计入实际签名。
-        estimated = ContextCompressor.estimate_request_tokens(llm_messages, ctx.active_tools)
+        estimated = ContextCompressor.estimate_request_tokens(llm_messages, state.tool_view.tools or ctx.active_tools)
         if compressor.should_compress([], last_input_tokens=estimated, scope=ctx.current_scope):
             if await _compact_history(ctx, state, history_end):
                 return [], False
-            llm_messages = ctx.base_messages + ctx.tool_chain + provider_msgs + [exec_context]
+            llm_messages = request_messages()
     deep_probe_hub.acknowledge_base(ctx.current_scope, llm_messages)
     from agent.context.observation import emit_recollection_update
     state.observed_recollection = await emit_recollection_update(provider_msgs, state.observed_recollection)
