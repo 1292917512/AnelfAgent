@@ -254,6 +254,8 @@ class ContextSnapshot:
                 if request := capture.requests.cache_diagnostics():
                     cache["request"] = request
                 snapshot["model"] = model
+                if capture.requests.fallback_window is not None:
+                    snapshot["model_context_window"] = capture.requests.fallback_window
                 snapshot["completed_at"] = time.time()
                 cache.update(status=status, call=call)
                 await asyncio.to_thread(self._finish_capture, capture)

@@ -4,6 +4,7 @@
 """
 import asyncio
 import os
+from collections.abc import Awaitable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial, wraps
 from typing import Any, Callable, Coroutine, ParamSpec, Protocol, TypeVar, cast
@@ -59,6 +60,28 @@ def spawn(coro: Coroutine[Any, Any, Any], *, name: str = "") -> asyncio.Task:
     _background_tasks.add(task)
     task.add_done_callback(_done)
     return task
+
+
+async def wait_or_abort(aw: Awaitable[T], abort_event: asyncio.Event | None) -> tuple[T | None, bool]:
+    """与中断事件竞争。结果已完成时优先保留结果，退出前回收其余任务。"""
+    if abort_event is None:
+        return await aw, False
+    task = asyncio.ensure_future(aw)
+    if abort_event.is_set():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return None, True
+    abort_task = asyncio.ensure_future(abort_event.wait())
+    try:
+        done, _ = await asyncio.wait({task, abort_task}, return_when=asyncio.FIRST_COMPLETED)
+        if abort_task in done and task not in done:
+            return None, True
+        return task.result(), False
+    finally:
+        for pending in (task, abort_task):
+            if not pending.done():
+                pending.cancel()
+        await asyncio.gather(task, abort_task, return_exceptions=True)
 
 
 async def wait_for_event(event: asyncio.Event | asyncio.Condition, timeout: float) -> bool:

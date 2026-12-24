@@ -297,8 +297,8 @@ class WorkflowEngine:
     # ------------------------------------------------------------------
 
     async def _execute_run(self, run_id: str) -> None:
+        from agent.llm.scope_usage import bind_usage_scope, reset_usage_scope
         from agent.mind.background.tasks import current_background_task_id
-        from agent.mind.scope_usage import bind_usage_scope, reset_usage_scope
         from agent.skills.execution import skill_execution
         state = self._runs[run_id]
         scope = state.scope or "_global"

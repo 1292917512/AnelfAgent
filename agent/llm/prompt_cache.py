@@ -101,7 +101,7 @@ def session_cache_key() -> str:
     """
     if not get_config_bool("prompt_cache_key_enabled", True):
         return ""
-    from agent.mind.scope_usage import current_usage_scope
+    from agent.llm.scope_usage import current_usage_scope
     return current_usage_scope().strip()
 
 

@@ -15,6 +15,7 @@ from agent.context.media import build_image_blocks
 from agent.llm.image_utils import image_attachment_source, image_reference_text, may_be_inline_image
 from agent.llm.types import ImageContent
 from agent.messages.media import media_path_reference, media_reference
+from agent.mind.model_route import execution_client
 from core.log import log
 from core.tool_results import parse_tool_result_json
 
@@ -52,7 +53,7 @@ async def apply_vision(
     """按会话行号将图片附回真实发送者，工具与上下文提供者的 user 消息不接收入站附件。"""
     if not images_by_row and not direct:
         return messages
-    config = getattr(mind.models.llm, "config", None)
+    config = getattr(execution_client(mind.models), "config", None)
     vision = config is not None and getattr(config, "supports_vision", False)
     result = list(messages)
     direct_index = _direct_image_target(result, direct[0]) if direct else None
@@ -125,7 +126,7 @@ async def _append_multimodal_result(
     """将工具原图或加载失败提示追加到批次尾部，已有原图只追加复用提示。"""
     if not images:
         return
-    config = getattr(mind.models.llm, "config", None)
+    config = getattr(execution_client(mind.models), "config", None)
     if config is None or not getattr(config, "supports_vision", False):
         return
 

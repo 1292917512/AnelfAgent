@@ -169,8 +169,3 @@ def wire_runtime(
         )
 
     conversation_folder.set_prewarm_hook(prewarm)
-
-    # 会话用量账本接线：scope_usage 只暴露回调接口，落盘由主库实现
-    # （分层纪律：agent/mind 不直接依赖 storage 层）
-    from agent.mind.scope_usage import wire_scope_usage
-    wire_scope_usage(data_center.router.sqlite.upsert_scope_usage)

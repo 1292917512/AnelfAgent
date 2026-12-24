@@ -854,13 +854,13 @@ class TestPromptCacheKey:
         return LLMClient(LLMClientConfig(model="gpt-4.1", api_type="openai"))
 
     def test_scope_bound_carries_key(self) -> None:
-        from agent.mind.scope_usage import bind_usage_scope
+        from agent.llm.scope_usage import bind_usage_scope
 
         token = bind_usage_scope("user_u1")
         try:
             kwargs = self._client()._build_kwargs([{"role": "user", "content": "hi"}])
         finally:
-            from agent.mind.scope_usage import usage_scope_var
+            from agent.llm.scope_usage import usage_scope_var
             usage_scope_var.reset(token)
         assert kwargs["prompt_cache_key"] == "user_u1"
 
@@ -869,7 +869,7 @@ class TestPromptCacheKey:
         assert "prompt_cache_key" not in kwargs
 
     def test_disabled_by_config(self, monkeypatch) -> None:
-        from agent.mind.scope_usage import bind_usage_scope, usage_scope_var
+        from agent.llm.scope_usage import bind_usage_scope, usage_scope_var
 
         monkeypatch.setattr(
             "agent.llm.prompt_cache.get_config_bool",
@@ -883,7 +883,7 @@ class TestPromptCacheKey:
         assert "prompt_cache_key" not in kwargs
 
     def test_responses_path_via_extra(self) -> None:
-        from agent.mind.scope_usage import bind_usage_scope, usage_scope_var
+        from agent.llm.scope_usage import bind_usage_scope, usage_scope_var
 
         token = bind_usage_scope("group_g1")
         try:

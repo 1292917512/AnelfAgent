@@ -273,16 +273,28 @@ Jev 自动调节默认关闭，需要至少两个有区别的可用档位。工�
 
 ## 用量与观测
 
+主循环读取配置中心的 `llm_stream_enabled`。任务指定的 `_model_id` 由 `agent/mind/model_route.py`
+在本地解析，不作为供应商参数。每次请求固定起始客户端，流式调用及其非流式恢复使用同一选择。
+任务作用域内的媒体处理与预算使用选中的模型，嵌套会话保持独立。回退成功时，调用记录和
+上下文快照按实际响应模型的输入窗口展示。
+
 主调用流式失败后将已失败的客户端与异常交给统一恢复链，沿用错误分类：不可重试的失败
 不再对同一客户端补发非流式请求，瞬态失败仍可恢复；模型回退开关、能力筛选、超限窗口筛选
 及全部失败时保留原始异常的规则不变。失败记录仅在单次调用内有效，每个新调用仍优先选定模型。
 工作区运行中的模型名表示首选模型，完成时以结束事件中的实际模型为准，与同次调用的用量一并更新；
 没有模型字段的结束事件保留原名称，按调用 ID 配对，不覆盖并发调用。
 
-- **用量归属**（`agent/mind/scope_usage.py`）：per-scope 累计 LLM 用量与 turns（`scope_usage` 表
+候选重试及回退仍然超时时，执行循环给模型一次自主恢复机会。连续两次调用都超时则结束并记录失败。
+成功响应会重置超时计数，工具轮次不限时也适用。连续输出截断时最多提示三次续写和一次拆分，
+仍截断则结束，不执行残缺的工具调用。
+
+- **用量归属**（`agent/llm/scope_usage.py`）：per-scope 累计 LLM 用量与 turns（`scope_usage` 表
   增量累加），`GET /api/status/usage` 查询。①委托链经 ContextVar 绑定父会话 scope，子代理
   reflect 的用量归属父会话；②`reflect:{uuid}` 一次性 scope 不建统计行（防孤儿行挤爆容量上限后
-  新会话用量被静默丢弃）；③scope 解析链：anything.entity_scope > usage_scope 绑定 > 激活上下文
+  新会话用量被静默丢弃）；③scope 解析链：anything.entity_scope > usage_scope 绑定 > 激活上下文。
+  会话共用增量批次，每 `usage_stats_flush_every` 次模型调用、回复结束、心跳维护及正常关停时提交。
+  由运行时注入批量写入函数，账本先于主库关闭。写入本身失败时恢复该批增量，调用方被取消时先等提交结果，
+  防止已提交数据再次累加。成本总览汇总全部会话，`limit` 仅限制列表条数。
 - **记账口径归一**：提取层按 `usage_prompt_includes_cache` 判定 prompt 是否含缓存（details 包装/
   DeepSeek 命中字段=含；仅原生 Anthropic 字段=不含），命中率一律 `cache_read / total_input_tokens`，
   scope_usage 累计前补回缓存量，输出 `prompt_miss_tokens = prompt - cache_read` 在两种口径下均成立

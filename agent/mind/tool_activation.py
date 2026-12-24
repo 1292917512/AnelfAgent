@@ -35,7 +35,7 @@ def current_owner_scope() -> str:
     未绑定或绑定值非会话 scope（user_/group_）时回退当前激活 scope。
     与 llm_invoker 的 scope 解析链同构（entity_scope > usage_scope > 激活上下文）。
     """
-    from agent.mind.scope_usage import current_usage_scope
+    from agent.llm.scope_usage import current_usage_scope
     bound = current_usage_scope()
     if bound.startswith(("user_", "group_")):
         return bound
@@ -213,7 +213,7 @@ def _activate_tool_group_tool(group: str, rounds: int = 0) -> str:
 
     final_rounds = tool_activation.activate(group, rounds or None)
     sticky = get_config_bool("tool_activation_sticky", True)
-    from agent.mind.scope_usage import is_ephemeral_scope
+    from agent.llm.scope_usage import is_ephemeral_scope
 
     duration = "当前会话内保持激活，不按轮数过期" if sticky else f"持续 {final_rounds} 轮对话"
     if is_ephemeral_scope(current_scope()):

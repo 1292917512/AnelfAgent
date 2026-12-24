@@ -51,6 +51,7 @@ def create_bootstrap() -> FlowMachine:
 
     @machine.node(skip_on_error=False, depends_on=[])
     async def init_storage():
+        from agent.llm.scope_usage import ScopeUsageStats
         from agent.runtime.volumes import ensure_volume_modules
         from agent.storage.data_center import create_data_center
         from agent.storage.volume_restore import consume_pending_restores
@@ -65,6 +66,8 @@ def create_bootstrap() -> FlowMachine:
 
         data_center = create_data_center()
         Lifecycle.register("data_center", data_center, cleanup=data_center.sqlite.close, critical_cleanup=True)
+        usage = ScopeUsageStats(data_center.sqlite.upsert_scope_usage)
+        Lifecycle.register("scope_usage", usage, on_tick=usage.flush, cleanup=usage.flush)
         log("DataCenter 已创建")
         return data_center
 

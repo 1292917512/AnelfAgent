@@ -539,9 +539,10 @@ class ContextCompressor:
         相同内容字符串/媒体块的估算结果按进程内缓存复用（思考循环每轮全量估算场景）。
 
         """
+        if not messages:
+            return 0
         parts: List[str] = []
         media_tokens = 0
-        total_chars = 0
         for msg in messages:
             content = msg.get("content")
             if isinstance(content, str):
@@ -601,7 +602,6 @@ class ContextCompressor:
                         encrypted = item.get("encrypted_content")
                         if isinstance(encrypted, str):
                             media_tokens += len(encrypted) // _CHARS_PER_TOKEN
-        total_chars = sum(len(p) for p in parts)
         enc = _get_tiktoken_encoding()
         if enc is not None:
             try:
@@ -613,7 +613,7 @@ class ContextCompressor:
                 )
             except Exception:
                 pass  # 编码异常（如特殊 token 序列）回退字符估算
-        return total_chars // _CHARS_PER_TOKEN + media_tokens
+        return sum(map(len, parts)) // _CHARS_PER_TOKEN + media_tokens
 
     @staticmethod
     def estimate_tool_tokens(tools: Optional[List[Dict]]) -> int:

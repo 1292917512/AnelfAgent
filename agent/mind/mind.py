@@ -40,7 +40,8 @@ if TYPE_CHECKING:
     from agent.memory.memory_store import MemoryStore
     from agent.messages import CharacterAgent, Everything
     from agent.mind.background.tasks import BackgroundTaskRegistry
-    from agent.mind.llm_invoker import ModelInvoker, ModelRuntime
+    from agent.mind.llm_invoker import ModelInvoker
+    from agent.mind.model_route import ModelRuntime
     from agent.mind.prefrontal_cortex import PrefrontalCortex
     from agent.mind.push import PushHub
     from agent.mind.recall.inputs import Recollection

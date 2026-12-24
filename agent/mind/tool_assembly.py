@@ -270,7 +270,7 @@ class ToolAssembly:
 
     def _touch_scope(self, scope: str) -> None:
         """保留最近 128 个会话的工具目录，限制跨回复缓存占用。"""
-        from agent.mind.scope_usage import is_ephemeral_scope
+        from agent.llm.scope_usage import is_ephemeral_scope
         from core.conversation_scope import current_scope
 
         if not scope or (is_ephemeral_scope(scope) and current_scope() == scope):

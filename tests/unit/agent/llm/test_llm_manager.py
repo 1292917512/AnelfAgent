@@ -348,18 +348,21 @@ async def test_stream_idle_window_honors_caller_timeout(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_fallback_preserves_tools_and_options(tmp_path) -> None:
+async def test_fallback_preserves_tools_and_options(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(LLMClient, "get_model_info", staticmethod(lambda model: {}))
+    observer = RequestObservation()
     manager = LLMManager(str(tmp_path / "llm.json"))
     primary = _client("primary")
     fallback = _client("fallback")
     primary.chat = AsyncMock(side_effect=RuntimeError("down"))
     fallback.chat = AsyncMock(return_value=ChatResult(content="fallback"))
+    primary.config.context_window, fallback.config.context_window = 64000, 32000
     manager._clients = {"primary": primary, "fallback": fallback}
     manager._type_priorities = {"chat": ["primary", "fallback"]}
 
     result = await manager.chat_with_fallback(
         [{"role": "user", "content": "hello"}],
-        client=primary,
+        client=primary, request_observer=observer,
         options={"temperature": 0.2},
         tools=[{"type": "function", "function": {"name": "lookup"}}],
         tool_choice="auto",
@@ -368,6 +371,7 @@ async def test_fallback_preserves_tools_and_options(tmp_path) -> None:
     )
 
     assert result.content == "fallback"
+    assert observer.fallback_window == 32000
     fallback.chat.assert_awaited_once()
     kwargs = fallback.chat.await_args.kwargs
     assert kwargs["options"] == {"temperature": 0.2}

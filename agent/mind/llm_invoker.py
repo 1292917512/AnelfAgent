@@ -11,13 +11,14 @@ import asyncio
 import time
 import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.context import audit as context_audit
 from agent.context.message_schema import normalize_for_send
 from agent.llm import ChatResult, LLMCallAborted
 from agent.llm.llm_client import LLMClient
 from agent.llm.request_observation import RequestObservation, observation_kwargs
+from agent.mind.model_route import ModelRequest, ModelRuntime, context_length, execution_client
 from core.event_bus import (
     EVENT_THINKING_LLM_DISPATCH,
     EVENT_THINKING_LLM_END,
@@ -27,9 +28,6 @@ from core.event_bus import (
 from core.log import log
 
 if TYPE_CHECKING:
-    from agent.config import MindConfig
-    from agent.llm import ChatModel
-    from agent.llm.llm_manager import LLMManager
     from agent.llm.types import ToolCall
     from agent.messages import Everything
     from agent.mind.execution.tool_view import ToolView
@@ -50,26 +48,6 @@ def _llm_end_transcript_hook_registered() -> bool:
         )
     except Exception:
         return False
-
-
-class ModelRuntime(Protocol):
-    """模型调用所需的实时配置与客户端。"""
-
-    config: MindConfig
-    llm: ChatModel
-    llm_manager: LLMManager | None
-
-
-def _merge_llm_options(session_params: dict, options: Optional[dict]) -> dict:
-    """合并 LLM 调用选项：调用方 options + 会话级参数覆盖。
-
-    思考等级不做全局兜底——是否思考由选用的模型自己决定（模型配置的
-    reasoning_effort / thinking 契约），对话层不统一注入档位。
-    """
-    merged_options = dict(options or {})
-    if session_params:
-        merged_options.update(session_params)
-    return merged_options
 
 
 async def _close_agen(agen: Any) -> None:
@@ -120,15 +98,11 @@ class ModelInvoker:
 
     def get_context_length(self) -> int:
         """获取当前模型窗口：模型元数据优先，配置兜底，0 表示未知。"""
-        client = self._runtime.llm
-        if not isinstance(client, LLMClient):
-            return 0
-        info = LLMClient.get_model_info(client.config.litellm_model or "")
-        return info.get("max_input_tokens") or info.get("max_tokens") or client.config.context_window or 0
+        return context_length(execution_client(self._runtime))
 
     def get_max_output(self) -> int:
         """获取当前输出预算：显式配置优先，模型元数据兜底，0 表示未知。"""
-        client = self._runtime.llm
+        client = execution_client(self._runtime)
         if not isinstance(client, LLMClient):
             return 0
         if client.config.max_tokens:
@@ -154,7 +128,7 @@ class ModelInvoker:
     ) -> ChatResult:
         """统一 LLM 调用（带重试、模型回退和事件追踪）。
 
-        stream=True 时优先走主客户端流式（增量经 on_delta 上报），
+        stream=True 时优先走选定客户端流式（增量经 on_delta 上报），
         流式失败交给非流式统一恢复路径；不可重试的失败不重复请求同一客户端。
         cache_tail_anchor=False 声明本调用是一次性的（前缀+尾部不会再被
         原样重发），缓存装饰省略链尾增量锚点以免写入永不命中的条目。
@@ -163,7 +137,9 @@ class ModelInvoker:
         registered_tools = tools
         if tool_view is not None and tool_view.tools is not None:
             tools = tool_view.tools
-        model_name = runtime.llm.config.model if isinstance(runtime.llm, LLMClient) else "unknown"
+        request = ModelRequest.resolve(runtime, self.session_params, options)
+        client = request.client
+        model_name = client.config.model if isinstance(client, LLMClient) else "unknown"
         call_id = uuid.uuid4().hex
 
         # 前缀稳定性守卫（normalize 前，_layer 标签尚存）：对前缀层消息逐条哈希
@@ -171,7 +147,7 @@ class ModelInvoker:
         # 归因随快照落盘 records.jsonl（轻量观测版，不阻断调用）。
         # 须先于 try_capture 计算，归因才能并入本次快照。
         from agent.context.prefix_guard import prefix_guard
-        from agent.mind.scope_usage import current_usage_scope, is_ephemeral_scope
+        from agent.llm.scope_usage import current_stats, current_usage_scope, is_ephemeral_scope
         from core.conversation_scope import current_scope
 
         # 委托调用的费用归父会话，前缀对比与空闲计时归实际执行会话。
@@ -199,7 +175,7 @@ class ModelInvoker:
             capture = await context_snapshot.try_capture(
                 messages, tools, model_name, kind=purpose, scope=_guard_scope,
                 prefix_drift=prefix_drift, legal_break=legal_break, call_id=call_id,
-                context_length=self.get_context_length,
+                context_length=lambda: context_length(client),
             )
         except Exception as exc:
             log(f"快照捕获失败，继续模型调用: {type(exc).__name__}", "DEBUG", tag="快照")
@@ -209,8 +185,7 @@ class ModelInvoker:
         # 按主客户端线型判定，回退候选的供应商适配在 llm_manager）
         from agent.llm.prompt_cache import decorate_messages, is_anthropic_wire, observe_scope_idle
         hook_messages = messages
-        _llm = runtime.llm
-        _llm_cfg = getattr(_llm, "config", None)
+        _llm_cfg = getattr(client, "config", None)
         messages = decorate_messages(messages, anthropic=is_anthropic_wire(
             getattr(_llm_cfg, "litellm_model", "") or "",
             getattr(_llm_cfg, "api_type", "") or "",
@@ -272,11 +247,10 @@ class ModelInvoker:
         t0 = time.monotonic()
         try:
             if stream:
-                stream_client = runtime.llm
                 try:
                     result = await self.chat_stream_once(
                         messages, tools,
-                        tool_choice=tool_choice, options=options, on_delta=on_delta,
+                        tool_choice=tool_choice, request=request, on_delta=on_delta,
                         on_tool_call_ready=dispatch_ready if on_tool_call_ready else None,
                         abort_event=abort_event, **observation,
                     )
@@ -297,10 +271,9 @@ class ModelInvoker:
                             pass  # 重置通知失败不影响回退
                     result = await _race_abort(
                         self.chat_with_retry(
-                            messages, tools, tool_choice=tool_choice, options=options,
+                            messages, tools, tool_choice=tool_choice, request=request,
                             purpose=purpose,
-                            previous_failure=(stream_client, stream_exc)
-                            if isinstance(stream_client, LLMClient) else None,
+                            previous_failure=(client, stream_exc) if isinstance(client, LLMClient) else None,
                             **observation,
                         ),
                         abort_event,
@@ -308,7 +281,7 @@ class ModelInvoker:
             else:
                 result = await _race_abort(
                     self.chat_with_retry(
-                        messages, tools, tool_choice=tool_choice, options=options, purpose=purpose, **observation,
+                        messages, tools, tool_choice=tool_choice, request=request, purpose=purpose, **observation,
                     ),
                     abort_event,
                 )
@@ -373,18 +346,15 @@ class ModelInvoker:
                 result.usage, kind=purpose, model=response_model,
                 protocol=protocol, phase=requests.phase, ttft_ms=result.ttft_ms,
             )
-            if usage_owner:
-                from agent.mind.scope_usage import scope_usage_stats
-                scope_usage_stats.record(usage_owner, purpose, result.usage)
+            if usage_owner and (stats := current_stats()) is not None:
+                stats.record(usage_owner, result.usage)
             log(
                 f"LLM 用量: prompt={result.usage.prompt_tokens} "
                 f"cache_read={result.usage.cache_read_input_tokens} "
                 f"cache_creation={result.usage.cache_creation_input_tokens}",
                 "DEBUG", tag="思维",
             )
-            llm_client = runtime.llm if isinstance(runtime.llm, LLMClient) else None
-            if llm_client:
-                max_ctx = self.get_context_length()
+            max_ctx = requests.fallback_window if requests.fallback_window is not None else context_length(client)
         else:
             # usage 缺失埋点：流式端点/网关未返回 usage 时缓存统计不可用
             from agent.context.cache_stats import cache_usage_tracker
@@ -446,32 +416,20 @@ class ModelInvoker:
             purpose: str = "reply",
             previous_failure: tuple[LLMClient, Exception] | None = None,
             request_observer: RequestObservation | None = None,
+            request: ModelRequest | None = None,
     ) -> ChatResult:
         runtime = self._runtime
         mc = runtime.config
-        merged_options = _merge_llm_options(self.session_params, options)
-
-        model_override_id = merged_options.pop("_model_id", None)
-        final_options = merged_options or None
+        request = request or ModelRequest.resolve(runtime, self.session_params, options)
+        client, final_options = request.client, request.options
 
         if runtime.llm_manager:
-            if model_override_id:
-                # 执行路径：覆盖模型不存在或已停用时回退默认
-                primary = runtime.llm_manager.get_enabled_client(model_override_id)
-                if not primary:
-                    from core.log import log
-                    log(f"指定模型 '{model_override_id}' 不可用（不存在或已停用），回退到默认模型", "WARNING", tag="思维")
-                    primary = runtime.llm if isinstance(runtime.llm, LLMClient) else None
-            else:
-                primary = runtime.llm if isinstance(runtime.llm, LLMClient) else None
-            if primary is not None and not primary.config.enabled:
-                primary = runtime.llm_manager.get_default()
             result = await runtime.llm_manager.chat_with_fallback(
                 messages,
                 options=final_options,
                 tools=tools,
                 tool_choice=tool_choice,
-                client=primary,
+                client=client if isinstance(client, LLMClient) else None,
                 max_retries=mc.llm_max_retries,
                 timeout=mc.llm_timeout,
                 purpose=purpose,
@@ -487,7 +445,6 @@ class ModelInvoker:
 
                 if not classify_llm_error(previous_failure[1]).retryable:
                     raise previous_failure[1]
-            client = runtime.llm
             if request_observer is not None and isinstance(client, LLMClient):
                 pending = client.chat(messages, options=final_options, tools=tools, tool_choice=tool_choice,
                                       request_observer=request_observer)
@@ -510,6 +467,7 @@ class ModelInvoker:
             on_tool_call_ready: Optional[Any] = None,
             abort_event: Optional[asyncio.Event] = None,
             request_observer: RequestObservation | None = None,
+            request: ModelRequest | None = None,
     ) -> ChatResult:
         """主客户端单次流式调用，增量经 on_delta 上报，聚合为 ChatResult 返回。
 
@@ -520,20 +478,18 @@ class ModelInvoker:
         （early_tool_calls），执行层据此在流继续生成时提前分发。
         """
         runtime = self._runtime
-        if not isinstance(runtime.llm, LLMClient):
+        request = request or ModelRequest.resolve(runtime, self.session_params, options)
+        client = request.client
+        if not isinstance(client, LLMClient):
             raise RuntimeError("当前 LLM 客户端不支持流式调用")
         mc = runtime.config
-        merged_options = _merge_llm_options(self.session_params, options)
-        merged_options.pop("_model_id", None)
-        final_options = merged_options or None
 
         from agent.llm.stream_aggregate import StreamAggregator
 
         aggregator = StreamAggregator()
         observation = observation_kwargs(request_observer)
-        client = runtime.llm
         stream_iter = client.chat_stream(
-            messages, options=final_options, tools=tools, tool_choice=tool_choice, **observation,
+            messages, options=request.options, tools=tools, tool_choice=tool_choice, **observation,
         ).__aiter__()
         # 总时长天花板（与管理器流式路径 ceiling_mult=20 同口径）：防端点
         # 以"周期性吐字节"方式吊流——每 chunk 都有活动、空闲超时永不触发

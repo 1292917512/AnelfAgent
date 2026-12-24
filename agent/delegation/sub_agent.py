@@ -26,8 +26,8 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from agent.llm.scope_usage import current_usage_scope
 from agent.mind.background.tasks import current_background_task_id
-from agent.mind.scope_usage import current_usage_scope
 from core.log import log
 from core.trace_session import thinking_session
 

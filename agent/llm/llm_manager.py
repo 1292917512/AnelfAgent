@@ -745,6 +745,8 @@ class LLMManager(BaseEntity):
                 )
                 if index:
                     info(f"{label} 回退成功", tag="模型")
+                    if request_observer is not None and isinstance(candidate, LLMClient):
+                        request_observer.fallback_window = candidate.input_window
                 if record_usage:
                     self._record_internal_usage(result, candidate, purpose, observer)
                 return result
@@ -789,11 +791,7 @@ class LLMManager(BaseEntity):
     def _record_internal_usage(
         result: ChatResult, client: LLMClient, purpose: str, observer: RequestObservation | None = None,
     ) -> None:
-        """把内部辅助调用的 usage 记入缓存命中统计与 scope 成本账本（fail-open）。
-
-        与 ModelInvoker.invoke 的主对话记账同口径；agent.llm 不顶层依赖
-        agent.mind（避免循环引用），此处延迟导入。
-        """
+        """内部辅助调用与主对话共用缓存命中和会话成本统计口径。"""
         try:
             from agent.context.cache_stats import cache_usage_tracker
             protocol = observer.protocol.value if observer and observer.protocol else ""
@@ -804,12 +802,12 @@ class LLMManager(BaseEntity):
             cache_usage_tracker.record(
                 result.usage, kind=purpose, model=model, protocol=protocol, ttft_ms=result.ttft_ms,
             )
-            from agent.mind.scope_usage import current_usage_scope, scope_usage_stats
+            from agent.llm.scope_usage import current_stats, current_usage_scope
             scope = current_usage_scope()
-            if scope:
-                scope_usage_stats.record(scope, purpose, result.usage)
-        except Exception:
-            pass  # 记账失败不影响调用结果
+            if scope and (stats := current_stats()) is not None:
+                stats.record(scope, result.usage)
+        except Exception as exc:
+            log(f"辅助调用用量统计失败: {exc}", "DEBUG", tag="统计")
 
     @staticmethod
     def _messages_for_candidate(

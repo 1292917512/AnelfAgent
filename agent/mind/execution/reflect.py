@@ -13,10 +13,11 @@ from typing import TYPE_CHECKING
 
 from agent.mind.execution.loop import think_loop
 from agent.mind.execution.state import ThinkMode
-from agent.mind.execution.tool_execution import _await_with_abort
+from agent.mind.model_route import task_model
 from agent.mind.think_session import think_session
 from agent.mind.tools.core import build_reflect_blocklist, select_reflect_tools
 from core.activity import activity_scope, activity_step
+from core.async_helper import wait_or_abort
 from core.log import log
 from core.tool_context import tool_request
 
@@ -52,19 +53,23 @@ async def reflect_entry(
     output_policy = "放开外发" if allow_output_tools else "禁用外发"
     interrupts = getattr(mind, "interrupts", None)
     turn_id = uuid.uuid4().hex[:8]
-    with think_session(mind.tool_assembly, reflect_scope, with_token=False), tool_request(reflect_scope, inherit=True), \
-            interrupts.execution(turn_id, reflect_scope) if interrupts is not None else nullcontext():
+    with (
+        think_session(mind.tool_assembly, reflect_scope, with_token=False),
+        task_model(reflect_scope, options),
+        tool_request(reflect_scope, inherit=True),
+        interrupts.execution(turn_id, reflect_scope) if interrupts is not None else nullcontext(),
+    ):
         async with activity_scope(turn_id, reflect_scope, can_stop=True) as activity:
             if completion is not None:
                 completion["turn_id"] = turn_id
             async with activity_step("tool_prepare") as step:
-                prepared, aborted = await _await_with_abort(select_reflect_tools(
+                prepared, _ = await wait_or_abort(select_reflect_tools(
                     mind.tool_assembly, adapter_key=adapter_key, scope=reflect_scope,
                     tool_tags=tool_tags, inherited_tools=inherited_tools, preferred_tool_order=preferred_tool_order,
                 ), interrupts.event(reflect_scope) if interrupts is not None else None)
-                if aborted:
+                if prepared is None:
                     step.status = "interrupted"
-            if aborted:
+            if prepared is None:
                 activity.status = "cancelled"
                 if completion is not None:
                     completion.update(reason="interrupted", turn_id=turn_id)

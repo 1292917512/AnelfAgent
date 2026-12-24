@@ -50,8 +50,8 @@ def think_session(
         clear_dynamic_tools: 常驻会话退出时是否按粘性配置清理动态工具
     """
     from agent.channel.context import bind_current_channel, reset_current_channel
+    from agent.llm.scope_usage import is_ephemeral_scope
     from agent.messages import parse_entity_scope
-    from agent.mind.scope_usage import is_ephemeral_scope
     from agent.mind.tool_activation import tool_activation
     from agent.security.session_token import bind_token, generate_token, reset_token
     from core.conversation_scope import bind_scope, reset_scope

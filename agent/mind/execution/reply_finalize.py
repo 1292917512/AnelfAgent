@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Dict, List, Optional
 
+from agent.llm.scope_usage import current_stats
 from agent.messages.execution_summary import EXECUTION_HEADER, compact_summary_for_history
 from agent.mind.execution.operation_preview import ExecutionReport, build_execution_report
 from agent.storage.work_history import WorkReceipt
@@ -150,16 +151,12 @@ async def complete_reply(
     content = (content or "").strip()
     execution_summary = report.summary if report else ""
 
-    # 会话用量账本：REPLY 完成 turns+1 并把该会话累计增量落盘
-    # （fail-open：统计失败绝不影响回复完成路径）
-    _scope = getattr(anything, "entity_scope", "") if anything is not None else ""
-    if _scope:
-        try:
-            from agent.mind.scope_usage import scope_usage_stats
-            scope_usage_stats.turn(_scope)
-            await scope_usage_stats.flush(_scope)
-        except Exception:
-            pass  # 统计失败不影响主流程
+    _scope = getattr(anything, "entity_scope", "")
+    try:
+        if _scope and (stats := current_stats()) is not None:
+            await stats.finish_turn(_scope)
+    except Exception as exc:
+        log(f"回复用量统计失败: {exc}", "DEBUG", tag="统计")
 
     # 用户 hook（reply_end）：fire 型事件（记录/通知类脚本挂点）。空配置零开销
     from agent.hooks import hooks_active, run_event_hooks
@@ -170,8 +167,8 @@ async def complete_reply(
                 iterations=iterations, error=error,
                 summary=execution_summary[:400],
             )
-        except Exception:
-            pass  # hook 失败不影响回复完成
+        except Exception as exc:
+            log(f"回复结束钩子失败: {exc}", "DEBUG", tag="思维")
 
     # 回复上下文快照：completion 已写入完整消息链时带出（冻结副本），
     # 供 hooks_llm 钩子面以 transcript 档位并行消费；error / 缺失为空列表。
@@ -187,6 +184,7 @@ async def complete_reply(
         "content": content[:100] if content else "",
         "iterations": iterations,
         "error": error,
+        "delivery_status": (completion or {}).get("delivery_status", "pending"),
         "reason": "failed" if error else (completion or {}).get("reason", "completed"),
         "execution_summary": execution_summary,
         "executed_tools": report.facts if report else [],

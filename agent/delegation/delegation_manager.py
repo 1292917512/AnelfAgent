@@ -41,8 +41,8 @@ from agent.delegation.sub_agent import (
     normalize_role,
     reset_delegation_id,
 )
+from agent.llm.scope_usage import bind_usage_scope, reset_usage_scope
 from agent.mind.background.tasks import BackgroundTaskRegistry
-from agent.mind.scope_usage import bind_usage_scope, reset_usage_scope
 from core.event_bus import (
     EVENT_DELEGATION_PROGRESS,
     EVENT_DELEGATION_RESOLVED,

@@ -14,9 +14,9 @@ from agent.delegation import journal
 from agent.delegation.delegate_tool import delegate_task, delegation_manager_port, follow_up_agent
 from agent.delegation.delegation_manager import DelegationManager
 from agent.delegation.dispatch import dispatch_delegations
+from agent.llm.scope_usage import bind_usage_scope, reset_usage_scope
 from agent.mind.background.tasks import BackgroundTaskRegistry
 from agent.mind.interrupt import InterruptRegistry
-from agent.mind.scope_usage import bind_usage_scope, reset_usage_scope
 from core.event_bus import EVENT_THINKING_TOOL_END, EVENT_THINKING_TOOL_START, event_bus
 
 SCOPE = "user_webui:web_user#cooperation"

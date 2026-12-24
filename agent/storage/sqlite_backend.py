@@ -5,6 +5,7 @@ import contextlib
 import json
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, NotRequired, Optional, TypedDict, Unpack
@@ -1261,16 +1262,18 @@ class SqliteBackend:
     # 会话级用量统计（增量累加账本）
     # ------------------------------------------------------------------
 
-    async def upsert_scope_usage(self, scope_key: str, delta: dict) -> None:
-        """把一个 scope 的用量增量累加写入（不存在则建行）。
-
-        delta 键：turns/llm_calls/prompt_tokens/completion_tokens/total_tokens/
-        cache_read_tokens（缺失按 0）。累加语义——多次 flush 幂等于总和。
-        """
-        if not scope_key:
+    async def upsert_scope_usage(self, batch: Mapping[str, Mapping[str, int]]) -> None:
+        """每批会话用量在同一事务中增量提交。"""
+        now = time.time_ns()
+        rows = [
+            (scope, delta.get("turns", 0), delta.get("llm_calls", 0), delta.get("prompt_tokens", 0),
+             delta.get("completion_tokens", 0), delta.get("total_tokens", 0), delta.get("cache_read_tokens", 0), now)
+            for scope, delta in batch.items() if scope
+        ]
+        if not rows:
             return
         async with self._write_tx() as db:
-            await db.execute(
+            await db.executemany(
                 """
                 INSERT INTO scope_usage(scope_key, turns, llm_calls, prompt_tokens,
                                         completion_tokens, total_tokens, cache_read_tokens, updated_ns)
@@ -1284,18 +1287,20 @@ class SqliteBackend:
                     cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
                     updated_ns = excluded.updated_ns
                 """,
-                (
-                    scope_key,
-                    int(delta.get("turns", 0) or 0),
-                    int(delta.get("llm_calls", 0) or 0),
-                    int(delta.get("prompt_tokens", 0) or 0),
-                    int(delta.get("completion_tokens", 0) or 0),
-                    int(delta.get("total_tokens", 0) or 0),
-                    int(delta.get("cache_read_tokens", 0) or 0),
-                    time.time_ns(),
-                ),
+                rows,
             )
             await db.commit()
+
+    async def scope_usage_totals(self) -> dict[str, int]:
+        """汇总整张账表，独立于分会话排行榜的显示上限。"""
+        db = await self._get_db()
+        async with db.execute(
+            "SELECT COUNT(*), SUM(turns), SUM(llm_calls), SUM(prompt_tokens), SUM(completion_tokens), "
+            "SUM(total_tokens), SUM(cache_read_tokens) FROM scope_usage"
+        ) as cursor:
+            row = await cursor.fetchone()
+        fields = ("scopes", "turns", "llm_calls", "prompt_tokens", "completion_tokens", "total_tokens", "cache_read_tokens")
+        return {name: int(value or 0) for name, value in zip(fields, row or (), strict=True)}
 
     async def list_scope_usage(self, limit: int = 100) -> list[dict]:
         """按总 token 用量降序列出会话统计（API 用）。

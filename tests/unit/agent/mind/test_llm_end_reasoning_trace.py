@@ -32,7 +32,7 @@ def _result(reasoning: str) -> ChatResult:
 
 def _invoker(result: ChatResult) -> ModelInvoker:
     client = object.__new__(LLMClient)
-    client.config = SimpleNamespace(model="fake", name="fake", litellm_model="", api_type="")
+    client.config = SimpleNamespace(model="fake", name="fake", litellm_model="", api_type="", context_window=128000)
 
     async def _chat(messages, tools, **kwargs):
         return result
@@ -45,7 +45,6 @@ def _invoker(result: ChatResult) -> ModelInvoker:
     )
     invoker = ModelInvoker(mind)
     invoker.chat_with_retry = _chat
-    invoker.get_context_length = lambda: 128000
     return invoker
 
 
@@ -76,7 +75,8 @@ async def test_reflection_uses_private_baseline_without_changing_usage_owner(tmp
 
     from agent.context import snapshot as snapshots
     from agent.context.prefix_guard import prefix_guard
-    from agent.mind.scope_usage import bind_usage_scope, reset_usage_scope, scope_usage_stats
+    from agent.llm import scope_usage
+    from agent.llm.scope_usage import bind_usage_scope, reset_usage_scope
     from agent.mind.think_session import think_session
     from agent.mind.tool_assembly import ToolAssembly
 
@@ -84,8 +84,8 @@ async def test_reflection_uses_private_baseline_without_changing_usage_owner(tmp
     observer.set_continuous(True)
     monkeypatch.setattr(snapshots, "_SNAPSHOT_DIR", str(tmp_path))
     monkeypatch.setattr(snapshots, "context_snapshot", observer)
-    record = Mock()
-    monkeypatch.setattr(scope_usage_stats, "record", record)
+    ledger = Mock(spec=scope_usage.ScopeUsageStats)
+    monkeypatch.setattr(scope_usage, "current_stats", lambda: ledger)
     parent, child = "test-parent", "reflect:billing"
     result = _result("")
     previous = prefix_guard.request_prefix(parent, "reflect")
@@ -97,7 +97,7 @@ async def test_reflection_uses_private_baseline_without_changing_usage_owner(tmp
             assert observer.get()["model_context_window"] == 128000
             assert (child, "reflect") in observer._baselines
             assert (child, "reflect") in prefix_guard._requests
-        record.assert_called_once_with(parent, "reflect", result.usage)
+        ledger.record.assert_called_once_with(parent, result.usage)
         assert not observer._baselines
         assert (child, "reflect") not in prefix_guard._requests
         assert prefix_guard.request_prefix(parent, "reflect") is previous
@@ -198,6 +198,7 @@ class TestReasoningTracePayload:
 
         async def chat(messages, tools, **kwargs):
             sent.append((messages, tools))
+            kwargs["request_observer"].fallback_window = 32000
             assert observer.get()["cache"]["status"] == "pending"
             return result
 
@@ -219,6 +220,7 @@ class TestReasoningTracePayload:
         data = observer.get()
         assert data["call_id"] == ends[0]["call_id"] == data["cache"]["call"]["call_id"]
         assert data["model"] == "actual-fallback-model"
+        assert data["model_context_window"] == ends[0]["max_tokens"] == 32000
         assert data["cache"]["call"]["kind"] == "reflect"
         assert data["cache"]["call"]["cache_hit_rate"] == ends[0]["usage"]["cache_hit_rate"] == 0.8
         assert sent[0][1] == tools

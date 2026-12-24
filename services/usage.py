@@ -1,7 +1,7 @@
 """会话用量服务 -- per-scope 累计 LLM 用量与回复轮数查询（Web API 用）。
 
 分层：web/routers → 本服务 → runtime（mind + data_center.sqlite）。
-数据源为主库 scope_usage 表（增量累加账本，见 agent/mind/scope_usage.py）；
+数据源为主库 scope_usage 表（增量累加账本，见 agent/llm/scope_usage.py）；
 内存 snapshot 仅作尚未落盘窗口的补充视图。
 """
 
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+from core.log import log
 from services._runtime import get_runtime
 
 
@@ -30,16 +31,14 @@ class UsageService:
         prompt_miss_tokens = prompt_tokens - cache_read_tokens（真实计费输入）：
         DeepSeek 口径 prompt_tokens 含缓存命中，消费方把两者相加会重复计。
         """
-        rows = await self.list_usage(limit=500)
-        totals = {
-            "scopes": len(rows),
-            "turns": sum(r.get("turns", 0) for r in rows),
-            "llm_calls": sum(r.get("llm_calls", 0) for r in rows),
-            "prompt_tokens": sum(r.get("prompt_tokens", 0) for r in rows),
-            "completion_tokens": sum(r.get("completion_tokens", 0) for r in rows),
-            "total_tokens": sum(r.get("total_tokens", 0) for r in rows),
-            "cache_read_tokens": sum(r.get("cache_read_tokens", 0) for r in rows),
-        }
+        totals = dict.fromkeys(("scopes", "turns", "llm_calls", "prompt_tokens", "completion_tokens",
+                                "total_tokens", "cache_read_tokens"), 0)
+        rt = get_runtime()
+        if rt is not None:
+            try:
+                totals = await rt.mind.conversation_data.router.sqlite.scope_usage_totals()
+            except Exception as exc:
+                log(f"会话用量汇总读取失败: {exc}", "WARNING", tag="统计")
         totals["prompt_miss_tokens"] = max(
             0, totals["prompt_tokens"] - totals["cache_read_tokens"],
         )
@@ -47,8 +46,9 @@ class UsageService:
 
     def pending_snapshot(self) -> Dict[str, Dict[str, int]]:
         """内存中尚未落盘的增量视图（调试用；权威值在 DB）。"""
-        from agent.mind.scope_usage import scope_usage_stats
-        return scope_usage_stats.snapshot()
+        from agent.llm.scope_usage import current_stats
+        stats = current_stats()
+        return stats.snapshot() if stats is not None else {}
 
     def embedding_usage(self, days: int = 14) -> Dict[str, Any]:
         """embedding 调用日级账本（主 Embedder 引擎口径，见 embedding/usage.py）。"""

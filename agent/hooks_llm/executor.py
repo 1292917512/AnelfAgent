@@ -270,7 +270,7 @@ class HookExecutor:
         actor = bind_log_actor(f"钩子@{spec.name}")
         usage_token = None
         if ctx.scope:
-            from agent.mind.scope_usage import bind_usage_scope
+            from agent.llm.scope_usage import bind_usage_scope
             usage_token = bind_usage_scope(ctx.scope)
         try:
             async with hook_execution(spec.name, spec.event, spec.mode, source=spec.source, scope=ctx.scope) as run:
@@ -342,7 +342,7 @@ class HookExecutor:
                 "WARNING", tag="钩子")
         finally:
             if usage_token is not None:
-                from agent.mind.scope_usage import reset_usage_scope
+                from agent.llm.scope_usage import reset_usage_scope
                 reset_usage_scope(usage_token)
             reset_log_actor(actor)
             _RecursionGuard.exit(token)
