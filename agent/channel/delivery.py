@@ -127,23 +127,25 @@ def delivered_inputs() -> frozenset[int]:
     return capture.delivered if capture and capture.active else frozenset()
 
 
-def record_delivery(scope: str) -> None:
+def record_delivery(scope: str, *, interim: bool = False) -> None:
     """记录当前会话已成功发送的次数。"""
     capture = _capture.get()
     if capture and capture.active and scope == capture.scope:
         from core.activity import mark_turn
         mark_turn("delivered")
+        if interim:
+            return
         capture.delivered |= capture.inputs
         capture.count += 1
 
 
-async def confirm_delivery(scope: str, inputs: frozenset[int]) -> None:
+async def confirm_delivery(scope: str, inputs: frozenset[int], *, interim: bool = False) -> None:
     """投递已经发生，确认失败只上报，不能将发送动作重试。"""
     capture = _capture.get()
     if not capture or not capture.active:
         return
     if scope == capture.scope:
-        record_delivery(scope)
+        record_delivery(scope, interim=interim)
     elif inputs and capture.acknowledge:
         try:
             await capture.acknowledge(scope, inputs)

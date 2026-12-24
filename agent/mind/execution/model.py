@@ -2,7 +2,7 @@
 
 Model Experience:
 - 模型看到什么：可用图片与文字证据继续参与决策，未投送的原图在原位置标明。
-- token 影响：定位坏图后可重试其余图，再按需尝试兼容格式和文字证据，各一次。
+- token 影响：坏图按需降级；所有候选超时后最多追加一次短提示，得到响应才重置。
 - 缓存影响：只规整模型拒绝的请求输入，保留完整执行记录和无关前缀。
 """
 
@@ -23,7 +23,10 @@ from agent.llm.image_recovery import (
 from agent.llm.image_utils import is_corrupt_inline_image
 from agent.mind.execution.compression import _handle_overflow
 from agent.mind.execution.state import ExecutionContext, RoundState, ThinkMode
-from agent.mind.execution.tool_execution import _await_with_abort, _EarlyToolRunner
+from agent.mind.execution.tool_execution import _EarlyToolRunner
+from agent.mind.model_route import execution_client
+from core.async_helper import wait_or_abort
+from core.config import get_config_bool
 from core.log import log
 
 if TYPE_CHECKING:
@@ -31,15 +34,8 @@ if TYPE_CHECKING:
 
 
 def _streaming_enabled() -> bool:
-    """流式内核开关（配置 mind_streaming_enabled，默认开）。
-
-    流式只产生过程事件（assistant_delta），回复出口为统一频道管道；end_reply 只结束 —— 多频道语义不受影响。
-    """
-    try:
-        from core.config import get_config_bool
-        return get_config_bool("mind_streaming_enabled", True)
-    except Exception:
-        return True
+    """与配置中心和环境变量共用流式开关。"""
+    return get_config_bool("llm_stream_enabled", True)
 
 
 _PROMPT_TIMEOUT = (
@@ -64,7 +60,14 @@ def _record_llm_abort(
 
 
 def _record_llm_timeout(ctx: ExecutionContext, state: RoundState) -> None:
-    """把 LLM 超时转成已有的可续跑提示，而不是直接终止执行。"""
+    """候选重试耗尽后允许一次自主恢复，连续无响应时释放主循环。"""
+    if state.timeout_recovery_pending:
+        state.completion_reason = "failed"
+        detail = "模型重试及回退后连续超时，停止本次执行，已有操作请先核对"
+        ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮: {detail}")
+        log(detail, "WARNING", tag="思维")
+        return
+    state.timeout_recovery_pending = True
     timeout_val = ctx.mind.config.llm_timeout
     log(f"LLM 调用超时 ({timeout_val}s)，注入恢复提示继续循环", "WARNING", tag="思维")
     ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮: LLM 调用超时 ({timeout_val}s)")
@@ -124,7 +127,8 @@ async def _invoke_llm_round(
     on_tool_call_ready = early_runner.submit if early_runner is not None else None
     from agent.skills.execution import observe_messages
     observe_messages(llm_messages)
-    model_name = getattr(getattr(mind.models.llm, "config", None), "name", "")
+    client = execution_client(mind.models)
+    model_name = getattr(getattr(client, "config", None), "name", "")
     rejected = ctx.rejected_image_inputs.get(model_name)
     request = strip_image_inputs_for_recovery(llm_messages, rejected) if rejected else llm_messages
 
@@ -134,7 +138,7 @@ async def _invoke_llm_round(
     async def invoke(messages: List[Dict]) -> ChatResult:
         options = ctx.options
         if ctx.mode is ThinkMode.REPLY:
-            options = mind.reply_reasoning.options(ctx.current_scope, mind.models.llm, state.iteration + 1, options)
+            options = mind.reply_reasoning.options(ctx.current_scope, client, state.iteration + 1, options)
         return await mind.model_invoker.invoke(
             messages, ctx.active_tools or None, ctx.anything,
             tool_choice="required" if require_tools else None,
@@ -172,7 +176,7 @@ async def _invoke_llm_round(
         return None
     except Exception as exc:
         # 上下文超限：立即压缩后重试（连续压缩无效时放弃，防止死循环）
-        handled, aborted = await _await_with_abort(_handle_overflow(ctx, state, exc), ctx.abort_event)
+        handled, aborted = await wait_or_abort(_handle_overflow(ctx, state, exc), ctx.abort_event)
         if aborted or handled:
             return None
         raise

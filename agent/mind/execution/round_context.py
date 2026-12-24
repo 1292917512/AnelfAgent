@@ -13,14 +13,17 @@ from agent.context.dynamic import append_execution_status, format_delivery_statu
 from agent.context.providers import collect_provider_messages
 from agent.context.usage_rules import DEFERRED_TOOL_ORDER_HINT
 from agent.judgment.evidence import latest_user_text
+from agent.memory.access import effective_mode
 from agent.mind.background.context import background_context
 from agent.mind.execution.compression import _compress_context, _precompact_flush
 from agent.mind.execution.messages import _merge_new_messages, _merge_pushes, _merge_steered_messages
 from agent.mind.execution.state import ExecutionContext, RoundState, ThinkMode
-from agent.mind.execution.tool_execution import _await_with_abort
 from agent.mind.execution.usage import _cache_status_hint, _token_budget_hint
+from agent.mind.model_route import execution_client
 from agent.mind.recall.refresh import DialogueRecollection
 from core.activity import activity_step
+from core.async_helper import wait_or_abort
+from core.context_provider import ProviderBatch
 from core.log import log
 
 
@@ -52,73 +55,55 @@ async def _compact_history(ctx: ExecutionContext, state: RoundState, history_end
             ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮前: 上下文已压缩")
 
     try:
-        _, aborted = await _await_with_abort(compress(), ctx.abort_event)
+        _, aborted = await wait_or_abort(compress(), ctx.abort_event)
         return aborted
     except Exception as exc:
         log(f"上下文压缩失败，本轮不压缩继续: {exc}", "WARNING", tag="压缩")
         return False
 
 
-async def prepare_round_context(
-    ctx: ExecutionContext, state: RoundState, safety_limit: int, start_time: float,
-    recollection: DialogueRecollection,
-) -> tuple[list[dict], bool]:
-    """完成压缩和动态媒体准备后，合并实时消息并组装本次调用的输入。"""
+async def _round_providers(
+    ctx: ExecutionContext, state: RoundState, recollection: DialogueRecollection,
+) -> list[dict]:
+    """先合并输入，让计划、记忆、技能和媒体去重看到同一份对话。"""
     mind, anything, mode = ctx.mind, ctx.anything, ctx.mode
-    execution_steps = ctx.execution_steps
-    compressor = mind.compressor
-    attempted = False
-    compression_input_tokens = state.last_input_tokens
-    pending_start = getattr(state, "pending_start", None)
-    if pending_start is None and compressor is not None and compressor.should_compress(
-        ctx.base_messages + ctx.tool_chain, last_input_tokens=state.last_input_tokens, scope=ctx.current_scope,
-    ):
-        before = ContextCompressor.estimate_tokens(ctx.tool_chain)
-        candidate = getattr(state, "prepared", None)
-        if (candidate is None or candidate.used) and compressor.microcompact(ctx.tool_chain):
-            saved = max(0, before - ContextCompressor.estimate_tokens(ctx.tool_chain))
-            compression_input_tokens = max(0, state.last_input_tokens - saved)
-        attempted = compressor.should_compress(
-            ctx.base_messages + ctx.tool_chain, last_input_tokens=compression_input_tokens, scope=ctx.current_scope,
-        )
-        if attempted and await _compact_history(ctx, state, len(ctx.tool_chain)):
-            return [], False
-    history_end = len(ctx.tool_chain) if pending_start is None else pending_start
-    from agent.memory.access import effective_mode
-
-    current_messages = ctx.base_messages + ctx.tool_chain
-    latest_input = latest_user_text(current_messages)
-    provider_msgs = await collect_provider_messages(
-        getattr(mind.models.llm, "config", None), ctx.current_scope, latest_input, current_messages,
-    )
-    from agent.memory.probe import deep_probe_hub
-    for message in provider_msgs:
-        if message.get("_source", {}).get("provider") == "memory_deep_probe":
-            deep_probe_hub.acknowledge(ctx.current_scope, message["content"])
-
     if mode == ThinkMode.REPLY or ctx.attend_conversations:
         state.message_revision = mind.pfc.message_revision
     await _merge_new_messages(ctx, state)
+    await _merge_pushes(ctx, state)
+    _merge_steered_messages(ctx, state)
+
+    batch = ProviderBatch(ctx.current_scope)
+    config = getattr(execution_client(mind.models), "config", None)
+
+    def snapshot() -> tuple[str, list[dict]]:
+        messages = ctx.base_messages + ctx.tool_chain
+        if effective_mode(ctx.current_scope) != "off":
+            recollection.offer(messages, watermark=(state.last_merged_ts, state.last_merged_id))
+        return latest_user_text(messages), messages
+
+    latest_input, messages = snapshot()
+    provider_msgs = await collect_provider_messages(config, ctx.current_scope, latest_input, messages, batch)
+    # 采集期间又有来信时只补一次，跨频道通知不重复触发本会话的提供者。
+    if mode == ThinkMode.REPLY and mind.pfc.message_revision != state.message_revision:
+        revision = mind.pfc.message_revision
+        if await _merge_new_messages(ctx, state):
+            state.message_revision = revision
+            previous = latest_input
+            latest_input, messages = snapshot()
+            if batch.has_focus and latest_input != previous:
+                provider_msgs = await collect_provider_messages(config, ctx.current_scope, latest_input, messages, batch)
     memory_mode = effective_mode(ctx.current_scope)
-    if memory_mode != "off":
-        recollection.offer(ctx.base_messages + ctx.tool_chain, watermark=(state.last_merged_ts, state.last_merged_id))
-    else:
-        deep_probe_hub.stop(ctx.current_scope)
+    if memory_mode == "off":
+        recollection.stop()
         provider_msgs = [m for m in provider_msgs if m.get("_source", {}).get("provider")
                          not in {"memory_hub", "memory_deep_probe", "recall_policy"}]
     if memory_mode != "normal":
         provider_msgs.append({"role": "system", "_layer": "provider", "_source": {"origin": "memory_access"},
                               "content": ("本会话长期记忆只读，勿保存本次内容。" if memory_mode == "read-only"
                                           else "本会话已关闭长期记忆，依据当前对话与工作回执自主处理。")})
-    # 并入循环期间到达的实体推送（[push:] 系统通知，轮内弹窗）
-    await _merge_pushes(ctx, state)
-    # 并入转向指令（子代理步骤边界；主会话未绑定 drain 时零开销）
-    _merge_steered_messages(ctx, state)
-    if len(ctx.tool_chain) > history_end:
-        state.pending_start = history_end
 
     if ctx.skill_context is not None:
-        latest_input = latest_user_text(ctx.base_messages + ctx.tool_chain)
         provider_texts = [message["content"] for message in provider_msgs
                           if message.get("_source", {}).get("origin") == "context_provider"
                           and isinstance(message.get("content"), str)]
@@ -162,6 +147,38 @@ async def prepare_round_context(
                 "content": f"[排队工作] {delays}。由主循环调度，无需重复提交。",
             })
 
+    return provider_msgs
+
+
+async def prepare_round_context(
+    ctx: ExecutionContext, state: RoundState, safety_limit: int, start_time: float,
+    recollection: DialogueRecollection,
+) -> tuple[list[dict], bool]:
+    """完成压缩和动态媒体准备后，合并实时消息并组装本次调用的输入。"""
+    mind, anything, mode = ctx.mind, ctx.anything, ctx.mode
+    execution_steps = ctx.execution_steps
+    compressor = mind.compressor
+    attempted = False
+    compression_input_tokens = state.last_input_tokens
+    pending_start = getattr(state, "pending_start", None)
+    if pending_start is None and compressor is not None and compressor.should_compress(
+        ctx.base_messages + ctx.tool_chain, last_input_tokens=state.last_input_tokens, scope=ctx.current_scope,
+    ):
+        before = ContextCompressor.estimate_tokens(ctx.tool_chain)
+        candidate = getattr(state, "prepared", None)
+        if (candidate is None or candidate.used) and compressor.microcompact(ctx.tool_chain):
+            saved = max(0, before - ContextCompressor.estimate_tokens(ctx.tool_chain))
+            compression_input_tokens = max(0, state.last_input_tokens - saved)
+        attempted = compressor.should_compress(
+            ctx.base_messages + ctx.tool_chain, last_input_tokens=compression_input_tokens, scope=ctx.current_scope,
+        )
+        if attempted and await _compact_history(ctx, state, len(ctx.tool_chain)):
+            return [], False
+    history_end = len(ctx.tool_chain) if pending_start is None else pending_start
+    provider_msgs = await _round_providers(ctx, state, recollection)
+    if len(ctx.tool_chain) > history_end:
+        state.pending_start = history_end
+
     # 合并新消息可能重建媒体工具目录，以本次模型请求的最终目录为准。
     catalog = () if ctx.summary_only else ctx.active_tools
     state.available_tool_names = frozenset(tool["function"]["name"] for tool in catalog) - ctx.blocked_tools
@@ -180,8 +197,8 @@ async def prepare_round_context(
     reply = mode == ThinkMode.REPLY
     delivery = (
         format_delivery_status(
-            ctx.current_scope, state.reply_delivery_status, output_sent=state.output_sent,
-            auto_reply_blocked=state.auto_reply_blocked, auto_reply_eligible=state.auto_reply_eligible,
+            ctx.current_scope, state.delivery.status, output_sent=state.delivery.sent,
+            auto_reply_blocked=state.delivery.blocked, auto_reply_eligible=state.delivery.eligible,
         ) if reply else ""
     )
     # 纯工具模式（可选）且有可用工具时，API 级强制工具选择
@@ -206,7 +223,7 @@ async def prepare_round_context(
             if await _compact_history(ctx, state, history_end):
                 return [], False
             llm_messages = request_messages()
-    deep_probe_hub.acknowledge_base(ctx.current_scope, llm_messages)
+    recollection.acknowledge(llm_messages, provider_msgs)
     from agent.context.observation import emit_recollection_update
     state.observed_recollection = await emit_recollection_update(provider_msgs, state.observed_recollection)
     observe_delivery_context(provider_msgs)
@@ -221,13 +238,14 @@ async def attend_pending_conversations(ctx: ExecutionContext, state: RoundState)
     work = ctx.mind.driver.service_session_attention(ctx.current_scope)
     if ctx.mode == ThinkMode.REPLY:
         # 暂停的会话收到停止请求时保留其信号，不取消另一个会话已经开始的操作。
-        outcomes, aborted = await work, False
+        outcomes = await work
     else:
-        outcomes, aborted = await _await_with_abort(work, ctx.abort_event)
-    if aborted:
-        state.interrupted = True
-        state.completion_reason = "interrupted"
-        return
+        completed, _ = await wait_or_abort(work, ctx.abort_event)
+        if completed is None:
+            state.interrupted = True
+            state.completion_reason = "interrupted"
+            return
+        outcomes = completed
     for scope, ok in outcomes:
         status = "回复执行已结束，送达情况以该会话回执为准" if ok else "回复执行失败，未确认送达"
         ctx.tool_chain.append({

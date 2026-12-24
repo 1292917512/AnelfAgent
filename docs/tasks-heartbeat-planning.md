@@ -175,6 +175,7 @@ idle 模式及其空闲计数原样保留，仍可显式手动触发。任务定
 - **规划态势轮内注入**（`agent/planning/situation.py`，provider `plan_ops`，priority 30）。
   当前会话计划与本轮问题匹配的目标优先展示步骤与相关备注。其他可见目标仅展示 ID、
   标题和进度，完整描述与备注经 `get_goal` 读取。
+  `plan_ops` 声明 `accepts_focus`，本轮并入的用户补充可以直接更新计划选择。跨会话通知不改变匹配问题。
   全部规划写路径变更后调 `situation.invalidate()`，快照按版本失配（+60s 再同步窗口兜底）单飞重建，
   稳态渲染零 I/O；reflect 前缀 scope（任务/子代理）不注入保持 lean 语义；配置
   `goals_inject_enabled`（planning/core 组），group=planning 随工具组启停联动

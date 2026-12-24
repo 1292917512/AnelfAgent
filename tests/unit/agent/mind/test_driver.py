@@ -135,7 +135,7 @@ async def test_conversation_attention_is_owned_by_the_main_execution() -> None:
 async def test_session_attention_restores_work_after_failed_or_cancelled_reply(
     monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
-    from agent.mind.execution.tool_execution import _await_with_abort
+    from core.async_helper import wait_or_abort
 
     mind = _fake_mind()
     mind._active_scopes = set()
@@ -163,7 +163,7 @@ async def test_session_attention_restores_work_after_failed_or_cancelled_reply(
         with mind.driver.conversation_attention("reflect:main") as enabled:
             assert enabled
             mind.driver.request_session_attention(target, origin="reflect:main")
-            results.append(await _await_with_abort(mind.driver.service_session_attention("reflect:main"), abort))
+            results.append(await wait_or_abort(mind.driver.service_session_attention("reflect:main"), abort))
             assert mind._reflecting
 
     monkeypatch.setattr("agent.mind.decisions.execute_reply", reply)

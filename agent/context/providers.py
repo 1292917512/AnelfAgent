@@ -15,6 +15,7 @@ from agent.context.media import build_image_blocks
 from agent.llm.image_utils import image_attachment_source, image_reference_text
 from agent.llm.types import ImageContent
 from agent.messages.media import media_reference
+from core.context_provider import ContextProviderRegistry, ProviderBatch
 from core.log import log
 
 if TYPE_CHECKING:
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 async def collect_provider_messages(
     config: LLMClientConfig | None, scope: str, focus: str = "",
     existing_messages: Sequence[Mapping[str, Any]] = (),
+    batch: ProviderBatch | None = None,
 ) -> List[Dict]:
     """收集上下文提供者的当前最新快照，封装为注入消息列表。
 
@@ -41,14 +43,11 @@ async def collect_provider_messages(
     """
     try:
         from agent.memory.access import MEMORY_GROUPS, effective_mode
-        from core.context_provider import ContextProviderRegistry
 
-        if effective_mode(scope) == "off":
-            clips, _metrics = await ContextProviderRegistry.collect(
-                scope, fresh=True, focus=focus, exclude_groups=MEMORY_GROUPS,
-            )
-        else:
-            clips, _metrics = await ContextProviderRegistry.collect(scope, fresh=True, focus=focus)
+        clips, _metrics = await ContextProviderRegistry.collect(
+            scope, fresh=True, focus=focus, batch=batch,
+            exclude_groups=MEMORY_GROUPS if effective_mode(scope) == "off" else frozenset(),
+        )
         vision = bool(config is not None and getattr(config, "supports_vision", False))
 
         messages: List[Dict] = []

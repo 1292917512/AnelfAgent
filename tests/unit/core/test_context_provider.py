@@ -9,6 +9,7 @@ import pytest
 
 from core.context_provider import (
     ContextProviderRegistry,
+    ProviderBatch,
     ProviderMeta,
     ProviderSnapshot,
 )
@@ -395,6 +396,30 @@ class TestFreshCollect:
         clips, _ = await ContextProviderRegistry.collect("s1")
         assert [c.text for c in clips] == ["[fresh] 第1次"]
         assert counter[0] == 1
+
+    async def test_refocus_reuses_only_same_batch_environment_and_rechecks_budget(self) -> None:
+        calls = []
+
+        async def environment(scope: str) -> ProviderSnapshot:
+            calls.append(scope)
+            return ProviderSnapshot(content="环境", tokens=4)
+
+        async def plan(scope: str, focus: str) -> ProviderSnapshot:
+            return ProviderSnapshot(content=focus, tokens=len(focus))
+
+        ContextProviderRegistry.register(ProviderMeta(name="env", provide_fn=environment))
+        ContextProviderRegistry.register(ProviderMeta(name="plan", accepts_focus=True, provide_fn=plan, retention_priority=1))
+        batch = ProviderBatch("scope")
+        initial, _ = await ContextProviderRegistry.collect("scope", 6, focus="原文", batch=batch)
+        assert {clip.text for clip in initial} == {"原文", "环境"}
+        deadline = batch.deadline
+        updated, _ = await ContextProviderRegistry.collect("scope", 6, focus="改做新计划", batch=batch)
+        assert [clip.text for clip in updated] == ["改做新计划"]
+        assert batch.deadline == deadline and calls == ["scope"]
+        with pytest.raises(ValueError):
+            await ContextProviderRegistry.collect("elsewhere", batch=batch)
+        await ContextProviderRegistry.collect("scope", 6, focus="新轮次", batch=ProviderBatch("scope"))
+        assert calls == ["scope", "scope"]
 
     async def test_same_scope_keeps_concurrent_questions_and_neutral_reads_separate(self) -> None:
         import asyncio

@@ -34,6 +34,7 @@ from collections import OrderedDict, deque
 from typing import TYPE_CHECKING, Awaitable, Callable, Dict, List, Optional, Tuple
 from weakref import WeakValueDictionary
 
+from core.conversation_scope import current_scope
 from core.latebind import LateBinding
 from core.log import log
 from core.tags import etag_all
@@ -461,8 +462,7 @@ def _resolve_target_scope(scope: str) -> Tuple[str, str]:
         (scope_type, scope_id)；解析失败返回 ("", "")。
     """
     if not scope:
-        from agent.mind.tool_activation import ToolActivationManager
-        scope = ToolActivationManager.current_scope()
+        scope = current_scope()
     if not scope or scope == "_global":
         return "", ""
     from agent.messages import parse_entity_scope

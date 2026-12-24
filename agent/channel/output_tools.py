@@ -19,15 +19,16 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from agent.messages import build_entity_scope
 from agent.messages.media import MediaMessage
+from core.conversation_scope import current_scope
 from core.entity import EntityRegistry
 from core.latebind import LateBinding
 from core.log import log
 from core.tags import strip_message_meta_tags
-from core.tool_errors import ErrorCause, error_from_exception
+from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 from core.tool_results import extract_error_text
 
-from .delivery import DeliveryMode, confirm_delivery, confirms_send, delivery_inputs, delivery_tags
+from .delivery import DeliveryMode, DeliveryStatus, confirm_delivery, confirms_send, delivery_inputs, delivery_tags
 from .outbound_guard import guard_empty_conversation, guard_outbound, note_outbound
 
 EntityRegistry.register_group_order("output", 0)
@@ -50,8 +51,7 @@ def inherit_current_session(adapter_key: str, resolved_target_id: str) -> str:
     """
     try:
         from agent.messages import parse_entity_scope
-        from agent.mind.tool_activation import ToolActivationManager
-        thinker = ToolActivationManager.current_scope()
+        thinker = current_scope()
         if not thinker:
             return ""
         _scope_type, adapter, base_id, session_id = parse_entity_scope(thinker)
@@ -315,6 +315,7 @@ async def execute_send_action(
         speak_on_call: bool = False,
         session_id: str = "",
         delivery_mode: DeliveryMode = "channel",
+        interim: bool = False,
         file_path: str = "",
         reply_to_message_id: str = "",
 ) -> str:
@@ -325,10 +326,12 @@ async def execute_send_action(
     assistant 角色固化对话历史（全管道统一在此固化，调用方不再各自记录）。
     """
     ch, err = _validate_channel(channel_id)
-    if err:
+    if err and not channel_id:
         return _delivery_rejection(err, mode=delivery_mode)
 
     target_scope = ""
+    parsed: dict = {}
+    confirmed = False
     try:
         resolved_target_id, channel_type, target_session = _resolve_send_target(channel_id, target_id)
         if session_id and target_session and session_id != target_session:
@@ -338,8 +341,9 @@ async def execute_send_action(
             channel_id, resolved_target_id, channel_type, session_id,
         )
         target_scope = build_entity_scope(scope_type, "", scope_id)
-        from agent.mind.tool_activation import ToolActivationManager
-        thinker = ToolActivationManager.current_scope()
+        if err:
+            return _delivery_rejection(err, target_scope, delivery_mode)
+        thinker = current_scope()
         # 空会话拦截：目标会话从未收到过对方消息时拒绝（对空会话发起
         # 对话是突兀的；回复周期由真实用户消息触发，命中即为主动搭话）
         rejection = await guard_empty_conversation(target_scope, thinker)
@@ -350,12 +354,15 @@ async def execute_send_action(
             return _delivery_rejection(rejection, target_scope, delivery_mode)
         observed = delivery_inputs(target_scope, reply_to_message_id=reply_to_message_id)
         raw = await invoke(ch, resolved_target_id, channel_type, session_id)
-        parsed, ok = _check_send_result(raw, channel_id, target_id)
+        parsed, confirmed = _check_send_result(raw, channel_id, target_id)
         voice_cid = parsed.pop("_voice_cid", "")
         parsed["delivery"] = delivery_tags(
-            delivery_mode, "sent" if ok else "unknown" if parsed.get("outcome") == "unknown" else "failed",
+            delivery_mode, "sent" if confirmed else "unknown" if parsed.get("outcome") == "unknown" else "failed",
             target_scope,
         )
+        if confirmed:
+            await confirm_delivery(target_scope, observed, interim=interim)
+            note_outbound(target_scope, thinker, outbound_preview or operation)
         _attach_target_resolution_meta(
             parsed,
             original_target_id=target_id,
@@ -363,14 +370,12 @@ async def execute_send_action(
             resolved_channel_type=channel_type,
         )
         if enrich:
-            enrich(parsed, ok)
+            enrich(parsed, confirmed)
 
-        if ok:
+        if confirmed:
             if file_path:
                 from agent.artifacts import confirm_file_delivery
                 confirm_file_delivery(file_path, target_scope, parsed.get("message_id"))
-            await confirm_delivery(target_scope, observed)
-            note_outbound(target_scope, thinker, outbound_preview or operation)
             media = MediaMessage.model_validate(parsed["media"]) if parsed.get("media") else None
             if record_content or media is not None:
                 saved = await _record_sent_reply(
@@ -378,10 +383,10 @@ async def execute_send_action(
                     session_id=session_id, adapter_key=channel_id,
                     **({"media": media} if media is not None else {}),
                 )
-                if media is not None:
+                if media is not None or not saved:
                     parsed["history_saved"] = saved
-                    if not saved:
-                        parsed["warning"] = "媒体已推送，但聊天历史保存失败，刷新后无法恢复；不要重复发送。"
+                if not saved:
+                    parsed["warning"] = "频道已确认送达，聊天历史未保存，不要重复发送。"
             if speak_on_call:
                 spoken = await _speak_if_on_call(target_scope, record_content, voice_cid)
                 if spoken:
@@ -391,11 +396,23 @@ async def execute_send_action(
             log(f"{operation}发送失败: [{channel_id}] -> {target_id}: {parsed.get('error', '?')}", "WARNING", tag="通道")
         return json.dumps(parsed, ensure_ascii=False)
     except Exception as e:
+        if confirmed:
+            # 本地历史、附件或回执整理失败不能推翻已确认的外部效果。
+            log(f"{operation}已送达，后续处理异常: {e}", "WARNING", tag="通道")
+            receipt = {
+                "success": True, "channel_id": channel_id, "target_id": target_id,
+                "delivery": delivery_tags(delivery_mode, "sent", target_scope),
+                "warning": "频道已确认送达，本地记录可能不完整，请勿重复发送。",
+            }
+            if isinstance(parsed.get("message_id"), (int, str)):
+                receipt["message_id"] = parsed["message_id"]
+            return json.dumps(receipt, ensure_ascii=False)
         payload = json.loads(error_from_exception(e, action=f"发送{operation}"))
         payload["success"] = False
         payload["channel_id"] = channel_id
         payload["target_id"] = target_id
-        payload["delivery"] = delivery_tags(delivery_mode, "failed", target_scope)
+        status: DeliveryStatus = "unknown" if payload.get("outcome") == "unknown" else "failed"
+        payload["delivery"] = delivery_tags(delivery_mode, status, target_scope)
         if payload.get("cause") == ErrorCause.NETWORK.value:
             payload["retryable"] = False
             payload["hint"] = "频道网络连接不可达，请先恢复连接；不要重复发送或把内部正文视为已送达"
@@ -461,21 +478,16 @@ async def send_message(
 
 async def send_text_to_channel(
     channel_id: str, target_id: str, content: str, reply_to_message_id: str = "", *,
-    session_id: str = "", delivery_mode: DeliveryMode = "channel",
+    session_id: str = "", delivery_mode: DeliveryMode = "channel", interim: bool = False,
 ) -> str:
     """工具与会话正文共用的文本出口，统一清洗、路由、回执、历史与语音。"""
     # 剥离 LLM 可能模仿历史格式带入的元数据标签（[message_id:xxx] 等），
     # 清洗结果同时用于发送与对话历史入库，保证所见即所存
     content = strip_message_meta_tags(content or "").strip()
-    if not content:
-        return json.dumps({
-            "success": False,
-            "error": "content 参数不能为空，请提供要发送的消息内容",
-            "cause": ErrorCause.PARAM.value,
-            "delivery": delivery_tags(delivery_mode, "failed"),
-        }, ensure_ascii=False)
 
     async def _invoke(ch: Any, resolved_target_id: str, channel_type: str, session: str) -> Any:
+        if not content:
+            return tool_error("content 参数不能为空，请提供要发送的消息内容", cause=ErrorCause.PARAM)
         log(f"调用 {channel_id}.send_text({resolved_target_id}, {channel_type}, {content[:50]}...)", "DEBUG", tag="通道")
         kwargs: dict[str, Any] = {"channel_type": channel_type}
         if reply_to_message_id:
@@ -501,7 +513,7 @@ async def send_text_to_channel(
         speak_on_call=True,
         reply_to_message_id=reply_to_message_id,
         session_id=session_id,
-        delivery_mode=delivery_mode,
+        delivery_mode=delivery_mode, interim=interim,
     )
 
 

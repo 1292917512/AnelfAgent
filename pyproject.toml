@@ -282,6 +282,13 @@ forbidden_modules = ["agent", "entities", "channels"]
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
+name = "模型、频道和存储不直接依赖思维层"
+type = "forbidden"
+source_modules = ["agent.llm", "agent.channel", "agent.storage"]
+forbidden_modules = ["agent.mind"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
 name = "memory 不直接依赖 mind（经最小宿主接口注入）"
 type = "forbidden"
 source_modules = ["agent.memory"]

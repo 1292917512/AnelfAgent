@@ -8,7 +8,7 @@ import pytest
 
 from agent.mind.execution import messages as message_updates
 from agent.mind.execution.messages import _merge_new_messages
-from agent.mind.execution.state import ThinkMode
+from agent.mind.execution.state import RoundState, ThinkMode
 from agent.mind.reply_reasoning import ReplyReasoning
 
 
@@ -40,10 +40,6 @@ def _ctx(consumed: list) -> SimpleNamespace:
     )
 
 
-def _state() -> SimpleNamespace:
-    return SimpleNamespace(last_merged_ts=0, last_merged_id=0, iteration=0)
-
-
 @pytest.fixture()
 def fetch(monkeypatch):
     """替换 DB 查询为可控假数据，返回 (fetched_list_holder, calls)。"""
@@ -60,7 +56,7 @@ def fetch(monkeypatch):
 
 class TestMergeMessages:
     async def test_out_of_order_timestamps_do_not_replay_the_late_row(self, sqlite) -> None:
-        ctx, state = _ctx([]), _state()
+        ctx, state = _ctx([]), RoundState()
         ctx.mind.conversation_data = SimpleNamespace(router=SimpleNamespace(sqlite=sqlite))
         ctx.anything.scope_type, ctx.anything.scope_id = "user", "web:u1"
         for ts in (200, 100):
@@ -80,7 +76,7 @@ class TestMergeMessages:
             {"id": 2, "ts_ns": 20, "role": "assistant", "content": "实际发送的回复"},
             {"id": 3, "ts_ns": 30, "role": "user", "content": "[time:now] 新消息"},
         ]
-        ctx, state = _ctx([]), _state()
+        ctx, state = _ctx([]), RoundState()
         ctx.tool_chain.append({"role": "system", "content": receipt, "_source": {"origin": "reply_delivery"}})
         observe = AsyncMock()
         monkeypatch.setattr("agent.context.observation.emit_context_update", observe)
@@ -93,7 +89,7 @@ class TestMergeMessages:
         holder, _ = fetch
         holder["msgs"] = _msgs(3)
         consumed: list = []
-        ctx, state = _ctx(consumed), _state()
+        ctx, state = _ctx(consumed), RoundState()
         await _merge_new_messages(ctx, state)
         assert [m["content"] for m in ctx.tool_chain] == [m["content"] for m in holder["msgs"]]
         assert state.last_merged_ts == 30 and state.last_merged_id == 3
@@ -105,7 +101,7 @@ class TestMergeMessages:
         holder["msgs"] = _msgs(count, chars)
         holder["msgs"][-1]["content"] = "[time:now] 先不要执行，我需要修改要求"
         consumed: list = []
-        ctx, state = _ctx(consumed), _state()
+        ctx, state = _ctx(consumed), RoundState()
         assert await _merge_new_messages(ctx, state)
         assert [m["content"] for m in ctx.tool_chain] == [m["content"] for m in holder["msgs"]]
         assert state.last_merged_id == count

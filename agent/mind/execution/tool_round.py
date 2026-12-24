@@ -19,9 +19,10 @@ from agent.mind.execution.responses import (
     should_end_reply,
 )
 from agent.mind.execution.state import ExecutionContext, RoundOutcome, RoundState, ThinkMode
-from agent.mind.execution.tool_execution import ToolCallBatch, _await_with_abort, _EarlyToolRunner, execute_tool_calls
+from agent.mind.execution.tool_execution import ToolCallBatch, _EarlyToolRunner, execute_tool_calls
 from agent.mind.silence import should_suppress
 from agent.mind.tools.core import END_REPLY_TOOL_NAME
+from core.async_helper import wait_or_abort
 from core.log import log
 
 if TYPE_CHECKING:
@@ -80,9 +81,8 @@ async def _handle_tool_round(
     sent_before = delivery_count()
     if (ctx.mode == ThinkMode.REPLY and text and not should_suppress(text)
             and not _END_REPLY_TEXT_RE.match(text) and not sends and END_REPLY_TOOL_NAME not in called):
-        if state.reply_delivery_status != "unknown":
-            state.auto_reply_blocked = False
-        delivery_task = asyncio.create_task(_await_with_abort(deliver_reply(
+        state.delivery.resume_work()
+        delivery_task = asyncio.create_task(wait_or_abort(deliver_reply(
             ctx, state, text, interim=True, messages=ctx.base_messages + tool_chain,
         ), ctx.abort_event))
     try:
@@ -107,9 +107,7 @@ async def _handle_tool_round(
     if partial_abort:
         state.partial_tool_abort = True
     if delivery_count() > sent_before:
-        state.output_sent = True
-        state.auto_reply_blocked = True
-        state.reply_delivery_status = "sent"
+        state.delivery.observe("sent")
     observe_send_results(ctx, state, available_calls)
     if await _handle_interrupt(ctx, state):
         return RoundOutcome.BREAK
@@ -147,7 +145,7 @@ async def _handle_tool_round(
 
         handoff = get_reply_policy(ctx.adapter_key).handoff_to_events
         if handoff is not None and handoff(_reply_tool_results(tool_chain)):
-            state.auto_reply_blocked = True
+            state.delivery.blocked = True
             handoff_note = delivery_tags("event", "pending", ctx.current_scope) + "任务已受理，交给频道终态事件汇报"
             tool_chain.append({"role": "system", "content": handoff_note,
                                "_source": {"origin": "delivery_handoff"}})
@@ -161,10 +159,10 @@ async def _handle_tool_round(
 
         trigger = (guardrail.halt_decision.message if guardrail.halt_decision is not None
                    else f"连续 {state.consecutive_tool_errors} 轮工具调用全部失败")
-        decision, aborted = await _await_with_abort(
+        decision, _ = await wait_or_abort(
             assess_tool_recovery(ctx.current_scope, ctx.base_messages + tool_chain, trigger), ctx.abort_event,
         )
-        if aborted:
+        if decision is None:
             state.interrupted = True
             state.completion_reason = "interrupted"
             return await _finish_round(ctx, state)
@@ -226,9 +224,9 @@ async def _handle_tool_round(
         if ctx.mode == ThinkMode.REPLY:
             if (pure_end_reply and end_text and ctx.anything is not None
                     and not should_suppress(end_text) and not _END_REPLY_TEXT_RE.match(end_text)
-                    and not state.output_sent and state.reply_delivery_status == "pending"):
+                    and not state.delivery.sent and state.delivery.status == "pending"):
                 # 收束正文沿用统一审核和回执处理，失败或未知不能记为完成。
-                receipt, aborted = await _await_with_abort(deliver_reply(
+                receipt, aborted = await wait_or_abort(deliver_reply(
                     ctx, state, end_text, interim=False,
                     messages=ctx.base_messages + tool_chain,
                 ), ctx.abort_event)

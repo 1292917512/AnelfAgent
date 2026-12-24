@@ -99,6 +99,81 @@ async def test_stream_drains_pending_read_before_return(stop, expected):
     assert closed.is_set()
 
 
+@pytest.mark.parametrize("stream", [True, False])
+async def test_route_uses_task_client_for_budget_and_dispatch(tmp_path, monkeypatch, stream):
+    from agent.mind.model_route import task_model
+    from core.conversation_scope import bind_scope, reset_scope
+
+    primary, worker = (LLMClient(LLMClientConfig(name=name, model=name, context_window=window))
+                       for name, window in [("main", 64000), ("worker", 32000)])
+    manager = LLMManager(str(tmp_path / "models.json"))
+    manager._clients = {"main": primary, "worker": worker}
+    runtime = _mind_stub(primary)
+    runtime.llm_manager = manager
+    runtime.config = SimpleNamespace(llm_timeout=10, llm_max_retries=0, log_ai_output=False)
+    monkeypatch.setattr(LLMClient, "get_model_info", staticmethod(lambda name: {}))
+    calls = []
+
+    async def send(label, **kwargs):
+        calls.append((label, kwargs["options"]))
+        return ChatResult(content=label, model=label)
+
+    def setup(client):
+        async def chunks(messages, **kwargs):
+            yield ChatStreamDelta(content=(await send(client.config.name, **kwargs)).content)
+
+        client.chat_stream = chunks
+        client.chat = lambda messages, **kwargs: send(client.config.name, **kwargs)
+
+    setup(primary)
+    setup(worker)
+
+    async def run(scope, model_id):
+        options = {"_model_id": model_id, "temperature": 0.4}
+        token = bind_scope(scope)
+        try:
+            with task_model(scope, options):
+                await asyncio.sleep(0)
+                budget = runtime.model_invoker.get_context_length()
+                result = await runtime.model_invoker.invoke([], None, options=options, stream=stream, purpose="reflect")
+                assert options["_model_id"] == model_id
+                return budget, result.content
+        finally:
+            reset_scope(token)
+
+    assert await asyncio.gather(run("reflect:one", "worker"), run("reflect:two", "missing")) == [
+        (32000, "worker"), (64000, "main"),
+    ]
+    assert runtime.model_invoker.get_context_length() == 64000
+    worker.config.enabled = False
+    assert await run("reflect:three", "worker") == (64000, "main")
+    assert len(calls) == 3 and all(options == {"temperature": 0.4} for _, options in calls)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "length", "recovered"])
+async def test_unlimited_rounds_bound_repeated_provider_failures(anything, failure):
+    from helpers.think_loop_fakes import FakeMind, end_reply_result, run_think_loop, tool_result
+
+    from core.config import ConfigManager
+
+    ConfigManager.set("llm_stream_enabled", False)
+    mind = FakeMind()
+    incomplete = tool_result("", ["send_message"])
+    incomplete.finish_reason = "length"
+    script = {
+        "timeout": [TimeoutError(), TimeoutError()],
+        "length": [incomplete] * 5,
+        "recovered": [TimeoutError(), tool_result("", ["recall"]), TimeoutError(), end_reply_result()],
+    }[failure]
+    invoke = AsyncMock(side_effect=script)
+    mind.model_invoker.invoke = invoke
+    completion = {}
+    await run_think_loop(mind, anything=anything, safety_limit=0, completion=completion)
+    assert completion["reason"] == ("completed" if failure == "recovered" else "failed")
+    assert invoke.await_count == len(script) and not any(c.kwargs["stream"] for c in invoke.await_args_list)
+    assert "send_message" not in mind.executed_tools
+
+
 class TestStreamAggregation:
     async def test_uses_current_model_and_session_options(self):
         first = _fake_stream_client([ChatStreamDelta(content="first")])
@@ -215,12 +290,13 @@ class TestStreamFallback:
         mind.config = SimpleNamespace(llm_timeout=30, log_ai_output=False)
         mind.llm_manager = None
 
-        async def fake_retry(messages, tools, *, tool_choice=None, options=None, previous_failure=None, purpose, request_observer):
+        async def fake_retry(messages, tools, *, tool_choice=None, request, previous_failure=None, purpose, request_observer):
             from agent.llm.protocol import ChatProtocol
             assert request_observer.reasoning_effort == "high"
             await request_observer.record({"model": "fallback", "reasoning": {"effort": "low"}}, ChatProtocol.RESPONSES, "openai")
             captured["called"] = True
             assert purpose == "reply"
+            assert request.client is client
             assert previous_failure[0] is client
             assert isinstance(previous_failure[1], RuntimeError)
             return fallback_result

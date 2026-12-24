@@ -2,22 +2,123 @@
 
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from helpers.think_loop_fakes import FakeMind, run_think_loop, text_result, tool_result
+from helpers.think_loop_fakes import (
+    FakeMind,
+    current_fake_mind,
+    end_reply_result,
+    run_think_loop,
+    text_result,
+    tool_result,
+)
 
 from agent.channel.delivery import delivery_tags
+from agent.messages import MessageUser
+from agent.mind.decisions import _build_target_message
+from agent.mind.execution.recovery import restore_inbox
+from agent.mind.execution.reply import reply_entry, reply_loop
 from agent.mind.execution.reply_delivery import ReplyAssessment
+from agent.mind.prefrontal_cortex import PrefrontalCortex
+from agent.storage.data_center import ConversationData
+from agent.storage.storage_router import StorageRouter
 from core.config import ConfigManager
 from core.conversation_scope import bind_scope, reset_scope
 
 _SCOPE = "user_qq:1"
 
 
-def test_missing_send_does_not_reuse_a_previous_confirmation():
-    from types import SimpleNamespace
+@pytest.mark.parametrize("watermark", [0, 7])
+async def test_push_during_preparation_uses_original_watermark(monkeypatch, watermark):
+    target = MessageUser(uid="42", adapter_key="qq", text_content="检查进度", to_me=True)
+    mind = FakeMind(rounds=[text_result("[SILENT]")])
+    mind.push_hub = Mock()
+    mind.push_hub.current_seq.return_value = watermark
 
+    async def prepare(*args, **kwargs):
+        mind.push_hub.current_seq.return_value = watermark + 1
+        mind.push_hub.drain_inflight.return_value = ["第一条进度通知"]
+        return [{"role": "user", "content": "检查进度"}]
+
+    monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", prepare)
+    await reply_loop(mind, target, completion={})
+    mind.push_hub.current_seq.assert_called_once_with(target.entity_scope)
+    mind.push_hub.drain_inflight.assert_called_once_with(target.entity_scope, since=watermark)
+    assert str(mind.sent_messages[0]).count("第一条进度通知") == 1
+
+
+@pytest.mark.parametrize("adapter", ["qq", "webui"])
+@pytest.mark.parametrize("case,expected", [
+    ("sent", "delivered"), ("failed", "unknown"), ("unknown", "unknown"),
+    ("interim_failed", "delivered"), ("sent_then_failed", "delivered"), ("silent", "completed"),
+    ("auto_failed", "unknown"), ("empty", "unknown"), ("progress_only", "unknown"),
+])
+async def test_recover_only_unsettled_inputs(sqlite, monkeypatch, sender, adapter, case, expected):
+    """投递过程和会话结算分开，重建收件箱时只恢复确实没有结算的原文。"""
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    msg = MessageUser(uid="42", adapter_key=adapter, adapter_message_id="m1", text_content="请回复结果", to_me=True)
+    scope = msg.entity_scope
+    if adapter == "webui":
+        assert await sqlite.sessions.reserve(scope, "m1", "x")
+    assert await data.add_conversation_record_by_everything(msg)
+    row, = await sqlite.pending_replies(0)
+    target = _build_target_message(scope)
+    target._reply_input_ids = frozenset({row["id"]})
+    status = case if case in {"failed", "unknown"} else "sent"
+    receipt = {"success": status == "sent", "outcome": status, "delivery": delivery_tags("channel", status, scope)}
+    if status != "sent":
+        receipt["error"] = "offline"
+    rounds = [tool_result("", ["send_message", "end_reply"])]
+    if case in {"failed", "unknown"}:
+        rounds.append(end_reply_result())
+    elif case == "silent":
+        rounds = [text_result("[SILENT]")]
+    elif case in {"empty", "progress_only"}:
+        rounds = [text_result(""), text_result("")]
+    elif case == "auto_failed":
+        rounds = [text_result("结束")]
+    if case in {"interim_failed", "auto_failed"}:
+        sender.side_effect = None
+        sender.return_value = json.dumps({"success": False, "error": "offline", "outcome": "failed"})
+    if case in {"interim_failed", "progress_only"}:
+        ConfigManager.set("send_interim_text", True)
+        rounds.insert(0, tool_result("正在处理", ["recall"]))
+
+    mind = FakeMind(rounds=rounds, default_text=None, tool_results={"send_message": json.dumps(receipt)})
+    if case == "sent_then_failed":
+        rounds = [tool_result("", ["send_message"]), RuntimeError("后续模型调用失败")]
+        mind.model_invoker.invoke = AsyncMock(side_effect=rounds)
+    mind.pfc = PrefrontalCortex(SimpleNamespace(), data)
+    mind.conversation_data = data
+
+    async def prepare(mind, anything, conversation_list=None, **kwargs):
+        return conversation_list or await data.get_conversation_record_by_everything(anything)
+
+    monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", prepare)
+    await sqlite.record_reply_checkpoint(scope, adapter_key=adapter, phase="reply")
+    token = current_fake_mind.set(mind)
+    completion = {}
+    try:
+        ok = await reply_entry(mind, target, adapter_key=adapter, completion=completion)
+    finally:
+        current_fake_mind.reset(token)
+    if case == "sent_then_failed":
+        assert mind.model_invoker.invoke.await_count == 2 and completion["reason"] == "failed"
+    else:
+        assert mind.llm_calls == len(rounds)
+    assert ok == (expected != "unknown" and case != "sent_then_failed")
+    assert bool(completion["delivered_inputs"]) == (expected == "delivered")
+    if adapter == "webui":
+        assert (await sqlite.sessions.receipt(scope, "m1"))["status"] == expected
+    restored = SimpleNamespace(pfc=PrefrontalCortex(SimpleNamespace(), data), conversation_data=data)
+    ConfigManager.set("recovery_interrupted_enabled", False)
+    await restore_inbox(restored)
+    assert (scope in restored.pfc.pending_scopes()) == (expected == "unknown")
+
+
+def test_missing_send_does_not_reuse_a_previous_confirmation():
     from agent.llm import ToolCall
     from agent.mind.execution.reply_delivery import batch_deliveries_confirmed, observe_send_results
 
@@ -27,10 +128,11 @@ def test_missing_send_does_not_reuse_a_previous_confirmation():
         "success": True, "delivery": delivery_tags("channel", "sent", _SCOPE),
     })}
     ctx = SimpleNamespace(tool_chain=[request, receipt, request], current_scope=_SCOPE)
-    state = SimpleNamespace(auto_reply_blocked=False, reply_delivery_status="")
+    from agent.mind.execution.state import RoundState
+    state = RoundState()
     assert not batch_deliveries_confirmed(ctx, [call])
     observe_send_results(ctx, state, [call])
-    assert not state.auto_reply_blocked
+    assert not state.delivery.blocked
     ctx.tool_chain.extend([receipt, {"role": "user", "content": "image"}])
     assert batch_deliveries_confirmed(ctx, [call])
 
@@ -66,7 +168,7 @@ async def _run(rounds, anything, *, receipt=None, scope=_SCOPE, base=None):
 ])
 async def test_plain_final_uses_current_conversation_once(anything, sender, scope, adapter, session):
     mind, completion = await _run([text_result("答案是 42。")], anything, scope=scope)
-    sender.assert_awaited_once_with(adapter, scope, "答案是 42。", session_id=session, delivery_mode="auto")
+    sender.assert_awaited_once_with(adapter, scope, "答案是 42。", session_id=session, delivery_mode="auto", interim=False)
     assert mind.llm_calls == 1
     assert completion["reason"] == "completed"
     assert "delivery_status:sent" in completion["messages"][-1]["content"]
@@ -102,6 +204,9 @@ async def test_final_send_can_finish_in_one_model_call_only_after_confirmed_deli
     ], anything, receipt=receipt)
     assert mind.llm_calls == (1 if status == "sent" else 2)
     assert mind.executed_tools.count("send_message") == 1
+    if status != "missing":
+        assert completion["reason"] == ("completed" if status == "sent" else "failed")
+        assert completion["delivery_status"] == status
     if status != "sent":
         assert any("未接受同批 end_reply" in str(message.get("content", ""))
                    for message in completion["messages"] if message.get("role") == "system")
@@ -258,8 +363,6 @@ async def test_review_overlaps_tools_and_receipt_follows_atomic_batch(anything, 
 
 @pytest.mark.parametrize("completion_timing", ["waiting", "during_delivery"])
 async def test_waiting_progress_is_delivered_before_join_and_final_after_completion(anything, sender, sqlite, monkeypatch, completion_timing):
-    from types import SimpleNamespace
-
     from agent.channel import output_tools
     from agent.channel.channel_types import ChannelStatus
     from agent.mind.background.tasks import BackgroundTaskRegistry

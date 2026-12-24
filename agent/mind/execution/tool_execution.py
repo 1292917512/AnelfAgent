@@ -24,7 +24,7 @@ from agent.mind.execution.vision import _append_multimodal_result, split_multimo
 from agent.mind.guardrails import canonical_tool_arguments
 from agent.mind.tools.core import END_REPLY_TOOL_NAME
 from agent.operation_results import operation_receipt
-from core.async_helper import finish_owned
+from core.async_helper import finish_owned, wait_or_abort
 from core.cancellation import ToolCancelled
 from core.entity import EntityRegistry
 from core.event_bus import (
@@ -228,31 +228,6 @@ def _precheck_tool_call(
             log(f"工具守卫拦截: {tc.name} ({decision.reason})", "WARNING", tag="思维")
             return synthetic_block_result(decision)
     return None
-
-
-async def _await_with_abort(aw: Any, abort_event: Optional[asyncio.Event]) -> tuple[Any, bool]:
-    """await 一个可等待对象并与中断事件竞争；返回 (结果, 是否中断)。
-
-    中断胜出时在途协程已被取消并收尸（gather 会级联取消子任务）。
-    """
-    if abort_event is None:
-        return await aw, False
-    task = asyncio.ensure_future(aw)
-    if abort_event.is_set():
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        return None, True
-    abort_task = asyncio.ensure_future(abort_event.wait())
-    try:
-        done, _ = await asyncio.wait({task, abort_task}, return_when=asyncio.FIRST_COMPLETED)
-        if abort_task in done and task not in done:
-            return None, True
-        return task.result(), False
-    finally:
-        for pending in (task, abort_task):
-            if not pending.done():
-                pending.cancel()
-        await asyncio.gather(task, abort_task, return_exceptions=True)
 
 
 def _aborted_tool_result(tc: "ToolCall", started: AbstractSet[str]) -> str:
@@ -468,7 +443,7 @@ async def execute_tool_calls(
         # 多模态工具结果：候选图片注入上下文，让视觉模型直接看到
         try:
             if images and not process_failed and tc.id not in blocked_results and tc.id not in cancelled_calls:
-                await _await_with_abort(_append_multimodal_result(
+                await wait_or_abort(_append_multimodal_result(
                     mind, multimodal_msgs, images,
                     existing_messages=[*(base_messages or []), *tool_chain],
                     tool_name=tc.name, position=len(batch_msgs), sensitive_result=tc.id in sensitive_results,
@@ -514,10 +489,10 @@ async def execute_tool_calls(
                 await record_interruption(tc)
             continue
         if is_parallel and len(batch) > 1:
-            outputs, hit = await _await_with_abort(
+            outputs, _ = await wait_or_abort(
                 asyncio.gather(*[_run_guarded(tc) for tc in batch]), abort_event,
             )
-            if hit:
+            if outputs is None:
                 aborted = True
                 for tc in batch:
                     if tc.id in finished:
@@ -533,7 +508,7 @@ async def execute_tool_calls(
                 if aborted:
                     await record_interruption(tc)
                     continue
-                output, hit = await _await_with_abort(_run_guarded(tc), abort_event)
+                output, hit = await wait_or_abort(_run_guarded(tc), abort_event)
                 if hit:
                     aborted = True
                     if tc.id in finished:

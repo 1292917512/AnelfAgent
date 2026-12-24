@@ -201,6 +201,43 @@ class TestGuardIntegration:
         assert _SCOPE not in outbound_guard._recent
         record.assert_not_awaited()
 
+    @pytest.mark.parametrize("case", ["timeout", "history", "interim", "empty"])
+    async def test_delivery_facts_survive_postprocessing(self, monkeypatch, case):
+        from unittest.mock import AsyncMock
+
+        from agent.channel.delivery import delivered_inputs, observe_reply_inputs
+
+        invoke = AsyncMock(return_value={"success": True, "message_id": "platform-receipt"})
+        if case == "timeout":
+            invoke.side_effect = TimeoutError("频道未响应")
+        history = AsyncMock(return_value=True)
+        if case == "history":
+            history.side_effect = OSError("写入异常")
+        monkeypatch.setattr(output_tools, "_record_sent_reply", history)
+        with capture_deliveries(_SCOPE):
+            observe_reply_inputs(frozenset({17}))
+            if case == "empty":
+                result = await output_tools.send_text_to_channel("qq", _SCOPE, "  ")
+            else:
+                result = await execute_send_action(
+                    channel_id="qq", target_id=_SCOPE, operation="消息", invoke=invoke,
+                    record_content="正文", interim=case == "interim",
+                )
+            assert delivered_inputs() == ({17} if case == "history" else set())
+        payload = json.loads(result)
+        tags = dict(etag_all(payload["delivery"]))
+        assert tags["delivery_scope"] == _SCOPE
+        assert tags["delivery_status"] == {"empty": "failed", "timeout": "unknown"}.get(case, "sent")
+        assert invoke.await_count == (0 if case == "empty" else 1)
+        if case == "history":
+            assert payload["success"] and payload["message_id"] == "platform-receipt"
+            assert "重复发送" in payload["warning"]
+        elif case == "timeout":
+            assert payload["outcome"] == "unknown" and not payload["retryable"]
+        elif case == "empty":
+            assert payload["cause"] == "param"
+            history.assert_not_awaited()
+
     async def test_reflect_allowed_when_clear(self) -> None:
         token = bind_scope("reflect:cccc3333")
         try:

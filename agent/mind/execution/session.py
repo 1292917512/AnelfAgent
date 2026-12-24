@@ -6,11 +6,13 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING, Awaitable, Callable, Dict, List, Optional, Set
 
-from agent.mind.execution.messages import _user_initiated, snapshot_watermark
+from agent.messages import parse_entity_scope
+from agent.mind.execution.messages import _user_initiated, push_sequence, snapshot_watermark
 from agent.mind.execution.result_pipeline import ToolResultPipeline
-from agent.mind.execution.state import ExecutionContext, RoundState, ThinkMode
+from agent.mind.execution.state import ExecutionContext, ReplyProgress, RoundState, ThinkMode
 from agent.mind.recall import coordinator
 from agent.skills.tag_context import SkillTagContext
+from core.conversation_scope import current_scope as active_scope
 from core.event_bus import event_bus
 from core.stream_events import EVENT_ASSISTANT_DELTA
 
@@ -83,14 +85,15 @@ async def _prepare_think_context(
         reflect_tool_selectors: Optional[List[str]] = None,
         require_output: bool = False,
         turn_id: str = "",
+        push_watermark: int | None = None,
 ) -> tuple[ExecutionContext, RoundState]:
     """think_loop 会话初始化：adapter/基线消息/快照水位/守卫/管线/流式探测。"""
     from agent.mind.guardrails import GuardrailController
-    from agent.mind.tool_activation import ToolActivationManager
 
     mode_label = "反思" if mode == ThinkMode.REFLECT else "对话"
-    from agent.messages import parse_entity_scope
-    current_scope = ToolActivationManager.current_scope()
+    current_scope = active_scope()
+    if push_watermark is None:
+        push_watermark = push_sequence(mind, current_scope) if mode == ThinkMode.REPLY else 0
     adapter_key = (parse_entity_scope(current_scope)[1] or adapter_key) if mode == ThinkMode.REPLY else ""
     if base_messages is None:
         if mode == ThinkMode.REPLY and anything:
@@ -110,15 +113,6 @@ async def _prepare_think_context(
     guardrail = GuardrailController()
     # 工具结果加工管线：脱敏 → 扫描 → 守卫 → 截断（整轮预算在会话内累计）
     pipeline = ToolResultPipeline(mind.model_invoker.get_context_length(), guardrail)
-    # 实体推送并入水位：base 快照之前到达的推送已随历史或兜底短期记忆进 base，
-    # 仅快照后到达的推送轮内注入（防重复）。优先使用调用方在快照前读取的水位。
-    push_watermark = 0
-    if mode == ThinkMode.REPLY:
-        push_watermark = int((options or {}).get("push_watermark", 0) or 0)
-        if push_watermark <= 0:
-            push_hub = getattr(mind, "push_hub", None)
-            if push_hub is not None:
-                push_watermark = push_hub.current_seq(current_scope)
     last_merged_ts, last_merged_id = snapshot_watermark(base_messages)
 
     # 中断注册表（协作式刹车信号；替身 Mind 可能不具备，容忍缺省）
@@ -173,7 +167,7 @@ async def _prepare_think_context(
         skill_context=SkillTagContext(skills.store if skills is not None else None),
     )
     state = RoundState(
-        auto_reply_eligible=mode == ThinkMode.REPLY and _user_initiated(base_messages),
+        delivery=ReplyProgress(eligible=mode == ThinkMode.REPLY and _user_initiated(base_messages)),
         wait_budget=wait_budget,
         last_merged_ts=last_merged_ts,
         last_merged_id=last_merged_id,

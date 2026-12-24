@@ -46,6 +46,44 @@ class RoundOutcome(str, Enum):
     """结束整个思维循环。"""
 
 
+@dataclass(slots=True)
+class ReplyProgress:
+    """当前会话投递状态。进度播报和审核跳过不能替代未确认的答复。"""
+
+    eligible: bool = False
+    blocked: bool = False
+    sent: bool = False
+    status: DeliveryStatus = "pending"
+
+    @property
+    def unresolved(self) -> bool:
+        return self.status in {"failed", "unknown"}
+
+    def observe(self, status: DeliveryStatus, *, interim: bool = False) -> None:
+        if status == "skipped":
+            if self.status == "pending":
+                self.status = status
+            return
+        self.blocked = True
+        self.sent |= status == "sent" and not interim
+        if self.status == "unknown" and status != "sent":
+            return
+        if interim and self.unresolved and status == "sent":
+            return
+        self.status = status
+
+    def new_input(self) -> None:
+        self.eligible = True
+        self.sent = False
+        if not self.unresolved:
+            self.status = "pending"
+        self.resume_work()
+
+    def resume_work(self) -> None:
+        if self.status != "unknown":
+            self.blocked = False
+
+
 @dataclass
 class RoundState:
     """think_loop 的回合可变状态（计数器/水位/预算，每轮更新）。"""
@@ -56,17 +94,14 @@ class RoundState:
     available_tool_names: frozenset[str] = frozenset()
     tool_view: ToolView = field(default_factory=ToolView)
     message_revision: int | None = None
+    timeout_recovery_pending: bool = False
     consecutive_empty_calls: int = 0
     consecutive_tool_errors: int = 0
     consecutive_security_leaks: int = 0
     consecutive_overflow_compressions: int = 0
     pending_start: int | None = None  # 尚未获得模型响应的新增消息在工具链中的起点
     reflect_text_rounds: int = 0
-    # 当前回复流程是否已有输出工具成功送达。
-    output_sent: bool = False
-    auto_reply_eligible: bool = False
-    auto_reply_blocked: bool = False
-    reply_delivery_status: DeliveryStatus = "pending"
+    delivery: ReplyProgress = field(default_factory=ReplyProgress)
     max_output_recoveries: int = 0
     # 上轮真实输入占用（口径归一：prompt 含/不含缓存两种记账下均为真实占用；
     # 独占口径——原生 Anthropic——下原始 prompt_tokens 不含缓存读/写，
@@ -88,7 +123,6 @@ class RoundState:
     interrupted: bool = False
     # 中止时存在"已启动未完成"的工具调用（收束元消息提示可能已部分执行）
     partial_tool_abort: bool = False
-    # 结束原因（completed/budget_exhausted；interrupted 经 state.interrupted 推断）
     completion_reason: str = "completed"
 
     def record_usage(self, usage: UsageInfo | None) -> None:

@@ -132,6 +132,43 @@ def _layer_of(msg: dict) -> str:
     return str(msg.get("_layer", ""))
 
 
+async def test_arrival_during_collection_updates_only_focused_providers(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agent.messages import MessageUser
+    from agent.skills.skill_store import SkillStore
+    from core.tags import tag_label
+
+    target = MessageUser(uid="1", adapter_key="qq", text_content="旧问题")
+    mind = FakeMind(rounds=[end_reply_result()], default_text=None)
+    store = SkillStore(str(tmp_path / "skills"))
+    store.create(name="inspect-plan", description="test", content="LATEST_SKILL_BODY")
+    mind.recollection.skills = SimpleNamespace(store=store)
+    new_question = tag_label("skill", "inspect-plan") + "换成新问题"
+    row = {"role": "user", "content": new_question, "ts_ns": 100, "id": 1}
+    fetch = AsyncMock(side_effect=[[], [row]])
+    monkeypatch.setattr("agent.mind.execution.messages._fetch_new_messages", fetch)
+    focuses = []
+
+    async def environment(scope):
+        mind.pfc.message_revision += 1
+        return ProviderSnapshot(content="当前环境")
+
+    async def plan(scope, focus):
+        focuses.append(focus)
+        return ProviderSnapshot(content="计划依据：" + focus)
+
+    ContextProviderRegistry.register(ProviderMeta(name="environment", provide_fn=environment))
+    ContextProviderRegistry.register(ProviderMeta(name="plan", provide_fn=plan, accepts_focus=True))
+    await run_think_loop(mind, anything=target, base_messages=[{"role": "user", "content": "旧问题"}])
+    messages, = mind.sent_messages
+    assert focuses == ["旧问题", new_question]
+    assert mind.pfc.message_revision == 1 and fetch.await_count == 2
+    assert "计划依据：旧问题" not in str(messages) and "计划依据：" + new_question in str(messages)
+    assert str(messages).count("当前环境") == 1 and "LATEST_SKILL_BODY" in str(messages)
+
+
 class TestProviderTailInjection:
     async def test_live_messages_and_cross_session_notices_preserve_cached_prefix(self, sqlite):
         from copy import deepcopy
@@ -157,6 +194,15 @@ class TestProviderTailInjection:
 
         await arrive(current)
         await arrive(other)
+        focuses = []
+
+        async def focused_provider(scope: str, focus: str) -> ProviderSnapshot:
+            focuses.append(focus)
+            return ProviderSnapshot(content="当前计划依据：" + focus)
+
+        ContextProviderRegistry.register(
+            ProviderMeta(name="focused_plan", provide_fn=focused_provider, accepts_focus=True),
+        )
 
         class LiveMind(FakeMind):
             async def execute_tool(self, tc):
@@ -176,6 +222,8 @@ class TestProviderTailInjection:
         frozen = deepcopy(prefix)
         await run_think_loop(mind, anything=current, base_messages=prefix)
         first, second = mind.sent_messages
+        assert len(focuses) == 2 and "当前请求" in focuses[0] and "当前会话补充" in focuses[1]
+        assert "其他会话" not in focuses[1]
         assert prefix == frozen
         assert first[:len(prefix)] == second[:len(prefix)] == frozen
         assert "其他会话旧请求" in str(first) and "其他会话旧请求" not in str(second)

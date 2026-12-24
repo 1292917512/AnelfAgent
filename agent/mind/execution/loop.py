@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Set
 
 from agent.channel.delivery import capture_deliveries, delivered_inputs, observe_reply_inputs
 from agent.memory.graph.curation import curation_window
-from agent.mind.execution.completion import _handle_interrupt, _handle_security_leak, _handle_summary_round
+from agent.mind.execution.completion import (
+    _finish_round,
+    _handle_interrupt,
+    _handle_security_leak,
+    _handle_summary_round,
+)
 from agent.mind.execution.model import _invoke_llm_round
 from agent.mind.execution.reply_finalize import finish_think
 from agent.mind.execution.responses import (
@@ -56,6 +61,7 @@ async def think_loop(
         options: Optional[Dict] = None,
         *,
         adapter_key: str = "",
+        push_watermark: int | None = None,
         blocked_tools: Optional[Set[str]] = None,
         completion: Optional[Dict] = None,
         reflect_tool_selectors: Optional[List[str]] = None,
@@ -85,6 +91,7 @@ async def think_loop(
         reflect_tool_selectors=reflect_tool_selectors,
         require_output=require_output,
         turn_id=activity.turn_id if activity else "",
+        push_watermark=push_watermark,
     )
 
     # 工具数组顺序由 ToolAssembly 跨回复追加式冻结（见 tool_assembly），
@@ -109,6 +116,7 @@ async def think_loop(
                 finally:
                     if mode == ThinkMode.REPLY and ctx.completion is not None:
                         ctx.completion["delivered_inputs"] = delivered_inputs()
+                        ctx.completion["delivery_status"] = state.delivery.status
         except Exception:
             state.completion_reason = "failed"
             raise
@@ -211,7 +219,13 @@ async def _run_think_rounds(
             )
             early_runner.abandon()
             if result is None:
+                if state.completion_reason == "failed":
+                    if not await _handle_interrupt(ctx, state):
+                        await _finish_round(ctx, state)
+                    return
                 continue
+
+            state.timeout_recovery_pending = False
 
             if mode == ThinkMode.REPLY and ctx.completion is not None:
                 from agent.mind.execution.messages import conversation_input_ids
@@ -231,7 +245,11 @@ async def _run_think_rounds(
             )
 
             # max_output_tokens 截断恢复：长度截断时注入续写提示
-            if _handle_length_recovery(ctx, state, result) is RoundOutcome.CONTINUE:
+            length = _handle_length_recovery(ctx, state, result)
+            if length is RoundOutcome.BREAK:
+                await _finish_round(ctx, state)
+                return
+            if length is RoundOutcome.CONTINUE:
                 continue
 
             tool_calls = resolve_tool_calls(result)
@@ -266,7 +284,7 @@ async def _run_think_rounds(
     # 达到安全上限：产出可能只是中途状态，标记结束原因供调用方决策
     state.completion_reason = "budget_exhausted"
     if ctx.completion is not None:
-        ctx.completion["reason"] = state.completion_reason
+        ctx.completion.update(reason=state.completion_reason, delivery_status=state.delivery.status)
     log(f"达到安全上限 ({safety_limit} 轮)，强制结束", "WARNING", tag="思维")
     if mode == ThinkMode.REPLY and anything:
         await finish_think(mind, anything, execution_steps, safety_limit, ctx.tool_chain,

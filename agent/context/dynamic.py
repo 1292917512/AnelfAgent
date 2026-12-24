@@ -43,7 +43,9 @@ def format_delivery_status(
         return (prefix + "频道已确认本会话最近一次发送，无需为此再查历史。"
                 "对照用户请求，已完整答复就直接 end_reply，仍有未完成的部分可继续。")
     status = "当前会话已有成功发送回执。" if output_sent else "当前会话尚无成功发送回执。"
-    if delivery_status == "unknown":
+    if delivery_status == "sent" and not output_sent:
+        status = "仅进度消息已送达，最终答复尚未确认。"
+    elif delivery_status == "unknown":
         status += "最近一次发送结果未知，重发前先核对目标会话。"
     elif delivery_status == "failed":
         status += "最近一次发送失败，请根据该次错误判断如何处理。"

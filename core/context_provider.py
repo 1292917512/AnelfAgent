@@ -182,9 +182,14 @@ class ProviderMeta:
     execution: ProviderExecution = field(default_factory=ProviderExecution, init=False, repr=False, compare=False)
 
 
-# ======================================================================
-# 注册表
-# ======================================================================
+@dataclass(slots=True)
+class ProviderBatch:
+    """单次模型输入的采集批次。问题改变时复用同一会话与同一注册实例的环境快照。"""
+
+    scope: str
+    has_focus: bool = False
+    deadline: float | None = None
+    snapshots: dict[str, tuple[ProviderMeta, tuple[ProviderSnapshot, float] | None]] = field(default_factory=dict)
 
 
 class ContextProviderRegistry:
@@ -265,6 +270,7 @@ class ContextProviderRegistry:
         fresh: bool = False,
         focus: str = "",
         exclude_groups: frozenset[str] = frozenset(),
+        batch: ProviderBatch | None = None,
     ) -> Tuple[List[VolatileClip], List[ProviderMetric]]:
         """返回当前最新快照；缓存超过新鲜度阈值时内联并发重收。
 
@@ -276,12 +282,15 @@ class ContextProviderRegistry:
             budget: token 预算上限，收集超限日志警告并截断。
             fresh: 本次调用独立采集，避免复用其他轮次的上下文变量与快照。
             focus: 仅传给声明 accepts_focus 的提供者，按本次问题独立采集。
+            batch: 仅在同轮用户补充输入时复用，仍按本次完整候选重新计算预算。
 
         Returns:
             (clips, metrics) — clips 是注入单元（文本+可选媒体附件）列表，metrics 是监督指标。
         """
-        if fresh or focus or exclude_groups:
-            clips, metrics = await cls._collect_background(scope, budget, focus, exclude_groups)
+        if batch is not None and batch.scope != scope:
+            raise ValueError("上下文采集批次不属于当前会话")
+        if fresh or focus or exclude_groups or batch is not None:
+            clips, metrics = await cls._collect_background(scope, budget, focus, exclude_groups, batch)
             return list(clips), list(metrics)
         last = cls._last_collect.get(scope, {})
         stale = (
@@ -317,7 +326,8 @@ class ContextProviderRegistry:
 
     @classmethod
     async def _collect_background(cls, scope: str, budget: int, focus: str = "",
-                                  exclude_groups: frozenset[str] = frozenset()) -> Tuple[List[VolatileClip], List[ProviderMetric]]:
+                                  exclude_groups: frozenset[str] = frozenset(),
+                                  batch: ProviderBatch | None = None) -> Tuple[List[VolatileClip], List[ProviderMetric]]:
         """收集一轮所有匹配 scope 的 provider 快照并写入缓存。
 
         全部 provider 并发采集，慢项的取消与收尾不占用本轮等待预算。
@@ -329,7 +339,28 @@ class ContextProviderRegistry:
                 if meta.group not in exclude_groups and cls.is_active(meta) and cls._match_scope(meta.scope_filter, scope)
             ]
             deadline = asyncio.get_running_loop().time() + _PROVIDE_TIMEOUT_SECONDS
-            results = await asyncio.gather(*(cls._safe_provide(meta, scope, focus, deadline) for meta in metas))
+            if batch is not None:
+                if batch.deadline is None:
+                    batch.deadline = deadline
+                else:
+                    deadline = batch.deadline
+
+            async def sample(meta: ProviderMeta) -> tuple[ProviderSnapshot, float] | None:
+                if batch is None:
+                    return await cls._safe_provide(meta, scope, focus, deadline)
+                if meta.accepts_focus:
+                    batch.has_focus = True
+                    if asyncio.get_running_loop().time() >= deadline:
+                        return None
+                    return await cls._safe_provide(meta, scope, focus, deadline)
+                previous = batch.snapshots.get(meta.name)
+                if previous is not None and previous[0] is meta:
+                    return previous[1]
+                result = await cls._safe_provide(meta, scope, focus, deadline)
+                batch.snapshots[meta.name] = (meta, result)
+                return result
+
+            results = await asyncio.gather(*(sample(meta) for meta in metas))
 
             clips: List[VolatileClip] = []
             metrics: List[ProviderMetric] = []

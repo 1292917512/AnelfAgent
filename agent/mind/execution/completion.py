@@ -74,7 +74,7 @@ async def _handle_interrupt(ctx: ExecutionContext, state: RoundState) -> bool:
     state.interrupted = True  # finally 收敛 plan 时按 cancelled 处理
     if ctx.completion is not None:
         ctx.completion.update(reason="interrupted", messages=ctx.base_messages + ctx.tool_chain,
-                              tools=ctx.active_tools)
+                              tools=ctx.active_tools, delivery_status=state.delivery.status)
     log(
         f"会话被中断 (轮次 {state.iteration + 1}): "
         f"scope={ctx.current_scope} reason={reason}",
@@ -108,11 +108,14 @@ async def _finish_round(ctx: ExecutionContext, state: RoundState, *, explicit_en
         state.iteration += 1
         return RoundOutcome.CONTINUE
     if ctx.mode == ThinkMode.REPLY and ctx.anything:
+        if state.delivery.unresolved and state.completion_reason == "completed":
+            state.completion_reason = "failed"
         # 正常结束的唯一收口点：消息链已是终态，先写入 completion 再发完成事件
         # （complete_reply 读取该字段组装 EVENT_AFTER_REPLY 的 messages 快照；
         # think_loop finally 的写入面向 SubAgent 续跑场景，时机晚于本路径）
         completion = ctx.completion if ctx.completion is not None else {}
         completion["reason"] = state.completion_reason
+        completion["delivery_status"] = state.delivery.status
         completion["messages"] = ctx.base_messages + ctx.tool_chain
         tool_order: tuple[str, ...] = ()
         if state.completion_reason == "completed":

@@ -57,7 +57,7 @@ async def test_shutdown_during_tool_round_preserves_receipts_without_another_mod
 
 
 async def test_already_interrupted_await_does_not_start_side_effect():
-    from agent.mind.execution.tool_execution import _await_with_abort
+    from core.async_helper import wait_or_abort
 
     called: list[bool] = []
 
@@ -66,7 +66,7 @@ async def test_already_interrupted_await_does_not_start_side_effect():
 
     abort = asyncio.Event()
     abort.set()
-    assert await _await_with_abort(write(), abort) == (None, True)
+    assert await wait_or_abort(write(), abort) == (None, True)
     assert called == []
 
 

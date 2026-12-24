@@ -87,7 +87,8 @@ async def test_reply_entry_applies_only_running_channel_recall_default(monkeypat
     async def execute(*args, **kwargs):
         assert current_recall_policy(scope) == expected
         assert kwargs["base_messages"] == [{"role": "system", "content": "固定前缀"}]
-        assert mind.reply_reasoning.options(scope, client, 1, kwargs["options"]) == {"_reply_effort": preference}
+        assert kwargs["push_watermark"] == 0
+        assert mind.reply_reasoning.options(scope, client, 1, kwargs.get("options")) == {"_reply_effort": preference}
     loop = AsyncMock(side_effect=execute)
     monkeypatch.setattr("agent.mind.execution.reply.think_loop", loop)
     monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", collect)

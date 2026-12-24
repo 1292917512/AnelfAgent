@@ -40,13 +40,14 @@ def _handle_length_recovery(
         state: RoundState,
         result: "ChatResult",
 ) -> RoundOutcome:
-    """max_tokens 截断续写（两级恢复，最多 3 次）。
+    """输出被截断时先提示续写，再给一次拆分机会。
 
     截断轮的 tool_calls 参数可能不完整（JSON 断裂），一律丢弃不执行；
     恢复次数耗尽时同样跳过本轮 tool_calls 并提示拆分/结束。
     """
 
     if getattr(result, "finish_reason", "") != "length":
+        state.max_output_recoveries = 0
         return RoundOutcome.PROCEED
 
     partial_text = _strip_think_blocks(result.content or "").strip()
@@ -63,8 +64,12 @@ def _handle_length_recovery(
         state.iteration += 1
         return RoundOutcome.CONTINUE
 
-    # 恢复次数耗尽：跳过本轮 tool_calls（参数可能不完整，执行会出错）
-    log("输出截断恢复次数耗尽，跳过本轮 tool_calls 并结束", "WARNING", tag="思维")
+    if state.max_output_recoveries > _MAX_OUTPUT_RECOVERY_LIMIT:
+        state.completion_reason = "failed"
+        ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮: 拆分提示后输出仍被截断，停止本次执行")
+        return RoundOutcome.BREAK
+    state.max_output_recoveries += 1
+    log("输出截断恢复次数耗尽，跳过本轮 tool_calls 并提示拆分", "WARNING", tag="思维")
     if partial_text:
         ctx.tool_chain.append({"role": "assistant", "content": partial_text})
     ctx.tool_chain.append({

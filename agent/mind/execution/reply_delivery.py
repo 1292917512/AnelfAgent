@@ -57,6 +57,7 @@ class ReplyDelivery:
     scope: str
     status: DeliveryStatus
     reason: str
+    interim: bool = False
 
 
 async def assess_reply(content: str, scope: str, messages: list[dict[str, Any]]) -> ReplyAssessment:
@@ -156,7 +157,7 @@ async def deliver_reply(
     content = strip_message_meta_tags(content).strip()
     status: DeliveryStatus = "skipped"
     if (not is_conversation_scope(scope) or "send_message" in ctx.blocked_tools
-            or not state.auto_reply_eligible or state.auto_reply_blocked or not content
+            or not state.delivery.eligible or state.delivery.blocked or not content
             or not get_config_bool("send_interim_text" if interim else "send_final_text", not interim)):
         return None
     assessment = await assess_reply(content, scope, messages)
@@ -166,7 +167,9 @@ async def deliver_reply(
     if assessment.approved:
         _, adapter, _, session = parse_entity_scope(scope)
         try:
-            result = await send_text_to_channel(adapter, scope, content, session_id=session, delivery_mode="auto")
+            result = await send_text_to_channel(
+                adapter, scope, content, session_id=session, delivery_mode="auto", interim=interim,
+            )
         except asyncio.CancelledError:
             state.partial_tool_abort = True
             await publish_delivery(ctx, state, ReplyDelivery(
@@ -181,7 +184,7 @@ async def deliver_reply(
             reason = "频道未确认送达：" + (extract_error_text(payload) or "发送回执无效")
     if assessment.model:
         reason += f"（判断模型 {assessment.model}，事实材料 {assessment.input_chars} 字符，{assessment.duration_ms}ms）"
-    return ReplyDelivery(scope, status, reason)
+    return ReplyDelivery(scope, status, reason, interim)
 
 
 async def publish_delivery(ctx: ExecutionContext, state: RoundState, result: ReplyDelivery | None) -> None:
@@ -189,14 +192,7 @@ async def publish_delivery(ctx: ExecutionContext, state: RoundState, result: Rep
     if result is None:
         return
     status, reason = result.status, result.reason
-    if status != "skipped":
-        state.auto_reply_blocked = True
-    if status == "sent":
-        state.output_sent = True
-    elif status in {"failed", "unknown"}:
-        state.completion_reason = "failed"
-    if status != "skipped" or state.reply_delivery_status != "unknown":
-        state.reply_delivery_status = status
+    state.delivery.observe(status, interim=result.interim)
     feedback = delivery_tags("auto", status, result.scope) + reason
     message = {"role": "system", "content": feedback, "_source": {"origin": "reply_delivery"}}
     ctx.tool_chain.append(message)
@@ -233,8 +229,7 @@ def observe_send_results(ctx: ExecutionContext, state: RoundState, calls: list[T
         if call.name == "end_reply":
             break
         if not is_delivery_tool(call.name):
-            if state.reply_delivery_status != "unknown":
-                state.auto_reply_blocked = False
+            state.delivery.resume_work()
             continue
         message = results.get(call.id)
         if message is None:
@@ -245,10 +240,9 @@ def observe_send_results(ctx: ExecutionContext, state: RoundState, calls: list[T
         tags = dict(etag_all(str(payload.get("delivery", ""))))
         if tags.get("delivery_scope") != ctx.current_scope:
             continue
-        state.auto_reply_blocked = True
         if confirmed_delivery_scope(payload):
-            state.reply_delivery_status = "sent"
+            state.delivery.observe("sent")
         elif tags.get("delivery_status") == "failed" and payload.get("outcome") != "unknown":
-            state.reply_delivery_status = "failed"
+            state.delivery.observe("failed")
         else:
-            state.reply_delivery_status = "unknown"
+            state.delivery.observe("unknown")

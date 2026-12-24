@@ -20,15 +20,16 @@ from agent.mind.execution.media_pipeline import prepare_inbound_media
 from agent.mind.execution.messages import (
     _consume_pending_for_scope,
     conversation_input_ids,
+    push_sequence,
     snapshot_watermark,
 )
 from agent.mind.execution.reply_finalize import fail_reply, finish_think
 from agent.mind.execution.reply_journal import clear_settled_reply
 from agent.mind.execution.state import ThinkMode
-from agent.mind.execution.tool_execution import _await_with_abort
 from agent.mind.recall import coordinator
 from agent.mind.think_session import think_session
 from core.activity import activity_scope, mark_turn
+from core.async_helper import wait_or_abort
 from core.event_bus import (
     EVENT_BEFORE_REPLY,
     event_bus,
@@ -110,7 +111,7 @@ async def reply_entry(
     except Exception as exc:
         await fail_reply(mind, anything, exc, completion=completion)
     finally:
-        if sessions is not None:
+        if initial_ids or completion.get("observed_inputs"):
             observed = frozenset(completion.get("observed_inputs", ()))
             covered = getattr(anything, "_reply_input_ids", initial_ids) | observed
             covered -= frozenset(completion.get("settled_inputs", ()))
@@ -122,7 +123,8 @@ async def reply_entry(
                     await mind.conversation_data.router.sqlite.acknowledge_inputs(
                         scope, delivered, turn_id=turn_id, delivered=delivered,
                     )
-                await sessions.progress(scope, covered - delivered, turn_id, "unknown")
+                if sessions is not None:
+                    await sessions.progress(scope, covered - delivered, turn_id, "unknown")
             except Exception as exc:
                 log(f"更新会话回执失败: {exc}", "WARNING")
     return completion.get("reason") == "completed"
@@ -177,15 +179,7 @@ async def reply_loop(
                         completion["reason"] = "interrupted"
                     return
             _interrupts = getattr(mind, "interrupts", None)
-            # 推送水位必须在 base 快照之前读取：快照与水位读取之间的到达窗口内，
-            # 推送既未进入 base、又被 drain_inflight 按 seq≤水位丢弃，导致吞推送。
-            push_watermark = 0
-            push_hub = getattr(mind, "push_hub", None)
-            if push_hub is not None and scope:
-                try:
-                    push_watermark = push_hub.current_seq(scope)
-                except Exception:
-                    push_watermark = 0
+            push_watermark = push_sequence(mind, scope)
 
             async def prepare() -> tuple[List[Dict], List[Dict]]:
                 mark_turn("recall")
@@ -210,10 +204,10 @@ async def reply_loop(
                     row_ids=conversation_input_ids(messages), direct=(anything, images) if images else None,
                 )
 
-            prepared, aborted = await _await_with_abort(
+            prepared, _ = await wait_or_abort(
                 prepare(), _interrupts.event(scope) if _interrupts is not None and scope else None,
             )
-            if aborted:
+            if prepared is None:
                 reason = (_interrupts.consume(scope) if _interrupts is not None else None) or "用户请求"
                 activity.status = "cancelled"
                 if completion is not None:
@@ -228,7 +222,6 @@ async def reply_loop(
             if anything:
                 through_ts, activity.through_message_id = snapshot_watermark(base_messages)
                 _consume_pending_for_scope(mind, scope, through_ts, conversation_input_ids(base_messages))
-            options: dict[str, Any] = {"push_watermark": push_watermark} if push_watermark else {}
             await think_loop(
                 mind,
                 mode=ThinkMode.REPLY,
@@ -240,7 +233,7 @@ async def reply_loop(
                 active_tools=active_tools,
                 anything=anything,
                 base_messages=base_messages,
-                options=options or None,
+                push_watermark=push_watermark,
                 adapter_key=adapter_key,
                 completion=completion,
                 activity=activity,

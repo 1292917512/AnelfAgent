@@ -22,6 +22,12 @@ if TYPE_CHECKING:
     from agent.storage.sqlite_backend import ConversationRow
 
 
+def push_sequence(mind: Mind, scope: str) -> int:
+    """在历史快照前读取序号。零也表示已取样，准备期间的首次推送必须并入。"""
+    hub = getattr(mind, "push_hub", None)
+    return hub.current_seq(scope) if hub is not None and scope else 0
+
+
 def snapshot_watermark(messages: List[Dict]) -> tuple[int, int]:
     """读取本次历史快照的水位，其他读者不改变本轮已读范围。"""
     history = [m["_source"] for m in messages if m.get("_source", {}).get("origin") == "conversation"]
@@ -157,8 +163,7 @@ async def _merge_new_messages(ctx: ExecutionContext, state: RoundState) -> bool:
 
     new_user = any(m["role"] == "user" for m in merged)
     if new_user:
-        state.auto_reply_eligible = True
-        state.auto_reply_blocked = False
+        state.delivery.new_input()
     return new_user
 
 
