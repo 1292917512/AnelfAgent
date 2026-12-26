@@ -139,3 +139,21 @@ def validate_remote_url(base_url: str, has_credentials: bool) -> None:
         ):
             from core.log import log
             log(f"携带凭据访问私网地址 {host}，请确认目标可信", "WARNING")
+
+
+def same_origin(original: str, target: str) -> bool:
+    """只有相同协议、主机和有效端口才可复用已保存的凭据。"""
+    from urllib.parse import urlsplit
+
+    if original == target:
+        return True
+
+    def origin(url: str) -> tuple[str, str, int]:
+        parsed = urlsplit(url)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None or "\\" in parsed.netloc):
+            raise ValueError("请填写有效的 HTTP 或 HTTPS 服务地址")
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        return parsed.scheme, parsed.hostname, port
+
+    return bool(original and target and origin(original) == origin(target))

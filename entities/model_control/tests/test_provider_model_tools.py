@@ -151,10 +151,13 @@ class TestUpdateProvider:
         manager, _cfg = env
         mc_tools.add_provider("p1", "http://a", api_key="k")
         mc_tools.add_model("p1", "m1")
-        result = json.loads(mc_tools.update_provider("p1", base_url="http://b"))
+        assert "error" in json.loads(mc_tools.update_provider("p1", base_url="http://b"))
+        assert manager.get_provider("p1").base_url == "http://a"
+        result = json.loads(mc_tools.update_provider("p1", base_url="http://b", clear_api_key=True))
         assert result["ok"] is True and "base_url" in result["changed"]
         client = manager.get_client("m1")
         assert client is not None and client.config.base_url == "http://b"
+        assert client.config.api_key == ""
 
     def test_env_ref_rotation_keeps_ref_on_disk(
         self, env, monkeypatch: pytest.MonkeyPatch,  # type: ignore[no-untyped-def]

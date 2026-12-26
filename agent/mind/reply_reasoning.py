@@ -14,11 +14,15 @@ from typing import TYPE_CHECKING, Any
 
 from agent.judgment.reply_effort import ReplyEffortPlan
 from agent.llm.llm_client import LLMClient
+from agent.llm.model_router import Requirements
+from agent.llm.providers.speed import SpeedChoice
 from agent.llm.reasoning import CANONICAL_EFFORTS
-from agent.llm.reply_reasoning import ReplyPreference
+from agent.llm.reply_reasoning import ReplyPreference, ReplyPreferencePatch
+from agent.mind.model_route import execution_client, reply_selection, runtime_router, task_model
 from core.log import log
 
 if TYPE_CHECKING:
+    from agent.mind.model_route import ModelRuntime
     from agent.mind.prefrontal_cortex import PrefrontalCortex
 
 
@@ -44,6 +48,12 @@ class _Reply:
     preference: ReplyPreference | None
     plan: ReplyEffortPlan | None
 
+    def speed(self, client: LLMClient) -> str | None:
+        current = self.preference
+        if not current or (current.speed_scope and current.speed_scope != client.speed_scope):
+            return None
+        return current.speed
+
     def select(self, client: LLMClient, number: int) -> ReplyPreference | None:
         """手动优先。关闭、过期或切换模型时不传覆盖，让实际客户端解析自己的默认值。"""
         cfg = client.config
@@ -52,9 +62,10 @@ class _Reply:
         if self.preference is not None:
             if self.preference.effort == "model":
                 return None
-            if self.preference.effort != "auto":
+            if self.preference.effort not in ("auto", "inherit", "session_auto"):
                 return self.preference if self.preference.effort in client.reply_efforts.levels else None
-        if self.plan is None or not cfg.reply_reasoning_auto or number > cfg.reply_reasoning_auto_rounds:
+        auto = self.preference and self.preference.effort == "session_auto"
+        if self.plan is None or not (auto or cfg.reply_reasoning_auto) or number > cfg.reply_reasoning_auto_rounds:
             return None
         levels = client.reply_efforts.levels
         if len(levels) < 2:
@@ -83,7 +94,8 @@ class ReplyReasoning:
         cfg = client.config
         if preference is not None and preference.model_id != cfg.name:
             preference = None
-        automatic = cfg.reply_reasoning_auto and (preference is None or preference.effort == "auto")
+        automatic = (cfg.reply_reasoning_auto if preference is None or preference.effort in ("auto", "inherit")
+                     else preference.effort == "session_auto")
         plan = ReplyEffortPlan() if automatic and len(client.reply_efforts.levels) >= 2 else None
         reply = _Reply(cfg.name, preference, plan)
         self._active[scope] = reply
@@ -94,14 +106,70 @@ class ReplyReasoning:
                 del self._active[scope]
 
     def update(self, scope: str, model_id: str, effort: str | None) -> None:
+        self.patch(scope, model_id, ReplyPreferencePatch(effort=effort))
+
+    def patch(self, scope: str, model_id: str, change: ReplyPreferencePatch) -> None:
         """同步当前与排队中的同模型偏好。空闲时不为后续会话留下状态。"""
-        preference = ReplyPreference(model_id=model_id, effort=effort) if effort is not None else None
+        initial = change.apply(model_id, None)
         reply = self._active.get(scope)
         if reply is not None and reply.model_id == model_id:
-            reply.preference = preference
+            reply.preference = change.apply(model_id, reply.preference) if reply.preference else initial
         pending = self._pfc.get_pending_signal(scope)
         if pending is not None and (pending.reply_reasoning is None or pending.reply_reasoning.model_id == model_id):
-            pending.reply_reasoning = preference
+            pending.reply_reasoning = change.apply(model_id, pending.reply_reasoning) if pending.reply_reasoning else initial
+
+    def control(
+        self, scope: str, runtime: ModelRuntime, model_id: str = "", effort: str = "", speed: str = "",
+        follow_routing: bool = False,
+    ) -> dict[str, Any]:
+        """工具只修改自己发起的当前回复。验证整组选项后再切换，绝不修改排队的用户输入。"""
+        selected = reply_selection(scope)
+        reply = self._active.get(scope)
+        write = bool(model_id or effort or speed or follow_routing)
+        if not selected or not reply:
+            if write:
+                raise ValueError("当前没有可调整的主对话回复")
+            return {}
+        if model_id and follow_routing:
+            raise ValueError("指定模型与恢复自动路由不能同时使用")
+        pin = "" if follow_routing else model_id or selected.model_id
+        client: object
+        if model_id:
+            client = runtime.llm_manager.get_client(model_id) if runtime.llm_manager else None
+        else:
+            with task_model(scope, {"_model_id": pin}, purpose="reply"):
+                client = execution_client(runtime, purpose="reply")
+        if not isinstance(client, LLMClient):
+            raise ValueError("指定模型不存在或不支持调整")
+        cfg = client.config
+        choices = client.reply_capabilities()
+        previous = reply.preference if cfg.name == reply.model_id else None
+        if write:
+            router = runtime_router(runtime)
+            if not router or not cfg.can_be_default_chat:
+                raise ValueError("请选择已启用、支持工具的对话模型")
+            router.require(client, Requirements(tools=True), "reply", fallback=False)
+            if effort and effort not in ("inherit", "model", *choices["reasoning_levels"]):
+                raise ValueError(f"该模型可用思考档位为 {choices['reasoning_levels']}，可用 inherit 恢复继承")
+            if speed and speed not in ("inherit", "standard", *choices.get("speed_levels", ())):
+                raise ValueError(f"该模型可用加速档位为 {choices.get('speed_levels', [])}，可用 inherit 恢复继承")
+            preference = ReplyPreference.model_validate({
+                "model_id": cfg.name, "use_model": bool(pin),
+                "effort": effort or (previous.effort if previous else "inherit"),
+                "speed": (None if speed == "inherit" else speed) if speed else (reply.speed(client) if previous else None),
+                "speed_scope": client.speed_scope,
+            })
+            if cfg.name != reply.model_id:
+                reply.plan = None
+            selected.model_id = pin
+            reply.model_id, reply.preference = cfg.name, preference
+            previous = preference
+        return {
+            "model_id": cfg.name, "pinned": bool(pin), "provider_id": cfg.provider_id, **choices,
+            "effort": previous.effort if previous else "inherit",
+            "speed": (reply.speed(client) if previous else None) or "inherit",
+            "reasoning_effort": cfg.reasoning_effort, "reply_reasoning_auto": cfg.reply_reasoning_auto,
+        }
 
     def on_interjection(self, scope: str) -> None:
         """新用户输入超出首轮判断的证据范围，撤回自动降档，保留手动选择和高档建议。"""
@@ -116,6 +184,11 @@ class ReplyReasoning:
         reply = self._active.get(scope)
         if reply is None or not isinstance(client, LLMClient):
             return base
+        if client.config.name != reply.model_id:
+            return base
+        speed = SpeedChoice.for_reply(client.config, reply.speed(client))
+        if speed:
+            base = {**(base or {}), "_reply_speed": speed}
         selected = reply.select(client, number)
         if selected is None:
             return base

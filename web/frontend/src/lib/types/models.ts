@@ -1,7 +1,30 @@
 import type { ProxyMode, ReasoningEffort } from "./config";
 import type { JsonObject } from "./json";
 
+export interface AccountProvider {
+  title: string;
+  usage_scope?: string;
+  disconnect_help_url?: string;
+  usage_url: string;
+  features: string[];
+  protocol: string;
+}
+
+export interface AccountStatus {
+  pending: boolean;
+  signed_in: boolean;
+  account: string;
+  authorized: boolean;
+  paused: boolean;
+  until: number;
+  error: string;
+  revoked?: boolean;
+}
+
 export interface ProviderConfig {
+  provider_enabled?: boolean;
+  account?: AccountProvider;
+  account_enabled?: boolean;
   id: string;
   name: string;
   base_url: string;
@@ -12,7 +35,24 @@ export interface ProviderConfig {
   model_count: number;
 }
 
+export type BoostSpeed = "fast" | "ultrafast";
+export type ReplySpeed = "standard" | BoostSpeed;
+
+export interface ReplySpeedSettings {
+  reply_speed?: ReplySpeed;
+  speed_fallback?: boolean;
+  speed_modes?: BoostSpeed[];
+}
+
+export interface SpeedCapabilities extends ReplySpeedSettings {
+  speed_scope?: string;
+  speed_levels?: BoostSpeed[];
+  speed_configurable?: BoostSpeed[];
+  speed_manual?: boolean;
+}
+
 export interface ReplyCapabilities {
+  config_revision?: string;
   reasoning_levels?: ReasoningEffort[];
   reasoning_testable?: boolean;
   reasoning_switch_only?: boolean;
@@ -25,7 +65,12 @@ export interface GeneratedThinking extends ReplyCapabilities {
   reply_reasoning_auto: boolean;
 }
 
-export interface ModelConfig extends ReplyCapabilities {
+export interface ModelAvailability {
+  availability?: "ready" | "disabled" | "provider_off" | "paused" | "signed_out" | "authorization" | "credentials_error";
+  paused_until?: number;
+}
+
+export interface ModelConfig extends ReplyCapabilities, ModelAvailability, SpeedCapabilities {
   id: string;
   name: string;
   model: string;
@@ -68,13 +113,21 @@ export interface ModelConfig extends ReplyCapabilities {
 }
 
 export type CreateProviderConfig = Omit<ProviderConfig, "model_count">;
-export type UpdateProviderConfig = Partial<Omit<CreateProviderConfig, "id">>;
+export type UpdateProviderConfig = Partial<Omit<CreateProviderConfig, "id">> & { clear_api_key?: boolean };
 export type CreateModelConfig = { id: string } & Partial<
-  Omit<ModelConfig, "id" | "name" | "is_default" | "input_cost" | "output_cost">
+  Omit<ModelConfig, "id" | "name" | "is_default" | "input_cost" | "output_cost"
+    | "speed_levels" | "speed_configurable" | "speed_manual" | "speed_scope" | "config_revision">
 >;
 export type UpdateModelConfig = Partial<Omit<CreateModelConfig, "id">>;
 
-export interface ModelPriorityItem extends ReplyCapabilities {
+export interface ModelPriorityItem extends ReplyCapabilities, ModelAvailability, SpeedCapabilities {
+  is_reply_default?: boolean;
+  reply_effort?: ReasoningEffort | "";
+  model_enabled?: boolean;
+  provider_enabled?: boolean;
+  external_credentials?: boolean;
+  account?: AccountProvider;
+  account_enabled?: boolean;
   id: string;
   model: string;
   provider_id: string;
@@ -130,6 +183,9 @@ export interface SubAgentFacets {
 // ── Models (inline from api.ts) ────────────────────────────────
 
 export interface RemoteModelInfo {
+  suggested_id?: string;
+  display_name?: string;
+  settings?: UpdateModelConfig;
   id: string;
   owned_by: string;
   created: number | null;
@@ -170,6 +226,10 @@ export interface TestChatResult {
 
 /** api_type 元信息（GET /models/api-types，前端不再硬编码列表） */
 export interface ApiTypeInfo {
+  auth?: "account" | "api_key";
+  billing?: "subscription" | "metered";
+  external_credentials?: boolean;
+  account?: AccountProvider;
   value: string;
   group: "common" | "other";
   default_base_url: string;

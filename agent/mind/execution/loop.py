@@ -241,6 +241,7 @@ async def _run_think_rounds(
             state.record_usage(result.usage)
             await _emit_context_usage(
                 ctx, state, result.reasoning_effort,
+                route=getattr(result, "route", None),
                 fallback=None if result.usage and result.usage.total_input_tokens > 0 else llm_messages,
             )
 

@@ -14,6 +14,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from agent.llm.llm_client import LLMClient
+from agent.llm.model_router import ModelRouter, Requirements
+from agent.llm.reply_reasoning import ReplyPreference
+from agent.llm.routing_policy import PURPOSES, route_purpose
 from core.conversation_scope import current_scope
 from core.log import log
 
@@ -31,35 +34,79 @@ class ModelRuntime(Protocol):
     llm_manager: LLMManager | None
 
 
-_selection: ContextVar[tuple[str, str] | None] = ContextVar("execution_model", default=None)
+@dataclass(slots=True)
+class _Selection:
+    """工具子任务共享当前回复的选择，退出上下文后不再接受修改。"""
+
+    scope: str
+    model_id: str
+    purpose: str
+    active: bool = True
+
+
+_selection: ContextVar[_Selection | None] = ContextVar("execution_model", default=None)
+
+
+def reply_selection(scope: str) -> _Selection | None:
+    selected = _selection.get()
+    if (selected and selected.active and selected.purpose == "reply"
+            and selected.scope == scope == current_scope() and scope != "_global"):
+        return selected
+    return None
 
 
 @contextmanager
-def task_model(scope: str, options: dict | None) -> Iterator[None]:
+def task_model(scope: str, options: dict | None, *, purpose: str = "reflect") -> Iterator[None]:
     """预算和媒体处理共享本任务的选择，不改变主模型或嵌套会话。"""
-    model_id = (options or {}).get("_model_id")
-    token = _selection.set((scope, model_id) if model_id else None)
+    model_id = (options or {}).get("_model_id", "")
+    selected = _Selection(scope, model_id, route_purpose(purpose))
+    token = _selection.set(selected)
     try:
         yield
     finally:
+        selected.active = False
         _selection.reset(token)
 
 
-def execution_client(runtime: ModelRuntime, model_id: str = "", *, warn: bool = False) -> ChatModel:
-    """每次请求重新核对启用状态，允许运行中切换主模型。"""
+def runtime_router(runtime: ModelRuntime) -> ModelRouter | None:
+    router = getattr(getattr(runtime, "llm_manager", None), "router", None)
+    return router if isinstance(router, ModelRouter) else None
+
+
+def execution_client(
+    runtime: ModelRuntime, model_id: str = "", *, purpose: str = "", warn: bool = False,
+) -> ChatModel:
+    """显式任务或会话模型优先，然后使用同用途规则和已有运行时默认。"""
     selected = _selection.get()
-    if not model_id and selected and selected[0] == current_scope():
-        model_id = selected[1]
+    if selected and selected.active and selected.scope == current_scope():
+        if not purpose or route_purpose(purpose) == selected.purpose:
+            model_id = model_id or selected.model_id
+            purpose = selected.purpose
+    manager = getattr(runtime, "llm_manager", None)
+    needs = Requirements(tools=bool(purpose and PURPOSES[route_purpose(purpose)].requires_tools))
     if model_id:
-        override = runtime.llm_manager.get_enabled_client(model_id) if runtime.llm_manager else None
-        if override is not None:
+        override = manager.get_enabled_client(model_id) if manager else None
+        if override is not None and (not isinstance(override, LLMClient) or needs.matches(override)):
             return override
         if warn:
-            log(f"指定模型 '{model_id}' 不可用，回退到默认模型", "WARNING", tag="思维")
+            log(f"指定模型 '{model_id}' 不可用，回退到用途默认模型", "WARNING", tag="思维")
     client = runtime.llm
-    if isinstance(client, LLMClient) and not getattr(client.config, "enabled", True) and runtime.llm_manager:
-        return runtime.llm_manager.get_default()
+    if isinstance(client, LLMClient) and manager and (
+        client.config.name == "_empty" or not getattr(client.config, "active", getattr(client.config, "enabled", True))
+    ):
+        client = manager.get_default()
+    router = runtime_router(runtime)
+    if router and purpose and isinstance(client, LLMClient):
+        return router.preferred(route_purpose(purpose), client, needs)
     return client
+
+
+@contextmanager
+def reply_model(runtime: ModelRuntime, scope: str, preference: ReplyPreference | None) -> Iterator[ChatModel]:
+    """旧版偏好只选思考等级。显式选择只在当前回复的作用域有效。"""
+    model_id = preference.model_id if preference and preference.use_model else ""
+    with task_model(scope, {"_model_id": model_id}, purpose="reply"):
+        yield execution_client(runtime, model_id, purpose="reply", warn=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,12 +115,18 @@ class ModelRequest:
 
     client: ChatModel
     options: dict | None
+    route_key: str = "reply"
 
     @classmethod
-    def resolve(cls, runtime: ModelRuntime, session_params: dict, options: dict | None) -> ModelRequest:
+    def resolve(
+        cls, runtime: ModelRuntime, session_params: dict, options: dict | None, purpose: str = "reply",
+    ) -> ModelRequest:
         params = {**(options or {}), **session_params}
-        client = execution_client(runtime, params.pop("_model_id", ""), warn=True)
-        return cls(client, params or None)
+        key = route_purpose(purpose)
+        client = execution_client(runtime, params.pop("_model_id", ""), purpose=key, warn=True)
+        router = runtime_router(runtime)
+        final = router.policy.rule(key).options(params or None) if router else params or None
+        return cls(client, final, key)
 
 
 def context_length(client: ChatModel) -> int:

@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from agent.llm.reply_reasoning import ReplyPreference
+from agent.llm.reply_reasoning import ReplyPreference, ReplyPreferencePatch
 from agent.messages import build_entity_scope, build_session_scope_id, parse_scope_id
 from agent.messages.execution_summary import EXECUTION_HEADER, parse_execution_summary
 from agent.messages.media import MediaMessage
@@ -346,8 +346,11 @@ class ChatService:
         """chat_id → entity scope（webui 频道固定用户维度的构造规则）。"""
         return build_entity_scope("user", "webui", user_id, "" if chat_id == "default" else chat_id)
 
+    def update_reply_preference(self, chat_id: str, model_id: str, change: ReplyPreferencePatch) -> None:
+        require_runtime().mind.reply_reasoning.patch(self.scope_for_chat(chat_id), model_id, change)
+
     def update_reply_reasoning(self, chat_id: str, model_id: str, effort: str | None) -> None:
-        require_runtime().mind.reply_reasoning.update(self.scope_for_chat(chat_id), model_id, effort)
+        self.update_reply_preference(chat_id, model_id, ReplyPreferencePatch(effort=effort))
 
     async def work_history(self, chat_id: str) -> list[dict[str, Any]]:
         """按原 Web 会话读取最近的工作回执，不影响活动流和消息已读状态。"""

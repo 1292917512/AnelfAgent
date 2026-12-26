@@ -56,16 +56,27 @@ test("chat overrides stay with their model and do not overwrite global reasoning
   await toggle.click();
   await expect(toggle).toBeChecked();
   await expect(page.getByRole("spinbutton")).toHaveCount(0);
-  expect(updates).toEqual([{ reply_reasoning_auto: true }]);
+  expect(updates).toEqual([]);
   await expect(local).toHaveCount(0);
   await expect(inherit).toHaveCount(0);
   await expect(toggle).toBeEnabled();
-  expect(live[live.length - 1]).toMatchObject({ model_id: "first", effort: null });
+  expect(live[live.length - 1]).toMatchObject({ model_id: "first", effort: "session_auto" });
   await toggle.click();
   await expect(toggle).not.toBeChecked();
   await expect(inherit).toBeChecked();
   await expect(local).toHaveCount(0);
-  expect(updates[1]).toEqual({ reply_reasoning_auto: false });
+  expect(live[live.length - 1]).toMatchObject({ model_id: "first", effort: null });
+  expect(updates).toEqual([]);
+  await page.getByRole("tab", { name: "Model defaults", exact: true }).click();
+  await toggle.click();
+  expect(updates).toEqual([]);
+  await page.getByRole("button", { name: "Save model defaults", exact: true }).click();
+  await expect.poll(() => updates).toEqual([{ reply_reasoning_auto: true }]);
+  await expect(toggle).toBeEnabled();
+  await toggle.click();
+  await page.getByRole("button", { name: "Save model defaults", exact: true }).click();
+  await expect.poll(() => updates[1]).toEqual({ reply_reasoning_auto: false });
+  await page.getByRole("tab", { name: "This chat", exact: true }).click();
   await inherit.click();
   await local.press("Home");
   await expect(local).toHaveAttribute("aria-valuetext", "Off");
@@ -75,6 +86,7 @@ test("chat overrides stay with their model and do not overwrite global reasoning
     await page.locator(".composer-model").click();
     await page.getByRole("option", { name: new RegExp(id) }).click();
     await expect(page.locator(".composer-model")).toContainText(id);
+    expect(current).toBe("first");
     await trigger.click();
     if (id === "second") {
       await expect(inherit).toBeChecked();
@@ -89,7 +101,7 @@ test("chat overrides stay with their model and do not overwrite global reasoning
   }
   await page.getByRole("textbox", { name: "Message", exact: true }).fill("hello");
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  await expect.poll(() => sent).toEqual([{ model_id: "first", effort: "off" }]);
+  await expect.poll(() => sent).toEqual([{ model_id: "first", effort: "off", use_model: true }]);
 });
 
 test("a missing contract locks the workspace until a single full check succeeds", async ({ page }) => {

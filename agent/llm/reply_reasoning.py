@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .protocol import ChatProtocol
+from .providers.speed import Speed, validate_speed
 from .reasoning import CANONICAL_EFFORTS, parse_thinking_spec, resolve_thinking_value, to_litellm_effort
 
 if TYPE_CHECKING:
@@ -25,13 +26,37 @@ class ReplyPreference(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     model_id: str = Field(min_length=1, max_length=512)
     effort: str
+    speed: Speed | None = Field(default=None, exclude_if=lambda value: value is None)
+    speed_scope: str = Field(default="", max_length=64, exclude_if=lambda value: not value)
+    use_model: bool = Field(default=False, strict=True, exclude_if=lambda enabled: not enabled)
 
     @field_validator("effort")
     @classmethod
     def validate_effort(cls, value: str) -> str:
-        if value not in (*CANONICAL_EFFORTS, "auto", "model"):
+        if value not in (*CANONICAL_EFFORTS, "auto", "model", "inherit", "session_auto"):
             raise ValueError("未知的回复思考等级")
         return value
+
+
+class ReplyPreferencePatch(BaseModel):
+    """省略的字段保持不变，显式 null 恢复继承。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    effort: str | None = None
+    speed: Speed | None = None
+    speed_scope: str = Field(default="", max_length=64)
+
+    def apply(self, model_id: str, current: ReplyPreference | None) -> ReplyPreference | None:
+        before = current or ReplyPreference(model_id=model_id, effort="inherit")
+        effort = self.effort if "effort" in self.model_fields_set else before.effort
+        selected = ReplyPreference(
+            model_id=model_id, use_model=before.use_model, effort=effort if effort is not None else "inherit",
+            speed=self.speed if "speed" in self.model_fields_set else before.speed,
+            speed_scope=(self.speed_scope if self.speed else "") if "speed" in self.model_fields_set else before.speed_scope,
+        )
+        if selected.effort == "inherit" and selected.speed is None and not selected.use_model:
+            return None
+        return selected
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +75,7 @@ def effort_choices(cfg: LLMClientConfig, protocol: ChatProtocol) -> EffortChoice
     if not cfg.supports_reasoning:
         return EffortChoices()
     spec = parse_thinking_spec(cfg.thinking_for(protocol))
-    testable = not cfg.thinking or bool(cfg.thinking_endpoint)
+    testable = not cfg.connection_id and (not cfg.thinking or bool(cfg.thinking_endpoint))
     if spec is None:
         return EffortChoices(testable=testable)
     if protocol == ChatProtocol.RESPONSES:
@@ -91,6 +116,7 @@ def validate_reply_defaults(
     cfg: LLMClientConfig, previous: LLMClientConfig | None = None, *, protocol: ChatProtocol | None = None,
 ) -> None:
     """只校验新选择，旧配置可继续只编辑其他字段。"""
+    validate_speed(cfg, previous)
     choices = effort_choices(cfg, protocol or cfg.resolved_chat_protocol)
     if cfg.reasoning_effort and (not previous or previous.reasoning_effort != cfg.reasoning_effort):
         pending_registration = previous is None and choices.testable and not cfg.thinking

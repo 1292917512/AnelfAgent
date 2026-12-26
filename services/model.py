@@ -4,8 +4,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from agent.llm import model_settings as model_settings
+from agent.llm.changes import watch_model_changes as watch_model_changes
+from agent.llm.config import ModelRevisionConflict as ModelRevisionConflict
 from agent.llm.config import ModelType as ModelType
-from core.config import MASK_TOKEN, is_masked_secret, mask_secret
+from agent.llm.provider_control import ProviderControl
+from agent.llm.providers import DRIVERS, AccountDriver
+from agent.llm.providers import ProviderError as ProviderError
+from agent.llm.providers.catalog import CATALOG
+from agent.llm.providers.speed import Speed as Speed
+from agent.llm.routing_policy import RoutingPolicy as RoutingPolicy
+from core.config import MASK_TOKEN, mask_secret
 from core.network import ProxyMode, async_network_client
 
 if TYPE_CHECKING:
@@ -13,6 +22,15 @@ if TYPE_CHECKING:
 
 
 class ModelService:
+    def routing_settings(self) -> dict[str, Any]:
+        return self._manager().routing_settings()
+
+    def update_routing(self, policy: RoutingPolicy, revision: str) -> bool:
+        return self._manager().update_routing(policy, revision=revision)
+
+    def route_history(self) -> list[dict[str, Any]]:
+        return self._manager().route_history.recent()
+
     # ------------------------------------------------------------------
     # 协议类型 / 思考档位（agent.llm 单一权威的 services 侧出口）
     # ------------------------------------------------------------------
@@ -31,21 +49,8 @@ class ModelService:
         return DEFAULT_BASE_URLS
 
     def list_api_types(self) -> List[Dict[str, Any]]:
-        """返回结构化的 api_type 列表（common/other 分组 + 默认接口地址）。
-
-        common 组（openai/anthropic）为两大主流协议，市面上绝大多数中转/
-        国产模型都是其兼容实现；其余归为 other。
-        """
-        common = {"openai", "anthropic"}
-        defaults = self.default_base_urls()
-        return [
-            {
-                "value": t,
-                "group": "common" if t in common else "other",
-                "default_base_url": defaults.get(t, ""),
-            }
-            for t in self.api_types()
-        ]
+        """界面与运行时共用供应商声明，保留旧的分组与默认地址字段。"""
+        return [CATALOG[key].public() for key in self.api_types()]
 
     @staticmethod
     def list_media_protocols() -> List[Dict[str, Any]]:
@@ -81,35 +86,37 @@ class ModelService:
     # ------------------------------------------------------------------
 
     def list_providers(self) -> List[Dict[str, Any]]:
-        providers = self._manager().list_providers()
-        return [
-            {**provider, "api_key": mask_secret(str(provider.get("api_key", "")))}
-            for provider in providers
-        ]
+        return [self._public_provider(p) for p in self._manager().list_providers()]
+
+    @staticmethod
+    def _public_provider(provider: dict[str, Any]) -> dict[str, Any]:
+        result = {**provider, "api_key": mask_secret(str(provider.get("api_key", "")))}
+        if spec := DRIVERS.get(provider["api_type"]):
+            result["account"] = spec.metadata()
+        return result
 
     def get_provider(self, pid: str) -> Optional[Dict[str, Any]]:
         prov = self._manager().get_provider(pid)
         if prov is None:
             return None
-        result = prov.to_dict()
-        result["api_key"] = mask_secret(str(result.get("api_key", "")))
-        return result
+        return self._public_provider(prov.to_dict())
+
+    def account(self, pid: str) -> AccountDriver:
+        return ProviderControl(self._manager()).account(pid)
+
+    async def account_action(self, pid: str, action: str) -> dict[str, Any]:
+        return await ProviderControl(self._manager()).account_action(pid, action)
 
     def add_provider(self, pid: str, **kwargs: Any) -> bool:
         return self._manager().add_provider(pid, **kwargs)
 
     def update_provider(self, pid: str, **kwargs: Any) -> bool:
-        api_key = kwargs.get("api_key")
-        if isinstance(api_key, str) and (not api_key or is_masked_secret(api_key)):
-            kwargs.pop("api_key")
         return self._manager().update_provider(pid, **kwargs)
 
-    def resolve_provider_api_key(self, provider_id: str, api_key: str) -> str:
-        """将界面提交的空值或掩码解析为供应商当前密钥。"""
-        if api_key and not is_masked_secret(api_key):
-            return api_key
-        provider = self._manager().get_provider(provider_id)
-        return provider.api_key if provider is not None else ""
+    def resolve_provider_api_key(
+        self, provider_id: str, api_key: str, base_url: str | None = None, api_type: str | None = None,
+    ) -> str:
+        return self._manager().resolve_provider_api_key(provider_id, api_key, base_url, api_type)
 
     def sanitize_error(self, exc: Exception, *extra_secrets: str) -> str:
         """移除异常文本中的已配置密钥和请求密钥。"""
@@ -140,7 +147,7 @@ class ModelService:
         cfg = client.config
         d = cfg.to_model_dict()
         d.pop("thinking_endpoint", None)
-        d.update(client.reply_efforts.fields())
+        d.update(client.reply_capabilities())
         d["media_protocol"] = cfg.effective_media_protocol
         d["provider_id"] = cfg.provider_id
         d["base_url"] = cfg.base_url
@@ -167,6 +174,9 @@ class ModelService:
 
     def update_model(self, model_id: str, **kwargs: Any) -> bool:
         return self._manager().update_model(model_id, **kwargs)
+
+    def update_model_with_revision(self, model_id: str, **kwargs: Any) -> str:
+        return self._manager().update_model_with_revision(model_id, **kwargs)
 
     def remove_model(self, model_id: str) -> bool:
         return self._manager().remove_model(model_id)
@@ -225,7 +235,7 @@ class ModelService:
     # ------------------------------------------------------------------
 
     def get_type_priorities(self) -> Dict[str, List[Dict[str, Any]]]:
-        return self._manager().get_type_priorities()
+        return self._manager().get_type_priorities(include_revisions=True)
 
     def set_type_priority(self, model_type: str, model_ids: List[str]) -> None:
         self._manager().set_type_priority(model_type, model_ids)
@@ -305,8 +315,9 @@ class ModelService:
     ) -> str:
         from agent.llm.url_utils import models_endpoint_candidates, validate_remote_url
 
+        base_url = base_url.strip() or self.default_base_urls().get(api_type, "")
         validate_remote_url(base_url, bool(api_key))
-        headers = self._auth_headers(api_key, api_type, extra_headers)
+        headers = CATALOG[api_type].headers(api_key, extra_headers)
         candidates = models_endpoint_candidates(base_url)
         if not candidates:
             raise ValueError(f"非法的 base_url: {base_url!r}")
@@ -318,123 +329,25 @@ class ModelService:
                     break
             if r is not None and r.status_code == 200:
                 data = r.json()
-                names = [m.get("id") or m.get("name", "") for m in self._extract_model_entries(data)][:8]
+                names = [m.get("id") or m.get("name", "") for m in ProviderControl.model_entries(data)][:8]
                 names = [n for n in names if n]
                 return f"连接成功! 可用模型: {', '.join(names)}" if names else "连接成功 (无模型列表)"
-            return f"连接成功 (HTTP {r.status_code if r is not None else '无响应'})"
-
-    @staticmethod
-    def _auth_headers(
-        api_key: str, api_type: str = "openai",
-        extra_headers: Optional[Dict[str, str]] = None,
-    ) -> Dict[str, str]:
-        """按 api_type 构造鉴权头，自定义请求头最后合并（可覆盖任意头）。"""
-        headers: Dict[str, str] = {}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        if api_type == "anthropic":
-            # Anthropic 官方及中转站通常要求 x-api-key + 版本头（双头兼容）
-            if api_key:
-                headers["x-api-key"] = api_key
-            headers["anthropic-version"] = "2023-06-01"
-        if extra_headers:
-            headers.update(extra_headers)
-        return headers
-
-    @staticmethod
-    def _extract_model_entries(data: Any) -> List[Dict[str, Any]]:
-        """从模型列表响应中提取模型条目。
-
-        兼容 OpenAI 形 {"data": [...]} 与 {"models": [...]}（Gemini 等），
-        条目 id 取 id 或 name 字段。
-        """
-        if not isinstance(data, dict):
-            return []
-        entries = data.get("data")
-        if not isinstance(entries, list):
-            entries = data.get("models")
-        if not isinstance(entries, list):
-            return []
-        return [m for m in entries if isinstance(m, dict)]
+            if r is None:
+                raise ValueError("模型目录未返回响应")
+            if r.status_code in (401, 403):
+                raise ValueError(f"鉴权失败 (HTTP {r.status_code})，请检查密钥和模型目录权限")
+            raise ValueError(f"无法读取模型目录 (HTTP {r.status_code})")
 
     async def fetch_remote_models(
         self, base_url: str, api_key: str, api_type: str = "openai",
-        proxy_mode: ProxyMode = "system",
-        extra_headers: Optional[Dict[str, str]] = None,
+        proxy_mode: ProxyMode = "system", extra_headers: Optional[Dict[str, str]] = None,
     ) -> List[Dict[str, Any]]:
-        """从供应商 API 拉取远程可用模型列表，自动适配不同 api_type。
-
-        端点候选回退（/models → /v1/models）；Anthropic 协议自动游标分页
-        （limit=1000 + after_id，has_more/last_id 驱动，最多 50 页）。
-        """
-
-        from agent.llm.url_utils import models_endpoint_candidates, validate_remote_url
-
-        effective_url = base_url.strip() or self.default_base_urls().get(api_type, "")
-        if not effective_url:
-            return []
-        validate_remote_url(effective_url, bool(api_key))
-
-        headers = self._auth_headers(api_key, api_type, extra_headers)
-
-        candidates = models_endpoint_candidates(effective_url)
-        async with async_network_client(timeout=15.0, proxy_mode=proxy_mode) as c:
-            r = None
-            for url in candidates:
-                r = await c.get(url, headers=headers)
-                if r.status_code != 404:
-                    break
-            if r is None:
-                return []
-            r.raise_for_status()
-            entries = self._extract_model_entries(r.json())
-
-            # Anthropic 游标分页：首响应含 has_more/last_id 时继续翻页
-            if api_type == "anthropic":
-                data = r.json()
-                pages = 1
-                while (
-                    isinstance(data, dict)
-                    and data.get("has_more")
-                    and data.get("last_id")
-                    and pages < 50
-                ):
-                    r = await c.get(
-                        r.url,
-                        params={"limit": 1000, "after_id": data["last_id"]},
-                        headers=headers,
-                    )
-                    r.raise_for_status()
-                    data = r.json()
-                    entries.extend(self._extract_model_entries(data))
-                    pages += 1
-
-            seen: set = set()
-            result: List[Dict[str, Any]] = []
-            for m in entries:
-                model_id = m.get("id") or m.get("name") or ""
-                if not model_id or model_id in seen:
-                    continue
-                seen.add(model_id)
-                result.append({
-                    "id": model_id,
-                    "owned_by": m.get("owned_by", m.get("created_by", "")),
-                    "created": m.get("created") or m.get("created_at"),
-                })
-            result.sort(key=lambda x: x["id"])
-            return result
-
-    async def fetch_provider_remote_models(
-        self, provider_id: str,
-    ) -> List[Dict[str, Any]]:
-        """通过已配置的供应商凭据拉取远程可用模型列表。"""
-        mgr = self._manager()
-        prov = mgr.get_provider(provider_id)
-        if prov is None:
-            return []
-        return await self.fetch_remote_models(
-            prov.base_url, prov.api_key, prov.api_type, prov.proxy_mode,
+        return await ProviderControl(self._manager()).fetch_remote_models(
+            base_url, api_key, api_type, proxy_mode, extra_headers,
         )
+
+    async def fetch_provider_remote_models(self, provider_id: str) -> List[Dict[str, Any]]:
+        return await ProviderControl(self._manager()).fetch_provider_remote_models(provider_id)
 
     @staticmethod
     def get_model_info(model: str, api_type: str = "openai") -> Dict[str, Any]:
@@ -472,10 +385,12 @@ class ModelService:
         provider_id: str = "",
     ) -> Dict[str, Any]:
         from agent.llm.llm_client import LLMClient as _LC
-        proxy_mode: ProxyMode = "system"
-        if provider_id:
-            provider = self._manager().get_provider(provider_id)
-            proxy_mode = provider.proxy_mode if provider is not None else "system"
+        provider = self._manager().get_provider(provider_id) if provider_id else None
+        if api_type in DRIVERS or (provider and provider.api_type in DRIVERS):
+            raise ValueError("请从账号供应商的模型目录读取能力")
+        if provider and not provider.active:
+            raise ValueError("请先启用供应商")
+        proxy_mode: ProxyMode = provider.proxy_mode if provider else "system"
         return await _LC.probe_capabilities(
             base_url, api_key, model, api_type=api_type, proxy_mode=proxy_mode,
         )
@@ -507,6 +422,10 @@ class ModelService:
 
         cfg_dict: Dict[str, Any] = {}
         existing = mgr.get_client(model_id) if model_id else None
+        if not prov.active or existing is not None and not existing.config.active:
+            return {"ok": False, "error": "请启用供应商与模型后再测试"}
+        if existing is not None and existing.config.provider_id != provider_id:
+            return {"ok": False, "error": "模型不属于当前供应商"}
         if existing is not None:
             cfg_dict = existing.config.to_dict()
             # to_dict 未覆盖的字段显式补齐，保证测试配置与线上一致
@@ -528,8 +447,13 @@ class ModelService:
             cfg_dict.update({
                 k: v for k, v in draft.items()
                 if k in LLMClientConfig.__dataclass_fields__
-                and k not in ("name", "base_url", "api_key", "api_type", "proxy_mode", "thinking_endpoint", "provider_id")
+                and k not in ("name", "base_url", "api_key", "api_type", "proxy_mode", "thinking_endpoint", "provider_id",
+                              "connection_id", "account_enabled", "provider_enabled")
             })
+        if prov.api_type in DRIVERS:
+            if not existing:
+                return {"ok": False, "error": "请启用供应商与模型后再测试"}
+            cfg_dict.update(connection_id=prov.connection_id, account_enabled=prov.account_enabled)
         if not str(cfg_dict.get("model") or "").strip():
             return {"ok": False, "error": "尚未填写模型标识"}
 

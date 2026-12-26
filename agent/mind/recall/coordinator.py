@@ -70,7 +70,8 @@ async def prepare_recollection(
             hint = (f'[任务原件] {name} 的执行结果、登记文件版本和送达回执可查 task_history(task_name="{name}")。'
                     '若未加载，调用 list_entity_methods(group="memory", method="task_history")。')
             inputs.recall_notice = "\n".join(filter(None, (inputs.recall_notice, hint)))
-    models_summary, direct_vision = model_context(mind.models.llm, mind.models.llm_manager)
+    from agent.mind.model_route import execution_client
+    models_summary, direct_vision = model_context(execution_client(mind.models), mind.models.llm_manager)
     return await mind.context.preparation.build_recollection(
         inputs, conversation_list, anything,
         persona_parts=[msg["content"] for msg in mind.char.get_personality_msg() if msg.get("content")],

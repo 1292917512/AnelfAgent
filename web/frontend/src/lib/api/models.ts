@@ -2,6 +2,7 @@
 
 import { api } from "./client";
 import type {
+  AccountStatus,
   ApiTypeInfo,
   CreateModelConfig,
   CreateProviderConfig,
@@ -16,6 +17,8 @@ import type {
   ProviderConfig,
   ProviderKeyEntry,
   RemoteModelInfo,
+  RouteRecord,
+  RoutingSettings,
   SubAgentFacets,
   SubAgentProfile,
   TestChatResult,
@@ -25,6 +28,10 @@ import type {
 } from "@/lib/types";
 
 export const providersApi = {
+  account: (pid: string, signal?: AbortSignal) =>
+    api.get<AccountStatus>(`/models/providers/${encodeURIComponent(pid)}/account`, { signal, errorFeedback: "local" }),
+  accountAction: (pid: string, action: "login" | "cancel" | "logout" | "enable" | "disable" | "resume") =>
+    api.post<AccountStatus>(`/models/providers/${encodeURIComponent(pid)}/account/${action}`, {}, { errorFeedback: "local" }),
   list: (signal?: AbortSignal) => api.get<ProviderConfig[]>("/models/providers", { signal }),
   create: (data: CreateProviderConfig) => api.post("/models/providers", data),
   update: (pid: string, data: UpdateProviderConfig) =>
@@ -51,9 +58,16 @@ export const providersApi = {
 // Models
 
 export const modelsApi = {
+  routing: (signal?: AbortSignal) =>
+    api.get<RoutingSettings>("/models/routing", { signal, errorFeedback: "local" }),
+  saveRouting: (data: Pick<RoutingSettings, "policy" | "revision">) =>
+    api.put<RoutingSettings>("/models/routing", data, { errorFeedback: "local" }),
+  routeHistory: (signal?: AbortSignal) =>
+    api.get<{ recent: RouteRecord[] }>("/models/routing/history", { signal, errorFeedback: "local" }),
   get: (id: string) => api.get<ModelConfig>("/models/config/model", { params: { model_id: id } }),
-  update: (id: string, data: UpdateModelConfig) =>
-    api.put("/models/config/model", data, { params: { model_id: id } }),
+  update: (id: string, data: UpdateModelConfig, revision?: string) =>
+    api.put<{ status: string; config_revision?: string }>("/models/config/model",
+      revision ? { ...data, expected_revision: revision } : data, { params: { model_id: id } }),
   remove: (id: string) => api.delete("/models/config/model", { params: { model_id: id } }),
   rename: (id: string, newId: string) =>
     api.put<{ ok: boolean }>("/models/config/rename", { new_id: newId }, { params: { model_id: id }, errorFeedback: "local" }),

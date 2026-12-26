@@ -119,7 +119,10 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
         })
 
     async def _on_context_usage(self, payload: dict) -> None:
+        from core.stream_events import public_model_route
+
         await self._broadcast_scoped("context_usage", {
+            **public_model_route(payload.get("route")),
             "scope": payload.get("scope", ""),
             "tokens": payload.get("tokens", 0),
             "tokens_estimated": payload.get("tokens_estimated", False),

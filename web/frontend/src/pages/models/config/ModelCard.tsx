@@ -2,12 +2,17 @@ import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronRight, Copy, Pencil, Pin, Scan, TextCursorInput, Trash2, Wand2 } from "lucide-react";
 import type { ModelConfig } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { Button } from "@/components/ui";
+import { Button, Switch } from "@/components/ui";
 import { ModelBadges } from "./shared";
 import { useModelPin } from "@/components/models/ModelSelect";
 
 /** 单个模型卡片：头部徽标 + 展开只读摘要；编辑在 ModelEditorDialog 中进行 */
+import { Availability, canSelect } from "@/components/models/Availability";
+
 export function ModelCard({
+  providerEnabled = true,
+  accountEnabled,
+  onEnable,
   model,
   expanded,
   onToggle,
@@ -21,6 +26,9 @@ export function ModelCard({
   isPending,
   disabled,
 }: {
+  accountEnabled?: boolean;
+  providerEnabled?: boolean;
+  onEnable?: (enabled: boolean) => void;
   model: ModelConfig;
   expanded: boolean;
   onToggle: () => void;
@@ -40,8 +48,10 @@ export function ModelCard({
   const level = model.reasoning_levels?.find((value) => value === model.reasoning_effort);
   const details: Array<[string, string]> = [
     [t("modelFields.context_window"), model.context_window ? String(model.context_window) : "—"],
-    [t("modelFields.max_tokens"), model.max_tokens != null ? String(model.max_tokens) : "—"],
-    ["temperature", model.temperature != null ? String(model.temperature) : "—"],
+    ...(accountEnabled === undefined ? [
+      [t("modelFields.max_tokens"), model.max_tokens != null ? String(model.max_tokens) : "—"],
+      ["temperature", model.temperature != null ? String(model.temperature) : "—"],
+    ] as Array<[string, string]> : []),
     [t("endpointLabel"), t(`chatProtocol.${model.chat_protocol ?? "chat_completions"}`)],
     [
       t("reasoningEffort"),
@@ -74,7 +84,10 @@ export function ModelCard({
             </span>
           )}
           <ModelBadges model={model} />
+          <Availability item={model} />
         </button>
+        {onEnable && <Switch checked={model.enabled} disabled={disabled || !providerEnabled || accountEnabled === false}
+          label={t("account.model", { name: model.id })} onChange={onEnable} />}
         <Button variant="ghost" size="icon" disabled={disabled} onClick={onCopy}
           title={t("copyAction", { name: model.id })} className="shrink-0 pointer-coarse:size-11">
           <Copy size={15} />
@@ -95,7 +108,7 @@ export function ModelCard({
             <Button variant="primary" size="sm" disabled={disabled} onClick={onEdit}>
               <Pencil size={12} /> {t("common:edit")}
             </Button>
-            {model.model_types.includes("chat") && model.supports_tools && model.enabled &&
+            {providerEnabled && accountEnabled !== false && canSelect(model) && model.model_types.includes("chat") && model.supports_tools && model.enabled &&
               <Button variant="secondary" size="sm" disabled={disabled || model.is_default} loading={pin.isPending}
                 onClick={() => pin.mutate({ modelType: "chat", modelId: model.id })}>
                 <Pin size={12} />{t(model.is_default ? "defaultModel" : "setChatDefault")}
@@ -103,12 +116,12 @@ export function ModelCard({
             <Button variant="secondary" size="sm" disabled={disabled} onClick={onRename}>
               <TextCursorInput size={14} /> {t("renameModel")}
             </Button>
-            {model.model_types.includes("chat") && <Button variant="secondary" size="sm" onClick={onProbe} disabled={disabled} loading={isPending}>
+            {accountEnabled === undefined && model.model_types.includes("chat") && <Button variant="secondary" size="sm" onClick={onProbe} disabled={disabled || !providerEnabled || !model.enabled} loading={isPending}>
               <Scan size={12} /> {t("probeCapability")}
             </Button>}
-            <Button variant="secondary" size="sm" onClick={onAutoConfig} disabled={disabled} className="border-accent text-accent hover:bg-accent-subtle">
+            {accountEnabled === undefined && <Button variant="secondary" size="sm" onClick={onAutoConfig} disabled={disabled} className="border-accent text-accent hover:bg-accent-subtle">
               <Wand2 size={12} /> {t("autoConfig")}
-            </Button>
+            </Button>}
           </div>
 
           <div className="grid grid-cols-2 md:grid-cols-3 gap-x-4 gap-y-1.5">

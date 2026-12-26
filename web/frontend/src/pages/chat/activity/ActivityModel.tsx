@@ -6,6 +6,7 @@ import { useNow } from "@/hooks/useNow";
 import { formatElapsedCompact } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { effortKey } from "@/lib/reply-reasoning";
+import { SpeedReceipt } from "@/components/models/SpeedControls";
 import { ActivityInspector } from "./ActivityInspector";
 import { renderTaggedText } from "./ActivityReferences";
 import { Markdown } from "../render/Markdown";
@@ -16,6 +17,8 @@ export function ActivityModel({ entry, thoughts = [] }: { entry: Extract<Activit
   const { t } = useTranslation("workbench");
   const { t: modelText } = useTranslation("models");
   const effort = entry.reasoning_effort;
+  const route = entry.route;
+  const model = route && [route.fallback && route.requested, route.model_id].filter(Boolean).join(" → ");
   const level = effort == null ? null : <span className="whitespace-nowrap" title={t("activity.effortHint")}>
     {t("activity.modelEffort", { level: modelText(effortKey(effort)) })}
   </span>;
@@ -33,6 +36,8 @@ export function ActivityModel({ entry, thoughts = [] }: { entry: Extract<Activit
   const elapsed = entry.duration_ms;
   const timing = first != null && Number.isFinite(first) && first >= 0 && elapsed != null && elapsed >= first;
   const metrics = <div className="activity-inspection-meta">
+    {route && <span className="break-all">{model}{route.billing && " · " + modelText(`routing.billing.${route.billing}`)}</span>}
+    <SpeedReceipt report={route} />
     {level}
     {timing && <><span>{t("activity.firstResponse", { duration: formatElapsedCompact(first) })}</span>
       <span>{t("activity.afterResponse", { duration: formatElapsedCompact(elapsed - first) })}</span></>}
@@ -42,6 +47,7 @@ export function ActivityModel({ entry, thoughts = [] }: { entry: Extract<Activit
   </div>;
   const summary = <>
     <span>{running ? <Loader2 size={12} className="animate-spin" /> : entry.status === "error" ? <AlertCircle size={12} className="text-warn" /> : <Brain size={12} />}<span className="activity-model-name" title={entry.name}>{entry.name}</span></span>
+    {route?.fallback && <span title={model} className="text-warn">{modelText("routing.switched")}</span>}
     <span className="activity-model-state" data-status={entry.status}>
       {entry.status === "done" && <CheckCircle2 size={12} aria-hidden="true" />}
       {t(running ? "activity.thinking" : entry.status === "done" ? thoughts.length ? "activity.thoughtComplete" : "activity.modelComplete" : `activity.status.${entry.status}`, { defaultValue: entry.status })}

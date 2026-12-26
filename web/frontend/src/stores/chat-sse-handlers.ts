@@ -40,6 +40,7 @@ export interface ChatSseContext {
   onActivityEnd?: (chatId: string) => void;
   onSubmissionFailed?: (chatId: string, cid: string) => void;
   onRuntimeIdle?: () => void;
+  onModelsChanged?: () => void;
 }
 
 export function routeChatId(data: SseEventBase): string {
@@ -120,6 +121,7 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
   };
 
   listen("runtime_idle", () => ctx.onRuntimeIdle?.());
+  listen("models_changed", () => ctx.onModelsChanged?.());
 
   listen("message_failed", (event) => {
     try {
@@ -280,6 +282,7 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
         cache_creation_input_tokens: data.cache_creation_input_tokens,
         cache_hit_rate: data.cache_hit_rate,
         reasoning_effort: data.reasoning_effort,
+        ...(data.route && { route: data.route }),
       }, routeChatId(data));
     } catch { /* ignore */ }
   });

@@ -9,8 +9,11 @@ import { useMention } from "./mention/useMention";
 import { MentionPanel } from "./mention/MentionPanel";
 import { WorkspaceContextPreview } from "./WorkspaceContextPreview";
 import { useMediaQuery } from "@/lib/use-media-query";
-import { ModelSelect } from "@/components/models/ModelSelect";
-import { useReplyReasoning, WorkspaceReasoning } from "./WorkspaceReasoning";
+import { useWorkspaceModel, WorkspaceModel } from "./WorkspaceModel";
+import { WorkspaceReasoning } from "./WorkspaceReasoning";
+import { WorkspaceSpeed } from "./WorkspaceSpeed";
+import { speedKey } from "@/lib/reply-reasoning";
+import { canAccelerate } from "@/lib/model-availability";
 import { ContextChip } from "./ContextChip";
 import { useChatControls } from "./useChatActivity";
 import { PendingAttachments } from "./PendingAttachments";
@@ -28,7 +31,8 @@ export function ChatInput() {
   const { t } = useTranslation("chat");
   const touchInput = useMediaQuery("(pointer: coarse)");
   const chatId = useChatStore((state) => state.activeChatId);
-  const { model, preference } = useReplyReasoning(chatId);
+  const selection = useWorkspaceModel(chatId);
+  const { model, preference, missing, restricted } = selection;
   const input = useChatStore((state) => state.buckets[chatId]?.inputDraft ?? "");
   const submitting = useChatStore((state) => state.buckets[chatId]?.submitting ?? false);
   const setDraft = useChatStore((state) => state.setInputDraft);
@@ -76,8 +80,8 @@ export function ChatInput() {
   }, []);
 
   const handleSend = useCallback(async () => {
-    await send(input, t("user"), preference);
-  }, [input, send, t, preference]);
+    if (!missing && !restricted) await send(input, t("user"), preference);
+  }, [input, send, t, preference, missing, restricted]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.nativeEvent.isComposing || mention.handleKey(e)) return;
@@ -125,6 +129,9 @@ export function ChatInput() {
       <RealtimeCallPanel />
 
       <WorkspaceContextPreview />
+      {(missing || restricted) && <p role="alert" className="mb-1 px-2 text-xs text-warn">
+        {missing ? t("models:unavailableHint", { model: selection.pinned }) : t("models:poolUnavailable")}
+      </p>}
       <div className="mb-1 flex justify-end empty:hidden"><ContextChip /></div>
 
       <div className="composer-card relative border border-input rounded-2xl bg-card focus-within:border-ring transition-colors">
@@ -164,15 +171,17 @@ export function ChatInput() {
               <Paperclip size={18} />
             </Button>
             <RealtimeCallToggle />
-            <ModelSelect modelType="chat" compact className="composer-model" />
+            <WorkspaceModel selection={selection} />
             {model?.supports_reasoning && <WorkspaceReasoning key={JSON.stringify([chatId, model.id])} model={model} preference={preference} chatId={chatId} />}
+            {model && canAccelerate(model) && <WorkspaceSpeed key={JSON.stringify([chatId, speedKey(model)])}
+              model={model} choice={preference?.speed} chatId={chatId} />}
           </div>
           <div className="composer-submit flex shrink-0 items-center gap-2">
             {canStop && <Button variant="danger" size="sm" disabled={stopping} onClick={() => void interrupt()} title={t("stopTitle")}>
               <Square size={13} /><span>{stopping ? t("workbench:activity.control.stopping") : t("stop")}</span>
             </Button>}
             <Button variant="primary" size="sm" onClick={() => void handleSend()} loading={submitting}
-              disabled={(!input.trim() && !pendingFiles.some((file) => file.path)) || pendingFiles.some((file) => file.uploading)}>
+              disabled={missing || restricted || (!input.trim() && !pendingFiles.some((file) => file.path)) || pendingFiles.some((file) => file.uploading)}>
               <Send size={15} /><span>{t(busy ? "addMessage" : "send")}</span>
             </Button>
           </div>

@@ -73,6 +73,25 @@ class FileDiffPayload(TypedDict, total=False):
     removals: int
 
 
+def public_model_route(value: object) -> dict[str, object]:
+    """活动和用量事件只允许传递模型选择结果，不转发连接或请求详情。"""
+    if not isinstance(value, dict) or not value.get("model_id"):
+        return {}
+    data: dict[str, object] = {}
+    for field in ("model_id", "requested", "provider_id"):
+        item = value.get(field)
+        data[field] = item[:512] if isinstance(item, str) else ""
+    billing = value.get("billing")
+    data["billing"] = billing if billing in ("subscription", "local", "metered") else ""
+    data["fallback"] = value.get("fallback") is True
+    if value.get("requested_speed") in ("fast", "ultrafast"):
+        data["requested_speed"] = value["requested_speed"]
+        actual = value.get("actual_speed")
+        data["actual_speed"] = actual if actual in ("standard", "fast", "ultrafast") else ""
+        data["speed_downgraded"] = value.get("speed_downgraded") is True
+    return {"route": data}
+
+
 class ContextUsagePayload(TypedDict, total=False):
     """上下文用量快照事件。"""
 
@@ -82,6 +101,7 @@ class ContextUsagePayload(TypedDict, total=False):
     window: int           # 模型上下文窗口
     percent: float | None  # tokens / threshold × 100，阈值未知时不计算
     reasoning_effort: str | None
+    route: dict[str, object]
     cache_observable: bool
     cache_read_input_tokens: int
     cache_creation_input_tokens: int

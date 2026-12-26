@@ -354,13 +354,19 @@ def _register_domain_error_handlers(app: FastAPI) -> None:
 
 def create_app() -> FastAPI:
     """创建 WebUI FastAPI 应用。"""
+    from core.realtime_hub import publish
+    from services.model import watch_model_changes
     from services.workspace_activity import workspace_activity
+
+    def notify_models_changed() -> None:
+        publish({"event": "models_changed"}, supersedes=lambda frame: frame.get("event") == "models_changed")
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         workspace_activity.start()
         try:
-            yield
+            with watch_model_changes(notify_models_changed):
+                yield
         finally:
             workspace_activity.stop()
 

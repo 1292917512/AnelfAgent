@@ -882,7 +882,10 @@ async def test_web_turn_carries_coverage_and_per_attempt_effort_through_terminal
         live = service.get_run("turn")
         assert live["message_id"] == "start-1" and live["started_at"] == handle.started_at
         assert live["entries"][0]["reasoning_effort"] == "low"
+        route = {"model_id": "key/backup", "requested": "plan/primary", "fallback": True,
+                 "billing": "metered", "provider_id": "key"}
         await event_bus.emit("thinking_llm_end", {"model": "backup", "call_id": "first", "reasoning_effort": "off",
+                             "route": {**route, "api_key": "private", "prompt": "private"},
                              "usage": {"total_input_tokens": 75, "cache_read_input_tokens": 30, "cache_observable": True}})
         handle.through_message_id = 14
     final = service.get_run("turn")
@@ -893,3 +896,4 @@ async def test_web_turn_carries_coverage_and_per_attempt_effort_through_terminal
     delta = encoder.encode({"event": "activity_end", "epoch": "one", "run": final})
     assert delta["run"]["through_message_id"] == 14
     assert delta["entries"][0]["reasoning_effort"] == "off"
+    assert delta["entries"][0]["route"] == route

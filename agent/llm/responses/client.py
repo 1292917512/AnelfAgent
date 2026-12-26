@@ -448,9 +448,13 @@ class ResponsesClient:
             tag="模型",
         )
         if request_observer is not None:
+            if request_observer.speed:
+                request_observer.speed.apply(kwargs)
             await request_observer.record(kwargs, ChatProtocol.RESPONSES, self.api_type, transport=self.route.transport)
         with model_network(self.http_client):
             resp = await litellm.aresponses(**kwargs)
+        if request_observer and request_observer.speed:
+            request_observer.speed.observe(resp)
         return parse_responses_payload(resp, transport=self.route.transport.value)
 
     async def stream(
@@ -500,6 +504,8 @@ class ResponsesClient:
             kwargs.update(extra)
 
         if request_observer is not None:
+            if request_observer.speed:
+                request_observer.speed.apply(kwargs)
             await request_observer.record(kwargs, ChatProtocol.RESPONSES, self.api_type, transport=self.route.transport)
         with model_network(self.http_client):
             stream = await litellm.aresponses(**kwargs)
@@ -509,6 +515,10 @@ class ResponsesClient:
         try:
             async for event in network_stream(self.http_client, aiter(stream)):
                 normalized = normalize_stream_event(event)
+                if request_observer and request_observer.speed:
+                    request_observer.speed.observe(normalized.data.get("response") or normalized.data)
+                    if normalized.type.startswith("response.web_search_call."):
+                        request_observer.speed.started = True
                 if normalized.is_terminal:
                     saw_terminal = True
                 yield normalized

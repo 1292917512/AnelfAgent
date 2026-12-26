@@ -302,6 +302,27 @@ test("provider edits are guarded and connection tests use the edited URL", async
   await expect(dialog).not.toBeVisible();
 });
 
+test("custom gateways require an explicit choice of supported reply speeds", async ({ page }, info) => {
+  const config = { ...model, speed_configurable: ["fast", "ultrafast"], speed_levels: [], reply_speed: "standard" };
+  await page.route("**/api/models/providers/demo/models", route => route.fulfill({ json: [config] }));
+  await page.goto("/webui/models");
+  await page.getByRole("button", { name: /Demo provider/ }).click();
+  await page.getByRole("button", { name: /^demo-model/ }).click();
+  await page.getByRole("button", { name: "Edit", exact: true }).last().click();
+  const dialog = page.getByRole("dialog", { name: /Edit Model Config/ });
+  const choice = dialog.getByRole("button", { name: "Fast", exact: true });
+  await expect(choice).toHaveCount(0);
+  await dialog.getByRole("switch", { name: "Gateway supports Fast", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Standard", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await choice.click();
+  await expect(dialog.getByRole("button", { name: "Ultrafast", exact: true })).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath("gateway-speed.png") });
+  const saved = page.waitForRequest(req => req.method() === "PUT" && req.url().includes("/config/model?"));
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  expect((await saved).postDataJSON()).toMatchObject({ speed_modes: ["fast"], reply_speed: "fast" });
+  await expect(dialog).not.toBeVisible();
+});
+
 test("model editor retains changes when saving fails or closing is cancelled", async ({ page }) => {
   let fails = true;
   await page.route("**/api/models/config/model?model_id=demo-model", (route) =>
@@ -465,4 +486,71 @@ test("provider generation runs only missing enabled chat models with bounded par
   await page.getByText("Failed · 1").click();
   await expect(page.getByText("c · Quota exhausted")).toBeVisible();
   expect(calls.sort()).toEqual(["a", "b", "c", "d"]);
+});
+
+test("ordinary provider switch and deliberate key removal stay separate from model state", async ({ page }) => {
+  const saved = { ...provider, provider_enabled: true };
+  let failed = true;
+  await page.route("**/api/models/providers", route => route.fulfill({ json: [saved] }));
+  await page.route("**/api/models/providers/demo", async route => {
+    const patch = route.request().postDataJSON();
+    if (failed) return route.fulfill({ status: 503, json: { detail: "Connection write failed" } });
+    if (patch.provider_enabled !== undefined) {
+      expect(patch).toEqual({ provider_enabled: !saved.provider_enabled });
+      saved.provider_enabled = patch.provider_enabled;
+    } else {
+      expect(patch).toMatchObject({ api_key: "", clear_api_key: true });
+      saved.api_key = "";
+    }
+    return route.fulfill({ json: { status: "ok" } });
+  });
+  await page.goto("/webui/models");
+  await page.getByRole("button", { name: /Demo provider/ }).click();
+  const toggle = page.getByRole("switch", { name: "Enable provider", exact: true });
+  await toggle.click();
+  await expect(page.getByText("Connection write failed").first()).toBeVisible();
+  await expect(toggle).toBeChecked();
+  failed = false;
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  const modelToggle = page.getByRole("switch", { name: "Enable demo-model" });
+  await expect(modelToggle).toBeChecked();
+  await expect(modelToggle).toBeDisabled();
+  await toggle.click();
+  await expect(modelToggle).toBeEnabled();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Provider Config" });
+  await dialog.getByRole("switch", { name: "Clear saved API key" }).click();
+  await expect(dialog.getByLabel("API Key", { exact: true })).toBeDisabled();
+  const probe = page.waitForRequest(req => req.url().endsWith("/models/test"));
+  await dialog.getByRole("button", { name: "Test", exact: true }).click();
+  expect((await probe).postDataJSON()).toMatchObject({ api_key: "", provider_id: "" });
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  expect(saved.api_key).toBe("");
+});
+
+test("failed priority toggle or keyboard reorder restores server order", async ({ page }) => {
+  await page.route("**/api/models/config/model?model_id=alpha", route =>
+    route.fulfill({ status: 503, json: { detail: "Toggle not saved" } }));
+  await page.route("**/api/models/priorities/chat", route =>
+    route.fulfill({ status: 503, json: { detail: "Order not saved" } }));
+  await page.goto("/webui/models?tab=priorities");
+  const toggle = page.getByRole("switch", { name: "Enable alpha" });
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(page.getByText("Toggle not saved").first()).toBeVisible();
+  await expect(toggle).toBeChecked();
+  const from = page.getByRole("button", { name: "Reorder alpha" });
+  await from.focus();
+  await page.keyboard.press("Space");
+  await expect(from).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("status").filter({ hasText: /Draggable item alpha/ })).toHaveCount(1);
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByRole("status").filter({ hasText: /droppable area beta-search/ })).toHaveCount(1);
+  const request = page.waitForRequest(req => req.url().endsWith("/models/priorities/chat"));
+  await page.keyboard.press("Space");
+  expect((await request).postDataJSON()).toMatchObject({ model_ids: ["beta-search", "alpha"] });
+  await expect(page.getByText("Order not saved").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Reorder / }).first()).toHaveAccessibleName("Reorder alpha");
 });

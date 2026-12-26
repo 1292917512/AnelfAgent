@@ -15,6 +15,7 @@ import { PageSkeleton } from "./components/common/AsyncState";
 import { NotFound } from "./components/layout/NotFound";
 import { QueryErrorResetBoundary, useQueryClient } from "@tanstack/react-query";
 import { refreshBusyRuntime } from "./lib/runtime-queries";
+import { refreshModelState } from "./lib/model-queries";
 import { UnsavedChangesProvider } from "./components/common/UnsavedChanges";
 import { UiCommandHost } from "./components/workbench/UiCommandHost";
 import { getUiContributions } from "./lib/ui-contribution-registry";
@@ -49,7 +50,7 @@ function AuthenticatedApp() {
   const [router] = useState(() => createBrowserRouter(createAppRoutes(), { basename: WEBUI_BASE }));
   const client = useQueryClient();
   useEffect(() => {
-    useChatStore.getState().startSSE(() => refreshBusyRuntime(client));
+    useChatStore.getState().startSSE(() => refreshBusyRuntime(client), () => void refreshModelState(client));
     return () => { useChatStore.getState().stopSSE(); useThinkingStore.getState().shutdown(); };
   }, [client]);
   const setConfig = useAppStore((state) => state.setConfig);

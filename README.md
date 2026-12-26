@@ -90,7 +90,9 @@ npm run build
 cd ../..
 ```
 
-编辑 `config/llm_clients.json` 的模型与凭据，或先使用模板启动，在 WebUI「模型」页配置。调用经 LiteLLM 统一接入，可选择云端提供商或兼容的本地模型服务。
+编辑 `config/llm_clients.json` 的模型与凭据，或先使用模板启动，在 WebUI「模型」页配置。常规云端与本地模型沿用 LiteLLM。要用 ChatGPT 套餐，在本机「模型配置 → 添加供应商」选择「ChatGPT · 官方账号登录」，按[账号供应商指南](docs/llm-and-models.md#账号供应商)完成授权、选模与启用。已有模型和默认顺序保持不变。需要为聊天、任务、心跳分别选模或限制收费回退时，参见[会话选择与模型路由](docs/llm-and-models.md#会话选择与模型路由)。
+
+支持加速的模型可在聊天框用 ⚡ 选择[回复速度](docs/llm-and-models.md#回复速度与闪电按钮)，思考强度单独调整。也可以让智能体通过[模型管理工具](docs/llm-and-models.md#用智能体管理模型)只调整本次回复，或持久化模型设置和回退策略。
 
 ### 启动与首次配置
 

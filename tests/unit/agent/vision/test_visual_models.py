@@ -9,6 +9,10 @@ import litellm
 import pytest
 
 import agent.llm.image_utils as image_utils
+from agent.llm.config import LLMClientConfig
+from agent.llm.model_router import ModelRouter
+from agent.llm.route_history import RouteHistory
+from agent.llm.routing_policy import RoutingPolicy
 from agent.llm.types import ImageContent
 from agent.vision.capabilities import ModelsVisualProvider
 
@@ -29,9 +33,7 @@ class _FakeVisionClient:
     """视觉模型桩：可注入异常，记录调用次数与收到的图片形态。"""
 
     def __init__(self, name: str, error: Exception | None = None) -> None:
-        self.config = SimpleNamespace(
-            name=name, model=name, supports_url_vision=True, supports_base64_vision=True,
-        )
+        self.config = LLMClientConfig(name=name, model=name, supports_vision=True, vision_format="both")
         self._error = error
         self.calls = 0
         self.seen_is_url: List[bool] = []
@@ -45,11 +47,14 @@ class _FakeVisionClient:
 
 
 def _patch_mgr(monkeypatch: pytest.MonkeyPatch, clients: list) -> None:
-    """装配最小模型管理器桩。"""
-    monkeypatch.setattr(
-        "agent.llm.model_api.get_llm_manager",
-        lambda: SimpleNamespace(get_all_by_type=lambda _t: clients, safe_error=lambda exc, _c: str(exc)),
+    """复用真实能力检查和诊断，仅替换模型调用与候选来源。"""
+    manager = SimpleNamespace(
+        get_all_by_type=lambda _t: clients,
+        safe_error=lambda exc, _c: str(exc),
+        router=ModelRouter({c.config.name: c for c in clients}, {}, "", RoutingPolicy()),
+        route_history=RouteHistory(),
     )
+    monkeypatch.setattr("agent.llm.model_api.get_llm_manager", lambda: manager)
 
 
 def _patch_common(monkeypatch: pytest.MonkeyPatch, clients: list) -> List[int]:
@@ -159,7 +164,7 @@ class TestVisionDownloadFirst:
             return None
 
         client = _FakeVisionClient("m1")
-        client.config.supports_url_vision = False
+        client.config.vision_format = "base64"
         _patch_mgr(monkeypatch, [client])
         monkeypatch.setattr(image_utils, "download_image_to_base64", _fail_download)
         with pytest.raises(RuntimeError, match="图片下载失败"):
@@ -170,7 +175,7 @@ class TestVisionDownloadFirst:
         from unittest.mock import AsyncMock
 
         client = _FakeVisionClient("url-only")
-        client.config.supports_base64_vision = False
+        client.config.vision_format = "url"
         _patch_mgr(monkeypatch, [client])
         download = AsyncMock(side_effect=AssertionError("URL-only 不需要本地下载"))
         monkeypatch.setattr(image_utils, "download_image_to_base64", download)
@@ -185,9 +190,9 @@ class TestVisionDownloadFirst:
         from core.config import ConfigManager
         ConfigManager.set("model_fallback_vision", True)
         first = _FakeVisionClient("base64")
-        first.config.supports_url_vision = False
+        first.config.vision_format = "base64"
         second = _FakeVisionClient("url")
-        second.config.supports_base64_vision = False
+        second.config.vision_format = "url"
         _patch_mgr(monkeypatch, [first, second])
         download = AsyncMock(return_value=None)
         monkeypatch.setattr(image_utils, "download_image_to_base64", download)
@@ -231,7 +236,7 @@ class _FakeVideoClient:
     """可编排 describe_video 行为的假视觉客户端。"""
 
     def __init__(self, name: str, supports_video: bool, error: Exception | None = None) -> None:
-        self.config = SimpleNamespace(name=name, model=name, supports_video=supports_video)
+        self.config = LLMClientConfig(name=name, model=name, supports_vision=True, supports_video=supports_video)
         self._error = error
         self.calls = 0
 
@@ -247,10 +252,7 @@ class TestVideoCandidateFilter:
 
     @staticmethod
     def _patch_env(monkeypatch: pytest.MonkeyPatch, clients: list) -> None:
-        monkeypatch.setattr(
-            "agent.llm.model_api.get_llm_manager",
-            lambda: SimpleNamespace(get_all_by_type=lambda _mt: clients, safe_error=lambda exc, _c: str(exc)),
-        )
+        _patch_mgr(monkeypatch, clients)
         monkeypatch.setattr(
             image_utils, "load_video_from_path", lambda _p: SimpleNamespace(data="x"),
         )

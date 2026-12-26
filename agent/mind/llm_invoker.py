@@ -17,8 +17,11 @@ from agent.context import audit as context_audit
 from agent.context.message_schema import normalize_for_send
 from agent.llm import ChatResult, LLMCallAborted
 from agent.llm.llm_client import LLMClient
+from agent.llm.model_router import Requirements
+from agent.llm.providers import ProviderError
 from agent.llm.request_observation import RequestObservation, observation_kwargs
-from agent.mind.model_route import ModelRequest, ModelRuntime, context_length, execution_client
+from agent.llm.route_history import failure_code
+from agent.mind.model_route import ModelRequest, ModelRuntime, context_length, execution_client, runtime_router
 from core.event_bus import (
     EVENT_THINKING_LLM_DISPATCH,
     EVENT_THINKING_LLM_END,
@@ -137,7 +140,7 @@ class ModelInvoker:
         registered_tools = tools
         if tool_view is not None and tool_view.tools is not None:
             tools = tool_view.tools
-        request = ModelRequest.resolve(runtime, self.session_params, options)
+        request = ModelRequest.resolve(runtime, self.session_params, options, purpose)
         client = request.client
         model_name = client.config.model if isinstance(client, LLMClient) else "unknown"
         call_id = uuid.uuid4().hex
@@ -243,6 +246,10 @@ class ModelInvoker:
         if iteration is not None:
             requests.phase = "first" if iteration == 0 else "follow_up"
         requests.on_dispatch = dispatched
+        router = runtime_router(runtime)
+        if router and runtime.llm_manager is not None:
+            requests.route_trace = runtime.llm_manager.route_history.begin(request.route_key)
+        route = requests.route_trace
         observation = observation_kwargs(requests)
         t0 = time.monotonic()
         try:
@@ -258,6 +265,10 @@ class ModelInvoker:
                     # 中断不是故障：不回退非流式（重试会让用户刹车失效并重复计费）
                     raise
                 except Exception as stream_exc:
+                    if route:
+                        route.step(failure_code(stream_exc))
+                    if requests.replay_blocked or (isinstance(stream_exc, ProviderError) and not stream_exc.fallback):
+                        raise
                     if tool_view is not None and tool_view.is_schema_error(stream_exc):
                         # 先由执行循环恢复主模型的原生目录，避免对其他模型重复发送被拒绝的入口。
                         raise
@@ -287,6 +298,7 @@ class ModelInvoker:
                 )
         except (Exception, asyncio.CancelledError) as exc:
             cancelled = isinstance(exc, (LLMCallAborted, asyncio.CancelledError))
+            route_info = route.complete(error=exc, cancelled=cancelled) if route else {}
             failed_model = requests.model or model_name
             await context_snapshot.complete(
                 capture, model=failed_model, status="cancelled" if cancelled else "failed",
@@ -295,6 +307,7 @@ class ModelInvoker:
             await event_bus.emit(EVENT_THINKING_LLM_END, {
                 **trace,
                 "model": failed_model,
+                **({"route": route_info} if route_info else {}),
                 "duration_ms": round((time.monotonic() - t0) * 1000),
                 "error": str(exc) or type(exc).__name__,
                 "cancelled": cancelled,
@@ -312,6 +325,8 @@ class ModelInvoker:
             mark_turn("first_output")
         elapsed_ms = (time.monotonic() - t0) * 1000
         result.reasoning_effort = requests.reasoning_effort
+        if route:
+            route.complete(result)
         response_model = result.model or requests.model or model_name
         await context_snapshot.complete(capture, model=response_model, usage=result.usage)
         # 请求级审计：规整后最终发送的 messages + 完整响应（未开启时零开销）
@@ -377,6 +392,7 @@ class ModelInvoker:
         payload: Dict[str, Any] = {
             **trace,
             "model": response_model,
+            **({"route": result.route} if getattr(result, "route", None) else {}),
             "duration_ms": round(elapsed_ms),
             "reasoning_effort": result.reasoning_effort,
             "cache_request": requests.cache_diagnostics(),
@@ -420,7 +436,7 @@ class ModelInvoker:
     ) -> ChatResult:
         runtime = self._runtime
         mc = runtime.config
-        request = request or ModelRequest.resolve(runtime, self.session_params, options)
+        request = request or ModelRequest.resolve(runtime, self.session_params, options, purpose)
         client, final_options = request.client, request.options
 
         if runtime.llm_manager:
@@ -488,6 +504,12 @@ class ModelInvoker:
 
         aggregator = StreamAggregator()
         observation = observation_kwargs(request_observer)
+        router = runtime_router(runtime)
+        if router and runtime.llm_manager is not None:
+            if request_observer and request_observer.route_trace:
+                request_observer.route_trace.attempt(client, router.policy)
+            needs = Requirements(tools=bool(tools), vision=runtime.llm_manager._messages_contain_images(messages))
+            router.require(client, needs, request.route_key, fallback=False)
         stream_iter = client.chat_stream(
             messages, options=request.options, tools=tools, tool_choice=tool_choice, **observation,
         ).__aiter__()
@@ -514,6 +536,8 @@ class ModelInvoker:
                     from core.activity import mark_turn
                     mark_turn("first_output")
                 if delta.early_tool_calls and on_tool_call_ready is not None:
+                    if request_observer:
+                        request_observer.replay_blocked = True
                     for call in delta.early_tool_calls:
                         on_tool_call_ready(call)
                 if on_delta is not None:

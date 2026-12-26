@@ -16,8 +16,10 @@ Token：减少简单识图的推理消耗，不缩减图片分辨率或正文预
 from __future__ import annotations
 
 import re
-from contextlib import aclosing
+from collections.abc import Iterator
+from contextlib import aclosing, contextmanager
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set
+from uuid import uuid4
 
 import httpx
 import litellm
@@ -57,6 +59,9 @@ from agent.llm.config import (
 )
 from agent.llm.network import ModelHTTPClient, ModelHTTPHandler, model_network, network_stream
 from agent.llm.protocol import ChatProtocol, is_native_responses_provider
+from agent.llm.providers import DRIVERS, ProviderError, get_driver
+from agent.llm.providers.speed import SPEED_FIELDS, SpeedRun
+from agent.llm.providers.speed import capabilities as speed_capabilities
 from agent.llm.reasoning import (
     REASONING_FIELDS,
     effort_field,
@@ -191,6 +196,8 @@ class LLMClient(BaseEntity):
 
     def __init__(self, config: Optional[LLMClientConfig] = None, **kwargs: Any) -> None:
         self.config = config or LLMClientConfig()
+        self.config_revision = uuid4().hex
+        self.speed_scope = uuid4().hex
         self._entity_tags = [
             "AI Services", "LLM", f"model:{self.config.model}",
         ]
@@ -275,6 +282,7 @@ class LLMClient(BaseEntity):
             params["presence_penalty"] = self.config.presence_penalty
         if options:
             params.update(options)
+            params.pop("_reply_speed", None)
         if self.config.api_type == API_TYPE_ANTHROPIC:
             params.pop("top_p", None)
         self._drop_learned_params(params)
@@ -433,16 +441,23 @@ class LLMClient(BaseEntity):
                 cached = cache_system_prefix(kwargs["messages"])
                 if cached is not kwargs["messages"]:
                     request = {**kwargs, "messages": cached}
+            cache_applied = request is not kwargs
             try:
                 if request_observer is not None:
+                    if request_observer.speed:
+                        request = dict(request)
+                        request_observer.speed.apply(request)
                     await request_observer.record(
                         request, ChatProtocol.CHAT_COMPLETIONS, self.config.api_type,
                         thinking=self.config.thinking_for(ChatProtocol.CHAT_COMPLETIONS),
                     )
                 with model_network(self._get_http_client()):
-                    return await litellm.acompletion(**request)
+                    response = await litellm.acompletion(**request)
+                if request_observer and request_observer.speed and not request.get("stream"):
+                    request_observer.speed.observe(response)
+                return response
             except Exception as exc:
-                if (request is not kwargs and getattr(exc, "status_code", None) in (400, 422)
+                if (cache_applied and getattr(exc, "status_code", None) in (400, 422)
                         and "cache_control" in str(exc).lower()):
                     self._learned_no_system_cache = True
                     info(f"LLMClient [{self.config.name}] 端点拒绝 cache_control，已恢复原消息并重试", tag="模型")
@@ -869,10 +884,25 @@ class LLMClient(BaseEntity):
     def reply_efforts(self) -> EffortChoices:
         return effort_choices(self.config, self.active_chat_protocol)
 
+    def speed_capabilities(self) -> dict[str, Any]:
+        """会话用随机标识隔离连接，避免向页面发送凭据指纹。"""
+        features = speed_capabilities(self.config)
+        result = features.fields(self.config)
+        if features.levels:
+            result["speed_scope"] = self.speed_scope
+        return result
+
+    def reply_capabilities(self) -> dict[str, Any]:
+        """页面和管理工具共用当前连接的实际可选值。"""
+        return {"config_revision": self.config_revision, **self.reply_efforts.fields(),
+                **self.speed_capabilities()}
+
     def responses_client(self) -> Any:
         """构建绑定当前配置的 ResponsesClient。"""
         from agent.llm.responses.client import ResponsesClient
 
+        if self.config.api_type in DRIVERS:
+            raise ProviderError("账号供应商仅提供应用内对话，不能转发通用 API 请求")
         self._ensure_configured()
         http_client = self._get_http_client()
         return ResponsesClient(
@@ -1109,6 +1139,24 @@ class LLMClient(BaseEntity):
                     continue
                 raise
 
+    @contextmanager
+    def _bind_speed(
+        self, options: dict | None, observer: RequestObservation | None,
+    ) -> Iterator[tuple[SpeedRun | None, RequestObservation | None]]:
+        speed = SpeedRun.bind(self.config, options)
+        if speed and observer is None:
+            observer = RequestObservation(capture_fields=False)
+        if observer:
+            observer.speed = speed
+            if observer.route_trace:
+                observer.route_trace.speed = speed
+        try:
+            yield speed, observer
+        finally:
+            if observer:
+                observer.speed_report = speed.fields() if speed else {}
+                observer.speed = None
+
     async def chat(
             self,
             messages: list[dict],
@@ -1119,6 +1167,26 @@ class LLMClient(BaseEntity):
             request_observer: RequestObservation | None = None,
     ) -> ChatResult:
         """非流式聊天补全（通过 litellm 统一路由）。"""
+        if not self.config.active:
+            raise ProviderError("模型已停用", code="disabled", fallback=True)
+        if self.config.api_type in DRIVERS:
+            from agent.llm.stream_aggregate import aggregate_with_idle_timeout
+
+            stream = self.chat_stream(messages, options=options, tools=tools, tool_choice=tool_choice,
+                                      request_observer=request_observer)
+            return await aggregate_with_idle_timeout(stream, idle_timeout=self.config.timeout, model=self.config.model)
+        with self._bind_speed(options, request_observer) as (speed, observer):
+            while True:
+                try:
+                    return await self._chat_once(messages, options, tools, tool_choice, observer)
+                except Exception as exc:
+                    if not speed or not speed.retry(exc, self.config):
+                        raise
+
+    async def _chat_once(
+        self, messages: list[dict], options: dict | None, tools: list[dict] | None,
+        tool_choice: Any, request_observer: RequestObservation | None,
+    ) -> ChatResult:
         if self.active_chat_protocol == ChatProtocol.RESPONSES:
             try:
                 return await self._chat_via_responses(
@@ -1164,6 +1232,32 @@ class LLMClient(BaseEntity):
         usage 仅在最终 chunk（finish chunk 或无 choices 的 usage-only chunk）输出。
         chat_protocol=responses 时分发到 Responses 流式实现。
         """
+        with self._bind_speed(options, request_observer) as (speed, observer):
+            while True:
+                try:
+                    async with aclosing(self._chat_stream_once(messages, options, tools, tool_choice, observer)) as stream:
+                        async for delta in stream:
+                            if speed:
+                                speed.started = True
+                            yield delta
+                    return
+                except Exception as exc:
+                    if not speed or not speed.retry(exc, self.config):
+                        raise
+
+    async def _chat_stream_once(
+        self, messages: list[dict], options: dict | None, tools: list[dict] | None,
+        tool_choice: Any, request_observer: RequestObservation | None,
+    ) -> AsyncGenerator[ChatStreamDelta, None]:
+        if not self.config.active:
+            raise ProviderError("模型已停用", code="disabled", fallback=True)
+        if self.config.api_type in DRIVERS:
+            driver = get_driver(self.config)
+            async with aclosing(driver.stream(self, messages, options=options, tools=tools,
+                                              tool_choice=tool_choice, request_observer=request_observer)) as account_stream:
+                async for delta in account_stream:
+                    yield delta
+            return
         if self.active_chat_protocol == ChatProtocol.RESPONSES:
             yielded_any = False
             try:
@@ -1190,7 +1284,8 @@ class LLMClient(BaseEntity):
         try:
             stream = await self._start_completion(kwargs, request_observer)
             sink = _rp.install_usage_tap(stream)
-            async for delta in network_stream(self._get_http_client(), self._iter_stream(stream, tc_bufs, sink)):
+            parsed = self._iter_stream(stream, tc_bufs, sink, request_observer.speed if request_observer else None)
+            async for delta in network_stream(self._get_http_client(), parsed):
                 if delta.finish_reason:
                     last_finish = delta.finish_reason
                 if delta.finish_reason or delta.reasoning_content or delta.encrypted_content:
@@ -1564,7 +1659,14 @@ class LLMClient(BaseEntity):
             for k, v in original.items():
                 setattr(self.config, k, v)
             raise
-        if original.keys() <= REASONING_FIELDS:
+        changed = {k for k, v in original.items() if getattr(self.config, k) != v}
+        if changed:
+            self.config_revision = uuid4().hex
+        if changed & {"api_type", "api_key", "base_url", "connection_id", "provider_id", "chat_protocol",
+                      "model", "model_types", "enabled", "provider_enabled", "account_enabled", "speed_modes",
+                      "extra_headers", "request_params", "extra_params", "extra_body"}:
+            self.speed_scope = uuid4().hex
+        if original.keys() <= REASONING_FIELDS | SPEED_FIELDS:
             return
         # 端点学习状态随配置重置：换模型/换端点后旧限制（max_tokens 上限、
         # 强制 tool_choice 不支持、参数拒收、Responses 回退）不应继续钳制新配置

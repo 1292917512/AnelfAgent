@@ -5,8 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
 from agent.llm.protocol import CHAT_PROTOCOLS, ChatProtocol, resolve_chat_protocol
+from agent.llm.providers import DRIVERS
+from agent.llm.providers.catalog import CATALOG
+from agent.llm.providers.speed import BOOSTS, Speed
 from agent.llm.reasoning import endpoint_key, normalize_effort, parse_thinking_spec, standard_thinking
 from agent.llm.url_utils import infer_chat_protocol
 from core.log import log
@@ -42,41 +46,8 @@ API_TYPE_SAMBANOVA = "sambanova"
 API_TYPE_VOLCENGINE = "volcengine"
 API_TYPE_DASHSCOPE = "dashscope"
 
-API_TYPES = (
-    API_TYPE_OPENAI, API_TYPE_ANTHROPIC, API_TYPE_OLLAMA,
-    API_TYPE_GEMINI, API_TYPE_AZURE, API_TYPE_DEEPSEEK,
-    API_TYPE_GROQ, API_TYPE_BEDROCK, API_TYPE_VERTEX_AI,
-    API_TYPE_MISTRAL, API_TYPE_COHERE, API_TYPE_HUGGINGFACE,
-    API_TYPE_CLOUDFLARE, API_TYPE_OPENROUTER, API_TYPE_TOGETHER_AI,
-    API_TYPE_FIREWORKS_AI, API_TYPE_PERPLEXITY, API_TYPE_CEREBRAS,
-    API_TYPE_XAI, API_TYPE_SAMBANOVA, API_TYPE_VOLCENGINE,
-    API_TYPE_DASHSCOPE,
-)
-
-_LITELLM_PREFIX_MAP: Dict[str, str] = {
-    API_TYPE_OPENAI: "openai",
-    API_TYPE_ANTHROPIC: "anthropic",
-    API_TYPE_OLLAMA: "ollama_chat",
-    API_TYPE_GEMINI: "gemini",
-    API_TYPE_AZURE: "azure",
-    API_TYPE_DEEPSEEK: "deepseek",
-    API_TYPE_GROQ: "groq",
-    API_TYPE_BEDROCK: "bedrock",
-    API_TYPE_VERTEX_AI: "vertex_ai",
-    API_TYPE_MISTRAL: "mistral",
-    API_TYPE_COHERE: "cohere_chat",
-    API_TYPE_HUGGINGFACE: "huggingface",
-    API_TYPE_CLOUDFLARE: "cloudflare",
-    API_TYPE_OPENROUTER: "openrouter",
-    API_TYPE_TOGETHER_AI: "together_ai",
-    API_TYPE_FIREWORKS_AI: "fireworks_ai",
-    API_TYPE_PERPLEXITY: "perplexity",
-    API_TYPE_CEREBRAS: "cerebras",
-    API_TYPE_XAI: "xai",
-    API_TYPE_SAMBANOVA: "sambanova",
-    API_TYPE_VOLCENGINE: "volcengine",
-    API_TYPE_DASHSCOPE: "dashscope",
-}
+API_TYPES = tuple(CATALOG)
+_LITELLM_PREFIX_MAP = {key: entry.prefix or key for key, entry in CATALOG.items() if entry.exportable}
 
 _RESERVED_REQUEST_PARAMS = frozenset({
     "model", "messages", "prompt", "input", "tools", "tool_choice",
@@ -85,26 +56,11 @@ _RESERVED_REQUEST_PARAMS = frozenset({
 })
 
 # 各 api_type 的默认接口地址（留空 base_url 时的兜底，供 UI 与远程拉取共用）
-DEFAULT_BASE_URLS: Dict[str, str] = {
-    API_TYPE_OPENAI: "https://api.openai.com/v1",
-    API_TYPE_ANTHROPIC: "https://api.anthropic.com/v1",
-    API_TYPE_GEMINI: "https://generativelanguage.googleapis.com/v1beta",
-    API_TYPE_OLLAMA: "http://127.0.0.1:11434/v1",
-    API_TYPE_DEEPSEEK: "https://api.deepseek.com/v1",
-    API_TYPE_OPENROUTER: "https://openrouter.ai/api/v1",
-    API_TYPE_GROQ: "https://api.groq.com/openai/v1",
-    API_TYPE_XAI: "https://api.x.ai/v1",
-    API_TYPE_DASHSCOPE: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    API_TYPE_VOLCENGINE: "https://ark.cn-beijing.volces.com/api/v3",
-    API_TYPE_MISTRAL: "https://api.mistral.ai/v1",
-    API_TYPE_PERPLEXITY: "https://api.perplexity.ai",
-    API_TYPE_TOGETHER_AI: "https://api.together.xyz/v1",
-    API_TYPE_FIREWORKS_AI: "https://api.fireworks.ai/inference/v1",
-    API_TYPE_CEREBRAS: "https://api.cerebras.ai/v1",
-    API_TYPE_SAMBANOVA: "https://api.sambanova.ai/v1",
-    API_TYPE_COHERE: "https://api.cohere.com/v2",
-    API_TYPE_HUGGINGFACE: "https://router.huggingface.co/v1",
-}
+DEFAULT_BASE_URLS = {key: entry.endpoint for key, entry in CATALOG.items() if entry.endpoint and entry.exportable}
+
+
+class ModelRevisionConflict(ValueError):
+    """配置已被另一个编辑者修改，调用方必须核对当前版本。"""
 
 
 class ModelType(str, Enum):
@@ -142,14 +98,26 @@ class ProviderConfig:
     media_protocol: str = ""
     # 供应商详情中的展示顺序，缺省时沿用模型注册顺序。
     model_order: list[str] = field(default_factory=list)
+    connection_id: str = ""
+    account_enabled: bool = False
+    provider_enabled: bool = True
 
     def __post_init__(self) -> None:
         if self.proxy_mode not in {"system", "direct", "proxy"}:
             raise ValueError("proxy_mode 须为 system、direct 或 proxy")
         if not self.id.strip():
             raise ValueError("供应商 id 不能为空")
+        if spec := DRIVERS.get(self.api_type):
+            if self.api_key or self.base_url not in ("", spec.endpoint):
+                raise ValueError("账号供应商只允许使用官方端点与登录授权")
+            self.base_url = spec.endpoint
+            self.connection_id = self.connection_id or uuid4().hex
         if self.api_type not in API_TYPES:
             raise ValueError(f"不支持的 api_type: {self.api_type}")
+
+    @property
+    def active(self) -> bool:
+        return self.account_enabled if self.api_type in DRIVERS else self.provider_enabled
 
     def to_dict(self, *, include_model_order: bool = False) -> Dict[str, Any]:
         return {
@@ -161,7 +129,16 @@ class ProviderConfig:
             "proxy_mode": self.proxy_mode,
             "media_protocol": self.media_protocol,
             **({"model_order": self.model_order.copy()} if include_model_order and self.model_order else {}),
+            **({"account_enabled": self.account_enabled} if self.api_type in DRIVERS else {}),
+            **({"provider_enabled": False} if self.api_type not in DRIVERS and not self.provider_enabled else {}),
         }
+
+    def storage_fields(self) -> Dict[str, Any]:
+        """连接标识只写入本地配置，工具和 WebUI 的摘要不需要它。"""
+        fields = self.to_dict(include_model_order=True)
+        if self.api_type in DRIVERS:
+            fields["connection_id"] = self.connection_id
+        return fields
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ProviderConfig":
@@ -173,6 +150,9 @@ class ProviderConfig:
             api_type=data.get("api_type", "openai"),
             proxy_mode=data.get("proxy_mode", "system"),
             media_protocol=data.get("media_protocol", ""),
+            connection_id=data.get("connection_id", ""),
+            account_enabled=data.get("account_enabled") is True,
+            provider_enabled=data.get("provider_enabled", True) is True,
             model_order=[mid for mid in data["model_order"] if isinstance(mid, str)]
             if isinstance(data.get("model_order"), list) else [],
         )
@@ -208,12 +188,18 @@ class LLMClientConfig:
     vision_format: str = "base64"
     model_types: List[str] = field(default_factory=lambda: ["chat"])
     provider_id: str = ""
+    connection_id: str = ""
+    account_enabled: bool = False
+    provider_enabled: bool = True
     supports_reasoning: bool = False
     # 每模型专属思考等级（off/minimal/low/medium/high/xhigh/max）；
     # 空=不主动下发，由调用方（任务/心跳/会话参数）按次注入。非法值在 __post_init__ 归一为 ""
     reasoning_effort: str = ""
     reply_reasoning_auto: bool = False
     reply_reasoning_auto_rounds: int = 5
+    reply_speed: Speed = "standard"
+    speed_fallback: bool = False
+    speed_modes: list[str] = field(default_factory=list)
     # 仅自动生成的协约绑定端点，手动声明的协约不依赖检测记录。
     thinking_endpoint: str = ""
     # 思考下发契约（供应商无关声明）：本模型如何把思考档位填进请求体。
@@ -268,6 +254,10 @@ class LLMClientConfig:
             raise ValueError(f"不支持的 api_type: {self.api_type}")
         if self.media_protocol_override is not None and not isinstance(self.media_protocol_override, str):
             raise ValueError("media_protocol_override 须为协议名、空串或 null")
+        if spec := DRIVERS.get(self.api_type):
+            if self.api_key or self.extra_headers or self.model_types != ["chat"] or self.supports_video:
+                raise ValueError("账号供应商仅支持授权对话模型，不能覆盖请求头或凭据")
+            self.base_url, self.chat_protocol = spec.endpoint, spec.protocol
         if not isinstance(self.model_types, list) or not all(
             isinstance(item, str) and item in {mt.value for mt in ModelType}
             for item in self.model_types
@@ -281,6 +271,11 @@ class LLMClientConfig:
             raise ValueError("max_tokens 不能小于 0")
         if type(self.reply_reasoning_auto_rounds) is not int or self.reply_reasoning_auto_rounds < 1:
             raise ValueError("自动思考轮数必须是正整数")
+        if self.reply_speed not in ("standard", *BOOSTS) or type(self.speed_fallback) is not bool:
+            raise ValueError("无效的回复速度设置")
+        if (not isinstance(self.speed_modes, list) or any(mode not in BOOSTS for mode in self.speed_modes)
+                or len(self.speed_modes) != len(set(self.speed_modes))):
+            raise ValueError("速度档位必须是已知且不重复的列表")
         if self.context_window < 0:
             raise ValueError("context_window 不能小于 0")
         if self.embedding_dims < 0:
@@ -426,8 +421,17 @@ class LLMClientConfig:
         return mt.value in self.model_types
 
     @property
+    def active(self) -> bool:
+        """供应商总开关与单个模型选择独立，暂停时保留模型的选择与排序。"""
+        return self.enabled and self.connection_enabled
+
+    @property
+    def connection_enabled(self) -> bool:
+        return self.account_enabled is True if self.api_type in DRIVERS else self.provider_enabled is True
+
+    @property
     def can_be_default_chat(self) -> bool:
-        return self.enabled and self.supports_tools and self.has_type(ModelType.CHAT)
+        return self.active and self.supports_tools and self.has_type(ModelType.CHAT)
 
     def normalized_builtin_tools(self) -> List[Dict[str, Any]]:
         """归一化内置工具声明：字符串转 {"type": name}，dict 浅拷贝返回。
@@ -445,6 +449,7 @@ class LLMClientConfig:
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
+            **self.speed_settings(),
             "name": self.name,
             "base_url": self.base_url,
             "api_key": self.api_key,
@@ -482,6 +487,13 @@ class LLMClientConfig:
         if self.extra_headers:
             d["extra_headers"] = self.extra_headers
         return d
+
+    def speed_settings(self) -> dict[str, Any]:
+        return {
+            **({"reply_speed": self.reply_speed} if self.reply_speed != "standard" else {}),
+            **({"speed_fallback": True} if self.speed_fallback else {}),
+            **({"speed_modes": list(self.speed_modes)} if self.speed_modes else {}),
+        }
 
     def to_model_dict(self) -> Dict[str, Any]:
         """序列化为供应商-模型层级格式中的模型条目（不含供应商级字段）。"""
@@ -534,6 +546,7 @@ class LLMClientConfig:
             d["extra_params"] = self.extra_params
         if self.extra_headers:
             d["extra_headers"] = self.extra_headers
+        d.update(self.speed_settings())
         d["reply_reasoning_auto_rounds"] = self.reply_reasoning_auto_rounds
         if self.reply_reasoning_auto:
             d["reply_reasoning_auto"] = True
@@ -554,6 +567,8 @@ class LLMClientConfig:
         override = data.get("media_protocol_override", legacy if legacy != provider.media_protocol else None)
         return cls.from_dict({
             **data, **provider.to_dict(), "name": model_id, "provider_id": provider.id,
+            "connection_id": provider.connection_id, "account_enabled": provider.account_enabled,
+            "provider_enabled": provider.provider_enabled,
             "media_protocol_override": override,
         })
 

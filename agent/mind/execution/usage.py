@@ -12,7 +12,7 @@ from agent.mind.execution.state import ExecutionContext, RoundState
 from core.config import register_configs_safe
 from core.event_bus import event_bus
 from core.log import log
-from core.stream_events import EVENT_CONTEXT_USAGE
+from core.stream_events import EVENT_CONTEXT_USAGE, public_model_route
 
 
 def _window_input(ctx: ExecutionContext, state: RoundState, fallback: list[dict] | None = None) -> int:
@@ -25,6 +25,7 @@ def _window_input(ctx: ExecutionContext, state: RoundState, fallback: list[dict]
 
 async def _emit_context_usage(
     ctx: ExecutionContext, state: RoundState, effort: str | None = None, *, fallback: list[dict] | None = None,
+    route: dict | None = None,
 ) -> None:
     """上下文用量快照（usage 锚定：API 真实用量优先；供 webui 状态栏显示）。"""
     mind = ctx.mind
@@ -41,6 +42,7 @@ async def _emit_context_usage(
         await event_bus.emit(EVENT_CONTEXT_USAGE, {
             "scope": ctx.current_scope,
             "reasoning_effort": effort,
+            **public_model_route(route),
             "tokens": _tokens,
             "tokens_estimated": fallback is not None or state.last_input_tokens <= 0,
             "threshold": _threshold,

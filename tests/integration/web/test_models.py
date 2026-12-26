@@ -194,3 +194,99 @@ def test_thinking_generation_and_model_specific_settings_over_http(tmp_path: Pat
     failure = client.post(route, json={"model_id": "a", "regenerate": True}).json()
     assert not failure["ok"] and "mock-credential" not in str(failure)
     assert client.get(patch).json()["thinking"] == result["thinking"]
+
+
+def test_model_edits_from_tools_and_web_reject_stale_drafts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from entities.model_control.tools import list_models, update_model_config
+    from web.routers import models
+
+    manager = LLMManager(str(tmp_path / "models.json"))
+    manager.add_provider("api", base_url="https://api.openai.com/v1")
+    manager.add_model("api", "main", "gpt-6.3-astra")
+    monkeypatch.setattr("agent.llm.get_llm_manager", lambda: manager)
+    monkeypatch.setattr(models._svc, "_manager", lambda: manager)
+    app = FastAPI()
+    app.include_router(models.router)
+    path = "/models/config/model?model_id=main"
+    with TestClient(app) as client:
+        first = client.get(path).json()["config_revision"]
+        assert first == json.loads(list_models("main"))["config_revision"]
+        assert client.get("/models/priorities").json()["chat"][0]["config_revision"] == first
+        assert client.get("/models/providers/api/models").json()[0]["config_revision"] == first
+        tool = json.loads(update_model_config("main", "reply_speed", "fast", first))
+        assert tool["ok"] and first != tool["config_revision"]
+        assert client.put(path, json={"enabled": False, "expected_revision": first}).status_code == 409
+        newest = client.get(path).json()
+        assert newest["enabled"] and newest["reply_speed"] == "fast"
+        updated = client.put(path, json={"expected_revision": newest["config_revision"], "speed_fallback": True})
+        assert updated.status_code == 200
+        assert updated.json()["config_revision"] != newest["config_revision"]
+        stale = json.loads(update_model_config("main", "enabled", "false", newest["config_revision"]))
+        assert stale.get("error") and not stale["retryable"]
+        assert client.get(path).json()["enabled"] and client.get(path).json()["speed_fallback"]
+        assert client.put(path, json={"reply_speed": "ultrafast"}).status_code == 400
+        assert client.put(path, json={"reply_speed": "standard"}).status_code == 200
+        assert client.put(path, json={"request_params": {"seed": 42}, "extra_headers": {"X-Private": "test"}}).is_success
+        assert client.put(path, json={"extra_body": {"verbosity": "low"}}).is_success
+        cfg = manager.get_client("main").config
+        assert cfg.request_params == {"seed": 42} and cfg.extra_headers == {"X-Private": "test"}
+        assert client.put(path, json={"extra_headers": {}}).is_success
+        assert cfg.extra_body == {"verbosity": "low"} and cfg.request_params == {"seed": 42} and not cfg.extra_headers
+    assert "config_revision" not in Path(manager.config_path).read_text(encoding="utf-8")
+
+
+async def test_agent_and_web_share_live_model_notifications(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """完整 Web 生命周期下，工具和 HTTP 的写入互相可见，事件仅通知刷新。"""
+    import asyncio
+    import json
+
+    import httpx
+
+    from core import realtime_hub
+    from core.entity import EntityRegistry
+    from core.path import ConfigPaths
+    from entities.model_control import tools as _tools  # noqa: F401
+    from web.server import create_app
+
+    web_config = tmp_path / "webui.json"
+    web_config.write_text(json.dumps({"auth": {"password": "", "api_keys": []},
+                                      "server": {"host": "127.0.0.1", "port": 8092}}), encoding="utf-8")
+    monkeypatch.setattr(ConfigPaths, "WEBUI_CONFIG", str(web_config))
+    manager = LLMManager(str(tmp_path / "models.json"))
+    manager.add_provider("gateway", base_url="https://gateway.invalid/v1", api_key="hidden-fixture")
+    manager.add_model("gateway", "local-id", "remote-model", speed_modes=["fast"])
+    monkeypatch.setattr("agent.llm.get_llm_manager", lambda: manager)
+    app = create_app()
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 1234))
+    path = "/api/models/config/model?model_id=local-id"
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:8092",
+    ) as http:
+        sub = realtime_hub.subscribe({"models_changed"})
+        try:
+            first = (await http.get(path)).raise_for_status().json()
+            result = json.loads(await EntityRegistry.execute_tool("patch_model_config", json.dumps({
+                "model_name": "local-id", "expected_revision": first["config_revision"],
+                "changes": {"reply_speed": "fast", "speed_fallback": True},
+            })))
+            assert result.get("ok"), result
+            assert await asyncio.wait_for(sub.queue.get(), 3) == {"event": "models_changed"}
+            snapshot = (await http.get("/api/models/priorities")).raise_for_status().json()["chat"][0]
+            assert snapshot["reply_speed"] == "fast" and snapshot["speed_fallback"]
+            assert snapshot["config_revision"] == result["config_revision"]
+            assert snapshot["speed_scope"] == first["speed_scope"]
+            response = await http.put(path, json={"reply_speed": "standard",
+                                                  "expected_revision": result["config_revision"]})
+            assert response.is_success
+            assert await asyncio.wait_for(sub.queue.get(), 3) == {"event": "models_changed"}
+            detail = await EntityRegistry.execute_tool("list_models", '{"model_name":"local-id"}')
+            assert "hidden-fixture" not in detail
+            assert json.loads(detail)["config"]["reply_speed"] == "standard"
+            assert json.loads(detail)["config_revision"] == response.json()["config_revision"]
+        finally:
+            realtime_hub.unsubscribe(sub)

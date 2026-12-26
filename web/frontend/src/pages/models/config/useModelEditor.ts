@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { modelsApi } from "@/lib/api";
+import { isApiConflict } from "@/lib/api/client";
 import { useGenerateThinking, useRefreshModels } from "@/lib/model-queries";
 import type { ModelConfig, ProviderConfig, TestChatResult, UpdateModelConfig } from "@/lib/types";
 import { parseBuiltinTools, parseHeaders, parseJsonObject, validateModelFields, type ModelFieldErrors } from "./model-editor-data";
@@ -14,6 +15,7 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
   const { t } = useTranslation("models");
   const client = useQueryClient();
   const refresh = useRefreshModels();
+  const [revision, setRevision] = useState(model.config_revision);
   const [draft, setDraft] = useState<UpdateModelConfig>(() => ({
     model: model.model,
     context_window: model.context_window ?? 0,
@@ -68,10 +70,15 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
   const saving = useRef(false);
   const remoteQuery = useQuery({ ...remoteModelsQuery(provider.id), enabled: false });
   const update = useMutation({
-    mutationFn: (payload: UpdateModelConfig) => modelsApi.update(model.id, payload),
-    onSuccess: () => Promise.all([refresh(), client.invalidateQueries({ queryKey: ["providers"] })]),
+    mutationFn: (payload: UpdateModelConfig) => modelsApi.update(model.id, payload, revision),
+    onSuccess: ({ data }) => {
+      setRevision(data.config_revision);
+      return Promise.all([refresh(), client.invalidateQueries({ queryKey: ["providers"] })]);
+    },
+    onError: error => { if (isApiConflict(error)) void refresh(); },
   });
   const generation = useGenerateThinking(model.id, (result) => {
+    setRevision(result.config_revision);
     const nextDraft = { ...draft, reply_reasoning_auto: result.reply_reasoning_auto };
     setDraft(nextDraft);
     setSavedSnapshot(JSON.stringify({ draft: nextDraft, jsonDrafts, jsonEnabled, builtinToolsText }));
@@ -79,6 +86,7 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
   });
   const batchActive = useIsMutating({ mutationKey: ["providerThinking", provider.id] }) > 0;
   const busy = update.isPending || generation.isPending || test.status === "running";
+  const conflict = isApiConflict(update.error) || (!busy && !!revision && revision !== model.config_revision);
   const buildPayload = (): UpdateModelConfig | null => {
     const errors: typeof jsonErrors = {};
     const invalidFields = validateModelFields(draft);
@@ -102,7 +110,7 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
     return Object.keys(errors).length || Object.keys(invalidFields).length || builtinError ? null : payload;
   };
   const save = async (withTest: boolean) => {
-    if (saving.current || busy) return;
+    if (saving.current || busy || conflict) return;
     const payload = buildPayload();
     if (!payload) return;
     saving.current = true;
@@ -127,7 +135,7 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
   return { draft, patch, fieldErrors, jsonDrafts, setJsonDrafts, jsonEnabled, setJsonEnabled, jsonErrors, setJsonErrors,
     builtinToolsText, setBuiltinToolsText, builtinToolsError, setBuiltinToolsError, remoteQuery,
     remoteIds: (remoteQuery.data?.models ?? []).map((item) => item.id), test, busy, save, error: update.error,
-    generation, batchActive, thinking: thinkingDraft ?? savedThinking, editThinking,
+    conflict, generation, batchActive, thinking: thinkingDraft ?? savedThinking, editThinking,
     dirty: thinkingDraft !== null || snapshot !== savedSnapshot,
     stale: test.snapshot !== undefined && (thinkingDraft !== null || test.snapshot !== snapshot) };
 }

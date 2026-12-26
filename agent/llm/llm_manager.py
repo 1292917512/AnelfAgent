@@ -31,21 +31,31 @@ from agent.delegation.profile import (
     parse_output_schema,
     valid_sub_agent_name,
 )
-from agent.llm.config import ProviderConfig
+from agent.llm.changes import models_changed
+from agent.llm.chat_dispatch import ChatDispatcher
+from agent.llm.config import DEFAULT_BASE_URLS, ModelRevisionConflict, ProviderConfig
 from agent.llm.fallback import fallback_enabled
 from agent.llm.llm_client import (
     API_TYPE_ANTHROPIC,
     LLMClient,
     LLMClientConfig,
-    LLMNotConfiguredError,
     ModelType,
 )
 from agent.llm.model_info import CustomModelCatalog
-from agent.llm.reasoning import REASONING_FIELDS, endpoint_key, standard_thinking
+from agent.llm.model_router import Availability, ModelRouter, Requirements, availability
+from agent.llm.providers import DRIVERS, get_driver
+from agent.llm.providers.catalog import EXPORTABLE_TYPES
+from agent.llm.providers.speed import SPEED_FIELDS
+from agent.llm.providers.speed import capabilities as speed_capabilities
+from agent.llm.reasoning import REASONING_FIELDS, endpoint_key, parse_thinking_spec, standard_thinking
 from agent.llm.reasoning_probe import detect_efforts
 from agent.llm.reply_reasoning import effort_choices, validate_reply_defaults
-from agent.llm.request_observation import RequestObservation, observation_kwargs
+from agent.llm.request_observation import RequestObservation
+from agent.llm.route_history import RouteHistory
+from agent.llm.routing_policy import PURPOSES, PolicyConfigError, RoutingPolicy, route_purpose
 from agent.llm.types import ChatResult
+from agent.llm.url_utils import same_origin
+from core.config import is_masked_secret
 from core.entity import BaseEntity, EntityType
 from core.file_utils import atomic_write_text
 from core.log import error, info, log, warning
@@ -79,6 +89,7 @@ class _ParsedConfig(NamedTuple):
     type_priorities: Dict[str, List[str]]
     default_chat: str
     sub_agents: Dict[str, SubAgentProfile]
+    routing: RoutingPolicy
 
 
 class LLMManager(BaseEntity):
@@ -100,6 +111,7 @@ class LLMManager(BaseEntity):
         self._default_chat: str = ""
         # 配置加载失败的原始错误（get_default 报错时附带，避免根因被掩埋）
         self._load_error: str = ""
+        self._invalid_routing = False
         # 无可用模型时的共享占位客户端（避免每次 get_default 重建实体）
         self._empty_client: Optional[LLMClient] = None
         # 子代理统一注册表：内置难度档 + 自定义档案（_apply_config 填充；
@@ -108,6 +120,8 @@ class LLMManager(BaseEntity):
         # Web、同步实体工具与配置观察器共享同一个配置提交边界。
         self._config_lock = threading.RLock()
         self._probing_models: set[str] = set()
+        self._routing = RoutingPolicy()
+        self.route_history = RouteHistory()
         self._load_config()
         super().__init__()
 
@@ -136,6 +150,11 @@ class LLMManager(BaseEntity):
                 f"(默认: {self._default_chat})",
                 tag="模型",
             )
+        except PolicyConfigError as exc:
+            self._load_error = str(exc)
+            self._invalid_routing = True
+            error(self._load_error, tag="模型")
+            self._apply_config({})
         except Exception as exc:
             self._load_error = str(exc)
             # 备份损坏文件，避免后续 save_config 覆盖掉可人工恢复的原始内容
@@ -165,6 +184,8 @@ class LLMManager(BaseEntity):
         """
         if not clients:
             return
+        for client in clients:
+            client.config.enabled = False
         try:
             loop = asyncio.get_running_loop()
             for client in clients:
@@ -266,6 +287,7 @@ class LLMManager(BaseEntity):
             type_priorities=type_priorities,
             default_chat=data.get("default_chat", ""),
             sub_agents=sub_agents,
+            routing=RoutingPolicy.from_document(data),
         )
 
     def _apply_config(self, data: Dict[str, Any]) -> None:
@@ -280,10 +302,13 @@ class LLMManager(BaseEntity):
         self._type_priorities = parsed.type_priorities
         self._default_chat = parsed.default_chat
         self._sub_agents = parsed.sub_agents
+        self._routing = parsed.routing
         self._register_unknown_models()
 
     def _register_unknown_models(self) -> None:
-        count = self._model_catalog.sync(client.config for client in self._clients.values())
+        count = self._model_catalog.sync(
+            client.config for client in self._clients.values() if client.config.api_type not in DRIVERS
+        )
         if count:
             info(f"已同步 {count} 个自定义模型到 LiteLLM 模型信息表", tag="模型")
 
@@ -307,14 +332,19 @@ class LLMManager(BaseEntity):
         for pid in self._provider_order:
             provider = self._providers.get(pid)
             if provider is not None:
-                providers.append({**provider.to_dict(include_model_order=True), "models": models.get(pid, [])})
-        return self._restore_env_refs({
+                providers.append({**provider.storage_fields(), "models": models.get(pid, [])})
+        document = self._restore_env_refs({
             "providers": providers, "type_priorities": self._type_priorities, "default_chat": self._default_chat,
             "sub_agents": {name: profile.to_dict() for name, profile in profiles.items()},
         })
+        self._routing.write(document)
+        return document
 
     def _write_config(self, document: dict[str, Any]) -> None:
+        if self._invalid_routing:
+            raise OSError(self._load_error)
         atomic_write_text(self._config_path, json.dumps(document, ensure_ascii=False, indent=2))
+        models_changed()
         info("LLM 配置已保存", tag="模型")
 
     def _restore_env_refs(self, out: Dict[str, Any]) -> Dict[str, Any]:
@@ -441,8 +471,11 @@ class LLMManager(BaseEntity):
             summary["models"]["changed"].append(mid)
 
         # 优先级 / 默认 / 子代理注册表按文件应用
+        policy_changed = (parsed.type_priorities != self._type_priorities or parsed.sub_agents != self._sub_agents
+                          or parsed.routing != self._routing)
         self._type_priorities = parsed.type_priorities
         self._sub_agents = parsed.sub_agents
+        self._routing = parsed.routing
         default_changed = parsed.default_chat != self._default_chat
         self._default_chat = parsed.default_chat
         summary["default_chat"] = self._default_chat
@@ -451,11 +484,13 @@ class LLMManager(BaseEntity):
         summary["ok"] = True
         summary["switched"] = self._resync_runtime_client(default_changed)
         self._load_error = ""
+        self._invalid_routing = False
         changed_total = (
             sum(len(v) for v in summary["providers"].values())
             + sum(len(v) for v in summary["models"].values())
         )
-        if changed_total or default_changed:
+        if changed_total or default_changed or policy_changed:
+            models_changed()
             info(
                 f"LLM 配置已热重载：供应商 +{len(summary['providers']['added'])}"
                 f"/-{len(summary['providers']['removed'])}/~{len(summary['providers']['changed'])}，"
@@ -474,12 +509,12 @@ class LLMManager(BaseEntity):
         try:
             from agent.runtime.singleton import get_runtime
             rt = get_runtime()
-            if rt is None or not self._clients:
+            if rt is None or getattr(rt, "llm_manager", self) is not self:
                 return False
             current = getattr(rt.llm, "config", None)
             current_name = current.name if current is not None else ""
             current_client = self._clients.get(current_name)
-            active_gone = current_client is None or not current_client.config.enabled
+            active_gone = current_client is not rt.llm or current_client is None or not current_client.config.active
             if not default_changed and not active_gone:
                 return False
             rt.llm = self.get_default()
@@ -493,6 +528,60 @@ class LLMManager(BaseEntity):
     # 按类型/能力查找（按 type_priorities 顺序）
     # ------------------------------------------------------------------
 
+    @property
+    def router(self) -> ModelRouter:
+        return ModelRouter(self._clients, self._type_priorities, self._default_chat, self._routing)
+
+    def routing_settings(self) -> dict[str, Any]:
+        """不包含连接地址或凭据的编辑快照。并发写入只比较路由自身的版本。"""
+        import hashlib
+
+        with self._config_lock:
+            policy = self._routing.model_dump(mode="json")
+            revision = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+            return {
+                "revision": revision, "policy": policy,
+                "purposes": [
+                    {"id": key, "background": spec.background, "requires_tools": spec.requires_tools}
+                    for key, spec in PURPOSES.items()
+                ],
+                "providers": [
+                    {"id": pid, "name": prov.name or pid, "active": prov.active,
+                     "billing": self._routing.billing(pid, prov.api_type), "fixed": prov.api_type in DRIVERS}
+                    for pid, prov in self._providers.items()
+                ],
+            }
+
+    @_config_write
+    def patch_routing(self, changes: dict[str, Any], *, revision: str) -> bool:
+        """仅改动明确给出的规则，沿用整份策略的校验和版本检查。"""
+        if not revision:
+            raise ValueError("请先读取当前路由版本")
+        if self.routing_settings()["revision"] != revision:
+            return False
+        return self.update_routing(self._routing.patched(changes), revision=revision)
+
+    @_config_write
+    def update_routing(self, policy: RoutingPolicy, *, revision: str = "") -> bool:
+        if revision and revision != self.routing_settings()["revision"]:
+            return False
+        for pid, provider_rule in policy.providers.items():
+            prov = self._providers.get(pid)
+            if not prov:
+                raise ValueError("供应商已不存在，请重新加载")
+            if prov.api_type in DRIVERS and provider_rule.billing != "auto":
+                raise ValueError("授权连接的计费方式由驱动决定")
+        for rule in policy.purposes.values():
+            for mid in rule.models:
+                client = self._clients.get(mid)
+                if client is None or not client.config.has_type(ModelType.CHAT):
+                    raise ValueError("用途候选必须为已配置的对话模型")
+        document = self._config_document(self._sub_agents)
+        policy.write(document)
+        self._write_config(document)
+        self._routing = policy.model_copy(deep=True)
+        return True
+
     def _iter_by_type(self, model_type: ModelType) -> List[str]:
         """返回某类型的模型 ID 优先级列表。"""
         return self._type_priorities.get(model_type.value, [])
@@ -504,31 +593,16 @@ class LLMManager(BaseEntity):
         require_tools: bool = False,
         require_vision: bool = False,
     ) -> Optional[LLMClient]:
-        """按类型获取最高优先级的客户端（跳过已停用模型）。"""
-        for mid in self._iter_by_type(model_type):
-            client = self._clients.get(mid)
-            if not client or not client.config.enabled:
-                continue
-            if require_tools and not client.config.supports_tools:
-                continue
-            if require_vision and not client.config.supports_vision:
-                continue
-            return client
-        return None
+        candidates = self.router.ordered(Requirements(model_type, require_tools, require_vision))
+        return candidates[0] if candidates else None
 
     def get_all_by_type(self, model_type: ModelType) -> List[LLMClient]:
-        """获取指定类型的已启用客户端（按配置优先级）。"""
-        result: List[LLMClient] = []
-        for mid in self._iter_by_type(model_type):
-            client = self._clients.get(mid)
-            if client and client.config.enabled:
-                result.append(client)
-        return result
+        return self.router.ordered(Requirements(model_type))
 
     def get_client_by_id(self, model_id: str) -> Optional[LLMClient]:
         """按模型 ID 获取客户端（不存在或已停用返回 None）。"""
         client = self._clients.get(model_id)
-        if client is not None and client.config.enabled:
+        if client is not None and client.config.active:
             return client
         return None
 
@@ -551,7 +625,7 @@ class LLMManager(BaseEntity):
         if configured:
             client = self._clients.get(configured)
             if (
-                client and client.config.enabled
+                client and client.config.active
                 and ModelType.EMBEDDING.value in client.config.model_types
             ):
                 return client
@@ -575,7 +649,7 @@ class LLMManager(BaseEntity):
         for mt in search_types:
             for mid in self._type_priorities.get(mt, []):
                 client = self._clients.get(mid)
-                if not client or not client.config.enabled:
+                if not client or not client.config.active:
                     continue
                 return MediaClient.from_config(client.config)
         return None
@@ -614,13 +688,13 @@ class LLMManager(BaseEntity):
         if keyword:
             for mid in priority:
                 client = self._clients.get(mid)
-                if not client or not client.config.enabled:
+                if not client or not client.config.active:
                     continue
                 if keyword.lower() in client.config.model.lower() or keyword.lower() in mid.lower():
                     return client.config.model
         for mid in priority:
             client = self._clients.get(mid)
-            if client and client.config.enabled:
+            if client and client.config.active:
                 return client.config.model
         return None
 
@@ -632,20 +706,7 @@ class LLMManager(BaseEntity):
         require_tools: bool = False,
         require_vision: bool = False,
     ) -> List[LLMClient]:
-        """按类型获取符合请求能力的有序回退候选，跳过已停用模型。"""
-        result: List[LLMClient] = []
-        for mid in self._iter_by_type(model_type):
-            if mid == exclude:
-                continue
-            client = self._clients.get(mid)
-            if not client or not client.config.enabled:
-                continue
-            if require_tools and not client.config.supports_tools:
-                continue
-            if require_vision and not client.config.supports_vision:
-                continue
-            result.append(client)
-        return result
+        return self.router.ordered(Requirements(model_type, require_tools, require_vision), exclude=exclude)
 
     async def chat_with_fallback(
         self,
@@ -691,101 +752,26 @@ class LLMManager(BaseEntity):
         - token 影响：流式不改变 token 用量，usage 同口径回传。
         - 缓存影响：内部调用为独立请求，不触碰主对话前缀层。
         """
-        from agent.llm.resilience import classify_llm_error
-
-        primary = client or self.get_default()
-        source = " ".join(purpose.split())[:96] or "internal"
-        candidates = [primary]
-        if allow_fallback and fallback_enabled(model_type):
-            candidates.extend(self.get_fallback_clients(
-                model_type=model_type, exclude=primary.config.name,
-                require_tools=bool(tools), require_vision=self._messages_contain_images(messages),
-            ))
-        last_exc: Optional[Exception] = None
-        first_exc: Optional[Exception] = None
-        index = 0
-        while index < len(candidates):
-            candidate = candidates[index]
-            label = f"LLM [{candidate.config.name}] 用途={source}"
-            # 候选独立预算：挂起型失败（慢到触发单次超时）也必须留足
-            # 重试退避与后续回退的空间
-            candidate_budget = max(
-                timeout,
-                candidate.config.timeout * (max(0, max_retries) + 1)
-                + 30.0 * max(0, max_retries),
+        key = route_purpose(purpose)
+        outer = request_observer.route_trace if request_observer else None
+        trace = outer or self.route_history.begin(key, kind=model_type.value)
+        try:
+            result = await ChatDispatcher(self, fallback_enabled, warning, info).run(
+                messages, trace=trace, route_key=key, options=options, tools=tools, tool_choice=tool_choice,
+                client=client, max_retries=max_retries, timeout=timeout, purpose=purpose, stream=stream,
+                record_usage=record_usage, model_type=model_type, allow_fallback=allow_fallback,
+                previous_failure=previous_failure, request_observer=request_observer,
             )
-            deadline = asyncio.get_running_loop().time() + candidate_budget
-            # 跨供应商回退：cache_control 断点是 Anthropic 专属字段，
-            # 非 Anthropic 候选必须收到剥离副本（原列表与调用方共享，禁止原地改）
-            candidate_messages = self._messages_for_candidate(candidate, messages)
-            if index:
-                info(
-                    f"{label} 尝试回退至 {candidate.config.model}",
-                    tag="模型",
-                )
-            try:
-                if (previous_failure is not None and candidate is previous_failure[0]
-                        and not classify_llm_error(previous_failure[1]).retryable):
-                    raise previous_failure[1]
-                observer = request_observer
-                if record_usage and observer is None and isinstance(candidate, LLMClient):
-                    observer = RequestObservation(capture_fields=False)
-                result = await self._chat_candidate(
-                    candidate,
-                    candidate_messages,
-                    label=label,
-                    options=options,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    max_retries=max_retries,
-                    deadline=deadline,
-                    request_observer=observer,
-                    timeout=timeout,
-                    stream=stream,
-                )
-                if index:
-                    info(f"{label} 回退成功", tag="模型")
-                    if request_observer is not None and isinstance(candidate, LLMClient):
-                        request_observer.fallback_window = candidate.input_window
-                if record_usage:
-                    self._record_internal_usage(result, candidate, purpose, observer)
-                return result
-            except LLMNotConfiguredError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                if first_exc is None:
-                    first_exc = exc
-                # TimeoutError 等异常 str() 为空，补类型名保证日志可诊断
-                safe = self.safe_error(exc, candidate) or type(exc).__name__
-                warning(
-                    f"{label} 最终失败: "
-                    f"{type(exc).__name__}: {safe}",
-                    tag="模型",
-                )
-                # 上下文超限：窗口不大于当前失败者的候选必然同样溢出，
-                # 跳过它们直达更大窗口候选（无则快速失败，交由调用方压缩重试）
-                from agent.llm.resilience import next_fallback_index
-                nxt = next_fallback_index(exc, candidate, candidates, index + 1)
-                if nxt is None:
-                    break
-                if nxt > index + 1:
-                    skipped = [c.config.name for c in candidates[index + 1:nxt]]
-                    info(
-                        f"{label} 跳过窗口不更大的候选: {', '.join(skipped)}",
-                        tag="模型",
-                    )
-                index = nxt
-                continue
-
-        # 全部候选失败：抛第一个异常（主因——主模型失败才触发回退链），
-        # 末位候选的异常往往只是连带表象（如回退模型窗口更小的溢出），
-        # 上层按异常类型做控制流决策，必须以主因为准
-        if last_exc is not None and first_exc is None:
-            first_exc = last_exc
-        if first_exc is not None:
-            raise first_exc
-        raise RuntimeError("没有可用的 LLM 候选模型")
+        except (Exception, asyncio.CancelledError) as exc:
+            if outer is None:
+                trace.complete(error=exc, cancelled=isinstance(exc, asyncio.CancelledError))
+            raise
+        finally:
+            if request_observer is not None:
+                request_observer.route_trace = outer
+        if outer is None:
+            trace.complete(result)
+        return result
 
     @staticmethod
     def _record_internal_usage(
@@ -845,152 +831,6 @@ class LLMManager(BaseEntity):
                 for msg in stripped
             ]
         return stripped
-
-    async def _chat_candidate(
-        self,
-        client: LLMClient,
-        messages: List[Dict[str, Any]],
-        *,
-        label: str,
-        options: Optional[Dict[str, Any]],
-        tools: Optional[List[Dict[str, Any]]],
-        tool_choice: Optional[Any],
-        max_retries: int,
-        deadline: float,
-        timeout: float,
-        request_observer: RequestObservation | None = None,
-        stream: bool = False,
-    ) -> ChatResult:
-        """在候选独立预算内调用单个候选，并按错误分类自适应重试。
-
-        重试策略由 error_classifier 驱动：
-        - 不可重试错误（auth/参数/上下文超限/模型不存在）立即抛出
-        - 限流错误使用更长基础退避 + 抖动
-        - 其余瞬态错误使用标准指数退避 + 抖动
-
-        单次尝试超时取 min(调用方 timeout, 客户端 timeout 配置)——调用方为
-        轻量任务声明的更短超时真实生效，客户端配置只作上限封顶。
-
-        stream=True 走流式通道（空闲超时语义，见 _chat_candidate_stream）；
-        流式失败同样进入本层重试/回退（整次调用重发）。
-        """
-        from agent.llm.resilience import ErrorCategory, classify_llm_error
-        from agent.llm.retry import RETRY_AFTER_WAIT_CAP, jittered_backoff, parse_retry_after
-
-        name = client.config.name
-        attempt_cap = min(timeout, client.config.timeout)
-        for attempt in range(max(0, max_retries) + 1):
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                raise asyncio.TimeoutError(f"LLM [{name}] 候选预算耗尽")
-            attempt_timeout = min(remaining, attempt_cap)
-            try:
-                if stream:
-                    result = await self._chat_candidate_stream(
-                        client,
-                        messages,
-                        options=options,
-                        tools=tools,
-                        tool_choice=tool_choice,
-                        timeout=attempt_cap,
-                        request_observer=request_observer,
-                    )
-                else:
-                    observation = observation_kwargs(request_observer)
-                    result = await asyncio.wait_for(
-                        client.chat(
-                            messages,
-                            options=options,
-                            tools=tools,
-                            tool_choice=tool_choice, **observation,
-                        ),
-                        timeout=attempt_timeout,
-                    )
-                if result.finish_reason == "error":
-                    raise RuntimeError("LLM 返回了无有效 choices/message 的响应")
-                return result
-            except LLMNotConfiguredError:
-                raise
-            except Exception as exc:
-                # wait_for 超时 str() 为空，改写为带时长的可诊断消息
-                if isinstance(exc, asyncio.TimeoutError) and not str(exc):
-                    if stream:
-                        exc = asyncio.TimeoutError(
-                            f"流式空闲超时（{attempt_cap:.0f}s 无新片段）"
-                        )
-                    else:
-                        exc = asyncio.TimeoutError(
-                            f"单次调用超时（{attempt_timeout:.0f}s 未响应）"
-                        )
-                classified = classify_llm_error(exc)
-                if not classified.retryable or attempt >= max_retries:
-                    raise exc
-                # 限流：优先采信服务端 Retry-After（不足时取本地估计的较大者），
-                # 服务端要求等待超过采信上限则放弃当前候选转回退链；
-                # 其余瞬态错误：标准指数退避（均带抖动）
-                if classified.category == ErrorCategory.RATE_LIMIT:
-                    delay = jittered_backoff(attempt + 1, base_delay=5.0, max_delay=60.0)
-                    server_wait = parse_retry_after(exc)
-                    if server_wait is not None:
-                        if server_wait > RETRY_AFTER_WAIT_CAP:
-                            safe = self.safe_error(exc, client) or type(exc).__name__
-                            warning(
-                                f"{label} 服务端限流要求等待 {server_wait:.0f}s "
-                                f"（超过采信上限 {RETRY_AFTER_WAIT_CAP:.0f}s），"
-                                f"放弃当前候选转回退: {type(exc).__name__}: {safe}",
-                                tag="模型",
-                            )
-                            raise exc
-                        delay = max(delay, server_wait)
-                else:
-                    delay = jittered_backoff(attempt + 1, base_delay=2.0, max_delay=30.0)
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= delay:
-                    safe = self.safe_error(exc, client) or type(exc).__name__
-                    raise asyncio.TimeoutError(
-                        f"LLM [{name}] 重试预算不足，根因: "
-                        f"{type(exc).__name__}: {safe}"
-                    ) from exc
-                warning(
-                    f"{label} 调用失败 ({classified.category.value})，"
-                    f"退避 {delay:.1f}s 后重试 {attempt + 1}/{max_retries}: "
-                    f"{type(exc).__name__}: {self.safe_error(exc, client)}",
-                    tag="模型",
-                )
-                await asyncio.sleep(delay)
-        raise RuntimeError("LLM 重试流程异常退出")
-
-    async def _chat_candidate_stream(
-        self,
-        client: LLMClient,
-        messages: List[Dict[str, Any]],
-        *,
-        options: Optional[Dict[str, Any]],
-        tools: Optional[List[Dict[str, Any]]],
-        tool_choice: Optional[Any],
-        timeout: float,
-        request_observer: RequestObservation | None = None,
-    ) -> ChatResult:
-        """单次流式调用：每 chunk 空闲超时 + 总时长天花板双保险。
-
-        空闲窗口 = min(调用方 timeout, 客户端 timeout 配置)（完全无响应才判死，
-        思考/正文增量都算活动）。
-        总时长天花板 = 空闲窗口 × 20：防端点以"周期性吐字节"的方式吊流
-        （每 chunk 都有活动但永不结束），此时空闲超时失效、回退链不推进。
-        """
-        from agent.llm.stream_aggregate import aggregate_with_idle_timeout
-
-        observation = observation_kwargs(request_observer)
-        stream_gen = client.chat_stream(
-            messages, options=options, tools=tools, tool_choice=tool_choice, **observation,
-        )
-        result = await aggregate_with_idle_timeout(
-            stream_gen, idle_timeout=timeout,
-            model=client.config.model, label=client.config.name,
-        )
-        if result.finish_reason == "error":
-            raise RuntimeError("LLM 返回了无有效 choices/message 的响应")
-        return result
 
     @staticmethod
     def _messages_contain_images(messages: List[Dict[str, Any]]) -> bool:
@@ -1086,7 +926,7 @@ class LLMManager(BaseEntity):
         provider = ProviderConfig(id=pid, **settings)
         provider.name = provider.name or pid
         document = self._config_document(self._sub_agents)
-        document["providers"].append({**provider.to_dict(include_model_order=True), "models": []})
+        document["providers"].append({**provider.storage_fields(), "models": []})
         provider.api_key = expand_env_refs(provider.api_key)
         self._write_config(document)
         self._providers[pid] = provider
@@ -1116,21 +956,77 @@ class LLMManager(BaseEntity):
             self._provider_order.append(pid)
         return prov
 
+    def resolve_provider_api_key(
+        self, provider_id: str, api_key: str, base_url: str | None = None, api_type: str | None = None,
+    ) -> str:
+        """空值或掩码只能复用同源密钥，测试、工具和保存共用此检查。"""
+        if api_key and not is_masked_secret(api_key):
+            return api_key
+        provider = self.get_provider(provider_id)
+        if not provider or not provider.api_key:
+            return ""
+        target = provider.base_url if base_url is None else base_url
+        origin = provider.base_url.strip() or DEFAULT_BASE_URLS.get(provider.api_type, "")
+        endpoint = target.strip() or DEFAULT_BASE_URLS.get(api_type or provider.api_type, "")
+        if not same_origin(origin, endpoint):
+            raise ValueError("更改服务地址后，请重新填写 API Key 或选择清除已保存的密钥")
+        return provider.api_key
+
     @_config_write
     def update_provider(self, pid: str, **kwargs: Any) -> bool:
         prov = self._providers.get(pid)
         if prov is None:
             return False
-        allowed = {k: v for k, v in kwargs.items() if hasattr(prov, k) and k not in {"id", "model_order"}}
+        if kwargs.get("api_type", prov.api_type) != prov.api_type and (
+            prov.api_type in DRIVERS or kwargs["api_type"] in DRIVERS
+        ):
+            raise ValueError("请单独添加账号供应商，不能转换已有连接")
+        api_key = kwargs.get("api_key", "")
+        clear = kwargs.pop("clear_api_key", False)
+        if clear:
+            if api_key and not is_masked_secret(api_key):
+                raise ValueError("不能同时清除和替换 API Key")
+            kwargs["api_key"] = ""
+        elif not api_key or is_masked_secret(api_key):
+            kwargs.pop("api_key", None)
+            if "base_url" in kwargs or "api_type" in kwargs:
+                self.resolve_provider_api_key(pid, "", kwargs.get("base_url"), kwargs.get("api_type"))
+        allowed = {k: v for k, v in kwargs.items()
+                   if hasattr(prov, k) and k not in {"id", "model_order", "connection_id"}}
+        if "provider_enabled" in allowed and prov.api_type in DRIVERS:
+            raise ValueError("请通过本机授权管理账号开关")
+        if "account_enabled" in allowed and prov.api_type not in DRIVERS:
+            raise ValueError("当前供应商不使用账号授权")
         from core.config import expand_env_refs
 
-        if allowed.get("api_key") == prov.api_key:
+        if not clear and allowed.get("api_key") == prov.api_key:
             allowed.pop("api_key", None)
         updated = replace(prov, **allowed)
         document = self._config_document(self._sub_agents)
         row = next(row for row in document["providers"] if row["id"] == pid)
+        moved = (prov.api_type, prov.base_url) != (updated.api_type, updated.base_url)
+        if moved:
+            origin = prov.base_url.strip() or DEFAULT_BASE_URLS.get(prov.api_type, "")
+            target = updated.base_url.strip() or DEFAULT_BASE_URLS.get(updated.api_type, "")
+            if not same_origin(origin, target):
+                # 未设置的环境变量在内存中是空串，仍须检查磁盘上的原始引用。
+                if row.get("api_key") and "api_key" not in allowed:
+                    raise ValueError("更改服务地址后，请重新填写 API Key 或选择清除已保存的密钥")
+                if any(m.get("extra_headers") for m in row.get("models", [])):
+                    raise ValueError("更改服务地址前，请先在模型设置中清除自定义请求头")
+            for model in row.get("models", []):
+                for field in SPEED_FIELDS:
+                    model.pop(field, None)
         row.update(allowed)
         updated.api_key = expand_env_refs(updated.api_key)
+        default = self._default_chat
+        if prov.active and not updated.active:
+            active = self._clients.get(default)
+            if active and active.config.provider_id == pid:
+                default = next((mid for mid in self._type_priorities.get("chat", [])
+                                if self._clients[mid].config.provider_id != pid
+                                and self._clients[mid].config.can_be_default_chat), "")
+                document["default_chat"] = default
         self._write_config(document)
         self._providers[pid] = updated
         for client in self._clients.values():
@@ -1142,7 +1038,14 @@ class LLMManager(BaseEntity):
                 api_type=updated.api_type,
                 proxy_mode=updated.proxy_mode,
                 media_protocol=updated.media_protocol,
+                account_enabled=updated.account_enabled,
+                provider_enabled=updated.provider_enabled,
+                **({"reply_speed": "standard", "speed_modes": [], "speed_fallback": False} if moved else {}),
             )
+        if prov.active != updated.active:
+            changed = self._default_chat != default
+            self._default_chat = default
+            self._resync_runtime_client(changed)
         if updated.api_type != prov.api_type:
             self._register_unknown_models()
         return True
@@ -1151,15 +1054,15 @@ class LLMManager(BaseEntity):
     def remove_provider(self, pid: str) -> bool:
         if pid not in self._providers:
             return False
+        managed = self._providers[pid].api_type in DRIVERS
+        if managed:
+            session = get_driver(self._providers[pid]).status()
+            if session["signed_in"] or session["pending"]:
+                raise ValueError("请在本机模型配置中退出账号后再删除供应商")
         mids_to_remove = [
             mid for mid, c in self._clients.items() if c.config.provider_id == pid
         ]
-        for mid in mids_to_remove:
-            self._remove_model_internal(mid)
-        self._providers.pop(pid)
-        if pid in self._provider_order:
-            self._provider_order.remove(pid)
-        self.save_config()
+        self._commit_removal(set(mids_to_remove), provider_id=pid)
         info(f"供应商 '{pid}' 及其 {len(mids_to_remove)} 个模型已删除", tag="模型")
         return True
 
@@ -1207,7 +1110,12 @@ class LLMManager(BaseEntity):
             raise KeyError(source_id)
         if not new_id.strip() or new_id in self._clients:
             return False
-        cfg = replace(deepcopy(source.config), name=new_id, model=source.config.model if model is None else model)
+        cfg = replace(deepcopy(source.config), name=new_id, model=source.config.model if model is None else model,
+                      reply_speed="standard", speed_fallback=False)
+        if cfg.model != source.config.model:
+            cfg.speed_modes = []
+        if cfg.api_type in DRIVERS:
+            cfg.enabled = False
         self._install_model(cfg, set(), persist_new=True, copy_from=source_id)
         return True
 
@@ -1228,7 +1136,11 @@ class LLMManager(BaseEntity):
 
         if "media_protocol" in kwargs:
             kwargs.setdefault("media_protocol_override", kwargs.pop("media_protocol"))
+        if persist_new and kwargs.get("thinking") and parse_thinking_spec(kwargs["thinking"]) is None:
+            raise ValueError("思考协约无效，请检查 param 和档位映射")
         cfg = LLMClientConfig.from_provider(prov, model_id, {**kwargs, "model": model})
+        if cfg.api_type in DRIVERS:
+            cfg.enabled = False
         if persist_new:
             validate_reply_defaults(cfg)
         return self._install_model(cfg, old_types, persist_new=persist_new)
@@ -1252,6 +1164,11 @@ class LLMManager(BaseEntity):
             else:
                 source_row = next(row for row in provider_row["models"] if row["id"] == copy_from)
                 entry = {**source_row, "id": model_id, "name": model_id}
+                for field in SPEED_FIELDS:
+                    entry.pop(field, None)
+                entry.update(cfg.speed_settings())
+                if not cfg.enabled:
+                    entry["enabled"] = False
                 if cfg.model != self._clients[copy_from].config.model:
                     entry["model"] = cfg.model
                 provider_row["models"].append(entry)
@@ -1263,10 +1180,16 @@ class LLMManager(BaseEntity):
             if copy_from is not None:
                 prov.model_order = provider_row["model_order"]
         client = LLMClient(config=cfg)
+        previous = self._clients.get(model_id)
+        if previous is not None:
+            self._close_stale_clients([previous])
         self._clients[model_id] = client
         self._register_unknown_models()
         self._type_priorities = priorities
+        changed = self._default_chat != default
         self._default_chat = default
+        if previous is not None or cfg.active:
+            self._resync_runtime_client(changed)
         if "chat" in cfg.model_types and not cfg.supports_tools:
             warning(f"对话模型 '{model_id}' 未启用工具调用（supports_tools=False），不能作为默认对话模型", tag="模型")
         return client
@@ -1277,7 +1200,7 @@ class LLMManager(BaseEntity):
     def get_enabled_client(self, name: str) -> Optional[LLMClient]:
         """执行路径查询：模型不存在或已停用时返回 None（调用方回退默认）。"""
         client = self._clients.get(name)
-        if client is None or not client.config.enabled:
+        if client is None or not client.config.active:
             return None
         return client
 
@@ -1287,7 +1210,7 @@ class LLMManager(BaseEntity):
 
     def clients_for_remote_model(self, model: str) -> list[LLMClient]:
         """返回声明了同一远端模型名的启用配置，保留各自的供应商账号。"""
-        return [client for client in self._clients.values() if client.config.enabled and client.config.model == model]
+        return [client for client in self._clients.values() if client.config.active and client.config.model == model]
 
     def resolve_client(self, model: str) -> Optional[LLMClient]:
         """按模型 ID 或原始模型名解析客户端。
@@ -1299,7 +1222,7 @@ class LLMManager(BaseEntity):
         if not name:
             return None
         direct = self._clients.get(name)
-        if direct is not None and direct.config.enabled:
+        if direct is not None and direct.config.active:
             return direct
         matches = self.clients_for_remote_model(name)
         if len(matches) == 1:
@@ -1308,7 +1231,7 @@ class LLMManager(BaseEntity):
             for mid in self._type_priorities.get("chat", []):
                 client = self._clients.get(mid)
                 if (
-                    client is not None and client.config.enabled
+                    client is not None and client.config.active
                     and client.config.model == name
                 ):
                     return client
@@ -1320,21 +1243,11 @@ class LLMManager(BaseEntity):
 
         优先选择 supports_tools 的模型，若无则回退到任意 chat 模型。
         """
-        configured = self._clients.get(self._default_chat)
-        if configured is not None and configured.config.can_be_default_chat:
-            return configured
-        chat_prio = self._type_priorities.get("chat", [])
-        first_chat = None
-        for mid in dict.fromkeys([*chat_prio, *self._clients]):
-            client = self.get_enabled_client(mid)
-            if client is None or not client.config.has_type(ModelType.CHAT):
-                continue
-            if client.config.supports_tools:
-                return client
-            first_chat = first_chat or client
-        if first_chat is not None:
-            warning(f"默认模型 '{first_chat.config.name}' 不支持工具调用，功能将受限", tag="模型")
-            return first_chat
+        selected = self.router.default()
+        if selected is not None:
+            if not selected.config.supports_tools:
+                warning(f"默认模型 '{selected.config.name}' 不支持工具调用，功能将受限", tag="模型")
+            return selected
         detail = f"（配置加载失败: {self._load_error}）" if self._load_error else ""
         warning(f"无可用 LLM 客户端{detail}，调用时将返回明确配置错误", tag="模型")
         if self._empty_client is None:
@@ -1348,7 +1261,7 @@ class LLMManager(BaseEntity):
         if not client:
             warning(f"模型 '{name}' 不存在，无法设为默认", tag="模型")
             return False
-        if not client.config.enabled:
+        if not client.config.active:
             warning(f"模型 '{name}' 已停用，无法设为默认", tag="模型")
             return False
         if not client.config.can_be_default_chat:
@@ -1363,13 +1276,41 @@ class LLMManager(BaseEntity):
     def remove_model(self, model_id: str) -> bool:
         if model_id not in self._clients:
             return False
-        self._remove_model_internal(model_id)
-        self.save_config()
+        self._commit_removal({model_id})
         info(f"模型 '{model_id}' 已删除", tag="模型")
         return True
 
+    def _commit_removal(self, removed: set[str], *, provider_id: str = "") -> None:
+        """和增改操作共用提交顺序，写盘失败时保留正在使用的客户端与排序。"""
+        document = self._config_document(self._sub_agents)
+        providers = [row for row in document["providers"] if row["id"] != provider_id]
+        for row in providers:
+            row["models"] = [m for m in row["models"] if m["id"] not in removed]
+            if "model_order" in row:
+                row["model_order"] = [mid for mid in row["model_order"] if mid not in removed]
+        priorities = {k: [mid for mid in ids if mid not in removed] for k, ids in self._type_priorities.items()}
+        default = self._default_chat
+        if default in removed:
+            default = next((mid for mid in priorities.get("chat", [])
+                            if self._clients[mid].config.can_be_default_chat), "")
+        document.update(providers=providers, type_priorities=priorities, default_chat=default)
+        routing = self._routing.remap(dict.fromkeys(removed, ""), remove_provider=provider_id)
+        routing.write(document)
+        self._write_config(document)
+        self._routing = routing
+        changed = self._default_chat != default
+        for mid in removed:
+            self._remove_model_internal(mid)
+        if provider_id:
+            self._providers.pop(provider_id)
+            self._provider_order.remove(provider_id)
+        self._default_chat = default
+        self._resync_runtime_client(changed)
+
     def _remove_model_internal(self, model_id: str) -> None:
         client = self._clients.pop(model_id, None)
+        if client:
+            self._close_stale_clients([client])
         if client and (provider := self._providers.get(client.config.provider_id)):
             provider.model_order = [mid for mid in provider.model_order if mid != model_id]
         for plist in self._type_priorities.values():
@@ -1388,6 +1329,8 @@ class LLMManager(BaseEntity):
             if client is None or "chat" not in client.config.model_types:
                 raise ValueError("请选择已启用的对话模型")
             cfg = deepcopy(client.config)
+            if cfg.api_type in DRIVERS:
+                raise ValueError("账号模型的思考等级由官方目录提供")
             if provider_id is not None and cfg.provider_id != provider_id:
                 raise ValueError("模型所属供应商已变化")
             protocol = client.active_chat_protocol
@@ -1417,28 +1360,48 @@ class LLMManager(BaseEntity):
                     thinking=desired.thinking, thinking_endpoint=desired.thinking_endpoint,
                     reply_reasoning_auto=desired.reply_reasoning_auto,
                 )
-                return {"thinking": desired.thinking, "reply_reasoning_auto": desired.reply_reasoning_auto,
+                return {"config_revision": client.config_revision,
+                        "thinking": desired.thinking, "reply_reasoning_auto": desired.reply_reasoning_auto,
                         **choices.fields()}
         finally:
             with self._config_lock:
                 self._probing_models.discard(model_id)
 
-    @_config_write
     def update_model(self, model_id: str, **kwargs: Any) -> bool:
+        return bool(self.update_model_with_revision(model_id, **kwargs))
+
+    @_config_write
+    def update_model_with_revision(self, model_id: str, *, expected_revision: str = "", **kwargs: Any) -> str:
+        """校验、写盘并在同一把锁内返回新版本。未指定版本的旧客户端仍可使用。"""
         client = self._clients.get(model_id)
         if client is None:
-            return False
+            return ""
+        if expected_revision and expected_revision != client.config_revision:
+            raise ModelRevisionConflict("模型配置已变化，请重新读取并核对需要修改的字段")
         old_types = set(client.config.routing_types)
         if "media_protocol" in kwargs:
             kwargs.setdefault("media_protocol_override", kwargs.pop("media_protocol"))
         allowed = set(LLMClientConfig.__dataclass_fields__) - {
             "name", "provider_id", "base_url", "api_key", "api_type", "proxy_mode", "thinking_endpoint",
+            "connection_id", "account_enabled", "provider_enabled",
         }
         changes = {k: v for k, v in kwargs.items() if k in allowed and getattr(client.config, k) != v}
         if "thinking" in changes:
+            if changes["thinking"] and parse_thinking_spec(changes["thinking"]) is None:
+                raise ValueError("思考协约无效，请检查 param 和档位映射")
             changes["thinking_endpoint"] = ""
+        if "chat_protocol" in changes and client.config.api_type in DRIVERS:
+            raise ValueError("账号连接使用供应商指定的对话协议")
+        if changes.keys() & {"model", "chat_protocol"}:
+            changes.update(reply_speed="standard", speed_modes=[], speed_fallback=False)
         desired = replace(client.config, **changes)
-        defaults_only = changes.keys() <= REASONING_FIELDS
+        defaults_only = changes.keys() <= REASONING_FIELDS | SPEED_FIELDS
+        if changes.keys() & {"speed_modes", "model_types", "request_params", "extra_body", "extra_params"}:
+            levels = speed_capabilities(desired).levels
+            if "reply_speed" not in changes and desired.reply_speed not in levels:
+                desired.reply_speed = changes["reply_speed"] = "standard"
+            if "speed_fallback" not in changes and not levels:
+                desired.speed_fallback = changes["speed_fallback"] = False
         protocol = client.active_chat_protocol if defaults_only else desired.resolved_chat_protocol
         if (client.config.reply_reasoning_auto and desired.reply_reasoning_auto
                 and len(effort_choices(desired, protocol).levels) < 2):
@@ -1454,15 +1417,21 @@ class LLMManager(BaseEntity):
         elif not default and desired.can_be_default_chat:
             default = model_id
         document.update(type_priorities=priorities, default_chat=default)
+        routing = self._routing if desired.has_type(ModelType.CHAT) else self._routing.remap({model_id: ""})
+        routing.write(document)
         self._write_config(document)
+        self._routing = routing
         client.update_config(**changes)
         if changes.keys() & {"model", "supports_reasoning"}:
             self._register_unknown_models()
         self._type_priorities = priorities
+        changed_default = self._default_chat != default
         self._default_chat = default
+        if changed_default and desired.can_be_default_chat:
+            self._resync_runtime_client(True)
         if not desired.can_be_default_chat:
             self._switch_ineligible_chat(model_id)
-        return True
+        return client.config_revision
 
     @_config_write
     def rename_model(self, old_id: str, new_id: str) -> bool:
@@ -1486,7 +1455,10 @@ class LLMManager(BaseEntity):
         if order:
             row["model_order"] = order
         document.update(type_priorities=priorities, default_chat=default)
+        routing = self._routing.remap({old_id: new_id})
+        routing.write(document)
         self._write_config(document)
+        self._routing = routing
         provider.model_order = order
         client.config.name = new_id
         self._clients = {new_id if mid == old_id else mid: c for mid, c in self._clients.items()}
@@ -1502,6 +1474,8 @@ class LLMManager(BaseEntity):
     @staticmethod
     def _query_model_cost(client: LLMClient) -> Dict[str, Any]:
         """查询 litellm 模型价格和上下文窗口信息，查不到返回空值。"""
+        if client.config.api_type in DRIVERS:
+            return {"input_cost": None, "output_cost": None, "context_window": client.config.context_window or None}
         try:
             info = LLMClient.get_model_info(client.config.litellm_model)
             if not info:
@@ -1523,7 +1497,12 @@ class LLMManager(BaseEntity):
         except Exception:
             return {"input_cost": None, "output_cost": None, "context_window": None}
 
-    def get_type_priorities(self) -> Dict[str, List[Dict[str, Any]]]:
+    def get_type_priorities(self, *, include_revisions: bool = False) -> Dict[str, List[Dict[str, Any]]]:
+        """查询可跨重载比较的路由信息。编辑端可按需附上本进程的版本标识。"""
+        with self._config_lock:
+            return self._priority_snapshot(include_revisions)
+
+    def _priority_snapshot(self, include_revisions: bool) -> Dict[str, List[Dict[str, Any]]]:
         """返回所有类型的优先级列表（含模型详情和价格信息）。
 
         is_default 仅在 chat 类型中标记（排在首位的即为默认对话模型），
@@ -1531,7 +1510,12 @@ class LLMManager(BaseEntity):
         价格单位：$/M tokens（每百万 token 的美元价格）。
         """
         default_chat = self.get_default().config.name if self._clients else ""
+        reply_rule = self._routing.rule("reply")
+        reply_default = next((mid for mid in reply_rule.models if mid in self._clients
+                              and self._clients[mid].config.can_be_default_chat),
+                             default_chat if reply_rule.include_remaining else "")
         cost_cache: Dict[str, Dict[str, Any]] = {}
+        status_cache: dict[str, Availability] = {}
         result: Dict[str, List[Dict[str, Any]]] = {}
         for mt, mids in self._type_priorities.items():
             items: List[Dict[str, Any]] = []
@@ -1540,7 +1524,15 @@ class LLMManager(BaseEntity):
                 if not client:
                     continue
                 item = self._model_detail_item(mid, client, cost_cache)
+                if include_revisions:
+                    item["config_revision"] = client.config_revision
+                    if item.get("speed_levels"):
+                        item["speed_scope"] = client.speed_scope
+                item.update(availability(client.config, status_cache).fields())
                 item["is_default"] = mt == "chat" and mid == default_chat
+                if mt == "chat":
+                    item["is_reply_default"] = mid == reply_default
+                    item["reply_effort"] = reply_rule.effort
                 items.append(item)
             result[mt] = items
         return result
@@ -1561,7 +1553,12 @@ class LLMManager(BaseEntity):
             "model": client.config.model,
             "provider_id": client.config.provider_id,
             "provider_name": provider.name if provider is not None else "",
-            "enabled": client.config.enabled,
+            "enabled": client.config.active,
+            "model_enabled": client.config.enabled,
+            "provider_enabled": client.config.connection_enabled,
+            "external_credentials": client.config.api_type in EXPORTABLE_TYPES,
+            **({"account_enabled": provider.account_enabled, "account": DRIVERS[provider.api_type].metadata()}
+               if provider and provider.api_type in DRIVERS else {}),
             "supports_vision": client.config.supports_vision,
             "supports_tools": client.config.supports_tools,
             "supports_reasoning": client.config.supports_reasoning,
@@ -1569,6 +1566,7 @@ class LLMManager(BaseEntity):
             "reply_reasoning_auto": client.config.reply_reasoning_auto and len(choices.levels) >= 2,
             "reply_reasoning_auto_rounds": client.config.reply_reasoning_auto_rounds,
             **choices.fields(),
+            **speed_capabilities(client.config).fields(client.config),
             "api_type": client.config.api_type,
             **cost_cache[mid],
         }
@@ -1616,7 +1614,7 @@ class LLMManager(BaseEntity):
         try:
             from agent.runtime.singleton import get_runtime
             rt = get_runtime()
-            if rt is None:
+            if rt is None or getattr(rt, "llm_manager", self) is not self:
                 return
             current = getattr(rt.llm, "config", None)
             if current is None or current.name != model_id:
@@ -1625,6 +1623,20 @@ class LLMManager(BaseEntity):
             info(f"模型 '{model_id}' 的对话能力已更新，已重新选择默认客户端", tag="模型")
         except Exception:
             log("默认对话客户端热切换失败", "DEBUG")
+
+    def catalog_bindings(self, provider_id: str) -> tuple[set[str], dict[str, list[str]]]:
+        """获取已用 ID 和本连接的远端模型映射，支持重命名和同一模型的多个配置。"""
+        with self._config_lock:
+            aliases: dict[str, list[str]] = {}
+            for mid in self._provider_model_ids(self._providers[provider_id]):
+                cfg = self._clients[mid].config
+                aliases.setdefault(cfg.model or mid, []).append(mid)
+            return set(self._clients), aliases
+
+    def provider_model_ids(self, provider_id: str) -> list[str]:
+        """仅返回供应商下的本地模型 ID，顺序与模型页一致。"""
+        with self._config_lock:
+            return self._provider_model_ids(self._providers[provider_id])
 
     def _provider_model_ids(self, provider: ProviderConfig) -> list[str]:
         remaining = dict.fromkeys(mid for mid, c in self._clients.items() if c.config.provider_id == provider.id)
@@ -1660,10 +1672,12 @@ class LLMManager(BaseEntity):
             clients = [self._clients[mid] for mid in self._provider_model_ids(provider)]
             default_chat = self.get_default().config.name if self._clients else ""
         result: List[Dict[str, Any]] = []
+        status_cache: dict[str, Availability] = {}
         for client in clients:
             d = client.config.to_model_dict()
+            d.update(availability(client.config, status_cache).fields())
             d.pop("thinking_endpoint", None)
-            d.update(client.reply_efforts.fields())
+            d.update(client.reply_capabilities())
             d["media_protocol"] = client.config.effective_media_protocol
             d["enabled"] = client.config.enabled
             d["is_default"] = (client.config.name == default_chat
@@ -1710,7 +1724,7 @@ class LLMManager(BaseEntity):
         for profile in self._sub_agents.values():
             first_available = next(
                 (mid for mid in profile.models
-                 if (c := self._clients.get(mid)) is not None and c.config.enabled),
+                 if (c := self._clients.get(mid)) is not None and c.config.active),
                 None,
             )
             result.append({
@@ -1889,7 +1903,7 @@ class LLMManager(BaseEntity):
         """按池内顺序取首个存在且启用的模型。"""
         for mid in profile.models:
             client = self._clients.get(mid)
-            if client is not None and client.config.enabled:
+            if client is not None and client.config.active:
                 return mid
         return None
 

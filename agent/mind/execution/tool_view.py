@@ -94,7 +94,8 @@ def _signatures(catalog: dict[str, dict], extensions: frozenset[str]) -> dict[st
 
 
 def _eligible(ctx: ExecutionContext) -> bool:
-    client = ctx.mind.models.llm
+    from agent.mind.model_route import execution_client
+    client = execution_client(ctx.mind.models)
     cfg = getattr(client, "config", None)
     if (getattr(cfg, "api_type", None) != API_TYPE_OPENAI or (ctx.options or {}).get("_model_id")
             or not ctx.current_scope or not is_prompt_cache_enabled()

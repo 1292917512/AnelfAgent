@@ -159,11 +159,24 @@ def wire_runtime(
     from agent.storage.conversation_fold import conversation_folder
 
     async def prewarm(scope_type: str, scope_id: str) -> None:
-        models_summary, direct_vision = model_context(mind.models.llm, mind.models.llm_manager)
+        from agent.llm.providers import ProviderError
+        from agent.mind.model_route import execution_client, runtime_router
+
+        router = runtime_router(mind.models)
+        try:
+            client = execution_client(mind.models, purpose="reply")
+            if router:
+                from agent.llm.llm_client import LLMClient
+                from agent.llm.model_router import Requirements
+                if isinstance(client, LLMClient):
+                    router.require(client, Requirements(), "internal", fallback=False)
+        except ProviderError:
+            return
+        models_summary, direct_vision = model_context(client, mind.models.llm_manager)
         await prewarm_scope_cache(
             scope_type, scope_id, context=mind.context, char=mind.char,
             models_summary=models_summary, direct_vision=direct_vision,
-            retriever=mind.retriever, conversation_data=mind.conversation_data, client=mind.models.llm,
+            retriever=mind.retriever, conversation_data=mind.conversation_data, client=client,
             get_tools=mind.tool_assembly.get_active_tool_schemas,
             timeout=mind.config.llm_timeout * 20,
         )

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Mapping
 from typing import Optional
 
 # 服务端 Retry-After 的采信上限（秒）：超过视为本轮放弃当前候选转回退链，
@@ -46,7 +47,11 @@ def parse_retry_after(exception: BaseException) -> Optional[float]:
     ``Retry-After-Ms``。无法解析（无头/垃圾值/负值）返回 None，调用方
     回退本地指数退避。
     """
-    headers = getattr(exception, "headers", None)
+    return retry_after_headers(getattr(exception, "headers", None))
+
+
+def retry_after_headers(headers: Mapping[str, str] | None) -> Optional[float]:
+    """原生 HTTP 流与 SDK 异常共用同一套等待时间解析。"""
     if not headers:
         return None
     for name in _RETRY_HEADER_NAMES:

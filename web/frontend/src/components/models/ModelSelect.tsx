@@ -11,6 +11,7 @@ import type { ModelPriorityItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { QueryError } from "@/components/common/AsyncState";
 import { Button } from "@/components/ui/Button";
+import { Availability, canSelect } from "./Availability";
 
 export function usePriorities() {
   return useQuery(modelPrioritiesQuery());
@@ -26,7 +27,7 @@ export function useModelPin() {
       const rest = (priorities[modelType] ?? []).filter((item) => item.id !== modelId).map((item) => item.id);
       await modelsApi.setPriority(modelType, [modelId, ...rest]);
     },
-    onSuccess: refresh,
+    onSettled: refresh,
   });
 }
 
@@ -41,6 +42,10 @@ function CapabilityIcons({ item }: { item: ModelPriorityItem }) {
 
 export interface ModelSelectProps extends Pick<AriaAttributes, "aria-invalid" | "aria-describedby"> {
   modelType?: string;
+  accepts?: (item: ModelPriorityItem) => boolean;
+  inheritedId?: string;
+  emptyLabel?: string;
+  hint?: string;
   value?: string;
   onChange?: (modelId: string) => void;
   allowEmpty?: boolean;
@@ -60,7 +65,7 @@ const DEFAULT_OPTION = JSON.stringify(["default"]);
 /** Searchable model picker with explicit unavailable values and a separate default-model action. */
 export function ModelSelect({
   modelType = "chat", value, onChange, allowEmpty = false, allowPin = true, compact = false,
-  placeholder, showDefaultWhenEmpty = true, className, disabled = false, id, label, ...fieldAria
+  placeholder, showDefaultWhenEmpty = true, className, disabled = false, id, label, accepts, inheritedId, emptyLabel, hint, ...fieldAria
 }: ModelSelectProps) {
   const { t } = useTranslation("models");
   const { t: tc } = useTranslation("common");
@@ -69,11 +74,13 @@ export function ModelSelect({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const query = usePriorities();
   const pin = useModelPin();
-  const items = (query.data?.[modelType] ?? []).filter((item) => item.enabled !== false);
+  const items = (query.data?.[modelType] ?? []).filter(item => item.enabled !== false && (!accepts || accepts(item)));
   const defaultItem = items.find((item) => item.is_default) ?? items[0];
-  const selected = value ? items.find((item) => item.id === value) : !allowEmpty && showDefaultWhenEmpty ? defaultItem : undefined;
+  const current = value || inheritedId;
+  const selected = current ? items.find(item => item.id === current) : !allowEmpty && showDefaultWhenEmpty ? defaultItem : undefined;
   const unavailable = !!value && !!query.data && !items.some((item) => item.id === value);
-  const display = value || selected?.id || (allowEmpty ? t("followDefault") : placeholder ?? t("selectModel"));
+  const follow = emptyLabel ?? t("followDefault");
+  const display = value || selected?.id || (allowEmpty ? follow : placeholder ?? t("selectModel"));
   const focused = items.find((item) => optionValue(item.id) === highlighted);
   const focusedDefault = focused && (modelType === "chat" ? focused.is_default : focused.id === items[0]?.id);
   const select = (modelId: string) => {
@@ -90,9 +97,10 @@ export function ModelSelect({
         className={cn("form-control flex items-center gap-2 bg-elevated hover:bg-hover",
           unavailable ? "border-warn/60" : "border-border hover:border-border-strong",
           compact ? "h-8 max-w-52 px-2.5 text-xs" : "h-9 w-full px-3", className)}>
+        {value && hint && <Pin size={12} className="shrink-0 text-accent" aria-label={t("sessionOnly")} />}
         <span className="truncate" title={display}>{display}</span>
         {unavailable ? <TriangleAlert size={13} className="shrink-0 text-warn" aria-label={t("unavailableModel")} />
-          : selected && <CapabilityIcons item={selected} />}
+          : selected && (canSelect(selected) ? <CapabilityIcons item={selected} /> : <Availability item={selected} />)}
         <ChevronsUpDown size={13} className="ml-auto shrink-0 text-muted" />
       </button>
     </Popover.Trigger>
@@ -111,31 +119,38 @@ export function ModelSelect({
               className="h-11 min-w-0 flex-1 bg-transparent text-sm outline-none" />
           </div>
           {!onChange && modelType === "chat" && <p className="px-3 py-2 text-xs text-muted">{t("globalChatModelHint")}</p>}
+          {hint && <p className="px-3 py-2 text-xs leading-relaxed text-muted">{hint}</p>}
+          {selected?.account && <a className="block px-3 pb-2 text-xs text-accent underline" href={selected.account.usage_url}
+            target="_blank" rel="noreferrer">{t("accountUsageLink", { title: selected.account.title })}</a>}
+          {selected?.availability === "paused" && <p className="px-3 pb-2 text-xs text-warn">{t("account.paused")}</p>}
           {unavailable && <p className="px-3 py-2 text-xs text-warn">{t("unavailableHint", { model: value })}</p>}
           {query.error && <div className="p-2"><QueryError compact error={query.error} retry={() => void query.refetch()} /></div>}
           {query.isPending && <p role="status" className="p-4 text-sm text-muted">{tc("loading")}</p>}
           <Command.List aria-label={t("selectModel")} className="max-h-72 min-h-0 overflow-y-auto overscroll-contain p-1.5">
             {!query.isPending && !query.error && <Command.Empty className="px-3 py-6 text-center text-xs text-muted">{t("noMatchingModels")}</Command.Empty>}
-            {allowEmpty && <Command.Item value={DEFAULT_OPTION} keywords={[t("followDefault")]} onSelect={() => select("")}
+            {allowEmpty && <Command.Item value={DEFAULT_OPTION} keywords={[follow]} onSelect={() => select("")}
+              aria-label={follow} aria-description={inheritedId}
               className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-sm data-[selected=true]:bg-hover">
-              <Check size={14} className={!value ? "text-accent" : "opacity-0"} />{t("followDefault")}
+              <Check size={14} className={!value ? "text-accent" : "opacity-0"} />{follow}
+              {inheritedId && <span className="ml-auto max-w-40 truncate text-xs text-muted">{inheritedId}</span>}
             </Command.Item>}
             {items.map((item, index) => <Command.Item key={item.id} value={optionValue(item.id)}
-              disabled={pin.isPending || (!onChange && modelType === "chat" && item.supports_tools === false)} keywords={[item.id, item.model, item.provider_name]}
+              disabled={pin.isPending || !canSelect(item) || (!onChange && modelType === "chat" && item.supports_tools === false)}
+              keywords={[item.id, item.model, item.provider_name || item.provider_id].filter(Boolean)}
               onSelect={() => select(item.id)}
               className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2.5 data-[selected=true]:bg-accent-subtle data-[disabled=true]:opacity-50">
-              <Check size={14} className={selected?.id === item.id ? "shrink-0 text-accent" : "shrink-0 opacity-0"} />
+              <Check size={14} className={(allowEmpty ? value : selected?.id) === item.id ? "shrink-0 text-accent" : "shrink-0 opacity-0"} />
               <span className="min-w-0 flex-1">
                 <span className="block break-words text-sm font-medium">{item.id}</span>
-                <span className="mt-0.5 block truncate text-[11px] text-muted">{item.provider_name}</span>
+                <span className="mt-0.5 block truncate text-[11px] text-muted">{item.provider_name || item.provider_id}</span>
               </span>
-              <CapabilityIcons item={item} />
+              {canSelect(item) ? <CapabilityIcons item={item} /> : <Availability item={item} />}
               {(modelType === "chat" ? item.is_default : index === 0) && <Pin size={12} className="shrink-0 text-warn" aria-label={t("defaultModel")} />}
             </Command.Item>)}
           </Command.List>
         </Command>
         {allowPin && focused && <div className="shrink-0 border-t border-border p-2">
-          <Button className="w-full" size="sm" loading={pin.isPending} disabled={!!focusedDefault || (modelType === "chat" && focused.supports_tools === false)}
+          <Button className="w-full" size="sm" loading={pin.isPending} disabled={!canSelect(focused) || !!focusedDefault || (modelType === "chat" && focused.supports_tools === false)}
             title={focused.id} onClick={() => pin.mutate({ modelType, modelId: focused.id })}>
             <Pin size={13} /><span className="truncate">{t(focusedDefault ? "alreadyDefault" : "pinSelected", { model: focused.id })}</span>
           </Button>

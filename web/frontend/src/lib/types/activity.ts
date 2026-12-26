@@ -1,4 +1,5 @@
 import type { ChatStreamingDiff } from "./chat";
+import type { ModelRoute } from "./routing";
 import type { DispatchedEffort } from "./config";
 import type { SkillMCPStatus } from "./workspace";
 import type { HookExecution } from "./hooks";
@@ -48,7 +49,7 @@ export type ActivityEntry =
   | EntryBase & { kind: "delegation"; goal: string; agent: string; status: string; run_id?: string; result?: string; duration_ms?: number; background: boolean }
   | EntryBase & { kind: "background"; task_kind: string; description: string; status: "running" | "done" | "error" | "interrupted"; result?: string; duration_ms?: number }
   | EntryBase & { kind: "plan"; goal: string; status: string; files?: string; risks?: string; steps: { content: string; status: string; note: string }[] }
-  | EntryBase & { kind: "model"; name: string; reasoning_effort?: DispatchedEffort; purpose?: string; call_id?: string; status: string; duration_ms?: number; ttft_ms?: number | null; error?: string; usage?: ModelUsage }
+  | EntryBase & { kind: "model"; name: string; route?: ModelRoute; reasoning_effort?: DispatchedEffort; purpose?: string; call_id?: string; status: string; duration_ms?: number; ttft_ms?: number | null; error?: string; usage?: ModelUsage }
   | EntryBase & ChatStreamingDiff & { kind: "file" };
 
 export interface ActivityLimit { kind: "iterations"; value: number; config_keys: string[] }

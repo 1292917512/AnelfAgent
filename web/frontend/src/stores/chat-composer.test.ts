@@ -109,3 +109,18 @@ it("preserves an unconfirmed submission and reconciles its existing client id wi
   expect(useChatStore.getState().buckets.A?.messages).toEqual([expect.objectContaining({ id: 12, cid: message?.cid, delivery: "submitted" })]);
   expect(chatApi.send).toHaveBeenCalledOnce();
 });
+
+
+it("holds independent speed and effort preferences for each chat and model", () => {
+  const store = useChatStore.getState();
+  store.setReplySpeed("A", "one", "fast");
+  store.setReplySpeed("B", "one", "standard");
+  store.setReplySpeed("A", "two", "ultrafast");
+  store.setReplyEffort("A", "one", "low");
+  store.setReplySpeed("A", "one", undefined);
+  const buckets = useChatStore.getState().buckets;
+  expect(buckets.A?.replySpeeds?.one).toBeUndefined();
+  expect(buckets.A?.replySpeeds?.two).toBe("ultrafast");
+  expect(buckets.A?.replyEfforts?.one).toBe("low");
+  expect(buckets.B?.replySpeeds?.one).toBe("standard");
+});

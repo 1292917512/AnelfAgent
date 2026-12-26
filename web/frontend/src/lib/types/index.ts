@@ -6,6 +6,7 @@
 export * from "./json";
 export * from "./network";
 export * from "./models";
+export * from "./routing";
 export * from "./memory";
 export * from "./mcp";
 export * from "./channels";

@@ -3,6 +3,8 @@ export type StreamStatus = "stopped" | "connecting" | "connected" | "reconnectin
 import type { DelegationRuntimeProgress, PlanStepStatus } from "./plan";
 import type { JsonObject } from "./json";
 import type { DispatchedEffort, ReasoningEffort } from "./config";
+import type { ModelRoute } from "./routing";
+import type { ReplySpeed } from "./models";
 
 export interface ChatExtension {
   type: string;
@@ -110,10 +112,15 @@ export interface ChatStreamingDiff {
 
 export interface ReplyPreference {
   model_id: string;
-  effort: ReasoningEffort | "model";
+  speed?: ReplySpeed;
+  speed_scope?: string;
+  effort: ReasoningEffort | "model" | "session_auto" | "inherit";
+  use_model?: boolean;
 }
 
 export interface ChatBucket {
+  replyModel?: string;
+  replySpeeds?: Record<string, ReplySpeed | undefined>;
   replyEfforts?: Record<string, ReplyPreference["effort"] | undefined>;
   interruptPending?: boolean;
   contextUsage?: ContextUsage;
@@ -170,6 +177,7 @@ export interface ContextUsage {
   /** 本轮 prompt 缓存命中率 0~1 */
   cache_hit_rate?: number;
   reasoning_effort?: DispatchedEffort | null;
+  route?: ModelRoute;
 }
 
 /** ui_command SSE 事件 payload（工作台交互指令） */

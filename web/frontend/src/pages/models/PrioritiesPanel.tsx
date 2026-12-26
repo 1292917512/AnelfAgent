@@ -1,14 +1,14 @@
-import { useState, useCallback, useMemo } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { modelsApi } from "@/lib/api";
+import { Availability, canSelect } from "@/components/models/Availability";
+import { usePriorityEditor } from "./usePriorityEditor";
 import { configMetaQuery } from "@/lib/config-queries";
 import { QueryError } from "@/components/common/AsyncState";
 import { FallbackPolicyRow } from "./FallbackPolicyRow";
 import { cn } from "@/lib/utils";
 import { Switch } from "@/components/ui";
 import type { ModelPriorityItem } from "@/lib/types";
-import { useModelPin, usePriorities } from "@/components/models/ModelSelect";
 import {
   Star, Eye, Wrench, Server, Brain, ChevronsUp, GripVertical, Layers, Pin,
 } from "lucide-react";
@@ -19,10 +19,8 @@ import {
   PointerSensor,
   useSensor,
   useSensors,
-  type DragEndEvent,
 } from "@dnd-kit/core";
 import {
-  arrayMove,
   SortableContext,
   sortableKeyboardCoordinates,
   useSortable,
@@ -34,18 +32,19 @@ import { CSS } from "@dnd-kit/utilities";
 type PriorityItem = ModelPriorityItem;
 
 function SortableItem({
-  item, index, activeType, onPin, onToggleEnabled,
+  item, index, activeType, busy, onPin, onToggleEnabled,
 }: {
   item: PriorityItem;
   index: number;
+  busy: boolean;
   activeType: string;
   onPin: (id: string) => void;
   onToggleEnabled: (id: string, enabled: boolean) => void;
 }) {
   const { t } = useTranslation(["models"]);
   const {
-    attributes, listeners, setNodeRef, transform, transition, isDragging,
-  } = useSortable({ id: item.id });
+    attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging,
+  } = useSortable({ id: item.id, disabled: busy });
 
   // chat 类型以 is_default 为置顶标记，其他类型以首位为置顶标记
   const isTop = activeType === "chat" ? !!item.is_default : index === 0;
@@ -66,7 +65,7 @@ function SortableItem({
         item.enabled === false && "opacity-60",
       )}>
       <div className="flex items-center gap-2 md:gap-3 min-w-0">
-        <button {...attributes} {...listeners}
+        <button type="button" ref={setActivatorNodeRef} {...attributes} {...listeners} disabled={busy} aria-label={t("priorityDrag", { name: item.id })}
           className="p-1 cursor-grab active:cursor-grabbing text-muted hover:text-foreground touch-none shrink-0">
           <GripVertical size={16} />
         </button>
@@ -74,12 +73,13 @@ function SortableItem({
           {index + 1}
         </span>
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {isTop && (activeType === "chat"
               ? <Star size={14} className="text-warn fill-warn shrink-0" />
               : <Pin size={13} className="text-warn fill-warn shrink-0" />)}
             <span className="font-medium text-heading truncate">{item.id}</span>
-            {item.enabled === false && (
+            <Availability item={item} />
+            {(item.model_enabled ?? item.enabled) === false && (
               <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-secondary text-muted border border-border shrink-0">
                 {t("disabled")}
               </span>
@@ -130,13 +130,16 @@ function SortableItem({
       <div className="flex items-center gap-2 shrink-0">
         <span title={t("enableHint")} className="flex items-center gap-1.5">
           <Switch
-            checked={item.enabled !== false}
+            label={t("account.model", { name: item.id })}
+            disabled={busy || (item.provider_enabled ?? item.account_enabled) === false}
+            checked={item.model_enabled ?? (item.enabled !== false)}
             onChange={(v) => onToggleEnabled(item.id, v)}
           />
         </span>
         {!isTop && (
-          <button onClick={() => onPin(item.id)}
-            className="p-1.5 rounded text-muted hover:text-warn transition-colors"
+          <button type="button" onClick={() => onPin(item.id)} aria-label={t("pinSelected", { model: item.id })}
+            disabled={busy || !canSelect(item) || item.enabled === false || (activeType === "chat" && !item.supports_tools)}
+            className="p-1.5 rounded text-muted hover:text-warn transition-colors disabled:opacity-40"
             title={t("pinToTop")}>
             <ChevronsUp size={14} />
           </button>
@@ -148,42 +151,15 @@ function SortableItem({
 
 export function PrioritiesPanel() {
   const { t } = useTranslation(["models", "common"]);
-  const qc = useQueryClient();
   const [activeType, setActiveType] = useState("chat");
 
-  const { data: priorities = {} } = usePriorities();
+  const editor = usePriorityEditor(activeType);
+  const { priorities, currentItems, handleDragEnd } = editor;
   const policyQuery = useQuery({
     ...configMetaQuery,
     select: (data) => data.groups.find((group) => group.group === "models/fallback")?.items ?? [],
   });
   const policy = policyQuery.data?.find((item) => item.tag === activeType);
-
-  const pinMut = useModelPin();
-
-  const setPriorityMut = useMutation({
-    mutationFn: ({ modelType, modelIds }: { modelType: string; modelIds: string[] }) =>
-      modelsApi.setPriority(modelType, modelIds),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["priorities"] }),
-  });
-
-  const enabledMut = useMutation({
-    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
-      modelsApi.update(id, { enabled }),
-    onSettled: () => qc.invalidateQueries({ queryKey: ["priorities"] }),
-  });
-
-  // 乐观更新开关态，服务端落盘后 invalidate 对齐
-  const toggleEnabled = useCallback((id: string, enabled: boolean) => {
-    qc.setQueryData<Record<string, PriorityItem[]>>(["priorities"], old => {
-      if (!old) return old;
-      const next: Record<string, PriorityItem[]> = {};
-      for (const [k, list] of Object.entries(old)) {
-        next[k] = list.map(it => (it.id === id ? { ...it, enabled } : it));
-      }
-      return next;
-    });
-    enabledMut.mutate({ id, enabled });
-  }, [qc, enabledMut]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -194,27 +170,6 @@ export function PrioritiesPanel() {
     ...Object.keys(priorities).filter((type) => priorities[type]?.length),
     ...(policyQuery.data ?? []).flatMap((item) => item.tag ? [item.tag] : []),
   ])];
-  const currentItems = useMemo(() => priorities[activeType] ?? [], [priorities, activeType]);
-
-  const handleDragEnd = useCallback((event: DragEndEvent) => {
-    const { active, over } = event;
-    if (!over || active.id === over.id) return;
-
-    const oldIndex = currentItems.findIndex(item => item.id === active.id);
-    const newIndex = currentItems.findIndex(item => item.id === over.id);
-    if (oldIndex === -1 || newIndex === -1) return;
-
-    const reordered = arrayMove(currentItems, oldIndex, newIndex);
-    qc.setQueryData<Record<string, PriorityItem[]>>(["priorities"], old => {
-      if (!old) return old;
-      return { ...old, [activeType]: reordered };
-    });
-
-    setPriorityMut.mutate({
-      modelType: activeType,
-      modelIds: reordered.map(item => item.id),
-    });
-  }, [currentItems, activeType, qc, setPriorityMut]);
 
   return (
     <div className="space-y-4">
@@ -235,6 +190,7 @@ export function PrioritiesPanel() {
         {availableTypes.length === 0 && <p className="text-sm text-muted py-2">{t("noConfiguredModels")}</p>}
       </div>
 
+      {editor.error && <QueryError compact error={editor.error} retry={editor.retry} />}
       {policyQuery.isError && <QueryError compact error={policyQuery.error} retry={() => void policyQuery.refetch()} />}
       {policy && <FallbackPolicyRow key={policy.key} item={policy} />}
 
@@ -247,8 +203,9 @@ export function PrioritiesPanel() {
                 item={item}
                 index={idx}
                 activeType={activeType}
-                onPin={(id) => pinMut.mutate({ modelType: activeType, modelId: id })}
-                onToggleEnabled={toggleEnabled}
+                busy={editor.busy}
+                onPin={editor.onPin}
+                onToggleEnabled={editor.toggleEnabled}
               />
             ))}
             {currentItems.length === 0 && availableTypes.length > 0 && (

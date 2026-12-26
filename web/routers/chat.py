@@ -19,6 +19,7 @@ from services.chat import UPLOAD_DIR as _UPLOAD_DIR
 from services.chat import (
     MemoryMode,
     ReplyPreference,
+    ReplyPreferencePatch,
     RequestConflict,
     clean_message_for_display,
     normalize_web_scope_id,
@@ -103,19 +104,21 @@ async def post_ui_state(req: UiStateRequest) -> Dict[str, str]:
     return {"status": "ok"}
 
 
-class ReplyReasoningRequest(BaseModel):
+class ReplySettingsRequest(ReplyPreferencePatch):
     chat_id: str = Field(min_length=1)
     model_id: str = Field(min_length=1, max_length=512)
-    effort: str | None
 
 
 @router.put("/reply-reasoning")
-async def update_reply_reasoning(req: ReplyReasoningRequest) -> Dict[str, bool]:
+@router.patch("/reply-preference")
+async def update_reply_preference(req: ReplySettingsRequest) -> Dict[str, bool]:
     """更新工作区会话的进行中回复，不修改模型配置或历史。"""
+    if not req.model_fields_set.intersection({"effort", "speed"}):
+        raise HTTPException(422, "请指定要更新的回复偏好")
     try:
-        _chat_svc.update_reply_reasoning(req.chat_id, req.model_id, req.effort)
+        _chat_svc.update_reply_preference(req.chat_id, req.model_id, req)
     except ValueError as exc:
-        raise HTTPException(400, "无效的会话思考档位") from exc
+        raise HTTPException(400, "无效的会话回复偏好") from exc
     except RuntimeError as exc:
         raise HTTPException(503, "对话服务尚未就绪") from exc
     return {"ok": True}

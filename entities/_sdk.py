@@ -116,6 +116,7 @@ __registration_bridge__ = True
 if TYPE_CHECKING:
     from agent.llm.llm_client import LLMClient as LLMClient
     from agent.llm.llm_manager import LLMManager as LLMManager
+    from agent.llm.provider_control import ProviderControl
     from agent.mind.background.tasks import BackgroundTaskRegistry
     from agent.mind.think_session import ContextUsage
 
@@ -185,6 +186,9 @@ __all__ = [
     "set_default_model", "get_active_llm_client", "get_llm_client_class",
     "get_llm_manager", "dashscope_realtime_key", "save_config_value",
     "get_session_llm_params", "canonical_efforts", "valid_api_types",
+    "get_provider_control", "control_active_reply",
+    "model_fallbacks", "set_model_fallback_enabled",
+    "editable_model_settings", "apply_model_settings",
     "activate_tool_group_now", "notify_tool_set_changed",
     "call_mcp_server_tool",
     "tool_error", "error_from_exception", "ErrorCause", "coerce_bool_arg",
@@ -901,6 +905,45 @@ def get_session_llm_params() -> Dict[str, Any]:
     """获取会话级临时 LLM 参数覆盖（可变 dict，直接读写；重启失效）。"""
     from agent.runtime.singleton import require_runtime
     return require_runtime().mind.model_invoker.session_params
+
+
+def get_provider_control() -> ProviderControl:
+    """与 Web 服务共享供应商控制层，实体无需持有令牌。"""
+    from agent.llm.provider_control import ProviderControl
+    return ProviderControl(get_llm_manager())
+
+
+def editable_model_settings(client: LLMClient) -> dict[str, Any]:
+    """模型配置的脱敏工具视图。"""
+    from agent.llm.model_settings import editable_settings
+    return editable_settings(client.config)
+
+
+def apply_model_settings(model_id: str, changes: dict[str, Any], revision: str) -> str:
+    """共用模型编辑校验和原子版本写入。"""
+    from agent.llm.model_settings import validated_changes
+    return get_llm_manager().update_model_with_revision(model_id, expected_revision=revision, **validated_changes(changes))
+
+
+def model_fallbacks() -> dict[str, bool]:
+    """按能力查询自动切换策略。"""
+    from agent.llm.fallback import fallback_settings
+    return fallback_settings()
+
+
+def set_model_fallback_enabled(model_type: str, enabled: bool) -> None:
+    """复用主机配置入口调整自动切换策略。"""
+    from agent.llm.fallback import set_fallback
+    set_fallback(model_type, enabled)
+
+
+def control_active_reply(
+    model_id: str = "", effort: str = "", speed: str = "", follow_routing: bool = False,
+) -> dict[str, Any]:
+    """只允许影响发起工具的回复，不能通过传入其他会话 ID 越界。"""
+    from agent.runtime.singleton import require_runtime
+    mind = require_runtime().mind
+    return mind.reply_reasoning.control(get_current_scope(), mind.models, model_id, effort, speed, follow_routing)
 
 
 def canonical_efforts() -> List[str]:

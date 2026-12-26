@@ -42,7 +42,7 @@ from core.event_bus import (
 from core.hooks import EVENT_HOOK_EXECUTION
 from core.realtime_hub import publish
 from core.sanitizer import sanitize_text
-from core.stream_events import EVENT_ASSISTANT_DELTA, EVENT_FILE_DIFF
+from core.stream_events import EVENT_ASSISTANT_DELTA, EVENT_FILE_DIFF, public_model_route
 from services.activity_entries import ActivityEntries
 from services.activity_presentation import (
     presentation_label,
@@ -419,6 +419,7 @@ class WorkspaceActivityService:
                 model["name"] = str(payload["model"])
             if payload.get("reasoning_effort") is not None:
                 model["reasoning_effort"] = payload["reasoning_effort"]
+            model.update(public_model_route(payload.get("route")))
             status = {"cancelled": "interrupted", "failed": "error", "completed": "done"}[model_step_status(payload)]
             model.update(status=status,
                          error=sanitize_text(str(payload.get("error", "")))[:MAX_TEXT],

@@ -34,7 +34,9 @@ from agent.llm.model_execution import (
     select_candidates,
     validate_timeout,
 )
+from agent.llm.model_router import Requirements
 from agent.llm.music_adapters import MusicResult
+from agent.llm.routing_policy import route_purpose
 from agent.llm.types import ChatResult, ImageContent, VideoContent
 
 __all__ = [
@@ -84,8 +86,11 @@ class ModelAPI:
             accepts=lambda client: (not tools or client.config.supports_tools)
             and (not needs_vision or client.config.supports_vision),
         )
+        primary = candidates[0] if model_id else manager.router.preferred(
+            route_purpose(purpose), candidates[0], Requirements(kind, bool(tools), needs_vision),
+        )
         return await manager.chat_with_fallback(
-            messages, client=candidates[0], options=options, tools=tools,
+            messages, client=primary, options=options, tools=tools,
             tool_choice=tool_choice, max_retries=max_retries, timeout=timeout,
             purpose=purpose, stream=stream, model_type=kind, allow_fallback=not model_id,
         )

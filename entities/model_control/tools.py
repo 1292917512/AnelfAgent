@@ -3,7 +3,7 @@
 AI 通过这些工具可以自主完成：
 - 查看所有可用模型及其能力（含运行时学习到的端点限制）
 - 热切换当前思考模型（立即生效，同时持久化）
-- 临时调整当前会话的模型参数（temperature、max_tokens）
+- 临时调整本次回复的模型、思考和速度，管理供应商授权、用量回退与实际调用记录
 - 持久化修复模型配置（update_model_config，固化端点行为问题的修复）
 - 新增/修改/删除供应商（add_provider/update_provider/remove_provider，连接与密钥信息）
 - 注册/删除模型（add_model/remove_model，注册后即可被 switch_model/delegate_task 选用）
@@ -37,7 +37,9 @@ if TYPE_CHECKING:
 
     from entities._sdk import LLMManager
 
-entity("model_control", "模型控制 - 切换模型、调整参数、管理优先级")
+entity("model_control", "模型控制 - 供应商授权、切换模型、思考速度、用途与回退")
+
+from entities.model_control import controls as _controls  # noqa: E402,F401
 
 # Ollama 工具仅在本地检测到 ollama 命令时才注册，避免无用工具占用资源
 _OLLAMA_AVAILABLE = shutil.which("ollama") is not None
@@ -51,7 +53,7 @@ if _OLLAMA_AVAILABLE:
 
 
 @tool(name="list_models", concurrency_safe=True, group="model_control", tags=["core"],
-      description="列出模型、供应商与优先级；指定 model_name 读取该模型的可更新配置（含超时、类型和扩展参数）")
+      description="列出模型、供应商、授权与可用状态，指定 model_name 读取可修改项、思考和加速档位")
 def list_models(model_name: str = "") -> str:
     """查看模型摘要或指定模型的配置；供应商密钥不返回明文。
 
@@ -62,6 +64,8 @@ def list_models(model_name: str = "") -> str:
         from entities._sdk import get_llm_manager
         manager = get_llm_manager()
 
+        from entities._sdk import editable_model_settings, get_provider_control
+        control = get_provider_control()
         if model_name:
             client = manager.get_client(model_name)
             if client is None:
@@ -69,11 +73,15 @@ def list_models(model_name: str = "") -> str:
             cfg = client.config
             return sanitize_text(json.dumps({
                 "model_id": cfg.name, "provider_id": cfg.provider_id,
+                "provider": control.summary(cfg.provider_id),
+                **client.reply_capabilities(), **control.availability(client),
                 "base_url": cfg.base_url, "api_type": cfg.api_type,
                 "media_protocol": cfg.effective_media_protocol, "proxy_mode": cfg.proxy_mode,
-                "config": {field: getattr(cfg, field) for field in _UPDATABLE_FIELDS},
+                "config": editable_model_settings(client),
                 "update_tool": "update_model_config",
-                "structured_values": "model_types 使用 JSON 数组，extra_body 使用 JSON 对象字符串；整体替换，先读取再修改",
+                "patch_tool": "patch_model_config",
+                "single_field_updates": list(_UPDATABLE_FIELDS),
+                "structured_values": "model_types/speed_modes/builtin_tools 用 JSON 数组，extra_body/thinking 用对象，整体替换",
             }, ensure_ascii=False))
 
         summary = manager.get_models_summary()
@@ -96,6 +104,8 @@ def list_models(model_name: str = "") -> str:
                     "proxy_mode": p.get("proxy_mode", "system"),
                     "api_key": mask_secret(str(p.get("api_key", ""))),
                     "model_count": p.get("model_count", 0),
+                    "model_order": manager.provider_model_ids(p["id"]),
+                    **control.summary(p["id"]),
                 }
                 for p in manager.list_providers()
             ],
@@ -105,7 +115,7 @@ def list_models(model_name: str = "") -> str:
         if issues:
             result["runtime_issues"] = issues
             result["hint"] = "runtime_issues 为运行时临时自适应（重启失效），可用 update_model_config 固化修复"
-        return json.dumps(result, ensure_ascii=False)
+        return sanitize_text(json.dumps(result, ensure_ascii=False))
     except Exception as e:
         return error_from_exception(e, action="列出模型")
 
@@ -124,9 +134,9 @@ def _collect_runtime_issues(manager: "LLMManager") -> dict:
 
 
 @tool(name="switch_model", group="model_control", tags=["core"],
-      description="热切换当前使用的思考模型，立即生效并持久化配置")
+      description="修改全局默认模型并持久化。用途和会话固定优先，仅本次切换请用 set_reply_preference")
 def switch_model(model_name: str) -> str:
-    """热切换当前使用的对话模型（立即对后续所有 LLM 调用生效，同时持久化配置）。
+    """热切换默认对话模型，保留已指定的用途和会话模型。
 
     Args:
         model_name: 要切换到的模型名称（通过 list_models 查看可用名称）
@@ -137,12 +147,12 @@ def switch_model(model_name: str) -> str:
         if ok:
             return json.dumps({
                 "ok": True,
-                "message": f"已切换到模型 {model_name}，立即生效",
+                "message": f"默认模型已切换为 {model_name}，显式用途和会话选择优先",
                 "current_model": model_name,
             }, ensure_ascii=False)
         return json.dumps({
             "ok": False,
-            "message": f"切换失败：模型 '{model_name}' 不存在或不支持工具调用，请用 list_models 查看可用列表",
+            "message": f"切换失败：模型 '{model_name}' 不存在、未启用或不支持工具调用，请用 list_models 查看可用列表",
         }, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action=f"切换模型 '{model_name}'")
@@ -154,6 +164,7 @@ def get_current_model() -> str:
     """查看当前使用的模型详情，包括名称、底层模型、温度、超时配置和会话临时参数。"""
     try:
         from entities._sdk import (
+            control_active_reply,
             get_active_llm_client,
             get_llm_client_class,
             get_llm_manager,
@@ -165,6 +176,7 @@ def get_current_model() -> str:
 
         info: dict = {
             "current_model_name": manager.default_name,
+            "active_reply": control_active_reply(),
             # 会话级临时参数覆盖：由 set_session_params/clear_session_params 写入、
             # mind 构建 LLM 选项时读取
             "session_params": get_session_llm_params(),
@@ -172,9 +184,12 @@ def get_current_model() -> str:
 
         if isinstance(llm, get_llm_client_class()):
             cfg = llm.config
-            info["reasoning_levels"] = list(llm.reply_efforts.levels)
+            info.update(llm.reply_capabilities())
             info.update({
                 "model": cfg.model,
+                "provider_id": cfg.provider_id,
+                "reasoning_effort": cfg.reasoning_effort,
+                "reply_reasoning_auto": cfg.reply_reasoning_auto,
                 "temperature": cfg.temperature if cfg.temperature is not None else "auto（由模型默认决定）",
                 "max_tokens": cfg.max_tokens if cfg.max_tokens else "auto（由模型默认决定）",
                 "timeout": cfg.timeout,
@@ -263,6 +278,14 @@ _UPDATABLE_FIELDS = {
     "supports_video": bool,
     "supports_tools": bool,
     "reasoning_effort": str,
+    "reply_reasoning_auto": bool,
+    "reply_reasoning_auto_rounds": int,
+    "reply_speed": str,
+    "speed_fallback": bool,
+    "speed_modes": list,
+    "builtin_tools": list,
+    "thinking": dict,
+    "chat_protocol": str,
     "enabled": bool,
     "model": str,
     "model_types": list,
@@ -272,12 +295,8 @@ _UPDATABLE_FIELDS = {
 
 
 @tool(name="update_model_config", group="model_control", tags=["core"],
-      description="持久化修改指定模型的配置参数"
-                  "（timeout/max_tokens/context_window/supports_forced_tool_choice/supports_reasoning"
-                  "/supports_vision/supports_video/supports_tools/reasoning_effort/enabled/model/model_types/media_protocol_override/extra_body），"
-                  "用于固化端点行为与能力声明（如 list_models 中 runtime_issues 提示的问题）、"
-                  "停用/启用模型或修正底层模型名，重启后仍生效")
-def update_model_config(model_name: str, field: str, value: str) -> str:
+      description="持久化修改模型开关、能力、思考、速度、协议和内置工具。先用 list_models(model_name) 查看可改项与可用档位")
+def update_model_config(model_name: str, field: str, value: str, expected_revision: str = "") -> str:
     """持久化修改模型配置并写入配置文件，立即生效。
 
     Args:
@@ -285,10 +304,14 @@ def update_model_config(model_name: str, field: str, value: str) -> str:
         field: 配置字段，可选值: timeout（秒）、max_tokens、context_window、
             supports_forced_tool_choice / supports_reasoning / supports_vision /
             supports_video / supports_tools / enabled（布尔）、
-            reasoning_effort（low/medium/high 或空串清除）、model（底层模型名）、
+            reasoning_effort（reasoning_levels 内的值，空串清除）、reply_reasoning_auto（布尔）、
+            reply_reasoning_auto_rounds（轮数）、reply_speed（standard 或 speed_levels 内的值）、
+            speed_fallback（明确拒绝加速后允许一次标准重试）、speed_modes（仅已确认支持的自定义网关）、
+            builtin_tools（JSON 数组）、thinking（思考协约）、chat_protocol、model（底层模型名）、
             media_protocol_override（协议名、空串自动识别、null 继承供应商）、
             model_types（JSON 字符串数组）、extra_body（JSON 对象，媒体扩展参数默认值）
         value: 新值（按字段类型解析）；数组和对象整体替换，先用 list_models(model_name) 读取，{} 清空扩展参数
+        expected_revision: 建议传 list_models(model_name) 返回的 config_revision，版本冲突时重新读取。
     """
     try:
         from entities._sdk import get_llm_manager
@@ -307,18 +330,21 @@ def update_model_config(model_name: str, field: str, value: str) -> str:
         if parse_err:
             return tool_error(parse_err, cause=ErrorCause.PARAM, retryable=False, ok=False)
 
-        old_value = getattr(client.config, field)
-        if not manager.update_model(model_name, **{field: parsed}):
+        from entities._sdk import apply_model_settings, editable_model_settings
+        old_value = editable_model_settings(client)[field]
+        revision = apply_model_settings(model_name, {field: parsed}, expected_revision)
+        if not revision:
             return tool_error(f"更新模型 '{model_name}' 失败，配置写入未生效",
                               cause=ErrorCause.INTERNAL, retryable=False, ok=False)
 
         return sanitize_text(json.dumps({
             "ok": True,
-            "message": f"已持久化 {model_name}.{field}: {old_value} -> {parsed}，立即生效且重启后保留",
+            "message": f"已持久化 {model_name}.{field}，立即生效且重启后保留",
+            "config_revision": revision,
             "model": model_name,
             "field": field,
             "old": old_value,
-            "new": parsed,
+            "new": editable_model_settings(client)[field],
         }, ensure_ascii=False))
     except Exception as e:
         return error_from_exception(e, action=f"更新模型 '{model_name}' 配置")
@@ -443,6 +469,8 @@ def _provider_brief(manager: "LLMManager", pid: str) -> dict:
         return {}
     d = prov.to_dict()
     d["api_key"] = mask_secret(str(d.get("api_key", "")))
+    from entities._sdk import get_provider_control
+    d.update(get_provider_control().summary(pid))
     d["model_count"] = len(manager.get_provider_models(pid))
     return d
 
@@ -450,13 +478,13 @@ def _provider_brief(manager: "LLMManager", pid: str) -> dict:
 @tool(name="add_provider", group="model_control", tags=["core"], risk="CRITICAL",
       description="新增模型供应商（base_url/api_key/api_type 等连接信息），持久化并立即热生效。"
                   "api_key 支持 ${ENV_VAR} 引用语法（密钥外置到环境变量，配置文件只存引用）")
-def add_provider(provider_id: str, base_url: str, api_key: str = "", api_type: str = "openai",
+def add_provider(provider_id: str, base_url: str = "", api_key: str = "", api_type: str = "openai",
                  name: str = "", proxy_mode: ProxyMode = "system", media_protocol: str = "") -> str:
     """新增供应商并持久化，立即生效（无需重启）。
 
     Args:
         provider_id: 供应商 ID（唯一标识，如 prismml）
-        base_url: API 地址（如 https://api.openai.com/v1）
+        base_url: API 地址，官方账号供应商留空，api_key 也留空，创建后用 provider_action 登录
         api_key: API 密钥；支持 "${ENV_VAR}" 引用（推荐，避免明文落盘）；空 = 无密钥（本地服务）
         api_type: 接口协议类型（非法值会报错并列出可选值）
         name: 显示名（可选，默认同 provider_id）
@@ -489,7 +517,7 @@ def add_provider(provider_id: str, base_url: str, api_key: str = "", api_type: s
             "ok": True,
             "message": f"供应商 '{pid}' 已创建并立即生效",
             "provider": _provider_brief(manager, pid),
-            "next": f"用 add_model(provider_id='{pid}', ...) 注册模型后即可切换使用",
+            "next": "账号连接请用 provider_action 登录授权，再用 list_provider_models 查询目录并用 add_model 注册模型",
         }
         if warnings:
             result["warnings"] = warnings
@@ -502,7 +530,8 @@ def add_provider(provider_id: str, base_url: str, api_key: str = "", api_type: s
       description="修改供应商连接信息（换密钥/base_url/协议/代理等），空参数保持不变，"
                   "密钥与地址修改立即传播到该供应商下所有模型，持久化生效")
 def update_provider(provider_id: str, base_url: str = "", api_key: str = "", api_type: str = "",
-                    name: str = "", proxy_mode: ProxyMode | None = None, media_protocol: str = "") -> str:
+                    name: str = "", proxy_mode: ProxyMode | None = None, media_protocol: str = "",
+                    clear_api_key: bool = False) -> str:
     """修改供应商配置并持久化，立即生效。
 
     Args:
@@ -513,6 +542,7 @@ def update_provider(provider_id: str, base_url: str = "", api_key: str = "", api
         name: 新显示名（空 = 不变）
         proxy_mode: system 跟随全局规则 / direct 直连 / proxy 全局代理；省略不变
         media_protocol: 新媒体协议适配器名（空 = 不变）
+        clear_api_key: 显式清除原密钥。更换到不同源的地址需提供新密钥或清除旧密钥
     """
     try:
         from entities._sdk import get_llm_manager, valid_api_types
@@ -526,28 +556,27 @@ def update_provider(provider_id: str, base_url: str = "", api_key: str = "", api
             return tool_error(f"不支持的 api_type: {api_type!r}，可选值: {valid_api_types()}",
                               cause=ErrorCause.PARAM, retryable=False)
 
-        updates: dict[str, str] = {}
+        updates: dict[str, Any] = {}
         for field, value in (("base_url", base_url), ("api_type", api_type), ("name", name),
                              ("proxy_mode", proxy_mode), ("media_protocol", media_protocol)):
             if value:
                 updates[field] = value
 
-        changed: list[str] = []
         warnings: list[str] = []
         if api_key and not is_masked_secret(api_key):
             resolved_key, is_ref = _resolve_secret_input(api_key)
-            if is_ref:
-                # 两步写盘保留引用语法（同 add_provider）
-                manager.update_provider(pid, api_key=api_key.strip())
-                manager.update_provider(pid, api_key=resolved_key)
-                if not resolved_key:
-                    warnings.append(f"环境变量引用 {api_key.strip()} 当前未设置（展开为空）")
-            else:
-                updates["api_key"] = resolved_key
-            changed.append("api_key")
+            updates["api_key"] = api_key.strip() if is_ref else resolved_key
+            if is_ref and not resolved_key:
+                warnings.append(f"环境变量引用 {api_key.strip()} 当前未设置（展开为空）")
+        if clear_api_key:
+            updates["clear_api_key"] = True
+        changed = list(updates)
         if updates:
-            manager.update_provider(pid, **updates)
-            changed.extend(k for k in updates if k != "api_key")
+            try:
+                if not manager.update_provider(pid, **updates):
+                    return tool_error("供应商已不存在", cause=ErrorCause.STATE, retryable=False)
+            except ValueError as exc:
+                return tool_error(str(exc), cause=ErrorCause.PARAM, retryable=False)
 
         if not changed:
             return json.dumps({
@@ -606,7 +635,8 @@ def add_model(provider_id: str, model_id: str, model: str = "", model_types: str
               supports_video: bool = False, supports_reasoning: bool = False,
               reasoning_effort: str = "", temperature: float = -1.0, max_tokens: int = -1,
               timeout: float = -1.0, context_window: int = 0, chat_protocol: str = "",
-              enabled: bool = True, extra_body: dict[str, Any] | None = None) -> str:
+              enabled: bool = True, extra_body: dict[str, Any] | None = None,
+              thinking: dict[str, Any] | None = None, builtin_tools: list[str] | None = None) -> str:
     """注册新模型到指定供应商下并持久化，立即生效（无需重启）。
 
     Args:
@@ -625,7 +655,9 @@ def add_model(provider_id: str, model_id: str, model: str = "", model_types: str
         context_window: 上下文窗口 token 数（0 = 未知，按 litellm 模型表/默认推断）
         chat_protocol: 对话协议（chat_completions/responses/auto，空 = chat_completions）
         enabled: 是否启用（False = 注册但停用，不参与任何自动选择）
-        extra_body: 模型扩展参数默认值（JSON 对象）；图片调用 options 可逐项覆盖
+        extra_body: 模型扩展参数默认值（JSON 对象），图片调用 options 可逐项覆盖
+        thinking: 思考协约，按 list_provider_models 返回的 settings.thinking 原样填写。
+        builtin_tools: 供应商支持的内置工具名称列表。
     """
     try:
         from entities._sdk import canonical_efforts, get_llm_manager
@@ -668,6 +700,10 @@ def add_model(provider_id: str, model_id: str, model: str = "", model_types: str
             kwargs["context_window"] = context_window
         if chat_protocol:
             kwargs["chat_protocol"] = chat_protocol
+        if thinking is not None:
+            kwargs["thinking"] = thinking
+        if builtin_tools is not None:
+            kwargs["builtin_tools"] = builtin_tools
         if extra_body is not None:
             json.dumps(extra_body, allow_nan=False)
             kwargs["extra_body"] = extra_body
@@ -681,6 +717,7 @@ def add_model(provider_id: str, model_id: str, model: str = "", model_types: str
                               cause=ErrorCause.STATE, retryable=False)
 
         became_default = manager.default_name == mid
+        added_client = manager.get_client(mid)
         result: dict = {
             "ok": True,
             "message": f"模型 '{mid}' 已注册并立即生效",
@@ -688,8 +725,12 @@ def add_model(provider_id: str, model_id: str, model: str = "", model_types: str
             "provider_id": pid,
             "model": kwargs["model"],
             "model_types": kwargs["model_types"],
+            "enabled": bool(added_client and added_client.config.enabled),
+            "active": bool(added_client and added_client.config.active),
         }
-        if became_default:
+        if added_client and not added_client.config.enabled:
+            result["note"] = "模型当前停用，确认需要后用 update_model_config 开启 enabled，并检查供应商总开关"
+        elif became_default:
             result["note"] = "当前无默认对话模型，该模型已自动成为默认"
         return json.dumps(result, ensure_ascii=False)
     except Exception as e:

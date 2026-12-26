@@ -67,7 +67,7 @@ interface ChatState {
   loadEarlier: (chatId?: string) => Promise<void>;
   showLatest: () => void;
   holdHistory: () => void;
-  startSSE: (onIdle?: () => void) => void;
+  startSSE: (onIdle?: () => void, onModelsChanged?: () => void) => void;
   stopSSE: () => void;
   /** 断线重连后按游标逐批补齐当前会话的新增历史 */
   refreshAfterReconnect: (chatId?: string) => Promise<void>;
@@ -81,6 +81,8 @@ interface ChatState {
   setWorkspaceContextEnabled: (chatId: string, enabled: boolean) => void;
   setInputDraft: (chatId: string, text: string) => void;
   setReplyEffort: (chatId: string, modelId: string, effort?: ReplyPreference["effort"]) => void;
+  setReplySpeed: (chatId: string, modelKey: string, speed?: ReplyPreference["speed"]) => void;
+  setReplyModel: (chatId: string, modelId: string) => void;
   send: (text: string, userName: string, reasoning?: ReplyPreference) => Promise<boolean>;
   interrupt: () => Promise<void>;
   /** 加载该会话生效中的换向折叠段 */
@@ -190,6 +192,7 @@ export const useChatStore = create<ChatState>((set, get) => {
   }
 
   let onRuntimeIdle: (() => void) | undefined;
+  let onModelsChanged: (() => void) | undefined;
   const stream = new EventStream("/api/chat/stream", (source, isCurrent, recover, received) => {
     return attachChatSseHandlers(source, {
       updateBucket, getActiveChatId: () => get().activeChatId,
@@ -198,8 +201,12 @@ export const useChatStore = create<ChatState>((set, get) => {
       onActivityEnd: settleSubmission,
       onSubmissionFailed: (id, cid) => settleSubmission(id, cid, "failed"),
       onRuntimeIdle: () => onRuntimeIdle?.(),
+      onModelsChanged: () => onModelsChanged?.(),
     }, isCurrent, recover, received);
-  }, (_connected, streamStatus) => set({ streamStatus }), () => resync(), resync,
+  }, (_connected, streamStatus) => set({ streamStatus }), (reconnected) => {
+    resync();
+    if (reconnected) onModelsChanged?.();
+  }, () => { resync(); onModelsChanged?.(); },
     () => { void useActivityStore.getState().reconcile(); });
 
   async function checkPendingReply(chatId: string): Promise<void> {
@@ -415,7 +422,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
     },
 
-    startSSE: (onIdle) => { onRuntimeIdle = onIdle; stream.start(); },
+    startSSE: (onIdle, onModels) => { onRuntimeIdle = onIdle; onModelsChanged = onModels; stream.start(); },
     refreshAfterReconnect: async (id = get().activeChatId) => {
       await recoverHistory(id);
       settleSubmission(id);
@@ -423,6 +430,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     checkReceipt,
     stopSSE: () => {
       onRuntimeIdle = undefined;
+      onModelsChanged = undefined;
       history.cancel();
       clearSendWatchdog();
       stream.stop();
@@ -504,6 +512,12 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     setReplyEffort: (chatId, modelId, effort) => {
       updateBucket(chatId, (b) => ({ replyEfforts: { ...b.replyEfforts, [modelId]: effort } }));
+    },
+    setReplySpeed: (chatId, modelKey, speed) => {
+      updateBucket(chatId, (b) => ({ replySpeeds: { ...b.replySpeeds, [modelKey]: speed } }));
+    },
+    setReplyModel: (chatId, modelId) => {
+      updateBucket(chatId, () => ({ replyModel: modelId || undefined }));
     },
 
     send: async (text, userName, reasoning) => {

@@ -319,6 +319,8 @@ class ChatResult:
     # 当前执行链内的端点与协议指纹，防止故障切换时跨模型回传推理。
     reasoning_origin: str = ""
     encrypted_content: str = field(default="", repr=False)
+    # 本地逻辑调用的实际连接，独立于服务返回的 model 别名。
+    route: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass(slots=True)

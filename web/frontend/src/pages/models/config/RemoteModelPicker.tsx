@@ -3,34 +3,11 @@ import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Check, Eye, Layers, Plus, RefreshCw, Search, Wrench } from "lucide-react";
 import { providersApi } from "@/lib/api";
-import type { CreateModelConfig, ModelInfoResult } from "@/lib/types";
+import type { CreateModelConfig, ModelConfig, ModelInfoResult } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Button, Input, LoadingBlock } from "@/components/ui";
 import { ModelTypeField } from "./ModelRoutingFields";
-import { remoteModelsQuery } from "./remote-models-query";
-
-/** 有限并发映射：批量添加时最多 3 个并发请求，避免打满连接 */
-async function mapLimit<T, R>(
-  items: T[],
-  limit: number,
-  fn: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let idx = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (idx < items.length) {
-      const cur = idx++;
-      results[cur] = await fn(items[cur]!, cur);
-    }
-  });
-  await Promise.all(workers);
-  return results;
-}
-
-/** 远程模型 id 的本地短名（与添加时的配置 id 一致） */
-function shortNameOf(modelId: string): string {
-  return modelId.split("/").pop() || modelId;
-}
+import { importBatch, importCandidates, remoteModelsQuery } from "./remote-models-query";
 
 function formatContext(tokens: number | undefined): string | null {
   if (!tokens) return null;
@@ -39,17 +16,18 @@ function formatContext(tokens: number | undefined): string | null {
 
 /** 浏览远程模型并批量添加 */
 export function RemoteModelPicker({
+  managed = false,
   providerId,
   apiType,
-  existingIds,
+  existingModels,
   onAdd,
   isAdding,
   onAddingChange,
 }: {
+  managed?: boolean;
   providerId: string;
   apiType: string;
-  /** 已配置的模型 id 集合：already_added 同时按远程 id 与本地短名判断 */
-  existingIds: string[];
+  existingModels: ModelConfig[];
   onAdd: (data: CreateModelConfig) => Promise<void>;
   isAdding: boolean;
   onAddingChange: (adding: boolean) => void;
@@ -62,18 +40,18 @@ export function RemoteModelPicker({
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [summary, setSummary] = useState("");
 
-  const existing = useMemo(() => new Set(existingIds), [existingIds]);
-  const isAdded = (id: string) => existing.has(id) || existing.has(shortNameOf(id));
-
   const modelsQuery = useQuery(remoteModelsQuery(providerId));
-  const remoteModels = modelsQuery.data?.models ?? [];
+  const remoteModels = useMemo(
+    () => importCandidates(modelsQuery.data?.models ?? [], existingModels, providerId, managed),
+    [modelsQuery.data, existingModels, providerId, managed],
+  );
 
   // 批量能力信息：litellm 本地表一次往返，供行内徽标与添加时回填
   const infoQuery = useQuery({
     queryKey: ["remoteModelInfo", providerId, apiType, remoteModels.map((model) => model.id)],
     queryFn: () =>
       providersApi.modelInfoBatch(remoteModels.map((m) => m.id), apiType).then((r) => r.data.info),
-    enabled: remoteModels.length > 0,
+    enabled: !managed && remoteModels.length > 0,
     staleTime: 300_000,
     retry: false,
     throwOnError: false,
@@ -83,13 +61,13 @@ export function RemoteModelPicker({
   const filtered = useMemo(() => {
     const kw = filter.trim().toLowerCase();
     return remoteModels.filter((m) => {
-      if (onlyUnadded && isAdded(m.id)) return false;
-      return !kw || m.id.toLowerCase().includes(kw);
+      if (onlyUnadded && m.added) return false;
+      return !kw || m.id.toLowerCase().includes(kw) || m.display_name?.toLowerCase().includes(kw);
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [remoteModels, filter, onlyUnadded, existing]);
+  }, [remoteModels, filter, onlyUnadded]);
 
-  const selectable = filtered.filter((m) => !isAdded(m.id));
+  const selectable = filtered.filter(m => !m.added);
+  const pending = remoteModels.filter(m => !m.added && selected.has(m.id));
 
   const toggle = (modelId: string) => {
     setSelected((prev) => {
@@ -101,33 +79,32 @@ export function RemoteModelPicker({
   };
 
   const handleAddSelected = async () => {
-    if (selected.size === 0) return;
+    if (pending.length === 0) return;
     onAddingChange(true);
     setSummary("");
-    const items = [...selected];
     let ok = 0;
     const failures: string[] = [];
     try {
-      await mapLimit(items, 3, async (modelId, i) => {
+      await importBatch(pending, async ({ id: modelId, localId, settings }) => {
         const info = infoMap[modelId];
         try {
           await onAdd({
-            id: shortNameOf(modelId),
+            id: localId,
             model: modelId,
             model_types: info?.model_types ?? fallbackTypes,
             context_window: info?.found ? info.max_input_tokens ?? 0 : 0,
             supports_tools: info?.found ? info.supports_tools ?? true : true,
             supports_vision: info?.found ? info.supports_vision ?? false : false,
+            ...settings,
           });
           ok += 1;
         } catch (e) {
           // 单点失败（如 id 冲突）不中断整批，汇总报告
           const detail =
             (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
-          failures.push(`${shortNameOf(modelId)}: ${typeof detail === "string" ? detail : String(e)}`);
+          failures.push(`${localId}: ${typeof detail === "string" ? detail : String(e)}`);
         }
-        setProgress({ done: i + 1, total: items.length });
-      });
+      }, done => setProgress({ done, total: pending.length }));
       setSelected(new Set());
       setSummary(
         failures.length === 0
@@ -142,7 +119,7 @@ export function RemoteModelPicker({
 
   return (
     <div className="p-4 rounded-md border border-accent bg-elevated space-y-3">
-      {[...selected].some((id) => !infoMap[id]?.model_types) && <div className="space-y-1.5">
+      {!managed && pending.some(row => !infoMap[row.id]?.model_types) && <div className="space-y-1.5">
         <p className="text-xs text-muted">{t("remoteUnknownTypes")}</p>
         <fieldset disabled={isAdding}><ModelTypeField value={fallbackTypes} onChange={setFallbackTypes} /></fieldset>
       </div>}
@@ -203,9 +180,9 @@ export function RemoteModelPicker({
 
           <div className="max-h-64 overflow-y-auto space-y-1">
             {filtered.map((rm) => {
-              const added = isAdded(rm.id);
+              const added = rm.added;
               const info = infoMap[rm.id];
-              const ctx = info?.found ? formatContext(info.max_input_tokens) : null;
+              const ctx = formatContext(rm.settings?.context_window ?? info?.max_input_tokens);
               return (
                 <label
                   key={rm.id}
@@ -221,17 +198,18 @@ export function RemoteModelPicker({
                   <input
                     type="checkbox"
                     checked={added || selected.has(rm.id)}
-                    disabled={added}
+                    disabled={added || isAdding}
                     onChange={() => !added && toggle(rm.id)}
                     className="accent-accent w-3.5 h-3.5 shrink-0"
                   />
                   <div className="flex-1 min-w-0">
-                    <span className="text-sm text-foreground truncate block">{rm.id}</span>
+                    <span className="text-sm text-foreground truncate block">{rm.display_name || rm.id}</span>
+                    {rm.display_name && <span className="mr-2 text-[10px] text-muted">{rm.id}</span>}
                     {rm.owned_by && <span className="text-[10px] text-muted">{rm.owned_by}</span>}
                   </div>
                   {/* 行内能力元数据（litellm 本地表） */}
                   <span className="flex items-center gap-1 shrink-0">
-                    {info?.found && info.supports_vision && (
+                    {(rm.settings?.supports_vision || (info?.found && info.supports_vision)) && (
                       <Eye size={11} className="text-accent2" />
                     )}
                     {info?.found && info.supports_tools === false && (
@@ -265,7 +243,7 @@ export function RemoteModelPicker({
               >
                 {t("selectAllFiltered", { count: selectable.length })}
               </button>
-              {selected.size > 0 && (
+              {pending.length > 0 && (
                 <button
                   type="button"
                   className="text-xs text-muted hover:underline"
@@ -277,13 +255,13 @@ export function RemoteModelPicker({
               <span className="text-xs text-muted">
                 {progress
                   ? t("addingProgress", { done: progress.done, total: progress.total })
-                  : t("selectedCount", { count: selected.size })}
+                  : t("selectedCount", { count: pending.length })}
               </span>
             </div>
             <Button
               variant="primary"
               onClick={handleAddSelected}
-              disabled={selected.size === 0}
+              disabled={pending.length === 0}
               loading={isAdding}
             >
               <Plus size={14} /> {t("addSelected")}
@@ -297,7 +275,7 @@ export function RemoteModelPicker({
       )}
 
       {!modelsQuery.isFetching && !modelsQuery.isError && remoteModels.length === 0 && (
-        <p className="text-sm text-muted py-4 text-center">{t("noRemoteModels")}</p>
+        <p className="text-sm text-muted py-4 text-center">{t(managed ? "account.empty" : "noRemoteModels")}</p>
       )}
     </div>
   );

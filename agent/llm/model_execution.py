@@ -19,7 +19,10 @@ from agent.llm.fallback import fallback_enabled
 from agent.llm.llm_client import LLMClient, LLMNotConfiguredError
 from agent.llm.llm_manager import LLMManager
 from agent.llm.media_client import MediaClient
+from agent.llm.model_router import Requirements
+from agent.llm.providers import ProviderError
 from agent.llm.resilience import ErrorCategory, classify_llm_error
+from agent.llm.route_history import failure_code
 from core.log import log
 
 T = TypeVar("T")
@@ -89,32 +92,50 @@ async def execute_candidates(
         candidates = candidates[:1]
     errors: dict[str, str] = {}
     policy_rejects = 0
-    for client in candidates:
+    needs = Requirements(model_type, accepts=accepts)
+    trace = manager.route_history.begin("media", kind=model_type.value)
+    for index, client in enumerate(candidates):
+        if index and not fallback_enabled(model_type):
+            break
+        trace.attempt(client, manager.router.policy)
         try:
+            manager.router.require(client, needs, "media", fallback=bool(index))
             async with asyncio.timeout(timeout):
                 value = await invoke(client)
             media_details = getattr(value, "details", None)
             details = dict(media_details) if isinstance(media_details, dict) else {}
             if errors:
                 details["model_fallback_errors"] = dict(errors)
+            trace.complete()
             return ModelResult(
                 value, client.config.name, client.config.model,
                 details=details,
             )
+        except asyncio.CancelledError as exc:
+            trace.complete(error=exc, cancelled=True)
+            raise
         except MediaOutcomeUnknown as exc:
+            trace.complete(error=exc)
             exc.model_id = client.config.name
             raise
         except Exception as exc:
+            if isinstance(exc, ProviderError) and not exc.fallback:
+                trace.complete(error=exc)
+                raise
             if isinstance(exc, TimeoutError) and model_type in (ModelType.IMAGE_GEN, ModelType.IMAGE_EDIT):
+                trace.complete(error=exc)
                 unknown = MediaOutcomeUnknown("图片请求超时，远端结果未知，请勿自动重试")
                 unknown.model_id = client.config.name
                 raise unknown from exc
+            trace.step(failure_code(exc))
             policy_rejects += classify_llm_error(exc).category is ErrorCategory.CONTENT_POLICY
             detail = manager.safe_error(exc, client).strip() or type(exc).__name__
             errors[client.config.name] = f"{type(exc).__name__}: {detail}"[:500]
             log(f"模型 {client.config.name} [{model_type.value}] 调用失败: "
                 f"{errors[client.config.name]}", "WARNING", tag="模型")
-    raise ModelCallError(model_type, errors, content_policy=policy_rejects == len(errors)) from None
+    failure = ModelCallError(model_type, errors, content_policy=policy_rejects == len(errors))
+    trace.complete(error=failure)
+    raise failure from None
 
 
 async def execute_media(

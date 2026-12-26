@@ -6,12 +6,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 
 from core.network import ProxyMode
 from services import ModelService
-from services.model import ModelType
+from services.model import ModelRevisionConflict, ModelType, ProviderError, RoutingPolicy, Speed, model_settings
 
 router = APIRouter(prefix="/models", tags=["models"])
 
@@ -24,77 +24,16 @@ def _validate_api_type(value: str) -> str:
     return value
 
 
-def _validate_reasoning_effort(value: str) -> str:
-    normalized = _svc.normalize_effort(value)
-    if value.strip() and not normalized:
-        raise ValueError(
-            f"无效的 reasoning_effort: {value}（可选 off/minimal/low/medium/high/xhigh/max）"
-        )
-    return normalized
-
-
-ReasoningEffort = Annotated[str, AfterValidator(_validate_reasoning_effort)]
-
-
 ApiType = Annotated[str, AfterValidator(_validate_api_type)]
-VisionFormat = Literal["base64", "url", "both"]
-ChatProtocolValue = Literal["chat_completions", "responses", "auto"]
-_RESERVED_REQUEST_PARAMS = frozenset({
-    "model", "messages", "prompt", "input", "tools", "tool_choice",
-    "stream", "api_key", "api_base", "http_client", "extra_body",
-    "extra_headers",
-})
+ReasoningEffort = model_settings.ReasoningEffort
+VisionFormat = model_settings.VisionFormat
+ChatProtocolValue = model_settings.ChatProtocolValue
+RequestParams = model_settings.RequestParams
+ExtraHeaders = model_settings.ExtraHeaders
 
-
-def _validate_request_params(value: Dict[str, Any]) -> Dict[str, Any]:
-    collisions = _RESERVED_REQUEST_PARAMS.intersection(value)
-    if collisions:
-        raise ValueError(f"request_params 不允许覆盖保留参数: {sorted(collisions)}")
-    return value
-
-
-def _validate_extra_headers(value: Dict[str, str]) -> Dict[str, str]:
-    if not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
-        raise ValueError("extra_headers 必须是字符串键值对对象")
-    return value
-
-
-RequestParams = Annotated[Dict[str, Any], AfterValidator(_validate_request_params)]
-ExtraHeaders = Annotated[Dict[str, str], AfterValidator(_validate_extra_headers)]
-
-# 允许通过显式传 null 清除配置、恢复"由模型默认决定"的可选采样参数
-_CLEARABLE_PARAM_FIELDS = frozenset({"temperature", "top_p", "max_tokens", "media_protocol_override"})
 
 def _normalize_model_params(req: BaseModel) -> Dict[str, Any]:
-    """规范化扩展参数。
-
-    用 exclude_unset 而非 exclude_none：显式传 null 的可选采样参数
-    （temperature/max_tokens）需要透传给 update_config 以清除已有配置，
-    恢复"由模型默认决定"的 auto 行为。
-    """
-    structured_fields = {"request_params", "extra_body", "extra_params", "extra_headers"}
-    structured_supplied = bool(req.model_fields_set & structured_fields)
-    params = req.model_dump(mode="json", exclude_unset=True)
-    # null 仅对白名单字段（可清除回 auto 的采样参数）透传，其余字段 null 视为未提供
-    params = {
-        k: v for k, v in params.items()
-        if v is not None or k in _CLEARABLE_PARAM_FIELDS
-    }
-    request_params = params.pop("request_params", {})
-    extra_body = params.pop("extra_body", {})
-    legacy_extra = params.pop("extra_params", {})
-    extra_headers = params.pop("extra_headers", {})
-
-    merged_extra = dict(legacy_extra)
-    merged_extra.update(extra_body)
-    # type 判断而非 isinstance：UpdateModelReq 继承 CreateModelReq，
-    # 更新语义下未显式提供结构化字段时不得回填默认值
-    if structured_supplied or type(req) is CreateModelReq:
-        params["request_params"] = request_params
-        params["extra_body"] = merged_extra
-        params["extra_params"] = {}
-        params["extra_headers"] = extra_headers
-    return params
+    return model_settings.normalize_model_params(req, create=isinstance(req, CreateModelReq))
 
 
 # ── 供应商 ───────────────────────────────────────────────────────────
@@ -123,6 +62,8 @@ async def create_provider(req: CreateProviderReq) -> Dict[str, Any]:
             api_key=req.api_key, api_type=req.api_type, proxy_mode=req.proxy_mode,
             media_protocol=req.media_protocol,
         )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     except OSError as exc:
         raise HTTPException(503, "模型配置保存失败，请重试") from exc
     if not ok:
@@ -134,6 +75,8 @@ class UpdateProviderReq(BaseModel):
     name: Optional[str] = None
     base_url: Optional[str] = None
     api_key: Optional[str] = None
+    clear_api_key: Optional[bool] = None
+    provider_enabled: Optional[bool] = None
     api_type: Optional[ApiType] = None
     proxy_mode: Optional[ProxyMode] = None
     media_protocol: Optional[str] = None
@@ -144,6 +87,8 @@ async def update_provider(pid: str, req: UpdateProviderReq) -> Dict[str, str]:
     params = {k: v for k, v in req.model_dump().items() if v is not None}
     try:
         updated = _svc.update_provider(pid, **params)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     except OSError as exc:
         raise HTTPException(503, "供应商配置保存失败，请重试") from exc
     if not updated:
@@ -151,11 +96,52 @@ async def update_provider(pid: str, req: UpdateProviderReq) -> Dict[str, str]:
     return {"status": "ok"}
 
 
+def _check_local(request: Request) -> None:
+    """仅允许在运行应用的机器上发起浏览器登录，拒绝跨站网页调用。"""
+    origin = request.headers.get("origin")
+    if (request.client is None or request.client.host not in {"127.0.0.1", "::1"}
+            or request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or (origin and origin != f"{request.url.scheme}://{request.headers.get('host')}")
+            or request.headers.get("sec-fetch-site") == "cross-site"):
+        raise HTTPException(403, "请从本机打开 AnelfAgent 管理账号")
+
+
+async def _account(request: Request, response: Response, pid: str, action: str) -> dict[str, Any]:
+    _check_local(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await _svc.account_action(pid, action)
+    except (ProviderError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, "账号操作失败，请检查网络和本机凭据权限") from exc
+
+
+@router.get("/providers/{pid}/account")
+async def account_status(request: Request, response: Response, pid: str) -> dict[str, Any]:
+    return await _account(request, response, pid, "status")
+
+
+@router.post("/providers/{pid}/account/{action}")
+async def manage_account(request: Request, response: Response, pid: str,
+                         action: Literal["login", "cancel", "logout", "enable", "disable", "resume"]) -> dict[str, Any]:
+    return await _account(request, response, pid, action)
+
+
 @router.delete("/providers/{pid}")
-async def remove_provider(pid: str) -> Dict[str, str]:
-    if not _svc.remove_provider(pid):
+async def remove_provider(pid: str, request: Request, response: Response) -> Dict[str, Any]:
+    revoked = True
+    if (_svc.get_provider(pid) or {}).get("account"):
+        revoked = (await _account(request, response, pid, "logout"))["revoked"]
+    try:
+        removed = _svc.remove_provider(pid)
+    except OSError as exc:
+        raise HTTPException(503, "供应商配置保存失败，请重试") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not removed:
         raise HTTPException(404, f"供应商 '{pid}' 不存在")
-    return {"status": "ok"}
+    return {"status": "ok", **({"revoked": False} if not revoked else {})}
 
 
 @router.get("/providers/{pid}/models")
@@ -167,14 +153,12 @@ async def provider_models(pid: str) -> List[Dict[str, Any]]:
 
 
 @router.get("/providers/{pid}/remote-models")
-async def fetch_remote_models(pid: str) -> Dict[str, Any]:
+async def fetch_remote_models(pid: str, request: Request) -> Dict[str, Any]:
     """从供应商 API 拉取远程可用模型列表。"""
+    if (_svc.get_provider(pid) or {}).get("account"):
+        _check_local(request)
     try:
-        models = await _svc.fetch_provider_remote_models(pid)
-        existing = set(_svc.get_all_model_ids())
-        for m in models:
-            m["already_added"] = m["id"] in existing
-        return {"models": models}
+        return {"models": await _svc.fetch_provider_remote_models(pid)}
     except ValueError as e:
         # 非法 base_url（_validate_remote_url）属于客户端输入错误
         raise HTTPException(400, str(e)) from e
@@ -242,6 +226,9 @@ class CreateModelReq(BaseModel):
     supports_reasoning: bool = False
     reasoning_effort: ReasoningEffort = ""
     reply_reasoning_auto: bool = False
+    reply_speed: Speed = "standard"
+    speed_fallback: bool = Field(default=False, strict=True)
+    speed_modes: list[str] = Field(default_factory=list, max_length=2)
     reply_reasoning_auto_rounds: int | None = Field(default=None, strict=True, ge=1)
     thinking: Dict[str, Any] = Field(
         default_factory=dict,
@@ -321,6 +308,35 @@ async def set_provider_model_order(pid: str, req: ProviderModelOrderReq) -> Dict
 
 
 # ── 优先级 / 默认 / 测试（固定路径，必须在 /{model_id} 之前） ────────
+
+
+class RoutingUpdate(BaseModel):
+    revision: str = Field(min_length=1, max_length=128)
+    policy: RoutingPolicy
+
+
+@router.get("/routing")
+async def routing_settings() -> dict[str, Any]:
+    return _svc.routing_settings()
+
+
+@router.put("/routing")
+async def update_routing(req: RoutingUpdate) -> dict[str, Any]:
+    try:
+        ok = _svc.update_routing(req.policy, req.revision)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(503, "模型路由保存失败，请重试") from exc
+    if not ok:
+        raise HTTPException(409, "路由设置已被修改，请重新加载后再编辑")
+    return _svc.routing_settings()
+
+
+@router.get("/routing/history")
+async def route_history(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return {"recent": _svc.route_history()}
 
 
 @router.get("/priorities")
@@ -457,12 +473,12 @@ class TestConnectionReq(BaseModel):
 @router.post("/test")
 async def test_connection(req: TestConnectionReq) -> Dict[str, str]:
     try:
-        api_key = _svc.resolve_provider_api_key(req.provider_id, req.api_key)
         api_type = req.api_type
-        if req.provider_id:
+        if req.provider_id and "api_type" not in req.model_fields_set:
             prov = _svc.get_provider(req.provider_id)
             if prov is not None:
                 api_type = prov.get("api_type", api_type)
+        api_key = _svc.resolve_provider_api_key(req.provider_id, req.api_key, req.base_url, api_type)
         result = await _svc.test_connection(
             req.base_url, api_key, api_type, req.extra_headers or None, proxy_mode=req.proxy_mode,
         )
@@ -527,7 +543,7 @@ class ProbeReq(BaseModel):
 @router.post("/probe")
 async def probe_capabilities(req: ProbeReq) -> Dict[str, Any]:
     try:
-        api_key = _svc.resolve_provider_api_key(req.provider_id, req.api_key)
+        api_key = _svc.resolve_provider_api_key(req.provider_id, req.api_key, req.base_url, req.api_type)
         return await _svc.probe_capabilities(
             req.base_url, api_key, req.model, req.api_type, provider_id=req.provider_id,
         )
@@ -560,38 +576,11 @@ async def update_cost_map(req: CostMapUpdateReq) -> Dict[str, Any]:
 # ── 模型（动态路径 /{model_id}，放最后避免吞掉固定路径） ────────────
 
 
-class UpdateModelReq(BaseModel):
-    """更新请求：字段与创建一致，全部改为可选（仅透传显式提供的字段）。"""
+class UpdateModelReq(model_settings.ModelPatch, extra="ignore"):
+    """旧客户端可能提交只读字段，继续忽略。改名使用独立入口。"""
 
-    enabled: Optional[bool] = None
+    expected_revision: str | None = Field(default=None, min_length=1, max_length=128)
     id: Optional[str] = None
-    model: Optional[str] = None
-    model_types: Optional[List[ModelType]] = None
-    media_protocol_override: Optional[str] = None
-    temperature: Optional[float] = Field(default=None, ge=0, le=2)
-    top_p: Optional[float] = Field(default=None, ge=0, le=1)
-    max_tokens: Optional[int] = Field(default=None, ge=0)
-    frequency_penalty: Optional[float] = Field(default=None, ge=-2, le=2)
-    presence_penalty: Optional[float] = Field(default=None, ge=-2, le=2)
-    timeout: Optional[float] = Field(default=None, gt=0)
-    context_window: Optional[int] = Field(default=None, ge=0)
-    supports_vision: Optional[bool] = None
-    supports_video: Optional[bool] = None
-    supports_tools: Optional[bool] = None
-    supports_forced_tool_choice: Optional[bool] = None
-    vision_format: Optional[VisionFormat] = None
-    supports_reasoning: Optional[bool] = None
-    reasoning_effort: Optional[ReasoningEffort] = None
-    reply_reasoning_auto: bool | None = None
-    reply_reasoning_auto_rounds: int | None = Field(default=None, strict=True, ge=1)
-    thinking: Optional[Dict[str, Any]] = None
-    chat_protocol: Optional[ChatProtocolValue] = None
-    cache_system_prompt: bool | None = None
-    builtin_tools: Optional[List[Any]] = None
-    request_params: Optional[RequestParams] = None
-    extra_body: Optional[Dict[str, Any]] = None
-    extra_params: Optional[Dict[str, Any]] = None
-    extra_headers: Optional[ExtraHeaders] = None
 
 
 class TestChatReq(BaseModel):
@@ -632,22 +621,28 @@ async def get_model(model_id: str) -> Dict[str, Any]:
 @router.put("/{model_id}")
 async def update_model(model_id: str, req: UpdateModelReq) -> Dict[str, str]:
     params = _normalize_model_params(req)
-    params.pop("id", None)  # 更新不允许改 id（继承自 CreateModelReq 的字段）
+    params.pop("id", None)  # 改名通过独立接口处理
     try:
-        updated = _svc.update_model(model_id, **params)
+        updated = _svc.update_model_with_revision(model_id, **params)
+    except ModelRevisionConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except OSError as exc:
         raise HTTPException(503, "模型配置保存失败，请重试") from exc
     if not updated:
         raise HTTPException(404, f"模型 '{model_id}' 不存在")
-    return {"status": "ok"}
+    return {"status": "ok", "config_revision": updated}
 
 
 @router.delete("/config/model")
 @router.delete("/{model_id}")
 async def remove_model(model_id: str) -> Dict[str, str]:
-    if not _svc.remove_model(model_id):
+    try:
+        removed = _svc.remove_model(model_id)
+    except OSError as exc:
+        raise HTTPException(503, "模型配置保存失败，请重试") from exc
+    if not removed:
         raise HTTPException(404, f"模型 '{model_id}' 不存在")
     return {"status": "ok"}
 

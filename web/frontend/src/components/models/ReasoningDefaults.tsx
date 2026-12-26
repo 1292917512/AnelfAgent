@@ -7,8 +7,10 @@ import { Input } from "@/components/ui";
 import { GenerateThinking, JevSwitch } from "./ThinkingControls";
 
 export function ReasoningDefaults({ model, value, onChange, saved, generation }: {
-  model: ModelConfig; value: ReasoningSettings; onChange: (change: ReasoningSettings) => void;
-  saved: boolean; generation: ReturnType<typeof useGenerateThinking>;
+  model: Pick<ModelConfig, "id" | "enabled" | "reasoning_levels" | "reasoning_switch_only" | "reasoning_testable">
+    & Partial<Pick<ModelConfig, "model_types">>;
+  value: ReasoningSettings; onChange: (change: ReasoningSettings) => void;
+  saved: boolean; generation?: ReturnType<typeof useGenerateThinking>;
 }) {
   const { t } = useTranslation("models");
   const invalid = !validAutoRounds(value.reply_reasoning_auto_rounds);
@@ -28,6 +30,6 @@ export function ReasoningDefaults({ model, value, onChange, saved, generation }:
       </label>
     )}
     {invalid && <p role="alert" className="text-xs text-danger">{t("effortRoundsInvalid")}</p>}
-    {model.model_types.includes("chat") && <GenerateThinking editor model={model} saved={saved} generation={generation} />}
+    {generation && model.model_types?.includes("chat") && <GenerateThinking editor model={model} saved={saved} generation={generation} />}
   </div>;
 }

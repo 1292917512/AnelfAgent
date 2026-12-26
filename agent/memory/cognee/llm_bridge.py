@@ -16,7 +16,8 @@ from __future__ import annotations
 from functools import cache
 from typing import TYPE_CHECKING, Any, Optional
 
-from agent.llm.config import API_TYPES, LLMClientConfig, ModelType
+from agent.llm.config import LLMClientConfig, ModelType
+from agent.llm.providers.catalog import EXPORTABLE_TYPES
 from agent.llm.reply_reasoning import effort_choices
 from agent.llm.url_utils import validate_remote_url
 
@@ -47,7 +48,7 @@ def _chat_catalog(manager: LLMManager) -> tuple[list[LLMClientConfig], LLMClient
     """界面与实际调用共用自动映射顺序。先选 OpenAI 协议，再考虑默认模型及原优先级。"""
     configs: list[LLMClientConfig] = [
         client.config for client in manager.get_all_by_type(ModelType.CHAT)
-        if client is not None and client.config.enabled and client.config.api_type in API_TYPES
+        if client is not None and client.config.active and client.config.api_type in EXPORTABLE_TYPES
     ]
     default = manager.get_default() if configs else None
     auto = min(
@@ -93,9 +94,9 @@ def _select_chat(chat: CogneeChatModelConfig, manager: LLMManager) -> LLMClientC
         return None
     if chat.source == MODEL_SOURCE_MODEL:
         client = _find_client(manager, chat.model_id, "chat")
-        if client is None or not client.config.enabled:
+        if client is None or not client.config.active:
             raise CogneeConfigError(f"指定的 chat 模型 '{chat.model_id}' 不存在或已停用，请在模型管理中确认")
-        if client.config.api_type not in API_TYPES:
+        if client.config.api_type not in EXPORTABLE_TYPES:
             raise CogneeConfigError(f"模型 '{chat.model_id}' 的协议 {client.config.api_type} 不受 cognee 支持")
         cfg: LLMClientConfig = client.config
         return cfg
@@ -172,7 +173,7 @@ def resolve_embedding_llm_config(
 
     if emb_cfg.source == MODEL_SOURCE_MODEL:
         client = _find_client(manager, emb_cfg.model_id, "embedding")
-        if client is None:
+        if client is None or not client.config.active or client.config.api_type not in EXPORTABLE_TYPES:
             raise CogneeConfigError(
                 f"指定的 embedding 模型 '{emb_cfg.model_id}' 不存在，请在模型管理中确认"
             )

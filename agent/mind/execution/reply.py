@@ -26,6 +26,7 @@ from agent.mind.execution.messages import (
 from agent.mind.execution.reply_finalize import fail_reply, finish_think
 from agent.mind.execution.reply_journal import clear_settled_reply
 from agent.mind.execution.state import ThinkMode
+from agent.mind.model_route import reply_model
 from agent.mind.recall import coordinator
 from agent.mind.think_session import think_session
 from core.activity import activity_scope, mark_turn
@@ -52,7 +53,11 @@ async def run_owned_reply(mind: Mind, anything: Everything, *, phase: Literal["r
     mind._active_scopes.add(scope)
     mind._reply_idle_event.clear()
     try:
-        with memory_boundary(scope), mind.reply_reasoning.turn(scope, mind.models.llm, anything.reply_reasoning):
+        with (
+            memory_boundary(scope),
+            reply_model(mind.models, scope, anything.reply_reasoning) as client,
+            mind.reply_reasoning.turn(scope, client, anything.reply_reasoning),
+        ):
             await observe_inputs(scope, getattr(anything, "_reply_input_ids", frozenset()))
             try:
                 await mind.conversation_data.router.sqlite.record_reply_checkpoint(
@@ -153,8 +158,9 @@ async def reply_loop(
     # 绑定本轮信号前清理旧请求，保留回复启动窗口内收到的停止。
     if scope and interrupts is not None:
         interrupts.clear_before(scope, getattr(mind, "_reply_activated_at", {}).get(scope, 0))
-    with mind.reply_reasoning.turn(
-        scope, mind.models.llm, getattr(anything, "reply_reasoning", None),
+    preference = getattr(anything, "reply_reasoning", None)
+    with reply_model(mind.models, scope, preference) as client, mind.reply_reasoning.turn(
+        scope, client, preference,
     ) as effort, think_session(mind.tool_assembly, scope), tool_request(
         scope, str(getattr(anything, "uid", "") or ""),
         message_id=str(getattr(anything, "_trace_message_id", "") or getattr(anything, "adapter_message_id", "") or ""),

@@ -40,6 +40,10 @@ export const authApi = {
 // Chat
 
 export const chatApi = {
+  updateReplySpeed: (chatId: string, modelId: string, speed?: ReplyPreference["speed"], scope?: string) =>
+    api.patch<{ ok: boolean }>("/chat/reply-preference",
+      { chat_id: chatId, model_id: modelId, speed: speed ?? null, speed_scope: scope },
+      { errorFeedback: "local" }),
   updateReplyReasoning: (chatId: string, modelId: string, effort?: ReplyPreference["effort"]) =>
     api.put<{ ok: boolean }>("/chat/reply-reasoning", { chat_id: chatId, model_id: modelId, effort: effort ?? null }),
   memoryMode: (chatId: string, signal?: AbortSignal) =>

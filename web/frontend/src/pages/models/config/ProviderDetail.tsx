@@ -17,6 +17,7 @@ import { Button, ConfirmDialog, toast } from "@/components/ui";
 import { ModelCard } from "./ModelCard";
 import { ProviderThinking } from "./ProviderThinking";
 import { ProviderConfigEditor } from "./ProviderConfigEditor";
+import { AccountConnection, useConnection } from "./AccountConnection";
 
 const ModelEditorDialog = lazy(() => import("./ModelEditorDialog").then(m => ({ default: m.ModelEditorDialog })));
 const ManualAddForm = lazy(() => import("./ManualAddForm").then(m => ({ default: m.ManualAddForm })));
@@ -29,6 +30,8 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
   const { t } = useTranslation(["models", "common"]);
   const qc = useQueryClient();
   const pid = provider.id;
+  const connection = useConnection(provider);
+  const canBrowse = !provider.account || (connection.query.data?.authorized && !connection.query.data.pending);
   const [search, setSearch] = useState("");
 
   const [testResult, setTestResult] = useState("");
@@ -51,10 +54,7 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
 
   const editorModel = providerModels.find((item) => item.id === editorId);
   const refreshModels = useRefreshModels();
-  const invalidateModels = () => {
-    void refreshModels();
-    void qc.invalidateQueries({ queryKey: ["providers"] });
-  };
+  const invalidateModels = () => Promise.all([refreshModels(), qc.invalidateQueries({ queryKey: ["providers"] })]);
 
   const addModelMut = useMutation({
     mutationFn: (data: CreateModelConfig) => providersApi.createModel(pid, data),
@@ -64,8 +64,9 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
     },
   });
   const updateModelMut = useMutation({
-    mutationFn: ({ mid, data }: { mid: string; data: UpdateModelConfig }) => modelsApi.update(mid, data),
-    onSuccess: invalidateModels,
+    mutationFn: ({ mid, data }: { mid: string; data: UpdateModelConfig }) =>
+      modelsApi.update(mid, data, providerModels.find(item => item.id === mid)?.config_revision),
+    onSettled: invalidateModels,
   });
   const removeModelMut = useMutation({
     mutationFn: (mid: string) => modelsApi.remove(mid),
@@ -132,25 +133,26 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
   const visibleModels = providerModels.filter(m => [m.name, m.id, m.model, ...m.model_types].join(" ").toLowerCase().includes(needle));
   return (
     <div className="rounded-xl border border-border bg-card p-3 md:p-4 space-y-4">
+      {provider.account && <AccountConnection provider={provider} connection={connection} />}
       <ProviderConfigEditor provider={provider} />
 
       {/* 模型列表操作 */}
       <div className="flex items-center justify-between flex-wrap gap-2">
         <p className="text-xs font-semibold text-muted uppercase tracking-wider">{t("modelList")}</p>
         <div className="flex flex-wrap gap-2">
-          <ProviderThinking key={pid} providerId={pid} models={providerModels} />
+          {!provider.account && <ProviderThinking key={pid} providerId={pid} models={providerModels} />}
           {providerModels.length > 1 && <Button variant="secondary" size="sm" onClick={() => setSorting(true)}>
             <ListOrdered size={14} /> {t("reorderModels")}
           </Button>}
-          <Button
+          {!provider.account && <Button
             variant="secondary" size="sm"
             onClick={() => { setShowManualAdd(!showManualAdd); setShowRemote(false); }}
             className={cn(showManualAdd && "border-accent text-accent bg-accent-subtle")}
           >
             <Plus size={12} /> {t("manualAdd")}
-          </Button>
+          </Button>}
           <Button
-            variant="secondary" size="sm"
+            variant={provider.account && canBrowse ? "primary" : "secondary"} size="sm" disabled={!canBrowse}
             onClick={() => { setShowRemote(!showRemote); setShowManualAdd(false); }}
             className={cn(showRemote && "border-accent text-accent bg-accent-subtle")}
           >
@@ -165,10 +167,11 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
           isPending={addModelMut.isPending}
         /></Suspense>)}
 
-      {showRemote && (<Suspense fallback={<PageSkeleton />}><RemoteModelPicker
+      {showRemote && canBrowse && (<Suspense fallback={<PageSkeleton />}><RemoteModelPicker
+          managed={!!provider.account}
           providerId={pid}
           apiType={provider.api_type}
-          existingIds={providerModels.map((m) => m.id)}
+          existingModels={providerModels}
           onAdd={async (data) => { await addModelMut.mutateAsync(data); }}
           isAdding={addingRemote}
           onAddingChange={setAddingRemote}
@@ -181,6 +184,9 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
         {visibleModels.map((m) => (
           <ModelCard
             key={m.id}
+            accountEnabled={provider.account_enabled}
+            providerEnabled={provider.provider_enabled !== false}
+            onEnable={enabled => updateModelMut.mutate({ mid: m.id, data: { enabled } })}
             model={m}
             expanded={expandedModel === m.id}
             onToggle={() => { setExpandedModel(expandedModel === m.id ? null : m.id); setTestResult(""); }}
@@ -192,7 +198,7 @@ export function ProviderDetail({ provider }: { provider: ProviderConfig }) {
             onRemove={() => setDeleting(m)}
             testResult={resultModelId === m.id ? testResult : ""}
             isPending={pendingModelId === m.id}
-            disabled={pendingModelId !== null}
+            disabled={pendingModelId !== null || updateModelMut.isPending}
           />
         ))}
         {!isPending && !error && visibleModels.length === 0 && <p className="text-sm text-muted py-4 text-center">{t(search ? "common:noMatches" : "noModels")}</p>}

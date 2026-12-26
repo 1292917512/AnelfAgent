@@ -367,7 +367,7 @@ SQLite 管理连接关闭失败保留句柄并阻止释放实例所有权，避�
 | `sticker` | 表情包 | `entities/sticker/tools.py` | always/media:image |
 | `dashscope` | 阿里百炼语音 | `entities/dashscope/` | — |
 | `environment` | 环境信息 | `entities/system/tools.py` | — |
-| `model_control` | 模型控制 | `entities/model_control/tools.py` | core |
+| `model_control` | 模型与供应商管理、当前回复、速度及回退策略 | `entities/model_control/tools.py`、`controls.py` | core |
 | `ollama` | Ollama | `entities/model_control/tools.py` | — |
 | `channel_ops` | 频道操作 | `agent/channel/tool_bridge.py` + `agent/channel/manage_tools.py`（启停 risk=CRITICAL） | capability/channel_id/core |
 | `entity` | 实体管理 | `entities/entity_query/tools.py` | always/core |

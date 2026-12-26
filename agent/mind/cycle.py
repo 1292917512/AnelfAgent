@@ -391,7 +391,9 @@ async def think_and_decide(mind: "Mind", situation: SituationContext) -> List[De
         tc = {"type": "function", "function": {"name": "decide"}}
         models = mind.models
         if models.llm_manager:
-            primary = models.llm if isinstance(models.llm, LLMClient) else None
+            from agent.mind.model_route import execution_client
+            selected = execution_client(models, purpose="meta_decision")
+            primary = selected if isinstance(selected, LLMClient) else None
             result = await models.llm_manager.chat_with_fallback(
                 messages,
                 options=opts,

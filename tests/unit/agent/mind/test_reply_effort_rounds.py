@@ -148,3 +148,25 @@ def test_disabled_jev_cannot_override_config_or_explicit_selection(choice):
             options = manager.options(SCOPE, client, n, None)
             level = client._build_kwargs(MESSAGES, options)["extra_body"]["reasoning_effort"]
             assert level == ("none" if choice == "off" else "medium")
+
+
+def test_local_automatic_effort_can_run_without_changing_model_defaults_or_pending_selection():
+    client = _client(reply_reasoning_auto=False)
+    pfc = PrefrontalCortex(SimpleNamespace())
+    manager = ReplyReasoning(pfc)
+    pref = ReplyPreference(model_id="demo", effort="session_auto", use_model=True)
+    pending = PendingSignal()
+    pending.reply_reasoning = pref
+    pfc._pending_signals[SCOPE] = pending
+    with manager.turn(SCOPE, client, pref) as plan:
+        assert plan is not None
+        plan.suggestion = "low"
+        assert manager.options(SCOPE, client, 1, None)["_reply_effort"].effort == "low"
+        manager.update(SCOPE, "demo", "high")
+        assert manager.options(SCOPE, client, 1, None)["_reply_effort"].effort == "high"
+        manager.update(SCOPE, "demo", None)
+        assert manager.options(SCOPE, client, 1, None) is None
+        assert pending.reply_reasoning == ReplyPreference(model_id="demo", effort="inherit", use_model=True)
+    assert not client.config.reply_reasoning_auto
+    with manager.turn(SCOPE, client, pending.reply_reasoning) as inherited:
+        assert inherited is None

@@ -23,20 +23,26 @@ export function ApiTypeSelect({
   value,
   onChange,
   disabled,
+  allowAccounts = false,
   id,
 }: {
   value: string;
   onChange: (v: string, info?: ApiTypeInfo) => void;
   disabled?: boolean;
+  allowAccounts?: boolean;
   id?: string;
 }) {
   const { t } = useTranslation("models");
   const types = useApiTypes();
   const common = types.filter((x) => x.group === "common");
-  const other = types.filter((x) => x.group !== "common");
+  const other = types.filter((x) => x.group !== "common" && !x.account);
+  const accounts = types.filter((x) => x.account);
   const select = (v: string) => onChange(v, types.find((x) => x.value === v));
   return (
     <Select id={id} aria-label={t("providerFields.api_type")} className="w-full" value={value} disabled={disabled} onChange={(e) => select(e.target.value)}>
+      {allowAccounts && accounts.length > 0 && <optgroup label={t("account.group")}>
+        {accounts.map((x) => <option key={x.value} value={x.value}>{x.account?.title} · {t("account.group")}</option>)}
+      </optgroup>}
       <optgroup label={t("apiTypeCommon")}>
         {common.map((x) => <option key={x.value} value={x.value}>{x.value}</option>)}
       </optgroup>

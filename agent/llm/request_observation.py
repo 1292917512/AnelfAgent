@@ -15,8 +15,10 @@ from dataclasses import dataclass, field
 from typing import Any, TypedDict
 
 from agent.llm.protocol import ChatProtocol, TransportMode
+from agent.llm.providers.speed import SpeedRun
 from agent.llm.reasoning import dispatched_effort
 from agent.llm.request_prefix import RequestPrefix
+from agent.llm.route_history import RouteTrace
 
 _PREFIX_FIELDS = ("instructions", "messages", "input", "tools", "tool_choice", "prompt_cache_key")
 
@@ -62,12 +64,18 @@ class RequestObservation:
     phase: str = ""
     prefix_change: dict[str, Any] = field(default_factory=dict, init=False)
     attempt_count: int = field(default=0, init=False)
+    # 已向调用方交付不可重放的增量，或服务端已开始执行工具。外部空闲超时也要尊重该标记。
+    replay_blocked: bool = field(default=False, init=False)
+    route_trace: RouteTrace | None = field(default=None, init=False, repr=False)
+    speed: SpeedRun | None = field(default=None, init=False, repr=False)
+    speed_report: dict[str, Any] = field(default_factory=dict, init=False)
 
     async def record(
         self, kwargs: dict[str, Any], protocol: ChatProtocol, api_type: str, *, transport: TransportMode | None = None,
         thinking: dict[str, Any] | None = None,
     ) -> None:
         # 同一逻辑调用可能经协议降级、模型回退。只在实际参数变化时更新实时展示。
+        self.replay_blocked = False
         effort = dispatched_effort(kwargs, responses=protocol == ChatProtocol.RESPONSES, thinking=thinking)
         model = str(kwargs.get("model") or "")
         changed = self.reasoning_effort != effort or self.model != model

@@ -162,6 +162,7 @@ export function ModelConfigCard({ kind, resolved }: { kind: ModelKind; resolved?
               <Field label={t("cognee.selectModel")}>
                 <ModelSelect
                   modelType={kind}
+                  accepts={item => item.external_credentials ?? !item.account}
                   disabled={locked || saveMutation.isPending}
                   allowPin={false}
                   label={t("cognee.selectModel")}

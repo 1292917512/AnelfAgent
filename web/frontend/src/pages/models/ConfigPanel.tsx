@@ -29,7 +29,13 @@ export function ConfigPanel() {
 
   const removeProviderMut = useMutation({
     mutationFn: (pid: string) => providersApi.remove(pid),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["providers"] }); qc.invalidateQueries({ queryKey: ["priorities"] }); if (detail.selected) detail.close(); setDeleting(null); },
+    onSuccess: (response, pid) => {
+      if (response?.data?.revoked === false) toast.info(t("account.revokeUnknown"));
+      for (const key of ["providerAccount", "remoteModels", "providerModels"]) qc.removeQueries({ queryKey: [key, pid] });
+      for (const key of ["providers", "priorities", "subAgents"]) void qc.invalidateQueries({ queryKey: [key] });
+      if (detail.selected) detail.close();
+      setDeleting(null);
+    },
   });
 
   const reloadMut = useMutation({
@@ -63,14 +69,16 @@ export function ConfigPanel() {
             <RefreshCw size={15} />{t("reloadFromDisk")}</Button>
           <Button size="sm" variant="primary" onClick={() => setShowNewProvider(true)}><Plus size={15} />{t("addProvider")}</Button>
         </ListToolbar>
-        <PagedResourceGrid items={matches} page={page} onPage={setPage}>{p => <ResourceCard key={p.id} id={p.id} title={p.name || p.id} description={p.api_type}
+        <PagedResourceGrid items={matches} page={page} onPage={setPage}>{p => <ResourceCard key={p.id} id={p.id} title={p.name || p.id}
+          description={p.account ? p.account.title + " · " + t(p.account_enabled ? "account.enabled" : "account.off")
+            : p.provider_enabled === false ? p.api_type + " · " + t("account.off") : p.api_type}
           icon={Server} onOpen={() => detail.open(p.id)} meta={t("nModels", { count: p.model_count })}
           actions={<Button size="icon" variant="ghost" title={t("deleteProvider")} onClick={() => setDeleting(p)}><Trash2 size={14} /></Button>} />}</PagedResourceGrid>
         {!matches.length && <EmptyState icon={Server} title={t(keyword ? "common:noMatches" : "noProviders")}
           description={!keyword && t("firstProviderHint")} />}
       </>}
     </AsyncState>
-    {showNewProvider && <Suspense fallback={<PageSkeleton />}><ProviderForm onClose={() => setShowNewProvider(false)} /></Suspense>}
+    {showNewProvider && <Suspense fallback={<PageSkeleton />}><ProviderForm onClose={() => setShowNewProvider(false)} onAccountCreated={detail.open} /></Suspense>}
     <ConfirmDialog open={!!deleting} title={t("deleteProvider")} message={<>{t("confirmDeleteProvider", { name: deleting?.name || deleting?.id, count: deleting?.model_count ?? 0 })}
       {removeProviderMut.isError && <QueryError compact error={removeProviderMut.error} />}</>}
       onClose={() => setDeleting(null)} onConfirm={() => { if (deleting) removeProviderMut.mutate(deleting.id); }} danger loading={removeProviderMut.isPending} />

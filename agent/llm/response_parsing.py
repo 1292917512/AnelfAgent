@@ -14,6 +14,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from agent.llm.chat_tool_calls import ToolBuffers, ToolCallStream
 from agent.llm.chat_tool_calls import parse_tool_calls as _parse_tool_calls
+from agent.llm.providers.speed import SpeedRun
 from agent.llm.types import (
     ChatResult,
     ChatStreamDelta,
@@ -280,6 +281,7 @@ async def _iter_stream(
     stream: Any,
     tc_bufs: ToolBuffers,
     usage_sink: Optional[Dict[str, Any]] = None,
+    speed: SpeedRun | None = None,
 ) -> AsyncGenerator[ChatStreamDelta, None]:
     """解析 LiteLLM 流，并保留跨 chunk 的工具与推理缓冲。"""
     # reasoning_details 逐块累积缓冲（块间独立：第二个 detail 块的文本
@@ -289,6 +291,8 @@ async def _iter_stream(
     tool_stream = ToolCallStream(tc_bufs)
     finished = False
     async for chunk in stream:
+        if speed:
+            speed.observe(chunk)
         choices = getattr(chunk, "choices", None) or []
         chunk_usage = _merge_sink(
             _usage_from_object(getattr(chunk, "usage", None)), usage_sink,

@@ -1073,10 +1073,12 @@ class HeartbeatEngine:
             }
         )
 
-        raw = await self.mind.reflect(
-            analysis_messages,
-            options={"temperature": self.config.analysis_temperature},
-        )
+        from core.activity import activity_owner
+        with activity_owner(kind="heartbeat", label="画像维护"):
+            raw = await self.mind.reflect(
+                analysis_messages,
+                options={"temperature": self.config.analysis_temperature},
+            )
         content = clean_internal_output(raw)
         if not content:
             return None

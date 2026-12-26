@@ -77,8 +77,10 @@ def to_litellm_effort(effort: str) -> str:
 
 def endpoint_key(cfg: LLMClientConfig, protocol: ChatProtocol) -> str:
     """只持久化校验指纹，切换连接或请求模板后不复用旧验证。"""
-    identity = (cfg.provider_id, cfg.name, cfg.api_type, cfg.base_url, cfg.model, cfg.chat_protocol,
+    identity: tuple[Any, ...] = (cfg.provider_id, cfg.name, cfg.api_type, cfg.base_url, cfg.model, cfg.chat_protocol,
                 protocol.value, cfg.api_key, cfg.extra_headers, cfg.request_params, cfg.extra_params, cfg.extra_body)
+    if cfg.connection_id:
+        identity += (cfg.connection_id,)
     return hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 

@@ -23,11 +23,14 @@ export function ContextChip() {
   const tokens = estimate + formatTokensCompact(usage.tokens);
   const observable = usage.cache_observable ?? (usage.cache_read_input_tokens ?? 0) > 0;
   const hitRate = observable ? usage.cache_hit_rate : undefined;
+  const route = usage.route;
+  const model = route && [route.fallback && route.requested, route.model_id].filter(Boolean).join(" → ");
+  const windowTitle = pct == null ? t("contextUsage.unknownThreshold") : t("contextUsage.title", {
+    tokens, threshold: formatTokensCompact(usage.threshold),
+  });
   return (
     <button type="button" onClick={() => useWorkbenchStore.getState().setActiveTab("context")}
-      title={pct == null ? t("contextUsage.unknownThreshold") : t("contextUsage.title", {
-        tokens, threshold: formatTokensCompact(usage.threshold),
-      })}
+      title={[windowTitle, model, route?.billing && modelText(`routing.billing.${route.billing}`)].filter(Boolean).join(" · ")}
       className={cn(
         "text-xs font-mono px-2 py-1 rounded-full border shrink-0",
         pct != null && pct >= 90
@@ -38,6 +41,9 @@ export function ContextChip() {
       )}
     >
       {pct == null ? t("contextUsage.tokens", { tokens }) : t("contextUsage.label", { pct: estimate + pct })}
+      {route?.fallback && <span className="ml-1 inline-block max-w-40 truncate align-bottom font-sans text-warn">
+        {modelText("routing.switched")}<span className="ml-1 hidden sm:inline">{route.model_id}</span>
+      </span>}
       {usage.reasoning_effort != null && <span className="ml-1">
         {t("contextUsage.effort", { level: modelText(effortKey(usage.reasoning_effort)) })}
       </span>}

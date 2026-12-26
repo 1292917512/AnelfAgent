@@ -5,7 +5,7 @@ import { ReasoningDefaults } from "@/components/models/ReasoningDefaults";
 import { MediaProtocolField, ModelTypeField } from "./ModelRoutingFields";
 import type { ModelEditorState } from "./useModelEditor";
 
-export function ModelCapabilitiesSection({ model, editor }: { model: ModelConfig; editor: ModelEditorState }) {
+export function ModelCapabilitiesSection({ model, editor, managed }: { model: ModelConfig; editor: ModelEditorState; managed?: boolean }) {
   const { t } = useTranslation("models");
   const { draft, patch, thinking, editThinking, jsonErrors } = editor;
   return <section aria-label={t("editorCapabilities")} className="space-y-4 border-t border-border pt-5">
@@ -24,10 +24,10 @@ export function ModelCapabilitiesSection({ model, editor }: { model: ModelConfig
             onChange={(event) => patch({ vision_format: event.target.value })}>
             <option value="base64">base64</option><option value="url">URL</option><option value="both">base64 + URL</option>
           </Select>
-          <label className="flex items-center gap-2 text-xs leading-relaxed" title={t("videoUnderstandingHint")}>
+          {!managed && <label className="flex items-center gap-2 text-xs leading-relaxed" title={t("videoUnderstandingHint")}>
             <input type="checkbox" className="accent-accent" checked={draft.supports_video ?? false} onChange={(event) => patch({ supports_video: event.target.checked })} />
             {t("videoUnderstanding")}
-          </label>
+          </label>}
         </div>}
       </div>
       <div className="rounded-xl border border-border p-3">
@@ -66,8 +66,8 @@ export function ModelCapabilitiesSection({ model, editor }: { model: ModelConfig
         </details>
       </div>}
     </div>
-    <ModelTypeField value={draft.model_types ?? []} onChange={(model_types) => patch({ model_types })} />
-    <MediaProtocolField inherit value={draft.media_protocol_override ?? null}
-      onChange={(media_protocol_override) => patch({ media_protocol_override })} />
+    {!managed && <><ModelTypeField value={draft.model_types ?? []} onChange={(model_types) => patch({ model_types })} />
+      <MediaProtocolField inherit value={draft.media_protocol_override ?? null}
+        onChange={(media_protocol_override) => patch({ media_protocol_override })} /></>}
   </section>;
 }

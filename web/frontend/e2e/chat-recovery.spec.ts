@@ -363,11 +363,15 @@ test("chat context distinguishes a cache miss from missing usage without reusing
   const usage = (cached: number, observable?: boolean, threshold = 1000) => page.evaluate((data) => {
     window.dispatchEvent(new CustomEvent("test-activity", { detail: { event: "context_usage", data } }));
   }, { chat_id: "default", tokens: 100, threshold, window: threshold * 2, percent: threshold ? 10 : null,
+    ...(cached ? { route: { model_id: "key/backup", requested: "plan/first", provider_id: "key", billing: "metered", fallback: true } } : {}),
     cache_read_input_tokens: cached, cache_hit_rate: cached / 100, cache_observable: observable, reasoning_effort: "high" });
   const chip = chat.getByRole("button", { name: /Context 10%/ });
   await usage(72);
   await expect(chip).toContainText("cache 72%");
+  await expect(chip).toContainText("Fallback");
+  await expect(chip).toHaveAttribute("title", /plan\/first → key\/backup · Metered/);
   await usage(0, true);
+  await expect(chip).not.toContainText("Fallback");
   await expect(chip).toContainText("cache 0%");
   await usage(0, false);
   await expect(chip).not.toContainText("cache");
