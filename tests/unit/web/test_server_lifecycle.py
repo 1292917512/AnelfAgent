@@ -43,6 +43,30 @@ async def test_failed_listener_returns_shutdown_to_lifecycle_once(monkeypatch: p
     assert host._server is None
 
 
+async def test_short_stop_budget_reserves_time_for_lifespan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """小预算只检查排空期限，不让 Windows 运行机的调度耗时决定断言。"""
+    host = server.WebServerService(stop_timeout=2)
+    listening = asyncio.Event()
+
+    async def serve(_listener: server._QuietServer) -> None:
+        listening.set()
+        await host._stopping.wait()
+
+    monkeypatch.setattr(server, "register_webui_channel", AsyncMock())
+    monkeypatch.setattr(server, "_load_server_config", lambda: ("127.0.0.1", 0))
+    monkeypatch.setattr(server, "create_app", FastAPI)
+    monkeypatch.setattr(server._QuietServer, "serve", serve)
+    await host.start()
+    try:
+        await asyncio.wait_for(listening.wait(), timeout=5)
+        assert host._server
+        drain = host._server.config.timeout_graceful_shutdown
+        assert drain is not None and 0 < drain < host._stop_timeout
+    finally:
+        await host.stop()
+    assert host._task and not host._task.cancelled()
+
+
 async def test_active_request_cannot_skip_app_cleanup_on_stop(monkeypatch: pytest.MonkeyPatch) -> None:
     started = asyncio.Event()
     closed = asyncio.Event()
@@ -66,7 +90,8 @@ async def test_active_request_cannot_skip_app_cleanup_on_stop(monkeypatch: pytes
     monkeypatch.setattr(server, "register_webui_channel", AsyncMock())
     monkeypatch.setattr(server, "_load_server_config", lambda: ("127.0.0.1", 0))
     monkeypatch.setattr(server, "create_app", lambda: app)
-    host = server.WebServerService(stop_timeout=2)
+    # 真实回环沿用启动入口的关停预算，验证请求取消和 lifespan 都先于宿主强制取消。
+    host = server.WebServerService()
     await host.start()
     writer = None
     try:
