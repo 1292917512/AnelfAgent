@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -17,24 +17,25 @@ from agent.llm.changes import models_changed
 
 from . import ProviderError
 
+if sys.platform == "win32":
+    import ctypes
 
-class _Blob(ctypes.Structure):
-    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+    class _Blob(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
 
-
-def _dpapi(payload: bytes, *, decrypt: bool) -> bytes:
-    """Windows 当前用户 DPAPI。禁用系统弹窗，不做明文降级。"""
-    api = ctypes.windll.crypt32
-    raw = ctypes.create_string_buffer(payload)
-    src = _Blob(len(payload), ctypes.cast(raw, ctypes.c_void_p))
-    out = _Blob()
-    call = api.CryptUnprotectData if decrypt else api.CryptProtectData
-    if not call(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):
-        raise ProviderError("无法使用本机凭据，请检查 Windows 用户身份")
-    try:
-        return ctypes.string_at(out.data, out.size)
-    finally:
-        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(out.data))
+    def _dpapi(payload: bytes, *, decrypt: bool) -> bytes:
+        """Windows 当前用户 DPAPI。禁用系统弹窗，不做明文降级。"""
+        api = ctypes.windll.crypt32
+        raw = ctypes.create_string_buffer(payload)
+        src = _Blob(len(payload), ctypes.cast(raw, ctypes.c_void_p))
+        out = _Blob()
+        call = api.CryptUnprotectData if decrypt else api.CryptProtectData
+        if not call(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):
+            raise ProviderError("无法使用本机凭据，请检查 Windows 用户身份")
+        try:
+            return ctypes.string_at(out.data, out.size)
+        finally:
+            ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(out.data))
 
 
 def vault_root() -> Path:
@@ -68,7 +69,9 @@ class Vault:
     def read(self) -> dict[str, Any]:
         try:
             raw = self.path.read_bytes()
-            data = json.loads(_dpapi(raw, decrypt=True) if os.name == "nt" else raw)
+            if sys.platform == "win32":
+                raw = _dpapi(raw, decrypt=True)
+            data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError
             return data
@@ -80,7 +83,7 @@ class Vault:
     def save(self, data: dict[str, Any]) -> None:
         """持锁写入，刷新凭据与权限一起替换。"""
         raw = json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
-        if os.name == "nt":
+        if sys.platform == "win32":
             raw = _dpapi(raw, decrypt=False)
         fd, name = tempfile.mkstemp(dir=self.path.parent)
         try:
