@@ -22,6 +22,7 @@ class _Pending(TypedDict):
 
 
 ToolBuffers = dict[int, _Pending]
+TOOL_FINISH_REASONS = frozenset({"tool_calls", "function_call", "tool_use", "end_turn", "stop"})
 
 
 def _materialize(parts: list[tuple[str, str, str]]) -> list[ToolCall]:
@@ -59,8 +60,8 @@ def parse_tool_calls(raw_tool_calls: Any) -> list[ToolCall]:
             if arguments is None:
                 arguments = _field(tc, "arguments")
         if not isinstance(name, str) or not name.strip():
-            log("丢弃无名 tool_call（端点返回结构异常）", "WARNING", tag="模型")
-            continue
+            log("tool_call 缺少名称，丢弃整批调用", "WARNING", tag="模型")
+            return []
         if not isinstance(arguments, str):
             arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
         parts.append((str(_field(tc, "id") or ""), name.strip(), arguments))
@@ -107,10 +108,9 @@ def complete_tool_buffers(buffers: ToolBuffers) -> list[ToolCall]:
     """保留具名调用原始参数，由执行层统一校验并向模型反馈格式错误。"""
     parts: list[tuple[str, str, str]] = []
     for _, buf in sorted(buffers.items()):
-        if buf["name"]:
-            parts.append((buf["id"], buf["name"], "".join(buf["arguments"])))
-        else:
-            log("丢弃无名流式 tool_call 片段", "WARNING", tag="模型")
+        if not buf["name"]:
+            raise ValueError("tool_call 缺少名称，无法确认整批调用")
+        parts.append((buf["id"], buf["name"], "".join(buf["arguments"])))
     return _materialize(parts)
 
 
@@ -153,7 +153,10 @@ class ToolCallStream:
         if index < 0 or (index and self._sealed):
             raise ValueError("tool_call 分片序号无效或混用了两种顺序")
         func = _field(fragment, "function")
-        name = str(_field(func, "name") or "").strip()
+        raw_name = _field(func, "name")
+        if raw_name is not None and not isinstance(raw_name, str):
+            raise ValueError("tool_call 分片名称格式无效")
+        name = (raw_name or "").strip()
         arguments = _field(func, "arguments")
         buf = self._buffers.get(index)
         if buf and ident and buf["id"] and ident != buf["id"]:
@@ -179,12 +182,12 @@ class ToolCallStream:
 
     def finish(self, reason: str) -> list[ToolCall]:
         """完整结束才交付整批，长度耗尽或异常结束时连同已封存的前缀一起丢弃。"""
-        if reason in ("tool_calls", "stop"):
-            result = self._sealed + complete_tool_buffers(self._buffers)
-        else:
+        try:
+            if reason in TOOL_FINISH_REASONS:
+                return self._sealed + complete_tool_buffers(self._buffers)
             count = len(self._sealed) + len(self._buffers)
             log(f"流式响应异常结束（{reason}），丢弃 {count} 个 tool_call 缓冲", "WARNING", tag="模型")
-            result = []
-        self._sealed.clear()
-        self._buffers.clear()
-        return result
+            return []
+        finally:
+            self._sealed.clear()
+            self._buffers.clear()

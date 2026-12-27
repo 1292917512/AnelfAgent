@@ -15,6 +15,7 @@ import httpx
 from agent.llm.protocol import ChatProtocol, TransportMode
 from agent.llm.reasoning import endpoint_key, normalize_effort, standard_thinking
 from agent.llm.responses.stream import ResponseStreamText
+from agent.llm.responses.types import TOOL_ITEM_TYPES
 from agent.llm.retry import retry_after_headers
 from agent.llm.types import ChatStreamDelta
 
@@ -95,7 +96,7 @@ def request_body(
     # 来自其他协议的 call_id 不是 Responses item ID，不能用作 id。
     inputs = []
     for item in items:
-        if item.get("type") == "function_call" and not item.get("namespace"):
+        if item.get("type") in TOOL_ITEM_TYPES and not item.get("namespace"):
             item = {**item, "namespace": _NAMESPACE}
             if item.get("id") == item.get("call_id"):
                 item.pop("id", None)

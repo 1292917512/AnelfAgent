@@ -31,12 +31,29 @@ def _frag(idx: int | None, call_id: str = "", name: str = "", args: str = "") ->
     )
 
 
-def test_nonstream_tools_respect_explicit_incomplete_finish() -> None:
+async def test_stream_and_nonstream_agree_on_complete_tool_batches() -> None:
     message = SimpleNamespace(content="", tool_calls=[_frag(0, "1", "write", "{}")])
-    for reason in ("length", "error", "content_filter", "cancelled", "tool_calls", "tool_use", "stop", None):
+    complete = {"tool_calls", "function_call", "tool_use", "end_turn", "stop"}
+    for reason in ("length", "error", "content_filter", "cancelled", *sorted(complete), None):
         response = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason=reason)])
         result = rp._parse_response(response)
-        assert bool(result.tool_calls) == (reason in {"tool_calls", "tool_use", "stop", None})
+        assert bool(result.tool_calls) == (reason in complete or reason is None)
+        if reason:
+            chunks = [_chunk(message.tool_calls, finish=reason)]
+            deltas = [d async for d in rp._iter_stream(_gen(chunks), {})]
+            assert deltas[-1].tool_calls == result.tool_calls
+
+
+async def test_missing_name_never_dispatches_a_partial_chat_batch() -> None:
+    calls = [_frag(0, "a", "write", "{}"), _frag(1, "b", " ", "{}")]
+    message = SimpleNamespace(content="", tool_calls=calls)
+    with pytest.raises(ValueError, match="tool_call"):
+        rp._parse_response(SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls")]))
+    buffers: dict = {}
+    with pytest.raises(ValueError, match="tool_call"):
+        async for delta in rp._iter_stream(_gen([_chunk(calls), _finish_chunk()]), buffers):
+            assert not delta.tool_calls
+    assert not buffers
 
 
 def _chunk(frags: List[SimpleNamespace] = None, content: str = "", finish: str = "") -> SimpleNamespace:

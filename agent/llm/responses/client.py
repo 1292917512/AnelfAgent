@@ -1,7 +1,7 @@
 """Responses API 客户端封装（基于 litellm.aresponses）。
 
 Model Experience:
-- 模型看到什么：推理模型上一轮原生 output item 按原顺序回放，再接工具结果。
+- 模型看到什么：原生推理和调用按原顺序回放，每个调用 ID 对应一份同类型的工具结果。
 - token 影响：保留不透明推理状态；同一正文和工具调用不重复发送。
 - 缓存影响：只追加当前执行链，不修改稳定前缀。
 """
@@ -52,7 +52,7 @@ def _as_dict(obj: Any) -> dict[str, Any]:
     data: dict[str, Any] = {}
     for key in (
         "id", "status", "model", "output", "usage", "error",
-        "previous_response_id", "type", "content", "arguments",
+        "previous_response_id", "type", "content", "arguments", "input", "namespace",
         "call_id", "name", "text", "summary", "incomplete_details", "output_text",
     ):
         if hasattr(obj, key):
@@ -90,7 +90,8 @@ def _tool_call_from_item(item: dict[str, Any]) -> Optional[ToolCall]:
     if item_type not in TOOL_ITEM_TYPES or not tool_item_complete(item):
         return None
     name = str(item["name"]).strip()
-    arguments = item.get("arguments", "")
+    # 自由文本始终是单个 input 参数，保留空白和看起来像 JSON 的原文。
+    arguments = {"input": item["input"]} if item_type == "custom_tool_call" else item.get("arguments", "")
     if not isinstance(arguments, str):
         arguments = json.dumps(arguments, ensure_ascii=False)
     call_id = str(item.get("call_id") or item.get("id") or "") \
@@ -221,6 +222,7 @@ def messages_to_responses_input(
     """
     instructions_parts: list[str] = []
     input_items: list[dict[str, Any]] = []
+    custom_ids: set[str] = set()
 
     for message in messages:
         role = str(message.get("role") or "")
@@ -259,14 +261,21 @@ def messages_to_responses_input(
                 output = parts
             else:
                 output = json.dumps(content, ensure_ascii=False)
+            call_id = message.get("tool_call_id") or ""
             input_items.append({
-                "type": "function_call_output",
-                "call_id": message.get("tool_call_id") or "",
+                "type": "custom_tool_call_output" if call_id in custom_ids else "function_call_output",
+                "call_id": call_id,
                 "output": output,
             })
             continue
 
+        if role == "assistant":
+            custom_ids.clear()
         if role == "assistant" and isinstance(message.get("responses_output"), list):
+            custom_ids.update(
+                item["call_id"] for item in message["responses_output"]
+                if isinstance(item, dict) and item.get("type") == "custom_tool_call" and item.get("call_id")
+            )
             input_items.extend(message["responses_output"])
             continue
 

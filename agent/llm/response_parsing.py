@@ -12,7 +12,7 @@ import json
 import re
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
-from agent.llm.chat_tool_calls import ToolBuffers, ToolCallStream
+from agent.llm.chat_tool_calls import TOOL_FINISH_REASONS, ToolBuffers, ToolCallStream
 from agent.llm.chat_tool_calls import parse_tool_calls as _parse_tool_calls
 from agent.llm.providers.speed import SpeedRun
 from agent.llm.types import (
@@ -339,6 +339,9 @@ async def _iter_stream(
             thinking_blocks=thinking_acc.thinking_blocks() if finish else None,
             reasoning_details=thinking_acc.reasoning_details() if finish else None,
         )
+    if tc_bufs:
+        tc_bufs.clear()
+        raise ValueError("tool_call 流缺少终态，无法确认整批调用")
 
 
 def _parse_response(resp: Any) -> ChatResult:
@@ -360,11 +363,14 @@ def _parse_response(resp: Any) -> ChatResult:
     usage = _extract_usage(resp)
     finish = getattr(choice, "finish_reason", None) or ""
     # 兼容省略结束原因的非流式端点和不同协议的正常工具终态。
-    complete = finish in ("", "tool_calls", "function_call", "tool_use", "end_turn", "stop")
+    raw_calls = getattr(msg, "tool_calls", None) if not finish or finish in TOOL_FINISH_REASONS else None
+    calls = _parse_tool_calls(raw_calls)
+    if raw_calls and not calls:
+        raise ValueError("tool_call 缺少名称，无法确认整批调用")
 
     return ChatResult(
         content=msg.content or "",
-        tool_calls=_parse_tool_calls(getattr(msg, "tool_calls", None)) if complete else [],
+        tool_calls=calls,
         finish_reason=finish,
         reasoning_content=_extract_reasoning(msg, raw_dict),
         encrypted_content=_encrypted_content(msg),

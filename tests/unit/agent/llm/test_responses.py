@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from enum import Enum
 from typing import Any
 from unittest.mock import AsyncMock
@@ -151,6 +152,38 @@ def test_synthesized_call_identity_survives_native_replay_without_modifying_sour
     assert chat.responses_output[0]["call_id"] == chat.tool_calls[0].id
     assert chat.responses_output[2]["call_id"] == chat.tool_calls[1].id == "item2"
     assert "call_id" not in output[0] and "call_id" not in result.output[2]
+
+
+@pytest.mark.parametrize("text", ["", '  {"q": "保留原文"}\n'])
+def test_custom_input_and_receipt_keep_their_native_shape(text: str) -> None:
+    custom = {"type": "custom_tool_call", "name": "insert", "call_id": "c", "input": text}
+    normal = {"type": "function_call", "name": "lookup", "call_id": "f", "arguments": "{}"}
+    result = parse_responses_payload({"output": [custom, normal]}).checked_chat_result()
+    assert json.loads(result.tool_calls[0].arguments) == {"input": text}
+    assistant: dict[str, Any] = {"role": "assistant", "tool_calls": [call.raw for call in result.tool_calls]}
+    preserve_reasoning_fields(assistant, result, tools_present=True)
+    _, payload = messages_to_responses_input([
+        assistant, {"role": "tool", "tool_call_id": "c", "content": "ok"},
+        {"role": "tool", "tool_call_id": "f", "content": "found"},
+        {"role": "assistant", "tool_calls": [{**result.tool_calls[1].raw, "id": "c"}]},
+        {"role": "tool", "tool_call_id": "c", "content": "again"},
+    ])
+    assert isinstance(payload, list) and payload[:2] == [custom, normal]
+    assert payload[2] == {"type": "custom_tool_call_output", "call_id": "c", "output": "ok"}
+    assert payload[3]["type"] == payload[5]["type"] == "function_call_output"
+    with pytest.raises(ProviderError):
+        parse_responses_payload({"output": [normal, {**custom, "input": None}]}).checked_chat_result()
+
+
+def test_duplicate_native_ids_have_one_replay_slot_but_retain_conflict_evidence() -> None:
+    call = {"type": "function_call", "name": "save", "call_id": "a", "arguments": "{}"}
+    reasoning = {"type": "reasoning", "id": "rs_1", "summary": []}
+    other = {**call, "call_id": "b"}
+    output = [call, reasoning, {**call, "arguments": '{"n":1}'}, other]
+    result = parse_responses_payload({"output": output}).checked_chat_result()
+    assert [tc.id for tc in result.tool_calls] == ["a", "a", "b"]
+    assert result.tool_calls[1].arguments == '{"n":1}'
+    assert result.responses_output == [call, reasoning, other]
 
 
 def test_reasoning_output_replayed_in_native_order() -> None:

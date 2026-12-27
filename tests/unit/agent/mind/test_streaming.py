@@ -252,10 +252,17 @@ class TestStreamAggregation:
 
 
 class TestStreamFallback:
-    async def test_ambiguous_tool_fragments_recover_once_before_tool_dispatch(self) -> None:
+    @pytest.mark.parametrize("missing_finish", [False, True])
+    async def test_invalid_tool_stream_recovers_once_before_tool_dispatch(self, missing_finish: bool) -> None:
         client = _fake_stream_client([])
 
         async def chunks():
+            if missing_finish:
+                func = SimpleNamespace(name="send", arguments='{"text":"x"}')
+                call = SimpleNamespace(index=0, id="a", function=func)
+                delta = SimpleNamespace(content="准备操作", tool_calls=[call])
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=None)])
+                return
             for ident, name, part in [("a", "read", '{"text":'), ("b", "send", '"x"}')]:
                 func = SimpleNamespace(name=name, arguments=part)
                 call = SimpleNamespace(index=0, id=ident, function=func)
@@ -275,6 +282,7 @@ class TestStreamFallback:
         )
         client.chat.assert_awaited_once()
         assert early == []
+        assert result.content == ""
         assert result.tool_calls == [recovered]
 
     async def test_mid_stream_failure_falls_back(self, monkeypatch):

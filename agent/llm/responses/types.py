@@ -25,6 +25,8 @@ TOOL_ITEM_TYPES = frozenset({"function_call", "custom_tool_call"})
 
 def tool_item_complete(item: dict[str, Any]) -> bool:
     """兼容省略可选状态的网关，显式未完成的调用不参与提前执行或整批派发。"""
+    if item.get("type") == "custom_tool_call" and not isinstance(item.get("input"), str):
+        return False
     name = item.get("name")
     return (isinstance(name, str) and bool(name.strip())
             and item.get("status") in (None, "", "completed") and not item.get("error"))
@@ -111,13 +113,17 @@ class ResponseResult:
         return result
 
     def _replay_output(self) -> list[dict[str, Any]]:
-        """兼容网关补齐的调用 ID 同步给回放项，不改原始响应或服务端查询结果。"""
+        """回放沿用执行批次的首个配对位置，原始调用全部保留供执行层判别冲突。"""
         calls = iter(self.tool_calls)
+        paired: set[str] = set()
         output = []
         for item in self.output:
             # SDK 补的可选空值（如 status: null）不属于有效输入。
             saved = {k: v for k, v in item.items() if v is not None}
             if item.get("type") in TOOL_ITEM_TYPES and (call := next(calls, None)) is not None:
+                if call.id in paired:
+                    continue
+                paired.add(call.id)
                 saved["call_id"] = call.id
             output.append(saved)
         return output

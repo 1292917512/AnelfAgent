@@ -1211,9 +1211,8 @@ class LLMClient(BaseEntity):
         """流式聊天补全（通过 litellm 统一路由）。
 
         支持流式 tool_calls 累积：各 chunk 的 tool_call 片段会被合并，
-        仅当 finish_reason 为 "tool_calls" 或 "stop" 时随最终 delta 输出；
-        finish=="length" 或无 finish chunk 时视为输出被截断，丢弃不完整
-        缓冲并记录 WARNING，避免下发出残缺 JSON arguments 的工具调用。
+        正常终态随最终 delta 输出整批调用。长度截断时丢弃工具缓冲并保留
+        截断原因。工具分片缺少终态时让调用方按断流恢复。
         usage 仅在最终 chunk（finish chunk 或无 choices 的 usage-only chunk）输出。
         chat_protocol=responses 时分发到 Responses 流式实现。
         """
@@ -1265,14 +1264,11 @@ class LLMClient(BaseEntity):
         kwargs["stream_options"] = {"include_usage": True}
         stream: Any = None
         tc_bufs: _tc.ToolBuffers = {}
-        last_finish = ""
         try:
             stream = await self._start_completion(kwargs, request_observer)
             sink = _rp.install_usage_tap(stream)
             parsed = self._iter_stream(stream, tc_bufs, sink, request_observer.speed if request_observer else None)
             async for delta in network_stream(self._get_http_client(), parsed):
-                if delta.finish_reason:
-                    last_finish = delta.finish_reason
                 if delta.finish_reason or delta.reasoning_content or delta.encrypted_content:
                     delta.reasoning_origin = origin
                 yield delta
@@ -1281,17 +1277,6 @@ class LLMClient(BaseEntity):
                 close_fn = getattr(stream, "aclose", None)
                 if close_fn:
                     await close_fn()
-
-        if tc_bufs:
-            # 正常 finish 时工具缓冲已在 _iter_stream 内完成并清空；
-            # 流尾仍有残留 = 无 finish 的截断或 finish 之后到达的残片，
-            # 两者都不能当作完整调用下发
-            log(
-                f"流式响应异常结束（finish_reason={last_finish or '缺失'}），"
-                f"丢弃 {len(tc_bufs)} 个不完整的 tool_call 缓冲",
-                "WARNING", tag="模型",
-            )
-            tc_bufs.clear()
 
     # ------------------------------------------------------------------
     # 流式/响应解析（实现位于 agent.llm.response_parsing，此处做访问绑定）
