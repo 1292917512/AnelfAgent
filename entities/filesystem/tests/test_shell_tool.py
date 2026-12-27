@@ -361,9 +361,9 @@ class TestMissingModuleHint:
 
     @staticmethod
     def _uv_managed(monkeypatch):
-        from entities.system import python_service
+        monkeypatch.setattr(tools, "shell_python", lambda: ("python", "/project/bin/python"))
         monkeypatch.setattr(
-            python_service, "detect_env_manager",
+            tools, "detect_env_manager",
             lambda p: {"manager": "uv", "uv_managed": True, "uv_version": "0.9"},
         )
 
@@ -376,14 +376,12 @@ class TestMissingModuleHint:
 
     def test_quoted_module_variant(self, monkeypatch):
         self._uv_managed(monkeypatch)
-        assert tools._missing_module_hint(
-            "", "ModuleNotFoundError: No module named 'paramiko'"
-        ) is not None
+        hint = tools._missing_module_hint("", "ModuleNotFoundError: No module named 'paramiko'")
+        assert hint and "uv" in hint and "pip" not in hint
 
     def test_no_hint_for_non_uv(self, monkeypatch):
-        from entities.system import python_service
         monkeypatch.setattr(
-            python_service, "detect_env_manager",
+            tools, "detect_env_manager",
             lambda p: {"manager": "pip", "uv_managed": False, "uv_version": None},
         )
         assert tools._missing_module_hint("", "No module named 'x'") is None

@@ -1,6 +1,9 @@
 """环境工具的命令回执保真。"""
 
 import json
+import sys
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -15,3 +18,77 @@ def test_package_failure_retains_exit_code_and_stdout(monkeypatch: pytest.Monkey
     payload = json.loads(getattr(tools, f"{action}_python_packages")("example-package"))
     assert payload["returncode"] == 3 and payload["ok"] is False
     assert "resolver failed" in extract_error_text(payload)
+
+
+def test_uv_operations_pin_the_requested_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "target venv"
+    python = root / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (root / "pyvenv.cfg").write_text("uv = 0.12", encoding="utf-8")
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "other"))
+    monkeypatch.setattr(python_service, "which_tool", lambda name: "/tools/uv")
+    run = Mock(return_value=CommandResult(True, "[]", "", 0))
+    monkeypatch.setattr(python_service, "run_command", run)
+    assert python_service.get_installed_packages(str(python)) == []
+    assert python_service.install_packages(["pkg"], str(python)).ok
+    assert python_service.uninstall_packages(["pkg"], str(python)).ok
+    assert [call.args[0][:5] for call in run.call_args_list] == [
+        ["/tools/uv", "pip", action, "--python", str(python)] for action in ("list", "install", "uninstall")
+    ]
+    monkeypatch.setattr(python_service, "which_tool", lambda name: None)
+    monkeypatch.setattr(python_service, "is_pip_available", lambda _: True)
+    assert not python_service.install_packages(["pkg"], str(python)).ok
+    assert run.call_count == 3
+
+
+def test_conda_packages_use_the_exact_prefix_without_pip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "named env"
+    (root / "conda-meta").mkdir(parents=True)
+    exe = root / "python.exe"
+    exe.touch()
+    monkeypatch.setattr(python_service, "which_tool", lambda name: "conda")
+    packages = [{"name": "some-tool", "version": "1.0"}]
+    run = Mock(side_effect=[
+        CommandResult(True, json.dumps(packages), "", 0),
+        CommandResult(True, json.dumps({"envs": [str(root)], "active_prefix": str(root)}), "", 0),
+    ])
+    monkeypatch.setattr(python_service, "run_command", run)
+    monkeypatch.setattr(python_service, "get_python_version_info", lambda _: None)
+    assert python_service.get_installed_packages(str(exe)) == packages
+    assert run.call_args.args[0] == ["conda", "list", "--prefix", str(root), "--json"]
+    env, = python_service.list_conda_environments()
+    assert env["is_active"] and env["path"] == str(root)
+
+
+def test_host_without_pip_keeps_package_location_and_unknown_mirror(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(python_service.importlib.util, "find_spec", lambda _: None)
+    run = Mock()
+    monkeypatch.setattr(python_service, "run_command", run)
+    info = python_service.get_python_info()
+    assert info["site_packages"] and not info["pip_available"]
+    assert python_service.get_pip_config()["current_mirror"] is None
+    assert python_service.is_pip_available(sys.executable) is False
+    run.assert_not_called()
+
+
+def test_global_uv_does_not_imply_pipx(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(python_service, "which_tool", lambda name: f"/user/.local/bin/{name}")
+    run = Mock(side_effect=[CommandResult(True, "uv 0.12.0", "", 0), CommandResult(True, "uvicorn 1.0", "", 0)])
+    monkeypatch.setattr(python_service, "run_command", run)
+    info = python_service.get_comprehensive_uv_info()
+    assert info["installed"] and info["version"] == "0.12.0" and info["global_available"]
+    assert not info["pipx_installed"] and info["installed_via"] is None
+
+
+def test_package_search_filters_before_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
+    packages = [{"name": f"other-{i}", "version": "0.1"} for i in range(100)]
+    packages += [{"name": name, "version": "1.0"} for name in ("my.package", "My_Package-extra")]
+    monkeypatch.setattr(python_service, "get_installed_packages", lambda: packages)
+    page = json.loads(tools.list_python_packages())
+    assert page["total"] == 102 and page["next_offset"] == 100
+    assert json.loads(tools.list_python_packages(offset=page["next_offset"]))["packages"] == packages[-2:]
+    match = json.loads(tools.list_python_packages("my-package", limit=1))
+    assert match == {"packages": [packages[-2]], "total": 2, "next_offset": 1}
+    assert json.loads(tools.list_python_packages("missing")) == {"packages": [], "total": 0}
+    assert "error" in json.loads(tools.list_python_packages(limit=0))

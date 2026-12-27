@@ -245,9 +245,9 @@ def run_command(command: Union[str, List[str]], timeout_sec: int = 300, env_vars
 
 @dual_mode
 def which_tool(tool: str) -> Optional[str]:
-    """获取工具在系统中的完整路径"""
+    """按实际子进程的 PATH 定位工具，包含图形界面启动时补充的路径。"""
     try:
-        path = shutil.which(tool)
+        path = shutil.which(tool, path=shell_environment().get("PATH"))
         if path:
             log(f"✅ 找到工具: {tool} -> {path}", "DEBUG")
         else:

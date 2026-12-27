@@ -14,6 +14,28 @@ export interface AgentStatusResponse {
   } | null;
 }
 
+/** Python 环境面板读取的宿主和包管理器状态。 */
+export interface PythonStatus {
+  current_python?: {
+    python_path: string;
+    python_version: string;
+    pip_available: boolean;
+    pip_version?: string | null;
+    venv_active: boolean;
+    venv_path?: string | null;
+    site_packages?: string | null;
+    managed_by: string;
+  };
+  uv_info?: { installed: boolean; version?: string | null };
+  conda_info?: { installed: boolean; version?: string | null };
+}
+
+export interface PipMirrorInfo {
+  pip_available?: boolean;
+  index_url?: string | null;
+  current_mirror?: string | null;
+}
+
 /** 已安装 Python 包（GET /system/python/packages） */
 export interface PythonPackage {
   name: string;

@@ -17,7 +17,7 @@ Model Experience（run_shell_command 便签键空间守卫 + 失败归因 notes�
 - 模型看到什么：命令 token 触碰记忆便签树（便签索引键误作相对路径，或路径解析
   进便签树）时执行前直接拒绝，返回 guard=memory_notes 结构化错误与 notes 工具
   路由指引（不消耗一次执行）；其余失败命令命中归因模式时，结果 notes 附带事实
-  陈述（键空间归属、解释器为 uv venv 且不含 pip）。前台超时保留已捕获的部分输出和未确认状态。
+  陈述（键空间归属、PATH 中的 Python 环境与缺失模块）。前台超时保留已捕获的部分输出和未确认状态。
 - token 影响：拦截/失败时 +50~200 字符，部分输出沿用正常截断和落盘上限，属 tool_chain 尾部动态区
 - 缓存影响：不触碰任何前缀层（notes 在工具结果内，volatile 语义）
 
@@ -45,10 +45,10 @@ import json
 import os
 import re
 import shlex
-import sys
 import time
 from typing import Any, Dict, List, Literal, Optional
 
+from core.python_env import detect_env_manager, shell_python
 from entities._sdk import (
     ErrorCause,
     PresentedToolResult,
@@ -924,23 +924,19 @@ def _redundant_workspace_prefix(command: str, cwd: str = "") -> Optional[str]:
 
 
 # Python 缺失模块错误（No module named xxx / ModuleNotFoundError: No module named 'xxx'）
-_MISSING_MODULE_RE = re.compile(r"No module named '?[\w.]+'?")
+_MISSING_MODULE_RE = re.compile(r"No module named '?([\w.]+)'?")
 
 
 def _missing_module_hint(stdout: str, stderr: str) -> Optional[str]:
-    """uv 管理环境下缺失模块错误的环境事实提示（当前解释器为 uv venv、不含 pip）。
-
-    只陈述事实不做操作建议；非 uv 环境无此事实差异，不提示。无命中返回 None。
-    """
-    if not _MISSING_MODULE_RE.search(f"{stdout}\n{stderr}"):
+    """提示 PATH 中的 uv 环境，不从其他模块导入失败推断 pip 状态。"""
+    match = _MISSING_MODULE_RE.search(stderr) or _MISSING_MODULE_RE.search(stdout)
+    if not match:
         return None
-    import shutil
-
-    from entities.system.python_service import detect_env_manager
-    python3 = shutil.which("python3") or sys.executable
-    if detect_env_manager(python3).get("manager") != "uv":
+    shell = shell_python()
+    if not shell or not detect_env_manager(shell[1])["uv_managed"]:
         return None
-    return "注意: 当前 python3 是 uv 创建的 venv（不含 pip）"
+    missing = "，本次运行报告不含 pip" if match.group(1) == "pip" else ""
+    return f"PATH 中的 {shell[0]} 位于 uv 创建的虚拟环境{missing}"
 
 
 def _shell_violation(command: str, ws_root: str, cwd: str) -> str:

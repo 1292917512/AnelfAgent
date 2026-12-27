@@ -3,11 +3,12 @@
 import { api } from "./client";
 import type {
   AgentStatusResponse,
-  ConfigValues,
   LifecycleService,
   LogEntry,
   LogStats,
+  PipMirrorInfo,
   PythonPackage,
+  PythonStatus,
   StartupNode,
   ThinkingSnapshot,
   RuntimeComponents,
@@ -40,9 +41,9 @@ export const uiApi = {
 
 export const systemApi = {
   info: () => api.get("/system/info"),
-  python: () => api.get<ConfigValues>("/system/python"),
+  python: () => api.get<PythonStatus>("/system/python"),
   pythonPackages: () => api.get<PythonPackage[]>("/system/python/packages"),
-  pipMirror: () => api.get<ConfigValues>("/system/python/pip-mirror"),
+  pipMirror: () => api.get<PipMirrorInfo>("/system/python/pip-mirror"),
   setPipMirror: (mirrorName: string) => api.post("/system/python/pip-mirror", { mirror_name: mirrorName }),
   git: () => api.get("/system/git"),
   setGit: (key: string, value: string) => api.put("/system/git", { key, value }),

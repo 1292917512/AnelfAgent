@@ -3,9 +3,9 @@
 自检策略（模块加载时执行，极低开销）：
 - Git 工具：检测到 git 命令才注册，避免在无 git 环境下污染工具池
 
-模型可见：包管理结果包含退出码与输出，失败可沿统一契约归纳。
-Token 影响：仅工具回执增加退出码字段。
-缓存影响：不修改稳定前缀。
+模型可见：包名检索与分页回执、安装和卸载的退出码与输出。
+Token 影响：查询参数增加数十 token，按包名查询可省去整页无关包信息。
+缓存影响：分页和包状态只进入工具回执，工具定义不随环境变化。
 """
 
 from __future__ import annotations
@@ -13,10 +13,11 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 
 from core.log import log
-from entities._sdk import entity, error_from_exception, get_context_usage, tool
+from entities._sdk import ErrorCause, entity, error_from_exception, get_context_usage, tool, tool_error
 
 # 耦合点：读取文件系统实体的沙箱配置需访问其模块级私有成员
 # （entities 内部允许直接 import 模块级私有成员，集中在此声明）
@@ -96,20 +97,34 @@ def get_python_status() -> str:
 
 
 @tool(name="list_python_packages", concurrency_safe=True, group="environment")
-def list_python_packages() -> str:
-    """列出当前 Python 环境中已安装的所有包及其版本（pip 环境走 pip list，uv 环境自动回退 uv pip list）。"""
+def list_python_packages(query: str = "", offset: int = 0, limit: int = 100) -> str:
+    """按包名查当前 Python 环境中的已安装包及版本。
+
+    Args:
+        query: 包名片段，忽略大小写及连字符、下划线、点号的差别。
+        offset: 从 0 开始，翻页时沿用相同查询并传入上次返回的 next_offset。
+        limit: 每页 1 至 100 个。
+    """
+    if offset < 0 or not 1 <= limit <= 100:
+        return tool_error("offset 不能为负，limit 须在 1 至 100 之间", cause=ErrorCause.PARAM, retryable=False)
     try:
         from entities.system.python_service import get_installed_packages
         packages = get_installed_packages()
-        if len(packages) > 100:
-            return json.dumps({
-                "packages": packages[:100],
-                "total": len(packages),
-                "note": "仅显示前 100 个",
-            }, ensure_ascii=False)
-        return json.dumps({"packages": packages, "total": len(packages)}, ensure_ascii=False)
+        if query.strip():
+            needle = _package_key(query.strip())
+            packages = [p for p in packages if needle in _package_key(p["name"])]
+        page = packages[offset:offset + limit]
+        result: dict[str, object] = {"packages": page, "total": len(packages)}
+        if offset + len(page) < len(packages):
+            result["next_offset"] = offset + len(page)
+        return json.dumps(result, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action="列出已安装包")
+
+
+def _package_key(name: str) -> str:
+    """Python 分发包名称的标准化比较键。"""
+    return re.sub(r"[-_.]+", "-", name.casefold())
 
 
 @tool(name="get_pip_mirror_info", concurrency_safe=True, group="environment")
@@ -145,8 +160,6 @@ def install_python_packages(packages: str) -> str:
             "stdout": result.stdout[-2000:],
             "stderr": result.stderr[-2000:],
         }
-        if not result.ok:
-            payload["hint"] = "安装失败：可检查镜像源（get_pip_mirror_info）或网络后重试"
         return json.dumps(payload, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action=f"安装 Python 包 {packages}")

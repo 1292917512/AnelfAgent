@@ -2,6 +2,39 @@ import AxeBuilder from "@axe-core/playwright";
 import { test, expect, mockApi, openWebChat } from "./fixtures";
 import type { ConfigMetaItem, RecallTestResult, ToolItem } from "../src/lib/types";
 
+test("Python settings show the active interpreter and search normalized package names", async ({ page, isMobile }) => {
+  if (isMobile) await page.setViewportSize({ width: 360, height: 800 });
+  const python = "/opt/shared/project with spaces/AnelfAgent/long-environment-directory/bin/python";
+  let mirrorCalls = 0;
+  await page.route("**/api/system/python", (route) => route.fulfill({ json: {
+    current_python: { python_path: python, python_version: "3.12.1", managed_by: "uv",
+      venv_active: true, venv_path: "/opt/shared", site_packages: "/opt/shared/lib/site-packages", pip_available: false },
+    uv_info: { installed: true, version: "0.10.0" },
+  } }));
+  await page.route("**/api/system/python/packages", (route) => route.fulfill({ json: [
+    { name: "other", version: "2.0" }, { name: "My-Package", version: "1.2.3" },
+  ] }));
+  await page.route("**/api/system/python/pip-mirror", (route) => {
+    mirrorCalls++;
+    return route.fulfill({ json: {} });
+  });
+  await page.goto("/webui/settings?tab=python");
+  await expect(page.getByText(python, { exact: true })).toBeVisible();
+  await expect(page.getByText("0.10.0", { exact: true })).toBeVisible();
+  const input = page.getByRole("searchbox", { name: "Search package names" });
+  const list = page.getByRole("list", { name: "Installed Packages" });
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+  await input.fill("my_package");
+  await expect(list.getByRole("listitem")).toHaveCount(1);
+  await expect(list).toContainText("1.2.3");
+  await input.fill("unknown");
+  await expect(page.getByText("No matching packages")).toBeVisible();
+  await input.clear();
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+  expect(mirrorCalls).toBe(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 test("entity reload targets its owning module and keeps failures, filters and narrow layouts usable", async ({ page, isMobile }, info) => {
   if (isMobile) await page.setViewportSize({ width: 360, height: 800 });
   let calls = 0;

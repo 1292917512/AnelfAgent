@@ -1,678 +1,238 @@
-"""
-Python环境管理工具
-提供Python、Conda、uv等工具的检测、安装、配置和包管理功能
+"""解释器、环境管理器和包清单检测。
+
+模型看到指定解释器的环境、包版本和实际命令回执，未知的安装来源留空。
+Token 影响仅限环境工具结果，不增加常驻说明。
+缓存影响限于动态回执，安装后的查询重新读取环境。
 """
 
+from __future__ import annotations
+
+import importlib
+import importlib.util
 import json
 import os
 import platform
 import re
 import sys
+import sysconfig
+from importlib import metadata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from core.async_helper import AsyncHelper
 from core.command import CommandResult, run_command, which_tool
 from core.log import log
-from core.python_env import clear_env_cache, detect_env_manager
+from core.python_env import clear_env_cache, detect_env_manager, python_prefix
 
 dual_mode = AsyncHelper.dual_mode
 
-# pip可用性缓存
-_pip_availability_cache: Dict[str, bool] = {}
 
-# ==================== pip 工具检测 ====================
+def _is_host(executable: str) -> bool:
+    """按解释器入口比较。不同虚拟环境的符号链接可能指向同一个底层文件。"""
+    return Path(executable).absolute() == Path(sys.executable).absolute()
+
 
 @dual_mode
 def is_pip_available(python_path: Optional[str] = None) -> bool:
-    """检查指定Python环境中pip是否可用（带缓存）"""
+    """当前环境直接检查模块，其他解释器自行报告状态。不缓存缺失或超时。"""
     python_exe = python_path or sys.executable
-    
-    # 检查缓存
-    if python_exe in _pip_availability_cache:
-        return _pip_availability_cache[python_exe]
-    
-    log(f"🔍 检查pip可用性: {python_exe}", "DEBUG")
-    
-    try:
-        # 检查Python可执行文件
-        if not os.path.exists(python_exe):
-            log(f"❌ Python可执行文件不存在: {python_exe}", "WARNING")
-            _pip_availability_cache[python_exe] = False
-            return False
-        
-        # 快速检查pip模块
-        result = run_command([python_exe, "-m", "pip", "--version"], timeout_sec=5)
-        available = result.ok
-        
-        _pip_availability_cache[python_exe] = available
-        
-        if available:
-            log(f"✅ pip可用: {python_exe}", "DEBUG")
-        elif detect_env_manager(python_exe)['uv_managed']:
-            log(f"ℹ️ pip未安装（uv 管理的 venv 默认不含 pip，属正常状态）: {python_exe}", "INFO")
-        else:
-            log(f"❌ pip不可用: {python_exe} - {result.stderr}", "WARNING")
-        
-        return available
-    except Exception as e:
-        log(f"❌ pip可用性检查异常: {python_exe} - {str(e)}", "ERROR")
-        _pip_availability_cache[python_exe] = False
+    if _is_host(python_exe):
+        return importlib.util.find_spec("pip") is not None
+    if not Path(python_exe).is_file():
         return False
+    return run_command(
+        [python_exe, "-m", "pip", "--version"], timeout_sec=5, expected_returncodes=(1,),
+    ).ok
 
 
-def clear_pip_cache():
-    """清空pip与环境管理器检测缓存"""
-    global _pip_availability_cache
-    _pip_availability_cache.clear()
+def clear_pip_cache() -> None:
+    """包环境变动后使模块发现与文件标记同步失效。"""
+    importlib.invalidate_caches()
     clear_env_cache()
-    log("🧹 pip缓存已清空", "DEBUG")
 
-
-# ==================== Python 环境检测 ====================
 
 @dual_mode
 def get_python_info() -> Dict[str, Any]:
-    """获取当前Python环境的详细信息"""
-    log("🐍 获取当前Python环境信息", "DEBUG")
-    
-    try:
-        info = {
-            'python_path': sys.executable,
-            'python_version': f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-            'python_version_info': sys.version,
-            'pip_version': None,
-            'pip_available': False,
-            'venv_active': False,
-            'venv_path': None,
-            'site_packages': None,
-            'managed_by': 'pip',
-            'package_advice': None
-        }
-
-        # 检测环境管理器（uv / conda / pip）
-        manager_info = detect_env_manager(sys.executable)
-        info['managed_by'] = manager_info['manager']
-        if manager_info['uv_managed']:
-            info['package_advice'] = (
-                '该环境由 uv 管理：安装依赖使用 uv add（写入 pyproject.toml/uv.lock），'
-                '临时包使用 uv pip install；禁止 pip install / ensurepip，'
-                'pip 安装的包不受 uv.lock 追踪，会被 uv sync 清除'
-            )
-            log(f"🔧 环境管理器: uv (创建版本 {manager_info['uv_version'] or '未知'})", "DEBUG")
-        else:
-            log(f"🔧 环境管理器: {manager_info['manager']}", "DEBUG")
-        
-        log(f"🔍 Python可执行文件: {info['python_path']}", "DEBUG")
-        log(f"📊 Python版本: {info['python_version']}", "DEBUG")
-        
-        # 检测虚拟环境
-        if hasattr(sys, 'real_prefix') or (hasattr(sys, 'base_prefix') and sys.base_prefix != sys.prefix):
-            info['venv_active'] = True
-            info['venv_path'] = sys.prefix
-            log(f"🌿 检测到虚拟环境: {info['venv_path']}", "DEBUG")
-        else:
-            log("🏠 使用系统Python环境", "DEBUG")
-        
-        # 检查pip可用性
-        log("🔍 检查pip可用性", "DEBUG")
-        info['pip_available'] = is_pip_available(sys.executable)
-        
-        if info['pip_available']:
-            # 获取 pip 版本
-            pip_result = run_command([sys.executable, "-m", "pip", "--version"], timeout_sec=5)
-            if pip_result.ok:
-                pip_match = re.search(r'pip (\d+\.\d+\.\d+)', pip_result.stdout)
-                if pip_match:
-                    info['pip_version'] = pip_match.group(1)
-                    log(f"📦 pip版本: {info['pip_version']}", "DEBUG")
-                else:
-                    log("⚠️ 无法解析pip版本信息", "WARNING")
-            
-            # 获取 site-packages 路径
-            log("📂 获取site-packages路径", "DEBUG")
-            site_result = run_command([sys.executable, "-c", "import site; print(site.getsitepackages()[0])"], timeout_sec=3)
-            if site_result.ok:
-                info['site_packages'] = site_result.stdout.strip()
-                log(f"📚 site-packages: {info['site_packages']}", "DEBUG")
-            else:
-                log("⚠️ 无法获取site-packages路径", "WARNING")
-        else:
-            if info['managed_by'] == 'uv':
-                log("ℹ️ uv 管理环境 pip 缺失属正常，包信息可走 uv pip list", "INFO")
-            else:
-                log("⚠️ pip不可用，跳过相关信息获取", "WARNING")
-            
-        log("✅ Python环境信息获取完成", "DEBUG")
-        return info
-    except Exception as e:
-        log(f"❌ 获取Python环境信息失败: {str(e)}", "ERROR")
-        return {'error': str(e)}
+    """读取当前进程实际使用的 Python 路径、包目录和包管理器。"""
+    manager = detect_env_manager(sys.executable)
+    venv = hasattr(sys, "real_prefix") or sys.base_prefix != sys.prefix
+    available = is_pip_available(sys.executable)
+    pip_version = None
+    if available:
+        try:
+            pip_version = metadata.version("pip")
+        except metadata.PackageNotFoundError:
+            log("pip 模块可见，但未找到包版本元数据", "DEBUG")
+    return {
+        "python_path": sys.executable,
+        "python_version": platform.python_version(),
+        "python_version_info": sys.version,
+        "pip_version": pip_version,
+        "pip_available": available,
+        "venv_active": venv,
+        "venv_path": sys.prefix if venv else None,
+        "site_packages": sysconfig.get_path("purelib"),
+        "managed_by": manager["manager"],
+        "package_advice": "该环境由 uv 管理，项目依赖由 pyproject.toml 和 uv.lock 跟踪。" if manager["uv_managed"] else None,
+    }
 
 
 @dual_mode
 def find_python_installations() -> List[Dict[str, Any]]:
-    """查找系统中所有的Python安装"""
-    log("🔍 扫描系统中的Python安装", "DEBUG")
-    
-    installations = []
-    
-    # 检查 PATH 中的 Python
-    python_commands = ['python', 'python3', 'python3.8', 'python3.9', 'python3.10', 'python3.11', 'python3.12']
-    log(f"🔎 检查Python命令: {', '.join(python_commands)}", "DEBUG")
-    
-    found_count = 0
-    for cmd in python_commands:
-        python_path = which_tool(cmd)
-        if python_path:
-            version_info = get_python_version_info(python_path)
-            if version_info:
-                installations.append({
-                    'command': cmd,
-                    'path': python_path,
-                    'version': version_info['version'],
-                    'version_info': version_info['full_version']
-                })
-                found_count += 1
-                log(f"✅ 找到Python: {cmd} -> {python_path} (v{version_info['version']})", "DEBUG")
-    
-    # 去重（基于路径）
-    seen_paths = set()
-    unique_installations = []
-    for install in installations:
-        if install['path'] not in seen_paths:
-            seen_paths.add(install['path'])
-            unique_installations.append(install)
-    
-    dedupe_removed = len(installations) - len(unique_installations)
-    if dedupe_removed > 0:
-        log(f"🔄 去重处理，移除 {dedupe_removed} 个重复项", "DEBUG")
-    
-    log(f"✅ Python安装扫描完成，找到 {len(unique_installations)} 个唯一安装", "DEBUG")
-    return unique_installations
+    """列出 PATH 中的 Python 入口，按路径去重后才查询版本。"""
+    commands = ["python", "python3", *(f"python3.{minor}" for minor in range(8, max(14, sys.version_info.minor) + 1))]
+    installations: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    for command in commands:
+        path = which_tool(command)
+        if not path or Path(path) in seen:
+            continue
+        seen.add(Path(path))
+        version = get_python_version_info(path)
+        if version:
+            installations.append({"command": command, "path": path, "version": version["version"],
+                                  "version_info": version["full_version"]})
+    return installations
 
 
 @dual_mode
 def get_python_version_info(python_path: str) -> Optional[Dict[str, str]]:
-    """获取指定Python可执行文件的版本信息"""
-    log(f"🔍 获取Python版本信息: {python_path}", "DEBUG")
-    
-    try:
-        result = run_command([python_path, "--version"])
-        if result.ok:
-            version_line = result.stdout.strip() or result.stderr.strip()
-            version_match = re.search(r'Python (\d+\.\d+\.\d+)', version_line)
-            if version_match:
-                version_info = {
-                    'version': version_match.group(1),
-                    'full_version': version_line
-                }
-                log(f"✅ 版本信息获取成功: {version_info['version']}", "DEBUG")
-                return version_info
-            else:
-                log(f"❌ 无法解析版本信息: {version_line}", "WARNING")
-        else:
-            log(f"❌ Python版本命令失败: {result.stderr}", "WARNING")
-        return None
-    except Exception as e:
-        log(f"❌ 获取Python版本异常: {python_path} - {str(e)}", "ERROR")
-        return None
-
-
-# ==================== Conda 环境检测 ====================
-
-# conda 环境目录名白名单（防 f-string 命令拼接注入）
-_CONDA_ENV_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-
-
-def _is_valid_conda_env_name(env_name: str) -> bool:
-    """校验 conda 环境名是否只含安全字符（字母/数字/_/./-）。"""
-    return bool(env_name) and bool(_CONDA_ENV_NAME_RE.match(env_name))
+    """读取当前或其他解释器的版本，不为当前进程重复启动子进程。"""
+    if _is_host(python_path):
+        version = platform.python_version()
+        return {"version": version, "full_version": f"Python {version}"}
+    result = run_command([python_path, "--version"], timeout_sec=3)
+    line = result.stdout.strip() or result.stderr.strip()
+    match = re.search(r"Python (\d+\.\d+\.\d+)", line)
+    return {"version": match.group(1), "full_version": line} if result.ok and match else None
 
 
 @dual_mode
 def is_conda_installed() -> Tuple[bool, Optional[str], Optional[str]]:
-    """检查系统是否安装了Conda"""
-    log("🔍 检查Conda安装状态", "DEBUG")
-    
-    conda_path = which_tool("conda")
-    if not conda_path:
-        log("❌ Conda未安装或不在PATH中", "DEBUG")
+    """检测当前 PATH 的 Conda 命令。"""
+    path = which_tool("conda")
+    if not path:
         return False, None, None
-    
-    log(f"✅ 找到Conda: {conda_path}", "DEBUG")
-    
-    version_result = run_command("conda --version")
-    version = version_result.stdout.strip() if version_result.ok else "未知版本"
-    
-    if version_result.ok:
-        log(f"📊 Conda版本: {version}", "DEBUG")
-    else:
-        log("⚠️ 无法获取Conda版本", "WARNING")
-    
-    return True, conda_path, version
+    result = run_command([path, "--version"], timeout_sec=4)
+    return True, path, (result.stdout or result.stderr).strip() if result.ok else None
 
 
 @dual_mode
 def list_conda_environments() -> List[Dict[str, Any]]:
-    """列出所有Conda环境"""
-    log("🔍 列出Conda环境", "DEBUG")
-    
+    """按完整前缀读取环境，保留含空格的路径和同名环境。"""
+    conda = which_tool("conda")
+    if not conda:
+        return []
+    result = run_command([conda, "env", "list", "--json"], timeout_sec=6)
+    if not result.ok:
+        return []
     try:
-        # 使用 conda info --envs 获取环境列表
-        log("📋 使用 'conda info --envs' 获取环境列表", "DEBUG")
-        result = run_command("conda info --envs")
-        if not result.ok:
-            log(f"❌ conda info --envs 命令失败: {result.stderr}", "WARNING")
-            return []
-        
-        environments = []
-        current_prefix = os.environ.get('CONDA_PREFIX', '')
-        log(f"🏠 当前Conda前缀: {current_prefix}", "DEBUG")
-        
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            if not line or line.startswith('#'):
-                continue
-            
-            # 解析环境行：name    *    /path/to/env
-            parts = line.split()
-            if len(parts) >= 2:
-                env_name = parts[0]
-                env_path = parts[-1]  # 最后一个是路径
-                is_active = '*' in parts  # 当前激活的环境有 * 标记
-                
-                # 跳过无效路径
-                if not os.path.exists(env_path):
-                    log(f"⚠️ 环境路径不存在，跳过: {env_path}", "WARNING")
-                    continue
-                
-                # 获取环境中的 Python 版本
-                python_path = Path(env_path) / ('python.exe' if platform.system() == 'Windows' else 'bin/python')
-                python_version = None
-                
-                if python_path.exists():
-                    version_info = get_python_version_info(str(python_path))
-                    python_version = version_info['version'] if version_info else None
-                
-                environments.append({
-                    'name': env_name,
-                    'path': env_path,
-                    'python_version': python_version,
-                    'is_active': is_active or env_path == current_prefix
-                })
-                
-                log(f"✅ 找到Conda环境: {env_name} ({'激活' if is_active else '未激活'})", "DEBUG")
-        
-        log(f"✅ Conda环境列表获取完成，共 {len(environments)} 个环境", "DEBUG")
-        return environments
-        
-    except Exception as e:
-        log(f"❌ 列出Conda环境失败，尝试JSON方法: {str(e)}", "WARNING")
-        # 回退方法：使用JSON格式
-        try:
-            log("🔄 使用 'conda env list --json' 作为备选方法", "DEBUG")
-            result = run_command("conda env list --json")
-            if not result.ok:
-                log(f"❌ conda env list --json 也失败: {result.stderr}", "ERROR")
-                return []
-            
-            data = json.loads(result.stdout)
-            environments = []
-            current_prefix = os.environ.get('CONDA_PREFIX', '')
-            
-            env_paths = data.get('envs', [])
-            log(f"📂 从JSON获取到 {len(env_paths)} 个环境路径", "DEBUG")
-            
-            for env_path in env_paths:
-                if not os.path.exists(env_path):
-                    log(f"⚠️ 环境路径不存在，跳过: {env_path}", "WARNING")
-                    continue
-                
-                # 从路径中提取环境名
-                env_name = Path(env_path).name
-                
-                # 特殊处理 base 环境
-                if 'miniconda3' in env_path or 'anaconda3' in env_path:
-                    if env_name in ['miniconda3', 'anaconda3']:
-                        env_name = 'base'
-                
-                # 获取环境中的 Python 版本
-                python_path = Path(env_path) / ('python.exe' if platform.system() == 'Windows' else 'bin/python')
-                python_version = None
-                
-                if python_path.exists():
-                    version_info = get_python_version_info(str(python_path))
-                    python_version = version_info['version'] if version_info else None
-                
-                environments.append({
-                    'name': env_name,
-                    'path': env_path,
-                    'python_version': python_version,
-                    'is_active': env_path == current_prefix
-                })
-                
-                log(f"✅ 找到Conda环境: {env_name} ({'激活' if env_path == current_prefix else '未激活'})", "DEBUG")
-            
-            log(f"✅ Conda环境列表获取完成（JSON方法），共 {len(environments)} 个环境", "DEBUG")
-            return environments
-            
-        except Exception as json_error:
-            log(f"❌ JSON方法也失败: {str(json_error)}", "ERROR")
-            return []
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        log("Conda 未返回有效的环境清单 JSON", "DEBUG")
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("envs"), list):
+        return []
+    active = data.get("active_prefix") or os.environ.get("CONDA_PREFIX")
+    base = data.get("root_prefix")
+    environments: list[dict[str, Any]] = []
+    for path in data["envs"]:
+        if not isinstance(path, str) or not path or not Path(path).is_dir():
+            continue
+        prefix = Path(path)
+        python = prefix / ("python.exe" if os.name == "nt" else "bin/python")
+        version = get_python_version_info(str(python)) if python.is_file() else None
+        environments.append({
+            "name": "base" if isinstance(base, str) and base and prefix == Path(base) else prefix.name,
+            "path": path,
+            "python_version": version["version"] if version else None,
+            "is_active": isinstance(active, str) and bool(active) and prefix == Path(active),
+        })
+    return environments
 
-
-# ==================== 包管理 ====================
 
 @dual_mode
 def get_installed_packages(python_path: Optional[str] = None) -> List[Dict[str, str]]:
-    """获取指定Python环境中已安装的包列表"""
-    python_exe = python_path or sys.executable
-    log(f"📦 获取已安装包列表: {python_exe}", "DEBUG")
-    
-    try:
-        # 确保路径存在且可执行
-        if not os.path.exists(python_exe):
-            log(f"❌ Python可执行文件不存在: {python_exe}", "ERROR")
-            return []
-        
-        # 检查pip可用性
-        if not is_pip_available(python_exe):
-            if detect_env_manager(python_exe)['uv_managed']:
-                log("🔄 pip未安装，回退到 uv pip list", "DEBUG")
-                return _get_uv_packages(python_exe)
-            log(f"❌ pip不可用，无法获取包列表: {python_exe}", "WARNING")
-            return []
-        
-        # 对于 conda 环境，使用特殊处理方法
-        if 'conda' in python_exe or 'miniconda' in python_exe or 'anaconda' in python_exe:
-            log("🐍 检测到Conda环境，使用Conda包管理", "DEBUG")
-            return _get_conda_packages(python_exe)
-        
-        # 标准 Python 环境处理
-        log("🐍 使用标准Python环境包管理", "DEBUG")
-        return _get_standard_packages(python_exe)
-        
-    except Exception as e:
-        log(f"❌ 获取包列表失败: {python_exe} - {str(e)}", "ERROR")
+    """读取指定环境的包，由环境管理器列出，未配置管理器时仍可读取本进程元数据。"""
+    python = python_path or sys.executable
+    if not Path(python).is_file():
+        log(f"无法定位 Python 解释器: {python}", "WARNING")
         return []
-
-
-def _get_uv_packages(python_exe: str) -> List[Dict[str, str]]:
-    """通过 uv pip list 获取 uv 管理环境的包列表（适用于无 pip 的 uv venv）"""
-    log(f"📦 使用 'uv pip list' 获取包列表: {python_exe}", "DEBUG")
-
-    if not which_tool("uv"):
-        log("❌ uv 命令不可用，无法获取包列表", "WARNING")
-        return []
-
-    result = run_command(["uv", "pip", "list", "--python", python_exe, "--format", "json"], timeout_sec=15)
-    if not result.ok or not result.stdout.strip():
-        log(f"❌ uv pip list 命令失败: {result.stderr}", "WARNING")
-        return []
-
-    packages = []
-    try:
-        for pkg in json.loads(result.stdout):
-            packages.append({
-                'name': pkg.get('name', ''),
-                'version': pkg.get('version', '')
-            })
-        log(f"✅ uv包列表获取成功，共 {len(packages)} 个包", "DEBUG")
-    except json.JSONDecodeError as e:
-        log(f"❌ 解析uv包JSON失败: {str(e)}", "WARNING")
-    return packages
-
-
-def _get_conda_packages(python_exe: str) -> List[Dict[str, str]]:
-    """获取Conda环境的包列表"""
-    log(f"🐍 获取Conda环境包列表: {python_exe}", "DEBUG")
-    packages = []
-    
-    # 使用 conda list 获取包列表
-    env_path = str(Path(python_exe).parent.parent)
-    env_name = Path(env_path).name
-    
-    log(f"🏠 Conda环境: {env_name} (路径: {env_path})", "DEBUG")
-    
-    # 如果是 base 环境，直接用 conda list
-    if env_name in ['miniconda3', 'anaconda3', 'conda']:
-        log("🔧 使用 'conda list --json' 获取base环境包", "DEBUG")
-        result = run_command("conda list --json")
-    elif not _is_valid_conda_env_name(env_name):
-        # 环境名含注入字符，拒绝拼入命令，回退 pip 方式
-        log(f"❌ Conda环境名含非法字符，拒绝拼接命令: {env_name!r}", "ERROR")
-        return _get_standard_packages(python_exe)
-    else:
-        log(f"🔧 使用 'conda list -n {env_name} --json' 获取环境包", "DEBUG")
-        result = run_command(f"conda list -n {env_name} --json")
-    
-    if result.ok and result.stdout.strip():
-        try:
-            conda_packages = json.loads(result.stdout)
-            for pkg in conda_packages:
-                if isinstance(pkg, dict):
-                    packages.append({
-                        'name': pkg.get('name', ''),
-                        'version': pkg.get('version', '')
-                    })
-            log(f"✅ Conda包列表获取成功，共 {len(packages)} 个包", "DEBUG")
+    manager = detect_env_manager(python)["manager"]
+    if manager == "uv" and (uv := which_tool("uv")):
+        packages = _read_packages([uv, "pip", "list", "--python", python, "--format", "json"])
+        if packages is not None:
             return packages
-        except json.JSONDecodeError as e:
-            log(f"❌ 解析Conda包JSON失败: {str(e)}", "WARNING")
-    else:
-        log(f"❌ conda list 命令失败: {result.stderr}", "WARNING")
-    
-    # 回退到 pip 方式
-    log("🔄 回退到pip方式获取包列表", "DEBUG")
-    return _get_standard_packages(python_exe)
+    if manager == "conda" and (conda := which_tool("conda")):
+        packages = _read_packages([conda, "list", "--prefix", str(python_prefix(python)), "--json"])
+        if packages is not None:
+            return packages
+    if is_pip_available(python):
+        packages = _read_packages([python, "-m", "pip", "list", "--format=json", "--disable-pip-version-check"])
+        if packages is not None:
+            return packages
+    if _is_host(python):
+        installed = {dist.name: dist.version for dist in metadata.distributions() if dist.name}
+        return [{"name": name, "version": installed[name]} for name in sorted(installed, key=str.casefold)]
+    log(f"无法读取指定环境的包清单: {python}", "WARNING")
+    return []
 
 
-def _get_standard_packages(python_exe: str) -> List[Dict[str, str]]:
-    """获取标准Python环境的包列表"""
-    log(f"📦 获取标准Python环境包列表: {python_exe}", "DEBUG")
-    packages = []
-    
+def _read_packages(command: list[str]) -> list[dict[str, str]] | None:
+    """统一解析管理器的 JSON 输出，区分空环境和读取失败。"""
+    result = run_command(command, timeout_sec=15)
+    if not result.ok:
+        return None
     try:
-        # 检查 Python 可执行文件
-        if not os.path.exists(python_exe):
-            log(f"❌ Python可执行文件不存在: {python_exe}", "ERROR")
-            return []
-        
-        # 检查是否可以执行
-        test_result = run_command([python_exe, "--version"])
-        if not test_result.ok:
-            log(f"❌ Python可执行文件无法运行: {python_exe}", "ERROR")
-            return []
-        
-        # 使用 pip list --format=json 获取包列表
-        log("🔧 使用 'pip list --format=json' 获取包列表", "DEBUG")
-        result = run_command([python_exe, "-m", "pip", "list", "--format=json"], timeout_sec=10)
-        
-        if result.ok and result.stdout.strip():
-            try:
-                packages_data = json.loads(result.stdout)
-                for pkg in packages_data:
-                    packages.append({
-                        'name': pkg.get('name', ''),
-                        'version': pkg.get('version', '')
-                    })
-                log(f"✅ pip包列表获取成功，共 {len(packages)} 个包", "DEBUG")
-                return packages
-            except json.JSONDecodeError as e:
-                log(f"❌ 解析pip包JSON失败: {str(e)}", "WARNING")
-        
-        # 回退方法：使用标准格式
-        log("🔄 使用标准格式作为备选方法", "DEBUG")
-        result = run_command([python_exe, "-m", "pip", "list"], timeout_sec=10)
-        if result.ok:
-            lines = result.stdout.splitlines()
-            for line in lines[2:]:  # 跳过头部
-                parts = line.strip().split()
-                if len(parts) >= 2:
-                    packages.append({
-                        'name': parts[0],
-                        'version': parts[1]
-                    })
-            log(f"✅ pip包列表获取成功（标准格式），共 {len(packages)} 个包", "DEBUG")
-        else:
-            log(f"❌ pip list 命令失败: {result.stderr}", "ERROR")
-        
-        return packages
-    except Exception as e:
-        log(f"❌ 获取标准包列表失败: {python_exe} - {str(e)}", "ERROR")
-        return []
+        packages = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        log(f"{command[0]} 未返回有效的包清单 JSON", "DEBUG")
+        return None
+    if not isinstance(packages, list):
+        return None
+    return [{"name": pkg["name"], "version": str(pkg.get("version") or "")}
+            for pkg in packages if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg["name"]]
 
-
-# ==================== uv 工具检测和安装 ====================
 
 @dual_mode
-def get_comprehensive_uv_info(python_path: Optional[str] = None, packages: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
-    """获取全面的 uv 安装信息 - 检测 pip 和 pipx 两种安装方式"""
-    log("🔍 获取uv工具安装信息", "DEBUG")
-    
-    info: Dict[str, Any] = {
-        'installed': False,
-        'version': None,
-        'installed_via': None,
-        'pip_installed': False,
-        'pipx_installed': False,
-        'global_available': False
+def get_comprehensive_uv_info(
+    python_path: Optional[str] = None, packages: Optional[List[Dict[str, str]]] = None,
+) -> Dict[str, Any]:
+    """区分 PATH 可执行文件和包清单中的安装记录，不靠目录名猜测安装来源。"""
+    package = next((p for p in packages or [] if p.get("name", "").casefold() == "uv"), None)
+    uv = which_tool("uv")
+    version = None
+    if uv:
+        result = run_command([uv, "--version"], timeout_sec=3)
+        match = re.search(r"uv (\S+)", result.stdout) if result.ok else None
+        if match:
+            version = match.group(1)
+    pipx_version = None
+    available, pipx = is_pipx_installed()
+    if available and pipx:
+        command = [sys.executable, "-m", "pipx"] if pipx == f"{sys.executable} -m pipx" else [pipx]
+        result = run_command([*command, "list", "--short"], timeout_sec=5)
+        match = re.search(r"(?m)^[ \t]*uv[ \t]+(\S+)", result.stdout) if result.ok else None
+        if match:
+            pipx_version = match.group(1)
+    return {
+        "installed": bool(version or package or pipx_version),
+        "version": version or (package or {}).get("version") or pipx_version,
+        "installed_via": "pip" if package else "pipx" if pipx_version else None,
+        "pip_installed": bool(package),
+        "pipx_installed": bool(pipx_version),
+        "global_available": bool(uv),
     }
-    
-    # 1. 检查当前 Python 环境中是否安装了 uv（pip 方式）
-    if packages:
-        log("📦 检查当前环境中的uv包", "DEBUG")
-        for pkg in packages:
-            pkg_name = pkg.get('name', '').lower()
-            if pkg_name == 'uv':
-                info['pip_installed'] = True
-                info['installed'] = True
-                info['version'] = pkg.get('version', '未知')
-                info['installed_via'] = 'pip'
-                log(f"✅ 通过pip找到uv: v{info['version']}", "DEBUG")
-                break
-    
-    # 2. 检查全局是否有 uv 命令可用（pipx 方式或其他全局安装）
-    log("🌍 检查全局uv命令", "DEBUG")
-    uv_global_path = which_tool("uv")
-    if uv_global_path:
-        info['global_available'] = True
-        log(f"✅ 找到全局uv命令: {uv_global_path}", "DEBUG")
-        
-        # 获取全局 uv 版本
-        global_version_result = run_command("uv --version")
-        if global_version_result.ok:
-            # 解析版本信息，格式通常为 "uv 0.4.18" 或 "uv 0.4.18 (xxxx)"
-            version_match = re.search(r'uv (\d+\.\d+\.\d+)', global_version_result.stdout)
-            if version_match:
-                global_version = version_match.group(1)
-                log(f"📊 全局uv版本: {global_version}", "DEBUG")
-                
-                # 如果当前环境没有 uv，则使用全局版本
-                if not info['pip_installed']:
-                    info['installed'] = True
-                    info['version'] = global_version
-                    info['installed_via'] = _detect_uv_install_method(uv_global_path)
-                    log(f"🔧 使用全局uv，安装方式: {info['installed_via']}", "DEBUG")
-    
-    # 3. 具体检查 pipx 安装的 uv
-    log("🔍 检查pipx是否安装了uv", "DEBUG")
-    pipx_installed, pipx_cmd = is_pipx_installed()
-    if pipx_installed:
-        log(f"✅ pipx可用: {pipx_cmd}", "DEBUG")
-        # 检查 pipx 是否安装了 uv
-        try:
-            if pipx_cmd and "python" in pipx_cmd:
-                # 使用 python -m pipx
-                pipx_list_result = run_command([sys.executable, "-m", "pipx", "list", "--short"])
-            else:
-                # 使用 pipx 命令
-                pipx_list_result = run_command(["pipx", "list", "--short"])
-            
-            if pipx_list_result.ok and 'uv' in pipx_list_result.stdout:
-                info['pipx_installed'] = True
-                log("✅ pipx中安装了uv", "DEBUG")
-                
-                # 如果当前环境没有 pip 安装的 uv，标记为 pipx 安装
-                if not info['pip_installed']:
-                    info['installed'] = True
-                    info['installed_via'] = 'pipx'
-        except Exception as e:
-            log(f"❌ 检查pipx uv安装时出错: {str(e)}", "WARNING")
-    else:
-        log("❌ pipx未安装或不可用", "DEBUG")
-    
-    status_summary = f"安装状态: {'已安装' if info['installed'] else '未安装'}"
-    if info['installed']:
-        status_summary += f", 版本: {info['version']}, 方式: {info['installed_via']}"
-    log(f"📊 uv工具状态总结: {status_summary}", "INFO")
-    
-    return info
-
-
-def _detect_uv_install_method(uv_path: str) -> str:
-    """检测 uv 的安装方式"""
-    log(f"🔍 检测uv安装方式: {uv_path}", "DEBUG")
-    
-    try:
-        uv_path_lower = uv_path.lower()
-        
-        # pipx 安装通常在特定路径
-        if '.local/bin' in uv_path_lower or 'pipx' in uv_path_lower:
-            log("🔧 检测到pipx安装方式（Unix路径）", "DEBUG")
-            return 'pipx'
-        
-        # Windows pipx 路径
-        if 'appdata' in uv_path_lower and 'roaming' in uv_path_lower:
-            log("🔧 检测到pipx安装方式（Windows路径）", "DEBUG")
-            return 'pipx'
-        
-        # 检查是否在 Python 环境的 Scripts 或 bin 目录中
-        python_scripts_paths = [
-            sys.prefix + '/Scripts',  # Windows Python 环境
-            sys.prefix + '/bin',      # Unix Python 环境  
-            sys.base_prefix + '/Scripts',
-            sys.base_prefix + '/bin'
-        ]
-        
-        for scripts_path in python_scripts_paths:
-            scripts_normalized = scripts_path.lower().replace('\\', '/')
-            uv_normalized = uv_path_lower.replace('\\', '/')
-            if scripts_normalized in uv_normalized:
-                log("🔧 检测到pip安装方式", "DEBUG")
-                return 'pip'
-        
-        # 默认推测为 pipx（如果在全局路径中）
-        log("🔧 默认推测为pipx安装方式", "DEBUG")
-        return 'pipx'
-        
-    except Exception as e:
-        log(f"❌ 检测uv安装方式失败: {str(e)}", "WARNING")
-        return '未知'
-
-
 
 
 @dual_mode
 def is_pipx_installed() -> Tuple[bool, Optional[str]]:
-    """检查 pipx 是否安装"""
-    log("🔍 检查pipx安装状态", "DEBUG")
-    
-    pipx_path = which_tool("pipx")
-    if pipx_path:
-        log(f"✅ 找到pipx命令: {pipx_path}", "DEBUG")
-        return True, pipx_path
-    
-    # 检查是否通过 python -m pipx 可用
-    result = run_command([sys.executable, "-m", "pipx", "--version"])
-    if result.ok:
-        log("✅ pipx通过python模块可用", "DEBUG")
+    """检测 PATH 或当前解释器可用的 pipx 入口。"""
+    if path := which_tool("pipx"):
+        return True, path
+    if importlib.util.find_spec("pipx") is not None:
         return True, f"{sys.executable} -m pipx"
-    
-    log("❌ pipx未安装或不可用", "DEBUG")
     return False, None
-
 
 
 # ==================== pip 镜像源管理 ====================
@@ -704,8 +264,9 @@ def get_pip_config(python_path: Optional[str] = None) -> Dict[str, Any]:
     }
     
     # 检查pip可用性
-    if not is_pip_available(python_exe):
-        log(f"❌ pip不可用，返回默认配置: {python_exe}", "WARNING")
+    config_info["pip_available"] = is_pip_available(python_exe)
+    if not config_info["pip_available"]:
+        config_info["current_mirror"] = None
         return config_info
     
     try:
@@ -723,7 +284,8 @@ def get_pip_config(python_path: Optional[str] = None) -> Dict[str, Any]:
                     config_info['trusted_hosts'].append(trusted_host)
                     log(f"🔒 找到trusted-host: {trusted_host}", "DEBUG")
         else:
-            log(f"⚠️ 获取pip配置列表失败: {result.stderr}", "WARNING")
+            config_info["current_mirror"] = None
+            return config_info
         
         # 判断当前使用的镜像源
         if config_info['index_url']:
@@ -869,43 +431,40 @@ def reset_pip_mirror(python_path: Optional[str] = None) -> CommandResult:
         )
 
 
-def install_packages(packages: List[str], python_path: Optional[str] = None) -> CommandResult:
-    """安装 Python 包到当前环境（uv 管理环境走 uv pip install，其余走 pip install）。"""
+def _change_packages(
+    action: Literal["install", "uninstall"], packages: list[str], python_path: str | None,
+) -> CommandResult:
+    """所有写操作与包列表使用相同的目标解释器，不依赖当前目录或已激活环境。"""
     specs = [p.strip() for p in packages if p and p.strip()]
     if not specs:
-        return CommandResult(ok=False, stdout="", stderr="未指定要安装的包")
-    python_exe = python_path or sys.executable
-    uv_path = which_tool("uv") if detect_env_manager(python_exe).get("uv_managed") else None
-    if uv_path:
-        cmd = [uv_path, "pip", "install", *specs]
-    elif is_pip_available(python_exe):
-        cmd = [python_exe, "-m", "pip", "install", *specs]
+        return CommandResult(ok=False, stdout="", stderr="未指定包名")
+    python = python_path or sys.executable
+    if not Path(python).is_file():
+        return CommandResult(ok=False, stdout="", stderr=f"Python 解释器不存在: {python}")
+    if detect_env_manager(python)["uv_managed"]:
+        uv = which_tool("uv")
+        if not uv:
+            return CommandResult(ok=False, stdout="", stderr="当前虚拟环境由 uv 管理，但未找到 uv 命令")
+        command = [uv, "pip", action, "--python", python]
+    elif is_pip_available(python):
+        command = [python, "-m", "pip", action]
+        if action == "uninstall":
+            command.append("-y")
     else:
-        return CommandResult(ok=False, stdout="", stderr="无可用的包安装器（uv 与 pip 均不可用）")
-    log(f"📦 安装 Python 包: {' '.join(specs)}", "INFO")
-    result = run_command(cmd, timeout_sec=600)
-    if result.ok:
-        log(f"✅ 包安装完成: {' '.join(specs)}", "INFO")
-    else:
-        log(f"❌ 包安装失败: {result.stderr[:500]}", "ERROR")
+        return CommandResult(ok=False, stdout="", stderr="目标解释器没有可用的包管理器")
+    result = run_command([*command, *specs], timeout_sec=600 if action == "install" else 300)
+    clear_pip_cache()
     return result
 
 
+def install_packages(packages: List[str], python_path: Optional[str] = None) -> CommandResult:
+    """向指定解释器所在的 Python 环境安装包。"""
+    return _change_packages("install", packages, python_path)
+
+
 def uninstall_packages(packages: List[str], python_path: Optional[str] = None) -> CommandResult:
-    """从当前环境卸载 Python 包（uv 管理环境走 uv pip uninstall，其余走 pip uninstall）。"""
-    specs = [p.strip() for p in packages if p and p.strip()]
-    if not specs:
-        return CommandResult(ok=False, stdout="", stderr="未指定要卸载的包")
-    python_exe = python_path or sys.executable
-    uv_path = which_tool("uv") if detect_env_manager(python_exe).get("uv_managed") else None
-    if uv_path:
-        cmd = [uv_path, "pip", "uninstall", "-y", *specs]
-    elif is_pip_available(python_exe):
-        cmd = [python_exe, "-m", "pip", "uninstall", "-y", *specs]
-    else:
-        return CommandResult(ok=False, stdout="", stderr="无可用的包管理器（uv 与 pip 均不可用）")
-    log(f"🗑️ 卸载 Python 包: {' '.join(specs)}", "INFO")
-    return run_command(cmd, timeout_sec=300)
+    """从指定解释器所在的 Python 环境卸载包。"""
+    return _change_packages("uninstall", packages, python_path)
 
 
 # ==================== 综合状态检查 ====================
