@@ -36,6 +36,7 @@
   "virtualEnv": "Virtual Environment",
   "systemEnv": "System Environment",
   "devTools": "PATH lookup",
+  "toolDetection": "{{found}} found, {{missing}} not found",
   "installed": "Installed",
   "notInstalled": "Not Installed",
   "optionalToolGuide": "Optional tool · Install guide",

@@ -36,6 +36,7 @@
   "virtualEnv": "虚拟环境",
   "systemEnv": "系统环境",
   "devTools": "开发工具检测（PATH）",
+  "toolDetection": "找到 {{found}} 个，未找到 {{missing}} 个",
   "installed": "已安装",
   "notInstalled": "未安装",
   "optionalToolGuide": "可选工具 · 安装说明",

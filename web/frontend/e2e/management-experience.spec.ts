@@ -11,7 +11,7 @@ test("system settings separate the host, command and terminal shells and reveal 
       cpu_physical: null, disk_used_gb: 50, disk_total_gb: 200 },
     python: { version: "3.12.1", implementation: "CPython", executable: "/opt/env/bin/python",
       in_venv: true, venv_path: "/opt/env" },
-    tools: [{ name: "pip", installed: true, version: "pip 25.1", path }],
+    tools: [{ name: "pip", installed: true, version: "pip 25.1", path }, { name: "npm", installed: false }],
   } }));
   await page.goto("/webui/settings?tab=system");
   const shells = { "Host shell": "fish", "Command shell": "sh", "Interactive shell": "zsh" };
@@ -19,6 +19,7 @@ test("system settings separate the host, command and terminal shells and reveal 
     await expect(page.getByText(name, { exact: true }).locator("..").getByText(shell, { exact: true })).toBeVisible();
   }
   await expect(page.getByText("8T", { exact: true })).toBeVisible();
+  await expect(page.getByText("1 found, 1 not found", { exact: true })).toBeVisible();
   const tool = page.getByText("pip 25.1", { exact: true }).locator("..");
   await tool.getByText("Path", { exact: true }).click();
   await expect(tool.getByText(path, { exact: true })).toBeVisible();

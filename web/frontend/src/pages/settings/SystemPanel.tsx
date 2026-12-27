@@ -23,7 +23,7 @@ export function SystemPanel() {
 
   if (!data?.system) return <p role="alert" className="text-sm text-muted">{t("common:loadFailed")}</p>;
   const { system: sys, python: py, tools = [] } = data;
-  const installed = tools.filter((tool) => tool.installed).length;
+  const found = tools.filter((tool) => tool.installed).length;
 
   return (
     <div className="space-y-4">
@@ -61,7 +61,7 @@ export function SystemPanel() {
         </Card>
       )}
 
-      <Card title={t("devTools")} subtitle={`${installed} ${t("installed")} / ${tools.length - installed} ${t("notInstalled")}`}>
+      <Card title={t("devTools")} subtitle={t("toolDetection", { found, missing: tools.length - found })}>
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
           {tools.map((tool) => (
             <div key={tool.name} className="flex items-center gap-2 p-2.5 rounded-md bg-elevated border border-border">
