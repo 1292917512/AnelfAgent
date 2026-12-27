@@ -69,13 +69,13 @@ def _wire_function_ports():
     from agent.mind.execution.media_pipeline import image_index_submit_port
     from agent.mind.execution.result_pipeline import shell_persist_port
     from agent.utils.workspace import WorkspacePathFns, workspace_paths_port
-    from entities.filesystem.file_state import get_cache as get_file_state_cache
+    from entities.filesystem import file_state
     from entities.filesystem.paths import get_workspace_root, resolve_workspace_path
     from entities.filesystem.shell_state import persist_output
     from entities.sticker.worker import submit_image
 
     workspace_paths_port.set(WorkspacePathFns(get_workspace_root, resolve_workspace_path))
-    file_state_cache_port.set(get_file_state_cache)
+    file_state_cache_port.set(file_state)
     shell_persist_port.set(persist_output)
     image_index_submit_port.set(submit_image)
     yield

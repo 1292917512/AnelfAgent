@@ -76,11 +76,14 @@ def think_session(
             from agent.context.prompt_layers import prompt_cache_manager
             from agent.context.snapshot import context_snapshot
             from agent.llm.prompt_cache import release_scope_idle
+            from agent.mind.execution.compression import file_state_cache_port
 
             tool_activation.clear_scope(scope)
             prefix_guard.reset(scope)
             prompt_cache_manager.release_scope(scope)
             context_snapshot.release_scope(scope)
             release_scope_idle(scope)
+            if file_state_cache_port.bound:
+                file_state_cache_port.get().clear_scope(scope)
         if ephemeral or clear_dynamic_tools:
             tool_assembly.clear_dynamic_tools(scope=scope, force=ephemeral)

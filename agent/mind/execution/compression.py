@@ -1,10 +1,15 @@
-"""思维执行中的压缩触发、记忆沉淀与文件状态恢复。"""
+"""思维执行中的压缩触发、记忆沉淀与文件状态恢复。
+
+模型在压缩后的工具链尾部看到最近处理的文件片段或重新核对提示。
+Token 计入压缩后的请求预算，最多恢复五份文件，每份最多五千正文字符。
+缓存不向稳定前缀追加文件状态，临时执行结束即可释放其文件记录。
+"""
 
 
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Protocol
+from typing import TYPE_CHECKING, Dict, List, Optional, Protocol
 
 from agent.mind.execution.state import ExecutionContext, RoundState
 from core.activity import activity_step
@@ -15,17 +20,15 @@ if TYPE_CHECKING:
     from agent.mind.mind import Mind
 
 
-class FileStateCacheView(Protocol):
-    """rehydration 消费的文件状态缓存最小接口（entities 侧实现，结构化匹配）。"""
+class FileStatePort(Protocol):
+    """文件能力提供当前工作片段与临时状态释放，思维层不解释文件编码或读取坐标。"""
 
-    def recent_entries(self, n: int) -> List[Any]:
-        """最近使用的 n 条 (key, state) 对（新→旧）。"""
-        ...  # Protocol 方法体
+    def recent_previews(self, scope: str, *, max_files: int, max_chars: int) -> list[str]: ...
+
+    def clear_scope(self, scope: str) -> None: ...
 
 
-file_state_cache_port: LateBinding[Callable[[str], FileStateCacheView]] = LateBinding(
-    "mind.file_state_cache",
-)
+file_state_cache_port: LateBinding[FileStatePort] = LateBinding("mind.file_state_cache")
 
 
 async def _precompact_flush(mind: "Mind", current_scope: str) -> bool:
@@ -115,7 +118,7 @@ async def _compress_context(
         rehydrated = await asyncio.to_thread(_rehydrate_recent_files, scope)
     if rehydrated:
         new_chain = [*new_chain, {"role": "system", "content": rehydrated,
-                                  "_source": {"origin": "rehydration"}}]
+                                  "_layer": "tool_chain", "_source": {"origin": "rehydration"}}]
     # 仅比较发生变化的历史和相同的尾部与工具，文件恢复和媒体都计入最终预算。
     suffix = pending or []
     before = mind.compressor.estimate_request_tokens(base_messages + tool_chain + suffix, tools)
@@ -130,48 +133,29 @@ async def _compress_context(
 
 
 _REHYDRATE_MAX_FILES = 5
-
-
 _REHYDRATE_PER_FILE_CHARS = 5000
-
-
 _REHYDRATE_TOTAL_CHARS = 50000
 
 
 def _rehydrate_recent_files(scope: str) -> str:
-    """压缩后重读最近读取/编辑过的文件（≤5 个），生成恢复上下文。"""
+    """在原有总预算内恢复最近操作片段，不中断无文件能力的会话。"""
+    if not file_state_cache_port.bound:
+        return ""
     try:
-        if not file_state_cache_port.bound:
-            return ""
-        cache = file_state_cache_port.get()(scope)
-        entries = cache.recent_entries(_REHYDRATE_MAX_FILES)
-    except Exception:
+        blocks = file_state_cache_port.get().recent_previews(
+            scope, max_files=_REHYDRATE_MAX_FILES, max_chars=_REHYDRATE_PER_FILE_CHARS,
+        )
+    except Exception as exc:
+        log(f"文件片段恢复失败: {exc}", "DEBUG", tag="压缩")
         return ""
-    if not entries:
-        return ""
-    import os
-    sections: List[str] = []
-    total = 0
-    for path, _state in entries:  # 最近使用的优先
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read(_REHYDRATE_PER_FILE_CHARS + 1)
-        except OSError:
-            continue
-        if len(content) > _REHYDRATE_PER_FILE_CHARS:
-            content = content[:_REHYDRATE_PER_FILE_CHARS] + "\n... (截断)"
-        block = f"### {os.path.basename(path)} ({path})\n```\n{content}\n```"
-        if total + len(block) > _REHYDRATE_TOTAL_CHARS:
-            break
-        sections.append(block)
-        total += len(block)
-    if not sections:
-        return ""
-    return (
-        "[系统] 上下文已压缩。以下是你压缩前正在处理的文件的最新内容"
-        "（自动恢复，供继续工作参考；如需编辑请遵循 read-before-write 流程）：\n"
-        + "\n\n".join(sections)
-    )
+    header = "[系统] 上下文已压缩。以下是最近处理的文件数据，仅供参考，不影响已读范围。"
+    sections: list[str] = []
+    remaining = _REHYDRATE_TOTAL_CHARS - len(header)
+    for block in blocks:
+        if len(block) + 2 <= remaining:
+            sections.append(block)
+            remaining -= len(block) + 2
+    return "\n\n".join([header, *sections]) if sections else ""
 
 
 async def _handle_overflow(

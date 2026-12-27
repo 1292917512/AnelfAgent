@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List
 
@@ -109,6 +110,58 @@ class TestCircuitBreaker:
 
 
 class TestRehydration:
+    async def test_partial_file_keeps_compression_useful(self, tmp_path: Path) -> None:
+        from agent.context.message_schema import normalize_for_send
+        from agent.mind.execution.compression import _compress_context
+        from entities.filesystem import file_state
+
+        scope = "test-file-restore"
+        fp = tmp_path / "log.txt"
+        text = "旧行\n" * 5000 + "末尾证据"
+        fp.write_bytes(text.encode("gbk"))
+        file_state.record_read(str(fp), text, scope=scope, encoding="gbk",
+                               read_ranges=((len(text) - 4, len(text)),))
+        try:
+            base = [{"role": "system", "content": "固定"}]
+            chain = [{"role": "assistant", "content": "工作记录" * 300}]
+            compressor = _compressor()
+            new_base, restored = await _compress_context(
+                SimpleNamespace(compressor=compressor), base, chain, scope,
+                prepared=(base, [{"role": "system", "content": "摘要"}]),
+            )
+            assert new_base == base and compressor.metrics.total_compressions == 1
+            last = restored[-1]
+            assert "末尾证据" in last["content"] and "旧行" not in last["content"]
+            assert last["_source"]["origin"] == "rehydration" and last["_layer"] == "tool_chain"
+            wire = normalize_for_send(restored)
+            assert "_source" not in wire[-1] and "_layer" not in wire[-1]
+            assert not file_state.check_writable(str(fp), text, scope=scope)[0]
+        finally:
+            file_state.clear_scope(scope)
+
+    def test_ephemeral_file_state_released_on_error_and_misses_do_not_allocate(self, tmp_path: Path) -> None:
+        from agent.mind.execution.compression import _rehydrate_recent_files
+        from agent.mind.think_session import think_session
+        from agent.mind.tool_assembly import ToolAssembly
+        from entities.filesystem import file_state
+
+        parent, child = "test-files", "reflect:test-files"
+        path = str(tmp_path / "task.txt")
+        file_state.record_write(path, "parent", scope=parent)
+        try:
+            with pytest.raises(RuntimeError, match="stop"):
+                with think_session(ToolAssembly(), child, with_token=False):
+                    file_state.record_write(path, "temporary")
+                    assert file_state.previous_read(path, child) is not None
+                    raise RuntimeError("stop")
+            assert file_state.check_writable(path, "parent", parent)[0]
+            assert not file_state.check_writable(path, "temporary", child)[0]
+            assert _rehydrate_recent_files(child) == ""
+            assert child not in file_state._caches
+        finally:
+            file_state.clear_scope(parent)
+            file_state.clear_scope(child)
+
     def test_rehydrate_recent_files(self, tmp_path, monkeypatch):
         from agent.mind.execution.compression import _rehydrate_recent_files
         from entities.filesystem import file_state

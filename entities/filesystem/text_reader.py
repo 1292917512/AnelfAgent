@@ -1,7 +1,7 @@
 """读取同一文件句柄中的正文，按完整行定位有界窗口。
 
-模型看到与原文件行号对应的文本，超长行仍走字符窗口。
-Token 沿用行数、字符数和字节数上限，读取过程不产生模型调用。
+模型看到与原文件行号对应的文本，超长行走字符窗口，非自动识别的编码随续读位置返回。
+Token 沿用行数、字符数和字节数上限，显式编码提示约增加数个 token。
 缓存仅复用逐字符核对过的本地正文，不凭时间戳或大小推断内容相同。
 """
 
@@ -11,6 +11,7 @@ import codecs
 import io
 import os
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -38,6 +39,11 @@ def _text_format(sample: bytes, encoding: str) -> tuple[str, bytes]:
             return decoder, signature
     codec = codecs.lookup(encoding).name
     return ("utf-8" if codec == "utf-8-sig" else codec), b""
+
+
+def encoding_argument(encoding: str) -> str:
+    """返回继续读取同一文件所需的显式编码参数。"""
+    return "" if encoding in {"utf-8", "utf-8-sig", "utf-16", "utf-32"} else f', encoding="{encoding}"'
 
 
 @dataclass(frozen=True)
@@ -77,10 +83,10 @@ class TextDocument:
         return data
 
 
-def _blocks(stream: io.TextIOWrapper) -> Iterator[str]:
+def _blocks(stream: io.TextIOWrapper, *, block_size: int | None = None) -> Iterator[str]:
     """保留独立 CR，在块边界只暂存最后一个可能属于 CRLF 的字符。"""
     carry = ""
-    while block := stream.read(_BLOCK):
+    while block := stream.read(block_size or _BLOCK):
         piece = carry + block
         carry = ""
         if piece.endswith("\r"):
@@ -103,25 +109,47 @@ def _verified_text(stream: io.TextIOWrapper, previous: str | None) -> str:
     return previous if position == len(previous) else previous[:position]
 
 
-def read_text_with_metadata(
-    path: str, encoding: str = "utf-8", *, check_binary: bool = False, previous: str | None = None,
-) -> tuple[str, str, str]:
-    """嗅探、解码和核对使用同一文件。采样和大小只选择读取方式，不参与内容判等。"""
+@contextmanager
+def _open_text(
+    path: str, encoding: str, *, check_binary: bool, errors: str,
+) -> Iterator[tuple[io.TextIOWrapper, bool]]:
+    """嗅探和解码使用同一文件。采样和大小只选择读取方式，不参与内容判等。"""
     with open(path, "rb") as source:
         sample = source.read(BINARY_SAMPLE_BYTES)
         encoding, signature = _text_format(sample, encoding)
         if check_binary and not signature and b"\x00" in sample:
             raise BinaryContent
         source.seek(0)
-        with io.TextIOWrapper(source, encoding=encoding, errors="replace", newline="") as stream:
-            verify = previous is not None and len(previous) >= _BLOCK
-            if verify or (len(sample) == BINARY_SAMPLE_BYTES and not sample.isascii()
-                          and os.fstat(source.fileno()).st_size >= _BLOCK):
-                content = _verified_text(stream, previous)
-            else:
-                content = stream.read().replace("\r\n", "\n")
-            eol = "CRLF" if "\r\n" in (stream.newlines or ()) else "LF"
-    return content, encoding, eol
+        with io.TextIOWrapper(source, encoding=encoding, errors=errors, newline="") as stream:
+            yield stream, len(sample) == BINARY_SAMPLE_BYTES and not sample.isascii()
+
+
+def read_text_with_metadata(
+    path: str, encoding: str = "utf-8", *, check_binary: bool = False, previous: str | None = None,
+) -> tuple[str, str, str]:
+    """返回规范化正文及其解码、换行方式。"""
+    with _open_text(path, encoding, check_binary=check_binary, errors="replace") as (stream, multibyte):
+        verify = previous is not None and len(previous) >= _BLOCK
+        if verify or (multibyte and os.fstat(stream.fileno()).st_size >= _BLOCK):
+            content = _verified_text(stream, previous)
+        else:
+            content = stream.read().replace("\r\n", "\n")
+        eol = "CRLF" if "\r\n" in (stream.newlines or ()) else "LF"
+        return content, stream.encoding, eol
+
+
+def read_fragment(path: str, encoding: str, start: int, stop: int) -> str:
+    """按 read_file 的字符坐标核对片段，不保留窗口以外的正文，不登记读取。"""
+    pieces: list[str] = []
+    offset = 0
+    with _open_text(path, encoding, check_binary=True, errors="strict") as (stream, _):
+        for block in _blocks(stream, block_size=min(_BLOCK, stop + 1)):
+            if offset + len(block) > start:
+                pieces.append(block[max(0, start - offset):stop - offset])
+            offset += len(block)
+            if offset >= stop:
+                break
+    return "".join(pieces)
 
 
 def line_start(content: str, line: int, total: int) -> int:

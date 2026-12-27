@@ -3,6 +3,10 @@
 同一正文的分页读取合并覆盖范围；内容变化后重新累计。写入者传入本次实际
 读到的规范化正文进行比较，不依赖 mtime，也不把 Shell 操作视为读取凭据。
 缓存只持有写入基线和现场恢复索引，不决定模型是否仍能看到旧工具结果。
+
+模型在压缩后看到最近操作位置的当前片段，位置发生变化时看到重读提示。
+Token 仅使用调用方分配的文件恢复预算，局部读取不扩展为整份文件的开头。
+缓存只在工具链尾部恢复片段，不修改稳定前缀，也不把自动恢复计为主动阅读。
 """
 
 from __future__ import annotations
@@ -14,6 +18,9 @@ from dataclasses import dataclass
 from functools import cached_property
 
 from entities._sdk import get_current_scope
+
+from .edit_utils import first_change
+from .text_reader import BinaryContent, encoding_argument, read_fragment
 
 MAX_ENTRIES = 100
 MAX_CACHE_BYTES = 25 * 1024 * 1024
@@ -27,10 +34,20 @@ class FileState:
     content: str
     read_ranges: tuple[tuple[int, int], ...]
     encoding: str = "utf-8"
+    focus: int = 0
 
     @property
     def is_complete(self) -> bool:
         return self.read_ranges == ((0, len(self.content)),)
+
+    def preview_range(self, limit: int) -> tuple[int, int]:
+        """选取最近位置所在的连续已读区间，靠近区间末尾时向前补齐。"""
+        left, right = next(
+            (span for span in self.read_ranges if span[0] <= self.focus <= span[1]),
+            self.read_ranges[-1],
+        )
+        start = max(left, min(self.focus, right - limit))
+        return start, min(right, start + limit)
 
     @cached_property
     def lines(self) -> int:
@@ -109,8 +126,10 @@ class FileStateCache:
                     merged[-1] = (merged[-1][0], max(merged[-1][1], end))
                 else:
                     merged.append((start, end))
-            if tuple(merged) != ranges or (previous is not None and previous.encoding != encoding):
-                self.set(path, FileState(content, tuple(merged), encoding))
+            focus = read_ranges[-1][0]
+            if (tuple(merged) != ranges or previous is None
+                    or previous.encoding != encoding or previous.focus != focus):
+                self.set(path, FileState(content, tuple(merged), encoding, focus))
 
     def clear(self) -> None:
         with self._lock:
@@ -146,12 +165,50 @@ def clear_scope(scope: str) -> None:
         cache.clear()
 
 
-def previous_read(path: str) -> FileState | None:
-    """读取已展示的正文基线，未展示的候选不创建新的缓存。"""
-    scope = get_current_scope()
+def _existing_cache(scope: str) -> FileStateCache | None:
+    scope = scope or get_current_scope()
     with _caches_lock:
-        cache = _caches.get(scope)
+        return _caches.get(scope)
+
+
+def previous_read(path: str, scope: str = "") -> FileState | None:
+    """读取已展示的正文基线，未展示的候选不创建新的缓存。"""
+    cache = _existing_cache(scope)
     return cache.get(path) if cache is not None else None
+
+
+def recent_previews(scope: str, *, max_files: int, max_chars: int) -> list[str]:
+    """重读最近操作处。片段仅在原坐标仍能对上时恢复，完整小文件直接呈现当前版本。"""
+    cache = _existing_cache(scope)
+    if cache is None or max_files <= 0 or max_chars <= 0:
+        return []
+    blocks: list[str] = []
+    for path, state in cache.recent_entries(max_files):
+        if not state.read_ranges:
+            continue
+        whole = state.is_complete and len(state.content) <= max_chars
+        start, stop = (0, max_chars + 1) if whole else state.preview_range(max_chars)
+        encoding = encoding_argument(state.encoding)
+        header = f"### {os.path.basename(path)} ({path})"
+        try:
+            current = read_fragment(path, state.encoding, start, stop)
+        except OSError:
+            continue
+        except (UnicodeError, BinaryContent):
+            blocks.append(f"{header}\n无法按上次的编码核实内容，请用 read_file 检查。")
+            continue
+        changed = current != state.content[start:stop]
+        if not whole and changed:
+            blocks.append(f'{header}\n上次片段已变化，请用 read_file(offset_unit="char", offset={start + 1}{encoding}) 核对。')
+            continue
+        header += encoding
+        if not whole or len(current) > max_chars:
+            current = current[:max_chars]
+            header += f" 第 {start + 1}–{start + len(current)} 字符"
+        if changed:
+            header += "（文件已变化，编辑前需重读）"
+        blocks.append(f"{header}\n```\n{current}\n```")
+    return blocks
 
 
 def record_read(
@@ -164,12 +221,15 @@ def record_read(
 def record_write(path: str, content: str, scope: str = "", *, encoding: str = "utf-8") -> None:
     """写入成功后刷新完整基线，后续编辑无需重新读取。"""
     content = content.replace("\r\n", "\n")
-    get_cache(scope).set(path, FileState(content, ((0, len(content)),), encoding))
+    cache = get_cache(scope)
+    previous = cache.get(path)
+    focus = first_change(previous.content, content) if previous is not None else 0
+    cache.set(path, FileState(content, ((0, len(content)),), encoding, focus))
 
 
 def check_writable(path: str, content: str, scope: str = "") -> tuple[bool, str]:
     """校验写入者实际读到的正文与完整读取基线一致。"""
-    state = get_cache(scope).get(path)
+    state = previous_read(path, scope)
     if state is None:
         return False, READ_REQUIRED
     if state.content != content:
@@ -187,7 +247,8 @@ def check_writable(path: str, content: str, scope: str = "") -> tuple[bool, str]
             next_char = end
         return False, (
             f'文件只被部分读取过。下一段缺读第 {next_char + 1}–{gap_end} 字符（共 {gap_end - next_char} 字符）。'
-            f'从 read_file(offset_unit="char", offset={next_char + 1}) 接续；已展示范围会累计。'
+            f'从 read_file(offset_unit="char", offset={next_char + 1}{encoding_argument(state.encoding)}) '
+            "接续；已展示范围会累计。"
             "可按缺口和本轮输出预算调大 limit，若回执被截断则缩小窗口。"
         )
     return True, ""

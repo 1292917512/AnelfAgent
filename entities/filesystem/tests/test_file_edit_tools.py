@@ -176,6 +176,19 @@ class TestEditFile:
         assert _edit(fp, "中文", "新文")["ok"]
         assert fp.read_bytes() == "新文".encode("gbk")
 
+    def test_non_default_encoding_follows_the_next_position(self, workspace: Path) -> None:
+        fp = workspace / "gbk.txt"
+        fp.write_bytes("正确首行\r\n准确末行".encode("gbk"))
+        first = _read(fp, encoding="gbk", limit=1)
+        assert 'offset=2, encoding="gbk"' in first
+        partial = _edit(fp, "首行", "替换")
+        assert 'offset=6, encoding="gbk"' in partial["error"]
+        page = _read(fp, offset_unit="char", offset=6, limit=2, encoding="gbk")
+        assert 'offset=8, encoding="gbk"' in page
+        assert "末行" in _read(fp, offset_unit="char", offset=8, encoding="gbk")
+        assert _edit(fp, "末行", "尾部")["ok"]
+        assert fp.read_bytes() == "正确首行\r\n准确尾部".encode("gbk")
+
     def test_distinct_fuzzy_matches_require_replace_all(self, workspace: Path) -> None:
         fp = workspace / "variants.txt"
         initial = b"x  \ny\nx\t\r\ny\r\n"

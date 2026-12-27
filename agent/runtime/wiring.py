@@ -82,7 +82,7 @@ def wire_runtime(
     from agent.mind.execution.media_pipeline import image_index_submit_port
     from agent.mind.execution.result_pipeline import shell_persist_port
     from agent.utils.workspace import WorkspacePathFns, workspace_paths_port
-    from entities.filesystem.file_state import get_cache as get_file_state_cache
+    from entities.filesystem import file_state
     from entities.filesystem.paths import (
         check_sandbox,
         get_workspace_root,
@@ -97,7 +97,7 @@ def wire_runtime(
         resolve=resolve_workspace_path,
         allowed=lambda p: (not sandbox_enabled()) or check_sandbox(p),
     ))
-    file_state_cache_port.set(get_file_state_cache)
+    file_state_cache_port.set(file_state)
     shell_persist_port.set(persist_output)
     image_index_submit_port.set(submit_image)
 

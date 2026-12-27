@@ -250,10 +250,15 @@ def _common_chars(left: str, right: str, limit: int, *, reverse: bool = False) -
     return size
 
 
+def first_change(left: str, right: str) -> int:
+    """两份正文最先不同的字符位置。"""
+    return _common_chars(left, right, min(len(left), len(right)))
+
+
 def _diff_window(old: str, new: str) -> tuple[int, int, list[str], list[str]]:
     """只对不相同的完整行做一次对齐，展示上下文不参与匹配。"""
     limit = min(len(old), len(new))
-    head = old.rfind("\n", 0, _common_chars(old, new, limit)) + 1
+    head = old.rfind("\n", 0, first_change(old, new)) + 1
     tail = _common_chars(old, new, limit - head, reverse=True)
     if tail and any(len(text) > tail and text[-tail - 1] != "\n" for text in (old, new)):
         newline = old.find("\n", len(old) - tail)

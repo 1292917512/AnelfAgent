@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -68,6 +69,45 @@ class TestFileStateCache:
         finally:
             file_state.clear_scope("reader")
             file_state.clear_scope("other")
+
+
+@pytest.mark.usefixtures("cache_scope")
+class TestRecentPreviews:
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "gbk"])
+    def test_preview_uses_visible_range_across_blocks(self, tmp_path: Path, encoding: str) -> None:
+        fp = tmp_path / "tail.txt"
+        head = "甲" * 131071 + "\r\n" + "旧记录\r\n" * 20
+        raw = head + "末尾目标\r\n未阅读"
+        fp.write_bytes(raw.encode(encoding))
+        start = len(head.replace("\r\n", "\n"))
+        text = raw.replace("\r\n", "\n")
+        ranges = ((0, 3), (start, start + 4))
+        file_state.record_read(str(fp), text, read_ranges=ranges, encoding=encoding)
+        block, = file_state.recent_previews("_test", max_files=1, max_chars=5000)
+        assert "末尾目标" in block and "未阅读" not in block and "旧记录" not in block
+        assert file_state.get_cache().get(str(fp)).read_ranges == ranges
+        assert not file_state.check_writable(str(fp), text)[0]
+        fp.write_bytes(raw.replace("末尾目标", "外部改动").encode(encoding))
+        changed, = file_state.recent_previews("_test", max_files=1, max_chars=5000)
+        assert "已变化" in changed and f"offset={start + 1}" in changed
+        assert "末尾目标" not in changed and "外部改动" not in changed
+
+    def test_last_read_and_last_edit_update_focus_without_changing_coverage(self, tmp_path: Path) -> None:
+        fp = tmp_path / "large.txt"
+        text = "首行" + "a" * 200 + "末行"
+        fp.write_bytes(text.encode())
+        file_state.record_write(str(fp), text)
+        file_state.record_read(str(fp), text, read_ranges=((len(text) - 2, len(text)),))
+        tail, = file_state.recent_previews("_test", max_files=1, max_chars=10)
+        assert "末行" in tail and "首行" not in tail
+        new = text.replace("a" * 200, "a" * 80 + "插入" + "a" * 120)
+        fp.write_bytes(new.encode())
+        file_state.record_write(str(fp), new)
+        edited, = file_state.recent_previews("_test", max_files=1, max_chars=10)
+        assert "插入" in edited and "末行" not in edited
+        assert file_state.check_writable(str(fp), new)[0]
+        fp.unlink()
+        assert not file_state.recent_previews("_test", max_files=1, max_chars=10)
 
 
 @pytest.mark.usefixtures("cache_scope")
