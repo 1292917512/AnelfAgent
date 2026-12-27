@@ -8,7 +8,7 @@ read-before-write、正文冲突检查、弯引号容忍匹配、行尾往返。
 
 Model Experience（文件读取基线）:
 - 模型看到什么：显式读取始终返回正文；行窗口或长行的字符窗口给出继续位置，
-  同一正文的已读范围累计，写入冲突要求重新读取，Shell 不建立读取基线。
+  同一正文的已读范围累计，写入冲突或编码无法无损往返时返回处理提示，Shell 不建立读取基线。
 - token 影响：重读增加所请求窗口的正文量，避免存根导致的重复调用与 Shell 绕行；
   每次读取受行数、字节及字符预算约束，恢复提示仅增加数十 token。
 - 缓存影响：正文与状态提示仅进入工具结果尾部；工具说明加载后稳定，不逐轮改写前缀。
@@ -46,8 +46,10 @@ import os
 import re
 import shlex
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
+from core.file_utils import atomic_write_bytes, file_write_lock
 from core.python_env import detect_env_manager, shell_python
 from entities._sdk import (
     ErrorCause,
@@ -68,7 +70,13 @@ from entities.filesystem.path_feedback import path_error, shell_path_hint
 # 顶部导入：shell_background 的配置注册（entity/os 组）随模块加载生效，
 # 配置中心启动即可见；惰性导入会让配置项迟到首次后台执行
 from entities.filesystem.shell_background import launch_background
-from entities.filesystem.text_reader import BinaryContent, line_start, line_window, read_text_with_metadata
+from entities.filesystem.text_reader import (
+    BinaryContent,
+    TextDocument,
+    line_start,
+    line_window,
+    read_text_with_metadata,
+)
 
 entity("os", "操作系统 - 文件读写、目录管理、Shell 命令、Python 执行")
 
@@ -208,24 +216,68 @@ _READ_MAX_TOKENS = 25000  # 按 ~4 字符/token 估算
 _READ_CHAR_WINDOW = 4096
 
 
-def _write_text_with_metadata(fp: str, content: str, encoding: str = "utf-8",
-                              eol: str = "LF") -> None:
-    """按原编码与行尾风格写回文件（CRLF 文件写回 CRLF），经原子写落盘。"""
-    if eol == "CRLF":
-        content = content.replace("\r\n", "\n").replace("\n", "\r\n")
-    _atomic_write_bytes(fp, content.encode(encoding))
+def _read_for_update(fp: str) -> TextDocument | str:
+    """用已展示的编码重新读原文，校验通过才向调用方交付可写文档。"""
+    previous = file_state.previous_read(fp)
+    if previous is None:
+        return tool_error(file_state.READ_REQUIRED, code=6, cause=ErrorCause.STATE, retryable=False, path=fp)
+    try:
+        document = TextDocument.load(fp, previous.encoding)
+    except UnicodeError:
+        return tool_error(
+            f"无法按 {previous.encoding} 无损读取原文件，未写入。",
+            hint="核对文件编码后用 read_file(encoding=...) 完整重读。若文件损坏，请先确认原始字节。",
+            code=12, cause=ErrorCause.STATE, retryable=False, path=fp,
+        )
+    ok, message = file_state.check_writable(fp, document.content)
+    if not ok:
+        return tool_error(message, code=6, cause=ErrorCause.STATE, retryable=False, path=fp)
+    return document
 
 
-def _atomic_write_bytes(fp: str, data: bytes) -> None:
-    """原子写：先写同目录临时文件，fsync 后 os.replace 到目标。
-
-    长驻进程下避免"写到一半崩溃/断电留下半截文件"。临时文件与目标同目录
-    （保证同文件系统，rename 才是原子的）；异常路径负责清理临时文件。
-    """
-    from pathlib import Path
-
-    from core.file_utils import atomic_write_bytes
+def _save_document(fp: str, document: TextDocument, raw: str) -> str | None:
+    """严格编码后原子发布，成功后按实际落盘文本更新基线。调用方持有路径锁。"""
+    try:
+        data = document.encode(raw)
+    except UnicodeError:
+        return tool_error(
+            f"新增文本无法按原编码 {document.encoding} 无损写入，原文件未改动。",
+            hint="检查新增字符，或确认是否需要转换文件编码。",
+            cause=ErrorCause.PARAM, retryable=False, path=fp,
+        )
+    before = FileSnapshot.from_text(document.raw, document.original_size)
     atomic_write_bytes(Path(fp), data)
+    file_state.record_write(fp, raw, encoding=document.encoding)
+    emit_file_change(fp, before, FileSnapshot.from_text(raw, len(data)))
+    return None
+
+
+def _write_or_append(path: str, content: str, *, append: bool) -> str:
+    """同一路径的读取、冲突检查、原子写入和基线更新不可交错。"""
+    try:
+        fp = safe_path(path)
+        with file_write_lock(Path(fp)):
+            if os.path.exists(fp):
+                document = _read_for_update(fp)
+                if isinstance(document, str):
+                    return document
+            else:
+                guard = notes_guard.key_create_guard(path)
+                if guard:
+                    return guard
+                document = TextDocument()
+            raw = document.format_insert(content)
+            if append:
+                raw = document.raw + raw
+            error = _save_document(fp, document, raw)
+            if error:
+                return error
+        result: dict[str, Any] = {"ok": True, "path": fp, "location": _location_of(fp)}
+        if not append:
+            result["size"] = len(content)
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as exc:
+        return error_from_exception(exc, action="追加文件内容" if append else "写入文件")
 
 
 def _add_line_numbers(content: str, start_line: int = 1) -> str:
@@ -235,13 +287,15 @@ def _add_line_numbers(content: str, start_line: int = 1) -> str:
     return "\n".join(f"{i:>{width}}→{line}" for i, line in enumerate(lines, start_line))
 
 
-def _read_receipt(fp: str, content: str, start_char: int, end_char: int, numbered: str, output: str) -> str:
+def _read_receipt(
+    fp: str, content: str, start_char: int, end_char: int, numbered: str, output: str, encoding: str,
+) -> str:
     """把最终结果中完整保留的展示行映射到原文件字符范围。"""
     scope = get_current_scope()
 
     def on_presented(visible: str) -> None:
         if visible == output:
-            file_state.record_read(fp, content, read_ranges=((start_char, end_char),), scope=scope)
+            file_state.record_read(fp, content, read_ranges=((start_char, end_char),), scope=scope, encoding=encoding)
             return
         visible_lines = set(visible.split("\n"))
         cursor = start_char
@@ -251,12 +305,12 @@ def _read_receipt(fp: str, content: str, start_char: int, end_char: int, numbere
             if line in visible_lines:
                 ranges.append((cursor, end))
             cursor = end
-        file_state.record_read(fp, content, read_ranges=tuple(ranges), scope=scope)
+        file_state.record_read(fp, content, read_ranges=tuple(ranges), scope=scope, encoding=encoding)
 
     return PresentedToolResult(output, on_presented)
 
 
-def _read_character_window(fp: str, content: str, start: int, limit: int) -> str:
+def _read_character_window(fp: str, content: str, start: int, limit: int, encoding: str) -> str:
     """返回不拆分 Unicode 字符的有界片段，明确后续读取的字符位置。"""
     if start >= max(1, len(content)):
         return tool_error(f"offset {start + 1} 超出文件范围（共 {len(content)} 字符）",
@@ -269,7 +323,7 @@ def _read_character_window(fp: str, content: str, start: int, limit: int) -> str
     if end < len(content):
         note += f'；继续 read_file(offset_unit="char", offset={end + 1})，limit 可按剩余字符数和输出预算调整'
     note += "）" if content else "；文件存在但内容为空）"
-    return _read_receipt(fp, content, start, end, numbered, numbered + "\n" + note)
+    return _read_receipt(fp, content, start, end, numbered, numbered + "\n" + note, encoding)
 
 
 @tool(name="read_file", group="os", tags=["always", "media:file"], concurrency_safe=True, description=_READ_FILE_PROMPT)
@@ -338,7 +392,7 @@ def read_file(file_path: str, offset: int = 0, limit: int = 0, encoding: str = "
 
         previous = file_state.previous_read(fp)
         try:
-            content, _, _ = read_text_with_metadata(
+            content, encoding, _ = read_text_with_metadata(
                 fp, encoding, check_binary=True, previous=previous.content if previous else None,
             )
         except BinaryContent:
@@ -353,7 +407,7 @@ def read_file(file_path: str, offset: int = 0, limit: int = 0, encoding: str = "
             }, ensure_ascii=False)
 
         if offset_unit == "char":
-            return _read_character_window(fp, content, max(0, offset - 1), limit)
+            return _read_character_window(fp, content, max(0, offset - 1), limit, encoding)
         start_line = max(1, offset) if offset > 0 else 1
         max_lines = min(limit, _READ_MAX_LINES) if limit > 0 else _READ_MAX_LINES
 
@@ -369,7 +423,7 @@ def read_file(file_path: str, offset: int = 0, limit: int = 0, encoding: str = "
             width=_READ_CHAR_WINDOW, chars=_READ_MAX_TOKENS * 4, max_bytes=_READ_MAX_BYTES,
         )
         if not selected:
-            return _read_character_window(fp, content, start_char, 0)
+            return _read_character_window(fp, content, start_char, 0, encoding)
 
         end_line = start_line + selected - 1
         numbered = _add_line_numbers(body, start_line)
@@ -382,7 +436,7 @@ def read_file(file_path: str, offset: int = 0, limit: int = 0, encoding: str = "
 
         output = numbered + ("\n" + " ".join(tail_notes) if tail_notes else "")
         end_char = min(len(content), start_char + len(body) + 1)
-        return _read_receipt(fp, content, start_char, end_char, numbered, output)
+        return _read_receipt(fp, content, start_char, end_char, numbered, output, encoding)
     except UnicodeDecodeError:
         size = os.path.getsize(fp)
         return json.dumps({
@@ -406,30 +460,7 @@ def write_file(file_path: str, content: str) -> str:
         file_path: 文件路径（相对于 workspace）
         content: 要写入的文本内容
     """
-    try:
-        fp = safe_path(file_path)
-        exists = os.path.exists(fp)
-        if not exists:
-            guard = notes_guard.key_create_guard(file_path)
-            if guard:
-                return guard
-        if exists:
-            # 保留已有文件的行尾风格：edit_file 维护的 CRLF 文件不应被
-            # 整体覆盖洗成 LF（git 会显示全文件变更）
-            existing, encoding, eol = read_text_with_metadata(fp)
-            ok, message = file_state.check_writable(fp, existing)
-            if not ok:
-                return tool_error(message, cause=ErrorCause.STATE, retryable=False, path=fp)
-        else:
-            encoding, eol = "utf-8", "LF"
-        before = capture_file(fp)
-        _write_text_with_metadata(fp, content, encoding, eol)
-        emit_file_change(fp, before, capture_file(fp))
-        file_state.record_write(fp, content)
-        return json.dumps({"ok": True, "path": fp, "size": len(content),
-                           "location": _location_of(fp)}, ensure_ascii=False)
-    except Exception as e:
-        return error_from_exception(e, action="写入文件")
+    return _write_or_append(file_path, content, append=False)
 
 
 # 编辑文件大小上限（1GiB）
@@ -462,9 +493,17 @@ def edit_file(file_path: str, old_string: str, new_string: str, replace_all: boo
         return error_from_exception(e, action="解析文件路径",
                                     hint=notes_guard.memory_note_hint(file_path))
 
-    def _err(message: str, code: int, cause: Optional[ErrorCause] = None,
-             hint: Optional[str] = None) -> str:
-        return tool_error(message, code=code, cause=cause, hint=hint, path=fp)
+    try:
+        with file_write_lock(Path(fp)):
+            return _edit_locked(fp, file_path, old_string, new_string, replace_all)
+    except Exception as exc:
+        return error_from_exception(exc, action="编辑文件")
+
+
+def _edit_locked(fp: str, file_path: str, old_string: str, new_string: str, replace_all: bool) -> str:
+    """在同一路径写锁内完成创建或基于已展示正文的替换。"""
+    def _err(message: str, code: int) -> str:
+        return tool_error(message, code=code, path=fp)
 
     if old_string == new_string:
         return _err("未做任何修改：old_string 与 new_string 完全相同。", 1)
@@ -480,9 +519,9 @@ def edit_file(file_path: str, old_string: str, new_string: str, replace_all: boo
             if guard:
                 return guard
             try:
-                _write_text_with_metadata(fp, new_string, "utf-8", "LF")
-                emit_file_change(fp, FileSnapshot(exists=False), capture_file(fp))
-                file_state.record_write(fp, new_string)
+                error = _save_document(fp, TextDocument(), new_string)
+                if error:
+                    return error
                 return json.dumps({"ok": True, "path": fp,
                                    "message": f"文件创建成功: {fp}",
                                    "location": _location_of(fp)}, ensure_ascii=False)
@@ -500,46 +539,43 @@ def edit_file(file_path: str, old_string: str, new_string: str, replace_all: boo
     try:
         if os.path.getsize(fp) > _EDIT_MAX_FILE_BYTES:
             return _err("文件超过 1GiB，无法编辑。", 10)
-        content, encoding, eol = read_text_with_metadata(fp)
+        document = _read_for_update(fp)
     except Exception as e:
         return _err(f"读取文件失败: {e}", 12)
 
-    ok, message = file_state.check_writable(fp, content)
-    if not ok:
-        # 与 write_file 对齐：补结构化 cause（守卫/重试按 cause 路由）
-        return _err(message, 6, cause=ErrorCause.STATE)
+    if isinstance(document, str):
+        return document
 
     # new_string 逐行去尾空格（markdown 的尾空格是硬换行语法，跳过）
     if not file_path.lower().endswith((".md", ".mdx")):
         new_string = edit_utils.strip_trailing_whitespace(new_string)
 
-    actual_old = edit_utils.find_actual_string(content, old_string)
-    if actual_old is None:
+    updated, occurrences = edit_utils.replace_matches(
+        document.content, old_string, document.format_insert(new_string),
+        raw=document.raw, replace_all=replace_all,
+    )
+    if not occurrences:
         preview = old_string[:200] + ("…" if len(old_string) > 200 else "")
         return _err(f"未在文件中找到要替换的字符串。请对照 read_file 的最新输出检查缩进与内容。\n"
                     f"old_string: {preview}", 8)
 
-    occurrences = edit_utils.count_occurrences(content, actual_old)
     if occurrences > 1 and not replace_all:
         return _err(
             f"找到 {occurrences} 处匹配，但 replace_all 为 False。"
             "请提供包含更多上下文的更大字符串以唯一定位，"
             "或设置 replace_all=True 替换所有出现处。", 9)
 
-    final_new = edit_utils.preserve_quote_style(old_string, actual_old, new_string)
-    updated = edit_utils.apply_edit_to_file(content, actual_old, final_new, replace_all)
-    if updated == content:
+    if updated == document.raw:
         return _err("替换未产生任何变化，应用编辑失败。", 13)
 
-    before = capture_file(fp)
+    additions, removals = edit_utils.diff_stats(document.raw, updated)
     try:
-        _write_text_with_metadata(fp, updated, encoding, eol)
+        error = _save_document(fp, document, updated)
+        if error:
+            return error
     except Exception as e:
         return _err(f"写入文件失败: {e}", 14)
 
-    file_state.record_write(fp, updated)
-    additions, removals = edit_utils.diff_stats(content, updated)
-    emit_file_change(fp, before, capture_file(fp))
     replaced = occurrences if replace_all else 1
     result: Dict[str, Any] = {"ok": True, "path": fp,
                               "message": f"文件已更新（+{additions} -{removals} 行）。",
@@ -584,31 +620,7 @@ def append_file(path: str, content: str) -> str:
         path: 文件路径
         content: 要追加的文本内容
     """
-    try:
-        fp = safe_path(path)
-        before = capture_file(fp)
-        existing = ""
-        # 追加同样会改写文件：与 write_file/edit_file 一致接入严格 read-before-write 门
-        # （不自动建基线——未读取过的已有文件须先 read_file，防止盲追加重复/错位内容；
-        # 已读取后外部修改仍被 check_writable 的正文比对捕获）
-        if os.path.exists(fp):
-            existing, encoding, eol = read_text_with_metadata(fp)
-            ok, message = file_state.check_writable(fp, existing)
-            if not ok:
-                return tool_error(message, cause=ErrorCause.STATE, retryable=False, path=fp)
-            # 原子追加：读原文 + 拼接 + 原子重写（追加语义下崩溃/断电不损原文）
-            _write_text_with_metadata(fp, existing + content, encoding, eol)
-        else:
-            guard = notes_guard.key_create_guard(path)
-            if guard:
-                return guard
-            _write_text_with_metadata(fp, content, "utf-8", "LF")
-        emit_file_change(fp, before, capture_file(fp))
-        file_state.record_write(fp, existing + content)
-        return json.dumps({"ok": True, "path": fp,
-                           "location": _location_of(fp)}, ensure_ascii=False)
-    except Exception as e:
-        return error_from_exception(e, action="追加文件内容")
+    return _write_or_append(path, content, append=True)
 
 
 @tool(name="list_directory", group="os", tags=["always"], concurrency_safe=True,

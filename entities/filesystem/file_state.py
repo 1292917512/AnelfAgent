@@ -17,6 +17,7 @@ from entities._sdk import get_current_scope
 
 MAX_ENTRIES = 100
 MAX_CACHE_BYTES = 25 * 1024 * 1024
+READ_REQUIRED = "文件尚未读取过。请先用 read_file 完整读取；Shell 读取或创建不会建立读取基线。"
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class FileState:
 
     content: str
     read_ranges: tuple[tuple[int, int], ...]
+    encoding: str = "utf-8"
 
     @property
     def is_complete(self) -> bool:
@@ -84,7 +86,9 @@ class FileStateCache:
                 _, evicted = self._items.popitem(last=False)
                 self._total_bytes -= evicted.utf8_bytes
 
-    def record_read(self, path: str, content: str, read_ranges: tuple[tuple[int, int], ...]) -> None:
+    def record_read(
+        self, path: str, content: str, read_ranges: tuple[tuple[int, int], ...], *, encoding: str = "utf-8",
+    ) -> None:
         """原子合并同一正文的实际展示范围，内容变化时丢弃旧范围。"""
         if not read_ranges:
             return
@@ -105,8 +109,8 @@ class FileStateCache:
                     merged[-1] = (merged[-1][0], max(merged[-1][1], end))
                 else:
                     merged.append((start, end))
-            if tuple(merged) != ranges:
-                self.set(path, FileState(content, tuple(merged)))
+            if tuple(merged) != ranges or (previous is not None and previous.encoding != encoding):
+                self.set(path, FileState(content, tuple(merged), encoding))
 
     def clear(self) -> None:
         with self._lock:
@@ -150,22 +154,24 @@ def previous_read(path: str) -> FileState | None:
     return cache.get(path) if cache is not None else None
 
 
-def record_read(path: str, content: str, *, read_ranges: tuple[tuple[int, int], ...], scope: str = "") -> None:
+def record_read(
+    path: str, content: str, *, read_ranges: tuple[tuple[int, int], ...], scope: str = "", encoding: str = "utf-8",
+) -> None:
     """登记实际展示的字符范围，行窗口与字符窗口共用同一覆盖记录。"""
-    get_cache(scope).record_read(path, content, read_ranges)
+    get_cache(scope).record_read(path, content, read_ranges, encoding=encoding)
 
 
-def record_write(path: str, content: str, scope: str = "") -> None:
+def record_write(path: str, content: str, scope: str = "", *, encoding: str = "utf-8") -> None:
     """写入成功后刷新完整基线，后续编辑无需重新读取。"""
     content = content.replace("\r\n", "\n")
-    get_cache(scope).set(path, FileState(content, ((0, len(content)),)))
+    get_cache(scope).set(path, FileState(content, ((0, len(content)),), encoding))
 
 
 def check_writable(path: str, content: str, scope: str = "") -> tuple[bool, str]:
     """校验写入者实际读到的正文与完整读取基线一致。"""
     state = get_cache(scope).get(path)
     if state is None:
-        return False, "文件尚未读取过。请先用 read_file 完整读取；Shell 读取或创建不会建立读取基线。"
+        return False, READ_REQUIRED
     if state.content != content:
         return False, (
             "文件在读取后已被修改（包括通过 Shell 修改）。"

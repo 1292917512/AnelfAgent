@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -133,6 +136,56 @@ class TestEditFile:
         assert result["ok"]
         assert fp.read_bytes() == b"line1\r\nchanged\r\n"
 
+    @pytest.mark.parametrize(("signature", "codec"), [
+        (codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF16_LE, "utf-16-le"),
+        (codecs.BOM_UTF16_BE, "utf-16-be"), (codecs.BOM_UTF32_LE, "utf-32-le"),
+        (codecs.BOM_UTF32_BE, "utf-32-be"), (b"", "gbk"),
+    ])
+    def test_write_chain_preserves_encoding_and_untouched_bytes(
+        self, workspace: Path, signature: bytes, codec: str,
+    ) -> None:
+        fp = workspace / "跨平台.txt"
+        original = "甲\n乙\r\n丙\r\r\n丁"
+        fp.write_bytes(signature + original.encode(codec))
+        encoding = "utf-8" if signature else codec
+        assert "甲" in _read(fp, encoding=encoding, offset_unit="char")
+        assert _edit(fp, "乙\n丙", "新\n行")["ok"]
+        assert fp.read_bytes() == signature + "甲\n新\r\n行\r\r\n丁".encode(codec)
+        assert json.loads(tools.append_file(str(fp), "\n末"))["ok"]
+        assert fp.read_bytes() == signature + "甲\n新\r\n行\r\r\n丁\r\n末".encode(codec)
+        assert json.loads(tools.write_file(str(fp), "再\n见"))["ok"]
+        assert fp.read_bytes() == signature + "再\r\n见".encode(codec)
+
+    @pytest.mark.parametrize("data", [b"old\xff", codecs.BOM_UTF16_LE + b"o\0l\0d\0?"])
+    def test_lossy_preview_is_never_written_back(self, workspace: Path, data: bytes) -> None:
+        fp = workspace / "damaged.txt"
+        fp.write_bytes(data)
+        assert "old\ufffd" in _read(fp)
+        for result in (_edit(fp, "old", "new"), json.loads(tools.append_file(str(fp), "!")),
+                       json.loads(tools.write_file(str(fp), "new"))):
+            assert result["cause"] == "state" and "encoding" in result["hint"]
+        assert fp.read_bytes() == data
+
+    def test_unencodable_replacement_keeps_baseline(self, workspace: Path) -> None:
+        fp = workspace / "gbk.txt"
+        initial = "中文".encode("gbk")
+        fp.write_bytes(initial)
+        _read(fp, encoding="gbk")
+        assert _edit(fp, "中文", "\U0001f3b5")["cause"] == "param"
+        assert fp.read_bytes() == initial
+        assert _edit(fp, "中文", "新文")["ok"]
+        assert fp.read_bytes() == "新文".encode("gbk")
+
+    def test_distinct_fuzzy_matches_require_replace_all(self, workspace: Path) -> None:
+        fp = workspace / "variants.txt"
+        initial = b"x  \ny\nx\t\r\ny\r\n"
+        fp.write_bytes(initial)
+        _read(fp)
+        assert _edit(fp, "x\ny", "z")["code"] == 9
+        assert fp.read_bytes() == initial
+        assert _edit(fp, "x\ny", "z", replace_all=True)["replaced"] == 2
+        assert fp.read_bytes() == b"z\nz\r\n"
+
     def test_stale_file_rejected(self, workspace):
         fp = workspace / "a.txt"
         fp.write_text("original")
@@ -150,6 +203,13 @@ class TestEditFile:
         result = _edit(fp, "y", "")
         assert result["ok"]
         assert fp.read_text() == "x\nz"
+
+    def test_delete_all_counts_inline_and_whole_line_matches(self, workspace: Path) -> None:
+        fp = workspace / "mixed.txt"
+        fp.write_bytes(b"A!\n!\r\nx!y\n!")
+        _read(fp)
+        assert _edit(fp, "!", "", replace_all=True)["replaced"] == 4
+        assert fp.read_bytes() == b"A\nxy\n"
 
     def test_trailing_whitespace_stripped(self, workspace):
         fp = workspace / "a.py"
@@ -558,9 +618,26 @@ class TestAppendFile:
         assert json.loads(tools.append_file(str(fp), "line3\n"))["ok"]
         assert fp.read_bytes() == b"line1\r\nline2\r\nline3\r\n"
 
+    def test_concurrent_appends_match_acknowledged_lines(self, workspace: Path) -> None:
+        fp = workspace / "shared.txt"
+        fp.write_bytes(b"start\n")
+        _read(fp)
+        barrier = Barrier(6, timeout=15)
+
+        def append(i: int) -> str:
+            barrier.wait()
+            return tools.append_file(str(fp), f"{i}\n")
+
+        with ThreadPoolExecutor(6) as pool:
+            results = list(pool.map(append, range(6)))
+        assert all(json.loads(result)["ok"] for result in results)
+        body = fp.read_text(encoding="utf-8")
+        assert sorted(body.splitlines()) == ["0", "1", "2", "3", "4", "5", "start"]
+        assert file_state.check_writable(str(fp), body)[0]
+
 
 # ------------------------------------------------------------------
-# 原子写（write_file/append_file/edit_file 共用 _atomic_write_bytes）
+# 原子写（write_file/append_file/edit_file 共用文件发布流程）
 # ------------------------------------------------------------------
 
 class TestAtomicWrite:
@@ -885,6 +962,26 @@ async def test_file_changes_cover_mutations_and_keep_thread_turn_identity(worksp
         assert len(frames) == 6
     finally:
         current_activity_id.reset(token)
+
+
+def test_text_change_snapshot_uses_verified_text_and_encoded_size(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from entities.filesystem.change_events import MAX_CAPTURE_BYTES, FileSnapshot
+
+    changes: list[tuple[FileSnapshot, FileSnapshot]] = []
+
+    def collect(path: str, before: FileSnapshot, after: FileSnapshot) -> None:
+        changes.append((before, after))
+
+    monkeypatch.setattr(tools, "emit_file_change", collect)
+    fp = workspace / "wide.txt"
+    fp.write_bytes(codecs.BOM_UTF16_BE + "旧\r\n".encode("utf-16-be"))
+    _read(fp)
+    assert _edit(fp, "旧", "新")["ok"]
+    assert changes == [(FileSnapshot("旧\n"), FileSnapshot("新\n"))]
+    assert json.loads(tools.write_file(str(fp), "宽" * (MAX_CAPTURE_BYTES // 2)))["ok"]
+    assert changes[-1][1] == FileSnapshot(truncated=True)
 
 
 async def test_file_change_capture_bounds_large_and_binary_files(workspace, monkeypatch):

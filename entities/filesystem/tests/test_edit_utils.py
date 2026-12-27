@@ -33,6 +33,10 @@ class TestFindActualString:
     def test_not_found(self):
         assert edit_utils.find_actual_string("abc", "xyz") is None
 
+    def test_blank_needle_never_matches_empty_text(self) -> None:
+        assert edit_utils.find_actual_string("a\n\nb", "   ") is None
+        assert edit_utils.replace_matches("a\n\nb", "  ", "bad", raw="a\n\nb", replace_all=True) == ("a\n\nb", 0)
+
     # 第 3 级：行尾空白归一（模型看不到 read_file 输出中的行尾空格/Tab）
     def test_trailing_ws_match_returns_original(self):
         content = "def f():  \n    return 1\n"
@@ -107,6 +111,14 @@ class TestApplyEditToFile:
 
     def test_delete_inline_no_newline_theft(self):
         assert edit_utils.apply_edit_to_file("xyz", "y", "") == "xz"
+        assert edit_utils.apply_edit_to_file("xy\nz", "y", "") == "x\nz"
+        assert edit_utils.apply_edit_to_file("xy\ny\nz", "y", "") == "x\ny\nz"
+
+    def test_literal_carriage_return_wins_over_newline_conversion(self) -> None:
+        raw = "甲\r\r\n乙\n甲\r\n乙"
+        text = raw.replace("\r\n", "\n")
+        result = edit_utils.replace_matches(text, "甲\r\n乙", "X", raw=raw, replace_all=False)
+        assert result == ("X\n甲\r\n乙", 1)
 
 
 class TestCountOccurrences:
@@ -117,6 +129,16 @@ class TestCountOccurrences:
 
 
 class TestDiff:
+    def test_repeated_lines_keep_a_single_change_local(self) -> None:
+        old = "same\n" * 5000 + "old\n" + "same\n" * 5000
+        new = old.replace("old", "new")
+        assert edit_utils.diff_stats(old, new) == (1, 1)
+        diff = edit_utils.unified_diff("f.txt", old, new)
+        assert "@@ -4998,7 +4998,7 @@" in diff and "-old\n+new\n" in diff
+        assert "截断" not in diff
+        assert "@@ -5001 +5001 @@" in edit_utils.unified_diff("f.txt", old, new, context_lines=0)
+        assert edit_utils.diff_stats("one", "one\n") == (1, 1)
+
     def test_diff_stats(self):
         add, rem = edit_utils.diff_stats("a\nb\nc", "a\nx\nc")
         assert (add, rem) == (1, 1)
@@ -124,6 +146,21 @@ class TestDiff:
     def test_unified_diff_contains_paths(self):
         diff = edit_utils.unified_diff("f.txt", "a\n", "b\n")
         assert "a/f.txt" in diff and "b/f.txt" in diff
+
+    def test_hunks_use_original_line_numbers_and_empty_ranges(self) -> None:
+        first = "one\nsame\nsame\nsame\nsame\nlast\n"
+        second = "one\nadded\nsame\nsame\nsame\nsame\n"
+        diff = edit_utils.unified_diff("f.txt", first, second, context_lines=0)
+        assert "@@ -1,0 +2 @@\n+added\n" in diff
+        assert "@@ -6 +6,0 @@\n-last\n" in diff
+        for context in (0, 1, 3, 7):
+            lines = edit_utils.unified_diff("f.txt", first, second, context_lines=context).splitlines()[2:]
+            assert [line for line in lines if line.startswith(("+", "-"))] == ["+added", "-last"]
+
+    def test_empty_files_and_unterminated_edges(self) -> None:
+        assert "@@ -0,0 +1 @@\n+new\n" in edit_utils.unified_diff("f.txt", "", "new\n")
+        assert "@@ -1 +0,0 @@\n-old\n" in edit_utils.unified_diff("f.txt", "old\n", "")
+        assert edit_utils.unified_diff("f.txt", "same", "same") == ""
 
     def test_unterminated_lines_and_header_like_content_remain_distinct(self):
         diff = edit_utils.unified_diff("f.txt", "-- old", "++ new")

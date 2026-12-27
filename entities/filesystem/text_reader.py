@@ -7,17 +7,74 @@ Token 沿用行数、字符数和字节数上限，读取过程不产生模型�
 
 from __future__ import annotations
 
+import codecs
 import io
 import os
 from collections.abc import Iterator
+from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
 
 from .scan import BINARY_SAMPLE_BYTES
 
 _BLOCK = 128 * 1024
+_SIGNATURES = {
+    codecs.BOM_UTF32_LE: ("utf-32", "utf-32-le"),
+    codecs.BOM_UTF32_BE: ("utf-32", "utf-32-be"),
+    codecs.BOM_UTF16_LE: ("utf-16", "utf-16-le"),
+    codecs.BOM_UTF16_BE: ("utf-16", "utf-16-be"),
+    codecs.BOM_UTF8: ("utf-8-sig", "utf-8"),
+}
 
 
 class BinaryContent(ValueError):
-    """采样含 NUL 且没有 UTF-16 字节序标记。"""
+    """采样含 NUL 且没有 Unicode 文本字节序标记。"""
+
+
+def _text_format(sample: bytes, encoding: str) -> tuple[str, bytes]:
+    """签名优先于指定编码，先识别与 UTF-16 LE 共享前两字节的 UTF-32 LE。"""
+    for signature, (decoder, _) in _SIGNATURES.items():
+        if sample.startswith(signature):
+            return decoder, signature
+    codec = codecs.lookup(encoding).name
+    return ("utf-8" if codec == "utf-8-sig" else codec), b""
+
+
+@dataclass(frozen=True)
+class TextDocument:
+    """写入前严格解码的原文。只对匹配视图规整换行，未编辑区段保留原样。"""
+
+    raw: str = ""
+    encoding: str = "utf-8"
+    signature: bytes = b""
+    original_size: int | None = None
+
+    @classmethod
+    def load(cls, path: str, encoding: str) -> TextDocument:
+        data = Path(path).read_bytes()
+        codec, signature = _text_format(data[:4], encoding)
+        doc = cls(data.decode(codec), codec, signature, len(data))
+        if not signature and codec != "utf-8" and doc.encode(doc.raw) != data:
+            raise UnicodeError("无法按所选编码无损还原原文件")
+        return doc
+
+    @cached_property
+    def content(self) -> str:
+        return self.raw.replace("\r\n", "\n")
+
+    def format_insert(self, text: str) -> str:
+        """只有新增文本沿用文件换行偏好。"""
+        if "\r\n" in self.raw:
+            return text.replace("\r\n", "\n").replace("\n", "\r\n")
+        return text
+
+    def encode(self, text: str) -> bytes:
+        if self.signature:
+            return self.signature + text.encode(_SIGNATURES[self.signature][1])
+        data = text.encode(self.encoding)
+        if self.encoding != "utf-8" and data.decode(self.encoding) != text:
+            raise UnicodeError("新增文本无法按原编码无损表示")
+        return data
 
 
 def _blocks(stream: io.TextIOWrapper) -> Iterator[str]:
@@ -52,9 +109,8 @@ def read_text_with_metadata(
     """嗅探、解码和核对使用同一文件。采样和大小只选择读取方式，不参与内容判等。"""
     with open(path, "rb") as source:
         sample = source.read(BINARY_SAMPLE_BYTES)
-        if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
-            encoding = "utf-16"
-        elif check_binary and b"\x00" in sample:
+        encoding, signature = _text_format(sample, encoding)
+        if check_binary and not signature and b"\x00" in sample:
             raise BinaryContent
         source.seek(0)
         with io.TextIOWrapper(source, encoding=encoding, errors="replace", newline="") as stream:

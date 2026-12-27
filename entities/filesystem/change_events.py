@@ -27,6 +27,16 @@ class FileSnapshot:
     binary: bool = False
     truncated: bool = False
 
+    @classmethod
+    def from_text(cls, raw: str, size: int | None) -> FileSnapshot:
+        """复用已解码的写入材料，按原始字节数限量。空文件与尚未创建的文件分别表示。"""
+        if size is None:
+            return cls(exists=False)
+        binary = "\x00" in raw[:8192]
+        if binary or size > MAX_CAPTURE_BYTES:
+            return cls(binary=binary, truncated=size > MAX_CAPTURE_BYTES)
+        return cls(content=raw.replace("\r\n", "\n"))
+
 
 def capture_file(path: str) -> FileSnapshot:
     """限量读取展示材料，观测失败不得阻止文件操作。"""
