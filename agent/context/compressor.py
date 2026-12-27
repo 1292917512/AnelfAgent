@@ -4,7 +4,7 @@
 
 - 溢出检测：取上轮真实输入占用（口径归一的 total_input_tokens，含缓存读/写）
   与当前本地估算的较大值；估算覆盖可见及加密推理载体
-  （tiktoken cl100k_base 真实分词，缺失/异常时回退 chars/4）；
+  （tiktoken cl100k_base 普通文本分词，缺失或异常时仅对相应片段按 UTF-8 字节数估算）；
   阈值 = (context_length - max_output) × threshold_percent（小窗口退化 0.85）
 - 压缩策略：保头（system 层 + 首轮）保尾（最近 N 条），中间轮次由 LLM 生成结构化摘要
 - 用户原话保护：中间段带到达元数据标签的真 user 消息原文保留不压（参考
@@ -28,7 +28,8 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from functools import cache
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from weakref import WeakValueDictionary
 
 from agent.context.message_schema import is_genuine_user_message
@@ -38,29 +39,25 @@ from core.log import log
 from core.tool_results import extract_error_text
 from core.tool_schema import ToolSchemaCache
 
+if TYPE_CHECKING:
+    from tiktoken import Encoding
+
 _CHARS_PER_TOKEN = 4
 _TOKENS_PER_MESSAGE = 4  # 每条消息的结构开销（参考 Mini-Agent / OpenAI 计数惯例）
 _TOKENS_PER_TOOL = 3  # 工具 schema 的函数/分隔结构开销
 _SMALL_WINDOW_TOKENS = 32_000
 _SMALL_WINDOW_FALLBACK_RATIO = 0.85
 
-# tiktoken 惰性加载（模块级缓存；缺失或初始化失败时回退 chars/4 估算）
-_TIKTOKEN_ENC: Any = None
-_TIKTOKEN_TRIED: bool = False
 
-
-def _get_tiktoken_encoding() -> Any:
-    """取 cl100k_base 编码器（惰性加载，失败返回 None 走字符估算兜底）。"""
-    global _TIKTOKEN_ENC, _TIKTOKEN_TRIED
-    if _TIKTOKEN_TRIED:
-        return _TIKTOKEN_ENC
-    _TIKTOKEN_TRIED = True
+@cache
+def _get_tiktoken_encoding() -> Encoding | None:
+    """惰性加载 cl100k_base，失败时避免每轮重复初始化。"""
     try:
         import tiktoken
-        _TIKTOKEN_ENC = tiktoken.get_encoding("cl100k_base")
-    except Exception:
-        _TIKTOKEN_ENC = None
-    return _TIKTOKEN_ENC
+        return tiktoken.get_encoding("cl100k_base")
+    except Exception as exc:
+        log(f"分词器不可用，按字节估算: {type(exc).__name__}", "DEBUG", tag="压缩")
+        return None
 
 
 @dataclass
@@ -333,7 +330,7 @@ class ContextCompressor:
     # token 估算结果缓存（内容哈希 → token 数），进程内共享。
     # OrderedDict LRU 逐条淘汰（悬崖式全清会造成下一轮全上下文重编码突发；
     # 键存哈希而非全文，避免大内容驻留内存）
-    _token_est_cache: "OrderedDict[str, int]" = OrderedDict()
+    _token_est_cache: OrderedDict[bytes, int] = OrderedDict()
 
     def microcompact(self, tool_chain: List[Dict]) -> int:
         """清理工具链中较早的只读工具结果为占位符（microCompact）。
@@ -512,23 +509,33 @@ class ContextCompressor:
     # 思维循环每轮对全上下文估算，缓存使命中消息免于重复 tiktoken 编码。
     _TOKEN_EST_CACHE_MAX = 2048
 
-    @staticmethod
-    def _encode_part(enc: Any, part: str, cache: "OrderedDict[str, int]") -> int:
-        key = hashlib.sha1(part.encode("utf-8", errors="replace")).hexdigest()
-        cached = cache.get(key)
+    @classmethod
+    def _encode_part(cls, enc: Encoding | None, part: str) -> int:
+        """把工具输出中的特殊标记当普通原文。片段异常只回退自身，不污染分词缓存。"""
+        if not part:
+            return 0
+        raw = part.encode("utf-8", errors="surrogatepass")
+        if enc is None:
+            return (len(raw) + 3) // 4
+        key = hashlib.sha1(raw).digest()
+        costs = cls._token_est_cache
+        cached = costs.get(key)
         if cached is not None:
-            cache.move_to_end(key)
+            costs.move_to_end(key)
             return cached
-        count = len(enc.encode(part))
-        cache[key] = count
-        cache.move_to_end(key)
-        while len(cache) > ContextCompressor._TOKEN_EST_CACHE_MAX:
-            cache.popitem(last=False)
+        try:
+            count = len(enc.encode_ordinary(part))
+        except Exception as exc:
+            log(f"单段分词失败，按字节估算: {type(exc).__name__}", "DEBUG", tag="压缩")
+            return (len(raw) + 3) // 4
+        costs[key] = count
+        while len(costs) > cls._TOKEN_EST_CACHE_MAX:
+            costs.popitem(last=False)
         return count
 
     @staticmethod
     def estimate_tokens(messages: List[Dict]) -> int:
-        """估算消息列表的 token 数（tiktoken cl100k_base 优先，chars/4 兜底）。
+        """估算消息列表的 token 数（tiktoken cl100k_base 优先，按段回退）。
 
         chars/4 对中文严重低估（中文约 1 字 ≈ 1~1.5 token），
         会导致压缩触发过晚、撞上 provider 溢出走紧急压缩；
@@ -536,7 +543,7 @@ class ContextCompressor:
         每条消息加计固定结构开销（角色/分隔符等）。
         多模态块（图片/音频/视频）按字节启发式单独估算（`_estimate_media_block`），
         不再计 0——多图会话此前会被严重低估，压缩触发系统性偏晚。
-        相同内容字符串/媒体块的估算结果按进程内缓存复用（思考循环每轮全量估算场景）。
+        相同内容字符串的分词结果按进程内缓存复用，媒体直接读取长度。
 
         """
         if not messages:
@@ -603,17 +610,8 @@ class ContextCompressor:
                         if isinstance(encrypted, str):
                             media_tokens += len(encrypted) // _CHARS_PER_TOKEN
         enc = _get_tiktoken_encoding()
-        if enc is not None:
-            try:
-                cache = ContextCompressor._token_est_cache
-                return (
-                    sum(ContextCompressor._encode_part(enc, p, cache) for p in parts)
-                    + _TOKENS_PER_MESSAGE * len(messages)
-                    + media_tokens
-                )
-            except Exception:
-                pass  # 编码异常（如特殊 token 序列）回退字符估算
-        return sum(map(len, parts)) // _CHARS_PER_TOKEN + media_tokens
+        text_tokens = sum(ContextCompressor._encode_part(enc, part) for part in parts)
+        return text_tokens + _TOKENS_PER_MESSAGE * len(messages) + media_tokens
 
     @staticmethod
     def estimate_tool_tokens(tools: Optional[List[Dict]]) -> int:
@@ -632,29 +630,15 @@ class ContextCompressor:
         if not tools:
             return []
         enc = _get_tiktoken_encoding()
-        if enc is not None:
-            try:
-                return cls._measure_tools(tools, enc)
-            except Exception as exc:
-                log(f"工具分词回退字符估算: {exc}", "DEBUG")
-        return cls._measure_tools(tools, None)
 
-    @classmethod
-    def _measure_tools(cls, tools: list[dict], enc: Any) -> list[int]:
         def measure(tool: dict) -> int:
             try:
                 part = json.dumps(tool, ensure_ascii=False, sort_keys=True, default=str)
             except (TypeError, ValueError):
                 part = str(tool)
-            return len(part) if enc is None else cls._encode_part(enc, part, cls._token_est_cache)
+            return cls._encode_part(enc, part) + _TOKENS_PER_TOOL
 
-        costs = cls._tool_costs.map(tools, measure, variant=enc)
-        remainder = 0
-        for index, size in enumerate(costs):
-            if enc is None:
-                size, remainder = divmod(size + remainder, _CHARS_PER_TOKEN)
-            costs[index] = size + _TOKENS_PER_TOOL
-        return costs
+        return cls._tool_costs.map(tools, measure, variant=enc)
 
     @staticmethod
     def estimate_request_tokens(
@@ -674,14 +658,7 @@ class ContextCompressor:
 
     @staticmethod
     def _estimate_media_block(part: Dict) -> int:
-        """估算单个多模态 content block 的 token 数（按内容哈希缓存）。
-
-        data URL 按解码后字节数估算；远程 URL 无尺寸信息按典型值。
-        同一图片块在回复内逐轮重发，缓存使其免于重复计算。
-        缓存键带 "media:" 域前缀，与文本 part 的估算键空间隔离（URL 字符串
-        同时以文本消息与图片块出现时不会碰撞）。兼容 OpenAI 形态
-        （image_url/input_audio/video_url）与 Anthropic 形态（source 块）。
-        """
+        """按类型和编码长度估算媒体。只读有限的 Data URL 头，不复制或缓存大段载荷。"""
         payload = (
             part.get("image_url") or part.get("input_audio") or part.get("video_url")
             or part.get("source")
@@ -692,24 +669,15 @@ class ContextCompressor:
         else:
             data = str(payload or "")
             media_type = ""
-        is_image = part.get("type") in ("image_url", "image")
+        is_image = part.get("type") in ("image_url", "input_image", "image") or media_type.startswith("image/")
         if not data:
             return 1100 if is_image else ContextCompressor._MEDIA_BLOCK_MIN_TOKENS
-        cache = ContextCompressor._token_est_cache
-        key = hashlib.sha1(
-            b"media:" + data[:65536].encode("utf-8", errors="replace")
-        ).hexdigest()
-        cached = cache.get(key)
-        if cached is not None:
-            cache.move_to_end(key)
-            return cached
-        if data.startswith("data:") and ";base64," in data:
-            raw_bytes = int((len(data) - data.index(";base64,") - 8) * 3 / 4)
-        elif data.startswith(("http://", "https://")):
+        if data.startswith(("http://", "https://")):
             raw_bytes = 0  # 远程 URL：无尺寸信息
         else:
-            raw_bytes = int(len(data) * 3 / 4)  # 裸 base64
-        if is_image or media_type.startswith("image/"):
+            start = data.find(",", 5, 1024) + 1 if data.startswith("data:") else 0
+            raw_bytes = (len(data) - start) * 3 // 4
+        if is_image:
             if raw_bytes <= 0:
                 estimate = 1100  # 远程图片按压缩后典型值
             else:
@@ -723,10 +691,6 @@ class ContextCompressor:
                 ContextCompressor._MEDIA_BLOCK_MIN_TOKENS,
                 min(raw_bytes // 1024, ContextCompressor._MEDIA_BLOCK_MAX_TOKENS),
             )
-        cache[key] = estimate
-        cache.move_to_end(key)
-        while len(cache) > ContextCompressor._TOKEN_EST_CACHE_MAX:
-            cache.popitem(last=False)
         return estimate
 
     def should_compress(

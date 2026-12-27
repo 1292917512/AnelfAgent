@@ -114,6 +114,10 @@ async def test_anchored_additions_expiry_and_rebuild(assembly: ToolAssembly) -> 
 
 async def test_original_tools_preserved_when_not_applicable(assembly: ToolAssembly) -> None:
     ctx = await _context(assembly)
+    original = ToolView()
+    original.prepare(ctx)
+    assert original.tools
+    prefix = original.tools
     for change in (
         {"base_messages": [{"role": "user", "content": "短消息"}]},
         {"options": {"_model_id": "other"}},
@@ -134,8 +138,12 @@ async def test_original_tools_preserved_when_not_applicable(assembly: ToolAssemb
             for tool in ctx.active_tools
         ]
         view = ToolView()
-        view.prepare(SimpleNamespace(**{**vars(ctx), "active_tools": tools}))
+        extended = SimpleNamespace(**{**vars(ctx), "active_tools": tools})
+        view.prepare(extended)
         assert view.tools and {"view_lookup", "view_alt"} <= _names(view.tools)
+        assert view.tools[:len(prefix)] == prefix
+        original.prepare(extended)
+        assert original.tools == view.tools
         assert view.render([]) == []
 
 

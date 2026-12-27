@@ -88,11 +88,57 @@ class TestThreshold:
         assert ContextCompressor.estimate_tokens([msg]) >= 2000
 
     def test_estimate_tokens_fallback(self, monkeypatch) -> None:
-        """tiktoken 缺失时回退 chars/4 估算。"""
+        """无分词器时仍计算消息结构，中文按字节保底。"""
         import agent.context.compressor as cc
         monkeypatch.setattr(cc, "_get_tiktoken_encoding", lambda: None)
         msgs = [{"role": "user", "content": "a" * 400}]
-        assert ContextCompressor.estimate_tokens(msgs) == 100
+        assert ContextCompressor.estimate_tokens(msgs) == 104
+        assert ContextCompressor.estimate_tokens([{"content": "中" * 400}]) == 304
+
+    def test_literal_marker_preserves_message_and_tool_costs(self) -> None:
+        import json
+
+        import tiktoken
+
+        enc = tiktoken.get_encoding("cl100k_base")
+        texts = ["核对所有来源和执行结果" * 70, "日志含 <|endoftext|> 和 <|fim_prefix|> 原文"]
+        messages = [{"role": "user", "content": texts[0]}, {"role": "tool", "content": texts[1]}]
+        tools = [{"type": "function", "function": {"name": f"test_{i}", "description": t}} for i, t in enumerate(texts)]
+        expected = [len(enc.encode_ordinary(json.dumps(t, ensure_ascii=False, sort_keys=True))) + 3 for t in tools]
+        assert ContextCompressor.tool_token_costs(tools) == expected
+        assert ContextCompressor.estimate_request_tokens(messages, tools) == (
+            sum(len(enc.encode_ordinary(t)) + 4 for t in texts) + sum(expected)
+        )
+
+    def test_one_failed_part_is_retried_without_reencoding_other_parts(self, monkeypatch) -> None:
+        from collections import OrderedDict
+        from types import SimpleNamespace
+
+        import agent.context.compressor as cc
+
+        encoded = []
+        def encode(part: str) -> list[str]:
+            encoded.append(part)
+            if part == "fail" and encoded.count(part) == 1:
+                raise ValueError("temporary error")
+            return list(part)
+
+        monkeypatch.setattr(cc, "_get_tiktoken_encoding", lambda: SimpleNamespace(encode_ordinary=encode))
+        monkeypatch.setattr(ContextCompressor, "_token_est_cache", OrderedDict())
+        messages = [{"content": "first"}, {"content": "fail"}, {"content": "last"}]
+        assert ContextCompressor.estimate_tokens(messages) == 5 + 1 + 4 + 12
+        assert ContextCompressor.estimate_tokens(messages) == 5 + 4 + 4 + 12
+        assert encoded == ["first", "fail", "last", "fail"]
+
+    def test_same_prefix_different_sizes_and_media_types_are_independent(self) -> None:
+        cost = ContextCompressor._estimate_media_block
+        short = "data:image/png;base64," + "A" * 90_000
+        large = short + "B" * 1_200_000
+        assert cost({"type": "image_url", "image_url": {"url": short}}) == 472
+        assert cost({"type": "input_image", "image_url": large}) == 1439
+        assert cost({"type": "input_audio", "input_audio": {"data": large}}) == 944
+        assert cost({"type": "image", "source": {"data": large, "media_type": "image/png"}}) == 1439
+        assert cost({"type": "image_url", "image_url": short}) == 472
 
     def test_estimate_request_tokens_includes_tool_schemas(self) -> None:
         messages = [{"role": "user", "content": "读取配置"}]

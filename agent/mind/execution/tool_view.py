@@ -2,7 +2,7 @@
 
 模型看到：原有工具与固定入口，新增方法的参数签名紧随发现或激活回执。
 Token：固定入口约百个 token，动态签名替代对应原生定义，每项只保留一次。
-缓存：增量签名不改变 tools 和前面的历史。工具失效或压缩后，按最新目录重建受影响的批次。
+缓存：增量签名不改变 tools 和前面的历史。固定入口跟随首个发现工具，原生扩展只需追加。
 """
 
 from __future__ import annotations
@@ -137,7 +137,8 @@ class ToolView:
                 and all(batch.attached(ctx.tool_chain) for batch in self._batches)):
             return
         catalog = {tool["function"]["name"]: tool for tool in ctx.active_tools}
-        if _ENTRY in catalog or not ((_DISCOVERY & catalog.keys()) - ctx.blocked_tools):
+        anchor = next((name for name in catalog if name in _DISCOVERY and name not in ctx.blocked_tools), None)
+        if _ENTRY in catalog or anchor is None:
             self.tools = None
             self._batches.clear()
             return
@@ -149,7 +150,7 @@ class ToolView:
 
         self._catalog, self._blocked = ctx.active_tools, ctx.blocked_tools
         self._deferred.clear()
-        extensions = ctx.mind.tool_assembly.extension_names(ctx.current_scope) - ctx.blocked_tools
+        extensions = ctx.mind.tool_assembly.extension_names(ctx.current_scope) - ctx.blocked_tools - _DISCOVERY
         if self.tools:
             # 父任务继承的原生方法也保持直调，即使本轮刚激活同组。
             extensions = extensions.difference(tool["function"]["name"] for tool in self.tools)
@@ -171,7 +172,13 @@ class ToolView:
             if ContextCompressor.estimate_tokens([batch.message for batch in self._batches] + [message]) <= self._budget:
                 self._batches.append(_Batch(len(chain), chain[-1] if chain else None, added, message))
                 self._deferred.update(added)
-        self.tools = [tool for name, tool in catalog.items() if name not in self._deferred] + [_SCHEMA]
+        # 发现工具是启用入口的必要条件，沿用其冻结位置，续接任务也能重建相同顺序。
+        self.tools = []
+        for name, tool in catalog.items():
+            if name not in self._deferred:
+                self.tools.append(tool)
+            if name == anchor:
+                self.tools.append(_SCHEMA)
 
     def render(self, chain: list[dict]) -> list[dict]:
         """沿用已有回执的插入位置。替换历史后将丢失锚点的签名放在新链尾部。"""

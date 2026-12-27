@@ -38,7 +38,7 @@ async def test_tool_costs_reuse_only_current_registered_definitions(monkeypatch,
     from core.tool_schema import ToolSchemaCache
 
     cls = compressor.ContextCompressor
-    enc = SimpleNamespace(encode=list) if tokenizer else None
+    enc = SimpleNamespace(encode_ordinary=list) if tokenizer else None
     monkeypatch.setattr(compressor, "_get_tiktoken_encoding", lambda: enc)
     monkeypatch.setattr(cls, "_token_est_cache", OrderedDict())
     monkeypatch.setattr(cls, "_tool_costs", ToolSchemaCache())
