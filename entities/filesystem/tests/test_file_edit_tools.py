@@ -353,6 +353,24 @@ class TestReadProtection:
         assert "部分读取" in _edit(fp, "正文", "覆盖")["error"]
         assert file_state.previous_read(str(fp)).content == "\n".join(rows)
 
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+    def test_multibyte_initial_read_and_changed_prefix_keep_line_endings(
+        self, workspace: Path, monkeypatch: pytest.MonkeyPatch, encoding: str,
+    ) -> None:
+        from entities.filesystem import text_reader
+
+        monkeypatch.setattr(text_reader, "_BLOCK", 4)
+        monkeypatch.setattr(text_reader, "BINARY_SAMPLE_BYTES", 6)
+        fp = workspace / "mixed.txt"
+        before = "开头🍊\r\n中\r间\r\n结束\r"
+        fp.write_bytes(before.encode(encoding))
+        content, codec, ending = text_reader.read_text_with_metadata(str(fp))
+        assert (content, codec, ending) == (before.replace("\r\n", "\n"), encoding, "CRLF")
+        after = "前" + before[1:] + "\n末尾\r"
+        fp.write_bytes(after.encode(encoding))
+        updated = text_reader.read_text_with_metadata(str(fp), previous=content, check_binary=True)
+        assert updated == (after.replace("\r\n", "\n"), encoding, "CRLF")
+
     def test_line_position_across_dense_rows_and_a_long_row(self, workspace):
         fp = workspace / "density.txt"
         rows = ["", "甲", "乙", ""] * 160 + ["x" * 20000] + [str(i) for i in range(140)] + [""]

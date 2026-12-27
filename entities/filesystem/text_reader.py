@@ -8,6 +8,8 @@ Token 沿用行数、字符数和字节数上限，读取过程不产生模型�
 from __future__ import annotations
 
 import io
+import os
+from collections.abc import Iterator
 
 from .scan import BINARY_SAMPLE_BYTES
 
@@ -18,38 +20,47 @@ class BinaryContent(ValueError):
     """采样含 NUL 且没有 UTF-16 字节序标记。"""
 
 
-def _verified_text(stream: io.TextIOWrapper, previous: str) -> str:
-    """复读时逐段比较，发现差异只重建一次正文。保留独立 CR 和跨块 CRLF 的原有语义。"""
-    position = 0
+def _blocks(stream: io.TextIOWrapper) -> Iterator[str]:
+    """保留独立 CR，在块边界只暂存最后一个可能属于 CRLF 的字符。"""
     carry = ""
-    while True:
-        block = stream.read(_BLOCK)
+    while block := stream.read(_BLOCK):
         piece = carry + block
         carry = ""
-        if block and piece.endswith("\r"):
+        if piece.endswith("\r"):
             piece, carry = piece[:-1], "\r"
-        piece = piece.replace("\r\n", "\n")
+        yield piece.replace("\r\n", "\n")
+    if carry:
+        yield carry
+
+
+def _verified_text(stream: io.TextIOWrapper, previous: str | None) -> str:
+    """逐段核对前次正文，遇到变化后只拼接一次，不再整段解码剩余字节。"""
+    blocks = _blocks(stream)
+    if not previous:
+        return "".join(blocks)
+    position = 0
+    for piece in blocks:
         if not previous.startswith(piece, position):
-            tail = (carry + stream.read()).replace("\r\n", "\n")
-            return "".join((previous[:position], piece, tail))
+            return "".join([previous[:position], piece, *blocks])
         position += len(piece)
-        if not block:
-            return previous if position == len(previous) else previous[:position]
+    return previous if position == len(previous) else previous[:position]
 
 
 def read_text_with_metadata(
     path: str, encoding: str = "utf-8", *, check_binary: bool = False, previous: str | None = None,
 ) -> tuple[str, str, str]:
-    """读取规范化正文、编码和换行风格，嗅探、解码和核对使用同一文件。"""
+    """嗅探、解码和核对使用同一文件。采样和大小只选择读取方式，不参与内容判等。"""
     with open(path, "rb") as source:
-        sample = source.read(BINARY_SAMPLE_BYTES if check_binary else 2)
+        sample = source.read(BINARY_SAMPLE_BYTES)
         if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
             encoding = "utf-16"
         elif check_binary and b"\x00" in sample:
             raise BinaryContent
         source.seek(0)
         with io.TextIOWrapper(source, encoding=encoding, errors="replace", newline="") as stream:
-            if previous is not None and len(previous) >= _BLOCK:
+            verify = previous is not None and len(previous) >= _BLOCK
+            if verify or (len(sample) == BINARY_SAMPLE_BYTES and not sample.isascii()
+                          and os.fstat(source.fileno()).st_size >= _BLOCK):
                 content = _verified_text(stream, previous)
             else:
                 content = stream.read().replace("\r\n", "\n")
