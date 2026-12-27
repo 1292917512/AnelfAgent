@@ -40,9 +40,13 @@ class StreamAggregator:
         first = self._first_delta_at is None and delta.has_output
         if first:
             self._first_delta_at = time.monotonic()
-        if delta.content:
+        if delta.final_content is not None:
+            self._content_parts = [delta.final_content]
+        elif delta.content:
             self._content_parts.append(delta.content)
-        if delta.reasoning_content:
+        if delta.final_reasoning_content is not None:
+            self._reasoning_parts = [delta.final_reasoning_content]
+        elif delta.reasoning_content:
             self._reasoning_parts.append(delta.reasoning_content)
         if delta.tool_calls:
             self._tool_calls.extend(delta.tool_calls)

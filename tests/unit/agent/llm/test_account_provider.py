@@ -304,6 +304,23 @@ async def test_scope_and_catalog(world):
     assert world.manager.get_client("plan/included").reply_efforts.levels == ("high",)
 
 
+async def test_account_stream_repairs_suffix_and_honors_incomplete_event(world):
+    setup_models(world)
+    await session(world)
+    client = world.manager.get_default()
+    world.replies.append(sse(
+        {"type": "response.output_text.delta", "delta": "ans"},
+        {"type": "response.completed", "response": {"output_text": "answer"}},
+    ))
+    assert (await client.chat([{"role": "user", "content": "test"}])).content == "answer"
+    world.replies.append(sse({"type": "response.incomplete", "response": {
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "output": [{"type": "function_call", "name": "save", "call_id": "c1", "arguments": "{}"}],
+    }}))
+    result = await client.chat([{"role": "user", "content": "test"}])
+    assert not result.tool_calls and result.finish_reason == "length" and result.responses_output is None
+
+
 async def test_payload_tool_roundtrip_and_usage(world):
     setup_models(world)
     await session(world)

@@ -107,6 +107,34 @@ def test_speed_and_effort_patch_independently_even_during_a_turn():
     assert preferences.options("one", client, 1, None) is None
 
 
+async def test_responses_speed_requires_terminal_evidence(monkeypatch):
+    def respond(request):
+        response = {"id": "resp_1", "object": "response", "model": "gpt-4o", "created_at": 1, "output": []}
+        events = [
+            {"type": "response.created", "response": {**response, "status": "in_progress", "service_tier": "fast"}},
+            {"type": "response.output_text.delta", "delta": "ok"},
+            {"type": "response.completed", "response": {**response, "status": "completed"}},
+        ]
+        stream = "".join(f"data: {json.dumps(dict(event, sequence_number=i))}\n\n" for i, event in enumerate(events))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream + "data: [DONE]\n\n")
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    client = LLMClient(LLMClientConfig(
+        model="gpt-4o", base_url="https://speed-receipt.example.test/v1", api_key="fixture", chat_protocol="responses",
+        speed_modes=["fast"], reply_speed="fast",
+    ))
+    observer = RequestObservation()
+    opts = {"_reply_speed": SpeedChoice.for_reply(client.config, None)}
+    try:
+        result = await aggregate_with_idle_timeout(
+            client.chat_stream(MESSAGES, options=opts, request_observer=observer), idle_timeout=5,
+        )
+        assert result.content == "ok"
+        assert observer.speed_report["requested_speed"] == "fast" and not observer.speed_report["actual_speed"]
+    finally:
+        await client.close()
+
+
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
 @pytest.mark.parametrize("stream", [True, False])
 async def test_wire_speed_is_opt_in_and_bound_to_one_target(monkeypatch, protocol, stream):

@@ -12,6 +12,7 @@ import pytest
 from agent.context.message_schema import preserve_reasoning_fields
 from agent.llm.llm_client import LLMClient, LLMClientConfig
 from agent.llm.protocol import ChatProtocol, TransportMode, resolve_chat_protocol
+from agent.llm.providers import ProviderError
 from agent.llm.responses.client import (
     convert_chat_tools,
     messages_to_responses_input,
@@ -26,6 +27,7 @@ from agent.llm.responses.router import (
 )
 from agent.llm.responses.session import ResponseSessionStore
 from agent.llm.responses.types import ResponseResult, ResponseUsage, event_is_terminal
+from agent.llm.stream_aggregate import StreamAggregator
 
 # ==================================================================
 # 路由与能力矩阵
@@ -109,6 +111,46 @@ def test_parse_responses_payload_to_chat_result() -> None:
     assert chat.tool_calls[0].name == "lookup"
     assert chat.usage is not None
     assert chat.usage.total_tokens == 5
+
+
+@pytest.mark.parametrize(("status", "reason", "finish"), [
+    ("incomplete", "max_output_tokens", "length"), ("incomplete", "content_filter", "content_filter"),
+    ("incomplete", "interrupted", "error"), ("failed", "", "error"), ("cancelled", "", "error"),
+])
+def test_rejected_response_never_exposes_a_parseable_tool(status, reason, finish) -> None:
+    result = parse_responses_payload({
+        "status": status, "incomplete_details": {"reason": reason},
+        "output": [{"type": "reasoning", "id": "rs1"}, {
+            "type": "function_call", "name": "save", "arguments": "{}", "call_id": "save1", "status": "completed",
+        }],
+    })
+    chat = result.to_chat_result()
+    assert not result.tool_calls and not chat.tool_calls and chat.responses_output is None
+    assert chat.finish_reason == finish
+    if finish != "length":
+        with pytest.raises(ProviderError):
+            result.checked_chat_result()
+
+
+def test_missing_tool_name_invalidates_the_entire_response() -> None:
+    calls = [{"type": "function_call", "name": name, "arguments": "{}"} for name in ("save", " ")]
+    result = parse_responses_payload({"output": calls})
+    assert result.tool_calls == [] and result.to_chat_result().finish_reason == "error"
+    with pytest.raises(ProviderError):
+        result.checked_chat_result()
+
+
+def test_synthesized_call_identity_survives_native_replay_without_modifying_source() -> None:
+    output = [
+        {"type": "function_call", "name": "save", "arguments": "{}"},
+        {"type": "reasoning", "summary": []},
+        {"type": "function_call", "name": "read", "id": "item2", "arguments": "{}"},
+    ]
+    result = parse_responses_payload({"output": output})
+    chat = result.checked_chat_result()
+    assert chat.responses_output[0]["call_id"] == chat.tool_calls[0].id
+    assert chat.responses_output[2]["call_id"] == chat.tool_calls[1].id == "item2"
+    assert "call_id" not in output[0] and "call_id" not in result.output[2]
 
 
 def test_reasoning_output_replayed_in_native_order() -> None:
@@ -710,6 +752,50 @@ async def test_stream_early_calls_require_ordered_items(order, early) -> None:
     deltas = [d async for d in client.chat_stream([{"role": "user", "content": "hi"}])]
     assert [tc.name for d in deltas for tc in d.early_tool_calls] == early
     assert [tc.name for tc in deltas[-1].tool_calls] == ["write", "read"]
+
+
+async def test_incomplete_item_blocks_the_batch_and_ordered_early_suffix(monkeypatch) -> None:
+    client = _responses_client()
+    items = [{"type": "function_call", "name": name, "arguments": "{}", "status": status, "call_id": name}
+             for name, status in [("save", "incomplete"), ("read", "completed")]]
+
+    async def stream(**kwargs):
+        for index, item in enumerate(items):
+            yield normalize_stream_event({"type": "response.output_item.done", "output_index": index, "item": item})
+        yield normalize_stream_event({"type": "response.completed", "response": {"output": items}})
+
+    monkeypatch.setattr(client, "responses_stream", stream)
+    chunks = [d async for d in client.chat_stream([{"role": "user", "content": "test"}])]
+    assert not any(d.early_tool_calls or d.tool_calls or d.responses_output for d in chunks)
+    assert chunks[-1].finish_reason == "length"
+
+
+@pytest.mark.parametrize(("partial", "expected_delta"), [
+    ("", "完整答案"), ("完整", "答案"), ("完整答案", ""), ("已修订", ""),
+])
+async def test_responses_terminal_reconciles_text_and_closes_once(monkeypatch, partial, expected_delta) -> None:
+    client = _responses_client()
+    closed = False
+
+    async def stream(**kwargs):
+        nonlocal closed
+        try:
+            yield normalize_stream_event({"type": "response.output_text.delta", "delta": partial})
+            yield normalize_stream_event({"type": "response.reasoning_summary_text.delta", "delta": "a"})
+            yield normalize_stream_event({"type": "response.completed", "response": {
+                "output_text": "完整答案", "output": [{"type": "reasoning", "summary": [{"text": "abc"}]}],
+            }})
+            pytest.fail("终态后不再读取重复事件")
+        finally:
+            closed = True
+
+    monkeypatch.setattr(client, "responses_stream", stream)
+    merged = StreamAggregator()
+    chunks = [d async for d in client.chat_stream([{"role": "user", "content": "test"}])]
+    for chunk in chunks:
+        merged.feed(chunk)
+    assert closed and chunks[-1].content == expected_delta
+    assert merged.build().content == "完整答案" and merged.build().reasoning_content == "abc"
 
 
 @pytest.mark.asyncio

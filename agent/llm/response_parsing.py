@@ -358,11 +358,14 @@ def _parse_response(resp: Any) -> ChatResult:
         )
 
     usage = _extract_usage(resp)
+    finish = getattr(choice, "finish_reason", None) or ""
+    # 兼容省略结束原因的非流式端点和不同协议的正常工具终态。
+    complete = finish in ("", "tool_calls", "function_call", "tool_use", "end_turn", "stop")
 
     return ChatResult(
         content=msg.content or "",
-        tool_calls=_parse_tool_calls(getattr(msg, "tool_calls", None)),
-        finish_reason=getattr(choice, "finish_reason", None) or "",
+        tool_calls=_parse_tool_calls(getattr(msg, "tool_calls", None)) if complete else [],
+        finish_reason=finish,
         reasoning_content=_extract_reasoning(msg, raw_dict),
         encrypted_content=_encrypted_content(msg),
         raw=raw_dict,

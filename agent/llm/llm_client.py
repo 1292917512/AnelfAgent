@@ -1047,7 +1047,7 @@ class LLMClient(BaseEntity):
         if request_observer is not None:
             create_kwargs["request_observer"] = request_observer
         result = await self._start_responses_create(create_kwargs)
-        parsed = result.to_chat_result()
+        parsed = result.checked_chat_result()
         parsed.reasoning_origin = origin
         return parsed
 
@@ -1070,6 +1070,7 @@ class LLMClient(BaseEntity):
         （最终批次仍含全量，执行层按 id 对账）。
         """
         from agent.llm.responses.client import _tool_call_from_item, parse_responses_payload
+        from agent.llm.responses.stream import ResponseStreamText
 
         origin = endpoint_key(self.config, ChatProtocol.RESPONSES)
         stream_kwargs = self._build_responses_kwargs(messages, options, tools, tool_choice)
@@ -1080,53 +1081,37 @@ class LLMClient(BaseEntity):
         emitted = False
         while True:
             next_item: int | None = 0
+            stream_text = ResponseStreamText()
             try:
-                async for event in self.responses_stream(**stream_kwargs):
-                    if event.type == "response.output_text.delta":
-                        text = str(event.data.get("delta") or "")
-                        if text:
+                async with aclosing(self.responses_stream(**stream_kwargs)) as events:
+                    async for event in events:
+                        delta = stream_text.delta(event.type, event.data)
+                        if delta is not None:
                             emitted = True
-                            yield ChatStreamDelta(content=text)
-                    elif event.type in (
-                        "response.reasoning_text.delta",
-                        "response.reasoning_summary_text.delta",
-                    ):
-                        reasoning = str(event.data.get("delta") or "")
-                        if reasoning:
-                            emitted = True
-                            yield ChatStreamDelta(reasoning_content=reasoning)
-                    elif event.type == "response.output_item.done":
-                        # 缺号或乱序时只能以 completed 给出的整批顺序为准。
-                        if next_item is None or event.data.get("output_index") != next_item:
-                            next_item = None
-                            continue
-                        next_item += 1
-                        item = event.data.get("item")
-                        if not isinstance(item, dict) or not item.get("type"):
-                            next_item = None
-                            continue
-                        call = _tool_call_from_item(item)
-                        if call is not None:
-                            emitted = True
-                            yield ChatStreamDelta(early_tool_calls=[call])
-                        elif item["type"] in ("function_call", "custom_tool_call"):
-                            next_item = None
-                    elif event.type in ("response.completed", "response.incomplete"):
-                        result = parse_responses_payload(event.data.get("response") or event.data)
-                        chat_result = result.to_chat_result()
-                        yield ChatStreamDelta(
-                            tool_calls=chat_result.tool_calls,
-                            finish_reason=chat_result.finish_reason or "stop",
-                            usage=chat_result.usage,
-                            responses_output=chat_result.responses_output,
-                            reasoning_origin=origin,
-                        )
-                    elif event.type in ("response.failed", "response.error", "error"):
-                        result = parse_responses_payload(event.data.get("response") or event.data)
-                        raise RuntimeError(
-                            f"Responses 流式调用失败: {result.error or event.data}"
-                        )
-                return
+                            yield delta
+                        elif event.type == "response.output_item.done":
+                            # 缺号、乱序或残缺的调用终止提前执行，最后由完整批次对账。
+                            if next_item is None or event.data.get("output_index") != next_item:
+                                next_item = None
+                                continue
+                            next_item += 1
+                            item = event.data.get("item")
+                            if not isinstance(item, dict) or not item.get("type"):
+                                next_item = None
+                                continue
+                            call = _tool_call_from_item(item)
+                            if call is not None and (item.get("call_id") or item.get("id")):
+                                emitted = True
+                                yield ChatStreamDelta(early_tool_calls=[call])
+                            elif item["type"] in ("function_call", "custom_tool_call"):
+                                next_item = None
+                        elif event.type in ("response.completed", "response.incomplete", "response.cancelled"):
+                            yield stream_text.finish(event.type, event.data.get("response") or event.data, origin)
+                            return
+                        elif event.type in ("response.failed", "response.error", "error"):
+                            result = parse_responses_payload(event.data.get("response") or event.data)
+                            raise RuntimeError(f"Responses 流式调用失败: {result.error or event.data}")
+                raise RuntimeError("Responses 流在缺少终态事件时结束")
             except Exception as exc:
                 if emitted:
                     raise

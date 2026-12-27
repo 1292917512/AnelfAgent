@@ -14,7 +14,7 @@ import httpx
 
 from agent.llm.protocol import ChatProtocol, TransportMode
 from agent.llm.reasoning import endpoint_key, normalize_effort, standard_thinking
-from agent.llm.responses.client import parse_responses_payload
+from agent.llm.responses.stream import ResponseStreamText
 from agent.llm.retry import retry_after_headers
 from agent.llm.types import ChatStreamDelta
 
@@ -210,7 +210,8 @@ class ChatGPT(OpenAISession):
         tool_choice: Any = None,
         request_observer: RequestObservation | None = None,
     ) -> AsyncGenerator[ChatStreamDelta, None]:
-        started = text = summary = False
+        started = False
+        stream_text = ResponseStreamText()
         cfg = client.config
         origin = endpoint_key(cfg, ChatProtocol.RESPONSES)
         body = request_body(client, messages, options, tools, tool_choice)
@@ -243,41 +244,25 @@ class ChatGPT(OpenAISession):
                         "response.error",
                         "error",
                         "response.cancelled",
-                        "response.incomplete",
                     ):
                         await self._failure(response, payload, started)
-                    if kind.startswith("response.web_search_call.") or (
-                        kind in ("response.output_text.delta", "response.reasoning_summary_text.delta")
-                        and obj.get("delta")
-                    ):
+                    delta = stream_text.delta(kind, obj)
+                    if kind.startswith("response.web_search_call.") or delta is not None:
                         started = True
                         if request_observer:
                             request_observer.replay_blocked = True
                             if request_observer.speed:
                                 request_observer.speed.started = True
-                    if kind == "response.output_text.delta" and obj.get("delta"):
-                        text = True
-                        yield ChatStreamDelta(content=obj["delta"])
-                    elif kind == "response.reasoning_summary_text.delta" and obj.get("delta"):
-                        summary = True
-                        yield ChatStreamDelta(reasoning_content=obj["delta"])
-                    elif kind == "response.completed":
-                        if payload.get("error") or payload.get("status", "completed") != "completed":
+                    if delta is not None:
+                        yield delta
+                    elif kind in ("response.completed", "response.incomplete"):
+                        if payload.get("error") or payload.get("status") in ("failed", "cancelled"):
                             await self._failure(response, payload, started)
                         # 创建事件可能只回显请求等级，完成时才确定实际使用的服务等级。
-                        if request_observer and request_observer.speed:
+                        if kind == "response.completed" and request_observer and request_observer.speed:
                             request_observer.speed.observe(payload)
                         # 只在终态发布本地工具，不对残缺或取消的流执行任何函数。
-                        result = parse_responses_payload(payload).to_chat_result()
-                        yield ChatStreamDelta(
-                            content="" if text else result.content,
-                            reasoning_content="" if summary else result.reasoning_content,
-                            tool_calls=result.tool_calls,
-                            finish_reason=result.finish_reason,
-                            usage=result.usage,
-                            responses_output=result.responses_output,
-                            reasoning_origin=origin,
-                        )
+                        yield stream_text.finish(kind, payload, origin)
                         return
             raise ProviderError("回复在完成前中断", fallback=not started)
         except ProviderError as exc:

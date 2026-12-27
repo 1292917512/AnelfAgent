@@ -27,10 +27,12 @@ from agent.llm.responses.router import (
     validate_tools_for_route,
 )
 from agent.llm.responses.types import (
+    TOOL_ITEM_TYPES,
     ResponseResult,
     ResponseStreamEvent,
     ResponseUsage,
     event_is_terminal,
+    tool_item_complete,
 )
 from agent.llm.types import ToolCall
 from core.log import debug, log
@@ -51,7 +53,7 @@ def _as_dict(obj: Any) -> dict[str, Any]:
     for key in (
         "id", "status", "model", "output", "usage", "error",
         "previous_response_id", "type", "content", "arguments",
-        "call_id", "name", "text", "summary",
+        "call_id", "name", "text", "summary", "incomplete_details", "output_text",
     ):
         if hasattr(obj, key):
             data[key] = getattr(obj, key)
@@ -85,11 +87,9 @@ def _extract_usage(raw: dict[str, Any]) -> Optional[ResponseUsage]:
 
 def _tool_call_from_item(item: dict[str, Any]) -> Optional[ToolCall]:
     item_type = str(item.get("type", ""))
-    if item_type not in {"function_call", "custom_tool_call"}:
+    if item_type not in TOOL_ITEM_TYPES or not tool_item_complete(item):
         return None
-    name = str(item.get("name") or "")
-    if not name:
-        return None
+    name = str(item["name"]).strip()
     arguments = item.get("arguments", "")
     if not isinstance(arguments, str):
         arguments = json.dumps(arguments, ensure_ascii=False)
@@ -134,6 +134,7 @@ def parse_responses_payload(
     payload: Any,
     *,
     transport: str = "",
+    event_type: str = "",
 ) -> ResponseResult:
     """将 litellm Responses 响应解析为 ResponseResult。"""
     raw = _as_dict(payload)
@@ -147,7 +148,13 @@ def parse_responses_payload(
     text, reasoning, tool_calls = _extract_text_and_tools(normalized_output)
     if not text and isinstance(raw.get("output_text"), str):
         text = raw["output_text"]
-    status = str(raw.get("status") or ("failed" if raw.get("error") else "completed"))
+    status = str(raw.get("status") or "completed")
+    if raw.get("error") or event_type in {"response.failed", "response.error", "error"}:
+        status = "failed"
+    elif event_type == "response.cancelled":
+        status = "cancelled"
+    elif event_type == "response.incomplete" and status == "completed":
+        status = "incomplete"
     return ResponseResult(
         id=str(raw.get("id") or ""),
         status=status,
@@ -515,10 +522,13 @@ class ResponsesClient:
         try:
             async for event in network_stream(self.http_client, aiter(stream)):
                 normalized = normalize_stream_event(event)
-                if request_observer and request_observer.speed:
-                    request_observer.speed.observe(normalized.data.get("response") or normalized.data)
+                if request_observer:
+                    if request_observer.speed and normalized.type == "response.completed":
+                        request_observer.speed.observe(normalized.data.get("response") or normalized.data)
                     if normalized.type.startswith("response.web_search_call."):
-                        request_observer.speed.started = True
+                        request_observer.replay_blocked = True
+                        if request_observer.speed:
+                            request_observer.speed.started = True
                 if normalized.is_terminal:
                     saw_terminal = True
                 yield normalized

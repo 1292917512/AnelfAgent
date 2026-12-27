@@ -31,6 +31,14 @@ def _frag(idx: int | None, call_id: str = "", name: str = "", args: str = "") ->
     )
 
 
+def test_nonstream_tools_respect_explicit_incomplete_finish() -> None:
+    message = SimpleNamespace(content="", tool_calls=[_frag(0, "1", "write", "{}")])
+    for reason in ("length", "error", "content_filter", "cancelled", "tool_calls", "tool_use", "stop", None):
+        response = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason=reason)])
+        result = rp._parse_response(response)
+        assert bool(result.tool_calls) == (reason in {"tool_calls", "tool_use", "stop", None})
+
+
 def _chunk(frags: List[SimpleNamespace] = None, content: str = "", finish: str = "") -> SimpleNamespace:
     delta = SimpleNamespace(
         content=content, tool_calls=frags or [],

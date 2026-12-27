@@ -288,6 +288,9 @@ class ChatStreamDelta:
     responses_output: Optional[list[dict[str, Any]]] = None
     reasoning_origin: str = ""
     encrypted_content: str = field(default="", repr=False)
+    # 仅当终稿修订了已输出片段时使用，不能把修订稿当作新增文本重复播放。
+    final_content: str | None = field(default=None, repr=False)
+    final_reasoning_content: str | None = field(default=None, repr=False)
 
     @property
     def has_output(self) -> bool:
