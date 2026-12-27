@@ -18,11 +18,13 @@ import sysconfig
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
+from urllib.parse import urlsplit
 
 from core.async_helper import AsyncHelper
 from core.command import CommandResult, run_command, which_tool
 from core.log import log
 from core.python_env import clear_env_cache, detect_env_manager, python_prefix
+from entities.system.pip_index import PIP_MIRRORS, install_index, parse_options
 
 dual_mode = AsyncHelper.dual_mode
 
@@ -235,200 +237,92 @@ def is_pipx_installed() -> Tuple[bool, Optional[str]]:
     return False, None
 
 
-# ==================== pip 镜像源管理 ====================
+def _pip_options(python: str) -> dict[str, str] | None:
+    """只读取指定解释器的配置。失败与没有显式配置的默认环境分开。"""
+    result = run_command([python, "-m", "pip", "config", "list"], timeout_sec=5)
+    if not result.ok:
+        return None
+    try:
+        return parse_options(result.stdout)
+    except (ValueError, SyntaxError):
+        log("pip 配置格式无法解析", "DEBUG")
+        return None
 
-# 常用的 pip 镜像源
-PIP_MIRRORS = {
-    "官方源": "https://pypi.org/simple/",
-    "清华大学": "https://pypi.tuna.tsinghua.edu.cn/simple/",
-    "阿里云": "https://mirrors.aliyun.com/pypi/simple/",
-    "豆瓣": "https://pypi.douban.com/simple/",
-    "中科大": "https://pypi.mirrors.ustc.edu.cn/simple/",
-    "华为云": "https://mirrors.huaweicloud.com/repository/pypi/simple/",
-    "腾讯云": "https://mirrors.cloud.tencent.com/pypi/simple/",
-    "网易": "https://mirrors.163.com/pypi/simple/"
-}
+
+def _index_status(python: str) -> dict[str, object]:
+    options = _pip_options(python)
+    if options is not None:
+        try:
+            return install_index(options)
+        except ValueError:
+            log("pip 安装索引配置无效", "DEBUG")
+    return {}
 
 
 @dual_mode
 def get_pip_config(python_path: Optional[str] = None) -> Dict[str, Any]:
-    """获取 pip 配置信息"""
-    python_exe = python_path or sys.executable
-    log(f"🔧 获取pip配置信息: {python_exe}", "DEBUG")
-    
-    config_info: Dict[str, Any] = {
-        'index_url': None,
-        'trusted_hosts': [],
-        'config_file': None,
-        'current_mirror': '官方源'
+    """读取 pip install 实际采用的主索引，无法核实时保留未知状态。"""
+    python = python_path or sys.executable
+    available = is_pip_available(python)
+    return {
+        "pip_available": available, "config_file": None, "index_url": None,
+        "trusted_hosts": [], "current_mirror": None, "index_disabled": None, "index_source": None,
+        **(_index_status(python) if available else {}),
     }
-    
-    # 检查pip可用性
-    config_info["pip_available"] = is_pip_available(python_exe)
-    if not config_info["pip_available"]:
-        config_info["current_mirror"] = None
-        return config_info
-    
-    try:
-        # 获取 pip 配置
-        log("📋 读取pip配置列表", "DEBUG")
-        result = run_command([python_exe, "-m", "pip", "config", "list"], timeout_sec=5)
-        if result.ok:
-            for line in result.stdout.splitlines():
-                line = line.strip()
-                if line.startswith('global.index-url='):
-                    config_info['index_url'] = line.split('=', 1)[1]
-                    log(f"🔗 找到index-url: {config_info['index_url']}", "DEBUG")
-                elif line.startswith('global.trusted-host='):
-                    trusted_host = line.split('=', 1)[1]
-                    config_info['trusted_hosts'].append(trusted_host)
-                    log(f"🔒 找到trusted-host: {trusted_host}", "DEBUG")
-        else:
-            config_info["current_mirror"] = None
-            return config_info
-        
-        # 判断当前使用的镜像源
-        if config_info['index_url']:
-            # 清理URL格式，移除引号和空格，统一末尾斜杠
-            current_url = config_info['index_url'].strip().strip("'\"").rstrip('/').lower()
-            log(f"🔍 分析当前镜像源URL: {current_url}", "DEBUG")
-            
-            found_mirror = False
-            for name, url in PIP_MIRRORS.items():
-                # 清理预定义URL格式
-                clean_url = url.strip().rstrip('/').lower()
-                
-                # 支持 http 和 https 的灵活匹配
-                if current_url == clean_url or \
-                   current_url.replace('https://', 'http://') == clean_url.replace('https://', 'http://') or \
-                   current_url.replace('http://', 'https://') == clean_url.replace('http://', 'https://'):
-                    config_info['current_mirror'] = name
-                    found_mirror = True
-                    log(f"✅ 匹配到镜像源: {name}", "DEBUG")
-                    break
-            
-            if not found_mirror:
-                config_info['current_mirror'] = '自定义源'
-                log(f"⚠️ 未匹配到已知镜像源，当前URL: {current_url}", "DEBUG")
-        else:
-            log("ℹ️ 未设置自定义index-url，使用官方源", "DEBUG")
-        
-        log(f"✅ pip配置信息获取完成，当前镜像源: {config_info['current_mirror']}", "DEBUG")
-        return config_info
-    
-    except Exception as e:
-        log(f"❌ 获取pip配置失败: {str(e)}", "ERROR")
-        return config_info
+
+
+def _confirm_mirror(python: str, expected: str) -> CommandResult:
+    """写入与实际生效分别核对，保留对局部成功的说明。"""
+    status = _index_status(python)
+    if status.get("current_mirror") == expected:
+        return CommandResult(True, f"pip 安装镜像源已生效: {expected}", "")
+    if status.get("index_disabled"):
+        reason = "no-index 已禁用索引"
+    elif status.get("index_source") == "environment":
+        reason = "环境变量 PIP_INDEX_URL 覆盖了配置"
+    elif status.get("index_source") == "install":
+        reason = "install.index-url 覆盖了全局配置"
+    else:
+        reason = "未能确认当前安装索引"
+    return CommandResult(False, "", f"配置操作已结束，{expected} 未确认生效: {reason}")
 
 
 @dual_mode
 def set_pip_mirror(mirror_name: str, python_path: Optional[str] = None) -> CommandResult:
-    """设置 pip 镜像源"""
-    python_exe = python_path or sys.executable
-    log(f"🔧 设置pip镜像源: {mirror_name} (Python: {python_exe})", "INFO")
-    
-    # 检查pip可用性
-    if not is_pip_available(python_exe):
-        log(f"❌ pip不可用，无法设置镜像源: {python_exe}", "ERROR")
-        return CommandResult(
-            ok=False,
-            stdout="",
-            stderr="pip 不可用，无法设置镜像源"
-        )
-    
-    if mirror_name not in PIP_MIRRORS:
-        log(f"❌ 不支持的镜像源: {mirror_name}", "ERROR")
-        return CommandResult(
-            ok=False,
-            stdout="",
-            stderr=f"不支持的镜像源: {mirror_name}"
-        )
-    
-    mirror_url = PIP_MIRRORS[mirror_name]
-    log(f"🔗 镜像源URL: {mirror_url}", "DEBUG")
-    
-    try:
-        # 设置 index-url
-        log("🔧 设置index-url配置", "DEBUG")
-        result = run_command([python_exe, "-m", "pip", "config", "set", "global.index-url", mirror_url], timeout_sec=10)
-        if not result.ok:
-            log(f"❌ 设置index-url失败: {result.stderr}", "ERROR")
-            return result
-        
-        # 如果是国内源，添加可信任主机
-        if mirror_name != "官方源":
-            log("🔒 为国内源添加trusted-host", "DEBUG")
-            from urllib.parse import urlparse
-            parsed = urlparse(mirror_url)
-            hostname = parsed.hostname
-            
-            if hostname:
-                log(f"🔒 添加trusted-host: {hostname}", "DEBUG")
-                trust_result = run_command([
-                    python_exe, "-m", "pip", "config", "set",
-                    "global.trusted-host", hostname
-                ], timeout_sec=5)
-                # 信任主机失败不影响主要功能
-                if not trust_result.ok:
-                    log(f"⚠️ 设置信任主机失败: {trust_result.stderr}", "WARNING")
-            else:
-                log("⚠️ 无法解析镜像源主机名", "WARNING")
-        
-        log(f"✅ pip镜像源设置完成: {mirror_name}", "INFO")
-        return CommandResult(
-            ok=True,
-            stdout=f"已设置 pip 镜像源为: {mirror_name} ({mirror_url})",
-            stderr=""
-        )
-    
-    except Exception as e:
-        log(f"❌ 设置镜像源异常: {str(e)}", "ERROR")
-        return CommandResult(
-            ok=False,
-            stdout="",
-            stderr=f"设置镜像源失败: {str(e)}"
-        )
+    """设置已知 pip 镜像源，并核验安装时的生效配置。"""
+    python = python_path or sys.executable
+    url = PIP_MIRRORS.get(mirror_name)
+    if not url:
+        return CommandResult(False, "", f"不支持的镜像源: {mirror_name}")
+    if not is_pip_available(python):
+        return CommandResult(False, "", "pip 不可用，无法设置镜像源")
+    command = [python, "-m", "pip", "config", "set"]
+    result = run_command([*command, "global.index-url", url], timeout_sec=10)
+    if not result.ok:
+        return result
+    if mirror_name != "官方源" and (hostname := urlsplit(url).hostname):
+        trust = run_command([*command, "global.trusted-host", hostname], timeout_sec=5)
+        if not trust.ok:
+            return CommandResult(False, "", f"已写入索引地址，但 trusted-host 设置失败: {trust.stderr}",
+                                 returncode=trust.returncode, timed_out=trust.timed_out, cancelled=trust.cancelled)
+    return _confirm_mirror(python, mirror_name)
 
 
 @dual_mode
 def reset_pip_mirror(python_path: Optional[str] = None) -> CommandResult:
-    """重置 pip 镜像源到官方源"""
-    python_exe = python_path or sys.executable
-    log(f"🔄 重置pip镜像源到官方源: {python_exe}", "INFO")
-    
-    # 检查pip可用性
-    if not is_pip_available(python_exe):
-        log(f"❌ pip不可用，无法重置镜像源: {python_exe}", "ERROR")
-        return CommandResult(
-            ok=False,
-            stdout="",
-            stderr="pip 不可用，无法重置镜像源"
-        )
-    
-    try:
-        # 移除 index-url 配置
-        log("🗑️ 移除index-url配置", "DEBUG")
-        run_command([python_exe, "-m", "pip", "config", "unset", "global.index-url"], timeout_sec=5)
-
-        # 移除 trusted-host 配置
-        log("🗑️ 移除trusted-host配置", "DEBUG")
-        run_command([python_exe, "-m", "pip", "config", "unset", "global.trusted-host"], timeout_sec=5)
-        
-        # 即使部分命令失败也认为重置成功
-        log("✅ pip镜像源重置完成", "INFO")
-        return CommandResult(
-            ok=True,
-            stdout="已重置 pip 镜像源为官方源",
-            stderr=""
-        )
-    
-    except Exception as e:
-        log(f"❌ 重置镜像源异常: {str(e)}", "ERROR")
-        return CommandResult(
-            ok=False,
-            stdout="",
-            stderr=f"重置镜像源失败: {str(e)}"
-        )
+    """只清除已配置项，任一步失败时不报告重置完成。"""
+    python = python_path or sys.executable
+    if not is_pip_available(python):
+        return CommandResult(False, "", "pip 不可用，无法重置镜像源")
+    options = _pip_options(python)
+    if options is None:
+        return CommandResult(False, "", "无法读取 pip 配置，未执行重置")
+    for key in ("global.index-url", "global.trusted-host"):
+        if key in options:
+            result = run_command([python, "-m", "pip", "config", "unset", key], timeout_sec=5)
+            if not result.ok:
+                return result
+    return _confirm_mirror(python, "官方源")
 
 
 def _change_packages(

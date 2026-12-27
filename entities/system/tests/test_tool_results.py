@@ -81,6 +81,57 @@ def test_global_uv_does_not_imply_pipx(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not info["pipx_installed"] and info["installed_via"] is None
 
 
+def test_pip_index_respects_install_overrides_and_strips_url_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(python_service, "is_pip_available", lambda _: True)
+    config = "install.index-url='https://private:example@index.invalid:9000/simple?token=fake#fragment'\n" \
+             "global.index-url='https://pypi.org/simple'\nglobal.trusted-host='one.invalid\\ntwo.invalid'\n"
+    run = Mock(return_value=CommandResult(True, config, "", 0))
+    monkeypatch.setattr(python_service, "run_command", run)
+    info = json.loads(tools.get_pip_mirror_info())
+    assert info["index_source"] == "install" and info["current_mirror"] == "自定义源"
+    assert info["index_url"] == "https://index.invalid:9000/simple"
+    assert info["trusted_hosts"] == ["one.invalid", "two.invalid"]
+    assert "private" not in str(info) and "fake" not in str(info)
+    run.return_value = CommandResult(True, ":env:.index-url='https://pypi.tuna.tsinghua.edu.cn/simple'\n" + config, "", 0)
+    info = python_service.get_pip_config()
+    assert info["index_source"] == "environment" and info["current_mirror"] == "清华大学"
+
+
+def test_pip_disabled_default_and_unverified_indexes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(python_service, "is_pip_available", lambda _: True)
+    run = Mock(return_value=CommandResult(True, "global.no-index='on'\n", "", 0))
+    monkeypatch.setattr(python_service, "run_command", run)
+    info = python_service.get_pip_config()
+    assert info["index_disabled"] and info["current_mirror"] is None
+    run.return_value = CommandResult(True, "global.no-index='1'\n:env:.no-index='false'\n", "", 0)
+    default = python_service.get_pip_config()
+    assert default["current_mirror"] == "官方源" and default["index_source"] == "default"
+    for output in ("global.index-url='unclosed", "global.no-index='typo'", "global.index-url='https://['"):
+        run.return_value = CommandResult(True, output, "", 0)
+        assert python_service.get_pip_config()["current_mirror"] is None
+    run.return_value = CommandResult(False, "", "unavailable", 1)
+    assert python_service.get_pip_config()["current_mirror"] is None
+
+
+def test_pip_writes_report_overrides_and_failed_resets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(python_service, "is_pip_available", lambda _: True)
+    configured = CommandResult(True, "global.index-url='https://index.invalid/simple'\n", "", 0)
+    empty = CommandResult(True, "", "", 0)
+    failed = CommandResult(False, "", "read-only", 3)
+    override = CommandResult(True, ":env:.index-url='https://index.invalid/simple'\n", "", 0)
+    run = Mock(side_effect=[empty, override])
+    monkeypatch.setattr(python_service, "run_command", run)
+    changed = python_service.set_pip_mirror("官方源")
+    assert not changed.ok and "PIP_INDEX_URL" in changed.stderr
+    run.side_effect = [configured, failed]
+    assert python_service.reset_pip_mirror() == failed
+    run.side_effect = [configured, empty, empty]
+    assert python_service.reset_pip_mirror().ok
+    run.side_effect = [empty, failed]
+    partial = python_service.set_pip_mirror("中科大")
+    assert not partial.ok and partial.returncode == 3 and "trusted-host" in partial.stderr
+
+
 def test_package_search_filters_before_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
     packages = [{"name": f"other-{i}", "version": "0.1"} for i in range(100)]
     packages += [{"name": name, "version": "1.0"} for name in ("my.package", "My_Package-extra")]

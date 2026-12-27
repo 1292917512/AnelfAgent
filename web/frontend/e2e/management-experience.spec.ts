@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { test, expect, mockApi, openWebChat } from "./fixtures";
-import type { ConfigMetaItem, RecallTestResult, ToolItem } from "../src/lib/types";
+import type { ConfigMetaItem, PipMirrorInfo, RecallTestResult, ToolItem } from "../src/lib/types";
 
 test("Python settings show the active interpreter and search normalized package names", async ({ page, isMobile }) => {
   if (isMobile) await page.setViewportSize({ width: 360, height: 800 });
@@ -33,6 +33,25 @@ test("Python settings show the active interpreter and search normalized package 
   await expect(list.getByRole("listitem")).toHaveCount(2);
   expect(mirrorCalls).toBe(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("pip settings distinguish inactive, unavailable and active package indexes", async ({ page }) => {
+  await page.route("**/api/system/python", (route) => route.fulfill({ json: {
+    current_python: { python_path: "/usr/bin/python3", python_version: "3.12.1", managed_by: "pip",
+      venv_active: false, pip_available: true, pip_version: "25.1" },
+  } }));
+  await page.route("**/api/system/python/packages", (route) => route.fulfill({ json: [] }));
+  let index: PipMirrorInfo = { current_mirror: null, index_disabled: true };
+  await page.route("**/api/system/python/pip-mirror", (route) => route.fulfill({ json: index }));
+  await page.goto("/webui/settings?tab=python");
+  const row = page.getByText("pip Mirror", { exact: true }).locator("..");
+  await expect(row).toContainText("Disabled");
+  index = { current_mirror: "custom", index_url: "https://packages.example.org/simple" };
+  await page.reload();
+  await expect(row).toContainText("packages.example.org");
+  index = { current_mirror: null };
+  await Promise.all([page.waitForResponse("**/api/system/python/pip-mirror"), page.reload()]);
+  await expect(row).toContainText("—");
 });
 
 test("entity reload targets its owning module and keeps failures, filters and narrow layouts usable", async ({ page, isMobile }, info) => {

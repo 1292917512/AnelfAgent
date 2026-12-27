@@ -9,7 +9,7 @@ import { InfoRow } from "./shared";
 
 function mirrorHost(mirror?: PipMirrorInfo) {
   if (!mirror?.current_mirror) return "—";
-  if (!mirror.index_url) return "pypi.org";
+  if (!mirror.index_url) return !mirror.index_source || mirror.index_source === "default" ? "pypi.org" : "—";
   try {
     return new URL(mirror.index_url.trim().replace(/^['"]|['"]$/g, "")).host || "—";
   } catch {
@@ -58,7 +58,8 @@ export function PythonPanel() {
             {python.site_packages && <InfoRow label={t("pythonPackagesPath")} value={python.site_packages} className={pathRow} />}
             {status.data?.uv_info && <InfoRow label="uv" value={version(status.data.uv_info.installed, status.data.uv_info.version)} />}
             <InfoRow label="pip" value={version(python.pip_available, python.pip_version)} />
-            {python.pip_available && <InfoRow label={t("pipMirror")} value={mirrorHost(mirror)} />}
+            {python.pip_available && <InfoRow label={t("pipMirror")} className={pathRow}
+              value={mirror?.index_disabled ? t("common:disabled") : mirrorHost(mirror)} />}
             {status.data?.conda_info?.installed && <InfoRow label="Conda" value={status.data.conda_info.version || t("installed")} />}
           </div>
         ) : <p role="alert" className="text-sm text-muted">{t("pythonLoadFailed")}</p>}

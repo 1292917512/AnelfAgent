@@ -34,6 +34,8 @@ export interface PipMirrorInfo {
   pip_available?: boolean;
   index_url?: string | null;
   current_mirror?: string | null;
+  index_disabled?: boolean | null;
+  index_source?: "environment" | "install" | "global" | "default" | null;
 }
 
 /** 已安装 Python 包（GET /system/python/packages） */
