@@ -227,6 +227,14 @@ class TestProviderFailover:
 
 
 class TestPipeline:
+    async def test_sentence_markers_follow_audio_order_and_exclude_silent_text(self) -> None:
+        get_tts_registry().register(FakeProvider("p", 10))
+        pipe = TtsPipeline()
+        pipe.feed("第一句。*旁白*第二句！")
+        pipe.finish()
+        markers = [text async for _, _, text in pipe.stream_with_text()]
+        assert markers == ["第一句。", "", "第二句！", ""]
+
     async def test_feed_finish_stream_order(self) -> None:
         get_tts_registry().register(FakeProvider("p", 10))
         pipe = TtsPipeline()

@@ -37,6 +37,7 @@ class PlaybackFrame:
     turn_id: int = 0
     final: bool = False
     unit: Utterance | None = None
+    sentence: str = field(default="", repr=False)
 
 
 class PlaybackQueue:
@@ -51,7 +52,7 @@ class PlaybackQueue:
         self._generation = 0
         self._pending_finals = 0
 
-    async def write(self, pcm: bytes, rate: int, unit: Utterance) -> None:
+    async def write(self, pcm: bytes, rate: int, unit: Utterance, *, sentence: str = "") -> None:
         """TTS 大块拆帧。队列满时给下行写任务让出执行权，避免挤掉同一段的前半句。"""
         step = rate * MAX_FRAME_DURATION_MS // 1000 * 2
         if step <= 0 or len(pcm) % 2:
@@ -63,7 +64,8 @@ class PlaybackQueue:
                 await self._space.wait()
             if generation != self._generation or unit.superseded:
                 return
-            self.push(PlaybackFrame(pcm[start:start + step], rate, unit.turn_id, unit=unit))
+            self.push(PlaybackFrame(pcm[start:start + step], rate, unit.turn_id, unit=unit, sentence=sentence))
+            sentence = ""
 
     def push(self, frame: PlaybackFrame) -> None:
         """即时帧不阻塞。收束密集时保留打断信号，按实际出入队维护收束计数。"""

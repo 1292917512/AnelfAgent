@@ -26,8 +26,8 @@ from __future__ import annotations
 
 import asyncio
 import re
-import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from contextlib import aclosing
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -37,6 +37,7 @@ from agent.realtime.arbiter import (
     PRIORITY_SPEAK,
     Utterance,
 )
+from agent.realtime.echo import is_echo
 from agent.realtime.recognition import StreamingTurn
 from agent.realtime.session import CallMode, RealtimeSession, RealtimeSink, SessionState
 from agent.voice.session import VoiceDelivery, VoiceLeaseBusy
@@ -44,6 +45,9 @@ from agent.voice.turn_detection import TurnEvent
 from core.audio_frames import ALLOWED_SAMPLE_RATES, AudioFrameError
 from core.config import get_config_bool, get_config_float, get_config_int
 from core.log import log
+
+if TYPE_CHECKING:
+    from agent.tts import TtsPipeline
 
 _LOG_TAG = "实时语音"
 
@@ -66,25 +70,8 @@ def _dedup_key(text: str) -> str:
     return re.sub(r"[^\w]+", "", text).lower()
 
 
-# 回声比对的最小归一字符数：更短的感叹/应答（嗯/对/好）天然高重合，不过滤
-_ECHO_MIN_CHARS = 3
-# 已播文本的保留上限（秒；匹配窗口由配置 realtime_echo_filter_seconds 决定）
-_SPOKEN_CAP_SECONDS = 180.0
-
 # 前滚缓存时长（毫秒）：onset 确认需要的前导语音随确认回补，首音节不被吞
 _PRE_ROLL_MS = 300
-
-
-def _normalize_echo_text(text: str) -> str:
-    """回声比对归一：去空白/标点/下划线并小写（转写标点差异不影响判定）。"""
-    return re.sub(r"[\W_]+", "", text.lower())
-
-
-def _echo_containment(probe: str, spoken: str) -> float:
-    """转写被已播文本覆盖的比例（0..1，有序子序列匹配，容错少量转写错字）。"""
-    import difflib
-    blocks = difflib.SequenceMatcher(None, probe, spoken).get_matching_blocks()
-    return sum(b.size for b in blocks) / max(1, len(probe))
 
 
 def _is_noise_transcript(text: str) -> bool:
@@ -511,7 +498,8 @@ class RealtimeEngine:
             except Exception as exc:
                 log(f"部分转写下行失败: {type(exc).__name__}", "DEBUG", tag=_LOG_TAG)
 
-        asr = StreamingTurn(session.owner, turn_id, session.sample_rate, _partial, continuation=continuation)
+        asr = StreamingTurn(session.owner, turn_id, session.sample_rate, _partial,
+                            continuation=continuation, push_to_talk=session.call_mode is CallMode.PTT)
         session.asr_session = asr
         session.asr_tasks.add(asr.task)
         asr.task.add_done_callback(session.asr_tasks.discard)
@@ -569,8 +557,6 @@ class RealtimeEngine:
         if pending and pending.get("session") is session:
             pending["superseded"] = True
             self._pending[scope] = pending
-            # 被打断的回复已播部分同样进回声事实源（残段也可能被录回）
-            self._note_spoken(session, str(pending.get("streamed_text", "")))
         await session.interrupt(preserve_input=preserve_input)
         log(f"barge-in: owner={session.owner} → turn {session.turn_id}",
             "DEBUG", tag=_LOG_TAG)
@@ -622,7 +608,7 @@ class RealtimeEngine:
                         "message": "这段没听清，请再说一遍",
                     })
                 return
-            if self._looks_like_echo(session, transcript):
+            if is_echo(session.spoken_recent, transcript, captured_at=asr.sealed_at, push_to_talk=asr.push_to_talk):
                 # 扬声器回声：转写被近期已播文本高度覆盖（自己的声音被录回，
                 # 投递会激发出"AI 回应自己"的回声轮）
                 log(f"语音轮疑似回声（丢弃）: turn={turn_id} "
@@ -719,44 +705,6 @@ class RealtimeEngine:
         from agent.realtime.recordings import save_turn_recording
         return await save_turn_recording(
             session.owner, turn_id, pcm, session.sample_rate)
-
-    @staticmethod
-    def _note_spoken(session: RealtimeSession, text: str) -> None:
-        """登记已送 TTS 的文本（回声比对的事实源；按时间窗滚动保留）。"""
-        spoken = _normalize_echo_text(text)
-        if not spoken:
-            return
-        now = time.monotonic()
-        recent = session.spoken_recent
-        while recent and now - recent[0][0] > _SPOKEN_CAP_SECONDS:
-            recent.popleft()
-        recent.append((now, spoken))
-
-    def _looks_like_echo(self, session: RealtimeSession, transcript: str) -> bool:
-        """回声判定：转写被近期已播文本高度覆盖（自己的声音被麦克风录回）。"""
-        if not get_config_bool("realtime_echo_filter_enabled", True):
-            return False
-        probe = _normalize_echo_text(transcript)
-        if len(probe) < _ECHO_MIN_CHARS:
-            return False
-        window = get_config_float("realtime_echo_filter_seconds", 45.0)
-        threshold = get_config_float("realtime_echo_filter_threshold", 0.8)
-        now = time.monotonic()
-        for ts, spoken in session.spoken_recent:
-            if now - ts > window:
-                continue
-            if probe in spoken:
-                return True
-            if _echo_containment(probe, spoken) >= threshold:
-                return True
-        # 在播回复流（未结算）：增量文本同步参与比对——回声定稿往往
-        # 早于本流结算点，只看已登记文本会漏掉正在播放的内容
-        pending = self._pending.get(self._scope_of(session))
-        if pending and pending.get("mind_turn") and not pending.get("superseded"):
-            live = _normalize_echo_text(str(pending.get("streamed_text", "")))
-            if live and (probe in live or _echo_containment(probe, live) >= threshold):
-                return True
-        return False
 
     async def _whole_transcribe(
         self, pcm: bytes, sample_rate: int,
@@ -958,7 +906,6 @@ class RealtimeEngine:
             turn_id=turn_id, priority=PRIORITY_SPEAK, source="speak",
             starter=_starter, on_spoken=self._make_spoken_notifier(scope, body, cid),
         )
-        self._note_spoken(session, body)
         log(f"主动播报开管 [{self._scope_of(session)}] #{u.uid} turn={turn_id}: "
             f"{body[:30]!r}", "DEBUG", tag=_LOG_TAG)
         return {"spoken": True, "appending": appending, "turn_id": turn_id}
@@ -1096,7 +1043,6 @@ class RealtimeEngine:
         log(f"回复语音流结算 [{scope}] mind_turn={pending['settled_turn']} "
             f"pipeline={'有' if session.tts_pipeline is not None else '无'}",
             "DEBUG", tag=_LOG_TAG)
-        self._note_spoken(session, str(pending.get("streamed_text", "")))
         if session.tts_pipeline is not None:
             session.tts_pipeline.finish()
         elif session.state is SessionState.THINKING:
@@ -1130,7 +1076,7 @@ class RealtimeEngine:
         if task is not None and not task.done():
             task.cancel()
 
-    async def _produce(self, session: RealtimeSession, u: Utterance, pipeline: Any) -> None:
+    async def _produce(self, session: RealtimeSession, u: Utterance, pipeline: TtsPipeline) -> None:
         """播报单元生产循环：TTS 管线 → 播放队列（车道活动单元唯一写帧人）。
 
         逐块三重自检（会话关闭 / 轮次令牌 / 车道归属），任一失效即自灭；
@@ -1143,13 +1089,12 @@ class RealtimeEngine:
                 u, push_final=lambda ut: session.playback.finish(ut.turn_id, ut))
 
         try:
-            async for rate, chunk in pipeline.stream():
-                if session.closed or session.turn_id != u.turn_id \
-                        or not session.lane.is_active(u):
-                    pipeline.cancel()
-                    return
-                if chunk:
-                    await session.playback.write(chunk, rate, u)
+            async with aclosing(pipeline.stream_with_text()) as stream:
+                async for rate, chunk, sentence in stream:
+                    if session.closed or session.turn_id != u.turn_id or not session.lane.is_active(u):
+                        pipeline.cancel()
+                        return
+                    await session.playback.write(chunk, rate, u, sentence=sentence)
                     u.produced += 1
             if pipeline.incomplete:
                 u.incomplete = True

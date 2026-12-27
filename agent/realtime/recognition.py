@@ -8,6 +8,7 @@ Token 影响为每轮原始转写长度，故障时不重复投递半句和整�
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 
 from agent.audio.streaming import KIND_ASR_STREAM, AsrEvent, StreamingAsrProvider, StreamingAsrSession
@@ -21,10 +22,12 @@ class StreamingTurn:
 
     def __init__(
         self, owner: str, turn_id: int, sample_rate: int,
-        partial: Callable[[str], Awaitable[None]], *, continuation: bool = False,
+        partial: Callable[[str], Awaitable[None]], *, continuation: bool = False, push_to_talk: bool = False,
     ) -> None:
         self.turn_id = turn_id
         self.rate = sample_rate
+        self.push_to_talk = push_to_talk
+        self.sealed_at = 0.0
         self.pcm = bytearray()
         self._partial = partial
         self._ready = asyncio.Event()
@@ -46,6 +49,8 @@ class StreamingTurn:
                 self._ready.set()
 
     def seal(self) -> None:
+        if not self._sealed:
+            self.sealed_at = time.monotonic()
         self._sealed = True
         self._ready.set()
 

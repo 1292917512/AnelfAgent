@@ -81,8 +81,7 @@ register_configs_safe({
             "default": True,
         },
         "realtime_echo_filter_enabled": {
-            "description": "回声内容过滤：用户轮转写被近期 AI 播报文本高度覆盖时判定为"
-                           "扬声器回声丢弃（防 AI 被自己的声音激发出回声轮）",
+            "description": "自由通话中，过滤与近期已下行口播句一致的转写。按键发言始终保留。",
             "default": True,
         },
         "realtime_echo_filter_seconds": {
@@ -90,8 +89,7 @@ register_configs_safe({
             "default": 45.0, "unit": "秒", "min": 5.0, "max": 180.0, "advanced": True,
         },
         "realtime_echo_filter_threshold": {
-            "description": "回声覆盖度阈值（转写被播报文本覆盖的比例，容错少量转写错字；"
-                           "调低更激进、调高更保守）",
+            "description": "允许重复音节时，去重后与原转写的最小长度比例。调高更保守，不忽略内容替换。",
             "default": 0.8, "min": 0.5, "max": 1.0, "advanced": True,
         },
         "realtime_keep_recordings": {

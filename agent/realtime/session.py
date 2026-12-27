@@ -20,11 +20,12 @@ import asyncio
 import enum
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Deque, Dict, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Deque, Dict, Optional, Set
 
 from agent.audio.pcm import PcmWindow
 from agent.audio.streaming import AsrEvent
 from agent.realtime.arbiter import SpeakLane, Utterance
+from agent.realtime.echo import SpokenHistory, note_spoken
 from agent.realtime.playback import PcmResampler, PlaybackFrame, PlaybackQueue, PlaybackReceipt
 from agent.realtime.recognition import StreamingTurn
 from agent.voice.preprocess import PcmPreprocessor, create_preprocessor
@@ -108,8 +109,8 @@ class RealtimeSession:
     last_playback: str = ""
     last_say_error: str = ""
     """最近一次主动语音的失败原因（无失败为空；realtime_status 暴露给 AI 确认）。"""
-    spoken_recent: Deque[Tuple[float, str]] = field(default_factory=deque)
-    """近期已送 TTS 的文本（monotonic 时间戳, 归一化文本）——回声比对事实源。"""
+    spoken_recent: SpokenHistory = field(default_factory=lambda: deque(maxlen=256), repr=False)
+    """已成功下行首帧的口播句及时间，完整播完仍以播放回执为准。"""
     closed: bool = False
 
     def __post_init__(self) -> None:
@@ -209,6 +210,7 @@ class RealtimeSession:
         samples = 0
         play_until = 0.0
         current: Utterance | None = None
+        sentence = ""
         try:
             while not self.closed:
                 frame = await self.playback.read()
@@ -229,6 +231,8 @@ class RealtimeSession:
                     await self._finish_playback(frame, samples, play_until - loop.time(), generation)
                 else:
                     current = frame.unit
+                    if frame.sentence:
+                        sentence = frame.sentence
                     if resampler is None:
                         resampler = PcmResampler(frame.sample_rate, playback_rate)
                     out = resampler.feed(frame.pcm)
@@ -242,12 +246,18 @@ class RealtimeSession:
                             break
                         chunk = out[start:start + step]
                         await self.sink.send_audio(chunk, playback_rate)
+                        if self.closed or generation != self.playback.generation:
+                            break
+                        if sentence and current:
+                            note_spoken(self.spoken_recent, sentence, unit=current.uid)
+                            sentence = ""
                         samples += len(chunk) // 2
                         play_until = max(play_until, loop.time()) + len(chunk) / (2 * playback_rate)
                     continue
                 samples = 0
                 play_until = 0.0
                 current = None
+                sentence = ""
                 resampler = None
         except asyncio.CancelledError:
             if samples:

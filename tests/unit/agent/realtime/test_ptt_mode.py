@@ -139,16 +139,16 @@ class TestPttInterrupt:
             await _ptt_turn(engine)
             await _wait_for(lambda: len(app.messages) == 1)
             await engine._on_delta({"scope": scope, "turn_id": "m1",
-                                    "delta": "这段回复正在播放中"})
-            await _wait_for(lambda: session.state is SessionState.SPEAKING)
+                                    "delta": "这段回复正在播放中。剩下的还在生成"})
+            await _wait_for(lambda: session.state is SessionState.SPEAKING and bool(sink.audio))
             await engine.ptt_press("c1")  # 立即打断（无 250ms 确认窗）
             assert session.state is SessionState.LISTENING
             await _wait_for(lambda: any(
                 e[0] == "audio_done" and e[1].get("interrupted")
                 for e in sink.events))
-            # 已播残段进回声事实源（打断语义继承）
-            assert any("这段回复正在播放中" in text
-                       for _, text in session.spoken_recent)
+            # 已发出的句子保留，未下行的尾句不能阻挡后续发言。
+            assert any("这段回复正在播放中" in row.text for row in session.spoken_recent)
+            assert not any("剩下的" in row.text for row in session.spoken_recent)
             for _ in range(30):
                 await engine.accept_pcm("c1", pcm_tone(20))
             await engine.ptt_release("c1")

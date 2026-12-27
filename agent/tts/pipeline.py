@@ -90,11 +90,17 @@ class TtsPipeline:
         return None
 
     async def stream(self) -> AsyncGenerator[tuple[int, bytes], None]:
-        """有序产出 PCM，最多持有当前句及配置的后续预取句。"""
+        """仅消费音频时保留采样率、PCM 二元接口。"""
+        async with aclosing(self.stream_with_text()) as stream:
+            async for rate, chunk, _ in stream:
+                yield rate, chunk
+
+    async def stream_with_text(self) -> AsyncGenerator[tuple[int, bytes, str], None]:
+        """按序产出 PCM。每句只在首个非空音频块上携带实际交给提供者的口播稿。"""
         prefetch = max(1, get_config_int("tts_prefetch_sentences", 2))
         slots = asyncio.Semaphore(1 + prefetch)
         timeout = max(5.0, get_config_int("tts_sentence_timeout_s", 20))
-        pending: asyncio.Queue[asyncio.Task[TtsStream | None] | None] = asyncio.Queue()
+        pending: asyncio.Queue[tuple[str, asyncio.Task[TtsStream | None]] | None] = asyncio.Queue()
 
         async def produce() -> None:
             chain = None
@@ -108,13 +114,14 @@ class TtsPipeline:
                             chain = await get_tts_registry().available_chain()
                     task = asyncio.create_task(self._prepare(sentence, chain, timeout), name="tts.sentence")
                     self._tasks.add(task)
-                    pending.put_nowait(task)
+                    pending.put_nowait((sentence, task))
             finally:
                 pending.put_nowait(None)
 
         producer = asyncio.create_task(produce(), name="tts.produce")
         try:
-            while (task := await pending.get()) is not None:
+            while (prepared := await pending.get()) is not None:
+                text, task = prepared
                 if self.is_cancelled():
                     return
                 try:
@@ -137,7 +144,9 @@ class TtsPipeline:
                                     break
                                 if self.is_cancelled():
                                     return
-                                yield stream.sample_rate, chunk
+                                if chunk:
+                                    yield stream.sample_rate, chunk, text
+                                    text = ""
                         except Exception as exc:
                             self.incomplete = True
                             log(f"句子播放中断，继续下一句: {exc}", "WARNING", tag=_LOG_TAG)
