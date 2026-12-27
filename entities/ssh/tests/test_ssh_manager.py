@@ -661,6 +661,31 @@ class TestWorkDirTracking:
         assert fake.run_commands[1].startswith("cd /var/www && {")
         assert second["work_dir"] == "/var/www"
 
+    async def test_late_success_cannot_overwrite_the_next_directory(self, manager, monkeypatch):
+        entered, release = asyncio.Event(), asyncio.Event()
+        drain = manager_module.drain_output
+
+        async def staggered(process, out, err):
+            if process is fake.processes[0]:
+                entered.set()
+                await release.wait()
+            await drain(process, out, err)
+
+        fake = FakeConn([FakeResult(0, self._stdout_with_marker("ok", path))
+                         for path in ("/older", "/newer", "/newer")])
+        monkeypatch.setattr(manager_module, "drain_output", staggered)
+        with patch("entities.ssh.manager.asyncssh.connect", AsyncMock(return_value=fake)):
+            slow = asyncio.create_task(manager.execute("cd /older"))
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                second = await manager.execute("cd /newer")
+            finally:
+                release.set()
+            first = await slow
+            next_call = await manager.execute("pwd")
+        assert first["work_dir"] == "/older"
+        assert second["work_dir"] == next_call["requested_work_dir"] == "/newer"
+
     async def test_explicit_work_dir_overrides_persisted(
         self, manager: SshConnectionManager,
     ) -> None:
@@ -713,7 +738,7 @@ class TestWorkDirTracking:
             await manager.execute("cd /var/www")
             await manager.disconnect("web")
         assert manager.get_snapshot("web") is not None
-        assert manager._connections["web"].work_dir == ""
+        assert manager.get_snapshot("web")["work_dir"] == ""
 
 
 class TestChdirBanner:

@@ -21,14 +21,14 @@ Model Experience:
 from __future__ import annotations
 
 import asyncio
-import os
+import posixpath
 import re
 import shlex
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Set, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
 
 from core.config import get_config, get_config_bool, get_config_int
 from core.log import log
@@ -46,8 +46,7 @@ _DOC_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 # 文档抓取输出标记
 _DOC_BEGIN = "__ANELF_DOC_BEGIN__"
 _DOC_END = "__ANELF_DOC_END__"
-# 操作后文档缓存的最小复用窗口：窗口期内的连续操作不重复抓取
-_POST_OP_REFRESH_SECONDS = 30.0
+_MAX_DOC_DIRECTORIES = 200
 # 文档抓取命令的远程超时（秒）
 _DOC_FETCH_TIMEOUT = 20.0
 _DEFAULT_DOC_NAMES = "AGENTS.md,README.md"
@@ -75,18 +74,29 @@ class _ConnSession:
         self.ops: List[SshOp] = []
 
 
-@dataclass
-class _DirDocs:
-    """远程目录说明文档缓存。"""
+@dataclass(frozen=True, slots=True)
+class _DocKey:
+    """连接别名复用或文档设置改变时，不沿用旧内容。"""
 
-    fetched_at: float
-    docs: Dict[str, str]
+    connection: str
+    directory: str
+    host: str
+    port: int
+    user: str
+    names: tuple[str, ...]
+    limit: int
+
+
+@dataclass(slots=True)
+class _DirDocs:
+    """时间为空代表抓取中，等待期间不重复请求、不展示旧数据。"""
+
+    fetched_at: float | None = None
+    docs: Dict[str, str] = field(default_factory=dict)
 
 
 _scoped: "OrderedDict[str, OrderedDict[str, _ConnSession]]" = OrderedDict()
-# 文档缓存：连接名 -> 远程目录 -> 缓存（全局共享，与连接池同口径）
-_doc_cache: Dict[str, Dict[str, _DirDocs]] = {}
-_doc_inflight: Set[Tuple[str, str]] = set()
+_doc_cache: OrderedDict[_DocKey, _DirDocs] = OrderedDict()
 _lock = threading.Lock()
 
 
@@ -179,60 +189,69 @@ def _cache_seconds() -> int:
     return max(30, get_config_int("ssh_remote_doc_cache_seconds", 300))
 
 
+def _doc_key(conn: str, directory: str, snapshot: dict[str, Any]) -> _DocKey:
+    return _DocKey(
+        conn, directory, snapshot.get("host", ""), int(snapshot.get("port") or 22), snapshot.get("username", ""),
+        tuple(sanitize_doc_names(str(get_config("ssh_remote_doc_names", _DEFAULT_DOC_NAMES)))),
+        max(200, get_config_int("ssh_remote_doc_max_chars", 3000)),
+    )
+
+
+def _cached_docs(key: _DocKey, now: float, ttl: int) -> _DirDocs | None:
+    """调用方持锁。读取与刷新共用过期判定，未完成的抓取也占用一个名额。"""
+    entry = _doc_cache.get(key)
+    if entry is not None:
+        if entry.fetched_at is not None and not 0 <= now - entry.fetched_at < ttl:
+            del _doc_cache[key]
+            return None
+        _doc_cache.move_to_end(key)
+    return entry
+
+
 def _maybe_refresh_after_op(op: ToolOp, conn: str) -> None:
-    """操作成功后按需触发远程目录文档的后台刷新（最小复用窗口防震荡）。"""
-    if not get_config_bool("ssh_remote_docs_enabled", True):
+    """操作成功后按需抓取目录说明。显式上传说明文件时立即作废旧版。"""
+    if (op.tool not in ("ssh_exec", "ssh_upload") or op.arguments.get("raw")
+            or not get_config_bool("ssh_remote_docs_enabled", True)):
         return
-    directory = ""
-    if op.tool == "ssh_exec":
-        if op.arguments.get("raw"):
-            return
-        snapshot = get_ssh_manager().get_snapshot(conn)
-        directory = (snapshot or {}).get("work_dir") or ""
-    elif op.tool == "ssh_upload":
-        directory = os.path.dirname(str(op.arguments.get("remote_path") or ""))
+    snapshot = get_ssh_manager().get_snapshot(conn, scope=op.scope) or {}
+    upload = str(op.arguments.get("remote_path") or "") if op.tool == "ssh_upload" else ""
+    directory = posixpath.dirname(upload) if upload else snapshot.get("work_dir")
     if not directory:
         return
-    now = time.time()
-    with _lock:
-        cached = _doc_cache.get(conn, {}).get(directory)
-        age = now - cached.fetched_at if cached else float("inf")
-        if age < min(_POST_OP_REFRESH_SECONDS, _cache_seconds()):
-            return
-        key = (conn, directory)
-        if key in _doc_inflight:
-            return
-        _doc_inflight.add(key)
+    key = _doc_key(conn, directory, snapshot)
+    if not key.names:
+        return
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        with _lock:
-            _doc_inflight.discard(key)
         return
-    loop.create_task(_refresh_docs(conn, directory))
+    ttl = _cache_seconds()
+    with _lock:
+        if posixpath.basename(upload) not in key.names and _cached_docs(key, time.time(), ttl) is not None:
+            return
+        _doc_cache[key] = entry = _DirDocs()
+        _doc_cache.move_to_end(key)
+        if len(_doc_cache) > _MAX_DOC_DIRECTORIES:
+            _doc_cache.popitem(last=False)
+    loop.create_task(_refresh_docs(key, entry))
 
 
-async def _refresh_docs(conn: str, directory: str) -> None:
-    """后台抓取远程目录的说明文档并写入缓存（任何失败静默，仅 DEBUG 日志）。"""
-    key = (conn, directory)
+async def _refresh_docs(key: _DocKey, entry: _DirDocs) -> None:
+    """抓取失败不阻塞主命令，被淘汰或更新的请求不能覆盖新内容。"""
     try:
-        names = sanitize_doc_names(str(get_config("ssh_remote_doc_names", _DEFAULT_DOC_NAMES)))
-        if not names:
-            return
-        max_chars = max(200, get_config_int("ssh_remote_doc_max_chars", 3000))
-        command = build_doc_fetch_command(directory, names, max_chars)
-        output = await get_ssh_manager().run_capture(conn, command, timeout=_DOC_FETCH_TIMEOUT)
-        if output is None:
-            return
-        docs = parse_doc_fetch_output(output)
-        with _lock:
-            _doc_cache.setdefault(conn, {})[directory] = _DirDocs(time.time(), docs)
+        command = build_doc_fetch_command(key.directory, list(key.names), key.limit)
+        output = await get_ssh_manager().run_capture(key.connection, command, timeout=_DOC_FETCH_TIMEOUT)
+        if output is not None:
+            docs = parse_doc_fetch_output(output)
+            with _lock:
+                if _doc_cache.get(key) is entry:
+                    _doc_cache[key] = _DirDocs(time.time(), docs)
     except Exception as exc:
-        log(f"SSH 远程文档抓取失败（已忽略）: {conn}:{directory} - {exc}",
-            "DEBUG", tag="OpsTrack")
+        log(f"SSH 远程文档抓取失败（已忽略）: {key.connection}:{key.directory} - {exc}", "DEBUG", tag="SSH")
     finally:
         with _lock:
-            _doc_inflight.discard(key)
+            if _doc_cache.get(key) is entry:
+                del _doc_cache[key]
 
 
 def render_scope(scope: str) -> Optional[str]:
@@ -257,7 +276,7 @@ def render_scope(scope: str) -> Optional[str]:
     lines.append("执行环境：每次为远端默认 shell 的新非交互会话，无终端，非 POSIX 远端可用 raw=true 原样执行；"
                  "export/别名/虚拟环境激活不跨调用保留。登录身份不代表 sudo 权限。")
     for name, _session, ops in fresh:
-        snapshot = manager.get_snapshot(name) or {}
+        snapshot = manager.get_snapshot(name, scope=scope) or {}
         title = name
         host, user = snapshot.get("host", ""), snapshot.get("username", "")
         if host:
@@ -272,9 +291,11 @@ def render_scope(scope: str) -> Optional[str]:
         if work_dir:
             lines.append(f"远程目录: {work_dir}")
             if docs_enabled:
+                key = _doc_key(name, work_dir, snapshot)
+                doc_ttl = _cache_seconds()
                 with _lock:
-                    dir_docs = _doc_cache.get(name, {}).get(work_dir)
-                if dir_docs:
+                    dir_docs = _cached_docs(key, now, doc_ttl)
+                if dir_docs and dir_docs.fetched_at is not None:
                     for doc_name, content in dir_docs.docs.items():
                         lines.append(f"## {work_dir}/{doc_name}")
                         lines.append(content)

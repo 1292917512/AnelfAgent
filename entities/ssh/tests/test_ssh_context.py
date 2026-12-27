@@ -22,7 +22,7 @@ class _FakeManager:
     def __init__(self, statuses: List[Dict[str, Any]]) -> None:
         self._statuses = statuses
 
-    def list_statuses(self) -> List[Dict[str, Any]]:
+    def list_statuses(self, *, scope: str | None = None) -> List[Dict[str, Any]]:
         return [dict(s) for s in self._statuses]
 
 

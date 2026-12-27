@@ -78,6 +78,35 @@ async def test_ssh_bounded_output_retains_tail_and_directory(local_ssh) -> None:
     assert result["stderr"].startswith("warning") and result["stderr"].endswith("最终错误")
 
 
+async def test_shared_transport_uses_the_directory_of_the_requested_scope(local_ssh, monkeypatch):
+    from agent.messages import build_entity_scope
+    from core.conversation_scope import bind_scope, reset_scope
+    from entities.ssh import context
+
+    manager, calls = local_ssh
+    monkeypatch.setattr(context, "get_ssh_manager", lambda: manager)
+    provider = context.SshStatusProvider()
+    first, second = (build_entity_scope("user", "webui", "test", key) for key in ("a", "b"))
+    token = bind_scope(first)
+    try:
+        await manager.execute("build")
+        assert "/project" in (await provider.provide(first)).content
+        assert "/project" not in (await provider.provide(second)).content
+        assert manager.get_snapshot("local")["work_dir"] == "/project"
+    finally:
+        reset_scope(token)
+    token = bind_scope(second)
+    try:
+        result = await manager.execute("wait-for-eof")
+        assert result["requested_work_dir"] == "" and not calls[-1].startswith("cd ")
+        assert manager.get_snapshot("local", scope=first)["work_dir"] == "/project"
+        assert manager.get_snapshot("local")["work_dir"] == ""
+        await manager.disconnect("local")
+        assert manager.get_snapshot("local", scope=first)["work_dir"] == ""
+    finally:
+        reset_scope(token)
+
+
 async def test_ssh_closes_unused_stdin(local_ssh) -> None:
     manager, _ = local_ssh
     result = await manager.execute("wait-for-eof", timeout=1)

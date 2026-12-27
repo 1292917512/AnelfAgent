@@ -29,9 +29,8 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(tools, "_ws_root", lambda: str(tmp_path))
     monkeypatch.setattr(tools, "_SANDBOX", True)
     from entities.filesystem import shell_state
-    shell_state._cwds.pop("_global", None)
-    yield tmp_path
-    shell_state._cwds.pop("_global", None)
+    monkeypatch.setattr(shell_state, "_cwds", shell_state.WorkingDirectories())
+    return tmp_path
 
 
 @pytest.fixture()

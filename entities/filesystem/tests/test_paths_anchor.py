@@ -41,7 +41,7 @@ class TestGetWorkspaceRoot:
         expected = project / ("workspace" if configured == "." else configured)
         expected.mkdir(parents=True)
         monkeypatch.setattr(path_mod, "_PROJECT_ROOT", str(project))
-        monkeypatch.setattr(shell_state, "_cwds", {})
+        monkeypatch.setattr(shell_state, "_cwds", shell_state.WorkingDirectories())
         monkeypatch.chdir(launch)
         ConfigManager.set("workspace_root", configured)
 

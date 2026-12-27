@@ -12,7 +12,7 @@
 
 状态变更经模块级订阅者队列广播，router.py 的 SSE 端点消费。
 
-模型可见：工具结果保留退出状态、诊断输出首尾、登录身份及目录跟踪事实，超时标明结果未知。
+模型可见：工具结果保留退出状态、诊断输出首尾、登录身份及本会话的目录跟踪事实，超时标明结果未知。
 Token 影响：每次结果增加少量执行元数据，失败时附有界摘要与核查指引。
 缓存影响：仅工具结果与既有动态态势更新，不修改稳定前缀，无额外远端探测。
 """
@@ -35,6 +35,7 @@ from core.log import log
 from core.tool_results import extract_error_text
 from entities._sdk import ErrorCause, NetworkRoute, ProxyMode, open_proxy_socket, resolve_socket_route, tool_error
 from entities._terminal import Target
+from entities._working_dirs import WorkingDirectories
 
 from .output import OutputWindow, drain_output
 from .store import SshConfigStore, get_ssh_store
@@ -182,12 +183,12 @@ class ManagedConnection:
         self.last_error: str = ""
         self.connected_at: int = 0
         self.last_used_at: int = 0
-        # 持久远程工作目录（pwd 捕获维护，cd 对后续命令生效；空 = 未跟踪）
-        self.work_dir: str = ""
+        self.directories = WorkingDirectories()
         # 远端登录目录缺失路径（sshd chdir 横幅检出；空 = 正常或未知）
         self.home_missing: str = ""
 
-    def snapshot(self, profile: Optional[Dict[str, Any]] = None, is_default: bool = False) -> Dict[str, Any]:
+    def snapshot(self, profile: Optional[Dict[str, Any]] = None, is_default: bool = False,
+                 *, scope: str | None = None) -> Dict[str, Any]:
         """生成状态快照（供 API / 上下文注入，不含凭据）。"""
         return {
             "name": self.name,
@@ -201,14 +202,14 @@ class ManagedConnection:
             "connected_at": self.connected_at,
             "last_used_at": self.last_used_at,
             "is_default": is_default,
-            "work_dir": self.work_dir,
+            "work_dir": self.directories.current(scope).path if get_config_bool("ssh_work_dir_tracking", True) else "",
             "home_missing": self.home_missing,
         }
 
 
 def _broadcast_status(manager: "SshConnectionManager", name: str, event: str) -> None:
     """向所有订阅者推送状态变更事件。"""
-    snapshot = manager.get_snapshot(name)
+    snapshot = manager.get_snapshot(name, scope="_global")
     if snapshot is None:
         return
     payload = {"event": event, "name": name, "connection": snapshot}
@@ -274,22 +275,22 @@ class SshConnectionManager:
             self._connections[name] = managed
         return managed
 
-    def get_snapshot(self, name: str) -> Optional[Dict[str, Any]]:
+    def get_snapshot(self, name: str, *, scope: str | None = None) -> Optional[Dict[str, Any]]:
         """返回指定连接的状态快照（含配置元信息，不含凭据）。"""
         profile = self._store.get(name)
         if profile is None and name not in self._connections:
             return None
         managed = self._managed(name)
-        return managed.snapshot(profile, is_default=(self._store.get_default_name() == name))
+        return managed.snapshot(profile, is_default=(self._store.get_default_name() == name), scope=scope)
 
-    def list_statuses(self) -> List[Dict[str, Any]]:
+    def list_statuses(self, *, scope: str | None = None) -> List[Dict[str, Any]]:
         """返回所有已配置连接的状态快照列表。"""
         default_name = self._store.get_default_name()
         results: List[Dict[str, Any]] = []
         for profile in self._store.list_profiles():
             name = str(profile["name"])
             managed = self._managed(name)
-            results.append(managed.snapshot(profile, is_default=(name == default_name)))
+            results.append(managed.snapshot(profile, is_default=(name == default_name), scope=scope))
         return results
 
     def resolve_name(self, name: str) -> str:
@@ -421,10 +422,13 @@ class SshConnectionManager:
     async def disconnect(self, name: str) -> None:
         """主动断开连接（未连接则无操作）。"""
         managed = self._connections.get(name)
-        if managed is None or (managed.conn is None and not managed.routes):
-            if managed is not None:
-                managed.status = STATUS_DISCONNECTED
-                managed.last_error = ""
+        if managed is None:
+            return
+        # 显式断开同时使在途回执失效，包括底层连接已经自行关闭的情形。
+        managed.directories.clear()
+        if managed.conn is None and not managed.routes:
+            managed.status = STATUS_DISCONNECTED
+            managed.last_error = ""
             return
         connections = set(managed.routes.values())
         if managed.conn is not None:
@@ -433,8 +437,6 @@ class SshConnectionManager:
         managed.routes.clear()
         managed.status = STATUS_DISCONNECTED
         managed.last_error = ""
-        # 显式断开后重置远程目录偏好，重连即从登录目录开始（防陈旧目录误导）
-        managed.work_dir = ""
         try:
             for conn in connections:
                 conn.close()
@@ -533,8 +535,9 @@ class SshConnectionManager:
         # 显式 work_dir 优先，其次上次捕获的持久目录，cd 因此对后续命令生效
         track_pwd = not raw and get_config_bool("ssh_work_dir_tracking", True)
         if not track_pwd and not raw:
-            managed.work_dir = ""
-        effective_dir = "" if raw else work_dir.strip() or managed.work_dir
+            managed.directories.clear()
+        cursor = managed.directories.begin() if track_pwd else None
+        effective_dir = work_dir.strip() or (cursor.path if cursor else "")
         full_command = compose_exec_command(command, effective_dir, track_pwd)
 
         def _mark_disconnected() -> None:
@@ -615,9 +618,9 @@ class SshConnectionManager:
             captured, stdout = extract_captured_pwd(stdout)
             if exit_code is not None:
                 confirmed_dir = captured or ""
-                # 失效连接的迟到回执不能重写新连接的目录。
-                if current:
-                    managed.work_dir = confirmed_dir
+                # 切换网络路由时原连接可能仍在池中，按本次派发归属核验。
+                if cursor and (current or conn in managed.routes.values()):
+                    managed.directories.confirm(cursor, confirmed_dir)
         stdout, out_cut = out.preview(stdout)
         stderr, err_cut = err.preview(stderr)
         payload = {

@@ -12,13 +12,12 @@ from __future__ import annotations
 import os
 import shlex
 import tempfile
-import threading
-from typing import Dict, Optional
+from typing import Optional
 
 from core.command import decode_command_output
 from core.log import log
 from core.shell_env import DEFAULT_SHELL
-from entities._sdk import get_current_scope
+from entities._working_dirs import DirectoryCursor, WorkingDirectories
 
 from .paths import check_sandbox
 
@@ -27,8 +26,12 @@ MAX_OUTPUT_CHARS = 30000
 # 落盘预览大小（2KB）
 PREVIEW_CHARS = 2048
 
-_cwds: Dict[str, str] = {}
-_lock = threading.Lock()
+_cwds = WorkingDirectories()
+
+
+def begin_command() -> DirectoryCursor:
+    """仅对需要持久化目录的前台命令登记派发。"""
+    return _cwds.begin()
 
 
 def get_cwd(workspace_root: str, scope: str = "", sandbox: bool = True) -> str:
@@ -36,31 +39,25 @@ def get_cwd(workspace_root: str, scope: str = "", sandbox: bool = True) -> str:
 
     sandbox 开启时，目录失效或漂出 workspace 自动重置；关闭时仅检查目录存在。
     """
-    scope = scope or get_current_scope()
     root = os.path.abspath(workspace_root)
-    with _lock:
-        cwd = _cwds.get(scope, root)
+    cursor = _cwds.current(scope or None)
+    cwd = cursor.path or root
     drifted = sandbox and not check_sandbox(cwd, root)
     if drifted or not os.path.isdir(cwd):
         cwd = root
-        with _lock:
-            _cwds[scope] = cwd
+        _cwds.confirm(cursor, cwd)
     return cwd
 
 
-def set_cwd(cwd: str, workspace_root: str, scope: str = "", sandbox: bool = True) -> bool:
+def set_cwd(cwd: str, workspace_root: str, scope: str = "", sandbox: bool = True,
+            *, cursor: DirectoryCursor | None = None) -> bool:
     """记录命令执行后的 cwd。漂出约束范围时重置，返回是否被重置。"""
-    scope = scope or get_current_scope()
+    cursor = cursor or _cwds.begin(scope or None)
     root = os.path.abspath(workspace_root)
     cwd = os.path.abspath(cwd)
     drifted = sandbox and not check_sandbox(cwd, root)
-    if drifted or not os.path.isdir(cwd):
-        with _lock:
-            _cwds[scope] = root
-        return True
-    with _lock:
-        _cwds[scope] = cwd
-    return False
+    reset = drifted or not os.path.isdir(cwd)
+    return _cwds.confirm(cursor, root if reset else cwd) and reset
 
 
 def wrap_command_capture_pwd(command: str, shell: str = DEFAULT_SHELL) -> tuple[str, str]:

@@ -1102,12 +1102,14 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
 
         run_cmd, pwd_file = ((command, "") if work_dir else
                              shell_state.wrap_command_capture_pwd(command, interpreter.name))
+        cursor = shell_state.begin_command() if pwd_file else None
         try:
             result, output = run_foreground(interpreter.command(run_cmd), timeout=timeout, cwd=cwd, workspace=ws_root)
         finally:
             captured = shell_state.read_captured_pwd(pwd_file, interpreter.name) if pwd_file else None
         notes: List[str] = []
-        if captured and result.returncode is not None and shell_state.set_cwd(captured, ws_root, sandbox=_SANDBOX):
+        if captured and result.returncode is not None and shell_state.set_cwd(
+                captured, ws_root, sandbox=_SANDBOX, cursor=cursor):
             notes.append("注意: 工作目录已重置回 workspace 根目录（沙箱不允许漂出）")
 
         payload: Dict[str, Any] = {

@@ -20,11 +20,10 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(ops_context, "_workspace_root", lambda: str(tmp_path))
     ops_context._sessions.clear()
     ops_context._doc_cache.clear()
-    shell_state._cwds.pop(_SCOPE, None)
+    monkeypatch.setattr(shell_state, "_cwds", shell_state.WorkingDirectories())
     yield tmp_path
     ops_context._sessions.clear()
     ops_context._doc_cache.clear()
-    shell_state._cwds.pop(_SCOPE, None)
 
 
 def _op(tool: str = "read_file", target: str = "a.py", ok: bool = True,

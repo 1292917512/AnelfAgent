@@ -62,7 +62,7 @@ register_configs_safe({
             "advanced": True,
         },
         "ssh_work_dir_tracking": {
-            "description": "是否跟踪远程工作目录（POSIX pwd 捕获，cd 对后续命令生效；非 POSIX 远端可关闭）",
+            "description": "按工作会话跟踪远程目录。通过 POSIX pwd 确认，非 POSIX 远端可关闭。",
             "default": True,
             "advanced": True,
         },

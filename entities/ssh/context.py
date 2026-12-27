@@ -67,7 +67,7 @@ class SshStatusProvider:
     """注入 SSH 连接花名册（含离线）与缺省执行目标。"""
 
     async def provide(self, scope: str) -> Optional[ProviderSnapshot]:
-        statuses = get_ssh_manager().list_statuses()
+        statuses = get_ssh_manager().list_statuses(scope=scope)
         if not statuses:
             return None
 

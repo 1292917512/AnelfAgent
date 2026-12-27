@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -21,7 +22,7 @@ class _FakeManager:
     def __init__(self, snapshots: dict) -> None:
         self._snapshots = snapshots
 
-    def get_snapshot(self, name: str):
+    def get_snapshot(self, name: str, *, scope: str | None = None):
         return self._snapshots.get(name)
 
 
@@ -29,7 +30,6 @@ class _FakeManager:
 def state(monkeypatch):
     ops_state._scoped.clear()
     ops_state._doc_cache.clear()
-    ops_state._doc_inflight.clear()
     fake = _FakeManager({
         "web": {"name": "web", "host": "192.168.1.10", "username": "root",
                 "status": STATUS_CONNECTED, "work_dir": "/var/www"},
@@ -38,7 +38,6 @@ def state(monkeypatch):
     yield fake
     ops_state._scoped.clear()
     ops_state._doc_cache.clear()
-    ops_state._doc_inflight.clear()
 
 
 def _op(kind: str = "ssh_exec", target: str = "ls", conn: str = "web",
@@ -159,33 +158,53 @@ class TestDocFetchCommand:
 
 
 class TestDocRefresh:
-    async def test_refresh_writes_cache(self, state, monkeypatch) -> None:
-        class _CaptureManager(_FakeManager):
-            async def run_capture(self, name, command, timeout=15.0):
-                return "__ANELF_DOC_BEGIN__AGENTS.md\n约定内容\n__ANELF_DOC_END__\n"
-
-        monkeypatch.setattr(ops_state, "get_ssh_manager",
-                            lambda: _CaptureManager({}))
-        await ops_state._refresh_docs("web", "/var/www")
-        cached = ops_state._doc_cache["web"]["/var/www"]
-        assert cached.docs == {"AGENTS.md": "约定内容"}
-
-    async def test_refresh_failure_silent(self, state, monkeypatch) -> None:
-        class _FailManager(_FakeManager):
-            async def run_capture(self, name, command, timeout=15.0):
-                return None
-
-        monkeypatch.setattr(ops_state, "get_ssh_manager", lambda: _FailManager({}))
-        await ops_state._refresh_docs("web", "/var/www")
-        assert ops_state._doc_cache == {}
-        assert ("web", "/var/www") not in ops_state._doc_inflight
-
-    def test_docs_rendered_from_cache(self, state) -> None:
-        ops_state._doc_cache["web"] = {
-            "/var/www": ops_state._DirDocs(time.time(), {"AGENTS.md": "缓存文档"}),
-        }
+    async def test_refresh_reuses_only_the_current_target_until_expiry(self, state) -> None:
+        state.run_capture = AsyncMock(return_value="__ANELF_DOC_BEGIN__AGENTS.md\n约定内容\n__ANELF_DOC_END__\n")
+        state.get_snapshot = snapshot = Mock(wraps=state.get_snapshot)
         ops_state.record_tool_op(_op())
+        ops_state.record_tool_op(_op())
+        await asyncio.sleep(0)
+        cached, = ops_state._doc_cache.values()
+        assert cached.docs == {"AGENTS.md": "约定内容"}
+        cached.fetched_at -= 45
+        ops_state.record_tool_op(_op())
+        await asyncio.sleep(0)
         text = ops_state.render_scope(_SCOPE)
-        assert text is not None
-        assert "## /var/www/AGENTS.md" in text
-        assert "缓存文档" in text
+        assert "## /var/www/AGENTS.md" in text and "约定内容" in text
+        assert all(call.kwargs["scope"] == _SCOPE for call in snapshot.call_args_list)
+        assert state.run_capture.await_count == 1
+        state._snapshots["web"]["host"] = "other-host"
+        assert "约定内容" not in ops_state.render_scope(_SCOPE)
+        state._snapshots["web"]["host"] = "192.168.1.10"
+        cached.fetched_at -= 300
+        assert "约定内容" not in ops_state.render_scope(_SCOPE)
+        ops_state.record_tool_op(_op())
+        await asyncio.sleep(0)
+        assert state.run_capture.await_count == 2
+
+    async def test_refresh_failure_silent(self, state) -> None:
+        state.run_capture = AsyncMock(return_value=None)
+        ops_state.record_tool_op(_op())
+        await asyncio.sleep(0)
+        assert ops_state._doc_cache == {}
+
+    async def test_upload_supersedes_a_slow_read(self, state) -> None:
+        release = asyncio.Event()
+
+        async def capture(*args, **kwargs):
+            version = "新版" if state.run_capture.await_count > 1 else "旧版"
+            if version == "旧版":
+                await release.wait()
+            return f"__ANELF_DOC_BEGIN__README.md\n{version}\n__ANELF_DOC_END__\n"
+
+        state.run_capture = AsyncMock(side_effect=capture)
+        ops_state.record_tool_op(_op())
+        await asyncio.sleep(0)
+        upload = _op(kind="ssh_upload")
+        upload.arguments["remote_path"] = "/var/www/README.md"
+        ops_state.record_tool_op(upload)
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.sleep(0)
+        text = ops_state.render_scope(_SCOPE)
+        assert "新版" in text and "旧版" not in text

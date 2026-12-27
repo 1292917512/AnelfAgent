@@ -137,7 +137,7 @@ async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str
     关机/重启/网络中断）则立即返回错误，命令可能已在远端启动，
     是否重跑由你判断。
 
-    开启 ssh_work_dir_tracking 时，捕获的远程目录用于后续命令；结果中的
+    开启 ssh_work_dir_tracking 时，捕获的远程目录用于同一工作会话的后续命令；结果中的
     work_dir 是已确认目录，requested_work_dir 是本次请求的起点。关闭跟踪
     或捕获失败时，不把请求目录当作实际目录；下次从登录起点重新执行。
 

@@ -18,9 +18,8 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(tools, "_load_config", lambda: None)
     monkeypatch.setattr(tools, "_ws_root", lambda: str(tmp_path))
     monkeypatch.setattr(tools, "_SANDBOX", True)
-    shell_state._cwds.pop("_global", None)
-    yield tmp_path
-    shell_state._cwds.pop("_global", None)
+    monkeypatch.setattr(shell_state, "_cwds", shell_state.WorkingDirectories())
+    return tmp_path
 
 
 def _run(command: str, timeout: int = 30):
@@ -41,6 +40,47 @@ def test_project_directory_and_status_across_native_shells(workspace: Path) -> N
     assert Path(_run("echo ok")["cwd"]).samefile(project)
     reset = _run("cd ../..")
     assert Path(reset["shell_cwd"]).samefile(workspace) and "重置" in str(reset["notes"])
+
+
+def test_old_foreground_result_cannot_undo_newer_directory(workspace, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from entities.filesystem import foreground
+
+    entered, release = threading.Event(), threading.Event()
+    for name in ("older", "newer"):
+        (workspace / name).mkdir()
+    original = foreground.run_foreground
+
+    def delayed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(foreground, "run_foreground", delayed)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        slow = workers.submit(_run, "cd older")
+        try:
+            assert entered.wait(5)
+            assert _run("cd newer")["ok"]
+        finally:
+            release.set()
+        assert slow.result()["ok"]
+    assert Path(_run("echo ok")["cwd"]).samefile(workspace / "newer")
+
+
+def test_directory_ledger_eviction_and_reset_invalidate_pending_receipts():
+    directories = shell_state.WorkingDirectories(limit=1)
+    first = directories.begin("a")
+    second = directories.begin("b")
+    assert not directories.confirm(first, "/old")
+    assert directories.current("a").path == ""
+    directories.clear()
+    assert not directories.confirm(second, "/also-old")
+    assert directories.current("b").path == ""
 
 
 def test_shell_timeout_reaps_descendant_and_keeps_progress(workspace: Path) -> None:
