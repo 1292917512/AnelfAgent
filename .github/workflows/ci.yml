@@ -246,12 +246,14 @@ jobs:
           uv run --no-sync pytest "$NATIVE_INDEX_TEST" -n 2 --maxschedchunk=1 --tb=short --junitxml=index-tests.xml > index-tests.log 2>&1 || status=$?
           tail -40 index-tests.log
           exit "$status"
-      - name: Native command, SSH, vision and isolated desktop contracts
+      - name: Native file editing, command, SSH, vision and isolated desktop contracts
         run: |
           export ANELF_CONFIG_DIR="$RUNNER_TEMP/anelf-tests/config"
           export ANELF_DATA_DIR="$RUNNER_TEMP/anelf-tests/data"
           uv run --no-sync pytest --tb=short -q \
             tests/unit/core/test_process.py tests/unit/core/test_shell_env.py \
+            entities/filesystem/tests/test_file_edit_tools.py entities/filesystem/tests/test_file_state.py \
+            entities/filesystem/tests/test_edit_utils.py \
             entities/filesystem/tests/test_shell_tool.py entities/filesystem/tests/test_shell_background.py \
             entities/filesystem/tests/test_interactive_terminal.py entities/filesystem/tests/test_child_guard.py \
             entities/ssh/tests/test_ssh_loopback.py \

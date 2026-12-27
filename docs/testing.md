@@ -101,6 +101,7 @@ JSON 报告与截图保存在测试产物中。此测量隔离模型和网络延
 - Linux 桌面回环在专用 Xvfb 与独立 D-Bus 会话中运行。X11 窗口确认收到局部截图对应的点击与键盘事件，
   GTK 窗口验证 AT-SPI 控件调用。仅此隔离步骤设置 `ANELF_TEST_XVFB=1`，日常测试不向用户桌面发送输入。
   macOS 原生测试创建 AX 值和 Quartz 键盘事件，在投递前截获，不依赖用户授权。
+  同一任务还运行文件编辑、读取基线和差异测试，覆盖字节序、混合换行及同一路径并发追加。
 - `macos-index-recovery` 和 `windows-index-recovery` 各用两个 worker 离线验证真实 Ladybug
   进程中断、文件系统快照恢复及升级兼容契约。Windows 普通回归同时运行，两个任务通过同一个
   `NATIVE_INDEX_TEST` 路径划分用例，诊断日志和 JUnit 报告各自上传。`windows-tests` 汇总本次
