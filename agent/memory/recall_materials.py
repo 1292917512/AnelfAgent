@@ -1,7 +1,7 @@
 """组装已核验的召回材料，不调度检索，也不修改会话账本。
 
-模型可见：固定规则、动态证据与文件摘录按来源分区，相同出处只展示一次。
-Token 影响：沿用各来源的摘录上限，按原文编号和内容去重。
+模型可见：固定规则、动态证据、近期背景与文件摘录按来源分区，相同出处只展示一次。
+Token 影响：沿用各来源的摘录上限，未命中时用简短的背景说明代替检索引导。
 缓存影响：永久块先于动态命中分配，查询命中同一规则时不改变前缀。
 """
 
@@ -27,6 +27,7 @@ async def render_recall_blocks(
     facts: list[RecallDelta] = []
     pinned_lines: list[str] = []
     mem_lines: list[str] = []
+    recent_lines: list[str] = []
     file_lines: list[str] = []
     reviewed: list[MemorySearchResult] = []
     pointers: dict[str, MemorySearchResult] = {}
@@ -47,9 +48,13 @@ async def render_recall_blocks(
             seen.add(key)
         if reference:
             seen_references.add(reference)
-        pinned = bool(r.provenance.get("pinned")) if r.provenance else False
-        associated = bool(r.provenance.get("associated")) if r.provenance else False
-        marker = "📌" if pinned else ("🔗" if associated else "💡")
+        pinned = r.provenance.get("pinned")
+        recent = r.provenance.get("recent")
+        marker = "🔗" if r.provenance.get("associated") else "💡"
+        if pinned:
+            marker = "📌"
+        elif recent:
+            marker = "🕒"
         line = await format_recall_line(graph, r, marker=marker, nodes=nodes)
         facts.append(RecallDelta("记忆", sanitize_for_context(line), reference or r.id, r.snippet, content_key=key))
         if r.source == "file":
@@ -57,6 +62,8 @@ async def render_recall_blocks(
             continue
         if pinned:
             pinned_lines.append(line)
+        elif recent:
+            recent_lines.append(line)
         else:
             mem_lines.append(line)
             if r.provenance.get("lookup_support"):
@@ -103,6 +110,11 @@ async def render_recall_blocks(
             elif all(hit.provenance["lookup_support"] != "direct" for hit in reviewed):
                 dynamic_lines.append("这批原文未确认所问对象和动作的取值。若补查也没有直接记录，明确回答该项未知，"
                                      "只按实际对象附上已知值。旁证无法证明相邻动作之间的推论，包括用「可能、暗示、相当于」表述的推测。")
+    if recent_lines:
+        dynamic_lines.append(
+            "[系统注入·近期背景] 仅按时间补充，未核实与本题相关性。请核对归属、原文和时间，私事不外传。\n"
+            + "\n".join(recent_lines)
+        )
     if file_lines:
         dynamic_lines.append(
             "[系统注入·知识检索] 以下为便签文件检索结果：\n"

@@ -533,7 +533,8 @@ class SearchEngine:
             for entry in tag_entries:
                 candidates.setdefault(entry.id or 0, (entry, 0.0, 0.0))
 
-        if tag_query.active:
+        # 自动召回已单独读取同标签的近期背景，避免在检索通道重复扫描并将其当作正文命中。
+        if tag_query.active and (auto_recall is None or not query):
             db = await self._conn.get_db()
             tag_sql, tag_params = tag_query.sql()
             columns = MEM_COLUMNS if with_embedding else MEM_COLUMNS_NO_EMB
@@ -546,6 +547,7 @@ class SearchEngine:
             for row in rows:
                 entry = row_to_entry(row, with_embedding=with_embedding)
                 candidates.setdefault(entry.id or 0, (entry, 0.0, 0.0))
+        if tag_query.active:
             candidates = {key: value for key, value in candidates.items() if tag_query.matches(value[0].tags)}
 
         tag_df: Dict[str, int] = {}

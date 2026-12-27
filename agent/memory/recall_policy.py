@@ -24,6 +24,7 @@ from core.log import log
 
 RecallLevel = Literal["off", "tags", "fast", "deep"]
 LookupFocus = Literal["cue", "attribute"]
+RECENT_BACKFILL_LIMIT = 2
 _T = TypeVar("_T")
 _DEFAULT_PLAN_SECONDS = 30.0
 _DEFAULT_SEARCH_SECONDS = 5.0

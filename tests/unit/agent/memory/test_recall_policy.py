@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -342,6 +343,39 @@ async def test_local_timeout_preserves_sibling_evidence(stalled, monkeypatch):
     assert ("固定纪律" in str(messages)) == (stalled != "list_recent")
     assert ("混合搜索事实" in str(messages)) == (stalled != "search_unified")
     assert ("标签事实" in str(messages)) == (stalled != "search_by_tags")
+
+
+async def test_fast_tagged_question_keeps_the_ranked_cross_group_source_before_recent_rows(store, monkeypatch):
+    from agent.messages import build_entity_scope
+
+    retriever = MemoryRetriever(store, SimpleNamespace(embed_query=AsyncMock(return_value=None)))
+    monkeypatch.setattr(retriever, "recall_limits", lambda: (3, 0.1))
+    now = time.time() - 60
+    tags = ("project:港口", "type:fact")
+    query = [{"role": "user", "content": "甘蓝港的发货柜代号是什么？"}]
+    scope = build_entity_scope("group", "qq", "1")
+
+    async def add(body, offset, labels):
+        return await store.add(MemoryEntry(
+            memory_type=MemoryType.SEMANTIC, content=body, tags=labels, timestamp=now + offset,
+        ))
+
+    target = await add("甘蓝港的发货柜代号为 NEBULA-7234。", 0, [*tags, "group:qq:2"])
+    await add("甘蓝港的发货柜代号为 OTHER-9999。", 1, ["project:港口", "group:qq:1"])
+    for index in range(5):
+        await add(f"白桦基地花卉测量第 {index} 组。", index + 2, list(tags))
+
+    async def recall(level):
+        _, messages = await recall_local(retriever, query, scope=scope, related_scopes=[],
+                                         policy=RecallPolicy(level=level, tags=tags))
+        return "\n".join(m["content"] for m in messages)
+
+    answer = await recall("fast")
+    assert f"mem:{target}" in answer and "OTHER-" not in answer
+    assert answer.count("NEBULA-7234") == 1 and answer.count("白桦基地") == 2
+    assert answer.index("NEBULA-7234") < answer.index("近期背景") < answer.index("白桦基地")
+    recent = await recall("tags")
+    assert "NEBULA-7234" not in recent and recent.count("白桦基地") == 3
 
 
 @pytest.mark.parametrize("failed", ["search_by_tags", "search_unified"])

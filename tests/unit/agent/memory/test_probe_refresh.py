@@ -174,6 +174,27 @@ async def test_reapplying_policy_keeps_existing_probe(monkeypatch):
         assert not state.task.done()
 
 
+@pytest.mark.parametrize("focus", [None, "attribute", "cue"])
+async def test_zero_match_recent_material_is_bounded_and_distinct_from_evidence(store, monkeypatch, focus):
+    from agent.memory.recall_policy import apply_adaptive_recall
+    from agent.messages import build_entity_scope
+
+    scope = build_entity_scope("group", "qq", "9")
+    await store.add(MemoryEntry(memory_type=MemoryType.PERMANENT, content="固定规则"))
+    for index in range(5):
+        await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content=f"花卉测量记录 {index}"))
+    retriever = MemoryRetriever(store, NullEmbedder())
+    query = "zxyquasarvoid"
+    monkeypatch.setattr(retriever, "plan_retrieval", AsyncMock(return_value=RetrievalPlan(queries=[query])))
+    async with recall_turn(scope):
+        apply_adaptive_recall(scope, RecallPolicy(level="deep", background=False), focus=focus)
+        _, messages = await retriever.recall_split([{"role": "user", "content": query}], entity_scope=scope)
+    text = "\n".join(m["content"] for m in messages)
+    assert "固定规则" in text and "💡" not in text
+    assert text.count("花卉测量记录") == (0 if focus else 2)
+    assert ("近期背景" in text) == (focus is None)
+
+
 async def test_fallback_facts_are_prepared_without_consuming_concurrent_probe(store, monkeypatch):
     import agent.memory.memory_retriever as retriever_module
 

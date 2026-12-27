@@ -1,6 +1,6 @@
 """低延迟召回：精确标签和本地混合检索，不调用规划模型或远端图谱。
 
-模型可见：统一标注记忆归属，慢查询不遮蔽已取得的画像、标签命中或永久记忆。
+模型可见：问题命中优先，标签近期记录只补空位。慢查询不遮蔽画像、标签记录或永久记忆。
 Token 影响：复用已有 top_k 与记忆预算，合并相同出处。
 缓存影响：置顶内容按固定顺序装配，不随本轮命中更换。
 """
@@ -19,7 +19,7 @@ from .embedding import read_shared_vector
 from .evidence_sources import review_sources
 from .memory_types import MemorySearchResult
 from .recall_format import interval_guide
-from .recall_policy import RecallPolicy, lookup_focus, read_supplement, reference_note_dirs
+from .recall_policy import RECENT_BACKFILL_LIMIT, RecallPolicy, lookup_focus, read_supplement, reference_note_dirs
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.ranking import AutoRecall
 
@@ -52,8 +52,7 @@ async def search_local(retriever: MemoryRetriever, query: str, *,
         vector = None
     hits = await read_supplement(
         retriever._store.search_unified(
-            query=query, query_vec=vector, query_tags=list(tags) or None,
-            require_tags=list(tags) or None, limit=k, min_score=min_score,
+            query=query, query_vec=vector, require_tags=list(tags) or None, limit=k, min_score=min_score,
             exclude_note_dirs=reference_note_dirs(),
             evidence_candidates=evidence_candidates,
             auto_recall=auto_recall or AutoRecall(),
@@ -76,6 +75,7 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
     tagged: list[MemorySearchResult] = []
     found: list[MemorySearchResult] = []
     k, _ = retriever.recall_limits()
+    query = retriever._extract_query(conversation) if policy.level == "fast" else ""
     focus = retriever._extract_focus_query(conversation) if policy.level != "off" and not policy.tags else ""
     message = latest_user_text(conversation) if focus else ""
     window = calendar_window(focus, message) if policy.level == "fast" and not policy.tags else None
@@ -87,28 +87,31 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
         )
 
     async def load_tags() -> None:
-        entries = await read_supplement(store.search_by_tags(list(policy.tags), limit=k), deadline, [], "精确标签")
-        tagged.extend(MemorySearchResult.from_entry(entry, 1) for entry in entries)
+        limit = min(k, RECENT_BACKFILL_LIMIT) if query else k
+        entries = await read_supplement(store.search_by_tags(list(policy.tags), limit=limit), deadline, [], "精确标签")
+        flags = {"recent": True} if query else None
+        tagged.extend(MemorySearchResult.from_entry(entry, 1, flags=flags) for entry in entries)
 
     async def search() -> None:
-        query = retriever._extract_query(conversation)
-        if query:
-            candidates: list[MemorySearchResult] | None = [] if lookup_focus(scope) and retriever._rerank_client is None else None
-            hits = await search_local(retriever, query, tags=policy.tags, window=window, deadline=deadline,
-                                      evidence_candidates=candidates, auto_recall=AutoRecall(focus=focus),
-                                      query_vec_task=query_vec_task)
-            hits = boost_scope_matches(hits, scope_tags_from_entity_scopes([scope, *related_scopes]))
-            if candidates and not window:
-                hits = await review_sources(store, query, scope, hits, candidates, limit=k, deadline=deadline)
-            found.extend(hits)
+        candidates: list[MemorySearchResult] | None = [] if lookup_focus(scope) and retriever._rerank_client is None else None
+        hits = await search_local(retriever, query, tags=policy.tags, window=window, deadline=deadline,
+                                  evidence_candidates=candidates, auto_recall=AutoRecall(focus=focus),
+                                  query_vec_task=query_vec_task)
+        hits = boost_scope_matches(hits, scope_tags_from_entity_scopes([scope, *related_scopes]))
+        if candidates and not window:
+            hits = await review_sources(store, query, scope, hits, candidates, limit=k, deadline=deadline)
+        found.extend(hits)
 
     async with asyncio.TaskGroup() as tasks:
         pins = tasks.create_task(read_supplement(retriever.load_permanent_pins(), deadline, [], "永久记忆"))
         if policy.level != "off":
             tasks.create_task(load_tags() if policy.tags else load_profiles())
-            if policy.level == "fast":
+            if query:
                 tasks.create_task(search())
-    results = list({item.id: item for item in [*tagged, *found]}.values())[:k]
+    selected: dict[str, MemorySearchResult] = {}
+    for item in (*found, *tagged):
+        selected.setdefault(item.id, item)
+    results = list(selected.values())[:k]
     messages = await retriever.format_results([*pins.result(), *results], scope=scope, deadline=deadline)
     if window:
         messages.append({"role": "system", "content": calendar_guide(focus, message)})

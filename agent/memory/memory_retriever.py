@@ -48,6 +48,7 @@ from .provenance import visible_captures
 from .recall_format import interval_guide, load_entity_nodes, render_profile_excerpt
 from .recall_materials import render_recall_blocks
 from .recall_policy import (
+    RECENT_BACKFILL_LIMIT,
     current_recall_policy,
     lookup_focus,
     plan_budget_seconds,
@@ -313,12 +314,14 @@ class MemoryRetriever:
 
             if not results:
                 pinned = await pins_task
-                if search.selection.discarded:
-                    log(f"💾 跳过 {search.selection.discarded} 条弱相关候选，保留固定记忆", tag="思维")
+                if search.selection.discarded or lookup_focus(entity_scope):
+                    log("💾 无可用事实证据，保留固定记忆", tag="思维")
                     fallback = await self.format_results(pinned, scope=entity_scope, deadline=cutoff)
                 else:
                     log("💾 统一搜索无结果，回退近期记忆", tag="思维")
-                    fallback = await self._fallback_recent(k, scope=entity_scope, pins=pinned, deadline=cutoff)
+                    fallback = await self._fallback_recent(
+                        min(k, RECENT_BACKFILL_LIMIT), scope=entity_scope, pins=pinned, deadline=cutoff,
+                    )
                 entity_msgs = await profiles_task
                 if probe_task is not None:
                     await probe_task
@@ -487,7 +490,7 @@ class MemoryRetriever:
         results = list(pins or ())
         if deadline is None or asyncio.get_running_loop().time() < deadline:
             entries = await read_supplement(self._store.list_recent(limit=limit), deadline, [], "近期记忆")
-            results.extend(MemorySearchResult.from_entry(entry, 1) for entry in entries)
+            results.extend(MemorySearchResult.from_entry(entry, 1, flags={"recent": True}) for entry in entries)
         return await self.format_results(results, scope=scope, deadline=deadline)
 
     @staticmethod
