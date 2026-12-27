@@ -874,6 +874,7 @@ class WorkflowEngine:
 
         entity = EntityRegistry.get(step.tool)
         sensitive = bool(entity and entity.meta.get("sensitive_result") is True)
+        replay_safe = bool(entity and entity.meta.get("replay_safe") is True)
         started = submission is not None
         try:
             async with asyncio.timeout(timeout or None):
@@ -883,8 +884,7 @@ class WorkflowEngine:
                         if not decision.allowed:
                             return _StepOutcome(status=NODE_FAILED, error=f"权限检查拒绝: {decision.reason}", retryable=False)
                         if node is not None:
-                            await self._journal.mark_dispatched(
-                                *node, replay_safe=bool(entity and entity.meta.get("replay_safe") is True))
+                            await self._journal.mark_dispatched(*node, replay_safe=replay_safe)
                         started = True
                         raw = await EntityRegistry.execute_tool(step.tool, json.dumps(step.args, ensure_ascii=False))
                         submission = with_permission_notice(raw, decision.notice)
@@ -906,8 +906,9 @@ class WorkflowEngine:
         receipt = step_receipt(step, parsed)
         if issue := receipt.issue:
             unknown = receipt.status == "unknown"
+            # 失败不代表操作没有产生副作用。只有回执明确允许，或工具本身可重放时才重试。
             retryable = (receipt.status == "error" and isinstance(parsed, dict)
-                         and parsed.get("retryable") is not False and bool(extract_error_text(parsed)))
+                         and parsed.get("retryable", replay_safe) is True and bool(extract_error_text(parsed)))
             return _StepOutcome(status=NODE_FAILED, error=issue[:4000], result=submission if unknown else result,
                                 retryable=retryable, outcome_unknown=unknown, sensitive_result=sensitive)
         return _StepOutcome(status=NODE_COMPLETED, result=result, sensitive_result=sensitive)

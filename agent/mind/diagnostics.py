@@ -1,6 +1,6 @@
 """有界执行诊断，只记录现有事件的事实摘要，不参与执行决策。
 
-模型可见：按需查询当前/近期轮次的耗时、模型用量、工具与投递回执。
+模型可见：按需查询当前/近期轮次的耗时、模型用量、工具调用状态与实际操作回执。
 Token 影响：仅查询时返回有上限的摘录，不生成额外摘要或逐轮注入。
 缓存影响：不改模型输入或稳定前缀；诊断结果走普通工具结果通道。
 """
@@ -247,6 +247,9 @@ class ExecutionDiagnostics:
         result = ("" if step.data["name"] == "get_conversation_diagnostics"
                   else str(payload.get("result") or payload.get("result_preview") or ""))
         status = "interrupted" if payload.get("cancelled") else "completed" if payload.get("success") else "failed"
+        outcome = payload.get("outcome")
+        if outcome in ("accepted", "incomplete", "unknown", "error"):
+            step.data["outcome"] = outcome
         step.data.update(status=status,
                          duration_ms=payload.get("duration_ms", 0), preview=preview(result), error=preview(payload.get("error")),
                          truncated=step.data.get("truncated", False) or bool(payload.get("result_truncated")) or len(result) > PREVIEW_LIMIT)

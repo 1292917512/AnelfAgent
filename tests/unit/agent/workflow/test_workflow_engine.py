@@ -232,6 +232,10 @@ async def test_sensitive_receipt_is_ephemeral_and_never_replayed(engine, fake_ma
     {"success": False, "message": "target not reached", "retryable": False},
     {"ok": False, "detail": "result unknown", "outcome": "unknown"},
     {"error": "write timed out", "retryable": False},
+    {"error": "already sent"},
+    {"ok": False, "returncode": 7},
+    {"error": "not a boolean", "retryable": "true"},
+    {"outcome": "unknown", "error": "no receipt", "retryable": True},
 ])
 async def test_tool_failure_contract_stops_unsafe_retry(engine, monkeypatch, approve_all, payload):
     execute = _fake_tool_results([payload])
@@ -244,6 +248,35 @@ async def test_tool_failure_contract_stops_unsafe_retry(engine, monkeypatch, app
     assert len(execute.calls) == 1
     nodes = await engine.journal.nodes_of_run(summary["run_id"])
     assert json.loads(nodes[0]["result_text"]) == payload
+
+
+@pytest.mark.parametrize(("replay_safe", "fields", "attempts"), [
+    (False, {"retryable": True}, 2),
+    (True, {}, 2),
+    (True, {"retryable": False}, 1),
+    (True, {"retryable": None}, 1),
+])
+async def test_retry_requires_positive_evidence(engine, monkeypatch, approve_all, replay_safe, fields, attempts):
+    from core.entity import EntityRegistry
+
+    calls = []
+
+    async def operation() -> str:
+        calls.append(True)
+        return json.dumps({"error": "busy", **fields} if len(calls) == 1 else {"ok": True})
+
+    name = "test_workflow_retry_evidence"
+    EntityRegistry.register_tool(name=name, func=operation, group="tests", meta={"replay_safe": replay_safe})
+    monkeypatch.setattr("agent.workflow.engine._RETRY_BACKOFF_SECONDS", 0)
+    try:
+        summary = await engine.start({"name": "确认重试", "steps": [
+            {"key": "op", "kind": "tool", "tool": name, "retries": 1},
+        ]})
+        run = await wait_run_terminal(engine.journal, summary["run_id"])
+        assert run["status"] == (wf_journal.COMPLETED if attempts == 2 else wf_journal.FAILED)
+        assert len(calls) == attempts
+    finally:
+        EntityRegistry.unregister(name)
 
 
 async def test_close_drains_steps_and_refuses_restart(engine, fake_manager):
@@ -620,7 +653,8 @@ class TestGate:
     async def test_resume_gate_requires_matching_repair_and_original_budget(
         self, engine, fake_manager, monkeypatch, approve_all, repair_done,
     ):
-        tool = _fake_tool_results([{"error": "暂时不可用"}, {"verified": False}, {"verified": False}, {"verified": True}])
+        tool = _fake_tool_results([{"error": "暂时不可用", "retryable": True},
+                                   {"verified": False}, {"verified": False}, {"verified": True}])
         monkeypatch.setattr("core.entity.EntityRegistry.execute_tool", tool)
         monkeypatch.setattr("agent.workflow.engine._RETRY_BACKOFF_SECONDS", 0)
         reached = asyncio.Event()

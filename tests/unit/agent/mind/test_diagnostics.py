@@ -171,6 +171,19 @@ async def test_reused_tool_id_and_late_receipt_are_bound_to_their_iteration(diag
     assert len({step["id"] for step in steps}) == 3
 
 
+async def test_successful_wait_can_report_an_incomplete_operation(diagnostics):
+    async with activity_scope("wait", "reflect:test"):
+        for outcome in ("accepted", "incomplete", "unknown", "ok"):
+            await event_bus.emit("thinking_tool_end", {
+                "tool_id": outcome, "tool_name": "wait_background_tasks",
+                "success": outcome != "unknown", "outcome": outcome,
+            })
+    steps = diagnostics.snapshot()["runs"][0]["steps"]
+    assert [(step["status"], step.get("outcome")) for step in steps] == [
+        ("completed", "accepted"), ("completed", "incomplete"), ("failed", "unknown"), ("completed", None),
+    ]
+
+
 async def test_nested_and_concurrent_scopes_do_not_mix(diagnostics):
     async def run(turn, scope):
         with tool_request(scope=scope):
