@@ -130,11 +130,13 @@ export interface CacheGroup extends Omit<CacheStatsSummary, "no_usage_count"> {
   phase: string;
 }
 
-/** 实际发送参数相对同会话、同用途上次发送的差异，不含参数原值。 */
-export interface CacheRequest {
+export interface CacheWindowSummary extends CacheStatsSummary {
+  groups?: CacheGroup[];
+}
+
+/** 发送参数差异，不含参数原值。 */
+export interface CacheAttempt {
   protocol: string;
-  phase: string;
-  attempts: number;
   tool_change?: "initial" | "stable" | "append" | "remove" | "reorder" | "definition" | "membership";
   tool_count?: number;
   previous_tools?: number;
@@ -142,6 +144,13 @@ export interface CacheRequest {
   changed_fields?: string[];
   gap_ms?: number;
   observation_error?: string;
+}
+
+export interface CacheRequest extends CacheAttempt {
+  phase: string;
+  attempts: number;
+  /** 重试时另存首发相对同会话、同用途上次成功调用的变化。 */
+  first_attempt?: CacheAttempt;
 }
 
 /** 快照的缓存观测区块 */
@@ -187,7 +196,7 @@ export interface ContextSnapshotData {
 
 export interface SnapshotStatus {
   armed: boolean;
-  provider_cache?: CacheStatsSummary & { groups?: CacheGroup[] };
+  provider_cache?: CacheWindowSummary & { reply?: CacheWindowSummary };
   /** 连续捕获模式（每次 LLM 调用都捕获快照） */
   continuous: boolean;
   has_snapshot: boolean;

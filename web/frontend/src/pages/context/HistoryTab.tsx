@@ -27,7 +27,8 @@ function CacheHitBadge({ snapshot }: { snapshot: SnapshotListItem }) {
       </span>
     );
   }
-  const change = snapshot.cache_request?.tool_change;
+  const first = snapshot.cache_request?.first_attempt?.tool_change;
+  const change = first && first !== "initial" && first !== "stable" ? first : snapshot.cache_request?.tool_change;
   if (change && change !== "initial" && change !== "stable") {
     return <span className="rounded bg-accent-subtle px-1.5 py-px text-[10px] font-medium text-accent">
       {pct}% · {t(`cache.changes.${change}`)}

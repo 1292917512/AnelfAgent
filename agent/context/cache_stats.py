@@ -44,8 +44,15 @@ class CacheUsageTracker:
 
     def __init__(self) -> None:
         self._records: Deque[Dict[str, Any]] = deque(maxlen=_MAX_RECORDS)
+        self._replies: Deque[Dict[str, Any]] = deque(maxlen=_MAX_RECORDS)
         # 未返回 usage 的调用次数（区分"供应商不返 usage"与"返了但无缓存数据"）
         self.no_usage_count: int = 0
+
+    def _append(self, sample: dict[str, Any]) -> None:
+        """共享记录，独立淘汰，密集辅助调用不会挤掉对话窗口。"""
+        self._records.append(sample)
+        if sample["kind"] == "reply":
+            self._replies.append(sample)
 
     def record(
         self, usage: UsageInfo, *, kind: str = "reply", model: str = "",
@@ -54,7 +61,7 @@ class CacheUsageTracker:
         """一次逻辑调用只记录最终响应，协议取实际发出的最后一次请求。"""
         sample = cache_usage_record(usage, kind=kind, model=model)
         sample.update(protocol=protocol, phase=phase, ttft_ms=ttft_ms)
-        self._records.append(sample)
+        self._append(sample)
 
     def record_missing(
         self, *, kind: str = "reply", model: str = "", protocol: str = "", phase: str = "",
@@ -62,13 +69,13 @@ class CacheUsageTracker:
     ) -> None:
         """缺用量计入窗口覆盖情况，不参与命中率计算。"""
         self.no_usage_count += 1
-        self._records.append({
+        self._append({
             "kind": kind, "model": model, "protocol": protocol, "phase": phase, "missing": True, "ttft_ms": ttft_ms,
         })
 
     def last(self, *, kind: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """最近一次调用未返回用量时，不借用上一次数据。"""
-        for record in reversed(self._records):
+        for record in reversed(self._replies if kind == "reply" else self._records):
             if kind is None or record["kind"] == kind:
                 return None if record.get("missing") else record
         return None
@@ -99,7 +106,8 @@ class CacheUsageTracker:
         self, window: int = 20, *, kind: str | None = None, grouped: bool = False,
     ) -> dict[str, Any]:
         """按用途筛选后截取最近窗口。分组仅按需构建，避免在每个快照中重复。"""
-        records = [r for r in self._records if kind is None or r["kind"] == kind]
+        source = self._replies if kind == "reply" else self._records
+        records = [r for r in source if kind is None or r["kind"] == kind]
         records = records[-window:] if window > 0 else []
         result = self._aggregate(records)
         result["no_usage_count"] = self.no_usage_count
@@ -112,6 +120,8 @@ class CacheUsageTracker:
                 {**dict(zip(keys, group, strict=True)), **self._aggregate(samples)}
                 for group, samples in groups.items()
             ]
+            if kind is None:
+                result["reply"] = self.summary(window, kind="reply", grouped=True)
         return result
 
 

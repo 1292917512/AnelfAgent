@@ -53,6 +53,42 @@ async def test_request_prefix_tracks_real_tools_without_capturing_messages():
     assert guard.request_prefix("chat", "reply") is not observer.prefix
 
 
+async def test_retries_keep_first_attempt_and_only_success_advances_shared_prefix(monkeypatch):
+    from itertools import count
+    from types import SimpleNamespace
+
+    from agent.llm.protocol import ChatProtocol
+    from agent.llm.request_observation import RequestObservation
+
+    ticks = count(1)
+    monkeypatch.setattr("agent.llm.request_prefix.time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    prefix = PrefixGuard().request_prefix("chat", "reply")
+    a = {"type": "function", "name": "a"}
+    b = {"type": "function", "name": "b"}
+
+    async def request(*tools: dict) -> RequestObservation:
+        observer = RequestObservation(prefix=prefix, capture_fields=False)
+        await observer.record({"tools": list(tools)}, ChatProtocol.RESPONSES, "openai")
+        return observer
+
+    first = await request(a)
+    first.confirm_prefix()
+    failed = await request(b)
+    assert failed.cache_diagnostics()["tool_change"] == "membership"
+    retry = await request(a, b)
+    await retry.record({"tools": [a, b]}, ChatProtocol.CHAT_COMPLETIONS, "openai")
+    changes = retry.cache_diagnostics()
+    assert changes["first_attempt"]["tool_change"] == "append"
+    assert changes["first_attempt"]["protocol"] == "responses"
+    assert changes["tool_change"] == "stable" and changes["changed_fields"] == ["protocol"]
+    assert not retry.attempts
+    retry.confirm_prefix()
+    first.confirm_prefix()
+    following = (await request(a, b)).cache_diagnostics()
+    assert "first_attempt" not in following and following["tool_change"] == "stable"
+    assert following["changed_fields"] == ["protocol"]
+
+
 async def test_request_observation_is_bounded_and_never_blocks_custom_tools():
     from agent.llm.protocol import ChatProtocol
     from agent.llm.request_observation import RequestObservation

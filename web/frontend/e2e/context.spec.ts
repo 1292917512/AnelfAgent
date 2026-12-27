@@ -49,6 +49,12 @@ test("context is independent, shows window composition and follows server captur
   const provider_cache = {
     sample_count: 3, missing_usage_count: 1, observable_count: 2, avg_cache_hit_rate: 0.45,
     weighted_cache_hit_rate: 0.8212, uncached_input_tokens: 2345,
+    reply: {
+      sample_count: 5, missing_usage_count: 1, observable_count: 4, avg_cache_hit_rate: 0.9,
+      weighted_cache_hit_rate: 0.95, uncached_input_tokens: 1450,
+      groups: [{ kind: "reply", phase: "first", model: "reply-model", protocol: "responses",
+        sample_count: 5, missing_usage_count: 1, observable_count: 4, weighted_cache_hit_rate: 0.95 }],
+    },
     groups: [
       { kind: "reply", phase: "first", model: "chat-model", protocol: "responses", sample_count: 2,
         observable_count: 2, weighted_cache_hit_rate: 0.8212, uncached_input_tokens: 2345, median_ttft_ms: 880 },
@@ -61,11 +67,17 @@ test("context is independent, shows window composition and follows server captur
   } }));
   await page.route("**/api/context/snapshot/arm", (route) => { armed = true; return route.fulfill({ json: { armed } }); });
   await page.goto("/webui/context");
+  const replies = page.locator("summary").filter({ hasText: "Last 6 reply calls" });
+  await expect(replies).toContainText("95%");
+  await expect(replies).toContainText("4 / 6");
+  await replies.click();
+  await expect(page.getByRole("row", { name: /reply-model/ })).toBeVisible();
+  await page.getByRole("button", { name: /All calls/ }).click();
+  await expect(page.getByRole("row", { name: /reply-model/ })).toHaveCount(0);
   const overview = page.locator("summary").filter({ hasText: "Last 4 model calls" });
   await expect(overview).toContainText("82.1%");
   await expect(overview).toContainText("45%");
   await expect(overview).toContainText("2 / 4");
-  await overview.click();
   await expect(page.getByRole("row", { name: /chat-model/ })).toContainText("First round");
   await expect(page.getByRole("row", { name: /unmeasured/ })).toContainText("—");
   const groups = page.getByRole("table").filter({ hasText: "unmeasured" });

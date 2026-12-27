@@ -321,6 +321,7 @@ class ModelInvoker:
                 error=exc, duration_ms=(time.monotonic() - t0) * 1000,
             )
             raise
+        requests.confirm_prefix()
         if purpose == "reply" and (result.content or result.reasoning_content or result.tool_calls):
             mark_turn("first_output")
         elapsed_ms = (time.monotonic() - t0) * 1000

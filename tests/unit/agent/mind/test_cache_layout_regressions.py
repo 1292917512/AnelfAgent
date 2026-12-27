@@ -412,6 +412,23 @@ class TestSleepableCatalogStatic:
 
 
 class TestCacheKindBucketing:
+    def test_reply_window_survives_auxiliary_traffic_and_counts_missing_usage(self) -> None:
+        from agent.context.cache_stats import CacheUsageTracker
+        from agent.llm.types import UsageInfo
+
+        tracker = CacheUsageTracker()
+        tracker.record(UsageInfo(prompt_tokens=100, cache_read_input_tokens=95), model="chat")
+        tracker.record_missing(model="chat")
+        for _ in range(150):
+            tracker.record(UsageInfo(prompt_tokens=100, cache_read_input_tokens=0), kind="reflect")
+        stats = tracker.summary(grouped=True)
+        assert stats["weighted_cache_hit_rate"] == 0 and stats["observable_count"] == 20
+        assert stats["reply"]["weighted_cache_hit_rate"] == 0.95
+        assert stats["reply"]["missing_usage_count"] == 1 and stats["reply"]["observable_count"] == 1
+        assert stats["reply"]["groups"][0]["model"] == "chat"
+        assert tracker.last(kind="reply") is None
+        assert tracker.summary(window=1, grouped=True)["reply"]["weighted_cache_hit_rate"] is None
+
     def test_kind_separated_stats(self) -> None:
         """辅助调用（reflect）与主对话（reply）分桶统计，互不污染命中率口径。"""
         from agent.context.cache_stats import CacheUsageTracker

@@ -1,5 +1,7 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { CacheGroup, CacheRequest, CacheStatsSummary, SnapshotStatus } from "@/lib/types";
+import { Button } from "@/components/ui";
+import type { CacheAttempt, CacheGroup, CacheRequest, CacheStatsSummary, CacheWindowSummary, SnapshotStatus } from "@/lib/types";
 import { formatDurationMs } from "@/lib/utils";
 
 export function cachePercent(rate?: number | null) {
@@ -23,8 +25,31 @@ function sampleCount(stats: Pick<CacheStatsSummary, "sample_count" | "missing_us
 
 export function CacheOverview({ summary }: { summary: SnapshotStatus["provider_cache"] }) {
   const { t } = useTranslation("context");
+  const [view, setView] = useState<"replies" | "allCalls">("replies");
   if (!summary || !sampleCount(summary)) return null;
 
+  const reply = summary.reply && sampleCount(summary.reply) ? summary.reply : undefined;
+  const showReplies = Boolean(reply && view === "replies");
+  return (
+    <div className="@container rounded-xl border border-border bg-card">
+      {reply && (
+        <div role="group" aria-label={t("cache.title")} className="flex flex-wrap gap-1 px-3 pt-3">
+          {(["replies", "allCalls"] as const).map((key) => (
+            <Button key={key} size="sm" aria-pressed={view === key} onClick={() => setView(key)}
+                    variant={view === key ? "secondary" : "ghost"}>
+              {t(`cache.${key}`)}
+              <span className="tabular-nums">{cachePercent((key === "replies" ? reply : summary).weighted_cache_hit_rate)}</span>
+            </Button>
+          ))}
+        </div>
+      )}
+      <CacheWindow summary={showReplies && reply ? reply : summary} replies={showReplies} />
+    </div>
+  );
+}
+
+function CacheWindow({ summary, replies }: { summary: CacheWindowSummary; replies: boolean }) {
+  const { t } = useTranslation("context");
   const total = sampleCount(summary);
   const metrics = [
     [t("cache.weighted"), cachePercent(summary.weighted_cache_hit_rate)],
@@ -33,9 +58,9 @@ export function CacheOverview({ summary }: { summary: SnapshotStatus["provider_c
     [t("cache.coverage"), `${summary.observable_count ?? 0} / ${total}`],
   ];
   return (
-    <details className="@container rounded-xl border border-border bg-card">
+    <details>
       <summary className="cursor-pointer rounded-xl px-4 py-3 text-xs text-muted">
-        <span className="font-semibold text-heading">{t("cache.overview", { count: total })}</span>
+        <span className="font-semibold text-heading">{t(replies ? "cache.replyOverview" : "cache.overview", { count: total })}</span>
         <span className="ml-2 text-accent">{t("cache.breakdown")}</span>
         <span className="mt-3 grid grid-cols-2 gap-3 @xl:grid-cols-4">
           {metrics.map(([label, value]) => <span key={label} className="min-w-0">
@@ -82,17 +107,32 @@ export function CacheOverview({ summary }: { summary: SnapshotStatus["provider_c
 
 export function CacheRequestDetail({ request }: { request: CacheRequest }) {
   const { t } = useTranslation("context");
+  const first = request.first_attempt;
+  return (
+    <div className="space-y-1.5 rounded-lg border border-border bg-card p-3 text-xs leading-relaxed text-muted">
+      {first && <>
+        <p className="font-medium text-heading">{t("cache.firstAttempt")}</p>
+        <AttemptDetail request={first} />
+        <p className="border-t border-border pt-2 font-medium text-heading">{t("cache.lastAttempt")}</p>
+      </>}
+      <AttemptDetail request={request} phase={request.phase} attempts={request.attempts} />
+    </div>
+  );
+}
+
+function AttemptDetail({ request, phase, attempts = 1 }: { request: CacheAttempt; phase?: string; attempts?: number }) {
+  const { t } = useTranslation("context");
   const { tool_change: change, previous_tools: previous, shared_tools: shared, tool_count: count } = request;
   const fields = request.changed_fields?.map((field) => t(`cache.fields.${field}`, { defaultValue: field }));
   return (
-    <div className="space-y-1.5 rounded-lg border border-border bg-card p-3 text-xs leading-relaxed text-muted">
+    <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <strong className="text-heading">{t(`cache.changes.${change ?? "unknown"}`)}</strong>
         {count != null && <span className="tabular-nums">{t("stats.tools")} {previous == null ? count : `${previous} → ${count}`}</span>}
         {shared != null && <span>{t("cache.shared", { count: shared })}</span>}
-        {request.phase && <span>{t(`cache.phase.${request.phase}`)}</span>}
+        {phase && <span>{t(`cache.phase.${phase}`)}</span>}
         <span className="font-mono">{request.protocol}</span>
-        {request.attempts > 1 && <span>{t("cache.attempts", { count: request.attempts })}</span>}
+        {attempts > 1 && <span>{t("cache.attempts", { count: attempts })}</span>}
         {request.gap_ms != null && <span>{t("cache.gap", { duration: formatDurationMs(request.gap_ms) })}</span>}
       </div>
       {change === "append" && <p>{t("cache.appendNote")}</p>}

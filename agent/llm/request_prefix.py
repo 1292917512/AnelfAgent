@@ -48,11 +48,16 @@ def _tool_change(previous: _Tools, current: _Tools) -> dict[str, Any]:
 
 @dataclass(slots=True)
 class RequestPrefix:
-    """一个会话及用途的上次发送基线。仅保留进程内可比较的有序签名。"""
+    """同会话、同用途的成功基线。单次调用在浅副本上逐次替换签名和参数。"""
 
     _tools: _Tools = ()
     _params: dict[str, object] | None = None
     _at: float = 0
+
+    def accept(self, candidate: RequestPrefix) -> None:
+        """按发送时间提交，较早发出的请求晚返回时不回退基线。"""
+        if candidate._at >= self._at:
+            self._tools, self._params, self._at = candidate._tools, candidate._params, candidate._at
 
     def compare(
         self, kwargs: dict[str, Any], *, protocol: str, api_type: str, transport: str, effort: str,

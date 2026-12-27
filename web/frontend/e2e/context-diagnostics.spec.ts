@@ -10,8 +10,10 @@ test("diagnostics keep scopes, receipts and unknown cache distinct", async ({ pa
       live_checkpoint: { name: "first_output", elapsed_ms: 10720 },
       steps: [
         { id: "model", kind: "model", name: "test-model", status: "completed", started_at: 1000, duration_ms: 9000, ttft_ms: 800,
-          cache_request: { phase: "follow_up", attempts: 2, protocol: "responses", tool_change: "append",
-            previous_tools: 14, tool_count: 15, shared_tools: 14, gap_ms: 1000, changed_fields: ["tool_choice"] },
+          cache_request: { phase: "follow_up", attempts: 2, protocol: "responses", tool_change: "stable",
+            previous_tools: 15, tool_count: 15, shared_tools: 15, gap_ms: 120,
+            first_attempt: { protocol: "responses", tool_change: "append",
+              previous_tools: 14, tool_count: 15, shared_tools: 14, gap_ms: 1000, changed_fields: ["tool_choice"] } },
           request_id: "request-a", usage: { total_input_tokens: 10000, completion_tokens: 300, cache_read_input_tokens: 9500, cache_observable: true }, preview: "Generated text, not sent" },
         { id: "tool", kind: "tool", name: "retrieval_services", status: "running", started_at: 1009, duration_ms: 3000, request_id: "request-a", arguments: '{"action":"status"}' },
       ], active_steps: [] },
@@ -61,6 +63,9 @@ test("diagnostics keep scopes, receipts and unknown cache distinct", async ({ pa
   const detail = page.getByRole("dialog");
   await expect(detail.getByText("95%", { exact: true })).toBeVisible();
   await expect(detail.getByText("Tools appended", { exact: true })).toBeVisible();
+  await expect(detail.getByText("Tool definitions unchanged", { exact: true })).toBeVisible();
+  await expect(detail.getByText("First attempt compared with the last successful call")).toBeVisible();
+  await expect(detail.getByText("Final attempt compared with the previous attempt")).toBeVisible();
   await expect(detail.getByText("14 matching tools at the start", { exact: true })).toBeVisible();
   await expect(detail.getByText("Changed parameters include tool choice", { exact: true })).toBeVisible();
   await expect(detail.getByText("800ms", { exact: true })).toBeVisible();

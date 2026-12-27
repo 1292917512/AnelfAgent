@@ -11,7 +11,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, TypedDict
 
 from agent.llm.protocol import ChatProtocol, TransportMode
@@ -63,6 +63,8 @@ class RequestObservation:
     prefix: RequestPrefix | None = None
     phase: str = ""
     prefix_change: dict[str, Any] = field(default_factory=dict, init=False)
+    _working_prefix: RequestPrefix | None = field(default=None, init=False, repr=False)
+    _first_attempt: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     attempt_count: int = field(default=0, init=False)
     # 已向调用方交付不可重放的增量，或服务端已开始执行工具。外部空闲超时也要尊重该标记。
     replay_blocked: bool = field(default=False, init=False)
@@ -85,12 +87,16 @@ class RequestObservation:
         self.attempt_count += 1
         if self.prefix is not None:
             try:
-                self.prefix_change = self.prefix.compare(
+                if self._working_prefix is None:
+                    self._working_prefix = replace(self.prefix)
+                self.prefix_change = self._working_prefix.compare(
                     kwargs, protocol=protocol.value, api_type=api_type,
                     transport=transport.value if transport else "", effort=effort,
                 )
             except Exception as exc:
                 self.prefix_change = {"observation_error": type(exc).__name__}
+            if self.attempt_count == 1:
+                self._first_attempt = {"protocol": protocol.value, **self.prefix_change}
         if not self.capture_fields:
             return
         attempt: dict[str, Any] = {
@@ -110,13 +116,19 @@ class RequestObservation:
             attempt["observation_error"] = type(exc).__name__
         self.attempts.append(attempt)
 
+    def confirm_prefix(self) -> None:
+        """只有可比较的成功请求可以成为下一次逻辑调用的参照。"""
+        if self.prefix and self._working_prefix and "observation_error" not in self.prefix_change:
+            self.prefix.accept(self._working_prefix)
+
     def cache_diagnostics(self) -> dict[str, Any]:
-        """仅展示最终一次发送，重试的逐次差异留在详细快照。"""
+        """末次发送对比前次尝试。重试时另留首发相对上次成功请求的变化。"""
         if self.protocol is None:
             return {}
         return {
             "protocol": self.protocol.value, "phase": self.phase,
             "attempts": self.attempt_count, **self.prefix_change,
+            **({"first_attempt": self._first_attempt} if self.attempt_count > 1 and self._first_attempt else {}),
         }
 
 
