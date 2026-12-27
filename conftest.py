@@ -19,7 +19,7 @@ import sys
 import threading
 import traceback
 from pathlib import Path
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import TYPE_CHECKING, AsyncIterator, Iterator
 
 import pytest
 
@@ -58,10 +58,10 @@ async def _isolate_judgment_health():
 
 
 @pytest.fixture(autouse=True)
-def _wire_function_ports():
-    """施绑纯函数型跨层端口（测试即组合根，对齐 wiring.wire_runtime 的施绑）。
+def _wire_function_ports() -> Iterator[None]:
+    """施绑跨层能力端口（测试即组合根，对齐 wiring.wire_runtime 的施绑）。
 
-    这些端口承载无状态函数实现（工作区路径解析 / 结果落盘 / 文件状态缓存 /
+    这些端口提供实体能力（工作区路径解析 / 结果落盘 / 文件状态缓存 /
     图片索引投递），生产由 agent.runtime.wiring 施绑；测试环境无 bootstrap，
     在此统一施绑真实实现，保持被测路径与生产一致。
     """
@@ -86,7 +86,7 @@ def _wire_function_ports():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_embedding_registry():
+def _isolate_embedding_registry() -> Iterator[None]:
     """隔离 EmbeddingWorker 端口与挂起注册表（embedding_worker_port / _pending_backlogs）。
 
     实体/核心模块（如 agent.audio.worker）在导入期向全局挂起表注册
@@ -97,14 +97,13 @@ def _isolate_embedding_registry():
     from agent.memory.embedding import worker as embedding_worker
 
     port = embedding_worker.embedding_worker_port
-    was_bound = port.bound
-    saved_worker = port.get() if was_bound else None
+    saved_worker = embedding_worker.get_embedding_worker()
     saved_pending = dict(embedding_worker._pending_backlogs)
     port.unbind()
     embedding_worker._pending_backlogs.clear()
     yield
     port.unbind()
-    if was_bound:
+    if saved_worker is not None:
         port.set(saved_worker)
     embedding_worker._pending_backlogs.clear()
     embedding_worker._pending_backlogs.update(saved_pending)
