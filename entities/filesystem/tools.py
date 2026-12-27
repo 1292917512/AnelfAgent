@@ -47,7 +47,7 @@ import re
 import shlex
 import sys
 import time
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional
 
 from entities._sdk import (
     ErrorCause,
@@ -68,6 +68,7 @@ from entities.filesystem.path_feedback import path_error, shell_path_hint
 # 顶部导入：shell_background 的配置注册（entity/os 组）随模块加载生效，
 # 配置中心启动即可见；惰性导入会让配置项迟到首次后台执行
 from entities.filesystem.shell_background import launch_background
+from entities.filesystem.text_reader import BinaryContent, line_start, line_window, read_text_with_metadata
 
 entity("os", "操作系统 - 文件读写、目录管理、Shell 命令、Python 执行")
 
@@ -207,22 +208,6 @@ _READ_MAX_TOKENS = 25000  # 按 ~4 字符/token 估算
 _READ_CHAR_WINDOW = 4096
 
 
-def _read_text_with_metadata(fp: str, encoding: str = "utf-8") -> Tuple[str, str, str]:
-    """读取文件文本并做行尾归一化。
-
-    Returns:
-        (内容（CRLF 已归一为 LF）, 实际编码, 原行尾风格 "CRLF"|"LF")
-    """
-    with open(fp, "rb") as f:
-        raw = f.read()
-    enc = encoding
-    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-        enc = "utf-16"
-    content = raw.decode(enc, errors="replace")
-    eol = "CRLF" if "\r\n" in content else "LF"
-    return content.replace("\r\n", "\n"), enc, eol
-
-
 def _write_text_with_metadata(fp: str, content: str, encoding: str = "utf-8",
                               eol: str = "LF") -> None:
     """按原编码与行尾风格写回文件（CRLF 文件写回 CRLF），经原子写落盘。"""
@@ -253,19 +238,20 @@ def _add_line_numbers(content: str, start_line: int = 1) -> str:
 def _read_receipt(fp: str, content: str, start_char: int, end_char: int, numbered: str, output: str) -> str:
     """把最终结果中完整保留的展示行映射到原文件字符范围。"""
     scope = get_current_scope()
-    segments: list[tuple[str, int, int]] = []
-    cursor = start_char
-    for line in numbered.split("\n"):
-        end = min(end_char, cursor + len(line.split("→", 1)[1]) + 1)
-        segments.append((line, cursor, end))
-        cursor = end
 
     def on_presented(visible: str) -> None:
+        if visible == output:
+            file_state.record_read(fp, content, read_ranges=((start_char, end_char),), scope=scope)
+            return
         visible_lines = set(visible.split("\n"))
-        ranges = tuple(
-            (start, end) for line, start, end in segments if line in visible_lines
-        )
-        file_state.record_read(fp, content, read_ranges=ranges, scope=scope)
+        cursor = start_char
+        ranges: list[tuple[int, int]] = []
+        for line in numbered.split("\n"):
+            end = min(end_char, cursor + len(line.split("→", 1)[1]) + 1)
+            if line in visible_lines:
+                ranges.append((cursor, end))
+            cursor = end
+        file_state.record_read(fp, content, read_ranges=tuple(ranges), scope=scope)
 
     return PresentedToolResult(output, on_presented)
 
@@ -350,11 +336,12 @@ def read_file(file_path: str, offset: int = 0, limit: int = 0, encoding: str = "
                 "hint": hint,
             }, ensure_ascii=False)
 
-        # UTF-16 BOM 由文本读取器处理，其 NUL 字节不代表二进制内容。
-        from entities.filesystem.scan import looks_binary
-        with open(fp, "rb") as source:
-            utf16 = source.read(2) in (b"\xff\xfe", b"\xfe\xff")
-        if not utf16 and looks_binary(fp):
+        previous = file_state.previous_read(fp)
+        try:
+            content, _, _ = read_text_with_metadata(
+                fp, encoding, check_binary=True, previous=previous.content if previous else None,
+            )
+        except BinaryContent:
             return json.dumps({
                 "type": "binary",
                 "path": fp,
@@ -365,42 +352,32 @@ def read_file(file_path: str, offset: int = 0, limit: int = 0, encoding: str = "
                         "to inspect the file type.",
             }, ensure_ascii=False)
 
-        content, _, _ = _read_text_with_metadata(fp, encoding)
         if offset_unit == "char":
             return _read_character_window(fp, content, max(0, offset - 1), limit)
         start_line = max(1, offset) if offset > 0 else 1
         max_lines = min(limit, _READ_MAX_LINES) if limit > 0 else _READ_MAX_LINES
 
-        all_lines = content.split("\n")
-        total_lines = len(all_lines)
+        total_lines = previous.lines if previous and previous.content is content else content.count("\n") + 1
         if start_line > total_lines:
             return tool_error(
                 f"offset {start_line} 超出文件范围（共 {total_lines} 行）",
                 cause=ErrorCause.PARAM, retryable=False, path=fp,
             )
-        start_char = sum(len(line) + 1 for line in all_lines[:start_line - 1])
-        selected: list[str] = []
-        chars = byte_count = 0
-        for line in all_lines[start_line - 1: start_line - 1 + max_lines]:
-            if len(line) > _READ_CHAR_WINDOW:
-                break
-            separator = int(bool(selected))
-            chars += len(line) + separator
-            byte_count += len(line.encode("utf-8")) + separator
-            if chars > _READ_MAX_TOKENS * 4 or byte_count > _READ_MAX_BYTES:
-                break
-            selected.append(line)
+        start_char = line_start(content, start_line, total_lines)
+        body, selected = line_window(
+            content, start_char, lines=min(max_lines, total_lines - start_line + 1),
+            width=_READ_CHAR_WINDOW, chars=_READ_MAX_TOKENS * 4, max_bytes=_READ_MAX_BYTES,
+        )
         if not selected:
             return _read_character_window(fp, content, start_char, 0)
 
-        body = "\n".join(selected)
-        end_line = start_line + len(selected) - 1
+        end_line = start_line + selected - 1
         numbered = _add_line_numbers(body, start_line)
         tail_notes: List[str] = []
         if end_line < total_lines:
             tail_notes.append(f"（第 {start_line}-{end_line} 行，共 {total_lines} 行；"
                               f"可用 offset={end_line + 1} 继续读取）")
-        if total_lines == 1 and not all_lines[0]:
+        if not content:
             tail_notes.append("（文件存在但内容为空）")
 
         output = numbered + ("\n" + " ".join(tail_notes) if tail_notes else "")
@@ -439,7 +416,7 @@ def write_file(file_path: str, content: str) -> str:
         if exists:
             # 保留已有文件的行尾风格：edit_file 维护的 CRLF 文件不应被
             # 整体覆盖洗成 LF（git 会显示全文件变更）
-            existing, encoding, eol = _read_text_with_metadata(fp)
+            existing, encoding, eol = read_text_with_metadata(fp)
             ok, message = file_state.check_writable(fp, existing)
             if not ok:
                 return tool_error(message, cause=ErrorCause.STATE, retryable=False, path=fp)
@@ -523,7 +500,7 @@ def edit_file(file_path: str, old_string: str, new_string: str, replace_all: boo
     try:
         if os.path.getsize(fp) > _EDIT_MAX_FILE_BYTES:
             return _err("文件超过 1GiB，无法编辑。", 10)
-        content, encoding, eol = _read_text_with_metadata(fp)
+        content, encoding, eol = read_text_with_metadata(fp)
     except Exception as e:
         return _err(f"读取文件失败: {e}", 12)
 
@@ -615,7 +592,7 @@ def append_file(path: str, content: str) -> str:
         # （不自动建基线——未读取过的已有文件须先 read_file，防止盲追加重复/错位内容；
         # 已读取后外部修改仍被 check_writable 的正文比对捕获）
         if os.path.exists(fp):
-            existing, encoding, eol = _read_text_with_metadata(fp)
+            existing, encoding, eol = read_text_with_metadata(fp)
             ok, message = file_state.check_writable(fp, existing)
             if not ok:
                 return tool_error(message, cause=ErrorCause.STATE, retryable=False, path=fp)

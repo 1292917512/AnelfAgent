@@ -330,6 +330,39 @@ class TestReadProtection:
         _read(fp, offset=1, limit=1)
         assert _edit(fp, "line2104", "changed")["ok"]
 
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+    def test_paging_rechecks_each_block_even_when_size_and_timestamp_match(
+        self, workspace: Path, monkeypatch: pytest.MonkeyPatch, encoding: str,
+    ) -> None:
+        from entities.filesystem import text_reader
+
+        monkeypatch.setattr(text_reader, "_BLOCK", 8)
+        fp = workspace / "boundary.txt"
+        rows = ["七个字符在这里", "正文🍊", "保留\r单回车", "最后原行", ""]
+        fp.write_bytes("\r\n".join(rows).encode(encoding))
+        _read(fp, limit=2)
+        current = file_state.previous_read(str(fp))
+        assert current.content == "\n".join(rows)
+        assert "3→保留\r单回车" in _read(fp, offset=3)
+        assert file_state.previous_read(str(fp)).is_complete
+        stamp = fp.stat()
+        rows[3] = "最后新行"
+        fp.write_bytes("\r\n".join(rows).encode(encoding))
+        os.utime(fp, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert "4→最后新行" in _read(fp, offset=4, limit=1)
+        assert "部分读取" in _edit(fp, "正文", "覆盖")["error"]
+        assert file_state.previous_read(str(fp)).content == "\n".join(rows)
+
+    def test_line_position_across_dense_rows_and_a_long_row(self, workspace):
+        fp = workspace / "density.txt"
+        rows = ["", "甲", "乙", ""] * 160 + ["x" * 20000] + [str(i) for i in range(140)] + [""]
+        fp.write_bytes("\n".join(rows).encode("utf-8"))
+        for number in [1, 66, 403, 640, 642, 736, len(rows)]:
+            page = _read(fp, offset=number, limit=1)
+            assert page.split("\n", 1)[0] == f"{number}→{rows[number - 1]}"
+        assert "字符窗口" in _read(fp, offset=641)
+        assert not file_state.previous_read(str(fp)).is_complete
+
     @pytest.mark.parametrize("budget", ["chars", "bytes"])
     def test_window_budget_keeps_complete_lines_and_resumable_offset(
         self, workspace: Path, monkeypatch: pytest.MonkeyPatch, budget: str,

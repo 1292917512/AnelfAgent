@@ -11,6 +11,7 @@ import os
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import cached_property
 
 from entities._sdk import get_current_scope
 
@@ -28,6 +29,18 @@ class FileState:
     @property
     def is_complete(self) -> bool:
         return self.read_ranges == ((0, len(self.content)),)
+
+    @cached_property
+    def lines(self) -> int:
+        return self.content.count("\n") + 1
+
+    @cached_property
+    def utf8_bytes(self) -> int:
+        """缓存容量按 UTF-8 计费，避免为大文件额外分配一份完整字节串。"""
+        if self.content.isascii():
+            return len(self.content)
+        block = 128 * 1024
+        return sum(len(self.content[i:i + block].encode("utf-8")) for i in range(0, len(self.content), block))
 
 
 class FileStateCache:
@@ -56,15 +69,20 @@ class FileStateCache:
         with self._lock:
             key = self._key(path)
             old = self._items.pop(key, None)
+            if old is not None and old.content is state.content:
+                self._items[key] = state
+                return
             if old is not None:
-                self._total_bytes -= len(old.content.encode("utf-8"))
+                self._total_bytes -= old.utf8_bytes
+            if len(state.content) > self._max_bytes or state.utf8_bytes > self._max_bytes:
+                return
             self._items[key] = state
-            self._total_bytes += len(state.content.encode("utf-8"))
+            self._total_bytes += state.utf8_bytes
             while self._items and (
                 len(self._items) > self._max_entries or self._total_bytes > self._max_bytes
             ):
                 _, evicted = self._items.popitem(last=False)
-                self._total_bytes -= len(evicted.content.encode("utf-8"))
+                self._total_bytes -= evicted.utf8_bytes
 
     def record_read(self, path: str, content: str, read_ranges: tuple[tuple[int, int], ...]) -> None:
         """原子合并同一正文的实际展示范围，内容变化时丢弃旧范围。"""
@@ -77,14 +95,18 @@ class FileStateCache:
             return
         with self._lock:
             previous = self.get(path)
-            ranges = previous.read_ranges if previous is not None and previous.content == content else ()
+            ranges: tuple[tuple[int, int], ...] = ()
+            if previous is not None and previous.content == content:
+                content = previous.content
+                ranges = previous.read_ranges
             merged: list[tuple[int, int]] = []
             for start, end in sorted((*ranges, *read_ranges)):
                 if merged and start <= merged[-1][1]:
                     merged[-1] = (merged[-1][0], max(merged[-1][1], end))
                 else:
                     merged.append((start, end))
-            self.set(path, FileState(content, tuple(merged)))
+            if tuple(merged) != ranges:
+                self.set(path, FileState(content, tuple(merged)))
 
     def clear(self) -> None:
         with self._lock:
@@ -118,6 +140,14 @@ def clear_scope(scope: str) -> None:
         cache = _caches.pop(scope, None)
     if cache is not None:
         cache.clear()
+
+
+def previous_read(path: str) -> FileState | None:
+    """读取已展示的正文基线，未展示的候选不创建新的缓存。"""
+    scope = get_current_scope()
+    with _caches_lock:
+        cache = _caches.get(scope)
+    return cache.get(path) if cache is not None else None
 
 
 def record_read(path: str, content: str, *, read_ranges: tuple[tuple[int, int], ...], scope: str = "") -> None:

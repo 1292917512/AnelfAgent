@@ -38,6 +38,15 @@ class TestFileStateCache:
         cache.set("/c", FileState("中文", ((0, 2),)))
         assert cache.get("/b") is not None
 
+    def test_oversized_replacement_only_discards_its_own_baseline(self) -> None:
+        cache = FileStateCache(max_bytes=10)
+        cache.record_read("/a", "中文", ((0, 2),))
+        cache.record_read("/b", "ok", ((0, 2),))
+        cache.record_read("/a", "超过预算", ((0, 1),))
+        assert cache.get("/a") is None and cache.get("/b").is_complete
+        cache.record_read("/a", "中文", ((0, 1),))
+        assert not cache.get("/a").is_complete
+
     def test_path_normalization(self) -> None:
         cache = FileStateCache()
         cache.set("/a/./b", FileState("x", ((0, 1),)))
