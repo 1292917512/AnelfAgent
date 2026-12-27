@@ -374,31 +374,65 @@ async def test_payload_tool_roundtrip_and_usage(world):
     assert replay["tools"][-1] == {"type": "web_search"}
 
 
-async def _speed_session(world, *, retry: bool = False):
+async def _speed_session(world, *, retry: bool = False, model: str = "gpt-6.3-astra", mode: str = "fast"):
     await session(world)
     mgr = world.manager
-    assert mgr.add_model("plan", "main", "gpt-6.3-astra")
+    assert mgr.add_model("plan", "main", model)
     mgr.update_model("main", enabled=True, speed_fallback=retry)
     mgr.update_provider("plan", account_enabled=True)
     client = mgr.get_client("main")
     return dict(
         client=client, messages=[{"role": "user", "content": "hi"}],
-        options={"_reply_speed": SpeedChoice.for_reply(client.config, "fast")}, purpose="reply", max_retries=0,
+        options={"_reply_speed": SpeedChoice.for_reply(client.config, mode)}, purpose="reply", max_retries=0,
     )
 
 
-@pytest.mark.parametrize("actual, expected", [("fast", "fast"), ("default", "standard"), ("", "")])
+@pytest.mark.parametrize("actual, expected", [("priority", "fast"), ("fast", "fast"), ("default", "standard"), ("", "")])
 async def test_speed_uses_official_plan_and_only_trusts_returned_tier(world, actual, expected):
     call = await _speed_session(world)
+    world.replies.append(httpx.Response(200, json={"models": [{
+        "visibility": "list", "slug": "gpt-6.3-astra",
+        "service_tiers": [{"id": "priority"}], "additional_speed_tiers": ["fast"],
+    }]}))
+    await world.driver.catalog()
     payload = {"output_text": "ok", **({"service_tier": actual} if actual else {})}
-    world.replies.append(sse({"type": "response.completed", "response": payload}))
+    world.replies.append(sse(
+        {"type": "response.created", "response": {"service_tier": "priority"}},
+        {"type": "response.completed", "response": payload},
+    ))
     result = await world.manager.chat_with_fallback(**call, stream=True)
     assert result.content == "ok"
-    body = json.loads(world.requests[0].content)
-    assert body["service_tier"] == "fast" and "_reply_speed" not in body
+    body = json.loads(world.requests[-1].content)
+    assert body["service_tier"] == "priority" and "_reply_speed" not in body
+    assert len(world.requests) == 2
     assert result.route["requested_speed"] == "fast" and result.route["actual_speed"] == expected
     assert not result.route["speed_downgraded"]
     assert world.manager.route_history.recent()[0]["steps"][0]["actual_speed"] == expected
+
+
+@pytest.mark.parametrize("catalog,mode,expected", [
+    ({"service_tiers": ["fast"]}, "fast", "fast"),
+    ({"service_tiers": ["fast", "priority"]}, "fast", "priority"),
+    ({"additional_speed_tiers": ["fast"]}, "fast", "priority"),
+    ({"service_tiers": [{"id": "priority"}, {"id": "ultrafast"}]}, "ultrafast", "ultrafast"),
+    (None, "fast", "priority"),
+])
+async def test_plan_speed_resolves_wire_value_from_latest_directory_and_legacy_cache(world, catalog, mode, expected):
+    call = await _speed_session(world, model="gpt-6.2-sol", mode=mode)
+    model = call["client"].config.model
+    if catalog is None:
+        await session(world, speed_catalog={model: ["fast"]})
+    else:
+        world.replies.append(httpx.Response(200, json={"models": [
+            {"slug": model, "visibility": "list", **catalog},
+        ]}))
+        await world.driver.catalog()
+    world.replies.append(sse({"type": "response.completed", "response": {
+        "output_text": "ok", "service_tier": expected,
+    }}))
+    result = await world.manager.chat_with_fallback(**call)
+    assert json.loads(world.requests[-1].content)["service_tier"] == expected
+    assert result.route["actual_speed"] == mode
 
 
 @pytest.mark.parametrize("stream", [True, False])
@@ -411,7 +445,7 @@ async def test_speed_rejection_retries_only_the_same_model_once_by_opt_in(world,
     ])
     result = await world.manager.chat_with_fallback(**call, stream=stream)
     first, second = [json.loads(request.content) for request in world.requests]
-    assert first.pop("service_tier") == "fast" and first == second
+    assert first.pop("service_tier") == "priority" and first == second
     assert result.route["actual_speed"] == "standard" and result.route["speed_downgraded"]
     assert not result.route["fallback"] and result.content == "ok"
     assert not world.driver.status()["paused"]

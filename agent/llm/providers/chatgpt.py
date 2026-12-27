@@ -238,8 +238,6 @@ class ChatGPT(OpenAISession):
                 async for obj in response_events(response):
                     kind = obj["type"]
                     payload = obj.get("response") or obj
-                    if request_observer and request_observer.speed:
-                        request_observer.speed.observe(payload)
                     if kind in (
                         "response.failed",
                         "response.error",
@@ -266,6 +264,9 @@ class ChatGPT(OpenAISession):
                     elif kind == "response.completed":
                         if payload.get("error") or payload.get("status", "completed") != "completed":
                             await self._failure(response, payload, started)
+                        # 创建事件可能只回显请求等级，完成时才确定实际使用的服务等级。
+                        if request_observer and request_observer.speed:
+                            request_observer.speed.observe(payload)
                         # 只在终态发布本地工具，不对残缺或取消的流执行任何函数。
                         result = parse_responses_payload(payload).to_chat_result()
                         yield ChatStreamDelta(

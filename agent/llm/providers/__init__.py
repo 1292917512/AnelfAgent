@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from core.network import ProxyMode
 
-from .openai_speed import OPENAI_SPEED, account_speeds
+from .openai_speed import CHATGPT_SPEED, account_speeds
 from .speed import SpeedAdapter
 
 if TYPE_CHECKING:
@@ -66,7 +66,7 @@ class ProviderSpec:
     usage_scope: str = ""
     disconnect_help_url: str = ""
     speed: SpeedAdapter | None = None
-    speed_lookup: Callable[[str, str], tuple[str, ...] | None] | None = None
+    speed_lookup: Callable[[str, str], dict[str, str] | None] | None = None
 
     def metadata(self) -> dict[str, Any]:
         return {
@@ -94,7 +94,7 @@ DRIVERS = {
         _chatgpt,
         ("web_search", "summary", "verbosity"),
         usage_scope="registration",
-        speed=OPENAI_SPEED,
+        speed=CHATGPT_SPEED,
         speed_lookup=account_speeds,
         disconnect_help_url="https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites",
     ),

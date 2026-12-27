@@ -8,7 +8,7 @@ Token 不增加，供应商可能提高额度或积分消耗。只在明确拒�
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from agent.llm.url_utils import split_endpoint_suffix
@@ -93,6 +93,7 @@ def capabilities(cfg: LLMClientConfig) -> SpeedCapabilities:
             discovered = provider.account.speed_lookup(cfg.connection_id, cfg.model)
             if discovered is not None:
                 modes = tuple(k for k in (modes or tuple(adapter.values)) if k in discovered)
+                adapter = replace(adapter, values=discovered)
         return SpeedCapabilities(adapter, modes) if modes else SpeedCapabilities()
     configurable = tuple(adapter.values)
     return SpeedCapabilities(adapter, tuple(k for k in configurable if k in cfg.speed_modes), configurable)

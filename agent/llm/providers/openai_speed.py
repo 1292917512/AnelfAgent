@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from core.log import warning
@@ -43,19 +44,31 @@ OPENAI_SPEED = SpeedAdapter(
 )
 
 
-def _catalog_speeds(entry: dict[str, Any]) -> list[str] | None:
-    """缺字段时沿用官方声明。空列表明确表示没有额外速度档位。"""
+# 套餐目录中的 fast 是显示档位，HTTP 服务等级由 service_tiers 的标识决定。
+CHATGPT_SPEED = replace(OPENAI_SPEED, values={**OPENAI_SPEED.values, "fast": "priority"})
+
+
+def _catalog_speeds(entry: dict[str, Any]) -> dict[str, str] | None:
+    """保留可下发的服务等级。旧目录仅提供显示名，空目录明确禁止加速。"""
     if "service_tiers" not in entry and "additional_speed_tiers" not in entry:
         return None
     raw = entry.get("service_tiers", entry.get("additional_speed_tiers"))
     if not isinstance(raw, list):
-        return []
-    ids = [tier.get("id") if isinstance(tier, dict) else tier for tier in raw]
-    declared = {OPENAI_SPEED.returned.get(key) for key in ids if isinstance(key, str)}
-    return [mode for mode in OPENAI_SPEED.values if mode in declared]
+        return {}
+    tiers: dict[str, str] = {}
+    for item in raw:
+        key = item.get("id") if isinstance(item, dict) else item
+        if not isinstance(key, str):
+            continue
+        mode = CHATGPT_SPEED.returned.get(key)
+        if mode and mode in CHATGPT_SPEED.values:
+            preferred = CHATGPT_SPEED.values[mode]
+            if mode not in tiers or key == preferred:
+                tiers[mode] = key if "service_tiers" in entry else preferred
+    return tiers
 
 
-def account_speeds(connection_id: str, model: str) -> tuple[str, ...] | None:
+def account_speeds(connection_id: str, model: str) -> dict[str, str] | None:
     """只读本机账号自己的目录，重新授权或退出后旧目录失效。"""
     from . import ProviderError
     from .openai_oauth import authorized
@@ -64,16 +77,26 @@ def account_speeds(connection_id: str, model: str) -> tuple[str, ...] | None:
     try:
         data = Vault(connection_id).read()
     except ProviderError:
-        return ()
+        return {}
     if not authorized(data):
-        return ()
+        return {}
     catalog = data.get("speed_catalog")
-    limits = catalog.get(model, []) if isinstance(catalog, dict) else None
+    limits = catalog.get(model, {}) if isinstance(catalog, dict) else None
     denied = data.get("speed_denied", {}).get(model, [])
     if limits is None and not denied:
         return None
-    modes = OPENAI_SPEED.modes(model) if limits is None else limits
-    return tuple(mode for mode in modes if mode not in denied)
+    # 旧缓存只有显示档位列表。只采纳该适配器已登记的档位和对应值。
+    if limits is None:
+        limits = CHATGPT_SPEED.modes(model)
+    if isinstance(limits, (list, tuple)):
+        limits = {k: v for k, v in CHATGPT_SPEED.values.items() if k in limits}
+    if not isinstance(limits, dict):
+        return {}
+    return {
+        mode: tier for mode, tier in limits.items()
+        if mode in CHATGPT_SPEED.values and mode not in denied
+        and isinstance(tier, str) and CHATGPT_SPEED.returned.get(tier) == mode
+    }
 
 
 async def save_catalog(vault: Vault, token: str, visible: list[dict[str, Any]]) -> None:
