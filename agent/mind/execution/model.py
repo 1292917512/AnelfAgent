@@ -139,7 +139,7 @@ async def _invoke_llm_round(
         options = ctx.options
         if ctx.mode is ThinkMode.REPLY:
             options = mind.reply_reasoning.options(ctx.current_scope, client, state.iteration + 1, options)
-        return await mind.model_invoker.invoke(
+        response = await mind.model_invoker.invoke(
             messages, ctx.active_tools or None, ctx.anything,
             tool_choice="required" if require_tools else None,
             options=options,
@@ -151,6 +151,8 @@ async def _invoke_llm_round(
             tool_view=state.tool_view if state.tool_view.tools else None,
             abort_event=ctx.abort_event,
         )
+        state.provider_delivery.confirm(messages)
+        return response
 
     try:
         try:

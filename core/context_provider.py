@@ -36,7 +36,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.log import log
@@ -59,6 +59,8 @@ _MAX_TRACKED_SCOPES = 200
 # 数据模型
 # ======================================================================
 
+PresentationCallback = Callable[[frozenset[int]], None]
+
 
 @dataclass
 class ContextMedia:
@@ -80,10 +82,11 @@ class ContextMedia:
     data: str
     mime_type: str = ""
     is_url: bool = False
+    label: str = ""
 
     @classmethod
-    def image(cls, data: str, mime_type: str = "image/jpeg", is_url: bool = False) -> "ContextMedia":
-        return cls(kind="image", data=data, mime_type=mime_type, is_url=is_url)
+    def image(cls, data: str, mime_type: str = "image/jpeg", is_url: bool = False, *, label: str = "") -> "ContextMedia":
+        return cls(kind="image", data=data, mime_type=mime_type, is_url=is_url, label=label)
 
     @classmethod
     def audio(cls, data: str, mime_type: str = "audio/wav", is_url: bool = False) -> "ContextMedia":
@@ -108,6 +111,8 @@ class ProviderSnapshot:
         bytes: 实际字节数（用于监控展示）。
         fetched_at: 快照生成时间戳（time.time()）。
         default_when_not_ready: ready=False 时的兜底文案（空则跳过）。
+        on_presented: 模型调用成功时同步接收实际呈现的 media 下标集合。仅有文字时集合为空。
+            只用于更新内存状态，不执行 I/O。采集、预览和预算淘汰均不触发。
     """
 
     content: Optional[str] = None
@@ -117,6 +122,7 @@ class ProviderSnapshot:
     bytes: int = 0
     fetched_at: float = 0.0
     default_when_not_ready: str = ""
+    on_presented: PresentationCallback | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -126,6 +132,7 @@ class VolatileClip:
     text: str
     media: List[ContextMedia] = field(default_factory=list)
     source: str = ""
+    on_presented: PresentationCallback | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -402,6 +409,7 @@ class ContextProviderRegistry:
 
                 clips.append(VolatileClip(
                     text=snap.content or "", media=list(snap.media), source=meta.name,
+                    on_presented=snap.on_presented,
                 ))
                 used_tokens += snap.tokens
                 used_bytes += snap.bytes
@@ -426,7 +434,9 @@ class ContextProviderRegistry:
             clips.sort(key=lambda clip: order[clip.source])
             metrics.sort(key=lambda metric: order[metric.name])
             # 记录本次收集结果（供下一轮 collect 与 Web API 读取）
-            cls._bounded_put(cls._last_clips, scope, clips)
+            # 预览缓存跨请求复用，不能继承本次调用的回执或引用临时文件的生命周期。
+            cached = [replace(clip, on_presented=None) if clip.on_presented else clip for clip in clips]
+            cls._bounded_put(cls._last_clips, scope, cached)
             cls._bounded_put(cls._last_metrics, scope, metrics)
             cls._bounded_put(cls._last_collect, scope, {
                 "used_tokens": used_tokens,

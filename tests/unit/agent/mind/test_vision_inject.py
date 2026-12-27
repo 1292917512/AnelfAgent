@@ -429,6 +429,41 @@ class TestToolImageInjection:
         assert chain == []
 
 
+async def test_provider_fills_duplicate_slot_and_confirms_only_successful_input(tmp_path, monkeypatch):
+    from agent.context.message_schema import normalize_for_send
+    from agent.llm.image_recovery import strip_image_inputs_for_recovery
+    from core.context_provider import ContextMedia, ContextProviderRegistry, VolatileClip
+    from tests.helpers.vision import small_frame
+
+    receipts: list[frozenset[int]] = []
+    frames = []
+    urls = []
+    for color in ("red", "green", "blue", "black"):
+        path = tmp_path / f"{color}.png"
+        encoded = small_frame(color=color)
+        path.write_bytes(base64.b64decode(encoded))
+        frames.append(ContextMedia.image(str(path), label=color))
+        urls.append("data:image/png;base64," + encoded)
+    clip = VolatileClip("画面", frames, "fixture", receipts.append)
+
+    async def collect(*args, **kwargs):
+        return [clip], []
+
+    monkeypatch.setattr(ContextProviderRegistry, "collect", collect)
+    config = LLMClientConfig(name="v", supports_vision=True, vision_format="base64")
+    previous = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": urls[0]}}]}]
+    delivery = providers.ProviderDelivery()
+    result = await providers.collect_provider_messages(config, "scope", existing_messages=previous, delivery=delivery)
+    assert not receipts
+    blocks = result[-1]["content"]
+    assert [b["image_url"]["url"] for b in blocks if b["type"] == "image_url"] == urls[1:]
+    assert "图1 green；图2 blue；图3 black" in blocks[-1]["text"]
+    assert "on_presented" not in json.dumps(normalize_for_send(previous + result))
+    delivery.confirm(strip_image_inputs_for_recovery(previous + result, {urls[2]}))
+    delivery.confirm(previous + result)
+    assert receipts == [frozenset({0, 1, 3})]
+
+
 async def test_provider_reuses_tool_frame_only_while_present(tmp_path, monkeypatch):
     from core.context_provider import ContextMedia, ContextProviderRegistry, VolatileClip
 

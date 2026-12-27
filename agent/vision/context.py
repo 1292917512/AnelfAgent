@@ -1,6 +1,6 @@
 """视觉上下文提供者 — 各视觉源状态与最新画面注入 PFC volatile 层。
 
-变化驱动注入：每个执行请求独立记录已见画面，同一请求内只补充变化帧；
+变化驱动注入：每个执行请求独立记录成功投送的画面，同一请求内只补充变化帧与尚未投送的画面；
 首次读取最多附带三个活跃源，后续逐轮补齐，最多保留 200 个请求的轨迹。
 无活跃源时不注入；静态推送按接收时间判活，不因长期未变化而消失。
 注入轨迹（最近注入时间/来源/帧）记录于 provider 实例，供视觉页签展示。
@@ -24,7 +24,7 @@ from agent.messages.media import media_reference
 from core.context_provider import ContextMedia, ProviderSnapshot, context_provider
 from core.tool_context import request_trace
 
-from .buffer import get_vision_buffer
+from .buffer import SourceLifetime, VisionFrame, get_vision_buffer
 from .watcher import get_vision_watcher
 
 
@@ -36,7 +36,7 @@ class VisionProvider:
     """注入视觉源状态与最新画面（有活跃源时）。"""
 
     def __init__(self) -> None:
-        self._seen: OrderedDict[tuple[str, str], dict[str, int]] = OrderedDict()
+        self._seen: OrderedDict[tuple[str, str], dict[str, int | None]] = OrderedDict()
         # 注入轨迹（页签"注入情况"展示）：最近一次文本/画面注入
         self._last_text_inject_at: float = 0.0
         self._last_media_inject: Dict[str, Any] = {}
@@ -93,17 +93,14 @@ class VisionProvider:
         order = {key: index for index, key in enumerate(seen)}
         states.sort(key=lambda state: state.latest.capture_order, reverse=True)
         states.sort(key=lambda state: order.get(state.latest.source, -1))
-        changed = []
+        changed: list[tuple[VisionFrame, int, SourceLifetime]] = []
         for state in states:
             frame = state.latest
             if seen.get(frame.source) == state.revision:
                 continue
             if frame.capture and frame.capture.file_stamp and not frame.capture.file_current():
                 continue
-            seen.pop(frame.source, None)
-            seen[frame.source] = state.revision
-            frame.retain()
-            changed.append(frame)
+            changed.append((frame, state.revision, buffer.track(frame.source)))
             target = ""
             if frame.source == "screen" and frame.frame_ref and frame.screen_capture is not None:
                 crop = "局部图" if frame.screen_capture.region else "原图"
@@ -112,11 +109,36 @@ class VisionProvider:
             text += f"\n{frame.source}{target} " + media_reference("image", frame.path)
             if len(changed) == 3:
                 break
-        media = [ContextMedia.image(frame.path) for frame in changed]
-        if changed:
-            self._last_media_inject = {
-                "at": time.time(), "source": changed[0].source, "path": changed[0].path,
-                "scope": scope, "sources": [frame.source for frame in changed],
-            }
-        self._last_text_inject_at = time.time()
-        return ProviderSnapshot(content=text, media=media, ready=True)
+
+        def presented(indices: frozenset[int]) -> None:
+            if self._seen.get(identity) is not seen:
+                return
+            self._last_text_inject_at = time.time()
+            delivered: list[VisionFrame] = []
+            for index, (candidate, revision, lifetime) in enumerate(changed):
+                if lifetime.revoked:
+                    continue
+                # 状态行也会给出原图引用，只有模型收到该行后才保留临时文件。
+                candidate.retain()
+                source = candidate.source
+                previous = seen.pop(source, None)
+                # 未呈现的候选仍可重试，排到队尾，让其他源有机会替换坏图。
+                if index in indices:
+                    delivered.append(candidate)
+                    current = buffer.sources.get(source)
+                    if current is not None and current.revision == revision:
+                        previous = revision
+                seen[source] = previous
+            if delivered and len(delivered) < len(changed):
+                # 多个提供者竞争固定采样位置时，轮换首位，避免同一变化源每轮都落选。
+                first = changed[0][0].source
+                if first in seen:
+                    seen[first] = seen.pop(first)
+            if delivered:
+                self._last_media_inject = {
+                    "at": self._last_text_inject_at, "source": delivered[0].source, "path": delivered[0].path,
+                    "scope": scope, "sources": [frame.source for frame in delivered],
+                }
+
+        media = [ContextMedia.image(frame.path, label=frame.source) for frame, _, _ in changed]
+        return ProviderSnapshot(content=text, media=media, ready=True, on_presented=presented)

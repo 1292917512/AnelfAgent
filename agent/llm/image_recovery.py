@@ -101,7 +101,7 @@ def alternate_image_url_format(
     return result if changed else None
 
 
-def _image_source(part: Any) -> str | None:
+def image_block_source(part: Any) -> str | None:
     """提取线格式里的图片引用，扁平和嵌套 URL 指向同一个输入。"""
     if not isinstance(part, Mapping) or part.get("type") not in _IMAGE_BLOCK_TYPES:
         return None
@@ -117,13 +117,13 @@ def _image_source(part: Any) -> str | None:
 
 
 def image_input_sources(messages: Sequence[Mapping[str, Any]]) -> set[str]:
-    """收集本次实际提交的图片引用，仅在图片解析失败后使用。"""
+    """收集请求中可核对的图片引用，用于解析恢复和提供者投送确认。"""
     sources: set[str] = set()
     for message in messages:
         content = message.get("content")
         if isinstance(content, list):
             for part in content:
-                source = _image_source(part)
+                source = image_block_source(part)
                 if source is not None:
                     sources.add(source)
     return sources
@@ -148,7 +148,7 @@ def strip_image_inputs_for_recovery(
         kept: list[Any] = []
         removed_here = 0
         for part in content:
-            source = _image_source(part)
+            source = image_block_source(part)
             if source is not None and (rejected is None or source in rejected):
                 removed_here += 1
                 kept.append({"type": "text", "text": _IMAGE_PLACEHOLDER})

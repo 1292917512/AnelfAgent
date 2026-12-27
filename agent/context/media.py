@@ -44,14 +44,14 @@ def can_present_tool_image(source: str) -> bool:
 
 def _already_present(
     prepared: Sequence[ImageContent], messages: Sequence[Mapping[str, Any]],
-) -> set[str]:
+) -> dict[str, str]:
     """仅与候选编码做全量比较，不切片或复制历史中的大型 Data URL。"""
     if not prepared or not messages:
-        return set()
+        return {}
     candidates: dict[int, list[str]] = {}
     for image in prepared:
         candidates.setdefault(len(image.data), []).append(image.data)
-    seen: set[str] = set()
+    seen: dict[str, str] = {}
     for message in messages:
         content = message.get("content")
         if not isinstance(content, list):
@@ -66,7 +66,7 @@ def _already_present(
             start = url.find(",") + 1 if url.startswith("data:image/") else 0
             for data in candidates.get(len(url) - start, ()):
                 if url.endswith(data):
-                    seen.add(data)
+                    seen[data] = url
                     break
     return seen
 
@@ -75,22 +75,23 @@ async def build_image_blocks(
     images: list[ImageContent],
     config: LLMClientConfig,
     existing_messages: Sequence[Mapping[str, Any]] = (),
+    *,
+    presented: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """按传输能力准备原图，省略当前上下文已有的图片并明确报告加载失败。"""
+    """组装图片块。需要回执时记录原始引用到最终 URL（包括复用已有原图）的对应关系。"""
     sources = list({
         (image.data, image.mime_type): ImageContent.from_source(image.data, image.mime_type)
         for image in images
     }.values())
     duplicates = 0
     references: list[str] = []
+    origins: list[str] = []
     if config.supports_base64_vision:
-        prepared, fallbacks, failed = await image_utils.ensure_base64_report(sources)
-        if not config.supports_url_vision:
-            failed.extend(image.data[:80] for image in prepared if image.is_url)
-            prepared = [image for image in prepared if not image.is_url]
-            fallbacks = []
+        options = {"prepared_sources": origins} if presented is not None else {}
+        prepared, fallbacks, failed = await image_utils.ensure_base64_report(sources, **options)
     else:
         prepared = [image for image in sources if image.is_url]
+        origins = [image.data for image in prepared]
         failed = []
         for image in sources:
             if not image.is_url:
@@ -102,13 +103,21 @@ async def build_image_blocks(
         fallbacks = []
     seen = _already_present(prepared, existing_messages)
     blocks: list[dict[str, Any]] = []
-    for image in prepared:
+    for index, image in enumerate(prepared):
+        if image.is_url and not config.supports_url_vision:
+            failed.append(image.data[:80])
+            fallbacks = []
+            continue
         key = image.data
         if key in seen:
             duplicates += 1
-            continue
-        seen.add(key)
-        blocks.append(image.to_openai_block(flat_url=config.use_flat_image_url))
+        else:
+            block = image.to_openai_block(flat_url=config.use_flat_image_url)
+            blocks.append(block)
+            value = block["image_url"]
+            seen[key] = value if isinstance(value, str) else value["url"]
+        if presented is not None and index < len(origins):
+            presented[origins[index]] = seen[key]
     notices: list[str] = []
     if references:
         notices.append("当前对话模型只接收网络图片，以下原图未直传，需要时可用 recognize_image 查看。"

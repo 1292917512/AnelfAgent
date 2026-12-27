@@ -8,6 +8,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
 from agent.channel.delivery import DeliveryStatus
+from agent.context.providers import ProviderDelivery
 from agent.mind.execution.result_pipeline import ToolResultPipeline
 from agent.mind.execution.tool_view import ToolView
 
@@ -102,6 +103,7 @@ class RoundState:
     pending_start: int | None = None  # 尚未获得模型响应的新增消息在工具链中的起点
     reflect_text_rounds: int = 0
     delivery: ReplyProgress = field(default_factory=ReplyProgress)
+    provider_delivery: ProviderDelivery = field(default_factory=ProviderDelivery)
     max_output_recoveries: int = 0
     # 上轮真实输入占用（口径归一：prompt 含/不含缓存两种记账下均为真实占用；
     # 独占口径——原生 Anthropic——下原始 prompt_tokens 不含缓存读/写，

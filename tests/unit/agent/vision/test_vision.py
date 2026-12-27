@@ -20,7 +20,13 @@ from agent.vision import (
     get_vision_watcher,
 )
 from agent.vision.capture import grid_change_ratio, hamming
+from core.context_provider import ProviderSnapshot
 from tests.helpers.vision import small_frame
+
+
+def _present(snapshot: ProviderSnapshot | None) -> None:
+    assert snapshot and snapshot.on_presented
+    snapshot.on_presented(frozenset(range(len(snapshot.media))))
 
 
 class FakeSource(VisualSource):
@@ -87,6 +93,7 @@ async def test_unchanged_pixels_on_a_different_monitor_need_a_new_target(fake_ha
         snap = await provider.provide("test")
         assert changed and snap and snap.media
         assert f"frame_ref={captured.frame_ref}" in snap.content and "640x400" in snap.content
+        _present(snap)
         again = await provider.provide("test")
         assert again and not again.media
     await buffer.ingest("external.jpg", "camera")
@@ -284,7 +291,10 @@ class TestComponentInput:
         by_tool = await push("red")
         assert json.loads(await vision_look(stream.key))["images"] == [str(by_tool)]
         by_context = await push("green")
-        assert (await VisionProvider().provide("scope")).media
+        provider = VisionProvider()
+        _present(await provider.provide("scope"))
+        omitted = await push("orange")
+        assert (await provider.provide("scope")).media[0].data == str(omitted)
         recent = [await push("black" if i % 2 else "white") for i in range(20)]
         directory = tmp_path / "vision"
         await _assert_stream_files(directory, {first, by_tool, by_context, *recent[-5:]})
@@ -359,6 +369,7 @@ class TestComponentInput:
         provider = VisionProvider()
         snap = await provider.provide("scope")
         assert snap and stream.key in snap.content and len(snap.media) == 1
+        _present(snap)
         again = await stream.push(picture)
         assert again and not again["changed"] and again["path"] == first["path"]
         assert not (await provider.provide("scope")).media
@@ -475,6 +486,7 @@ class TestContextProvider:
         async def observe(scope):
             with tool_request(scope):
                 first = await provider.provide(scope)
+                _present(first)
                 again = await provider.provide(scope)
                 assert first and len(first.media) == 1
                 assert "[media_type:image][media_path:/tmp/fake_1.jpg]" in first.content
@@ -505,7 +517,9 @@ class TestContextProvider:
         buffer = get_vision_buffer()
         provider = VisionProvider()
         await buffer.ingest("first_1.jpg", "static", captured_at=now - 701)
-        assert (await provider.provide("scope")).media
+        first = await provider.provide("scope")
+        assert first and first.media
+        _present(first)
         await buffer.ingest("fresh_3.jpg", "static", captured_at=now - 2)
         snapshot = await provider.provide("scope")
         assert snapshot and not snapshot.media
@@ -593,7 +607,9 @@ class TestContextProvider:
         for i in range(5):
             await get_vision_buffer().ingest("/tmp/fake_1.jpg", f"source_{i}")
         first = await provider.provide("scope")
+        _present(first)
         second = await provider.provide("scope")
+        _present(second)
         third = await provider.provide("scope")
         assert first and len(first.media) == 3
         assert second and len(second.media) == 2
@@ -613,6 +629,7 @@ class TestContextProvider:
                 await buffer.ingest(f"/tmp/fake_{cycle}.jpg", source)
             view = await provider.provide("scope")
             assert view and len(view.media) == 3
+            _present(view)
             names = provider.injection_status()["last_media_inject"]["sources"]
             if cycle == 1:
                 assert names[0] == "quiet"
@@ -625,6 +642,36 @@ class TestContextProvider:
         provider = VisionProvider()
         assert await provider.provide("webui") is None
 
+    async def test_fixed_partial_sample_rotates_busy_sources(self, fake_hash):
+        from agent.vision.context import VisionProvider
+
+        provider = VisionProvider()
+        delivered = set()
+        for cycle in range(3):
+            for source in ("live1", "live2", "live3"):
+                await get_vision_buffer().ingest(f"{source}_{cycle}.jpg", source)
+            snapshot = await provider.provide("scope")
+            assert snapshot and snapshot.on_presented and len(snapshot.media) == 3
+            snapshot.on_presented(frozenset({1}))
+            delivered.update(provider.injection_status()["last_media_inject"]["sources"])
+        assert delivered == {"live1", "live2", "live3"}
+
+    async def test_budget_omission_and_preview_keep_frame_available(self, fake_hash, monkeypatch):
+        from agent.vision.context import VisionProvider
+        from core.context_provider import ContextProviderRegistry, ProviderMeta
+
+        provider = VisionProvider()
+        monkeypatch.setattr(ContextProviderRegistry, "_providers", {"vision": ProviderMeta("vision", instance=provider)})
+        await get_vision_buffer().ingest("first_1.jpg", "live")
+        omitted, _ = await ContextProviderRegistry.collect("scope", fresh=True, budget=1)
+        assert not omitted
+        clips, _ = await ContextProviderRegistry.collect("scope", fresh=True)
+        assert clips[0].media and clips[0].on_presented
+        preview, _ = await ContextProviderRegistry.collect("scope")
+        assert preview[0].on_presented is None and not provider.injection_status()["last_media_inject"]
+        clips[0].on_presented(frozenset({0}))
+        assert not (await provider.provide("scope")).media
+
     async def test_injects_status_and_media_once(self, fake_hash) -> None:
         from agent.vision.context import VisionProvider
         framework_mod.register_source(FakeSource())
@@ -634,11 +681,32 @@ class TestContextProvider:
         snap = await provider.provide("webui")
         assert snap is not None and "fake" in snap.content
         assert len(snap.media) == 1  # 首帧携带画面
+        assert provider.injection_status() == {"last_text_inject_at": None, "last_media_inject": None}
+        assert (await provider.provide("webui")).media == snap.media
+        _present(snap)
         status = provider.injection_status()
         assert status["last_media_inject"]["source"] == "fake"
         # 画面未变 → 后续只注入状态行不重复烧图片
         snap2 = await provider.provide("webui")
         assert snap2 is not None and not snap2.media
+
+    async def test_partial_delivery_and_replaced_sources_are_not_lost(self, fake_hash):
+        from agent.vision.context import VisionProvider
+
+        buffer = get_vision_buffer()
+        provider = VisionProvider()
+        for source in ("first", "second", "third"):
+            await buffer.ingest(f"{source}_1.jpg", source)
+        snapshot = await provider.provide("scope")
+        assert snapshot and snapshot.on_presented
+        buffer.discard("third")
+        await buffer.ingest("replacement_1.jpg", "third")
+        snapshot.on_presented(frozenset({0, 1}))
+        assert provider.injection_status()["last_media_inject"]["sources"] == ["second"]
+        retry = await provider.provide("scope")
+        assert retry and {m.data for m in retry.media} == {"replacement_1.jpg", "first_1.jpg"}
+        _present(retry)
+        assert not (await provider.provide("scope")).media
 
 
 class TestWatcherUnregisteredExit:

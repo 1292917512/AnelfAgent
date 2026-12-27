@@ -83,7 +83,9 @@ async def _round_providers(
         return latest_user_text(messages), messages
 
     latest_input, messages = snapshot()
-    provider_msgs = await collect_provider_messages(config, ctx.current_scope, latest_input, messages, batch)
+    provider_msgs = await collect_provider_messages(
+        config, ctx.current_scope, latest_input, messages, batch, state.provider_delivery,
+    )
     # 采集期间又有来信时只补一次，跨频道通知不重复触发本会话的提供者。
     if mode == ThinkMode.REPLY and mind.pfc.message_revision != state.message_revision:
         revision = mind.pfc.message_revision
@@ -92,7 +94,9 @@ async def _round_providers(
             previous = latest_input
             latest_input, messages = snapshot()
             if batch.has_focus and latest_input != previous:
-                provider_msgs = await collect_provider_messages(config, ctx.current_scope, latest_input, messages, batch)
+                provider_msgs = await collect_provider_messages(
+                    config, ctx.current_scope, latest_input, messages, batch, state.provider_delivery,
+                )
     memory_mode = effective_mode(ctx.current_scope)
     if memory_mode == "off":
         recollection.stop()

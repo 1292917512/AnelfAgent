@@ -301,23 +301,27 @@ async def _prepare_one(img: ImageContent) -> tuple[ImageContent | None, str]:
 
 async def ensure_base64_report(
     images: List[ImageContent],
+    *,
+    prepared_sources: list[str] | None = None,
 ) -> "tuple[List[ImageContent], List[str], List[str]]":
     """ensure_base64 的状态报告版：并行处理，返回 (成功图片, URL 回退列表, 失败列表)。
 
     URL 回退与彻底失败分开报告：回退图片仍注入上下文（端点可能抓得到），
     但调用方应告知 Agent 该图未经本地验证——端点同样抓不到时模型看到的
     是坏图，不知情会产生幻觉描述。
+    需要核对投送时，prepared_sources 随成功图片按相同顺序追加转换前的引用。
     """
     results = await asyncio.gather(*(_prepare_one(img) for img in images))
     prepared: List[ImageContent] = []
     url_fallbacks: List[str] = []
     failed: List[str] = []
     for img, (loaded, status) in zip(images, results, strict=True):
-        if status == PREPARED_OK and loaded is not None:
+        if status in (PREPARED_OK, PREPARED_URL_FALLBACK) and loaded is not None:
             prepared.append(loaded)
-        elif status == PREPARED_URL_FALLBACK and loaded is not None:
-            prepared.append(loaded)
-            url_fallbacks.append(img.data[:80])
+            if prepared_sources is not None:
+                prepared_sources.append(img.data)
+            if status == PREPARED_URL_FALLBACK:
+                url_fallbacks.append(img.data[:80])
         else:
             failed.append(image_reference_text(img)[:80])
     return prepared, url_fallbacks, failed

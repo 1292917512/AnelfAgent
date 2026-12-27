@@ -45,6 +45,26 @@ class _ImageRejectingInvoker(FakeModelInvoker):
         return ChatResult(content="已基于文字证据继续处理。", model="recovery")
 
 
+async def test_rejected_provider_frame_confirms_only_text() -> None:
+    from core.context_provider import ContextMedia, ContextProviderRegistry, ProviderMeta, ProviderSnapshot
+    from tests.helpers.vision import small_frame
+
+    receipts: list[frozenset[int]] = []
+
+    async def provide(scope: str) -> ProviderSnapshot:
+        return ProviderSnapshot(content="环境", media=[ContextMedia.image(small_frame())], on_presented=receipts.append)
+
+    ContextProviderRegistry.register(ProviderMeta(name="frames", provide_fn=provide))
+    mind = FakeMind(default_text=None)
+    mind.models.llm = SimpleNamespace(config=LLMClientConfig(name="vision", supports_vision=True))
+    invoker = _ImageRejectingInvoker(mind)
+    mind.model_invoker = invoker
+    await run_think_loop(mind, mode=ThinkMode.REPLY, base_messages=[{"role": "user", "content": "检查"}])
+    assert len(invoker.calls) == 3
+    assert _sent_image_urls(invoker.calls[0]) and not _sent_image_urls(invoker.calls[-1])
+    assert receipts == [frozenset()]
+
+
 async def test_image_parse_failure_recovers_without_dropping_original_transcript() -> None:
     mind = FakeMind(default_text=None)
     invoker = _ImageRejectingInvoker(mind)
