@@ -2,14 +2,37 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
 from shell_helpers import python_command
 
-from core.command import decode_command_output, run_command
+from core.command import decode_command_output, get_tool_version, run_command
 from core.shell_env import shell_env_defaults
+
+
+def test_version_uses_the_located_executable_once_and_supports_stderr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    folder = tmp_path / "tools with spaces"
+    folder.mkdir()
+    if os.name == "nt":
+        cli = folder / "version.cmd"
+        cli.write_bytes(b"@echo off\r\n@echo example 3.2 1>&2\r\n")
+    else:
+        cli = folder / "version"
+        cli.write_bytes(b"#!/bin/sh\necho 'example 3.2' >&2\n")
+        cli.chmod(0o700)
+    locate = Mock(return_value=str(cli))
+    monkeypatch.setattr("core.command.which_tool", locate)
+    assert get_tool_version("example") == "example 3.2"
+    assert get_tool_version(str(cli)) == "example 3.2"
+    locate.assert_called_once_with("example")
+    assert get_tool_version(sys.executable, ["-c", "print('ignored'); raise SystemExit(1)"]) == ""
 
 
 def test_expected_exit_keeps_failure_semantics_without_warning_or_raw_output(monkeypatch):

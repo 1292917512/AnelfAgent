@@ -48,7 +48,36 @@ export interface DevTool {
   name: string;
   installed: boolean;
   version?: string;
+  path?: string;
   install_url?: string;
+}
+
+export interface SystemInfo {
+  system: {
+    os: string;
+    os_release: string;
+    architecture: string;
+    processor: string;
+    user: string;
+    home: string;
+    shell: string;
+    command_shell?: string;
+    terminal_shell?: string | null;
+    cpu_logical?: number | null;
+    cpu_physical?: number | null;
+    memory_total_gb?: number;
+    memory_used_gb?: number;
+    disk_total_gb?: number;
+    disk_used_gb?: number;
+  };
+  python: {
+    version: string;
+    implementation: string;
+    executable: string;
+    in_venv: boolean;
+    venv_path: string | null;
+  };
+  tools: DevTool[];
 }
 
 export interface ThinkingSnapshot {

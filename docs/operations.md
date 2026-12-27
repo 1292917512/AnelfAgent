@@ -215,6 +215,10 @@ CLI 会话。授权失效后暂停查询，更新凭据文件或重新扫码后�
 
 ## Python 环境和包管理（`entities/system/`）
 
+- 系统页的宿主 Shell 来自进程环境。一次性命令与交互终端各自的默认值由 `core.shell_env` 决定，
+  可在系统页及 `get_system_info` 的 `command_shell`、`terminal_shell` 核对。显式选择以命令回执为准。
+- 开发工具检测显示当前 PATH 中的实际程序，可展开路径。PATH 中存在 pip 只代表能找到该命令。
+  检查项目所用 Python 的 pip 和包版本时，以 Python 页或 `get_python_status` 为准。
 - 环境识别共用 `core/python_env.py`。按解释器入口定位目标，保留虚拟环境的符号链接，避免同一
   基础解释器的不同环境被合并。uv 查询与变更均指定 `--python`，Conda 清单按完整前缀读取。
 - `list_python_packages` 先按规范化包名过滤，再分页。继续查询时保持 `query`，将 `next_offset`

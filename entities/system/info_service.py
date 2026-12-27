@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import platform
 import sys
@@ -9,6 +10,18 @@ from typing import Any, Dict, List
 
 from core.command import get_tool_version, which_tool
 from core.log import log
+from core.shell_env import DEFAULT_SHELL, resolve_shell
+
+
+def execution_shells() -> dict[str, str | None]:
+    """复用命令与交互终端的解释器选择规则，不用宿主的 SHELL 推断工具行为。"""
+    terminal: str | None
+    try:
+        terminal = resolve_shell(interactive=True).name
+    except (FileNotFoundError, ValueError) as exc:
+        log(f"默认交互解释器不可用: {exc}", "DEBUG")
+        terminal = None
+    return {"command_shell": DEFAULT_SHELL, "terminal_shell": terminal}
 
 
 def get_system_info() -> Dict[str, Any]:
@@ -20,12 +33,9 @@ def get_system_info() -> Dict[str, Any]:
         "processor": platform.processor() or platform.machine(),
         "user": os.getenv("USER") or os.getenv("USERNAME") or "未知",
         "home": os.path.expanduser("~"),
+        "shell": os.path.basename(os.environ.get("SHELL") or os.environ.get("COMSPEC", "")),
+        **execution_shells(),
     }
-
-    shell = os.getenv("SHELL", "")
-    if not shell and platform.system() == "Windows":
-        shell = "PowerShell"
-    info["shell"] = os.path.basename(shell) if shell else "未知"
 
     try:
         import psutil
@@ -35,7 +45,7 @@ def get_system_info() -> Dict[str, Any]:
         info["memory_total_gb"] = round(mem.total / (1024 ** 3), 1)
         info["memory_used_gb"] = round(mem.used / (1024 ** 3), 1)
         try:
-            disk = psutil.disk_usage("C:" if platform.system() == "Windows" else "/")
+            disk = psutil.disk_usage(sys.prefix)
             info["disk_total_gb"] = round(disk.total / (1024 ** 3), 1)
             info["disk_used_gb"] = round(disk.used / (1024 ** 3), 1)
         except Exception:
@@ -82,22 +92,28 @@ _DEV_TOOLS = {
 }
 
 
-def get_dev_tools() -> List[Dict[str, Any]]:
-    """检测系统上已安装的开发工具。"""
-    results: List[Dict[str, Any]] = []
-    for name, command in _DEV_TOOLS.items():
-        entry: Dict[str, Any] = {"name": name, "command": command, "installed": False}
-        if command == "bl":
-            entry["install_url"] = "https://bailian.aliyun.com/cli/install.md"
-        try:
-            path = which_tool(command)
-            if path:
-                entry["installed"] = True
-                entry["path"] = path
-                version = get_tool_version(command)
-                if version:
-                    entry["version"] = version.split("\n")[0][:60]
-        except Exception:
-            log("get_dev_tools 异常已忽略", "DEBUG")
-        results.append(entry)
-    return results
+def _probe_tool(name: str, command: str) -> Dict[str, Any]:
+    """存在性按 PATH 判断，版本探测失败不抹去已确认的路径。"""
+    entry: Dict[str, Any] = {"name": name, "command": command, "installed": False}
+    if command == "bl":
+        entry["install_url"] = "https://bailian.aliyun.com/cli/install.md"
+    try:
+        if path := which_tool(command):
+            executable = os.path.abspath(path)
+            entry.update(installed=True, path=executable)
+            if version := get_tool_version(executable):
+                entry["version"] = version
+    except Exception as exc:
+        log(f"工具探测失败 {command}: {exc}", "DEBUG")
+    return entry
+
+
+async def get_dev_tools() -> List[Dict[str, Any]]:
+    """限制每次扫描的并发子进程数，按声明顺序返回本次 PATH 的结果。"""
+    slots = asyncio.Semaphore(4)
+
+    async def probe(name: str, command: str) -> Dict[str, Any]:
+        async with slots:
+            return await asyncio.to_thread(_probe_tool, name, command)
+
+    return await asyncio.gather(*(probe(name, command) for name, command in _DEV_TOOLS.items()))

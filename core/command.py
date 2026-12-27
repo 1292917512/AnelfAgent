@@ -260,35 +260,25 @@ def which_tool(tool: str) -> Optional[str]:
 
 @dual_mode
 def get_tool_version(tool: str, version_args: Optional[List[str]] = None, timeout_sec: int = 3) -> str:
-    """获取工具版本信息
-    
+    """读取工具首行版本。已定位的可执行文件直接执行，避免两次查找指向不同程序。
+
     Args:
-        tool: 工具名称
+        tool: 工具名称或已经定位的绝对路径
         version_args: 版本命令参数，默认为["--version"]
         timeout_sec: 超时时间（秒）
         
     Returns:
         版本信息字符串，失败时返回空字符串
     """
-    log(f"🔍 获取工具版本: {tool}", "DEBUG")
-
-    if not which_tool(tool):
-        log(f"❌ 工具不存在，无法获取版本: {tool}", "WARNING")
+    executable = tool if os.path.isabs(tool) else which_tool(tool)
+    if not executable:
         return ""
 
-    version_args = version_args or ["--version"]
-    use_shell = platform.system() == "Windows"
-    result = run_command([tool] + version_args, timeout_sec, shell=use_shell)
-
-    if result.ok and result.stdout:
-        # 取第一行作为版本信息并限制长度
-        version = result.stdout.split('\n')[0]
-        if len(version) > _VERSION_OUTPUT_MAX_LEN:
-            truncated_version = version[:_VERSION_OUTPUT_MAX_LEN - 3] + "..."
-        else:
-            truncated_version = version
-        log(f"✅ 获取工具版本成功: {tool} -> {truncated_version}", "DEBUG")
-        return truncated_version
-    else:
-        log(f"获取工具版本失败: {tool} - {result.stderr or '无输出'}", "DEBUG")
+    result = run_command([executable, *(version_args or ["--version"])], timeout_sec, shell=False)
+    if not result.ok:
         return ""
+    output = result.stdout.strip() or result.stderr.strip()
+    version = output.splitlines()[0] if output else ""
+    if len(version) > _VERSION_OUTPUT_MAX_LEN:
+        return version[:_VERSION_OUTPUT_MAX_LEN - 3] + "..."
+    return version

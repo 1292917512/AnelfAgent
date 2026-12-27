@@ -10,6 +10,7 @@ import type {
   PythonPackage,
   PythonStatus,
   StartupNode,
+  SystemInfo,
   ThinkingSnapshot,
   RuntimeComponents,
   UiStateReport,
@@ -40,7 +41,7 @@ export const uiApi = {
 // Tags
 
 export const systemApi = {
-  info: () => api.get("/system/info"),
+  info: () => api.get<SystemInfo>("/system/info"),
   python: () => api.get<PythonStatus>("/system/python"),
   pythonPackages: () => api.get<PythonPackage[]>("/system/python/packages"),
   pipMirror: () => api.get<PipMirrorInfo>("/system/python/pip-mirror"),

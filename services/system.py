@@ -1,7 +1,6 @@
 """系统工具服务 -- 系统信息、Python 环境、Git 配置（封装 entities.system）。
 
-entities.system 内部串行起大量 subprocess，均为同步阻塞实现，
-本服务的异步方法一律经 asyncio.to_thread 移出事件循环。
+同步探测经 asyncio.to_thread 移出事件循环，开发工具检测在实体内限制并发。
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ class SystemService:
         system, python, tools = await asyncio.gather(
             asyncio.to_thread(get_system_info),
             asyncio.to_thread(get_python_info),
-            asyncio.to_thread(get_dev_tools),
+            get_dev_tools(),
         )
         return {
             "system": system,

@@ -2,6 +2,29 @@ import AxeBuilder from "@axe-core/playwright";
 import { test, expect, mockApi, openWebChat } from "./fixtures";
 import type { ConfigMetaItem, PipMirrorInfo, RecallTestResult, ToolItem } from "../src/lib/types";
 
+test("system settings separate the host, command and terminal shells and reveal tool paths", async ({ page, isMobile }) => {
+  if (isMobile) await page.setViewportSize({ width: 360, height: 800 });
+  const path = "/opt/a-very-long-versioned-path-for-a-single-installation/bin/pip";
+  await page.route("**/api/system/info", (route) => route.fulfill({ json: {
+    system: { os: "Darwin", os_release: "23", architecture: "64bit", processor: "arm64", user: "tester",
+      home: "/Users/tester", shell: "fish", command_shell: "sh", terminal_shell: "zsh", cpu_logical: 8,
+      cpu_physical: null, disk_used_gb: 50, disk_total_gb: 200 },
+    python: { version: "3.12.1", implementation: "CPython", executable: "/opt/env/bin/python",
+      in_venv: true, venv_path: "/opt/env" },
+    tools: [{ name: "pip", installed: true, version: "pip 25.1", path }],
+  } }));
+  await page.goto("/webui/settings?tab=system");
+  const shells = { "Host shell": "fish", "Command shell": "sh", "Interactive shell": "zsh" };
+  for (const [name, shell] of Object.entries(shells)) {
+    await expect(page.getByText(name, { exact: true }).locator("..").getByText(shell, { exact: true })).toBeVisible();
+  }
+  await expect(page.getByText("8T", { exact: true })).toBeVisible();
+  const tool = page.getByText("pip 25.1", { exact: true }).locator("..");
+  await tool.getByText("Path", { exact: true }).click();
+  await expect(tool.getByText(path, { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 test("Python settings show the active interpreter and search normalized package names", async ({ page, isMobile }) => {
   if (isMobile) await page.setViewportSize({ width: 360, height: 800 });
   const python = "/opt/shared/project with spaces/AnelfAgent/long-environment-directory/bin/python";

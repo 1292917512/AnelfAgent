@@ -3,9 +3,9 @@
 自检策略（模块加载时执行，极低开销）：
 - Git 工具：检测到 git 命令才注册，避免在无 git 环境下污染工具池
 
-模型可见：包名检索与分页回执、安装和卸载的退出码与输出。
-Token 影响：查询参数增加数十 token，按包名查询可省去整页无关包信息。
-缓存影响：分页和包状态只进入工具回执，工具定义不随环境变化。
+模型可见：环境查询给出命令与交互终端各自的默认解释器，包查询支持检索与分页。
+Token 影响：环境回执增加约 20 token，按包名查询可省去整页无关包信息。
+缓存影响：解释器、分页和包状态只进入工具回执，工具定义不随环境变化。
 """
 
 from __future__ import annotations
@@ -14,17 +14,13 @@ import json
 import os
 import platform
 import re
-import shutil
 
-from core.log import log
+from core.command import which_tool
 from entities._sdk import ErrorCause, entity, error_from_exception, get_context_usage, tool, tool_error
+from entities.filesystem import paths, shell_state
+from entities.system.info_service import execution_shells
 
-# 耦合点：读取文件系统实体的沙箱配置需访问其模块级私有成员
-# （entities 内部允许直接 import 模块级私有成员，集中在此声明）
-from entities.filesystem import shell_state as _shell_state
-from entities.filesystem import tools as _fs_tools
-
-_GIT_AVAILABLE = shutil.which("git") is not None
+_GIT_AVAILABLE = which_tool("git") is not None
 
 entity("environment", "环境信息 - 系统信息、工作区路径、Python 环境、Git 配置、日志查询")
 
@@ -39,20 +35,11 @@ def get_workspace_info() -> str:
     执行文件/命令操作前如不确定当前位置，可先调用本工具确认，避免猜测系统路径。
     """
     try:
-        from core.path import workspace_root
-
-        root = os.path.abspath(workspace_root())
-        shell_cwd = root
-        sandbox = True
-        try:
-            _fs_tools._load_config()
-            sandbox = _fs_tools._SANDBOX
-            shell_cwd = _shell_state.get_cwd(root, sandbox=sandbox)
-        except Exception:
-            log("get_workspace_info 异常已忽略", "DEBUG")
+        root = paths.get_workspace_root()
+        sandbox = paths.sandbox_enabled()
         return json.dumps({
             "workspace_root": root,
-            "shell_cwd": shell_cwd,
+            "shell_cwd": shell_state.get_cwd(root, sandbox=sandbox),
             "platform": f"{platform.system().lower()} ({platform.machine()})",
             "sandbox_enabled": sandbox,
         }, ensure_ascii=False)
@@ -62,7 +49,7 @@ def get_workspace_info() -> str:
 
 @tool(name="get_system_info", concurrency_safe=True, group="environment")
 def get_system_info() -> str:
-    """获取当前操作系统的基本信息，包括系统类型、版本、架构、主机名等。"""
+    """获取操作系统、架构、主机名及一次性命令和交互终端的默认解释器。"""
     try:
         info = {
             "system": platform.system(),
@@ -73,6 +60,7 @@ def get_system_info() -> str:
             "hostname": platform.node(),
             "python_version": platform.python_version(),
             "cwd": os.getcwd(),
+            **execution_shells(),
         }
         return json.dumps(info, ensure_ascii=False)
     except Exception as e:

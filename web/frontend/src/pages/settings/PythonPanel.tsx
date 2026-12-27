@@ -5,7 +5,7 @@ import { systemApi } from "@/lib/api";
 import type { PipMirrorInfo } from "@/lib/types";
 import { Card } from "@/components/common/Card";
 import { Input, LoadingBlock } from "@/components/ui";
-import { InfoRow } from "./shared";
+import { InfoRow, PathRow } from "./shared";
 
 function mirrorHost(mirror?: PipMirrorInfo) {
   if (!mirror?.current_mirror) return "—";
@@ -17,7 +17,6 @@ function mirrorHost(mirror?: PipMirrorInfo) {
   }
 }
 
-const pathRow = "md:col-span-2 [&>span:last-child]:whitespace-normal [&>span:last-child]:break-all";
 const packageKey = (name: string) => name.toLowerCase().replace(/[-_.]+/g, "-");
 
 /** Python 环境、解释器与当前环境的包清单。 */
@@ -52,13 +51,13 @@ export function PythonPanel() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <InfoRow label={t("tabs.python")} value={python.python_version} />
             <InfoRow label={t("pythonManager")} value={python.managed_by} />
-            <InfoRow label={t("pythonInterpreter")} value={python.python_path} className={pathRow} />
-            <InfoRow label={t("virtualEnv")} className={pathRow}
+            <PathRow label={t("pythonInterpreter")} value={python.python_path} />
+            <PathRow label={t("virtualEnv")}
               value={python.venv_active ? python.venv_path || t("common:enabled") : t("systemEnv")} />
-            {python.site_packages && <InfoRow label={t("pythonPackagesPath")} value={python.site_packages} className={pathRow} />}
+            {python.site_packages && <PathRow label={t("pythonPackagesPath")} value={python.site_packages} />}
             {status.data?.uv_info && <InfoRow label="uv" value={version(status.data.uv_info.installed, status.data.uv_info.version)} />}
             <InfoRow label="pip" value={version(python.pip_available, python.pip_version)} />
-            {python.pip_available && <InfoRow label={t("pipMirror")} className={pathRow}
+            {python.pip_available && <PathRow label={t("pipMirror")}
               value={mirror?.index_disabled ? t("common:disabled") : mirrorHost(mirror)} />}
             {status.data?.conda_info?.installed && <InfoRow label="Conda" value={status.data.conda_info.version || t("installed")} />}
           </div>

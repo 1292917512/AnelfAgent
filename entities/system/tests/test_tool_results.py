@@ -8,8 +8,44 @@ from unittest.mock import Mock
 import pytest
 
 from core.command import CommandResult
+from core.shell_env import DEFAULT_SHELL, Shell
 from core.tool_results import extract_error_text
-from entities.system import python_service, tools
+from entities.system import info_service, python_service, tools
+
+
+def test_host_shell_does_not_override_command_and_terminal_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHELL", "/usr/bin/fish")
+    choose = Mock(return_value=Shell("zsh", "/bin/zsh"))
+    monkeypatch.setattr(info_service, "resolve_shell", choose)
+    system = info_service.get_system_info()
+    agent = json.loads(tools.get_system_info())
+    assert system["shell"] == "fish"
+    assert system["command_shell"] == agent["command_shell"] == DEFAULT_SHELL
+    assert system["terminal_shell"] == agent["terminal_shell"] == "zsh"
+    choose.assert_called_with(interactive=True)
+    choose.side_effect = FileNotFoundError("zsh")
+    assert json.loads(tools.get_system_info())["terminal_shell"] is None
+
+
+@pytest.mark.asyncio
+async def test_dev_tool_versions_keep_discovery_order_and_partial_results(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    entries = {"Slow": "slow", "Not installed": "missing", "Usable": "ok"}
+    monkeypatch.setattr(info_service, "_DEV_TOOLS", entries)
+    monkeypatch.setattr(info_service, "which_tool", lambda key: None if key == "missing" else str(tmp_path / key))
+
+    def version(path: str) -> str:
+        if path == str(tmp_path / "slow"):
+            raise TimeoutError
+        return "1.2" if path == str(tmp_path / "ok") else ""
+
+    monkeypatch.setattr(info_service, "get_tool_version", version)
+    result = await info_service.get_dev_tools()
+    assert [entry["name"] for entry in result] == list(entries)
+    assert result[0]["installed"] and "version" not in result[0]
+    assert not result[1]["installed"] and "path" not in result[1]
+    assert result[2]["version"] == "1.2" and result[2]["path"] == str(tmp_path / "ok")
 
 
 @pytest.mark.parametrize("action", ["install", "uninstall"])
