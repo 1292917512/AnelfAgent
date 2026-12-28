@@ -8,14 +8,17 @@ from collections.abc import Iterator
 
 from pydantic import ValidationError
 
-_PERMANENT_ERRORS = frozenset({
-    "ValueError", "TypeError", "AuthenticationError", "PermissionDeniedError", "NotFoundError",
+_ACCESS_ERRORS = frozenset({"AuthenticationError", "PermissionDeniedError", "EmbeddingCredentialsError"})
+_CONTEXT_ERRORS = frozenset({"ContextWindowExceededError", "EmbeddingContextWindowTooSmallError"})
+_PERMANENT_ERRORS = _ACCESS_ERRORS | {
+    "ValueError", "TypeError", "EmbeddingEncodingError", "NotFoundError",
     "BadRequestError", "UnprocessableEntityError", "LLMPaymentRequiredError",
     "BudgetExceededError", "ValidationError",
     "IncompleteOutputException", "InstructorRetryException",
-})
+}
 _POLICY_ERRORS = frozenset({"ContentPolicyFilterError", "ContentPolicyViolationError"})
-_SOURCE_ERRORS = _POLICY_ERRORS | {"ContextWindowExceededError"}
+_SOURCE_ERRORS = _POLICY_ERRORS | _CONTEXT_ERRORS
+_EMBEDDING_TIMEOUT = "Embedding request timed out."
 _POLICY_MESSAGE = "模型服务拒绝本次内容抽取，保留原始记录"
 _POLICY_CODE = re.compile(r"""["'](?:code|type)["']\s*:\s*["'](?:cyber_policy|content_policy_violation)["']""")
 
@@ -36,6 +39,16 @@ def _causes(error: BaseException) -> Iterator[BaseException]:
 
 def _error_class(exc: BaseException) -> str:
     cause = getattr(exc, "error_class", None) or type(exc).__name__
+    if cause == "EmbeddingException":
+        # 两种 SDK 引擎都将端点超时包装为 422。跨进程后只能从 SDK 的固定文案恢复类型。
+        message = getattr(exc, "error_message", None) or str(exc)
+        detail = message.partition("EmbeddingException: ")[2] or message
+        if detail.startswith(_EMBEDDING_TIMEOUT):
+            return "TimeoutError"
+        if detail.startswith("Cannot connect to embedding endpoint."):
+            return "ConnectionError"
+        if detail.startswith("Invalid EMBEDDING_ENDPOINT."):
+            return "ValueError"
     if cause in {"BadRequestError", "CogneePipelineError", "CognifyFailedError"}:
         detail = getattr(exc, "error_message", None) or str(exc)
         if issue_reason(detail) == "policy":
@@ -47,13 +60,13 @@ def issue_reason(message: str) -> str:
     """旧队列仅保存包装后的异常文本。对外只提供可行动的分类。"""
     if any(name in message for name in _POLICY_ERRORS) or _POLICY_CODE.search(message):
         return "policy"
-    if "ContextWindowExceededError" in message:
+    if any(name in message for name in _CONTEXT_ERRORS):
         return "context"
-    if "TimeoutError" in message:
+    if "TimeoutError" in message or f"EmbeddingException: {_EMBEDDING_TIMEOUT}" in message:
         return "timeout"
     if "RateLimitError" in message:
         return "rate_limit"
-    if "AuthenticationError" in message or "PermissionDeniedError" in message:
+    if any(name in message for name in _ACCESS_ERRORS):
         return "access"
     return "other"
 
@@ -79,7 +92,9 @@ def retryable(error: BaseException, *, multiple_sources: bool = False) -> bool:
             return False
         status = getattr(current, "status_code", None)
         # Cognee 的流水线包装统一使用 422；重试依据应是它携带的根因。
-        pipeline_wrapper = error_type in {"PipelineRunFailedError", "CognifyFailedError"}
+        pipeline_wrapper = error_type in {"PipelineRunFailedError", "CognifyFailedError"} or (
+            error_type == "EmbeddingException" and status == 422
+        )
         if not pipeline_wrapper and isinstance(status, int) and 400 <= status < 500 and status not in {408, 409, 429}:
             return False
     return True

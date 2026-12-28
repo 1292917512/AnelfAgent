@@ -1240,6 +1240,29 @@ async def test_failed_ingestion_then_source_change_leaves_no_orphan(coordinator,
     assert "随后更新版本" in next(iter(coordinator.client.documents["anelf_global"].values()))["text"]
 
 
+async def test_embedding_timeout_preserves_sources_then_retries_in_smaller_groups(
+    coordinator: CogneeCoordinator, store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognee.infrastructure.databases.exceptions.exceptions import EmbeddingException
+
+    ids = [await store.add(MemoryEntry(content=f"样本 {i}", memory_type=MemoryType.SEMANTIC)) for i in range(7)]
+    timeout = EmbeddingException("Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity.")
+    cognify = AsyncMock(side_effect=[timeout, None, None])
+    monkeypatch.setattr(coordinator.client, "cognify", cognify)
+    await coordinator._process_batch(await store.claim_cognee_sync_batch(20))
+    assert (await store.get_cognee_sync_status())["pending"] == len(ids)
+    for mid in ids:
+        assert await store.get(mid) and not await store.get_cognee_mapping(mid)
+    retry_ns = time.time_ns() + 10_000_000_000
+    monkeypatch.setattr("agent.memory.store.cognee_queue.time.time_ns", lambda: retry_ns)
+    await coordinator._process_batch(await store.claim_cognee_sync_batch(20))
+    assert cognify.await_count == 3
+    status = await store.get_cognee_sync_status()
+    assert status["pending"] == status["failed"] == 0
+    for mid in ids:
+        assert await store.get_cognee_mapping(mid)
+
+
 @pytest.mark.parametrize("failure", ["cognify", "verify", "publish"])
 @pytest.mark.parametrize("bounded", [False, True])
 async def test_retry_groups_keep_healthy_commits_across_failure_and_restart(coordinator, store, monkeypatch, failure, bounded):

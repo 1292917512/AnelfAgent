@@ -2472,6 +2472,36 @@ def test_source_error_survives_pipeline_wrappers_and_worker_transport():
     assert not retryable(CogneePipelineError("worker", "BadRequestError", "unknown parameter"), multiple_sources=True)
 
 
+def test_embedding_error_classification_survives_sdk_pipeline_and_worker() -> None:
+    from cognee.infrastructure.databases.exceptions.exceptions import (
+        EmbeddingContextWindowTooSmallError,
+        EmbeddingCredentialsError,
+        EmbeddingEncodingError,
+        EmbeddingException,
+    )
+    from cognee.modules.pipelines.exceptions import CognifyFailedError
+
+    from agent.memory.cognee.errors import error_details, error_text, issue_reason, retryable
+    from agent.memory.cognee.types import CogneePipelineError
+
+    for raw, reason, retry in (
+        (EmbeddingException("Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."), "timeout", True),
+        (EmbeddingException("Cannot connect to embedding endpoint. Check EMBEDDING_ENDPOINT."), "other", True),
+        (EmbeddingException("Invalid EMBEDDING_ENDPOINT. Please set a valid URL."), "other", False),
+        (EmbeddingCredentialsError("denied"), "access", False),
+        (EmbeddingEncodingError("unsupported"), "other", False),
+        (EmbeddingContextWindowTooSmallError(), "context", False),
+    ):
+        pipeline = CognifyFailedError(error_class=type(raw).__name__, error_message=str(raw))
+        worker = CogneePipelineError("worker", *error_details(pipeline))
+        legacy = CogneePipelineError("worker", type(raw).__name__, str(raw))
+        for exc in (raw, pipeline, worker, legacy):
+            assert issue_reason(error_text(exc)) == reason
+            assert retryable(exc) is retry
+            assert retryable(exc, multiple_sources=True) is (retry or reason == "context")
+    assert not retryable(EmbeddingException("provider declined input", status_code=400))
+
+
 def test_retry_policy_rejects_permanent_nested_failures():
     from agent.memory.cognee.errors import retryable
 
