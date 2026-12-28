@@ -8,8 +8,8 @@
   Level 1: 实体目录（分组名、描述、工具数及工具自选的功能短句）
   Level 2: 查看具体分组的方法列表
 
-模型可见：协作停止沿用中断回执，同步工具退出前不进入下一轮，收尾结果保留在工具链中。
-Token：不新增模型调用；停止时复用已执行工具的真实结果。
+模型可见：参数错误按工具签名提示有效参数和超时字段。协作停止保留收尾结果。
+Token：仅参数错误时增加短提示，停止时复用已执行工具的真实结果。
 缓存：不改变工具 schema 或稳定前缀。
 """
 from __future__ import annotations
@@ -396,6 +396,24 @@ def _resolve_inner_timeout(entity: EntityMetadata, kwargs: Dict[str, Any]) -> fl
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0.0
     return float(value)
+
+
+def _resolve_tool_timeout(
+    entity: EntityMetadata, kwargs: Dict[str, Any], requested: object, default: float,
+) -> float:
+    """调用方指定的预算优先于工具声明和全局默认，同时给自管超时的工具留出收尾时间。"""
+    inner = _resolve_inner_timeout(entity, kwargs)
+    if not math.isfinite(inner):
+        raise ValueError("timeout 必须为有限数值（秒）")
+    if requested is None:
+        declared = entity.meta.get("timeout")
+        budget = default if declared is None else float(declared)
+    elif (isinstance(requested, (int, float)) and not isinstance(requested, bool)
+          and math.isfinite(requested) and requested > 0):
+        budget = float(requested)
+    else:
+        raise ValueError("_timeout 必须为有限正数（秒）")
+    return max(budget, inner + _INNER_TIMEOUT_MARGIN) if inner > 0 else budget
 
 
 # ======================================================================
@@ -1258,17 +1276,18 @@ class EntityRegistry:
                               hint="请按工具 schema 声明的类型传参后重试")
         if not _func_accepts_var_kwargs(entity.func):
             declared = {p.name for p in params}
-            unknown = sorted(kwargs.keys() - declared - {"_timeout"})
+            declared.add("_timeout")
+            unknown = sorted(kwargs.keys() - declared)
             if unknown:
                 log(f"工具参数拦截: {name} 收到未知参数 {unknown}", "WARNING", tag="实体")
+                hint = "工具尚未执行，请按 valid_params 修正参数名。"
+                if "timeout" in unknown:
+                    hint += "如需指定本次工具调用的超时，请使用 _timeout（秒）。"
                 return tool_error(f"参数错误: 工具 {name} 不接受参数 {unknown}",
                                   cause=ErrorCause.PARAM, retryable=False, code="TOOL_ARGUMENTS_INVALID",
-                                  valid_params=sorted(declared),
-                                  hint="请仅使用 valid_params 列出的参数名修正后重试")
+                                  valid_params=sorted(declared), hint=hint)
 
-        # 优先级: AI 传入 > 装饰器定义 > 全局默认
         ai_timeout = kwargs.pop("_timeout", None)
-        meta_timeout = entity.meta.get("timeout") if entity.meta else None
 
         try:
             signature = inspect.signature(entity.func)
@@ -1282,22 +1301,11 @@ class EntityRegistry:
                                   retryable=False, code="TOOL_ARGUMENTS_INVALID",
                                   hint="按工具 schema 补齐必填参数并检查参数名")
 
-        if ai_timeout is not None and (isinstance(ai_timeout, bool) or not isinstance(ai_timeout, (int, float))
-                                       or not math.isfinite(ai_timeout) or ai_timeout <= 0):
-            return tool_error("_timeout 必须为有限正数（秒）", cause=ErrorCause.PARAM,
-                              retryable=False, code="TOOL_ARGUMENTS_INVALID")
-        if ai_timeout is not None:
-            tool_timeout = float(ai_timeout)
-        elif meta_timeout is not None:
-            tool_timeout = float(meta_timeout)
-        else:
-            tool_timeout = timeout
-
-        # 工具自带 timeout 形参时，以其生效值 + 收尾余量为兜底下限：
-        # 超时的判定与终止交由工具自身的超时管理，决定权在 AI 传参
-        inner_timeout = _resolve_inner_timeout(entity, kwargs)
-        if inner_timeout > 0:
-            tool_timeout = max(tool_timeout, inner_timeout + _INNER_TIMEOUT_MARGIN)
+        try:
+            tool_timeout = _resolve_tool_timeout(entity, kwargs, ai_timeout, timeout)
+        except (OverflowError, ValueError) as exc:
+            message = "超时秒数超出有效范围" if isinstance(exc, OverflowError) else str(exc)
+            return tool_error(message, cause=ErrorCause.PARAM, retryable=False, code="TOOL_ARGUMENTS_INVALID")
 
         # 声明 timeout=0 的工具自行管理动态请求预算；显式 _timeout 仍保持最高优先级。
         deadline = asyncio.timeout(tool_timeout if tool_timeout else None)

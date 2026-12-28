@@ -25,7 +25,10 @@ def execution(monkeypatch: pytest.MonkeyPatch) -> Iterator[AsyncMock]:
     EntityRegistry.unregister("execution_probe")
 
 
-@pytest.mark.parametrize("arguments", ['[]', 'null', '"text"', '{}', '{"value":1,"_timeout":true}', '{"value":1,"_timeout":NaN}'])
+@pytest.mark.parametrize("arguments", [
+    '[]', 'null', '"text"', '{}', '{"value":1,"_timeout":true}', '{"value":1,"_timeout":NaN}',
+    json.dumps({"value": 1, "_timeout": 10**400}),
+])
 async def test_invalid_arguments_fail_before_invocation(execution: AsyncMock, arguments: str) -> None:
     invoked = False
 

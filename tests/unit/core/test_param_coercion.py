@@ -172,10 +172,14 @@ class TestExecuteToolUnknownParams:
         )
         payload = json.loads(result)
         assert "error" in payload
-        assert payload["valid_params"] == ["target_id"]
+        schema = EntityRegistry.get_tool_schema_by_names(["strict_echo"])[0]["function"]["parameters"]
+        assert payload["valid_params"] == sorted(schema["properties"]) == ["_timeout", "target_id"]
         assert "chat_id" in payload["error"] and "channel" in payload["error"]
 
     async def test_timeout_param_not_treated_as_unknown(self, strict_tool: None) -> None:
+        invalid = json.loads(await EntityRegistry.execute_tool("strict_echo", '{"target_id":"1","timeout":5}'))
+        assert invalid["code"] == "TOOL_ARGUMENTS_INVALID" and "_timeout" in invalid["hint"]
+        assert not invalid["retryable"] and "timeout" not in invalid["valid_params"]
         result = await EntityRegistry.execute_tool(
             "strict_echo", '{"target_id": "1", "_timeout": 5}',
         )

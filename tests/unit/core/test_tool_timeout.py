@@ -98,6 +98,11 @@ class TestInnerTimeoutExtendsBudget:
         result = await EntityRegistry.execute_tool("timeout_probe", "{}")
         assert json.loads(result).get("ok") is True
 
+    async def test_inner_timeout_out_of_range_is_a_parameter_error(self, slow_tool: None) -> None:
+        result = await EntityRegistry.execute_tool("timeout_probe", json.dumps({"timeout": 10**400}))
+        failure = json.loads(result)
+        assert failure["cause"] == "param" and failure["code"] == "TOOL_ARGUMENTS_INVALID"
+
     async def test_ai_passed_timeout_extends_budget(self, slow_tool: None) -> None:
         result = await EntityRegistry.execute_tool("timeout_probe", '{"timeout": 10}')
         assert json.loads(result).get("ok") is True
