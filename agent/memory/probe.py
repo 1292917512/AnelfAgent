@@ -397,18 +397,17 @@ class DeepProbeHub:
         if not self._is_current(state, revision):
             return
         await self._stage("本地图谱关系检索")
-        local = asyncio.create_task(self._collect_relations(state, plan, store))
         remote = asyncio.create_task(self._collect_cognee(state, plan, store, revision=revision))
         try:
-            relations = await local
+            # 读取返回后直接发布，避免预算在子任务完成与父任务恢复之间到期。
+            relations = await self._collect_relations(state, plan, store)
             self._publish(state, revision, relations)
             if self._is_current(state, revision):
                 await remote
         finally:
-            for task in (local, remote):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(local, remote, return_exceptions=True)
+            if not remote.done():
+                remote.cancel()
+            await asyncio.gather(remote, return_exceptions=True)
 
     @staticmethod
     async def _memory_deltas(results: Iterable["MemorySearchResult"], store: "MemoryStore",

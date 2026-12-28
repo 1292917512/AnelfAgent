@@ -109,8 +109,13 @@ async def test_initial_budget_keeps_completed_facts_and_closes_slow_reads(monkey
     state = hub.begin_reply("user_qq:1")
     entered, closed = asyncio.Event(), asyncio.Event()
 
+    budget = asyncio.timeout(5)
+    monkeypatch.setattr(asyncio, "timeout", lambda _: budget)
+
     async def local(*args):
         await entered.wait()
+        # 在下一次调度时触发真实超时，固定读取完成与预算截止的顺序。
+        budget.reschedule(asyncio.get_running_loop().time())
         return [RecallDelta("相关关系", "已返回的事实", "mem:ready", "已返回的事实")]
 
     async def remote(*args, **kwargs):
@@ -122,8 +127,8 @@ async def test_initial_budget_keeps_completed_facts_and_closes_slow_reads(monkey
 
     monkeypatch.setattr(hub, "_collect_relations", local)
     monkeypatch.setattr(hub, "_collect_cognee", remote)
-    await hub.collect(scope=state.scope, plan=RetrievalPlan(node_keys=["user:qq:1"]), store=None, timeout=0.03)
-    assert closed.is_set() and state.task.done()
+    await hub.collect(scope=state.scope, plan=RetrievalPlan(node_keys=["user:qq:1"]), store=None, timeout=5)
+    assert budget.expired() and closed.is_set() and state.task.done()
     snapshot = hub.current_render(state.scope)
     assert "已返回的事实" in snapshot
     await asyncio.sleep(0)

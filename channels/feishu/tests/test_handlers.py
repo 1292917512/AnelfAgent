@@ -303,7 +303,8 @@ async def test_only_verified_parent_sender_can_address_bot() -> None:
     resp = SimpleNamespace(success=lambda: True, data=SimpleNamespace(items=[parent]))
     client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=SimpleNamespace(get=lambda req: resp))))
     for room in ("oc_chat1", "other"):
-        [msg] = await _dispatch(_make_event(f"om_{time.time_ns()}", chat_id=room, parent_id="om_parent"), client=client)
+        event = _make_event(f"om_{room}_{time.time_ns()}", chat_id=room, parent_id="om_parent")
+        [msg] = await _dispatch(event, client=client)
         if room == "oc_chat1":
             assert msg.addressed_by == "reply" and msg.is_to_me and msg.trigger_mind and msg.reply_content == "哪一天？"
         else:
