@@ -3,10 +3,15 @@
 CapturedFrame 是视觉源组件的取帧契约；grid dHash 是内容级变化判定的
 统一算法（对亮度/对比度漂移稳健，分块隔离局部活动区与光标闪烁）。
 具体捕获后端（mss 截屏等）以组件形式实现并注册为视觉源。
+
+模型看到：组件声明场次时，在帧旁显示场次与采集时间，避免把不同时间的素材视为同步。
+Token：仅有场次的帧增加约 25 个 token，不增加取帧。
+缓存：随工具结果与动态画面返回，不改稳定前缀。
 """
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -39,6 +44,21 @@ class CapturedFrame:
     file_stamp: tuple[int, int] | None = None
     temporary_file: StreamFrameFile | None = field(default=None, repr=False, compare=False)
     """仅 SDK 直播帧持有。重复采样、预览和后台读取共享同一份临时文件。"""
+
+    stream_session: str = ""
+    read_started_at: float | None = None
+
+    @property
+    def stream_note(self) -> str:
+        """主动采集给出本地取帧区间，推送帧只知道组件提供的时点。"""
+        if not self.stream_session:
+            return ""
+        end = time.strftime("%H:%M:%S", time.localtime(self.captured_at))
+        if self.read_started_at is not None:
+            start = time.strftime("%H:%M:%S", time.localtime(self.read_started_at))
+            if start != end:
+                end = f"{start}–{end}"
+        return f" 场次={self.stream_session} 采集={end}"
 
     @staticmethod
     def stamp(path: Path) -> tuple[int, int] | None:

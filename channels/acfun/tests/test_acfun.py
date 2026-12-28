@@ -50,6 +50,7 @@ def _make_channel(client: FakeClient, **cfg_overrides: Any) -> SimpleNamespace:
         "message_max_length": 1000,
         "live_danmaku_cooldown_seconds": 5,
         "poll_interval_seconds": 60,
+        "poll_max_pages": 5,
         "notify_like": True,
         "notify_gift": True,
         "notify_system": True,
@@ -846,7 +847,8 @@ class TestNotificationParsing:
 
     def test_empty_page_and_missing_tail(self):
         assert self._client('<div class="empty">暂无通知</div>').get_notifications("reply") == []
-        assert self._client("<div id='listview'></div>", tail=False).get_notifications("reply") == []
+        with pytest.raises(ValueError, match="响应不完整"):
+            self._client("<div id='listview'></div>", tail=False).get_notifications("reply")
 
     def test_unknown_kind(self):
         assert self._client("").get_notifications("mystery") == []
@@ -948,3 +950,64 @@ class TestLikeNoiseReduction:
         await poller._poll_once()
         assert len(channel.messages) == 1
         assert channel.messages[0].trigger_mind is True
+
+
+@pytest.mark.parametrize("failure", ["none", "page", "delivery"])
+async def test_paginated_backlog_recovers_in_order_across_restart(data_dir, failure):
+    pages = {1: ["0", "old"]}
+    client = FakeClient()
+    channel = PollerChannel(client)
+    calls = []
+
+    def notifications(kind, page):
+        if kind != "reply":
+            return []
+        calls.append(page)
+        if page == 2 and failure == "page":
+            raise OSError("读取第二页失败")
+        return [_reply_item(ncid=i, content=f"通知{i}") for i in pages.get(page, [])]
+
+    async def deliver(message):
+        if failure == "delivery" and "通知2" in message.content:
+            raise OSError("派发第二条失败")
+        channel.messages.append(message)
+
+    client.get_notifications = notifications
+    channel.on_message = deliver
+    poller = NotificationPoller(channel)
+    await poller._poll_once()
+    pages.update({1: ["5", "4", "3"], 2: ["3", "2", "1"], 3: ["0", "old", "older"]})
+    await poller._poll_once()
+    if failure != "none":
+        assert "reply" in poller.last_error
+        assert len(channel.messages) == (1 if failure == "delivery" else 0)
+        failure = "none"
+    poller = NotificationPoller(channel)
+    poller._cursors.load()
+    await poller._poll_once()
+    await poller._poll_once()
+    assert calls[-1] == 1 and not poller.last_error
+    assert [m.reply_to_id for m in channel.messages] == list("12345")
+
+
+@pytest.mark.parametrize("pages", [{1: ["5", "4"], 2: ["3", "2"]}, {1: ["5", "4"], 2: ["5", "4"]}])
+async def test_poller_reports_gap_and_stops_at_bounded_pages(data_dir, pages):
+    client = FakeClient()
+    channel = PollerChannel(client, poll_max_pages=2)
+    poller = NotificationPoller(channel)
+    client.notifications["reply"] = [_reply_item(ncid="0")]
+    await poller._poll_once()
+    calls = []
+
+    def notifications(kind, page):
+        if kind != "reply":
+            return []
+        calls.append(page)
+        return [_reply_item(ncid=i) for i in pages[page]]
+
+    client.get_notifications = notifications
+    await poller._poll_once()
+    assert "缺口" in poller.last_error and calls == [1, 2]
+    assert [m.reply_to_id for m in channel.messages] == sorted(set(pages[1] + pages[2]))
+    await poller._poll_once()
+    assert not poller.last_error and poller.last_gap_at["reply"] > 0

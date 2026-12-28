@@ -189,7 +189,7 @@ class AcfunClient:
             return None
 
     def get_notifications(self, kind: str, page: int = 1) -> List[Dict[str, Any]]:
-        """拉取一页通知（逐项容错解析；空页/缺尾标按空列表，坏条目跳过）。"""
+        """拉取一页通知。空分类可播种，响应不完整或整页不可解析时不推进游标。"""
         import json as _json
         import re as _re
 
@@ -207,13 +207,14 @@ class AcfunClient:
             "pageNum": page,
             "t": str(time.time_ns())[:13],
         })
-        if not req.text.endswith("/*<!-- fetch-stream -->*/"):
-            return []  # 无尾标 = 空页/未授权页
+        tail = "/*<!-- fetch-stream -->*/"
+        text = req.text.rstrip()
+        if not text.endswith(tail):
+            raise ValueError("通知页响应不完整，请检查登录状态")
         try:
-            page_obj = Bs(_json.loads(req.text[:-25]).get("html", ""), "lxml")
+            page_obj = Bs(_json.loads(text.removesuffix(tail))["html"], "lxml")
         except Exception as exc:
-            log(f"AcFun: 通知页 HTML 载荷解析失败 kind={kind}: {exc}", "DEBUG", tag="通道")
-            return []
+            raise ValueError("通知页载荷不可解析") from exc
         if page_obj.select_one("#listview") is None:
             return []  # 真正的空分类页
         items: List[Dict[str, Any]] = []
@@ -227,6 +228,8 @@ class AcfunClient:
                 skipped += 1
             else:
                 items.append(parsed)
+        if skipped and not items:
+            raise ValueError("通知整页条目不可解析")
         if skipped:
             log(f"AcFun: 通知页 {skipped} 条坏条目已跳过 kind={kind}", "DEBUG", tag="通道")
         return items

@@ -11,7 +11,7 @@ like/gift/system 按频道配置决定记录或触发。
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 from acfunsdk.exceptions import NotInCar
 
@@ -29,6 +29,7 @@ class NotificationPoller(BaseNotificationPoller):
 
     def __init__(self, channel: "AcfunChannel") -> None:
         super().__init__(channel, channel_name="AcFun", cursor_path=poll_state_path())
+        self.last_gap_at: dict[str, float] = {}
 
     async def _handle_loop_error(self, exc: Exception, interval: int) -> Optional[str]:
         if isinstance(exc, NotInCar):
@@ -51,60 +52,71 @@ class NotificationPoller(BaseNotificationPoller):
             kinds.extend(["notice", "system"])
         return kinds
 
-    async def _poll_once(self) -> None:
+    async def _read_pending(self, kind: str) -> tuple[dict[str, dict[str, Any]], str]:
+        """从最新页回溯到最近的已知键。网络异常不提交半批，重复页和页数上限报告缺口。"""
         client = self._channel.client
-        if not client.is_logined:
-            raise NotInCar()
+        pending: dict[str, dict[str, Any]] = {}
+        for page in range(1, self._channel.config.poll_max_pages + 1):
+            items = await client.run(client.get_notifications, kind, page)
+            if not self._cursors.is_seeded(kind):
+                self._cursors.collect_pending(kind, [dedup_key(kind, item) for item in items])
+                return {}, ""
+            if not items:
+                gap = bool(pending) and self._cursors.has_history(kind)
+                return pending, "未找到上次通知" if gap else ""
+            before = len(pending)
+            for item in items:
+                key = dedup_key(kind, item)
+                if self._cursors.is_seen(kind, key):
+                    return pending, ""
+                pending.setdefault(key, item)
+            if len(pending) == before:
+                return pending, "平台重复返回同一页"
+        return pending, "达到补页上限"
+
+    async def _deliver(self, kind: str, key: str, item: dict[str, Any]) -> None:
         cfg = self._channel.config
+        if not self._whitelist_allows(item.get("uid")):
+            return
+        if kind == "like" and not cfg.like_trigger_mind:
+            self.like_count += 1
+            return
+        message = notification_to_message(
+            kind, item, like_trigger_mind=cfg.like_trigger_mind, gift_trigger_mind=cfg.gift_trigger_mind,
+        )
+        if message is not None:
+            # 通知自身用稳定事件键判重，平台评论 ID 仍只作 reply_to_id。
+            message.message_id = key
+            await self._channel.on_message(message)
+            self.dispatch_count += 1
+
+    async def _poll_once(self) -> None:
+        if not self._channel.client.is_logined:
+            raise NotInCar()
         kinds = self._enabled_kinds()
-        kind_failures = 0
-        for kind in kinds:
-            # 逐类别故障隔离：单一类别解析/网络失败不阻塞其他类别，
-            # 仅当全部类别失败（多为断网）才按整轮失败进入退避
-            try:
-                items = await client.run(client.get_notifications, kind, 1)
-            except NotInCar:
-                raise
-            except Exception as exc:
-                kind_failures += 1
-                self.last_error = f"{kind}: {exc}"
-                log(f"AcFun: 通知拉取失败 kind={kind}: {exc}", "WARNING", tag="通道")
-                continue
-            keys = [dedup_key(kind, item) for item in items]
-            pending_keys = self._cursors.collect_pending(kind, keys)
-            if pending_keys is None:
-                log(f"AcFun: 通知游标已播种 kind={kind}（{len(keys)} 条历史不派发）", "DEBUG", tag="通道")
-                continue
-            by_key = dict(zip(keys, items, strict=False))
-            for key in pending_keys:
-                # 逐条隔离 + 成功才标记已见：单条派发失败不阻塞其余条目，
-                # 失败条目保持未见、下轮重派（at-least-once）
-                item = by_key[key]
+        errors: list[str] = []
+        failed = 0
+        try:
+            for kind in kinds:
                 try:
-                    if not self._whitelist_allows(item.get("uid")):
+                    pending, gap = await self._read_pending(kind)
+                    if gap:
+                        self.last_gap_at[kind] = time.time()
+                        errors.append(f"{kind}: 通知可能有缺口（{gap}）")
+                        log(f"AcFun: {errors[-1]}", "WARNING", tag="通道")
+                    # 先旧后新。失败时停在同一类别的上一条，下一轮可跨页追溯到它。
+                    for key in reversed(pending):
+                        await self._deliver(kind, key, pending[key])
                         self._cursors.mark(kind, key)
-                        continue
-                    # 点赞通知降噪：未开启触发时仅计数，不写入会话历史
-                    if kind == "like" and not cfg.like_trigger_mind:
-                        self.like_count += 1
-                        self._cursors.mark(kind, key)
-                        continue
-                    message = notification_to_message(
-                        kind, item,
-                        like_trigger_mind=cfg.like_trigger_mind,
-                        gift_trigger_mind=cfg.gift_trigger_mind,
-                    )
-                    if message is None:
-                        self._cursors.mark(kind, key)
-                        continue
-                    await self._channel.on_message(message)
-                    self._cursors.mark(kind, key)
-                    self.dispatch_count += 1
+                except NotInCar:
+                    raise
                 except Exception as exc:
-                    log(f"AcFun: 通知派发失败（下轮重派）kind={kind}: {exc}", "WARNING", tag="通道")
-        if kind_failures and kind_failures == len(kinds):
+                    failed += 1
+                    errors.append(f"{kind}: {exc}")
+                    log(f"AcFun: 通知拉取或派发失败 {errors[-1]}", "WARNING", tag="通道")
+        finally:
+            self._cursors.save()
+        self.last_error = "；".join(errors)
+        if failed and failed == len(kinds):
             raise RuntimeError(f"全部通知类别拉取失败: {self.last_error}")
-        self._cursors.save()
         self.last_poll_at = time.time()
-        if not kind_failures:
-            self.last_error = ""

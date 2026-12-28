@@ -274,6 +274,8 @@ class AcfunChannel(AcfunToolsMixin, LiveHotReloadMixin, BaseChannel[AcfunConfig]
             info["detail"] = f"已登录 {self.client.username}(uid={self.client.uid})，通知轮询中"
         else:
             info["detail"] = "未登录（请在频道页完成账号登录）"
+        if self.poller.last_gap_at:
+            info["notification_gaps"] = self.poller.last_gap_at.copy()
         if self.poller.last_error:
             info["detail"] += f"；轮询异常: {self.poller.last_error}"
         info["target_syntax"] = "comment:{rtype}:{rid} | live:{uid}"

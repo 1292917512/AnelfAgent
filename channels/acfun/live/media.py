@@ -1,6 +1,6 @@
 """单场直播的按需观察与听取。连接持有房间，房间持有采样任务。
 
-模型看到：直播状态给出统一视觉源名称，听取工具返回所选短片段的文本与时长。
+模型看到：直播状态给出统一视觉源名称，听取工具返回短片段文本、场次和实际采集区间。
 Token：每房间增加一个源名，实际观察沿用视觉预算，听取最多返回 500 字。
 缓存：仅进入动态状态和工具结果，不修改稳定前缀，不触发独立对话。
 """
@@ -15,6 +15,7 @@ from typing import Any, TypeVar
 from agent.channel import ProviderUnavailable, open_vision_stream, transcribe_pcm
 from core.log import log
 
+from .entry import broadcast_key
 from .stream import MAX_SECONDS, SAMPLE_RATE, Playback, PlaybackExpired, SampleError, sample
 
 _T = TypeVar("_T")
@@ -32,22 +33,28 @@ class LiveMedia:
         self._refresh_lock = asyncio.Lock()
         self._jobs: dict[str, asyncio.Task[Any]] = {}
         self._closed = False
-        self._last_frame = 0.0
-        self._last_listen = 0.0
+        self._listen_window: tuple[float, float] | None = None
         self._errors: dict[str, str] = {}
-        self.stream = open_vision_stream(f"room-{uid}", display_name=f"AcFun 直播 {uid}", read=self._frame)
+        self.session = broadcast_key(live_id)
+        self.stream = open_vision_stream(f"room-{uid}", display_name=f"AcFun 直播 {uid}", read=self._frame,
+                                         stream_session=self.session)
 
     def snapshot(self) -> dict[str, Any]:
         """只提供来源、启停和最近采样诊断，不暴露地址、音频和转写。"""
-        now = time.monotonic()
+        now = time.time()
         revision = self.stream.revision
+        frame = self.stream.capture_window
+        listen = self._listen_window
         return {
             "source": self.stream.key,
             "enabled": self.stream.enabled,
             "watching": self.stream.watching,
             "revision": revision,
-            "frame_age": now - self._last_frame if self._last_frame and revision is not None else None,
-            "listen_age": now - self._last_listen if self._last_listen else None,
+            "stream_session": self.session,
+            "frame_window": frame,
+            "listen_window": listen,
+            "frame_age": max(0, now - frame[1]) if frame else None,
+            "listen_age": max(0, now - listen[1]) if listen else None,
             "errors": self._errors.copy(),
         }
 
@@ -106,9 +113,7 @@ class LiveMedia:
             raise SampleError("已停止观察该直播间")
 
     async def _frame(self) -> bytes:
-        result = await self._run("frame", self._capture)
-        self._last_frame = time.monotonic()
-        return result
+        return await self._run("frame", self._capture)
 
     async def listen(self, seconds: int) -> dict[str, Any]:
         """仅按请求采样，音频走统一 ASR，既不入库也不驱动通话会话。"""
@@ -116,7 +121,9 @@ class LiveMedia:
             raise ValueError(f"听取时长须为 1 到 {MAX_SECONDS} 秒")
 
         async def transcribe() -> dict[str, Any]:
+            start = time.time()
             pcm = await self._capture(seconds)
+            end = max(start, time.time())
             self._require_open()
             try:
                 async with asyncio.timeout(30):
@@ -128,10 +135,17 @@ class LiveMedia:
             except Exception:
                 raise SampleError("直播语音识别失败，请检查 ASR 服务") from None
             return {
+                "stream_session": self.session, "listen_window": (start, end),
                 "uid": self.uid, "seconds": round(len(pcm) / (2 * SAMPLE_RATE), 2),
                 "speech": bool(text), "transcript": text[:500], "truncated": len(text) > 500,
             }
 
         result = await self._run("listen", transcribe)
-        self._last_listen = time.monotonic()
+        self._listen_window = result["listen_window"]
+        if frame := self.stream.capture_window:
+            result["frame_window"] = frame
+            start, end = self._listen_window
+            frame_end = frame[1]
+            if not start <= frame_end <= end:
+                result["alignment"] = "最近画面采集时间在本次听取区间外，不能认定音画同步"
         return result

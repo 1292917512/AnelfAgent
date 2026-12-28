@@ -36,6 +36,11 @@ def _frame_result(frame: VisionFrame, note: str, changed: bool, *, age: int | No
         location["image_size"] = [frame.width, frame.height]
     if age is not None:
         location["captured_age_s"] = age
+    if frame.capture and frame.capture.stream_session:
+        note += frame.capture.stream_note
+        location.update(stream_session=frame.capture.stream_session, captured_at=frame.captured_at)
+        if frame.capture.read_started_at is not None:
+            location["read_started_at"] = frame.capture.read_started_at
     screen = frame.screen_capture
     if frame.frame_ref and screen is not None:
         location.update(frame_ref=frame.frame_ref, monitor=screen.monitor,

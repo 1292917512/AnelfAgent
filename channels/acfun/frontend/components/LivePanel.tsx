@@ -53,6 +53,9 @@ function RoomCard({ room }: { room: AcfunLiveRoom }) {
           {room.title || `live:${room.uid}`}
         </span>
         {room.user_name && <span className="text-[11px] text-muted">@{room.user_name}</span>}
+        {room.stream_session && (
+          <span className="text-[10px] text-muted font-mono">{t("live.session", { id: room.stream_session })}</span>
+        )}
         {room.state === "connected" && room.uptime > 0 && (
           <span className="text-[10px] text-muted font-mono ml-auto">
             {t("live.uptime")} {formatUptime(room.uptime)}
@@ -69,7 +72,12 @@ function RoomCard({ room }: { room: AcfunLiveRoom }) {
           <span className="flex items-center gap-1"><Eye size={11} /> {room.watching || "-"}</span>
           <span className="flex items-center gap-1"><ThumbsUp size={11} /> {room.likes || "-"}</span>
           <span className="flex items-center gap-1"><Citrus size={11} /> {room.banana || "-"}</span>
-          <span className="ml-auto">{t("live.danmaku5m", { count: room.danmaku_recent })}</span>
+          <span className="ml-auto">
+            {t("live.danmaku5m", { count: room.danmaku_recent })}
+            {room.danmaku_retained !== undefined && room.danmaku_recent > 0 && (
+              <> · {t("live.samples", { retained: room.danmaku_retained, shown: room.recent_danmaku.length })}</>
+            )}
+          </span>
         </div>
       )}
 
@@ -81,6 +89,7 @@ function RoomCard({ room }: { room: AcfunLiveRoom }) {
         <div className="space-y-0.5 max-h-[140px] overflow-y-auto">
           {room.recent_danmaku.map((d, i) => (
             <p key={i} className="text-[11px] text-foreground/80 truncate">
+              {d.ts && <time className="text-muted tabular-nums">{new Date(d.ts * 1000).toLocaleTimeString()} </time>}
               <span className="text-muted">[{d.name || d.uid}]</span> {d.text}
             </p>
           ))}

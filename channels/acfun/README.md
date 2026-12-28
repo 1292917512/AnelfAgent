@@ -21,6 +21,15 @@ Anelf 也可以通过 `acfun_live_mode` 和 `acfun_live_watch` 管理观察列�
 直播画面和转写不单独唤醒会话。点名弹幕、礼物等是否唤醒沿用频道各自的配置。
 关闭频道状态注入只影响直播文字摘要，画面注入由统一视觉设置管理，听取是独立的显式工具调用。
 
+直播间以平台事件时间统计最近五分钟收到的观众弹幕，保留的正文样本量由
+`live_recent_window` 控制，面板和当前房间最多展示其中八条。其他会话只看到简短概况，
+Anelf 可按需要用 `acfun_live_status` 查看详情。弹幕、礼物、画面和听取结果按
+`stream_session` 核对场次。采集区间使用 Unix 秒，听取区间不含转写时间，传输延迟仍可造成偏差。
+
+通知中心按类别轮询。第一次只记录已有通知，后续回查至已见位置，按旧到新交给会话。
+每类每轮最多请求 `poll_max_pages` 页，响应异常或派发失败时仅推进到已处理的位置。
+重复页、页数用尽或原来的通知消失时，频道状态会记录可能的缺口和该类最近发生时间。
+
 ## 运行条件与数据范围
 
 - 音视频采样需要可执行的 FFmpeg。可通过系统 PATH 或 `audio_ffmpeg_bin` 配置路径。
@@ -32,7 +41,9 @@ Anelf 也可以通过 `acfun_live_mode` 和 `acfun_live_watch` 管理观察列�
 
 ## 只读连通性检查
 
-常规测试运行 `uv run pytest channels/acfun/tests`。另有独立的在线检查，需要指定一位正在公开直播的
+常规测试运行 `uv run pytest channels/acfun/tests`。有 FFmpeg 时，可用
+`uv run pytest channels/acfun/tests/probe_live.py -k local_audio` 对本地静音 FLV 做解码回归。
+另有独立的在线检查，需要指定一位正在公开直播的
 主播 UID 和可用的 FFmpeg。它使用 SDK 新建的访客会话，验证进房回执、主动观察、JPEG 解码和退房。
 检查不会读取已保存账号、发送弹幕或调用模型，不能代替已登录账号的权限验收。
 

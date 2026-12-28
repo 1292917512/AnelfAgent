@@ -9,11 +9,12 @@ import json
 import os
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from agent.messages import build_entity_scope
 from channels.acfun import context as live_context
 from channels.acfun.live import signals as live_signals
 from channels.acfun.live.connection import LiveRoomConnection, RoomState
@@ -402,13 +403,13 @@ class TestLiveSessionManager:
         manager = LiveSessionManager(channel)
         await manager._handle_event("1001", live_signals.LiveEvent(
             kind=live_signals.EVT_COMMENT, user_id="42", user_name="acer甲",
-            text="大家好~", ts_ms=1))
+            text="大家好~", ts_ms=int(time.time() * 1000)))
         assert channel.messages == []  # 普通弹幕仅入缓冲
         assert len(manager.recent_danmaku("1001")) == 1
 
         await manager._handle_event("1001", live_signals.LiveEvent(
             kind=live_signals.EVT_COMMENT, user_id="42", user_name="acer甲",
-            text="小铃铛 你在吗", ts_ms=2))
+            text="小铃铛 你在吗", ts_ms=int(time.time() * 1000)))
         assert len(channel.messages) == 1
         msg = channel.messages[0]
         assert msg.is_to_me is True and msg.trigger_mind is True
@@ -649,18 +650,14 @@ class TestLiveContextProvider:
                         "title": "晚间歌回", "user_name": "主播酱", "uptime": 750,
                         "media": {"enabled": True, "source": "channel:acfun:room-1001"},
                         "watching": "1234", "likes": "56000", "banana": "78",
-                        "danmaku_recent": 23,
+                        "danmaku_recent": 23, "danmaku_retained": 20,
+                        "recent_danmaku": [{"ts": time.time(), "uid": "42", "name": "acer甲", "text": "唱一首！"}],
+                        "recent_gifts": ["老板 送出 礼物#8001×2"],
                         "stats": {"danmaku": 100, "reconnects": 1, "last_signal_age": 3.0,
                                   "last_error": ""},
                     }],
                     "state_events": [],
                 }
-
-            def recent_danmaku(self, uid: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
-                return [{"ts": time.time(), "uid": "42", "name": "acer甲", "text": "唱一首！"}]
-
-            def recent_gifts(self, uid: str, limit: int = 5) -> List[str]:
-                return ["老板 送出 礼物#8001×2"]
 
         fake_channel = SimpleNamespace(config=channel.config, live_manager=FakeMgr(channel))
 
@@ -673,7 +670,7 @@ class TestLiveContextProvider:
     def test_renders_when_mode_on(self, monkeypatch):
         channel = make_manager_channel(live_mode=True, live_recent_window=20)
         self._patch_manager(monkeypatch, channel)
-        text = live_context._render_live_status()
+        text = live_context._render_live_status(build_entity_scope("group", "acfun", "live:1001"))
         assert text is not None
         assert "AcFun 直播" in text
         assert "live:1001" in text and "晚间歌回" in text
@@ -910,3 +907,63 @@ class TestConfigTools:
         result = json.loads(await host.config_set("poll_interval_seconds", "abc"))
         assert result["success"] is False
         assert host.config.poll_interval_seconds == 60  # 未被污染
+
+
+async def test_live_stats_follow_event_time_and_broadcast_not_buffer_size(monkeypatch):
+    now = 1_795_000_000.0
+    monkeypatch.setattr("channels.acfun.live.manager.time.time", lambda: now)
+    channel = make_manager_channel(live_recent_window=20)
+    manager = LiveSessionManager(channel)
+    conn = LiveRoomConnection("1001", enter_params_fn=AsyncMock(), credentials_fn=Mock(),
+                              on_event=manager._handle_event, on_state=manager._handle_state)
+    manager._mode = True
+    manager._rooms[conn.uid] = conn
+    conn._params = EnterParams(live_id="broadcast-one")
+    conn.state = RoomState.CONNECTED
+    conn.stats.connected_since = now - 120
+    for i in range(85):
+        await conn._absorb_event(live_signals.LiveEvent(
+            kind=live_signals.EVT_COMMENT, user_id=str(i), user_name="观众", text=f"弹幕样本{i}",
+            ts_ms=int(now * 1000) - (84 - i) * 1000))
+    before = manager.snapshot()["rooms"][0]
+    assert before["danmaku_recent"] == 85 and before["danmaku_retained"] == 20
+    assert [m["text"] for m in before["recent_danmaku"]] == [f"弹幕样本{i}" for i in range(77, 85)]
+    await conn._absorb_event(live_signals.LiveEvent(
+        kind=live_signals.EVT_COMMENT, text="很早的弹幕", ts_ms=int((now - 3600) * 1000)))
+    await conn._absorb_event(live_signals.LiveEvent(kind=live_signals.EVT_BANANA, user_id="7"))
+    assert manager.snapshot()["rooms"][0]["danmaku_recent"] == 85
+    assert len(manager.recent_danmaku("1001")) == 20 and manager.recent_gifts("1001")
+    monkeypatch.setattr("agent.channel.manager.get_channel_manager",
+                        lambda: SimpleNamespace(get=lambda _: SimpleNamespace(live_manager=manager)))
+    for adapter, target, shown in (("acfun", "live:1001", 8), ("acfun", "live:1002", 0), ("qq", "1001", 0)):
+        context = live_context._render_live_status(build_entity_scope("group", adapter, target))
+        assert context and context.count("弹幕样本") == shown
+        if shown:
+            assert "保留 20 条，展示 8 条" in context and conn.broadcast in context
+    now += 299
+    assert manager.snapshot()["rooms"][0]["danmaku_recent"] == 1
+    now += 1
+    assert not manager.recent_danmaku("1001") and not manager.recent_gifts("1001")
+    await conn._absorb_event(live_signals.LiveEvent(kind=live_signals.EVT_COMMENT, text="同一间的之前一场"))
+    conn._params = EnterParams(live_id="live-id-x")
+    assert manager.snapshot()["rooms"][0]["stream_session"] != before["stream_session"]
+    assert not manager.recent_danmaku("1001")
+    # 沿用下发包的场次和平台时间，其他场次的包不能进入本场。
+    packet = build_sc_frame("ZtLiveScActionSignal", [("CommonActionSignalComment", [pb_field_str(1, "@264001")])])
+    await conn._handle_sc_push(packet)
+    assert channel.messages[-1].timestamp == 1725000000 and channel.messages[-1].addressed_by == "mention"
+    conn._params = EnterParams(live_id="broadcast-three")
+    channel.messages.clear()
+    await conn._handle_sc_push(packet)
+    assert not channel.messages
+
+
+async def test_live_mention_boundaries_do_not_treat_the_bot_as_a_viewer():
+    channel = make_manager_channel()
+    manager = LiveSessionManager(channel)
+    for uid, body in (("264001", "@264001"), ("3", "Anelf 提到了小铃铛"), ("4", "@2640012 别人"),
+                      ("5", "邮箱 foo@264001abc"), ("6", "小铃铛其他人"), ("7", "＠264001，直播间好")):
+        await manager._handle_event("1001", live_signals.LiveEvent(kind=live_signals.EVT_COMMENT,
+                                                                    user_id=uid, text=body))
+    assert [m.sender.user_id for m in channel.messages] == ["7"]
+    assert all(m["uid"] != "264001" for m in manager.recent_danmaku("1001"))

@@ -33,7 +33,7 @@ class VisionStream(VisualSource):
     """绑定具体扩展的视觉源。默认推送，提供 read 时也支持主动取帧与监视。"""
 
     def __init__(self, namespace: str, name: str, *, owner: str, display_name: str = "",
-                 mime_type: str = "image/jpeg", read: FrameReader | None = None) -> None:
+                 mime_type: str = "image/jpeg", read: FrameReader | None = None, stream_session: str = "") -> None:
         if mime_type not in PUSH_EXTS:
             raise ValueError(f"不支持的图片类型: {mime_type}")
         if read is not None and not callable(read):
@@ -41,6 +41,7 @@ class VisionStream(VisualSource):
         name = validate_source_name(name)
         self.key = f"{namespace}:{name}"
         self.display_name = display_name or name
+        self.stream_session = validate_source_name(stream_session) if stream_session else ""
         self.owner_module = owner
         self.can_capture = read is not None
         self.poll_interval = 1.0 if self.can_capture else 0.0
@@ -68,13 +69,24 @@ class VisionStream(VisualSource):
         state = get_vision_buffer().sources.get(self.key) if self.enabled else None
         return state.revision if state is not None else None
 
+    @property
+    def capture_window(self) -> tuple[float, float] | None:
+        """只报告已发布帧的采集区间，解码失败或被撤销的帧不替换时间基准。"""
+        state = get_vision_buffer().sources.get(self.key) if self.enabled else None
+        if state is None:
+            return None
+        frame = state.latest
+        start = frame.capture.read_started_at if frame.capture else None
+        return (start if start is not None else frame.captured_at, frame.captured_at)
+
     async def push(self, image: bytes, *, captured_at: float | None = None) -> VisionReceipt | None:
         """逐帧等待提交，忙碌或停用时跳过。回执路径为临时预览，归档请保留输入字节。"""
         if self._busy or not self.enabled:
             return None
         self._busy = True
         try:
-            return await push_image(self.key, image, self._mime_type, captured_at, owner=self)
+            return await push_image(self.key, image, self._mime_type, captured_at, owner=self,
+                                    stream_session=self.stream_session)
         finally:
             self._busy = False
 
@@ -87,11 +99,14 @@ class VisionStream(VisualSource):
         async with self._read_lock:
             if pending.revoked or not self.enabled:
                 return None
+            started_at = time.time()
             data = await self._read()
             captured_at = time.time()
         if data is None or pending.revoked or not self.enabled:
             return None
         frame = await prepare_image(self.key, data, self._mime_type, captured_at)
+        frame.stream_session = self.stream_session
+        frame.read_started_at = min(started_at, captured_at)
         return frame if not pending.revoked and self.enabled else None
 
     def close(self) -> None:

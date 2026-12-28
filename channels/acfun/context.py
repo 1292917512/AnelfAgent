@@ -6,15 +6,17 @@ fail-open 跳过——直播模式关闭时返回 None，本轮完全不注入�
 注入总开关为频道配置 context_inject（框架 inject_key 门控，关闭即停止采集与注入）。
 内容纯读 LiveSessionManager 内存（零 I/O），计数/相对时间为 volatile 区合法内容。
 
-模型看到：房间状态、可观察的源名及听取入口，不预取画面或转写。
-Token：每房间约增加 12 个 token，工具名只出现一次。
+模型看到：当前直播间展示场次、观众弹幕与采集时间，其他会话只显示短概况与展开入口。
+Token：只在所在房间展开至多 8 条样本，其他房间每个仅约 20 个 token，不重复注入诊断。
 缓存：仅动态提供者层，稳定前缀不变。
 """
 
 from __future__ import annotations
 
-from typing import Optional
+import time
+from typing import Any, Optional
 
+from agent.messages import parse_entity_scope
 from core.context_provider import ContextProviderRegistry, ProviderMeta
 from core.log import log
 
@@ -38,11 +40,47 @@ def _format_age(age: Optional[float]) -> str:
     return f"{_format_duration(age)}前"
 
 
-def _render_live_status(scope: str = "") -> Optional[str]:
-    """渲染直播状态块；模式关闭 / 无房间 / 频道未注册时返回 None（不注入）。
+def _room_details(room: dict[str, Any]) -> list[str]:
+    uid = room["uid"]
+    name = str(room.get("user_name") or "")[:24]
+    title = str(room.get("title") or "")[:40]
+    header = f"live:{uid} {name}《{title}》" if title else f"live:{uid} {name}"
+    session = room.get("stream_session")
+    if session:
+        header += f" 场次={session}"
+    if room["state"] == "connected":
+        header += f" 已连接 {_format_duration(room['uptime'])}"
+        if room.get("watching"):
+            header += f" 观众≈{room['watching']}"
+    else:
+        header += f" {room['state']} {str(room.get('detail', ''))[:60]}"
+    lines = [header]
+    media = room.get("media")
+    if media and media.get("stream_session") != session:
+        lines.append("音视频与当前弹幕场次不同，不能合并判断。")
+    elif media:
+        visual = f"画面={media['source']}（vision_look）" if media["enabled"] else "画面已停用"
+        lines.append(f"{visual} 语音用 acfun_live_listen(uid, seconds)")
+        ages = [f"{label}{_format_age(media[key])}" for label, key in
+                (("画面", "frame_age"), ("听取", "listen_age")) if media.get(key) is not None]
+        if ages:
+            lines.append("本地采集 " + " · ".join(ages) + "，直播传输有延迟，不能认定同步。")
+    comments = room.get("recent_danmaku", [])
+    if room.get("danmaku_recent"):
+        lines.append(f"近5分钟弹幕 {room['danmaku_recent']} 条，保留 {room['danmaku_retained']} 条，展示 {len(comments)} 条")
+        now = time.time()
+        for item in comments:
+            age = _format_age(max(0, now - item["ts"]))
+            author = (item["name"] or item["uid"])[:14]
+            body = " ".join(item["text"].splitlines())
+            lines.append(f"· {age} {author}  {body[:40]}" + ("…" if len(body) > 40 else ""))
+    if gifts := room.get("recent_gifts"):
+        lines.append("礼物 " + "；".join(gifts[-3:])[:120])
+    return lines
 
-    scope: 当前对话 scope（provider 协议要求接收；直播状态全局一致，不使用）。
-    """
+
+def _render_live_status(scope: str = "") -> Optional[str]:
+    """只在正在交谈的直播间展开样本。其他房间可由 Anelf 主动查看。"""
     try:
         from agent.channel.manager import get_channel_manager
 
@@ -57,61 +95,18 @@ def _render_live_status(scope: str = "") -> Optional[str]:
         if not rooms:
             return None
 
-        lines = [f"[AcFun 直播] 模式开启 · {len(rooms)} 个房间"]
-        if any(room.get("media") for room in rooms):
-            lines.append("画面用 vision_look / vision_watch，语音用 acfun_live_listen(uid, seconds)。")
+        kind, channel_id, target, _ = parse_entity_scope(scope)
+        current = target if kind == "group" and channel_id == "acfun" else ""
+        lines = [f"[AcFun 直播] {len(rooms)} 个观察房间"]
+        others = []
         for room in rooms:
-            state = str(room.get("state"))
-            detail = str(room.get("detail") or "")
-            title = str(room.get("title") or "")
-            up_name = str(room.get("user_name") or "")
-            header = f"- live:{room.get('uid')}"
-            if up_name:
-                header += f" {up_name}"
-            if title:
-                header += f"《{title}》"
-            if state == "connected":
-                uptime = _format_duration(room.get("uptime") or 0)
-                header += f" 已连接 {uptime}"
-                watching = str(room.get("watching") or "")
-                likes = str(room.get("likes") or "")
-                banana = str(room.get("banana") or "")
-                counts = []
-                if watching:
-                    counts.append(f"观众≈{watching}")
-                if likes:
-                    counts.append(f"点赞≈{likes}")
-                if banana:
-                    counts.append(f"香蕉≈{banana}")
-                if counts:
-                    header += " " + " ".join(counts)
-            elif state == "reconnecting":
-                header += f" 重连中（{detail}）"
-            elif state == "closed":
-                header += f" 未开播（慢速重探中）: {detail}"
+            room_id = f"live:{room['uid']}"
+            if room_id == current:
+                lines.extend(_room_details(room))
             else:
-                header += f" {state} {detail}".rstrip()
-            media = room.get("media")
-            if media:
-                header += f" 画面={media['source']}" if media["enabled"] else " 画面已停用"
-            lines.append(header)
-
-            stats = room.get("stats") or {}
-            recent = manager.recent_danmaku(str(room.get("uid")), limit=int(
-                getattr(channel.config, "live_recent_window", 20) or 20))
-            if recent:
-                lines.append(f"  近5分钟弹幕 {room.get('danmaku_recent', 0)} 条，最近:")
-                for item in recent[-8:]:
-                    lines.append(f"  · [{item.get('name') or item.get('uid')}] {item.get('text')}")
-            gifts = manager.recent_gifts(str(room.get("uid")), limit=3)
-            if gifts:
-                lines.append("  礼物: " + "；".join(gifts))
-            last_error = str(stats.get("last_error") or "")
-            diag = f"  诊断: 弹幕{stats.get('danmaku', 0)} 重连{stats.get('reconnects', 0)}次"
-            diag += f" 最后信号{_format_age(stats.get('last_signal_age'))}"
-            if last_error:
-                diag += f" 最后错误: {last_error[:80]}"
-            lines.append(diag)
+                others.append(f"{room_id} {room['state']} 近5分钟{room['danmaku_recent']}条")
+        if others:
+            lines.append(" · ".join(others[:3]) + "，详情可查 acfun_live_status")
         return "\n".join(lines)
     except Exception as exc:
         log(f"AcFun直播: 上下文注入渲染失败（fail-open 跳过）: {exc}", "DEBUG", tag="通道")

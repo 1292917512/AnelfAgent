@@ -101,7 +101,7 @@ class VisionProvider:
             if frame.capture and frame.capture.file_stamp and not frame.capture.file_current():
                 continue
             changed.append((frame, state.revision, buffer.track(frame.source)))
-            target = ""
+            target = frame.capture.stream_note if frame.capture else ""
             if frame.source == "screen" and frame.frame_ref and frame.screen_capture is not None:
                 crop = "局部图" if frame.screen_capture.region else "原图"
                 target = (f" 屏幕 {frame.screen_capture.monitor}，desktop_act 按{crop}像素定位，"

@@ -34,6 +34,9 @@ export interface AcfunLiveMedia {
   enabled: boolean;
   watching: boolean;
   revision: number | null;
+  stream_session?: string;
+  frame_window?: [number, number] | null;
+  listen_window?: [number, number] | null;
   frame_age: number | null;
   listen_age: number | null;
   errors: Partial<Record<"frame" | "listen", string>>;
@@ -49,7 +52,9 @@ export interface AcfunLiveRoom {
   watching: string;
   likes: string;
   banana: string;
+  stream_session?: string;
   danmaku_recent: number;
+  danmaku_retained?: number;
   recent_danmaku: AcfunLiveDanmakuItem[];
   recent_gifts: string[];
   media?: AcfunLiveMedia | null;
@@ -66,6 +71,7 @@ export interface AcfunLiveStatus {
 }
 
 export interface AcfunLiveDanmakuItem {
+  ts?: number;
   uid: string;
   name: string;
   text: string;

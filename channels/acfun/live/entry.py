@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from typing import Any
@@ -9,6 +10,11 @@ from typing import Any
 from acfunsdk.source import AcSource
 
 from .stream import Playback, select_playback
+
+
+def broadcast_key(live_id: str) -> str:
+    """同场音画及弹幕共用的公开短标识，不暴露进房参数。"""
+    return hashlib.sha256(live_id.encode()).hexdigest()[:12] if live_id else ""
 
 
 @dataclass(slots=True)

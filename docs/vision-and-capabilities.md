@@ -36,9 +36,13 @@ async def publish(samples: AsyncIterable[bytes]) -> None:
   `None`，成功时回执含 `source`、`path`、`changed` 和原图宽高。
 - 组件推帧的 `path` 仅用于临时预览。静态帧可复用文件，未发布的旧帧离开采样窗口和判变基准、
   预览与后台读取结束后可释放。交给工具或对话的文件会保留。组件若要归档，应自行保存输入字节。
+- 同一来源承载多场内容时，可传入 `stream_session` 标识场次，换场时重开来源。使用可公开的
+  短标识，避免在其中包含签名或票据。标识随帧进入工具回执和动态画面。推送帧携带捕获时间，
+  主动读取还提供本地读取起始时间 `read_started_at`，这两个时间点只能说明采集区间。
 - 可传入 `read=async_read_frame`，异步函数无参数，返回图片字节或 `None`。
   仅在主动观察或开启监视时调用，同一流串行读取。纯推送流通过 `vision_look` 回看最新采样。
   `stream.watching` 表示此实例是否正在被轮询，`stream.revision` 是最近可预览画面的判变版本。
+  `stream.capture_window` 只反映已经发布的最近帧，采集失败、被丢弃或被撤销的帧不会更新时间。
   组件界面可将版本用于刷新预览，值为 `None` 时不请求图片。读取状态不会启动采样。
   特殊设备可实现 `VisualSource` 并通过 `register_vision_source` 注册，示例见
   [本机屏幕](../entities/screen/__init__.py)。只有本机截屏能产生桌面定位引用。

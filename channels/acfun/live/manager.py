@@ -14,20 +14,22 @@ Token：每房间增加少量来源文本，不自动拉流或调用模型。
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections import deque
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional
 
+from agent.channel.schemas import AdapterChannel, AdapterMessage, AdapterUser, ChannelType, MessageKind
 from core.log import log
 
 from . import signals as live_signals
+from .activity import RoomActivity
 from .connection import LiveRoomConnection, RoomState
 from .stream import SampleError
 
 if TYPE_CHECKING:
     from channels.acfun.adapter import AcfunChannel
 
-_CHATTER_WINDOW_SECONDS = 300.0
 _MAX_SYSTEM_STATE_EVENTS = 50
 
 
@@ -37,8 +39,7 @@ class LiveSessionManager:
     def __init__(self, channel: "AcfunChannel") -> None:
         self._channel = channel
         self._rooms: Dict[str, LiveRoomConnection] = {}
-        self._danmaku: Dict[str, Deque[Dict[str, Any]]] = {}
-        self._gift_feed: Dict[str, Deque[str]] = {}
+        self._activity: dict[str, RoomActivity] = {}
         self._gift_names: Dict[str, Dict[str, str]] = {}
         self._watched: List[str] = []
         self._mode = False
@@ -87,8 +88,6 @@ class LiveSessionManager:
         if uid in self._watched:
             self._watched.remove(uid)
         await self._disconnect_room(uid)
-        self._danmaku.pop(uid, None)
-        self._gift_feed.pop(uid, None)
         return f"已取消观察 live:{uid}（若直播模式仍开启，其余房间不受影响）"
 
     async def sync_rooms(self) -> None:
@@ -98,8 +97,6 @@ class LiveSessionManager:
         for uid in previous:
             if uid not in self._watched:
                 await self._disconnect_room(uid)
-                self._danmaku.pop(uid, None)
-                self._gift_feed.pop(uid, None)
         if self._mode:
             for uid in self._watched:
                 await self._connect_room(uid)
@@ -139,21 +136,19 @@ class LiveSessionManager:
             closed_retry_seconds=float(self._channel.config.live_closed_retry_seconds),
         )
         self._rooms[uid] = conn
-        self._danmaku.setdefault(uid, deque(maxlen=self._window_size()))
-        self._gift_feed.setdefault(uid, deque(maxlen=10))
         conn.start()
 
     async def _disconnect_room(self, uid: str) -> None:
         conn = self._rooms.pop(uid, None)
         self._gift_names.pop(uid, None)
+        self._activity.pop(uid, None)
         if conn is not None:
             await conn.stop()
 
     async def _disconnect_all(self) -> None:
         rooms, self._rooms = self._rooms, {}
         self._gift_names.clear()
-        self._danmaku.clear()
-        self._gift_feed.clear()
+        self._activity.clear()
         await asyncio.gather(*(conn.stop() for conn in rooms.values()))
 
     async def stop(self) -> None:
@@ -168,30 +163,35 @@ class LiveSessionManager:
     # 事件路由（连接回调，全部在事件循环内）
     # ------------------------------------------------------------------
 
-    def _mention_tokens(self) -> List[str]:
-        tokens = []
-        bot_name = self._channel.client.username
-        bot_uid = self._channel.client.uid
-        if bot_name and len(bot_name) >= 2:
-            tokens.append(bot_name)
-        if bot_uid:
-            tokens.append(f"@{bot_uid}")
-        extra = str(self._channel.config.live_mention_names or "")
-        tokens.extend(x.strip() for x in extra.split(",") if len(x.strip()) >= 2)
-        return tokens
+    def _room_activity(self, uid: str) -> RoomActivity:
+        conn = self._rooms.get(uid)
+        session = conn.broadcast if conn else ""
+        activity = self._activity.get(uid)
+        if activity is None or session != activity.session:
+            activity = self._activity[uid] = RoomActivity(session)
+        return activity
 
     def _is_mention(self, text: str) -> bool:
-        if not self._channel.config.live_mention_trigger:
+        cfg = self._channel.config
+        if not cfg.live_mention_trigger:
             return False
-        return any(token in text for token in self._mention_tokens())
+        uid = str(self._channel.client.uid or "")
+        targets = re.findall(r"(?<![a-zA-Z0-9_])[@＠]([0-9]+)(?![a-zA-Z0-9_])", text)
+        if targets:
+            return uid in targets
+        name = str(self._channel.client.username or "").strip()
+        if len(name) >= 2 and re.search(rf"(?:^\s*|[@＠]){re.escape(name)}(?=$|[\s，,。.!！?？:：、~～])", text):
+            return True
+        # 额外点名词是用户明确配置的触发信号，不把正文中偶然出现的昵称视为称呼。
+        return any(word in text for raw in cfg.live_mention_names.split(",") if len(word := raw.strip()) >= 2)
 
     async def _handle_event(self, uid: str, event: live_signals.LiveEvent) -> None:
         kind = event.kind
         if kind == live_signals.EVT_COMMENT:
-            self._danmaku.setdefault(uid, deque(maxlen=self._window_size())).append({
-                "ts": time.time(), "uid": event.user_id, "name": event.user_name,
-                "text": event.text[:200],
-            })
+            if event.user_id and event.user_id == str(self._channel.client.uid):
+                return
+            now = time.time()
+            self._room_activity(uid).comment(event, event.occurred_at(now), now, self._window_size())
             if self._is_mention(event.text):
                 await self._dispatch_danmaku(uid, event, is_to_me=True, trigger=True)
             elif self._channel.config.live_record_chatter:
@@ -202,18 +202,21 @@ class LiveSessionManager:
         if kind == live_signals.EVT_DISPLAY:
             return  # 计数由连接层 stats 持有，上下文直接读
         if kind == live_signals.EVT_GIFT:
+            activity = self._room_activity(uid)
             name = await self._resolve_gift_name(uid, event.extra.get("gift_id", ""))
+            if self._activity.get(uid) is not activity or self._room_activity(uid) is not activity:
+                return
             count = event.extra.get("count", 1)
             combo = event.extra.get("combo", 1)
             desc = f"送出 {name}×{count}" + (f"（{combo} 连击）" if combo > 1 else "")
-            self._gift_feed.setdefault(uid, deque(maxlen=10)).append(
-                f"{event.user_name}(uid={event.user_id or '未知'}) {desc}")
+            activity.gift(
+                event.occurred_at(time.time()), f"{event.user_name}(uid={event.user_id or '未知'}) {desc}")
             await self._dispatch_special(uid, event, desc, trigger=bool(self._channel.config.live_gift_trigger_mind))
             return
         if kind == live_signals.EVT_BANANA:
             count = event.extra.get("count", 1)
             desc = f"投了 {count} 根香蕉"
-            self._gift_feed.setdefault(uid, deque(maxlen=10)).append(f"{event.user_name} {desc}")
+            self._room_activity(uid).gift(event.occurred_at(time.time()), f"{event.user_name} {desc}")
             await self._dispatch_special(uid, event, desc, trigger=bool(self._channel.config.live_gift_trigger_mind))
             return
         if kind == live_signals.EVT_FOLLOW:
@@ -240,6 +243,7 @@ class LiveSessionManager:
         elif state == RoomState.RECONNECTING:
             message = f"直播连接断开，正在重连（{detail}）"
         elif state == RoomState.CLOSED:
+            self._activity.pop(uid, None)
             message = f"直播间当前不可观看：{detail}"
         else:
             return
@@ -250,38 +254,35 @@ class LiveSessionManager:
     # 派发与快照
     # ------------------------------------------------------------------
 
+    def _room_channel(self, uid: str) -> AdapterChannel:
+        conn = self._rooms.get(uid)
+        session = conn.broadcast if conn else ""
+        return AdapterChannel(channel_id=f"live:{uid}", channel_type=ChannelType.GROUP,
+                              channel_name=f"直播间 场次={session}" if session else "直播间")
+
     async def _dispatch_danmaku(self, uid: str, event: live_signals.LiveEvent,
                                 *, is_to_me: bool, trigger: bool) -> None:
-        from agent.channel.schemas import AdapterChannel, AdapterMessage, AdapterUser, ChannelType
-
         message = AdapterMessage(
             sender=AdapterUser(platform="acfun", user_id=event.user_id or "unknown",
                                user_name=event.user_name or "unknown"),
-            channel=AdapterChannel(channel_id=f"live:{uid}", channel_type=ChannelType.GROUP,
-                                   channel_name="直播间"),
+            channel=self._room_channel(uid),
             content=event.text,
+            timestamp=event.occurred_at(time.time()),
             is_to_me=is_to_me,
+            addressed_by="mention" if is_to_me else "",
             trigger_mind=trigger,
         )
         await self._channel.on_message(message)
 
     async def _dispatch_special(self, uid: str, event: live_signals.LiveEvent,
                                 desc: str, *, trigger: bool) -> None:
-        from agent.channel.schemas import (
-            AdapterChannel,
-            AdapterMessage,
-            AdapterUser,
-            ChannelType,
-            MessageKind,
-        )
-
         message = AdapterMessage(
             sender=AdapterUser(platform="acfun", user_id=event.user_id or "unknown",
                                user_name=event.user_name or "unknown"),
-            channel=AdapterChannel(channel_id=f"live:{uid}", channel_type=ChannelType.GROUP,
-                                   channel_name="直播间"),
+            channel=self._room_channel(uid),
             content=(f"[直播间事件] 发起者={event.user_name or '未知用户'}(uid={event.user_id or '未知'})；"
                      f"目标=主播(uid={uid})；{desc}"),
+            timestamp=event.occurred_at(time.time()),
             kind=MessageKind.EVENT,
             is_to_me=False,
             trigger_mind=trigger,
@@ -289,18 +290,9 @@ class LiveSessionManager:
         await self._channel.on_message(message)
 
     async def _dispatch_system(self, uid: str, text: str, *, trigger: bool) -> None:
-        from agent.channel.schemas import (
-            AdapterChannel,
-            AdapterMessage,
-            AdapterUser,
-            ChannelType,
-            MessageKind,
-        )
-
         message = AdapterMessage(
             sender=AdapterUser(platform="acfun", user_id="acfun_live", user_name="AcFun 直播"),
-            channel=AdapterChannel(channel_id=f"live:{uid}", channel_type=ChannelType.GROUP,
-                                   channel_name="直播间"),
+            channel=self._room_channel(uid),
             content=f"[系统] {text}",
             kind=MessageKind.SYSTEM,
             is_to_me=False,
@@ -330,7 +322,10 @@ class LiveSessionManager:
         now = time.time()
         for uid, conn in self._rooms.items():
             stats = conn.stats
+            activity = self._room_activity(uid)
+            recent = activity.comments(now, self._window_size())
             rooms.append({
+                "stream_session": activity.session,
                 "uid": uid,
                 "state": conn.state.value,
                 "detail": conn.state_detail,
@@ -341,12 +336,10 @@ class LiveSessionManager:
                 "watching": stats.watching,
                 "likes": stats.like_total,
                 "banana": stats.banana_total,
-                "danmaku_recent": self._recent_danmaku_count(uid),
-                "recent_danmaku": [
-                    {"uid": x["uid"], "name": x["name"], "text": x["text"]}
-                    for x in self.recent_danmaku(uid, limit=8)
-                ],
-                "recent_gifts": self.recent_gifts(uid, limit=5),
+                "danmaku_recent": activity.count(now),
+                "danmaku_retained": len(recent),
+                "recent_danmaku": recent[-8:],
+                "recent_gifts": activity.gifts(now, limit=5),
                 "stats": {
                     "danmaku": stats.danmaku, "likes": stats.likes, "enters": stats.enters,
                     "follows": stats.follows, "gifts": stats.gifts,
@@ -363,26 +356,14 @@ class LiveSessionManager:
             "state_events": list(self._state_events)[-5:],
         }
 
-    def _recent_danmaku_count(self, uid: str) -> int:
-        buffer = self._danmaku.get(uid)
-        if not buffer:
-            return 0
-        deadline = time.time() - _CHATTER_WINDOW_SECONDS
-        return sum(1 for item in buffer if item["ts"] >= deadline)
-
     def recent_danmaku(self, uid: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
-        """最近弹幕（上下文渲染用，可带时间窗过滤）。"""
-        buffer = self._danmaku.get(uid)
-        if not buffer:
+        """仅返回本场时间窗内保留的弹幕样本。"""
+        if uid not in self._activity:
             return []
-        deadline = time.time() - _CHATTER_WINDOW_SECONDS
-        items = [x for x in buffer if x["ts"] >= deadline]
-        if limit is not None:
-            items = items[-limit:]
-        return items
+        size = self._window_size()
+        return self._room_activity(uid).comments(time.time(), size if limit is None else min(limit, size))
 
     def recent_gifts(self, uid: str, limit: int = 5) -> List[str]:
-        feed = self._gift_feed.get(uid)
-        if not feed:
+        if uid not in self._activity:
             return []
-        return list(feed)[-limit:]
+        return self._room_activity(uid).gifts(time.time(), limit)

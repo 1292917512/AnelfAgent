@@ -249,7 +249,7 @@ async def push_external_frame(
 
 
 async def push_image(key: str, image: str | bytes, mime_type: str, captured_at: float | None,
-                     *, owner: VisualSource | None = None) -> VisionReceipt | None:
+                     *, owner: VisualSource | None = None, stream_session: str = "") -> VisionReceipt | None:
     """提交已授权的图像。异步解码结束后重新核验源身份，防止旧流写入重开的房间。"""
     received_at = time.time()
     if captured_at is None:
@@ -262,6 +262,8 @@ async def push_image(key: str, image: str | bytes, mime_type: str, captured_at: 
     pending = buffer.track(key)
     arrival_order = buffer.reserve_arrival_order()
     capture = await prepare_image(key, image, mime_type, captured_at)
+    capture.stream_session = stream_session
+    capture.read_started_at = None
     if pending.revoked or not is_enabled(key) or (owner is not None and get_source(key) is not owner):
         return None
     frame, changed = await buffer.ingest_capture(key, capture, sampled=True, received_at=received_at,

@@ -25,7 +25,7 @@ from core.async_helper import finish_owned
 from core.log import log
 
 from . import signals as live_signals
-from .entry import EnterParams
+from .entry import EnterParams, broadcast_key
 from .media import LiveMedia
 from .protocol import (
     DownstreamPayload,
@@ -134,6 +134,10 @@ class LiveRoomConnection:
     # ------------------------------------------------------------------
 
     @property
+    def broadcast(self) -> str:
+        return broadcast_key(self._params.live_id)
+
+    @property
     def title(self) -> str:
         return self._params.title
 
@@ -235,7 +239,11 @@ class LiveRoomConnection:
     async def _connect_and_enter(self) -> bool:
         """取进房参数并发送注册，收到服务端确认后才允许发送房间指令。"""
         self._set_state(RoomState.CONNECTING, "获取进房参数")
+        previous = self._params.live_id
         self._params = await self._enter_params_fn(self.uid) or EnterParams()
+        if previous != self._params.live_id:
+            self.stats.watching = self.stats.like_total = self.stats.banana_total = ""
+            self.stats.last_signal_at = 0.0
         if not self._params.live_id:
             await self._close_media()
             self._set_state(RoomState.CLOSED, f"主播未开播 {self.title}".strip())
@@ -381,6 +389,8 @@ class LiveRoomConnection:
             self.stats.last_error = str(exc)
             return
         for sc in sc_signals:
+            if sc.live_id and self._params.live_id and sc.live_id != self._params.live_id:
+                continue
             if sc.message_type == "ZtLiveScTicketInvalid":
                 await self._rotate_ticket()
                 continue
@@ -389,6 +399,7 @@ class LiveRoomConnection:
                 if event is None:
                     self.stats.unknown_signals += 1
                     continue
+                event.ts_ms = event.ts_ms or sc.server_ts_ms
                 await self._absorb_event(event)
 
     async def _absorb_event(self, event: "live_signals.LiveEvent") -> None:

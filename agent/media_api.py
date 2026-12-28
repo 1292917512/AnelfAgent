@@ -66,7 +66,7 @@ def unregister_vision_source(key: str) -> None:
 
 
 def open_vision_stream(name: str, *, display_name: str = "", mime_type: str = "image/jpeg",
-                       read: FrameReader | None = None) -> VisionStream:
+                       read: FrameReader | None = None, stream_session: str = "") -> VisionStream:
     """为本组件打开画面源，支持逐帧推送和按需取帧。重开同名源替换旧流。
 
     Args:
@@ -74,13 +74,14 @@ def open_vision_stream(name: str, *, display_name: str = "", mime_type: str = "i
         display_name: 展示名，缺省用局部名。
         mime_type: 静态图片编码，支持 JPEG、PNG、WebP。
         read: 可选的异步取帧函数，返回图片字节或 None。仅主动观察或开启监视时调用。
+        stream_session: 可公开的场次短标识。提供时，帧携带场次和采集区间，便于与其他感知对照。
     """
     owner = _component_module()
     package, _, module = owner.partition(".")
     kind = {"channels": "channel", "entities": "entity"}.get(package, "component")
     component = module.partition(".")[0] if kind != "component" else owner
     return VisionStream(f"{kind}:{component}", name, owner=owner, display_name=display_name,
-                        mime_type=mime_type, read=read)
+                        mime_type=mime_type, read=read, stream_session=stream_session)
 
 
 async def transcribe_pcm(pcm: bytes, sample_rate: int = 16000) -> str:

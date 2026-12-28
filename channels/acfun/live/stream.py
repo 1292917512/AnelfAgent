@@ -76,8 +76,12 @@ async def _feed(response: httpx.Response, writer: asyncio.StreamWriter) -> None:
 
 async def _decode(response: httpx.Response, seconds: int) -> bytes:
     if seconds:
-        args = ["-vn", "-map", "0:a:0", "-t", str(seconds), "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le"]
-        limit = seconds * SAMPLE_RATE * 2
+        # FLV 的毫秒时间戳在重采样后有舍入误差。以输出采样点数约束 PCM，再核对管道字节上限。
+        samples = seconds * SAMPLE_RATE
+        audio = f"aresample={SAMPLE_RATE},atrim=end_sample={samples},asetpts=N/SR/TB"
+        args = ["-vn", "-map", "0:a:0", "-t", str(seconds), "-af", audio,
+                "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le"]
+        limit = samples * 2
     else:
         args = ["-an", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=w='min(1280,iw)':h=-2",
                 "-threads", "1", "-q:v", "4", "-c:v", "mjpeg", "-f", "image2pipe"]

@@ -37,6 +37,10 @@ class LiveEvent:
     ts_ms: int = 0
     extra: dict = field(default_factory=dict)
 
+    def occurred_at(self, received: float) -> float:
+        """优先平台发送时间。时间缺失或平台时钟超前时按接收时间计。"""
+        return min(self.ts_ms / 1000, received) if self.ts_ms > 0 else received
+
 
 def _parse_user(raw: bytes) -> tuple[str, str]:
     """ZtLiveUserInfo（userId=1 nickname=2）。"""

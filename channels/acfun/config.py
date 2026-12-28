@@ -29,6 +29,7 @@ class AcfunConfig(ChannelConfig):
         default="", description="AcFun 密码（可选；仅用于无头自登录，推荐留空走频道页 Web 登录）",
         json_schema_extra=_PASSWORD)
     poll_interval_seconds: int = Field(default=60, description="通知轮询间隔（秒，最低 15）")
+    poll_max_pages: int = Field(default=5, ge=1, le=10, description="每类通知每轮最多拉取的页数（含首页）")
     notify_like: bool = Field(
         default=False,
         description="接收点赞通知（默认仅计数统计，不进会话历史防刷屏；需回复由 like_trigger_mind 控制）")
@@ -53,7 +54,7 @@ class AcfunConfig(ChannelConfig):
     live_watch_rooms: str = Field(
         default="", description="观察的直播间主播 UID（逗号分隔，直播模式开启时连接）",
         json_schema_extra=_TEXT)
-    live_recent_window: int = Field(default=20, description="上下文注入的最近弹幕条数")
+    live_recent_window: int = Field(default=20, description="每个房间保留的最近弹幕样本数，动态提示最多展开 8 条")
     live_mention_names: str = Field(
         default="", description="直播弹幕额外点名词（逗号分隔，命中即触发思考回复）",
         json_schema_extra=_TEXT)

@@ -14,6 +14,7 @@ import pytest
 
 from agent.channel import ProviderUnavailable, vision_look
 from channels.acfun.client import AcfunClient
+from channels.acfun.config import AcfunConfig
 from channels.acfun.live import media, stream
 from channels.acfun.live.connection import LiveRoomConnection
 from channels.acfun.live.entry import EnterParams
@@ -88,6 +89,8 @@ async def test_lazy_room_refresh_and_stream_replacement(tmp_path: Path, monkeypa
         frame = json.loads(await vision_look(key))
         assert frame["_multimodal"] and Path(frame["images"][0]).read_bytes() == jpeg()
         assert original.snapshot()["revision"] is not None
+        assert frame["stream_session"] == original.snapshot()["stream_session"] == conn.broadcast
+        assert conn.broadcast in frame["text"] and frame["read_started_at"] <= frame["captured_at"]
         assert "private" not in json.dumps(original.snapshot())
         conn._params = EnterParams(live_id="two")
         await conn._bind_media(playback("-new"))
@@ -130,6 +133,7 @@ async def test_room_listener_is_explicit_bounded_and_does_not_inject_transcripts
 ) -> None:
     tool = AcfunToolsMixin()
     tool.client = SimpleNamespace(is_logined=True)
+    tool.config = AcfunConfig()
     tool.live_manager = manager = LiveSessionManager(tool)
     conn = connection()
     conn._params = EnterParams(live_id="one")
@@ -148,6 +152,8 @@ async def test_room_listener_is_explicit_bounded_and_does_not_inject_transcripts
         result = json.loads(await tool.live_listen(conn.uid, 3))
         assert result["speech"] and result["truncated"] and len(result["transcript"]) == 500
         assert result["seconds"] == 2 and result["uid"] == conn.uid
+        assert result["stream_session"] == conn.broadcast
+        assert result["listen_window"][0] <= result["listen_window"][1]
         read.assert_awaited_once_with(playback(), seconds=3)
         assert not json.loads(await tool.live_listen(conn.uid))["speech"]
         for _ in range(2):
@@ -217,3 +223,41 @@ async def test_untrusted_failure_text_never_reaches_model_or_ui(monkeypatch: pyt
         assert "error" in reply and "private" not in str(reply) and "private" not in str(room.snapshot())
     finally:
         await room.close()
+
+
+async def test_audio_marks_acquisition_before_transcription_and_reports_frame_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", str(tmp_path))
+    now = 1_800_000_000.0
+    monkeypatch.setattr("channels.acfun.live.media.time.time", lambda: now)
+    conn = connection()
+    conn._params = EnterParams(live_id="private-broadcast")
+
+    async def acquire(_, seconds=0):
+        nonlocal now
+        now += seconds or 1
+        return bytes(32000 * seconds) if seconds else jpeg()
+
+    async def transcribe(*_):
+        nonlocal now
+        now += 12
+        return "直播语音"
+
+    monkeypatch.setattr(media, "sample", acquire)
+    monkeypatch.setattr(media, "transcribe_pcm", transcribe)
+    try:
+        await conn._bind_media(playback())
+        room = conn.media
+        assert room is not None
+        frame = json.loads(await vision_look(room.stream.key))
+        now += 3
+        result = await room.listen(2)
+        assert conn.broadcast == frame["stream_session"] == result["stream_session"]
+        assert result["frame_window"] == (frame["read_started_at"], frame["captured_at"])
+        assert "同步" in result["alignment"]
+        assert result["listen_window"] == (now - 14, now - 12)
+        assert room.snapshot()["listen_age"] == 12
+        assert "private" not in json.dumps([result, room.snapshot(), frame])
+    finally:
+        await conn.stop()

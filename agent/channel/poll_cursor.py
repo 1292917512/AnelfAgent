@@ -81,6 +81,10 @@ class PollCursorStore:
         """播种单元（类别或 类别:对端 前缀）是否已完成首次播种。"""
         return seed in self._seeded
 
+    def has_history(self, kind: str) -> bool:
+        """区分播种时类别为空和已有一条可追溯的历史边界。"""
+        return bool(self._seen.get(kind))
+
     def is_seen(self, kind: str, key: str) -> bool:
         """键是否已登记过（测试与白名单旁路查询用）。"""
         return key in self._seen.get(kind, [])
