@@ -1263,15 +1263,16 @@ class LLMClient(BaseEntity):
         if self.active_chat_protocol == ChatProtocol.RESPONSES:
             yielded_any = False
             try:
-                async for delta in self._chat_stream_via_responses(
+                async with aclosing(self._chat_stream_via_responses(
                     messages,
                     options=options,
                     tools=tools,
                     tool_choice=tool_choice,
                     request_observer=request_observer,
-                ):
-                    yielded_any = True
-                    yield delta
+                )) as responses:
+                    async for delta in responses:
+                        yielded_any = True
+                        yield delta
                 return
             except Exception as exc:
                 # 已产出增量则禁止回退（重来会重复下发内容）

@@ -1,6 +1,7 @@
 """经真实 LiteLLM 序列化与 HTTP 传输验证模型代理，不访问外部供应商。"""
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -176,6 +177,44 @@ async def test_litellm_requests_use_shared_proxy_without_serializing_clients(set
     assert requests[0][0] == settings["http_proxy"]
     assert not {"client", "http_client", "proxy_mode"}.intersection(requests[0][1])
 
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+async def test_stopping_after_first_delta_releases_http_stream(
+    settings: dict, monkeypatch: pytest.MonkeyPatch, protocol: str,
+) -> None:
+    """经 LiteLLM 读取首帧后立即停止，不依赖客户端关停、下一次读取或垃圾回收。"""
+    closed: list[str] = []
+
+    class PartialBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            if protocol == "responses":
+                frame = {"type": "response.output_text.delta", "sequence_number": 0, "item_id": "msg_1",
+                         "output_index": 0, "content_index": 0, "delta": "ok"}
+            else:
+                frame = {"id": "chatcmpl_1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-5-mini",
+                         "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"},
+                                      "finish_reason": None}]}
+            yield f"data: {json.dumps(frame)}\n\n".encode()
+            raise AssertionError("停止后不应再读取数据")
+
+        async def aclose(self) -> None:
+            closed.append(protocol)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["stream"]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=PartialBody())
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    client = LLMClient(LLMClientConfig(model="gpt-5-mini", api_key="test-fixture", chat_protocol=protocol,
+                                      base_url="https://stop.example.test/v1"))
+    try:
+        stream = client.chat_stream([{"role": "user", "content": "hello"}])
+        assert (await anext(stream)).content == "ok"
+        await stream.aclose()
+        assert closed == [protocol]
+    finally:
+        await client.close()
 
 
 @pytest.mark.parametrize("operation", ["embedding", "text", "responses", "stream"])

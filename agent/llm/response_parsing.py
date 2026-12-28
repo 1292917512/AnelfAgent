@@ -8,8 +8,10 @@ Model Experience:
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
+from collections.abc import AsyncIterator
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from agent.llm.chat_tool_calls import TOOL_FINISH_REASONS, ToolBuffers, ToolCallStream
@@ -76,8 +78,8 @@ def install_usage_tap(stream: Any) -> Optional[Dict[str, Any]]:
     litellm 均丢）；对未收录模型（openai/glm-5.3 等）更会用本地 tiktoken
     估算整体伪造 usage（prompt 偏离端点真实值、completion 清零、缓存
     details 丢失，2026-09 glm-5.3 实测 prompt 虚高 1.8 倍）。本函数以透明
-    转发生成器替换包装器的 completion_stream：转发每个原始 chunk 前把其
-    usage 的真实数值全量挖进汇合槽；下游构造 UsageInfo 时以槽内值为准。
+    转发迭代器保留原始流的关闭方法，每个原始 chunk 的用量在转发前记录，
+    下游构造 UsageInfo 时以槽内值为准。
     litellm 内部结构变化（属性缺失）时不装旁路，优雅降级为现状
     （字段缺失 = 不可观测），零侵入风险。
 
@@ -90,37 +92,60 @@ def install_usage_tap(stream: Any) -> Optional[Dict[str, Any]]:
         return None
     sink: Dict[str, Any] = {}
 
-    async def _tapped() -> AsyncGenerator[Any, None]:
-        async for raw_chunk in raw:
-            # 仅含密文的扩展帧可能被 LiteLLM 当作空增量过滤，暂存至下一有效帧。
-            choices = getattr(raw_chunk, "choices", None)
-            if choices and (encrypted := _encrypted_content(getattr(choices[0], "delta", None))):
-                sink["encrypted_content"] = encrypted
-            usage = getattr(raw_chunk, "usage", None)
-            if usage is not None:
-                sink["seen"] = True
-                prompt = _usage_int(usage, "prompt_tokens")
-                completion = _usage_int(usage, "completion_tokens")
-                total = _usage_int(usage, "total_tokens")
-                if prompt:
-                    sink["prompt"] = prompt
-                if completion:
-                    sink["completion"] = completion
-                if total:
-                    sink["total"] = total
-                # 记账口径（prompt 是否含缓存）随原始 usage 的字段形态判定
-                sink["includes"] = usage_prompt_includes_cache(usage)
-                if usage_has_cache_fields(usage):
-                    sink["fields"] = True
-                read, creation = cache_tokens_from_usage(usage)
-                if read:
-                    sink["read"] = read
-                if creation:
-                    sink["creation"] = creation
-            yield raw_chunk
-
-    stream.completion_stream = _tapped()
+    stream.completion_stream = _UsageTap(raw, sink)
     return sink
+
+
+class _UsageTap(AsyncIterator[Any]):
+    """观察原始增量，同时让 LiteLLM 的关闭请求能到达上游连接。"""
+
+    def __init__(self, raw: Any, sink: dict[str, Any]) -> None:
+        self._raw = raw
+        self._iterator = aiter(raw)
+        self._sink = sink
+
+    async def aclose(self) -> None:
+        """兼容提供 aclose、异步 close 或同步 close 的流，包括尚未读取第一帧的流。"""
+        if self._raw is None:
+            return
+        raw, self._raw = self._raw, None
+        close = getattr(raw, "aclose", None) or getattr(raw, "close", None) or getattr(self._iterator, "aclose", None)
+        if close is not None:
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+
+    async def __anext__(self) -> Any:
+        if self._raw is None:
+            raise StopAsyncIteration
+        raw_chunk = await anext(self._iterator)
+        sink = self._sink
+        # 仅含密文的扩展帧可能被 LiteLLM 当作空增量过滤，暂存至下一有效帧。
+        choices = getattr(raw_chunk, "choices", None)
+        if choices and (encrypted := _encrypted_content(getattr(choices[0], "delta", None))):
+            sink["encrypted_content"] = encrypted
+        usage = getattr(raw_chunk, "usage", None)
+        if usage is not None:
+            sink["seen"] = True
+            prompt = _usage_int(usage, "prompt_tokens")
+            completion = _usage_int(usage, "completion_tokens")
+            total = _usage_int(usage, "total_tokens")
+            if prompt:
+                sink["prompt"] = prompt
+            if completion:
+                sink["completion"] = completion
+            if total:
+                sink["total"] = total
+            # 记账口径（prompt 是否含缓存）随原始 usage 的字段形态判定
+            sink["includes"] = usage_prompt_includes_cache(usage)
+            if usage_has_cache_fields(usage):
+                sink["fields"] = True
+            read, creation = cache_tokens_from_usage(usage)
+            if read:
+                sink["read"] = read
+            if creation:
+                sink["creation"] = creation
+        return raw_chunk
 
 
 def _merge_sink(usage: Optional[UsageInfo], sink: Optional[Dict[str, Any]]) -> Optional[UsageInfo]:
