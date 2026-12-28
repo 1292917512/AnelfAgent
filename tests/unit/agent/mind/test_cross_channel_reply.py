@@ -737,3 +737,81 @@ async def test_evicted_notification_reads_only_targeted_rows_and_never_confirms_
     notices = await build_cross_channel_narrative(mind, "user_webui:1")
     assert [msg["_source"]["id"] for msg in notices[1:]] == [row["id"] for row in pending]
     assert "闲聊" not in str(notices)
+
+
+@pytest.mark.parametrize("noise", [0, 4, 5, 20])
+async def test_explicit_reference_precedes_recent_noise_and_uses_visible_original(sqlite, monkeypatch, noise):
+    from agent.config import MindConfig
+    from agent.judgment.gate import WorkDecision
+    from agent.messages import build_entity_scope
+    from agent.mind.cross_channel import recall_cross_channel
+    from agent.mind.perception import persist_inbound
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+
+    gate = AsyncMock(return_value=WorkDecision(True, "查找参考"))
+    monkeypatch.setattr("agent.mind.cross_channel.assess_optional_work", gate)
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    pfc = _pfc()
+    first = MessageGroupUser(adapter_key="qq", group_id="200", group_name="B群", user_name="小枫",
+                             uid=8, text_content="海棠项目周五五点直播")
+    assert await persist_inbound(data, first)
+    pfc.observe_channel(first, window_minutes=30)
+    for i in range(noise):
+        pfc.observe_channel(MessageGroupUser(adapter_key="qq", group_id=i + 300, group_name="AB群",
+                                            uid=9, text_content="今晚吃什么"), window_minutes=30)
+
+    async def recall(text, *, seen=False, available=False, prior=None):
+        gate.reset_mock()
+        message = {"role": "user", "content": text}
+        if seen:
+            message["_source"] = {"origin": "conversation", "id": first._conversation_row_id}
+        result = await recall_cross_channel(
+            [*(prior or []), message], build_entity_scope("group", "qq", "100"), pfc=pfc, conversation_data=data,
+            config=MindConfig(), embedder=SimpleNamespace(available=available, embed_query=AsyncMock(side_effect=OSError)),
+        )
+        if gate.await_count:
+            candidates = gate.await_args.args[2]["candidates"]
+            assert candidates[0]["scope"] == first.entity_scope
+            assert len(candidates) <= 5
+        return result
+
+    for question in ("B群定了吗？", "小枫说呢", "海棠项目呢", "200群的海棠项目直播定在什么时候？"):
+        assert "周五五点" in str(await recall(question))
+    assert "周五五点" in str(await recall("B群定了吗？", available=True))
+    assert "周五五点" in str(await recall("定了吗", prior=[{"role": "user", "content": "海棠项目直播"}]))
+    assert not await recall("B群定了吗？", seen=True)
+    for question in ("在吗？", "C群定了吗？", "1200群呢"):
+        assert not await recall(question)
+        gate.assert_not_awaited()
+    gate.return_value = WorkDecision(False, "当前信息足够")
+    assert not await recall("B群定了吗？")
+    gate.assert_awaited_once()
+
+
+async def test_same_titles_preserve_distinct_originals_and_stale_preview_is_not_evidence(sqlite, monkeypatch):
+    from agent.config import MindConfig
+    from agent.judgment.gate import WorkDecision
+    from agent.messages import build_entity_scope
+    from agent.mind.cross_channel import recall_cross_channel
+    from agent.mind.perception import persist_inbound
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+
+    gate = AsyncMock(return_value=WorkDecision(True, "回查"))
+    monkeypatch.setattr("agent.mind.cross_channel.assess_optional_work", gate)
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    pfc = _pfc()
+    for adapter, body in (("qq", "发起人说周五"), ("telegram", "负责人说周六"), ("webui", "没有入库的周日")):
+        message = MessageGroupUser(adapter_key=adapter, group_id=55, group_name="B群", uid=2, text_content=body)
+        if adapter != "webui":
+            assert await persist_inbound(data, message)
+        pfc.observe_channel(message, window_minutes=30)
+    rows = await recall_cross_channel(
+        [{"role": "user", "content": "B群定了吗？"}], build_entity_scope("group", "qq", "100"),
+        pfc=pfc, conversation_data=data, config=MindConfig(), embedder=SimpleNamespace(available=False),
+    )
+    assert len(rows) == 1
+    content = rows[0]["content"]
+    assert all(build_entity_scope("group", adapter, "55") in content for adapter in ("qq", "telegram"))
+    assert "周五" in content and "周六" in content and "周日" not in content

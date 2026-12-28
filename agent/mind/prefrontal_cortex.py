@@ -118,6 +118,8 @@ class PrefrontalCortex:
         snap.observe(scope, ScopeActivity(
             last_time=now, last_preview=session_preview(scope, preview),
             last_row_id=getattr(anything, "_conversation_row_id", 0), adapter_key=adapter_key,
+            title=session_preview(scope, (getattr(anything, "group_name", "") or "").strip()[:50]),
+            sender=session_preview(scope, (getattr(anything, "user_name", "") or "").strip()[:50]),
         ), window)
         self.channel_snapshots = {
             key: value for key, value in self.channel_snapshots.items()

@@ -16,6 +16,7 @@ from agent.judgment.evidence import dialogue_messages
 from agent.memory.memory_retriever import MemoryRetriever
 from agent.memory.recall_policy import current_recall_policy, read_supplement, recall_timeout_seconds
 from agent.memory.scope_tags import scope_tags_from_entity_scopes
+from agent.messages import build_entity_scope, parse_entity_scope
 from agent.mind.cross_channel import recall_cross_channel
 from agent.mind.recall.scopes import extract_related_scopes, extract_scopes_from_anything
 from core.config import get_config_bool
@@ -122,10 +123,9 @@ class Recollection:
 
         async def cross_channel() -> None:
             if policy.level == "deep":
-                from agent.messages import build_entity_scope
                 user_scope = (build_entity_scope("user", adapter, str(anything.uid))
                               if anything and adapter and anything.uid not in (None, 0, "0", "") else "")
-                if not user_scope and scope.startswith("group_"):
+                if not user_scope and parse_entity_scope(scope)[0] == "group":
                     from core.tags import etag_all
                     for message in reversed(tail):
                         if message.get("role") != "user" or not isinstance(message.get("content"), str):

@@ -65,3 +65,60 @@ async def test_global_search_matches_literals_across_channels_and_breaks_time_ti
     hits = await sqlite.search_conversation_global("build_25%")
     assert [hit["scope_id"] for hit in hits] == ["webui:42#work", "qq:42"]
     assert await sqlite.search_conversation_global("build_25%", limit=1) == hits[:1]
+
+
+async def test_automatic_search_excludes_replaced_versions_in_both_indexes(sqlite):
+    from agent.messages import build_scope_id
+    from agent.messages.revision import MessageRevision
+
+    room, other = (build_scope_id(channel, "42") for channel in ("qq", "telegram"))
+
+    async def write(scope, text, ts, action=None):
+        revision = MessageRevision(action=action, event_id=f"action-{ts}") if action else None
+        row = await sqlite.insert_conversation(
+            scope_type="group", scope_id=scope, content=text, role="user", message_id="a",
+            source_ts_ns=ts, revision=revision,
+        )
+        assert row
+        async with sqlite._write_tx() as db:
+            await db.execute("UPDATE conversation_messages SET embedding_blob=? WHERE id=?",
+                             (pack_embedding([1., 0.]), row))
+        return row
+
+    async def automatic(scope):
+        literal = await sqlite.search_conversation_keyword(
+            "group", scope, ["海棠"], skip_recent=0, visible_only=True, scan_limit=50,
+        )
+        vector = await sqlite.search_conversation_vector(
+            "group", scope, [1., 0.], skip_recent=0, visible_only=True,
+        )
+        assert [r["id"] for r in vector if "海棠" in r["content"]] == [r["id"] for r in literal]
+        return [r["content"] for r in literal]
+
+    await write(room, "海棠周五", 1)
+    await write(other, "海棠周日", 1)
+    await write(room, "海棠周六", 4, "edit")
+    await write(room, "海棠周一", 2, "edit")
+    assert await automatic(room) == ["海棠周六"]
+    await write(room, "已撤回", 5, "recall")
+    await write(room, "海棠周二", 6, "edit")
+    assert await automatic(room) == []
+    assert await automatic(other) == ["海棠周日"]
+    assert len(await sqlite.search_conversation_keyword("group", room, ["海棠"], skip_recent=0)) == 4
+
+
+async def test_automatic_keyword_limits_before_matching_and_checks_row_source(sqlite):
+    from agent.messages import build_scope_id
+
+    sid = build_scope_id("qq", "42")
+    first = await sqlite.insert_conversation(scope_type="group", scope_id=sid, content="海棠%", role="user")
+    second = await sqlite.insert_conversation(scope_type="group", scope_id=sid, content="海棠X", role="user")
+
+    async def search(limit, words, row_id=0, skip=frozenset()):
+        return await sqlite.search_conversation_keyword("group", sid, words, skip_recent=0, visible_only=True,
+                                                        scan_limit=limit, exclude_ids=skip, row_id=row_id)
+    assert not await search(1, ["海棠%"])
+    assert [r["id"] for r in await search(2, ["海棠%"])] == [first]
+    assert not await search(2, [], first, frozenset({first}))
+    assert [r["id"] for r in await search(1, [], second)] == [second]
+    assert not await search(2, [])

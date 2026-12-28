@@ -18,6 +18,8 @@ class ScopeActivity:
     last_preview: str = ""
     last_row_id: int = 0
     adapter_key: str = ""
+    title: str = ""
+    sender: str = ""
 
 
 def _session_owner(scope: str) -> str:

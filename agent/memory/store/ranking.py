@@ -18,7 +18,8 @@ _TERM = re.compile(r"(?=([一-鿿]{2}))|([a-z0-9]{2,})")
 _NEIGHBOURS = 10
 
 
-def _terms(text: str) -> tuple[str, ...]:
+def overlap_terms(text: str) -> tuple[str, ...]:
+    """按出现顺序提取去重的中文双字及完整英文数字词，不加载分词模型。"""
     terms = dict.fromkeys(a or b for a, b in _TERM.findall(text.casefold()))
     return tuple(terms)
 
@@ -51,7 +52,7 @@ def _mark_conflicts(
 ) -> None:
     """只在自动召回中抑制证据相互冲突的候选，显式检索仍可找回原文。"""
     if LiteralMatch.CONFLICT in literals.values() and LiteralMatch.EXACT not in literals.values():
-        context = tuple(term for term in _terms(focus) if not term.isdigit())
+        context = tuple(term for term in overlap_terms(focus) if not term.isdigit())
         peak = max(v for v, _, _ in candidates)
         for vector, text, body in candidates:
             # 不能把已排除的编号当作语义支点，用较远且无正文支持的近邻补齐名额。
@@ -107,11 +108,11 @@ class Relevance:
             return cls(0.0, best_text, None, (), frozenset(), literals)
         peak = scores[0]
         background = scores[_NEIGHBOURS - 1] if len(scores) >= _NEIGHBOURS else None
-        terms = _terms(query) if best_text else ()
+        terms = overlap_terms(query) if best_text else ()
         # 两路共同命中的近邻可为补充材料提供线索。只用首条原文，避免候选间递归传播。
         seed = next((body for v, text, body in candidates if v == peak and text
                      and literals.get(body) is not LiteralMatch.CONFLICT), "")
-        related = frozenset(_terms(seed[:700])).difference(terms) if seed and background is not None else frozenset()
+        related = frozenset(overlap_terms(seed[:700])).difference(terms) if seed and background is not None else frozenset()
         if len(terms) > 64:
             terms = terms[:16] + terms[-48:]
         return cls(peak, best_text, background, terms, related, literals)
@@ -135,7 +136,7 @@ class Relevance:
         if text and not anchored:
             weight, anchored = _support(self.terms, content)
         if self.background is not None and self.background < vector and semantic < 0.9 and self.related:
-            if len(self.related.intersection(_terms(content[:700]))) >= 3:
+            if len(self.related.intersection(overlap_terms(content[:700]))) >= 3:
                 return min(0.9, semantic * 1.05), lexical * weight
 
         if auto is not None and not anchored and self.background is not None and vector < 0.75:

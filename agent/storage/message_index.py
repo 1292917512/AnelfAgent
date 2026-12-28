@@ -9,6 +9,21 @@ import aiosqlite
 from agent.messages.revision import MessageRevision
 from core.tags import etag_all
 
+# 撤回优先于编辑，乱序到达的编辑按平台时间比较，最后由历史行时间和行号打平。
+REVISION_ORDER = ("CASE i.revision WHEN 'recall' THEN 2 WHEN 'edit' THEN 1 ELSE 0 END DESC, "
+                  "CASE WHEN i.revision != '' THEN i.source_ts_ns ELSE 0 END DESC, ")
+
+# 检索时跳过被修订的旧版本。历史原文不变，仍可按消息 ID 核对操作经过。
+CURRENT_VERSION = f"""NOT EXISTS (
+    SELECT 1 FROM conversation_message_ids original
+    WHERE original.row_id=m.id AND m.id != (
+        SELECT i.row_id FROM conversation_message_ids i CROSS JOIN conversation_messages v ON v.id=i.row_id
+        WHERE i.message_id=original.message_id AND i.revision!=''
+          AND v.scope_type=m.scope_type AND v.scope_id=m.scope_id
+        ORDER BY {REVISION_ORDER}v.ts_ns DESC,v.id DESC LIMIT 1
+    )
+)"""
+
 
 def _header(content: str) -> tuple[str, str]:
     """仅兼容受信入站前缀，引用预览和正文中的标签不能建立关联。"""

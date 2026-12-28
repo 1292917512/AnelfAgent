@@ -383,6 +383,16 @@ class ConversationData:
             adapter_key=getattr(anything, "adapter_key", "") or "",
         )
 
+    async def search_conversation_keyword(
+        self, scope_type: str, scope_id: str, keywords: list[str], *, scan_limit: int,
+        exclude_ids: frozenset[int], row_id: int = 0,
+    ) -> list[dict]:
+        """自动召回只取指定来源窗口内的一条可见原文，活动预览不作证据。"""
+        return await self.router.sqlite.search_conversation_keyword(
+            scope_type, scope_id, keywords, limit=1, skip_recent=0, scan_limit=scan_limit,
+            visible_only=True, exclude_ids=exclude_ids, row_id=row_id,
+        )
+
     async def search_conversation_vector(
         self,
         scope_type: str,

@@ -1653,9 +1653,7 @@ class SqliteBackend:
             params.append(scope_id)
         params.append(max(1, min(int(limit), int(candidate_limit))))
         # 仅在同一来源内比较版本。撤回优先于迟到的原文或编辑，编辑按平台时间排序。
-        order = ("CASE i.revision WHEN 'recall' THEN 2 WHEN 'edit' THEN 1 ELSE 0 END DESC, "
-                 "CASE WHEN i.revision != '' THEN i.source_ts_ns ELSE 0 END DESC, "
-                 if scope_type and scope_id else "")
+        order = message_index.REVISION_ORDER if scope_type and scope_id else ""
         rows = await db.execute_fetchall(
             "SELECT m.id,m.scope_type,m.scope_id,m.role,m.content,m.ts_ns,i.reply_to,i.source_ts_ns,i.revision "
             "FROM conversation_message_ids i CROSS JOIN conversation_messages m ON m.id=i.row_id "
@@ -1803,9 +1801,16 @@ class SqliteBackend:
         *,
         limit: int = 5,
         skip_recent: int = 30,
+        scan_limit: int | None = None,
+        visible_only: bool = False,
+        exclude_ids: frozenset[int] = frozenset(),
+        row_id: int = 0,
     ) -> list[dict]:
-        """在指定会话的历史范围内执行关键词兜底检索。"""
-        return await self._search.search_keyword(scope_type, scope_id, keywords, limit=limit, skip_recent=skip_recent)
+        """在指定会话的历史范围内执行关键词或指定原文检索。"""
+        return await self._search.search_keyword(
+            scope_type, scope_id, keywords, limit=limit, skip_recent=skip_recent,
+            scan_limit=scan_limit, visible_only=visible_only, exclude_ids=exclude_ids, row_id=row_id,
+        )
 
     async def delete_conversation_by_id(self, row_id: int) -> None:
         """按 id 删除单条会话记录。"""

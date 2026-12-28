@@ -1,7 +1,7 @@
 """跨频道感知：语义召回与实时叙事构建，活动快照由 PFC 持有。
 
-模型可见：其他会话的新私聊与群聊 @ 以 system 通知呈现；相关历史按原消息身份去重，合并前复核来源会话策略。
-Token 影响：实时通知共享字符预算，空间不足时仅提示等待量和短摘录；历史检索复用查询向量。
+模型可见：其他会话的新私聊与群聊 @ 以 system 通知呈现；按会话、发言人和话题定位其他来源，合并前核对策略及原件。
+Token 影响：实时通知共享字符预算，空间不足时仅提示等待量和短摘录；历史检索复用查询向量，字面兜底共享原有条数上限。
 缓存影响：实时收发进入 provider 动态层，不改稳定前缀与已执行工具链。
 """
 
@@ -23,6 +23,7 @@ from agent.memory.memory_retriever import MemoryRetriever
 from agent.messages import build_entity_scope, is_conversation_scope, parse_entity_scope
 from agent.messages.everything import build_scope_id, parse_scope_id
 from agent.mind.channel_activity import ScopeActivity
+from agent.mind.recall.source_clues import SourceClues, SourceMatch, locate_source
 from core.hooks import HookMode, hook_execution
 from core.log import log
 from core.sanitizer import truncate_middle
@@ -75,7 +76,8 @@ def _select_history(
     """按来源行号合并候选，未持久化的本轮助手回复才按原文去重。"""
     seen_ids = set(exclude_ids)
     selected = []
-    ordered = sorted((row for group in groups for row in group), key=lambda row: row.get("score", 0), reverse=True)
+    ordered = sorted((row for group in groups for row in group),
+                     key=lambda row: (row.get("named", False), row.get("score", 0)), reverse=True)
     for row in ordered:
         if row["id"] in seen_ids or (row["role"] == "assistant" and row["content"] in unsaved_replies):
             continue
@@ -100,16 +102,20 @@ async def recall_cross_channel(
 ) -> list[dict[str, Any]]:
     """结合当前对话判断召回价值，并发检索近期会话与显式关联身份的历史。"""
     mc = config
-    if not mc.cross_channel_enabled or mc.cross_channel_recall_max_results <= 0 or not embedder.available:
+    if not mc.cross_channel_enabled or mc.cross_channel_recall_max_results <= 0 or mc.cross_channel_recall_scan_limit <= 0:
         return []
     query_conversation = dialogue_messages(query_conversation)
     query = MemoryRetriever._extract_query(query_conversation[-10:])
-    if not query or len(query) < 10:
+    if not query:
         return []
+    focus = MemoryRetriever._extract_focus_query(query_conversation)
+    clues = tuple(SourceClues.from_query(text) for text in dict.fromkeys((focus, query)) if text)
     try:
         async with hook_execution("memory.cross_channel", "context_prepare", HookMode.SYNC, scope=current_scope) as run:
-            candidates = await _recall_candidates(config, pfc, conversation_data, current_scope, user_scope)
-            if not candidates:
+            candidates = await _recall_candidates(config, pfc, conversation_data, current_scope, user_scope, clues)
+            matches = {scope: locate_source(scope, activity, clues) for scope, activity, _ in candidates}
+            if not candidates or ((len(query) < 10 or not embedder.available)
+                                  and not any(match.located for match in matches.values())):
                 run.detail = "没有其他候选会话"
                 return []
             decision = await assess_optional_work(
@@ -119,19 +125,23 @@ async def recall_cross_channel(
                 "候选内容保留各自归属，只判断其对当前任务的参考价值，不将其他用户的意图归给当前用户。"
                 "当前事实已足够，或候选话题明确无关时跳过；有信息缺口且可能相关时保留。",
                 {"current_scope": current_scope, "conversation": conversation_evidence(query_conversation),
-                 "candidates": [{"scope": scope, "same_user": linked, "preview": activity.last_preview}
+                 "candidates": [{"scope": scope, "same_user": linked, "preview": activity.last_preview,
+                                 **({"title": activity.title} if activity.title else {}),
+                                 **({"sender": activity.sender} if activity.sender else {})}
                                 for scope, activity, linked in candidates]},
             )
             if not decision.run:
                 run.status, run.detail = "skipped", decision.describe()
                 return []
-            if query_vec_task is not None:
+            if not embedder.available:
+                query_vec = None
+            elif query_vec_task is not None:
                 query_vec = await read_shared_vector(query_vec_task)
             elif query_vec is None:
-                query_vec = await embedder.embed_query(query)
-            if not query_vec:
-                run.detail = "查询向量不可用，跳过跨会话历史检索"
-                return []
+                try:
+                    query_vec = await embedder.embed_query(query)
+                except Exception as exc:
+                    log(f"跨会话查询向量不可用: {type(exc).__name__}", "DEBUG", tag="记忆")
             run.phase, run.operation = "retrieval", f"并发检索 {len(candidates)} 个相关会话来源"
             await run.publish()
 
@@ -144,24 +154,11 @@ async def recall_cross_channel(
                 and (msg.get("_source") or {}).get("id") not in seen
             }
 
-            async def search(scope: str) -> list[dict[str, Any]]:
-                if mode_for(scope) != "normal":
-                    return []
-                kind, adapter, identity, session = parse_entity_scope(scope)
-                try:
-                    rows = await conversation_data.search_conversation_vector(
-                        kind, build_scope_id(adapter, identity, "#" + session if session else ""), query_vec,
-                        limit=2, skip_recent=0, min_score=mc.cross_channel_recall_min_score,
-                        scan_limit=mc.cross_channel_recall_scan_limit, exclude_ids=seen,
-                    )
-                    return [dict(row, scope=scope, adapter=adapter) for row in rows
-                            if row["role"] in {"user", "assistant"}]
-                except Exception as exc:
-                    log(f"跨会话召回失败 ({scope}): {type(exc).__name__}", "DEBUG", tag="记忆")
-                    return []
-
             scopes = [scope for scope, _, _ in candidates]
-            results = await asyncio.gather(*(search(scope) for scope in scopes))
+            results = await asyncio.gather(*(
+                _search_history(conversation_data, scope, activity, matches[scope], mc, seen, query_vec)
+                for scope, activity, _ in candidates
+            ))
             groups = [rows for scope, rows in zip(scopes, results, strict=True) if mode_for(scope) == "normal"]
             snippets = _select_history(groups, seen, unsaved_replies, mc.cross_channel_recall_max_results)
             run.detail = f"{decision.describe()} · {len(groups)} 个来源 · {len(snippets)} 条相关历史"
@@ -182,15 +179,41 @@ async def recall_cross_channel(
 _CANDIDATE_LIMIT = 5
 
 
-def _by_recency(pair: tuple[str, ScopeActivity]) -> tuple[float, str]:
-    return -pair[1].last_time, pair[0]
+async def _search_history(
+    data: ConversationData, scope: str, activity: ScopeActivity, match: SourceMatch, mc: MindConfig,
+    seen: frozenset[int], query_vec: list[float] | None,
+) -> list[dict[str, Any]]:
+    """检索一个来源，向量缺失或没有命中时回查字面线索。只接受存储层核验的原件。"""
+    if mode_for(scope) != "normal":
+        return []
+    kind, adapter, identity, session = parse_entity_scope(scope)
+    sid = build_scope_id(adapter, identity, "#" + session if session else "")
+    rows: list[dict] = []
+    if query_vec:
+        try:
+            rows = await data.search_conversation_vector(
+                kind, sid, query_vec, limit=2, skip_recent=0, min_score=mc.cross_channel_recall_min_score,
+                scan_limit=mc.cross_channel_recall_scan_limit, exclude_ids=seen,
+            )
+        except Exception as exc:
+            log(f"跨会话向量检索失败 ({scope}): {type(exc).__name__}", "DEBUG", tag="记忆")
+    if not rows and match.located and mode_for(scope) == "normal":
+        try:
+            rows = await data.search_conversation_keyword(
+                kind, sid, match.keywords, scan_limit=mc.cross_channel_recall_scan_limit,
+                exclude_ids=seen, row_id=0 if match.keywords else activity.last_row_id,
+            )
+        except Exception as exc:
+            log(f"跨会话原文检索失败 ({scope}): {type(exc).__name__}", "DEBUG", tag="记忆")
+    return [dict(row, scope=scope, adapter=adapter, named=match.named) for row in rows
+            if row["role"] in {"user", "assistant"}]
 
 
 async def _recall_candidates(
     config: MindConfig, pfc: PrefrontalCortex, conversation_data: ConversationData,
-    current_scope: str, user_scope: str,
+    current_scope: str, user_scope: str, clues: tuple[SourceClues, ...] = (),
 ) -> list[tuple[str, ScopeActivity, bool]]:
-    """优先显式关联身份及其活跃子会话，再从各频道最新活动中补齐。"""
+    """按明示来源、话题、已关联身份与时间依次定位，不提前按活跃度截断。"""
     aliases = []
     kind, adapter, identity, _ = parse_entity_scope(user_scope or current_scope)
     if kind == "user" and adapter:
@@ -210,16 +233,16 @@ async def _recall_candidates(
         if snapshot:
             linked.update(snapshot.linked_sessions(scope, cutoff))
 
-    recent = heapq.merge(*(snap.recent(cutoff) for snap in pfc.channel_snapshots.values()), key=_by_recency)
+    def priority(candidate: tuple[str, ScopeActivity, bool]) -> tuple[bool, bool, int, bool, float, str]:
+        source, activity, same_user = candidate
+        match = locate_source(source, activity, clues)
+        return (not match.focus, not match.named, -len(match.keywords), not same_user, -activity.last_time, source)
+
+    recent = chain.from_iterable(snap.recent(cutoff) for snap in pfc.channel_snapshots.values())
     others = ((scope, item) for scope, item in recent if scope not in linked)
-    selected = []
-    for scope, item in chain(sorted(linked.items(), key=_by_recency), others):
-        if scope == current_scope or mode_for(scope) != "normal" or not is_conversation_scope(scope):
-            continue
-        selected.append((scope, item, scope in linked))
-        if len(selected) == _CANDIDATE_LIMIT:
-            break
-    return selected
+    eligible = ((scope, item, scope in linked) for scope, item in chain(linked.items(), others)
+                if scope != current_scope and is_conversation_scope(scope) and mode_for(scope) == "normal")
+    return heapq.nsmallest(_CANDIDATE_LIMIT, eligible, key=priority)
 
 
 _NOTICE_HEADER = (
