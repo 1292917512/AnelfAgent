@@ -6,7 +6,10 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import suppress
+from unittest.mock import Mock, call
 
+import psutil
 import pytest
 
 from entities.filesystem import child_guard
@@ -44,10 +47,6 @@ class TestRegisterUnregister:
 
 class TestSweep:
     def test_reused_pid_damaged_records_and_other_live_hosts(self, registry_file, monkeypatch):
-        from unittest.mock import Mock
-
-        import psutil
-
         proc = _spawn_sleeper()
         terminate = Mock()
         monkeypatch.setattr(child_guard, "_terminate_group", terminate)
@@ -116,13 +115,36 @@ class TestSweep:
 
 
 class TestTerminateAll:
+    def test_leader_reaped_during_status_check(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """组长在两次查询间被回收，残留成员、组号复用和身份未知必须分别处理。"""
+        leader = Mock(pid=3401)
+        leader.is_running.return_value = True
+        leader.status.side_effect = psutil.NoSuchProcess(leader.pid)
+        lookup = Mock()
+        send = Mock()
+        monkeypatch.setattr(child_guard, "signal_process_group", send)
+        monkeypatch.setattr(child_guard.psutil, "Process", lookup)
+
+        lookup.side_effect = psutil.NoSuchProcess(leader.pid)
+        child_guard._finish_posix_group(leader, 630., 1., force_signal=9)
+        send.side_effect = ProcessLookupError
+        child_guard._finish_posix_group(leader, 630., 1., force_signal=9)
+        assert send.call_args_list == [call(leader.pid, 9), call(leader.pid, 9)]
+
+        send.reset_mock()
+        lookup.side_effect = None
+        lookup.return_value.create_time.return_value = 631.
+        child_guard._finish_posix_group(leader, 630., 1., force_signal=9)
+        lookup.side_effect = psutil.AccessDenied(leader.pid)
+        with pytest.raises(psutil.AccessDenied):
+            child_guard._finish_posix_group(leader, 630., 1., force_signal=9)
+        send.assert_not_called()
+
     @pytest.mark.skipif(os.name == "nt", reason="POSIX 进程组")
     def test_group_leader_exits_before_term_ignoring_member(self, registry_file):
-        import psutil
-
-        def live(process):
+        def live(process: psutil.Process) -> bool:
             try:
-                return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+                return process.is_running() and process.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
             except psutil.NoSuchProcess:
                 return False
 
@@ -141,13 +163,15 @@ class TestTerminateAll:
             while live(member):
                 assert time.monotonic() < deadline
                 time.sleep(.05)
+            member = None
             assert not child_guard._load()
         finally:
             if proc.poll() is None:
                 proc.kill()
             proc.wait(timeout=5)
-            if member and live(member):
-                member.kill()
+            if member is not None:
+                with suppress(psutil.NoSuchProcess):
+                    member.kill()
             proc.stdout.close()
 
     def test_shutdown_terminates_live_children(self, registry_file):

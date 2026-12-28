@@ -8,6 +8,7 @@ import signal
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Dict
 
@@ -87,6 +88,23 @@ def _matches(pid: int, created: float) -> bool:
             return False
 
 
+def _finish_posix_group(leader: psutil.Process, created: float, grace_seconds: float, force_signal: int) -> None:
+    """通知退出后允许等待线程收走组长，仍须核对组号并清理忽略信号的成员。"""
+    deadline = time.monotonic() + grace_seconds
+    with suppress(psutil.NoSuchProcess):
+        while time.monotonic() < deadline and leader.is_running():
+            if leader.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                break
+            time.sleep(.05)
+
+    # 这里仅“已退出”允许继续。无法读取身份与 PID 已复用时都不能向该组发送信号。
+    with suppress(psutil.NoSuchProcess):
+        if psutil.Process(leader.pid).create_time() != created:
+            return
+    with suppress(ProcessLookupError):
+        signal_process_group(leader.pid, force_signal)
+
+
 def _terminate_group(pid: int, created: float, grace_seconds: float = 5.0) -> bool:
     """临发信号再次核对身份，遇到退出或权限变化时停止。"""
     stage = "核实身份"
@@ -102,22 +120,13 @@ def _terminate_group(pid: int, created: float, grace_seconds: float = 5.0) -> bo
                     child.kill()
                 except psutil.NoSuchProcess:
                     continue
-            root.kill()
+            with suppress(psutil.NoSuchProcess):
+                root.kill()
         else:
             stage = "通知进程组退出"
             signal_process_group(pid, signal.SIGTERM)
-            stage = "等待组长退出"
-            deadline = time.monotonic() + grace_seconds
-            while time.monotonic() < deadline:
-                if not root.is_running() or root.status() == psutil.STATUS_ZOMBIE:
-                    break
-                time.sleep(.05)
-            if _birth(pid) in (None, created):
-                stage = "清理进程组剩余成员"
-                try:
-                    signal_process_group(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    return True
+            stage = "等待组长退出并清理剩余成员"
+            _finish_posix_group(root, created, grace_seconds, signal.SIGKILL)
         return True
     except (psutil.Error, OSError, ValueError, OverflowError) as exc:
         log(f"后台进程回收中止（{stage}）: {pid} - {exc}", "DEBUG", tag="后台")
