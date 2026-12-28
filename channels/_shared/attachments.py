@@ -20,6 +20,7 @@ async def download(
     headers: dict[str, str] | None = None,
     auth: httpx.Auth | None = None,
     allow_public_redirect: bool = False,
+    expected_size: int = 0,
 ) -> str:
     folder = Path(get_upload_dir()) / channel
     folder.mkdir(parents=True, exist_ok=True)
@@ -34,13 +35,14 @@ async def download(
                 and not dest.username
                 and dest.hostname.endswith((".twilio.com", ".twiliocdn.com", ".amazonaws.com"))
             ):
-                return await download(client, location, channel=channel, name=name)
+                return await download(client, location, channel=channel, name=name, expected_size=expected_size)
             raise ValueError("附件下载返回了重定向")
         response.raise_for_status()
         if int(response.headers.get("Content-Length", "0")) > MAX_DOWNLOAD_SIZE:
             raise ValueError("入站附件超过下载上限")
+        filename = safe_filename(name)
         fd, tmp = tempfile.mkstemp(dir=folder, suffix=".part")
-        output = Path(tmp).with_name(Path(tmp).stem + "-" + safe_filename(name)[:130])
+        output = Path(tmp).with_name(Path(tmp).stem + "-" + filename)
         try:
             size = 0
             with os.fdopen(fd, "wb") as fp:
@@ -49,6 +51,8 @@ async def download(
                     if size > MAX_DOWNLOAD_SIZE:
                         raise ValueError("入站附件超过下载上限")
                     fp.write(chunk)
+            if expected_size and size != expected_size:
+                raise ValueError("附件长度与原始消息不一致")
             os.replace(tmp, output)
         finally:
             Path(tmp).unlink(missing_ok=True)

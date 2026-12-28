@@ -51,6 +51,8 @@ def segment_reference(segment: MessageSegment, adapter: str) -> str:
     """把工具的参数名和本附件字段对应起来，不拼接可执行的参数值。"""
     kind = segment.type.value
     source = segment_source(segment) if segment.url or segment.file_id else segment.file_path
+    if segment.transient_url and source == segment.url and segment.file_id and segment.download_tool:
+        source = ""
     if not source and not segment.file_id:
         return ""
     line = media_reference(kind, source or "未下载")
@@ -69,7 +71,9 @@ def segment_reference(segment: MessageSegment, adapter: str) -> str:
         hints.append("web_download(url=media_path)")
     elif not source and segment.file_id and segment.download_status != "too_large":
         tool = segment.download_tool or ("qq_download_file" if adapter == "qq" else "")
-        if tool:
+        if tool and segment.transient_url:
+            hints.append(f"{tool}，使用原会话、原消息 ID 和 media_file_id")
+        elif tool:
             hints.append(f"{tool}(file_id=media_file_id)")
     if (not source or hints) and segment.file_name:
         hints.insert(0, segment.file_name)

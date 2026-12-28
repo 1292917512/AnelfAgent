@@ -78,6 +78,11 @@ def _units(text: str, limit: int, measure: Callable[[str], int], markdown: bool)
     yield from (m[0] for m in _UNIT.finditer(text, start))
 
 
+def utf16_length(text: str) -> int:
+    """计算 UTF-16 代码单元数，供 Java 和按 UTF-16 限长的平台分段。"""
+    return len(text.encode("utf-16-le")) // 2
+
+
 def chunk_text(
     text: str, max_len: int = 4000, *, measure: Callable[[str], int] = len, markdown: bool = False,
 ) -> list[str]:

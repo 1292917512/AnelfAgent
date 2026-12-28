@@ -1,4 +1,9 @@
-"""将 Mineflayer MCP 的玩家聊天接入统一频道管道。"""
+"""将 Mineflayer MCP 的玩家聊天接入统一频道管道。
+
+模型看到世界和私聊目标、分段提交结果及中断时已发范围。
+Token 只在非完整回执中按需增加少量进度字段。
+缓存不改系统前缀，实际提交情况随工具结果提供。
+"""
 
 from __future__ import annotations
 
@@ -31,6 +36,7 @@ from agent.channel.schemas import (
 )
 from agent.channel.utils.formatter import normalize_at_mentions
 from agent.messages import build_entity_scope
+from channels._shared.messaging import Part, send_parts
 from core.entity import EntityMetadata, EntityRegistry
 from core.log import log
 from core.tool_context import register_control, request_trace, tool_request
@@ -781,12 +787,19 @@ class MinecraftChannel(BaseChannel[MinecraftConfig]):
             chunks = split_chat(text, limit=limit)
             if not chunks:
                 raise ValueError("Minecraft 聊天内容为空")
-            for chunk in chunks:
-                args = {"username": username, "message": chunk} if private else {"message": chunk}
-                await self._call("whisper" if private else "chat", args)
-            return SendResponse(success=True)
         except Exception as exc:
             return SendResponse(success=False, error=str(exc))
+
+        world = cfg.server_id, cfg.mcp_server
+
+        async def post(part: Part) -> None:
+            active = self.get_config()
+            if world != (active.server_id, active.mcp_server):
+                raise RuntimeError("游戏世界已切换，后续文字未发送")
+            args = {"username": username, "message": part.text} if private else {"message": part.text}
+            await self._call("whisper" if private else "chat", args)
+
+        return await send_parts([Part(chunk) for chunk in chunks], post)
 
     async def get_self_info(self) -> ChannelUser:
         name = (self._connection.username if self._connection else None) or self.get_config().bot_username

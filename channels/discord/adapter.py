@@ -1,8 +1,8 @@
 """通过 Discord Gateway 与 REST API 收发消息。
 
-模型在标准入站消息中看到私聊、服务器文字频道、话题和可核验的消息变更，各自按原目标回复。
-仅对被选中的消息发起推理，SDK 心跳、重连和限流不产生 token。
-连接状态与回执留在适配器，提示词稳定前缀不变。
+模型在入站消息中看到核实的引用、变更和附件 ID，按需通过频道工具重新取回文件。
+Token 增量限于原话摘要和附件提示，省去历史中的临时签名链接。
+缓存只随对话和已启用频道的工具清单变化，运行状态不进入稳定前缀。
 """
 
 from __future__ import annotations
@@ -12,20 +12,36 @@ import math
 import time
 from contextlib import closing
 from typing import Any, Literal, TypedDict
+from urllib.parse import urlsplit
 
+import aiohttp
 import discord
 
-from agent.channel import get_proxy_url
+from agent.channel import async_network_client, get_proxy_url
 from agent.channel.base import BaseChannel, ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
 from agent.channel.channel_types import ChannelStatus, _err, _ok
 from agent.channel.dedup import MessageDedup
-from agent.channel.schemas import ChannelInfo, ChannelType, ChannelUser, HealthStatus, SendRequest, SendResponse
+from agent.channel.media import MAX_DOWNLOAD_SIZE
+from agent.channel.schemas import (
+    AdapterMessage,
+    ChannelInfo,
+    ChannelType,
+    ChannelUser,
+    HealthStatus,
+    SendRequest,
+    SendResponse,
+)
 from agent.channel.tool_bridge import channel_tool
+from agent.channel.utils.formatter import utf16_length
+from channels._shared.attachments import download
+from channels._shared.messaging import UnconfirmedDelivery, send_parts
+from channels._shared.ordering import ChatOrder
 from core.log import log
+from core.tool_errors import ErrorCause, error_from_exception, tool_error
 
 from .config import DiscordConfig
-from .messages import SERVER_PREFIX, deliveries, inbound, snowflake
+from .messages import SERVER_PREFIX, Delivery, deliveries, inbound, snowflake
 
 GuildChat = discord.TextChannel | discord.Thread | discord.VoiceChannel | discord.StageChannel
 Chat = GuildChat | discord.DMChannel
@@ -90,7 +106,7 @@ class DiscordChannel(BaseChannel[DiscordConfig]):
         self._seen = MessageDedup(ttl_seconds=3600, max_size=8192)
         self._known_chats: dict[str, dict[str, str]] = {}
         self._lock = asyncio.Lock()
-        self._incoming = asyncio.Lock()
+        self._incoming = ChatOrder()
         self._active: DiscordConfig | None = None
         super().__init__()
 
@@ -180,10 +196,15 @@ class DiscordChannel(BaseChannel[DiscordConfig]):
             parsed.reply_content = ""
             parsed.mark_revision(change, f"recall:{message.id}")
         key = parsed.revision.event_id if parsed.revision else parsed.message_id
-        async with self._incoming:
+        async with self._incoming.enter(message.channel.id):
             if self._client is not client or self._status == ChannelStatus.ERROR or self._seen.is_duplicate(key):
                 return
             try:
+                if change != "recall":
+                    await self._resolve_quote(message, parsed, self_id)
+                if self._client is not client:
+                    self._seen.discard(key)
+                    return
                 await self.on_message(parsed)
             except (Exception, asyncio.CancelledError):
                 self._seen.discard(key)
@@ -193,6 +214,25 @@ class DiscordChannel(BaseChannel[DiscordConfig]):
                                                  "channel_type": chat.channel_type.value}
             if len(self._known_chats) > 2048:
                 self._known_chats.pop(next(iter(self._known_chats)))
+
+    @staticmethod
+    async def _resolve_quote(message: discord.Message, parsed: AdapterMessage, self_id: int) -> None:
+        """只补取同频道、未解析的原话，超时或删除不阻断正在接收的消息。"""
+        ref = message.reference
+        if not parsed.reply_to_id or not ref or ref.resolved is not None or ref.cached_message is not None:
+            return
+        try:
+            async with asyncio.timeout(3):
+                original = await message.channel.fetch_message(int(parsed.reply_to_id))
+        except (TimeoutError, discord.DiscordException, aiohttp.ClientError, OSError) as exc:
+            log(f"Discord 无法补取原消息: {type(exc).__name__}", "DEBUG", tag="通道")
+            return
+        if original.channel.id != message.channel.id or original.id != ref.message_id:
+            return
+        parsed.reply_content = original.content[:300]
+        if original.author.id == self_id and parsed.channel.channel_type == ChannelType.GROUP:
+            parsed.addressed_by = "reply"
+            parsed.is_to_me = parsed.trigger_mind = True
 
     @staticmethod
     def is_known_group(target_id: str) -> bool:
@@ -214,6 +254,8 @@ class DiscordChannel(BaseChannel[DiscordConfig]):
         room = client.get_channel(target) or await client.fetch_channel(target)
         if not isinstance(room, (discord.Thread, discord.TextChannel, discord.VoiceChannel, discord.StageChannel)):
             raise ValueError("目标不是可发言的 Discord 文字频道或话题")
+        if room.id != target:
+            raise ValueError("Discord 返回的频道与请求不一致")
         parent = getattr(room, "parent_id", None)
         if target != base and (not isinstance(room, discord.Thread) or parent != base):
             raise ValueError("Discord 话题不属于目标频道")
@@ -222,9 +264,9 @@ class DiscordChannel(BaseChannel[DiscordConfig]):
         return room
 
     async def forward_message(self, request: SendRequest) -> SendResponse:
-        ids: list[str] = []
         try:
             address = request.channel.channel_id
+            client = self._connected()
             if self.is_known_group(address) != (request.channel.channel_type == ChannelType.GROUP):
                 raise ValueError("Discord 目标与会话类型不一致")
             if request.extra.get("session_id") not in (None, "", address):
@@ -234,28 +276,72 @@ class DiscordChannel(BaseChannel[DiscordConfig]):
             plan = deliveries(request, getattr(guild, "filesize_limit", 10 * 1024 * 1024),
                               max(1, min(2000, self.config.message_max_length)))
             ref = room.get_partial_message(snowflake(request.reply_to)).to_reference() if request.reply_to else None
-            for item in plan:
-                mentions = discord.AllowedMentions(everyone=False, roles=False, replied_user=False,
-                                                   users=[discord.Object(id=uid) for uid in item.mentions])
-                options: _SendOptions = {"silent": request.silent, "allowed_mentions": mentions}
-                if ref is not None:
-                    options["reference"] = ref
-                if item.path is None:
+        except Exception as exc:
+            return SendResponse(success=False, error=str(exc))
+
+        async def post(item: Delivery) -> SendResponse:
+            nonlocal ref
+            if self._connected() is not client:
+                raise RuntimeError("Discord 连接已切换，后续消息未发送")
+            mentions = discord.AllowedMentions(everyone=False, roles=False, replied_user=False,
+                                               users=[discord.Object(id=uid) for uid in item.mentions])
+            options: _SendOptions = {"silent": request.silent, "allowed_mentions": mentions}
+            if ref is not None:
+                options["reference"] = ref
+            try:
+                if item.file is None:
                     sent = await room.send(item.text, **options)
                 else:
-                    with closing(discord.File(item.path)) as attachment:
+                    with closing(discord.File(item.file)) as attachment:
                         sent = await room.send(item.text or None, file=attachment, **options)
-                ids.append(str(sent.id))
-                ref = None
-            return SendResponse(success=True, message_id=ids[0], message_ids=ids)
+            except (discord.DiscordServerError, aiohttp.ClientError) as exc:
+                raise UnconfirmedDelivery("Discord 未确认提交") from exc
+            submitted = request.reply_to if ref is not None else None
+            ref = None
+            return SendResponse(success=True, message_id=str(sent.id), submitted_reply_to=submitted)
+
+        return await send_parts(plan, post)
+
+    @channel_tool()
+    async def download_file(self, chat_id: str, message_id: str, file_id: str) -> str:
+        """按原消息位置刷新 Discord 附件并下载到本地。
+
+        Args:
+            chat_id: 原会话地址，服务器频道或话题使用 channel.<ID>，私聊使用用户 ID。
+            message_id: 原始消息 ID。
+            file_id: 对应附件的 media_file_id。
+        """
+        try:
+            mid, fid = snowflake(message_id), snowflake(file_id)
+            room = await self._target(chat_id)
+            original = await room.fetch_message(mid)
+            if original.id != mid or original.channel.id != room.id:
+                return tool_error("Discord 原消息与会话不匹配", cause=ErrorCause.NOT_FOUND)
+            file = next((a for a in original.attachments if a.id == fid), None)
+            if file is None:
+                return tool_error("Discord 原消息中已无该附件", cause=ErrorCause.NOT_FOUND)
+            if not 0 < file.size <= MAX_DOWNLOAD_SIZE:
+                return tool_error("Discord 附件为空或超过下载上限", retryable=False)
+            loc = urlsplit(file.url)
+            if (loc.scheme != "https" or loc.hostname not in {"cdn.discordapp.com", "media.discordapp.net"}
+                    or loc.username is not None or loc.port not in (None, 443)):
+                return tool_error("Discord 未返回可用附件地址", retryable=False)
+            async with async_network_client(proxy_mode=self.config.proxy_mode, timeout=30) as client:
+                path = await download(client, file.url, channel=self.channel_id, name=file.filename,
+                                      expected_size=file.size)
+            return _ok({"file_path": path, "size": file.size, "file_id": str(file.id)})
+        except discord.NotFound:
+            return tool_error("Discord 原消息已不可用", cause=ErrorCause.NOT_FOUND)
+        except ValueError as exc:
+            return error_from_exception(exc, action="核对 Discord 附件")
         except Exception as exc:
-            return SendResponse(success=False, error=str(exc), message_id=ids[0] if ids else None, message_ids=ids)
+            return tool_error(f"未能取回 Discord 附件 ({type(exc).__name__})", cause=ErrorCause.NETWORK)
 
     @channel_tool()
     async def edit_message(self, chat_id: str, message_id: str, text: str, **kwargs: Any) -> str:
         """编辑机器人在当前会话中已发的消息。"""
         try:
-            if not text.strip() or len(text) > 2000:
+            if not text.strip() or utf16_length(text) > 2000:
                 raise ValueError("编辑文本需为 1 至 2000 个字符")
             room = await self._target(chat_id)
             edited = await room.get_partial_message(snowflake(message_id)).edit(content=text, allowed_mentions=discord.AllowedMentions.none())

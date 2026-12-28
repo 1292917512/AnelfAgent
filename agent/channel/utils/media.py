@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import mimetypes
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from typing import Optional
@@ -84,17 +85,15 @@ def is_within_size_limit(size_bytes: int, max_bytes: int = MAX_DOWNLOAD_SIZE) ->
 
 
 def safe_filename(name: str, fallback: str = "file") -> str:
-    """清理文件名，移除路径分隔符与控制字符。"""
-    if not name:
-        return fallback
-    # 移除路径分隔符
-    name = name.replace("/", "_").replace("\\", "_").replace("\x00", "")
-    # 移除控制字符
-    name = "".join(c for c in name if ord(c) >= 32 or c in "\t\n")
-    # 截断长度
-    if len(name) > 128:
+    """生成可跨平台保存的单个文件名，保留常用后缀，给缓存键留出空间。"""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .") or fallback
+    if re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])", name.partition(".")[0].rstrip(), re.I):
+        name = "_" + name
+    if len(name) > 128 or len(name.encode()) > 180:
         stem, ext = os.path.splitext(name)
-        name = stem[:120] + ext
+        ext = ext[:16].rstrip(" .")
+        stem = stem[:128 - len(ext)].encode()[:180 - len(ext.encode())].decode(errors="ignore")
+        name = (stem + ext).rstrip(" .")
     return name or fallback
 
 

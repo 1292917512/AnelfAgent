@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import discord
+import httpx
 import pytest
 
 from agent.channel.channel_types import ChannelStatus
 from agent.channel.schemas import AdapterChannel, ChannelType, SegmentType, SendRequest, SendSegment
+from channels._shared import attachments
 from channels.discord import adapter
 from channels.discord.adapter import DiscordChannel
 from channels.discord.config import DiscordConfig
@@ -99,13 +102,16 @@ async def test_partial_receipt_preflight_and_silent_mentions(tmp_path: Path) -> 
     msg.silent = True
     result = await ch.forward_message(msg)
     assert not result.success and result.message_ids == ["111"]
+    assert (result.outcome, result.part_outcome, result.parts_completed) == ("partial", "unknown", 1)
+    assert (result.confirmed_content, result.submitted_reply_to) == ("hello @everyone", str(MSG))
     first, second = room.send.await_args_list
     assert first.kwargs["silent"] and "reference" in first.kwargs and "reference" not in second.kwargs
     assert first.kwargs["allowed_mentions"].to_dict()["parse"] == []
     assert second.kwargs["file"].fp.closed
     assert room.send.await_count == 2
-    parts = deliveries(request(SendSegment(content="a"*1999+"😀\nend")), 1024, 2000)
-    assert "".join(p.text for p in parts) == "a"*1999+"😀\nend"
+    family = "👨‍👩‍👧‍👦"
+    parts = deliveries(request(SendSegment(content="a"*1998 + family + "\nend")), 1024, 2000)
+    assert [part.text for part in parts] == ["a"*1998, family + "\nend"]
     assert all(len(p.text.encode("utf-16-le")) <= 4000 for p in parts)
 
 
@@ -199,3 +205,76 @@ async def test_cached_edit_and_recall_are_independent_idempotent_events(monkeypa
     assert first.message_id == edited.message_id == removed.message_id == str(MSG)
     assert edited.revision.action == "edit" and edited.content == "新的安排"
     assert removed.revision.action == "recall" and not removed.segments and not removed.trigger_mind
+
+
+async def test_unresolved_quote_keeps_chat_order_and_checks_the_original(monkeypatch: pytest.MonkeyPatch) -> None:
+    ch = setup_channel()
+    ch._config = DiscordConfig(require_mention=True, unmentioned_trigger_percent=0)
+    assert ch._client is not None
+    parent, msg, correction = make_message(), make_message(), make_message()
+    parent.id, parent.author.id, parent.content = MSG - 1, BOT, "下午三点？"
+    msg.reference = discord.MessageReference.from_message(parent)
+    correction.id = MSG + 1
+    sink = AsyncMock()
+    monkeypatch.setattr(ch, "on_message", sink)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(mid: int) -> discord.Message:
+        assert mid == parent.id
+        started.set()
+        await release.wait()
+        return parent
+
+    fetch = AsyncMock(side_effect=slow)
+    monkeypatch.setattr(discord.TextChannel, "fetch_message", fetch)
+    first = asyncio.create_task(ch.accept(ch._client, msg, BOT))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(ch.accept(ch._client, correction, BOT))
+    await asyncio.sleep(0)
+    sink.assert_not_awaited()
+    release.set()
+    await asyncio.gather(first, second)
+    await ch.accept(ch._client, msg, BOT)
+    fetch.assert_awaited_once_with(parent.id)
+    quoted, plain = (call.args[0] for call in sink.await_args_list)
+    assert quoted.trigger_mind and (quoted.addressed_by, quoted.reply_content) == ("reply", parent.content)
+    assert plain.message_id == str(correction.id) and not plain.trigger_mind
+    fetch.side_effect = [TimeoutError(), parent]
+    parent.id += 100
+    for msg.id in (MSG + 2, MSG + 3):
+        await ch.accept(ch._client, msg, BOT)
+        entry = sink.await_args.args[0]
+        assert not entry.trigger_mind and not entry.reply_content and entry.reply_to_id == str(MSG - 1)
+
+
+async def test_renew_attachment_checks_ids_and_size_before_publishing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ch = setup_channel()
+    assert ch._client is not None
+    room = Mock(spec=discord.TextChannel, id=ROOM, guild=SimpleNamespace(id=GUILD))
+    ch._client.get_channel.return_value = room
+    original = make_message(attachment=True)
+    file = original.attachments[0]
+    file.filename = "../片段:?*" + "照片" * 80 + ".png"
+    file.url += "?signature=temporary"
+    room.fetch_message = AsyncMock(return_value=original)
+    monkeypatch.setattr(attachments, "get_upload_dir", lambda: str(tmp_path))
+    get = Mock(side_effect=[httpx.Response(200, content=b"ab"), httpx.Response(200, content=b"abc")])
+    monkeypatch.setattr(adapter, "async_network_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(get)))
+    args = (f"channel.{ROOM}", str(original.id), str(file.id))
+    assert "error" in json.loads(await ch.download_file(args[0], args[1], str(file.id + 1)))
+    original.channel.id += 1
+    assert "error" in json.loads(await ch.download_file(*args))
+    original.channel.id = ROOM
+    get.assert_not_called()
+    failed = await ch.download_file(*args)
+    assert "error" in json.loads(failed) and "temporary" not in failed
+    assert not list((tmp_path / "discord").iterdir())
+    result = await ch.download_file(*args)
+    data = json.loads(result)
+    target = Path(data["file_path"])
+    assert data["success"] and data["file_id"] == str(file.id) and "temporary" not in result
+    assert target.read_bytes() == b"abc" and target.suffix == ".png" and len(target.name.encode()) < 255
+    assert target.parent == tmp_path / "discord" and not set(':?*').intersection(target.name)
+    assert str(get.call_args.args[0].url) == file.url

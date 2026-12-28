@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import httpx
 
@@ -62,6 +63,7 @@ class UnconfirmedDelivery(Exception):
     """请求可能已提交，但没有可靠的结果。"""
 
 
+_Part = TypeVar("_Part", bound=Part)
 PartSender = Callable[[Part], Awaitable[str | SendResponse | None]]
 
 
@@ -78,7 +80,9 @@ def receipt_id(response: httpx.Response, field: str = "id") -> str:
     return value
 
 
-async def send_parts(plan: list[Part], send: PartSender) -> SendResponse:
+async def send_parts(
+    plan: list[_Part], send: Callable[[_Part], Awaitable[str | SendResponse | None]],
+) -> SendResponse:
     """仅在整批有明确回执时确认，保留受理中的 ID 和确实提交的前段。"""
     if not plan:
         return SendResponse(success=False, error="发送请求为空")

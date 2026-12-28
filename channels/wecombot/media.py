@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import re
 from email.message import Message
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -85,8 +84,7 @@ def _save(data: bytearray, key_text: str, name: str) -> Path:
         raise ValueError("企业微信附件为空或超过下载上限")
     folder = Path(get_upload_dir()) / "wecombot"
     folder.mkdir(exist_ok=True, parents=True)
-    filename = re.sub(r'[<>:"|?*\s]', "_", safe_filename(name)).strip(".") or "file"
-    target = folder / (uuid4().hex + "-" + filename.encode()[:200].decode(errors="ignore"))
+    target = folder / (uuid4().hex + "-" + safe_filename(name))
     try:
         target.write_bytes(plain)
     except OSError:

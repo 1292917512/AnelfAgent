@@ -20,8 +20,9 @@ from agent.channel.schemas import (
     SegmentType,
     SendRequest,
 )
-from agent.channel.utils.formatter import normalize_at_mentions
+from agent.channel.utils.formatter import chunk_text, normalize_at_mentions, utf16_length
 from agent.channel.utils.media import MAX_OUTBOUND_FILE_BYTES, resolve_local_file_path
+from channels._shared.messaging import Part
 
 from .config import DiscordConfig
 
@@ -50,11 +51,11 @@ def inbound(message: discord.Message, bot_id: int, cfg: DiscordConfig) -> Adapte
     reference = message.reference
     if reference and (reference.channel_id != message.channel.id or reference.type != discord.MessageReferenceType.default):
         reference = None
-    quoted = reference.resolved if reference else None
-    if reference and quoted is None:
-        cached = reference.cached_message
-        if cached and cached.channel.id == message.channel.id:
-            quoted = cached
+    quoted = (reference.resolved or reference.cached_message) if reference else None
+    if isinstance(quoted, discord.Message) and reference and (
+        quoted.id != reference.message_id or quoted.channel.id != message.channel.id
+    ):
+        quoted = None
     reply_to_bot = isinstance(quoted, discord.Message) and quoted.author.id == bot_id
     mentioned = any(user.id == bot_id for user in message.mentions)
     addressed = private or mentioned or reply_to_bot
@@ -65,7 +66,8 @@ def inbound(message: discord.Message, bot_id: int, cfg: DiscordConfig) -> Adapte
         kinds = {"image": SegmentType.IMAGE, "audio": SegmentType.AUDIO, "video": SegmentType.VIDEO}
         kind = SegmentType.VOICE if attachment.is_voice_message() else kinds.get(mime.partition("/")[0], SegmentType.FILE)
         segments.append(MessageSegment(type=kind, url=attachment.url, file_name=attachment.filename,
-                                       file_size=attachment.size, file_id=str(attachment.id), mime_type=mime))
+                                       file_size=attachment.size, file_id=str(attachment.id), mime_type=mime,
+                                       download_tool="discord_download_file", transient_url=True))
     if not text:
         text = " ".join([a.filename for a in message.attachments] + [s.name for s in message.stickers])
         if not text:
@@ -86,24 +88,12 @@ def inbound(message: discord.Message, bot_id: int, cfg: DiscordConfig) -> Adapte
 
 
 @dataclass(frozen=True)
-class Delivery:
-    text: str
-    path: Path | None = None
+class Delivery(Part):
     mentions: tuple[int, ...] = ()
 
 
 def _chunks(text: str, limit: int) -> list[str]:
-    """保留换行，按 UTF-16 长度限制分段，并保持完整的 Unicode 字符。"""
-    result: list[str] = []
-    start = width = 0
-    for index, character in enumerate(text):
-        size = 2 if ord(character) > 0xffff else 1
-        if width and width + size > limit:
-            result.append(text[start:index])
-            start, width = index, 0
-        width += size
-    result.append(text[start:])
-    return result
+    return chunk_text(text, limit, measure=utf16_length, markdown=True)
 
 
 def deliveries(request: SendRequest, file_limit: int, text_limit: int) -> list[Delivery]:
@@ -132,7 +122,7 @@ def deliveries(request: SendRequest, file_limit: int, text_limit: int) -> list[D
                 raise ValueError("附件超过当前 Discord 会话的上传限制")
             caption = normalize_at_mentions(seg.caption, mention)
             parts = _chunks(caption, text_limit)
-            result.append(Delivery(parts[0], path, tuple(mentions)))
+            result.append(Delivery(parts[0], path, mentions=tuple(mentions)))
             result.extend(Delivery(part, mentions=tuple(mentions)) for part in parts[1:])
         else:
             raise ValueError(f"Discord 不支持消息段 {seg.type.value}")

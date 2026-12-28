@@ -63,11 +63,8 @@ def media_segment(message: Any) -> MessageSegment | None:
 def _target(segment: MessageSegment, suffix: str = "") -> Path:
     digest = hashlib.sha256(segment.file_id.encode()).hexdigest()[:24]
     fallback = "attachment" + (suffix if re.fullmatch(r"\.[a-zA-Z0-9]{1,10}", suffix) else ".bin")
-    name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", safe_filename(segment.file_name, fallback)).strip(" .")
-    if len(name.encode("utf-8")) > 180:
-        suffix = Path(name).suffix[:16]
-        name = Path(name).stem.encode("utf-8")[:140].decode("utf-8", "ignore") + suffix
-    return Path(get_upload_dir()) / segment.type.value / f"{digest}_{name or fallback}"
+    name = safe_filename(segment.file_name, fallback)
+    return Path(get_upload_dir()) / segment.type.value / f"{digest}_{name}"
 
 
 def _reuse(target: Path, segment: MessageSegment) -> bool:

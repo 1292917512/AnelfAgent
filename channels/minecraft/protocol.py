@@ -4,6 +4,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from agent.channel.utils.formatter import chunk_text, utf16_length
+
 ONLINE_STATE = "online"
 
 GATHER_ITEM_LABELS: dict[str, str] = {
@@ -276,17 +278,7 @@ def split_chat(text: str, limit: int = 240) -> list[str]:
         line = line.strip()
         if not line:
             continue
-        part = ""
-        units = 0
-        for char in line:
-            size = len(char.encode("utf-16-le")) // 2
-            if units + size > limit:
-                chunks.append(part)
-                part, units = "", 0
-            part += char
-            units += size
-        if part:
-            chunks.append(part)
+        chunks.extend(chunk_text(line, limit, measure=utf16_length))
     if any(chunk.lstrip().startswith("/") for chunk in chunks):
         raise ValueError("游戏聊天回复不能作为斜杠命令发送")
     return chunks

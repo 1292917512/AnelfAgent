@@ -1209,3 +1209,32 @@ async def test_marks_lists_saved_locations(channel: MinecraftChannel, monkeypatc
 
     text = outbound.call_args.args[0].segments[0].content
     assert "矿洞口" in text and "湖边" in text
+
+
+@pytest.mark.parametrize("switch", [True, False])
+async def test_partial_whisper_keeps_confirmed_text_and_never_crosses_worlds(
+    channel: MinecraftChannel, monkeypatch: pytest.MonkeyPatch, switch: bool,
+) -> None:
+    cfg = channel.get_config()
+    first, family = "a" * 238, "👨‍👩‍👧‍👦"
+    calls: list[str] = []
+
+    async def send(name: str, args: dict[str, str]) -> None:
+        assert name == "whisper" and args["username"] == "Alice"
+        calls.append(args["message"])
+        if switch:
+            cfg.server_id = "another"
+        elif len(calls) == 2:
+            raise TimeoutError("ack lost")
+
+    monkeypatch.setattr(channel, "_call", send)
+    response = await channel.forward_message(SendRequest(
+        adapter_key="minecraft", channel=AdapterChannel(channel_id="local/Alice", channel_type=ChannelType.PRIVATE),
+        segments=[SendSegment(content=first + family + "x" * 300)],
+    ))
+    assert (response.outcome, response.parts_completed, response.parts_total) == ("partial", 1, 3)
+    assert response.confirmed_content == calls[0] == first
+    assert response.part_outcome == ("failed" if switch else "unknown")
+    assert len(calls) == (1 if switch else 2)
+    if not switch:
+        assert calls[1].startswith(family)

@@ -110,6 +110,7 @@ class MessageSegment(BaseModel):
     media_group_id: str = ""
     download_status: Literal["", "pending", "failed", "too_large"] = ""
     download_tool: str = ""
+    transient_url: bool = False  # 短效链接只供当轮读取，历史按原生位置重取
 
 
 class SendSegment(BaseModel):
