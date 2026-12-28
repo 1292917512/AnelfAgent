@@ -14,6 +14,8 @@ from agent.channel.schemas import SegmentType, SendRequest, SendResponse
 from agent.channel.utils.formatter import chunk_text, normalize_at_mentions
 from agent.channel.utils.media import MAX_OUTBOUND_FILE_BYTES, resolve_local_file_path
 
+from .receipts import common_progress
+
 
 @dataclass(frozen=True)
 class Part:
@@ -102,17 +104,18 @@ async def send_parts(
         try:
             receipt = await send(part)
             if isinstance(receipt, SendResponse):
-                status = receipt.status
                 payload = receipt.model_dump(exclude_none=True)
                 mids = native_message_ids(payload)
                 if receipt.outcome == "pending" and not receipt.error:
                     if not mids:
                         raise UnconfirmedDelivery("受理凭据缺少消息 ID")
-                    pending = pending or status or "accepted"
+                    pending = common_progress(pending, receipt.status) or "accepted"
                 elif not confirms_send(payload):
                     if receipt.outcome == "unknown":
                         raise UnconfirmedDelivery(receipt.error or "未确认发送")
                     raise ValueError(receipt.error or "发送被拒")
+                else:
+                    status = common_progress(status, receipt.status)
                 ids.extend(mids)
                 files.extend(receipt.file_ids or ())
                 quote = quote or receipt.submitted_reply_to
@@ -131,7 +134,8 @@ async def send_parts(
             return SendResponse(
                 success=False, message_id=ids[0] if ids else None, message_ids=ids, status=pending or None,
                 outcome="partial" if index else outcome, part_outcome=outcome, parts_completed=index,
-                parts_total=len(plan), accepted_parts=[p.history_text for p in plan[:index]] if pending else None,
+                parts_total=len(plan),
+                accepted_parts=[p.history_text for p in plan[:index]] if pending or status == "sent" else None,
                 confirmed_content="".join(p.history_text for p in plan[:index]) if index and not pending else None,
                 submitted_reply_to=quote, submitted_thread=thread, file_ids=files or None, methods=methods or None,
                 error=f"第 {index + 1}/{len(plan)} 段发送失败，前 {index} 段已受理: {detail}",
@@ -140,5 +144,5 @@ async def send_parts(
         success=not pending, message_id=ids[0] if ids else None, message_ids=ids, status=pending or status,
         outcome="pending" if pending else None, submitted_reply_to=quote, submitted_thread=thread,
         file_ids=files or None, methods=methods or None,
-        accepted_parts=[p.history_text for p in plan] if pending and len(plan) > 1 else None,
+        accepted_parts=[p.history_text for p in plan] if (pending or status == "sent") and len(plan) > 1 else None,
     )

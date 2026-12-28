@@ -192,9 +192,12 @@ def test_exhausted_turn_keeps_real_delivery_controls(state):
         "content": "x" * 20000, "success": state == "sent", "message_id": "native",
         "tracking": state == "accepted", "outcome": "pending" if state == "accepted" else state,
         "delivery": delivery_tags("channel", state, scope),
+        **({"completed_segments": [2], "failed_segments": [1]} if state == "unknown" else {}),
     })
     for compact in (_truncate_json_output("send_message", original, 200), _receipt_summary(original, "预算已耗尽")):
         parsed = json.loads(compact)
         assert parsed["message_id"] == "native" and len(compact) < 700
+        if state == "unknown":
+            assert (parsed["completed_segments"], parsed["failed_segments"]) == ([2], [1])
         assert accepted_delivery_scope(parsed) == (scope if state == "accepted" else "")
         assert confirmed_delivery_scope(parsed) == (scope if state == "sent" else "")

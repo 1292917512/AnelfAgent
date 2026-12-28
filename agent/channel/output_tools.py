@@ -387,18 +387,16 @@ async def execute_send_action(
         parsed, confirmed = _check_send_result(raw, channel_id, target_id)
         voice_cid = parsed.pop("_voice_cid", "")
         prefix = parsed.pop("confirmed_content", "") or ""
-        pending = parsed.get("outcome") == "pending"
         partial = parsed.get("outcome") == "partial"
         ids = native_message_ids(parsed)
-        receipt_status = await track_submission(
+        receipt_status, tracked = await track_submission(
             getattr(ch, "track_delivery", None), parsed, target_scope, frozen, record_content, relay_from=relay_from,
         )
         parsed["delivery"] = delivery_tags(delivery_mode, receipt_status, target_scope)
-        # 早到的回调已通过回执处理器保存正文、核销冻结的输入。本轮只补记发送事实。
-        settled = pending and receipt_status == "sent"
-        confirmed = confirmed or settled
+        confirmed = receipt_status == "sent"
         if confirmed:
-            await confirm_delivery(reply_scope, frozenset() if settled else observed, interim=interim)
+            # 回执处理器已经保存正文并核销冻结的输入，本轮只补记发送事实。
+            await confirm_delivery(reply_scope, frozenset() if tracked else observed, interim=interim)
             note_outbound(target_scope, thinker, outbound_preview or operation)
         _attach_target_resolution_meta(
             parsed,
@@ -414,7 +412,7 @@ async def execute_send_action(
                 from agent.artifacts import confirm_file_delivery
                 confirm_file_delivery(file_path, target_scope, parsed.get("message_id"))
             media = MediaMessage.model_validate(parsed["media"]) if parsed.get("media") else None
-            if not settled and (record_content or media is not None):
+            if not tracked and (record_content or media is not None):
                 saved = await _record_sent_reply(
                     resolved_target_id, record_content or (media.caption or "[媒体]" if media else ""), channel_type,
                     session_id=session_id, adapter_key=channel_id, resolved_scope=(scope_type, scope_id),
@@ -435,7 +433,7 @@ async def execute_send_action(
         elif receipt_status == "accepted":
             log(f"{operation}已受理: [{channel_id}] -> {target_id}", tag="通道")
         elif partial:
-            if prefix:
+            if prefix and not tracked:
                 parsed["history_saved"] = await _record_sent_reply(
                     resolved_target_id, prefix, channel_type, adapter_key=channel_id,
                     resolved_scope=(scope_type, scope_id), message_ids=ids,

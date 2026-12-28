@@ -8,7 +8,7 @@ import time
 
 import aiosqlite
 
-from agent.channel.receipts import DeliveryWatch, ReceiptState, receipt_sink
+from agent.channel.receipts import DeliveryWatch, PartialReceipt, TrackingResult, receipt_sink
 from core.log import log
 
 _RETAIN = 7 * 86400
@@ -18,6 +18,13 @@ _SENT = _DELIVERED | {"sent"}
 _TERMINAL = _FAILED | _SENT
 _STAGE = {"accepted": 0, "scheduled": 0, "queued": 1, "sending": 2, "sent": 3,
           **dict.fromkeys(_FAILED, 4), "delivered": 5, "read": 6}
+
+
+def common_progress(current: str | None, reported: str | None) -> str | None:
+    """逐段合并进度时保留所有分段均已到达的阶段。"""
+    if not reported or (current and _STAGE.get(current, 0) <= _STAGE.get(reported, 0)):
+        return current
+    return reported
 
 
 async def initialize(db: aiosqlite.Connection) -> None:
@@ -53,7 +60,7 @@ class ReceiptBook:
             if row and row[0]:
                 await self._reconcile(row[0])
 
-    async def track(self, watch: DeliveryWatch) -> ReceiptState | None:
+    async def track(self, watch: DeliveryWatch) -> TrackingResult:
         batch = watch.message_ids[0]
         async with self._lock:
             async with self.db.execute(
@@ -83,7 +90,7 @@ class ReceiptBook:
 
     async def _finish_parts(
         self, watch: DeliveryWatch, by_id: dict[str, str], *, expired: bool,
-    ) -> ReceiptState:
+    ) -> TrackingResult:
         """整批无法结算时，分别保留已发事实和仍需跟踪的分段，任何单段都不能清除原来信。"""
         failed = tuple(mid for mid in watch.message_ids if by_id[mid] in _FAILED)
         pending = tuple(mid for mid in watch.message_ids if by_id[mid] not in _TERMINAL)
@@ -113,9 +120,14 @@ class ReceiptBook:
             "UPDATE receipts AS r SET batch=id, watch=(SELECT value FROM json_each(?) WHERE key=r.id) WHERE batch=?",
             (json.dumps(remaining, ensure_ascii=False), watch.message_ids[0]),
         )
+        if failed and len(failed) < len(watch.message_ids):
+            return PartialReceipt(
+                completed=tuple(i for i, mid in enumerate(watch.message_ids, 1) if by_id[mid] in _SENT),
+                failed=tuple(i for i, mid in enumerate(watch.message_ids, 1) if by_id[mid] in _FAILED),
+            )
         return "failed" if failed else "unknown"
 
-    async def _reconcile(self, batch: str, *, registered: bool = False) -> ReceiptState | None:
+    async def _reconcile(self, batch: str, *, registered: bool = False) -> TrackingResult:
         try:
             rows = await self.db.execute_fetchall("SELECT watch FROM receipts WHERE id=? AND watch IS NOT NULL", (batch,))
             if not rows:

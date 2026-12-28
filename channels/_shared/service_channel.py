@@ -17,7 +17,7 @@ from agent.channel import async_network_client
 from agent.channel.base import BaseChannel, ChannelConfig
 from agent.channel.channel_types import ChannelStatus
 from agent.channel.group_trigger import GroupMentionConfig
-from agent.channel.receipts import DeliveryWatch, ReceiptState
+from agent.channel.receipts import DeliveryWatch, TrackingResult
 from agent.channel.schemas import (
     AdapterMessage,
     ChannelInfo,
@@ -166,7 +166,7 @@ class ServiceChannel(BaseChannel[C]):
         """分段前只解析一次目标。需要远端查证的频道返回绑定了目标的提交函数。"""
         return partial(self.post, request)
 
-    async def track_delivery(self, watch: DeliveryWatch) -> ReceiptState | None:
+    async def track_delivery(self, watch: DeliveryWatch) -> TrackingResult:
         return await self.inbox.receipts.track(watch)
 
     async def forward_message(self, request: SendRequest) -> SendResponse:
