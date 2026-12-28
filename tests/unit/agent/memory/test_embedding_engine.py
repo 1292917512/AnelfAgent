@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
 from aiolimiter import AsyncLimiter
 
 from agent.memory.embedding import Embedder
@@ -169,6 +170,78 @@ class TestQueryCache:
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def test_fused_query_is_shared_and_returns_independent_vectors(self) -> None:
+        class VisionClient(FakeClient):
+            supports_multimodal_embedding = True
+            config_revision = "a"
+
+            async def embed_multimodal(self, contents: list[dict[str, str]]) -> list[list[float]]:
+                self.calls.append([next(iter(item.values())) for item in contents])
+                await asyncio.sleep(0)
+                return [[1., 0.], [3., 2.]]
+
+        client = VisionClient()
+        e = _make_embedder(client)
+        vectors = await asyncio.gather(*(e.embed_image("b|c", text="a") for _ in range(8)))
+        assert vectors == [[2., 1.]] * 8
+        assert client.calls == [["a", "b|c"]]
+        for vec in vectors:
+            assert vec is not None and vec[0] == 2.
+            vec[0] = 99.
+        assert await e.embed_image("b|c", text="a") == [2., 1.]
+        await e.embed_image("c", text="a|b")
+        client.config_revision = "b"
+        assert e.dimensions is None
+        await e.embed_image("b|c", text="a")
+        assert client.calls == [["a", "b|c"], ["a|b", "c"], ["a", "b|c"]]
+
+    async def test_disabled_cache_and_small_capacity(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = FakeClient()
+        e = _make_embedder(client)
+        ttl, size = 0., 1
+        monkeypatch.setattr(engine_module, "get_config_float",
+                            lambda key, default: ttl if key == "embed_query_cache_ttl_seconds" else default)
+        monkeypatch.setattr(engine_module, "get_config_int",
+                            lambda key, default: size if key == "embed_query_cache_size" else default)
+        await e.embed_query("a")
+        ttl = 60.
+        for key in ("a", "a", "b", "a"):
+            await e.embed_query(key)
+        size = 0
+        await e.embed_query("a")
+        size = 1
+        await e.embed_query("a")
+        assert client.calls == [["a"], ["a"], ["b"], ["a"], ["a"], ["a"]]
+
+    async def test_retired_model_cannot_backfill_or_change_probe_state(self) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class Client(FakeClient):
+            config_revision = "old"
+
+            async def embed(self, texts: list[str]) -> list[list[float]]:
+                if self.config_revision == "old":
+                    started.set()
+                    await release.wait()
+                    if texts == ["ping"]:
+                        raise RuntimeError("offline")
+                    return [[1.]]
+                return await super().embed(texts)
+
+        client = Client()
+        e = _make_embedder(client)
+        task = asyncio.create_task(e.embed_text(["old"]))
+        await asyncio.wait_for(started.wait(), 2)
+        started.clear()
+        probe = asyncio.create_task(e.probe())
+        await asyncio.wait_for(started.wait(), 2)
+        client.config_revision = "new"
+        release.set()
+        assert await task == []
+        assert not await probe
+        assert e.available and e.dimensions is None
+        assert await e.embed_query("new") == [1., 0., 0., 0.]
 
     async def test_repeated_query_hits_cache(self) -> None:
         """相同查询在 TTL 内命中缓存，不再调用端点。"""

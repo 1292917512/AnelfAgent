@@ -16,9 +16,10 @@ Token：减少简单识图的推理消耗，不缩减图片分辨率或正文预
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import aclosing, contextmanager
-from typing import Any, AsyncGenerator, Dict, List, Optional, Set
+from functools import partial
+from typing import Any, AsyncGenerator, Dict, List, Optional, Set, TypeVar
 from uuid import uuid4
 
 import httpx
@@ -59,10 +60,12 @@ from agent.llm.config import (
     LLMClientConfig,
     ModelType,
 )
+from agent.llm.embeddings import InvalidEmbedding, ordered_embeddings
 from agent.llm.network import ModelHTTPClient, ModelHTTPHandler, model_network, model_request, network_stream
 from agent.llm.protocol import ChatProtocol, is_native_responses_provider
 from agent.llm.providers import DRIVERS, ProviderError, get_driver
 from agent.llm.providers.catalog import CATALOG
+from agent.llm.providers.embedding import embedding_route
 from agent.llm.providers.speed import SPEED_FIELDS, SpeedRun
 from agent.llm.providers.speed import capabilities as speed_capabilities
 from agent.llm.reasoning import (
@@ -96,6 +99,8 @@ from agent.llm.types import (
 from agent.llm.url_utils import join_endpoint
 from core.entity import BaseEntity, EntityType
 from core.log import debug, info, log
+
+_EmbeddingInput = TypeVar("_EmbeddingInput", str, dict[str, str])
 
 litellm.suppress_debug_info = True
 litellm.drop_params = True
@@ -1446,44 +1451,50 @@ class LLMClient(BaseEntity):
     # Embedding
     # ------------------------------------------------------------------
 
-    # DashScope 原生向量端点（OpenAI 兼容模式不支持多模态系列模型）：
-    # 多模态模型（supports_vision）走 multimodal-embedding，纯文本模型走 text-embedding
-    _DASHSCOPE_EMBED_PATH = "/services/embeddings/multimodal-embedding/multimodal-embedding"
-    _DASHSCOPE_TEXT_EMBED_PATH = "/services/embeddings/text-embedding/text-embedding"
-
-    def _is_dashscope_native(self) -> bool:
-        """是否为 DashScope 原生端点（非 OpenAI 兼容模式）。
-
-        显式配置 embedding_protocol 优先；缺省按 base_url host 推断
-        （同供应商两套协议的兼容兜底，可被显式配置覆盖）。
-        """
-        proto = (self.config.embedding_protocol or "").strip().lower()
-        if proto:
-            return proto == "dashscope_native"
-        url = self.config.base_url or ""
-        return "dashscope.aliyuncs.com" in url and "compatible-mode" not in url
-
     @property
     def supports_multimodal_embedding(self) -> bool:
-        """是否支持图片等多模态向量化（当前仅 DashScope 原生多模态向量 API）。"""
-        return self._is_dashscope_native() and self.config.supports_vision
+        """当前模型和端点是否同时支持图文嵌入。"""
+        return self.config.supports_vision and embedding_route(self.config).native is not None
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        """文本嵌入（默认通过 litellm 统一路由；DashScope 原生端点按模型能力分流）。
+        """按模型协议嵌入文本，按原输入顺序返回。"""
+        native = embedding_route(self.config).native
+        if not native:
+            return await self._embed_batches(texts, self._embed_sdk)
+        if self.config.supports_vision:
+            return await self.embed_multimodal([{"text": text} for text in texts])
+        return await self._embed_batches(texts, partial(native, self._direct_http(), self.config, False))
 
-        配置 embedding_max_batch 时按供应商单批上限自动拆分请求并按序拼接。
-        """
+    async def embed_multimodal(self, contents: list[dict[str, str]]) -> list[list[float]]:
+        """每个 text/image 输入项返回一个向量，融合方式由调用方决定。"""
+        native = embedding_route(self.config).native
+        if not native:
+            raise RuntimeError("当前端点不支持多模态向量")
+        return await self._embed_batches(contents, partial(native, self._direct_http(), self.config, True))
+
+    async def _embed_batches(
+        self,
+        inputs: list[_EmbeddingInput],
+        request: Callable[[list[_EmbeddingInput]], Awaitable[object]],
+    ) -> list[list[float]]:
+        """同一调用的所有分批必须来自同一模型配置、同一维度。"""
         self._ensure_configured()
-        max_batch = self.config.embedding_max_batch
-        if max_batch > 0 and len(texts) > max_batch:
-            results: list[list[float]] = []
-            for i in range(0, len(texts), max_batch):
-                results.extend(await self.embed(texts[i:i + max_batch]))
-            return results
-        if self._is_dashscope_native():
-            if self.config.supports_vision:
-                return await self.embed_multimodal([{"text": t} for t in texts])
-            return await self._embed_dashscope_native_text(texts)
+        if not inputs:
+            return []
+        revision = self.config_revision
+        size = self.config.embedding_max_batch or len(inputs)
+        dimensions = self.config.embedding_dims
+        results: list[list[float]] = []
+        for offset in range(0, len(inputs), size):
+            batch = inputs[offset:offset + size]
+            rows = await request(batch)
+            if revision != self.config_revision:
+                raise InvalidEmbedding("向量请求期间模型配置已变更")
+            results.extend(ordered_embeddings(rows, len(batch), dimensions))
+            dimensions = len(results[0])
+        return results
+
+    async def _embed_sdk(self, texts: list[str]) -> object:
         kwargs: Dict[str, Any] = {
             "model": self.config.litellm_embed_model,
             "input": texts,
@@ -1510,47 +1521,7 @@ class LLMClient(BaseEntity):
             kwargs["client"] = self._get_http_handler()
         async with model_request(self._get_http_client(), endpoint, kwargs):
             resp = await litellm.aembedding(**kwargs)
-        return [item["embedding"] for item in resp.data]
-
-    async def embed_multimodal(self, contents: list[dict]) -> list[list[float]]:
-        """DashScope 原生多模态向量。
-
-        Args:
-            contents: {"text": "..."} / {"image": "URL 或 data URL"} 列表，
-                返回与 contents 按 index 对齐的向量列表。
-        """
-        self._ensure_configured()
-        if not self._is_dashscope_native():
-            raise RuntimeError("多模态向量当前仅支持 DashScope 原生端点")
-        url = self.config.base_url.rstrip("/") + self._DASHSCOPE_EMBED_PATH
-        payload: Dict[str, Any] = {"model": self.config.model, "input": {"contents": contents}}
-        if self.config.embedding_dims > 0:
-            payload["parameters"] = {"dimension": self.config.embedding_dims}
-        data = await self._dashscope_embed_request(url, payload)
-        embeddings = data.get("output", {}).get("embeddings", [])
-        ordered = sorted(embeddings, key=lambda e: e.get("index", 0))
-        return [e["embedding"] for e in ordered]
-
-    async def _embed_dashscope_native_text(self, texts: list[str]) -> list[list[float]]:
-        """DashScope 原生纯文本向量（text-embedding 端点）。"""
-        url = self.config.base_url.rstrip("/") + self._DASHSCOPE_TEXT_EMBED_PATH
-        payload: Dict[str, Any] = {"model": self.config.model, "input": {"texts": texts}}
-        if self.config.embedding_dims > 0:
-            payload["parameters"] = {"dimension": self.config.embedding_dims}
-        data = await self._dashscope_embed_request(url, payload)
-        embeddings = data.get("output", {}).get("embeddings", [])
-        ordered = sorted(embeddings, key=lambda e: e.get("index", 0))
-        return [e["embedding"] for e in ordered]
-
-    async def _dashscope_embed_request(self, url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """DashScope 原生向量端点请求（复用直连连接池与有效代理）。"""
-        headers = {"Content-Type": "application/json"}
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
-        headers.update(self.config.extra_headers)
-        resp = await self._direct_http().post(url, json=payload, headers=headers)
-        resp.raise_for_status()
-        return resp.json()
+        return resp.data
 
     # ------------------------------------------------------------------
     # Text Completion（/completions 端点）

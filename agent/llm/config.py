@@ -211,7 +211,7 @@ class LLMClientConfig:
     embedding_dims: int = 0
     # embedding 单批文本数上限（供应商限制，如 text-embedding-v4 限 10）；0 = 不限制
     embedding_max_batch: int = 0
-    # embedding 协议：空 = 按 base_url 自动推断（host 含 dashscope 原生域名的走原生
+    # embedding 协议：空 = 按 base_url 自动推断（host 为 dashscope 原生域名的走原生
     # 多模态协议，其余走 OpenAI 兼容）；显式 "dashscope_native" / "openai" 强制指定
     embedding_protocol: str = ""
     # 节点本地缓存的连接池亲和：None = 按 api_type 默认（anthropic 开），

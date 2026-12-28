@@ -16,7 +16,7 @@
 故障恢复由后台 EmbeddingWorker 的 probe 探测负责；引擎处于故障状态时
 所有调用直接短路，避免各路径反复冲击不可用端点。
 
-模型可见：查询结果和失败降级不变，相同文本在排队后复用已完成向量。
+模型可见：查询结果和失败降级不变，相同文本或图文在排队后复用已完成向量。
 Token 影响：减少重复 embedding 请求，不增加模型输入。
 缓存影响：复用有界查询缓存，配置变更拒绝旧请求回填；不触碰 LLM 前缀。
 """
@@ -25,7 +25,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Dict, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 from aiolimiter import AsyncLimiter
 
@@ -34,6 +35,9 @@ from core.log import log
 
 from ..memory_utils import hash_text
 from .usage import record_embedding_call
+
+if TYPE_CHECKING:
+    from agent.llm import LLMClient
 
 _ENGINE_CONFIGS = {
     "memory/embedding": {
@@ -147,6 +151,44 @@ class _PriorityGate:
             self._cond.notify_all()
 
 
+@dataclass
+class _EmbeddingSpace:
+    """单次模型配置对应的向量空间。对象被替换时，在途任务仍持有原空间。"""
+
+    revision: str
+    dimensions: int | None = None
+    _cache: dict[str, tuple[list[float], float]] = field(default_factory=dict)
+
+    def _trim(self, reserve: int = 0) -> float:
+        ttl = get_config_float("embed_query_cache_ttl_seconds", 300.0)
+        capacity = get_config_int("embed_query_cache_size", 256)
+        if ttl <= 0 or capacity <= 0:
+            self._cache.clear()
+            return 0.0
+        while len(self._cache) + reserve > capacity:
+            self._cache.pop(next(iter(self._cache)))
+        return ttl
+
+    def get(self, key: str) -> list[float] | None:
+        ttl = self._trim()
+        hit = self._cache.get(key)
+        if hit and time.monotonic() - hit[1] < ttl:
+            return hit[0].copy()
+        self._cache.pop(key, None)
+        return None
+
+    def put(self, key: str, vec: list[float]) -> None:
+        if self._trim(reserve=1):
+            self._cache[key] = (vec.copy(), time.monotonic())
+
+    def accept(self, results: list[list[float]]) -> None:
+        width = len(results[0])
+        if self.dimensions is not None and width != self.dimensions:
+            from agent.llm.embeddings import InvalidEmbedding
+            raise InvalidEmbedding("同一模型配置返回了不同维度的向量")
+        self.dimensions = width
+
+
 class Embedder:
     """文本嵌入引擎，通过 LLMManager 按用途域查找 ModelType.EMBEDDING 客户端。
 
@@ -158,20 +200,30 @@ class Embedder:
     def __init__(self, purpose: str = "text") -> None:
         self._purpose = purpose
         self._available: Optional[bool] = None
-        self._dims: Optional[int] = None
+        self._space = _EmbeddingSpace("")
         self._limiter: Optional[AsyncLimiter] = None
         self._limiter_spec: Optional[Tuple[int, float]] = None
         self._gate = _PriorityGate()
-        self._query_cache: Dict[str, Tuple[list[float], float]] = {}
 
-    def _get_client(self):
+    def _get_client(self) -> LLMClient | None:
         from agent.llm import get_llm_manager
         return get_llm_manager().get_embedding_client(self._purpose)
 
+    def _resolve_client(self) -> LLMClient | None:
+        client = self._get_client()
+        revision = getattr(client, "config_revision", "")
+        if revision != self._space.revision:
+            self._reset(revision)
+        return client
+
+    def _current(self, space: _EmbeddingSpace) -> bool:
+        self._resolve_client()
+        return space is self._space
+
     @property
     def available(self) -> bool:
+        client = self._resolve_client()
         if self._available is None:
-            client = self._get_client()
             self._available = client is not None
             if client:
                 name = getattr(client, "name", None) or getattr(getattr(client, "config", None), "name", "?")
@@ -182,7 +234,8 @@ class Embedder:
 
     @property
     def dimensions(self) -> Optional[int]:
-        return self._dims
+        self._resolve_client()
+        return self._space.dimensions
 
     @property
     def client_name(self) -> str:
@@ -199,14 +252,13 @@ class Embedder:
 
     def invalidate(self) -> None:
         """配置变更后重新检测（含限速器与查询缓存重建）。"""
+        self._reset("")
+
+    def _reset(self, revision: str) -> None:
+        self._space = _EmbeddingSpace(revision)
         self._available = None
         self._limiter = None
         self._limiter_spec = None
-        self._query_cache = {}
-
-    def _ready(self) -> bool:
-        """调用前置检查：故障状态短路，恢复由后台 probe 负责。"""
-        return self.available and self._get_client() is not None
 
     def _get_limiter(self) -> AsyncLimiter:
         """后台批量共享限速器（惰性构建；配置值变化时自动重建，保存即生效）。"""
@@ -219,132 +271,60 @@ class Embedder:
             self._limiter_spec = spec
         return self._limiter
 
-    async def _call(self, texts: list[str]) -> list[list[float]]:
-        """发起一次 embedding API 调用并记录状态，失败时抛出异常由上层策略处理。"""
-        client = self._get_client()
-        if not client:
-            raise RuntimeError("无可用 embedding 客户端")
-        result = await client.embed(texts)
-        record_embedding_call(texts=len(texts), chars=sum(len(t) for t in texts))
-        if result and self._dims is None:
-            self._dims = len(result[0])
-            log(f"Embedding 维度: {self._dims}", "DEBUG", tag="思维")
-        self._available = True
-        return result
-
-    # ------------------------------------------------------------------
-    # 交互式（对话路径）
-    # ------------------------------------------------------------------
-
-    def _cache_get(self, key: str) -> Optional[list[float]]:
-        ttl = max(0.0, get_config_float("embed_query_cache_ttl_seconds", 300.0))
-        hit = self._query_cache.get(key)
-        if hit and ttl > 0 and time.monotonic() - hit[1] < ttl:
-            return hit[0]
-        self._query_cache.pop(key, None)
-        return None
-
-    def _cache_put(self, key: str, vec: list[float]) -> None:
-        capacity = max(16, get_config_int("embed_query_cache_size", 256))
-        if len(self._query_cache) >= capacity:
-            oldest = min(self._query_cache, key=lambda k: self._query_cache[k][1])
-            self._query_cache.pop(oldest, None)
-        self._query_cache[key] = (vec, time.monotonic())
-
-    async def embed_query(self, text: str) -> Optional[list[float]]:
-        """交互式单条 embedding：短超时、优先调度、结果短时缓存，失败返回 None。
-
-        本方法只做限时降级，不改变可用性状态：超时多为与后台回填的瞬时
-        争抢而非端点故障，可用性状态机由后台路径（embed_text 重试耗尽 /
-        probe 探测）掌管，避免单次超时误杀后续所有轮次的向量召回。
-        """
-        if not text.strip() or not self._ready():
+    async def embed_query(self, text: str) -> list[float] | None:
+        """交互式单条查询。超时和失败只影响当前查询，后台负责故障探测。"""
+        if not text.strip() or not self.available:
             return None
-        key = hash_text(text)
-        cached = self._cache_get(key)
-        if cached is not None:
-            return cached
-        timeout = max(0.5, get_config_float("embed_query_timeout_seconds", 15.0))
-        try:
-            results = await asyncio.wait_for(
-                self._gated_call([text], priority=True, query_key=key), timeout=timeout)
-        except asyncio.TimeoutError:
-            log(f"Embedding 查询超时（{timeout:.0f}s，本次降级 FTS-only）", "WARNING", tag="思维")
-            return None
-        except Exception as exc:
-            log(f"Embedding 查询失败（本次降级 FTS-only）: {exc}", "WARNING", tag="思维")
-            return None
-        if not results:
-            return None
-        preview = text[:50].replace("\n", " ")
-        log(f"Embedding 查询: \"{preview}\" → {len(results[0])}维", "DEBUG", tag="思维")
-        return results[0]
+        return await self._query(hash_text(text), [text])
 
     @property
     def supports_vision_embedding(self) -> bool:
         """当前 embedding 客户端是否支持图片向量化（文本/图片同一向量空间）。"""
-        client = self._get_client()
-        return bool(client and getattr(client, "supports_multimodal_embedding", False))
+        client = self._resolve_client()
+        return bool(client and client.supports_multimodal_embedding)
 
-    async def embed_image(self, image: str, *, text: str = "") -> Optional[list[float]]:
-        """交互式图片向量化（URL 或 data URL），策略同 embed_query：限时降级、不改状态。
-
-        图片与文本处于同一向量空间，文本查询向量可直接检索图片。
-        text 非空时同请求嵌入文本与图片并做均值池化：融合向量同时保留
-        视觉内容与描述语义（服务端不支持单条融合，按内容分别返回后池化）。
-        当前端点不支持多模态向量时返回 None（调用方回退描述文本嵌入）。
-        """
-        if not image or not self._ready() or not self.supports_vision_embedding:
+    async def embed_image(self, image: str, *, text: str = "") -> list[float] | None:
+        """图片与可选描述按内容分别嵌入，缓存均值池化后的向量。"""
+        if not image or not self.available or not self.supports_vision_embedding:
             return None
-        key = "img:" + hash_text(f"{text}|{image}")
-        cached = self._cache_get(key)
+        text = text if text.strip() else ""
+        key = "img:" + hash_text(f"{len(text)}:{text}{image}")
+        return await self._query(key, [text] if text else [], image=image)
+
+    async def _query(self, key: str, texts: list[str], *, image: str = "") -> list[float] | None:
+        cached = self._space.get(key)
         if cached is not None:
             return cached
-        contents = ([{"text": text}] if text.strip() else []) + [{"image": image}]
         timeout = max(0.5, get_config_float("embed_query_timeout_seconds", 15.0))
         try:
-            results = await asyncio.wait_for(
-                self._gated_call(contents, priority=True, multimodal=True),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            log(f"Embedding 图片超时（{timeout:.0f}s，本次降级）", "WARNING", tag="思维")
-            return None
+            async with asyncio.timeout(timeout):
+                results = await self._gated_call(texts, self._space, query_key=key, image=image)
+            return results[0] if results else None
+        except TimeoutError:
+            log(f"Embedding 查询超时（{timeout:.0f}s，本次降级）", "WARNING", tag="思维")
         except Exception as exc:
-            log(f"Embedding 图片失败（本次降级）: {exc}", "WARNING", tag="思维")
-            return None
-        if not results:
-            return None
-        vec = (
-            results[0]
-            if len(results) == 1
-            else [sum(vals) / len(results) for vals in zip(*results, strict=False)]
-        )
-        log(f"Embedding 图片（{'融合' if text.strip() else '纯图'}）→ {len(vec)}维", "DEBUG", tag="思维")
-        self._cache_put(key, vec)
-        return vec
-
-    # ------------------------------------------------------------------
-    # 后台批量（回填/索引）
-    # ------------------------------------------------------------------
+            log(f"Embedding 查询失败（本次降级）: {exc}", "WARNING", tag="思维")
+        return None
 
     async def embed_text(self, texts: list[str]) -> list[list[float]]:
         """后台批量 embedding：共享限速 + 优先级门让行 + 抖动重试，最终失败返回 []。"""
-        # 空文本会导致部分 embedding API 整批 400，以占位符兜底
-        texts = [t if t.strip() else " " for t in texts]
-        if not texts or not self._ready():
+        if not texts or not self.available:
             return []
-        attempts = 1 + max(0, get_config_int("embed_max_retries", 2))
+        from agent.llm.embeddings import InvalidEmbedding
         from agent.llm.retry import jittered_backoff
+
+        texts = [t if t.strip() else " " for t in texts]
+        space = self._space
+        attempts = 1 + max(0, get_config_int("embed_max_retries", 2))
         for attempt in range(1, attempts + 1):
             try:
                 async with self._get_limiter():
-                    result = await self._gated_call(texts, priority=False)
-                log(f"Embedding 批量: {len(texts)} 条文本 → {len(result)} 个向量", "DEBUG", tag="思维")
-                return result
+                    return await self._gated_call(texts, space)
             except Exception as exc:
+                if not self._current(space):
+                    return []
                 reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-                if attempt >= attempts:
+                if isinstance(exc, InvalidEmbedding) or attempt >= attempts:
                     log(f"Embedding 批量失败（降级 FTS-only）: {reason}", "WARNING", tag="思维")
                     self._available = False
                     return []
@@ -353,62 +333,61 @@ class Embedder:
                 await asyncio.sleep(delay)
         return []
 
-    async def _call_multimodal(self, contents: list[dict]) -> list[list[float]]:
-        """多模态向量调用（text/image contents），失败抛出由上层策略处理。"""
-        client = self._get_client()
-        if not client:
-            raise RuntimeError("无可用 embedding 客户端")
-        result = await client.embed_multimodal(contents)
-        record_embedding_call(
-            texts=len(contents),
-            chars=sum(len(str(c.get("text", ""))) for c in contents),
-        )
-        if result and self._dims is None:
-            self._dims = len(result[0])
-            log(f"Embedding 维度: {self._dims}", "DEBUG", tag="思维")
-        self._available = True
-        return result
+    @staticmethod
+    async def _invoke(client: LLMClient, texts: list[str], image: str) -> list[list[float]]:
+        """单次逻辑请求。图文共同描述一个查询，融合后再交给调度层。"""
+        count = len(texts) + bool(image)
+        if image:
+            contents = [{"text": text} for text in texts] + [{"image": image}]
+            results = await client.embed_multimodal(contents)
+        else:
+            results = await client.embed(texts)
+        record_embedding_call(texts=count, chars=sum(map(len, texts)))
+        if image and len(results) > 1:
+            return [[sum(values) / len(results) for values in zip(*results, strict=True)]]
+        return results
 
     async def _gated_call(
-        self,
-        payload: list,
-        *,
-        priority: bool,
-        multimodal: bool = False,
-        query_key: str = "",
+        self, texts: list[str], space: _EmbeddingSpace, *, query_key: str = "", image: str = "",
     ) -> list[list[float]]:
-        """经有界优先级门执行 API 调用；缓存复核防止重复请求。"""
+        """排队后再核对配置和缓存，旧请求只可返回原交互调用方。"""
+        priority = bool(query_key)
         await self._gate.acquire(priority=priority, key=query_key)
         try:
-            cache = self._query_cache
+            client = self._resolve_client()
+            if not client or space is not self._space:
+                return []
             if query_key:
-                cached = self._cache_get(query_key)
+                cached = self._space.get(query_key)
                 if cached is not None:
                     return [cached]
-            if multimodal:
-                return await self._call_multimodal(payload)
-            results = await self._call(payload)
-            if query_key and results and cache is self._query_cache:
-                self._cache_put(query_key, results[0])
+            results = await self._invoke(client, texts, image)
+            if not self._current(space):
+                return results if priority else []
+            if results:
+                space.accept(results)
+                if query_key:
+                    space.put(query_key, results[0])
             return results
         finally:
             await self._gate.release(priority=priority, key=query_key)
 
     async def probe(self) -> bool:
-        """故障恢复探测（后台 worker 调用）：单条试嵌，成功则恢复可用状态。"""
-        client = self._get_client()
-        if not client:
+        """故障恢复探测仅修改发起时的端点状态。"""
+        client = self._resolve_client()
+        space = self._space
+        if client:
+            try:
+                result = await client.embed(["ping"])
+                if result and self._current(space):
+                    space.accept(result)
+                    self._available = True
+                    return True
+            except Exception as exc:
+                log(f"Embedding 探测失败: {type(exc).__name__}", "DEBUG", tag="思维")
+        if self._current(space):
             self._available = False
-            return False
-        try:
-            result = await client.embed(["ping"])
-            self._available = bool(result)
-            if result:
-                self._dims = len(result[0])
-            return self._available
-        except Exception:
-            self._available = False
-            return False
+        return False
 
 
 # ----------------------------------------------------------------------

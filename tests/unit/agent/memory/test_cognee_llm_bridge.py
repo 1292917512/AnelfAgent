@@ -445,6 +445,33 @@ def test_anthropic_forced_tools_check_effective_thinking_and_respect_custom_gate
 # ==================================================================
 
 
+def test_embedding_uses_declared_dimensions_and_preserves_custom_gateways() -> None:
+    manager = _manager()
+    model = manager.get_embedding_client()
+    model.config = LLMClientConfig(
+        model="test", api_type="dashscope", model_types=["embedding"],
+        embedding_dims=512, embedding_max_batch=4, base_url="https://dashscope.aliyuncs.com/api/v1",
+    )
+    cfg = CogneeEmbeddingModelConfig().normalized()
+    payload = resolve_embedding_llm_config(cfg, manager)
+    assert payload is not None
+    assert payload["embedding_endpoint"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert payload["embedding_dimensions"] == 512
+    assert payload["embedding_batch_size"] == 4
+    cfg.dimensions = 256
+    for url, protocol in (
+        ("https://dashscope.aliyuncs.com/api/v1", "openai"),
+        ("https://gateway.invalid/dashscope.aliyuncs.com/api/v1", ""),
+        ("https://gateway.invalid/api/v1", "dashscope_native"),
+    ):
+        model.config.base_url = url
+        model.config.embedding_protocol = protocol
+        payload = resolve_embedding_llm_config(cfg, manager)
+        assert payload is not None
+        assert payload["embedding_endpoint"] == url
+        assert payload["embedding_dimensions"] == 256
+
+
 def test_embedding_auto_uses_manager_client() -> None:
     payload = resolve_embedding_llm_config(
         CogneeEmbeddingModelConfig().normalized(), _manager(),
