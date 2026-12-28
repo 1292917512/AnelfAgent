@@ -277,6 +277,54 @@ async def test_gateway_resume_uses_last_accepted_sequence(bot: BotFixture) -> No
     assert not gateway.session_id and gateway.seq is None
 
 
+@pytest.mark.parametrize("op", [7, 9])
+async def test_control_frame_drains_pending_deliveries(bot: BotFixture, op: int) -> None:
+    channel, _ = bot
+    delivered: list[int] = []
+
+    async def dispatch(frame: dict[str, Any]) -> None:
+        await asyncio.sleep(0)
+        delivered.append(frame["s"])
+
+    gateway = Gateway(channel.api, 123, dispatch, lambda _: None)
+    ws = MagicMock(spec=aiohttp.ClientWebSocketResponse)
+    ws.receive_json.side_effect = [
+        {"op": 10, "d": {"heartbeat_interval": 30000}},
+        {"op": 0, "s": 1, "t": "READY", "d": {"session_id": "session"}},
+        {**group_event(), "s": 2}, {**group_event(), "s": 3}, {"op": op},
+    ]
+    if op == 7:
+        await gateway._listen(ws)
+        assert gateway.seq == 3 and gateway.session_id == "session"
+    else:
+        with pytest.raises(ConnectionError, match="op=9"):
+            await gateway._listen(ws)
+        assert not gateway.session_id and gateway.seq is None
+    assert delivered == [2, 3]
+
+
+async def test_gateway_reconnect_bounds_unfinished_work(bot: BotFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    channel, _ = bot
+    closed = asyncio.Event()
+
+    async def blocked(frame: dict[str, Any]) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    gateway = Gateway(channel.api, 123, blocked, lambda _: None)
+    ws = MagicMock(spec=aiohttp.ClientWebSocketResponse)
+    ws.receive_json.side_effect = [
+        {"op": 10, "d": {"heartbeat_interval": 30000}},
+        {"op": 0, "s": 1, "t": "READY", "d": {"session_id": "session"}},
+        {**group_event(), "s": 2}, {"op": 7},
+    ]
+    monkeypatch.setattr("channels.qqbot.gateway._DRAIN_SECONDS", 0.02)
+    await asyncio.wait_for(gateway._listen(ws), 2)
+    assert closed.is_set() and gateway.seq == 1
+
+
 async def test_start_without_credentials_and_hot_change(bot: BotFixture) -> None:
     channel, _ = bot
     assert (await channel.health_check()).healthy

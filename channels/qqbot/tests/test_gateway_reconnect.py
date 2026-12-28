@@ -21,6 +21,13 @@ async def test_slow_delivery_resume_and_new_session(monkeypatch: pytest.MonkeyPa
     committed: list[int | None] = []
     delivered: list[int] = []
     states: list[ChannelStatus] = []
+    errors: list[str] = []
+
+    def status(value: ChannelStatus) -> None:
+        states.append(value)
+        if value == ChannelStatus.RECONNECTING:
+            errors.append(gateway.last_error)
+
     release = asyncio.Event()
     final_ready = asyncio.Event()
 
@@ -77,7 +84,7 @@ async def test_slow_delivery_resume_and_new_session(monkeypatch: pytest.MonkeyPa
             return httpx.Response(200, json={"url": "wss://gateway.test/ws"})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as http:
-            gateway = Gateway(QQAPI(http, "A", "test"), 123, accept, states.append)
+            gateway = Gateway(QQAPI(http, "A", "test"), 123, accept, status)
             task = asyncio.create_task(gateway.run())
             try:
                 await asyncio.wait_for(final_ready.wait(), 10)
@@ -87,5 +94,6 @@ async def test_slow_delivery_resume_and_new_session(monkeypatch: pytest.MonkeyPa
                     await task
     assert beats == [2, 2] and committed == [1, 1] and delivered == [2, 3]
     assert [frame["op"] for frame in logins] == [2, 6, 2]
+    assert errors[0] == "" and "4006" in errors[1]
     assert logins[1]["d"]["session_id"] == "one" and logins[1]["d"]["seq"] == 2
     assert states.count(ChannelStatus.RUNNING) == 3 and states.count(ChannelStatus.RECONNECTING) >= 2

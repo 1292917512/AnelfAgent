@@ -13,6 +13,9 @@ from core.log import log
 
 from .client import QQAPI
 
+_DRAIN_SECONDS = 5.0
+_FrameQueue = asyncio.Queue[dict[str, Any] | None]
+
 
 class Gateway:
     def __init__(self, api: QQAPI, intents: int, dispatch: Callable[[dict[str, Any]], Awaitable[None]],
@@ -42,9 +45,11 @@ class Gateway:
                         try:
                             await self._listen(ws)
                         finally:
-                            close_code = ws.close_code
+                            # 等心跳时的读取超时也可能设置临时关闭码，仅使用已关闭连接的状态。
+                            close_code = ws.close_code if ws.closed else None
                 except Exception as exc:
-                    self.last_error = f"close={close_code}: {str(exc) or type(exc).__name__}"
+                    reason = str(exc) or type(exc).__name__
+                    self.last_error = f"close={close_code}: {reason}" if close_code is not None else reason
                     log(f"QQ 官方网关断开: {self.last_error}", "WARNING", tag="通道")
                 if self.online:
                     delay = 1.0
@@ -73,29 +78,38 @@ class Gateway:
             self.seq = None
             await ws.send_json({"op": 2, "d": {"token": token, "intents": self.intents,
                                                "shard": [0, 1], "properties": {}}})
-        pending: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
+        pending = _FrameQueue(maxsize=128)
         receiver = asyncio.create_task(self._receive(ws, interval, pending))
         worker = asyncio.create_task(self._dispatch_in_order(pending))
         try:
             done, _ = await asyncio.wait((worker, receiver), return_when=asyncio.FIRST_COMPLETED)
-            for task in (worker, receiver):
-                if task in done:
-                    task.result()
+            if worker in done:
+                worker.result()
+            # 接收结束后按序交完已收事件。会话失效时平台无法按原序号续传。
+            budget = asyncio.timeout(_DRAIN_SECONDS)
+            try:
+                async with budget:
+                    await pending.put(None)
+                    await worker
+            except TimeoutError:
+                if not budget.expired():
+                    raise
+                log(f"QQ 网关断开时入站处理超时，最后受理序号 {self.seq}", "WARNING", tag="通道")
+            receiver.result()
         finally:
             receiver.cancel()
             worker.cancel()
             await asyncio.gather(receiver, worker, return_exceptions=True)
 
-    async def _dispatch_in_order(self, pending: asyncio.Queue[dict[str, Any]]) -> None:
-        while True:
-            frame = await pending.get()
+    async def _dispatch_in_order(self, pending: _FrameQueue) -> None:
+        while (frame := await pending.get()) is not None:
             if frame["t"] != "RESUMED":
                 await self.dispatch(frame)
             if self.session_id:
                 self.seq = max(self.seq or 0, frame["s"])
 
     async def _receive(self, ws: aiohttp.ClientWebSocketResponse, interval: float,
-                       pending: asyncio.Queue[dict[str, Any]]) -> None:
+                       pending: _FrameQueue) -> None:
         clock = asyncio.get_running_loop().time
         next_beat, login_until = clock() + interval, clock() + 30
         awaiting_ack = False
@@ -120,10 +134,12 @@ class Gateway:
                 awaiting_ack = False
             elif op == 1:
                 await ws.send_json({"op": 1, "d": received_seq})
-            elif op in (7, 9):
-                if op == 9:
-                    self.session_id, self.seq = "", None
-                raise ConnectionError(f"QQ 网关请求重连 (op={op})")
+            elif op == 7:
+                log("QQ 网关请求重连 (op=7)", "INFO", tag="通道")
+                return
+            elif op == 9:
+                self.session_id, self.seq = "", None
+                raise ConnectionError("QQ 网关会话失效 (op=9)")
             elif op == 0:
                 if not isinstance(frame.get("s"), int):
                     raise ValueError("QQ Dispatch 缺少序列号")
