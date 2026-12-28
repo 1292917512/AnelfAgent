@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from threading import Lock
 from typing import Any, Callable, Iterator, TypeVar
@@ -42,7 +42,7 @@ class ModelHTTPHandler(litellm.AsyncHTTPHandler):
         )
 
 
-_active_transport: ContextVar[httpx.AsyncBaseTransport | None] = ContextVar("model_network", default=None)
+_active_client: ContextVar[ModelHTTPClient | None] = ContextVar("model_network", default=None)
 _session_lock = Lock()
 _shared_slot: tuple[asyncio.AbstractEventLoop, AsyncNetworkTransport] | None = None
 
@@ -70,8 +70,13 @@ class _SessionTransport(httpx.AsyncBaseTransport):
     """
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        transport = _active_transport.get() or _shared_transport()
-        return await transport.handle_async_request(request)
+        client = _active_client.get()
+        if client is None:
+            return await _shared_transport().handle_async_request(request)
+        # SDK 直接复用传输，须补上模型客户端自身的请求观察钩子。
+        for hook in client.event_hooks["request"]:
+            await hook(request)
+        return await client.network_transport.handle_async_request(request)
 
 
 class _SessionClient(httpx.AsyncClient):
@@ -82,19 +87,54 @@ class _SessionClient(httpx.AsyncClient):
 
 
 @contextmanager
-def model_network(client: ModelHTTPClient | None) -> Iterator[None]:
+def model_network(client: ModelHTTPClient | None) -> Iterator[_SessionClient | None]:
     """绑定请求级网络上下文，跨 SDK 缓存和并发任务保持模型策略隔离。"""
     if client is None:
-        yield
+        yield None
         return
     with _session_lock:
         if not isinstance(litellm.aclient_session, _SessionClient) or litellm.aclient_session.is_closed:
             litellm.aclient_session = _SessionClient()
-    token = _active_transport.set(client.network_transport)
+        session = litellm.aclient_session
+    token = _active_client.set(client)
     try:
-        yield
+        yield session
     finally:
-        _active_transport.reset(token)
+        _active_client.reset(token)
+
+
+@asynccontextmanager
+async def model_request(
+    client: ModelHTTPClient | None, api_type: str, *, embedding_timeout: float | None = None,
+) -> AsyncIterator[None]:
+    """路由首次请求，包括 LiteLLM 忽略 client 参数、固定使用共享 handler 的适配器。"""
+    with model_network(client) as session:
+        if session is not None:
+            handler = _shared_handler(api_type, embedding_timeout)
+            if handler is not None and handler.client is not session:
+                # 共享 handler 不持有任何模型的连接池。首次使用时替换默认客户端，
+                # 在让出事件循环前完成切换，并发请求始终按各自的 ContextVar 路由。
+                previous = handler.client
+                handler.client = session
+                if not isinstance(previous, _SessionClient):
+                    await previous.aclose()
+        yield
+
+
+def _shared_handler(api_type: str, embedding_timeout: float | None) -> litellm.AsyncHTTPHandler | None:
+    """通过 SDK 的工厂获取实际 handler，沿用其事件循环隔离和缓存淘汰机制。"""
+    if api_type not in {"cohere", "gemini", "ollama"}:
+        return None
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+
+    if embedding_timeout is None:
+        if api_type == "cohere":
+            return get_async_httpx_client("cohere_chat", params={"ssl_verify": None})
+    elif api_type == "gemini":
+        return get_async_httpx_client("vertex_ai", params={"timeout": embedding_timeout})
+    elif api_type == "ollama":
+        return litellm.module_level_aclient
+    return None
 
 
 _Item = TypeVar("_Item")

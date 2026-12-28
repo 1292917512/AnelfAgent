@@ -149,34 +149,115 @@ async def test_anthropic_signed_thinking_roundtrip(settings: dict, monkeypatch: 
     assert messages[2]["content"][0]["tool_use_id"] == "toolu_1"
 
 
-@pytest.mark.parametrize("api_type", ["openai", "anthropic"])
-async def test_litellm_requests_use_shared_proxy_without_serializing_clients(settings: dict, monkeypatch: pytest.MonkeyPatch, api_type: str) -> None:
-    import json
+@pytest.mark.parametrize(("api_type", "model", "base", "endpoint"), [
+    ("openai", "gpt-4.1", "/v1/chat/completions", "/v1/chat/completions"),
+    ("anthropic", "claude-sonnet-4", "/v1/messages", "/v1/messages"),
+    ("ollama", "anelf-local-probe:8b", "/v1", "/api/chat"),
+    ("cohere", "command-r", "/v2", "/v2/chat"),
+    ("perplexity", "sonar", "", "/chat/completions"),
+    ("deepseek", "deepseek-chat", "/v1", "/v1/chat/completions"),
+    ("cerebras", "llama3.1-8b", "/v1", "/v1/chat/completions"),
+    ("sambanova", "custom", "/v1", "/v1/chat/completions"),
+    ("volcengine", "ep-custom", "/api/v3", "/api/v3/chat/completions"),
+    ("dashscope", "qwen3", "/compatible-mode/v1", "/compatible-mode/v1/chat/completions"),
+])
+async def test_probe_and_chat_use_same_provider_route(
+    settings: dict, monkeypatch: pytest.MonkeyPatch, api_type: str, model: str, base: str, endpoint: str,
+) -> None:
+    import litellm
 
-    from agent.llm.llm_client import LLMClient, LLMClientConfig
+    from agent.llm.probe import probe_capabilities
 
-    requests = []
-    def factory(*, proxy=None, **kwargs):
-        def respond(request):
-            requests.append((proxy, json.loads(request.content)))
+    requests: list[tuple[str | None, str, dict[str, Any]]] = []
+    sync_requests: list[str] = []
+
+    def sync_post(*, url: str, **kwargs: Any) -> httpx.Response:
+        sync_requests.append(url)
+        raise AssertionError("模型请求中不应同步查询远程元数据")
+
+    def factory(*, proxy: str | None = None, **kwargs: Any) -> httpx.MockTransport:
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append((proxy, request.url.path, json.loads(request.content)))
             if api_type == "anthropic":
                 return httpx.Response(200, json={"id": "msg_1", "type": "message", "role": "assistant",
-                    "model": "claude-sonnet-4", "content": [{"type": "text", "text": "ok"}],
+                    "model": model, "content": [{"type": "text", "text": "ok"}],
                     "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 1}})
+            if api_type == "ollama":
+                return httpx.Response(200, json={"model": model, "message": {"role": "assistant", "content": "ok"},
+                    "created_at": "2025-01-01T00:00:00Z", "done": True, "prompt_eval_count": 10, "eval_count": 1})
+            if api_type == "cohere":
+                return httpx.Response(200, json={"id": "msg_1", "finish_reason": "COMPLETE",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+                    "usage": {"tokens": {"input_tokens": 10, "output_tokens": 1}}})
             return httpx.Response(200, json={"id": "chatcmpl_1", "object": "chat.completion", "created": 1,
-                "model": "gpt-4.1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "model": model, "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11}})
         return httpx.MockTransport(respond)
+
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", factory)
-    client = LLMClient(LLMClientConfig(api_type=api_type, base_url="https://model.example.test/v1", api_key="test-fixture",
-        model="claude-sonnet-4" if api_type == "anthropic" else "gpt-4.1", proxy_mode="proxy", max_tokens=32, chat_protocol="chat_completions"))
+    monkeypatch.setattr(litellm.module_level_client, "post", sync_post)
+    url = "http://127.0.0.1:1/tenant" + base
+    cfg = LLMClientConfig(api_type=api_type, base_url=url, api_key="test-fixture",
+                          model=model, proxy_mode="proxy", max_tokens=32, chat_protocol="chat_completions")
+    client = LLMClient(cfg)
     try:
-        assert (await client.chat([{"role": "user", "content": "hi"}])).content == "ok"
+        result = await probe_capabilities(url, cfg.api_key, cfg.litellm_model, api_type=api_type, proxy_mode="proxy")
+        # SDK 可能静默移除字段。探测结果必须与真正到达端点的请求一致。
+        assert result["supports_tools"] == bool(requests[0][2].get("tools"))
+        assert result["supports_vision"] == ("iVBORw0KGgo" in json.dumps(requests[1][2]))
+        history = [{"role": "user", "content": "hi"}]
+        assert (await client.chat(history)).content == "ok"
+        if api_type in {"ollama", "cohere"}:
+            cfg.chat_protocol = "responses"
+            tools = [{"type": "function", "function": {"name": "test_time", "parameters": {"type": "object"}}}]
+            assert (await client.chat(history, tools=tools)).content == "ok"
+            assert requests[-1][2].get("tools")
     finally:
         await client.close()
-    assert requests[0][0] == settings["http_proxy"]
-    assert not {"client", "http_client", "proxy_mode"}.intersection(requests[0][1])
+    assert not sync_requests
+    assert len(requests) == (4 if api_type in {"ollama", "cohere"} else 3)
+    for route, path, body in requests:
+        assert (route, path, body.get("model")) == (settings["http_proxy"], "/tenant" + endpoint, model)
+        assert not {"client", "http_client", "proxy_mode"}.intersection(body)
 
+
+@pytest.mark.parametrize(("api_type", "model", "base", "path"), [
+    ("ollama", "nomic-embed-text", "/v1", "/api/embed"),
+    ("cohere", "embed-v4.0", "/v2/chat", "/v2/embed"),
+    ("gemini", "gemini-embedding-001", "/v1beta", "/v1beta/models/gemini-embedding-001:batchEmbedContents"),
+    ("openrouter", "vendor/embed", "/api/v1", "/api/v1/embeddings"),
+    ("mistral", "mistral-embed", "/v1", "/v1/embeddings"),
+    ("dashscope", "text-embedding-v3", "/compatible-mode/v1", "/compatible-mode/v1/embeddings"),
+])
+async def test_concurrent_embedding_routes(
+    settings: dict, monkeypatch: pytest.MonkeyPatch, api_type: str, model: str, base: str, path: str,
+) -> None:
+    requests: list[tuple[str, str | None]] = []
+
+    def factory(*, proxy: str | None = None, **kwargs: Any) -> httpx.MockTransport:
+        async def respond(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0)
+            requests.append((request.url.path, proxy))
+            if api_type == "ollama":
+                return httpx.Response(200, json={"model": model, "embeddings": [[0.25]], "prompt_eval_count": 1})
+            if api_type == "cohere":
+                return httpx.Response(200, json={"id": "e", "texts": ["x"], "embeddings": [[0.25]],
+                                                 "meta": {"billed_units": {"input_tokens": 1}}})
+            if api_type == "gemini":
+                return httpx.Response(200, json={"embeddings": [{"values": [0.25]}]})
+            return httpx.Response(200, json={"object": "list", "model": model, "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.25]}]})
+        return httpx.MockTransport(respond)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", factory)
+    clients = [LLMClient(LLMClientConfig(api_type=api_type, model=model, api_key="test-fixture", proxy_mode=mode,
+               base_url=f"http://127.0.0.1:1/{mode}{base}", timeout=6)) for mode in ("direct", "proxy")]
+    try:
+        for _ in range(2):
+            assert await asyncio.gather(*(client.embed(["x"]) for client in clients)) == [[[0.25]], [[0.25]]]
+    finally:
+        await asyncio.gather(*(client.close() for client in clients))
+    assert requests.count(("/direct" + path, None)) == requests.count(("/proxy" + path, settings["http_proxy"])) == 2
 
 
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses"])

@@ -41,6 +41,10 @@ class ProviderDefinition:
     account: ProviderSpec | None = None
     speed: SpeedAdapter | None = None
     chat_builtins: tuple[ChatBuiltin, ...] = ()
+    # 此类 Chat 适配器的 client 参数要求 SDK 对象，代理和连接池经 model_network 传递。
+    chat_sdk: bool = False
+    # 部分向量适配器与同一供应商的 Chat 使用不同的客户端类型。
+    embedding_handler: bool = False
 
     def chat_tools(self, base_url: str) -> tuple[ChatBuiltin, ...]:
         """官方端点仅使用声明的参数。显式配置内置工具的自定义网关兼容旧参数。"""
@@ -100,29 +104,30 @@ def _after_last_id(data: dict[str, Any]) -> dict[str, Any] | None:
 
 # 自定义兼容接口可复用已有协议，地址、密钥、代理仍按连接分别配置。
 _DEFINITIONS = (
-    ProviderDefinition("openai", "https://api.openai.com/v1", common=True, speed=OPENAI_SPEED),
+    ProviderDefinition("openai", "https://api.openai.com/v1", common=True, speed=OPENAI_SPEED, chat_sdk=True),
     ProviderDefinition("anthropic", "https://api.anthropic.com/v1", common=True, key_header="x-api-key",
                        extra_headers=(("anthropic-version", "2023-06-01"),), next_page=_after_last_id),
     ProviderDefinition("ollama", "http://127.0.0.1:11434/v1", prefix="ollama_chat"),
     ProviderDefinition("gemini", "https://generativelanguage.googleapis.com/v1beta"),
-    ProviderDefinition("azure"),
+    ProviderDefinition("azure", chat_sdk=True),
     ProviderDefinition("deepseek", "https://api.deepseek.com/v1"),
     ProviderDefinition("groq", "https://api.groq.com/openai/v1"),
     ProviderDefinition("bedrock"),
     ProviderDefinition("vertex_ai"),
     ProviderDefinition("mistral", "https://api.mistral.ai/v1"),
-    ProviderDefinition("cohere", "https://api.cohere.com/v2", prefix="cohere_chat"),
+    ProviderDefinition("cohere", "https://api.cohere.com/v2", prefix="cohere_chat", embedding_handler=True),
     ProviderDefinition("huggingface", "https://router.huggingface.co/v1"),
     ProviderDefinition("cloudflare"),
-    ProviderDefinition("openrouter", "https://openrouter.ai/api/v1"),
+    ProviderDefinition("openrouter", "https://openrouter.ai/api/v1", embedding_handler=True),
     ProviderDefinition("together_ai", "https://api.together.xyz/v1"),
     ProviderDefinition("fireworks_ai", "https://api.fireworks.ai/inference/v1"),
-    ProviderDefinition("perplexity", "https://api.perplexity.ai"),
-    ProviderDefinition("cerebras", "https://api.cerebras.ai/v1"),
+    ProviderDefinition("perplexity", "https://api.perplexity.ai", chat_sdk=True, embedding_handler=True),
+    ProviderDefinition("cerebras", "https://api.cerebras.ai/v1", chat_sdk=True),
     ProviderDefinition("xai", "https://api.x.ai/v1"),
-    ProviderDefinition("sambanova", "https://api.sambanova.ai/v1"),
-    ProviderDefinition("volcengine", "https://ark.cn-beijing.volces.com/api/v3"),
-    ProviderDefinition("dashscope", "https://dashscope.aliyuncs.com/compatible-mode/v1", chat_builtins=_COMPAT_SEARCH),
+    ProviderDefinition("sambanova", "https://api.sambanova.ai/v1", chat_sdk=True, embedding_handler=True),
+    ProviderDefinition("volcengine", "https://ark.cn-beijing.volces.com/api/v3", chat_sdk=True, embedding_handler=True),
+    ProviderDefinition("dashscope", "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                       chat_builtins=_COMPAT_SEARCH, chat_sdk=True, embedding_handler=True),
     *(ProviderDefinition(key, spec.endpoint, account=spec, speed=spec.speed) for key, spec in DRIVERS.items()),
 )
 CATALOG = {entry.api_type: entry for entry in _DEFINITIONS}

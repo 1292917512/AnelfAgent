@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from agent.llm.config import API_TYPES, DEFAULT_BASE_URLS, LLMClientConfig
 from agent.llm.protocol import ChatProtocol, is_native_responses_provider
-from agent.llm.url_utils import join_endpoint, split_endpoint_suffix
+from agent.llm.url_utils import litellm_api_base, split_endpoint_suffix
 
 from .errors import CogneeConfigError
 
@@ -89,11 +89,7 @@ class ChatRoute:
 
 def _ollama_route(model: str, endpoint: str, mode: OutputMode) -> ChatRoute:
     # LiteLLM 走 /api/chat 或 /api/generate；Instructor 的 Ollama 适配器使用 /v1/chat/completions。
-    base = endpoint or DEFAULT_BASE_URLS["ollama"]
-    for suffix in ("/api/chat", "/api/generate", "/v1"):
-        if base.endswith(suffix):
-            base = base.removesuffix(suffix)
-            break
+    base = litellm_api_base(endpoint or DEFAULT_BASE_URLS["ollama"], "ollama")
     name = model.removeprefix("ollama_chat/").removeprefix("ollama/")
     if mode.wire:
         return ChatRoute("ollama", f"ollama/{name}", f"{base}/v1", mode)
@@ -112,9 +108,8 @@ def resolve_route(
     if issue:
         raise CogneeConfigError(issue)
 
-    base, suffix = split_endpoint_suffix(endpoint)
     if api_type == "ollama":
-        return _ollama_route(model, base, mode)
+        return _ollama_route(model, endpoint, mode)
 
     # 宿主模型已由 LLMClientConfig 生成完整前缀。自定义来源支持裸模型名和 LiteLLM 全名。
     if cfg is None and (api_type != "custom" or "/" not in model):
@@ -124,17 +119,13 @@ def resolve_route(
     prefix, _, name = model.partition("/")
     if not prefix or not name.strip("/"):
         raise CogneeConfigError("模型标识缺少协议或模型名称")
+    _, suffix = split_endpoint_suffix(endpoint)
     protocol = suffix or (cfg.chat_protocol if cfg else "")
     if protocol == ChatProtocol.RESPONSES and is_native_responses_provider(prefix):
         model = f"{prefix}/responses/{name.removeprefix('responses/')}"
 
     provider = api_type if api_type in COGNEE_CHAT_PROVIDERS else "custom"
-    if prefix == "anthropic":
-        # LiteLLM 的 Anthropic 请求和原厂 SDK 都会追加 /v1/messages。
-        base = base.removesuffix("/v1")
-    elif prefix == "cohere_chat" and base.endswith(("/v1", "/v2")):
-        # LiteLLM Cohere Chat 将 api_base 直接作为最终请求地址。
-        base = join_endpoint(base, "/chat")
+    base = litellm_api_base(endpoint, prefix)
     if mode.provider == "anthropic":
         return ChatRoute("anthropic", model.removeprefix("anthropic/"), base, mode)
     if api_type == "anthropic" and (cfg or mode.wire):

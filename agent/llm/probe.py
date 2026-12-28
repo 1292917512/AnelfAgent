@@ -1,20 +1,30 @@
-"""模型能力探测：实测 tools / vision 支持度（经 litellm 发真实请求）。"""
+"""通过 LiteLLM 实测工具与图片输入。
+
+模型可见：独立探测分别携带测试工具或内嵌 PNG，只有请求体保留了对应字段才确认支持。
+Token 影响：复用两次探测，不增加额外模型调用或正文。
+缓存影响：不进入对话历史或稳定前缀，观察仅保留测试字段是否出现。
+"""
 
 from __future__ import annotations
 
+import base64
 from typing import Any, Dict
 
+import httpx
 import litellm
 
 from agent.llm.config import (
-    _LITELLM_PREFIX_MAP,
     API_TYPE_ANTHROPIC,
     API_TYPE_AZURE,
     API_TYPE_GEMINI,
     API_TYPE_OLLAMA,
     API_TYPE_OPENAI,
+    litellm_model_name,
 )
-from agent.llm.network import ModelHTTPClient, ModelHTTPHandler, model_network
+from agent.llm.model_info import ensure_ollama_metadata
+from agent.llm.network import ModelHTTPClient, ModelHTTPHandler, model_request
+from agent.llm.providers.catalog import CATALOG
+from agent.llm.url_utils import litellm_api_base
 from core.network import ProxyMode
 from core.sanitizer import sanitize_text
 
@@ -39,6 +49,25 @@ def _make_test_png(size: int = 64) -> bytes:
     )
 
 
+_TEST_TOOL_NAME = "get_current_time"
+
+
+class _ProbeEvidence:
+    """核实适配器最终是否保留测试字段，不保存请求体或凭据。"""
+
+    def __init__(self) -> None:
+        self.image = base64.b64encode(_make_test_png())
+        self.tools_sent = False
+        self.image_sent = False
+
+    async def observe(self, request: httpx.Request) -> None:
+        if request.method != "POST":
+            return
+        body = await request.aread()
+        self.tools_sent = _TEST_TOOL_NAME.encode() in body and (b'"tools"' in body or b'"functions"' in body)
+        self.image_sent = self.image in body
+
+
 async def probe_capabilities(
         base_url: str,
         api_key: str,
@@ -49,24 +78,28 @@ async def probe_capabilities(
 ) -> Dict[str, Any]:
     """探测模型是否支持 tools 和 vision（通过 litellm）。
 
-    HTTP 客户端与 Anthropic handler 共用核心请求级网络路由。
+    HTTP 客户端和 SDK 缓存的 handler 共用模型请求级网络路由。
     返回的详情文本一律经脱敏，避免异常中夹带的凭证泄露到 Web 层。
     """
-    prefix = _LITELLM_PREFIX_MAP.get(api_type, "openai")
-    litellm_model = f"{prefix}/{model}"
-    flat_url = (api_type == API_TYPE_OLLAMA)
+    litellm_model = litellm_model_name(api_type, model)
+    if api_type == API_TYPE_OLLAMA:
+        ensure_ollama_metadata(litellm_model)
 
     probe_kw: Dict[str, Any] = {
-        "api_base": base_url,
+        "api_base": litellm_api_base(base_url, api_type),
         "api_key": api_key,
         "timeout": timeout,
         "temperature": 0.7,
     }
 
+    evidence = _ProbeEvidence()
     client = ModelHTTPClient(lambda: proxy_mode, timeout)
-    handler = ModelHTTPHandler(lambda: proxy_mode, 1, timeout) if api_type not in {API_TYPE_OPENAI, API_TYPE_AZURE} else None
+    client.event_hooks["request"].append(evidence.observe)
+    provider = CATALOG.get(api_type, CATALOG[API_TYPE_OPENAI])
+    handler = None if provider.chat_sdk else ModelHTTPHandler(lambda: proxy_mode, 1, timeout)
     if handler is not None:
         probe_kw["client"] = handler
+        handler.client.event_hooks["request"].append(evidence.observe)
 
     result: Dict[str, Any] = {
         "supports_tools": False,
@@ -76,9 +109,9 @@ async def probe_capabilities(
     }
 
     try:
-        with model_network(client):
-            result.update(await _probe_tools(litellm_model, probe_kw))
-            result.update(await _probe_vision(litellm_model, probe_kw, flat_url, api_type))
+        async with model_request(client, api_type):
+            result.update(await _probe_tools(litellm_model, probe_kw, evidence))
+            result.update(await _probe_vision(litellm_model, probe_kw, evidence, api_type))
     finally:
         await client.aclose()
         if handler is not None:
@@ -95,12 +128,12 @@ def _error_detail(exc: Exception, *, prefix: str = "检测失败") -> str:
 
 
 async def _probe_tools(
-        litellm_model: str, probe_kw: Dict[str, Any],
+        litellm_model: str, probe_kw: Dict[str, Any], evidence: _ProbeEvidence,
 ) -> Dict[str, Any]:
     test_tool = [{
         "type": "function",
         "function": {
-            "name": "get_current_time",
+            "name": _TEST_TOOL_NAME,
             "description": "获取当前时间",
             "parameters": {"type": "object", "properties": {}},
         },
@@ -114,13 +147,15 @@ async def _probe_tools(
             max_tokens=2048,
             **probe_kw,
         )
+        if not evidence.tools_sent:
+            return {"supports_tools": False, "tools_detail": "未在实际请求中确认测试工具，无法验证工具调用"}
         has_calls = bool(resp.choices[0].message.tool_calls)
         return {
             "supports_tools": True,
             "tools_detail": (
                 "模型返回了 tool_calls，支持原生工具调用"
                 if has_calls
-                else "请求成功（模型接受了 tools 参数）"
+                else "端点接受了 tools 参数，本次未返回工具调用"
             ),
         }
     except Exception as exc:
@@ -136,13 +171,10 @@ _URL_VISION_KNOWN_TYPES = frozenset({
 
 async def _probe_vision(
         litellm_model: str, probe_kw: Dict[str, Any],
-        flat_url: bool, api_type: str,
+        evidence: _ProbeEvidence, api_type: str,
 ) -> Dict[str, Any]:
-    import base64
-
-    b64_img = base64.b64encode(_make_test_png()).decode()
-    data_uri = f"data:image/png;base64,{b64_img}"
-    img_value: Any = data_uri if flat_url else {"url": data_uri}
+    data_uri = f"data:image/png;base64,{evidence.image.decode('ascii')}"
+    img_value: Any = data_uri if api_type in _BASE64_ONLY_TYPES else {"url": data_uri}
     vision_content: list[dict] = [
         {"type": "text", "text": "这张图片是什么颜色？用一个词回答。"},
         {"type": "image_url", "image_url": img_value},
@@ -154,6 +186,8 @@ async def _probe_vision(
             max_tokens=256,
             **probe_kw,
         )
+        if not evidence.image_sent:
+            return {"supports_vision": False, "vision_detail": "未在实际请求中确认测试图片，无法验证视觉输入"}
         answer = resp.choices[0].message.content or ""
         # 探测仅实测了 base64（data URI）形式；URL 形式只对已知官方
         # OpenAI 兼容端点推定支持，自定义/代理端点保守按 base64，
@@ -166,7 +200,7 @@ async def _probe_vision(
             fmt = "base64"
         return {
             "supports_vision": True,
-            "vision_detail": f"模型正确处理了图片输入: \"{answer[:80]}\"",
+            "vision_detail": f"端点接受了图片输入，返回: \"{answer[:80]}\"",
             "vision_format": fmt,
         }
     except Exception as exc:

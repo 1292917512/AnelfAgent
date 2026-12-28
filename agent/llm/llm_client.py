@@ -59,9 +59,10 @@ from agent.llm.config import (
     LLMClientConfig,
     ModelType,
 )
-from agent.llm.network import ModelHTTPClient, ModelHTTPHandler, model_network, network_stream
+from agent.llm.network import ModelHTTPClient, ModelHTTPHandler, model_network, model_request, network_stream
 from agent.llm.protocol import ChatProtocol, is_native_responses_provider
 from agent.llm.providers import DRIVERS, ProviderError, get_driver
+from agent.llm.providers.catalog import CATALOG
 from agent.llm.providers.speed import SPEED_FIELDS, SpeedRun
 from agent.llm.providers.speed import capabilities as speed_capabilities
 from agent.llm.reasoning import (
@@ -92,7 +93,7 @@ from agent.llm.types import (
     TextCompletionResult,
     VideoContent,
 )
-from agent.llm.url_utils import join_endpoint, split_endpoint_suffix
+from agent.llm.url_utils import join_endpoint, litellm_api_base
 from core.entity import BaseEntity, EntityType
 from core.log import debug, info, log
 
@@ -233,14 +234,8 @@ class LLMClient(BaseEntity):
 
     @property
     def _litellm_api_base(self) -> str:
-        """归一化后的 api_base：剥离 base_url 尾部误带的端点路径。
-
-        用户可能把完整请求地址（.../v1/chat/completions、.../v1/responses）
-        粘贴进 base_url；litellm 会在 api_base 上自行拼接端点路径，不剥离
-        会双拼成 .../chat/completions/chat/completions。
-        """
-        api_base, _ = split_endpoint_suffix(self.config.base_url)
-        return api_base
+        """Chat 与 Responses 共享实际适配器要求的基础地址。"""
+        return litellm_api_base(self.config.base_url, self.config.api_type)
 
     def _apply_extra_headers(self, kwargs: Dict[str, Any]) -> None:
         """注入自定义请求头（用户配置最后合并，可覆盖鉴权头等任意头）。
@@ -453,7 +448,7 @@ class LLMClient(BaseEntity):
                         request, ChatProtocol.CHAT_COMPLETIONS, self.config.api_type,
                         thinking=self.config.thinking_for(ChatProtocol.CHAT_COMPLETIONS),
                     )
-                with model_network(self._get_http_client()):
+                async with model_request(self._get_http_client(), self.config.api_type):
                     response = await litellm.acompletion(**request)
                 if request_observer and request_observer.speed and not request.get("stream"):
                     request_observer.speed.observe(response)
@@ -574,7 +569,7 @@ class LLMClient(BaseEntity):
         if stream:
             kwargs["stream"] = True
 
-        if self.config.api_type not in {API_TYPE_OPENAI, API_TYPE_AZURE}:
+        if not CATALOG[self.config.api_type].chat_sdk:
             kwargs["client"] = self._get_http_handler()
 
         from agent.llm.prompt_cache import session_cache_key
@@ -658,6 +653,8 @@ class LLMClient(BaseEntity):
     def _ensure_configured(self) -> None:
         if not self.config.model.strip():
             raise LLMNotConfiguredError("尚未配置可用的 LLM 模型")
+        if self.config.api_type == API_TYPE_OLLAMA:
+            _mi.ensure_ollama_metadata(self.config.litellm_model)
 
     def _resolve_tool_choice(self, tool_choice: Any) -> Any:
         """端点不接受强制工具选择时，将强制值降级为 auto。
@@ -879,7 +876,9 @@ class LLMClient(BaseEntity):
             extra_body={**self.config.extra_params, **self.config.extra_body},
             extra_headers=self.config.extra_headers or None,
             http_client=http_client,
-            http_handler=self._get_http_handler(),
+            http_handler=self._get_http_handler() if (
+                is_native_responses_provider(self.config.api_type) or not CATALOG[self.config.api_type].chat_sdk
+            ) else None,
         )
 
     async def responses_create(self, **kwargs: Any) -> Any:
@@ -1193,7 +1192,7 @@ class LLMClient(BaseEntity):
             tag="模型",
         )
         capture = _rp.ChatUsageCapture()
-        if self.config.api_type in {API_TYPE_OPENAI, API_TYPE_AZURE}:
+        if CATALOG[self.config.api_type].chat_sdk:
             kwargs.setdefault("logger_fn", capture.observe)
         resp = await self._start_completion(kwargs, request_observer)
         if request_observer and request_observer.builtin and (choices := getattr(resp, "choices", None)):
@@ -1496,8 +1495,8 @@ class LLMClient(BaseEntity):
         }
         if self.config.embedding_dims > 0:
             kwargs["dimensions"] = self.config.embedding_dims
-        if self._litellm_api_base:
-            kwargs["api_base"] = self._litellm_api_base
+        if api_base := litellm_api_base(self.config.base_url, self.config.api_type, embedding=True):
+            kwargs["api_base"] = api_base
         if self.config.api_key:
             kwargs["api_key"] = self.config.api_key
         self._merge_request_params(
@@ -1509,7 +1508,9 @@ class LLMClient(BaseEntity):
         if body:
             kwargs["extra_body"] = body
         self._apply_extra_headers(kwargs)
-        with model_network(self._get_http_client()):
+        if CATALOG[self.config.api_type].embedding_handler:
+            kwargs["client"] = self._get_http_handler()
+        async with model_request(self._get_http_client(), self.config.api_type, embedding_timeout=kwargs["timeout"]):
             resp = await litellm.aembedding(**kwargs)
         return [item["embedding"] for item in resp.data]
 

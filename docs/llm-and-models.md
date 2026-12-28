@@ -283,6 +283,16 @@ ChatGPT 设置里的名称只用于显示。相同账号和工作区使用同一
 
 ## 调用协议
 
+### 模型标识与请求地址
+
+对话、向量和能力探测共用 `litellm_model_name` 与 `litellm_api_base`。保留网关前缀，
+仅按适配器契约处理已知端点。Anthropic 在基础地址后追加 `/v1/messages`，
+Ollama 的原生请求走 `/api`，Cohere 的版本地址补齐对应的 `/chat` 或 `/embed`。
+模型列表查询仍使用原连接地址。工具、图片探测以传输层实际携带测试字段并收到成功响应为准，
+SDK 静默移除字段时不报告支持。接受参数不等于调用过工具或正确识别图片。
+探测未知 Ollama 模型时，仅临时登记零计费元数据，
+避免 SDK 在事件循环内同步请求 `/api/show`。能力查询跳过临时条目，正式配置接管后才对外报告。
+
 ### 对话协议路由（chat_protocol）
 
 三值语义（`agent/llm/protocol.py` 能力矩阵 + `agent/llm/responses/router.py` + 

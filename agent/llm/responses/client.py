@@ -16,7 +16,8 @@ from typing import Any, AsyncGenerator, Dict, Optional, Union
 
 import litellm
 
-from agent.llm.network import ModelHTTPClient, model_network, network_stream
+from agent.llm.config import litellm_provider
+from agent.llm.network import ModelHTTPClient, model_network, model_request, network_stream
 from agent.llm.protocol import BUILTIN_ITEMS, ChatProtocol, TransportMode
 from agent.llm.request_observation import RequestObservation
 from agent.llm.responses.router import (
@@ -425,8 +426,9 @@ class ResponsesClient:
         kwargs: Dict[str, Any] = {
             "model": self.model,
             "timeout": self.timeout,
-            "custom_llm_provider": self.api_type if self.api_type != "openai" else None,
         }
+        if self.api_type != "openai":
+            kwargs["custom_llm_provider"] = litellm_provider(self.api_type)
         if self.api_base:
             kwargs["api_base"] = self.api_base
         if self.api_key:
@@ -494,7 +496,7 @@ class ResponsesClient:
             if request_observer.speed:
                 request_observer.speed.apply(kwargs)
             await request_observer.record(kwargs, ChatProtocol.RESPONSES, self.api_type, transport=self.route.transport)
-        with model_network(self.http_client):
+        async with model_request(self.http_client, self.api_type):
             resp = await litellm.aresponses(**kwargs)
         if request_observer and request_observer.speed:
             request_observer.speed.observe(resp)
@@ -550,7 +552,7 @@ class ResponsesClient:
             if request_observer.speed:
                 request_observer.speed.apply(kwargs)
             await request_observer.record(kwargs, ChatProtocol.RESPONSES, self.api_type, transport=self.route.transport)
-        with model_network(self.http_client):
+        async with model_request(self.http_client, self.api_type):
             stream = await litellm.aresponses(**kwargs)
         if not isinstance(stream, AsyncIterable):
             raise TypeError("Responses 流式调用未返回异步流")

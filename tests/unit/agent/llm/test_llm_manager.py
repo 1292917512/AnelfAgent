@@ -468,6 +468,26 @@ def test_custom_model_uses_explicit_context_window(tmp_path) -> None:
     assert litellm.model_cost[client.config.litellm_model]["max_input_tokens"] == 128000
 
 
+def test_ollama_probe_metadata_yields_to_configured_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.llm.model_info import CustomModelCatalog, ensure_ollama_metadata, get_max_tokens, get_model_info
+
+    cfg = LLMClientConfig(api_type="ollama", model="ollama/anelf-local-catalog:1b", context_window=32768,
+                          supports_vision=True, supports_reasoning=True)
+    key = cfg.litellm_model
+    assert key == "ollama_chat/anelf-local-catalog:1b"
+    assert cfg.litellm_embed_model == LLMClientConfig(api_type="ollama", model=key).litellm_embed_model == cfg.model
+    monkeypatch.setattr(litellm.module_level_client, "post", lambda **kw: pytest.fail("unexpected metadata request"))
+    assert not get_model_info(key) and get_max_tokens(key) is None
+    ensure_ollama_metadata(key)
+    assert not get_model_info(key) and get_max_tokens(key) is None
+    catalog = CustomModelCatalog()
+    assert catalog.sync([cfg]) == 1
+    ensure_ollama_metadata(key)
+    info = get_model_info(key)
+    assert info["max_input_tokens"] == 32768 and info["supports_vision"] and info["supports_reasoning"]
+    assert catalog.sync([cfg]) == 0
+
+
 async def test_custom_reasoning_tracks_live_changes_and_shared_model_names(tmp_path: Path) -> None:
     import litellm
 

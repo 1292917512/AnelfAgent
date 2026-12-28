@@ -67,8 +67,46 @@ def count_text_tokens(model: str, text: str) -> int:
         )
         return len(text) // 4
 
+
+def get_model_cost(model: str) -> Optional[Dict[str, Any]]:
+    """查询模型的价格信息（input_cost_per_token / output_cost_per_token 等）。"""
+    # litellm 的 get_model_info 内部有小写索引，此处对齐同样的归一语义
+    return litellm.model_cost.get(model) or litellm.model_cost.get(model.lower())
+
+
+def _ollama_entry(model: str) -> dict[str, Any] | None:
+    """按 SDK 识别的原生前缀和裸名查找已有的静态元数据。"""
+    name = model.partition("/")[2]
+    return get_model_cost(model) or get_model_cost(name) or get_model_cost(
+        ("ollama/" if model.startswith("ollama_chat/") else "ollama_chat/") + name
+    )
+
+
+def ensure_ollama_metadata(model: str) -> None:
+    """避免未入目录的模型在异步请求计费时触发 SDK 同步访问 /api/show。"""
+    if not model.startswith(("ollama/", "ollama_chat/")) or _ollama_entry(model) is not None:
+        return
+    litellm.register_model(
+        {model: {
+            "litellm_provider": model.partition("/")[0], "mode": "chat",
+            "input_cost_per_token": 0, "output_cost_per_token": 0,
+            "_anelf_provisional": True,
+        }},
+        persist_across_reloads=False, add_to_provider_model_sets=False,
+    )
+
+
+def _missing_ollama_metadata(model: str) -> bool:
+    if not model.startswith(("ollama/", "ollama_chat/")):
+        return False
+    entry = _ollama_entry(model)
+    return entry is None or bool(entry.get("_anelf_provisional"))
+
+
 def get_max_tokens(model: str) -> Optional[int]:
     """查询模型的最大上下文 token 数。"""
+    if _missing_ollama_metadata(model):
+        return None
     try:
         return litellm.get_max_tokens(model)
     except Exception:
@@ -76,15 +114,12 @@ def get_max_tokens(model: str) -> Optional[int]:
 
 def get_model_info(model: str) -> Dict[str, Any]:
     """查询模型完整信息（上下文窗口 / 输出上限 / 能力 / 价格）。"""
+    if _missing_ollama_metadata(model):
+        return {}
     try:
         return dict(litellm.get_model_info(model))
     except Exception:
         return {}
-
-def get_model_cost(model: str) -> Optional[Dict[str, Any]]:
-    """查询模型的价格信息（input_cost_per_token / output_cost_per_token 等）。"""
-    # litellm 的 get_model_info 内部有小写索引，此处对齐同样的归一语义
-    return litellm.model_cost.get(model) or litellm.model_cost.get(model.lower())
 
 
 def _custom_entry(cfg: LLMClientConfig, *, reasoning: bool) -> dict[str, Any]:
@@ -128,7 +163,9 @@ class CustomModelCatalog:
         for key, cfg in models.items():
             enabled = key in reasoning
             existing = get_model_cost(key)
-            if existing is not None:
+            if existing and existing.get("_anelf_provisional"):
+                changes[key] = {**_custom_entry(cfg, reasoning=enabled), "_anelf_provisional": False}
+            elif existing is not None:
                 if key in self._owned and existing.get("supports_reasoning") != enabled:
                     changes[key] = {"supports_reasoning": enabled}
             elif get_model_cost(key.partition("/")[2]) is None:

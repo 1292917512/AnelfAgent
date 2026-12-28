@@ -43,8 +43,7 @@ class ModelService:
 
     @staticmethod
     def default_base_urls() -> Dict[str, str]:
-        """各 api_type 的默认接口地址（统一引用 agent.llm.config.DEFAULT_BASE_URLS，
-        消除多副本漂移——此前与 llm_client._LITELLM_PREFIX_MAP 已发生过漂移）。"""
+        """返回模型目录声明的默认接口地址。"""
         from agent.llm.config import DEFAULT_BASE_URLS
         return DEFAULT_BASE_URLS
 
@@ -352,29 +351,23 @@ class ModelService:
     @staticmethod
     def get_model_info(model: str, api_type: str = "openai") -> Dict[str, Any]:
         """通过 litellm 查询模型的能力和参数上限。"""
-        import litellm
+        from agent.llm.config import litellm_model_name
+        from agent.llm.model_info import get_model_info, model_types_for_mode
 
-        from agent.llm.config import _LITELLM_PREFIX_MAP
-
-        prefix = _LITELLM_PREFIX_MAP.get(api_type, "openai")
-        litellm_model = f"{prefix}/{model}"
-
-        try:
-            from agent.llm.model_info import model_types_for_mode
-            info = litellm.get_model_info(litellm_model)
-            types = model_types_for_mode(str(info.get("mode", "")))
-            return {
-                **({"model_types": types} if types else {}),
-                "max_output_tokens": info.get("max_output_tokens", 4096),
-                "max_input_tokens": info.get("max_input_tokens", 0),
-                "supports_vision": info.get("supports_vision", False),
-                "supports_tools": info.get("supports_function_calling", True),
-                "input_cost_per_token": info.get("input_cost_per_token"),
-                "output_cost_per_token": info.get("output_cost_per_token"),
-                "found": True,
-            }
-        except Exception:
+        info = get_model_info(litellm_model_name(api_type, model))
+        if not info:
             return {"found": False}
+        types = model_types_for_mode(str(info.get("mode", "")))
+        return {
+            **({"model_types": types} if types else {}),
+            "max_output_tokens": info.get("max_output_tokens", 4096),
+            "max_input_tokens": info.get("max_input_tokens", 0),
+            "supports_vision": info.get("supports_vision", False),
+            "supports_tools": info.get("supports_function_calling", True),
+            "input_cost_per_token": info.get("input_cost_per_token"),
+            "output_cost_per_token": info.get("output_cost_per_token"),
+            "found": True,
+        }
 
     def get_all_model_ids(self) -> List[str]:
         """返回所有已配置的模型 ID 列表。"""
