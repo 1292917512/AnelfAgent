@@ -674,7 +674,7 @@ class QQToolsMixin:
             "message_id": message_id,
         }, ensure_ascii=False)
 
-    @channel_tool(outbound=True)
+    @channel_tool(outbound=True, history_label="[戳一戳]")
     async def send_poke(self, chat_id: str, user_id: str, **kwargs: Any) -> str:
         """向指定用户发送戳一戳互动。群聊中 chat_id 为群号，私聊中 chat_id 与 user_id 相同。"""
         try:

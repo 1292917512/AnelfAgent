@@ -85,7 +85,10 @@ async def deliver_reply(
             if unconfirmed_send(exc):
                 raise UnconfirmedDelivery(str(exc) or "Telegram 未返回发送结果") from exc
             raise
-        return SendResponse(success=True, message_id=str(mid), submitted_reply_to=str(anchor) if anchor else None)
+        return SendResponse(
+            success=True, message_id=str(mid), submitted_reply_to=str(anchor) if anchor else None,
+            submitted_thread=str(thread.id) if thread and thread.id is not None else None,
+        )
 
     return await send_parts(plan, post)
 

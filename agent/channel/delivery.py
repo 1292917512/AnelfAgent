@@ -18,6 +18,8 @@ from core.log import log
 from core.tags import etag_all, tag_label
 from core.tool_results import tool_result_status
 
+from .schemas import SegmentType, SendResponse, SendSegment
+
 DeliveryMode = Literal["internal", "channel", "auto", "event", "silent"]
 DeliveryStatus = Literal["pending", "accepted", "sent", "failed", "unknown", "skipped"]
 
@@ -55,6 +57,51 @@ def confirms_send(payload: Mapping[str, object]) -> bool:
     if any(str(payload.get(key, "")).lower() in unsettled for key in ("status", "outcome")):
         return False
     return tool_result_status(payload) == "ok"
+
+
+def segment_history(kind: SegmentType, text: str) -> str:
+    """保留实际文本或无正文的附件类型，避免把文件路径当成正文。"""
+    if text or kind == SegmentType.TEXT:
+        return text
+    return {
+        SegmentType.IMAGE: "[图片]", SegmentType.AUDIO: "[音频]",
+        SegmentType.VOICE: "[语音]", SegmentType.VIDEO: "[视频]",
+    }.get(kind, "[文件]")
+
+
+def combine_segments(segments: Sequence[SendSegment], receipts: Sequence[SendResponse]) -> SendResponse:
+    """合并独立段的回执。单段保留平台内部拆分详情，多段标明实际完成的位置。"""
+    if len(receipts) == 1:
+        return receipts[0]
+    ids = list(dict.fromkeys(mid for item in receipts for mid in item.message_ids))
+    complete = [i for i, item in enumerate(receipts, 1) if item.success]
+    issues = [item for item in receipts if not item.success]
+    result = SendResponse(
+        success=not issues, message_ids=ids, message_id=ids[0] if ids else None,
+        submitted_reply_to=next((item.submitted_reply_to for item in receipts if item.submitted_reply_to), None),
+        submitted_thread=next((item.submitted_thread for item in receipts if item.submitted_thread), None),
+        methods=[m for item in receipts for m in item.methods or ()] or None,
+        file_ids=[fid for item in receipts for fid in item.file_ids or ()] or None,
+    )
+    if not issues:
+        return result
+    result.parts_completed, result.parts_total = len(complete), len(segments)
+    result.completed_segments = complete
+    uncertain = any(item.outcome in {"unknown", "pending"} or item.part_outcome == "unknown" for item in issues)
+    result.part_outcome = "unknown" if uncertain else "failed"
+    partial = bool(complete) or any(item.outcome == "partial" for item in issues)
+    result.outcome = "partial" if partial else result.part_outcome
+    errors, confirmed = [], []
+    for index, (seg, item) in enumerate(zip(segments, receipts, strict=True), 1):
+        if item.success:
+            confirmed.append(segment_history(seg.type, seg.content if seg.type == SegmentType.TEXT else seg.caption))
+        else:
+            errors.append(f"第 {index} 段 {seg.type.value}: {item.error or item.status or '未确认'}")
+            if item.confirmed_content:
+                confirmed.append(item.confirmed_content)
+    result.error = "；".join(errors)
+    result.confirmed_content = "\n".join(confirmed) or None
+    return result
 
 
 def confirmed_delivery_scope(payload: object) -> str:

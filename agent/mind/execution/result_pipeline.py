@@ -302,7 +302,7 @@ def _delivery_fields(payload: dict[str, Any]) -> dict[str, Any]:
         value = payload.get(key)
         if isinstance(value, (int, bool)) or isinstance(value, str) and len(value) <= 512:
             fields[key] = value
-    for key in ("message_ids", "file_ids", "methods", "text_mentions"):
+    for key in ("message_ids", "file_ids", "methods", "text_mentions", "completed_segments"):
         values = payload.get(key)
         if isinstance(values, list):
             fields[key] = [v for v in values[:8] if isinstance(v, int) or isinstance(v, str) and len(v) <= 256]

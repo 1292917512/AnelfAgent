@@ -313,6 +313,8 @@ class TestSegmentMapFailures:
         resp = await ch.forward_message(_seg_request("image", "text"))
         assert resp.success is False
         assert "平台断连" in (resp.error or "")
+        assert resp.outcome == "partial" and resp.completed_segments == [2]
+        assert resp.confirmed_content == "正文"
         assert resp.message_ids == ["mid-正文"]
 
     async def test_send_failure_reported_with_reason(self):
@@ -321,6 +323,7 @@ class TestSegmentMapFailures:
         resp = await ch.forward_message(_seg_request("text", "image"))
         assert resp.success is False
         assert "文件过大" in resp.error
+        assert (resp.parts_completed, resp.parts_total, resp.completed_segments) == (1, 2, [1])
         assert resp.message_ids == ["mid-正文"]
 
     async def test_all_segments_success(self):
@@ -337,7 +340,7 @@ class TestSegmentMapFailures:
         ch.fail_on = set()
         resp = await ch.forward_message(_seg_request())
         assert resp.success is True
-        assert resp.message_id == "empty"
+        assert resp.message_id is None and not resp.message_ids
 
     async def test_session_id_is_forwarded_to_segment_sender(self):
         ch = SegmentMapChannel()

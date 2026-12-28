@@ -109,6 +109,7 @@ async def test_topic_round_trip(
                                                     SendSegment(type=SegmentType.IMAGE, file_path="file-id")],
         ))
         assert receipt.success and receipt.message_ids == ["71", "72"]
+        assert receipt.submitted_reply_to == incoming.message_id and receipt.submitted_thread == str(tid)
         for send in (bot.send_message, bot.send_photo):
             assert send.await_args.kwargs["message_thread_id"] == tid
             assert send.await_args.kwargs["reply_to_message_id"] == 100 + tid
@@ -147,11 +148,34 @@ async def test_media_methods_preserve_native_field_topic_and_reply(bot_channel: 
         result = await getattr(channel, f"send_{kind}")(
             "-123", "file-id", caption="caption", session_id="topic:8", reply_to="11",
         )
-        assert json.loads(result) == {"success": True, "chat_id": "-123", "message_id": 123}
+        assert json.loads(result) == {
+            "success": True, "chat_id": "-123", "message_id": 123,
+            "submitted_reply_to": "11", "submitted_thread": "8",
+        }
         send.assert_awaited_once()
         params = send.await_args.kwargs
         assert params[native] == "file-id" and params["caption"] == "caption"
         assert params["message_thread_id"] == 8 and params["reply_to_message_id"] == 11
+
+
+async def test_timeout_does_not_erase_media_receipts_or_prompt_a_retry(bot_channel) -> None:
+    from channels._shared.tests.transport import request
+
+    channel, bot = bot_channel
+    channel._config = TelegramConfig(reply_to_mode="all")
+    bot.send_message.return_value.message_id = 21
+    bot.send_video.side_effect = TimedOut()
+    req = request("telegram", "-123", "视频如下", reply="11", session_id="topic:8")
+    req.segments.append(SendSegment(type=SegmentType.VIDEO, file_path="file-id"))
+    result = await channel.forward_message(req)
+    assert (result.outcome, result.part_outcome, result.completed_segments) == ("partial", "unknown", [1])
+    assert result.confirmed_content == "视频如下" and result.message_ids == ["21"]
+    assert (result.submitted_reply_to, result.submitted_thread) == ("11", "8")
+    bot.send_video.assert_awaited_once()
+    bot.send_poll.side_effect = TimedOut()
+    poll = json.loads(await channel.send_poll("-123", "几点？", "10点|11点"))
+    assert not poll["success"] and poll["outcome"] == "unknown"
+    bot.send_poll.assert_awaited_once()
 
 
 async def test_typing_tracks_reply_and_topic_not_submission(bot_channel, monkeypatch: pytest.MonkeyPatch) -> None:

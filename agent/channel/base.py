@@ -58,7 +58,7 @@ from core.entity import BaseEntity, EntityType
 from core.log import log
 
 from .channel_types import ChannelCapability, ChannelStatus, _ok
-from .delivery import confirms_send, native_message_ids
+from .delivery import combine_segments, confirms_send, native_message_ids
 from .reply_policy import ReplyPolicy
 from .schemas import (
     AdapterChannel,
@@ -270,59 +270,22 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
     }
 
     async def _forward_via_segment_map(self, request: SendRequest) -> SendResponse:
-        """forward_message 模板实现：按 _SEGMENT_SENDERS 逐段分发到 send_* 方法。
-
-        逐段调用映射的 send_* 方法，从 JSON 返回中收集 message_id
-        （单值 ``message_id`` 与列表 ``message_ids`` 均识别），
-        汇总为统一 SendResponse；单段失败不中断后续段。
-
-        失败显式化契约（不静默）：
-        - 段类型无映射、只继承便捷发送方法或 send_* 返回 success:false，
-          都记入失败清单，最终在 error 字段逐段列明；
-        - 单段抛异常也继续处理后续段；任一段失败则整体 success=False（调用方据此标记未送达），
-          已成功段的 message_ids 仍随响应返回。
-
-        message_id 收集是尽力而为：部分频道无平台消息 ID（如 webui 的
-        广播推送），success 即视为送达，不因缺 ID 误判失败。
-        """
-        try:
-            chat_id = request.channel.channel_id
-            message_ids: List[str] = []
-            failures: List[str] = []
-            for seg in request.segments:
-                seg_type = seg.type.value
-                method_name = self._SEGMENT_SENDERS.get(seg_type)
-                method = getattr(self, method_name, None) if method_name else None
-                base_method = getattr(BaseChannel, method_name, None) if method_name else None
-                if not callable(method) or getattr(method, "__func__", method) is base_method:
-                    failures.append(f"段类型 {seg_type} 不受支持（本频道无发送实现）")
-                    continue
-                try:
-                    result_json = await self._call_segment_sender(method, seg, request, chat_id)
-                except Exception as exc:
-                    failures.append(f"段类型 {seg_type} 发送异常: {exc}")
-                    continue
-                ok, ids, error = self._parse_segment_result(result_json)
-                message_ids.extend(ids)
-                if not ok:
-                    failures.append(f"段类型 {seg_type} 发送失败: {error}")
-                    continue
-            if failures:
-                return SendResponse(
-                    success=False,
-                    error="；".join(failures),
-                    message_id=message_ids[0] if message_ids else "",
-                    message_ids=message_ids,
-                )
-            if message_ids:
-                return SendResponse(
-                    success=True,
-                    message_id=message_ids[0],
-                    message_ids=message_ids,
-                )
-            return SendResponse(success=True, message_id=None if request.segments else "empty")
-        except Exception as exc:
-            return SendResponse(success=False, error=str(exc))
+        """逐段分发独立的发送请求，保留失败后仍成功的段以及单段内部的平台回执。"""
+        receipts: list[SendResponse] = []
+        for seg in request.segments:
+            method_name = self._SEGMENT_SENDERS.get(seg.type.value)
+            method = getattr(self, method_name, None) if method_name else None
+            base_method = getattr(BaseChannel, method_name, None) if method_name else None
+            if not callable(method) or getattr(method, "__func__", method) is base_method:
+                receipts.append(SendResponse(success=False, outcome="failed", error=f"段类型 {seg.type.value} 不受支持（本频道无发送实现）"))
+                continue
+            try:
+                raw = await self._call_segment_sender(method, seg, request, request.channel.channel_id)
+                receipts.append(self._parse_segment_result(raw))
+            except Exception as exc:
+                outcome = "unknown" if isinstance(exc, (TimeoutError, ConnectionError)) else "failed"
+                receipts.append(SendResponse(success=False, outcome=outcome, error=f"段类型 {seg.type.value} 发送异常: {exc}"))
+        return combine_segments(request.segments, receipts)
 
     @staticmethod
     async def _call_segment_sender(
@@ -353,21 +316,26 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
         return await method(chat_id, *args, **kwargs)
 
     @staticmethod
-    def _parse_segment_result(result_json: str) -> Tuple[bool, List[str], str]:
-        """解析 send_* 的 JSON 返回：(是否成功, message_id 列表, 失败原因)。
-
-        复用统一确认规则。无平台 ID 的频道不强制 message_id，出现冲突时保留已知 ID。
-        """
+    def _parse_segment_result(result_json: str) -> SendResponse:
+        """只采纳明确成功的结果，规整旧频道的数字 ID，并保留平台已提供的回执事实。"""
         try:
-            result = json.loads(result_json)
+            payload = json.loads(result_json)
         except (TypeError, ValueError):
-            return False, [], "返回格式异常"
-        if not isinstance(result, dict):
-            return False, [], "返回格式异常"
-        ids = list(native_message_ids(result))
-        if not confirms_send(result):
-            return False, ids, str(result.get("error") or "未知错误")
-        return True, ids, ""
+            payload = None
+        if not isinstance(payload, dict):
+            return SendResponse(success=False, outcome="unknown", error="返回格式异常")
+        ids = native_message_ids(payload)
+        ok = confirms_send(payload)
+        payload.update(success=ok, message_id=ids[0] if ids else None, message_ids=list(ids))
+        if not ok and not payload.get("error") and payload.get("outcome") != "pending":
+            payload.update(outcome="unknown", error="没有可确认的发送回执")
+        try:
+            return SendResponse.model_validate(payload)
+        except ValueError:
+            return SendResponse(
+                success=False, outcome="unknown", error="返回格式异常",
+                message_id=ids[0] if ids else None, message_ids=list(ids),
+            )
 
     # ------------------------------------------------------------------
     # 便捷发送方法（默认实现，内部走 forward_message）

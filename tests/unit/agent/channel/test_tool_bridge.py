@@ -93,7 +93,7 @@ class FakeChannel(BaseChannel[_FakeConfig]):
         """转发消息。"""
         return json.dumps({"success": True, "forwarded": message_id})
 
-    @channel_tool(outbound=True)
+    @channel_tool(outbound=True, history_label="[戳一戳]")
     async def send_poke(self, chat_id: str, user_id: str, **kwargs: Any) -> str:
         """戳一戳（特有投递工具：无能力映射，注册为 {channel}_send_poke）。"""
         return json.dumps({"success": True, "poked": user_id})
@@ -364,8 +364,9 @@ class TestOutboundPipeline:
         monkeypatch.setattr(outbound_guard, "target_has_interaction", _fail_open)
         recorded: list[tuple] = []
 
-        async def _record(target_id, content, channel_type, session_id="", adapter_key=""):
+        async def _record(target_id, content, channel_type, session_id="", adapter_key="", **kwargs) -> bool:
             recorded.append((target_id, content, channel_type, adapter_key))
+            return True
 
         monkeypatch.setattr(output_tools, "_record_sent_reply", _record)
 
@@ -399,6 +400,7 @@ class TestOutboundPipeline:
             "fake_send_poke", '{"target_id":"123","user_id":"42"}'))
         assert res["success"] is True
         assert res["poked"] == "42"
+        assert self._recorded == [("123", "[戳一戳]", "private", "fake")]
         # 出站登记（thinker 为 _global——无思维会话绑定）
         assert "user_fake:123" in outbound_guard._recent
 
@@ -427,6 +429,7 @@ class TestOutboundPipeline:
         res = json.loads(await EntityRegistry.execute_tool(
             "forward_message", '{"target_id":"123","from_chat_id":"456","message_id":"9"}'))
         assert res["success"] is True
+        assert self._recorded == [("123", "[转发消息]", "private", "fake")]
         assert "user_fake:123" in outbound_guard._recent
 
     @pytest.mark.asyncio

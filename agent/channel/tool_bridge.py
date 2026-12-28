@@ -10,6 +10,10 @@
 - **频道特有工具**：其余标记方法注册为 ``{channel_id}_{method}`` 命名，
   tags=[channel_id]，handler 为绑定方法（无 channel_id 参数）。
 
+模型只在投递确认后看到相应正文或简短的媒体类型、说明和投票问题。
+Token 增量为非文本消息的短标记及实际说明，位置、号码、文件路径不额外写入正文。
+缓存仍随原会话追加，工具声明和稳定前缀不携带实时回执。
+
 PFC 注入沿用现有 tag 机制：capability tag 命中通用工具，adapter_key tag
 命中特有工具——QQ 会话看到 qq_* 系列，telegram 会话看到 telegram_* 系列。
 
@@ -53,8 +57,13 @@ _SKIP_CAPABILITIES = {"streaming", "inline_keyboard", "reply_to"}
 # 会话投递类能力：经工具桥暴露时统一走 execute_send_action 管道（出站事实面 +
 # 历史固化一次到位），与手写 output 工具同一纪律。_MANUAL 四项不在桥接面。
 _OUTBOUND_CAPABILITIES = {
-    "send_video", "send_audio", "send_location", "send_animation",
-    "send_contact", "send_poll", "forward_message",
+    "send_video": ("[视频]", "caption"),
+    "send_audio": ("[音频]", "caption"),
+    "send_animation": ("[动图]", "caption"),
+    "send_location": ("[位置]", ""),
+    "send_contact": ("[联系人]", ""),
+    "send_poll": ("[投票]", "question"),
+    "forward_message": ("[转发消息]", ""),
 }
 
 # 方法名 → capability 值（别名反查）
@@ -81,6 +90,7 @@ class ChannelToolMeta:
     仅给向会话投递消息的工具声明（转发/合并转发/戳一戳等）；内容平台互动
     （评论/弹幕/动态）不是会话投递，不声明。"""
     catalog_brief: str = ""
+    history_label: str = ""
 
 
 def channel_tool(
@@ -91,6 +101,7 @@ def channel_tool(
     group: Optional[str] = None,
     outbound: bool = False,
     catalog_brief: str = "",
+    history_label: str = "",
 ) -> Callable:
     """标记频道适配器方法为 AI 可见工具（仅打标记，注册在频道注册时发生）。
 
@@ -102,12 +113,13 @@ def channel_tool(
         group: 工具分组覆盖（缺省 channel_ops）
         outbound: 是否会话投递类工具（走统一发送管道，见 ChannelToolMeta.outbound）
         catalog_brief: 在分组目录展示的功能短句，留空则省略
+        history_label: 频道特有非文本投递的历史展示名，不进入工具参数
     """
     def decorator(func: Callable) -> Callable:
         setattr(func, _CHANNEL_TOOL_ATTR, ChannelToolMeta(
             name=name, description=description,
             sensitive=sensitive, extra_tags=list(extra_tags or []),
-            group=group, outbound=outbound, catalog_brief=catalog_brief,
+            group=group, outbound=outbound, catalog_brief=catalog_brief, history_label=history_label,
         ))
         return func
     return decorator
@@ -366,7 +378,7 @@ def _disabled_payload(channel_id: str, tool_name: str) -> str:
 
 
 async def _run_outbound(
-    channel_id: str, tool_name: str, fn: Callable, kwargs: Dict[str, Any],
+    channel_id: str, tool_name: str, fn: Callable, kwargs: Dict[str, Any], *, history_label: str = "",
 ) -> str:
     """会话投递类工具的统一出口：目标解析 → execute_send_action 管道。
 
@@ -384,7 +396,12 @@ async def _run_outbound(
             "cause": ErrorCause.PARAM.value,
             "channel_id": channel_id,
         }, ensure_ascii=False)
-    content = str(kwargs.get("content") or kwargs.get("text") or "")
+    if tool_name in _OUTBOUND_CAPABILITIES:
+        label, field_name = _OUTBOUND_CAPABILITIES[tool_name]
+        description = str(kwargs.get(field_name) or "").strip() if field_name else ""
+        content = f"{label} {description}".rstrip()
+    else:
+        content = history_label or str(kwargs.get("content") or kwargs.get("text") or "")
 
     async def _invoke(ch: Any, resolved_target_id: str, channel_type: str, session: str) -> Any:
         parameters = dict(kwargs)
@@ -421,7 +438,7 @@ def _make_specific_handler(channel_id: str, tool_name: str, bound: Callable, met
             return _disabled_payload(channel_id, tool_name)
         if meta.outbound:
             try:
-                return await _run_outbound(channel_id, tool_name, bound, kwargs)
+                return await _run_outbound(channel_id, tool_name, bound, kwargs, history_label=meta.history_label)
             except Exception as exc:
                 payload = json.loads(error_from_exception(exc, action=f"执行 {tool_name}"))
                 payload["success"] = False

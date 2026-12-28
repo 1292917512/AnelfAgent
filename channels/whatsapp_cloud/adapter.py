@@ -282,7 +282,7 @@ class WhatsAppCloudChannel(ServiceChannel[WhatsAppConfig]):
         except Exception as exc:
             return _err(str(exc))
 
-    @channel_tool(outbound=True)
+    @channel_tool(outbound=True, history_label="[模板消息]")
     async def send_template(
         self, chat_id: str, name: str, language: str, components: list[dict[str, Any]] | None = None
     ) -> str:

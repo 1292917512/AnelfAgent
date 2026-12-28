@@ -38,10 +38,25 @@ from .errors import unconfirmed_send
 from .helpers import build_thread_params, outbound_thread
 from .media import MediaReceiver
 from .runtime import TelegramRuntime
+from .types import ThreadSpec
 
 if TYPE_CHECKING:
     from telegram import Bot, ChatFullInfo
     from telegram.ext import Application
+
+
+def _sent(chat_id: str, mid: int, *, thread: ThreadSpec | None, reply_to_message_id: int | None = None) -> str:
+    """只回报实际向 Bot API 提交的锚点和话题。"""
+    data: dict[str, Any] = {"message_id": mid, "chat_id": chat_id}
+    if thread and thread.id is not None:
+        data["submitted_thread"] = str(thread.id)
+    if reply_to_message_id:
+        data["submitted_reply_to"] = str(reply_to_message_id)
+    return _ok(data)
+
+
+def _send_error(exc: Exception) -> str:
+    return _err(_fmt_exc(exc), {"outcome": "unknown"} if unconfirmed_send(exc) else None)
 
 
 class TelegramAdapter(BaseChannel[TelegramConfig]):
@@ -214,23 +229,25 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             return _ok(data)
         except Exception as exc:
             log(f"Telegram send_text 失败: {exc}", "ERROR")
-            return _err(_fmt_exc(exc))
+            return _send_error(exc)
 
     def _media_options(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         reply_to = kwargs.get("reply_to") if self.config.reply_to_mode != "off" else None
-        return {"thread": outbound_thread(kwargs), "reply_to_message_id": int(reply_to) if reply_to else None}
+        mid = int(reply_to) if reply_to else None
+        if mid is not None and mid <= 0:
+            raise ValueError("Telegram 引用 ID 必须为正整数")
+        return {"thread": outbound_thread(kwargs), "reply_to_message_id": mid}
 
     async def _send_media(
         self, sender: Callable[..., Awaitable[int]], chat_id: str,
         media: str, caption: str, options: dict[str, Any],
     ) -> str:
         try:
-            message_id = await self._runtime.call(
-                lambda bot: sender(bot, chat_id, media, caption=caption, **self._media_options(options))
-            )
-            return _ok({"message_id": message_id, "chat_id": chat_id})
+            route = self._media_options(options)
+            message_id = await self._runtime.call(lambda bot: sender(bot, chat_id, media, caption=caption, **route))
+            return _sent(chat_id, message_id, **route)
         except Exception as exc:
-            return _err(_fmt_exc(exc), {"outcome": "unknown"} if unconfirmed_send(exc) else None)
+            return _send_error(exc)
 
     async def send_photo(self, chat_id: str, photo: str, caption: str = "", **kwargs: Any) -> str:
         """通过 Telegram 发送图片。"""
@@ -261,12 +278,13 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
     async def send_location(self, chat_id: str, latitude: str, longitude: str, **kwargs: Any) -> str:
         """通过 Telegram 发送地理位置。"""
         try:
+            route = self._media_options(kwargs)
             msg_id = await self._runtime.call(lambda bot: tg_send.send_location(
-                bot, chat_id, float(latitude), float(longitude), **self._media_options(kwargs),
+                bot, chat_id, float(latitude), float(longitude), **route,
             ))
-            return _ok({"message_id": msg_id, "chat_id": chat_id})
+            return _sent(chat_id, msg_id, **route)
         except Exception as exc:
-            return _err(_fmt_exc(exc))
+            return _send_error(exc)
 
     @channel_tool()
     async def edit_message(self, chat_id: str, message_id: str, text: str, **kwargs: Any) -> str:
@@ -300,13 +318,14 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
     async def send_contact(self, chat_id: str, phone: str, first_name: str, last_name: str = "", **kwargs: Any) -> str:
         """通过 Telegram 发送联系人名片。"""
         try:
+            thread = outbound_thread(kwargs)
             msg = await self._runtime.call(lambda bot: bot.send_contact(
                 chat_id=chat_id, phone_number=phone, first_name=first_name, last_name=last_name or None,
-                **build_thread_params(outbound_thread(kwargs)),
+                **build_thread_params(thread),
             ))
-            return _ok({"message_id": msg.message_id, "chat_id": chat_id})
+            return _sent(chat_id, msg.message_id, thread=thread)
         except Exception as exc:
-            return _err(_fmt_exc(exc))
+            return _send_error(exc)
 
     @channel_tool()
     async def send_poll(self, chat_id: str, question: str, options: str, **kwargs: Any) -> str:
@@ -315,24 +334,26 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             opts = [o.strip() for o in options.split("|") if o.strip()]
             if len(opts) < 2:
                 return _err("投票至少需要 2 个选项，用竖线分隔")
+            thread = outbound_thread(kwargs)
             msg = await self._runtime.call(lambda bot: bot.send_poll(
-                chat_id=chat_id, question=question, options=opts, **build_thread_params(outbound_thread(kwargs)),
+                chat_id=chat_id, question=question, options=opts, **build_thread_params(thread),
             ))
-            return _ok({"message_id": msg.message_id, "chat_id": chat_id})
+            return _sent(chat_id, msg.message_id, thread=thread)
         except Exception as exc:
-            return _err(_fmt_exc(exc))
+            return _send_error(exc)
 
     @channel_tool()
     async def forward_msg(self, chat_id: str, from_chat_id: str, message_id: str, **kwargs: Any) -> str:
         """转发 Telegram 消息到另一个会话。"""
         try:
+            thread = outbound_thread(kwargs)
             msg = await self._runtime.call(lambda bot: bot.forward_message(
                 chat_id=chat_id, from_chat_id=from_chat_id, message_id=int(message_id),
-                **build_thread_params(outbound_thread(kwargs)),
+                **build_thread_params(thread),
             ))
-            return _ok({"message_id": msg.message_id})
+            return _sent(chat_id, msg.message_id, thread=thread)
         except Exception as exc:
-            return _err(_fmt_exc(exc))
+            return _send_error(exc)
 
     @channel_tool()
     async def pin_message(self, chat_id: str, message_id: str, **kwargs: Any) -> str:

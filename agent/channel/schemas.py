@@ -234,6 +234,7 @@ class SendResponse(BaseModel):
     outcome: str | None = None
     parts_completed: int | None = None
     parts_total: int | None = None
+    completed_segments: list[int] | None = None  # 独立消息段允许跳过失败项，序号从 1 开始
     part_outcome: str | None = None
     confirmed_content: str | None = None
     accepted_parts: list[str] | None = None

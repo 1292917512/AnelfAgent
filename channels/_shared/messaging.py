@@ -9,7 +9,7 @@ from typing import TypeVar
 
 import httpx
 
-from agent.channel.delivery import confirms_send, native_message_ids
+from agent.channel.delivery import confirms_send, native_message_ids, segment_history
 from agent.channel.schemas import SegmentType, SendRequest, SendResponse
 from agent.channel.utils.formatter import chunk_text, normalize_at_mentions
 from agent.channel.utils.media import MAX_OUTBOUND_FILE_BYTES, resolve_local_file_path
@@ -25,12 +25,7 @@ class Part:
     @property
     def history_text(self) -> str:
         """分别确认的无正文附件也需要在历史中保留已发送的事实。"""
-        if self.text or not self.file:
-            return self.text
-        return {
-            SegmentType.IMAGE: "[图片]", SegmentType.AUDIO: "[音频]",
-            SegmentType.VOICE: "[语音]", SegmentType.VIDEO: "[视频]",
-        }.get(self.kind, "[文件]")
+        return segment_history(self.kind, self.text) if self.file else self.text
 
 
 _FILE_TYPES = {SegmentType.IMAGE, SegmentType.AUDIO, SegmentType.VOICE, SegmentType.VIDEO, SegmentType.FILE}
