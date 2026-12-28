@@ -62,17 +62,33 @@ class UnconfirmedDelivery(Exception):
     """请求可能已提交，但没有可靠的结果。"""
 
 
-async def send_parts(
-    plan: list[Part], send: Callable[[Part], Awaitable[str | SendResponse | None]],
-) -> SendResponse:
+PartSender = Callable[[Part], Awaitable[str | SendResponse | None]]
+
+
+def receipt_id(response: httpx.Response, field: str = "id") -> str:
+    """写入已返回成功但凭据无法辨认时，交给调用者核对，不能按拒收处理。"""
+    response.raise_for_status()
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise UnconfirmedDelivery("提交后未收到有效的 JSON 回执") from exc
+    value = body.get(field) if isinstance(body, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        raise UnconfirmedDelivery("提交后回执缺少消息 ID")
+    return value
+
+
+async def send_parts(plan: list[Part], send: PartSender) -> SendResponse:
     """仅在整批有明确回执时确认，保留受理中的 ID 和确实提交的前段。"""
     if not plan:
         return SendResponse(success=False, error="发送请求为空")
     ids: list[str] = []
+    files: list[str] = []
     methods: list[str] = []
     pending = ""
     status: str | None = None
     quote: str | None = None
+    thread: str | None = None
     for index, part in enumerate(plan):
         try:
             receipt = await send(part)
@@ -89,23 +105,31 @@ async def send_parts(
                         raise UnconfirmedDelivery(receipt.error or "未确认发送")
                     raise ValueError(receipt.error or "发送被拒")
                 ids.extend(mids)
+                files.extend(receipt.file_ids or ())
                 quote = quote or receipt.submitted_reply_to
+                thread = thread or receipt.submitted_thread
                 methods.extend(receipt.methods or ())
             elif receipt:
                 ids.append(receipt)
         except Exception as exc:
             uncertain = isinstance(exc, (TimeoutError, ConnectionError, UnconfirmedDelivery, httpx.TransportError))
+            detail = str(exc)
+            if isinstance(exc, httpx.HTTPStatusError):
+                status_code = exc.response.status_code
+                uncertain = status_code == 408 or status_code >= 500
+                detail = f"HTTP {status_code}"
             outcome = "unknown" if uncertain else "failed"
             return SendResponse(
                 success=False, message_id=ids[0] if ids else None, message_ids=ids, status=pending or None,
                 outcome="partial" if index else outcome, part_outcome=outcome, parts_completed=index,
                 parts_total=len(plan), accepted_parts=[p.text for p in plan[:index]] if pending else None,
                 confirmed_content="".join(p.text for p in plan[:index]) if index and not pending else None,
-                submitted_reply_to=quote, methods=methods or None,
-                error=f"第 {index + 1}/{len(plan)} 段发送失败，前 {index} 段已受理: {exc}",
+                submitted_reply_to=quote, submitted_thread=thread, file_ids=files or None, methods=methods or None,
+                error=f"第 {index + 1}/{len(plan)} 段发送失败，前 {index} 段已受理: {detail}",
             )
     return SendResponse(
         success=not pending, message_id=ids[0] if ids else None, message_ids=ids, status=pending or status,
-        outcome="pending" if pending else None, submitted_reply_to=quote, methods=methods or None,
+        outcome="pending" if pending else None, submitted_reply_to=quote, submitted_thread=thread,
+        file_ids=files or None, methods=methods or None,
         accepted_parts=[p.text for p in plan] if pending and len(plan) > 1 else None,
     )

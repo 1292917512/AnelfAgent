@@ -296,12 +296,13 @@ def _delivery_fields(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(delivery, str) or not delivery or len(delivery) > 2048:
         return {}
     fields: dict[str, Any] = {"delivery": delivery}
-    for key in ("tracking", "message_id", "requested_reply_to", "submitted_reply_to", "submitted_mention",
+    for key in ("tracking", "message_id", "requested_reply_to", "submitted_reply_to", "submitted_thread",
+                "submitted_mention",
                 "parts_total", "parts_completed", "part_outcome", "confirmed_chars", "history_saved"):
         value = payload.get(key)
         if isinstance(value, (int, bool)) or isinstance(value, str) and len(value) <= 512:
             fields[key] = value
-    for key in ("message_ids", "methods", "text_mentions"):
+    for key in ("message_ids", "file_ids", "methods", "text_mentions"):
         values = payload.get(key)
         if isinstance(values, list):
             fields[key] = [v for v in values[:8] if isinstance(v, int) or isinstance(v, str) and len(v) <= 256]

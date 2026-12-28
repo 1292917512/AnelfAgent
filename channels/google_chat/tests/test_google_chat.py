@@ -60,3 +60,52 @@ async def test_google_identity_thread_and_space_boundary(tmp_path):
         assert not (
             await ch.forward_message(request("google_chat", room, "no", session_id="thread:spaces/BBB/threads/t2"))
         ).success
+
+
+async def test_reply_binds_thread_once_before_sending_any_part(tmp_path):
+    ch = GoogleChatChannel()
+    ch._config = GoogleChatConfig(audience="https://example.invalid/chat", bot_user="users/1")
+    ch._access.value, ch._access.until = "test", time.monotonic() + 300
+    room = "spaces/AAA"
+    message, thread = room + "/messages/referred", room + "/threads/target"
+    calls = []
+
+    def api(req):
+        calls.append(req.method)
+        if req.method == "GET":
+            assert req.url.path == "/v1/" + message
+            return httpx.Response(200, json={"name": message, "thread": {"name": thread}})
+        assert json.loads(req.content)["thread"]["name"] == thread
+        return httpx.Response(200, json={"name": room + f"/messages/{len(calls)}"})
+
+    async with local(ch, tmp_path, api):
+        async def send(target, anchor=message):
+            return await ch.forward_message(
+                request("google_chat", room, "a" * (ch.text_limit + 1), anchor, session_id="thread:" + target)
+            )
+
+        assert not (await send(thread, "spaces/BBB/messages/x")).success and not calls
+        assert not (await send(thread + "2")).success and calls == ["GET"]
+        calls.clear()
+        result = await send(thread)
+        assert result.success and calls == ["GET", "POST", "POST"]
+        assert result.submitted_thread == thread and result.submitted_reply_to is None
+
+
+async def test_abort_remaining_parts_after_connection_change(tmp_path):
+    from agent.channel.channel_types import ChannelStatus
+
+    ch = GoogleChatChannel()
+    ch._config = GoogleChatConfig(audience="https://example.invalid/chat", bot_user="users/1")
+    ch._access.value, ch._access.until = "test", time.monotonic() + 300
+    calls = []
+
+    def api(req):
+        calls.append(req.method)
+        ch._status = ChannelStatus.RECONNECTING
+        return httpx.Response(200, json={"name": "spaces/AAA/messages/first"})
+
+    async with local(ch, tmp_path, api):
+        result = await ch.forward_message(request("google_chat", "spaces/AAA", "a" * (ch.text_limit + 1)))
+        assert calls == ["POST"] and result.outcome == "partial" and result.parts_completed == 1
+        assert result.message_ids == ["spaces/AAA/messages/first"] and result.confirmed_content == "a" * ch.text_limit

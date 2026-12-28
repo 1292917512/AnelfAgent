@@ -11,6 +11,7 @@ import base64
 import json
 import re
 import time
+from functools import partial
 from typing import Any
 from urllib.parse import quote
 
@@ -22,14 +23,15 @@ from agent.channel.base import ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
 from agent.channel.channel_types import _err, _ok
 from agent.channel.manager import get_channel_manager
-from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SendRequest
+from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SendRequest, SendResponse
 from agent.channel.tool_bridge import channel_tool
 from channels._shared.attachments import download
 from channels._shared.callbacks import active
 from channels._shared.incoming import incoming, media_kind
-from channels._shared.messaging import Part
+from channels._shared.messaging import Part, PartSender, UnconfirmedDelivery, receipt_id
 from channels._shared.oauth import AccessToken, IssuerKeys
 from channels._shared.service_channel import ServiceChannel, body_bytes
+from channels._shared.threads import requested_thread
 from core.http_endpoints import self_authenticated
 from core.log import log
 
@@ -265,31 +267,36 @@ class GoogleChatChannel(ServiceChannel[GoogleChatConfig]):
             raise ValueError("未知或未允许的 Google Chat 空间")
         return room
 
-    async def post(self, request: SendRequest, part: Part) -> str:
-        addr = request.channel.channel_id
-        room = await self._room(addr)
-        headers = await self._headers()
-        body: dict[str, Any] = {"text": part.text}
-        params: dict[str, str] = {}
-        session = str(request.extra.get("session_id") or "")
-        thread = session[7:] if session.startswith("thread:") else ""
-        if session and not thread and session != addr:
-            raise ValueError("无效的 Google Chat 子会话")
-        if request.reply_to and not thread:
-            message = request.reply_to
+    async def prepare_sender(self, request: SendRequest) -> PartSender:
+        room = await self._room(request.channel.channel_id)
+        thread = requested_thread(request)
+        if thread and not re.fullmatch(re.escape(room) + r"/threads/[\w.-]+", thread):
+            raise ValueError("线程不属于目标空间")
+        if message := request.reply_to:
             if not _MSG.fullmatch(message) or not message.startswith(room + "/"):
                 raise ValueError("引用不属于目标空间")
-            src = await self.http.get(_API + message, headers=headers)
+            src = await self.http.get(_API + message, headers=await self._headers())
             src.raise_for_status()
-            thread = src.json()["thread"]["name"]
+            original = src.json()
+            parent = str((original.get("thread") or {}).get("name") or "")
+            if original.get("name") != message or not re.fullmatch(re.escape(room) + r"/threads/[\w.-]+", parent):
+                raise ValueError("无法确认引用的 Google Chat 消息及所属线程")
+            if thread and parent != thread:
+                raise ValueError("引用与目标 Google Chat 线程不一致")
+            thread = parent
+        return partial(self._post, room, thread)
+
+    async def _post(self, room: str, thread: str, part: Part) -> SendResponse:
+        body: dict[str, Any] = {"text": part.text}
+        params: dict[str, str] = {}
         if thread:
-            if not re.fullmatch(re.escape(room) + r"/threads/[\w.-]+", thread):
-                raise ValueError("线程不属于目标空间")
             body["thread"] = {"name": thread}
             params["messageReplyOption"] = "REPLY_MESSAGE_OR_FAIL"
-        resp = await self.http.post(_API + room + "/messages", json=body, params=params, headers=headers)
-        resp.raise_for_status()
-        return str(resp.json()["name"])
+        resp = await self.http.post(_API + room + "/messages", json=body, params=params, headers=await self._headers())
+        message = receipt_id(resp, "name")
+        if not _MSG.fullmatch(message) or not message.startswith(room + "/"):
+            raise UnconfirmedDelivery("Google Chat 回执无法确认目标空间")
+        return SendResponse(success=True, message_id=message, submitted_thread=thread or None)
 
     async def _change(self, chat_id: str, mid: str, text: str | None) -> str:
         try:

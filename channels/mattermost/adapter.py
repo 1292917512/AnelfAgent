@@ -11,6 +11,7 @@ import asyncio
 import json
 import re
 import time
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -21,12 +22,21 @@ from agent.channel import get_proxy_url
 from agent.channel.base import ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
 from agent.channel.channel_types import ChannelStatus, _err, _ok
-from agent.channel.schemas import AdapterMessage, ChannelInfo, ChannelType, ChannelUser, MessageSegment, SendRequest
+from agent.channel.schemas import (
+    AdapterMessage,
+    ChannelInfo,
+    ChannelType,
+    ChannelUser,
+    MessageSegment,
+    SendRequest,
+    SendResponse,
+)
 from agent.channel.tool_bridge import channel_tool
 from channels._shared.attachments import download
 from channels._shared.incoming import incoming, media_kind
-from channels._shared.messaging import Part
+from channels._shared.messaging import Part, PartSender, UnconfirmedDelivery, receipt_id
 from channels._shared.service_channel import ServiceChannel
+from channels._shared.threads import requested_thread
 from core.log import log
 
 from .config import MattermostConfig
@@ -287,17 +297,21 @@ class MattermostChannel(ServiceChannel[MattermostConfig]):
         result.raise_for_status()
         return mid(result.json()["id"])
 
-    async def post(self, request: SendRequest, part: Part) -> str:
-        address = request.channel.channel_id
-        room = await self._room(address)
+    async def prepare_sender(self, request: SendRequest) -> PartSender:
+        thread = requested_thread(request)
+        room = await self._room(request.channel.channel_id)
+        root = ""
+        if key := request.reply_to or thread:
+            parent = await self._post_in_room(room, key)
+            root = mid(parent.get("root_id") or parent["id"])
+            if thread and thread != root:
+                raise ValueError("引用与目标 Mattermost 线程不一致")
+        return partial(self._post, room, root)
+
+    async def _post(self, room: str, root: str, part: Part) -> SendResponse:
         data: dict[str, Any] = {"channel_id": room, "message": part.text}
-        session = str(request.extra.get("session_id") or "")
-        if session and session != address and not session.startswith("thread:"):
-            raise ValueError("无效的 Mattermost 线程")
-        root = session[7:] if session.startswith("thread:") else request.reply_to
         if root:
-            parent = await self._post_in_room(room, root)
-            data["root_id"] = parent.get("root_id") or parent["id"]
+            data["root_id"] = root
         if part.file:
             with part.file.open("rb") as file:
                 res = await self.http.post(
@@ -309,14 +323,16 @@ class MattermostChannel(ServiceChannel[MattermostConfig]):
             res.raise_for_status()
             data["file_ids"] = [res.json()["file_infos"][0]["id"]]
         resp = await self.http.post(self._base + "/posts", json=data, headers=self.headers)
-        resp.raise_for_status()
-        return mid(resp.json()["id"])
+        key = receipt_id(resp)
+        if not _ID.fullmatch(key):
+            raise UnconfirmedDelivery("Mattermost 回执中的消息 ID 无效")
+        return SendResponse(success=True, message_id=key, submitted_reply_to=root or None)
 
     async def _post_in_room(self, room: str, key: str) -> dict[str, Any]:
         res = await self.http.get(self._base + "/posts/" + mid(key), headers=self.headers)
         res.raise_for_status()
         post = res.json()
-        if post["channel_id"] != room:
+        if post.get("id") != key or post["channel_id"] != room:
             raise ValueError("消息不属于目标会话")
         return post
 

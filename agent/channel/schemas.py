@@ -229,6 +229,8 @@ class SendResponse(BaseModel):
     confirmed_content: str | None = None
     accepted_parts: list[str] | None = None
     submitted_reply_to: str | None = None
+    submitted_thread: str | None = None
+    file_ids: list[str] | None = None
     methods: list[str] | None = None
 
 

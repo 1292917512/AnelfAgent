@@ -13,6 +13,7 @@ import hmac
 import json
 import re
 import time
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -37,8 +38,9 @@ from agent.channel.schemas import (
 )
 from agent.channel.tool_bridge import channel_tool
 from channels._shared.attachments import download
-from channels._shared.messaging import Part, parts
+from channels._shared.messaging import Part, PartSender, UnconfirmedDelivery, parts
 from channels._shared.service_channel import ServiceChannel, body_bytes
+from channels._shared.threads import remember_parent, requested_thread, resolve_parent
 from core.http_endpoints import self_authenticated
 from core.log import log
 
@@ -108,11 +110,14 @@ class SlackChannel(ServiceChannel[SlackConfig]):
                     await asyncio.sleep(delay)
                     continue
             reply.raise_for_status()
-            body = reply.json()
-            if not isinstance(body, dict) or not body.get("ok"):
-                raise ValueError(
-                    f"Slack {method}: {body.get('error') if isinstance(body, dict) else 'invalid_response'}"
-                )
+            try:
+                body = reply.json()
+            except ValueError as exc:
+                raise UnconfirmedDelivery(f"Slack {method} 回执不可解析") from exc
+            if not isinstance(body, dict) or not isinstance(body.get("ok"), bool):
+                raise UnconfirmedDelivery(f"Slack {method} 未返回明确状态")
+            if not body["ok"]:
+                raise ValueError(f"Slack {method}: {body.get('error') or 'invalid_response'}")
             return body
         raise RuntimeError("Slack 限流")
 
@@ -209,6 +214,8 @@ class SlackChannel(ServiceChannel[SlackConfig]):
         msg = parse_event(event, str(payload.get("event_id") or ""), bot.user_id, self.config)
         if msg is None or not self._allowed(msg.channel.channel_id):
             return
+        if msg.session_id:
+            await remember_parent(self.inbox, msg.channel.channel_id, msg.message_id, msg.reply_to_id)
         key = msg.revision.event_id if msg.revision else msg.message_id
         await self.accept(msg, event["channel"] + "/" + key)
 
@@ -247,24 +254,27 @@ class SlackChannel(ServiceChannel[SlackConfig]):
         return parts(request, self.text_limit, self.file_limit, markdown=True,
                      mention=lambda uid: _mention(self._native_id(uid)))
 
-    async def post(self, request: SendRequest, part: Part) -> SendResponse:
+    async def prepare_sender(self, request: SendRequest) -> PartSender:
         address = request.channel.channel_id
-        room = await self._room(address)
-        session = str(request.extra.get("session_id") or "")
-        root = session.removeprefix("thread:") if session.startswith("thread:") else request.reply_to or ""
-        if (
-            (session and session != address and not session.startswith("thread:"))
-            or (root and not _TS.fullmatch(root))
-            or request.thread_id is not None
-        ):
+        root = requested_thread(request)
+        if request.reply_to:
+            root = await resolve_parent(self.inbox, self._native_id(address), root, request.reply_to)
+        if root and not _TS.fullmatch(root):
             raise ValueError("无效的 Slack 线程引用")
+        room = await self._room(address)
+        return partial(self._post, room, root)
+
+    async def _post(self, room: str, root: str, part: Part) -> SendResponse:
         dest = {"thread_ts": root} if root else {}
         if part.file is None:
             body = await self._api(
                 "chat.postMessage",
                 {"channel": room, "text": part.text, "unfurl_links": False, "unfurl_media": False, **dest},
             )
-            return SendResponse(success=True, message_id=str(body["ts"]), submitted_reply_to=root or None)
+            stamp = body.get("ts")
+            if not isinstance(stamp, str) or not _TS.fullmatch(stamp):
+                raise UnconfirmedDelivery("Slack 未返回有效的消息时间戳")
+            return SendResponse(success=True, message_id=stamp, submitted_reply_to=root or None)
         grant = await self._api(
             "files.getUploadURLExternal", {"filename": part.file.name, "length": part.file.stat().st_size}
         )
@@ -284,7 +294,12 @@ class SlackChannel(ServiceChannel[SlackConfig]):
                 **dest,
             },
         )
-        return SendResponse(success=True, message_id=str(result["files"][0]["id"]), submitted_reply_to=root or None)
+        files = result.get("files")
+        if not isinstance(files, list) or not any(
+            isinstance(file, dict) and file.get("id") == grant["file_id"] for file in files
+        ):
+            raise UnconfirmedDelivery("Slack 回执无法匹配上传的文件")
+        return SendResponse(success=True, file_ids=[grant["file_id"]], submitted_reply_to=root or None)
 
     @channel_tool()
     async def edit_message(self, chat_id: str, message_id: str, text: str) -> str:

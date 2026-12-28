@@ -20,6 +20,8 @@ async def test_connector_signature_tenant_and_thread(tmp_path):
     tenant = "eef00000-1234-4321-b000-000000000001"
     service = "https://smba.trafficmanager.net/amer/"
 
+    submitted = []
+
     def api(req):
         if req.url.path.endswith("/keys"):
             return httpx.Response(200, json={"keys": [{**jwk, "kid": "1", "endorsements": ["msteams"]}]})
@@ -30,6 +32,12 @@ async def test_connector_signature_tenant_and_thread(tmp_path):
             and req.url.path.endswith("/activities/root")
             and req.headers["authorization"] == "Bearer out"
         )
+        body = json.loads(req.content)
+        submitted.append(body["replyToId"])
+        if body["text"] == "gone":
+            return httpx.Response(404)
+        if body["text"] == "empty":
+            return httpx.Response(200, json={})
         return httpx.Response(200, json={"id": "sent"})
 
     ch = TeamsChannel()
@@ -62,4 +70,14 @@ async def test_connector_signature_tenant_and_thread(tmp_path):
         msg = await asyncio.wait_for(queue.get(), 1)
         assert not msg.trigger_mind and msg.session_id == "thread:root"
         result = await ch.forward_message(request("teams", msg.channel.channel_id, "reply", session_id=msg.session_id))
-        assert result.success and result.message_ids == ["sent"]
+        assert result.success and result.message_ids == ["sent"] and result.submitted_reply_to == "root"
+
+        async def reply(text, topic=msg.session_id):
+            return await ch.forward_message(request("teams", msg.channel.channel_id, text, "one", session_id=topic))
+
+        assert not (await reply("conflict", "thread:other")).success
+        assert (await reply("answer")).submitted_reply_to == "root"
+        gone = await reply("gone")
+        assert gone.outcome == "failed" and "root" in gone.error and "404" in gone.error
+        assert (await reply("empty")).outcome == "unknown"
+        assert submitted == ["root"] * 4

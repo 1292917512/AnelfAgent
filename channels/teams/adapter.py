@@ -11,6 +11,7 @@ import base64
 import json
 import mimetypes
 import re
+from functools import partial
 from typing import Any
 from urllib.parse import quote, urlsplit
 from uuid import UUID
@@ -24,13 +25,14 @@ from agent.channel.base import ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
 from agent.channel.channel_types import _err, _ok
 from agent.channel.manager import get_channel_manager
-from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SegmentType, SendRequest
+from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SegmentType, SendRequest, SendResponse
 from agent.channel.tool_bridge import channel_tool
 from channels._shared.attachments import download
 from channels._shared.incoming import incoming, media_kind
-from channels._shared.messaging import Part
+from channels._shared.messaging import Part, PartSender, receipt_id
 from channels._shared.oauth import AccessToken, IssuerKeys
 from channels._shared.service_channel import ServiceChannel, body_bytes
+from channels._shared.threads import remember_parent, requested_thread, resolve_parent
 from core.http_endpoints import self_authenticated
 from core.log import log
 
@@ -144,6 +146,7 @@ class TeamsChannel(ServiceChannel[TeamsConfig]):
         if not text and not media:
             return
         root = thread or (str(envelope.get("replyToId") or mid) if convo.get("conversationType") == "channel" else "")
+        await remember_parent(self.inbox, address, mid, root)
         await self.accept(
             incoming(
                 "teams",
@@ -203,16 +206,19 @@ class TeamsChannel(ServiceChannel[TeamsConfig]):
         ref = json.loads(stored)
         return ref["service"] + "/v3/conversations/" + quote(ref["conversation"], safe="") + "/activities"
 
-    async def post(self, request: SendRequest, part: Part) -> str:
+    async def prepare_sender(self, request: SendRequest) -> PartSender:
         addr = request.channel.channel_id
+        root = requested_thread(request)
+        if request.reply_to:
+            root = await resolve_parent(self.inbox, addr, root, request.reply_to)
         endpoint = await self._activities(addr)
-        session = str(request.extra.get("session_id") or "")
-        if session and session != addr and not session.startswith("thread:"):
-            raise ValueError("无效的 Teams 话题")
-        root = session[7:] if session.startswith("thread:") else request.reply_to
-        payload: dict[str, Any] = {"type": "message", "text": part.text, "textFormat": "plain"}
         if root:
             endpoint += "/" + quote(root, safe="")
+        return partial(self._post, endpoint, root)
+
+    async def _post(self, endpoint: str, root: str, part: Part) -> SendResponse:
+        payload: dict[str, Any] = {"type": "message", "text": part.text, "textFormat": "plain"}
+        if root:
             payload["replyToId"] = root
         if part.file:
             mime = part.mime or mimetypes.guess_type(part.file.name)[0] or ""
@@ -225,8 +231,9 @@ class TeamsChannel(ServiceChannel[TeamsConfig]):
         result = await self.http.post(
             endpoint, json=payload, headers={"Authorization": "Bearer " + await self._token()}
         )
-        result.raise_for_status()
-        return str(result.json()["id"])
+        if root and result.status_code in (404, 410):
+            raise ValueError(f"Teams 未找到会话或回复活动 {root}（HTTP {result.status_code}），未改投主会话")
+        return SendResponse(success=True, message_id=receipt_id(result), submitted_reply_to=root or None)
 
     @channel_tool()
     async def edit_message(self, chat_id: str, message_id: str, text: str) -> str:

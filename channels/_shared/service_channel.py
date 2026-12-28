@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from abc import abstractmethod
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar, Literal, TypeVar
 
@@ -27,7 +28,7 @@ from agent.channel.schemas import (
     SendResponse,
 )
 from channels._shared.inbox import ChannelInbox
-from channels._shared.messaging import Part, parts, send_parts
+from channels._shared.messaging import Part, PartSender, parts, send_parts
 from channels._shared.state import channel_data_dir
 
 
@@ -161,6 +162,10 @@ class ServiceChannel(BaseChannel[C]):
         """逐条发送的平台实现此方法；原子发送整封邮件或任务的平台覆盖 forward_message。"""
         raise NotImplementedError
 
+    async def prepare_sender(self, request: SendRequest) -> PartSender:
+        """分段前只解析一次目标。需要远端查证的频道返回绑定了目标的提交函数。"""
+        return partial(self.post, request)
+
     async def track_delivery(self, watch: DeliveryWatch) -> None:
         await self.inbox.receipts.track(watch)
 
@@ -168,9 +173,21 @@ class ServiceChannel(BaseChannel[C]):
         try:
             if self.status != ChannelStatus.RUNNING:
                 raise RuntimeError("频道尚未就绪")
-            return await send_parts(self.plan(request), lambda part: self.post(request, part))
+            inbox = self._inbox
+            plan = self.plan(request)
+            submit = await self.prepare_sender(request)
+        except httpx.HTTPError as exc:
+            reason = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+            return SendResponse(success=False, outcome="failed", error=f"发送前检查失败: {reason}")
         except Exception as exc:
-            return SendResponse(success=False, error=str(exc))
+            return SendResponse(success=False, outcome="failed", error=f"发送前检查失败: {exc}")
+
+        async def send_current(part: Part) -> str | SendResponse | None:
+            if self.status != ChannelStatus.RUNNING or self._inbox is not inbox:
+                raise RuntimeError("频道连接已切换，未提交后续内容")
+            return await submit(part)
+
+        return await send_parts(plan, send_current)
 
     async def get_self_info(self) -> ChannelUser:
         if self._self is None:

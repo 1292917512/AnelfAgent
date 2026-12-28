@@ -101,6 +101,7 @@ async def test_text_and_file_receipts_and_scope(tmp_path: Path) -> None:
     ch = SlackChannel()
     ch._config, ch._status = SlackConfig(bot_token="token"), ChannelStatus.RUNNING
     seen = []
+    completes = False
 
     async def api(req):
         path = req.url.path
@@ -122,6 +123,8 @@ async def test_text_and_file_receipts_and_scope(tmp_path: Path) -> None:
                 200, json={"ok": True, "upload_url": "https://files.slack.com/upload/one", "file_id": "F1"}
             )
         assert data["thread_ts"] == "1.000001"
+        if completes:
+            return httpx.Response(200, json={"ok": True, "files": [{"id": "F1"}]})
         return httpx.Response(200, json={"ok": False, "error": "not_in_channel"})
 
     asset = tmp_path / "a.txt"
@@ -137,6 +140,10 @@ async def test_text_and_file_receipts_and_scope(tmp_path: Path) -> None:
         assert not result.success and result.message_ids == ["2.000001"] and "not_in_channel" in result.error
         ch.config.allowed_channels = "C2"
         assert not (await ch.forward_message(req)).success and len(seen) == 3
+        ch.config.allowed_channels = "C1"
+        completes = True
+        result = await ch.forward_message(req)
+        assert result.success and result.message_ids == ["2.000001"] and result.file_ids == ["F1"]
 
 
 async def test_workspaces_qualify_identity_and_reject_stale_targets(tmp_path: Path) -> None:
@@ -191,3 +198,31 @@ async def test_root_edit_and_delete_precede_thread_follow_up(tmp_path: Path) -> 
         assert "周五" not in rows[2].content and not rows[2].trigger_mind
         assert rows[3].reply_to_id == first["ts"] and rows[3].addressed_by == "thread"
         assert (await channel.inbox.db.execute_fetchall("SELECT COUNT(*) FROM messages"))[0][0] == 4
+
+
+async def test_thread_reply_uses_bound_workspace_parent_after_restart(tmp_path: Path) -> None:
+    from channels._shared.tests.transport import local, request
+
+    ch = SlackChannel()
+    ch._config, ch._team = SlackConfig(bot_token="token"), "T7"
+    async with local(ch, tmp_path, uid="U7") as queue:
+        event = {"channel": "C1", "type": "message", "text": "hi", "user": "U8",
+                 "thread_ts": "101.000001", "ts": "102.000002"}
+        await ch.event({"team_id": "T7", "type": "event_callback", "event": event})
+        msg = await asyncio.wait_for(queue.get(), 1)
+
+    sent = []
+
+    def api(req: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(req.content))
+        return httpx.Response(200, json={"ok": True, "ts": "104.000003"})
+
+    ch = SlackChannel()
+    ch._config, ch._team = SlackConfig(bot_token="token"), "T7"
+    async with local(ch, tmp_path, api, uid="U7"):
+        for room, session in (("C2", msg.session_id), ("C1", "thread:103.000003"), ("C1", msg.session_id)):
+            req = request("slack", ch.qualify_target(room), "reply", msg.message_id, session_id=session)
+            req.channel.channel_type = ChannelType.GROUP
+            result = await ch.forward_message(req)
+            assert result.success == (room == "C1" and session == msg.session_id)
+        assert len(sent) == 1 and sent[0]["thread_ts"] == result.submitted_reply_to == "101.000001"
