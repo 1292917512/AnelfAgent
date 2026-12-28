@@ -62,6 +62,7 @@ from .delivery import confirms_send, native_message_ids
 from .reply_policy import ReplyPolicy
 from .schemas import (
     AdapterChannel,
+    AdapterMessage,
     ChannelInfo,
     ChannelType,
     ChannelUser,
@@ -678,6 +679,14 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
         """收到平台消息后调用，转发到 ChannelManager。"""
         from .manager import get_channel_manager
         await get_channel_manager().dispatch_inbound(self, message)
+
+    async def on_messages(self, messages: list[AdapterMessage]) -> None:
+        """按原始顺序提交连续发言或相册，原始 ID、时间和附件分别保留。"""
+        if len(messages) == 1:
+            await self.on_message(messages[0])
+        elif messages:
+            from .manager import get_channel_manager
+            await get_channel_manager().dispatch_inbound(self, *messages)
 
     # ------------------------------------------------------------------
     # 配置（统一配置系统物化 + 变更监听热更）

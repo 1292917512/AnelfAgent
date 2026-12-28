@@ -13,10 +13,10 @@ import pytest
 from telegram import Bot, Update
 from telegram.error import BadRequest, TimedOut
 
-from agent.channel.schemas import SegmentType, SendRequest, SendSegment
+from agent.channel.schemas import MessageKind, SegmentType, SendRequest, SendSegment
 from channels.telegram.adapter import TelegramAdapter
 from channels.telegram.config import TelegramConfig
-from channels.telegram.handlers import _tg_download, handle_message
+from channels.telegram.handlers import _tg_download, handle_callback_query, handle_message
 from core.entity import EntityRegistry
 
 _T = TypeVar("_T")
@@ -72,6 +72,7 @@ async def test_mentions_follow_native_entities(text: str, entity: dict[str, Any]
     assert sink.await_args is not None
     msg = sink.await_args.args[0]
     assert (msg.is_to_me, msg.trigger_mind, msg.content) == (expected, expected, content)
+    assert msg.timestamp == 1 and msg.addressed_by == ("mention" if expected else "")
 
 
 @pytest.mark.parametrize(("chat_type", "chat_id"), [("supergroup", -123), ("private", 456)])
@@ -188,3 +189,19 @@ def test_html_protects_mentions_and_code() -> None:
     text = markdown_to_telegram_html(f"{mention} 与 `{mention}`\n```py\nif a < b: a = '**原文**'\n```")
     assert text.count('href="tg://user?id=123"') == 1 and f"<code>{mention}</code>" in text
     assert "&lt; b" in text and "**原文**" in text and "<b>原文</b>" not in text
+
+
+async def test_interaction_identity_is_distinct_from_the_panel() -> None:
+    panel = SimpleNamespace(message_id=33, text="确认预约", date=None)
+    sink = AsyncMock()
+    for click in ("a", "b", "b"):
+        query = SimpleNamespace(id=click, data="confirm", answer=AsyncMock())
+        update = SimpleNamespace(callback_query=query, effective_message=panel,
+                                 effective_chat=SimpleNamespace(id=-17, type="supergroup"),
+                                 effective_user=SimpleNamespace(id=9, full_name="用户"))
+        await handle_callback_query(update, Mock(), on_message=sink)
+        query.answer.assert_awaited_once()
+    messages = [call.args[0] for call in sink.await_args_list]
+    assert [m.message_id for m in messages] == ["a", "b", "b"]
+    assert all(m.kind is MessageKind.EVENT and m.reply_to_id == "33" and m.reply_content == "确认预约"
+               and m.is_to_me and m.addressed_by == "interaction" for m in messages)

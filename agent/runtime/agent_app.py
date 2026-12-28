@@ -46,6 +46,7 @@ class AgentEvent:
     type: str  # "message" | "notice" | "command" | ...
     payload: dict[str, Any] = field(default_factory=dict)
     processed: asyncio.Future[None] | None = field(default=None, repr=False, compare=False)
+    following: tuple[dict[str, Any], ...] = ()
 
     def finish(self, error: Exception | None = None) -> None:
         """在消费循环所属线程交还结果。已退出的收件人可用原事件重投。"""
@@ -192,13 +193,16 @@ class AgentApp:
         wait_for_ingest: bool = False,
         source_timestamp: float = 0,
         group_name: str = "",
+        received_ns: int = 0,
+        addressed_by: str = "",
+        following: tuple[dict[str, Any], ...] = (),
     ) -> None:
         """便捷方法：提交一条消息事件（适配器推荐使用此方法）。
 
         当调用方与 AgentApp 不在同一事件循环时（如 Telegram 独立线程），
         自动使用 run_coroutine_threadsafe 进行跨循环线程安全提交。
         """
-        received_ns = time.time_ns()
+        received_ns = received_ns or time.time_ns()
         resolved_message_id = message_id or uuid.uuid4().hex[:16]
         # 多会话 chat_id：调用方显式提供时作为 entity_scope 后缀（实现多会话隔离）；
         # 未提供时回退到旧行为：群聊 scope 用 group_id 区分，单聊为空。
@@ -219,6 +223,7 @@ class AgentApp:
             "group_name": group_name,
             "source_timestamp": source_timestamp,
             "to_me": to_me,
+            "addressed_by": addressed_by,
             "adapter_key": adapter_key,
             "message_id": resolved_message_id,
             "received_ns": received_ns,
@@ -234,7 +239,7 @@ class AgentApp:
         if media_segments:
             payload["media_segments"] = media_segments
 
-        event = AgentEvent(type="message", payload=payload)
+        event = AgentEvent(type="message", payload=payload, following=following)
         # 回执与消费队列同属主循环，跨线程只传递整个提交操作。
         loop = self._main_loop
         if loop is not None and loop is not asyncio.get_running_loop() and loop.is_running():
@@ -314,15 +319,15 @@ class AgentApp:
     async def _default_handler(self, event: AgentEvent) -> None:
         """默认事件处理：将 message 事件转为 Everything 并交给 Respond。"""
         if event.type == "message":
-            payload = event.payload
-            self._stats.message_count += 1
-            self._stats.last_message_time = time.time()
-
-            await event_bus.emit(EVENT_MESSAGE_RECEIVED, payload)
-
-            anything = _build_message_everything(payload)
-            anything.set_text_content(str(payload.get("content", "")))
-            await self.runtime.pipeline.ingest(anything)
+            messages: list[Everything] = []
+            for payload in (event.payload, *event.following):
+                self._stats.message_count += 1
+                self._stats.last_message_time = time.time()
+                await event_bus.emit(EVENT_MESSAGE_RECEIVED, payload)
+                anything = _build_message_everything(payload)
+                anything.set_text_content(str(payload.get("content", "")))
+                messages.append(anything)
+            await self.runtime.pipeline.ingest(*messages)
         else:
             log(f"未处理的事件类型: {event.type}", "DEBUG")
 
@@ -386,6 +391,7 @@ def _build_message_everything(payload: dict[str, Any]) -> Everything:
             message_kind=message_kind,
         )
     msg._received_ns = int(payload.get("received_ns") or msg.created_ts_ns)
+    msg.addressed_by = str(payload.get("addressed_by") or "")
     stamp = payload.get("source_timestamp")
     if isinstance(stamp, (int, float)) and 0 < stamp < 9_223_372_036:
         msg.source_ts_ns = int(stamp * 1_000_000_000)

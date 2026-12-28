@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict, List, Optional
 from unittest.mock import AsyncMock
 
@@ -25,6 +26,8 @@ class _ChannelStub:
         self._self_id = self_id
         self._cfg_map = cfg or {}
         self.received: List[Any] = []
+        self._pending_echoes: dict[str, asyncio.Future[Any]] = {}
+        self._event_tasks: set[asyncio.Task[None]] = set()
 
     def _check_whitelist(self, data: Dict[str, Any]) -> bool:
         return True
@@ -343,3 +346,48 @@ class TestProcessEventTriggerFlow:
         await transport._process_event(_notice("group_upload"))
         assert len(ch.received) == 1
         assert ch.received[0].trigger_mind is True
+
+
+async def test_slow_reference_preserves_chat_order_but_notifies_other_rooms_and_echo() -> None:
+    transport, ch, api = _make_transport({"require_mention": True})
+    arrived, release = asyncio.Event(), asyncio.Event()
+    author = 10086
+
+    async def fetch(name, params):
+        assert name == "get_msg" and params["message_id"] == 42
+        arrived.set()
+        await release.wait()
+        return {"data": {"group_id": 7, "message_id": 42, "sender": {"nickname": "Anelf", "user_id": author},
+                         "message": [{"type": "text", "data": {"text": "几点？"}}]}}
+
+    def event(seq: int, room: int, quote: bool = False) -> dict[str, Any]:
+        segments = [{"type": "reply", "data": {"id": "42"}}] if quote else []
+        segments.append({"type": "text", "data": {"text": str(seq)}})
+        return {"post_type": "message", "message_type": "group", "self_id": 10086, "user_id": 99,
+                "message_id": seq, "group_id": room, "message": segments}
+
+    api.side_effect = fetch
+    echo = asyncio.get_running_loop().create_future()
+    ch._pending_echoes["k"] = echo
+    transport._dispatch_ws_data(event(1, 7, True))
+    try:
+        await asyncio.wait_for(arrived.wait(), timeout=2)
+        transport._dispatch_ws_data(event(2, 7))
+        transport._dispatch_ws_data(event(3, 8))
+        transport._dispatch_ws_data({"echo": "k", "retcode": 0})
+        assert echo.done()
+        async with asyncio.timeout(2):
+            while not ch.received:
+                await asyncio.sleep(0)
+        assert [msg.message_id for msg in ch.received] == ["3"]
+    finally:
+        release.set()
+        await asyncio.gather(*ch._event_tasks)
+    assert [msg.message_id for msg in ch.received] == ["3", "1", "2"]
+    assert ch.received[1].addressed_by == "reply" and ch.received[1].trigger_mind
+    author = 404
+    await transport._process_event(event(4, 7, True))
+    assert not ch.received[-1].is_to_me and not ch.received[-1].trigger_mind
+    author = 10086
+    await transport._process_event(event(5, 8, True))
+    assert not ch.received[-1].is_to_me and not ch.received[-1].reply_content

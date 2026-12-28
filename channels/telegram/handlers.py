@@ -1,12 +1,16 @@
 """入站消息处理器 -- 参照 openclaw bot-handlers.ts。
 
-注册到 python-telegram-bot Application 的各种 Handler。
+模型看到原生消息、定向依据与带有面板引用的独立按钮事件。
+Token 增量为定向标签、事件 ID 和有界引用摘要，普通文本不重复。
+缓存仅追加会话历史，不改变稳定前缀。
 """
 
 from __future__ import annotations
 
 import os
 import re
+import time
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, List, Optional
 from uuid import uuid4
 
@@ -16,6 +20,7 @@ from agent.channel.schemas import (
     AdapterMessage,
     AdapterUser,
     ChannelType,
+    MessageKind,
     MessageSegment,
     SegmentType,
 )
@@ -56,8 +61,10 @@ async def handle_message(
     require_mention: bool,
     unmentioned_trigger_percent: float = 0,
     on_message: Callable[[AdapterMessage], Awaitable[None]],
+    edited: bool = False,
 ) -> None:
-    """主消息处理入口。"""
+    """普通消息和编辑共用身份、原引用、媒体及唤醒规则。"""
+    received_ns = time.time_ns()
     msg_ctx = build_message_context(update, bot_username, context.bot.id)
     if msg_ctx is None:
         return
@@ -72,7 +79,7 @@ async def handle_message(
         content = strip_bot_mention(content, bot_username) or content
 
     adapter_msg = _build_adapter_message(
-        update, content,
+        update, f"[编辑] {content}" if edited else content,
         segments=segments,
         is_to_me=msg_ctx.was_mentioned,
         trigger_mind=msg_ctx.was_mentioned or not require_mention or sample_unmentioned_group_message(
@@ -81,6 +88,11 @@ async def handle_message(
         reply_context=msg_ctx.reply_target,
         forward_origin=msg_ctx.forward_origin,
     )
+    adapter_msg.received_ns = received_ns
+    date = getattr(message, "edit_date" if edited else "date", None)
+    adapter_msg.timestamp = date.timestamp() if isinstance(date, datetime) else received_ns / 1e9
+    if msg_ctx.is_group and msg_ctx.was_mentioned:
+        adapter_msg.addressed_by = "reply" if msg_ctx.implicit_mention else "mention"
     log(f"Telegram 分发消息: chat={msg_ctx.chat_id} user={msg_ctx.sender_name} content={content[:100]}")
     await on_message(adapter_msg)
 
@@ -92,6 +104,7 @@ async def handle_callback_query(
     on_message: Callable[[AdapterMessage], Awaitable[None]],
 ) -> None:
     """内联按钮回调处理。"""
+    received_ns = time.time_ns()
     query = update.callback_query
     if not query or not query.data:
         return
@@ -102,8 +115,15 @@ async def handle_callback_query(
 
     if update.effective_chat is None or update.effective_message is None:
         return
-    data = query.data
-    adapter_msg = _build_adapter_message(update, data, is_to_me=True)
+    panel = update.effective_message
+    adapter_msg = _build_adapter_message(update, query.data, is_to_me=True)
+    adapter_msg.kind = MessageKind.EVENT
+    adapter_msg.addressed_by = "interaction"
+    adapter_msg.message_id = str(query.id)
+    adapter_msg.reply_to_id = str(panel.message_id)
+    adapter_msg.reply_content = (getattr(panel, "text", "") or getattr(panel, "caption", "") or "")[:200]
+    adapter_msg.received_ns = received_ns
+    adapter_msg.timestamp = received_ns / 1e9
     await on_message(adapter_msg)
 
 
@@ -116,30 +136,11 @@ async def handle_edited_message(
     unmentioned_trigger_percent: float = 0,
     on_message: Callable[[AdapterMessage], Awaitable[None]],
 ) -> None:
-    """编辑消息处理（当作新消息重新处理）。"""
-    msg_ctx = build_message_context(update, bot_username, context.bot.id)
-    if msg_ctx is None:
-        return
-
-    message = update.effective_message
-    content, segments = await _async_extract(message, context)
-    if not content and not segments:
-        return
-
-    if msg_ctx.was_mentioned:
-        content = strip_bot_mention(content, bot_username) or content
-    content = f"[编辑] {content}"
-
-    adapter_msg = _build_adapter_message(
-        update, content,
-        segments=segments,
-        is_to_me=msg_ctx.was_mentioned,
-        trigger_mind=msg_ctx.was_mentioned or not require_mention or sample_unmentioned_group_message(
-            unmentioned_trigger_percent, str(msg_ctx.chat_id), str(msg_ctx.message_id),
-        ),
+    """保留原消息所处的话题与引用链。"""
+    await handle_message(
+        update, context, bot_username=bot_username, require_mention=require_mention,
+        unmentioned_trigger_percent=unmentioned_trigger_percent, on_message=on_message, edited=True,
     )
-    log(f"Telegram 编辑消息: chat={msg_ctx.chat_id} content={content[:100]}")
-    await on_message(adapter_msg)
 
 
 async def handle_channel_post(
@@ -154,6 +155,7 @@ async def handle_channel_post(
     channel_post_trigger=False（默认）时帖子仅感知入窗、不唤醒 Mind，
     避免任何频道帖子都触发思考；True 时按 @Bot 消息同等处理。
     """
+    received_ns = time.time_ns()
     post = update.channel_post
     if not post:
         return
@@ -179,6 +181,8 @@ async def handle_channel_post(
 
     adapter_msg = AdapterMessage(
         message_id=str(post.message_id),
+        received_ns=received_ns,
+        timestamp=post.date.timestamp() if isinstance(getattr(post, "date", None), datetime) else received_ns / 1e9,
         sender=AdapterUser(
             platform="telegram",
             user_id=sender_id,

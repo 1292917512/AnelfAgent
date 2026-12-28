@@ -653,8 +653,12 @@ class TestInboundPipeline:
         async def fake_on_message(message):
             dispatched.append(message)
 
-        monkeypatch.setattr(ch, "on_message", fake_on_message)
+        async def collect(messages):
+            for message in messages:
+                await ch.on_message(message)
 
+        monkeypatch.setattr(ch, "on_message", fake_on_message)
+        monkeypatch.setattr(ch, "on_messages", collect)
         return ch, dispatched
 
     async def test_dm_text_dispatched_with_context_token(self, monkeypatch):
@@ -677,10 +681,22 @@ class TestInboundPipeline:
         next_message = {**first, "message_id": "mid-2"}
         receipts = await ch._stage_page([first, next_message, first])
         await asyncio.gather(*receipts)
-        [msg] = dispatched
+        msg, other = dispatched
+        assert [msg.message_id, other.message_id] == ["mid-1", "mid-2"]
         assert msg.channel.channel_id == "group-x" and msg.channel.channel_type.value == "group"
-        assert msg.content == "在吗\n在吗"
+        assert msg.content == other.content == "在吗"
         assert ch._token_store.get("bot@im.bot", "group-x") == "ctx-new"
+
+    async def test_group_speaker_and_quote_are_batch_boundaries(self, monkeypatch):
+        ch, dispatched = self._prepare(monkeypatch, group_policy="open")
+        ch.config.text_batch_delay_seconds = 10
+        messages = [_inbound_msg(group_id="room", from_user_id=uid, message_id=str(i))
+                    for i, uid in enumerate(("a", "b", "a", "a"))]
+        messages[-1]["item_list"][0]["ref_msg"] = {"message_id": "1"}
+        receipts = await ch._stage_page(messages)
+        await asyncio.wait_for(asyncio.gather(*receipts), timeout=2)
+        assert [msg.message_id for msg in dispatched] == ["0", "1", "2", "3"]
+        assert dispatched[-1].reply_to_id == "1"
 
     async def test_cursor_waits_for_acceptance_and_failed_page_can_replay(self, monkeypatch):
         ch, _ = self._prepare(monkeypatch)
@@ -731,7 +747,7 @@ class TestInboundPipeline:
         await _aio.sleep(0.05)
         assert not dispatched
 
-    async def test_text_batch_merges_bursts(self, monkeypatch):
+    async def test_text_batch_keeps_original_ids(self, monkeypatch):
         ch, dispatched = self._prepare(monkeypatch)
         await ch._process_message(_inbound_msg(message_id="m1"))
         await ch._process_message(_inbound_msg(
@@ -740,8 +756,7 @@ class TestInboundPipeline:
         ))
         import asyncio as _aio
         await _aio.sleep(0.05)
-        assert len(dispatched) == 1  # 合批为一条
-        assert dispatched[0].content == "在吗\n看到了吗"
+        assert [(m.message_id, m.content) for m in dispatched] == [("m1", "在吗"), ("m2", "看到了吗")]
 
 
 # ======================================================================

@@ -58,6 +58,11 @@ class AgentAssistant:
         self._ensure_started()
         await self.mind.accept_feel(anything)
 
+    async def feel_batch(self, first: Everything, *following: Everything) -> None:
+        """同一批平台来信分别入库，统一提交给主思维。"""
+        self._ensure_started()
+        await self.mind.accept_feel(first, *following)
+
     def _ensure_started(self) -> None:
         if self._heartbeat_enabled and (not self._heartbeat_task or self._heartbeat_task.done()):
             self._heartbeat_task = asyncio.create_task(

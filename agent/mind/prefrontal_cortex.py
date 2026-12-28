@@ -383,8 +383,25 @@ class PrefrontalCortex:
         if channel:
             self.set_adapter_key(scope, channel)
 
-    async def add_task(self, anything: Everything, *, on_queued: Callable[[], None] | None = None) -> None:
-        """来信、媒体和工具就绪后同步通知调度器，再进行可独立失败的画像维护。"""
+    async def add_task(
+        self, anything: Everything, *following: Everything, on_queued: Callable[[], None] | None = None,
+    ) -> None:
+        """同批原文与媒体全部可见后唤醒调度器，画像维护在唤醒后进行。"""
+        profiles: list[Everything] = []
+        for message in (anything, *following):
+            if self._register_input(message):
+                profiles.append(message)
+        if on_queued is not None:
+            on_queued()
+        for message in profiles:
+            if isinstance(message, EverythingGroup) and message.is_group_scope:
+                with optional_input_step(message, "群画像"):
+                    await self._handle_group_message(message)
+            with optional_input_step(message, "用户画像"):
+                await self._handle_user_message(message)
+
+    def _register_input(self, anything: Everything) -> bool:
+        """登记独立的输入行和附件，返回是否需要更新画像。"""
         scope = anything.entity_scope
         row_id = anything._conversation_row_id
         if row_id and (anything.images or anything.media_segments):
@@ -406,15 +423,7 @@ class PrefrontalCortex:
             if self._on_direct_input is not None:
                 with optional_input_step(anything, "唤醒等待"):
                     self._on_direct_input()
-        if on_queued is not None:
-            on_queued()
-        if item.kind:
-            return
-        if group:
-            with optional_input_step(anything, "群画像"):
-                await self._handle_group_message(group)
-        with optional_input_step(anything, "用户画像"):
-            await self._handle_user_message(anything)
+        return not item.kind
 
     def _scan_message_tags(self, content: str) -> None:
         """按消息标签唤醒工具（显式映射，全部唤醒语义在此声明）。

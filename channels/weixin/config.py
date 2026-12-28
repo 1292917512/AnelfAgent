@@ -68,9 +68,9 @@ class WeixinConfig(ChannelConfig):
     rate_limit_circuit_open_seconds: float = Field(
         default=30.0, description="熔断断开时长（秒）", json_schema_extra=_ADVANCED)
     text_batch_delay_seconds: float = Field(
-        default=3.0, description="文本合批静默期（秒）", json_schema_extra=_ADVANCED)
+        default=3.0, description="连续文本静默期（秒，最长等待首条静默期的两倍）", json_schema_extra=_ADVANCED)
     text_batch_split_delay_seconds: float = Field(
-        default=5.0, description="长片段合批静默期（秒）", json_schema_extra=_ADVANCED)
+        default=5.0, description="长片段静默期（秒，按原始发言逐条保存）", json_schema_extra=_ADVANCED)
 
 
 CONFIG_MODEL = WeixinConfig

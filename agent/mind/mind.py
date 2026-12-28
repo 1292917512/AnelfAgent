@@ -141,27 +141,33 @@ class Mind:
 
     # 消息感知入口
 
-    async def accept_feel(self, anything: Everything) -> None:
+    async def accept_feel(self, anything: Everything, *following: Everything) -> None:
         """接收外部消息：到达即写入对话历史（保证时序）；仅在 trigger_mind 时加入 PFC 队列。"""
         try:
             # 思维工作运行中不覆盖当前阶段，避免 UI 阶段抖动
             if (not self._active_scopes and not self.driver.is_running
                     and self._reflect_depth == 0):
                 self.set_phase(MindPhase.ACCEPTING)
-            preview = str(anything)[:80] if anything else ""
-            log(f"感知输入: {preview}", tag="思维")
-            if not await persist_inbound(self.conversation_data, anything):
-                return
-            with optional_input_step(anything, "频道快照"):
-                self.pfc.observe_channel(anything, window_minutes=self.config.cross_channel_window_minutes)
-            if should_enqueue_external_message(anything, reflecting=self._reflecting):
-                # 外部消息入队时重置自动续轮退避。
-                self._auto_cycle_retry = 0
-                anything._queued_ns = time.time_ns()
-                await self.pfc.add_task(anything, on_queued=self.driver.request_cycle)
-                # 首次画像加载可能晚于回复结束，补唤醒仅处理仍待办的工作。
-                if not self.driver.is_busy and self.pfc.peek_general_tasks():
-                    self.driver.request_cycle()
+            ready: list[Everything] = []
+            try:
+                for message in (anything, *following):
+                    log(f"感知输入: {str(message)[:80]}", tag="思维")
+                    if not await persist_inbound(self.conversation_data, message):
+                        continue
+                    with optional_input_step(message, "频道快照"):
+                        self.pfc.observe_channel(message, window_minutes=self.config.cross_channel_window_minutes)
+                    if should_enqueue_external_message(message, reflecting=self._reflecting):
+                        ready.append(message)
+            finally:
+                # 后一行写入失败时，已提交的行仍须可处理。重投不会再生成这些行的唤醒。
+                if ready:
+                    self._auto_cycle_retry = 0
+                    now = time.time_ns()
+                    for message in ready:
+                        message._queued_ns = now
+                    await self.pfc.add_task(*ready, on_queued=self.driver.request_cycle)
+                    if not self.driver.is_busy and self.pfc.peek_general_tasks():
+                        self.driver.request_cycle()
         finally:
             # 感知处理完成边界：未入队/中断/异常路径不会有后续周期覆盖
             # ACCEPTING；已入队时周期未抢锁则先归零、周期启动再覆盖

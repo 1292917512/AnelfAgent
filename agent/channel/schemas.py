@@ -16,7 +16,7 @@ from __future__ import annotations
 import time
 import uuid
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -157,6 +157,8 @@ class AdapterMessage(BaseModel):
     segments: List[MessageSegment] = Field(default_factory=list)
     kind: MessageKind = MessageKind.CHAT
     is_to_me: bool = False
+    addressed_by: Literal["", "mention", "reply", "thread", "interaction"] = ""
+    received_ns: int = Field(default_factory=time.time_ns)
     trigger_mind: bool = True
     timestamp: float = Field(default_factory=time.time)
     reply_to_id: str = ""

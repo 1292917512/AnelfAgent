@@ -15,6 +15,7 @@ from aiohttp import web
 from agent.channel.channel_types import ChannelStatus
 from agent.channel.group_trigger import sample_unmentioned_group_message
 from agent.channel.schemas import ChannelType
+from channels._shared.ordering import ChatOrder
 from core.log import log
 
 from .parser import (
@@ -42,6 +43,7 @@ class QQTransport:
 
     def __init__(self, channel: "OneBotV11Channel") -> None:
         self._ch = channel
+        self._order = ChatOrder()
         # 群号 → (是否群主/管理员, 缓存时间戳)
         self._group_admin_cache: Dict[str, Tuple[bool, float]] = {}
 
@@ -260,11 +262,17 @@ class QQTransport:
                 fut.set_result(data)
             return
 
-        task = asyncio.create_task(self._process_event(data))
+        task = asyncio.create_task(self._ordered_event(data, time.time_ns()))
         ch._event_tasks.add(task)
         task.add_done_callback(ch._event_tasks.discard)
 
-    async def _process_event(self, data: Dict[str, Any]) -> None:
+    async def _ordered_event(self, data: Dict[str, Any], received_ns: int) -> None:
+        group = data.get("group_id")
+        key = (group is not None, str(group if group is not None else data.get("user_id", "")))
+        async with self._order.enter(key):
+            await self._process_event(data, received_ns=received_ns)
+
+    async def _process_event(self, data: Dict[str, Any], *, received_ns: int = 0) -> None:
         """异步处理单个 OneBot 事件。"""
         ch = self._ch
         try:
@@ -280,6 +288,7 @@ class QQTransport:
             # 使用异步解析，支持获取引用消息内容、群成员昵称和合并转发
             message = await parse_event_async(data, self.call_api_raw)
             if message:
+                message.received_ns = received_ns or message.received_ns
                 # 撤回只记录；其他通知按 group_notice_trigger，普通群消息按 require_mention。
                 is_notice = data.get("post_type") == "notice"
                 if is_notice and data.get("notice_type") == "group_recall":

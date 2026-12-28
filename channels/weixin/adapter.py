@@ -9,6 +9,10 @@
 
 限制：扫码登录连接的是 iLink bot 身份（...@im.bot），大多数情况下只有
 发给 bot 的私聊能可靠工作；普通群消息通常无法到达（限制在 iLink 侧）。
+
+模型按顺序看到原文、原生 ID 与引用，同一批发言一次交给思考流程。
+Token 增量是每条来源标签，通常为数十个，正文不重复。
+缓存仅追加会话历史，不改变稳定前缀。
 """
 
 from __future__ import annotations
@@ -23,7 +27,6 @@ import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -47,6 +50,8 @@ from agent.channel.schemas import (
     SendResponse,
 )
 from agent.channel.utils.media import MAX_OUTBOUND_FILE_BYTES, resolve_local_file_path
+from channels._shared.batches import InboundBatches
+from channels._shared.ordering import ChatOrder
 from core.log import log
 
 from . import ilink_client as ilink
@@ -58,15 +63,6 @@ from .state import (
     load_weixin_account,
     save_sync_buf,
 )
-
-
-@dataclass
-class _TextBatch:
-    message: AdapterMessage
-    accepted: asyncio.Future[None]
-    identities: list[str] = field(default_factory=list)
-    timer: asyncio.TimerHandle | None = None
-
 
 _Page = tuple[str, set[asyncio.Future[None]]]
 
@@ -110,9 +106,9 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         self._send_text_gate = asyncio.Lock()
         self._rate_limit_circuit_until = 0.0
         self._rate_limit_events: List[float] = []
-        self._pending_text_batches: dict[str, _TextBatch] = {}
+        self._order = ChatOrder()
+        self._batches = InboundBatches(lambda messages: self.on_messages(messages))
         self._inflight_text: dict[str, asyncio.Future[None]] = {}
-        self._background_tasks: Set[asyncio.Task] = set()
         self._known_groups: Set[str] = set()
         self._last_poll_ok: float = 0.0
         self._account_id = ""
@@ -120,16 +116,6 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         self._base_url = ilink.ILINK_BASE_URL
         self._cdn_base_url = ilink.WEIXIN_CDN_BASE_URL
         super().__init__()
-
-    # ------------------------------------------------------------------
-    # 后台任务跟踪
-    # ------------------------------------------------------------------
-
-    def _spawn_background(self, coro: Any, name: str) -> None:
-        """创建 fire-and-forget 任务并登记到 _background_tasks（完成自动移除）。"""
-        task = asyncio.create_task(coro, name=name)
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
 
     # ------------------------------------------------------------------
     # 配置读取
@@ -196,20 +182,8 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
             self._poll_task.cancel()
             await asyncio.gather(self._poll_task, return_exceptions=True)
         self._poll_task = None
-        for batch in self._pending_text_batches.values():
-            if batch.timer:
-                batch.timer.cancel()
-            batch.accepted.cancel()
-            for identity in batch.identities:
-                self._dedup.discard(identity)
-        self._pending_text_batches.clear()
+        await self._batches.close()
         self._inflight_text.clear()
-        tasks = tuple(self._background_tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._background_tasks.clear()
         if self._poll_session and not self._poll_session.is_closed:
             await self._poll_session.aclose()
         self._poll_session = None
@@ -316,12 +290,23 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
                     consecutive_failures = 0
 
     async def _stage_page(self, messages: list[dict[str, Any]]) -> set[asyncio.Future[None]]:
-        """允许继续取下一页以合并连续文本，提交游标等待各批的实际入站回执。"""
+        """按会话串行交接每一页，游标等待本页所有合批的实际入站回执。"""
         pending: set[asyncio.Future[None]] = set()
+        lanes: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        arrived = time.time_ns()
         for message in messages:
-            receipt = await self._process_message(message)
-            if receipt is not None:
-                pending.add(receipt)
+            lanes.setdefault(ilink.guess_chat_type(message, self._account_id), []).append(message)
+
+        async def stage(key: tuple[str, str], events: list[dict[str, Any]]) -> None:
+            async with self._order.enter(key):
+                for event in events:
+                    receipt = await self._process_message(event, received_ns=arrived)
+                    if receipt is not None:
+                        pending.add(receipt)
+
+        async with asyncio.TaskGroup() as tasks:
+            for key, events in lanes.items():
+                tasks.create_task(stage(key, events))
         return pending
 
     # ------------------------------------------------------------------
@@ -344,7 +329,9 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
             return chat_id in self._coerce_list(self._cfg("group_allow_from", ""))
         return True  # open
 
-    async def _process_message(self, message: Dict[str, Any]) -> asyncio.Future[None] | None:
+    async def _process_message(
+        self, message: Dict[str, Any], *, received_ns: int = 0,
+    ) -> asyncio.Future[None] | None:
         if self._poll_session is None:
             log("微信: 轮询会话未初始化，丢弃入站消息", "DEBUG", tag="通道")
             return None
@@ -371,17 +358,36 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         if identity and self._dedup.is_duplicate(identity):
             return None
         try:
-            return await self._accept_message(message, sender_id, effective_chat_id, chat_type, message_id, identity)
+            receipt = await self._accept_message(
+                message, sender_id, effective_chat_id, chat_type, message_id, received_ns or time.time_ns(),
+            )
+            if receipt is not None and identity:
+                self._inflight_text[identity] = receipt
+
+                def complete(done: asyncio.Future[None]) -> None:
+                    self._inflight_text.pop(identity, None)
+                    if done.cancelled() or done.exception() is not None:
+                        self._dedup.discard(identity)
+
+                receipt.add_done_callback(complete)
+            return receipt
         except (Exception, asyncio.CancelledError):
             self._dedup.discard(identity)
             raise
 
     async def _accept_message(
         self, message: dict[str, Any], sender_id: str, effective_chat_id: str,
-        chat_type: str, message_id: str, identity: str,
+        chat_type: str, message_id: str, received_ns: int,
     ) -> asyncio.Future[None] | None:
         item_list = message.get("item_list") or []
         text = ilink.extract_text(item_list)
+        key = (chat_type, effective_chat_id)
+        reference: dict[str, Any] = next((
+            item["ref_msg"] for item in item_list if isinstance(item.get("ref_msg"), dict) and item["ref_msg"]
+        ), {})
+        contiguous = not reference and all(item.get("type") == ilink.ITEM_TEXT for item in item_list)
+        if not contiguous:
+            await self._batches.flush(key)
         # 入站必存 context_token，出站回复必须回显
         context_token = str(message.get("context_token") or "").strip()
         if context_token:
@@ -390,16 +396,20 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         segments: List[MessageSegment] = []
         for item in item_list:
             await self._collect_media(item, segments)
-            ref_message = item.get("ref_msg") or {}
-            ref_item = ref_message.get("message_item")
+            ref_message = item.get("ref_msg")
+            ref_item = ref_message.get("message_item") if isinstance(ref_message, dict) else None
             if isinstance(ref_item, dict):
                 await self._collect_media(ref_item, segments)
 
         if not text and not segments:
             return None
 
+        stamp = message.get("create_time_ms")
         adapter_msg = AdapterMessage(
             message_id=message_id or uuid.uuid4().hex[:16],
+            received_ns=received_ns,
+            timestamp=stamp / 1000 if isinstance(stamp, (int, float)) and stamp > 0 else received_ns / 1e9,
+            reply_to_id=str(reference.get("message_id") or reference.get("msg_id") or ""),
             sender=AdapterUser(
                 platform=self.channel_id,
                 user_id=sender_id,
@@ -420,64 +430,11 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
             "DEBUG",
             tag="通道",
         )
-        if not segments and text:
-            return self._enqueue_text_message(adapter_msg, identity)
-        await self._dispatch(adapter_msg)
-        return None
-
-    async def _dispatch(self, message: AdapterMessage) -> None:
-        """将消息交给统一入口。"""
-        await self.on_message(message)
-
-    # ------------------------------------------------------------------
-    # 文本防抖合批（iLink 逐条推送连发消息，静默期后合并为一条）
-    # ------------------------------------------------------------------
-
-    def _text_batch_key(self, message: AdapterMessage) -> str:
-        return f"{message.channel.channel_type.value}:{message.channel.channel_id}:{message.sender.user_id}"
-
-    def _enqueue_text_message(self, message: AdapterMessage, identity: str) -> asyncio.Future[None]:
-        loop = asyncio.get_running_loop()
-        key = self._text_batch_key(message)
-        batch = self._pending_text_batches.get(key)
-        if batch is None:
-            batch = _TextBatch(message, loop.create_future())
-            self._pending_text_batches[key] = batch
-        else:
-            batch.message.content += "\n" + message.content
-            batch.message.segments.extend(message.segments)
-            batch.message.is_to_me |= message.is_to_me
-            batch.message.trigger_mind |= message.trigger_mind
-            if batch.timer:
-                batch.timer.cancel()
-        if identity:
-            batch.identities.append(identity)
-            self._inflight_text[identity] = batch.accepted
-        long_chunk = len(message.content) >= self._SPLIT_THRESHOLD
-        delay = (self.config.text_batch_split_delay_seconds if long_chunk else self.config.text_batch_delay_seconds)
-        batch.timer = loop.call_later(delay, self._start_text_dispatch, key)
-        return batch.accepted
-
-    def _start_text_dispatch(self, key: str) -> None:
-        batch = self._pending_text_batches.pop(key)
-        self._spawn_background(self._dispatch_text_batch(batch), "weixin-text-batch")
-
-    async def _dispatch_text_batch(self, batch: _TextBatch) -> None:
-        try:
-            await self._dispatch(batch.message)
-        except (Exception, asyncio.CancelledError) as exc:
-            for identity in batch.identities:
-                self._dedup.discard(identity)
-            if not batch.accepted.done():
-                batch.accepted.set_exception(exc)
-                batch.accepted.exception()  # 游标写入器仍会收到异常，已中断的页也有日志。
-                log(f"微信合批入站失败: {exc}", "WARNING", tag="通道")
-        else:
-            if not batch.accepted.done():
-                batch.accepted.set_result(None)
-        finally:
-            for identity in batch.identities:
-                self._inflight_text.pop(identity, None)
+        if not contiguous or segments:
+            return await self._batches.submit(key, adapter_msg)
+        delay = (self.config.text_batch_split_delay_seconds if len(text) >= self._SPLIT_THRESHOLD
+                 else self.config.text_batch_delay_seconds)
+        return await self._batches.submit(key, adapter_msg, group="text", quiet=delay)
 
     # ------------------------------------------------------------------
     # 入站媒体下载（AES 解密 → workspace/uploads/）

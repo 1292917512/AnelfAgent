@@ -206,12 +206,15 @@ async def _parse_message_event_async(
     reply_to_id = _extract_reply_id(raw_message)
     reply_content = ""
     reply_segments: List[MessageSegment] = []
+    reply_sender = ""
     if reply_to_id and api_caller:
-        reply_content, reply_segments = await _fetch_message_content(
+        reply_content, reply_segments, reply_sender = await _fetch_message_content(
             reply_to_id, api_caller, group_id, self_id
         )
 
-    is_to_me = _check_to_me(data)
+    mentioned = _check_to_me(data)
+    reply_to_self = bool(self_id and reply_sender == self_id)
+    is_to_me = mentioned or reply_to_self
 
     # 消息指向 bot（私聊 / @bot）时，自动下载本条及被回复消息中的图片到本地，
     # AI 直接拿到本地路径，无需再手动调用下载工具
@@ -233,6 +236,7 @@ async def _parse_message_event_async(
         content=content,
         segments=segments,
         is_to_me=is_to_me,
+        addressed_by=("mention" if mentioned else "reply" if reply_to_self else "") if group_id else "",
         timestamp=float(data.get("time", time.time())),
         reply_to_id=reply_to_id,
         reply_content=reply_content,
@@ -475,13 +479,13 @@ async def _fetch_message_content(
     group_id: str = "",
     self_id: str = "",
     timeout: float = 3.0,
-) -> Tuple[str, List[MessageSegment]]:
+) -> Tuple[str, List[MessageSegment], str]:
     """按消息 ID 获取内容与消息段，供引用消息和撤回记录使用。
 
     为避免阻塞消息处理，API 调用有超时限制。
     """
     if not message_id or not api_caller:
-        return "", []
+        return "", [], ""
 
     try:
         result = await asyncio.wait_for(
@@ -490,12 +494,16 @@ async def _fetch_message_content(
         )
         if result and result.get("data"):
             msg_data = result["data"]
+            if (group_id and msg_data.get("group_id") and str(msg_data["group_id"]) != group_id
+                    or msg_data.get("message_id") and str(msg_data["message_id"]) != message_id):
+                return "", [], ""
             raw_message = msg_data.get("message", [])
             # 使用同步解析避免递归异步调用
             content, segments = _parse_message_segments_sync(raw_message, group_id, self_id)
+            sender = msg_data.get("sender") or {}
+            sender_id = str(sender.get("user_id") or msg_data.get("user_id") or "")
             if not content.strip() and not segments:
-                return "", []
-            sender = msg_data.get("sender", {})
+                return "", [], sender_id
             sender_name = (
                 sender.get("card")
                 or sender.get("nickname")
@@ -504,13 +512,13 @@ async def _fetch_message_content(
             # 截断过长内容
             content_preview = content[:200] if len(content) > 200 else content
             if sender_name:
-                return f"{sender_name}: {content_preview}", segments
-            return content_preview, segments
+                return f"{sender_name}: {content_preview}", segments, sender_id
+            return content_preview, segments, sender_id
     except asyncio.TimeoutError:
         log(f"获取消息内容超时: message_id={message_id}", "DEBUG", tag="QQ")
     except Exception as exc:
         log(f"获取消息内容失败: {exc}", "DEBUG", tag="QQ")
-    return "", []
+    return "", [], ""
 
 
 async def _auto_download_to_me_images(
@@ -632,7 +640,7 @@ def _check_to_me(data: Dict[str, Any]) -> bool:
     for seg in raw_message:
         if seg.get("type") == "at":
             qq = str(seg.get("data", {}).get("qq", ""))
-            if qq == self_id:
+            if self_id and qq == self_id:
                 return True
     return False
 
@@ -892,7 +900,7 @@ async def _format_notice(
             text = f"成员 {user_id} 撤回了一条消息"
         else:
             text = f"成员 {user_id} 的消息被 {operator_id} 撤回"
-        recalled_content, _ = await _fetch_message_content(
+        recalled_content, _, _ = await _fetch_message_content(
             str(data.get("message_id", "") or ""),
             api_caller,
             str(data.get("group_id") or ""),

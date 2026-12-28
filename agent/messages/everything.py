@@ -1,7 +1,7 @@
 """消息身份、会话归属与平台元数据渲染。
 
 模型看到系统生成的真实来源标签，换行后的外部正文不参与身份解析。
-Token：有群名、引用或显著投递延迟时增加短标签，正常到达不重复显示时间。
+Token：有群名、定向依据、引用或显著投递延迟时增加短标签，正常到达不重复显示时间。
 缓存：仅影响新消息的会话层，不改稳定前缀和既有历史。
 """
 
@@ -85,6 +85,7 @@ class Everything(Nothing):
     # 消息到达时间（纳秒）：构造即到达，时间标签与对话历史入库均以它为准，保证时序
     created_ts_ns: int = Field(default_factory=time.time_ns)
     source_ts_ns: int = 0
+    addressed_by: str = ""
     _conversation_row_id: int = PrivateAttr(default=0)
     _reply_input_ids: frozenset[int] = PrivateAttr(default=frozenset())
     _reply_recovered: bool = PrivateAttr(default=False)
@@ -135,6 +136,8 @@ class Everything(Nothing):
             tag_name: str = tag.get_tag_name()
             if tag_name == time_tag.get_tag_name():
                 text_tags += get_time_tag(self.created_ts_ns)
+                if self.addressed_by:
+                    text_tags += tag_label("addressed_by", self.addressed_by)
                 if self.source_ts_ns and abs(self.source_ts_ns - self.created_ts_ns) >= 30_000_000_000:
                     text_tags += tag_label("sent_at", format_time(self.source_ts_ns))
             elif tag_name == reply_to_tag.get_tag_name():
@@ -149,7 +152,7 @@ class Everything(Nothing):
         return text_tags
 
     def _render_to_me_label(self) -> str:
-        """渲染 [to_me:1] 标记：仅群消息 @ 自己时出现，无标记的群消息即群员间对话。"""
+        """渲染 [to_me:1] 标记：群聊明确点名或回复本人时出现。"""
         if not bool(getattr(self, "to_me", False)):
             return ""
         return tag_label(to_me_tag.get_tag_name(), "1")

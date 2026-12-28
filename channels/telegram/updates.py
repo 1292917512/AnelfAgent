@@ -6,10 +6,11 @@ import asyncio
 from collections.abc import Awaitable
 from inspect import iscoroutine
 from typing import Any
-from weakref import WeakValueDictionary
 
 from telegram import Update
 from telegram.ext import BaseUpdateProcessor
+
+from channels._shared.ordering import ChatOrder
 
 _BATCH_SIZE = 100  # getUpdates 单次最多返回 100 条。
 _ACTIVE_CHATS = 8
@@ -20,8 +21,7 @@ class ChatUpdateProcessor(BaseUpdateProcessor):
 
     def __init__(self) -> None:
         super().__init__(max_concurrent_updates=2 * _BATCH_SIZE)
-        self._workers = asyncio.Semaphore(_ACTIVE_CHATS)
-        self._locks: WeakValueDictionary[int | None, asyncio.Lock] = WeakValueDictionary()
+        self._order = ChatOrder(_ACTIVE_CHATS)
         self._pending = 0
         self._progress = asyncio.Event()
 
@@ -46,11 +46,8 @@ class ChatUpdateProcessor(BaseUpdateProcessor):
     async def do_process_update(self, update: object, coroutine: Awaitable[Any]) -> None:
         chat = update.effective_chat if isinstance(update, Update) else None
         key = chat.id if chat else None
-        lock = self._locks.get(key)
-        if lock is None:
-            self._locks[key] = lock = asyncio.Lock()
         try:
-            async with lock, self._workers:
+            async with self._order.enter(key):
                 await coroutine
         except asyncio.CancelledError:
             # PTB 在等待锁前就创建了协程，关闭尚未运行的协程。

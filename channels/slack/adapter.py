@@ -242,6 +242,8 @@ class SlackChannel(ServiceChannel[SlackConfig]):
         if not text and not media:
             return
         root = str(evt.get("thread_ts") or "")
+        mentioned = evt.get("type") == "app_mention" or f"<@{bot.user_id}>" in text
+        reply_to_bot = evt.get("parent_user_id") == bot.user_id
         msg = incoming(
             "slack",
             room=address,
@@ -250,15 +252,15 @@ class SlackChannel(ServiceChannel[SlackConfig]):
             text=text,
             group=group,
             media=media,
-            mentioned=evt.get("type") == "app_mention"
-            or f"<@{bot.user_id}>" in text
-            or evt.get("parent_user_id") == bot.user_id,
+            mentioned=mentioned or reply_to_bot,
             require_mention=self.config.require_mention,
             percent=self.config.unmentioned_trigger_percent,
             session="thread:" + root if root and root != ts else "",
             reply=root if root != ts else "",
             timestamp=float(ts),
         )
+        if group:
+            msg.addressed_by = "mention" if mentioned else "reply" if reply_to_bot else "thread" if msg.session_id else ""
         await self.accept(msg, room + "/" + ts)
 
     async def deliver_inbound(self, msg: AdapterMessage) -> None:

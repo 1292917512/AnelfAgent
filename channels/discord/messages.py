@@ -51,9 +51,9 @@ def inbound(message: discord.Message, bot_id: int, cfg: DiscordConfig) -> Adapte
     if reference and (reference.channel_id != message.channel.id or reference.type != discord.MessageReferenceType.default):
         reference = None
     quoted = reference.resolved if reference else None
-    addressed = private or any(user.id == bot_id for user in message.mentions) or (
-        isinstance(quoted, discord.Message) and quoted.author.id == bot_id
-    )
+    reply_to_bot = isinstance(quoted, discord.Message) and quoted.author.id == bot_id
+    mentioned = any(user.id == bot_id for user in message.mentions)
+    addressed = private or mentioned or reply_to_bot
     text = message.content
     segments = [MessageSegment(content=text)] if text else []
     for attachment in message.attachments:
@@ -73,6 +73,7 @@ def inbound(message: discord.Message, bot_id: int, cfg: DiscordConfig) -> Adapte
             user_name=message.author.display_name, avatar=str(message.author.display_avatar.url)),
         channel=AdapterChannel(channel_id=address, channel_type=ChannelType.PRIVATE if private else ChannelType.GROUP,
                                channel_name=name), content=text, segments=segments, is_to_me=addressed,
+        addressed_by=("" if private else "reply" if reply_to_bot else "mention" if mentioned else ""),
         trigger_mind=addressed or not cfg.require_mention or sample_unmentioned_group_message(
             cfg.unmentioned_trigger_percent, address, str(message.id)),
         timestamp=message.created_at.timestamp(), reply_to_id=str(reference.message_id) if reference and reference.message_id else "",

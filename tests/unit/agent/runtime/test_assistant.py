@@ -32,6 +32,63 @@ def _admission_mind(*, work: str = "") -> Any:
 
 
 class TestFeelAdmission:
+    async def test_batch_visible_at_first_wake_and_replay_is_silent(self, sqlite, monkeypatch: pytest.MonkeyPatch) -> None:
+        from agent.channel.manager import ChannelManager
+        from agent.channel.pipeline import InputPipeline
+        from agent.channel.schemas import MessageSegment, SegmentType
+        from agent.messages import build_entity_scope
+        from agent.runtime.agent_app import AgentApp
+        from agent.storage.data_center import ConversationData
+        from agent.storage.storage_router import StorageRouter
+        from channels._shared.incoming import incoming
+        from core.tags import etag_all, strip_message_meta_tags
+
+        mind = _admission_mind(work="cycle")
+        mind.conversation_data = ConversationData(StorageRouter(sqlite=sqlite))
+        mind.pfc = PrefrontalCortex(mind.pfc.everything_data, mind.conversation_data)
+        pipeline = InputPipeline()
+        pipeline.register_agent(AgentAssistant(mind, heartbeat_enabled=False))
+        app = AgentApp()
+        app._runtime = SimpleNamespace(pipeline=pipeline)
+        monkeypatch.setattr("agent.runtime.agent_app.get_agent_app", lambda: app)
+        channel = SimpleNamespace(channel_id="weixin")
+        manager = ChannelManager()
+        scope = build_entity_scope("group", "weixin", "room")
+        first = incoming("weixin", room="room", user="a", mid="m1", text="周三？", group=True, mentioned=True)
+        last = incoming("weixin", room="room", user="a", mid="m2", text="改周五", group=True, mentioned=True,
+                        media=[MessageSegment(type=SegmentType.FILE, file_id="doc", file_name="notes.txt")])
+        wakes = []
+        mind.driver.request_cycle.side_effect = lambda: wakes.append(
+            (mind.pfc.get_unread_count(scope), len(mind.pfc._attachments.get(scope, {})))
+        )
+        try:
+            await manager.dispatch_inbound(channel, first, last)
+            await manager.dispatch_inbound(channel, first, last)
+            assert wakes == [(2, 1)]
+            rows = await sqlite.pending_window("group", "weixin:room")
+            assert [dict(etag_all(r["content"], prefix_only=True))["message_id"] for r in rows] == ["m1", "m2"]
+            bodies = [strip_message_meta_tags(r["content"]).strip() for r in rows]
+            assert [body.splitlines()[0] for body in bodies] == ["周三？", "改周五"]
+            assert dict(etag_all(bodies[1]))["media_file_id"] == "doc"
+            last.sender.user_id = "b"
+            with pytest.raises(ValueError):
+                await manager.dispatch_inbound(channel, first, last)
+        finally:
+            await app.stop()
+
+    async def test_batch_partial_commit_wakes_once_and_replays_only_missing_rows(self) -> None:
+        mind = _admission_mind(work="cycle")
+        first = MessageUser(uid="1", adapter_key="qq", text_content="第一条")
+        last = MessageUser(uid="1", adapter_key="qq", text_content="补充")
+        write = mind.conversation_data.add_conversation_record_by_everything
+        write.side_effect = [True, OSError("busy"), OSError("offline"), False, True]
+        with pytest.raises(OSError, match="offline"):
+            await mind.accept_feel(first, last)
+        assert mind.pfc.get_unread_count(first.entity_scope) == 1
+        mind.driver.request_cycle.assert_called_once()
+        await mind.accept_feel(first, last)
+        assert mind.driver.request_cycle.call_count == 2 and mind.pfc.get_unread_count(first.entity_scope) == 2
+
     async def test_transient_write_failure_retries_before_admission(self) -> None:
         mind = _admission_mind()
         write = mind.conversation_data.add_conversation_record_by_everything

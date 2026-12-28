@@ -314,12 +314,25 @@ class ChannelManager(BaseEntity):
     # 入站分发（平台 → AgentApp）
     # ------------------------------------------------------------------
 
-    async def dispatch_inbound(self, channel: BaseChannel, message: Any) -> None:
-        """将平台消息转发到 AgentApp。"""
-        from .schemas import AdapterMessage, ChannelType
+    async def dispatch_inbound(self, channel: BaseChannel, message: Any, *following: AdapterMessage) -> None:
+        """同一会话的连续消息一次交给运行时，每条消息保留独立身份和应答状态。"""
+        from agent.runtime.agent_app import get_agent_app
+
+        from .schemas import AdapterMessage
 
         if not isinstance(message, AdapterMessage):
             return
+        if any((m.channel.channel_type, m.channel.channel_id, m.session_id, m.sender.user_id) !=
+               (message.channel.channel_type, message.channel.channel_id, message.session_id, message.sender.user_id)
+               for m in following):
+            raise ValueError("合并感知仅限同一发送者和会话")
+        first = self._inbound_payload(channel, message)
+        if following:
+            first["following"] = tuple(self._inbound_payload(channel, m) for m in following)
+        await get_agent_app().send_message(**first, wait_for_ingest=True)
+
+    def _inbound_payload(self, channel: BaseChannel, message: AdapterMessage) -> dict[str, Any]:
+        from .schemas import ChannelType
 
         cid = channel.channel_id
         log(f"收到入站消息: [{cid}] {message.sender.user_name}({message.sender.user_id}): {message.content[:80]}", "DEBUG", tag="通道")
@@ -329,18 +342,17 @@ class ChannelManager(BaseEntity):
         group = message.channel.channel_type == ChannelType.GROUP
         self._remember_route(cid, target, group)
 
-        from agent.runtime.agent_app import get_agent_app
-
         images, media_segments = self._extract_attachments(message)
 
-        await get_agent_app().send_message(
+        return dict(
             user_id=user_id,
             content=message.content,
             user_name=message.sender.user_name or user_id,
             group_id=target if group else 0,
             group_name=message.channel.channel_name if message.channel.channel_name != message.channel.channel_id else "",
             source_timestamp=message.timestamp,
-            wait_for_ingest=True,
+            received_ns=message.received_ns,
+            addressed_by=message.addressed_by,
             to_me=message.is_to_me,
             images=images,
             media_segments=media_segments,
