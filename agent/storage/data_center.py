@@ -430,7 +430,7 @@ class ConversationData:
             ts_ns=anything.created_ts_ns,
             adapter_key=getattr(anything, "adapter_key", "") or "",
             trigger_mind=bool(getattr(anything, "trigger_mind", True)),
-            message_id=adapter_message_id,
+            message_id=adapter_message_id, reply_to=anything.reply_to_id, source_ts_ns=anything.source_ts_ns,
         )
         anything._conversation_row_id = row_id or 0
         return row_id is not None

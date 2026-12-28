@@ -19,7 +19,7 @@ from core.log import log
 from core.sqlite_utils import escape_like
 from core.tags import etag_all, get_time_tag, tag_label
 
-from . import conversation_maintenance
+from . import conversation_maintenance, message_index
 from .conversation_search import ConversationSearch
 from .conversation_visibility import (
     CANCELLED,
@@ -86,6 +86,9 @@ class _ConversationInsert(TypedDict):
     adapter_key: NotRequired[str]
     trigger_mind: NotRequired[bool]
     message_id: NotRequired[str]
+    message_ids: NotRequired[tuple[str, ...]]
+    reply_to: NotRequired[str]
+    source_ts_ns: NotRequired[int]
     media: NotRequired[MediaMessage | None]
     work: NotRequired[WorkReceipt | None]
 
@@ -405,6 +408,7 @@ class SqliteBackend:
             message_cols = {row[1] for row in await cursor.fetchall()}
             await init_session_state(db, message_cols)
             await conversation_maintenance.init_message_indexes(db, message_cols)
+            await message_index.initialize(db)
             # id 水位线列：同 ts_ns 并列的消息靠 id 决胜，避免边界消息永久不可见
             cursor = await db.execute("PRAGMA table_info(conversation_summary)")
             summary_cols = {row[1] for row in await cursor.fetchall()}
@@ -619,6 +623,9 @@ class SqliteBackend:
         adapter_key: str = "",
         trigger_mind: bool = True,
         message_id: str = "",
+        message_ids: tuple[str, ...] = (),
+        reply_to: str = "",
+        source_ts_ns: int = 0,
         media: MediaMessage | None = None,
         work: WorkReceipt | None = None,
     ) -> int | None:
@@ -653,7 +660,7 @@ class SqliteBackend:
             ):
                 return None
             if message_id and await self._conversation_has_duplicate(
-                db, scope_type, scope_id, role, message_id, content, ts_ns,
+                db, scope_type, scope_id, role, message_id, content, ts_ns, source_ts_ns=source_ts_ns,
             ):
                 return None
             cursor = await db.execute(
@@ -667,6 +674,7 @@ class SqliteBackend:
             )
             row_id = cursor.lastrowid
             assert row_id is not None
+            await message_index.attach(db, row_id, role, content, message_id, message_ids, reply_to, source_ts_ns)
             if excluded or self.sessions.known_mode(origin_scope) != "normal":
                 self.sessions.has_exclusions = True
             if adapter_key == "webui" and message_id and role == "user":
@@ -706,26 +714,24 @@ class SqliteBackend:
         content: str,
         ts_ns: int,
         *,
+        source_ts_ns: int = 0,
         window_seconds: int = 86400,
     ) -> bool:
         """入站去重：同 scope 时间窗内是否已有同 message_id 且同内容的消息。
 
-        仅排除系统生成的到达时间；不同 ID、编辑后的内容和正文标签仍有区别。
+        来源时间相同的原始事件即使重启超过时间窗也可核对。保留正文标签、编辑和不同 ID。
         查询失败向上抛出，不能绕过去重后继续执行有副作用的请求。
         """
         message_id = (message_id or "").strip()
         if not message_id:
             return False
-        label = tag_label("message_id", message_id)
-        pattern = escape_like(label)
+        # CROSS JOIN 固定从稀疏的消息 ID 开始查找，避免优化器先扫描整个会话时间窗。
         stable_content = _without_arrival_time(content, ts_ns)
         async with db.execute(
-            "SELECT content, ts_ns FROM conversation_messages "
-            "WHERE scope_type=? AND scope_id=? AND role=? AND ts_ns > ? AND content LIKE ? ESCAPE '\\' "
-            "ORDER BY ts_ns DESC",
-            (scope_type, scope_id, role,
-             int(time.time_ns() - window_seconds * 1e9),
-             f"%{pattern}%"),
+            "SELECT m.content,m.ts_ns FROM conversation_message_ids i CROSS JOIN conversation_messages m ON m.id=i.row_id "
+            "WHERE i.message_id=? AND m.scope_type=? AND m.scope_id=? AND m.role=? "
+            "AND (m.ts_ns>? OR (i.source_ts_ns>0 AND i.source_ts_ns=?))",
+            (message_id, scope_type, scope_id, role, int(time.time_ns() - window_seconds * 1e9), source_ts_ns),
         ) as cursor:
             async for row in cursor:
                 if _without_arrival_time(row[0] or "", row[1]) == stable_content:
@@ -1607,52 +1613,30 @@ class SqliteBackend:
         limit: int = 5,
         candidate_limit: int = 50,
     ) -> list[dict]:
-        """按 ``[message_id:xxx]`` 标签精确查找对话消息（含窗口外历史）。
-
-        先用 LIKE 粗筛，再用标签解析精确匹配，避免 ``12`` 误命中 ``123``。
-        可限定 scope；未限定时跨会话搜索。
-        """
+        """按原生 ID 索引定位未取消的历史行。候选上限只作用于已经精确匹配的记录。"""
         message_id = (message_id or "").strip()
         if not message_id:
             return []
-
-        from core.tags import etag_all, tag_label
-
-        needle = tag_label("message_id", message_id)
         db = await self._get_db()
-        conditions = ["content LIKE ?", f"NOT {CANCELLED}"]
-        params: list = [f"%{needle}%"]
-        if scope_type and scope_id:
-            conditions.append("scope_type=? AND scope_id=?")
-            params.extend([scope_type, scope_id])
-        params.append(max(1, int(candidate_limit)))
-
-        cursor = await db.execute(
-            "SELECT id, scope_type, scope_id, role, content, ts_ns FROM conversation_messages AS m "
-            f"WHERE {' AND '.join(conditions)} ORDER BY ts_ns DESC LIMIT ?",
-            params,
+        conditions = ["i.message_id=?", f"NOT {CANCELLED}"]
+        params: list[str | int] = [message_id]
+        if scope_type:
+            conditions.append("m.scope_type=?")
+            params.append(scope_type)
+        if scope_id:
+            conditions.append("m.scope_id=?")
+            params.append(scope_id)
+        params.append(max(1, min(int(limit), int(candidate_limit))))
+        rows = await db.execute_fetchall(
+            "SELECT m.id,m.scope_type,m.scope_id,m.role,m.content,m.ts_ns,i.reply_to,i.source_ts_ns "
+            "FROM conversation_message_ids i CROSS JOIN conversation_messages m ON m.id=i.row_id "
+            f"WHERE {' AND '.join(conditions)} ORDER BY m.ts_ns DESC,m.id DESC LIMIT ?", params,
         )
-        rows = list(await cursor.fetchall())
-
-        matched: list[dict] = []
-        for r in rows:
-            content = r[4] or ""
-            tags = dict(reversed(etag_all(content, prefix_only=True)))
-            if tags.get("message_id") != message_id:
-                continue
-            matched.append({
-                "id": r[0],
-                "scope_type": r[1],
-                "scope_id": r[2],
-                "role": r[3],
-                "content": content,
-                "ts_ns": r[5],
-                "message_id": message_id,
-                "reply_to": tags.get("reply_to", ""),
-            })
-            if len(matched) >= max(1, int(limit)):
-                break
-        return matched
+        return [
+            {"id": r[0], "scope_type": r[1], "scope_id": r[2], "role": r[3], "content": r[4],
+             "ts_ns": r[5], "message_id": message_id, "reply_to": r[6], "source_ts_ns": r[7]}
+            for r in rows
+        ]
 
     async def fetch_conversation_around(
         self,

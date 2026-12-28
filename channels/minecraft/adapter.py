@@ -784,7 +784,7 @@ class MinecraftChannel(BaseChannel[MinecraftConfig]):
             for chunk in chunks:
                 args = {"username": username, "message": chunk} if private else {"message": chunk}
                 await self._call("whisper" if private else "chat", args)
-            return SendResponse(success=True, message_id=f"mc-out-{time.time_ns()}")
+            return SendResponse(success=True)
         except Exception as exc:
             return SendResponse(success=False, error=str(exc))
 

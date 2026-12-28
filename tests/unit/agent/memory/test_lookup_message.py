@@ -106,3 +106,59 @@ class TestLookupMessageTool:
         data = json.loads(raw)
         assert data["found"] is False
         assert "未找到" in data["message"]
+
+
+async def test_same_number_elsewhere_is_a_candidate_only(sqlite: SqliteBackend) -> None:
+    await sqlite.append_conversation(scope_type="group", scope_id="telegram:-2", role="user",
+                                     content=_msg("42", "预算 700"))
+    with patch.object(memory_tools, "_get_sqlite", return_value=sqlite), patch.object(
+        memory_tools, "current_scope", return_value="group_telegram:-1",
+    ):
+        data = json.loads(await memory_tools.lookup_message("42"))
+        assert data["searched_global"] and not data["found"] and "target" not in data
+        assert data["candidates"][0]["preview"] == "预算 700"
+        assert data["candidates"][0]["scope"] == "group_telegram:-2"
+        explicit = json.loads(await memory_tools.lookup_message("42", scope_id="group_telegram:-1"))
+        assert not explicit["found"] and not explicit["searched_global"]
+        chosen = json.loads(await memory_tools.lookup_message("42", scope_id=data["candidates"][0]["scope"]))
+        assert chosen["found"] and not chosen["searched_global"]
+        assert "预算 700" in chosen["target"]["content"]
+
+
+async def test_upgrade_indexes_only_incoming_headers_and_deletes_aliases(tmp_path) -> None:
+    import sqlite3
+
+    path = tmp_path / "history.sqlite"
+    message_id = "42_%[x]"
+    key = {"scope_type": "group", "scope_id": "telegram:-2"}
+    db = SqliteBackend(db_path=str(path))
+    await db._get_db()
+    await db.close()
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("DROP TRIGGER delete_message_ids")
+        conn.execute("DROP TABLE conversation_message_ids")
+        original = _msg(message_id, "最早的原话", reply_to="other")
+        entries = [("user", original), ("assistant", _msg("not-real", "旧助手"))]
+        entries.extend(("user", _msg(str(i), "引用 " + original)) for i in range(60))
+        conn.executemany(
+            "INSERT INTO conversation_messages(scope_type,scope_id,role,content,ts_ns) VALUES('group','telegram:-2',?,?,?)",
+            ((role, body, i + 1) for i, (role, body) in enumerate(entries)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    db = SqliteBackend(db_path=str(path))
+    try:
+        hits = await db.find_conversation_by_message_id(message_id, **key, candidate_limit=1)
+        assert len(hits) == 1 and hits[0]["reply_to"] == "other"
+        assert not await db.find_conversation_by_message_id("not-real")
+        row = await db.insert_conversation(**key, role="assistant", content="回答",
+                                           message_ids=("x", "y", "x"), reply_to=message_id)
+        assert row
+        assert (await db.find_conversation_by_message_id("y"))[0]["reply_to"] == message_id
+        await db.delete_conversation_by_id(row)
+        sql = await db._get_db()
+        assert not await sql.execute_fetchall("SELECT 1 FROM conversation_message_ids WHERE row_id=?", (row,))
+    finally:
+        await db.close()

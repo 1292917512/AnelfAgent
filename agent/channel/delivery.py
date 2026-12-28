@@ -33,6 +33,17 @@ def is_delivery_tool(name: str) -> bool:
     return entry is not None and entry.meta.get("outbound") is True
 
 
+def native_message_ids(payload: Mapping[str, object]) -> tuple[str, ...]:
+    """保留平台返回的分段顺序，单值回执补充去重。拒绝把字符串逐字符拆成 ID。"""
+    parts = payload.get("message_ids")
+    values = list(parts) if isinstance(parts, (list, tuple)) else []
+    values.append(payload.get("message_id"))
+    return tuple(dict.fromkeys(
+        str(mid).strip() for mid in values
+        if type(mid) in (int, str) and str(mid).strip()
+    ))
+
+
 def confirms_send(payload: Mapping[str, object]) -> bool:
     """明确成功且无冲突。排队或异步受理只确认请求进入通道。"""
     if not (payload.get("success") is True or payload.get("ok") is True):

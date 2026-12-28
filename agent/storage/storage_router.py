@@ -85,12 +85,13 @@ class StorageRouter:
     async def _append_conversation(
         self, *, scope_type: str, scope_id: str, role: str, content: str,
         ts_ns: Optional[int] = None, adapter_key: str = "", trigger_mind: bool = True,
-        message_id: str = "", media: MediaMessage | None = None, work: WorkReceipt | None = None, **_kw: Any,
+        message_id: str = "", message_ids: tuple[str, ...] = (), reply_to: str = "",
+        media: MediaMessage | None = None, work: WorkReceipt | None = None, **_kw: Any,
     ) -> bool:
         return await self.sqlite.append_conversation(
             scope_type=scope_type, scope_id=scope_id, role=role, content=content,
             ts_ns=ts_ns, adapter_key=adapter_key, trigger_mind=trigger_mind, message_id=message_id,
-            media=media, work=work,
+            message_ids=message_ids, reply_to=reply_to, media=media, work=work,
         )
 
     async def _fetch_conversation(self, *, scope_type: str, scope_id: str, limit: int = 30, **_kw: Any) -> List[Dict[str, Any]]:

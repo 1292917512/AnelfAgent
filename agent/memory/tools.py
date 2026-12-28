@@ -1380,7 +1380,14 @@ def _normalize_scope_id(scope_id: str) -> str:
     if not sid or ":" in sid.split("#", 1)[0]:
         return sid
     adapter = _current_scope_adapter()
-    return f"{adapter}:{sid}" if adapter else sid
+    if not adapter:
+        return sid
+    from agent.messages import build_scope_id
+
+    if sid.startswith("#"):
+        return build_scope_id(adapter, sid)
+    base, separator, session = sid.partition("#")
+    return build_scope_id(adapter, base, separator + session)
 
 
 def _current_scope_adapter() -> str:

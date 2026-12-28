@@ -323,11 +323,11 @@ class ChannelManager(BaseEntity):
 
         cid = channel.channel_id
         log(f"收到入站消息: [{cid}] {message.sender.user_name}({message.sender.user_id}): {message.content[:80]}", "DEBUG", tag="通道")
-        user_id = message.sender.user_id
-
-        trigger_mind = message.trigger_mind
-
-        self._remember_route(cid, message.channel.channel_id, message.channel.channel_type == ChannelType.GROUP)
+        qualify = getattr(channel, "qualify_target", str)
+        user_id = qualify(message.sender.user_id)
+        target = qualify(message.channel.channel_id)
+        group = message.channel.channel_type == ChannelType.GROUP
+        self._remember_route(cid, target, group)
 
         from agent.runtime.agent_app import get_agent_app
 
@@ -337,7 +337,7 @@ class ChannelManager(BaseEntity):
             user_id=user_id,
             content=message.content,
             user_name=message.sender.user_name or user_id,
-            group_id=message.channel.channel_id if message.channel.channel_type == ChannelType.GROUP else 0,
+            group_id=target if group else 0,
             group_name=message.channel.channel_name if message.channel.channel_name != message.channel.channel_id else "",
             source_timestamp=message.timestamp,
             wait_for_ingest=True,
@@ -346,10 +346,10 @@ class ChannelManager(BaseEntity):
             media_segments=media_segments,
             adapter_key=cid,
             message_id=message.message_id,
-            session_id=message.session_id or message.channel.channel_id,
+            session_id=message.session_id or target,
             reply_to_id=message.reply_to_id,
             reply_content=message.reply_content,
-            trigger_mind=trigger_mind,
+            trigger_mind=message.trigger_mind,
             message_kind=getattr(message.kind, "value", message.kind)
             if getattr(message, "kind", None) else "chat",
         )

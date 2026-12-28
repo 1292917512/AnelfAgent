@@ -4,8 +4,8 @@
 conversation 表）的 AI 工具面；sqlite 访问与 scope 归一化复用 tools 的
 共享辅助，embedding 经 memory_tools_port 晚绑定获取。
 
-模型可按本会话行号回读原文，原摘要行附有已核验的工作回执片段。
-回读消耗一条原文的 token，回执最多附两行、每行 800 字节，无新增模型调用。
+模型可按来源和平台 ID 回读原文，当前会话未命中时，其他来源只作为带出处的候选。
+精确命中按需返回邻接，跨会话候选上限 5 条、每条 160 字符，无新增模型调用。
 详情只随工具结果返回，原会话历史与缓存前缀沿用原文。
 """
 
@@ -14,10 +14,11 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from agent.messages import build_entity_scope, build_scope_id, parse_entity_scope
+from agent.messages import build_entity_scope, build_scope_id, build_session_scope_id, parse_entity_scope
 from agent.storage.work_history import HISTORY_DEPTH, WorkCoverage
 from core.conversation_scope import current_scope
 from core.log import log
+from core.tags import strip_message_meta_tags
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
@@ -143,19 +144,16 @@ def _resolve_lookup_scope(
     scope_id: str,
 ) -> tuple[str, str]:
     """解析查找 scope：显式参数优先，否则回落到当前对话 scope。"""
-    st = (scope_type or "").strip()
-    sid = _read_scope_id(st, scope_id)
-    if st and sid:
-        return st, sid
-    try:
-        scope = current_scope()
-        if scope.startswith("user_"):
-            return "user", scope[5:]
-        if scope.startswith("group_"):
-            return "group", scope[6:]
-    except Exception:
-        log("_resolve_lookup_scope 异常已忽略", "DEBUG")
-    return "", ""
+    kind, raw = (scope_type or "").strip(), (scope_id or "").strip()
+    if kind or raw:
+        parsed, adapter, identity, session = parse_entity_scope(raw)
+        if adapter and parsed and (not kind or kind == parsed):
+            return parsed, build_session_scope_id(adapter, identity, session)
+        if kind not in {"user", "group"} or not raw or (parsed and parsed != kind):
+            raise ValueError("请提供一致的 user/group 与 scope_id，或完整会话地址")
+        return kind, _read_scope_id(kind, raw)
+    kind, adapter, base, session = parse_entity_scope(current_scope())
+    return (kind, build_session_scope_id(adapter, base, session)) if kind else ("", "")
 
 
 @deferred_tool(
@@ -163,7 +161,7 @@ def _resolve_lookup_scope(
     description=(
         "按 message_id 精确查找会话中的某条消息（含窗口外历史）。"
         "当看到 [reply_to:xxx] 需要原文、或 [message_id:xxx] 需要定位该条时使用；"
-        "可返回前后邻接消息便于理解上下文。"
+        "按来源核对，本会话未命中时，其他会话的同号消息仅作候选。"
         "与 recall_conversation（语义搜）互补：本工具按 ID 精确取回。"
     ),
 )
@@ -192,7 +190,10 @@ async def lookup_message(
             return tool_error("message_id 不能为空", cause=ErrorCause.PARAM, retryable=False)
 
         sqlite = _get_sqlite()
-        st, sid = _resolve_lookup_scope(scope_type, scope_id)
+        try:
+            st, sid = _resolve_lookup_scope(scope_type, scope_id)
+        except ValueError as exc:
+            return tool_error(str(exc), cause=ErrorCause.PARAM, retryable=False)
         context_before = max(0, min(int(context_before), 10))
         context_after = max(0, min(int(context_after), 10))
 
@@ -200,8 +201,8 @@ async def lookup_message(
         hits = await sqlite.find_conversation_by_message_id(
             message_id, scope_type=st, scope_id=sid, limit=5,
         )
-        searched_global = False
-        if not hits and not ((scope_type or "").strip() and (scope_id or "").strip()):
+        searched_global = not (st and sid)
+        if not hits and not searched_global and not (scope_type.strip() or scope_id.strip()):
             hits = await sqlite.find_conversation_by_message_id(
                 message_id, limit=5,
             )
@@ -219,6 +220,19 @@ async def lookup_message(
                 ),
             }, ensure_ascii=False)
 
+        if searched_global and (st or len(hits) > 1):
+            return json.dumps({
+                "found": False, "message_id": message_id, "scope": build_entity_scope(st, "", sid) if st else "",
+                "searched_global": True,
+                "candidates": [
+                    {"scope": build_entity_scope(hit["scope_type"], "", hit["scope_id"]),
+                     "role": hit["role"], "time": _format_conversation_time(hit["ts_ns"]),
+                     "preview": strip_message_meta_tags(hit["content"]).strip()[:160]}
+                    for hit in hits
+                ],
+                "hint": ("当前会话未命中。" if st else "消息 ID 有多处匹配。")
+                        + "候选仅供联想，核实来源后用完整 scope_id 查阅原话。",
+            }, ensure_ascii=False)
         primary = hits[0]
         around = await sqlite.fetch_conversation_around(
             scope_type=primary["scope_type"],
@@ -260,8 +274,8 @@ async def lookup_message(
             "target": _item(primary, is_target=True),
             "context": context_items,
             "hint": (
-                "target 为精确命中的消息；context 含前后邻接。"
-                "若只需语义相关历史而非精确 ID，改用 recall_conversation。"
+                "跨会话只找到这一处同号消息，请先核实来源。" if searched_global else
+                "按会话和消息 ID 命中，target 为最后保存的版本，context 含前后邻接。"
             ),
         }, ensure_ascii=False)
     except Exception as e:

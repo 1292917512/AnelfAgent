@@ -387,7 +387,7 @@ def _build_message_everything(payload: dict[str, Any]) -> Everything:
         )
     msg._received_ns = int(payload.get("received_ns") or msg.created_ts_ns)
     stamp = payload.get("source_timestamp")
-    if isinstance(stamp, (int, float)) and 0 < stamp < 253402214400:
+    if isinstance(stamp, (int, float)) and 0 < stamp < 9_223_372_036:
         msg.source_ts_ns = int(stamp * 1_000_000_000)
     msg.reply_reasoning = payload.get("reply_reasoning")
     return msg

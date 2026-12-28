@@ -41,7 +41,7 @@ def _isolated(monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(
         output_tools, "_resolve_send_target",
-        lambda _cid, _tid: ("1292917512", "private", ""),
+        lambda _cid, _tid, _channel: ("1292917512", "private", ""),
     )
     monkeypatch.setattr(output_tools, "_get_channel", lambda _ak: None)
 

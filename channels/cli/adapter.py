@@ -92,7 +92,7 @@ class CLIChannel(BaseChannel[CLIConfig]):
         try:
             for seg in request.segments:
                 print(f"\n[{self._bot_name}] {seg.content}\n")
-            return SendResponse(success=True, message_id=f"cli-{time.time_ns()}")
+            return SendResponse(success=True)
         except Exception as exc:
             return SendResponse(success=False, error=str(exc))
 

@@ -1,0 +1,67 @@
+"""平台消息 ID 与历史行的关联。历史行持有来源和正文，同一行可对应多个出站分段。"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import aiosqlite
+
+from core.tags import etag_all
+
+
+def _header(content: str) -> tuple[str, str]:
+    """仅兼容受信入站前缀，引用预览和正文中的标签不能建立关联。"""
+    tags = dict(reversed(etag_all(content.partition("\n")[0], prefix_only=True)))
+    return tags.get("message_id", "").strip(), tags.get("reply_to", "")
+
+
+async def initialize(db: aiosqlite.Connection) -> None:
+    """索引在旧库补齐后创建，意外中断可重复执行。只扫描一次旧来信。"""
+    await db.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_message_ids("
+        "message_id TEXT NOT NULL, row_id INTEGER NOT NULL, reply_to TEXT NOT NULL DEFAULT '',"
+        "source_ts_ns INTEGER NOT NULL DEFAULT 0,"
+        "PRIMARY KEY(message_id,row_id)) WITHOUT ROWID"
+    )
+    await db.execute(
+        "CREATE TRIGGER IF NOT EXISTS delete_message_ids AFTER DELETE ON conversation_messages "
+        "BEGIN DELETE FROM conversation_message_ids WHERE row_id=OLD.id; END"
+    )
+    if await db.execute_fetchall("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_message_ids_by_row'"):
+        return
+    await backfill(db)
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_message_ids_by_row ON conversation_message_ids(row_id)")
+
+
+_INSERT = "INSERT OR IGNORE INTO conversation_message_ids(message_id,row_id,reply_to,source_ts_ns) VALUES(?,?,?,?)"
+
+
+async def backfill(db: aiosqlite.Connection, after_id: int = 0) -> None:
+    """批量导入旧记录。助手正文里的编号从来不代表平台回执。"""
+    async with db.execute(
+        "SELECT id, CASE WHEN instr(content,char(10))>0 THEN substr(content,1,instr(content,char(10))-1) "
+        "ELSE content END FROM conversation_messages WHERE id>? AND role='user' AND substr(content,1,1)='['",
+        (after_id,),
+    ) as cursor:
+        while rows := await cursor.fetchmany(512):
+            records = []
+            for row_id, header in rows:
+                mid, reply = _header(header)
+                if mid:
+                    records.append((mid, row_id, reply, 0))
+            if records:
+                await db.executemany(_INSERT, records)
+
+
+async def attach(
+    db: aiosqlite.Connection, row_id: int, role: str, content: str, message_id: str,
+    message_ids: Sequence[str], reply_to: str, source_ts_ns: int,
+) -> None:
+    """与历史同事务写入。未显式提供消息 ID 的旧入站接口仍可识别原始头部。"""
+    if role == "user":
+        original, quoted = _header(content)
+        message_id = message_id or original
+        reply_to = reply_to or quoted
+    ids = {mid.strip() for mid in (message_id, *message_ids) if mid and mid.strip()}
+    if ids:
+        await db.executemany(_INSERT, ((mid, row_id, reply_to, source_ts_ns) for mid in ids))

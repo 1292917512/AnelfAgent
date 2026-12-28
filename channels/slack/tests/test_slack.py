@@ -137,3 +137,25 @@ async def test_text_and_file_receipts_and_scope(tmp_path: Path) -> None:
         assert not result.success and result.message_ids == ["2.000001"] and "not_in_channel" in result.error
         ch.config.allowed_channels = "C2"
         assert not (await ch.forward_message(req)).success and len(seen) == 3
+
+
+async def test_workspaces_qualify_identity_and_reject_stale_targets(tmp_path: Path) -> None:
+    from agent.channel.output_tools import _resolve_send_target
+    from agent.messages import build_entity_scope
+    from channels._shared.tests.transport import local
+
+    first = SlackChannel()
+    first._config = SlackConfig()
+    first._team = "T1"
+    async with local(first, tmp_path, uid="U7"):
+        qualified = first.qualify_target("C33")
+        target = build_entity_scope("group", "slack", qualified, "thread:1.000001")
+        assert _resolve_send_target("slack", target, first) == (qualified, "group", "thread:1.000001")
+        assert _resolve_send_target("slack", "group:C33", first)[0] == qualified
+        assert await first._room(qualified) == "C33"
+        first._team = "T2"
+        assert first.qualify_target("C33") != qualified
+        with pytest.raises(ValueError, match="工作区"):
+            await first._room(qualified)
+        with pytest.raises(ValueError, match="工作区"):
+            _resolve_send_target("slack", target, first)

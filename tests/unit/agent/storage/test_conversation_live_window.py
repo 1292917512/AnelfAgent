@@ -301,3 +301,24 @@ async def test_cancellation_at_commit_keeps_window_consistent(sqlite, monkeypatc
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         await service.close_all()
+
+
+async def test_delayed_replay_uses_original_timestamp_after_dedup_window(sqlite):
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    original_time = time.time_ns() - 2 * 86400 * 10**9
+    msg = MessageUser(uid="peer", adapter_key="matrix", adapter_message_id="stable",
+                      text_content="恢复", created_ts_ns=original_time, source_ts_ns=original_time)
+    assert await data.add_conversation_record_by_everything(msg)
+    delayed = msg.model_copy(update={"created_ts_ns": time.time_ns()})
+    assert not await data.add_conversation_record_by_everything(delayed)
+    assert await data.add_conversation_record_by_everything(delayed.model_copy(update={"text_content": "已修改"}))
+
+
+async def test_link_write_failure_rolls_back_the_whole_message(sqlite, monkeypatch):
+    from agent.storage import message_index
+
+    monkeypatch.setattr(message_index, "attach", AsyncMock(side_effect=OSError("index unavailable")))
+    with pytest.raises(OSError, match="index unavailable"):
+        await sqlite.append_conversation(scope_type="user", scope_id="qq:1", role="user",
+                                         content="正文", message_id="one")
+    assert await read(sqlite) == []

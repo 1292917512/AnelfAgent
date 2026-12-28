@@ -171,6 +171,11 @@ exactly-once 或持久化 webhook 重试；完整接入步骤与交付边界见�
   `is_conversation_scope()`（可路由 = user_/group_ 且含频道前缀），**禁止手工 f-string 拼接**
 - 原生 ID 含井号或以保留前缀 `~id:` 起始时，构造函数自动做可逆转义。调用者传原生值，
   新建记忆标签使用已编码的规范地址。旧历史中的井号频道名仍可解析。
+- 平台裸 ID 只在工作区或账号内唯一时，适配器覆盖 `qualify_target`，确保该函数幂等。入站和
+  工具发送共用限定后的地址，适配器在请求平台前核对账号并还原原生 ID。切换账号不会改写旧记录。
+- 原生消息 ID 与会话行由 `agent/storage/message_index.py` 在同一事务内关联。每个真实出站
+  分段 ID 指向同一条历史，缺少 ID 时不生成替代值。删除历史时自动清理关联。旧来信只从可信
+  标签前缀补索引。`lookup_message` 优先定位指定或当前会话，跨会话同号内容附带来源供核对。
 - 元决策 decide 的 target 一律经 `decisions.normalize_target_scope` 规范化后才可用
   （见[思维分册](mind-architecture.md)）
 - 记忆标签同构：`user:{adapter}:{uid}`；存量数据由 `agent/storage/scope_migrate.py` 启动自动

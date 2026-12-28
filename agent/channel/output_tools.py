@@ -28,12 +28,21 @@ from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 from core.tool_results import extract_error_text
 
-from .delivery import DeliveryMode, DeliveryStatus, confirm_delivery, confirms_send, delivery_inputs, delivery_tags
+from .delivery import (
+    DeliveryMode,
+    DeliveryStatus,
+    confirm_delivery,
+    confirms_send,
+    delivery_inputs,
+    delivery_tags,
+    native_message_ids,
+)
 from .outbound_guard import guard_empty_conversation, guard_outbound, note_outbound
 
 EntityRegistry.register_group_order("output", 0)
 
 if TYPE_CHECKING:
+    from agent.channel.base import BaseChannel
     from agent.storage.data_center import ConversationData
 
 #: 会话记录端口（将 AI 回复写入对话历史；工具 import 时注册、拿不到
@@ -83,6 +92,8 @@ async def _record_sent_reply(
     adapter_key: str = "",
     media: MediaMessage | None = None,
     resolved_scope: tuple[str, str] | None = None,
+    message_ids: tuple[str, ...] = (),
+    reply_to: str = "",
 ) -> bool:
     """将 AI 发送的回复记录到对话历史（assistant 角色）。
 
@@ -104,7 +115,7 @@ async def _record_sent_reply(
             StorageDomain.CONVERSATION,
             scope_type=scope_type, scope_id=scope_id,
             role="assistant", content=content,
-            adapter_key=adapter_key,
+            adapter_key=adapter_key, message_ids=message_ids, reply_to=reply_to,
             **({"media": media} if media is not None else {}),
         )
         return True
@@ -164,7 +175,9 @@ def _normalize_target_id(target_id: str) -> tuple[str, Optional[str]]:
     return raw, None
 
 
-def _resolve_send_target(channel_id: str, target_id: str) -> tuple[str, str, str]:
+def _resolve_send_target(
+    channel_id: str, target_id: str, channel: BaseChannel | None = None,
+) -> tuple[str, str, str]:
     """解析完整地址、带类型的原生目标和同会话简写。显式地址优先。"""
     raw = str(target_id if target_id is not None else "").strip()
     forced: str | None
@@ -185,6 +198,8 @@ def _resolve_send_target(channel_id: str, target_id: str) -> tuple[str, str, str
         raise ValueError(f"目标频道 {adapter} 与 channel_id={channel_id} 不一致")
     if not base or (raw.endswith("#") and not session and not base.startswith("#")):
         raise ValueError("目标 ID 或子会话不能为空")
+    if channel is not None:
+        base = getattr(channel, "qualify_target", str)(base)
     if not forced:
         active_kind, active_channel, active_base, _ = parse_entity_scope(current_scope())
         if active_kind and active_channel == channel_id and active_base == base:
@@ -325,7 +340,7 @@ async def execute_send_action(
     parsed: dict = {}
     confirmed = False
     try:
-        resolved_target_id, channel_type, target_session = _resolve_send_target(channel_id, target_id)
+        resolved_target_id, channel_type, target_session = _resolve_send_target(channel_id, target_id, ch)
         if session_id and target_session and session_id != target_session:
             raise ValueError("目标子会话与 session_id 不一致")
         session_id = target_session or session_id or inherit_current_session(channel_id, resolved_target_id, channel_type)
@@ -373,6 +388,7 @@ async def execute_send_action(
                 saved = await _record_sent_reply(
                     resolved_target_id, record_content or (media.caption or "[媒体]" if media else ""), channel_type,
                     session_id=session_id, adapter_key=channel_id, resolved_scope=(scope_type, scope_id),
+                    message_ids=native_message_ids(parsed), reply_to=str(parsed.get("submitted_reply_to") or ""),
                     **({"media": media} if media is not None else {}),
                 )
                 if media is not None or not saved:
@@ -486,7 +502,7 @@ async def send_test_text(channel_id: str, target_id: str, text: str) -> dict[str
     channel, error = _validate_channel(channel_id)
     if error:
         return json.loads(error)
-    address, kind, session = _resolve_send_target(channel_id, target_id)
+    address, kind, session = _resolve_send_target(channel_id, target_id, channel)
     raw = await _submit_text(channel, address, kind, session, strip_message_meta_tags(text).strip())
     parsed, _ = _check_send_result(raw, channel_id, target_id)
     parsed.update(resolved_target_id=address, resolved_channel_type=kind, session_id=session)

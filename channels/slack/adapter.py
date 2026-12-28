@@ -178,8 +178,21 @@ class SlackChannel(ServiceChannel[SlackConfig]):
                 await asyncio.sleep(delay)
                 delay = min(30, delay * 2)
 
+    def qualify_target(self, target_id: str) -> str:
+        """历史与路由携带工作区和 Bot。旧工作区的地址不能作为当前工作区的裸 ID 发送。"""
+        account = self.account_key(self._self) if self._team and self._self else ""
+        prefix, separator, _ = target_id.rpartition("/")
+        if separator:
+            if not account or prefix != account:
+                raise ValueError("Slack 目标不属于当前工作区或机器人")
+            return target_id
+        return f"{account}/{target_id}" if account else target_id
+
+    def _native_id(self, target_id: str) -> str:
+        return self.qualify_target(target_id).rpartition("/")[2]
+
     def is_known_group(self, target_id: str) -> bool:
-        return target_id.startswith(("C", "G"))
+        return self._native_id(target_id).startswith(("C", "G"))
 
     def _allowed(self, target: str) -> bool:
         if _USER.fullmatch(target) or target.startswith("D"):
@@ -269,6 +282,7 @@ class SlackChannel(ServiceChannel[SlackConfig]):
         await self.on_message(msg)
 
     async def _room(self, address: str) -> str:
+        address = self._native_id(address)
         if not self._allowed(address):
             raise ValueError("Slack 会话不可用")
         if _USER.fullmatch(address):
@@ -278,7 +292,7 @@ class SlackChannel(ServiceChannel[SlackConfig]):
     def plan(self, request: SendRequest) -> list[Part]:
         if self.is_known_group(request.channel.channel_id) != (request.channel.channel_type == ChannelType.GROUP):
             raise ValueError("Slack 目标和会话类型不一致")
-        return parts(request, self.text_limit, self.file_limit, mention=_mention)
+        return parts(request, self.text_limit, self.file_limit, mention=lambda uid: _mention(self._native_id(uid)))
 
     async def post(self, request: SendRequest, part: Part) -> str:
         address = request.channel.channel_id

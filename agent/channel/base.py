@@ -58,6 +58,7 @@ from core.entity import BaseEntity, EntityType
 from core.log import log
 
 from .channel_types import ChannelCapability, ChannelStatus, _ok
+from .delivery import confirms_send, native_message_ids
 from .reply_policy import ReplyPolicy
 from .schemas import (
     AdapterChannel,
@@ -347,8 +348,7 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
     def _parse_segment_result(result_json: str) -> Tuple[bool, List[str], str]:
         """解析 send_* 的 JSON 返回：(是否成功, message_id 列表, 失败原因)。
 
-        success 即送达（无平台 ID 的频道不强制 message_id）；
-        success:false 或非法 JSON 为失败，失败原因取 error 字段。
+        复用统一确认规则。无平台 ID 的频道不强制 message_id，出现冲突时保留已知 ID。
         """
         try:
             result = json.loads(result_json)
@@ -356,11 +356,8 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
             return False, [], "返回格式异常"
         if not isinstance(result, dict):
             return False, [], "返回格式异常"
-        ids = list(dict.fromkeys(str(mid) for mid in result.get("message_ids") or [] if mid))
-        single = result.get("message_id")
-        if single and str(single) not in ids:
-            ids.append(str(single))
-        if not result.get("success"):
+        ids = list(native_message_ids(result))
+        if not confirms_send(result):
             return False, ids, str(result.get("error") or "未知错误")
         return True, ids, ""
 
@@ -599,6 +596,10 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
     ) -> bool:
         """设置消息表情反应（默认不支持）。"""
         return False
+
+    def qualify_target(self, target_id: str) -> str:
+        """将原生用户或会话 ID 限定到当前平台账号。可重复调用，默认地址已唯一。"""
+        return target_id
 
     def conversation_scope_for_target(
         self, target_id: str, channel_type: str

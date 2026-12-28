@@ -191,7 +191,10 @@ async def test_text_uses_same_pipeline_and_live_history(sqlite, monkeypatch, sco
     review = AsyncMock(side_effect=AssertionError("发送工具不应经过正文审核"))
     monkeypatch.setattr(reply_delivery, "assess_reply", review)
 
-    channel = SimpleNamespace(status=ChannelStatus.RUNNING, send_text=AsyncMock(return_value={"ok": True, "_voice_cid": "sent"}),
+    channel = SimpleNamespace(status=ChannelStatus.RUNNING, send_text=AsyncMock(return_value={
+                                  "ok": True, "_voice_cid": "sent", "message_id": "first",
+                                  "message_ids": ["first", "second"],
+                              }),
                               conversation_scope_for_target=lambda tid, ct: None)
     monkeypatch.setattr(output_tools, "_get_channel", lambda cid: channel if cid == adapter else None)
     speak = AsyncMock(return_value="spoken")
@@ -224,6 +227,9 @@ async def test_text_uses_same_pipeline_and_live_history(sqlite, monkeypatch, sco
     review.assert_not_awaited()
     rows = await sqlite.fetch_live_conversation(scope_type=scope_type, scope_id=scope_id, limit=10)
     assert [(row["role"], row["content"]) for row in rows] == [("user", "问题"), ("assistant", "答案[at_uid:1]")]
+    for mid in ("first", "second"):
+        hits = await sqlite.find_conversation_by_message_id(mid, scope_type=scope_type, scope_id=scope_id)
+        assert [hit["id"] for hit in hits] == [rows[1]["id"]]
 
 
 @pytest.mark.parametrize("tool", ["send_message", "send_photo", "send_voice", "send_file", "bridge"])

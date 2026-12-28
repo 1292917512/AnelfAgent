@@ -86,7 +86,7 @@ async def send_channel_text(
                 return _err(f"评论发送失败（第 {index + 1}/{len(chunks)} 段）: {exc}")
             if not ok:
                 return _err(f"评论发送被拒（第 {index + 1}/{len(chunks)} 段，可能触发平台风控或内容违规）")
-        return _ok({"chat_id": chat_id, "message_id": f"acfun-comment-{rtype}-{rid}", "chunks": len(chunks)})
+        return _ok({"chat_id": chat_id, "chunks": len(chunks)})
 
     # live：直播间弹幕，同房间冷却防刷屏
     uid = rest
@@ -118,4 +118,4 @@ async def send_live_danmaku_gated(
         last_sent[uid] = time.time()
     except Exception as exc:
         return _err(f"直播弹幕发送失败: {exc}")
-    return _ok({"chat_id": f"live:{uid}", "message_id": f"acfun-live-{uid}", "chunks": len(chunks)})
+    return _ok({"chat_id": f"live:{uid}", "chunks": len(chunks)})

@@ -334,7 +334,7 @@ class WcautoChannel(WcautoToolsMixin, BaseChannel[WcautoConfig]):
                 message_ids=message_ids)
         return SendResponse(
             success=True,
-            message_id=message_ids[0] if message_ids else "ok",
+            message_id=message_ids[0] if message_ids else None,
             message_ids=message_ids)
 
     # ------------------------------------------------------------------
