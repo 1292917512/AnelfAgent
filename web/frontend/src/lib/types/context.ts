@@ -128,6 +128,7 @@ export interface CacheGroup extends Omit<CacheStatsSummary, "no_usage_count"> {
   model: string;
   protocol: string;
   phase: string;
+  request_change?: CacheAttempt["tool_change"] | "settings" | "retry" | "unknown" | "";
 }
 
 export interface CacheWindowSummary extends CacheStatsSummary {

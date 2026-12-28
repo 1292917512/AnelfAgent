@@ -80,13 +80,14 @@ function CacheWindow({ summary, replies }: { summary: CacheWindowSummary; replie
             {summary.groups?.map((row) => {
               const values = groupValues(row);
               return (
-                <tr key={JSON.stringify([row.kind, row.model, row.phase, row.protocol])}
+                <tr key={JSON.stringify([row.kind, row.model, row.phase, row.protocol, row.request_change])}
                     className="grid grid-cols-2 gap-2 py-3 last:pb-0 @2xl:table-row">
                   <th scope="row" className="col-span-2 text-left font-normal @2xl:py-2">
                     <span className="block font-mono text-heading">{row.model || "—"}</span>
                     <span className="text-muted">{[
                       t(`cache.kind.${row.kind}`, { defaultValue: row.kind }),
                       row.phase && t(`cache.phase.${row.phase}`), row.protocol,
+                      row.request_change && t(`cache.changes.${row.request_change}`),
                     ].filter(Boolean).join(" · ")}</span>
                   </th>
                   {columns.map((key) => (

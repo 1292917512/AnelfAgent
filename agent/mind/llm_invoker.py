@@ -365,7 +365,7 @@ class ModelInvoker:
             from agent.context.cache_stats import cache_usage_tracker
             cache_usage_tracker.record(
                 result.usage, kind=purpose, model=response_model,
-                protocol=protocol, phase=requests.phase, ttft_ms=result.ttft_ms,
+                protocol=protocol, phase=requests.phase, ttft_ms=result.ttft_ms, request_change=requests.request_change,
             )
             if usage_owner and (stats := current_stats()) is not None:
                 stats.record(usage_owner, result.usage)
@@ -381,7 +381,7 @@ class ModelInvoker:
             from agent.context.cache_stats import cache_usage_tracker
             cache_usage_tracker.record_missing(
                 kind=purpose, model=response_model, protocol=protocol,
-                phase=requests.phase, ttft_ms=result.ttft_ms,
+                phase=requests.phase, ttft_ms=result.ttft_ms, request_change=requests.request_change,
             )
             log(
                 f"LLM 调用未返回 usage（{response_model}），"

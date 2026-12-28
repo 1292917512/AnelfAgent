@@ -108,7 +108,7 @@
     "coverage": "Measured / total",
     "source": "Model and purpose",
     "ttft": "Median time to first output",
-    "metricNote": "The weighted rate divides total cache reads by total input. Calls without usage or cache fields are excluded from rates and uncached totals. First output includes reasoning and tool arguments. Only timed calls contribute to the median.",
+    "metricNote": "Requests are compared within a session. Retries and settings changes appear separately. The weighted rate divides total cache reads by total input. Calls without usage or cache fields are excluded from rates and uncached totals. First output includes reasoning and tool arguments. Only timed calls contribute to the median.",
     "shared": "{{count}} matching tools at the start",
     "attempts": "{{count}} attempts",
     "gap": "{{duration}} since last dispatch",
@@ -131,6 +131,8 @@
       "reorder": "Tools reordered",
       "definition": "Tool definition changed",
       "membership": "Tool set changed",
+      "retry": "Retried",
+      "settings": "Request settings changed",
       "unknown": "Tool changes unavailable"
     },
     "fields": {

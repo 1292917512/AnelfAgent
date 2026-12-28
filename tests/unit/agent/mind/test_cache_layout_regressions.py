@@ -474,6 +474,24 @@ class TestCacheRateAggregation:
         assert stats["total_input_tokens"] == 350
         assert stats["uncached_input_tokens"] == 100
 
+    def test_tool_changes_split_comparable_requests_without_changing_totals(self) -> None:
+        from agent.context.cache_stats import CacheUsageTracker
+        from agent.llm.types import UsageInfo
+
+        tracker = CacheUsageTracker()
+        for change, size, cached in (("stable", 90, 81), ("append", 10, 0), ("stable", 10, 9)):
+            tracker.record(UsageInfo(prompt_tokens=size, cache_read_input_tokens=cached),
+                           phase="follow_up", request_change=change)
+        tracker.record_missing(phase="follow_up", request_change="append")
+        stats = tracker.summary(grouped=True)
+        assert stats["weighted_cache_hit_rate"] == round(90 / 110, 4)
+        assert stats["uncached_input_tokens"] == 20
+        assert stats["reply"]["groups"] == stats["groups"]
+        stable, appended = stats["groups"]
+        assert (stable["request_change"], stable["weighted_cache_hit_rate"]) == ("stable", 0.9)
+        assert (appended["request_change"], appended["weighted_cache_hit_rate"]) == ("append", 0)
+        assert appended["missing_usage_count"] == 1 and appended["observable_count"] == 1
+
     def test_grouped_cache_coverage_and_zero_read(self) -> None:
         from agent.context.cache_stats import CacheUsageTracker
         from agent.llm.types import UsageInfo

@@ -1,7 +1,7 @@
 """为长会话构造模型请求中的工具目录，实际执行仍只认当轮装配结果。
 
 模型看到：原有工具与固定入口，新增方法的参数签名紧随发现或激活回执。
-Token：固定入口约百个 token，动态签名替代对应原生定义，每项只保留一次。
+Token：固定入口约百个 token，参数传法由入口声明，每批仅附短提示和新增签名。
 缓存：增量签名不改变 tools 和前面的历史。固定入口跟随首个发现工具，原生扩展只需追加。
 """
 
@@ -48,6 +48,7 @@ class _Batch:
     anchor: dict | None
     signatures: dict[str, dict]
     message: dict
+    tokens: int
 
     def attached(self, chain: list[dict]) -> bool:
         return not self.end or (self.end <= len(chain) and chain[self.end - 1] is self.anchor)
@@ -168,11 +169,12 @@ class ToolView:
         if added:
             message = {
                 "role": "system", "_layer": "tool_chain", "_source": {"origin": "tool_signatures"},
-                "content": "[动态方法] 以下方法只能通过 call_loaded_tool 调用，每次传一个方法。"
-                           "name 填方法名，arguments 按对应签名传参数对象。\n" + json.dumps(added, ensure_ascii=False, separators=(",", ":")),
+                "content": "[动态方法] 仅用 call_loaded_tool 调用，每次一个方法。\n"
+                           + json.dumps(added, ensure_ascii=False, separators=(",", ":")),
             }
-            if ContextCompressor.estimate_tokens([batch.message for batch in self._batches] + [message]) <= self._budget:
-                self._batches.append(_Batch(len(chain), chain[-1] if chain else None, added, message))
+            tokens = ContextCompressor.estimate_tokens([message])
+            if tokens + sum(batch.tokens for batch in self._batches) <= self._budget:
+                self._batches.append(_Batch(len(chain), chain[-1] if chain else None, added, message, tokens))
                 self._deferred.update(added)
         # 发现工具是启用入口的必要条件，沿用其冻结位置，续接任务也能重建相同顺序。
         self.tools = []

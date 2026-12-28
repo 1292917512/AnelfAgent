@@ -5,7 +5,7 @@
 
 模型可见：仅供状态 API 和快照读取，不注入上下文。
 Token 影响：零增量。
-缓存影响：独立保留按调用平均和按归一输入加权的读占比。
+缓存影响：按请求变化分组核对加权读占比，不记录工具名、参数值或消息。
 """
 
 from __future__ import annotations
@@ -56,21 +56,22 @@ class CacheUsageTracker:
 
     def record(
         self, usage: UsageInfo, *, kind: str = "reply", model: str = "",
-        protocol: str = "", phase: str = "", ttft_ms: float | None = None,
+        protocol: str = "", phase: str = "", ttft_ms: float | None = None, request_change: str = "",
     ) -> None:
         """一次逻辑调用只记录最终响应，协议取实际发出的最后一次请求。"""
         sample = cache_usage_record(usage, kind=kind, model=model)
-        sample.update(protocol=protocol, phase=phase, ttft_ms=ttft_ms)
+        sample.update(protocol=protocol, phase=phase, ttft_ms=ttft_ms, request_change=request_change)
         self._append(sample)
 
     def record_missing(
         self, *, kind: str = "reply", model: str = "", protocol: str = "", phase: str = "",
-        ttft_ms: float | None = None,
+        ttft_ms: float | None = None, request_change: str = "",
     ) -> None:
         """缺用量计入窗口覆盖情况，不参与命中率计算。"""
         self.no_usage_count += 1
         self._append({
             "kind": kind, "model": model, "protocol": protocol, "phase": phase, "missing": True, "ttft_ms": ttft_ms,
+            "request_change": request_change,
         })
 
     def last(self, *, kind: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -112,7 +113,7 @@ class CacheUsageTracker:
         result = self._aggregate(records)
         result["no_usage_count"] = self.no_usage_count
         if grouped:
-            keys = ("kind", "phase", "model", "protocol")
+            keys = ("kind", "phase", "model", "protocol", "request_change")
             groups: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
             for record in records:
                 groups[tuple(record[key] for key in keys)].append(record)

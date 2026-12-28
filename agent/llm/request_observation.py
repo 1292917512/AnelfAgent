@@ -167,6 +167,17 @@ class RequestObservation:
         if self.prefix and self._working_prefix and "observation_error" not in self.prefix_change:
             self.prefix.accept(self._working_prefix)
 
+    @property
+    def request_change(self) -> str:
+        """按成功调用分组，重试或路由参数同时变化时不单独归因于工具。"""
+        if self.attempt_count > 1:
+            return "retry"
+        if self.prefix_change.get("changed_fields"):
+            return "settings"
+        if "observation_error" in self.prefix_change:
+            return "unknown"
+        return str(self.prefix_change.get("tool_change", ""))
+
     def cache_diagnostics(self) -> dict[str, Any]:
         """末次发送对比前次尝试。重试时另留首发相对上次成功请求的变化。"""
         if self.protocol is None:

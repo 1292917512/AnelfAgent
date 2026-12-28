@@ -93,6 +93,8 @@ async def test_anchored_additions_expiry_and_rebuild(assembly: ToolAssembly) -> 
     second = view.render(ctx.tool_chain)
     assert view.tools == initial and second[:2] == first and "view_awake" in second[-1]["content"]
     assert len(second) == 4 and len(ctx.tool_chain) == 2
+    assert sum(batch.tokens for batch in view._batches) == ContextCompressor.estimate_tokens(second[1::2])
+    assert all("call_loaded_tool" in msg["content"] for msg in second[1::2])
 
     ctx.tool_chain = [{"role": "user", "content": "压缩后保留的消息"}]
     view.prepare(ctx)

@@ -72,19 +72,24 @@ async def test_retries_keep_first_attempt_and_only_success_advances_shared_prefi
         return observer
 
     first = await request(a)
+    assert first.request_change == "initial"
     first.confirm_prefix()
+    assert (await request(a)).request_change == "stable"
     failed = await request(b)
     assert failed.cache_diagnostics()["tool_change"] == "membership"
     retry = await request(a, b)
+    assert retry.request_change == "append"
     await retry.record({"tools": [a, b]}, ChatProtocol.CHAT_COMPLETIONS, "openai")
     changes = retry.cache_diagnostics()
     assert changes["first_attempt"]["tool_change"] == "append"
     assert changes["first_attempt"]["protocol"] == "responses"
     assert changes["tool_change"] == "stable" and changes["changed_fields"] == ["protocol"]
-    assert not retry.attempts
+    assert not retry.attempts and retry.request_change == "retry"
     retry.confirm_prefix()
     first.confirm_prefix()
-    following = (await request(a, b)).cache_diagnostics()
+    observed = await request(a, b)
+    assert observed.request_change == "settings"
+    following = observed.cache_diagnostics()
     assert "first_attempt" not in following and following["tool_change"] == "stable"
     assert following["changed_fields"] == ["protocol"]
 
