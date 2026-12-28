@@ -23,6 +23,7 @@ from agent.mind.execution.reply import reply_entry, reply_loop
 from agent.mind.execution.reply_delivery import ReplyAssessment
 from agent.mind.prefrontal_cortex import PrefrontalCortex
 from agent.storage.data_center import ConversationData
+from agent.storage.sqlite_backend import SqliteBackend
 from agent.storage.storage_router import StorageRouter
 from core.config import ConfigManager
 from core.conversation_scope import bind_scope, reset_scope
@@ -694,6 +695,42 @@ async def test_async_confirm_only_observed_rows_once(sqlite, monkeypatch, relay)
         "SELECT adapter_key,content FROM conversation_messages WHERE role='assistant'"
     ) as cur:
         assert await cur.fetchall() == [("twilio_sms", "下午五点")]
+
+
+async def test_delivery_notice_replay_keeps_one_history_row_and_one_signal(
+    sqlite: SqliteBackend, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.channel.receipts import DeliveryWatch
+    from agent.messages import build_entity_scope
+    from agent.mind.execution.receipts import apply_receipt
+
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    source = build_entity_scope("group", "qq", "42")
+    target = build_entity_scope("user", "twilio_sms", "123")
+    watch = DeliveryWatch(scope=target, relay_from=source, message_ids=("provider",), created_ns=10, notice_ns=500)
+    mind = SimpleNamespace(pfc=PrefrontalCortex(SimpleNamespace(), data), conversation_data=data, driver=Mock())
+    with monkeypatch.context() as m:
+        m.setattr(sqlite, "insert_conversation", AsyncMock(side_effect=OSError("busy")))
+        with pytest.raises(OSError):
+            await apply_receipt(mind, watch, "failed")
+    assert not mind.pfc.get_temporary(source) and mind.pfc.pending_group.is_empty()
+    await asyncio.gather(*(apply_receipt(mind, watch, "failed") for _ in range(3)))
+    mind.driver.request_cycle.assert_called_once()
+    assert len(mind.pfc.get_pending_signal(source).inputs) == 1
+
+    mind.pfc = PrefrontalCortex(SimpleNamespace(), data)
+    await apply_receipt(mind, watch, "failed")
+    assert list(mind.pfc.pending_group.queue) == [source]
+    assert mind.pfc.get_pending_signal(source).created_ts_ns == 500
+    # 同时到达的另一段通知须独立保留，不能被同一个时间戳吞掉。
+    await apply_receipt(mind, watch.model_copy(update={"message_ids": ("other",)}), "unknown")
+    rows = await sqlite.fetch_conversation_with_id(
+        scope_type="group", scope_id="qq:42", include_message_id=True,
+    )
+    assert len(rows) == 2 and all(r["role"] == "system" and not r.get("message_id") for r in rows)
+    assert all(r["ts_ns"] == 500 for r in rows)
+    assert sum("provider" in r["content"] for r in rows) == 1
+    assert sum("other" in r["content"] for r in rows) == 1
 
 
 async def test_relay_belongs_to_original_turn_but_reports_destination(anything, sender):

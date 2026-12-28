@@ -31,6 +31,8 @@ class DeliveryWatch(BaseModel):
     reply_to: str = ""
     created_ns: int = Field(default_factory=time.time_ns)
     sent: bool = False
+    # 失败或到期通知的首次处理时间。回调可能比原提交晚数天。
+    notice_ns: int = 0
 
 
 class PartialReceipt(NamedTuple):

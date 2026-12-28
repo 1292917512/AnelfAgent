@@ -120,8 +120,13 @@ async def test_receipt_replay_partial_failure_and_expiry(tmp_path: Path, monkeyp
         assert (await inbox.progress()).awaiting_receipt == 0
         await inbox.receipt("c", "queued")
         expired = DeliveryWatch(scope=scope, message_ids=("c",), created_ns=1)
-        await inbox.receipts.track(expired)
-        sink.assert_awaited_with(expired, "unknown")
+        sink.side_effect = [OSError("interrupted"), None]
+        assert await inbox.receipts.track(expired) is None
+        await inbox.receipts.recover()
+        assert sink.await_args_list[-2] == sink.await_args_list[-1]
+        notified, state = sink.await_args_list[-1].args
+        assert state == "unknown" and notified.notice_ns > expired.created_ns
+        assert notified == expired.model_copy(update={"notice_ns": notified.notice_ns})
     finally:
         await inbox.close()
 

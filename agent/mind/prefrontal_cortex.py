@@ -380,13 +380,23 @@ class PrefrontalCortex:
         timestamp = time.time_ns()
         if not await self.append_notification(scope, channel, prompt, ts_ns=timestamp):
             self.add_temporary({"role": "system", "content": prompt}, scope=scope)
+        self.queue_notification(scope, channel, preview, ts_ns=timestamp)
+
+    def queue_notification(self, scope: str, channel: str, preview: str, *, ts_ns: int, replay: bool = False) -> bool:
+        """登记已保留的通知。重启后重建信号，同一进程仍在等待的通知只唤醒一次。"""
+        if replay and (signal := self._pending_signals.get(scope)) and any(
+            item.kind == "system" and item.ts == ts_ns and item.preview == preview
+            for item in signal.inputs.values()
+        ):
+            return False
         if scope.startswith("group_"):
             self.pending_group.append(scope)
         else:
             self.pending_user.append(scope)
-        self.set_message_preview(scope, preview, created_ts_ns=timestamp, kind="system")
+        self.set_message_preview(scope, preview, created_ts_ns=ts_ns, kind="system")
         if channel:
             self.set_adapter_key(scope, channel)
+        return True
 
     async def add_task(
         self, anything: Everything, *following: Everything, on_queued: Callable[[], None] | None = None,

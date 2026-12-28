@@ -102,6 +102,10 @@ class ReceiptBook:
         self, watch: DeliveryWatch, by_id: dict[str, str], *, expired: bool,
     ) -> TrackingResult:
         """整批无法结算时，分别保留已发事实和仍需跟踪的分段，任何单段都不能清除原来信。"""
+        if not watch.notice_ns:
+            # 先固定通知时间，再写会话库。跨库提交中断时重用同一时间，不重复创建提醒。
+            watch = watch.model_copy(update={"notice_ns": time.time_ns()})
+            await self.db.execute("UPDATE receipts SET watch=? WHERE id=?", (watch.model_dump_json(), watch.message_ids[0]))
         failed = tuple(mid for mid in watch.message_ids if by_id[mid] in _FAILED)
         pending = tuple(mid for mid in watch.message_ids if by_id[mid] not in _TERMINAL)
         pieces = watch.parts if len(watch.parts) == len(watch.message_ids) else ()

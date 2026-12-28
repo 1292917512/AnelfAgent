@@ -93,6 +93,7 @@ class _ConversationInsert(TypedDict):
     revision: NotRequired[MessageRevision | None]
     media: NotRequired[MediaMessage | None]
     work: NotRequired[WorkReceipt | None]
+    deduplicate_notice: NotRequired[bool]
 
 
 @dataclass
@@ -631,6 +632,7 @@ class SqliteBackend:
         revision: MessageRevision | None = None,
         media: MediaMessage | None = None,
         work: WorkReceipt | None = None,
+        deduplicate_notice: bool = False,
     ) -> int | None:
         """在同一写锁内判重并追加，返回持久化行号；未插入时返回 None。"""
         from agent.context.message_schema import is_genuine_user_message
@@ -643,6 +645,12 @@ class SqliteBackend:
         excluded = 2 if mode == "off" else int(mode != "normal")
         pending = trigger_mind and is_genuine_user_message({"role": role, "content": content})
         async with self._write_tx() as db:
+            # 可重放的系统事实有固定的发生时间。使用会话时间索引核对，不占用原生消息 ID。
+            if deduplicate_notice and role == "system" and await db.execute_fetchall(
+                "SELECT 1 FROM conversation_messages WHERE scope_type=? AND scope_id=? AND ts_ns=? "
+                "AND role='system' AND content=? LIMIT 1", (scope_type, scope_id, ts_ns, content),
+            ):
+                return None
             if work is not None:
                 if role != "system" or work.scope != build_entity_scope(scope_type, "", scope_id):
                     raise ValueError("工作回执必须属于原会话的系统消息")
