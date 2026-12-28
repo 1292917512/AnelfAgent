@@ -157,7 +157,8 @@ class ChannelInbox:
         )
         pending, retrying, oldest, attempts, error, last = next(iter(rows))
         stats, = await self.db.execute_fetchall(
-            "SELECT (SELECT count(*) FROM receipts WHERE watch IS NOT NULL AND NOT json_extract(watch,'$.sent')),"
+            "SELECT (SELECT count(*) FROM receipts WHERE watch IS NOT NULL AND "
+            "CASE WHEN json_valid(watch) THEN json_extract(watch,'$.sent') END IS NOT 1),"
             "(SELECT max(updated) FROM receipts)"
         )
         return InboxProgress(
@@ -201,20 +202,24 @@ class ChannelInbox:
             self._wake.set()
 
     async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
         prune_at = recover_at = 0.0
         while not self._closed:
             self._wake.clear()
             try:
-                now = time.time()
-                if now >= prune_at:
+                # 维护失败不应让正常收件反复卡在同一处。持久化到期时间仍按系统时间核对。
+                tick = loop.time()
+                if tick >= prune_at:
+                    prune_at = tick + 3600
+                    now = time.time()
                     await self.db.execute("DELETE FROM messages WHERE body IS NULL AND due < ?", (now - EVENT_TTL,))
                     await self.db.execute("DELETE FROM transient WHERE expires<=?", (now,))
-                    prune_at = now + 3600
-                if now >= recover_at:
+                if tick >= recover_at:
+                    recover_at = tick + 300
                     await self.receipts.recover()
-                    recover_at = now + 300
+                idle = min(prune_at, recover_at) - loop.time()
                 if len(self._active) >= self._LIMIT:
-                    await self._wake.wait()
+                    await wait_for_event(self._wake, idle)
                     continue
                 # 仅选择每个会话的第一条，失败退避期间不能让更正抢先进入历史。
                 async with self.db.execute(
@@ -225,8 +230,9 @@ class ChannelInbox:
                     (json.dumps(list(self._active)),),
                 ) as cursor:
                     row = await cursor.fetchone()
+                now = time.time()
                 if row is None or row[3] > now:
-                    await wait_for_event(self._wake, min(300, row[3] - now) if row else 300)
+                    await wait_for_event(self._wake, min(idle, row[3] - now) if row else idle)
                     continue
                 key, body, attempts, _, lane = row
                 self._active[lane] = asyncio.create_task(

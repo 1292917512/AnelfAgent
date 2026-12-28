@@ -38,8 +38,18 @@ async def apply_receipt(mind: Mind, watch: DeliveryWatch, state: ReceiptState) -
         f"{delivery_tags('channel', 'accepted', scope)}平台已受理（{mid}），等待回执，避免重复提交。"
     )
     if content:
-        await mind.conversation_data.router.sqlite.insert_conversation(
-            scope_type=kind, scope_id=build_session_scope_id(channel, address, session),
+        db = mind.conversation_data.router.sqlite
+        scope_id = build_session_scope_id(channel, address, session)
+        if not sent:
+            # 受理通知不能占用原生消息 ID。频道串行对账，以固定提交时间核对跨库提交间的重放。
+            existing = await db.fetch_conversation_with_id(
+                scope_type=kind, scope_id=scope_id, ts_from_ns=watch.created_ns, ts_to_ns=watch.created_ns,
+                keyword=content, limit=1,
+            )
+            if existing and existing[0]["role"] == "system" and existing[0]["content"] == content:
+                return
+        await db.insert_conversation(
+            scope_type=kind, scope_id=scope_id, ts_ns=None if sent else watch.created_ns,
             role="assistant" if sent else "system", content=content, adapter_key=channel,
             message_id=mid if sent else "", message_ids=watch.message_ids if sent else (),
             reply_to=watch.reply_to if sent else "", source_ts_ns=watch.created_ns,

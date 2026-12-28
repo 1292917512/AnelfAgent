@@ -35,6 +35,9 @@ async def initialize(db: aiosqlite.Connection) -> None:
     for name in ("batch", "watch"):
         if name not in columns:
             await db.execute(f"ALTER TABLE receipts ADD COLUMN {name} TEXT")
+    if "notice_pending" not in columns:
+        # 升级前的受理记录不能判断是否已通知。只为新提交补偿未完成的通知。
+        await db.execute("ALTER TABLE receipts ADD COLUMN notice_pending INTEGER NOT NULL DEFAULT 0")
     await db.execute("CREATE INDEX IF NOT EXISTS receipt_batches ON receipts(batch) WHERE batch IS NOT NULL")
     await db.execute("CREATE INDEX IF NOT EXISTS receipt_watches ON receipts(id) WHERE watch IS NOT NULL")
     await db.execute("CREATE INDEX IF NOT EXISTS receipt_time ON receipts(updated)")
@@ -64,21 +67,28 @@ class ReceiptBook:
         batch = watch.message_ids[0]
         async with self._lock:
             async with self.db.execute(
-                "UPDATE receipts SET batch=?1,watch=CASE WHEN id=?1 THEN ?2 END "
+                "UPDATE receipts SET batch=?1,watch=CASE WHEN id=?1 THEN ?2 END,notice_pending=(id=?1) "
                 "WHERE id IN (SELECT value FROM json_each(?3)) AND batch IS NULL "
                 "AND (SELECT count(*) FROM receipts WHERE id IN (SELECT value FROM json_each(?3)) AND batch IS NULL)=?4",
                 (batch, watch.model_dump_json(), json.dumps(watch.message_ids), len(watch.message_ids)),
             ) as cur:
                 if cur.rowcount != len(watch.message_ids):
                     raise ValueError("回执缺失或平台消息 ID 已关联")
-            return await self._reconcile(batch, registered=True)
+            return await self._reconcile(batch)
 
     async def recover(self) -> None:
         """补偿本地写入异常，未得到终态的原文最长保留一个回执窗口。"""
+        # 正常等待的批次不逐条回到 Python。未记账等全批 sent，已记账等全批 delivered。
+        # 无效凭据仍交给单批校验和告警，不能让一条坏记录挡住频道启动后的正常收件。
         rows = await self.db.execute_fetchall(
-            "SELECT id FROM receipts WHERE watch IS NOT NULL AND (NOT json_extract(watch,'$.sent') OR "
-            "json_extract(watch,'$.created_ns')<? OR EXISTS (SELECT 1 FROM receipts r WHERE r.batch=receipts.id "
-            "AND r.stage>=?))", (time.time_ns() - _RETAIN * 10**9, _STAGE["failed"]),
+            """SELECT h.id FROM receipts h WHERE h.watch IS NOT NULL AND
+                CASE WHEN json_valid(h.watch) THEN
+                    h.notice_pending OR json_extract(h.watch,'$.created_ns') < ?
+                    OR EXISTS (SELECT 1 FROM receipts r WHERE r.batch=h.id AND r.stage=?)
+                    OR NOT EXISTS (SELECT 1 FROM receipts r WHERE r.batch=h.id AND
+                        r.stage < CASE WHEN json_extract(h.watch,'$.sent') THEN ? ELSE ? END)
+                ELSE 1 END""",
+            (time.time_ns() - _RETAIN * 10**9, _STAGE["failed"], _STAGE["delivered"], _STAGE["sent"]),
         )
         for (batch,) in rows:
             async with self._lock:
@@ -117,7 +127,8 @@ class ReceiptBook:
 
         # 单条语句切换到各自的凭据，重启后不会让已失败段吞掉迟到的其他段。
         await self.db.execute(
-            "UPDATE receipts AS r SET batch=id, watch=(SELECT value FROM json_each(?) WHERE key=r.id) WHERE batch=?",
+            "UPDATE receipts AS r SET batch=id, notice_pending=0, "
+            "watch=(SELECT value FROM json_each(?) WHERE key=r.id) WHERE batch=?",
             (json.dumps(remaining, ensure_ascii=False), watch.message_ids[0]),
         )
         if failed and len(failed) < len(watch.message_ids):
@@ -127,12 +138,15 @@ class ReceiptBook:
             )
         return "failed" if failed else "unknown"
 
-    async def _reconcile(self, batch: str, *, registered: bool = False) -> TrackingResult:
+    async def _reconcile(self, batch: str) -> TrackingResult:
         try:
-            rows = await self.db.execute_fetchall("SELECT watch FROM receipts WHERE id=? AND watch IS NOT NULL", (batch,))
+            rows = await self.db.execute_fetchall(
+                "SELECT watch,notice_pending FROM receipts WHERE id=? AND watch IS NOT NULL", (batch,),
+            )
             if not rows:
                 return None
-            watch = DeliveryWatch.model_validate_json(next(iter(rows))[0])
+            raw, notice_pending = next(iter(rows))
+            watch = DeliveryWatch.model_validate_json(raw)
             rows = await self.db.execute_fetchall("SELECT id,status FROM receipts WHERE batch=?", (batch,))
             by_id: dict[str, str] = {mid: status for mid, status in rows}
             statuses = set(by_id.values())
@@ -145,15 +159,17 @@ class ReceiptBook:
                 if not watch.sent:
                     await receipt_sink.get()(watch, "sent")
                 if expired or statuses <= _DELIVERED:
-                    await self.db.execute("UPDATE receipts SET watch=NULL WHERE id=?", (batch,))
+                    await self.db.execute("UPDATE receipts SET watch=NULL,notice_pending=0 WHERE id=?", (batch,))
                 elif not watch.sent:
                     settled = DeliveryWatch(scope=watch.scope, relay_from=watch.relay_from,
                                             message_ids=watch.message_ids,
                                             created_ns=watch.created_ns, sent=True)
-                    await self.db.execute("UPDATE receipts SET watch=? WHERE id=?", (settled.model_dump_json(), batch))
+                    await self.db.execute("UPDATE receipts SET watch=?,notice_pending=0 WHERE id=?",
+                                          (settled.model_dump_json(), batch))
                 return "sent"
-            if registered:
+            if notice_pending:
                 await receipt_sink.get()(watch, "accepted")
+                await self.db.execute("UPDATE receipts SET notice_pending=0 WHERE id=?", (batch,))
             return "accepted"
         except Exception as exc:
             log(f"平台回执已保存，稍后重试本地结算: {type(exc).__name__}", "WARNING", tag="通道")

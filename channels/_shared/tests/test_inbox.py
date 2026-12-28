@@ -1,12 +1,19 @@
 """共享收件箱关闭与入站唤醒的竞态。"""
 
 import asyncio
+import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from agent.channel.receipts import DeliveryWatch
 from agent.channel.schemas import AdapterMessage
+from agent.messages import build_entity_scope
+from channels._shared import receipts
 from channels._shared.inbox import ChannelInbox
+from channels._shared.incoming import incoming
 
 
 async def test_close_when_inbox_wakes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -34,10 +41,6 @@ async def test_close_when_inbox_wakes(tmp_path: Path, monkeypatch: pytest.Monkey
 
 
 async def test_ordered_retry_survives_legacy_db_and_allows_other_chats(tmp_path: Path) -> None:
-    import sqlite3
-
-    from channels._shared.incoming import incoming
-
     def message(mid: str, room: str = "one") -> AdapterMessage:
         return incoming("local", room=room, user=room, mid=mid, text="test")
 
@@ -91,13 +94,6 @@ async def test_ordered_retry_survives_legacy_db_and_allows_other_chats(tmp_path:
 
 
 async def test_receipt_replay_partial_failure_and_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from agent.channel.receipts import DeliveryWatch
-    from agent.messages import build_entity_scope
-    from channels._shared import receipts
-
     sink = AsyncMock()
     monkeypatch.setattr(receipts, "receipt_sink", SimpleNamespace(get=lambda: sink))
     path = tmp_path / "receipts.db"
@@ -131,13 +127,6 @@ async def test_receipt_replay_partial_failure_and_expiry(tmp_path: Path, monkeyp
 
 
 async def test_early_and_late_callbacks_recover_only_local_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from agent.channel.receipts import DeliveryWatch
-    from agent.messages import build_entity_scope
-    from channels._shared import receipts
-
     sink = AsyncMock(side_effect=[OSError("busy"), None, None])
     monkeypatch.setattr(receipts, "receipt_sink", SimpleNamespace(get=lambda: sink))
     inbox = await ChannelInbox.open(tmp_path / "receipts.db", AsyncMock())
@@ -159,17 +148,79 @@ async def test_early_and_late_callbacks_recover_only_local_work(tmp_path: Path, 
         await inbox.close()
 
 
+async def test_only_unrecorded_notice_is_replayed_after_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sink = AsyncMock(side_effect=[OSError("busy"), None, None, None])
+    monkeypatch.setattr(receipts, "receipt_sink", SimpleNamespace(get=lambda: sink))
+    path = tmp_path / "receipts.db"
+    queue: asyncio.Queue[AdapterMessage] = asyncio.Queue()
+    watch = DeliveryWatch(scope=build_entity_scope("user", "twilio_sms", "42"), message_ids=("a", "b"))
+    inbox = await ChannelInbox.open(path, queue.put)
+    try:
+        await inbox.put("start", incoming("local", room="one", user="one", mid="start", text="test"))
+        await asyncio.wait_for(queue.get(), 2)
+        await inbox.submitted("a", "queued")
+        await inbox.submitted("b", "delivered")
+        assert await inbox.receipts.track(watch) is None
+        sink.assert_awaited_once_with(watch, "accepted")
+    finally:
+        await inbox.close()
+
+    inbox = await ChannelInbox.open(path, queue.put)
+    try:
+        await inbox.put("restart", incoming("local", room="one", user="one", mid="restart", text="test"))
+        await asyncio.wait_for(queue.get(), 2)
+        assert sink.await_count == 2
+        reconcile = AsyncMock(wraps=inbox.receipts._reconcile)
+        monkeypatch.setattr(inbox.receipts, "_reconcile", reconcile)
+        await inbox.receipts.recover()
+        reconcile.assert_not_awaited()
+        # 模拟回调已落库、本地处理未执行就关停的边界。
+        await inbox.db.execute("UPDATE receipts SET status='sent',stage=3 WHERE id='a'")
+        await inbox.receipts.recover()
+        await inbox.receipts.recover()
+        reconcile.assert_awaited_once_with("a")
+        await inbox.db.execute("UPDATE receipts SET status='undelivered',stage=4 WHERE id='a'")
+        await inbox.receipts.recover()
+        assert [c.args[1] for c in sink.await_args_list] == ["accepted", "accepted", "sent", "failed"]
+    finally:
+        await inbox.close()
+
+
+async def test_bad_receipt_does_not_block_old_database_or_new_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "legacy.sqlite"
+    watch = DeliveryWatch(scope=build_entity_scope("user", "twilio_sms", "42"), message_ids=("good",))
+    old = sqlite3.connect(path)
+    try:
+        old.execute("CREATE TABLE receipts(id TEXT PRIMARY KEY,status TEXT,stage INTEGER,updated REAL,batch TEXT,watch TEXT)")
+        old.executemany("INSERT INTO receipts VALUES (?1,'queued',1,0,?1,?2)",
+                        [("good", watch.model_dump_json()), ("bad", "{")])
+        old.commit()
+    finally:
+        old.close()
+    sink = AsyncMock()
+    monkeypatch.setattr(receipts, "receipt_sink", SimpleNamespace(get=lambda: sink))
+    queue: asyncio.Queue[AdapterMessage] = asyncio.Queue()
+    inbox = await ChannelInbox.open(path, queue.put)
+    try:
+        await inbox.put("new", incoming("local", room="one", user="one", mid="new", text="test"))
+        assert (await asyncio.wait_for(queue.get(), 2)).message_id == "new"
+        sink.assert_not_awaited()
+        assert (await inbox.progress()).awaiting_receipt == 2
+        await inbox.receipt("good", "read")
+        await inbox.receipts.recover()
+        sink.assert_awaited_once_with(watch, "sent")
+        assert (await inbox.progress()).awaiting_receipt == 1
+        assert await inbox.db.execute_fetchall("SELECT watch FROM receipts WHERE id='bad'") == [("{",)]
+    finally:
+        await inbox.close()
+
+
 @pytest.mark.parametrize("expired", [False, True])
 async def test_unsettled_parts_survive_earlier_failure_or_expiry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expired: bool,
 ) -> None:
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from agent.channel.receipts import DeliveryWatch
-    from agent.messages import build_entity_scope
-    from channels._shared import receipts
-
     sink = AsyncMock()
     monkeypatch.setattr(receipts, "receipt_sink", SimpleNamespace(get=lambda: sink))
     path = tmp_path / "parts.db"

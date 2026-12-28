@@ -679,6 +679,14 @@ async def test_async_confirm_only_observed_rows_once(sqlite, monkeypatch, relay)
     assert len(await sqlite.pending_replies(0)) == 2
     watch = channel.track_delivery.await_args.args[0]
     for _ in range(2):
+        await apply_receipt(mind, watch, "accepted")
+    notice, = await sqlite.fetch_conversation_with_id(
+        scope_type=late.scope_type, scope_id=late.scope_id, ts_from_ns=watch.created_ns, ts_to_ns=watch.created_ns,
+        include_message_id=True,
+    )
+    assert notice["role"] == "system" and not notice.get("message_id")
+    assert len(await sqlite.pending_replies(0)) == 2
+    for _ in range(2):
         await apply_receipt(mind, watch, "sent")
     remaining, = await sqlite.pending_replies(0)
     assert remaining["id"] != row["id"]
