@@ -83,8 +83,13 @@ async def send_text(
         except Exception as exc:
             if not message_ids:
                 raise
-            return {**json.loads(to_error_json(exc, "发送消息")), "message_id": message_ids[0],
-                    "message_ids": message_ids, "chat_id": chat_id}
+            error = json.loads(to_error_json(exc, "发送消息"))
+            return {
+                **error, "message_id": message_ids[0], "message_ids": message_ids, "chat_id": chat_id,
+                "outcome": "partial", "part_outcome": error.get("outcome", "failed"),
+                "parts_completed": i, "parts_total": len(chunks), "confirmed_content": "".join(chunks[:i]),
+                **({"submitted_reply_to": reply_to} if reply_to and reply_to_mode != "off" else {}),
+            }
         mid = result.get("message_id", "")
         if mid:
             message_ids.append(mid)
@@ -96,6 +101,7 @@ async def send_text(
         "chat_id": chat_id,
         "chunks": len(chunks),
         "rendered_as": "post" if use_post else "text",
+        **({"submitted_reply_to": reply_to} if reply_to and reply_to_mode != "off" else {}),
     }
 
 

@@ -34,6 +34,7 @@ from agent.channel.schemas import (
     HealthStatus,
     MessageSegment,
     SendRequest,
+    SendResponse,
 )
 from agent.channel.tool_bridge import channel_tool
 from channels._shared.attachments import download
@@ -292,9 +293,10 @@ class SlackChannel(ServiceChannel[SlackConfig]):
     def plan(self, request: SendRequest) -> list[Part]:
         if self.is_known_group(request.channel.channel_id) != (request.channel.channel_type == ChannelType.GROUP):
             raise ValueError("Slack 目标和会话类型不一致")
-        return parts(request, self.text_limit, self.file_limit, mention=lambda uid: _mention(self._native_id(uid)))
+        return parts(request, self.text_limit, self.file_limit, markdown=True,
+                     mention=lambda uid: _mention(self._native_id(uid)))
 
-    async def post(self, request: SendRequest, part: Part) -> str:
+    async def post(self, request: SendRequest, part: Part) -> SendResponse:
         address = request.channel.channel_id
         room = await self._room(address)
         session = str(request.extra.get("session_id") or "")
@@ -311,7 +313,7 @@ class SlackChannel(ServiceChannel[SlackConfig]):
                 "chat.postMessage",
                 {"channel": room, "text": part.text, "unfurl_links": False, "unfurl_media": False, **dest},
             )
-            return str(body["ts"])
+            return SendResponse(success=True, message_id=str(body["ts"]), submitted_reply_to=root or None)
         grant = await self._api(
             "files.getUploadURLExternal", {"filename": part.file.name, "length": part.file.stat().st_size}
         )
@@ -331,7 +333,7 @@ class SlackChannel(ServiceChannel[SlackConfig]):
                 **dest,
             },
         )
-        return str(result["files"][0]["id"])
+        return SendResponse(success=True, message_id=str(result["files"][0]["id"]), submitted_reply_to=root or None)
 
     @channel_tool()
     async def edit_message(self, chat_id: str, message_id: str, text: str) -> str:

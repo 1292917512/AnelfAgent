@@ -52,5 +52,6 @@ async def test_reply_token_is_single_use_and_mentions_are_native(tmp_path):
         assert got.trigger_mind and got.channel.channel_id == room
         for _ in range(2):
             await ch.event(payload)
-            assert (await ch.forward_message(request("line", room, "text", reply="128"))).success
+            result = await ch.forward_message(request("line", room, "text", reply="128"))
+            assert result.success and result.methods == [calls[-1]] and result.submitted_reply_to == "128"
         assert calls == ["reply", "push"]

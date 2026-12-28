@@ -386,10 +386,6 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         context_token = str(message.get("context_token") or "").strip()
         if context_token:
             self._token_store.set(self._account_id, effective_chat_id, context_token)
-        self._spawn_background(
-            self._maybe_fetch_typing_ticket(effective_chat_id, context_token or None),
-            "weixin-typing-ticket",
-        )
 
         segments: List[MessageSegment] = []
         for item in item_list:
@@ -430,9 +426,7 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         return None
 
     async def _dispatch(self, message: AdapterMessage) -> None:
-        """分发入站消息；将触发思考时先亮 typing。"""
-        if message.trigger_mind and self._cfg("typing_indicator", True):
-            self._spawn_background(self.send_typing(message.channel.channel_id), "weixin-typing")
+        """将消息交给统一入口。"""
         await self.on_message(message)
 
     # ------------------------------------------------------------------
@@ -610,24 +604,13 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
     # Typing「正在输入」
     # ------------------------------------------------------------------
 
-    async def _maybe_fetch_typing_ticket(self, user_id: str, context_token: Optional[str]) -> None:
-        if not self._poll_session or not self._token:
-            return
-        if self._typing_cache.get(user_id):
-            return
-        try:
-            response = await ilink.get_config(
-                self._poll_session,
-                base_url=self._base_url,
-                token=self._token,
-                user_id=user_id,
-                context_token=context_token,
-            )
-            typing_ticket = str(response.get("typing_ticket") or "")
-            if typing_ticket:
-                self._typing_cache.set(user_id, typing_ticket)
-        except Exception as exc:
-            log(f"微信: getConfig 失败 user={user_id[:8]}: {exc}", "DEBUG", tag="通道")
+    typing_interval = 0.0
+
+    async def set_typing(self, chat_id: str, session_id: str, *, active: bool) -> None:
+        if active:
+            await self.send_typing(chat_id)
+        else:
+            await self.stop_typing(chat_id)
 
     async def _ensure_typing_ticket(self, chat_id: str) -> Optional[str]:
         """返回有效 typing ticket，过期时通过 getConfig 刷新。
@@ -709,7 +692,6 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
                     if not (seg.content or "").strip():
                         failures.append("文本段内容为空")
                         continue
-                    await self.stop_typing(chat_id)
                     async for client_id in self._send_text_chunks(chat_id, seg.content):
                         message_ids.append(client_id)
                 elif seg.type in {
@@ -723,7 +705,6 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
                     if not path:
                         failures.append(f"{seg.type.value} 段缺少文件路径")
                         continue
-                    await self.stop_typing(chat_id)
                     async for client_id in self._send_media(
                         chat_id,
                         path,

@@ -290,17 +290,40 @@ _TASK_FIELDS = (
 )
 
 
+def _delivery_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """保留投递判定与核对凭据，不能把截断的 ID 作为新地址。"""
+    delivery = payload.get("delivery")
+    if not isinstance(delivery, str) or not delivery or len(delivery) > 2048:
+        return {}
+    fields: dict[str, Any] = {"delivery": delivery}
+    for key in ("tracking", "message_id", "requested_reply_to", "submitted_reply_to", "submitted_mention",
+                "parts_total", "parts_completed", "part_outcome", "confirmed_chars", "history_saved"):
+        value = payload.get(key)
+        if isinstance(value, (int, bool)) or isinstance(value, str) and len(value) <= 512:
+            fields[key] = value
+    for key in ("message_ids", "methods", "text_mentions"):
+        values = payload.get(key)
+        if isinstance(values, list):
+            fields[key] = [v for v in values[:8] if isinstance(v, int) or isinstance(v, str) and len(v) <= 256]
+    if isinstance(warning := payload.get("warning"), str):
+        fields["warning"] = warning[:240]
+    return fields
+
+
 def _receipt_summary(output: str, trimmed: str) -> str | None:
     """正文预算耗尽时保留诊断与任务状态。编号只保留完整值，不生成截短的查询句柄。"""
     payload = parse_tool_result_json(output)
     if not isinstance(payload, dict):
         return None
     error = extract_error_text(payload)
-    if not error and tool_result_status(payload) == "ok" and not ("task_id" in payload and "done" in payload):
+    delivery = _delivery_fields(payload)
+    if not error and not delivery and tool_result_status(payload) == "ok" and not ("task_id" in payload and "done" in payload):
         return None
     if not error and trimmed.startswith("{"):
         retained = parse_tool_result_json(trimmed)
-        if isinstance(retained, dict) and all(retained.get(k) == payload.get(k) for k in _TASK_FIELDS):
+        if (isinstance(retained, dict) and all(retained.get(k) == payload.get(k) for k in _TASK_FIELDS)
+                and all(retained.get(k) == v for k, v in delivery.items())
+                and all(retained.get(k) == payload.get(k) for k in ("success", "ok", "outcome"))):
             return None
     summary: dict[str, Any] = {
         key: value[:500] if isinstance(value, str) else value
@@ -308,6 +331,7 @@ def _receipt_summary(output: str, trimmed: str) -> str | None:
                     "background_may_continue", "ok", "success")
         if isinstance(value := payload.get(key), (str, bool))
     }
+    summary.update(delivery)
     if error and "error" not in summary:
         summary["error"] = error[:500]
     for key in _TASK_FIELDS:
@@ -395,7 +419,8 @@ def _truncate_json_output(tool_name: str, output: str, limit: int) -> Optional[s
 
     trimmed_obj = _trim_json_value(parsed)
     if isinstance(parsed, dict) and isinstance(trimmed_obj, dict):
-        for key in ("_end_reply", "success", "ok", "outcome", "delivery"):
+        trimmed_obj.update(_delivery_fields(parsed))
+        for key in ("_end_reply", "success", "ok", "outcome"):
             if key in parsed:
                 trimmed_obj[key] = parsed[key]
 
@@ -412,10 +437,11 @@ def _truncate_json_output(tool_name: str, output: str, limit: int) -> Optional[s
     }
     if isinstance(parsed, dict):
         for k in ("error", "cause", "hint", "retryable", "code", "diagnostic", "outcome", "background_may_continue",
-                  "success", "ok", "delivery", "group_id", "_end_reply",
+                  "success", "ok", "group_id", "_end_reply",
                   *_TASK_FIELDS, "truncated"):
             if k in parsed:
                 summary[k] = parsed[k][:500] if isinstance(parsed[k], str) else _trim_json_value(parsed[k])
+        summary.update(_delivery_fields(parsed))
         summary["keys"] = list(parsed.keys())[:20]
     elif isinstance(parsed, list):
         summary["type"] = "list"

@@ -29,6 +29,7 @@ async def send_text(
     reply_markup: Any = None,
     link_preview: bool = True,
     buttons: Optional[InlineKeyboard] = None,
+    fallback_text: str | None = None,
 ) -> int:
     """发送文本消息，返回 message_id。"""
     params: Dict[str, Any] = {
@@ -62,6 +63,7 @@ async def send_text(
             if is_html_parse_error(exc) and parse_mode:
                 log("HTML 解析失败，回退纯文本", "WARNING")
                 params.pop("parse_mode", None)
+                params["text"] = fallback_text if fallback_text is not None else text
                 msg = await bot.send_message(**params)
                 return msg.message_id
             raise

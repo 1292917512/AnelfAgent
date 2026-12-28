@@ -8,21 +8,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
-import re
-from typing import TYPE_CHECKING, Any, Dict, List
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from agent.channel.channel_types import _err, _ok
+from agent.channel.channel_types import _err
+from agent.channel.schemas import SegmentType
+from agent.channel.utils.formatter import normalize_at_mentions
+from channels._shared.messaging import Part, send_parts
 from channels._shared.text import split_text
-from core.log import log
 
 from .bridge.wcauto_bridge import protocol
-from .transport import WcautoRpcError
 
 if TYPE_CHECKING:
     from .adapter import WcautoChannel
-
-_AT_PATTERN = re.compile(r"\[at_uid:([^\]]+)\]")
 
 _MAX_OUTBOUND_BYTES = 100 * 1024 * 1024  # 出站文件上限（桥侧同样兜底）
 
@@ -47,54 +47,66 @@ class WcautoSender:
 
     async def send_text(self, chat_id: str, text: str, **kwargs: Any) -> str:
         """发送文本：长文本分块（换行边界），群内 [at_uid:] 转真 @。"""
-        channel_type = kwargs.get("channel_type", "private")
-        max_len = int(self._ch._cfg("text_chunk_length", 1500))
+        return await self._deliver(chat_id, text, group=kwargs.get("channel_type") == "group")
+
+    async def _deliver(
+        self, chat_id: str, text: str, *, group: bool = False, attachment: Part | None = None, data_b64: str = "",
+    ) -> str:
+        """桥只支持首段一次原生点名，其他名字就地转为可读文本。"""
         verify = bool(self._ch._cfg("send_verify", True))
-        if not text.strip():
-            return _err("发送内容为空")
-        chunks = split_text(text, max_len, max_chunks=5)
-        if not chunks:
-            return _err("发送内容为空")
+        self_names = set(self._ch._self_names()) if group else set()
+        members: list[str] = []
 
-        at_members, chunks = self._extract_ats(chunks, channel_type)
-        last_id = ""
-        for i, chunk in enumerate(chunks):
-            # 真 @ 只附加在首块（at_member 一次成形），其余块纯文本
-            if i == 0 and at_members:
-                data = await self._rpc(protocol.RPC_SEND_AT, {
-                    "chat": chat_id, "member": at_members[0],
-                    "text": chunk, "verify": verify})
-                for extra in at_members[1:]:
-                    log(f"wcauto: 多 @ 降级为纯文本: @{extra}", "DEBUG", tag="通道")
-            else:
-                data = await self._rpc(protocol.RPC_SEND_MSG, {
-                    "chat": chat_id, "text": chunk, "verify": verify})
-            if data is None:
-                return _err("发送失败" if i == 0 else f"第 {i + 1} 段发送失败（前 {i} 段已发）")
-            last_id = str((data.get("data") or {}).get("local_id") or "") if isinstance(data, dict) else ""
-            if i + 1 < len(chunks):
-                await asyncio.sleep(1.0)  # 分段间隔，避免撞桥侧拟人节流
-        return _ok({"chat_id": chat_id, "message_id": last_id})
-
-    def _extract_ats(self, chunks: List[str], channel_type: str) -> tuple:
-        """从首块提取 [at_uid:xxx]（仅群聊、非自己），返回 (成员名列表, 清洗后分块)。"""
-        if channel_type != "group" or not chunks:
-            return [], chunks
-        first = chunks[0]
-        members: List[str] = []
-        self_names = set(self._ch._self_names())
-
-        def _sub(m: re.Match) -> str:
-            uid = m.group(1).strip()
-            if uid and uid not in self_names and uid not in members:
+        def mention(uid: str) -> str:
+            uid = uid.strip()
+            if not uid or uid in self_names:
+                return ""
+            if uid not in members:
                 members.append(uid)
-            return ""
+            return "" if uid == members[0] else f"@{uid}"
 
-        cleaned = _AT_PATTERN.sub(_sub, first).strip()
-        chunks = ([cleaned] if cleaned else []) + chunks[1:]
-        if not chunks and members:
-            chunks = [" "]
-        return members, chunks
+        body = normalize_at_mentions(text, mention if group else None).strip()
+        plan = [attachment] if attachment else []
+        if body:
+            try:
+                plan.extend(Part(chunk) for chunk in split_text(body, int(self._ch._cfg("text_chunk_length", 1500))))
+            except ValueError as exc:
+                return _err(str(exc))
+        elif members:
+            plan.append(Part(" "))
+        if not plan:
+            return _err("发送内容为空")
+
+        async def post(part: Part) -> str | None:
+            first = part is plan[0]
+            if not first:
+                await asyncio.sleep(1.0)
+            params: dict[str, Any] = {"chat": chat_id, "verify": verify}
+            if part.file:
+                method = protocol.RPC_SEND_IMAGE if part.kind == SegmentType.IMAGE else protocol.RPC_SEND_FILE
+                params.update(filename=part.file.name, data_b64=data_b64)
+            elif first and members:
+                method = protocol.RPC_SEND_AT
+                params.update(member=members[0], text=part.text)
+            else:
+                method = protocol.RPC_SEND_MSG
+                params["text"] = part.text
+            data = await self._ch._transport.call_rpc(method, params)
+            if data is None:
+                raise ValueError("微信桥未确认发送")
+            detail = data.get("data", data) if isinstance(data, dict) else None
+            mid = detail.get("local_id") if isinstance(detail, dict) else None
+            return str(mid) if mid else None
+
+        receipt = await send_parts(plan, post)
+        result = receipt.model_dump(exclude_none=True)
+        if members and (receipt.success or receipt.parts_completed):
+            result["submitted_mention"] = members[0]
+            if len(members) > 1:
+                result["text_mentions"] = members[1:]
+            if receipt.confirmed_content:
+                result["confirmed_content"] = f"@{members[0]} {receipt.confirmed_content}"
+        return json.dumps({"chat_id": chat_id, **result}, ensure_ascii=False)
 
     # ------------------------------------------------------------------
     # 媒体
@@ -124,19 +136,8 @@ class WcautoSender:
             data_b64 = await asyncio.to_thread(_read_file_base64, resolved)
         except (OSError, ValueError) as exc:
             return _err(f"发送失败: {exc}")
-        method = protocol.RPC_SEND_IMAGE if image else protocol.RPC_SEND_FILE
-        data = await self._rpc(method, {
-            "chat": chat_id,
-            "filename": os.path.basename(resolved),
-            "data_b64": data_b64,
-            "verify": bool(self._ch._cfg("send_verify", True)),
-        })
-        if data is None:
-            return _err("发送图片失败" if image else "发送文件失败")
-        if caption.strip():
-            await asyncio.sleep(1.0)
-            await self.send_text(chat_id, caption.strip())
-        return _ok({"chat_id": chat_id})
+        attachment = Part("[图片]" if image else "[文件]", Path(resolved), SegmentType.IMAGE if image else SegmentType.FILE)
+        return await self._deliver(chat_id, caption, attachment=attachment, data_b64=data_b64)
 
     @staticmethod
     def _resolve_path(path: str) -> str:
@@ -156,15 +157,3 @@ class WcautoSender:
             if os.path.isfile(cand):
                 return os.path.abspath(cand)
         return ""
-
-    # ------------------------------------------------------------------
-    # RPC 通道
-    # ------------------------------------------------------------------
-
-    async def _rpc(self, method: str, params: Dict[str, Any]) -> Any:
-        """调桥 RPC；失败记日志返回 None（错误文案由桥透传进日志）。"""
-        try:
-            return await self._ch._transport.call_rpc(method, params)
-        except WcautoRpcError as exc:
-            log(f"wcauto: {method} 失败 -> {exc}", "WARNING", tag="通道")
-            return None

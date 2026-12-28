@@ -26,6 +26,10 @@ class WcautoRpcError(Exception):
     """桥 RPC 失败（业务错误透传 / 超时 / 断线）。"""
 
 
+class WcautoRpcUnconfirmed(WcautoRpcError, ConnectionError):
+    """提交后断线或超时，无法判定桥是否已执行。"""
+
+
 EventHandler = Callable[[Dict[str, Any]], Awaitable[None]]
 
 
@@ -213,7 +217,7 @@ class WcautoTransport:
             effective_timeout = timeout or float(self._ch._cfg("rpc_timeout", 90.0))
             resp = await asyncio.wait_for(fut, timeout=effective_timeout)
         except asyncio.TimeoutError:
-            raise WcautoRpcError(f"桥 RPC 超时（{method}）") from None
+            raise WcautoRpcUnconfirmed(f"桥 RPC 超时（{method}）") from None
         finally:
             self._pending.pop(req["id"], None)
         if not resp.get("ok"):
@@ -228,5 +232,5 @@ class WcautoTransport:
     def _fail_pending(self, reason: str) -> None:
         for fut in self._pending.values():
             if not fut.done():
-                fut.set_exception(WcautoRpcError(reason))
+                fut.set_exception(WcautoRpcUnconfirmed(reason))
         self._pending.clear()

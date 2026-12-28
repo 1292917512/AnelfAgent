@@ -15,8 +15,16 @@ from typing import Any
 from agent.channel.base import ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
 from agent.channel.channel_types import ChannelStatus
-from agent.channel.schemas import AdapterMessage, ChannelType, ChannelUser, HealthStatus, SegmentType, SendRequest
-from channels._shared.messaging import Part
+from agent.channel.schemas import (
+    AdapterMessage,
+    ChannelType,
+    ChannelUser,
+    HealthStatus,
+    SegmentType,
+    SendRequest,
+    SendResponse,
+)
+from channels._shared.messaging import Part, parts
 from channels._shared.service_channel import ServiceChannel
 from core.log import log
 
@@ -158,19 +166,15 @@ class WeComBotChannel(ServiceChannel[WeComBotConfig]):
         if not request.channel.channel_id.strip():
             raise ValueError("企业微信目标 userid 或 chatid 不能为空")
         result: list[Part] = []
-        for part in super().plan(request):
-            # 平台限制 UTF-8 字节数，分段边界不能切断码点。附件说明单独发在附件前。
-            data = part.text.encode()
-            while data:
-                chunk = data[: self.text_limit].decode(errors="ignore")
-                result.append(Part(chunk))
-                data = data[len(chunk.encode()) :]
+        for part in parts(request, self.text_limit, self.file_limit, markdown=True, measure=lambda s: len(s.encode())):
+            if part.text:
+                result.append(Part(part.text))
             if part.file:
                 media_type(part)
                 result.append(Part("", part.file, part.kind, part.mime))
         return result
 
-    async def post(self, request: SendRequest, part: Part) -> str | None:
+    async def post(self, request: SendRequest, part: Part) -> SendResponse:
         socket = self._socket
         if socket is None or not socket.online:
             raise ConnectionError("企业微信长连接未就绪")
@@ -194,7 +198,8 @@ class WeComBotChannel(ServiceChannel[WeComBotConfig]):
                 group = True
             ack = await socket.request("aibot_send_msg", {"chatid": room, "chat_type": 2 if group else 1, **body})
         mid = ack.get("msgid")
-        return mid if isinstance(mid, str) and mid else None
+        return SendResponse(success=True, message_id=mid if isinstance(mid, str) and mid else None,
+                            methods=["reply" if rid else "push"])
 
 
 CHANNEL_CLASS = WeComBotChannel

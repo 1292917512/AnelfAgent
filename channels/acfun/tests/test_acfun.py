@@ -203,11 +203,11 @@ class TestSplitText:
         assert len(chunks) > 1
         assert all(len(c) <= 200 for c in chunks[:-1])
 
-    def test_chunk_cap_truncates(self):
-        text = "x" * 10000
-        chunks = split_text(text, 1000)
-        assert len(chunks) == 5  # 分段上限（防长文拆成评论刷屏）
-        assert chunks[-1].endswith("...")
+    def test_chunk_cap_rejects_before_publishing(self):
+        text = "x" * 5200 + "会议改到5点"
+        assert "".join(split_text(text, 1000)) == text
+        with pytest.raises(ValueError, match="尚未发送"):
+            split_text(text, 1000, max_chunks=5)
 
 
 class TestSendChannelText:
@@ -221,6 +221,12 @@ class TestSendChannelText:
         result = json.loads(await send.send_channel_text(channel, "comment:2:12345", "收到！", reply_to="9001"))
         assert result["success"] is True
         assert channel.client.sent_comments == [("2", "12345", "收到！", "9001")]
+
+    async def test_overflow_does_not_publish_a_truncated_comment(self):
+        channel = _make_channel(FakeClient())
+        result = json.loads(await send.send_channel_text(channel, "comment:2:1", "字" * 5206))
+        assert not result["success"] and "6 段" in result["error"]
+        assert not channel.client.sent_comments
 
     async def test_comment_rejected_by_platform(self):
         client = FakeClient()
@@ -237,6 +243,28 @@ class TestSendChannelText:
     async def test_bad_target(self):
         result = json.loads(await send.send_channel_text(_make_channel(FakeClient()), "???", "hi"))
         assert result["success"] is False
+
+    async def test_reserve_before_io_and_keep_cooldown_after_partial(self):
+        import asyncio
+
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def post(_fn, uid, text):
+            entered.set()
+            await resume.wait()
+            return text == "前段"
+
+        client = SimpleNamespace(is_logined=True, run=post, push_live_danmaku=object())
+        last = {}
+        first = asyncio.create_task(send.send_live_danmaku_gated(client, 5, last, "42", ["前段", "后段"]))
+        await asyncio.wait_for(entered.wait(), 1)
+        overlap = await send.send_live_danmaku_gated(client, 5, last, "42", ["重复"])
+        resume.set()
+        partial = json.loads(await first)
+        assert not json.loads(overlap)["success"]
+        assert partial["outcome"] == "partial" and partial["confirmed_content"] == "前段"
+        assert not json.loads(await send.send_live_danmaku_gated(client, 5, last, "42", ["重试"]))["success"]
 
     async def test_live_danmaku_and_cooldown(self):
         channel = _make_channel(FakeClient())

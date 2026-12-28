@@ -145,3 +145,46 @@ async def test_media_methods_preserve_native_field_topic_and_reply(bot_channel: 
         params = send.await_args.kwargs
         assert params[native] == "file-id" and params["caption"] == "caption"
         assert params["message_thread_id"] == 8 and params["reply_to_message_id"] == 11
+
+
+async def test_typing_tracks_reply_and_topic_not_submission(bot_channel, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.channel.channel_types import ChannelStatus
+    from agent.channel.feedback import reply_feedback
+    from agent.messages import build_entity_scope
+
+    channel, bot = bot_channel
+    channel._status = ChannelStatus.RUNNING
+    scope = build_entity_scope("group", "telegram", "-123", "topic:8")
+    monkeypatch.setattr("agent.channel.manager.get_channel_manager", lambda: SimpleNamespace(get=lambda _: channel))
+    bot.send_message.return_value.message_id = 42
+    for enabled in (False, True):
+        channel._config = TelegramConfig(typing_indicator=enabled)
+        async with reply_feedback(scope, has_input=True):
+            await asyncio.sleep(0)
+            assert bot.send_chat_action.await_count == int(enabled)
+            await channel.send_text("-123", "hi", session_id="topic:8")
+        assert bot.send_chat_action.await_count == int(enabled)
+    bot.send_chat_action.assert_awaited_once_with(chat_id="-123", action="typing", message_thread_id=8)
+    assert not any(t.get_name() == "telegram-typing" for t in asyncio.all_tasks())
+
+
+async def test_reply_mode_and_raw_text_fallback(bot_channel) -> None:
+    channel, bot = bot_channel
+    for mode, raw, submitted in (("off", "4", None), ("first", "abc", None), ("all", "4", "4")):
+        channel._config = TelegramConfig(reply_to_mode=mode)
+        bot.send_message.side_effect = [BadRequest("Can't parse entities"), SimpleNamespace(message_id=7)]
+        result = json.loads(await channel.send_text("42", "**3 < 4**", reply_to=raw))
+        assert result.get("submitted_reply_to") == submitted
+        assert bool(result.get("warning")) == (submitted is None)
+        assert bot.send_message.await_args.kwargs["text"] == "**3 < 4**"
+        assert "parse_mode" not in bot.send_message.await_args.kwargs
+
+
+def test_html_protects_mentions_and_code() -> None:
+    from channels.telegram.format import markdown_to_telegram_html
+    from core.tags import tag_label
+
+    mention = tag_label("at_uid", "123")
+    text = markdown_to_telegram_html(f"{mention} 与 `{mention}`\n```py\nif a < b: a = '**原文**'\n```")
+    assert text.count('href="tg://user?id=123"') == 1 and f"<code>{mention}</code>" in text
+    assert "&lt; b" in text and "**原文**" in text and "<b>原文</b>" not in text

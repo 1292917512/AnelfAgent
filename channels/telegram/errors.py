@@ -31,6 +31,14 @@ def _failed_before_send(exc: BaseException) -> bool:
     return False
 
 
+def unconfirmed_send(exc: BaseException) -> bool:
+    """请求可能已写入平台的连接异常不能视作明确拒绝。"""
+    from telegram.error import BadRequest, NetworkError
+
+    return (isinstance(exc, (NetworkError, TimeoutError, ConnectionError))
+            and not isinstance(exc, BadRequest) and not _failed_before_send(exc))
+
+
 def is_rate_limited(exc: BaseException) -> bool:
     """检测 Telegram 429 Flood 错误。"""
     try:

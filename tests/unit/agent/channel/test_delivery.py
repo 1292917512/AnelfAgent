@@ -147,3 +147,54 @@ def test_result_budget_preserves_delivery_tags(limit: int):
     compacted = json.loads(result)
     assert compacted["success"] is True
     assert compacted["delivery"] == payload["delivery"]
+
+
+async def test_typing_cleanup_on_cancellation(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agent.channel.channel_types import ChannelStatus
+    from agent.channel.feedback import reply_feedback
+    from agent.messages import build_entity_scope
+
+    channel = SimpleNamespace(status=ChannelStatus.RUNNING, config=SimpleNamespace(typing_indicator=True),
+                              typing_interval=0, set_typing=AsyncMock())
+    monkeypatch.setattr("agent.channel.manager.get_channel_manager", lambda: SimpleNamespace(get=lambda _: channel))
+    with pytest.raises(asyncio.CancelledError):
+        async with reply_feedback(build_entity_scope("user", "weixin", "u"), has_input=True):
+            await asyncio.sleep(0)
+            raise asyncio.CancelledError()
+    assert [c.kwargs["active"] for c in channel.set_typing.await_args_list] == [True, False]
+
+
+def test_platform_splits_preserve_boundaries_and_actual_limits():
+    from agent.channel.utils.formatter import chunk_text
+
+    for value in ("👩‍💻", "🇨🇳", "e\u0301", "<@U12345>", '<at user_id="ou_a">小安</at>'):
+        original = "x" * 31 + value + " 之后\n"
+        assert chunk_text(original, 32) == ["x" * 31, value + " 之后\n"]
+    code = "甲 < 乙\n" * 30
+    parts = chunk_text("```py\n" + code + "```", 48, markdown=True, measure=lambda s: len(s.encode()))
+    assert all(len(c.encode()) <= 48 and c.startswith("```py\n") and c.endswith("```") for c in parts)
+    assert "".join(c[6:-3] for c in parts) == code
+    with pytest.raises(ValueError):
+        chunk_text("👩‍💻", 2)
+
+
+@pytest.mark.parametrize("state", ["accepted", "sent", "unknown"])
+def test_exhausted_turn_keeps_real_delivery_controls(state):
+    from agent.channel.delivery import accepted_delivery_scope, confirmed_delivery_scope
+    from agent.messages import build_entity_scope
+    from agent.mind.execution.result_pipeline import _receipt_summary
+
+    scope = build_entity_scope("user", "twilio_sms", "42")
+    original = json.dumps({
+        "content": "x" * 20000, "success": state == "sent", "message_id": "native",
+        "tracking": state == "accepted", "outcome": "pending" if state == "accepted" else state,
+        "delivery": delivery_tags("channel", state, scope),
+    })
+    for compact in (_truncate_json_output("send_message", original, 200), _receipt_summary(original, "预算已耗尽")):
+        parsed = json.loads(compact)
+        assert parsed["message_id"] == "native" and len(compact) < 700
+        assert accepted_delivery_scope(parsed) == (scope if state == "accepted" else "")
+        assert confirmed_delivery_scope(parsed) == (scope if state == "sent" else "")

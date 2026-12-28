@@ -6,6 +6,8 @@ import json
 import re
 from typing import List, Sequence
 
+from agent.channel.utils.formatter import chunk_text as split
+
 from .types import FeishuMention, PostContentResult
 
 # ------------------------------------------------------------------
@@ -203,22 +205,8 @@ FEISHU_TEXT_LIMIT = 4000
 
 
 def chunk_text(text: str, limit: int = FEISHU_TEXT_LIMIT) -> List[str]:
-    """将长文本按限制分块，尽量在换行处断开。"""
-    if len(text) <= limit:
-        return [text]
-
-    chunks: List[str] = []
-    while text:
-        if len(text) <= limit:
-            chunks.append(text)
-            break
-        # 优先在换行处断开
-        cut = text.rfind("\n", 0, limit)
-        if cut <= 0:
-            cut = limit
-        chunks.append(text[:cut])
-        text = text[cut:].lstrip("\n")
-    return chunks
+    """分段时完整保留原生点名和字素。"""
+    return split(text, limit, markdown=True)
 
 
 # ------------------------------------------------------------------

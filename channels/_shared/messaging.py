@@ -10,7 +10,7 @@ import httpx
 
 from agent.channel.delivery import confirms_send, native_message_ids
 from agent.channel.schemas import SegmentType, SendRequest, SendResponse
-from agent.channel.utils.formatter import normalize_at_mentions
+from agent.channel.utils.formatter import chunk_text, normalize_at_mentions
 from agent.channel.utils.media import MAX_OUTBOUND_FILE_BYTES, resolve_local_file_path
 
 
@@ -26,7 +26,8 @@ _FILE_TYPES = {SegmentType.IMAGE, SegmentType.AUDIO, SegmentType.VOICE, SegmentT
 
 
 def parts(
-    request: SendRequest, text_limit: int, file_limit: int = 0, *, mention: Callable[[str], str] | None = None
+    request: SendRequest, text_limit: int, file_limit: int = 0, *, mention: Callable[[str], str] | None = None,
+    markdown: bool = False, measure: Callable[[str], int] = len,
 ) -> list[Part]:
     """按请求顺序预检所有段，保留换行，说明文字首段附在文件上。"""
     result: list[Part] = []
@@ -49,7 +50,7 @@ def parts(
             raise ValueError("消息正文为空")
         if segment.type != SegmentType.AT:
             text = normalize_at_mentions(text, mention)
-        chunks = [text[i : i + text_limit] for i in range(0, len(text), text_limit)] or [""]
+        chunks = chunk_text(text, text_limit, markdown=markdown, measure=measure)
         result.append(Part(chunks[0], path, segment.type, segment.mime_type))
         result.extend(Part(chunk) for chunk in chunks[1:])
     if not result:

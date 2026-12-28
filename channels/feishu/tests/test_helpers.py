@@ -99,7 +99,7 @@ class TestChunkText:
     def test_splits_at_newline(self) -> None:
         text = "aaaa\nbbbb\ncccc"
         chunks = chunk_text(text, 9)
-        assert chunks == ["aaaa", "bbbb\ncccc"]
+        assert chunks == ["aaaa\n", "bbbb\ncccc"]
 
     def test_hard_cut_without_newline(self) -> None:
         chunks = chunk_text("a" * 25, 10)

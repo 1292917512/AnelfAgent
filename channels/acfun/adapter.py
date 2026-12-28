@@ -94,7 +94,7 @@ class AcfunChannel(AcfunToolsMixin, LiveHotReloadMixin, BaseChannel[AcfunConfig]
         self.client = AcfunClient()
         self.poller = NotificationPoller(self)
         self.live_manager = LiveSessionManager(self)
-        self.live_danmaku_last_sent: Dict[str, float] = {}
+        self.live_danmaku_last_sent: Dict[str, float | None] = {}
         self._self_info: Optional[ChannelUser] = None
         self._self_info_at: float = 0.0
         self._last_probe_at: float = 0.0

@@ -167,6 +167,12 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
     # 频道列表展示排序权重（越小越靠前，默认 100），频道自声明
     display_order: int = 100
 
+    # None 表示无输入状态能力，0 表示仅需开始和结束，正数为刷新间隔（秒）。
+    typing_interval: ClassVar[float | None] = None
+
+    async def set_typing(self, chat_id: str, session_id: str, *, active: bool) -> None:
+        """可选的输入状态接口，由回复生命周期调用。"""
+
     @property
     def reply_policy(self) -> ReplyPolicy:
         """本频道的回复路由与操作规则。"""

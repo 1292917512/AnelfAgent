@@ -68,7 +68,7 @@ class AcfunToolsMixin:
 
     client: "AcfunClient"
     live_manager: "LiveSessionManager"
-    live_danmaku_last_sent: Dict[str, float]
+    live_danmaku_last_sent: Dict[str, float | None]
     config: Any  # AcfunConfig
     persist_live_config: Any  # AcfunChannel.persist_live_config
 

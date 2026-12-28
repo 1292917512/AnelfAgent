@@ -119,8 +119,11 @@ class LiveHotReloadMixin:
         return target_id.startswith(("comment:", "live:"))
 
 
-def danmaku_cooldown_error(last_sent: Dict[str, float], room: str, cooldown_seconds: int) -> Optional[str]:
+def danmaku_cooldown_error(last_sent: Dict[str, float | None], room: str, cooldown_seconds: int) -> Optional[str]:
     """冷却门控：冷却中返回错误文案，可发送返回 None（last_sent 由调用方发送成功后更新）。"""
-    if cooldown_seconds and time.time() - last_sent.get(room, 0.0) < cooldown_seconds:
+    previous = last_sent.get(room, 0.0)
+    if previous is None:
+        return f"直播间 {room} 弹幕正在发送，请等待本次结果"
+    if cooldown_seconds and time.time() - previous < cooldown_seconds:
         return f"直播间 {room} 弹幕冷却中（{cooldown_seconds}s 内已发送），请稍后再发"
     return None

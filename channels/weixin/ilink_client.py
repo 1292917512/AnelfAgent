@@ -24,6 +24,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
+from agent.channel.utils.formatter import chunk_text
 from core.config import ConfigManager
 from core.network import async_network_client
 
@@ -807,36 +808,14 @@ def _should_split_short_chat_block_for_weixin(block: str) -> bool:
 
 
 def truncate_message(content: str, max_length: int) -> List[str]:
-    """把超长单块截断为多段（保留代码栅栏，追加 (n/m) 指示）。
-
-    优先在换行处断开；代码块被截断时在段尾闭合栅栏、下一段重新打开。
-    """
+    """保留代码块与字素边界，分段序号计入平台长度限制。"""
     if len(content) <= max_length:
         return [content]
-
-    parts: List[str] = []
-    remaining = content
-    fence_marker = ""
-    while remaining:
-        if len(remaining) <= max_length:
-            parts.append(remaining)
-            break
-        cut = remaining.rfind("\n", 0, max_length)
-        if cut < max_length // 2:
-            cut = max_length
-        head, remaining = remaining[:cut], remaining[cut:].lstrip("\n")
-        # 代码栅栏配对处理
-        if head.count("```") % 2 == 1:
-            head = f"{head}\n```"
-            fence_open = re.search(r"```[^\n`]*", head)
-            fence_marker = fence_open.group(0) if fence_open else "```"
-            remaining = f"{fence_marker}\n{remaining}"
-        parts.append(head)
-
-    total = len(parts)
-    if total > 1:
-        parts = [f"{p}\n({i + 1}/{total})" for i, p in enumerate(parts)]
-    return parts
+    label_size = 4 + 2 * len(str(len(content)))
+    if max_length <= label_size:
+        return chunk_text(content, max_length, markdown=True)
+    parts = chunk_text(content, max_length - label_size, markdown=True)
+    return [f"{part}\n({i}/{len(parts)})" for i, part in enumerate(parts, 1)]
 
 
 def _pack_markdown_blocks_for_weixin(content: str, max_length: int) -> List[str]:

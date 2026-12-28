@@ -32,9 +32,9 @@ from core.log import log
 from . import send as tg_send
 from .config import TelegramConfig
 from .delivery import deliver_reply
+from .errors import unconfirmed_send
 from .helpers import build_thread_params, outbound_thread
 from .runtime import TelegramRuntime
-from .types import DeliveryResult
 
 if TYPE_CHECKING:
     from telegram import Bot, ChatFullInfo
@@ -121,6 +121,14 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             info.update(online=False, detail=runtime.error or "未连接")
         return info
 
+    typing_interval = 4.0
+
+    async def set_typing(self, chat_id: str, session_id: str, *, active: bool) -> None:
+        """Telegram 以停止刷新结束输入状态，发出消息时由客户端立即清除。"""
+        if active:
+            thread = outbound_thread({"session_id": session_id})
+            await self._runtime.call(lambda bot: tg_send.send_chat_action(bot, chat_id, "typing", thread=thread))
+
     async def start(self) -> None:
         await self._runtime.start()
 
@@ -146,9 +154,8 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
         link_preview = bool(self.config.link_preview)
 
         try:
-            async def deliver(bot: Bot) -> DeliveryResult:
+            async def deliver(bot: Bot) -> SendResponse:
                 thread = outbound_thread(kwargs)
-                await tg_send.send_chat_action(bot, chat_id, "typing", thread=thread)
                 return await deliver_reply(
                     bot, chat_id, text,
                     reply_to=reply_to, thread=thread, buttons=kwargs.get("buttons"),
@@ -159,9 +166,13 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
                 )
 
             result = await self._runtime.call(deliver)
+            data = result.model_dump(exclude_none=True)
+            data.update(chat_id=chat_id, message_ids=[int(mid) for mid in result.message_ids])
             if result.error:
-                return _err(result.error, {"message_ids": result.message_ids})
-            return _ok({"message_ids": result.message_ids, "chat_id": chat_id})
+                return _err(result.error, data)
+            if reply_to and not result.submitted_reply_to:
+                data["warning"] = "引用已关闭，按普通消息发送" if reply_to_mode == "off" else "引用 ID 无效，按普通消息发送"
+            return _ok(data)
         except Exception as exc:
             log(f"Telegram send_text 失败: {exc}", "ERROR")
             return _err(_fmt_exc(exc))
@@ -180,7 +191,7 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             )
             return _ok({"message_id": message_id, "chat_id": chat_id})
         except Exception as exc:
-            return _err(_fmt_exc(exc))
+            return _err(_fmt_exc(exc), {"outcome": "unknown"} if unconfirmed_send(exc) else None)
 
     async def send_photo(self, chat_id: str, photo: str, caption: str = "", **kwargs: Any) -> str:
         """通过 Telegram 发送图片。"""

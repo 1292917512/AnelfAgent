@@ -6,18 +6,19 @@
 from __future__ import annotations
 
 import asyncio
+import mimetypes
+from pathlib import Path
 from typing import Any, List, Optional, Union
 
+from agent.channel.schemas import SendResponse
+from agent.channel.utils.formatter import chunk_text
+from channels._shared.messaging import Part, UnconfirmedDelivery, send_parts
+
 from . import send as tg_send
-from .format import chunk_html_text, markdown_to_telegram_html
+from .errors import unconfirmed_send
+from .format import markdown_to_telegram_html
 from .helpers import build_inline_keyboard, split_caption
-from .types import DeliveryResult, InlineKeyboard, ThreadSpec
-
-
-def _read_file_bytes(file_path: str) -> bytes:
-    """读取文件全部字节（同步实现，供 to_thread 调用）。"""
-    with open(file_path, "rb") as f:
-        return f.read()
+from .types import InlineKeyboard, ThreadSpec
 
 
 async def deliver_reply(
@@ -33,7 +34,7 @@ async def deliver_reply(
     buttons: Optional[InlineKeyboard] = None,
     text_limit: int = 4096,
     link_preview: bool = True,
-) -> DeliveryResult:
+) -> SendResponse:
     """统一的消息发送入口。
 
     Args:
@@ -49,98 +50,52 @@ async def deliver_reply(
         text_limit: 单条消息字符限制
         link_preview: 链接预览
     """
-    result = DeliveryResult()
-    has_replied = False
-
     reply_to_id = _resolve_reply_id(reply_to) if reply_to_mode != "off" else None
     reply_markup = build_inline_keyboard(buttons)
+    plan: list[Part] = []
+    if media_files:
+        caption, follow_up = split_caption(content)
+        plan.append(Part(caption, Path(media_files[0])))
+        if follow_up:
+            plan.extend(Part(c) for c in chunk_text(follow_up, text_limit, markdown=parse_mode == "html"))
+        plan.extend(Part("", Path(path)) for path in media_files[1:])
+    elif content.strip():
+        plan.extend(Part(c) for c in chunk_text(content, text_limit, markdown=parse_mode == "html"))
 
-    # 纯文本（无媒体）
-    if not media_files:
-        chunks = chunk_html_text(content, text_limit)
-        for i, chunk in enumerate(chunks):
-            r2id = reply_to_id if (reply_to_mode == "all" or not has_replied) else None
-            text = chunk["html"] if parse_mode == "html" else chunk["text"]
-            pm = "HTML" if parse_mode == "html" else None
-            first_chunk_markup = reply_markup if i == 0 else None
+    async def post(part: Part) -> SendResponse:
+        first = part is plan[0]
+        anchor = reply_to_id if first or reply_to_mode == "all" else None
+        markup = reply_markup if first else None
+        html = parse_mode == "html" and bool(part.text)
+        text = markdown_to_telegram_html(part.text) if html else part.text
+        pm = "HTML" if html else None
+        try:
+            if part.file:
+                mime = mimetypes.guess_type(part.file.name)[0] or "application/octet-stream"
+                sender, options = _resolve_media_sender(mime)
+                data = await asyncio.to_thread(part.file.read_bytes)
+                mid = await sender(bot, chat_id, data, caption=text or None, parse_mode=pm,
+                                   reply_to_message_id=anchor, thread=thread, **options,
+                                   **({"reply_markup": markup} if markup else {}))
+            else:
+                mid = await tg_send.send_text(bot, chat_id, text, parse_mode=pm, fallback_text=part.text,
+                                              reply_to_message_id=anchor, thread=thread, reply_markup=markup,
+                                              link_preview=link_preview)
+        except Exception as exc:
+            if unconfirmed_send(exc):
+                raise UnconfirmedDelivery(str(exc) or "Telegram 未返回发送结果") from exc
+            raise
+        return SendResponse(success=True, message_id=str(mid), submitted_reply_to=str(anchor) if anchor else None)
 
-            try:
-                msg_id = await tg_send.send_text(
-                    bot, chat_id, text,
-                    parse_mode=pm,
-                    reply_to_message_id=r2id,
-                    thread=thread,
-                    reply_markup=first_chunk_markup,
-                    link_preview=link_preview,
-                )
-            except Exception as exc:
-                if not result.message_ids:
-                    raise
-                result.error = str(exc) or type(exc).__name__
-                return result
-            result.message_ids.append(msg_id)
-            result.delivered = True
-            if r2id and not has_replied:
-                has_replied = True
-        return result
-
-    # 媒体 + 可选 caption
-    import mimetypes
-    first_media = True
-    for file_path in media_files:
-        mime, _ = mimetypes.guess_type(file_path)
-        mime = mime or "application/octet-stream"
-
-        caption_text, follow_up = split_caption(content if first_media else "", 1024)
-        html_caption = markdown_to_telegram_html(caption_text) if caption_text and parse_mode == "html" else caption_text
-
-        r2id = reply_to_id if (reply_to_mode == "all" or not has_replied) else None
-        pm = "HTML" if parse_mode == "html" and html_caption else None
-        first_media_markup = reply_markup if first_media else None
-
-        # 大文件读取为阻塞 I/O，移入线程避免卡住事件循环
-        file_data = await asyncio.to_thread(_read_file_bytes, file_path)
-
-        send_fn, send_kwargs = _resolve_media_sender(mime)
-        msg_id = await send_fn(
-            bot, chat_id, file_data,
-            caption=html_caption or None,
-            parse_mode=pm,
-            reply_to_message_id=r2id,
-            thread=thread,
-            **({} if first_media_markup is None else {"reply_markup": first_media_markup}),
-            **send_kwargs,
-        )
-        result.message_ids.append(msg_id)
-        result.delivered = True
-
-        if r2id and not has_replied:
-            has_replied = True
-
-        if follow_up and first_media:
-            follow_chunks = chunk_html_text(follow_up, text_limit)
-            for chunk in follow_chunks:
-                text = chunk["html"] if parse_mode == "html" else chunk["text"]
-                pm2 = "HTML" if parse_mode == "html" else None
-                mid = await tg_send.send_text(
-                    bot, chat_id, text,
-                    parse_mode=pm2,
-                    reply_to_message_id=r2id,
-                    thread=thread,
-                    link_preview=link_preview,
-                )
-                result.message_ids.append(mid)
-
-        first_media = False
-
-    return result
+    return await send_parts(plan, post)
 
 
 def _resolve_reply_id(reply_to: Optional[str]) -> Optional[int]:
     if not reply_to:
         return None
     try:
-        return int(reply_to)
+        message_id = int(reply_to)
+        return message_id if message_id > 0 else None
     except (ValueError, TypeError):
         return None
 

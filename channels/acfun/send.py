@@ -8,12 +8,15 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
-from agent.channel.channel_types import _err, _ok
+from agent.channel.channel_types import _err
+from agent.channel.schemas import SendResponse
 from channels._shared.live import danmaku_cooldown_error
+from channels._shared.messaging import Part, send_parts
 from channels._shared.text import split_text
 
 if TYPE_CHECKING:
@@ -70,39 +73,43 @@ async def send_channel_text(
     if kind == "user":
         return _err("AcFun 私信出站暂不支持（acfunsdk 未实现），请改用评论回复（comment: 目标）")
 
-    chunks = split_text(text, channel.config.message_max_length)
+    try:
+        chunks = split_text(text, channel.config.message_max_length, max_chunks=5)
+    except ValueError as exc:
+        return _err(str(exc))
 
     if kind == "comment":
         comment_match = _COMMENT_RE.match(rest)
         if not comment_match:
             return _err(f"评论目标格式应为 comment:{{rtype}}:{{rid}}，收到: {chat_id!r}")
         rtype, rid = comment_match.group(1), comment_match.group(2)
-        for index, chunk in enumerate(chunks):
-            try:
-                ok = await client.run(
-                    client.send_comment, rtype, rid, chunk, reply_to if index == 0 else None,
-                )
-            except Exception as exc:
-                return _err(f"评论发送失败（第 {index + 1}/{len(chunks)} 段）: {exc}")
-            if not ok:
-                return _err(f"评论发送被拒（第 {index + 1}/{len(chunks)} 段，可能触发平台风控或内容违规）")
-        return _ok({"chat_id": chat_id, "chunks": len(chunks)})
+        anchor = reply_to
+
+        async def post(part: Part) -> SendResponse:
+            nonlocal anchor
+            if not await client.run(client.send_comment, rtype, rid, part.text, anchor):
+                raise ValueError("评论发送被拒（可能触发平台风控或内容违规）")
+            submitted, anchor = anchor, None
+            return SendResponse(success=True, submitted_reply_to=submitted)
+
+        receipt = await send_parts([Part(chunk) for chunk in chunks], post)
+        return json.dumps({"chat_id": chat_id, "chunks": len(chunks), **receipt.model_dump(exclude_none=True)},
+                          ensure_ascii=False)
 
     # live：直播间弹幕，同房间冷却防刷屏
     uid = rest
     cooldown = max(int(channel.config.live_danmaku_cooldown_seconds), 0)
-    result = await send_live_danmaku_gated(
+    return await send_live_danmaku_gated(
         channel.client, cooldown, channel.live_danmaku_last_sent, uid, chunks,
     )
-    return result
 
 
 async def send_live_danmaku_gated(
     client: "AcfunClient",
     cooldown_seconds: int,
-    last_sent: Dict[str, float],
+    last_sent: Dict[str, float | None],
     uid: str,
-    chunks: list,
+    chunks: list[str],
 ) -> str:
     """直播间弹幕发送（冷却门控）：供频道 send_text 路径与 send_live_danmaku 工具共用。"""
     if not client.is_logined:
@@ -110,12 +117,22 @@ async def send_live_danmaku_gated(
     cooldown_err = danmaku_cooldown_error(last_sent, uid, cooldown_seconds)
     if cooldown_err:
         return _err(cooldown_err)
+    if not chunks or any(not chunk.strip() for chunk in chunks):
+        return _err("弹幕内容为空")
+
+    async def post(part: Part) -> None:
+        if not await client.run(client.push_live_danmaku, uid, part.text):
+            raise ValueError("直播弹幕发送被拒（主播未开播或平台限制）")
+
+    # 检查与占用之间没有 await。已发前段或不明结果仍保留冷却，明确整批被拒才释放。
+    last_sent[uid] = None
+    receipt: SendResponse | None = None
     try:
-        for chunk in chunks:
-            ok = await client.run(client.push_live_danmaku, uid, chunk)
-            if not ok:
-                return _err("直播弹幕发送被拒（主播未开播或平台限制）")
-        last_sent[uid] = time.time()
-    except Exception as exc:
-        return _err(f"直播弹幕发送失败: {exc}")
-    return _ok({"chat_id": f"live:{uid}", "chunks": len(chunks)})
+        receipt = await send_parts([Part(chunk) for chunk in chunks], post)
+    finally:
+        if receipt is not None and receipt.outcome == "failed":
+            last_sent.pop(uid, None)
+        else:
+            last_sent[uid] = time.time()
+    return json.dumps({"chat_id": f"live:{uid}", "chunks": len(chunks), **receipt.model_dump(exclude_none=True)},
+                      ensure_ascii=False)

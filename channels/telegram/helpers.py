@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, Optional
 
+from agent.channel.utils.formatter import chunk_text
+
 from .types import InlineKeyboard, ThreadSpec
 
 GENERAL_TOPIC_ID = 1
@@ -96,10 +98,8 @@ def split_caption(text: str, limit: int = 1024) -> tuple[str, str]:
     """将文本分为 caption（<=limit）和后续文本。"""
     if not text or len(text) <= limit:
         return text, ""
-    cut = text.rfind("\n", 0, limit)
-    if cut <= 0:
-        cut = limit
-    return text[:cut], text[cut:].lstrip("\n")
+    first = chunk_text(text, limit)[0]
+    return first, text[len(first):]
 
 
 def _mention_pattern(bot_username: str) -> re.Pattern[str]:

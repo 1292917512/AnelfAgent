@@ -47,15 +47,6 @@ class MediaResult:
 
 
 @dataclass
-class DeliveryResult:
-    """消息发送结果。"""
-
-    delivered: bool = False
-    error: str = ""
-    message_ids: List[int] = field(default_factory=list)
-
-
-@dataclass
 class TelegramMessageContext:
     """解析后的 Telegram 入站消息上下文。"""
 

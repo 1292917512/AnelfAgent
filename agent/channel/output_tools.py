@@ -411,7 +411,9 @@ async def execute_send_action(
                 if media is not None or not saved:
                     parsed["history_saved"] = saved
                 if not saved:
-                    parsed["warning"] = "频道已确认送达，聊天历史未保存，不要重复发送。"
+                    parsed["warning"] = " ".join(filter(None, (
+                        parsed.get("warning"), "频道已确认送达，聊天历史未保存，不要重复发送。",
+                    )))
             if speak_on_call:
                 spoken = await _speak_if_on_call(target_scope, record_content, voice_cid)
                 if spoken:

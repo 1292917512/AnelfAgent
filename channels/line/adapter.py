@@ -20,12 +20,12 @@ from PIL import Image, ImageOps
 
 from agent.channel.base import ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
-from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SegmentType, SendRequest
+from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SegmentType, SendRequest, SendResponse
 from channels._shared.attachments import download
 from channels._shared.callbacks import active, signed_json
 from channels._shared.hosted_media import mount_media, publish
 from channels._shared.incoming import incoming
-from channels._shared.messaging import Part
+from channels._shared.messaging import Part, UnconfirmedDelivery
 from channels._shared.service_channel import ServiceChannel, body_bytes
 from core.http_endpoints import self_authenticated
 from core.log import log
@@ -174,7 +174,7 @@ class LineChannel(ServiceChannel[LineConfig]):
                 result.append(part)
         return result
 
-    async def post(self, request: SendRequest, part: Part) -> str:
+    async def post(self, request: SendRequest, part: Part) -> SendResponse:
         room = request.channel.channel_id
         if not _ID.fullmatch(room):
             raise ValueError("无效的 LINE 收件人")
@@ -201,7 +201,14 @@ class LineChannel(ServiceChannel[LineConfig]):
             json={**address, "messages": msgs, "notificationDisabled": request.silent},
         )
         result.raise_for_status()
-        return str(result.json()["sentMessages"][0]["id"])
+        try:
+            ids = [str(m["id"]) for m in result.json()["sentMessages"] if m.get("id")]
+            if not ids:
+                raise ValueError("empty id")
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise UnconfirmedDelivery("LINE 未返回有效消息凭据") from exc
+        return SendResponse(success=True, message_id=ids[0], message_ids=ids, methods=[path],
+                            submitted_reply_to=request.reply_to if "quoteToken" in msgs[0] else None)
 
 
 def build_router() -> APIRouter:

@@ -147,3 +147,22 @@ class TestMedia:
         sender, _ = _sender(transport=_FakeTransport(fail_methods={"send_image"}))
         result = _ok_of(await sender.send_photo("wxid_a", str(img)))
         assert result["success"] is False
+
+
+async def test_extra_mentions_are_readable() -> None:
+    from core.tags import tag_label
+
+    sender, channel = _sender()
+    text = f"{tag_label('at_uid', '王')} {tag_label('at_uid', '李')} 明天见"
+    result = _ok_of(await sender.send_text("group", text, channel_type="group"))
+    assert result["submitted_mention"] == "王" and result["text_mentions"] == ["李"]
+    assert channel._transport.calls[0][1]["text"] == "@李 明天见"
+
+
+async def test_missing_caption_reports_delivered_attachment(tmp_path, send_delay: AsyncMock) -> None:
+    sender, _ = _sender(transport=_FakeTransport(fail_methods={"send_msg"}))
+    path = tmp_path / "note.txt"
+    path.write_text("test")
+    result = _ok_of(await sender.send_file("a", str(path), "说明"))
+    assert result["outcome"] == "partial" and result["confirmed_content"] == "[文件]"
+    assert result["parts_completed"] == 1 and result["message_ids"] == ["9001"]

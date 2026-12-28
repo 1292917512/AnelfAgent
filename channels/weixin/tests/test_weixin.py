@@ -227,7 +227,7 @@ class TestSplitText:
         content = "\n\n".join(blocks)
         chunks = ilink.split_text_for_weixin_delivery(content, 2000)
         assert len(chunks) >= 3
-        assert all(len(c) <= 2100 for c in chunks)  # 允许 (n/m) 指示符少量超出
+        assert all(len(c) <= 2000 for c in chunks)
         # 内容完整性：拼接后包含所有段落
         joined = "\n".join(chunks)
         for i in range(5):
@@ -655,10 +655,6 @@ class TestInboundPipeline:
 
         monkeypatch.setattr(ch, "on_message", fake_on_message)
 
-        async def fake_ticket(user_id, context_token):
-            return None
-
-        monkeypatch.setattr(ch, "_maybe_fetch_typing_ticket", fake_ticket)
         return ch, dispatched
 
     async def test_dm_text_dispatched_with_context_token(self, monkeypatch):

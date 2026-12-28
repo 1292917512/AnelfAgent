@@ -100,6 +100,7 @@ dependencies = [
     "twilio>=9,<10",
     "matrix-nio[e2e]>=0.26,<0.27",
     "websockets>=15",
+    "regex>=2026.11.30",
 ]
 
 [[tool.uv.index]]

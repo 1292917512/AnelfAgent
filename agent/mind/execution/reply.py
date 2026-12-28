@@ -148,6 +148,7 @@ async def reply_loop(
     scope = anything.entity_scope if anything else ""
     from agent.messages import parse_entity_scope
     adapter_key = parse_entity_scope(scope)[1] or adapter_key
+    from agent.channel.feedback import reply_feedback
     from agent.channel.reply_policy import get_reply_policy
     from agent.memory.recall_policy import recall_turn
     from core.tool_context import tool_request
@@ -172,7 +173,8 @@ async def reply_loop(
             received_ns=getattr(anything, "_received_ns", 0), queued_ns=getattr(anything, "_queued_ns", 0),
             initiator={"id": str(anything.uid or ""), "name": str(getattr(anything, "user_name", "") or "")},
         ) as activity, \
-                recall_turn(scope, anything.recall_policy, default_policy=channel_policy.recall_policy):
+                recall_turn(scope, anything.recall_policy, default_policy=channel_policy.recall_policy), \
+                reply_feedback(scope, has_input=bool(getattr(anything, "_reply_input_ids", ()))):
             if completion is not None:
                 completion["turn_id"] = activity.turn_id
             if adapter_key == "webui" and getattr(anything, "_reply_input_ids", None):

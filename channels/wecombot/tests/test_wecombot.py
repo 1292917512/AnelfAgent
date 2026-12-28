@@ -176,12 +176,12 @@ async def test_dedup_reply_and_group_push_survive_restart(link: tuple[WeComBotCh
     assert sent["body"] == {"msgtype": "markdown", "markdown": {"content": "收到"}}
     await peer.ack(sent)
     result = await asyncio.wait_for(reply, 2)
-    assert result.success and not result.message_ids
+    assert result.success and not result.message_ids and result.methods == ["reply"]
     other = asyncio.create_task(ch.forward_message(request("wecombot", "room", "群通知", "dm")))
     group = await peer.expect("aibot_send_msg")
     assert group["body"]["chatid"] == "room" and group["body"]["chat_type"] == 2
     await peer.ack(group)
-    assert (await asyncio.wait_for(other, 2)).success
+    assert (await asyncio.wait_for(other, 2)).methods == ["push"]
 
 
 async def test_receipts_follow_request_ids_and_reject_platform_errors(link: tuple[WeComBotChannel, Peer]) -> None:
