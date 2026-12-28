@@ -321,3 +321,21 @@ async def test_known_oversize_and_interrupted_download_never_publish_partial_fil
     with pytest.raises(asyncio.CancelledError):
         await download_file(bot, segment)
     assert not segment.file_path and not any(path.is_file() for path in tmp_path.rglob("*"))
+
+
+async def test_edit_keeps_the_original_reply_and_has_an_independent_event_id() -> None:
+    from channels.telegram.handlers import handle_edited_message
+
+    parent = {"message_id": 31, "date": 100, "chat": {"id": -123, "type": "supergroup"},
+              "from": {"id": 99, "is_bot": True, "first_name": "Anelf"}, "text": "哪天？"}
+    update = Update.de_json({"update_id": 51, "edited_message": {
+        "message_id": 32, "date": 101, "edit_date": 120, "chat": parent["chat"],
+        "from": {"id": 7, "is_bot": False, "first_name": "Alice"}, "text": "周五", "reply_to_message": parent,
+    }}, None)
+    sink = AsyncMock()
+    await handle_edited_message(update, Mock(bot=SimpleNamespace(id=99)), bot_username="test_bot",
+                                require_mention=True, on_message=sink)
+    msg = sink.await_args.args[0]
+    assert msg.reply_to_id == "31" and "哪天" in msg.reply_content and msg.trigger_mind
+    assert msg.message_id == "32" and msg.revision.event_id == "edit:32:51"
+    assert msg.timestamp == 120 and msg.content == "周五" and msg.kind is MessageKind.EVENT

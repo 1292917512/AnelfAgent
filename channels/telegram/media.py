@@ -136,7 +136,7 @@ class MediaReceiver:
 
     async def receive(self, message: AdapterMessage) -> None:
         key = (message.channel.channel_id, message.session_id)
-        group = next((s.media_group_id for s in message.segments if s.media_group_id), "")
+        group = "" if message.revision else next((s.media_group_id for s in message.segments if s.media_group_id), "")
         await self._batches.submit(key, message, group=group, quiet=_ALBUM_QUIET if group else 0)
 
     async def _download(self, segment: MessageSegment) -> None:

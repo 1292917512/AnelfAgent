@@ -20,7 +20,8 @@ from . import receipts
 
 def _lane(message: AdapterMessage) -> str:
     channel = message.channel
-    return json.dumps((channel.channel_type.value, channel.channel_id, message.session_id or channel.channel_id))
+    # 话题里的追问可能引用刚刚编辑或撤回的根消息，入站交接按原生会话保序。
+    return json.dumps((channel.channel_type.value, channel.channel_id))
 
 
 class ChannelInbox:
@@ -61,14 +62,20 @@ class ChannelInbox:
                                ("last_error", "TEXT NOT NULL DEFAULT ''")):
                 if name not in columns:
                     await db.execute(f"ALTER TABLE messages ADD COLUMN {name} {spec}")
-            async with db.execute("SELECT event,body FROM messages WHERE body IS NOT NULL AND received=0") as cursor:
+            async with db.execute(
+                "SELECT event,body FROM messages WHERE body IS NOT NULL AND "
+                "(received=0 OR CASE WHEN json_valid(lane) THEN json_array_length(lane)>2 ELSE 0 END)"
+            ) as cursor:
                 async for key, body in cursor:
                     try:
                         lane = _lane(AdapterMessage.model_validate_json(body))
                     except ValidationError:
                         # 保留无法反序列化的正文，交由队列记录错误和重试。
                         lane = ""
-                    await db.execute("UPDATE messages SET received=?,lane=? WHERE event=?", (time.time(), lane, key))
+                    await db.execute(
+                        "UPDATE messages SET received=COALESCE(NULLIF(received,0),?),lane=? WHERE event=?",
+                        (time.time(), lane, key),
+                    )
             await db.execute("CREATE INDEX IF NOT EXISTS inbox_lane ON messages(lane) WHERE body IS NOT NULL")
             await db.execute("CREATE INDEX IF NOT EXISTS inbox_done ON messages(due) WHERE body IS NULL")
             await receipts.initialize(db)

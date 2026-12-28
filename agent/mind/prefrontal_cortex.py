@@ -92,6 +92,7 @@ class PrefrontalCortex:
         self._pending_signals: dict[str, PendingSignal] = {}
         self.channel_snapshots: dict[str, ChannelSnapshot] = {}
         self.message_revision = 0
+        self.last_revision_row_id = 0
         self._on_direct_input = on_direct_input
 
         # 通用任务（错误反馈、AI 自主任务、画像分析等）
@@ -105,6 +106,8 @@ class PrefrontalCortex:
         scope = anything.entity_scope
         if not adapter_key or not scope:
             return
+        if getattr(anything, "revision", None):
+            self.last_revision_row_id = max(self.last_revision_row_id, anything._conversation_row_id)
         preview = _PREVIEW_TAG_RE.sub("", anything.get_text_content()[:80]).strip()[:50]
         now = time.time()
         snap = self.channel_snapshots.get(adapter_key)

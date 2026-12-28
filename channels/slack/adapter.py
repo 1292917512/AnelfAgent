@@ -32,23 +32,21 @@ from agent.channel.schemas import (
     ChannelType,
     ChannelUser,
     HealthStatus,
-    MessageSegment,
     SendRequest,
     SendResponse,
 )
 from agent.channel.tool_bridge import channel_tool
 from channels._shared.attachments import download
-from channels._shared.incoming import incoming, media_kind
 from channels._shared.messaging import Part, parts
 from channels._shared.service_channel import ServiceChannel, body_bytes
 from core.http_endpoints import self_authenticated
 from core.log import log
 
 from .config import SlackConfig
-
-_TS = re.compile(r"[0-9]{1,16}\.[0-9]{6}")
-_USER = re.compile(r"[UW][A-Z0-9]+")
-_ROOM = re.compile(r"[CGD][A-Z0-9]+")
+from .inbound import ROOM as _ROOM
+from .inbound import TS as _TS
+from .inbound import USER as _USER
+from .inbound import parse_event
 
 
 def _mention(uid: str) -> str:
@@ -204,64 +202,15 @@ class SlackChannel(ServiceChannel[SlackConfig]):
     async def event(self, payload: dict[str, Any]) -> None:
         if payload.get("type") != "event_callback" or payload.get("team_id") != self._team:
             return
-        evt = payload.get("event") or {}
-        if evt.get("type") not in ("message", "app_mention") or evt.get("subtype") not in (
-            None,
-            "file_share",
-            "me_message",
-            "thread_broadcast",
-        ):
+        event = payload.get("event") or {}
+        if not isinstance(event, dict):
             return
-        user, room, ts = str(evt.get("user") or ""), str(evt.get("channel") or ""), str(evt.get("ts") or "")
         bot = await self.get_self_info()
-        if (
-            not _USER.fullmatch(user)
-            or not _ROOM.fullmatch(room)
-            or not _TS.fullmatch(ts)
-            or evt.get("bot_id")
-            or user == bot.user_id
-        ):
+        msg = parse_event(event, str(payload.get("event_id") or ""), bot.user_id, self.config)
+        if msg is None or not self._allowed(msg.channel.channel_id):
             return
-        group = not room.startswith("D")
-        address = room if group else user
-        if not self._allowed(address):
-            return
-        text = str(evt.get("text") or "")
-        media = [
-            MessageSegment(
-                type=media_kind(item.get("mimetype", "")),
-                mime_type=item.get("mimetype", ""),
-                file_id=str(item["id"]),
-                file_name=item.get("name", "") or "attachment",
-                file_size=int(item.get("size") or 0),
-                url=str(item.get("url_private_download") or item.get("url_private") or ""),
-            )
-            for item in evt.get("files", [])
-            if isinstance(item, dict) and item.get("id")
-        ]
-        if not text and not media:
-            return
-        root = str(evt.get("thread_ts") or "")
-        mentioned = evt.get("type") == "app_mention" or f"<@{bot.user_id}>" in text
-        reply_to_bot = evt.get("parent_user_id") == bot.user_id
-        msg = incoming(
-            "slack",
-            room=address,
-            user=user,
-            mid=ts,
-            text=text,
-            group=group,
-            media=media,
-            mentioned=mentioned or reply_to_bot,
-            require_mention=self.config.require_mention,
-            percent=self.config.unmentioned_trigger_percent,
-            session="thread:" + root if root and root != ts else "",
-            reply=root if root != ts else "",
-            timestamp=float(ts),
-        )
-        if group:
-            msg.addressed_by = "mention" if mentioned else "reply" if reply_to_bot else "thread" if msg.session_id else ""
-        await self.accept(msg, room + "/" + ts)
+        key = msg.revision.event_id if msg.revision else msg.message_id
+        await self.accept(msg, event["channel"] + "/" + key)
 
     async def deliver_inbound(self, msg: AdapterMessage) -> None:
         for seg in msg.segments:

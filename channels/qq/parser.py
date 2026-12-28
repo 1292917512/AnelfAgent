@@ -798,7 +798,7 @@ async def _parse_notice_event(
             channel_type=ChannelType.PRIVATE,
         )
 
-    return AdapterMessage(
+    message = AdapterMessage(
         sender=AdapterUser(
             platform="qq",
             user_id=user_id,
@@ -811,6 +811,12 @@ async def _parse_notice_event(
         is_to_me=is_to_me,
         timestamp=float(data.get("time", time.time())),
     )
+    if data.get("notice_type") == "group_recall" and data.get("message_id") is not None:
+        target = str(data["message_id"]).strip()
+        if target:
+            message.message_id = target
+            message.mark_revision("recall", f"recall:{target}")
+    return message
 
 
 async def _format_notice(

@@ -57,6 +57,24 @@ def conversation_input_ids(messages: List[Dict]) -> frozenset[int]:
     )
 
 
+async def input_revised(ctx: ExecutionContext, state: RoundState) -> bool:
+    """平时只读行号。发现修订后才按本轮已读行核对，其他会话与无关事件不会阻断操作。"""
+    if getattr(ctx, "mode", None) != ThinkMode.REPLY or ctx.anything is None:
+        return False
+    if state.input_revised:
+        return True
+    marker = getattr(ctx.mind.pfc, "last_revision_row_id", 0)
+    if not isinstance(marker, int) or marker <= max(state.checked_revision_id, state.last_merged_id):
+        return False
+    ids = conversation_input_ids(ctx.base_messages + ctx.tool_chain)
+    if ids and await ctx.mind.conversation_data.router.sqlite.inputs_revised(
+        ctx.anything.scope_type, ctx.anything.scope_id, ids, after_id=state.last_merged_id,
+    ):
+        state.input_revised = True
+    state.checked_revision_id = marker
+    return state.input_revised
+
+
 def _consume_pending_for_scope(
     mind: Mind, scope: str, through_ts: int, row_ids: frozenset[int],
 ) -> None:

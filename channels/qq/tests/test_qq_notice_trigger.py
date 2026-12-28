@@ -118,6 +118,7 @@ class TestNoticeMessageContract:
         )
         assert message is not None
         assert "原消息：小明: 撤回前的文本" in message.content
+        assert message.message_id == "789" and message.revision and message.revision.action == "recall"
         api_caller.assert_awaited_once_with("get_msg", {"message_id": 789})
 
     async def test_group_recall_keeps_record_when_original_unavailable(self) -> None:

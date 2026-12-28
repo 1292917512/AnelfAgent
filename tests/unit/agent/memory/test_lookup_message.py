@@ -162,3 +162,53 @@ async def test_upgrade_indexes_only_incoming_headers_and_deletes_aliases(tmp_pat
         assert not await sql.execute_fetchall("SELECT 1 FROM conversation_message_ids WHERE row_id=?", (row,))
     finally:
         await db.close()
+
+
+async def test_revision_order_and_thread_root_lookup_keep_other_room_separate(sqlite: SqliteBackend) -> None:
+    from agent.messages import MessageGroupUser, build_entity_scope
+    from agent.messages.revision import MessageRevision
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+    from core.conversation_scope import bind_scope, reset_scope
+    from core.tags import strip_message_meta_tags
+
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    original = MessageGroupUser(uid="U1", group_id="C1", adapter_key="slack", adapter_message_id="100.1",
+                                text_content="周三", to_me=True)
+    assert await data.add_conversation_record_by_everything(original)
+
+    async def change(action, event_id, second, text, room="C1"):
+        return await data.add_conversation_record_by_everything(MessageGroupUser(
+            uid="U1", group_id=room, adapter_key="slack", adapter_message_id="100.1",
+            message_kind="event", revision=MessageRevision(action=action, event_id=event_id),
+            text_content=text, source_ts_ns=second * 10**9, trigger_mind=False,
+        ))
+
+    async def lookup(key="100.1"):
+        token = bind_scope(build_entity_scope("group", "slack", "C1", "thread:100.1"))
+        try:
+            with patch.object(memory_tools, "_get_sqlite", return_value=sqlite):
+                return json.loads(await memory_tools.lookup_message(key, context_after=0, context_before=0))
+        finally:
+            reset_scope(token)
+
+    ids = frozenset([original._conversation_row_id])
+    assert await change("edit", "e2", 20, "周五", "C2")
+    assert not await sqlite.inputs_revised("group", original.scope_id, ids, after_id=original._conversation_row_id)
+    assert await change("edit", "e2", 20, "周五")
+    assert not await change("edit", "e2", 20, "周五，重复送达时预览不同")
+    assert await change("edit", "e1", 15, "周四")
+    assert await sqlite.inputs_revised("group", original.scope_id, ids, after_id=original._conversation_row_id)
+    current = await lookup()
+    assert current["target"]["event_id"] == "e2" and current["target"]["revision"] == "edit"
+    assert "周五" in current["target"]["content"] and not current["searched_global"]
+    assert await change("recall", "e3", 30, "取消")
+    assert await change("edit", "late", 25, "周六")
+    latest = await lookup()
+    assert latest["target"]["revision"] == "recall" and latest["target"]["event_id"] == "e3"
+    assert latest["scope"] == "group:slack:C1" and "撤回" in latest["hint"]
+    assert strip_message_meta_tags(latest["target"]["content"]).strip() == "取消"
+    event, = await sqlite.find_conversation_by_message_id("e1", scope_type="group", scope_id=original.scope_id)
+    assert "周四" in event["content"]
+    rows = await sqlite.fetch_live_conversation(scope_type="group", scope_id=original.scope_id, limit=10)
+    assert len(rows) == 5 and "周三" in rows[0]["content"]

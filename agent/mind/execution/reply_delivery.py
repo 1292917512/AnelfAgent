@@ -177,6 +177,10 @@ async def deliver_reply(
         return None
     reason = assessment.reason
     if assessment.approved:
+        from agent.mind.execution.messages import input_revised
+
+        if await input_revised(ctx, state):
+            return ReplyDelivery(scope, "skipped", "审核期间原话发生变更，正文未发送", interim)
         options: dict[str, str] = {}
         if anchored:
             trace = request_trace()

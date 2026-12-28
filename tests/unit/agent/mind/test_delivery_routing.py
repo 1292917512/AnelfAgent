@@ -183,3 +183,63 @@ async def test_reflection_can_explicitly_send_but_never_delivers_its_draft(pipel
     assert "内部自查草稿" in str(completion["messages"])
     assert "没有默认投递会话" in str(mind.sent_messages[0])
     review.assert_not_awaited()
+
+
+@pytest.mark.parametrize("phase", ["generating", "between_writes", "review", "other_room"])
+async def test_revision_before_dispatch_reconsiders_only_unexecuted_decisions(pipeline, monkeypatch, phase):
+    from agent.messages import MessageUser
+    from agent.messages.revision import MessageRevision
+
+    data, channels = pipeline
+    original = MessageUser(uid="1", adapter_key="qq", adapter_message_id="123", text_content="周三安排")
+    assert await data.add_conversation_record_by_everything(original)
+    base = [{"role": "user", "content": str(original), "_source": {
+        "origin": "conversation", "ts_ns": original.created_ts_ns, "id": original._conversation_row_id,
+    }}]
+    writes = ["save_note", "deliver_invitation"] if phase == "between_writes" else ["deliver_invitation"]
+    first = text_result("周三见") if phase == "review" else tool_result("", writes)
+    mind = FakeMind(rounds=[first, tool_result("", ["end_reply"])], default_text=None)
+    mind.conversation_data = data
+
+    async def change():
+        update = MessageUser(
+            uid="2" if phase == "other_room" else "1", adapter_key="qq", adapter_message_id="123",
+            message_kind="event", revision=MessageRevision(action="edit", event_id="e1"), text_content="改到周五",
+        )
+        assert await data.add_conversation_record_by_everything(update)
+        mind.pfc.last_revision_row_id = update._conversation_row_id
+
+    invoke, execute = mind.model_invoker.invoke, mind.execute_tool
+
+    async def generate(*args, **kwargs):
+        response = await invoke(*args, **kwargs)
+        if phase in ("generating", "other_room") and mind.llm_calls == 1:
+            await change()
+        return response
+
+    async def perform(call):
+        result = await execute(call)
+        if call.name == "save_note":
+            await change()
+        return result
+
+    async def review(*args):
+        await change()
+        return ReplyAssessment(True, "通过")
+
+    monkeypatch.setattr(mind.model_invoker, "invoke", generate)
+    monkeypatch.setattr(mind, "execute_tool", perform)
+    monkeypatch.setattr("agent.mind.execution.tool_execution.check_tool_permission", AsyncMock(return_value=None))
+    monkeypatch.setattr("agent.mind.execution.reply_delivery.assess_reply", review)
+    token = bind_scope(original.entity_scope)
+    try:
+        await run_think_loop(mind, anything=original, base_messages=base)
+    finally:
+        reset_scope(token)
+    assert mind.llm_calls == 2
+    assert ("deliver_invitation" in mind.executed_tools) == (phase == "other_room")
+    assert mind.executed_tools.count("save_note") == int(phase == "between_writes")
+    assert ("改到周五" in str(mind.sent_messages[-1])) == (phase != "other_room")
+    if phase == "between_writes":
+        assert "INPUT_REVISED" in str(mind.sent_messages[-1])
+    channels["qq"].send_text.assert_not_awaited()

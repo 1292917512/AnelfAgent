@@ -60,7 +60,7 @@ async def handle_message(
         content = strip_bot_mention(content, bot_username) or content
 
     adapter_msg = _build_adapter_message(
-        update, f"[编辑] {content}" if edited else content,
+        update, content,
         segments=segments,
         is_to_me=msg_ctx.was_mentioned,
         trigger_mind=msg_ctx.was_mentioned or not require_mention or sample_unmentioned_group_message(
@@ -72,6 +72,8 @@ async def handle_message(
     adapter_msg.received_ns = received_ns
     date = getattr(message, "edit_date" if edited else "date", None)
     adapter_msg.timestamp = date.timestamp() if isinstance(date, datetime) else received_ns / 1e9
+    if edited:
+        adapter_msg.mark_revision("edit", f"edit:{adapter_msg.message_id}:{update.update_id}")
     if msg_ctx.is_group and msg_ctx.was_mentioned:
         adapter_msg.addressed_by = "reply" if msg_ctx.implicit_mention else "mention"
     log(f"Telegram 分发消息: chat={msg_ctx.chat_id} user={msg_ctx.sender_name} content={content[:100]}")

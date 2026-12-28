@@ -4,7 +4,7 @@
 conversation 表）的 AI 工具面；sqlite 访问与 scope 归一化复用 tools 的
 共享辅助，embedding 经 memory_tools_port 晚绑定获取。
 
-模型可按来源和平台 ID 回读原文，当前会话未命中时，其他来源只作为带出处的候选。
+模型可按来源和平台 ID 回读原文及当前已知的编辑或撤回状态，当前会话未命中时，其他来源只作为带出处的候选。
 精确命中按需返回邻接，跨会话候选上限 5 条、每条 160 字符，无新增模型调用。
 详情只随工具结果返回，原会话历史与缓存前缀沿用原文。
 """
@@ -14,11 +14,17 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from agent.messages import build_entity_scope, build_scope_id, build_session_scope_id, parse_entity_scope
+from agent.messages import (
+    build_entity_scope,
+    build_scope_id,
+    build_session_scope_id,
+    parse_entity_scope,
+    parse_scope_id,
+)
 from agent.storage.work_history import HISTORY_DEPTH, WorkCoverage
 from core.conversation_scope import current_scope
 from core.log import log
-from core.tags import strip_message_meta_tags
+from core.tags import etag_all, strip_message_meta_tags
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
@@ -202,6 +208,13 @@ async def lookup_message(
             message_id, scope_type=st, scope_id=sid, limit=5,
         )
         searched_global = not (st and sid)
+        # 原生线程起点在上级会话。仅在会话本身明确声明这个根 ID 时回读原房间。
+        if not hits and not searched_global:
+            platform, room, session = parse_scope_id(sid)
+            if platform and session == "thread:" + message_id:
+                hits = await sqlite.find_conversation_by_message_id(
+                    message_id, scope_type=st, scope_id=build_scope_id(platform, room), limit=5,
+                )
         if not hits and not searched_global and not (scope_type.strip() or scope_id.strip()):
             hits = await sqlite.find_conversation_by_message_id(
                 message_id, limit=5,
@@ -234,6 +247,7 @@ async def lookup_message(
                         + "候选仅供联想，核实来源后用完整 scope_id 查阅原话。",
             }, ensure_ascii=False)
         primary = hits[0]
+        revision = primary.get("revision")
         around = await sqlite.fetch_conversation_around(
             scope_type=primary["scope_type"],
             scope_id=primary["scope_id"],
@@ -256,6 +270,9 @@ async def lookup_message(
                 item["reference"] = Reference("message", (origin, str(row["id"]), fingerprint)).key
                 item["is_target"] = True
                 item["message_id"] = primary.get("message_id", message_id)
+                if revision:
+                    tags = dict(reversed(etag_all(primary["content"], prefix_only=True)))
+                    item.update(revision=revision, event_id=tags.get("event_id"), message_id=tags.get("message_id", message_id))
                 if primary.get("reply_to"):
                     item["reply_to"] = primary["reply_to"]
             return item
@@ -275,6 +292,8 @@ async def lookup_message(
             "context": context_items,
             "hint": (
                 "跨会话只找到这一处同号消息，请先核实来源。" if searched_global else
+                "该消息已撤回，邻接里的旧版本只供核对发生经过。" if revision == "recall" else
+                "按原话 ID 查询以最新已知编辑为准，按事件 ID 查询仅展示对应操作。" if revision else
                 "按会话和消息 ID 命中，target 为最后保存的版本，context 含前后邻接。"
             ),
         }, ensure_ascii=False)

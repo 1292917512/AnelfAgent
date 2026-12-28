@@ -69,6 +69,8 @@ async def _round_providers(
     mind, anything, mode = ctx.mind, ctx.anything, ctx.mode
     if mode == ThinkMode.REPLY or ctx.attend_conversations:
         state.message_revision = mind.pfc.message_revision
+    state.input_revised = False
+    state.checked_revision_id = getattr(mind.pfc, "last_revision_row_id", 0)
     await _merge_new_messages(ctx, state)
     await _merge_pushes(ctx, state)
     _merge_steered_messages(ctx, state)

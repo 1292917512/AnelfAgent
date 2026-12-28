@@ -1,6 +1,6 @@
 """通过 Discord Gateway 与 REST API 收发消息。
 
-模型在标准入站消息中看到私聊、服务器文字频道和话题，各自按原目标回复。
+模型在标准入站消息中看到私聊、服务器文字频道、话题和可核验的消息变更，各自按原目标回复。
 仅对被选中的消息发起推理，SDK 心跳、重连和限流不产生 token。
 连接状态与回执留在适配器，提示词稳定前缀不变。
 """
@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from contextlib import closing
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 import discord
 
@@ -61,6 +62,16 @@ class _Gateway(discord.Client):
     async def on_message(self, message: discord.Message) -> None:
         if self.owner._client is self and self.user:
             await self.owner.accept(self, message, self.user.id)
+
+    async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
+        if self.owner._client is not self or not self.user or not after.edited_at:
+            return
+        if (before.content, before.attachments) != (after.content, after.attachments):
+            await self.owner.accept(self, after, self.user.id, change="edit")
+
+    async def on_message_delete(self, message: discord.Message) -> None:
+        if self.owner._client is self and self.user:
+            await self.owner.accept(self, message, self.user.id, change="recall")
 
 
 class DiscordChannel(BaseChannel[DiscordConfig]):
@@ -150,17 +161,32 @@ class DiscordChannel(BaseChannel[DiscordConfig]):
             self._known_chats.clear()
             self._status = ChannelStatus.STOPPED
 
-    async def accept(self, client: _Gateway, message: discord.Message, self_id: int) -> None:
+    async def accept(
+        self, client: _Gateway, message: discord.Message, self_id: int, *,
+        change: Literal["edit", "recall"] | None = None,
+    ) -> None:
         parsed = inbound(message, self_id, self.config)
         if parsed is None:
             return
+        if change == "edit":
+            if not message.edited_at:
+                return
+            parsed.timestamp = message.edited_at.timestamp()
+            parsed.mark_revision(change, f"edit:{message.id}:{message.edited_at.isoformat()}")
+        elif change == "recall":
+            parsed.timestamp = time.time()
+            parsed.content = "消息已删除"
+            parsed.segments.clear()
+            parsed.reply_content = ""
+            parsed.mark_revision(change, f"recall:{message.id}")
+        key = parsed.revision.event_id if parsed.revision else parsed.message_id
         async with self._incoming:
-            if self._client is not client or self._status == ChannelStatus.ERROR or self._seen.is_duplicate(parsed.message_id):
+            if self._client is not client or self._status == ChannelStatus.ERROR or self._seen.is_duplicate(key):
                 return
             try:
                 await self.on_message(parsed)
             except (Exception, asyncio.CancelledError):
-                self._seen.discard(parsed.message_id)
+                self._seen.discard(key)
                 raise
             chat = parsed.channel
             self._known_chats[chat.channel_id] = {"chat_id": chat.channel_id, "chat_name": chat.channel_name,

@@ -8,9 +8,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 from agent.channel.delivery import delivery_count, delivery_tags, is_delivery_tool
 from agent.mind.execution.completion import _finish_round, _handle_interrupt
-from agent.mind.execution.messages import (
-    merge_after_messages,
-)
+from agent.mind.execution.messages import input_revised, merge_after_messages
 from agent.mind.execution.responses import (
     _END_REPLY_TEXT_RE,
     _reply_tool_results,
@@ -92,6 +90,7 @@ async def _handle_tool_round(
             available_tool_names=state.available_tool_names, scope=ctx.current_scope,
             abort_event=ctx.abort_event, early=early_runner, journal=ctx.journal,
             base_messages=ctx.base_messages, message_revision=state.message_revision,
+            input_revised=(lambda: input_revised(ctx, state)) if ctx.mode == ThinkMode.REPLY else None,
         )
         if delivery_task is not None:
             receipt, aborted = await delivery_task
@@ -113,6 +112,10 @@ async def _handle_tool_round(
         return RoundOutcome.BREAK
     if state.interrupted:
         return await _finish_round(ctx, state)
+
+    if state.input_revised:
+        state.iteration += 1
+        return RoundOutcome.CONTINUE
 
     # 记录目标工具使用（goal nag 提醒的计数依据）
     try:
@@ -231,6 +234,9 @@ async def _handle_tool_round(
                     messages=ctx.base_messages + tool_chain,
                 ), ctx.abort_event)
                 await publish_delivery(ctx, state, receipt)
+                if not aborted and await input_revised(ctx, state):
+                    state.iteration += 1
+                    return RoundOutcome.CONTINUE
                 if aborted:
                     state.interrupted = True
                     state.completion_reason = "interrupted"

@@ -263,6 +263,7 @@ async def execute_tool_calls(
         journal: Optional["ReplyToolJournal"] = None,
         base_messages: Optional[List[Dict]] = None,
         message_revision: int | None = None,
+        input_revised: Callable[[], Awaitable[bool]] | None = None,
 ) -> tuple[bool, list[ToolCall]]:
     """执行工具调用并将 assistant + tool 消息追加到 tool_chain。
 
@@ -337,21 +338,32 @@ async def execute_tool_calls(
 
     early_prefix = early
     partitions = _partition_tool_calls(tool_calls)
-    tracked_writes = {
-        tc.id for parallel, batch in partitions if journal is not None and not parallel
-        for tc in batch if tc.name != END_REPLY_TOOL_NAME
-    }
+    writes = {tc.id for parallel, batch in partitions if not parallel for tc in batch if tc.name != END_REPLY_TOOL_NAME}
+    tracked_writes = writes if journal is not None else set()
     dispatch_rows: dict[str, int] = {}
 
-    async def before_dispatch(tc: ToolCall) -> None:
-        assert journal is not None
+    def revision_notice() -> str:
+        return tool_error(
+            "本轮依据的原话发生编辑或撤回，本次操作未执行。请先核对变更。",
+            cause=ErrorCause.STATE, code="INPUT_REVISED", retryable=False,
+        )
+
+    async def before_dispatch(tc: ToolCall) -> str | None:
+        if input_revised is not None and await input_revised():
+            return revision_notice()
+        if journal is None:
+            return None
 
         async def persist() -> None:
+            assert journal is not None
             dispatch_rows[tc.id] = await journal.mark_dispatched(tc.name, tc.arguments or "")
 
         # 取消若恰逢数据库提交，先取回行号供中断结算，再向上传播。
         await finish_owned(asyncio.create_task(persist()))
+        if input_revised is not None and await input_revised():
+            return revision_notice()
         started.add(tc.id)
+        return None
 
     needs_attention = False
 
@@ -366,7 +378,7 @@ async def execute_tool_calls(
             early_output = await early_prefix.collect(tc)
             if early_output is not _EARLY_MISS:
                 return early_output
-        if tc.id in tracked_writes:
+        if tc.id in tracked_writes or (input_revised is not None and tc.id in writes):
             return await execute_one_tool(mind, tc, iteration, anything, before_dispatch=before_dispatch)
         return await execute_one_tool(mind, tc, iteration, anything)
 
@@ -415,6 +427,7 @@ async def execute_tool_calls(
         output_str, images = split_multimodal_result(output_str)
         payload = parse_tool_result_json(output_str)
         outcome, result_error = operation_receipt(tc.name, payload)
+        reconsider = isinstance(payload, dict) and payload.get("code") == "INPUT_REVISED"
         succeeded = (outcome in {"ok", "accepted"} and tc.id not in blocked_results and tc.id not in cancelled_calls
                      and not was_exception and not result_error)
         sensitive_result = tc.id in sensitive_results and succeeded
@@ -422,7 +435,7 @@ async def execute_tool_calls(
         try:
             final_output = pipeline.process(
                 tc.name, tc.arguments or "", output_str,
-                skip_guardrail=tc.id in blocked_results,
+                skip_guardrail=tc.id in blocked_results or reconsider,
                 sensitive_result=sensitive_result,
             )
         except Exception as e:
@@ -579,7 +592,7 @@ async def execute_one_tool(
         tc: ToolCall,
         iteration: int,
         anything: Optional[Everything] = None,
-        *, before_dispatch: Callable[[ToolCall], Awaitable[None]] | None = None,
+        *, before_dispatch: Callable[[ToolCall], Awaitable[str | None]] | None = None,
 ) -> str:
     """执行单个工具调用。"""
     from agent.mind.autonomous import MindPhase
@@ -613,7 +626,7 @@ async def execute_one_tool(
             denied = await check_tool_permission(tc, anything, tool_scope, mind)
             if denied is None and before_dispatch is not None:
                 try:
-                    await before_dispatch(tc)
+                    denied = await before_dispatch(tc)
                 except Exception as exc:
                     log(f"工具 {tc.name} 派发登记失败: {exc}", "ERROR", tag="思维")
                     denied = tool_error("派发记录无法保存，工具未执行", cause=ErrorCause.STATE, retryable=True)

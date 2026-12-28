@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import aiosqlite
 
+from agent.messages.revision import MessageRevision
 from core.tags import etag_all
 
 
@@ -20,9 +21,12 @@ async def initialize(db: aiosqlite.Connection) -> None:
     await db.execute(
         "CREATE TABLE IF NOT EXISTS conversation_message_ids("
         "message_id TEXT NOT NULL, row_id INTEGER NOT NULL, reply_to TEXT NOT NULL DEFAULT '',"
-        "source_ts_ns INTEGER NOT NULL DEFAULT 0,"
+        "source_ts_ns INTEGER NOT NULL DEFAULT 0, revision TEXT NOT NULL DEFAULT '',"
         "PRIMARY KEY(message_id,row_id)) WITHOUT ROWID"
     )
+    columns = await db.execute_fetchall("PRAGMA table_info(conversation_message_ids)")
+    if not any(c[1] == "revision" for c in columns):
+        await db.execute("ALTER TABLE conversation_message_ids ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
     await db.execute(
         "CREATE TRIGGER IF NOT EXISTS delete_message_ids AFTER DELETE ON conversation_messages "
         "BEGIN DELETE FROM conversation_message_ids WHERE row_id=OLD.id; END"
@@ -33,7 +37,8 @@ async def initialize(db: aiosqlite.Connection) -> None:
     await db.execute("CREATE INDEX IF NOT EXISTS idx_message_ids_by_row ON conversation_message_ids(row_id)")
 
 
-_INSERT = "INSERT OR IGNORE INTO conversation_message_ids(message_id,row_id,reply_to,source_ts_ns) VALUES(?,?,?,?)"
+_INSERT = ("INSERT OR IGNORE INTO conversation_message_ids(message_id,row_id,reply_to,source_ts_ns,revision) "
+           "VALUES(?,?,?,?,?)")
 
 
 async def backfill(db: aiosqlite.Connection, after_id: int = 0) -> None:
@@ -48,14 +53,27 @@ async def backfill(db: aiosqlite.Connection, after_id: int = 0) -> None:
             for row_id, header in rows:
                 mid, reply = _header(header)
                 if mid:
-                    records.append((mid, row_id, reply, 0))
+                    records.append((mid, row_id, reply, 0, ""))
             if records:
                 await db.executemany(_INSERT, records)
 
 
+async def seen_revision(
+    db: aiosqlite.Connection, scope_type: str, scope_id: str, message_id: str, revision: MessageRevision,
+) -> bool:
+    """原话与操作 ID 必须同时命中。重放时下载结果和引用预览可能已改变。"""
+    return bool(await db.execute_fetchall(
+        "SELECT 1 FROM conversation_message_ids e "
+        "JOIN conversation_message_ids i ON i.row_id=e.row_id "
+        "JOIN conversation_messages m ON m.id=e.row_id "
+        "WHERE e.message_id=? AND i.message_id=? AND i.revision=? AND m.scope_type=? AND m.scope_id=? LIMIT 1",
+        (revision.event_id, message_id, revision.action, scope_type, scope_id),
+    ))
+
+
 async def attach(
     db: aiosqlite.Connection, row_id: int, role: str, content: str, message_id: str,
-    message_ids: Sequence[str], reply_to: str, source_ts_ns: int,
+    message_ids: Sequence[str], reply_to: str, source_ts_ns: int, revision: MessageRevision | None = None,
 ) -> None:
     """与历史同事务写入。未显式提供消息 ID 的旧入站接口仍可识别原始头部。"""
     if role == "user":
@@ -63,5 +81,8 @@ async def attach(
         message_id = message_id or original
         reply_to = reply_to or quoted
     ids = {mid.strip() for mid in (message_id, *message_ids) if mid and mid.strip()}
+    if revision:
+        ids.add(revision.event_id)
+    action = revision.action if revision else ""
     if ids:
-        await db.executemany(_INSERT, ((mid, row_id, reply_to, source_ts_ns) for mid in ids))
+        await db.executemany(_INSERT, ((mid, row_id, reply_to, source_ts_ns, action) for mid in ids))

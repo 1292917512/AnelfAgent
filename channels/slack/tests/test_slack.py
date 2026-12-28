@@ -159,3 +159,35 @@ async def test_workspaces_qualify_identity_and_reject_stale_targets(tmp_path: Pa
             await first._room(qualified)
         with pytest.raises(ValueError, match="工作区"):
             _resolve_send_target("slack", target, first)
+
+
+async def test_root_edit_and_delete_precede_thread_follow_up(tmp_path: Path) -> None:
+    from channels._shared.tests.transport import local
+
+    channel = SlackChannel()
+    channel._config = SlackConfig(require_mention=True, unmentioned_trigger_percent=0)
+    channel._team = "T7"
+    async with local(channel, tmp_path, uid="U7") as queue:
+        first = {"type": "message", "channel": "C1", "ts": "101.000001", "text": "<@U7> 周三", "user": "U1"}
+
+        async def emit(evt):
+            await channel.event({"team_id": "T7", "type": "event_callback", "event": evt})
+
+        await emit(first)
+        changed = {**first, "text": "<@U7> 周五", "edited": {"user": "U1", "ts": "102.000002"}}
+        edit = {"type": "message", "channel": "C1", "ts": "102.000003", "subtype": "message_changed",
+                "message": changed, "previous_message": first}
+        await emit({**edit, "message": {**changed, "user": "U8"}})
+        await emit({**edit, "message": {**changed, "ts": "108.000003"}})
+        await emit(edit)
+        await emit(edit)
+        await emit({"type": "message", "channel": "C1", "ts": "103.000004", "subtype": "message_deleted",
+                    "previous_message": changed, "deleted_ts": first["ts"]})
+        await emit({**first, "ts": "104.000005", "thread_ts": first["ts"], "text": "取消了吗？"})
+        rows = [await asyncio.wait_for(queue.get(), 2) for _ in range(4)]
+        assert [m.revision.action if m.revision else None for m in rows] == [None, "edit", "recall", None]
+        assert all(m.message_id == first["ts"] for m in rows[:3])
+        assert rows[1].content == changed["text"] and rows[1].timestamp == 102.000002
+        assert "周五" not in rows[2].content and not rows[2].trigger_mind
+        assert rows[3].reply_to_id == first["ts"] and rows[3].addressed_by == "thread"
+        assert (await channel.inbox.db.execute_fetchall("SELECT COUNT(*) FROM messages"))[0][0] == 4

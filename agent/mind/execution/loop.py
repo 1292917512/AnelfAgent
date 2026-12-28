@@ -20,6 +20,7 @@ from agent.mind.execution.completion import (
     _handle_security_leak,
     _handle_summary_round,
 )
+from agent.mind.execution.messages import input_revised
 from agent.mind.execution.model import _invoke_llm_round
 from agent.mind.execution.reply_finalize import finish_think
 from agent.mind.execution.responses import (
@@ -244,6 +245,11 @@ async def _run_think_rounds(
                 route=getattr(result, "route", None),
                 fallback=None if result.usage and result.usage.total_input_tokens > 0 else llm_messages,
             )
+
+            if await input_revised(ctx, state):
+                ctx.execution_steps.append("本轮原话有编辑或撤回，先合并变更再决定如何处理")
+                state.iteration += 1
+                continue
 
             # max_output_tokens 截断恢复：长度截断时注入续写提示
             length = _handle_length_recovery(ctx, state, result)

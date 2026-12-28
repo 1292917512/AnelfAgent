@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 from agent.llm.reply_reasoning import ReplyPreference
 from agent.llm.types import ImageContent
 from agent.memory.recall_policy import RecallPolicy
+from agent.messages.revision import MessageRevision
 from core.tags import (
     Tag,
     format_time,
@@ -86,6 +87,7 @@ class Everything(Nothing):
     created_ts_ns: int = Field(default_factory=time.time_ns)
     source_ts_ns: int = 0
     addressed_by: str = ""
+    revision: MessageRevision | None = None
     _conversation_row_id: int = PrivateAttr(default=0)
     _reply_input_ids: frozenset[int] = PrivateAttr(default=frozenset())
     _reply_recovered: bool = PrivateAttr(default=False)
@@ -136,8 +138,10 @@ class Everything(Nothing):
             tag_name: str = tag.get_tag_name()
             if tag_name == time_tag.get_tag_name():
                 text_tags += get_time_tag(self.created_ts_ns)
-                if self.source_ts_ns and abs(self.source_ts_ns - self.created_ts_ns) >= 30_000_000_000:
+                if self.source_ts_ns and (self.revision or abs(self.source_ts_ns - self.created_ts_ns) >= 30_000_000_000):
                     text_tags += tag_label("sent_at", format_time(self.source_ts_ns))
+                if self.revision:
+                    text_tags += self.revision.header()
                 if self.addressed_by:
                     text_tags += tag_label("addressed_by", self.addressed_by)
             elif tag_name == reply_to_tag.get_tag_name():

@@ -1,6 +1,6 @@
 """Matrix Client-Server API 的房间、私聊和线程。
 
-模型在动态会话中看到已加入房间的明文消息和媒体；加密房间通过本机 Matrix 设备解密。
+模型在动态会话中看到已加入房间的明文、媒体与已核验来源的变更；加密房间通过本机 Matrix 设备解密。
 入站文本、引用和附件贡献动态 token；同步游标和出站事务由频道保存。
 稳定前缀不变。
 """
@@ -169,6 +169,26 @@ class MatrixChannel(ReceivingChannel[MatrixConfig]):
                     await self.event(room, decoded, directs)
                     await self.inbox.db.execute("DELETE FROM matrix_ciphertext WHERE id=?", (mid,))
 
+    async def _original(
+        self, room: str, target: str, directs: dict[str, list[str]],
+    ) -> tuple[str, bool, str, str] | None:
+        """同房间原话的发言人、私聊归属、线程和引用。缺少本地线索时由平台核实。"""
+        saved = await self.inbox.transient(f"original/{room}/{target}")
+        if saved:
+            author, private, session, reply = json.loads(saved)
+            return author, private, session, reply
+        response = await self.http.get(
+            self.api + "/client/v3/rooms/" + path(room) + "/event/" + path(target), headers=self.headers,
+        )
+        if response.status_code in (403, 404):
+            return None
+        response.raise_for_status()
+        event = response.json()
+        if (event.get("room_id") != room or event.get("event_id") != target
+                or event.get("type") != "m.room.message" or not event.get("sender")):
+            return None
+        return _origin(room, event["sender"], event.get("content") or {}, directs)
+
     async def event(self, room: str, evt: dict[str, Any], directs: dict[str, list[str]]) -> None:
         if evt.get("type") == "m.room.encrypted":
             if self.crypto and evt.get("event_id"):
@@ -177,14 +197,34 @@ class MatrixChannel(ReceivingChannel[MatrixConfig]):
                 )
             return
         content = evt.get("content") or {}
-        rel = content.get("m.relates_to") or {}
-        uid, mid = evt.get("sender", ""), evt.get("event_id", "")
-        me = (await self.get_self_info()).user_id
-        if evt.get("type") != "m.room.message" or rel.get("rel_type") == "m.replace" or uid == me or not uid or not mid:
+        if not isinstance(content, dict):
             return
-        private = room in directs.get(uid, [])
+        relation = content.get("m.relates_to") or {}
+        uid, mid = str(evt.get("sender") or ""), str(evt.get("event_id") or "")
+        me = (await self.get_self_info()).user_id
+        if (evt.get("type") not in ("m.room.message", "m.room.redaction")
+                or uid == me or not uid or not mid or not isinstance(relation, dict)):
+            return
+        deleted = evt.get("type") == "m.room.redaction"
+        edited = relation.get("rel_type") == "m.replace"
+        if deleted or edited:
+            target = (evt.get("redacts") or content.get("redacts")) if deleted else relation.get("event_id")
+            if not isinstance(target, str) or not target or target == mid:
+                return
+            origin = await self._original(room, target, directs)
+            if not origin:
+                return
+            author, private, session, reply = origin
+            if not deleted and uid != author:
+                return
+            content = {"body": "消息已撤回"} if deleted else content.get("m.new_content")
+            if not isinstance(content, dict):
+                return
+        else:
+            target = mid
+            author, private, session, reply = _origin(room, uid, content, directs)
         if private:
-            await self.inbox.remember("dm/" + uid, room)
+            await self.inbox.remember("dm/" + author, room)
         media = []
         mime = (content.get("info") or {}).get("mimetype", "")
         body = str(content.get("body") or "")
@@ -203,25 +243,22 @@ class MatrixChannel(ReceivingChannel[MatrixConfig]):
             )
         if not body and not media:
             return
-        root = rel.get("event_id", "") if rel.get("rel_type") == "m.thread" else ""
-        await self.accept(
-            incoming(
-                self.channel_id,
-                room=uid if private else room,
-                user=uid,
-                mid=mid,
-                text=body,
-                group=not private,
-                mentioned=me in (content.get("m.mentions") or {}).get("user_ids", []),
-                media=media,
-                require_mention=self.config.require_mention,
-                percent=self.config.unmentioned_trigger_percent,
-                session="thread:" + root if root else ("room:" + room if private else ""),
-                reply=(rel.get("m.in_reply_to") or {}).get("event_id", ""),
-                timestamp=float(evt["origin_server_ts"]) / 1000,
-            ),
-            room + "/" + mid,
+        mentioned = me in (content.get("m.mentions") or {}).get("user_ids", [])
+        msg = incoming(
+            self.channel_id, room=author if private else room, user=author if private else uid,
+            mid=target, text=body, group=not private, mentioned=mentioned, media=media,
+            require_mention=self.config.require_mention, percent=self.config.unmentioned_trigger_percent,
+            session=session, reply=reply, timestamp=float(evt["origin_server_ts"]) / 1000,
         )
+        if not private:
+            msg.addressed_by = "mention" if mentioned else "thread" if session else ""
+        if deleted or edited:
+            msg.mark_revision("recall" if deleted else "edit", mid)
+        else:
+            await self.inbox.remember_once(
+                f"original/{room}/{mid}", json.dumps([author, private, session, reply]), time.time() + 7 * 86400,
+            )
+        await self.accept(msg, room + "/" + mid)
 
     async def deliver_inbound(self, msg: AdapterMessage) -> None:
         for seg in msg.segments:
@@ -235,7 +272,7 @@ class MatrixChannel(ReceivingChannel[MatrixConfig]):
                 local = Path(
                     await download(self.http, res, channel=self.channel_id, name=seg.file_name, headers=self.headers)
                 )
-                keys = await self.inbox.transient("media/" + msg.message_id)
+                keys = await self.inbox.transient("media/" + (msg.revision.event_id if msg.revision else msg.message_id))
                 if keys:
                     try:
                         await asyncio.to_thread(MatrixCrypto.open_attachment, local, json.loads(keys))
@@ -349,3 +386,13 @@ class MatrixChannel(ReceivingChannel[MatrixConfig]):
 
 
 CHANNEL_CLASS = MatrixChannel
+
+
+def _origin(
+    room: str, sender: str, content: dict[str, Any], directs: dict[str, list[str]],
+) -> tuple[str, bool, str, str]:
+    relation = content.get("m.relates_to") or {}
+    root = relation.get("event_id", "") if relation.get("rel_type") == "m.thread" else ""
+    private = room in directs.get(sender, [])
+    session = "thread:" + root if root else ("room:" + room if private else "")
+    return sender, private, session, (relation.get("m.in_reply_to") or {}).get("event_id", "")

@@ -51,6 +51,10 @@ def inbound(message: discord.Message, bot_id: int, cfg: DiscordConfig) -> Adapte
     if reference and (reference.channel_id != message.channel.id or reference.type != discord.MessageReferenceType.default):
         reference = None
     quoted = reference.resolved if reference else None
+    if reference and quoted is None:
+        cached = reference.cached_message
+        if cached and cached.channel.id == message.channel.id:
+            quoted = cached
     reply_to_bot = isinstance(quoted, discord.Message) and quoted.author.id == bot_id
     mentioned = any(user.id == bot_id for user in message.mentions)
     addressed = private or mentioned or reply_to_bot

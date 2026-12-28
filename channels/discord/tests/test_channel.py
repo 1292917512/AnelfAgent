@@ -180,3 +180,22 @@ async def test_login_failure_closes_transport_and_leaves_restartable_state(monke
         await ch.start()
     assert ch.status == ChannelStatus.ERROR and ch._client is None and ch._task is None
     client.close.assert_awaited_once()
+
+
+async def test_cached_edit_and_recall_are_independent_idempotent_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timezone
+
+    ch = setup_channel()
+    sink = AsyncMock()
+    monkeypatch.setattr(ch, "on_message", sink)
+    message = make_message(attachment=True)
+    assert ch._client is not None
+    await ch.accept(ch._client, message, BOT)
+    message.content = "新的安排"
+    message._edited_timestamp = datetime.now(timezone.utc)
+    for action in ("edit", "edit", "recall", "recall"):
+        await ch.accept(ch._client, message, BOT, change=action)
+    first, edited, removed = (call.args[0] for call in sink.await_args_list)
+    assert first.message_id == edited.message_id == removed.message_id == str(MSG)
+    assert edited.revision.action == "edit" and edited.content == "新的安排"
+    assert removed.revision.action == "recall" and not removed.segments and not removed.trigger_mind

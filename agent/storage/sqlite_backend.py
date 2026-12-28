@@ -14,6 +14,7 @@ import aiosqlite
 
 from agent.messages import build_entity_scope
 from agent.messages.media import MediaMessage
+from agent.messages.revision import MessageRevision
 from agent.storage.session_state import SessionState, accept_message, init_session_state
 from core.log import log
 from core.sqlite_utils import escape_like
@@ -89,6 +90,7 @@ class _ConversationInsert(TypedDict):
     message_ids: NotRequired[tuple[str, ...]]
     reply_to: NotRequired[str]
     source_ts_ns: NotRequired[int]
+    revision: NotRequired[MessageRevision | None]
     media: NotRequired[MediaMessage | None]
     work: NotRequired[WorkReceipt | None]
 
@@ -626,6 +628,7 @@ class SqliteBackend:
         message_ids: tuple[str, ...] = (),
         reply_to: str = "",
         source_ts_ns: int = 0,
+        revision: MessageRevision | None = None,
         media: MediaMessage | None = None,
         work: WorkReceipt | None = None,
     ) -> int | None:
@@ -659,7 +662,12 @@ class SqliteBackend:
                 "SELECT 1 FROM chat_receipts WHERE scope=? AND cid=? AND status='cancelled'", (origin_scope, message_id),
             ):
                 return None
-            if message_id and await self._conversation_has_duplicate(
+            if revision:
+                if role != "user" or not message_id or message_id == revision.event_id:
+                    raise ValueError("修订必须带有原消息 ID 和独立的事件 ID")
+                if await message_index.seen_revision(db, scope_type, scope_id, message_id, revision):
+                    return None
+            elif message_id and await self._conversation_has_duplicate(
                 db, scope_type, scope_id, role, message_id, content, ts_ns, source_ts_ns=source_ts_ns,
             ):
                 return None
@@ -674,7 +682,7 @@ class SqliteBackend:
             )
             row_id = cursor.lastrowid
             assert row_id is not None
-            await message_index.attach(db, row_id, role, content, message_id, message_ids, reply_to, source_ts_ns)
+            await message_index.attach(db, row_id, role, content, message_id, message_ids, reply_to, source_ts_ns, revision)
             if excluded or self.sessions.known_mode(origin_scope) != "normal":
                 self.sessions.has_exclusions = True
             if adapter_key == "webui" and message_id and role == "user":
@@ -1604,6 +1612,23 @@ class SqliteBackend:
             for r in rows
         ]
 
+    async def inputs_revised(
+        self, scope_type: str, scope_id: str, row_ids: frozenset[int], *, after_id: int,
+    ) -> bool:
+        """只核对本轮实际看到的原话是否在读取后收到平台修订。"""
+        if not row_ids:
+            return False
+        db = await self._get_db()
+        return bool(await db.execute_fetchall(
+            "SELECT 1 FROM conversation_message_ids c "
+            "JOIN conversation_messages m ON m.id=c.row_id "
+            "JOIN conversation_message_ids o ON o.message_id=c.message_id "
+            "JOIN conversation_messages old ON old.id=o.row_id AND old.scope_type=m.scope_type AND old.scope_id=m.scope_id "
+            "WHERE c.row_id>? AND c.revision!='' AND m.scope_type=? AND m.scope_id=? "
+            "AND o.row_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+            (after_id, scope_type, scope_id, json.dumps(list(row_ids))),
+        ))
+
     async def find_conversation_by_message_id(
         self,
         message_id: str,
@@ -1627,14 +1652,18 @@ class SqliteBackend:
             conditions.append("m.scope_id=?")
             params.append(scope_id)
         params.append(max(1, min(int(limit), int(candidate_limit))))
+        # 仅在同一来源内比较版本。撤回优先于迟到的原文或编辑，编辑按平台时间排序。
+        order = ("CASE i.revision WHEN 'recall' THEN 2 WHEN 'edit' THEN 1 ELSE 0 END DESC, "
+                 "CASE WHEN i.revision != '' THEN i.source_ts_ns ELSE 0 END DESC, "
+                 if scope_type and scope_id else "")
         rows = await db.execute_fetchall(
-            "SELECT m.id,m.scope_type,m.scope_id,m.role,m.content,m.ts_ns,i.reply_to,i.source_ts_ns "
+            "SELECT m.id,m.scope_type,m.scope_id,m.role,m.content,m.ts_ns,i.reply_to,i.source_ts_ns,i.revision "
             "FROM conversation_message_ids i CROSS JOIN conversation_messages m ON m.id=i.row_id "
-            f"WHERE {' AND '.join(conditions)} ORDER BY m.ts_ns DESC,m.id DESC LIMIT ?", params,
+            f"WHERE {' AND '.join(conditions)} ORDER BY {order}m.ts_ns DESC,m.id DESC LIMIT ?", params,
         )
         return [
             {"id": r[0], "scope_type": r[1], "scope_id": r[2], "role": r[3], "content": r[4],
-             "ts_ns": r[5], "message_id": message_id, "reply_to": r[6], "source_ts_ns": r[7]}
+             "ts_ns": r[5], "message_id": message_id, "reply_to": r[6], "source_ts_ns": r[7], "revision": r[8]}
             for r in rows
         ]
 

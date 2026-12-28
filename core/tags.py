@@ -90,7 +90,7 @@ def replace_tags(text: str, replace: Callable[[str, str], str]) -> str:
 # nickname 已不再渲染（与 name 恒同值），保留剥离以覆盖存量历史行
 _META_TAG_NAMES = (
     "time", "sent_at", "group_name", "channel", "session_id", "message_id",
-    "group_id", "uid", "name", "nickname", "reply_to", "to_me", "addressed_by", "kind", "push",
+    "group_id", "uid", "name", "nickname", "reply_to", "to_me", "addressed_by", "revision", "event_id", "kind", "push",
     "speaker_scope", "face_scope", "delivery_mode", "delivery_status", "delivery_scope",
     "recall_mode", "recall_background", "recall_tag",
     "task_id", "current_task", "notification", "scope", "role", "skill",

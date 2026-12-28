@@ -353,6 +353,7 @@ class ChannelManager(BaseEntity):
             source_timestamp=message.timestamp,
             received_ns=message.received_ns,
             addressed_by=message.addressed_by,
+            revision=message.revision,
             to_me=message.is_to_me,
             images=images,
             media_segments=media_segments,

@@ -95,6 +95,8 @@ class RoundState:
     available_tool_names: frozenset[str] = frozenset()
     tool_view: ToolView = field(default_factory=ToolView)
     message_revision: int | None = None
+    checked_revision_id: int = 0
+    input_revised: bool = False
     timeout_recovery_pending: bool = False
     consecutive_empty_calls: int = 0
     consecutive_tool_errors: int = 0

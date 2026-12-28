@@ -14,6 +14,7 @@ from agent.messages import (
     MessageGroupUser,
     MessageUser,
 )
+from agent.messages.revision import MessageRevision
 from core.event_bus import (
     EVENT_AGENT_STARTED,
     EVENT_AGENT_STOPPED,
@@ -195,6 +196,7 @@ class AgentApp:
         group_name: str = "",
         received_ns: int = 0,
         addressed_by: str = "",
+        revision: MessageRevision | None = None,
         following: tuple[dict[str, Any], ...] = (),
     ) -> None:
         """便捷方法：提交一条消息事件（适配器推荐使用此方法）。
@@ -224,6 +226,7 @@ class AgentApp:
             "source_timestamp": source_timestamp,
             "to_me": to_me,
             "addressed_by": addressed_by,
+            "revision": revision,
             "adapter_key": adapter_key,
             "message_id": resolved_message_id,
             "received_ns": received_ns,
@@ -392,6 +395,7 @@ def _build_message_everything(payload: dict[str, Any]) -> Everything:
         )
     msg._received_ns = int(payload.get("received_ns") or msg.created_ts_ns)
     msg.addressed_by = str(payload.get("addressed_by") or "")
+    msg.revision = payload.get("revision")
     stamp = payload.get("source_timestamp")
     if isinstance(stamp, (int, float)) and 0 < stamp < 9_223_372_036:
         msg.source_ts_ns = int(stamp * 1_000_000_000)

@@ -423,7 +423,7 @@ class ConversationData:
 
         scope_type, scope_id = self._scope_of(anything)
         # 入站去重：webhook 重投/断线重放的副本（同 message_id 同内容）直接丢弃。
-        # 编辑消息带 [编辑] 前缀（内容已变）不受影响
+        # 同一原生 ID 的修订以独立事件 ID 核对。
         adapter_message_id = getattr(anything, "adapter_message_id", "") or ""
         # 以消息到达时间入库，保证对话历史严格按到达时序排列；
         # adapter_key 记录来源频道，供启动时未回复恢复定位回复路由；
@@ -436,6 +436,7 @@ class ConversationData:
             adapter_key=getattr(anything, "adapter_key", "") or "",
             trigger_mind=bool(getattr(anything, "trigger_mind", True)),
             message_id=adapter_message_id, reply_to=anything.reply_to_id, source_ts_ns=anything.source_ts_ns,
+            revision=anything.revision,
         )
         anything._conversation_row_id = row_id or 0
         return row_id is not None
