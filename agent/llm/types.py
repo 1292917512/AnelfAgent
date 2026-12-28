@@ -64,32 +64,36 @@ MessageContent = Union[str, List[dict[str, Any]]]
 """消息 content 类型：纯文本字符串 或 OpenAI 多模态 content 数组。"""
 
 
-def _dig_int(obj: Any, dotted_path: str) -> int:
-    """按点分路径从对象/dict 提取 int（任一层缺失或非法返回 0）。"""
-    current = obj
-    for part in dotted_path.split("."):
-        if current is None:
-            return 0
-        current = current.get(part) if isinstance(current, dict) else getattr(current, part, None)
-    try:
-        return int(current or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _usage_int(obj: Any, name: str) -> int:
-    """从对象或 dict 上安全提取 int 字段。"""
-    return _dig_int(obj, name)
+def usage_count(usage: Any, *paths: str, prefer_nonzero: bool = False) -> int | None:
+    """从供应商字段取非负整数。显式零保留，损坏或缺失的计数不参与记账。"""
+    zero = None
+    for path in paths:
+        value = usage
+        for key in path.split("."):
+            value = value.get(key) if isinstance(value, dict) else getattr(value, key, None)
+        if isinstance(value, str):
+            value = value.strip()
+            if not (0 < len(value) <= 19 and value.isdecimal()):
+                continue
+            value = int(value)
+        elif isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**63:
+            continue
+        if value or not prefer_nonzero:
+            return value
+        zero = 0
+    return zero
 
 
 # 缓存用量字段注册表（点分路径，按声明顺序取第一个非零值）。
 # 供应商差异全部沉淀在这张表里：接入新供应商只需登记字段路径，解析逻辑零分支。
-_CACHE_READ_PATHS: tuple[str, ...] = (
-    "cache_read_input_tokens",              # Anthropic Messages 协议
+_INCLUSIVE_READ_PATHS = (
     "prompt_cache_hit_tokens",              # DeepSeek 磁盘缓存（自动生效）
     "prompt_tokens_details.cached_tokens",  # OpenAI Chat Completions
     "input_tokens_details.cached_tokens",   # OpenAI Responses 协议
 )
+_CACHE_READ_PATHS = ("cache_read_input_tokens", *_INCLUSIVE_READ_PATHS)
 _CHAT_CACHE_WRITE_PATHS = (
     "prompt_tokens_details.cache_creation_input_tokens",  # Chat Completions 显式缓存
     "prompt_tokens_details.cache_write_tokens",     # 同一写入量的别名，不相加
@@ -97,38 +101,23 @@ _CHAT_CACHE_WRITE_PATHS = (
 _CACHE_CREATION_PATHS = ("cache_creation_input_tokens", *_CHAT_CACHE_WRITE_PATHS)
 
 
+def cache_token_counts(usage: Any) -> tuple[int | None, int | None]:
+    """读取与写入各选一个别名。部分网关会把未使用的别名填成零。"""
+    return (
+        usage_count(usage, *_CACHE_READ_PATHS, prefer_nonzero=True),
+        usage_count(usage, *_CACHE_CREATION_PATHS, prefer_nonzero=True),
+    )
+
+
 def cache_tokens_from_usage(usage: Any) -> tuple[int, int]:
-    """从 usage 对象/dict 提取 (cache_read, cache_creation) tokens。
-
-    供 Chat Completions 与 Responses 两条解析路径共用。
-    """
-    if not usage:
-        return 0, 0
-    cache_read = next((v for p in _CACHE_READ_PATHS if (v := _dig_int(usage, p))), 0)
-    cache_creation = next((v for p in _CACHE_CREATION_PATHS if (v := _dig_int(usage, p))), 0)
-    return cache_read, cache_creation
-
-
-def _dig_present(obj: Any, dotted_path: str) -> bool:
-    """按点分路径判断字段是否存在（值为 0 也算存在，区别于 _dig_int）。"""
-    current = obj
-    for part in dotted_path.split("."):
-        if current is None:
-            return False
-        current = current.get(part) if isinstance(current, dict) else getattr(current, part, None)
-    return current is not None
+    """从 usage 对象或字典提取缓存读取量与写入量。"""
+    read, creation = cache_token_counts(usage)
+    return read or 0, creation or 0
 
 
 def usage_has_cache_fields(usage: Any) -> bool:
-    """usage 是否携带缓存统计字段（存在性判定，与命中值无关）。
-
-    用于区分"端点真实未命中"（字段在、值为 0）与"端点不回报"
-    （字段缺失 = 不可观测）——前者显示 0%，后者显示"不可观测"。
-    """
-    if not usage:
-        return False
-    paths = _CACHE_READ_PATHS + _CACHE_CREATION_PATHS
-    return any(_dig_present(usage, p) for p in paths)
+    """区分真实未命中（含有效零值）与缓存字段不可观测。"""
+    return usage_count(usage, *_CACHE_READ_PATHS, *_CACHE_CREATION_PATHS) is not None
 
 
 def usage_prompt_includes_cache(usage: Any) -> bool:
@@ -144,21 +133,9 @@ def usage_prompt_includes_cache(usage: Any) -> bool:
     而无 details 包装 = 原始 Anthropic 记账（input_tokens 不含缓存，
     流式 chunk 与 anthropic 兼容网关透传即此形态），prompt_tokens 需补回。
     """
-    if not usage:
+    if usage_count(usage, *_INCLUSIVE_READ_PATHS, *_CHAT_CACHE_WRITE_PATHS) is not None:
         return True
-    if _dig_present(usage, "prompt_tokens_details.cached_tokens") or any(
-        _dig_present(usage, path) for path in _CHAT_CACHE_WRITE_PATHS
-    ):
-        return True
-    if _dig_present(usage, "input_tokens_details.cached_tokens"):
-        return True
-    if _dig_present(usage, "prompt_cache_hit_tokens"):
-        return True
-    if _dig_present(usage, "cache_read_input_tokens") or _dig_present(
-        usage, "cache_creation_input_tokens"
-    ):
-        return False
-    return True
+    return usage_count(usage, "cache_read_input_tokens", "cache_creation_input_tokens") is None
 
 
 _caliber_conflict_warned = False

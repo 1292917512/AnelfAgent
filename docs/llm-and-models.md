@@ -441,10 +441,12 @@ Jev 自动调节默认关闭，需要至少两个有区别的可用档位。工�
 - **记账口径归一**：提取层按 `usage_prompt_includes_cache` 判定 prompt 是否含缓存（details 包装/
   DeepSeek 命中字段=含；仅原生 Anthropic 字段=不含），命中率一律 `cache_read / total_input_tokens`，
   scope_usage 累计前补回缓存量，输出 `prompt_miss_tokens = prompt - cache_read` 在两种口径下均成立
-- **流式 usage 旁路全字段优先**（`response_parsing.install_usage_tap`/`_merge_sink`）：litellm
-  对未收录模型的流式 chunk 会用本地 tiktoken 估算**伪造 usage**（prompt 虚高 ~1.8 倍、completion
-  清零、缓存 details 丢弃）；旁路捕获原始 chunk 全量字段，见过原始 usage 即全字段以其为准。
-  非流式与 native Responses 路径 usage 透传正常
+- **原始用量优先**（`response_parsing`、`responses.client`）按请求观察供应商原始计数。
+  Chat 流的输入、输出和缓存读写可分帧返回，只有携带有效缓存字段的帧才参与口径判定。
+  非流式 OpenAI 兼容 Chat 在 LiteLLM 镜像缓存字段前读取原始用量。原生 Responses 流在
+  SDK 补算前识别缺失用量。旁路不可用时保留 SDK 解析结果，桥接流沿用其协议转换。
+  显式零值有效，缺失或非法计数不等同于零。没有输入数时保留有效的输出量与总数，
+  不计算缓存命中率。升级 LiteLLM 应验证两种协议的流式和非流式用量、并发隔离与提前关闭。
 - **占用锚点归一**：上下文占用（压缩触发锚 / token 预算提醒 / usage_percent）一律用归一化
   `total_input_tokens`（+completion）——独占口径（原生 Anthropic）下原始 prompt_tokens 不含缓存
   读写，以其为锚会低估占用、压缩触发偏晚；think_loop 状态字段收敛为单一 `last_input_tokens`

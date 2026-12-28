@@ -1192,10 +1192,15 @@ class LLMClient(BaseEntity):
             f"LLM chat: {self.config.litellm_model}, msgs={len(kwargs['messages'])}",
             tag="模型",
         )
+        capture = _rp.ChatUsageCapture()
+        if self.config.api_type in {API_TYPE_OPENAI, API_TYPE_AZURE}:
+            kwargs.setdefault("logger_fn", capture.observe)
         resp = await self._start_completion(kwargs, request_observer)
         if request_observer and request_observer.builtin and (choices := getattr(resp, "choices", None)):
             request_observer.observe_chat_message(getattr(choices[0], "message", None))
         parsed = self._parse_response(resp)
+        if capture.observed:
+            parsed.usage = capture.usage
         parsed.reasoning_origin = origin
         return parsed
 

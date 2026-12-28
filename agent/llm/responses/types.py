@@ -17,6 +17,7 @@ from agent.llm.types import (
     ToolCall,
     UsageInfo,
     cache_tokens_from_usage,
+    usage_count,
     usage_has_cache_fields,
     usage_prompt_includes_cache,
 )
@@ -43,17 +44,20 @@ class ResponseUsage:
     raw: dict[str, Any] = field(default_factory=dict)
 
     def to_usage_info(self) -> UsageInfo:
-        cache_read, cache_creation = cache_tokens_from_usage(self.raw)
+        # 输入缺失时无从计算分母，仍保留可用的输出量与总数。原生独占口径允许输入为零。
+        has_input = self.input_tokens > 0 or usage_count(self.raw, "input_tokens", "prompt_tokens") is not None
+        source = self.raw if has_input else {}
+        cache_read, cache_creation = cache_tokens_from_usage(source)
         return UsageInfo(
             prompt_tokens=self.input_tokens,
             completion_tokens=self.output_tokens,
             total_tokens=self.total_tokens or (self.input_tokens + self.output_tokens),
             cache_read_input_tokens=cache_read,
             cache_creation_input_tokens=cache_creation,
-            prompt_includes_cache=usage_prompt_includes_cache(self.raw),
+            prompt_includes_cache=usage_prompt_includes_cache(source),
             # 与 Chat Completions 路径同纪律：端点未回报缓存字段时标记
             # 不可观测（状态行抑制注入），而非谎报可测的 0% 命中
-            cache_observable=usage_has_cache_fields(self.raw),
+            cache_observable=usage_has_cache_fields(source),
         )
 
 

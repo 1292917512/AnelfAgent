@@ -180,6 +180,82 @@ async def test_litellm_requests_use_shared_proxy_without_serializing_clients(set
 
 
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_usage_is_bound_to_the_original_report(
+    settings: dict, monkeypatch: pytest.MonkeyPatch, protocol: str, stream: bool,
+) -> None:
+    """真实 SDK 会镜像顶层缓存字段，也会在无用量时补入估算，旁路必须按请求隔离。"""
+    from agent.llm.stream_aggregate import aggregate_with_idle_timeout
+    from agent.llm.types import UsageInfo
+
+    counts = {"prompt_tokens": 800, "completion_tokens": 6, "total_tokens": 806}
+    scenarios = [
+        {**counts, "cache_read_input_tokens": 500, "cache_creation_input_tokens": 50},
+        {**counts, "prompt_tokens_details": {"cached_tokens": 0}},
+        {"completion_tokens": 6, "cache_read_input_tokens": 500},
+        None,
+    ]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert "logger_fn" not in body
+        if protocol == "responses":
+            source = scenarios[int(body["input"])]
+            aliases = {"prompt_tokens": "input_tokens", "completion_tokens": "output_tokens",
+                       "prompt_tokens_details": "input_tokens_details"}
+            data = {"object": "response", "id": "resp_1", "model": body["model"], "created_at": 1,
+                    "status": "completed", "output": [{"id": "msg_1", "type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "ok", "annotations": []}]}],
+                    "usage": {aliases.get(k, k): v for k, v in source.items()} if source else None}
+            if not stream:
+                return httpx.Response(200, json=data)
+            event = {"type": "response.completed", "sequence_number": 1, "response": data}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n")
+        usage = scenarios[int(body["messages"][0]["content"])]
+        data = {"id": "chatcmpl_1", "created": 1, "model": body["model"]}
+        message = {"role": "assistant", "content": "ok"}
+        if not stream:
+            return httpx.Response(200, json={
+                **data, "object": "chat.completion", "usage": usage,
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+            })
+        chunk = {**data, "object": "chat.completion.chunk"}
+        frames = [{**chunk, "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+                  for delta, reason in [(message, None), ({}, "stop")]]
+        if usage:
+            fields = dict(usage)
+            completion = fields.pop("completion_tokens")
+            frames.extend({**chunk, "choices": [], "usage": part} for part in (fields, {"completion_tokens": completion}))
+        content = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content + "data: [DONE]\n\n")
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    client = LLMClient(LLMClientConfig(
+        model="gpt-5-mini", chat_protocol=protocol, api_key="test-fixture",
+        base_url="https://usage.example.test/v1",
+    ))
+
+    async def fetch(index: int) -> UsageInfo | None:
+        history = [{"role": "user", "content": str(index)}]
+        if stream:
+            result = await aggregate_with_idle_timeout(client.chat_stream(history), idle_timeout=10)
+        else:
+            result = await client.chat(history)
+        assert result.content == "ok"
+        return result.usage
+
+    try:
+        results = await asyncio.gather(*(fetch(i) for i in range(len(scenarios))))
+    finally:
+        await client.close()
+    assert results == [
+        UsageInfo(800, 6, 806, 500, 50, prompt_includes_cache=False), UsageInfo(800, 6, 806),
+        UsageInfo(completion_tokens=6, total_tokens=6, cache_observable=False), None,
+    ]
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
 async def test_stopping_after_first_delta_releases_http_stream(
     settings: dict, monkeypatch: pytest.MonkeyPatch, protocol: str,
 ) -> None:

@@ -21,9 +21,8 @@ from agent.llm.types import (
     ChatResult,
     ChatStreamDelta,
     UsageInfo,
-    _usage_int,
-    cache_tokens_from_usage,
-    usage_has_cache_fields,
+    cache_token_counts,
+    usage_count,
     usage_prompt_includes_cache,
 )
 
@@ -70,6 +69,30 @@ def parse_internal_array(raw: str) -> list[Any]:
     return items
 
 
+class ChatUsageCapture:
+    """通过 LiteLLM 的单次调用回调辨认非流式 Chat 网关的原始缓存口径。"""
+
+    def __init__(self) -> None:
+        self.observed = False
+        self.usage: UsageInfo | None = None
+
+    def observe(self, details: dict[str, Any]) -> None:
+        """只保留用量。库会把顶层缓存字段镜像到 details，届时已无法区分原始口径。"""
+        self.observed = False
+        self.usage = None
+        original = details.get("original_response")
+        if isinstance(original, str):
+            try:
+                original = json.loads(original)
+            except (ValueError, RecursionError):
+                return
+        if not isinstance(original, dict):
+            return
+        if original.get("object") == "chat.completion" or isinstance(original.get("usage"), dict):
+            self.observed = True
+            self.usage = _usage_from_object(original.get("usage"))
+
+
 def install_usage_tap(stream: Any) -> Optional[Dict[str, Any]]:
     """给 litellm 流式包装器装原始 usage 旁路，返回汇合槽（无旁路时 None）。
 
@@ -83,9 +106,8 @@ def install_usage_tap(stream: Any) -> Optional[Dict[str, Any]]:
     litellm 内部结构变化（属性缺失）时不装旁路，优雅降级为现状
     （字段缺失 = 不可观测），零侵入风险。
 
-    汇合槽键：seen=原始流出现过 usage；fields=usage 携带缓存字段（存在性，
-    与值无关）；includes=原始 usage 的记账口径（prompt 是否含缓存）；
-    prompt/completion/total=原始真实 token 数；read/creation=非零缓存值。
+    汇合槽键：seen=原始流出现过 usage；fields=有效缓存计数（包括零值）；
+    includes=prompt 是否含缓存；prompt/completion/total/read/creation=原始计数。
     """
     raw = getattr(stream, "completion_stream", None)
     if raw is None or not hasattr(raw, "__aiter__"):
@@ -124,101 +146,65 @@ class _UsageTap(AsyncIterator[Any]):
         choices = getattr(raw_chunk, "choices", None)
         if choices and (encrypted := _encrypted_content(getattr(choices[0], "delta", None))):
             sink["encrypted_content"] = encrypted
-        usage = getattr(raw_chunk, "usage", None)
+        if not sink.get("chat"):
+            kind = raw_chunk.get("object") if isinstance(raw_chunk, dict) else getattr(raw_chunk, "object", None)
+            if kind == "chat.completion.chunk":
+                sink["chat"] = True
+        usage = raw_chunk.get("usage") if isinstance(raw_chunk, dict) else getattr(raw_chunk, "usage", None)
         if usage is not None:
             sink["seen"] = True
-            prompt = _usage_int(usage, "prompt_tokens")
-            completion = _usage_int(usage, "completion_tokens")
-            total = _usage_int(usage, "total_tokens")
-            if prompt:
-                sink["prompt"] = prompt
-            if completion:
-                sink["completion"] = completion
-            if total:
-                sink["total"] = total
-            # 记账口径（prompt 是否含缓存）随原始 usage 的字段形态判定
-            sink["includes"] = usage_prompt_includes_cache(usage)
-            if usage_has_cache_fields(usage):
+            read, creation = cache_token_counts(usage)
+            for key, count in (
+                ("prompt", usage_count(usage, "prompt_tokens", "input_tokens")),
+                ("completion", usage_count(usage, "completion_tokens", "output_tokens")),
+                ("total", usage_count(usage, "total_tokens")),
+                ("read", read),
+                ("creation", creation),
+            ):
+                if count is not None:
+                    sink[key] = count
+            # 输出量可能在后续帧单独返回，不得覆盖先前的口径。跨帧出现 details 时同样优先。
+            if read is not None or creation is not None:
                 sink["fields"] = True
-            read, creation = cache_tokens_from_usage(usage)
-            if read:
-                sink["read"] = read
-            if creation:
-                sink["creation"] = creation
+                sink["includes"] = sink.get("includes", False) or usage_prompt_includes_cache(usage)
         return raw_chunk
 
 
 def _merge_sink(usage: Optional[UsageInfo], sink: Optional[Dict[str, Any]]) -> Optional[UsageInfo]:
-    """用旁路汇合槽补全 UsageInfo：真实 token 数值 + 可观测性动态判定。
-
-    旁路见过原始 usage（sink 有 prompt）时全字段以原始值为准——主路
-    litellm 数值可能是对未收录模型的 tiktoken 估算（尺度与端点真实
-    token 不一致，混入会把缓存命中率拉向 ~50% 的数学假象），口径也随
-    原始 usage 的字段形态判定。旁路未见原始 usage 时保持主路数值，
-    仅在缓存值来自旁路时按其口径修正（Anthropic 网关上 litellm 主路
-    未补回缓存量的形态）。
-
-    可观测性：旁路见过原始 usage 但其上无缓存字段 ⇒ 端点流式不回报
-    （不可观测，而非真实 0%）；主路有值时一律不动。
-    """
-    if usage is None:
-        if not sink or not sink.get("prompt"):
-            return usage
-        # 主路 usage 缺失但旁路见过原始 usage：以旁路真实值构造，
-        # 避免端点已回报的用量被静默丢弃
-        prompt = sink["prompt"]
+    """原始流有输入量时，以同一来源的计数与口径为准，避免混用 LiteLLM 估算值。"""
+    if not sink:
+        return usage
+    if sink.get("chat") or "prompt" in sink:
+        # 原始 Chat 帧未报告输入时，SDK 补出的零不能与缓存数拼成 100% 命中。
+        if "prompt" not in sink and "completion" not in sink and "total" not in sink:
+            return None
+        prompt = sink.get("prompt", 0)
         completion = sink.get("completion", 0)
         return UsageInfo(
             prompt_tokens=prompt,
             completion_tokens=completion,
             total_tokens=sink.get("total") or prompt + completion,
-            cache_read_input_tokens=sink.get("read", 0),
-            cache_creation_input_tokens=sink.get("creation", 0),
-            cache_observable=bool(sink.get("fields")),
-            prompt_includes_cache=bool(sink.get("includes", True)),
+            cache_read_input_tokens=sink.get("read", 0) if "prompt" in sink else 0,
+            cache_creation_input_tokens=sink.get("creation", 0) if "prompt" in sink else 0,
+            cache_observable="prompt" in sink and bool(sink.get("fields")),
+            prompt_includes_cache="prompt" not in sink or bool(sink.get("includes", True)),
         )
-    if not sink:
+    if usage is None or not sink.get("fields") or not usage.prompt_tokens:
         return usage
-    prompt = usage.prompt_tokens
-    completion = usage.completion_tokens
-    total = usage.total_tokens
-    read = usage.cache_read_input_tokens
-    creation = usage.cache_creation_input_tokens
-    includes = usage.prompt_includes_cache
-    if sink.get("prompt"):
-        prompt = sink["prompt"]
-        completion = sink.get("completion", 0)
-        total = sink.get("total") or prompt + completion
-        read = sink.get("read", 0)
-        creation = sink.get("creation", 0)
-        includes = bool(sink.get("includes", True))
-    else:
-        read = read or sink.get("read", 0)
-        creation = creation or sink.get("creation", 0)
-        if sink.get("includes") is False and (
-            read != usage.cache_read_input_tokens
-            or creation != usage.cache_creation_input_tokens
-        ):
-            includes = False
-    observable = usage.cache_observable or bool(sink.get("fields"))
-    if (
-        prompt == usage.prompt_tokens
-        and completion == usage.completion_tokens
-        and total == usage.total_tokens
-        and read == usage.cache_read_input_tokens
-        and creation == usage.cache_creation_input_tokens
-        and observable == usage.cache_observable
-        and includes == usage.prompt_includes_cache
-    ):
+    # 仅补回主路转换时丢失的缓存值，保留主路已经换算过的输入与口径。
+    read = usage.cache_read_input_tokens or sink.get("read", 0)
+    creation = usage.cache_creation_input_tokens or sink.get("creation", 0)
+    changed = read != usage.cache_read_input_tokens or creation != usage.cache_creation_input_tokens
+    if not changed and usage.cache_observable:
         return usage
     return UsageInfo(
-        prompt_tokens=prompt,
-        completion_tokens=completion,
-        total_tokens=total,
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        total_tokens=usage.total_tokens,
         cache_read_input_tokens=read,
         cache_creation_input_tokens=creation,
-        cache_observable=observable,
-        prompt_includes_cache=includes,
+        cache_observable=True,
+        prompt_includes_cache=usage.prompt_includes_cache and not (changed and sink.get("includes") is False),
     )
 
 
@@ -315,6 +301,7 @@ async def _iter_stream(
     thinking_acc = _ThinkingAccumulator()
     tool_stream = ToolCallStream(tc_bufs)
     finished = False
+    last_usage = None
     async for chunk in stream:
         if observer and observer.speed:
             observer.speed.observe(chunk)
@@ -322,6 +309,8 @@ async def _iter_stream(
         chunk_usage = _merge_sink(
             _usage_from_object(getattr(chunk, "usage", None)), usage_sink,
         )
+        if chunk_usage is not None:
+            last_usage = chunk_usage
         # 末帧之后仍可能收到单独的用量，不能重新开启工具批次。
         if finished or not choices:
             if chunk_usage:
@@ -369,6 +358,11 @@ async def _iter_stream(
     if tc_bufs:
         tc_bufs.clear()
         raise ValueError("tool_call 流缺少终态，无法确认整批调用")
+    # SDK 可能消费了原始尾帧却不再产出增量，正常结束时补交尚未透传的计数。
+    if usage_sink and usage_sink.get("seen"):
+        final_usage = _merge_sink(None, usage_sink)
+        if final_usage is not None and final_usage != last_usage:
+            yield ChatStreamDelta(usage=final_usage)
 
 
 def _parse_response(resp: Any) -> ChatResult:
@@ -413,31 +407,22 @@ def _extract_usage(resp: Any) -> Optional[UsageInfo]:
 def _usage_from_object(usage: Any) -> Optional[UsageInfo]:
     if not usage:
         return None
-    cache_read, cache_creation = cache_tokens_from_usage(usage)
-    result = UsageInfo(
-        prompt_tokens=_int_attr(usage, "prompt_tokens"),
-        completion_tokens=_int_attr(usage, "completion_tokens"),
-        total_tokens=_int_attr(usage, "total_tokens"),
-        cache_read_input_tokens=cache_read,
-        cache_creation_input_tokens=cache_creation,
-        # 字段存在性即观测性：字段在值为 0 = 真实未命中；字段缺失 = 端点不回报
-        cache_observable=usage_has_cache_fields(usage),
-        # 记账口径归一（Anthropic 原生口径 prompt 不含缓存）
-        prompt_includes_cache=usage_prompt_includes_cache(usage),
+    prompt = usage_count(usage, "prompt_tokens", "input_tokens")
+    completion = usage_count(usage, "completion_tokens", "output_tokens")
+    total = usage_count(usage, "total_tokens")
+    if prompt is None and completion is None and total is None:
+        return None
+    read, creation = cache_token_counts(usage) if prompt is not None else (None, None)
+    return UsageInfo(
+        prompt_tokens=prompt or 0,
+        completion_tokens=completion or 0,
+        total_tokens=total or (prompt or 0) + (completion or 0),
+        cache_read_input_tokens=read or 0,
+        cache_creation_input_tokens=creation or 0,
+        cache_observable=read is not None or creation is not None,
+        prompt_includes_cache=prompt is None or usage_prompt_includes_cache(usage),
     )
-    return result if result.total_tokens or result.prompt_tokens or result.completion_tokens else None
 
-
-def _int_attr(obj: Any, name: str) -> int:
-    """从对象或 dict 上安全提取 int 字段。"""
-    if isinstance(obj, dict):
-        value = obj.get(name, 0)
-    else:
-        value = getattr(obj, name, 0)
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
 
 def _extract_reasoning(msg: Any, raw_response: Optional[dict] = None) -> str:
     """从响应中提取推理内容。

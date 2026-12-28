@@ -34,7 +34,7 @@ from agent.llm.responses.types import (
     event_is_terminal,
     tool_item_complete,
 )
-from agent.llm.types import ToolCall
+from agent.llm.types import ToolCall, usage_count
 from core.log import debug, log
 
 
@@ -65,22 +65,16 @@ def _extract_usage(raw: dict[str, Any]) -> Optional[ResponseUsage]:
     if not usage:
         return None
     if not isinstance(usage, dict):
-        usage = _as_dict(usage)
-    input_tokens = int(
-        usage.get("input_tokens")
-        or usage.get("prompt_tokens")
-        or 0
-    )
-    output_tokens = int(
-        usage.get("output_tokens")
-        or usage.get("completion_tokens")
-        or 0
-    )
-    total_tokens = int(usage.get("total_tokens") or (input_tokens + output_tokens))
+        usage = _as_dict(usage) or getattr(usage, "__dict__", {})
+    input_tokens = usage_count(usage, "input_tokens", "prompt_tokens")
+    output_tokens = usage_count(usage, "output_tokens", "completion_tokens")
+    total_tokens = usage_count(usage, "total_tokens")
+    if input_tokens is None and output_tokens is None and total_tokens is None:
+        return None
     return ResponseUsage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=total_tokens,
+        input_tokens=input_tokens or 0,
+        output_tokens=output_tokens or 0,
+        total_tokens=total_tokens or (input_tokens or 0) + (output_tokens or 0),
         raw=usage,
     )
 
@@ -170,6 +164,34 @@ def parse_responses_payload(
         transport=transport,
         raw=raw,
     )
+
+
+class _ReportedUsage:
+    """在原生 Responses 的解析入口观察终帧，区分供应商用量与 SDK 补算。"""
+
+    def __init__(self, provider: Any) -> None:
+        self._provider = provider
+        self.missing = False
+
+    @classmethod
+    def attach(cls, stream: Any) -> _ReportedUsage | None:
+        """只替换原生流自己持有的引用，不修改共享配置，未暴露转换器时走 SDK 原结果。"""
+        provider = getattr(stream, "__dict__", {}).get("responses_api_provider_config")
+        if not callable(getattr(provider, "transform_streaming_response", None)):
+            return None
+        report = cls(provider)
+        stream.responses_api_provider_config = report
+        return report
+
+    def __getattr__(self, key: str) -> Any:
+        return getattr(self._provider, key)
+
+    def transform_streaming_response(self, *args: Any, **kwargs: Any) -> Any:
+        frame = kwargs.get("parsed_chunk")
+        if isinstance(frame, dict) and frame.get("type") in ("response.completed", "response.incomplete"):
+            response = frame.get("response")
+            self.missing = isinstance(response, dict) and response.get("usage") is None
+        return self._provider.transform_streaming_response(*args, **kwargs)
 
 
 def normalize_stream_event(event: Any) -> ResponseStreamEvent:
@@ -534,8 +556,13 @@ class ResponsesClient:
             raise TypeError("Responses 流式调用未返回异步流")
         saw_terminal = False
         try:
+            report = _ReportedUsage.attach(stream) if self.route.transport == TransportMode.NATIVE else None
             async for event in network_stream(self.http_client, aiter(stream)):
                 normalized = normalize_stream_event(event)
+                if report and report.missing and normalized.is_terminal:
+                    body = normalized.data.get("response")
+                    if isinstance(body, dict) and body.get("usage") is not None:
+                        normalized.data = {**normalized.data, "response": {**body, "usage": None}}
                 if request_observer and request_observer.speed and normalized.type == "response.completed":
                     request_observer.speed.observe(normalized.data.get("response") or normalized.data)
                 if normalized.is_terminal:

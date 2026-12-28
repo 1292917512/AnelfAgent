@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 
 import pytest
@@ -110,6 +111,18 @@ class TestChatCompletionsUsage:
 
 
 class TestResponsesUsage:
+    @pytest.mark.parametrize("invalid", [-1, 1.25, float("inf"), float("nan"), True, "bad", 2**63])
+    def test_invalid_counter_does_not_discard_output_or_create_a_cache_sample(self, invalid: object) -> None:
+        from agent.llm.responses.client import parse_responses_payload
+
+        raw = {"input_tokens": "800", "output_tokens": 6, "input_tokens_details": {"cached_tokens": invalid}}
+        for info in (_usage_from_object(raw), parse_responses_payload({"usage": raw}).to_chat_result().usage):
+            assert info == UsageInfo(prompt_tokens=800, completion_tokens=6, total_tokens=806, cache_observable=False)
+        broken = {"input_tokens": invalid, "output_tokens": "6", "total_tokens": 806, "cache_read_input_tokens": 500}
+        result = parse_responses_payload({"output_text": "ok", "usage": broken}).to_chat_result()
+        assert result.content == "ok"
+        assert result.usage == UsageInfo(completion_tokens=6, total_tokens=806, cache_observable=False)
+
     def test_input_tokens_details(self) -> None:
         """Responses 协议 input_tokens_details.cached_tokens。"""
         usage = ResponseUsage(
@@ -285,6 +298,27 @@ class TestInstallUsageTap:
             "seen": True, "prompt": 22819, "completion": 100, "total": 22919,
             "includes": True, "fields": True, "read": 22784,
         }
+
+    @pytest.mark.parametrize("prompt", [0, 800])
+    async def test_split_usage_survives_filtered_tail(self, prompt: int) -> None:
+        from agent.llm.response_parsing import _iter_stream, install_usage_tap
+
+        async def frames() -> AsyncIterator[dict[str, object]]:
+            for part in ({"input_tokens": prompt}, {"cache_read_input_tokens": 500},
+                         {"cache_creation_input_tokens": 50}, {"output_tokens": 6}):
+                yield {"usage": part}
+
+        stream = SimpleNamespace(completion_stream=frames())
+        sink = install_usage_tap(stream)
+
+        async def filtered() -> AsyncIterator[SimpleNamespace]:
+            yield SimpleNamespace(choices=[], usage=None)
+            async for _ in stream.completion_stream:
+                pass
+
+        values = [d.usage async for d in _iter_stream(filtered(), {}, sink) if d.usage]
+        assert values == [UsageInfo(prompt, 6, prompt + 6, 500, 50, prompt_includes_cache=False)]
+        assert values[0].cache_hit_rate == pytest.approx(500 / (prompt + 550))
 
     def test_tap_not_installed_without_completion_stream(self) -> None:
         """litellm 内部结构变化（无 completion_stream）时不装旁路，优雅降级。"""
