@@ -117,6 +117,8 @@ class ToolView:
 
     def __init__(self) -> None:
         self.tools: list[dict] | None = None
+        # 同一条回复的后续请求沿用已降级的工具目录，不影响并发会话或下一条回复。
+        self.builtin_disabled: set[str] = set()
         self._batches: list[_Batch] = []
         self._deferred: set[str] = set()
         self._budget: int | None = None

@@ -19,12 +19,13 @@ from agent.llm.responses.types import TOOL_ITEM_TYPES
 from agent.llm.retry import retry_after_headers
 from agent.llm.types import ChatStreamDelta
 
-from . import ProviderError
+from . import DRIVERS, ProviderError
 from .openai_oauth import RESOURCE, OpenAISession
 from .openai_speed import remember_rejection, save_catalog
 from .response_events import response_events
 
 if TYPE_CHECKING:
+    from agent.llm.builtin_recovery import BuiltinRun
     from agent.llm.llm_client import LLMClient
     from agent.llm.request_observation import RequestObservation
 
@@ -56,10 +57,14 @@ def _model(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _tools(request: dict[str, Any], raw: list[dict], choice: Any, search: bool) -> None:
+def _tools(request: dict[str, Any], raw: list[dict], choice: Any, allowed: frozenset[str]) -> None:
     # 强制具体函数时只暴露该函数。保留 required 语义，避免限定名与裸名混用。
     functions = []
+    hosted = {}
     for tool in raw:
+        if tool.get("type") in allowed:
+            hosted[tool["type"]] = {"type": tool["type"]}
+            continue
         if tool.get("type") not in ("function", "custom"):
             raise ProviderError("此账号接口不支持该工具类型", fallback=False)
         if tool["type"] == "function":
@@ -69,12 +74,11 @@ def _tools(request: dict[str, Any], raw: list[dict], choice: Any, search: bool) 
         functions = [f for f in functions if f["name"] == choice.get("name")]
         if not functions:
             raise ProviderError("未找到指定工具", fallback=False)
-        choice, search = "required", False
+        choice = "required"
     tools = []
     if functions:
         tools.append({"type": "namespace", "name": _NAMESPACE, "description": "AnelfAgent tools", "tools": functions})
-    if search and choice not in ("required", "none"):
-        tools.append({"type": "web_search"})
+    tools.extend(hosted.values())
     if tools:
         request["tools"] = tools
         if choice in ("auto", "required", "none"):
@@ -82,14 +86,14 @@ def _tools(request: dict[str, Any], raw: list[dict], choice: Any, search: bool) 
 
 
 def request_body(
-    client: LLMClient, messages: list[dict], options: dict | None, tools: list[dict] | None, tool_choice: Any
+    client: LLMClient, messages: list[dict], options: dict | None, tools: list[dict] | None, tool_choice: Any,
+    *, builtin: BuiltinRun | None = None,
 ) -> dict[str, Any]:
     """复用已有消息、思考档位和工具协议投影，仅允许套餐支持的字段上行。"""
     cfg = client.config
-    builtins = cfg.normalized_builtin_tools()
-    if any(t["type"] != "web_search" for t in builtins):
-        raise ProviderError("套餐仅支持内置联网搜索，其他工具请通过本地工具接入", fallback=False)
-    base = client._build_responses_kwargs(messages, options, tools, tool_choice)
+    if any(tool.get("type") not in ("function", "custom") for tool in tools or ()):
+        raise ProviderError("请在模型配置中声明供应商内置工具", category="param_error")
+    base = client._build_responses_kwargs(messages, options, tools, tool_choice, builtin=builtin)
     items = base["input"]
     if isinstance(items, str):
         items = [{"role": "user", "content": items}]
@@ -123,8 +127,7 @@ def request_body(
         text["format"] = {**fmt.get("json_schema", {}), "type": fmt["type"]}
     if text:
         body["text"] = text
-    raw = [t for t in (base.get("tools") or []) if t["type"] != "web_search"]
-    _tools(body, raw, base.get("tool_choice"), bool(builtins and tools))
+    _tools(body, base.get("tools") or [], base.get("tool_choice"), DRIVERS[cfg.api_type].builtin_tools)
     return body
 
 
@@ -212,10 +215,11 @@ class ChatGPT(OpenAISession):
         request_observer: RequestObservation | None = None,
     ) -> AsyncGenerator[ChatStreamDelta, None]:
         started = False
-        stream_text = ResponseStreamText()
+        stream_text = ResponseStreamText(request_observer)
         cfg = client.config
         origin = endpoint_key(cfg, ChatProtocol.RESPONSES)
-        body = request_body(client, messages, options, tools, tool_choice)
+        body = request_body(client, messages, options, tools, tool_choice,
+                            builtin=request_observer.builtin if request_observer else None)
         token = ""
         try:
             token = await self.token()
@@ -240,6 +244,11 @@ class ChatGPT(OpenAISession):
                 async for obj in response_events(response):
                     kind = obj["type"]
                     payload = obj.get("response") or obj
+                    delta = stream_text.delta(kind, obj)
+                    if stream_text.replay_blocked or delta is not None:
+                        started = True
+                        if request_observer:
+                            request_observer.block_replay()
                     if kind in (
                         "response.failed",
                         "response.error",
@@ -247,13 +256,6 @@ class ChatGPT(OpenAISession):
                         "response.cancelled",
                     ):
                         await self._failure(response, payload, started)
-                    delta = stream_text.delta(kind, obj)
-                    if kind.startswith("response.web_search_call.") or delta is not None:
-                        started = True
-                        if request_observer:
-                            request_observer.replay_blocked = True
-                            if request_observer.speed:
-                                request_observer.speed.started = True
                     if delta is not None:
                         yield delta
                     elif kind in ("response.completed", "response.incomplete"):

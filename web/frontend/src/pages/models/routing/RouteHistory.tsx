@@ -5,8 +5,20 @@ import { PageSkeleton, QueryError } from "@/components/common/AsyncState";
 import { SpeedReceipt } from "@/components/models/SpeedControls";
 import { Button } from "@/components/ui";
 import { modelsApi } from "@/lib/api";
-import type { RouteRecord } from "@/lib/types";
+import type { RouteRecord, RouteStep } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+function BuiltinDetails({ step }: { step: RouteStep }) {
+  const { t } = useTranslation("models");
+  const { builtin_tools: tools, builtin_events: events, builtin_fallback: fallback } = step;
+  if (!tools?.length && !events?.length && !fallback) return null;
+  return <div className="mt-1 space-y-0.5 break-words text-muted">
+    {!!tools?.length && <p>{t("routing.builtin.offered", { names: tools.join(", ") })}</p>}
+    {!!events?.length && <p>{t("routing.builtin.observed", { names: events.join(", ") })}</p>}
+    {fallback && <p className="text-warn">{t(`routing.builtin.${fallback}`)}</p>}
+    {step.intermediate_tokens != null && <p>{t("routing.builtin.tokens", { count: step.intermediate_tokens })}</p>}
+  </div>;
+}
 
 function RecordRow({ entry }: { entry: RouteRecord }) {
   const { t } = useTranslation("models");
@@ -24,6 +36,8 @@ function RecordRow({ entry }: { entry: RouteRecord }) {
           </span>
           {entry.billing && <span className="text-muted">{t(`routing.billing.${entry.billing}`)}</span>}
           <SpeedReceipt report={entry} />
+          {entry.steps.some(step => step.builtin_fallback) &&
+            <span className="text-warn">{t("routing.builtin.badge")}</span>}
         </span>
         <span className="block truncate text-sm text-heading" title={entry.model_id}>
           {entry.fallback && <span className="text-muted">{entry.requested} → </span>}
@@ -54,6 +68,7 @@ function RecordRow({ entry }: { entry: RouteRecord }) {
               {step.reason && " · " + reason(step.reason)}
             </div>
             {entry.steps.length > 1 && <SpeedReceipt report={step} />}
+            <BuiltinDetails step={step} />
           </div>
           <span className="shrink-0 tabular-nums text-muted">{step.duration_ms.toLocaleString()} ms</span>
         </li>)}

@@ -7,6 +7,7 @@ export interface AccountProvider {
   disconnect_help_url?: string;
   usage_url: string;
   features: string[];
+  builtin_tools?: string[];
   protocol: string;
 }
 

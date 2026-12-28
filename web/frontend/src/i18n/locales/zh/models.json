@@ -91,6 +91,17 @@
     "historyHint": "仅显示本次服务启动后最近 30 条路由记录。展开可查看尝试顺序和跳过原因，不保存对话内容或密钥。",
     "emptyHistory": "还没有路由记录。",
     "switched": "已回退",
+    "builtin": {
+      "badge": "内置工具已降级",
+      "offered": "已声明内置工具 {{names}}",
+      "observed": "收到工具事件 {{names}}",
+      "tool_only": "收到工具事件，未收到答案。已恢复本地工具供模型继续处理。",
+      "empty": "模型未返回正文或工具调用。已恢复本地工具。",
+      "rejected": "供应商拒绝内置工具参数。已恢复本地工具。",
+      "unsupported": "当前协议不支持所选内置工具，已保留本地工具。",
+      "turn": "本轮继续使用本地工具。",
+      "tokens": "未交付的请求另计 {{count}} tokens"
+    },
     "actualEffort": "思考 {{effort}}",
     "tokensIn": "输入 {{count}} tokens",
     "tokensOut": "输出 {{count}} tokens",
@@ -137,6 +148,8 @@
       "quota": "额度已用尽",
       "auth": "鉴权失败",
       "provider_error": "供应商请求失败",
+      "builtin_no_output": "恢复本地工具后仍无有效响应",
+      "builtin_unsafe": "无法确认工具执行结果，已停止自动重发",
       "rate_limit": "请求频率受限",
       "server_error": "服务端错误",
       "timeout": "请求超时",
@@ -204,7 +217,7 @@
     "detailed": "详细",
     "summary": "显示模型提供的推理摘要",
     "web": "允许供应商联网搜索",
-    "limits": "这些选项取决于模型和工作区权限。内置搜索在供应商侧执行。保存并测试会消耗套餐额度。"
+    "limits": "可用功能取决于模型和工作区权限。供应商的只读工具没有返回正文或本地调用时，系统可恢复本地工具并再请求一次。测试和重试都会消耗套餐额度。"
   },
   "setupGuide": {
     "title": "尚未配置可用的对话模型",
@@ -497,7 +510,7 @@
     "chat_protocolHint": "responses = 直连官方 /responses 接口（anthropic 等无官方端点的经桥接）；auto = 优先 Responses，端点不支持自动回退 Chat Completions",
     "temperatureHint": "留空 = 不下发，由模型默认决定",
     "builtin_tools": "内置工具",
-    "builtin_toolsHint": "供应商服务端执行的内置工具（逗号分隔），与本地同名工具冲突时内置优先；常见：web_search, web_extractor, code_interpreter, t2i_search, i2i_search"
+    "builtin_toolsHint": "用逗号分隔名称或 JSON 声明，例如 web_search, code_interpreter。只有本次启用的内置工具会替代同名本地工具。只读工具无有效输出时，可恢复本地工具再请求一次，可能产生额外费用。"
   },
   "chatProtocol": {
     "chat_completions": "Chat Completions",

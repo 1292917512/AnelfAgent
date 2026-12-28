@@ -44,6 +44,7 @@ class ProviderControl:
         }
         if spec.account:
             result["features"] = list(spec.account.features)
+            result["builtin_tools"] = sorted(spec.account.builtin_tools)
             try:
                 status = self.account(provider_id).status()
                 result["account"] = self.public_status(status)

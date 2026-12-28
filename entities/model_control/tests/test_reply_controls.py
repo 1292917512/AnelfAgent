@@ -190,8 +190,11 @@ async def test_route_patch_keeps_cost_rules_and_rejects_stale_write(env: SimpleN
     assert loaded.routing_settings()["policy"] == two["policy"]
     trace = env.llm_manager.route_history.begin("reply")
     trace.attempt(env.llm, loaded.router.policy)
+    trace.builtin = {"builtin_tools": ["web_search"], "builtin_fallback": "empty", "intermediate_tokens": 15}
     trace.complete()
-    assert (await call("get_model_routing", history_limit=1))["history"][0]["model_id"] == "default"
+    recent = (await call("get_model_routing", history_limit=1))["history"][0]
+    assert recent["model_id"] == "default" and recent["builtin_fallback"] == "empty"
+    assert recent["steps"][0]["intermediate_tokens"] == 15
     assert "error" in await call("get_model_routing", history_limit=11)
 
 
@@ -231,7 +234,14 @@ async def test_account_lifecycle_with_local_approval_and_no_token_exposure(
     assert indexed["already_added"] and indexed["suggested_id"] == "chosen"
     assert (await call("provider_action", provider_id="p", action="enable"))["active"]
     assert (await call("update_model_config", model_name="chosen", field="enabled", value="true"))["ok"]
-    assert (await call("list_models", model_name="chosen"))["speed_levels"] == ["fast"]
+    info = await call("list_models", model_name="chosen")
+    assert info["speed_levels"] == ["fast"] and info["provider"]["builtin_tools"] == ["web_search"]
+    for tools in (["web_search"], []):
+        changed = await call("update_model_config", model_name="chosen", field="builtin_tools",
+                             value=json.dumps(tools), expected_revision=info["config_revision"])
+        assert changed["ok"]
+        info = await call("list_models", model_name="chosen")
+        assert info["config"]["builtin_tools"] == tools and info["speed_levels"] == ["fast"]
     assert "error" in await call("update_model_config", model_name="chosen", field="chat_protocol",
                                  value="chat_completions")
     assert (await call("list_models"))["current_default"] == "default"

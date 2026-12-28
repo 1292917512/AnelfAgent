@@ -233,8 +233,7 @@ class LLMClientConfig:
     # 供应商内置工具声明（如百炼 web_search/code_interpreter）：服务端执行、
     # 客户端不收到 tool_call；与本地同名 function 工具冲突时内置优先。
     # 每项为工具名字符串或 {"type": ..., ...} dict（web_search 可带 search_options）。
-    # chat_completions 路径：web_search 转译为 enable_search（chat 端点 tools 仅收
-    # function），其余类型跳过；responses 路径：以 {"type": ...} 声明透传进 tools
+    # Chat Completions 使用连接目录声明的参数，原生 Responses 使用 tools 中的类型声明。
     builtin_tools: List[Any] = field(default_factory=list)
     # 连接的媒体协议默认值；模型可显式覆盖，空字符串指由该能力的适配器按端点匹配。
     media_protocol: str = ""
@@ -444,7 +443,7 @@ class LLMClientConfig:
             if isinstance(item, str):
                 result.append({"type": item.strip()})
             else:
-                result.append(dict(item))
+                result.append({**item, "type": item["type"].strip()})
         return result
 
     def to_dict(self) -> Dict[str, Any]:

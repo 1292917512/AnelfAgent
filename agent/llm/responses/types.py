@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from agent.llm.protocol import BUILTIN_ITEMS
 from agent.llm.providers import ProviderError
 from agent.llm.types import (
     ChatResult,
@@ -141,7 +142,9 @@ class ResponseResult:
             model=self.model,
             responses_output=(
                 self._replay_output()
-                if complete and (self.tool_calls or any(item.get("type") == "reasoning" for item in self.output))
+                if complete and (self.tool_calls or any(
+                    item.get("type") == "reasoning" or item.get("type") in BUILTIN_ITEMS for item in self.output
+                ))
                 else None
             ),
         )

@@ -34,7 +34,7 @@ def failure_code(exc: BaseException) -> str:
     if isinstance(exc, asyncio.CancelledError):
         return "cancelled"
     if isinstance(exc, ProviderError):
-        if exc.code in _SKIPS:
+        if exc.code in _SKIPS or exc.code in {"builtin_no_output", "builtin_unsafe"}:
             return exc.code
         if exc.category in {"quota", "protocol", "auth", "param_error", "rate_limit", "context_overflow"}:
             return exc.category
@@ -78,9 +78,11 @@ class RouteTrace:
         self._first = ""
         self._closed = False
         self.speed: SpeedRun | None = None
+        self.builtin: dict[str, Any] = {}
 
     def attempt(self, client: LLMClient, policy: RoutingPolicy) -> None:
         self.speed = None
+        self.builtin = {}
         cfg = client.config
         provider_id = str(getattr(cfg, "provider_id", ""))[:512]
         self._attempt_at = time.monotonic()
@@ -96,6 +98,7 @@ class RouteTrace:
         state = "skipped" if code in _SKIPS else "failed" if code else "used"
         self._steps.append({
             **(self.speed.fields() if self.speed else {}),
+            **self.builtin,
             **self._current, "outcome": "cancelled" if cancelled else state,
             "reason": code, "duration_ms": round((time.monotonic() - self._attempt_at) * 1000),
         })
@@ -112,7 +115,8 @@ class RouteTrace:
         last = self._steps[-1] if self._steps else {}
         success = error is None and not cancelled
         summary: dict[str, Any] = {
-            **{key: last[key] for key in ("requested_speed", "actual_speed", "speed_downgraded") if key in last},
+            **{key: last[key] for key in ("requested_speed", "actual_speed", "speed_downgraded",
+                                           "builtin_fallback", "builtin_tools", "builtin_events") if key in last},
             "purpose": self._purpose, "kind": self._kind, "requested": self._first,
             "model_id": last.get("model_id", ""), "provider_id": last.get("provider_id", ""),
             "billing": last.get("billing", ""), "fallback": success and self._first != last.get("model_id", ""),

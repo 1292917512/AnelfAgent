@@ -28,6 +28,8 @@ from agent.llm import chat_tool_calls as _tc
 from agent.llm import model_info as _mi
 from agent.llm import probe as _probe
 from agent.llm import response_parsing as _rp
+from agent.llm.builtin_recovery import BuiltinRun
+from agent.llm.builtin_tools import BuiltinPlan, plan_tools
 from agent.llm.config import (
     _RESERVED_REQUEST_PARAMS,
     API_TYPE_ANTHROPIC,
@@ -531,6 +533,7 @@ class LLMClient(BaseEntity):
             tool_choice: Optional[Any] = None,
             *,
             stream: bool = False,
+            builtin: BuiltinRun | None = None,
     ) -> Dict[str, Any]:
         """构建 litellm 调用参数。"""
         self._ensure_configured()
@@ -553,8 +556,15 @@ class LLMClient(BaseEntity):
         if self.config.api_key:
             kwargs["api_key"] = self.config.api_key
         if tools:
-            merged_tools, builtin_patch = self._merge_builtin_tools(tools)
-            kwargs["tools"] = self._apply_tools_cache_breakpoint(merged_tools, adapted)
+            merged_tools, builtin_patch = self._merge_builtin_tools(
+                tools, tool_choice if tool_choice is not None else params.get("tool_choice"), builtin, params,
+            )
+            if merged_tools:
+                kwargs["tools"] = self._apply_tools_cache_breakpoint(merged_tools, adapted)
+            elif builtin_patch:
+                # 仅剩由协议开关承载的内置工具，空函数数组及对应的 auto 会被部分端点拒绝。
+                kwargs.pop("tool_choice", None)
+                tool_choice = None
             if builtin_patch:
                 # 内置工具转译产物（enable_search 等）先行播种，
                 # 后续思考方言适配与用户 extra_body 依次覆盖，用户配置最高优先
@@ -764,73 +774,27 @@ class LLMClient(BaseEntity):
 
         return [_clean_message_surrogates(m) for m in adapted]
 
-    def _merge_builtin_tools(self, tools: list[dict]) -> tuple[list[dict], Dict[str, Any]]:
-        """chat_completions 路径：按端点能力转译内置工具，返回 (wire tools, extra_body 补丁)。
-
-        OpenAI 兼容 chat 端点的 tools 数组仅接受 function 类型，裸
-        {"type": "web_search"} 声明会被 400 拒绝（'function' is required）：
-        - web_search 转译为 extra_body enable_search: true（百炼兼容模式官方
-          参数；dict 形态可携带 search_options 一并下发）
-        - 其余内置类型（web_extractor/code_interpreter/t2i_search/i2i_search）
-          在 chat 端点无对应能力，跳过并告警一次——需要时把模型
-          chat_protocol 切到 responses，由 Responses tools 声明承载
-        - 与生效内置工具同名的本地 function schema 被剔除（内置优先）
-        无配置时原样返回 (tools, {})（同一对象）。
-        """
-        builtins = self.config.normalized_builtin_tools()
-        if not builtins:
-            return tools, {}
-        patch: Dict[str, Any] = {}
-        active_types: set[str] = set()
-        skipped: list[str] = []
-        for b in builtins:
-            btype = b["type"]
-            if btype == "web_search":
-                patch["enable_search"] = True
-                if isinstance(b.get("search_options"), dict):
-                    patch["search_options"] = dict(b["search_options"])
-                active_types.add(btype)
-            else:
-                skipped.append(btype)
-        if skipped and not self._builtin_chat_warned:
+    def _builtin_plan(
+        self, protocol: ChatProtocol, choice: Any, run: BuiltinRun | None, overrides: dict | None = None,
+    ) -> BuiltinPlan:
+        plan = plan_tools(self.config, protocol, choice, disabled=bool(run and run.local_only), overrides=overrides)
+        if run:
+            run.select(plan)
+        if plan.skipped and not self._builtin_chat_warned:
             self._builtin_chat_warned = True
-            log(
-                f"模型 [{self.config.name}] 的内置工具 {skipped} 在 chat_completions "
-                "端点不被接受（tools 仅支持 function），已跳过；"
-                "如需启用请将 chat_protocol 切换为 responses",
-                "WARNING", tag="模型",
-            )
-        merged = [
-            t for t in tools
-            if not (
-                t.get("type") == "function"
-                and isinstance(t.get("function"), dict)
-                and t["function"].get("name") in active_types
-            )
-        ]
-        return merged, patch
+            log(f"模型 [{self.config.name}] 的 {protocol.value} 通道跳过不支持的内置工具，保留本地函数",
+                "WARNING", tag="模型")
+        return plan
 
-    def _merge_responses_builtin_tools(self, tools: list[dict]) -> list[dict]:
-        """Responses 路径：内置工具以 {"type": ...} 声明追加进 tools 数组。
+    def _merge_builtin_tools(
+        self, tools: list[dict], choice: Any = None, run: BuiltinRun | None = None, overrides: dict | None = None,
+    ) -> tuple[list[dict], Dict[str, Any]]:
+        plan = self._builtin_plan(ChatProtocol.CHAT_COMPLETIONS, choice, run, overrides)
+        return plan.merge(tools, responses=False), plan.patch
 
-        Responses API 原生支持内置工具声明（百炼兼容模式同样走 tools 数组）。
-        与本地 function 工具同名时内置优先——剔除本地 schema；
-        内置声明追加在尾部，位置随模型配置静态固定。
-        """
-        builtins = self.config.normalized_builtin_tools()
-        if not builtins:
-            return tools
-        builtin_types = {b["type"] for b in builtins}
-        merged = [
-            t for t in tools
-            if not (
-                t.get("type") == "function"
-                and isinstance(t.get("function"), dict)
-                and t["function"].get("name") in builtin_types
-            )
-        ]
-        merged.extend(builtins)
-        return merged
+    def _merge_responses_builtin_tools(self, tools: list[dict], plan: BuiltinPlan | None = None) -> list[dict]:
+        declarations = plan or BuiltinPlan(self.config.normalized_builtin_tools())
+        return declarations.merge(tools, responses=True)
 
     def _apply_tools_cache_breakpoint(
             self,
@@ -952,6 +916,8 @@ class LLMClient(BaseEntity):
             options: Optional[dict],
             tools: Optional[list[dict]],
             tool_choice: Optional[Any],
+            *,
+            builtin: BuiltinRun | None = None,
     ) -> Dict[str, Any]:
         """构建 Responses create/stream 共享的调用参数（含思考等级映射）。"""
         from agent.llm.responses.client import convert_chat_tools, messages_to_responses_input
@@ -964,12 +930,13 @@ class LLMClient(BaseEntity):
         max_output_tokens = params.get("max_tokens")
         if max_output_tokens and self._learned_output_cap:
             max_output_tokens = min(max_output_tokens, self._learned_output_cap)
+        if tools:
+            plan = self._builtin_plan(ChatProtocol.RESPONSES, tool_choice, builtin)
+            tools = self._merge_responses_builtin_tools(tools, plan)
         create_kwargs: Dict[str, Any] = {
             "input": input_payload,
             "instructions": instructions,
-            "tools": convert_chat_tools(
-                self._merge_responses_builtin_tools(tools) if tools else tools,
-            ),
+            "tools": convert_chat_tools(tools),
             # 与 chat_completions 路径一致：端点不接受强制 tool_choice 时降级；
             # chat 格式 {"type":"function","function":{...}} 需转 Responses 的
             # {"type":"function","name":...}
@@ -1043,10 +1010,16 @@ class LLMClient(BaseEntity):
             request_observer: RequestObservation | None = None,
     ) -> ChatResult:
         origin = endpoint_key(self.config, ChatProtocol.RESPONSES)
-        create_kwargs = self._build_responses_kwargs(messages, options, tools, tool_choice)
+        create_kwargs = self._build_responses_kwargs(
+            messages, options, tools, tool_choice, builtin=request_observer.builtin if request_observer else None,
+        )
         if request_observer is not None:
             create_kwargs["request_observer"] = request_observer
         result = await self._start_responses_create(create_kwargs)
+        if request_observer and request_observer.builtin:
+            request_observer.builtin.observe_output(result.output)
+            if request_observer.builtin.observed:
+                request_observer.block_replay()
         parsed = result.checked_chat_result()
         parsed.reasoning_origin = origin
         return parsed
@@ -1073,7 +1046,9 @@ class LLMClient(BaseEntity):
         from agent.llm.responses.stream import ResponseStreamText
 
         origin = endpoint_key(self.config, ChatProtocol.RESPONSES)
-        stream_kwargs = self._build_responses_kwargs(messages, options, tools, tool_choice)
+        stream_kwargs = self._build_responses_kwargs(
+            messages, options, tools, tool_choice, builtin=request_observer.builtin if request_observer else None,
+        )
         if request_observer is not None:
             stream_kwargs["request_observer"] = request_observer
         # 端点报错自适应（tool_choice 降级 / max_output_tokens 钳制 / 参数移除）：
@@ -1081,7 +1056,7 @@ class LLMClient(BaseEntity):
         emitted = False
         while True:
             next_item: int | None = 0
-            stream_text = ResponseStreamText()
+            stream_text = ResponseStreamText(request_observer)
             try:
                 async with aclosing(self.responses_stream(**stream_kwargs)) as events:
                     async for event in events:
@@ -1113,6 +1088,8 @@ class LLMClient(BaseEntity):
                             raise RuntimeError(f"Responses 流式调用失败: {result.error or event.data}")
                 raise RuntimeError("Responses 流在缺少终态事件时结束")
             except Exception as exc:
+                if stream_text.replay_blocked:
+                    raise ProviderError("已收到工具活动或拒答，停止重发未完成的请求", category="protocol") from exc
                 if emitted:
                     raise
                 if self._learn_tool_choice_rejection(exc, stream_kwargs):
@@ -1125,22 +1102,37 @@ class LLMClient(BaseEntity):
                 raise
 
     @contextmanager
-    def _bind_speed(
-        self, options: dict | None, observer: RequestObservation | None,
-    ) -> Iterator[tuple[SpeedRun | None, RequestObservation | None]]:
+    def _bind_request(
+        self, options: dict | None, observer: RequestObservation | None, tools: list[dict] | None, choice: Any,
+    ) -> Iterator[tuple[SpeedRun | None, BuiltinRun | None, RequestObservation | None]]:
         speed = SpeedRun.bind(self.config, options)
-        if speed and observer is None:
+        managed = bool(self.config.builtin_tools and tools and choice in (None, "auto"))
+        if (speed or managed) and observer is None:
             observer = RequestObservation(capture_fields=False)
+        builtin = BuiltinRun(self.config_revision, observer.builtin_disabled) if managed and observer else None
         if observer:
             observer.speed = speed
+            observer.builtin = builtin
             if observer.route_trace:
                 observer.route_trace.speed = speed
         try:
-            yield speed, observer
+            yield speed, builtin, observer
         finally:
             if observer:
                 observer.speed_report = speed.fields() if speed else {}
                 observer.speed = None
+                if builtin:
+                    if observer.route_trace:
+                        observer.route_trace.builtin = builtin.diagnostics()
+                    observer.intermediate_usage.extend(builtin.consumed)
+
+    def _check_recovery(self, builtin: BuiltinRun | None, speed: SpeedRun | None) -> None:
+        if builtin and builtin.local_only:
+            if not self.config.active or builtin.revision != self.config_revision:
+                raise ProviderError("请求期间连接或模型配置已变更，已停止内置工具降级", code="changed")
+            if speed:
+                speed.actual = ""
+                speed.started = False
 
     async def chat(
             self,
@@ -1160,11 +1152,20 @@ class LLMClient(BaseEntity):
             stream = self.chat_stream(messages, options=options, tools=tools, tool_choice=tool_choice,
                                       request_observer=request_observer)
             return await aggregate_with_idle_timeout(stream, idle_timeout=self.config.timeout, model=self.config.model)
-        with self._bind_speed(options, request_observer) as (speed, observer):
+        with self._bind_request(options, request_observer, tools, tool_choice) as (speed, builtin, observer):
             while True:
+                self._check_recovery(builtin, speed)
                 try:
-                    return await self._chat_once(messages, options, tools, tool_choice, observer)
+                    result = await self._chat_once(messages, options, tools, tool_choice, observer)
+                    if builtin:
+                        builtin.preserve_receipt(result, messages)
+                    retry = builtin.recover(result, messages) if builtin else None
+                    if retry is None:
+                        return result
+                    messages = retry
                 except Exception as exc:
+                    if builtin and observer and not observer.replay_blocked and builtin.rejected(exc):
+                        continue
                     if not speed or not speed.retry(exc, self.config):
                         raise
 
@@ -1185,12 +1186,15 @@ class LLMClient(BaseEntity):
                 if not self._should_fallback_from_responses(exc):
                     raise
         origin = endpoint_key(self.config, ChatProtocol.CHAT_COMPLETIONS)
-        kwargs = self._build_kwargs(messages, options, tools, tool_choice)
+        kwargs = self._build_kwargs(messages, options, tools, tool_choice,
+                                    builtin=request_observer.builtin if request_observer else None)
         debug(
             f"LLM chat: {self.config.litellm_model}, msgs={len(kwargs['messages'])}",
             tag="模型",
         )
         resp = await self._start_completion(kwargs, request_observer)
+        if request_observer and request_observer.builtin and (choices := getattr(resp, "choices", None)):
+            request_observer.observe_chat_message(getattr(choices[0], "message", None))
         parsed = self._parse_response(resp)
         parsed.reasoning_origin = origin
         return parsed
@@ -1216,16 +1220,30 @@ class LLMClient(BaseEntity):
         usage 仅在最终 chunk（finish chunk 或无 choices 的 usage-only chunk）输出。
         chat_protocol=responses 时分发到 Responses 流式实现。
         """
-        with self._bind_speed(options, request_observer) as (speed, observer):
+        with self._bind_request(options, request_observer, tools, tool_choice) as (speed, builtin, observer):
             while True:
+                self._check_recovery(builtin, speed)
                 try:
                     async with aclosing(self._chat_stream_once(messages, options, tools, tool_choice, observer)) as stream:
                         async for delta in stream:
+                            if builtin:
+                                builtin.preserve_receipt(delta, messages)
+                                if builtin.defer(delta):
+                                    continue
+                            if builtin and observer and delta.has_output:
+                                observer.block_replay()
                             if speed:
                                 speed.started = True
                             yield delta
+                    if builtin and (retry := builtin.finish_stream(messages)) is not None:
+                        messages = retry
+                        yield ChatStreamDelta()
+                        continue
                     return
                 except Exception as exc:
+                    if builtin and observer and not observer.replay_blocked and builtin.rejected(exc):
+                        yield ChatStreamDelta()
+                        continue
                     if not speed or not speed.retry(exc, self.config):
                         raise
 
@@ -1260,14 +1278,15 @@ class LLMClient(BaseEntity):
                 if yielded_any or not self._should_fallback_from_responses(exc):
                     raise
         origin = endpoint_key(self.config, ChatProtocol.CHAT_COMPLETIONS)
-        kwargs = self._build_kwargs(messages, options, tools, tool_choice, stream=True)
+        kwargs = self._build_kwargs(messages, options, tools, tool_choice, stream=True,
+                                    builtin=request_observer.builtin if request_observer else None)
         kwargs["stream_options"] = {"include_usage": True}
         stream: Any = None
         tc_bufs: _tc.ToolBuffers = {}
         try:
             stream = await self._start_completion(kwargs, request_observer)
             sink = _rp.install_usage_tap(stream)
-            parsed = self._iter_stream(stream, tc_bufs, sink, request_observer.speed if request_observer else None)
+            parsed = self._iter_stream(stream, tc_bufs, sink, request_observer)
             async for delta in network_stream(self._get_http_client(), parsed):
                 if delta.finish_reason or delta.reasoning_content or delta.encrypted_content:
                     delta.reasoning_origin = origin

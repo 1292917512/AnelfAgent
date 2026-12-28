@@ -49,7 +49,13 @@ export interface SpeedReport {
   speed_downgraded?: boolean;
 }
 
-export interface ModelRoute extends SpeedReport {
+export interface BuiltinReport {
+  builtin_tools?: string[];
+  builtin_events?: string[];
+  builtin_fallback?: "tool_only" | "empty" | "rejected" | "unsupported" | "turn";
+}
+
+export interface ModelRoute extends SpeedReport, BuiltinReport {
   requested: string;
   model_id: string;
   provider_id: string;
@@ -57,7 +63,8 @@ export interface ModelRoute extends SpeedReport {
   fallback: boolean;
 }
 
-export interface RouteStep extends Pick<ModelRoute, "model_id" | "provider_id" | "billing">, SpeedReport {
+export interface RouteStep extends Pick<ModelRoute, "model_id" | "provider_id" | "billing">, SpeedReport, BuiltinReport {
+  intermediate_tokens?: number;
   outcome: "used" | "failed" | "skipped" | "cancelled";
   reason: string;
   duration_ms: number;

@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+from agent.llm.protocol import BUILTIN_TOOL_TYPES
 from core.network import ProxyMode
 
 from .openai_speed import CHATGPT_SPEED, account_speeds
@@ -68,11 +69,16 @@ class ProviderSpec:
     speed: SpeedAdapter | None = None
     speed_lookup: Callable[[str, str], dict[str, str] | None] | None = None
 
+    @property
+    def builtin_tools(self) -> frozenset[str]:
+        return BUILTIN_TOOL_TYPES.intersection(self.features)
+
     def metadata(self) -> dict[str, Any]:
         return {
             "title": self.title,
             "usage_url": self.usage_url,
             "features": list(self.features),
+            "builtin_tools": sorted(self.builtin_tools),
             "protocol": self.protocol,
             **({"usage_scope": self.usage_scope} if self.usage_scope else {}),
             **({"disconnect_help_url": self.disconnect_help_url} if self.disconnect_help_url else {}),

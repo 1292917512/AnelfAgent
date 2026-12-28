@@ -148,7 +148,7 @@ async def _invoke_llm_round(
             stream=_streaming_enabled(),
             on_delta=ctx.delta_emitter,
             on_tool_call_ready=on_tool_call_ready,
-            tool_view=state.tool_view if state.tool_view.tools else None,
+            tool_view=state.tool_view,
             abort_event=ctx.abort_event,
         )
         state.provider_delivery.confirm(messages)

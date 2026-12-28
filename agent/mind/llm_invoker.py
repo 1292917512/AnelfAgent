@@ -242,6 +242,8 @@ class ModelInvoker:
                 on_tool_call_ready(tool_view.resolve(call) if tool_view else call)
 
         requests = capture.requests if capture is not None else RequestObservation(capture_fields=False)
+        if tool_view is not None:
+            requests.builtin_disabled = tool_view.builtin_disabled
         requests.prefix = prefix_guard.request_prefix(_guard_scope, purpose)
         if iteration is not None:
             requests.phase = "first" if iteration == 0 else "follow_up"
@@ -267,7 +269,8 @@ class ModelInvoker:
                 except Exception as stream_exc:
                     if route:
                         route.step(failure_code(stream_exc))
-                    if requests.replay_blocked or (isinstance(stream_exc, ProviderError) and not stream_exc.fallback):
+                    requests.guard_replay(stream_exc)
+                    if isinstance(stream_exc, ProviderError) and not stream_exc.fallback:
                         raise
                     if tool_view is not None and tool_view.is_schema_error(stream_exc):
                         # 先由执行循环恢复主模型的原生目录，避免对其他模型重复发送被拒绝的入口。
@@ -321,6 +324,8 @@ class ModelInvoker:
                 error=exc, duration_ms=(time.monotonic() - t0) * 1000,
             )
             raise
+        finally:
+            requests.settle_usage(usage_owner)
         requests.confirm_prefix()
         if purpose == "reply" and (result.content or result.reasoning_content or result.tool_calls):
             mark_turn("first_output")
@@ -418,7 +423,7 @@ class ModelInvoker:
         # 它是钩子面的快照源，无条件携带会让每次 LLM 调用都为潜在消费者
         # 付常驻成本（一次多轮回复十余次调用）；零钩子时完全零开销
         if _llm_end_transcript_hook_registered():
-            payload["messages"] = tool_view.for_inheritance(hook_messages) if tool_view else hook_messages
+            payload["messages"] = tool_view.for_inheritance(hook_messages) if tool_view and tool_view.tools else hook_messages
             payload["tools"] = registered_tools
         await event_bus.emit(EVENT_THINKING_LLM_END, payload)
         return result

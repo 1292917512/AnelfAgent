@@ -45,6 +45,14 @@ export function parseHeaders(text: string): Record<string, string> {
   return headers;
 }
 
+export function formatBuiltinTools(tools: Array<string | JsonObject>): string {
+  return tools.map((item) => typeof item === "string" ? item : JSON.stringify(item)).join(", ");
+}
+
+export function builtinToolName(item: string | JsonObject): string {
+  return (typeof item === "string" ? item : String(item.type)).trim();
+}
+
 /** Splits tool names and JSON objects at commas outside nested values and strings. */
 export function parseBuiltinTools(text: string): Array<string | JsonObject> {
   const tokens: string[] = [];

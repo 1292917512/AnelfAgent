@@ -6,10 +6,16 @@ function），其余内置类型跳过；responses 路径：{"type": ...} 声明
 
 from __future__ import annotations
 
+import json
+
+import httpx
 import pytest
 
 from agent.llm.config import LLMClientConfig
 from agent.llm.llm_client import LLMClient
+from agent.llm.providers import ProviderError
+from agent.llm.request_observation import RequestObservation
+from agent.llm.stream_aggregate import aggregate_with_idle_timeout
 
 
 def _fn_tool(name: str) -> dict:
@@ -111,6 +117,8 @@ def test_build_kwargs_injects_enable_search_not_raw_tool() -> None:
     )
     assert kwargs["tools"] == [_fn_tool("memorize")]
     assert kwargs["extra_body"]["enable_search"] is True
+    solo = client._build_kwargs([], tools=[_fn_tool("web_search")], tool_choice="auto")
+    assert solo["extra_body"]["enable_search"] is True and "tools" not in solo and "tool_choice" not in solo
 
 
 def test_build_kwargs_user_extra_body_wins_over_translation() -> None:
@@ -127,6 +135,8 @@ def test_build_kwargs_user_extra_body_wins_over_translation() -> None:
         tools=[_fn_tool("memorize")],
     )
     assert kwargs["extra_body"]["enable_search"] is False
+    local = [_fn_tool("web_search")]
+    assert client._build_kwargs([], tools=local)["tools"] == local
 
 
 def test_build_kwargs_without_tools_does_not_inject() -> None:
@@ -158,6 +168,144 @@ def test_responses_merge_without_config_returns_same_object() -> None:
     client = _client([])
     tools = [_fn_tool("memorize")]
     assert client._merge_responses_builtin_tools(tools) is tools
+
+
+# ── 可选工具的路由与降级 ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("provider,endpoint", [
+    ("openai", "https://api.openai.com/v1/chat/completions"), ("deepseek", ""), ("anthropic", ""),
+])
+def test_chat_endpoint_without_declared_search_keeps_local_tools(provider, endpoint):
+    client = LLMClient(LLMClientConfig(api_type=provider, base_url=endpoint, model="test", builtin_tools=["web_search"]))
+    local = [_fn_tool("web_search")]
+    assert client._merge_builtin_tools(local) == (local, {})
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("finish,refusal", [("stop", "declined"), ("content_filter", ""), ("", "")])
+async def test_chat_refusal_or_truncation_is_not_retried_as_empty(monkeypatch, stream, finish, refusal):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    message = SimpleNamespace(content="", refusal=refusal)
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message, delta=message, finish_reason=finish)])
+
+    async def events():
+        yield response
+
+    request = AsyncMock(return_value=events() if stream else response)
+    monkeypatch.setattr("litellm.acompletion", request)
+    client = _client(["web_search"])
+    options = {"messages": [{"role": "user", "content": "test"}], "tools": [_fn_tool("local")]}
+    try:
+        with pytest.raises(ProviderError) as exc:
+            if stream:
+                await aggregate_with_idle_timeout(client.chat_stream(**options), idle_timeout=5)
+            else:
+                await client.chat(**options)
+        assert exc.value.code == "builtin_unsafe" and not exc.value.fallback
+        request.assert_awaited_once()
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("choice", ["required", "none", {"type": "function", "function": {"name": "web_search"}}])
+def test_required_and_disabled_tools_never_drop_the_local_schema(choice) -> None:
+    client = _client(["web_search"])
+    tools = [_fn_tool("web_search")]
+    chat = client._build_kwargs([], tools=tools, tool_choice=choice)
+    assert chat["tools"] == tools and "enable_search" not in chat.get("extra_body", {})
+    for mode in (choice, None):
+        # 该提供者经 bridge 传输 Responses，不能发送原生托管工具。
+        native = client._build_responses_kwargs([], None, tools, mode)
+        assert [t["name"] for t in native["tools"]] == ["web_search"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("protocol", ["responses", "chat_completions"])
+@pytest.mark.parametrize("reject", [False, True])
+async def test_builtin_recovery_through_litellm(monkeypatch, stream, protocol, reject) -> None:
+    """使用真实协议序列化，覆盖流式与普通 SDK 的同端点恢复。"""
+    calls = []
+    native = protocol == "responses"
+    tool = "file_search" if native else "web_search"
+    messages = [{"role": "user", "content": "test"}]
+    tools = [_fn_tool(tool), _fn_tool("other")]
+
+    def respond(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        first = len(calls) == 1
+        if first and reject:
+            return httpx.Response(400, json={"error": {
+                "message": "Invalid option", "type": "invalid_request_error",
+                "code": "unsupported_parameter", "param": "tools[1].type" if native else "enable_search",
+            }})
+        reply = {"id": "resp_1", "model": body["model"], "created": 1}
+        if native:
+            hit = {"type": "file_search_call", "status": "completed", "id": "fs_1", "queries": ["private"]}
+            answer = {"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": "ok", "annotations": []},
+            ]}
+            reply.update(object="response", created_at=1, status="completed", output=[hit if first else answer])
+            events = [{"type": "response.completed", "sequence_number": 1, "response": reply}]
+        else:
+            message = {"role": "assistant", "content": "" if first else "ok"}
+            choice = {"index": 0, "finish_reason": "stop"}
+            reply.update(object="chat.completion", choices=[{**choice, "message": message}])
+            events = [{**reply, "object": "chat.completion.chunk", "choices": [{**choice, "delta": message}]}]
+        if not body.get("stream"):
+            return httpx.Response(200, json=reply)
+        frames = "".join(f"data: {json.dumps(frame)}\n\n" for frame in events)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=frames + "data: [DONE]\n\n")
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    client = LLMClient(LLMClientConfig(
+        model="gpt-4o", api_key="fixture", base_url="https://builtin.example.test/v1",
+        chat_protocol=protocol, builtin_tools=[tool],
+    ))
+    observer = RequestObservation()
+    try:
+        if stream:
+            result = await aggregate_with_idle_timeout(
+                client.chat_stream(messages, tools=tools, request_observer=observer), idle_timeout=5,
+            )
+        else:
+            result = await client.chat(messages, tools=tools, request_observer=observer)
+        assert result.content == "ok" and observer.attempt_count == len(calls) == 2
+        first, second = calls
+        assert all(bool(call.get("stream")) is stream for call in calls)
+        if native:
+            assert first["tools"][-1] == {"type": "file_search"}
+            assert [t["name"] for t in second["tools"]] == ["file_search", "other"]
+            if not reject:
+                assert second["input"][-1]["id"] == "fs_1"
+        else:
+            assert first["enable_search"] and "enable_search" not in second
+            assert [t["function"]["name"] for t in second["tools"]] == ["web_search", "other"]
+        assert len(messages) == 1 and client.config.builtin_tools == [tool]
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("item", [
+    {"type": "code_interpreter_call", "id": "ci_1", "status": "completed"},
+    {"type": "message", "content": [{"type": "refusal", "refusal": "declined"}]},
+    {"type": "unknown_action"},
+])
+async def test_unsafe_response_is_not_replayed(monkeypatch, item) -> None:
+    from unittest.mock import AsyncMock
+
+    from agent.llm.responses.client import parse_responses_payload
+
+    client = LLMClient(LLMClientConfig(model="test", chat_protocol="responses", builtin_tools=["web_search"]))
+    request = AsyncMock(return_value=parse_responses_payload({"status": "completed", "output": [item]}))
+    monkeypatch.setattr(client, "responses_create", request)
+    with pytest.raises(ProviderError) as exc:
+        await client.chat([{"role": "user", "content": "test"}], tools=[_fn_tool("local")])
+    assert not exc.value.fallback
+    request.assert_awaited_once()
 
 
 # ── 配置序列化 ───────────────────────────────────────────────────────

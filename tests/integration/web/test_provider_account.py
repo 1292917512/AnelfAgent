@@ -35,6 +35,7 @@ def test_signin_and_routing_are_separate(app, monkeypatch):
         kinds = http.get("/models/api-types").json()["api_types"]
         spec = next(k for k in kinds if k["value"] == "chatgpt_plan")
         assert spec["account"]["title"] == "ChatGPT"
+        assert spec["account"]["builtin_tools"] == ["web_search"]
         assert spec["account"]["disconnect_help_url"].startswith("https://help.openai.com/")
         assert "account" not in next(k for k in kinds if k["value"] == "openai")
         payload = {"id": "plan", "api_type": "chatgpt_plan", "account_enabled": True}
@@ -64,6 +65,9 @@ def test_signin_and_routing_are_separate(app, monkeypatch):
         assert not http.get(ROOT + "/plan/models").json()[0]["enabled"]
         config = "/models/config/model?model_id=plan%2Fdemo"
         assert http.put(config, json={"enabled": True}).is_success
+        for tools in (["web_search"], []):
+            assert http.put(config, json={"builtin_tools": tools}).is_success
+            assert http.get(config).json()["builtin_tools"] == tools
         assert http.get("/models/priorities").json()["chat"][0]["enabled"]
         assert http.post(ACCOUNT + "/disable").is_success
         assert not http.get("/models/priorities").json()["chat"][0]["enabled"]
@@ -129,11 +133,13 @@ def test_routing_policy_revision_validation_rollback_and_history(app, monkeypatc
         assert http.get(endpoint).json() == saved.json()
         trace = mgr.route_history.begin("reply")
         trace.attempt(mgr.get_default(), mgr.router.policy)
+        trace.builtin = {"builtin_fallback": "tool_only", "builtin_events": ["web_search_call"]}
         trace.complete(error=RuntimeError("private message"))
         recent = http.get(endpoint + "/history")
         assert "private" not in recent.text and recent.headers["cache-control"] == "no-store"
         assert recent.json()["recent"][0]["status"] == "failed"
         assert recent.json()["recent"][0]["steps"][0]["model_id"] == "key/one"
+        assert recent.json()["recent"][0]["steps"][0]["builtin_events"] == ["web_search_call"]
 
 
 def test_key_lifecycle_and_origin_guard(app, monkeypatch):

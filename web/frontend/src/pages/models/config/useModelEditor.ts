@@ -5,7 +5,7 @@ import { modelsApi } from "@/lib/api";
 import { isApiConflict } from "@/lib/api/client";
 import { useGenerateThinking, useRefreshModels } from "@/lib/model-queries";
 import type { ModelConfig, ProviderConfig, TestChatResult, UpdateModelConfig } from "@/lib/types";
-import { parseBuiltinTools, parseHeaders, parseJsonObject, validateModelFields, type ModelFieldErrors } from "./model-editor-data";
+import { formatBuiltinTools, parseBuiltinTools, parseHeaders, parseJsonObject, validateModelFields, type ModelFieldErrors } from "./model-editor-data";
 import { remoteModelsQuery } from "./remote-models-query";
 
 type JsonField = "request_params" | "extra_body" | "extra_headers";
@@ -61,8 +61,7 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
     setThinkingDraft(text === savedThinking ? null : text);
     setJsonErrors((prev) => ({ ...prev, thinking: undefined }));
   };
-  const [builtinToolsText, setBuiltinToolsText] = useState(() => (model.builtin_tools ?? [])
-    .map((item) => typeof item === "string" ? item : JSON.stringify(item)).join(", "));
+  const [builtinToolsText, setBuiltinToolsText] = useState(() => formatBuiltinTools(model.builtin_tools ?? []));
   const [builtinToolsError, setBuiltinToolsError] = useState<string>();
   const snapshot = JSON.stringify({ draft, jsonDrafts, jsonEnabled, builtinToolsText });
   const [savedSnapshot, setSavedSnapshot] = useState(snapshot);
@@ -133,7 +132,7 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
     }
   };
   return { draft, patch, fieldErrors, jsonDrafts, setJsonDrafts, jsonEnabled, setJsonEnabled, jsonErrors, setJsonErrors,
-    builtinToolsText, setBuiltinToolsText, builtinToolsError, setBuiltinToolsError, remoteQuery,
+    savedBuiltinTools: model.builtin_tools ?? [], builtinToolsText, setBuiltinToolsText, builtinToolsError, setBuiltinToolsError, remoteQuery,
     remoteIds: (remoteQuery.data?.models ?? []).map((item) => item.id), test, busy, save, error: update.error,
     conflict, generation, batchActive, thinking: thinkingDraft ?? savedThinking, editThinking,
     dirty: thinkingDraft !== null || snapshot !== savedSnapshot,

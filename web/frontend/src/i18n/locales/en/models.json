@@ -91,6 +91,17 @@
     "historyHint": "Up to 30 recent routes since startup. Expand a record to see attempts and skips. History excludes conversations and credentials.",
     "emptyHistory": "No routing history yet.",
     "switched": "Fallback",
+    "builtin": {
+      "badge": "Built-in tool fallback",
+      "offered": "Built-in tools offered · {{names}}",
+      "observed": "Tool events received · {{names}}",
+      "tool_only": "Tool activity ended without an answer. Local tools were restored.",
+      "empty": "The model returned no text or tool calls. Local tools were restored.",
+      "rejected": "The provider rejected a built-in tool parameter. Local tools were restored.",
+      "unsupported": "The protocol does not support the selected built-in tools. Local tools remain available.",
+      "turn": "Local tools remain available for this turn.",
+      "tokens": "Additional usage for undelivered requests · {{count}} tokens"
+    },
     "actualEffort": "Effort {{effort}}",
     "tokensIn": "Input {{count}} tokens",
     "tokensOut": "Output {{count}} tokens",
@@ -137,6 +148,8 @@
       "quota": "Quota exhausted",
       "auth": "Authentication failed",
       "provider_error": "Provider request failed",
+      "builtin_no_output": "No usable output after restoring local tools",
+      "builtin_unsafe": "Tool outcome uncertain. Automatic retry stopped.",
       "rate_limit": "Rate limited",
       "server_error": "Server error",
       "timeout": "Timed out",
@@ -204,7 +217,7 @@
     "detailed": "Detailed",
     "summary": "Show model-provided reasoning summaries",
     "web": "Allow provider web search",
-    "limits": "Availability varies by model and workspace. Built-in search runs on the provider. Saving and testing consumes plan usage."
+    "limits": "Availability varies by model and workspace. If read-only tools return no text or local calls, the model may retry once with local tools. Tests and retries count toward plan usage."
   },
   "setupGuide": {
     "title": "Set up a chat model",
@@ -497,7 +510,7 @@
     "chat_protocolHint": "responses = direct to the official /responses endpoint (bridged for providers without one, e.g. anthropic); auto = prefer Responses with auto-fallback to Chat Completions",
     "temperatureHint": "Leave empty = not sent, model default applies",
     "builtin_tools": "Built-in Tools",
-    "builtin_toolsHint": "Provider server-side built-in tools (comma-separated); same-name local tools are overridden. Common: web_search, web_extractor, code_interpreter, t2i_search, i2i_search"
+    "builtin_toolsHint": "Enter comma-separated names or JSON, e.g. web_search, code_interpreter. Only active built-ins replace local tools of the same name. An empty result from read-only tools may trigger one extra request with local tools and incur additional charges."
   },
   "chatProtocol": {
     "chat_completions": "Chat Completions",

@@ -127,6 +127,55 @@ async def test_silence_narration_ends_turn(anything, deliver_mock, narration) ->
     assert mind.llm_calls == 1
     deliver_mock.assert_not_awaited()
 
+@pytest.mark.parametrize("stream", [True, False])
+async def test_hosted_search_does_not_end_reply_as_consecutive_empty_outputs(
+    anything, deliver_mock, monkeypatch, tmp_path, stream,
+):
+    """保留真实回复循环和模型调用，模拟上游检索终态及频道回执。"""
+    from agent.llm.llm_manager import LLMManager
+    from agent.mind.llm_invoker import ModelInvoker
+
+    manager = LLMManager(str(tmp_path / "models.json"))
+    manager.add_provider("mock", api_type="openai", api_key="test", base_url="https://local.example.test/v1")
+    manager.add_model("mock", "main", "fixture", chat_protocol="responses", builtin_tools=["web_search"])
+    client = manager.get_default()
+    mind = FakeMind(tool_results={"send_message": _SEND_MESSAGE_RESULT, "web_search": '{"success": true}'})
+    mind.models.llm, mind.models.llm_manager, mind.models.config = client, manager, mind.config
+    mind.model_invoker = ModelInvoker(mind.models)
+    monkeypatch.setattr("agent.mind.execution.model._streaming_enabled", lambda: stream)
+    wires = []
+
+    async def respond(**kwargs):
+        wires.append(kwargs)
+        if len(wires) == 1:
+            item = {"type": "web_search_call", "id": "ws_1", "status": "completed"}
+        else:
+            name = ("web_search", "send_message", "end_reply")[len(wires) - 2]
+            item = {"type": "function_call", "call_id": f"call_{name}", "name": name,
+                    "arguments": '{"content":"verified"}' if name == "send_message" else "{}"}
+        response = {"model": "fixture", "status": "completed", "output": [item]}
+        if not stream:
+            return response
+
+        async def events():
+            yield {"type": "response.completed", "response": response}
+        return events()
+
+    monkeypatch.setattr("litellm.aresponses", respond)
+    steps, chain = [], []
+    try:
+        await _run(mind, anything, steps, chain)
+    finally:
+        await client.close()
+    assert len(wires) == 4 and not any("空输出" in step for step in steps)
+    assert wires[0]["tools"][-1] == {"type": "web_search"}
+    assert all(all(t["type"] == "function" for t in wire["tools"]) for wire in wires[1:])
+    assert mind.executed_tools.count("web_search") == mind.executed_tools.count("send_message") == 1
+    assert [m["tool_call_id"] for m in chain if m.get("role") == "tool"].count("call_send_message") == 1
+    deliver_mock.assert_not_awaited()
+
+
+
 async def test_empty_output_quietly_ends(anything, deliver_mock) -> None:
     """空输出可接受，不注入纠正提示，连续 2 次安静结束。"""
     mind = _mind(text="")

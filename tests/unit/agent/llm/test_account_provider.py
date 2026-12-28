@@ -391,6 +391,263 @@ async def test_payload_tool_roundtrip_and_usage(world):
     assert replay["tools"][-1] == {"type": "web_search"}
 
 
+def _completed(output=(), *, tokens=5, **fields):
+    return {"type": "response.completed", "response": {
+        "status": "completed", "output": list(output), "usage": {"input_tokens": 100, "output_tokens": tokens},
+        **fields,
+    }}
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("mode", ["tool_only", "empty", "rejected"])
+async def test_plan_builtin_restores_local_tools_for_this_turn_only(world, monkeypatch, stream, mode):
+    from unittest.mock import Mock
+
+    from agent.llm import scope_usage
+
+    setup_models(world)
+    await session(world)
+    mgr = world.manager
+    mgr.update_model("a", builtin_tools=["web_search"])
+    client = mgr.get_default()
+    tools = [{"type": "function", "function": {"name": name}} for name in ("web_search", "notify")]
+    messages = [{"role": "user", "content": "check"}]
+    entry = {"type": "web_search_call", "id": "ws_1", "action": {"type": "search", "query": "private"},
+             "status": "completed"}
+    if mode == "tool_only":
+        world.replies.append(sse(
+            {"type": "response.web_search_call.in_progress"},
+            {"type": "response.output_item.done", "output_index": 0, "item": entry},
+            _completed(tokens=222),
+        ))
+    elif mode == "empty":
+        world.replies.append(sse(_completed(tokens=222)))
+    else:
+        world.replies.append(httpx.Response(400, json={"error": {
+            "code": "subscription_sharing_unsupported_capability", "param": "tools[1].type",
+        }}))
+    call = {"type": "function_call", "name": "web_search", "call_id": "local", "arguments": "{}"}
+    world.replies.append(sse(_completed([call])))
+    disabled = set()
+    observer = RequestObservation(builtin_disabled=disabled)
+    ledger = Mock()
+    monkeypatch.setattr(scope_usage, "current_stats", lambda: ledger)
+    monkeypatch.setattr(scope_usage, "current_usage_scope", lambda: "scope")
+    result = await mgr.chat_with_fallback(messages, tools=tools, client=client, stream=stream,
+                                          request_observer=observer, max_retries=0)
+    assert len(world.requests) == 2 and observer.attempt_count == 2
+    assert result.route["builtin_fallback"] == mode and not result.route["fallback"]
+    assert "private" not in str(mgr.route_history.recent()) and "private" not in str(observer.cache_diagnostics())
+    assert result.tool_calls[0].id == "local" and result.usage.completion_tokens == 5
+    assert [c.args[1].completion_tokens for c in ledger.record.call_args_list] == ([5] if mode == "rejected" else [222, 5])
+    first, recovered = [json.loads(r.content) for r in world.requests]
+    assert first["tools"][-1] == {"type": "web_search"}
+    assert [t["name"] for t in first["tools"][0]["tools"]] == ["notify"]
+    assert len(recovered["tools"]) == 1
+    assert [t["name"] for t in recovered["tools"][0]["tools"]] == ["web_search", "notify"]
+    assert recovered["input"] == first["input"] + ([entry] if mode == "tool_only" else [])
+    assert client.config.builtin_tools == ["web_search"] and len(tools) == 2 and len(messages) == 1
+    for isolated in (False, True):
+        world.replies.append(sse(_completed(output_text="ok")))
+        obs = RequestObservation(builtin_disabled=set() if isolated else disabled)
+        assert (await client.chat(messages, tools=tools, request_observer=obs)).content == "ok"
+        assert len(json.loads(world.requests[-1].content)["tools"]) == (2 if isolated else 1)
+
+
+@pytest.mark.parametrize("choice", ["required", "none", {"type": "function", "function": {"name": "web_search"}}])
+def test_forced_plan_choice_preserves_local_shadowed_function(world, choice):
+    setup_models(world)
+    world.manager.update_model("a", builtin_tools=["web_search"])
+    body = request_body(world.manager.get_default(), [{"role": "user", "content": "test"}], None,
+                        [{"type": "function", "function": {"name": "web_search"}}], choice)
+    assert len(body["tools"]) == 1 and body["tools"][0]["tools"][0]["name"] == "web_search"
+
+
+@pytest.mark.parametrize("allow,metered", [(False, True), (True, False), (True, True)])
+async def test_plan_exhausted_empty_output_respects_model_fallback(world, monkeypatch, allow, metered):
+    from agent.llm.routing_policy import RoutingPolicy
+
+    setup_models(world)
+    await session(world)
+    mgr = world.manager
+    mgr.update_model("a", builtin_tools=["web_search"])
+    mgr.update_model("b", enabled=False)
+    mgr.update_routing(RoutingPolicy(allow_metered_fallback=metered))
+    monkeypatch.setattr(llm_manager, "fallback_enabled", lambda _: allow)
+    backup = AsyncMock(return_value=ChatResult(content="backup"))
+    monkeypatch.setattr(mgr.get_client("standard"), "chat", backup)
+    hosted = {"type": "web_search_call", "id": "private", "status": "completed"}
+    world.replies.extend([sse(_completed([hosted])), sse(_completed())])
+    req = mgr.chat_with_fallback([{"role": "user", "content": "test"}],
+                                 tools=[{"type": "function", "function": {"name": "web_search"}}])
+    if allow and metered:
+        result = await req
+        assert result.content == "backup" and result.route["fallback"]
+        backup.assert_awaited_once()
+        assert "private" not in str(backup.await_args.args)
+    else:
+        with pytest.raises(ProviderError, match="恢复本地工具"):
+            await req
+        backup.assert_not_awaited()
+    assert len(world.requests) == 2
+    steps = mgr.route_history.recent()[0]["steps"]
+    assert steps[0]["builtin_fallback"] == "tool_only"
+    if not metered:
+        assert steps[-1]["reason"] == "metered_blocked"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_invoker_keeps_builtin_recovery_within_one_tool_chain(world, monkeypatch, stream):
+    """经主对话入口走完检索、恢复本地工具、回填工具结果和独立下一轮。"""
+    from unittest.mock import Mock
+
+    from agent.context.message_schema import preserve_reasoning_fields
+    from agent.llm import scope_usage
+    from agent.mind.execution.tool_view import ToolView
+    from agent.mind.llm_invoker import ModelInvoker
+
+    setup_models(world)
+    await session(world)
+    mgr = world.manager
+    mgr.update_model("a", builtin_tools=["web_search"])
+    invoker = ModelInvoker(SimpleNamespace(
+        llm=mgr.get_default(), llm_manager=mgr,
+        config=SimpleNamespace(llm_timeout=10, llm_max_retries=0, log_ai_output=False),
+    ))
+    ledger = Mock()
+    monkeypatch.setattr(scope_usage, "current_stats", lambda: ledger)
+    monkeypatch.setattr(scope_usage, "current_usage_scope", lambda: "isolated")
+    messages = [{"role": "user", "content": "test"}]
+    tools = [{"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}}]
+    view = ToolView()
+    hosted = {"type": "web_search_call", "id": "ws_ok", "status": "completed"}
+    call = {"type": "function_call", "name": "web_search", "call_id": "local", "arguments": "{}"}
+    world.replies.extend([
+        sse({"type": "response.web_search_call.searching"}, _completed([hosted], tokens=9)),
+        sse(_completed([call], tokens=6)), sse(_completed(output_text="done")), sse(_completed(output_text="fresh")),
+    ])
+    result = await invoker.invoke(messages, tools, tool_view=view, stream=stream)
+    assert [tool.id for tool in result.tool_calls] == ["local"]
+    assert result.responses_output == [hosted, call]
+    assert result.route["builtin_fallback"] == "tool_only" and not result.route["fallback"]
+    assert mgr.route_history.recent()[0]["steps"][0]["intermediate_tokens"] == 109
+    assistant = {"role": "assistant", "content": "", "tool_calls": [result.tool_calls[0].raw]}
+    preserve_reasoning_fields(assistant, result, tools_present=True)
+    chain = [*messages, assistant, {"role": "tool", "tool_call_id": "local", "content": "verified"}]
+    answer = await invoker.invoke(chain, tools, tool_view=view, stream=stream, iteration=1)
+    assert answer.content == "done" and answer.route["builtin_fallback"] == "turn"
+    fresh = await invoker.invoke(messages, tools, tool_view=ToolView(), stream=stream)
+    assert fresh.content == "fresh" and "builtin_fallback" not in fresh.route
+    assert [c.args[1].completion_tokens for c in ledger.record.call_args_list] == [9, 6, 5, 5]
+    wires = [json.loads(r.content) for r in world.requests]
+    assert [[tool["type"] for tool in body["tools"]] for body in wires] == [
+        ["web_search"], ["namespace"], ["namespace"], ["web_search"],
+    ]
+    assert [item.get("type") for item in wires[2]["input"][-3:]] == [
+        "web_search_call", "function_call", "function_call_output",
+    ]
+
+
+@pytest.mark.parametrize("kind", ["output_item.done", "output_text.done", "output_text.delta"])
+async def test_plan_builtin_text_can_arrive_before_a_partial_terminal(world, kind):
+    setup_models(world)
+    await session(world)
+    mgr = world.manager
+    mgr.update_model("a", builtin_tools=["web_search"])
+    item = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}
+    frame = {"type": f"response.{kind}", "output_index": 1}
+    frame.update({"item": item} if kind == "output_item.done" else {"delta" if kind.endswith("delta") else "text": "ok"})
+    hosted = {"type": "web_search_call", "id": "ws_1", "status": "completed"}
+    world.replies.append(sse({"type": "response.web_search_call.searching"}, frame, _completed([hosted])))
+    tools = [{"type": "function", "function": {"name": "send_message"}}]
+    obs = RequestObservation()
+    client = mgr.get_default()
+    chunks = [chunk async for chunk in client.chat_stream([{"role": "user", "content": "test"}],
+                                                         tools=tools, request_observer=obs)]
+    assert not chunks[0].has_output
+    assert "".join(chunk.content for chunk in chunks) == "ok"
+    assert chunks[-1].finish_reason == "stop" and len(world.requests) == 1
+    assert obs.cache_diagnostics()["builtin_events"] == ["web_search_call"]
+    assert not obs.builtin_disabled
+    saved = {"role": "assistant", "content": "ok", "responses_output": chunks[-1].responses_output,
+             "_reasoning_origin": chunks[-1].reasoning_origin}
+    replay = request_body(client, [saved], None, tools, None)["input"]
+    assert replay[0] == hosted and str(replay).count("ok") == 1
+
+
+@pytest.mark.parametrize("events", [
+    [{"type": "response.web_search_call.in_progress"}],
+    [{"type": "response.refusal.done", "refusal": "declined"}],
+    [{"type": "response.failed", "response": {
+        "error": {"code": "server_error"}, "output": [{"type": "web_search_call", "status": "in_progress"}]}}],
+    [{"type": "response.output_item.done", "item": {"type": "unknown_vendor_call"}}, _completed()],
+    [{"type": "response.output_text.done", "text": "do not restore"},
+     {"type": "response.refusal.done", "refusal": "refused"}, _completed()],
+    [{"type": "response.output_text.delta", "delta": "partial"}],
+    [{"type": "response.output_item.done", "item": {"type": "function_call", "name": "local",
+                                                       "arguments": "{}", "call_id": "only-fragment"}}, _completed()],
+])
+async def test_plan_started_or_refused_tools_never_trigger_backup(world, monkeypatch, events):
+    setup_models(world)
+    await session(world)
+    mgr = world.manager
+    mgr.update_model("a", builtin_tools=["web_search"])
+    backup = AsyncMock(return_value=ChatResult(content="unexpected"))
+    monkeypatch.setattr(mgr.get_client("standard"), "chat", backup)
+    world.replies.append(sse(*events))
+    with pytest.raises(ProviderError) as exc:
+        await mgr.chat_with_fallback([{"role": "user", "content": "test"}],
+                                     tools=[{"type": "function", "function": {"name": "local"}}], max_retries=2)
+    assert not exc.value.fallback and len(world.requests) == 1
+    backup.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", ["close", "reconfigure", "other_turn"])
+async def test_recovery_obeys_cancellation_configuration_and_concurrent_turns(world, action):
+    setup_models(world)
+    await session(world)
+    mgr = world.manager
+    mgr.update_model("a", builtin_tools=["web_search"])
+    client = mgr.get_default()
+    messages = [{"role": "user", "content": "first"}]
+    tools = [{"type": "function", "function": {"name": "web_search"}}]
+    world.replies.append(sse(_completed()))
+    stream = client.chat_stream(messages, tools=tools)
+    assert not (await anext(stream)).has_output
+    try:
+        if action == "other_turn":
+            world.replies.extend([sse(_completed(output_text="second")), sse(_completed(output_text="first"))])
+            assert (await client.chat(messages, tools=tools)).content == "second"
+            assert [part.content async for part in stream] == ["first"]
+            assert [json.loads(r.content)["tools"][0]["type"] for r in world.requests] == [
+                "web_search", "web_search", "namespace",
+            ]
+        elif action == "reconfigure":
+            mgr.update_model("a", builtin_tools=[])
+            with pytest.raises(ProviderError) as exc:
+                await anext(stream)
+            assert exc.value.code == "changed"
+    finally:
+        await stream.aclose()
+    assert len(world.requests) == (3 if action == "other_turn" else 1)
+
+
+@pytest.mark.parametrize("param,code", [
+    ("tools[0].type", "unsupported_parameter"), ("tools", "unsupported_tool"),
+    ("tools[1].type", "invalid_request_error"), ("unrelated", "unsupported_parameter"),
+])
+async def test_mixed_directory_needs_a_precise_builtin_rejection(world, param, code):
+    setup_models(world)
+    await session(world)
+    mgr = world.manager
+    mgr.update_model("a", builtin_tools=["web_search"])
+    world.replies.append(httpx.Response(400, json={"error": {"param": param, "code": code}}))
+    with pytest.raises(ProviderError):
+        await mgr.get_default().chat([{"role": "user", "content": "test"}],
+                                     tools=[{"type": "function", "function": {"name": "local"}}])
+    assert len(world.requests) == 1
+
+
 async def _speed_session(world, *, retry: bool = False, model: str = "gpt-6.3-astra", mode: str = "fast"):
     await session(world)
     mgr = world.manager
@@ -402,6 +659,36 @@ async def _speed_session(world, *, retry: bool = False, model: str = "gpt-6.3-as
         client=client, messages=[{"role": "user", "content": "hi"}],
         options={"_reply_speed": SpeedChoice.for_reply(client.config, mode)}, purpose="reply", max_retries=0,
     )
+
+
+@pytest.mark.parametrize("reject", ["tools[0].type", "service_tier", ""])
+async def test_builtin_and_speed_have_independent_recovery_and_receipts(world, reject):
+    call = await _speed_session(world, retry=True)
+    mgr = world.manager
+    mgr.update_model("main", builtin_tools=["web_search"])
+    call["tools"] = [{"type": "function", "function": {"name": "web_search"}}]
+    if reject != "tools[0].type":
+        hit = {"type": "web_search_call", "id": "ws_1", "status": "completed"}
+        world.replies.append(sse(_completed([hit], service_tier="priority")))
+    if reject:
+        world.replies.append(httpx.Response(400, json={"error": {
+            "code": "subscription_sharing_unsupported_capability", "param": reject,
+        }}))
+    world.replies.append(sse(_completed(output_text="done")))
+    result = await mgr.chat_with_fallback(**call, stream=True)
+    bodies = [json.loads(r.content) for r in world.requests]
+    assert bodies[0]["tools"] == [{"type": "web_search"}] and bodies[0]["service_tier"] == "priority"
+    assert all(b["tools"][0]["type"] == "namespace" for b in bodies[1:])
+    assert result.content == "done" and not result.route["fallback"]
+    # 首次响应的服务等级只对应检索步骤，不能算作续答的实际速度。
+    assert result.route["requested_speed"] == "fast" and not result.route["actual_speed"]
+    assert result.route["builtin_fallback"] == ("rejected" if reject == "tools[0].type" else "tool_only")
+    if reject == "service_tier":
+        assert len(bodies) == 3 and bodies[1].pop("service_tier") == "priority" and bodies[1] == bodies[2]
+        assert result.route["speed_downgraded"]
+    else:
+        assert len(bodies) == 2 and bodies[1]["service_tier"] == "priority" and not result.route["speed_downgraded"]
+        assert call["client"].reply_capabilities()["speed_levels"] == ["fast"]
 
 
 @pytest.mark.parametrize("actual, expected", [("priority", "fast"), ("fast", "fast"), ("default", "standard"), ("", "")])

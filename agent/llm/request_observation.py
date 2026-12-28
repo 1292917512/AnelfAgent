@@ -14,11 +14,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, TypedDict
 
+from agent.llm.builtin_recovery import BuiltinRun, builtin_event
 from agent.llm.protocol import ChatProtocol, TransportMode
+from agent.llm.providers import ProviderError
 from agent.llm.providers.speed import SpeedRun
 from agent.llm.reasoning import dispatched_effort
 from agent.llm.request_prefix import RequestPrefix
 from agent.llm.route_history import RouteTrace
+from agent.llm.types import UsageInfo
 
 _PREFIX_FIELDS = ("instructions", "messages", "input", "tools", "tool_choice", "prompt_cache_key")
 
@@ -71,6 +74,47 @@ class RequestObservation:
     route_trace: RouteTrace | None = field(default=None, init=False, repr=False)
     speed: SpeedRun | None = field(default=None, init=False, repr=False)
     speed_report: dict[str, Any] = field(default_factory=dict, init=False)
+    builtin_disabled: set[str] = field(default_factory=set, repr=False)
+    builtin: BuiltinRun | None = field(default=None, init=False, repr=False)
+    intermediate_usage: list[UsageInfo] = field(default_factory=list, init=False, repr=False)
+
+    def settle_usage(self, scope: str | None = None) -> None:
+        """中间回执单独计费，避免把两次输入合成一次上下文占用。最终回执由原调用方统计。"""
+        if not self.intermediate_usage:
+            return
+        from agent.llm.scope_usage import current_stats, current_usage_scope
+
+        owner = current_usage_scope() if scope is None else scope
+        if owner and (stats := current_stats()) is not None:
+            for usage in self.intermediate_usage:
+                stats.record(owner, usage)
+        self.intermediate_usage.clear()
+
+    def block_replay(self) -> None:
+        self.replay_blocked = True
+        if self.speed:
+            self.speed.started = True
+
+    def guard_replay(self, error: Exception) -> None:
+        """消费流的外层也可能先超时，不能把已开始的请求交给下一层重试。"""
+        if self.replay_blocked:
+            if isinstance(error, ProviderError) and not error.fallback:
+                raise error
+            raise ProviderError("已收到部分回复或开始执行工具，停止自动重试", category="protocol") from error
+
+    def observe_event(self, kind: str, data: dict[str, Any]) -> str:
+        name = builtin_event(kind, data)
+        if name:
+            self.block_replay()
+            if self.builtin:
+                self.builtin.observed.add(name)
+        return name
+
+    def observe_chat_message(self, message: Any) -> None:
+        """拒答或尚未拼齐的本地调用不能被当成一次可恢复的空搜索。"""
+        if self.builtin and any(getattr(message, name, None) for name in ("refusal", "tool_calls", "function_call")):
+            self.builtin.unsafe = True
+            self.block_replay()
 
     async def record(
         self, kwargs: dict[str, Any], protocol: ChatProtocol, api_type: str, *, transport: TransportMode | None = None,
@@ -78,6 +122,8 @@ class RequestObservation:
     ) -> None:
         # 同一逻辑调用可能经协议降级、模型回退。只在实际参数变化时更新实时展示。
         self.replay_blocked = False
+        if self.builtin:
+            self.builtin.dispatched(kwargs)
         effort = dispatched_effort(kwargs, responses=protocol == ChatProtocol.RESPONSES, thinking=thinking)
         model = str(kwargs.get("model") or "")
         changed = self.reasoning_effort != effort or self.model != model
@@ -129,6 +175,7 @@ class RequestObservation:
             "protocol": self.protocol.value, "phase": self.phase,
             "attempts": self.attempt_count, **self.prefix_change,
             **({"first_attempt": self._first_attempt} if self.attempt_count > 1 and self._first_attempt else {}),
+            **(self.builtin.diagnostics() if self.builtin else {}),
         }
 
 

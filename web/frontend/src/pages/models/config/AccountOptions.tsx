@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { Select, Switch } from "@/components/ui";
 import type { AccountProvider } from "@/lib/types";
-import { parseJsonObject } from "./model-editor-data";
+import { builtinToolName, formatBuiltinTools, parseBuiltinTools, parseJsonObject } from "./model-editor-data";
 import type { ModelEditorState } from "./useModelEditor";
 
 export function AccountOptions({ spec, editor }: { spec: AccountProvider; editor: ModelEditorState }) {
@@ -9,6 +9,14 @@ export function AccountOptions({ spec, editor }: { spec: AccountProvider; editor
   const { features } = spec;
   const { jsonDrafts, setJsonDrafts, setJsonEnabled, builtinToolsText, setBuiltinToolsText } = editor;
   const extra = parseJsonObject(jsonDrafts.extra_body);
+  const labels = new Map([["web_search", t("account.web")]]);
+  const available = spec.builtin_tools ?? features.filter(name => labels.has(name));
+  const selected = parseBuiltinTools(builtinToolsText);
+  const toggle = (name: string, on: boolean) => {
+    const other = selected.filter(item => builtinToolName(item) !== name);
+    const saved = editor.savedBuiltinTools.find(item => builtinToolName(item) === name);
+    setBuiltinToolsText(formatBuiltinTools(on ? [...other, saved ?? name] : other));
+  };
   const setOption = (key: string, value: string) => {
     const updated = { ...extra };
     if (value) updated[key] = value;
@@ -30,9 +38,9 @@ export function AccountOptions({ spec, editor }: { spec: AccountProvider; editor
     {features.includes("summary") && editor.draft.supports_reasoning && <div className="flex items-center justify-between gap-3">
       {t("account.summary")}<Switch label={t("account.summary")} checked={extra.summary === "auto"}
         onChange={on => setOption("summary", on ? "auto" : "")} /></div>}
-    {features.includes("web_search") && <div className="flex items-center justify-between gap-3">
-      {t("account.web")}<Switch label={t("account.web")} checked={builtinToolsText.includes("web_search")}
-        onChange={on => setBuiltinToolsText(on ? "web_search" : "")} /></div>}
+    {available.map(name => <div key={name} className="flex items-center justify-between gap-3">
+      {labels.get(name) ?? name}<Switch label={labels.get(name) ?? name} checked={selected.some(item => builtinToolName(item) === name)}
+        onChange={on => toggle(name, on)} /></div>)}
     <p className="text-xs leading-relaxed text-muted">{t("account.limits")}</p>
   </section>;
 }

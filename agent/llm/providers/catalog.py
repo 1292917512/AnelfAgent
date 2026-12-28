@@ -10,9 +10,23 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from agent.llm.url_utils import split_endpoint_suffix
+
 from . import DRIVERS, ProviderSpec
 from .openai_speed import OPENAI_SPEED
 from .speed import SpeedAdapter
+
+
+@dataclass(frozen=True, slots=True)
+class ChatBuiltin:
+    """把内置声明投影成 Chat Completions 端点的开关和可选参数。"""
+
+    name: str
+    flag: str
+    options: str = ""
+
+
+_COMPAT_SEARCH = (ChatBuiltin("web_search", "enable_search", "search_options"),)
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +40,14 @@ class ProviderDefinition:
     next_page: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
     account: ProviderSpec | None = None
     speed: SpeedAdapter | None = None
+    chat_builtins: tuple[ChatBuiltin, ...] = ()
+
+    def chat_tools(self, base_url: str) -> tuple[ChatBuiltin, ...]:
+        """官方端点仅使用声明的参数。显式配置内置工具的自定义网关兼容旧参数。"""
+        if self.chat_builtins or self.account:
+            return self.chat_builtins
+        endpoint, shape = split_endpoint_suffix(base_url)
+        return _COMPAT_SEARCH if endpoint and endpoint != self.endpoint and shape != "messages" else ()
 
     @property
     def exportable(self) -> bool:
@@ -100,7 +122,7 @@ _DEFINITIONS = (
     ProviderDefinition("xai", "https://api.x.ai/v1"),
     ProviderDefinition("sambanova", "https://api.sambanova.ai/v1"),
     ProviderDefinition("volcengine", "https://ark.cn-beijing.volces.com/api/v3"),
-    ProviderDefinition("dashscope", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    ProviderDefinition("dashscope", "https://dashscope.aliyuncs.com/compatible-mode/v1", chat_builtins=_COMPAT_SEARCH),
     *(ProviderDefinition(key, spec.endpoint, account=spec, speed=spec.speed) for key, spec in DRIVERS.items()),
 )
 CATALOG = {entry.api_type: entry for entry in _DEFINITIONS}

@@ -94,7 +94,8 @@ class ChatDispatcher:
                     raise previous_failure[1]
                 observer = request_observer
                 if (observer is None and isinstance(candidate, LLMClient)
-                        and (record_usage or candidate.config.api_type in DRIVERS or (options or {}).get("_reply_speed"))):
+                        and (record_usage or candidate.config.api_type in DRIVERS
+                             or (tools and candidate.config.builtin_tools) or (options or {}).get("_reply_speed"))):
                     observer = RequestObservation(capture_fields=False)
                 outer_trace = observer.route_trace if observer is not None else None
                 if observer is not None:
@@ -117,6 +118,8 @@ class ChatDispatcher:
                 finally:
                     if observer is not None:
                         observer.route_trace = outer_trace
+                        if record_usage:
+                            observer.settle_usage()
                 if index:
                     self.info(f"{label} 回退成功", tag="模型")
                     if request_observer is not None and isinstance(candidate, LLMClient):
@@ -252,10 +255,10 @@ class ChatDispatcher:
                         exc = asyncio.TimeoutError(
                             f"单次调用超时（{attempt_timeout:.0f}s 未响应）"
                         )
+                if request_observer:
+                    request_observer.guard_replay(exc)
                 if isinstance(exc, ProviderError):
                     raise
-                if request_observer and request_observer.replay_blocked:
-                    raise ProviderError("已收到部分回复或开始执行工具，停止自动重试") from exc
                 classified = classify_llm_error(exc)
                 if not classified.retryable or attempt >= max_retries:
                     raise exc

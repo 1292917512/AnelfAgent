@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from agent.llm.url_utils import split_endpoint_suffix
 
+from .rejections import rejected_parameter
+
 if TYPE_CHECKING:
     from agent.llm.config import LLMClientConfig
 
@@ -37,22 +39,8 @@ class SpeedAdapter:
 
     def rejects(self, exc: Exception) -> bool:
         """仅消费服务端结构化参数拒绝，不从自由文本推断能否重发。"""
-        status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
-        if status not in (400, 422):
-            return False
-        body = getattr(exc, "body", None)
-        if not isinstance(body, dict):
-            response = getattr(exc, "response", None)
-            try:
-                body = response.json() if response is not None else {}
-            except (ValueError, AttributeError, RuntimeError):
-                return False
-        error = body.get("error", body) if isinstance(body, dict) else {}
-        if not isinstance(error, dict):
-            return False
-        param = error.get("param") or getattr(exc, "param", None)
-        code = error.get("code") or getattr(exc, "code", None)
-        return param == self.parameter and isinstance(code, str) and code in self.rejection_codes
+        param, code = rejected_parameter(exc)
+        return param == self.parameter and code in self.rejection_codes
 
 
 @dataclass(frozen=True, slots=True)

@@ -41,7 +41,8 @@ async function routing(page: Page) {
         requested_speed: "fast", actual_speed: "standard", speed_downgraded: false,
         steps: [
           { model_id: "plan/fast", provider_id: "plan", outcome: "skipped", billing: "subscription", reason: "quota_paused", duration_ms: 0 },
-          { model_id: "ordinary", provider_id: "key", outcome: "used", billing: "metered", reason: "", duration_ms: 78 },
+          { model_id: "ordinary", provider_id: "key", outcome: "used", billing: "metered", reason: "", duration_ms: 78,
+            builtin_tools: ["web_search"], builtin_events: ["web_search_call"], builtin_fallback: "tool_only", intermediate_tokens: 18 },
         ],
       }] },
     };
@@ -100,6 +101,10 @@ test("model routing preserves a draft, sets limits and shows the actual fallback
   await expect(page.getByText(/Quota or service paused/)).toBeVisible();
   await expect(page.getByText("Input 11 tokens")).toBeVisible();
   await expect(page.getByText("Requested Fast · served at Standard")).toBeVisible();
+  await expect(page.getByText("Built-in tool fallback")).toBeVisible();
+  await expect(page.getByText("Tool events received · web_search_call")).toBeVisible();
+  await expect(page.getByText("Tool activity ended without an answer. Local tools were restored.")).toBeVisible();
+  await expect(page.getByText("Additional usage for undelivered requests · 18 tokens")).toBeVisible();
   expect(state.writes).toBe(3);
   await page.screenshot({ path: info.outputPath("history.png") });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);

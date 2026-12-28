@@ -2,6 +2,7 @@ import { test, expect } from "./fixtures";
 
 test("account provider stays optional through sign-in, catalog selection and activation", async ({ page }) => {
   const spec = { title: "ChatGPT", protocol: "responses", features: ["summary", "verbosity", "web_search"],
+    builtin_tools: ["web_search", "file_search"],
     usage_scope: "registration", disconnect_help_url: "https://help.openai.com/en/articles/20001542",
     usage_url: "https://chatgpt.com/settings/usage" };
   const slug = "demo-model";
@@ -12,7 +13,8 @@ test("account provider stays optional through sign-in, catalog selection and act
   const model = { id: name, model: slug, model_types: ["chat"], enabled: false, supports_tools: true,
     supports_vision: true, supports_reasoning: true, reasoning_levels: ["high"], chat_protocol: "responses",
     speed_levels: ["fast"], reply_speed: "standard", speed_fallback: false,
-    context_window: 20000, extra_body: {}, request_params: {}, extra_headers: {}, builtin_tools: [], timeout: 120 };
+    context_window: 20000, extra_body: {}, request_params: {}, extra_headers: {},
+    builtin_tools: [{ type: "file_search", options: { query: "web_search, test" } }], timeout: 120 };
   const errors: string[] = [];
   page.on("pageerror", e => errors.push(e.message));
   const changes: string[] = [];
@@ -90,12 +92,19 @@ test("account provider stays optional through sign-in, catalog selection and act
   await editor.getByRole("button", { name: "Fast", exact: true }).click();
   await editor.getByRole("switch", { name: /Retry at Standard/ }).click();
   await editor.getByRole("switch", { name: "Show model-provided reasoning summaries" }).click();
-  await editor.getByRole("switch", { name: "Allow provider web search" }).click();
+  const web = editor.getByRole("switch", { name: "Allow provider web search" });
+  const file = editor.getByRole("switch", { name: "file_search" });
+  await expect(web).toHaveAttribute("aria-checked", "false");
+  await expect(file).toHaveAttribute("aria-checked", "true");
+  await file.click();
+  await file.click();
+  await web.click();
+  await expect(file).toHaveAttribute("aria-checked", "true");
   await editor.getByLabel("Response length").selectOption("low");
   await editor.getByRole("button", { name: "Save", exact: true }).click();
   await expect(editor).toHaveCount(0);
   expect(model.extra_body).toEqual({ summary: "auto", verbosity: "low" });
-  expect(model.builtin_tools).toEqual(["web_search"]);
+  expect(model.builtin_tools).toEqual([{ type: "file_search", options: { query: "web_search, test" } }, "web_search"]);
   expect(model).toMatchObject({ reply_speed: "fast", speed_fallback: true });
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-checked", "false");

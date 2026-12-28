@@ -17,7 +17,7 @@ from typing import Any, AsyncGenerator, Dict, Optional, Union
 import litellm
 
 from agent.llm.network import ModelHTTPClient, model_network, network_stream
-from agent.llm.protocol import ChatProtocol, TransportMode
+from agent.llm.protocol import BUILTIN_ITEMS, ChatProtocol, TransportMode
 from agent.llm.request_observation import RequestObservation
 from agent.llm.responses.router import (
     ResponsesCapabilityError,
@@ -276,7 +276,12 @@ def messages_to_responses_input(
                 item["call_id"] for item in message["responses_output"]
                 if isinstance(item, dict) and item.get("type") == "custom_tool_call" and item.get("call_id")
             )
-            input_items.extend(message["responses_output"])
+            output = message["responses_output"]
+            input_items.extend(output)
+            # 兼容只在增量中发送正文、终稿只含检索回执的端点。保留函数与结果的紧邻关系。
+            if (content and isinstance(content, str) and any(item.get("type") in BUILTIN_ITEMS for item in output)
+                    and not any(item.get("type") == "message" or item.get("type") in TOOL_ITEM_TYPES for item in output)):
+                input_items.append({"role": "assistant", "content": content})
             continue
 
         if role == "assistant" and message.get("tool_calls"):
@@ -531,13 +536,8 @@ class ResponsesClient:
         try:
             async for event in network_stream(self.http_client, aiter(stream)):
                 normalized = normalize_stream_event(event)
-                if request_observer:
-                    if request_observer.speed and normalized.type == "response.completed":
-                        request_observer.speed.observe(normalized.data.get("response") or normalized.data)
-                    if normalized.type.startswith("response.web_search_call."):
-                        request_observer.replay_blocked = True
-                        if request_observer.speed:
-                            request_observer.speed.started = True
+                if request_observer and request_observer.speed and normalized.type == "response.completed":
+                    request_observer.speed.observe(normalized.data.get("response") or normalized.data)
                 if normalized.is_terminal:
                     saw_terminal = True
                 yield normalized
