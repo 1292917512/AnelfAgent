@@ -136,10 +136,10 @@ class Everything(Nothing):
             tag_name: str = tag.get_tag_name()
             if tag_name == time_tag.get_tag_name():
                 text_tags += get_time_tag(self.created_ts_ns)
-                if self.addressed_by:
-                    text_tags += tag_label("addressed_by", self.addressed_by)
                 if self.source_ts_ns and abs(self.source_ts_ns - self.created_ts_ns) >= 30_000_000_000:
                     text_tags += tag_label("sent_at", format_time(self.source_ts_ns))
+                if self.addressed_by:
+                    text_tags += tag_label("addressed_by", self.addressed_by)
             elif tag_name == reply_to_tag.get_tag_name():
                 text_tags += self._render_reply_to_label()
             elif tag_name == to_me_tag.get_tag_name():

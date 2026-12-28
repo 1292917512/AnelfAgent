@@ -307,7 +307,7 @@ async def test_delayed_replay_uses_original_timestamp_after_dedup_window(sqlite)
     data = ConversationData(StorageRouter(sqlite=sqlite))
     original_time = time.time_ns() - 2 * 86400 * 10**9
     msg = MessageUser(uid="peer", adapter_key="matrix", adapter_message_id="stable",
-                      text_content="恢复", created_ts_ns=original_time, source_ts_ns=original_time)
+                      text_content="恢复", created_ts_ns=original_time, source_ts_ns=original_time, addressed_by="reply")
     assert await data.add_conversation_record_by_everything(msg)
     delayed = msg.model_copy(update={"created_ts_ns": time.time_ns()})
     assert not await data.add_conversation_record_by_everything(delayed)
