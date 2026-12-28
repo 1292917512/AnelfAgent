@@ -38,7 +38,7 @@ receipt_sink: LateBinding[Callable[[DeliveryWatch, ReceiptState], Awaitable[None
 
 
 async def track_submission(
-    track: Callable[[DeliveryWatch], Awaitable[None]] | None,
+    track: Callable[[DeliveryWatch], Awaitable[ReceiptState | None]] | None,
     payload: dict[str, Any], scope: str, inputs: frozenset[int], content: str, *, relay_from: str = "",
 ) -> DeliveryStatus:
     """登记异步回执，保留已受理分段。部分发送不结算原来信。"""
@@ -55,13 +55,23 @@ async def track_submission(
     try:
         if track is None:
             raise ValueError("频道未提供回执跟踪")
-        await track(DeliveryWatch(
+        known = await track(DeliveryWatch(
             scope=scope, relay_from=relay_from, message_ids=native_message_ids(payload),
             inputs=inputs if pending else frozenset(),
             content=content if pending else "".join(parts), parts=parts, sent=sent,
             reply_to=str(payload.get("submitted_reply_to") or ""),
         ))
         if pending:
+            if known == "sent":
+                payload.pop("hint", None)
+                payload.update(success=True, status="sent", outcome="sent")
+                return "sent"
+            if known in ("failed", "unknown"):
+                payload.update(
+                    status=known, outcome=known, error="平台报告投递失败" if known == "failed" else "投递结果未知",
+                    hint="按消息 ID 核对每一段，避免重复发送",
+                )
+                return known
             payload["tracking"] = True
             return "accepted"
     except Exception as exc:

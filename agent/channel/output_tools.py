@@ -394,8 +394,11 @@ async def execute_send_action(
             getattr(ch, "track_delivery", None), parsed, target_scope, frozen, record_content, relay_from=relay_from,
         )
         parsed["delivery"] = delivery_tags(delivery_mode, receipt_status, target_scope)
+        # 早到的回调已通过回执处理器保存正文、核销冻结的输入。本轮只补记发送事实。
+        settled = pending and receipt_status == "sent"
+        confirmed = confirmed or settled
         if confirmed:
-            await confirm_delivery(reply_scope, observed, interim=interim)
+            await confirm_delivery(reply_scope, frozenset() if settled else observed, interim=interim)
             note_outbound(target_scope, thinker, outbound_preview or operation)
         _attach_target_resolution_meta(
             parsed,
@@ -411,7 +414,7 @@ async def execute_send_action(
                 from agent.artifacts import confirm_file_delivery
                 confirm_file_delivery(file_path, target_scope, parsed.get("message_id"))
             media = MediaMessage.model_validate(parsed["media"]) if parsed.get("media") else None
-            if record_content or media is not None:
+            if not settled and (record_content or media is not None):
                 saved = await _record_sent_reply(
                     resolved_target_id, record_content or (media.caption or "[媒体]" if media else ""), channel_type,
                     session_id=session_id, adapter_key=channel_id, resolved_scope=(scope_type, scope_id),
@@ -429,7 +432,7 @@ async def execute_send_action(
                 if spoken:
                     parsed["voice"] = spoken
             log(f"{operation}已发送: [{channel_id}] -> {target_id}{success_suffix}", tag="通道")
-        elif pending:
+        elif receipt_status == "accepted":
             log(f"{operation}已受理: [{channel_id}] -> {target_id}", tag="通道")
         elif partial:
             if prefix:

@@ -25,7 +25,10 @@ async def apply_receipt(mind: Mind, watch: DeliveryWatch, state: ReceiptState) -
     mid = watch.message_ids[0]
     if state in {"failed", "unknown"}:
         reason = "平台报告投递失败" if state == "failed" else "回执到期，投递结果未知"
-        prompt = f"{delivery_tags('channel', state, scope)}{reason}（{mid}）。请核对原会话和分段结果后决定如何处理。"
+        affected = "、".join(watch.message_ids[:4])
+        if len(watch.message_ids) > 4:
+            affected += f" 等 {len(watch.message_ids)} 段"
+        prompt = f"{delivery_tags('channel', state, scope)}{reason}（{affected}）。请核对原会话和分段结果后决定如何处理。"
         await mind.pfc.enqueue_reply(reply_scope, parse_entity_scope(reply_scope)[1], reason, prompt)
         mind.driver.request_cycle()
         return

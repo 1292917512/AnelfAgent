@@ -8,13 +8,14 @@ import time
 
 import aiosqlite
 
-from agent.channel.receipts import DeliveryWatch, receipt_sink
+from agent.channel.receipts import DeliveryWatch, ReceiptState, receipt_sink
 from core.log import log
 
 _RETAIN = 7 * 86400
 _FAILED = {"failed", "undelivered", "canceled", "cancelled"}
 _DELIVERED = {"delivered", "read"}
 _SENT = _DELIVERED | {"sent"}
+_TERMINAL = _FAILED | _SENT
 _STAGE = {"accepted": 0, "scheduled": 0, "queued": 1, "sending": 2, "sent": 3,
           **dict.fromkeys(_FAILED, 4), "delivered": 5, "read": 6}
 
@@ -52,7 +53,7 @@ class ReceiptBook:
             if row and row[0]:
                 await self._reconcile(row[0])
 
-    async def track(self, watch: DeliveryWatch) -> None:
+    async def track(self, watch: DeliveryWatch) -> ReceiptState | None:
         batch = watch.message_ids[0]
         async with self._lock:
             async with self.db.execute(
@@ -63,7 +64,7 @@ class ReceiptBook:
             ) as cur:
                 if cur.rowcount != len(watch.message_ids):
                     raise ValueError("回执缺失或平台消息 ID 已关联")
-            await self._reconcile(batch, registered=True)
+            return await self._reconcile(batch, registered=True)
 
     async def recover(self) -> None:
         """补偿本地写入异常，未得到终态的原文最长保留一个回执窗口。"""
@@ -80,42 +81,68 @@ class ReceiptBook:
             "(SELECT id FROM receipts WHERE watch IS NOT NULL))", (time.time() - _RETAIN,),
         )
 
-    async def _reconcile(self, batch: str, *, registered: bool = False) -> None:
+    async def _finish_parts(
+        self, watch: DeliveryWatch, by_id: dict[str, str], *, expired: bool,
+    ) -> ReceiptState:
+        """整批无法结算时，分别保留已发事实和仍需跟踪的分段，任何单段都不能清除原来信。"""
+        failed = tuple(mid for mid in watch.message_ids if by_id[mid] in _FAILED)
+        pending = tuple(mid for mid in watch.message_ids if by_id[mid] not in _TERMINAL)
+        pieces = watch.parts if len(watch.parts) == len(watch.message_ids) else ()
+        remaining: dict[str, dict[str, object]] = {}
+        for index, mid in enumerate(watch.message_ids):
+            status = by_id[mid]
+            if status in _FAILED:
+                continue
+            part = DeliveryWatch(
+                scope=watch.scope, relay_from=watch.relay_from, message_ids=(mid,),
+                created_ns=watch.created_ns, reply_to=watch.reply_to, content=pieces[index] if pieces else "",
+            )
+            if status in _SENT and not watch.sent and part.content:
+                await receipt_sink.get()(part, "sent")
+            if not expired and status not in _DELIVERED:
+                if status == "sent":
+                    part = part.model_copy(update={"sent": True, "content": ""})
+                remaining[mid] = part.model_dump(mode="json")
+        if failed:
+            await receipt_sink.get()(watch.model_copy(update={"message_ids": failed}), "failed")
+        if expired and pending:
+            await receipt_sink.get()(watch.model_copy(update={"message_ids": pending}), "unknown")
+
+        # 单条语句切换到各自的凭据，重启后不会让已失败段吞掉迟到的其他段。
+        await self.db.execute(
+            "UPDATE receipts AS r SET batch=id, watch=(SELECT value FROM json_each(?) WHERE key=r.id) WHERE batch=?",
+            (json.dumps(remaining, ensure_ascii=False), watch.message_ids[0]),
+        )
+        return "failed" if failed else "unknown"
+
+    async def _reconcile(self, batch: str, *, registered: bool = False) -> ReceiptState | None:
         try:
             rows = await self.db.execute_fetchall("SELECT watch FROM receipts WHERE id=? AND watch IS NOT NULL", (batch,))
             if not rows:
-                return
+                return None
             watch = DeliveryWatch.model_validate_json(next(iter(rows))[0])
             rows = await self.db.execute_fetchall("SELECT id,status FROM receipts WHERE batch=?", (batch,))
             by_id: dict[str, str] = {mid: status for mid, status in rows}
             statuses = set(by_id.values())
             expired = watch.created_ns < time.time_ns() - _RETAIN * 10**9
-            if statuses & _FAILED:
-                if not watch.sent and len(watch.parts) == len(watch.message_ids):
-                    for mid, part in zip(watch.message_ids, watch.parts, strict=True):
-                        if by_id.get(mid, "") in _SENT:
-                            await receipt_sink.get()(DeliveryWatch(
-                                scope=watch.scope, message_ids=(mid,), content=part, created_ns=watch.created_ns,
-                                reply_to=watch.reply_to,
-                            ), "sent")
-                failed = tuple(mid for mid, status in by_id.items() if status in _FAILED)
-                await receipt_sink.get()(watch.model_copy(update={"message_ids": failed}), "failed")
-            elif statuses and statuses <= _SENT:
+            if by_id.keys() != set(watch.message_ids):
+                raise ValueError("回执分段与跟踪凭据不一致")
+            if statuses & _FAILED or (expired and not statuses <= _SENT):
+                return await self._finish_parts(watch, by_id, expired=expired)
+            if statuses <= _SENT:
                 if not watch.sent:
                     await receipt_sink.get()(watch, "sent")
-                if not expired and not statuses <= _DELIVERED:
-                    if not watch.sent:
-                        settled = DeliveryWatch(scope=watch.scope, relay_from=watch.relay_from,
-                                                message_ids=watch.message_ids,
-                                                created_ns=watch.created_ns, sent=True)
-                        await self.db.execute("UPDATE receipts SET watch=? WHERE id=?", (settled.model_dump_json(), batch))
-                    return
-            elif expired:
-                await receipt_sink.get()(watch, "unknown")
-            else:
-                if registered:
-                    await receipt_sink.get()(watch, "accepted")
-                return
-            await self.db.execute("UPDATE receipts SET watch=NULL WHERE id=?", (batch,))
+                if expired or statuses <= _DELIVERED:
+                    await self.db.execute("UPDATE receipts SET watch=NULL WHERE id=?", (batch,))
+                elif not watch.sent:
+                    settled = DeliveryWatch(scope=watch.scope, relay_from=watch.relay_from,
+                                            message_ids=watch.message_ids,
+                                            created_ns=watch.created_ns, sent=True)
+                    await self.db.execute("UPDATE receipts SET watch=? WHERE id=?", (settled.model_dump_json(), batch))
+                return "sent"
+            if registered:
+                await receipt_sink.get()(watch, "accepted")
+            return "accepted"
         except Exception as exc:
             log(f"平台回执已保存，稍后重试本地结算: {type(exc).__name__}", "WARNING", tag="通道")
+            return None

@@ -122,7 +122,7 @@ def deliveries(request: SendRequest, file_limit: int, text_limit: int) -> list[D
                 raise ValueError("附件超过当前 Discord 会话的上传限制")
             caption = normalize_at_mentions(seg.caption, mention)
             parts = _chunks(caption, text_limit)
-            result.append(Delivery(parts[0], path, mentions=tuple(mentions)))
+            result.append(Delivery(parts[0], path, seg.type, mentions=tuple(mentions)))
             result.extend(Delivery(part, mentions=tuple(mentions)) for part in parts[1:])
         else:
             raise ValueError(f"Discord 不支持消息段 {seg.type.value}")

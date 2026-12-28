@@ -157,3 +157,55 @@ async def test_early_and_late_callbacks_recover_only_local_work(tmp_path: Path, 
         assert sink.await_args_list[-1].args[0].relay_from == watch.relay_from
     finally:
         await inbox.close()
+
+
+@pytest.mark.parametrize("expired", [False, True])
+async def test_unsettled_parts_survive_earlier_failure_or_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expired: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agent.channel.receipts import DeliveryWatch
+    from agent.messages import build_entity_scope
+    from channels._shared import receipts
+
+    sink = AsyncMock()
+    monkeypatch.setattr(receipts, "receipt_sink", SimpleNamespace(get=lambda: sink))
+    path = tmp_path / "parts.db"
+    scope = build_entity_scope("user", "whatsapp_cloud", "42")
+    watch = DeliveryWatch(scope=scope, message_ids=("a", "b", "c"), inputs=frozenset({7}),
+                          parts=("甲", "乙", "丙"), content="甲乙丙", reply_to="origin")
+    inbox = await ChannelInbox.open(path, AsyncMock())
+    try:
+        for mid in watch.message_ids:
+            await inbox.submitted(mid, "accepted")
+        await inbox.receipt("c", "delivered")
+        if expired:
+            state = await inbox.receipts.track(watch.model_copy(update={"created_ns": 1}))
+            assert state == "unknown"
+            assert [(c.args[0].message_ids, c.args[1]) for c in sink.await_args_list] == [
+                (("c",), "sent"), (("a", "b"), "unknown"),
+            ]
+            assert (await inbox.progress()).awaiting_receipt == 0
+            return
+        await inbox.receipts.track(watch)
+        await inbox.receipt("a", "failed")
+        assert (await inbox.progress()).awaiting_receipt == 1
+    finally:
+        await inbox.close()
+    inbox = await ChannelInbox.open(path, AsyncMock())
+    try:
+        await inbox.receipt("a", "failed")
+        await inbox.receipt("b", "sent")
+        await inbox.receipt("b", "read")
+        await inbox.receipt("b", "queued")
+        await inbox.receipts.recover()
+        assert [c.args[1] for c in sink.await_args_list] == ["accepted", "sent", "failed", "sent"]
+        assert [(part.message_ids, part.content, part.inputs, part.reply_to)
+                for part, state in (c.args for c in sink.await_args_list) if state == "sent"] == [
+            (("c",), "丙", frozenset(), "origin"), (("b",), "乙", frozenset(), "origin"),
+        ]
+        assert (await inbox.progress()).awaiting_receipt == 0
+    finally:
+        await inbox.close()

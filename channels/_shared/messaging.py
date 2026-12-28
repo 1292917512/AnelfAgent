@@ -22,6 +22,16 @@ class Part:
     kind: SegmentType = SegmentType.TEXT
     mime: str = ""
 
+    @property
+    def history_text(self) -> str:
+        """分别确认的无正文附件也需要在历史中保留已发送的事实。"""
+        if self.text or not self.file:
+            return self.text
+        return {
+            SegmentType.IMAGE: "[图片]", SegmentType.AUDIO: "[音频]",
+            SegmentType.VOICE: "[语音]", SegmentType.VIDEO: "[视频]",
+        }.get(self.kind, "[文件]")
+
 
 _FILE_TYPES = {SegmentType.IMAGE, SegmentType.AUDIO, SegmentType.VOICE, SegmentType.VIDEO, SegmentType.FILE}
 
@@ -126,8 +136,8 @@ async def send_parts(
             return SendResponse(
                 success=False, message_id=ids[0] if ids else None, message_ids=ids, status=pending or None,
                 outcome="partial" if index else outcome, part_outcome=outcome, parts_completed=index,
-                parts_total=len(plan), accepted_parts=[p.text for p in plan[:index]] if pending else None,
-                confirmed_content="".join(p.text for p in plan[:index]) if index and not pending else None,
+                parts_total=len(plan), accepted_parts=[p.history_text for p in plan[:index]] if pending else None,
+                confirmed_content="".join(p.history_text for p in plan[:index]) if index and not pending else None,
                 submitted_reply_to=quote, submitted_thread=thread, file_ids=files or None, methods=methods or None,
                 error=f"第 {index + 1}/{len(plan)} 段发送失败，前 {index} 段已受理: {detail}",
             )
@@ -135,5 +145,5 @@ async def send_parts(
         success=not pending, message_id=ids[0] if ids else None, message_ids=ids, status=pending or status,
         outcome="pending" if pending else None, submitted_reply_to=quote, submitted_thread=thread,
         file_ids=files or None, methods=methods or None,
-        accepted_parts=[p.text for p in plan] if pending and len(plan) > 1 else None,
+        accepted_parts=[p.history_text for p in plan] if pending and len(plan) > 1 else None,
     )
