@@ -15,6 +15,8 @@ from agent.channel.schemas import AdapterMessage, InboxProgress
 from core.async_helper import wait_for_event
 from core.log import log
 
+from . import receipts
+
 
 def _lane(message: AdapterMessage) -> str:
     channel = message.channel
@@ -28,6 +30,7 @@ class ChannelInbox:
 
     def __init__(self, db: aiosqlite.Connection, receive: Callable[[AdapterMessage], Awaitable[None]]) -> None:
         self.db = db
+        self.receipts = receipts.ReceiptBook(db)
         self._receive = receive
         self._wake = asyncio.Event()
         self._closed = False
@@ -68,6 +71,7 @@ class ChannelInbox:
                     await db.execute("UPDATE messages SET received=?,lane=? WHERE event=?", (time.time(), lane, key))
             await db.execute("CREATE INDEX IF NOT EXISTS inbox_lane ON messages(lane) WHERE body IS NOT NULL")
             await db.execute("CREATE INDEX IF NOT EXISTS inbox_done ON messages(due) WHERE body IS NULL")
+            await receipts.initialize(db)
             return cls(db, receive)
         except BaseException:
             await db.close()
@@ -90,13 +94,16 @@ class ChannelInbox:
             "INSERT INTO targets VALUES (?,?) ON CONFLICT(address) DO UPDATE SET data=excluded.data", (address, data)
         )
 
-    async def receipt(self, mid: str, status: str, stage: int) -> None:
-        await self.db.execute(
-            "INSERT INTO receipts VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-            "status=excluded.status,stage=excluded.stage,updated=excluded.updated "
-            "WHERE excluded.stage>=receipts.stage",
-            (mid, status, stage, time.time()),
-        )
+    async def submitted(self, mid: str, status: str) -> None:
+        """平台已返回 ID，本地暂存失败不覆盖平台事实，登记跟踪时再报告缺失。"""
+        try:
+            await self.receipts.record(mid, status)
+        except Exception as exc:
+            log(f"受理凭据暂存失败: {type(exc).__name__}", "WARNING", tag="通道")
+
+    async def receipt(self, mid: str, status: str, stage: int | None = None) -> None:
+        """兼容旧调用方的 stage，跨平台优先级由状态统一确定。"""
+        await self.receipts.record(mid, status)
 
     async def receipt_status(self, mid: str) -> str | None:
         async with self.db.execute("SELECT status FROM receipts WHERE id=?", (mid,)) as cur:
@@ -138,7 +145,12 @@ class ChannelInbox:
             "(SELECT max(due) FROM messages WHERE body IS NULL) FROM messages WHERE body IS NOT NULL"
         )
         pending, retrying, oldest, attempts, error, last = next(iter(rows))
+        stats, = await self.db.execute_fetchall(
+            "SELECT (SELECT count(*) FROM receipts WHERE watch IS NOT NULL AND NOT json_extract(watch,'$.sent')),"
+            "(SELECT max(updated) FROM receipts)"
+        )
         return InboxProgress(
+            awaiting_receipt=stats[0], last_receipt_at=stats[1],
             pending=pending, processing=len(self._active), retrying=retrying,
             oldest_seconds=max(0, int(time.time() - oldest)) if oldest else 0, max_attempts=attempts or 0,
             last_error=error or "", last_processed_at=last, running=not self._worker.done(),
@@ -178,16 +190,18 @@ class ChannelInbox:
             self._wake.set()
 
     async def _run(self) -> None:
-        prune_at = 0.0
+        prune_at = recover_at = 0.0
         while not self._closed:
             self._wake.clear()
             try:
                 now = time.time()
                 if now >= prune_at:
                     await self.db.execute("DELETE FROM messages WHERE body IS NULL AND due < ?", (now - 7 * 86400,))
-                    await self.db.execute("DELETE FROM receipts WHERE updated<?", (now - 7 * 86400,))
                     await self.db.execute("DELETE FROM transient WHERE expires<=?", (now,))
                     prune_at = now + 3600
+                if now >= recover_at:
+                    await self.receipts.recover()
+                    recover_at = now + 300
                 if len(self._active) >= self._LIMIT:
                     await self._wake.wait()
                     continue

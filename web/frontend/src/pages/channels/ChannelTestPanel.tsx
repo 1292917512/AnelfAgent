@@ -82,7 +82,10 @@ function ChannelChecks({ selected }: { selected: AdapterInfo }) {
   });
   const health = healthRequest.data;
   const sendResult = sendRequest.data;
-  const uncertain = sendResult?.outcome === "unknown" || sendResult?.outcome === "pending";
+  const uncertain = ["unknown", "pending", "partial"].includes(sendResult?.outcome ?? "");
+  const sendState = sendResult?.success ? "sendSuccess" : sendResult?.outcome === "pending" ? "sendAccepted"
+    : sendResult?.outcome === "partial" ? "sendPartial" : uncertain ? "sendUnconfirmed" : "sendFailed";
+  const receiptIds = sendResult?.message_ids?.join(", ") || sendResult?.message_id;
   const capabilities = health?.capabilities ?? selected.capabilities ?? [];
 
   return (
@@ -130,6 +133,11 @@ function ChannelChecks({ selected }: { selected: AdapterInfo }) {
                 {health.inbox?.last_processed_at && (
                   <p className="text-xs text-muted">
                     {t("test.lastProcessed")} {new Date(health.inbox.last_processed_at * 1000).toLocaleString()}
+                  </p>
+                )}
+                {health.inbox?.last_receipt_at && (
+                  <p className="text-xs text-muted">
+                    {t("test.lastReceipt")} {new Date(health.inbox.last_receipt_at * 1000).toLocaleString()}
                   </p>
                 )}
                 {health.inbox && health.inbox.retrying > 0 && (
@@ -201,8 +209,9 @@ function ChannelChecks({ selected }: { selected: AdapterInfo }) {
                   sendResult.success ? "text-ok" : uncertain ? "text-warn" : "text-danger",
                 )}>
                   {sendResult.success ? <CheckCircle size={14} /> : <XCircle size={14} />}
-                  {sendResult.success ? t("test.sendSuccess") : uncertain ? t("test.sendUnconfirmed") : t("test.sendFailed")}
-                  {sendResult.message_id && ` · ${t("test.messageId")} ${sendResult.message_id}`}
+                  {t(`test.${sendState}`)}
+                  {sendResult.status && ` · ${sendResult.status}`}
+                  {receiptIds && ` · ${t("test.messageId")} ${receiptIds}`}
                 </div>
                 {sendResult.resolved_target_id && (
                   <p className="text-muted">

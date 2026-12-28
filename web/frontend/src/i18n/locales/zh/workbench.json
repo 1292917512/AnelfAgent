@@ -405,6 +405,7 @@
       "internal": "内部过程"
     },
     "deliveryStates": {
+      "accepted": "已受理，等待确认",
       "sent": "已送达",
       "failed": "发送失败",
       "unknown": "送达未知",

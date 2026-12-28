@@ -33,7 +33,12 @@ export interface ChannelTestHealthResult {
   capabilities?: string[];
   healthy?: boolean;
   health_detail?: string;
-  inbox?: { retrying: number; last_processed_at?: number | null };
+  inbox?: {
+    retrying: number;
+    last_processed_at?: number | null;
+    last_receipt_at?: number | null;
+    awaiting_receipt?: number;
+  };
   latency_ms?: number | null;
   last_error?: string | null;
   self_info?: ChannelSelfInfo;
@@ -48,7 +53,9 @@ export interface ChannelTestSendResult {
   resolved_channel_type?: "private" | "group";
   session_id?: string;
   outcome?: string;
+  status?: string;
   warning?: string;
+  message_ids?: string[];
   message_id?: string | null;
   error?: string;
 }

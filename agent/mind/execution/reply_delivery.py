@@ -13,7 +13,13 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from agent.channel.delivery import DeliveryStatus, confirmed_delivery_scope, delivery_tags, is_delivery_tool
+from agent.channel.delivery import (
+    DeliveryStatus,
+    accepted_delivery_scope,
+    confirmed_delivery_scope,
+    delivery_tags,
+    is_delivery_tool,
+)
 from agent.channel.output_tools import send_text_to_channel
 from agent.channel.reply_policy import get_reply_policy
 from agent.context.tool_pairing import latest_tool_results
@@ -192,8 +198,11 @@ async def deliver_reply(
         payload = parse_tool_result_json(result)
         if confirmed_delivery_scope(payload) == scope:
             status, reason = "sent", reason + "；频道已确认发送"
+        elif accepted_delivery_scope(payload) == scope:
+            status, reason = "accepted", "平台已受理，等待回执，避免重复发送"
         else:
-            status = "unknown" if isinstance(payload, dict) and payload.get("outcome") == "unknown" else "failed"
+            status = ("unknown" if isinstance(payload, dict) and payload.get("outcome") in {"unknown", "partial"}
+                      else "failed")
             reason = "频道未确认送达：" + (extract_error_text(payload) or "发送回执无效")
     if assessment.model:
         reason += f"（判断模型 {assessment.model}，事实材料 {assessment.input_chars} 字符，{assessment.duration_ms}ms）"
@@ -221,7 +230,7 @@ async def publish_delivery(ctx: ExecutionContext, state: RoundState, result: Rep
 
 
 def batch_deliveries_confirmed(ctx: ExecutionContext, calls: list[ToolCall]) -> bool:
-    """同批发送全部有明确送达回执才接受收束；失败、未知和缺失回执保留处理机会。"""
+    """同批发送已确认或登记异步回执才接受收束；失败、未知和缺失回执保留处理机会。"""
     results = latest_tool_results(ctx.tool_chain)
     for call in calls:
         if call.name == "end_reply":
@@ -230,7 +239,7 @@ def batch_deliveries_confirmed(ctx: ExecutionContext, calls: list[ToolCall]) -> 
             continue
         message = results.get(call.id)
         payload = parse_tool_result_json(str(message.get("content", ""))) if message else None
-        if not confirmed_delivery_scope(payload):
+        if not (confirmed_delivery_scope(payload) or accepted_delivery_scope(payload)):
             return False
     return True
 
@@ -255,6 +264,8 @@ def observe_send_results(ctx: ExecutionContext, state: RoundState, calls: list[T
             continue
         if confirmed_delivery_scope(payload):
             state.delivery.observe("sent")
+        elif accepted_delivery_scope(payload):
+            state.delivery.observe("accepted")
         elif tags.get("delivery_status") == "failed" and payload.get("outcome") != "unknown":
             state.delivery.observe("failed")
         else:

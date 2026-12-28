@@ -46,7 +46,9 @@ async def test_signed_sms_and_independent_submission_receipt(tmp_path, monkeypat
         res = await http.post("/webhook", data=form, headers={"X-Twilio-Signature": sig})
         assert res.status_code == 200 and res.text == "<Response/>"
         assert (await asyncio.wait_for(q.get(), 1)).sender.user_id == uid
-        assert (await ch.forward_message(request("twilio_sms", uid, "bye"))).message_ids == ["SM" + "b" * 32]
+        result = await ch.forward_message(request("twilio_sms", uid, "bye"))
+        assert result.message_ids == ["SM" + "b" * 32]
+        assert not result.success and result.status == "queued" and result.outcome == "pending"
         event = {"AccountSid": sid, "MessageSid": "SM" + "b" * 32, "MessageStatus": "delivered"}
         sig = RequestValidator("secret").compute_signature(ch.config.public_url + "/status", event)
         assert (await http.post("/status", data=event, headers={"X-Twilio-Signature": sig})).status_code == 204

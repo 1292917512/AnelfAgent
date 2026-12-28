@@ -623,3 +623,60 @@ async def test_reply_to_origin_needs_a_unique_message(monkeypatch, sender, anyth
         assert sender.await_args.kwargs["reply_to_message_id"] == "origin"
     else:
         sender.assert_not_awaited()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_tracked_delivery_stops_without_fallback(anything, sender, explicit):
+    receipt = {
+        "success": False, "message_id": "sms-1", "outcome": "pending", "tracking": True,
+        "delivery": delivery_tags("channel" if explicit else "auto", "accepted", _SCOPE),
+    }
+    sender.side_effect = None
+    sender.return_value = json.dumps(receipt)
+    first = tool_result("", ["send_message", "end_reply"]) if explicit else text_result("已收到")
+    mind, completion = await _run([first], anything, receipt=receipt)
+    assert mind.llm_calls == 1 and sender.await_count == int(not explicit)
+    assert completion["delivery_status"] == "accepted" and completion["reason"] == "completed"
+    assert not completion["delivered_inputs"]
+
+
+async def test_async_confirm_only_observed_rows_once(sqlite, monkeypatch):
+    from agent.channel import delivery, output_tools
+    from agent.channel.channel_types import ChannelStatus
+    from agent.mind.execution.receipts import apply_receipt
+    from agent.mind.execution.reply_finalize import finish_think
+
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    mind = SimpleNamespace(pfc=PrefrontalCortex(SimpleNamespace(), data), conversation_data=data)
+    original = MessageUser(uid="42", adapter_key="twilio_sms", adapter_message_id="a", text_content="时间？")
+    late = MessageUser(uid="42", adapter_key="twilio_sms", adapter_message_id="b", text_content="还有地点？")
+    scope = original.entity_scope
+    assert await data.add_conversation_record_by_everything(original)
+    row, = await sqlite.pending_replies(0)
+    channel = SimpleNamespace(
+        status=ChannelStatus.RUNNING, conversation_scope_for_target=lambda *args: None, track_delivery=AsyncMock(),
+        send_text=AsyncMock(return_value={"success": False, "status": "queued", "outcome": "pending", "message_id": "x"}),
+    )
+    monkeypatch.setattr(output_tools, "_get_channel", lambda _: channel)
+    monkeypatch.setattr("agent.mind.execution.reply_finalize.complete_reply", AsyncMock())
+    monkeypatch.setattr("agent.channel.outbound_guard._recent", {})
+    token = bind_scope(scope)
+    try:
+        with delivery.capture_deliveries(scope):
+            delivery.observe_reply_inputs(frozenset({row["id"]}))
+            result = json.loads(await output_tools.send_message("twilio_sms", scope, "下午五点"))
+            assert delivery.accepted_delivery_scope(result) == scope
+            completion = {"reason": "completed", "observed_inputs": [row["id"]]}
+            await finish_think(mind, original, [], 1, completion=completion)
+            assert not completion["settled_inputs"]
+    finally:
+        reset_scope(token)
+    assert await data.add_conversation_record_by_everything(late)
+    assert len(await sqlite.pending_replies(0)) == 2
+    watch = channel.track_delivery.await_args.args[0]
+    for _ in range(2):
+        await apply_receipt(mind, watch, "sent")
+    remaining, = await sqlite.pending_replies(0)
+    assert remaining["id"] != row["id"]
+    async with (await sqlite._get_db()).execute("SELECT content FROM conversation_messages WHERE role='assistant'") as cur:
+        assert await cur.fetchall() == [("下午五点",)]

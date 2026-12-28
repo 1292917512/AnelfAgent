@@ -6,6 +6,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
+
+from agent.channel.delivery import confirms_send, native_message_ids
 from agent.channel.schemas import SegmentType, SendRequest, SendResponse
 from agent.channel.utils.formatter import normalize_at_mentions
 from agent.channel.utils.media import MAX_OUTBOUND_FILE_BYTES, resolve_local_file_path
@@ -54,18 +57,54 @@ def parts(
     return result
 
 
-async def send_parts(plan: list[Part], send: Callable[[Part], Awaitable[str | None]]) -> SendResponse:
+class UnconfirmedDelivery(Exception):
+    """请求可能已提交，但没有可靠的结果。"""
+
+
+async def send_parts(
+    plan: list[Part], send: Callable[[Part], Awaitable[str | SendResponse | None]],
+) -> SendResponse:
+    """仅在整批有明确回执时确认，保留受理中的 ID 和确实提交的前段。"""
+    if not plan:
+        return SendResponse(success=False, error="发送请求为空")
     ids: list[str] = []
+    methods: list[str] = []
+    pending = ""
+    status: str | None = None
+    quote: str | None = None
     for index, part in enumerate(plan):
         try:
             receipt = await send(part)
+            if isinstance(receipt, SendResponse):
+                status = receipt.status
+                payload = receipt.model_dump(exclude_none=True)
+                mids = native_message_ids(payload)
+                if receipt.outcome == "pending" and not receipt.error:
+                    if not mids:
+                        raise UnconfirmedDelivery("受理凭据缺少消息 ID")
+                    pending = pending or status or "accepted"
+                elif not confirms_send(payload):
+                    if receipt.outcome == "unknown":
+                        raise UnconfirmedDelivery(receipt.error or "未确认发送")
+                    raise ValueError(receipt.error or "发送被拒")
+                ids.extend(mids)
+                quote = quote or receipt.submitted_reply_to
+                methods.extend(receipt.methods or ())
+            elif receipt:
+                ids.append(receipt)
         except Exception as exc:
+            uncertain = isinstance(exc, (TimeoutError, ConnectionError, UnconfirmedDelivery, httpx.TransportError))
+            outcome = "unknown" if uncertain else "failed"
             return SendResponse(
-                success=False,
-                message_id=ids[0] if ids else None,
-                message_ids=ids,
+                success=False, message_id=ids[0] if ids else None, message_ids=ids, status=pending or None,
+                outcome="partial" if index else outcome, part_outcome=outcome, parts_completed=index,
+                parts_total=len(plan), accepted_parts=[p.text for p in plan[:index]] if pending else None,
+                confirmed_content="".join(p.text for p in plan[:index]) if index and not pending else None,
+                submitted_reply_to=quote, methods=methods or None,
                 error=f"第 {index + 1}/{len(plan)} 段发送失败，前 {index} 段已受理: {exc}",
             )
-        if receipt:
-            ids.append(receipt)
-    return SendResponse(success=True, message_id=ids[0] if ids else None, message_ids=ids)
+    return SendResponse(
+        success=not pending, message_id=ids[0] if ids else None, message_ids=ids, status=pending or status,
+        outcome="pending" if pending else None, submitted_reply_to=quote, methods=methods or None,
+        accepted_parts=[p.text for p in plan] if pending and len(plan) > 1 else None,
+    )

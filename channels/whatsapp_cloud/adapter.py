@@ -19,12 +19,12 @@ from fastapi.responses import PlainTextResponse
 from agent.channel.base import ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
 from agent.channel.channel_types import _err, _ok
-from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SegmentType, SendRequest
+from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SegmentType, SendRequest, SendResponse
 from agent.channel.tool_bridge import channel_tool
 from channels._shared.attachments import download
 from channels._shared.callbacks import active, signed_json
 from channels._shared.incoming import incoming, media_kind
-from channels._shared.messaging import Part
+from channels._shared.messaging import Part, UnconfirmedDelivery
 from channels._shared.service_channel import ServiceChannel, body_bytes
 from core.http_endpoints import self_authenticated
 from core.log import log
@@ -108,9 +108,8 @@ class WhatsAppCloudChannel(ServiceChannel[WhatsAppConfig]):
                 }
                 for event in data.get("statuses", []):
                     status = event.get("status", "")
-                    stage = {"sent": 1, "delivered": 2, "read": 3, "failed": 4}.get(status)
-                    if stage is not None and event.get("id"):
-                        await self.inbox.receipt(event["id"], status, stage)
+                    if event.get("id"):
+                        await self.inbox.receipt(event["id"], status)
                 for msg in data.get("messages", []):
                     await self._message(msg, contacts)
 
@@ -202,9 +201,17 @@ class WhatsAppCloudChannel(ServiceChannel[WhatsAppConfig]):
             json={"messaging_product": "whatsapp", **recipient(address), **body},
         )
         response.raise_for_status()
-        mid = str(response.json()["messages"][0]["id"])
-        await self.inbox.remember_once("sent/" + address + "/" + mid, "1", time.time() + 7 * 86400)
-        await self.inbox.receipt(mid, "accepted", 0)
+        try:
+            mid = response.json()["messages"][0]["id"]
+            if not isinstance(mid, str) or not mid.strip():
+                raise ValueError("empty id")
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            raise UnconfirmedDelivery("WhatsApp 未返回有效消息 ID") from exc
+        await self.inbox.submitted(mid, "accepted")
+        try:
+            await self.inbox.remember_once("sent/" + address + "/" + mid, "1", time.time() + 7 * 86400)
+        except Exception as exc:
+            log(f"WhatsApp 引用凭据暂存失败: {type(exc).__name__}", "WARNING", tag="通道")
         return mid
 
     def plan(self, request: SendRequest) -> list[Part]:
@@ -232,7 +239,7 @@ class WhatsAppCloudChannel(ServiceChannel[WhatsAppConfig]):
                 result.append(part)
         return result
 
-    async def post(self, request: SendRequest, part: Part) -> str:
+    async def post(self, request: SendRequest, part: Part) -> SendResponse:
         address = request.channel.channel_id
         recipient(address)
         if (
@@ -263,7 +270,9 @@ class WhatsAppCloudChannel(ServiceChannel[WhatsAppConfig]):
             body = {"type": kind, kind: obj}
         if request.reply_to:
             body["context"] = {"message_id": request.reply_to}
-        return await self._send(address, body)
+        mid = await self._send(address, body)
+        return SendResponse(success=False, message_id=mid, status="accepted", outcome="pending",
+                            submitted_reply_to=request.reply_to if "context" in body else None)
 
     @channel_tool()
     async def get_delivery_status(self, message_id: str) -> str:
@@ -280,7 +289,11 @@ class WhatsAppCloudChannel(ServiceChannel[WhatsAppConfig]):
         """向已同意接收消息的联系人投递 Meta 已批准的模板。"""
         try:
             template = {"name": name, "language": {"code": language}, "components": components or []}
-            return _ok({"message_id": await self._send(chat_id, {"type": "template", "template": template})})
+            mid = await self._send(chat_id, {"type": "template", "template": template})
+            receipt = SendResponse(success=False, message_id=mid, status="accepted", outcome="pending")
+            return receipt.model_dump_json(exclude_none=True)
+        except (UnconfirmedDelivery, httpx.TransportError) as exc:
+            return SendResponse(success=False, outcome="unknown", error=str(exc)).model_dump_json(exclude_none=True)
         except Exception as exc:
             return _err(str(exc))
 

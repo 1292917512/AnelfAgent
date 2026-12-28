@@ -45,6 +45,8 @@ def format_delivery_status(
     status = "当前会话已有成功发送回执。" if output_sent else "当前会话尚无成功发送回执。"
     if delivery_status == "sent" and not output_sent:
         status = "仅进度消息已送达，最终答复尚未确认。"
+    elif delivery_status == "accepted":
+        status += "平台已受理，等待正式回执，避免重复提交。"
     elif delivery_status == "unknown":
         status += "最近一次发送结果未知，重发前先核对目标会话。"
     elif delivery_status == "failed":

@@ -100,12 +100,18 @@ def pending_task_ids(payload: Any) -> tuple[str, ...] | None:
     return tuple(dict.fromkeys(ids))
 
 
+def _tracked_submission(payload: dict) -> bool:
+    return payload.get("outcome") == "pending" and payload.get("tracking") is True and not payload.get("error")
+
+
 def tool_result_status(payload: Any) -> ToolResultStatus:
     """根据已解析回执区分调用失败、仍需核实和已完成。部分派发时保留在途事实。"""
     if not isinstance(payload, dict):
         return "ok"
     if payload.get("outcome") == "unknown":
         return "unknown"
+    if _tracked_submission(payload):
+        return "accepted"
     pending = pending_task_ids(payload)
     if pending:
         return "accepted"
@@ -128,6 +134,8 @@ def extract_error_text(payload: Any) -> str:
     if isinstance(payload, str):
         payload = parse_tool_result_json(payload)
     if not isinstance(payload, dict):
+        return ""
+    if _tracked_submission(payload):
         return ""
     if payload.get("success") is False or payload.get("ok") is False:
         rc = payload.get("returncode")

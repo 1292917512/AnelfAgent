@@ -36,8 +36,10 @@ from .delivery import (
     delivery_inputs,
     delivery_tags,
     native_message_ids,
+    pending_delivery_inputs,
 )
 from .outbound_guard import guard_empty_conversation, guard_outbound, note_outbound
+from .receipts import track_submission
 
 EntityRegistry.register_group_order("output", 0)
 
@@ -290,12 +292,22 @@ def _check_send_result(raw: Any, channel_id: str, target_id: str) -> tuple[dict,
     error = extract_error_text(parsed)
     ok = confirms_send(parsed)
     parsed["success"] = ok
-    if not ok and not error:
+    if (not ok and parsed.get("outcome") == "pending" and native_message_ids(parsed)
+            and parsed.get("status") in {"accepted", "scheduled", "queued", "pending", "sending"}
+            and not parsed.get("error")):
+        parsed["retryable"] = False
+        parsed["hint"] = "平台已受理，等待发送回执，避免重复提交"
+        return parsed, False
+    if not ok and parsed.get("outcome") in {"unknown", "partial"}:
+        parsed["retryable"] = False
+        parsed["hint"] = "请先核对平台已受理的分段和未确认结果，避免整条重发"
+    if not ok and (not error or parsed.get("outcome") == "pending"):
         parsed["error"] = "频道未返回可确认的发送回执，消息是否送达未知"
         parsed["outcome"] = "unknown"
         parsed["retryable"] = False
         parsed["hint"] = "先核验目标会话或频道状态，不要把本次调用视为已送达，也不要盲目重发"
-    if not ok and _is_network_unavailable(str(parsed.get("error", ""))):
+    if (not ok and parsed.get("outcome") not in {"unknown", "partial"}
+            and _is_network_unavailable(str(parsed.get("error", "")))):
         parsed.setdefault("cause", ErrorCause.NETWORK.value)
         parsed["retryable"] = False
         parsed["hint"] = "频道网络连接不可达，请先恢复连接；不要重复发送或把内部正文视为已送达"
@@ -360,13 +372,18 @@ async def execute_send_action(
         if rejection:
             return _delivery_rejection(rejection, target_scope, delivery_mode)
         observed = delivery_inputs(target_scope, reply_to_message_id=reply_to_message_id)
+        frozen = frozenset() if interim else pending_delivery_inputs(target_scope, observed)
         raw = await invoke(ch, resolved_target_id, channel_type, session_id)
         parsed, confirmed = _check_send_result(raw, channel_id, target_id)
         voice_cid = parsed.pop("_voice_cid", "")
-        parsed["delivery"] = delivery_tags(
-            delivery_mode, "sent" if confirmed else "unknown" if parsed.get("outcome") == "unknown" else "failed",
-            target_scope,
+        prefix = parsed.pop("confirmed_content", "") or ""
+        pending = parsed.get("outcome") == "pending"
+        partial = parsed.get("outcome") == "partial"
+        ids = native_message_ids(parsed)
+        receipt_status = await track_submission(
+            getattr(ch, "track_delivery", None), parsed, target_scope, frozen, record_content,
         )
+        parsed["delivery"] = delivery_tags(delivery_mode, receipt_status, target_scope)
         if confirmed:
             await confirm_delivery(target_scope, observed, interim=interim)
             note_outbound(target_scope, thinker, outbound_preview or operation)
@@ -400,6 +417,17 @@ async def execute_send_action(
                 if spoken:
                     parsed["voice"] = spoken
             log(f"{operation}已发送: [{channel_id}] -> {target_id}{success_suffix}", tag="通道")
+        elif pending:
+            log(f"{operation}已受理: [{channel_id}] -> {target_id}", tag="通道")
+        elif partial:
+            if prefix:
+                parsed["history_saved"] = await _record_sent_reply(
+                    resolved_target_id, prefix, channel_type, adapter_key=channel_id,
+                    resolved_scope=(scope_type, scope_id), message_ids=ids,
+                    reply_to=str(parsed.get("submitted_reply_to") or ""),
+                )
+                parsed["confirmed_chars"] = len(prefix)
+            log(f"{operation}部分提交: [{channel_id}] -> {target_id}", "WARNING", tag="通道")
         else:
             log(f"{operation}发送失败: [{channel_id}] -> {target_id}: {parsed.get('error', '?')}", "WARNING", tag="通道")
         return json.dumps(parsed, ensure_ascii=False)
@@ -505,6 +533,8 @@ async def send_test_text(channel_id: str, target_id: str, text: str) -> dict[str
     address, kind, session = _resolve_send_target(channel_id, target_id, channel)
     raw = await _submit_text(channel, address, kind, session, strip_message_meta_tags(text).strip())
     parsed, _ = _check_send_result(raw, channel_id, target_id)
+    parsed.pop("confirmed_content", None)
+    parsed.pop("accepted_parts", None)
     parsed.update(resolved_target_id=address, resolved_channel_type=kind, session_id=session)
     return parsed
 
@@ -524,7 +554,7 @@ async def send_text_to_channel(
     def _enrich(parsed: dict, _: bool) -> None:
         parsed["content"] = content[:200]
         if reply_to_message_id:
-            parsed["reply_to_message_id"] = reply_to_message_id
+            parsed["requested_reply_to"] = reply_to_message_id
 
     return await execute_send_action(
         channel_id=channel_id,

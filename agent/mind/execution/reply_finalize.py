@@ -58,9 +58,9 @@ async def finish_think(
     report = build_execution_report(tool_chain, execution_steps)
     execution_summary = report.summary
     scope = getattr(anything, "entity_scope", "")
-    from agent.channel.delivery import delivered_inputs
+    from agent.channel.delivery import delivered_inputs, waiting_inputs
 
-    input_ids = _settled_inputs(mind, anything, completion)
+    input_ids = _settled_inputs(mind, anything, completion) - waiting_inputs()
     sent = delivered_inputs()
     interrupted = bool(completion and completion.get("reason") == "interrupted")
     if execution_summary.startswith(EXECUTION_HEADER):

@@ -203,6 +203,15 @@ class SendResponse(BaseModel):
     message_id: Optional[str] = None
     error: Optional[str] = None
     message_ids: List[str] = Field(default_factory=list)
+    status: str | None = None
+    outcome: str | None = None
+    parts_completed: int | None = None
+    parts_total: int | None = None
+    part_outcome: str | None = None
+    confirmed_content: str | None = None
+    accepted_parts: list[str] | None = None
+    submitted_reply_to: str | None = None
+    methods: list[str] | None = None
 
 
 # ======================================================================
@@ -258,6 +267,8 @@ class InboxProgress(BaseModel):
     max_attempts: int
     last_error: str = ""
     last_processed_at: float | None = None
+    awaiting_receipt: int = 0
+    last_receipt_at: float | None = None
     running: bool = True
 
 

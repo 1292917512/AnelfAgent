@@ -17,13 +17,13 @@ from twilio.request_validator import RequestValidator
 from agent.channel.base import ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
 from agent.channel.channel_types import _err, _ok
-from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SendRequest
+from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SendRequest, SendResponse
 from agent.channel.tool_bridge import channel_tool
 from channels._shared.attachments import download
 from channels._shared.callbacks import active
 from channels._shared.hosted_media import mount_media, publish
 from channels._shared.incoming import incoming, media_kind
-from channels._shared.messaging import Part
+from channels._shared.messaging import Part, UnconfirmedDelivery
 from channels._shared.service_channel import ServiceChannel, body_bytes
 from core.http_endpoints import self_authenticated
 from core.log import log
@@ -103,20 +103,8 @@ class TwilioSmsChannel(ServiceChannel[TwilioConfig]):
             raise HTTPException(403, "短信账户或号码不匹配")
         if status:
             mid = values.get("MessageSid", "")
-            stage = {
-                "accepted": 0,
-                "scheduled": 0,
-                "queued": 0,
-                "sending": 1,
-                "sent": 2,
-                "delivered": 3,
-                "read": 4,
-                "failed": 5,
-                "undelivered": 5,
-                "canceled": 5,
-            }.get(values.get("MessageStatus", ""))
-            if _SID.fullmatch(mid) and stage is not None:
-                await self.inbox.receipt(mid, values["MessageStatus"], stage)
+            if _SID.fullmatch(mid):
+                await self.inbox.receipt(mid, values.get("MessageStatus", ""))
         else:
             await self.event(values)
 
@@ -156,7 +144,7 @@ class TwilioSmsChannel(ServiceChannel[TwilioConfig]):
             seg.url = ""
         await self.on_message(msg)
 
-    async def post(self, request: SendRequest, part: Part) -> str:
+    async def post(self, request: SendRequest, part: Part) -> SendResponse:
         address = request.channel.channel_id
         if not _E164.fullmatch(address):
             raise ValueError("SMS 收件人需要完整 E.164 号码")
@@ -171,14 +159,19 @@ class TwilioSmsChannel(ServiceChannel[TwilioConfig]):
             data["MediaUrl"] = await publish(self.channel_id, self.config.public_url, part.file)
         result = await self.http.post(self.api + "/Messages.json", data=data, auth=self.auth)
         result.raise_for_status()
-        receipt: dict[str, Any] = result.json()
-        if receipt.get("status") in ("failed", "undelivered", "canceled") or not _SID.fullmatch(
-            str(receipt.get("sid", ""))
-        ):
+        try:
+            receipt: dict[str, Any] = result.json()
+        except ValueError as exc:
+            raise UnconfirmedDelivery("Twilio 未返回有效消息凭据") from exc
+        if not isinstance(receipt, dict) or not _SID.fullmatch(str(receipt.get("sid", ""))):
+            raise UnconfirmedDelivery("Twilio 未返回有效消息 ID")
+        if receipt.get("status") in ("failed", "undelivered", "canceled"):
             raise ValueError("Twilio 未受理该条消息")
         mid = str(receipt["sid"])
-        await self.inbox.receipt(mid, str(receipt.get("status") or "accepted"), 0)
-        return mid
+        status = str(receipt.get("status") or "accepted")
+        await self.inbox.submitted(mid, status)
+        sent = status in {"sent", "delivered", "read"}
+        return SendResponse(success=sent, message_id=mid, status=status, outcome=None if sent else "pending")
 
     @channel_tool()
     async def get_delivery_status(self, message_id: str) -> str:

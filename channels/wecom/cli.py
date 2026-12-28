@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from channels._shared.messaging import UnconfirmedDelivery
 from channels._shared.state import channel_data_dir
 from core.process import managed_process
 
@@ -23,7 +24,7 @@ class PermissionDenied(CliError):
     """要求用户处理授权或企业权限的错误。"""
 
 
-class DeliveryUnknown(CliError):
+class DeliveryUnknown(CliError, UnconfirmedDelivery):
     """发送请求没有可靠回执。只允许查证，不能自动重发。"""
 
 

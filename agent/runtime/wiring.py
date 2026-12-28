@@ -50,6 +50,7 @@ def wire_runtime(
     from functools import partial
 
     from agent.channel.output_tools import conversation_data_port
+    from agent.channel.receipts import receipt_sink
     from agent.delegation.delegate_tool import delegation_manager_port
     from agent.memory.access import sessions_port
     from agent.memory.auto_capture import auto_capture_port
@@ -57,6 +58,7 @@ def wire_runtime(
     from agent.memory.embedding.worker import attach_pending_backlogs, embedding_worker_port
     from agent.memory.graph.tools import graph_store_port
     from agent.memory.tools import MemoryToolDeps, memory_tools_port
+    from agent.mind.execution.receipts import apply_receipt
     from agent.mind.tools.core import compressor_port
     from agent.mind.tools.ports import mind_port
     from agent.planning.tracker import planning_store_port
@@ -130,6 +132,7 @@ def wire_runtime(
 
     # 会话数据（输出工具回写历史 / 对话折叠工具）
     conversation_data_port.set(data_center.conversation_data)
+    receipt_sink.set(partial(apply_receipt, mind))
     fold_data_port.set(data_center.conversation_data)
 
     # 出站哨兵：在途回复 scope 读取器（Mind._active_scopes 单一事实源）

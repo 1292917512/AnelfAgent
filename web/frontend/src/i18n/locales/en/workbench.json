@@ -405,6 +405,7 @@
       "internal": "Internal"
     },
     "deliveryStates": {
+      "accepted": "Accepted, awaiting confirmation",
       "sent": "Sent",
       "failed": "Failed",
       "unknown": "Unconfirmed",

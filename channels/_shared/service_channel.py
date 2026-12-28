@@ -16,6 +16,7 @@ from agent.channel import async_network_client
 from agent.channel.base import BaseChannel, ChannelConfig
 from agent.channel.channel_types import ChannelStatus
 from agent.channel.group_trigger import GroupMentionConfig
+from agent.channel.receipts import DeliveryWatch
 from agent.channel.schemas import (
     AdapterMessage,
     ChannelInfo,
@@ -156,9 +157,12 @@ class ServiceChannel(BaseChannel[C]):
     def plan(self, request: SendRequest) -> list[Part]:
         return parts(request, self.text_limit, self.file_limit)
 
-    async def post(self, request: SendRequest, part: Part) -> str | None:
+    async def post(self, request: SendRequest, part: Part) -> str | SendResponse | None:
         """逐条发送的平台实现此方法；原子发送整封邮件或任务的平台覆盖 forward_message。"""
         raise NotImplementedError
+
+    async def track_delivery(self, watch: DeliveryWatch) -> None:
+        await self.inbox.receipts.track(watch)
 
     async def forward_message(self, request: SendRequest) -> SendResponse:
         try:
@@ -196,6 +200,8 @@ class ServiceChannel(BaseChannel[C]):
                               f"重试 {progress.retrying}，最早等待 {progress.oldest_seconds}s")
             if progress.retrying:
                 status.detail += f"（最多 {progress.max_attempts} 次，{progress.last_error}）"
+        if progress.awaiting_receipt:
+            status.detail += f" · 等待平台回执 {progress.awaiting_receipt}"
         if not progress.running:
             status.healthy = False
             status.last_error = "频道收件箱已停止"

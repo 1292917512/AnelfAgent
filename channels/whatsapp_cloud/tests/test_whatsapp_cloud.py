@@ -46,9 +46,9 @@ async def test_bsuid_only_replay_and_customer_window(tmp_path):
         await ch.event(signed_json(body, "secret", sig))
         got = await asyncio.wait_for(q.get(), 1)
         assert got.sender.user_id == user and got.sender.user_name == "sam" and got.trigger_mind
-        assert (await ch.forward_message(request("whatsapp_cloud", user, "yes", reply="wamid.1"))).message_ids == [
-            "wamid.sent"
-        ]
+        result = await ch.forward_message(request("whatsapp_cloud", user, "yes", reply="wamid.1"))
+        assert result.message_ids == ["wamid.sent"] and result.submitted_reply_to == "wamid.1"
+        assert not result.success and result.status == "accepted" and result.outcome == "pending"
         msg.update(id="old", timestamp=str(int(time.time() - 90000)), from_user_id="US.old123")
         await ch.event(
             {"object": "whatsapp_business_account", "entry": [{"changes": [{"field": "messages", "value": data}]}]}

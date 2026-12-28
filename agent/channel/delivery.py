@@ -19,7 +19,7 @@ from core.tags import etag_all, tag_label
 from core.tool_results import tool_result_status
 
 DeliveryMode = Literal["internal", "channel", "auto", "event", "silent"]
-DeliveryStatus = Literal["pending", "sent", "failed", "unknown", "skipped"]
+DeliveryStatus = Literal["pending", "accepted", "sent", "failed", "unknown", "skipped"]
 
 
 OUTPUT_TOOL_NAMES = frozenset({"send_message", "send_photo", "send_voice", "send_file"})
@@ -48,7 +48,10 @@ def confirms_send(payload: Mapping[str, object]) -> bool:
     """明确成功且无冲突。排队或异步受理只确认请求进入通道。"""
     if not (payload.get("success") is True or payload.get("ok") is True):
         return False
-    unsettled = {"queued", "accepted", "pending", "running", "unknown", "failed", "cancelled", "error"}
+    unsettled = {
+        "queued", "accepted", "scheduled", "pending", "running", "sending", "unknown", "partial",
+        "failed", "cancelled", "canceled", "undelivered", "rejected", "error",
+    }
     if any(str(payload.get(key, "")).lower() in unsettled for key in ("status", "outcome")):
         return False
     return tool_result_status(payload) == "ok"
@@ -60,6 +63,15 @@ def confirmed_delivery_scope(payload: object) -> str:
         return ""
     tags = dict(etag_all(str(payload.get("delivery", ""))))
     return tags.get("delivery_scope", "") if tags.get("delivery_status") == "sent" else ""
+
+
+def accepted_delivery_scope(payload: object) -> str:
+    """只有携带跟踪凭据的异步发送可以等待回调，不等价于发送成功。"""
+    if (not isinstance(payload, dict) or payload.get("outcome") != "pending" or not native_message_ids(payload)
+            or payload.get("tracking") is not True or payload.get("error")):
+        return ""
+    tags = dict(etag_all(str(payload.get("delivery", ""))))
+    return tags.get("delivery_scope", "") if tags.get("delivery_status") == "accepted" else ""
 
 
 def delivery_tags(mode: DeliveryMode, status: DeliveryStatus, scope: str = "") -> str:
@@ -79,6 +91,7 @@ class _DeliveryCapture:
     active: bool = True
     inputs: frozenset[int] = frozenset()
     delivered: frozenset[int] = frozenset()
+    waiting: frozenset[int] = frozenset()
 
 
 _capture: ContextVar[_DeliveryCapture | None] = ContextVar("delivery_capture", default=None)
@@ -131,6 +144,25 @@ def observe_reply_inputs(ids: frozenset[int]) -> None:
     capture = _capture.get()
     if capture and capture.active:
         capture.inputs |= ids
+
+
+def pending_delivery_inputs(scope: str, observed: frozenset[int]) -> frozenset[int]:
+    """当前会话使用本轮已读行，跨会话使用调用前冻结的原文。"""
+    capture = _capture.get()
+    if capture and capture.active and scope == capture.scope:
+        return capture.inputs
+    return observed
+
+
+def defer_delivery(scope: str, inputs: frozenset[int]) -> None:
+    capture = _capture.get()
+    if capture and capture.active and scope == capture.scope:
+        capture.waiting |= inputs
+
+
+def waiting_inputs() -> frozenset[int]:
+    capture = _capture.get()
+    return capture.waiting - capture.delivered if capture and capture.active else frozenset()
 
 
 def delivered_inputs() -> frozenset[int]:

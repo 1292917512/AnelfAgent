@@ -81,7 +81,7 @@ class ReplyProgress:
         self.resume_work()
 
     def resume_work(self) -> None:
-        if self.status != "unknown":
+        if self.status not in {"unknown", "accepted"}:
             self.blocked = False
 
 

@@ -88,3 +88,70 @@ async def test_ordered_retry_survives_legacy_db_and_allows_other_chats(tmp_path:
             assert await box.retry_failed() == 0
     finally:
         await box.close()
+
+
+async def test_receipt_replay_partial_failure_and_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agent.channel.receipts import DeliveryWatch
+    from agent.messages import build_entity_scope
+    from channels._shared import receipts
+
+    sink = AsyncMock()
+    monkeypatch.setattr(receipts, "receipt_sink", SimpleNamespace(get=lambda: sink))
+    path = tmp_path / "receipts.db"
+    scope = build_entity_scope("user", "twilio_sms", "42")
+    watch = DeliveryWatch(scope=scope, message_ids=("a", "b"), inputs=frozenset({8}),
+                          content="甲乙", parts=("甲", "乙"))
+    inbox = await ChannelInbox.open(path, AsyncMock())
+    try:
+        await inbox.receipt("a", "sent")
+        await inbox.receipt("a", "queued")
+        await inbox.receipt("b", "accepted")
+        await inbox.receipts.track(watch)
+        sink.assert_awaited_once_with(watch, "accepted")
+        assert (await inbox.progress()).awaiting_receipt == 1
+        assert await inbox.receipt_status("a") == "sent"
+    finally:
+        await inbox.close()
+    inbox = await ChannelInbox.open(path, AsyncMock())
+    try:
+        await asyncio.gather(inbox.receipt("b", "failed"), inbox.receipt("b", "undelivered"))
+        assert [c.args[1] for c in sink.await_args_list] == ["accepted", "sent", "failed"]
+        prefix = sink.await_args_list[1].args[0]
+        assert (prefix.content, prefix.inputs, prefix.message_ids) == ("甲", frozenset(), ("a",))
+        assert (await inbox.progress()).awaiting_receipt == 0
+        await inbox.receipt("c", "queued")
+        expired = DeliveryWatch(scope=scope, message_ids=("c",), created_ns=1)
+        await inbox.receipts.track(expired)
+        sink.assert_awaited_with(expired, "unknown")
+    finally:
+        await inbox.close()
+
+
+async def test_early_and_late_callbacks_recover_only_local_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agent.channel.receipts import DeliveryWatch
+    from agent.messages import build_entity_scope
+    from channels._shared import receipts
+
+    sink = AsyncMock(side_effect=[OSError("busy"), None, None])
+    monkeypatch.setattr(receipts, "receipt_sink", SimpleNamespace(get=lambda: sink))
+    inbox = await ChannelInbox.open(tmp_path / "receipts.db", AsyncMock())
+    watch = DeliveryWatch(scope=build_entity_scope("user", "whatsapp_cloud", "42"),
+                          message_ids=("first",), content="完成", inputs=frozenset({7}))
+    try:
+        await inbox.receipt("first", "sent")
+        await inbox.receipts.track(watch)
+        await inbox.receipts.recover()
+        assert (await inbox.progress()).awaiting_receipt == 0
+        await inbox.receipt("first", "failed")
+        await inbox.receipt("first", "failed")
+        await inbox.receipts.recover()
+        assert [c.args[1] for c in sink.await_args_list] == ["sent", "sent", "failed"]
+        assert not sink.await_args_list[-1].args[0].content
+    finally:
+        await inbox.close()

@@ -532,11 +532,11 @@ class PrefrontalCortex:
 
     async def acknowledge_delivery(self, scope: str, row_ids: frozenset[int]) -> None:
         """仅结算成功跨会话投递时已完整展示的来信。"""
-        self.consume_scope_task(scope, row_ids=row_ids)
         db = self._persist_db()
         if db is not None:
             from core.activity import current_activity_id
             await db.acknowledge_inputs(scope, row_ids, turn_id=current_activity_id.get(), delivered=row_ids)
+        self.consume_scope_task(scope, row_ids=row_ids)
         self._release_attachments(scope, row_ids)
 
     def discard_input(self, scope: str, row_id: int) -> None:
