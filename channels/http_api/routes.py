@@ -19,6 +19,7 @@ from agent.channel.schemas import (
     notification_channel,
     notification_sender,
 )
+from agent.messages import build_session_scope_id, parse_entity_scope
 
 from .schemas import ChatRequest, ChatResponse, ExecutionRequest, SessionTarget, VisionPushRequest
 from .transport import portal_dependencies
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
 
 def build_router(adapter: HttpApiChannel) -> APIRouter:
     """装配消息与视觉端点，沿用门户统一认证和请求体边界。"""
-    from .adapter import _StreamSub
+    from .stream import StreamSubscription
 
     router = APIRouter()
     @router.post("/api/chat", response_model=ChatResponse, tags=["conversation"], dependencies=portal_dependencies())
@@ -163,16 +164,17 @@ def build_router(adapter: HttpApiChannel) -> APIRouter:
         if before_id is not None and after_id is not None:
             raise HTTPException(422, "before_id 与 after_id 不能同时使用")
         target = SessionTarget(user_id=user_id, group_id=group_id, session_id=session_id)
-        scope_type, scope_id = target.scope.split("_", 1)
+        kind, adapter_key, identity, session = parse_entity_scope(target.scope)
+        scope_id = build_session_scope_id(adapter_key, identity, session)
         rows = await conversation_data_port.get().router.sqlite.fetch_conversation_with_id(
-            scope_type=scope_type, scope_id=scope_id, limit=limit, before_id=before_id, after_id=after_id,
+            scope_type=kind, scope_id=scope_id, limit=limit, before_id=before_id, after_id=after_id,
         )
         return {"status": "ok", "scope": target.scope, "messages": rows}
 
     @router.get("/api/chat/stream", dependencies=portal_dependencies())
     async def chat_stream(request: Request, user_id: str = "", group_id: str = "", session_id: str = "",
                           message_id: str = Query(default="", max_length=128)):
-        """SSE 流端点：推送该 user 的 delta / tool_call / reply / turn_end 帧。"""
+        """SSE 流端点：推送该 user 的 delta / tool_call / reply / turn_end 帧，丢失进度时报告 resync。"""
         from fastapi.responses import JSONResponse
         if not adapter._check_auth(request):
             return JSONResponse(
@@ -189,8 +191,8 @@ def build_router(adapter: HttpApiChannel) -> APIRouter:
             target = SessionTarget(user_id=user_id or "api_user", group_id=group_id, session_id=session_id)
         except ValueError as exc:
             raise HTTPException(422, "非法会话标识") from exc
-        sub = _StreamSub(target.scope, include_children=not bool(session_id),
-                         maxsize=adapter.config.stream_queue_size, message_id=message_id)
+        sub = StreamSubscription(target.scope, include_children=not bool(session_id),
+                                 maxsize=adapter.config.stream_queue_size, message_id=message_id)
         adapter._stream_subs.append(sub)
 
         async def event_generator():
@@ -200,13 +202,14 @@ def build_router(adapter: HttpApiChannel) -> APIRouter:
                         break
                     try:
                         async with asyncio.timeout(30):
-                            data = await sub.queue.get()
+                            frames = await sub.receive()
                     except TimeoutError:
                         yield {"event": "ping", "data": ""}
                         continue
-                    if not data:  # 频道关停唤醒信号
+                    if not frames:
                         break
-                    yield {"event": "message", "data": data}
+                    for data in frames:
+                        yield {"event": "message", "data": data}
             finally:
                 if sub in adapter._stream_subs:
                     adapter._stream_subs.remove(sub)

@@ -194,6 +194,28 @@ class TestPromptFlow:
         assert len(chunks) == 1
         assert chunks[0]["params"]["update"]["content"]["text"] == "最终答复"
 
+    @pytest.mark.parametrize(("final", "expected"), [
+        ("先说然后补齐", "先说然后补齐"), ("改写的结论", "先说\n\n改写的结论"),
+    ])
+    def test_stream_gap_repairs_body_without_including_thoughts(self, final: str, expected: str) -> None:
+        daemon = _FakeDaemon(frames=[
+            {"type": "delta", "delta": "先说"},
+            {"type": "resync", "missing": ["delta"]},
+            {"type": "delta", "delta": "不连续的内容"},
+            {"type": "delta", "delta": "思考", "reasoning": True},
+            {"type": "reply", "content": final},
+            {"type": "turn_end", "reason": "completed"},
+        ])
+        server, out = _make_server(daemon)
+        asyncio.run(server._dispatch({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}}))
+        session_id = _messages(out)[0]["result"]["sessionId"]
+        _dispatch_and_drain(server, {
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "任务"}]},
+        })
+        updates = [m["params"]["update"] for m in _messages(out) if m.get("method") == "session/update"]
+        assert "".join(u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_message_chunk") == expected
+
     def test_concurrent_prompt_same_session_rejected(self) -> None:
         """同会话已有进行中 prompt 时，新 prompt 立即报错（turn 边界唯一）。"""
         daemon = _HangingDaemon()

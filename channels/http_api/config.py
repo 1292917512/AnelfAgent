@@ -27,7 +27,7 @@ class HttpApiConfig(GroupMentionConfig):
         default="", description="HTTPS 私钥密码（可选）",
         json_schema_extra={"value_type": "password"})
     public_base_url: str = Field(default="", description="外部接入地址（反向代理时填写，如 https://agent.example.com）")
-    stream_queue_size: int = Field(default=256, ge=1, le=10000, description="每个 SSE 订阅的帧缓冲上限，溢出断开慢客户端")
+    stream_queue_size: int = Field(default=256, ge=1, le=10000, description="每个 SSE 订阅的帧缓冲上限，满载先合并增量，终帧满载时提示补取历史并断开")
     max_stream_subscribers: int = Field(default=128, ge=1, le=10000, description="同时在线的 SSE 订阅上限")
     max_connections: int = Field(default=256, ge=1, description="HTTP 并发连接/任务上限，超出返回 503")
     sdk_concurrency: int = Field(default=8, ge=1, le=1000, description="SDK 模型和工具并发调用上限，超出返回 503")

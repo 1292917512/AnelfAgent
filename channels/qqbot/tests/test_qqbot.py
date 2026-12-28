@@ -34,7 +34,8 @@ BotFixture = tuple[adapter.QQBotChannel, list[httpx.Request]]
 
 
 @pytest.fixture
-async def bot(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[BotFixture]:
+async def bot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncIterator[BotFixture]:
+    monkeypatch.setattr("channels.qqbot.sequences.channel_data_dir", lambda _: str(tmp_path))
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -911,3 +912,56 @@ async def test_inline_media_and_guild_multipart(bot: BotFixture, monkeypatch: py
     assert req.url.path == "/channels/sub/messages" and "multipart/form-data" in req.headers["content-type"]
     assert b'name="file_image"' in req.content and b'Content-Type: application/json' in req.content
     assert b'{"message_reference": {"message_id": "old"}}' in req.content
+
+
+async def test_reply_numbers_survive_new_channel_and_reuse_only_one_submission(bot: BotFixture) -> None:
+    channel, traffic = bot
+    target = Target("group", "group1")
+    request = SendRequest(adapter_key="qqbot", channel=target.channel, reply_to="incoming",
+                          segments=[SendSegment(content="first"), SendSegment(content="second")])
+    assert (await channel.forward_message(request)).success
+    restored = SendRequest.model_validate_json(request.model_dump_json())
+    await channel.stop()
+    replacement = adapter.QQBotChannel()
+    replacement._config = QQBotConfig(app_id="123", app_secret="test")
+    await replacement.start()
+    try:
+        assert (await replacement.forward_message(restored)).success
+        assert json.loads(await replacement.send_text(target.address, "second", reply_to="incoming"))["success"]
+        restored.segments[0].content = "changed"
+        before = len(traffic)
+        rejected = await replacement.forward_message(restored)
+        assert not rejected.success and "投递标识" in (rejected.error or "") and len(traffic) == before
+        sent = [json.loads(r.content) for r in traffic if r.url.path.endswith("/messages")]
+        assert [item["msg_seq"] for item in sent] == [1, 2, 1, 2, 3]
+    finally:
+        await replacement.stop()
+
+
+async def test_atomic_qq_sequence_ranges_are_scoped_and_expire(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from channels.qqbot import sequences
+
+    now = time.time()
+    monkeypatch.setattr(sequences, "channel_data_dir", lambda _: str(tmp_path))
+    monkeypatch.setattr(sequences.time, "time", lambda: now)
+    parts = [("text", "", [{"content": "first private text"}, {"content": "other private text"}])]
+
+    async def reserve(submission: str, app: str = "one", chat: str = "group.a", mid: str = "msg") -> int:
+        return await asyncio.to_thread(sequences.reserve_sequences, app, chat, mid, submission, parts)
+
+    starts = await asyncio.gather(*(reserve(f"op-{i}") for i in range(12)))
+    assert sorted(starts) == list(range(1, 25, 2))
+    assert await reserve("op-7") == starts[7]
+    assert await reserve("op-7", app="two") == await reserve("op-7", chat="c2c.a") == 1
+    assert await reserve("op-7", mid="other") == 1
+    assert b"private text" not in (tmp_path / "sequences.sqlite3").read_bytes()
+    now += sequences.PASSIVE_WINDOW + 2
+    assert await reserve("next") == 1
+
+
+async def test_sequence_store_failure_stops_before_http(bot: BotFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    channel, traffic = bot
+    before = len(traffic)
+    monkeypatch.setattr("channels.qqbot.send.reserve_sequences", MagicMock(side_effect=OSError("存储不可用")))
+    result = json.loads(await channel.send_text("group.group1", "消息", reply_to="incoming"))
+    assert not result["success"] and len(traffic) == before

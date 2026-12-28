@@ -1215,7 +1215,8 @@ class TestSdkPortal:
             reserve.bind(("127.0.0.1", 0))
             port = reserve.getsockname()[1]
         channel = HttpApiChannel()
-        channel._config = HttpApiConfig(port=port, api_token="tls-test", ssl_certfile=str(certfile), ssl_keyfile=str(keyfile))
+        channel._config = HttpApiConfig(port=port, api_token="tls-test", stream_queue_size=2,
+                                        ssl_certfile=str(certfile), ssl_keyfile=str(keyfile))
         await channel.start()
         try:
             context = ssl.create_default_context(cafile=str(certfile))
@@ -1225,11 +1226,22 @@ class TestSdkPortal:
                 assert (await channel.health_check()).healthy
                 async with client.stream("GET", "/api/chat/stream?group_id=room&session_id=topic") as response:
                     assert response.status_code == 200
+                    scope = channel._delivery_key("room", "topic", "group")
+                    for reasoning in (False, True):
+                        await channel._on_assistant_delta({"scope": scope, "turn_id": "a", "delta": "x",
+                                                           "reasoning": reasoning})
                     await channel.send_text("room", "tls reply", channel_type="group", session_id="topic")
+                    await channel._on_after_reply({"scope": scope, "turn_id": "a"})
+                    events = []
                     async for line in response.aiter_lines():
                         if line.startswith("data: "):
-                            assert json.loads(line[6:])["content"] == "tls reply"
-                            break
+                            events.append(json.loads(line[6:]))
+                            if len(events) == 3:
+                                break
+                    notice, reply, end = events
+                    assert notice["type"] == "resync" and notice["scope"] == scope and not notice["reconnect"]
+                    assert notice["missing"] == ["delta", "reasoning"]
+                    assert reply["content"] == "tls reply" and end["type"] == "turn_end"
             listening_url = channel.config.base_url
             channel._config = channel.config.model_copy(update={"port": 1})
             assert json.loads(channel.portal_help())["base_url"] == listening_url

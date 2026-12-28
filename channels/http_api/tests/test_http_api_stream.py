@@ -99,15 +99,66 @@ class TestSendTextStreamDelivery:
 
         asyncio.run(scenario())
 
-    def test_slow_subscriber_is_closed_without_unbounded_growth(self) -> None:
+    async def test_tiny_queue_coalesces_text_and_drains_prior_receipt_before_closing(self) -> None:
         channel = HttpApiChannel()
-        sub = _StreamSub("user_http_api:u1", maxsize=1)
+        scope = channel._delivery_key("u1")
+        sub = _StreamSub(scope, maxsize=1)
         channel._stream_subs.append(sub)
-        channel._push_frame({"type": "delta", "delta": "one"}, "user_http_api:u1")
-        channel._push_frame({"type": "delta", "delta": "two"}, "user_http_api:u1")
+        for word in ("one", "two"):
+            assert channel._push_frame({"type": "delta", "delta": word}, scope)
+        assert json.loads(sub.queue.get_nowait())["delta"] == "onetwo"
+        assert channel._push_frame({"type": "reply", "content": "accepted"}, scope)
+        assert not channel._push_frame({"type": "reply", "content": "rejected"}, scope)
         assert sub.closed and sub.queue.qsize() == 1
-        assert sub.queue.get_nowait() == ""
-        assert not channel._deliver_to_subscribers("u1", {"type": "reply"})
+        reply, notice = (json.loads(raw) for raw in await sub.receive())
+        assert reply["content"] == "accepted" and notice["type"] == "resync"
+        assert notice["reconnect"] and notice["cursor"] == "after_id" and notice["missing"] == ["reply"]
+        assert not await sub.receive()
+
+    async def test_saturated_receipts_keep_gaps_and_allow_new_progress_after_read(self) -> None:
+        sub = _StreamSub("scope", maxsize=2)
+        for number in (1, 2):
+            assert sub.push(json.dumps({"type": "reply", "content": str(number)}))
+        for i in range(240):
+            assert not sub.push(json.dumps({"type": "delta", "reasoning": bool(i), "delta": "x"}))
+        notice, first = map(json.loads, await sub.receive())
+        assert not notice["reconnect"] and notice["missing"] == ["delta", "reasoning"]
+        assert first["content"] == "1"
+        assert sub.push(json.dumps({"type": "delta", "delta": "abc"}))
+        assert sub.push(json.dumps({"type": "delta", "delta": "def"}))
+        assert json.loads((await sub.receive())[0])["content"] == "2"
+        assert json.loads((await sub.receive())[0])["delta"] == "abcdef"
+
+    @pytest.mark.parametrize("count", [254, 255, 256, 257, 4097])
+    async def test_pressure_keeps_reply_and_end_with_all_consecutive_text(self, count: int) -> None:
+        channel = HttpApiChannel()
+        scope = channel._delivery_key("u1")
+        sub = _StreamSub(scope)
+        channel._stream_subs.append(sub)
+        for _ in range(count):
+            await channel._on_assistant_delta({"scope": scope, "turn_id": "a", "delta": "字"})
+        assert json.loads(await channel.send_text("u1", "最终答复"))["success"]
+        await channel._on_after_reply({"scope": scope, "turn_id": "a"})
+        assert not sub.closed and 2 <= sub.queue.qsize() <= 256
+        frames = []
+        while not sub.queue.empty():
+            frames.extend(json.loads(data) for data in await sub.receive())
+        assert [f["type"] for f in frames[-2:]] == ["reply", "turn_end"]
+        assert "".join(f["delta"] for f in frames[:-2]) == "字" * count
+
+    async def test_coalescing_never_crosses_scopes_turns_or_reasoning(self) -> None:
+        channel = HttpApiChannel()
+        root = channel._delivery_key("u1")
+        topic = channel._delivery_key("u1", "test")
+        slow, fast = _StreamSub(root, maxsize=4), _StreamSub(root)
+        channel._stream_subs.extend((slow, fast))
+        inputs = [(root, "one", False), (root, "one", True), (topic, "one", True),
+                  (topic, "two", True), (topic, "two", True)]
+        for i, (scope, turn, thinking) in enumerate(inputs):
+            await channel._on_assistant_delta({"scope": scope, "turn_id": turn, "delta": str(i),
+                                               "reasoning": thinking})
+        assert [json.loads(slow.queue.get_nowait())["delta"] for _ in range(4)] == ["0", "1", "2", "34"]
+        assert [json.loads(fast.queue.get_nowait())["delta"] for _ in range(5)] == list("01234")
 
     def test_interrupted_turn_releases_only_its_own_waiter(self) -> None:
         channel = HttpApiChannel()

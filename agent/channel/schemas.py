@@ -200,7 +200,7 @@ class SendRequest(BaseModel):
     """统一发送请求 — 频道适配器的唯一发送入口。
 
     所有发送动作（文本、图片、文件、@、回复等）都打包成 SendRequest，
-    由频道适配器的 forward_message() 处理。
+    由频道适配器的 forward_message() 处理。传输重试复用 submission_id，主动再次发送须创建新请求。
     """
 
     adapter_key: str
@@ -210,6 +210,7 @@ class SendRequest(BaseModel):
     parse_mode: Optional[str] = None
     silent: bool = False
     thread_id: Optional[int] = None
+    submission_id: str = Field(default_factory=lambda: uuid.uuid4().hex, min_length=1, max_length=128)
     extra: Dict[str, Any] = Field(default_factory=dict)
 
 

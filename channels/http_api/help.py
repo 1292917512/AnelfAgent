@@ -121,7 +121,7 @@ def build_portal_spec(config: HttpApiConfig) -> dict[str, Any]:
         },
         "reliability": {
             "idempotency": "消息和工具 request_id 在进程内去重：300 秒、共享容量 2000 条；重启或容量淘汰后不保证去重，非持久化 exactly-once",
-            "stream": "SSE 是实时流，无断线重放；慢客户端队列溢出关闭连接，用 history 校准最终消息",
+            "stream": "SSE 满载合并相邻增量，resync 表示过程有缺口。reconnect 为真时重连，按会话用 history 的 after_id 补取最终消息",
             "stop": "ok 表示停止请求受理，pending 表示已登记排队消息的停止请求；以 turn_end.reason=interrupted 确认收束",
             "retry": "timeout 不表示未执行；先查历史/执行回执。副作用工具无自动重试；同一 request_id 的 duplicate 不包含旧结果",
             "compatibility": "api_version=1；/api 路径保持兼容，客户端忽略未知字段；HTTP 401/403/404/413/422/502/503 表示传输或接口错误，/api/chat 保留业务 status",

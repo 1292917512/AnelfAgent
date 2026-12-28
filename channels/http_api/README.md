@@ -82,7 +82,12 @@ SSE 示例：`GET /api/chat/stream?user_id=my_app:alice&session_id=support-1`。
 需要单轮回执时，先携带 `message_id` 建立 SSE 订阅，再以相同 ID 提交异步消息。
 响应头 `X-Anelf-Stream-Scope: message` 确认精确订阅已就绪。`turn_started.turn_id` 可用于停止该次执行，
 `turn_end` 报告该轮结果。消息级订阅只覆盖指定会话，启动阶段的失败也会发送终帧。
-30 秒无帧发送 `ping`；`turn_end` 包含 `turn_id/reason/error`。流不持久化，断线后重新订阅并用历史校准最终内容。
+30 秒无帧发送 `ping`，`turn_end` 包含 `turn_id/reason/error`。流不持久化。
+缓冲满时先合并同会话、同轮、同类的相邻增量。无法无损合并时，`resync` 提示有过程帧缺失，
+继续读取最终回复和结束帧。`reconnect=true` 表示现有回执已占满缓冲，读完后重新订阅。
+收到缺口提示或发生断线时，以各会话最后确认的持久化行号为 `after_id`，用
+`GET /api/sessions/history` 分页校准最终内容，按行号去重。父会话订阅包含子会话时分别补取。
+历史不重放逐字增量和工具进度。
 不能设置请求头的 SSE/WS 客户端可用 `?token=`，一般优先使用认证头。
 
 视觉推送/WS 每帧格式：`{source, image_base64, mime_type, captured_at?}`，图片支持 png/jpeg/webp，

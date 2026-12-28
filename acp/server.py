@@ -265,21 +265,23 @@ class AcpServer:
         accepted: asyncio.Future[None],
     ) -> str:
         """订阅单条入站消息，再投递并流出增量，只有对应终帧可以结算。"""
-        emitted_message_text = False
+        emitted: list[str] = []
+        resync_text = False
         reply_text: Optional[str] = None
         buffer_text: List[str] = []
         buffer_thought: List[str] = []
         last_flush = 0.0
 
         def _flush(force: bool) -> None:
-            nonlocal last_flush, emitted_message_text
+            nonlocal last_flush
             now = time.monotonic()
             if not force and now - last_flush < 0.15:
                 return
             if buffer_text:
-                self._emit_chunk(session.session_id, "".join(buffer_text), thought=False)
+                chunk = "".join(buffer_text)
+                self._emit_chunk(session.session_id, chunk, thought=False)
                 buffer_text.clear()
-                emitted_message_text = True
+                emitted.append(chunk)
             if buffer_thought:
                 self._emit_chunk(session.session_id, "".join(buffer_thought), thought=True)
                 buffer_thought.clear()
@@ -298,7 +300,14 @@ class AcpServer:
             accepted.set_result(None)
             async for frame in frames:
                 ftype = str(frame.get("type") or "")
-                if ftype == "delta":
+                if ftype == "resync":
+                    if "delta" in frame.get("missing", ("delta",)):
+                        # 增量已不连续，后面的正文必须按终稿核对。思考文本不能混入正文。
+                        buffer_text.clear()
+                        resync_text = True
+                elif ftype == "delta":
+                    if resync_text and not frame.get("reasoning"):
+                        continue
                     target = buffer_thought if frame.get("reasoning") else buffer_text
                     target.append(str(frame.get("delta") or ""))
                     _flush(force=False)
@@ -316,14 +325,19 @@ class AcpServer:
                     if reason == "budget_exhausted":
                         return "max_turn_requests"
                     if reason == "completed":
+                        if resync_text and not reply_text:
+                            raise RuntimeError("daemon stream dropped text without a final reply")
                         return "end_turn"
                     raise RuntimeError(f"unknown daemon turn_end reason: {reason}")
             raise RuntimeError("stream closed before turn_end")
         finally:
             try:
                 _flush(force=True)
-                if reply_text and not emitted_message_text:
-                    self._emit_chunk(session.session_id, reply_text, thought=False)
+                if reply_text and (not emitted or resync_text):
+                    shown = "".join(emitted)
+                    suffix = reply_text[len(shown):] if reply_text.startswith(shown) else "\n\n" + reply_text
+                    if suffix:
+                        self._emit_chunk(session.session_id, suffix, thought=False)
             finally:
                 await frames.aclose()
 

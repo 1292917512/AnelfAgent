@@ -22,12 +22,17 @@ def portal_dependencies() -> list[Dependency]:
 class HttpBoundary:
     """解析业务参数前认证；累计检查真实请求体，兼容无 Content-Length 的分块上传。"""
 
-    def __init__(self, app: ASGIApp, *, authenticate: Callable[[Request], bool], max_body: int) -> None:
+    def __init__(self, app: ASGIApp, *, authenticate: Callable[[Request], bool], max_body: int,
+                 public_path: str = "") -> None:
+        self.public_path = public_path
         self.app = app
         self.authenticate = authenticate
         self.max_body = max_body
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # 代理既可能保留也可能剥离前缀。以服务端 ASGI 挂载点为准，独立监听时才补公开路径。
+        if self.public_path and scope["type"] in ("http", "websocket") and not scope.get("root_path"):
+            scope = {**scope, "root_path": self.public_path}
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return

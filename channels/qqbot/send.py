@@ -18,6 +18,7 @@ from core.tool_context import request_trace
 from .client import QQAPI, DeliveryUnconfirmed, QQAPIError
 from .events import Target
 from .media import guild_image, upload_media
+from .sequences import PASSIVE_WINDOW, reserve_sequences
 from .text import render_text, text_chunks, text_segments
 
 _MEDIA = {SegmentType.IMAGE: 1, SegmentType.VIDEO: 2, SegmentType.AUDIO: 3,
@@ -50,7 +51,6 @@ _BUTTONS = TypeAdapter(ButtonRows)
 
 @dataclass
 class ReplyState:
-    sequence: int = 0
     reference: str = ""
     received_at: float = 0
     sent: bool = False
@@ -95,7 +95,7 @@ class Replies:
     def anchor(self, target: Target, reply_to: str | None) -> str:
         if reply_to:
             return reply_to
-        window = 3600 if target.kind in {"c2c", "group"} else 300
+        window = PASSIVE_WINDOW if target.kind in {"c2c", "group"} else 300
         trace = request_trace()
         if trace:
             message_id = trace["message_id"]
@@ -111,7 +111,10 @@ class Replies:
             return recent[0]
         return ""
 
-    def fields(self, target: Target, reply: Reply) -> dict[str, Any]:
+    async def prepare(self, app_id: str, target: Target, reply: Reply, submission_id: str,
+                      parts: list[tuple[SendSegment, list[dict[str, Any]]]]) -> None:
+        """首次网络写入前为整批分段编号，令牌续期和同一次投递重试使用同一组字段。"""
+        sequence = 0
         fields: dict[str, Any] = {}
         if reply.reference:
             fields["message_reference"] = {"message_id": reply.reference}
@@ -120,10 +123,16 @@ class Replies:
         elif reply.anchor:
             fields["msg_id"] = reply.anchor
             if target.kind in {"group", "c2c"}:
-                state = self._state(target.address, reply.anchor)
-                state.sequence += 1
-                fields["msg_seq"] = state.sequence
-        return fields
+                payloads = [(segment.type.value, segment.file_path, bodies) for segment, bodies in parts]
+                sequence = await asyncio.to_thread(
+                    reserve_sequences, app_id, target.address, reply.anchor, submission_id, payloads,
+                )
+        for _, bodies in parts:
+            for body in bodies:
+                body.update(fields)
+                if sequence:
+                    body["msg_seq"] = sequence
+                    sequence += 1
 
     def sent(self, address: str, result: dict[str, Any]) -> None:
         state = self._state(address, result["id"])
@@ -195,13 +204,14 @@ class Sender:
              if segment.type == SegmentType.TEXT else [self._media_body(target, segment)])
             for segment in text_segments(request)
         ]
+        await self.replies.prepare(self.api.app_id, target, reply, request.submission_id, prepared)
         for segment, bodies in prepared:
             try:
                 if segment.type == SegmentType.TEXT:
                     for body in bodies:
-                        ids.append(await self._post(target, reply, body))
+                        ids.append(await self._post(target, body))
                 else:
-                    ids.append(await self._media(target, reply, segment, bodies[0]))
+                    ids.append(await self._media(target, segment, bodies[0]))
             except DeliveryUnconfirmed as exc:
                 failures.append(f"{segment.type.value}: {exc}，请核对平台回执后再发送")
                 return QQReceipt(success=False, outcome="unknown", retryable=False, error="；".join(failures),
@@ -248,9 +258,8 @@ class Sender:
                     body["keyboard"] = _custom_keyboard(target, buttons)
             yield body
 
-    async def _post(self, target: Target, reply: Reply, body: dict[str, Any],
+    async def _post(self, target: Target, body: dict[str, Any],
                     *, image: tuple[str, bytes] | None = None) -> str:
-        body.update(self.replies.fields(target, reply))
         path = target.base + "/messages"
         try:
             if image:
@@ -281,17 +290,17 @@ class Sender:
             body["content"] = render_text(segment.caption, target, "media")
         return body
 
-    async def _media(self, target: Target, reply: Reply, segment: SendSegment, body: dict[str, Any]) -> str:
+    async def _media(self, target: Target, segment: SendSegment, body: dict[str, Any]) -> str:
         file_type = _MEDIA.get(segment.type)
         if not file_type or not segment.file_path:
             raise ValueError("不支持该消息段或缺少媒体路径")
         if target.kind in {"group", "c2c"}:
             info = await upload_media(self.api, target, segment.file_path, file_type)
             body.update(msg_type=7, media={"file_info": info})
-            return await self._post(target, reply, body)
+            return await self._post(target, body)
         if file_type != 1:
             raise ValueError("频道子频道及频道私信仅支持图片附件")
         if segment.file_path.startswith(("https://", "http://")):
             body["image"] = segment.file_path
-            return await self._post(target, reply, body)
-        return await self._post(target, reply, body, image=await asyncio.to_thread(guild_image, segment.file_path))
+            return await self._post(target, body)
+        return await self._post(target, body, image=await asyncio.to_thread(guild_image, segment.file_path))

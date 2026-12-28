@@ -211,6 +211,9 @@ exactly-once 或持久化 webhook 重试；完整接入步骤与交付边界见�
 
 ## 统一出站管道与出站事实面
 
+`SendRequest.submission_id` 标识一次逻辑投递，传输重试和恢复同一投递须沿用原值，
+Anelf 决定另发时创建新请求。该标识仅用于适配器的幂等处理，平台消息 ID 来自真实发送回执。
+
 所有 AI 出站（手写 output 工具 / `send_text_to_channel` 自动正文投递 / tool_bridge 发送类工具
 （`@channel_tool(outbound=True)` + 发送类 capability）/ 决策执行器 PROACTIVE 与工具操作结果投递）
 统一经 `execute_send_action`（校验/目标解析/结果归因；entities 经 `_sdk` 导出）：

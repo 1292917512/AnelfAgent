@@ -58,50 +58,7 @@ from .help import HelpTopic
 from .schemas import ChatRequest
 from .schemas import ImageItem as ImageItem
 from .schemas import MediaItem as MediaItem
-
-# ------------------------------------------------------------------
-# Request / Response
-# ------------------------------------------------------------------
-
-class _StreamSub:
-    """有界 SSE 订阅；子会话精确匹配，慢客户端溢出后关闭。"""
-
-    __slots__ = ("prefix", "queue", "include_children", "closed", "message_id", "turn_id", "submitted")
-
-    def __init__(self, prefix: str, *, include_children: bool = True, maxsize: int = 256,
-                 message_id: str = "") -> None:
-        self.prefix = prefix
-        self.message_id = message_id
-        self.turn_id = ""
-        self.submitted = False
-        self.include_children = include_children and not message_id
-        self.closed = False
-        self.queue: asyncio.Queue[str] = asyncio.Queue(maxsize=maxsize)
-
-    def matches(self, scope: str, turn_id: str = "", message_id: str = "") -> bool:
-        if self.message_id:
-            if scope != self.prefix:
-                return False
-            if self.turn_id and turn_id:
-                return self.turn_id == turn_id
-            return self.message_id == message_id
-        return scope == self.prefix or (self.include_children and scope.startswith(self.prefix + "#"))
-
-    def push(self, data: str) -> bool:
-        if self.closed:
-            return False
-        if self.queue.full():
-            self.close()
-            return False
-        self.queue.put_nowait(data)
-        return True
-
-    def close(self) -> None:
-        self.closed = True
-        while not self.queue.empty():
-            self.queue.get_nowait()
-        self.queue.put_nowait("")
-
+from .stream import StreamSubscription as _StreamSub
 
 # 入站媒体段类型映射（图片经 IMAGE 段走图片通道，不在此列）
 _MEDIA_SEG_TYPES = {
@@ -341,8 +298,10 @@ class HttpApiChannel(BaseChannel[HttpApiConfig]):
         """普通订阅按会话投递，指定入站消息的订阅只接收该轮执行。"""
         if not self._stream_subs or not scope:
             return False
-        data = json.dumps(frame, ensure_ascii=False)
         turn_id = str(frame.get("turn_id") or current_activity_id.get())
+        if frame["type"] == "delta":
+            frame = dict(frame, scope=scope, turn_id=turn_id)
+        data = json.dumps(frame, ensure_ascii=False)
         delivered = False
         for sub in self._stream_subs:
             if sub.matches(scope, turn_id, message_id):
@@ -668,9 +627,9 @@ class HttpApiChannel(BaseChannel[HttpApiConfig]):
 
         self._requires_token = (self._requires_token or not self._is_loopback(self.config.host)
                                 or bool(self.config.public_base_url))
-        app = FastAPI(title=f"AnelfAgent {self.display_name}", version="1.2.0",
-                      root_path=urlsplit(self.config.public_base_url).path.rstrip("/"))
-        app.add_middleware(HttpBoundary, authenticate=self._check_auth, max_body=_MAX_BODY_BYTES)
+        app = FastAPI(title=f"AnelfAgent {self.display_name}", version="1.2.0")
+        app.add_middleware(HttpBoundary, authenticate=self._check_auth, max_body=_MAX_BODY_BYTES,
+                           public_path=urlsplit(self.config.public_base_url).path.rstrip("/"))
         if self.config.cors_origins:
             from fastapi.middleware.cors import CORSMiddleware
             app.add_middleware(
