@@ -25,7 +25,10 @@ import os
 import re
 import shlex
 import socket
+import stat
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 import asyncssh
@@ -697,18 +700,32 @@ class SshConnectionManager:
                 "remote_path": remote_path, "size": size}
 
     async def download(self, remote_path: str, local_path: str, name: str = "", proxy_mode: ProxyMode | None = None) -> Dict[str, Any]:
-        """经 SFTP 下载远程文件到本地。"""
+        """在目标卷暂存 SFTP 下载，完整读取后才替换原文件。"""
         target = self._resolve_name(name)
-        local_dir = os.path.dirname(os.path.abspath(local_path))
-        os.makedirs(local_dir, exist_ok=True)
+        if not local_path or not remote_path:
+            raise ValueError("需要指定远程文件路径和本地保存路径")
+        dest = Path(local_path).resolve()
+        if dest.is_dir():
+            filename = Path(remote_path).name
+            if not filename or filename == "..":
+                raise ValueError("下载到目录时需指定远程文件名")
+            dest = dest / filename
+            local_path = str(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         conn = await self._ensure_connected(target, proxy_mode)
-        sftp = await conn.start_sftp_client()
-        try:
-            await sftp.get(remote_path, local_path)
-        finally:
-            sftp.exit()
+        with tempfile.TemporaryDirectory(prefix=".sftp-", dir=dest.parent) as staging:
+            pending = Path(staging) / "data"
+            sftp = await conn.start_sftp_client()
+            try:
+                # 禁用稀疏复制，让 AsyncSSH 校验实际读取字节数与远端声明相符。
+                await sftp.get(remote_path, str(pending), sparse=False)
+            finally:
+                sftp.exit()
+            size = pending.stat().st_size
+            if dest.exists():
+                pending.chmod(stat.S_IMODE(dest.stat().st_mode))
+            pending.replace(dest)
         self._managed(target).last_used_at = int(time.time() * 1000)
-        size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
         log(f"SSH 下载完成: {target}:{remote_path} → {local_path} ({size} bytes)", tag="SSH")
         return {"ok": True, "connection": target, "remote_path": remote_path,
                 "local_path": local_path, "size": size}

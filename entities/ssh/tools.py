@@ -8,7 +8,7 @@
 Model Experience:
 - 模型看到：目标不可达时建连前的 TCP 探测秒级失败并精确归因（域名解析
   失败/端口未开放/主机不可达/认证失败/握手超时）；命令执行中断开时立即
-  收到结构化错误（cause=network + connection/elapsed_ms 上下文）
+  收到结构化错误（cause=network + connection/elapsed_ms 上下文）。SFTP 分辨远端路径、权限与连接错误。
 - token 影响：错误路径即时返回省去空等；错误 JSON 仅增少量上下文字段
 - 缓存影响：仅 tool_chain 动态区（工具结果），不触碰前缀缓存层
 """
@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import json
 
+import asyncssh
+
+from core.sanitizer import sanitize_text
 from entities._sdk import (
     ErrorCause,
     ProxyMode,
@@ -36,11 +39,26 @@ _SLEEP_BRIEF = "SSH 远程管理（连接管理 / 命令执行 / 文件传输）
 
 
 def _conn_error(exc: Exception, action: str) -> str:
-    """连接类操作异常的统一映射：认证失败给出针对性指引，其余走通用归因。"""
-    if isinstance(exc, PermissionError):
+    """区分建连认证失败、远端 SFTP 响应和本地文件异常。"""
+    if isinstance(exc, PermissionError) and isinstance(exc.__cause__, asyncssh.PermissionDenied):
         return tool_error(
             str(exc), cause=ErrorCause.PERMISSION, retryable=False,
             hint="检查用户名/密码/私钥口令是否正确（密码支持 ${ENV_VAR} 环境变量引用）",
+        )
+    if isinstance(exc, (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath)):
+        return tool_error(
+            f"{action}失败：远端文件或父目录不存在", cause=ErrorCause.NOT_FOUND,
+            retryable=False, hint="核对远端路径及父目录是否存在。",
+        )
+    if isinstance(exc, (asyncssh.SFTPPermissionDenied, asyncssh.SFTPWriteProtect)):
+        return tool_error(f"{action}失败：远端路径无操作权限", cause=ErrorCause.PERMISSION, retryable=False)
+    if isinstance(exc, (asyncssh.SFTPConnectionLost, asyncssh.SFTPNoConnection, asyncssh.ConnectionLost)):
+        return error_from_exception(ConnectionError(str(exc)), action=action)
+    if isinstance(exc, asyncssh.SFTPError):
+        return tool_error(
+            f"{action}失败（{type(exc).__name__}）：{sanitize_text(str(exc))[:240] or '文件传输未完成'}",
+            cause=ErrorCause.STATE,
+            retryable=False, hint="检查文件状态与目标空间，上传中断时先核对远端内容。",
         )
     return error_from_exception(exc, action=action)
 
@@ -194,8 +212,6 @@ async def ssh_upload(local_path: str, remote_path: str, name: str = "", proxy_mo
     try:
         result = await get_ssh_manager().upload(local_path, remote_path, name=name, proxy_mode=proxy_mode)
         return json.dumps(result, ensure_ascii=False)
-    except FileNotFoundError as e:
-        return tool_error(str(e), cause=ErrorCause.NOT_FOUND)
     except ValueError as e:
         return tool_error(str(e), cause=ErrorCause.PARAM)
     except Exception as e:

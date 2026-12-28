@@ -445,9 +445,7 @@ def extract_page_links(
         timeout:   超时秒数，默认 15
         proxy_mode: system 按全局规则，direct 直连，proxy 使用全局代理，默认 system
     """
-    import httpx
-
-    from agent.retrieval.fetcher import fetch
+    from agent.retrieval.fetcher import PageHTTPError, fetch, request_error
     url = url.strip()
     if not url.startswith(("http://", "https://")):
         return json.dumps({"error": "仅支持 http/https"}, ensure_ascii=False)
@@ -455,21 +453,15 @@ def extract_page_links(
         _status, final_url, content_type, body = fetch(
             url, timeout=float(timeout), proxy_mode=proxy_mode)
         if _status >= 400:
-            return tool_error(
-                f"读取网页失败（HTTP {_status}）", status_code=_status,
-                cause=ErrorCause.PERMISSION if _status in (401, 403) else ErrorCause.INTERNAL,
-                retryable=False,
-            )
+            raise PageHTTPError(_status)
         if "text/html" not in content_type:
             return json.dumps({"error": f"非 HTML 页面: {content_type}"}, ensure_ascii=False)
         from agent.retrieval.extractor import extract_links
         links = extract_links(body, base_url=final_url)
         total = len(links)
         return json.dumps({"url": final_url, "total_links": total, "returned": min(total, max_links), "links": links[:max_links]}, ensure_ascii=False)
-    except httpx.TimeoutException as e:
-        return error_from_exception(e, action=f"请求 {url}")
     except Exception as e:
-        return error_from_exception(e, action=f"请求 {url}")
+        return request_error(e, "提取链接")
 
 
 # ==================================================================
@@ -500,7 +492,7 @@ def web_request(
         max_chars: 响应体最大字符数，默认 5000
         proxy_mode: system 按全局规则，direct 直连，proxy 使用全局代理，默认 system
     """
-    from agent.retrieval.fetcher import fetch, request_error
+    from agent.retrieval.fetcher import fetch, http_status_cause, request_error
     method = method.strip().upper()
     if method not in ("GET", "POST", "PUT", "DELETE", "PATCH"):
         return tool_error(f"不支持的方法: {method}", cause=ErrorCause.PARAM, retryable=False)
@@ -531,12 +523,12 @@ def web_request(
             "truncated": truncated,
         }
         if _status >= 400:
+            hint = "结合响应正文检查请求参数与目标状态。"
+            if method != "GET":
+                hint += "写请求失败不代表未生效，勿直接重复提交。"
             return tool_error(
-                f"HTTP 请求失败（状态码 {_status}）",
-                cause=ErrorCause.PERMISSION if _status in (401, 403) else ErrorCause.INTERNAL,
-                retryable=False, code=f"HTTP_{_status}",
-                hint="结合响应正文检查请求参数与目标状态；写请求失败不代表未生效，勿直接重复提交。",
-                **payload,
+                f"HTTP 请求失败（状态码 {_status}）", cause=http_status_cause(_status),
+                retryable=False, code=f"HTTP_{_status}", hint=hint, **payload,
             )
         return json.dumps(payload, ensure_ascii=False)
     except Exception as e:
@@ -579,9 +571,7 @@ def web_download(
     import uuid
     from urllib.parse import unquote, urlparse
 
-    import httpx
-
-    from agent.retrieval.fetcher import download_to_file
+    from agent.retrieval.fetcher import download_to_file, request_error
     from agent.utils.workspace import get_workspace_root
 
     url = url.strip()
@@ -603,12 +593,8 @@ def web_download(
     try:
         _status, final_url, written = download_to_file(
             url, local_path, max_bytes, timeout=float(timeout), proxy_mode=proxy_mode)
-    except httpx.TimeoutException as e:
-        return error_from_exception(e, action=f"下载 {url}")
-    except PermissionError as e:
-        return error_from_exception(e, action=f"下载 {url}")
     except Exception as e:
-        return error_from_exception(e, action=f"下载 {url}")
+        return request_error(e, "下载文件")
 
     return json.dumps({
         "path": local_path,

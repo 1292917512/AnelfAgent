@@ -3,8 +3,8 @@
 builtin 读取提供者的实现底座，同时供 web_request / extract_page_links /
 web_download 工具复用（这些工具在本机发起请求，不经提供者矩阵）。
 
-模型可见：网页读取拒绝将 HTTP 错误页当作正常正文。
-Token 影响：错误时只返回状态摘要。
+模型可见：本机请求按 HTTP 状态归因，只有通用请求保留有界响应正文。
+Token 影响：仅错误状态和短提示，正常结果无增量。
 缓存影响：仅工具结果，不修改稳定前缀。
 """
 
@@ -13,8 +13,8 @@ from __future__ import annotations
 from typing import Any, Dict, Optional, Tuple
 
 from core.config import ConfigManager
-from core.log import log
 from core.network import ProxyMode
+from core.tool_errors import ErrorCause, error_from_exception, tool_error
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -38,17 +38,33 @@ class PageHTTPError(RuntimeError):
         super().__init__(f"读取网页失败（HTTP {status_code}）")
 
 
+def http_status_cause(status: int) -> ErrorCause:
+    """按目标实际响应归因，保留原始状态码供调用者判断。"""
+    if status in (404, 410):
+        return ErrorCause.NOT_FOUND
+    if status in (401, 403, 407):
+        return ErrorCause.PERMISSION
+    if status in (408, 504):
+        return ErrorCause.TIMEOUT
+    if status in (400, 405, 411, 413, 414, 415, 416, 422):
+        return ErrorCause.PARAM
+    if 400 <= status < 500:
+        return ErrorCause.STATE
+    return ErrorCause.NETWORK
+
+
 def request_error(exc: Exception, action: str, *, read_only: bool = True, hint: str = "") -> str:
     """呈现本机请求实际获得的状态或传输异常，路由信息取自失败的请求。"""
     import httpx
 
     from core.sanitizer import sanitize_text
-    from core.tool_errors import ErrorCause, error_from_exception, tool_error
 
     if isinstance(exc, PageHTTPError):
         status = exc.status_code
-        return tool_error(str(exc), status_code=status, code=f"HTTP_{status}", retryable=False, hint=hint or None,
-                          cause=ErrorCause.PERMISSION if status in (401, 403) else ErrorCause.NETWORK)
+        return tool_error(
+            f"{action}失败（HTTP {status}）", status_code=status, code=f"HTTP_{status}",
+            retryable=False, hint=hint or None, cause=http_status_cause(status),
+        )
     if not isinstance(exc, httpx.TransportError):
         return error_from_exception(exc, action=action, hint=hint or None)
     try:
@@ -177,14 +193,15 @@ def download_to_file(
     proxy_mode: ProxyMode = "system",
     max_redirects: int = 5,
 ) -> Tuple[int, str, int]:
-    """流式下载 URL 到本地文件（SSRF 开启时逐跳校验），按字节上限截断。
+    """流式下载到同目录临时文件，逐跳校验，通过大小检查且读取完整后发布。
 
     Returns:
         (status_code, final_url, written_bytes)
     """
-    import os
+    from pathlib import Path
     from urllib.parse import urljoin
 
+    from core.file_utils import atomic_binary_writer
     from core.network import network_client
     ssrf = ssrf_protection_enabled()
     if ssrf:
@@ -210,25 +227,17 @@ def download_to_file(
                     url = urljoin(str(resp.url), location)
                     continue
                 if resp.status_code >= 400:
-                    raise ValueError(f"HTTP {resp.status_code}: {url}")
+                    raise PageHTTPError(resp.status_code)
                 content_length = resp.headers.get("content-length", "")
                 if content_length.isdigit() and int(content_length) > max_bytes:
                     raise ValueError(f"文件超过大小限制 ({max_bytes // 1024 // 1024}MB)")
                 written = 0
-                overflow = False
-                with open(dest_path, "wb") as f:
+                with atomic_binary_writer(Path(dest_path)) as f:
                     for chunk in resp.iter_bytes(65536):
                         written += len(chunk)
                         if written > max_bytes:
-                            overflow = True
-                            break
+                            raise ValueError(f"文件超过大小限制 ({max_bytes // 1024 // 1024}MB)")
                         f.write(chunk)
-                if overflow:
-                    try:
-                        os.remove(dest_path)
-                    except OSError:
-                        log("download_to_file 超限临时文件清理失败", "DEBUG")
-                    raise ValueError(f"文件超过大小限制 ({max_bytes // 1024 // 1024}MB)")
                 return resp.status_code, str(resp.url), written
     raise ValueError(f"重定向次数过多 (上限 {max_redirects})")
 

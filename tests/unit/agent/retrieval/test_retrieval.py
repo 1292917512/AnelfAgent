@@ -131,6 +131,7 @@ class TestHttpRequestResults:
         result = json.loads(getattr(retrieval_tools, tool_name)("https://example.test", **options))
         assert str(status) in extract_error_text(result)
         assert result["status_code"] == status
+        assert result["cause"] == {403: "permission", 404: "not_found", 500: "network"}[status]
         assert "content" not in result and "links" not in result
 
     @pytest.mark.parametrize("tool_name", ["web_fetch", "web_request"])
@@ -162,7 +163,29 @@ class TestHttpRequestResults:
         result = json.loads(retrieval_tools.web_request("https://example.test", method="POST", body="{}"))
         assert result["status_code"] == status and result["body"] == "response detail"
         assert bool(extract_error_text(result)) is (status >= 400)
+        if status >= 400:
+            assert result["cause"] == {400: "param", 403: "permission", 404: "not_found", 500: "network"}[status]
+            assert result["retryable"] is False and "写请求" in result["hint"]
         fetch.assert_called_once()
+
+    @pytest.mark.parametrize("status", [404, 200])
+    def test_web_download_does_not_publish_failed_response(self, status, tmp_path, monkeypatch):
+        import httpx
+
+        def reply(request):
+            def body():
+                yield bytes(70000)
+                raise httpx.ReadError("connection lost", request=request)
+
+            return httpx.Response(status, content=body())
+
+        monkeypatch.setattr("agent.retrieval.fetcher.check_ssrf_url", lambda url: None)
+        monkeypatch.setattr("agent.utils.workspace.get_workspace_root", lambda: str(tmp_path))
+        monkeypatch.setattr("core.network.network_client", lambda **kw: httpx.Client(transport=httpx.MockTransport(reply)))
+        result = json.loads(retrieval_tools.web_download("https://example.test/a?key=private"))
+        assert result["cause"] == ("not_found" if status == 404 else "network")
+        assert "private" not in str(result)
+        assert not list((tmp_path / "uploads" / "file").iterdir())
 
     @pytest.mark.parametrize("headers", ['[]', 'null', '{"X-Header": 42}', '{"Authorization": "secret-test"'])
     def test_invalid_headers_are_rejected_without_echoing_credentials(self, monkeypatch, headers):

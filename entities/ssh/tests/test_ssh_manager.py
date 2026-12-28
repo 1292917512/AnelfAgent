@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+from pathlib import Path
 from typing import Any, List
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -93,8 +94,10 @@ class FakeSftp:
     async def put(self, local: str, remote: str) -> None:
         self.put_calls.append((local, remote))
 
-    async def get(self, remote: str, local: str) -> None:
+    async def get(self, remote: str, local: str, *, sparse: bool) -> None:
+        assert not sparse
         self.get_calls.append((remote, local))
+        Path(local).write_bytes(b"data")
 
     def exit(self) -> None:
         self.exited = True
@@ -560,7 +563,27 @@ class TestSftp:
         with patch("entities.ssh.manager.asyncssh.connect", AsyncMock(return_value=fake)):
             result = await manager.download("/remote/down.txt", str(local))
         assert result["ok"] is True
-        assert fake.sftp.get_calls == [("/remote/down.txt", str(local))]
+        assert result["size"] == 4 and local.read_bytes() == b"data"
+        assert fake.sftp.exited and len(fake.sftp.get_calls) == 1
+
+    @pytest.mark.parametrize("error", [asyncssh.SFTPFailure("short read"), asyncio.CancelledError()])
+    async def test_interrupted_download_preserves_original(self, manager, tmp_path, error, monkeypatch) -> None:
+        local = tmp_path / "files" / "saved"
+        local.parent.mkdir()
+        local.write_bytes(b"original")
+        fake = FakeConn([])
+
+        async def fail(remote: str, path: str, **kwargs) -> None:
+            Path(path).write_bytes(b"partial")
+            assert local.read_bytes() == b"original"
+            raise error
+
+        monkeypatch.setattr(fake.sftp, "get", fail)
+        with patch("entities.ssh.manager.asyncssh.connect", AsyncMock(return_value=fake)):
+            with pytest.raises(type(error)):
+                await manager.download("/remote/file", str(local))
+        assert fake.sftp.exited and list(local.parent.iterdir()) == [local]
+        assert local.read_bytes() == b"original"
 
 
 class TestStatusSnapshot:

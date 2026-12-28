@@ -57,6 +57,7 @@ async def local_ssh(tmp_path: Path):
     async with await asyncssh.create_server(
         _LocalServer, "127.0.0.1", 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
         process_factory=respond, encoding=None, line_editor=False,
+        sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=tmp_path),
     ) as server:
         store = SshConfigStore(str(tmp_path / "ssh.json"))
         await store.save({"name": "local", "host": "127.0.0.1", "port": server.get_port(),
@@ -66,6 +67,41 @@ async def local_ssh(tmp_path: Path):
             yield manager, calls
         finally:
             await manager.close_all()
+
+
+async def test_sftp_paths_and_transfer(local_ssh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, _ = local_ssh
+    monkeypatch.setattr(tools, "get_ssh_manager", lambda: manager)
+    source = tmp_path / "source"
+    source.write_bytes(b"payload" + bytes(65536))
+    dest = tmp_path / "output"
+    dest.mkdir()
+    for response in (
+        await tools.ssh_upload(str(source), "/missing/file"),
+        await tools.ssh_download("/missing/file", str(dest)),
+    ):
+        failure = json.loads(response)
+        assert failure["cause"] == "not_found" and failure["retryable"] is False
+    assert not list(dest.iterdir())
+    assert json.loads(await tools.ssh_upload(str(source), "/file"))["ok"]
+    result = json.loads(await tools.ssh_download("/file", str(dest)))
+    assert Path(result["local_path"]) == dest / "file"
+    assert result["size"] == source.stat().st_size
+    assert (dest / "file").read_bytes() == source.read_bytes()
+
+
+def test_sftp_errors_preserve_file_and_transport_causes() -> None:
+    for error, cause in (
+        (asyncssh.SFTPNoSuchPath("missing"), "not_found"),
+        (asyncssh.SFTPPermissionDenied("no access"), "permission"),
+        (PermissionError("read-only"), "permission"),
+        (asyncssh.SFTPConnectionLost("disconnected"), "network"),
+    ):
+        result = json.loads(tools._conn_error(error, "SSH 上传文件"))
+        assert result["cause"] == cause and result["retryable"] is False
+        assert "密码" not in result.get("hint", "")
+        if cause == "network":
+            assert result["outcome"] == "unknown"
 
 
 async def test_ssh_bounded_output_retains_tail_and_directory(local_ssh) -> None:
