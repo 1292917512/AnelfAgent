@@ -134,10 +134,16 @@ def upstream(monkeypatch):
 
 
 async def reach(service: ConsoleLogin, expected: str) -> dict:
-    async with asyncio.timeout(1):
-        while service.status(service._id)["state"] != expected:
-            await asyncio.sleep(0)
-    return service.status(service._id)
+    """同步 MockTransport 配合零轮询间隔，按调度次数检查进展，排除执行机暂停时间。"""
+    for _ in range(16):
+        state = service.status(service._id)
+        if state["state"] == expected:
+            return state
+        if service._task is None or service._task.done():
+            break
+        await asyncio.sleep(0)
+    await service.close()
+    pytest.fail(f"等待登录状态 {expected}，实际为 {state['state']}")
 
 
 async def test_qr_login_cookie_exchange_confirmation_and_cleanup(upstream, tmp_path, monkeypatch):
