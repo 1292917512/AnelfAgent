@@ -227,6 +227,15 @@ async def test_invalid_nested_value_has_actionable_error(changes, location):
     assert result["diagnostic"]["call_id"]
 
 
+async def test_invalid_parameter_reports_json_type_without_its_value() -> None:
+    for value, kind in (({}, "object"), (["private"], "array"), (None, "null")):
+        args = {"target": {"name": "x", "count": 1}, "options": None, "mode": value}
+        result = json.loads(await EntityRegistry.execute_tool("_schema_probe", json.dumps(args)))
+        assert result["code"] == "TOOL_ARGUMENTS_INVALID"
+        assert f"mode 收到 {kind}" in result["error"]
+        assert "private" not in result["error"]
+
+
 def test_ui_options_are_arrays():
     from entities.ui.tools import ui_ask
 

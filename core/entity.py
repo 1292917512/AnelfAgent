@@ -8,7 +8,7 @@
   Level 1: 实体目录（分组名、描述、工具数及工具自选的功能短句）
   Level 2: 查看具体分组的方法列表
 
-模型可见：参数错误按工具签名提示有效参数和超时字段。协作停止保留收尾结果。
+模型可见：参数错误提示收到的 JSON 类型、有效参数和超时字段。协作停止保留收尾结果。
 Token：仅参数错误时增加短提示，停止时复用已执行工具的真实结果。
 缓存：不改变工具 schema 或稳定前缀。
 """
@@ -275,6 +275,11 @@ def _coerce_param_value(value: Any, declared: str) -> Any:
     return value
 
 
+def _json_value_type(value: object) -> str:
+    """报告收到的 JSON 类型，不把原始参数写到工具错误或日志。"""
+    return "null" if value is None else _PYTHON_TYPE_MAP.get(type(value).__name__, "unknown")
+
+
 def _validate_param_types(params: List[ToolParam], kwargs: Dict[str, Any]) -> str:
     """校验矫正后的参数类型，返回错误描述（空串表示通过）。
 
@@ -289,7 +294,8 @@ def _validate_param_types(params: List[ToolParam], kwargs: Dict[str, Any]) -> st
                 kwargs[param.name] = param.adapter.validate_json(json.dumps(kwargs[param.name]), strict=True)
             except ValidationError as exc:
                 errors = exc.errors(include_url=False, include_input=False)
-                return "; ".join(
+                actual = _json_value_type(kwargs[param.name])
+                return f"{param.name} 收到 {actual}，" + "; ".join(
                     f"{param.name}{''.join(f'[{part}]' for part in error['loc'])}: {error['msg']}"
                     for error in errors[:3]
                 )
@@ -298,13 +304,13 @@ def _validate_param_types(params: List[ToolParam], kwargs: Dict[str, Any]) -> st
         declared = type_map.get(key)
         if declared == "integer":
             if isinstance(value, bool) or not isinstance(value, int):
-                return f"参数 {key} 需要整数，收到: {value!r}"
+                return f"参数 {key} 需要整数，收到 {_json_value_type(value)}"
         elif declared == "number":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
-                return f"参数 {key} 需要数字，收到: {value!r}"
+                return f"参数 {key} 需要数字，收到 {_json_value_type(value)}"
         elif declared == "boolean":
             if not isinstance(value, bool):
-                return f"参数 {key} 需要布尔值，收到: {value!r}"
+                return f"参数 {key} 需要布尔值，收到 {_json_value_type(value)}"
     return ""
 
 
