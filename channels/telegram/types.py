@@ -37,16 +37,6 @@ class ReplyTarget:
 
 
 @dataclass
-class MediaResult:
-    """下载后的媒体文件信息。"""
-
-    path: str = ""
-    content_type: Optional[str] = None
-    placeholder: str = ""
-    file_name: str = ""
-
-
-@dataclass
 class TelegramMessageContext:
     """解析后的 Telegram 入站消息上下文。"""
 
@@ -60,7 +50,6 @@ class TelegramMessageContext:
     was_mentioned: bool = False
     implicit_mention: bool = False
     raw_text: str = ""
-    media: Optional[MediaResult] = None
     message_id: int = 0
     forward_origin: Optional[str] = None
 

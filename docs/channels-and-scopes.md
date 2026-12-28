@@ -31,6 +31,19 @@ CLI 频道使用相同的配置模型与发现机制；`python -m channels.cli` 
 
 Telegram 群消息的可见性取决于平台隐私设置，飞书取决于机器人权限，QQ 群的全量接收需要在开放平台开启。配置中心只限制本地触发方式。[QQ 全量群消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html) · [Telegram 群消息可见性](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get) · [飞书接收消息](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive.md)
 
+已核实的回复本人、原生点名、跟进话题和按钮交互可携带 `addressed_by`，这个字段只说明来源。
+按钮以交互 ID 判重，以面板 ID 表示关联。普通旁听不额外添加标签。频道不能从昵称推定身份。
+
+同一会话按抵达顺序交接。连续同一人的原文或原生相册可通过 `BaseChannel.on_messages` 一次提交，
+各自保留消息 ID、时间、引用、媒体和独立历史行。感知层登记本批输入后再通知思考调度器。
+微信文字遇到换人、引用或媒体先交接前文，最迟到首条静默期的两倍就结束本批。Telegram 先按
+聊天、话题、发送者和相册号短暂收集，再下载附件。相册中的定向消息可带上同组的其他图片，
+每张图的点名事实保持原样。超出等候窗口的成员仍可按 `media_group` 关联。
+
+附件只持久化可供模型使用的路径和原生文件 ID。Telegram 下载未完成时保留类型、时长和
+`media_status`，允许模型按需调用 `telegram_download_file` 重取。超限时不建议重复下载。
+含平台令牌的临时下载地址不得写入消息、工具结果或日志。
+
 ### 运行时重载
 
 频道卡片的「重载」调用 `POST /api/adapters/{id}/reload`，按真实目录定向更新适配器、

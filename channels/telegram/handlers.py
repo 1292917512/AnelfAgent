@@ -7,12 +7,9 @@ Token 增量为定向标签、事件 ID 和有界引用摘要，普通文本不�
 
 from __future__ import annotations
 
-import os
-import re
 import time
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, List, Optional
-from uuid import uuid4
 
 from agent.channel.group_trigger import sample_unmentioned_group_message
 from agent.channel.schemas import (
@@ -29,28 +26,12 @@ from core.tags import at_uid_tag, forward_tag, tag_label
 
 from .context import build_message_context
 from .helpers import build_sender_label, strip_bot_mention
+from .media import media_segment
 from .types import ReplyTarget
 
 if TYPE_CHECKING:
     from telegram import Update
     from telegram.ext import ContextTypes
-
-
-def _safe_filename(name: str) -> str:
-    """移除文件名中的非法字符。"""
-    return re.sub(r'[<>:"/\\|?*]', '_', name)
-
-
-def _upload_dir(type_dir: str) -> str:
-    """下载目录：<workspace_root>/uploads/<type_dir>（workspace_root 取 ConfigManager）。"""
-    try:
-        from core.config import ConfigManager
-        ws = str(ConfigManager.get("workspace_root", "workspace") or "workspace")
-    except Exception:
-        ws = "workspace"
-    dl_dir = os.path.abspath(os.path.join(ws, "uploads", type_dir))
-    os.makedirs(dl_dir, exist_ok=True)
-    return dl_dir
 
 
 async def handle_message(
@@ -70,7 +51,7 @@ async def handle_message(
         return
 
     message = update.effective_message
-    content, segments = await _async_extract(message, context)
+    content, segments = _extract(message)
     if not content and not segments:
         log(f"Telegram 消息内容为空，跳过 (chat={msg_ctx.chat_id})", "DEBUG")
         return
@@ -161,7 +142,7 @@ async def handle_channel_post(
         return
 
     chat = update.effective_chat
-    content, segments = await _async_extract(post, context)
+    content, segments = _extract(post)
     if not content and not segments:
         return
 
@@ -205,44 +186,6 @@ async def handle_channel_post(
 # 内部辅助
 # ------------------------------------------------------------------
 
-async def _tg_download(
-    context: ContextTypes.DEFAULT_TYPE,
-    file_id: str,
-    seg_type: SegmentType,
-    unique_id: str = "",
-    default_ext: str = "",
-    hint_name: str = "",
-) -> tuple[str, str]:
-    """从 Telegram Bot API 下载文件到本地 <workspace_root>/uploads/。
-
-    返回 (local_path, tg_file_path)。失败返回 ("", "")。
-    """
-    type_dir = {
-        SegmentType.IMAGE: "image", SegmentType.VOICE: "voice",
-        SegmentType.AUDIO: "audio", SegmentType.VIDEO: "video",
-        SegmentType.FILE: "file",
-    }.get(seg_type, "file")
-
-    try:
-        file = await context.bot.get_file(file_id)
-        tg_path = file.file_path or ""
-
-        if hint_name:
-            safe_name = _safe_filename(hint_name)
-        else:
-            ext = default_ext or (tg_path.rsplit(".", 1)[-1] if "." in (tg_path or "") else "bin")
-            short = unique_id[:12] if unique_id else file_id[:12]
-            safe_name = _safe_filename(f"{short}.{ext}")
-
-        dl_dir = _upload_dir(type_dir)
-        local_path = os.path.join(dl_dir, f"{uuid4().hex}_{safe_name}")
-        await file.download_to_drive(local_path)
-        return local_path, tg_path
-    except Exception as exc:
-        log(f"Telegram 下载 {seg_type.value} 失败: {exc}", "WARNING")
-        return "", ""
-
-
 def _parse_mentions(text: str, entities: list) -> str:
     """解析消息中的 @ 提及，转换为 [at_uid:xxx] 标准标签。"""
     if not entities or not text:
@@ -264,10 +207,8 @@ def _parse_mentions(text: str, entities: list) -> str:
     return result.decode("utf-16-le")
 
 
-async def _async_extract(
-    message: Any, context: ContextTypes.DEFAULT_TYPE
-) -> tuple[str, List[MessageSegment]]:
-    """异步提取消息内容和媒体段。"""
+def _extract(message: Any) -> tuple[str, List[MessageSegment]]:
+    """提取文本和原生附件信息，文件在会话合批后获取。"""
     segments: List[MessageSegment] = []
     caption = _parse_mentions(message.caption or "", message.caption_entities or [])
 
@@ -276,99 +217,14 @@ async def _async_extract(
         text = _parse_mentions(message.text, entities)
         return text, segments
 
-    if message.photo:
-        photo = message.photo[-1]
-        uid = getattr(photo, "file_unique_id", photo.file_id[:12])
-        local, _ = await _tg_download(context, photo.file_id, SegmentType.IMAGE,
-                                       unique_id=uid, default_ext="jpg")
-        if local:
-            segments.append(MessageSegment(
-                type=SegmentType.IMAGE, url=local, file_path=local,
-                file_name=os.path.basename(local),
-            ))
-        return caption, segments
+    if segment := media_segment(message):
+        return caption, [segment]
 
     if message.sticker:
         emoji = message.sticker.emoji or ""
         is_animated = getattr(message.sticker, "is_animated", False)
         kind = "动态贴纸" if is_animated else "sticker"
         return f"[{kind} {emoji}]".strip(), segments
-
-    if message.voice:
-        uid = getattr(message.voice, "file_unique_id", message.voice.file_id[:12])
-        local, tg = await _tg_download(context, message.voice.file_id, SegmentType.VOICE,
-                                        unique_id=uid, default_ext="ogg")
-        if local:
-            segments.append(MessageSegment(
-                type=SegmentType.VOICE, url=tg, file_path=local,
-                duration=float(getattr(message.voice, "duration", 0)),
-                mime_type=getattr(message.voice, "mime_type", "audio/ogg"),
-                file_name=os.path.basename(local),
-            ))
-        return caption, segments
-
-    if message.video:
-        uid = getattr(message.video, "file_unique_id", message.video.file_id[:12])
-        local, tg = await _tg_download(context, message.video.file_id, SegmentType.VIDEO,
-                                        unique_id=uid, default_ext="mp4")
-        if local:
-            segments.append(MessageSegment(
-                type=SegmentType.VIDEO, url=tg, file_path=local,
-                duration=float(getattr(message.video, "duration", 0)),
-                mime_type=getattr(message.video, "mime_type", "video/mp4"),
-                file_name=os.path.basename(local),
-            ))
-        return caption, segments
-
-    if message.video_note:
-        uid = getattr(message.video_note, "file_unique_id", message.video_note.file_id[:12])
-        local, tg = await _tg_download(context, message.video_note.file_id, SegmentType.VIDEO,
-                                        unique_id=uid, default_ext="mp4")
-        if local:
-            segments.append(MessageSegment(
-                type=SegmentType.VIDEO, url=tg, file_path=local,
-                duration=float(getattr(message.video_note, "length", 0)),
-                mime_type="video/mp4", file_name=os.path.basename(local),
-            ))
-        return caption, segments
-
-    if message.animation:
-        uid = getattr(message.animation, "file_unique_id", message.animation.file_id[:12])
-        local, tg = await _tg_download(context, message.animation.file_id, SegmentType.VIDEO,
-                                        unique_id=uid, default_ext="mp4")
-        if local:
-            segments.append(MessageSegment(
-                type=SegmentType.VIDEO, url=tg, file_path=local,
-                mime_type=getattr(message.animation, "mime_type", "video/mp4"),
-                file_name=os.path.basename(local),
-            ))
-        return caption or "[动画]", segments
-
-    if message.audio:
-        title = getattr(message.audio, "title", None) or getattr(message.audio, "file_name", None) or "audio"
-        ext = (getattr(message.audio, "file_name", "") or "audio.mp3").rsplit(".", 1)[-1] or "mp3"
-        local, tg = await _tg_download(context, message.audio.file_id, SegmentType.AUDIO,
-                                        hint_name=f"{_safe_filename(title)}.{ext}")
-        if local:
-            segments.append(MessageSegment(
-                type=SegmentType.AUDIO, url=tg, file_path=local,
-                duration=float(getattr(message.audio, "duration", 0)),
-                mime_type=getattr(message.audio, "mime_type", "audio/mpeg"),
-                file_name=os.path.basename(local),
-            ))
-        return caption, segments
-
-    if message.document:
-        fname = getattr(message.document, "file_name", None) or "unknown"
-        local, tg = await _tg_download(context, message.document.file_id, SegmentType.FILE,
-                                        hint_name=_safe_filename(fname))
-        if local:
-            segments.append(MessageSegment(
-                type=SegmentType.FILE, url=tg, file_path=local,
-                file_name=fname,
-                mime_type=getattr(message.document, "mime_type", ""),
-            ))
-        return caption, segments
 
     if message.location:
         loc = message.location

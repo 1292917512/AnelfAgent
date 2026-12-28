@@ -408,7 +408,12 @@ class ConversationData:
         role = str(msg.get("role", "user"))
         content = str(msg.get("content", ""))
 
-        media_lines = [media_reference("image", await image_attachment_source(img)) for img in anything.images if img.data]
+        # 同一张图片可同时提供视觉原图和可重取的原生附件，历史只保留一份引用。
+        linked = {seg.file_path or seg.url for seg in anything.media_segments if seg.type == "image" and seg.file_id}
+        media_lines = [
+            media_reference("image", await image_attachment_source(img))
+            for img in anything.images if img.data and img.data not in linked
+        ]
         media_lines.extend(
             line for segment in anything.media_segments
             if (line := segment_reference(segment, anything.adapter_key))

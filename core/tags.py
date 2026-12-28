@@ -109,7 +109,7 @@ def strip_message_meta_tags(text: str) -> str:
 
 # 功能性标签（媒体/交互/生成请求）：富媒体频道由独立结构携带，纯文本界面整段剥离
 _FUNC_TAG_NAMES = (
-    "media_file", "media_type", "media_path", "media_file_id", "media_hint",
+    "media_file", "media_type", "media_path", "media_file_id", "media_hint", "media_group", "media_status", "media_duration",
     "json_card", "tts", "video_gen", "at_uid", "forward",
 )
 

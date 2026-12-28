@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Dict, Set
 from agent.channel.base import BaseChannel, ChannelMetadata
 from agent.channel.channel_types import ChannelCapability, ChannelStatus, _err, _ok
 from agent.channel.schemas import (
+    AdapterMessage,
     ChannelInfo,
     ChannelType,
     ChannelUser,
@@ -28,12 +29,14 @@ from agent.channel.tool_bridge import channel_tool
 from agent.channel.utils.formatter import format_exception as _fmt_exc
 from agent.messages import parse_entity_scope
 from core.log import log
+from core.tool_errors import ErrorCause, tool_error
 
 from . import send as tg_send
 from .config import TelegramConfig
 from .delivery import deliver_reply
 from .errors import unconfirmed_send
 from .helpers import build_thread_params, outbound_thread
+from .media import MediaReceiver
 from .runtime import TelegramRuntime
 
 if TYPE_CHECKING:
@@ -56,7 +59,8 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
     _Configs = TelegramConfig
 
     def __init__(self) -> None:
-        self._runtime = TelegramRuntime(self.get_config, self._install_handlers, self._set_status)
+        self._receiver: MediaReceiver | None = None
+        self._runtime = TelegramRuntime(self.get_config, self._install_handlers, self._set_status, self._drain_inbound)
         self._known_chats: OrderedDict[str, dict] = OrderedDict()
         super().__init__()
 
@@ -138,12 +142,47 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
     def _install_handlers(self, app: Application) -> None:
         from telegram.ext import CallbackQueryHandler, MessageHandler, filters
 
+        self._receiver = MediaReceiver(app.bot, self.on_messages)
         incoming = filters.UpdateType.MESSAGE
         app.add_handler(MessageHandler(incoming & ~filters.COMMAND, self._on_message))
         app.add_handler(MessageHandler(incoming & filters.COMMAND, self._on_command))
         app.add_handler(CallbackQueryHandler(self._on_callback_query))
         app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, self._on_edited_message))
         app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, self._on_channel_post))
+
+    async def _receive(self, message: AdapterMessage) -> None:
+        if self._receiver is None:
+            raise RuntimeError("Telegram 入站未初始化")
+        await self._receiver.receive(message)
+
+    async def _drain_inbound(self) -> None:
+        receiver, self._receiver = self._receiver, None
+        if receiver is not None:
+            await receiver.close()
+
+    @channel_tool()
+    async def download_file(self, file_id: str) -> str:
+        """通过 Telegram 原生文件 ID 将附件重新下载到工作区。
+
+        Args:
+            file_id: 原始附件的 media_file_id。
+        """
+        from agent.channel.schemas import MessageSegment, SegmentType
+
+        from .media import download_file
+
+        if not file_id.strip():
+            return tool_error("缺少 Telegram 文件 ID", cause=ErrorCause.PARAM)
+        segment = MessageSegment(type=SegmentType.FILE, file_id=file_id.strip())
+        try:
+            await self._runtime.call(lambda bot: download_file(bot, segment))
+        except Exception as exc:
+            return tool_error(f"Telegram 文件服务不可用 ({type(exc).__name__})", cause=ErrorCause.STATE)
+        if segment.download_status == "too_large":
+            return tool_error("附件超过 Telegram 下载大小限制", retryable=False)
+        if not segment.file_path:
+            return tool_error("Telegram 未能取回附件", cause=ErrorCause.NETWORK)
+        return _ok({"file_path": segment.file_path, "size": segment.file_size})
 
     async def send_text(self, chat_id: str, text: str, **kwargs: Any) -> str:
         """通过 Telegram 发送文本消息。"""
@@ -438,7 +477,7 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             bot_username=self._runtime.username,
             require_mention=require_mention,
             unmentioned_trigger_percent=self.config.unmentioned_trigger_percent,
-            on_message=self.on_message,
+            on_message=self._receive,
         )
 
     async def _on_command(self, update: Any, context: Any) -> None:
@@ -453,7 +492,7 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
 
     async def _on_callback_query(self, update: Any, context: Any) -> None:
         from .handlers import handle_callback_query
-        await handle_callback_query(update, context, on_message=self.on_message)
+        await handle_callback_query(update, context, on_message=self._receive)
 
     async def _on_edited_message(self, update: Any, context: Any) -> None:
         from .handlers import handle_edited_message
@@ -463,14 +502,14 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             bot_username=self._runtime.username,
             require_mention=require_mention,
             unmentioned_trigger_percent=self.config.unmentioned_trigger_percent,
-            on_message=self.on_message,
+            on_message=self._receive,
         )
 
     async def _on_channel_post(self, update: Any, context: Any) -> None:
         from .handlers import handle_channel_post
         await handle_channel_post(
             update, context,
-            on_message=self.on_message,
+            on_message=self._receive,
             channel_post_trigger=bool(self.config.channel_post_trigger),
         )
 

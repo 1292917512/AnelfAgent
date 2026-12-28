@@ -105,6 +105,9 @@ class MessageSegment(BaseModel):
     file_name: str = ""
     file_id: str = ""
     file_size: int = 0
+    media_group_id: str = ""
+    download_status: Literal["", "failed", "too_large"] = ""
+    download_tool: str = ""
 
 
 class SendSegment(BaseModel):

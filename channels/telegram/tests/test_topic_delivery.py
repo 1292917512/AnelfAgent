@@ -13,10 +13,11 @@ import pytest
 from telegram import Bot, Update
 from telegram.error import BadRequest, TimedOut
 
-from agent.channel.schemas import MessageKind, SegmentType, SendRequest, SendSegment
+from agent.channel.schemas import MessageKind, MessageSegment, SegmentType, SendRequest, SendSegment
 from channels.telegram.adapter import TelegramAdapter
 from channels.telegram.config import TelegramConfig
-from channels.telegram.handlers import _tg_download, handle_callback_query, handle_message
+from channels.telegram.handlers import handle_callback_query, handle_message
+from channels.telegram.media import download_file
 from core.entity import EntityRegistry
 
 _T = TypeVar("_T")
@@ -25,18 +26,23 @@ _T = TypeVar("_T")
 async def test_concurrent_downloads_keep_same_named_documents_separate(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    monkeypatch.setattr("channels.telegram.handlers._upload_dir", lambda _: str(tmp_path))
-    monkeypatch.setattr("time.time", lambda: 100.0)
-    context = Mock()
-    file = Mock(file_path="docs/item.txt", download_to_drive=AsyncMock())
-    context.bot.get_file = AsyncMock(return_value=file)
-    results = await asyncio.gather(*(
-        _tg_download(context, file_id, SegmentType.FILE, hint_name="report.txt") for file_id in ("a", "b")
-    ))
-    paths = {Path(local) for local, _ in results}
+    monkeypatch.setattr("channels.telegram.media.get_upload_dir", lambda: str(tmp_path))
+
+    async def save(path: Path) -> Path:
+        path.write_bytes(b"txt")
+        return path
+
+    file = SimpleNamespace(file_path="docs/item.txt", download_to_drive=AsyncMock(side_effect=save))
+    bot = SimpleNamespace(get_file=AsyncMock(return_value=file))
+    segments = [MessageSegment(type=SegmentType.FILE, file_id=fid, file_name="report.txt") for fid in ("a", "b")]
+    await asyncio.gather(*(download_file(bot, segment) for segment in segments))
+    paths = {Path(segment.file_path) for segment in segments}
     assert len(paths) == 2
-    assert all(path.parent == tmp_path and path.name.endswith("_report.txt") for path in paths)
-    assert {Path(call.args[0]) for call in file.download_to_drive.await_args_list} == paths
+    assert all(path.parent == tmp_path / "file" and path.name.endswith("_report.txt") for path in paths)
+    assert all(path.read_bytes() == b"txt" for path in paths)
+    assert not list(tmp_path.rglob("*.part"))
+    await download_file(bot, segments[0].model_copy(update={"file_path": ""}))
+    assert bot.get_file.await_count == 2
 
 
 @pytest.fixture
@@ -205,3 +211,113 @@ async def test_interaction_identity_is_distinct_from_the_panel() -> None:
     assert [m.message_id for m in messages] == ["a", "b", "b"]
     assert all(m.kind is MessageKind.EVENT and m.reply_to_id == "33" and m.reply_content == "确认预约"
                and m.is_to_me and m.addressed_by == "interaction" for m in messages)
+
+
+async def test_failed_media_keeps_file_id_caption_and_allows_explicit_refetch(
+    bot_channel, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent.messages.media import segment_reference
+    from core.tags import etag_all, strip_functional_tags
+
+    channel, bot = bot_channel
+    bot.id = 99
+    monkeypatch.setenv("PTB_TIMEDELTA", "1")
+    bot.get_file.side_effect = TimedOut()
+    sink = AsyncMock()
+    monkeypatch.setattr("channels.telegram.media.get_upload_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(channel, "on_messages", sink)
+    channel._install_handlers(Mock(bot=bot))
+    for mid, data in enumerate([
+        {"photo": [{"file_id": "p", "file_unique_id": "p0", "width": 3, "height": 4}]},
+        {"voice": {"file_id": "v", "file_unique_id": "v0", "duration": 6}},
+        {"video_note": {"file_id": "n", "file_unique_id": "n0", "duration": 8, "length": 240}, "caption": "看这儿"},
+    ], 1):
+        update = Update.de_json({"update_id": mid, "message": {
+            "message_id": mid, "date": 1, "chat": {"id": 71, "type": "private"},
+            "from": {"id": 71, "is_bot": False, "first_name": "Alice"}, **data,
+        }}, None)
+        await channel._on_message(update, SimpleNamespace(bot=bot))
+    await channel._drain_inbound()
+    messages = [call.args[0][0] for call in sink.await_args_list]
+    assert [m.content for m in messages] == ["", "", "看这儿"]
+    segments = [m.segments[0] for m in messages]
+    assert [s.file_id for s in segments] == ["p", "v", "n"]
+    assert [s.duration for s in segments] == [0, 6, 8]
+    for seg in segments:
+        ref = segment_reference(seg, "telegram")
+        assert not strip_functional_tags(ref)
+        assert dict(etag_all(ref))["media_status"] == "failed" and "telegram_download_file" in ref
+
+    async def save(path: Path) -> None:
+        path.write_bytes(b"note")
+
+    bot.get_file.side_effect = None
+    bot.get_file.return_value = SimpleNamespace(file_path="private-url/hidden/n.mp4", download_to_drive=save)
+    result = json.loads(await channel.download_file("n"))
+    assert result["success"] and "hidden" not in str(result)
+    assert Path(result["file_path"]).read_bytes() == b"note"
+
+
+async def test_album_ready_before_first_wake_and_never_merges_people_or_topics(
+    bot_channel, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent.channel.manager import ChannelManager
+    from agent.messages.media import segment_reference
+
+    channel, bot = bot_channel
+    channel._config = TelegramConfig(require_mention=True, unmentioned_trigger_percent=0)
+    channel._runtime.username = "test_bot"
+    bot.id = 99
+    sink = AsyncMock()
+    monkeypatch.setattr(channel, "on_messages", sink)
+    monkeypatch.setattr("channels.telegram.media.get_upload_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("channels.telegram.media._ALBUM_QUIET", 10)
+    channel._install_handlers(Mock(bot=bot))
+
+    async def save(path: Path) -> None:
+        path.write_bytes(b"jpg")
+
+    bot.get_file.return_value = SimpleNamespace(file_path="sensitive/path.jpg", download_to_drive=save)
+    for mid, uid, topic in ((1, 2, 4), (2, 2, 4), (3, 9, 4), (4, 9, 6)):
+        update = Update.de_json({"update_id": mid, "message": {
+            "message_id": mid, "date": 1, "chat": {"id": -12, "type": "supergroup", "is_forum": True},
+            "from": {"id": uid, "is_bot": False, "first_name": "Alice"}, "message_thread_id": topic,
+            "media_group_id": "group1", "caption": "@test_bot 比一下" if mid == 1 else "",
+            "photo": [{"file_id": f"photo{mid}", "file_unique_id": str(mid), "width": 4, "height": 4}],
+        }}, None)
+        await channel._on_message(update, SimpleNamespace(bot=bot))
+        if mid == 2:
+            sink.assert_not_awaited()
+            bot.get_file.assert_not_awaited()
+    await channel._drain_inbound()
+    batches = [call.args[0] for call in sink.await_args_list]
+    assert sorted([m.message_id for m in batch] for batch in batches) == [["1", "2"], ["3"], ["4"]]
+    first, second = batches[0]
+    assert first.is_to_me and not second.is_to_me and first.trigger_mind and second.trigger_mind
+    assert all(not batch[0].trigger_mind for batch in batches[1:])
+    for msg in (first, second):
+        images, refs = ChannelManager._extract_attachments(msg)
+        assert len(images) == len(refs) == 1 and refs[0].media_group_id == "group1"
+        assert images[0].data == refs[0].file_path and Path(images[0].data).read_bytes() == b"jpg"
+        assert "sensitive" not in segment_reference(refs[0], "telegram")
+
+
+async def test_known_oversize_and_interrupted_download_never_publish_partial_files(tmp_path, monkeypatch):
+    from agent.channel.media import MAX_DOWNLOAD_SIZE
+
+    monkeypatch.setattr("channels.telegram.media.get_upload_dir", lambda: str(tmp_path))
+    bot = AsyncMock()
+    segment = MessageSegment(type=SegmentType.VIDEO, file_id="v", file_size=MAX_DOWNLOAD_SIZE + 1)
+    await download_file(bot, segment)
+    assert segment.download_status == "too_large"
+    bot.get_file.assert_not_awaited()
+
+    async def interrupt(path: Path) -> None:
+        path.write_bytes(b"partial")
+        raise asyncio.CancelledError
+
+    segment.file_size = 42
+    bot.get_file.return_value = SimpleNamespace(file_path="hidden/clip.mp4", download_to_drive=interrupt)
+    with pytest.raises(asyncio.CancelledError):
+        await download_file(bot, segment)
+    assert not segment.file_path and not any(path.is_file() for path in tmp_path.rglob("*"))

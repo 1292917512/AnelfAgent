@@ -1,12 +1,13 @@
 """持久化媒体消息与入站附件引用。
 
-模型可见：入站附件和可选的下载提示跟随发送者原文，出站媒体由工具回执提供引用。
-Token 影响：地址只在附件引用中给出一次，远程附件按需增加一条简短提示。
+模型可见：入站附件、可用状态、原生分组和可选的下载提示跟随发送者原文，出站媒体由工具回执提供引用。
+Token 影响：地址只在附件引用中给出一次，远程附件按需增加一条简短提示和来源标签。
 缓存影响：随原消息追加，重读历史时保持一致，不修改稳定前缀。
 """
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -55,13 +56,21 @@ def segment_reference(segment: MessageSegment, adapter: str) -> str:
     line = media_reference(kind, source or "未下载")
     if segment.file_id:
         line += tag_label("media_file_id", segment.file_id)
+    if segment.media_group_id:
+        line += tag_label("media_group", segment.media_group_id)
+    if segment.download_status:
+        line += tag_label("media_status", segment.download_status)
+    if segment.duration > 0 and math.isfinite(segment.duration):
+        line += tag_label("media_duration", f"{segment.duration:g}s")
     hints = []
     if source.startswith(("http://", "https://")):
         if kind in ("voice", "audio"):
             hints.append("voice_to_text(audio_source=media_path)，需留存时加 ingest=true")
         hints.append("web_download(url=media_path)")
-    elif not source and adapter == "qq":
-        hints.append("qq_download_file(file_id=media_file_id)")
+    elif not source and segment.file_id and segment.download_status != "too_large":
+        tool = segment.download_tool or ("qq_download_file" if adapter == "qq" else "")
+        if tool:
+            hints.append(f"{tool}(file_id=media_file_id)")
     if (not source or hints) and segment.file_name:
         hints.insert(0, segment.file_name)
     if r"\[" in line or r"\]" in line:

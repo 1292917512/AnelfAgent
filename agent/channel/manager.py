@@ -446,7 +446,7 @@ class ChannelManager(BaseEntity):
 
     @staticmethod
     def _extract_attachments(message: AdapterMessage) -> tuple[list[ImageContent], list[MessageSegment]]:
-        """可读取的图片交给视觉模型，仅有平台 ID 的图片保留为可下载的附件。"""
+        """可读图片交给视觉模型，下载信息与相册关系保留在附件段。"""
         from agent.llm.types import ImageContent
         from agent.messages.media import segment_source
 
@@ -458,7 +458,8 @@ class ChannelManager(BaseEntity):
             if segment.type == SegmentType.IMAGE:
                 if source := segment_source(segment):
                     images.append(ImageContent(data=source, is_url=source.startswith(("http://", "https://"))))
-                elif segment.file_id:
+                # 可读原图供视觉使用。可重取的文件 ID 和组号仍需随原文持久化。
+                if segment.file_id and (not source or segment.download_tool or segment.media_group_id):
                     attachments.append(segment)
             elif segment.type in (SegmentType.VOICE, SegmentType.AUDIO, SegmentType.VIDEO, SegmentType.FILE):
                 attachments.append(segment)

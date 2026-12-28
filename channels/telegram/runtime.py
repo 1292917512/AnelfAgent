@@ -36,9 +36,11 @@ class TelegramRuntime:
         config: Callable[[], TelegramConfig],
         install_handlers: Callable[[Application], None],
         publish_status: Callable[[ChannelStatus], None],
+        drain_inbound: Callable[[], Awaitable[None]],
     ) -> None:
         self._config = config
         self._install_handlers = install_handlers
+        self._drain_inbound = drain_inbound
         self._publish_status = publish_status
         self._lock = asyncio.Lock()
         self._ready = threading.Event()
@@ -196,6 +198,7 @@ class TelegramRuntime:
                         await self._cleanup(app.updater.stop)
                     if app.running:
                         await self._cleanup(app.stop)
+                    await self._cleanup(self._drain_inbound)
                     # PTB 在 initialize 失败时可能跳过请求清理，保留兜底直到正常关闭。
                     if await self._cleanup(app.shutdown) and initialized:
                         clients.pop_all()

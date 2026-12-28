@@ -42,6 +42,8 @@ class InboundBatches:
         if current is None:
             batch = _Batch(batch_id, loop.time() + 2 * quiet)
             task = asyncio.create_task(self._dispatch(key, batch), name="channel-inbound-batch")
+            # 没有游标的推送平台不等待静默定时器。异常已记录，等待者仍可收到原始异常。
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
             self._pending[key] = batch, task
         else:
             batch, task = current
