@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from types import ModuleType
 
 import pytest
 
@@ -255,6 +256,54 @@ class TestRecallSourceMarking:
 
 
 class TestFilterTags:
+    async def test_tag_contract_round_trips_without_stringifying_bad_inputs(
+        self, bound_store: ModuleType, store: MemoryStore,
+    ) -> None:
+        from core.entity import EntityRegistry
+        from core.tool_schema import extract_tool_params
+
+        name = "_memory_tag_contract"
+        update = bound_store.update_memory
+        mid = await store.add(_entry("taganchor", ["topic:one", "project:river"]))
+        original = json.loads(await bound_store.get_memory(mid))
+        assert EntityRegistry.register_tool(name=name, func=update, params=extract_tool_params(update))
+
+        async def apply(tags: object, version: int) -> dict:
+            args = {"memory_id": mid, "tags": tags, "expected_version": version}
+            return json.loads(await EntityRegistry.execute_tool(name, json.dumps(args)))
+
+        try:
+            saved = await apply([*original["tags"], " topic：two ", "topic:two"], original["version"])
+            assert saved["changed"] == ["tags"]
+            assert saved["tags"] == ["topic:one", "project:river", "topic:two"]
+            assert (await apply(["topic:stale"], original["version"]))["cause"] == "state"
+            for empty in (None, [], [" "], "", "，"):
+                assert (await apply(empty, saved["version"]))["ok"]
+            for invalid in (True, 5, {"tag": "sensitive"}, ["topic:one", 3], [["sensitive"]]):
+                error = await apply(invalid, saved["version"])
+                assert error["code"] == "TOOL_ARGUMENTS_INVALID"
+                assert "sensitive" not in error["error"]
+            current = await store.get(mid)
+            assert current and current.tags == saved["tags"] and current.version == saved["version"]
+            assert (await apply("topic:one，project:river", saved["version"]))["tags"] == original["tags"]
+        finally:
+            EntityRegistry.unregister(name)
+
+    async def test_tags_flow_from_write_to_policy_and_filters(self, bound_store: ModuleType) -> None:
+        from agent.memory.recall_policy import recall_turn
+        from core.conversation_scope import current_scope
+
+        saved = json.loads(await bound_store.memorize("taganchor river", tags=["type:fact", "project:river"]))
+        assert "project:river" in saved["tags"]
+        async with recall_turn(current_scope()):
+            policy = json.loads(await bound_store.set_recall_policy("tags", tags=saved["tags"]))
+            assert policy["policy"]["tags"] == saved["tags"]
+        result = json.loads(await bound_store.recall(
+            "taganchor", tags=saved["tags"], filter_tags=["project:river"],
+            filter_any=["type:fact", "type:event"], filter_not=["state:old"],
+        ))
+        assert [row["memory_id"] for row in result["results"]] == [saved["id"]]
+
     async def test_label_lookup_failure_does_not_remove_explicit_filter(
         self, bound_store, store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

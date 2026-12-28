@@ -16,17 +16,18 @@ Model Experience：指定标签可显式穿透归档并查看状态；forget 返
 Token effect：每条归档结果增加时间与原因，拒绝归档时增加短提示，无新增模型调用。
 Cache effect：只进入工具结果，不改变召回范围或稳定前缀。
 合并工具只报告实际重定向的编号，另列跳过项。每个跳过项增加几个 token，仅影响工具结果。
-模型可见：召回参数说明区分关键词、硬过滤和查询深度，标签筛选无结果时提示核实范围。
-Token 影响：复用现有工具定义，空结果提示约 50 token，无额外模型调用。
-缓存影响：注册说明固定，筛选反馈仅随本次工具结果发送，不改对话前缀。
+模型可见：记忆标签可直接传回读取结果的字符串数组，兼容逗号分隔文本，召回区分加权与硬过滤。
+Token 影响：每个标签字段的联合类型增加数十个静态 token，不增加模型调用。
+缓存影响：工具签名更新后首次请求重建对应缓存，签名不含运行数据，后续可复用。
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
-from typing import Any, Dict, NamedTuple, Optional
+from typing import Any, Dict, NamedTuple, Optional, TypeAlias
 
 from core.config import get_config_float, get_config_int
 from core.entity import EntityRegistry
@@ -53,6 +54,9 @@ from .store.tag_intel import ASSOC_PREFIXES, ENTITY_PREFIXES
 from .tag_gate import enforce_tag_gate
 
 EntityRegistry.register_group_order("memory", 10)
+
+
+TagInput: TypeAlias = list[str] | str | None
 
 
 class MemoryToolDeps(NamedTuple):
@@ -146,8 +150,8 @@ def _current_scope_tag() -> str:
     source="mind.memory",
     description="调整本轮召回策略 off/tags/fast/deep 与首轮深探开关；不会在执行中自动重启召回。临时、敏感或不宜保存时自主设 private=true，本轮只读，不放宽会话限制。",
 )
-async def set_recall_policy(level: str, tags: str = "", background: bool = True, private: bool = False) -> str:
-    """调整本轮准备策略；已有上下文保留，tags 为逗号分隔的精确记忆标签。"""
+async def set_recall_policy(level: str, tags: TagInput = "", background: bool = True, private: bool = False) -> str:
+    """调整本轮准备策略，已有上下文保留。tags 接受精确标签数组或逗号分隔文本。"""
     from core.conversation_scope import current_scope
 
     from .access import effective_mode, observe_inputs
@@ -155,7 +159,7 @@ async def set_recall_policy(level: str, tags: str = "", background: bool = True,
 
     try:
         policy = RecallPolicy.model_validate(
-            {"level": level, "tags": [t.strip() for t in tags.split(",") if t.strip()], "background": background}
+            {"level": level, "tags": _normalize_tags(tags), "background": background}
         )
         set_turn_recall_policy(policy, current_scope())
         if private:
@@ -191,7 +195,7 @@ async def set_recall_policy(level: str, tags: str = "", background: bool = True,
 )
 async def memorize(
     content: str,
-    tags: str = "",
+    tags: TagInput = "",
     importance: float = 0.7,
     sensitivity: str = "normal",
     temporal_scope: str = "",
@@ -201,7 +205,7 @@ async def memorize(
 
     Args:
         content: 一两句话写清主体和事实
-        tags: 逗号分隔。支持 type:fact/event/permanent、user:频道:uid、group:频道:id、topic:主题、project:项目、skill:技能、tag:自定义、goal:目标id
+        tags: 标签数组或逗号分隔文本。支持 type:fact/event/permanent、user:频道:uid、group:频道:id、topic:主题、project:项目、skill:技能、tag:自定义、goal:目标id
         importance: 0–1。身份关系或明确要求记住用 0.9 以上，长期偏好或约定 0.8，近期计划 0.7，一般线索 0.6，弱线索 0.5。permanent 自动为 1
         sensitivity: normal（默认）、private（私事）、secret（高度敏感），转述见记忆体系铁律
         temporal_scope: 稳定事实留空。持续状态用 state，单次事件用 episode，反复模式用 pattern
@@ -349,16 +353,11 @@ async def memorize(
         return error_from_exception(e, action="写入记忆")
 
 
-def _normalize_tags(tags: str) -> list[str]:
-    """标签规范化：trim、全角逗号/冒号归一、折叠内部空白、去重保序。"""
-    import re
-
-    out: list[str] = []
-    for raw in re.split(r"[,，]", tags):
-        tag = re.sub(r"\s+", " ", raw.strip().replace("：", ":"))
-        if tag and tag not in out:
-            out.append(tag)
-    return out
+def _normalize_tags(tags: TagInput) -> list[str]:
+    """数组元素是完整标签，仅分隔旧版文本输入。统一标点和空白，按首次出现顺序去重。"""
+    values = re.split(r"[,，]", tags) if isinstance(tags, str) else tags or []
+    normalized = (re.sub(r"\s+", " ", raw.strip().replace("：", ":")) for raw in values)
+    return list(dict.fromkeys(tag for tag in normalized if tag))
 
 
 _LINKED_TO_CAP = 5
@@ -445,7 +444,7 @@ async def _upsert_permanent(content: str, tag_list: list[str], importance: float
     tags=["always"],
     source="mind.memory",
     description="缺少历史证据时检索一次，按结果补查。通常只传 query 和 depth，按要求补充 limit、min_score。"
-    "没有明确要求限定标签时，三个 filter_* 均为空字符串。普通关键词或人名写入 query。全局摘要已就绪时直接用 overview。"
+    "tags 和 filter_* 接受标签数组或逗号分隔文本。未明确要求限定时省略 filter_*。关键词或人名写入 query。全局摘要已就绪时直接用 overview。"
     "按编号查 get_memory，按发生日查 memory_index。分数用于排序，图谱及 conflicts 须核对原文。"
     "partial/native_only 覆盖有限。archived 可恢复，tombstone 仅留痕迹。",
     schema_extra={
@@ -459,13 +458,13 @@ async def _upsert_permanent(content: str, tag_list: list[str], importance: float
 )
 async def recall(
     query: str,
-    tags: str = "",
+    tags: TagInput = "",
     limit: int = 5,
     min_score: float = 0.0,
     depth: str = "shallow",
-    filter_tags: str = "",
-    filter_any: str = "",
-    filter_not: str = "",
+    filter_tags: TagInput = "",
+    filter_any: TagInput = "",
+    filter_not: TagInput = "",
 ) -> str:
     """在长期记忆中语义搜索（同时检索 memories 表和 MD 文件索引）。
 
@@ -474,8 +473,8 @@ async def recall(
         depth: 具体事实、位置、偏好、数值用 shallow（默认）。仅需串联多条事实追溯关系或因果用 deep。用已刷新摘要综合全局主题才选 overview
         limit: 明确要求返回几条，就填该数，否则默认 5
         min_score: 如要求相关度至少 0.8 就填 0.8，默认 0
-        tags: 可省略。已有标签加权，逗号分隔
-        filter_tags: 只查一个标签或要求多个标签同时匹配时填这里，逗号分隔，末尾 /* 含后代。未指定填 ""
+        tags: 可省略。已有标签加权
+        filter_tags: 只查一个标签或要求多个标签同时匹配时填这里，末尾 /* 含后代。未指定填 ""
         filter_any: 仅限要求两个以上指定标签任选其一。单个标签用 filter_tags，关键词写进 query。默认填 ""
         filter_not: 硬过滤，仅限明确指定要排除的标签，逗号分隔。未指定填 ""
     """
@@ -1163,7 +1162,7 @@ async def _resolve_active_for_mutation(
 async def update_memory(
     memory_id: int,
     content: str = "",
-    tags: str = "",
+    tags: TagInput = "",
     importance: float = -1.0,
     sensitivity: str = "",
     expected_version: int = 0,
@@ -1173,7 +1172,7 @@ async def update_memory(
     Args:
         memory_id: 要更新的记忆 ID
         content: 新的记忆内容（留空则保持原内容不变）
-        tags: 新的标签，逗号分隔（留空则保持原标签不变）
+        tags: 替换全部标签，可直接传 get_memory 返回的标签数组或逗号分隔文本。留空保持不变
         importance: 新的重要性 0-1（传 -1 则保持原值不变）
         sensitivity: 新的私密度 normal/private/secret（留空则保持原值不变）
         expected_version: get_memory 或 memory_index 返回的 version；不符则拒绝覆盖，0 表示使用本次读取版本
@@ -1210,8 +1209,8 @@ async def update_memory(
             changed.append("content")
             content_changed = True
 
-        if tags.strip():
-            new_tags = _normalize_tags(tags)
+        new_tags = _normalize_tags(tags)
+        if new_tags:
             # 咨询模式：治理工具保留 AI 主动权，闸门只提示不改写
             gate = await enforce_tag_gate(new_tags, store=deps.store, enforce=False)
             new_tags = gate.tags

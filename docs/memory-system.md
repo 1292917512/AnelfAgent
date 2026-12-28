@@ -607,7 +607,11 @@ uv run --no-sync python -c "import asyncio; from services.memory import MemorySe
 `node_set` 由 Cognee 按其节点身份去重：大小写、ASCII 空格与下划线、单引号可能映射到同一
 NodeSet，保留输入中的首个拼写。`node_sets.py` 集中适配该规则，SDK 初始化核对持久身份，
 提交及全量验收只允许这一明确的索引转换，原始标签和内容指纹仍逐字校验。新增标签前缀不需
-新增数据集或改表；旧内容缺失的标签、发言者和出处不凭空补齐。`filter_tags` 是严格交集，
+新增数据集或改表；旧内容缺失的标签、发言者和出处不凭空补齐。
+记忆工具的 `tags` 和召回的 `filter_*` 均接受字符串数组或中英文逗号分隔的文本。数组每项表示完整标签，
+可直接传回 `get_memory` 或 `memory_index` 的条目标签。更新时非空列表替换全部标签，省略、空值或
+归一后为空均保持原标签。混入非字符串项时整次调用拒绝执行。标签归并与取舍由 Anelf 决定。
+`filter_tags` 是严格交集，
 `filter_any` 要求至少一个，`filter_not` 排除任一个；显式 `project:a/*` 匹配自身及 `/` 后代，
 不会命中 `project:ab`。原生 FTS/向量先过滤再限量；Cognee 硬过滤只返回有可靠结构化标签的
 分块并复核标签，不混入无出处的图谱综合、文件、关系联想或遗忘层。别名需经既有标签治理
