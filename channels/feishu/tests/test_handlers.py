@@ -97,7 +97,12 @@ class TestHandleMessageEvent:
             sink.assert_awaited_once()
             msg = sink.await_args.args[0]
             assert (msg.session_id, msg.trigger_mind, msg.is_to_me) == ("thread:omt_123", True, False)
-            assert channel._reply_options("oc_chat1", {"session_id": msg.session_id}) == (msg.message_id, True)
+            options = {"session_id": msg.session_id}
+            assert await channel._reply_options("oc_chat1", options) == (msg.message_id, True)
+            await channel._on_chat_message(msg.model_copy(update={"message_id": "later"}))
+            assert await channel._reply_options("oc_chat1", options) == ("later", True)
+            options["reply_to"] = msg.message_id
+            assert await channel._reply_options("oc_chat1", options) == (msg.message_id, True)
 
         asyncio.run(scenario())
 
@@ -233,3 +238,22 @@ class TestCoroExceptionLogging:
             _log_coro_exception(task)  # type: ignore[arg-type]
 
         asyncio.run(run())
+
+
+async def test_topic_after_reconnect_validates_original_chat_and_thread(monkeypatch) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    import pytest
+
+    from channels.feishu.adapter import FeishuChannel
+
+    channel = FeishuChannel()
+    channel._client = Mock()
+    get_message = AsyncMock(return_value={"chat_id": "oc_chat", "thread_id": "omt_topic", "message_id": "early"})
+    monkeypatch.setattr("channels.feishu.send.get_message", get_message)
+    options = {"session_id": "thread:omt_topic", "reply_to": "early"}
+    assert await channel._reply_options("oc_chat", options) == ("early", True)
+    with pytest.raises(ValueError, match="锚点"):
+        await channel._reply_options("oc_other", options)
+    with pytest.raises(ValueError, match="锚点"):
+        await channel._reply_options("oc_chat", dict(options, session_id="thread:other"))

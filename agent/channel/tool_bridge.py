@@ -392,7 +392,7 @@ async def _run_outbound(
         parameters["chat_id"] = resolved_target_id
         if session:
             parameters["session_id"] = session
-        call_kwargs = _prepare_call(fn, parameters, channel_id)
+        call_kwargs = _prepare_call(fn, parameters, channel_id, resolved_type=channel_type)
         raw = fn(**call_kwargs)
         if inspect.isawaitable(raw):
             raw = await raw
@@ -581,7 +581,7 @@ def _make_common_handler(cap_value: str, method_name: str) -> Callable:
     return _handler
 
 
-def _prepare_call(fn: Callable, kwargs: Dict[str, Any], channel_id: str) -> Dict[str, Any]:
+def _prepare_call(fn: Callable, kwargs: Dict[str, Any], channel_id: str, *, resolved_type: str = "") -> Dict[str, Any]:
     """调用前处理：target_id→chat_id 映射 + chat_id 前缀解析 + channel_type 自动注入 + 签名过滤。"""
     from .output_tools import _resolve_send_target
 
@@ -590,13 +590,18 @@ def _prepare_call(fn: Callable, kwargs: Dict[str, Any], channel_id: str) -> Dict
         kwargs["chat_id"] = kwargs.pop("target_id")
     accepts_kwargs = _accepts_var_kwargs(fn)
     if "chat_id" in kwargs and isinstance(kwargs["chat_id"], str):
-        resolved, channel_type, session = _resolve_send_target(channel_id, kwargs["chat_id"])
+        if resolved_type:
+            resolved, channel_type, session = kwargs["chat_id"], resolved_type, ""
+        else:
+            resolved, channel_type, session = _resolve_send_target(channel_id, kwargs["chat_id"])
         if session and (accepts_kwargs or _has_param(fn, "session_id")):
             if kwargs.get("session_id") and kwargs["session_id"] != session:
                 raise ValueError("目标子会话与 session_id 不一致")
             kwargs["session_id"] = session
         kwargs["chat_id"] = resolved
-        if "channel_type" not in kwargs and (accepts_kwargs or _has_param(fn, "channel_type")):
+        if resolved_type and kwargs.get("channel_type") and kwargs["channel_type"] != channel_type:
+            raise ValueError("目标类型与 channel_type 不一致")
+        if (resolved_type or "channel_type" not in kwargs) and (accepts_kwargs or _has_param(fn, "channel_type")):
             kwargs["channel_type"] = channel_type
     if accepts_kwargs:
         return kwargs

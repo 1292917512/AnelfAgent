@@ -506,6 +506,11 @@ class TelegramAdapter(BaseChannel[TelegramConfig]):
             log(f"获取用户信息失败 ({user_id}): {type(exc).__name__}", "DEBUG")
         return ChannelUser(platform=self.channel_id, user_id=user_id, user_name=user_id)
 
+    @staticmethod
+    def is_known_group(target_id: str) -> bool:
+        """群与频道的 Telegram 对话 ID 为负数，重启后也能解析。"""
+        return target_id.startswith("-") and target_id[1:].isdigit()
+
     async def get_channel_info(self, channel_id: str) -> ChannelInfo:
         """获取频道信息。"""
         if not self._runtime.running:

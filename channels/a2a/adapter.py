@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 
 from agent.channel.base import ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
+from agent.channel.reply_policy import ReplyPolicy
 from agent.channel.schemas import AdapterMessage, ChannelUser, SendRequest, SendResponse
 from channels._shared.callbacks import active
 from channels._shared.incoming import incoming
@@ -51,6 +52,7 @@ def trim(task: dict[str, Any], length: int | None) -> dict[str, Any]:
 
 
 class A2AChannel(ServiceChannel[A2AConfig]):
+    reply_policy = ReplyPolicy(reply_to_origin=True)
     channel_id, display_name, display_order = "a2a", "Agent2Agent (A2A)", 37
     metadata = ChannelMetadata(
         name="A2A",

@@ -94,9 +94,8 @@ class ChannelManager(BaseEntity):
 
     def __init__(self) -> None:
         self._channels: Dict[str, BaseChannel] = {}
-        self._channel_map: Dict[str, str] = {}
+        self._channel_map: dict[tuple[str, str], set[str]] = {}
         self._channel_map_max: int = 1000
-        self._group_targets: set[str] = set()
         self._operation_locks: Dict[str, asyncio.Lock] = {}
         self._desired_running: Dict[str, bool] = {}
         super().__init__()
@@ -148,8 +147,7 @@ class ChannelManager(BaseEntity):
                 EntityRegistry.unregister(channel.get_entity_name())
             if not replacing:
                 self._desired_running.pop(channel_id, None)
-                self._channel_map = {key: cid for key, cid in self._channel_map.items() if cid != channel_id}
-                self._group_targets = {key for key in self._group_targets if not key.startswith(channel_id + ":")}
+                self._channel_map = {k: v for k, v in self._channel_map.items() if k[0] != channel_id}
             log(f"频道已注销: {channel_id}", tag="通道")
 
     def get(self, channel_id: str) -> Optional[BaseChannel]:
@@ -394,29 +392,24 @@ class ChannelManager(BaseEntity):
     # ------------------------------------------------------------------
 
     def _remember_route(self, channel_id: str, target_id: str, group: bool) -> None:
-        key = f"{channel_id}:{target_id}"
-        self._channel_map.pop(key, None)
-        self._channel_map[key] = channel_id
-        if group:
-            self._group_targets.add(key)
+        key = (channel_id, target_id)
+        kinds = self._channel_map.pop(key, set())
+        kinds.add("group" if group else "private")
+        self._channel_map[key] = kinds
         if len(self._channel_map) > self._channel_map_max:
-            oldest = next(iter(self._channel_map))
-            self._channel_map.pop(oldest)
-            self._group_targets.discard(oldest)
+            self._channel_map.pop(next(iter(self._channel_map)))
 
     def resolve_channel_type(self, channel_id: str, target_id: str) -> str:
-        """根据历史记录判断 target_id 是群聊还是私聊。
-
-        优先查运行时缓存（_group_targets），未命中时询问频道适配器（用于重启后主动发消息场景）。
-        """
-        key = f"{channel_id}:{target_id}"
-        if key in self._group_targets:
-            return "group"
-        ch = self._channels.get(channel_id)
-        if ch is not None and hasattr(ch, "is_known_group") and ch.is_known_group(target_id):
+        """裸 ID 只在目标类型明确时解析，同号群和个人由调用方选定。"""
+        kinds = self._channel_map.get((channel_id, target_id))
+        channel = self._channels.get(channel_id)
+        known_group = getattr(channel, "is_known_group", None)
+        if (not kinds or "group" not in kinds) and known_group and known_group(target_id):
             self._remember_route(channel_id, target_id, True)
-            return "group"
-        return "private"
+            kinds = self._channel_map.get((channel_id, target_id))
+        if kinds and len(kinds) > 1:
+            raise ValueError(f"目标同时是群和个人，请指定 group:{target_id} 或 user:{target_id}")
+        return next(iter(kinds)) if kinds else "private"
 
     def _resolve_channel(self, anything: Any) -> Optional[BaseChannel]:
         """从消息对象解析来源频道。解析失败时返回 None（拒绝发送）。"""
@@ -426,8 +419,8 @@ class ChannelManager(BaseEntity):
         group_id = str(getattr(anything, "group_id", "") or "")
         target_id = group_id if group_id not in {"", "0"} else str(getattr(anything, "uid", "") or "")
         candidates = {
-            cid for key, cid in self._channel_map.items()
-            if target_id and key.partition(":")[2] == target_id and cid in self._channels
+            cid for cid, address in self._channel_map
+            if target_id and address == target_id and cid in self._channels
         }
         if len(candidates) == 1:
             return self._channels[next(iter(candidates))]

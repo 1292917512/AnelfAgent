@@ -32,7 +32,7 @@ from agent.channel.schemas import (
     SendResponse,
 )
 from agent.channel.tool_bridge import channel_tool
-from agent.messages import build_entity_scope
+from agent.messages import build_entity_scope, build_session_scope_id
 from core.log import log
 from core.tool_context import request_trace
 
@@ -81,7 +81,7 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
         self._stop_event: Optional[asyncio.Event] = None
         self._start_error: str = ""
         self._main_loop: Optional[asyncio.AbstractEventLoop] = None
-        self._thread_anchors: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._thread_anchors: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._message_dedup = MessageDedup(ttl_seconds=None, max_size=2000)
         self._known_chats: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         # 发送者昵称缓存（contact API，权限缺失自动降级）
@@ -349,12 +349,12 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
         if known is not None and known.get("type") != "group":
             peer = known.get("peer_open_id") or ""
             if peer:
-                return "user", f"feishu:{peer}#{target_id}"
+                return "user", build_session_scope_id(self.channel_id, peer, target_id)
             return None
         if target_id.startswith("ou_"):
             for chat_id, info in self._known_chats.items():
                 if info.get("peer_open_id") == target_id:
-                    return "user", f"feishu:{target_id}#{chat_id}"
+                    return "user", build_session_scope_id(self.channel_id, target_id, chat_id)
         return None
 
     async def _resolve_name(self, open_id: str) -> str:
@@ -364,25 +364,35 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
         return await self._user_names.get_name(self._client, open_id)
 
     async def _on_chat_message(self, message: AdapterMessage) -> None:
-        if message.session_id.startswith("thread:"):
-            key = (message.channel.channel_id, message.session_id)
-            self._thread_anchors[key] = message.message_id
-            self._thread_anchors.move_to_end(key)
+        if message.session_id.startswith("thread:") and message.message_id:
+            self._thread_anchors[message.message_id] = (message.channel.channel_id, message.session_id)
+            self._thread_anchors.move_to_end(message.message_id)
             if len(self._thread_anchors) > 2000:
                 self._thread_anchors.popitem(last=False)
         await self.on_message(message)
 
-    def _reply_options(self, chat_id: str, options: dict[str, Any]) -> tuple[str | None, bool]:
+    async def _reply_options(self, chat_id: str, options: dict[str, Any]) -> tuple[str | None, bool]:
+        """优先使用已核验的指定原话。重连或缓存淘汰后，从平台确认原话归属。"""
         session = str(options.get("session_id") or "")
-        reply_to = options.get("reply_to")
+        reply_to = str(options.get("reply_to") or "")
         if not session.startswith("thread:"):
-            return reply_to, bool(options.get("reply_in_thread", self.config.reply_in_thread))
+            return reply_to or None, bool(options.get("reply_in_thread", self.config.reply_in_thread))
         trace = request_trace()
-        origin = trace.get("message_id") if trace.get("scope") == build_entity_scope("group", "feishu", chat_id, session) else None
-        anchor = origin or self._thread_anchors.get((chat_id, session))
-        if not anchor or (reply_to and reply_to != anchor):
-            raise ValueError("未能确认当前飞书话题的回复锚点")
-        return anchor, True
+        scope = build_entity_scope("group", self.channel_id, chat_id, session)
+        origin = trace.get("message_id") if trace.get("scope") == scope else None
+        thread = (chat_id, session)
+        if not reply_to:
+            reply_to = origin or next((mid for mid, key in reversed(self._thread_anchors.items()) if key == thread), "")
+        if reply_to and (reply_to == origin or self._thread_anchors.get(reply_to) == thread):
+            return reply_to, True
+        if reply_to and reply_to not in self._thread_anchors and self._client:
+            from .send import get_message
+
+            msg = await asyncio.wait_for(get_message(self._client, reply_to), timeout=10)
+            if (msg.get("message_id") == reply_to and msg.get("chat_id") == chat_id
+                    and msg.get("thread_id") == session.removeprefix("thread:")):
+                return reply_to, True
+        raise ValueError("未能确认当前飞书话题的回复锚点")
 
     def _handler_kwargs(self) -> Dict[str, Any]:
         """构造消息处理器的公共参数（昵称解析 / 会话登记 / 下载上限）。"""
@@ -601,7 +611,7 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
         text = self._convert_at_to_lark(text)
         try:
             from . import send as feishu_send
-            reply_to, in_thread = self._reply_options(chat_id, kwargs)
+            reply_to, in_thread = await self._reply_options(chat_id, kwargs)
             result = await feishu_send.send_text(
                 self._client, chat_id, text,
                 reply_to=reply_to,
@@ -631,7 +641,7 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
             return not_ready_json()
         try:
             from . import send as feishu_send
-            reply_to, in_thread = self._reply_options(chat_id, kwargs)
+            reply_to, in_thread = await self._reply_options(chat_id, kwargs)
             result = await feishu_send.send_photo(
                 self._client, chat_id, photo,
                 caption=caption,
@@ -647,7 +657,7 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
             return not_ready_json()
         try:
             from . import send as feishu_send
-            reply_to, in_thread = self._reply_options(chat_id, kwargs)
+            reply_to, in_thread = await self._reply_options(chat_id, kwargs)
             result = await feishu_send.send_audio(
                 self._client, chat_id, audio,
                 caption=caption,
@@ -663,7 +673,7 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
             return not_ready_json()
         try:
             from . import send as feishu_send
-            reply_to, in_thread = self._reply_options(chat_id, kwargs)
+            reply_to, in_thread = await self._reply_options(chat_id, kwargs)
             result = await feishu_send.send_video(
                 self._client, chat_id, video,
                 caption=caption,
@@ -679,7 +689,7 @@ class FeishuChannel(BaseChannel[FeishuConfig]):
             return not_ready_json()
         try:
             from . import send as feishu_send
-            reply_to, in_thread = self._reply_options(chat_id, kwargs)
+            reply_to, in_thread = await self._reply_options(chat_id, kwargs)
             result = await feishu_send.send_file(
                 self._client, chat_id, file_path,
                 caption=caption,

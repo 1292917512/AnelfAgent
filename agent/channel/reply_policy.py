@@ -35,6 +35,8 @@ class ReplyPolicy:
     initial_tools: tuple[str, ...] | None = None
     recall_policy: RecallPolicy | None = None
     handoff_to_events: Callable[[Sequence[ReplyToolResult]], bool] | None = None
+    # 邮件线程、按原消息结算的请求等只可向唯一来信自动提交最终正文。
+    reply_to_origin: bool = False
 
 
 def get_reply_policy(adapter_key: str, manager: ChannelManager | None = None) -> ReplyPolicy:

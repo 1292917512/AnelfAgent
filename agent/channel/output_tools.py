@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
-from agent.messages import build_entity_scope
+from agent.messages import build_entity_scope, build_session_scope_id, parse_entity_scope, parse_scope_id
 from agent.messages.media import MediaMessage
 from core.conversation_scope import current_scope
 from core.entity import EntityRegistry
@@ -41,25 +41,14 @@ if TYPE_CHECKING:
 conversation_data_port: LateBinding["ConversationData"] = LateBinding("channel.output")
 
 
-def inherit_current_session(adapter_key: str, resolved_target_id: str) -> str:
-    """发送调用未显式带 session 时，从当前思维 scope 继承子会话后缀。
-
-    AI 调 send_* 工具只给 channel/target（webui + web_user），不带多会话
-    chat_id——不继承则回复持久化进默认 scope、SSE 帧路由到默认会话窗口
-    （非默认会话中回复串台到默认窗口）。仅当目标基准与当前会话一致时
-    继承（给他人发消息绝不挂本会话后缀）。
-    """
-    try:
-        from agent.messages import parse_entity_scope
-        thinker = current_scope()
-        if not thinker:
-            return ""
-        _scope_type, adapter, base_id, session_id = parse_entity_scope(thinker)
-    except Exception:
+def inherit_current_session(adapter_key: str, resolved_target_id: str, channel_type: str = "") -> str:
+    """仅当频道、对象与会话类型都匹配时继承当前话题。"""
+    kind, adapter, base, session = parse_entity_scope(current_scope())
+    if adapter != adapter_key or base != str(resolved_target_id):
         return ""
-    if not session_id or adapter != adapter_key or base_id != str(resolved_target_id):
+    if channel_type and channel_type != ("group" if kind == "group" else "private"):
         return ""
-    return session_id
+    return session
 
 
 def _resolve_conversation_scope(
@@ -72,8 +61,6 @@ def _resolve_conversation_scope(
     channel_type + adapter 前缀派生。scope_id 含 adapter 前缀（与 entity_scope
     规则一致），出站哨兵与历史入库共用本解析保证 scope 对齐。
     """
-    from agent.messages import build_scope_id
-
     resolved_scope: Optional[tuple[str, str]] = None
     if adapter_key:
         ch = _get_channel(adapter_key)
@@ -85,9 +72,7 @@ def _resolve_conversation_scope(
     if resolved_scope is not None:
         return resolved_scope
     scope_type = "group" if channel_type == "group" else "user"
-    base_id = str(target_id)
-    suffix = f"#{session_id}" if session_id and session_id != base_id else ""
-    return scope_type, build_scope_id(adapter_key, base_id, suffix)
+    return scope_type, build_session_scope_id(adapter_key, str(target_id), session_id)
 
 
 async def _record_sent_reply(
@@ -97,6 +82,7 @@ async def _record_sent_reply(
     session_id: str = "",
     adapter_key: str = "",
     media: MediaMessage | None = None,
+    resolved_scope: tuple[str, str] | None = None,
 ) -> bool:
     """将 AI 发送的回复记录到对话历史（assistant 角色）。
 
@@ -111,7 +97,7 @@ async def _record_sent_reply(
     conversation_data = conversation_data_port.get()
     try:
         from agent.storage.storage_router import StorageDomain
-        scope_type, scope_id = _resolve_conversation_scope(
+        scope_type, scope_id = resolved_scope or _resolve_conversation_scope(
             adapter_key, target_id, channel_type, session_id,
         )
         await conversation_data.router.append(
@@ -154,7 +140,6 @@ def _normalize_target_id(target_id: str) -> tuple[str, Optional[str]]:
 
     # 完整 entity_scope 形式：剥离为原生 ID + 明确类型
     if raw.startswith(("user_", "group_")):
-        from agent.messages import parse_entity_scope
         scope_type, _adapter, base_id, session = parse_entity_scope(raw)
         if scope_type and base_id:
             return base_id + (f"#{session}" if session else ""), "group" if scope_type == "group" else "private"
@@ -180,24 +165,31 @@ def _normalize_target_id(target_id: str) -> tuple[str, Optional[str]]:
 
 
 def _resolve_send_target(channel_id: str, target_id: str) -> tuple[str, str, str]:
-    """解析原生 ID、会话类型与显式子会话；拒绝冲突的频道地址。"""
-    from agent.messages import parse_entity_scope
-
-    raw = (str(target_id) if target_id is not None else "").strip()
-    _kind, adapter, _base, _session = parse_entity_scope(raw)
-    if not adapter and ":" in raw:
-        from .manager import get_channel_manager
-        prefix = raw.split(":", 1)[0].lower()
-        if prefix in get_channel_manager().list_channels():
-            adapter = prefix
+    """解析完整地址、带类型的原生目标和同会话简写。显式地址优先。"""
+    raw = str(target_id if target_id is not None else "").strip()
+    forced: str | None
+    kind, adapter, base, session = parse_entity_scope(raw)
+    if kind:
+        forced = "group" if kind == "group" else "private"
+    else:
+        normalized, forced = _normalize_target_id(raw)
+        if not forced and normalized != raw:
+            adapter, base, session = parse_scope_id(raw)
+            adapter = adapter.lower()
+        elif normalized.startswith("#") and len(normalized) > 1:
+            # 原生频道名可含井号。带子会话时使用完整作用域。
+            base, session = normalized, ""
+        else:
+            base, _, session = normalized.partition("#")
     if adapter and adapter != channel_id:
         raise ValueError(f"目标频道 {adapter} 与 channel_id={channel_id} 不一致")
-    resolved, forced_ct = _normalize_target_id(raw)
-    final_target, separator, session = resolved.partition("#")
-    if not final_target or (separator and not session):
+    if not base or (raw.endswith("#") and not session and not base.startswith("#")):
         raise ValueError("目标 ID 或子会话不能为空")
-    channel_type = forced_ct or _resolve_channel_type(channel_id, final_target)
-    return final_target, channel_type, session
+    if not forced:
+        active_kind, active_channel, active_base, _ = parse_entity_scope(current_scope())
+        if active_kind and active_channel == channel_id and active_base == base:
+            forced = "group" if active_kind == "group" else "private"
+    return base, forced or _resolve_channel_type(channel_id, base), session
 
 
 def _attach_target_resolution_meta(
@@ -336,7 +328,7 @@ async def execute_send_action(
         resolved_target_id, channel_type, target_session = _resolve_send_target(channel_id, target_id)
         if session_id and target_session and session_id != target_session:
             raise ValueError("目标子会话与 session_id 不一致")
-        session_id = target_session or session_id or inherit_current_session(channel_id, resolved_target_id)
+        session_id = target_session or session_id or inherit_current_session(channel_id, resolved_target_id, channel_type)
         scope_type, scope_id = _resolve_conversation_scope(
             channel_id, resolved_target_id, channel_type, session_id,
         )
@@ -380,7 +372,7 @@ async def execute_send_action(
             if record_content or media is not None:
                 saved = await _record_sent_reply(
                     resolved_target_id, record_content or (media.caption or "[媒体]" if media else ""), channel_type,
-                    session_id=session_id, adapter_key=channel_id,
+                    session_id=session_id, adapter_key=channel_id, resolved_scope=(scope_type, scope_id),
                     **({"media": media} if media is not None else {}),
                 )
                 if media is not None or not saved:
@@ -469,11 +461,36 @@ async def send_message(
 
     Args:
         channel_id: 频道标识（通过 list_channels 获取）
-        target_id: 目标会话 ID（用户 uid 或群组 group_id，来自消息标签）
+        target_id: 目标会话，优先沿用完整 scope，裸 ID 同号时可指定 user: 或 group:
         content: 消息文本内容（支持 [at_uid:xxx] 格式 @ 提及用户）
         reply_to_message_id: 可选，指定回复引用的消息 ID（为空则普通发送）
     """
     return await send_text_to_channel(channel_id, target_id, content, reply_to_message_id)
+
+
+async def _submit_text(
+    channel: Any, target_id: str, channel_type: str, session: str, content: str, reply_to: str = "",
+) -> Any:
+    if not content:
+        return tool_error("content 参数不能为空，请提供要发送的消息内容", cause=ErrorCause.PARAM)
+    kwargs = {"channel_type": channel_type}
+    if reply_to:
+        kwargs["reply_to"] = reply_to
+    if session:
+        kwargs["session_id"] = session
+    return await channel.send_text(target_id, content, **kwargs)
+
+
+async def send_test_text(channel_id: str, target_id: str, text: str) -> dict[str, Any]:
+    """管理页测试共用生产寻址与回执解析，不登记为 Anelf 的对话或触发语音。"""
+    channel, error = _validate_channel(channel_id)
+    if error:
+        return json.loads(error)
+    address, kind, session = _resolve_send_target(channel_id, target_id)
+    raw = await _submit_text(channel, address, kind, session, strip_message_meta_tags(text).strip())
+    parsed, _ = _check_send_result(raw, channel_id, target_id)
+    parsed.update(resolved_target_id=address, resolved_channel_type=kind, session_id=session)
+    return parsed
 
 
 async def send_text_to_channel(
@@ -486,15 +503,7 @@ async def send_text_to_channel(
     content = strip_message_meta_tags(content or "").strip()
 
     async def _invoke(ch: Any, resolved_target_id: str, channel_type: str, session: str) -> Any:
-        if not content:
-            return tool_error("content 参数不能为空，请提供要发送的消息内容", cause=ErrorCause.PARAM)
-        log(f"调用 {channel_id}.send_text({resolved_target_id}, {channel_type}, {content[:50]}...)", "DEBUG", tag="通道")
-        kwargs: dict[str, Any] = {"channel_type": channel_type}
-        if reply_to_message_id:
-            kwargs["reply_to"] = reply_to_message_id
-        if session:
-            kwargs["session_id"] = session
-        return await ch.send_text(resolved_target_id, content, **kwargs)
+        return await _submit_text(ch, resolved_target_id, channel_type, session, content, reply_to_message_id)
 
     def _enrich(parsed: dict, _: bool) -> None:
         parsed["content"] = content[:200]

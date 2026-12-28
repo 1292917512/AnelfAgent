@@ -268,7 +268,7 @@ class TestRecordContent:
         """record_content 非空时发送成功统一固化对话历史。"""
         recorded: list[tuple] = []
 
-        async def _record(target_id, content, channel_type, session_id="", adapter_key=""):
+        async def _record(target_id, content, channel_type, session_id="", adapter_key="", **kwargs):
             recorded.append((target_id, content, channel_type, adapter_key))
 
         monkeypatch.setattr(output_tools, "_record_sent_reply", _record)
@@ -459,7 +459,7 @@ class TestSessionInheritance:
     async def test_send_action_inherits_session_to_persistence(self, monkeypatch):
         recorded: dict = {}
 
-        async def _record(_tid, _content, _ct, session_id: str = "", adapter_key: str = ""):
+        async def _record(_tid, _content, _ct, session_id: str = "", **kwargs):
             recorded["session_id"] = session_id
 
         monkeypatch.setattr(output_tools, "_record_sent_reply", _record)
@@ -474,7 +474,7 @@ class TestSessionInheritance:
     async def test_send_action_no_session_without_bound_scope(self, monkeypatch):
         recorded: dict = {}
 
-        async def _record(_tid, _content, _ct, session_id: str = "", adapter_key: str = ""):
+        async def _record(_tid, _content, _ct, session_id: str = "", **kwargs):
             recorded["session_id"] = session_id
 
         monkeypatch.setattr(output_tools, "_record_sent_reply", _record)

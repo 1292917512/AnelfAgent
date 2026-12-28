@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 from enum import Enum
 from typing import List, Optional, Union
+from urllib.parse import quote, unquote
 
 from pydantic import BaseModel, Field, PrivateAttr
 
@@ -193,6 +194,9 @@ def build_scope_id(adapter: str, base_id: str, session_suffix: str = "") -> str:
     adapter 为空时退化为 ``{base_id}{session_suffix}``（旧格式，兜底路径）。
     已解析的存储后缀按原样保留，给定原始会话编号时用 build_session_scope_id。
     """
+    base_id = str(base_id)
+    if adapter and ("#" in base_id or base_id.startswith("~id:")):
+        base_id = "~id:" + quote(base_id, safe="")
     prefix = f"{adapter}:" if adapter else ""
     return f"{prefix}{base_id}{session_suffix}"
 
@@ -216,7 +220,15 @@ def parse_scope_id(raw_id: str) -> tuple[str, str, str]:
     """先分离子会话，避免将会话编号中的冒号误判为频道前缀。"""
     identity, _, session = raw_id.partition("#")
     adapter, sep, base = identity.partition(":")
-    return (adapter, base, session) if sep else ("", identity, session)
+    if not sep:
+        return "", identity, session
+    if base.startswith("~id:"):
+        base = unquote(base[4:])
+    elif not base and session:
+        # 以前未转义的原生频道名以井号起始。
+        name, _, session = session.partition("#")
+        base = "#" + name if name else ""
+    return adapter, base, session
 
 
 def parse_entity_scope(scope: str) -> tuple[str, str, str, str]:

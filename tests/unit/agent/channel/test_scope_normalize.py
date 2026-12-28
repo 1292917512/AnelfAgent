@@ -85,3 +85,44 @@ class TestNormalizeScopeId:
 
     def test_empty_untouched(self) -> None:
         assert _normalize_scope_id("") == ""
+
+
+@pytest.mark.parametrize("target", ["#room", "#room#1", "id#x", "~id:%23", "a%23", "话题👋#1"])
+def test_native_ids_round_trip_without_stealing_the_topic(target: str) -> None:
+    from agent.messages import build_entity_scope, parse_entity_scope
+
+    scope = build_entity_scope("group", "irc", target, "topic#4")
+    assert parse_entity_scope(scope) == ("group", "irc", target, "topic#4")
+    assert _resolve_send_target("irc", scope) == (target, "group", "topic#4")
+    assert parse_entity_scope("group_irc:#room") == ("group", "irc", "#room", "")
+
+
+async def test_test_send_uses_same_routing_as_live_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from agent.channel import manager, output_tools
+    from agent.channel.channel_types import ChannelStatus
+    from services import adapter
+
+    mgr = manager.ChannelManager()
+    channel = SimpleNamespace(status=ChannelStatus.RUNNING, send_text=AsyncMock(return_value={"success": True}))
+    mgr._channels["qq"] = channel
+    monkeypatch.setattr(manager, "get_channel_manager", lambda: mgr)
+    monkeypatch.setattr(adapter, "is_ready", lambda: True)
+    mgr._remember_route("qq", "123", True)
+    send = adapter.AdapterService.test_channel_send
+    result = await send("qq", "123", "hello")
+    assert result["resolved_channel_type"] == "group"
+    channel.send_text.assert_awaited_once_with("123", "hello", channel_type="group")
+    mgr._remember_route("qq", "123", False)
+    result = await send("qq", "123", "hello")
+    assert not result["success"] and "user:123" in result["error"]
+    assert channel.send_text.await_count == 1
+    monkeypatch.setattr(output_tools, "current_scope", lambda: "user_qq:123#topic")
+    assert _resolve_send_target("qq", "123") == ("123", "private", "")
+    assert _resolve_send_target("qq", "group:123") == ("123", "group", "")
+    assert output_tools.inherit_current_session("qq", "123", "group") == ""
+    assert output_tools.inherit_current_session("qq", "123", "private") == "topic"
+    result = await send("qq", "group_qq:123#task", "hi")
+    assert (result["session_id"], result["resolved_target_id"]) == ("task", "123")
+    channel.send_text.assert_awaited_with("123", "hi", channel_type="group", session_id="task")

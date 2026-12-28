@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from agent.channel.delivery import DeliveryStatus, confirmed_delivery_scope, delivery_tags, is_delivery_tool
 from agent.channel.output_tools import send_text_to_channel
+from agent.channel.reply_policy import get_reply_policy
 from agent.context.tool_pairing import latest_tool_results
 from agent.judgment.engine import get_judgment_engine, load_config
 from agent.judgment.evidence import auto_input_budget, conversation_evidence, evidence_json
@@ -34,6 +35,7 @@ from core.config import get_config_bool, get_config_float
 from core.log import log
 from core.sanitizer import sanitize_text
 from core.tags import etag_all, strip_message_meta_tags
+from core.tool_context import request_trace
 from core.tool_results import extract_error_text, parse_tool_result_json
 
 if TYPE_CHECKING:
@@ -160,15 +162,26 @@ async def deliver_reply(
             or not state.delivery.eligible or state.delivery.blocked or not content
             or not get_config_bool("send_interim_text" if interim else "send_final_text", not interim)):
         return None
+    _, adapter, _, session = parse_entity_scope(scope)
+    anchored = get_reply_policy(adapter).reply_to_origin
+    if anchored and interim:
+        return None
     assessment = await assess_reply(content, scope, messages)
     if ctx.abort_event is not None and ctx.abort_event.is_set():
         return None
     reason = assessment.reason
     if assessment.approved:
-        _, adapter, _, session = parse_entity_scope(scope)
+        options: dict[str, str] = {}
+        if anchored:
+            trace = request_trace()
+            origin = trace.get("message_id") if trace.get("scope") == scope else None
+            ids = getattr(getattr(ctx, "anything", None), "_reply_input_ids", ())
+            if not origin or len(ids) > 1:
+                return ReplyDelivery(scope, "failed", "缺少唯一来信，请核实后用 reply_to_message_id 指定原消息")
+            options["reply_to_message_id"] = origin
         try:
             result = await send_text_to_channel(
-                adapter, scope, content, session_id=session, delivery_mode="auto", interim=interim,
+                adapter, scope, content, session_id=session, delivery_mode="auto", interim=interim, **options,
             )
         except asyncio.CancelledError:
             state.partial_tool_abort = True

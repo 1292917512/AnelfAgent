@@ -78,6 +78,7 @@ function ChannelChecks({ selected }: { selected: AdapterInfo }) {
   });
   const health = healthRequest.data;
   const sendResult = sendRequest.data;
+  const uncertain = sendResult?.outcome === "unknown" || sendResult?.outcome === "pending";
   const capabilities = health?.capabilities ?? selected.capabilities ?? [];
 
   return (
@@ -179,15 +180,23 @@ function ChannelChecks({ selected }: { selected: AdapterInfo }) {
             </Button>
             {sendRequest.isError && <p role="alert" className="text-sm text-danger">{apiErrorMessage(sendRequest.error, t("common:requestFailed"))}</p>}
             {sendResult && (
-              <span className={cn(
-                "flex items-center gap-1.5 text-xs",
-                sendResult.success ? "text-ok" : "text-danger",
-              )}>
-                {sendResult.success ? <CheckCircle size={14} /> : <XCircle size={14} />}
-                {sendResult.success
-                  ? `${t("test.sendSuccess")}${sendResult.message_id ? ` · ${t("test.messageId")}: ${sendResult.message_id}` : ""}`
-                  : `${t("test.sendFailed")}: ${sendResult.error ?? ""}`}
-              </span>
+              <div role="status" className="min-w-0 space-y-1 break-words text-xs">
+                <div className={cn("flex items-center gap-1.5",
+                  sendResult.success ? "text-ok" : uncertain ? "text-warn" : "text-danger",
+                )}>
+                  {sendResult.success ? <CheckCircle size={14} /> : <XCircle size={14} />}
+                  {sendResult.success ? t("test.sendSuccess") : uncertain ? t("test.sendUnconfirmed") : t("test.sendFailed")}
+                  {sendResult.message_id && ` · ${t("test.messageId")} ${sendResult.message_id}`}
+                </div>
+                {sendResult.resolved_target_id && (
+                  <p className="text-muted">
+                    {sendResult.resolved_channel_type === "group" ? t("test.group") : t("test.private")}
+                    {" "}{sendResult.resolved_target_id}
+                    {sendResult.session_id && ` · ${t("test.topic")} ${sendResult.session_id}`}
+                  </p>
+                )}
+                {(sendResult.warning || sendResult.error) && <p>{sendResult.warning || sendResult.error}</p>}
+              </div>
             )}
           </div>
         </div>

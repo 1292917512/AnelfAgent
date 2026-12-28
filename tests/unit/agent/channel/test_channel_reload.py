@@ -128,8 +128,7 @@ async def test_reload_refreshes_private_dependencies_tools_and_config_without_re
     root, manager, watcher = runtime
     previous = manager.get("reload_demo")
     other = manager.get("reload_other")
-    manager._channel_map["reload_demo:room"] = "reload_demo"
-    manager._group_targets.add("reload_demo:room")
+    manager._remember_route("reload_demo", "room", True)
     set_channel_tool_state("reload_demo", "delete_message", False)
     set_channel_tool_state("reload_demo", "reload_demo_inspect_version", False)
     old_task = watcher._watchers[str(root / "reload_demo" / "channel_config.json")]
@@ -144,8 +143,7 @@ async def test_reload_refreshes_private_dependencies_tools_and_config_without_re
     assert current is not previous and manager.get("reload_other") is other
     assert current.status == ChannelStatus.RUNNING and previous.status == ChannelStatus.STOPPED
     assert current.config.label == "persisted"
-    assert manager._channel_map["reload_demo:room"] == "reload_demo"
-    assert "reload_demo:room" in manager._group_targets
+    assert manager.resolve_channel_type("reload_demo", "room") == "group"
     assert watcher._watchers[str(root / "reload_demo" / "channel_config.json")] is old_task
     assert len(ConfigManager._listeners["reload_demo_"]) == 1
     assert not next(tool for tool in get_channel_tool_info("reload_demo") if tool["name"] == "delete_message")["enabled"]

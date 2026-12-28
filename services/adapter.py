@@ -195,25 +195,16 @@ class AdapterService:
         Returns:
             包含 success/message_id 或 error 的结果字典。
         """
-        import json
+        from agent.channel.output_tools import send_test_text
 
         if not is_ready():
             return {"ready": False, "success": False, "error": "runtime not ready"}
-        from agent.channel import get_channel_manager
-        channel = get_channel_manager().get(key)
-        if channel is None:
-            return {"ready": True, "success": False, "error": "channel not registered"}
-        if channel.status.value != "running":
-            return {"ready": True, "success": False, "error": "channel not running"}
 
         try:
-            raw = await asyncio.wait_for(channel.send_text(chat_id, text), timeout=15)
-            data = json.loads(raw)
+            data = await asyncio.wait_for(send_test_text(key, chat_id, text), timeout=15)
             return {"ready": True, **data}
         except asyncio.TimeoutError:
-            return {"ready": True, "success": False, "error": "send timeout after 15s"}
-        except (json.JSONDecodeError, TypeError) as exc:
-            return {"ready": True, "success": False, "error": f"invalid channel response: {exc}"}
+            return {"ready": True, "success": False, "outcome": "unknown", "error": "send timeout after 15s"}
         except Exception as exc:
             return {"ready": True, "success": False, "error": str(exc)}
 

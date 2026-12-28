@@ -43,6 +43,11 @@ export interface ChannelTestSendResult {
   ready: boolean;
   success: boolean;
   chat_id?: string;
+  resolved_target_id?: string;
+  resolved_channel_type?: "private" | "group";
+  session_id?: string;
+  outcome?: string;
+  warning?: string;
   message_id?: string | null;
   error?: string;
 }

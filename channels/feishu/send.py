@@ -511,6 +511,7 @@ def _serialize_history_message(item: Any) -> Dict[str, Any]:
         time_str = time.strftime("%m-%d %H:%M", time.localtime(int(create_time) / 1000))
     return {
         "message_id": getattr(item, "message_id", "") or "",
+        **{key: getattr(item, key) for key in ("chat_id", "thread_id") if getattr(item, key, None)},
         "sender_open_id": getattr(sender_id, "open_id", "") or "",
         "msg_type": msg_type,
         "time": time_str,

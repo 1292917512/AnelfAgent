@@ -27,6 +27,7 @@ from bs4 import BeautifulSoup
 from agent.channel.base import ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
 from agent.channel.media import MAX_DOWNLOAD_SIZE, get_upload_dir
+from agent.channel.reply_policy import ReplyPolicy
 from agent.channel.schemas import ChannelUser, MessageSegment, SendRequest, SendResponse
 from agent.channel.utils.media import MAX_OUTBOUND_FILE_BYTES, safe_filename
 from channels._shared.incoming import incoming, media_kind
@@ -45,6 +46,7 @@ def mail_address(value: str) -> str:
 
 
 class EmailChannel(ReceivingChannel[EmailConfig]):
+    reply_policy = ReplyPolicy(reply_to_origin=True)
     channel_id, display_name, display_order = "email", "Email", 33
     capabilities = {Cap.SEND_TEXT, Cap.SEND_PHOTO, Cap.SEND_AUDIO, Cap.SEND_VIDEO, Cap.SEND_FILE, Cap.REPLY_TO}
     metadata = ChannelMetadata(

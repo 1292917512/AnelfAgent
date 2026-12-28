@@ -605,3 +605,21 @@ async def test_interrupt_during_send_retains_unknown_receipt(anything, sender, e
     assert any("可能已经送达" in call.args[1]
                for call in mind.conversation_data.append_context.await_args_list)
     assert sender.await_count == 1
+
+
+@pytest.mark.parametrize("same_scope,inputs", [(True, {1}), (False, {1}), (True, {1, 2})])
+async def test_reply_to_origin_needs_a_unique_message(monkeypatch, sender, anything, same_scope, inputs):
+    from agent.channel.reply_policy import ReplyPolicy
+    from core.tool_context import tool_request
+
+    monkeypatch.setattr("agent.mind.execution.reply_delivery.get_reply_policy",
+                        lambda _: ReplyPolicy(reply_to_origin=True))
+    anything._reply_input_ids = frozenset(inputs)
+    scope = "user_a2a:one"
+    with tool_request(scope if same_scope else "user_a2a:two", message_id="origin"):
+        await _run([text_result("已经核对。")], anything, scope=scope)
+    if same_scope and len(inputs) == 1:
+        sender.assert_awaited_once()
+        assert sender.await_args.kwargs["reply_to_message_id"] == "origin"
+    else:
+        sender.assert_not_awaited()

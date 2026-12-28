@@ -64,7 +64,7 @@ def test_legacy_route_must_be_unique_and_group_cache_is_bounded() -> None:
     assert manager._resolve_channel(SimpleNamespace(adapter_key="missing", group_id="same")) is None
     assert manager._resolve_channel(SimpleNamespace(adapter_key="two", group_id="same")) is b
     manager._remember_route("two", "new", True)
-    assert "one:same" not in manager._group_targets
+    assert manager.resolve_channel_type("one", "same") == "private"
 
 
 class DummyChannel(BaseChannel[DummyConfig]):
