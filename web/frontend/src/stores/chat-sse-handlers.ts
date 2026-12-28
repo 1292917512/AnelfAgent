@@ -139,7 +139,7 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
       const cid = typeof data.cid === "string" && data.cid ? data.cid : nextCid();
       const incoming = role === "assistant" && chatId !== ctx.getActiveChatId();
       updateBucket(chatId, (bucket) => {
-        if (data.cid && bucket.messages.some((message) => message.cid === cid)) return {};
+        if (data.cid && bucket.messages.some((message) => message.role === role && message.cid === cid)) return {};
         const message: ChatMessage = { role, content: data.content, cid, ts: Date.now() / 1000 };
         if (role === "user") message.voice = "transcript";
         return { messages: [...bucket.messages, message], unread: bucket.unread + Number(incoming) };
@@ -178,7 +178,7 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
       const chatId = routeChatId(data);
       const isBackground = chatId !== ctx.getActiveChatId();
       updateBucket(chatId, (b) => {
-        if (data.cid && b.messages.some((message) => message.cid === data.cid)) return {};
+        if (data.cid && b.messages.some((message) => message.role === "assistant" && message.cid === data.cid)) return {};
         const msg: ChatMessage = {
           role: "assistant",
           content: data.caption || "",

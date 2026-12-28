@@ -1,4 +1,9 @@
-"""WebUI 频道 — 接收 Agent 回复并通过 SSE 推送给前端（支持多模态）。"""
+"""WebUI 频道通过实时枢纽投递文本与媒体。
+
+模型通过发送回执看到真实的消息 ID，历史正文不附加标识。
+Token 仅在显式调用发送工具时增加一个 ID，不改变普通对话长度。
+缓存不受影响，展示层通过索引对齐实时帧与持久化记录。
+"""
 
 from __future__ import annotations
 
@@ -19,6 +24,7 @@ from agent.channel.schemas import (
     SendRequest,
     SendResponse,
 )
+from agent.messages import parse_scope_id
 from agent.messages.media import MediaMessage
 from core.tags import strip_functional_tags, strip_message_meta_tags
 from core.tool_errors import error_from_exception
@@ -80,6 +86,7 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
             event_bus,
         )
         from core.stream_events import EVENT_CONTEXT_USAGE
+        event_bus.off_by_owner("channel:webui")
         event_bus.on(EVENT_AFTER_REPLY, self._on_after_reply, owner="channel:webui")
         event_bus.on(EVENT_CONTEXT_USAGE, self._on_context_usage, owner="channel:webui")
         # Web 会话的计划与子代理事件供任务面板使用。
@@ -142,10 +149,7 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
         session = str(kwargs.get("session_id") or "")
         if session:
             return session
-        target = str(target or "")
-        if "#" in target:
-            return target.split("#", 1)[1]
-        return ""
+        return parse_scope_id(str(target or ""))[2]
 
     @staticmethod
     def _has_online_clients() -> bool:
@@ -169,7 +173,7 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
     async def send_text(self, chat_id: str, text: str, **kwargs: Any) -> str:
         text = _clean_outbound(text)
         if not text:
-            return json.dumps({"success": True}, ensure_ascii=False)
+            return json.dumps({"success": False, "error": "清洗后没有可展示的文本"}, ensure_ascii=False)
         offline = self._offline_error()
         if offline is not None:
             return offline
@@ -182,7 +186,7 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
         })
         if not delivered:
             return json.dumps({"success": False, "error": "没有 WebUI 订阅者接收此回复"}, ensure_ascii=False)
-        return json.dumps({"success": True, "_voice_cid": cid}, ensure_ascii=False)
+        return json.dumps({"success": True, "message_id": cid, "_voice_cid": cid}, ensure_ascii=False)
 
     async def send_photo(self, chat_id: str, photo: str, caption: str = "", **kwargs: Any) -> str:
         return await self._send_media(chat_id, photo, "image", caption, **kwargs)
@@ -217,7 +221,7 @@ class WebUIChannel(BaseChannel[WebUIConfig]):
             })
             if not delivered:
                 return json.dumps({"success": False, "error": "没有 WebUI 订阅者接收此媒体"}, ensure_ascii=False)
-            return json.dumps({"success": True, "media": media}, ensure_ascii=False)
+            return json.dumps({"success": True, "message_id": media["cid"], "media": media}, ensure_ascii=False)
         except Exception as exc:
             result = json.loads(error_from_exception(exc, action="发送媒体"))
             return json.dumps({**result, "success": False}, ensure_ascii=False)

@@ -16,13 +16,16 @@ from httpx import ASGITransport, AsyncClient
 
 from agent.channel import output_tools
 from agent.channel.channel_types import ChannelStatus
+from agent.messages import build_entity_scope
 from agent.storage.data_center import ConversationData
 from agent.storage.sqlite_backend import SqliteBackend
 from agent.storage.storage_router import StorageRouter
 from channels.webui.adapter import WebUIChannel
 from core import realtime_hub
 from core.conversation_scope import bind_scope, reset_scope
+from core.event_bus import EVENT_AFTER_REPLY, event_bus
 from core.path import ConfigPaths
+from core.tags import tag_label
 from services import chat as chat_service
 from web.routers import chat
 
@@ -66,7 +69,7 @@ async def media_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # 明确安装与生产相同的事件桥；测试间事件总线会清空监听器。
     chat._setup_chat_broadcast_bridge()
     subscriber = realtime_hub.subscribe(client_kind="web")
-    token = bind_scope("user_webui:web_user#media-test")
+    token = bind_scope(build_entity_scope("user", "webui", "web_user", "media-test"))
     app = FastAPI()
     app.include_router(chat.router, prefix="/api")
     try:
@@ -161,3 +164,41 @@ async def test_existing_conversation_database_migrates_without_changing_history(
         assert await migrated.fetch_conversation_with_id(scope_type="user", scope_id="webui:web_user") == expected
     finally:
         await migrated.close()
+
+
+async def test_equal_text_has_the_same_identity_in_two_windows_and_after_reopening(media_runtime) -> None:
+    client, db, channel, subscriber = media_runtime
+    chat._setup_chat_broadcast_bridge()
+    await channel.start()
+    await channel.start()
+    second = realtime_hub.subscribe(client_kind="web")
+    ids: list[str] = []
+    try:
+        for session in ("media-test", "other", "media-test"):
+            result = json.loads(await output_tools.send_text_to_channel("webui", "web_user", "好", session_id=session))
+            assert result["success"]
+            frame = subscriber.queue.get_nowait()
+            assert frame == second.queue.get_nowait() and frame["chat_id"] == session
+            assert frame["cid"] == result["message_id"]
+            ids.append(frame["cid"])
+        assert len(set(ids)) == 3
+        assert not json.loads(await channel.send_text("web_user", tag_label("message_id", "empty")))["success"]
+        scope = build_entity_scope("user", "webui", "web_user", "media-test")
+        await event_bus.emit(EVENT_AFTER_REPLY, {"scope": scope, "message_id": "question"})
+        for sub in (subscriber, second):
+            assert sub.queue.get_nowait()["event"] == "turn_end" and sub.queue.empty()
+        await db.close()
+        page = (await client.get("/api/chat/history", params={"chat_id": "media-test"})).json()
+        assert [(msg["cid"], msg["content"]) for msg in page] == [(ids[0], "好"), (ids[2], "好")]
+        delta = await client.get("/api/chat/history", params={"chat_id": "media-test", "after_id": page[0]["id"]})
+        assert delta.json() == page[1:]
+        other = await client.get("/api/chat/history", params={"chat_id": "other"})
+        assert [msg["cid"] for msg in other.json()] == [ids[1]]
+        rows = await db.fetch_conversation(
+            scope_type="user", scope_id=chat_service.normalize_web_scope_id("web_user", "media-test"), limit=10,
+        )
+        assert len(rows) == 2
+        assert all(row["content"] == "好" and "cid" not in row for row in rows)
+    finally:
+        realtime_hub.unsubscribe(second)
+        await channel.stop()

@@ -60,25 +60,22 @@ def broadcast_chat_event(event: Dict[str, Any]) -> None:
 
 
 def _setup_chat_broadcast_bridge() -> None:
-    """订阅聊天广播事件并桥接到 SSE 流（WebUI 频道经此事件推帧，不反向依赖 web 层）。"""
-    from core.event_bus import EVENT_CHAT_BROADCAST, event_bus
+    """将聊天帧和界面命令转给实时订阅者，重复装配也只保留这一组桥接。"""
+    from core.event_bus import EVENT_CHAT_BROADCAST, EVENT_UI_COMMAND, event_bus
 
-    @event_bus.on(EVENT_CHAT_BROADCAST, owner="webui")
+    owner = "webui:chat"
+    event_bus.off_by_owner(owner)
+
+    @event_bus.on(EVENT_CHAT_BROADCAST, owner=owner)
     async def _forward_chat_broadcast(payload: Dict[str, Any]) -> None:
         broadcast_chat_event(payload)
 
-
-def _setup_ui_command_bridge() -> None:
-    """订阅界面命令事件并桥接到聊天 SSE 流。"""
-    from core.event_bus import EVENT_UI_COMMAND, event_bus
-
-    @event_bus.on(EVENT_UI_COMMAND, owner="webui")
+    @event_bus.on(EVENT_UI_COMMAND, owner=owner)
     async def _forward_ui_command(payload: Dict[str, Any]) -> None:
         broadcast_chat_event({"event": "ui_command", **payload})
 
 
 _setup_chat_broadcast_bridge()
-_setup_ui_command_bridge()
 
 
 class UiAnswerRequest(BaseModel):

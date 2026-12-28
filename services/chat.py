@@ -49,7 +49,9 @@ def clean_message_for_display(msg: Dict[str, Any]) -> Dict[str, Any]:
     from core.tags import etag_all, strip_functional_tags, strip_message_meta_tags
 
     content = str(msg.get("content", ""))
-    client_id = next((value for key, value in etag_all(content.split("\n", 1)[0]) if key == "message_id"), "") if msg.get("role") == "user" else ""
+    client_id = msg.get("message_id")
+    if not client_id and msg.get("role") == "user":
+        client_id = next((value for key, value in etag_all(content.split("\n", 1)[0]) if key == "message_id"), "")
     # 工作区上下文注入块剥离（注入文本不在历史里重复刷屏，只留用户原文）
     from services.workspace_context import strip_workspace_context
     content = strip_workspace_context(content)
@@ -161,6 +163,7 @@ class ChatService:
             return []
         return await rt.data_center.sqlite.fetch_conversation_with_id(
             scope_type="user", scope_id=scope_id, limit=limit, before_id=before_id, after_id=after_id,
+            include_message_id=parse_scope_id(scope_id)[0] == "webui",
         )
 
     async def list_chats(self, user_id: str) -> List[Dict[str, Any]]:

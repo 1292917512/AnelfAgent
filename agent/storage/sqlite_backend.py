@@ -1502,6 +1502,7 @@ class SqliteBackend:
         for_memory: bool = False,
         visible_only: bool = False,
         row_id: int = 0,
+        include_message_id: bool = False,
     ) -> list[dict]:
         """获取会话记录（含 row id，用于定向删除与翻页/增量拉取）。
 
@@ -1510,6 +1511,7 @@ class SqliteBackend:
         （自动捕获等按游标逐批消费场景，不会因窗口截断漏消息）。
         ts_from_ns / ts_to_ns：可选时间范围过滤（含边界），与游标可叠加。
         before_ts_ns 与 before_id 构成时间顺序游标，适用于补录及同时间戳的历史。
+        include_message_id 仅在一行对应唯一原生 ID 时附带，供展示端与实时消息对齐。
         """
         db = await self._get_db()
         where = ["scope_type=?", "scope_id=?"]
@@ -1527,6 +1529,9 @@ class SqliteBackend:
                 fields += f", ({PENDING_RECEIPT})"
         elif not visible_only:
             fields += f", {CANCELLED}"
+        if include_message_id:
+            fields += (", (SELECT MIN(i.message_id) FROM conversation_message_ids i "
+                       "WHERE i.row_id=m.id HAVING COUNT(*)=1)")
 
         def result_row(row: aiosqlite.Row) -> dict[str, Any]:
             result = {"id": row[0], "role": row[1], "content": row[2], "ts_ns": row[3]}
@@ -1536,6 +1541,8 @@ class SqliteBackend:
                 result["work_receipt"] = True
             elif not for_memory and not visible_only and row[5]:
                 result["cancelled"] = True
+            if include_message_id and row[-1]:
+                result["message_id"] = row[-1]
             return result
 
         if keyword:

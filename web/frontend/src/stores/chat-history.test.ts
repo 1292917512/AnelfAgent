@@ -227,3 +227,23 @@ it("keeps the server cancellation when a lost send is reconciled by client id", 
   await makeHistory().load();
   expect(buckets.A?.messages).toEqual([expect.objectContaining({ id: 11, delivery: "cancelled" })]);
 });
+
+
+it("keeps identical replies distinct when a missed reply arrives before its live twin", async () => {
+  buckets.A = { ...emptyBucket(), messages: [
+    { role: "assistant", content: "好", cid: "live", voice: "spoken", ts: 3 },
+    { role: "user", content: "好", cid: "earlier", ts: 4 },
+  ] };
+  const history = makeHistory();
+  vi.mocked(chatApi.history).mockResolvedValue(response([
+    { role: "assistant", content: "好", cid: "earlier", id: 11, ts: 1 },
+    { role: "assistant", content: "好", cid: "live", id: 12, ts: 2 },
+  ]));
+  await history.load();
+  await history.refresh();
+  expect(buckets.A?.messages.map(({ id, cid, role, voice }) => [id, cid, role, voice])).toEqual([
+    [11, "earlier", "assistant", undefined],
+    [12, "live", "assistant", "spoken"],
+    [undefined, "earlier", "user", undefined],
+  ]);
+});

@@ -15,13 +15,13 @@ interface HistoryContext {
 
 function mergeHistory(local: ChatMessage[], incoming: ChatHistoryMessage[]): ChatMessage[] {
   const byId = new Map(local.filter((message) => message.id != null).map((message) => [message.id, message]));
-  const byClient = new Map(local.filter((message) => message.cid).map((message) => [message.cid, message]));
+  const byClient = new Map(local.filter((message) => message.cid).map((message) => [`${message.role}:${message.cid}`, message]));
   const matched = new Set<ChatMessage>();
-  const pendingText = local.filter((message) => message.id == null && !message.media_type && !message.extension);
+  const pendingText = local.filter((message) => message.id == null && !message.cid && !message.media_type && !message.extension);
   const messages: ChatMessage[] = incoming.map((message) => {
-    const existing = (message.id != null ? byId.get(message.id) : undefined) ?? (message.cid ? byClient.get(message.cid) : undefined)
-      ?? pendingText.find((candidate) => !matched.has(candidate) && candidate.role === message.role && candidate.content === message.content
-        && (!candidate.cid || candidate.role !== "user"));
+    const existing = (message.id != null ? byId.get(message.id) : undefined) ?? (message.cid
+      ? byClient.get(`${message.role}:${message.cid}`)
+      : pendingText.find((candidate) => !matched.has(candidate) && candidate.role === message.role && candidate.content === message.content));
     if (!existing) return message;
     matched.add(existing);
     const merged: ChatMessage = { ...existing, ...message, content: existing.content };

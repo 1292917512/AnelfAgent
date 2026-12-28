@@ -30,6 +30,15 @@ it("attributes late speech to the original reply and reconciles replayed transcr
     emit("reply", "original", "one");
     emit("reply", "original", "two");
     emit("reply", "other", "three");
+    buckets.set("inactive", { ...emptyBucket(), messages: [
+      { id: 1, cid: "one", role: "assistant", content: "相同正文" },
+      { id: 2, cid: "two", role: "user", content: "相同正文" },
+    ] });
+    emit("reply", "inactive", "one");
+    emit("reply", "inactive", "two");
+    emit("reply", "inactive", "two");
+    expect(buckets.get("inactive")?.messages.map(({ role }) => role)).toEqual(["assistant", "user", "assistant"]);
+    expect(buckets.get("inactive")?.unread).toBe(1);
     emit("voice_spoken", "original", "one");
     emit("voice_spoken", "original", "missing");
     emit("voice_spoken", "original", "");
