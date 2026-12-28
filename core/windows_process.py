@@ -6,6 +6,11 @@ import ctypes
 import sys
 from ctypes import wintypes
 
+import psutil
+
+# 创建子进程时暂停初始线程，进程组绑定成功后再放行。
+CREATE_SUSPENDED = 0x00000004
+
 
 class _Limits(ctypes.Structure):
     _fields_ = [("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong),
@@ -24,7 +29,7 @@ if sys.platform == "win32":
     class WindowsProcessJob:
         """将待执行工作进程纳入不可脱离的进程组，归属建立失败时拒绝继续执行。"""
 
-        def __init__(self, pid: int) -> None:
+        def __init__(self, pid: int, *, resume: bool = False) -> None:
             self._api = ctypes.WinDLL("kernel32", use_last_error=True)
             api = self._api
             api.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
@@ -49,6 +54,8 @@ if sys.platform == "win32":
                 process = api.OpenProcess(0x0101, False, pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
                 if not process or not api.AssignProcessToJobObject(self._handle, process):
                     raise ctypes.WinError(ctypes.get_last_error())
+                if resume:
+                    psutil.Process(pid).resume()
             except BaseException:
                 self.close()
                 raise
@@ -65,7 +72,7 @@ else:
     class WindowsProcessJob:
         """非 Windows 平台不提供 Job Object；调用方使用原生进程组。"""
 
-        def __init__(self, pid: int) -> None:
+        def __init__(self, pid: int, *, resume: bool = False) -> None:
             raise OSError("Windows Job Object 仅可在 Windows 上创建")
 
         def close(self) -> None:

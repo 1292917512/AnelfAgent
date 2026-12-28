@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from core.async_helper import finish_owned
-from core.windows_process import WindowsProcessJob
+from core.windows_process import CREATE_SUSPENDED, WindowsProcessJob
 
 
 def isolation_options() -> dict[str, Any]:
@@ -59,44 +59,65 @@ def signal_process_group(pgid: int, sig: int) -> None:
             raise
 
 
+class ProcessGroup:
+    """独立进程组的关闭句柄。管道和退出确认由持有进程的调用方负责。"""
+
+    @staticmethod
+    def prepare(options: dict[str, Any]) -> None:
+        """启动和接管成对使用，工作负载运行前必须完成进程树归属。"""
+        isolation = isolation_options()
+        if "creationflags" in isolation:
+            isolation["creationflags"] |= options.get("creationflags", 0) | CREATE_SUSPENDED
+        options.update(isolation)
+
+    def __init__(self, pid: int) -> None:
+        self._pid = pid
+        self._job = WindowsProcessJob(pid, resume=True) if os.name == "nt" else None
+        self._closed = False
+
+    def close(self) -> None:
+        """即使组长已退出，也回收其余成员。关闭成功后不再对旧组号发信号。"""
+        if self._closed:
+            return
+        if self._job is not None:
+            self._job.close()
+        elif sys.platform != "win32":
+            try:
+                signal_process_group(self._pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self._closed = True
+
+
 class OwnedProcess:
     """非交互子进程的唯一所有者。前后台共用，等待线程和取消线程可同时收尾。"""
 
     def __init__(self, command: str | list[str], **kwargs: Any) -> None:
         self._lock = threading.Lock()
         self._closed = False
-        self._job: WindowsProcessJob | None = None
+        ProcessGroup.prepare(kwargs)
         self.proc: subprocess.Popen[bytes] = subprocess.Popen(
-            command, shell=isinstance(command, str), stdin=subprocess.DEVNULL,
-            **isolation_options(), **kwargs,
+            command, shell=isinstance(command, str), stdin=subprocess.DEVNULL, **kwargs,
         )
-        if os.name == "nt" and self.proc.poll() is None:
-            try:
-                self._job = WindowsProcessJob(self.proc.pid)
-            except OSError:
-                # 极短的命令可能在 Job 绑定前已经退出。
-                if self.proc.poll() is None:
-                    self.proc.kill()
-                    self.proc.wait()
-                    raise
+        try:
+            self._group = ProcessGroup(self.proc.pid)
+        except Exception:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.wait()
+            raise
 
     def close(self) -> None:
         """关闭已拥有的完整进程组，包括父 Shell 先于子进程退出的情况。"""
         with self._lock:
             if self._closed:
                 return
-            if self._job is not None:
-                self._job.close()
-            elif sys.platform != "win32":
-                try:
-                    signal_process_group(self.proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            self._group.close()
             self.proc.wait(timeout=5)
             self._closed = True
 
 
-async def terminate_process_tree(proc: asyncio.subprocess.Process, job: WindowsProcessJob | None = None) -> None:
+async def terminate_process_tree(proc: asyncio.subprocess.Process, job: WindowsProcessJob | ProcessGroup | None = None) -> None:
     """回收由独立进程组创建的子进程，等待退出后再释放流和产物。"""
     try:
         if job is not None:
@@ -127,35 +148,45 @@ async def terminate_process_tree(proc: asyncio.subprocess.Process, job: WindowsP
     await asyncio.gather(proc.wait(), discard(proc.stdout), discard(proc.stderr))
 
 
-@asynccontextmanager
-async def managed_process(*command: str, shell: bool = False, **kwargs: Any) -> AsyncIterator[asyncio.subprocess.Process]:
-    """独立进程组与隐藏窗口；创建、运行或读取被取消时均完成资源回收。"""
-    for option, value in isolation_options().items():
-        kwargs[option] = kwargs.get(option, 0) | value if option == "creationflags" else value
+async def spawn_owned_process(
+    *command: str, shell: bool = False, **kwargs: Any,
+) -> tuple[asyncio.subprocess.Process, ProcessGroup]:
+    """创建独立进程树并保护启动期取消。自管管道的调用方接管进程与组句柄的回收。"""
+    ProcessGroup.prepare(kwargs)
     if shell and len(command) != 1:
         raise ValueError("Shell 执行需要一条完整命令")
 
-    async def create() -> tuple[asyncio.subprocess.Process, WindowsProcessJob | None]:
+    async def create() -> tuple[asyncio.subprocess.Process, ProcessGroup]:
         proc = (await asyncio.create_subprocess_shell(command[0], **kwargs) if shell
                 else await asyncio.create_subprocess_exec(*command, **kwargs))
         try:
-            job = WindowsProcessJob(proc.pid) if os.name == "nt" and proc.returncode is None else None
-        except OSError:
-            await terminate_process_tree(proc)
+            return proc, ProcessGroup(proc.pid)
+        except Exception:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await proc.wait()
             raise
-        return proc, job
 
     creation = asyncio.create_task(create())
     try:
-        proc, job = await asyncio.shield(creation)
+        return await asyncio.shield(creation)
     except asyncio.CancelledError:
         async def reclaim_creation() -> None:
-            child, child_job = await creation
-            await terminate_process_tree(child, child_job)
+            child, child_group = await creation
+            await terminate_process_tree(child, child_group)
 
         await finish_owned(asyncio.create_task(reclaim_creation()))
         raise
+
+
+@asynccontextmanager
+async def managed_process(*command: str, shell: bool = False, **kwargs: Any) -> AsyncIterator[asyncio.subprocess.Process]:
+    """独立进程组与隐藏窗口；创建、运行或读取被取消时均完成资源回收。"""
+    proc, group = await spawn_owned_process(*command, shell=shell, **kwargs)
     try:
         yield proc
     finally:
-        await finish_owned(asyncio.create_task(terminate_process_tree(proc, job)))
+        await finish_owned(asyncio.create_task(terminate_process_tree(proc, group)))

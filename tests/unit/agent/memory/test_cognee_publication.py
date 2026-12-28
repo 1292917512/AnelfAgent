@@ -12,13 +12,15 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing, nullcontext
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import psutil
 import pytest
 
 from agent.memory.cognee.checkpoints import IndexCheckpoints
@@ -214,10 +216,7 @@ def test_native_process_crash_restores_committed_graph(tmp_path):
 
 async def test_rpc_detects_real_process_exit_without_terminating_host():
     rpc = CogneeProcess()
-    rpc.process = await asyncio.create_subprocess_exec(sys.executable, "-c",
-        "import sys,os; sys.stdin.buffer.readline(); os._exit(138)",
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
-    rpc._reader = asyncio.create_task(rpc._read())
+    await rpc._launch(sys.executable, "-c", "import sys,os; sys.stdin.buffer.readline(); os._exit(138)")
     try:
         with pytest.raises(WorkerCrashed, match="138") as failure:
             await rpc.call("list_datasets", timeout=10)
@@ -226,40 +225,60 @@ async def test_rpc_detects_real_process_exit_without_terminating_host():
         await rpc.stop()
 
 
-async def test_rpc_reports_exit_while_helper_retains_stderr(tmp_path):
-    import psutil
-
-    pidfile = tmp_path / "helper.pid"
-    rpc = CogneeProcess()
-    rpc.process = await asyncio.create_subprocess_exec(
-        sys.executable, "-u", "-c",
-        "import subprocess,sys,os; from pathlib import Path; "
-        "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'], stdout=subprocess.DEVNULL); "
-        "ready=Path(sys.argv[1]); pending=ready.with_suffix('.tmp'); "
-        "pending.write_text(str(p.pid)); pending.replace(ready); sys.stdin.readline(); os._exit(138)", str(pidfile),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    rpc._reader = asyncio.create_task(rpc._read())
-    rpc._stderr_reader = asyncio.create_task(rpc._read_stderr())
+@asynccontextmanager
+async def _worker_helper(rpc: CogneeProcess, pidfile: Path) -> AsyncIterator[psutil.Process]:
+    """等辅助进程原子发布 PID 后核对退出，清理时沿用首次取得的进程身份。"""
+    helper = None
     try:
+        async with asyncio.timeout(10):
+            while True:
+                try:
+                    pid = int(pidfile.read_text())
+                    break
+                except (FileNotFoundError, PermissionError):
+                    await asyncio.sleep(0.02)
+        helper = psutil.Process(pid)
+        yield helper
+        assert rpc.process is None and rpc._reader.done() and rpc._stderr_reader.done()
+        _, alive = await asyncio.to_thread(psutil.wait_procs, [helper], timeout=1)
+        assert not alive or helper.status() == psutil.STATUS_ZOMBIE
+    finally:
+        if helper is not None:
+            try:
+                if helper.is_running():
+                    helper.kill()
+            except psutil.NoSuchProcess:
+                pass
+        await rpc.stop()
+
+
+async def test_rpc_reports_exit_while_helper_retains_stderr(tmp_path: Path) -> None:
+    pidfile = tmp_path / "helper.pid"
+    helper_code = """
+import os, sys, time
+from pathlib import Path
+ready = Path(sys.argv[1])
+pending = ready.with_suffix(".tmp")
+pending.write_text(str(os.getpid()))
+pending.replace(ready)
+time.sleep(60)
+"""
+    rpc = CogneeProcess()
+    await rpc._launch(
+        sys.executable, "-u", "-c",
+        "import subprocess,sys,os; "
+        "subprocess.Popen([sys.executable,'-c',*sys.argv[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL); "
+        "sys.stdin.readline(); os._exit(138)", helper_code, str(pidfile),
+    )
+    async with _worker_helper(rpc, pidfile) as helper:
         with pytest.raises(WorkerCrashed, match="138"):
             await rpc.call("list_datasets", timeout=10)
-        assert psutil.Process(int(pidfile.read_text())).is_running()
-    finally:
-        try:
-            if pidfile.exists():
-                try:
-                    psutil.Process(int(pidfile.read_text())).kill()
-                except psutil.NoSuchProcess:
-                    pass
-        finally:
-            await rpc.stop()
+        assert helper.is_running() and not rpc._stderr_reader.done()
+        await rpc.stop()
 
 
 @pytest.mark.parametrize("clean, cooperative", [(False, False), (True, False), (False, True), (True, True)])
 async def test_stop_reaps_helper_holding_diagnostic_pipe(tmp_path, clean, cooperative):
-    import psutil
-
     pidfile = tmp_path / "helper.pid"
     released = tmp_path / "released"
     helper_code = """
@@ -284,42 +303,18 @@ if line:
 os._exit(0)
 """
     rpc = CogneeProcess()
-    rpc.process = await asyncio.create_subprocess_exec(
+    await rpc._launch(
         sys.executable, "-u", "-c", script, helper_code, str(pidfile), str(released), "release" if cooperative else "linger",
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        start_new_session=sys.platform != "win32",
     )
-    rpc._owns_group = sys.platform != "win32"
     process = rpc.process
-    rpc._reader = asyncio.create_task(rpc._read())
-    rpc._stderr_reader = asyncio.create_task(rpc._read_stderr())
-    try:
-        async with asyncio.timeout(10):
-            while not pidfile.exists():
-                await asyncio.sleep(0.02)
-        helper = psutil.Process(int(pidfile.read_text()))
+    async with _worker_helper(rpc, pidfile):
         await asyncio.wait_for(rpc.stop(clean=clean), timeout=15)
-        assert rpc.process is None and process.returncode is not None
+        assert process.returncode is not None
         assert released.exists() is cooperative
-        assert not helper.is_running() or helper.status() == psutil.STATUS_ZOMBIE
-        assert rpc._reader.done() and rpc._stderr_reader.done()
-    finally:
-        try:
-            if pidfile.exists():
-                try:
-                    helper = psutil.Process(int(pidfile.read_text()))
-                    for child in [*helper.children(recursive=True), helper]:
-                        child.kill()
-                except psutil.NoSuchProcess:
-                    pass
-        finally:
-            await rpc.stop()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups are not available on Windows")
 async def test_stop_tolerates_recycled_process_group(tmp_path, monkeypatch):
-    import psutil
-
     pidfile = tmp_path / "helper.pid"
     script = (
         "import subprocess,sys,json,os; from pathlib import Path; "
@@ -330,40 +325,15 @@ async def test_stop_tolerates_recycled_process_group(tmp_path, monkeypatch):
         "print(json.dumps({'protocol':1,'id':m['id'],'result':None}),flush=True); os._exit(0)"
     )
     rpc = CogneeProcess()
-    rpc.process = await asyncio.create_subprocess_exec(
-        sys.executable, "-u", "-c", script, str(pidfile),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        start_new_session=sys.platform != "win32",
-    )
-    rpc._owns_group = sys.platform != "win32"
-    rpc._reader = asyncio.create_task(rpc._read())
-    rpc._stderr_reader = asyncio.create_task(rpc._read_stderr())
+    await rpc._launch(sys.executable, "-u", "-c", script, str(pidfile))
 
     def foreign_group(pgid, sig):
         raise PermissionError(1, "Operation not permitted")
 
-    monkeypatch.setattr(os, "killpg", foreign_group)
-    try:
-        async with asyncio.timeout(10):
-            while not pidfile.exists():
-                await asyncio.sleep(0.02)
-        helper = psutil.Process(int(pidfile.read_text()))
-        await asyncio.wait_for(rpc.stop(clean=True), timeout=15)
-        assert rpc.process is None
-        assert not helper.is_running() or helper.status() == psutil.STATUS_ZOMBIE
-        assert rpc._reader.done() and rpc._stderr_reader.done()
-    finally:
-        monkeypatch.undo()
-        try:
-            if pidfile.exists():
-                try:
-                    helper = psutil.Process(int(pidfile.read_text()))
-                    for child in [*helper.children(recursive=True), helper]:
-                        child.kill()
-                except psutil.NoSuchProcess:
-                    pass
-        finally:
-            await rpc.stop()
+    async with _worker_helper(rpc, pidfile):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "killpg", foreign_group)
+            await asyncio.wait_for(rpc.stop(clean=True), timeout=15)
 
 
 async def test_cancelled_stop_keeps_handle_until_reaped(monkeypatch):

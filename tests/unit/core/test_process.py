@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 
+import psutil
 import pytest
 
 from core.process import managed_process
@@ -13,8 +15,6 @@ from core.process import managed_process
 def test_group_permission_error_requires_confirmed_zombies(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
-
-    import psutil
 
     from core import process
 
@@ -87,6 +87,9 @@ async def test_repeated_cancel_during_process_creation_reclaims_created_child(mo
             pytest.fail("cancelled creation must not enter the operation")
     task = asyncio.create_task(run())
     await asyncio.wait_for(creation.wait(), 5)
+    pid = children[0].pid
+    isolated = (psutil.Process(pid).status() == psutil.STATUS_STOPPED
+                if sys.platform == "win32" else os.getpgid(pid) == pid)
     task.cancel()
     await asyncio.sleep(0)
     task.cancel()
@@ -95,6 +98,7 @@ async def test_repeated_cancel_during_process_creation_reclaims_created_child(mo
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 10)
     assert children[0].returncode is not None
+    assert isolated
 
 
 async def test_process_exception_reaps_child():
@@ -108,8 +112,6 @@ async def test_process_exception_reaps_child():
 
 @pytest.mark.parametrize("parent_exits", [False, True])
 async def test_cancellation_reaps_spawned_grandchild(parent_exits):
-    import psutil
-
     ready = asyncio.Event()
     descendants = []
 

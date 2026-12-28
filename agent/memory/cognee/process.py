@@ -5,9 +5,6 @@ from __future__ import annotations
 import asyncio
 import codecs
 import json
-import os
-import signal
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -15,8 +12,10 @@ from typing import Any
 
 import psutil
 
+from core.async_helper import finish_owned
 from core.log import log
 from core.path import project_root
+from core.process import ProcessGroup, spawn_owned_process
 
 from .diagnostics import WorkerDiagnostics, credential_values
 from .query_scope import current_query
@@ -42,7 +41,7 @@ class CogneeProcess:
         self._commit = commit
         self._diagnostics: WorkerDiagnostics | None = None
         self._stderr_reader: asyncio.Task[None] | None = None
-        self._owns_group = False
+        self._group: ProcessGroup | None = None
         self._stop_lock = asyncio.Lock()
 
     def sample_writes(self) -> int:
@@ -72,20 +71,19 @@ class CogneeProcess:
             await worker.stop()
 
     async def _spawn(self) -> None:
-        options: dict[str, Any] = {}
-        if sys.platform == "win32":
-            options["creationflags"] = subprocess.CREATE_NO_WINDOW
-        else:
-            options["start_new_session"] = True
-        self.process = await asyncio.create_subprocess_exec(
+        await self._launch(
             sys.executable, "-u", "-c",
             "import os,sys; channel=os.fdopen(os.dup(1),'w',encoding='utf-8'); "
             "os.dup2(2,1); sys.stdout=sys.stderr; "
             "from agent.memory.cognee.worker import main; main(channel)",
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024, cwd=project_root(), **options,
         )
-        self._owns_group = sys.platform != "win32"
+
+    async def _launch(self, *command: str) -> None:
+        """先建立进程树归属，再启用读写管道，避免异常退出后遗留持有管道的子进程。"""
+        self.process, self._group = await spawn_owned_process(
+            *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024, cwd=project_root(),
+        )
         self._stderr_reader = asyncio.create_task(self._read_stderr(), name="memory.cognee.diagnostics")
         if self._diagnostics:
             self._diagnostics.write(f"worker pid={self.process.pid} commit={self._commit}")
@@ -164,9 +162,11 @@ class CogneeProcess:
         async with self._stop_lock:
             await self._stop_owned(clean=clean)
 
-    def _children(self, pid: int) -> list[psutil.Process]:
+    def _children(self, process: asyncio.subprocess.Process) -> list[psutil.Process]:
+        if process.returncode is not None:
+            return []
         try:
-            return psutil.Process(pid).children(recursive=True)
+            return psutil.Process(process.pid).children(recursive=True)
         except psutil.NoSuchProcess:
             return []
 
@@ -182,8 +182,8 @@ class CogneeProcess:
         process = self.process
         if process is None:
             return
-        # 正常关闭前记住辅助进程，避免父进程退出后 Windows 无法再追溯孤儿。
-        children = self._children(process.pid)
+        # 在请求关闭前保留子进程身份，退出后逐一确认。
+        children = self._children(process)
         try:
             if clean:
                 await self.call("close", timeout=30)
@@ -192,16 +192,7 @@ class CogneeProcess:
                     raise WorkerCrashed(f"Cognee 关闭失败 (exit_code={code})，候选索引未提交")
         finally:
             cleanup = asyncio.create_task(self._reap(process, children), name="memory.cognee.reap")
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        continue
-                cleanup.result()
-                raise
+            await finish_owned(cleanup)
 
     async def _reap(self, process: asyncio.subprocess.Process, children: list[psutil.Process]) -> None:
         self.sample_writes()
@@ -211,13 +202,11 @@ class CogneeProcess:
         # EOF 允许工作进程及其辅助进程释放资源；超时后仍回收整棵进程树。
         if readers:
             await asyncio.wait(readers, timeout=1)
-        children = list({child.pid: child for child in [*children, *self._children(process.pid)]}.values())
+        children = list({child.pid: child for child in [*children, *self._children(process)]}.values())
         log(f"Cognee 回收工作进程 PID={process.pid}，辅助进程 {len(children)} 个", "DEBUG", tag="关停")
-        if self._owns_group and sys.platform != "win32":
+        if self._group is not None:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                self._group.close()
             except PermissionError:
                 # 组号可能已被回收为其他属主的进程组；自身派生进程由逐个 kill 收口
                 log(f"Cognee 进程组 {process.pid} 已不归当前进程所有，跳过组级击杀", "DEBUG", tag="关停")
@@ -255,3 +244,4 @@ class CogneeProcess:
             self._diagnostics.write(f"worker exit_code={process.returncode}")
             self._diagnostics.close()
         self.process = None
+        self._group = None
