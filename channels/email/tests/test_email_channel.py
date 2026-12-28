@@ -30,6 +30,7 @@ async def test_mailbox_uid_epoch_and_mime_reply(tmp_path, monkeypatch):
     source["From"] = "Alice <user@example.org>"
     source["Subject"] = "项目进度"
     source["Message-ID"] = "<1@example.org>"
+    source["Date"] = "Tue, 14 Nov 2023 14:13:20 -0800"
     source.set_content("hello")
     source.add_attachment(b"sample", maintype="application", subtype="octet-stream", filename="sample.bin")
     monkeypatch.setattr("channels.email.adapter.get_upload_dir", lambda: str(tmp_path))
@@ -38,6 +39,7 @@ async def test_mailbox_uid_epoch_and_mime_reply(tmp_path, monkeypatch):
     async with local(ch, tmp_path) as q:
         await ch.event("8", 51, source.as_bytes())
         msg = await asyncio.wait_for(q.get(), 1)
+        assert msg.timestamp == 1700000000
         assert msg.sender.user_id == "user@example.org" and msg.segments[-1].file_name == "sample.bin"
         response = await ch.forward_message(request("email", "user@example.org", "答复", reply=msg.message_id))
         assert response.success and response.message_id == sent[0]["Message-ID"]

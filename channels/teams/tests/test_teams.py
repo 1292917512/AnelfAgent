@@ -57,7 +57,8 @@ async def test_connector_signature_tenant_and_thread(tmp_path):
         "serviceUrl": service,
         "channelId": "msteams",
         "channelData": {"tenant": {"id": tenant}},
-        "conversation": {"id": "chan;messageid=root", "conversationType": "channel"},
+        "conversation": {"id": "chan;messageid=root", "conversationType": "channel", "name": "评审组"},
+        "timestamp": "2023-11-15T06:13:20+08:00",
     }
     async with local(ch, tmp_path, api) as queue:
         for bad in (
@@ -69,6 +70,7 @@ async def test_connector_signature_tenant_and_thread(tmp_path):
         await ch.activity(evt, "Bearer " + token)
         msg = await asyncio.wait_for(queue.get(), 1)
         assert not msg.trigger_mind and msg.session_id == "thread:root"
+        assert msg.timestamp == 1700000000 and msg.channel.channel_name == "评审组"
         result = await ch.forward_message(request("teams", msg.channel.channel_id, "reply", session_id=msg.session_id))
         assert result.success and result.message_ids == ["sent"] and result.submitted_reply_to == "root"
 

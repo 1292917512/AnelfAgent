@@ -13,6 +13,7 @@ from channels.feishu.handlers import (
     _handle_message_event,
     _is_duplicate,
     _log_coro_exception,
+    build_message_handler,
 )
 
 
@@ -209,7 +210,7 @@ class TestHandleMessageEvent:
         assert msg.reply_content == ""
 
     def test_no_parent_no_fetch(self) -> None:
-        assert asyncio.run(_fetch_parent_preview(SimpleNamespace(), "")) == ""
+        assert asyncio.run(_fetch_parent_preview(SimpleNamespace(), "", "")) == ("", "")
 
 
 class TestCoroExceptionLogging:
@@ -257,3 +258,53 @@ async def test_topic_after_reconnect_validates_original_chat_and_thread(monkeypa
         await channel._reply_options("oc_other", options)
     with pytest.raises(ValueError, match="锚点"):
         await channel._reply_options("oc_chat", dict(options, session_id="thread:other"))
+
+
+async def test_sdk_handoff_keeps_room_order_and_platform_time() -> None:
+    from agent.channel.dedup import MessageDedup
+    from agent.channel.schemas import AdapterMessage
+    from channels.feishu.config import FeishuConfig
+
+    output: asyncio.Queue[AdapterMessage] = asyncio.Queue()
+    wait = asyncio.Event()
+    ready = asyncio.Event()
+
+    async def resolve(uid: str) -> str:
+        if uid == "slow":
+            ready.set()
+            await wait.wait()
+        return uid
+
+    callback = build_message_handler(
+        client=SimpleNamespace(), bot_open_id="bot", config=FeishuConfig,
+        dedup=MessageDedup(ttl_seconds=60, max_size=100),
+        on_message=output.put, main_loop=asyncio.get_running_loop(), resolve_name=resolve,
+    )
+    try:
+        for i, (room, sender) in enumerate([("A", "slow"), ("A", "fast"), ("B", "other")], 1):
+            data = _make_event(str(i), chat_id=room, sender_open_id=sender)
+            data.event.message.create_time = str(1700000000000 + i * 1000)
+            await asyncio.to_thread(callback, data)
+            if i == 1:
+                await asyncio.wait_for(ready.wait(), 2)
+        assert (await asyncio.wait_for(output.get(), 2)).message_id == "3"
+    finally:
+        wait.set()
+    messages = [await asyncio.wait_for(output.get(), 2) for _ in range(2)]
+    assert [(msg.message_id, msg.timestamp) for msg in messages] == [("1", 1700000001), ("2", 1700000002)]
+
+
+async def test_only_verified_parent_sender_can_address_bot() -> None:
+    from lark_oapi.api.im.v1 import Sender
+
+    parent = SimpleNamespace(message_id="om_parent", chat_id="oc_chat1", msg_type="text",
+                             body=SimpleNamespace(content='{"text": "哪一天？"}'),
+                             sender=Sender({"id": "ou_bot", "id_type": "open_id"}))
+    resp = SimpleNamespace(success=lambda: True, data=SimpleNamespace(items=[parent]))
+    client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=SimpleNamespace(get=lambda req: resp))))
+    for room in ("oc_chat1", "other"):
+        [msg] = await _dispatch(_make_event(f"om_{time.time_ns()}", chat_id=room, parent_id="om_parent"), client=client)
+        if room == "oc_chat1":
+            assert msg.addressed_by == "reply" and msg.is_to_me and msg.trigger_mind and msg.reply_content == "哪一天？"
+        else:
+            assert not msg.trigger_mind and not msg.is_to_me and not msg.reply_content

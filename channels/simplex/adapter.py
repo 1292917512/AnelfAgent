@@ -9,7 +9,7 @@ import asyncio
 import json
 import mimetypes
 import re
-from datetime import datetime
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -20,9 +20,10 @@ import aiohttp
 from agent.channel.base import ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
 from agent.channel.media import MAX_DOWNLOAD_SIZE
-from agent.channel.schemas import ChannelUser, MessageSegment, SendRequest
-from channels._shared.incoming import incoming, media_kind
-from channels._shared.messaging import Part
+from agent.channel.schemas import ChannelUser, MessageSegment, SendRequest, SendResponse
+from channels._shared.inbox import EVENT_TTL
+from channels._shared.incoming import incoming, media_kind, platform_time
+from channels._shared.messaging import Part, UnconfirmedDelivery
 from channels._shared.receiver import ReceivingChannel
 
 from .config import SimplexConfig
@@ -212,17 +213,22 @@ class SimplexChannel(ReceivingChannel[SimplexConfig]):
             return
         group = kind == "group"
         party = (direction.get("groupMember") if group else info.get("contact")) or {}
-        uid = str(party.get("memberId") if group else party.get("contactId") or "")
+        uid = str(party.get("memberId" if group else "contactId") or "")
+        if not uid:
+            return
         room = "#" + str((info.get("groupInfo") or {}).get("groupId")) if group else "@" + uid
         chat_ref(room)
         username = party.get("localDisplayName") or (party.get("memberProfile" if group else "profile") or {}).get(
             "displayName", ""
         )
-        if not meta.get("itemId") or not uid:
+        if not meta.get("itemId"):
             return
         mid = str(meta["itemId"])
+        key = room + "/" + mid
         media = []
         details = item.get("file") or {}
+        if completed and not details:
+            return
         if details:
             name = str(details.get("fileName") or "attachment")
             mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
@@ -237,37 +243,48 @@ class SimplexChannel(ReceivingChannel[SimplexConfig]):
             if self.config.files_dir and source.get("filePath") and not source.get("cryptoArgs"):
                 root = Path(self.config.files_dir).resolve()
                 file = (root / source["filePath"]).resolve()
-                if file.is_relative_to(root) and file.is_file() and file.stat().st_size <= MAX_DOWNLOAD_SIZE:
-                    seg.file_path = str(file)
-            if completed and not seg.file_path:
-                return
+                if file.is_relative_to(root) and file.is_file():
+                    size = file.stat().st_size
+                    if 0 < size <= MAX_DOWNLOAD_SIZE and seg.file_size in (0, size):
+                        seg.file_path = str(file)
+            if not seg.file_path:
+                if completed:
+                    return
+                if seg.file_size > MAX_DOWNLOAD_SIZE:
+                    seg.download_status = "too_large"
+                elif self.config.files_dir and not details.get("fileProhibited") and not source.get("cryptoArgs"):
+                    seg.download_status = "pending"
             media.append(seg)
         text = str((content.get("msgContent") or {}).get("text") or "")
         if not text and not media:
             return
-        ts = datetime.fromisoformat(meta["itemTs"].replace("Z", "+00:00")).timestamp() if meta.get("itemTs") else None
-        key = room + "/" + mid
-        # 文件完成和文字可分两次推送；群里的完成通知仅补充历史。
+        # 用同一个原生 ID 定位原话，文件完成只追加可用版本，不重复唤醒。
         msg = incoming(
             self.channel_id,
             room=room,
             user=uid if group else room,
-            mid=mid + (".file" if completed else ""),
+            mid=mid,
             username=username,
-            text="" if completed else text,
+            text=text,
             group=group,
             mentioned=bool(meta.get("userMention")),
             media=media,
-            timestamp=ts,
+            timestamp=platform_time(meta.get("itemTs")),
             require_mention=self.config.require_mention,
             percent=self.config.unmentioned_trigger_percent,
             reply=str((item.get("quotedItem") or {}).get("itemId") or ""),
         )
-        if completed:
-            msg.trigger_mind = False
-        await self.accept(msg, key + ("/file" if completed else ""))
+        ready = bool(media and media[0].file_path)
+        if not completed and await self.accept(msg, key):
+            if ready:
+                await self.inbox.remember_once("ready/" + key, "1", time.time() + EVENT_TTL)
+            return
+        # 离线期间完成的文件也可能只在补读时出现。原话已受理时只补文件。
+        if ready and not await self.inbox.transient("ready/" + key):
+            msg.mark_revision("attachment", mid + ".file")
+            await self.accept(msg, key + "/file")
 
-    async def post(self, request: SendRequest, part: Part) -> str:
+    async def post(self, request: SendRequest, part: Part) -> SendResponse:
         room = chat_ref(request.channel.channel_id)
         obj: dict[str, Any] = {
             "msgContent": {"type": "file" if part.file else "text", "text": part.text},
@@ -282,8 +299,13 @@ class SimplexChannel(ReceivingChannel[SimplexConfig]):
             response.get("type") != "newChatItems"
             or (response.get("user") or {}).get("userId") != self.config.profile_id
         ):
-            raise RuntimeError("SimpleX 未返回本账号的消息回执")
-        return str(response["chatItems"][0]["chatItem"]["meta"]["itemId"])
+            raise UnconfirmedDelivery("SimpleX 未返回本账号的消息回执")
+        try:
+            message_id = int(response["chatItems"][0]["chatItem"]["meta"]["itemId"])
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise UnconfirmedDelivery("SimpleX 未返回消息编号") from exc
+        return SendResponse(success=True, message_id=str(message_id),
+                            submitted_reply_to=str(obj["quotedItemId"]) if request.reply_to else None)
 
 
 CHANNEL_CLASS = SimplexChannel

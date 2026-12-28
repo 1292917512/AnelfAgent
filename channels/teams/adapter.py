@@ -28,7 +28,7 @@ from agent.channel.manager import get_channel_manager
 from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SegmentType, SendRequest, SendResponse
 from agent.channel.tool_bridge import channel_tool
 from channels._shared.attachments import download
-from channels._shared.incoming import incoming, media_kind
+from channels._shared.incoming import incoming, media_kind, platform_time
 from channels._shared.messaging import Part, PartSender, receipt_id
 from channels._shared.oauth import AccessToken, IssuerKeys
 from channels._shared.service_channel import ServiceChannel, body_bytes
@@ -157,6 +157,8 @@ class TeamsChannel(ServiceChannel[TeamsConfig]):
                 group=group,
                 media=media,
                 username=(envelope.get("from") or {}).get("name", ""),
+                room_name=str(convo.get("name") or ""),
+                timestamp=platform_time(envelope.get("timestamp")),
                 mentioned=mentioned,
                 require_mention=self.config.require_mention,
                 percent=self.config.unmentioned_trigger_percent,

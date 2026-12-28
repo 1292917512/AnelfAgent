@@ -27,7 +27,7 @@ from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, S
 from agent.channel.tool_bridge import channel_tool
 from channels._shared.attachments import download
 from channels._shared.callbacks import active
-from channels._shared.incoming import incoming, media_kind
+from channels._shared.incoming import incoming, media_kind, platform_time
 from channels._shared.messaging import Part, PartSender, UnconfirmedDelivery, receipt_id
 from channels._shared.oauth import AccessToken, IssuerKeys
 from channels._shared.service_channel import ServiceChannel, body_bytes
@@ -238,6 +238,7 @@ class GoogleChatChannel(ServiceChannel[GoogleChatConfig]):
                 media=media,
                 username=sender.get("displayName", ""),
                 room_name=space.get("displayName", ""),
+                timestamp=platform_time(msg.get("createTime")),
                 mentioned=mentioned,
                 require_mention=self.config.require_mention,
                 percent=self.config.unmentioned_trigger_percent,

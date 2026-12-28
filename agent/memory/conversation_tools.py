@@ -293,6 +293,7 @@ async def lookup_message(
             "hint": (
                 "跨会话只找到这一处同号消息，请先核实来源。" if searched_global else
                 "该消息已撤回，邻接里的旧版本只供核对发生经过。" if revision == "recall" else
+                "原消息的附件已补齐，与先前说明属于同一次发言。" if revision == "attachment" else
                 "按原话 ID 查询以最新已知编辑为准，按事件 ID 查询仅展示对应操作。" if revision else
                 "按会话和消息 ID 命中，target 为最后保存的版本，context 含前后邻接。"
             ),

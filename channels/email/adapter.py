@@ -30,7 +30,7 @@ from agent.channel.media import MAX_DOWNLOAD_SIZE, get_upload_dir
 from agent.channel.reply_policy import ReplyPolicy
 from agent.channel.schemas import ChannelUser, MessageSegment, SendRequest, SendResponse
 from agent.channel.utils.media import MAX_OUTBOUND_FILE_BYTES, safe_filename
-from channels._shared.incoming import incoming, media_kind
+from channels._shared.incoming import incoming, media_kind, platform_time
 from channels._shared.receiver import ReceivingChannel
 
 from .config import EmailConfig
@@ -179,6 +179,7 @@ class EmailChannel(ReceivingChannel[EmailConfig]):
                 user=sender,
                 mid=mid,
                 username=name,
+                timestamp=platform_time(getattr(msg.get("Date"), "datetime", None)),
                 text=(subject + "\n" + text).strip(),
                 media=media,
                 reply=refs[-1] if refs else "",

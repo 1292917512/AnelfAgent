@@ -1,9 +1,15 @@
-"""飞书入站消息处理 -- 事件解析、消息构建、媒体下载。"""
+"""飞书入站消息处理，按原生会话保序。
+
+模型看到来信原时间、引用预览和直接回应的依据。
+Token 只在迟到或有引用的消息增加少量提示。
+缓存不增加系统前缀，只追加有来源的消息。
+"""
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import lark_oapi as lark
@@ -18,7 +24,10 @@ from agent.channel.schemas import (
     MessageSegment,
     SegmentType,
 )
+from channels._shared.incoming import platform_time
+from channels._shared.ordering import ChatOrder
 from core.log import log
+from core.tags import tag_label
 
 from .config import FeishuConfig
 from .helpers import (
@@ -71,19 +80,23 @@ def build_message_handler(
     以确保 on_message → dispatch_inbound → Mind 在同一循环上运行。
     """
 
-    def handler(data: lark.im.v1.P2ImMessageReceiveV1) -> None:
-        log("飞书: SDK 事件回调触发", "DEBUG")
+    order = ChatOrder()
+
+    async def dispatch(data: lark.im.v1.P2ImMessageReceiveV1, received_at: float) -> None:
+        event = data.event
+        if not event or not event.message:
+            return
         cfg = config()
-        coro = _handle_message_event(
-            data, client=client,
-            bot_open_id=bot_open_id,
-            require_mention=cfg.require_mention, unmentioned_trigger_percent=cfg.unmentioned_trigger_percent,
-            dedup=dedup,
-            on_message=on_message,
-            resolve_name=resolve_name,
-            on_chat_seen=on_chat_seen,
-            max_download_bytes=max_download_bytes,
-        )
+        async with order.enter(event.message.chat_id):
+            await _handle_message_event(
+                data, client=client, bot_open_id=bot_open_id,
+                require_mention=cfg.require_mention, unmentioned_trigger_percent=cfg.unmentioned_trigger_percent,
+                dedup=dedup, on_message=on_message, resolve_name=resolve_name, on_chat_seen=on_chat_seen,
+                max_download_bytes=max_download_bytes, received_at=received_at,
+            )
+
+    def handler(data: lark.im.v1.P2ImMessageReceiveV1) -> None:
+        coro = dispatch(data, time.time())
         if main_loop is not None and main_loop.is_running():
             log("飞书: 调度到主事件循环", "DEBUG")
             future = asyncio.run_coroutine_threadsafe(coro, main_loop)
@@ -121,6 +134,7 @@ async def _handle_message_event(
     resolve_name: Optional[NameResolver] = None,
     on_chat_seen: Optional[ChatSeenCallback] = None,
     max_download_bytes: int = 50 * 1024 * 1024,
+    received_at: float | None = None,
 ) -> None:
     """处理 im.message.receive_v1 事件。"""
     event = data.event
@@ -128,6 +142,7 @@ async def _handle_message_event(
         return
 
     message = event.message
+    stamp = platform_time(getattr(message, "create_time", ""), milliseconds=True) or received_at or time.time()
     sender = event.sender
     message_id = message.message_id or ""
 
@@ -155,9 +170,9 @@ async def _handle_message_event(
             on_chat_seen(chat_id, chat_type, sender_open_id)
 
         # 引用消息原文预览（随 [reply_to:xxx] 标签注入，AI 可看到被回复内容摘要）
-        reply_content = ""
+        reply_content, parent_sender = "", ""
         if parent_id and client is not None:
-            reply_content = await _fetch_parent_preview(client, parent_id)
+            reply_content, parent_sender = await _fetch_parent_preview(client, parent_id, chat_id)
 
         # 解析 mentions
         raw_mentions = getattr(message, "mentions", None)
@@ -166,9 +181,9 @@ async def _handle_message_event(
             mentions = _parse_sdk_mentions(raw_mentions)
 
         # @Bot 检测
-        is_to_me = chat_type == "p2p"  # 私聊始终为 True
-        if not is_to_me:
-            is_to_me = check_bot_mentioned(mentions, bot_open_id)
+        mentioned = check_bot_mentioned(mentions, bot_open_id)
+        reply_to_bot = bool(bot_open_id and parent_sender == bot_open_id)
+        is_to_me = chat_type == "p2p" or mentioned or reply_to_bot
 
         # 群聊 require_mention 过滤
         is_group = chat_type == "group"
@@ -181,7 +196,7 @@ async def _handle_message_event(
 
         if mentions:
             for m in mentions:
-                at_tag = f"[at_uid:{m.id.open_id}]"
+                at_tag = tag_label("at_uid", m.id.open_id)
                 if msg_type == "text" and m.key:
                     text_content = text_content.replace(m.key, at_tag)
                 elif msg_type == "post" and m.id.open_id and m.name:
@@ -205,6 +220,10 @@ async def _handle_message_event(
         # 构建 AdapterMessage
         adapter_msg = AdapterMessage(
             message_id=message_id,
+            timestamp=stamp,
+            received_ns=int(received_at * 1e9) if received_at else time.time_ns(),
+            addressed_by=("" if not is_group else "mention" if mentioned else "reply" if reply_to_bot
+                          else "thread" if getattr(message, "thread_id", None) else ""),
             session_id=f"thread:{message.thread_id}" if is_group and getattr(message, "thread_id", None) else "",
             sender=AdapterUser(
                 platform="feishu",
@@ -235,16 +254,22 @@ async def _handle_message_event(
 # ------------------------------------------------------------------
 
 
-async def _fetch_parent_preview(client: lark.Client, parent_id: str) -> str:
-    """拉取被引用消息的文本预览（best-effort，权限不足/超时静默降级为空）。"""
+async def _fetch_parent_preview(client: lark.Client, parent_id: str, chat_id: str) -> tuple[str, str]:
+    """原消息与目标不一致时丢弃预览，仅同一会话的发送者可作为定向唤醒依据。"""
     from .send import get_message
 
+    if not parent_id:
+        return "", ""
     try:
         data = await asyncio.wait_for(get_message(client, parent_id), timeout=10)
-        return str(data.get("text", "") or "")
+        room = data.get("chat_id")
+        if data.get("message_id") != parent_id or (room and room != chat_id):
+            return "", ""
+        sender = str(data.get("sender_open_id") or "") if room and room == chat_id else ""
+        return str(data.get("text") or "")[:300], sender
     except Exception as exc:
-        log(f"飞书: 引用消息预览拉取失败 ({parent_id}): {exc}", "DEBUG")
-        return ""
+        log(f"飞书: 引用消息预览拉取失败 ({parent_id}): {type(exc).__name__}", "DEBUG")
+        return "", ""
 
 
 # ------------------------------------------------------------------

@@ -198,6 +198,7 @@ class GitHubChannel(GitHubToolsMixin, BaseChannel[GitHubConfig]):
             message.session_id = str(events[0].extra.get("subject") or "")
         keys = [str(event.extra.get("_journal_id") or event.event_id) for event in events]
         if keys:
+            message.timestamp = max(event.occurred_at for event in events)
             message.message_id = hashlib.sha256("|".join(keys).encode()).hexdigest()
         await self.on_message(message)
 

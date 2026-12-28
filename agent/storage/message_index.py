@@ -9,8 +9,8 @@ import aiosqlite
 from agent.messages.revision import MessageRevision
 from core.tags import etag_all
 
-# 撤回优先于编辑，乱序到达的编辑按平台时间比较，最后由历史行时间和行号打平。
-REVISION_ORDER = ("CASE i.revision WHEN 'recall' THEN 2 WHEN 'edit' THEN 1 ELSE 0 END DESC, "
+# 撤回优先于编辑。补到的附件不恢复已改动或撤回的旧话。
+REVISION_ORDER = ("CASE i.revision WHEN 'recall' THEN 3 WHEN 'edit' THEN 2 WHEN 'attachment' THEN 1 ELSE 0 END DESC, "
                   "CASE WHEN i.revision != '' THEN i.source_ts_ns ELSE 0 END DESC, ")
 
 # 检索时跳过被修订的旧版本。历史原文不变，仍可按消息 ID 核对操作经过。

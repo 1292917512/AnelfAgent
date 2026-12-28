@@ -5,8 +5,9 @@ from __future__ import annotations
 import fnmatch
 import re
 import time
-from datetime import datetime
 from typing import Any, Dict, List, Optional
+
+from channels._shared.incoming import platform_time
 
 from .event_models import EventPriority as EventPriority
 from .event_models import GitHubEvent as GitHubEvent
@@ -78,12 +79,7 @@ def from_poll_api(raw: Dict[str, Any]) -> RawEvent:
 
 def _parse_time(value: Any) -> float:
     """GitHub ISO 时间戳 → epoch;缺失/非法回退当前时间。"""
-    if not value:
-        return time.time()
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except (ValueError, TypeError):
-        return time.time()
+    return platform_time(value) or time.time()
 
 
 

@@ -17,6 +17,8 @@ from core.log import log
 
 from . import receipts
 
+EVENT_TTL = 7 * 86400
+
 
 def _lane(message: AdapterMessage) -> str:
     channel = message.channel
@@ -84,7 +86,8 @@ class ChannelInbox:
             await db.close()
             raise
 
-    async def put(self, key: str, message: AdapterMessage) -> None:
+    async def put(self, key: str, message: AdapterMessage) -> bool:
+        """持久受理事件，返回是否首次写入，重复事件不再次派发。"""
         if self._closed or not key:
             raise RuntimeError("收件箱不可用")
         lane = _lane(message)
@@ -95,6 +98,7 @@ class ChannelInbox:
         )
         if cursor.rowcount:
             self._wake.set()
+        return bool(cursor.rowcount)
 
     async def remember(self, address: str, data: str) -> None:
         await self.db.execute(
@@ -203,7 +207,7 @@ class ChannelInbox:
             try:
                 now = time.time()
                 if now >= prune_at:
-                    await self.db.execute("DELETE FROM messages WHERE body IS NULL AND due < ?", (now - 7 * 86400,))
+                    await self.db.execute("DELETE FROM messages WHERE body IS NULL AND due < ?", (now - EVENT_TTL,))
                     await self.db.execute("DELETE FROM transient WHERE expires<=?", (now,))
                     prune_at = now + 3600
                 if now >= recover_at:

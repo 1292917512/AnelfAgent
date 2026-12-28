@@ -31,6 +31,8 @@ from lark_oapi.api.im.v1 import (
     ReplyMessageRequestBody,
 )
 
+from channels._shared.incoming import platform_time
+
 from .errors import raise_for_fail, to_error_json
 from .helpers import chunk_text, looks_like_markdown, parse_message_content
 from .media import upload_file, upload_image
@@ -511,14 +513,17 @@ def _serialize_history_message(item: Any) -> Dict[str, Any]:
         text = text[:_HISTORY_TEXT_LIMIT] + "…"
     sender = getattr(item, "sender", None)
     sender_id = getattr(sender, "id", None) if sender else None
-    create_time = str(getattr(item, "create_time", "") or "")
-    time_str = ""
-    if create_time.isdigit():
-        time_str = time.strftime("%m-%d %H:%M", time.localtime(int(create_time) / 1000))
+    sender_open_id = getattr(sender, "open_bot_id", "") or getattr(sender_id, "open_id", "")
+    if not sender_open_id and isinstance(sender_id, str) and (
+        getattr(sender, "id_type", "") == "open_id" or sender_id.startswith("ou_")
+    ):
+        sender_open_id = sender_id
+    stamp = platform_time(getattr(item, "create_time", None), milliseconds=True)
+    time_str = time.strftime("%m-%d %H:%M", time.localtime(stamp)) if stamp else ""
     return {
         "message_id": getattr(item, "message_id", "") or "",
         **{key: getattr(item, key) for key in ("chat_id", "thread_id") if getattr(item, key, None)},
-        "sender_open_id": getattr(sender_id, "open_id", "") or "",
+        "sender_open_id": sender_open_id or "",
         "msg_type": msg_type,
         "time": time_str,
         "text": text,

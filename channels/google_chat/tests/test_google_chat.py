@@ -48,6 +48,7 @@ async def test_google_identity_thread_and_space_boundary(tmp_path):
         msg = {
             "name": room + "/messages/m",
             "sender": {"type": "HUMAN", "name": "users/2"},
+            "createTime": "2023-11-14T22:13:20.123456789Z",
             "space": {"name": room, "spaceType": "SPACE"},
             "thread": {"name": room + "/threads/t1"},
             "text": "@app hi",
@@ -56,6 +57,7 @@ async def test_google_identity_thread_and_space_boundary(tmp_path):
         await ch.event({"chat": {"messagePayload": {"message": msg}}})
         got = await asyncio.wait_for(queue.get(), 1)
         assert got.trigger_mind and got.session_id.endswith("threads/t1")
+        assert got.timestamp == 1700000000.123456
         assert (await ch.forward_message(request("google_chat", room, "yes", session_id=got.session_id))).success
         assert not (
             await ch.forward_message(request("google_chat", room, "no", session_id="thread:spaces/BBB/threads/t2"))

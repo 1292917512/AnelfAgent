@@ -16,10 +16,10 @@ import httpx
 
 from agent.channel.base import ChannelMetadata
 from agent.channel.channel_types import ChannelCapability as Cap
-from agent.channel.schemas import AdapterMessage, ChannelUser, MessageSegment, SendRequest
+from agent.channel.schemas import AdapterMessage, ChannelUser, HealthStatus, MessageSegment, SendRequest
 from channels._shared.attachments import download
 from channels._shared.incoming import incoming, media_kind
-from channels._shared.messaging import Part
+from channels._shared.messaging import Part, UnconfirmedDelivery
 from channels._shared.receiver import ReceivingChannel
 from core.log import log
 
@@ -33,6 +33,7 @@ class NtfyChannel(ReceivingChannel[NtfyConfig]):
     )
     capabilities = {Cap.SEND_TEXT, Cap.SEND_FILE, Cap.SEND_PHOTO, Cap.SEND_VIDEO, Cap.SEND_AUDIO}
     _Configs = NtfyConfig
+    _last_truncated: str = ""
     text_limit, file_limit = 1024, 15 * 1024 * 1024
     reconnect_fields = ("server", "input_topic", "output_topic", "token", "proxy_mode")
 
@@ -61,7 +62,14 @@ class NtfyChannel(ReceivingChannel[NtfyConfig]):
     def is_known_group(self, target_id: str) -> bool:
         return target_id in (self.config.input_topic, self.config.output_topic)
 
+    async def transport_health(self) -> HealthStatus:
+        status = await super().transport_health()
+        if self._last_truncated:
+            status.detail += f" · 上次补读被服务器截断 {self._last_truncated}，此前的消息可能缺失"
+        return status
+
     async def receive(self) -> None:
+        self._last_truncated = await self.inbox.target("last-truncated") or ""
         saved = await self.inbox.target("since")
         if not saved:
             saved = str(int(time.time()))
@@ -75,6 +83,8 @@ class NtfyChannel(ReceivingChannel[NtfyConfig]):
         ) as response:
             response.raise_for_status()
             if response.headers.get("X-Messages-Truncated") == "1":
+                self._last_truncated = time.strftime("%Y-%m-%d %H:%M:%S %z")
+                await self.inbox.remember("last-truncated", self._last_truncated)
                 log("ntfy 服务端缓存已截断，较早消息无法补取", "WARNING", tag="通道")
             self.connected()
             async for line in response.aiter_lines():
@@ -147,9 +157,12 @@ class NtfyChannel(ReceivingChannel[NtfyConfig]):
         else:
             res = await self.http.post(base + "/", json={"topic": topic, "message": part.text}, headers=self.headers)
         res.raise_for_status()
-        out = res.json()
-        if out.get("topic") != topic or not out.get("id"):
-            raise ValueError("ntfy 未返回目标主题的消息回执")
+        try:
+            out = res.json()
+        except ValueError as exc:
+            raise UnconfirmedDelivery("ntfy 未返回有效的发布结果") from exc
+        if not isinstance(out, dict) or out.get("topic") != topic or not out.get("id"):
+            raise UnconfirmedDelivery("ntfy 未返回目标主题的消息回执")
         return str(out["id"])
 
 

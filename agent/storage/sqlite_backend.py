@@ -1624,7 +1624,7 @@ class SqliteBackend:
             "JOIN conversation_messages m ON m.id=c.row_id "
             "JOIN conversation_message_ids o ON o.message_id=c.message_id "
             "JOIN conversation_messages old ON old.id=o.row_id AND old.scope_type=m.scope_type AND old.scope_id=m.scope_id "
-            "WHERE c.row_id>? AND c.revision!='' AND m.scope_type=? AND m.scope_id=? "
+            "WHERE c.row_id>? AND c.revision IN ('edit','recall') AND m.scope_type=? AND m.scope_id=? "
             "AND o.row_id IN (SELECT value FROM json_each(?)) LIMIT 1",
             (after_id, scope_type, scope_id, json.dumps(list(row_ids))),
         ))

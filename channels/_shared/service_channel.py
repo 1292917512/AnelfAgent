@@ -150,10 +150,10 @@ class ServiceChannel(BaseChannel[C]):
         if self._active and any(getattr(self._active, k) != getattr(self.config, k) for k in self.reconnect_fields):
             self._status = ChannelStatus.ERROR
 
-    async def accept(self, msg: AdapterMessage, key: str = "") -> None:
+    async def accept(self, msg: AdapterMessage, key: str = "") -> bool:
         if self.status not in (ChannelStatus.RUNNING, ChannelStatus.STARTING, ChannelStatus.RECONNECTING):
             raise RuntimeError("频道未就绪")
-        await self.inbox.put(key or f"{msg.channel.channel_id}/{msg.message_id}", msg)
+        return await self.inbox.put(key or f"{msg.channel.channel_id}/{msg.message_id}", msg)
 
     def plan(self, request: SendRequest) -> list[Part]:
         return parts(request, self.text_limit, self.file_limit)

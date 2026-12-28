@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from agent.messages.revision import MessageRevision
+from agent.messages.revision import MessageRevision, RevisionAction
 
 # ======================================================================
 # 枚举
@@ -108,7 +108,7 @@ class MessageSegment(BaseModel):
     file_id: str = ""
     file_size: int = 0
     media_group_id: str = ""
-    download_status: Literal["", "failed", "too_large"] = ""
+    download_status: Literal["", "pending", "failed", "too_large"] = ""
     download_tool: str = ""
 
 
@@ -172,13 +172,13 @@ class AdapterMessage(BaseModel):
     # 显式子会话标识（http_api 多会话等）；空则沿用 channel.channel_id 自然会话
     session_id: str = ""
 
-    def mark_revision(self, action: Literal["edit", "recall"], event_id: str) -> None:
+    def mark_revision(self, action: RevisionAction, event_id: str) -> None:
         """原生消息 ID 可供引用，变更 ID 只表示这次操作。"""
         if not self.message_id or not event_id or self.message_id == event_id:
             raise ValueError("变更事件必须能与原消息区分")
         self.revision = MessageRevision(action=action, event_id=event_id)
         self.kind = MessageKind.EVENT
-        if action == "recall":
+        if action in ("recall", "attachment"):
             self.trigger_mind = False
 
 

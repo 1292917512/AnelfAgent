@@ -11,7 +11,7 @@ import json
 import time
 
 from agent.channel.schemas import SendRequest
-from channels._shared.inbox import ChannelInbox
+from channels._shared.inbox import EVENT_TTL, ChannelInbox
 
 
 def requested_thread(request: SendRequest) -> str:
@@ -34,7 +34,7 @@ def _key(address: str, message_id: str) -> str:
 async def remember_parent(inbox: ChannelInbox, address: str, message_id: str, root: str) -> None:
     """仅保留嵌套回复的原生关系，时限与同一账号收件箱的去重窗口一致。"""
     if root and root != message_id:
-        await inbox.remember_once(_key(address, message_id), root, time.time() + 7 * 86400)
+        await inbox.remember_once(_key(address, message_id), root, time.time() + EVENT_TTL)
 
 
 async def resolve_parent(inbox: ChannelInbox, address: str, root: str, reply: str) -> str:

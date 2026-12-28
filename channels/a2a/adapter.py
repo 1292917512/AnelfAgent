@@ -22,7 +22,7 @@ from agent.channel.channel_types import ChannelCapability as Cap
 from agent.channel.reply_policy import ReplyPolicy
 from agent.channel.schemas import AdapterMessage, ChannelUser, SendRequest, SendResponse
 from channels._shared.callbacks import active
-from channels._shared.incoming import incoming
+from channels._shared.incoming import incoming, platform_time
 from channels._shared.service_channel import ServiceChannel, body_bytes
 from core.async_helper import wait_for_event
 from core.http_endpoints import self_authenticated
@@ -137,6 +137,7 @@ class A2AChannel(ServiceChannel[A2AConfig]):
                 mid=msg["messageId"],
                 text="\n".join(p["text"] for p in msg["parts"]),
                 session="context:" + task["contextId"],
+                timestamp=platform_time(task["status"].get("timestamp")),
             ),
             task["id"],
         )
