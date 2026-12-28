@@ -82,7 +82,7 @@ def _ollama_entry(model: str) -> dict[str, Any] | None:
     )
 
 
-def ensure_ollama_metadata(model: str) -> None:
+def ensure_request_metadata(model: str) -> None:
     """避免未入目录的模型在异步请求计费时触发 SDK 同步访问 /api/show。"""
     if not model.startswith(("ollama/", "ollama_chat/")) or _ollama_entry(model) is not None:
         return

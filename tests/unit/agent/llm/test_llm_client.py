@@ -49,6 +49,25 @@ def test_every_declared_provider_builds_a_model_identifier(api_type: str) -> Non
     config = LLMClientConfig(model="model", api_type=api_type)
     assert config.litellm_model.endswith("/model")
 
+    from agent.llm.protocol import TransportMode, get_provider_capability
+    from agent.llm.providers.catalog import CATALOG
+
+    provider = CATALOG[api_type]
+    route = get_provider_capability(api_type)
+    if not provider.exportable:
+        assert route.create is TransportMode.UNSUPPORTED
+        return
+    assert provider.model_name(config.litellm_model) == config.litellm_model
+    assert provider.model_name(config.litellm_model, embedding=True) == config.litellm_embed_model
+    assert provider.model_name(config.litellm_embed_model) == config.litellm_model
+    if provider.native_responses:
+        assert route.create is TransportMode.NATIVE and provider.responses.client == "handler"
+    else:
+        assert route.create is TransportMode.BRIDGE and provider.responses is provider.chat
+    for endpoint in (provider.chat, provider.embedding):
+        base = endpoint.api_base(provider.endpoint)
+        assert endpoint.api_base(base) == base
+
 
 def test_build_kwargs_routes_provider_parameters() -> None:
     client = LLMClient(LLMClientConfig(

@@ -12,7 +12,9 @@ from dataclasses import dataclass
 
 from agent.llm.config import API_TYPES, DEFAULT_BASE_URLS, LLMClientConfig
 from agent.llm.protocol import ChatProtocol, is_native_responses_provider
-from agent.llm.url_utils import litellm_api_base, split_endpoint_suffix
+from agent.llm.providers.catalog import CATALOG, CHAT_ENDPOINTS
+from agent.llm.providers.endpoints import HTTP
+from agent.llm.url_utils import split_endpoint_suffix
 
 from .errors import CogneeConfigError
 
@@ -89,7 +91,7 @@ class ChatRoute:
 
 def _ollama_route(model: str, endpoint: str, mode: OutputMode) -> ChatRoute:
     # LiteLLM 走 /api/chat 或 /api/generate；Instructor 的 Ollama 适配器使用 /v1/chat/completions。
-    base = litellm_api_base(endpoint or DEFAULT_BASE_URLS["ollama"], "ollama")
+    base = CATALOG["ollama"].chat.api_base(endpoint or DEFAULT_BASE_URLS["ollama"])
     name = model.removeprefix("ollama_chat/").removeprefix("ollama/")
     if mode.wire:
         return ChatRoute("ollama", f"ollama/{name}", f"{base}/v1", mode)
@@ -113,9 +115,7 @@ def resolve_route(
 
     # 宿主模型已由 LLMClientConfig 生成完整前缀。自定义来源支持裸模型名和 LiteLLM 全名。
     if cfg is None and (api_type != "custom" or "/" not in model):
-        prefix = "openai" if api_type == "custom" else api_type
-        if not model.startswith(f"{prefix}/"):
-            model = f"{prefix}/{model}"
+        model = CATALOG["openai" if api_type == "custom" else api_type].model_name(model)
     prefix, _, name = model.partition("/")
     if not prefix or not name.strip("/"):
         raise CogneeConfigError("模型标识缺少协议或模型名称")
@@ -125,7 +125,7 @@ def resolve_route(
         model = f"{prefix}/responses/{name.removeprefix('responses/')}"
 
     provider = api_type if api_type in COGNEE_CHAT_PROVIDERS else "custom"
-    base = litellm_api_base(endpoint, prefix)
+    base = CHAT_ENDPOINTS.get(prefix, HTTP).api_base(endpoint)
     if mode.provider == "anthropic":
         return ChatRoute("anthropic", model.removeprefix("anthropic/"), base, mode)
     if api_type == "anthropic" and (cfg or mode.wire):

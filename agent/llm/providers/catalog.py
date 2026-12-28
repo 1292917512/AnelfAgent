@@ -13,6 +13,17 @@ from typing import Any
 from agent.llm.url_utils import split_endpoint_suffix
 
 from . import DRIVERS, ProviderSpec
+from .endpoints import (
+    ANTHROPIC,
+    COHERE_CHAT,
+    COHERE_EMBED,
+    GEMINI_EMBED,
+    HTTP,
+    OLLAMA_CHAT,
+    OLLAMA_EMBED,
+    SDK,
+    Endpoint,
+)
 from .openai_speed import OPENAI_SPEED
 from .speed import SpeedAdapter
 
@@ -33,7 +44,6 @@ _COMPAT_SEARCH = (ChatBuiltin("web_search", "enable_search", "search_options"),)
 class ProviderDefinition:
     api_type: str
     endpoint: str = ""
-    prefix: str = ""
     common: bool = False
     key_header: str = ""
     extra_headers: tuple[tuple[str, str], ...] = ()
@@ -41,10 +51,29 @@ class ProviderDefinition:
     account: ProviderSpec | None = None
     speed: SpeedAdapter | None = None
     chat_builtins: tuple[ChatBuiltin, ...] = ()
-    # 此类 Chat 适配器的 client 参数要求 SDK 对象，代理和连接池经 model_network 传递。
-    chat_sdk: bool = False
-    # 部分向量适配器与同一供应商的 Chat 使用不同的客户端类型。
-    embedding_handler: bool = False
+    chat: Endpoint = HTTP
+    embedding: Endpoint = SDK
+    native_responses: bool = False
+
+    @property
+    def responses(self) -> Endpoint:
+        """桥接请求沿用 Chat 传输，原生 Responses 接收 HTTP handler。"""
+        return HTTP if self.native_responses else self.chat
+
+    @property
+    def chat_prefix(self) -> str:
+        return self.chat.prefix or self.api_type
+
+    def model_name(self, model: str, *, embedding: bool = False) -> str:
+        """只剥离本协议的路由前缀，保留模型本身的命名空间。"""
+        if self.account:
+            # 账号通道只借用 OpenAI 的本地计数口径，不经 LiteLLM 发出请求。
+            return model if model.startswith("openai/") else f"openai/{model}"
+        prefix = (self.embedding.prefix or self.api_type) if embedding else self.chat_prefix
+        head, sep, rest = model.partition("/")
+        if head and sep and head in (self.api_type, self.chat_prefix, self.embedding.prefix):
+            model = rest
+        return f"{prefix}/{model}"
 
     def chat_tools(self, base_url: str) -> tuple[ChatBuiltin, ...]:
         """官方端点仅使用声明的参数。显式配置内置工具的自定义网关兼容旧参数。"""
@@ -104,30 +133,30 @@ def _after_last_id(data: dict[str, Any]) -> dict[str, Any] | None:
 
 # 自定义兼容接口可复用已有协议，地址、密钥、代理仍按连接分别配置。
 _DEFINITIONS = (
-    ProviderDefinition("openai", "https://api.openai.com/v1", common=True, speed=OPENAI_SPEED, chat_sdk=True),
-    ProviderDefinition("anthropic", "https://api.anthropic.com/v1", common=True, key_header="x-api-key",
+    ProviderDefinition("openai", "https://api.openai.com/v1", common=True, speed=OPENAI_SPEED, chat=SDK, native_responses=True),
+    ProviderDefinition("anthropic", "https://api.anthropic.com/v1", common=True, key_header="x-api-key", chat=ANTHROPIC,
                        extra_headers=(("anthropic-version", "2023-06-01"),), next_page=_after_last_id),
-    ProviderDefinition("ollama", "http://127.0.0.1:11434/v1", prefix="ollama_chat"),
-    ProviderDefinition("gemini", "https://generativelanguage.googleapis.com/v1beta"),
-    ProviderDefinition("azure", chat_sdk=True),
+    ProviderDefinition("ollama", "http://127.0.0.1:11434/v1", chat=OLLAMA_CHAT, embedding=OLLAMA_EMBED),
+    ProviderDefinition("gemini", "https://generativelanguage.googleapis.com/v1beta", embedding=GEMINI_EMBED),
+    ProviderDefinition("azure", chat=SDK, native_responses=True),
     ProviderDefinition("deepseek", "https://api.deepseek.com/v1"),
     ProviderDefinition("groq", "https://api.groq.com/openai/v1"),
     ProviderDefinition("bedrock"),
     ProviderDefinition("vertex_ai"),
     ProviderDefinition("mistral", "https://api.mistral.ai/v1"),
-    ProviderDefinition("cohere", "https://api.cohere.com/v2", prefix="cohere_chat", embedding_handler=True),
+    ProviderDefinition("cohere", "https://api.cohere.com/v2", chat=COHERE_CHAT, embedding=COHERE_EMBED),
     ProviderDefinition("huggingface", "https://router.huggingface.co/v1"),
     ProviderDefinition("cloudflare"),
-    ProviderDefinition("openrouter", "https://openrouter.ai/api/v1", embedding_handler=True),
+    ProviderDefinition("openrouter", "https://openrouter.ai/api/v1", embedding=HTTP),
     ProviderDefinition("together_ai", "https://api.together.xyz/v1"),
     ProviderDefinition("fireworks_ai", "https://api.fireworks.ai/inference/v1"),
-    ProviderDefinition("perplexity", "https://api.perplexity.ai", chat_sdk=True, embedding_handler=True),
-    ProviderDefinition("cerebras", "https://api.cerebras.ai/v1", chat_sdk=True),
+    ProviderDefinition("perplexity", "https://api.perplexity.ai", chat=SDK, embedding=HTTP),
+    ProviderDefinition("cerebras", "https://api.cerebras.ai/v1", chat=SDK),
     ProviderDefinition("xai", "https://api.x.ai/v1"),
-    ProviderDefinition("sambanova", "https://api.sambanova.ai/v1", chat_sdk=True, embedding_handler=True),
-    ProviderDefinition("volcengine", "https://ark.cn-beijing.volces.com/api/v3", chat_sdk=True, embedding_handler=True),
+    ProviderDefinition("sambanova", "https://api.sambanova.ai/v1", chat=SDK, embedding=HTTP),
+    ProviderDefinition("volcengine", "https://ark.cn-beijing.volces.com/api/v3", chat=SDK, embedding=HTTP),
     ProviderDefinition("dashscope", "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                       chat_builtins=_COMPAT_SEARCH, chat_sdk=True, embedding_handler=True),
+                       chat_builtins=_COMPAT_SEARCH, chat=SDK, embedding=HTTP),
     *(ProviderDefinition(key, spec.endpoint, account=spec, speed=spec.speed) for key, spec in DRIVERS.items()),
 )
 CATALOG = {entry.api_type: entry for entry in _DEFINITIONS}
@@ -135,3 +164,6 @@ if len(CATALOG) != len(_DEFINITIONS):
     raise ValueError("供应商协议重复注册")
 
 EXPORTABLE_TYPES = frozenset(key for key, entry in CATALOG.items() if entry.exportable)
+CHAT_ENDPOINTS = {
+    prefix: entry.chat for entry in _DEFINITIONS if entry.exportable for prefix in (entry.api_type, entry.chat_prefix)
+}

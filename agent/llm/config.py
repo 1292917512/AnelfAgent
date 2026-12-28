@@ -47,7 +47,6 @@ API_TYPE_VOLCENGINE = "volcengine"
 API_TYPE_DASHSCOPE = "dashscope"
 
 API_TYPES = tuple(CATALOG)
-_LITELLM_PREFIX_MAP = {key: entry.prefix or key for key, entry in CATALOG.items() if entry.exportable}
 
 _RESERVED_REQUEST_PARAMS = frozenset({
     "model", "messages", "prompt", "input", "tools", "tool_choice",
@@ -57,21 +56,6 @@ _RESERVED_REQUEST_PARAMS = frozenset({
 
 # 各 api_type 的默认接口地址（留空 base_url 时的兜底，供 UI 与远程拉取共用）
 DEFAULT_BASE_URLS = {key: entry.endpoint for key, entry in CATALOG.items() if entry.endpoint and entry.exportable}
-
-
-def litellm_provider(api_type: str) -> str:
-    """模型标识和 Responses 桥接必须使用同一个适配器名称。"""
-    return _LITELLM_PREFIX_MAP.get(api_type, API_TYPE_OPENAI)
-
-
-def litellm_model_name(api_type: str, model: str, *, embedding: bool = False) -> str:
-    """保持已有的协议前缀，探测和实际调用使用同一模型标识。"""
-    prefix = litellm_provider(api_type)
-    if prefix == "ollama_chat":
-        prefix = "ollama" if embedding else "ollama_chat"
-        if model.startswith(("ollama/", "ollama_chat/")):
-            model = model.partition("/")[2]
-    return model if model.startswith(f"{prefix}/") else f"{prefix}/{model}"
 
 
 class ModelRevisionConflict(ValueError):
@@ -392,12 +376,12 @@ class LLMClientConfig:
     @property
     def litellm_model(self) -> str:
         """计算 litellm 聊天模型标识符（provider_prefix/model）。"""
-        return litellm_model_name(self.api_type, self.model)
+        return CATALOG[self.api_type].model_name(self.model)
 
     @property
     def litellm_embed_model(self) -> str:
         """计算 litellm embedding 模型标识符（Ollama 使用 ollama/ 前缀）。"""
-        return litellm_model_name(self.api_type, self.model, embedding=True)
+        return CATALOG[self.api_type].model_name(self.model, embedding=True)
 
     @property
     def use_flat_image_url(self) -> bool:

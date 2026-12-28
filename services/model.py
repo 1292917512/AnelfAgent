@@ -351,10 +351,10 @@ class ModelService:
     @staticmethod
     def get_model_info(model: str, api_type: str = "openai") -> Dict[str, Any]:
         """通过 litellm 查询模型的能力和参数上限。"""
-        from agent.llm.config import litellm_model_name
         from agent.llm.model_info import get_model_info, model_types_for_mode
 
-        info = get_model_info(litellm_model_name(api_type, model))
+        provider = CATALOG.get(api_type)
+        info = get_model_info(provider.model_name(model)) if provider and provider.exportable else {}
         if not info:
             return {"found": False}
         types = model_types_for_mode(str(info.get("mode", "")))

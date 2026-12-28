@@ -149,6 +149,14 @@ async def test_anthropic_signed_thinking_roundtrip(settings: dict, monkeypatch: 
     assert messages[2]["content"][0]["tool_use_id"] == "toolu_1"
 
 
+@pytest.mark.parametrize("api_type", ["unknown", "chatgpt_plan"])
+async def test_probe_rejects_unknown_or_account_only_protocols(api_type: str) -> None:
+    from agent.llm.probe import probe_capabilities
+
+    with pytest.raises(ValueError, match="不支持通用模型探测"):
+        await probe_capabilities("http://127.0.0.1:1", "", "test", api_type=api_type)
+
+
 @pytest.mark.parametrize(("api_type", "model", "base", "endpoint"), [
     ("openai", "gpt-4.1", "/v1/chat/completions", "/v1/chat/completions"),
     ("anthropic", "claude-sonnet-4", "/v1/messages", "/v1/messages"),

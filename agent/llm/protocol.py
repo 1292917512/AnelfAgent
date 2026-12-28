@@ -6,6 +6,15 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import FrozenSet
 
+from agent.llm.builtin_specs import BUILTIN_ITEMS, BUILTIN_TOOL_TYPES, BUILTINS, BuiltinSpec
+from agent.llm.providers.catalog import CATALOG
+
+__all__ = [
+    "BUILTINS", "BUILTIN_ITEMS", "BUILTIN_TOOL_TYPES", "CHAT_PROTOCOLS", "BuiltinSpec",
+    "ChatProtocol", "ProviderCapability", "TransportMode", "get_provider_capability",
+    "is_native_responses_provider", "resolve_chat_protocol",
+]
+
 
 class ChatProtocol(str, Enum):
     """模型对话协议。"""
@@ -72,71 +81,16 @@ _UNSUPPORTED = ProviderCapability(
 
 CHAT_PROTOCOLS: FrozenSet[str] = frozenset(item.value for item in ChatProtocol)
 
-_NATIVE_API_TYPES: FrozenSet[str] = frozenset({"openai", "azure"})
-
-_BRIDGE_API_TYPES: FrozenSet[str] = frozenset({
-    "anthropic",
-    "gemini",
-    "bedrock",
-    "vertex_ai",
-    "deepseek",
-    "groq",
-    "mistral",
-    "openrouter",
-    "together_ai",
-    "fireworks_ai",
-    "xai",
-    "volcengine",
-    "dashscope",
-    "ollama",
-    "cohere",
-    "huggingface",
-    "cloudflare",
-    "perplexity",
-    "cerebras",
-    "sambanova",
-})
-
-
-@dataclass(frozen=True, slots=True)
-class BuiltinSpec:
-    """协议工具声明与服务端回执的对应关系。只有明确只读的工具允许在终态后降级。"""
-
-    item: str
-    read_only: bool = False
-
-
-BUILTINS = {
-    "web_search": BuiltinSpec("web_search_call", read_only=True),
-    "web_search_preview": BuiltinSpec("web_search_call", read_only=True),
-    "file_search": BuiltinSpec("file_search_call", read_only=True),
-    "code_interpreter": BuiltinSpec("code_interpreter_call"),
-    "computer_use": BuiltinSpec("computer_call"),
-    "computer_use_preview": BuiltinSpec("computer_call"),
-    "image_generation": BuiltinSpec("image_generation_call"),
-    "mcp": BuiltinSpec("mcp_call"),
-    "local_shell": BuiltinSpec("local_shell_call"),
-    "shell": BuiltinSpec("shell_call"),
-    "apply_patch": BuiltinSpec("apply_patch_call"),
-    "web_extractor": BuiltinSpec("web_extractor_call"),
-    "t2i_search": BuiltinSpec("t2i_search_call"),
-    "i2i_search": BuiltinSpec("i2i_search_call"),
-}
-BUILTIN_TOOL_TYPES: FrozenSet[str] = frozenset(BUILTINS)
-BUILTIN_ITEMS: FrozenSet[str] = frozenset(spec.item for spec in BUILTINS.values())
-
-
 def get_provider_capability(api_type: str) -> ProviderCapability:
     """返回指定 api_type 的 Responses 能力矩阵。"""
-    if api_type in _NATIVE_API_TYPES:
-        return _NATIVE
-    if api_type in _BRIDGE_API_TYPES:
-        return _BRIDGE
-    return _UNSUPPORTED
+    provider = CATALOG.get(api_type)
+    if provider is None or not provider.exportable:
+        return _UNSUPPORTED
+    return _NATIVE if provider.native_responses else _BRIDGE
 
 
 def is_native_responses_provider(api_type: str) -> bool:
-    return api_type in _NATIVE_API_TYPES
+    return get_provider_capability(api_type).create == TransportMode.NATIVE
 
 
 def resolve_chat_protocol(

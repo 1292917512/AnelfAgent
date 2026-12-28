@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
-from agent.llm.protocol import BUILTIN_TOOL_TYPES
+from agent.llm.builtin_specs import BUILTIN_TOOL_TYPES
 from core.network import ProxyMode
 
 from .openai_speed import CHATGPT_SPEED, account_speeds

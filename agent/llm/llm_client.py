@@ -93,7 +93,7 @@ from agent.llm.types import (
     TextCompletionResult,
     VideoContent,
 )
-from agent.llm.url_utils import join_endpoint, litellm_api_base
+from agent.llm.url_utils import join_endpoint
 from core.entity import BaseEntity, EntityType
 from core.log import debug, info, log
 
@@ -235,7 +235,7 @@ class LLMClient(BaseEntity):
     @property
     def _litellm_api_base(self) -> str:
         """Chat 与 Responses 共享实际适配器要求的基础地址。"""
-        return litellm_api_base(self.config.base_url, self.config.api_type)
+        return CATALOG[self.config.api_type].chat.api_base(self.config.base_url)
 
     def _apply_extra_headers(self, kwargs: Dict[str, Any]) -> None:
         """注入自定义请求头（用户配置最后合并，可覆盖鉴权头等任意头）。
@@ -448,7 +448,7 @@ class LLMClient(BaseEntity):
                         request, ChatProtocol.CHAT_COMPLETIONS, self.config.api_type,
                         thinking=self.config.thinking_for(ChatProtocol.CHAT_COMPLETIONS),
                     )
-                async with model_request(self._get_http_client(), self.config.api_type):
+                async with model_request(self._get_http_client(), CATALOG[self.config.api_type].chat, request):
                     response = await litellm.acompletion(**request)
                 if request_observer and request_observer.speed and not request.get("stream"):
                     request_observer.speed.observe(response)
@@ -569,7 +569,7 @@ class LLMClient(BaseEntity):
         if stream:
             kwargs["stream"] = True
 
-        if not CATALOG[self.config.api_type].chat_sdk:
+        if CATALOG[self.config.api_type].chat.client == "handler":
             kwargs["client"] = self._get_http_handler()
 
         from agent.llm.prompt_cache import session_cache_key
@@ -653,8 +653,7 @@ class LLMClient(BaseEntity):
     def _ensure_configured(self) -> None:
         if not self.config.model.strip():
             raise LLMNotConfiguredError("尚未配置可用的 LLM 模型")
-        if self.config.api_type == API_TYPE_OLLAMA:
-            _mi.ensure_ollama_metadata(self.config.litellm_model)
+        _mi.ensure_request_metadata(self.config.litellm_model)
 
     def _resolve_tool_choice(self, tool_choice: Any) -> Any:
         """端点不接受强制工具选择时，将强制值降级为 auto。
@@ -876,9 +875,7 @@ class LLMClient(BaseEntity):
             extra_body={**self.config.extra_params, **self.config.extra_body},
             extra_headers=self.config.extra_headers or None,
             http_client=http_client,
-            http_handler=self._get_http_handler() if (
-                is_native_responses_provider(self.config.api_type) or not CATALOG[self.config.api_type].chat_sdk
-            ) else None,
+            http_handler=self._get_http_handler() if CATALOG[self.config.api_type].responses.client == "handler" else None,
         )
 
     async def responses_create(self, **kwargs: Any) -> Any:
@@ -1192,7 +1189,7 @@ class LLMClient(BaseEntity):
             tag="模型",
         )
         capture = _rp.ChatUsageCapture()
-        if CATALOG[self.config.api_type].chat_sdk:
+        if CATALOG[self.config.api_type].chat.client == "sdk":
             kwargs.setdefault("logger_fn", capture.observe)
         resp = await self._start_completion(kwargs, request_observer)
         if request_observer and request_observer.builtin and (choices := getattr(resp, "choices", None)):
@@ -1495,7 +1492,8 @@ class LLMClient(BaseEntity):
         }
         if self.config.embedding_dims > 0:
             kwargs["dimensions"] = self.config.embedding_dims
-        if api_base := litellm_api_base(self.config.base_url, self.config.api_type, embedding=True):
+        endpoint = CATALOG[self.config.api_type].embedding
+        if api_base := endpoint.api_base(self.config.base_url):
             kwargs["api_base"] = api_base
         if self.config.api_key:
             kwargs["api_key"] = self.config.api_key
@@ -1508,9 +1506,9 @@ class LLMClient(BaseEntity):
         if body:
             kwargs["extra_body"] = body
         self._apply_extra_headers(kwargs)
-        if CATALOG[self.config.api_type].embedding_handler:
+        if endpoint.client == "handler":
             kwargs["client"] = self._get_http_handler()
-        async with model_request(self._get_http_client(), self.config.api_type, embedding_timeout=kwargs["timeout"]):
+        async with model_request(self._get_http_client(), endpoint, kwargs):
             resp = await litellm.aembedding(**kwargs)
         return [item["embedding"] for item in resp.data]
 

@@ -19,12 +19,10 @@ from agent.llm.config import (
     API_TYPE_GEMINI,
     API_TYPE_OLLAMA,
     API_TYPE_OPENAI,
-    litellm_model_name,
 )
-from agent.llm.model_info import ensure_ollama_metadata
+from agent.llm.model_info import ensure_request_metadata
 from agent.llm.network import ModelHTTPClient, ModelHTTPHandler, model_request
 from agent.llm.providers.catalog import CATALOG
-from agent.llm.url_utils import litellm_api_base
 from core.network import ProxyMode
 from core.sanitizer import sanitize_text
 
@@ -81,12 +79,14 @@ async def probe_capabilities(
     HTTP 客户端和 SDK 缓存的 handler 共用模型请求级网络路由。
     返回的详情文本一律经脱敏，避免异常中夹带的凭证泄露到 Web 层。
     """
-    litellm_model = litellm_model_name(api_type, model)
-    if api_type == API_TYPE_OLLAMA:
-        ensure_ollama_metadata(litellm_model)
+    provider = CATALOG.get(api_type)
+    if provider is None or not provider.exportable:
+        raise ValueError("所选连接不支持通用模型探测")
+    litellm_model = provider.model_name(model)
+    ensure_request_metadata(litellm_model)
 
     probe_kw: Dict[str, Any] = {
-        "api_base": litellm_api_base(base_url, api_type),
+        "api_base": provider.chat.api_base(base_url),
         "api_key": api_key,
         "timeout": timeout,
         "temperature": 0.7,
@@ -95,8 +95,7 @@ async def probe_capabilities(
     evidence = _ProbeEvidence()
     client = ModelHTTPClient(lambda: proxy_mode, timeout)
     client.event_hooks["request"].append(evidence.observe)
-    provider = CATALOG.get(api_type, CATALOG[API_TYPE_OPENAI])
-    handler = None if provider.chat_sdk else ModelHTTPHandler(lambda: proxy_mode, 1, timeout)
+    handler = ModelHTTPHandler(lambda: proxy_mode, 1, timeout) if provider.chat.client == "handler" else None
     if handler is not None:
         probe_kw["client"] = handler
         handler.client.event_hooks["request"].append(evidence.observe)
@@ -109,7 +108,7 @@ async def probe_capabilities(
     }
 
     try:
-        async with model_request(client, api_type):
+        async with model_request(client, provider.chat, probe_kw):
             result.update(await _probe_tools(litellm_model, probe_kw, evidence))
             result.update(await _probe_vision(litellm_model, probe_kw, evidence, api_type))
     finally:

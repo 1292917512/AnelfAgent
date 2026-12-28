@@ -285,7 +285,10 @@ ChatGPT 设置里的名称只用于显示。相同账号和工作区使用同一
 
 ### 模型标识与请求地址
 
-对话、向量和能力探测共用 `litellm_model_name` 与 `litellm_api_base`。保留网关前缀，
+供应商目录 `providers/catalog.py` 声明 Chat、向量端点与原生 Responses 能力。
+每种端点用 `Endpoint` 声明客户端绑定方式、模型前缀和地址转换。桥接 Responses 复用
+Chat 契约。对话、向量、能力探测与模型信息查询共用 `ProviderDefinition.model_name`。
+端点保留网关前缀，
 仅按适配器契约处理已知端点。Anthropic 在基础地址后追加 `/v1/messages`，
 Ollama 的原生请求走 `/api`，Cohere 的版本地址补齐对应的 `/chat` 或 `/embed`。
 模型列表查询仍使用原连接地址。工具、图片探测以传输层实际携带测试字段并收到成功响应为准，

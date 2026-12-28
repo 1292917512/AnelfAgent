@@ -52,25 +52,6 @@ def split_endpoint_suffix(base_url: str) -> Tuple[str, Optional[str]]:
     return url, None
 
 
-def litellm_api_base(base_url: str, provider: str, *, embedding: bool = False) -> str:
-    """按实际传输协议处理路径，保留网关前缀和用户配置的模型列表地址。"""
-    base, _ = split_endpoint_suffix(base_url)
-    if provider == "anthropic":
-        # Messages 适配器会自动追加 /v1/messages。
-        return base.removesuffix("/v1")
-    if provider in {"ollama", "ollama_chat"}:
-        # 原生接口追加 /api/...，同一个连接也可填 OpenAI 兼容的 /v1。
-        for suffix in ("/api/chat", "/api/generate", "/api/embed", "/api/embeddings", "/v1"):
-            if base.endswith(suffix):
-                return base.removesuffix(suffix)
-    if provider in {"cohere", "cohere_chat"}:
-        # Cohere 适配器把显式 api_base 当作最终端点。自定义非版本路径保持不变。
-        version = base.removesuffix("/chat").removesuffix("/embed")
-        if version.endswith(("/v1", "/v2")):
-            return version + ("/embed" if embedding else "/chat")
-    return base
-
-
 def infer_chat_protocol(base_url: str) -> Optional[str]:
     """按 URL 末段推断对话协议。
 

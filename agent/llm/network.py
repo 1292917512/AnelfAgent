@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from threading import Lock
@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterator, TypeVar
 import httpx
 import litellm
 
+from agent.llm.providers.endpoints import Endpoint
 from core.network import AsyncNetworkTransport, ProxyMode, async_network_client
 
 
@@ -105,13 +106,13 @@ def model_network(client: ModelHTTPClient | None) -> Iterator[_SessionClient | N
 
 @asynccontextmanager
 async def model_request(
-    client: ModelHTTPClient | None, api_type: str, *, embedding_timeout: float | None = None,
+    client: ModelHTTPClient | None, endpoint: Endpoint, request: Mapping[str, Any],
 ) -> AsyncIterator[None]:
     """路由首次请求，包括 LiteLLM 忽略 client 参数、固定使用共享 handler 的适配器。"""
     with model_network(client) as session:
-        if session is not None:
-            handler = _shared_handler(api_type, embedding_timeout)
-            if handler is not None and handler.client is not session:
+        if session is not None and callable(endpoint.client):
+            handler = endpoint.client(request.get("timeout"))
+            if handler.client is not session:
                 # 共享 handler 不持有任何模型的连接池。首次使用时替换默认客户端，
                 # 在让出事件循环前完成切换，并发请求始终按各自的 ContextVar 路由。
                 previous = handler.client
@@ -119,22 +120,6 @@ async def model_request(
                 if not isinstance(previous, _SessionClient):
                     await previous.aclose()
         yield
-
-
-def _shared_handler(api_type: str, embedding_timeout: float | None) -> litellm.AsyncHTTPHandler | None:
-    """通过 SDK 的工厂获取实际 handler，沿用其事件循环隔离和缓存淘汰机制。"""
-    if api_type not in {"cohere", "gemini", "ollama"}:
-        return None
-    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
-
-    if embedding_timeout is None:
-        if api_type == "cohere":
-            return get_async_httpx_client("cohere_chat", params={"ssl_verify": None})
-    elif api_type == "gemini":
-        return get_async_httpx_client("vertex_ai", params={"timeout": embedding_timeout})
-    elif api_type == "ollama":
-        return litellm.module_level_aclient
-    return None
 
 
 _Item = TypeVar("_Item")
