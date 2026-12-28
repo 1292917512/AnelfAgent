@@ -516,10 +516,7 @@ async def recall(
                 scope_type, scope_id = tag.split(":", 1)
                 from agent.messages import build_entity_scope
 
-                adapter, separator, base_id = scope_id.partition(":")
-                entity_scope = build_entity_scope(
-                    scope_type, adapter if separator else "", base_id if separator else adapter
-                )
+                entity_scope = build_entity_scope(scope_type, "", scope_id)
                 break
         pool_multiplier = cognee_config.recall_pool_multiplier * (2 if is_deep else 1)
         # 实体标签 → 图谱节点：邻域查询（relations 字段）与 cognee node_name

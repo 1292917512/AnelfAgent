@@ -89,7 +89,7 @@ def replace_tags(text: str, replace: Callable[[str, str], str]) -> str:
 # 消息上下文元数据标签（渲染进对话历史、仅作系统元数据，禁止出现在出站文本中）。
 # nickname 已不再渲染（与 name 恒同值），保留剥离以覆盖存量历史行
 _META_TAG_NAMES = (
-    "time", "channel", "session_id", "message_id",
+    "time", "sent_at", "group_name", "channel", "session_id", "message_id",
     "group_id", "uid", "name", "nickname", "reply_to", "to_me", "kind", "push",
     "speaker_scope", "face_scope", "delivery_mode", "delivery_status", "delivery_scope",
     "recall_mode", "recall_background", "recall_tag",
@@ -220,6 +220,7 @@ def get_tag_desc() -> str:
 # 与工具使用相关的用法指引一并写入描述，不在提示词其他位置重复）
 time_tag = Tag(tag_name="time", tag_name_desc="对话时间")
 uid_tag = Tag(tag_name="uid", tag_name_desc="消息发送者的用户 ID，与 channel 联合识别身份，不同频道的同号用户不是同一人")
+group_name_tag = Tag(tag_name="group_name", tag_name_desc="频道提供的群名称")
 group_id_tag = Tag(tag_name="group_id", tag_name_desc="群组 ID，与 channel 联合识别群组，不同频道的同号群不是同一群")
 name_tag = Tag(tag_name="name", tag_name_desc="发送者用户名（身份识别以 uid 为准，name 可能变化）")
 channel_tag = Tag(

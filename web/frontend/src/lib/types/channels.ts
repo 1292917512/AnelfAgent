@@ -33,6 +33,7 @@ export interface ChannelTestHealthResult {
   capabilities?: string[];
   healthy?: boolean;
   health_detail?: string;
+  inbox?: { retrying: number; last_processed_at?: number | null };
   latency_ms?: number | null;
   last_error?: string | null;
   self_info?: ChannelSelfInfo;

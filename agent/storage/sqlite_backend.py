@@ -53,13 +53,18 @@ _LIVE_CHARS = 256_000
 
 
 def _without_arrival_time(content: str, ts_ns: int) -> str:
-    """只移除可信前缀中与入库时间对应的首个时间标签，保留正文里的所有标签。"""
+    """只移除可信前缀中与入库时间对应的到达和延迟时间标签，保留正文里的所有标签。"""
     offset = 0
-    for key, value in etag_all(content, prefix_only=True):
+    tags = etag_all(content, prefix_only=True)
+    for index, (key, value) in enumerate(tags):
         label = tag_label(key, value)
         if key == "time":
             if label == get_time_tag(ts_ns):
-                return content[:offset] + content[offset + len(label):]
+                end = offset + len(label)
+                # 重投时才超过迟到阈值的原事件仍是同一条来信。
+                if index + 1 < len(tags) and tags[index + 1][0] == "sent_at":
+                    end += len(tag_label(*tags[index + 1]))
+                return content[:offset] + content[end:]
             break
         offset += len(label)
     return content

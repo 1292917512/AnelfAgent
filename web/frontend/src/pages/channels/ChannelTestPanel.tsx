@@ -73,6 +73,10 @@ function ChannelChecks({ selected }: { selected: AdapterInfo }) {
   const healthRequest = useMutation({
     mutationFn: () => adaptersApi.testHealth(selected.key).then(response => response.data),
   });
+  const retryRequest = useMutation({
+    mutationFn: () => adaptersApi.retryInbound(selected.key).then(response => response.data),
+    onSuccess: () => healthRequest.mutate(),
+  });
   const sendRequest = useMutation({
     mutationFn: () => adaptersApi.testSend(selected.key, { chat_id: chatId.trim(), text: text.trim() }).then(response => response.data),
   });
@@ -123,6 +127,18 @@ function ChannelChecks({ selected }: { selected: AdapterInfo }) {
                 {health.health_detail && (
                   <p className="text-xs text-muted font-mono break-all">{health.health_detail}</p>
                 )}
+                {health.inbox?.last_processed_at && (
+                  <p className="text-xs text-muted">
+                    {t("test.lastProcessed")} {new Date(health.inbox.last_processed_at * 1000).toLocaleString()}
+                  </p>
+                )}
+                {health.inbox && health.inbox.retrying > 0 && (
+                  <Button size="sm" loading={retryRequest.isPending} onClick={() => retryRequest.mutate()}>
+                    {t("test.retryInbound")}
+                  </Button>
+                )}
+                {retryRequest.isError && <p role="alert">{apiErrorMessage(retryRequest.error, t("common:requestFailed"))}</p>}
+                {retryRequest.isSuccess && <p role="status">{t("test.retryCount", { count: retryRequest.data.scheduled })}</p>}
                 {health.last_error && (
                   <p className="text-xs text-danger break-all">
                     {t("test.lastError")}: {health.last_error}

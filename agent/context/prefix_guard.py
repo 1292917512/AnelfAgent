@@ -235,11 +235,9 @@ def note_scope_legal_break(scope_type: str, scope_id: str, reason: str) -> None:
     """
     try:
         from agent.messages import build_entity_scope
-        adapter, _, base_id = scope_id.partition(":")
-        prefix_guard.note_legal_break(
-            build_entity_scope(scope_type, adapter, base_id), reason)
-    except Exception:
-        pass
+        prefix_guard.note_legal_break(build_entity_scope(scope_type, "", scope_id), reason)
+    except Exception as exc:
+        log(f"登记前缀变化失败: {exc}", "DEBUG", tag="缓存")
 
 
 # 全局单例

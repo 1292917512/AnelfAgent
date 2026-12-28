@@ -331,15 +331,16 @@ class ChannelManager(BaseEntity):
 
         from agent.runtime.agent_app import get_agent_app
 
-        from .schemas import ChannelType as CT
-
         images, media_segments = self._extract_attachments(message)
 
         await get_agent_app().send_message(
             user_id=user_id,
             content=message.content,
             user_name=message.sender.user_name or user_id,
-            group_id=message.channel.channel_id if message.channel.channel_type == CT.GROUP else 0,
+            group_id=message.channel.channel_id if message.channel.channel_type == ChannelType.GROUP else 0,
+            group_name=message.channel.channel_name if message.channel.channel_name != message.channel.channel_id else "",
+            source_timestamp=message.timestamp,
+            wait_for_ingest=True,
             to_me=message.is_to_me,
             images=images,
             media_segments=media_segments,

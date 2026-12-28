@@ -208,7 +208,7 @@ class WeComChannel(WeComTools):
         info.update(online=online, detail=self._detail or ("已连接企业微信个人号" if online else self.status.value))
         return info
 
-    async def health_check(self) -> HealthStatus:
+    async def transport_health(self) -> HealthStatus:
         info = self.get_status_info()
         return HealthStatus(
             healthy=info["online"],

@@ -1,7 +1,7 @@
 """消息身份、会话归属与平台元数据渲染。
 
 模型看到系统生成的真实来源标签，换行后的外部正文不参与身份解析。
-Token：增加前缀分隔换行，带引用时增加短引用标识。
+Token：有群名、引用或显著投递延迟时增加短标签，正常到达不重复显示时间。
 缓存：仅影响新消息的会话层，不改稳定前缀和既有历史。
 """
 
@@ -19,6 +19,7 @@ from agent.llm.types import ImageContent
 from agent.memory.recall_policy import RecallPolicy
 from core.tags import (
     Tag,
+    format_time,
     get_time_tag,
     group_id_tag,
     kind_tag,
@@ -83,6 +84,7 @@ class Everything(Nothing):
     message_kind: str = "chat"
     # 消息到达时间（纳秒）：构造即到达，时间标签与对话历史入库均以它为准，保证时序
     created_ts_ns: int = Field(default_factory=time.time_ns)
+    source_ts_ns: int = 0
     _conversation_row_id: int = PrivateAttr(default=0)
     _reply_input_ids: frozenset[int] = PrivateAttr(default=frozenset())
     _reply_recovered: bool = PrivateAttr(default=False)
@@ -133,6 +135,8 @@ class Everything(Nothing):
             tag_name: str = tag.get_tag_name()
             if tag_name == time_tag.get_tag_name():
                 text_tags += get_time_tag(self.created_ts_ns)
+                if self.source_ts_ns and abs(self.source_ts_ns - self.created_ts_ns) >= 30_000_000_000:
+                    text_tags += tag_label("sent_at", format_time(self.source_ts_ns))
             elif tag_name == reply_to_tag.get_tag_name():
                 text_tags += self._render_reply_to_label()
             elif tag_name == to_me_tag.get_tag_name():

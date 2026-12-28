@@ -36,6 +36,10 @@ class TestPrefixLanes:
     def test_new_tags_require_unambiguous_structure(self, tag: str) -> None:
         assert apply_tag_gate([tag], {}).tags == []
 
+    def test_encoded_channel_name_and_subsession_are_valid(self) -> None:
+        tags = ["group:irc:~id:%23room", "user:qq:42#work"]
+        assert apply_tag_gate(tags, {}).tags == tags
+
     async def test_invalid_type_dropped(self, store) -> None:
         result = apply_tag_gate(["type:fact", "type:乱造"], await store.list_tags())
         assert result.tags == ["type:fact"]

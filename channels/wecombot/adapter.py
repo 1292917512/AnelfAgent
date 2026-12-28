@@ -119,7 +119,7 @@ class WeComBotChannel(ServiceChannel[WeComBotConfig]):
         info.update(online=online, detail=self._detail or ("企业微信已订阅" if online else self.status.value))
         return info
 
-    async def health_check(self) -> HealthStatus:
+    async def transport_health(self) -> HealthStatus:
         info = self.get_status_info()
         return HealthStatus(healthy=info["online"], detail=info["detail"], last_error=self._detail or None)
 

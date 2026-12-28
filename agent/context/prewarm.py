@@ -22,14 +22,14 @@ async def prewarm_scope_cache(
     get_tools: Callable[..., Awaitable[list[dict]]], timeout: float,
 ) -> None:
     """以会话的新前缀和工具目录执行一次有界预热调用。"""
-    from agent.messages import Everything, EverythingGroup
+    from agent.messages import Everything, EverythingGroup, parse_scope_id
 
-    adapter, _, base_id = scope_id.partition(":")
+    adapter, base_id, session_id = parse_scope_id(scope_id)
     anything: Everything
     if scope_type == "group":
-        anything = EverythingGroup(group_id=base_id, adapter_key=adapter)
+        anything = EverythingGroup(group_id=base_id, adapter_key=adapter, session_id=session_id)
     else:
-        anything = Everything(uid=base_id, adapter_key=adapter)
+        anything = Everything(uid=base_id, adapter_key=adapter, session_id=session_id)
     entity_scope = anything.entity_scope
 
     # 永久块（真实流程经召回提升进 context 层；预热不跑检索，直接取 pins 组装）

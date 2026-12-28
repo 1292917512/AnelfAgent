@@ -184,6 +184,31 @@ class ServiceChannel(BaseChannel[C]):
         )
 
     async def health_check(self) -> HealthStatus:
+        status = await self.transport_health()
+        # 启停时只报告连接状态。查询期间由同一个生命周期锁保护 SQLite 连接。
+        if self._life.locked() or self._inbox is None:
+            return status
+        async with self._life:
+            progress = await self.inbox.progress()
+        status.inbox = progress
+        if progress.pending:
+            status.detail += (f" · 待处理 {progress.pending}，处理中 {progress.processing}，"
+                              f"重试 {progress.retrying}，最早等待 {progress.oldest_seconds}s")
+            if progress.retrying:
+                status.detail += f"（最多 {progress.max_attempts} 次，{progress.last_error}）"
+        if not progress.running:
+            status.healthy = False
+            status.last_error = "频道收件箱已停止"
+        return status
+
+    async def retry_inbound(self) -> int:
+        """人工提前触发接收重试，仍经正常的队列和历史去重。"""
+        async with self._life:
+            if self.status != ChannelStatus.RUNNING:
+                raise RuntimeError("频道未运行")
+            return await self.inbox.retry_failed()
+
+    async def transport_health(self) -> HealthStatus:
         return HealthStatus(
             healthy=self.status == ChannelStatus.RUNNING and self._inbox is not None and self._self is not None,
             detail=self.status.value,

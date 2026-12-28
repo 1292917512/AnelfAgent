@@ -364,7 +364,7 @@ class SlackChannel(ServiceChannel[SlackConfig]):
             channel_type=ChannelType.PRIVATE if room.get("is_im") else ChannelType.GROUP,
         )
 
-    async def health_check(self) -> HealthStatus:
+    async def transport_health(self) -> HealthStatus:
         if self.status != ChannelStatus.RUNNING:
             return HealthStatus(healthy=False, detail=self.status.value)
         try:

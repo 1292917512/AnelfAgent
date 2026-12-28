@@ -516,8 +516,7 @@ class AutoCapturePipeline:
         """保存一个提取结果及其出处；写入失败交由批次检查点处理。"""
         store = self._journal.store
         scope_type, _, scope_id = scope_key.partition(":")
-        adapter, sep, base_id = scope_id.partition(":")
-        scope = build_entity_scope(scope_type, adapter if sep else "", base_id if sep else adapter)
+        scope = build_entity_scope(scope_type, "", scope_id)
         _, adapter, _, _ = parse_entity_scope(scope)
         from core.tags import strip_message_meta_tags
 

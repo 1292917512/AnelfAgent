@@ -62,6 +62,12 @@ GitHub push 只合并同分支、同一已知发起者的事件，避免将不�
 非聊天事件保留原有入队与唤醒策略，但不计入用户发言次数、群发言者列表或首次用户画像任务。
 内部后台通知的待处理信号标为 `system`，保留此前用户请求的时间水位，避免掩盖未处理对话。
 
+共享收件箱在向平台确认前先持久化事件。频道通过 `ChannelManager.dispatch_inbound` 等待感知层
+写入历史或核实重复，成功后才清空收件箱正文，模型生成不在等待范围内。附件准备和重试按会话
+保序，其他会话可独立进入同一感知队列。处理失败后自动退避，重连后继续。管理页的频道测试
+可查看等待时长和失败次数，也可提前唤醒仍在退避的来信，已受理事件不会重放。短时积压不触发
+自动重连。历史按本地到达顺序记录，平台时间相差至少 30 秒时另带 `sent_at` 标签。
+
 HTTP/HTTPS API 频道（标识 `http_api`）默认随服务启动，监听 `http://127.0.0.1:8091`。入站 /api/chat
 （文本 + images + media base64 落盘为媒体段）、/api/vision/push 与 WS /api/vision/stream
 （视觉单帧/持续推流，与 web 端共用 `push_external_frame`，判变注入由系统内部完成）、
@@ -97,6 +103,9 @@ exactly-once 或持久化 webhook 重试；完整接入步骤与交付边界见�
 出站目标在统一发送层一次解析为原生 ID、会话类型与子会话；明确的 `#session` 优先于
 当前会话继承。目标地址与 `channel_id` 或显式 `session_id` 冲突时，在投递前拒绝。
 文本、媒体、频道工具与实体 SDK 使用同一解析结果完成实际投递、历史记录和回执。
+群和个人同号时可以沿用当前会话的来路，跨会话须用 `group:`、`user:` 或完整地址消歧。
+管理页测试复用文本寻址和回执解析，不写对话历史。需要唯一原消息的频道用
+`ReplyPolicy(reply_to_origin=True)` 声明，自动正文仅在当前作用域的来路可确定时提交最终回复。
 `switch_session` 不改变调用方上下文或默认收件人。主 Driver 的顶层回复和自主工作中返回
 `yield_requested`：本批工具完成后用目标会话的独立上下文回复，随后自动回到原任务；
 其他执行中返回 `queued`，登记后续独立回复。已排队的目标不重复写通知或抬高消息水位，
@@ -160,6 +169,8 @@ exactly-once 或持久化 webhook 重试；完整接入步骤与交付边界见�
 - 构造一律 `build_entity_scope()`，解析一律 `parse_entity_scope()`（返回
   scope_type/adapter/base_id/session_id，兼容无 adapter 旧格式），会话合法性判据
   `is_conversation_scope()`（可路由 = user_/group_ 且含频道前缀），**禁止手工 f-string 拼接**
+- 原生 ID 含井号或以保留前缀 `~id:` 起始时，构造函数自动做可逆转义。调用者传原生值，
+  新建记忆标签使用已编码的规范地址。旧历史中的井号频道名仍可解析。
 - 元决策 decide 的 target 一律经 `decisions.normalize_target_scope` 规范化后才可用
   （见[思维分册](mind-architecture.md)）
 - 记忆标签同构：`user:{adapter}:{uid}`；存量数据由 `agent/storage/scope_migrate.py` 启动自动

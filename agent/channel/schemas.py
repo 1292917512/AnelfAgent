@@ -248,10 +248,24 @@ class ChannelInfo(BaseModel):
 # ======================================================================
 
 
+class InboxProgress(BaseModel):
+    """收件箱处理进度，无消息正文和收件人信息。"""
+
+    pending: int
+    processing: int
+    retrying: int
+    oldest_seconds: int
+    max_attempts: int
+    last_error: str = ""
+    last_processed_at: float | None = None
+    running: bool = True
+
+
 class HealthStatus(BaseModel):
     """频道健康状态。"""
 
     healthy: bool
+    inbox: InboxProgress | None = None
     detail: str = ""
     last_error: Optional[str] = None
     last_success_at: Optional[float] = None

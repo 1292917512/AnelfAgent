@@ -45,6 +45,16 @@ class AgentEvent:
 
     type: str  # "message" | "notice" | "command" | ...
     payload: dict[str, Any] = field(default_factory=dict)
+    processed: asyncio.Future[None] | None = field(default=None, repr=False, compare=False)
+
+    def finish(self, error: Exception | None = None) -> None:
+        """在消费循环所属线程交还结果。已退出的收件人可用原事件重投。"""
+        if self.processed is None or self.processed.done():
+            return
+        if error is None:
+            self.processed.set_result(None)
+        else:
+            self.processed.set_exception(error)
 
 
 @dataclass
@@ -108,6 +118,8 @@ class AgentApp:
     async def start(self) -> None:
         if self._running:
             return
+        if self._task is not None:
+            raise RuntimeError("运行时正在停止")
         self._main_loop = asyncio.get_running_loop()
         self._status = AgentStatus.STARTING
         self._running = True
@@ -122,12 +134,19 @@ class AgentApp:
         self._status = AgentStatus.STOPPING
         self._running = False
         if self._task:
+            try:
+                await asyncio.wait_for(self._queue.join(), timeout=2)
+            except TimeoutError:
+                log("运行时停止时有未完成来信，交还收件箱重投", "WARNING")
             self._task.cancel()
             try:
                 await self._task
             except asyncio.CancelledError:
                 pass  # 取消属正常关闭流程（正常控制流，非异常）
             self._task = None
+        while not self._queue.empty():
+            self._queue.get_nowait().finish(RuntimeError("运行时在受理前停止"))
+            self._queue.task_done()
         self._status = AgentStatus.STOPPED
         await event_bus.emit(EVENT_AGENT_STOPPED, {"uptime": self._stats.uptime})
 
@@ -135,10 +154,16 @@ class AgentApp:
     # 输入接口
     # ------------------------------------------------------------------
 
-    async def submit(self, event: AgentEvent) -> None:
-        """向运行时提交通用事件（在当前事件循环中执行）。"""
-        await self._ensure_started()
+    async def submit(self, event: AgentEvent, *, wait_for_ingest: bool = False) -> None:
+        """可选等待感知处理完成，交接持久来信无需等待模型回复。"""
+        await self.start()
+        if wait_for_ingest:
+            if self._task is asyncio.current_task():
+                raise RuntimeError("不能在消费循环中等待自身受理")
+            event.processed = asyncio.get_running_loop().create_future()
         self._enqueue(event)
+        if event.processed is not None:
+            await event.processed
 
     def _enqueue(self, event: AgentEvent) -> None:
         """非阻塞入队；满载时拒绝新请求并保留已受理事件。"""
@@ -164,6 +189,9 @@ class AgentApp:
         reply_content: str = "",
         trigger_mind: bool = True,
         message_kind: str = "chat",
+        wait_for_ingest: bool = False,
+        source_timestamp: float = 0,
+        group_name: str = "",
     ) -> None:
         """便捷方法：提交一条消息事件（适配器推荐使用此方法）。
 
@@ -188,6 +216,8 @@ class AgentApp:
             "content": content,
             "user_name": user_name,
             "group_id": group_id,
+            "group_name": group_name,
+            "source_timestamp": source_timestamp,
             "to_me": to_me,
             "adapter_key": adapter_key,
             "message_id": resolved_message_id,
@@ -205,24 +235,13 @@ class AgentApp:
             payload["media_segments"] = media_segments
 
         event = AgentEvent(type="message", payload=payload)
-        await self._ensure_started()
-
-        # 检测跨循环调用（如 Telegram 独立线程 → 主循环）
-        try:
-            current_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            current_loop = None
-
-        if (
-            self._main_loop is not None
-            and current_loop is not None
-            and self._main_loop is not current_loop
-            and self._main_loop.is_running()
-        ):
-            future = asyncio.run_coroutine_threadsafe(self.submit(event), self._main_loop)
-            await asyncio.wrap_future(future)
+        # 回执与消费队列同属主循环，跨线程只传递整个提交操作。
+        loop = self._main_loop
+        if loop is not None and loop is not asyncio.get_running_loop() and loop.is_running():
+            pending = asyncio.run_coroutine_threadsafe(self.submit(event, wait_for_ingest=wait_for_ingest), loop)
+            await asyncio.wrap_future(pending)
         else:
-            self._enqueue(event)
+            await self.submit(event, wait_for_ingest=wait_for_ingest)
 
     # ------------------------------------------------------------------
     # 状态查询
@@ -252,18 +271,8 @@ class AgentApp:
     # 内部处理
     # ------------------------------------------------------------------
 
-    async def _ensure_started(self) -> None:
-        if self._running:
-            return
-        self._main_loop = asyncio.get_running_loop()
-        self._running = True
-        self._stats.start_time = time.time()
-        self._status = AgentStatus.RUNNING
-        self._task = asyncio.create_task(self._run_loop(), name="agent.agent_core.AgentApp")
-        await event_bus.emit(EVENT_AGENT_STARTED, {"time": self._stats.start_time})
-
     async def _run_loop(self) -> None:
-        while self._running:
+        while self._running or not self._queue.empty():
             event = await self._queue.get()
             self._status = AgentStatus.PROCESSING
             try:
@@ -271,7 +280,11 @@ class AgentApp:
                     await self._handler(event)
                 else:
                     await self._default_handler(event)
+            except asyncio.CancelledError:
+                event.finish(RuntimeError("运行时在受理中断开"))
+                raise
             except Exception as exc:
+                event.finish(exc)
                 self._stats.error_count += 1
                 self._stats.last_error = str(exc)
                 self._status = AgentStatus.ERROR
@@ -290,6 +303,8 @@ class AgentApp:
                         "message_id": event.payload.get("message_id", ""),
                         "chat_id": event.payload.get("session_id") or "default",
                     })
+            else:
+                event.finish()
             finally:
                 self._queue.task_done()
                 # ERROR 状态保留到下一个事件到来再被覆盖，便于外部观测最近一次失败
@@ -304,7 +319,6 @@ class AgentApp:
             self._stats.last_message_time = time.time()
 
             await event_bus.emit(EVENT_MESSAGE_RECEIVED, payload)
-
 
             anything = _build_message_everything(payload)
             anything.set_text_content(str(payload.get("content", "")))
@@ -344,6 +358,7 @@ def _build_message_everything(payload: dict[str, Any]) -> Everything:
         msg = MessageGroupUser(
             uid=user_id,
             group_id=group_id,
+            group_name=payload.get("group_name", ""),
             user_name=user_name,
             to_me=to_me,
             images=images,
@@ -371,5 +386,8 @@ def _build_message_everything(payload: dict[str, Any]) -> Everything:
             message_kind=message_kind,
         )
     msg._received_ns = int(payload.get("received_ns") or msg.created_ts_ns)
+    stamp = payload.get("source_timestamp")
+    if isinstance(stamp, (int, float)) and 0 < stamp < 253402214400:
+        msg.source_ts_ns = int(stamp * 1_000_000_000)
     msg.reply_reasoning = payload.get("reply_reasoning")
     return msg

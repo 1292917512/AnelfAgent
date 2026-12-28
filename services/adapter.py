@@ -168,6 +168,8 @@ class AdapterService:
         health = await channel.check_health()
         result["healthy"] = health.healthy
         result["health_detail"] = health.detail
+        if health.inbox is not None:
+            result["inbox"] = health.inbox.model_dump()
         result["latency_ms"] = health.latency_ms
         result["last_error"] = health.last_error
 
@@ -182,6 +184,21 @@ class AdapterService:
         except Exception:
             pass  # Bot 身份获取失败不影响健康检查主结果
         return result
+
+    @staticmethod
+    async def retry_channel_inbound(key: str) -> int:
+        """仅唤醒正等待退避的收件事件，不对外发送消息。"""
+        from agent.channel import get_channel_manager
+
+        if not is_ready():
+            raise RuntimeError("运行时未就绪")
+        channel = get_channel_manager().get(key)
+        if channel is None:
+            raise KeyError(key)
+        retry = getattr(channel, "retry_inbound", None)
+        if not callable(retry):
+            raise RuntimeError("该频道不支持来信重试")
+        return int(await retry())
 
     @staticmethod
     async def test_channel_send(key: str, chat_id: str, text: str) -> Dict[str, Any]:

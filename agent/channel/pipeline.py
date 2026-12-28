@@ -32,5 +32,7 @@ class InputPipeline:
     async def ingest(self, anything: Everything) -> None:
         """处理输入消息并分发给所有消费者。"""
         log(f"管道接收消息: {str(anything)[:80]}", "DEBUG", tag="通道")
+        if not self._consumers:
+            raise RuntimeError("未注册入站消息消费者")
         for consumer in self._consumers:
             await consumer.feel(anything)

@@ -84,3 +84,118 @@ async def test_processing_failure_reports_own_message_and_chat() -> None:
     finally:
         await app.stop()
         event_bus.off_by_owner("test.delivery")
+
+
+@pytest.mark.parametrize("stage", ["before_enqueue", "before_commit", "after_commit"])
+async def test_interrupted_inbox_replay_commits_once_and_keeps_pending(tmp_path, sqlite, monkeypatch, stage):
+    import time
+
+    from agent.channel.manager import ChannelManager
+    from agent.channel.pipeline import InputPipeline
+    from agent.mind.perception import persist_inbound
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+    from channels._shared.inbox import ChannelInbox
+    from channels._shared.incoming import incoming
+    from core.tags import etag_all, strip_message_meta_tags
+
+    app = AgentApp()
+    pipeline = InputPipeline()
+    app._runtime = SimpleNamespace(pipeline=pipeline)
+    monkeypatch.setattr("agent.runtime.agent_app.get_agent_app", lambda: app)
+    manager = ChannelManager()
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    path = tmp_path / "test.sqlite"
+    entered, release = asyncio.Event(), asyncio.Event()
+    msg = incoming("matrix", room="room", room_name="设计组", user="me", group=True, mentioned=True,
+                   mid="native", timestamp=time.time() - 3600, text="换个时间")
+    accepted = []
+
+    async def pause(at: str) -> None:
+        if at == stage:
+            entered.set()
+            await release.wait()
+
+    async def consume(item):
+        await pause("before_commit")
+        accepted.append(await persist_inbound(data, item))
+        await pause("after_commit")
+
+    async def receive(event):
+        await pause("before_enqueue")
+        await manager.dispatch_inbound(SimpleNamespace(channel_id="matrix"), event)
+
+    pipeline.register_consumer(SimpleNamespace(feel=consume))
+    box = await ChannelInbox.open(path, receive)
+    try:
+        await box.put("k1", msg)
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        assert (await box.progress()).pending == 1
+        await box.close()
+        release.set()
+        await asyncio.wait_for(app._queue.join(), timeout=3)
+        box = await ChannelInbox.open(path, receive)
+        await box.put("k1", msg)
+        async with asyncio.timeout(3):
+            while (await box.progress()).pending:
+                await asyncio.sleep(0.01)
+        assert accepted.count(True) == 1
+        rows = await sqlite.pending_window("group", "matrix:room")
+        assert len(rows) == 1
+        tags = dict(etag_all(rows[0]["content"], prefix_only=True))
+        assert tags["sent_at"] != tags["time"] and tags["group_name"] == "设计组"
+        assert strip_message_meta_tags(rows[0]["content"]).strip() == "换个时间"
+    finally:
+        release.set()
+        await box.close()
+        await app.stop()
+
+
+async def test_awaited_ingest_propagates_failure_and_cross_loop_completion() -> None:
+    app = AgentApp()
+    app.set_handler(AsyncMock(side_effect=[OSError("temporary"), None]))
+    await app.start()
+    try:
+        with pytest.raises(OSError, match="temporary"):
+            await app.send_message(user_id="peer", content="one", wait_for_ingest=True)
+        await asyncio.wait_for(asyncio.to_thread(
+            asyncio.run, app.send_message(user_id="peer", content="two", wait_for_ingest=True),
+        ), timeout=3)
+        assert app.stats.error_count == 1
+    finally:
+        await app.stop()
+
+
+async def test_inbox_health_and_operator_retry_only_wake_failed_inputs(tmp_path, monkeypatch):
+    from agent.channel.manager import ChannelManager
+    from channels._shared.incoming import incoming
+    from channels._shared.tests.transport import local
+    from channels.twilio_sms.adapter import TwilioSmsChannel
+    from services import adapter
+
+    mgr = ChannelManager()
+    ch = TwilioSmsChannel()
+    mgr._channels[ch.channel_id] = ch
+    monkeypatch.setattr("agent.channel.get_channel_manager", lambda: mgr)
+    monkeypatch.setattr(adapter, "is_ready", lambda: True)
+    svc = adapter.AdapterService()
+    async with local(ch, tmp_path) as queue:
+        receive = ch.inbox._receive
+
+        async def fail_once(msg):
+            ch.inbox._receive = receive
+            raise OSError("transient")
+
+        ch.inbox._receive = fail_once
+        await ch.accept(incoming("twilio_sms", room="r", user="r", mid="1", text="hello"))
+        async with asyncio.timeout(4):
+            while not (await ch.inbox.progress()).retrying:
+                await asyncio.sleep(0.01)
+            state = await svc.test_channel_health(ch.channel_id)
+            assert state["healthy"] and state["inbox"]["retrying"] == 1
+            assert await svc.retry_channel_inbound(ch.channel_id) == 1
+            assert (await queue.get()).message_id == "1"
+            while (await ch.inbox.progress()).pending:
+                await asyncio.sleep(0.01)
+            assert await svc.retry_channel_inbound(ch.channel_id) == 0
+            assert queue.empty()

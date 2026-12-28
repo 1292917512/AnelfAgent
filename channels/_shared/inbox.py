@@ -3,23 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import aiosqlite
+from pydantic import ValidationError
 
-from agent.channel.schemas import AdapterMessage
+from agent.channel.schemas import AdapterMessage, InboxProgress
 from core.async_helper import wait_for_event
 from core.log import log
 
 
+def _lane(message: AdapterMessage) -> str:
+    channel = message.channel
+    return json.dumps((channel.channel_type.value, channel.channel_id, message.session_id or channel.channel_id))
+
+
 class ChannelInbox:
+    """按会话顺序交接来信。不同会话可独立下载附件和等待受理。"""
+
+    _LIMIT = 4
+
     def __init__(self, db: aiosqlite.Connection, receive: Callable[[AdapterMessage], Awaitable[None]]) -> None:
         self.db = db
         self._receive = receive
         self._wake = asyncio.Event()
         self._closed = False
+        self._active: dict[str, asyncio.Task[None]] = {}
         self._worker = asyncio.create_task(self._run(), name="channel-inbox")
 
     @classmethod
@@ -30,7 +42,8 @@ class ChannelInbox:
                 PRAGMA journal_mode=WAL;
                 PRAGMA synchronous=FULL;
                 CREATE TABLE IF NOT EXISTS messages (
-                    event TEXT PRIMARY KEY, body TEXT, due REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0
+                    event TEXT PRIMARY KEY, body TEXT, due REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+                    lane TEXT NOT NULL DEFAULT '', received REAL NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS pending ON messages(due) WHERE body IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS receipts (
@@ -39,6 +52,22 @@ class ChannelInbox:
                 CREATE TABLE IF NOT EXISTS transient (address TEXT PRIMARY KEY, data TEXT, expires REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS targets (address TEXT PRIMARY KEY, data TEXT NOT NULL);
             """)
+            # 只回填旧库未完成事件的会话信息，保留事件键和原始正文。
+            columns = {c[1] for c in await db.execute_fetchall("PRAGMA table_info(messages)")}
+            for name, spec in (("lane", "TEXT NOT NULL DEFAULT ''"), ("received", "REAL NOT NULL DEFAULT 0"),
+                               ("last_error", "TEXT NOT NULL DEFAULT ''")):
+                if name not in columns:
+                    await db.execute(f"ALTER TABLE messages ADD COLUMN {name} {spec}")
+            async with db.execute("SELECT event,body FROM messages WHERE body IS NOT NULL AND received=0") as cursor:
+                async for key, body in cursor:
+                    try:
+                        lane = _lane(AdapterMessage.model_validate_json(body))
+                    except ValidationError:
+                        # 保留无法反序列化的正文，交由队列记录错误和重试。
+                        lane = ""
+                    await db.execute("UPDATE messages SET received=?,lane=? WHERE event=?", (time.time(), lane, key))
+            await db.execute("CREATE INDEX IF NOT EXISTS inbox_lane ON messages(lane) WHERE body IS NOT NULL")
+            await db.execute("CREATE INDEX IF NOT EXISTS inbox_done ON messages(due) WHERE body IS NULL")
             return cls(db, receive)
         except BaseException:
             await db.close()
@@ -47,8 +76,11 @@ class ChannelInbox:
     async def put(self, key: str, message: AdapterMessage) -> None:
         if self._closed or not key:
             raise RuntimeError("收件箱不可用")
+        lane = _lane(message)
+        now = time.time()
         cursor = await self.db.execute(
-            "INSERT OR IGNORE INTO messages(event,body) VALUES (?,?)", (key, message.model_dump_json())
+            "INSERT OR IGNORE INTO messages(event,body,lane,due,received) VALUES (?,?,?,?,?)",
+            (key, message.model_dump_json(), lane, now, now),
         )
         if cursor.rowcount:
             self._wake.set()
@@ -97,6 +129,54 @@ class ChannelInbox:
             row = await cursor.fetchone()
         return str(row[0]) if row else None
 
+    async def progress(self) -> InboxProgress:
+        """只读取待处理队列的摘要，不返回用户标识和消息正文。"""
+        rows = await self.db.execute_fetchall(
+            "SELECT count(*),count(NULLIF(attempts,0)),min(received),max(attempts),"
+            "(SELECT last_error FROM messages WHERE body IS NOT NULL AND attempts>0 "
+            " ORDER BY attempts DESC,rowid LIMIT 1),"
+            "(SELECT max(due) FROM messages WHERE body IS NULL) FROM messages WHERE body IS NOT NULL"
+        )
+        pending, retrying, oldest, attempts, error, last = next(iter(rows))
+        return InboxProgress(
+            pending=pending, processing=len(self._active), retrying=retrying,
+            oldest_seconds=max(0, int(time.time() - oldest)) if oldest else 0, max_attempts=attempts or 0,
+            last_error=error or "", last_processed_at=last, running=not self._worker.done(),
+        )
+
+    async def retry_failed(self) -> int:
+        """提前重试退避中的来信，不跳过前序消息或重复提交已完成的事件。"""
+        cursor = await self.db.execute(
+            "UPDATE messages SET due=0 WHERE body IS NOT NULL AND attempts>0 AND due>?", (time.time(),),
+        )
+        if cursor.rowcount:
+            self._wake.set()
+        return cursor.rowcount
+
+    async def _deliver(self, lane: str, key: str, body: str, attempts: int) -> None:
+        try:
+            try:
+                await self._receive(AdapterMessage.model_validate_json(body))
+            except Exception as exc:
+                reason = type(exc).__name__
+                log(f"频道事件等待重新受理: {reason}", "WARNING", tag="通道")
+                delay = min(300, 2 ** min(attempts, 9))
+                await self.db.execute(
+                    "UPDATE messages SET attempts=attempts+1,due=?,last_error=? WHERE event=?",
+                    (time.time() + delay, reason, key),
+                )
+            else:
+                now = time.time()
+                await self.db.execute(
+                    "UPDATE messages SET body=NULL,due=?,lane='',last_error='' WHERE event=?", (now, key)
+                )
+        except Exception as exc:
+            log(f"频道收件箱确认异常: {type(exc).__name__}", "WARNING", tag="通道")
+            await asyncio.sleep(1)
+        finally:
+            self._active.pop(lane, None)
+            self._wake.set()
+
     async def _run(self) -> None:
         prune_at = 0.0
         while not self._closed:
@@ -108,24 +188,25 @@ class ChannelInbox:
                     await self.db.execute("DELETE FROM receipts WHERE updated<?", (now - 7 * 86400,))
                     await self.db.execute("DELETE FROM transient WHERE expires<=?", (now,))
                     prune_at = now + 3600
+                if len(self._active) >= self._LIMIT:
+                    await self._wake.wait()
+                    continue
+                # 仅选择每个会话的第一条，失败退避期间不能让更正抢先进入历史。
                 async with self.db.execute(
-                    "SELECT event,body,attempts,due FROM messages WHERE body IS NOT NULL ORDER BY due,rowid LIMIT 1"
+                    "SELECT m.event,m.body,m.attempts,m.due,m.lane FROM messages m "
+                    "WHERE m.body IS NOT NULL AND m.lane NOT IN (SELECT value FROM json_each(?)) "
+                    "AND NOT EXISTS (SELECT 1 FROM messages p WHERE p.body IS NOT NULL "
+                    "AND p.lane=m.lane AND p.rowid<m.rowid) ORDER BY m.due,m.rowid LIMIT 1",
+                    (json.dumps(list(self._active)),),
                 ) as cursor:
                     row = await cursor.fetchone()
                 if row is None or row[3] > now:
                     await wait_for_event(self._wake, min(300, row[3] - now) if row else 300)
                     continue
-                key, body, attempts, _ = row
-                try:
-                    await self._receive(AdapterMessage.model_validate_json(body))
-                except Exception as exc:
-                    log(f"频道事件等待重新受理: {type(exc).__name__}", "WARNING", tag="通道")
-                    delay = min(300, 2 ** min(attempts, 9))
-                    await self.db.execute(
-                        "UPDATE messages SET attempts=attempts+1,due=? WHERE event=?", (time.time() + delay, key)
-                    )
-                else:
-                    await self.db.execute("UPDATE messages SET body=NULL,due=? WHERE event=?", (time.time(), key))
+                key, body, attempts, _, lane = row
+                self._active[lane] = asyncio.create_task(
+                    self._deliver(lane, key, body, attempts), name="channel-inbound",
+                )
             except Exception as exc:
                 log(f"频道收件箱暂不可用: {type(exc).__name__}", "WARNING", tag="通道")
                 await asyncio.sleep(1)
@@ -134,4 +215,8 @@ class ChannelInbox:
         self._closed = True
         self._worker.cancel()
         await asyncio.gather(self._worker, return_exceptions=True)
+        tasks = tuple(self._active.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await self.db.close()

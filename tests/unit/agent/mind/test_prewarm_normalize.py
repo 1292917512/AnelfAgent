@@ -40,7 +40,10 @@ def _fake_llm_client(sent: List[dict]) -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_prewarm_strips_layer_tags(monkeypatch) -> None:
+@pytest.mark.parametrize("kind,scope_id,topic", [
+    ("user", "test:u1", ""), ("user", "webui:web_user#c1", "c1"), ("group", "irc:~id:%23room#id", "id"),
+])
+async def test_prewarm_strips_layer_tags(monkeypatch, kind, scope_id, topic) -> None:
     sent: List[dict] = []
     mind = MagicMock(spec=Mind)
     mind.retriever = None  # 跳过永久块检索
@@ -59,6 +62,8 @@ async def test_prewarm_strips_layer_tags(monkeypatch) -> None:
 
     # build_llm_context 返回带 _layer 标签的消息（真实管线行为）
     async def _build_context(**kwargs):
+        assert kwargs["anything"].session_id == topic
+        assert kwargs["anything"].scope_id == scope_id
         return [
             {"role": "system", "content": "人设", "_layer": "stable"},
             {"role": "user", "content": "你好", "_layer": "conversation"},
@@ -70,7 +75,7 @@ async def test_prewarm_strips_layer_tags(monkeypatch) -> None:
     mind.llm = _fake_llm_client(sent)
 
     await prewarm_scope_cache(
-        "user", "test:u1", context=mind.context, char=mind.char,
+        kind, scope_id, context=mind.context, char=mind.char,
         models_summary="", direct_vision=False, retriever=None,
         conversation_data=mind.conversation_data, client=mind.llm,
         get_tools=mind.tool_assembly.get_active_tool_schemas, timeout=mind.config.llm_timeout * 20,

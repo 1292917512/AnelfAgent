@@ -88,6 +88,18 @@ async def test_channel_health(key: str) -> Dict[str, Any]:
     return await _adapter_svc.test_channel_health(key)
 
 
+@router.post("/{key}/inbox/retry")
+async def retry_channel_inbound(key: str) -> dict[str, int]:
+    try:
+        return {"scheduled": await _adapter_svc.retry_channel_inbound(key)}
+    except KeyError as exc:
+        raise HTTPException(404, "频道未注册") from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:
+        raise server_error("重试频道来信", exc) from exc
+
+
 @router.post("/{key}/test/send")
 async def test_channel_send(key: str, body: TestSendRequest) -> Dict[str, Any]:
     return await _adapter_svc.test_channel_send(key, body.chat_id, body.text)

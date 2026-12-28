@@ -118,6 +118,8 @@ export const adaptersApi = {
   start: (key: string) => api.put(`/adapters/${encodeURIComponent(key)}/start`),
   testHealth: (key: string) =>
     api.post<ChannelTestHealthResult>(`/adapters/${encodeURIComponent(key)}/test/health`),
+  retryInbound: (key: string) =>
+    api.post<{ scheduled: number }>(`/adapters/${encodeURIComponent(key)}/inbox/retry`),
   testSend: (key: string, payload: { chat_id: string; text: string }) =>
     api.post<ChannelTestSendResult>(`/adapters/${encodeURIComponent(key)}/test/send`, payload),
   channelTools: (key: string) =>

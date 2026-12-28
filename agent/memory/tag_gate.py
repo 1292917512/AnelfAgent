@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-from agent.messages import build_entity_scope, parse_entity_scope
+from agent.messages import build_session_scope_id, parse_scope_id
 from core.config import get_config, get_config_bool, get_config_int, register_configs_safe
 from core.log import log
 
@@ -261,11 +261,12 @@ def _check_lane(tag: str) -> Optional[str]:
     if prefix == "type" and value not in _TYPE_VALUES:
         return "未知类型"
     if prefix in ("user", "group"):
-        adapter, separator, entity_id = value.partition(":")
-        if not separator or not adapter or any(char.isspace() for char in value):
+        adapter, entity_id, session = parse_scope_id(value)
+        if not adapter or any(char.isspace() for char in value):
             return "实体标签须为 user:频道:ID 或 group:频道:ID"
-        if not parse_entity_scope(build_entity_scope(prefix, adapter, entity_id))[2]:
-            return "实体 ID 不能为空"
+        # 新标签必须有规范地址，旧历史中以井号开头的歧义地址只用于读取。
+        if not entity_id or build_session_scope_id(adapter, entity_id, session) != value:
+            return "实体 ID 为空或地址未规范编码"
     if prefix == "date" and event_day(value) is None:
         return "日期格式非法"
     return None
