@@ -296,7 +296,7 @@ def _delivery_fields(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(delivery, str) or not delivery or len(delivery) > 2048:
         return {}
     fields: dict[str, Any] = {"delivery": delivery}
-    for key in ("tracking", "message_id", "requested_reply_to", "submitted_reply_to", "submitted_thread",
+    for key in ("tracking", "relay_from", "message_id", "requested_reply_to", "submitted_reply_to", "submitted_thread",
                 "submitted_mention",
                 "parts_total", "parts_completed", "part_outcome", "confirmed_chars", "history_saved"):
         value = payload.get(key)

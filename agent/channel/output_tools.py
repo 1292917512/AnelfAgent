@@ -7,7 +7,7 @@
 频道能力工具由 ``tool_bridge`` 负责：适配器用 ``@channel_tool`` 标记方法，
 频道注册时自动扫描注册（通用能力跨频道共享路由，特有方法按频道 tag 注入）。
 
-模型可见：发送回执保留目标子会话、频道返回的媒体引用及历史保存状态；地址冲突返回参数错误。
+模型可见：回执保留实际收件人、转述来源、媒体引用及历史保存状态，地址冲突返回参数错误。
 Token 影响：回执增加少量目标与媒体字段，无额外模型调用。
 缓存影响：仅工具结果，不改变稳定前缀。
 """
@@ -40,6 +40,7 @@ from .delivery import (
 )
 from .outbound_guard import guard_empty_conversation, guard_outbound, note_outbound
 from .receipts import track_submission
+from .schemas import TextRelay
 
 EntityRegistry.register_group_order("output", 0)
 
@@ -337,6 +338,7 @@ async def execute_send_action(
         interim: bool = False,
         file_path: str = "",
         reply_to_message_id: str = "",
+        relay_from: str = "",
 ) -> str:
     """统一发送执行管道：校验 → 目标解析 → 出站事实面 → 调用频道 → 历史固化 → 日志。
 
@@ -371,9 +373,17 @@ async def execute_send_action(
         rejection = guard_outbound(target_scope, thinker)
         if rejection:
             return _delivery_rejection(rejection, target_scope, delivery_mode)
-        observed = delivery_inputs(target_scope, reply_to_message_id=reply_to_message_id)
-        frozen = frozenset() if interim else pending_delivery_inputs(target_scope, observed)
+        reply_scope = relay_from or target_scope
+        observed = delivery_inputs(reply_scope, reply_to_message_id=reply_to_message_id)
+        frozen = frozenset() if interim else pending_delivery_inputs(reply_scope, observed)
         raw = await invoke(ch, resolved_target_id, channel_type, session_id)
+        if isinstance(raw, TextRelay):
+            if relay_from:
+                raise ValueError("转述必须指向能直接投递的频道")
+            return await send_text_to_channel(
+                raw.channel_id, raw.target_id, raw.content, reply_to_message_id, delivery_mode=delivery_mode,
+                interim=interim, relay_from=target_scope,
+            )
         parsed, confirmed = _check_send_result(raw, channel_id, target_id)
         voice_cid = parsed.pop("_voice_cid", "")
         prefix = parsed.pop("confirmed_content", "") or ""
@@ -381,11 +391,11 @@ async def execute_send_action(
         partial = parsed.get("outcome") == "partial"
         ids = native_message_ids(parsed)
         receipt_status = await track_submission(
-            getattr(ch, "track_delivery", None), parsed, target_scope, frozen, record_content,
+            getattr(ch, "track_delivery", None), parsed, target_scope, frozen, record_content, relay_from=relay_from,
         )
         parsed["delivery"] = delivery_tags(delivery_mode, receipt_status, target_scope)
         if confirmed:
-            await confirm_delivery(target_scope, observed, interim=interim)
+            await confirm_delivery(reply_scope, observed, interim=interim)
             note_outbound(target_scope, thinker, outbound_preview or operation)
         _attach_target_resolution_meta(
             parsed,
@@ -519,6 +529,11 @@ async def _submit_text(
 ) -> Any:
     if not content:
         return tool_error("content 参数不能为空，请提供要发送的消息内容", cause=ErrorCause.PARAM)
+    resolver = getattr(channel, "resolve_text_relay", None)
+    if resolver is not None:
+        relay = resolver(target_id, content)
+        if isinstance(relay, TextRelay):
+            return relay
     kwargs = {"channel_type": channel_type}
     if reply_to:
         kwargs["reply_to"] = reply_to
@@ -527,23 +542,31 @@ async def _submit_text(
     return await channel.send_text(target_id, content, **kwargs)
 
 
-async def send_test_text(channel_id: str, target_id: str, text: str) -> dict[str, Any]:
+async def send_test_text(channel_id: str, target_id: str, text: str, *, relay_from: str = "") -> dict[str, Any]:
     """管理页测试共用生产寻址与回执解析，不登记为 Anelf 的对话或触发语音。"""
     channel, error = _validate_channel(channel_id)
     if error:
         return json.loads(error)
     address, kind, session = _resolve_send_target(channel_id, target_id, channel)
     raw = await _submit_text(channel, address, kind, session, strip_message_meta_tags(text).strip())
+    if isinstance(raw, TextRelay):
+        if relay_from:
+            raise ValueError("转述必须指向能直接投递的频道")
+        scope_type, scope_id = _resolve_conversation_scope(channel_id, address, kind, session)
+        source = build_entity_scope(scope_type, "", scope_id)
+        return await send_test_text(raw.channel_id, raw.target_id, raw.content, relay_from=source)
     parsed, _ = _check_send_result(raw, channel_id, target_id)
     parsed.pop("confirmed_content", None)
     parsed.pop("accepted_parts", None)
+    if relay_from:
+        parsed["relay_from"] = relay_from
     parsed.update(resolved_target_id=address, resolved_channel_type=kind, session_id=session)
     return parsed
 
 
 async def send_text_to_channel(
     channel_id: str, target_id: str, content: str, reply_to_message_id: str = "", *,
-    session_id: str = "", delivery_mode: DeliveryMode = "channel", interim: bool = False,
+    session_id: str = "", delivery_mode: DeliveryMode = "channel", interim: bool = False, relay_from: str = "",
 ) -> str:
     """工具与会话正文共用的文本出口，统一清洗、路由、回执、历史与语音。"""
     # 剥离 LLM 可能模仿历史格式带入的元数据标签（[message_id:xxx] 等），
@@ -551,14 +574,15 @@ async def send_text_to_channel(
     content = strip_message_meta_tags(content or "").strip()
 
     async def _invoke(ch: Any, resolved_target_id: str, channel_type: str, session: str) -> Any:
-        return await _submit_text(ch, resolved_target_id, channel_type, session, content, reply_to_message_id)
+        return await _submit_text(ch, resolved_target_id, channel_type, session, content,
+                                  "" if relay_from else reply_to_message_id)
 
     def _enrich(parsed: dict, _: bool) -> None:
         parsed["content"] = content[:200]
         if reply_to_message_id:
             parsed["requested_reply_to"] = reply_to_message_id
 
-    return await execute_send_action(
+    result = await execute_send_action(
         channel_id=channel_id,
         target_id=target_id,
         operation="消息",
@@ -570,8 +594,13 @@ async def send_text_to_channel(
         speak_on_call=True,
         reply_to_message_id=reply_to_message_id,
         session_id=session_id,
-        delivery_mode=delivery_mode, interim=interim,
+        delivery_mode=delivery_mode, interim=interim, relay_from=relay_from,
     )
+    if not relay_from:
+        return result
+    payload = json.loads(result)
+    payload["relay_from"] = relay_from
+    return json.dumps(payload, ensure_ascii=False)
 
 
 async def _speak_if_on_call(target_scope: str, content: str, cid: str) -> str:

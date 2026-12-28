@@ -21,11 +21,12 @@ async def apply_receipt(mind: Mind, watch: DeliveryWatch, state: ReceiptState) -
     """重放时以原生 ID、角色和提交时间去重。写库或结算失败可再次处理，不重新发送。"""
     scope = watch.scope
     kind, channel, address, session = parse_entity_scope(scope)
+    reply_scope = watch.relay_from or scope
     mid = watch.message_ids[0]
     if state in {"failed", "unknown"}:
         reason = "平台报告投递失败" if state == "failed" else "回执到期，投递结果未知"
         prompt = f"{delivery_tags('channel', state, scope)}{reason}（{mid}）。请核对原会话和分段结果后决定如何处理。"
-        await mind.pfc.enqueue_reply(scope, channel, reason, prompt)
+        await mind.pfc.enqueue_reply(reply_scope, parse_entity_scope(reply_scope)[1], reason, prompt)
         mind.driver.request_cycle()
         return
 
@@ -42,4 +43,4 @@ async def apply_receipt(mind: Mind, watch: DeliveryWatch, state: ReceiptState) -
             trigger_mind=False,
         )
     if sent and watch.inputs:
-        await mind.pfc.acknowledge_delivery(scope, watch.inputs)
+        await mind.pfc.acknowledge_delivery(reply_scope, watch.inputs)

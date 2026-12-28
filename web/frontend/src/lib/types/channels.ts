@@ -49,6 +49,8 @@ export interface ChannelTestSendResult {
   ready: boolean;
   success: boolean;
   chat_id?: string;
+  channel_id?: string;
+  relay_from?: string;
   resolved_target_id?: string;
   resolved_channel_type?: "private" | "group";
   session_id?: string;

@@ -640,7 +640,8 @@ async def test_tracked_delivery_stops_without_fallback(anything, sender, explici
     assert not completion["delivered_inputs"]
 
 
-async def test_async_confirm_only_observed_rows_once(sqlite, monkeypatch):
+@pytest.mark.parametrize("relay", [False, True])
+async def test_async_confirm_only_observed_rows_once(sqlite, monkeypatch, relay):
     from agent.channel import delivery, output_tools
     from agent.channel.channel_types import ChannelStatus
     from agent.mind.execution.receipts import apply_receipt
@@ -648,7 +649,8 @@ async def test_async_confirm_only_observed_rows_once(sqlite, monkeypatch):
 
     data = ConversationData(StorageRouter(sqlite=sqlite))
     mind = SimpleNamespace(pfc=PrefrontalCortex(SimpleNamespace(), data), conversation_data=data)
-    original = MessageUser(uid="42", adapter_key="twilio_sms", adapter_message_id="a", text_content="时间？")
+    original = MessageUser(uid="42", adapter_key="qq" if relay else "twilio_sms",
+                           adapter_message_id="a", text_content="时间？")
     late = MessageUser(uid="42", adapter_key="twilio_sms", adapter_message_id="b", text_content="还有地点？")
     scope = original.entity_scope
     assert await data.add_conversation_record_by_everything(original)
@@ -664,8 +666,10 @@ async def test_async_confirm_only_observed_rows_once(sqlite, monkeypatch):
     try:
         with delivery.capture_deliveries(scope):
             delivery.observe_reply_inputs(frozenset({row["id"]}))
-            result = json.loads(await output_tools.send_message("twilio_sms", scope, "下午五点"))
-            assert delivery.accepted_delivery_scope(result) == scope
+            result = json.loads(await output_tools.send_text_to_channel(
+                "twilio_sms", late.entity_scope, "下午五点", relay_from=scope if relay else "",
+            ))
+            assert delivery.accepted_delivery_scope(result) == late.entity_scope
             completion = {"reason": "completed", "observed_inputs": [row["id"]]}
             await finish_think(mind, original, [], 1, completion=completion)
             assert not completion["settled_inputs"]
@@ -678,5 +682,19 @@ async def test_async_confirm_only_observed_rows_once(sqlite, monkeypatch):
         await apply_receipt(mind, watch, "sent")
     remaining, = await sqlite.pending_replies(0)
     assert remaining["id"] != row["id"]
-    async with (await sqlite._get_db()).execute("SELECT content FROM conversation_messages WHERE role='assistant'") as cur:
-        assert await cur.fetchall() == [("下午五点",)]
+    async with (await sqlite._get_db()).execute(
+        "SELECT adapter_key,content FROM conversation_messages WHERE role='assistant'"
+    ) as cur:
+        assert await cur.fetchall() == [("twilio_sms", "下午五点")]
+
+
+async def test_relay_belongs_to_original_turn_but_reports_destination(anything, sender):
+    destination = "user_telegram:1"
+    result = {"success": True, "relay_from": _SCOPE, "delivery": delivery_tags("channel", "sent", destination)}
+    await _run([tool_result("", ["send_message"]), text_result("已转述给对方。")], anything, receipt=result)
+    sender.assert_not_awaited()
+    sender.side_effect = None
+    sender.return_value = json.dumps(result)
+    _, completion = await _run([text_result("转述正文。")], anything)
+    sender.assert_awaited_once()
+    assert delivery_tags("auto", "sent", destination) in completion["messages"][-1]["content"]

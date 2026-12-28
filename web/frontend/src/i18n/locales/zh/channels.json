@@ -71,6 +71,7 @@
     "group": "群聊",
     "private": "私聊",
     "topic": "子会话",
+    "relayFrom": "转述来源",
     "sendAccepted": "平台已受理，等待确认",
     "sendPartial": "仅部分提交，请核对各段回执",
     "sendUnconfirmed": "尚未确认发送，请先核对回执",

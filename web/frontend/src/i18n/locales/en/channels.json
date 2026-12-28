@@ -71,6 +71,7 @@
     "group": "Group",
     "private": "Direct",
     "topic": "Thread",
+    "relayFrom": "Relayed from",
     "sendAccepted": "Accepted, awaiting confirmation",
     "sendPartial": "Partially submitted. Check each receipt.",
     "sendUnconfirmed": "Unconfirmed. Check the receipt before retrying.",

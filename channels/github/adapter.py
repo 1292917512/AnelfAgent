@@ -7,7 +7,6 @@ Cache effect: 指引位于 channel_policy 层，事件不改写稳定前缀。
 
 from __future__ import annotations
 
-import json
 import time
 from typing import Any, Dict, List, Optional, Set
 
@@ -27,7 +26,9 @@ from agent.channel.schemas import (
     SegmentType,
     SendRequest,
     SendResponse,
+    TextRelay,
 )
+from agent.messages import build_entity_scope
 from core.log import log
 
 from .auth import GitHubAuth
@@ -215,48 +216,39 @@ class GitHubChannel(GitHubToolsMixin, BaseChannel[GitHubConfig]):
         return self._ingress
 
 
-    async def forward_message(self, request: SendRequest) -> SendResponse:
-        """回复转述:GitHub 无会话可回,经 reply_relay 配置转述到主人频道。
+    def is_known_group(self, target_id: str) -> bool:
+        return "/" in target_id
 
-        未配置 reply_relay 时如实失败并给出指引(不静默吞消息);
-        回写 GitHub 本身是 github_* 写工具的职责,不经此路径。
-        """
-        if any(seg.type != SegmentType.TEXT for seg in request.segments):
-            return SendResponse(success=False, error="GitHub 转述仅支持文本，消息尚未转发")
-        text_parts = [seg.content for seg in request.segments]
-        text = "\n".join(t for t in text_parts if t).strip()
-        if not text:
-            return SendResponse(success=False, error="空消息")
+    def resolve_text_relay(self, target_id: str, content: str) -> TextRelay:
+        """普通回复只转述。仓库写入必须由 Anelf 明确选择对应工具。"""
         relay = (self.config.reply_relay or "").strip()
         if not relay:
-            return SendResponse(
-                success=False,
-                error="GitHub 频道不直接投递回复;请配置 reply_relay(adapter:target)"
-                      "或用 send_message 工具转述 / github_create_comment 回写",
+            raise ValueError("未配置 reply_relay，请选择实际收件人或使用 GitHub 回写工具")
+        channel, _, target = relay.partition(":")
+        if not channel or not target or channel == self.channel_id:
+            raise ValueError("reply_relay 应为其他频道的 adapter:target")
+        prefix = f"[GitHub {target_id}] " if target_id else "[GitHub] "
+        return TextRelay(channel_id=channel, target_id=target, content=prefix + content)
+
+    async def forward_message(self, request: SendRequest) -> SendResponse:
+        """适配直接使用频道接口的调用方，保留实际平台的回执状态。"""
+        if any(seg.type != SegmentType.TEXT for seg in request.segments):
+            return SendResponse(success=False, error="GitHub 转述仅支持文本，消息尚未转发")
+        text = "\n".join(seg.content for seg in request.segments if seg.content).strip()
+        if not text:
+            return SendResponse(success=False, error="空消息")
+        from agent.channel.output_tools import send_text_to_channel
+
+        try:
+            repo = request.channel.channel_id
+            relay = self.resolve_text_relay(repo, text)
+            origin = build_entity_scope("group", self.channel_id, repo, str(request.extra.get("session_id") or ""))
+            result = await send_text_to_channel(
+                relay.channel_id, relay.target_id, relay.content, request.reply_to or "", relay_from=origin,
             )
-        adapter_key, sep, target = relay.partition(":")
-        if not sep or not adapter_key or not target or adapter_key == self.channel_id:
-            return SendResponse(success=False, error=f"reply_relay 格式非法: {relay}(应为 'adapter:target')")
-        try:
-            from agent.channel import get_channel_manager
-            relay_channel = get_channel_manager().get(adapter_key)
+            return SendResponse.model_validate_json(result)
         except Exception as exc:
-            return SendResponse(success=False, error=f"转述目标频道解析失败: {exc}")
-        if relay_channel is None or relay_channel.status != ChannelStatus.RUNNING:
-            return SendResponse(success=False, error=f"转述目标频道不可用: {adapter_key}")
-        repo = request.channel.channel_id
-        prefix = f"[GitHub {repo}] " if repo else "[GitHub] "
-        try:
-            from agent.channel.output_tools import send_text_to_channel
-
-            result_json = await send_text_to_channel(adapter_key, target, prefix + text)
-            result = json.loads(result_json)
-        except Exception as exc:
-            return SendResponse(success=False, error=f"转述发送异常: {exc}")
-        if not result.get("success"):
-            return SendResponse(success=False, error=f"转述失败: {result.get('error') or '未知'}")
-        return SendResponse(success=True, message_id=str(result.get("message_id") or "relayed"))
-
+            return SendResponse(success=False, error=f"转述失败: {exc}")
 
     async def get_self_info(self) -> ChannelUser:
         """自身信息:PAT→认证用户(缓存 300s);App→App 标识;匿名→占位。"""

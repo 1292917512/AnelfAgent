@@ -23,6 +23,7 @@ class DeliveryWatch(BaseModel):
     """固定提交时的地址、消息 ID 与输入行，重启后不依赖当时的执行上下文。"""
 
     scope: str
+    relay_from: str = ""
     message_ids: tuple[str, ...] = Field(min_length=1)
     inputs: frozenset[int] = frozenset()
     content: str = ""
@@ -38,7 +39,7 @@ receipt_sink: LateBinding[Callable[[DeliveryWatch, ReceiptState], Awaitable[None
 
 async def track_submission(
     track: Callable[[DeliveryWatch], Awaitable[None]] | None,
-    payload: dict[str, Any], scope: str, inputs: frozenset[int], content: str,
+    payload: dict[str, Any], scope: str, inputs: frozenset[int], content: str, *, relay_from: str = "",
 ) -> DeliveryStatus:
     """登记异步回执，保留已受理分段。部分发送不结算原来信。"""
     parts = tuple(payload.pop("accepted_parts", None) or ())
@@ -48,14 +49,15 @@ async def track_submission(
         "unknown" if payload.get("outcome") in {"unknown", "partial", "pending"} else "failed"
     )
     if pending:
-        defer_delivery(scope, inputs)
+        defer_delivery(relay_from or scope, inputs)
     elif not parts and not (sent and track and payload.get("status") == "sent"):
         return state
     try:
         if track is None:
             raise ValueError("频道未提供回执跟踪")
         await track(DeliveryWatch(
-            scope=scope, message_ids=native_message_ids(payload), inputs=inputs if pending else frozenset(),
+            scope=scope, relay_from=relay_from, message_ids=native_message_ids(payload),
+            inputs=inputs if pending else frozenset(),
             content=content if pending else "".join(parts), parts=parts, sent=sent,
             reply_to=str(payload.get("submitted_reply_to") or ""),
         ))

@@ -72,6 +72,7 @@ from .schemas import (
     SendRequest,
     SendResponse,
     SendSegment,
+    TextRelay,
 )
 from .tool_bridge import channel_tool
 
@@ -603,6 +604,10 @@ class BaseChannel(BaseEntity, ABC, Generic[TConfig]):
     ) -> bool:
         """设置消息表情反应（默认不支持）。"""
         return False
+
+    def resolve_text_relay(self, target_id: str, content: str) -> TextRelay | None:
+        """只有转述型频道返回实际接收者。该方法只解析，不向平台投递。"""
+        return None
 
     def qualify_target(self, target_id: str) -> str:
         """将原生用户或会话 ID 限定到当前平台账号。可重复调用，默认地址已唯一。"""

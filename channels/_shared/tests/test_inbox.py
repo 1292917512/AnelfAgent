@@ -142,6 +142,7 @@ async def test_early_and_late_callbacks_recover_only_local_work(tmp_path: Path, 
     monkeypatch.setattr(receipts, "receipt_sink", SimpleNamespace(get=lambda: sink))
     inbox = await ChannelInbox.open(tmp_path / "receipts.db", AsyncMock())
     watch = DeliveryWatch(scope=build_entity_scope("user", "whatsapp_cloud", "42"),
+                          relay_from=build_entity_scope("group", "github", "owner/repo"),
                           message_ids=("first",), content="完成", inputs=frozenset({7}))
     try:
         await inbox.receipt("first", "sent")
@@ -153,5 +154,6 @@ async def test_early_and_late_callbacks_recover_only_local_work(tmp_path: Path, 
         await inbox.receipts.recover()
         assert [c.args[1] for c in sink.await_args_list] == ["sent", "sent", "failed"]
         assert not sink.await_args_list[-1].args[0].content
+        assert sink.await_args_list[-1].args[0].relay_from == watch.relay_from
     finally:
         await inbox.close()

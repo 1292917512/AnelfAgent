@@ -105,7 +105,8 @@ class ReceiptBook:
                     await receipt_sink.get()(watch, "sent")
                 if not expired and not statuses <= _DELIVERED:
                     if not watch.sent:
-                        settled = DeliveryWatch(scope=watch.scope, message_ids=watch.message_ids,
+                        settled = DeliveryWatch(scope=watch.scope, relay_from=watch.relay_from,
+                                                message_ids=watch.message_ids,
                                                 created_ns=watch.created_ns, sent=True)
                         await self.db.execute("UPDATE receipts SET watch=? WHERE id=?", (settled.model_dump_json(), batch))
                     return

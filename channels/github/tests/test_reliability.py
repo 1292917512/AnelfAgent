@@ -322,3 +322,54 @@ async def test_graphql_partial_errors_are_not_reported_as_success() -> None:
     result = json.loads(await channel.graphql_write("mutation { updateIssue(input: {id: \"x\", title: \"y\"}) { clientMutationId } }"))
     assert result["success"] is False and result["partial"] is True and result["errors"]
     await channel._client.close()
+
+
+@pytest.mark.parametrize("queued", [False, True])
+async def test_reply_relay_records_only_destination_and_settles_source(monkeypatch, queued):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agent.channel import delivery
+    from agent.channel import output_tools as ot
+    from agent.channel.channel_types import ChannelStatus
+    from agent.messages import build_entity_scope
+
+    channel = _channel(GitHubConfig(reply_relay="target:user:owner"))
+    channel._status = ChannelStatus.RUNNING
+    source = build_entity_scope("group", "github", "org/repo", "issue/2")
+    target = build_entity_scope("user", "target", "owner")
+    receipt = {"success": True}
+    if queued:
+        receipt.update(success=False, status="queued", outcome="pending", message_id="sms1")
+    dest = SimpleNamespace(
+        status=ChannelStatus.RUNNING, conversation_scope_for_target=lambda *args: None,
+        send_text=AsyncMock(return_value=receipt), track_delivery=AsyncMock(),
+    )
+    saved = AsyncMock(return_value=True)
+    monkeypatch.setattr(ot, "_get_channel", {"github": channel, "target": dest}.get)
+    monkeypatch.setattr(ot, "_record_sent_reply", saved)
+    monkeypatch.setattr(ot, "guard_empty_conversation", AsyncMock(return_value=""))
+    monkeypatch.setattr("agent.channel.outbound_guard._recent", {})
+    ack = AsyncMock()
+    with delivery.capture_deliveries(source, acknowledge=ack):
+        delivery.observe_reply_inputs(frozenset({17}))
+        delivery.observe_delivery_context([
+            {"_source": {"origin": "cross_channel_narrative", "role": "user", "scope": target, "id": 5}},
+        ])
+        result = json.loads(await ot.send_message("github", source, "ready", "github-event-id"))
+        assert result["relay_from"] == source and result["target_id"] == "user:owner"
+        dest.send_text.assert_awaited_once_with("owner", "[GitHub org/repo] ready", channel_type="private")
+        ack.assert_not_awaited()
+        if queued:
+            assert delivery.accepted_delivery_scope(result) == target and delivery.waiting_inputs() == {17}
+            watch = dest.track_delivery.await_args.args[0]
+            assert watch.relay_from == source and watch.scope == target and watch.inputs == {17}
+            saved.assert_not_awaited()
+        else:
+            assert delivery.confirmed_delivery_scope(result) == target and delivery.delivered_inputs() == {17}
+            assert not result.get("message_id")
+            assert saved.await_count == 1 and saved.await_args.kwargs["adapter_key"] == "target"
+    before = saved.await_count
+    panel = await ot.send_test_text("github", source, "test")
+    assert panel["channel_id"] == "target" and panel["resolved_target_id"] == "owner"
+    assert panel["relay_from"] == source and saved.await_count == before

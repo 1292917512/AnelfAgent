@@ -213,8 +213,10 @@ function ChannelChecks({ selected }: { selected: AdapterInfo }) {
                   {sendResult.status && ` · ${sendResult.status}`}
                   {receiptIds && ` · ${t("test.messageId")} ${receiptIds}`}
                 </div>
+                {sendResult.relay_from && <p>{t("test.relayFrom")} {sendResult.relay_from}</p>}
                 {sendResult.resolved_target_id && (
                   <p className="text-muted">
+                    {sendResult.channel_id && <>{sendResult.channel_id} · </>}
                     {sendResult.resolved_channel_type === "group" ? t("test.group") : t("test.private")}
                     {" "}{sendResult.resolved_target_id}
                     {sendResult.session_id && ` · ${t("test.topic")} ${sendResult.session_id}`}

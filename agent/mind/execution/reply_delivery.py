@@ -66,6 +66,7 @@ class ReplyDelivery:
     status: DeliveryStatus
     reason: str
     interim: bool = False
+    relay_to: str = ""
 
 
 async def assess_reply(content: str, scope: str, messages: list[dict[str, Any]]) -> ReplyAssessment:
@@ -176,6 +177,7 @@ async def deliver_reply(
     if ctx.abort_event is not None and ctx.abort_event.is_set():
         return None
     reason = assessment.reason
+    relay_to = ""
     if assessment.approved:
         from agent.mind.execution.messages import input_revised
 
@@ -200,9 +202,11 @@ async def deliver_reply(
             ))
             raise
         payload = parse_tool_result_json(result)
-        if confirmed_delivery_scope(payload) == scope:
+        if isinstance(payload, dict) and payload.get("relay_from") == scope:
+            relay_to = dict(etag_all(str(payload.get("delivery", "")))).get("delivery_scope", "")
+        if confirmed_delivery_scope(payload) == (relay_to or scope):
             status, reason = "sent", reason + "；频道已确认发送"
-        elif accepted_delivery_scope(payload) == scope:
+        elif accepted_delivery_scope(payload) == (relay_to or scope):
             status, reason = "accepted", "平台已受理，等待回执，避免重复发送"
         else:
             status = ("unknown" if isinstance(payload, dict) and payload.get("outcome") in {"unknown", "partial"}
@@ -210,7 +214,7 @@ async def deliver_reply(
             reason = "频道未确认送达：" + (extract_error_text(payload) or "发送回执无效")
     if assessment.model:
         reason += f"（判断模型 {assessment.model}，事实材料 {assessment.input_chars} 字符，{assessment.duration_ms}ms）"
-    return ReplyDelivery(scope, status, reason, interim)
+    return ReplyDelivery(scope, status, reason, interim, relay_to)
 
 
 async def publish_delivery(ctx: ExecutionContext, state: RoundState, result: ReplyDelivery | None) -> None:
@@ -219,7 +223,9 @@ async def publish_delivery(ctx: ExecutionContext, state: RoundState, result: Rep
         return
     status, reason = result.status, result.reason
     state.delivery.observe(status, interim=result.interim)
-    feedback = delivery_tags("auto", status, result.scope) + reason
+    if result.relay_to:
+        reason = f"来自 {result.scope} 的回复经频道转述到 {result.relay_to}。{reason}"
+    feedback = delivery_tags("auto", status, result.relay_to or result.scope) + reason
     message = {"role": "system", "content": feedback, "_source": {"origin": "reply_delivery"}}
     ctx.tool_chain.append(message)
     ctx.execution_steps.append("→ " + feedback)
@@ -264,7 +270,7 @@ def observe_send_results(ctx: ExecutionContext, state: RoundState, calls: list[T
         if not isinstance(payload, dict):
             continue
         tags = dict(etag_all(str(payload.get("delivery", ""))))
-        if tags.get("delivery_scope") != ctx.current_scope:
+        if (payload.get("relay_from") or tags.get("delivery_scope")) != ctx.current_scope:
             continue
         if confirmed_delivery_scope(payload):
             state.delivery.observe("sent")

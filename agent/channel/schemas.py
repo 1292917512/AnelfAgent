@@ -214,6 +214,14 @@ class SendRequest(BaseModel):
     extra: Dict[str, Any] = Field(default_factory=dict)
 
 
+class TextRelay(BaseModel):
+    """频道声明转述的实际目标与内容。禁止把原会话的引用或输入行当作目标平台的消息。"""
+
+    channel_id: str = Field(min_length=1)
+    target_id: str = Field(min_length=1)
+    content: str = Field(min_length=1)
+
+
 class SendResponse(BaseModel):
     """统一发送响应。"""
 
