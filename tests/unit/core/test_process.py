@@ -75,21 +75,32 @@ async def test_repeated_cancel_during_process_creation_reclaims_created_child(mo
     creation, release = asyncio.Event(), asyncio.Event()
     children = []
     original = asyncio.create_subprocess_exec
+    flags = 0
+    resumed = []
+    resume = psutil.Process.resume
+
+    def record_resume(proc):
+        resumed.append(proc.pid)
+        return resume(proc)
+
     async def slow_create(*args, **kwargs):
+        nonlocal flags
+        flags = kwargs.get("creationflags", 0)
         proc = await original(*args, **kwargs)
         children.append(proc)
         creation.set()
         await release.wait()
         return proc
     monkeypatch.setattr(process.asyncio, "create_subprocess_exec", slow_create)
+    monkeypatch.setattr(psutil.Process, "resume", record_resume)
     async def run():
         async with managed_process(sys.executable, "-c", "import time;time.sleep(30)"):
             pytest.fail("cancelled creation must not enter the operation")
     task = asyncio.create_task(run())
     await asyncio.wait_for(creation.wait(), 5)
     pid = children[0].pid
-    isolated = (psutil.Process(pid).status() == psutil.STATUS_STOPPED
-                if sys.platform == "win32" else os.getpgid(pid) == pid)
+    # Windows 在创建时挂起主线程，进程整体的瞬时状态还会受其他线程影响。
+    isolated = (bool(flags & process.CREATE_SUSPENDED) if sys.platform == "win32" else os.getpgid(pid) == pid)
     task.cancel()
     await asyncio.sleep(0)
     task.cancel()
@@ -99,6 +110,7 @@ async def test_repeated_cancel_during_process_creation_reclaims_created_child(mo
         await asyncio.wait_for(task, 10)
     assert children[0].returncode is not None
     assert isolated
+    assert pid not in resumed
 
 
 async def test_process_exception_reaps_child():

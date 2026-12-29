@@ -70,9 +70,9 @@ class ProcessGroup:
             isolation["creationflags"] |= options.get("creationflags", 0) | CREATE_SUSPENDED
         options.update(isolation)
 
-    def __init__(self, pid: int) -> None:
+    def __init__(self, pid: int, *, resume: bool = True) -> None:
         self._pid = pid
-        self._job = WindowsProcessJob(pid, resume=True) if os.name == "nt" else None
+        self._job = WindowsProcessJob(pid, resume=resume) if os.name == "nt" else None
         self._closed = False
 
     def close(self) -> None:
@@ -156,30 +156,34 @@ async def spawn_owned_process(
     if shell and len(command) != 1:
         raise ValueError("Shell 执行需要一条完整命令")
 
-    async def create() -> tuple[asyncio.subprocess.Process, ProcessGroup]:
-        proc = (await asyncio.create_subprocess_shell(command[0], **kwargs) if shell
-                else await asyncio.create_subprocess_exec(*command, **kwargs))
+    async def claim(proc: asyncio.subprocess.Process, *, resume: bool) -> ProcessGroup:
         try:
-            return proc, ProcessGroup(proc.pid)
+            return ProcessGroup(proc.pid, resume=resume)
         except Exception:
             if proc.returncode is None:
                 try:
                     proc.kill()
                 except ProcessLookupError:
                     pass
-            await proc.wait()
+            await finish_owned(asyncio.create_task(proc.wait()))
             raise
 
-    creation = asyncio.create_task(create())
+    # 屏蔽取消只为取回子进程句柄。调用方接管成功后才允许挂起的子进程开始工作。
+    creation = asyncio.create_task(
+        asyncio.create_subprocess_shell(command[0], **kwargs) if shell
+        else asyncio.create_subprocess_exec(*command, **kwargs)
+    )
     try:
-        return await asyncio.shield(creation)
+        proc = await asyncio.shield(creation)
     except asyncio.CancelledError:
         async def reclaim_creation() -> None:
-            child, child_group = await creation
-            await terminate_process_tree(child, child_group)
+            child = await creation
+            group = await claim(child, resume=False)
+            await terminate_process_tree(child, group)
 
         await finish_owned(asyncio.create_task(reclaim_creation()))
         raise
+    return proc, await claim(proc, resume=True)
 
 
 @asynccontextmanager
