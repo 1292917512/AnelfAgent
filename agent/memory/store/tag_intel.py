@@ -93,7 +93,9 @@ class TagIntelligence:
             name = key.split(":", 1)[1]
             if key.startswith("topic:") and len(name) >= 2:
                 mentions.setdefault(name.casefold(), set()).add(key)
-        vocab = {word: next(iter(tags)) for word, tags in mentions.items() if len(tags) == 1}
+        # 在词表重建线程中排一次序，热查询直接按长词优先遍历。
+        words = sorted((word for word, tags in mentions.items() if len(tags) == 1), key=lambda w: (-len(w), w))
+        vocab = {word: next(iter(mentions[word])) for word in words}
         return df, cooc, vocab
 
     async def _ensure_fresh(self, *, fresh: bool = False) -> None:
@@ -174,11 +176,10 @@ class TagIntelligence:
             return []
         await self._ensure_fresh()
         hits: List[str] = []
-        for word in sorted(self._vocab, key=lambda value: (-len(value), value)):
+        for word, tag in self._vocab.items():
             if word in text and (
                 not word.isascii() or re.search(rf"(?<![a-z0-9_]){re.escape(word)}(?![a-z0-9_])", text)
             ):
-                tag = self._vocab[word]
                 if tag not in hits:
                     hits.append(tag)
                 if len(hits) >= limit:

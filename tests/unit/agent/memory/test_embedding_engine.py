@@ -148,6 +148,90 @@ class TestQueryCache:
         assert all(value == [1.0, 0.0, 0.0, 0.0] for value in values)
         assert client.calls == [["共享查询"]]
 
+    @pytest.mark.parametrize("failed", [False, True])
+    async def test_readers_share_one_attempt_without_persistent_cache(self, monkeypatch, failed: bool) -> None:
+        original = engine_module.get_config_int
+        monkeypatch.setattr(engine_module, "get_config_int", lambda key, default=0:
+                            0 if key == "embed_query_cache_size" else original(key, default))
+        client = FlakyClient(1 if failed else 0)
+        embedder = _make_embedder(client)
+        results = await asyncio.gather(*(embedder.embed_query("一批") for _ in range(8)))
+        if failed:
+            assert results == [None] * 8 and client.calls == []
+        else:
+            assert client.calls == [["一批"]]
+            assert len({id(result) for result in results}) == len(results)
+        assert not embedder._space.pending
+        assert await embedder.embed_query("一批") is not None
+        assert len(client.calls) == (1 if failed else 2)
+
+    @pytest.mark.parametrize("cancel_all", [False, True])
+    async def test_shared_request_lifetime_follows_readers(self, cancel_all: bool) -> None:
+        entered, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class WaitingClient(FakeClient):
+            async def embed(self, texts: list[str]) -> list[list[float]]:
+                self.calls.append(texts)
+                entered.set()
+                try:
+                    await release.wait()
+                    return [[1.0]]
+                finally:
+                    stopped.set()
+
+        client = WaitingClient()
+        embedder = _make_embedder(client)
+        first, second = [asyncio.create_task(embedder.embed_query("同一句")) for _ in range(2)]
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert not stopped.is_set()
+            if cancel_all:
+                second.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await second
+            else:
+                release.set()
+                assert await second == [1.0]
+            assert stopped.is_set() and not embedder._space.pending and client.calls == [["同一句"]]
+            assert not embedder._gate._in_flight
+        finally:
+            release.set()
+            await asyncio.gather(first, second, return_exceptions=True)
+
+    async def test_new_revision_can_request_same_key_before_previous_revision_finishes(self, monkeypatch) -> None:
+        original = engine_module.get_config_int
+        monkeypatch.setattr(engine_module, "get_config_int", lambda key, default=0:
+                            2 if key == "embed_request_concurrency" else original(key, default))
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class Client(FakeClient):
+            config_revision = "old"
+
+            async def embed(self, texts: list[str]) -> list[list[float]]:
+                self.calls.append(texts)
+                if self.config_revision == "old":
+                    entered.set()
+                    await release.wait()
+                    return [[1.0]]
+                return [[0.0, 1.0]]
+
+        client = Client()
+        embedder = _make_embedder(client)
+        old = asyncio.create_task(embedder.embed_query("相同"))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            client.config_revision = "new"
+            assert await asyncio.wait_for(embedder.embed_query("相同"), 2) == [0.0, 1.0]
+        finally:
+            release.set()
+            await old
+        assert old.result() == [1.0]
+        assert await embedder.embed_query("相同") == [0.0, 1.0]
+        assert embedder.dimensions == 2 and len(client.calls) == 2
+
     async def test_invalidation_during_request_does_not_cache_old_vector(self) -> None:
         started, release = asyncio.Event(), asyncio.Event()
 

@@ -16,7 +16,7 @@
 故障恢复由后台 EmbeddingWorker 的 probe 探测负责；引擎处于故障状态时
 所有调用直接短路，避免各路径反复冲击不可用端点。
 
-模型可见：查询结果和失败降级不变，相同文本或图文在排队后复用已完成向量。
+模型可见：查询结果和失败降级不变，同一模型版本的相同文本或图文共享在途查询。
 Token 影响：减少重复 embedding 请求，不增加模型输入。
 缓存影响：复用有界查询缓存，配置变更拒绝旧请求回填；不触碰 LLM 前缀。
 """
@@ -121,9 +121,8 @@ class _PriorityGate:
         self._in_flight = 0
         self._background = 0
         self._waiting_queries = 0
-        self._keys: set[str] = set()
 
-    async def acquire(self, *, priority: bool, key: str = "") -> None:
+    async def acquire(self, *, priority: bool) -> None:
         async with self._cond:
             if priority:
                 self._waiting_queries += 1
@@ -132,23 +131,27 @@ class _PriorityGate:
                 await self._cond.wait_for(
                     lambda: self._in_flight < (capacity if priority else max(1, capacity - 1))
                     and (priority or self._background == 0 and self._waiting_queries == 0)
-                    and (not key or key not in self._keys)
                 )
                 self._in_flight += 1
                 self._background += int(not priority)
-                if key:
-                    self._keys.add(key)
             finally:
                 if priority:
                     self._waiting_queries -= 1
                 self._cond.notify_all()
 
-    async def release(self, *, priority: bool, key: str = "") -> None:
+    async def release(self, *, priority: bool) -> None:
         async with self._cond:
             self._in_flight -= 1
             self._background -= int(not priority)
-            self._keys.discard(key)
             self._cond.notify_all()
+
+
+@dataclass(slots=True)
+class _Query:
+    """同一空间的读者借用一次请求；最后一个读者退出时负责回收。"""
+
+    task: asyncio.Task[list[float] | None]
+    readers: int = 0
 
 
 @dataclass
@@ -158,6 +161,7 @@ class _EmbeddingSpace:
     revision: str
     dimensions: int | None = None
     _cache: dict[str, tuple[list[float], float]] = field(default_factory=dict)
+    pending: dict[str, _Query] = field(default_factory=dict)
 
     def _trim(self, reserve: int = 0) -> float:
         ttl = get_config_float("embed_query_cache_ttl_seconds", 300.0)
@@ -292,13 +296,35 @@ class Embedder:
         return await self._query(key, [text] if text else [], image=image)
 
     async def _query(self, key: str, texts: list[str], *, image: str = "") -> list[float] | None:
-        cached = self._space.get(key)
+        space = self._space
+        cached = space.get(key)
         if cached is not None:
             return cached
+        request = space.pending.get(key)
+        if request is None or request.task.done():
+            task = asyncio.create_task(self._request(space, key, texts, image), name="embedding.query")
+            request = space.pending[key] = _Query(task)
+        request.readers += 1
+        try:
+            vector = await read_shared_vector(request.task)
+            return vector.copy() if vector is not None else None
+        finally:
+            request.readers -= 1
+            if not request.readers:
+                if space.pending.get(key) is request:
+                    del space.pending[key]
+                if not request.task.done():
+                    request.task.cancel()
+                    await asyncio.gather(request.task, return_exceptions=True)
+
+    async def _request(
+        self, space: _EmbeddingSpace, key: str, texts: list[str], image: str,
+    ) -> list[float] | None:
+        """端点超时和失败属于这一次请求，既不重复执行也不写入失败缓存。"""
         timeout = max(0.5, get_config_float("embed_query_timeout_seconds", 15.0))
         try:
             async with asyncio.timeout(timeout):
-                results = await self._gated_call(texts, self._space, query_key=key, image=image)
+                results = await self._gated_call(texts, space, query_key=key, image=image)
             return results[0] if results else None
         except TimeoutError:
             log(f"Embedding 查询超时（{timeout:.0f}s，本次降级）", "WARNING", tag="思维")
@@ -350,17 +376,13 @@ class Embedder:
     async def _gated_call(
         self, texts: list[str], space: _EmbeddingSpace, *, query_key: str = "", image: str = "",
     ) -> list[list[float]]:
-        """排队后再核对配置和缓存，旧请求只可返回原交互调用方。"""
+        """排队后再核对配置，旧请求只可返回原交互调用方。"""
         priority = bool(query_key)
-        await self._gate.acquire(priority=priority, key=query_key)
+        await self._gate.acquire(priority=priority)
         try:
             client = self._resolve_client()
             if not client or space is not self._space:
                 return []
-            if query_key:
-                cached = self._space.get(query_key)
-                if cached is not None:
-                    return [cached]
             results = await self._invoke(client, texts, image)
             if not self._current(space):
                 return results if priority else []
@@ -370,7 +392,7 @@ class Embedder:
                     space.put(query_key, results[0])
             return results
         finally:
-            await self._gate.release(priority=priority, key=query_key)
+            await self._gate.release(priority=priority)
 
     async def probe(self) -> bool:
         """故障恢复探测仅修改发起时的端点状态。"""

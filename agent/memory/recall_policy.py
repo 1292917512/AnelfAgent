@@ -57,6 +57,12 @@ def plan_budget_seconds(recall_timeout: float | None = None, *, remaining: float
     return max(1.0, min(budget, available - 1.0))
 
 
+def mention_deadline(search_deadline: float) -> float:
+    """提及只补充标签打分，最多借用剩余基础检索时间的一成且不超过 250 毫秒。"""
+    now = asyncio.get_running_loop().time()
+    return now + min(0.25, max(0.0, search_deadline - now) * 0.1)
+
+
 async def read_supplement(read: Awaitable[_T], deadline: float | None, default: _T, label: str) -> _T:
     """隔离补充读取的超时与存储故障。外部取消和程序错误仍向上传播。"""
     try:

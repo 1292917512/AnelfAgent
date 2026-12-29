@@ -32,6 +32,40 @@ def _patch_light_llm(monkeypatch, payload):
     monkeypatch.setattr(dedup_mod, "light_llm", _fake)
 
 
+@pytest.mark.parametrize("slow", [False, True])
+async def test_optional_mentions_leave_time_for_local_evidence(store, monkeypatch, slow: bool) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from agent.memory.cognee.config import CogneeConfig
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+
+    await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="航海项目发布地点是青岛"))
+    query = "航海项目发布地点是哪里"
+    retriever = _retriever(store)
+    stopped = asyncio.Event()
+
+    async def mentions(text: str) -> list[str]:
+        try:
+            if slow:
+                await asyncio.Event().wait()
+            return ["topic:航海项目"]
+        finally:
+            stopped.set()
+
+    search = AsyncMock(wraps=store.search_unified)
+    monkeypatch.setattr(store, "search_unified", search)
+    monkeypatch.setattr(store, "extract_query_mentions", mentions)
+    monkeypatch.setattr(retriever, "_cognee_config", lambda: CogneeConfig(enabled=False))
+    monkeypatch.setattr(retriever, "plan_retrieval", AsyncMock(return_value=RetrievalPlan(queries=[query])))
+    _, results = await retriever.recall_split(
+        [{"role": "user", "content": query}], fire_probe=False, deadline=asyncio.get_running_loop().time() + 1,
+    )
+    assert stopped.is_set() and "青岛" in str(results)
+    assert search.await_count == 1
+    assert search.await_args.kwargs["query_tags"] == (None if slow else ["topic:航海项目"])
+
+
 @pytest.mark.parametrize("outcome", ["ready", "unavailable", "producer_cancelled", "cancel"])
 async def test_planning_and_cognee_do_not_wait_for_or_own_shared_embedding(store, monkeypatch, outcome):
     import asyncio

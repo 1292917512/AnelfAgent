@@ -51,6 +51,7 @@ from .recall_policy import (
     RECENT_BACKFILL_LIMIT,
     current_recall_policy,
     lookup_focus,
+    mention_deadline,
     plan_budget_seconds,
     read_supplement,
     recall_timeout_seconds,
@@ -258,11 +259,13 @@ class MemoryRetriever:
                 if loop.time() >= cutoff:
                     return []
                 plan_task = track(self.plan_retrieval(query, timeout=plan_budget))
-                search.mentions = await read_supplement(search.extract_mentions(), base_deadline, [], "提及识别")
+                focus = track(search.focus(focus_query)) if focus_query and focus_query != query else None
+                search.mentions = await read_supplement(
+                    search.extract_mentions(), mention_deadline(base_deadline), [], "提及识别",
+                )
                 if loop.time() >= cutoff:
                     return []
                 base = track(search.federated(query))
-                focus = track(search.focus(focus_query)) if focus_query and focus_query != query else None
                 try:
                     plan = await asyncio.wait_for(plan_task, timeout=min(plan_budget + 1.0, max(0.0, cutoff - loop.time())))
                 except TimeoutError:
