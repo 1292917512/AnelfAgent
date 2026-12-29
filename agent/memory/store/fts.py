@@ -46,6 +46,20 @@ class LexicalQuery:
         return tuple(expand_terms(self.raw, self.words))
 
     @cached_property
+    def foreground(self) -> frozenset[str]:
+        """连续对话的当前输入。单句与规划的改写查询保留自身的词面。"""
+        if not self.primary or self.primary == self.raw:
+            return frozenset()
+        before, current, after = self.raw.rpartition(self.primary)
+        if not current:
+            return frozenset()
+        focus = current.casefold()
+        history = (before + " " + after).casefold()
+        if not any(w.casefold() in focus for w in self.words):
+            return frozenset()
+        return frozenset(t for word in self.terms if (t := word.casefold()) in focus and t not in history)
+
+    @cached_property
     def match(self) -> str | None:
         return _match((*self.terms, *literal_phrases(self.raw), *symbol_names(self.raw))) or None
 

@@ -47,6 +47,7 @@ class DialogueRecollection:
         self.recall = recall
         self.scope = scope
         self.state = deep_probe_hub.state_for(scope)
+        self._visible: dict[int, int] = {}
         self.task: asyncio.Task[None] | None = None
         self._active: asyncio.Task[None] | None = None
         self.pending: _DialogueQuery | None = None
@@ -102,7 +103,7 @@ class DialogueRecollection:
         for message in providers:
             if message.get("_source", {}).get("provider") == "memory_deep_probe":
                 deep_probe_hub.acknowledge(self.scope, message["content"])
-        deep_probe_hub.acknowledge_base(self.scope, messages)
+        self._visible.update(deep_probe_hub.acknowledge_base(self.scope, messages))
 
     def stop(self) -> None:
         """只撤销本轮仍在运行的增量召回。"""
@@ -117,6 +118,10 @@ class DialogueRecollection:
             if not self.task.cancelling():
                 self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
+        # 同一回复内多个工具轮次只确认一次。统计写入不阻塞首轮模型请求。
+        visible, self._visible = self._visible, {}
+        if visible and self.recall.memory_store is not None:
+            await self.recall.memory_store.record_exposure(visible)
 
     def _current(self, revision: int) -> bool:
         return (self.state is not None and deep_probe_hub.state_for(self.scope) is self.state

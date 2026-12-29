@@ -266,20 +266,29 @@ class DeepProbeHub:
         state.buffer = state.buffer.filtered(lambda fact: not base.seen_delta(fact))
         state.rendered = state.buffer.render()
 
-    def acknowledge_base(self, scope: str, messages: list[dict]) -> None:
-        """在最终模型输入上确认首轮事实，释放被预算或压缩省略的候选。"""
+    def acknowledge_base(self, scope: str, messages: list[dict]) -> dict[int, int]:
+        """按最终输入确认首轮事实，返回完整呈现的原文版本。裁剪掉的材料不产生访问反馈。"""
         state = self.state_for(scope)
         if state is None or not state.base_facts:
-            return
+            return {}
+        from . import metrics
+
+        visible: dict[int, int] = {}
         contents = [m["content"] for m in messages
                     if m.get("role") == "system" and isinstance(m.get("content"), str)]
         for fact in state.base_facts:
             if any(fact.text in text for text in contents):
                 state.ledger.record_delta(fact)
+                metrics.incr("recall.visible")
+                if fact.access:
+                    visible[fact.access[0]] = fact.access[1]
+            else:
+                metrics.incr("recall.trimmed")
         state.base_facts.clear()
         state.rebuild_prepared()
         overlaps, state.overlaps = state.overlaps, []
         self._publish(state, state.revision, overlaps)
+        return visible
 
     def unseen(self, scope: str, deltas: Iterable[RecallDelta]) -> list[RecallDelta]:
         """过滤已消费或已经在快照中等待装配的事实。"""

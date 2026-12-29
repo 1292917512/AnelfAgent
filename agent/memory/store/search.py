@@ -642,7 +642,8 @@ class SearchEngine:
         async def _empty_chunk_vec() -> list[Dict[str, Any]]:
             return []
 
-        lexical = LexicalQuery(query, auto_recall.focus if auto_recall else "")
+        focus = auto_recall.focus if auto_recall and auto_recall.context in ("", query) else ""
+        lexical = LexicalQuery(query, focus)
         chunk_fts_coro = (
             self._file_index.search_chunks_fts(lexical, limit=pool_size, exclude_note_dirs=exclude_note_dirs)
             if not tag_query.active else self._file_index.search_tagged_sections(lexical, tag_query, pool_size, exclude_note_dirs)
@@ -674,6 +675,9 @@ class SearchEngine:
 
         available = bool(query_vec and self._conn.vectors.accepts(query_vec))
         candidates = [*mem_results, *_file_candidates(chunk_fts_results, chunk_vec_results)]
+        metrics.incr("recall.candidates", len(candidates))
+        if auto_recall is not None and available:
+            auto_recall.observe(query, self._conn.vectors.stored, candidates)
         ranked = rank_candidates(
             candidates, lexical, auto=auto_recall, vector_available=available,
             tags_requested=bool(query_tags), filtered=tag_query.active, min_score=min_score, memory_limit=pool_size,

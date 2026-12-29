@@ -7,11 +7,15 @@ Token 影响：只减少低置信候选，不增加模型调用或召回预算�
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from dataclasses import dataclass, field
 
+from agent.vector_space import VectorSpace
+
 from ..memory_types import MemoryEntry, MemorySearchResult, RetrievalSignals
+from ..memory_utils import FileSignature
 from ._shared import decay_half_life_hours, file_temporal_decay, frequency_boost, temporal_weight, time_decay
 from .fts import LexicalQuery
 from .identifiers import LiteralMatch, conflicting_names, literal_matches, symbol_coverage
@@ -19,6 +23,13 @@ from .term_evidence import Support, verify_terms
 
 _TERM = re.compile(r"(?=([一-鿿]{2}))|([a-z0-9]{2,})")
 _NEIGHBOURS = 10
+_Revision = tuple[str, str, int | None, FileSignature | None]
+
+
+def _revision(item: MemoryEntry | MemorySearchResult) -> _Revision:
+    if isinstance(item, MemoryEntry):
+        return "memory", f"mem:{item.id}", item.version, None
+    return item.source, item.id, item.version, item.file_signature
 
 
 def overlap_terms(text: str) -> tuple[str, ...]:
@@ -61,6 +72,39 @@ class AutoRecall:
     discarded: int = 0
     focus: str = ""
     as_of: float = field(default_factory=time.time)
+    context: str = ""
+    _measured: dict[str, tuple[VectorSpace, dict[_Revision, float]]] = field(default_factory=dict, repr=False)
+
+    def observe(self, query: str, space: VectorSpace | None, candidates: list[Candidate]) -> None:
+        """只暂存连续对话和当前句的已测近邻，不保留正文、向量或规划分支。"""
+        if space and self.context and self.focus != self.context and query in (self.context, self.focus):
+            self._measured[query] = (space, {
+                _revision(c.item): c.signals.similarity for c in candidates if c.signals.similarity is not None
+            })
+
+    def align(
+        self, lanes: list[list[MemorySearchResult]], planned: int,
+    ) -> list[list[MemorySearchResult]]:
+        """只对两路同空间、同修订的交集比较平均相似度。未测的线索保留原评分。"""
+        if len(lanes) - planned != 2 or len(self._measured) != 2:
+            return lanes
+        base_space, base = self._measured[self.context]
+        focus_space, focus = self._measured[self.focus]
+        if base_space != focus_space:
+            return lanes
+        scores = {key: base[key] + focus[key] for key in base.keys() & focus.keys()}
+        peak = max(scores.values(), default=0.)
+        if peak <= 0:
+            return lanes
+        result = lanes[:planned]
+        for lane in lanes[planned:]:
+            aligned = []
+            for hit in lane:
+                if hit.signals and (score := scores.get(_revision(hit))) is not None:
+                    hit = hit.model_copy(update={"score": hit.score * score / peak})
+                aligned.append(hit)
+            result.append(aligned)
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +119,8 @@ class Relevance:
     symbols: dict[str, float]
     support: dict[str, Support]
     strongest: float
+    focus_peak: float
+    focus_weight: float
     crowded: bool
 
     @classmethod
@@ -92,7 +138,11 @@ class Relevance:
         similar = (LiteralMatch.ALTERNATIVE, LiteralMatch.CONFLICT)
         has_text = any(text for _, text, _ in candidates)
         support = verify_terms(lexical, bodies)
-        strongest = max((s.strength for body, s in support.items() if literals.get(body) not in similar), default=0.)
+        eligible = [s for body, s in support.items() if literals.get(body) not in similar]
+        strongest = max((s.strength for s in eligible), default=0.)
+        foreground = max((s.foreground for s in eligible), default=0.)
+        # 只命中常见词或补充双字时，保留连续背景的权重。
+        focus_weight = min(1., foreground / math.log1p(len(bodies))) if foreground else 0.
         # 同一条材料的副本不能填满背景样本，语义关联只允许从首条原文扩展一次。
         scores = sorted({v for v, _, _ in candidates if v > 0}, reverse=True)
         peak = scores[0] if scores else 0.
@@ -103,7 +153,8 @@ class Relevance:
                          and literals.get(body) is not LiteralMatch.CONFLICT), "")
             if seed:
                 related = frozenset(overlap_terms(seed[:700])).difference(overlap_terms(query))
-        return cls(peak, has_text, background, related, literals, symbols, support, strongest, len(support) >= _NEIGHBOURS)
+        return cls(peak, has_text, background, related, literals, symbols, support, strongest,
+                   foreground, focus_weight, len(support) >= _NEIGHBOURS)
 
     def parts(
         self, signals: RetrievalSignals, content: str, auto: AutoRecall | None,
@@ -117,6 +168,8 @@ class Relevance:
         pending = signals.vector_state == "pending"
         hit = self.support.get(content)
         signals.support = hit.strength if hit else 0.0
+        if hit and self.focus_peak:
+            signals.foreground = min(1., hit.foreground / self.focus_peak) * self.focus_weight
         # 不同全文表的 BM25 基线不同。使用各自检索名次，并以共享原文证据校验。
         rank = signals.text_rank
         lexical = 3 / (2 + rank) if rank else 0.0
@@ -144,7 +197,7 @@ class Relevance:
         if auto is not None and not exact and not (hit and hit.anchored) and self.background is not None and vector < 0.75:
             gap = self.peak - self.background
             margin = 0.1 if hit else 0.2 if vector == self.peak else 0.25
-            if gap < margin * (1 - self.background) or vector < self.background + 0.25 * gap:
+            if signals.foreground < 0.5 and (gap < margin * (1 - self.background) or vector < self.background + 0.25 * gap):
                 auto.discarded += 1
                 return None
         return semantic, lexical
@@ -236,6 +289,9 @@ def rank_candidates(
         pieces = {"vec": parts[0] * vec_weight, "fts": parts[1] * w_fts, "tag": c.tag * w_tag}
         total = vec_weight + w_fts + w_tag
         semantic = sum(pieces.values()) / total if total else 0.
+        if relevance.focus_weight and w_fts:
+            # 只有当前句在原文中有支持时才参与加权。省略主语时仍由完整对话提供线索。
+            semantic += (signals.foreground - relevance.focus_weight * semantic) / 3
         entry = c.item
         if isinstance(entry, MemoryEntry):
             decay = (time_decay(entry.timestamp, half_life_hours=half_life, now=now) * w_recency

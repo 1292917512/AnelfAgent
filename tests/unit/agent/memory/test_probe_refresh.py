@@ -282,6 +282,43 @@ async def test_budget_omission_releases_initial_fact_for_supplement(store, monke
     await hub.end_reply(state.scope)
 
 
+async def test_access_commits_visible_native_revision_once_at_reply_close(store, monkeypatch):
+    from types import SimpleNamespace
+
+    import agent.memory.memory_retriever as retrieval
+    from agent.mind.recall import refresh
+
+    hub = DeepProbeHub()
+    monkeypatch.setattr(retrieval, "deep_probe_hub", hub)
+    monkeypatch.setattr(refresh, "deep_probe_hub", hub)
+    state = hub.begin_reply("user_qq:1")
+    worker = refresh.DialogueRecollection(SimpleNamespace(memory_store=store), state.scope, [])
+    hits = []
+    for text in ("完整证据", "预算裁剪", "已被更正", "追加追证", "固定记忆", "已撤回"):
+        mid = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content=text))
+        hits.append(MemorySearchResult.from_entry(await store.get(mid), 1))
+    hits[4].provenance["pinned"] = True
+    retrieved = {hit.access_key() for hit in hits if hit is not hits[3]}
+    messages = await MemoryRetriever(store, NullEmbedder()).format_results(
+        hits, scope=state.scope, retrieved=retrieved,
+    )
+    for message in messages:
+        message["content"] = message["content"].replace("预算裁剪", "预算…")
+    for _ in range(2):
+        worker.acknowledge(messages, [])
+    ids = [hit.access_key()[0] for hit in hits]
+    assert (await store.get(ids[0])).access_count == 0
+    changed = await store.get(ids[2])
+    changed.content = "新的说法"
+    await store.update(changed)
+    await store.delete(ids[5])
+    await worker.close()
+    await worker.close()
+    assert [(await store.get(mid)).access_count for mid in ids[:5]] == [1, 0, 0, 0, 0]
+    assert not await store.get(ids[5])
+    await hub.end_reply(state.scope)
+
+
 async def test_initial_fact_is_consumed_only_when_visible(store, monkeypatch):
     import agent.memory.memory_retriever as module
     hub = DeepProbeHub()

@@ -27,6 +27,7 @@ class Support:
     anchored: bool = False
     coverage: float = 0.0
     distinctive: bool = False
+    foreground: float = 0.0
 
 
 def _positions(text: str, terms: tuple[str, ...]) -> list[tuple[int, str]]:
@@ -62,8 +63,9 @@ def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Supp
     terms = tuple(dict.fromkeys(t.casefold() for t in query.terms))
     if not terms:
         return {}
+    foreground = query.foreground
     if len(terms) > 64:
-        terms = terms[:16] + terms[-48:]
+        terms = tuple(dict.fromkeys((*[w for w in terms if w in foreground], *terms[:16], *terms[-48:])))[:64]
     found = {body: _positions(body, terms) for body in dict.fromkeys(contents)}
     counts = Counter(word for matches in found.values() for _, word in matches)
     weights: dict[str, float] = {}
@@ -95,5 +97,7 @@ def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Supp
         distinct = len(solid) >= 2 or (span <= 40 and counts[word] * 3 <= len(found))
         # 连续短语的重叠双字只给有限加权，不重复贡献独立命中数。
         phrase = min(len(hits), len(matches) - len(hits))
-        result[body] = Support((total + local) * density / 2 * (1 + phrase / (2 * len(hits))), anchored, coverage, distinct)
+        current = sum(weights[t] for _, t in hits if t in foreground) if foreground else 0.0
+        strength = (total + local) * density / 2 * (1 + phrase / (2 * len(hits)))
+        result[body] = Support(strength, anchored, coverage, distinct, current)
     return result

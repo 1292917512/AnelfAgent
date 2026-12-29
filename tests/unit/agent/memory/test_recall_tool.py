@@ -240,12 +240,22 @@ class TestRecallSourceMarking:
         assert any(c.id == mid for c in candidates)
 
     async def test_results_carry_source_and_time(self, bound_store, store: MemoryStore) -> None:
-        await store.add(_entry("catnote 主人喜欢猫", ["user:1", "topic:猫"]))
+        mid = await store.add(_entry("catnote 主人喜欢猫", ["user:1", "topic:猫"]))
         result = json.loads(await bound_store.recall("catnote"))
         assert result["count"] >= 1
         item = result["results"][0]
         assert item["source"] == "memory"
         assert "time" in item  # memory 来源带写入日期
+        assert (await store.get(mid)).access_count == 1
+
+    async def test_feedback_failure_keeps_manual_result(self, bound_store, store: MemoryStore, monkeypatch) -> None:
+        from unittest.mock import AsyncMock
+
+        mid = await store.add(_entry("记下的航班安排", []))
+        monkeypatch.setattr(store, "record_access", AsyncMock(side_effect=TimeoutError))
+        result = json.loads(await bound_store.recall("航班安排"))
+        assert result["results"][0]["memory_id"] == mid
+        assert (await store.get(mid)).access_count == 0
 
     async def test_depth_field_echoed(self, bound_store, store: MemoryStore) -> None:
         await store.add(_entry("memoryanchor 记忆内容", ["topic:x"]))

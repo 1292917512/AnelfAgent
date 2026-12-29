@@ -27,6 +27,7 @@ class RecallDelta:
     snippet: str = ""
     edge_id: int | None = None
     content_key: str = ""
+    access: tuple[int, int] | None = None
 
 
 class RecallBuffer:

@@ -242,7 +242,7 @@ class MemoryRetriever:
             search = RecallSearch(
                 self._store, self._embedder, self._cognee_config(), query, k, min_score,
                 reference_dirs, query_vec, query_vec_task, evidence_candidates, deadline=cutoff,
-                selection=AutoRecall(focus=focus_query),
+                selection=AutoRecall(focus=focus_query, context=query),
             )
 
             async def _complete_probe() -> None:
@@ -330,16 +330,8 @@ class MemoryRetriever:
                     await probe_task
                 return entity_msgs, _with_coverage(fallback, focus_query, conversation, entity_scope, search.cognee_busy)
 
-            # 隐式反馈：仅对 memories 表结果更新访问计数
-            mem_ids = [
-                int(r.id.split(":")[1])
-                for r in results
-                if r.source == "memory" and r.id.startswith("mem:")
-            ]
-            if mem_ids and loop.time() < cutoff:
-                await read_supplement(self._store.record_access(mem_ids), cutoff, None, "访问统计")
-
-            # 和便签回读一样，原文追证只补本轮材料，不改变原生召回的访问/遗忘反馈。
+            # 追证只补原件。完整进入本轮动态上下文的原生命中才产生访问反馈。
+            retrieved = {key for hit in results if (key := hit.access_key())}
             if native_candidates and not window and not plan.time_sensitive and wants_evidence_followup(entity_scope):
                 followed = await follow_evidence(
                     self._store, query, entity_scope, native_candidates, results, limit=k, deadline=cutoff,
@@ -371,7 +363,9 @@ class MemoryRetriever:
                 except (TimeoutError, OSError, sqlite3.Error) as exc:
                     log(f"便签关联文件暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
 
-            memory_msgs = await self.format_results([*await pins_task, *results], scope=entity_scope, deadline=cutoff)
+            memory_msgs = await self.format_results(
+                [*await pins_task, *results], scope=entity_scope, deadline=cutoff, retrieved=retrieved,
+            )
             entity_msgs = await profiles_task
             if probe_task is not None:
                 await probe_task
@@ -767,6 +761,7 @@ class MemoryRetriever:
 
     async def format_results(
         self, results: list[MemorySearchResult], *, scope: str = "", deadline: float | None = None,
+        retrieved: set[tuple[int, int]] | None = None,
     ) -> list[dict]:
         """按截止时间核验文件与撤回记录，保留不依赖慢读取的证据。"""
         results = [result for result in results if HUB_TAG not in result.tags]
@@ -782,7 +777,7 @@ class MemoryRetriever:
             load_entity_nodes(self._graph, (tag for hit in results if hit.source != "file" for tag in hit.tags)),
             deadline, {}, "记忆归属",
         )
-        messages, facts = await render_recall_blocks(results, self._graph, nodes)
+        messages, facts = await render_recall_blocks(results, self._graph, nodes, retrieved=retrieved)
         deep_probe_hub.prepare_base(scope, facts)
         return messages
 

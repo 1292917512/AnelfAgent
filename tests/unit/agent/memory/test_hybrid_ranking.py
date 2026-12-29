@@ -474,3 +474,41 @@ async def test_single_common_term_in_crowded_fts_pool_is_only_a_lead(store: Memo
     assert selection.discarded
     assert await store.search_unified(question)
     assert await store.search_unified("登记表", auto_recall=AutoRecall(focus="登记表"))
+
+
+async def test_current_input_support_is_distinct_from_shared_history(store: MemoryStore) -> None:
+    from agent.memory.store.ranking import AutoRecall
+
+    previous = await _add(store, "西塔的电梯今天检修，西塔电梯运维联系人是钟师傅。", .80)
+    current = await _add(store, "东塔图书馆今天闭馆。", .73)
+    history, focus = "西塔的电梯今天检修由谁联系？", "东塔图书馆今天开放吗？"
+    for query in (history + "\n" + focus, focus + "\n" + history):
+        hits = await store.search_unified(query, _QUERY, auto_recall=AutoRecall(focus=focus))
+        assert hits[0].id == f"mem:{current}" and hits[0].signals.foreground > 0
+        assert any(item.id == f"mem:{previous}" and not item.signals.foreground for item in hits)
+
+
+def test_dialogue_alignment_requires_paired_same_space_and_revision() -> None:
+    from agent.memory.store.fts import LexicalQuery
+    from agent.memory.store.ranking import AutoRecall, Candidate
+    from agent.vector_space import VectorSpace
+
+    lexical = LexicalQuery("问题")
+    selection = AutoRecall(context="连续背景", focus="当前输入")
+    space = VectorSpace("A", 128)
+    candidates = [Candidate(MemoryEntry(id=i, memory_type=MemoryType.SEMANTIC, content=str(i)), score=.8)
+                  for i in range(1, 4)]
+    for i, candidate in enumerate(candidates):
+        candidate.vector_hit(i + 1, .9 - i * .2)
+    hits = [c.result(lexical) for c in candidates]
+    lanes = [hits, hits, hits]
+    selection.observe(selection.context, space, candidates)
+    assert selection.align(lanes, 1) == lanes
+    selection.observe(selection.focus, VectorSpace("B", 128), candidates)
+    assert selection.align(lanes, 1) == lanes
+    selection.observe(selection.focus, space, candidates)
+    hits[-1].version = 2
+    planned, base, focus = selection.align(lanes, 1)
+    assert planned == hits and base == focus
+    assert base[1].score < planned[1].score == .8
+    assert base[0] == hits[0] and base[2] == hits[2]

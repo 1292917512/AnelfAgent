@@ -96,6 +96,7 @@ class RetrievalSignals:
     vector_rank: int | None = None
     vector_state: Literal["unavailable", "pending", "outside", "matched"] = "unavailable"
     support: float = 0.0
+    foreground: float = 0.0
     winner: str = ""
 
 
@@ -175,6 +176,13 @@ class MemorySearchResult(BaseModel):
         if self.source == "cognee_chunk" and mid.isdecimal() and int(mid) > 0:
             return f"mem:{int(mid)}"
         return ""
+
+    def access_key(self) -> tuple[int, int] | None:
+        """只有本地原文及其确切修订可参与访问反馈，索引、图谱摘要和文件不能替代原文。"""
+        if self.source != "memory" or self.version is None or self.provenance.get("lookup_support") == "index":
+            return None
+        reference = self.memory_reference()
+        return (int(reference[4:]), self.version) if reference else None
 
     def content_key(self) -> str:
         """同文不同归属、事件日期、隐私或文件位置不能互相覆盖。"""

@@ -692,26 +692,41 @@ class MemoryStore(BaseEntity):
     # 访问跟踪（隐式反馈回路）
     # ------------------------------------------------------------------
 
-    async def record_access(self, memory_ids: list[int]) -> None:
+    async def record_exposure(self, revisions: dict[int, int]) -> None:
+        """尽力记录已提供的原文。统计超时或写入失败不能让可用的检索结果丢失。"""
+        if revisions:
+            try:
+                async with asyncio.timeout(0.2):
+                    await self.record_access(list(revisions), expected_versions=revisions)
+            except Exception as exc:
+                log(f"召回访问统计未写入：{type(exc).__name__}", "DEBUG", tag="记忆")
+
+    async def record_access(self, memory_ids: list[int], *, expected_versions: dict[int, int] | None = None) -> None:
         """批量记录记忆被访问（递增 access_count，更新 last_accessed）。
 
-        强化机制：被召回的记忆 importance 微升（每次 +0.02，封顶 1.0），
-        越常被想起的记忆越难忘（permanent 无需强化）。
+        检索传入 ID 到所见版本的映射，写入时跳过已变更的条目。直接访问可仅传 ID。
+        非永久记忆 importance 每次 +0.02，封顶 1.0。
         """
         if not memory_ids:
             return
         db = await self._get_db()
         now_ns = int(time.time() * 1e9)
         # 访问计数对所有类型记录；重要性强化仅非永久记忆（单条批量 UPDATE）
-        placeholders = ",".join("?" for _ in memory_ids)
+        if expected_versions is not None:
+            values = ",".join("(?,?)" for _ in memory_ids)
+            condition = f"(id,version) IN (VALUES {values})"
+            params = [value for mid in memory_ids for value in (mid, expected_versions[mid])]
+        else:
+            condition = "id IN (" + ",".join("?" for _ in memory_ids) + ")"
+            params = memory_ids
         async with self._tx(db):
             await db.execute(
                 f"UPDATE memories SET access_count = access_count + 1, last_accessed_ns = ?, "
                 f"importance = CASE WHEN type != 'permanent' "
                 f"THEN MIN(1.0, importance + 0.02) ELSE importance END "
                 f"WHERE importance>0 AND json_extract(metadata_json, '$.merged_into') IS NULL "
-                f"AND id IN ({placeholders})",
-                (now_ns, *memory_ids),
+                f"AND {condition}",
+                (now_ns, *params),
             )
 
     async def relax_importance(self, stale_days: int = 14, rate: float = 0.05) -> int:

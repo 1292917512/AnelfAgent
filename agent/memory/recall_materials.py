@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 async def render_recall_blocks(
     results: list[MemorySearchResult], graph: GraphStore | None, nodes: dict[str, Any],
+    *, retrieved: set[tuple[int, int]] | None = None,
 ) -> tuple[list[dict], list[RecallDelta]]:
     """将可见材料渲染成消息，并返回与正文对应的去重依据。"""
     facts: list[RecallDelta] = []
@@ -56,7 +57,11 @@ async def render_recall_blocks(
         elif recent:
             marker = "🕒"
         line = await format_recall_line(graph, r, marker=marker, nodes=nodes)
-        facts.append(RecallDelta("记忆", sanitize_for_context(line), reference or r.id, r.snippet, content_key=key))
+        access = r.access_key() if not pinned and not recent else None
+        facts.append(RecallDelta(
+            "记忆", sanitize_for_context(line), reference or r.id, r.snippet, content_key=key,
+            access=access if retrieved and access in retrieved else None,
+        ))
         if r.source == "file":
             file_lines.append(line)
             continue

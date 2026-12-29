@@ -209,4 +209,4 @@ class RecallSearch:
             if not results:
                 from . import metrics
                 metrics.incr("recall.timeout")
-        return results, landed
+        return self.selection.align(results, landed), landed

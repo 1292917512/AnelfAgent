@@ -36,6 +36,7 @@ from core.log import log
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
+from . import metrics
 from .dated_recall import DATE_MATCH_SCOPE, dated_evidence
 from .embedding import Embedder, wake_embedding_worker
 from .event_time import event_day
@@ -284,8 +285,6 @@ async def memorize(
         day = "" if mem_type is MemoryType.EPISODIC else None
         duplicate = await store.retain_exact_duplicate(content, tag_list, metadata, activity_date=day)
         if duplicate is not None:
-            from . import metrics
-
             metrics.incr("write.dedup_rule_skip")
             return json.dumps(
                 {
@@ -556,9 +555,7 @@ async def recall(
 
         from .note_navigation import recheck_note_hits, resolve_note_links
         results = await recheck_note_hits(store, results)
-        mem_ids = [int(r.id.split(":")[1]) for r in results if r.source == "memory" and r.id.startswith("mem:")]
-        if mem_ids:
-            await store.record_access(mem_ids)
+        retrieved = {key for hit in results if (key := hit.access_key())}
 
         from core.conversation_scope import current_scope
 
@@ -585,6 +582,7 @@ async def recall(
         forgotten_out = [_format_forgotten_item(item) for item in forgotten_items]
 
         # 关联扩展：沿标签网络联想相关记忆（想到一件事 → 唤起相关的事）
+        mem_ids = [int(ref[4:]) for hit in results if hit.source == "memory" and (ref := hit.memory_reference())]
         if hard_tags:
             related_items = []
         elif is_deep:
@@ -621,6 +619,10 @@ async def recall(
                 edge_ids=(int(e["id"]) for e in edges),
             )
 
+        # 主动检索单列；后续追证补进来的关联原文不反向强化。
+        await store.record_exposure(dict(key for hit in results if (key := hit.access_key()) and key in retrieved))
+        metrics.incr("recall.manual_search")
+        metrics.incr("recall.manual_results", len(items))
         return json.dumps(
             {
                 "count": len(items),
@@ -1068,6 +1070,7 @@ async def get_memory(memory_id: int) -> str:
                 retryable=False,
                 hint="请对链上较新的 id 调用",
             )
+        metrics.incr("recall.manual_read")
         result: Dict[str, Any] = {
             "ok": True,
             "status": "active",
@@ -1423,10 +1426,9 @@ async def memory_stats() -> str:
         if deps is None:
             return _store_not_ready()
         health = await deps.store.get_health_status()
-        from . import metrics as memory_metrics
 
-        if memory_metrics.snapshot():
-            health["metrics"] = memory_metrics.snapshot()
+        if counters := metrics.snapshot():
+            health["metrics"] = counters
         audit = await deps.store.get_audit_summary(hours=24)
         if audit:
             health["recent_changes_24h"] = audit
