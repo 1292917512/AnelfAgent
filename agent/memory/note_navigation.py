@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.log import log
-from core.text_passage import TextPassage, select_passage
+from core.text_passage import TextPassage
 
 from .hub import HUB_TAG
 from .memory_types import MemoryEntry, MemorySearchResult
@@ -26,6 +26,7 @@ from .memory_utils import hash_text
 from .navigation import accessible
 from .note_markdown import HEADING, markdown_lines
 from .note_references import MEMORY_REF
+from .passages import PassageQuery
 from .topic_conclusions import ConclusionPassage, parse_conclusion, read_topic_evidence, topic_path
 
 if TYPE_CHECKING:
@@ -168,7 +169,7 @@ def current_note_chunks(root: Path, results: list[dict[str, Any]]) -> list[dict[
     return [item for item in results if item["path"] not in notes or item["id"] in valid]
 
 
-def note_passage(text: str, terms: list[str], first_line: int) -> tuple[TextPassage, int | None]:
+def note_passage(text: str, query: PassageQuery, first_line: int) -> tuple[TextPassage, int | None]:
     """同名的空上级标题由下一级正文承接，多个实际候选小节仍保留普通摘录。"""
     headings = list(HEADING.finditer(text))
     boundaries = sorted({0, len(text), *(heading.start() for heading in headings)})
@@ -182,20 +183,14 @@ def note_passage(text: str, terms: list[str], first_line: int) -> tuple[TextPass
             containers.add(parent.start())
     spans = [span for span in spans if span[0] not in containers]
     if not spans:
-        return select_passage(text, terms), None
-    words = {term.casefold() for term in terms if term}
-
-    def score(span: tuple[int, int]) -> int:
-        body = text[span[0]:span[1]].casefold()
-        return sum(word in body for word in words)
-
-    scores = [score(span) for span in spans]
+        return query.select(text), None
+    scores = [query.priority(text[start:end]) for start, end in spans]
     best = max(scores)
-    if len(spans) > 1 and (not best or scores.count(best) > 1):
-        return select_passage(text, terms), None
+    if len(spans) > 1 and (not any(best) or scores.count(best) > 1):
+        return query.select(text), None
     start, end = spans[scores.index(best)]
     section = text[start:end]
-    passage = select_passage(section, terms)
+    passage = query.select(section)
     anchor = start if HEADING.match(section) else start + passage.start
     return TextPassage(passage.text, start + passage.start, start + passage.end), first_line + text.count("\n", 0, anchor)
 

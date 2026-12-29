@@ -10,19 +10,18 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from core.text_passage import select_passage
-
 from ..note_references import Reference, note_citations
 from ..note_snapshots import snapshot
 from ..topic_conclusions import ConclusionPassage, mask_conclusions, topic_path
-from .tokenizer import tokenize_for_query
+from .fts import LexicalQuery
 
 
-def section_passages(root: Path, rows: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+def section_passages(root: Path, rows: list[dict[str, Any]], query: LexicalQuery) -> list[dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         grouped[row["path"]].append(row)
-    terms = {word.casefold() for word in tokenize_for_query(query)}
+    terms = {word.casefold() for word in query.terms}
+    focus = query.focus
     found = []
     for path, sections in grouped.items():
         note = snapshot(root, path, tuple(row["section"] for row in sections))
@@ -34,7 +33,7 @@ def section_passages(root: Path, rows: list[dict[str, Any]], query: str) -> list
             if not body or note.revision != row["revision"]:
                 continue
             text, claims = mask_conclusions(path, body, start)
-            passage = select_passage(text, terms)
+            passage = focus.select(text)
             refs = [ref for item in note_citations(body, topic=topic_path(path)) if (ref := Reference.parse(item.target))]
             provenance: dict[str, Any] = {"note_section_line": start, "note_heading": row["heading"]}
             files = list(dict.fromkeys(ref.key for ref in refs if ref.kind == "file"))

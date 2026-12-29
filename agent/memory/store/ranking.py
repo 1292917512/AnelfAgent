@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from itertools import pairwise
 
-from .identifiers import LiteralMatch, conflicting_names, literal_matches
+from .identifiers import LiteralMatch, conflicting_names, literal_matches, symbol_coverage
 
 _TERM = re.compile(r"(?=([一-鿿]{2}))|([a-z0-9]{2,})")
 _NEIGHBOURS = 10
@@ -85,6 +85,7 @@ class Relevance:
     terms: tuple[str, ...]
     related: frozenset[str]
     literals: dict[str, LiteralMatch]
+    symbols: dict[str, float]
 
     @classmethod
     def for_query(
@@ -93,6 +94,7 @@ class Relevance:
         best_text = max((text for _, text, _ in candidates), default=0.0)
         focus = auto.focus if auto else query
         literals = literal_matches(query, focus, (body for _, _, body in candidates)) if best_text else {}
+        symbols = symbol_coverage(query, focus, (body for _, text, body in candidates if text)) if best_text else {}
         if auto is not None and best_text:
             _mark_conflicts(query, focus, candidates, literals)
         if LiteralMatch.EXACT in literals.values():
@@ -105,7 +107,7 @@ class Relevance:
         # 复制到多个会话的同一条材料可能有完全相同的向量，不能由这些副本填满背景样本。
         scores = sorted({v for v, _, _ in candidates if v > 0}, reverse=True)
         if not scores:
-            return cls(0.0, best_text, None, (), frozenset(), literals)
+            return cls(0.0, best_text, None, (), frozenset(), literals, symbols)
         peak = scores[0]
         background = scores[_NEIGHBOURS - 1] if len(scores) >= _NEIGHBOURS else None
         terms = overlap_terms(query) if best_text else ()
@@ -115,7 +117,7 @@ class Relevance:
         related = frozenset(overlap_terms(seed[:700])).difference(terms) if seed and background is not None else frozenset()
         if len(terms) > 64:
             terms = terms[:16] + terms[-48:]
-        return cls(peak, best_text, background, terms, related, literals)
+        return cls(peak, best_text, background, terms, related, literals, symbols)
 
     def parts(
         self, vector: float, text: float, content: str, auto: AutoRecall | None, *, pending: bool = False,
@@ -127,12 +129,15 @@ class Relevance:
             auto.discarded += 1
             return None
         # 日期可能是参照点，主动检索也可查相似编号。只折减词面贡献，保留语义距离。
+        if self.symbols and text:
+            # 完整对象比提问中共享的普通词更有区分力，仍只占全文权重。
+            lexical = (lexical + 2 * self.symbols.get(content, 0.0)) / 3
         if match is LiteralMatch.CONFLICT or match is LiteralMatch.ALTERNATIVE:
             lexical *= 0.5
         if pending or not self.peak:
             return 0.0, lexical
         semantic = vector / self.peak
-        weight, anchored = 1.0, match is LiteralMatch.EXACT
+        weight, anchored = 1.0, match is LiteralMatch.EXACT or content in self.symbols
         if text and not anchored:
             weight, anchored = _support(self.terms, content)
         if self.background is not None and self.background < vector and semantic < 0.9 and self.related:

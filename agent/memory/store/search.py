@@ -33,7 +33,6 @@ from ._shared import (
     CONTENT_KEY_SQL,
     MEM_COLUMNS,
     MEM_COLUMNS_NO_EMB,
-    build_fts_query,
     compute_effective_score,
     decay_half_life_hours,
     entry_projection_payload,
@@ -51,6 +50,7 @@ from ._shared import (
 )
 from .connection import MemoryConnectionManager, fetch_count
 from .file_index import FileIndexStore
+from .fts import LexicalQuery
 from .ranking import AutoRecall, Relevance
 from .tag_intel import TagIntelligence
 
@@ -290,17 +290,14 @@ class SearchEngine:
     # ------------------------------------------------------------------
 
     async def search_fts(
-        self, query: str, limit: int = 10, *, tag_query: TagQuery | None = None,
+        self, query: str | LexicalQuery, limit: int = 10, *, tag_query: TagQuery | None = None,
         pending_vectors: set[int] | None = None,
     ) -> list[tuple[MemoryEntry, float]]:
         """提供 pending_vectors 时只记录尚待向量回填的 ID，省去候选的向量读取与解包。"""
+        lexical = LexicalQuery.prepare(query)
         db = await self._conn.get_db()
         if not self._conn.fts_available:
-            return await self._search_like(query, limit, tag_query=tag_query, with_embedding=pending_vectors is None)
-
-        fts_query = build_fts_query(query)
-        if not fts_query:
-            return []
+            return await self._search_like(lexical.raw, limit, tag_query=tag_query, with_embedding=pending_vectors is None)
 
         try:
             tag_sql, tag_params = (tag_query or TagQuery()).sql("m.tags_json")
@@ -308,8 +305,8 @@ class SearchEngine:
             fts_select = ", ".join(f"m.{c.strip()}" for c in columns.split(","))
             if pending_vectors is not None:
                 fts_select += ", m.embedding_blob IS NULL AS pending"
-            cursor = await db.execute(
-                f"""
+            rows = await lexical.rows(
+                db, f"""
                 SELECT {fts_select}, rank
                 FROM memories_fts f
                 JOIN memories m ON m.id = f.rowid
@@ -317,9 +314,8 @@ class SearchEngine:
                 ORDER BY rank
                 LIMIT ?
                 """,
-                (fts_query, *tag_params, limit),
+                tag_params, limit, column="content",
             )
-            rows = await cursor.fetchall()
             results: list[tuple[MemoryEntry, float]] = []
             for row in rows:
                 entry = row_to_entry(row, with_embedding=pending_vectors is None)
@@ -333,7 +329,7 @@ class SearchEngine:
             return results
         except Exception as exc:
             log(f"FTS 搜索异常，回退 LIKE: {exc}", "DEBUG")
-            return await self._search_like(query, limit, tag_query=tag_query, with_embedding=pending_vectors is None)
+            return await self._search_like(lexical.raw, limit, tag_query=tag_query, with_embedding=pending_vectors is None)
 
     async def _search_like(
         self, query: str, limit: int, *, tag_query: TagQuery | None = None, with_embedding: bool = True,
@@ -463,7 +459,7 @@ class SearchEngine:
 
     async def search_hybrid(
         self,
-        query: str,
+        query: str | LexicalQuery,
         query_vec: Optional[list[float]] = None,
         query_tags: Optional[list[str]] = None,
         limit: int = 10,
@@ -495,7 +491,9 @@ class SearchEngine:
                                tag_query=tag_query, with_embedding=with_embedding)
             if query_vec else _empty_vec()
         )
-        fts_coro = self.search_fts(query, limit=pool_size, tag_query=tag_query, pending_vectors=pending)
+        lexical = LexicalQuery.prepare(query)
+        query = lexical.raw
+        fts_coro = self.search_fts(lexical, limit=pool_size, tag_query=tag_query, pending_vectors=pending)
         vec_results, fts_results = await asyncio.gather(vec_coro, fts_coro)
 
         # 运行指标：召回通道命中观测（进程内累计，memory_stats 工具查询）
@@ -665,8 +663,9 @@ class SearchEngine:
         async def _empty_chunk_vec() -> list[Dict[str, Any]]:
             return []
 
+        lexical = LexicalQuery(query, auto_recall.focus if auto_recall else "")
         mem_coro = self.search_hybrid(
-            query=query,
+            query=lexical,
             query_vec=query_vec,
             query_tags=query_tags,
             limit=pool_size,
@@ -677,14 +676,14 @@ class SearchEngine:
         )
         chunk_vec_coro = (
             self._file_index.search_chunks_vector(
-                query_vec, limit=pool_size, min_score=0.05, query=query, exclude_note_dirs=exclude_note_dirs,
+                query_vec, limit=pool_size, min_score=0.05, query=lexical, exclude_note_dirs=exclude_note_dirs,
             )
             if query_vec and not tag_query.active
             else _empty_chunk_vec()
         )
         chunk_fts_coro = (
-            self._file_index.search_chunks_fts(query, limit=pool_size, exclude_note_dirs=exclude_note_dirs)
-            if not tag_query.active else self._file_index.search_tagged_sections(query, tag_query, pool_size, exclude_note_dirs)
+            self._file_index.search_chunks_fts(lexical, limit=pool_size, exclude_note_dirs=exclude_note_dirs)
+            if not tag_query.active else self._file_index.search_tagged_sections(lexical, tag_query, pool_size, exclude_note_dirs)
         )
 
         mem_results, chunk_vec_results, chunk_fts_results = await asyncio.gather(
@@ -748,7 +747,11 @@ class SearchEngine:
         unified = _memory_hits(mem_results, query)
         unified.extend(chunk_results)
         unified.sort(key=lambda r: r.score, reverse=True)
-        return (await visible_captures(unified, evidence=evidence_candidates))[:limit]
+        selected = (await visible_captures(unified, evidence=evidence_candidates))[:limit]
+        for hit in selected:
+            if hit.source == "file":
+                hit.snippet_span = lexical.focus.anchor_span(hit.snippet, limit=300)
+        return selected
 
     # ------------------------------------------------------------------
     # 遗忘层兜底检索（归档 + 墓碑："似曾相识"通道）

@@ -112,6 +112,57 @@ class TestFtsWithJieba:
         finally:
             await store.close()
 
+    async def test_fts_upgrade_publishes_memory_and_chunks_together(self, tmp_path, monkeypatch) -> None:
+        import sqlite3
+
+        from agent.memory.memory_store import MemoryStore
+        from agent.memory.memory_types import MemoryEntry, MemoryType
+        from agent.memory.store import tokenizer
+
+        path = str(tmp_path / "index.db")
+        store = MemoryStore(path)
+        try:
+            mid = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="scope 和 id 用 scope_id 关联"))
+            await store.upsert_chunks([
+                {"id": f"chunk{i}", "path": "docs/links.md", "start_line": i, "end_line": i,
+                 "hash": str(i), "text": f"scope 和 key 用 scope_key 关联 {i}", "updated_ns": i}
+                for i in range(1, 259)
+            ])
+            db = await store._get_db()
+            await db.execute("UPDATE schema_meta SET value='old' WHERE key='fts_tokenizer_version'")
+            await db.execute("UPDATE memories_fts SET content='old'")
+            await db.execute("UPDATE chunks_fts SET text='old'")
+            await db.commit()
+        finally:
+            await store.close()
+
+        def fail_late(text: str) -> str:
+            if text.endswith(" 258"):
+                raise RuntimeError("interrupted")
+            return tokenize_for_index(text)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tokenizer, "tokenize_for_index", fail_late)
+            with pytest.raises(RuntimeError, match="interrupted"):
+                await MemoryStore(path)._get_db()
+        db_check = sqlite3.connect(path)
+        try:
+            assert db_check.execute("SELECT content FROM memories_fts").fetchone() == ("old",)
+            assert db_check.execute("SELECT count(*) FROM chunks_fts WHERE text='old'").fetchone() == (258,)
+        finally:
+            db_check.close()
+        for _ in range(2):
+            store = MemoryStore(path)
+            try:
+                db = await store._get_db()
+                version = await (await db.execute("SELECT value FROM schema_meta WHERE key='fts_tokenizer_version'")).fetchone()
+                assert version and version[0] == tokenizer.FTS_TOKENIZER_VERSION
+                assert (await store.search_fts("scope_id"))[0][0].id == mid
+                assert len(await store.search_chunks_fts("scope_key", limit=300)) == 258
+            finally:
+                await store.close()
+            monkeypatch.setattr(tokenizer, "tokenize_for_index", fail_late)
+
     async def test_version_increments_on_update(self, tmp_path) -> None:
         from agent.memory.memory_store import MemoryStore
         from agent.memory.memory_types import MemoryEntry, MemoryType

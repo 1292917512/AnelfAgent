@@ -243,6 +243,35 @@ async def test_exact_identifiers_rank_ahead_of_more_similar_unlabelled_alternati
     assert [hit.id for hit in hits] == [f"mem:{right}", f"mem:{other}"]
 
 
+@pytest.mark.parametrize("target", ["ContextAssembly", "scope_id"])
+async def test_exact_symbol_is_soft_evidence_with_word_boundaries(store: MemoryStore, target: str) -> None:
+    from agent.memory.store.ranking import AutoRecall
+
+    key = await _add(store, f"配置的实现保存在 {target} 中", .86)
+    for name in (f"Other{target}", f"{target}Factory", f"{target}_backup"):
+        await _add(store, f"请帮我确认 {name} 在项目里具体有什么用", .89)
+    query = f"请帮我确认 {target} 在项目里具体有什么用"
+    for vector in (None, _QUERY):
+        hits = await store.search_unified(query, vector, auto_recall=AutoRecall(focus=query))
+        assert hits[0].id == f"mem:{key}"
+        assert len(hits) > 1
+    other = await _add(store, "配置另有助手 ServiceCatalog", .86)
+    hits = await store.search_unified(f"不是 {target}，要找 ServiceCatalog 实现的配置")
+    assert {f"mem:{key}", f"mem:{other}"}.issubset({hit.id for hit in hits[:3]})
+    assert await store.search_unified("不存在的 MissingCatalog 是否还有配置？")
+
+
+async def test_symbol_does_not_override_stronger_semantics_or_unrelated_focus(store: MemoryStore) -> None:
+    from agent.memory.store.ranking import AutoRecall, Relevance
+
+    await _add(store, "ServiceCatalog 是另一个客户端列表", .2)
+    right = await _add(store, "服务列表管理员是陈莹", .97)
+    assert (await store.search_unified("谁管理 ServiceCatalog 这个列表", _QUERY))[0].id == f"mem:{right}"
+    alternate = Relevance.for_query("ServiceCatalog", [(0., 1., "ServiceCatalog")],
+                                    auto=AutoRecall(focus="最新问的是同事的办公地点"))
+    assert not alternate.symbols
+
+
 async def test_amounts_and_earlier_versions_are_not_competing_ids(store: MemoryStore) -> None:
     await _add(store, "设备预算30000元。", .88)
     await _add(store, "活动预算10000元。", .75)

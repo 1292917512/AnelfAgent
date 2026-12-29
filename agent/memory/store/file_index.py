@@ -21,7 +21,6 @@ import aiosqlite
 
 from core.log import log
 from core.sqlite_utils import escape_like
-from core.text_passage import select_passage
 
 from ..memory_utils import pack_embedding, rank_embedding_blobs, unpack_embedding
 from ..note_navigation import current_note_chunks, note_passage
@@ -29,15 +28,15 @@ from ..note_references import NOTE_REFERENCE_VERSION, NoteCitation
 from ..tag_query import TagQuery
 from ..topic_conclusions import ConclusionPassage, mask_conclusions
 from ._shared import (
-    build_fts_query,
     extract_like_keywords,
     get_memory_config_value,
 )
 from .connection import MemoryConnectionManager, fetch_count
+from .fts import LexicalQuery
 from .reference_index import replace_note_links
 from .section_links import tagged_sections
 from .section_search import section_passages
-from .tokenizer import tokenize_for_index, tokenize_for_query
+from .tokenizer import tokenize_for_index
 
 _UPSERT_FILE = """INSERT INTO files(path,hash,mtime_ns,size,chunk_profile) VALUES(?,?,?,?,?)
     ON CONFLICT(path) DO UPDATE SET hash=excluded.hash,mtime_ns=excluded.mtime_ns,size=excluded.size,
@@ -60,16 +59,20 @@ def _chunk_hit(row: aiosqlite.Row, score: float) -> dict[str, Any]:
             "score": score, "source": "file"}
 
 
-def _passages(results: list[Dict[str, Any]], query: str, notes_root: Path | None) -> list[Dict[str, Any]]:
+def _passages(
+    results: list[Dict[str, Any]], query: str | LexicalQuery, notes_root: Path | None,
+) -> list[Dict[str, Any]]:
     """为最终文件候选选择证据窗口，并保留原始块范围供完整读取。"""
-    terms = tokenize_for_query(query)
+    if not results:
+        return []
+    focus = LexicalQuery.prepare(query).focus
     passages = {}
     for item in results:
         if item["path"].startswith("memory/"):
             text, claims = mask_conclusions(item["path"], item["snippet"], item["start_line"], fragment=True)
             if notes_root is None and not claims:
                 continue
-            passage, anchor = note_passage(text, terms, item["start_line"])
+            passage, anchor = note_passage(text, focus, item["start_line"])
             passages[item["id"]] = (text, passage)
             item["note_anchor"] = anchor
             _, item["note_end"] = passage.line_range(text, item["start_line"])
@@ -80,7 +83,7 @@ def _passages(results: list[Dict[str, Any]], query: str, notes_root: Path | None
     for result in results:
         text = result["snippet"]
         origin = result["start_line"]
-        text, passage = passages[result["id"]] if result["id"] in passages else (text, select_passage(text, terms))
+        text, passage = passages[result["id"]] if result["id"] in passages else (text, focus.select(text))
         result.pop("note_anchor", None)
         result.pop("note_end", None)
         section = result.pop("note_section", {})
@@ -217,7 +220,7 @@ class FileIndexStore:
         limit: int = 10,
         min_score: float = 0.3,
         *,
-        query: str = "",
+        query: str | LexicalQuery = "",
         exclude_note_dirs: tuple[str, ...] = (),
     ) -> list[Dict[str, Any]]:
         """在 chunks 表中执行向量搜索：优先 sqlite-vec 索引，降级分批全表扫描。"""
@@ -320,7 +323,7 @@ class FileIndexStore:
         scored.sort(key=lambda x: x["score"], reverse=True)
         return scored[:limit]
 
-    async def search_tagged_sections(self, query: str, tags: TagQuery, limit: int,
+    async def search_tagged_sections(self, query: LexicalQuery, tags: TagQuery, limit: int,
                                      excluded: tuple[str, ...]) -> list[Dict[str, Any]]:
         if self._notes_root is None or not (tags.all_of or tags.any_of):
             return []
@@ -328,24 +331,21 @@ class FileIndexStore:
         return await asyncio.to_thread(section_passages, self._notes_root, rows, query) if rows else []
 
     async def search_chunks_fts(
-        self, query: str, limit: int = 10, *, exclude_note_dirs: tuple[str, ...] = (),
+        self, query: str | LexicalQuery, limit: int = 10, *, exclude_note_dirs: tuple[str, ...] = (),
     ) -> list[Dict[str, Any]]:
         """在 chunks_fts 中执行全文搜索。"""
+        query = LexicalQuery.prepare(query)
         if not self._conn.chunks_fts_available:
             return await self._search_chunks_like(query, limit, exclude_note_dirs)
-        fts_query = build_fts_query(query)
-        if not fts_query:
-            return []
         db = await self._conn.get_db()
         path_filter, params = _note_path_filter(exclude_note_dirs)
         try:
-            cursor = await db.execute(
-                "SELECT c.id, c.path, c.start_line, c.end_line, c.text, c.line_hash, rank "
+            rows = await query.rows(
+                db, "SELECT c.id, c.path, c.start_line, c.end_line, c.text, c.line_hash, rank "
                 "FROM chunks_fts f JOIN chunks c ON c.id = f.id "
                 f"WHERE chunks_fts MATCH ?{path_filter} ORDER BY rank LIMIT ?",
-                (fts_query, *params, limit),
+                params, limit, column="text",
             )
-            rows = await cursor.fetchall()
             return await asyncio.to_thread(_passages, [
                 _chunk_hit(r, abs(r["rank"]) / (1.0 + abs(r["rank"]))) for r in rows
             ], query, self._notes_root)
@@ -354,9 +354,9 @@ class FileIndexStore:
             return await self._search_chunks_like(query, limit, exclude_note_dirs)
 
     async def _search_chunks_like(
-        self, query: str, limit: int, exclude_note_dirs: tuple[str, ...],
+        self, query: LexicalQuery, limit: int, exclude_note_dirs: tuple[str, ...],
     ) -> list[Dict[str, Any]]:
-        keywords = extract_like_keywords(query)
+        keywords = extract_like_keywords(query.raw)
         if not keywords:
             return []
         db = await self._conn.get_db()

@@ -24,8 +24,10 @@ from typing import Iterable, List
 
 from core.log import log
 
+from .identifiers import symbol_names
+
 # 分词器版本：索引模式/词典策略变更时递增，触发 FTS 全量重建
-FTS_TOKENIZER_VERSION = "jieba-search-v1"
+FTS_TOKENIZER_VERSION = "jieba-search-v2"
 
 _jieba: ModuleType | None = None
 _jieba_ready = False
@@ -127,12 +129,12 @@ def tokenize_for_index(text: str) -> str:
         return ""
     mod = _load_jieba()
     if mod is None:
-        return " ".join(_dedup_keep_order(_bigram_tokens(text)))
-    tokens = [
-        t.strip() for t in mod.cut_for_search(text)
-        if _USEFUL_TOKEN_RE.search(t)
-    ]
-    tokens += _cjk_bigrams(text)
+        tokens = _bigram_tokens(text)
+    else:
+        tokens = [t.strip() for t in mod.cut_for_search(text) if _USEFUL_TOKEN_RE.search(t)]
+        tokens += _cjk_bigrams(text)
+    # 分词去重会破坏同一标识内单词的相邻关系，原名作为完整短语再参与 FTS 匹配。
+    tokens.extend(symbol_names(text))
     return " ".join(_dedup_keep_order(tokens))
 
 

@@ -771,33 +771,27 @@ class MemoryConnectionManager:
         cursor = await db.execute("SELECT value FROM schema_meta WHERE key='fts_tokenizer_version'")
         row = await cursor.fetchone()
         stored_version = row["value"] if row else ""
-        if stored_version == FTS_TOKENIZER_VERSION:
-            # 计数对账：运行期单条 FTS 写入失败会使该记忆永久不可检索，
-            # 启动时计数不一致则全量重建兜底
-            if self.fts_available:
-                src = await (await db.execute("SELECT COUNT(*) AS c FROM memories")).fetchone()
-                idx = await (await db.execute("SELECT COUNT(*) AS c FROM memories_fts")).fetchone()
-                if (src["c"] if src else 0) != (idx["c"] if idx else 0):
-                    await self._load_fts_vocab(db)
-                    await self._rebuild_memories_fts(db)
-                    log(
-                        f"memories_fts 计数对账不一致（{src['c'] if src else 0} vs "
-                        f"{idx['c'] if idx else 0}），已全量重建",
-                        "WARNING",
-                        tag="思维",
-                    )
-            return
-
-        await self._load_fts_vocab(db)
-        if self.fts_available:
-            await self._rebuild_memories_fts(db)
-        if self.chunks_fts_available:
-            await self._rebuild_chunks_fts(db)
-        await db.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('fts_tokenizer_version', ?)",
-            (FTS_TOKENIZER_VERSION,),
-        )
-        log(f"FTS 索引已按分词器 {FTS_TOKENIZER_VERSION} 重建", tag="思维")
+        changed = stored_version != FTS_TOKENIZER_VERSION
+        loaded = False
+        for table, enabled in (("memories", self.fts_available), ("chunks", self.chunks_fts_available)):
+            if not enabled:
+                continue
+            if not changed:
+                count = await fetch_count(db, f"SELECT COUNT(*) FROM {table}")
+                indexed = await fetch_count(db, f"SELECT COUNT(*) FROM {table}_fts")
+                if count == indexed:
+                    continue
+                log(f"{table}_fts 索引缺失或多余（原件 {count}，索引 {indexed}），重新分词", "WARNING", tag="思维")
+            if not loaded:
+                await self._load_fts_vocab(db)
+                loaded = True
+            await self._rebuild_fts(db, chunks=table == "chunks")
+        if changed and self.fts_available and self.chunks_fts_available:
+            await db.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('fts_tokenizer_version', ?)",
+                (FTS_TOKENIZER_VERSION,),
+            )
+            log(f"FTS 索引已按分词器 {FTS_TOKENIZER_VERSION} 重建", tag="思维")
 
     async def _load_fts_vocab(self, db: aiosqlite.Connection) -> None:
         """从图谱节点与既有标签构建自定义词典（昵称/专名不被切碎）。"""
@@ -828,39 +822,31 @@ class MemoryConnectionManager:
             add_words(words)
             log(f"FTS 自定义词典: {len(words)} 词", "DEBUG", tag="思维")
 
-    async def _rebuild_memories_fts(self, db: aiosqlite.Connection) -> None:
-        """全量重建 memories_fts（分词在 worker 线程执行，避免阻塞事件循环）。"""
+    @staticmethod
+    async def _rebuild_fts(db: aiosqlite.Connection, *, chunks: bool) -> None:
+        """分批读取和分词，两个索引和版本由同一初始化事务发布。"""
         from .tokenizer import tokenize_for_index
 
-        cursor = await db.execute("SELECT id, content FROM memories")
-        rows = await cursor.fetchall()
-        tokenized = await asyncio.to_thread(lambda: [(int(r["id"]), tokenize_for_index(r["content"])) for r in rows])
-        await db.execute("DELETE FROM memories_fts")
-        await db.executemany(
-            "INSERT INTO memories_fts(rowid, content) VALUES(?, ?)",
-            tokenized,
-        )
-        if tokenized:
-            log(f"memories_fts 重建: {len(tokenized)} 条", "DEBUG", tag="思维")
+        if chunks:
+            source = "SELECT id, path, start_line, end_line, text FROM chunks"
+            target = "chunks_fts"
+            insert = "INSERT INTO chunks_fts(id, path, start_line, end_line, text) VALUES(?,?,?,?,?)"
+        else:
+            source = "SELECT id, content FROM memories"
+            target = "memories_fts"
+            insert = "INSERT INTO memories_fts(rowid, content) VALUES(?, ?)"
 
-    async def _rebuild_chunks_fts(self, db: aiosqlite.Connection) -> None:
-        """全量重建 chunks_fts（分词在 worker 线程执行）。"""
-        from .tokenizer import tokenize_for_index
+        def tokenize(rows: Sequence[aiosqlite.Row]) -> list[tuple[Any, ...]]:
+            return [(*row[:-1], tokenize_for_index(row[-1])) for row in rows]
 
-        cursor = await db.execute("SELECT id, path, start_line, end_line, text FROM chunks")
-        rows = await cursor.fetchall()
-        tokenized = await asyncio.to_thread(
-            lambda: [
-                (str(r["id"]), r["path"], r["start_line"], r["end_line"], tokenize_for_index(r["text"])) for r in rows
-            ]
-        )
-        await db.execute("DELETE FROM chunks_fts")
-        await db.executemany(
-            "INSERT INTO chunks_fts(id, path, start_line, end_line, text) VALUES(?,?,?,?,?)",
-            tokenized,
-        )
-        if tokenized:
-            log(f"chunks_fts 重建: {len(tokenized)} 条", "DEBUG", tag="思维")
+        await db.execute(f"DELETE FROM {target}")
+        total = 0
+        async with db.execute(source) as cursor:
+            while rows := list(await cursor.fetchmany(256)):
+                await db.executemany(insert, await asyncio.to_thread(tokenize, rows))
+                total += len(rows)
+        if total:
+            log(f"{target} 重建: {total} 条", "DEBUG", tag="思维")
 
     async def fts_upsert_memory(
         self,

@@ -32,15 +32,58 @@ _LABEL = re.compile(r"([一-鿿]{2}|[a-zA-Z]{3,})\s*$")
 _SPLIT = re.compile(r"[-_#]|(?=[年月日号])|(?<=[年月])")
 
 
+_SYMBOL = re.compile(r"(?<![a-zA-Z0-9_])[a-zA-Z_][a-zA-Z0-9_]{2,127}(?![a-zA-Z0-9_])")
+_WORD_BREAK = re.compile(r"[a-z][A-Z]|[A-Z]{2}[a-z]|_[a-zA-Z]")
+
+
+def symbol_names(text: str) -> tuple[str, ...]:
+    """提取有明确单词边界的代码名称，保留原始拼写用于检索。"""
+    return tuple(dict.fromkeys(
+        name for name in _SYMBOL.findall(text) if _WORD_BREAK.search(name)
+    ))
+
+
+def symbol_matches(text: str, names: frozenset[str]) -> Iterator[re.Match[str]]:
+    """只匹配完整名称，避免把前后缀相近的方法或配置项当成同一个对象。"""
+    if not names:
+        return
+    folded = text.casefold()
+    if any(name in folded for name in names):
+        for match in _SYMBOL.finditer(text):
+            if match[0].casefold() in names:
+                yield match
+
+
+def symbol_targets(query: str, focus: str) -> frozenset[str]:
+    """只保留本路检索和当前问题共同指向的完整名称。"""
+    names = frozenset(name.casefold() for name in symbol_names(focus or query))
+    if names and focus and query != focus:
+        names = frozenset(hit[0].casefold() for hit in symbol_matches(query, names))
+    return names
+
+
+def symbol_coverage(query: str, focus: str, contents: Iterable[str]) -> dict[str, float]:
+    """仅当候选确有完整词时参与校准。"""
+    names = symbol_targets(query, focus)
+    if not names:
+        return {}
+    matches = {}
+    for body in contents:
+        found = {hit[0].casefold() for hit in symbol_matches(body, names)}
+        if found:
+            matches[body] = len(found) / len(names)
+    return matches
+
+
 def literal_tokens(text: str, *, wanted: frozenset[str] | None = None) -> Iterator[re.Match[str]]:
-    """按原文位置匹配完整编号或日期，避免小编号命中长编号前缀。"""
+    """扫描编号和日期，定向查找时也允许已知代码标识，均核验左右边界。"""
     if wanted is not None:
         if not wanted:
             return
         # 长原文先定位已知字面值，只在命中位置核验完整编号的边界。
         pattern = "|".join(re.escape(word) for word in sorted(wanted, key=len, reverse=True))
         for hit in re.finditer(pattern, text, re.ASCII | re.IGNORECASE):
-            match = _LITERAL.match(text, hit.start())
+            match = _LITERAL.match(text, hit.start()) or _SYMBOL.match(text, hit.start())
             if match and match.end() == hit.end():
                 yield match
     elif _DIGIT.search(text):

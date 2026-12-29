@@ -7,15 +7,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import chain
 
 from core.sanitizer import sanitize_for_context, truncate_middle
 from core.tags import strip_functional_tags, strip_message_meta_tags
-from core.text_passage import matching_span, select_matching_passage
+from core.text_passage import TextPassage, matching_span, passage_around
 
-from .store.identifiers import literal_tokens
+from .store.identifiers import literal_tokens, symbol_names
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,25 +37,41 @@ class PassageQuery:
             word for word in jieba.cut(focus)
             if (len(word) > 1 or word == focus) and any(char.isalnum() for char in word)
         }
-        patterns = [
-            rf"(?<![a-zA-Z0-9]){re.escape(word)}(?![a-zA-Z0-9])" if word.isascii() else re.escape(word)
-            for word in sorted(words, key=lambda word: (-len(word), word))
-        ]
+        return cls.from_terms(focus, words)
+
+    @classmethod
+    def from_terms(cls, focus: str, words: Iterable[str]) -> PassageQuery:
+        """复用检索阶段的分词，同时识别完整编号与代码名称。"""
+        anchors = {match[0].casefold() for match in literal_tokens(focus)}
+        anchors.update(name.casefold() for name in symbol_names(focus))
+        ascii_words: list[str] = []
+        patterns: list[str] = []
+        for word in sorted(words, key=lambda word: (-len(word), word)):
+            if word:
+                (ascii_words if word.isascii() else patterns).append(re.escape(word))
+        if ascii_words:
+            alternatives = "|".join(ascii_words)
+            patterns.append(rf"(?a:(?<![a-z0-9])(?:{alternatives})(?![a-z0-9]))")
         return cls(
             re.compile("|".join(patterns), re.IGNORECASE) if patterns else None,
-            frozenset(match[0].casefold() for match in literal_tokens(focus)),
+            frozenset(anchors),
         )
 
     def evidence_span(self, text: str, *, limit: int) -> tuple[int, int] | None:
         """先定位完整编号和日期，再按查询词覆盖选取上下文。"""
-        if self.identifiers:
-            matches = literal_tokens(text, wanted=self.identifiers)
-            if first := next(matches, None):
-                if not (second := next(matches, None)):
-                    return first.span()
-                terms = self._evidence_terms(text, chain((first, second), matches), limit)
-                return matching_span(terms, max_chars=limit, preferred=self.identifiers)
-        return matching_span(self._matches(text), max_chars=limit)
+        return self.anchor_span(text, limit=limit) or matching_span(self._matches(text), max_chars=limit)
+
+    def anchor_span(self, text: str, *, limit: int) -> tuple[int, int] | None:
+        """只在完整对象出现时固定摘录位置，留给更短的输出预算复用。"""
+        if not self.identifiers:
+            return None
+        matches = literal_tokens(text, wanted=self.identifiers)
+        if not (first := next(matches, None)):
+            return None
+        if not (second := next(matches, None)):
+            return first.span()
+        terms = self._evidence_terms(text, chain((first, second), matches), limit)
+        return matching_span(terms, max_chars=limit, preferred=self.identifiers)
 
     def _evidence_terms(
         self, text: str, anchors: Iterator[re.Match[str]], limit: int,
@@ -83,4 +99,14 @@ class PassageQuery:
 
     def excerpt(self, text: str, limit: int) -> str:
         clean = sanitize_for_context(text, max_chars=len(text))
-        return select_matching_passage(clean, self._matches(clean), max_chars=limit).text
+        return self.select(clean, limit=limit).text
+
+    def select(self, text: str, *, limit: int = 500) -> TextPassage:
+        """以同一匹配边界选原文，留给便签和文件定位真实行号。"""
+        span = self.evidence_span(text, limit=limit) if len(text) > limit else None
+        return passage_around(text, *(span or (0, 0)), max_chars=limit)
+
+    def priority(self, text: str) -> tuple[int, int]:
+        """小节先比较完整对象覆盖，再比较普通词覆盖。"""
+        hits = literal_tokens(text, wanted=self.identifiers)
+        return len({m[0].casefold() for m in hits}), self.score(text)

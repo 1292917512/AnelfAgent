@@ -315,18 +315,16 @@ def projection_content_hash(payload: Dict[str, Any]) -> str:
 
 
 def build_fts_query(raw: str) -> Optional[str]:
-    """构建 FTS5 查询：分词（jieba，降级 bigram）+ 短语引用，OR 组合。"""
-    from .identifiers import literal_phrases
-    from .tokenizer import tokenize_for_query
+    """为独立全文检索构建安全引用的 MATCH 语句。"""
+    from .fts import LexicalQuery
 
-    tokens = tokenize_for_query(raw)
-    tokens.extend(dict.fromkeys(literal_phrases(raw)))
-    return " OR ".join(f'"{t}"' for t in tokens) or None
+    return LexicalQuery(raw).match
 
 
 def extract_like_keywords(query: str) -> list[str]:
     """从查询中提取 LIKE 搜索关键词（中文按 2-4 字滑窗，英文按空格分词）。"""
-    keywords: list[str] = []
+    from .identifiers import symbol_names
+    keywords = list(symbol_names(query))
     for word in query.split():
         cjk_chars = [ch for ch in word if '\u4e00' <= ch <= '\u9fff']
         if len(cjk_chars) >= 2:
@@ -337,4 +335,4 @@ def extract_like_keywords(query: str) -> list[str]:
                 keywords.append(kw)
         elif len(word) >= 2:
             keywords.append(word)
-    return keywords[:10]
+    return list(dict.fromkeys(keywords))[:10]

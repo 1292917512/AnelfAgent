@@ -238,6 +238,54 @@ async def test_file_retrieval_preserves_tail_evidence_and_lines(store, mode) -> 
     assert result["provenance"]["truncated"]
 
 
+@pytest.mark.parametrize("fts", [True, False])
+async def test_symbol_at_file_tail_survives_both_excerpt_budgets(store: MemoryStore, fts: bool) -> None:
+    from unittest.mock import patch
+
+    from agent.memory.store import tokenizer
+
+    text = "请帮我确认在项目里具体有什么用。" + "普通说明" * 108 + "用 scope_id 标明来源。"
+    await store.upsert_chunks([{
+        "id": "tail", "path": "uploads/guide.md", "start_line": 2, "end_line": 2,
+        "hash": "tail", "text": text, "embedding": pack_embedding([1.0, 0.0]), "updated_ns": time.time_ns(),
+    }])
+    store._conn.chunks_fts_available = fts
+    with patch.object(tokenizer, "tokenize_for_query", wraps=tokenizer.tokenize_for_query) as tokenize:
+        result, = await store.search_unified("请帮我确认 scope_id 在项目里具体有什么用？", [1.0, 0.0])
+        assert tokenize.call_count == 1
+    assert result.start_line == result.end_line == 2
+    assert result.snippet == text
+    for budget in (300, 100):
+        assert "scope_id" in result.display_text(budget) and len(result.display_text(budget)) <= budget
+
+
+async def test_full_text_supplement_keeps_limits_and_directory_filters(store: MemoryStore) -> None:
+    generic = "how to troubleshoot problems with project documentation and configuration"
+    texts = [generic] * 5 + ["其他资料"] * 30 + ["ReplyPolicy 选择助手", "PrivateNoticeKey 受限"]
+    await store.upsert_chunks([{
+        "id": str(index), "hash": str(index), "text": text,
+        "path": "uploads/hidden/admin.md" if index == len(texts) - 1 else "uploads/help.md",
+        "start_line": index + 1, "end_line": index + 1, "updated_ns": time.time_ns(),
+    } for index, text in enumerate(texts)])
+    db = await store._get_db()
+    statements: list[str] = []
+    await db.set_trace_callback(statements.append)
+    try:
+        for target, present in (("ReplyPolicy", True), ("PrivateNoticeKey", False)):
+            statements.clear()
+            results = await store._files.search_chunks_fts(
+                f"{generic} {target}", limit=3, exclude_note_dirs=("uploads/hidden",),
+            )
+            assert len(results) == 3
+            assert any(target in item["snippet"] for item in results) is present
+            assert sum("WHERE chunks_fts MATCH" in sql for sql in statements) == 2
+        statements.clear()
+        assert await store.search_chunks_fts("ReplyPolicy", limit=1)
+        assert sum("WHERE chunks_fts MATCH" in sql for sql in statements) == 1
+    finally:
+        await db.set_trace_callback(None)
+
+
 @pytest.mark.parametrize("mode", ["fts", "like", "vec", "scan"])
 async def test_reference_dirs_filter_before_file_top_k(store, monkeypatch, mode):
     hidden = "memory/资料_%/月报"
@@ -388,8 +436,8 @@ async def test_live_notes_validate_chunks_and_follow_only_current_section_eviden
 ])
 def test_only_an_empty_same_title_parent_resolves_to_its_child(text, line):
     from agent.memory.note_navigation import note_passage
-
-    _, anchor = note_passage(text, ["checkout"], first_line=1)
+    from agent.memory.passages import PassageQuery
+    _, anchor = note_passage(text, PassageQuery.from_text("checkout"), first_line=1)
     assert anchor == line
 
 
