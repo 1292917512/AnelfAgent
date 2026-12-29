@@ -22,6 +22,7 @@ from core.text_passage import TextPassage, select_passage
 
 from .hub import HUB_TAG
 from .memory_types import MemoryEntry, MemorySearchResult
+from .memory_utils import hash_text
 from .navigation import accessible
 from .note_markdown import HEADING, markdown_lines
 from .note_references import MEMORY_REF
@@ -89,10 +90,17 @@ def _scan_chunks(stream: Iterable[str], chunks: list[dict[str, Any]], *, topic: 
             quoted.discard(index)
         if index <= last:
             tail.append(line)
+            digest = ""
             for chunk in by_end.get(index, ()):
-                length = index - chunk["start_line"] + 1
-                if "\n".join(list(tail)[-length:]) == chunk["snippet"]:
-                    valid.add(chunk["id"])
+                if chunk.get("line_hash"):
+                    digest = digest or hash_text(line)
+                    # 受管结论只能以核验过的整行呈现，切下的片段不单独发布。
+                    if digest == chunk["line_hash"] and not (topic and parse_conclusion(line, index)):
+                        valid.add(chunk["id"])
+                else:
+                    length = index - chunk["start_line"] + 1
+                    if "\n".join(list(tail)[-length:]) == chunk["snippet"]:
+                        valid.add(chunk["id"])
         else:
             line = line[:8192 - lookahead]
             lookahead += len(line) + 1

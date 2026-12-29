@@ -1,6 +1,8 @@
 """记忆文件索引同步：扫描 memory/*.md + uploads/docs 文档，增量分块并生成 embedding 索引。
 
-参考 OpenClaw 的 manager-sync-ops.ts / internal.ts 实现。
+模型看到的文件摘录保留原件行号，超长行可定位到行内片段。
+Token 影响：按普通文本分词并限制单个分块，分词暂不可用时以字节数保守切块。
+缓存影响：原文快照与切块参数分别校验，只重建失效索引，复用同内容向量。
 """
 
 from __future__ import annotations
@@ -10,10 +12,11 @@ import os
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 from weakref import WeakValueDictionary
 
 from core.log import log
+from core.text_tokens import get_encoding as _get_encoder
 
 from .doc_extract import extract_document_text
 from .embedding import Embedder
@@ -22,13 +25,15 @@ from .memory_utils import file_index_hash, hash_text, is_indexable_file, list_in
 from .note_references import note_citations
 from .topic_conclusions import topic_path
 
-# 分块参数（参考 OpenClaw 默认值）
+if TYPE_CHECKING:
+    from tiktoken import Encoding
+
 DEFAULT_CHUNK_TOKENS = 400
 DEFAULT_CHUNK_OVERLAP = 80
-_CHARS_PER_TOKEN = 3
 
-_tiktoken_encoder: Any = None
-_tiktoken_failed = False
+
+def _chunk_profile(name: str) -> str:
+    return f"v1:{DEFAULT_CHUNK_TOKENS}:{DEFAULT_CHUNK_OVERLAP}:{name}"
 
 
 _index_locks: WeakValueDictionary[Path, asyncio.Lock] = WeakValueDictionary()
@@ -39,26 +44,33 @@ def file_index_lock(path: Path) -> asyncio.Lock:
     return _index_locks.setdefault(path.resolve(), asyncio.Lock())
 
 
-def _get_encoder() -> Any:
-    """惰性加载 cl100k_base 编码器，不可用时返回 None 走字符估算。"""
-    global _tiktoken_encoder, _tiktoken_failed
-    if _tiktoken_encoder is not None or _tiktoken_failed:
-        return _tiktoken_encoder
-    try:
-        import tiktoken
-        _tiktoken_encoder = tiktoken.get_encoding("cl100k_base")
-    except Exception as exc:
-        log(f"tiktoken 不可用，降级为字符估算切块: {exc}", "WARNING", tag="思维")
-        _tiktoken_failed = True
-    return _tiktoken_encoder
-
-
-def _line_units(lines: list[str]) -> list[int]:
-    """逐行计算 token 数（含换行符 1 token）；无编码器时按字符估算。"""
-    encoder = _get_encoder()
-    if encoder is None:
-        return [max(1, (len(line) + _CHARS_PER_TOKEN) // _CHARS_PER_TOKEN) for line in lines]
-    return [len(encoder.encode(line)) + 1 for line in lines]
+def _split_line(line: str, number: int, encoder: Encoding | None, limit: int, overlap: int) -> list[dict[str, Any]]:
+    """按完整字符边界分段，行内偏移区分重复文本，整行摘要供原件核对。"""
+    parts = []
+    offset = 0
+    digest = hash_text(line)
+    while offset < len(line):
+        # 对无换行的长日志限制每次编码量，避免超长连续字符串反复整行分词。
+        text = line[offset:offset + limit * 6]
+        if encoder is None:
+            text = text.encode()[:limit].decode(errors="ignore")
+            step = len(text) - overlap
+        else:
+            tokens = encoder.encode_ordinary(text)
+            if len(tokens) > limit:
+                _, starts = encoder.decode_with_offsets(tokens)
+                text = text[:starts[limit]]
+                step = starts[limit - overlap]
+                while len(encoder.encode_ordinary(text)) > limit:
+                    text = text[:-1]
+            else:
+                step = len(text) - overlap
+        parts.append({"start_line": number, "end_line": number, "text": text, "hash": hash_text(text),
+                      "column": offset, "line_hash": digest})
+        if offset + len(text) == len(line):
+            break
+        offset += max(1, len(text) // 2, min(step, len(text)))
+    return parts
 
 
 def chunk_markdown(
@@ -68,13 +80,12 @@ def chunk_markdown(
     overlap_tokens: int = DEFAULT_CHUNK_OVERLAP,
 ) -> list[Dict[str, Any]]:
     """将 Markdown 内容按 token 限制分块，返回 [{start_line, end_line, text, hash}]。"""
-    lines = content.split("\n")
-    if not lines:
-        return []
+    return _chunk_lines(content, _get_encoder(), chunk_tokens, overlap_tokens)
 
+
+def _chunk_lines(content: str, encoder: Encoding | None, chunk_tokens: int, overlap_tokens: int) -> list[dict[str, Any]]:
     max_tokens = max(32, chunk_tokens)
     overlap_tokens = min(max(0, overlap_tokens), max_tokens // 2)
-    line_units = _line_units(lines)
 
     chunks: list[Dict[str, Any]] = []
     current: list[tuple[str, int, int]] = []
@@ -103,9 +114,17 @@ def chunk_markdown(
                 break
         return kept, sum(u for _, _, u in kept)
 
-    for i, line in enumerate(lines):
-        line_no = i + 1
-        line_size = line_units[i]
+    for line_no, line in enumerate(content.split("\n"), 1):
+        if len(line) > max_tokens * 16:
+            size = max_tokens + 1
+        else:
+            size = len(encoder.encode_ordinary(line)) if encoder is not None else len(line.encode())
+        if size > max_tokens:
+            flush()
+            current, current_tokens = [], 0
+            chunks.extend(_split_line(line, line_no, encoder, max_tokens, overlap_tokens))
+            continue
+        line_size = size + 1
 
         if current_tokens + line_size > max_tokens and current:
             flush()
@@ -126,7 +145,7 @@ def _default_uploads_dir() -> Path:
     return Path(project_root()) / ConfigPaths.UPLOAD_DIR
 
 
-def _read_indexable_content(file_path: Path) -> tuple[os.stat_result, str]:
+def _read_indexable_content(file_path: Path) -> tuple[os.stat_result, str, str, Encoding | None]:
     """读取文档快照；读取期间变化的文件交由下一次同步重试。"""
     stat = file_path.stat()
     content = (file_path.read_text(encoding="utf-8") if file_path.suffix.lower() in {".md", ".txt"}
@@ -134,7 +153,7 @@ def _read_indexable_content(file_path: Path) -> tuple[os.stat_result, str]:
     after = file_path.stat()
     if (stat.st_mtime_ns, stat.st_size) != (after.st_mtime_ns, after.st_size):
         raise OSError(f"文件读取期间发生变化: {file_path.name}")
-    return stat, content
+    return stat, content, file_index_hash(content), _get_encoder()
 
 
 async def index_single_file(
@@ -149,7 +168,7 @@ async def index_single_file(
     """更新单文件索引。变更通知可指定 remove_missing 清除已消失原件的分块。"""
     async with file_index_lock(file_path):
         try:
-            stat, content = await asyncio.to_thread(_read_indexable_content, file_path)
+            stat, content, file_hash, encoder = await asyncio.to_thread(_read_indexable_content, file_path)
         except FileNotFoundError:
             if not remove_missing:
                 raise
@@ -159,19 +178,21 @@ async def index_single_file(
             except FileNotFoundError:
                 await store.delete_file(rel_path)
                 return 0
-            stat, content = await asyncio.to_thread(_read_indexable_content, file_path)
+            stat, content, file_hash, encoder = await asyncio.to_thread(_read_indexable_content, file_path)
 
-        file_hash = file_index_hash(content)
+        profile = _chunk_profile(encoder.name if encoder else "bytes")
         is_note = rel_path.startswith("memory/")
         if not force:
             existing = await store.get_file(rel_path)
-            if existing and existing["hash"] == file_hash:
+            # 分词资源短时消失不降级已有精确分块，恢复后补齐降级的文件。
+            current_profiles = {profile} if encoder else {profile, _chunk_profile("cl100k_base")}
+            if existing and existing["hash"] == file_hash and existing.get("chunk_profile") in current_profiles:
                 if is_note and existing.get("link_revision") != file_hash:
                     await store.references.reindex_note(rel_path, file_hash, await asyncio.to_thread(
                         note_citations, content, topic=topic_path(rel_path)))
                 return 0
 
-        chunks = await asyncio.to_thread(chunk_markdown, content)
+        chunks = await asyncio.to_thread(_chunk_lines, content, encoder, DEFAULT_CHUNK_TOKENS, DEFAULT_CHUNK_OVERLAP)
 
         chunk_dicts: list[Dict[str, Any]] = []
         now_ns = int(time.time() * 1e9)
@@ -179,6 +200,8 @@ async def index_single_file(
 
         for ch in chunks:
             chunk_id = f"{rel_path}:{ch['start_line']}-{ch['end_line']}"
+            if "column" in ch:
+                chunk_id += f"@{ch['column']}"
             embedding_blob: Optional[bytes] = None
 
             # 只命中缓存即落库；未命中的留 NULL，由后台 EmbeddingWorker 批量补全
@@ -193,6 +216,7 @@ async def index_single_file(
                 "end_line": ch["end_line"],
                 "hash": ch["hash"],
                 "text": ch["text"],
+                "line_hash": ch.get("line_hash"),
                 "embedding": embedding_blob,
                 "updated_ns": now_ns,
             })
@@ -202,7 +226,9 @@ async def index_single_file(
                 current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns):
             raise OSError(f"索引准备期间文件发生变化: {file_path.name}")
         links = await asyncio.to_thread(note_citations, content, topic=topic_path(rel_path)) if is_note else None
-        written = await store.replace_file_index(rel_path, file_hash, stat.st_mtime_ns, stat.st_size, chunk_dicts, links)
+        written = await store.replace_file_index(
+            rel_path, file_hash, stat.st_mtime_ns, stat.st_size, chunk_dicts, links, chunk_profile=profile,
+        )
         log(f"📄 索引文件: {rel_path} → {written} chunks", tag="思维")
         return written
 

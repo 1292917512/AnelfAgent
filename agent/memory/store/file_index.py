@@ -39,8 +39,9 @@ from .section_links import tagged_sections
 from .section_search import section_passages
 from .tokenizer import tokenize_for_index, tokenize_for_query
 
-_UPSERT_FILE = """INSERT INTO files(path,hash,mtime_ns,size) VALUES(?,?,?,?)
-    ON CONFLICT(path) DO UPDATE SET hash=excluded.hash,mtime_ns=excluded.mtime_ns,size=excluded.size"""
+_UPSERT_FILE = """INSERT INTO files(path,hash,mtime_ns,size,chunk_profile) VALUES(?,?,?,?,?)
+    ON CONFLICT(path) DO UPDATE SET hash=excluded.hash,mtime_ns=excluded.mtime_ns,size=excluded.size,
+    chunk_profile=excluded.chunk_profile"""
 
 def _note_path_filter(directories: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
     """限定 chunks（别名 c）的候选范围，目录按完整索引路径逐字匹配。"""
@@ -50,6 +51,13 @@ def _note_path_filter(directories: tuple[str, ...]) -> tuple[str, tuple[str, ...
         " AND NOT EXISTS (SELECT 1 FROM json_each(?) d WHERE instr(c.path, d.value || '/') = 1)",
         (json.dumps(directories),),
     )
+
+
+def _chunk_hit(row: aiosqlite.Row, score: float) -> dict[str, Any]:
+    """所有检索路径共用原件定位信息，行内片段保留整行摘要直到校验完成。"""
+    return {"id": row["id"], "path": row["path"], "start_line": row["start_line"],
+            "end_line": row["end_line"], "snippet": row["text"], "line_hash": row["line_hash"],
+            "score": score, "source": "file"}
 
 
 def _passages(results: list[Dict[str, Any]], query: str, notes_root: Path | None) -> list[Dict[str, Any]]:
@@ -82,7 +90,7 @@ def _passages(results: list[Dict[str, Any]], query: str, notes_root: Path | None
             **section,
             "chunk_start_line": origin,
             "chunk_end_line": result["end_line"],
-            "truncated": passage.start > 0 or passage.end < len(text),
+            "truncated": bool(result.pop("line_hash", None)) or passage.start > 0 or passage.end < len(text),
         }
         result["start_line"], result["end_line"] = passage.line_range(text, origin)
         result["snippet"] = passage.text
@@ -114,7 +122,7 @@ class FileIndexStore:
         async with self._conn.tx(db):
             await db.execute(
                 _UPSERT_FILE,
-                (path, hash_val, mtime_ns, size),
+                (path, hash_val, mtime_ns, size, None),
             )
 
     async def delete_file(self, path: str) -> None:
@@ -153,6 +161,7 @@ class FileIndexStore:
     async def replace_file_index(
         self, path: str, hash_val: str, mtime_ns: int, size: int, chunks: list[Dict[str, Any]],
         links: list[NoteCitation] | None = None,
+        *, chunk_profile: str | None = None,
     ) -> int:
         """在一个事务内替换文件及其分块，失败或取消时恢复旧索引。"""
         if any(ch["path"] != path for ch in chunks):
@@ -164,7 +173,7 @@ class FileIndexStore:
             await self._write_chunks(db, chunks, tokenized)
             await db.execute(
                 _UPSERT_FILE,
-                (path, hash_val, mtime_ns, size),
+                (path, hash_val, mtime_ns, size, chunk_profile),
             )
             if links is not None:
                 await replace_note_links(db, path, hash_val, links)
@@ -176,10 +185,10 @@ class FileIndexStore:
         """在调用方事务内写入分块及启用的检索索引。"""
         for ch, fts_text in zip(chunks, tokenized, strict=True):
             await db.execute(
-                "INSERT OR REPLACE INTO chunks(id, path, start_line, end_line, hash, text, embedding, updated_ns) "
-                "VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO chunks(id, path, start_line, end_line, hash, text, embedding, updated_ns, line_hash) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
                 (ch["id"], ch["path"], ch["start_line"], ch["end_line"],
-                 ch["hash"], ch["text"], ch.get("embedding"), ch["updated_ns"]),
+                 ch["hash"], ch["text"], ch.get("embedding"), ch["updated_ns"], ch.get("line_hash")),
             )
             await self._conn.vec_upsert_chunk(db, ch["id"], ch.get("embedding"))
             if self._conn.chunks_fts_available:
@@ -248,7 +257,7 @@ class FileIndexStore:
         db = await self._conn.get_db()
         path_filter, params = _note_path_filter(exclude_note_dirs)
         cursor = await db.execute(
-            "SELECT id, path, start_line, end_line, text, embedding FROM chunks c "
+            "SELECT id, path, start_line, end_line, text, line_hash, embedding FROM chunks c "
             f"WHERE embedding IS NOT NULL AND id > ?{path_filter} ORDER BY id LIMIT ?",
             (last_id, *params, batch_size),
         )
@@ -266,16 +275,7 @@ class FileIndexStore:
         """对一批 chunk 行计算余弦相似度（纯 CPU，供 to_thread 调用）。"""
         ranked = rank_embedding_blobs(query_vec, [row["embedding"] for row in rows],
                                       limit=limit, min_score=min_score)
-        scored: list[Dict[str, Any]] = []
-        for index, score in ranked:
-            row = rows[index]
-            scored.append({
-                "id": row["id"], "path": row["path"],
-                "start_line": row["start_line"], "end_line": row["end_line"],
-                "snippet": row["text"], "score": score,
-                "source": "file",
-            })
-        return scored
+        return [_chunk_hit(rows[index], score) for index, score in ranked]
 
     async def _search_chunks_vector_vec(
         self,
@@ -303,7 +303,7 @@ class FileIndexStore:
         ids = [str(r["chunk_id"]) for r in vec_rows]
         placeholders = ",".join("?" for _ in ids)
         cursor = await db.execute(
-            f"SELECT id, path, start_line, end_line, text FROM chunks c WHERE id IN ({placeholders}){path_filter}",
+            f"SELECT id, path, start_line, end_line, text, line_hash FROM chunks c WHERE id IN ({placeholders}){path_filter}",
             (*ids, *params),
         )
         chunk_rows = {str(row["id"]): row for row in await cursor.fetchall()}
@@ -316,12 +316,7 @@ class FileIndexStore:
             row = chunk_rows.get(str(r["chunk_id"]))
             if row is None:
                 continue
-            scored.append({
-                "id": row["id"], "path": row["path"],
-                "start_line": row["start_line"], "end_line": row["end_line"],
-                "snippet": row["text"], "score": score,
-                "source": "file",
-            })
+            scored.append(_chunk_hit(row, score))
         scored.sort(key=lambda x: x["score"], reverse=True)
         return scored[:limit]
 
@@ -345,21 +340,14 @@ class FileIndexStore:
         path_filter, params = _note_path_filter(exclude_note_dirs)
         try:
             cursor = await db.execute(
-                "SELECT c.id, c.path, c.start_line, c.end_line, c.text, rank "
+                "SELECT c.id, c.path, c.start_line, c.end_line, c.text, c.line_hash, rank "
                 "FROM chunks_fts f JOIN chunks c ON c.id = f.id "
                 f"WHERE chunks_fts MATCH ?{path_filter} ORDER BY rank LIMIT ?",
                 (fts_query, *params, limit),
             )
             rows = await cursor.fetchall()
             return await asyncio.to_thread(_passages, [
-                {
-                    "id": r["id"], "path": r["path"], "start_line": r["start_line"],
-                    "end_line": r["end_line"], "snippet": r["text"],
-                    # FTS5 rank 为负值且越小越好，映射为 |rank|/(1+|rank|)
-                    "score": abs(r["rank"]) / (1.0 + abs(r["rank"])),
-                    "source": "file",
-                }
-                for r in rows
+                _chunk_hit(r, abs(r["rank"]) / (1.0 + abs(r["rank"]))) for r in rows
             ], query, self._notes_root)
         except Exception as exc:
             log(f"文件全文检索失败，降级文本匹配: {exc}", "DEBUG", tag="记忆")
@@ -376,18 +364,11 @@ class FileIndexStore:
         patterns = [f"%{escape_like(kw)}%" for kw in keywords]
         path_filter, params = _note_path_filter(exclude_note_dirs)
         cursor = await db.execute(
-            f"SELECT id, path, start_line, end_line, text FROM chunks c WHERE ({conditions}){path_filter} LIMIT ?",
+            f"SELECT id, path, start_line, end_line, text, line_hash FROM chunks c WHERE ({conditions}){path_filter} LIMIT ?",
             (*patterns, *params, limit),
         )
         rows = await cursor.fetchall()
-        return await asyncio.to_thread(_passages, [
-            {
-                "id": r["id"], "path": r["path"], "start_line": r["start_line"],
-                "end_line": r["end_line"], "snippet": r["text"],
-                "score": 0.5, "source": "file",
-            }
-            for r in rows
-        ], query, self._notes_root)
+        return await asyncio.to_thread(_passages, [_chunk_hit(r, 0.5) for r in rows], query, self._notes_root)
 
     async def get_index_status(self) -> Dict[str, Any]:
         """返回文件索引的统计信息。"""

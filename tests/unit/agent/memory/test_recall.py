@@ -198,14 +198,20 @@ def test_overlap_lines_carried_to_next_chunk() -> None:
         assert nxt["start_line"] <= prev["end_line"]
 
 
-def test_single_long_line_not_hard_split() -> None:
-    long_line = "word " * 500  # 远超 chunk_tokens
-    content = f"short\n{long_line}\ntail"
-    chunks = chunk_markdown(content, chunk_tokens=64, overlap_tokens=8)
-    texts = [ch["text"] for ch in chunks]
-    assert any(long_line.strip() in t for t in texts)
-    # 长行独占一块，前后短行在各自块中
-    assert any(t.startswith("short") for t in texts)
+def test_single_line_segments_preserve_every_character_and_original_line() -> None:
+    long_line = "word 中文🦊<|endoftext|>" * 180
+    for overlap in (0, 8):
+        chunks = chunk_markdown(f"short\n{long_line}\ntail", chunk_tokens=64, overlap_tokens=overlap)
+        assert all(len(_enc.encode_ordinary(ch["text"])) <= 64 for ch in chunks)
+        assert chunks[0]["text"] == "short" and chunks[-1]["text"] == "tail"
+        end = 0
+        for part in chunks[1:-1]:
+            assert part["start_line"] == part["end_line"] == 2
+            start = part["column"]
+            assert start <= end and long_line.startswith(part["text"], start)
+            assert start + len(part["text"]) > end
+            end = start + len(part["text"])
+        assert end == len(long_line)
 
 
 def test_empty_and_small_content() -> None:

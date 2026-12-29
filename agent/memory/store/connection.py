@@ -320,6 +320,8 @@ class MemoryConnectionManager:
             );
         """)
 
+        await self._ensure_column(db, "files", "chunk_profile", "TEXT")
+        await self._ensure_column(db, "chunks", "line_hash", "TEXT")
         await init_reference_index(db)
         await self._ensure_column(db, "note_link_files", "parser", "INTEGER NOT NULL DEFAULT 1")
         await self._ensure_column(db, "note_links", "source_version", "INTEGER")

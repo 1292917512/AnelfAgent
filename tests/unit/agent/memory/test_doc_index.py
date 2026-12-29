@@ -122,6 +122,42 @@ async def _chunk_texts(store: MemoryStore, path: str) -> list[str]:
     return [row["text"] for row in await cursor.fetchall()]
 
 
+async def test_file_rechunk_recovers_without_invalidating_note_references(memory_dir, tmp_path, monkeypatch):
+    from agent.memory import memory_sync
+
+    path = memory_dir / "note.md"
+    key = "memory/note.md"
+    line = ("🦊 重复文字 " * 420) + " literal <|endoftext|> jadecoil"
+    path.write_text("# 标题\n" + line, encoding="utf-8")
+    store = MemoryStore(str(tmp_path / "segments.sqlite"), notes_root=memory_dir)
+
+    async def update() -> int:
+        return await index_single_file(store, Embedder(), path, key)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(memory_sync, "_get_encoder", lambda: None)
+            cold = await update()
+            assert cold > 1 and await update() == 0
+            original = await store.get_file(key)
+        warm = await update()
+        assert warm == len(await _chunk_texts(store, key)) > 1
+        current = await store.get_file(key)
+        assert original["hash"] == current["hash"] == current["link_revision"]
+        assert original["chunk_profile"] != current["chunk_profile"]
+        assert await update() == 0
+        with monkeypatch.context() as patch:
+            patch.setattr(memory_sync, "_get_encoder", lambda: None)
+            assert await update() == 0
+        hits = await store.search_chunks_fts("jadecoil")
+        assert hits and all("jadecoil" in h["snippet"] and h["start_line"] == h["end_line"] == 2
+                            and h["provenance"]["truncated"] for h in hits)
+        path.write_text("# 标题\n修改" + line, encoding="utf-8")
+        assert not await store.search_chunks_fts("jadecoil")
+    finally:
+        await store.close()
+
+
 class TestSyncFilesWithDocs:
     async def test_docs_indexed(self, store: MemoryStore, memory_dir: Path, uploads: Path) -> None:
         stats = await sync_files(store, Embedder(), memory_dir, uploads_dir=uploads)

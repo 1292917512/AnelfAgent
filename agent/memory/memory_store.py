@@ -1963,9 +1963,12 @@ class MemoryStore(BaseEntity):
         size: int,
         chunks: list[Dict[str, Any]],
         links: list[NoteCitation] | None = None,
+        *, chunk_profile: str | None = None,
     ) -> int:
         """原子替换文件及其分块，失败时保留旧索引。"""
-        return await self._files.replace_file_index(path, hash_val, mtime_ns, size, chunks, links)
+        return await self._files.replace_file_index(
+            path, hash_val, mtime_ns, size, chunks, links, chunk_profile=chunk_profile,
+        )
 
     async def delete_file(self, path: str) -> None:
         """删除文件记录及其所有 chunks。"""
