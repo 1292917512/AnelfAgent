@@ -25,6 +25,7 @@ class PassageQuery:
     pattern: re.Pattern[str] | None
     identifiers: frozenset[str] = frozenset()
     symbols: SymbolQuery = SymbolQuery(frozenset(), frozenset())
+    preferred: frozenset[str] = frozenset()
 
     @classmethod
     def from_text(cls, text: str) -> PassageQuery:
@@ -41,7 +42,7 @@ class PassageQuery:
         return cls.from_terms(focus, words)
 
     @classmethod
-    def from_terms(cls, focus: str, words: Iterable[str]) -> PassageQuery:
+    def from_terms(cls, focus: str, words: Iterable[str], *, preferred: frozenset[str] = frozenset()) -> PassageQuery:
         """复用检索阶段的分词，同时识别完整编号与代码名称。"""
         anchors = {match[0].casefold() for match in literal_tokens(focus)}
         symbols = SymbolQuery.from_text(focus)
@@ -55,12 +56,14 @@ class PassageQuery:
             patterns.append(rf"(?a:(?<![a-z0-9])(?:{alternatives})(?![a-z0-9]))")
         return cls(
             re.compile("|".join(patterns), re.IGNORECASE) if patterns else None,
-            frozenset(anchors) | symbols.explicit, symbols,
+            frozenset(anchors) | symbols.explicit, symbols, preferred,
         )
 
     def evidence_span(self, text: str, *, limit: int) -> tuple[int, int] | None:
         """先定位完整编号和日期，再按查询词覆盖选取上下文。"""
-        return self.anchor_span(text, limit=limit) or matching_span(self._matches(text), max_chars=limit)
+        return self.anchor_span(text, limit=limit) or matching_span(
+            self._matches(text), max_chars=limit, preferred=self.preferred,
+        )
 
     def _anchors(self, text: str) -> frozenset[str]:
         if self.symbols.candidates == self.symbols.explicit:

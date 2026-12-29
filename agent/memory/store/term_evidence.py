@@ -12,10 +12,12 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from ..note_markdown import HEADING, markdown_lines
 from .fts import LexicalQuery
 from .tokenizer import word_specificity
 
 _WORD = re.compile(r"[a-z0-9]+")
+_JOINED = re.compile(r"(?=([一-鿿]{3}))")
 _BREAKS = re.compile(r"[。！？；\n]")
 
 
@@ -28,6 +30,21 @@ class Support:
     coverage: float = 0.0
     distinctive: bool = False
     foreground: float = 0.0
+    continuity: float = 0.0
+    standalone: bool = False
+    well_covered: bool = False
+
+
+def _heading_support(body: str, hits: list[tuple[int, str]], weights: dict[str, float]) -> float:
+    """候选中实际出现的 Markdown 标题可以补充上下文，围栏内的代码不作标题。"""
+    if "#" not in body or not (first := HEADING.search(body)):
+        return 0.
+    if "```" in body or "~~~" in body:
+        headings = (m[2] for _, line, prose in markdown_lines(body.splitlines()) if prose and (m := HEADING.match(line)))
+    else:
+        headings = (m[2] for m in HEADING.finditer(body, first.start()))
+    terms = tuple(word for _, word in hits)
+    return max((sum(weights[t] for _, t in _positions(line, terms)) for line in headings), default=0.)
 
 
 def _positions(text: str, terms: tuple[str, ...]) -> list[tuple[int, str]]:
@@ -66,13 +83,20 @@ def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Supp
     foreground = query.foreground
     if len(terms) > 64:
         terms = tuple(dict.fromkeys((*[w for w in terms if w in foreground], *terms[:16], *terms[-48:])))[:64]
+        words.intersection_update(terms)
     found = {body: _positions(body, terms) for body in dict.fromkeys(contents)}
     counts = Counter(word for matches in found.values() for _, word in matches)
+    # 候选整体未充分覆盖问题时，避免几个散落的常用词把话题带偏。
+    well_covered = bool(words) and len(counts.keys() & words) >= .75 * len(words)
+    joined = {t for t in _JOINED.findall(query.raw) if t[:2] in counts and t[1:] in counts}
+    specificity = {term: word_specificity(term) for term in counts}
+    information = {t: specificity[t] * math.log1p(len(found) / n) for t, n in counts.items()}
+    half_information = math.log1p(len(found)) / 2
     weights: dict[str, float] = {}
-    for term, count in counts.items():
+    for term in counts:
         # 长词的子串仍可能是被分词切开的专名，跨词边界的偶合只作旁证。
         scale = 1. if term in words or not words else .75 if any(term in w for w in words) else .35
-        weights[term] = scale * word_specificity(term) * math.log1p(len(found) / count)
+        weights[term] = scale * information[term]
     result: dict[str, Support] = {}
     for body, matches in found.items():
         if not matches:
@@ -85,7 +109,8 @@ def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Supp
             local = max(sum(weights[t] for j, t in hits if i <= j < i + 120) for i, _ in hits)
         solid = [w for _, w in hits if w in words or not words]
         coverage = min(1., len(hits) / (len(words) or len(terms)))
-        anchored = (coverage >= 1 / 3 or len(solid) >= 3 or any(len(w) >= 5 or w.isdigit() for w in solid))
+        anchored = (coverage >= (1 / 3 if well_covered else .5) or len(solid) >= 4
+                    or any(len(w) >= 5 or w.isdigit() for w in solid))
         start, word = max(hits, key=lambda p: weights[p[1]])
         left = max(0, start - 80)
         for boundary in _BREAKS.finditer(body, left, start):
@@ -94,10 +119,23 @@ def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Supp
         right = end.start() if end else min(len(body), start + 80)
         span = right - left
         density = 1 + max(0., 1 - span / 80)
-        distinct = len(solid) >= 2 or (span <= 40 and counts[word] * 3 <= len(found))
-        # 连续短语的重叠双字只给有限加权，不重复贡献独立命中数。
-        phrase = min(len(hits), len(matches) - len(hits))
+        # 短句中的孤立词需同时考虑通用频率和本批区分度，候选很少时也不能把常用词当成专名。
+        specific = span <= 40 and information[word] >= half_information
+        distinct = len(solid) >= 2 or specific
+        # 多问和追问允许一条原文只回答其中一件事。相邻实词须属于同一句，排除跨段拼接。
+        together = len(solid) >= 2 and sum(left <= pos < right and term in words for pos, term in hits) >= 2
+        standalone = anchored or specific or together or (well_covered and distinct)
+        # 两个重叠双字必须在原文中也相连。短语只给有限加权，不增加独立命中数。
+        phrase = min(len(hits), sum(t in body for t in joined)) if len(matches) > 1 else 0
         current = sum(weights[t] for _, t in hits if t in foreground) if foreground else 0.0
+        # 同一段中同时提到本轮与前文实词才算承接，单独的历史关键词不能主动抢占焦点。
+        continuity = 0.
+        if current and any(t in foreground for t in solid):
+            continuity = min(1., sum(specificity[t] for t in solid if t not in foreground))
         strength = (total + local) * density / 2 * (1 + phrase / (2 * len(hits)))
-        result[body] = Support(strength, anchored, coverage, distinct, current)
+        strength += 2 * _heading_support(body, hits, weights)
+        result[body] = Support(
+            strength=strength, anchored=anchored, coverage=coverage, distinctive=distinct,
+            foreground=current, continuity=continuity, standalone=standalone, well_covered=well_covered,
+        )
     return result

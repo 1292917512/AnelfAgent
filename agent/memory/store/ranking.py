@@ -92,16 +92,18 @@ class AutoRecall:
         focus_space, focus = self._measured[self.focus]
         if base_space != focus_space:
             return lanes
-        scores = {key: base[key] + focus[key] for key in base.keys() & focus.keys()}
-        peak = max(scores.values(), default=0.)
-        if peak <= 0:
+        scores = {key: (score + focus[key]) / 2 for key, score in base.items() if key in focus}
+        if len(scores) < 2:
             return lanes
+        # 以共同观测的均值为中性点。单边未测的材料没有奖惩，不能因少测一路天然占优。
+        center = math.fsum(scores.values()) / len(scores)
         result = lanes[:planned]
         for lane in lanes[planned:]:
             aligned = []
             for hit in lane:
                 if hit.signals and (score := scores.get(_revision(hit))) is not None:
-                    hit = hit.model_copy(update={"score": hit.score * score / peak})
+                    adjusted = hit.score * (1 + score - center)
+                    hit = hit.model_copy(update={"score": min(max(1., hit.score), adjusted)})
                 aligned.append(hit)
             result.append(aligned)
         return result
@@ -121,7 +123,6 @@ class Relevance:
     strongest: float
     focus_peak: float
     focus_weight: float
-    crowded: bool
 
     @classmethod
     def for_query(
@@ -154,7 +155,14 @@ class Relevance:
             if seed:
                 related = frozenset(overlap_terms(seed[:700])).difference(overlap_terms(query))
         return cls(peak, has_text, background, related, literals, symbols, support, strongest,
-                   foreground, focus_weight, len(support) >= _NEIGHBOURS)
+                   foreground, focus_weight)
+
+    @property
+    def contrast(self) -> float:
+        """相对背景余弦距离缩短的比例。样本不足时沿用已配置的权重。"""
+        if self.background is None or self.background >= 1.:
+            return 1.
+        return min(1., (self.peak - self.background) / (1. - self.background))
 
     def parts(
         self, signals: RetrievalSignals, content: str, auto: AutoRecall | None,
@@ -169,7 +177,10 @@ class Relevance:
         hit = self.support.get(content)
         signals.support = hit.strength if hit else 0.0
         if hit and self.focus_peak:
-            signals.foreground = min(1., hit.foreground / self.focus_peak) * self.focus_weight
+            current = hit.foreground / self.focus_peak
+            if hit.continuity and self.background is not None and vector > self.background:
+                current = max(current, hit.continuity * vector / self.peak)
+            signals.foreground = min(1., current) * self.focus_weight
         # 不同全文表的 BM25 基线不同。使用各自检索名次，并以共享原文证据校验。
         rank = signals.text_rank
         lexical = 3 / (2 + rank) if rank else 0.0
@@ -186,7 +197,7 @@ class Relevance:
         if match in (LiteralMatch.CONFLICT, LiteralMatch.ALTERNATIVE):
             lexical *= 0.5
         if pending or not self.peak:
-            if auto is not None and self.crowded and not exact and not (hit and (hit.anchored or hit.distinctive)):
+            if auto is not None and not exact and not (hit and hit.standalone):
                 auto.discarded += 1
                 return None
             return 0.0, lexical
@@ -194,12 +205,23 @@ class Relevance:
         if self.background is not None and self.background < vector and semantic < 0.9 and self.related:
             if len(self.related.intersection(overlap_terms(content[:700]))) >= 3:
                 return min(0.9, semantic * 1.05), lexical
-        if auto is not None and not exact and not (hit and hit.anchored) and self.background is not None and vector < 0.75:
-            gap = self.peak - self.background
-            margin = 0.1 if hit else 0.2 if vector == self.peak else 0.25
-            if signals.foreground < 0.5 and (gap < margin * (1 - self.background) or vector < self.background + 0.25 * gap):
+        if self.background is None:
+            return semantic, lexical
+        gap = self.peak - self.background
+        if auto is not None and not exact and not (hit and hit.anchored) and vector < 0.75:
+            # 两路有实测支持时放宽向量区分要求。单路词面薄弱时需要更突出的近邻。
+            joint = hit and hit.distinctive and rank and self.background < vector
+            margin = 0.2 if vector == self.peak else 0.25
+            if hit:
+                margin = 0.05 if joint or hit.well_covered else 0.1
+            flat = self.contrast < margin
+            weak = not joint and vector < self.background + 0.25 * gap
+            if signals.foreground < 0.5 and (flat or weak):
                 auto.discarded += 1
                 return None
+        # 原始相似度相近时保留小部分权重区别背景与最强近邻。
+        if gap > 0:
+            semantic *= .9 + .1 * max(0., (vector - self.background) / gap)
         return semantic, lexical
 
 
@@ -211,9 +233,12 @@ class Candidate:
     signals: RetrievalSignals = field(default_factory=RetrievalSignals)
     tag: float = 0.
     score: float = 0.
+    _result: MemorySearchResult | None = field(default=None, repr=False)
 
     @property
     def body(self) -> str:
+        if self._result is not None:
+            return self._result.display_text(500)
         return self.item.content if isinstance(self.item, MemoryEntry) else self.item.snippet
 
     def text_hit(self, rank: int, score: float, *, pending: bool) -> None:
@@ -228,11 +253,13 @@ class Candidate:
         self.signals.vector_state = "matched"
 
     def result(self, query: LexicalQuery) -> MemorySearchResult:
-        if isinstance(self.item, MemoryEntry):
-            hit = MemorySearchResult.from_entry(self.item, self.score, focus=query.focus if len(self.body) > 300 else None)
-        else:
-            hit = self.item
-            hit.score = self.score
+        if self._result is None:
+            self._result = (
+                MemorySearchResult.from_entry(self.item, self.score, focus=query.focus if len(self.body) > 300 else None)
+                if isinstance(self.item, MemoryEntry) else self.item
+            )
+        hit = self._result
+        hit.score = self.score
         hit.signals = self.signals
         return hit
 
@@ -267,6 +294,10 @@ def rank_candidates(
     now = auto.as_of if auto else time.time()
     half_life = decay_half_life_hours()
     entries = [c.item for c in candidates if isinstance(c.item, MemoryEntry)]
+    # 长记忆和文件用相同的展示窗口核验；远处不相干的段落不能拼成同一条证据。
+    for candidate in candidates:
+        if isinstance(candidate.item, MemoryEntry) and len(candidate.item.content) > 500:
+            candidate.result(query)
     max_access = max((entry.access_count for entry in entries), default=0)
     relevance = Relevance.for_query(query, [
         ((c.signals.similarity or 0.) if w_vec else 0., (c.signals.text_score or 0.) if w_fts else 0., c.body)
@@ -289,6 +320,12 @@ def rank_candidates(
         pieces = {"vec": parts[0] * vec_weight, "fts": parts[1] * w_fts, "tag": c.tag * w_tag}
         total = vec_weight + w_fts + w_tag
         semantic = sum(pieces.values()) / total if total else 0.
+        if w_fts and vec_weight and signals.support and signals.text_rank and not c.tag:
+            # 近邻难以区分时降低它对独立全文证据的压制。没有向量命中的原件仍不获得向量分。
+            grounded = pieces["fts"] / (w_fts + w_tag + vec_weight * relevance.contrast)
+            if grounded > semantic:
+                semantic = grounded
+                signals.winner = "fts"
         if relevance.focus_weight and w_fts:
             # 只有当前句在原文中有支持时才参与加权。省略主语时仍由完整对话提供线索。
             semantic += (signals.foreground - relevance.focus_weight * semantic) / 3
@@ -304,7 +341,7 @@ def rank_candidates(
         c.score = (w_semantic * semantic + w_decay * decay) * multiplier
         if c.score < min_score and not (isinstance(entry, MemoryEntry) and len(entries) <= memory_limit):
             continue
-        if semantic:
+        if semantic and not signals.winner:
             signals.winner = max(pieces, key=pieces.__getitem__)
         results.append(c)
     results.sort(key=lambda item: item.score, reverse=True)

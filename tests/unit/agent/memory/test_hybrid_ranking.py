@@ -497,7 +497,7 @@ def test_dialogue_alignment_requires_paired_same_space_and_revision() -> None:
     selection = AutoRecall(context="连续背景", focus="当前输入")
     space = VectorSpace("A", 128)
     candidates = [Candidate(MemoryEntry(id=i, memory_type=MemoryType.SEMANTIC, content=str(i)), score=.8)
-                  for i in range(1, 4)]
+                  for i in range(1, 5)]
     for i, candidate in enumerate(candidates):
         candidate.vector_hit(i + 1, .9 - i * .2)
     hits = [c.result(lexical) for c in candidates]
@@ -510,5 +510,48 @@ def test_dialogue_alignment_requires_paired_same_space_and_revision() -> None:
     hits[-1].version = 2
     planned, base, focus = selection.align(lanes, 1)
     assert planned == hits and base == focus
-    assert base[1].score < planned[1].score == .8
-    assert base[0] == hits[0] and base[2] == hits[2]
+    assert base[0].score > planned[0].score == .8
+    assert base[2].score < planned[2].score == .8
+    assert base[3] == hits[3]
+
+
+def test_headings_contribute_only_with_visible_prose_and_complete_words() -> None:
+    from agent.memory.store.fts import LexicalQuery
+    from agent.memory.store.term_evidence import verify_terms
+
+    heading = "## 冷库保温\n巡查时间"
+    plain = "札记 冷库保温\n巡查时间"
+    fenced = f"~~~\n{heading}\n~~~"
+    found = verify_terms(LexicalQuery("冷库保温"), [heading, plain, fenced])
+    assert found[heading].strength > found[plain].strength == found[fenced].strength
+    heading = "## gateway\nway"
+    plain = "札记 gateway\nway"
+    found = verify_terms(LexicalQuery("way"), [heading, plain])
+    assert found[heading].strength == found[plain].strength
+
+
+async def test_sparse_full_text_distinguishes_a_common_word_from_an_unregistered_name(store: MemoryStore) -> None:
+    from agent.memory.store.ranking import AutoRecall
+
+    await store.add(MemoryEntry(content="值班表需要签字。", memory_type=MemoryType.SEMANTIC))
+    await store.add(MemoryEntry(content="Neruvia 借走了一把伞。", memory_type=MemoryType.SEMANTIC))
+    question = "湖区客轮需要提前办理行李托运吗？"
+    assert await store.search_unified(question)
+    assert not await store.search_unified(question, auto_recall=AutoRecall(focus=question))
+    question = "Neruvia 前天带走的那件东西是什么？"
+    hit, = await store.search_unified(question, auto_recall=AutoRecall(focus=question))
+    assert "伞" in hit.snippet
+
+
+async def test_long_entry_is_verified_on_the_displayed_window(store: MemoryStore) -> None:
+    from agent.memory.store.fts import LexicalQuery
+    from agent.memory.store.term_evidence import verify_terms
+
+    text = "仓库通风设备下周巡查。" + "去年的采购记录。" * 160 + "水质化验安排另见清单。"
+    mid = await store.add(MemoryEntry(content=text, memory_type=MemoryType.SEMANTIC))
+    question = "仓库通风和水质化验"
+    hit, = await store.search_unified(question)
+    shown = hit.display_text(500)
+    assert ("仓库" in shown) != ("化验" in shown)
+    assert hit.signals and hit.signals.support == verify_terms(LexicalQuery(question), [shown])[shown].strength
+    assert (await store.get(mid)).content == text

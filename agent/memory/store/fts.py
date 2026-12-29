@@ -65,7 +65,8 @@ class LexicalQuery:
 
     @cached_property
     def focus(self) -> PassageQuery:
-        return PassageQuery.from_terms(self.raw, self.terms)
+        words = frozenset(word.casefold() for word in self.words)
+        return PassageQuery.from_terms(self.raw, self.terms, preferred=words & self.foreground or words)
 
     @cached_property
     def targets(self) -> SymbolQuery:
