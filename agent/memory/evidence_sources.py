@@ -74,7 +74,7 @@ async def current_sources(store: MemoryStore, snapshots: list[MemorySearchResult
 
 
 def evidence_deadline(now: float, deadline: float | None) -> float:
-    """复核和追证各保留至多一秒，并为后续装配留出时间。"""
+    """可选的重排、复核和追证各至多一秒，并为后续原文装配留出时间。"""
     end = now + _EVIDENCE_WINDOW
     return min(end, deadline - 0.15) if deadline is not None else end
 

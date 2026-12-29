@@ -407,19 +407,21 @@ async def test_plan_rejects_drafts_and_incomplete_envelopes(store, monkeypatch, 
 @pytest.mark.parametrize("stage", ["associations", "rerank"])
 async def test_postprocessing_shares_deadline_and_preserves_retrieved_facts(store, monkeypatch, stage):
     import asyncio
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, MagicMock
 
+    from agent.llm.model_api import ModelAPI
     from agent.memory.cognee.config import CogneeConfig
     from core import config
 
     result = MemorySearchResult(id="mem:1", snippet="小李的最新地址在南京，旧地址已失效", score=.9)
-    retriever = _retriever(store)
-    retriever.set_rerank_client(AsyncMock())
+    other = MemorySearchResult(id="mem:2", snippet="另一份地址清单", score=.75)
+    models = MagicMock(spec=ModelAPI)
+    models.list_models.return_value = ["rank"]
+    retriever = MemoryRetriever(store, _NullEmbedder(), models=models)
     monkeypatch.setattr(retriever, "plan_retrieval", AsyncMock(return_value=RetrievalPlan(queries=["最新地址"])))
     monkeypatch.setattr(retriever, "_cognee_config", lambda: CogneeConfig(enabled=False))
-    monkeypatch.setattr(store, "search_unified", AsyncMock(return_value=[result, result]))
-    monkeypatch.setattr(retriever, "_expand_associations", AsyncMock(return_value=[result, result]))
-    monkeypatch.setattr(retriever, "_apply_rerank", AsyncMock(return_value=[result, result]))
+    monkeypatch.setattr(store, "search_unified", AsyncMock(return_value=[result, other]))
+    monkeypatch.setattr(retriever, "_expand_associations", AsyncMock(return_value=[result, other]))
     cancelled = asyncio.Event()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 60
@@ -438,14 +440,22 @@ async def test_postprocessing_shares_deadline_and_preserves_retrieved_facts(stor
 
     async def slow(*args, **kwargs):
         # 到达待验证阶段后再触发期限，避免将 CI 调度开销当成被测耗时。
-        assert timeouts[-1].when() == deadline
+        if stage == "rerank":
+            assert loop.time() < timeouts[-1].when() < deadline
+            assert 0 < kwargs["timeout"] <= 1.
+        else:
+            assert timeouts[-1].when() == deadline
         timeouts[-1].reschedule(loop.time())
         try:
             await asyncio.Event().wait()
         finally:
             cancelled.set()
 
-    monkeypatch.setattr(retriever, "_expand_associations" if stage == "associations" else "_apply_rerank", slow)
+    if stage == "associations":
+        monkeypatch.setattr(retriever, "_expand_associations", slow)
+        models.list_models.return_value = []
+    else:
+        monkeypatch.setattr(models, "rerank", slow)
     _, messages = await asyncio.wait_for(retriever.recall_split(
         [{"role": "user", "content": "最新地址"}], deadline=deadline), timeout=5)
     assert "小李的最新地址在南京" in str(messages) and cancelled.is_set()

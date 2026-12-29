@@ -56,14 +56,14 @@ from .recall_policy import (
     reference_note_dirs,
     wants_evidence_followup,
 )
-from .recall_search import RecallSearch, SearchTask, prepare_query
+from .recall_search import RecallSearch, SearchTask, prepare_query, rerank_candidates
 from .retrieval_plan import build_retrieval_plan
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.ranking import AutoRecall
 from .store.tag_intel import ASSOC_PREFIXES
 
 if TYPE_CHECKING:
-    from agent.llm.media_client import MediaClient
+    from agent.llm.model_api import ModelAPI
 
     from .cognee.config import CogneeConfig
     from .navigation import MemoryNavigation
@@ -99,6 +99,7 @@ class MemoryRetriever:
         *,
         profile_reader: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
         navigation: MemoryNavigation | None = None,
+        models: ModelAPI | None = None,
         top_k: int = DEFAULT_TOP_K,
         min_score: float = DEFAULT_MIN_SCORE,
     ) -> None:
@@ -108,17 +109,13 @@ class MemoryRetriever:
         self._embedder = embedder
         self._top_k = top_k
         self._min_score = min_score
-        self._rerank_client: Optional[MediaClient] = None
+        self._models = models
 
     @staticmethod
     def _cognee_config() -> "CogneeConfig":
         """Cognee 联邦召回配置（每次召回热读，Web 保存/手改 cognee.json 即时生效）。"""
         from .cognee.config import load_cognee_config
         return load_cognee_config()
-
-    def set_rerank_client(self, client: MediaClient) -> None:
-        """Set reranker (MediaClient instance) for post-search reranking."""
-        self._rerank_client = client
 
     def recall_limits(self, top_k: int | None = None) -> tuple[int, float]:
         """读取各自动召回档位共用的数量与评分阈值。"""
@@ -231,10 +228,10 @@ class MemoryRetriever:
             plan = RetrievalPlan(queries=[query] if query else [])
             probe_enabled = fire_probe and get_config_bool("memory_probe_enabled", True)
             probe_task: asyncio.Task[None] | None = None
-            collect_evidence = probe_enabled and self._rerank_client is None and wants_evidence_followup(entity_scope)
+            collect_evidence = probe_enabled and wants_evidence_followup(entity_scope)
             window = calendar_window(focus_query, latest_user_text(conversation))
             evidence_candidates: list[MemorySearchResult] | None = (
-                [] if fire_probe and self._rerank_client is None and (lookup_focus(entity_scope) or collect_evidence
+                [] if fire_probe and (lookup_focus(entity_scope) or collect_evidence
                       or (probe_enabled and current_recall_policy(entity_scope).level == "deep")) else None)
 
             search = RecallSearch(
@@ -307,8 +304,14 @@ class MemoryRetriever:
             # 关联扩展：沿标签网络发现一跳关联记忆（想到一件事 → 联想到相关的事）
             results = await optional(lambda: self._expand_associations(results, limit=k, extra_seeds=search.mentions), results)
 
-            if self._rerank_client and len(results) > 1:
-                results = await optional(lambda: self._apply_rerank(query, results, k), results)
+            policy = current_recall_policy(entity_scope)
+            reranked = None
+            if policy.level == "deep":
+                reranked = await rerank_candidates(self._models, query, results, k, deadline=cutoff)
+                if reranked:
+                    results = reranked
+                    evidence_candidates = None
+                    native_candidates = []
 
             if window:
                 results = await optional(lambda: include_calendar_sources(self._store, window, focus_query, results, k, search.base_vec), results)
@@ -341,15 +344,14 @@ class MemoryRetriever:
                 results = await review_sources(self._store, query, entity_scope, results, evidence_candidates,
                                                limit=k, deadline=cutoff)
 
-            policy = current_recall_policy(entity_scope)
-            local_followup = (self._rerank_client is None and undated_followup_question(focus_query) if plan.time_sensitive
+            local_followup = (not reranked and undated_followup_question(focus_query) if plan.time_sensitive
                               else not wants_evidence_followup(entity_scope))
             if (probe_enabled and not window and local_followup
                     and policy.level == "deep" and not policy.tags and not any(h.note_references for h in results)):
                 seeds = results if plan.time_sensitive else native_candidates or results
                 results = await follow_evidence(self._store, focus_query or query, entity_scope, seeds, results,
                                                 limit=k, deadline=cutoff, lexical_sources=evidence_candidates,
-                                                mode="local" if self._rerank_client is None else "links")
+                                                mode="links" if reranked else "local")
 
             user_text = latest_user_text(conversation)
             if self._navigation and "/" in user_text and any(
@@ -772,36 +774,6 @@ class MemoryRetriever:
         messages, facts = await render_recall_blocks(results, self._graph, nodes, retrieved=retrieved)
         deep_probe_hub.prepare_base(scope, facts)
         return messages
-
-    async def _apply_rerank(
-        self,
-        query: str,
-        results: list[MemorySearchResult],
-        top_k: int,
-    ) -> list[MemorySearchResult]:
-        """按候选索引应用重排，异常保留原顺序与评分。"""
-        if self._rerank_client is None:
-            return results
-        try:
-            documents = [r.snippet for r in results]
-            rerank_model = ""
-            try:
-                from agent.llm import get_llm_manager
-                rerank_model = get_llm_manager().get_rerank_model() or ""
-            except Exception:
-                log("_apply_rerank 异常已忽略", "DEBUG")
-
-            reranked = await self._rerank_client.rerank(query, documents, model=rerank_model, top_n=top_k)
-            reordered = [
-                results[item["index"]].model_copy(update={"score": item["relevance_score"]})
-                for item in reranked
-            ]
-
-            log(f"rerank: {len(results)} -> {len(reordered)} results", "DEBUG", tag="思维")
-            return reordered
-        except Exception as exc:
-            log(f"rerank failed, using original order: {exc}", "WARNING", tag="思维")
-            return results
 
 
 def _strip_tags(text: str) -> str:

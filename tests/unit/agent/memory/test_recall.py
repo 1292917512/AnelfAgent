@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 import tiktoken
 
+from agent.llm.config import LLMClientConfig
 from agent.llm.media_client import MediaClient
+from agent.llm.model_api import ModelAPI
 from agent.memory import memory_sync
-from agent.memory.embedding import Embedder
 from agent.memory.memory_retriever import MemoryRetriever
-from agent.memory.memory_store import MemoryStore
 from agent.memory.memory_sync import chunk_markdown
 from agent.memory.memory_types import MemorySearchResult, MemoryType
+from agent.memory.recall_search import rerank_candidates
 
 # ==================================================================
 # 多窗口召回增强（memory_retriever）
@@ -45,22 +50,37 @@ def _result(rid: str, score: float, mtype: str = "semantic", ts: float = 0.0) ->
     )
 
 
-async def test_rerank_failure_preserves_evidence_and_scores(store: MemoryStore, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_rerank_tracks_active_configuration_and_preserves_originals(monkeypatch: pytest.MonkeyPatch) -> None:
     results = [_result("mem:1", 0.7), _result("mem:2", 0.5)]
-    retriever = MemoryRetriever(store, Embedder())
-    client = MediaClient("https://rerank.test", "")
+    manager = MagicMock()
+    models = ModelAPI(manager)
+    manager.get_all_by_type.return_value = []
+    sent: list[httpx.Request] = []
     body = {"results": [{"index": 1, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.8}]}
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=body))
-    monkeypatch.setattr(client, "_http_client", lambda: httpx.AsyncClient(transport=transport))
-    retriever.set_rerank_client(client)
-    reordered = await retriever._apply_rerank("证据", results, 2)
-    assert [item.id for item in reordered] == ["mem:2", "mem:1"]
-    assert [item.score for item in reordered] == [0.9, 0.8]
-    assert [item.score for item in results] == [0.7, 0.5]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=body)
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(MediaClient, "_http_client", lambda self: httpx.AsyncClient(transport=transport))
+    now = asyncio.get_running_loop().time
+    assert await rerank_candidates(models, "证据", results, 2, deadline=now() + 5) is None
+    for name in ("first", "replacement"):
+        cfg = LLMClientConfig(name=name, model=f"rank-{name}", base_url=f"https://{name}.test")
+        manager.get_all_by_type.return_value = [SimpleNamespace(config=cfg)]
+        reordered = await rerank_candidates(models, "证据", results, 2, deadline=now() + 5)
+        assert reordered and [item.id for item in reordered] == ["mem:2", "mem:1"]
+        assert [item.score for item in reordered] == [0.9, 0.8]
+        assert sent[-1].url.host == f"{name}.test"
+        assert json.loads(sent[-1].content)["model"] == cfg.model
+    assert await rerank_candidates(models, "证据", results, 2, deadline=now()) is None
+    assert await rerank_candidates(models, "证据", [results[0]] * 2, 2, deadline=now() + 5) is None
+    assert len(sent) == 2
     body["results"] = []
-    fallback = await retriever._apply_rerank("证据", results, 2)
-    assert fallback is results
-    assert [item.score for item in fallback] == [0.7, 0.5]
+    assert await rerank_candidates(models, "证据", results, 2, deadline=now() + 5) is None
+    assert len(sent) == 3
+    assert [item.score for item in results] == [0.7, 0.5]
 
 
 class TestFocusQuery:

@@ -40,6 +40,7 @@ def create_mind(runtime: AgentRuntime) -> Mind:
     from agent.context.assembly import ContextAssembly
     from agent.context.compressor import ContextCompressor
     from agent.heartbeat.engine import HeartbeatEngine
+    from agent.llm.model_api import ModelAPI
     from agent.memory.memory_retriever import MemoryRetriever
     from agent.memory.navigation import MemoryNavigation
     from agent.memory.profiles import ProfileWriter
@@ -81,12 +82,11 @@ def create_mind(runtime: AgentRuntime) -> Mind:
         profiles = ProfileWriter(everything_data, memory_store)
         sources = DomainSources(memory_store, skill_store, runtime.data_center.sqlite, profiles)
         runtime.memory_navigation = MemoryNavigation(memory_store, sources)
-        retriever = MemoryRetriever(memory_store, embedder, profile_reader=profiles.read, navigation=runtime.memory_navigation)
+        retriever = MemoryRetriever(
+            memory_store, embedder, profile_reader=profiles.read, navigation=runtime.memory_navigation,
+            models=ModelAPI(runtime.llm_manager) if runtime.llm_manager is not None else None,
+        )
     runtime.retriever = retriever
-    if retriever is not None and runtime.llm_manager is not None:
-        rerank_client = runtime.llm_manager.get_media_client("rerank")
-        if rerank_client:
-            retriever.set_rerank_client(rerank_client)
     mind = Mind(
         config=runtime.config,
         char=runtime.char, models=runtime, channel_manager=channel_manager,

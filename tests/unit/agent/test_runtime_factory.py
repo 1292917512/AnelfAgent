@@ -92,11 +92,13 @@ async def test_factory_shares_state_and_finishes_wiring_before_publish(tmp_path,
     assert mind.context.preparation.assembly is mind.context
     assert not hasattr(mind.pfc, "build_llm_context")
     factories["ProfileWriter"].assert_called_once_with(everything, memory)
+    models = factories["MemoryRetriever"].call_args.kwargs["models"]
+    assert models.manager is manager
     factories["MemoryRetriever"].assert_called_once_with(
         memory, embedder, profile_reader=factories["ProfileWriter"].return_value.read,
-        navigation=runtime.memory_navigation,
+        navigation=runtime.memory_navigation, models=models,
     )
-    mind.retriever.set_rerank_client.assert_called_once_with(manager.get_media_client.return_value)
+    manager.get_media_client.assert_not_called()
     factories["SkillMatcher"].assert_called_once_with(store, embedder)
     factories["SkillCurator"].assert_called_once_with(store, runtime.skills.matcher.index)
     factories["SkillReviewer"].assert_called_once_with(mind, store, index=runtime.skills.matcher.index)

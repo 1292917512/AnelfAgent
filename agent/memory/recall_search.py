@@ -1,7 +1,7 @@
 """单次召回的并发检索与候选融合。
 
-模型可见：向量暂不可用时仍可获得本地全文检索证据，保留原有出处和图谱忙碌提示。
-Token 影响：原查询、规划与焦点查询共享已有候选上限，不增加推理请求。
+模型可见：可选重排模型只看问题和候选原文，主思维仍收到带原始出处的动态材料。
+Token 影响：沿用已有候选上限，深查有不同原文可比较时才请求重排，每条最多 500 字符。
 缓存影响：一次召回内共享向量、图谱配置和部分结果，不跨轮缓存失败或改动稳定前缀。
 """
 
@@ -15,17 +15,55 @@ from typing import TYPE_CHECKING
 
 from core.log import log
 
+from . import metrics
 from .embedding import read_shared_vector
 from .evidence_followup import CANDIDATE_LIMIT
+from .evidence_sources import evidence_deadline
 from .memory_types import MemorySearchResult
 from .store.ranking import AutoRecall
 
 if TYPE_CHECKING:
+    from agent.llm.model_api import ModelAPI
+
     from .cognee.config import CogneeConfig
     from .embedding import Embedder
     from .memory_store import MemoryStore
 
 SearchTask = asyncio.Task[list[MemorySearchResult]]
+
+
+async def rerank_candidates(
+    models: ModelAPI | None, query: str, results: list[MemorySearchResult], limit: int, *, deadline: float,
+) -> list[MemorySearchResult] | None:
+    """重排链共享本次预算。只有取得完整评分才接管顺序，否则保留本地排序与追证能力。"""
+    if models is None or len(results) < 2 or limit < 1:
+        return None
+    try:
+        if not models.list_models("rerank"):
+            return None
+        documents = [item.display_text(500) for item in results]
+        if len({text for text in documents if text.strip()}) < 2:
+            return None
+        now = asyncio.get_running_loop().time()
+        end = evidence_deadline(now, deadline)
+        if end <= now:
+            metrics.incr("recall.rerank_no_budget")
+            return None
+        async with asyncio.timeout_at(end):
+            response = await models.rerank(query, documents, top_n=limit, timeout=end - now)
+        # 协议层统一检查索引、数量和有限分值。成功时只复制重排选中的候选。
+        ordered = [
+            results[item["index"]].model_copy(update={"score": item["relevance_score"]})
+            for item in response.value
+        ]
+        metrics.incr("recall.reranked")
+        return ordered
+    except TimeoutError:
+        metrics.incr("recall.rerank_timeout")
+    except Exception as exc:
+        metrics.incr("recall.rerank_failed")
+        log(f"重排不可用，保留原有材料: {type(exc).__name__}", "DEBUG", tag="记忆")
+    return None
 
 
 async def recall_vector(
@@ -207,6 +245,5 @@ class RecallSearch:
             await asyncio.gather(*pending, return_exceptions=True)
             log(f"召回超时，保留 {len(results)}/{len(lanes)} 路结果", "DEBUG" if results else "WARNING", tag="思维")
             if not results:
-                from . import metrics
                 metrics.incr("recall.timeout")
         return self.selection.align(results, landed), landed

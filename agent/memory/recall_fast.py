@@ -113,7 +113,7 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
         tagged.extend(MemorySearchResult.from_entry(entry, 1, flags=flags) for entry in entries)
 
     async def search() -> None:
-        candidates: list[MemorySearchResult] | None = [] if lookup_focus(scope) and retriever._rerank_client is None else None
+        candidates: list[MemorySearchResult] | None = [] if lookup_focus(scope) else None
         hits = await search_local(retriever, query, tags=policy.tags, window=window, deadline=deadline,
                                   evidence_candidates=candidates, focus=focus,
                                   query_vec_task=query_vec_task)
