@@ -25,6 +25,7 @@ from urllib.parse import quote, urlparse
 import httpx
 
 from agent.channel.utils.formatter import chunk_text
+from channels._shared.messaging import UnconfirmedDelivery
 from core.config import ConfigManager
 from core.network import async_network_client
 
@@ -245,7 +246,10 @@ async def _api_post(
     async def _do() -> Dict[str, Any]:
         response = await session.post(url, content=body.encode("utf-8"), headers=_headers(token, body))
         if not response.is_success:
-            raise RuntimeError(f"iLink POST {endpoint} HTTP {response.status_code}: {response.text[:200]}")
+            raise httpx.HTTPStatusError(
+                f"iLink POST {endpoint} HTTP {response.status_code}: {response.text[:200]}",
+                request=response.request, response=response,
+            )
         return response.json()
 
     return await asyncio.wait_for(_do(), timeout=timeout_ms / 1000)
@@ -299,68 +303,74 @@ async def get_updates(
         return {"ret": 0, "msgs": [], "get_updates_buf": sync_buf}
 
 
+class SendRejected(RuntimeError):
+    """服务端明确拒收，仅会话过期与限频支持协议内重试。"""
+
+    def __init__(self, ret: int | None, errcode: int | None, message: str) -> None:
+        self.code = errcode or ret
+        self.stale = SESSION_EXPIRED_ERRCODE in (ret, errcode) or _is_stale_session_ret(ret, errcode, message)
+        self.limited = not self.stale and RATE_LIMIT_ERRCODE in (ret, errcode)
+        reason = "限频" if self.limited else "拒收"
+        super().__init__(f"iLink sendmessage {reason}: ret={ret} errcode={errcode} {message[:200]}")
+
+
+def _business_code(response: dict[str, Any], key: str) -> int | None:
+    if key not in response:
+        return None
+    value = response[key]
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and len(value) <= 12 and value.removeprefix("-").isdecimal():
+        return int(value)
+    raise ValueError(f"iLink {key} 业务码无效")
+
+
+def require_send_receipt(response: object) -> None:
+    """文本和附件均以最终 sendmessage 的业务码为准，缺失或无效的回执不能确认。"""
+    if not isinstance(response, dict) or not ({"ret", "errcode"} & response.keys()):
+        raise UnconfirmedDelivery("iLink sendmessage 未返回业务码")
+    try:
+        ret = _business_code(response, "ret")
+        errcode = _business_code(response, "errcode")
+    except ValueError as exc:
+        raise UnconfirmedDelivery(str(exc)) from exc
+    if ret or errcode:
+        message = str(response.get("errmsg") or response.get("msg") or "")
+        raise SendRejected(ret, errcode, message)
+
+
 async def send_message(
     session: httpx.AsyncClient,
     *,
     base_url: str,
     token: str,
     to: str,
-    text: str,
+    content: str | Dict[str, Any],
     context_token: Optional[str],
     client_id: str,
 ) -> Dict[str, Any]:
-    """发送文本消息，返回原始 API 响应（调用方需检查 errcode）。"""
-    if not text or not text.strip():
-        raise ValueError("send_message: text must not be empty")
+    """提交一项文本或已上传媒体，返回 sendmessage 业务回执。"""
+    if isinstance(content, str):
+        if not content.strip():
+            raise ValueError("send_message: text must not be empty")
+        content = {"type": ITEM_TEXT, "text_item": {"text": content}}
     message: Dict[str, Any] = {
         "from_user_id": "",
         "to_user_id": to,
         "client_id": client_id,
         "message_type": MSG_TYPE_BOT,
         "message_state": MSG_STATE_FINISH,
-        "item_list": [{"type": ITEM_TEXT, "text_item": {"text": text}}],
+        "item_list": [content],
     }
     if context_token:
         message["context_token"] = context_token
-    return await _api_post(
-        session,
-        base_url=base_url,
-        endpoint=EP_SEND_MESSAGE,
-        payload={"msg": message},
-        token=token,
-        timeout_ms=API_TIMEOUT_MS,
-    )
-
-
-async def send_media_message(
-    session: httpx.AsyncClient,
-    *,
-    base_url: str,
-    token: str,
-    to: str,
-    media_item: Dict[str, Any],
-    context_token: Optional[str],
-    client_id: str,
-) -> Dict[str, Any]:
-    """发送媒体消息（item_list 为单个媒体 item）。"""
-    return await _api_post(
-        session,
-        base_url=base_url,
-        endpoint=EP_SEND_MESSAGE,
-        payload={
-            "msg": {
-                "from_user_id": "",
-                "to_user_id": to,
-                "client_id": client_id,
-                "message_type": MSG_TYPE_BOT,
-                "message_state": MSG_STATE_FINISH,
-                "item_list": [media_item],
-                **({"context_token": context_token} if context_token else {}),
-            }
-        },
-        token=token,
-        timeout_ms=API_TIMEOUT_MS,
-    )
+    try:
+        return await _api_post(
+            session, base_url=base_url, endpoint=EP_SEND_MESSAGE,
+            payload={"msg": message}, token=token, timeout_ms=API_TIMEOUT_MS,
+        )
+    except ValueError as exc:
+        raise UnconfirmedDelivery("iLink sendmessage 未返回有效 JSON") from exc
 
 
 async def send_typing(
@@ -420,7 +430,7 @@ async def get_upload_url(
     filesize: int,
     aeskey_hex: str,
 ) -> Dict[str, Any]:
-    return await _api_post(
+    response = await _api_post(
         session,
         base_url=base_url,
         endpoint=EP_GET_UPLOAD_URL,
@@ -437,6 +447,9 @@ async def get_upload_url(
         token=token,
         timeout_ms=API_TIMEOUT_MS,
     )
+    if not isinstance(response, dict) or _business_code(response, "ret") or _business_code(response, "errcode"):
+        raise RuntimeError("iLink 未批准附件上传")
+    return response
 
 
 # ======================================================================

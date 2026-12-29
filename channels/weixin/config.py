@@ -58,7 +58,7 @@ class WeixinConfig(ChannelConfig):
     send_chunk_delay_seconds: float = Field(
         default=1.5, description="文本分块发送间隔（秒）", json_schema_extra=_ADVANCED)
     send_chunk_retries: int = Field(
-        default=4, description="单块发送重试次数", json_schema_extra=_ADVANCED)
+        default=4, description="明确限频时单段最多重试次数，熔断期间停止重试", json_schema_extra=_ADVANCED)
     send_chunk_retry_delay_seconds: float = Field(
         default=1.0, description="发送重试基础退避（秒）", json_schema_extra=_ADVANCED)
     rate_limit_circuit_threshold: int = Field(

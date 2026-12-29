@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -75,7 +74,7 @@ async def test_api_failure_does_not_replay_and_poll_deadline_cancels() -> None:
         return httpx.Response(200)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond), timeout=None) as client:
-        with pytest.raises(RuntimeError, match="HTTP 403: forbidden"):
+        with pytest.raises(httpx.HTTPStatusError, match="HTTP 403: forbidden"):
             await ilink._api_post(client, base_url=ilink.ILINK_BASE_URL, endpoint="failure", payload={}, token=None, timeout_ms=1000)
         with pytest.raises(TimeoutError):
             await ilink._api_get(client, base_url=ilink.ILINK_BASE_URL, endpoint="poll", timeout_ms=20)
@@ -487,6 +486,77 @@ def _make_started_channel(**cfg_overrides):
     return ch
 
 
+@pytest.mark.parametrize(("body", "outcome"), [
+    ({"ret": 0, "errcode": "18"}, "failed"), ({"ret": -1, "errcode": 0}, "failed"),
+    ({}, "unknown"), ({"ret": False}, "unknown"), ({"ret": None}, "unknown"), ([], "unknown"),
+])
+async def test_uncertain_or_rejected_send_is_not_replayed(monkeypatch, body: object, outcome: str) -> None:
+    from agent.channel.schemas import AdapterChannel, SendRequest, SendSegment
+
+    post = AsyncMock(return_value=body)
+    monkeypatch.setattr(ilink, "_api_post", post)
+    ch = _make_started_channel(send_chunk_retry_delay_seconds=0)
+    result = await ch.forward_message(SendRequest(
+        adapter_key="weixin", channel=AdapterChannel(channel_id="u"), segments=[SendSegment(content="一条")],
+    ))
+    assert result.outcome == outcome and not result.success and not result.message_ids
+    assert result.retryable is False and post.await_count == 1
+
+
+@pytest.mark.parametrize("mode", ["denied", "timeout", "bad_json", "server_error", "upload_denied", "stale"])
+async def test_file_and_caption_use_final_receipts(tmp_path, mode: str) -> None:
+    from agent.channel.schemas import AdapterChannel, SendRequest, SendSegment
+
+    path = tmp_path / "sample.txt"
+    path.write_text("data", encoding="utf-8")
+    posts: list[dict[str, Any]] = []
+    uploads = 0
+
+    def respond(req: httpx.Request) -> httpx.Response:
+        nonlocal uploads
+        if req.url.path.endswith("getuploadurl"):
+            return httpx.Response(200, json={
+                "ret": -1 if mode == "upload_denied" else 0, "upload_full_url": "https://test.invalid/upload",
+            })
+        if req.url.path == "/upload":
+            uploads += 1
+            return httpx.Response(200, headers={"x-encrypted-param": "uploaded"})
+        msg = json.loads(req.content)["msg"]
+        posts.append(msg)
+        if msg["item_list"][0]["type"] == ilink.ITEM_TEXT:
+            return httpx.Response(200, json={"ret": "0"})
+        if mode == "stale":
+            return httpx.Response(200, json={"errcode": -14 if msg.get("context_token") else 0})
+        if mode == "timeout":
+            raise httpx.ReadTimeout("late", request=req)
+        if mode == "bad_json":
+            return httpx.Response(200, text="invalid")
+        if mode == "server_error":
+            return httpx.Response(503)
+        return httpx.Response(200, json={"ret": -18, "errcode": 1001})
+
+    ch = _make_started_channel(send_chunk_retries=0)
+    ch._token_store.set(ch._account_id, "u", "context")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        ch._send_session = client
+        result = await ch.forward_message(SendRequest(
+            adapter_key="weixin", channel=AdapterChannel(channel_id="u"),
+            segments=[SendSegment(type="file", file_path=str(path), caption="说明")],
+        ))
+    if mode == "upload_denied":
+        assert not result.success and result.outcome == "failed" and not posts and not uploads
+    elif mode == "stale":
+        assert result.success and uploads == 1 and len(posts) == 3
+        assert posts[1]["client_id"] == posts[2]["client_id"]
+        assert result.message_ids == [posts[0]["client_id"], posts[1]["client_id"]]
+    else:
+        assert not result.success and uploads == 1 and len(posts) == 2
+        assert result.outcome == "partial" and result.retryable is False
+        assert result.part_outcome == ("failed" if mode == "denied" else "unknown")
+        assert result.confirmed_content == "说明" and result.message_ids == [posts[0]["client_id"]]
+        assert (result.parts_completed, result.parts_total) == (1, 2)
+
+
 class TestSendTextPipeline:
     async def test_late_text_chunk_failure_keeps_first_client_id(self, monkeypatch) -> None:
         from agent.channel.schemas import AdapterChannel, SendRequest, SendSegment
@@ -494,8 +564,8 @@ class TestSendTextPipeline:
         ch = _make_started_channel(send_chunk_delay_seconds=0)
         monkeypatch.setattr(ch, "MAX_MESSAGE_LENGTH", 12)
         monkeypatch.setattr(ch, "stop_typing", AsyncMock())
-        send = AsyncMock(side_effect=[None, RuntimeError("busy")])
-        monkeypatch.setattr(ch, "_send_text_chunk", send)
+        send = AsyncMock(side_effect=[{"ret": 0}, RuntimeError("busy")])
+        monkeypatch.setattr(ilink, "send_message", send)
         result = await ch.forward_message(SendRequest(adapter_key="weixin", channel=AdapterChannel(channel_id="user1"),
                                                       segments=[SendSegment(content="sentence " * 8)]))
         assert not result.success and result.message_ids == [send.await_args_list[0].kwargs["client_id"]]
@@ -505,14 +575,7 @@ class TestSendTextPipeline:
 
         ch = _make_started_channel()
 
-        async def sent_text(chat_id: str, content: str) -> AsyncIterator[str]:
-            yield "mid-text"
-
-        async def stop_typing(chat_id: str) -> None:
-            return None
-
-        monkeypatch.setattr(ch, "_send_text_chunks", sent_text)
-        monkeypatch.setattr(ch, "stop_typing", stop_typing)
+        monkeypatch.setattr(ch, "_send_item", AsyncMock(return_value="mid-text"))
         resp = await ch.forward_message(SendRequest(
             adapter_key="weixin",
             channel=AdapterChannel(channel_id="user1"),
@@ -524,6 +587,7 @@ class TestSendTextPipeline:
         assert resp.success is False
         assert "location" in (resp.error or "")
         assert resp.message_ids == ["mid-text"]
+        assert resp.outcome == "partial" and resp.confirmed_content == "你好"
 
     async def test_missing_media_path_is_not_delivered(self):
         from agent.channel.schemas import AdapterChannel, SendRequest, SendSegment
@@ -557,7 +621,7 @@ class TestSendTextPipeline:
         ))
         assert resp.success and resp.message_id
         assert sent[0]["to"] == "user1"
-        assert sent[0]["text"] == "你好"
+        assert sent[0]["content"] == "你好"
         assert sent[0]["context_token"] == "ctx-1"  # 回显最新 context_token
 
     async def test_session_expired_retries_without_token(self, monkeypatch):
@@ -597,11 +661,11 @@ class TestSendTextPipeline:
         monkeypatch.setattr(ilink, "send_message", fake_send_message)
         # 第一次：限频 → 熔断断开
         with pytest.raises(RuntimeError, match="限频"):
-            await ch._send_text_chunk(chat_id="u", chunk="x", context_token=None, client_id="c1")
+            await ch._send_item("u", "x")
         assert ch._rate_limit_cooldown_remaining() > 0
         # 熔断期间直接抛错，不再请求
         with pytest.raises(RuntimeError, match="熔断冷却"):
-            await ch._send_text_chunk(chat_id="u", chunk="x", context_token=None, client_id="c2")
+            await ch._send_item("u", "x")
 
     async def test_long_text_chunked_in_order(self, monkeypatch):
         from agent.channel.schemas import AdapterChannel, ChannelType, SendRequest, SendSegment
@@ -609,7 +673,7 @@ class TestSendTextPipeline:
         sent = []
 
         async def fake_send_message(session, **kwargs):
-            sent.append(kwargs["text"])
+            sent.append(kwargs["content"])
             return {"ret": 0}
 
         monkeypatch.setattr(ilink, "send_message", fake_send_message)

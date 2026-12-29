@@ -10,7 +10,7 @@
 限制：扫码登录连接的是 iLink bot 身份（...@im.bot），大多数情况下只有
 发给 bot 的私聊能可靠工作；普通群消息通常无法到达（限制在 iLink 侧）。
 
-模型按顺序看到原文、原生 ID 与引用，同一批发言一次交给思考流程。
+模型按顺序看到原文、原生 ID 与引用，出站仅记录已确认内容，分段失败返回进度。
 Token 增量是每条来源标签，通常为数十个，正文不重复。
 缓存仅追加会话历史，不改变稳定前缀。
 """
@@ -26,7 +26,7 @@ import os
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -35,6 +35,7 @@ import httpx
 from agent.channel.base import BaseChannel, ChannelMetadata
 from agent.channel.channel_types import ChannelCapability, ChannelStatus
 from agent.channel.dedup import MessageDedup
+from agent.channel.delivery import segment_history
 from agent.channel.schemas import (
     AdapterChannel,
     AdapterMessage,
@@ -48,9 +49,11 @@ from agent.channel.schemas import (
     SegmentType,
     SendRequest,
     SendResponse,
+    SendSegment,
 )
 from agent.channel.utils.media import MAX_OUTBOUND_FILE_BYTES, resolve_local_file_path
 from channels._shared.batches import InboundBatches
+from channels._shared.messaging import send_parts
 from channels._shared.ordering import ChatOrder
 from core.log import log
 
@@ -65,6 +68,22 @@ from .state import (
 )
 
 _Page = tuple[str, set[asyncio.Future[None]]]
+
+
+_MEDIA_TYPES = {SegmentType.IMAGE, SegmentType.VIDEO, SegmentType.FILE, SegmentType.VOICE, SegmentType.AUDIO}
+
+
+@dataclass(frozen=True)
+class _Part:
+    """每项对应一次 sendmessage，同一附件的说明在上传后、附件消息前发送。"""
+
+    segment: SendSegment
+    text: str
+    index: int
+
+    @property
+    def history_text(self) -> str:
+        return self.text or segment_history(self.segment.type, "")
 
 
 class WeixinChannel(BaseChannel[WeixinConfig]):
@@ -103,7 +122,7 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         self._token_store = ContextTokenStore()
         self._typing_cache = TypingTicketCache()
         self._dedup = MessageDedup(ttl_seconds=ilink.MESSAGE_DEDUP_TTL_SECONDS)
-        self._send_text_gate = asyncio.Lock()
+        self._send_gate = asyncio.Lock()
         self._rate_limit_circuit_until = 0.0
         self._rate_limit_events: List[float] = []
         self._order = ChatOrder()
@@ -641,92 +660,51 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         if not self._send_session or not self._token:
             return SendResponse(success=False, error="微信频道未连接")
         chat_id = request.channel.channel_id
-        message_ids: List[str] = []
-        failures: List[str] = []
-        try:
-            for seg in request.segments:
-                if seg.type == SegmentType.TEXT:
-                    if not (seg.content or "").strip():
-                        failures.append("文本段内容为空")
-                        continue
-                    async for client_id in self._send_text_chunks(chat_id, seg.content):
-                        message_ids.append(client_id)
-                elif seg.type in {
-                    SegmentType.IMAGE,
-                    SegmentType.VIDEO,
-                    SegmentType.FILE,
-                    SegmentType.VOICE,
-                    SegmentType.AUDIO,
-                }:
+        media: dict[str, Any] | None = None
+
+        async def submit(part: _Part) -> str | SendResponse:
+            nonlocal media
+            seg = part.segment
+            if seg.type in _MEDIA_TYPES:
+                if part.index == 0:
                     path = seg.file_path or seg.content
                     if not path:
-                        failures.append(f"{seg.type.value} 段缺少文件路径")
-                        continue
-                    async for client_id in self._send_media(
-                        chat_id,
-                        path,
-                        caption=seg.caption or "",
-                        force_file_attachment=(seg.type in {SegmentType.VOICE, SegmentType.AUDIO}),
-                    ):
-                        message_ids.append(client_id)
-                else:
-                    failures.append(f"段类型 {seg.type.value} 不受支持")
-            if failures:
-                return SendResponse(
-                    success=False,
-                    error="；".join(failures),
-                    message_id=message_ids[-1] if message_ids else None,
-                    message_ids=message_ids,
-                )
-            return SendResponse(
-                success=True,
-                message_id=message_ids[-1] if message_ids else None,
-                message_ids=message_ids,
-            )
-        except Exception as exc:
-            log(f"微信: 发送失败 to={chat_id[:8]}: {exc}", "ERROR", tag="通道")
-            return SendResponse(
-                success=False,
-                error=str(exc),
-                message_id=message_ids[-1] if message_ids else None,
-                message_ids=message_ids,
-            )
-
-    # ------------------------------------------------------------------
-    # 文本发送（分块 + 重试 + 限频熔断）
-    # ------------------------------------------------------------------
-
-    async def _send_text_chunks(self, chat_id: str, content: str) -> AsyncIterator[str]:
-        context_token = self._token_store.get(self._account_id, chat_id)
-        if not context_token:
-            log(
-                f"微信: 发往 {chat_id[:8]} 的消息没有 context_token（从未收到该用户的入站消息），"
-                "iLink 可能返回成功但不实际投递。请先让对方在微信里给 bot 发一条消息建立会话。",
-                "WARNING",
-                tag="通道",
-            )
-        chunks = [
-            c
-            for c in ilink.split_text_for_weixin_delivery(
-                ilink.format_message(content),
-                self.MAX_MESSAGE_LENGTH,
-                bool(self._cfg("split_multiline_messages", False)),
-            )
-            if c and c.strip()
-        ]
-        for idx, chunk in enumerate(chunks):
-            client_id = f"anel-weixin-{uuid.uuid4().hex}"
-            await self._send_text_chunk(
-                chat_id=chat_id,
-                chunk=chunk,
-                context_token=context_token,
-                client_id=client_id,
-            )
-            yield client_id
-            if idx < len(chunks) - 1:
+                        raise ValueError(f"{seg.type.value} 段缺少文件路径")
+                    try:
+                        media = await self._prepare_media(
+                            chat_id, path, force_file_attachment=seg.type in {SegmentType.VOICE, SegmentType.AUDIO},
+                        )
+                    except (TimeoutError, ConnectionError, httpx.HTTPError) as exc:
+                        raise RuntimeError(f"微信附件上传失败，尚未提交消息 ({type(exc).__name__})") from exc
+                if not part.text and media is not None:
+                    return await self._send_item(chat_id, media)
+            elif seg.type != SegmentType.TEXT:
+                raise ValueError(f"段类型 {seg.type.value} 不受支持")
+            if not part.text:
+                raise ValueError("文本段内容为空")
+            if part.index:
                 delay = float(self._cfg("send_chunk_delay_seconds", 1.5))
                 if delay > 0:
                     await asyncio.sleep(delay)
+            return await self._send_item(chat_id, part.text)
+
+        return await send_parts(self._plan(request), submit)
+
+    def _plan(self, request: SendRequest) -> list[_Part]:
+        """分块和回执使用同一份顺序，保留失败前逐块确认的实际内容。"""
+        plan: list[_Part] = []
+        multiline = bool(self._cfg("split_multiline_messages", False))
+        for seg in request.segments:
+            text = seg.content if seg.type == SegmentType.TEXT else seg.caption
+            chunks = [
+                chunk for chunk in ilink.split_text_for_weixin_delivery(
+                    ilink.format_message(text or ""), self.MAX_MESSAGE_LENGTH, multiline,
+                ) if chunk.strip()
+            ] if text else []
+            if seg.type != SegmentType.TEXT or not chunks:
+                chunks.append("")
+            plan.extend(_Part(seg, chunk, index) for index, chunk in enumerate(chunks))
+        return plan
 
     def _rate_limit_cooldown_remaining(self) -> float:
         return max(0.0, self._rate_limit_circuit_until - time.monotonic())
@@ -756,119 +734,40 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         self._rate_limit_events.clear()
         self._rate_limit_circuit_until = 0.0
 
-    async def _send_text_chunk(
-        self,
-        *,
-        chat_id: str,
-        chunk: str,
-        context_token: Optional[str],
-        client_id: str,
-    ) -> None:
-        async with self._send_text_gate:
-            await self._send_text_chunk_locked(
-                chat_id=chat_id,
-                chunk=chunk,
-                context_token=context_token,
-                client_id=client_id,
-            )
-
-    async def _send_text_chunk_locked(
-        self,
-        *,
-        chat_id: str,
-        chunk: str,
-        context_token: Optional[str],
-        client_id: str,
-    ) -> None:
-        """单块发送（持锁），-14 自动去掉 context_token 降级重发一次。
-
-        iLink 接受无 context_token 的降级发送，可保证长时间无入站消息后
-        的主动推送（如定时任务）不失败。
-        """
-        retries = int(self._cfg("send_chunk_retries", 4))
-        retry_delay = float(self._cfg("send_chunk_retry_delay_seconds", 1.0))
-        last_error: Optional[Exception] = None
-        retried_without_token = False
-        for attempt in range(retries + 1):
-            if self._rate_limit_cooldown_remaining() > 0:
-                raise self._rate_limit_error()
-            try:
-                resp = await ilink.send_message(
-                    self._require_send_session(),
-                    base_url=self._base_url,
-                    token=self._token,
-                    to=chat_id,
-                    text=chunk,
-                    context_token=context_token,
-                    client_id=client_id,
+    async def _send_item(self, chat_id: str, content: str | dict[str, Any]) -> str | SendResponse:
+        """单次提交使用同一凭据。仅在明确未发送且协议允许时重试。"""
+        client_id = f"anel-weixin-{uuid.uuid4().hex}"
+        async with self._send_gate:
+            context_token = self._token_store.get(self._account_id, chat_id)
+            if not context_token:
+                log(f"微信: 对端 {chat_id[:8]} 缺少 context_token，可能需先由对方建立会话", "WARNING", tag="通道")
+            retries = int(self._cfg("send_chunk_retries", 4))
+            while True:
+                if self._rate_limit_cooldown_remaining() > 0:
+                    raise self._rate_limit_error()
+                response = await ilink.send_message(
+                    self._require_send_session(), base_url=self._base_url, token=self._token,
+                    to=chat_id, content=content, context_token=context_token, client_id=client_id,
                 )
-                if resp and isinstance(resp, dict):
-                    ret = resp.get("ret")
-                    errcode = resp.get("errcode")
-                    if (ret is not None and ret not in {0}) or (errcode is not None and errcode not in {0}):
-                        is_session_expired = (
-                            ret == ilink.SESSION_EXPIRED_ERRCODE
-                            or errcode == ilink.SESSION_EXPIRED_ERRCODE
-                            or ilink._is_stale_session_ret(ret, errcode, resp.get("errmsg"))
-                        )
-                        if is_session_expired and not retried_without_token and context_token:
-                            retried_without_token = True
-                            context_token = None
+                try:
+                    ilink.require_send_receipt(response)
+                except ilink.SendRejected as exc:
+                    if exc.stale and context_token:
+                        if self._token_store.get(self._account_id, chat_id) == context_token:
                             self._token_store.pop(self._account_id, chat_id)
-                            log(
-                                f"微信: 会话过期 to={chat_id[:8]}，去掉 context_token 重试",
-                                "WARNING",
-                                tag="通道",
-                            )
-                            continue
-                        is_rate_limited = (
-                            ret == ilink.RATE_LIMIT_ERRCODE or errcode == ilink.RATE_LIMIT_ERRCODE
-                        )
-                        if is_rate_limited:
-                            errmsg = resp.get("errmsg") or resp.get("msg") or "rate limited"
-                            last_error = RuntimeError(
-                                f"iLink sendmessage 限频: ret={ret} errcode={errcode} errmsg={errmsg}"
-                            )
-                            if self._record_rate_limit_event():
-                                last_error = self._rate_limit_error()
-                                break
-                            if attempt >= retries:
-                                break
-                            wait = retry_delay * 3  # 限频 3 倍退避
-                            log(
-                                f"微信: 限频 to={chat_id[:8]}，{wait:.1f}s 后重试",
-                                "WARNING",
-                                tag="通道",
-                            )
-                            await asyncio.sleep(wait)
-                            continue
-                        errmsg = resp.get("errmsg") or resp.get("msg") or "unknown error"
-                        raise RuntimeError(
-                            f"iLink sendmessage 错误: ret={ret} errcode={errcode} errmsg={errmsg}"
-                        )
+                        context_token = None
+                        continue
+                    if not exc.limited:
+                        return SendResponse(success=False, error=str(exc), code=exc.code, retryable=False)
+                    if self._record_rate_limit_event():
+                        raise self._rate_limit_error() from exc
+                    if retries <= 0:
+                        raise
+                    retries -= 1
+                    await asyncio.sleep(3 * float(self._cfg("send_chunk_retry_delay_seconds", 1.0)))
+                    continue
                 self._reset_rate_limit_circuit()
-                log(
-                    f"微信: 发送块成功 to={chat_id[:8]} resp={json.dumps(resp, ensure_ascii=False)[:200]}",
-                    "DEBUG",
-                    tag="通道",
-                )
-                return
-            except Exception as exc:
-                last_error = exc
-                if attempt >= retries:
-                    break
-                wait = retry_delay * (attempt + 1)
-                log(
-                    f"微信: 发送块失败 to={chat_id[:8]} 第{attempt + 1}/{retries + 1}次，"
-                    f"{wait:.2f}s 后重试: {exc}",
-                    "WARNING",
-                    tag="通道",
-                )
-                if wait > 0:
-                    await asyncio.sleep(wait)
-        if last_error is None:
-            raise RuntimeError("iLink sendmessage 发送失败（未捕获到具体错误）")
-        raise last_error
+                return client_id
 
     # ------------------------------------------------------------------
     # 媒体发送（AES 加密上传管线）
@@ -894,13 +793,9 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         path.write_bytes(data)
         return str(path)
 
-    async def _send_media(
-        self,
-        chat_id: str,
-        path: str,
-        caption: str = "",
-        force_file_attachment: bool = False,
-    ) -> AsyncIterator[str]:
+    async def _prepare_media(
+        self, chat_id: str, path: str, *, force_file_attachment: bool,
+    ) -> dict[str, Any]:
         cleanup = False
         if path.startswith(("http://", "https://")):
             path = await self._download_remote_media(path)
@@ -908,23 +803,18 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         else:
             path = resolve_local_file_path(path.replace("file://", ""))
         try:
-            async for client_id in self._send_file(chat_id, path, caption, force_file_attachment=force_file_attachment):
-                yield client_id
+            return await self._upload_file(chat_id, path, force_file_attachment=force_file_attachment)
         finally:
             if cleanup and os.path.exists(path):
                 try:
                     os.unlink(path)
                 except OSError:
-                    log("_send_media 异常已忽略", "DEBUG")
+                    log("微信: 媒体临时文件清理失败", "DEBUG", tag="通道")
 
-    async def _send_file(
-        self,
-        chat_id: str,
-        path: str,
-        caption: str,
-        force_file_attachment: bool = False,
-    ) -> AsyncIterator[str]:
-        """完整上传流程：getuploadurl → AES 加密 → CDN POST → sendmessage。"""
+    async def _upload_file(
+        self, chat_id: str, path: str, *, force_file_attachment: bool,
+    ) -> dict[str, Any]:
+        """完成加密上传，返回待提交的消息项。"""
         if self._send_session is None or not self._token:
             raise RuntimeError("微信频道未连接（send session 或 token 未初始化）")
         size = os.path.getsize(path)
@@ -932,7 +822,7 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
             raise ValueError(
                 f"文件过大（{size / 1024 / 1024:.1f}MB），超过出站发送上限 100MB: {path}"
             )
-        plaintext = Path(path).read_bytes()
+        plaintext = await asyncio.to_thread(Path(path).read_bytes)
         media_type, item_builder = self._outbound_media_builder(path, force_file_attachment=force_file_attachment)
         filekey = secrets.token_hex(16)
         aes_key = secrets.token_bytes(16)
@@ -952,8 +842,6 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         )
         upload_param = str(upload_response.get("upload_param") or "")
         upload_full_url = str(upload_response.get("upload_full_url") or "")
-        ciphertext = ilink._aes128_ecb_encrypt(plaintext, aes_key)
-
         # 优先 upload_full_url（直连 CDN），否则用 upload_param 构造。
         # 两条路径都用 POST — 旧版对 upload_full_url 用 PUT 会在微信 CDN 404。
         if upload_full_url:
@@ -961,14 +849,14 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
         elif upload_param:
             upload_url = ilink._cdn_upload_url(self._cdn_base_url, upload_param, filekey)
         else:
-            raise RuntimeError(f"getUploadUrl 未返回 upload_param 或 upload_full_url: {upload_response}")
+            raise RuntimeError("getUploadUrl 未返回上传地址")
 
+        ciphertext = await asyncio.to_thread(ilink._aes128_ecb_encrypt, plaintext, aes_key)
         encrypted_query_param = await ilink.upload_ciphertext(
             self._send_session,
             ciphertext=ciphertext,
             upload_url=upload_url,
         )
-        context_token = self._token_store.get(self._account_id, chat_id)
         # iLink API 期望 aes_key 为 base64(hex字符串)，而非 base64(原始字节)。
         # 发错会导致接收方图片显示灰图（解密密钥不匹配）。
         aes_key_for_api = base64.b64encode(aes_key.hex().encode("ascii")).decode("ascii")
@@ -984,23 +872,7 @@ class WeixinChannel(BaseChannel[WeixinConfig]):
             item_kwargs["encode_type"] = 6
             item_kwargs["sample_rate"] = 24000
             item_kwargs["bits_per_sample"] = 16
-        media_item = item_builder(**item_kwargs)
-
-        if caption:
-            async for client_id in self._send_text_chunks(chat_id, caption):
-                yield client_id
-
-        media_id = f"anel-weixin-{uuid.uuid4().hex}"
-        await ilink.send_media_message(
-            self._send_session,
-            base_url=self._base_url,
-            token=self._token,
-            to=chat_id,
-            media_item=media_item,
-            context_token=context_token,
-            client_id=media_id,
-        )
-        yield media_id
+        return item_builder(**item_kwargs)
 
     @staticmethod
     def _outbound_media_builder(path: str, force_file_attachment: bool = False):
