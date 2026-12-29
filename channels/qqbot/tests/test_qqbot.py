@@ -1071,6 +1071,47 @@ async def test_inline_media_and_guild_multipart(bot: BotFixture, monkeypatch: py
     assert b'{"message_reference": {"message_id": "old"}}' in req.content
 
 
+@pytest.mark.parametrize("pause_after_numbering", [False, True])
+async def test_concurrent_replies_keep_submission_order_per_anchor(
+    bot: BotFixture, monkeypatch: pytest.MonkeyPatch, pause_after_numbering: bool,
+) -> None:
+    channel, traffic = bot
+    channel._replies.remember("group.group1", "incoming", time.time(), "REFIDX_incoming")
+    prepare = channel._replies.prepare
+    entered, resume = asyncio.Event(), asyncio.Event()
+    overlapping: list[str] = []
+
+    async def delayed(*args: Any, **kwargs: Any) -> None:
+        first = not entered.is_set()
+        if not first and not resume.is_set():
+            overlapping.append(args[2].anchor)
+        if first and not pause_after_numbering:
+            entered.set()
+            await resume.wait()
+        await prepare(*args, **kwargs)
+        if first and pause_after_numbering:
+            entered.set()
+            await resume.wait()
+
+    monkeypatch.setattr(channel._replies, "prepare", delayed)
+    first = asyncio.create_task(channel.send_text("group.group1", "first", reply_to="incoming"))
+    await asyncio.wait_for(entered.wait(), 2)
+    second = asyncio.create_task(channel.send_text("group.group1", "second"))
+    try:
+        other = await asyncio.wait_for(channel.send_text("group.group1", "other", reply_to="other"), 3)
+        assert json.loads(other)["success"]
+    finally:
+        resume.set()
+        results = await asyncio.gather(first, second)
+    assert overlapping == ["other"]
+    assert all(json.loads(result)["success"] for result in results)
+    sent = [json.loads(r.content) for r in traffic if r.url.path.endswith("/messages")]
+    batch = [part for part in sent if part["msg_id"] == "incoming"]
+    assert [(part["content"], part["msg_seq"]) for part in batch] == [("first", 1), ("second", 2)]
+    assert batch[0]["message_reference"] == {"message_id": "REFIDX_incoming"}
+    assert "message_reference" not in batch[1]
+
+
 async def test_reply_numbers_survive_new_channel_and_reuse_only_one_submission(bot: BotFixture) -> None:
     channel, traffic = bot
     target = Target("group", "group1")

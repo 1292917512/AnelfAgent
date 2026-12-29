@@ -11,6 +11,7 @@ import json
 import time
 from collections import OrderedDict
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -21,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from agent.channel.delivery import segment_history
 from agent.channel.schemas import SegmentType, SendRequest, SendResponse, SendSegment
 from channels._shared.messaging import send_parts
+from channels._shared.ordering import ChatOrder
 from core.tool_context import request_trace
 
 from .client import QQAPI, DeliveryUnconfirmed, QQAPIError
@@ -70,6 +72,12 @@ class Reply:
     anchor: str
     reference: str = ""
 
+    def sequence_key(self, target: Target) -> tuple[str, str] | None:
+        """与持久化序号使用同一来源，事件及无序号消息互不等待。"""
+        if self.anchor and not self.anchor.startswith("event.") and target.kind in {"group", "c2c"}:
+            return target.address, self.anchor
+        return None
+
 
 @dataclass(frozen=True)
 class _Post:
@@ -93,6 +101,7 @@ class Replies:
     """同一 AppID 共用的有界回复记录，重连只替换传输。"""
 
     def __init__(self) -> None:
+        self.order = ChatOrder(concurrency=None)
         self._latest: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._replies: OrderedDict[tuple[str, str], ReplyState] = OrderedDict()
 
@@ -144,7 +153,7 @@ class Replies:
             fields["event_id"] = reply.anchor.removeprefix("event.")
         elif reply.anchor:
             fields["msg_id"] = reply.anchor
-            if target.kind in {"group", "c2c"}:
+            if reply.sequence_key(target):
                 payloads = [(segment.type.value, segment.file_path, bodies) for segment, bodies in parts]
                 sequence = await asyncio.to_thread(
                     reserve_sequences, app_id, target.address, reply.anchor, submission_id, payloads,
@@ -225,14 +234,16 @@ class Sender:
              if segment.type == SegmentType.TEXT else [self._media_body(target, segment)])
             for segment in text_segments(request)
         ]
-        await self.replies.prepare(self.api.app_id, target, reply, request.submission_id, prepared)
 
         async def submit(part: _Post) -> SendResponse:
             if part.segment.type == SegmentType.TEXT:
                 return await self._post(target, part.body)
             return await self._media(target, part.segment, part.body)
 
-        return await send_parts([_Post(segment, body) for segment, bodies in prepared for body in bodies], submit)
+        key = reply.sequence_key(target)
+        async with self.replies.order.enter(key) if key else nullcontext():
+            await self.replies.prepare(self.api.app_id, target, reply, request.submission_id, prepared)
+            return await send_parts([_Post(segment, body) for segment, bodies in prepared for body in bodies], submit)
 
     @staticmethod
     def _text_bodies(target: Target, request: SendRequest, segment: SendSegment,
