@@ -35,8 +35,16 @@ import asyncssh
 
 from core.config import ConfigManager, expand_env_refs, get_config_bool, get_config_int
 from core.log import log
-from core.tool_results import extract_error_text
-from entities._sdk import ErrorCause, NetworkRoute, ProxyMode, open_proxy_socket, resolve_socket_route, tool_error
+from entities._command import exit_receipt
+from entities._sdk import (
+    ErrorCause,
+    NetworkRoute,
+    ProxyMode,
+    ToolCancelled,
+    open_proxy_socket,
+    resolve_socket_route,
+    tool_error,
+)
 from entities._terminal import Target
 from entities._working_dirs import WorkingDirectories
 
@@ -495,6 +503,10 @@ class SshConnectionManager:
         except asyncio.CancelledError:
             if pending is not None:
                 pending.close()
+                raise ToolCancelled(tool_error(
+                    "已停止等待 SSH 执行确认，远端命令可能已提交", cause=ErrorCause.USER_CANCEL,
+                    retryable=False, outcome="unknown", cancelled=True, connection=target,
+                )) from None
             raise
         except _SESSION_OPEN_EXCS as exc:
             if pending is None:
@@ -511,6 +523,7 @@ class SshConnectionManager:
         work_dir: str = "",
         proxy_mode: ProxyMode | None = None,
         raw: bool = False,
+        expected: tuple[int, ...] = (),
     ) -> Dict[str, Any]:
         """在指定（或默认）连接上执行命令，返回结构化结果。
 
@@ -520,8 +533,8 @@ class SshConnectionManager:
         - 执行中断开：命令已被中途掐断、结果不可知，抛
           SshCommandInterrupted 立即返回，不重试。
 
-        结果包含退出码、输出、登录身份、请求目录与已确认目录；非零退出码
-        附错误摘要，但不推断命令整体是否回滚或用户是否有 sudo 权限。
+        结果包含退出码、输出、登录身份、请求目录与已确认目录。预期范围外的
+        退出码附错误摘要，不推断命令整体是否回滚或用户是否有 sudo 权限。
 
         Raises:
             SshCommandInterrupted: 命令执行中连接断开（含对端关机/网络中断）。
@@ -574,12 +587,13 @@ class SshConnectionManager:
         started = time.monotonic()
         out, err = OutputWindow(_OUTPUT_LIMIT), OutputWindow(_OUTPUT_LIMIT // 2)
         timed_out = False
+        cancelled = False
         try:
             async with asyncio.timeout(effective_timeout):
                 await drain_output(process, out, err)
         except asyncio.CancelledError:
             process.close()
-            raise
+            cancelled = True
         except TimeoutError:
             # 关闭通道不能证明远端进程已停止。保留进度，禁止自动重放。
             process.close()
@@ -606,7 +620,7 @@ class SshConnectionManager:
             managed.last_used_at = int(time.time() * 1000)
         stdout = out.decode()
         stderr = err.decode()
-        exit_code = None if timed_out else process.returncode
+        exit_code = None if timed_out or cancelled else process.returncode
         banner = _CHDIR_BANNER_RE.match(stderr)
         if banner:
             if current:
@@ -626,8 +640,7 @@ class SshConnectionManager:
                     managed.directories.confirm(cursor, confirmed_dir)
         stdout, out_cut = out.preview(stdout)
         stderr, err_cut = err.preview(stderr)
-        payload = {
-            "ok": exit_code == 0,
+        payload: dict[str, Any] = {
             "exit_code": exit_code,
             "stdout": stdout,
             "stderr": stderr,
@@ -642,20 +655,24 @@ class SshConnectionManager:
             "elapsed_ms": int((time.monotonic() - started) * 1000),
         }
         if exit_code is None:
-            return json.loads(tool_error(
-                f"SSH 命令超过 {effective_timeout:g} 秒" if timed_out else "SSH 通道关闭，未收到退出状态",
-                cause=ErrorCause.TIMEOUT if timed_out else ErrorCause.NETWORK,
+            message, cause = "SSH 通道关闭，未收到退出状态", ErrorCause.NETWORK
+            if timed_out:
+                message, cause = f"SSH 命令超过 {effective_timeout:g} 秒", ErrorCause.TIMEOUT
+            elif cancelled:
+                message, cause = "已停止等待 SSH 命令，远端结果未确认", ErrorCause.USER_CANCEL
+            failure = tool_error(
+                message, cause=cause, ok=False, cancelled=cancelled or None,
                 outcome="unknown", retryable=False, timed_out=timed_out,
                 hint="输出可能不完整，远端命令可能仍在执行或已部分生效。先核对目标状态，再决定是否继续。",
                 **payload,
-            ))
-        if exit_code != 0:
-            return json.loads(tool_error(
-                extract_error_text(payload),
-                hint="非零退出码来自远端命令，不代表 SSH 断线。命令可能部分生效；"
-                     "结合 stdout/stderr 核对失败步骤和目标状态，再决定是否修正或重试。",
-                **payload,
-            ))
+            )
+            if cancelled:
+                raise ToolCancelled(failure)
+            return json.loads(failure)
+        payload = exit_receipt(payload, exit_code, expected)
+        if not payload["ok"]:
+            payload["hint"] = ("SSH 已收到远端退出状态，命令可能部分生效。"
+                               "结合 stdout/stderr 核对失败步骤和目标状态，再决定是否修正或重试。")
         return payload
 
     async def run_capture(self, name: str, command: str, timeout: float = 15.0) -> Optional[str]:

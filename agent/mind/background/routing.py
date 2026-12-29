@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from agent.messages import is_conversation_scope
+from core.sanitizer import truncate_middle
 
 if TYPE_CHECKING:
     from agent.mind.mind import Mind
@@ -31,7 +32,7 @@ async def on_task_unclaimed(
     label = {True: "后台任务完成", False: "后台任务失败", None: "后台任务待核验"}[success]
     prompt = (
         f"[{label}] {description}\n"
-        f"结果：{summary[:800]}\n"
+        f"结果：{truncate_middle(summary, 800)}\n"
     )
     if success is None:
         prompt += "任务执行已结束，但未满足完成条件。先核验已有进展，避免重复执行。\n"

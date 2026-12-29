@@ -319,11 +319,14 @@ def _receipt_summary(output: str, trimmed: str) -> str | None:
         return None
     error = extract_error_text(payload)
     delivery = _delivery_fields(payload)
-    if not error and not delivery and tool_result_status(payload) == "ok" and not ("task_id" in payload and "done" in payload):
+    command = _command_fields(payload)
+    if (not error and not delivery and not command and tool_result_status(payload) == "ok"
+            and not ("task_id" in payload and "done" in payload)):
         return None
     if not error and trimmed.startswith("{"):
         retained = parse_tool_result_json(trimmed)
         if (isinstance(retained, dict) and all(retained.get(k) == payload.get(k) for k in _TASK_FIELDS)
+                and all(k in retained for k in command)
                 and all(retained.get(k) == v for k, v in delivery.items())
                 and all(retained.get(k) == payload.get(k) for k in ("success", "ok", "outcome"))):
             return None
@@ -334,6 +337,7 @@ def _receipt_summary(output: str, trimmed: str) -> str | None:
         if isinstance(value := payload.get(key), (str, bool))
     }
     summary.update(delivery)
+    summary.update(command)
     summary.update(_subcall_fields(payload))
     if error and "error" not in summary:
         summary["error"] = error[:500]
@@ -345,13 +349,6 @@ def _receipt_summary(output: str, trimmed: str) -> str | None:
             summary[key] = value
         elif key in {"delegation_ids", "pending_ids"} and isinstance(value, list):
             summary[key] = [item for item in value[:16] if isinstance(item, str) and len(item) <= 160]
-    if payload.get("timed_out") is True and payload.get("outcome") == "unknown":
-        for key in ("stdout", "stderr"):
-            if isinstance(part := payload.get(key), str) and part:
-                summary[key] = truncate_middle(part, 320, head_ratio=0.35)
-        for key in ("persisted", "persisted_stderr"):
-            if isinstance(path := payload.get(key), str) and 0 < len(path) <= 500:
-                summary[key] = path
     if trimmed.startswith("<persisted-output>"):
         summary["persisted_output"] = trimmed.split("\n", 2)[1][:500]
     if isinstance(payload.get("diagnostic"), dict):
@@ -359,6 +356,24 @@ def _receipt_summary(output: str, trimmed: str) -> str | None:
                                  if key in {"tool", "call_id", "request_id", "scope", "message_id"}}
     summary["_truncated"] = True
     return json.dumps(summary, ensure_ascii=False)
+
+
+def _command_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """实测退出码、错误尾部与落盘路径应能在正文预算耗尽后用于核对。"""
+    if (not any(key in payload for key in ("stdout", "stderr"))
+            or not ("returncode" in payload or "exit_code" in payload or payload.get("outcome") == "unknown")):
+        return {}
+    fields: dict[str, Any] = {}
+    for key in ("returncode", "exit_code", "expected_exit", "cancelled", "truncated"):
+        if isinstance(value := payload.get(key), (bool, int)):
+            fields[key] = value
+    for key in ("stdout", "stderr"):
+        if isinstance(part := payload.get(key), str) and part:
+            fields[key] = truncate_middle(part, 320, head_ratio=0.35)
+    for key in ("persisted", "persisted_stderr", "connection", "shell", "cwd", "work_dir"):
+        if isinstance(text := payload.get(key), str) and 0 < len(text) <= 500:
+            fields[key] = text
+    return fields
 
 
 def _subcall_fields(payload: dict[str, Any]) -> dict[str, Any]:

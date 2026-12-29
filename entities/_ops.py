@@ -62,6 +62,7 @@ def _classify_tool_result(result: Any) -> Tuple[bool, str] | None:
 def track_ops(
     sink: Callable[[ToolOp], None],
     *target_params: str,
+    operation: str = "",
 ) -> Callable[[F], F]:
     """装饰器：工具执行后把操作事实回报给实体的态势追踪器。
 
@@ -69,13 +70,14 @@ def track_ops(
         sink: 追踪器入口，接收 ToolOp；异常仅记 DEBUG，绝不影响工具主流程。
         target_params: 构成操作目标的参数名（如 file_path / command），
             其值拼接为展示文本并随 ToolOp.targets 传递原始值。
+        operation: 执行函数独立于工具入口时使用的公开工具名，默认取被装饰函数名。
 
     成败判定：抛异常 = 失败（原样重抛）；其余按 _classify_tool_result。
     同步/异步工具均适用（包装器保种类，iscoroutinefunction 判定不受影响）。
     """
 
     def decorator(func: F) -> F:
-        tool_name = func.__name__
+        tool_name = operation or func.__name__
         try:
             sig = inspect.signature(func)
         except (TypeError, ValueError):

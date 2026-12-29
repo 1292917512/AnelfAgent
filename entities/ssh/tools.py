@@ -20,6 +20,8 @@ import json
 import asyncssh
 
 from core.sanitizer import sanitize_text
+from core.tool_arguments import argument_error
+from entities._command import expected_codes
 from entities._sdk import (
     ErrorCause,
     ProxyMode,
@@ -142,9 +144,9 @@ def ssh_list() -> str:
 
 @tool(name="ssh_exec", group="ssh", timeout=300,
       allow_sleep=True, sleep_brief=_SLEEP_BRIEF)
-@track_ssh_op("command")
 async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str = "",
-                   proxy_mode: ProxyMode | None = None, raw: bool = False, run_in_background: bool = False) -> str:
+                   proxy_mode: ProxyMode | None = None, raw: bool = False, run_in_background: bool = False,
+                   expected_exit_codes: list[int] | None = None) -> str:
     """在 SSH 连接上执行命令，返回结构化结果（exit_code/stdout/stderr/work_dir）。
 
     环境感知：可用连接、登录用户@主机、缺省执行目标与在线连接的当前远程
@@ -164,7 +166,7 @@ async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str
     超时保留已收到的部分，结果未知时先核实远程状态。export、别名、
     虚拟环境激活不跨调用保留，需要在同一条命令中设置。login_user 是 SSH
     登录身份，不代表 sudo 权限；系统与 shell 未确认时先用只读命令核实。
-    非零退出码结合 stdout/stderr 判断，复合命令可能部分成功，不要直接整条重跑。
+    ok 表示退出码符合预期，复合命令结合 stdout/stderr 核对各步，避免整条重跑。
 
     Args:
         command: 要执行的 shell 命令
@@ -174,20 +176,40 @@ async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str
         proxy_mode: 单次网络策略 direct/system/proxy；省略跟随 ssh_proxy_mode（默认直连）
         raw: 原样交给远端登录 shell（如 CMD、PowerShell），本次不附加 POSIX 语法、不读写跟踪目录，与 work_dir 互斥
         run_in_background: 长任务可设 true 返回任务 ID，仍遵守命令超时，按会话通知结果
+        expected_exit_codes: 查询命令明确允许的额外退出码（0 到 255 的整数数组，默认仅 0），保留实际值
     """
     if error := _gate():
         return error
     if not command.strip():
-        return tool_error("命令不能为空", cause=ErrorCause.PARAM)
+        return argument_error("命令不能为空")
+    if raw and work_dir.strip():
+        return argument_error("原样执行不能同时指定 work_dir，请用远端 shell 语法在命令中选择目录")
+    if timeout < 0:
+        return argument_error("命令超时秒数不能为负数")
     try:
-        if run_in_background:
-            target = get_ssh_manager().resolve_name(name)
-            return submit_background_tool(
-                "ssh", f"SSH 命令（{target}）",
-                lambda: ssh_exec(command, name=target, timeout=timeout, work_dir=work_dir, proxy_mode=proxy_mode, raw=raw),
-            )
+        expected = expected_codes(expected_exit_codes)
+        target = name.strip() or get_ssh_manager().resolve_name(name)
+    except ValueError as exc:
+        return argument_error(str(exc))
+
+    async def execute() -> str:
+        return await _execute_command(command, target, timeout, work_dir, proxy_mode, raw, expected)
+
+    if run_in_background:
+        return submit_background_tool("ssh", f"SSH 命令（{target}）", execute)
+    return await execute()
+
+
+@track_ssh_op("command", operation="ssh_exec")
+async def _execute_command(
+    command: str, name: str, timeout: int, work_dir: str, proxy_mode: ProxyMode | None,
+    raw: bool, expected: tuple[int, ...],
+) -> str:
+    """跟踪一次实际执行，前台与后台共用同一目标和错误语义。"""
+    try:
         result = await get_ssh_manager().execute(
             command, name=name, timeout=float(timeout), work_dir=work_dir, proxy_mode=proxy_mode, raw=raw,
+            expected=expected,
         )
         return json.dumps(result, ensure_ascii=False)
     except SshCommandInterrupted as e:

@@ -51,6 +51,8 @@ from typing import Any, Dict, List, Literal, Optional
 
 from core.file_utils import atomic_write_bytes, file_write_lock
 from core.python_env import detect_env_manager, shell_python
+from core.tool_arguments import argument_error
+from entities._command import exit_receipt, expected_codes
 from entities._sdk import (
     ErrorCause,
     PresentedToolResult,
@@ -181,7 +183,8 @@ truncated=true 表示结果不完整；timed_out=true 表示扫描预算耗尽�
 自动跳过噪声目录（node_modules/.git/__pycache__ 等，search_exclude_dirs 可配置）；内容模式额外跳过二进制与超大文件（>2MB）。"""
 
 _FOREGROUND_TIMEOUT = 120
-_SHELL_PROMPT = f"""在系统 shell 中执行命令并返回输出。
+_SHELL_PROMPT = f"""在本机 shell 执行命令。SSH 配置名供 ssh_exec 使用，本机命令不继承连接配置。
+ok 表示退出码符合预期，复合命令需核对各步输出和产物。非零退出不自动重试。
 
 工作目录:
 - 相对路径基于当前 Shell 目录，初始为工作区根目录（见系统提示 [运行环境]）；文件工具相对路径始终基于工作区根。
@@ -1037,7 +1040,7 @@ async def shell_terminal(action: Action, terminal_id: str = "", command: str = "
       timeout=_FOREGROUND_TIMEOUT + 15)
 @track_fs_op("command")
 def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = False,
-                      shell: str = "", work_dir: str = "") -> str:
+                      shell: str = "", work_dir: str = "", expected_exit_codes: list[int] | None = None) -> str:
     """在系统 shell 中执行命令并返回输出结果。
 
     前台命令在独立进程中执行并捕获工作目录，Windows 仅成功时更新。
@@ -1053,6 +1056,7 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
         run_in_background: true 立即返回任务 ID 和输出文件路径，可用 read_file 看进度，完成后自动通知
         shell: 本机解释器名称；缺省使用系统命令解释器
         work_dir: 仅本次使用的起点，相对 workspace 或绝对路径
+        expected_exit_codes: 查询命令明确允许的额外退出码（0 到 255 的整数数组，默认仅 0），保留实际值
     """
     # 容忍模型传入字符串形式的布尔值
     run_in_background = coerce_bool_arg(run_in_background, False)
@@ -1062,7 +1066,11 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
         from entities.filesystem.foreground import run_foreground
 
         if not command.strip():
-            return tool_error("命令不能为空", cause=ErrorCause.PARAM, retryable=False)
+            return argument_error("命令不能为空")
+        try:
+            expected = expected_codes(expected_exit_codes)
+        except ValueError as exc:
+            return argument_error(str(exc))
         _load_config()
         ws_root = _ws_root()
         interpreter = resolve_shell(shell)
@@ -1079,7 +1087,7 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
             # 0 = 自动：后台缺省预期时长由 launch_background 读
             # background_shell_alert_after 决定（超时提醒语义，不终止进程）
             background_result = launch_background(
-                command, cwd, ws_root, interpreter=interpreter,
+                command, cwd, ws_root, interpreter=interpreter, expected=expected,
                 timeout_sec=float(timeout) if timeout > 0 else 0.0,
             )
             background_result.update(cwd=cwd, shell_cwd=initial, workspace_root=ws_root, shell=interpreter.name)
@@ -1100,24 +1108,27 @@ def run_shell_command(command: str, timeout: int = 0, run_in_background: bool = 
             notes.append("注意: 工作目录已重置回 workspace 根目录（沙箱不允许漂出）")
 
         payload: Dict[str, Any] = {
-            "ok": result.ok, **output,
+            **output,
             "cwd": cwd, "shell": interpreter.name,
             "shell_cwd": shell_state.get_cwd(ws_root, sandbox=_SANDBOX),
             "workspace_root": ws_root,
         }
         if result.cancelled:
             return tool_error("命令已停止，先核对已有输出及产物", cause=ErrorCause.USER_CANCEL,
-                              retryable=False, cancelled=True, outcome="unknown", **payload)
+                              retryable=False, cancelled=True, outcome="unknown", ok=False, **payload)
         if result.timed_out:
             return tool_error(
                 f"命令超过 {timeout} 秒，输出可能不完整", cause=ErrorCause.TIMEOUT, retryable=False,
-                outcome="unknown", timed_out=True, timeout_seconds=timeout, **payload,
+                outcome="unknown", timed_out=True, timeout_seconds=timeout, ok=False, **payload,
                 hint="先核对部分输出和已发生的操作，勿直接重跑。耗时工作可用 run_in_background=true，按返回的任务 ID 查看进度。",
             )
-        if result.returncode is not None:
-            payload["returncode"] = result.returncode
+        if result.returncode is None:
+            return tool_error(output["stderr"] or "未收到进程退出状态", cause=ErrorCause.INTERNAL,
+                              outcome="unknown", retryable=False, ok=False, **payload)
+        payload["returncode"] = result.returncode
+        payload = exit_receipt(payload, result.returncode, expected)
         # 失败反馈保留退出码语义，并针对已知路径错误提供恢复指引。
-        if not result.ok:
+        if not payload["ok"]:
             # 非零码 + 无错误输出的语义提示（grep 无匹配/条件不成立 vs 真实错误，
             # 避免模型把否定结果当故障盲目重试或谎报失败）
             if not output["stderr"]:
@@ -1183,7 +1194,12 @@ def python_exec(code: str, timeout: int = 30) -> str:
                               cause=ErrorCause.USER_CANCEL if result.cancelled else ErrorCause.TIMEOUT,
                               retryable=False, outcome="unknown", ok=False, timed_out=result.timed_out, **output,
                               hint="先核对已有输出、文件或目标状态，再决定续做范围。")
-        return json.dumps({"ok": result.ok, **output, "returncode": result.returncode}, ensure_ascii=False)
+        if result.returncode is None:
+            return tool_error(output["stderr"] or "未收到 Python 进程退出状态", cause=ErrorCause.INTERNAL,
+                              outcome="unknown", retryable=False, ok=False, **output)
+        payload: dict[str, Any] = {**output, "returncode": result.returncode}
+        payload = exit_receipt(payload, result.returncode)
+        return json.dumps(payload, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action="执行 Python 代码")
 

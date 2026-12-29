@@ -41,6 +41,7 @@ from core.cancellation import (
 )
 from core.event_bus import event_bus
 from core.log import log
+from core.sanitizer import truncate_middle
 from core.tags import tag_label
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_results import extract_error_text, parse_tool_result_json, redact_tool_result, tool_result_status
@@ -516,7 +517,7 @@ class BackgroundTaskRegistry:
         try:
             result = self._on_unclaimed(
                 rec.info.scope, rec.info.description,
-                tag_label("task_id", rec.info.task_id) + " " + rec.summary[:1500],
+                tag_label("task_id", rec.info.task_id) + " " + truncate_middle(rec.summary, 1500),
                 None if rec.success and not rec.completion_ready else rec.success,
             )
         except Exception as exc:
@@ -587,7 +588,7 @@ class BackgroundTaskRegistry:
         if rec.done:
             return {
                 "ok": True, "terminated": False, "already_finished": True,
-                "task_success": rec.success, "completion_ready": rec.completion_ready, "summary": rec.summary[:200],
+                "task_success": rec.success, "completion_ready": rec.completion_ready, "summary": truncate_middle(rec.summary, 200),
             }
         if rec.killer is None:
             return {"ok": False, "error": f"任务 {task_id} 不支持终止（无终止句柄）"}
@@ -670,7 +671,7 @@ class BackgroundTaskRegistry:
                     "description": c.description,
                     "success": c.success,
                     "completion_ready": c.completion_ready,
-                    "summary": c.summary[:500],
+                    "summary": truncate_middle(c.summary, 500),
                     "finished_at": c.finished_at,
                     "notification": c.notification.value,
                 }

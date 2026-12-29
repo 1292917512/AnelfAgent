@@ -62,9 +62,10 @@ def _present(stream: IO[bytes], workspace: str, limit: int) -> tuple[str, str | 
         size = stream.seek(0, os.SEEK_END)
         stream.seek(max(0, size - half * 4))
         tail = commands.decode_command_output(stream.read(half * 4))[-half:]
-        return f"完整输出未能保存（共 {size} 字节）。首尾预览：\n{head}\n…\n{tail}", None
-    return (f"<persisted-output>\n输出过大（{total} 字符），完整输出已保存到: {saved}\n"
-            f"首尾预览:\n{head}\n…\n{tail}\n</persisted-output>\n可用 read_file 配合 offset/limit 查看。"), saved
+        return f"{head}\n… 完整输出未能保存（共 {size} 字节）…\n{tail}", None
+    # 路径单独传递。提示放在省略处，后续的首尾摘要仍能直接读到程序诊断。
+    return (f"{head}\n<persisted-output>共 {total} 字符，中间已省略，"
+            f"完整输出可按返回路径用 read_file 分页读取。</persisted-output>\n{tail}"), saved
 
 
 def run_foreground(command: str | list[str], *, timeout: int, cwd: str, workspace: str,

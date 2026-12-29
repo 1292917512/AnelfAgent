@@ -72,7 +72,8 @@ class SshStatusProvider:
             return None
 
         lines = [
-            "[SSH 远程连接] 可用连接（name 缺省作用于缺省连接，离线连接首次执行自动建连）:",
+            "[SSH 远程连接] 使用 ssh_exec(name=连接名)，省略用缺省连接，离线时自动建连。"
+            "左侧名称是配置名，本机 ssh 不一定能解析。右侧为登录用户@主机。",
         ]
         lines.extend(_render_roster_line(s) for s in statuses)
         return ProviderSnapshot(content="\n".join(lines), ready=True)

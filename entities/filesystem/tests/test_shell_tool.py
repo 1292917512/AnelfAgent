@@ -238,6 +238,8 @@ class TestOutputPersistence:
         result = _run(python_command("import sys; sys.stderr.write('  start' + 'x'*3000 + 'root cause' + chr(10)); sys.exit(3)"))
         assert not result["ok"] and result["returncode"] == 3
         assert "start" in result["stderr"] and "root cause" in result["stderr"]
+        assert "start" in result["error"] and result["error"].endswith("root cause")
+        assert "persisted-output" not in result["error"] and "未能保存" not in result["error"]
         assert "persisted" not in result
         if writable:
             assert Path(result["persisted_stderr"]).read_text(encoding="utf-8") == "  start" + "x"*3000 + "root cause\n"
@@ -397,9 +399,33 @@ class TestMissingModuleHint:
 
 
 class TestShellFailureFeedback:
+    async def test_expected_status_is_opt_in_and_validated_before_launch(self, workspace: Path) -> None:
+        from core.entity import EntityRegistry
+
+        command = python_command("import sys;open('probe','a').write('x');print('none');sys.exit(1)")
+        params = {"command": command, "expected_exit_codes": [1]}
+        result = json.loads(await EntityRegistry.execute_tool("run_shell_command", json.dumps(params)))
+        assert result["ok"] and result["expected_exit"] and result["returncode"] == 1
+        assert "none" in result["stdout"] and "error" not in result
+        for invalid in ([True], [-1], [256]):
+            params["expected_exit_codes"] = invalid
+            invalid_result = json.loads(await EntityRegistry.execute_tool("run_shell_command", json.dumps(params)))
+            assert invalid_result["outcome"] == "not_started" and invalid_result["cause"] == "param"
+        assert (workspace / "probe").read_text() == "x"
+        default = _run(command)
+        assert not default["ok"] and "退出码 1" in default["error"]
+        assert "none" in default["error"] and (workspace / "probe").read_text() == "xx"
+
+    def test_stderr_kept_when_final_command_returns_zero(self, workspace: Path) -> None:
+        result = _run(python_command("import sys;print('Permission denied',file=sys.stderr);print('written')"))
+        assert result["ok"] and result["returncode"] == 0 and "error" not in result
+        assert "written" in result["stdout"] and "Permission denied" in result["stderr"]
+        assert "stderr" in result["hint"]
+
     @pytest.mark.parametrize("stderr,has_path_hint", [
         ("ls: agent/graph: No such file or directory", True),
         ("cd: target: Not a directory", True),
+        ("IsADirectoryError: [Errno 21] Is a directory: 'dir'", True),
         ("系统找不到指定的路径。", True),
         ("Permission denied", False),
         ("", False),

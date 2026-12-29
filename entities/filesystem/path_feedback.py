@@ -20,7 +20,7 @@ from .paths import check_sandbox
 def shell_path_hint(stderr: str) -> str | None:
     """为 Shell 报告的路径错误提供恢复指引，不猜测或改写命令中的路径。"""
     markers = (
-        "no such file or directory", "not a directory",
+        "no such file or directory", "not a directory", "is a directory", "isadirectoryerror",
         "cannot find the path specified", "cannot find the file specified",
         "系统找不到指定的路径", "系统找不到指定的文件",
     )

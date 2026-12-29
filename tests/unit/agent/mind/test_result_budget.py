@@ -138,6 +138,22 @@ class TestTruncateWithBudget:
         assert saved["stdout"].startswith("已开始") and saved["stdout"].endswith("已完成 3 项")
         assert len(saved["stdout"]) <= 400
 
+    @pytest.mark.parametrize("key,code", [("returncode", 0), ("exit_code", 17)])
+    def test_command_evidence_survives_exhausted_budget(self, key: str, code: int) -> None:
+        import json
+
+        pipeline = ToolResultPipeline(8000)
+        pipeline._turn_used_chars = 16000
+        payload = {
+            "ok": code == 0, key: code, "stdout": "written" + "x" * 20000, "persisted_stderr": "errors.log",
+            "stderr": "failed" + "y" * 10000 + "permission denied", "hint": "check results",
+        }
+        saved = json.loads(pipeline.process("run_shell_command", "{}", json.dumps(payload)))
+        assert saved[key] == code and saved["ok"] == (code == 0)
+        assert saved["stderr"].endswith("permission denied") and saved["stdout"].startswith("written")
+        assert saved["persisted_stderr"] == "errors.log" and saved["hint"] == "check results"
+        assert len(saved["stdout"]) <= 320 and len(saved["stderr"]) <= 320
+
     def test_error_recovery_fields_survive_json_compaction(self) -> None:
         import json
 

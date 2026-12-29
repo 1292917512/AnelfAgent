@@ -311,6 +311,6 @@ def render_scope(scope: str) -> Optional[str]:
     return "\n".join(lines)
 
 
-def track_ssh_op(*target_params: str):
+def track_ssh_op(*target_params: str, operation: str = ""):
     """SSH 工具操作回报装饰器（track_ops 绑定本模块追踪器）。"""
-    return track_ops(record_tool_op, *target_params)
+    return track_ops(record_tool_op, *target_params, operation=operation)

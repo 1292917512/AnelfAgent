@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 
 from agent.mind.background.tasks import BackgroundTaskRegistry, current_background_task_id
-from core.sanitizer import sanitize_text
+from core.sanitizer import sanitize_text, truncate_middle
 from core.tags import tag_label
 
 
@@ -46,7 +46,7 @@ def background_context(registry: BackgroundTaskRegistry | None, scope: str) -> s
     if len(tasks) > 8:
         lines.append(f"另有 {len(tasks) - 8} 项；check_background_tasks 可查询完整状态。")
     for result in recent:
-        summary = " ".join(sanitize_text(result.summary).split())[:180]
+        summary = truncate_middle(" ".join(sanitize_text(result.summary).split()), 180)
         lines.append(tag_label("task_id", result.task_id) + tag_label("kind", result.kind)
                      + tag_label("status", "completed" if result.success else "failed") + " " + summary)
     return "\n".join(lines)

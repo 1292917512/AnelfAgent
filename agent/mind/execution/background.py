@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, List
 
 from agent.mind.execution.messages import _fetch_new_messages
 from core.log import log
+from core.sanitizer import truncate_middle
 
 if TYPE_CHECKING:
     from agent.messages import Everything
@@ -51,7 +52,7 @@ def _format_task_completions(
         status = c.outcome_label
         lines.append(f"- {c.description[:60]} ({c.task_id})：{status}")
         if c.summary:
-            lines.append(f"  结果：{c.summary[:800]}")
+            lines.append(f"  结果：{truncate_middle(c.summary, 800)}")
     if running:
         lines.append(f"仍有 {len(running)} 个任务运行中：{_format_running_tasks(running)}")
     lines.append(

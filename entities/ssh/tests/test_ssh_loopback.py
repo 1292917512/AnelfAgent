@@ -41,6 +41,10 @@ async def local_ssh(tmp_path: Path):
         if "wait-for-eof" in command:
             await process.stdin.read()
             process.stdout.write(b"eof")
+        elif "probe-no-match" in command:
+            process.stdout.write(b"no match")
+            process.exit(1)
+            return
         elif "slow-job" in command:
             process.stdout.write("已处理 3 项".encode())
             process.stderr.write(b"partial warning")
@@ -206,6 +210,49 @@ async def test_interactive_ssh_reuses_only_its_channel_and_never_replays(local_s
         assert len(calls) == 3
     finally:
         await pool.close()
+
+
+async def test_ssh_expected_status_requires_explicit_evidence(local_ssh, monkeypatch) -> None:
+    manager, calls = local_ssh
+    monkeypatch.setattr(tools, "get_ssh_manager", lambda: manager)
+    bad = json.loads(await tools.ssh_exec("probe-no-match", expected_exit_codes=[-1], run_in_background=True))
+    assert bad["outcome"] == "not_started" and not calls
+    default = json.loads(await tools.ssh_exec("probe-no-match"))
+    assert not default["ok"] and default["exit_code"] == 1 and "no match" in default["error"]
+    explicit = json.loads(await tools.ssh_exec("probe-no-match", expected_exit_codes=[1]))
+    assert explicit["ok"] and explicit["exit_code"] == 1 and explicit["expected_exit"]
+    assert "error" not in explicit and len(calls) == 2
+
+
+async def test_ssh_cancel_preserves_received_output_and_connection(local_ssh, monkeypatch) -> None:
+    from core.cancellation import ToolCancelled
+    from entities.ssh import manager as ssh
+
+    manager, calls = local_ssh
+    original = ssh.drain_output
+    streams = []
+
+    async def observe(process, out, err):
+        streams.extend([out, err])
+        await original(process, out, err)
+
+    monkeypatch.setattr(ssh, "drain_output", observe)
+    task = asyncio.create_task(manager.execute("slow-job"))
+    try:
+        async with asyncio.timeout(5):
+            while not streams or not all(stream.decode() for stream in streams):
+                await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(ToolCancelled) as stopped:
+            await task
+        result = json.loads(stopped.value.result)
+        assert result["cancelled"] and result["outcome"] == "unknown" and not result["retryable"]
+        assert "已处理 3 项" in result["stdout"] and "partial warning" in result["stderr"]
+        assert (await manager.execute("wait-for-eof"))["ok"] and len(calls) == 2
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_ssh_timeout_preserves_facts_and_does_not_replay(local_ssh) -> None:

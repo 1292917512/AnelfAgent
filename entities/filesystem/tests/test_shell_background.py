@@ -41,6 +41,26 @@ def registry(monkeypatch):
 
 
 class TestLaunchBackground:
+    def test_missing_registry_never_returns_unmanageable_process(self, workspace, monkeypatch):
+        monkeypatch.setattr(shell_background, "get_background_registry", lambda: None)
+        result = json.loads(tools.run_shell_command(
+            python_command("open('orphan','w').close()"), run_in_background=True))
+        assert result["outcome"] == "not_started" and "task_id" not in result
+        assert not (workspace / "orphan").exists() and not (workspace / ".tool-results").exists()
+
+    async def test_background_retains_declared_probe_status(self, workspace, monkeypatch):
+        registry = BackgroundTaskRegistry(loop=asyncio.get_running_loop())
+        monkeypatch.setattr(shell_background, "get_background_registry", lambda: registry)
+        try:
+            result = json.loads(await asyncio.to_thread(
+                tools.run_shell_command, python_command("import sys;sys.exit(1)"),
+                run_in_background=True, expected_exit_codes=[1]))
+            assert result["status"] == "accepted"
+            completion, = (await registry.wait_any("_global", 5, task_id=result["task_id"])).completions
+            assert completion.success and "退出码 1" in completion.summary and "预期" in completion.summary
+        finally:
+            await registry.close()
+
     def test_monitor_failure_reclaims_started_process(self, workspace, registry, monkeypatch):
         from unittest.mock import Mock
 

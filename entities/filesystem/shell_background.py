@@ -23,18 +23,22 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict
 
 from core.command_output import read_output
 from core.config import get_config_int
 from core.log import log
 from core.process import OwnedProcess
 from core.shell_env import Shell, resolve_shell, shell_environment
-from core.tool_errors import error_from_exception
+from core.tool_errors import ErrorCause, error_from_exception, tool_error
+from entities._command import exit_matches
 from entities._sdk import get_background_registry, get_owner_scope
 
 from .child_guard import register_child, unregister_child
 from .shell_state import output_directory
+
+if TYPE_CHECKING:
+    from entities._sdk import BackgroundTaskRegistry
 
 # 完成通知摘要的最大长度（输出文件尾部摘录）
 _SUMMARY_TAIL_CHARS = 2000
@@ -43,7 +47,8 @@ _ALERT_TAIL_CHARS = 800
 
 
 def launch_background(command: str, cwd: str, workspace: str,
-                      description: str = "", timeout_sec: float = 0.0, *, interpreter: Shell | None = None) -> Dict[str, Any]:
+                      description: str = "", timeout_sec: float = 0.0, *, interpreter: Shell | None = None,
+                      expected: tuple[int, ...] = ()) -> Dict[str, Any]:
     """启动后台 shell 任务。
 
     Args:
@@ -55,6 +60,8 @@ def launch_background(command: str, cwd: str, workspace: str,
         {ok, background, task_id, output_file, message} 或 {error}
     """
     registry = get_background_registry()
+    if registry is None:
+        return json.loads(tool_error("后台任务系统未就绪", cause=ErrorCause.STATE, outcome="not_started"))
     scope = get_owner_scope()
 
     if timeout_sec <= 0:
@@ -73,10 +80,9 @@ def launch_background(command: str, cwd: str, workspace: str,
         return True
 
     try:
-        if registry is not None:
-            task_id = registry.register(scope, "shell", desc, expected_seconds=timeout_sec)
-            # Popen 可能阻塞；取消句柄必须先就位，进程交接与取消共用一把锁。
-            registry.attach_killer(task_id, _kill)
+        task_id = registry.register(scope, "shell", desc, expected_seconds=timeout_sec)
+        # Popen 可能阻塞；取消句柄必须先就位，进程交接与取消共用一把锁。
+        registry.attach_killer(task_id, _kill)
         out_dir = output_directory(workspace)
         with tempfile.NamedTemporaryFile("wb", delete=False, prefix="shell-bg-", suffix=".log", dir=out_dir) as out_fp:
             output_file = out_fp.name
@@ -89,14 +95,11 @@ def launch_background(command: str, cwd: str, workspace: str,
                 proc = child.proc
                 if killed.is_set():
                     child.close()
-        if registry is not None:
-            registry.attach_output_file(task_id, output_file)
-        else:
-            task_id = f"local-{proc.pid}"
+        registry.attach_output_file(task_id, output_file)
         register_child(proc.pid, "shell")
         threading.Thread(
             target=_wait_and_complete,
-            args=(child, output_file, task_id, registry, timeout_sec, killed),
+            args=(child, output_file, task_id, registry, timeout_sec, killed, expected),
             name=f"shell-bg-{task_id}",
             daemon=True,
         ).start()
@@ -108,11 +111,13 @@ def launch_background(command: str, cwd: str, workspace: str,
             except Exception as cleanup_error:
                 log(f"后台任务交接失败，回收异常: {cleanup_error}", "WARNING", tag="后台")
         error = error_from_exception(exc, action="启动后台任务")
-        if task_id and registry is not None:
+        if task_id:
             registry.complete(task_id, False, error, claimed=True)
         result = json.loads(error)
         if child is not None:
             result.update(outcome="unknown", output_file=output_file, retryable=False)
+        else:
+            result["outcome"] = "not_started"
         return result
 
     log(f"后台 shell 任务已启动: {task_id} (pid={proc.pid}, 预期={timeout_sec or '不限'}) {desc}", tag="后台")
@@ -125,6 +130,7 @@ def launch_background(command: str, cwd: str, workspace: str,
     return {
         "ok": True,
         "background": True,
+        "status": "accepted",
         "task_id": task_id,
         "pid": proc.pid,
         "output_file": output_file,
@@ -138,8 +144,8 @@ def launch_background(command: str, cwd: str, workspace: str,
 
 
 def _wait_and_complete(child: OwnedProcess, output_file: str,
-                       task_id: str, registry: Optional[Any],
-                       expected_sec: float, killed: threading.Event) -> None:
+                       task_id: str, registry: BackgroundTaskRegistry, expected_sec: float, killed: threading.Event,
+                       expected: tuple[int, ...]) -> None:
     """等待进程结束并通知注册表（等待线程，经注册表桥回主循环）。"""
     proc = child.proc
     started_at = time.monotonic()
@@ -147,23 +153,24 @@ def _wait_and_complete(child: OwnedProcess, output_file: str,
         try:
             returncode = proc.wait(timeout=expected_sec if expected_sec > 0 else None)
         except subprocess.TimeoutExpired:
-            if registry is not None:
-                detail = (
-                    f"已运行 {time.monotonic() - started_at:.1f}s（预期 {expected_sec:g}s），还在勤勤恳恳地跑。最近输出：\n"
-                    f"{_tail(output_file, _ALERT_TAIL_CHARS, complete=False) or '（暂无输出）'}"
-                )
-                try:
-                    registry.alert_timeout(task_id, detail)
-                except Exception as exc:
-                    log(f"后台任务提醒失败: {task_id} - {exc}", "WARNING", tag="后台")
+            detail = (
+                f"已运行 {time.monotonic() - started_at:.1f}s（预期 {expected_sec:g}s），还在勤勤恳恳地跑。最近输出：\n"
+                f"{_tail(output_file, _ALERT_TAIL_CHARS, complete=False) or '（暂无输出）'}"
+            )
+            try:
+                registry.alert_timeout(task_id, detail)
+            except Exception as exc:
+                log(f"后台任务提醒失败: {task_id} - {exc}", "WARNING", tag="后台")
             returncode = proc.wait()
     except Exception as exc:
         head, success = f"等待失败，执行结果未知: {exc}", False
     else:
         head = f"退出码 {returncode}"
-        success = returncode == 0 and not killed.is_set()
+        success = exit_matches(returncode, expected) and not killed.is_set()
         if killed.is_set():
             head = f"已被 AI 终止（{head}）"
+        elif success and returncode:
+            head += "（符合声明的预期状态）"
     finally:
         try:
             child.close()
@@ -172,8 +179,7 @@ def _wait_and_complete(child: OwnedProcess, output_file: str,
             log(f"后台任务回收异常: {task_id} - {exc}", "WARNING", tag="后台")
     summary = _tail(output_file, _SUMMARY_TAIL_CHARS)
     full_summary = f"{head}\n{summary}" if summary else head
-    if registry is not None:
-        registry.complete(task_id, success, full_summary)
+    registry.complete(task_id, success, full_summary)
     log(f"后台 shell 任务结束: {task_id} ({head})", tag="后台")
 
 

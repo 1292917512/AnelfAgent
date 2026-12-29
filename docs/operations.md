@@ -156,6 +156,11 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
   中断和超时返回已收到的内容并标记结果未知。后台命令到达预期时长只提醒，由 Anelf 决定是否终止。
   `run_shell_command` 的 `shell` 参数只选本次解释器，`work_dir` 相对工作区或为绝对路径，
   显式指定时不改后续工作目录。省略时沿用会话上次确认的目录，失效或超出已启用的沙箱时重置。
+- **命令退出状态**（`entities/_command.py`）由本机 Shell、Python 进程与 SSH 共用。
+  `run_shell_command` 和 `ssh_exec` 默认只接受退出码 0。查询命令有明确的其他正常状态时，
+  可用 `expected_exit_codes` 声明额外退出码，实际值仍在本机 `returncode` 或远端 `exit_code` 中。
+  退出码只说明进程的退出状态，复合命令还需核对各步输出与产物。停止等待 SSH 会关闭本次通道，
+  远端进程是否退出仍需核实。SSH 连接名按实体配置解析，本机 SSH 客户端使用自己的主机配置。
 - **操作回报装饰器**（`ToolOp` / `track_ops`）：工具执行后把操作事实（scope/工具/目标/成败/耗时）
   回报给实体的态势追踪器；实体侧以 `track_fs_op`/`track_ssh_op` 绑定，单点接入。
   失败判定复用 `core.tool_results`，退出码与 stdout/stderr 证据进入有界摘要，不另设判定规则

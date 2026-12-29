@@ -1354,7 +1354,7 @@ class EntityRegistry:
                 receipt = parse_tool_result_json(exc.result)
                 if isinstance(receipt, dict):
                     receipt.update(cause=ErrorCause.TIMEOUT, retryable=False, timeout_seconds=tool_timeout,
-                                   error=f"工具执行超时 ({tool_timeout}s)，资源已收束；请核对部分完成回执")
+                                   error=f"工具执行超时 ({tool_timeout}s)，请核对部分完成回执与实际状态")
                     return json.dumps(receipt, ensure_ascii=False)
             raise
         except asyncio.TimeoutError:
