@@ -10,13 +10,11 @@ from typing import Dict, List
 import pytest
 
 from agent.context.compressor import CompressionConfig, ContextCompressor
+from agent.llm.types import ModelWindow
 
 
 def _compressor(**cfg) -> ContextCompressor:
-    mind = SimpleNamespace(
-        get_context_length=lambda: 100000,
-        get_max_output=lambda: 0,
-    )
+    mind = SimpleNamespace(get_model_window=lambda: ModelWindow(100_000, 0, "context"))
     return ContextCompressor(mind, CompressionConfig(**cfg))
 
 

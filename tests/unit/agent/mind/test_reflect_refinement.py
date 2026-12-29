@@ -233,6 +233,7 @@ class TestRequiredOutput:
         from unittest.mock import Mock
 
         from agent.context.compressor import CompressionConfig, ContextCompressor
+        from agent.llm.types import ModelWindow
 
         estimate = Mock(wraps=ContextCompressor.estimate_request_tokens)
         monkeypatch.setattr(ContextCompressor, "estimate_request_tokens", estimate)
@@ -241,7 +242,7 @@ class TestRequiredOutput:
             tool_result("", ["craft_item"]), end_reply_result(), text_result(summary),
         ])
         mind.compressor = ContextCompressor(
-            SimpleNamespace(get_context_length=lambda: 30_000, get_max_output=lambda: 0),
+            SimpleNamespace(get_model_window=lambda: ModelWindow(30_000, 0, "context")),
             CompressionConfig(),
         )
         collected: list = []

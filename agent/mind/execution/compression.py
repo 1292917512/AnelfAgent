@@ -105,7 +105,7 @@ async def _compress_context(
                 base_messages, tool_chain,
                 scope=scope,
                 summarizer=mind.model_invoker.summarize_text,
-                tools=tools, defer_commit=True,
+                tools=tools, defer_commit=True, pending_count=len(pending or ()),
             )
     except Exception as exc:
         mind.compressor._record_compress_result(False, scope)
@@ -162,6 +162,7 @@ async def _handle_overflow(
         ctx: ExecutionContext,
         state: RoundState,
         exc: Exception,
+        request: list[dict] | None = None,
 ) -> bool:
     """上下文溢出压缩路径：LLM 上下文超限时紧急压缩后重试。
 
@@ -191,8 +192,25 @@ async def _handle_overflow(
             tools=ctx.active_tools, pending=pending,
         )
     if (ctx.base_messages, history) == (base, chain):
-        log("上下文已超限且没有可压缩的历史，停止重复提交相同请求", "WARNING", tag="压缩")
-        return False
+        # 未收录端点可能小于本地预算。只重排尚未交付的正文，不重放工具。
+        if not request:
+            return False
+        from agent.context.compressor import ContextCompressor
+
+        tools = state.tool_view.tools or ctx.active_tools
+        before = ContextCompressor.estimate_request_tokens(request, tools)
+        # 端点没有报告实际缺口时，先温和收缩，仍被拒绝才扩大缩减幅度。
+        divisor = 10 if state.consecutive_overflow_compressions == 1 else 4
+        ctx.pipeline.fit_request(
+            request, max(1, before // divisor), ContextCompressor.estimate_text_tokens, reserve_next=False,
+        )
+        after = ContextCompressor.estimate_request_tokens(request, tools)
+        if after >= before:
+            log("上下文已超限，没有可继续压缩的正文，停止重复提交", "WARNING", tag="压缩")
+            return False
+        ctx.execution_steps.append(f"→ 端点窗口不足，收紧未提交的工具结果 {before} → {after} tokens")
+        state.iteration += 1
+        return True
     ctx.base_messages, ctx.tool_chain = base, chain + pending
     if pending:
         state.pending_start = len(chain)

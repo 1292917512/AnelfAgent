@@ -93,6 +93,7 @@ from agent.llm.types import (
     ChatResult,
     ChatStreamDelta,
     ImageContent,
+    ModelWindow,
     TextCompletionResult,
     VideoContent,
 )
@@ -293,10 +294,14 @@ class LLMClient(BaseEntity):
     _ANTHROPIC_DEFAULT_MAX_TOKENS = 65536
 
     @property
+    def model_window(self) -> ModelWindow:
+        """每次以同一份端点配置和协议元数据确定窗口。"""
+        return _mi.resolve_model_window(self.config, self.get_model_info(self.config.litellm_model))
+
+    @property
     def input_window(self) -> int:
-        """模型元数据优先，未收录的模型按本地配置估算输入窗口。"""
-        info = self.get_model_info(self.config.litellm_model or "")
-        return info.get("max_input_tokens") or info.get("max_tokens") or self.config.context_window or 0
+        """当前路由的输入窗口。零代表未知，输出上限不参与推断。"""
+        return self.model_window.limit
 
     def _describe_output_budget(self) -> int:
         """图片/视频描述的输出预算：模型级显式配置 > 全局配置项 > 激进默认。

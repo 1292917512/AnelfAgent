@@ -378,6 +378,29 @@ async def test_fallback_preserves_tools_and_options(tmp_path, monkeypatch) -> No
     assert kwargs["tool_choice"] == "auto"
 
 
+async def test_fallback_rechecks_actual_input_before_smaller_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr(LLMClient, "get_model_info", staticmethod(lambda _: {}))
+    manager = LLMManager(str(tmp_path / "llm.json"))
+    primary, smaller, backup = (_client(name) for name in ("primary", "smaller", "backup"))
+    manager._clients = {c.config.name: c for c in (primary, smaller, backup)}
+    manager._type_priorities = {"chat": ["primary", "smaller", "backup"]}
+    for client, window in zip((primary, smaller, backup), (1000, 300, 800), strict=True):
+        client.config.context_window = window
+        client.chat = AsyncMock(return_value=ChatResult(content=client.config.name))
+    primary.chat.side_effect = RuntimeError("down")
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    measured = []
+
+    def tally(messages, definitions):
+        measured.append((messages, definitions))
+        return 500
+
+    messages = [{"role": "user", "content": "保持原问题"}]
+    result = await manager.chat_with_fallback(messages, client=primary, tools=tools, estimate_input=tally, max_retries=0)
+    assert result.content == "backup" and measured == [(messages, tools)] * 2
+    smaller.chat.assert_not_awaited()
+
+
 @pytest.mark.parametrize("prior_kind", ["transient", "other_client", "overflow", "all_failed"])
 async def test_previous_failure_uses_existing_candidate_recovery(tmp_path, monkeypatch, prior_kind):
     manager = LLMManager(str(tmp_path / "llm.json"))
@@ -450,6 +473,26 @@ def test_default_resolution_has_no_side_effect(tmp_path) -> None:
 
     assert manager.get_default() is first
     assert manager.default_name == ""
+
+
+def test_custom_route_does_not_inherit_output_or_another_routes_window() -> None:
+    from agent.llm.model_info import CustomModelCatalog
+    from agent.llm.resilience.recovery import _candidate_context_window
+
+    catalog = CustomModelCatalog()
+    for window in (0, 65536):
+        key = f"openai/anelf-budget-{window}"
+        cfg = LLMClientConfig(model=key, max_tokens=4096, context_window=window)
+        assert catalog.sync([cfg]) == 1
+        client = LLMClient(cfg)
+        assert client.input_window == _candidate_context_window(client) == window
+        other = LLMClient(LLMClientConfig(model=key, max_tokens=8192))
+        assert other.input_window == 0
+        assert other.model_window.output == (other.config.max_tokens or 0)
+        assert other.model_window.source == "unknown"
+        assert LLMManager._query_model_cost(other)["context_window"] is None
+        other.config.context_window = 32768
+        assert other.input_window == 32768
 
 
 def test_custom_model_uses_explicit_context_window(tmp_path) -> None:

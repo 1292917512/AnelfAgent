@@ -551,6 +551,36 @@ class TestReadProtection:
         _read(fp)
         assert _edit(fp, "line300:", "changed:")["ok"]
 
+    @pytest.mark.parametrize(("unit", "single"), [("line", False), ("char", False), ("char", True)])
+    def test_reflow_acknowledges_only_visible_range_then_resumes(self, workspace, unit, single):
+        from agent.mind.execution.result_pipeline import ToolResultPipeline
+
+        text = ("" if single else "\n").join(f"证据{i:04d}" for i in range(1800))
+        fp = workspace / "partial.txt"
+        fp.write_bytes(text.encode("gbk"))
+        offset = 9
+        start = offset - 1 if unit == "char" else len("证据0000\n") * (offset - 1)
+        raw = tools.read_file(str(fp), offset=offset, offset_unit=unit, encoding="gbk")
+        pipeline = ToolResultPipeline(0)
+        message = {"role": "tool"}
+        message["content"] = pipeline.process("read_file", "{}", raw, message=message)
+        pipeline.finish_batch()
+        pipeline.fit_request([message], len(message["content"]) - 470, len)
+        assert file_state.get_cache().get(str(fp)) is None
+        rows = message["content"].splitlines()
+        assert 'encoding="gbk"' in rows[-1]
+        shown = "\n".join(row.partition("→")[2] for row in rows[:-1]) + ("" if single else "\n")
+        assert text[start:].startswith(shown) and 100 < len(shown) < 470
+        end = start + len(shown)
+        resume = end + 1 if unit == "char" else offset + len(rows) - 1
+        assert f"offset={resume}," in rows[-1]
+        pipeline.acknowledge([message])
+        assert file_state.get_cache().get(str(fp)).read_ranges == ((start, end),)
+        assert not _edit(fp, "证据1500", "未展示").get("ok")
+        next_page = _read(fp, offset=resume, offset_unit=unit, encoding="gbk")
+        assert text[end:].startswith(next_page.splitlines()[0].partition("→")[2])
+        assert file_state.get_cache().get(str(fp)).read_ranges[0][0] == start
+
     @pytest.mark.parametrize("offset_unit", ["line", "char"])
     async def test_registry_preserves_receipt_until_pipeline_and_scope(self, workspace: Path, offset_unit: str) -> None:
         from agent.mind.execution.result_pipeline import ToolResultPipeline

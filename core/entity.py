@@ -8,9 +8,9 @@
   Level 1: 实体目录（分组名、描述、工具数及工具自选的功能短句）
   Level 2: 查看具体分组的方法列表
 
-模型可见：参数错误提示有效参数和超时字段。超时与协作停止保留已取得的收尾结果。
-Token：参数错误和超时增加短提示，复用已执行工具的真实结果。
-缓存：不改变工具 schema 或稳定前缀。
+模型可见：每个工具的可选 _timeout 标明单位，参数错误提示有效参数和超时字段。
+Token：共用参数只保留简短说明，超时与协作停止保留已取得的收尾结果。
+缓存：工具定义按注册表版本复用，运行状态不进入签名。
 """
 from __future__ import annotations
 
@@ -1135,7 +1135,7 @@ class EntityRegistry:
         # AI 可动态指定超时时间
         properties["_timeout"] = {
             "type": "number",
-            "description": "执行超时时间（秒），不传则使用默认值",
+            "description": "超时秒数",
         }
 
         params_schema: Dict[str, Any] = {"type": "object", "properties": properties}

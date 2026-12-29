@@ -34,11 +34,12 @@ async def _compact_history(ctx: ExecutionContext, state: RoundState, history_end
 
     async def compress() -> None:
         async with activity_step("context_compress"), mind.compressor.scope_lock(scope):
-            async with activity_step("memory_flush"):
-                if await _precompact_flush(mind, scope):
-                    ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮前: 压缩前已沉淀待定记忆")
             history = ctx.tool_chain[:history_end]
             pending = ctx.tool_chain[history_end:]
+            if mind.compressor.can_compact_history(ctx.base_messages, len(history), len(pending)):
+                async with activity_step("memory_flush"):
+                    if await _precompact_flush(mind, scope):
+                        ctx.execution_steps.append(f"→ 第{state.iteration + 1}轮前: 压缩前已沉淀待定记忆")
             candidate = getattr(state, "prepared", None)
             ready = await candidate.take(ctx, history) if candidate else None
             base, chain = await _compress_context(
@@ -167,20 +168,24 @@ async def prepare_round_context(
     attempted = False
     compression_input_tokens = state.last_input_tokens
     pending_start = getattr(state, "pending_start", None)
-    if pending_start is None and compressor is not None and compressor.should_compress(
+    if compressor is not None and compressor.should_compress(
         ctx.base_messages + ctx.tool_chain, last_input_tokens=state.last_input_tokens, scope=ctx.current_scope,
     ):
-        before = ContextCompressor.estimate_tokens(ctx.tool_chain)
+        history = ctx.tool_chain[:pending_start]
+        before = ContextCompressor.estimate_tokens(history)
         candidate = getattr(state, "prepared", None)
-        if (candidate is None or candidate.used) and compressor.microcompact(ctx.tool_chain):
-            saved = max(0, before - ContextCompressor.estimate_tokens(ctx.tool_chain))
+        if (candidate is None or candidate.used) and compressor.microcompact(history):
+            ctx.tool_chain[:pending_start] = history
+            if pending_start is not None:
+                state.pending_start = len(history)
+            saved = max(0, before - ContextCompressor.estimate_tokens(history))
             compression_input_tokens = max(0, state.last_input_tokens - saved)
         attempted = compressor.should_compress(
             ctx.base_messages + ctx.tool_chain, last_input_tokens=compression_input_tokens, scope=ctx.current_scope,
         )
-        if attempted and await _compact_history(ctx, state, len(ctx.tool_chain)):
+        if attempted and await _compact_history(ctx, state, len(history)):
             return [], False
-    history_end = len(ctx.tool_chain) if pending_start is None else pending_start
+    history_end = len(ctx.tool_chain) if state.pending_start is None else state.pending_start
     provider_msgs = await _round_providers(ctx, state, recollection)
     if len(ctx.tool_chain) > history_end:
         state.pending_start = history_end
@@ -222,13 +227,29 @@ async def prepare_round_context(
         return ctx.base_messages + chain + provider_msgs + [exec_context]
 
     llm_messages = request_messages()
-    if compressor is not None and not attempted:
-        # 补交总结仍发送原目录以保持前缀，只禁止执行工具。窗口需计入实际签名。
-        estimated = ContextCompressor.estimate_request_tokens(llm_messages, state.tool_view.tools or ctx.active_tools)
-        if compressor.should_compress([], last_input_tokens=estimated, scope=ctx.current_scope):
+    if compressor is not None:
+        # 最终目录、签名、媒体和最新输入均已就绪。压缩可能因历史太短而没有收益。
+        tools = state.tool_view.tools or ctx.active_tools
+        estimate = ContextCompressor.estimate_request_tokens
+        estimated = estimate(llm_messages, tools)
+        if not attempted and compressor.should_compress([], last_input_tokens=estimated, scope=ctx.current_scope):
             if await _compact_history(ctx, state, history_end):
                 return [], False
             llm_messages = request_messages()
+            estimated = estimate(llm_messages, tools)
+        limit = compressor.input_budget()
+        if estimated > limit:
+            ctx.pipeline.fit_request(llm_messages, estimated - limit, ContextCompressor.estimate_text_tokens)
+            after = estimate(llm_messages, tools)
+            if after < estimated:
+                execution_steps.append(f"→ 重新分配工具正文，预计输入 {estimated} → {after} tokens")
+            declared = mind.model_invoker.get_context_length()
+            if declared and after > declared:
+                detail = f"必要输入预计 {after} tokens，超过当前模型窗口 {declared}，保留原话和操作回执，停止提交"
+                execution_steps.append(detail)
+                log(detail, "WARNING", tag="压缩")
+                state.completion_reason = "failed"
+                return [], False
     recollection.acknowledge(llm_messages, provider_msgs)
     from agent.context.observation import emit_recollection_update
     state.observed_recollection = await emit_recollection_update(provider_msgs, state.observed_recollection)

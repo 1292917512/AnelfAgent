@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.llm.config import LLMClientConfig
 from agent.llm.llm_client import LLMClient
 from agent.llm.types import ChatResult, UsageInfo
 from agent.mind.llm_invoker import _REASONING_TRACE_MAX, ModelInvoker
@@ -32,7 +33,7 @@ def _result(reasoning: str) -> ChatResult:
 
 def _invoker(result: ChatResult) -> ModelInvoker:
     client = object.__new__(LLMClient)
-    client.config = SimpleNamespace(model="fake", name="fake", litellm_model="", api_type="", context_window=128000)
+    client.config = LLMClientConfig(model="fake", name="fake", context_window=128000)
 
     async def _chat(messages, tools, **kwargs):
         return result
@@ -124,7 +125,6 @@ class TestReasoningTracePayload:
     @pytest.mark.parametrize("stream", [False, True])
     async def test_snapshot_fingerprints_final_responses_request(self, tmp_path, monkeypatch, stream):
         from agent.context import snapshot as snapshots
-        from agent.llm.config import LLMClientConfig
         from agent.llm.llm_manager import LLMManager
 
         observer = snapshots.ContextSnapshot()

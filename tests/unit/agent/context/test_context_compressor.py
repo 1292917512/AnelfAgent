@@ -9,6 +9,7 @@ from agent.context.compressor import (
     CompressionConfig,
     ContextCompressor,
 )
+from agent.llm.types import ModelWindow
 
 
 class _FakeMind:
@@ -19,11 +20,8 @@ class _FakeMind:
         self._max_output = max_output
         self.summarize_text = AsyncMock(return_value="【摘要】早期对话要点")
 
-    def get_context_length(self) -> int:
-        return self._context_length
-
-    def get_max_output(self) -> int:
-        return self._max_output
+    def get_model_window(self) -> ModelWindow:
+        return ModelWindow(self._context_length, self._max_output, "context" if self._context_length else "unknown")
 
 
 def _make_messages(n: int, prefix: str = "消息") -> List[dict]:
@@ -36,6 +34,11 @@ def _compressor(context_length: int = 10_000, max_output: int = 0, **cfg) -> Con
 
 
 class TestThreshold:
+    def test_independent_input_limit_does_not_reserve_output_twice(self) -> None:
+        from types import SimpleNamespace
+        host = SimpleNamespace(get_model_window=lambda: ModelWindow(100_000, 32_000, "input"))
+        assert ContextCompressor(host).input_budget() == 100_000
+
     def test_threshold_from_window(self) -> None:
         c = _compressor(10_000, threshold_percent=0.75)
         assert c.threshold_tokens() == 7_500
@@ -50,9 +53,10 @@ class TestThreshold:
         c = _compressor(10_000, max_output=8_000, threshold_percent=0.8)
         assert c.threshold_tokens() == int((10_000 - 2_500) * 0.8)
 
-    def test_unknown_window_no_threshold(self) -> None:
+    def test_unknown_window_has_local_pressure_budget(self) -> None:
         c = _compressor(0)
-        assert c.threshold_tokens() == 0
+        assert 0 < c.threshold_tokens() < c.input_budget()
+        assert c.should_compress([], last_input_tokens=150_000)
 
     def test_estimate_tokens(self) -> None:
         # tiktoken 可用时按真实分词计数（含每条消息结构开销），不可用时 chars/4
@@ -86,6 +90,26 @@ class TestThreshold:
         msg = {"role": "assistant", "content": "",
                "thinking_blocks": [{"type": "redacted_thinking", "data": "x" * 8000}]}
         assert ContextCompressor.estimate_tokens([msg]) >= 2000
+
+    def test_tokenizer_cold_start_retries_on_resource_change(self, monkeypatch, tmp_path) -> None:
+        import tiktoken
+
+        from agent.memory import memory_sync
+        from core import text_tokens
+
+        ready = tiktoken.get_encoding("cl100k_base")
+        monkeypatch.setattr(text_tokens, "_encoding", None)
+        monkeypatch.setattr(text_tokens, "_retry_after", 0.0)
+        monkeypatch.setattr(text_tokens, "_failed_dir", None)
+        monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
+        assert memory_sync._get_encoder() is None
+        assert text_tokens.estimate_text_tokens("字" * 100) == 75
+        target = tmp_path / "loaded"
+        target.mkdir()
+        (target / text_tokens._CL100K_FILE).touch()
+        monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(target))
+        assert memory_sync._get_encoder() is ready
+        assert text_tokens.estimate_text_tokens("字" * 100) == len(ready.encode_ordinary("字" * 100))
 
     def test_estimate_tokens_fallback(self, monkeypatch) -> None:
         """无分词器时仍计算消息结构，中文按字节保底。"""

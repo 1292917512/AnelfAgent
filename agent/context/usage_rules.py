@@ -21,7 +21,8 @@ TOOL_USAGE_RULES = (
     "2. 已知分组和方法名时，直接用 list_entity_methods(group, method) 点名查详情，省去搜索和简表。"
     "同组多项可用 methods=[...] 一次查询。"
     "[可沉睡]分组默认休眠，所需方法未挂载时用 activate_tool_group 激活。"
-    "发现或激活后，等回执并按下一轮实际签名调用。"
+    "发现或激活后，等回执并按下一轮实际签名调用。\n"
+    "3. 通用可选参数 _timeout 指本次执行的超时秒数，省略时沿用工具默认值。"
 )
 
 PLAN_USAGE_RULES = (

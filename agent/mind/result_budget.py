@@ -14,6 +14,7 @@ Token 影响：沿用单条和整轮预算，不重复返回部分参数。
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from core.tool_results import parse_tool_result_json
@@ -44,6 +45,11 @@ class ResultBudget:
     per_result_chars: int
     per_turn_chars: int
 
+    def remaining_for_batch(self, tokens: int) -> int:
+        """超压重排时给后续工具留一页，最多占本批可用空间的三分之一。"""
+        next_page = self.per_result_chars // _CHARS_PER_TOKEN
+        return max(0, tokens - min(next_page, tokens // 3))
+
 
 def _clamp(value: float, low: int, high: int) -> int:
     return max(low, min(int(value), high))
@@ -71,6 +77,18 @@ def resolve_result_limit(tool_name: str, budget: ResultBudget) -> int:
     if tool_name in PINNED_TOOLS:
         return 0
     return budget.per_result_chars
+
+
+def share_budget(costs: Sequence[int], available: int) -> list[int]:
+    """短回执先按需保留，较长回执平分剩余容量，返回值保持原调用顺序。"""
+    if sum(costs) <= available:
+        return list(costs)
+    remaining = max(0, available)
+    result = [0] * len(costs)
+    for count, index in enumerate(sorted(range(len(costs)), key=costs.__getitem__)):
+        result[index] = min(costs[index], remaining // (len(costs) - count))
+        remaining -= result[index]
+    return result
 
 
 def fit_method_details(output: str, limit: int) -> str | None:

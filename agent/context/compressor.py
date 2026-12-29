@@ -28,7 +28,6 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from functools import cache
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from weakref import WeakValueDictionary
 
@@ -36,6 +35,7 @@ from agent.context.message_schema import is_genuine_user_message
 from agent.context.ports import CompressionHost
 from agent.context.tool_pairing import executed_function, orphan_tool_call_ids, tool_result_functions
 from core.log import log
+from core.text_tokens import get_encoding as _get_tiktoken_encoding
 from core.tool_results import extract_error_text
 from core.tool_schema import ToolSchemaCache
 
@@ -45,19 +45,10 @@ if TYPE_CHECKING:
 _CHARS_PER_TOKEN = 4
 _TOKENS_PER_MESSAGE = 4  # 每条消息的结构开销（参考 Mini-Agent / OpenAI 计数惯例）
 _TOKENS_PER_TOOL = 3  # 工具 schema 的函数/分隔结构开销
+# 缺少端点元数据时只用作本地压力水位，不能用于声明模型能力或筛选回退路由。
+_UNKNOWN_WINDOW_BUDGET = 65_536
 _SMALL_WINDOW_TOKENS = 32_000
 _SMALL_WINDOW_FALLBACK_RATIO = 0.85
-
-
-@cache
-def _get_tiktoken_encoding() -> Encoding | None:
-    """惰性加载 cl100k_base，失败时避免每轮重复初始化。"""
-    try:
-        import tiktoken
-        return tiktoken.get_encoding("cl100k_base")
-    except Exception as exc:
-        log(f"分词器不可用，按字节估算: {type(exc).__name__}", "DEBUG", tag="压缩")
-        return None
 
 
 @dataclass
@@ -493,15 +484,20 @@ class ContextCompressor:
     # 溢出检测
     # ------------------------------------------------------------------
 
+    def input_budget(self) -> int:
+        """当前请求可用于输入的预算，压缩和发送前核验共用同一份输出预留。"""
+        capacity = self._model.get_model_window()
+        if capacity.source == "input":
+            return capacity.limit
+        window = capacity.limit or _UNKNOWN_WINDOW_BUDGET
+        output = capacity.output or (0 if capacity.limit else 4096)
+        return window - min(output, window // 4)
+
     def threshold_tokens(self) -> int:
-        """计算压缩触发阈值（输出预留从窗口扣除，小窗口退化 85%）。"""
-        context_length = self._model.get_context_length()
-        if context_length <= 0:
-            return 0
-        output_budget = self._model.get_max_output()
-        effective = context_length - min(output_budget, context_length // 4)
+        """压缩水位早于发送上限，保留思考与处理新来信的余量。"""
+        effective = self.input_budget()
         threshold = int(effective * self.config.threshold_percent)
-        if context_length <= _SMALL_WINDOW_TOKENS and threshold >= effective * 0.9:
+        if effective <= _SMALL_WINDOW_TOKENS and threshold >= effective * 0.9:
             return int(effective * _SMALL_WINDOW_FALLBACK_RATIO)
         return threshold
 
@@ -532,6 +528,11 @@ class ContextCompressor:
         while len(costs) > cls._TOKEN_EST_CACHE_MAX:
             costs.popitem(last=False)
         return count
+
+    @classmethod
+    def estimate_text_tokens(cls, text: str) -> int:
+        """单个结果正文使用与完整请求相同的计量和估算缓存。"""
+        return cls._encode_part(_get_tiktoken_encoding(), text)
 
     @staticmethod
     def estimate_tokens(messages: List[Dict]) -> int:
@@ -732,6 +733,21 @@ class ContextCompressor:
     # 压缩执行
     # ------------------------------------------------------------------
 
+    def _history_range(self, size: int, pending: int) -> tuple[int, int] | None:
+        """待提交尾部已经受保护，计入总长度且不重复占用历史保留配额。"""
+        if size + pending < self.config.min_compressible:
+            return None
+        end = size - max(0, self.config.protect_last_n - pending)
+        if end <= 0:
+            return None
+        first = self.config.protect_first_n
+        return (first if first < end else end // 2, end)
+
+    def can_compact_history(self, base: list[dict], history: int, pending: int) -> bool:
+        """中间没有可压缩部分时，无需发起压缩前记忆提取。"""
+        start = next((i for i, msg in enumerate(base) if msg.get("role") != "system"), len(base))
+        return self._history_range(len(base) - start + history, pending) is not None
+
     async def compress_messages(
             self,
             base_messages: List[Dict],
@@ -741,6 +757,7 @@ class ContextCompressor:
             focus_topic: str = "",
             preview: bool = False,
             defer_commit: bool = False,
+            pending_count: int = 0,
             summarizer: Optional[Callable[[str], Any]] = None,
             tools: Optional[List[Dict]] = None,
     ) -> Tuple[List[Dict], List[Dict]]:
@@ -774,27 +791,14 @@ class ContextCompressor:
                 rest.append(msg)
         compressible = rest + tool_chain
 
-        if len(compressible) < self.config.min_compressible:
-            log("可压缩消息不足，跳过压缩", "DEBUG", tag="压缩")
+        span = self._history_range(len(compressible), pending_count)
+        if span is None:
+            log("没有可压缩的历史，跳过压缩", "DEBUG", tag="压缩")
             return base_messages, tool_chain
+        first, end = span
+        head, middle, tail = compressible[:first], compressible[first:end], compressible[end:]
 
-        # 2. 保头保尾
-        first_n = self.config.protect_first_n
-        last_n = self.config.protect_last_n
-        if len(compressible) <= first_n + last_n:
-            first_n = max(0, (len(compressible) - last_n) // 2)
-        head = compressible[:first_n]
-        tail = compressible[len(compressible) - last_n:] if last_n else []
-        middle = compressible[first_n:len(compressible) - last_n if last_n else None]
-
-        if not middle:
-            log("中间轮次为空，无需压缩", "DEBUG", tag="压缩")
-            return base_messages, tool_chain
-
-        # 2.5 修复头部孤儿 tool_calls：head 末尾 assistant 的工具结果若落入
-        # middle（将被压缩），则消息序列残缺导致 provider 400。
-        # 优先把 middle 开头的对应 tool 结果并入 head；对不上则把该 assistant
-        # 消息下放到 middle（其调用信息进摘要，不保留残缺调用结构）。
+        # 保持 assistant 与工具结果配对，避免在调用组内切断。
         head, middle = self._repair_head_orphans(head, middle)
         compressed_count = len(middle)
 

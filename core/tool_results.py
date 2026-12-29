@@ -26,14 +26,23 @@ _SENSITIVE_RESULT_PLACEHOLDER = json.dumps({
 }, ensure_ascii=False)
 
 
+ResultFitter = Callable[[str, int], str | None]
+
+
 class PresentedToolResult(str):
     """携带一次性展示回执的内部字符串，回执不参与序列化或模型输入。"""
 
     _on_presented: Callable[[str], None] | None
 
-    def __new__(cls, text: str, on_presented: Callable[[str], None]) -> Self:
+    fitter: ResultFitter | None
+
+    def __new__(
+        cls, text: str, on_presented: Callable[[str], None], *, fitter: ResultFitter | None = None,
+    ) -> Self:
+        """可选排版器只裁剪已脱敏的可见正文，返回 None 时宿主按通用规则处理。"""
         result = super().__new__(cls, text)
         result._on_presented = on_presented
+        result.fitter = fitter
         return result
 
     def acknowledge(self, visible: str) -> None:

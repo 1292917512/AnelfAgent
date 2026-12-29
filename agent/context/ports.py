@@ -6,7 +6,7 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from agent.llm.types import ChatResult
+    from agent.llm.types import ChatResult, ModelWindow
 
 
 class PFCView(Protocol):
@@ -36,9 +36,7 @@ class ToolContextView(Protocol):
 class CompressionHost(Protocol):
     """压缩所需的模型预算与摘要调用，不承担工具执行。"""
 
-    def get_context_length(self) -> int: ...
-
-    def get_max_output(self) -> int: ...
+    def get_model_window(self) -> ModelWindow: ...
 
     async def summarize_text(self, prompt: str) -> str: ...
 

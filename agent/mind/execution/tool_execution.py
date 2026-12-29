@@ -448,9 +448,10 @@ async def execute_tool_calls(
                      and not was_exception and not result_error)
         sensitive_result = tc.id in sensitive_results and succeeded
         process_failed = False
+        message: dict[str, Any] = {"role": "tool", "tool_call_id": tc.id}
         try:
             final_output = pipeline.process(
-                tc.name, tc.arguments or "", output_str,
+                tc.name, tc.arguments or "", output_str, message=message,
                 skip_guardrail=tc.id in blocked_results or reconsider,
                 sensitive_result=sensitive_result,
             )
@@ -458,7 +459,8 @@ async def execute_tool_calls(
             # 配对铁律：结果加工失败也要保证 tool 消息落链
             process_failed = True
             final_output = error_from_exception(e, action=f"工具 {tc.name} 结果加工")
-        batch_msgs.append({"role": "tool", "tool_call_id": tc.id, "content": final_output})
+        message["content"] = final_output
+        batch_msgs.append(message)
         if sensitive_result and not process_failed:
             batch_msgs[-1]["_sensitive_result"] = True
         if tc.id in blocked_results or process_failed:
@@ -490,8 +492,6 @@ async def execute_tool_calls(
             needs_attention = True
         else:
             successful_calls.append(tc)
-            if tc.name == "list_entity_methods":
-                mind.tool_assembly.record_method_lookup(final_output, available_tool_names, scope=scope)
         if journal is not None:
             if tc.id in blocked_results and not reconsider:
                 status = "blocked"
@@ -558,6 +558,11 @@ async def execute_tool_calls(
         early.abandon(cancel=True)
 
     # 原子落链
+    pipeline.finish_batch()
+    lookups = {tc.id for tc in successful_calls if tc.name == "list_entity_methods"}
+    for message in batch_msgs:
+        if message["tool_call_id"] in lookups:
+            mind.tool_assembly.record_method_lookup(message["content"], available_tool_names, scope=scope)
     tool_chain.append(assistant_msg)
     tool_chain.extend(batch_msgs)
     tool_chain.extend(multimodal_msgs)

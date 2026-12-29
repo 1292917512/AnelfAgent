@@ -83,6 +83,7 @@ async def _handle_tool_round(
         delivery_task = asyncio.create_task(wait_or_abort(deliver_reply(
             ctx, state, text, interim=True, messages=ctx.base_messages + tool_chain,
         ), ctx.abort_event))
+    batch_start = len(tool_chain)
     try:
         partial_abort, successful_calls = await execute_tool_calls(
             mind, tool_chain, result, batch, state.iteration, ctx.anything,
@@ -92,6 +93,8 @@ async def _handle_tool_round(
             base_messages=ctx.base_messages, message_revision=state.message_revision,
             input_revised=(lambda: input_revised(ctx, state)) if ctx.mode == ThinkMode.REPLY else None,
         )
+        # 最新一批还没提交给模型，压缩历史时保留调用与回执的完整配对。
+        state.pending_start = batch_start
         if delivery_task is not None:
             receipt, aborted = await delivery_task
             await publish_delivery(ctx, state, receipt)

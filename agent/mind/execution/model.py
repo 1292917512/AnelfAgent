@@ -151,6 +151,7 @@ async def _invoke_llm_round(
             tool_view=state.tool_view,
             abort_event=ctx.abort_event,
         )
+        ctx.pipeline.acknowledge(messages)
         state.provider_delivery.confirm(messages)
         return response
 
@@ -178,7 +179,7 @@ async def _invoke_llm_round(
         return None
     except Exception as exc:
         # 上下文超限：立即压缩后重试（连续压缩无效时放弃，防止死循环）
-        handled, aborted = await wait_or_abort(_handle_overflow(ctx, state, exc), ctx.abort_event)
+        handled, aborted = await wait_or_abort(_handle_overflow(ctx, state, exc, request), ctx.abort_event)
         if aborted or handled:
             return None
         raise

@@ -1,7 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Union
+from typing import Any, List, Literal, Optional, Union
+
+
+@dataclass(frozen=True, slots=True)
+class ModelWindow:
+    """本次路由的容量声明。独立输入上限不再扣除输出，零值表示未知。"""
+
+    limit: int = 0
+    output: int = 0
+    source: Literal["input", "context", "unknown"] = "unknown"
 
 
 @dataclass(slots=True)

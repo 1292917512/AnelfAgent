@@ -9,7 +9,7 @@ read-before-write、正文冲突检查、弯引号容忍匹配、行尾往返。
 Model Experience（文件读取基线）:
 - 模型看到什么：显式读取始终返回正文；行窗口或长行的字符窗口给出继续位置，
   同一正文的已读范围累计，写入冲突或编码无法无损往返时返回处理提示，Shell 不建立读取基线。
-- token 影响：重读增加所请求窗口的正文量，避免存根导致的重复调用与 Shell 绕行；
+- token 影响：文件和 Shell 签名只说明操作边界与关键用法，重读增加所请求窗口的正文量，
   每次读取受行数、字节及字符预算约束，恢复提示仅增加数十 token。
 - 缓存影响：正文与状态提示仅进入工具结果尾部；工具说明加载后稳定，不逐轮改写前缀。
 
@@ -141,72 +141,32 @@ def _location_of(fp: str) -> str:
 # 工具长 prompt（经 description 参数完整进入 schema）
 # ------------------------------------------------------------------
 
-_READ_FILE_PROMPT = """读取文本文件内容，输出带行号（格式: 行号→内容）。
+_READ_FILE_PROMPT = """读取文本，行号前缀（如 12→）之后才是原文。媒体用对应工具（如 recognize_image）。
+offset/limit 默认按行；长行改按提示用 offset_unit="char" 续读，默认 4096 字符。
+修改前须分段读完同一版本，按回执 offset 继续；截断或落盘预览时减小 limit 读原件。
+已在上下文的正文可直接参考，显式重读仍返回正文。"""
 
-使用规则:
-- 行号前缀（如 "12→"）不是文件内容，edit_file 的 old_string/new_string 绝不可包含它。
-- 默认 offset/limit 按行计；超长行自动返回字符窗口，按提示用 offset_unit="char" 继续。字符窗口默认 4096 字符。
-- 按返回的 offset 继续读取；同一正文的分页会累计，全部读完后才允许修改已有文件。
-- 若结果管线再次截断或只返回落盘预览，减小 limit 继续读原文件；预览副本不建立原文件的完整基线。
-- 显式重读会返回正文；已有内容仍在上下文中时可直接参考，无需重复读取。
-- 读取图片/音频/视频等二进制文件请使用对应的媒体工具（recognize_image 等）。"""
+_WRITE_FILE_PROMPT = """整体写入，自动建目录。覆盖前须用 read_file 完整读取当前版本，Shell 读取无效。
+局部修改优先 edit_file。仅在明确要求时新建文档。"""
 
-_WRITE_FILE_PROMPT = """写入文件（整体覆盖）。目录不存在时自动创建。
+_EDIT_FILE_PROMPT = """精确替换，优先用于修改已有文件。先用 read_file 读完整个当前版本，文件变化后重读，Shell 不建立基线。
+old_string 须保留原始缩进。新旧文本均不带行号→。匹配不唯一时扩展上下文，全部替换用 replace_all=true。
+成功后无需重复读取。仅在明确要求时新建文件或在代码中添加 emoji。"""
 
-使用规则:
-- 覆盖已有文件前必须先用 read_file 完整读取当前内容，可分段读完；Shell 读取不算。
-- 修改已有文件请优先使用 edit_file — 它只发送差异部分，更省 token 且不易出错。
-- 除非明确要求，不要新建文档类文件（*.md/README）。"""
+_LIST_DIRECTORY_PROMPT = """列举已知目录并返回绝对路径。默认一层，recursive 递归跳过排除目录和符号链接。
+最多 200 项，truncated 时缩小 path；只知道名称用 search_files。"""
 
-_EDIT_FILE_PROMPT = """在文件中执行精确的字符串替换 — 修改已有文件的首选方式。
-
-使用规则:
-- 修改前须用 read_file 完整读取当前内容，可分段累计；Shell 读取或写入不会建立基线。
-- 文件被其他工具或程序修改后，须重新读取当前内容再编辑。
-- old_string 必须与文件内容精确匹配：保持 read_file 输出中行号前缀（→）之后的原始缩进（tab/空格）。
-- old_string 不唯一时会失败：提供包含更多上下文的更大字符串以唯一定位，
-  或设置 replace_all=True 替换所有出现处（适合重命名变量/函数）。
-- 优先编辑已有文件，除非明确要求否则不要新建文件。
-- 修改成功后无需再用 read_file 验证——失败会明确报错，重复读取浪费 token。
-- 除非用户要求，不要在代码中添加 emoji。"""
-
-_LIST_DIRECTORY_PROMPT = """列出已知目录的内容，返回可直接用于文件工具的绝对路径。
-不确定目录结构时先列举，再使用返回的路径；只知道名称时用 search_files。
-默认只列一层，支持 recursive 树形浏览；递归不展开搜索排除目录或符号链接。
-两种模式均最多返回 200 项，超出标记 truncated；请缩小 path 或用 search_files 搜索。"""
-
-_SEARCH_FILES_PROMPT = """按名称或内容搜索已知文件或目录；结果返回可直接使用的绝对路径。
-path 可以是目录或文件；目录递归搜索，文件只搜索自身，pattern 对文件名继续生效。
-仅知道名称时先搜索，不要拼接猜测的路径。例如 pattern="graph" 可找到嵌套的 memory/graph。
-truncated=true 表示结果不完整；timed_out=true 表示扫描预算耗尽，可缩小 path/pattern 后继续，空列表也可能尚未搜完。
-内容搜索的 coverage 表示当前过滤范围内的覆盖情况；有跳过或读取失败时，零匹配不能证明内容不存在。
-自动跳过噪声目录（node_modules/.git/__pycache__ 等，search_exclude_dirs 可配置）；内容模式额外跳过二进制与超大文件（>2MB）。"""
+_SEARCH_FILES_PROMPT = """按名称或内容找文件并返回绝对路径。目录递归；指定文件仅搜自身，仍受 pattern 过滤。
+仅知名称时先搜，如 pattern="graph" 可找到 memory/graph。truncated 或 timed_out 时缩小 path/pattern。
+按 coverage 核对跳过与失败，零匹配可能尚未搜完。排除目录由 search_exclude_dirs 配置，内容搜索另跳过二进制及 >2MB 文件。"""
 
 _FOREGROUND_TIMEOUT = 120
-_SHELL_PROMPT = f"""在本机 shell 执行命令。SSH 配置名供 ssh_exec 使用，本机命令不继承连接配置。
-ok 表示退出码符合预期，复合命令需核对各步输出和产物。非零退出不自动重试。
-
-工作目录:
-- 相对路径基于当前 Shell 目录，初始为工作区根目录（见系统提示 [运行环境]）；文件工具相对路径始终基于工作区根。
-- 路径来自用户明确提供的信息或工具返回；仅知道名称/旧路径时，先从已确认存在的目录用 list_directory/search_files 定位。
-- 路径不存在时先获取新的目录证据，不要继续猜相似路径。访问区外用绝对路径并遵守沙箱限制。
-
-执行环境:
-- 默认使用 {'cmd.exe（跨盘用 cd /d）' if os.name == 'nt' else '/bin/sh'}，shell 可选本机已安装的 {'cmd/powershell/pwsh' if os.name == 'nt' else 'sh/bash/zsh/pwsh'}。每条命令独立进程。
-- 前台 cd 跨调用保留，CMD 和 PowerShell 只在成功时更新。work_dir 可指定一次性起点（相对 workspace），不改变后续目录。
-- 保留环境变量、运行交互程序或继续输入时可用 shell_terminal。
-- 后台 cd 仅本次生效，沙箱下漂出工作区自动重置。回执 cwd 是本次启动目录，shell_cwd 是后续调用目录。
-- 输出超 30000 字符自动落盘，返回预览和文件路径（用 read_file 查看）。
-- 前台默认 {_FOREGROUND_TIMEOUT} 秒，超时返回部分输出，先核对已发生的操作。大目录统计等耗时命令优先 run_in_background=True，后台执行
-  不受强制超时——超过预期时长（默认 1800 秒）系统会提醒你并附最新进度，是否终止由你决定
-  （terminate_background_task）。
-
-工具偏好（不要用 shell 做这些事）: 搜索用 search_files，读取用 read_file，编辑用 edit_file，写入用 write_file；
-记忆便签（memory/*.md）读写一律用 notes 组工具（read_memory_file / list_memory_files 等），shell 访问会被直接拦截。
-
-注意事项:
-- 操作数据库（sqlite3 等）前先查表结构（.schema / PRAGMA table_info），禁止臆测表名和列名。
-- 路径含空格务必加引号。"""
+_SHELL_PROMPT = f"""本机命令，每次独立进程。远端连接用 ssh_exec，交互或保留环境用 shell_terminal。
+默认 {'cmd.exe（跨盘 cd /d），可选 cmd/powershell/pwsh' if os.name == 'nt' else '/bin/sh，可选 sh/bash/zsh/pwsh'}，以本机安装为准。
+cwd 为本次起点，shell_cwd 为下次目录。初始目录和文件工具基准均为工作区根。前台 cd 可延续（Windows 成功才更新），work_dir 和后台 cd 仅本次生效。沙箱越界重置。
+用已确认路径，区外用绝对路径，空格加引号。路径不明或不存在时用 list_directory/search_files 定位。读写用 read_file/edit_file/write_file；memory/*.md 仅用 notes 工具。操作数据库先查表结构。
+ok 仅表示退出码符合预期，复合命令核对各步及产物。非零不自动重试。前台默认 {_FOREGROUND_TIMEOUT} 秒，超时先核对部分输出和已发生的操作。
+耗时任务用 run_in_background=true，后台超时（默认 1800 秒）只提醒，自行决定是否 terminate_background_task。超长输出落盘后用 read_file 查看。"""
 
 
 # ------------------------------------------------------------------
@@ -293,9 +253,37 @@ def _add_line_numbers(content: str, start_line: int = 1) -> str:
 
 def _read_receipt(
     fp: str, content: str, start_char: int, end_char: int, numbered: str, output: str, encoding: str,
+    *, start_line: int, by_char: bool = False,
 ) -> str:
-    """把最终结果中完整保留的展示行映射到原文件字符范围。"""
+    """分页只保留已展示正文的前缀，续读和已读范围都对应原文件。"""
     scope = get_current_scope()
+    fragments: dict[str, int] = {}
+
+    def fit(visible: str, limit: int) -> str | None:
+        suffix = encoding_argument(encoding)
+        width = limit - len(f'\n（已自动截断，可用 offset_unit="char", offset={end_char + 1}{suffix} 继续读取）')
+        if width <= 0:
+            return None
+        end = visible.rfind("\n", 0, width + 1)
+        fragment = end < 0
+        page = visible[:width if fragment else end]
+        if not page or not numbered.startswith(page):
+            return None
+        lines = page.split("\n")
+        if not by_char and not fragment:
+            resume = f"offset={start_line + len(lines)}"
+        else:
+            length = sum(len(line.partition("→")[2]) + 1 for line in lines)
+            if fragment:
+                length -= 1
+                if length <= 0:
+                    return None
+                fragments[page] = start_char + length
+            cursor = min(end_char, start_char + length)
+            if cursor == len(content):
+                return page
+            resume = f'offset_unit="char", offset={cursor + 1}'
+        return f"{page}\n（已自动截断，可用 {resume}{suffix} 继续读取）"
 
     def on_presented(visible: str) -> None:
         if visible == output:
@@ -303,7 +291,7 @@ def _read_receipt(
             return
         visible_lines = set(visible.split("\n"))
         cursor = start_char
-        ranges: list[tuple[int, int]] = []
+        ranges = [(start_char, end) for page, end in fragments.items() if page in visible_lines]
         for line in numbered.split("\n"):
             end = min(end_char, cursor + len(line.split("→", 1)[1]) + 1)
             if line in visible_lines:
@@ -311,7 +299,7 @@ def _read_receipt(
             cursor = end
         file_state.record_read(fp, content, read_ranges=tuple(ranges), scope=scope, encoding=encoding)
 
-    return PresentedToolResult(output, on_presented)
+    return PresentedToolResult(output, on_presented, fitter=fit)
 
 
 def _read_character_window(fp: str, content: str, start: int, limit: int, encoding: str) -> str:
@@ -322,13 +310,16 @@ def _read_character_window(fp: str, content: str, start: int, limit: int, encodi
     size = min(limit or _READ_CHAR_WINDOW, _READ_MAX_TOKENS * 4)
     body = content[start:start + size].encode("utf-8")[:_READ_MAX_BYTES].decode("utf-8", errors="ignore")
     end = start + len(body)
-    numbered = _add_line_numbers(body, content.count("\n", 0, start) + 1)
+    start_line = content.count("\n", 0, start) + 1
+    numbered = _add_line_numbers(body, start_line)
     note = f"（字符窗口 {start + 1}-{end}，共 {len(content)} 字符；行号对应原文件，首尾行可能为片段"
     if end < len(content):
         note += (f'；继续 read_file(offset_unit="char", offset={end + 1}{encoding_argument(encoding)})'
                  '，limit 可按剩余字符数和输出预算调整')
     note += "）" if content else "；文件存在但内容为空）"
-    return _read_receipt(fp, content, start, end, numbered, numbered + "\n" + note, encoding)
+    return _read_receipt(
+        fp, content, start, end, numbered, numbered + "\n" + note, encoding, start_line=start_line, by_char=True,
+    )
 
 
 @tool(name="read_file", group="os", tags=["always", "media:file"], concurrency_safe=True, description=_READ_FILE_PROMPT)
@@ -441,7 +432,7 @@ def read_file(file_path: str, offset: int = 0, limit: int = 0, encoding: str = "
 
         output = numbered + ("\n" + " ".join(tail_notes) if tail_notes else "")
         end_char = min(len(content), start_char + len(body) + 1)
-        return _read_receipt(fp, content, start_char, end_char, numbered, output, encoding)
+        return _read_receipt(fp, content, start_char, end_char, numbered, output, encoding, start_line=start_line)
     except UnicodeDecodeError:
         size = os.path.getsize(fp)
         return json.dumps({

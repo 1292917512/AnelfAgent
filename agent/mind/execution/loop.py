@@ -206,6 +206,9 @@ async def _run_think_rounds(
         if await _handle_interrupt(ctx, state):
             return
 
+        if state.completion_reason == "failed":
+            await _finish_round(ctx, state)
+            return
         mind.set_phase(MindPhase.LLM_CALLING)
         # 流中早执行：只读调用在流继续生成时提前分发，工具轮按 id 回收
         early_runner = _EarlyToolRunner(

@@ -14,6 +14,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.context import audit as context_audit
+from agent.context.compressor import ContextCompressor
 from agent.context.message_schema import normalize_for_send
 from agent.llm import ChatResult, LLMCallAborted
 from agent.llm.llm_client import LLMClient
@@ -21,6 +22,7 @@ from agent.llm.model_router import Requirements
 from agent.llm.providers import ProviderError
 from agent.llm.request_observation import RequestObservation, observation_kwargs
 from agent.llm.route_history import failure_code
+from agent.llm.types import ModelWindow
 from agent.mind.model_route import ModelRequest, ModelRuntime, context_length, execution_client, runtime_router
 from core.event_bus import (
     EVENT_THINKING_LLM_DISPATCH,
@@ -99,18 +101,16 @@ class ModelInvoker:
         self._runtime = runtime
         self.session_params: dict[str, Any] = {}
 
+    def get_model_window(self) -> ModelWindow:
+        """每次取当前任务所用的真实路由，窗口和输出共用同一客户端。"""
+        client = execution_client(self._runtime)
+        return client.model_window if isinstance(client, LLMClient) else ModelWindow()
+
     def get_context_length(self) -> int:
-        """获取当前模型窗口：模型元数据优先，配置兜底，0 表示未知。"""
-        return context_length(execution_client(self._runtime))
+        return self.get_model_window().limit
 
     def get_max_output(self) -> int:
-        """获取当前输出预算：显式配置优先，模型元数据兜底，0 表示未知。"""
-        client = execution_client(self._runtime)
-        if not isinstance(client, LLMClient):
-            return 0
-        if client.config.max_tokens:
-            return client.config.max_tokens
-        return LLMClient.get_model_info(client.config.litellm_model or "").get("max_output_tokens") or 0
+        return self.get_model_window().output
 
     async def invoke(
             self,
@@ -459,6 +459,7 @@ class ModelInvoker:
                 # 消息实体维度），此处关闭管理器侧记账防双写
                 record_usage=False,
                 previous_failure=previous_failure,
+                estimate_input=ContextCompressor.estimate_request_tokens,
                 **observation_kwargs(request_observer),
             )
         else:

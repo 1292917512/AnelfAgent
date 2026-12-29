@@ -38,6 +38,56 @@ class TestBudgetComputation:
         assert budget.per_turn_chars == int(512_000 * 0.30)    # 153600
 
 
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("window", [0, 65536])
+def test_batch_budget_preserves_short_evidence_and_only_acknowledges_final_rows(first, window):
+    from agent.context.compressor import ContextCompressor
+    from core.tool_results import PresentedToolResult
+
+    pipeline = ToolResultPipeline(window)
+    large = "\n".join(f"{i}→第 {i} 行，原始文字与证据。" for i in range(1, 1450))
+    verdict = "1→本地结论只出现一次"
+    inputs = [large] * 6
+    inputs.insert(0 if first else 6, verdict)
+    shown: list[str] = []
+    messages: list[dict] = []
+    for i, raw in enumerate(inputs):
+        message = {"role": "tool", "tool_call_id": str(i)}
+        receipt = PresentedToolResult(raw, shown.append, fitter=lambda text, size: text[:size])
+        message["content"] = pipeline.process("sample", "{}", receipt, message=message)
+        messages.append(message)
+    pipeline.finish_batch()
+    assert not shown
+    assert sum(len(m["content"]) for m in messages) <= budget_for_context_window(window).per_turn_chars
+    measure = ContextCompressor.estimate_text_tokens
+    excess = sum(measure(m["content"]) for m in messages) - 3500
+    pipeline.fit_request(messages, excess, measure)
+    assert not shown and sum(measure(m["content"]) for m in messages) <= 3500
+    assert messages[0 if first else -1]["content"] == verdict
+    for i, message in enumerate(messages):
+        assert message["tool_call_id"] == str(i)
+        if inputs[i] != verdict:
+            assert message["content"] and inputs[i].startswith(message["content"])
+    pipeline.acknowledge(messages[:-1])
+    pipeline.acknowledge(messages)
+    assert shown == [m["content"] for m in messages[:-1]]
+
+
+def test_reflow_makes_room_for_followup_without_charging_recovery_twice():
+    from core.tool_results import PresentedToolResult
+
+    pipeline = ToolResultPipeline(65536)
+    message = {"role": "tool", "tool_call_id": "doc"}
+    output = PresentedToolResult("a" * 32_000, lambda _: None, fitter=lambda text, cap: text[:cap])
+    message["content"] = pipeline.process("read", "{}", output, message=message)
+    pipeline.finish_batch()
+    pipeline.fit_request([message], 2000, len)
+    capacity = len(message["content"])
+    assert 20_000 <= capacity <= 21_000
+    pipeline.fit_request([message], 3000, len, reserve_next=False)
+    assert len(message["content"]) == capacity - 3000
+
+
 class TestResolveLimit:
     def test_pinned_tool_unlimited(self) -> None:
         budget = budget_for_context_window(128_000)

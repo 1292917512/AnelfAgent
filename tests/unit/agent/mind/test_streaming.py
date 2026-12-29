@@ -60,8 +60,10 @@ def test_model_budgets_follow_live_model_and_configuration(monkeypatch, window_f
         return invoker.get_context_length(), output
 
     assert budgets() == (200, 20)
+    assert invoker.get_model_window().source == "input"
     runtime.llm = second
     assert budgets() == (300, 40)
+    assert invoker.get_model_window().source == "context"
     second.config.context_window, second.config.max_tokens = 500, 60
     assert budgets() == (500, 60)
     runtime.llm = first

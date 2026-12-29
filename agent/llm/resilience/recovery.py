@@ -24,12 +24,7 @@ def is_overflow_error(exc: BaseException) -> bool:
 def _candidate_context_window(client: Any) -> int:
     """取候选客户端的上下文窗口（tokens），未知返回 0。"""
     try:
-        from agent.llm.llm_client import LLMClient
-        info = LLMClient.get_model_info(client.config.litellm_model)
-        window = info.get("max_input_tokens") or info.get("max_tokens") or 0
-        if not window:
-            window = client.config.context_window or 0
-        return int(window)
+        return int(client.input_window)
     except Exception:
         return 0
 

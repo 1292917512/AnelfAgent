@@ -4,7 +4,7 @@
 1. 脱敏：API Key / Token / 密码等敏感信息自动遮盖（core.sanitizer）
 2. 威胁扫描与守卫检查：依据完整结果生成不可信警告和纠正指引
 3. 预算截断：按模型上下文窗口动态截断（agent.mind.result_budget）
-4. 整轮预算：本轮结果总量超限后进一步收紧
+4. 整轮预算：按整批实际大小分配，发送前再按当前输入余量核算
 5. 操作回执与指引：保留错误、在途任务编号和核验状态，追加安全/守卫提示
 
 模型可见：权限放行后的 sensitive_result 成功结果保留明文；展示回执只认可最终保留的正文。
@@ -17,6 +17,7 @@ Token 影响：所有格式共用单条与整轮预算，批量方法详情与�
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from agent.mind.result_budget import (
@@ -25,6 +26,7 @@ from agent.mind.result_budget import (
     ResultBudget,
     budget_for_context_window,
     resolve_result_limit,
+    share_budget,
 )
 from core.latebind import LateBinding
 from core.log import log
@@ -45,8 +47,6 @@ if TYPE_CHECKING:
 #: entities.filesystem.shell_state.persist_output 施绑；未施绑时退回截断）
 shell_persist_port: LateBinding[Callable[[str, str], str]] = LateBinding("mind.shell_persist")
 
-# 工具输出裁剪阈值（字符数）——静态兜底（无法获取模型窗口时使用）
-_TOOL_RESULT_MAX_CHARS = 8000
 _TOOL_RESULT_HEAD_RATIO = 0.75
 _TOOL_JSON_STR_MAX_CHARS = 1200
 _TOOL_JSON_LIST_MAX_ITEMS = 40
@@ -83,6 +83,44 @@ def _persist_oversized_result(tool_name: str, output: str, *, sensitive_result: 
     )
 
 
+@dataclass(slots=True)
+class _Presentation:
+    """保留本批回执与对应消息的关系。压缩掉的消息不能确认已读。"""
+
+    name: str
+    message: dict[str, Any]
+    body: str
+    warning: str
+    guidance: str
+    receipt: PresentedToolResult | None
+
+    def render(self, body: str) -> str:
+        return self.warning + body + self.guidance
+
+    def fit_tokens(self, limit: int, measure: Callable[[str], int]) -> None:
+        """按本段真实分词反馈收紧，始终从原展示正文重排，避免层层叠加截断提示。"""
+        previous = self.message["content"]
+        cost = measure(previous)
+        if cost <= limit or previous != self.render(self.body):
+            return
+        keep = max(0, limit - measure(self.warning) - measure(self.guidance))
+        original = self.body
+        width = len(original)
+        body_cost = max(1, measure(original))
+        for _ in range(4):
+            width = max(0, min(width - 1, width * keep // body_cost))
+            body = _fit_output(self.name, original, width, self.receipt)
+            candidate = self.render(body)
+            count = measure(candidate)
+            if count < cost:
+                self.body = body
+                self.message["content"] = candidate
+                cost = count
+            if cost <= limit or width == 0:
+                break
+            body_cost = max(1, count)
+
+
 class ToolResultPipeline:
     """工具结果加工管线（一次思维会话共享一个实例）。"""
 
@@ -92,14 +130,54 @@ class ToolResultPipeline:
             guardrail: Optional["GuardrailController"] = None,
     ) -> None:
         self._guardrail = guardrail
-        self._budget: Optional[ResultBudget] = (
-            budget_for_context_window(context_length) if context_length > 0 else None
-        )
+        self._budget = budget_for_context_window(context_length)
         self._turn_used_chars = 0
+        self._pending: list[_Presentation] = []
 
     def begin_turn(self) -> None:
-        """开始新一轮工具调用（重置整轮预算计数）。"""
+        """开始新一批。尚未实际呈现的旧结果不能触发回执。"""
         self._turn_used_chars = 0
+        self._pending.clear()
+
+    def finish_batch(self) -> None:
+        """先留足短结果和交互确认，再把剩余字符预算分配给长结果。"""
+        candidates = [p for p in self._pending if p.name not in PINNED_TOOLS]
+        sizes = [len(p.body) for p in candidates]
+        available = self._budget.per_turn_chars - self._turn_used_chars + sum(sizes)
+        for item, size, cap in zip(candidates, sizes, share_budget(sizes, available), strict=True):
+            if cap < size and item.message["content"] == item.render(item.body):
+                item.body = _fit_output(item.name, item.body, cap, item.receipt)
+                item.message["content"] = item.render(item.body)
+
+    def fit_request(
+        self, messages: list[dict], excess: int, measure: Callable[[str], int], *, reserve_next: bool = True,
+    ) -> None:
+        """只调整尚未交付的正文。端点拒绝后的缩减不再重复预留下一页。"""
+        if excess <= 0 or not self._pending:
+            return
+        visible = {id(m) for m in messages}
+        candidates = [p for p in self._pending if id(p.message) in visible
+                      and p.name not in PINNED_TOOLS and p.name != "list_entity_methods"]
+        costs = [measure(p.message["content"]) for p in candidates]
+        # 最小回执不能被裁成空串，连最小回执都放不下时由整包核验处理。
+        available = sum(costs) - excess
+        if reserve_next:
+            available = self._budget.remaining_for_batch(available)
+        available = max(sum(min(cost, 80) for cost in costs), available)
+        for item, cap in zip(candidates, share_budget(costs, available), strict=True):
+            item.fit_tokens(cap, measure)
+
+    def acknowledge(self, messages: list[dict]) -> None:
+        """模型请求成功后只确认实际进入该请求的分段。"""
+        if self._pending:
+            visible = {id(m) for m in messages}
+            for item in self._pending:
+                if item.receipt is not None and id(item.message) in visible:
+                    try:
+                        item.receipt.acknowledge(item.message["content"])
+                    except Exception as exc:
+                        log(f"工具 {item.name} 展示回执登记失败: {type(exc).__name__}", "WARNING", tag="思维")
+            self._pending.clear()
 
     def process(
             self,
@@ -107,6 +185,7 @@ class ToolResultPipeline:
             arguments: str,
             output: str,
             *,
+            message: dict[str, Any] | None = None,
             skip_guardrail: bool = False,
             sensitive_result: bool = False,
     ) -> str:
@@ -127,13 +206,16 @@ class ToolResultPipeline:
             if decision.should_warn:
                 guidance = append_guardrail_guidance("", decision)
 
-        final = self._truncate(tool_name, output, sensitive_result=sensitive_result)
-        final = self._enforce_turn_budget(tool_name, final, len(output), sensitive_result=sensitive_result)
-        if final != output:
-            final = _receipt_summary(output, final) or final
-        final = warning + final + guidance
-        if isinstance(source_output, PresentedToolResult):
-            source_output.acknowledge(final)
+        limit = resolve_result_limit(tool_name, self._budget)
+        if message is None and limit:
+            limit = max(0, min(limit, self._budget.per_turn_chars - self._turn_used_chars))
+        receipt = source_output if isinstance(source_output, PresentedToolResult) else None
+        body = _prepare_output(tool_name, output, limit, receipt, sensitive_result=sensitive_result)
+        final = warning + body + guidance
+        if message is not None:
+            self._pending.append(_Presentation(tool_name, message, body, warning, guidance, receipt))
+        elif receipt is not None:
+            receipt.acknowledge(final)
         self._turn_used_chars += len(final)
 
         if len(final) < len(output):
@@ -197,89 +279,48 @@ class ToolResultPipeline:
             log("_threat_warning 异常已忽略", "DEBUG")
         return ""
 
-    # ------------------------------------------------------------------
-    # 4. 预算截断
-    # ------------------------------------------------------------------
 
-    def _truncate(self, tool_name: str, output: str, *, sensitive_result: bool = False) -> str:
-        """支持续读的结构化结果按最终预算选择完整条目，其他超长结果优先落盘。
-
-        超过持久化阈值的结果完整写盘，
-        模型只收到预览 + 路径（可用 read_file offset/limit 查看全文），
-        避免破坏性截断导致信息彻底丢失。
-        """
-        if not output:
-            return output
-
-        limit = resolve_result_limit(tool_name, self._budget) if self._budget is not None else _TOOL_RESULT_MAX_CHARS
+def _prepare_output(
+    tool_name: str, output: str, limit: int, receipt: PresentedToolResult | None, *, sensitive_result: bool,
+) -> str:
+    """一次性处理超大输出。结构化列表和敏感结果不落盘。"""
+    if len(output) > _PERSIST_THRESHOLD_CHARS:
         if fitter := RESULT_FITTERS.get(tool_name):
-            available = min(limit, _PERSIST_THRESHOLD_CHARS)
-            if self._budget is not None:
-                available = min(available, self._budget.per_turn_chars - self._turn_used_chars)
-            if len(output) > available:
-                fitted = fitter(output, available)
-                if fitted is not None:
-                    return fitted
-
+            if fitted := fitter(output, min(limit, _PERSIST_THRESHOLD_CHARS)):
+                return fitted
         persisted = _persist_oversized_result(tool_name, output, sensitive_result=sensitive_result)
         if persisted is not None:
-            output = persisted
-
-        if limit == 0 or len(output) <= limit:
-            return output
-
-        # 对 JSON 输出做结构化裁剪，保持可解析性与关键信号。
-        json_trimmed = _truncate_json_output(tool_name, output, limit)
-        if json_trimmed is not None:
-            return json_trimmed
-
-        head_len = max(1, int(limit * _TOOL_RESULT_HEAD_RATIO))
-        tail_len = max(1, limit - head_len)
-        kept_len = head_len + tail_len
-        head, tail = output[:head_len], output[-tail_len:]
-
-        return (
-            "[系统提示] 工具返回内容过长，已自动截断以避免上下文溢出。\n"
-            f"{tag_label('tool', tool_name)}{tag_label('truncated', 'true')} 原始长度={len(output)} 字符（{output.count(chr(10)) + 1} 行），"
-            f"保留长度={kept_len} 字符（头 {head.count(chr(10)) + 1} 行 + 尾 {tail.count(chr(10)) + 1} 行）。\n"
-            "----- head -----\n"
-            f"{head}\n"
-            f"----- tail（中间省略 {len(output) - kept_len} 字符）-----\n"
-            f"{tail}"
-        )
-
-    # ------------------------------------------------------------------
-    # 5. 整轮预算
-    # ------------------------------------------------------------------
-
-    def _enforce_turn_budget(
-        self, tool_name: str, output: str, original_len: int, *, sensitive_result: bool = False,
-    ) -> str:
-        """本轮工具结果总量超预算时，对后续结果进一步收紧。"""
-        if self._budget is None or tool_name in PINNED_TOOLS:
-            return output
-        remaining = self._budget.per_turn_chars - self._turn_used_chars
-        if remaining <= 0:
-            return (
-                f"[系统提示] 本轮工具结果总量已超预算，该结果被省略。"
-                f"{tag_label('tool', tool_name)}{tag_label('truncated', 'true')} 原始长度={original_len} 字符。"
-            )
-        if len(output) > remaining:
-            saved_budget = self._budget
-            self._budget = ResultBudget(
-                per_result_chars=max(2000, remaining),
-                per_turn_chars=saved_budget.per_turn_chars,
-            )
-            try:
-                return self._truncate(tool_name, output, sensitive_result=sensitive_result)
-            finally:
-                self._budget = saved_budget
+            output = _receipt_summary(output, persisted) or persisted
+    if tool_name in PINNED_TOOLS or len(output) <= limit:
         return output
+    return _fit_output(tool_name, output, limit, receipt)
 
 
-# ----------------------------------------------------------------------
-# 截断辅助（JSON 结构化裁剪）
-# ----------------------------------------------------------------------
+def _fit_output(name: str, output: str, limit: int, receipt: PresentedToolResult | None) -> str:
+    """单条、批量与发送前共用同一裁剪规则，最小回执仍需保留错误和任务状态。"""
+    trimmed: str | None
+    if output.startswith("<persisted-output>\n") and "</persisted-output>" in output:
+        header = output.split("\n", 2)[1][:1024]
+        return f"<persisted-output>\n{header}\n</persisted-output>\n可用 read_file 分段读取。"
+    fitter = receipt.fitter if receipt is not None and receipt.fitter else RESULT_FITTERS.get(name)
+    if fitter:
+        try:
+            if fitted := fitter(output, limit):
+                return fitted
+        except Exception as exc:
+            log(f"工具 {name} 结果排版失败: {type(exc).__name__}", "DEBUG", tag="思维")
+    if limit < 96:
+        trimmed = f"[已截断] {name} 原长 {len(output)} 字符，可分段回读。"
+    else:
+        trimmed = _truncate_json_output(name, output, limit)
+        if trimmed is None:
+            label = f"{tag_label('tool', name)}{tag_label('truncated', 'true')}"
+            notice = f"[系统提示] 工具返回内容过长，已自动截断。{label} 原始长度={len(output)} 字符。\n"
+            middle = "\n----- 中间省略 -----\n"
+            width = max(2, limit - len(notice) - len(middle))
+            head = int(width * _TOOL_RESULT_HEAD_RATIO)
+            trimmed = notice + output[:head] + middle + output[-(width - head):]
+    return _receipt_summary(output, trimmed) or trimmed
 
 
 _TASK_FIELDS = (
@@ -502,8 +543,6 @@ def truncate_tool_output(
         budget: Optional[ResultBudget] = None,
 ) -> str:
     """独立截断入口（无管线上下文时使用，如测试与外部调用方）。"""
-    pipeline = ToolResultPipeline.__new__(ToolResultPipeline)
-    pipeline._guardrail = None
-    pipeline._budget = budget
-    pipeline._turn_used_chars = 0
-    return pipeline._truncate(tool_name, output)
+    limit = resolve_result_limit(tool_name, budget or budget_for_context_window(0))
+    receipt = output if isinstance(output, PresentedToolResult) else None
+    return _prepare_output(tool_name, output, limit, receipt, sensitive_result=False)

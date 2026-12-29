@@ -32,7 +32,7 @@ from agent.delegation.profile import (
     valid_sub_agent_name,
 )
 from agent.llm.changes import models_changed
-from agent.llm.chat_dispatch import ChatDispatcher
+from agent.llm.chat_dispatch import ChatDispatcher, InputEstimator
 from agent.llm.config import DEFAULT_BASE_URLS, ModelRevisionConflict, ProviderConfig
 from agent.llm.fallback import fallback_enabled
 from agent.llm.llm_client import (
@@ -41,7 +41,7 @@ from agent.llm.llm_client import (
     LLMClientConfig,
     ModelType,
 )
-from agent.llm.model_info import CustomModelCatalog
+from agent.llm.model_info import CustomModelCatalog, resolve_model_window
 from agent.llm.model_router import Availability, ModelRouter, Requirements, availability
 from agent.llm.providers import DRIVERS, get_driver
 from agent.llm.providers.catalog import EXPORTABLE_TYPES
@@ -724,6 +724,7 @@ class LLMManager(BaseEntity):
         model_type: ModelType = ModelType.CHAT,
         allow_fallback: bool = True,
         previous_failure: tuple[LLMClient, Exception] | None = None,
+        estimate_input: InputEstimator | None = None,
         request_observer: RequestObservation | None = None,
     ) -> ChatResult:
         """带重试和模型回退的统一聊天调用。
@@ -745,7 +746,7 @@ class LLMManager(BaseEntity):
 
         previous_failure 接续调用方已发生的失败：不可重试的客户端不重复请求，
         直接沿用本层候选回退与原始异常传播；瞬态失败仍可恢复。仅作用于本次调用，
-        不修改默认模型或下一次调用的优先级。
+        不修改默认模型或下一次调用的优先级。调用方可提供 estimate_input，按候选实际消息跳过容量不足的回退。
 
         Model Experience:
         - 模型看到什么：无 prompt 层变化，仅调用通道（流式）差异。
@@ -760,7 +761,7 @@ class LLMManager(BaseEntity):
                 messages, trace=trace, route_key=key, options=options, tools=tools, tool_choice=tool_choice,
                 client=client, max_retries=max_retries, timeout=timeout, purpose=purpose, stream=stream,
                 record_usage=record_usage, model_type=model_type, allow_fallback=allow_fallback,
-                previous_failure=previous_failure, request_observer=request_observer,
+                previous_failure=previous_failure, request_observer=request_observer, estimate_input=estimate_input,
             )
         except (Exception, asyncio.CancelledError) as exc:
             if outer is None:
@@ -1489,10 +1490,7 @@ class LLMManager(BaseEntity):
             return {
                 "input_cost": round(input_cost * 1e6, 2) if input_cost else None,
                 "output_cost": round(output_cost * 1e6, 2) if output_cost else None,
-                "context_window": (
-                    client.config.context_window
-                    or info.get("max_input_tokens")
-                ),
+                "context_window": resolve_model_window(client.config, info).limit or None,
             }
         except Exception:
             return {"input_cost": None, "output_cost": None, "context_window": None}

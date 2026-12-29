@@ -168,7 +168,10 @@ async def test_compression_abort_drains_work_and_preserves_lock_ownership(monkey
     if waiting_for_lock:
         await lock.acquire()
     mind = FakeMind()
-    mind.compressor = SimpleNamespace(microcompact=lambda chain: 0, should_compress=lambda *a, **kw: True, scope_lock=lambda scope: lock)
+    mind.compressor = SimpleNamespace(
+        microcompact=lambda chain: 0, should_compress=lambda *a, **kw: True,
+        scope_lock=lambda scope: lock, can_compact_history=lambda *a: True,
+    )
     ctx = SimpleNamespace(mind=mind, anything=None, mode=ThinkMode.REFLECT, current_scope="reflect:test", execution_steps=[],
                           base_messages=[], tool_chain=[], active_tools=[], abort_event=abort)
     state = SimpleNamespace(last_input_tokens=100, iteration=0)

@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional
 import litellm
 
 from agent.llm.config import LLMClientConfig, ModelType
+from agent.llm.types import ModelWindow
 from core.log import debug
 
 
@@ -122,6 +123,17 @@ def get_model_info(model: str) -> Dict[str, Any]:
         return {}
 
 
+def resolve_model_window(cfg: LLMClientConfig, info: dict[str, Any]) -> ModelWindow:
+    """内置目录的独立输入上限优先。自定义模型的同名路由不共享输入、输出声明。"""
+    custom = (get_model_cost(cfg.litellm_model) or {}).get("_anelf_custom")
+    output = cfg.max_tokens or (0 if custom else int(info.get("max_output_tokens") or 0))
+    if not custom and (limit := info.get("max_input_tokens")):
+        return ModelWindow(int(limit), output, "input")
+    if cfg.context_window:
+        return ModelWindow(cfg.context_window, output, "context")
+    return ModelWindow(output=output)
+
+
 def _custom_entry(cfg: LLMClientConfig, *, reasoning: bool) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "input_cost_per_token": 0,
@@ -130,6 +142,7 @@ def _custom_entry(cfg: LLMClientConfig, *, reasoning: bool) -> dict[str, Any]:
         "cache_read_input_token_cost": 0,
         "litellm_provider": cfg.litellm_model.partition("/")[0],
         "mode": cfg.model_types[0] if cfg.model_types else "chat",
+        "_anelf_custom": True,
         "supports_function_calling": cfg.supports_tools,
         "supports_vision": cfg.supports_vision,
         "supports_reasoning": reasoning,
@@ -138,7 +151,6 @@ def _custom_entry(cfg: LLMClientConfig, *, reasoning: bool) -> dict[str, Any]:
         entry["max_tokens"] = cfg.context_window
         entry["max_input_tokens"] = cfg.context_window
     if cfg.max_tokens:
-        entry.setdefault("max_tokens", cfg.max_tokens)
         entry["max_output_tokens"] = cfg.max_tokens
     return entry
 

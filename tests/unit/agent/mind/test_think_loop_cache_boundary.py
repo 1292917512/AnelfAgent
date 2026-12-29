@@ -17,7 +17,7 @@ from agent.context.compressor import CompressionConfig, ContextCompressor
 from agent.context.message_schema import normalize_for_send
 from agent.context.providers import collect_provider_messages
 from agent.llm.prompt_cache import count_breakpoints, decorate_messages
-from agent.llm.types import UsageInfo
+from agent.llm.types import ModelWindow, UsageInfo
 from agent.mind.execution.state import ThinkMode
 from agent.operation_results import OperationReview, completion_review
 from core.context_provider import ContextProviderRegistry, ProviderMeta
@@ -73,7 +73,7 @@ async def test_execution_review_survives_real_compression(submission, confirmed,
                                             "task_id": confirmed, "task_success": True, "completion_ready": True}),
     })
     mind.compressor = ContextCompressor(
-        SimpleNamespace(get_context_length=lambda: 100_000, get_max_output=lambda: 0),
+        SimpleNamespace(get_model_window=lambda: ModelWindow(100_000, 0, "context")),
         CompressionConfig(enabled=True, prefix_reuse=False, prepare_ahead=False,
                           min_compressible=4, protect_first_n=1, protect_last_n=2),
     )
@@ -93,7 +93,7 @@ class TestThinkLoopChainBreakpoint:
         prefix = deepcopy(chain)
         mind = _loop_mind()
         mind.compressor = ContextCompressor(
-            SimpleNamespace(get_context_length=lambda: 200_000, get_max_output=lambda: 0),
+            SimpleNamespace(get_model_window=lambda: ModelWindow(200_000, 0, "context")),
             CompressionConfig(enabled=enabled),
         )
         await run_think_loop(mind, chain=chain, base_messages=_base())
@@ -110,7 +110,7 @@ class TestThinkLoopChainBreakpoint:
         first.usage = UsageInfo(prompt_tokens=input_tokens, cache_read_input_tokens=70_000)
         mind = FakeMind(rounds=[first, tool_result("", ["end_reply"], '{"silent": true}')])
         mind.compressor = ContextCompressor(
-            SimpleNamespace(get_context_length=lambda: 100_000, get_max_output=lambda: 0),
+            SimpleNamespace(get_model_window=lambda: ModelWindow(100_000, 0, "context")),
             CompressionConfig(enabled=enabled),
         )
         summarize = AsyncMock(return_value=(_base(), []))
@@ -131,7 +131,7 @@ class TestThinkLoopChainBreakpoint:
 
         mind = FakeMind(rounds=[tool_result("", ["end_reply"], '{"silent": true}')])
         mind.compressor = ContextCompressor(
-            SimpleNamespace(get_context_length=lambda: 30_000, get_max_output=lambda: 0), CompressionConfig(),
+            SimpleNamespace(get_model_window=lambda: ModelWindow(30_000, 0, "context")), CompressionConfig(),
         )
         incoming = "更正 " * 24_000 + "先别执行"
         async def merge(ctx, state) -> bool:
@@ -177,7 +177,7 @@ class TestThinkLoopChainBreakpoint:
 
         mind = FakeMind()
         mind.compressor = ContextCompressor(
-            SimpleNamespace(get_context_length=lambda: 100_000, get_max_output=lambda: 0), CompressionConfig(),
+            SimpleNamespace(get_model_window=lambda: ModelWindow(100_000, 0, "context")), CompressionConfig(),
         )
         mind.model_invoker.summarize_text = AsyncMock(return_value="已读文件")
         ctx = SimpleNamespace(mind=mind, mode=ThinkMode.REPLY, current_scope="test", base_messages=_base(),

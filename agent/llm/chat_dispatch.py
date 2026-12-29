@@ -23,6 +23,9 @@ if TYPE_CHECKING:
     from agent.llm.llm_manager import LLMManager
 
 
+InputEstimator = Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], int]
+
+
 class ChatDispatcher:
     def __init__(
         self, manager: LLMManager, fallback: Callable[[ModelType], bool],
@@ -51,6 +54,7 @@ class ChatDispatcher:
         model_type: ModelType = ModelType.CHAT,
         allow_fallback: bool = True,
         previous_failure: tuple[LLMClient, Exception] | None = None,
+        estimate_input: InputEstimator | None = None,
         request_observer: RequestObservation | None = None,
     ) -> ChatResult:
         manager = self.manager
@@ -83,6 +87,13 @@ class ChatDispatcher:
             # 非 Anthropic 候选必须收到剥离副本（原列表与调用方共享，禁止原地改）
             candidate_messages = manager._messages_for_candidate(candidate, messages)
             if index:
+                if estimate_input is not None and isinstance(candidate, LLMClient):
+                    limit = candidate.input_window
+                    if limit > 0 and estimate_input(candidate_messages, tools) > limit:
+                        trace.attempt(candidate, manager.router.policy)
+                        trace.step("window")
+                        index += 1
+                        continue
                 self.info(
                     f"{label} 尝试回退至 {candidate.config.model}",
                     tag="模型",
