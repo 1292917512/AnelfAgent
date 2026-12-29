@@ -15,7 +15,7 @@ from core.sanitizer import sanitize_for_context, truncate_middle
 from core.tags import strip_functional_tags, strip_message_meta_tags
 from core.text_passage import TextPassage, matching_span, passage_around
 
-from .store.identifiers import literal_tokens, symbol_names
+from .store.identifiers import SymbolQuery, literal_tokens
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +24,7 @@ class PassageQuery:
 
     pattern: re.Pattern[str] | None
     identifiers: frozenset[str] = frozenset()
+    symbols: SymbolQuery = SymbolQuery(frozenset(), frozenset())
 
     @classmethod
     def from_text(cls, text: str) -> PassageQuery:
@@ -43,7 +44,7 @@ class PassageQuery:
     def from_terms(cls, focus: str, words: Iterable[str]) -> PassageQuery:
         """复用检索阶段的分词，同时识别完整编号与代码名称。"""
         anchors = {match[0].casefold() for match in literal_tokens(focus)}
-        anchors.update(name.casefold() for name in symbol_names(focus))
+        symbols = SymbolQuery.from_text(focus)
         ascii_words: list[str] = []
         patterns: list[str] = []
         for word in sorted(words, key=lambda word: (-len(word), word)):
@@ -54,24 +55,30 @@ class PassageQuery:
             patterns.append(rf"(?a:(?<![a-z0-9])(?:{alternatives})(?![a-z0-9]))")
         return cls(
             re.compile("|".join(patterns), re.IGNORECASE) if patterns else None,
-            frozenset(anchors),
+            frozenset(anchors) | symbols.explicit, symbols,
         )
 
     def evidence_span(self, text: str, *, limit: int) -> tuple[int, int] | None:
         """先定位完整编号和日期，再按查询词覆盖选取上下文。"""
         return self.anchor_span(text, limit=limit) or matching_span(self._matches(text), max_chars=limit)
 
+    def _anchors(self, text: str) -> frozenset[str]:
+        if self.symbols.candidates == self.symbols.explicit:
+            return self.identifiers
+        return self.identifiers | self.symbols.confirmed(text)
+
     def anchor_span(self, text: str, *, limit: int) -> tuple[int, int] | None:
         """只在完整对象出现时固定摘录位置，留给更短的输出预算复用。"""
-        if not self.identifiers:
+        identifiers = self._anchors(text)
+        if not identifiers:
             return None
-        matches = literal_tokens(text, wanted=self.identifiers)
+        matches = literal_tokens(text, wanted=identifiers)
         if not (first := next(matches, None)):
             return None
         if not (second := next(matches, None)):
             return first.span()
         terms = self._evidence_terms(text, chain((first, second), matches), limit)
-        return matching_span(terms, max_chars=limit, preferred=self.identifiers)
+        return matching_span(terms, max_chars=limit, preferred=identifiers)
 
     def _evidence_terms(
         self, text: str, anchors: Iterator[re.Match[str]], limit: int,
@@ -108,5 +115,5 @@ class PassageQuery:
 
     def priority(self, text: str) -> tuple[int, int]:
         """小节先比较完整对象覆盖，再比较普通词覆盖。"""
-        hits = literal_tokens(text, wanted=self.identifiers)
+        hits = literal_tokens(text, wanted=self._anchors(text))
         return len({m[0].casefold() for m in hits}), self.score(text)

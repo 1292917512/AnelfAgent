@@ -54,25 +54,44 @@ def symbol_matches(text: str, names: frozenset[str]) -> Iterator[re.Match[str]]:
                 yield match
 
 
-def symbol_targets(query: str, focus: str) -> frozenset[str]:
-    """只保留本路检索和当前问题共同指向的完整名称。"""
-    names = frozenset(name.casefold() for name in symbol_names(focus or query))
-    if names and focus and query != focus:
-        names = frozenset(hit[0].casefold() for hit in symbol_matches(query, names))
-    return names
+class SymbolQuery(NamedTuple):
+    """显式名称直接按完整词核对，大小写丢失的词必须由原文中的代码拼写佐证。"""
+
+    explicit: frozenset[str]
+    candidates: frozenset[str]
+
+    @classmethod
+    def from_text(cls, query: str, focus: str = "") -> SymbolQuery:
+        explicit, candidates = set(), set()
+        for token in _SYMBOL.findall(focus or query):
+            if _WORD_BREAK.search(token):
+                explicit.add(token.casefold())
+            elif len(token) >= 5 and token.isalpha():
+                candidates.add(token.casefold())
+        names = frozenset(explicit | candidates)
+        if names and focus and query != focus:
+            names = frozenset(hit[0].casefold() for hit in symbol_matches(query, names))
+        return cls(names.intersection(explicit), names)
+
+    def is_symbol(self, word: str) -> bool:
+        return word.casefold() in self.explicit or _WORD_BREAK.search(word) is not None
+
+    def confirmed(self, text: str, needed: frozenset[str] | None = None) -> frozenset[str]:
+        """只认独立词。普通英文单词即使与问题重合，也不作为代码名称。"""
+        return frozenset(
+            hit[0].casefold() for hit in symbol_matches(text, self.candidates if needed is None else needed)
+            if self.is_symbol(hit[0])
+        )
 
 
 def symbol_coverage(query: str, focus: str, contents: Iterable[str]) -> dict[str, float]:
-    """仅当候选确有完整词时参与校准。"""
-    names = symbol_targets(query, focus)
-    if not names:
+    """只按明确或有原文佐证的名称计算覆盖率。"""
+    targets = SymbolQuery.from_text(query, focus)
+    if not targets.candidates:
         return {}
-    matches = {}
-    for body in contents:
-        found = {hit[0].casefold() for hit in symbol_matches(body, names)}
-        if found:
-            matches[body] = len(found) / len(names)
-    return matches
+    hits = {body: found for body in contents if (found := targets.confirmed(body))}
+    names = targets.explicit.union(*hits.values())
+    return {body: len(found) / len(names) for body, found in hits.items()}
 
 
 def literal_tokens(text: str, *, wanted: frozenset[str] | None = None) -> Iterator[re.Match[str]]:

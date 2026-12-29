@@ -308,6 +308,18 @@ async def test_exact_symbol_is_soft_evidence_with_word_boundaries(store: MemoryS
     assert await store.search_unified("不存在的 MissingCatalog 是否还有配置？")
 
 
+def test_lowercase_words_require_a_complete_code_name_in_the_actual_evidence() -> None:
+    from agent.memory.store.identifiers import symbol_coverage
+
+    question = "How do I troubleshoot flowmachine in this project?"
+    snippets = ["Project troubleshooting", "FlowMachineBackup", "x_flowmachine", "flowmachine", "FlowMachine"]
+    assert symbol_coverage(question, question, snippets) == {"FlowMachine": 1.0}
+    assert not symbol_coverage(question, "other topic", snippets)
+    assert not symbol_coverage("project", "", snippets)
+    assert not symbol_coverage("about the process", "", ["Process about this project"])
+    assert symbol_coverage("FlowMachine", "", ["flowmachine"]) == {"flowmachine": 1.0}
+
+
 async def test_symbol_does_not_override_stronger_semantics_or_unrelated_focus(store: MemoryStore) -> None:
     from agent.memory.store.ranking import AutoRecall, Relevance
 

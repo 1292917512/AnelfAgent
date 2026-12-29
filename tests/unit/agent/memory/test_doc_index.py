@@ -239,24 +239,27 @@ async def test_file_retrieval_preserves_tail_evidence_and_lines(store, mode) -> 
 
 
 @pytest.mark.parametrize("fts", [True, False])
-async def test_symbol_at_file_tail_survives_both_excerpt_budgets(store: MemoryStore, fts: bool) -> None:
+@pytest.mark.parametrize(("query", "symbol"), [("scope_id", "scope_id"), ("flowmachine", "FlowMachine")])
+async def test_symbol_at_file_tail_survives_both_excerpt_budgets(
+    store: MemoryStore, fts: bool, query: str, symbol: str,
+) -> None:
     from unittest.mock import patch
 
     from agent.memory.store import tokenizer
 
-    text = "请帮我确认在项目里具体有什么用。" + "普通说明" * 108 + "用 scope_id 标明来源。"
+    text = "请帮我确认在项目里具体有什么用。" + "普通说明" * 108 + f"用 {symbol} 标明来源。"
     await store.upsert_chunks([{
         "id": "tail", "path": "uploads/guide.md", "start_line": 2, "end_line": 2,
         "hash": "tail", "text": text, "embedding": pack_embedding([1.0, 0.0]), "updated_ns": time.time_ns(),
     }])
     store._conn.chunks_fts_available = fts
     with patch.object(tokenizer, "tokenize_for_query", wraps=tokenizer.tokenize_for_query) as tokenize:
-        result, = await store.search_unified("请帮我确认 scope_id 在项目里具体有什么用？", [1.0, 0.0])
+        result, = await store.search_unified(f"请帮我确认 {query} 在项目里具体有什么用？", [1.0, 0.0])
         assert tokenize.call_count == 1
     assert result.start_line == result.end_line == 2
     assert result.snippet == text
     for budget in (300, 100):
-        assert "scope_id" in result.display_text(budget) and len(result.display_text(budget)) <= budget
+        assert symbol in result.display_text(budget) and len(result.display_text(budget)) <= budget
 
 
 async def test_full_text_supplement_keeps_limits_and_directory_filters(store: MemoryStore) -> None:
@@ -271,17 +274,20 @@ async def test_full_text_supplement_keeps_limits_and_directory_filters(store: Me
     statements: list[str] = []
     await db.set_trace_callback(statements.append)
     try:
-        for target, present in (("ReplyPolicy", True), ("PrivateNoticeKey", False)):
+        for target, present in (("ReplyPolicy", True), ("replypolicy", True),
+                                ("PrivateNoticeKey", False), ("privatenoticekey", False)):
             statements.clear()
             results = await store._files.search_chunks_fts(
                 f"{generic} {target}", limit=3, exclude_note_dirs=("uploads/hidden",),
             )
             assert len(results) == 3
-            assert any(target in item["snippet"] for item in results) is present
+            assert any(target.casefold() in item["snippet"].casefold() for item in results) is present
             assert sum("WHERE chunks_fts MATCH" in sql for sql in statements) == 2
-        statements.clear()
-        assert await store.search_chunks_fts("ReplyPolicy", limit=1)
-        assert sum("WHERE chunks_fts MATCH" in sql for sql in statements) == 1
+        for query, size in (("ReplyPolicy", 1), ("Explain unavailable documentation for ReplyPolicy", 2)):
+            statements.clear()
+            rows = await store.search_chunks_fts(query, limit=size)
+            assert len(rows) == size and any("ReplyPolicy" in item["snippet"] for item in rows)
+            assert sum("WHERE chunks_fts MATCH" in sql for sql in statements) == 1
     finally:
         await db.set_trace_callback(None)
 

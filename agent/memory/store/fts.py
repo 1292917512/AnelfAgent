@@ -15,7 +15,7 @@ from typing import Any
 import aiosqlite
 
 from ..passages import PassageQuery
-from .identifiers import literal_phrases, symbol_matches, symbol_names, symbol_targets
+from .identifiers import SymbolQuery, literal_phrases, symbol_matches, symbol_names
 
 
 def _match(tokens: Iterable[str]) -> str:
@@ -48,8 +48,8 @@ class LexicalQuery:
         return PassageQuery.from_terms(self.raw, self.terms)
 
     @cached_property
-    def targets(self) -> frozenset[str]:
-        return symbol_targets(self.raw, self.primary)
+    def targets(self) -> SymbolQuery:
+        return SymbolQuery.from_text(self.raw, self.primary)
 
     async def rows(
         self, db: aiosqlite.Connection, sql: str, params: Sequence[Any], limit: int, *, column: str,
@@ -58,26 +58,26 @@ class LexicalQuery:
         if not self.match or limit <= 0:
             return []
         rows = list(await db.execute_fetchall(sql, (self.match, *params, limit)))
-        if len(rows) < limit or not self.targets:
+        if len(rows) < limit or not self.targets.candidates:
             return rows
 
-        missing = self.targets
+        # 已写明名称时，补查只服务于这些名称，不为问句里没匹配的普通词额外查库。
+        missing = self.targets.explicit or self.targets.candidates
         replaceable: list[int] = []
         for index, row in enumerate(rows):
-            found = {hit[0].casefold() for hit in symbol_matches(row[column], missing)}
-            if not found:
+            words = {hit[0] for hit in symbol_matches(row[column], missing)}
+            if not any(self.targets.is_symbol(word) for word in words):
                 replaceable.append(index)
-                continue
-            missing = missing.difference(found)
+            missing = missing.difference(word.casefold() for word in words)
             if not missing:
                 return rows
 
         # 每个缺失名称最多留一个位置，优先保留已找到的各个对象及更高的全文排名。
         lookup = _match(sorted(missing))
-        if not replaceable or lookup == self.match:
+        if not replaceable or lookup.casefold() == self.match.casefold():
             return rows
         for row in await db.execute_fetchall(sql, (lookup, *params, min(8, limit))):
-            found = {hit[0].casefold() for hit in symbol_matches(row[column], missing)}
+            found = self.targets.confirmed(row[column], missing)
             if found:
                 rows[replaceable.pop()] = row
                 missing = missing.difference(found)
