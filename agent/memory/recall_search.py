@@ -1,14 +1,15 @@
 """单次召回的并发检索与候选融合。
 
-模型可见：沿用召回证据与图谱忙碌提示。
-Token 影响：原查询、规划与焦点查询共享已有候选上限。
-缓存影响：按请求持有向量与部分结果，不进入稳定前缀。
+模型可见：向量暂不可用时仍可获得本地全文检索证据，保留原有出处和图谱忙碌提示。
+Token 影响：原查询、规划与焦点查询共享已有候选上限，不增加推理请求。
+缓存影响：一次召回内共享向量、图谱配置和部分结果，不跨轮缓存失败或改动稳定前缀。
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,42 @@ if TYPE_CHECKING:
     from .memory_store import MemoryStore
 
 SearchTask = asyncio.Task[list[MemorySearchResult]]
+
+
+async def recall_vector(
+    embedder: Embedder, query: str, *, deadline: float | None = None,
+    shared: asyncio.Future[list[float] | None] | None = None,
+) -> list[float] | None:
+    """自动召回的向量等待上限。短预算也为本地全文检索留出时间，不取消外部预取。"""
+    now = asyncio.get_running_loop().time()
+    if deadline is not None and now >= deadline:
+        return None
+    budget = min(2.0, (deadline - now) * 0.8) if deadline is not None else 2.0
+    try:
+        async with asyncio.timeout(budget):
+            if shared is not None:
+                return await read_shared_vector(shared)
+            return await embedder.embed_query(query)
+    except Exception as exc:
+        log(f"召回向量不可用，保留本地文本检索: {type(exc).__name__}", "DEBUG", tag="记忆")
+        return None
+
+
+@asynccontextmanager
+async def prefetch_vector(
+    embedder: Embedder, query: str, *, deadline: float,
+) -> AsyncIterator[asyncio.Task[list[float] | None] | None]:
+    """由本轮读者共同借用。读者均已结束时立即释放预取，不让无人使用的请求拖长整轮。"""
+    if not query:
+        yield None
+        return
+    task = asyncio.create_task(recall_vector(embedder, query, deadline=deadline), name="memory.query_vector")
+    try:
+        yield task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def _query_mentions(store: MemoryStore, query: str) -> list[str]:
@@ -54,7 +91,7 @@ class RecallSearch:
 
     store: MemoryStore
     embedder: Embedder
-    config: Callable[[], CogneeConfig]
+    config: CogneeConfig
     query: str
     limit: int
     min_score: float
@@ -62,23 +99,38 @@ class RecallSearch:
     base_vec: list[float] | None
     shared_vector: asyncio.Future[list[float] | None] | None
     evidence: list[MemorySearchResult] | None
+    deadline: float
     mentions: list[str] = field(default_factory=list)
     native_candidates: list[MemorySearchResult] = field(default_factory=list)
     partial: dict[SearchTask, list[MemorySearchResult]] = field(default_factory=dict)
     cognee_busy: bool = False
     selection: AutoRecall = field(default_factory=AutoRecall)
+    _vectors: dict[str, asyncio.Future[list[float] | None]] = field(default_factory=dict)
 
     async def extract_mentions(self) -> list[str]:
         return await _query_mentions(self.store, self.query)
 
+    async def _vector(self, query: str) -> list[float] | None:
+        """焦点和规划可能使用同一句话。只复用向量，各自的检索范围、评分和出处保持独立。"""
+        if query == self.query and self.base_vec is not None and self.shared_vector is None:
+            return self.base_vec
+        if query in self._vectors:
+            return await read_shared_vector(self._vectors[query])
+        pending = self._vectors[query] = asyncio.get_running_loop().create_future()
+        try:
+            vector = await recall_vector(
+                self.embedder, query, deadline=self.deadline,
+                shared=self.shared_vector if query == self.query else None,
+            )
+            pending.set_result(vector)
+            return vector
+        finally:
+            if not pending.done():
+                pending.cancel()
+
     async def native(self, query: str, pool_size: int) -> list[MemorySearchResult]:
+        vec = await self._vector(query)
         primary = query == self.query
-        if primary and self.shared_vector is not None:
-            vec = await read_shared_vector(self.shared_vector)
-        elif primary and self.base_vec is not None:
-            vec = self.base_vec
-        else:
-            vec = await self.embedder.embed_query(query)
         if primary:
             self.base_vec = vec
         hits = await self.store.search_unified(
@@ -103,7 +155,7 @@ class RecallSearch:
             if owner is not None:
                 self.partial[owner] = results
 
-        config = self.config()
+        config = self.config
         diagnostic = RecallDiagnostics()
         try:
             return await federated_search(
@@ -117,7 +169,7 @@ class RecallSearch:
             self.cognee_busy |= diagnostic.cognee == "busy"
 
     async def focus(self, query: str) -> list[MemorySearchResult]:
-        vec = await self.embedder.embed_query(query)
+        vec = await self._vector(query)
         return await self.store.search_unified(
             query=query, query_vec=vec, limit=self.limit, min_score=self.min_score,
             exclude_note_dirs=self.reference_dirs, auto_recall=self.selection,

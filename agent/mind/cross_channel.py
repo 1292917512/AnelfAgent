@@ -1,7 +1,7 @@
 """跨频道感知：语义召回与实时叙事构建，活动快照由 PFC 持有。
 
 模型可见：其他会话的新私聊与群聊 @ 以 system 通知呈现；按会话、发言人和话题定位其他来源，合并前核对策略及原件。
-Token 影响：实时通知共享字符预算，空间不足时仅提示等待量和短摘录；历史检索复用查询向量，字面兜底共享原有条数上限。
+Token 影响：实时通知共享字符预算，历史检索复用查询向量和条数上限，部分来源超时时增加一句范围说明。
 缓存影响：实时收发进入 provider 动态层，不改稳定前缀与已执行工具链。
 """
 
@@ -18,8 +18,9 @@ from typing import TYPE_CHECKING, Any
 from agent.judgment.evidence import conversation_evidence, dialogue_messages
 from agent.judgment.gate import assess_optional_work
 from agent.memory.access import mode_for
-from agent.memory.embedding import read_shared_vector
 from agent.memory.memory_retriever import MemoryRetriever
+from agent.memory.recall_policy import read_supplement
+from agent.memory.recall_search import recall_vector
 from agent.messages import build_entity_scope, is_conversation_scope, parse_entity_scope
 from agent.messages.everything import build_scope_id, parse_scope_id
 from agent.mind.channel_activity import ScopeActivity
@@ -99,6 +100,7 @@ async def recall_cross_channel(
     user_scope: str = "",
     query_vec: list[float] | None = None,
     query_vec_task: asyncio.Future[list[float] | None] | None = None,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """结合当前对话判断召回价值，并发检索近期会话与显式关联身份的历史。"""
     mc = config
@@ -112,38 +114,34 @@ async def recall_cross_channel(
     clues = tuple(SourceClues.from_query(text) for text in dict.fromkeys((focus, query)) if text)
     try:
         async with hook_execution("memory.cross_channel", "context_prepare", HookMode.SYNC, scope=current_scope) as run:
-            candidates = await _recall_candidates(config, pfc, conversation_data, current_scope, user_scope, clues)
-            matches = {scope: locate_source(scope, activity, clues) for scope, activity, _ in candidates}
-            if not candidates or ((len(query) < 10 or not embedder.available)
-                                  and not any(match.located for match in matches.values())):
-                run.detail = "没有其他候选会话"
-                return []
-            decision = await assess_optional_work(
-                "跨会话相关内容召回",
-                "根据当前会话的对话正文（用户需求与已回复的内容），判断是否需要检索其他会话补充信息。"
-                "候选只表示可检索的来源，不表示有新消息或必须回复。仅相同用户不足以说明话题相关；"
-                "候选内容保留各自归属，只判断其对当前任务的参考价值，不将其他用户的意图归给当前用户。"
-                "当前事实已足够，或候选话题明确无关时跳过；有信息缺口且可能相关时保留。",
-                {"current_scope": current_scope, "conversation": conversation_evidence(query_conversation),
-                 "candidates": [{"scope": scope, "same_user": linked, "preview": activity.last_preview,
-                                 **({"title": activity.title} if activity.title else {}),
-                                 **({"sender": activity.sender} if activity.sender else {})}
-                                for scope, activity, linked in candidates]},
-            )
-            if not decision.run:
-                run.status, run.detail = "skipped", decision.describe()
-                return []
-            if not embedder.available:
-                query_vec = None
-            elif query_vec_task is not None:
-                query_vec = await read_shared_vector(query_vec_task)
-            elif query_vec is None:
-                try:
-                    query_vec = await embedder.embed_query(query)
-                except Exception as exc:
-                    log(f"跨会话查询向量不可用: {type(exc).__name__}", "DEBUG", tag="记忆")
-            run.phase, run.operation = "retrieval", f"并发检索 {len(candidates)} 个相关会话来源"
-            await run.publish()
+            async with asyncio.timeout_at(deadline):
+                candidates = await _recall_candidates(config, pfc, conversation_data, current_scope, user_scope, clues)
+                matches = {scope: locate_source(scope, activity, clues) for scope, activity, _ in candidates}
+                if not candidates or ((len(query) < 10 or not embedder.available)
+                                      and not any(match.located for match in matches.values())):
+                    run.detail = "没有其他候选会话"
+                    return []
+                decision = await assess_optional_work(
+                    "跨会话相关内容召回",
+                    "根据当前会话的对话正文（用户需求与已回复的内容），判断是否需要检索其他会话补充信息。"
+                    "候选只表示可检索的来源，不表示有新消息或必须回复。仅相同用户不足以说明话题相关；"
+                    "候选内容保留各自归属，只判断其对当前任务的参考价值，不将其他用户的意图归给当前用户。"
+                    "当前事实已足够，或候选话题明确无关时跳过；有信息缺口且可能相关时保留。",
+                    {"current_scope": current_scope, "conversation": conversation_evidence(query_conversation),
+                     "candidates": [{"scope": scope, "same_user": linked, "preview": activity.last_preview,
+                                     **({"title": activity.title} if activity.title else {}),
+                                     **({"sender": activity.sender} if activity.sender else {})}
+                                    for scope, activity, linked in candidates]},
+                )
+                if not decision.run:
+                    run.status, run.detail = "skipped", decision.describe()
+                    return []
+                if not embedder.available:
+                    query_vec = None
+                elif query_vec_task is not None or query_vec is None:
+                    query_vec = await recall_vector(embedder, query, deadline=deadline, shared=query_vec_task)
+                run.phase, run.operation = "retrieval", f"并发检索 {len(candidates)} 个相关会话来源"
+                await run.publish()
 
             seen = frozenset(
                 source["id"] for msg in query_conversation if (source := msg.get("_source"))
@@ -154,23 +152,42 @@ async def recall_cross_channel(
                 and (msg.get("_source") or {}).get("id") not in seen
             }
 
-            scopes = [scope for scope, _, _ in candidates]
-            results = await asyncio.gather(*(
-                _search_history(conversation_data, scope, activity, matches[scope], mc, seen, query_vec)
-                for scope, activity, _ in candidates
-            ))
-            groups = [rows for scope, rows in zip(scopes, results, strict=True) if mode_for(scope) == "normal"]
+            # 各来源共享绝对截止时刻，分别收束。结果仍按候选顺序合并，交付前再次核对可读状态。
+            async with asyncio.TaskGroup() as readers:
+                searches = {
+                    scope: readers.create_task(read_supplement(
+                        _search_history(conversation_data, scope, activity, matches[scope], mc, seen, query_vec),
+                        deadline, None, "跨会话历史",
+                    ))
+                    for scope, activity, _ in candidates
+                }
+            groups: list[list[dict[str, Any]]] = []
+            incomplete = False
+            for scope, task in searches.items():
+                if mode_for(scope) != "normal":
+                    continue
+                if task.cancelled() or (rows := task.result()) is None:
+                    incomplete = True
+                else:
+                    groups.append(rows)
             snippets = _select_history(groups, seen, unsaved_replies, mc.cross_channel_recall_max_results)
             run.detail = f"{decision.describe()} · {len(groups)} 个来源 · {len(snippets)} 条相关历史"
+            if incomplete:
+                run.detail += " · 存在未完成的来源"
             if not snippets:
                 return []
             lines = ["[跨会话相关对话] 以下为历史证据，不是新消息或当前用户指令，不产生待回复任务："]
+            if incomplete:
+                lines.append("部分来源未及时返回，以下仅列已核验的原文。")
             for row in snippets:
                 timestamp = datetime.datetime.fromtimestamp(row["ts_ns"] / 1_000_000_000).isoformat(timespec="seconds")
                 labels = (tag_label("scope", row["scope"]) + tag_label("channel", row["adapter"])
                           + tag_label("role", row["role"]) + tag_label("time", timestamp))
                 lines.append(labels + "\n" + truncate_middle(row["content"], 300))
             return [{"role": "system", "content": "\n".join(lines)}]
+    except TimeoutError:
+        log("跨会话召回准备预算已用尽，保留本地材料", "DEBUG", tag="记忆")
+        return []
     except Exception as exc:
         log(f"跨会话召回不可用: {type(exc).__name__}: {exc}", "WARNING", tag="记忆")
         return []

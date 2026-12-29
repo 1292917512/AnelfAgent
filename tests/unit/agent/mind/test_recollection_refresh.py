@@ -27,7 +27,7 @@ def worker(monkeypatch):
     monkeypatch.setattr(refresh, "current_recall_policy", lambda scope: RecallPolicy())
     monkeypatch.setattr(refresh, "get_config_bool", lambda key, default: default)
     monkeypatch.setattr(refresh, "get_config_int", lambda key, default: default)
-    mind = SimpleNamespace(retriever=object())
+    mind = SimpleNamespace(retriever=object(), embedder=SimpleNamespace(embed_query=AsyncMock(return_value=[1.0])))
     worker = refresh.DialogueRecollection(mind, SCOPE, dialogue("讨论办公室网络配置"))
     return worker
 
@@ -36,7 +36,7 @@ async def test_new_dialogue_is_nonblocking_and_ignores_execution_evidence(worker
     entered, release = asyncio.Event(), asyncio.Event()
     queries = []
 
-    async def candidates(query):
+    async def candidates(query, *, deadline):
         queries.append(query)
         entered.set()
         await release.wait()
@@ -74,7 +74,7 @@ async def test_newer_dialogue_supersedes_inflight_and_coalesces_pending(worker, 
     entered, release = asyncio.Event(), asyncio.Event()
     queries = []
 
-    async def candidates(query):
+    async def candidates(query, *, deadline):
         queries.append(query)
         if len(queries) == 1:
             entered.set()
@@ -100,7 +100,7 @@ async def test_newer_dialogue_supersedes_inflight_and_coalesces_pending(worker, 
 async def test_return_to_previous_topic_and_case_correction_supersede_pending_work(worker, monkeypatch, correction):
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def candidates(query):
+    async def candidates(query, *, deadline):
         if "Alpha" in query:
             entered.set()
             await release.wait()
@@ -158,7 +158,7 @@ async def test_candidate_selection_and_manual_read_race(worker, monkeypatch):
 async def test_reply_lifecycle_rejects_late_results(worker, monkeypatch, end):
     entered = asyncio.Event()
 
-    async def candidates(query):
+    async def candidates(query, *, deadline):
         entered.set()
         try:
             await asyncio.Event().wait()
@@ -191,7 +191,7 @@ async def test_disabled_and_scoped_policies_never_start_background(worker, monke
 async def test_budget_cancels_slow_branch_without_calling_judge(worker, monkeypatch):
     cancelled = asyncio.Event()
 
-    async def candidates(query):
+    async def candidates(query, *, deadline):
         try:
             await asyncio.Event().wait()
         finally:
@@ -225,13 +225,15 @@ async def test_local_branches_parallelize_and_filter_private_ownership(worker, m
     memory_started, skills_started = asyncio.Event(), asyncio.Event()
     skill = Skill(name="deploy", description="Deploy safely")
 
-    async def search(*args):
+    async def search(*args, **kwargs):
+        assert await kwargs["query_vec_task"] == [1.0]
         memory_started.set()
         await skills_started.wait()
         return [MemorySearchResult(id="mem:1", snippet="public", score=1),
                 MemorySearchResult(id="mem:2", snippet="private", score=1, sensitivity="private", tags=["user:qq:999"])]
 
     async def match(*args, **kwargs):
+        assert await kwargs["query_vec_task"] == [1.0]
         skills_started.set()
         await memory_started.wait()
         return [(skill, 0.9)]
@@ -246,8 +248,9 @@ async def test_local_branches_parallelize_and_filter_private_ownership(worker, m
     )
     monkeypatch.setattr(refresh, "search_local", search)
     monkeypatch.setattr(refresh.deep_probe_hub, "_memory_deltas", format_results)
-    deltas = await asyncio.wait_for(worker._candidates("network"), 1)
+    deltas = await asyncio.wait_for(worker._candidates("network", deadline=asyncio.get_running_loop().time() + 1), 1)
     assert [delta.result_id for delta in deltas] == ["mem:1", "skill:deploy"]
+    worker.recall.embedder.embed_query.assert_awaited_once_with("network")
 
 
 async def test_dialogue_refresh_follows_current_note_and_checks_recipient(worker, tmp_path, monkeypatch):
@@ -271,10 +274,10 @@ async def test_dialogue_refresh_follows_current_note_and_checks_recipient(worker
         worker.recall.retriever = SimpleNamespace(_store=store)
         monkeypatch.setattr(refresh, "search_local", AsyncMock(return_value=hits))
         monkeypatch.setattr(refresh, "get_config_bool", lambda key, default: False)
-        deltas = await worker._candidates("checkout")
+        deltas = await worker._candidates("checkout", deadline=asyncio.get_running_loop().time() + 2)
         assert [delta.result_id for delta in deltas] == [hits[0].id, f"mem:{public}"]
         path.write_text("new topic", encoding="utf-8")
-        assert not await worker._candidates("checkout")
+        assert not await worker._candidates("checkout", deadline=asyncio.get_running_loop().time() + 2)
     finally:
         await store.close()
 
@@ -291,7 +294,7 @@ async def test_real_think_loop_keeps_message_order_and_adds_recall_only_to_next_
     ContextProviderRegistry.register(ProviderMeta(name="memory_deep_probe", provide_fn=probe._provide_probe))
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def candidates(self, query):
+    async def candidates(self, query, *, deadline):
         entered.set()
         await release.wait()
         return [RecallDelta("记忆", "备份保留七天", "mem:7", "备份保留七天")]

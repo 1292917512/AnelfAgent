@@ -244,6 +244,33 @@ class TestLeanRecollection:
         assert closed.is_set()
         judge.assert_not_awaited()
 
+    async def test_unused_vector_prefetch_does_not_hold_the_turn(self, monkeypatch):
+        from agent.memory.recall_policy import RecallPolicy
+
+        started, closed = asyncio.Event(), asyncio.Event()
+
+        async def embed(query):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        async def route(*args, **kwargs):
+            await started.wait()
+            return RecallPolicy(level="off", background=False), ""
+
+        mind = _fake_mind()
+        mind.recollection.retriever = None
+        mind.recollection.embedder = SN(embed_query=embed)
+        monkeypatch.setattr("agent.memory.recall_routing.route_recall", route)
+        monkeypatch.setattr(recall_inputs, "match_skills", AsyncMock(return_value=[]))
+        async with asyncio.timeout(1):
+            result = await mind.recollection.collect(
+                [{"role": "user", "content": "只依据当前消息"}], None, scope="", adapter="", lean=False,
+            )
+        assert result.recall_level == "off" and closed.is_set()
+
     async def test_route_and_shared_vector_are_prepared_concurrently(self, monkeypatch):
         from agent.memory.recall_policy import RecallPolicy
 

@@ -239,8 +239,8 @@ class MemoryRetriever:
                       or (probe_enabled and current_recall_policy(entity_scope).level == "deep")) else None)
 
             search = RecallSearch(
-                self._store, self._embedder, self._cognee_config, query, k, min_score,
-                reference_dirs, query_vec, query_vec_task, evidence_candidates,
+                self._store, self._embedder, self._cognee_config(), query, k, min_score,
+                reference_dirs, query_vec, query_vec_task, evidence_candidates, deadline=cutoff,
                 selection=AutoRecall(focus=focus_query),
             )
 

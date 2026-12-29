@@ -15,6 +15,7 @@ from agent.context.inputs import RecollectionInputs
 from agent.judgment.evidence import dialogue_messages
 from agent.memory.memory_retriever import MemoryRetriever
 from agent.memory.recall_policy import current_recall_policy, read_supplement, recall_timeout_seconds
+from agent.memory.recall_search import prefetch_vector
 from agent.memory.scope_tags import scope_tags_from_entity_scopes
 from agent.messages import build_entity_scope, parse_entity_scope
 from agent.mind.cross_channel import recall_cross_channel
@@ -72,17 +73,6 @@ class Recollection:
                     related.insert(0, item)
         scopes = ([scope] if scope else []) + [item for item in related if item != scope]
         plan_ready: asyncio.Future[list[str]] = asyncio.get_running_loop().create_future()
-        vector_task: asyncio.Task[list[float] | None] | None = None
-
-        async def embed() -> list[float] | None:
-            try:
-                if asyncio.get_running_loop().time() >= deadline:
-                    return None
-                async with asyncio.timeout_at(min(deadline, asyncio.get_running_loop().time() + 2)):
-                    return await self.embedder.embed_query(query)
-            except Exception as exc:
-                log(f"上下文向量预取失败: {type(exc).__name__}", "DEBUG", tag="记忆")
-                return None
 
         async def recall() -> None:
             if self.retriever:
@@ -134,14 +124,11 @@ class Recollection:
                         if tags.get("channel") == adapter and tags.get("uid") not in (None, "0", ""):
                             user_scope = build_entity_scope("user", adapter, tags["uid"])
                             break
-                try:
-                    async with asyncio.timeout_at(deadline):
-                        result.cross_channel = await recall_cross_channel(
-                            conversation, scope, config=self.config, pfc=self.pfc,
-                            conversation_data=self.conversation_data, embedder=self.embedder,
-                            user_scope=user_scope, query_vec_task=vector_task)
-                except TimeoutError:
-                    log("跨会话召回准备预算已用尽，保留本地材料", "DEBUG", tag="记忆")
+                result.cross_channel = await recall_cross_channel(
+                    conversation, scope, config=self.config, pfc=self.pfc,
+                    conversation_data=self.conversation_data, embedder=self.embedder,
+                    user_scope=user_scope, query_vec_task=vector_task, deadline=deadline,
+                )
 
         async def pins() -> None:
             if self.retriever is not None:
@@ -202,10 +189,12 @@ class Recollection:
                 else:
                     result.profile_blocks.append(block)
 
-        async with asyncio.TaskGroup() as tasks:
+        use_vector = policy.level in {"deep", "fast"} or get_config_bool("skills_enabled", True)
+        async with (
+            prefetch_vector(self.embedder, query if use_vector else "", deadline=deadline) as vector_task,
+            asyncio.TaskGroup() as tasks,
+        ):
             summary_task = tasks.create_task(summary())
-            if query and (policy.level == "deep" or get_config_bool("skills_enabled", True)):
-                vector_task = tasks.create_task(embed())
             if not lean:
                 from agent.memory.recall_routing import route_recall
                 if scope:

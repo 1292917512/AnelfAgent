@@ -12,14 +12,13 @@ from datetime import date
 from typing import TYPE_CHECKING
 
 from agent.judgment.evidence import latest_user_text
-from core.log import log
 
 from .dated_recall import calendar_guide, calendar_window, include_calendar_sources
-from .embedding import read_shared_vector
 from .evidence_sources import review_sources
 from .memory_types import MemorySearchResult
 from .recall_format import interval_guide
 from .recall_policy import RECENT_BACKFILL_LIMIT, RecallPolicy, lookup_focus, read_supplement, reference_note_dirs
+from .recall_search import recall_vector
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.ranking import AutoRecall
 
@@ -39,17 +38,7 @@ async def search_local(retriever: MemoryRetriever, query: str, *,
     now = loop.time()
     if deadline is not None and now >= deadline:
         return []
-    # 短预算下也保留无向量的本地全文检索机会。
-    vector_deadline = min(now + 2, now + (deadline - now) * 0.8) if deadline is not None else now + 2
-    vector = None
-    try:
-        if loop.time() < vector_deadline:
-            async with asyncio.timeout_at(vector_deadline):
-                vector = (await read_shared_vector(query_vec_task) if query_vec_task is not None
-                          else await retriever._embedder.embed_query(query))
-    except Exception as exc:
-        log(f"快速召回向量不可用，采用本地文本检索: {type(exc).__name__}", "DEBUG", tag="记忆")
-        vector = None
+    vector = await recall_vector(retriever._embedder, query, deadline=deadline, shared=query_vec_task)
     hits = await read_supplement(
         retriever._store.search_unified(
             query=query, query_vec=vector, require_tags=list(tags) or None, limit=k, min_score=min_score,

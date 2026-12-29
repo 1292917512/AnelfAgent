@@ -89,6 +89,56 @@ async def test_planning_and_cognee_do_not_wait_for_or_own_shared_embedding(store
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.parametrize("source", ["unavailable", "slow", "failed"])
+async def test_planned_and_focus_queries_share_vectors_and_keep_cross_group_text(store, monkeypatch, source):
+    import asyncio
+    import time
+    from collections import Counter
+    from unittest.mock import AsyncMock, Mock
+
+    from agent.memory.cognee.config import CogneeConfig
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+    from agent.memory.scope_tags import scope_tags_from_entity_scopes
+    from agent.messages import build_entity_scope
+    from core.tags import tag_label
+
+    current = build_entity_scope("group", "qq", "123")
+    origin = build_entity_scope("group", "webui", "456")
+    then = time.time() - 60
+    key = await store.add(MemoryEntry(
+        content="甘蓝港的发货柜代号为 NEBULA-7234。", memory_type=MemoryType.SEMANTIC, timestamp=then,
+        tags=list(scope_tags_from_entity_scopes([origin])),
+    ))
+    for n in range(4):
+        await store.add(MemoryEntry(content=f"白桦基地花卉测量第 {n} 组。", timestamp=then + n + 1,
+                                    memory_type=MemoryType.SEMANTIC))
+    focus = "甘蓝港的发货柜代号是什么？"
+    conversation = [{"role": "assistant", "content": "我们之前讨论过港口。"}, {"role": "user", "content": focus}]
+    retriever = _retriever(store)
+    config = Mock(return_value=CogneeConfig(enabled=False))
+    monkeypatch.setattr(retriever, "_cognee_config", config)
+    monkeypatch.setattr(retriever, "plan_retrieval", AsyncMock(return_value=RetrievalPlan(
+        queries=[focus, "甘蓝港 发货柜 代号"])))
+    calls: Counter[str] = Counter()
+
+    async def embed(text: str) -> None:
+        calls[text] += 1
+        if source == "slow":
+            await asyncio.sleep(10)
+        if source == "failed":
+            raise OSError("temporarily offline")
+
+    monkeypatch.setattr(retriever._embedder, "embed_query", embed)
+    _, messages = await retriever.recall_split(
+        conversation, entity_scope=current, related_scopes=[origin], deadline=asyncio.get_running_loop().time() + 1.2,
+    )
+    text = "\n".join(message["content"] for message in messages)
+    assert text.count("NEBULA-7234") == 1 and f"mem:{key}" in text
+    assert tag_label("channel", "webui") in text and tag_label("group_id", "456") in text
+    assert calls[focus] == 1 and len(calls) == 3
+    config.assert_called_once_with()
+
+
 async def test_memory_postprocessing_does_not_wait_for_profiles(store, monkeypatch):
     import asyncio
 

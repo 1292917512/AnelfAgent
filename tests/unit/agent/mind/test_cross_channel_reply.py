@@ -558,6 +558,51 @@ async def test_same_words_in_distinct_channels_keep_their_sources(sqlite, monkey
     assert "[channel:qq]" not in remaining and "[channel:telegram]" in remaining
 
 
+async def test_slow_history_source_keeps_verified_original_from_other_group(sqlite, monkeypatch):
+    from agent.config import MindConfig
+    from agent.judgment.gate import WorkDecision
+    from agent.memory.recall_policy import RecallPolicy
+    from agent.messages import build_entity_scope
+    from agent.messages.everything import build_scope_id
+    from agent.mind.perception import persist_inbound
+    from agent.mind.recall import inputs
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    pfc = _pfc()
+    for key, title, content in [("200", "B群", "海棠项目周五五点直播"), ("300", "C群", "未核验的预览")]:
+        message = MessageGroupUser(adapter_key="qq", group_id=key, group_name=title, uid=8, text_content=content)
+        assert await persist_inbound(data, message)
+        pfc.observe_channel(message, window_minutes=30)
+    closed = asyncio.Event()
+
+    async def vector_search(kind, sid, *args, **kwargs):
+        if sid == build_scope_id("qq", "300"):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+        return []
+
+    monkeypatch.setattr(data, "search_conversation_vector", vector_search)
+    monkeypatch.setattr("agent.mind.cross_channel.assess_optional_work",
+                        AsyncMock(return_value=WorkDecision(True, "查证直播时间")))
+    monkeypatch.setattr("agent.memory.recall_routing.route_recall", AsyncMock(return_value=(RecallPolicy(), "")))
+    monkeypatch.setattr(inputs, "recall_timeout_seconds", lambda **kwargs: .5)
+    monkeypatch.setattr(inputs, "match_skills", AsyncMock(return_value=[]))
+    reader = inputs.Recollection(MindConfig(), pfc, data, None,
+                                 SimpleNamespace(available=True, embed_query=AsyncMock(return_value=[.1])), None, None)
+    result = await reader.collect(
+        [{"role": "user", "content": "B群的海棠项目直播定在什么时候？"}], None,
+        scope=build_entity_scope("group", "qq", "100"), adapter="qq", lean=False,
+    )
+    text = str(result.cross_channel)
+    assert closed.is_set() and "周五五点" in text and "未核验的预览" not in text
+    assert "部分来源未及时返回" in text
+    assert build_entity_scope("group", "qq", "200") in text
+
+
 async def test_cancelling_cross_recall_preserves_shared_embedding(monkeypatch):
     from agent.config import MindConfig
     from agent.judgment.gate import WorkDecision

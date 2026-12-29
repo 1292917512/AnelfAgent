@@ -19,6 +19,7 @@ from agent.memory.probe import deep_probe_hub
 from agent.memory.probe_render import RecallDelta
 from agent.memory.recall_fast import search_local
 from agent.memory.recall_policy import current_recall_policy
+from agent.memory.recall_search import prefetch_vector
 from agent.memory.scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from core.config import get_config_bool, get_config_float, get_config_int
 from core.hooks import HookMode, hook_execution
@@ -115,10 +116,11 @@ class DialogueRecollection:
             self.count += 1
             async with hook_execution("memory.dialogue", "context_refresh", HookMode.ASYNC, scope=self.scope) as run:
                 try:
-                    async with asyncio.timeout(max(0.1, get_config_float("memory_dialogue_refresh_timeout", 5))):
+                    deadline = asyncio.get_running_loop().time() + max(0.1, get_config_float("memory_dialogue_refresh_timeout", 5))
+                    async with asyncio.timeout_at(deadline):
                         run.phase, run.operation = "retrieval", "根据新增对话并行检索本地记忆与技能"
                         await run.publish()
-                        candidates = await self._candidates(query)
+                        candidates = await self._candidates(query, deadline=deadline)
                         if not self._current(revision):
                             run.status, run.detail = "skipped", "对话已更新，未采用旧线索结果"
                             continue
@@ -147,14 +149,14 @@ class DialogueRecollection:
                     run.status, run.detail = "error", f"{type(exc).__name__}: {exc}"
                     log(f"对话补充召回失败: {type(exc).__name__}: {exc}", "DEBUG", tag="记忆")
 
-    async def _candidates(self, query: str) -> list[RecallDelta]:
+    async def _candidates(self, query: str, *, deadline: float) -> list[RecallDelta]:
         """复用现有检索和技能匹配，只返回短候选，不做规划或多级深探。"""
         retriever = self.recall.retriever
         if retriever is None:
             return []
 
         async def memory() -> list[RecallDelta]:
-            results = await search_local(retriever, query)
+            results = await search_local(retriever, query, deadline=deadline, query_vec_task=vector_task)
             owner_tags = scope_tags_from_entity_scopes([self.scope])
             results = [result for result in results if result.sensitivity == "normal" or owner_tags.intersection(result.tags)]
             results = boost_scope_matches(results, owner_tags)[:3]
@@ -164,7 +166,9 @@ class DialogueRecollection:
         async def skills() -> list[RecallDelta]:
             if not get_config_bool("skills_enabled", True):
                 return []
-            matches = await self.recall.skills.matcher.match([query], top_k=2)
+            matches = await self.recall.skills.matcher.match(
+                [query], top_k=2, deadline=deadline, query_vec_task=vector_task,
+            )
             deltas = []
             from agent.skills.dependencies import mcp_binding_notice
             for matched_skill, _score in matches:
@@ -179,7 +183,8 @@ class DialogueRecollection:
                 deltas.append(RecallDelta("相关技能候选", text, f"skill:{skill.name}", text))
             return deltas
 
-        results = await asyncio.gather(memory(), skills(), return_exceptions=True)
+        async with prefetch_vector(self.recall.embedder, query, deadline=deadline) as vector_task:
+            results = await asyncio.gather(memory(), skills(), return_exceptions=True)
         deltas: list[RecallDelta] = []
         for result in results:
             if isinstance(result, BaseException):
