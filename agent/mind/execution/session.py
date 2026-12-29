@@ -11,6 +11,7 @@ from agent.mind.execution.messages import _user_initiated, push_sequence, snapsh
 from agent.mind.execution.result_pipeline import ToolResultPipeline
 from agent.mind.execution.state import ExecutionContext, ReplyProgress, RoundState, ThinkMode
 from agent.mind.recall import coordinator
+from agent.operation_results import OperationTracker
 from agent.skills.tag_context import SkillTagContext
 from core.conversation_scope import current_scope as active_scope
 from core.event_bus import event_bus
@@ -147,6 +148,7 @@ async def _prepare_think_context(
         collected_text=collected_text,
         active_tools=active_tools,
         completion=completion,
+        operations=OperationTracker() if mode is ThinkMode.REFLECT and completion is not None else None,
         current_scope=current_scope,
         interrupts=interrupts,
         background=background,

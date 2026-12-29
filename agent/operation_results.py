@@ -2,15 +2,16 @@
 
 模型可见：任务、工作流和执行摘要按同一回执说明执行失败、等待未完成和投递未确认。
 Token 影响：按需携带子任务编号和完成摘要，普通同步结果无增量，不增加模型调用。
-缓存影响：仅动态工具结果和恢复记录使用，不改稳定前缀。
+缓存影响：本次执行只累计回执状态，不把内部计数或未决集合写入模型消息和缓存前缀。
 """
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from agent.channel.delivery import confirmed_delivery_scope, is_delivery_tool
-from agent.context.tool_pairing import tool_result_functions
+from agent.context.tool_pairing import orphan_tool_call_ids, tool_result_functions
 from core.tool_errors import ErrorCause, tool_error
 from core.tool_results import (
     ToolResultStatus,
@@ -87,36 +88,60 @@ class OperationReview(NamedTuple):
     unresolved: bool
 
 
-def review_operations(messages: list[dict[str, Any]]) -> OperationReview:
-    """无总结时核对整轮证据。只有同任务后续明确完成，才能消解先前的临时等待。"""
-    functions = tool_result_functions(messages)
-    count = 0
-    pending: set[str] = set()
-    unresolved = False
-    for index, message in enumerate(messages):
-        if message.get("role") != "tool":
-            continue
-        count += 1
-        name = functions.get(index, {}).get("name") or message.get("name") or ""
-        content = message.get("content")
-        payload = parse_tool_result_json(content) if isinstance(content, str) else content
-        receipt = operation_receipt(name, payload)
-        if name == "wait_background_tasks" and index in functions and isinstance(payload, dict):
+@dataclass(slots=True)
+class OperationTracker:
+    """一次执行的交付状态。按调用顺序接收原始事实，独立于展示裁剪与历史压缩。"""
+
+    _count: int = 0
+    _failed: bool = False
+    _pending: set[str] = field(default_factory=set)
+
+    def record(self, name: str, payload: object, receipt: OperationReceipt, *, paired: bool = True) -> None:
+        self._count += 1
+        if self._failed:
+            return
+        if name == "wait_background_tasks" and paired and isinstance(payload, dict):
             task_id = payload.get("task_id")
             if isinstance(task_id, str) and task_id.strip():
                 if (receipt.status == "incomplete" and payload.get("done") is False
                         and payload.get("task_success") is None
                         and payload.get("reason") in ("timeout", "alert", "interrupted")):
-                    pending.add(task_id)
-                    continue
+                    self._pending.add(task_id)
+                    return
                 if receipt.status == "ok" and payload.get("done") is True:
-                    pending.discard(task_id)
+                    self._pending.discard(task_id)
         if receipt.issue:
-            unresolved = True
+            self._failed = True
         elif receipt.status == "accepted":
             handles = pending_task_ids(payload)
             if handles and not is_delivery_tool(name):
-                pending.update(handles)
+                self._pending.update(handles)
             else:
-                unresolved = True
-    return OperationReview(count, unresolved or bool(pending))
+                self._failed = True
+
+    def review(self) -> OperationReview:
+        """只交付计数和结论，执行参数、正文及任务编号不随终态流转。"""
+        return OperationReview(self._count, self._failed or bool(self._pending))
+
+
+def review_operations(messages: list[dict[str, Any]]) -> OperationReview:
+    """兼容仅提供消息链的执行方，按同一响应配对，孤立回执不能消解未决任务。"""
+    functions = tool_result_functions(messages)
+    tracker = OperationTracker()
+    for index, message in enumerate(messages):
+        if message.get("role") != "tool":
+            continue
+        name = functions.get(index, {}).get("name") or message.get("name") or ""
+        content = message.get("content")
+        payload = parse_tool_result_json(content) if isinstance(content, str) else content
+        tracker.record(name, payload, operation_receipt(name, payload), paired=index in functions)
+    result = tracker.review()
+    if not result.unresolved and orphan_tool_call_ids(messages):
+        return OperationReview(result.receipt_count, True)
+    return result
+
+
+def completion_review(completion: dict[str, Any]) -> OperationReview:
+    """优先使用本轮原始回执的汇总，避免把继承的历史当成本轮执行。"""
+    review = completion.get("operation_review")
+    return review if isinstance(review, OperationReview) else review_operations(completion.get("messages", []))

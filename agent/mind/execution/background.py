@@ -1,7 +1,7 @@
 """后台任务等待与完成事实的轮内接续。
 
-模型可见：等待前反馈未确认操作或新消息，任务结束时区分失败、待核验和成功。
-Token 影响：推迟等待时返回约 60 个 token 的回执，不追加模型请求。
+模型可见：暂缓等待时带回原任务编号和原因，任务结束时区分失败、待核验和成功。
+Token 影响：暂缓时多返回编号与状态字段，约数十个 token，不追加模型请求。
 缓存影响：只进入当轮工具结果和动态消息，不改稳定前缀。
 """
 
@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, List
 from agent.mind.execution.messages import _fetch_new_messages
 from core.log import log
 from core.sanitizer import truncate_middle
+from core.tool_arguments import parse_tool_arguments
 
 if TYPE_CHECKING:
     from agent.messages import Everything
@@ -25,13 +26,19 @@ if TYPE_CHECKING:
     from agent.mind.mind import Mind
 
 
-def deferred_wait(*, needs_attention: bool, new_input: bool) -> str | None:
+def deferred_wait(arguments: str, *, needs_attention: bool, new_input: bool) -> str | None:
     """等待前先反馈需要决策的新事实，后台执行权仍归任务自身。"""
     if not needs_attention and not new_input:
         return None
+    try:
+        task_id = parse_tool_arguments(arguments).get("task_id")
+    except ValueError:
+        task_id = None
     reason = "同批已有失败或未确认回执" if needs_attention else "本轮决策期间有新消息到达"
     return json.dumps({
         "ok": True, "done": False, "reason": "interrupted", "code": "WAIT_DEFERRED",
+        "task_id": task_id if isinstance(task_id, str) else None,
+        "task_success": None, "completion_ready": False,
         "hint": f"{reason}，本次未进入等待，后台任务未取消。核对回执和来信后可再次等待。",
     }, ensure_ascii=False)
 

@@ -88,7 +88,7 @@ async def _handle_tool_round(
             mind, tool_chain, result, batch, state.iteration, ctx.anything,
             guardrail=guardrail, pipeline=ctx.pipeline, blocked_tools=ctx.blocked_tools,
             available_tool_names=state.available_tool_names, scope=ctx.current_scope,
-            abort_event=ctx.abort_event, early=early_runner, journal=ctx.journal,
+            abort_event=ctx.abort_event, early=early_runner, journal=ctx.journal, operations=ctx.operations,
             base_messages=ctx.base_messages, message_revision=state.message_revision,
             input_revised=(lambda: input_revised(ctx, state)) if ctx.mode == ThinkMode.REPLY else None,
         )

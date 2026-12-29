@@ -18,6 +18,8 @@ from agent.context.message_schema import normalize_for_send
 from agent.context.providers import collect_provider_messages
 from agent.llm.prompt_cache import count_breakpoints, decorate_messages
 from agent.llm.types import UsageInfo
+from agent.mind.execution.state import ThinkMode
+from agent.operation_results import OperationReview, completion_review
 from core.context_provider import ContextProviderRegistry, ProviderMeta
 
 
@@ -49,6 +51,39 @@ def _read_chain() -> list[dict]:
             {"role": "tool", "tool_call_id": f"read-{index}", "content": source},
         ])
     return chain
+
+
+@pytest.mark.parametrize(("submission", "confirmed", "unresolved"), [
+    ({"ok": False, "error": "failed"}, "", True),
+    ({"ok": True}, "", False),
+    ({"status": "accepted", "pending_ids": ["a"]}, "", True),
+    ({"status": "accepted", "pending_ids": ["a"]}, "b", True),
+    ({"status": "accepted", "pending_ids": ["a"]}, "a", False),
+])
+async def test_execution_review_survives_real_compression(submission, confirmed, unresolved):
+    second = tool_result("", ["inspect_result"])
+    second.usage = UsageInfo(prompt_tokens=96_000, cache_read_input_tokens=64_000)
+    rounds = [tool_result("", ["start_job"]), second]
+    if confirmed:
+        rounds.append(tool_result("", ["wait_background_tasks"], json.dumps({"task_id": confirmed})))
+    rounds.append(tool_result("", ["end_reply"]))
+    mind = FakeMind(rounds=rounds, default_text=None, tool_results={
+        "start_job": json.dumps({**submission, "output": "result" * 950}),
+        "wait_background_tasks": json.dumps({"ok": True, "reason": "completed", "done": True,
+                                            "task_id": confirmed, "task_success": True, "completion_ready": True}),
+    })
+    mind.compressor = ContextCompressor(
+        SimpleNamespace(get_context_length=lambda: 100_000, get_max_output=lambda: 0),
+        CompressionConfig(enabled=True, prefix_reuse=False, prepare_ahead=False,
+                          min_compressible=4, protect_first_n=1, protect_last_n=2),
+    )
+    mind.model_invoker.summarize_text = AsyncMock(return_value="工作进度")
+    completion = {}
+    await run_think_loop(mind, mode=ThinkMode.REFLECT, base_messages=_base(), completion=completion)
+    assert mind.compressor.metrics.total_compressions == 1
+    assert not any(m.get("tool_call_id") == "tc_start_job" for m in completion["messages"])
+    assert completion_review(completion) == OperationReview(len(rounds), unresolved)
+    assert all(messages[0] == _base()[0] for messages in mind.sent_messages)
 
 
 class TestThinkLoopChainBreakpoint:

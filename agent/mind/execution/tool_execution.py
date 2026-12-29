@@ -23,7 +23,7 @@ from agent.mind.execution.result_pipeline import ToolResultPipeline
 from agent.mind.execution.vision import _append_multimodal_result, split_multimodal_result
 from agent.mind.guardrails import canonical_tool_arguments
 from agent.mind.tools.core import END_REPLY_TOOL_NAME
-from agent.operation_results import operation_receipt
+from agent.operation_results import OperationReceipt, OperationTracker, operation_receipt
 from core.async_helper import finish_owned, wait_or_abort
 from core.cancellation import ToolCancelled
 from core.entity import EntityRegistry
@@ -261,6 +261,7 @@ async def execute_tool_calls(
         abort_event: Optional[asyncio.Event] = None,
         early: Optional[_EarlyToolRunner] = None,
         journal: Optional["ReplyToolJournal"] = None,
+        operations: OperationTracker | None = None,
         base_messages: Optional[List[Dict]] = None,
         message_revision: int | None = None,
         input_revised: Callable[[], Awaitable[bool]] | None = None,
@@ -374,7 +375,7 @@ async def execute_tool_calls(
         if tc.name != "wait_background_tasks":
             return None
         new_input = message_revision is not None and mind.pfc.message_revision != message_revision
-        return deferred_wait(needs_attention=needs_attention, new_input=new_input)
+        return deferred_wait(tc.arguments, needs_attention=needs_attention, new_input=new_input)
 
     async def _run_one(tc: ToolCall) -> str:
         if tc.id not in blocked_results:
@@ -435,7 +436,8 @@ async def execute_tool_calls(
         output_str = output if isinstance(output, str) else str(output)
         output_str, images = split_multimodal_result(output_str)
         payload = parse_tool_result_json(output_str)
-        outcome, result_error = operation_receipt(tc.name, payload)
+        receipt = operation_receipt(tc.name, payload)
+        outcome, result_error = receipt
         reconsider = isinstance(payload, dict) and payload.get("code") == "INPUT_REVISED"
         succeeded = (outcome in {"ok", "accepted"} and tc.id not in blocked_results and tc.id not in cancelled_calls
                      and not was_exception and not result_error)
@@ -475,6 +477,10 @@ async def execute_tool_calls(
             final_output += "\n" + error_from_exception(exc, action=f"工具 {tc.name} 图片加载")
             batch_msgs[-1]["content"] = final_output
             log(f"多模态工具结果展开失败: {exc}", "ERROR", tag="思维")
+        if operations is not None:
+            if process_failed or tc.id in cancelled_calls:
+                receipt = OperationReceipt("unknown")
+            operations.record(tc.name, payload, receipt)
         if not succeeded or process_failed:
             needs_attention = True
         else:
@@ -495,6 +501,8 @@ async def execute_tool_calls(
 
     async def record_interruption(tc: ToolCall) -> None:
         result = _aborted_tool_result(tc, started)
+        if operations is not None:
+            operations.record(tc.name, None, OperationReceipt("unknown"))
         batch_msgs.append({"role": "tool", "tool_call_id": tc.id, "content": result})
         if journal is not None:
             await journal.record(tc.name, tc.arguments or "", result,

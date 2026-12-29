@@ -22,6 +22,7 @@ from helpers.think_loop_fakes import (
 )
 
 from agent.mind.execution.state import ThinkMode
+from agent.operation_results import OperationReview
 
 
 def _reflect_mind(rounds: list) -> FakeMind:
@@ -280,10 +281,12 @@ class TestRequiredOutput:
         monkeypatch.setattr(tool_execution, "_concurrency_safe", lambda name: True)
         collected: list = []
         chain: list = []
+        completion: dict = {}
         await run_think_loop(
             mind, mode=ThinkMode.REFLECT, require_output=True,
-            collected_text=collected, chain=chain,
+            collected_text=collected, chain=chain, completion=completion,
         )
+        assert completion["operation_review"] == OperationReview(4, True)
         assert collected == [summary]
         assert "get_inventory" not in mind.executed_tools
         assert "craft_item" not in mind.executed_tools

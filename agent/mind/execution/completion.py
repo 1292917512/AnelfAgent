@@ -43,7 +43,7 @@ async def _handle_summary_round(
             guardrail=ctx.guardrail, pipeline=ctx.pipeline,
             available_tool_names=frozenset(),
             blocked_tools=ctx.blocked_tools | {tc.name for tc in tool_calls},
-            abort_event=ctx.abort_event,
+            abort_event=ctx.abort_event, operations=ctx.operations,
         )
     else:
         _append_assistant_msg(

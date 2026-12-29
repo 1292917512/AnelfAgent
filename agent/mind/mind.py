@@ -291,7 +291,9 @@ class Mind:
 
         completion 非 None 时，循环结束把结束原因写入 completion["reason"]：
         completed（正常收束）/ budget_exhausted（轮次预算用尽，产出可能只是
-        中途状态）/ interrupted（协作中断）——调用方据此决策是否需要续委托。
+        中途状态）/ interrupted（协作中断）/ failed（执行失败）。
+        completion["operation_review"] 只汇总本轮工具回执数量和未确认状态，
+        供缺少正文时核验执行事实，不依赖压缩后的消息链。
 
         tool_tags 非空时按选择器加载工具集（替代默认的 "heartbeat" 标签）。
         选择器优先按 tag 匹配，同时兼容按 group 名匹配（如 mcp:web-fetch）。

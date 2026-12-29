@@ -142,6 +142,8 @@ async def think_loop(
                 # （是否可续跑由 messages 是否存在决定，收束路径恒有值）。
                 ctx.completion["messages"] = ctx.base_messages + ctx.tool_chain
                 ctx.completion["tools"] = ctx.active_tools
+                if ctx.operations is not None:
+                    ctx.completion["operation_review"] = ctx.operations.review()
 
 
 async def _run_think_rounds(

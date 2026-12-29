@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from agent.mind.execution.prepared import PreparedSummary
     from agent.mind.guardrails import GuardrailController
     from agent.mind.mind import Mind
+    from agent.operation_results import OperationTracker
     from agent.skills.tag_context import SkillTagContext
 
 
@@ -172,6 +173,7 @@ class ExecutionContext:
     journal: Any = None
     # 结束原因输出容器（调用方传入；None = 不收集）——置于全默认字段区
     completion: Optional[Dict] = None
+    operations: OperationTracker | None = None
     # 模式级禁用工具（内部任务禁外发 / leaf 禁委托）：执行侧拦截返回合成错误，
     # 不从 tools 数组移除——可见性（schema 数组全量冻结、跨调用字节一致）
     # 与权限（执行时拦截）分离，保证工具数组前缀缓存跨模式共享

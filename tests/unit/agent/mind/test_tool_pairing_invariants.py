@@ -11,6 +11,7 @@ from typing import Dict, List
 import pytest
 
 import agent.mind.execution.tool_execution as tl
+from agent.llm.types import ToolCall
 from agent.mind.execution.completion import _handle_security_leak
 from agent.mind.execution.responses import _handle_length_recovery
 from agent.mind.execution.state import ExecutionContext, RoundOutcome, RoundState
@@ -91,10 +92,13 @@ class TestAtomicChainAppend:
         name = "wait_background_tasks"
         chain: list[dict] = []
         _, successful = await tl.execute_tool_calls(
-            mock_mind, chain, SimpleNamespace(content=""), [_tc(name)], 1,
+            mock_mind, chain, SimpleNamespace(content=""),
+            [ToolCall.from_function("wait", name, '{"task_id":"job"}')], 1,
             available_tool_names={name}, message_revision=7,
         )
-        assert not successful and json.loads(chain[-1]["content"])["reason"] == "interrupted"
+        receipt = json.loads(chain[-1]["content"])
+        assert not successful and receipt["reason"] == "interrupted"
+        assert receipt["task_id"] == "job" and receipt["task_success"] is None and receipt["done"] is False
 
     @pytest.mark.parametrize(("name", "receipt", "should_wait"), [
         ("send_message", {"success": False, "error": "提及格式错误"}, False),

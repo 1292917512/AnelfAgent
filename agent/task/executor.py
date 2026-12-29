@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.llm.response_parsing import clean_internal_output
 from agent.memory.memory_types import MemoryEntry, MemoryType
-from agent.operation_results import review_operations
+from agent.operation_results import completion_review
 from core.async_helper import finish_owned
 from core.event_bus import EVENT_THINKING_INTROSPECTION, event_bus
 from core.log import log
@@ -117,15 +117,14 @@ class TaskExecutor:
                               completed_reason=reason)
 
         try:
-            # 本任务的工具调用计数经 completion 消息链归因——全局计数器会被
-            # 并发的在途回复/钩子/其他后台任务污染，误判无产出任务为成功
+            # 本轮回执由执行循环独立归集，历史上下文和其他在途任务不参与结算。
             with capture_task_files(task.name, entity.entity_scope if entity else current_scope()) as files:
                 content = await self._execute_llm(
                     task, entity, temperature, effective_model, effective_effort,
                     extra_note=extra_note, completion=completion, trigger=trigger,
                 )
             reason = str(completion.get("reason") or "unknown")
-            review = review_operations(completion.get("messages", [])) if not content else None
+            review = completion_review(completion) if not content else None
             unconfirmed = reason != "completed" or (review is not None and review.unresolved)
             synthesized_tool_result = bool(review and review.receipt_count)
             if unconfirmed:
@@ -176,8 +175,8 @@ class TaskExecutor:
         except Exception as exc:
             if terminal_selected:
                 raise
-            if any(m.get("role") == "tool" or m.get("tool_calls") for m in completion.get("messages", [])
-                   if isinstance(m, dict)):
+            review = completion_review(completion)
+            if review.receipt_count or review.unresolved:
                 return await incomplete(f"工具调用后执行异常：{type(exc).__name__}", "failed")
             log(f"任务 [{task.name}] 异常: {exc}", "WARNING", tag="任务")
             saved = await _record("error", error=str(exc))

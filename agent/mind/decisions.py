@@ -18,7 +18,7 @@ from agent.messages import (
 )
 from agent.mind.autonomous import Decision, DecisionType, MindPhase
 from agent.mind.execution.reply import run_owned_reply
-from agent.operation_results import review_operations
+from agent.operation_results import completion_review
 from agent.task.reflection import SELF_REFLECTION_TASK
 from core.log import log
 
@@ -189,7 +189,7 @@ async def _run_action(
     try:
         output = await mind.reflect(messages, completion=completion, **options)
         reason = str(completion.get("reason") or "unknown")
-        if reason == "completed" and not output and review_operations(completion.get("messages", [])).unresolved:
+        if reason == "completed" and not output and completion_review(completion).unresolved:
             reason = "工具失败或结果未知"
     except Exception as exc:
         reason = f"执行异常 {exc}"

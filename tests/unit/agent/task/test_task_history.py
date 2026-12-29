@@ -325,6 +325,28 @@ async def test_only_matched_wait_resolves_transient_receipt(second_id, first_rea
     assert task_history.get_history("waits")[0]["status"] == status
 
 
+@pytest.mark.parametrize("unresolved", [True, False])
+async def test_task_status_uses_execution_facts_even_when_history_disagrees(unresolved):
+    from agent.operation_results import OperationReview
+
+    mind = _fake_mind()
+
+    async def run(*args, **kwargs):
+        previous = '{"ok":true}' if unresolved else '{"error":"old operation"}'
+        kwargs["completion"].update(reason="completed", operation_review=OperationReview(3, unresolved),
+                                    messages=[{"role": "tool", "content": previous}])
+        return ""
+
+    mind.reflect.side_effect = run
+    result = await TaskExecutor(mind, mind).run(TaskDefinition(name="current", prompt="p", save_result_to_memory=False))
+    assert task_history.get_history("current")[0]["status"] == ("incomplete" if unresolved else "no_output")
+    assert result is not None
+    if unresolved:
+        assert not result.completion_ready
+    else:
+        assert "3 条工具回执" in result.content
+
+
 async def test_cancellation_records_uncertainty_without_success_or_retry():
     import asyncio
     entered = asyncio.Event()
