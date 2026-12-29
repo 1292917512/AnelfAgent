@@ -18,6 +18,7 @@ from core.sanitizer import sanitize_text
 from core.tags import etag_all
 from core.tool_results import (
     ToolResultStatus,
+    error_brief,
     extract_error_text,
     parse_tool_result_json,
     pending_task_ids,
@@ -73,7 +74,7 @@ def _task_handles(payload: dict[str, Any]) -> str:
 
 def _preview(tool: str, result: str, payload: dict[str, Any], status: ToolResultStatus) -> str:
     error = extract_error_text(payload)
-    detail = f"：{error[:160]}" if error else ""
+    detail = f"：{error_brief(error, 160)}" if error else ""
     if is_delivery_tool(tool):
         sent = status == "ok"
         tags = dict(etag_all(str(payload.get("delivery", ""))))
@@ -98,10 +99,20 @@ def _preview(tool: str, result: str, payload: dict[str, Any], status: ToolResult
     if status == "accepted":
         label = "部分失败，仍有任务待核对" if error else "已受理，最终状态待核对"
         return label + _task_handles(payload) + detail
-    if status == "unknown":
-        return "结果未确认，继续前先核对实际状态" + detail
-    if status == "incomplete":
-        return "未满足完成条件，请核验结果"
+    if status in {"unknown", "incomplete"}:
+        counts = payload.get("call_counts")
+        if isinstance(counts, dict):
+            progress = f"子调用成功 {counts.get('ok', 0)}、已受理 {counts.get('accepted', 0)}"
+            progress += _task_handles(payload)
+            if isinstance(steps := payload.get("receipts"), list):
+                progress += " " + " ".join(
+                    f"{row.get('step')}.{row.get('tool')}={row.get('status')}"
+                    for row in steps[-3:] if isinstance(row, dict)
+                )
+            return "核验后续做，" + progress + detail
+        if status == "unknown":
+            return "结果未确认，继续前先核对实际状态" + detail
+        return "未满足完成条件，请核验结果" + detail
     if error:
         return "执行失败" + detail
     if tool in {"get_execution_log", "get_conversation_diagnostics", "navigate_memory"}:

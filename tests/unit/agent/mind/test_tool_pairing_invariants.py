@@ -80,6 +80,22 @@ class TestAtomicChainAppend:
         assert tool_chain[1]["tool_call_id"] == "a"
         assert tool_chain[2]["tool_call_id"] == "b"
 
+    async def test_wait_rechecks_input_after_permission(self, mock_mind, monkeypatch) -> None:
+        mock_mind.pfc = SimpleNamespace(message_revision=7)
+
+        async def after_approval(mind, tc, iteration, anything=None, *, before_dispatch):
+            mind.pfc.message_revision += 1
+            return await before_dispatch(tc)
+
+        monkeypatch.setattr(tl, "execute_one_tool", after_approval)
+        name = "wait_background_tasks"
+        chain: list[dict] = []
+        _, successful = await tl.execute_tool_calls(
+            mock_mind, chain, SimpleNamespace(content=""), [_tc(name)], 1,
+            available_tool_names={name}, message_revision=7,
+        )
+        assert not successful and json.loads(chain[-1]["content"])["reason"] == "interrupted"
+
     @pytest.mark.parametrize(("name", "receipt", "should_wait"), [
         ("send_message", {"success": False, "error": "提及格式错误"}, False),
         ("send_message", {"success": False, "outcome": "unknown"}, False),

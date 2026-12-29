@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from core.cancellation import ExecutionSignal, ToolCancelled, execution_signal
+from core.cancellation import ExecutionSignal, ToolCancelled, execution_signal, get_execution_signal
 from core.entity import EntityRegistry
 from core.event_bus import EVENT_TRACE_CALL_END, EVENT_TRACE_CALL_START, event_bus
 from core.tool_arguments import parse_tool_arguments
@@ -146,6 +146,33 @@ async def test_stop_waits_for_sync_tool_to_exit_before_closing_execution(executi
         assert "receipt unavailable" in receipt["error"] if fails else receipt["receipt"] == "saved"
     assert finished == [True]
     assert execution.await_args_list[-1].args[1]["cancelled"] is True
+
+
+async def test_local_cancel_only_signals_inflight_sync_child(execution: AsyncMock) -> None:
+    started = threading.Event()
+    stopped = threading.Event()
+
+    def probe() -> None:
+        signal = get_execution_signal()
+        assert signal is not None
+        started.set()
+        for _ in range(100):
+            if signal.cancelled:
+                stopped.set()
+                break
+            stopped.wait(0.01)
+
+    EntityRegistry.register_tool(name="execution_probe", func=probe)
+    owner = ExecutionSignal("scope", "run")
+    with execution_signal(owner), owner.child() as sibling:
+        task = asyncio.create_task(EntityRegistry.execute_tool("execution_probe"))
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stopped.is_set() and not owner.cancelled and not sibling.cancelled
+        owner.request("服务关闭")
+        assert sibling.cancelled
 
 
 async def test_stopped_execution_cannot_start_another_tool(execution: AsyncMock) -> None:

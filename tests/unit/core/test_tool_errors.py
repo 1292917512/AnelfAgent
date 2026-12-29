@@ -44,6 +44,12 @@ def test_command_stdout_summary_is_bounded() -> None:
     assert len(summary) <= 151
 
 
+def test_long_stderr_preserves_terminal_diagnosis() -> None:
+    detail = extract_error_text({"ok": False, "exit_code": 2, "stderr": "x" * 400 + ": Permission denied"})
+    assert detail.startswith("命令退出码 2") and detail.endswith("Permission denied")
+    assert len(detail) <= 151
+
+
 class TestToolError:
     def test_minimal_envelope(self) -> None:
         payload = _parse(tool_error("目标不存在"))

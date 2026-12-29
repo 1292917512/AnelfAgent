@@ -53,6 +53,7 @@ PARALLEL_CALL_HINT = (
 
 BACKGROUND_TASK_HINT = (
     "# 后台任务\n"
+    "预计耗时较长时，可选工具的后台模式，让来信能唤醒等待。定时复查可用 schedule_reply。\n"
     "返回 background=true/task_id 只表示已启动，不能据此宣称完成或猜测识别结果。\n"
     "有独立工作可继续执行；需要某项结果时用 wait_background_tasks(task_id=...) 挂起等待，"
     "不要反复查询空输出。timeout 仅结束本次等待，不取消任务。\n"
@@ -66,8 +67,8 @@ CODE_ORCHESTRATION_RULES = (
     "需要循环/条件/异常处理来组合多个工具时（批量文件、多步流水线、反复试探），"
     "先 activate_tool_group(group=\"code\") 激活，再用 run_python 一次完成——"
     "不要把同样的调用模式手动重复十几轮。\n"
-    "- 脚本里用 tools.<工具名>(参数=值) 同步调用，失败抛 ToolError 可 try/except；"
-    "print 的文本就是返回给你的结果\n"
+    "- 脚本里用 tools.<工具名>(参数=值) 同步调用，返回字符串，失败抛 ToolError。"
+    "tools.list('工具名') 可查参数声明。用 print 返回结论，失败先核对已完成步骤，避免重复操作。\n"
     "- 脚本不能回复用户（send_message 等不可用）：回复在脚本外组织，持久化用便签/文件\n"
     "- 纯计算、不调用工具的短脚本直接用 python_exec，不必激活 code 分组；"
     "确定不再需要时可用 deactivate_tool_group(group=\"code\") 关闭"

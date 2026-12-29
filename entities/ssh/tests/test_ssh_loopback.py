@@ -114,6 +114,31 @@ async def test_ssh_bounded_output_retains_tail_and_directory(local_ssh) -> None:
     assert result["stderr"].startswith("warning") and result["stderr"].endswith("最终错误")
 
 
+async def test_background_ssh_uses_one_connection_and_one_completion(local_ssh, monkeypatch) -> None:
+    from agent.messages import build_entity_scope
+    from agent.mind.background.tasks import BackgroundTaskRegistry
+    from entities import _sdk
+
+    manager, calls = local_ssh
+    scope = build_entity_scope("user", "webui", "loopback")
+    registry = BackgroundTaskRegistry()
+    notices = []
+    registry.set_unclaimed_callback(lambda *args: notices.append(args))
+    monkeypatch.setattr(_sdk, "get_background_registry", lambda: registry)
+    monkeypatch.setattr(_sdk, "get_owner_scope", lambda: scope)
+    monkeypatch.setattr(tools, "get_ssh_manager", lambda: manager)
+    try:
+        accepted = json.loads(await tools.ssh_exec("wait-for-eof", run_in_background=True))
+        assert accepted["status"] == "accepted"
+        task_id = accepted["task_id"]
+        item, = (await registry.wait_any(scope, 5, task_id=task_id)).completions
+        assert item.completion_ready and json.loads(item.summary)["stdout"] == "eof"
+        assert len(calls) == 1 and not notices
+        assert (await registry.read_task_output(scope, task_id))["task_success"]
+    finally:
+        await registry.close()
+
+
 async def test_shared_transport_uses_the_directory_of_the_requested_scope(local_ssh, monkeypatch):
     from agent.messages import build_entity_scope
     from core.conversation_scope import bind_scope, reset_scope

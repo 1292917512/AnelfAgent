@@ -4,13 +4,14 @@
 覆盖：循环/条件编排、失败捕获续跑、排除清单、未知工具、上限、截断、超时强杀。
 """
 
+import asyncio
 import json
 import time
 
 import pytest
 
 from core.entity import EntityRegistry, ToolParam
-from entities.codebox import sandbox
+from entities.codebox import bridge, sandbox
 
 _TEST_TOOLS_REGISTERED = False
 
@@ -70,9 +71,108 @@ def ws(tmp_path) -> str:
 # ------------------------------------------------------------------
 
 class TestDispatch:
+    async def test_invalid_timeout_suggests_registered_field_without_running(self) -> None:
+        from entities.codebox.tools import run_python
+
+        result = json.loads(await EntityRegistry.execute_tool(
+            run_python.__name__, json.dumps({"code": "raise AssertionError('unexpected')", "code_timeout": 10})))
+        assert result["code"] == "TOOL_ARGUMENTS_INVALID" and result["retryable"] is False
+        assert result["outcome"] == "not_started"
+        assert result["suggested_params"] == {"code_timeout": "timeout"}
+
+    async def test_script_threads_receive_their_own_results(self, gate, ws: str) -> None:
+        _ensure_test_tools()
+        result = await sandbox.run_script(
+            "from concurrent.futures import ThreadPoolExecutor\n"
+            "with ThreadPoolExecutor(4) as pool:\n"
+            "    values = list(pool.map(lambda i: tools.codebox_test_echo(text=str(i)), range(10)))\n"
+            "assert values == ['echo:' + str(i) for i in range(10)]\n"
+            "print('paired')", workspace_root=ws)
+        assert result.endswith("paired")
+
+    async def test_background_script_stop_preserves_prior_effect(self, gate, ws: str, monkeypatch) -> None:
+        from agent.messages import build_entity_scope
+        from agent.mind.background.tasks import BackgroundTaskRegistry
+        from core.cancellation import ExecutionSignal, execution_signal, get_execution_signal
+        from entities import _sdk
+        from entities.codebox.tools import run_python
+
+        scope = build_entity_scope("user", "webui", "codebox")
+        owner = ExecutionSignal(scope, "primary")
+        running = asyncio.Event()
+        registry = BackgroundTaskRegistry()
+        monkeypatch.setattr(_sdk, "get_background_registry", lambda: registry)
+        monkeypatch.setattr(_sdk, "get_owner_scope", lambda: scope)
+        monkeypatch.setattr("entities.filesystem.paths.get_workspace_root", lambda: ws)
+        _ensure_test_tools()
+
+        async def hold() -> str:
+            signal = get_execution_signal()
+            assert signal is not None and signal is not owner
+            running.set()
+            await signal.wait()
+            return "stopped"
+
+        EntityRegistry.register_tool("codebox_test_hold", hold, "暂停", group="codebox_test")
+        try:
+            with execution_signal(owner):
+                result = json.loads(await run_python(
+                    "tools.codebox_test_echo(text='first')\ntools.codebox_test_hold()", run_in_background=True))
+                task_id = result["task_id"]
+                assert result["status"] == "accepted" and registry.running_for_turn("primary")
+                await asyncio.wait_for(running.wait(), 5)
+                assert registry.terminate(scope, task_id)["terminated"]
+                item, = (await registry.wait_any(scope, 5, task_id=task_id)).completions
+                assert not item.success and not owner.cancelled
+                evidence = json.loads(item.summary)
+                assert evidence["cancelled"] and evidence["outcome"] == "unknown"
+                assert evidence["receipts"][0]["status"] == "ok"
+        finally:
+            await registry.close()
+            EntityRegistry.unregister("codebox_test_hold")
+
+    async def test_nested_receipts_retain_completed_work_and_diagnosis(self, gate, ws: str) -> None:
+        _ensure_test_tools()
+        result = json.loads(await sandbox.run_script(
+            "import json\n"
+            "schema = json.loads(tools.list('codebox_test_echo'))\n"
+            "assert 'text' in schema['parameters']['properties']\n"
+            "tools.codebox_test_echo(text='private-input')\n"
+            "tools.codebox_test_fail()\n", workspace_root=ws))
+        assert result["outcome"] == "incomplete" and result["retryable"] is False
+        assert result["call_counts"] == {"lookup": 1, "ok": 1, "error": 1}
+        assert result["receipts"][1] == {"step": 2, "tool": "codebox_test_echo", "status": "ok"}
+        assert "private-input" not in str(result["receipts"])
+        assert len(result["cause_call_id"]) == 32
+
+    async def test_exit_after_many_operations_returns_bounded_evidence(self, gate, ws: str) -> None:
+        _ensure_test_tools()
+        result = json.loads(await sandbox.run_script(
+            "for _ in range(15): tools.codebox_test_echo()\nraise SystemExit(3)", workspace_root=ws))
+        assert result["outcome"] == "incomplete" and result["omitted_calls"] == 3
+        assert result["receipts"][0]["step"] == 4 and result["call_counts"] == {"ok": 15}
+
+    async def test_early_task_id_survives_later_calls(self, gate, ws: str) -> None:
+        _ensure_test_tools()
+
+        async def accept() -> str:
+            return json.dumps({"status": "accepted", "task_id": "task-early"})
+
+        EntityRegistry.register_tool("codebox_test_accept", accept, group="codebox_test")
+        try:
+            result = json.loads(await sandbox.run_script(
+                "tools.codebox_test_accept()\n"
+                "for _ in range(14): tools.codebox_test_echo()\n"
+                "tools.codebox_test_echo(wrong_arg=True)", workspace_root=ws))
+        finally:
+            EntityRegistry.unregister("codebox_test_accept")
+        assert result["pending_ids"] == ["task-early"]
+        assert result["call_counts"] == {"accepted": 1, "ok": 14, "not_started": 1}
+        assert len(result["receipts"]) == 12 and result["omitted_calls"] == 4
+
     async def test_excluded_tool_rejected(self, gate) -> None:
         _ensure_test_tools()
-        result = await sandbox._dispatch("send_message", {"text": "x"}, 8000)
+        result = await bridge.dispatch("send_message", {"text": "x"}, 8000)
         assert result["ok"] is False
         assert "不可用" in result["error"]
         assert gate.calls == []  # 排除清单在审批门之前
@@ -81,7 +181,7 @@ class TestDispatch:
         from agent.approval.types import ApprovalResult
         _ensure_test_tools()
         gate.decision = ApprovalResult(False, "denied", "rule blocked")
-        result = await sandbox._dispatch("codebox_test_echo", {"text": "hi"}, 8000)
+        result = await bridge.dispatch("codebox_test_echo", {"text": "hi"}, 8000)
         assert result["ok"] is False
         assert "rule blocked" in result["error"]
         assert gate.calls[0]["tool_name"] == "codebox_test_echo"
@@ -94,19 +194,19 @@ class TestDispatch:
             raise RuntimeError("gate down")
 
         gate.check = _boom
-        result = await sandbox._dispatch("codebox_test_echo", {"text": "hi"}, 8000)
+        result = await bridge.dispatch("codebox_test_echo", {"text": "hi"}, 8000)
         assert result["ok"] is False and "未执行" in result["error"]
 
     async def test_tool_error_json_is_failure(self, gate) -> None:
         _ensure_test_tools()
-        result = await sandbox._dispatch("codebox_test_fail", {}, 8000)
+        result = await bridge.dispatch("codebox_test_fail", {}, 8000)
         assert result["ok"] is False
         assert "故意失败" in result["error"]
         assert result["ledger"]["ok"] is False
 
     async def test_result_limit_reports_completed_operation(self, gate) -> None:
         _ensure_test_tools()
-        result = await sandbox._dispatch("codebox_test_big", {}, 8000)
+        result = await bridge.dispatch("codebox_test_big", {}, 8000)
         assert result["ok"] is False
         error = json.loads(result["error"])
         assert error["code"] == "CODEBOX_RESULT_LIMIT"
@@ -118,13 +218,13 @@ class TestDispatch:
         from unittest.mock import AsyncMock
 
         monkeypatch.setattr(EntityRegistry, "execute_tool", AsyncMock(return_value=json.dumps(failure)))
-        result = await sandbox._dispatch("codebox_test_echo", {}, 8000)
+        result = await bridge.dispatch("codebox_test_echo", {}, 8000)
         assert result["ok"] is False
         assert result["ledger"]["ok"] is False
 
     async def test_catalog_lists_callable_excludes_output(self, gate) -> None:
         _ensure_test_tools()
-        result = await sandbox._dispatch("__list__", {}, 8000)
+        result = await bridge.dispatch("__list__", {}, 8000)
         assert result["ok"] is True
         catalog = json.loads(result["result"])
         names = [e["name"] for e in catalog]
@@ -274,6 +374,21 @@ class TestRunScript:
             "    print('line', i, 'x' * 30)\n",
             workspace_root=ws)
         assert "已截断" in result
+
+    async def test_unframed_output_is_bounded_and_preserves_prior_calls(self, gate, ws, monkeypatch) -> None:
+        _ensure_test_tools()
+        get_int = sandbox.get_config_int
+        monkeypatch.setattr(sandbox, "get_config_int",
+                            lambda key, default: 60 if key == "codebox_output_chars" else get_int(key, default))
+        result = await sandbox.run_script(
+            "import os\n"
+            "tools.codebox_test_echo(text='x')\n"
+            "os.write(1, b'42\\n' + b'x' * 1000 + b'\\n')\n"
+            "raise RuntimeError('after output')", workspace_root=ws)
+        payload = json.loads(result)
+        assert payload["call_counts"] == {"ok": 1} and payload["outcome"] == "incomplete"
+        assert "42" in payload["output_so_far"] and "已截断" in payload["output_so_far"]
+        assert "x" * 61 not in payload["output_so_far"]
 
     async def test_timeout_kills_runaway(self, gate, ws) -> None:
         _ensure_test_tools()

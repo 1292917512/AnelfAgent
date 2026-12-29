@@ -25,6 +25,7 @@ from entities._sdk import (
     ProxyMode,
     error_from_exception,
     get_current_scope,
+    submit_background_tool,
     tool,
     tool_error,
 )
@@ -143,7 +144,7 @@ def ssh_list() -> str:
       allow_sleep=True, sleep_brief=_SLEEP_BRIEF)
 @track_ssh_op("command")
 async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str = "",
-                   proxy_mode: ProxyMode | None = None, raw: bool = False) -> str:
+                   proxy_mode: ProxyMode | None = None, raw: bool = False, run_in_background: bool = False) -> str:
     """在 SSH 连接上执行命令，返回结构化结果（exit_code/stdout/stderr/work_dir）。
 
     环境感知：可用连接、登录用户@主机、缺省执行目标与在线连接的当前远程
@@ -172,12 +173,19 @@ async def ssh_exec(command: str, name: str = "", timeout: int = 0, work_dir: str
         work_dir: 远程工作目录（可选，先 cd 再执行，并对后续命令生效）
         proxy_mode: 单次网络策略 direct/system/proxy；省略跟随 ssh_proxy_mode（默认直连）
         raw: 原样交给远端登录 shell（如 CMD、PowerShell），本次不附加 POSIX 语法、不读写跟踪目录，与 work_dir 互斥
+        run_in_background: 长任务可设 true 返回任务 ID，仍遵守命令超时，按会话通知结果
     """
     if error := _gate():
         return error
     if not command.strip():
         return tool_error("命令不能为空", cause=ErrorCause.PARAM)
     try:
+        if run_in_background:
+            target = get_ssh_manager().resolve_name(name)
+            return submit_background_tool(
+                "ssh", f"SSH 命令（{target}）",
+                lambda: ssh_exec(command, name=target, timeout=timeout, work_dir=work_dir, proxy_mode=proxy_mode, raw=raw),
+            )
         result = await get_ssh_manager().execute(
             command, name=name, timeout=float(timeout), work_dir=work_dir, proxy_mode=proxy_mode, raw=raw,
         )

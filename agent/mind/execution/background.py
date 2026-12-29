@@ -7,12 +7,12 @@ Token 影响：推迟等待时返回约 60 个 token 的回执，不追加模型
 
 from __future__ import annotations
 
+import json
 import time
 from typing import TYPE_CHECKING, List
 
 from agent.mind.execution.messages import _fetch_new_messages
 from core.log import log
-from core.tool_errors import ErrorCause, tool_error
 
 if TYPE_CHECKING:
     from agent.messages import Everything
@@ -29,10 +29,10 @@ def deferred_wait(*, needs_attention: bool, new_input: bool) -> str | None:
     if not needs_attention and not new_input:
         return None
     reason = "同批已有失败或未确认回执" if needs_attention else "本轮决策期间有新消息到达"
-    return tool_error(
-        f"{reason}，本次未进入等待", cause=ErrorCause.STATE, code="WAIT_DEFERRED", retryable=True,
-        hint="后台任务未取消。先核对回执和来信，未知结果勿重复执行；需要时可再次等待。",
-    )
+    return json.dumps({
+        "ok": True, "done": False, "reason": "interrupted", "code": "WAIT_DEFERRED",
+        "hint": f"{reason}，本次未进入等待，后台任务未取消。核对回执和来信后可再次等待。",
+    }, ensure_ascii=False)
 
 
 def _format_running_tasks(tasks: List["BackgroundTaskInfo"]) -> str:

@@ -19,13 +19,14 @@ import os
 import sys
 import threading
 import traceback
+from collections.abc import Callable
+from typing import Any
 
 # 单行输出帧上限：父进程 StreamReader 缓冲有限，超长行按片切分
 _FRAME_TEXT_CHUNK = 60000
 
 _real_stdout = sys.stdout
 _send_lock = threading.Lock()
-_call_seq = 0
 
 
 def _apply_limits() -> None:
@@ -77,6 +78,10 @@ class _FrameWriter:
 class ToolError(RuntimeError):
     """工具调用失败（message 即工具侧错误文本，含修复指引）。"""
 
+    def __init__(self, message: str, *, call_id: int = 0) -> None:
+        super().__init__(message)
+        self.call_id = call_id
+
 
 def _interactive_blocked(*_args, **_kwargs):
     raise RuntimeError("脚本内不可交互输入（input() 已禁用）；需要用户输入请在脚本外进行")
@@ -88,36 +93,38 @@ class _ToolsProxy:
     成功返回工具结果字符串；失败抛 ToolError（可 try/except 捕获后继续）。
     """
 
-    def __getattr__(self, name: str):
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sequence = 0
+
+    def __getattr__(self, name: str) -> Callable[..., str]:
         if name.startswith("_"):
             raise AttributeError(name)
 
-        def _call(**kwargs):
-            global _call_seq
-            _call_seq += 1
-            _send({"f": "call", "id": _call_seq, "tool": name, "args": kwargs})
-            line = sys.stdin.readline()
-            if not line:
-                raise ToolError("与宿主的连接已断开（运行被终止）")
-            frame = json.loads(line)
-            if frame.get("ok"):
-                return frame.get("result", "")
-            raise ToolError(frame.get("error") or "工具调用失败")
+        def _call(**kwargs: Any) -> str:
+            return self._invoke(name, kwargs)
 
         return _call
 
-    def list(self) -> str:
-        """列出脚本内可调用的工具（名称 + 一句话描述，JSON 文本）。"""
-        global _call_seq
-        _call_seq += 1
-        _send({"f": "call", "id": _call_seq, "tool": "__list__", "args": {}})
-        line = sys.stdin.readline()
+    def _invoke(self, name: str, kwargs: dict[str, Any]) -> str:
+        # 一个 stdin 对应一次完整往返，多线程脚本也不能读走其他调用的回执。
+        with self._lock:
+            call_id = self._sequence + 1
+            _send({"f": "call", "id": call_id, "tool": name, "args": kwargs})
+            self._sequence = call_id
+            line = sys.stdin.readline()
         if not line:
             raise ToolError("与宿主的连接已断开（运行被终止）")
         frame = json.loads(line)
+        if frame.get("id") != call_id:
+            raise ToolError("子调用回执序号不匹配，请先核对实际状态")
         if frame.get("ok"):
             return frame.get("result", "")
-        raise ToolError(frame.get("error") or "工具目录获取失败")
+        raise ToolError(frame.get("error") or "工具调用失败", call_id=call_id)
+
+    def list(self, name: str = "") -> str:
+        """空参返回可用目录，点名时返回该工具当前的完整 JSON 参数声明。"""
+        return self._invoke("__list__", {"name": name})
 
 
 def main() -> int:
@@ -137,15 +144,20 @@ def main() -> int:
         "input": _interactive_blocked,
     }
     error = None
+    failed_call = 0
     try:
         exec(compile(source, script_path, "exec"), globals_ns)
-    except SystemExit:
-        pass  # exit() 视为正常结束
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            error = traceback.format_exc(limit=8)
+    except ToolError as exc:
+        failed_call = exc.call_id
+        error = traceback.format_exc(limit=8)
     except BaseException:
         error = traceback.format_exc(limit=8)
     sys.stdout.flush()
     sys.stderr.flush()
-    _send({"f": "done", "ok": error is None, "error": error})
+    _send({"f": "done", "ok": error is None, "error": error, "failed_call": failed_call})
     return 0 if error is None else 1
 
 

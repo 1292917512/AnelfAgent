@@ -137,6 +137,7 @@ def _round_failures(tool_chain: list[dict], tool_calls: list["ToolCall"]) -> _Ro
     """每条回执只解析一次，计数与失败提示共用本批实际返回的结果。"""
     results = latest_tool_results(tool_chain)
     matched = 0
+    progress = False
     briefs: list[str] = []
     for call in tool_calls:
         message = results.get(call.id)
@@ -144,11 +145,14 @@ def _round_failures(tool_chain: list[dict], tool_calls: list["ToolCall"]) -> _Ro
             continue
         matched += 1
         payload = parse_tool_result_json(message.get("content") or "")
-        if error := operation_receipt(call.name, payload).error:
+        receipt = operation_receipt(call.name, payload)
+        if receipt.status == "incomplete":
+            progress = True
+        if error := receipt.error:
             if len(error) > _ERROR_BRIEF_MAX:
                 error = error[:_ERROR_BRIEF_MAX] + "…"
             briefs.append(f"{call.name}: {error}")
-    return _RoundFailures(matched > 0 and len(briefs) == matched, briefs)
+    return _RoundFailures(not progress and matched > 0 and len(briefs) == matched, briefs)
 
 
 def _append_assistant_msg(

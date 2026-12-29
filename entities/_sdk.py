@@ -141,6 +141,7 @@ __all__ = [
     "AdapterRequest", "ImageGenAdapter", "ImageGenParams", "ImageResults", "OpenAIImagesAdapter",
     "register_image_adapter", "MediaClient", "MediaOutcomeUnknown", "check_base_resp", "host_root",
     "request_execution_stop", "get_execution_signal", "current_tool_deadline", "ExecutionSignal", "ToolCancelled",
+    "get_background_registry", "submit_background_tool",
     "get_model_api", "ModelAPI", "ModelType", "ModelResult", "ModelCallError", "LLMNotConfiguredError",
     "ChatResult", "ImageContent", "VideoContent", "MusicResult",
     "BoxAnswer", "BoxQuestion", "ChoiceQuestion", "NoulQuestion", "NoulCriteria", "ScoreQuestion", "Question",
@@ -373,6 +374,22 @@ def get_background_registry() -> BackgroundTaskRegistry | None:
         return require_runtime().mind.background_tasks
     except Exception:
         return None
+
+
+def submit_background_tool(kind: str, description: str, operation: Callable[[], Awaitable[str]]) -> str:
+    """仅按显式请求托管工具操作。受理失败时不降级为前台重跑。"""
+    registry = get_background_registry()
+    if registry is None:
+        return tool_error("后台任务系统未就绪", cause=ErrorCause.STATE, outcome="not_started")
+    try:
+        task_id = registry.submit(get_owner_scope(), kind, description, operation)
+    except RuntimeError as exc:
+        return tool_error(str(exc), cause=ErrorCause.STATE, outcome="not_started")
+    return json.dumps({
+        "ok": True, "background": True, "status": "accepted", "task_id": task_id,
+        "hint": "尚未完成，可继续处理其他输入或用 wait_background_tasks 等待。来信可唤醒等待，完成后通知原会话。"
+                "依赖此结果的操作请先核对终态。",
+    }, ensure_ascii=False)
 
 
 def get_context_usage() -> ContextUsage | None:

@@ -21,6 +21,7 @@ class ExecutionSignal:
         self.run_id = run_id
         self.event = asyncio.Event()
         self.reason = ""
+        self._children: set[ExecutionSignal] = set()
 
     @property
     def cancelled(self) -> bool:
@@ -38,6 +39,19 @@ class ExecutionSignal:
         """由执行控制器置位；信号一旦停止不能复位。"""
         self.reason = reason
         self.event.set()
+        for child in tuple(self._children):
+            child.request(reason)
+
+    @contextmanager
+    def child(self) -> Iterator[ExecutionSignal]:
+        """父执行停止时通知在途子操作，单次子操作超时不撤销父执行或同批其他操作。"""
+        self.checkpoint()
+        signal = ExecutionSignal(self.scope, self.run_id)
+        self._children.add(signal)
+        try:
+            yield signal
+        finally:
+            self._children.discard(signal)
 
 
 class ToolCancelled(asyncio.CancelledError):

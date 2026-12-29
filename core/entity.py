@@ -30,7 +30,13 @@ from typing import Any, Callable, Dict, List, Optional, Type
 
 from pydantic import TypeAdapter, ValidationError
 
-from core.cancellation import ToolCancelled, current_tool_deadline, get_execution_signal
+from core.cancellation import (
+    ExecutionSignal,
+    ToolCancelled,
+    current_tool_deadline,
+    execution_signal,
+    get_execution_signal,
+)
 from core.event_bus import EVENT_TRACE_CALL_END, EVENT_TRACE_CALL_START, event_bus
 from core.exceptions import catch_exceptions
 from core.log import log
@@ -38,14 +44,26 @@ from core.observation import ExecutionObservation
 from core.registration import caller_module, record_mapping, record_undo
 from core.sanitizer import sanitize_text
 from core.tags import tag_label
-from core.tool_arguments import invalid_arguments, parse_tool_arguments
+from core.tool_arguments import argument_error, invalid_arguments, parse_tool_arguments, unknown_arguments
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
-from core.tool_results import extract_error_text, parse_tool_result_json, redact_tool_result
+from core.tool_results import error_brief, extract_error_text, parse_tool_result_json, redact_tool_result
 
 
 async def _run_sync_tool(name: str, func: Callable[..., Any], kwargs: Dict[str, Any]) -> Any:
-    """同步工具无法取消线程；协作停止时等待其退出，避免会话先于副作用收尾。"""
-    task = asyncio.create_task(asyncio.to_thread(func, **kwargs), name=f"tool.sync:{name}")
+    """同步操作有独立停止信号。任务排在线程池中时也要在实际启动前检查取消。"""
+    owner = get_execution_signal() or ExecutionSignal()
+    with owner.child() as signal, execution_signal(signal):
+        return await _await_sync_tool(name, func, kwargs, owner, signal)
+
+
+async def _await_sync_tool(
+    name: str, func: Callable[..., Any], kwargs: Dict[str, Any], owner: ExecutionSignal, signal: ExecutionSignal,
+) -> Any:
+    def invoke() -> Any:
+        signal.checkpoint()
+        return func(**kwargs)
+
+    task = asyncio.create_task(asyncio.to_thread(invoke), name=f"tool.sync:{name}")
 
     def consume(done: asyncio.Task[Any]) -> None:
         if not done.cancelled() and done.exception() is not None:
@@ -55,8 +73,11 @@ async def _run_sync_tool(name: str, func: Callable[..., Any], kwargs: Dict[str, 
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        signal = get_execution_signal()
-        if signal is not None and signal.cancelled:
+        if not owner.cancelled:
+            # 外层预算耗尽或局部取消。给合作式工作线程收回进程的机会，不无限等待第三方阻塞调用。
+            signal.request("本次工具调用已取消或超时")
+            await asyncio.wait({task}, timeout=1.0)
+        else:
             log(f"执行已停止，等待同步工具安全退出: {name}", tag="实体")
             while not task.done():
                 try:
@@ -1219,9 +1240,9 @@ class EntityRegistry:
         except Exception as exc:
             result = error_from_exception(exc, action=f"工具 {name} 执行",
                                           retry_safe=bool(entity and entity.meta.get("concurrency_safe")))
-        error = extract_error_text(result)
+        payload = parse_tool_result_json(result)
+        error = extract_error_text(payload)
         if error:
-            payload = parse_tool_result_json(result)
             if isinstance(payload, dict):
                 payload["diagnostic"] = {"tool": name, "call_id": call_id, **trace}
                 result = sanitize_text(json.dumps(payload, ensure_ascii=False))
@@ -1232,8 +1253,15 @@ class EntityRegistry:
             **identity, "duration_ms": duration, "success": not bool(error),
             "error": error, "result_preview": observed_result[:_EVENT_PREVIEW_LEN],
         })
-        log(f"◀ 工具{'失败' if error else '完成'} {labels}: {observed_result[:_LOG_RESULT_PREVIEW_LEN]}",
-            "WARNING" if error else "DEBUG", tag="实体")
+        if error:
+            detail = error_brief(sanitize_text(error), _LOG_RESULT_PREVIEW_LEN)
+            cause_id = payload.get("cause_call_id") if isinstance(payload, dict) else None
+            if isinstance(cause_id, str) and len(cause_id) == 32 and all(c in "0123456789abcdef" for c in cause_id):
+                log(f"◀ 工具失败 {labels}{tag_label('cause_call_id', cause_id)}: {detail}", "INFO", tag="实体")
+            else:
+                log(f"◀ 工具失败 {labels}: {detail}", "WARNING", tag="实体")
+        else:
+            log(f"◀ 工具完成 {labels}: {observed_result[:_LOG_RESULT_PREVIEW_LEN]}", "DEBUG", tag="实体")
         return result
 
     @classmethod
@@ -1258,14 +1286,14 @@ class EntityRegistry:
             )
             return tool_error(
                 f"工具 '{name}' 不存在或当前不可用，请勿猜测工具名。",
-                cause=ErrorCause.NOT_FOUND, retryable=False, code="TOOL_NOT_FOUND",
+                cause=ErrorCause.NOT_FOUND, retryable=False, code="TOOL_NOT_FOUND", outcome="not_started",
                 hint='先用 list_entity_methods 查询分组的方法与参数；检查工具门控、沉睡与启用状态。',
                 available_groups=groups, suggested_tools=suggested,
             )
         if not entity.enabled:
-            return tool_error(f"工具已禁用: {name}", cause=ErrorCause.STATE, retryable=False, code="TOOL_DISABLED", hint="该工具未执行；检查工具启用状态")
+            return tool_error(f"工具已禁用: {name}", cause=ErrorCause.STATE, retryable=False, code="TOOL_DISABLED", outcome="not_started", hint="该工具未执行；检查工具启用状态")
         if entity.func is None:
-            return tool_error(f"工具无执行函数: {name}", cause=ErrorCause.STATE, retryable=False, code="TOOL_UNAVAILABLE", hint="检查模块是否已完成注册")
+            return tool_error(f"工具无执行函数: {name}", cause=ErrorCause.STATE, retryable=False, code="TOOL_UNAVAILABLE", outcome="not_started", hint="检查模块是否已完成注册")
 
         try:
             kwargs = parse_tool_arguments(arguments, repair=True)
@@ -1277,21 +1305,13 @@ class EntityRegistry:
         kwargs = _coerce_kwargs_types(params, _unwrap_nested_arguments(params, kwargs))
         type_error = _validate_param_types(params, kwargs)
         if type_error:
-            return tool_error(f"参数类型错误: {type_error}", cause=ErrorCause.PARAM,
-                              retryable=False, code="TOOL_ARGUMENTS_INVALID",
-                              hint="请按工具 schema 声明的类型传参后重试")
+            return argument_error(f"参数类型错误: {type_error}", hint="请按工具 schema 声明的类型传参后重试")
         if not _func_accepts_var_kwargs(entity.func):
             declared = {p.name for p in params}
             declared.add("_timeout")
             unknown = sorted(kwargs.keys() - declared)
             if unknown:
-                log(f"工具参数拦截: {name} 收到未知参数 {unknown}", "WARNING", tag="实体")
-                hint = "工具尚未执行，请按 valid_params 修正参数名。"
-                if "timeout" in unknown:
-                    hint += "如需指定本次工具调用的超时，请使用 _timeout（秒）。"
-                return tool_error(f"参数错误: 工具 {name} 不接受参数 {unknown}",
-                                  cause=ErrorCause.PARAM, retryable=False, code="TOOL_ARGUMENTS_INVALID",
-                                  valid_params=sorted(declared), hint=hint)
+                return unknown_arguments(name, unknown, declared, kwargs)
 
         ai_timeout = kwargs.pop("_timeout", None)
 
@@ -1303,15 +1323,13 @@ class EntityRegistry:
             try:
                 signature.bind(**kwargs)
             except TypeError as exc:
-                return tool_error(f"工具参数不完整或不匹配: {exc}", cause=ErrorCause.PARAM,
-                                  retryable=False, code="TOOL_ARGUMENTS_INVALID",
-                                  hint="按工具 schema 补齐必填参数并检查参数名")
+                return argument_error(f"工具参数不完整或不匹配: {exc}", hint="按工具 schema 补齐必填参数并检查参数名")
 
         try:
             tool_timeout = _resolve_tool_timeout(entity, kwargs, ai_timeout, timeout)
         except (OverflowError, ValueError) as exc:
             message = "超时秒数超出有效范围" if isinstance(exc, OverflowError) else str(exc)
-            return tool_error(message, cause=ErrorCause.PARAM, retryable=False, code="TOOL_ARGUMENTS_INVALID")
+            return argument_error(message)
 
         # 声明 timeout=0 的工具自行管理动态请求预算；显式 _timeout 仍保持最高优先级。
         deadline = asyncio.timeout(tool_timeout if tool_timeout else None)

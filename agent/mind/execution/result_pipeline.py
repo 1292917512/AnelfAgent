@@ -287,6 +287,7 @@ _TASK_FIELDS = (
     "status", "mode", "background", "task_id", "done", "task_success", "completion_ready",
     "needs_review", "completed", "succeeded", "failed", "total", "delegation_ids", "pending_ids",
     "reason", "timed_out", "timeout_seconds", "elapsed_seconds", "output_bytes", "phase",
+    "calls", "completed_calls", "omitted_calls", "pending_tool", "cause_call_id",
 )
 
 
@@ -333,6 +334,7 @@ def _receipt_summary(output: str, trimmed: str) -> str | None:
         if isinstance(value := payload.get(key), (str, bool))
     }
     summary.update(delivery)
+    summary.update(_subcall_fields(payload))
     if error and "error" not in summary:
         summary["error"] = error[:500]
     for key in _TASK_FIELDS:
@@ -357,6 +359,30 @@ def _receipt_summary(output: str, trimmed: str) -> str | None:
                                  if key in {"tool", "call_id", "request_id", "scope", "message_id"}}
     summary["_truncated"] = True
     return json.dumps(summary, ensure_ascii=False)
+
+
+def _subcall_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """仅保留可复核的步骤、状态与编号，丢弃嵌套正文和私有字段。"""
+    counts = payload.get("call_counts")
+    if not isinstance(counts, dict):
+        return {}
+    states = {"ok", "accepted", "unknown", "error", "incomplete", "lookup", "not_started"}
+    fields: dict[str, Any] = {"call_counts": {
+        k: n for k, n in counts.items() if k in states and type(n) is int and n >= 0
+    }}
+    if isinstance(steps := payload.get("receipts"), list):
+        rows: list[dict[str, Any]] = []
+        for row in steps[-12:]:
+            if (not isinstance(row, dict) or type(row.get("step")) is not int
+                    or not isinstance(row.get("tool"), str) or len(row["tool"]) > 100
+                    or not isinstance(row.get("status"), str) or row["status"] not in states):
+                continue
+            entry = {k: row[k] for k in ("step", "tool", "status")}
+            if isinstance(ids := row.get("task_ids"), list):
+                entry["task_ids"] = [i for i in ids[:4] if isinstance(i, str) and len(i) <= 80]
+            rows.append(entry)
+        fields["receipts"] = rows
+    return fields
 
 
 def _trim_json_value(value: Any) -> Any:

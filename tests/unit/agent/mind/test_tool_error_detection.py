@@ -126,6 +126,11 @@ def _named_calls(*names: str) -> list[ToolCall]:
 
 
 class TestCollectRoundErrorBriefs:
+    def test_partial_execution_is_not_a_failed_round(self) -> None:
+        receipt = '{"outcome":"incomplete","call_counts":{"ok":1},"error":"assert after write"}'
+        failures = _round_failures(_chain(receipt), _named_calls("run_python"))
+        assert not failures.all_failed and failures.briefs == ["run_python: assert after write"]
+
     def test_wait_failure_is_reported_but_timeout_does_not_consume_error_budget(self) -> None:
         calls = _named_calls("wait_background_tasks")
         failed = _round_failures(_chain('{"ok":true,"reason":"completed","task_success":false}'), calls)

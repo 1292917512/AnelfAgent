@@ -268,7 +268,13 @@ CLI 会话。授权失效后暂停查询，更新凭据文件或重新扫码后�
 （Windows Job Object / POSIX 进程组），停止输出读取任务后由管理器排空管道，最后删除临时脚本；
 stdin/stdout JSON 行协议桥接注册表工具（runner.py 纯 stdlib 按路径直执）；每次子调用过统一审批门
 + `EntityRegistry.execute_tool`；输出/编排/交互类工具脚本内不可用（排除即「脚本不能回复用户」）；
-子调用结果头尾截断（脚本可用 offset/limit 自行分页精读）。否决 OS 级沙箱的决策见
+脚本内用 `tools.list('工具名')` 获取实时参数声明。子调用结果完整交付，超过传输上限时明确报错，
+可按工具支持的分页参数分段读取。脚本中断不会回滚子调用，`call_counts` 与最近十二步 `receipts`
+区分工具执行状态和脚本自身结果。应优先核实未知操作，避免重复执行已经完成或受理的步骤。
+
+`run_python` 和 `ssh_exec` 可显式指定 `run_in_background=true`。任务 ID 只代表受理，
+实际结果由后台任务注册表交还原会话。等待期间有来信可提前返回，后台任务继续运行。
+等待结束、停止等待和停止任务是独立操作。否决 OS 级沙箱的决策见
 [设计决策](design-decisions.md)。
 
 ## 用户 hook 事件面（agent/hooks/ + services/hooks.py + web/routers/hooks.py）

@@ -352,7 +352,7 @@ async def execute_tool_calls(
         if input_revised is not None and await input_revised():
             return revision_notice()
         if journal is None:
-            return None
+            return wait_notice(tc)
 
         async def persist() -> None:
             assert journal is not None
@@ -362,15 +362,23 @@ async def execute_tool_calls(
         await finish_owned(asyncio.create_task(persist()))
         if input_revised is not None and await input_revised():
             return revision_notice()
+        if notice := wait_notice(tc):
+            return notice
         started.add(tc.id)
         return None
 
     needs_attention = False
 
+    def wait_notice(tc: ToolCall) -> str | None:
+        """审批和派发落账也可能跨过新输入，按决策时看到的版本复核。"""
+        if tc.name != "wait_background_tasks":
+            return None
+        new_input = message_revision is not None and mind.pfc.message_revision != message_revision
+        return deferred_wait(needs_attention=needs_attention, new_input=new_input)
+
     async def _run_one(tc: ToolCall) -> str:
-        if tc.name == "wait_background_tasks" and tc.id not in blocked_results:
-            new_input = message_revision is not None and mind.pfc.message_revision != message_revision
-            if reason := deferred_wait(needs_attention=needs_attention, new_input=new_input):
+        if tc.id not in blocked_results:
+            if reason := wait_notice(tc):
                 blocked_results[tc.id] = reason
         if tc.id in blocked_results:
             return blocked_results[tc.id]
@@ -378,7 +386,8 @@ async def execute_tool_calls(
             early_output = await early_prefix.collect(tc)
             if early_output is not _EARLY_MISS:
                 return early_output
-        if tc.id in tracked_writes or (input_revised is not None and tc.id in writes):
+        if (tc.id in tracked_writes or (input_revised is not None and tc.id in writes)
+                or (tc.name == "wait_background_tasks" and message_revision is not None)):
             return await execute_one_tool(mind, tc, iteration, anything, before_dispatch=before_dispatch)
         return await execute_one_tool(mind, tc, iteration, anything)
 

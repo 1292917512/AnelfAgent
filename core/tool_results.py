@@ -87,7 +87,7 @@ ToolResultStatus = Literal["ok", "error", "accepted", "unknown", "incomplete"]
 
 def pending_task_ids(payload: Any) -> tuple[str, ...] | None:
     """识别异步受理回执。空元组表示工具尚未提供可核验的任务句柄。"""
-    if not isinstance(payload, dict) or payload.get("outcome") == "unknown":
+    if not isinstance(payload, dict) or payload.get("outcome") in ("unknown", "incomplete"):
         return None
     if payload.get("mode") == "background" and "delegation_ids" in payload:
         ids = payload.get("delegation_ids")
@@ -110,6 +110,8 @@ def tool_result_status(payload: Any) -> ToolResultStatus:
         return "ok"
     if payload.get("outcome") == "unknown":
         return "unknown"
+    if payload.get("outcome") == "incomplete":
+        return "incomplete"
     if _tracked_submission(payload):
         return "accepted"
     pending = pending_task_ids(payload)
@@ -122,6 +124,15 @@ def tool_result_status(payload: Any) -> ToolResultStatus:
     if payload.get("mode") == "completed" and payload.get("completion_ready") is False:
         return "incomplete"
     return "ok"
+
+
+def error_brief(text: str, limit: int = _FALLBACK_BRIEF_MAX) -> str:
+    """单行诊断兼顾开头的操作和末尾的异常原因。"""
+    line = " ".join(text.split())
+    if len(line) <= limit:
+        return line
+    head = limit // 2
+    return line[:head] + "…" + line[-(limit - head):]
 
 
 def extract_error_text(payload: Any) -> str:
@@ -145,19 +156,17 @@ def extract_error_text(payload: Any) -> str:
             value = payload.get(key)
             if value and str(value).strip():
                 if key == "stderr" and rc is not None:
-                    brief = f"命令退出码 {rc}；stderr: {' '.join(str(value).split())}"
-                    return brief[:_FALLBACK_BRIEF_MAX] + ("…" if len(brief) > _FALLBACK_BRIEF_MAX else "")
+                    return error_brief(f"命令退出码 {rc}；stderr: {value}")
                 return str(value)
         stdout = payload.get("stdout")
         if isinstance(stdout, str) and stdout.strip():
             prefix = f"命令退出码 {rc}；" if rc is not None else ""
-            brief = f"{prefix}stdout: {' '.join(stdout.split())}"
-            return brief[:_FALLBACK_BRIEF_MAX] + ("…" if len(brief) > _FALLBACK_BRIEF_MAX else "")
+            return error_brief(f"{prefix}stdout: {stdout}")
         notes = payload.get("notes")
         if isinstance(notes, list) and notes:
             text = "；".join(str(n) for n in notes if n)
             if text:
-                return text[:_FALLBACK_BRIEF_MAX] + ("…" if len(text) > _FALLBACK_BRIEF_MAX else "")
+                return error_brief(text)
         if rc is not None:
             return f"命令退出码 {rc}（无错误输出）"
         return "工具返回失败但未提供错误详情"

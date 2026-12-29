@@ -32,12 +32,18 @@ from agent.mind.background.evidence import TaskEvidence
 from agent.mind.background.output import TaskOutput
 from core.activity import EVENT_BACKGROUND_TASK_UPDATED, activity_ancestors, current_activity_id
 from core.async_helper import wait_for_event
-from core.cancellation import get_execution_signal
+from core.cancellation import (
+    ExecutionSignal,
+    ToolCancelled,
+    current_tool_deadline,
+    execution_signal,
+    get_execution_signal,
+)
 from core.event_bus import event_bus
 from core.log import log
 from core.tags import tag_label
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
-from core.tool_results import extract_error_text
+from core.tool_results import extract_error_text, parse_tool_result_json, redact_tool_result, tool_result_status
 
 # 等待循环的轮询粒度（秒）：平衡事件响应延迟与空转开销
 _POLL_INTERVAL = 1.0
@@ -158,7 +164,7 @@ class BackgroundTaskRegistry:
         self._waiters: dict[str, dict[asyncio.Event, bool]] = {}
         self._alert_revision = 0
         self._wait_targets: dict[str, list[str]] = {}
-        self._tasks: set[asyncio.Task[Any]] = set()
+        self._tasks: dict[asyncio.Task[Any], ExecutionSignal | None] = {}
         self._closing = False
         # 运行时注入主循环，工作线程完成任务时经 call_soon_threadsafe 回到循环。
         self._loop = loop
@@ -224,37 +230,57 @@ class BackgroundTaskRegistry:
             self._publish(task_id)
             return task_id
 
-    def _track(self, operation: Coroutine[Any, Any, Any], *, name: str) -> asyncio.Task[Any]:
+    def _track(
+        self, operation: Coroutine[Any, Any, Any], *, name: str, signal: ExecutionSignal | None = None,
+    ) -> asyncio.Task[Any]:
         """持有后台协程，关停时统一等待或取消。"""
         task = asyncio.create_task(operation, name=name)
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._tasks[task] = signal
+        task.add_done_callback(self._tasks.pop)
         return task
+
+    def _stop_task(self, task: asyncio.Task[Any]) -> None:
+        """先通知操作内的同步工具收束，再取消协程。不会停止发起操作的主思维。"""
+        if task.done() or task.cancelling():
+            return
+        if signal := self._tasks.get(task):
+            signal.request("后台任务已停止")
+        task.cancel()
 
     def submit(self, scope: str, kind: str, description: str,
                operation: Callable[[], Awaitable[str]]) -> str:
-        """提交返回 JSON 的工具操作，保留结果并按会话通知完成。"""
+        """托管单个工具操作。保留轮次归属，停止信号和运行时限独立于提交调用。"""
         if self._closing:
             raise RuntimeError("后台任务服务正在关闭")
         task_id = self.register(scope, kind, description)
+        signal = ExecutionSignal(scope, self._records[task_id].info.turn_id)
 
         async def run() -> None:
             token = current_background_task_id.set(task_id)
+            deadline = current_tool_deadline.set(None)
             try:
-                result = await operation()
-                success = not extract_error_text(result)
-                self.complete(task_id, success, result)
+                with execution_signal(signal):
+                    result = await operation()
+                payload = parse_tool_result_json(result)
+                status = tool_result_status(payload)
+                success = status not in {"error", "unknown"} and not extract_error_text(payload)
+                self.complete(task_id, success, redact_tool_result(result), completion_ready=status == "ok")
+            except ToolCancelled as exc:
+                self.complete(task_id, False, redact_tool_result(exc.result))
+                raise
             except Exception as exc:
                 self.complete(task_id, False, error_from_exception(exc, action=description))
             finally:
+                current_tool_deadline.reset(deadline)
                 current_background_task_id.reset(token)
 
-        task = self._track(run(), name=f"background.{kind}.{task_id}")
+        task = self._track(run(), name=f"background.{kind}.{task_id}", signal=signal)
 
         def finish_cancelled(done: asyncio.Task[Any]) -> None:
             if done.cancelled():
                 self.complete(task_id, False, tool_error(
-                    "后台任务已取消", cause=ErrorCause.STATE, retryable=False, cancelled=True,
+                    "后台任务已取消，请核验已发生的操作", cause=ErrorCause.STATE, retryable=False,
+                    cancelled=True, outcome="unknown",
                 ))
 
         task.add_done_callback(finish_cancelled)
@@ -263,7 +289,7 @@ class BackgroundTaskRegistry:
         def cancel() -> bool:
             if task.done():
                 return False
-            loop.call_soon_threadsafe(task.cancel)
+            loop.call_soon_threadsafe(self._stop_task, task)
             return True
 
         self.attach_killer(task_id, cancel)
@@ -294,7 +320,7 @@ class BackgroundTaskRegistry:
             if rec.stall_timer is not None:
                 rec.stall_timer.cancel()
         for task in list(self._tasks):
-            task.cancel()
+            self._stop_task(task)
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
@@ -781,10 +807,12 @@ class BackgroundTaskRegistry:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return WaitResult(reason="timeout")
-                await wait_for_event(event, min(_POLL_INTERVAL, remaining) if should_abort is not None else remaining)
                 event.clear()
                 if should_abort is not None and await should_abort():
                     return WaitResult(reason="interrupted")
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    await wait_for_event(event, min(_POLL_INTERVAL, remaining) if should_abort is not None else remaining)
 
     # ------------------------------------------------------------------
     # 内部

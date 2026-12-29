@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, Tuple, TypeVar
 
 from core.log import log
 from core.observation import ExecutionObservation
-from core.tool_results import extract_error_text
+from core.tool_results import error_brief, extract_error_text, parse_tool_result_json, pending_task_ids
 
 from ._sdk import get_current_scope
 
@@ -50,12 +50,13 @@ class ToolOp:
     duration_ms: int
 
 
-def _classify_tool_result(result: Any) -> Tuple[bool, str]:
-    """复用执行器的错误归纳，保留有界诊断证据供动态态势使用。"""
-    if not isinstance(result, str):
-        return True, ""
-    error = extract_error_text(result)
-    return not bool(error), " ".join(error.split())[:120]
+def _classify_tool_result(result: Any) -> Tuple[bool, str] | None:
+    """未完成的受理回执不计入操作成败，其余复用执行器的错误归纳。"""
+    payload = parse_tool_result_json(result) if isinstance(result, str) else result
+    if pending_task_ids(payload) is not None:
+        return None
+    error = extract_error_text(payload)
+    return not bool(error), error_brief(error, 120)
 
 
 def track_ops(
@@ -97,7 +98,10 @@ def track_ops(
                 if exc is not None:
                     ok, note = False, f"{type(exc).__name__}: {exc}"[:120]
                 else:
-                    ok, note = _classify_tool_result(result)
+                    classified = _classify_tool_result(result)
+                    if classified is None:
+                        return
+                    ok, note = classified
                 sink(ToolOp(
                     scope=get_current_scope(), tool=tool_name, target=target,
                     targets=targets, arguments=arguments, ok=ok, note=note,
