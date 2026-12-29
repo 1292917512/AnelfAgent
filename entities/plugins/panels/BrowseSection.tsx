@@ -13,12 +13,14 @@ import { toast } from "@/stores/toast-store";
 import { pluginsApi, refreshPluginViews } from "./api";
 import type { MarketplacePluginEntry } from "./types";
 
+const firstPage = { offset: 0, version: "" };
+
 /** 浏览与安装：跨市场检索 + 直接来源安装 */
 export function BrowseSection({ onViewMarkets }: { onViewMarkets: () => void }) {
   const { t } = useTranslation("plugins");
   const queryClient = useQueryClient();
   const [selection, setSelection] = useState<string | null>(null);
-  const [offset, setOffset] = useState(0);
+  const [{ offset, version }, setPage] = useState(firstPage);
   const [showSource, setShowSource] = useState(false);
   const [selected, setSelected] = useState<MarketplacePluginEntry | null>(null);
   const markets = useQuery({
@@ -42,13 +44,21 @@ export function BrowseSection({ onViewMarkets }: { onViewMarkets: () => void }) 
   const pageSize = 36;
   const search = useQuery({
     enabled: hasMarkets,
-    queryKey: ["plugins-search", keyword, marketplace, offset],
-    queryFn: ({ signal }) => pluginsApi.search(keyword, marketplace, offset, pageSize, signal).then((r) => r.data),
+    queryKey: ["plugins-search", keyword, marketplace, offset, version],
+    queryFn: ({ signal }) => pluginsApi.search(keyword, marketplace, offset, pageSize, signal, version).then((r) => r.data),
     retry: false,
     throwOnError: false,
   });
 
   const result = hasMarkets ? search.data : undefined;
+  const unavailable = Object.keys(result?.errors ?? {});
+  const restart = result?.restart_required || unavailable.length > 0;
+  const goTo = (next: number) => setPage(next > 0 && result ? { offset: next, version: result.catalog_version } : firstPage);
+  const reloadFirst = () => {
+    if (!offset) return void search.refetch();
+    void queryClient.invalidateQueries({ queryKey: ["plugins-search", keyword, marketplace, 0] });
+    setPage(firstPage);
+  };
 
   const retry = async () => {
     if (markets.error) {
@@ -88,29 +98,31 @@ export function BrowseSection({ onViewMarkets }: { onViewMarkets: () => void }) 
     <Card title={t("browse")} actions={<Button variant="primary" onClick={() => setShowSource(true)}>
       <Download size={15} />{t("installFromSource")}</Button>}>
       {hasMarkets && <div className="mb-4 grid gap-2 sm:grid-cols-[minmax(10rem,14rem)_1fr]">
-        <Select aria-label={t("marketplaces")} value={marketplace} onChange={(e) => { setSelection(e.target.value); setOffset(0); }}>
+        <Select aria-label={t("marketplaces")} value={marketplace} onChange={(e) => { setSelection(e.target.value); setPage(firstPage); }}>
           {active.map((market) => <option key={market.name} value={market.name}>{market.name}</option>)}
           <option value="">{t("allMarkets")}</option>
         </Select>
-        <Input value={query} onChange={(e) => { setQuery(e.target.value); setOffset(0); }} aria-label={t("search")} placeholder={t("searchPlaceholder")} />
+        <Input value={query} onChange={(e) => { setQuery(e.target.value); setPage(firstPage); }} aria-label={t("search")} placeholder={t("searchPlaceholder")} />
       </div>}
       <AsyncState pending={markets.isPending || (hasMarkets && search.isPending)} error={markets.error || (hasMarkets && search.error)}
         retry={() => void retry()}>
-        {result?.errors && Object.keys(result.errors).length > 0 && <p role="status" className="mb-3 text-sm text-muted">
-          {t("partialSources", { names: Object.keys(result.errors).join(", ") })}</p>}
+        {restart && <div role="status" className="mb-3 flex flex-wrap items-center justify-between gap-2 text-sm text-muted">
+          <span>{unavailable.length ? t("partialSources", { names: unavailable.join(", ") }) : t("catalogChanged")}</span>
+          <Button size="sm" loading={search.isFetching} onClick={reloadFirst}>{t("reloadFirst")}</Button>
+        </div>}
         {!hasMarkets ? <EmptyState icon={Store} title={t(markets.data?.length ? "noActiveSources" : "noMarketplaces")}
           action={<Button onClick={onViewMarkets}>{t("viewMarkets")}</Button>} /> :
-          !result?.plugins.length ? <EmptyState icon={SearchX} title={t("noResults")} /> :
+          !result?.plugins.length ? (restart ? null : <EmptyState icon={SearchX} title={t("noResults")} />) :
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
             {result.plugins.map((entry) => <PluginCard key={`${entry.marketplace}:${entry.name}`}
               title={entry.name} description={entry.description} meta={[entry.marketplace, entry.category].filter(Boolean).join(" · ")}
               status={entry.installed && <Badge variant="ok">{t("installedBadge")}</Badge>} onOpen={() => setSelected(entry)} />)}
           </div>}
-        {result && (offset > 0 || result.next_offset != null) && <nav className="mt-4 flex flex-wrap items-center justify-end gap-2" aria-label={t("pagination")}>
+        {result && !restart && (offset > 0 || result.next_offset != null) && <nav className="mt-4 flex flex-wrap items-center justify-end gap-2" aria-label={t("pagination")}>
           {result.plugins.length > 0 && <span className="mr-auto text-xs text-muted">
             {t("range", { start: offset + 1, end: offset + result.plugins.length, total: result.count })}</span>}
-          <Button size="sm" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - pageSize))}>{t("prev")}</Button>
-          <Button size="sm" disabled={result.next_offset == null} onClick={() => setOffset(result.next_offset ?? offset)}>{t("next")}</Button>
+          <Button size="sm" disabled={!offset} onClick={() => goTo(offset - pageSize)}>{t("prev")}</Button>
+          <Button size="sm" disabled={result.next_offset == null} onClick={() => goTo(result.next_offset ?? offset)}>{t("next")}</Button>
         </nav>}
       </AsyncState>
       <Modal open={!!selected} onClose={() => setSelected(null)} dismissible={!busy} title={selected?.name} placement="right"

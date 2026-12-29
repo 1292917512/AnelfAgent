@@ -58,6 +58,8 @@ export const pluginsApi = {
     }),
 
   // 浏览检索
-  search: (q: string, marketplace: string, offset: number, limit: number, signal: AbortSignal) =>
-    api.get<SearchResult>("/entity/plugins/search", { ...lifecycleRequest, signal, params: { q, marketplace, offset, limit } }),
+  search: (q: string, marketplace: string, offset: number, limit: number, signal: AbortSignal, version = "") =>
+    api.get<SearchResult>("/entity/plugins/search", {
+      ...lifecycleRequest, signal, params: { q, marketplace, offset, limit, catalog_version: version },
+    }),
 };

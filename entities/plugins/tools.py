@@ -162,19 +162,22 @@ def plugin_operations(operation_id: str = "") -> str:
 
 
 @tool(name="search_plugins", group="plugins", concurrency_safe=True)
-async def search_plugins(query: str = "", marketplace: str = "", offset: int = 0, limit: int = 20) -> str:
-    """分页检索已订阅市场。count 为匹配总数，next_offset 为空表示已到末页。
+async def search_plugins(
+    query: str = "", marketplace: str = "", offset: int = 0, limit: int = 20, catalog_version: str = "",
+) -> str:
+    """分页检索已订阅市场。目录不完整或 restart_required 时按 hint 从首页重查或指定来源。
 
     Args:
         query: 检索关键词，留空列出目录条目。
         marketplace: 已启用的市场标识名，留空查询全部启用来源。首次读取按需联网，errors 标明未就绪或不可用的来源，count 只统计已返回的目录。
         offset: 起始位置，下一页使用结果中的 next_offset。
         limit: 每页条目数，1 至 100，默认 20。
+        catalog_version: 翻页时带上前一页返回的目录版本，检测来源变化。
     """
     if type(offset) is not int or type(limit) is not int or offset < 0 or not 1 <= limit <= 100:
         return tool_error("offset 须为非负整数，limit 须在 1 至 100 之间", cause=ErrorCause.PARAM, retryable=False)
     try:
-        return _safe_json(await asyncio.to_thread(_manager().search_page, query, marketplace, offset, limit))
+        return _safe_json(await asyncio.to_thread(_manager().search_page, query, marketplace, offset, limit, catalog_version))
     except Exception as exc:
         return error_from_exception(exc, action="检索插件目录")
 

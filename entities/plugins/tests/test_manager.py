@@ -138,6 +138,43 @@ class TestMarketplace:
         assert results[0]["name"] == "alpha"
         assert results[0]["installed"] is False
 
+    def test_incomplete_catalog_never_selects_a_source_or_advances_an_offset(self, manager, plugin_env) -> None:
+        slow = plugin_env.root / "other" / "marketplace.json"
+        slow.parent.mkdir()
+        catalog = json.dumps({"name": "other", "plugins": [{"name": "alpha", "source": "./alpha"}]})
+        slow.write_text(catalog, encoding="utf-8")
+        manager.add_marketplace("other", str(slow))
+        manager.add_marketplace("ready", self._make_marketplace(plugin_env))
+        first = manager.search_page("", "", 0, 1)
+        assert first["next_offset"] == 1 and first["catalog_version"]
+
+        slow.write_text("{", encoding="utf-8")
+        partial = manager.search_page("", "", 0, 1)
+        assert partial["count"] == 2 and partial["plugins"][0]["marketplace"] == "ready"
+        assert partial["next_offset"] is None and not partial["catalog_version"] and "other" in partial["errors"]
+        lost = manager.search_page("", "", 1, 1, first["catalog_version"])
+        assert lost["restart_required"] and not lost["plugins"] and lost["next_offset"] is None
+        with pytest.raises(PluginError, match="目录不完整.*ready.*marketplace"):
+            manager.install("alpha")
+        assert manager.inspect("alpha")["status"] == "unverified"
+        assert not manager.list_plugins()
+        plugin, source = manager.catalogs.resolve_entry("alpha", "ready")
+        assert (plugin.name, source.name) == ("alpha", "ready")
+        with pytest.raises(PluginError, match="目录不完整"):
+            manager.catalogs.resolve_entry("absent", "")
+
+        slow.write_text(catalog, encoding="utf-8")
+        with pytest.raises(PluginError, match="多个市场"):
+            manager.catalogs.resolve_entry("alpha", "")
+        next_page = manager.search_page("", "", 1, 2, first["catalog_version"])
+        assert [(item["marketplace"], item["name"]) for item in first["plugins"] + next_page["plugins"]] == [
+            ("other", "alpha"), ("ready", "alpha"), ("ready", "beta"),
+        ]
+        slow.write_text(catalog.replace("alpha", "gamma"), encoding="utf-8")
+        changed = manager.search_page("", "", 1, 1, first["catalog_version"])
+        assert changed["restart_required"] and not changed["errors"]
+        assert not changed["plugins"] and changed["next_offset"] is None
+
     def test_install_from_marketplace(self, manager, plugin_env):
         root = self._make_marketplace(plugin_env)
         manager.add_marketplace("mart", root)

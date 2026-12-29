@@ -416,17 +416,14 @@ class PluginManager:
     def search(self, query: str = "", marketplace: str = "") -> List[Dict[str, object]]:
         return self._catalogs.search(query, marketplace)
 
-    def search_page(self, query: str, marketplace: str, offset: int, limit: int | None) -> dict[str, object]:
-        """返回稳定顺序的目录分页，以及未能参与跨市场搜索的来源。"""
-        if offset < 0 or (limit is not None and not 1 <= limit <= 100):
-            raise PluginError("offset 须为非负整数，limit 须在 1 至 100 之间")
-        errors: dict[str, str] = {}
-        matches = self._catalogs.search(
-            query, marketplace, errors=errors, deadline=bounded_deadline(_BROWSE_SECONDS, reserve=0.15),
+    def search_page(
+        self, query: str, marketplace: str, offset: int, limit: int | None, catalog_version: str = "",
+    ) -> dict[str, object]:
+        """Web 和工具共用相同的检索预算和翻页规则。"""
+        return self._catalogs.search_page(
+            query, marketplace, offset, limit, catalog_version=catalog_version,
+            deadline=bounded_deadline(_BROWSE_SECONDS, reserve=0.15),
         )
-        end = offset + limit if limit is not None else len(matches)
-        return {"count": len(matches), "plugins": matches[offset:end],
-                "next_offset": end if end < len(matches) else None, "errors": errors}
 
     def _fetch_entry(self, entry: MarketplacePlugin,
                      marketplace: Optional[MarketplaceSource],

@@ -57,6 +57,8 @@ export interface MarketplacePluginEntry {
 export interface SearchResult {
   count: number;
   next_offset: number | null;
+  catalog_version: string;
+  restart_required: boolean;
   errors: Record<string, string>;
   plugins: MarketplacePluginEntry[];
 }

@@ -405,7 +405,7 @@ Web 与 AI 分页浏览共享一次目录等待预算，最多 3 秒，外层工
 
 配置页可单独启停或刷新来源，支持额外订阅 Git 仓库、本地市场目录、清单文件及 GitHub Topic。关闭来源会暂停发现和新安装，已装插件仍可使用。
 
-AI 用 `list_marketplaces` 查看来源，用 `toggle_marketplace(name, enabled)` 调整开关，用 `add_marketplace(name, source)` 添加自定义市场。`search_plugins(query, marketplace, offset, limit)` 返回分页结果和不可用来源。Topic 收录按星数排序的前 100 个未归档仓库，安装时检查清单。把条目的 `name` 和 `marketplace` 传给 `install_plugin`。同一仓库包含多个候选包时可用 `install_plugin_from_source(source, ref, subdir)` 指定子目录。后续启停、升级和移除均使用安装结果的 `name`。
+AI 用 `list_marketplaces` 查看来源，用 `toggle_marketplace(name, enabled)` 调整开关，用 `add_marketplace(name, source)` 添加自定义市场。`search_plugins` 返回分页结果和不可用来源。翻页同时传入 `next_offset` 对应的 `offset` 与 `catalog_version`。目录不完整时只展示可用首页，后续页面出现 `restart_required` 时回到首页重新获取。来源不齐时须明确指定市场才能预检或安装市场条目。Topic 收录按星数排序的前 100 个未归档仓库，安装时检查清单。把条目的 `name` 和 `marketplace` 传给 `install_plugin`。同一仓库包含多个候选包时可用 `install_plugin_from_source(source, ref, subdir)` 指定子目录。后续启停、升级和移除均使用安装结果的 `name`。
 
 ## 关键文件索引
 

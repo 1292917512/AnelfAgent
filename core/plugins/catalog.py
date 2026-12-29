@@ -1,13 +1,14 @@
 """市场目录、订阅与来源解析。目录读取和显式刷新按来源同步。
 
-模型可见：分页浏览在 errors 标明未就绪的来源，保留已取得的条目。
-Token 影响：仅未就绪时每个来源增加一条短说明。
+模型可见：目录不全时保留首页可用结果与失败来源，来源不确定时由调用方指定市场。
+Token 影响：翻页附带短版本号，无法续读时增加一条提示。
 缓存影响：沿用工具结果通道及本地目录快照，不改变提示前缀。
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import shutil
 import threading
@@ -327,14 +328,47 @@ class MarketplaceCatalogs:
                 })
         return results
 
+    def search_page(
+        self, query: str, marketplace: str, offset: int, limit: int | None, *,
+        catalog_version: str = "", deadline: float | None = None,
+    ) -> dict[str, object]:
+        """分页位置只对相同的有序来源和条目有效，部分目录只展示可用首页。"""
+        if offset < 0 or (limit is not None and not 1 <= limit <= 100):
+            raise PluginError("offset 须为非负整数，limit 须在 1 至 100 之间")
+        errors: dict[str, str] = {}
+        matches = self.search(query, marketplace, errors=errors, deadline=deadline)
+        version = ""
+        if not errors:
+            # 版本只描述翻页顺序与来源。安装状态变化不应导致偏移量失效。
+            keys = [(item["marketplace"], item["name"], item["url"], item["path"], item["subdir"]) for item in matches]
+            identity = json.dumps((query.strip().lower(), marketplace, keys), ensure_ascii=False, separators=(",", ":"))
+            version = hashlib.sha256(identity.encode()).hexdigest()[:16]
+        restart = bool(offset and (errors or (catalog_version and catalog_version != version)))
+        end = offset + limit if limit is not None else len(matches)
+        page: dict[str, object] = {
+            "count": len(matches), "plugins": [] if restart else matches[offset:end],
+            "next_offset": end if not restart and not errors and end < len(matches) else None,
+            "errors": errors, "catalog_version": version, "restart_required": restart,
+        }
+        if errors:
+            page["hint"] = "目录不完整，数量仅含已加载来源。可指定 marketplace 检索，或稍后从首页重查。"
+        elif restart:
+            page["hint"] = "目录条目已变动，请从 offset=0 重新查询。"
+        return page
+
     def resolve_entry(self, name: str,
                        marketplace: str) -> Tuple[MarketplacePlugin, MarketplaceSource]:
         """在市场目录中定位插件条目（未指定市场时全市场唯一匹配）。"""
         candidates: List[Tuple[MarketplacePlugin, MarketplaceSource]] = []
-        for source, catalog in self._available_catalogs(marketplace):
+        errors: dict[str, str] = {}
+        for source, catalog in self._available_catalogs(marketplace, errors):
             entry = catalog.find(name)
             if entry is not None:
                 candidates.append((entry, source))
+        if errors:
+            available = ", ".join(s.name for _, s in candidates)
+            hint = f"可用候选来源为 {available}，请指定 marketplace" if available else "请指定 marketplace 或稍后重查"
+            raise PluginError(f"市场目录不完整（{', '.join(errors)}），无法核实 '{name}' 的来源。{hint}")
         if not candidates:
             scope = f"市场 '{marketplace}'" if marketplace else "全部已订阅市场"
             raise PluginError(f"{scope}中未找到插件 '{name}'")

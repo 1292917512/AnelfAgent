@@ -77,10 +77,13 @@ def build_router() -> APIRouter:
         return [p.to_dict() for p in _manager().list_plugins()]
 
     @router.get("/search")
-    async def search_plugins(q: str = "", marketplace: str = "", offset: int = 0, limit: int | None = None) -> dict:
+    async def search_plugins(
+        q: str = "", marketplace: str = "", offset: int = 0,
+        limit: int | None = None, catalog_version: str = "",
+    ) -> dict:
         """跨市场检索可安装插件。"""
         try:
-            return await asyncio.to_thread(_manager().search_page, q, marketplace, offset, limit)
+            return await asyncio.to_thread(_manager().search_page, q, marketplace, offset, limit, catalog_version)
         except PluginError as e:
             raise _http_error(e) from e
 

@@ -90,7 +90,11 @@ class TestMarketplaceTools:
         assert json.loads(await svc.add_marketplace("mart", str(catalog)))["subscribed"]
         page = json.loads(await svc.search_plugins(marketplace="mart", limit=1))
         assert (page["count"], page["next_offset"], page["plugins"][0]["name"]) == (2, 1, "first")
-        last = json.loads(await svc.search_plugins(marketplace="mart", offset=page["next_offset"]))
+        last = json.loads(await svc.search_plugins(
+            marketplace="mart", offset=page["next_offset"], catalog_version=page["catalog_version"],
+        ))
+        changed = json.loads(await svc.search_plugins(marketplace="mart", offset=1, catalog_version="old"))
+        assert changed["restart_required"] and not changed["plugins"]
         assert last["next_offset"] is None and last["plugins"][0]["name"] == "second"
         catalog.write_text("{", encoding="utf-8")
         result = json.loads(await svc.refresh_marketplaces("mart"))
