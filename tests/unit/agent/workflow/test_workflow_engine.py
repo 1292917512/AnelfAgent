@@ -376,6 +376,27 @@ async def test_async_tool_wait_policy_and_failure_do_not_redispatch(engine, monk
     invoke.assert_awaited_once()
 
 
+@pytest.mark.parametrize("collect", [True, False])
+async def test_workflow_notification_follows_result_handoff(engine, monkeypatch, approve_all, collect):
+    from unittest.mock import AsyncMock
+
+    registry = engine._background_tasks
+    notices = []
+    registry.set_unclaimed_callback(lambda *args: notices.append(args))
+    monkeypatch.setattr("core.entity.EntityRegistry.execute_tool", AsyncMock(return_value="done"))
+    with registry.capture_submissions("_global"):
+        run = await engine.start({"name": "receipt", "steps": [
+            {"key": "probe", "kind": "tool", "tool": "test_receipt"},
+        ]})
+        await wait_until(lambda: not engine.is_running(run["run_id"]))
+        assert not notices
+        if collect:
+            fact, = await registry.wait_for_results("_global", [run["task_id"]])
+            assert fact.completion_ready
+    assert len(notices) == (0 if collect else 1)
+    assert not (await registry.wait_any("_global", 0)).completions
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("success", [False, True])
 async def test_child_results_survive_script_submission_and_history_pressure(engine, monkeypatch, approve_all, wrapped, success):

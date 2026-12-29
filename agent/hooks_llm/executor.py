@@ -332,7 +332,7 @@ class HookExecutor:
                     current_background_task_id.reset(background_token)
                     if registry is not None and run.task_id:
                         registry.complete(run.task_id, success, summary, has_output=bool(output),
-                                          claimed=True if run.phase == "cancelled" else None)
+                                          claimed=run.phase == "cancelled")
             log(f"钩子 {spec.name} 完成 (event={spec.event})", "DEBUG", tag="钩子")
         except asyncio.CancelledError:
             log(f"钩子 {spec.name} 被取消", "DEBUG", tag="钩子")

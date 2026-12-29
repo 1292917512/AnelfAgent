@@ -67,7 +67,7 @@ async def test_waiter_keeps_entire_burst_until_claimed(monkeypatch):
     waiter = asyncio.create_task(registry.wait_any("room", 2))
     await asyncio.sleep(0)
     for key in ids:
-        registry.complete(key, True, "ok")
+        registry.complete(key, True, "ok", claimed=False)
     registry.register("room", "shell", "next")
     assert [fact.task_id for fact in (await waiter).completions] == ids
     assert not notices

@@ -5,8 +5,8 @@
 - 完成事件有两条互斥的送达路径（恰好一次）：
   1. 轮内会合：think_loop 检测到等待意图时挂起，wait_any 将完成事件直接
      注入当前思考循环（AI 在同一轮内继续处理）；
-  2. 轮外通知：无等待者时 complete() 返回未认领，由调用方触发新一轮
-     REPLY（完成即新 turn），事件标记为已送达避免重复投递。
+  2. 轮外通知：无等待者或等待结束后未领取时，由注册表调用宿主回调，
+     成功交接后标记已送达。回调失败仍可主动领取。
 - 等待是协作式的：1 秒粒度轮询，可响应中断信号与新消息到达（由调用方
   通过 should_abort 传入），不阻塞事件循环。
 - 进程内实现：后台任务本身是 asyncio.Task，进程退出即失效，无持久化需求。
@@ -487,20 +487,17 @@ class BackgroundTaskRegistry:
 
     def complete(
             self, task_id: str, success: bool, summary: str,
-            *, claimed: Optional[bool] = None, has_output: bool = True, completion_ready: bool = True,
+            *, claimed: bool = False, has_output: bool = True, completion_ready: bool = True,
     ) -> bool:
         """标记任务完成并唤醒等待者（线程安全）。
 
         主循环线程内直接完成；工作线程（如后台 shell 等待线程）经
         call_soon_threadsafe 回到主循环完成，此时返回值无意义（恒 True）。
-        claimed 非 None 时覆盖"是否存在等待者"的判定：调用方声明结果已被
-        自身消费（如前台委托的工具结果即通知本体）时传 True，跳过轮外
-        完成回调，避免同一完成事件双投递。
+        仅当生产者已在前台交付结果时传 claimed=True。其他情形由注册表统一
+        核对等待者与通知策略，生产者不自行派发通知。
 
         Returns:
-            True 表示该 scope 存在轮内等待者（完成事件由 wait_any 送达）；
-            False 表示无等待者，调用方应走轮外通知（事件已标记为已送达，
-            避免后续 wait_any 重复投递）。
+            True 表示已消费、按策略静默或由等待者保留；False 表示转交轮外通知。
         """
         if self._post_to_owner(self._finish, task_id, success, summary, claimed, has_output, completion_ready):
             return True
@@ -508,7 +505,7 @@ class BackgroundTaskRegistry:
 
     def _finish(
             self, task_id: str, success: bool, summary: str,
-            claimed_override: Optional[bool] = None,
+            consumed: bool = False,
             has_output: bool = True, completion_ready: bool = True,
     ) -> bool:
         """完成处理的实际实现（须运行在主循环线程）。"""
@@ -526,11 +523,9 @@ class BackgroundTaskRegistry:
         if rec.stall_timer is not None:
             rec.stall_timer.cancel()
             rec.stall_timer = None
-        if not rec.info.notification.accepts(success, has_output):
-            claimed_override = True
-
-        claimed = self._reserved(rec) if claimed_override is None else claimed_override
-        if claimed_override is True:
+        consumed = consumed or not rec.info.notification.accepts(success, has_output)
+        claimed = consumed or self._reserved(rec)
+        if consumed:
             self._delivered(rec)
         self._wake_scope(rec.info.scope)
         status = rec.to_completion().outcome_label

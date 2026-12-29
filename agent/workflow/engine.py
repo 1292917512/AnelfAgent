@@ -441,7 +441,7 @@ class WorkflowEngine:
         registry = self._background_tasks
         if registry is not None and state.registry_id:
             try:
-                registry.complete(state.registry_id, success, summary, claimed=False)
+                registry.complete(state.registry_id, success, summary)
             except Exception as exc:
                 log(f"工作流完成通知失败: {exc}", "DEBUG", tag=_TAG)
 
