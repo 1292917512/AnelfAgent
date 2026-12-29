@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import time
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
 
@@ -85,6 +86,19 @@ class MemoryEntry(BaseModel):
         return (time.time() - self.timestamp) / 3600.0
 
 
+@dataclass(slots=True)
+class RetrievalSignals:
+    """一次本地查询的实测值。缺席的通道没有分数，原文核验独立于全文名次。"""
+
+    text_score: float | None = None
+    text_rank: int | None = None
+    similarity: float | None = None
+    vector_rank: int | None = None
+    vector_state: Literal["unavailable", "pending", "outside", "matched"] = "unavailable"
+    support: float = 0.0
+    winner: str = ""
+
+
 class MemorySearchResult(BaseModel):
     """统一的搜索结果，兼容文件 chunk 和工具记忆两种来源。"""
 
@@ -100,6 +114,7 @@ class MemorySearchResult(BaseModel):
     """命中范围相对当前摘录的字符偏移，供不同输出预算复用。"""
     snippet_truncated: bool = Field(default=False, exclude=True)
     score: float
+    signals: RetrievalSignals | None = Field(default=None, exclude=True, repr=False)
     source: Literal["file", "memory", "cognee_graph", "cognee_chunk"] = "memory"
     """来源类型：本地记忆、文件块或 Cognee 图/向量结果。"""
     memory_type: Optional[str] = None

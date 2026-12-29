@@ -43,7 +43,8 @@ _UPSERT_FILE = """INSERT INTO files(path,hash,mtime_ns,size,chunk_profile,source
     ON CONFLICT(path) DO UPDATE SET hash=excluded.hash,mtime_ns=excluded.mtime_ns,size=excluded.size,
     chunk_profile=excluded.chunk_profile,source_identity=excluded.source_identity,stale=0"""
 
-_CHUNK_FIELDS = "c.id, c.path, c.start_line, c.end_line, c.text, c.line_hash, i.mtime_ns, i.size, i.source_identity"
+_CHUNK_FIELDS = ("c.id, c.path, c.start_line, c.end_line, c.text, c.line_hash, i.mtime_ns, i.size, "
+                 "i.source_identity, c.embedding IS NULL AS pending")
 _FILE_JOIN = "LEFT JOIN files i ON i.path=c.path"
 _CURRENT_INDEX = f"{_FILE_JOIN} WHERE IFNULL(i.stale,0)=0"
 
@@ -62,7 +63,8 @@ def _chunk_hit(row: aiosqlite.Row, score: float) -> dict[str, Any]:
     """所有检索路径共用原件定位信息，行内片段保留整行摘要直到校验完成。"""
     return {"id": row["id"], "path": row["path"], "start_line": row["start_line"],
             "end_line": row["end_line"], "snippet": row["text"], "line_hash": row["line_hash"],
-            "score": score, "source": "file", "_stamp": (row["size"], row["mtime_ns"], row["source_identity"])}
+            "score": score, "source": "file", "pending": bool(row["pending"]),
+            "_stamp": (row["size"], row["mtime_ns"], row["source_identity"])}
 
 
 def _passages(

@@ -402,3 +402,75 @@ async def test_date_in_common_does_not_override_different_ticket_in_notes(store:
     answer = await _fast(store, query)
     assert "林竹" in answer and "韩南" not in answer
     assert any("韩南" in hit.snippet for hit in await store.search_unified(query))
+
+
+@pytest.mark.parametrize(("target_is_file", "vector_target", "vector_rest"), [
+    (False, False, False), (True, False, False),
+    (False, False, True), (True, False, True),
+    (False, True, False), (True, True, False),
+    (False, True, True), (True, True, True),
+])
+async def test_same_evidence_competes_across_sources_during_backfill(
+    store: MemoryStore, target_is_file: bool, vector_target: bool, vector_rest: bool,
+) -> None:
+    from agent.memory.memory_utils import pack_embedding
+    from agent.memory.store.ranking import AutoRecall
+
+    question = "橡树剧社暑期排练时间改到哪天？"
+    answer = "橡树剧社的暑期排练调整到每周五。" + "附录中还有其他说明。" * 22
+    chunks = []
+    for i in range(19):
+        target = i == 0
+        text = answer if target else f"例行检查时间另行通知，编号 {i}。"
+        vector = [1., 0.] if target else [.4 + i / 500, 1.]
+        available = vector_target if target else vector_rest
+        if target == target_is_file:
+            chunks.append({
+                "id": str(i), "hash": str(i), "path": "uploads/events.md", "start_line": i + 1,
+                "end_line": i + 1, "text": text, "embedding": pack_embedding(vector) if available else None,
+                "updated_ns": 1,
+            })
+        else:
+            await store.add(MemoryEntry(content=text, memory_type=MemoryType.SEMANTIC,
+                                        embedding=vector if available else None))
+    await store.upsert_chunks(chunks)
+    for vec in (None, _QUERY):
+        first = (await store.search_unified(question, vec, limit=3, auto_recall=AutoRecall(focus=question)))[0]
+        assert first.snippet == answer
+        assert first.signals and first.signals.text_rank == 1 and first.signals.support > 0
+        if not vector_target:
+            assert first.signals.vector_state == "pending" and first.signals.similarity is None
+        elif vec:
+            assert first.signals.vector_state == "matched" and first.signals.similarity == pytest.approx(1.)
+        else:
+            assert first.signals.vector_state == "unavailable"
+        assert "signals" not in first.model_dump()
+
+
+async def test_vector_neighbour_can_have_text_support_outside_fts_cutoff(store: MemoryStore) -> None:
+    from agent.memory.store.ranking import AutoRecall
+
+    query = "海港展馆开幕仪式谁主持？"
+    target = await _add(store, "海港展馆的主持人是顾晨。" + "其他附注。" * 60, .61)
+    for i in range(20):
+        await _add(store, f"海港展馆开幕仪式主持流程第{i}页。", .59 - i * .001)
+    assert target not in {entry.id for entry, _ in await store.search_fts(query, limit=15)}
+    evidence: list[MemorySearchResult] = []
+    await store.search_unified(query, _QUERY, limit=1, auto_recall=AutoRecall(focus=query),
+                               evidence_candidates=evidence)
+    found = next(item for item in evidence if item.id == f"mem:{target}")
+    assert found.signals and found.signals.vector_rank == 1 and found.signals.support > 0
+    assert found.signals.text_rank is None and found.signals.text_score is None
+
+
+async def test_single_common_term_in_crowded_fts_pool_is_only_a_lead(store: MemoryStore) -> None:
+    from agent.memory.store.ranking import AutoRecall
+
+    for i in range(15):
+        await store.add(MemoryEntry(content=f"社团登记表需要签名，第{i}册。", memory_type=MemoryType.SEMANTIC))
+    question = "北境航班取消需要支付多少退票手续费？"
+    selection = AutoRecall(focus=question)
+    assert not await store.search_unified(question, auto_recall=selection)
+    assert selection.discarded
+    assert await store.search_unified(question)
+    assert await store.search_unified("登记表", auto_recall=AutoRecall(focus="登记表"))

@@ -10,9 +10,12 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, field
-from itertools import pairwise
 
+from ..memory_types import MemoryEntry, MemorySearchResult, RetrievalSignals
+from ._shared import decay_half_life_hours, file_temporal_decay, frequency_boost, temporal_weight, time_decay
+from .fts import LexicalQuery
 from .identifiers import LiteralMatch, conflicting_names, literal_matches, symbol_coverage
+from .term_evidence import Support, verify_terms
 
 _TERM = re.compile(r"(?=([一-鿿]{2}))|([a-z0-9]{2,})")
 _NEIGHBOURS = 10
@@ -30,21 +33,6 @@ def _position(text: str, term: str) -> int:
         return text.find(term)
     match = re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text)
     return match.start() if match else -1
-
-
-def _support(terms: tuple[str, ...], content: str) -> tuple[float, bool]:
-    """衡量 OR 检索的命中范围，对连续短语及同向出现的多个词给予有限加权。"""
-    if len(terms) < 2:
-        return 1.0, True
-    folded = content.casefold()
-    matches = [(term, pos) for term in terms if (pos := _position(folded, term)) >= 0]
-    count = len(matches)
-    coverage = count / len(terms)
-    ordered = sum(a[1] < b[1] for a, b in pairwise(matches)) / max(1, count - 1)
-    adjacent = sum(b[1] == a[1] + 1 for a, b in pairwise(matches))
-    weight = min(1.0, 0.2 + 0.8 * coverage + 0.1 * ordered + 0.05 * min(2, adjacent))
-    anchored = count >= 2 or coverage >= 1 / 3 or any(len(t) >= 5 or t.isdigit() for t, _ in matches)
-    return weight, anchored
 
 
 def _mark_conflicts(
@@ -77,80 +65,191 @@ class AutoRecall:
 
 @dataclass(frozen=True, slots=True)
 class Relevance:
-    """只在当前候选池内校准，记忆与便签各用自己的余弦距离和全文分数基线。"""
+    """记忆与文件共享原文证据和向量邻域。检索路的分数只表示该路实际命中。"""
 
     peak: float
-    best_text: float
+    has_text: bool
     background: float | None
-    terms: tuple[str, ...]
     related: frozenset[str]
     literals: dict[str, LiteralMatch]
     symbols: dict[str, float]
+    support: dict[str, Support]
+    strongest: float
+    crowded: bool
 
     @classmethod
     def for_query(
-        cls, query: str, candidates: list[tuple[float, float, str]], *, auto: AutoRecall | None = None,
+        cls, query: str | LexicalQuery, candidates: list[tuple[float, float, str]], *, auto: AutoRecall | None = None,
     ) -> Relevance:
-        best_text = max((text for _, text, _ in candidates), default=0.0)
+        lexical = LexicalQuery.prepare(query)
+        query = lexical.raw
         focus = auto.focus if auto else query
-        literals = literal_matches(query, focus, (body for _, _, body in candidates)) if best_text else {}
-        symbols = symbol_coverage(query, focus, (body for _, text, body in candidates if text)) if best_text else {}
-        if auto is not None and best_text:
+        bodies = [body for _, _, body in candidates]
+        literals = literal_matches(query, focus, bodies)
+        symbols = symbol_coverage(query, focus, bodies)
+        if auto is not None:
             _mark_conflicts(query, focus, candidates, literals)
-        if LiteralMatch.EXACT in literals.values():
-            # 近似编号和相邻版本的词面命中，不能压低本号及上下文材料的相对分数。
-            similar = (LiteralMatch.ALTERNATIVE, LiteralMatch.CONFLICT)
-            best_text = max(
-                (score for _, score, body in candidates if score and literals.get(body) not in similar),
-                default=best_text,
-            )
-        # 复制到多个会话的同一条材料可能有完全相同的向量，不能由这些副本填满背景样本。
+        similar = (LiteralMatch.ALTERNATIVE, LiteralMatch.CONFLICT)
+        has_text = any(text for _, text, _ in candidates)
+        support = verify_terms(lexical, bodies)
+        strongest = max((s.strength for body, s in support.items() if literals.get(body) not in similar), default=0.)
+        # 同一条材料的副本不能填满背景样本，语义关联只允许从首条原文扩展一次。
         scores = sorted({v for v, _, _ in candidates if v > 0}, reverse=True)
-        if not scores:
-            return cls(0.0, best_text, None, (), frozenset(), literals, symbols)
-        peak = scores[0]
+        peak = scores[0] if scores else 0.
         background = scores[_NEIGHBOURS - 1] if len(scores) >= _NEIGHBOURS else None
-        terms = overlap_terms(query) if best_text else ()
-        # 两路共同命中的近邻可为补充材料提供线索。只用首条原文，避免候选间递归传播。
-        seed = next((body for v, text, body in candidates if v == peak and text
-                     and literals.get(body) is not LiteralMatch.CONFLICT), "")
-        related = frozenset(overlap_terms(seed[:700])).difference(terms) if seed and background is not None else frozenset()
-        if len(terms) > 64:
-            terms = terms[:16] + terms[-48:]
-        return cls(peak, best_text, background, terms, related, literals, symbols)
+        related: frozenset[str] = frozenset()
+        if background is not None:
+            seed = next((body for v, _, body in candidates if v == peak and body in support
+                         and literals.get(body) is not LiteralMatch.CONFLICT), "")
+            if seed:
+                related = frozenset(overlap_terms(seed[:700])).difference(overlap_terms(query))
+        return cls(peak, has_text, background, related, literals, symbols, support, strongest, len(support) >= _NEIGHBOURS)
 
     def parts(
-        self, vector: float, text: float, content: str, auto: AutoRecall | None, *, pending: bool = False,
+        self, signals: RetrievalSignals, content: str, auto: AutoRecall | None,
     ) -> tuple[float, float] | None:
-        """返回归一化的向量和全文贡献。仅自动召回可舍弃候选，同时约束其追证材料。"""
-        lexical = min(1.0, text / self.best_text) if self.best_text else 0.0
-        match = self.literals.get(content) if self.literals else None
+        """返回语义和词面贡献。原文核验不依赖是否进入全文前列。"""
+        match = self.literals.get(content)
         if match is LiteralMatch.CONFLICT and auto is not None:
             auto.discarded += 1
             return None
-        # 日期可能是参照点，主动检索也可查相似编号。只折减词面贡献，保留语义距离。
-        if self.symbols and text:
-            # 完整对象比提问中共享的普通词更有区分力，仍只占全文权重。
+        vector = signals.similarity or 0.0
+        pending = signals.vector_state == "pending"
+        hit = self.support.get(content)
+        signals.support = hit.strength if hit else 0.0
+        # 不同全文表的 BM25 基线不同。使用各自检索名次，并以共享原文证据校验。
+        rank = signals.text_rank
+        lexical = 3 / (2 + rank) if rank else 0.0
+        if self.strongest:
+            verified = min(1., signals.support / self.strongest)
+            lexical = (lexical + verified) / 2
+        if self.peak and not pending and hit:
+            lexical *= min(1., 2 * hit.coverage)
+        exact = match is LiteralMatch.EXACT or content in self.symbols
+        if self.symbols:
             lexical = (lexical + 2 * self.symbols.get(content, 0.0)) / 3
-        if match is LiteralMatch.CONFLICT or match is LiteralMatch.ALTERNATIVE:
+        if match is LiteralMatch.EXACT:
+            lexical = (lexical + 1.) / 2
+        if match in (LiteralMatch.CONFLICT, LiteralMatch.ALTERNATIVE):
             lexical *= 0.5
         if pending or not self.peak:
+            if auto is not None and self.crowded and not exact and not (hit and (hit.anchored or hit.distinctive)):
+                auto.discarded += 1
+                return None
             return 0.0, lexical
         semantic = vector / self.peak
-        weight, anchored = 1.0, match is LiteralMatch.EXACT or content in self.symbols
-        if text and not anchored:
-            weight, anchored = _support(self.terms, content)
         if self.background is not None and self.background < vector and semantic < 0.9 and self.related:
             if len(self.related.intersection(overlap_terms(content[:700]))) >= 3:
-                return min(0.9, semantic * 1.05), lexical * weight
-
-        if auto is not None and not anchored and self.background is not None and vector < 0.75:
-            # 与背景的余弦距离相比，要求峰值缩短至少四分之一。最接近的释义和有词面支持的候选放宽。
+                return min(0.9, semantic * 1.05), lexical
+        if auto is not None and not exact and not (hit and hit.anchored) and self.background is not None and vector < 0.75:
             gap = self.peak - self.background
-            margin = 0.2 if vector == self.peak else 0.25
-            if text:
-                margin = 1 / 6
+            margin = 0.1 if hit else 0.2 if vector == self.peak else 0.25
             if gap < margin * (1 - self.background) or vector < self.background + 0.25 * gap:
                 auto.discarded += 1
                 return None
-        return semantic, lexical * weight
+        return semantic, lexical
+
+
+@dataclass(slots=True)
+class Candidate:
+    """本地一次检索中的原件及各路观测。入池、相关度判断和交付分阶段执行。"""
+
+    item: MemoryEntry | MemorySearchResult
+    signals: RetrievalSignals = field(default_factory=RetrievalSignals)
+    tag: float = 0.
+    score: float = 0.
+
+    @property
+    def body(self) -> str:
+        return self.item.content if isinstance(self.item, MemoryEntry) else self.item.snippet
+
+    def text_hit(self, rank: int, score: float, *, pending: bool) -> None:
+        self.signals.text_score = score
+        self.signals.text_rank = rank
+        if pending:
+            self.signals.vector_state = "pending"
+
+    def vector_hit(self, rank: int, score: float) -> None:
+        self.signals.similarity = score
+        self.signals.vector_rank = rank
+        self.signals.vector_state = "matched"
+
+    def result(self, query: LexicalQuery) -> MemorySearchResult:
+        if isinstance(self.item, MemoryEntry):
+            hit = MemorySearchResult.from_entry(self.item, self.score, focus=query.focus if len(self.body) > 300 else None)
+        else:
+            hit = self.item
+            hit.score = self.score
+        hit.signals = self.signals
+        return hit
+
+
+def _weight(name: str, default: float) -> float:
+    from core.config import get_config_float
+
+    return get_config_float("memory_search_w_" + name, default)
+
+
+def rank_candidates(
+    candidates: list[Candidate], query: LexicalQuery, *, auto: AutoRecall | None, vector_available: bool,
+    tags_requested: bool, filtered: bool, min_score: float, memory_limit: int,
+) -> list[Candidate]:
+    """同一向量空间、同一证据尺度下融合，不把访问次数或索引缺口当作来源偏好。"""
+    if not vector_available:
+        # 并行检索期间模型可能已切换。保留同批全文、标签原件，释放失效的向量命中。
+        current = []
+        for c in candidates:
+            if c.signals.vector_rank:
+                if not (c.signals.text_rank or c.tag):
+                    continue
+                c.signals.similarity = c.signals.vector_rank = None
+                c.signals.vector_state = "unavailable"
+            current.append(c)
+        candidates = current
+    if not candidates:
+        return []
+    w_vec, w_fts, w_tag = _weight("vec", .6), _weight("fts", .25), _weight("tag", .15) if tags_requested else 0.
+    w_semantic, w_decay = _weight("semantic", .7), _weight("decay", .3)
+    w_recency, w_frequency, w_importance = _weight("recency", .5), _weight("frequency", .3), _weight("importance", .2)
+    now = auto.as_of if auto else time.time()
+    half_life = decay_half_life_hours()
+    entries = [c.item for c in candidates if isinstance(c.item, MemoryEntry)]
+    max_access = max((entry.access_count for entry in entries), default=0)
+    relevance = Relevance.for_query(query, [
+        ((c.signals.similarity or 0.) if w_vec else 0., (c.signals.text_score or 0.) if w_fts else 0., c.body)
+        for c in candidates
+    ], auto=None if filtered else auto)
+    if not relevance.peak:
+        w_vec = 0.
+    if not relevance.has_text:
+        w_fts = 0.
+    results = []
+    for c in candidates:
+        signals = c.signals
+        if vector_available and signals.vector_state == "unavailable" and not (filtered and isinstance(c.item, MemorySearchResult)):
+            signals.vector_state = "outside"
+        pending = signals.vector_state == "pending"
+        parts = relevance.parts(signals, c.body, None if filtered or c.tag else auto)
+        if parts is None:
+            continue
+        vec_weight = 0. if pending else w_vec
+        pieces = {"vec": parts[0] * vec_weight, "fts": parts[1] * w_fts, "tag": c.tag * w_tag}
+        total = vec_weight + w_fts + w_tag
+        semantic = sum(pieces.values()) / total if total else 0.
+        entry = c.item
+        if isinstance(entry, MemoryEntry):
+            decay = (time_decay(entry.timestamp, half_life_hours=half_life, now=now) * w_recency
+                     + frequency_boost(entry.access_count, max_access) * w_frequency + entry.importance * w_importance)
+            multiplier = temporal_weight(entry.metadata, entry.timestamp, now=now)
+        else:
+            # 常青文件与新写入、普通重要性、未访问的原件基准相同。带日期的文件保留原有衰减。
+            decay = w_recency + .5 * w_importance
+            multiplier = file_temporal_decay(entry.path, now=now)
+        c.score = (w_semantic * semantic + w_decay * decay) * multiplier
+        if c.score < min_score and not (isinstance(entry, MemoryEntry) and len(entries) <= memory_limit):
+            continue
+        if semantic:
+            signals.winner = max(pieces, key=pieces.__getitem__)
+        results.append(c)
+    results.sort(key=lambda item: item.score, reverse=True)
+    return results

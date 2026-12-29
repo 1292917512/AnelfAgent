@@ -34,10 +34,16 @@ class LexicalQuery:
         return cls(query) if isinstance(query, str) else query
 
     @cached_property
-    def terms(self) -> tuple[str, ...]:
+    def words(self) -> tuple[str, ...]:
         from .tokenizer import tokenize_for_query
 
-        return tuple(tokenize_for_query(self.raw))
+        return tuple(tokenize_for_query(self.raw, expand=False))
+
+    @cached_property
+    def terms(self) -> tuple[str, ...]:
+        from .tokenizer import expand_terms
+
+        return tuple(expand_terms(self.raw, self.words))
 
     @cached_property
     def match(self) -> str | None:

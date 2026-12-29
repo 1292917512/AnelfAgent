@@ -1,6 +1,6 @@
 """记忆搜索管线：FTS5 / 向量 / 混合评分 / 标签关联 / 双轨统一搜索。
 
-语义评分 (Vector + FTS + TagMatch) × 衰减评分 (Recency + Frequency + Importance)。
+各路保留独立检索名次，原文支持、相关度和时效统一由 ranking 模块计算。
 向量检索优先 sqlite-vec 精确 KNN，标签在限量前过滤；不可用时 keyset 分页批量评分。
 FTS 不可用或异常时回退 LIKE（ESCAPE 转义）。chunks 侧检索委托 FileIndexStore。
 连接由 MemoryConnectionManager 提供，本模块不自建连接。
@@ -24,10 +24,10 @@ from typing import Any, Dict, Optional
 from core.log import log
 from core.sqlite_utils import escape_like
 
+from .. import metrics
 from ..event_time import matches_event_day
 from ..memory_types import MemoryEntry, MemorySearchResult, MemoryType
 from ..memory_utils import pack_embedding, rank_embedding_blobs
-from ..passages import PassageQuery
 from ..provenance import visible_captures
 from ..tag_query import TagQuery
 from ._shared import (
@@ -36,24 +36,19 @@ from ._shared import (
     MEM_COLUMNS,
     MEM_COLUMNS_NO_EMB,
     compute_effective_score,
-    decay_half_life_hours,
     entry_projection_payload,
     extract_like_keywords,
-    file_temporal_decay,
-    frequency_boost,
     get_memory_config_value,
     idf_tag_score,
     memory_query_source,
     projection_content_hash,
     row_to_entry,
-    temporal_weight,
-    time_decay,
     tombstone_disclosure,
 )
 from .connection import MemoryConnectionManager, fetch_count
 from .file_index import FileIndexStore
 from .fts import LexicalQuery
-from .ranking import AutoRecall, Relevance
+from .ranking import AutoRecall, Candidate, rank_candidates
 from .tag_intel import TagIntelligence
 
 # 仅查询方知道向量预算。存储层提供已命中的原文，并复用同一批候选参与混排。
@@ -62,20 +57,48 @@ _MemoryText = tuple[list[tuple[MemoryEntry, float]], set[int]]
 _MEMORY_POOL_FACTOR = 5
 
 
-def _memory_hits(rows: list[tuple[MemoryEntry, float]], query: str) -> list[MemorySearchResult]:
-    """仅长正文需要定位命中位置，同批次共用分词和匹配器。"""
-    focus = PassageQuery.from_text(query) if any(len(entry.content) > 300 for entry, _ in rows) else None
-    return [MemorySearchResult.from_entry(entry, score, focus=focus) for entry, score in rows]
+def _file_candidates(text: list[dict[str, Any]], vectors: list[dict[str, Any]]) -> list[Candidate]:
+    """同一原件只装配一次。全文、向量与标签小节共用文件定位信息。"""
+    pool: dict[str, Candidate] = {}
+    for lane in (text, vectors):
+        for rank, row in enumerate(lane, 1):
+            cid = row["id"]
+            if cid not in pool:
+                pool[cid] = Candidate(MemorySearchResult(
+                    id=cid, path=row.get("path", ""), start_line=row.get("start_line", 0),
+                    end_line=row.get("end_line", 0), snippet=row.get("snippet", ""), score=0., source="file",
+                    tags=row.get("tags", []), file_signature=row.get("file_signature"),
+                    note_references=row.get("note_references", ()), note_conclusion=row.get("note_conclusion"),
+                    provenance=row.get("provenance", {}),
+                ))
+            if lane is text:
+                pool[cid].text_hit(rank, row["score"], pending=row.get("pending", False))
+            else:
+                pool[cid].vector_hit(rank, row["score"])
+    return list(pool.values())
 
 
-# 混合评分权重：动态配置（core.config 注册表），默认值见文件底部注册
-def _w(name: str, default: float) -> float:
-    try:
-        from core.config import get_config_float
+def _observe_winners(channels: Iterable[str]) -> None:
+    winners = list(channels)
+    for channel in ("vec", "fts", "tag"):
+        metrics.incr(f"recall.win_{channel}", winners.count(channel))
 
-        return get_config_float(name, default)
-    except Exception:
-        return default
+
+def _collect_evidence(ranked: list[Candidate], query: LexicalQuery, target: list[MemorySearchResult] | None) -> None:
+    """只提供通过同一次评分的原件，追证不能回填已经排除的反例。"""
+    if target is None:
+        return
+    selected: list[tuple[int, Candidate]] = []
+    for candidate in ranked:
+        if not isinstance(candidate.item, MemoryEntry):
+            continue
+        text, vector = candidate.signals.text_rank, candidate.signals.vector_rank
+        if text and text <= 3:
+            selected.append((text, candidate))
+        elif vector and vector <= 10:
+            selected.append((3 + vector, candidate))
+    for _, candidate in sorted(selected, key=lambda pair: pair[0]):
+        target.append(candidate.result(query))
 
 
 def _archived_row_dict(row: Any) -> Dict[str, Any]:
@@ -308,7 +331,7 @@ class SearchEngine:
         lexical = LexicalQuery.prepare(query)
         db = await self._conn.get_db()
         if not self._conn.fts_available:
-            return await self._search_like(lexical.raw, limit, tag_query=tag_query, with_embedding=pending_vectors is None)
+            return await self._search_like(lexical.raw, limit, tag_query=tag_query, pending_vectors=pending_vectors)
 
         try:
             tag_sql, tag_params = (tag_query or TagQuery()).sql("m.tags_json")
@@ -340,10 +363,10 @@ class SearchEngine:
             return results
         except Exception as exc:
             log(f"FTS 搜索异常，回退 LIKE: {exc}", "DEBUG")
-            return await self._search_like(lexical.raw, limit, tag_query=tag_query, with_embedding=pending_vectors is None)
+            return await self._search_like(lexical.raw, limit, tag_query=tag_query, pending_vectors=pending_vectors)
 
     async def _search_like(
-        self, query: str, limit: int, *, tag_query: TagQuery | None = None, with_embedding: bool = True,
+        self, query: str, limit: int, *, tag_query: TagQuery | None = None, pending_vectors: set[int] | None = None,
     ) -> list[tuple[MemoryEntry, float]]:
         """LIKE 回退搜索：将查询拆成关键词段，用 OR 匹配。"""
         db = await self._conn.get_db()
@@ -354,14 +377,16 @@ class SearchEngine:
         params: list[Any] = [f"%{escape_like(kw)}%" for kw in keywords]
         tag_sql, tag_params = (tag_query or TagQuery()).sql()
         params.extend([*tag_params, limit])
-        columns = MEM_COLUMNS if with_embedding else MEM_COLUMNS_NO_EMB
+        columns = MEM_COLUMNS if pending_vectors is None else f"{MEM_COLUMNS_NO_EMB}, embedding_blob IS NULL AS pending"
         cursor = await db.execute(
             f"SELECT {columns} FROM memories WHERE importance > 0 AND ({conditions}) AND ({tag_sql}) "
             "ORDER BY ts_ns DESC LIMIT ?",
             params,
         )
         rows = await cursor.fetchall()
-        return [(row_to_entry(r, with_embedding=with_embedding), 0.5) for r in rows]
+        if pending_vectors is not None:
+            pending_vectors.update(int(r["id"]) for r in rows if r["pending"])
+        return [(row_to_entry(r, with_embedding=pending_vectors is None), 0.5) for r in rows]
 
     # ------------------------------------------------------------------
     # 向量相似度搜索（keyset 分页分批扫描）
@@ -497,6 +522,25 @@ class SearchEngine:
         require_tags 为硬过滤：记忆必须包含全部指定标签才进入评分。
         """
         tag_query = tag_query or TagQuery(all_of=tuple(require_tags or ()))
+        lexical = LexicalQuery.prepare(query)
+        candidates = await self._memory_candidates(
+            lexical, query_vec, query_tags, limit, tag_query, with_embedding, auto_recall, preloaded,
+        )
+        available = bool(query_vec and self._conn.vectors.accepts(query_vec))
+        ranked = rank_candidates(
+            candidates, lexical, auto=auto_recall, vector_available=available,
+            tags_requested=bool(query_tags), filtered=tag_query.active, min_score=min_score, memory_limit=limit,
+        )
+        _collect_evidence(ranked, lexical, evidence_candidates)
+        _observe_winners(c.signals.winner for c in ranked[:limit])
+        return [(c.item, c.score) for c in ranked[:limit] if isinstance(c.item, MemoryEntry)]
+
+    async def _memory_candidates(
+        self, lexical: LexicalQuery, query_vec: list[float] | None, query_tags: list[str] | None,
+        limit: int, tag_query: TagQuery, with_embedding: bool, auto_recall: AutoRecall | None,
+        preloaded: _MemoryText | None,
+    ) -> list[Candidate]:
+        """各通道用相同过滤条件获取候选，不在这里折算分数或截断最终名次。"""
         pool_size = limit * _MEMORY_POOL_FACTOR
         t0 = time.monotonic()
 
@@ -509,7 +553,6 @@ class SearchEngine:
                                tag_query=tag_query, with_embedding=with_embedding)
             if query_vec else _empty_vec()
         )
-        lexical = LexicalQuery.prepare(query)
         query = lexical.raw
         if preloaded is None:
             fts_coro = self.search_fts(lexical, limit=pool_size, tag_query=tag_query, pending_vectors=pending)
@@ -519,39 +562,32 @@ class SearchEngine:
             vec_results = await vec_coro
 
         # 运行指标：召回通道命中观测（进程内累计，memory_stats 工具查询）
-        try:
-            from .. import metrics
+        metrics.incr("recall.requests")
+        metrics.incr("recall.vec_hits", len(vec_results))
+        metrics.incr("recall.fts_hits", len(fts_results))
+        metrics.incr("recall.latency_ms_total", int((time.monotonic() - t0) * 1000))
+        if not fts_results:
+            metrics.incr("recall.fts_empty")
 
-            metrics.incr("recall.requests")
-            metrics.incr("recall.vec_hits", len(vec_results))
-            metrics.incr("recall.fts_hits", len(fts_results))
-            metrics.incr("recall.latency_ms_total", int((time.monotonic() - t0) * 1000))
-            if not fts_results:
-                metrics.incr("recall.fts_empty")
-        except Exception:
-            pass
-
-        max_access = max((entry.access_count for entry, _ in fts_results + vec_results), default=0)
-        candidates = {entry.id or 0: (entry, 0.0, score) for entry, score in fts_results}
-        for entry, vector in vec_results:
+        candidates: dict[int, Candidate] = {}
+        for rank, (entry, score) in enumerate(fts_results, 1):
+            candidate = Candidate(entry)
+            candidate.text_hit(rank, score, pending=not entry.embedding if pending is None else entry.id in pending)
+            candidates[entry.id or 0] = candidate
+        for rank, (entry, score) in enumerate(vec_results, 1):
             key = entry.id or 0
-            memory, _, text = candidates.get(key, (entry, 0.0, 0.0))
-            candidates[key] = memory, vector, text
+            if key not in candidates:
+                candidates[key] = Candidate(entry)
+            candidates[key].vector_hit(rank, score)
 
         q_tags = query_tags or []
         # 标签候选通道：query_tags 非空时把任一软标签命中的记忆并入候选池，
         # 纯标签意图（文本/向量不命中）不再丢失结果
         if q_tags:
             tag_entries = await self._soft_tag_candidates(q_tags, limit=pool_size, tag_query=tag_query)
-            if tag_entries:
-                try:
-                    from .. import metrics
-
-                    metrics.incr("recall.tag_hits", len(tag_entries))
-                except Exception:
-                    pass
+            metrics.incr("recall.tag_hits", len(tag_entries))
             for entry in tag_entries:
-                candidates.setdefault(entry.id or 0, (entry, 0.0, 0.0))
+                candidates.setdefault(entry.id or 0, Candidate(entry))
 
         # 自动召回已单独读取同标签的近期背景，避免在检索通道重复扫描并将其当作正文命中。
         if tag_query.active and (auto_recall is None or not query):
@@ -566,94 +602,15 @@ class SearchEngine:
             ).fetchall()
             for row in rows:
                 entry = row_to_entry(row, with_embedding=with_embedding)
-                candidates.setdefault(entry.id or 0, (entry, 0.0, 0.0))
+                candidates.setdefault(entry.id or 0, Candidate(entry))
         if tag_query.active:
-            candidates = {key: value for key, value in candidates.items() if tag_query.matches(value[0].tags)}
+            candidates = {key: value for key, value in candidates.items() if tag_query.matches(value.item.tags)}
 
-        tag_df: Dict[str, int] = {}
-        total_docs = 0
         if q_tags:
             tag_df, total_docs = await self.get_tag_df()
-
-        w_semantic = _w("memory_search_w_semantic", 0.7)
-        w_decay = _w("memory_search_w_decay", 0.3)
-        w_vec = _w("memory_search_w_vec", 0.6)
-        w_fts = _w("memory_search_w_fts", 0.25)
-        w_tag = _w("memory_search_w_tag", 0.15)
-        w_recency = _w("memory_search_w_recency", 0.5)
-        w_frequency = _w("memory_search_w_frequency", 0.3)
-        w_importance = _w("memory_search_w_importance", 0.2)
-
-        relevance = Relevance.for_query(query, [
-            (vec if w_vec else 0.0, text if w_fts else 0.0, entry.content)
-            for entry, vec, text in candidates.values()
-        ], auto=auto_recall)
-        # 缺席通道的权重按比例分给有候选的通道。
-        w_vec_a = w_vec if relevance.peak else 0.0
-        w_fts_a = w_fts if relevance.best_text else 0.0
-        w_tag_a = w_tag if q_tags else 0.0
-        w_sum = w_vec_a + w_fts_a + w_tag_a
-        if w_sum > 0:
-            w_vec_a, w_fts_a, w_tag_a = w_vec_a / w_sum, w_fts_a / w_sum, w_tag_a / w_sum
-        # 小语料特判：候选总数不超过返回上限时忽略 min_score（小文档集
-        # 绝对分不可靠，过滤只会丢结果）
-        bypass_threshold = len(candidates) <= limit
-
-        results: list[tuple[MemoryEntry, float]] = []
-        winners: dict[int, str] = {}
-        # 向量回填前只保护前三条有真实 BM25 支持的命中，LIKE 的占位分不参与。
-        text_only = {
-            entry.id for entry, score in fts_results[:3]
-            if score >= 0.5 and (not entry.embedding if pending is None else entry.id in pending)
-        }
-        now = auto_recall.as_of if auto_recall else time.time()
-        half_life = decay_half_life_hours()
-        for entry, vec_score, text_score in candidates.values():
-            tag_score = idf_tag_score(q_tags, entry.tags, tag_df, total_docs) if q_tags else 0.0
-            awaiting = self._conn.fts_available and entry.id in text_only and not vec_score
-            parts = relevance.parts(
-                vec_score, text_score if w_fts else 0.0, entry.content,
-                None if tag_score or tag_query.active else auto_recall, pending=awaiting,
-            )
-            if parts is None:
-                continue
-            vec_part, fts_part = parts[0] * w_vec_a, parts[1] * w_fts_a
-            tag_part = tag_score * w_tag_a
-            semantic = vec_part + fts_part + tag_part
-            if awaiting and w_vec_a and w_fts_a:
-                semantic = (fts_part + tag_part) / (w_fts_a + w_tag_a)
-
-            recency = time_decay(entry.timestamp, half_life_hours=half_life, now=now)
-            freq = frequency_boost(entry.access_count, max_access)
-            decay = recency * w_recency + freq * w_frequency + entry.importance * w_importance
-
-            # temporal_scope 时间语义：超期 state/episode（状态已变/事件已过）
-            # 整体降权——不再以"现状"的排位被召回，聊往事时仍可低权命中
-            final = (semantic * w_semantic + decay * w_decay) * temporal_weight(entry.metadata, entry.timestamp, now=now)
-            if bypass_threshold or final >= min_score:
-                results.append((entry, final))
-                contributions = {"vec": vec_part, "fts": fts_part, "tag": tag_part}
-                winner = max(contributions, key=contributions.__getitem__)
-                if contributions[winner] > 0 and entry.id is not None:
-                    winners[entry.id] = winner
-
-        results.sort(key=lambda x: x[1], reverse=True)
-        if evidence_candidates is not None:
-            # 文本高位可包含尚无向量的新记忆。两路复用本次评分，硬过滤和最低分仍然生效。
-            source_ids = dict.fromkeys(entry.id for entry, _ in [*fts_results[:3], *vec_results[:10]])
-            eligible = {entry.id: (entry, score) for entry, score in results if entry.id in source_ids}
-            evidence_candidates.extend(_memory_hits([eligible[mid] for mid in source_ids if mid in eligible], query))
-        results = results[:limit]
-        # 通道贡献观测：终选结果按分通道最高者计数（memory_stats 查询，不进上下文）
-        try:
-            from .. import metrics
-
-            if results:
-                for channel in ("vec", "fts", "tag"):
-                    metrics.incr(f"recall.win_{channel}", sum(winners.get(entry.id or 0) == channel for entry, _ in results))
-        except Exception:
-            pass
-        return results
+            for c in candidates.values():
+                c.tag = idf_tag_score(q_tags, c.item.tags, tag_df, total_docs)
+        return list(candidates.values())
 
     # ------------------------------------------------------------------
     # 统一搜索（memories + chunks 双轨并行）
@@ -702,16 +659,7 @@ class SearchEngine:
                              (chunk["snippet"] for chunk in chunk_fts_results))
             query_vec = await query_vec(contents) if self._conn.vectors.usable else None
 
-        mem_coro = self.search_hybrid(
-            query=lexical,
-            query_vec=query_vec,
-            query_tags=query_tags,
-            limit=pool_size,
-            min_score=min_score,
-            tag_query=tag_query,
-            evidence_candidates=evidence_candidates,
-            with_embedding=False, auto_recall=auto_recall, preloaded=preloaded,
-        )
+        mem_coro = self._memory_candidates(lexical, query_vec, query_tags, pool_size, tag_query, False, auto_recall, preloaded)
         chunk_vec_coro = (
             self._file_index.search_chunks_vector(
                 query_vec, limit=pool_size, min_score=0.05, query=lexical, exclude_note_dirs=exclude_note_dirs,
@@ -724,62 +672,16 @@ class SearchEngine:
         else:
             mem_results, chunk_vec_results = await asyncio.gather(mem_coro, chunk_vec_coro)
 
-        # 合并 chunks 候选
-        chunk_candidates: Dict[str, Dict[str, Any]] = {}
-        for r in chunk_fts_results:
-            cid = r["id"]
-            if cid not in chunk_candidates or r["score"] > chunk_candidates[cid].get("text_score", 0):
-                chunk_candidates[cid] = {**r, "text_score": r["score"], "vec_score": 0.0}
-        for r in chunk_vec_results:
-            cid = r["id"]
-            if cid in chunk_candidates:
-                chunk_candidates[cid]["vec_score"] = r["score"]
-            else:
-                chunk_candidates[cid] = {**r, "text_score": 0.0, "vec_score": r["score"]}
-
-        chunk_results: list[MemorySearchResult] = []
-        w_vec = _w("memory_search_w_vec", 0.6)
-        w_chunk_text = _w("memory_search_w_fts", 0.25) + _w("memory_search_w_tag", 0.15)
-        relevance = Relevance.for_query(query, [
-            (ch["vec_score"] if w_vec else 0.0, ch["text_score"] if w_chunk_text else 0.0, ch.get("snippet", ""))
-            for ch in chunk_candidates.values()
-        ], auto=auto_recall)
-        if not relevance.peak and relevance.best_text:
-            w_vec, w_chunk_text = 0.0, w_vec + w_chunk_text
-        elif not relevance.best_text and relevance.peak:
-            w_vec, w_chunk_text = w_vec + w_chunk_text, 0.0
-        for cid, ch in chunk_candidates.items():
-            parts = relevance.parts(
-                ch["vec_score"], ch["text_score"] if w_chunk_text else 0.0, ch.get("snippet", ""),
-                None if tag_query.active else auto_recall,
-            )
-            if parts is None:
-                continue
-            semantic = parts[0] * w_vec + parts[1] * w_chunk_text
-            decay_mult = file_temporal_decay(ch.get("path", ""), now=auto_recall.as_of if auto_recall else None)
-            final = semantic * decay_mult
-            if final >= min_score:
-                chunk_results.append(
-                    MemorySearchResult(
-                        id=cid,
-                        path=ch.get("path", ""),
-                        start_line=ch.get("start_line", 0),
-                        end_line=ch.get("end_line", 0),
-                        snippet=ch.get("snippet", ""),
-                        score=final,
-                        source="file",
-                        tags=ch.get("tags", []),
-                        file_signature=ch.get("file_signature"),
-                        note_references=ch.get("note_references", ()),
-                        note_conclusion=ch.get("note_conclusion"),
-                        provenance=ch.get("provenance", {}),
-                    )
-                )
-
-        unified = _memory_hits(mem_results, query)
-        unified.extend(chunk_results)
-        unified.sort(key=lambda r: r.score, reverse=True)
+        available = bool(query_vec and self._conn.vectors.accepts(query_vec))
+        candidates = [*mem_results, *_file_candidates(chunk_fts_results, chunk_vec_results)]
+        ranked = rank_candidates(
+            candidates, lexical, auto=auto_recall, vector_available=available,
+            tags_requested=bool(query_tags), filtered=tag_query.active, min_score=min_score, memory_limit=pool_size,
+        )
+        _collect_evidence(ranked, lexical, evidence_candidates)
+        unified = [c.result(lexical) for c in ranked]
         selected = (await visible_captures(unified, evidence=evidence_candidates))[:limit]
+        _observe_winners(hit.signals.winner for hit in selected if hit.signals)
         for hit in selected:
             if hit.source == "file":
                 hit.snippet_span = lexical.focus.anchor_span(hit.snippet, limit=300)

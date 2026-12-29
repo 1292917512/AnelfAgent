@@ -5,8 +5,7 @@
 
 - 索引侧 `tokenize_for_index`：cut_for_search 细粒度切分（长词与其子词同时
   入索引，兼顾召回率），空格连接后写入 FTS 表；
-- 查询侧 `tokenize_for_query`：精确模式 cut（长词保持完整，配合索引侧的
-  全词覆盖保证命中）；
+- 查询侧 `tokenize_for_query`：保留词级输入，再按需补充重叠双字；
 - 自定义词典：实体名/图谱节点/高频 topic 标签经 `add_words` 动态注册，
   昵称、梗、专有名词不被切碎。
 
@@ -17,6 +16,7 @@ jieba 导入失败时整体降级为 bigram 切分（与改造前行为一致）
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 from types import ModuleType
@@ -45,8 +45,7 @@ _CJK_RUN_RE = re.compile(r"[一-鿿]+")
 def _cjk_bigrams(text: str) -> List[str]:
     """连续中文串的重叠 bigram（兜底召回：jieba 切碎/未登录词也能命中）。
 
-    索引侧与查询侧都附带 bigram，词级 token 由 BM25 的 IDF 天然排前，
-    bigram 只在没有词级命中时发挥兜底作用。
+    跨词边界的双字也可能很稀有，不能仅靠 BM25 判断其证据强度。
     """
     out: List[str] = []
     for run in _CJK_RUN_RE.findall(text):
@@ -138,28 +137,28 @@ def tokenize_for_index(text: str) -> str:
     return " ".join(_dedup_keep_order(tokens))
 
 
-def tokenize_for_query(text: str) -> List[str]:
-    """查询侧分词：jieba 双模式词表并集 + CJK bigram 兜底（构建 FTS MATCH 用）。
+def expand_terms(text: str, words: Iterable[str]) -> list[str]:
+    """补充未登录词的相邻双字。索引查询和证据核验共享同一次分词。"""
+    return _dedup_keep_order([*words, *_cjk_bigrams(text)])
 
-    单用精确模式时，jieba 可能把复合词进一步切碎（"搬到"单独出现时→搬/到），
-    导致长词查询丢召回；取 cut 与 cut_for_search 并集（过滤单字与标点），
-    再附加重叠 bigram 兜底未登录词，噪声由 BM25 排序天然抑制。
-    """
+
+def word_specificity(word: str) -> float:
+    """词典中的常用中文词按自信息降权，未登录词和外语词保留原权重。"""
+    if _jieba is None or word.isascii():
+        return 1.
+    frequency = _jieba.get_FREQ(word, 0)
+    return 1 - math.log1p(frequency) / math.log1p(_jieba.dt.total) if frequency and _jieba.dt.total else 1.
+
+
+def tokenize_for_query(text: str, *, expand: bool = True) -> List[str]:
+    """搜索模式同时产出原词与词典子词。默认保留与索引一致的双字补充。"""
     text = (text or "").strip()
     if not text:
         return []
     mod = _load_jieba()
-    if mod is None:
-        return _dedup_keep_order(_bigram_tokens(text))
-    tokens = _dedup_keep_order(
-        t.strip()
-        for t in list(mod.cut(text)) + list(mod.cut_for_search(text))
-        if _USEFUL_TOKEN_RE.search(t) and len(t.strip()) >= 2
-    )
-    tokens = _dedup_keep_order(list(tokens) + _cjk_bigrams(text))
-    if not tokens:
-        # 查询过短（如单字昵称）：放宽到单字 token，避免 FTS 完全无查询词
-        tokens = _dedup_keep_order(
-            t.strip() for t in mod.cut(text) if _USEFUL_TOKEN_RE.search(t)
-        )
-    return tokens
+    raw = _bigram_tokens(text) if mod is None else mod.cut_for_search(text)
+    tokens = _dedup_keep_order(t.strip() for t in raw if _USEFUL_TOKEN_RE.search(t))
+    words = [word for word in tokens if len(word) >= 2]
+    if not words and not re.search(r"[一-鿿]{2}", text):
+        words = tokens  # 单字昵称等短查询
+    return expand_terms(text, words) if expand else words
