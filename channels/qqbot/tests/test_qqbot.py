@@ -21,7 +21,7 @@ from fastapi.routing import APIRoute
 from agent.channel.channel_types import ChannelStatus
 from agent.channel.schemas import AdapterMessage, SegmentType, SendRequest, SendSegment
 from channels.qqbot import adapter
-from channels.qqbot.client import QQAPI
+from channels.qqbot.client import QQAPI, QQAPIError
 from channels.qqbot.config import GATEWAY_INTENTS, QQBotConfig
 from channels.qqbot.events import Target, parse_event
 from channels.qqbot.gateway import Gateway
@@ -748,7 +748,6 @@ async def test_interaction_confirmation_retry_only(bot: BotFixture, monkeypatch:
 async def test_official_envelope_and_unconfirmed_media_receipt(bot: BotFixture,
                                                               monkeypatch: pytest.MonkeyPatch) -> None:
     channel, _ = bot
-    from channels.qqbot.client import QQAPIError
     response = httpx.Response(200, json={"err_code": 40034005, "message": "expired", "trace_id": "qq-trace"})
     with pytest.raises(QQAPIError, match="40034005.*qq-trace"):
         channel.api._result(response)
@@ -891,7 +890,6 @@ def test_capacity_does_not_admit_a_duplicate_as_a_new_event() -> None:
 
 
 async def test_get_retry_is_bounded_and_does_not_repeat_writes() -> None:
-    from channels.qqbot.client import QQAPIError
     calls: list[str] = []
     def respond(req: httpx.Request) -> httpx.Response:
         if req.url.path.endswith("getAppAccessToken"):
@@ -930,12 +928,123 @@ async def test_partial_delivery_stops_at_uncertain_segment(bot: BotFixture, monk
     target = Target("c2c", "U")
     result = await channel.forward_message(SendRequest(adapter_key="qqbot", channel=target.channel,
         segments=[SendSegment(content=c) for c in ("一", "二", "三")]))
-    assert result.model_dump()["outcome"] == "unknown" and result.message_ids == ["confirmed"] and api.await_count == 2
+    assert result.outcome == "partial" and result.part_outcome == "unknown" and result.retryable is False
+    assert result.confirmed_content == "一" and result.message_ids == ["confirmed"] and api.await_count == 2
     with tool_request(target.scope, message_id="trigger"):
         api.side_effect = [{"id": "reply"}]
         assert json.loads(await channel.send_text(target.address, "引用", reply_to="REFIDX_other="))["success"]
     data = api.await_args.kwargs["json"]
     assert data["msg_id"] == "trigger" and data["message_reference"]["message_id"] == "REFIDX_other="
+
+
+async def test_proactive_denial_preserves_sent_text_and_leaves_the_choice_to_the_caller(
+    bot: BotFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.channel import output_tools
+    from agent.context.providers import collect_provider_messages
+    from core.context_provider import ContextProviderRegistry
+
+    channel, _ = bot
+    channel.config.message_max_length = 50
+    target, other = Target("group", "a"), Target("group", "b")
+    denied = QQAPIError(403, "40034105", "T", "proactive disabled")
+    api = AsyncMock(side_effect=[{"id": "first"}, denied, {"id": "reply"}, {"id": "other"}, {"id": "restored"}])
+    monkeypatch.setattr(channel.api, "request", api)
+    monkeypatch.setattr(output_tools, "_validate_channel", lambda _: (channel, None))
+    monkeypatch.setattr(output_tools, "guard_empty_conversation", AsyncMock(return_value=""))
+    monkeypatch.setattr(output_tools, "guard_outbound", lambda *_: "")
+    save = AsyncMock(return_value=True)
+    monkeypatch.setattr(output_tools, "_record_sent_reply", save)
+    provider = channel.proactive.provider_name
+    monkeypatch.setattr(ContextProviderRegistry, "_providers", {provider: ContextProviderRegistry._providers[provider]})
+    with tool_request(other.scope, message_id="from-b"):
+        prefix = "首" * 45 + "&"
+        result = json.loads(await output_tools.send_text_to_channel("qqbot", target.scope, prefix + "后" * 95))
+        assert result["outcome"] == "partial" and result["part_outcome"] == "failed"
+        assert (result["parts_completed"], result["parts_total"], result["message_ids"]) == (1, 3, ["first"])
+        assert result["code"] == "40034105" and result["retryable"] is False
+        assert "避免整条重发" in result["hint"] and "reply_to_message_id" in result["hint"]
+        assert "confirmed_content" not in result and save.await_count == 1 and save.await_args.args[1] == prefix
+        assert api.await_count == 2 and all("msg_id" not in c.kwargs["json"] for c in api.await_args_list)
+        assert json.loads(await channel.send_text(target.address, "答复", reply_to="a-origin"))["success"]
+        assert api.await_args.kwargs["json"]["msg_id"] == "a-origin"
+        facts = await collect_provider_messages(None, target.scope)
+        assert len(facts) == 1 and facts[0]["_layer"] == "provider" and "主动消息" in facts[0]["content"]
+        assert await collect_provider_messages(None, other.scope) == []
+        channel.config.context_inject = False
+        assert await collect_provider_messages(None, target.scope) == []
+        channel.config.context_inject = True
+    with tool_request(target.scope, message_id="from-a"):
+        assert json.loads(await channel.send_text(other.address, "独立群"))["success"]
+        assert "msg_id" not in api.await_args.kwargs["json"] and await channel.proactive.provide(target.scope)
+    with tool_request(other.scope, message_id="from-b"):
+        assert json.loads(await channel.send_text(target.address, "主动补充"))["success"]
+        assert "msg_id" not in api.await_args.kwargs["json"]
+        assert await collect_provider_messages(None, target.scope) == []
+
+
+async def test_proactive_facts_follow_valid_events_queries_and_account_lifetime(
+    bot: BotFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.context_provider import ContextProviderRegistry
+
+    channel, _ = bot
+    target = Target("group", "a")
+    sink = AsyncMock(side_effect=[RuntimeError("unavailable"), None, None])
+    monkeypatch.setattr(channel, "on_message", sink)
+    event = {"id": "denied", "t": "GROUP_MSG_REJECT", "d": {"group_openid": "a", "op_member_openid": "member"}}
+    with pytest.raises(RuntimeError, match="unavailable"):
+        await channel.dispatch(event)
+    assert await channel.proactive.provide(target.scope) is None
+    await channel.dispatch(event)
+    assert await channel.proactive.provide(target.scope)
+    query = AsyncMock(side_effect=[{"allow_proactive_msg": "false"}, {"allow_proactive_msg": True},
+                                  {"allow_proactive_msg": False}])
+    monkeypatch.setattr(channel.api, "request", query)
+    for blocked in (True, False, True):
+        await channel.get_group_bot_state(target.address)
+        assert bool(await channel.proactive.provide(target.scope)) is blocked
+    await channel.dispatch({**event, "id": "allowed", "t": "GROUP_MSG_RECEIVE"})
+    await channel.dispatch(event)
+    assert await channel.proactive.provide(target.scope) is None
+    channel.proactive.observe(target, False, time.monotonic())
+    await channel.stop()
+    assert channel.proactive.provider_name not in {m.name for m in ContextProviderRegistry.get_all()}
+    await channel.start()
+    assert await channel.proactive.provide(target.scope)
+    await channel.stop()
+    channel._config = QQBotConfig(app_id="456", app_secret="test")
+    await channel.start()
+    assert await channel.proactive.provide(target.scope) is None
+
+
+async def test_proactive_facts_ignore_unrelated_errors_and_stale_observations(
+    bot: BotFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    channel, _ = bot
+    group = Target("group", "a")
+    error = QQAPIError(403, "40034105", "", "")
+    api = AsyncMock(side_effect=[error, error, QQAPIError(403, "other", "", ""),
+                                 QQAPIError(403, "40034105", "", "", auth=True), error])
+    monkeypatch.setattr(channel.api, "request", api)
+    await channel.send_photo(group.address, "https://example.test/photo")
+    await channel.send_text(group.address, "被动", reply_to="incoming")
+    await channel.send_text(group.address, "无关拒绝")
+    await channel.send_text(group.address, "鉴权失败")
+    assert await channel.proactive.provide(group.scope) is None
+    denied = json.loads(await channel.send_text(group.address, "主动"))
+    assert not denied["success"] and not denied["retryable"] and denied["code"] == "40034105"
+    assert "qqbot_get_group_bot_state" in denied["hint"] and await channel.proactive.provide(group.scope)
+    now = time.monotonic()
+    channel.proactive.observe(group, True, now)
+    channel.proactive.observe(group, False, now - 1)
+    assert await channel.proactive.provide(group.scope) is None
+    peer = Target("c2c", "a")
+    channel.proactive.event("C2C_MSG_REJECT", peer.address, now)
+    notice = await channel.proactive.provide(peer.scope)
+    assert notice and "get_group_bot_state" not in str(notice.content)
+    monkeypatch.setattr("channels.qqbot.proactive.monotonic", lambda: now + 601)
+    assert await channel.proactive.provide(peer.scope) is None
 
 
 async def test_inline_media_and_guild_multipart(bot: BotFixture, monkeypatch: pytest.MonkeyPatch) -> None:

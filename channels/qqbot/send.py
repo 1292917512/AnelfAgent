@@ -1,6 +1,12 @@
-"""QQ 会话出站，按目标选择协议、分配被动回复序号并保留逐段送达凭据。"""
+"""QQ 会话出站，按目标选择协议、分配被动回复序号并保留逐段送达凭据。
+
+模型可见：分段失败时返回已确认段数、平台 ID 和失败原因，主动发送被拒时说明回复条件。
+Token 影响：仅异常回执增加少量字段，不增加模型调用。
+缓存影响：平台状态仅进入动态上下文，历史只记录已确认部分。
+"""
 
 import asyncio
+import html
 import json
 import time
 from collections import OrderedDict
@@ -12,12 +18,15 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from agent.channel.delivery import segment_history
 from agent.channel.schemas import SegmentType, SendRequest, SendResponse, SendSegment
+from channels._shared.messaging import send_parts
 from core.tool_context import request_trace
 
 from .client import QQAPI, DeliveryUnconfirmed, QQAPIError
 from .events import Target
 from .media import guild_image, upload_media
+from .proactive import GROUP_PROACTIVE_DENIED, ProactiveMessages, reply_hint
 from .sequences import PASSIVE_WINDOW, reserve_sequences
 from .text import render_text, text_chunks, text_segments
 
@@ -62,9 +71,22 @@ class Reply:
     reference: str = ""
 
 
-class QQReceipt(SendResponse):
-    outcome: Literal["unknown"] | None = None
-    retryable: bool | None = None
+@dataclass(frozen=True)
+class _Post:
+    """一条平台消息与其已编码的正文，分段回执只确认对应的片段。"""
+
+    segment: SendSegment
+    body: dict[str, Any]
+
+    @property
+    def history_text(self) -> str:
+        if self.segment.type != SegmentType.TEXT:
+            return segment_history(self.segment.type, self.segment.caption)
+        if "card" in self.body:
+            return self.segment.content
+        if "markdown" in self.body:
+            return str(self.body["markdown"]["content"])
+        return html.unescape(self.body["content"])
 
 
 class Replies:
@@ -134,10 +156,10 @@ class Replies:
                     body["msg_seq"] = sequence
                     sequence += 1
 
-    def sent(self, address: str, result: dict[str, Any]) -> None:
-        state = self._state(address, result["id"])
+    def sent(self, address: str, message_id: str, reference: str) -> None:
+        state = self._state(address, message_id)
         state.sent = True
-        state.reference = (result.get("ext_info") or {}).get("ref_idx") or ""
+        state.reference = reference
 
     def resolve(self, target: Target, explicit: str | None) -> Reply:
         """引用已发消息只填可视引用；被动回复仍绑定当前入站消息。"""
@@ -185,17 +207,16 @@ def _custom_keyboard(target: Target, declared: Any) -> dict[str, Any]:
 
 
 class Sender:
-    def __init__(self, api: QQAPI, replies: Replies) -> None:
+    def __init__(self, api: QQAPI, replies: Replies, proactive: ProactiveMessages) -> None:
         self.api = api
         self.replies = replies
+        self.proactive = proactive
 
     async def send(self, request: SendRequest, max_length: int, *, gateway_online: bool) -> SendResponse:
         target = Target.for_session(request.channel.channel_id, str(request.extra.get("session_id") or ""))
         if target.kind == "channel" and not gateway_online:
             raise RuntimeError("QQ 子频道消息要求 WebSocket 网关在线，请检查接入方式和网关状态")
         reply = self.replies.resolve(target, request.reply_to)
-        ids: list[str] = []
-        failures: list[str] = []
         if not request.segments:
             raise ValueError("不能发送空消息")
         # 在第一次发送或上传前完成本地编码，避免无效后段造成部分发送后重试。
@@ -205,21 +226,13 @@ class Sender:
             for segment in text_segments(request)
         ]
         await self.replies.prepare(self.api.app_id, target, reply, request.submission_id, prepared)
-        for segment, bodies in prepared:
-            try:
-                if segment.type == SegmentType.TEXT:
-                    for body in bodies:
-                        ids.append(await self._post(target, body))
-                else:
-                    ids.append(await self._media(target, segment, bodies[0]))
-            except DeliveryUnconfirmed as exc:
-                failures.append(f"{segment.type.value}: {exc}，请核对平台回执后再发送")
-                return QQReceipt(success=False, outcome="unknown", retryable=False, error="；".join(failures),
-                                 message_ids=ids, message_id=ids[0] if ids else None)
-            except Exception as exc:
-                failures.append(f"{segment.type.value}: {exc}")
-        return SendResponse(success=not failures, message_id=ids[0] if ids else None,
-                            message_ids=ids, error="；".join(failures) or None)
+
+        async def submit(part: _Post) -> SendResponse:
+            if part.segment.type == SegmentType.TEXT:
+                return await self._post(target, part.body)
+            return await self._media(target, part.segment, part.body)
+
+        return await send_parts([_Post(segment, body) for segment, bodies in prepared for body in bodies], submit)
 
     @staticmethod
     def _text_bodies(target: Target, request: SendRequest, segment: SendSegment,
@@ -259,8 +272,10 @@ class Sender:
             yield body
 
     async def _post(self, target: Target, body: dict[str, Any],
-                    *, image: tuple[str, bytes] | None = None) -> str:
+                    *, image: tuple[str, bytes] | None = None) -> SendResponse:
         path = target.base + "/messages"
+        proactive = not body.get("msg_id") and not body.get("event_id")
+        started = time.monotonic()
         try:
             if image:
                 form = {k: v for k, v in body.items() if not isinstance(v, dict)}
@@ -274,13 +289,26 @@ class Sender:
                 httpx.RemoteProtocolError) as exc:
             raise DeliveryUnconfirmed("QQ 消息写入后未取得完整回执") from exc
         except QQAPIError as exc:
-            if not exc.code and (exc.status >= 500 or 200 <= exc.status < 300):
+            if exc.auth:
+                raise
+            if exc.code in ("", "0") and (exc.status >= 500 or exc.status == 408 or 200 <= exc.status < 300):
                 raise DeliveryUnconfirmed(str(exc)) from exc
-            raise
-        if not result.get("id"):
+            denied = proactive and target.kind == "group" and exc.code == GROUP_PROACTIVE_DENIED
+            if denied:
+                self.proactive.observe(target, False, started)
+            return SendResponse(success=False, error=str(exc), code=exc.code or None,
+                                hint="QQ 拒绝了本群的主动消息。" + reply_hint(target) if denied else None,
+                                retryable=False if denied else None)
+        raw_id = result.get("id")
+        if not raw_id or type(raw_id) not in (str, int) or not str(raw_id).strip():
             raise DeliveryUnconfirmed("QQ 未返回已发送消息 ID，投递未确认")
-        self.replies.sent(target.address, result)
-        return str(result["id"])
+        message_id = str(raw_id).strip()
+        ext = result.get("ext_info")
+        ref = ext.get("ref_idx") if isinstance(ext, dict) else None
+        self.replies.sent(target.address, message_id, ref if isinstance(ref, str) else "")
+        if proactive:
+            self.proactive.observe(target, True, started)
+        return SendResponse(success=True, message_id=message_id, submitted_reply_to=body.get("msg_id"))
 
     @staticmethod
     def _media_body(target: Target, segment: SendSegment) -> dict[str, Any]:
@@ -290,10 +318,10 @@ class Sender:
             body["content"] = render_text(segment.caption, target, "media")
         return body
 
-    async def _media(self, target: Target, segment: SendSegment, body: dict[str, Any]) -> str:
+    async def _media(self, target: Target, segment: SendSegment, body: dict[str, Any]) -> SendResponse:
         file_type = _MEDIA.get(segment.type)
         if not file_type or not segment.file_path:
-            raise ValueError("不支持该消息段或缺少媒体路径")
+            raise ValueError(f"不支持 {segment.type.value} 消息段或缺少媒体路径")
         if target.kind in {"group", "c2c"}:
             info = await upload_media(self.api, target, segment.file_path, file_type)
             body.update(msg_type=7, media={"file_info": info})

@@ -255,7 +255,7 @@ class SegmentMapChannel(BaseChannel[DummyConfig]):
 
     async def send_photo(self, chat_id: str, photo: str, caption: str = "", **kwargs):
         if "image" in self.fail_on:
-            return json.dumps({"success": False, "error": "文件过大"}, ensure_ascii=False)
+            return json.dumps({"success": False, "error": "文件过大", "code": 413, "hint": "缩小图片"}, ensure_ascii=False)
         return json.dumps({"success": True, "message_id": "mid-img"}, ensure_ascii=False)
 
     async def send_voice(self, chat_id: str, voice: str, **kwargs):
@@ -324,6 +324,7 @@ class TestSegmentMapFailures:
         assert resp.success is False
         assert "文件过大" in resp.error
         assert (resp.parts_completed, resp.parts_total, resp.completed_segments) == (1, 2, [1])
+        assert (resp.retryable, resp.code, resp.hint) == (False, 413, "缩小图片")
         assert resp.message_ids == ["mid-正文"]
 
     async def test_all_segments_success(self):

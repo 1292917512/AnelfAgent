@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 
+from channels._shared.messaging import UnconfirmedDelivery
 from core.sanitizer import sanitize_text
 
 API = "https://api.bot.qq.com"
@@ -14,14 +15,15 @@ API = "https://api.bot.qq.com"
 class QQAPIError(RuntimeError):
     """平台明确返回的错误码和追踪 ID，供调用点决定能否安全重试。"""
 
-    def __init__(self, status: int, code: str, trace: str, detail: str) -> None:
+    def __init__(self, status: int, code: str, trace: str, detail: str, *, auth: bool = False) -> None:
         super().__init__(f"QQ API HTTP {status}, err_code={code or '—'}, trace={trace or '—'} {detail}")
         self.code = code
         self.status = status
         self.trace_id = trace
+        self.auth = auth
 
 
-class DeliveryUnconfirmed(RuntimeError):
+class DeliveryUnconfirmed(UnconfirmedDelivery, RuntimeError):
     """平台可能已经受理消息，不能自动重复投递。"""
 
 
@@ -55,6 +57,8 @@ class QQAPI:
     async def request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         result = await self._request(method, path, **kwargs)
         if not isinstance(result, dict):
+            if method == "POST":
+                raise DeliveryUnconfirmed("QQ 提交后未返回预期的 JSON 对象")
             raise ValueError("QQ 接口未返回预期的 JSON 对象")
         return result
 
@@ -104,4 +108,4 @@ class QQAPI:
         for credential in (self._secret, self._token):
             if credential:
                 detail = detail.replace(credential, "***")
-        raise QQAPIError(response.status_code, code, trace, sanitize_text(detail)[:240])
+        raise QQAPIError(response.status_code, code, trace, sanitize_text(detail)[:240], auth=auth)

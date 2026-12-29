@@ -301,7 +301,8 @@ def _check_send_result(raw: Any, channel_id: str, target_id: str) -> tuple[dict,
         return parsed, False
     if not ok and parsed.get("outcome") in {"unknown", "partial"}:
         parsed["retryable"] = False
-        parsed["hint"] = "请先核对平台已受理的分段和未确认结果，避免整条重发"
+        guidance = "请先核对平台已受理的分段和未确认结果，避免整条重发"
+        parsed["hint"] = f"{guidance}。{parsed['hint']}" if parsed.get("hint") else guidance
     if not ok and (not error or parsed.get("outcome") == "pending"):
         parsed["error"] = "频道未返回可确认的发送回执，消息是否送达未知"
         parsed["outcome"] = "unknown"

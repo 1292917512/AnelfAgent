@@ -1,11 +1,16 @@
-"""频道出站预检、分段及真实回执汇总。"""
+"""频道出站预检、分段及真实回执汇总。
+
+模型可见：失败时保留平台错误码、核对建议及已受理的分段，不把剩余段视为已发送。
+Token 影响：仅失败回执增加少量字段，无额外请求。
+缓存影响：仅工具返回和已确认的历史正文，不改稳定前缀。
+"""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Protocol, TypeVar
 
 import httpx
 
@@ -70,7 +75,14 @@ class UnconfirmedDelivery(Exception):
     """请求可能已提交，但没有可靠的结果。"""
 
 
-_Part = TypeVar("_Part", bound=Part)
+class _HistoryPart(Protocol):
+    """平台可自行编码请求，只需为每次提交提供相应的历史正文。"""
+
+    @property
+    def history_text(self) -> str: ...
+
+
+_Part = TypeVar("_Part", bound=_HistoryPart)
 PartSender = Callable[[Part], Awaitable[str | SendResponse | None]]
 
 
@@ -101,6 +113,7 @@ async def send_parts(
     quote: str | None = None
     thread: str | None = None
     for index, part in enumerate(plan):
+        receipt = None
         try:
             receipt = await send(part)
             if isinstance(receipt, SendResponse):
@@ -131,8 +144,11 @@ async def send_parts(
                 uncertain = status_code == 408 or status_code >= 500
                 detail = f"HTTP {status_code}"
             outcome = "unknown" if uncertain else "failed"
+            reported = receipt if isinstance(receipt, SendResponse) else None
             return SendResponse(
                 success=False, message_id=ids[0] if ids else None, message_ids=ids, status=pending or None,
+                code=reported.code if reported else None, hint=reported.hint if reported else None,
+                retryable=False if index or uncertain else (reported.retryable if reported else None),
                 outcome="partial" if index else outcome, part_outcome=outcome, parts_completed=index,
                 parts_total=len(plan),
                 accepted_parts=[p.history_text for p in plan[:index]] if pending or status == "sent" else None,

@@ -25,6 +25,7 @@ class QQBotConfig(GroupMentionConfig):
                          description="WebSocket 默认订阅单聊、群消息和频道 @；群全量消息需在 QQ 开启「接收所有消息」",
                          json_schema_extra={"tag": "subscriptions"})
     require_mention: bool = Field(default=True, description="群聊和子频道中优先由 @ 触发思考")
+    context_inject: bool = Field(default=True, description="在当前会话的动态上下文中提示近期的主动消息限制")
     allowed_chats: str = Field(default="", description="允许入站的会话目标，英文逗号分隔，留空允许全部")
 
 

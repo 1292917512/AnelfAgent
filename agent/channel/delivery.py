@@ -91,6 +91,10 @@ def combine_segments(segments: Sequence[SendSegment], receipts: Sequence[SendRes
     result.part_outcome = "unknown" if uncertain else "failed"
     partial = bool(complete) or any(item.outcome == "partial" for item in issues)
     result.outcome = "partial" if partial else result.part_outcome
+    if len(issues) == 1:
+        result.code, result.hint = issues[0].code, issues[0].hint
+    if partial or uncertain or any(item.retryable is False for item in issues):
+        result.retryable = False
     errors, confirmed = [], []
     for index, (seg, item) in enumerate(zip(segments, receipts, strict=True), 1):
         if item.success:

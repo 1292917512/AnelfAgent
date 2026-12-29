@@ -40,6 +40,7 @@ from .client import QQAPI, QQAPIError
 from .config import QQBotConfig
 from .events import Target, identifier, parse_event, reference_id
 from .gateway import Gateway
+from .proactive import ProactiveMessages
 from .send import ButtonRows, Replies, Sender
 from .tools import QQBotTools
 from .webhook import CALLBACK_PATH, Webhook
@@ -81,12 +82,16 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
         self._start_error = ""
         self._state_app_id = ""
         self._replies = Replies()
+        self.proactive = ProactiveMessages(self._context_enabled)
         self._gate = asyncio.Lock()
         self._dedup = MessageDedup(ttl_seconds=3600, max_size=8192)
         self._confirmed_interactions = MessageDedup(ttl_seconds=3600, max_size=8192)
         self._known_chats: OrderedDict[str, dict[str, str]] = OrderedDict()
         self._last_event_at = 0.0
         super().__init__()
+
+    def _context_enabled(self) -> bool:
+        return self._sender is not None and self.status != ChannelStatus.ERROR and self.config.context_inject
 
     async def start(self) -> None:
         if self._api is not None:
@@ -107,10 +112,11 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
             if self._state_app_id != cfg.app_id:
                 self._state_app_id = cfg.app_id
                 self._replies = Replies()
+                self.proactive = ProactiveMessages(self._context_enabled)
                 self._dedup = MessageDedup(ttl_seconds=3600, max_size=8192)
                 self._confirmed_interactions = MessageDedup(ttl_seconds=3600, max_size=8192)
                 self._known_chats.clear()
-            self._sender = Sender(self._api, self._replies)
+            self._sender = Sender(self._api, self._replies, self.proactive)
             if cfg.connection_mode == "webhook":
                 self.webhook = Webhook(cfg.app_id, cfg.app_secret)
                 self._status = ChannelStatus.RUNNING
@@ -118,6 +124,7 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
                 self._gateway = Gateway(self._api, cfg.intents, self.dispatch, self._gateway_status)
                 self._gateway_status(ChannelStatus.RECONNECTING)
                 self._task = asyncio.create_task(self._gateway.run(), name="channel.qqbot.gateway")
+            self.proactive.register()
         except (Exception, asyncio.CancelledError) as exc:
             self._start_error = sanitize_text(str(exc).replace(cfg.app_secret, "***"))[:300]
             await self.stop()
@@ -128,6 +135,7 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
             self._status = status
 
     async def stop(self) -> None:
+        self.proactive.unregister()
         self.webhook = None
         if self._task:
             self._task.cancel()
@@ -180,6 +188,7 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
             if not duplicate and idx_key:
                 duplicate = self._dedup.is_duplicate(idx_key)
             if not duplicate:
+                started = time.monotonic()
                 try:
                     if address.startswith("channel.") and message.reply_to_id and message.kind == MessageKind.CHAT:
                         await self._guild_quote(message)
@@ -193,6 +202,7 @@ class QQBotChannel(QQBotTools, BaseChannel[QQBotConfig]):
                     self._dedup.discard(idx_key)
                     raise
                 self._last_event_at = time.time()
+                self.proactive.event(payload["t"], address, started)
                 if message.kind == MessageKind.CHAT or message.message_id.startswith("event."):
                     self._replies.remember(address, message.message_id, message.timestamp, ref)
                 if message.kind != MessageKind.NOTIFICATION:

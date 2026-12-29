@@ -229,6 +229,9 @@ class SendResponse(BaseModel):
     success: bool
     message_id: Optional[str] = None
     error: Optional[str] = None
+    code: str | int | None = None
+    hint: str | None = None
+    retryable: bool | None = None
     message_ids: List[str] = Field(default_factory=list)
     status: str | None = None
     outcome: str | None = None

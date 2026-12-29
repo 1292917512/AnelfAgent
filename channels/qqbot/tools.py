@@ -7,6 +7,7 @@
 
 from abc import abstractmethod
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from typing import Literal
 from urllib.parse import quote
 
@@ -18,9 +19,12 @@ from core.tool_errors import error_from_exception
 from .client import QQAPI
 from .events import Target, identifier
 from .media import upload_markdown_image
+from .proactive import ProactiveMessages
 
 
 class QQBotTools:
+    proactive: ProactiveMessages
+
     @property
     @abstractmethod
     def api(self) -> QQAPI:
@@ -97,7 +101,10 @@ class QQBotTools:
             target = Target.parse(chat_id)
             if target.kind != "group":
                 raise ValueError("需要 group.ID 目标")
-            return _ok(await self.api.request("GET", target.base + "/bot_state"))
+            state, started = self.proactive, monotonic()
+            result = await self.api.request("GET", target.base + "/bot_state")
+            state.observe(target, result.get("allow_proactive_msg"), started)
+            return _ok(result)
         except Exception as exc:
             return error_from_exception(exc, action="查询 QQ 群机器人状态", retry_safe=True)
 
