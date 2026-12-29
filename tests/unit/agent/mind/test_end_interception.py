@@ -31,6 +31,13 @@ class TestExtractErrorText:
         payload = {"ok": False, "notes": ["长" * 200]}
         assert extract_error_text(payload) == "长" * 150 + "…"
 
+    def test_command_diagnostic_retains_exit_status_and_final_line(self) -> None:
+        for stream in ("stderr", "stdout"):
+            payload = {"ok": False, "returncode": 3, stream: "读取文件\n" + "过程" * 200 + "\n文件已移动"}
+            brief = extract_error_text(payload)
+            assert brief.startswith(f"命令退出码 3；{stream}: 读取文件")
+            assert brief.endswith("文件已移动") and "\n" not in brief and len(brief) <= 150
+
     def test_ok_false_falls_back_to_stderr(self) -> None:
         """shell 类工具失败 payload 无 error 键，真实原因在 stderr。"""
         payload = {"ok": False, "stdout": "", "stderr": "Connection closed by 127.0.0.1 port 7897"}

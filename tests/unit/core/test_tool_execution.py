@@ -9,7 +9,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from core.cancellation import ExecutionSignal, ToolCancelled, execution_signal, get_execution_signal
+from core.cancellation import (
+    ExecutionSignal,
+    ToolCancelled,
+    current_tool_deadline,
+    execution_signal,
+    get_execution_signal,
+)
 from core.entity import EntityRegistry
 from core.event_bus import EVENT_TRACE_CALL_END, EVENT_TRACE_CALL_START, event_bus
 from core.tool_arguments import parse_tool_arguments
@@ -183,6 +189,43 @@ async def test_stopped_execution_cannot_start_another_tool(execution: AsyncMock)
     with execution_signal(signal), pytest.raises(asyncio.CancelledError):
         await EntityRegistry.execute_tool("execution_probe")
     probe.assert_not_awaited()
+
+
+async def test_nested_deadline_never_extends_the_caller_or_consumes_its_cancellation(execution: AsyncMock) -> None:
+    from time import monotonic
+
+    async def probe() -> None:
+        assert current_tool_deadline.get() == parent
+        await asyncio.Event().wait()
+
+    EntityRegistry.register_tool(name="execution_probe", func=probe, meta={"timeout": 0})
+    parent = monotonic() + 1
+    token = current_tool_deadline.set(parent)
+    try:
+        for args in ("{}", '{"_timeout": 30}'):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.03):
+                    await EntityRegistry.execute_tool("execution_probe", args)
+            assert current_tool_deadline.get() == parent
+    finally:
+        current_tool_deadline.reset(token)
+
+
+async def test_uncooperative_sync_timeout_is_bounded_and_does_not_claim_exit(execution: AsyncMock) -> None:
+    release, finished = threading.Event(), threading.Event()
+
+    def probe() -> None:
+        release.wait(5)
+        finished.set()
+
+    EntityRegistry.register_tool(name="execution_probe", func=probe)
+    try:
+        result = json.loads(await EntityRegistry.execute_tool("execution_probe", '{"_timeout": 0.1}'))
+        assert result["background_may_continue"] and result["outcome"] == "unknown"
+        assert not result["retryable"] and not finished.is_set()
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 2)
 
 
 async def test_internally_bounded_tool_keeps_explicit_timeout_and_cancellation(execution: AsyncMock) -> None:

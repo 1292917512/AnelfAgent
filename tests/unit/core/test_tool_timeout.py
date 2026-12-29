@@ -106,3 +106,9 @@ class TestInnerTimeoutExtendsBudget:
     async def test_ai_passed_timeout_extends_budget(self, slow_tool: None) -> None:
         result = await EntityRegistry.execute_tool("timeout_probe", '{"timeout": 10}')
         assert json.loads(result).get("ok") is True
+
+    async def test_explicit_outer_deadline_preserves_late_confirmation(self, slow_tool: None) -> None:
+        result = await EntityRegistry.execute_tool("timeout_probe", '{"timeout": 10, "_timeout": 0.1}')
+        receipt = json.loads(result)
+        assert receipt["ok"] and receipt["receipt_after_timeout"] and receipt["timeout_seconds"] == 0.1
+        assert "勿重复提交" in receipt["warning"] and "error" not in receipt

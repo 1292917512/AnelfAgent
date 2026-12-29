@@ -10,7 +10,7 @@ import json
 from collections.abc import Callable
 from typing import Any, Literal, Optional, Self
 
-from core.sanitizer import sanitize_text
+from core.sanitizer import sanitize_text, truncate_middle
 
 THREAT_WARNING_PREFIX = "[安全警告] "
 GUARDRAIL_WARNING_SUFFIX = "\n\n[工具守卫警告: "
@@ -128,11 +128,7 @@ def tool_result_status(payload: Any) -> ToolResultStatus:
 
 def error_brief(text: str, limit: int = _FALLBACK_BRIEF_MAX) -> str:
     """单行诊断兼顾开头的操作和末尾的异常原因。"""
-    line = " ".join(text.split())
-    if len(line) <= limit:
-        return line
-    head = limit // 2
-    return line[:head] + "…" + line[-(limit - head):]
+    return truncate_middle(" ".join(text.split()), limit, head_ratio=0.5, marker="…")
 
 
 def extract_error_text(payload: Any) -> str:
@@ -166,7 +162,8 @@ def extract_error_text(payload: Any) -> str:
         if isinstance(notes, list) and notes:
             text = "；".join(str(n) for n in notes if n)
             if text:
-                return error_brief(text)
+                # 说明按优先级排列，先保留排在前面的完整建议。
+                return text[:_FALLBACK_BRIEF_MAX] + ("…" if len(text) > _FALLBACK_BRIEF_MAX else "")
         if rc is not None:
             return f"命令退出码 {rc}（无错误输出）"
         return "工具返回失败但未提供错误详情"

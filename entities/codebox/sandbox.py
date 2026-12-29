@@ -7,7 +7,7 @@
   + EntityRegistry.execute_tool；输出/编排/交互类工具在脚本内不可用
 - 子调用完整返回或明确拒绝超限数据；交付给脚本后提交展示回执，分页由脚本控制。
 
-模型可见：成功时返回打印输出，异常时附按顺序的子调用状态和未决句柄，不含参数和结果正文。
+模型可见：打印输出保留首尾，异常与超时附已打印的进度、按顺序的子调用状态和未决句柄。
 Token 影响：仅异常时增加最近十二条回执和汇总，按名称查询声明只在子进程内使用。
 缓存影响：只处理工具响应，不修改稳定前缀。
 """
@@ -20,6 +20,7 @@ import os
 import sys
 import time
 import uuid
+from io import StringIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -27,6 +28,7 @@ from core.cancellation import ToolCancelled
 from core.config import get_config_int
 from core.log import log
 from core.process import managed_process
+from core.sanitizer import truncate_middle
 from core.tool_errors import ErrorCause, tool_error
 from core.tool_results import PresentedToolResult, error_brief
 
@@ -46,6 +48,28 @@ def _child_env() -> Dict[str, str]:
     env["PYTHONIOENCODING"] = "utf-8"
     env["ANELF_CODEBOX_MEM_MB"] = str(get_config_int("codebox_memory_limit_mb", 1024))
     return env
+
+
+class _ScriptOutput:
+    """按字符预算收集脚本输出。周期性压缩中间内容，避免反复复制长输出。"""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = max(0, limit)
+        self._buffer = StringIO()
+
+    def write(self, piece: str) -> None:
+        if not self.limit:
+            return
+        self._buffer.write(piece)
+        if self._buffer.tell() > self.limit * 2:
+            # 多保留一个字符让最终渲染识别省略，只在最终输出中插入一次标记。
+            ends = truncate_middle(self._buffer.getvalue(), self.limit + 1, head_ratio=0.5, marker="")
+            self._buffer = StringIO()
+            self._buffer.write(ends)
+
+    def render(self, limit: int | None = None) -> str:
+        size = self.limit if limit is None else min(self.limit, limit)
+        return truncate_middle(self._buffer.getvalue(), size, head_ratio=0.5, marker="\n…（中间输出已截断）…\n").strip()
 
 
 async def run_script(code: str, *, timeout: int = 0, workspace_root: str = "") -> str:
@@ -75,7 +99,7 @@ async def run_script(code: str, *, timeout: int = 0, workspace_root: str = "") -
 
     env = _child_env()
     env["ANELF_CODEBOX_CPU_S"] = str(timeout + 60)
-    max_output = get_config_int("codebox_output_chars", 20000)
+    output = _ScriptOutput(get_config_int("codebox_output_chars", 20000))
     max_calls = get_config_int("codebox_max_tool_calls", 100)
     result_cap = max(1024, get_config_int("codebox_max_result_chars", 2_000_000))
 
@@ -83,11 +107,13 @@ async def run_script(code: str, *, timeout: int = 0, workspace_root: str = "") -
     budget = asyncio.timeout(timeout)
     ledger: List[Dict[str, Any]] = []
     pending_tool = ""
-    output_parts: List[str] = []
-    output_chars = 0
-    output_truncated = False
     stderr_tail = bytearray()
     done_info: Optional[Dict[str, Any]] = None
+
+    def interrupted() -> dict[str, Any]:
+        return dict(pending_tool=pending_tool, output_so_far=output.render(4000),
+                    **failure_evidence(ledger, pending_tool, uncertain=True))
+
     try:
         async with budget, managed_process(
             sys.executable,
@@ -122,14 +148,8 @@ async def run_script(code: str, *, timeout: int = 0, workspace_root: str = "") -
                     # 绕过协议的原始输出与正常打印共用一份容量，避免无界缓存。
                     kind = frame.get("f") if isinstance(frame, dict) else None
                     if kind not in ("call", "done"):
-                        text = str(frame.get("text", "")) if kind in ("out", "err") else line
-                        piece = ("[stderr] " if kind == "err" else "") + text + "\n"
-                        remaining = max(0, max_output - output_chars)
-                        if remaining:
-                            output_parts.append(piece[:remaining])
-                            output_chars += len(output_parts[-1])
-                        if len(piece) > remaining:
-                            output_truncated = True
+                        text = str(frame.get("text", "")) if kind in ("out", "err") else line + "\n"
+                        output.write(("[stderr] " if kind == "err" else "") + text)
                     elif kind == "call":
                         if len(ledger) >= max_calls:
                             await _reply(proc, {
@@ -161,13 +181,12 @@ async def run_script(code: str, *, timeout: int = 0, workspace_root: str = "") -
                 raise
             raise ToolCancelled(tool_error(
                 "脚本已停止，先核验已有操作，勿整批重做", cause=ErrorCause.USER_CANCEL, retryable=False,
-                cancelled=True, pending_tool=pending_tool, **failure_evidence(ledger, pending_tool, uncertain=True),
+                cancelled=True, **interrupted(),
             )) from exc
     except (OSError, ValueError) as exc:
         return tool_error(
             f"脚本进程通信中断: {error_brief(str(exc), 300)}", cause=ErrorCause.INTERNAL, retryable=False,
-            hint="先核验已发生的操作，勿整批重做", pending_tool=pending_tool,
-            **failure_evidence(ledger, pending_tool, uncertain=True),
+            hint="先核验已发生的操作，勿整批重做", **interrupted(),
         )
     finally:
         try:
@@ -176,9 +195,6 @@ async def run_script(code: str, *, timeout: int = 0, workspace_root: str = "") -
             log(f"清理临时脚本失败: {exc}", "WARNING", tag="代码编排")
 
     elapsed = time.monotonic() - started
-    output = "".join(output_parts).strip()
-    if output_truncated:
-        output += f"\n…（打印输出超出 {max_output} 字符，已截断）"
     failed_calls = sum(1 for c in ledger if not c["ok"])
 
     if budget.expired():
@@ -186,8 +202,7 @@ async def run_script(code: str, *, timeout: int = 0, workspace_root: str = "") -
             f"脚本运行超时（{timeout}s），进程已强制终止",
             cause=ErrorCause.TIMEOUT, retryable=False,
             hint="已调用的工具可能生效；先只读核验状态或产物，保留已完成部分，再决定续做范围。",
-            pending_tool=pending_tool, **failure_evidence(ledger, pending_tool, uncertain=True),
-            output_so_far=output[-4000:],
+            timed_out=True, timeout_seconds=timeout, **interrupted(),
         )
     if done_info is None:
         diag = stderr_tail.decode("utf-8", "replace").strip()[-1000:]
@@ -195,7 +210,7 @@ async def run_script(code: str, *, timeout: int = 0, workspace_root: str = "") -
             "脚本进程异常退出（未收到收尾帧）",
             cause=ErrorCause.INTERNAL, retryable=False,
             hint=diag or "请先核验已发生的操作",
-            **failure_evidence(ledger, uncertain=True), output_so_far=output[-2000:],
+            **interrupted(),
         )
     if not done_info.get("ok"):
         tb = str(done_info.get("error") or "")
@@ -205,7 +220,7 @@ async def run_script(code: str, *, timeout: int = 0, workspace_root: str = "") -
             cause=ErrorCause.INTERNAL, retryable=False,
             hint="先核对 receipts 和实际状态，已完成或受理的步骤勿重复。异常见 output_so_far。",
             **failure_evidence(ledger, failed_call=done_info.get("failed_call", 0)),
-            output_so_far=(output + "\n" + tb)[-4000:],
+            output_so_far=truncate_middle(output.render(4000) + "\n" + tb, 4000, head_ratio=0.35),
         )
 
     header = f"[代码编排] 完成：{len(ledger)} 次工具调用"
@@ -214,7 +229,7 @@ async def run_script(code: str, *, timeout: int = 0, workspace_root: str = "") -
     if failed_calls:
         header += f"（{failed_calls} 次失败，见输出中的 ToolError 处理）"
     header += f"，耗时 {elapsed:.1f}s"
-    return f"{header}\n{output or '（脚本无输出）'}"
+    return f"{header}\n{output.render() or '（脚本无输出）'}"
 
 
 async def _reply(proc: asyncio.subprocess.Process, payload: Dict[str, Any]) -> None:

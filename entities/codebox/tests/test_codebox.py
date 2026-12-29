@@ -117,7 +117,8 @@ class TestDispatch:
         try:
             with execution_signal(owner):
                 result = json.loads(await run_python(
-                    "tools.codebox_test_echo(text='first')\ntools.codebox_test_hold()", run_in_background=True))
+                    "tools.codebox_test_echo(text='first')\nprint('saved')\ntools.codebox_test_hold()",
+                    run_in_background=True))
                 task_id = result["task_id"]
                 assert result["status"] == "accepted" and registry.running_for_turn("primary")
                 await asyncio.wait_for(running.wait(), 5)
@@ -127,6 +128,7 @@ class TestDispatch:
                 evidence = json.loads(item.summary)
                 assert evidence["cancelled"] and evidence["outcome"] == "unknown"
                 assert evidence["receipts"][0]["status"] == "ok"
+                assert evidence["output_so_far"] == "saved"
         finally:
             await registry.close()
             EntityRegistry.unregister("codebox_test_hold")
@@ -291,9 +293,10 @@ class TestRunScript:
 
         monkeypatch.setattr(EntityRegistry, "execute_tool", slow)
         started = time.monotonic()
-        result = json.loads(await sandbox.run_script("tools.codebox_test_slow()", timeout=1, workspace_root=ws))
+        result = json.loads(await sandbox.run_script("print('ready')\ntools.codebox_test_slow()", timeout=1, workspace_root=ws))
         assert time.monotonic() - started < 5
         assert result["outcome"] == "unknown"
+        assert result["timed_out"] and result["timeout_seconds"] == 1 and result["output_so_far"] == "ready"
         assert result["pending_tool"] == "codebox_test_slow"
         assert result["calls"] == 1 and result["completed_calls"] == 0
         assert result["retryable"] is False
@@ -370,10 +373,16 @@ class TestRunScript:
         ConfigManager.set("codebox_output_chars", 200)
         _ensure_test_tools()
         result = await sandbox.run_script(
+            "print('head', end='', flush=True)\n"
+            "print('-joined')\n"
             "for i in range(50):\n"
-            "    print('line', i, 'x' * 30)\n",
+            "    print('line', i, 'x' * 30)\n"
+            "print('x' * 150000, end='')\n"
+            "print('tail')\n",
             workspace_root=ws)
-        assert "已截断" in result
+        preview = result.split('\n', 1)[1]
+        assert len(preview) <= 200 and preview.count("已截断") == 1
+        assert preview.startswith("head-joined\nline 0") and preview.endswith("xtail")
 
     async def test_unframed_output_is_bounded_and_preserves_prior_calls(self, gate, ws, monkeypatch) -> None:
         _ensure_test_tools()

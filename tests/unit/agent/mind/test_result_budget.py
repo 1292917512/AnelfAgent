@@ -69,10 +69,11 @@ class TestTruncateWithBudget:
         assert shown["unavailable_methods"] == ["missing"]
 
     @pytest.mark.parametrize("receipt", [
-        {"outcome": "incomplete", "error": "aborted", "call_counts": {"ok": 1, "error": 1},
+        {"outcome": "incomplete", "error": "aborted", "output_so_far": "saved", "call_counts": {"ok": 1, "error": 1},
          "receipts": [{"step": 1, "tool": "append_file", "status": "ok"},
                       {"step": 2, "tool": "lookup", "status": "error"}]},
         {"status": "accepted", "success": True, "task_id": "queued-2"},
+        {"ok": True, "receipt_after_timeout": True, "timeout_seconds": 2, "warning": "已写入，请勿重复提交"},
         {"mode": "background", "delegation_ids": ["a", "b"], "pending_ids": ["b"], "completion_ready": False},
         {"mode": "completed", "ok": True, "completion_ready": False, "needs_review": 2},
         {"outcome": "unknown", "retryable": False},

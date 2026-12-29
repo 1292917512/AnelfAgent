@@ -121,9 +121,15 @@ Mind 工具耗时包含权限检查，调用结束事件由执行入口在 `tool
 工具定义先展示必填项，再展示可选项，各组按文档顺序排列。说明不完整时沿用函数签名顺序。
 调整模型看到的参数顺序只需调整文档，保留 Python 形参顺序可避免影响按位置调用的代码。
 
-工具声明 `timeout=0` 时由工具内部管理有限的动态执行时限（例如跟随所选模型配置），外层
-不再叠加固定预算；仅允许已经具有内部超时的异步工具使用。用户显式 `_timeout` 与取消信号
-仍然生效。默认工具和正数时限的行为不变，核心不读取业务模型或供应商配置。
+注册表根据工具声明和实参解析时间预算，`core/tool_execution.py` 统一执行与收尾。
+调用显式传入的 `_timeout` 为本次执行预算（秒），从工具开始执行起计，资源收尾可能稍晚结束。
+未指定时，声明了正数 `timeout` 形参的工具以其生效值加收尾余量作为外层兜底下限。
+装饰器声明 `timeout=0` 只适用于内部已有有限时限的异步工具，不覆盖显式预算或上层取消。
+嵌套操作向协作式资源传递最近的截止时间，独立后台操作拥有自己的时限。
+
+同步工具在工作线程内检查停止信号，单次超时不取消同轮其他操作。收尾时已确认的结果或受理
+凭据保留原有语义并标记 `receipt_after_timeout`。仍在运行的非协作线程返回
+`background_may_continue`，由调用方核对实际结果。超时和停止都不能据此推断写入没有生效。
 
 工具名称全局唯一，归属由来源和定义模块确定；同一模块可重注册，其他模块不得静默覆盖。
 跨来源让位须经显式仲裁（如 MCP 将原工具改为带服务器前缀的名称）；注册失败不会发布成功结果。
@@ -416,6 +422,7 @@ AI 用 `list_marketplaces` 查看来源，用 `toggle_marketplace(name, enabled)
 | `agent/mind/tool_activation.py` | 工具沉睡/激活状态机（activate_tool_group） |
 | `agent/mind/execution/loop.py` | 多轮执行编排（上下文准备、模型调用、结果阶段与终态） |
 | `agent/mind/execution/reply_finalize.py` | 思维收尾块（finish_think/complete_reply/执行摘要） |
+| `core/tool_execution.py` | 同步与异步工具执行、嵌套时间预算、协作停止与超时回执 |
 | `core/tool_results.py` | 工具结果宽松 JSON 解析 + 错误文本提取 |
 | `agent/context/message_schema.py` | 内部消息契约 + 发送边界规整 + 推理字段回传 |
 | `agent/llm/resilience/classifier.py` | LLM 错误分类（驱动重试/压缩/回退策略） |

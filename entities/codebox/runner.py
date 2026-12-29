@@ -20,6 +20,7 @@ import sys
 import threading
 import traceback
 from collections.abc import Callable
+from io import StringIO
 from typing import Any
 
 # 单行输出帧上限：父进程 StreamReader 缓冲有限，超长行按片切分
@@ -56,23 +57,32 @@ class _FrameWriter:
 
     def __init__(self, kind: str) -> None:
         self._kind = kind
-        self._buf = ""
+        self._buf = StringIO()
+        self._lock = threading.Lock()
 
     def write(self, text: str) -> int:
-        self._buf += text
-        while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
-            self._emit(line)
+        with self._lock:
+            start = 0
+            while start < len(text):
+                end = min(len(text), start + _FRAME_TEXT_CHUNK - self._buf.tell())
+                newline = text.find("\n", start, end)
+                if newline >= 0:
+                    end = newline + 1
+                self._buf.write(text[start:end])
+                if newline >= 0 or self._buf.tell() >= _FRAME_TEXT_CHUNK:
+                    self._emit()
+                start = end
         return len(text)
 
     def flush(self) -> None:
-        if self._buf:
-            self._emit(self._buf)
-            self._buf = ""
+        with self._lock:
+            if self._buf.tell():
+                self._emit()
 
-    def _emit(self, line: str) -> None:
-        for i in range(0, max(len(line), 1), _FRAME_TEXT_CHUNK):
-            _send({"f": self._kind, "text": line[i:i + _FRAME_TEXT_CHUNK]})
+    def _emit(self) -> None:
+        _send({"f": self._kind, "text": self._buf.getvalue()})
+        self._buf.seek(0)
+        self._buf.truncate()
 
 
 class ToolError(RuntimeError):

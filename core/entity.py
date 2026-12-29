@@ -8,8 +8,8 @@
   Level 1: 实体目录（分组名、描述、工具数及工具自选的功能短句）
   Level 2: 查看具体分组的方法列表
 
-模型可见：参数错误提示收到的 JSON 类型、有效参数和超时字段。协作停止保留收尾结果。
-Token：仅参数错误时增加短提示，停止时复用已执行工具的真实结果。
+模型可见：参数错误提示有效参数和超时字段。超时与协作停止保留已取得的收尾结果。
+Token：参数错误和超时增加短提示，复用已执行工具的真实结果。
 缓存：不改变工具 schema 或稳定前缀。
 """
 from __future__ import annotations
@@ -25,18 +25,11 @@ from abc import ABC
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Type
 
 from pydantic import TypeAdapter, ValidationError
 
-from core.cancellation import (
-    ExecutionSignal,
-    ToolCancelled,
-    current_tool_deadline,
-    execution_signal,
-    get_execution_signal,
-)
+from core.cancellation import ToolCancelled
 from core.event_bus import EVENT_TRACE_CALL_END, EVENT_TRACE_CALL_START, event_bus
 from core.exceptions import catch_exceptions
 from core.log import log
@@ -46,51 +39,8 @@ from core.sanitizer import sanitize_text
 from core.tags import tag_label
 from core.tool_arguments import argument_error, invalid_arguments, parse_tool_arguments, unknown_arguments
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
+from core.tool_execution import invoke_with_budget
 from core.tool_results import error_brief, extract_error_text, parse_tool_result_json, redact_tool_result
-
-
-async def _run_sync_tool(name: str, func: Callable[..., Any], kwargs: Dict[str, Any]) -> Any:
-    """同步操作有独立停止信号。任务排在线程池中时也要在实际启动前检查取消。"""
-    owner = get_execution_signal() or ExecutionSignal()
-    with owner.child() as signal, execution_signal(signal):
-        return await _await_sync_tool(name, func, kwargs, owner, signal)
-
-
-async def _await_sync_tool(
-    name: str, func: Callable[..., Any], kwargs: Dict[str, Any], owner: ExecutionSignal, signal: ExecutionSignal,
-) -> Any:
-    def invoke() -> Any:
-        signal.checkpoint()
-        return func(**kwargs)
-
-    task = asyncio.create_task(asyncio.to_thread(invoke), name=f"tool.sync:{name}")
-
-    def consume(done: asyncio.Task[Any]) -> None:
-        if not done.cancelled() and done.exception() is not None:
-            log(f"同步工具执行异常: {done.exception()}", "DEBUG", tag="实体")
-
-    task.add_done_callback(consume)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        if not owner.cancelled:
-            # 外层预算耗尽或局部取消。给合作式工作线程收回进程的机会，不无限等待第三方阻塞调用。
-            signal.request("本次工具调用已取消或超时")
-            await asyncio.wait({task}, timeout=1.0)
-        else:
-            log(f"执行已停止，等待同步工具安全退出: {name}", tag="实体")
-            while not task.done():
-                try:
-                    await asyncio.wait({task})
-                except asyncio.CancelledError:
-                    continue
-            if not task.cancelled():
-                try:
-                    receipt = _serialize_result(task.result())
-                except Exception as exc:
-                    receipt = error_from_exception(exc, action=f"工具 {name} 收尾")
-                raise ToolCancelled(receipt) from None
-        raise
 
 
 class EntityType(Enum):
@@ -428,19 +378,18 @@ def _resolve_inner_timeout(entity: EntityMetadata, kwargs: Dict[str, Any]) -> fl
 def _resolve_tool_timeout(
     entity: EntityMetadata, kwargs: Dict[str, Any], requested: object, default: float,
 ) -> float:
-    """调用方指定的预算优先于工具声明和全局默认，同时给自管超时的工具留出收尾时间。"""
+    """显式 _timeout 是本次总预算。仅默认兜底预算为自管超时预留收尾时间。"""
     inner = _resolve_inner_timeout(entity, kwargs)
     if not math.isfinite(inner):
         raise ValueError("timeout 必须为有限数值（秒）")
     if requested is None:
         declared = entity.meta.get("timeout")
         budget = default if declared is None else float(declared)
-    elif (isinstance(requested, (int, float)) and not isinstance(requested, bool)
-          and math.isfinite(requested) and requested > 0):
-        budget = float(requested)
-    else:
-        raise ValueError("_timeout 必须为有限正数（秒）")
-    return max(budget, inner + _INNER_TIMEOUT_MARGIN) if inner > 0 else budget
+        return max(budget, inner + _INNER_TIMEOUT_MARGIN) if inner > 0 else budget
+    if (isinstance(requested, (int, float)) and not isinstance(requested, bool)
+            and math.isfinite(requested) and requested > 0):
+        return float(requested)
+    raise ValueError("_timeout 必须为有限正数（秒）")
 
 
 # ======================================================================
@@ -1229,7 +1178,8 @@ class EntityRegistry:
         try:
             result = await cls._invoke_tool(name, arguments, timeout=timeout)
         except asyncio.CancelledError as exc:
-            receipt = sanitize_text(exc.result) if isinstance(exc, ToolCancelled) else ""
+            receipt = (redact_tool_result(exc.result, sensitive_result=sensitive_result)
+                       if isinstance(exc, ToolCancelled) else "")
             await event_bus.emit(EVENT_TRACE_CALL_END, {
                 **identity, "duration_ms": round(observation.elapsed_ms),
                 "success": False, "error": extract_error_text(receipt) if receipt else "工具调用已取消，执行结果未确认",
@@ -1331,41 +1281,15 @@ class EntityRegistry:
             message = "超时秒数超出有效范围" if isinstance(exc, OverflowError) else str(exc)
             return argument_error(message)
 
-        # 声明 timeout=0 的工具自行管理动态请求预算；显式 _timeout 仍保持最高优先级。
-        deadline = asyncio.timeout(tool_timeout if tool_timeout else None)
-        deadline_token = current_tool_deadline.set(monotonic() + tool_timeout if tool_timeout else None)
-        try:
-            from core.tool_preconditions import tool_precondition_port
-            if tool_precondition_port.bound:
-                blocked = tool_precondition_port.get()(name)
-                if blocked is not None:
-                    return blocked
-            signal = get_execution_signal()
-            if signal is not None:
-                signal.checkpoint()
-            if entity.is_async:
-                coro = entity.func(**kwargs)
-            else:
-                coro = _run_sync_tool(name, entity.func, kwargs)
-            async with deadline:
-                return _serialize_result(await coro)
-        except asyncio.CancelledError as exc:
-            if deadline.expired() and isinstance(exc, ToolCancelled):
-                receipt = parse_tool_result_json(exc.result)
-                if isinstance(receipt, dict):
-                    receipt.update(cause=ErrorCause.TIMEOUT, retryable=False, timeout_seconds=tool_timeout,
-                                   error=f"工具执行超时 ({tool_timeout}s)，请核对部分完成回执与实际状态")
-                    return json.dumps(receipt, ensure_ascii=False)
-            raise
-        except asyncio.TimeoutError:
-            return tool_error(
-                f"工具执行超时 ({tool_timeout}s): {name}", cause=ErrorCause.TIMEOUT,
-                retryable=False, code="TOOL_TIMEOUT", outcome="unknown",
-                hint="先检查操作状态或产物，再决定是否重试；超时不代表操作未生效",
-                timeout_seconds=tool_timeout, background_may_continue=not entity.is_async,
-            )
-        finally:
-            current_tool_deadline.reset(deadline_token)
+        from core.tool_preconditions import tool_precondition_port
+        if tool_precondition_port.bound:
+            blocked = tool_precondition_port.get()(name)
+            if blocked is not None:
+                return blocked
+        return await invoke_with_budget(
+            name, entity.func, kwargs, is_async=entity.is_async, timeout=tool_timeout,
+            sensitive_result=entity.meta.get("sensitive_result") is True,
+        )
 
     @classmethod
     async def execute_tool_call(cls, tool_call: Any) -> str:
@@ -1658,12 +1582,3 @@ def _python_type_to_json_type(py_type: str) -> str:
         if k in low:
             return v
     return "string"
-
-
-def _serialize_result(result: Any) -> str:
-    if isinstance(result, str):
-        return result
-    try:
-        return json.dumps(result, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
-        return str(result)

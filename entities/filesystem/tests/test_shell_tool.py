@@ -83,16 +83,20 @@ def test_directory_ledger_eviction_and_reset_invalidate_pending_receipts():
     assert directories.current("b").path == ""
 
 
-def test_shell_timeout_reaps_descendant_and_keeps_progress(workspace: Path) -> None:
+@pytest.mark.parametrize("arguments", [{"timeout": 1}, {"timeout": 20, "_timeout": 1}])
+async def test_shell_timeout_reaps_descendant_and_keeps_progress(workspace: Path, arguments: dict[str, int]) -> None:
     import time
 
     import psutil
 
+    from core.entity import EntityRegistry
+
     command = python_command("import os,time; print(os.getpid(),flush=True); time.sleep(5)")
     started = time.monotonic()
-    receipt = _run(command, timeout=1)
+    receipt = json.loads(await EntityRegistry.execute_tool("run_shell_command", json.dumps({"command": command, **arguments})))
     elapsed = time.monotonic() - started
     assert receipt["timed_out"] and receipt["outcome"] == "unknown"
+    assert receipt["timeout_seconds"] == 1 and not receipt["retryable"]
     assert elapsed < 4, elapsed
     pid = int(receipt["stdout"])
     try:

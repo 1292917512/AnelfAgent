@@ -286,7 +286,7 @@ class ToolResultPipeline:
 _TASK_FIELDS = (
     "status", "mode", "background", "task_id", "done", "task_success", "completion_ready",
     "needs_review", "completed", "succeeded", "failed", "total", "delegation_ids", "pending_ids",
-    "reason", "timed_out", "timeout_seconds", "elapsed_seconds", "output_bytes", "phase",
+    "reason", "timed_out", "timeout_seconds", "receipt_after_timeout", "elapsed_seconds", "output_bytes", "phase",
     "calls", "completed_calls", "omitted_calls", "pending_tool", "cause_call_id",
 )
 
@@ -298,7 +298,7 @@ def _delivery_fields(payload: dict[str, Any]) -> dict[str, Any]:
         return {}
     fields: dict[str, Any] = {"delivery": delivery}
     for key in ("tracking", "relay_from", "message_id", "requested_reply_to", "submitted_reply_to", "submitted_thread",
-                "submitted_mention",
+                "submitted_mention", "code",
                 "parts_total", "parts_completed", "part_outcome", "confirmed_chars", "history_saved"):
         value = payload.get(key)
         if isinstance(value, (int, bool)) or isinstance(value, str) and len(value) <= 512:
@@ -321,7 +321,7 @@ def _receipt_summary(output: str, trimmed: str) -> str | None:
     delivery = _delivery_fields(payload)
     command = _command_fields(payload)
     if (not error and not delivery and not command and tool_result_status(payload) == "ok"
-            and not ("task_id" in payload and "done" in payload)):
+            and not payload.get("receipt_after_timeout") and not ("task_id" in payload and "done" in payload)):
         return None
     if not error and trimmed.startswith("{"):
         retained = parse_tool_result_json(trimmed)
@@ -339,6 +339,10 @@ def _receipt_summary(output: str, trimmed: str) -> str | None:
     summary.update(delivery)
     summary.update(command)
     summary.update(_subcall_fields(payload))
+    if payload.get("receipt_after_timeout") and isinstance(payload.get("warning"), str):
+        summary["warning"] = payload["warning"][:240]
+    if error and isinstance(progress := payload.get("output_so_far"), str) and progress:
+        summary["output_so_far"] = truncate_middle(progress, 320, head_ratio=0.35)
     if error and "error" not in summary:
         summary["error"] = error[:500]
     for key in _TASK_FIELDS:
