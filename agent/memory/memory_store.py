@@ -57,7 +57,7 @@ from .store.merge import MergeConflict, MergeReceipt, MergeRejected, select_merg
 from .store.projection_state import ProjectionStateStore
 from .store.ranking import AutoRecall
 from .store.reference_index import ReferenceIndex
-from .store.search import SearchEngine
+from .store.search import PendingVector, SearchEngine
 from .store.tag_intel import ENTITY_PREFIXES
 from .store.tool_errors import ToolErrorTracker
 from .tag_query import TagQuery
@@ -1664,7 +1664,7 @@ class MemoryStore(BaseEntity):
     async def search_unified(
         self,
         query: str,
-        query_vec: Optional[list[float]] = None,
+        query_vec: list[float] | PendingVector | None = None,
         query_tags: Optional[list[str]] = None,
         limit: int = 10,
         min_score: float = 0.1,
@@ -1675,7 +1675,7 @@ class MemoryStore(BaseEntity):
         evidence_candidates: list[MemorySearchResult] | None = None,
         auto_recall: AutoRecall | None = None,
     ) -> list[MemorySearchResult]:
-        """统一搜索：同时检索 memories 表和 chunks 表，合并排序返回。"""
+        """记忆与文件统一混排。向量尚未就绪时可提供回调，接收全文候选的原文并返回可用向量。"""
         return await self._search.search_unified(
             query=query,
             query_vec=query_vec,

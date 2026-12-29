@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import date
+from itertools import chain
 from sqlite3 import Row
 from typing import Any, Dict, Optional
 
@@ -53,6 +55,11 @@ from .file_index import FileIndexStore
 from .fts import LexicalQuery
 from .ranking import AutoRecall, Relevance
 from .tag_intel import TagIntelligence
+
+# 仅查询方知道向量预算。存储层提供已命中的原文，并复用同一批候选参与混排。
+PendingVector = Callable[[Iterable[str]], Awaitable[list[float] | None]]
+_MemoryText = tuple[list[tuple[MemoryEntry, float]], set[int]]
+_MEMORY_POOL_FACTOR = 5
 
 
 def _memory_hits(rows: list[tuple[MemoryEntry, float]], query: str) -> list[MemorySearchResult]:
@@ -470,6 +477,7 @@ class SearchEngine:
         evidence_candidates: list[MemorySearchResult] | None = None,
         with_embedding: bool = True,
         auto_recall: AutoRecall | None = None,
+        preloaded: _MemoryText | None = None,
     ) -> list[tuple[MemoryEntry, float]]:
         """混合搜索：向量 + FTS 两路并行，取并集后统一评分。
 
@@ -479,7 +487,7 @@ class SearchEngine:
         require_tags 为硬过滤：记忆必须包含全部指定标签才进入评分。
         """
         tag_query = tag_query or TagQuery(all_of=tuple(require_tags or ()))
-        pool_size = limit * 5
+        pool_size = limit * _MEMORY_POOL_FACTOR
         t0 = time.monotonic()
 
         async def _empty_vec() -> list[tuple[MemoryEntry, float]]:
@@ -493,8 +501,12 @@ class SearchEngine:
         )
         lexical = LexicalQuery.prepare(query)
         query = lexical.raw
-        fts_coro = self.search_fts(lexical, limit=pool_size, tag_query=tag_query, pending_vectors=pending)
-        vec_results, fts_results = await asyncio.gather(vec_coro, fts_coro)
+        if preloaded is None:
+            fts_coro = self.search_fts(lexical, limit=pool_size, tag_query=tag_query, pending_vectors=pending)
+            vec_results, fts_results = await asyncio.gather(vec_coro, fts_coro)
+        else:
+            fts_results, pending = preloaded
+            vec_results = await vec_coro
 
         # 运行指标：召回通道命中观测（进程内累计，memory_stats 工具查询）
         try:
@@ -640,7 +652,7 @@ class SearchEngine:
     async def search_unified(
         self,
         query: str,
-        query_vec: Optional[list[float]] = None,
+        query_vec: list[float] | PendingVector | None = None,
         query_tags: Optional[list[str]] = None,
         limit: int = 10,
         min_score: float = 0.1,
@@ -664,6 +676,22 @@ class SearchEngine:
             return []
 
         lexical = LexicalQuery(query, auto_recall.focus if auto_recall else "")
+        chunk_fts_coro = (
+            self._file_index.search_chunks_fts(lexical, limit=pool_size, exclude_note_dirs=exclude_note_dirs)
+            if not tag_query.active else self._file_index.search_tagged_sections(lexical, tag_query, pool_size, exclude_note_dirs)
+        )
+        preloaded: _MemoryText | None = None
+        if callable(query_vec):
+            pending: set[int] = set()
+            memory_text, chunk_fts_results = await asyncio.gather(
+                self.search_fts(lexical, limit=pool_size * _MEMORY_POOL_FACTOR, tag_query=tag_query, pending_vectors=pending),
+                chunk_fts_coro,
+            )
+            preloaded = memory_text, pending
+            query_vec = await query_vec(chain(
+                (entry.content for entry, _ in memory_text), (chunk["snippet"] for chunk in chunk_fts_results),
+            ))
+
         mem_coro = self.search_hybrid(
             query=lexical,
             query_vec=query_vec,
@@ -672,7 +700,7 @@ class SearchEngine:
             min_score=min_score,
             tag_query=tag_query,
             evidence_candidates=evidence_candidates,
-            with_embedding=False, auto_recall=auto_recall,
+            with_embedding=False, auto_recall=auto_recall, preloaded=preloaded,
         )
         chunk_vec_coro = (
             self._file_index.search_chunks_vector(
@@ -681,16 +709,10 @@ class SearchEngine:
             if query_vec and not tag_query.active
             else _empty_chunk_vec()
         )
-        chunk_fts_coro = (
-            self._file_index.search_chunks_fts(lexical, limit=pool_size, exclude_note_dirs=exclude_note_dirs)
-            if not tag_query.active else self._file_index.search_tagged_sections(lexical, tag_query, pool_size, exclude_note_dirs)
-        )
-
-        mem_results, chunk_vec_results, chunk_fts_results = await asyncio.gather(
-            mem_coro,
-            chunk_vec_coro,
-            chunk_fts_coro,
-        )
+        if preloaded is None:
+            mem_results, chunk_vec_results, chunk_fts_results = await asyncio.gather(mem_coro, chunk_vec_coro, chunk_fts_coro)
+        else:
+            mem_results, chunk_vec_results = await asyncio.gather(mem_coro, chunk_vec_coro)
 
         # 合并 chunks 候选
         chunk_candidates: Dict[str, Dict[str, Any]] = {}

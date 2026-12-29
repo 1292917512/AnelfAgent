@@ -49,11 +49,12 @@ async def recall_vector(
 
 @asynccontextmanager
 async def prefetch_vector(
-    embedder: Embedder, query: str, *, deadline: float,
-) -> AsyncIterator[asyncio.Task[list[float] | None] | None]:
-    """由本轮读者共同借用。读者均已结束时立即释放预取，不让无人使用的请求拖长整轮。"""
-    if not query:
-        yield None
+    embedder: Embedder, query: str, *, deadline: float | None,
+    shared: asyncio.Future[list[float] | None] | None = None,
+) -> AsyncIterator[asyncio.Future[list[float] | None] | None]:
+    """借用已有预取或启动本次查询，退出时只释放自己创建的任务。"""
+    if shared is not None or not query:
+        yield shared
         return
     task = asyncio.create_task(recall_vector(embedder, query, deadline=deadline), name="memory.query_vector")
     try:

@@ -90,6 +90,16 @@ def literal_tokens(text: str, *, wanted: frozenset[str] | None = None) -> Iterat
         yield from _LITERAL.finditer(text)
 
 
+def exact_targets(text: str) -> frozenset[str]:
+    """短独立检索词、编号及明确名称可核对全文原件，普通问句保留语义检索。"""
+    text = text.strip()
+    if _SYMBOL.fullmatch(text) and len(text) >= 5:
+        return frozenset((text.casefold(),))
+    names = {name.casefold() for name in symbol_names(text)}
+    names.update(match[0].casefold() for match in literal_tokens(text))
+    return frozenset(names)
+
+
 def literal_phrases(text: str) -> Iterator[str]:
     """只补充分词后会拆开的短语，如 R-1 对应相邻的 R 和 1。"""
     for match in literal_tokens(text):

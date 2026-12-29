@@ -8,6 +8,7 @@ Token 影响：复用已有 top_k 与记忆预算，合并相同出处。
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 from datetime import date
 from typing import TYPE_CHECKING
 
@@ -18,36 +19,66 @@ from .evidence_sources import review_sources
 from .memory_types import MemorySearchResult
 from .recall_format import interval_guide
 from .recall_policy import RECENT_BACKFILL_LIMIT, RecallPolicy, lookup_focus, read_supplement, reference_note_dirs
-from .recall_search import recall_vector
+from .recall_search import prefetch_vector, recall_vector
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
+from .store.identifiers import exact_targets, literal_tokens
 from .store.ranking import AutoRecall
 
 if TYPE_CHECKING:
     from .memory_retriever import MemoryRetriever
 
 
+def has_exact_evidence(focus: str, contents: Iterable[str]) -> bool:
+    """短等待只用于所有目标都能在本次原文中定位的情况。"""
+    missing = exact_targets(focus)
+    if not missing:
+        return False
+    for content in contents:
+        found = {hit[0].casefold() for hit in literal_tokens(content, wanted=missing)}
+        if found:
+            missing = missing.difference(found)
+            if not missing:
+                return True
+    return False
+
+
 async def search_local(retriever: MemoryRetriever, query: str, *,
                        tags: tuple[str, ...] = (), deadline: float | None = None,
                        window: tuple[date, date] | None = None,
                        evidence_candidates: list[MemorySearchResult] | None = None,
-                       auto_recall: AutoRecall | None = None,
+                       focus: str = "",
                        query_vec_task: asyncio.Future[list[float] | None] | None = None) -> list[MemorySearchResult]:
-    """有界向量等待后执行本地混合检索，精确标签同时约束全文与向量结果。"""
+    """在共享向量仍在途时先查本地原文，有明确证据时只短暂等待语义补充。"""
     k, min_score = retriever.recall_limits()
     loop = asyncio.get_running_loop()
     now = loop.time()
     if deadline is not None and now >= deadline:
         return []
-    vector = await recall_vector(retriever._embedder, query, deadline=deadline, shared=query_vec_task)
-    hits = await read_supplement(
-        retriever._store.search_unified(
-            query=query, query_vec=vector, require_tags=list(tags) or None, limit=k, min_score=min_score,
-            exclude_note_dirs=reference_note_dirs(),
-            evidence_candidates=evidence_candidates,
-            auto_recall=auto_recall or AutoRecall(),
-        ),
-        deadline, [], "本地混合检索",
-    )
+    selection = AutoRecall(focus=focus)
+    embedder = retriever._embedder
+    vector: list[float] | None = None
+    async with prefetch_vector(embedder, query, deadline=deadline, shared=query_vec_task) as shared:
+        async def finish(contents: Iterable[str]) -> list[float] | None:
+            nonlocal vector
+            cutoff = deadline
+            if shared is None:
+                return None
+            if not shared.done() and has_exact_evidence(focus or query, contents):
+                # 让及时到达的同一个向量参与混排，慢请求不再挡住已核对的原文。
+                early = loop.time() + 0.08
+                cutoff = min(early, deadline) if deadline is not None else early
+            vector = await recall_vector(embedder, query, deadline=cutoff, shared=shared)
+            return vector
+
+        query_vector = finish if shared is not None and not shared.done() else await finish(())
+        hits = await read_supplement(
+            retriever._store.search_unified(
+                query=query, query_vec=query_vector,
+                require_tags=list(tags) or None, limit=k, min_score=min_score, exclude_note_dirs=reference_note_dirs(),
+                evidence_candidates=evidence_candidates, auto_recall=selection,
+            ),
+            deadline, [], "本地混合检索",
+        )
     if window and not tags and (deadline is None or loop.time() < deadline):
         return await read_supplement(
             include_calendar_sources(retriever._store, window, query, hits, k, vector), deadline, hits, "日历补查",
@@ -84,7 +115,7 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
     async def search() -> None:
         candidates: list[MemorySearchResult] | None = [] if lookup_focus(scope) and retriever._rerank_client is None else None
         hits = await search_local(retriever, query, tags=policy.tags, window=window, deadline=deadline,
-                                  evidence_candidates=candidates, auto_recall=AutoRecall(focus=focus),
+                                  evidence_candidates=candidates, focus=focus,
                                   query_vec_task=query_vec_task)
         hits = boost_scope_matches(hits, scope_tags_from_entity_scopes([scope, *related_scopes]))
         if candidates and not window:

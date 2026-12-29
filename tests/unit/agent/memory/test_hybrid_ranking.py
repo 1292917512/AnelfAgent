@@ -101,6 +101,53 @@ async def test_unified_search_avoids_decoding_vectors_and_keeps_pending_text_hit
     assert not decoded
 
 
+async def test_local_text_precedes_slow_vector_once_and_keeps_external_reader(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.memory.recall_fast import has_exact_evidence
+
+    right = await _add(store, "jadecoil 的发布地点是大连", .86)
+    assert not has_exact_evidence("jadecoil", ["jadecoilBackup"])
+    assert not has_exact_evidence("ContextAssembly 和 scope_id", ["ContextAssembly 和 scope_id_test"])
+    assert has_exact_evidence("ContextAssembly 和 scope_id", ["ContextAssembly", "scope_id"])
+    assert not has_exact_evidence("普通口语提问", ["普通口语提问"])
+    retriever = MemoryRetriever(store, Embedder())
+    shared = asyncio.get_running_loop().create_future()
+    memory = AsyncMock(wraps=store._search.search_fts)
+    files = AsyncMock(wraps=store._files.search_chunks_fts)
+    monkeypatch.setattr(store._search, "search_fts", memory)
+    monkeypatch.setattr(store._files, "search_chunks_fts", files)
+    results = await asyncio.wait_for(search_local(retriever, "jadecoil", query_vec_task=shared), 1)
+    assert results[0].id == f"mem:{right}" and not shared.done()
+    memory.assert_awaited_once()
+    files.assert_awaited_once()
+    shared.set_result(_QUERY)
+    assert await shared == _QUERY
+
+
+async def test_timely_vector_merges_into_prepared_text_pool(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _add(store, "项目标识 ProjectManager", .21)
+    match = await _add(store, "发布项目由陈莹负责", .99)
+    retriever = MemoryRetriever(store, Embedder())
+    vector = asyncio.get_running_loop().create_future()
+    native = store._search.search_fts
+
+    async def complete(*args, **kwargs):
+        rows = await native(*args, **kwargs)
+        vector.set_result(_QUERY)
+        return rows
+
+    lexical = AsyncMock(side_effect=complete)
+    monkeypatch.setattr(store._search, "search_fts", lexical)
+    result = await asyncio.wait_for(
+        search_local(retriever, "ProjectManager 谁负责", query_vec_task=vector), 1,
+    )
+    assert result[0].id == f"mem:{match}"
+    lexical.assert_awaited_once()
+
+
 async def test_short_reference_reaches_the_fts_pool_before_ranking(store: MemoryStore) -> None:
     for number in range(10, 30):
         await _add(store, f"配方 R-{number} 的确认人是小青。", .8)

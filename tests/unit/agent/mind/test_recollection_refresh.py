@@ -36,7 +36,7 @@ async def test_new_dialogue_is_nonblocking_and_ignores_execution_evidence(worker
     entered, release = asyncio.Event(), asyncio.Event()
     queries = []
 
-    async def candidates(query, *, deadline):
+    async def candidates(query, *, deadline, focus):
         queries.append(query)
         entered.set()
         await release.wait()
@@ -74,7 +74,7 @@ async def test_newer_dialogue_supersedes_inflight_and_coalesces_pending(worker, 
     entered, release = asyncio.Event(), asyncio.Event()
     queries = []
 
-    async def candidates(query, *, deadline):
+    async def candidates(query, *, deadline, focus):
         queries.append(query)
         if len(queries) == 1:
             entered.set()
@@ -100,7 +100,7 @@ async def test_newer_dialogue_supersedes_inflight_and_coalesces_pending(worker, 
 async def test_return_to_previous_topic_and_case_correction_supersede_pending_work(worker, monkeypatch, correction):
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def candidates(query, *, deadline):
+    async def candidates(query, *, deadline, focus):
         if "Alpha" in query:
             entered.set()
             await release.wait()
@@ -137,6 +137,73 @@ async def test_superseded_result_cannot_publish_after_refresh_budget_runs_out(wo
     assert worker.count == 1 and not worker.state.rendered
 
 
+@pytest.mark.parametrize("phase", ["search", "judge"])
+async def test_supersession_releases_reader_before_latest_revision(worker, monkeypatch, phase):
+    waiting, cleanup, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def pause():
+        waiting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleanup.set()
+            await release.wait()
+            order.append("released")
+
+    async def candidates(query, *, deadline, focus):
+        order.append(focus)
+        if phase == "search" and focus == "青岛项目":
+            await pause()
+        return [RecallDelta("记忆", focus, "mem:1", focus)]
+
+    async def decide(*args, candidates, **kwargs):
+        if phase == "judge" and candidates == ["青岛项目"]:
+            await pause()
+        return WorkDecision(True, "selected", selected=(0,))
+
+    monkeypatch.setattr(worker, "_candidates", candidates)
+    monkeypatch.setattr(refresh, "assess_optional_work", decide)
+    worker.offer(dialogue("青岛项目"), watermark=(1, 1))
+    await asyncio.wait_for(waiting.wait(), 2)
+    worker.offer(dialogue("大连项目"), watermark=(2, 2))
+    await asyncio.wait_for(cleanup.wait(), 2)
+    worker.offer(dialogue("太原项目"), watermark=(3, 3))
+    assert order == ["青岛项目"]
+    release.set()
+    await asyncio.wait_for(worker.task, 2)
+    assert order == ["青岛项目", "released", "太原项目"]
+    assert "太原项目" in worker.state.rendered and "青岛项目" not in worker.state.rendered
+
+
+@pytest.mark.parametrize("accept", [True, False])
+async def test_completed_memory_still_goes_through_judgment_when_skill_stalls(worker, monkeypatch, accept):
+    cancelled = asyncio.Event()
+
+    async def slow(*args, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    worker.recall.retriever = SimpleNamespace(_store=object())
+    worker.recall.skills = SimpleNamespace(matcher=SimpleNamespace(match=slow))
+    monkeypatch.setattr(refresh, "get_config_float", lambda key, default: 0.3)
+    monkeypatch.setattr(refresh, "search_local", AsyncMock(return_value=[]))
+    monkeypatch.setattr(refresh, "expand_note_hits", AsyncMock(return_value=[]))
+    monkeypatch.setattr(refresh.deep_probe_hub, "_memory_deltas", AsyncMock(return_value=[
+        RecallDelta("记忆", "青岛项目", "mem:1", "青岛项目"),
+    ]))
+    judge = AsyncMock(return_value=WorkDecision(accept, "isolated"))
+    monkeypatch.setattr(refresh, "assess_optional_work", judge)
+    worker.offer(dialogue("新的发布时间是什么时候"), watermark=(1, 1))
+    await asyncio.wait_for(worker.task, 2)
+    assert cancelled.is_set()
+    judge.assert_awaited_once()
+    assert judge.await_args.kwargs["candidates"] == ["青岛项目"]
+    assert ("青岛项目" in worker.state.rendered) == accept
+
+
 async def test_candidate_selection_and_manual_read_race(worker, monkeypatch):
     deltas = [RecallDelta("技能", "技能候选", "skill:deploy", "技能候选"),
               RecallDelta("记忆", "不相关事实", "mem:2", "不相关事实"),
@@ -158,7 +225,7 @@ async def test_candidate_selection_and_manual_read_race(worker, monkeypatch):
 async def test_reply_lifecycle_rejects_late_results(worker, monkeypatch, end):
     entered = asyncio.Event()
 
-    async def candidates(query, *, deadline):
+    async def candidates(query, *, deadline, focus):
         entered.set()
         try:
             await asyncio.Event().wait()
@@ -191,7 +258,7 @@ async def test_disabled_and_scoped_policies_never_start_background(worker, monke
 async def test_budget_cancels_slow_branch_without_calling_judge(worker, monkeypatch):
     cancelled = asyncio.Event()
 
-    async def candidates(query, *, deadline):
+    async def candidates(query, *, deadline, focus):
         try:
             await asyncio.Event().wait()
         finally:
@@ -253,6 +320,42 @@ async def test_local_branches_parallelize_and_filter_private_ownership(worker, m
     worker.recall.embedder.embed_query.assert_awaited_once_with("network")
 
 
+async def test_exact_local_hit_keeps_keyword_skills_and_other_vector_readers(worker, store, tmp_path, monkeypatch):
+    from agent.memory.embedding import Embedder
+    from agent.memory.memory_retriever import MemoryRetriever
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+    from agent.skills.skill_matcher import SkillMatcher
+    from agent.skills.skill_store import SkillStore
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def embed(texts):
+        started.set()
+        await release.wait()
+        return [[1.0, 0.0] for _ in texts]
+
+    client = SimpleNamespace(name="local", config_revision="test", embed=AsyncMock(side_effect=embed))
+    embedder = Embedder()
+    monkeypatch.setattr(embedder, "_get_client", lambda: client)
+    skills = SkillStore(str(tmp_path / "methods"))
+    skills.create("check-status", "检查发布情况", "确认地点", trigger_patterns=["jadecoil"])
+    worker.recall.embedder = embedder
+    worker.recall.skills = SimpleNamespace(store=skills, matcher=SkillMatcher(skills, embedder))
+    worker.recall.retriever = MemoryRetriever(store, embedder)
+    mid = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="jadecoil 发布地点是大连"))
+    reader = asyncio.create_task(embedder.embed_query("jadecoil"))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        deadline = asyncio.get_running_loop().time() + 3
+        hits = await asyncio.wait_for(worker._candidates("jadecoil", deadline=deadline), 1)
+        assert [hit.result_id for hit in hits] == [f"mem:{mid}", "skill:check-status"]
+        assert not reader.done()
+    finally:
+        release.set()
+        assert await reader == [1.0, 0.0]
+    client.embed.assert_awaited_once()
+
+
 async def test_dialogue_refresh_follows_current_note_and_checks_recipient(worker, tmp_path, monkeypatch):
     from agent.memory.embedding import Embedder
     from agent.memory.memory_store import MemoryStore
@@ -294,7 +397,7 @@ async def test_real_think_loop_keeps_message_order_and_adds_recall_only_to_next_
     ContextProviderRegistry.register(ProviderMeta(name="memory_deep_probe", provide_fn=probe._provide_probe))
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def candidates(self, query, *, deadline):
+    async def candidates(self, query, *, deadline, focus):
         entered.set()
         await release.wait()
         return [RecallDelta("记忆", "备份保留七天", "mem:7", "备份保留七天")]

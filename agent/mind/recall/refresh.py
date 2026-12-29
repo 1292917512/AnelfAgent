@@ -8,6 +8,7 @@ Token：查询只取近期对话，Jev 只看短证据和未见候选；无新�
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from agent.context.observation import context_skills
@@ -17,7 +18,7 @@ from agent.memory.memory_retriever import MemoryRetriever
 from agent.memory.note_navigation import expand_note_hits
 from agent.memory.probe import deep_probe_hub
 from agent.memory.probe_render import RecallDelta
-from agent.memory.recall_fast import search_local
+from agent.memory.recall_fast import has_exact_evidence, search_local
 from agent.memory.recall_policy import current_recall_policy
 from agent.memory.recall_search import prefetch_vector
 from agent.memory.scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
@@ -31,6 +32,14 @@ if TYPE_CHECKING:
     from agent.mind.recall.inputs import Recollection
 
 
+@dataclass(frozen=True, slots=True)
+class _DialogueQuery:
+    revision: int
+    dialogue: list[dict[str, Any]]
+    query: str
+    focus: str
+
+
 class DialogueRecollection:
     """每回复一个工作者，只保留最新待查对话；旧结果不能越过对话修订。"""
 
@@ -39,7 +48,8 @@ class DialogueRecollection:
         self.scope = scope
         self.state = deep_probe_hub.state_for(scope)
         self.task: asyncio.Task[None] | None = None
-        self.pending: tuple[int, list[dict[str, Any]], str] | None = None
+        self._active: asyncio.Task[None] | None = None
+        self.pending: _DialogueQuery | None = None
         self.latest_input = latest_user_text(conversation)
         self.count = 0
         self.watermark: tuple[int, int] | None = None
@@ -60,6 +70,8 @@ class DialogueRecollection:
         self.latest_input = latest_input
         state.revision += 1
         self.pending = None
+        if self._active is not None and not self._active.cancelling():
+            self._active.cancel()
         policy = current_recall_policy(self.scope)
         if (not latest_input or not policy.background or policy.tags or policy.level not in {"fast", "deep"}
                 or not get_config_bool("memory_probe_inject", True)
@@ -78,7 +90,7 @@ class DialogueRecollection:
             return
         context = MemoryRetriever._extract_query(dialogue[:latest], max_chars=180)
         query = f"{focus}\n{context}" if context and context not in focus else focus
-        self.pending = (state.revision, dialogue, query)
+        self.pending = _DialogueQuery(state.revision, dialogue, query, focus)
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self._work(), name=f"memory.dialogue.{self.scope}")
             state.task = self.task
@@ -102,7 +114,8 @@ class DialogueRecollection:
         """回复结束即取消并回收工作者，不为迟到回忆另起模型调用。"""
         self.stop()
         if self.task is not None:
-            self.task.cancel()
+            if not self.task.cancelling():
+                self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
 
     def _current(self, revision: int) -> bool:
@@ -111,52 +124,70 @@ class DialogueRecollection:
 
     async def _work(self) -> None:
         while self.pending is not None:
-            revision, dialogue, query = self.pending
-            self.pending = None
+            request, self.pending = self.pending, None
+            if not self._current(request.revision):
+                return
             self.count += 1
-            async with hook_execution("memory.dialogue", "context_refresh", HookMode.ASYNC, scope=self.scope) as run:
-                try:
-                    deadline = asyncio.get_running_loop().time() + max(0.1, get_config_float("memory_dialogue_refresh_timeout", 5))
-                    async with asyncio.timeout_at(deadline):
-                        run.phase, run.operation = "retrieval", "根据新增对话并行检索本地记忆与技能"
-                        await run.publish()
-                        candidates = await self._candidates(query, deadline=deadline)
-                        if not self._current(revision):
-                            run.status, run.detail = "skipped", "对话已更新，未采用旧线索结果"
-                            continue
-                        candidates = deep_probe_hub.unseen(self.scope, candidates)
-                        if not candidates:
-                            run.detail = "没有需要补充的新事实"
-                            continue
-                        decision = await assess_optional_work(
-                            "新增对话的补充回忆",
-                            "判断这批候选是否直接帮助理解最新用户消息，或提供当前明确需要的方法。"
-                            "仅主题相似、重复已知事实、旧状态冲突或身份不符均不应补充。"
-                            "技能候选仅表示可阅读的方法，不代表已经执行；不能因为信息少就默认有用。",
-                            {"scope": self.scope, "conversation": conversation_evidence(dialogue, max_chars=1400)},
-                            candidates=[truncate_middle(delta.text, 400) for delta in candidates],
-                        )
-                        if self._current(revision) and decision.run:
-                            if decision.selected is not None:
-                                candidates = [candidates[index] for index in decision.selected]
-                            added = deep_probe_hub.publish(self.scope, revision, candidates)
-                            run.detail = f"已准备 {added} 项补充资料；下次模型调用按上下文预算读取" if added else "补充快照预算已满或候选已覆盖，未增加内容"
-                        else:
-                            run.detail = decision.reason if self._current(revision) else "对话已更新，未采用旧线索结果"
-                except TimeoutError:
-                    run.status, run.detail = "skipped", "补充召回预算已用尽，主流程继续；主动召回不受影响"
-                except Exception as exc:
-                    run.status, run.detail = "error", f"{type(exc).__name__}: {exc}"
-                    log(f"对话补充召回失败: {type(exc).__name__}: {exc}", "DEBUG", tag="记忆")
+            self._active = asyncio.create_task(self._refresh(request), name="memory.dialogue.refresh")
+            try:
+                await self._active
+            except asyncio.CancelledError:
+                owner = asyncio.current_task()
+                if owner is not None and owner.cancelling():
+                    raise
+            finally:
+                self._active = None
 
-    async def _candidates(self, query: str, *, deadline: float) -> list[RecallDelta]:
+    async def _refresh(self, request: _DialogueQuery) -> None:
+        """当前修订同时拥有检索和判断。完成取消清理后工作者才处理下一次输入。"""
+        revision = request.revision
+        async with hook_execution("memory.dialogue", "context_refresh", HookMode.ASYNC, scope=self.scope) as run:
+            try:
+                budget = max(0.1, get_config_float("memory_dialogue_refresh_timeout", 5))
+                deadline = asyncio.get_running_loop().time() + budget
+                async with asyncio.timeout_at(deadline):
+                    run.phase, run.operation = "retrieval", "根据新增对话并行检索本地记忆与技能"
+                    await run.publish()
+                    candidates = await self._candidates(
+                        request.query, focus=request.focus, deadline=deadline - budget * 0.25,
+                    )
+                    if not self._current(revision):
+                        run.status, run.detail = "skipped", "对话已更新，未采用旧线索结果"
+                        return
+                    candidates = deep_probe_hub.unseen(self.scope, candidates)
+                    if not candidates:
+                        run.detail = "没有需要补充的新事实"
+                        return
+                    decision = await assess_optional_work(
+                        "新增对话的补充回忆",
+                        "判断这批候选是否直接帮助理解最新用户消息，或提供当前明确需要的方法。"
+                        "仅主题相似、重复已知事实、旧状态冲突或身份不符均不应补充。"
+                        "技能候选仅表示可阅读的方法，不代表已经执行；不能因为信息少就默认有用。",
+                        {"scope": self.scope, "conversation": conversation_evidence(request.dialogue, max_chars=1400)},
+                        candidates=[truncate_middle(delta.text, 400) for delta in candidates],
+                    )
+                    if self._current(revision) and decision.run:
+                        if decision.selected is not None:
+                            candidates = [candidates[index] for index in decision.selected]
+                        added = deep_probe_hub.publish(self.scope, revision, candidates)
+                        run.detail = f"已准备 {added} 项补充资料；下次模型调用按上下文预算读取" if added else "补充快照预算已满或候选已覆盖，未增加内容"
+                    else:
+                        run.detail = decision.reason if self._current(revision) else "对话已更新，未采用旧线索结果"
+            except TimeoutError:
+                run.status, run.detail = "skipped", "补充召回预算已用尽，主流程继续；主动召回不受影响"
+            except Exception as exc:
+                run.status, run.detail = "error", f"{type(exc).__name__}: {exc}"
+                log(f"对话补充召回失败: {type(exc).__name__}: {exc}", "DEBUG", tag="记忆")
+    async def _candidates(self, query: str, *, deadline: float, focus: str = "") -> list[RecallDelta]:
         """复用现有检索和技能匹配，只返回短候选，不做规划或多级深探。"""
         retriever = self.recall.retriever
         if retriever is None:
             return []
 
         async def memory() -> list[RecallDelta]:
-            results = await search_local(retriever, query, deadline=deadline, query_vec_task=vector_task)
+            results = await search_local(
+                retriever, query, deadline=deadline, query_vec_task=vector_task, focus=focus,
+            )
             owner_tags = scope_tags_from_entity_scopes([self.scope])
             results = [result for result in results if result.sensitivity == "normal" or owner_tags.intersection(result.tags)]
             results = boost_scope_matches(results, owner_tags)[:3]
@@ -167,7 +198,7 @@ class DialogueRecollection:
             if not get_config_bool("skills_enabled", True):
                 return []
             matches = await self.recall.skills.matcher.match(
-                [query], top_k=2, deadline=deadline, query_vec_task=vector_task,
+                [query], top_k=2, deadline=deadline, query_vec_task=skill_vector,
             )
             deltas = []
             from agent.skills.dependencies import mcp_binding_notice
@@ -184,13 +215,36 @@ class DialogueRecollection:
             return deltas
 
         async with prefetch_vector(self.recall.embedder, query, deadline=deadline) as vector_task:
-            results = await asyncio.gather(memory(), skills(), return_exceptions=True)
+            # 技能只持有自己的等待句柄。停止等待后匹配器仍可按关键词打分。
+            skill_vector = asyncio.shield(vector_task) if vector_task is not None else None
+            primary = asyncio.create_task(memory(), name="memory.dialogue.lookup")
+            branches = (primary, asyncio.create_task(skills(), name="memory.dialogue.skills"))
+            loop = asyncio.get_running_loop()
+            try:
+                ready, pending = await asyncio.wait(
+                    branches, timeout=max(0.0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED,
+                )
+                if pending:
+                    remaining = max(0.0, deadline - loop.time())
+                    if primary in ready and not primary.cancelled() and primary.exception() is None:
+                        unseen = deep_probe_hub.unseen(self.scope, primary.result())
+                        if has_exact_evidence(focus or query, (delta.text for delta in unseen)):
+                            if skill_vector is not None and not skill_vector.done():
+                                skill_vector.cancel()
+                            remaining = min(remaining, 0.06)
+                    completed, _ = await asyncio.wait(pending, timeout=remaining)
+                    ready.update(completed)
+            finally:
+                for branch in branches:
+                    if not branch.done():
+                        branch.cancel()
+                await asyncio.gather(*branches, return_exceptions=True)
         deltas: list[RecallDelta] = []
-        for result in results:
-            if isinstance(result, BaseException):
-                if not isinstance(result, Exception):
-                    raise result
-                log(f"补充召回分支失败: {type(result).__name__}", "DEBUG", tag="记忆")
+        for branch in branches:
+            if branch not in ready or branch.cancelled():
+                continue
+            if (error := branch.exception()) is not None:
+                log(f"补充召回分支失败: {type(error).__name__}", "DEBUG", tag="记忆")
             else:
-                deltas.extend(result)
+                deltas.extend(branch.result())
         return deltas
