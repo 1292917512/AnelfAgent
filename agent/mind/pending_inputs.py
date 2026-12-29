@@ -86,6 +86,12 @@ class PendingSignal:
             key=lambda item: item.received_ns, default=None,
         )
 
+    def has_addressed_after(self, row_id: int) -> bool:
+        """按入库顺序检查新的定向聊天，不受客户端时钟或后续群聊预览影响。"""
+        return self.latest_addressed is not None and any(
+            item.addressed and item.row_id > row_id for item in self.inputs.values()
+        )
+
     def addressed_ids(self) -> tuple[int, ...]:
         """私聊和群聊 @ 的持久化行号快照，先读最新更正，时间并列时以后入库为准。"""
         directed = [item for item in self.inputs.values() if item.row_id and item.addressed]

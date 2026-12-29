@@ -182,7 +182,7 @@ async def deliver_reply(
         from agent.mind.execution.messages import input_revised
 
         if await input_revised(ctx, state):
-            return ReplyDelivery(scope, "skipped", "审核期间原话发生变更，正文未发送", interim)
+            return ReplyDelivery(scope, "skipped", "审核期间收到新的输入或修订，正文未发送", interim)
         options: dict[str, str] = {}
         if anchored:
             trace = request_trace()

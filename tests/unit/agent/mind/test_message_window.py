@@ -486,33 +486,77 @@ async def test_reflection_receives_messages_and_drains_without_losing_work(
         mind_port.unbind()
 
 
-async def test_message_during_explicit_end_is_handled_by_the_next_admitted_cycle(
-    conv_data: ConversationData, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("arrival", ["generation", "approval", "journal", "sent"])
+async def test_new_direct_input_reconsiders_only_unsent_work(
+    conv_data: ConversationData, monkeypatch: pytest.MonkeyPatch, arrival: str,
 ) -> None:
     mind = _QueuedMind(conv_data)
     assistant = AgentAssistant(mind, heartbeat_enabled=False)
     first = MessageUser(uid="1", adapter_key="qq", text_content="原请求")
-    late = MessageUser(uid="1", adapter_key="qq", text_content="结束请求途中又到达的补充")
+    changes = [MessageUser(uid="1", adapter_key="qq", text_content=body)
+               for body in ("另一件事", "还有一个细节")]
     snapshots: list[list[dict[str, Any]]] = []
+    store = conv_data.router.sqlite
+    append, execute = store.append_reply_tool_row, mind.execute_tool
 
-    async def invoke(inputs: list[dict[str, Any]], *args: Any, **kwargs: Any) -> Any:
+    async def interject(phase: str) -> None:
+        if phase == arrival and len(snapshots) == 1 and not changes[0]._conversation_row_id:
+            for message in changes:
+                await assistant.feel(message)
+
+    async def invoke(inputs: list[dict[str, Any]], *args: Any, **kwargs: Any) -> ChatResult:
         snapshots.append(deepcopy(inputs))
-        if len(snapshots) == 1:
-            await assistant.feel(late)
+        await interject("generation")
+        if arrival == "sent" and len(snapshots) > 1:
+            return tool_result("", ["end_reply"])
         return tool_result("", ["send_message", "end_reply"])
 
+    async def approve(*args: Any, **kwargs: Any) -> None:
+        await interject("approval")
+
+    async def journal(*args: Any, **kwargs: Any) -> int:
+        row = await append(*args, **kwargs)
+        await interject("journal")
+        return row
+
+    async def dispatch(call: ToolCall) -> str:
+        result = await execute(call)
+        await interject("sent")
+        return result
+
     monkeypatch.setattr(mind.model_invoker, "invoke", invoke)
+    monkeypatch.setattr("agent.mind.execution.tool_execution.check_tool_permission", approve)
+    monkeypatch.setattr(store, "append_reply_tool_row", journal)
+    monkeypatch.setattr(mind, "execute_tool", dispatch)
     try:
         await assistant.feel(first)
         await asyncio.wait_for(mind.driver.when_idle(), 3)
         assert len(snapshots) == 2
-        assert late.text_content not in str(snapshots[0])
-        assert sum(late.text_content in str(item["content"]) for item in snapshots[1] if item["role"] == "user") == 1
-        assert mind.delivered_scopes == [first.entity_scope, late.entity_scope]
+        for change in changes:
+            assert change.text_content not in str(snapshots[0])
+            assert sum(change.text_content in str(item["content"]) for item in snapshots[1]
+                       if item["role"] == "user") == 1
+        receipts = [item["content"] for item in snapshots[1] if item["role"] == "tool"]
+        assert len(receipts) == 2
+        assert ("INPUT_REVISED" in receipts[0]) == (arrival != "sent")
+        assert "INPUT_REVISED" in receipts[1]
+        assert mind.delivered_scopes == [first.entity_scope]
         assert not mind.pfc.has_pending_tasks()
         mind.channel_manager.reply.assert_not_called()
     finally:
         await assistant.stop()
+
+
+async def test_only_newly_addressed_group_rows_invalidate_decisions() -> None:
+    pfc = _attach_pending_work(FakeMind())
+    group = dict(uid="1", group_id="room", adapter_key="qq")
+    for row, stamp, direct in [(7, 100, True), (8, 200, False), (9, 90, True)]:
+        message = MessageGroupUser(**group, text_content="同一句话", to_me=direct, created_ts_ns=stamp)
+        message._conversation_row_id = row
+        await pfc.add_task(message)
+        signal = pfc.get_pending_signal(message.entity_scope)
+        assert signal.has_addressed_after(7) == (row == 9)
+        assert not signal.has_addressed_after(row)
 
 
 class TestThinkLoopMerge:

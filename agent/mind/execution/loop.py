@@ -248,8 +248,9 @@ async def _run_think_rounds(
                 fallback=None if result.usage and result.usage.total_input_tokens > 0 else llm_messages,
             )
 
-            if await input_revised(ctx, state):
-                ctx.execution_steps.append("本轮原话有编辑或撤回，先合并变更再决定如何处理")
+            # 工具批还须回收已经开始的读取，逐项配对已完成或未执行的回执。
+            if await input_revised(ctx, state) and not result.tool_calls:
+                ctx.execution_steps.append("本轮输入有变化，合并后重新判断")
                 state.iteration += 1
                 continue
 

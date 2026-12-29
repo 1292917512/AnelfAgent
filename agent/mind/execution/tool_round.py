@@ -77,7 +77,7 @@ async def _handle_tool_round(
     from agent.mind.execution.reply_delivery import deliver_reply, observe_send_results, publish_delivery
     delivery_task = None
     sent_before = delivery_count()
-    if (ctx.mode == ThinkMode.REPLY and text and not should_suppress(text)
+    if (ctx.mode == ThinkMode.REPLY and not state.input_revised and text and not should_suppress(text)
             and not _END_REPLY_TEXT_RE.match(text) and not sends and END_REPLY_TOOL_NAME not in called):
         state.delivery.resume_work()
         delivery_task = asyncio.create_task(wait_or_abort(deliver_reply(
@@ -113,7 +113,8 @@ async def _handle_tool_round(
     if state.interrupted:
         return await _finish_round(ctx, state)
 
-    if state.input_revised:
+    if await input_revised(ctx, state):
+        execution_steps.append("本轮输入有变化，保留工具回执并合并新原话")
         state.iteration += 1
         return RoundOutcome.CONTINUE
 

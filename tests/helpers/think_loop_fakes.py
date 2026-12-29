@@ -83,6 +83,9 @@ class FakePFC:
     def get_adapter_key(self, scope: str) -> str:
         return self.adapter_keys.get(scope, "")
 
+    def get_pending_signal(self, scope: str) -> None:
+        return None
+
     def consume_scope_task(self, scope, *, through_ts=None, row_ids=None) -> bool:
         return True
 

@@ -338,20 +338,22 @@ async def execute_tool_calls(
             blocked_results[tc.id] = blocked
 
     early_prefix = early
+    deferred_inputs: set[str] = set()
     partitions = _partition_tool_calls(tool_calls)
     writes = {tc.id for parallel, batch in partitions if not parallel for tc in batch if tc.name != END_REPLY_TOOL_NAME}
     tracked_writes = writes if journal is not None else set()
     dispatch_rows: dict[str, int] = {}
 
-    def revision_notice() -> str:
+    def revision_notice(tc: ToolCall) -> str:
+        deferred_inputs.add(tc.id)
         return tool_error(
-            "本轮依据的原话发生编辑或撤回，本次操作未执行。请先核对变更。",
+            "本轮有新来信或原话变更，本次操作未执行。请结合新原话和已有回执再决定。",
             cause=ErrorCause.STATE, code="INPUT_REVISED", retryable=False,
         )
 
     async def before_dispatch(tc: ToolCall) -> str | None:
         if input_revised is not None and await input_revised():
-            return revision_notice()
+            return revision_notice(tc)
         if journal is None:
             return wait_notice(tc)
 
@@ -362,7 +364,7 @@ async def execute_tool_calls(
         # 取消若恰逢数据库提交，先取回行号供中断结算，再向上传播。
         await finish_owned(asyncio.create_task(persist()))
         if input_revised is not None and await input_revised():
-            return revision_notice()
+            return revision_notice(tc)
         if notice := wait_notice(tc):
             return notice
         started.add(tc.id)
@@ -387,6 +389,9 @@ async def execute_tool_calls(
             early_output = await early_prefix.collect(tc)
             if early_output is not _EARLY_MISS:
                 return early_output
+        if reconsider_batch:
+            blocked_results[tc.id] = revision_notice(tc)
+            return blocked_results[tc.id]
         if (tc.id in tracked_writes or (input_revised is not None and tc.id in writes)
                 or (tc.name == "wait_background_tasks" and message_revision is not None)):
             return await execute_one_tool(mind, tc, iteration, anything, before_dispatch=before_dispatch)
@@ -438,7 +443,7 @@ async def execute_tool_calls(
         payload = parse_tool_result_json(output_str)
         receipt = operation_receipt(tc.name, payload)
         outcome, result_error = receipt
-        reconsider = isinstance(payload, dict) and payload.get("code") == "INPUT_REVISED"
+        reconsider = tc.id in deferred_inputs
         succeeded = (outcome in {"ok", "accepted"} and tc.id not in blocked_results and tc.id not in cancelled_calls
                      and not was_exception and not result_error)
         sensitive_result = tc.id in sensitive_results and succeeded
@@ -457,7 +462,7 @@ async def execute_tool_calls(
         if sensitive_result and not process_failed:
             batch_msgs[-1]["_sensitive_result"] = True
         if tc.id in blocked_results or process_failed:
-            deferred = (not process_failed and tc.name == "wait_background_tasks"
+            deferred = reconsider or (not process_failed and tc.name == "wait_background_tasks"
                         and isinstance(payload, dict) and payload.get("code") == "WAIT_DEFERRED")
             await event_bus.emit(EVENT_THINKING_TOOL_END, {
                 "tool_id": tc.id, "tool_name": tc.name, "arguments": tc.arguments or "", "iteration": iteration,
@@ -488,9 +493,9 @@ async def execute_tool_calls(
             if tc.name == "list_entity_methods":
                 mind.tool_assembly.record_method_lookup(final_output, available_tool_names, scope=scope)
         if journal is not None:
-            if tc.id in blocked_results:
+            if tc.id in blocked_results and not reconsider:
                 status = "blocked"
-            elif tc.id in tracked_writes and tc.id not in started:
+            elif reconsider or (tc.id in tracked_writes and tc.id not in started):
                 status = "not_started"
             elif tc.id in cancelled_calls or process_failed:
                 status = "unknown"
@@ -518,6 +523,7 @@ async def execute_tool_calls(
             for tc in batch:
                 await record_interruption(tc)
             continue
+        reconsider_batch = input_revised is not None and await input_revised()
         if is_parallel and len(batch) > 1:
             outputs, _ = await wait_or_abort(
                 asyncio.gather(*[_run_guarded(tc) for tc in batch]), abort_event,
