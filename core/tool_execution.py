@@ -9,12 +9,12 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
-from time import monotonic
 from typing import Any
 
 from core.cancellation import (
     ExecutionSignal,
     ToolCancelled,
+    bounded_deadline,
     current_tool_deadline,
     execution_signal,
     get_execution_signal,
@@ -32,10 +32,7 @@ async def invoke_with_budget(
     owner = get_execution_signal()
     if owner is not None:
         owner.checkpoint()
-    inherited = current_tool_deadline.get()
-    expires = monotonic() + timeout if timeout else None
-    if inherited is not None:
-        expires = min(inherited, expires) if expires is not None else inherited
+    expires = bounded_deadline(timeout) if timeout else current_tool_deadline.get()
     deadline = asyncio.timeout(timeout or None)
     token = current_tool_deadline.set(expires)
     try:

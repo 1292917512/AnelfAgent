@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import inspect
 import json
+from types import SimpleNamespace
 
 import pytest
 
+from core.cancellation import bounded_deadline, current_tool_deadline
 from core.entity import (
     _INNER_TIMEOUT_MARGIN,
     EntityMetadata,
@@ -41,6 +43,20 @@ def _metadata(timeout_default: object = None, with_param: bool = True) -> Entity
         description="test",
         meta={"params": params},
     )
+
+
+def test_deadline_retains_time_for_return_without_extending_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("core.cancellation.time", SimpleNamespace(monotonic=lambda: 100.0))
+    token = current_tool_deadline.set(101.0)
+    try:
+        assert bounded_deadline(3) == 101.0
+        assert bounded_deadline(3, reserve=0.15) == pytest.approx(100.85)
+        assert bounded_deadline(3, reserve=2) == 100.5
+        assert bounded_deadline(0.25, reserve=0.15) == 100.25
+        current_tool_deadline.set(99.0)
+        assert bounded_deadline(3, reserve=0.15) == 99.0
+    finally:
+        current_tool_deadline.reset(token)
 
 
 class TestResolveInnerTimeout:

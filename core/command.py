@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import IO, Any, Dict, List, Optional, Union
 
 from core.async_helper import dual_mode
-from core.cancellation import current_tool_deadline, get_execution_signal
+from core.cancellation import bounded_deadline, get_execution_signal
 from core.log import log
 from core.process import OwnedProcess, signal_process_group
 from core.shell_env import shell_environment
@@ -98,10 +98,7 @@ def _run_captured(command: str | list[str], timeout: float, cwd: str | None,
                   env: dict[str, str], streams: tuple[IO[bytes], IO[bytes]]) -> CommandResult:
     """将输出直接交给调用方文件；停止或预算用尽后先收回进程树再返回。"""
     signal = get_execution_signal()
-    deadline = time.monotonic() + timeout
-    outer = current_tool_deadline.get()
-    if outer is not None:
-        deadline = min(deadline, outer)
+    deadline = bounded_deadline(timeout)
     if signal is not None and signal.cancelled:
         return CommandResult(False, "", signal.reason, cancelled=True)
     if time.monotonic() >= deadline:

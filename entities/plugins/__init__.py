@@ -11,3 +11,15 @@
 from core.entity import EntityRegistry
 
 EntityRegistry.register_group_order("plugins", 63)
+
+
+def register_lifecycle() -> None:
+    """由宿主管理跨请求的市场快照读取。"""
+    from core.lifecycle import Lifecycle
+    from core.plugins import get_plugin_manager
+
+    catalogs = get_plugin_manager().catalogs
+    Lifecycle.register(
+        "plugin_catalogs", catalogs, on_start=catalogs.start, on_quiesce=catalogs.quiesce,
+        cleanup=catalogs.drain, critical_cleanup=True,
+    )

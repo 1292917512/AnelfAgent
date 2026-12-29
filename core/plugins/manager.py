@@ -16,6 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from core.cancellation import bounded_deadline
 from core.log import log
 from core.plugins import dsh_host
 from core.plugins.catalog import MarketplaceCatalogs
@@ -58,6 +59,9 @@ ACTION_UPGRADED = "upgraded"
 ACTION_ENABLED = "enabled"
 ACTION_DISABLED = "disabled"
 
+_BROWSE_SECONDS = 3.0
+
+
 class PluginManager:
     """插件管理门面（注册表 + 负载 + 市场，激活经钩子外置）。"""
 
@@ -75,6 +79,11 @@ class PluginManager:
     @property
     def registry(self) -> PluginRegistry:
         return self._registry
+
+    @property
+    def catalogs(self) -> MarketplaceCatalogs:
+        """供宿主在启停和热重载时管理在途目录读取。"""
+        return self._catalogs
 
     def _notify(self, action: str, record: InstalledPlugin) -> None:
         """触发变更钩子（未施绑或钩子异常不影响操作结果）。"""
@@ -412,7 +421,9 @@ class PluginManager:
         if offset < 0 or (limit is not None and not 1 <= limit <= 100):
             raise PluginError("offset 须为非负整数，limit 须在 1 至 100 之间")
         errors: dict[str, str] = {}
-        matches = self._catalogs.search(query, marketplace, errors=errors)
+        matches = self._catalogs.search(
+            query, marketplace, errors=errors, deadline=bounded_deadline(_BROWSE_SECONDS, reserve=0.15),
+        )
         end = offset + limit if limit is not None else len(matches)
         return {"count": len(matches), "plugins": matches[offset:end],
                 "next_offset": end if end < len(matches) else None, "errors": errors}

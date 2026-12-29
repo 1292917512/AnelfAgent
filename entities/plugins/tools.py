@@ -167,7 +167,7 @@ async def search_plugins(query: str = "", marketplace: str = "", offset: int = 0
 
     Args:
         query: 检索关键词，留空列出目录条目。
-        marketplace: 已启用的市场标识名，留空查询全部启用来源。首次读取按需联网；errors 列出不可用来源。
+        marketplace: 已启用的市场标识名，留空查询全部启用来源。首次读取按需联网，errors 标明未就绪或不可用的来源，count 只统计已返回的目录。
         offset: 起始位置，下一页使用结果中的 next_offset。
         limit: 每页条目数，1 至 100，默认 20。
     """

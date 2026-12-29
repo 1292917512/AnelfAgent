@@ -8,6 +8,7 @@ Token：仅取消时增加一条有界工具回执，不增加常驻注入。
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -64,6 +65,17 @@ class ToolCancelled(asyncio.CancelledError):
 
 _signal: ContextVar[ExecutionSignal | None] = ContextVar("execution_signal", default=None)
 current_tool_deadline: ContextVar[float | None] = ContextVar("tool_monotonic_deadline", default=None)
+
+
+def bounded_deadline(seconds: float, *, reserve: float = 0.0) -> float:
+    """取本地和上层较早的截止点，按需为上层回传结果预留最多一半剩余时间。"""
+    now = time.monotonic()
+    outer = current_tool_deadline.get()
+    if outer is None:
+        return now + seconds
+    if reserve > 0 and outer > now:
+        outer -= min(reserve, (outer - now) / 2)
+    return min(now + seconds, outer)
 
 
 def get_execution_signal() -> ExecutionSignal | None:

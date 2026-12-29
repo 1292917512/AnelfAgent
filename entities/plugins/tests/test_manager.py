@@ -1,6 +1,9 @@
 """插件管理器编排测试（安装/升级/移除/启停/市场，本地源为主）。"""
 
+import asyncio
 import json
+import threading
+from pathlib import Path
 
 import pytest
 
@@ -250,6 +253,76 @@ class TestNameFallback:
 
 
 class TestMarketplaceFileDiscovery:
+    @pytest.mark.usefixtures("plugin_env")
+    async def test_page_keeps_ready_sources_and_shares_slow_load(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """分页只等一份预算，安装解析仍须发现迟到的同名条目。"""
+        from core.plugins import PluginManager
+        from core.plugins.store import MarketplaceSource, PluginRegistry
+
+        defaults = tuple(MarketplaceSource(name, "github-topic", url=f"https://github.com/topics/{name}")
+                         for name in ("slow", "ready"))
+        manager = PluginManager(PluginRegistry(defaults=defaults))
+        started, release = threading.Event(), threading.Event()
+        calls: list[str] = []
+
+        def load(name: str, url: str, directory: Path) -> None:
+            calls.append(name)
+            if name == "slow":
+                started.set()
+                assert release.wait(5), "浏览不应等待慢源结束"
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "marketplace.json").write_text(json.dumps({
+                "name": name, "plugins": [{"name": "sample", "source": {"source": "github", "repo": f"a/{name}"}}],
+            }), encoding="utf-8")
+
+        monkeypatch.setattr("core.plugins.catalog.refresh_topic", load)
+        assert (await asyncio.to_thread(manager.search_page, "", "ready", 0, 10))["count"] == 1
+        monkeypatch.setattr("core.plugins.manager._BROWSE_SECONDS", 0.5)
+        try:
+            page = await asyncio.to_thread(manager.search_page, "", "", 0, 10)
+            assert started.is_set() and page["count"] == 1
+            assert page["plugins"][0]["marketplace"] == "ready"
+            assert set(page["errors"]) == {"slow"}
+            pending = await asyncio.to_thread(manager.search_page, "", "slow", 0, 10)
+            assert pending["count"] == 0 and "slow" in pending["errors"]
+            assert calls == ["ready", "slow"]
+            manager.catalogs.quiesce()
+            with pytest.raises(PluginError, match="正在停止"):
+                manager.search_page("", "ready", 0, 10)
+            drain = asyncio.create_task(manager.catalogs.drain())
+            await asyncio.sleep(0)
+            assert not drain.done()
+        finally:
+            release.set()
+        await drain
+        manager.catalogs.start()
+        with pytest.raises(PluginError, match="多个市场"):
+            await asyncio.to_thread(manager.install_package, name="sample")
+        assert [item["marketplace"] for item in await asyncio.to_thread(manager.search)] == ["slow", "ready"]
+        assert calls == ["ready", "slow"]
+
+    @pytest.mark.usefixtures("plugin_env")
+    def test_page_rechecks_enabled_source_after_load(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from core.plugins import PluginManager
+        from core.plugins.store import MarketplaceSource, PluginRegistry
+
+        source = MarketplaceSource("feed", "github-topic", url="https://github.com/topics/feed")
+        manager = PluginManager(PluginRegistry(defaults=(source,)))
+
+        def load(name: str, url: str, directory: Path) -> None:
+            manager.toggle_marketplace(name, False)
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "marketplace.json").write_text(json.dumps({
+                "name": name, "plugins": [{"name": "late", "source": {"source": "github", "repo": "a/b"}}],
+            }), encoding="utf-8")
+
+        monkeypatch.setattr("core.plugins.catalog.refresh_topic", load)
+        page = manager.search_page("", "", 0, 10)
+        assert page["plugins"] == [] and "feed" in page["errors"]
+        assert not manager.search("")
+        manager.toggle_marketplace("feed", True)
+        assert manager.search_page("", "feed", 0, 10)["count"] == 1
+
     def test_lazy_defaults_keep_cached_results_and_persist_toggles(self, plugin_env, monkeypatch):
         from core.plugins import PluginManager
         from core.plugins.store import MarketplaceSource, PluginRegistry

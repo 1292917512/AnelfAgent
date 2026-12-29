@@ -1,13 +1,19 @@
-"""市场目录、订阅与来源解析。所有写操作与插件安装共用管理器的事务锁。"""
+"""市场目录、订阅与来源解析。目录读取和显式刷新按来源同步。
+
+模型可见：分页浏览在 errors 标明未就绪的来源，保留已取得的条目。
+Token 影响：仅未就绪时每个来源增加一条短说明。
+缓存影响：沿用工具结果通道及本地目录快照，不改变提示前缀。
+"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import threading
 import time
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -51,6 +57,25 @@ class MarketplaceCatalogs:
         self._lock = lock
         self._preset_locks = {s.name: threading.Lock() for s in registry.list_marketplaces()}
         self._failures: dict[str, tuple[float, str]] = {}
+        self._loading: dict[str, Future[Marketplace]] = {}
+        self._loading_lock = threading.Lock()
+        self._quiescing = threading.Event()
+
+    def start(self) -> None:
+        """实体重新装载后恢复目录读取。"""
+        self._quiescing.clear()
+
+    def quiesce(self) -> None:
+        """停止接收目录请求，尚在排队的来源不再发起下载。"""
+        self._quiescing.set()
+
+    async def drain(self) -> None:
+        """等待仍可写入本地快照的加载结束，再允许宿主释放实例锁。"""
+        self.quiesce()
+        with self._loading_lock:
+            active = tuple(self._loading.values())
+        if active:
+            await asyncio.to_thread(wait, active)
 
     @contextmanager
     def _new_cache(self, source: MarketplaceSource) -> Iterator[Marketplace]:
@@ -198,6 +223,10 @@ class MarketplaceCatalogs:
         if not self._registry.is_builtin(source):
             return self.load_catalog(source.name, source)
         with self._preset_locks[source.name]:
+            if self._quiescing.is_set():
+                raise PluginError("市场目录正在停止加载")
+            if self._registry.get_marketplace(source.name) != source:
+                raise PluginError(f"市场订阅已变更: {source.name}")
             if not marketplace_clone_dir(source.name).exists():
                 failure = self._failures.get(source.name)
                 if failure and time.monotonic() - failure[0] < 30:
@@ -209,26 +238,67 @@ class MarketplaceCatalogs:
                     raise PluginError(str(exc)) from exc
             return self.load_catalog(source.name, source)
 
-    def _available_catalogs(self, marketplace: str, errors: dict[str, str] | None = None) -> Iterator[tuple[MarketplaceSource, Marketplace]]:
+    def _submit_read(self, source: MarketplaceSource, pool: ThreadPoolExecutor) -> Future[Marketplace]:
+        """只共享内置来源正在进行的读取，完成后仍从磁盘读取最新快照。"""
+        with self._loading_lock:
+            if self._quiescing.is_set():
+                raise PluginError("市场目录正在停止加载")
+            if not self._registry.is_builtin(source):
+                return pool.submit(self._read_active, source)
+            current = self._loading.get(source.name)
+            if current is not None:
+                return current
+            future = pool.submit(self._read_active, source)
+            self._loading[source.name] = future
+
+        def forget(done: Future[Marketplace]) -> None:
+            with self._loading_lock:
+                self._loading.pop(source.name, None)
+
+        future.add_done_callback(forget)
+        return future
+
+    def _available_catalogs(
+        self, marketplace: str, errors: dict[str, str] | None = None, *, deadline: float | None = None,
+    ) -> Iterator[tuple[MarketplaceSource, Marketplace]]:
         sources = self._sources_for(marketplace)
-        if len(sources) == 1 and marketplace:
-            yield sources[0], self._read_active(sources[0])
-            return
         if not sources:
             return
-        with ThreadPoolExecutor(max_workers=min(4, len(sources))) as pool:
-            pending = [(s, pool.submit(self._read_active, s)) for s in sources]
-        for source, future in pending:
+
+        def needs_fetch(source: MarketplaceSource) -> bool:
+            return self._registry.is_builtin(source) and not marketplace_clone_dir(source.name).exists()
+
+        # 已有目录先读，返回时仍按订阅顺序。慢源完成后自行发布快照，下一次查询可复用。
+        pool = ThreadPoolExecutor(max_workers=min(4, len(sources)), thread_name_prefix="catalog")
+        try:
+            reads = {s.name: self._submit_read(s, pool) for s in sorted(sources, key=needs_fetch)}
+        finally:
+            pool.shutdown(wait=False)
+        timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+        ready, _ = wait(reads.values(), timeout=timeout)
+        for source in sources:
+            future = reads[source.name]
+            if future not in ready:
+                if errors is not None:
+                    errors[source.name] = "目录仍在加载，本页未包含该来源，请稍后从首页查询"
+                continue
             try:
                 catalog = future.result()
+                if self._registry.get_marketplace(source.name) != source:
+                    raise PluginError(f"市场订阅已变更: {source.name}")
             except PluginError as exc:
+                if marketplace:
+                    raise
                 if errors is not None:
                     errors[source.name] = str(exc)
                 log(f"市场目录不可用，跳过: {source.name} - {exc}", "WARNING")
             else:
                 yield source, catalog
 
-    def search(self, query: str = "", marketplace: str = "", *, errors: dict[str, str] | None = None) -> List[Dict[str, object]]:
+    def search(
+        self, query: str = "", marketplace: str = "", *, errors: dict[str, str] | None = None,
+        deadline: float | None = None,
+    ) -> List[Dict[str, object]]:
         """跨市场检索插件条目（名称/描述/分类子串匹配，空串列出全部）。"""
         needle = (query or "").strip().lower()
         records = self._registry.list_installed()
@@ -236,7 +306,7 @@ class MarketplaceCatalogs:
         by_source = {(r.source_type, r.source, r.subdir): r for r in records}
         by_repository = {r.source: r for r in records if r.source_type == "git"}
         results: List[Dict[str, object]] = []
-        for source, catalog in self._available_catalogs(marketplace, errors):
+        for source, catalog in self._available_catalogs(marketplace, errors, deadline=deadline):
             for entry in catalog.plugins:
                 haystack = " ".join([entry.name, entry.description, entry.category]).lower()
                 if needle and needle not in haystack:

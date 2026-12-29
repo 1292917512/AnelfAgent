@@ -399,7 +399,11 @@ Web `/api/entity/plugins` 与 AI 的 `plugins` 工具组共享 `PluginManager`�
 
 宿主插件优先使用 PATH 中的 `dsh`，否则由 `uv` 获取适配版本的官方运行时。安装中用到官方包管理器所需的 pnpm。运行宿主界面时先将 `DSH_HOME` 设为记录中的路径，再执行 `dsh web`。使用 uv 获取运行时的环境可用 `uv tool run --from deepseek-harness-runtime-bin==0.2.2rc2 dsh web`。宿主里的 JavaScript 工具供该 profile 使用。
 
-来源配置由 Web 和 AI 共用。内置市场默认启用，浏览时首选 DSH，第一次选择来源时才获取目录。后续搜索读取本地快照，刷新失败保留上一次成功的目录。配置页可单独启停或刷新来源，支持额外订阅 Git 仓库、本地市场目录、清单文件及 GitHub Topic。关闭来源会暂停发现和新安装，已装插件仍可使用。
+来源配置由 Web 和 AI 共用。内置市场默认启用，浏览时首选 DSH，第一次选择来源时才获取目录。后续搜索读取本地快照，刷新失败保留上一次成功的目录。
+
+Web 与 AI 分页浏览共享一次目录等待预算，最多 3 秒，外层工具剩余时间更短时取较短值。同一内置来源的在途读取由请求共用，已就绪的结果按订阅顺序返回，`errors` 标注未就绪或失败的来源。此时 `count` 仅覆盖已读目录，待来源就绪后应从首页重新查询。预检和安装独立解析来源，不以部分分页结果推断名称唯一。停止插件实体时，宿主关闭目录读取入口，等待在途快照落盘或回滚后再释放资源。
+
+配置页可单独启停或刷新来源，支持额外订阅 Git 仓库、本地市场目录、清单文件及 GitHub Topic。关闭来源会暂停发现和新安装，已装插件仍可使用。
 
 AI 用 `list_marketplaces` 查看来源，用 `toggle_marketplace(name, enabled)` 调整开关，用 `add_marketplace(name, source)` 添加自定义市场。`search_plugins(query, marketplace, offset, limit)` 返回分页结果和不可用来源。Topic 收录按星数排序的前 100 个未归档仓库，安装时检查清单。把条目的 `name` 和 `marketplace` 传给 `install_plugin`。同一仓库包含多个候选包时可用 `install_plugin_from_source(source, ref, subdir)` 指定子目录。后续启停、升级和移除均使用安装结果的 `name`。
 
