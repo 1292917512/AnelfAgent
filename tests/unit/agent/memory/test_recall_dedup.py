@@ -53,7 +53,54 @@ class TestCrossSourceDedup:
         assert "内容甲" in msgs[0]["content"] and "内容乙" in msgs[0]["content"]
 
 
+def test_file_windows_require_equal_lines_and_equal_revision() -> None:
+    from agent.memory.file_passages import compact_file_passages
+    from agent.memory.memory_utils import FileSignature
+
+    first = _result("a", "file", "海运报价\n四月到港")
+    first.path = "uploads/docs/ports.md"
+    first.start_line, first.end_line = 31, 32
+    first.file_signature = FileSignature(1, 2, 3000, 40, 50)
+    second = first.model_copy(update={
+        "id": "b", "start_line": 32, "end_line": 33, "snippet": "四月到港\n五月提货", "snippet_span": (5, 7),
+    })
+    joined, = compact_file_passages([second, first])
+    assert (joined.start_line, joined.end_line, joined.snippet) == (31, 33, "海运报价\n四月到港\n五月提货")
+    assert joined.snippet_span == (10, 12)
+    assert second.snippet == "四月到港\n五月提货"
+    for change in ({"snippet": "延期到港\n五月提货"}, {"file_signature": FileSignature(1, 2, 3000, 40, 51)},
+                   {"tags": ["topic:其他"]}, {"note_references": (1,)}, {"sensitivity": "private"}):
+        other = second.model_copy(update=change)
+        assert compact_file_passages([first, other]) == [first, other]
+    exact = first.model_copy(update={"snippet": "甲" * 490 + "\n四月到港"})
+    combined, = compact_file_passages([exact, second])
+    assert len(combined.snippet) == 500
+    long = first.model_copy(update={"snippet": "甲" + exact.snippet})
+    head, tail = compact_file_passages([long, second])
+    assert head == long and tail.snippet == "五月提货" and tail.start_line == tail.end_line == 33
+
+
 class TestPinnedRecallSplit:
+    async def test_mixed_order_and_slots_are_decided_after_verification(self, store) -> None:
+        from agent.memory.memory_utils import FileSignature
+
+        removed = _result("file:1", "file", "过时版本")
+        removed.path = "uploads/docs/removed.md"
+        removed.file_signature = FileSignature(1, 1, 1, 1, 1)
+        pin = _result("mem:1", "memory", "规则")
+        pin.provenance["pinned"] = True
+        hits = [
+            pin, removed, _result("file:2", "file", "文件甲"), _result("mem:2", "memory", "中间记忆"),
+            _result("cg:2", "cognee_graph", "中间记忆"), _result("file:3", "file", "文件乙"),
+            _result("mem:3", "memory", "名额外"),
+        ]
+        fixed, dynamic = await MemoryRetriever(store, None).format_results(hits, limit=3)
+        assert "规则" in fixed["content"]
+        content = dynamic["content"]
+        assert "名额外" not in content and "过时版本" not in content
+        assert content.count("中间记忆") == 1
+        assert content.index("文件甲") < content.index("中间记忆") < content.index("文件乙")
+
     async def test_pinned_and_recall_are_separate_messages(self) -> None:
         """永久记忆与召回/检索必须分消息：合并成一条会让 recollection 的
         startswith 提升把每轮变化的召回内容带进 context 层，击穿缓存前缀。"""

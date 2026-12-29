@@ -187,6 +187,23 @@ async def test_origin_subject_and_file_location_are_distinct() -> None:
     assert (output["path"], output["start_line"], output["end_line"]) == ("notes/project.md", 12, 16)
 
 
+async def test_file_location_tracks_second_excerpt_across_budgets() -> None:
+    from agent.memory.memory_types import MemorySearchResult
+    from agent.memory.recall_format import format_recall_line, format_recall_result
+
+    lines = ["普通说明" * 5 for _ in range(20)] + ["橙色信封存放在保险柜"]
+    text = "\n".join(lines)
+    pos = text.index("信封")
+    hit = MemorySearchResult(id="a", source="file", path="uploads/docs/index.md", start_line=70, end_line=90,
+                             snippet=text, snippet_span=(pos, pos + 2), score=.8)
+    manual = format_recall_result(hit)
+    assert manual["truncated"] and "信封" in manual["content"]
+    assert manual["start_line"] == 90 - manual["content"].count("\n") > 70
+    assert manual["end_line"] == 90
+    line = await format_recall_line(None, hit)
+    assert ":70-90]" in line and "信封" in line
+
+
 def test_bounded_origin_display_does_not_mutate_full_lineage() -> None:
     from agent.memory.provenance import origins_from, visible_provenance
 

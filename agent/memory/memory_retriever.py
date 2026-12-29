@@ -40,13 +40,11 @@ from .memory_types import (
     MemoryType,
     RetrievalPlan,
 )
-from .note_navigation import expand_note_hits
 from .passages import PassageQuery
 from .probe import deep_probe_hub
 from .probe_render import RecallDelta
-from .provenance import visible_captures
 from .recall_format import interval_guide, load_entity_nodes, render_profile_excerpt
-from .recall_materials import render_recall_blocks
+from .recall_materials import prepare_materials, render_recall_blocks
 from .recall_policy import (
     RECENT_BACKFILL_LIMIT,
     current_recall_policy,
@@ -364,7 +362,7 @@ class MemoryRetriever:
                     log(f"便签关联文件暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
 
             memory_msgs = await self.format_results(
-                [*await pins_task, *results], scope=entity_scope, deadline=cutoff, retrieved=retrieved,
+                [*await pins_task, *results], scope=entity_scope, deadline=cutoff, limit=k, retrieved=retrieved,
             )
             entity_msgs = await profiles_task
             if probe_task is not None:
@@ -639,7 +637,7 @@ class MemoryRetriever:
         ))
         results = self.merge_consensus(list(lanes), limit=limit * 2)
         results = boost_scope_matches(results, scope_tags_from_entity_scopes([entity_scope]))
-        results = await expand_note_hits(self._store, results, entity_scope)
+        results = await prepare_materials(self._store, results, entity_scope, limit=limit)
         timings["search_ms"] = round((_time.perf_counter() - t0) * 1000, 1)
 
         # 3) 关系邻域 + 遗忘层（并行，与 recall 工具同口径）
@@ -761,18 +759,12 @@ class MemoryRetriever:
 
     async def format_results(
         self, results: list[MemorySearchResult], *, scope: str = "", deadline: float | None = None,
-        retrieved: set[tuple[int, int]] | None = None,
+        limit: int | None = None, retrieved: set[tuple[int, int]] | None = None,
     ) -> list[dict]:
         """按截止时间核验文件与撤回记录，保留不依赖慢读取的证据。"""
-        results = [result for result in results if HUB_TAG not in result.tags]
+        results = await prepare_materials(self._store, results, scope, limit=limit, deadline=deadline)
         if not results:
             return []
-        if any(hit.file_signature is not None for hit in results):
-            results = await read_supplement(
-                expand_note_hits(self._store, results, scope), deadline,
-                [hit for hit in results if hit.file_signature is None], "文件原文复核",
-            )
-        results = await visible_captures(results, deadline=deadline)
         nodes = await read_supplement(
             load_entity_nodes(self._graph, (tag for hit in results if hit.source != "file" for tag in hit.tags)),
             deadline, {}, "记忆归属",

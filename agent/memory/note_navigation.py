@@ -207,12 +207,6 @@ async def recheck_note_hits(store: MemoryStore, results: list[MemorySearchResult
     return results
 
 
-async def expand_note_hits(store: MemoryStore, results: list[MemorySearchResult], scope: str) -> list[MemorySearchResult]:
-    """自动召回的各入口均在交付时核对文件快照，并只展开当前会话可读的一跳。"""
-    current = await recheck_note_hits(store, results)
-    return [*current, *(await resolve_note_links(store, current, scope))]
-
-
 async def resolve_note_links(store: MemoryStore, results: list[MemorySearchResult], scope: str,
                              *, limit: int = 2) -> list[MemorySearchResult]:
     """在最终候选上做一次有界解引用，忽略已失效、重复及当前对象无权展开的目标。"""

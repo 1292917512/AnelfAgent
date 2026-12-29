@@ -202,7 +202,9 @@ async def format_memory_line(
 def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
     """手动召回与关联结果共用的紧凑出处契约。"""
     reference = result.memory_reference()
+    passage = result.display_passage(300)
     if result.source == "file":
+        start, end = result.display_lines(passage)
         provenance = {"attribution": "file"}
         if heading := result.provenance.get("note_heading"):
             provenance["note_heading"] = heading
@@ -220,14 +222,14 @@ def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
         **({"memory_id": int(reference.split(":", 1)[1])} if reference else {}),
         "evidence_kind": "graph_synthesis" if result.source == "cognee_graph" else
                          "source_chunk" if result.source == "cognee_chunk" else result.source,
-        "truncated": result.snippet_truncated or len(result.snippet) > 300,
+        "truncated": result.snippet_truncated or bool(result.provenance.get("truncated")) or len(result.snippet) > 300,
         "id": reference or result.id, "source": result.source,
-        "content": result.display_text(300), "type": result.memory_type or "",
+        "content": passage.text, "type": result.memory_type or "",
         "tags": result.tags, "score": round(result.score, 3),
         "provenance": provenance,
         **({"time": format_memory_time(result.timestamp)} if result.timestamp else {}),
         **({"sensitivity": result.sensitivity} if result.sensitivity != "normal" else {}),
-        **({"path": result.path, "start_line": result.start_line, "end_line": result.end_line}
+        **({"path": result.path, "start_line": start, "end_line": end}
            if result.source == "file" else {}),
         **({"dataset": result.dataset_name} if result.dataset_name else {}),
     }
@@ -237,11 +239,13 @@ async def format_recall_line(graph: Optional["GraphStore"], result: MemorySearch
                              max_chars: int = 500, marker: str = "💡",
                              nodes: Mapping[str, Any] | None = None) -> str:
     """自动召回和后台补充共用的事实行，文件保留实际片段位置。"""
-    snippet = result.display_text(max_chars)
+    passage = result.display_passage(max_chars)
+    snippet = passage.text
     if result.provenance.get("lookup_support") == "index" and (ref := result.memory_reference()):
         snippet = f"原文索引，可用 get_memory(memory_id={ref.removeprefix('mem:')}) 回读。"
     if result.source == "file":
-        location = f"{result.path}:{result.start_line}-{result.end_line}" if result.path else "文件位置未记录"
+        start, end = result.display_lines(passage)
+        location = f"{result.path}:{start}-{end}" if result.path else "文件位置未记录"
         if file := result.provenance.get("file_evidence"):
             location = f"{result.path}:{file['line']} → {file['path']}"
             snippet = excerpt("当前文件原文 " + file["excerpt"], max_chars)

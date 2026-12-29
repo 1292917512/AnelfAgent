@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from core.text_passage import passage_around
+from core.text_passage import TextPassage, passage_around
 
 from .memory_utils import FileSignature
 from .passages import PassageQuery
@@ -162,11 +162,22 @@ class MemorySearchResult(BaseModel):
             provenance={**recall_provenance(entry.metadata, source=entry.source), **(flags or {})},
         )
 
-    def display_text(self, limit: int) -> str:
-        """在输出预算内保留同一处事实，无命中时沿用原文开头。"""
+    def display_passage(self, limit: int) -> TextPassage:
+        """在输出预算内保留同一处事实与相对位置，无命中时沿用原文开头。"""
         if self.snippet_span and len(self.snippet) > limit and limit >= 3:
-            return passage_around(self.snippet, *self.snippet_span, max_chars=limit).text
-        return excerpt(self.snippet, limit)
+            return passage_around(self.snippet, *self.snippet_span, max_chars=limit)
+        end = len(self.snippet) if len(self.snippet) <= limit else max(0, limit - 1)
+        return TextPassage(excerpt(self.snippet, limit), 0, end)
+
+    def display_text(self, limit: int) -> str:
+        return self.display_passage(limit).text
+
+    def display_lines(self, passage: TextPassage) -> tuple[int, int]:
+        """完整摘录和重写过的便签沿用原件范围，只有逐行对应的原文才可收窄行号。"""
+        if ((passage.start == 0 and passage.end == len(self.snippet)) or self.note_conclusion
+                or self.end_line - self.start_line != self.snippet.count("\n", 0, -1)):
+            return self.start_line, self.end_line
+        return passage.line_range(self.snippet, self.start_line)
 
     def memory_reference(self) -> str:
         """返回可追溯到主库的 ID；图谱综合回答不冒充原始记忆。"""

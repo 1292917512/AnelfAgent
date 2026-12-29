@@ -687,8 +687,8 @@ class SearchEngine:
         selected = (await visible_captures(unified, evidence=evidence_candidates))[:limit]
         _observe_winners(hit.signals.winner for hit in selected if hit.signals)
         for hit in selected:
-            if hit.source == "file":
-                hit.snippet_span = lexical.focus.anchor_span(hit.snippet, limit=300)
+            if hit.source == "file" and len(hit.snippet) > 300:
+                hit.snippet_span = lexical.focus.evidence_span(hit.snippet, limit=300)
         return selected
 
     # ------------------------------------------------------------------

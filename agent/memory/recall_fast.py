@@ -131,8 +131,7 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
     selected: dict[str, MemorySearchResult] = {}
     for item in (*found, *tagged):
         selected.setdefault(item.id, item)
-    results = list(selected.values())[:k]
-    messages = await retriever.format_results([*pins.result(), *results], scope=scope, deadline=deadline)
+    messages = await retriever.format_results([*pins.result(), *selected.values()], scope=scope, deadline=deadline, limit=k)
     if window:
         messages.append({"role": "system", "content": calendar_guide(focus, message)})
     elif found and not lookup_focus(scope) and (guide := interval_guide(focus)):

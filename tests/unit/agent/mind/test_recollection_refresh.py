@@ -190,7 +190,7 @@ async def test_completed_memory_still_goes_through_judgment_when_skill_stalls(wo
     worker.recall.skills = SimpleNamespace(matcher=SimpleNamespace(match=slow))
     monkeypatch.setattr(refresh, "get_config_float", lambda key, default: 0.3)
     monkeypatch.setattr(refresh, "search_local", AsyncMock(return_value=[]))
-    monkeypatch.setattr(refresh, "expand_note_hits", AsyncMock(return_value=[]))
+    monkeypatch.setattr(refresh, "prepare_materials", AsyncMock(return_value=[]))
     monkeypatch.setattr(refresh.deep_probe_hub, "_memory_deltas", AsyncMock(return_value=[
         RecallDelta("记忆", "青岛项目", "mem:1", "青岛项目"),
     ]))
