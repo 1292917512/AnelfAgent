@@ -384,3 +384,69 @@ class TestPersistedOutput:
     def test_small_result_not_persisted(self, tmp_path):
         out = _pipeline().process("read_file", "{}", "small")
         assert "<persisted-output>" not in out
+
+
+async def test_conversation_pages_preserve_recent_rows_and_resume_by_time(sqlite, monkeypatch) -> None:
+    import json
+    from unittest.mock import Mock
+
+    from agent.memory import conversation_tools
+    from agent.messages import build_entity_scope
+    from agent.mind.execution.result_pipeline import shell_persist_port
+
+    monkeypatch.setattr(conversation_tools, "_get_sqlite", lambda: sqlite)
+    monkeypatch.setattr(conversation_tools, "current_scope", lambda: "_global")
+    persist = Mock()
+    monkeypatch.setattr(shell_persist_port, "_box", [persist])
+    scope = build_entity_scope("group", "qq", "100")
+    original = []
+    for index in range(38):
+        stamp = 10 + index % 9
+        content = f"记录{index} " + ('引号"换行\n' * (6000 if index == 35 else 310))
+        rid = await sqlite.insert_conversation(
+            scope_type="group", scope_id="qq:100", role="user", content=content, ts_ns=stamp,
+        )
+        original.append((stamp, rid, content))
+    pipeline = ToolResultPipeline(16384)
+
+    async def read(**kwargs):
+        pipeline.begin_turn()
+        output = await conversation_tools.get_conversation(scope_id=scope, **kwargs)
+        rendered = pipeline.process("get_conversation", "{}", output)
+        assert len(rendered) <= budget_for_context_window(16384).per_result_chars
+        return json.loads(rendered)
+
+    latest = await read()
+    row = latest["messages"][0]
+    assert latest["count"] == 1 and row["id"] == original[35][1] and latest["next_offset"]
+    text = row["content"]
+    page = latest
+    while "next_offset" in page:
+        assert page["next_offset"] == len(text)
+        page = await read(row_id=row["id"], offset=page["next_offset"])
+        tail = page["messages"][0]["content"]
+        assert tail
+        text += tail
+    assert text == original[35][2]
+    seen = [(row["id"], text)]
+    page = latest
+    while "next_before_id" in page:
+        assert page["next_before_id"] == seen[0][0] and len(seen) < len(original)
+        page = await read(before_id=page["next_before_id"], limit=12)
+        assert page["count"] == len(page["messages"]) > 0
+        seen[:0] = [(r["id"], r["content"]) for r in page["messages"]]
+    assert seen == [(rid, body) for _, rid, body in sorted(original)]
+    persist.assert_not_called()
+
+
+def test_recent_messages_fit_remaining_turn_instead_of_per_call_only() -> None:
+    import json
+
+    pipeline = ToolResultPipeline(16384)
+    pipeline._budget = ResultBudget(per_result_chars=8000, per_turn_chars=8200)
+    pipeline.process("read_file", "{}", "x" * 7000)
+    rows = [{"id": i, "role": "user", "content": "字" * 450} for i in range(1, 11)]
+    rendered = pipeline.process("get_conversation", "{}", json.dumps({"messages": rows}, ensure_ascii=False))
+    result = json.loads(rendered)
+    assert len(rendered) <= 1200
+    assert result["messages"] == rows[-2:] and result["next_before_id"] == 9

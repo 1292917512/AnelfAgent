@@ -119,7 +119,9 @@ Responses 请求。先核对模型、协议、端点摘要与流式标记，再�
 常规和紧急压缩都将恢复的文件、工具及媒体纳入最终估算。没有节省时保留原文和原缓存基线。
 压缩器连续异常按会话退避 60 秒。达到冷却时间后允许重试，成功即清除该会话的失败记录。
 待回复原文保留，已处理长文超过 `compression_user_max_chars` 时保留首尾及截断提示，
-Anelf 可用 `get_conversation(row_id=…)` 核对当前会话仍可见的原文。
+Anelf 可用 `get_conversation(row_id=…)` 核对当前会话仍可见的原文，跨会话时带上原页的
+`scope_type` 和 `scope_id`。结果优先保留最近的完整消息，用 `next_before_id` 作为
+`before_id` 读取更早记录。单条超长时用同一 `row_id` 和 `offset=next_offset` 续读。
 `expected_prefix_tokens` 和 `prefix_break.before_tokens` 仍只估算消息前缀，不能与请求级总量直接混用，
 也不能单独据此断言供应商实际缓存计费。
 

@@ -5,7 +5,7 @@ conversation 表）的 AI 工具面；sqlite 访问与 scope 归一化复用 too
 共享辅助，embedding 经 memory_tools_port 晚绑定获取。
 
 模型可按来源和平台 ID 回读原文及当前已知的编辑或撤回状态，当前会话未命中时，其他来源只作为带出处的候选。
-精确命中按需返回邻接，跨会话候选上限 5 条、每条 160 字符，无新增模型调用。
+精确命中按需返回邻接，跨会话候选上限 5 条、每条 160 字符。历史按行号续读，超预算只保留最近一页，不新增模型调用。
 详情只随工具结果返回，原会话历史与缓存前缀沿用原文。
 """
 
@@ -67,50 +67,85 @@ async def list_conversations() -> str:
     group="memory", tags=["core", "heartbeat", "always"], source="mind.memory",
     description=(
         "读取最近对话原话。省略范围读取当前会话（含线程）及已登记的操作摘要。"
-        "用 row_id 核对当前会话的原文。查其他会话时用 list_conversations 给出的完整范围。"
+        "按返回的 scope_id 和 scope_type 配合 row_id 复查原文，用 before_id 向前翻页。"
     ),
 )
-async def get_conversation(scope_type: str = "", scope_id: str = "", limit: int = 30, row_id: int = 0) -> str:
-    """获取指定用户或群组的最近对话记录。
+async def get_conversation(
+    scope_type: str = "", scope_id: str = "", limit: int = 30, row_id: int = 0,
+    before_id: int = 0, offset: int = 0,
+) -> str:
+    """获取指定用户或群组的对话记录，按时间正序返回。
 
     Args:
-        scope_type: 目标类型 user 或 group，与 scope_id 一起省略时使用当前会话。
-        scope_id: 目标完整标识（含可选 #会话后缀），裸 ID 按当前频道解析。
-        limit: 最大返回条数，默认 30，最大 100
-        row_id: 当前会话原文行号，省略时按条数读取。
+        scope_type: 目标类型 user 或 group。省略范围时读取当前会话。
+        scope_id: 频道和目标 ID（可含 #线程），也可传完整会话地址。
+        limit: 最大返回条数，默认 30，最大 100。
+        row_id: 精确读取指定会话中的一行，不与 before_id 混用。
+        before_id: 传上一页的 next_before_id，读取更早的消息。
+        offset: 长消息续读时，配合 row_id 传上次返回的 next_offset 字符位置。
     """
+    try:
+        scope_type, scope_id = _resolve_lookup_scope(scope_type, scope_id)
+    except ValueError as exc:
+        return tool_error(str(exc), cause=ErrorCause.PARAM, retryable=False)
+    if not scope_type or not scope_id:
+        return tool_error("缺少完整会话范围", cause=ErrorCause.PARAM, retryable=False,
+                          hint="使用 list_conversations 给出的 scope_type 和 scope_id。")
+    if min(row_id, before_id, offset) < 0 or (row_id and before_id) or (offset and not row_id):
+        return tool_error("行号和位置须非负，翻页用 before_id，长消息续读用 row_id 和 offset",
+                          cause=ErrorCause.PARAM, retryable=False)
     try:
         sqlite = _get_sqlite()
         limit = max(1, min(limit, 100))
         active_scope = current_scope()
-        if not scope_type and not scope_id:
-            scope_id = active_scope
-            scope_type = parse_entity_scope(active_scope)[0]
-        if not scope_type or not scope_id:
-            return tool_error("缺少完整会话范围", cause=ErrorCause.PARAM, retryable=False,
-                              hint="使用 list_conversations 给出的 scope_type 和 scope_id。")
-        scope_id = _read_scope_id(scope_type, scope_id)
         scope = build_entity_scope(scope_type, "", scope_id)
-        if row_id and scope != active_scope:
-            return tool_error("仅可按行号回读当前会话", cause=ErrorCause.PARAM, retryable=False)
-        records = await sqlite.fetch_conversation_with_id(
-            scope_type=scope_type, scope_id=scope_id, limit=limit, visible_only=True, row_id=row_id,
-            for_memory=scope != active_scope,
-        )
-        items: list[dict[str, Any]] = []
-        for r in records:
-            items.append({
-                "id": r["id"],
-                "role": r["role"],
-                "content": r["content"],
-                "time": _format_conversation_time(int(r["ts_ns"])),
-            })
-        result: dict[str, Any] = {"scope": f"{scope_type}:{scope_id}", "count": len(items), "messages": items}
-        if scope == active_scope:
+
+        async def read(target: int = 0, before_ts: int | None = None) -> list[dict]:
+            return await sqlite.fetch_conversation_with_id(
+                scope_type=scope_type, scope_id=scope_id, visible_only=True, for_memory=scope != active_scope,
+                limit=1 if target else limit + 1, row_id=target,
+                before_id=before_id if before_ts is not None else None, before_ts_ns=before_ts,
+            )
+
+        if before_id:
+            anchor = await read(before_id)
+            if not anchor:
+                return tool_error("当前范围内无法定位翻页起点", cause=ErrorCause.NOT_FOUND, retryable=False,
+                                  hint="请使用同一会话返回的 next_before_id，或省略 before_id 重新读取。")
+            records = await read(before_ts=int(anchor[0]["ts_ns"]))
+        else:
+            records = await read(row_id)
+
+        items = [
+            {"id": r["id"], "role": r["role"], "content": r["content"],
+             "time": _format_conversation_time(int(r["ts_ns"]))}
+            for r in records[-limit:]
+        ]
+        result: dict[str, Any] = {
+            "scope": f"{scope_type}:{scope_id}", "scope_type": scope_type, "scope_id": scope_id,
+            "count": len(items), "messages": items,
+        }
+        if len(records) > limit:
+            result["next_before_id"] = items[0]["id"]
+        if row_id and not items:
+            result["hint"] = "该行在指定会话中不可见或不存在。请核对同一页的 scope_type、scope_id 和消息 id。"
+        elif offset:
+            # 从完整正文脱敏后再切片，避免偏移落在敏感值中间导致后半段漏出。
+            from core.sanitizer import is_sanitize_enabled, sanitize_text
+
+            content = str(items[0]["content"])
+            if is_sanitize_enabled():
+                content = sanitize_text(content)
+            if offset >= len(content):
+                return tool_error("续读位置已超出正文", cause=ErrorCause.PARAM, retryable=False,
+                                  hint="请用同一 row_id 重新读取最新内容。")
+            items[0]["content"] = content[offset:]
+            result["offset"] = offset
+        elif scope == active_scope:
             await _attach_work_previews(sqlite, scope, items)
         elif not items and parse_entity_scope(scope)[:3] == parse_entity_scope(active_scope)[:3]:
             result["hint"] = "此范围没有消息。要读取当前会话及其线程，请省略 scope_type 和 scope_id。"
-        return json.dumps(result, ensure_ascii=False)
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
     except Exception as e:
         return error_from_exception(e, action="获取会话记录")
 
@@ -137,29 +172,22 @@ def _format_conversation_time(ts_ns: int) -> str:
     return datetime.datetime.fromtimestamp(ts_ns // 1_000_000_000).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _read_scope_id(kind: str, value: str) -> str:
-    """接受原消息的完整会话标识，也保留频道原生 ID 的查阅方式。"""
-    parsed, adapter, identity, session = parse_entity_scope(value.strip())
-    if parsed == kind and adapter:
-        return build_scope_id(adapter, identity, "#" + session if session else "")
-    return _normalize_scope_id(value)
-
-
-def _resolve_lookup_scope(
-    scope_type: str,
-    scope_id: str,
-) -> tuple[str, str]:
-    """解析查找 scope：显式参数优先，否则回落到当前对话 scope。"""
-    kind, raw = (scope_type or "").strip(), (scope_id or "").strip()
-    if kind or raw:
-        parsed, adapter, identity, session = parse_entity_scope(raw)
-        if adapter and parsed and (not kind or kind == parsed):
-            return parsed, build_session_scope_id(adapter, identity, session)
-        if kind not in {"user", "group"} or not raw or (parsed and parsed != kind):
-            raise ValueError("请提供一致的 user/group 与 scope_id，或完整会话地址")
-        return kind, _read_scope_id(kind, raw)
-    kind, adapter, base, session = parse_entity_scope(current_scope())
-    return (kind, build_session_scope_id(adapter, base, session)) if kind else ("", "")
+def _resolve_lookup_scope(scope_type: str, scope_id: str) -> tuple[str, str]:
+    """行号查询和平台 ID 查询使用同一会话地址，显式冲突不回退到当前会话。"""
+    kind, raw = (scope_type or "").strip().lower(), (scope_id or "").strip()
+    if not kind and not raw:
+        kind, adapter, base, session = parse_entity_scope(current_scope())
+        return (kind, build_session_scope_id(adapter, base, session)) if kind else ("", "")
+    # 工具结果中的展示地址与频道消息中的完整实体地址均可直接回读。
+    prefix, _, tail = raw.partition(":")
+    if prefix in {"user", "group"} and ":" in tail.partition("#")[0]:
+        raw = build_entity_scope(prefix, "", tail)
+    parsed, adapter, identity, session = parse_entity_scope(raw)
+    if parsed and adapter and (not kind or parsed == kind):
+        return parsed, build_session_scope_id(adapter, identity, session)
+    if kind not in {"user", "group"} or not raw or (parsed and parsed != kind):
+        raise ValueError("请提供一致的 user/group 与 scope_id，或完整会话地址")
+    return kind, _normalize_scope_id(raw)
 
 
 @deferred_tool(

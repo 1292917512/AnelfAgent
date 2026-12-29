@@ -8,7 +8,7 @@
 5. 操作回执与指引：保留错误、在途任务编号和核验状态，追加安全/守卫提示
 
 模型可见：权限放行后的 sensitive_result 成功结果保留明文；展示回执只认可最终保留的正文。
-Token 影响：所有格式共用单条与整轮预算，批量方法详情按完整条目取舍。
+Token 影响：所有格式共用单条与整轮预算，批量方法详情与历史记录按完整条目取舍。
 缓存影响：只作用于工具链尾部，不触碰稳定前缀；敏感结果不自动落盘。
 
 预算裁剪保留失败原因、操作指引与调用标识，守卫提醒在裁剪后追加。
@@ -21,9 +21,9 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from agent.mind.result_budget import (
     PINNED_TOOLS,
+    RESULT_FITTERS,
     ResultBudget,
     budget_for_context_window,
-    fit_method_details,
     resolve_result_limit,
 )
 from core.latebind import LateBinding
@@ -202,7 +202,7 @@ class ToolResultPipeline:
     # ------------------------------------------------------------------
 
     def _truncate(self, tool_name: str, output: str, *, sensitive_result: bool = False) -> str:
-        """批量方法按最终预算挑选完整定义，其他超长结果优先落盘。
+        """支持续读的结构化结果按最终预算选择完整条目，其他超长结果优先落盘。
 
         超过持久化阈值的结果完整写盘，
         模型只收到预览 + 路径（可用 read_file offset/limit 查看全文），
@@ -212,13 +212,12 @@ class ToolResultPipeline:
             return output
 
         limit = resolve_result_limit(tool_name, self._budget) if self._budget is not None else _TOOL_RESULT_MAX_CHARS
-        if tool_name == "list_entity_methods":
-            # 一次按较小额度挑选，避免大项在第一轮挤掉小项，自己又在第二轮被丢弃。
-            detail_limit = min(limit, _PERSIST_THRESHOLD_CHARS)
+        if fitter := RESULT_FITTERS.get(tool_name):
+            available = min(limit, _PERSIST_THRESHOLD_CHARS)
             if self._budget is not None:
-                detail_limit = min(detail_limit, self._budget.per_turn_chars - self._turn_used_chars)
-            if len(output) > detail_limit:
-                fitted = fit_method_details(output, detail_limit)
+                available = min(available, self._budget.per_turn_chars - self._turn_used_chars)
+            if len(output) > available:
+                fitted = fitter(output, available)
                 if fitted is not None:
                     return fitted
 

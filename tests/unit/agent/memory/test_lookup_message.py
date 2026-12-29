@@ -212,3 +212,35 @@ async def test_revision_order_and_thread_root_lookup_keep_other_room_separate(sq
     assert "周四" in event["content"]
     rows = await sqlite.fetch_live_conversation(scope_type="group", scope_id=original.scope_id, limit=10)
     assert len(rows) == 5 and "周三" in rows[0]["content"]
+
+
+async def test_read_by_row_uses_returned_address_and_same_visibility_as_page(sqlite: SqliteBackend) -> None:
+    from agent.messages import build_entity_scope, build_session_scope_id
+
+    target = build_entity_scope("user", "webui", "member", "thread:1")
+    sid = build_session_scope_id("webui", "member", "thread:1")
+    visible = await sqlite.insert_conversation(scope_type="user", scope_id=sid, role="user", content="原话")
+    with patch("agent.session_memory.effective_mode", return_value="off"):
+        excluded = await sqlite.insert_conversation(scope_type="user", scope_id=sid, role="user", content="不可跨域")
+    await sqlite.sessions.reserve(target, "withdraw", "payload")
+    cancelled = await sqlite.insert_conversation(
+        scope_type="user", scope_id=sid, role="user", content="已撤销", adapter_key="webui", message_id="withdraw",
+    )
+    assert (await sqlite.sessions.cancel_queued(target, "withdraw"))["status"] == "cancelled"
+    assert visible and excluded and cancelled
+    read = memory_tools.get_conversation
+    with patch.object(memory_tools, "_get_sqlite", return_value=sqlite), patch.object(
+        memory_tools, "current_scope", return_value="_global",
+    ):
+        page = json.loads(await read(scope_id=target))
+        assert [r["id"] for r in page["messages"]] == [visible]
+        by_id = json.loads(await read(page["scope_type"], page["scope_id"], row_id=visible))
+        assert by_id == page == json.loads(await read(scope_id=page["scope"], row_id=visible))
+        assert json.loads(await read("group", target, row_id=visible))["cause"] == "param"
+        assert json.loads(await read(row_id=visible))["cause"] == "param"
+        assert not json.loads(await read("user", "webui:member#thread:2", row_id=visible))["messages"]
+        for hidden in (excluded, cancelled):
+            assert not json.loads(await read(scope_id=target, row_id=hidden))["messages"]
+            assert "error" in json.loads(await read(scope_id=target, before_id=hidden))
+        assert "error" in json.loads(await read(scope_id=target, row_id=visible, before_id=visible))
+        assert "error" in json.loads(await read(scope_id=target, offset=1))

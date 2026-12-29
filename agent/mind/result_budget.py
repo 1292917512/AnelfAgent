@@ -7,7 +7,7 @@
 小窗口模型自动收紧预算，防止大结果撑爆上下文；
 关键工具（pinned）的结果不截断，避免丢失核心交互信息。
 
-模型可见：批量工具说明只展示完整定义，超预算的名称列入 omitted_methods。
+模型可见：批量工具说明只展示完整定义，超预算的名称列入 omitted_methods。历史优先展示最近的完整消息和续读位置。
 Token 影响：沿用单条和整轮预算，不重复返回部分参数。
 缓存影响：仅调整当前工具回执，不改变已有工具定义和历史消息。
 """
@@ -95,3 +95,74 @@ def fit_method_details(output: str, limit: int) -> str | None:
             omitted.remove(item["name"])
             remaining -= cost
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _compact(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def fit_conversation_page(output: str, limit: int) -> str | None:
+    """从末尾选择连续的整行，时间顺序和向前翻页游标始终对应实际可见的第一页。"""
+    page = parse_tool_result_json(output)
+    if not isinstance(page, dict) or not isinstance(rows := page.get("messages"), list) or not rows:
+        return None
+    if not all(isinstance(row, dict) and isinstance(row.get("id"), int)
+               and isinstance(row.get("content"), str) for row in rows):
+        return None
+
+    page["messages"] = []
+    cursor = page.pop("next_before_id", None)
+    used = 0
+    start = len(rows)
+    # 只累计新增行与分隔符的编码长度。超长正文无需反复序列化。
+    for index in range(len(rows) - 1, -1, -1):
+        row = rows[index]
+        if len(row["content"]) + used > limit:
+            break
+        used += len(_compact(row)) + int(index < len(rows) - 1)
+        header = _page_header(page, len(rows) - index, row["id"] if index else cursor)
+        if len(_compact(header)) + used > limit:
+            break
+        start = index
+    if start < len(rows):
+        header = _page_header(page, len(rows) - start, rows[start]["id"] if start else cursor)
+        return _compact({**header, "messages": rows[start:]})
+
+    # 最新一条本身超过额度时，先去掉可选工作预览，再为正文提供字符续读。
+    row = dict(rows[-1])
+    row.pop("work_receipt", None)
+    content = row.pop("content")
+    header = _page_header(page, 1, row["id"] if len(rows) > 1 else cursor)
+    header["messages"] = [row]
+    offset = int(page.get("offset", 0))
+
+    def preview(length: int) -> str:
+        row["content"] = content[:length]
+        if length < len(content):
+            return _compact({**header, "next_offset": offset + length})
+        return _compact(header)
+
+    high = min(len(content), max(0, limit))
+    full = preview(high)
+    if len(full) <= limit:
+        return full
+    low = 0
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(preview(mid)) <= limit:
+            low = mid
+        else:
+            high = mid - 1
+    if low:
+        return preview(low)
+    return _compact({"_truncated": True, "row_id": row["id"], "hint": "本轮可用空间不足，请在下一轮按原范围回读。"})
+
+
+def _page_header(page: dict, count: int, before: int | None) -> dict:
+    return {**page, "count": count, **({"next_before_id": before} if before else {})}
+
+
+RESULT_FITTERS = {
+    "get_conversation": fit_conversation_page,
+    "list_entity_methods": fit_method_details,
+}

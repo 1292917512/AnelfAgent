@@ -239,7 +239,7 @@ async def test_dense_event_window_keeps_early_hits_and_protected_slots(library):
 
 async def test_active_note_reads_hydrate_only_shown_and_current_links(library, monkeypatch):
     from agent.memory import notes
-    from agent.memory.conversation_tools import _read_scope_id
+    from agent.memory.conversation_tools import _resolve_lookup_scope
     from agent.memory.tools import MemoryToolDeps, memory_tools_port
 
     store, _, root = library
@@ -259,7 +259,7 @@ async def test_active_note_reads_hydrate_only_shown_and_current_links(library, m
     (root / "links.md").write_text(body + "修改", encoding="utf-8")
     updated = json.loads(await notes._tool_read_memory_file(ref.parts[0]))
     assert "linked_sources" not in updated and "修改" in updated["content"]
-    assert _read_scope_id("user", "user_qq:x#handoff") == _read_scope_id("user", "qq:x#handoff")
+    assert _resolve_lookup_scope("user", "user_qq:x#handoff") == _resolve_lookup_scope("user", "qq:x#handoff")
 
 
 async def test_native_tags_skills_and_web_share_sources(library, monkeypatch):
