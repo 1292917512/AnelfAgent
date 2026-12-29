@@ -174,6 +174,8 @@ class SearchEngine:
                                limit: int) -> list[MemorySearchResult]:
         """按发生日索引限量取原件，用本轮已有的向量在窗口内部比较。"""
         db = await self._conn.get_db()
+        if query_vec and not self._conn.vectors.accepts(query_vec):
+            query_vec = None
         columns = MEM_COLUMNS if query_vec else MEM_COLUMNS_NO_EMB
         cursor = await db.execute(f"""SELECT {columns}, {ACTIVITY_DAY_SQL} AS event_day
             FROM memories WHERE importance>0 AND ({ACTIVITY_DAY_SQL}) BETWEEN ? AND ?
@@ -182,8 +184,10 @@ class SearchEngine:
             AND json_extract(metadata_json,'$.merged_into') IS NULL
             ORDER BY event_day DESC,id DESC LIMIT ?""", (start.isoformat(), end.isoformat(), limit))
         rows = list(await cursor.fetchall())
-        scores = dict(rank_embedding_blobs(query_vec, [r["embedding_blob"] for r in rows],
-                                           limit=limit, min_score=0.0)) if query_vec else {}
+        scores: dict[int, float] = {}
+        if query_vec and self._conn.vectors.accepts(query_vec):
+            scores = dict(rank_embedding_blobs(query_vec, [r["embedding_blob"] for r in rows],
+                                               limit=limit, min_score=0.0))
         return [MemorySearchResult.from_entry(row_to_entry(row, with_embedding=False), scores.get(i, 0.0))
                 for i, row in enumerate(rows)]
 
@@ -375,11 +379,15 @@ class SearchEngine:
         """向量搜索：标签预过滤后的精确 KNN，不可用时分批精确扫描。"""
         if limit <= 0 or not query_vec:
             return []
+        await self._conn.get_db()
+        if not self._conn.vectors.accepts(query_vec):
+            return []
         if self._conn.vec_available and self._conn.vec_dims == len(query_vec):
             try:
-                return await self._search_vector_vec(
+                indexed = await self._search_vector_vec(
                     query_vec, limit, min_score, tag_query=tag_query, with_embedding=with_embedding,
                 )
+                return indexed if self._conn.vectors.accepts(query_vec) else []
             except Exception as exc:
                 log(f"vec 检索失败，降级全表扫描: {exc}", "WARNING")
 
@@ -403,6 +411,8 @@ class SearchEngine:
             if len(rows) < batch_size:
                 break
 
+        if not self._conn.vectors.accepts(query_vec):
+            return []
         return [(row_to_entry(row, with_embedding=with_embedding), score) for row, score in merged]
 
     async def _fetch_vector_batch(
@@ -688,9 +698,9 @@ class SearchEngine:
                 chunk_fts_coro,
             )
             preloaded = memory_text, pending
-            query_vec = await query_vec(chain(
-                (entry.content for entry, _ in memory_text), (chunk["snippet"] for chunk in chunk_fts_results),
-            ))
+            contents = chain((entry.content for entry, _ in memory_text),
+                             (chunk["snippet"] for chunk in chunk_fts_results))
+            query_vec = await query_vec(contents) if self._conn.vectors.usable else None
 
         mem_coro = self.search_hybrid(
             query=lexical,
@@ -820,8 +830,8 @@ class SearchEngine:
             return []
         scored: Dict[int, Dict[str, Any]] = {}
 
-        if query_vec:
-            db = await self._conn.get_db()
+        db = await self._conn.get_db()
+        if query_vec and self._conn.vectors.accepts(query_vec):
             last_id = 0
             while True:
                 cursor = await db.execute(
@@ -846,7 +856,10 @@ class SearchEngine:
                 if len(rows) < 500:
                     break
 
-        for item in await self._match_archived_keywords(query, limit * 4):
+        keywords = await self._match_archived_keywords(query, limit * 4)
+        if query_vec and not self._conn.vectors.accepts(query_vec):
+            scored.clear()
+        for item in keywords:
             if item["score"] > scored.get(item["id"], {}).get("score", -1.0):
                 scored[item["id"]] = item
 

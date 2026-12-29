@@ -144,6 +144,7 @@ class SkillMatcher:
             await self.index.ensure_vectors(skills, budget=0)
             if any(v is not None for v in lane_vecs) else {}
         )
+        lane_vecs = [v if v is not None and self.index.accepts_query(v) else None for v in lane_vecs]
         if any(vectors.get(skill.name) is None for skill in skills):
             from agent.memory.embedding import wake_embedding_worker
 

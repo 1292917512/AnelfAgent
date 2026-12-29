@@ -105,6 +105,13 @@
   "pendingVectors": "Pending Vectors",
   "pendingVectorsCount": "{{count}} (auto-syncing in background)",
   "pendingVectorsSynced": "All synced",
+  "vectorIndex": {
+    "memory": "Memory and files",
+    "conversations": "Conversation history",
+    "paused": "Rebuild needed",
+    "unverified": "The vector model for {{index}} could not be verified. Existing data is preserved and keyword search is available. Rebuild vectors to enable semantic search with the current model.",
+    "incompatible": "Vectors for {{index}} are incompatible with the current model. Vector reads and writes are paused for this index. Keyword search remains available. Switch back to the original model or rebuild vectors."
+  },
   "embeddingText": "Text Vectors",
   "embeddingVision": "Vision Vectors",
   "rebuildVectors": "Rebuild Vectors",

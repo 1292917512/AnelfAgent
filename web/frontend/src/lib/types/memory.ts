@@ -9,6 +9,13 @@ export interface MemoryIndexSyncResult {
   chunks: number;
 }
 
+export interface EmbeddingIndexStatus {
+  state: "empty" | "ready" | "unverified" | "incompatible" | "unavailable";
+  rebuild_required: boolean;
+  indexed_dims: number | null;
+  current_dims: number | null;
+}
+
 export interface MemoryHealth {
   total_memories: number;
   type_counts: Record<string, number>;
@@ -20,6 +27,7 @@ export interface MemoryHealth {
   embedding_available: boolean;
   fts_available: boolean;
   embedding_pending?: { total: number };
+  embedding_indexes?: Partial<Record<"memory" | "conversations", EmbeddingIndexStatus>>;
   embedding_domains?: Partial<Record<"text" | "vision", { model: string; available: boolean; dims: number | null }>>;
   cognee?: Pick<CogneeStatus, "availability" | "sync">;
 }

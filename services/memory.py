@@ -810,11 +810,12 @@ class MemoryService:
             from core.config import get_config_int
             conv_days = get_config_int("conv_embed_backfill_days", 30)
             pending["conversations"] = await rt.data_center.sqlite.count_pending_conversation_embeddings(conv_days)
+            health["embedding_indexes"]["conversations"] = await rt.data_center.sqlite.conversation_embedding_status()
         except Exception as exc:
             log(f"对话向量待回填统计失败: {exc}", "DEBUG")
-            pending["conversations"] = 0
-        pending["total"] = sum(pending.values())
-        health["embedding_pending"] = pending
+        else:
+            pending["total"] = sum(pending.values())
+            health["embedding_pending"] = pending
         health["cognee"] = await self.get_cognee_status()
         return health
 

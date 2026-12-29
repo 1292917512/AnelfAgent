@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 from aiolimiter import AsyncLimiter
 
+from agent.vector_space import QueryVector, VectorSpace
 from core.config import get_config_float, get_config_int, register_configs_safe
 from core.log import log
 
@@ -159,6 +160,7 @@ class _EmbeddingSpace:
     """单次模型配置对应的向量空间。对象被替换时，在途任务仍持有原空间。"""
 
     revision: str
+    identity: VectorSpace | None = None
     dimensions: int | None = None
     _cache: dict[str, tuple[list[float], float]] = field(default_factory=dict)
     pending: dict[str, _Query] = field(default_factory=dict)
@@ -237,6 +239,34 @@ class Embedder:
         return self._available
 
     @property
+    def configured_space(self) -> VectorSpace | None:
+        """只使用实际嵌入路由的稳定标识。临时配置修订只负责内存在途请求。"""
+        client = self._resolve_client()
+        if client is None:
+            return None
+        space = self._space
+        if space.identity is None:
+            from agent.llm.providers.embedding import embedding_space
+
+            config = getattr(client, "config", None)
+            if config is None or not getattr(config, "model", ""):
+                name = getattr(client, "name", "") or getattr(config, "name", "")
+                if not name:
+                    return None
+                space.identity = VectorSpace.from_model("local", str(name), "", self._purpose)
+            else:
+                space.identity = embedding_space(config)
+        return space.identity
+
+    @property
+    def vector_space(self) -> VectorSpace | None:
+        """已获取向量时以实际维度为准，不改写原始配置。"""
+        identity = self.configured_space
+        if identity is None or not self._space.dimensions:
+            return identity
+        return VectorSpace(identity.key, self._space.dimensions)
+
+    @property
     def dimensions(self) -> Optional[int]:
         self._resolve_client()
         return self._space.dimensions
@@ -245,7 +275,7 @@ class Embedder:
     def client_name(self) -> str:
         """当前域实际使用的 embedding 模型名（无可用客户端返回空串）。"""
         client = self._get_client()
-        return str(getattr(client.config, "name", "") or "") if client else ""
+        return str(getattr(getattr(client, "config", None), "name", "") or getattr(client, "name", "") or "")
 
     @property
     def max_batch_size(self) -> int:
@@ -296,10 +326,11 @@ class Embedder:
         return await self._query(key, [text] if text else [], image=image)
 
     async def _query(self, key: str, texts: list[str], *, image: str = "") -> list[float] | None:
+        identity = self.vector_space
         space = self._space
         cached = space.get(key)
         if cached is not None:
-            return cached
+            return QueryVector(cached, identity) if identity else cached
         request = space.pending.get(key)
         if request is None or request.task.done():
             task = asyncio.create_task(self._request(space, key, texts, image), name="embedding.query")
@@ -307,7 +338,9 @@ class Embedder:
         request.readers += 1
         try:
             vector = await read_shared_vector(request.task)
-            return vector.copy() if vector is not None else None
+            if vector is None:
+                return None
+            return QueryVector(vector, identity) if identity else vector.copy()
         finally:
             request.readers -= 1
             if not request.readers:

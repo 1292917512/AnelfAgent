@@ -21,7 +21,7 @@ from core.text_tokens import get_encoding as _get_encoder
 from .doc_extract import extract_document_text
 from .embedding import Embedder
 from .memory_store import MemoryStore
-from .memory_utils import file_index_hash, hash_text, is_indexable_file, list_indexable_files, pack_embedding
+from .memory_utils import file_index_hash, hash_text, is_indexable_file, list_indexable_files
 from .note_references import note_citations
 from .topic_conclusions import topic_path
 
@@ -196,19 +196,11 @@ async def index_single_file(
 
         chunk_dicts: list[Dict[str, Any]] = []
         now_ns = int(time.time() * 1e9)
-        cached_embeddings = await store.get_cached_embeddings([ch["hash"] for ch in chunks])
 
         for ch in chunks:
             chunk_id = f"{rel_path}:{ch['start_line']}-{ch['end_line']}"
             if "column" in ch:
                 chunk_id += f"@{ch['column']}"
-            embedding_blob: Optional[bytes] = None
-
-            # 只命中缓存即落库；未命中的留 NULL，由后台 EmbeddingWorker 批量补全
-            cached = cached_embeddings.get(ch["hash"])
-            if cached:
-                embedding_blob = pack_embedding(cached)
-
             chunk_dicts.append({
                 "id": chunk_id,
                 "path": rel_path,
@@ -217,7 +209,6 @@ async def index_single_file(
                 "hash": ch["hash"],
                 "text": ch["text"],
                 "line_hash": ch.get("line_hash"),
-                "embedding": embedding_blob,
                 "updated_ns": now_ns,
             })
 

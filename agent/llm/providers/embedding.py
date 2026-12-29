@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from agent.vector_space import VectorSpace
+
 if TYPE_CHECKING:
     import httpx
 
@@ -39,6 +41,20 @@ def embedding_route(config: LLMClientConfig) -> EmbeddingRoute:
         compatible = "https://dashscope.aliyuncs.com/compatible-mode/v1" if official else url
         return EmbeddingRoute(compatible, _dashscope_request)
     return EmbeddingRoute(url)
+
+
+def embedding_space(config: LLMClientConfig) -> VectorSpace:
+    """用协议实际消费的模型标识与端点判定向量兼容性。"""
+    from .catalog import CATALOG
+
+    if embedding_route(config).native:
+        mode = "multimodal" if config.supports_vision else "native"
+        model, endpoint = config.model, config.base_url
+    else:
+        mode = "sdk"
+        model = config.litellm_embed_model
+        endpoint = CATALOG[config.api_type].embedding.api_base(config.base_url)
+    return VectorSpace.from_model(config.api_type, model, endpoint, mode, config.embedding_dims)
 
 
 async def _dashscope_request(

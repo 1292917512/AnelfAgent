@@ -52,8 +52,10 @@ def create_bootstrap() -> FlowMachine:
     @machine.node(skip_on_error=False, depends_on=[])
     async def init_storage():
         from agent.llm.scope_usage import ScopeUsageStats
+        from agent.memory.embedding import get_embedder
         from agent.runtime.volumes import ensure_volume_modules
         from agent.storage.data_center import create_data_center
+        from agent.storage.sqlite_backend import SqliteBackend
         from agent.storage.volume_restore import consume_pending_restores
         from core.lifecycle import Lifecycle
 
@@ -64,7 +66,7 @@ def create_bootstrap() -> FlowMachine:
         if failed:
             raise RuntimeError(f"存储卷恢复失败，拒绝打开可能未完成交换的数据: {', '.join(failed)}")
 
-        data_center = create_data_center()
+        data_center = create_data_center(SqliteBackend(embedder=get_embedder("text")))
         Lifecycle.register("data_center", data_center, cleanup=data_center.sqlite.close, critical_cleanup=True)
         usage = ScopeUsageStats(data_center.sqlite.upsert_scope_usage)
         Lifecycle.register("scope_usage", usage, on_tick=usage.flush, cleanup=usage.flush)
@@ -181,9 +183,9 @@ def create_bootstrap() -> FlowMachine:
         from agent.memory.memory_sync import sync_files
         from core.lifecycle import Lifecycle
 
-        store = MemoryStore()
-        db_path = store._db_path
         embedder = get_embedder("text")
+        store = MemoryStore(embedder=embedder)
+        db_path = store._db_path
 
         await store._get_db()
         Lifecycle.register("memory_store", store, cleanup=store.close, critical_cleanup=True)

@@ -15,6 +15,7 @@ from typing import Any, AsyncIterator, Optional, Sequence
 
 import aiosqlite
 
+from agent.vector_space import VectorIndex, VectorSource
 from core.log import log
 
 from ._shared import ACTIVITY_DAY_SQL, CONTENT_KEY_SQL
@@ -38,7 +39,8 @@ async def fetch_count(db: aiosqlite.Connection, sql: str, params: Sequence[Any] 
 class MemoryConnectionManager:
     """SQLite 单连接管理器：连接/健康检查/建表/vec 索引/FTS 触发器。"""
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, *, embedder: VectorSource | None = None) -> None:
+        self.vectors = VectorIndex(embedder)
         self.db_path = db_path
         self.db: Optional[aiosqlite.Connection] = None
         self.connect_lock = asyncio.Lock()
@@ -107,10 +109,12 @@ class MemoryConnectionManager:
         注意：不可嵌套使用（写锁不可重入）。
         """
         async with self.write_lock:
+            before = self.vectors.stored, self.vec_dims
             try:
                 yield
                 await db.commit()
             except BaseException:
+                self.vectors.stored, self.vec_dims = before
                 try:
                     await db.rollback()
                 except Exception as rb_exc:
@@ -588,6 +592,12 @@ class MemoryConnectionManager:
 
         await self._ensure_column(db, "memory_audit", "data_json", "TEXT NOT NULL DEFAULT '{}'")
         await self._init_tag_revision(db)
+        await self.vectors.load(db, """
+            SELECT 1 WHERE EXISTS(SELECT 1 FROM memories WHERE embedding_blob IS NOT NULL)
+                OR EXISTS(SELECT 1 FROM memories_archive WHERE embedding_blob IS NOT NULL)
+                OR EXISTS(SELECT 1 FROM chunks WHERE embedding IS NOT NULL)
+                OR EXISTS(SELECT 1 FROM embedding_cache)
+        """)
         await self._init_vec_index(db)
 
         await db.commit()

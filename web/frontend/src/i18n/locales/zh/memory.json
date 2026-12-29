@@ -105,6 +105,13 @@
   "pendingVectors": "待向量化",
   "pendingVectorsCount": "{{count}} 条（后台自动同步中）",
   "pendingVectorsSynced": "已全部同步",
+  "vectorIndex": {
+    "memory": "记忆与文件",
+    "conversations": "对话历史",
+    "paused": "需重建",
+    "unverified": "{{index}}的向量来源无法确认。已保留旧数据并继续关键词检索。如需启用当前模型的语义检索，请重建向量。",
+    "incompatible": "{{index}}的向量与当前模型不兼容。已暂停该索引的向量读写，关键词检索仍可用。可切回原模型或确认后重建。"
+  },
   "embeddingText": "文本向量",
   "embeddingVision": "视觉向量",
   "rebuildVectors": "重建向量",

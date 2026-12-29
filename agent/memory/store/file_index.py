@@ -186,14 +186,19 @@ class FileIndexStore:
         self, db: aiosqlite.Connection, chunks: list[Dict[str, Any]], tokenized: list[str],
     ) -> None:
         """在调用方事务内写入分块及启用的检索索引。"""
+        # 缓存读取与分块替换同在写事务内，避免重建期间带回旧快照，也省去向量的解包和再打包。
+        cached = await self._cached_blobs(db, [ch["hash"] for ch in chunks if "embedding" not in ch])
         for ch, fts_text in zip(chunks, tokenized, strict=True):
+            blob = ch.get("embedding", cached.get(ch["hash"]))
+            if ch.get("embedding"):
+                await self._conn.vectors.check_input(db, unpack_embedding(ch["embedding"]))
             await db.execute(
                 "INSERT OR REPLACE INTO chunks(id, path, start_line, end_line, hash, text, embedding, updated_ns, line_hash) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",
                 (ch["id"], ch["path"], ch["start_line"], ch["end_line"],
-                 ch["hash"], ch["text"], ch.get("embedding"), ch["updated_ns"], ch.get("line_hash")),
+                 ch["hash"], ch["text"], blob, ch["updated_ns"], ch.get("line_hash")),
             )
-            await self._conn.vec_upsert_chunk(db, ch["id"], ch.get("embedding"))
+            await self._conn.vec_upsert_chunk(db, ch["id"], blob)
             if self._conn.chunks_fts_available:
                 await db.execute("DELETE FROM chunks_fts WHERE id=?", (ch["id"],))
                 await db.execute(
@@ -224,10 +229,14 @@ class FileIndexStore:
         exclude_note_dirs: tuple[str, ...] = (),
     ) -> list[Dict[str, Any]]:
         """在 chunks 表中执行向量搜索：优先 sqlite-vec 索引，降级分批全表扫描。"""
-        if self._conn.vec_available and self._conn.vec_dims is not None:
+        await self._conn.get_db()
+        if not query_vec or not self._conn.vectors.accepts(query_vec):
+            return []
+        if self._conn.vec_available and self._conn.vec_dims == len(query_vec):
             try:
                 results = await self._search_chunks_vector_vec(query_vec, limit, min_score, exclude_note_dirs)
-                return await asyncio.to_thread(_passages, results, query, self._notes_root)
+                hits = await asyncio.to_thread(_passages, results, query, self._notes_root)
+                return hits if self._conn.vectors.accepts(query_vec) else []
             except Exception as exc:
                 log(f"chunks vec 检索失败，降级全表扫描: {exc}", "WARNING")
 
@@ -251,7 +260,8 @@ class FileIndexStore:
                 merged = merged[:limit]
 
         merged.sort(key=lambda x: x["score"], reverse=True)
-        return await asyncio.to_thread(_passages, merged[:limit], query, self._notes_root)
+        hits = await asyncio.to_thread(_passages, merged[:limit], query, self._notes_root)
+        return hits if self._conn.vectors.accepts(query_vec) else []
 
     async def _fetch_chunks_vector_batch(
         self, last_id: str, batch_size: int, exclude_note_dirs: tuple[str, ...],
@@ -398,26 +408,33 @@ class FileIndexStore:
 
     async def get_cached_embeddings(self, text_hashes: list[str]) -> dict[str, list[float]]:
         """按去重后的内容哈希分批读取缓存，限制 SQLite 绑定参数数量。"""
-        hashes = list(dict.fromkeys(text_hashes))
-        if not hashes:
+        if not text_hashes:
             return {}
         db = await self._conn.get_db()
-        found: dict[str, list[float]] = {}
+        async with self._conn.write_lock:
+            cached = await self._cached_blobs(db, text_hashes)
+        return {key: unpack_embedding(blob) for key, blob in cached.items()}
+
+    async def _cached_blobs(self, db: aiosqlite.Connection, text_hashes: list[str]) -> dict[str, bytes]:
+        if not text_hashes or not self._conn.vectors.usable:
+            return {}
+        hashes = list(dict.fromkeys(text_hashes))
+        found: dict[str, bytes] = {}
         for start in range(0, len(hashes), 500):
             batch = hashes[start:start + 500]
             placeholders = ",".join("?" for _ in batch)
             cursor = await db.execute(
                 f"SELECT hash, embedding FROM embedding_cache WHERE hash IN ({placeholders})", batch,
             )
-            found.update({row["hash"]: unpack_embedding(row["embedding"])
-                          for row in await cursor.fetchall() if row["embedding"]})
-        return found
+            found.update({row["hash"]: row["embedding"] for row in await cursor.fetchall() if row["embedding"]})
+        return found if self._conn.vectors.usable else {}
 
     async def put_cached_embedding(self, text_hash: str, vec: list[float]) -> None:
         db = await self._conn.get_db()
         blob = pack_embedding(vec)
         now_ns = int(time.time() * 1e9)
         async with self._conn.tx(db):
+            await self._conn.vectors.check_input(db, vec)
             await db.execute(
                 "INSERT OR REPLACE INTO embedding_cache(hash, embedding, dims, updated_ns) VALUES(?,?,?,?)",
                 (text_hash, blob, len(vec), now_ns),

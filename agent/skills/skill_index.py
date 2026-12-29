@@ -32,6 +32,7 @@ from agent.memory.memory_utils import (
     unpack_embedding,
 )
 from agent.skills.skill_store import Skill, SkillState, SkillStore
+from agent.vector_space import QueryVector, VectorSpace
 from core.log import log
 
 # 技能向量缓存至少容纳当前目录，避免后台回填与淘汰互相触发重算。
@@ -285,11 +286,22 @@ class SkillIndex:
         """技能的向量表征文本（与检索/查重共用同一配方，保证可比性）。"""
         return f"{skill.name} {skill.description} {' '.join(skill.trigger_patterns)}"
 
-    def _model_key(self) -> str:
-        """当前 embedding 模型标识（LLMManager 查询，低频入口调用）。"""
-        if self._embedder is None:
-            return ""
+    def _model_label(self) -> str:
         return str(getattr(self._embedder, "client_name", "") or "")
+
+    def _model_key(self) -> str:
+        """派生缓存按实际路由和配置维度分区，显示名变动无需重嵌。"""
+        space = getattr(self._embedder, "configured_space", None)
+        if isinstance(space, VectorSpace):
+            return f"{space.key}:{space.dims}"
+        return self._model_label()
+
+    def accepts_query(self, vector: list[float]) -> bool:
+        """共享的在途向量可能来自刷新前的配置，此时仍可使用关键词。"""
+        if not isinstance(vector, QueryVector):
+            return True
+        space = getattr(self._embedder, "vector_space", None)
+        return isinstance(space, VectorSpace) and vector.space.compatible(space)
 
     def _refresh_model(self) -> None:
         """检测 embedding 模型切换：切换只可能来自人为手动改配置——
@@ -312,7 +324,6 @@ class SkillIndex:
             return
         if model == self._current_model:
             return
-        previous = self._current_model
         self._current_model = model
         self._vec_cache.clear()
         self._cluster_cache = None
@@ -320,8 +331,7 @@ class SkillIndex:
         # DB 同步清空：旧模型向量不可复用（不同向量空间）
         self._delete_all_persisted()
         log(
-            f"Embedding 模型已手动切换（{previous or '无'} → {model or '无'}）："
-            f"技能向量已全部清空，安排全量重建",
+            f"Embedding 空间已变更，安排重建技能向量（模型 {self._model_label()}）",
             "WARNING", tag="技能",
         )
         # 有事件循环时立即异步重建，失败后由后台回填器接管。
@@ -363,7 +373,7 @@ class SkillIndex:
             "state": self._build_state,
             "embedded": embedded,
             "total": total,
-            "model": self._current_model or "",
+            "model": self._model_label(),
             "rebuilding": self.vector_rebuilding,
             "progress": dict(self._build_progress),
             "last_rebuild": {
@@ -510,6 +520,7 @@ class SkillIndex:
         self._refresh_model()
         self._ensure_db_loaded()
         budget = _cfg_int("skills_embed_budget", 16) if budget is None else budget
+        model = self._current_model
         result: Dict[str, Optional[List[float]]] = {}
         uncached: List[Skill] = []
         for skill in skills:
@@ -520,6 +531,8 @@ class SkillIndex:
                 uncached.append(skill)
         for skill in uncached[:max(0, budget)]:
             result[skill.name] = await self.skill_vector(skill)
+            if model != self._current_model or model != self._model_key():
+                return {s.name: None for s in skills}
         for skill in uncached[max(0, budget):]:
             result[skill.name] = None
         return result
@@ -616,12 +629,12 @@ class SkillIndex:
                 if not uncached:
                     log(
                         f"技能向量全量重建完成: 新嵌入 {total} 个，"
-                        f"覆盖 {len(skills)} 个（模型 {self._current_model}）",
+                        f"覆盖 {len(skills)} 个（模型 {self._model_label()}）",
                         tag="技能",
                     )
                     self._last_rebuild_at = time.time()
                     self._last_rebuild_count = total
-                    self._last_rebuild_model = self._current_model or ""
+                    self._last_rebuild_model = self._model_label()
                 else:
                     # 嵌入端点不可用时保留待重建状态。
                     self._rebuild_pending = True
@@ -670,6 +683,8 @@ class SkillIndex:
         pool = self._all_skills() if include_archived else self._live_skills()
         candidates = [s for s in pool if s.name != exclude]
         vectors = await self.ensure_vectors(candidates, budget=budget)
+        if not self.accepts_query(vec):
+            return []
         scored: List[Tuple[Skill, float]] = []
         for skill in candidates:
             skill_vec = vectors.get(skill.name)
@@ -694,6 +709,7 @@ class SkillIndex:
         覆盖变化后重算一次，心跳每拍调用不再重复支付。
         """
         threshold = threshold if threshold is not None else _cfg_float("skills_merge_similarity", 0.80)
+        self._refresh_model()
         cache_key = (threshold, *self._vector_fingerprint())
         if (
             self._cluster_cache

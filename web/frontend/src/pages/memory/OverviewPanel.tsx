@@ -52,8 +52,25 @@ export function OverviewPanel() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["memoryHealth"] }),
   });
 
-  const warnings = health?.warnings ?? [];
+  const indexes = health?.embedding_indexes;
+  const affected = (["memory", "conversations"] as const).filter((key) => indexes?.[key]?.rebuild_required);
+  const warnings = [...(health?.warnings ?? [])];
+  for (const key of affected) {
+    const reason = indexes?.[key]?.state === "unverified" ? "unverified" : "incompatible";
+    warnings.push(t(`vectorIndex.${reason}`, { index: t(`vectorIndex.${key}`) }));
+  }
   const pendingVectors = health?.embedding_pending?.total;
+  const vectorProgress = () => {
+    if (affected.length) return { value: t("vectorIndex.paused"), variant: "warn" } as const;
+    if (pendingVectors == null || (!pendingVectors && health?.embedding_available === false)) {
+      return { value: t("common:unavailable") } as const;
+    }
+    if (!pendingVectors) return { value: t("pendingVectorsSynced"), variant: "ok" } as const;
+    return {
+      value: t("pendingVectorsCount", { count: pendingVectors }),
+      variant: health?.embedding_available ? "default" : "warn",
+    } as const;
+  };
   const domains = health?.embedding_domains || {};
   const domainValue = (d?: { model?: string; dims?: number | null }) =>
     d?.model ? `${d.model}${d.dims ? ` (${t("dimsValue", { dims: d.dims })})` : ""}` : t("common:unavailable");
@@ -107,9 +124,7 @@ export function OverviewPanel() {
               variant={health.fts_available ? "ok" : "default"} />
             <StatCard compact label={t("fileIndex")} value={t("filesChunks", { files: health.files || 0, chunks: health.chunks || 0 })} />
             <StatCard compact label={t("cache")} value={t("cacheEntries", { count: health.embedding_cache || 0 })} />
-            <StatCard compact label={t("pendingVectors")}
-              value={pendingVectors == null ? t("common:unavailable") : pendingVectors > 0 ? t("pendingVectorsCount", { count: pendingVectors }) : t("pendingVectorsSynced")}
-              variant={pendingVectors == null ? "default" : pendingVectors > 0 ? (health.embedding_available ? "default" : "warn") : "ok"} />
+            <StatCard compact label={t("pendingVectors")} {...vectorProgress()} />
           </div>
         </Card>
       )}

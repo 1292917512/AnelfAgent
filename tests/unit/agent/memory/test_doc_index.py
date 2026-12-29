@@ -494,19 +494,21 @@ async def test_deleted_note_resync_preserves_recreation_and_removes_orphan(store
 async def test_slow_snapshot_cannot_replace_newer_same_size_note(store, memory_dir, monkeypatch) -> None:
     path, key = memory_dir / "note.md", "memory/note.md"
     path.write_text("original", encoding="utf-8")
-    paused, resume = asyncio.Event(), asyncio.Event()
-    lookup = store.get_cached_embeddings
+    from agent.memory import memory_sync
 
-    async def pause_first(hashes):
+    paused, resume = threading.Event(), threading.Event()
+    chunk_lines = memory_sync._chunk_lines
+
+    def pause_first(*args):
         if not paused.is_set():
             paused.set()
-            await resume.wait()
-        return await lookup(hashes)
+            assert resume.wait(5)
+        return chunk_lines(*args)
 
-    monkeypatch.setattr(store, "get_cached_embeddings", pause_first)
+    monkeypatch.setattr(memory_sync, "_chunk_lines", pause_first)
     first = asyncio.create_task(index_single_file(store, Embedder(), path, key))
     try:
-        await asyncio.wait_for(paused.wait(), 5)
+        assert await asyncio.to_thread(paused.wait, 5)
         from core.file_utils import atomic_write_text
         atomic_write_text(path, "modified")
         second = asyncio.create_task(index_single_file(store, Embedder(), path, key))

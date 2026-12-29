@@ -16,6 +16,7 @@ from agent.messages import build_entity_scope
 from agent.messages.media import MediaMessage
 from agent.messages.revision import MessageRevision
 from agent.storage.session_state import SessionState, accept_message, init_session_state
+from agent.vector_space import VectorIndex, VectorSource
 from core.log import log
 from core.sqlite_utils import escape_like
 from core.tags import etag_all, get_time_tag, tag_label
@@ -136,7 +137,7 @@ _register_volume()
 class SqliteBackend:
     """SQLite 后端（异步，持久连接）。"""
 
-    def __init__(self, db_path: Optional[str] = None) -> None:
+    def __init__(self, db_path: Optional[str] = None, *, embedder: VectorSource | None = None) -> None:
         from core.storage_volume import get_volume_registry
 
         self.db_path = db_path or get_volume_registry().resolve_path("agent")
@@ -154,6 +155,7 @@ class SqliteBackend:
         self._conversation_windows: OrderedDict[tuple[str, str], _ConversationWindow] = OrderedDict()
         self._conversation_generation = 0
         self._last_health_check = 0.0
+        self._vectors = VectorIndex(embedder)
         self._search = ConversationSearch(self._get_db)
         self.sessions = SessionState(self._get_db, self._write_tx, self.invalidate_conversation_windows)
         self.profiles = ProfileStore(self._get_db, self._write_tx)
@@ -442,6 +444,7 @@ class SqliteBackend:
                 "CREATE INDEX IF NOT EXISTS idx_conversation_folds_scope "
                 "ON conversation_folds(scope_type, scope_id, active);"
             )
+            await self._vectors.load(db, "SELECT 1 FROM conversation_messages WHERE embedding_blob IS NOT NULL LIMIT 1")
             await db.commit()
             self._initialized = True
 
@@ -469,9 +472,11 @@ class SqliteBackend:
         """
         db = await self._get_db()
         async with self._write_lock:
+            before = self._vectors.stored
             try:
                 yield db
             except BaseException:
+                self._vectors.stored = before
                 self.invalidate_conversation_windows()
                 await db.rollback()
                 raise
@@ -1796,9 +1801,14 @@ class SqliteBackend:
             row, = await db.execute_fetchall(f"SELECT COUNT(*) FROM conversation_messages AS m WHERE {where}", params)
         return int(row[0])
 
+    async def conversation_embedding_status(self) -> dict[str, object]:
+        await self._get_db()
+        return self._vectors.status()
+
     async def clear_conversation_embeddings(self) -> int:
         """清空全部对话消息向量（切换 embedding 模型后由后台 worker 重建）。"""
         async with self._write_tx() as db:
+            await self._vectors.clear(db)
             cursor = await db.execute(
                 "UPDATE conversation_messages SET embedding_blob=NULL "
                 "WHERE embedding_blob IS NOT NULL"
@@ -1823,6 +1833,9 @@ class SqliteBackend:
         """
         db = await self._get_db()
 
+        batch = self._vectors.prepare(embedder)
+        if batch is None:
+            return 0
         where, params = conversation_maintenance.embedding_filter(max_age_days, scope_type, scope_id)
         async with self._write_lock:
             rows = list(await db.execute_fetchall(
@@ -1833,10 +1846,14 @@ class SqliteBackend:
             return 0
 
         vecs = await embedder.embed_text([row[1] for row in rows])
-        if len(vecs) != len(rows):
+        if len(vecs) != len(rows) or any(len(v) != len(vecs[0]) for v in vecs):
             return 0
         async with self._write_tx() as db:
+            if not self._vectors.writable(batch, len(vecs[0])):
+                return 0
             count = await conversation_maintenance.save_embeddings(db, [(r[0], r[1]) for r in rows], vecs)
+            if count:
+                await self._vectors.bind(db, batch, len(vecs[0]))
             await db.commit()
         return count
 
@@ -1854,10 +1871,14 @@ class SqliteBackend:
         exclude_ids: frozenset[int] = frozenset(),
     ) -> list[dict]:
         """按原窗口语义检索对话向量；评分与证据筛选由检索子模块负责。"""
-        return await self._search.search_vector(
+        await self._get_db()
+        if not self._vectors.accepts(query_vec):
+            return []
+        rows = await self._search.search_vector(
             scope_type, scope_id, query_vec, limit=limit, skip_recent=skip_recent,
             min_score=min_score, scan_limit=scan_limit, visible_only=visible_only, exclude_ids=exclude_ids,
         )
+        return rows if self._vectors.accepts(query_vec) else []
 
     async def search_conversation_keyword(
         self,

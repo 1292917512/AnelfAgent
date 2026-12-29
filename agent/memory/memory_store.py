@@ -22,6 +22,7 @@ from typing import Any, AsyncIterator, Dict, Optional
 
 import aiosqlite
 
+from agent.vector_space import VectorSource
 from core.entity import BaseEntity, EntityType
 from core.log import log
 
@@ -51,7 +52,8 @@ from .store._shared import (
     get_memory_config_value as _get_memory_config_value,
 )
 from .store.cognee_queue import ENTRY_KIND_MEMORY, CogneeSyncQueue
-from .store.connection import MemoryConnectionManager, fetch_count
+from .store.connection import MemoryConnectionManager
+from .store.embeddings import BatchEmbedder, EmbeddingStore
 from .store.file_index import FileIndexStore
 from .store.merge import MergeConflict, MergeReceipt, MergeRejected, select_merge
 from .store.projection_state import ProjectionStateStore
@@ -102,14 +104,16 @@ class MemoryStore(BaseEntity):
         "domains": ["memories", "file_index", "graph", "cognee_queue"],
     }
 
-    def __init__(self, db_path: Optional[str] = None, *, notes_root: Path | None = None) -> None:
+    def __init__(
+        self, db_path: Optional[str] = None, *, notes_root: Path | None = None, embedder: VectorSource | None = None,
+    ) -> None:
         from core.storage_volume import get_volume_registry
 
         from .graph import GraphStore
 
         self._db_path = db_path or get_volume_registry().resolve_path("memory")
         get_volume_registry().mark_active("memory", self._db_path)
-        self._conn = MemoryConnectionManager(self._db_path)
+        self._conn = MemoryConnectionManager(self._db_path, embedder=embedder)
         self._cognee = CogneeSyncQueue(self._conn)
         self._relax_after = 0
         # 独立数据库快照可离线检索；运行实例核对自己配置的便签原件。
@@ -119,6 +123,7 @@ class MemoryStore(BaseEntity):
         self.notes_root = notes_root.resolve() if notes_root is not None else None
         self.references = ReferenceIndex(self._conn)
         self._files = FileIndexStore(self._conn, self.notes_root)
+        self._embeddings = EmbeddingStore(self._conn)
         self._tool_errors = ToolErrorTracker(self._conn)
         self._search = SearchEngine(self._conn, self._files)
         self.graph = GraphStore(self._conn, self._cognee)
@@ -188,79 +193,13 @@ class MemoryStore(BaseEntity):
     # Embedding 回填
     # ------------------------------------------------------------------
 
-    async def backfill_embeddings(self, embedder: Any, batch_size: int = 32) -> int:
-        """批量回填仍缺向量且内容未变的记忆，忽略请求期间的改写或删除。"""
-        db = await self._get_db()
-        cursor = await db.execute(
-            "SELECT id, content FROM memories WHERE embedding_blob IS NULL LIMIT ?",
-            (batch_size,),
-        )
-        rows = list(await cursor.fetchall())
-        if not rows:
-            return 0
+    async def backfill_embeddings(self, embedder: BatchEmbedder, batch_size: int = 32) -> int:
+        """批量回填仍缺向量且内容未变的记忆。"""
+        return await self._embeddings.fill(embedder, batch_size, chunks=False)
 
-        vecs = await embedder.embed_text([row["content"] for row in rows])
-        if len(vecs) != len(rows):
-            return 0
-
-        count = 0
-        # 多步写（UPDATE + vec 投影）走 tx 模板：持写锁串行化，
-        # 任一异常整体回滚，避免与其他协程的写事务互相连坐
-        async with self._conn.tx(db):
-            for row, vec in zip(rows, vecs, strict=False):
-                if not vec:
-                    continue
-                blob = pack_embedding(vec)
-                updated = await db.execute(
-                    "UPDATE memories SET embedding_blob=? WHERE id=? AND content=? AND embedding_blob IS NULL",
-                    (blob, row["id"], row["content"]),
-                )
-                if not updated.rowcount:
-                    continue
-                await self._conn.vec_upsert_memory(db, int(row["id"]), blob)
-                count += 1
-        if count:
-            log(f"Embedding 批量回填: {count} 条记忆", "DEBUG", tag="思维")
-        return count
-
-    async def backfill_chunk_embeddings(self, embedder: Any, batch_size: int = 32) -> int:
-        """批量回填内容哈希仍匹配的分块，成功写入时同步向量索引与缓存。"""
-        db = await self._get_db()
-        cursor = await db.execute(
-            "SELECT id, hash, text FROM chunks WHERE embedding IS NULL LIMIT ?",
-            (batch_size,),
-        )
-        rows = list(await cursor.fetchall())
-        if not rows:
-            return 0
-
-        vecs = await embedder.embed_text([row["text"] for row in rows])
-        if len(vecs) != len(rows):
-            return 0
-
-        now_ns = int(time.time() * 1e9)
-        count = 0
-        # 多步写（UPDATE + vec 投影 + 缓存）走 tx 模板（同 backfill_embeddings）
-        async with self._conn.tx(db):
-            for row, vec in zip(rows, vecs, strict=False):
-                if not vec:
-                    continue
-                blob = pack_embedding(vec)
-                updated = await db.execute(
-                    "UPDATE chunks SET embedding=? WHERE id=? AND hash=? AND embedding IS NULL",
-                    (blob, row["id"], row["hash"]),
-                )
-                if not updated.rowcount:
-                    continue
-                await self._conn.vec_upsert_chunk(db, str(row["id"]), blob)
-                await db.execute(
-                    "INSERT OR REPLACE INTO embedding_cache(hash, embedding, dims, updated_ns) VALUES(?,?,?,?)",
-                    (row["hash"], blob, len(vec), now_ns),
-                )
-                count += 1
-        if count:
-            log(f"Embedding 批量回填: {count} 条 chunk", "DEBUG", tag="思维")
-        return count
+    async def backfill_chunk_embeddings(self, embedder: BatchEmbedder, batch_size: int = 32) -> int:
+        """批量回填仍匹配内容哈希的分块并同步缓存。"""
+        return await self._embeddings.fill(embedder, batch_size, chunks=True)
 
     # ------------------------------------------------------------------
     # CRUD
@@ -281,6 +220,8 @@ class MemoryStore(BaseEntity):
     async def _insert_entry(self, db: aiosqlite.Connection, entry: MemoryEntry, actor: str) -> int:
         """在调用方持有的事务中同时提交正文、索引、审计与投影。"""
         ts_ns = int(entry.timestamp * 1e9) if entry.timestamp else int(time.time() * 1e9)
+        if entry.embedding:
+            await self._conn.vectors.check_input(db, entry.embedding)
         blob = pack_embedding(entry.embedding) if entry.embedding else None
         tags_json = json.dumps(entry.tags, ensure_ascii=False)
         cursor = await db.execute(
@@ -459,6 +400,7 @@ class MemoryStore(BaseEntity):
             ]
             blob: Optional[bytes] = None
             if new_embedding is not None:
+                await self._conn.vectors.check_input(db, new_embedding)
                 blob = pack_embedding(new_embedding)
                 set_clause += ", embedding_blob=?"
                 params.append(blob)
@@ -1194,6 +1136,15 @@ class MemoryStore(BaseEntity):
         Returns: [(entry_a, entry_b, similarity)] 按相似度降序。
         """
         db = await self._get_db()
+        if not self._conn.vectors.usable:
+            return []
+        space = self._conn.vectors.stored
+        pairs = await self._similar_pairs(db, similarity_threshold, limit)
+        return pairs if space == self._conn.vectors.stored and self._conn.vectors.usable else []
+
+    async def _similar_pairs(
+        self, db: aiosqlite.Connection, similarity_threshold: float, limit: int,
+    ) -> list[tuple[MemoryEntry, MemoryEntry, float]]:
         if self._conn.vec_available and self._conn.vec_dims:
             # ANN 邻居法：每条向量查 k 近邻（O(n·k)），替代全配对 O(n²) 纯 Python 余弦
             return await self._find_similar_pairs_ann(db, similarity_threshold, limit)
@@ -1942,6 +1893,7 @@ class MemoryStore(BaseEntity):
             "max_per_type": max_per_type,
             "warnings": warnings,
             "has_warnings": len(warnings) > 0,
+            "embedding_indexes": {"memory": self._conn.vectors.status()},
             **index_status,
         }
 
@@ -2037,29 +1989,11 @@ class MemoryStore(BaseEntity):
 
     async def count_pending_embeddings(self) -> Dict[str, int]:
         """统计待后台 worker 回填向量的行数（memories / chunks）。"""
-        db = await self._get_db()
-        mem = await fetch_count(db, "SELECT COUNT(*) FROM memories WHERE embedding_blob IS NULL")
-        chunks = await fetch_count(db, "SELECT COUNT(*) FROM chunks WHERE embedding IS NULL")
-        return {"memories": mem, "chunks": chunks}
+        return await self._embeddings.pending()
 
     async def rebuild_embeddings(self) -> Dict[str, int]:
-        """失效活跃与归档记忆、文档分块及缓存中的全部向量，供显式重建。
-
-        后台 worker 只回填活跃记忆和分块；归档记忆恢复为活跃后再进入回填。
-        """
-        db = await self._get_db()
-        mem = await fetch_count(db, "SELECT COUNT(*) FROM memories WHERE embedding_blob IS NOT NULL")
-        archived = await fetch_count(db, "SELECT COUNT(*) FROM memories_archive WHERE embedding_blob IS NOT NULL")
-        chunks = await fetch_count(db, "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL")
-        async with self._tx(db):
-            await db.execute("UPDATE memories SET embedding_blob=NULL")
-            await db.execute("UPDATE memories_archive SET embedding_blob=NULL")
-            await db.execute("UPDATE chunks SET embedding=NULL")
-            await db.execute("DELETE FROM embedding_cache")
-            await db.execute("DROP TABLE IF EXISTS memories_vec")
-            await db.execute("DROP TABLE IF EXISTS chunks_vec")
-        self._vec_dims = None
-        return {"memories": mem, "archived": archived, "chunks": chunks}
+        """显式清空向量及空间绑定，保留原件和全文索引。"""
+        return await self._embeddings.clear()
 
     # ------------------------------------------------------------------
     # 工具错误追踪（委托 ToolErrorTracker）
