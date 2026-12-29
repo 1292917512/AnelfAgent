@@ -40,7 +40,8 @@ export function OverviewPanel() {
       if ("error" in data) throw new Error(data.error);
       return data;
     },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["indexStatus"] }),
+    onSuccess: () => Promise.all(["indexStatus", "memoryDocs", "memoryHealth"].map(key =>
+      queryClient.invalidateQueries({ queryKey: [key] }))),
   });
   const cleanCacheMutation = useMutation({ mutationFn: () => memoryApi.index.cleanCache(), onSuccess: () => queryClient.invalidateQueries({ queryKey: ["indexStatus"] }) });
   const retryCogneeMutation = useMutation({

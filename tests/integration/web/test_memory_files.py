@@ -42,9 +42,8 @@ def test_document_index_failure_is_reported_and_upload_removed(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     docs = tmp_path / "docs"
-    monkeypatch.setattr("services.memory._docs_dir", lambda: docs)
     monkeypatch.setattr("services.memory.require_runtime", lambda: SimpleNamespace(
-        memory_store=object(), embedder=None,
+        memory_store=SimpleNamespace(docs_root=docs), embedder=None,
     ))
     monkeypatch.setattr("agent.memory.memory_sync.index_single_file", AsyncMock(side_effect=RuntimeError("write failed")))
     response = client.post("/api/memory/documents/upload", files={"file": ("test.pdf", b"invalid", "application/pdf")})
@@ -58,9 +57,10 @@ def test_document_upload_enforces_limits_before_indexing(
 ) -> None:
     docs = tmp_path / "docs"
     index = AsyncMock(return_value=1)
-    monkeypatch.setattr("services.memory._docs_dir", lambda: docs)
     monkeypatch.setattr("services.memory._DOC_MAX_SIZE", 300_000)
-    monkeypatch.setattr("services.memory.require_runtime", lambda: SimpleNamespace(memory_store=object(), embedder=None))
+    monkeypatch.setattr("services.memory.require_runtime", lambda: SimpleNamespace(
+        memory_store=SimpleNamespace(docs_root=docs), embedder=None,
+    ))
     monkeypatch.setattr("agent.memory.memory_sync.index_single_file", index)
     url = "/api/memory/documents/upload"
     for data in (b"", b"x" * 300_001):
@@ -75,6 +75,48 @@ def test_document_upload_enforces_limits_before_indexing(
     assert result["size"] == len(data) and result["chunks"] == 1
     assert (docs / Path(result["path"]).name).read_bytes() == data
     index.assert_awaited_once()
+
+
+def test_document_lifecycle_uses_one_bound_directory(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.memory.memory_store import MemoryStore
+    from core.path import ConfigPaths
+
+    other = tmp_path / "unrelated"
+    monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", str(other))
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "bound.md").write_text("boundnotebook", encoding="utf-8")
+    store = MemoryStore(str(tmp_path / "library.sqlite"), notes_root=notes, uploads_root=tmp_path / "owned")
+    monkeypatch.setattr("services.memory.require_runtime", lambda: SimpleNamespace(memory_store=store, embedder=None))
+    assert client.portal is not None
+    docs = "/api/memory/documents"
+    try:
+        response = client.post(docs + "/upload", files={"file": ("sample.txt", b"blueharbor")})
+        result = response.json()
+        assert result["ok"] and result["chunks"] == 1
+        name = Path(result["path"]).name
+        file = tmp_path / "owned" / "docs" / name
+        assert file.is_file() and not other.exists()
+        assert client.get(docs + "/content", params={"name": name}).content == b"blueharbor"
+        assert client.portal.call(store.search_unified, "blueharbor")
+        file.write_bytes(b"\xff")
+        assert client.post("/api/memory/index/resync").json()["failed"] == 1
+        status = client.get("/api/memory/index/status").json()
+        assert status["stale_files"] == 1 and status["files"] == 2
+        assert client.portal.call(store.search_unified, "boundnotebook")[0].path == "memory/bound.md"
+        assert client.get(docs).json()[0]["stale"]
+        assert not client.portal.call(store.search_unified, "blueharbor")
+        file.write_bytes(b"jadecoil")
+        assert client.post("/api/memory/index/resync").json()["failed"] == 0
+        assert not client.get(docs).json()[0]["stale"]
+        assert client.portal.call(store.search_unified, "jadecoil")
+        assert client.delete(docs, params={"path": result["path"]}).json()["ok"]
+        assert not file.exists() and not other.exists() and not client.get(docs).json()
+        assert client.get(docs + "/content", params={"name": name}).status_code == 404
+    finally:
+        client.portal.call(store.close)
 
 
 def test_goal_terminal_cleanup_exposes_auditable_destination(

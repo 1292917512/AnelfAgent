@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -293,7 +295,7 @@ async def test_full_text_supplement_keeps_limits_and_directory_filters(store: Me
 
 
 @pytest.mark.parametrize("mode", ["fts", "like", "vec", "scan"])
-async def test_reference_dirs_filter_before_file_top_k(store, monkeypatch, mode):
+async def test_reference_dirs_and_failed_indexes_filter_before_file_top_k(store, monkeypatch, mode):
     hidden = "memory/资料_%/月报"
     siblings = ["memory/资料_%/月报表/note.md", "memory/资料_X/月报/note.md", "uploads/docs/note.md"]
     paths = [f"{hidden}/deep/{i}.md" for i in range(30)] + siblings
@@ -322,6 +324,124 @@ async def test_reference_dirs_filter_before_file_top_k(store, monkeypatch, mode)
     scoped = await search(query, limit=3, exclude_note_dirs=(hidden,))
     assert {hit["path"] for hit in scoped} == set(siblings)
     assert await search(query, limit=3) == full
+
+    # 失效文件与目录限制共用候选边界，两者都不能挤掉排在后面的有效证据。
+    await store.upsert_file(siblings[-1], "v1", 1, 1)
+    await store.mark_file_stale(siblings[-1])
+    selected = await search(query, limit=3, exclude_note_dirs=(hidden,))
+    assert {hit["path"] for hit in selected} == set(siblings[:-1])
+    for path in paths[:-len(siblings)]:
+        await store.upsert_file(path, "v1", 1, 1)
+        await store.mark_file_stale(path)
+    assert {hit["path"] for hit in await search(query, limit=2)} == set(siblings[:-1])
+
+
+async def test_live_document_checks_source_on_selection_and_delivery(tmp_path, uploads, memory_dir):
+    from agent.memory.note_navigation import recheck_note_hits
+
+    store = MemoryStore(str(tmp_path / "live-docs.sqlite"), uploads_root=uploads)
+    file = uploads / "docs" / "doc1.txt"
+    key = "uploads/docs/doc1.txt"
+    try:
+        file.write_text("blueharbor", encoding="utf-8")
+        assert await index_single_file(store, Embedder(), file, key) == 1
+        hits = await store.search_unified("blueharbor")
+        assert len(hits) == 1 and hits[0].path == key and hits[0].file_signature
+        assert "file_signature" not in hits[0].model_dump()
+        assert await recheck_note_hits(store, hits) == hits
+
+        replacement = file.with_suffix(".tmp")
+        replacement.write_text("greenriver", encoding="utf-8")
+        stamp = file.stat().st_mtime_ns
+        os.utime(replacement, ns=(stamp, stamp))
+        replacement.replace(file)
+        assert file.stat().st_size == len("blueharbor") and file.stat().st_mtime_ns == stamp
+        assert not await recheck_note_hits(store, hits)
+        assert not await store.search_unified("blueharbor")
+        assert (await sync_files(store, Embedder(), memory_dir))["synced"] == 2
+        assert (await store.search_unified("greenriver"))[0].path == key
+        file.unlink()
+        assert not await store.search_unified("greenriver")
+        assert (await sync_files(store, Embedder(), memory_dir))["removed"] == 1
+    finally:
+        await store.close()
+
+
+async def test_bad_source_pauses_index_and_restores_unchanged_chunks(store, uploads, monkeypatch):
+    from services.memory import MemoryService
+
+    file = uploads / "docs" / "doc1.txt"
+    key = "uploads/docs/doc1.txt"
+    original = b"blueharbor"
+    file.write_bytes(original)
+    stamp = file.stat().st_mtime_ns
+    await index_single_file(store, Embedder(), file, key)
+    db = await store._get_db()
+    sql = "SELECT id, hash, updated_ns, embedding FROM chunks ORDER BY id"
+    chunks = await db.execute_fetchall(sql)
+    monkeypatch.setattr("services.memory.require_runtime", lambda: SimpleNamespace(memory_store=store))
+
+    # 解析失败即使文件属性完全相同也生效。回填途中失效的结果不能再进入向量库。
+    async def invalidate(texts: list[str]) -> list[list[float]]:
+        assert texts == ["blueharbor"]
+        file.write_bytes(b"\xff" * len(original))
+        os.utime(file, ns=(stamp, stamp))
+        with pytest.raises(UnicodeDecodeError):
+            await index_single_file(store, Embedder(), file, key)
+        return [[1.0, 0.0]]
+
+    assert not await store.backfill_chunk_embeddings(SimpleNamespace(embed_text=invalidate))
+    assert (await store.count_pending_embeddings())["chunks"] == 0
+    assert (await store.get_index_status())["stale_files"] == 1
+    assert (await MemoryService().list_documents())[0]["stale"]
+    assert not await store.search_chunks_fts("blueharbor")
+    assert await db.execute_fetchall(sql) == chunks
+    file.write_text("   ", encoding="utf-8")
+    with pytest.raises(ValueError, match="无可用文本"):
+        await index_single_file(store, Embedder(), file, key)
+
+    file.write_bytes(original)
+    changed = stamp + 3_000_000_000
+    os.utime(file, ns=(changed, changed))
+    assert await index_single_file(store, Embedder(), file, key) == 0
+    assert await db.execute_fetchall(sql) == chunks
+    assert (await store.get_file(key))["mtime_ns"] == file.stat().st_mtime_ns
+    assert not (await MemoryService().list_documents())[0]["stale"]
+    assert "stale_files" not in await store.get_index_status()
+    assert (await store.count_pending_embeddings())["chunks"] == 1
+    assert (await store.search_chunks_fts("blueharbor"))[0]["path"] == key
+
+
+async def test_source_change_during_index_publication_rolls_back(store, uploads, monkeypatch):
+    path = uploads / "docs" / "doc1.txt"
+    key = "uploads/docs/doc1.txt"
+    path.write_bytes(b"original")
+    await index_single_file(store, Embedder(), path, key)
+    stamp = path.stat().st_mtime_ns
+    path.write_bytes(b"replaced")
+    os.utime(path, ns=(stamp, stamp))
+    write = store._files._write_chunks
+    staged, release = asyncio.Event(), asyncio.Event()
+
+    async def change_after_write(*args):
+        await write(*args)
+        staged.set()
+        await release.wait()
+        path.write_bytes(b"second change")
+
+    monkeypatch.setattr(store._files, "_write_chunks", change_after_write)
+    publish = asyncio.create_task(index_single_file(store, Embedder(), path, key))
+    try:
+        await asyncio.wait_for(staged.wait(), 5)
+        query = asyncio.create_task(store.search_chunks_fts("replaced"))
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(OSError, match="变化"):
+        await publish
+    assert await _chunk_texts(store, key) == ["original"]
+    assert not await query and not await store.search_chunks_fts("original")
+    assert (await store.get_file(key))["stale"]
 
 
 @pytest.mark.parametrize("cancel", [False, True])

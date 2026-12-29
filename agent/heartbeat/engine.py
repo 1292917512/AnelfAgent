@@ -1008,9 +1008,8 @@ class HeartbeatEngine:
             return
         try:
             from agent.memory.memory_sync import sync_files
-            from agent.memory.notes import get_memory_dir
 
-            await sync_files(store, self.memory.embedder, get_memory_dir())
+            await sync_files(store, self.memory.embedder)
             if self.memory.memory_navigation is not None:
                 from agent.memory.reference_review import review_note_references
 

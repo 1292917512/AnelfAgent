@@ -34,11 +34,6 @@ _DOC_PREFIX = "uploads/docs/"
 _DOC_MAX_SIZE = 20 * 1024 * 1024
 
 
-def _docs_dir() -> Path:
-    from core.path import ConfigPaths, project_root
-    return Path(project_root()) / ConfigPaths.UPLOAD_DIR / "docs"
-
-
 class _DocumentSizeError(ValueError):
     """上传内容为空或超过索引容量。"""
 
@@ -656,8 +651,7 @@ class MemoryService:
         if not store:
             return {"error": "记忆系统未初始化"}
         from agent.memory.memory_sync import sync_files
-        from agent.memory.notes import get_memory_dir
-        return await sync_files(store, rt.embedder, get_memory_dir(), force=force)
+        return await sync_files(store, rt.embedder, force=force)
 
     async def clean_embedding_cache(self) -> Dict[str, Any]:
         rt = require_runtime()
@@ -683,7 +677,7 @@ class MemoryService:
         if ext not in SUPPORTED_DOC_EXTS:
             return {"error": f"不支持的文档类型: {ext or '无扩展名'}"}
         safe_name = f"{uuid4().int}_{Path(filename).name}"
-        dest = _docs_dir() / safe_name
+        dest = store.docs_root / safe_name
         source = BytesIO(content) if isinstance(content, bytes) else content
         try:
             size = await finish_owned(asyncio.create_task(asyncio.to_thread(_write_document, dest, source)))
@@ -717,7 +711,7 @@ class MemoryService:
         store = require_runtime().memory_store
         if not file_reference("uploads", name) or not store or not await store.get_file(_DOC_PREFIX + name):
             raise FileNotFoundError(name)
-        return await asyncio.to_thread(open_managed_file, _docs_dir(), name)
+        return await asyncio.to_thread(open_managed_file, store.docs_root, name)
 
     async def list_documents(self) -> List[Dict[str, Any]]:
         """列出已索引的上传文档。"""
@@ -738,6 +732,7 @@ class MemoryService:
                 "name": display if ts_prefix.isdigit() and display else name,
                 "size": f["size"],
                 "chunks": counts.get(path, 0),
+                "stale": bool(f.get("stale")),
                 "indexed_at": f["mtime_ns"] / 1e9,
                 "reference": ref.key if (ref := file_reference("uploads", name)) else None,
             })
@@ -752,7 +747,7 @@ class MemoryService:
         if not path.startswith(_DOC_PREFIX) or ".." in path:
             return {"error": "非法文档路径"}
         from agent.memory.memory_sync import file_index_lock
-        docs_dir = _docs_dir().resolve()
+        docs_dir = store.docs_root
         disk = (docs_dir / path[len(_DOC_PREFIX):]).resolve()
         if not disk.is_relative_to(docs_dir) or disk == docs_dir:
             return {"error": "非法文档路径"}

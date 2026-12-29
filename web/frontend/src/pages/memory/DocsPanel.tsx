@@ -17,16 +17,18 @@ export function DocsPanel() {
   const queryClient = useQueryClient();
   const inputRef = useRef<HTMLInputElement>(null);
   const [filter, setFilter] = useState("");
-  const [selected, setSelected] = useState<MemoryDocument | null>(null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<MemoryDocument | null>(null);
   const query = useQuery({
     queryKey: ["memoryDocs"],
     throwOnError: false,
     queryFn: ({ signal }) => memoryApi.documents.list(signal).then(r => r.data),
   });
+  const selected = query.data?.find(doc => doc.path === selectedPath);
   const invalidate = () => Promise.all([
     queryClient.invalidateQueries({ queryKey: ["memoryDocs"] }),
     queryClient.invalidateQueries({ queryKey: ["indexStatus"] }),
+    queryClient.invalidateQueries({ queryKey: ["memoryHealth"] }),
   ]);
   const upload = useMutation({
     mutationFn: async (file: File) => {
@@ -64,11 +66,12 @@ export function DocsPanel() {
     {query.isSuccess && !docs.length && <EmptyState icon={FileText} title={t(needle ? "docs.noMatches" : "docs.empty")} />}
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
       {docs.map(doc => <article key={doc.path} className="flex min-w-0 flex-col rounded-xl border border-border bg-card shadow-sm hover:border-accent/60">
-        <button className="flex flex-1 items-start gap-3 rounded-t-xl p-4 text-left hover:bg-elevated" onClick={() => setSelected(doc)}>
+        <button className="flex flex-1 items-start gap-3 rounded-t-xl p-4 text-left hover:bg-elevated" onClick={() => setSelectedPath(doc.path)}>
           <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-accent-subtle text-accent"><FileText size={19} /></span>
           <span className="min-w-0 flex-1">
             <span className="line-clamp-2 font-semibold text-heading [overflow-wrap:anywhere]">{doc.name}</span>
             <span className="mt-1 block text-xs text-muted">{formatSize(doc.size)} · {t("docs.chunks", { count: doc.chunks })}</span>
+            {doc.stale && <span className="mt-1 block text-xs text-warn">{t("docs.stale")}</span>}
           </span>
           <ChevronRight size={16} className="mt-1 shrink-0 text-muted" />
         </button>
@@ -79,9 +82,10 @@ export function DocsPanel() {
         </div>
       </article>)}
     </div>
-    <Modal open={!!selected} title={selected?.name} onClose={() => setSelected(null)} width="max-w-xl" placement="right">
+    <Modal open={!!selected} title={selected?.name} onClose={() => setSelectedPath(null)} width="max-w-xl" placement="right">
       {selected && <div className="space-y-3">
         <p className="text-sm text-muted">{formatSize(selected.size)} · {t("docs.chunks", { count: selected.chunks })} · {date.format(selected.indexed_at * 1000)}</p>
+        {selected.stale && <p role="status" className="text-sm text-warn">{t("docs.staleHelp")}</p>}
         {selected.reference ? <MemorySourcePage key={selected.reference} reference={selected.reference} />
           : <p className="break-all font-mono text-xs text-muted">{selected.path}</p>}
       </div>}

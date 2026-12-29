@@ -248,7 +248,6 @@ class ReferenceIndex:
                         excluded: tuple[str, ...] = (), limit: int = 24, offset: int = 0,
                         typed_window: tuple[int, int] | None = None, evidence_only: bool = False,
                         files_only: bool = False) -> list[dict[str, Any]]:
-        db = await self._conn.get_db()
         params: list[str | int]
         if path:
             predicate, params = "n.path=?", [path]
@@ -273,14 +272,16 @@ class ReferenceIndex:
             predicate += " AND n.target GLOB 'anelf-ref:file/*'"
         if evidence_only:
             predicate += " AND n.source_version IS NULL AND (n.target GLOB 'mem:*' OR n.target GLOB 'anelf-ref:relation/*')"
-        rows = await (await db.execute(f"""SELECT n.*,f.hash AS revision FROM note_links n
-            JOIN note_link_files k ON k.path=n.path JOIN files f ON f.path=k.path AND f.hash=k.revision
-            WHERE k.parser=? AND {predicate} AND NOT EXISTS(SELECT 1 FROM json_each(?) d WHERE instr(n.path,d.value||'/')=1)
-            ORDER BY n.path,n.line,n.target LIMIT ? OFFSET ?""", (NOTE_REFERENCE_VERSION, *params, json.dumps(excluded), limit, offset))).fetchall()
+        async with self._conn.read_committed() as db:
+            rows = await db.execute_fetchall(f"""SELECT n.*,f.hash AS revision FROM note_links n
+                JOIN note_link_files k ON k.path=n.path JOIN files f ON f.path=k.path AND f.hash=k.revision AND f.stale=0
+                WHERE k.parser=? AND {predicate} AND NOT EXISTS(SELECT 1 FROM json_each(?) d WHERE instr(n.path,d.value||'/')=1)
+                ORDER BY n.path,n.line,n.target LIMIT ? OFFSET ?""", (NOTE_REFERENCE_VERSION, *params, json.dumps(excluded), limit, offset))
         return [{key: row[key] for key in row.keys() if row[key] is not None} for row in rows]
 
     async def section_neighbors(self, ref: Reference, limit: int, offset: int) -> list[dict[str, Any]]:
-        return await section_neighbors(await self._conn.get_db(), ref, limit, offset)
+        async with self._conn.read_committed() as db:
+            return await section_neighbors(db, ref, limit, offset)
 
     async def pending(self) -> bool:
         db = await self._conn.get_db()

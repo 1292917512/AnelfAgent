@@ -100,6 +100,13 @@ class MemoryConnectionManager:
             log(f"记忆库迁移: {table} 新增列 {column}", tag="思维")
 
     @asynccontextmanager
+    async def read_committed(self) -> AsyncIterator[aiosqlite.Connection]:
+        """共享连接读取已发布的数据。只包围查询和取行，锁内不再取连接或等待外部处理。"""
+        db = await self.get_db()
+        async with self.write_lock:
+            yield db
+
+    @asynccontextmanager
     async def tx(self, db: aiosqlite.Connection) -> AsyncIterator[None]:
         """事务模板：复合写全部成功才 commit，任一异常 rollback。
 
@@ -325,6 +332,9 @@ class MemoryConnectionManager:
         """)
 
         await self._ensure_column(db, "files", "chunk_profile", "TEXT")
+        await self._ensure_column(db, "files", "source_identity", "TEXT")
+        await self._ensure_column(db, "files", "stale", "INTEGER NOT NULL DEFAULT 0")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_stale_files ON files(path) WHERE stale=1")
         await self._ensure_column(db, "chunks", "line_hash", "TEXT")
         await init_reference_index(db)
         await self._ensure_column(db, "note_link_files", "parser", "INTEGER NOT NULL DEFAULT 1")

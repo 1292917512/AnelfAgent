@@ -362,7 +362,9 @@ class MemoryRetriever:
                                                 mode="local" if self._rerank_client is None else "links")
 
             user_text = latest_user_text(conversation)
-            if self._navigation and "/" in user_text and any(hit.note_signature for hit in results[:4]):
+            if self._navigation and "/" in user_text and any(
+                hit.file_signature and hit.path.startswith("memory/") for hit in results[:4]
+            ):
                 try:
                     async with asyncio.timeout_at(min(cutoff, loop.time() + 0.2)):
                         results = await self._navigation.follow_named_file(user_text, results)
@@ -766,14 +768,14 @@ class MemoryRetriever:
     async def format_results(
         self, results: list[MemorySearchResult], *, scope: str = "", deadline: float | None = None,
     ) -> list[dict]:
-        """按截止时间核验便签与撤回记录，保留不依赖慢读取的证据。"""
+        """按截止时间核验文件与撤回记录，保留不依赖慢读取的证据。"""
         results = [result for result in results if HUB_TAG not in result.tags]
         if not results:
             return []
-        if any(hit.note_signature is not None for hit in results):
+        if any(hit.file_signature is not None for hit in results):
             results = await read_supplement(
                 expand_note_hits(self._store, results, scope), deadline,
-                [hit for hit in results if hit.note_signature is None], "便签原文复核",
+                [hit for hit in results if hit.file_signature is None], "文件原文复核",
             )
         results = await visible_captures(results, deadline=deadline)
         nodes = await read_supplement(

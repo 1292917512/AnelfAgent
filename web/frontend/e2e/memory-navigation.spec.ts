@@ -99,7 +99,7 @@ test("indexed documents filter by name and open their source only on demand", as
   const reference = "anelf-ref:file/uploads/report.md";
   const requests: string[] = [];
   await page.route("**/api/memory/documents", route => route.fulfill({ json: ["report.md", "plan.xlsx"].map(name => ({
-    reference, name, path: "uploads/docs/" + name, size: 2048, indexed_at: 1788000000, chunks: 4,
+    reference, name, path: "uploads/docs/" + name, stale: name === "plan.xlsx", size: 2048, indexed_at: 1788000000, chunks: 4,
   })) }));
   await page.route("**/api/memory/navigation?*", route => {
     requests.push(new URL(route.request().url()).searchParams.get("reference") ?? "");
@@ -107,12 +107,14 @@ test("indexed documents filter by name and open their source only on demand", as
   });
   await page.goto("/webui/memory?tab=docs");
   await expect(page.getByRole("article")).toHaveCount(2);
+  await expect(page.getByText("Index stale · Recall paused")).toHaveCount(1);
   await page.getByRole("searchbox").fill("plan");
   await expect(page.getByRole("article")).toHaveCount(1);
   expect(requests).toEqual([]);
   await page.getByRole("button", { name: /^plan\.xlsx/ }).click();
   const source = page.getByRole("dialog", { name: "plan.xlsx" });
   await expect(source).toContainText("Report source");
+  await expect(source).toContainText("last successful index");
   expect(requests).toEqual([reference]);
   await source.getByRole("button", { name: "Close", exact: true }).click();
   await expect(source).toBeHidden();

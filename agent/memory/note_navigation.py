@@ -1,6 +1,6 @@
 """从当前便签原文定位命中章节，并沿显式指针读取活跃记忆。
 
-模型看到命中章节的路径、行号及获准读取的一跳事实，事实保留原有出处。
+模型看到已核对的文件摘录与便签引用，原件在重排期间变化则暂不交付旧内容。
 动态召回最多补两条短摘录，使用本地读取，无额外模型调用。
 查询不修改便签、稳定前缀、向量或图谱。
 """
@@ -22,7 +22,7 @@ from core.text_passage import TextPassage
 
 from .hub import HUB_TAG
 from .memory_types import MemoryEntry, MemorySearchResult
-from .memory_utils import hash_text
+from .memory_utils import file_signature, hash_text, indexed_signatures
 from .navigation import accessible
 from .note_markdown import HEADING, markdown_lines
 from .note_references import MEMORY_REF
@@ -42,10 +42,6 @@ def _index_lines(stream: Iterable[str]) -> Iterator[str]:
         yield last.removesuffix("\n")
     if not last or last.endswith("\n"):
         yield ""
-
-
-def _signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 @dataclass
@@ -148,11 +144,11 @@ def _current_chunks(root: Path, key: str, chunks: list[dict[str, Any]]) -> set[s
             if not os.path.samestat(before, os.fstat(stream.fileno())):
                 return set()
             valid = _scan_chunks(stream, chunks, topic=topic_path(key))
-            signature = _signature(before)
-            if signature != _signature(path.stat()):
+            signature = file_signature(before)
+            if signature != file_signature(path.stat()):
                 return set()
             for chunk in chunks:
-                chunk["note_signature"] = signature
+                chunk["file_signature"] = signature
     except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
         log(f"便签原件暂不可核对 {key}: {type(exc).__name__}", "DEBUG", tag="记忆")
         return set()
@@ -195,29 +191,14 @@ def note_passage(text: str, query: PassageQuery, first_line: int) -> tuple[TextP
     return TextPassage(passage.text, start + passage.start, start + passage.end), first_line + text.count("\n", 0, anchor)
 
 
-def _current_note_hits(root: Path, results: list[MemorySearchResult]) -> list[MemorySearchResult]:
-    """融合和重排期间原件可能已变，最终使用陈旧候选前核对同一快照。"""
-    signatures = {}
-    kept = []
-    for hit in results:
-        if hit.note_signature is not None:
-            if hit.path not in signatures:
-                path = root / hit.path.removeprefix("memory/")
-                try:
-                    signatures[hit.path] = (_signature(path.stat()) if not path.is_symlink()
-                                            and path.resolve().is_relative_to(root) else None)
-                except (OSError, ValueError, RuntimeError):
-                    signatures[hit.path] = None
-            if signatures[hit.path] != hit.note_signature:
-                continue
-        kept.append(hit)
-    return kept
-
-
 async def recheck_note_hits(store: MemoryStore, results: list[MemorySearchResult]) -> list[MemorySearchResult]:
-    """只对曾在在线原件上验证过的文件做最终复核。"""
-    if any(hit.note_signature is not None for hit in results) and store.notes_root is not None:
-        results = await asyncio.to_thread(_current_note_hits, store.notes_root, results)
+    """交付前统一复核文件版本，便签结论再核对一跳来源。"""
+    paths = [hit.path for hit in results if hit.file_signature is not None]
+    if paths:
+        signatures = await asyncio.to_thread(
+            indexed_signatures, paths, notes_root=store.notes_root, docs_root=store.docs_root,
+        )
+        results = [hit for hit in results if hit.file_signature is None or signatures.get(hit.path) == hit.file_signature]
         claims = [c for hit in results if hit.note_conclusion for c in hit.note_conclusion.claims]
         if claims:
             evidence = await read_topic_evidence(store.references, claims)
@@ -227,7 +208,7 @@ async def recheck_note_hits(store: MemoryStore, results: list[MemorySearchResult
 
 
 async def expand_note_hits(store: MemoryStore, results: list[MemorySearchResult], scope: str) -> list[MemorySearchResult]:
-    """自动召回的各入口均在交付时核对便签快照，并只展开当前会话可读的一跳。"""
+    """自动召回的各入口均在交付时核对文件快照，并只展开当前会话可读的一跳。"""
     current = await recheck_note_hits(store, results)
     return [*current, *(await resolve_note_links(store, current, scope))]
 
@@ -239,7 +220,7 @@ async def resolve_note_links(store: MemoryStore, results: list[MemorySearchResul
     checked: set[int] = set()
     linked: list[MemorySearchResult] = []
     for hit in results:
-        if hit.source != "file" or hit.note_signature is None or not hit.path.startswith("memory/"):
+        if hit.source != "file" or hit.file_signature is None or not hit.path.startswith("memory/"):
             continue
         for mid in hit.note_references:
             if len(linked) >= limit or len(checked) >= 8:

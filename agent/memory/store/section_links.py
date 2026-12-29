@@ -24,7 +24,7 @@ async def section_neighbors(db: aiosqlite.Connection, ref: Reference, limit: int
     rows = await db.execute_fetchall(f"""SELECT b.path,MIN(b.line) AS line,b.section,b.heading,b.target,k.revision
         FROM note_links a JOIN note_links b ON b.path=a.path AND b.section=a.section
         JOIN note_link_files k ON k.path=b.path AND k.parser=?
-        JOIN files f ON f.path=k.path AND f.hash=k.revision
+        JOIN files f ON f.path=k.path AND f.hash=k.revision AND f.stale=0
         WHERE {predicate} AND b.target GLOB ? GROUP BY b.path,b.section,b.target
         ORDER BY b.path,b.section,line,b.target LIMIT ? OFFSET ?""",
         (NOTE_REFERENCE_VERSION, *params, "anelf-ref:" + other + "/*", limit, offset))
@@ -59,7 +59,7 @@ async def tagged_sections(db: aiosqlite.Connection, query: TagQuery, excluded: t
     if query.none_of:
         clauses.append("NOT " + has(query.none_of))
     rows = await db.execute_fetchall(f"""SELECT DISTINCT a.path,a.section,a.heading,k.revision FROM note_links a
-        JOIN note_link_files k ON k.path=a.path AND k.parser=? JOIN files f ON f.path=k.path AND f.hash=k.revision
+        JOIN note_link_files k ON k.path=a.path AND k.parser=? JOIN files f ON f.path=k.path AND f.hash=k.revision AND f.stale=0
         WHERE {' AND '.join(clauses)}
         AND NOT EXISTS(SELECT 1 FROM json_each(?) d WHERE instr(a.path,d.value||'/')=1)
         ORDER BY a.path,a.section LIMIT ?""", (NOTE_REFERENCE_VERSION, *params, json.dumps(excluded), limit))

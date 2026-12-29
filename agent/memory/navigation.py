@@ -174,7 +174,7 @@ class MemoryNavigation:
         if "/" not in text:
             return hits
         for index, hit in enumerate(hits[:4]):
-            if not hit.note_signature or not (section := hit.provenance.get("note_section_line")):
+            if not hit.file_signature or not (section := hit.provenance.get("note_section_line")):
                 continue
             rows = await self.store.references.citations([], path=hit.path, section=section, files_only=True, limit=5)
             named = []

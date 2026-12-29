@@ -17,7 +17,7 @@ from agent.planning.references import citing_steps
 from agent.runtime.skill_references import SkillReferences
 from agent.task.history import citing_file
 from agent.utils.file_snapshot import read_file_snapshot, version_state
-from core.path import ConfigPaths, project_root, workspace_root
+from core.path import workspace_root
 
 
 def artifact_sources(record: dict[str, Any]) -> list[str]:
@@ -38,7 +38,7 @@ class FileSources:
         if versions:
             info["requested_revision"] = versions[0]
         if kind == "uploads":
-            root = Path(project_root()) / ConfigPaths.UPLOAD_DIR / "docs"
+            root = self.store.docs_root
             indexed = None if cited else await self.store.get_file("uploads/docs/" + path)
         else:
             root = Path(workspace_root())

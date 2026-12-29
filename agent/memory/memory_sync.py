@@ -1,6 +1,6 @@
 """记忆文件索引同步：扫描 memory/*.md + uploads/docs 文档，增量分块并生成 embedding 索引。
 
-模型看到的文件摘录保留原件行号，超长行可定位到行内片段。
+模型看到的文件摘录保留原件行号，超长行可定位到行内片段，无法解析的原件暂停召回。
 Token 影响：按普通文本分词并限制单个分块，分词暂不可用时以字节数保守切块。
 缓存影响：原文快照与切块参数分别校验，只重建失效索引，复用同内容向量。
 """
@@ -21,7 +21,14 @@ from core.text_tokens import get_encoding as _get_encoder
 from .doc_extract import extract_document_text
 from .embedding import Embedder
 from .memory_store import MemoryStore
-from .memory_utils import file_index_hash, hash_text, is_indexable_file, list_indexable_files
+from .memory_utils import (
+    FileSignature,
+    file_index_hash,
+    file_signature,
+    hash_text,
+    is_indexable_file,
+    list_indexable_files,
+)
 from .note_references import note_citations
 from .topic_conclusions import topic_path
 
@@ -140,9 +147,11 @@ def _chunk_lines(content: str, encoder: Encoding | None, chunk_tokens: int, over
     return chunks
 
 
-def _default_uploads_dir() -> Path:
-    from core.path import ConfigPaths, project_root
-    return Path(project_root()) / ConfigPaths.UPLOAD_DIR
+def _check_source(path: Path, original: os.stat_result) -> FileSignature:
+    current = file_signature(path.stat())
+    if file_signature(original) != current:
+        raise OSError(f"索引期间文件发生变化: {path.name}")
+    return current
 
 
 def _read_indexable_content(file_path: Path) -> tuple[os.stat_result, str, str, Encoding | None]:
@@ -150,10 +159,27 @@ def _read_indexable_content(file_path: Path) -> tuple[os.stat_result, str, str, 
     stat = file_path.stat()
     content = (file_path.read_text(encoding="utf-8") if file_path.suffix.lower() in {".md", ".txt"}
                else extract_document_text(file_path))
-    after = file_path.stat()
-    if (stat.st_mtime_ns, stat.st_size) != (after.st_mtime_ns, after.st_size):
-        raise OSError(f"文件读取期间发生变化: {file_path.name}")
+    _check_source(file_path, stat)
     return stat, content, file_index_hash(content), _get_encoder()
+
+
+def _source_snapshot(
+    path: Path, *, remove_missing: bool, is_note: bool,
+) -> tuple[os.stat_result, str, str, Encoding | None] | None:
+    """读取失败时区分已删除、同名重建和不可用的文档。空便签允许清除旧内容。"""
+    try:
+        snapshot = _read_indexable_content(path)
+    except FileNotFoundError:
+        if not remove_missing:
+            raise
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return None
+        snapshot = _read_indexable_content(path)
+    if not is_note and not snapshot[1].strip():
+        raise ValueError(f"文档无可用文本: {path.name}")
+    return snapshot
 
 
 async def index_single_file(
@@ -167,35 +193,40 @@ async def index_single_file(
 ) -> int:
     """更新单文件索引。变更通知可指定 remove_missing 清除已消失原件的分块。"""
     async with file_index_lock(file_path):
-        try:
-            stat, content, file_hash, encoder = await asyncio.to_thread(_read_indexable_content, file_path)
-        except FileNotFoundError:
-            if not remove_missing:
-                raise
-            # 只清理已消失的原件。读取期间同名重建时，在同一索引锁内改为处理新文件。
-            try:
-                file_path.stat()
-            except FileNotFoundError:
-                await store.delete_file(rel_path)
-                return 0
-            stat, content, file_hash, encoder = await asyncio.to_thread(_read_indexable_content, file_path)
-
-        profile = _chunk_profile(encoder.name if encoder else "bytes")
         is_note = rel_path.startswith("memory/")
-        if not force:
-            existing = await store.get_file(rel_path)
-            # 分词资源短时消失不降级已有精确分块，恢复后补齐降级的文件。
-            current_profiles = {profile} if encoder else {profile, _chunk_profile("cl100k_base")}
-            if existing and existing["hash"] == file_hash and existing.get("chunk_profile") in current_profiles:
-                if is_note and existing.get("link_revision") != file_hash:
-                    await store.references.reindex_note(rel_path, file_hash, await asyncio.to_thread(
-                        note_citations, content, topic=topic_path(rel_path)))
-                return 0
+        try:
+            snapshot = await asyncio.to_thread(_source_snapshot, file_path, remove_missing=remove_missing, is_note=is_note)
+        except Exception:
+            await store.mark_file_stale(rel_path)
+            raise
+        if snapshot is None:
+            await store.delete_file(rel_path)
+            return 0
+
+        stat, content, file_hash, encoder = snapshot
+        profile = _chunk_profile(encoder.name if encoder else "bytes")
+        existing = await store.get_file(rel_path)
+        # 便签交付时逐块核实正文。上传文件不在检索时重做解析，已确认的正文变化须独立于发布事务。
+        if existing and not is_note and existing["hash"] != file_hash and not existing["stale"]:
+            await store.mark_file_stale(rel_path)
+
+        # 分词资源短时消失不降级已有精确分块，恢复后补齐降级的文件。
+        current_profiles = {profile} if encoder else {profile, _chunk_profile("cl100k_base")}
+        if (existing and not force and existing["hash"] == file_hash
+                and existing.get("chunk_profile") in current_profiles):
+            if is_note and existing.get("link_revision") != file_hash:
+                await store.references.reindex_note(rel_path, file_hash, await asyncio.to_thread(
+                    note_citations, content, topic=topic_path(rel_path)))
+            if (existing["stale"] or existing["source_identity"] != file_signature(stat).identity
+                    or (existing["mtime_ns"], existing["size"]) != (stat.st_mtime_ns, stat.st_size)):
+                source = await asyncio.to_thread(_check_source, file_path, stat)
+                await store.refresh_file(rel_path, file_hash, source)
+            return 0
 
         chunks = await asyncio.to_thread(_chunk_lines, content, encoder, DEFAULT_CHUNK_TOKENS, DEFAULT_CHUNK_OVERLAP)
 
         chunk_dicts: list[Dict[str, Any]] = []
-        now_ns = int(time.time() * 1e9)
+        now_ns = time.time_ns()
 
         for ch in chunks:
             chunk_id = f"{rel_path}:{ch['start_line']}-{ch['end_line']}"
@@ -212,13 +243,11 @@ async def index_single_file(
                 "updated_ns": now_ns,
             })
 
-        current = file_path.stat()
-        if (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (
-                current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns):
-            raise OSError(f"索引准备期间文件发生变化: {file_path.name}")
+        _check_source(file_path, stat)
         links = await asyncio.to_thread(note_citations, content, topic=topic_path(rel_path)) if is_note else None
         written = await store.replace_file_index(
             rel_path, file_hash, stat.st_mtime_ns, stat.st_size, chunk_dicts, links, chunk_profile=profile,
+            check_source=lambda: _check_source(file_path, stat),
         )
         log(f"📄 索引文件: {rel_path} → {written} chunks", tag="思维")
         return written
@@ -227,7 +256,7 @@ async def index_single_file(
 async def sync_files(
     store: MemoryStore,
     embedder: Embedder,
-    memory_dir: Path,
+    memory_dir: Path | None = None,
     *,
     force: bool = False,
     uploads_dir: Optional[Path] = None,
@@ -237,8 +266,11 @@ async def sync_files(
     对比 files 表中的 hash，只处理新增/变化的文件。
     返回同步、未变化、失败、移除的文件数与写入块数；单文件失败不阻断其他文件。
     """
+    if memory_dir is None:
+        from .notes import get_memory_dir
+        memory_dir = store.notes_root or get_memory_dir()
     if uploads_dir is None:
-        uploads_dir = _default_uploads_dir()
+        uploads_dir = store.uploads_root
     files = await asyncio.to_thread(list_indexable_files, memory_dir, uploads_dir)
     stats = {"synced": 0, "unchanged": 0, "failed": 0, "removed": 0, "chunks": 0}
 

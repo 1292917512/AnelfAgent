@@ -769,7 +769,7 @@ class SearchEngine:
                         score=final,
                         source="file",
                         tags=ch.get("tags", []),
-                        note_signature=ch.get("note_signature"),
+                        file_signature=ch.get("file_signature"),
                         note_references=ch.get("note_references", ()),
                         note_conclusion=ch.get("note_conclusion"),
                         provenance=ch.get("provenance", {}),

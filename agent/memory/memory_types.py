@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from core.text_passage import passage_around
 
+from .memory_utils import FileSignature
 from .passages import PassageQuery
 from .topic_conclusions import ConclusionPassage
 
@@ -106,7 +107,7 @@ class MemorySearchResult(BaseModel):
     version: int | None = Field(default=None, exclude=True)
     """本地记忆搜索命中时的版本，供管理界面提交所见修订。"""
     merge_blocked: bool = Field(default=False, exclude=True)
-    note_signature: tuple[int, int, int, int, int] | None = Field(default=None, exclude=True)
+    file_signature: FileSignature | None = Field(default=None, exclude=True)
     """本次命中原件的文件标识，仅供融合、重排后的修订复核。"""
     note_references: tuple[int, ...] = Field(default=(), exclude=True)
     """便签小节的未授权候选指针，解析并检查披露范围后才作为关联结果返回。"""

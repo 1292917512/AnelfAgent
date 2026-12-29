@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
 import struct
 from collections.abc import Iterable
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -81,6 +84,60 @@ def file_index_hash(content: str | Iterable[str]) -> str:
     for chunk in (content,) if isinstance(content, str) else content:
         digest.update(chunk.encode("utf-8"))
     return digest.hexdigest()
+
+
+def default_uploads_dir() -> Path:
+    from core.path import ConfigPaths, project_root
+    return Path(project_root()) / ConfigPaths.UPLOAD_DIR
+
+
+class FileSignature(NamedTuple):
+    """同一原件在读取、发布、融合和交付各阶段的本地快照标识。"""
+
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @property
+    def identity(self) -> str:
+        """文件号在部分系统上超过 SQLite 整数范围，独立于可保留的修改时间与大小。"""
+        return f"{self.device}:{self.inode}:{self.ctime_ns}"
+
+
+def file_signature(st: os.stat_result) -> FileSignature:
+    return FileSignature(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def indexed_signatures(
+    keys: Iterable[str], *, notes_root: Path | None = None, docs_root: Path | None = None,
+) -> dict[str, FileSignature]:
+    """仅核对本批命中的文件。根目录已经解析，父目录验证不跨批次复用。"""
+    found: dict[str, FileSignature] = {}
+    verified: set[tuple[Path, Path]] = set()
+    for key in dict.fromkeys(keys):
+        if docs_root is not None and key.startswith("uploads/docs/"):
+            root, relative = docs_root, Path(key.removeprefix("uploads/docs/"))
+        elif notes_root is not None and key.startswith("memory/"):
+            root, relative = notes_root, Path(key.removeprefix("memory/"))
+        else:
+            continue
+        if relative.anchor or ".." in relative.parts:
+            continue
+        path = root / relative
+        try:
+            parent = path.parent
+            if (root, parent) not in verified:
+                if not parent.resolve(strict=True).is_relative_to(root):
+                    continue
+                verified.add((root, parent))
+            state = path.lstat()
+            if stat.S_ISREG(state.st_mode):
+                found[key] = file_signature(state)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return found
 
 
 def is_indexable_file(path: Path, root: Path, *, document: bool = False) -> bool:

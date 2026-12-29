@@ -241,6 +241,7 @@
   "indexSyncResult": "已同步 {{synced}} · 未变化 {{unchanged}} · 已移除 {{removed}} · 失败 {{failed}} · 写入 {{chunks}} 个分块",
   "fullRebuild": "全量重建",
   "indexLabels": {
+    "stale_files": "待恢复的文件索引",
     "files": "已索引文件数",
     "chunks": "文本分块数",
     "chunks_with_embedding": "已嵌入分块",
@@ -711,6 +712,8 @@
     "freshRebuildHint": "放弃当前构建进度，另建全新轮次重新抽取；保留原生记忆和旧轮次，耗时及空间需求较高。"
   },
   "docs": {
+    "stale": "索引失效，已暂停召回",
+    "staleHelp": "显示的是上次成功索引的信息。请检查原件，在记忆概览中重新同步。",
     "title": "文档索引",
     "upload": "上传文档",
     "uploading": "索引中…",

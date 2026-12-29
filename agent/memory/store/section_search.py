@@ -43,7 +43,7 @@ def section_passages(root: Path, rows: list[dict[str, Any]], query: LexicalQuery
             first_line, last_line = passage.line_range(text, start)
             found.append({"id": f"{path}#L{start}", "path": path,
                           "start_line": first_line, "end_line": last_line,
-                          "snippet": passage.text, "note_signature": note.signature, "provenance": provenance,
+                          "snippet": passage.text, "file_signature": note.signature, "provenance": provenance,
                           "note_references": tuple(dict.fromkeys(int(ref.parts[0]) for ref in refs if ref.kind == "memory"))[:4],
                           "note_conclusion": ConclusionPassage.select(passage.text, claims),
                           "tags": list(dict.fromkeys(ref.parts[0] for ref in refs if ref.kind == "tag")),

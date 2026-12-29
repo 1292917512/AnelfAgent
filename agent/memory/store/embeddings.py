@@ -10,6 +10,8 @@ from core.log import log
 from ..memory_utils import pack_embedding
 from .connection import MemoryConnectionManager, fetch_count
 
+_PENDING_CHUNK = "embedding IS NULL AND path NOT IN (SELECT path FROM files WHERE stale=1)"
+
 
 class BatchEmbedder(Protocol):
     async def embed_text(self, texts: list[str]) -> list[list[float]]: ...
@@ -26,12 +28,13 @@ class EmbeddingStore:
         if batch is None:
             return 0
         if chunks:
-            select = "SELECT id, hash, text FROM chunks WHERE embedding IS NULL LIMIT ?"
-            update = "UPDATE chunks SET embedding=? WHERE id=? AND hash=? AND embedding IS NULL"
+            select = f"SELECT id, hash, text FROM chunks WHERE {_PENDING_CHUNK} LIMIT ?"
+            update = f"UPDATE chunks SET embedding=? WHERE id=? AND hash=? AND {_PENDING_CHUNK}"
         else:
             select = "SELECT id, content FROM memories WHERE embedding_blob IS NULL LIMIT ?"
             update = "UPDATE memories SET embedding_blob=? WHERE id=? AND content=? AND embedding_blob IS NULL"
-        rows = list(await db.execute_fetchall(select, (batch_size,)))
+        async with self._conn.write_lock:
+            rows = list(await db.execute_fetchall(select, (batch_size,)))
         if not rows:
             return 0
         vectors = await embedder.embed_text([row[-1] for row in rows])
@@ -62,9 +65,9 @@ class EmbeddingStore:
         return count
 
     async def pending(self) -> dict[str, int]:
-        db = await self._conn.get_db()
-        mem = await fetch_count(db, "SELECT COUNT(*) FROM memories WHERE embedding_blob IS NULL")
-        chunks = await fetch_count(db, "SELECT COUNT(*) FROM chunks WHERE embedding IS NULL")
+        async with self._conn.read_committed() as db:
+            mem = await fetch_count(db, "SELECT COUNT(*) FROM memories WHERE embedding_blob IS NULL")
+            chunks = await fetch_count(db, f"SELECT COUNT(*) FROM chunks WHERE {_PENDING_CHUNK}")
         return {"memories": mem, "chunks": chunks}
 
     async def clear(self) -> dict[str, int]:

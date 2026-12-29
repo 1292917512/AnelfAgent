@@ -206,9 +206,9 @@ def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
         provenance = {"attribution": "file"}
         if heading := result.provenance.get("note_heading"):
             provenance["note_heading"] = heading
-        if result.note_signature and (line := result.provenance.get("note_section_line")):
+        if result.file_signature and (line := result.provenance.get("note_section_line")):
             provenance["note_section_line"] = line
-        if result.note_signature and (files := result.provenance.get("file_references")):
+        if result.file_signature and (files := result.provenance.get("file_references")):
             provenance["file_references"] = files
     else:
         provenance = visible_provenance(result.provenance)

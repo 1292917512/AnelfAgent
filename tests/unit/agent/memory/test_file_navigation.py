@@ -30,7 +30,7 @@ async def library(tmp_path, monkeypatch):
     monkeypatch.setattr(artifacts, "workspace_root", lambda: work)
     monkeypatch.setattr(file_sources, "workspace_root", lambda: work)
     monkeypatch.setattr(history, "_history_path", lambda: tmp_path / "tasks.json")
-    store = MemoryStore(str(tmp_path / "memory.db"), notes_root=notes)
+    store = MemoryStore(str(tmp_path / "memory.db"), notes_root=notes, uploads_root=tmp_path / "uploads")
     skills = SkillStore(str(tmp_path / "skills"))
     sources = DomainSources(store, skills, AsyncMock(), AsyncMock())
     try:
@@ -129,7 +129,7 @@ async def test_file_history_scopes_paths_and_no_delivery_inference(library):
     assert legacy[0]["artifacts"][0]["file_state"] == "unversioned"
 
 
-async def test_graph_skill_goal_and_upload_share_readonly_sources(library, monkeypatch):
+async def test_graph_skill_goal_and_upload_share_readonly_sources(library):
     store, nav, notes, work, skills = library
     file = file_reference("workspace", "report.txt")
     (work / "report.txt").write_text("手写报告", "utf8")
@@ -162,9 +162,7 @@ async def test_graph_skill_goal_and_upload_share_readonly_sources(library, monke
         assert json.loads(await graph_tools.graph_path(*args, verified_only=True))["hops"] == 0
     finally:
         graph_tools.graph_store_port.unbind()
-    monkeypatch.setattr(file_sources, "project_root", lambda: str(work.parent))
-    from core.path import ConfigPaths
-    docs = work.parent / ConfigPaths.UPLOAD_DIR / "docs"
+    docs = store.docs_root
     docs.mkdir(parents=True, exist_ok=True)
     uploaded = docs / "report.txt"
     uploaded.write_text("上传资料", encoding="utf8")

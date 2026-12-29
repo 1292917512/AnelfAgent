@@ -241,6 +241,7 @@
   "indexSyncResult": "Synced {{synced}} · Unchanged {{unchanged}} · Removed {{removed}} · Failed {{failed}} · Wrote {{chunks}} chunks",
   "fullRebuild": "Full Rebuild",
   "indexLabels": {
+    "stale_files": "Stale File Indexes",
     "files": "Indexed Files",
     "chunks": "Text Chunks",
     "chunks_with_embedding": "Embedded Chunks",
@@ -711,6 +712,8 @@
     "freshRebuildHint": "Restart extraction in a new generation instead of continuing the current build. Retains native memories and older generations; requires more time and disk space."
   },
   "docs": {
+    "stale": "Index stale · Recall paused",
+    "staleHelp": "Details reflect the last successful index. Check the source file and sync again from the memory overview.",
     "title": "Document Index",
     "upload": "Upload",
     "uploading": "Indexing…",

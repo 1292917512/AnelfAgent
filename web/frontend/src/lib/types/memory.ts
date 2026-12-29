@@ -595,6 +595,7 @@ export interface MemoryFileInfo {
 }
 
 export interface MemoryDocument {
+  stale?: boolean;
   reference?: string | null;
   path: string;
   name: string;

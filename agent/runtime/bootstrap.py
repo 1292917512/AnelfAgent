@@ -198,7 +198,7 @@ def create_bootstrap() -> FlowMachine:
         )
 
         from agent.memory.notes import get_memory_dir
-        memory_dir = get_memory_dir()
+        memory_dir = store.notes_root or get_memory_dir()
         memory_dir.mkdir(parents=True, exist_ok=True)
 
         if await needs_migration(db_path):
