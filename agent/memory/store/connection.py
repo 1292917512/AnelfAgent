@@ -99,6 +99,11 @@ class MemoryConnectionManager:
             await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
             log(f"记忆库迁移: {table} 新增列 {column}", tag="思维")
 
+    @property
+    def change_token(self) -> tuple[aiosqlite.Connection, int] | None:
+        """同一连接的累计写入计数，重连和回滚也会触发跨查询的保守复核。"""
+        return (self.db, self.db.total_changes) if self.db is not None else None
+
     @asynccontextmanager
     async def read_committed(self) -> AsyncIterator[aiosqlite.Connection]:
         """共享连接读取已发布的数据。只包围查询和取行，锁内不再取连接或等待外部处理。"""
@@ -161,6 +166,8 @@ class MemoryConnectionManager:
                 await db.execute("PRAGMA journal_mode=WAL;")
                 await db.execute("PRAGMA synchronous=NORMAL;")
                 await db.execute("PRAGMA busy_timeout=5000;")
+                # 全文与向量索引共用该连接，按需保留至多约 16 MiB 热页，不缓存查询结果。
+                await db.execute("PRAGMA cache_size=-16384;")
                 self.vec_available = await self._load_vec_extension(db)
 
                 if not self.initialized:

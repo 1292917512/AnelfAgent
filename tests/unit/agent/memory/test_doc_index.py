@@ -16,7 +16,24 @@ from agent.memory.doc_extract import extract_document_text
 from agent.memory.embedding import Embedder
 from agent.memory.memory_store import MemoryStore
 from agent.memory.memory_sync import index_single_file, sync_files
-from agent.memory.memory_utils import list_indexable_files, pack_embedding
+from agent.memory.memory_utils import file_signature, indexed_signatures, list_indexable_files, pack_embedding
+
+
+def test_signature_batch_preserves_parent_boundaries_and_rechecks_each_call(tmp_path: Path) -> None:
+    root = (tmp_path / "docs").resolve()
+    folder = root / "notes"
+    folder.mkdir(parents=True)
+    outside = tmp_path / "unindexed.md"
+    outside.write_text("other", encoding="utf-8")
+    paths = [root / "a.md", folder / "b.md", folder / "c.md"]
+    for path in paths:
+        path.write_text("first", encoding="utf-8")
+    indexed = {"uploads/docs/" + path.relative_to(root).as_posix(): path for path in paths}
+    keys = [*indexed, *indexed, "uploads/docs/../unindexed.md", "uploads/docs/notes/../../unindexed.md",
+            "uploads/docs/" + outside.as_posix(), "uploads/docs/notes/.", "memory/a.md"]
+    assert indexed_signatures(keys, docs_root=root) == {k: file_signature(p.stat()) for k, p in indexed.items()}
+    paths[-1].write_text("replacement", encoding="utf-8")
+    assert indexed_signatures(keys, docs_root=root) == {k: file_signature(p.stat()) for k, p in indexed.items()}
 
 
 @pytest.fixture

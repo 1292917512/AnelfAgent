@@ -25,6 +25,40 @@ def test_unknown_projection_keeps_text_and_conservative_privacy() -> None:
     assert recall_projection(CogneeRecallItem(id="graph:1", content=text)) == {"snippet": text, "sensitivity": "private"}
 
 
+async def test_file_timeout_still_checks_sibling_revisions(store: MemoryStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from agent.memory.memory_types import MemoryEntry, MemorySearchResult, MemoryType
+    from agent.memory.memory_utils import FileSignature
+    from agent.memory.recall_materials import verify_sources
+
+    hits = [MemorySearchResult(id="file", source="file", snippet="摘录", score=1.,
+                               file_signature=FileSignature(1, 1, 1, 1, 1))]
+    for text in ("有效材料", "已过时的材料"):
+        entry = MemoryEntry(memory_type=MemoryType.SEMANTIC, content=text)
+        entry.id = await store.add(entry)
+        hits.append(MemorySearchResult.from_entry(entry, 1.))
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10.
+    timeout_at = asyncio.timeout_at
+    guards: list[asyncio.Timeout] = []
+
+    def instrument(when: float | None) -> asyncio.Timeout:
+        guards.append(timeout_at(when))
+        return guards[-1]
+
+    async def slow(*args: object) -> None:
+        guard = guards[-1]
+        assert guard.when() is not None and guard.when() < deadline
+        await store.delete(entry.id)
+        guard.reschedule(loop.time())
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(asyncio, "timeout_at", instrument)
+    monkeypatch.setattr("agent.memory.recall_materials.recheck_note_hits", slow)
+    assert await verify_sources(store, hits, deadline=deadline) == [hits[1]]
+
+
 async def test_extension_tags_remain_visible_and_separate_evidence_identity():
     from agent.memory.memory_types import MemorySearchResult
     from agent.memory.recall_format import format_recall_line, format_recall_result
@@ -134,23 +168,24 @@ async def test_projection_roundtrip_preserves_attribution_and_privacy(store) -> 
 
     metadata = capture_origin("group_qq:789", [{"id": 41, "ts_ns": 1_700_000_000_000_000_000}])
     metadata.update(sensitivity="private", activity_date="2023-11-13", temporal_scope="state")
-    entry = MemoryEntry(id=7, memory_type=MemoryType.EPISODIC, content="暂住朋友家", source="auto_capture",
+    entry = MemoryEntry(memory_type=MemoryType.EPISODIC, content="暂住朋友家", source="auto_capture",
                         tags=["group:qq:789", "user:qq:123"], metadata=metadata, timestamp=1_700_000_000)
+    entry.id = await store.add(entry)
     native = MemorySearchResult.from_entry(entry, .8)
-    document = memory_document(entry_projection_payload(entry, 7))
+    document = memory_document(entry_projection_payload(entry, entry.id))
     assert document.text == entry.content
     projected = MemorySearchResult.model_validate({
         **recall_projection(CogneeRecallItem(id="chunk:1", content=document.text,
             metadata={"anelf_attribution": document.attribution})),
         "id": "chunk:1", "source": "cognee_chunk", "score": .7,
     })
-    assert projected.memory_reference() == "mem:7"
+    assert projected.memory_reference() == f"mem:{entry.id}"
     assert projected.content_key() == native.content_key()
     assert projected.sensitivity == "private"
     assert projected.timestamp == entry.timestamp
     for result in (native, projected):
         text = (await MemoryRetriever(store, None).format_results([result]))[0]["content"]
-        assert "mem:7" in text and "[channel:qq][uid:123]" in text
+        assert f"mem:{entry.id}" in text and "[channel:qq][uid:123]" in text
         assert "材料[scope:group_qq:789]" in text
         assert "发生于 2023-11-13" in text and "过去时·可能已变" in text and "私事" in text
         assert text.index("私事") < text.index("暂住朋友家")

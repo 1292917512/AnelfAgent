@@ -18,7 +18,14 @@ from .dated_recall import calendar_guide, calendar_window, include_calendar_sour
 from .evidence_sources import review_sources
 from .memory_types import MemorySearchResult
 from .recall_format import interval_guide
-from .recall_policy import RECENT_BACKFILL_LIMIT, RecallPolicy, lookup_focus, read_supplement, reference_note_dirs
+from .recall_policy import (
+    RECENT_BACKFILL_LIMIT,
+    RecallPolicy,
+    lookup_focus,
+    read_supplement,
+    reference_note_dirs,
+    search_deadline,
+)
 from .recall_search import prefetch_vector, recall_vector
 from .scope_tags import boost_scope_matches, scope_tags_from_entity_scopes
 from .store.identifiers import exact_targets, literal_tokens
@@ -91,6 +98,7 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
                        query_vec_task: asyncio.Future[list[float] | None] | None = None) -> tuple[list[dict], list[dict]]:
     """按强度选择本地召回路径，标签采用精确交集并保留来源。"""
     store = retriever._store
+    cutoff = search_deadline(asyncio.get_running_loop().time(), deadline) if deadline is not None else None
     profiles: list[dict] = []
     tagged: list[MemorySearchResult] = []
     found: list[MemorySearchResult] = []
@@ -103,18 +111,18 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
     async def load_profiles() -> None:
         nonlocal profiles
         profiles = await read_supplement(
-            retriever._load_entity_profiles([scope, *related_scopes], focus), deadline, [], "实体画像",
+            retriever._load_entity_profiles([scope, *related_scopes], focus), cutoff, [], "实体画像",
         )
 
     async def load_tags() -> None:
         limit = min(k, RECENT_BACKFILL_LIMIT) if query else k
-        entries = await read_supplement(store.search_by_tags(list(policy.tags), limit=limit), deadline, [], "精确标签")
+        entries = await read_supplement(store.search_by_tags(list(policy.tags), limit=limit), cutoff, [], "精确标签")
         flags = {"recent": True} if query else None
         tagged.extend(MemorySearchResult.from_entry(entry, 1, flags=flags) for entry in entries)
 
     async def search() -> None:
         candidates: list[MemorySearchResult] | None = [] if lookup_focus(scope) else None
-        hits = await search_local(retriever, query, tags=policy.tags, window=window, deadline=deadline,
+        hits = await search_local(retriever, query, tags=policy.tags, window=window, deadline=cutoff,
                                   evidence_candidates=candidates, focus=focus,
                                   query_vec_task=query_vec_task)
         hits = boost_scope_matches(hits, scope_tags_from_entity_scopes([scope, *related_scopes]))
@@ -123,7 +131,7 @@ async def recall_local(retriever: MemoryRetriever, conversation: list[dict], *, 
         found.extend(hits)
 
     async with asyncio.TaskGroup() as tasks:
-        pins = tasks.create_task(read_supplement(retriever.load_permanent_pins(), deadline, [], "永久记忆"))
+        pins = tasks.create_task(read_supplement(retriever.load_permanent_pins(), cutoff, [], "永久记忆"))
         if policy.level != "off":
             tasks.create_task(load_tags() if policy.tags else load_profiles())
             if query:

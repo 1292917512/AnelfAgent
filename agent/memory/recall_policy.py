@@ -28,6 +28,12 @@ RECENT_BACKFILL_LIMIT = 2
 _T = TypeVar("_T")
 _DEFAULT_PLAN_SECONDS = 30.0
 _DEFAULT_SEARCH_SECONDS = 5.0
+MATERIAL_RESERVE = 0.15
+
+
+def search_deadline(now: float, deadline: float) -> float:
+    """在同一个总时限内为原件复核留出最多 150 毫秒，短请求按剩余时间等比缩短。"""
+    return deadline - min(MATERIAL_RESERVE, max(0.0, deadline - now) * 0.1)
 
 
 def recall_timeout_seconds(*, planning: bool = False) -> float:

@@ -7,6 +7,7 @@ Token 影响：去重后对主结果应用条数预算，关联与原文回查�
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from core.sanitizer import sanitize_for_context
@@ -18,7 +19,7 @@ from .note_navigation import recheck_note_hits, resolve_note_links
 from .probe_render import RecallDelta
 from .provenance import visible_captures
 from .recall_format import format_recall_line
-from .recall_policy import read_supplement
+from .recall_policy import read_supplement, search_deadline
 
 if TYPE_CHECKING:
     from .graph.store import GraphStore
@@ -53,18 +54,32 @@ def _select(results: list[MemorySearchResult], limit: int | None) -> list[Memory
     return selected
 
 
+async def verify_sources(
+    store: MemoryStore, results: list[MemorySearchResult], *, deadline: float | None = None,
+) -> list[MemorySearchResult]:
+    """检索和交付之间可能等待模型，按所见版本复核，绝不把旧评分转交给新正文。"""
+    current = results
+    if any(hit.file_signature is not None for hit in current):
+        until = deadline
+        if deadline is not None and any(hit.revision_key() for hit in current):
+            until = search_deadline(asyncio.get_running_loop().time(), deadline)
+        current = await read_supplement(
+            recheck_note_hits(store, current), until,
+            [hit for hit in current if hit.file_signature is None], "文件原文复核",
+        )
+    revisions = [hit.revision_key() for hit in current]
+    if ids := list(dict.fromkeys(key[0] for key in revisions if key)):
+        active = await read_supplement(store.active_revisions(ids), deadline, set(), "记忆修订复核")
+        current = [hit for hit, key in zip(current, revisions, strict=True) if key is None or key in active]
+    return await visible_captures(current, deadline=deadline)
+
+
 async def prepare_materials(
     store: MemoryStore, results: list[MemorySearchResult], scope: str, *,
     limit: int | None = None, deadline: float | None = None,
 ) -> list[MemorySearchResult]:
     """按当前修订核实原文，先分配主结果名额，只有留下的便签才展开一跳引用。"""
-    current = [hit for hit in results if HUB_TAG not in hit.tags]
-    if any(hit.file_signature is not None for hit in current):
-        current = await read_supplement(
-            recheck_note_hits(store, current), deadline,
-            [hit for hit in current if hit.file_signature is None], "文件原文复核",
-        )
-    current = await visible_captures(current, deadline=deadline)
+    current = await verify_sources(store, [hit for hit in results if HUB_TAG not in hit.tags], deadline=deadline)
     current = _select(compact_file_passages(current), limit)
     if any(hit.note_references for hit in current):
         linked = await read_supplement(resolve_note_links(store, current, scope), deadline, [], "便签原文回读")

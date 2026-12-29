@@ -28,7 +28,7 @@ from core.log import log
 from .hub import HUB_TAG
 from .memory_types import GOAL_SOURCE, MemorySearchResult, MemoryType
 from .provenance import origins_from
-from .recall_policy import LookupFocus, lookup_focus
+from .recall_policy import MATERIAL_RESERVE, LookupFocus, lookup_focus
 from .store.tokenizer import tokenize_for_query
 
 if TYPE_CHECKING:
@@ -76,7 +76,7 @@ async def current_sources(store: MemoryStore, snapshots: list[MemorySearchResult
 def evidence_deadline(now: float, deadline: float | None) -> float:
     """可选的重排、复核和追证各至多一秒，并为后续原文装配留出时间。"""
     end = now + _EVIDENCE_WINDOW
-    return min(end, deadline - 0.15) if deadline is not None else end
+    return min(end, deadline - MATERIAL_RESERVE) if deadline is not None else end
 
 
 async def judge_evidence(

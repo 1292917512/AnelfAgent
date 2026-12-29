@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Iterable
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -146,6 +147,42 @@ async def test_timely_vector_merges_into_prepared_text_pool(
     )
     assert result[0].id == f"mem:{match}"
     lexical.assert_awaited_once()
+
+
+@pytest.mark.parametrize("action", ["update", "pending", "delete", "withdraw", "access"])
+async def test_revision_changes_while_vector_is_in_flight(store: MemoryStore, action: str) -> None:
+    from agent.memory.recall_materials import prepare_materials
+
+    mid = await _add(store, "陶艺展的作品在东馆。", .86)
+    first = await store.search_unified("陶艺展")
+    entry = await store.get(mid)
+    assert entry and first[0].version == 1
+
+    async def finish(contents: Iterable[str]) -> list[float]:
+        assert entry.content in contents
+        if action == "delete":
+            assert await store.delete(mid)
+        elif action == "withdraw":
+            await store.update_importance(mid, 0.)
+        elif action == "access":
+            await store.record_access([mid])
+        else:
+            entry.content = "展品搬到了北楼。"
+            assert await store.update(entry, new_embedding=_QUERY if action == "update" else None)
+        return _QUERY
+
+    evidence: list[MemorySearchResult] = []
+    hits = await store.search_unified("陶艺展", finish, evidence_candidates=evidence)
+    assert evidence == hits
+    assert await prepare_materials(store, first, "") == (first if action == "access" else [])
+    if action == "update":
+        fresh, = hits
+        assert fresh.version == 2 and fresh.snippet == entry.content
+        assert fresh.signals and fresh.signals.vector_rank == 1 and fresh.signals.text_rank is None
+    elif action == "access":
+        assert hits[0].version == 1 and hits[0].snippet == entry.content
+    else:
+        assert not hits
 
 
 async def test_short_reference_reaches_the_fts_pool_before_ranking(store: MemoryStore) -> None:
@@ -447,6 +484,18 @@ async def test_same_evidence_competes_across_sources_during_backfill(
         assert "signals" not in first.model_dump()
 
 
+@pytest.mark.parametrize("filter_key", ["query_tags", "require_tags"])
+async def test_tag_only_evidence_distinguishes_missing_and_distant_vectors(store: MemoryStore, filter_key: str) -> None:
+    tags = ["topic:venue"]
+    for name, vector in [("missing", None), ("distant", [0., 1.]), ("near", _QUERY)]:
+        await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content=name, tags=tags, embedding=vector))
+    results = await store.search_unified("无关词", _QUERY, **{filter_key: tags})
+    assert {r.snippet: r.signals.vector_state for r in results if r.signals} == {
+        "missing": "pending", "distant": "outside", "near": "matched",
+    }
+    assert all(r.signals and r.signals.text_rank is None for r in results)
+
+
 async def test_vector_neighbour_can_have_text_support_outside_fts_cutoff(store: MemoryStore) -> None:
     from agent.memory.store.ranking import AutoRecall
 
@@ -488,7 +537,7 @@ async def test_current_input_support_is_distinct_from_shared_history(store: Memo
         assert any(item.id == f"mem:{previous}" and not item.signals.foreground for item in hits)
 
 
-def test_dialogue_alignment_requires_paired_same_space_and_revision() -> None:
+def test_dialogue_alignment_requires_paired_same_space_and_revision(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent.memory.store.fts import LexicalQuery
     from agent.memory.store.ranking import AutoRecall, Candidate
     from agent.vector_space import VectorSpace
@@ -513,6 +562,12 @@ def test_dialogue_alignment_requires_paired_same_space_and_revision() -> None:
     assert base[0].score > planned[0].score == .8
     assert base[2].score < planned[2].score == .8
     assert base[3] == hits[3]
+
+    monkeypatch.setattr("agent.memory.store.ranking._weight", lambda name, default: 0.0)
+    disabled = AutoRecall(context=selection.context, focus=selection.focus)
+    disabled.observe(selection.context, space, candidates)
+    disabled.observe(selection.focus, space, candidates)
+    assert disabled.align(lanes, 1) == lanes
 
 
 def test_headings_contribute_only_with_visible_prose_and_complete_words() -> None:

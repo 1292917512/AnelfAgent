@@ -303,16 +303,24 @@ async def test_concurrent_turns_isolate_overrides_and_cancel_probe():
     await asyncio.gather(first(), second())
 
 
+async def _seed_recall_lanes(store, monkeypatch):
+    """各路使用真实已提交的不同原件，分别模拟检索耗尽预算和存储故障。"""
+    pin = MemoryEntry(memory_type=MemoryType.PERMANENT, content="固定纪律", tags=["user:qq:1"])
+    tagged = MemoryEntry(memory_type=MemoryType.SEMANTIC, content="标签事实", tags=["project:test"])
+    direct = MemoryEntry(memory_type=MemoryType.SEMANTIC, content="混合搜索事实")
+    for entry in (pin, tagged, direct):
+        entry.id = await store.add(entry)
+    hit = MemorySearchResult.from_entry(direct, 1.)
+    monkeypatch.setattr(store, "list_recent", AsyncMock(return_value=[pin]))
+    monkeypatch.setattr(store, "search_by_tags", AsyncMock(return_value=[tagged]))
+    monkeypatch.setattr(store, "search_unified", AsyncMock(return_value=[hit]))
+    return MemoryRetriever(store, SimpleNamespace(embed_query=AsyncMock(return_value=None)))
+
+
 @pytest.mark.parametrize("stalled", ["search_unified", "search_by_tags", "list_recent", "get_nodes_by_keys"])
-async def test_local_timeout_preserves_sibling_evidence(stalled, monkeypatch):
+async def test_local_timeout_preserves_sibling_evidence(store, stalled, monkeypatch):
     """将实际进入慢分支的计时器提前到期，不依赖 CI 的调度精度。"""
-    pin = MemoryEntry(id=1, memory_type=MemoryType.PERMANENT, content="固定纪律", tags=["user:qq:1"])
-    tagged = MemoryEntry(id=2, memory_type=MemoryType.SEMANTIC, content="标签事实", tags=["project:test"])
-    hit = MemorySearchResult(id="mem:3", score=1, snippet="混合搜索事实")
-    graph = SimpleNamespace(get_nodes_by_keys=AsyncMock(return_value={}))
-    store = SimpleNamespace(graph=graph, list_recent=AsyncMock(return_value=[pin]),
-                            search_by_tags=AsyncMock(return_value=[tagged]), search_unified=AsyncMock(return_value=[hit]))
-    retriever = MemoryRetriever(store, SimpleNamespace(embed_query=AsyncMock(return_value=None)))
+    retriever = await _seed_recall_lanes(store, monkeypatch)
     loop = asyncio.get_running_loop()
     cutoff = loop.time() + 60
     timer = asyncio.timeout_at
@@ -326,7 +334,10 @@ async def test_local_timeout_preserves_sibling_evidence(stalled, monkeypatch):
 
     async def slow(*args, **kwargs):
         guard = guards[asyncio.current_task()]
-        assert guard.when() == cutoff
+        if stalled == "get_nodes_by_keys":
+            assert guard.when() == cutoff
+        else:
+            assert loop.time() < guard.when() < cutoff
         guard.reschedule(loop.time())
         try:
             await asyncio.Event().wait()
@@ -334,7 +345,7 @@ async def test_local_timeout_preserves_sibling_evidence(stalled, monkeypatch):
             cancelled.set()
 
     monkeypatch.setattr(asyncio, "timeout_at", instrument)
-    monkeypatch.setattr(graph if stalled == "get_nodes_by_keys" else store, stalled, slow)
+    monkeypatch.setattr(store.graph if stalled == "get_nodes_by_keys" else store, stalled, slow)
     _, messages = await asyncio.wait_for(recall_local(
         retriever, [{"role": "user", "content": "查一下这个项目之前的设计记录"}], scope="", related_scopes=[],
         policy=RecallPolicy(level="fast", tags=("project:test",)), deadline=cutoff,
@@ -379,18 +390,14 @@ async def test_fast_tagged_question_keeps_the_ranked_cross_group_source_before_r
 
 
 @pytest.mark.parametrize("failed", ["search_by_tags", "search_unified"])
-async def test_local_storage_error_keeps_the_other_lookup(failed):
+async def test_local_storage_error_keeps_the_other_lookup(store, failed, monkeypatch):
     async def unavailable(*args, **kwargs):
         if failed == "search_by_tags":
             raise sqlite3.OperationalError("database is locked")
         raise OSError("file unavailable")
 
-    tagged = MemoryEntry(id=2, memory_type=MemoryType.SEMANTIC, content="标签事实", tags=["project:test"])
-    hit = MemorySearchResult(id="mem:3", score=1, snippet="混合搜索事实")
-    store = SimpleNamespace(graph=None, list_recent=AsyncMock(return_value=[]),
-                            search_by_tags=AsyncMock(return_value=[tagged]), search_unified=AsyncMock(return_value=[hit]))
-    setattr(store, failed, unavailable)
-    retriever = MemoryRetriever(store, SimpleNamespace(embed_query=AsyncMock(return_value=None)))
+    retriever = await _seed_recall_lanes(store, monkeypatch)
+    monkeypatch.setattr(store, failed, unavailable)
     _, messages = await recall_local(
         retriever, [{"role": "user", "content": "之前的设计记录"}], scope="", related_scopes=[],
         policy=RecallPolicy(level="fast", tags=("project:test",)),

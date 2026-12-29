@@ -77,7 +77,8 @@ class AutoRecall:
 
     def observe(self, query: str, space: VectorSpace | None, candidates: list[Candidate]) -> None:
         """只暂存连续对话和当前句的已测近邻，不保留正文、向量或规划分支。"""
-        if space and self.context and self.focus != self.context and query in (self.context, self.focus):
+        if (space and self.context and self.focus != self.context and query in (self.context, self.focus)
+                and _weight("vec", .6)):
             self._measured[query] = (space, {
                 _revision(c.item): c.signals.similarity for c in candidates if c.signals.similarity is not None
             })

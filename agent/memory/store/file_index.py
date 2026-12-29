@@ -266,7 +266,7 @@ class FileIndexStore:
     ) -> list[Dict[str, Any]]:
         """在 chunks 表中执行向量搜索：优先 sqlite-vec 索引，降级分批全表扫描。"""
         await self._conn.get_db()
-        if not query_vec or not self._conn.vectors.accepts(query_vec):
+        if limit <= 0 or not query_vec or not self._conn.vectors.accepts(query_vec):
             return []
         if self._conn.vec_available and self._conn.vec_dims == len(query_vec):
             try:
@@ -338,34 +338,15 @@ class FileIndexStore:
             # 常规 KNN 不构造全库 ID 集，失效文件在截取最近邻前排除。
             candidates = ""
             if path_filter or await db.execute_fetchall("SELECT 1 FROM files WHERE stale=1 LIMIT 1"):
-                candidates = (f" AND chunk_id IN (SELECT c.id FROM chunks c {_CURRENT_INDEX}"
+                candidates = (f" AND v.chunk_id IN (SELECT c.id FROM chunks c {_CURRENT_INDEX}"
                               f" AND c.embedding IS NOT NULL{path_filter})")
-            vec_rows = list(await db.execute_fetchall(
-                "SELECT chunk_id, distance FROM chunks_vec "
-                f"WHERE embedding MATCH ? AND k = ?{candidates} ORDER BY distance",
-                (pack_embedding(query_vec), max(1, limit), *params),
-            ))
-            if not vec_rows:
-                return []
-            ids = [str(r["chunk_id"]) for r in vec_rows]
-            placeholders = ",".join("?" for _ in ids)
+            # 固定由 KNN 驱动关联，距离和原件来自同一条语句，避免按每个分块重复搜索。
             rows = await db.execute_fetchall(
-                f"SELECT {_CHUNK_FIELDS} FROM chunks c {_CURRENT_INDEX} AND c.id IN ({placeholders}){path_filter}",
-                (*ids, *params),
+                f"SELECT {_CHUNK_FIELDS}, v.distance FROM chunks_vec v CROSS JOIN chunks c ON c.id=v.chunk_id "
+                f"{_CURRENT_INDEX} AND v.embedding MATCH ? AND v.k=?{candidates} ORDER BY v.distance",
+                (pack_embedding(query_vec), max(1, limit), *params),
             )
-        chunk_rows = {str(row["id"]): row for row in rows}
-
-        scored: list[Dict[str, Any]] = []
-        for r in vec_rows:
-            score = 1.0 - float(r["distance"])
-            if score < min_score:
-                continue
-            row = chunk_rows.get(str(r["chunk_id"]))
-            if row is None:
-                continue
-            scored.append(_chunk_hit(row, score))
-        scored.sort(key=lambda x: x["score"], reverse=True)
-        return scored[:limit]
+        return [_chunk_hit(row, score) for row in rows if (score := 1. - float(row["distance"])) >= min_score]
 
     async def search_tagged_sections(self, query: LexicalQuery, tags: TagQuery, limit: int,
                                      excluded: tuple[str, ...]) -> list[Dict[str, Any]]:

@@ -54,6 +54,7 @@ from .recall_policy import (
     read_supplement,
     recall_timeout_seconds,
     reference_note_dirs,
+    search_deadline,
     wants_evidence_followup,
 )
 from .recall_search import RecallSearch, SearchTask, prepare_query, rerank_candidates
@@ -205,7 +206,8 @@ class MemoryRetriever:
             t0 = loop.time()
             query = self._extract_query(conversation)
             recall_timeout = recall_timeout_seconds(planning=bool(query))
-            cutoff = min(deadline, t0 + recall_timeout) if deadline is not None else t0 + recall_timeout
+            finish_by = min(deadline, t0 + recall_timeout) if deadline is not None else t0 + recall_timeout
+            cutoff = search_deadline(t0, finish_by)
             search_window = recall_timeout_seconds()
             base_deadline = min(cutoff, t0 + search_window)
             focus_query = self._extract_focus_query(conversation)
@@ -217,7 +219,7 @@ class MemoryRetriever:
             pins_task = track(read_supplement(self.load_permanent_pins(), base_deadline, [], "永久记忆"))
             if not query:
                 log("💾 被动召回: 无有效查询，回退近期记忆", tag="思维")
-                fallback = await self._fallback_recent(k, scope=entity_scope, pins=await pins_task, deadline=cutoff)
+                fallback = await self._fallback_recent(k, scope=entity_scope, pins=await pins_task, deadline=finish_by)
                 return await profiles_task, fallback
 
             log(f"💾 被动召回: \"{query[:50]}\" (embedding={'是' if self._embedder.available else '否'})", tag="思维")
@@ -250,7 +252,7 @@ class MemoryRetriever:
                     log(f"首轮深探失败: {exc}", "DEBUG", tag="记忆")
 
             async def planned_recall() -> List[MemorySearchResult]:
-                nonlocal plan, probe_task, cutoff
+                nonlocal plan, probe_task, cutoff, finish_by
                 if loop.time() >= cutoff:
                     return []
                 plan_task = track(self.plan_retrieval(query, timeout=plan_budget))
@@ -265,7 +267,9 @@ class MemoryRetriever:
                     plan = await asyncio.wait_for(plan_task, timeout=min(plan_budget + 1.0, max(0.0, cutoff - loop.time())))
                 except TimeoutError:
                     log(f"检索规划超时（{plan_budget:.1f}s），回退原查询", "WARNING", tag="思维")
-                cutoff = min(cutoff, loop.time() + search_window)
+                now = loop.time()
+                finish_by = min(finish_by, now + search_window)
+                cutoff = min(cutoff, search_deadline(now, finish_by))
                 if plan_ready is not None and not plan_ready.done():
                     plan_ready.set_result(list(plan.queries))
                 if probe_enabled:
@@ -307,7 +311,7 @@ class MemoryRetriever:
             policy = current_recall_policy(entity_scope)
             reranked = None
             if policy.level == "deep":
-                reranked = await rerank_candidates(self._models, query, results, k, deadline=cutoff)
+                reranked = await rerank_candidates(self._models, query, results, k, deadline=finish_by)
                 if reranked:
                     results = reranked
                     evidence_candidates = None
@@ -320,11 +324,11 @@ class MemoryRetriever:
                 pinned = await pins_task
                 if search.selection.discarded or lookup_focus(entity_scope):
                     log("💾 无可用事实证据，保留固定记忆", tag="思维")
-                    fallback = await self.format_results(pinned, scope=entity_scope, deadline=cutoff)
+                    fallback = await self.format_results(pinned, scope=entity_scope, deadline=finish_by)
                 else:
                     log("💾 统一搜索无结果，回退近期记忆", tag="思维")
                     fallback = await self._fallback_recent(
-                        min(k, RECENT_BACKFILL_LIMIT), scope=entity_scope, pins=pinned, deadline=cutoff,
+                        min(k, RECENT_BACKFILL_LIMIT), scope=entity_scope, pins=pinned, deadline=finish_by,
                     )
                 entity_msgs = await profiles_task
                 if probe_task is not None:
@@ -335,14 +339,14 @@ class MemoryRetriever:
             retrieved = {key for hit in results if (key := hit.access_key())}
             if native_candidates and not window and not plan.time_sensitive and wants_evidence_followup(entity_scope):
                 followed = await follow_evidence(
-                    self._store, query, entity_scope, native_candidates, results, limit=k, deadline=cutoff,
+                    self._store, query, entity_scope, native_candidates, results, limit=k, deadline=finish_by,
                     lexical_sources=evidence_candidates,
                 )
                 if wants_evidence_followup(entity_scope):
                     results = followed
             elif evidence_candidates and lookup_focus(entity_scope) and not window and not plan.time_sensitive:
                 results = await review_sources(self._store, query, entity_scope, results, evidence_candidates,
-                                               limit=k, deadline=cutoff)
+                                               limit=k, deadline=finish_by)
 
             local_followup = (not reranked and undated_followup_question(focus_query) if plan.time_sensitive
                               else not wants_evidence_followup(entity_scope))
@@ -350,7 +354,7 @@ class MemoryRetriever:
                     and policy.level == "deep" and not policy.tags and not any(h.note_references for h in results)):
                 seeds = results if plan.time_sensitive else native_candidates or results
                 results = await follow_evidence(self._store, focus_query or query, entity_scope, seeds, results,
-                                                limit=k, deadline=cutoff, lexical_sources=evidence_candidates,
+                                                limit=k, deadline=finish_by, lexical_sources=evidence_candidates,
                                                 mode="links" if reranked else "local")
 
             user_text = latest_user_text(conversation)
@@ -364,7 +368,7 @@ class MemoryRetriever:
                     log(f"便签关联文件暂不可读：{type(exc).__name__}", "DEBUG", tag="记忆")
 
             memory_msgs = await self.format_results(
-                [*await pins_task, *results], scope=entity_scope, deadline=cutoff, limit=k, retrieved=retrieved,
+                [*await pins_task, *results], scope=entity_scope, deadline=finish_by, limit=k, retrieved=retrieved,
             )
             entity_msgs = await profiles_task
             if probe_task is not None:
@@ -487,8 +491,10 @@ class MemoryRetriever:
         deadline: float | None = None,
     ) -> list[dict]:
         results = list(pins or ())
-        if deadline is None or asyncio.get_running_loop().time() < deadline:
-            entries = await read_supplement(self._store.list_recent(limit=limit), deadline, [], "近期记忆")
+        now = asyncio.get_running_loop().time()
+        if deadline is None or now < deadline:
+            until = search_deadline(now, deadline) if deadline is not None else None
+            entries = await read_supplement(self._store.list_recent(limit=limit), until, [], "近期记忆")
             results.extend(MemorySearchResult.from_entry(entry, 1, flags={"recent": True}) for entry in entries)
         return await self.format_results(results, scope=scope, deadline=deadline)
 

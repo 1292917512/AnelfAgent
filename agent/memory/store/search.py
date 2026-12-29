@@ -21,6 +21,8 @@ from itertools import chain
 from sqlite3 import Row
 from typing import Any, Dict, Optional
 
+import aiosqlite
+
 from core.log import log
 from core.sqlite_utils import escape_like
 
@@ -28,7 +30,7 @@ from .. import metrics
 from ..event_time import matches_event_day
 from ..memory_types import MemoryEntry, MemorySearchResult, MemoryType
 from ..memory_utils import pack_embedding, rank_embedding_blobs
-from ..provenance import visible_captures
+from ..provenance import requires_capture_review, visible_captures
 from ..tag_query import TagQuery
 from ._shared import (
     ACTIVITY_DAY_SQL,
@@ -55,6 +57,7 @@ from .tag_intel import TagIntelligence
 PendingVector = Callable[[Iterable[str]], Awaitable[list[float] | None]]
 _MemoryText = tuple[list[tuple[MemoryEntry, float]], set[int]]
 _MEMORY_POOL_FACTOR = 5
+_CANDIDATE_COLUMNS = f"{MEM_COLUMNS_NO_EMB}, embedding_blob IS NULL AS pending"
 
 
 def _file_candidates(text: list[dict[str, Any]], vectors: list[dict[str, Any]]) -> list[Candidate]:
@@ -71,6 +74,13 @@ def _file_candidates(text: list[dict[str, Any]], vectors: list[dict[str, Any]]) 
                     note_references=row.get("note_references", ()), note_conclusion=row.get("note_conclusion"),
                     provenance=row.get("provenance", {}),
                 ))
+            elif isinstance(previous := pool[cid].item, MemorySearchResult) and (
+                previous.file_signature != row.get("file_signature") or previous.path != row.get("path", "")
+                or previous.snippet != row.get("snippet", "")
+            ):
+                # 文件时间戳不保证单调。两路观察到不同快照时不能把其中一版的距离交给另一版。
+                del pool[cid]
+                continue
             if lane is text:
                 pool[cid].text_hit(rank, row["score"], pending=row.get("pending", False))
             else:
@@ -134,6 +144,29 @@ class SearchEngine:
         self._conn = conn
         self._file_index = file_index
         self._tag_intel = TagIntelligence(conn)
+
+    async def active_revisions(self, ids: list[int]) -> set[tuple[int, int]]:
+        """只核对所见原件的有效修订，不重新加载正文或向量。"""
+        active: set[tuple[int, int]] = set()
+        async with self._conn.read_committed() as db:
+            for start in range(0, len(ids), 256):
+                batch = ids[start:start + 256]
+                placeholders = ",".join("?" for _ in batch)
+                rows = await db.execute_fetchall(
+                    f"SELECT id,version FROM memories WHERE id IN ({placeholders}) AND importance>0 "
+                    "AND json_extract(metadata_json, '$.merged_into') IS NULL", batch,
+                )
+                active.update((row[0], row[1]) for row in rows)
+        return active
+
+    async def _committed_candidates(
+        self, candidates: list[Candidate], before: tuple[aiosqlite.Connection, int] | None,
+    ) -> list[Candidate]:
+        """跨通道等待期间可能有变更。已删除或未重新编码的修订不会出现在向量结果里。"""
+        if not candidates or before == self._conn.change_token:
+            return candidates
+        active = await self.active_revisions([c.item.id for c in candidates if isinstance(c.item.id, int)])
+        return [c for c in candidates if (c.item.id, c.item.version) in active]
 
     # ------------------------------------------------------------------
     # 标签索引
@@ -258,12 +291,11 @@ class SearchEngine:
 
     async def _soft_tag_candidates(
         self, tags: list[str], *, limit: int, tag_query: TagQuery, exclude_ids: set[int] | None = None,
-    ) -> list[MemoryEntry]:
+    ) -> list[tuple[MemoryEntry, bool]]:
         """精确软标签任一命中入池，按 IDF 匹配强度限量；硬过滤先行。"""
         if not tags or limit <= 0:
             return []
         tags = list(dict.fromkeys(tags))
-        db = await self._conn.get_db()
         placeholders = ",".join("?" for _ in tags)
         hard_sql, hard_params = tag_query.sql()
         excluded = sorted(exclude_ids or ())
@@ -277,14 +309,15 @@ class SearchEngine:
                 terms.append("CASE WHEN EXISTS (SELECT 1 FROM json_each(memories.tags_json) WHERE value=?) THEN ? ELSE 0 END")
                 rank_params.extend((tag, idf_tag_score(tags, [tag], tag_df, total_docs)))
             rank_sql = "(" + " + ".join(terms) + ") DESC, "
-        rows = await (await db.execute(
-            f"SELECT {MEM_COLUMNS_NO_EMB} FROM memories WHERE importance>0 AND ({hard_sql}) "
-            f"AND EXISTS (SELECT 1 FROM json_each(memories.tags_json) WHERE value IN ({placeholders})) "
-            f"{exclude_sql} "
-            f"ORDER BY {rank_sql}ts_ns DESC, id DESC LIMIT ?",
-            (*hard_params, *tags, *excluded, *rank_params, limit),
-        )).fetchall()
-        return [row_to_entry(row, with_embedding=False) for row in rows]
+        async with self._conn.read_committed() as db:
+            rows = await db.execute_fetchall(
+                f"SELECT {_CANDIDATE_COLUMNS} FROM memories WHERE importance>0 AND ({hard_sql}) "
+                f"AND EXISTS (SELECT 1 FROM json_each(memories.tags_json) WHERE value IN ({placeholders})) "
+                f"{exclude_sql} "
+                f"ORDER BY {rank_sql}ts_ns DESC, id DESC LIMIT ?",
+                (*hard_params, *tags, *excluded, *rank_params, limit),
+            )
+        return [(row_to_entry(row, with_embedding=False), bool(row["pending"])) for row in rows]
 
     async def search_associative(
         self,
@@ -308,7 +341,7 @@ class SearchEngine:
         tag_df, total_docs = await self.get_tag_df()
         now = time.time()
         scored: list[tuple[MemoryEntry, float]] = []
-        for entry in entries:
+        for entry, _ in entries:
             if entry.id is None:
                 continue
             tag_score = idf_tag_score(tags, entry.tags, tag_df, total_docs)
@@ -329,7 +362,7 @@ class SearchEngine:
     ) -> list[tuple[MemoryEntry, float]]:
         """提供 pending_vectors 时只记录尚待向量回填的 ID，省去候选的向量读取与解包。"""
         lexical = LexicalQuery.prepare(query)
-        db = await self._conn.get_db()
+        await self._conn.get_db()
         if not self._conn.fts_available:
             return await self._search_like(lexical.raw, limit, tag_query=tag_query, pending_vectors=pending_vectors)
 
@@ -339,17 +372,18 @@ class SearchEngine:
             fts_select = ", ".join(f"m.{c.strip()}" for c in columns.split(","))
             if pending_vectors is not None:
                 fts_select += ", m.embedding_blob IS NULL AS pending"
-            rows = await lexical.rows(
-                db, f"""
-                SELECT {fts_select}, rank
-                FROM memories_fts f
-                JOIN memories m ON m.id = f.rowid
-                WHERE memories_fts MATCH ? AND m.importance > 0 AND ({tag_sql})
-                ORDER BY rank
-                LIMIT ?
-                """,
-                tag_params, limit, column="content",
-            )
+            async with self._conn.read_committed() as db:
+                rows = await lexical.rows(
+                    db, f"""
+                    SELECT {fts_select}, rank
+                    FROM memories_fts f
+                    JOIN memories m ON m.id = f.rowid
+                    WHERE memories_fts MATCH ? AND m.importance > 0 AND ({tag_sql})
+                    ORDER BY rank
+                    LIMIT ?
+                    """,
+                    tag_params, limit, column="content",
+                )
             results: list[tuple[MemoryEntry, float]] = []
             for row in rows:
                 entry = row_to_entry(row, with_embedding=pending_vectors is None)
@@ -369,7 +403,6 @@ class SearchEngine:
         self, query: str, limit: int, *, tag_query: TagQuery | None = None, pending_vectors: set[int] | None = None,
     ) -> list[tuple[MemoryEntry, float]]:
         """LIKE 回退搜索：将查询拆成关键词段，用 OR 匹配。"""
-        db = await self._conn.get_db()
         keywords = extract_like_keywords(query)
         if not keywords:
             return []
@@ -377,13 +410,13 @@ class SearchEngine:
         params: list[Any] = [f"%{escape_like(kw)}%" for kw in keywords]
         tag_sql, tag_params = (tag_query or TagQuery()).sql()
         params.extend([*tag_params, limit])
-        columns = MEM_COLUMNS if pending_vectors is None else f"{MEM_COLUMNS_NO_EMB}, embedding_blob IS NULL AS pending"
-        cursor = await db.execute(
-            f"SELECT {columns} FROM memories WHERE importance > 0 AND ({conditions}) AND ({tag_sql}) "
-            "ORDER BY ts_ns DESC LIMIT ?",
-            params,
-        )
-        rows = await cursor.fetchall()
+        columns = MEM_COLUMNS if pending_vectors is None else _CANDIDATE_COLUMNS
+        async with self._conn.read_committed() as db:
+            rows = await db.execute_fetchall(
+                f"SELECT {columns} FROM memories WHERE importance > 0 AND ({conditions}) AND ({tag_sql}) "
+                "ORDER BY ts_ns DESC LIMIT ?",
+                params,
+            )
         if pending_vectors is not None:
             pending_vectors.update(int(r["id"]) for r in rows if r["pending"])
         return [(row_to_entry(r, with_embedding=pending_vectors is None), 0.5) for r in rows]
@@ -448,14 +481,13 @@ class SearchEngine:
         tag_query: TagQuery | None = None,
     ) -> tuple[list[Row], int]:
         """按 id 游标取一批带向量的记忆（keyset 分页），返回 (行, 新游标)。"""
-        db = await self._conn.get_db()
         tag_sql, tag_params = (tag_query or TagQuery()).sql()
-        cursor = await db.execute(
-            f"SELECT {MEM_COLUMNS} FROM memories WHERE embedding_blob IS NOT NULL "
-            f"AND importance > 0 AND id > ? AND ({tag_sql}) ORDER BY id LIMIT ?",
-            (last_id, *tag_params, batch_size),
-        )
-        rows = list(await cursor.fetchall())
+        async with self._conn.read_committed() as db:
+            rows = list(await db.execute_fetchall(
+                f"SELECT {MEM_COLUMNS} FROM memories WHERE embedding_blob IS NOT NULL "
+                f"AND importance > 0 AND id > ? AND ({tag_sql}) ORDER BY id LIMIT ?",
+                (last_id, *tag_params, batch_size),
+            ))
         new_last = int(rows[-1]["id"]) if rows else last_id
         return rows, new_last
 
@@ -469,31 +501,19 @@ class SearchEngine:
         with_embedding: bool = True,
     ) -> list[tuple[MemoryEntry, float]]:
         """通过 rowid 子查询预过滤，再由 vec0 求精确 top-k，稀有标签不欠召回。"""
-        db = await self._conn.get_db()
         tag_sql, tag_params = (tag_query or TagQuery()).sql()
-        cursor = await db.execute(
-            "SELECT rowid, distance FROM memories_vec WHERE embedding MATCH ? AND k = ? "
-            "AND rowid IN (SELECT id FROM memories WHERE importance > 0 "
-            f"AND embedding_blob IS NOT NULL AND ({tag_sql})) ORDER BY distance",
-            (pack_embedding(query_vec), limit, *tag_params),
-        )
-        vec_rows = await cursor.fetchall()
-        if not vec_rows:
-            return []
-
-        scores = [(int(row["rowid"]), 1.0 - float(row["distance"])) for row in vec_rows]
-        ids = [mid for mid, score in scores if score >= min_score]
-        if not ids:
-            return []
         columns = MEM_COLUMNS if with_embedding else MEM_COLUMNS_NO_EMB
-        placeholders = ",".join("?" for _ in ids)
-        cursor = await db.execute(
-            f"SELECT {columns} FROM memories "
-            f"WHERE importance > 0 AND embedding_blob IS NOT NULL AND id IN ({placeholders}) AND ({tag_sql})",
-            [*ids, *tag_params],
-        )
-        entries = {int(row["id"]): row_to_entry(row, with_embedding=with_embedding) for row in await cursor.fetchall()}
-        return [(entries[mid], score) for mid, score in scores if mid in entries]
+        async with self._conn.read_committed() as db:
+            # 先让 vec0 在合格的 rowid 中选近邻，再在同一快照中只取这些行的正文和版本。
+            rows = await db.execute_fetchall(
+                f"SELECT {columns}, v.distance FROM memories_vec v CROSS JOIN memories m ON m.id=v.rowid "
+                "WHERE v.embedding MATCH ? AND v.k = ? AND v.rowid IN ("
+                "SELECT id FROM memories WHERE importance > 0 AND embedding_blob IS NOT NULL "
+                f"AND ({tag_sql})) ORDER BY v.distance",
+                (pack_embedding(query_vec), limit, *tag_params),
+            )
+        return [(row_to_entry(row, with_embedding=with_embedding), score) for row in rows
+                if (score := 1. - float(row["distance"])) >= min_score]
 
     # ------------------------------------------------------------------
     # 混合搜索（两路并行评分管线）
@@ -523,9 +543,11 @@ class SearchEngine:
         """
         tag_query = tag_query or TagQuery(all_of=tuple(require_tags or ()))
         lexical = LexicalQuery.prepare(query)
+        before = self._conn.change_token
         candidates = await self._memory_candidates(
             lexical, query_vec, query_tags, limit, tag_query, with_embedding, auto_recall, preloaded,
         )
+        candidates = await self._committed_candidates(candidates, before)
         available = bool(query_vec and self._conn.vectors.accepts(query_vec))
         ranked = rank_candidates(
             candidates, lexical, auto=auto_recall, vector_available=available,
@@ -570,15 +592,25 @@ class SearchEngine:
             metrics.incr("recall.fts_empty")
 
         candidates: dict[int, Candidate] = {}
-        for rank, (entry, score) in enumerate(fts_results, 1):
-            candidate = Candidate(entry)
-            candidate.text_hit(rank, score, pending=not entry.embedding if pending is None else entry.id in pending)
-            candidates[entry.id or 0] = candidate
-        for rank, (entry, score) in enumerate(vec_results, 1):
+
+        def current(entry: MemoryEntry, *, missing_vector: bool = False) -> Candidate | None:
+            """跨路遇到同一条记忆的不同修订时，只保留新修订自己的命中。"""
             key = entry.id or 0
-            if key not in candidates:
-                candidates[key] = Candidate(entry)
-            candidates[key].vector_hit(rank, score)
+            existing = candidates.get(key)
+            if existing is not None and (existing.item.version or 0) > entry.version:
+                return None
+            if existing is None or existing.item.version != entry.version:
+                candidates[key] = existing = Candidate(entry)
+            if missing_vector and existing.signals.vector_rank is None:
+                existing.signals.vector_state = "pending"
+            return existing
+
+        for rank, (entry, score) in enumerate(fts_results, 1):
+            if candidate := current(entry):
+                candidate.text_hit(rank, score, pending=not entry.embedding if pending is None else entry.id in pending)
+        for rank, (entry, score) in enumerate(vec_results, 1):
+            if candidate := current(entry):
+                candidate.vector_hit(rank, score)
 
         q_tags = query_tags or []
         # 标签候选通道：query_tags 非空时把任一软标签命中的记忆并入候选池，
@@ -586,23 +618,21 @@ class SearchEngine:
         if q_tags:
             tag_entries = await self._soft_tag_candidates(q_tags, limit=pool_size, tag_query=tag_query)
             metrics.incr("recall.tag_hits", len(tag_entries))
-            for entry in tag_entries:
-                candidates.setdefault(entry.id or 0, Candidate(entry))
+            for entry, missing in tag_entries:
+                current(entry, missing_vector=missing)
 
         # 自动召回已单独读取同标签的近期背景，避免在检索通道重复扫描并将其当作正文命中。
         if tag_query.active and (auto_recall is None or not query):
-            db = await self._conn.get_db()
             tag_sql, tag_params = tag_query.sql()
-            columns = MEM_COLUMNS if with_embedding else MEM_COLUMNS_NO_EMB
-            rows = await (
-                await db.execute(
+            columns = MEM_COLUMNS if with_embedding else _CANDIDATE_COLUMNS
+            async with self._conn.read_committed() as db:
+                rows = await db.execute_fetchall(
                     f"SELECT {columns} FROM memories WHERE importance>0 AND ({tag_sql}) ORDER BY ts_ns DESC LIMIT ?",
                     (*tag_params, pool_size),
                 )
-            ).fetchall()
             for row in rows:
                 entry = row_to_entry(row, with_embedding=with_embedding)
-                candidates.setdefault(entry.id or 0, Candidate(entry))
+                current(entry, missing_vector=not entry.embedding if with_embedding else row["pending"])
         if tag_query.active:
             candidates = {key: value for key, value in candidates.items() if tag_query.matches(value.item.tags)}
 
@@ -636,6 +666,7 @@ class SearchEngine:
         """
         tag_query = tag_query or TagQuery(all_of=tuple(require_tags or ()))
         pool_size = limit * 3
+        before = self._conn.change_token
 
         # memories 搜索 + chunks 搜索并行执行
         # （chunks 的 LIKE 兜底由 search_chunks_fts 内部覆盖，不再重复一路）
@@ -669,10 +700,11 @@ class SearchEngine:
             else _empty_chunk_vec()
         )
         if preloaded is None:
-            mem_results, chunk_vec_results, chunk_fts_results = await asyncio.gather(mem_coro, chunk_vec_coro, chunk_fts_coro)
+            mem_results, chunk_fts_results, chunk_vec_results = await asyncio.gather(mem_coro, chunk_fts_coro, chunk_vec_coro)
         else:
             mem_results, chunk_vec_results = await asyncio.gather(mem_coro, chunk_vec_coro)
 
+        mem_results = await self._committed_candidates(mem_results, before)
         available = bool(query_vec and self._conn.vectors.accepts(query_vec))
         candidates = [*mem_results, *_file_candidates(chunk_fts_results, chunk_vec_results)]
         metrics.incr("recall.candidates", len(candidates))
@@ -683,8 +715,11 @@ class SearchEngine:
             tags_requested=bool(query_tags), filtered=tag_query.active, min_score=min_score, memory_limit=pool_size,
         )
         _collect_evidence(ranked, lexical, evidence_candidates)
-        unified = [c.result(lexical) for c in ranked]
-        selected = (await visible_captures(unified, evidence=evidence_candidates))[:limit]
+        if requires_capture_review():
+            unified = [c.result(lexical) for c in ranked]
+            selected = (await visible_captures(unified, evidence=evidence_candidates))[:limit]
+        else:
+            selected = [c.result(lexical) for c in ranked[:limit]]
         _observe_winners(hit.signals.winner for hit in selected if hit.signals)
         for hit in selected:
             if hit.source == "file" and len(hit.snippet) > 300:

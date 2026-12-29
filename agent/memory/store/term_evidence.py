@@ -47,8 +47,8 @@ def _heading_support(body: str, hits: list[tuple[int, str]], weights: dict[str, 
     return max((sum(weights[t] for _, t in _positions(line, terms)) for line in headings), default=0.)
 
 
-def _positions(text: str, terms: tuple[str, ...]) -> list[tuple[int, str]]:
-    folded = text.casefold()
+def _positions(text: str, terms: tuple[str, ...], *, fold: bool = True) -> list[tuple[int, str]]:
+    folded = text.casefold() if fold else text
     matches = []
     for word in terms:
         start = folded.find(word)
@@ -74,6 +74,21 @@ def _independent(matches: list[tuple[int, str]], words: set[str]) -> list[tuple[
     return sorted(taken)
 
 
+def _local_weight(hits: list[tuple[int, str]], weights: dict[str, float], total: float) -> float:
+    """按原文位置滑动同一个窗口，取相邻命中的最大权重和。"""
+    if hits[-1][0] - hits[0][0] < 120:
+        return total
+    best = current = 0.
+    left = 0
+    for pos, term in hits:
+        current += weights[term]
+        while hits[left][0] <= pos - 120:
+            current -= weights[hits[left][1]]
+            left += 1
+        best = max(best, current)
+    return best
+
+
 def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Support]:
     """在同一候选集统计词频。按局部共同命中比较，不因无关附注或所在索引的大小改变强度。"""
     words = {term.casefold() for term in query.words}
@@ -84,7 +99,8 @@ def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Supp
     if len(terms) > 64:
         terms = tuple(dict.fromkeys((*[w for w in terms if w in foreground], *terms[:16], *terms[-48:])))[:64]
         words.intersection_update(terms)
-    found = {body: _positions(body, terms) for body in dict.fromkeys(contents)}
+    fold = any(t.upper() != t for t in terms)
+    found = {body: _positions(body, terms, fold=fold) for body in dict.fromkeys(contents)}
     counts = Counter(word for matches in found.values() for _, word in matches)
     # 候选整体未充分覆盖问题时，避免几个散落的常用词把话题带偏。
     well_covered = bool(words) and len(counts.keys() & words) >= .75 * len(words)
@@ -104,9 +120,7 @@ def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Supp
         hits = _independent(matches, words)
         total = sum(weights[t] for _, t in hits)
         # 相距较远的词仍有贡献，共同出现在可展示窗口内才计满。
-        local = total
-        if hits[-1][0] - hits[0][0] > 120:
-            local = max(sum(weights[t] for j, t in hits if i <= j < i + 120) for i, _ in hits)
+        local = _local_weight(hits, weights, total)
         solid = [w for _, w in hits if w in words or not words]
         coverage = min(1., len(hits) / (len(words) or len(terms)))
         anchored = (coverage >= (1 / 3 if well_covered else .5) or len(solid) >= 4

@@ -115,24 +115,28 @@ def indexed_signatures(
 ) -> dict[str, FileSignature]:
     """仅核对本批命中的文件。根目录已经解析，父目录验证不跨批次复用。"""
     found: dict[str, FileSignature] = {}
-    verified: set[tuple[Path, Path]] = set()
+    verified: dict[tuple[Path, str], Path] = {}
     for key in dict.fromkeys(keys):
         if docs_root is not None and key.startswith("uploads/docs/"):
-            root, relative = docs_root, Path(key.removeprefix("uploads/docs/"))
+            root, relative = docs_root, key.removeprefix("uploads/docs/")
         elif notes_root is not None and key.startswith("memory/"):
-            root, relative = notes_root, Path(key.removeprefix("memory/"))
+            root, relative = notes_root, key.removeprefix("memory/")
         else:
             continue
-        if relative.anchor or ".." in relative.parts:
+        folder, name = os.path.split(relative)
+        if not name or name in {".", ".."} or os.path.splitdrive(name)[0]:
             continue
-        path = root / relative
         try:
-            parent = path.parent
-            if (root, parent) not in verified:
+            parent = verified.get((root, folder))
+            if parent is None:
+                directory = Path(folder)
+                if directory.anchor or ".." in directory.parts:
+                    continue
+                parent = root / directory
                 if not parent.resolve(strict=True).is_relative_to(root):
                     continue
-                verified.add((root, parent))
-            state = path.lstat()
+                verified[root, folder] = parent
+            state = os.lstat(os.path.join(parent, name))
             if stat.S_ISREG(state.st_mode):
                 found[key] = file_signature(state)
         except (OSError, RuntimeError, ValueError):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 from unittest.mock import AsyncMock
@@ -41,6 +42,35 @@ def _norm(v: list[float]) -> list[float]:
 async def test_vec_available_after_init(store: MemoryStore) -> None:
     await store._get_db()
     assert store._vec_available is True
+
+
+@pytest.mark.parametrize("channel", ["fts", "like", "vec", "scan"])
+async def test_local_queries_wait_for_a_committed_revision(
+    store: MemoryStore, channel: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mid = await store.add(_entry("bluepeak 已归档", _unit_vec(0)))
+    db = await store._get_db()
+    if channel == "like":
+        monkeypatch.setattr(store._conn, "fts_available", False)
+    if channel == "scan":
+        monkeypatch.setattr(store._conn, "vec_available", False)
+    started = asyncio.Event()
+
+    async def read() -> list[tuple[MemoryEntry, float]]:
+        started.set()
+        if channel in ("fts", "like"):
+            return await store.search_fts("bluepeak")
+        return await store.search_vector(_unit_vec(0))
+
+    with pytest.raises(RuntimeError, match="rollback"):
+        async with store._tx(db):
+            await db.execute("UPDATE memories SET content='bluepeak 草稿' WHERE id=?", (mid,))
+            lookup = asyncio.create_task(read())
+            await started.wait()
+            await db.execute_fetchall("SELECT 1")
+            raise RuntimeError("rollback")
+    result, = await asyncio.wait_for(lookup, 3.)
+    assert result[0].content == "bluepeak 已归档"
 
 
 async def test_search_matches_fallback_order(store: MemoryStore) -> None:

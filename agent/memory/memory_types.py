@@ -188,12 +188,16 @@ class MemorySearchResult(BaseModel):
             return f"mem:{int(mid)}"
         return ""
 
-    def access_key(self) -> tuple[int, int] | None:
-        """只有本地原文及其确切修订可参与访问反馈，索引、图谱摘要和文件不能替代原文。"""
-        if self.source != "memory" or self.version is None or self.provenance.get("lookup_support") == "index":
+    def revision_key(self) -> tuple[int, int] | None:
+        """可由原生库核验的本地记忆版本，派生摘要及文件不使用记忆版本号。"""
+        if self.source != "memory" or self.version is None:
             return None
         reference = self.memory_reference()
         return (int(reference[4:]), self.version) if reference else None
+
+    def access_key(self) -> tuple[int, int] | None:
+        """只有本地原文及其确切修订可参与访问反馈，索引提示不能替代原文。"""
+        return None if self.provenance.get("lookup_support") == "index" else self.revision_key()
 
     def content_key(self) -> str:
         """同文不同归属、事件日期、隐私或文件位置不能互相覆盖。"""

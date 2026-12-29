@@ -444,7 +444,7 @@ async def test_postprocessing_shares_deadline_and_preserves_retrieved_facts(stor
             assert loop.time() < timeouts[-1].when() < deadline
             assert 0 < kwargs["timeout"] <= 1.
         else:
-            assert timeouts[-1].when() == deadline
+            assert loop.time() < timeouts[-1].when() < deadline
         timeouts[-1].reschedule(loop.time())
         try:
             await asyncio.Event().wait()

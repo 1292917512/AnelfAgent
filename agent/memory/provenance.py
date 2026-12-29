@@ -95,9 +95,14 @@ async def _cancelled_sources(groups: Iterable[list[MemoryOrigin]]) -> Mapping[in
     return await sessions_port.get().cancelled_sources(ids) if ids else {}
 
 
+def requires_capture_review() -> bool:
+    """存在撤回记录时，保留后续候选以便核验后补足名额。"""
+    return sessions_port.bound and sessions_port.get().has_exclusions
+
+
 async def cancelled_capture_ids(entries: Iterable[MemoryEntry]) -> set[int]:
     """判断和提交时均排除已失去全部来源的首稿，避免旧内容借合并进入新版本。"""
-    if not sessions_port.bound or not sessions_port.get().has_exclusions:
+    if not requires_capture_review():
         return set()
     origins = {
         entry.id: origins_from(entry.metadata) for entry in entries
@@ -112,7 +117,7 @@ async def visible_captures(
     deadline: float | None = None,
 ) -> list[MemorySearchResult]:
     """批量复核自动首稿，排除已全部撤回或本轮无法核验的来源。"""
-    if not sessions_port.bound or not sessions_port.get().has_exclusions:
+    if not requires_capture_review():
         return hits
     origins: dict[str, list[MemoryOrigin]] = {}
     for hit in chain(hits, evidence or ()):

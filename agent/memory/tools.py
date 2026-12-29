@@ -553,8 +553,8 @@ async def recall(
         if min_score > 0:
             results = [r for r in results if r.score >= min_score]
 
-        from .note_navigation import recheck_note_hits, resolve_note_links
-        results = await recheck_note_hits(store, results)
+        from .note_navigation import resolve_note_links
+        from .recall_materials import verify_sources
         retrieved = {key for hit in results if (key := hit.access_key())}
 
         from core.conversation_scope import current_scope
@@ -566,6 +566,7 @@ async def recall(
             results = await follow_evidence(store, query, consumer_scope, results, results, limit=limit,
                                             deadline=asyncio.get_running_loop().time() + 1.15,
                                             mode="local", lexical_sources=lexical_sources)
+        results = await verify_sources(store, results)
         deep_probe_hub.record(consumer_scope, results=results)
 
         items = [format_recall_result(r) for r in results]

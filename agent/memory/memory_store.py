@@ -1661,6 +1661,10 @@ class MemoryStore(BaseEntity):
             auto_recall=auto_recall,
         )
 
+    async def active_revisions(self, ids: list[int]) -> set[tuple[int, int]]:
+        """按主库已提交状态批量核对召回原件。"""
+        return await self._search.active_revisions(ids)
+
     async def resolve_memory_references(self, results: list[MemorySearchResult]) -> list[MemorySearchResult]:
         """将派生索引中可追溯的记忆引用解析为当前原文，剔除已删除或已归档项。"""
         from .memory_types import excerpt
