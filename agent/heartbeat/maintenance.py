@@ -80,7 +80,8 @@ async def run_maintenance(
 
     await boundary()
 
-    await engine._maintain_conversation_folds()
+    await engine._maintain_conversation_folds(maintenance=maintenance)
+    await boundary()
 
     try:
         saved = await engine.everything_data.save_all_entity_counters()

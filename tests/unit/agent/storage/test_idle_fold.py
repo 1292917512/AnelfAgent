@@ -18,7 +18,10 @@ from core.config import ConfigManager
 @pytest.fixture
 async def conv_data(sqlite, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(conversation_fold, "raw_min_messages", lambda: 2)
+    folder = ConversationFolder()
+    monkeypatch.setattr(conversation_fold, "conversation_folder", folder)
     yield ConversationData(StorageRouter(sqlite=sqlite), max_size=6)
+    await folder.aclose()
 
 
 def _anything() -> SimpleNamespace:
@@ -147,7 +150,7 @@ class TestIdleSweep:
         from agent.heartbeat.engine import HeartbeatEngine
         eng = HeartbeatEngine.__new__(HeartbeatEngine)
         eng.mind = SimpleNamespace(conversation_data=conv_data)
-        eng._fold_activity_ts = {}
+        eng._fold_user_rows = {}
         eng._fold_idle_beats = {}
         return eng
 
@@ -158,7 +161,7 @@ class TestIdleSweep:
             # conv_data: max_size=6, raw_min=2（fixture 已 patch）→ 派生阈值 4
             eng = self._engine(conv_data)
             scheduled: list[str] = []
-            conv_data.schedule_fold = AsyncMock(side_effect=lambda st, sid: scheduled.append(f"{st}:{sid}") or True)  # type: ignore[method-assign]
+            conv_data.schedule_fold = AsyncMock(side_effect=lambda st, sid, **kw: scheduled.append(f"{st}:{sid}") or True)  # type: ignore[method-assign]
             await _append(conv_data, ["m1", "m2", "m3", "m4"])
 
             await eng._maintain_conversation_folds()  # 首次见到 max_ts → 计数 0
@@ -192,7 +195,7 @@ class TestIdleSweep:
         try:
             eng = self._engine(conv_data)
             scheduled: list[str] = []
-            conv_data.schedule_fold = AsyncMock(side_effect=lambda st, sid: scheduled.append(1) or True)  # type: ignore[method-assign]
+            conv_data.schedule_fold = AsyncMock(side_effect=lambda st, sid, **kw: scheduled.append(1) or True)  # type: ignore[method-assign]
             await _append(conv_data, ["m1", "m2", "m3", "m4"])
             await eng._maintain_conversation_folds()
             await eng._maintain_conversation_folds()
@@ -205,6 +208,101 @@ class TestIdleSweep:
             assert len(scheduled) == 1
         finally:
             ConfigManager.set("conversation_fold_idle_beats", 6)
+
+
+    async def test_checkpoint_rechecks_arrivals_and_resumes_remaining_scopes(self, conv_data, monkeypatch) -> None:
+        from agent.heartbeat.maintenance import MaintenanceWindow
+
+        monkeypatch.setattr(conversation_fold, "fold_idle_beats", lambda: 1)
+        eng = self._engine(conv_data)
+        folder = conversation_fold.conversation_folder
+        summarize = AsyncMock(return_value="摘要")
+        monkeypatch.setattr(folder, "_resolve_summarizer", AsyncMock(return_value=summarize))
+        db = conv_data.router.sqlite
+        for sid in ("1", "2", "3"):
+            for i in range(4):
+                await db.append_conversation(scope_type="user", scope_id=sid, role="user", content=f"{sid}-{i}", ts_ns=10+i)
+        await eng._maintain_conversation_folds()
+        pending = asyncio.Event()
+        seen = []
+        submit = conv_data.schedule_fold
+
+        async def schedule(kind, sid, **kwargs):
+            seen.append(sid)
+            if len(seen) == 1:
+                pending.set()
+            return await submit(kind, sid, **kwargs)
+
+        async def checkpoint() -> None:
+            assert seen == ["3"]
+            pending.clear()
+            await db.append_conversation(scope_type="user", scope_id="2", role="user", content="迟到", ts_ns=9)
+
+        monkeypatch.setattr(conv_data, "schedule_fold", schedule)
+        await eng._maintain_conversation_folds(maintenance=MaintenanceWindow(pending, checkpoint))
+        await asyncio.gather(*folder._tasks)
+        assert seen == ["3", "2", "1"] and not pending.is_set()
+        assert summarize.await_count == 2
+        assert [(st, sid) for st, sid, _ in await conv_data.list_scope_activity()] == [("user", "2")]
+        assert await conv_data.scope_backlog("user", "2") == 5
+
+    @pytest.mark.parametrize("change", ["none", "rebind", "disable", "arrival", "failure"])
+    async def test_alias_group_has_one_generation_and_one_commit_guard(self, conv_data, monkeypatch, change) -> None:
+        from agent.storage import scope_migrate
+
+        db = conv_data.router.sqlite
+        folder = conversation_fold.conversation_folder
+        monkeypatch.setattr(conversation_fold, "fold_idle_beats", lambda: 1)
+        monkeypatch.setattr(conversation_fold, "drop_on_failure", lambda: False)
+        merge_enabled = True
+        monkeypatch.setattr(scope_migrate, "is_alias_merge_enabled", lambda: merge_enabled)
+        await db.set_alias(scope_type="user", scope_id="2", primary_scope_type="user", primary_scope_id="1")
+        for i, sid in enumerate(["1", "2", "1", "2", "1", "2"]):
+            await db.append_conversation(scope_type="user", scope_id=sid, role="user", content=f"m{i}", ts_ns=10+i)
+        eng = self._engine(conv_data)
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def generate(prompt: str) -> str:
+            started.set()
+            await resume.wait()
+            if change == "failure":
+                raise TimeoutError
+            return "共同摘要"
+
+        resolve = AsyncMock(return_value=generate)
+        monkeypatch.setattr(folder, "_resolve_summarizer", resolve)
+        await eng._maintain_conversation_folds()
+        await db.append_conversation(scope_type="user", scope_id="1", role="user", content="较晚入库", ts_ns=15)
+        await eng._maintain_conversation_folds()
+        assert not folder._tasks
+        await eng._maintain_conversation_folds()
+        await asyncio.wait_for(started.wait(), 2)
+        assert not await conv_data.schedule_fold("user", "2")
+        if change == "rebind":
+            await db.set_alias(scope_type="user", scope_id="2", primary_scope_type="user", primary_scope_id="3")
+        elif change == "disable":
+            merge_enabled = False
+        elif change == "arrival":
+            await db.append_conversation(scope_type="user", scope_id="2", role="user", content="新来信", ts_ns=16)
+        resume.set()
+        await asyncio.gather(*folder._tasks)
+        assert resolve.await_count == 1
+        assert await db.get_conversation_summary(scope_type="user", scope_id="2") is None
+        summary = await db.get_conversation_summary(scope_type="user", scope_id="1")
+        if change == "none":
+            assert summary and summary["folded_count"] == 5 and len(summary["watermark_ids"]) == 2
+            assert await conv_data.scope_backlog("user", "2") == 2
+            assert await conv_data.list_scope_activity() == []
+            await db.remove_alias(scope_type="user", scope_id="2")
+            assert not (await conv_data.summary_for_scope("user", "1") or {}).get("summary")
+            assert await conv_data.scope_backlog("user", "1") == 4
+            assert [sid for _, sid, _ in await conv_data.list_scope_activity()] == ["1"]
+        else:
+            assert summary is None
+            if change == "failure":
+                assert not await conv_data.schedule_fold("user", "1")
+                assert not await conv_data.schedule_fold("user", "2")
 
 
 class TestFoldTool:

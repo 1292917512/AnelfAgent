@@ -824,7 +824,7 @@ class SqliteBackend:
         return await fetch_window(await self._get_db(), scopes, None, None, limit)
 
     async def get_conversation_summary(
-        self, *, scope_type: str, scope_id: str
+        self, *, scope_type: str, scope_id: str, members: list[tuple[str, str]] | None = None,
     ) -> Optional[dict]:
         """读取摘要、来源水位和提交版本，供下一次折叠核对。"""
         db = await self._get_db()
@@ -850,10 +850,17 @@ class SqliteBackend:
                 return {}
             return {str(k): int(v) for k, v in marks.items()}
 
+        marks, ids = _parse_marks(row[1]), _parse_marks(row[2])
+        if members is not None and (marks.keys() | ids.keys()) - {f"{kind}:{sid}" for kind, sid in members}:
+            # 解绑或关闭别名合并后，从仍属于当前会话的原文重建。保留版本用于条件提交。
+            return {
+                "summary": "", "watermarks": {}, "watermark_ids": {},
+                "folded_count": 0, "dropped_count": 0, "updated_ts_ns": int(row[5]),
+            }
         return {
             "summary": row[0] or "",
-            "watermarks": _parse_marks(row[1]),
-            "watermark_ids": _parse_marks(row[2]),
+            "watermarks": marks,
+            "watermark_ids": ids,
             "folded_count": int(row[3] or 0),
             "dropped_count": int(row[4] or 0),
             "updated_ts_ns": int(row[5]),
@@ -871,12 +878,17 @@ class SqliteBackend:
         watermark_ids: Optional[dict] = None,
         expected_generation: int | None = None,
         expected_version: int | None = None,
+        expected_idle: tuple[list[tuple[str, str]], int] | None = None,
     ) -> bool:
         """写入/更新对话摘要行（摘要 + 各成员 scope 水位线 + 折叠/丢弃计数）。"""
         import json as _json
         async with self._write_tx() as db:
             if expected_generation is not None and expected_generation != self._conversation_generation:
                 return False
+            if expected_idle is not None:
+                scopes, expected_user_id = expected_idle
+                if await self._latest_user_row(db, scopes) != expected_user_id:
+                    return False
             cursor = await db.execute(
                 """
                 INSERT INTO conversation_summary(
@@ -1049,23 +1061,62 @@ class SqliteBackend:
         """统计各成员 scope 水位线之后的消息总数（折叠触发判定用）。"""
         return await window_count(await self._get_db(), scopes, watermarks, watermark_ids)
 
-    async def list_scope_activity(self) -> list[tuple[str, str, int]]:
-        """列出全部会话 scope 及其最新**外部消息** ts_ns（空闲折叠扫描用）。
+    async def list_scope_activity(
+        self, *, merge_aliases: bool, min_messages: int,
+    ) -> list[tuple[str, str, int]]:
+        """按摘要归属批量筛选可能达到阈值的会话，返回最近一条外部来信的行号。
 
-        只统计 role='user'（频道外部到达）；助手回复/系统上下文/任务写入
-        不计入活跃度——否则心跳任务写入会无限推迟空闲判定。
-        返回 [(scope_type, scope_id, max_ts_ns)]，按最新消息降序。
+        先聚合原始来源再关联别名。总量只作上界，精确积压仍由窗口可见性与水位决定。
+        行号按入库顺序变化，同时间戳或迟到的来信也能重置空闲计数。
         """
         db = await self._get_db()
-        cursor = await db.execute(
-            """
-            SELECT scope_type, scope_id, MAX(ts_ns) FROM conversation_messages
-            WHERE role='user'
-            GROUP BY scope_type, scope_id
-            ORDER BY MAX(ts_ns) DESC
-            """
+        rows = await db.execute_fetchall("""
+            WITH activity AS (
+                SELECT scope_type, scope_id, COUNT(*) AS total, MAX(CASE WHEN role='user' THEN id END) AS last_user
+                FROM conversation_messages GROUP BY scope_type, scope_id
+            ), members AS (
+                SELECT COALESCE(a.primary_scope_type, s.scope_type) AS kind,
+                       COALESCE(a.primary_scope_id, s.scope_id) AS sid,
+                       s.scope_type || ':' || s.scope_id AS source, s.*
+                FROM activity AS s LEFT JOIN entity_alias AS a
+                  ON ? AND a.scope_type=s.scope_type AND a.scope_id=s.scope_id
+            ), marks AS (
+                SELECT c.scope_type AS kind, c.scope_id AS sid, j.key AS source, j.value AS through_id
+                FROM conversation_summary AS c,
+                     json_each(CASE WHEN json_valid(c.watermark_ids_json) THEN c.watermark_ids_json ELSE '{}' END) AS j
+                WHERE j.type='integer' AND j.value>0
+            ), changed AS (
+                SELECT DISTINCT kind, sid FROM marks LEFT JOIN members USING(kind, sid, source)
+                WHERE members.scope_id IS NULL
+            )
+            SELECT s.kind, s.sid, MAX(s.last_user)
+            FROM members AS s LEFT JOIN marks AS w USING(kind, sid, source) LEFT JOIN changed AS x USING(kind, sid)
+            GROUP BY s.kind, s.sid
+            HAVING MAX(s.last_user) IS NOT NULL AND SUM(
+                CASE WHEN w.through_id IS NULL OR x.sid IS NOT NULL THEN s.total
+                     ELSE (SELECT COUNT(*) FROM conversation_messages m
+                           WHERE m.scope_type=s.scope_type AND m.scope_id=s.scope_id AND m.id>w.through_id)
+                END
+            )>=?
+            ORDER BY MAX(s.last_user) DESC
+        """, (merge_aliases, min_messages))
+        return [(kind, sid, int(row_id)) for kind, sid, row_id in rows]
+
+    async def latest_user_row(self, scopes: list[tuple[str, str]]) -> int:
+        """复核快照后是否有新的外部来信，不将任务与助手写入视作来信。"""
+        return await self._latest_user_row(await self._get_db(), scopes)
+
+    @staticmethod
+    async def _latest_user_row(db: aiosqlite.Connection, scopes: list[tuple[str, str]]) -> int:
+        if not scopes:
+            return 0
+        keys = " OR ".join("(scope_type=? AND scope_id=?)" for _ in scopes)
+        rows = await db.execute_fetchall(
+            f"SELECT MAX(id) FROM conversation_messages WHERE role='user' AND ({keys})",
+            [value for scope in scopes for value in scope],
         )
-        return [(r[0], r[1], int(r[2] or 0)) for r in await cursor.fetchall()]
+        (row,) = rows
+        return int(row[0] or 0)
 
     # ------------------------------------------------------------------
     # 实体画像
@@ -1953,6 +2004,7 @@ class SqliteBackend:
                 """,
                 (scope_type, scope_id, primary_scope_type, primary_scope_id, int(now)),
             )
+            self.invalidate_conversation_windows()
             await db.commit()
 
     async def remove_alias(self, *, scope_type: str, scope_id: str) -> bool:
@@ -1962,6 +2014,8 @@ class SqliteBackend:
                 "DELETE FROM entity_alias WHERE scope_type=? AND scope_id=?",
                 (scope_type, scope_id),
             )
+            if cursor.rowcount:
+                self.invalidate_conversation_windows()
             await db.commit()
             return cursor.rowcount > 0
 

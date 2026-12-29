@@ -7,11 +7,11 @@
 - 固定摘要块：水位线之前的旧消息经 LLM 增量摘要浓缩，持久化在
   conversation_summary 表；两次折叠之间字节完全不变，成为可缓存的大前缀。
 - 原始窗口：水位线之后的消息（最近 x 条起），随新消息纯追加增长，
-  周期内前缀字节稳定；到达上限 M 时触发折叠，最旧 M-x 条并入摘要，
+  活跃时到 M+H 才折叠；空闲维护与主动整理在积压达 M−x 且有可折原文时执行，
   窗口重置为 x 条。
 
 折叠在后台异步执行（每 scope 一把锁防并发）；折叠中/失败时窗口短暂超窗
-（宽限到 M+x），持续失败则硬降级为原来的"最后 M 条滑动"行为，功能无损。
+（宽限到 M+H+x），持续失败则硬降级为原来的"最后 M 条滑动"行为，功能无损。
 
 超时架构（分段设防，替代旧的整体看门狗）：摘要调用走流式空闲超时——思考/
 输出期间不计时，完全无响应才判死（summarize_text → chat_with_fallback 流式
@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import OrderedDict, deque
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Awaitable, Callable, Dict, List, Optional, Tuple
 from weakref import WeakValueDictionary
 
@@ -164,6 +165,20 @@ def _format_fold_messages(rows: List[Dict]) -> str:
     return "\n".join(lines)
 
 
+@dataclass(frozen=True, slots=True)
+class FoldTrigger:
+    """窗口自然增长保留滞回，主动整理和空闲期可提前折叠。"""
+
+    manual: bool = False
+    idle_user_id: int | None = None
+
+    def minimum(self, max_size: int) -> int:
+        if not self.manual and self.idle_user_id is None:
+            return max_size + fold_hysteresis()
+        keep = min(raw_min_messages(), max_size - 1)
+        return max(keep + 1, max_size - keep)
+
+
 class ConversationFolder:
     """对话折叠调度器（每 scope 锁 + 失败退避 + LLM 增量摘要 + 折后预热钩子）。"""
 
@@ -203,6 +218,7 @@ class ConversationFolder:
         scopes: List[Tuple[str, str]],
         watermarks: Dict[str, int],
         watermark_ids: Optional[Dict[str, int]] = None,
+        *, trigger: FoldTrigger = FoldTrigger(),
     ) -> bool:
         """窗口满时调度一次后台折叠（fire-and-forget）；已在做/退避中则跳过。"""
         if self._closing or not is_summary_enabled():
@@ -212,15 +228,15 @@ class ConversationFolder:
         if lock.locked() or key in self._scheduled:
             log(f"折叠调度跳过（已在折叠中）: {key}", "DEBUG", tag="存储")
             return False
-        last_fail = self._last_failure.get(key, 0.0)
-        if time.monotonic() - last_fail < _FAILURE_BACKOFF:
+        last_fail = self._last_failure.get(key)
+        if last_fail is not None and time.monotonic() - last_fail < _FAILURE_BACKOFF:
             log(f"折叠调度跳过（失败退避中）: {key}", "DEBUG", tag="存储")
             return False
         try:
             task = asyncio.get_running_loop().create_task(
                 self._fold(
                     conv_data, scope_type, scope_id, scopes, dict(watermarks),
-                    dict(watermark_ids or {}),
+                    dict(watermark_ids or {}), trigger=trigger,
                 )
             )
             self._tasks.add(task)
@@ -240,6 +256,7 @@ class ConversationFolder:
         scopes: List[Tuple[str, str]],
         watermarks: Dict[str, int],
         watermark_ids: Optional[Dict[str, int]] = None,
+        *, trigger: FoldTrigger = FoldTrigger(),
     ) -> None:
         """执行一次折叠：最旧 M-x 条 → 增量摘要 → 推进水位线。
 
@@ -252,7 +269,7 @@ class ConversationFolder:
         async with lock:
             try:
                 await self._fold_locked(
-                    conv_data, scope_type, scope_id, scopes, watermarks, watermark_ids,
+                    conv_data, scope_type, scope_id, scopes, watermarks, watermark_ids, trigger=trigger,
                 )
                 self._last_failure.pop(key, None)
             except Exception as exc:
@@ -270,12 +287,13 @@ class ConversationFolder:
         scopes: List[Tuple[str, str]],
         watermarks: Dict[str, int],
         watermark_ids: Optional[Dict[str, int]] = None,
+        *, trigger: FoldTrigger = FoldTrigger(),
     ) -> None:
         sqlite = conv_data.router.sqlite
         generation = sqlite.conversation_generation
         max_size = conv_data.max_size
         raw_min = min(raw_min_messages(), max_size - 1)
-        trigger = max_size + fold_hysteresis()
+        minimum = trigger.minimum(max_size)
 
         # 按实际余量决定批量：折到窗口回到 x 条（批量 = count - x ≥ trigger - x）
         count_after = await asyncio.wait_for(
@@ -284,7 +302,7 @@ class ConversationFolder:
             ),
             timeout=_DB_OP_TIMEOUT,
         )
-        if count_after < trigger:
+        if count_after < minimum:
             return
         fold_count = min(count_after - raw_min, fold_batch_max())
         if fold_count <= 0:
@@ -305,11 +323,14 @@ class ConversationFolder:
         if not folded_rows:
             return
 
-        from agent.storage.scope_migrate import resolve_summary_scope
-        sum_type, sum_id = await resolve_summary_scope(sqlite, scope_type, scope_id)
+        owner, members = await asyncio.wait_for(
+            conv_data.summary_scopes(scope_type, scope_id), timeout=_DB_OP_TIMEOUT,
+        )
+        if owner != (scope_type, scope_id) or set(members) != set(scopes):
+            return
         old = await asyncio.wait_for(
             sqlite.get_conversation_summary(
-                scope_type=sum_type, scope_id=sum_id,
+                scope_type=scope_type, scope_id=scope_id, members=members,
             ),
             timeout=_DB_OP_TIMEOUT,
         )
@@ -333,7 +354,20 @@ class ConversationFolder:
             if rid > int(new_id_marks.get(mkey, 0) or 0):
                 new_id_marks[mkey] = rid
 
-        succeeded = False
+        from agent.storage import scope_migrate
+
+        merge_enabled = scope_migrate.is_alias_merge_enabled()
+        if len(scopes) > 1 and not merge_enabled:
+            return
+        expected_idle = None
+        if trigger.idle_user_id is not None:
+            latest = await asyncio.wait_for(sqlite.latest_user_row(scopes), timeout=_DB_OP_TIMEOUT)
+            if latest != trigger.idle_user_id:
+                return
+            expected_idle = (scopes, latest)
+        if not is_summary_enabled() or generation != sqlite.conversation_generation:
+            return
+        failed = ""
         try:
             prompt = _FOLD_PROMPT.format(
                 max_chars=summary_max_chars(),
@@ -350,32 +384,37 @@ class ConversationFolder:
                 raise RuntimeError("摘要生成返回空内容")
             if len(new_summary) > summary_max_chars():
                 new_summary = new_summary[: summary_max_chars()]
-            succeeded = True
-        except Exception:
+        except Exception as exc:
             if not drop_on_failure():
                 raise
             # 失败丢批：不生成摘要但水位线照样前移——窗口头部不滑动、
             # 缓存前缀稳定；被丢批次仍完整存于 DB，可用 recall_conversation 检索
             old_dropped += len(folded_rows)
             new_summary = old_summary
-            log(
-                f"对话折叠失败，丢弃本批 {len(folded_rows)} 条以保持窗口稳定"
-                f"（内容仍在 DB，可 recall_conversation 检索）: {scope_type}:{scope_id}",
-                "WARNING", tag="存储",
-            )
+            failed = type(exc).__name__
 
+        if not is_summary_enabled() or merge_enabled != scope_migrate.is_alias_merge_enabled():
+            return
         committed = await asyncio.wait_for(
             sqlite.upsert_conversation_summary(
-                scope_type=sum_type, scope_id=sum_id,
+                scope_type=scope_type, scope_id=scope_id,
                 summary=new_summary, watermarks=new_marks,
-                folded_count=old_folded + (len(folded_rows) if succeeded else 0),
+                folded_count=old_folded + (0 if failed else len(folded_rows)),
                 dropped_count=old_dropped,
                 watermark_ids=new_id_marks, expected_generation=generation,
-                expected_version=(old or {}).get("updated_ts_ns", -1),
+                expected_version=(old or {}).get("updated_ts_ns", -1), expected_idle=expected_idle,
             ),
             timeout=_DB_OP_TIMEOUT,
         )
-        if committed and succeeded:
+        if not committed:
+            return
+        if failed:
+            log(
+                f"对话折叠失败（{failed}），按配置跳过 {len(folded_rows)} 条，原文仍可回读: "
+                f"{scope_type}:{scope_id} 来源行号水位 {watermark_ids or {}} → {new_id_marks}",
+                "WARNING", tag="存储",
+            )
+        else:
             log(
                 f"对话折叠完成: {scope_type}:{scope_id} 折叠 {len(folded_rows)} 条 "
                 f"(累计 {old_folded + len(folded_rows)} 条)",
@@ -465,11 +504,11 @@ def _resolve_target_scope(scope: str) -> Tuple[str, str]:
         scope = current_scope()
     if not scope or scope == "_global":
         return "", ""
-    from agent.messages import parse_entity_scope
-    scope_type, adapter, base_id, _session_id = parse_entity_scope(scope)
+    from agent.messages import build_session_scope_id, parse_entity_scope
+    scope_type, adapter, base_id, session_id = parse_entity_scope(scope)
     if not scope_type or not base_id:
         return "", ""
-    return scope_type, f"{adapter}:{base_id}" if adapter else base_id
+    return scope_type, build_session_scope_id(adapter, base_id, session_id)
 
 
 @deferred_tool(

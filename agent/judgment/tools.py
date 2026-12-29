@@ -123,11 +123,7 @@ async def _capture_scope_context(*, full: bool) -> str:
         )
         summary_text = ""
         if full:
-            from agent.storage.scope_migrate import resolve_summary_scope
-            sum_type, sum_id = await resolve_summary_scope(sqlite, scope_type, scope_id)
-            summary_row = await sqlite.get_conversation_summary(
-                scope_type=sum_type, scope_id=sum_id
-            )
+            summary_row = await data.summary_for_scope(scope_type, scope_id)
             summary_text = str((summary_row or {}).get("summary") or "").strip()
     except Exception as exc:
         log(f"判断上下文注入读取失败: {exc}", "DEBUG", tag="判断")

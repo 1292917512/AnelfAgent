@@ -182,11 +182,11 @@ class ConversationData:
 
     async def get_conversation_record_by_everything(self, anything: Everything) -> list[dict]:
         scope_type, scope_id = self._scope_of(anything)
-        scopes = await self.related_conversation_scopes(scope_type, scope_id)
         sqlite = self.router.sqlite
         for _ in range(2):
             generation = sqlite.conversation_generation
-            rows = await self._fetch_window_rows(scope_type, scope_id, scopes)
+            owner, scopes = await self.summary_scopes(scope_type, scope_id)
+            rows = await self._fetch_window_rows(*owner, scopes)
             pending = await sqlite.pending_window(scope_type, scope_id)
             if generation == sqlite.conversation_generation:
                 break
@@ -221,8 +221,8 @@ class ConversationData:
         仅连续异常导致超出宽限时才硬降级为"最后 M 条滑动"。
         """
         from agent.storage.conversation_fold import (
+            FoldTrigger,
             conversation_folder,
-            fold_hysteresis,
             is_summary_enabled,
             raw_min_messages,
         )
@@ -230,15 +230,13 @@ class ConversationData:
         if not is_summary_enabled():
             return await sqlite.fetch_conversation_multi(scopes=scopes, limit=self.max_size)
 
-        from agent.storage.scope_migrate import resolve_summary_scope
-        sum_type, sum_id = await resolve_summary_scope(sqlite, scope_type, scope_id)
         summary_row = await sqlite.get_conversation_summary(
-            scope_type=sum_type, scope_id=sum_id,
+            scope_type=scope_type, scope_id=scope_id, members=scopes,
         )
         watermarks = (summary_row or {}).get("watermarks", {})
         watermark_ids = (summary_row or {}).get("watermark_ids", {})
         raw_min = min(raw_min_messages(), self.max_size - 1)
-        trigger = self.max_size + fold_hysteresis()
+        trigger = FoldTrigger().minimum(self.max_size)
         # 多取 raw_min+1 条：≤ trigger+x 视为折叠在途宽限（保持追加语义），
         # 超出说明连续异常（折叠失败且未丢批），硬降级为最后 M 条滑动
         grace = trigger + raw_min
@@ -266,96 +264,83 @@ class ConversationData:
             return None
         scope_type, scope_id = self._scope_of(anything)
         try:
-            from agent.storage.scope_migrate import resolve_summary_scope
-            sum_type, sum_id = await resolve_summary_scope(
-                self.router.sqlite, scope_type, scope_id,
-            )
-            return await self.router.sqlite.get_conversation_summary(
-                scope_type=sum_type, scope_id=sum_id,
-            )
+            return await self.summary_for_scope(scope_type, scope_id)
         except Exception as exc:
             from core.log import log
             log(f"对话摘要读取失败: {exc}", "DEBUG", tag="存储")
             return None
 
+    async def summary_scopes(
+        self, scope_type: str, scope_id: str,
+    ) -> tuple[tuple[str, str], list[tuple[str, str]]]:
+        """窗口、调度、退避和写入共享同一主身份，原文水位仍按每个来源分别维护。"""
+        from agent.storage.scope_migrate import is_alias_merge_enabled, resolve_summary_scope
+
+        current = (scope_type, scope_id)
+        if not is_alias_merge_enabled():
+            return current, [current]
+        sqlite = self.router.sqlite
+        owner = await resolve_summary_scope(sqlite, scope_type, scope_id)
+        aliases = await sqlite.get_aliases_for_primary(*owner)
+        members = [(str(a["scope_type"]), str(a["scope_id"])) for a in aliases]
+        return owner, list(dict.fromkeys([owner, *members]))
+
+    async def summary_for_scope(self, scope_type: str, scope_id: str) -> dict | None:
+        """按当前成员范围读取匹配的摘要。"""
+        (kind, sid), members = await self.summary_scopes(scope_type, scope_id)
+        return await self.router.sqlite.get_conversation_summary(scope_type=kind, scope_id=sid, members=members)
+
     async def related_conversation_scopes(self, scope_type: str, scope_id: str) -> list[tuple[str, str]]:
-        """解析别名关联，返回 (primary + 全部 alias) 的 scope 列表（当前 scope 在前）。
-
-        未启用或无别名时返回仅含自身的单元素列表。
-        """
+        """返回关联会话，保留当前来源优先的检索顺序。"""
+        current = (scope_type, scope_id)
         try:
-            from agent.storage.scope_migrate import is_alias_merge_enabled
-            if not is_alias_merge_enabled():
-                return [(scope_type, scope_id)]
-            sqlite = self.router.sqlite
-            primary = await sqlite.resolve_alias(scope_type, scope_id)
-            p_type, p_id = primary if primary else (scope_type, scope_id)
-            aliases = await sqlite.get_aliases_for_primary(p_type, p_id)
-            merged = [(p_type, p_id)] + [
-                (str(a["scope_type"]), str(a["scope_id"])) for a in aliases
-            ]
-            current = (scope_type, scope_id)
-            ordered = [current] + [s for s in merged if s != current]
-            # 去重保持顺序
-            seen: set[tuple[str, str]] = set()
-            result: list[tuple[str, str]] = []
-            for s in ordered:
-                if s not in seen:
-                    seen.add(s)
-                    result.append(s)
-            return result
-        except Exception:
-            return [(scope_type, scope_id)]
-
-    # ------------------------------------------------------------------
-    # 折叠调度（空闲自动折叠 / AI 主动整理共用入口）
-    # ------------------------------------------------------------------
+            _, members = await self.summary_scopes(*current)
+            return [current, *(scope for scope in members if scope != current)]
+        except Exception as exc:
+            log(f"关联会话读取失败: {exc}", "DEBUG", tag="存储")
+            return [current]
 
     @property
     def fold_idle_min(self) -> int:
-        """空闲折叠阈值（派生自窗口参数：窗口上限 M − 折叠后保留 x）。
-
-        语义：窗口积满到 M 即达到"应该折叠"的大小，空闲期到 M−x 就值得折
-        （折完回到 x，与活跃期滞回触发错开）。不单独配置，随窗口参数联动。
-        """
-        from agent.storage.conversation_fold import raw_min_messages
-        return max(1, self.max_size - raw_min_messages())
+        """空闲维护和主动整理共用的最低积压。"""
+        from agent.storage.conversation_fold import FoldTrigger
+        return FoldTrigger(manual=True).minimum(self.max_size)
 
     async def list_scope_activity(self) -> list[tuple[str, str, int]]:
-        """列出全部会话 scope 及最新外部消息 ts_ns（空闲折叠扫描用）。"""
-        return await self.router.sqlite.list_scope_activity()
+        """列出可能需要整理的主身份与最新来信行号。"""
+        from agent.storage.scope_migrate import is_alias_merge_enabled
+        return await self.router.sqlite.list_scope_activity(
+            merge_aliases=is_alias_merge_enabled(), min_messages=self.fold_idle_min,
+        )
+
+    async def _fold_state(
+        self, scope_type: str, scope_id: str,
+    ) -> tuple[tuple[str, str], list[tuple[str, str]], dict, int]:
+        owner, scopes = await self.summary_scopes(scope_type, scope_id)
+        sqlite = self.router.sqlite
+        summary = await sqlite.get_conversation_summary(
+            scope_type=owner[0], scope_id=owner[1], members=scopes,
+        ) or {}
+        backlog = await sqlite.count_after_watermarks(
+            scopes=scopes, watermarks=summary.get("watermarks", {}), watermark_ids=summary.get("watermark_ids", {}),
+        )
+        return owner, scopes, summary, backlog
 
     async def scope_backlog(self, scope_type: str, scope_id: str) -> int:
-        """该 scope 水位线后的未折叠消息数（别名合并口径）。"""
-        scopes = await self.related_conversation_scopes(scope_type, scope_id)
-        from agent.storage.scope_migrate import resolve_summary_scope
-        sum_type, sum_id = await resolve_summary_scope(
-            self.router.sqlite, scope_type, scope_id,
-        )
-        summary_row = await self.router.sqlite.get_conversation_summary(
-            scope_type=sum_type, scope_id=sum_id,
-        )
-        return await self.router.sqlite.count_after_watermarks(
-            scopes=scopes,
-            watermarks=(summary_row or {}).get("watermarks", {}),
-            watermark_ids=(summary_row or {}).get("watermark_ids", {}),
-        )
+        """该会话水位线后的可见消息数。"""
+        _, _, _, backlog = await self._fold_state(scope_type, scope_id)
+        return backlog
 
-    async def schedule_fold(self, scope_type: str, scope_id: str) -> bool:
-        """调度一次后台折叠（别名合并 + 水位线解析在此收敛）；已在折叠/退避中返回 False。"""
-        from agent.storage.conversation_fold import conversation_folder
-        scopes = await self.related_conversation_scopes(scope_type, scope_id)
-        from agent.storage.scope_migrate import resolve_summary_scope
-        sum_type, sum_id = await resolve_summary_scope(
-            self.router.sqlite, scope_type, scope_id,
-        )
-        summary_row = await self.router.sqlite.get_conversation_summary(
-            scope_type=sum_type, scope_id=sum_id,
-        )
+    async def schedule_fold(self, scope_type: str, scope_id: str, *, idle_user_id: int | None = None) -> bool:
+        """主动整理或空闲维护；窗口自动触发直接复用已读出的水位。"""
+        from agent.storage.conversation_fold import FoldTrigger, conversation_folder
+        trigger = FoldTrigger(manual=idle_user_id is None, idle_user_id=idle_user_id)
+        owner, scopes, summary, backlog = await self._fold_state(scope_type, scope_id)
+        if backlog < trigger.minimum(self.max_size):
+            return False
         return conversation_folder.maybe_schedule_fold(
-            self, scope_type, scope_id, scopes,
-            (summary_row or {}).get("watermarks", {}),
-            (summary_row or {}).get("watermark_ids", {}),
+            self, *owner, scopes, summary.get("watermarks", {}), summary.get("watermark_ids", {}),
+            trigger=trigger,
         )
 
     async def count_messages(self, anything: Everything) -> int:

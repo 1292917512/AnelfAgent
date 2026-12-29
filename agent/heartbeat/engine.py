@@ -177,8 +177,8 @@ class HeartbeatEngine:
         # idle 空闲计数锚点：上次 tick 已消费到的 mind 思考活动时间戳，
         # 大于它说明两次 tick 之间发生过真实思考 → 空闲计数清零
         self._idle_anchor_ts: float = 0.0
-        # 空闲折叠跟踪：scope → 最近一次见到的最新消息 ts / 连续无新消息心跳数
-        self._fold_activity_ts: Dict[str, int] = {}
+        # 空闲折叠跟踪：主身份 → 最近来信行号 / 连续无新消息心跳数
+        self._fold_user_rows: Dict[str, int] = {}
         self._fold_idle_beats: Dict[str, int] = {}
         # 空会话清理的最近执行时刻（初值 0 保证启动后首个心跳即执行一次）
         self._last_empty_sweep: float = 0.0
@@ -692,47 +692,41 @@ class HeartbeatEngine:
     # 内置维护
     # ------------------------------------------------------------------
 
-    async def _maintain_conversation_folds(self) -> None:
-        """空闲自动折叠：连续 N 个心跳无外部新消息的会话，把窗口积压折进摘要。
+    async def _maintain_conversation_folds(self, *, maintenance: MaintenanceWindow | None = None) -> None:
+        """按共用摘要的主身份计算空闲，来信检查点永远位于数据库操作之外。"""
+        from agent.storage.conversation_fold import fold_idle_beats, is_summary_enabled
 
-        把折叠（摘要块重写 = 缓存前缀断点）从活跃对话期转移到无人时段：
-        空闲判定按心跳计数（conversation_fold_idle_beats）且只认外部消息
-        （list_scope_activity 只统计 role=user，任务/系统写入不算）；
-        积压阈值派生自窗口参数（ConversationData.fold_idle_min = M−x）。
-        折叠完成由 folder 钩子自动预热缓存。
-        """
+        if not is_summary_enabled():
+            return
+        conv_data = self.mind.conversation_data
         try:
-            from agent.storage.conversation_fold import (
-                fold_idle_beats,
-                is_summary_enabled,
-            )
-
-            if not is_summary_enabled():
-                return
-            conv_data = self.mind.conversation_data
             activity = await conv_data.list_scope_activity()
-            seen: Dict[str, int] = self._fold_activity_ts
-            for scope_type, scope_id, max_ts in activity:
-                key = f"{scope_type}:{scope_id}"
-                beats = self._fold_idle_beats
-                if max_ts > seen.get(key, 0):
-                    seen[key] = max_ts
-                    beats[key] = 0
-                    continue
-                beats[key] = beats.get(key, 0) + 1
-                if beats[key] < fold_idle_beats():
-                    continue
-                backlog = await conv_data.scope_backlog(scope_type, scope_id)
-                if backlog < conv_data.fold_idle_min:
-                    continue
-                if await conv_data.schedule_fold(scope_type, scope_id):
-                    log(
-                        f"空闲自动折叠: {key}（{beats[key]} 心跳无新消息，积压 {backlog} 条）",
-                        "DEBUG",
-                        tag="心跳",
-                    )
-        except Exception as e:
-            log(f"空闲折叠扫描失败: {e}", "DEBUG", tag="心跳")
+        except Exception as exc:
+            log(f"空闲折叠扫描失败: {exc}", "DEBUG", tag="心跳")
+            return
+        required = fold_idle_beats()
+        seen: dict[str, int] = {}
+        beats: dict[str, int] = {}
+        for index, (scope_type, scope_id, user_row) in enumerate(activity):
+            if maintenance is not None:
+                if index and index % 32 == 0:
+                    await asyncio.sleep(0)
+                if maintenance.pending.is_set():
+                    await maintenance.checkpoint()
+            key = f"{scope_type}:{scope_id}"
+            seen[key] = user_row
+            if self._fold_user_rows.get(key) != user_row:
+                continue
+            beats[key] = min(required, self._fold_idle_beats.get(key, 0) + 1)
+            if beats[key] < required:
+                continue
+            try:
+                if await conv_data.schedule_fold(scope_type, scope_id, idle_user_id=user_row):
+                    log(f"空闲自动折叠: {key}（已空闲 {required} 个心跳）", "DEBUG", tag="心跳")
+            except Exception as exc:
+                log(f"空闲折叠调度失败: {key}: {exc}", "DEBUG", tag="心跳")
+        self._fold_user_rows = seen
+        self._fold_idle_beats = beats
 
     async def _run_maintenance(
         self, *, maintenance: MaintenanceWindow | None = None,

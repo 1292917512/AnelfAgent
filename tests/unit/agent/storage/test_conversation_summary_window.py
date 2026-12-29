@@ -61,7 +61,7 @@ class TestWindowFetch:
         entered = asyncio.Event()
         stopped = asyncio.Event()
 
-        async def blocked(*args):
+        async def blocked(*args, **kwargs):
             entered.set()
             try:
                 await asyncio.Event().wait()

@@ -37,7 +37,8 @@ class _FakeSqlite:
 def _fake_mind(sqlite: _FakeSqlite, *, max_size: int = 120) -> Any:
     return SimpleNamespace(
         conversation_data=SimpleNamespace(
-            router=SimpleNamespace(sqlite=sqlite), max_size=max_size
+            router=SimpleNamespace(sqlite=sqlite), max_size=max_size,
+            summary_for_scope=lambda kind, sid: sqlite.get_conversation_summary(scope_type=kind, scope_id=sid),
         )
     )
 
