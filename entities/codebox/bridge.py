@@ -1,7 +1,7 @@
 """脚本工具桥。子调用复用注册表声明、授权与结果判定，脚本不接触运行时对象。
 
-模型可见：异常时提供有序子调用事实和任务句柄，不复制参数或结果正文。
-Token 影响：最近十二步和分类总数只随失败返回，查询工具声明仅供脚本读取。
+模型可见：提交后提供所有在途任务编号，异常时附上有序子调用事实。
+Token 影响：每个在途任务增加一个编号，最近十二步和分类总数只随失败返回。
 缓存影响：仅作用于工具结果，不修改稳定前缀。
 """
 from __future__ import annotations
@@ -93,7 +93,7 @@ async def dispatch(tool_name: str, args: Dict[str, Any], result_cap: int) -> Dic
     ledger["status"] = ("not_started" if isinstance(payload, dict) and payload.get("outcome") == "not_started"
                         else status)
     if handles := pending_task_ids(payload):
-        ledger["task_ids"] = [key for key in handles[:4] if len(key) <= 80]
+        ledger["task_ids"] = list(handles)
     if isinstance(payload, dict) and isinstance(diagnostic := payload.get("diagnostic"), dict):
         ledger["call_id"] = diagnostic.get("call_id")
     error = extract_error_text(payload)
@@ -115,7 +115,7 @@ async def dispatch(tool_name: str, args: Dict[str, Any], result_cap: int) -> Dic
 
 def pending_handles(ledger: list[dict[str, Any]]) -> list[str]:
     """独立保留任务编号，不让较晚的步骤覆盖较早受理的任务。"""
-    return list(dict.fromkeys(key for row in ledger for key in row.get("task_ids", ())))[:16]
+    return list(dict.fromkeys(key for row in ledger for key in row.get("task_ids", ())))
 
 
 def failure_evidence(

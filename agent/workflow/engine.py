@@ -33,10 +33,12 @@ import asyncio
 import json
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.approval.types import ApprovalResult
+from agent.mind.background.receipts import await_tool_receipt
 from agent.workflow import journal as wf_journal
 from agent.workflow.contracts import (
     accepts_result,
@@ -63,7 +65,7 @@ from agent.workflow.spec import (
     spec_hash,
     topo_layers,
 )
-from agent.workflow.tool_receipts import await_tool_receipt, step_receipt, with_permission_notice
+from agent.workflow.tool_receipts import step_receipt, with_permission_notice
 from core.config import get_config_bool, get_config_int, register_configs_safe
 from core.conversation_scope import bind_scope, reset_scope
 from core.log import log
@@ -876,28 +878,32 @@ class WorkflowEngine:
         sensitive = bool(entity and entity.meta.get("sensitive_result") is True)
         replay_safe = bool(entity and entity.meta.get("replay_safe") is True)
         started = submission is not None
+        registry = self._background_tasks
+        scope = run.get("scope") or "_global"
         try:
-            async with asyncio.timeout(timeout or None):
-                if submission is None:
-                    async with self._slot():
-                        decision = await self._request_approval(step, run)
-                        if not decision.allowed:
-                            return _StepOutcome(status=NODE_FAILED, error=f"权限检查拒绝: {decision.reason}", retryable=False)
+            with ExitStack() as reservations:
+                async with asyncio.timeout(timeout or None):
+                    if submission is None:
+                        async with self._slot():
+                            decision = await self._request_approval(step, run)
+                            if not decision.allowed:
+                                return _StepOutcome(status=NODE_FAILED, error=f"权限检查拒绝: {decision.reason}", retryable=False)
+                            if node is not None:
+                                await self._journal.mark_dispatched(*node, replay_safe=replay_safe)
+                            if registry is not None and step.completion == "result":
+                                reservations.enter_context(registry.capture_submissions(scope))
+                            started = True
+                            raw = await EntityRegistry.execute_tool(step.tool, json.dumps(step.args, ensure_ascii=False))
+                            submission = with_permission_notice(raw, decision.notice)
+                    parsed = parse_tool_result_json(submission)
+                    ids = pending_task_ids(parsed)
+                    result = submission
+                    if isinstance(parsed, dict) and ids is not None and step.completion == "result":
                         if node is not None:
-                            await self._journal.mark_dispatched(*node, replay_safe=replay_safe)
-                        started = True
-                        raw = await EntityRegistry.execute_tool(step.tool, json.dumps(step.args, ensure_ascii=False))
-                        submission = with_permission_notice(raw, decision.notice)
-                parsed = parse_tool_result_json(submission)
-                ids = pending_task_ids(parsed)
-                result = submission
-                if isinstance(parsed, dict) and ids is not None and step.completion == "result":
-                    if node is not None:
-                        stored = redact_tool_result(submission, sensitive_result=sensitive)
-                        await self._journal.mark_accepted(*node, stored, complete=stored == submission)
-                    result = await await_tool_receipt(self._background_tasks, run.get("scope") or "_global", ids, parsed,
-                                                      sensitive=sensitive)
-                    parsed = parse_tool_result_json(result)
+                            stored = redact_tool_result(submission, sensitive_result=sensitive)
+                            await self._journal.mark_accepted(*node, stored, complete=stored == submission)
+                        result = await await_tool_receipt(registry, scope, ids, parsed, sensitive=sensitive)
+                        parsed = parse_tool_result_json(result)
         except TimeoutError:
             detail = "操作结果未确认，请先核验" if started else "排队或权限检查未完成，工具尚未执行"
             return _StepOutcome(status=NODE_FAILED, error=f"步骤超时（{timeout:g}s），{detail}: {step.tool}",

@@ -273,6 +273,7 @@ async def test_incomplete_execution_preserves_progress_without_certifying_or_mem
 
 @pytest.mark.parametrize(("name", "receipt", "expected"), [
     ("tool", '{"error":"failed"}', "incomplete"),
+    ("run_python", '{"status":"accepted","pending_ids":["a","b"]}', "incomplete"),
     ("tool", '{"outcome":"unknown","success":false}', "incomplete"),
     ("wait_background_tasks", '{"ok":true,"reason":"completed","task_success":false}', "incomplete"),
     ("wait_background_tasks", '{"ok":true,"reason":"timeout","done":false}', "incomplete"),
@@ -301,7 +302,10 @@ async def test_no_summary_does_not_turn_tool_invocation_count_into_success(name,
 ])
 async def test_only_matched_wait_resolves_transient_receipt(second_id, first_reason, status):
     mind = _fake_mind()
-    messages = []
+    messages = [
+        {"role": "assistant", "tool_calls": [{"id": "submit", "function": {"name": "run_python"}}]},
+        {"role": "tool", "tool_call_id": "submit", "content": '{"status":"accepted","pending_ids":["a"]}'},
+    ]
     for task_id, reason, success in [("a", first_reason, False), (second_id, "completed", True)]:
         done = reason == "completed"
         messages.extend([

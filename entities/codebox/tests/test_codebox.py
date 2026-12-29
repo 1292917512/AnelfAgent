@@ -154,6 +154,22 @@ class TestDispatch:
         assert result["outcome"] == "incomplete" and result["omitted_calls"] == 3
         assert result["receipts"][0]["step"] == 4 and result["call_counts"] == {"ok": 15}
 
+    async def test_successful_script_returns_complete_machine_readable_handles(self, gate, ws: str) -> None:
+        from core.tool_results import pending_task_ids, tool_result_status
+
+        async def accept(batch: int) -> str:
+            return json.dumps({"status": "accepted", "pending_ids": [f"{batch}-{i}" for i in range(8)]})
+
+        EntityRegistry.register_tool("codebox_test_many", accept, group="codebox_test",
+                                     params=[ToolParam(name="batch", description="批次", type="integer", required=True)])
+        try:
+            result = json.loads(await sandbox.run_script(
+                "for i in range(3): tools.codebox_test_many(batch=i)\nprint('submitted')", workspace_root=ws))
+        finally:
+            EntityRegistry.unregister("codebox_test_many")
+        assert "submitted" in result["output"] and tool_result_status(result) == "accepted"
+        assert pending_task_ids(result) == tuple(f"{batch}-{i}" for batch in range(3) for i in range(8))
+
     async def test_early_task_id_survives_later_calls(self, gate, ws: str) -> None:
         _ensure_test_tools()
 

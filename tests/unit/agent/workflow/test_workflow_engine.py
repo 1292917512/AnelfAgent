@@ -376,6 +376,42 @@ async def test_async_tool_wait_policy_and_failure_do_not_redispatch(engine, monk
     invoke.assert_awaited_once()
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("success", [False, True])
+async def test_child_results_survive_script_submission_and_history_pressure(engine, monkeypatch, approve_all, wrapped, success):
+    registry = engine._background_tasks
+    calls = []
+    notices = []
+    registry.set_unclaimed_callback(lambda *args: notices.append(args))
+
+    async def operation() -> str:
+        ids = []
+        for i in range(32):
+            task_id = registry.register("_global", "shell", "child")
+            registry.complete(task_id, success or i != 0, f"exit-{i}")
+            ids.append(task_id)
+        return json.dumps({"status": "accepted", "pending_ids": ids, "output": "submitted"})
+
+    async def invoke(name, args):
+        calls.append(name)
+        if name != "script":
+            return "done"
+        if wrapped:
+            task_id = registry.submit("_global", "script", "wrapper", operation)
+            return json.dumps({"status": "accepted", "task_id": task_id})
+        return await operation()
+
+    monkeypatch.setattr("core.entity.EntityRegistry.execute_tool", invoke)
+    run = await engine.start({"name": "nested", "steps": [
+        {"key": "first", "kind": "tool", "tool": "script", "retries": 2},
+        {"key": "publish", "kind": "tool", "tool": "publish", "depends_on": ["first"]},
+    ]})
+    terminal = await wait_run_terminal(engine.journal, run["run_id"])
+    assert terminal["status"] == (wf_journal.COMPLETED if success else wf_journal.FAILED)
+    assert calls == (["script", "publish"] if success else ["script"])
+    assert not any(args[1] in {"child", "wrapper"} for args in notices)
+
+
 @pytest.mark.parametrize("lost", [False, True])
 async def test_revision_rechecks_submission_without_starting_a_second_job(engine, monkeypatch, approve_all, lost):
     from unittest.mock import AsyncMock
@@ -520,6 +556,8 @@ class TestGate:
         ("wait_background_tasks", {"ok": True}, "未满足完成条件"),
         ("wait_background_tasks", {"ok": True, "reason": "completed", "completion_ready": False}, "未满足完成条件"),
         ("send_message", {"ok": True, "status": "queued"}, "未确认"),
+        *(("send_message", {"success": False, "outcome": "pending", "tracking": True, "message_id": "external",
+                            "status": state}, "尚无完成回执") for state in ("accepted", "scheduled", "queued", "sending")),
         ("wait_background_tasks", {"ok": True, "reason": "completed", "task_success": True, "completion_ready": True}, ""),
     ])
     async def test_downstream_requires_confirmed_operation(self, engine, approve_all, monkeypatch, tool, receipt, issue):

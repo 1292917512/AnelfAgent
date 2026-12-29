@@ -22,7 +22,8 @@ import inspect
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from collections import OrderedDict
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
@@ -30,6 +31,7 @@ from typing import Any, Awaitable, Callable, Coroutine, Dict, Iterator, List, Op
 
 from agent.mind.background.evidence import TaskEvidence
 from agent.mind.background.output import TaskOutput
+from agent.mind.background.receipts import await_tool_receipt
 from core.activity import EVENT_BACKGROUND_TASK_UPDATED, activity_ancestors, current_activity_id
 from core.async_helper import wait_for_event
 from core.cancellation import (
@@ -44,12 +46,20 @@ from core.log import log
 from core.sanitizer import truncate_middle
 from core.tags import tag_label
 from core.tool_errors import ErrorCause, error_from_exception, tool_error
-from core.tool_results import extract_error_text, parse_tool_result_json, redact_tool_result, tool_result_status
+from core.tool_results import (
+    extract_error_text,
+    parse_tool_result_json,
+    pending_task_ids,
+    redact_tool_result,
+    tool_result_status,
+)
 
 # 等待循环的轮询粒度（秒）：平衡事件响应延迟与空转开销
 _POLL_INTERVAL = 1.0
 # 每个 scope 保留的已完成记录上限（供 check 工具回看，超出丢弃最旧的）
 _MAX_COMPLETED_PER_SCOPE = 20
+_MAX_HISTORY = 1024
+_HISTORY_TTL = 3600.0
 current_background_task_id: ContextVar[str] = ContextVar("background_task_id", default="")
 
 
@@ -120,6 +130,7 @@ class _TaskRecord:
     finished_at: float = 0.0
     # 已送达：完成事件已通过轮内注入或轮外通知送达 AI，wait_any 不再重复返回
     delivered: bool = False
+    notifying: bool = False
     output: TaskOutput | None = None
     # 终止句柄（可选）：AI 经 terminate_background_task 决策终止时调用，
     # 返回是否受理；终态仍由生产者的完成路径登记（终态通知照常送达）
@@ -161,10 +172,13 @@ class BackgroundTaskRegistry:
 
     def __init__(self, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
         self._records: Dict[str, _TaskRecord] = {}
+        self._by_scope: dict[str, dict[str, _TaskRecord]] = {}
+        self._history: OrderedDict[str, float] = OrderedDict()
         self._admission_lock = threading.RLock()
         self._waiters: dict[str, dict[asyncio.Event, bool]] = {}
         self._alert_revision = 0
-        self._wait_targets: dict[str, list[str]] = {}
+        self._wait_targets: dict[str, dict[object, set[str]]] = {}
+        self._submission: ContextVar[object | None] = ContextVar("submission_reservation", default=None)
         self._tasks: dict[asyncio.Task[Any], ExecutionSignal | None] = {}
         self._closing = False
         # 运行时注入主循环，工作线程完成任务时经 call_soon_threadsafe 回到循环。
@@ -211,12 +225,15 @@ class BackgroundTaskRegistry:
                 signal.checkpoint()
             if self._closing:
                 raise RuntimeError("后台任务服务正在关闭")
+            scope = scope or "_global"
             task_id = uuid.uuid4().hex[:8]
+            while task_id in self._records:
+                task_id = uuid.uuid4().hex[:8]
             self._records[task_id] = _TaskRecord(
                 ancestor_turns=activity_ancestors.get(),
                 info=BackgroundTaskInfo(
                     task_id=task_id,
-                    scope=scope or "_global",
+                    scope=scope,
                     kind=kind,
                     description=description,
                     started_at=time.time(),
@@ -226,7 +243,11 @@ class BackgroundTaskRegistry:
                     turn_id=current_activity_id.get() or (signal.run_id if signal else ""),
                 ),
             )
-            self._purge_completed(scope or "_global")
+            self._by_scope.setdefault(scope, {})[task_id] = self._records[task_id]
+            owner = self._submission.get()
+            if owner is not None and (targets := self._wait_targets.get(scope, {}).get(owner)) is not None:
+                targets.add(task_id)
+            self._purge_completed(scope)
             log(f"后台任务已登记: {task_id} [{kind}] {description[:60]}", tag="后台")
             self._publish(task_id)
             return task_id
@@ -253,6 +274,7 @@ class BackgroundTaskRegistry:
         """托管单个工具操作。保留轮次归属，停止信号和运行时限独立于提交调用。"""
         if self._closing:
             raise RuntimeError("后台任务服务正在关闭")
+        scope = scope or "_global"
         task_id = self.register(scope, kind, description)
         signal = ExecutionSignal(scope, self._records[task_id].info.turn_id)
 
@@ -260,9 +282,14 @@ class BackgroundTaskRegistry:
             token = current_background_task_id.set(task_id)
             deadline = current_tool_deadline.set(None)
             try:
-                with execution_signal(signal):
+                with execution_signal(signal), self.capture_submissions(scope) as children:
                     result = await operation()
-                payload = parse_tool_result_json(result)
+                    payload = parse_tool_result_json(result)
+                    ids = pending_task_ids(payload)
+                    # 只会合本次操作新建的依赖，不能通过返回任意编号等待父任务。
+                    if ids and isinstance(payload, dict) and children.issuperset(ids):
+                        result = await await_tool_receipt(self, scope, ids, payload)
+                        payload = parse_tool_result_json(result)
                 status = tool_result_status(payload)
                 success = status not in {"error", "unknown"} and not extract_error_text(payload)
                 self.complete(task_id, success, redact_tool_result(result), completion_ready=status == "ok")
@@ -296,11 +323,31 @@ class BackgroundTaskRegistry:
         self.attach_killer(task_id, cancel)
         return task_id
 
+    def _post_to_owner(self, callback: Callable[..., Any], *args: Any) -> bool:
+        """仅在调用方不属于注册表事件循环时投递。宿主可位于任意线程。"""
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return False
+        try:
+            caller = asyncio.get_running_loop()
+        except RuntimeError:
+            caller = None
+        if caller is loop:
+            return False
+        try:
+            loop.call_soon_threadsafe(callback, *args)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
+            log("任务所属事件循环已关闭，跳过迟到事件", "DEBUG", tag="后台")
+        return True
+
     def _publish(self, task_id: str) -> None:
-        """发布任务事实，展示层不自行猜测后台是否完成。"""
-        if self._loop is not None and self._loop.is_running() and threading.current_thread() is not threading.main_thread():
-            self._loop.call_soon_threadsafe(self._publish, task_id)
-            return
+        """直接发布或交给所属事件循环发布一次。"""
+        if not self._post_to_owner(self._publish_on_loop, task_id):
+            self._publish_on_loop(task_id)
+
+    def _publish_on_loop(self, task_id: str) -> None:
         rec = self._records.get(task_id)
         if rec is None or not rec.info.turn_id or self._closing:
             return
@@ -455,12 +502,7 @@ class BackgroundTaskRegistry:
             False 表示无等待者，调用方应走轮外通知（事件已标记为已送达，
             避免后续 wait_any 重复投递）。
         """
-        if (
-            self._loop is not None
-            and self._loop.is_running()
-            and threading.current_thread() is not threading.main_thread()
-        ):
-            self._loop.call_soon_threadsafe(self._finish, task_id, success, summary, claimed, has_output, completion_ready)
+        if self._post_to_owner(self._finish, task_id, success, summary, claimed, has_output, completion_ready):
             return True
         return self._finish(task_id, success, summary, claimed, has_output, completion_ready)
 
@@ -487,13 +529,9 @@ class BackgroundTaskRegistry:
         if not rec.info.notification.accepts(success, has_output):
             claimed_override = True
 
-        claimed = (
-            any(target == task_id or (not target and rec.info.joinable)
-                for target in self._wait_targets.get(rec.info.scope, []))
-            if claimed_override is None else claimed_override
-        )
-        if not claimed or claimed_override is True:
-            rec.delivered = True
+        claimed = self._reserved(rec) if claimed_override is None else claimed_override
+        if claimed_override is True:
+            self._delivered(rec)
         self._wake_scope(rec.info.scope)
         status = rec.to_completion().outcome_label
         log(
@@ -504,16 +542,18 @@ class BackgroundTaskRegistry:
         self._publish(task_id)
         # 轮外完成（无等待者）：触发回调（由运行时接入，写对话历史并排入
         # 回复队列触发新 REPLY；非 conversation scope 由回调侧全局桶兜底）。
-        # 通知失败时恢复未送达标记——先标记后投递会让回调异常静默丢通知
         if not claimed:
             self._notify(rec)
         return claimed
 
     def _notify(self, rec: _TaskRecord) -> None:
-        """投递未被等待者领取的结果；失败时保留查询和再次领取的机会。"""
-        if self._on_unclaimed is None or self._closing:
+        """通知在途与交接完成分开。失败时保留查询和再次领取的机会。"""
+        if rec.notifying or rec.delivered:
             return
-        rec.delivered = True
+        if self._on_unclaimed is None or self._closing:
+            self._delivered(rec)
+            return
+        rec.notifying = True
         try:
             result = self._on_unclaimed(
                 rec.info.scope, rec.info.description,
@@ -521,17 +561,34 @@ class BackgroundTaskRegistry:
                 None if rec.success and not rec.completion_ready else rec.success,
             )
         except Exception as exc:
-            rec.delivered = False
+            rec.notifying = False
             log(f"后台任务完成通知失败: {rec.info.task_id}: {exc}", "ERROR", tag="后台")
             return
-        if inspect.isawaitable(result):
-            async def notify() -> None:
-                try:
-                    await result
-                except Exception as exc:
-                    rec.delivered = False
-                    log(f"后台任务完成通知失败: {rec.info.task_id}: {exc}", "ERROR", tag="后台")
-            self._track(notify(), name="background.notify")
+        if not inspect.isawaitable(result):
+            rec.notifying = False
+            self._delivered(rec)
+            return
+
+        self._track_notice(rec, result, completion=True)
+
+    def _track_notice(self, rec: _TaskRecord, result: Awaitable[Any], *, completion: bool) -> None:
+        """直接托管回调协程，关停时即使尚未开始运行也能安全取消。"""
+        async def wait() -> None:
+            await result
+
+        def settled(task: asyncio.Future[Any]) -> None:
+            if completion:
+                rec.notifying = False
+            if task.cancelled():
+                return
+            if error := task.exception():
+                log(f"后台通知失败: {rec.info.task_id}: {error}", "ERROR", tag="后台")
+            elif completion:
+                self._delivered(rec)
+
+        job = result if inspect.iscoroutine(result) else wait()
+        task = self._track(job, name="background.notify" if completion else "background.alert")
+        task.add_done_callback(settled)
 
     def alert_timeout(self, task_id: str, detail: str) -> None:
         """任务超过预期时长仍在运行：向 AI 发送提醒（不改变任务状态，线程安全）。
@@ -539,13 +596,7 @@ class BackgroundTaskRegistry:
         超时是提醒不是击杀——长下载等慢任务由 AI 拿着进度自行决策去留，
         终止走 ``terminate``。
         """
-        if (
-            self._loop is not None
-            and self._loop.is_running()
-            and threading.current_thread() is not threading.main_thread()
-        ):
-            self._loop.call_soon_threadsafe(self._alert, task_id, detail)
-        else:
+        if not self._post_to_owner(self._alert, task_id, detail):
             self._alert(task_id, detail)
 
     def _alert(self, task_id: str, detail: str) -> None:
@@ -565,13 +616,8 @@ class BackgroundTaskRegistry:
         except Exception as exc:
             log(f"后台进度提醒失败: {task_id}: {exc}", "ERROR", tag="后台")
             return
-        if inspect.iscoroutine(result):
-            async def notify() -> None:
-                try:
-                    await result
-                except Exception as exc:
-                    log(f"后台进度提醒失败: {task_id}: {exc}", "ERROR", tag="后台")
-            self._track(notify(), name="background.alert")
+        if inspect.isawaitable(result):
+            self._track_notice(rec, result, completion=False)
 
     def terminate(self, scope: str, task_id: str) -> Dict[str, Any]:
         """终止一个运行中的后台任务（AI 决策调用；killer 阻塞时调用方应放线程池）。
@@ -609,8 +655,8 @@ class BackgroundTaskRegistry:
     def running(self, scope: str, *, joinable_only: bool = False) -> List[BackgroundTaskInfo]:
         """当前会话运行中的任务；会合查询排除不应阻塞主回复的内部维护。"""
         return [
-            rec.info for rec in self._snapshot_records()
-            if rec.info.scope == scope and not rec.done
+            rec.info for rec in self._snapshot_records(scope)
+            if not rec.done
             and (not joinable_only or rec.info.joinable)
         ]
 
@@ -642,8 +688,7 @@ class BackgroundTaskRegistry:
     def completed(self, scope: str) -> List[TaskCompletion]:
         """该 scope 下已完成的任务结果（含已送达，供主动查询回看）。"""
         return [
-            rec.to_completion() for rec in self._snapshot_records()
-            if rec.info.scope == scope and rec.done
+            rec.to_completion() for rec in self._snapshot_records(scope) if rec.done
         ]
 
     def snapshot(self, scope: str) -> Dict:
@@ -717,21 +762,34 @@ class BackgroundTaskRegistry:
         with self._reserve_targets(scope, task_ids):
             yield
 
+    def capture_submissions(self, scope: str) -> AbstractContextManager[set[str]]:
+        """从子任务登记到接收提交回执之间保留结果，退出时交还未认领的通知。"""
+        return self._reserve_targets(scope or "_global", (), capture=True)
+
+    def _reserved(self, rec: _TaskRecord) -> bool:
+        with self._admission_lock:
+            return any(rec.info.task_id in ids or (rec.info.joinable and "" in ids)
+                       for ids in self._wait_targets.get(rec.info.scope, {}).values())
+
     @contextmanager
-    def _reserve_targets(self, scope: str, task_ids: Sequence[str]) -> Iterator[None]:
-        """空任务 ID 匹配任意可会合任务。最后一个等待者离开时交还未领取的结果。"""
-        targets = self._wait_targets.setdefault(scope, [])
-        targets.extend(task_ids)
+    def _reserve_targets(self, scope: str, task_ids: Sequence[str], *, capture: bool = False) -> Iterator[set[str]]:
+        """各次等待独立持有自己的编号。空编号匹配任意可会合任务。"""
+        owner, ids = object(), set(task_ids)
+        with self._admission_lock:
+            self._wait_targets.setdefault(scope, {})[owner] = ids
+        token = self._submission.set(owner) if capture else None
         try:
-            yield
+            yield ids
         finally:
-            for task_id in task_ids:
-                targets.remove(task_id)
-            if not targets:
-                self._wait_targets.pop(scope, None)
+            if token is not None:
+                self._submission.reset(token)
+            with self._admission_lock:
+                targets = self._wait_targets[scope]
+                del targets[owner]
+                if not targets:
+                    del self._wait_targets[scope]
             for rec in self._collect_undelivered(scope):
-                if not any(target == rec.info.task_id or (not target and rec.info.joinable)
-                           for target in targets):
+                if (rec.info.task_id in ids or (rec.info.joinable and "" in ids)) and not self._reserved(rec):
                     self._notify(rec)
 
     def claim_completed(self, scope: str, task_ids: Sequence[str]) -> list[TaskCompletion]:
@@ -740,7 +798,7 @@ class BackgroundTaskRegistry:
         for task_id in task_ids:
             rec = self._records.get(task_id)
             if rec is not None and rec.info.scope == scope and rec.done:
-                rec.delivered = True
+                self._delivered(rec)
                 results.append(rec.to_completion())
         return results
 
@@ -781,7 +839,7 @@ class BackgroundTaskRegistry:
             if rec is None or rec.info.scope != scope:
                 raise ValueError("任务不存在或不属于当前会话")
             if rec.done:
-                rec.delivered = True
+                self._delivered(rec)
                 return WaitResult(reason="completed", completions=[rec.to_completion()])
         alert_revision = self._alert_revision
         deadline = time.monotonic() + max(0.0, timeout)
@@ -794,7 +852,7 @@ class BackgroundTaskRegistry:
                 ]
                 if fresh:
                     for rec in fresh:
-                        rec.delivered = True
+                        self._delivered(rec)
                     return WaitResult(
                         reason="completed",
                         completions=[rec.to_completion() for rec in fresh],
@@ -802,8 +860,7 @@ class BackgroundTaskRegistry:
                 if selected is not None:
                     if selected.alert_revision > alert_revision:
                         return WaitResult(reason="alert")
-                elif not task_id and any(rec.alert_revision > alert_revision and rec.info.scope == scope
-                                         for rec in self._snapshot_records()):
+                elif not task_id and any(rec.alert_revision > alert_revision for rec in self._snapshot_records(scope)):
                     return WaitResult(reason="alert")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -819,26 +876,51 @@ class BackgroundTaskRegistry:
     # 内部
     # ------------------------------------------------------------------
 
-    def _snapshot_records(self) -> tuple[_TaskRecord, ...]:
-        """读取结构快照，避免工作线程登记与状态遍历互相踩踏。"""
+    def _snapshot_records(self, scope: str | None = None) -> tuple[_TaskRecord, ...]:
+        """按会话取快照，避免工作线程登记与状态遍历互相踩踏。"""
         with self._admission_lock:
-            return tuple(self._records.values())
+            records = self._records if scope is None else self._by_scope.get(scope, {})
+            return tuple(records.values())
 
     def _collect_undelivered(self, scope: str) -> List[_TaskRecord]:
-        return [
-            rec for rec in self._snapshot_records()
-            if rec.info.scope == scope and rec.done and not rec.delivered
-        ]
+        return [rec for rec in self._snapshot_records(scope)
+                if rec.done and not rec.delivered and not rec.notifying]
+
+    def _delivered(self, rec: _TaskRecord) -> None:
+        """仅已交接的结果进入可回收历史，重复读取不刷新寿命。"""
+        with self._admission_lock:
+            if not rec.delivered:
+                rec.delivered = True
+                self._history[rec.info.task_id] = time.monotonic()
+                if len(self._history) > _MAX_HISTORY:
+                    self._purge_completed(rec.info.scope)
 
     def _purge_completed(self, scope: str) -> None:
-        """已完成记录超出上限时丢弃最旧的（只影响历史回看，不影响运行态）。"""
-        reserved = self._wait_targets.get(scope, ())
-        done = [
-            rec for rec in self._snapshot_records()
-            if rec.info.scope == scope and rec.done and rec.info.task_id not in reserved
-        ]
-        if len(done) <= _MAX_COMPLETED_PER_SCOPE:
-            return
-        done.sort(key=lambda rec: rec.finished_at)
-        for rec in done[: len(done) - _MAX_COMPLETED_PER_SCOPE]:
-            self._records.pop(rec.info.task_id, None)
+        """登记时限制单会话历史和全局存量，未交接或在等待中的记录始终保留。"""
+        def drop(task_id: str) -> None:
+            record = self._records.pop(task_id)
+            self._history.pop(task_id)
+            scoped = self._by_scope[record.info.scope]
+            scoped.pop(task_id)
+            if not scoped:
+                del self._by_scope[record.info.scope]
+
+        records = self._by_scope[scope]
+        if len(records) > _MAX_COMPLETED_PER_SCOPE:
+            eligible = [key for key, rec in records.items()
+                        if rec.delivered and not rec.notifying and not self._reserved(rec)]
+            if len(eligible) > _MAX_COMPLETED_PER_SCOPE:
+                eligible.sort(key=self._history.__getitem__)
+                for key in eligible[:-_MAX_COMPLETED_PER_SCOPE]:
+                    drop(key)
+
+        cutoff = time.monotonic() - _HISTORY_TTL
+        stale: list[str] = []
+        for key, delivered_at in self._history.items():
+            if delivered_at >= cutoff and len(self._history) - len(stale) <= _MAX_HISTORY:
+                break
+            rec = self._records[key]
+            if not rec.notifying and not self._reserved(rec):
+                stale.append(key)
+        for key in stale:
+            drop(key)

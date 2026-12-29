@@ -10,7 +10,13 @@ from typing import Any, NamedTuple
 
 from agent.channel.delivery import confirmed_delivery_scope, is_delivery_tool
 from agent.context.tool_pairing import tool_result_functions
-from core.tool_results import ToolResultStatus, extract_error_text, parse_tool_result_json, tool_result_status
+from core.tool_results import (
+    ToolResultStatus,
+    extract_error_text,
+    parse_tool_result_json,
+    pending_task_ids,
+    tool_result_status,
+)
 
 
 class OperationReceipt(NamedTuple):
@@ -75,6 +81,12 @@ def review_operations(messages: list[dict[str, Any]]) -> OperationReview:
                     continue
                 if receipt.status == "ok" and payload.get("done") is True:
                     pending.discard(task_id)
-        if receipt.issue or (receipt.status == "accepted" and is_delivery_tool(name)):
+        if receipt.issue:
             unresolved = True
+        elif receipt.status == "accepted":
+            handles = pending_task_ids(payload)
+            if handles and not is_delivery_tool(name):
+                pending.update(handles)
+            else:
+                unresolved = True
     return OperationReview(count, unresolved or bool(pending))

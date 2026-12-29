@@ -285,7 +285,7 @@ class ToolResultPipeline:
 
 _TASK_FIELDS = (
     "status", "mode", "background", "task_id", "done", "task_success", "completion_ready",
-    "needs_review", "completed", "succeeded", "failed", "total", "delegation_ids", "pending_ids",
+    "needs_review", "completed", "succeeded", "failed", "total", "delegation_ids", "pending_ids", "untracked",
     "reason", "timed_out", "timeout_seconds", "receipt_after_timeout", "elapsed_seconds", "output_bytes", "phase",
     "calls", "completed_calls", "omitted_calls", "pending_tool", "cause_call_id",
 )
@@ -353,6 +353,8 @@ def _receipt_summary(output: str, trimmed: str) -> str | None:
             summary[key] = value
         elif key in {"delegation_ids", "pending_ids"} and isinstance(value, list):
             summary[key] = [item for item in value[:16] if isinstance(item, str) and len(item) <= 160]
+            if len(summary[key]) < len(value):
+                summary["untracked"] = True
     if trimmed.startswith("<persisted-output>"):
         summary["persisted_output"] = trimmed.split("\n", 2)[1][:500]
     if isinstance(payload.get("diagnostic"), dict):

@@ -57,6 +57,88 @@ async def test_cancel_scope_keeps_results_without_waking_cancelled_conversation(
         await registry.close()
 
 
+async def test_waiter_keeps_entire_burst_until_claimed(monkeypatch):
+    from agent.mind.background import tasks
+
+    registry = BackgroundTaskRegistry()
+    notices = []
+    registry.set_unclaimed_callback(lambda *args: notices.append(args))
+    ids = [registry.register("room", "shell", "probe") for _ in range(32)]
+    waiter = asyncio.create_task(registry.wait_any("room", 2))
+    await asyncio.sleep(0)
+    for key in ids:
+        registry.complete(key, True, "ok")
+    registry.register("room", "shell", "next")
+    assert [fact.task_id for fact in (await waiter).completions] == ids
+    assert not notices
+
+    monkeypatch.setattr(tasks, "_MAX_HISTORY", 4)
+    registry.register("other", "shell", "next")
+    assert len(registry.completed("room")) == 4
+    assert len(registry.running("room")) == 1
+    await registry.close()
+
+
+async def test_slow_and_failed_notification_cannot_evict_unclaimed_result(monkeypatch):
+    from agent.mind.background import tasks
+
+    registry = BackgroundTaskRegistry()
+    release = asyncio.Event()
+
+    async def fail(*args):
+        await release.wait()
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(tasks, "_MAX_HISTORY", 1)
+    registry.set_unclaimed_callback(fail)
+    ids = [registry.register("room", "probe", "child") for _ in range(3)]
+    for key in ids:
+        registry.complete(key, True, "ready")
+    registry.register("room", "probe", "next")
+    assert len(registry.completed("room")) == 3
+    release.set()
+    errors = await asyncio.gather(*registry._tasks, return_exceptions=True)
+    assert len(errors) == 3 and all(isinstance(error, OSError) for error in errors)
+    registry.register("room", "probe", "later")
+    assert [r.task_id for r in (await registry.wait_any("room", 0)).completions] == ids
+    await registry.close()
+
+
+async def test_close_before_first_notice_tick_reaps_both_callbacks():
+    registry = BackgroundTaskRegistry(loop=asyncio.get_running_loop())
+    notice = AsyncMock()
+    registry.set_unclaimed_callback(notice)
+    registry.set_alert_callback(notice)
+    tid = registry.register("room", "probe", "pending")
+    registry.alert_timeout(tid, "check progress")
+    registry.complete(tid, True, "done")
+    await registry.close()
+    assert not registry._tasks and notice.call_count == 2
+
+
+async def test_background_events_use_owner_loop_in_embedded_host(monkeypatch):
+    from agent.mind.background import tasks
+    from core.cancellation import ExecutionSignal, execution_signal
+
+    emitted = []
+
+    async def emit(event, payload):
+        emitted.append(payload["status"])
+
+    async def host():
+        registry = BackgroundTaskRegistry(loop=asyncio.get_running_loop())
+        with execution_signal(ExecutionSignal("room", "turn")):
+            key = registry.register("room", "probe", "child")
+            await asyncio.to_thread(registry.complete, key, True, "ready")
+            await asyncio.sleep(0)
+            assert [r.task_id for r in registry.completed("room")] == [key]
+        await registry.close()
+
+    monkeypatch.setattr(tasks.event_bus, "emit", emit)
+    await asyncio.to_thread(lambda: asyncio.run(host()))
+    assert emitted == ["running", "done"]
+
+
 async def test_threaded_registration_and_shutdown_keep_channel_records_consistent():
     import threading
     from concurrent.futures import ThreadPoolExecutor

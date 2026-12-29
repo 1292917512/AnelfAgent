@@ -223,13 +223,20 @@ async def run_script(code: str, *, timeout: int = 0, workspace_root: str = "") -
             output_so_far=truncate_middle(output.render(4000) + "\n" + tb, 4000, head_ratio=0.35),
         )
 
-    header = f"[代码编排] 完成：{len(ledger)} 次工具调用"
-    if handles := pending_handles(ledger):
-        header += f"，已受理任务（请核验）{', '.join(handles)}"
+    handles = pending_handles(ledger)
+    untracked = any(c["status"] == "accepted" and not c.get("task_ids") for c in ledger)
+    state = "已受理，等待子任务" if handles or untracked else "完成"
+    header = f"[代码编排] {state}：{len(ledger)} 次工具调用"
     if failed_calls:
         header += f"（{failed_calls} 次失败，见输出中的 ToolError 处理）"
     header += f"，耗时 {elapsed:.1f}s"
-    return f"{header}\n{output.render() or '（脚本无输出）'}"
+    text = f"{header}\n{output.render() or '（脚本无输出）'}"
+    if handles or untracked:
+        return json.dumps({
+            "status": "accepted", "pending_ids": handles, "output": text,
+            **({"untracked": True} if untracked else {}),
+        }, ensure_ascii=False)
+    return text
 
 
 async def _reply(proc: asyncio.subprocess.Process, payload: Dict[str, Any]) -> None:
