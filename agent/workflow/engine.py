@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.approval.types import ApprovalResult
-from agent.mind.background.receipts import await_tool_receipt
+from agent.operation_results import await_tool_receipt
 from agent.workflow import journal as wf_journal
 from agent.workflow.contracts import (
     accepts_result,

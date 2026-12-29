@@ -31,7 +31,7 @@ from typing import Any, Awaitable, Callable, Coroutine, Dict, Iterator, List, Op
 
 from agent.mind.background.evidence import TaskEvidence
 from agent.mind.background.output import TaskOutput
-from agent.mind.background.receipts import await_tool_receipt
+from agent.operation_results import await_tool_receipt
 from core.activity import EVENT_BACKGROUND_TASK_UPDATED, activity_ancestors, current_activity_id
 from core.async_helper import wait_for_event
 from core.cancellation import (

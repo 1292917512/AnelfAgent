@@ -1,15 +1,17 @@
 """工具调用状态与业务操作结果的共同判定。
 
 模型可见：任务、工作流和执行摘要按同一回执说明执行失败、等待未完成和投递未确认。
-Token 影响：仅异常时补充一句简短原因，不增加模型调用。
+Token 影响：按需携带子任务编号和完成摘要，普通同步结果无增量，不增加模型调用。
 缓存影响：仅动态工具结果和恢复记录使用，不改稳定前缀。
 """
 from __future__ import annotations
 
-from typing import Any, NamedTuple
+import json
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from agent.channel.delivery import confirmed_delivery_scope, is_delivery_tool
 from agent.context.tool_pairing import tool_result_functions
+from core.tool_errors import ErrorCause, tool_error
 from core.tool_results import (
     ToolResultStatus,
     extract_error_text,
@@ -17,6 +19,9 @@ from core.tool_results import (
     pending_task_ids,
     tool_result_status,
 )
+
+if TYPE_CHECKING:
+    from agent.mind.background.tasks import BackgroundTaskRegistry
 
 
 class OperationReceipt(NamedTuple):
@@ -50,6 +55,31 @@ def operation_receipt(name: str, payload: object) -> OperationReceipt:
         if payload.get("task_success") is not True or payload.get("completion_ready") is not True:
             return OperationReceipt("incomplete")
     return OperationReceipt("ok")
+
+
+async def await_tool_receipt(
+    registry: BackgroundTaskRegistry | None, scope: str, task_ids: tuple[str, ...], submission: dict[str, Any],
+    *, sensitive: bool = False,
+) -> str:
+    """在原会话内核对提交结果；丢失句柄时保留未知状态，禁止自动重派。"""
+    if not task_ids or registry is None:
+        return tool_error("工具已受理，缺少可等待的任务回执，请核验实际结果",
+                          cause=ErrorCause.STATE, retryable=False, outcome="unknown")
+    try:
+        results = await registry.wait_for_results(scope or "_global", task_ids)
+    except ValueError:
+        return tool_error("工具已受理，当前会话找不到对应任务，请核验实际结果",
+                          cause=ErrorCause.STATE, retryable=False, outcome="unknown")
+    completions = [{"task_id": item.task_id, "success": item.success, "completion_ready": item.completion_ready,
+                    "summary": item.summary} for item in results]
+    for item in results:
+        if not item.completion_ready:
+            detail = "敏感任务结果已隐藏" if sensitive else item.summary
+            facts: dict[str, Any] = {} if sensitive else {"submission": submission, "completions": completions}
+            return tool_error(f"任务 {item.task_id} 未满足完成条件：{detail}",
+                              cause=ErrorCause.STATE, retryable=False, **facts)
+    return json.dumps({"ok": True, "status": "completed", "submission": submission,
+                       "completions": completions}, ensure_ascii=False)
 
 
 class OperationReview(NamedTuple):
