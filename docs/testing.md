@@ -32,7 +32,14 @@ uv run pytest -m integration           # 集成
 
 默认召回评测可用 `uv run python scripts/eval_memory_recall.py` 在临时库运行，包含纠正事实、同名、多目标和无结果用例。
 对自有记忆库评测时显式传 `cases.json --db <数据库路径>`，脚本读取 SQLite 一致性快照。
-`Hit@k` 与 `MRR@k` 统计有目标的查询，有明确目标 ID 的用例另报宏平均 `Recall@k`，无结果用例单独计数。
+默认按手动检索的展示摘录计分。加 `--auto` 使用单句自动筛选、材料去重和动态消息渲染。
+`relevant` 指定目标键，`expect` 指定任一可接受的原文片段，`empty` 表示应无结果，三者选一。
+可用 `path` 和 `line` 限定原文，`forbid` 标注不应出现的冲突片段，`group` 分组核算。
+需要核对磁盘原件时传 `--notes-root` 和 `--uploads-root`。合成记录可带 `embedding`，问题可带预编码的
+`vector`。外部库使用预编码查询时还须在语料顶层提供与索引一致的 `vector_space` 指纹。
+候选覆盖统计筛选前是否找到目标，`Hit@k` 和 `MRR@k` 只计可见摘录，明确目标 ID 另报宏平均
+`Recall@k`。无结果、冲突、向量状态、材料字符量和本地检索至渲染的 P95 分开报告。
+该脚本不调用外部模型，也不模拟整轮上下文裁剪或生成回答。
 
 ## 前端持续负载测量
 

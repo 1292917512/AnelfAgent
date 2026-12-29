@@ -265,6 +265,14 @@ class Candidate:
         return hit
 
 
+@dataclass(slots=True)
+class SearchTrace:
+    """单次离线诊断的候选视图，含未通过筛选的原文，仅供本地评测，不作为交付材料。"""
+
+    candidates: list[Candidate] = field(default_factory=list, repr=False)
+    vector_available: bool = False
+
+
 def _weight(name: str, default: float) -> float:
     from core.config import get_config_float
 
@@ -274,6 +282,7 @@ def _weight(name: str, default: float) -> float:
 def rank_candidates(
     candidates: list[Candidate], query: LexicalQuery, *, auto: AutoRecall | None, vector_available: bool,
     tags_requested: bool, filtered: bool, min_score: float, memory_limit: int,
+    trace: SearchTrace | None = None,
 ) -> list[Candidate]:
     """同一向量空间、同一证据尺度下融合，不把访问次数或索引缺口当作来源偏好。"""
     if not vector_available:
@@ -287,6 +296,9 @@ def rank_candidates(
                 c.signals.vector_state = "unavailable"
             current.append(c)
         candidates = current
+    if trace is not None:
+        trace.candidates = candidates
+        trace.vector_available = vector_available
     if not candidates:
         return []
     w_vec, w_fts, w_tag = _weight("vec", .6), _weight("fts", .25), _weight("tag", .15) if tags_requested else 0.

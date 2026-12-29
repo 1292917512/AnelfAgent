@@ -58,7 +58,7 @@ from .store.embeddings import BatchEmbedder, EmbeddingStore
 from .store.file_index import FileIndexStore
 from .store.merge import MergeConflict, MergeReceipt, MergeRejected, select_merge
 from .store.projection_state import ProjectionStateStore
-from .store.ranking import AutoRecall
+from .store.ranking import AutoRecall, SearchTrace
 from .store.reference_index import ReferenceIndex
 from .store.search import PendingVector, SearchEngine
 from .store.tag_intel import ENTITY_PREFIXES
@@ -1646,6 +1646,7 @@ class MemoryStore(BaseEntity):
         exclude_note_dirs: tuple[str, ...] = (),
         evidence_candidates: list[MemorySearchResult] | None = None,
         auto_recall: AutoRecall | None = None,
+        trace: SearchTrace | None = None,
     ) -> list[MemorySearchResult]:
         """记忆与文件统一混排。向量尚未就绪时可提供回调，接收全文候选的原文并返回可用向量。"""
         return await self._search.search_unified(
@@ -1659,6 +1660,7 @@ class MemoryStore(BaseEntity):
             exclude_note_dirs=exclude_note_dirs,
             evidence_candidates=evidence_candidates,
             auto_recall=auto_recall,
+            trace=trace,
         )
 
     async def active_revisions(self, ids: list[int]) -> set[tuple[int, int]]:

@@ -50,7 +50,7 @@ from ._shared import (
 from .connection import MemoryConnectionManager, fetch_count
 from .file_index import FileIndexStore
 from .fts import LexicalQuery
-from .ranking import AutoRecall, Candidate, rank_candidates
+from .ranking import AutoRecall, Candidate, SearchTrace, rank_candidates
 from .tag_intel import TagIntelligence
 
 # 仅查询方知道向量预算。存储层提供已命中的原文，并复用同一批候选参与混排。
@@ -659,6 +659,7 @@ class SearchEngine:
         exclude_note_dirs: tuple[str, ...] = (),
         evidence_candidates: list[MemorySearchResult] | None = None,
         auto_recall: AutoRecall | None = None,
+        trace: SearchTrace | None = None,
     ) -> list[MemorySearchResult]:
         """统一搜索：同时检索 memories 表和 chunks 表，合并排序返回。
 
@@ -708,12 +709,15 @@ class SearchEngine:
         available = bool(query_vec and self._conn.vectors.accepts(query_vec))
         candidates = [*mem_results, *_file_candidates(chunk_fts_results, chunk_vec_results)]
         metrics.incr("recall.candidates", len(candidates))
+        metrics.incr("recall.vector_ready" if available else "recall.vector_unavailable")
         if auto_recall is not None and available:
             auto_recall.observe(query, self._conn.vectors.stored, candidates)
         ranked = rank_candidates(
             candidates, lexical, auto=auto_recall, vector_available=available,
             tags_requested=bool(query_tags), filtered=tag_query.active, min_score=min_score, memory_limit=pool_size,
+            trace=trace,
         )
+        metrics.incr("recall.ranked", len(ranked))
         _collect_evidence(ranked, lexical, evidence_candidates)
         if requires_capture_review():
             unified = [c.result(lexical) for c in ranked]
