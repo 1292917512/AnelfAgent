@@ -63,6 +63,7 @@ class RequestObservation:
     reasoning_effort: str | None = field(default=None, init=False)
     model: str = field(default="", init=False)
     fallback_window: int | None = field(default=None, init=False)
+    cache_key: str = field(default="", init=False, repr=False, compare=False)
     prefix: RequestPrefix | None = None
     phase: str = ""
     prefix_change: dict[str, Any] = field(default_factory=dict, init=False)

@@ -54,6 +54,7 @@ class ProviderDefinition:
     chat: Endpoint = HTTP
     embedding: Endpoint = SDK
     native_responses: bool = False
+    prompt_cache_key: bool = False
 
     @property
     def responses(self) -> Endpoint:
@@ -133,12 +134,13 @@ def _after_last_id(data: dict[str, Any]) -> dict[str, Any] | None:
 
 # 自定义兼容接口可复用已有协议，地址、密钥、代理仍按连接分别配置。
 _DEFINITIONS = (
-    ProviderDefinition("openai", "https://api.openai.com/v1", common=True, speed=OPENAI_SPEED, chat=SDK, native_responses=True),
+    ProviderDefinition("openai", "https://api.openai.com/v1", common=True, speed=OPENAI_SPEED, chat=SDK,
+                       native_responses=True, prompt_cache_key=True),
     ProviderDefinition("anthropic", "https://api.anthropic.com/v1", common=True, key_header="x-api-key", chat=ANTHROPIC,
                        extra_headers=(("anthropic-version", "2023-06-01"),), next_page=_after_last_id),
     ProviderDefinition("ollama", "http://127.0.0.1:11434/v1", chat=OLLAMA_CHAT, embedding=OLLAMA_EMBED),
     ProviderDefinition("gemini", "https://generativelanguage.googleapis.com/v1beta", embedding=GEMINI_EMBED),
-    ProviderDefinition("azure", chat=SDK, native_responses=True),
+    ProviderDefinition("azure", chat=SDK, native_responses=True, prompt_cache_key=True),
     ProviderDefinition("deepseek", "https://api.deepseek.com/v1"),
     ProviderDefinition("groq", "https://api.groq.com/openai/v1"),
     ProviderDefinition("bedrock"),
@@ -157,7 +159,8 @@ _DEFINITIONS = (
     ProviderDefinition("volcengine", "https://ark.cn-beijing.volces.com/api/v3", chat=SDK, embedding=HTTP),
     ProviderDefinition("dashscope", "https://dashscope.aliyuncs.com/compatible-mode/v1",
                        chat_builtins=_COMPAT_SEARCH, chat=SDK, embedding=HTTP),
-    *(ProviderDefinition(key, spec.endpoint, account=spec, speed=spec.speed) for key, spec in DRIVERS.items()),
+    *(ProviderDefinition(key, spec.endpoint, account=spec, speed=spec.speed, prompt_cache_key=spec.prompt_cache_key)
+      for key, spec in DRIVERS.items()),
 )
 CATALOG = {entry.api_type: entry for entry in _DEFINITIONS}
 if len(CATALOG) != len(_DEFINITIONS):

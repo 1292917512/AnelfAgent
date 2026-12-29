@@ -71,6 +71,31 @@ async def _capture(result: ChatResult) -> dict:
     return seen[-1]
 
 
+async def test_cache_affinity_owned_by_reply_without_changing_ambient_billing():
+    from agent.llm.prompt_cache import session_cache_key
+    from agent.llm.scope_usage import bind_usage_scope, current_usage_scope, reset_usage_scope
+    from agent.messages import build_entity_scope
+
+    parent = build_entity_scope("user", "qq", "101")
+    active = build_entity_scope("group", "qq", "202")
+    owner = SimpleNamespace(entity_scope=active)
+    received = []
+    invoker = _invoker(_result(""))
+
+    async def collect(*args, request_observer, **kwargs):
+        received.append((request_observer.cache_key, current_usage_scope()))
+        return _result("")
+
+    invoker.chat_with_retry = collect
+    token = bind_usage_scope(parent)
+    try:
+        for purpose in ("reply", "reflect", "reply"):
+            await invoker.invoke([{"role": "user", "content": "hi"}], None, anything=owner, purpose=purpose)
+        assert received == [(session_cache_key(active), parent), ("", parent), (session_cache_key(active), parent)]
+    finally:
+        reset_usage_scope(token)
+
+
 async def test_reflection_uses_private_baseline_without_changing_usage_owner(tmp_path, monkeypatch) -> None:
     from unittest.mock import Mock
 

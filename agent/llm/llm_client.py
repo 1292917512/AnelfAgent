@@ -377,6 +377,9 @@ class LLMClient(BaseEntity):
 
     # (参数名, 错误模式正则)：命中即把参数从 kwargs 移除并缓存学习结果
     _DROP_PARAM_RULES: tuple = (
+        ("prompt_cache_key",
+         r"(?:unknown|unsupported|unrecognized|unexpected|not supported|not permitted)[^\n]{0,64}\bprompt_cache_key\b"
+         r"|\bprompt_cache_key\b[^\n]{0,64}(?:not supported|unsupported|not allowed|not permitted|extra_forbidden)"),
         ("temperature",
          r"invalid\s+temperature|temperature[^a-z]{0,16}(?:not\s+support|only[^a-z]{0,24}allowed|unsupported)"),
         ("top_p",
@@ -385,21 +388,20 @@ class LLMClient(BaseEntity):
 
     def _learn_param_rejection(self, exc: Exception, kwargs: Dict[str, Any]) -> bool:
         """从端点 400 报错学习「本端点不接受某参数」，命中即把参数从 kwargs 移除并缓存。"""
-        if getattr(exc, "status_code", None) != 400 and not isinstance(
-            exc, litellm.BadRequestError
-        ):
+        if getattr(exc, "status_code", None) not in (400, 422) and not isinstance(exc, litellm.BadRequestError):
             return False
         msg = str(exc).lower()
         for param, pattern in self._DROP_PARAM_RULES:
-            if param not in kwargs or kwargs.get(param) is None:
+            target = kwargs
+            if param == "prompt_cache_key" and param not in target:
+                target = kwargs.get("extra") or {}
+            if not isinstance(target, dict) or target.get(param) is None or not re.search(pattern, msg):
                 continue
-            if not re.search(pattern, msg):
-                continue
-            rejected_value = kwargs.pop(param)
+            target.pop(param)
             self._learned_dropped_params.add(param)
             info(
                 f"LLMClient [{self.config.name}] 端点拒绝参数 {param}"
-                f"（请求值 {rejected_value!r}），已移除并重试，本次运行内缓存",
+                "，已移除并重试，本次运行内缓存",
                 tag="模型",
             )
             return True
@@ -530,6 +532,15 @@ class LLMClient(BaseEntity):
             )
         return self._http_handler
 
+    def _request_cache_key(self, observer: RequestObservation | None) -> str:
+        """重试沿用同一逻辑请求的键，各候选只依据自己的协议能力决定是否发送。"""
+        if not CATALOG[self.config.api_type].prompt_cache_key or "prompt_cache_key" in self._learned_dropped_params:
+            return ""
+        if observer is not None:
+            return observer.cache_key
+        from agent.llm.prompt_cache import session_cache_key
+        return session_cache_key()
+
     def _build_kwargs(
             self,
             messages: list[dict],
@@ -538,7 +549,7 @@ class LLMClient(BaseEntity):
             tool_choice: Optional[Any] = None,
             *,
             stream: bool = False,
-            builtin: BuiltinRun | None = None,
+            observer: RequestObservation | None = None,
     ) -> Dict[str, Any]:
         """构建 litellm 调用参数。"""
         self._ensure_configured()
@@ -562,7 +573,8 @@ class LLMClient(BaseEntity):
             kwargs["api_key"] = self.config.api_key
         if tools:
             merged_tools, builtin_patch = self._merge_builtin_tools(
-                tools, tool_choice if tool_choice is not None else params.get("tool_choice"), builtin, params,
+                tools, tool_choice if tool_choice is not None else params.get("tool_choice"),
+                observer.builtin if observer else None, params,
             )
             if merged_tools:
                 kwargs["tools"] = self._apply_tools_cache_breakpoint(merged_tools, adapted)
@@ -582,9 +594,7 @@ class LLMClient(BaseEntity):
         if CATALOG[self.config.api_type].chat.client == "handler":
             kwargs["client"] = self._get_http_handler()
 
-        from agent.llm.prompt_cache import session_cache_key
-        cache_key = session_cache_key()
-        if cache_key:
+        if cache_key := self._request_cache_key(observer):
             kwargs["prompt_cache_key"] = cache_key
 
         if self.config.supports_reasoning and (effort or self.config.thinking):
@@ -923,7 +933,7 @@ class LLMClient(BaseEntity):
             tools: Optional[list[dict]],
             tool_choice: Optional[Any],
             *,
-            builtin: BuiltinRun | None = None,
+            observer: RequestObservation | None = None,
     ) -> Dict[str, Any]:
         """构建 Responses create/stream 共享的调用参数（含思考等级映射）。"""
         from agent.llm.responses.client import convert_chat_tools, messages_to_responses_input
@@ -937,7 +947,7 @@ class LLMClient(BaseEntity):
         if max_output_tokens and self._learned_output_cap:
             max_output_tokens = min(max_output_tokens, self._learned_output_cap)
         if tools:
-            plan = self._builtin_plan(ChatProtocol.RESPONSES, tool_choice, builtin)
+            plan = self._builtin_plan(ChatProtocol.RESPONSES, tool_choice, observer.builtin if observer else None)
             tools = self._merge_responses_builtin_tools(tools, plan)
         create_kwargs: Dict[str, Any] = {
             "input": input_payload,
@@ -955,9 +965,7 @@ class LLMClient(BaseEntity):
         if effort:
             create_kwargs["extra"] = {"reasoning": {"effort": to_litellm_effort(effort)}}
         apply_responses_replay(self.config, messages, create_kwargs)
-        from agent.llm.prompt_cache import session_cache_key
-        cache_key = session_cache_key()
-        if cache_key:
+        if cache_key := self._request_cache_key(observer):
             # create() 为显式 kwargs 签名，缓存键经 extra 通道并入 litellm 调用
             create_kwargs["extra"] = {
                 **(create_kwargs.get("extra") or {}),
@@ -1017,7 +1025,7 @@ class LLMClient(BaseEntity):
     ) -> ChatResult:
         origin = endpoint_key(self.config, ChatProtocol.RESPONSES)
         create_kwargs = self._build_responses_kwargs(
-            messages, options, tools, tool_choice, builtin=request_observer.builtin if request_observer else None,
+            messages, options, tools, tool_choice, observer=request_observer,
         )
         if request_observer is not None:
             create_kwargs["request_observer"] = request_observer
@@ -1053,7 +1061,7 @@ class LLMClient(BaseEntity):
 
         origin = endpoint_key(self.config, ChatProtocol.RESPONSES)
         stream_kwargs = self._build_responses_kwargs(
-            messages, options, tools, tool_choice, builtin=request_observer.builtin if request_observer else None,
+            messages, options, tools, tool_choice, observer=request_observer,
         )
         if request_observer is not None:
             stream_kwargs["request_observer"] = request_observer
@@ -1193,7 +1201,7 @@ class LLMClient(BaseEntity):
                     raise
         origin = endpoint_key(self.config, ChatProtocol.CHAT_COMPLETIONS)
         kwargs = self._build_kwargs(messages, options, tools, tool_choice,
-                                    builtin=request_observer.builtin if request_observer else None)
+                                    observer=request_observer)
         debug(
             f"LLM chat: {self.config.litellm_model}, msgs={len(kwargs['messages'])}",
             tag="模型",
@@ -1291,7 +1299,7 @@ class LLMClient(BaseEntity):
                     raise
         origin = endpoint_key(self.config, ChatProtocol.CHAT_COMPLETIONS)
         kwargs = self._build_kwargs(messages, options, tools, tool_choice, stream=True,
-                                    builtin=request_observer.builtin if request_observer else None)
+                                    observer=request_observer)
         kwargs["stream_options"] = {"include_usage": True}
         stream: Any = None
         tc_bufs: _tc.ToolBuffers = {}

@@ -233,6 +233,10 @@ _PROMPT_CACHE_CONFIGS = {
             "description": "是否启用 Prompt 分层缓存（stable 层对话内冻结复用）",
             "default": True,
         },
+        "prompt_cache_key_enabled": {
+            "description": "支持时为主回复发送由会话标识派生的缓存亲和键。不会把原始会话标识发给模型。",
+            "default": True,
+        },
         "prompt_cache_anthropic_breakpoint": {
             "description": "是否为 Anthropic 模型注入 cache_control 缓存断点",
             "default": True,

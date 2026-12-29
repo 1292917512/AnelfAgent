@@ -67,6 +67,7 @@ class ProviderSpec:
     usage_scope: str = ""
     disconnect_help_url: str = ""
     speed: SpeedAdapter | None = None
+    prompt_cache_key: bool = False
     speed_lookup: Callable[[str, str], dict[str, str] | None] | None = None
 
     @property
@@ -101,6 +102,7 @@ DRIVERS = {
         ("web_search", "summary", "verbosity"),
         usage_scope="registration",
         speed=CHATGPT_SPEED,
+        prompt_cache_key=True,
         speed_lookup=account_speeds,
         disconnect_help_url="https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites",
     ),

@@ -23,6 +23,7 @@ from agent.llm.providers import ProviderError
 from agent.llm.request_observation import RequestObservation, observation_kwargs
 from agent.llm.route_history import failure_code
 from agent.llm.types import ModelWindow
+from agent.messages import is_conversation_scope
 from agent.mind.model_route import ModelRequest, ModelRuntime, context_length, execution_client, runtime_router
 from core.event_bus import (
     EVENT_THINKING_LLM_DISPATCH,
@@ -186,7 +187,7 @@ class ModelInvoker:
 
         # 缓存断点装饰（唯一装饰点，_layer 标签尚存时按锚点表放置；
         # 按主客户端线型判定，回退候选的供应商适配在 llm_manager）
-        from agent.llm.prompt_cache import decorate_messages, is_anthropic_wire, observe_scope_idle
+        from agent.llm.prompt_cache import decorate_messages, is_anthropic_wire, observe_scope_idle, session_cache_key
         hook_messages = messages
         _llm_cfg = getattr(client, "config", None)
         messages = decorate_messages(messages, anthropic=is_anthropic_wire(
@@ -244,6 +245,8 @@ class ModelInvoker:
         requests = capture.requests if capture is not None else RequestObservation(capture_fields=False)
         if tool_view is not None:
             requests.builtin_disabled = tool_view.builtin_disabled
+        if purpose == "reply" and is_conversation_scope(usage_owner):
+            requests.cache_key = session_cache_key(usage_owner)
         requests.prefix = prefix_guard.request_prefix(_guard_scope, purpose)
         if iteration is not None:
             requests.phase = "first" if iteration == 0 else "follow_up"

@@ -25,7 +25,6 @@ from .openai_speed import remember_rejection, save_catalog
 from .response_events import response_events
 
 if TYPE_CHECKING:
-    from agent.llm.builtin_recovery import BuiltinRun
     from agent.llm.llm_client import LLMClient
     from agent.llm.request_observation import RequestObservation
 
@@ -87,13 +86,13 @@ def _tools(request: dict[str, Any], raw: list[dict], choice: Any, allowed: froze
 
 def request_body(
     client: LLMClient, messages: list[dict], options: dict | None, tools: list[dict] | None, tool_choice: Any,
-    *, builtin: BuiltinRun | None = None,
+    *, observer: RequestObservation | None = None,
 ) -> dict[str, Any]:
     """复用已有消息、思考档位和工具协议投影，仅允许套餐支持的字段上行。"""
     cfg = client.config
     if any(tool.get("type") not in ("function", "custom") for tool in tools or ()):
         raise ProviderError("请在模型配置中声明供应商内置工具", category="param_error")
-    base = client._build_responses_kwargs(messages, options, tools, tool_choice, builtin=builtin)
+    base = client._build_responses_kwargs(messages, options, tools, tool_choice, observer=observer)
     items = base["input"]
     if isinstance(items, str):
         items = [{"role": "user", "content": items}]
@@ -219,7 +218,7 @@ class ChatGPT(OpenAISession):
         cfg = client.config
         origin = endpoint_key(cfg, ChatProtocol.RESPONSES)
         body = request_body(client, messages, options, tools, tool_choice,
-                            builtin=request_observer.builtin if request_observer else None)
+                            observer=request_observer)
         token = ""
         try:
             token = await self.token()

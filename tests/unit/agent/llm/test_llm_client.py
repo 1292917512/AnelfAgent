@@ -881,7 +881,10 @@ class TestPromptCacheKey:
         finally:
             from agent.llm.scope_usage import usage_scope_var
             usage_scope_var.reset(token)
-        assert kwargs["prompt_cache_key"] == "user_u1"
+        from agent.llm.prompt_cache import session_cache_key
+        key = kwargs["prompt_cache_key"]
+        assert key == session_cache_key("user_u1")
+        assert 0 < len(key) <= 64 and "user_u1" not in key and key != session_cache_key("group_u1")
 
     def test_unbound_scope_omits_key(self) -> None:
         kwargs = self._client()._build_kwargs([{"role": "user", "content": "hi"}])
@@ -910,7 +913,57 @@ class TestPromptCacheKey:
                 [{"role": "user", "content": "hi"}], None, None, None)
         finally:
             usage_scope_var.reset(token)
-        assert kwargs["extra"]["prompt_cache_key"] == "group_g1"
+        from agent.llm.prompt_cache import session_cache_key
+        assert kwargs["extra"]["prompt_cache_key"] == session_cache_key("group_g1")
+
+    @pytest.mark.parametrize("responses", [False, True])
+    def test_request_key_follows_logical_call_and_recovers_from_explicit_rejection(self, responses):
+        from agent.llm.prompt_cache import session_cache_key
+        from agent.llm.request_observation import RequestObservation
+
+        observer = RequestObservation()
+        observer.cache_key = session_cache_key("user_qq:42")
+        client = self._client()
+
+        def build(target):
+            if responses:
+                return target._build_responses_kwargs([], None, None, None, observer=observer)
+            return target._build_kwargs([], observer=observer)
+
+        def key(body):
+            return (body.get("extra") or {}).get("prompt_cache_key") if responses else body.get("prompt_cache_key")
+
+        request = build(client)
+        assert key(request) == observer.cache_key
+        assert not key(build(LLMClient(LLMClientConfig(model="dummy", api_type="anthropic"))))
+        assert key(build(self._client())) == observer.cache_key
+
+        class Rejection(Exception):
+            status_code = 400
+
+        assert not client._learn_param_rejection(Rejection("invalid messages"), request)
+        assert client._learn_param_rejection(Rejection("Unsupported parameter: prompt_cache_key"), request)
+        assert not key(request) and not key(build(client))
+        assert not client._learn_param_rejection(Rejection("Unsupported parameter: prompt_cache_key"), request)
+        assert key(build(self._client())) == observer.cache_key
+
+    def test_no_unowned_or_reflection_key_even_with_parent_billing(self):
+        from agent.llm.prompt_cache import session_cache_key
+        from agent.llm.request_observation import RequestObservation
+        from agent.llm.scope_usage import bind_usage_scope, reset_usage_scope
+        from core.conversation_scope import bind_scope, reset_scope
+
+        assert not any(session_cache_key(k) for k in ["", "_global", "reflect:billing"])
+        token = bind_usage_scope("user_qq:parent")
+        try:
+            assert "prompt_cache_key" not in self._client()._build_kwargs([], observer=RequestObservation())
+            temporary = bind_scope("reflect:private")
+            try:
+                assert not session_cache_key() and not session_cache_key("user_qq:parent")
+            finally:
+                reset_scope(temporary)
+        finally:
+            reset_usage_scope(token)
 
 
 class TestDescribeOutputBudget:

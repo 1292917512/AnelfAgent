@@ -13,6 +13,7 @@ Token 影响：不增加提示正文，显式缓存可能产生首写费用。
   （非 Anthropic 候选收剥离副本）
 - 断点预算（每请求 ≤ 4，含 wire tools 数组上的断点）按 `_ANCHOR_LAYERS`
   声明式锚点表放置：各层末消息 + 链尾（无 _layer 的末消息）+ tools 末位补位
+- 主回复的亲和键只经请求参数传递，不占用提示词 token；不同会话独立，反思不复用父会话键。
 - TTL 由 `prompt_cache_anthropic_ttl`（5m/1h）驱动
 
 litellm 透传事实（anthropic/chat/transformation.py + prompt_templates/factory.py）：
@@ -23,6 +24,7 @@ litellm 透传事实（anthropic/chat/transformation.py + prompt_templates/facto
 
 from __future__ import annotations
 
+import hashlib
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
@@ -92,17 +94,17 @@ def cache_marker(api_type: str = "", idle_seconds: float = 0.0) -> Dict[str, Any
     return {"type": "ephemeral"}
 
 
-def session_cache_key() -> str:
-    """供应商缓存亲和键（prompt_cache_key）：当前用量归属 scope。
-
-    OpenAI 系端点按此键做缓存路由亲和——前缀稳定工程（冻结排序/分层装配）
-    借此兑换为同一缓存节点命中；无绑定 scope（进程内后台调用）时返回空，
-    不支持的供应商由 litellm drop_params 丢弃，无需按供应商特判。
-    """
+def session_cache_key(scope: str | None = None) -> str:
+    """从本次回复的归属派生固定长度的键。独立直调可沿用显式绑定的用量归属。"""
     if not get_config_bool("prompt_cache_key_enabled", True):
         return ""
-    from agent.llm.scope_usage import current_usage_scope
-    return current_usage_scope().strip()
+    from agent.llm.scope_usage import current_usage_scope, is_ephemeral_scope
+    from core.conversation_scope import current_scope
+
+    owner = (current_usage_scope() if scope is None else scope).strip()
+    if not owner or owner == "_global" or is_ephemeral_scope(owner) or is_ephemeral_scope(current_scope()):
+        return ""
+    return "anelf-" + hashlib.sha256(owner.encode("utf-8")).hexdigest()[:32]
 
 
 def is_tools_breakpoint_enabled() -> bool:
