@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
 # 每个注册源最多容忍这么多个会话的迟到工作；其余源仍可并发采集。
 _MAX_DRAINING_SCOPES = 4
+_MAX_LATE_SCOPES = 200
+_REPEAT_WINDOW = 15.0
+_RETRY_DELAY = 5.0
 
 
 class ProviderExecution:
@@ -16,13 +21,36 @@ class ProviderExecution:
 
     def __init__(self) -> None:
         self._draining: dict[asyncio.Future[Any], str] = {}
+        self._timeouts: OrderedDict[str, tuple[float, float]] = OrderedDict()
 
     def available(self, scope: str) -> bool:
         # 正常的并发采集保持独立，只有上一轮尚未收尾的会话需要让路。
-        return scope not in self._draining.values() and len(self._draining) < _MAX_DRAINING_SCOPES
+        if scope in self._draining.values() or len(self._draining) >= _MAX_DRAINING_SCOPES:
+            return False
+        previous = self._timeouts.get(scope)
+        return previous is None or time.monotonic() >= previous[1]
+
+    def _timed_out(self, scope: str) -> None:
+        """连续超时才短暂让出时间。跨会话、重新注册和偶发超时互不影响。"""
+        now = time.monotonic()
+        previous = self._timeouts.pop(scope, None)
+        repeated = previous is not None and now - previous[0] <= _REPEAT_WINDOW
+        self._timeouts[scope] = (now, now + _RETRY_DELAY if repeated else now)
+        if len(self._timeouts) > _MAX_LATE_SCOPES:
+            self._timeouts.popitem(last=False)
 
     async def call(self, provide: Callable[..., Any], scope: str, args: tuple[str, ...],
-                   deadline: float) -> Any:
+                   deadline: float, *, defer_repeated: bool) -> Any:
+        try:
+            result = await self._invoke(provide, scope, args, deadline)
+        except TimeoutError:
+            if defer_repeated:
+                self._timed_out(scope)
+            raise
+        self._timeouts.pop(scope, None)
+        return result
+
+    async def _invoke(self, provide: Callable[..., Any], scope: str, args: tuple[str, ...], deadline: float) -> Any:
         if inspect.iscoroutinefunction(provide):
             pending = provide(*args)
         else:

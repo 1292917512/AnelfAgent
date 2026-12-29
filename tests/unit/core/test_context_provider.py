@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +14,7 @@ from core.context_provider import (
     ProviderMeta,
     ProviderSnapshot,
 )
+from core.text_tokens import estimate_text_tokens
 
 
 @pytest.fixture(autouse=True)
@@ -175,9 +177,25 @@ class TestGetStatusScopeAggregation:
         ContextProviderRegistry.register(ProviderMeta(name="bare", provide_fn=_provide))
         await ContextProviderRegistry._collect_background("user_qq:123", 4000)
         status = ContextProviderRegistry.get_status()
-        assert status["current_used"] == 100
-        assert status["peak_used"] == 100
-        assert status["providers"][0]["tokens"] == 100
+        expected = estimate_text_tokens("x" * 400)
+        assert status["current_used"] == expected
+        assert status["peak_used"] == expected
+        assert status["providers"][0]["tokens"] == expected
+
+    async def test_meter_applies_to_raw_snapshot_and_placeholder_without_mutating_source(self):
+        text = "本轮核对文档与行动确认" * 100
+        source = ProviderSnapshot(content=text)
+        for key, value in [("raw", text), ("snap", source),
+                           ("pending", ProviderSnapshot(ready=False, default_when_not_ready=text))]:
+            ContextProviderRegistry.register(ProviderMeta(name=key, provide_fn=lambda scope, data=value: data))
+        unit = estimate_text_tokens(text)
+        assert unit > len(text) // 4
+        clips, metrics = await ContextProviderRegistry.collect("scope", 2 * unit)
+        assert len(clips) == 2 and [m.tokens for m in metrics] == [unit, unit]
+        assert not source.tokens and not source.fetched_at
+        batch = ProviderBatch("scope", measure=lambda value: len(value))
+        clips, metrics = await ContextProviderRegistry.collect("scope", 3 * len(text), batch=batch)
+        assert len(clips) == 3 and [m.tokens for m in metrics] == [len(text)] * 3
 
     async def test_snapshot_self_reported_tokens_respected(self) -> None:
         """自报 tokens 时不覆盖（精确值优先于粗估）。"""
@@ -396,6 +414,57 @@ class TestFreshCollect:
         clips, _ = await ContextProviderRegistry.collect("s1")
         assert [c.text for c in clips] == ["[fresh] 第1次"]
         assert counter[0] == 1
+
+    async def test_refocus_has_time_left_after_optional_timeout(self, monkeypatch):
+        monkeypatch.setattr("core.context_provider._PROVIDE_TIMEOUT_SECONDS", 0.3)
+        starts: list[str] = []
+
+        async def optional(scope: str):
+            starts.append(scope)
+            await asyncio.Event().wait()
+
+        async def current(scope: str, focus: str):
+            return ProviderSnapshot(content=focus, tokens=1)
+
+        ContextProviderRegistry.register(ProviderMeta(name="optional", provide_fn=optional))
+        ContextProviderRegistry.register(ProviderMeta(name="plan", provide_fn=current, accepts_focus=True))
+        batch = ProviderBatch("scope")
+        for question in ("原问题", "新问题"):
+            clips, _ = await ContextProviderRegistry.collect("scope", focus=question, batch=batch)
+            assert [c.text for c in clips] == [question]
+        assert starts == ["scope"]
+
+    async def test_repeated_timeouts_defer_only_same_registration_and_scope_until_success(self, monkeypatch):
+        now = 60.0
+        monkeypatch.setattr("core.provider_deadline.time", SimpleNamespace(monotonic=lambda: now))
+        calls: list[str] = []
+        fail = True
+
+        async def source(scope: str):
+            calls.append(scope)
+            if fail:
+                raise TimeoutError
+            return "最新"
+
+        ContextProviderRegistry.register(ProviderMeta(name="source", provide_fn=source))
+        for _ in range(4):
+            clips, _ = await ContextProviderRegistry.collect("s", fresh=True)
+            assert clips == []
+        assert calls == ["s", "s"]
+        fail = False
+        other, _ = await ContextProviderRegistry.collect("other", fresh=True)
+        assert [c.text for c in other] == ["最新"]
+        now += 6
+        recovered, _ = await ContextProviderRegistry.collect("s", fresh=True)
+        assert [c.text for c in recovered] == ["最新"]
+        fail = True
+        for _ in range(2):
+            await ContextProviderRegistry.collect("s", fresh=True)
+        assert calls == ["s", "s", "other", "s", "s", "s"]
+        fail = False
+        ContextProviderRegistry.register(ProviderMeta(name="source", provide_fn=source))
+        replaced, _ = await ContextProviderRegistry.collect("s", fresh=True)
+        assert [c.text for c in replaced] == ["最新"]
 
     async def test_refocus_reuses_only_same_batch_environment_and_rechecks_budget(self) -> None:
         calls = []

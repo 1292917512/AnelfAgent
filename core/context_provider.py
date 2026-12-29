@@ -21,7 +21,7 @@
 Model Experience：
 - 模型看到什么：volatile 尾部动态区的实体状态快照（每条快照一条 system 消息）；
   实体分组全禁用后对应快照消失，部分禁用（分组在目录中仍可见）不影响注入
-- token 影响：禁用后每轮节省该 provider 的快照 tokens（上限为其 max_tokens）
+- token 影响：按提供者自报或本地分词计量；预算不足时按保留优先级保留整条快照
 - 缓存影响：注入块位于 volatile 层（对话历史之后），不触碰 stable/summary/
   conversation 前缀层，启停切换不击穿前缀缓存
 
@@ -41,6 +41,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.log import log
 from core.provider_deadline import ProviderExecution
+from core.text_tokens import estimate_text_tokens
 
 # collect() 与 get_status() 共用的默认 token 预算
 DEFAULT_COLLECT_BUDGET = 8000
@@ -50,7 +51,7 @@ _PROVIDE_TIMEOUT_SECONDS = 1.0
 # 保证时间等实时信息逐轮新鲜；阈值内复用缓存避免单轮内重复收集
 _COLLECT_FRESH_SECONDS = 2.0
 # 字符串长度 -> token 数的粗估除数
-_CHARS_PER_TOKEN = 4
+_REFOCUS_RESERVE = 0.2
 # 按 scope 统计状态（metrics/collect/peak/snippets）的容量上限，超出按 LRU 淘汰
 _MAX_TRACKED_SCOPES = 200
 
@@ -197,6 +198,16 @@ class ProviderBatch:
     has_focus: bool = False
     deadline: float | None = None
     snapshots: dict[str, tuple[ProviderMeta, tuple[ProviderSnapshot, float] | None]] = field(default_factory=dict)
+    measure: Callable[[str], int] = estimate_text_tokens
+
+    def sampling_deadline(self, metas: list[ProviderMeta]) -> float:
+        """给同轮问题变更预留第一次采集的部分时间，复采不延长总时限。"""
+        self.has_focus = any(meta.accepts_focus for meta in metas)
+        if self.deadline is None:
+            self.deadline = asyncio.get_running_loop().time() + _PROVIDE_TIMEOUT_SECONDS
+            if self.has_focus:
+                return self.deadline - _PROVIDE_TIMEOUT_SECONDS * _REFOCUS_RESERVE
+        return self.deadline
 
 
 class ContextProviderRegistry:
@@ -345,26 +356,21 @@ class ContextProviderRegistry:
                 meta for meta in cls.get_all()
                 if meta.group not in exclude_groups and cls.is_active(meta) and cls._match_scope(meta.scope_filter, scope)
             ]
-            deadline = asyncio.get_running_loop().time() + _PROVIDE_TIMEOUT_SECONDS
-            if batch is not None:
-                if batch.deadline is None:
-                    batch.deadline = deadline
-                else:
-                    deadline = batch.deadline
+            loop = asyncio.get_running_loop()
+            deadline = batch.sampling_deadline(metas) if batch else loop.time() + _PROVIDE_TIMEOUT_SECONDS
+            measure = batch.measure if batch else estimate_text_tokens
 
             async def sample(meta: ProviderMeta) -> tuple[ProviderSnapshot, float] | None:
-                if batch is None:
-                    return await cls._safe_provide(meta, scope, focus, deadline)
-                if meta.accepts_focus:
-                    batch.has_focus = True
-                    if asyncio.get_running_loop().time() >= deadline:
-                        return None
-                    return await cls._safe_provide(meta, scope, focus, deadline)
-                previous = batch.snapshots.get(meta.name)
-                if previous is not None and previous[0] is meta:
-                    return previous[1]
-                result = await cls._safe_provide(meta, scope, focus, deadline)
-                batch.snapshots[meta.name] = (meta, result)
+                reuse = batch if not meta.accepts_focus else None
+                if reuse:
+                    previous = reuse.snapshots.get(meta.name)
+                    if previous is not None and previous[0] is meta:
+                        return previous[1]
+                if loop.time() >= deadline:
+                    return None
+                result = await cls._safe_provide(meta, scope, focus, deadline, measure)
+                if reuse:
+                    reuse.snapshots[meta.name] = (meta, result)
                 return result
 
             results = await asyncio.gather(*(sample(meta) for meta in metas))
@@ -387,7 +393,7 @@ class ContextProviderRegistry:
                 if not snap.ready:
                     if snap.default_when_not_ready:
                         text = snap.default_when_not_ready
-                        snap = ProviderSnapshot(content=text, tokens=max(1, len(text) // _CHARS_PER_TOKEN),
+                        snap = ProviderSnapshot(content=text, tokens=measure(text),
                                                 bytes=len(text.encode("utf-8")), ready=False)
                     else:
                         continue
@@ -462,6 +468,7 @@ class ContextProviderRegistry:
         scope: str,
         focus: str,
         deadline: float,
+        measure: Callable[[str], int],
     ) -> Optional[Tuple[ProviderSnapshot, float]]:
         """安全调用 provider 的 provide()，超时/异常静默跳过。
 
@@ -484,7 +491,7 @@ class ContextProviderRegistry:
                 return None
 
             args = (scope, focus) if meta.accepts_focus else (scope,)
-            result = await meta.execution.call(provide, scope, args, deadline)
+            result = await meta.execution.call(provide, scope, args, deadline, defer_repeated=not meta.accepts_focus)
             if cls._providers.get(meta.name) is not meta:
                 return None
             cost_ms = (time.perf_counter() - start) * 1000
@@ -493,27 +500,15 @@ class ContextProviderRegistry:
 
             # 函数模式可能直接返回 str
             if isinstance(result, str):
-                snap = ProviderSnapshot(
-                    content=result or None,
-                    tokens=len(result) // _CHARS_PER_TOKEN if result else 0,
-                    bytes=len(result.encode("utf-8")) if result else 0,
-                    fetched_at=time.time(),
-                )
-            elif isinstance(result, ProviderSnapshot):
-                snap = result
-                # 自动补充字节数
-                if snap.content and snap.bytes == 0:
-                    snap.bytes = len(snap.content.encode("utf-8"))
-                # 未自报 tokens 时按内容长度粗估（与函数模式同口径，
-                # 供预算约束与 Web 面板占用统计；否则快照模式恒为 0）
-                if snap.content and snap.tokens <= 0:
-                    snap.tokens = max(1, len(snap.content) // _CHARS_PER_TOKEN)
-                if snap.fetched_at == 0.0:
-                    snap.fetched_at = time.time()
-            else:
+                result = ProviderSnapshot(content=result or None)
+            if not isinstance(result, ProviderSnapshot):
                 return None
-
-            return snap, cost_ms
+            text = result.content or ""
+            return replace(
+                result, bytes=result.bytes or len(text.encode("utf-8", errors="replace")),
+                tokens=result.tokens if result.tokens > 0 else measure(text),
+                fetched_at=result.fetched_at or time.time(),
+            ), cost_ms
 
         except asyncio.TimeoutError:
             if cls._providers.get(meta.name) is not meta:

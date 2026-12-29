@@ -76,7 +76,7 @@ async def _round_providers(
     await _merge_pushes(ctx, state)
     _merge_steered_messages(ctx, state)
 
-    batch = ProviderBatch(ctx.current_scope)
+    batch = ProviderBatch(ctx.current_scope, measure=ContextCompressor.estimate_text_tokens)
     config = getattr(execution_client(mind.models), "config", None)
 
     def snapshot() -> tuple[str, list[dict]]:
