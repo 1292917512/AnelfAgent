@@ -13,15 +13,27 @@ interface HistoryContext {
   onLoaded: (id: string) => void;
 }
 
-function mergeHistory(local: ChatMessage[], incoming: ChatHistoryMessage[]): ChatMessage[] {
+function isTextReply(message: ChatMessage): boolean {
+  return message.role === "assistant" && !message.kind && !message.extension &&
+    (!message.media_type || message.media_type === "text") && !message.url && !message.delivery;
+}
+
+function mergeHistory(local: ChatMessage[], incoming: ChatHistoryMessage[], mode: HistoryMode): ChatMessage[] {
   const byId = new Map(local.filter((message) => message.id != null).map((message) => [message.id, message]));
   const byClient = new Map(local.filter((message) => message.cid).map((message) => [`${message.role}:${message.cid}`, message]));
-  const matched = new Set<ChatMessage>();
-  const pendingText = local.filter((message) => message.id == null && !message.cid && !message.media_type && !message.extension);
-  const messages: ChatMessage[] = incoming.map((message) => {
-    const existing = (message.id != null ? byId.get(message.id) : undefined) ?? (message.cid
-      ? byClient.get(`${message.role}:${message.cid}`)
-      : pendingText.find((candidate) => !matched.has(candidate) && candidate.role === message.role && candidate.content === message.content));
+  // 先为整页保留精确匹配，避免前面的同文旧回复占用后面带编号的实时消息。
+  const exact = incoming.map((message) => (message.id != null ? byId.get(message.id) : undefined)
+    ?? (message.cid ? byClient.get(`${message.role}:${message.cid}`) : undefined));
+  const matched = new Set(exact.filter((message) => message !== undefined));
+  const pending = mode === "earlier" ? [] : local.filter((message) => message.id == null && isTextReply(message));
+  const messages: ChatMessage[] = incoming.map((message, index) => {
+    let existing = exact[index];
+    // 旧接口缺少 cid 时，只在到达时间相近的文本回复中一对一匹配。
+    if (!existing && message.id != null && isTextReply(message) && message.ts != null) {
+      const ts = message.ts;
+      existing = pending.find((candidate) => !matched.has(candidate) && (!candidate.cid || !message.cid)
+        && candidate.content === message.content && candidate.ts != null && Math.abs(candidate.ts - ts) <= 30);
+    }
     if (!existing) return message;
     matched.add(existing);
     const merged: ChatMessage = { ...existing, ...message, content: existing.content };
@@ -72,7 +84,7 @@ export function createChatHistory(context: HistoryContext) {
           if (requests.get(id) !== ticket || !context.bucket(id)) return;
           const receivedId = Math.max(0, ...data.map((message) => message.id ?? 0));
           context.update(id, (bucket) => {
-            const merged = mergeHistory(bucket.messages, data);
+            const merged = mergeHistory(bucket.messages, data, mode);
             const messages = merged.length === bucket.messages.length && merged.every((message, index) => message === bucket.messages[index]) ? bucket.messages : merged;
             const ids = data.flatMap(message => message.id != null ? [message.id] : []);
             if (bucket.earliestId != null) ids.push(bucket.earliestId);

@@ -229,6 +229,42 @@ it("keeps the server cancellation when a lost send is reconciled by client id", 
 });
 
 
+it("reserves real ids first and reconciles unnumbered replies one-to-one", async () => {
+  const reply = { role: "assistant", content: "好", ts: 100 };
+  buckets.A = { ...emptyBucket(), historyLoaded: true, messages: [
+    { ...reply, cid: "exact", voice: "spoken" },
+    { ...reply, localKey: "unkeyed" },
+    { ...reply, cid: "event-only" },
+  ] };
+  vi.mocked(chatApi.history).mockResolvedValueOnce(response([
+    { ...reply, id: 1, cid: "history-only" },
+    { ...reply, id: 2 },
+    { ...reply, id: 3, cid: "exact" },
+    { ...reply, id: 4 },
+  ]));
+  await makeHistory().refresh();
+  expect(buckets.A.messages.map(({ id, cid, voice }) => [id, cid, voice])).toEqual([
+    [1, "history-only", undefined], [2, "event-only", undefined], [3, "exact", "spoken"], [4, undefined, undefined],
+  ]);
+});
+
+it("never matches by text across old pages, long gaps, media or pending user input", async () => {
+  const reply = { role: "assistant", content: "好", ts: 100 };
+  buckets.A = { ...emptyBucket(), historyLoaded: true, hasMore: true, earliestId: 10, messages: [
+    { ...reply, localKey: "live" }, { ...reply, role: "user", cid: "pending", delivery: "unknown" },
+  ] };
+  vi.mocked(chatApi.history).mockResolvedValueOnce(response([{ ...reply, id: 9 }]))
+    .mockResolvedValueOnce(response([
+      { ...reply, id: 11, ts: 30 }, { ...reply, id: 12, media_type: "image" }, { ...reply, id: 13, role: "user" },
+    ]));
+  const history = makeHistory();
+  await history.earlier();
+  await history.refresh();
+  expect(buckets.A.messages.filter((message) => !message.id)).toEqual([
+    { ...reply, localKey: "live" }, { ...reply, role: "user", cid: "pending", delivery: "unknown" },
+  ]);
+});
+
 it("keeps identical replies distinct when a missed reply arrives before its live twin", async () => {
   buckets.A = { ...emptyBucket(), messages: [
     { role: "assistant", content: "好", cid: "live", voice: "spoken", ts: 3 },

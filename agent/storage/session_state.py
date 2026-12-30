@@ -165,10 +165,14 @@ class SessionState:
         return Receipt(status=row[0], row_id=row[1], turn_id=row[2])
 
     async def reserve(self, scope: str, cid: str, fingerprint: str) -> bool:
-        """相同请求只入队一次。上次结果不明时由调用方查回执。"""
+        """同编号只入队一次。进程重启后允许原请求重新认领未落库、未执行的占位。"""
         async with self._writer() as db:
             result = await db.execute(
-                "INSERT OR IGNORE INTO chat_receipts(scope,cid,fingerprint,created_ns,status) VALUES(?,?,?,?,'queued')",
+                "INSERT INTO chat_receipts(scope,cid,fingerprint,created_ns,status) VALUES(?,?,?,?,'queued') "
+                "ON CONFLICT(scope,cid) DO UPDATE SET status='queued',created_ns=excluded.created_ns "
+                "WHERE chat_receipts.status='unknown' AND chat_receipts.row_id IS NULL "
+                "AND chat_receipts.turn_id='' AND chat_receipts.fingerprint<>'' "
+                "AND chat_receipts.fingerprint=excluded.fingerprint",
                 (scope, cid, fingerprint, time.time_ns()),
             )
             if not result.rowcount:

@@ -1,6 +1,7 @@
 """会话记忆边界、Web 请求重放与工作反馈的联合持久化。"""
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -54,6 +55,33 @@ async def test_replay_and_work_evidence(sqlite: SqliteBackend) -> None:
     await sqlite.delete_conversation_by_id(rid)
     assert not (await sqlite.recent_work(scope))[0].request
     assert (await store.receipt(scope, "first"))["status"] == "unknown"
+
+
+async def test_restart_only_reclaims_unsubmitted_web_receipts(tmp_path: Path) -> None:
+    path = str(tmp_path / "chat.db")
+    scope = incoming("first", "hello").entity_scope
+    db = SqliteBackend(path)
+    try:
+        for cid in ("first", "second", "third"):
+            assert await db.sessions.reserve(scope, cid, "same")
+        msg = incoming("second", "hello")
+        assert await ConversationData(StorageRouter(sqlite=db)).add_conversation_record_by_everything(msg)
+        await db.sessions.progress(scope, frozenset({msg._conversation_row_id}), "turn", "running")
+        await db.sessions.cancel_queued(scope, "third")
+    finally:
+        await db.close()
+
+    db = SqliteBackend(path)
+    try:
+        with pytest.raises(RequestConflict):
+            await db.sessions.reserve(scope, "first", "different")
+        assert sum(await asyncio.gather(*(db.sessions.reserve(scope, "first", "same") for _ in range(6)))) == 1
+        assert not await db.sessions.reserve(scope, "second", "same")
+        assert (await db.sessions.receipt(scope, "second"))["row_id"] == msg._conversation_row_id
+        assert not await db.sessions.reserve(scope, "third", "same")
+        assert (await db.sessions.receipt(scope, "third"))["status"] == "cancelled"
+    finally:
+        await db.close()
 
 
 async def test_restricted_rows_stay_private_after_reopening(sqlite: SqliteBackend, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -136,11 +136,13 @@ export function attachChatSseHandlers(es: EventSource, ctx: ChatSseContext, isCu
       const data = JSON.parse(event.data) as SseReplyEvent;
       if (typeof data.content !== "string") return;
       const chatId = routeChatId(data);
-      const cid = typeof data.cid === "string" && data.cid ? data.cid : nextCid();
+      const cid = typeof data.cid === "string" && data.cid ? data.cid : undefined;
       const incoming = role === "assistant" && chatId !== ctx.getActiveChatId();
       updateBucket(chatId, (bucket) => {
-        if (data.cid && bucket.messages.some((message) => message.role === role && message.cid === cid)) return {};
-        const message: ChatMessage = { role, content: data.content, cid, ts: Date.now() / 1000 };
+        if (cid && bucket.messages.some((message) => message.role === role && message.cid === cid)) return {};
+        const message: ChatMessage = {
+          role, content: data.content, ts: Date.now() / 1000, ...(cid ? { cid } : { localKey: nextCid() }),
+        };
         if (role === "user") message.voice = "transcript";
         return { messages: [...bucket.messages, message], unread: bucket.unread + Number(incoming) };
       });

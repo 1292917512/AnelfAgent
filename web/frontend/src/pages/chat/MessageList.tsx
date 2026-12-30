@@ -7,7 +7,7 @@ import { FoldChip } from "./render/FoldChip";
 import { ActivityRow } from "./ActivityRow";
 import { MessageRow } from "./MessageRow";
 import { HistoryStatus } from "./HistoryStatus";
-import { indexFolds, messageTimeline } from "./message-timeline";
+import { indexFolds, messageKey, messageTimeline } from "./message-timeline";
 
 interface ReadingPosition { key?: string; offset: number; top: number; atBottom: boolean }
 const readingPositions = new Map<string, ReadingPosition>();
@@ -118,8 +118,8 @@ export function MessageList() {
     const list = messages ?? [];
     const first = list[0];
     const last = list[list.length - 1];
-    const firstKey = first ? String(first.id ?? first.cid ?? "") : null;
-    const lastKey = last ? String(last.id ?? last.cid ?? "") : null;
+    const firstKey = first ? messageKey(first) : null;
+    const lastKey = last ? messageKey(last) : null;
     // prepend 检测：首条变化且末条不变 → "加载更早"完成，恢复滚动锚点
     const prepended =
       prevFirstKey.current !== null &&

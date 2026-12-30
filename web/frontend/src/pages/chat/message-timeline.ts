@@ -1,5 +1,9 @@
 import type { ChatMessage, ConversationFold } from "@/lib/types";
 
+export function messageKey(message: ChatMessage) {
+  return `msg-${message.id ?? message.cid ?? message.localKey ?? message.ts ?? 0}-${message.role}`;
+}
+
 interface FoldEntry {
   kind: "fold";
   ts: number;
@@ -40,7 +44,7 @@ export function messageTimeline(messages: readonly ChatMessage[] = [], index: Re
     ts = message.ts ?? ts;
     const fold = message.id != null && index.pivots.size ? index.covering(message.id) : undefined;
     if (!fold) {
-      entries.push({ kind: "message", ts, key: "msg-" + (message.id ?? message.cid ?? ts) + "-" + message.role, data: message });
+      entries.push({ kind: "message", ts, key: messageKey(message), data: message });
       continue;
     }
     let entry = groups.get(fold.id);

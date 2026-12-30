@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import hashlib
 import json
@@ -15,6 +16,7 @@ from agent.messages.execution_summary import EXECUTION_HEADER, parse_execution_s
 from agent.messages.media import MediaMessage
 from agent.storage.session_state import MemoryMode, Receipt
 from agent.storage.session_state import RequestConflict as RequestConflict
+from core.async_helper import finish_owned
 from core.log import log
 from core.path import ConfigPaths
 from core.tags import replace_tags, tag_label
@@ -313,7 +315,21 @@ class ChatService:
         chat_id = None if chat_id == "default" else chat_id
         scope = self.scope_for_chat(chat_id or "default", user_id)
         sessions = require_runtime().data_center.sqlite.sessions if message_id else None
-        if sessions:
+
+        async def submit() -> None:
+            await self.send_message(
+                text, images=image_contents, media_segments=media_segments or None,
+                user_id=user_id, user_name=user_name, chat_id=chat_id, adapter_key="webui",
+                message_id=message_id, reply_reasoning=reply_reasoning,
+            )
+
+        queued = Receipt(status="queued", row_id=None, turn_id="")
+        if sessions is None:
+            await submit()
+            return queued
+
+        async def admit() -> Receipt:
+            # 回执提交与队列递交由同一个任务负责。客户端撤销等待不会留下无人递交的占位。
             body = json.dumps([message, images or [], files or [], user_name,
                                workspace_context.model_dump(mode="json") if workspace_context else None,
                                reply_reasoning.model_dump(mode="json") if reply_reasoning else None],
@@ -321,17 +337,14 @@ class ChatService:
             fingerprint = hashlib.sha256(body.encode()).hexdigest()
             if not await sessions.reserve(scope, message_id, fingerprint):
                 return await sessions.receipt(scope, message_id)
-        try:
-            await self.send_message(
-                text, images=image_contents, media_segments=media_segments or None,
-                user_id=user_id, user_name=user_name, chat_id=chat_id, adapter_key="webui",
-                message_id=message_id, reply_reasoning=reply_reasoning,
-            )
-        except Exception:
-            if sessions:
+            try:
+                await submit()
+            except Exception:
                 await sessions.failed(scope, message_id)
-            raise
-        return Receipt(status="queued", row_id=None, turn_id="")
+                raise
+            return queued
+
+        return await finish_owned(asyncio.create_task(admit(), name="webui.admit"))
 
     async def receipt(self, chat_id: str, message_id: str, user_id: str) -> Receipt:
         scope = self.scope_for_chat(chat_id, user_id)

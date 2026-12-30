@@ -1,5 +1,6 @@
 import { memo, useState } from "react";
 import { ReceiptStatus } from "./SessionControls";
+import { messageKey } from "./message-timeline";
 import { isFinalReceipt } from "@/stores/chat-receipts";
 import { useTranslation } from "react-i18next";
 import { GitFork, Mic, Copy, Volume2 } from "lucide-react";
@@ -40,7 +41,7 @@ export const MessageRow = memo(function MessageRow({ msg, foldPivot }: { msg: Ch
   }
 
   return (
-    <div data-message-key={`msg-${msg.id ?? msg.cid ?? msg.ts}-${msg.role}`} className={cn("flex group/msg", isUser ? "justify-end" : "justify-start")}>
+    <div data-message-key={messageKey(msg)} className={cn("flex group/msg", isUser ? "justify-end" : "justify-start")}>
       <div className={cn("message-content min-w-0", isUser ? "is-user text-right" : "is-assistant text-left")}>
         {msg.media_type && <MediaBubble msg={msg} />}
         {!isUser && msg.extension && <MessageExtension extension={msg.extension} />}

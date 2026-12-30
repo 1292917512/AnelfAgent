@@ -63,6 +63,8 @@ export interface ChatMessage {
   delivery?: "submitting" | "submitted" | "unknown" | FinalReceipt;
   awaitingReply?: boolean;
   cid?: string;
+  /** 无服务端编号的实时消息仅用于页面渲染的键，不参与回执和历史编号匹配。 */
+  localKey?: string;
   media_type?: string;
   url?: string;
   caption?: string;
