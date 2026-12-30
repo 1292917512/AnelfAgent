@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -24,6 +24,7 @@ from core.log import log
 
 RecallLevel = Literal["off", "tags", "fast", "deep"]
 LookupFocus = Literal["cue", "attribute"]
+ReadFailure = Callable[[str, Exception], None]
 RECENT_BACKFILL_LIMIT = 2
 _T = TypeVar("_T")
 _DEFAULT_PLAN_SECONDS = 30.0
@@ -70,16 +71,20 @@ def mention_deadline(search_deadline: float) -> float:
     return now + min(0.25, max(0.0, search_deadline - now) * 0.1)
 
 
-async def read_supplement(read: Awaitable[_T], deadline: float | None, default: _T, label: str) -> _T:
+async def read_supplement(
+    read: Awaitable[_T], deadline: float | None, default: _T, label: str, *, on_error: ReadFailure | None = None,
+) -> _T:
     """隔离补充读取的超时与存储故障。外部取消和程序错误仍向上传播。"""
     try:
         async with asyncio.timeout_at(deadline):
             return await read
-    except TimeoutError:
-        log(f"召回补充超时，保留已获取的材料（{label}）", "DEBUG", tag="记忆")
-        return default
     except (OSError, sqlite3.OperationalError) as exc:
-        log(f"召回补充暂不可读（{label}）: {type(exc).__name__}", "WARNING", tag="记忆")
+        if on_error is not None:
+            on_error(label, exc)
+        if isinstance(exc, TimeoutError):
+            log(f"召回补充超时，保留已获取的材料（{label}）", "DEBUG", tag="记忆")
+        else:
+            log(f"召回补充暂不可读（{label}）: {type(exc).__name__}", "WARNING", tag="记忆")
         return default
 
 

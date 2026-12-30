@@ -11,6 +11,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing, nullcontext
@@ -500,6 +501,7 @@ async def test_external_reads_do_not_wait_for_or_abort_active_write(tmp_path, mo
     try:
         async with client.write_transaction():
             await client.cognify()
+            client._datasets_until = time.monotonic() + 30
             writing.set()
             await asyncio.wait_for(read, timeout=1)
             assert client._operation_lock.locked()
@@ -511,6 +513,72 @@ async def test_external_reads_do_not_wait_for_or_abort_active_write(tmp_path, mo
     process.call.assert_awaited_once()
     await client.recall("最新项目地址")
     assert process.call.await_count == 2
+
+
+async def test_committed_index_serves_reads_while_cleanup_holds_ownership(tmp_path, monkeypatch):
+    client = CogneeClient(CogneeConfig(data_root=str(tmp_path)))
+    checkpoints = IndexCheckpoints(tmp_path)
+    checkpoints.load()
+    client._checkpoints = checkpoints
+    previous = checkpoints.control / checkpoints.state["committed"]
+    process = AsyncMock()
+    process.call.return_value = []
+    monkeypatch.setattr(client, "initialize", AsyncMock(return_value=CogneeAvailability(
+        installed=True, enabled=True, ready=True)))
+    monkeypatch.setattr(client, "_worker", AsyncMock(return_value=process))
+    monkeypatch.setattr(client, "_inspect", AsyncMock(return_value=IndexManifest()))
+    monkeypatch.setattr(client, "_stop", AsyncMock())
+    cleaning, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    remove = checkpoints._remove
+
+    def hold(path):
+        assert path == previous
+        loop.call_soon_threadsafe(cleaning.set)
+        assert release.wait(5)
+        remove(path)
+
+    monkeypatch.setattr(checkpoints, "_remove", hold)
+    writing = asyncio.create_task(client.cognify())
+    closing = None
+    try:
+        await asyncio.wait_for(cleaning.wait(), 3)
+        assert checkpoints.state["committed"] != previous.name
+        assert checkpoints.read_manifest() == IndexManifest().model_dump(mode="json")
+        assert not client.dataset_catalog()["busy"]
+        await asyncio.wait_for(client.recall("已发布的内容"), 1)
+        writing.cancel()
+        closing = asyncio.create_task(client.close())
+        await asyncio.sleep(0)
+        assert not writing.done() and not closing.done()
+    finally:
+        release.set()
+        await asyncio.gather(writing, return_exceptions=True)
+        if closing:
+            await closing
+    assert writing.cancelled() and not previous.exists()
+    assert not client._reclaim_lock.locked()
+    restarted = IndexCheckpoints(tmp_path)
+    restarted.load()
+    assert restarted.read_manifest() == checkpoints.read_manifest()
+
+
+def test_cleanup_failure_preserves_new_generation_and_is_retried_on_load(tmp_path, monkeypatch):
+    checkpoints = IndexCheckpoints(tmp_path)
+    checkpoints.load()
+    retired = checkpoints.commit()
+    assert retired
+    with monkeypatch.context() as patch:
+        patch.setattr(checkpoints, "_remove", Mock(side_effect=PermissionError))
+        checkpoints.reclaim(retired)
+        for name in [checkpoints.state["committed"], "../other", "owner.lock"]:
+            with pytest.raises(ValueError):
+                checkpoints.reclaim(name)
+    assert (checkpoints.control / retired).exists()
+    restarted = IndexCheckpoints(tmp_path)
+    restarted.load()
+    assert restarted.state == checkpoints.state
+    assert not (checkpoints.control / retired).exists()
 
 
 async def test_read_cancellation_returns_before_recovery_but_keeps_index_locked(tmp_path, monkeypatch):

@@ -81,6 +81,7 @@ class CogneeClient:
         self._resolved_chat: dict[str, Any] = {}
         self._resolved_embedding: dict[str, Any] = {}
         self._operation_lock = asyncio.Lock()
+        self._reclaim_lock = asyncio.Lock()
         self._stop_lock = asyncio.Lock()
         self._transaction: ContextVar[asyncio.Task[Any] | None] = ContextVar("cognee_index_transaction", default=None)
         self._process: CogneeProcess | None = None
@@ -185,7 +186,14 @@ class CogneeClient:
                 log(f"Cognee 模型配置解析失败: {exc}", "WARNING")
             return self.availability()
 
+    def _require_read_window(self) -> None:
+        """目录缓存命中也不能让并发召回进入尚未提交的候选区。"""
+        if self._phase in {"preparing", "writing", "committing", "recovering"}:
+            raise CogneeIndexBusy("Cognee 索引正在写入或恢复，请在索引空闲后重试")
+
     async def available_datasets(self, names: list[str]) -> list[str]:
+        if not self._inside_transaction():
+            self._require_read_window()
         async with self._datasets_lock:
             if time.monotonic() >= self._datasets_until:
                 rows = await self.list_datasets(wait_for_index=False)
@@ -240,9 +248,10 @@ class CogneeClient:
         root = Path(self.config.absolute_data_root).resolve()
         if self._checkpoints is None or self._checkpoints.root != root:
             await self._stop()
-            if self._owner:
-                self._owner.release()
-            self._owner, self._checkpoints = None, None
+            async with self._reclaim_lock:
+                if self._owner:
+                    self._owner.release()
+                self._owner, self._checkpoints = None, None
             checkpoints = IndexCheckpoints(root)
             checkpoints.control.mkdir(parents=True, exist_ok=True)
             owner = FileLock(str(checkpoints.control / "owner.lock"), timeout=0)
@@ -288,7 +297,7 @@ class CogneeClient:
     @asynccontextmanager
     async def idle_snapshot(self) -> AsyncIterator[None]:
         """卷备份/迁移的静默窗口，隔离召回并关闭工作进程后再读取文件。"""
-        async with self._operation_lock:
+        async with self._operation_lock, self._reclaim_lock:
             await self._stop()
             if self._checkpoints and self._checkpoints.state.get("dirty"):
                 await self._recover()
@@ -353,7 +362,7 @@ class CogneeClient:
                     raise RuntimeError("索引关闭后重新打开验收不一致，候选区不提交")
                 await self._stop(clean=True)
                 checkpoints = self._checkpoints
-                await _disk_job(lambda: checkpoints.commit(candidate.model_dump(mode="json")))
+                retired = await _disk_job(lambda: checkpoints.commit(candidate.model_dump(mode="json")))
                 self._remember_manifest(candidate)
             except BaseException as exc:
                 await self._abort(exc)
@@ -363,6 +372,11 @@ class CogneeClient:
                 self._plan = None
                 self._transaction_writes = False
                 self._phase = "failed" if self._fault else "idle"
+
+        # 旧代际和已发布目录互不重叠。保留宿主所有权并等待回收，允许正常检索新代际。
+        if retired:
+            async with self._reclaim_lock:
+                await _disk_job(lambda: checkpoints.reclaim(retired))
 
     async def _inspect(self, process: CogneeProcess) -> IndexManifest:
         names = ([projection_dataset(self.projection_namespace),
@@ -393,8 +407,8 @@ class CogneeClient:
             raise RuntimeError(availability.reason or "Cognee 未就绪")
         # 在事务外拒绝排队读取候选区，避免模型构图耗尽整段召回预算。
         # 拒绝发生在读取/恢复异常处理之外，不中断或回滚持锁写事务。
-        if not wait_for_index and self._phase in {"preparing", "writing", "committing", "recovering"}:
-            raise CogneeIndexBusy("Cognee 索引正在写入或恢复，本次召回使用原生记忆；稍后可重试图谱检索")
+        if not wait_for_index:
+            self._require_read_window()
         task = asyncio.create_task(self._read_call(method, args, kwargs, limit, wait_for_index),
                                    name=f"memory.cognee.read.{method}")
         self._reads.add(task)
@@ -414,8 +428,8 @@ class CogneeClient:
     async def _read_call(self, method: str, args: tuple[Any, ...], kwargs: dict[str, Any], limit: float,
                          wait_for_index: bool) -> Any:
         """客户端持有读取任务；取消后的回收仍持锁，调用方无需等待进程退出。"""
-        if not wait_for_index and self._phase in {"preparing", "writing", "committing", "recovering"}:
-            raise CogneeIndexBusy("Cognee 索引正在写入或恢复，请在索引空闲后重试")
+        if not wait_for_index:
+            self._require_read_window()
         async with asyncio.timeout(limit):
             async with self._operation_lock:
                 try:
@@ -435,7 +449,7 @@ class CogneeClient:
         # 工作区可丢弃，无需等待模型或原生线程。退出后由 dirty 记录驱动恢复。
         await self._stop()
         await asyncio.gather(*self._reads, return_exceptions=True)
-        async with self._operation_lock:
+        async with self._operation_lock, self._reclaim_lock:
             if self._owner:
                 self._owner.release()
                 self._owner = None

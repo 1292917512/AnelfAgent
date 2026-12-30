@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import ModuleType
 
@@ -29,6 +30,57 @@ def bound_store(store: MemoryStore):
     mem_tools.memory_tools_port.set(mem_tools.MemoryToolDeps(store, None))
     yield mem_tools
     mem_tools.memory_tools_port.unbind()
+
+
+class TestManualRecallBudget:
+    async def test_slow_supplements_keep_verified_hit_and_cancel_siblings_on_user_stop(
+        self, bound_store, store, monkeypatch,
+    ):
+        from agent.memory import manual_recall
+        from core.tool_execution import invoke_with_budget
+
+        mid = await store.add(_entry("anchor 明确的原文", ["topic:search"]))
+        started = asyncio.Event()
+        released = set()
+
+        def slow(label):
+            async def wait(*args, **kwargs):
+                try:
+                    started.set()
+                    await asyncio.Event().wait()
+                finally:
+                    released.add(label)
+            return wait
+
+        monkeypatch.setattr(store, "search_forgotten", slow("archive"))
+        monkeypatch.setattr(manual_recall, "resolve_note_links", slow("links"))
+        result = json.loads(await invoke_with_budget(
+            "recall", bound_store.recall, {"query": "anchor", "depth": "deep"}, is_async=True, timeout=1.5,
+        ))
+        assert released == {"archive", "links"}
+        assert result["results"][0]["memory_id"] == mid
+        assert result["retrieval"]["status"] == "partial" and result["retrieval"]["timed_out"]
+        assert set(result["retrieval"]["limited_stages"]) == {"归档检索", "便签原文"}
+        started.clear()
+        released.clear()
+        running = asyncio.create_task(bound_store.recall("anchor", depth="deep"))
+        await asyncio.wait_for(started.wait(), 3)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert "archive" in released
+
+    async def test_revision_failure_never_exposes_unverified_hit(self, bound_store, store, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        await store.add(_entry("anchor 旧版本不应泄露", ["topic:search"]))
+        monkeypatch.setattr(store, "active_revisions", AsyncMock(side_effect=TimeoutError("driver detail")))
+        broken = json.loads(await bound_store.recall("anchor", depth="deep", filter_tags="topic:search"))
+        assert broken["count"] == 0 and not broken["related"]
+        assert "旧版本" not in str(broken) and "driver detail" not in str(broken)
+        assert broken["retrieval"]["status"] == "partial"
+        assert broken["retrieval"]["limited_stages"] == ["记忆修订复核"]
+        assert "filter_hint" not in broken
 
 
 class TestRecallSourceMarking:
@@ -334,6 +386,7 @@ class TestFilterTags:
         monkeypatch.setattr(store, "extract_query_mentions", AsyncMock(side_effect=OSError("unavailable")))
         result = json.loads(await bound_store.recall("anchor", filter_tags="project:jade"))
         assert [row["content"] for row in result["results"]] == ["anchor 发布"]
+        assert result["retrieval"]["limited_stages"] == ["提及识别"]
 
     async def test_boolean_hierarchy_filters_and_verifiable_result_contract(self, bound_store, store):
         mid = await store.add(_entry("taganchor " + "事实" * 200, ["project:alpha/backend", "role:owner"]))
@@ -449,6 +502,28 @@ class TestForgottenFallback:
 
 
 class TestDeepAssociations:
+    @pytest.mark.parametrize("retire", ["source", "link"])
+    async def test_recheck_after_link_read(self, bound_store, store, monkeypatch, retire):
+        linked = await store.add(_entry("已过期的会议地址", []))
+        entry = _entry("meetinganchor 会议信息", [])
+        entry.metadata["linked_to"] = [linked]
+        source = await store.add(entry)
+        original = store.get
+        reads = []
+
+        async def retire_after_read(mid, **kwargs):
+            snapshot = await original(mid, **kwargs)
+            reads.append(mid)
+            if mid == linked:
+                assert await store.delete(source if retire == "source" else linked)
+            return snapshot
+
+        monkeypatch.setattr(store, "get", retire_after_read)
+        result = json.loads(await bound_store.recall("meetinganchor", limit=1))
+        assert reads == [linked] and not result["related"]
+        assert "已过期" not in str(result)
+        assert [hit["memory_id"] for hit in result["results"]] == ([] if retire == "source" else [source])
+
     async def test_two_hop_association_chain(self, bound_store, store: MemoryStore) -> None:
         """A -(topic:x)-> B -(topic:y)-> C：深度召回应沿标签关联想出 C。
 

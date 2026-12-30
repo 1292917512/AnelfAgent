@@ -19,7 +19,7 @@ from uuid import uuid4
 from core.log import log
 
 from .ports import RecallBackend
-from .types import CogneeRecallItem
+from .types import CogneeIndexBusy, CogneeRecallItem
 from .wire import encode
 
 RELEASE_TIMEOUT = 2.0
@@ -42,7 +42,8 @@ async def recall_shared(client: RecallBackend, query: str, **options: Any) -> li
         return await client.recall(query, **options)
     key = (id(client), query, json.dumps(encode(options), sort_keys=True, separators=(",", ":")))
     task = scope.recalls.get(key)
-    if task is None:
+    # 占用只代表当时的写入窗口，同轮后续追证可以在发布后读取新代际。
+    if task is None or (task.done() and not task.cancelled() and isinstance(task.exception(), CogneeIndexBusy)):
         task = asyncio.create_task(client.recall(query, **options), name="memory.cognee.shared_recall")
         scope.recalls[key] = task
     return await asyncio.shield(task)

@@ -572,7 +572,7 @@ _PROBE_CONFIGS = {
             "unit": "字符",
         },
         "memory_probe_timeout_seconds": {
-            "description": "首轮深探的最大检索时限，同时受首轮召回剩余预算约束；截止后保留已返回事实",
+            "description": "首轮深探与主动 deep/overview 召回的时限。各自受首轮或工具剩余预算约束，截止时只返回已完成核验的事实",
             "default": 60.0,
             "advanced": True,
             "unit": "秒",

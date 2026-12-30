@@ -19,7 +19,7 @@ from .note_navigation import recheck_note_hits, resolve_note_links
 from .probe_render import RecallDelta
 from .provenance import visible_captures
 from .recall_format import format_recall_line
-from .recall_policy import read_supplement, search_deadline
+from .recall_policy import ReadFailure, read_supplement, search_deadline
 
 if TYPE_CHECKING:
     from .graph.store import GraphStore
@@ -56,6 +56,7 @@ def _select(results: list[MemorySearchResult], limit: int | None) -> list[Memory
 
 async def verify_sources(
     store: MemoryStore, results: list[MemorySearchResult], *, deadline: float | None = None,
+    on_error: ReadFailure | None = None,
 ) -> list[MemorySearchResult]:
     """检索和交付之间可能等待模型，按所见版本复核，绝不把旧评分转交给新正文。"""
     current = results
@@ -65,13 +66,13 @@ async def verify_sources(
             until = search_deadline(asyncio.get_running_loop().time(), deadline)
         current = await read_supplement(
             recheck_note_hits(store, current), until,
-            [hit for hit in current if hit.file_signature is None], "文件原文复核",
+            [hit for hit in current if hit.file_signature is None], "文件原文复核", on_error=on_error,
         )
     revisions = [hit.revision_key() for hit in current]
     if ids := list(dict.fromkeys(key[0] for key in revisions if key)):
-        active = await read_supplement(store.active_revisions(ids), deadline, set(), "记忆修订复核")
+        active = await read_supplement(store.active_revisions(ids), deadline, set(), "记忆修订复核", on_error=on_error)
         current = [hit for hit, key in zip(current, revisions, strict=True) if key is None or key in active]
-    return await visible_captures(current, deadline=deadline)
+    return await visible_captures(current, deadline=deadline, on_error=on_error)
 
 
 async def prepare_materials(

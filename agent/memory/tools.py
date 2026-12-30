@@ -23,14 +23,11 @@ Token 影响：每个标签字段的联合类型增加数十个静态 token，�
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import time
 from typing import Any, Dict, NamedTuple, Optional, TypeAlias
 
-from core.cancellation import bounded_deadline
-from core.config import get_config_float, get_config_int
 from core.entity import EntityRegistry
 from core.latebind import LateBinding
 from core.log import log
@@ -38,22 +35,18 @@ from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
 from . import metrics
-from .dated_recall import DATE_MATCH_SCOPE, dated_evidence
+from .dated_recall import DATE_MATCH_SCOPE
 from .embedding import Embedder, wake_embedding_worker
 from .event_time import event_day
-from .graph import entity_node_keys
 from .graph.claims import RelationClaimError
 from .hub import HUB_TAG
 from .memory_store import MemoryStore
-from .memory_types import MemoryEntry, MemorySearchResult, MemoryType
+from .memory_types import MemoryEntry, MemoryType
 from .navigation import MemoryNavigation, memory_neighbors
 from .note_references import Reference
 from .probe import deep_probe_hub
 from .provenance import merge_metadata, note_origin, recall_provenance, visible_provenance
-from .recall_format import format_recall_result
-from .recall_policy import EVIDENCE_WINDOW, MATERIAL_RESERVE
-from .recall_search import prepare_query
-from .store.tag_intel import ASSOC_PREFIXES, ENTITY_PREFIXES
+from .store.tag_intel import ENTITY_PREFIXES
 from .tag_gate import enforce_tag_gate
 
 EntityRegistry.register_group_order("memory", 10)
@@ -507,6 +500,7 @@ async def recall(
                 retryable=False,
                 hint="depth 使用 shallow/deep/overview，limit 为 1–20，min_score 为 0–1",
             )
+        from .manual_recall import manual_recall
         from .tag_query import TagQuery
 
         tag_query = TagQuery(
@@ -514,339 +508,13 @@ async def recall(
             any_of=tuple(_normalize_tags(filter_any)),
             none_of=tuple(_normalize_tags(filter_not)),
         )
-        hard_tags = tag_query.active
-        is_deep = depth in {"deep", "overview"}
-
-        tag_list, query_vec = await prepare_query(store, deps.embedder, query, _normalize_tags(tags))
-
-        from .cognee.config import load_cognee_config
-        from .cognee.fusion import RecallDiagnostics, federated_search
-        from .cognee.runtime import get_cognee_client
-
-        cognee_config = load_cognee_config()
-        entity_scope = ""
-        for tag in tag_list or []:
-            if tag.startswith(ENTITY_PREFIXES):
-                scope_type, scope_id = tag.split(":", 1)
-                from agent.messages import build_entity_scope
-
-                entity_scope = build_entity_scope(scope_type, "", scope_id)
-                break
-        pool_multiplier = cognee_config.recall_pool_multiplier * (2 if is_deep else 1)
-        # 实体标签 → 图谱节点：邻域查询（relations 字段）与 cognee node_name
-        # 定向检索共用——聊天对象明确时定向检索精度远高于泛化语义检索
-        node_keys = entity_node_keys(tag_list, entity_scope, adapter=_current_scope_adapter())
-        diagnostics = RecallDiagnostics()
-        lexical_sources: list[MemorySearchResult] | None = [] if is_deep and not hard_tags and min_score == 0 else None
-        primary = federated_search(
-            store.search_unified(
-                query=query,
-                query_vec=query_vec,
-                query_tags=tag_list,
-                limit=limit * pool_multiplier,
-                tag_query=tag_query, evidence_candidates=lexical_sources,
-            ),
-            query=query,
-            client=get_cognee_client(),
-            config=cognee_config,
-            limit=limit,
-            tag_query=tag_query,
-            query_tags=tag_list,
-            deep=is_deep,
-            overview=depth == "overview",
-            diagnostics=diagnostics,
-            resolve_sources=store.resolve_memory_references,
-            node_names=list(dict.fromkeys((tag_list or []) + node_keys)) or None,
+        result = await manual_recall(
+            store, deps.embedder, query, _normalize_tags(tags), tag_query,
+            depth=depth, limit=limit, min_score=min_score, adapter=_current_scope_adapter(), hub=deep_probe_hub,
         )
-        if hard_tags:
-            results, forgotten = await primary, []
-        else:
-            results, forgotten = await asyncio.gather(
-                primary,
-                store.search_forgotten(query, query_vec, limit=get_config_int("memory_forgotten_recall_limit", 3)),
-            )
-
-        if min_score > 0:
-            results = [r for r in results if r.score >= min_score]
-
-        from .note_navigation import resolve_note_links
-        from .recall_materials import verify_sources
-        retrieved = {key for hit in results if (key := hit.access_key())}
-
-        from core.conversation_scope import current_scope
-
-        consumer_scope = current_scope()
-        if lexical_sources:
-            from .evidence_followup import follow_evidence
-
-            remaining = bounded_deadline(EVIDENCE_WINDOW + MATERIAL_RESERVE) - time.monotonic()
-            results = await follow_evidence(store, query, consumer_scope, results, results, limit=limit,
-                                            deadline=asyncio.get_running_loop().time() + remaining,
-                                            mode="local", lexical_sources=lexical_sources)
-        results = await verify_sources(store, results)
-        deep_probe_hub.record(consumer_scope, results=results)
-
-        items = [format_recall_result(r) for r in results]
-
-        # 遗忘层采纳规则：向量强匹配（≥ 配置阈值）随时浮现；
-        # 关键词弱命中只在常规检索无果时出现（"似曾相识"而非干扰）
-        archive_min = get_config_float("memory_archive_recall_min_score", 0.5)
-        main_empty = not results
-        forgotten_items = [
-            item
-            for item in forgotten
-            if item["score"] >= archive_min or (main_empty and item["score"] >= 0.25)
-        ]
-        forgotten_out = [_format_forgotten_item(item) for item in forgotten_items]
-
-        # 关联扩展：沿标签网络联想相关记忆（想到一件事 → 唤起相关的事）
-        mem_ids = [int(ref[4:]) for hit in results if hit.source == "memory" and (ref := hit.memory_reference())]
-        if hard_tags:
-            related_items = []
-        elif is_deep:
-            related_items = await _recall_associations_deep(results, mem_ids)
-        else:
-            related_items = await _recall_associations(results, mem_ids)
-
-        calendar: list[MemorySearchResult] = []
-        if not hard_tags:
-            budget = 6 if is_deep else 3
-            links = await resolve_note_links(store, results, consumer_scope)
-            if min_score == 0:
-                seen = {item.memory_reference() for item in (*results, *links)}
-                calendar = (await dated_evidence(store, query, consumer_scope, seen))[:budget - len(links)]
-            additions = [(item, "note") for item in links] + [(item, "event_day") for item in calendar]
-            if additions:
-                linked_ids = {item.id for item, _ in additions}
-                related_items = [
-                    *({**format_recall_result(item), "related": True, "hop": kind} for item, kind in additions),
-                    *(item for item in related_items if item["id"] not in linked_ids),
-                ][:budget]
-                deep_probe_hub.record(consumer_scope, results=[item for item, _ in additions])
-
-        # 深度召回追加关系网络邻域：查询涉及的实体在图谱中的已知关系
-        relations: list[str] = []
-        if is_deep and node_keys and not hard_tags:
-            from .graph import format_triple
-
-            edges = await store.graph.edges_for_scopes(node_keys, limit=10)
-            relations = [format_triple(e) for e in edges]
-            # 工具返回的关系边同样入账本：异步深探不重复注入 AI 已取回的关系
-            deep_probe_hub.record(
-                consumer_scope,
-                edge_ids=(int(e["id"]) for e in edges),
-            )
-
-        # 主动检索单列；后续追证补进来的关联原文不反向强化。
-        await store.record_exposure(dict(key for hit in results if (key := hit.access_key()) and key in retrieved))
-        metrics.incr("recall.manual_search")
-        metrics.incr("recall.manual_results", len(items))
-        return json.dumps(
-            {
-                "count": len(items),
-                "depth": depth,
-                "retrieval": diagnostics.result(),
-                **(
-                    {"filter_hint": "本次限定了标签，未找到匹配记录。filter_tags/filter_any/filter_not 只匹配标签。"
-                                    "用 memory_index 核实标签，仅按关键词查询时可移入 query。"}
-                    if hard_tags and main_empty else {}
-                ),
-                **(
-                    {
-                        "retrieval_hint": "本次未覆盖完整图谱，保留已找到的原生证据。索引未就绪/有积压可查看 cognee_status；空结果不代表事实不存在。"
-                    }
-                    if diagnostics.result()["status"] != "complete"
-                    else {}
-                ),
-                **(
-                    {
-                        "overview_hint": "本次未使用全局摘要。需要主题综合时，先从 list_cognee_datasets 选择当前数据集，"
-                        "用 improve_cognee_dataset(action='summary') 刷新后再查询；普通事实查询无需刷新。"
-                    }
-                    if depth == "overview" and not diagnostics.summary_used
-                    else {}
-                ),
-                "results": items,
-                "related": related_items,
-                **({"match_scope": DATE_MATCH_SCOPE} if calendar else {}),
-                **({"relations": relations} if relations else {}),
-                **(
-                    {
-                        "forgotten": forgotten_out,
-                        "forgotten_hint": "以下为已遗忘的记忆，不参与常规召回。"
-                        "kind=archived 的可经 restore_memory(id) 恢复到活跃记忆库；"
-                        "kind=tombstone 的原文已物理删除仅剩梗概，重建事实时请先核对可用来源。",
-                    }
-                    if forgotten_out
-                    else {}
-                ),
-            },
-            ensure_ascii=False,
-        )
+        return json.dumps(result, ensure_ascii=False)
     except Exception as e:
         return error_from_exception(e, action="搜索记忆")
-
-
-def _format_forgotten_item(item: Dict[str, Any]) -> Dict[str, Any]:
-    """遗忘层检索项 → 工具输出格式（归档可恢复 / 墓碑仅梗概）。"""
-    base: Dict[str, Any] = {
-        "kind": item["kind"],
-        "type": item["type"],
-        "tags": item["tags"],
-        "score": round(float(item["score"]), 3),
-        "reason": item["reason"],
-    }
-    if item["kind"] == "archived":
-        from .provenance import visible_provenance
-
-        return {
-            "id": item["id"],
-            **base,
-            "content": str(item["content"])[:300],
-            "archived_at": time.strftime("%Y-%m-%d", time.localtime(item["archived_at"])),
-            "restorable": True,
-            "provenance": visible_provenance(item.get("provenance", {})),
-            "sensitivity": item.get("sensitivity", "normal"),
-            **({"time": time.strftime("%Y-%m-%d", time.localtime(item["timestamp"]))} if item.get("timestamp") else {}),
-        }
-    return {
-        "id": item["memory_id"],
-        **base,
-        **{key: item[key] for key in ("gist", "sensitivity", "gist_withheld") if key in item},
-        "purged_at": time.strftime("%Y-%m-%d", time.localtime(item["purged_at"])),
-        "restorable": False,
-        "provenance": {"attribution": "unrecorded", "kind": "tombstone_gist"},
-    }
-
-
-async def _recall_associations(
-    results: list[MemorySearchResult],
-    existing_mem_ids: list[int],
-    *,
-    max_related: int = 3,
-) -> list[Dict[str, Any]]:
-    """沿主结果的关联网络联想相关记忆（linked_to 显式链接优先，标签共现补充）。"""
-    deps = _deps()
-    if deps is None or not results:
-        return []
-    store = deps.store
-
-    out: list[Dict[str, Any]] = []
-    seen = set(existing_mem_ids)
-    # linked_to 一跳带出：主结果条目显式声明的「纠正/补充/依赖」目标——
-    # 强于统计联想的语义关联（纠错记忆挂在被纠正条目上，命中即带出），优先占位
-    for mid in existing_mem_ids[:5]:
-        if len(out) >= max_related:
-            break
-        source_entry = await store.get(mid)
-        if source_entry is None:
-            continue
-        for lid in [i for i in source_entry.metadata.get("linked_to", []) if isinstance(i, int)]:
-            if len(out) >= max_related:
-                break
-            if lid in seen:
-                continue
-            target = await store.get(lid)
-            if target is None or target.importance <= 0 or target.id is None:
-                continue
-            seen.add(lid)
-            out.append(
-                {
-                    **format_recall_result(MemorySearchResult.from_entry(target, 0.9)),
-                    "related": True,
-                    "hop": "link",
-                    "linked_from": mid,
-                }
-            )
-
-    assoc_tags: list[str] = []
-    for r in results:
-        for tag in r.tags:
-            if tag.startswith(ASSOC_PREFIXES) and tag not in assoc_tags:
-                assoc_tags.append(tag)
-    if assoc_tags and len(out) < max_related:
-        # 种子三层扩展（图谱邻居 + 标签共现）
-        assoc_tags = await store.expand_tag_seeds(assoc_tags)
-        related = await store.search_associative(
-            assoc_tags,
-            exclude_ids=seen,
-            limit=max_related - len(out),
-        )
-        out.extend(
-            [
-                {
-                    **format_recall_result(MemorySearchResult.from_entry(entry, score)),
-                    "related": True,
-                }
-                for entry, score in related
-            ]
-        )
-    return out
-
-
-async def _recall_associations_deep(
-    results: list[MemorySearchResult],
-    existing_mem_ids: list[int],
-    *,
-    max_related: int = 6,
-) -> list[Dict[str, Any]]:
-    """深度联想：在一跳基础上再做二跳扩展（联想链），第二跳分数打 0.75 折。
-
-    一跳种子除主结果标签外，还会从 cognee 高分命中（score ≥ 0.5）的
-    provenance.anelf_memory_id 回库取对应记忆的标签——图谱先找到方向，
-    再回向量库深潜提取相邻记忆。
-    """
-    seed_results = results
-    deps = _deps()
-    store = deps.store if deps else None
-    if store is not None:
-        extra_tags: list[str] = []
-        for r in results:
-            if not r.source.startswith("cognee") or r.score < 0.5:
-                continue
-            mem_id = r.provenance.get("anelf_memory_id")
-            if not mem_id:
-                continue
-            try:
-                entry = await store.get(int(mem_id))
-            except (TypeError, ValueError):
-                continue
-            if entry:
-                for tag in entry.tags:
-                    if tag.startswith(ASSOC_PREFIXES) and tag not in extra_tags:
-                        extra_tags.append(tag)
-        if extra_tags:
-            seed_results = list(results) + [MemorySearchResult(id="seed", snippet="", score=0.0, tags=extra_tags)]
-
-    hop1 = await _recall_associations(seed_results, existing_mem_ids, max_related=max_related)
-    if store is None or len(hop1) >= max_related:
-        return hop1
-
-    seen_ids = set(existing_mem_ids)
-    hop1_tags: list[str] = []
-    for item in hop1:
-        mem_id = int(str(item["id"]).split(":")[1])
-        seen_ids.add(mem_id)
-        for tag in item["tags"]:
-            if tag.startswith(ASSOC_PREFIXES) and tag not in hop1_tags:
-                hop1_tags.append(tag)
-    if not hop1_tags:
-        return hop1
-
-    hop2 = await store.search_associative(
-        hop1_tags,
-        exclude_ids=seen_ids,
-        limit=max_related - len(hop1),
-    )
-    for entry, score in hop2:
-        hop1.append(
-            {
-                **format_recall_result(MemorySearchResult.from_entry(entry, score * 0.75)),
-                "related": True,
-                "hop": 2,
-            }
-        )
-    return hop1
 
 
 @deferred_tool(

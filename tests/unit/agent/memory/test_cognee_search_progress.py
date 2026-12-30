@@ -8,6 +8,7 @@ import pytest
 
 from agent.memory.cognee.config import CogneeConfig
 from agent.memory.cognee.fusion import CogneeSearchBatch, search_cognee
+from agent.memory.cognee.query_scope import query_scope
 from agent.memory.cognee.types import CogneeIndexBusy, CogneeRecallItem
 from agent.memory.memory_types import RetrievalPlan
 from agent.memory.probe import DeepProbeHub
@@ -51,7 +52,6 @@ class SearchClient:
 
 
 async def test_initial_search_and_probe_share_exact_requests_within_one_round():
-    from agent.memory.cognee.query_scope import query_scope
 
     client = SearchClient()
     config = CogneeConfig()
@@ -75,7 +75,7 @@ async def test_initial_search_and_probe_share_exact_requests_within_one_round():
 
 
 async def test_cancelling_one_consumer_keeps_shared_query_for_other_consumer():
-    from agent.memory.cognee.query_scope import query_scope, recall_shared
+    from agent.memory.cognee.query_scope import recall_shared
 
     client = SearchClient()
     started = asyncio.Event()
@@ -106,7 +106,7 @@ async def test_cancelling_one_consumer_keeps_shared_query_for_other_consumer():
 
 @pytest.mark.parametrize("changed", ["query", "dataset", "tags", "limit", "backend"])
 async def test_shared_reads_do_not_mix_distinct_queries_or_filters(changed):
-    from agent.memory.cognee.query_scope import query_scope, recall_shared
+    from agent.memory.cognee.query_scope import recall_shared
 
     client = SearchClient()
     other = SearchClient() if changed == "backend" else client
@@ -298,6 +298,7 @@ async def test_secondary_remote_deadline_keeps_native_evidence_without_cancellin
 
 
 @pytest.mark.parametrize("method", ["available_datasets", "recall"])
+@query_scope()
 async def test_busy_index_returns_native_evidence_promptly_and_can_resume(monkeypatch, method):
     from agent.memory.cognee.fusion import RecallDiagnostics, federated_search
     from agent.memory.memory_types import MemorySearchResult

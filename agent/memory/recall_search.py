@@ -20,6 +20,7 @@ from .embedding import read_shared_vector
 from .evidence_followup import CANDIDATE_LIMIT
 from .evidence_sources import evidence_deadline
 from .memory_types import MemorySearchResult
+from .recall_policy import ReadFailure, mention_deadline, read_supplement
 from .store.ranking import AutoRecall
 
 if TYPE_CHECKING:
@@ -70,8 +71,9 @@ async def rerank_candidates(
 async def recall_vector(
     embedder: Embedder, query: str, *, deadline: float | None = None,
     shared: asyncio.Future[list[float] | None] | None = None,
+    on_error: ReadFailure | None = None,
 ) -> list[float] | None:
-    """自动召回的向量等待上限。短预算也为本地全文检索留出时间，不取消外部预取。"""
+    """共享向量等待上限。短预算也为本地全文检索留出时间，不取消外部预取。"""
     now = asyncio.get_running_loop().time()
     if deadline is not None and now >= deadline:
         return None
@@ -82,6 +84,8 @@ async def recall_vector(
                 return await read_shared_vector(shared)
             return await embedder.embed_query(query)
     except Exception as exc:
+        if on_error is not None:
+            on_error("查询向量", exc)
         log(f"召回向量不可用，保留本地文本检索: {type(exc).__name__}", "DEBUG", tag="记忆")
         return None
 
@@ -108,24 +112,33 @@ async def prefetch_vector(
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def _query_mentions(store: MemoryStore, query: str) -> list[str]:
+async def _query_mentions(store: MemoryStore, query: str, on_error: ReadFailure | None = None) -> list[str]:
     try:
         return await store.extract_query_mentions(query)
     except Exception as exc:
-        log(f"查询提及识别失败: {exc}", "DEBUG", tag="思维")
+        if on_error is not None:
+            on_error("提及识别", exc)
+        log(f"查询提及识别失败: {type(exc).__name__}", "DEBUG", tag="思维")
         return []
 
 
 async def prepare_query(
     store: MemoryStore, embedder: Embedder | None, query: str, tags: list[str],
+    *, deadline: float | None = None, on_error: ReadFailure | None = None,
 ) -> tuple[list[str] | None, list[float] | None]:
     """主动召回与诊断共用查询准备，显式权重标签优先于自动识别的提及。"""
     if not query:
         return tags or None, None
+    mentions_read = read_supplement(
+        _query_mentions(store, query, on_error), mention_deadline(deadline) if deadline is not None else None,
+        [], "提及识别", on_error=on_error,
+    )
     if embedder is None or not store.can_search_vectors:
-        mentions, vector = await _query_mentions(store, query), None
+        mentions, vector = await mentions_read, None
     else:
-        mentions, vector = await asyncio.gather(_query_mentions(store, query), embedder.embed_query(query))
+        mentions, vector = await asyncio.gather(
+            mentions_read, recall_vector(embedder, query, deadline=deadline, on_error=on_error),
+        )
     return list(dict.fromkeys(tags + mentions)) or None, vector
 
 

@@ -52,15 +52,23 @@ class RecallDiagnostics:
     timed_out: bool = False
     summary_used: bool = False
     tag_filter_limited: bool = False
+    limited_stages: set[str] = field(default_factory=set)
+
+    def record_limit(self, stage: str, exc: Exception) -> None:
+        """记录覆盖缺口，避免向模型暴露查询正文、驱动异常和时间戳。"""
+        self.limited_stages.add(stage)
+        self.timed_out |= isinstance(exc, TimeoutError)
 
     def result(self) -> dict[str, Any]:
-        complete = not self.timed_out and not self.failed_lanes and not self.tag_filter_limited and self.native == "complete"
+        complete = (not self.timed_out and not self.failed_lanes and not self.tag_filter_limited
+                    and not self.limited_stages and self.native == "complete")
         status = "complete" if complete and self.cognee == "complete" else "partial"
         if complete and self.cognee in {"disabled", "index_not_ready", "unavailable", "no_datasets"}:
             status = "native_only"
         return {"status": status, "native": self.native, "cognee": self.cognee,
                 "completed_lanes": self.completed_lanes, "failed_lanes": self.failed_lanes,
                 "timed_out": self.timed_out, "summary_used": self.summary_used,
+                **({"limited_stages": sorted(self.limited_stages)} if self.limited_stages else {}),
                 "tag_filter_limited": self.tag_filter_limited}
 
 
@@ -114,6 +122,7 @@ async def federated_search(
     on_results: Callable[[list[MemorySearchResult]], None] | None = None,
     resolve_sources: Callable[[list[MemorySearchResult]], Awaitable[list[MemorySearchResult]]] | None = None,
     remote_after: asyncio.Future[list[MemorySearchResult]] | None = None,
+    deadline: float | None = None,
 ) -> list[MemorySearchResult]:
     """并行搜索原生后端和 Cognee，失败时透明降级。
 
@@ -126,7 +135,13 @@ async def federated_search(
     if not config.enabled or not config.recall_enabled or client is None or not client.projection_ready:
         diagnostics.cognee = ("disabled" if not config.enabled or not config.recall_enabled else
                               "unavailable" if client is None else "index_not_ready")
-        results = await native_search
+        try:
+            async with asyncio.timeout_at(deadline):
+                results = await native_search
+        except TimeoutError as exc:
+            diagnostics.native = "incomplete"
+            diagnostics.record_limit("原生检索", exc)
+            return []
         diagnostics.native = "complete"
         return results[:limit]
 
@@ -176,8 +191,12 @@ async def federated_search(
         # 外层时限从参数执行开始计费。为取消远端任务、核验来源和装配回执保留时间。
         reserve = RELEASE_TIMEOUT + MATERIAL_RESERVE + (EVIDENCE_WINDOW if deep else 0)
         end = bounded_deadline(max(0.1, budget), reserve=reserve)
-        done, pending = await asyncio.wait(tasks, timeout=max(0.0, end - time.monotonic()))
-        diagnostics.timed_out = bool(pending)
+        remaining = end - time.monotonic()
+        if deadline is not None:
+            available = max(0.0, deadline - asyncio.get_running_loop().time())
+            remaining = min(remaining, available - min(RELEASE_TIMEOUT, available / 2))
+        done, pending = await asyncio.wait(tasks, timeout=max(0.0, remaining))
+        diagnostics.timed_out |= bool(pending)
         for task in done:
             if not task.cancelled() and (error := task.exception()):
                 log(f"联邦召回通道失败，保留已完成结果: {error}", "DEBUG", tag="思维")

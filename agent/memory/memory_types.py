@@ -127,6 +127,8 @@ class MemorySearchResult(BaseModel):
     """本次命中原件的文件标识，仅供融合、重排后的修订复核。"""
     note_references: tuple[int, ...] = Field(default=(), exclude=True)
     """便签小节的未授权候选指针，解析并检查披露范围后才作为关联结果返回。"""
+    linked_ids: tuple[int, ...] = Field(default=(), exclude=True, repr=False)
+    """命中版本自带的显式链接，保留作者的顺序，交付前与原件一起核验。"""
     note_conclusion: ConclusionPassage | None = Field(default=None, exclude=True)
     """随当前便签快照暂存；交付前按原库版本恢复可用的结论。"""
     tags: List[str] = Field(default_factory=list)
@@ -154,8 +156,10 @@ class MemorySearchResult(BaseModel):
             span = (span[0] - offset, min(span[1], window.end) - offset)
         else:
             snippet = excerpt(text, max_chars)
+        links = entry.metadata.get("linked_to")
         return cls(
             id=f"mem:{entry.id}", snippet=snippet, score=score,
+            linked_ids=tuple(i for i in links if type(i) is int and i > 0) if isinstance(links, list) else (),
             snippet_span=span, snippet_truncated=len(text) > max_chars,
             memory_type=entry.memory_type.value, version=entry.version, tags=list(entry.tags), timestamp=entry.timestamp,
             sensitivity=str(entry.metadata.get("sensitivity", "normal")), merge_blocked=entry.merge_blocked,

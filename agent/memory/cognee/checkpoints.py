@@ -29,6 +29,10 @@ PARTS = ("system", "data", "anelf-embedding.json")
 CONTROL = ".publication"
 
 
+def _snapshot_name(name: object) -> bool:
+    return isinstance(name, str) and len(name) == 32 and all(c in "0123456789abcdef" for c in name)
+
+
 def _count_lance_file(stats: dict[str, int], path: str, size: int) -> None:
     """复用已验证文件清单计量 LanceDB，不把图库、原文或快照副本计入增长。"""
     if path.startswith("system/databases/") and ".lance.db/" in path:
@@ -170,8 +174,7 @@ class IndexCheckpoints:
         if path.exists():
             self.state = json.loads(path.read_text(encoding="utf-8"))
             name = self.state.get("committed", "")
-            if (self.state.get("version") != 1 or not isinstance(name, str)
-                    or len(name) != 32 or any(c not in "0123456789abcdef" for c in name)
+            if (self.state.get("version") != 1 or not _snapshot_name(name)
                     or not (self.control / name).is_dir()):
                 raise RuntimeError("索引提交记录无效，停止自动恢复；原数据保留")
         else:
@@ -191,8 +194,7 @@ class IndexCheckpoints:
     def _discard_unreferenced(self) -> None:
         """回收发布前崩溃遗留的未引用快照，不遍历用户备份目录。"""
         for path in self.control.iterdir():
-            managed = len(path.name) == 32 and all(c in "0123456789abcdef" for c in path.name)
-            if (managed and path.name != self.state["committed"]) or path.name == "restoring":
+            if (_snapshot_name(path.name) and path.name != self.state["committed"]) or path.name == "restoring":
                 try:
                     self._remove(path)
                 except OSError as exc:
@@ -223,8 +225,8 @@ class IndexCheckpoints:
     def read_manifest(self) -> dict[str, Any] | None:
         return self._read_proof().get("index")
 
-    def commit(self, manifest: dict[str, Any] | None = None) -> None:
-        """调用者必须已关闭 SDK 并等待子进程退出；先完整快照，再原子发布。"""
+    def commit(self, manifest: dict[str, Any] | None = None) -> str | None:
+        """关闭 SDK 后完整复制并原子发布，返回可在读写临界区外回收的旧快照名。"""
         with FileLock(str(self.control / "worker.lock"), timeout=0):
             started = time.monotonic()
             name = uuid.uuid4().hex
@@ -244,15 +246,21 @@ class IndexCheckpoints:
                           "proof_sha256": hashlib.sha256(proof.encode("utf-8")).hexdigest(), **stats}
             self._save(next_state)
             self.state = next_state
-            published = time.monotonic()
-            # 仅删除自身产生的过期快照；用户备份和旧数据集不在这个目录。
-            if previous:
-                try:
-                    self._remove(self.control / previous)
-                except OSError as exc:
-                    log(f"Cognee 旧保护快照清理延后: {type(exc).__name__}", "WARNING")
-            log(f"Cognee 索引快照提交: {len(files)} 文件，建立并发布 {published - started:.2f}s，"
-                f"回收旧快照 {time.monotonic() - published:.2f}s", "DEBUG", tag="记忆")
+            log(f"Cognee 索引快照提交: {len(files)} 文件，建立并发布 {time.monotonic() - started:.2f}s",
+                "DEBUG", tag="记忆")
+            return previous or None
+
+    def reclaim(self, retired: str) -> None:
+        """宿主持有目录所有权期间只回收已退出发布的唯一代际，失败留给下次加载。"""
+        if not _snapshot_name(retired) or retired == self.state.get("committed"):
+            raise ValueError("拒绝清理非托管目录或当前恢复点")
+        started = time.monotonic()
+        try:
+            self._remove(self.control / retired)
+        except (OSError, RuntimeError) as exc:
+            log(f"Cognee 旧保护快照清理延后: {type(exc).__name__}", "WARNING", tag="记忆")
+        else:
+            log(f"Cognee 回收旧快照 {time.monotonic() - started:.2f}s", "DEBUG", tag="记忆")
 
     def restore(self) -> None:
         """恢复可重入；dirty 只在全部组件完成替换后清除。"""

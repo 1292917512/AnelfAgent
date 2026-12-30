@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_va
 
 from agent.session_memory import sessions_port
 
-from .recall_policy import read_supplement
+from .recall_policy import ReadFailure, read_supplement
 
 if TYPE_CHECKING:
     from .memory_types import MemoryEntry, MemorySearchResult
@@ -114,7 +114,7 @@ async def cancelled_capture_ids(entries: Iterable[MemoryEntry]) -> set[int]:
 
 async def visible_captures(
     hits: list[MemorySearchResult], *, evidence: list[MemorySearchResult] | None = None,
-    deadline: float | None = None,
+    deadline: float | None = None, on_error: ReadFailure | None = None,
 ) -> list[MemorySearchResult]:
     """批量复核自动首稿，排除已全部撤回或本轮无法核验的来源。"""
     if not requires_capture_review():
@@ -127,7 +127,9 @@ async def visible_captures(
                 origins[hit.id] = sources
     if not origins:
         return hits
-    cancelled = await read_supplement(_cancelled_sources(origins.values()), deadline, None, "撤回来源复核")
+    cancelled = await read_supplement(
+        _cancelled_sources(origins.values()), deadline, None, "撤回来源复核", on_error=on_error,
+    )
     if cancelled is None:
         if evidence:
             evidence[:] = [hit for hit in evidence if hit.id not in origins]

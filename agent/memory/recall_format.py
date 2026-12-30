@@ -18,6 +18,7 @@ Model Experience：沿用 channel/uid/group_id/name/scope 标签区分涉及对�
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -197,6 +198,36 @@ async def format_memory_line(
         tail_parts.append("私事")
     tail = f"（{'，'.join(tail_parts)}）" if tail_parts else ""
     return f"{marker} {head}{tail} {snippet}"
+
+
+def format_forgotten_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    """遗忘层检索项 → 工具输出格式（归档可恢复 / 墓碑仅梗概）。"""
+    base: Dict[str, Any] = {
+        "kind": item["kind"],
+        "type": item["type"],
+        "tags": item["tags"],
+        "score": round(float(item["score"]), 3),
+        "reason": item["reason"],
+    }
+    if item["kind"] == "archived":
+        return {
+            "id": item["id"],
+            **base,
+            "content": str(item["content"])[:300],
+            "archived_at": time.strftime("%Y-%m-%d", time.localtime(item["archived_at"])),
+            "restorable": True,
+            "provenance": visible_provenance(item.get("provenance", {})),
+            "sensitivity": item.get("sensitivity", "normal"),
+            **({"time": time.strftime("%Y-%m-%d", time.localtime(item["timestamp"]))} if item.get("timestamp") else {}),
+        }
+    return {
+        "id": item["memory_id"],
+        **base,
+        **{key: item[key] for key in ("gist", "sensitivity", "gist_withheld") if key in item},
+        "purged_at": time.strftime("%Y-%m-%d", time.localtime(item["purged_at"])),
+        "restorable": False,
+        "provenance": {"attribution": "unrecorded", "kind": "tombstone_gist"},
+    }
 
 
 def format_recall_result(result: MemorySearchResult) -> Dict[str, Any]:
