@@ -53,6 +53,34 @@ async def test_recall_keeps_related_detail_and_distinguishes_similar_identifiers
     assert await store.search_unified("仪器如何搬运？", _QUERY, auto_recall=AutoRecall())
 
 
+def test_related_boost_respects_stronger_evidence_and_the_current_turn() -> None:
+    from agent.memory.memory_types import RetrievalSignals
+    from agent.memory.store.fts import LexicalQuery
+    from agent.memory.store.ranking import Relevance
+
+    query = LexicalQuery("shipping warehouse delivery", "delivery")
+    linked = "optical glass lenses"
+    direct = f"{linked} warehouse delivery"
+    previous = f"{linked} shipping warehouse"
+    companion = f"{linked} delivery"
+    rows = [(1., 1., f"{linked} shipping"), (.91, .8, direct), (.91, .8, previous)]
+    rows.extend((n / 100, 0., f"inventory {n}") for n in (98, 97, 96, 95, 94, 93, 89, 80))
+
+    def contribution(rel: Relevance, body: str, score: float = .91) -> float:
+        signals = RetrievalSignals(similarity=score, vector_state="matched")
+        parts = rel.parts(signals, body, None)
+        assert parts is not None and signals.similarity == score
+        return parts[0]
+
+    standalone = contribution(Relevance.for_query(query, rows), direct)
+    rows.append((.89, .6, companion))
+    for batch in (rows, rows[::-1]):
+        rel = Relevance.for_query(query, batch)
+        assert rel.support[previous].strength >= rel.support[companion].strength
+        assert contribution(rel, direct) >= contribution(rel, companion, .89) > standalone
+        assert contribution(rel, previous) == standalone
+
+
 async def test_flat_vector_neighbourhood_does_not_fill_context_but_remains_searchable(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -355,6 +383,68 @@ def test_lowercase_words_require_a_complete_code_name_in_the_actual_evidence() -
     assert not symbol_coverage("project", "", snippets)
     assert not symbol_coverage("about the process", "", ["Process about this project"])
     assert symbol_coverage("FlowMachine", "", ["flowmachine"]) == {"flowmachine": 1.0}
+
+
+def test_near_names_require_a_confirmed_target_and_do_not_hide_comparisons() -> None:
+    from agent.memory.store.identifiers import SymbolQuery
+
+    query = SymbolQuery.from_text("compare flowmachine and TaskQueue in this project")
+    other = "project FlowMachineV2"
+    assert query.compare([other, "project"])[1] == frozenset()
+    both = "FlowMachine and TaskQueue"
+    partial = "flowmachine or taskqueue_backup"
+    comparison = "TaskQueue uses FlowMachineV2"
+    coverage, variants = query.compare([other, partial, both, comparison, "project"])
+    assert coverage == {both: 1., comparison: .5}
+    assert variants == {other, partial}
+
+
+@pytest.mark.parametrize("name", ["CloudBasket", "delivery_zone"])
+async def test_repeated_product_mentions_cannot_replace_support_for_the_question(
+    store: MemoryStore, name: str,
+) -> None:
+    from agent.memory.store.ranking import AutoRecall
+
+    for topic in ("账户注销", "首次注册", "发票抬头", "售后服务"):
+        await _add(store, f"{name} 的{topic}说明。", .69)
+    right = await _add(store, "预约配送失败后，可以重新选择日期。", .70)
+    question = f"{name} 的预约配送失败后能重新选择日期吗？"
+    for vector in (None, _QUERY):
+        hits = await store.search_unified(question, vector, auto_recall=AutoRecall(focus=question))
+        assert hits[0].id == f"mem:{right}"
+        assert any(name in h.snippet for h in hits)
+
+
+async def test_lower_scoring_related_names_keep_their_independent_evidence(store: MemoryStore) -> None:
+    exact = await _add(store, "HarborLight 设备维护计划及实施要求", .97)
+    near = await _add(store, "HarborLightBackup 介绍运输日程", .70)
+    other = await _add(store, "CampusGarden 介绍运输日程", .70)
+    hits = await store.search_unified("HarborLight", _QUERY)
+    assert hits[0].id == f"mem:{exact}"
+    scores = {r.id: r.score for r in hits}
+    assert scores[f"mem:{near}"] == pytest.approx(scores[f"mem:{other}"], abs=1e-6)
+
+
+async def test_a_name_below_the_cutoff_cannot_lower_an_eligible_variant(store: MemoryStore) -> None:
+    exact = await _add(store, "WestStation 的设备需要检修。", .48)
+    near = await _add(store, "WestStationParking 检修排期已经发布。", .99)
+    question = "WestStation 的检修排期"
+    hits = await store.search_unified(question, _QUERY)
+    assert [r.id for r in hits] == [f"mem:{exact}", f"mem:{near}"]
+    threshold = hits[0].score + .01
+    filtered = await store.search_unified(question, _QUERY, min_score=threshold)
+    assert filtered[0].id == f"mem:{near}" and filtered[0].score >= threshold
+
+
+async def test_name_similarity_does_not_change_the_contribution_of_explicit_tags(store: MemoryStore) -> None:
+    tag = "topic:warehouse"
+    await _add(store, "ParcelDesk", .5)
+    near = await _add(store, "ParcelDeskBackup", .5, tag)
+    other = await _add(store, "另一份登记表", .5, tag)
+    results = await store.search_unified("ParcelDesk", query_tags=[tag])
+    tagged = {r.id: r for r in results if tag in r.tags}
+    assert tagged[f"mem:{near}"].score == pytest.approx(tagged[f"mem:{other}"].score)
+    assert all(r.signals and r.signals.winner == "tag" for r in tagged.values())
 
 
 async def test_symbol_does_not_override_stronger_semantics_or_unrelated_focus(store: MemoryStore) -> None:

@@ -43,15 +43,19 @@ def symbol_names(text: str) -> tuple[str, ...]:
     ))
 
 
+def _whole_symbols(text: str, names: frozenset[str]) -> Iterator[re.Match[str]]:
+    for match in _SYMBOL.finditer(text):
+        if match[0].casefold() in names:
+            yield match
+
+
 def symbol_matches(text: str, names: frozenset[str]) -> Iterator[re.Match[str]]:
     """只匹配完整名称，避免把前后缀相近的方法或配置项当成同一个对象。"""
     if not names:
         return
     folded = text.casefold()
     if any(name in folded for name in names):
-        for match in _SYMBOL.finditer(text):
-            if match[0].casefold() in names:
-                yield match
+        yield from _whole_symbols(text, names)
 
 
 class SymbolQuery(NamedTuple):
@@ -83,15 +87,35 @@ class SymbolQuery(NamedTuple):
             if self.is_symbol(hit[0])
         )
 
+    def compare(self, contents: Iterable[str]) -> tuple[dict[str, float], frozenset[str]]:
+        """区分完整命中和仅嵌在更长名称中的片段。只有本批原文确认过的名称才可用作对照。"""
+        if not self.candidates:
+            return {}, frozenset()
+        hits: dict[str, frozenset[str]] = {}
+        fragments: dict[str, set[str]] = {}
+        for body in dict.fromkeys(contents):
+            folded = body.casefold()
+            contained = {term for term in self.candidates if term in folded}
+            if not contained:
+                continue
+            whole = {hit[0] for hit in _whole_symbols(body, self.candidates)}
+            if found := frozenset(word.casefold() for word in whole if self.is_symbol(word)):
+                hits[body] = found
+            elif partial := contained.difference(word.casefold() for word in whole):
+                fragments[body] = partial
+        if not hits:
+            return {}, frozenset()
+        confirmed = set().union(*hits.values())
+        count = len(self.explicit | confirmed)
+        coverage = {body: len(found) / count for body, found in hits.items()}
+        variants = frozenset(body for body, terms in fragments.items() if not terms.isdisjoint(confirmed))
+        return coverage, variants
+
 
 def symbol_coverage(query: str, focus: str, contents: Iterable[str]) -> dict[str, float]:
     """只按明确或有原文佐证的名称计算覆盖率。"""
-    targets = SymbolQuery.from_text(query, focus)
-    if not targets.candidates:
-        return {}
-    hits = {body: found for body in contents if (found := targets.confirmed(body))}
-    names = targets.explicit.union(*hits.values())
-    return {body: len(found) / len(names) for body, found in hits.items()}
+    coverage, _ = SymbolQuery.from_text(query, focus).compare(contents)
+    return coverage
 
 
 def literal_tokens(text: str, *, wanted: frozenset[str] | None = None) -> Iterator[re.Match[str]]:

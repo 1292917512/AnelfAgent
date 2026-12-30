@@ -18,11 +18,12 @@ from ..memory_types import MemoryEntry, MemorySearchResult, RetrievalSignals
 from ..memory_utils import FileSignature
 from ._shared import decay_half_life_hours, file_temporal_decay, frequency_boost, temporal_weight, time_decay
 from .fts import LexicalQuery
-from .identifiers import LiteralMatch, conflicting_names, literal_matches, symbol_coverage
+from .identifiers import LiteralMatch, SymbolQuery, conflicting_names, literal_matches
 from .term_evidence import Support, verify_terms
 
 _TERM = re.compile(r"(?=([一-鿿]{2}))|([a-z0-9]{2,})")
 _NEIGHBOURS = 10
+_RELATED_LIMIT = .9
 _Revision = tuple[str, str, int | None, FileSignature | None]
 
 
@@ -110,6 +111,43 @@ class AutoRecall:
         return result
 
 
+def _related_scores(
+    query: str, candidates: list[tuple[float, float, str]], support: dict[str, Support],
+    literals: dict[str, LiteralMatch], peak: float, background: float | None,
+) -> dict[tuple[float, str], float]:
+    """配套材料只从同一条原文扩展。比较本批真实近邻，保留同文不同相似度的独立观测。"""
+    if background is None or background >= peak * _RELATED_LIMIT:
+        return {}
+    neighbours = [(v, body) for v, _, body in candidates
+                  if v > background and literals.get(body) is not LiteralMatch.CONFLICT]
+    companions = [(v, body) for v, body in neighbours if v / peak < _RELATED_LIMIT]
+    if not companions:
+        return {}
+    seed = next((body for v, body in neighbours if v == peak and body in support), "")
+    if not seed:
+        return {}
+    terms = frozenset(overlap_terms(seed[:700])).difference(overlap_terms(query))
+
+    def linked(body: str) -> bool:
+        return len(terms.intersection(overlap_terms(body[:700]))) >= 3
+
+    scores = {(v, body): min(_RELATED_LIMIT, v / peak * 1.05) for v, body in companions if linked(body)}
+    if not scores:
+        return {}
+    # 较近的原文仍须独立通过筛选。仅在正文和当前话题的支持都不弱时，避免关联加分颠倒语义次序。
+    evidence = [support[body] for _, body in scores if body in support]
+    strength = max((hit.strength for hit in evidence), default=0.)
+    foreground = max((hit.foreground for hit in evidence), default=0.)
+    floor = max(scores.values())
+    for v, body in neighbours:
+        if v == peak or v / peak < _RELATED_LIMIT:
+            continue
+        hit = support.get(body)
+        if hit and hit.strength >= strength and hit.foreground >= foreground and linked(body):
+            scores[v, body] = floor
+    return scores
+
+
 @dataclass(frozen=True, slots=True)
 class Relevance:
     """记忆与文件共享原文证据和向量邻域。检索路的分数只表示该路实际命中。"""
@@ -117,9 +155,11 @@ class Relevance:
     peak: float
     has_text: bool
     background: float | None
-    related: frozenset[str]
+    related: dict[tuple[float, str], float]
     literals: dict[str, LiteralMatch]
     symbols: dict[str, float]
+    symbol_variants: frozenset[str]
+    symbol_weight: float
     support: dict[str, Support]
     strongest: float
     focus_peak: float
@@ -134,29 +174,35 @@ class Relevance:
         focus = auto.focus if auto else query
         bodies = [body for _, _, body in candidates]
         literals = literal_matches(query, focus, bodies)
-        symbols = symbol_coverage(query, focus, bodies)
+        targets = lexical.targets if (focus or query) == (lexical.primary or query) else SymbolQuery.from_text(query, focus)
+        symbols, variants = targets.compare(bodies)
         if auto is not None:
             _mark_conflicts(query, focus, candidates, literals)
         similar = (LiteralMatch.ALTERNATIVE, LiteralMatch.CONFLICT)
         has_text = any(text for _, text, _ in candidates)
         support = verify_terms(lexical, bodies)
-        eligible = [s for body, s in support.items() if literals.get(body) not in similar]
-        strongest = max((s.strength for s in eligible), default=0.)
-        foreground = max((s.foreground for s in eligible), default=0.)
+        strongest = foreground = named = 0.
+        for body, hit in support.items():
+            if literals.get(body) in similar or body in variants:
+                continue
+            strongest = max(strongest, hit.strength)
+            foreground = max(foreground, hit.foreground)
+            if body in symbols:
+                named = max(named, hit.strength)
+        # 名称完全匹配的原文也最能回答问题时保留原权重。孤立名称按正文支持的相对强度折算。
+        symbol_weight = 2 * named / strongest if named and strongest else 2.
         # 只命中常见词或补充双字时，保留连续背景的权重。
         focus_weight = min(1., foreground / math.log1p(len(bodies))) if foreground else 0.
         # 同一条材料的副本不能填满背景样本，语义关联只允许从首条原文扩展一次。
         scores = sorted({v for v, _, _ in candidates if v > 0}, reverse=True)
         peak = scores[0] if scores else 0.
         background = scores[_NEIGHBOURS - 1] if len(scores) >= _NEIGHBOURS else None
-        related: frozenset[str] = frozenset()
-        if background is not None:
-            seed = next((body for v, _, body in candidates if v == peak and body in support
-                         and literals.get(body) is not LiteralMatch.CONFLICT), "")
-            if seed:
-                related = frozenset(overlap_terms(seed[:700])).difference(overlap_terms(query))
-        return cls(peak, has_text, background, related, literals, symbols, support, strongest,
-                   foreground, focus_weight)
+        related = _related_scores(query, candidates, support, literals, peak, background)
+        return cls(
+            peak=peak, has_text=has_text, background=background, related=related, literals=literals,
+            symbols=symbols, symbol_variants=variants, symbol_weight=symbol_weight, support=support,
+            strongest=strongest, focus_peak=foreground, focus_weight=focus_weight,
+        )
 
     @property
     def contrast(self) -> float:
@@ -192,7 +238,7 @@ class Relevance:
             lexical *= min(1., 2 * hit.coverage)
         exact = match is LiteralMatch.EXACT or content in self.symbols
         if self.symbols:
-            lexical = (lexical + 2 * self.symbols.get(content, 0.0)) / 3
+            lexical = (lexical + self.symbol_weight * self.symbols.get(content, 0.0)) / (1 + self.symbol_weight)
         if match is LiteralMatch.EXACT:
             lexical = (lexical + 1.) / 2
         if match in (LiteralMatch.CONFLICT, LiteralMatch.ALTERNATIVE):
@@ -203,11 +249,11 @@ class Relevance:
                 return None
             return 0.0, lexical
         semantic = vector / self.peak
-        if self.background is not None and self.background < vector and semantic < 0.9 and self.related:
-            if len(self.related.intersection(overlap_terms(content[:700]))) >= 3:
-                return min(0.9, semantic * 1.05), lexical
         if self.background is None:
             return semantic, lexical
+        linked = self.related.get((vector, content), 0.)
+        if linked and semantic < _RELATED_LIMIT:
+            return linked, lexical
         gap = self.peak - self.background
         if auto is not None and not exact and not (hit and hit.anchored) and vector < 0.75:
             # 两路有实测支持时放宽向量区分要求。单路词面薄弱时需要更突出的近邻。
@@ -223,7 +269,7 @@ class Relevance:
         # 原始相似度相近时保留小部分权重区别背景与最强近邻。
         if gap > 0:
             semantic *= .9 + .1 * max(0., (vector - self.background) / gap)
-        return semantic, lexical
+        return max(semantic, linked), lexical
 
 
 @dataclass(slots=True)
@@ -321,12 +367,15 @@ def rank_candidates(
     if not relevance.has_text:
         w_fts = 0.
     results = []
+    best_name: Candidate | None = None
+    variants: list[tuple[Candidate, float]] = []
     for c in candidates:
         signals = c.signals
         if vector_available and signals.vector_state == "unavailable" and not (filtered and isinstance(c.item, MemorySearchResult)):
             signals.vector_state = "outside"
         pending = signals.vector_state == "pending"
-        parts = relevance.parts(signals, c.body, None if filtered or c.tag else auto)
+        body = c.body
+        parts = relevance.parts(signals, body, None if filtered or c.tag else auto)
         if parts is None:
             continue
         vec_weight = 0. if pending else w_vec
@@ -356,6 +405,18 @@ def rank_candidates(
             continue
         if semantic and not signals.winner:
             signals.winner = max(pieces, key=pieces.__getitem__)
+        if w_fts and w_semantic and relevance.symbol_variants:
+            if body in relevance.symbols and (best_name is None or c.score > best_name.score):
+                best_name = c
+            elif body in relevance.symbol_variants and not c.tag:
+                variants.append((c, .5 * w_semantic * semantic * multiplier))
         results.append(c)
-    results.sort(key=lambda item: item.score, reverse=True)
+    if best_name is not None and best_name.score >= min_score and variants:
+        # 只有超过完整命中的近名才需要消歧，至多折减一半相关度。不改变标签、时效与重要性。
+        for item, discount in variants:
+            if item.score > best_name.score:
+                item.score = max(best_name.score, item.score - discount)
+        results.sort(key=lambda item: (item.score, item is best_name), reverse=True)
+    else:
+        results.sort(key=lambda item: item.score, reverse=True)
     return results
