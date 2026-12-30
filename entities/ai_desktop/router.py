@@ -21,13 +21,13 @@ def build_router() -> APIRouter:
     router.include_router(subscription_router())
 
     @router.get("/modules")
-    async def list_modules() -> dict:
+    def list_modules() -> dict:
         """全部组件的状态与配置描述（面板数据驱动渲染）。"""
         modules = [m.describe() for m in framework.all_modules()]
         return {"modules": modules, "count": len(modules)}
 
     @router.get("/preview")
-    async def preview_context() -> dict:
+    def preview_context() -> dict:
         """当前注入 AI 上下文的聚合文本预览。"""
         content = framework.render_context()
         return {"injecting": bool(content), "content": content}

@@ -49,6 +49,13 @@ def create_bootstrap() -> FlowMachine:
     """构建运行时初始化流程并返回 FlowMachine 实例。"""
     machine = FlowMachine()
 
+    @machine.node(skip_on_error=True, depends_on=[])
+    async def prepare_text_search():
+        """与存储和实体初始化重叠，避免首条来信在事件循环内加载词典。"""
+        from agent.memory.store.tokenizer import prepare_tokenizer
+
+        await asyncio.to_thread(prepare_tokenizer)
+
     @machine.node(skip_on_error=False, depends_on=[])
     async def init_storage():
         from agent.llm.scope_usage import ScopeUsageStats

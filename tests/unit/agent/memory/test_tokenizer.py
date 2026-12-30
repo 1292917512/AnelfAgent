@@ -32,6 +32,9 @@ with patch.object(sys, "pycache_prefix", sys.argv[1]):
         compile(source.read_bytes(), str(source), "exec")
 
 from agent.memory.store import tokenizer
+tokenizer.prepare_tokenizer()
+assert jieba.dt.initialized
+tokenizer.prepare_tokenizer()
 assert "新家" in tokenizer.tokenize_for_index("主人上周搬到了新家")
 assert "哪里" in tokenizer.tokenize_for_query("他搬到哪里了")
 print("tokenizer ready")

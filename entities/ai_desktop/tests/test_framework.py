@@ -57,6 +57,28 @@ class TestConfigEntries:
 
 
 class TestRenderContext:
+    @pytest.mark.asyncio
+    async def test_snapshot_renders_off_the_request_loop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import asyncio
+        import threading
+
+        from core.context_provider import ProviderMeta
+        from entities.ai_desktop.context import AiDesktopProvider
+
+        owner = threading.get_ident()
+
+        def render() -> str:
+            assert threading.get_ident() != owner
+            return "桌面时间"
+
+        monkeypatch.setattr(framework, "render_context", render)
+        provider = AiDesktopProvider()
+        execution = ProviderMeta(name="desktop", instance=provider).execution
+        snapshot = await execution.call(
+            provider.provide, "test", ("test",), asyncio.get_running_loop().time() + 2, defer_repeated=True,
+        )
+        assert snapshot.content == "桌面时间"
+
     def test_enabled_module_rendered(self) -> None:
         content = framework.render_context()
         assert content.startswith("[桌面环境]")

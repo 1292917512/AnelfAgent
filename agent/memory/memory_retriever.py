@@ -418,7 +418,9 @@ class MemoryRetriever:
 
         profiles = await asyncio.gather(*(read(*identity) for identity in sorted(identities)))
         unique = {(p["scope_type"], p["scope_id"]): p["personality"] for p in profiles if p.get("personality")}
-        query = PassageQuery.from_text(focus)
+        if not unique:
+            return []
+        query = await asyncio.to_thread(PassageQuery.from_text, focus)
         messages: list[Dict] = []
         for (kind, scope_id), content in sorted(unique.items(), key=lambda item: (-query.score(item[1]), item[0])):
             label = tag_label("uid" if kind == "user" else "group_id", scope_id)

@@ -304,6 +304,15 @@ async def test_retention_uses_registered_config_and_environment_without_changing
     assert await profiles.operations.timeline() == []
     assert (await profiles.read("user", "qq:1"))["personality"] == "当前事实"
 
+async def test_empty_profile_lookup_does_not_prepare_a_passage_query(store, monkeypatch):
+    from agent.memory.memory_retriever import MemoryRetriever
+    from agent.memory.passages import PassageQuery
+
+    retriever = MemoryRetriever(store, None, profile_reader=AsyncMock(return_value={"personality": ""}))
+    monkeypatch.setattr(PassageQuery, "from_text", lambda _: pytest.fail("没有画像时不需要分词"))
+    assert await retriever._load_entity_profiles(["user_qq:1"], "第一次问候") == []
+
+
 async def test_recall_uses_primary_profile_kind_across_sessions_even_with_stale_mirror(profiles, store):
     from agent.memory.memory_retriever import MemoryRetriever
 

@@ -96,6 +96,12 @@ def available() -> bool:
     return _load_jieba() is not None
 
 
+def prepare_tokenizer() -> None:
+    """提前装入索引与选段共用的词典。独立使用存储时仍可按需加载。"""
+    if (mod := _load_jieba()) is not None:
+        mod.initialize()
+
+
 def _bigram_tokens(text: str) -> List[str]:
     """bigram 降级切分：中文 bigram（跳步=2）+ 英文原词。"""
     tokens: List[str] = []

@@ -1,8 +1,12 @@
 """AI 桌面上下文提供者 — 把启用组件的实时信息注入 PFC volatile 层。
 
 单一 provider 聚合全部桌面组件：后台循环按各组件自身间隔调度 refresh
-（轮询型组件的网络 I/O 在此完成），provide() 只经 framework.render_context
-读取缓存快照拼装注入块（零 I/O，满足 provider 1s 超时约束）。
+（轮询型组件的网络 I/O 在此完成），同步渲染由提供者框架放在工作线程，
+避免首次加载日历和时区数据阻塞其他来源的采集。
+
+模型可见：启用的桌面组件快照，按原有顺序呈现。
+Token 影响：沿用组件与提供者预算，不增加额外提示。
+缓存影响：只进入动态层，不修改稳定前缀。
 """
 
 from __future__ import annotations
@@ -42,7 +46,7 @@ class AiDesktopProvider:
             await asyncio.sleep(_SCHED_TICK_SECONDS)
             await framework.refresh_due()
 
-    async def provide(self, scope: str) -> Optional[ProviderSnapshot]:
+    def provide(self, scope: str) -> Optional[ProviderSnapshot]:
         content = framework.render_context()
         media = framework.render_media()
         if not content and not media:
