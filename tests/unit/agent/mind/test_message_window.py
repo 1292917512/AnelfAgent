@@ -543,6 +543,7 @@ async def test_new_direct_input_reconsiders_only_unsent_work(
         assert len(receipts) == 2
         assert ("INPUT_REVISED" in receipts[0]) == (arrival != "sent")
         assert "INPUT_REVISED" in receipts[1]
+        assert json.loads(receipts[1])["outcome"] == "deferred" and "error" not in json.loads(receipts[1])
         assert mind.delivered_scopes == [first.entity_scope]
         assert not mind.pfc.has_pending_tasks()
         mind.channel_manager.reply.assert_not_called()

@@ -9,7 +9,7 @@ import { ActivityEntryView } from "./ActivityEntryView";
 import { ActivitySourceLabel, TaggedText } from "./ActivityReferences";
 import { SkillEvidence } from "@/components/common/SkillEvidence";
 import { activityRows } from "./activity-stream";
-import { ActivityRunOutcome, ActivityRunStatus } from "./ActivityRunStatus";
+import { ActivityRunOutcome, ActivityRunStatus, useToolSummary } from "./ActivityRunStatus";
 import { ExecutionLimitNotice } from "@/components/activity/ExecutionLimitNotice";
 
 export const ActivityRunCard = memo(function ActivityRunCard({ run, parent, open, current = false, onToggle, onReveal }: { run: ActivityRun; parent?: ActivityRun; current?: boolean; open: boolean; onToggle: (id: string, open: boolean) => void; onReveal: (id: string) => void }) {
@@ -17,9 +17,9 @@ export const ActivityRunCard = memo(function ActivityRunCard({ run, parent, open
   const running = run.status === "running";
   const now = useNow(running);
   const title = run.label || t(`activity.kinds.${run.kind}`, { defaultValue: t("activity.background") });
-  const tools = run.entries.filter((entry) => entry.kind === "tool");
+  const { label, issues } = useToolSummary(run);
   const rows = useMemo(() => open ? activityRows(run.entries) : [], [run.entries, open]);
-  const hasError = run.status === "failed" || tools.some((entry) => entry.status === "error");
+  const hasError = run.status === "failed" || issues;
   return <article id={`activity-${run.id}`} className={cn("activity-run", running && "is-running", current && "is-current", run.kind === "delegation" && "is-delegation")} data-activity-run={run.id} data-expanded={open}>
     <div className="activity-run-meta"><span>{t(`activity.kinds.${run.kind}`, { defaultValue: run.kind })}</span><ActivitySourceLabel source={run.source} /><time dateTime={new Date(run.started_at * 1000).toISOString()}>{formatRelativeTimestamp(run.started_at)}</time></div>
     <button className="activity-run-heading" aria-expanded={open} onClick={() => onToggle(run.id, !open)}>
@@ -38,7 +38,7 @@ export const ActivityRunCard = memo(function ActivityRunCard({ run, parent, open
       {rows.map(({ entry, thoughts }) => <div key={`${entry.id}:${current}`} data-activity-entry={current ? entry.id : undefined}><ActivityEntryView entry={entry} thoughts={thoughts} current={current} live={running && entry.id === run.entries[run.entries.length - 1]?.id} onReveal={onReveal} /></div>)}
       {running && <p className="activity-waiting"><span className="activity-live-dot" />{t(run.entries.some((entry) => entry.kind === "context" && entry.status === "running") ? "activity.contextPreparing" : run.entries.some((entry) => entry.kind === "tool" && entry.status === "running") ? "activity.executing" : "activity.thinking")}</p>}
       {!running && <ActivityRunOutcome run={run} />}
-    </div> : <><p className="activity-run-summary">{t("activity.operationCount", { count: tools.length })}{hasError && ` · ${t("activity.needsAttention")}`}</p>
+    </div> : <><p className="activity-run-summary">{label}{hasError && ` · ${t("activity.needsAttention")}`}</p>
       {run.status === "budget_exhausted" && run.limit && <ExecutionLimitNotice limit={run.limit} />}</>}
   </article>;
 });

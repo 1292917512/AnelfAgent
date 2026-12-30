@@ -1363,7 +1363,7 @@ class TestSkillReviewerContract:
 
     评审已迁移：不再自订阅 EVENT_AFTER_REPLY，而是经钩子面注册
     ``skill_review`` 钩子（event=after_reply, context=transcript），
-    继承本轮完整上下文执行评审。
+    继承本轮快照，在评审内按需查阅完整证据。
     """
 
     @pytest.fixture(autouse=True)
@@ -1441,6 +1441,65 @@ class TestSkillReviewerContract:
         finally:
             reviewer.stop()
             assert HookRegistry.get(_HOOK_NAME) is None
+
+    async def test_long_review_keeps_decisive_evidence_and_expires_on_exit(self, store: SkillStore) -> None:
+        from contextvars import copy_context
+
+        from agent.hooks_llm import HookContext
+        from agent.skills.background_review import SkillReviewer
+        from agent.skills.review_evidence import prepare_review
+        from agent.skills.tools import read_review_evidence
+        from core.activity import activity_owner
+
+        stable = {"role": "system", "content": "只记已核实的操作", "_layer": "stable"}
+        messages = [
+            stable, {"role": "user", "content": "校对文档"},
+            {"role": "assistant", "tool_calls": [{"id": "x", "function": {"name": "route"}}],
+             "_source": {"origin": "tool_dispatch", "resolved": {
+                 "x": {"name": "check", "arguments": '{"password":"secret-value"}'},
+             }}},
+            {"role": "tool", "tool_call_id": "x", "content": '{"error":"格式错误"}'},
+            {"role": "user", "content": "更正，必须保留缩进", "_source": {"origin": "steer"}},
+            {"role": "assistant", "tool_calls": [{"id": "x", "function": {"name": "verify"}}]},
+            {"role": "tool", "tool_call_id": "x", "content": [
+                {"type": "text", "text": "核验" + "文" * 18000 + "完成"},
+                {"type": "image_url", "image_url": {"url": "private-media"}},
+            ]},
+            {"role": "assistant", "tool_calls": [{"id": "y", "function": {"name": "sensitive"}}]},
+            {"role": "tool", "tool_call_id": "y", "_sensitive_result": True, "content": "private-result"},
+        ]
+        assert prepare_review(messages, 0)[0] is messages
+        short = [{**stable, "content": "规则" * 10000}, *messages[1:4]]
+        assert prepare_review(short, 16000)[0] is short
+        inherited = []
+
+        async def reflect(sent, **kwargs):
+            assert sent[0] is stable and len(sent) == 3
+            assert kwargs["tool_tags"] == ["skills"] and "read_review_evidence" in sent[-1]["content"]
+            body = sent[1]["content"]
+            assert len(body) < 16000
+            assert body.index("check [error]") < body.index("必须保留缩进") < body.index("verify [ok]")
+            assert "完成" in body and "格式错误" in body
+            assert not any(raw in body for raw in ("secret-value", "private-media", "private-result"))
+            assert "secret-value" not in read_review_evidence(2) and "private-result" not in read_review_evidence(5)
+            first = json.loads(await asyncio.to_thread(read_review_evidence, 4))
+            assert first["next_offset"] == 6000 and first["content"].startswith("核验")
+            last = json.loads(read_review_evidence(4, 18000))
+            assert last["next_offset"] is None and last["content"].endswith("完成")
+            assert "error" in json.loads(read_review_evidence(0))
+            assert "error" in json.loads(read_review_evidence(4, 99999))
+            with activity_owner(kind="task", label="其他任务"):
+                assert "error" in json.loads(read_review_evidence(4))
+            inherited.append(copy_context())
+            raise asyncio.CancelledError
+
+        reviewer = SkillReviewer(SimpleNamespace(reflect=reflect), store)
+        ctx = HookContext(name="skill_review", event="after_reply", scope="local", payload={},
+                          messages=messages, tool_tags=("skills",))
+        with activity_owner(kind="hook", label="技能评审"), pytest.raises(asyncio.CancelledError):
+            await reviewer._run(ctx)
+        assert "error" in json.loads(inherited[0].run(read_review_evidence, 4))
+        assert "error" in json.loads(read_review_evidence(4))
 
     async def test_when_gate_requires_transcript_messages(self, store: SkillStore, monkeypatch) -> None:
         from agent.hooks_llm import HookRegistry

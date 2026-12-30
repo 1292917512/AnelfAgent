@@ -43,6 +43,7 @@ from agent.delegation.sub_agent import (
 )
 from agent.llm.scope_usage import bind_usage_scope, reset_usage_scope
 from agent.mind.background.tasks import BackgroundTaskRegistry
+from core.activity import tool_step_status
 from core.event_bus import (
     EVENT_DELEGATION_PROGRESS,
     EVENT_DELEGATION_RESOLVED,
@@ -204,11 +205,12 @@ class DelegationManager:
 
         async def _on_tool_end(payload: Dict[str, Any]) -> None:
             tool = str(payload.get("tool_name", ""))
-            success = bool(payload.get("success"))
-            cancelled = bool(payload.get("cancelled"))
+            step = tool_step_status(payload)
             self._update_progress("tool_end", payload)
-            await self._emit_progress("tool_end", tool=tool, success=success, cancelled=cancelled)
-            self._journal_progress(f"工具 {tool} {'已取消' if cancelled else '完成' if success else '失败'}")
+            await self._emit_progress("tool_end", tool=tool, success=payload.get("success"),
+                                      cancelled=step == "interrupted", outcome=payload.get("outcome"))
+            label = {"interrupted": "已取消", "deferred": "暂缓", "completed": "完成", "failed": "失败"}[step]
+            self._journal_progress(f"工具 {tool} {label}")
 
         async def _on_llm_end(payload: Dict[str, Any]) -> None:
             self._record_usage(payload)

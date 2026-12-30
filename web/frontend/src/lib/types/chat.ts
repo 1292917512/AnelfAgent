@@ -50,6 +50,7 @@ export interface ToolSummaryEntry {
 /** 工具执行摘要的结构化数据（后端历史清洗随 kind=tool_summary 消息附带） */
 export interface ToolSummaryData {
   count: number;
+  deferred_count?: number;
   entries: ToolSummaryEntry[];
 }
 

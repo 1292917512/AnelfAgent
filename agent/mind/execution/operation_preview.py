@@ -1,6 +1,6 @@
 """将工具调用与回执配对，供工作记录、技能评审和中断恢复共用。
 
-模型可见：结果预览区分已受理、结果未知、未满足完成条件和失败，保留可核对的任务编号。
+模型可见：结果预览区分暂缓未执行、已受理、结果未知、未满足完成条件和失败，保留可核对的任务编号。
 Token 影响：单条参数和结果各约 200 字符，省略重复正文。
 缓存影响：仅进入会话历史和恢复记录，不触碰稳定前缀。
 """
@@ -73,6 +73,11 @@ def _task_handles(payload: dict[str, Any]) -> str:
 
 
 def _preview(tool: str, result: str, payload: dict[str, Any], status: ToolResultStatus) -> str:
+    if status == "deferred":
+        reason = payload.get("hint") or payload.get("error") or "请结合当前进度重新决定"
+        if tool == "wait_background_tasks" and payload.get("task_id"):
+            return f"暂缓等待任务 {payload['task_id']}（{reason}）"
+        return f"暂缓未执行（{reason}）"
     error = extract_error_text(payload)
     detail = f"：{error_brief(error, 160)}" if error else ""
     if is_delivery_tool(tool):
@@ -158,6 +163,7 @@ def build_execution_report(
             else:
                 facts.append({"name": name, "success": None, "status": status})
     if entries:
-        return ExecutionReport(format_execution_summary(entries), facts)
+        deferred = sum(item.get("status") == "deferred" for item in facts)
+        return ExecutionReport(format_execution_summary(entries, deferred=deferred), facts)
     steps = "[执行步骤]\n" + "\n".join(execution_steps[-20:]) if execution_steps else ""
     return ExecutionReport(steps, [])

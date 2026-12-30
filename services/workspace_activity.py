@@ -22,6 +22,7 @@ from core.activity import (
     current_activity_id,
     model_step_status,
     tool_step_id,
+    tool_step_status,
 )
 from core.event_bus import (
     EVENT_DELEGATION_RESOLVED,
@@ -467,7 +468,8 @@ class WorkspaceActivityService:
         if run is None or (entry := self._tool_entry(run, payload)) is None:
             return
         result = sanitize_text(str(payload.get("result") or payload.get("result_preview") or payload.get("error") or ""))
-        status = "interrupted" if payload.get("cancelled") else "done" if payload.get("success") else "error"
+        step = tool_step_status(payload)
+        status = {"completed": "done", "failed": "error"}.get(step, step)
         outcome = payload.get("outcome")
         if status != "interrupted" and (outcome in ("unknown", "deferred") or
                                         (status == "done" and outcome in ("accepted", "incomplete"))):

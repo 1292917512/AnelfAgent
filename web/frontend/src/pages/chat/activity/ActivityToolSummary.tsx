@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 import { GraduationCap, Search, Wrench } from "lucide-react";
 import type { ActivityEntry } from "@/lib/types/activity";
 import { SkillMCPBadge } from "@/components/skills/SkillMCPStatus";
-import { activityRecord, skillMcpStates } from "@/lib/activity-data";
+import { activityRecord, isToolIssue, skillMcpStates } from "@/lib/activity-data";
 import { MemoryTags, TaggedText } from "./ActivityReferences";
 
 /** 在折叠工具行直接呈现检索意图及操作对象，完整回执仍在详情中。 */
@@ -36,7 +36,7 @@ export function ActivityToolSummary({ entry }: { entry: Extract<ActivityEntry, {
   if (!text.trim() && !outcome && !detail) return null;
   return <div className="activity-tool-summary">
     {(text || outcome) && <div className="activity-summary-line"><Icon size={13} /><span>{label}</span><p><TaggedText content={text.trim().slice(0, 180)} /></p>{outcome && <b>{outcome}</b>}</div>}
-    {detail && <p className={entry.status === "error" ? "text-warn" : undefined}><TaggedText content={detail.trim().slice(0, 180)} /></p>}
+    {detail && <p className={isToolIssue(entry) ? "text-warn" : undefined}><TaggedText content={detail.trim().slice(0, 180)} /></p>}
     <SkillMCPBadge states={skillMcpStates(result.mcp_status)} skill={typeof args.name === "string" ? args.name : undefined} />
     {tagGroups.map((group) => <div className="activity-summary-line" key={group.key}><span>{t(group.key === "tags" ? "node.tags" : "node.filterTags")}</span><MemoryTags tags={group.tags.slice(0, 3)} />{group.tags.length > 3 && <span>+{group.tags.length - 3}</span>}</div>)}
   </div>;

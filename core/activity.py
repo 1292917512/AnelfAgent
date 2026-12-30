@@ -34,6 +34,15 @@ def tool_step_id(payload: dict[str, Any], generation: int = 0) -> str:
     return f'tool:{payload.get("iteration", generation)}:{payload.get("tool_id", "")}'
 
 
+def tool_step_status(payload: Mapping[str, Any]) -> Literal["interrupted", "deferred", "failed", "completed"]:
+    """工具结束事件中，取消优先，未派发的暂缓没有执行成败。"""
+    if payload.get("cancelled"):
+        return "interrupted"
+    if payload.get("outcome") == "deferred":
+        return "deferred"
+    return "completed" if payload.get("success") else "failed"
+
+
 def model_step_status(payload: Mapping[str, Any]) -> Literal["cancelled", "failed", "completed"]:
     """模型取消和失败可能没有异常文本，终态以显式结果为准。"""
     if payload.get("cancelled"):

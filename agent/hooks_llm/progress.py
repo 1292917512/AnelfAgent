@@ -83,7 +83,7 @@ class HookProgress:
                 self._registry.record_evidence(self.run.task_id, "tool_end", tool_id=payload.get("tool_id"),
                                                activity_id=current_activity_id.get(), iteration=payload.get("iteration"),
                                                tool=payload.get("tool_name"), result=payload.get("result"),
-                                               error=payload.get("error"), success=payload.get("success"),
+                                               error=payload.get("error"), success=payload.get("success"), outcome=payload.get("outcome"),
                                                cancelled=bool(payload.get("cancelled")),
                                                duration_ms=payload.get("duration_ms"),
                                                truncated=payload.get("result_truncated", False))

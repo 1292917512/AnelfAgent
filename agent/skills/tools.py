@@ -5,7 +5,7 @@
 "需要决策"的诊断报告，AI 阅读事实后带 decision 回执重呼即完成写入，
 或改走合并/放弃路径——把判断留给 AI，把事实算清楚留给系统。
 
-模型在成功回执中看到正文长度建议，建议本身不要求重复提交；冲突仍需 decision 确认。
+模型在成功回执中看到正文长度建议，冲突仍需 decision 确认。技能评审能按编号读取当前摘录原文。
 减少重复传递技能正文的 token，不引入动态前缀；工具说明变更后既有工具缓存需重新建立。
 
 SkillStore / SkillMatcher 引用经 ``skill_tools_port`` 晚绑定端口分发
@@ -18,6 +18,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from agent.skills import sources as skill_sources
 from agent.skills.execution import skill_result
+from agent.skills.review_evidence import review_page
 from agent.skills.skill_matcher import SkillMatcher
 from agent.skills.skill_store import SkillState, SkillStore
 from core.entity import EntityRegistry
@@ -91,6 +92,26 @@ async def _advisory_or_none(
     except Exception as exc:
         log(f"技能写入诊断失败（降级直通）: {exc}", "DEBUG", tag="技能")
         return None
+
+
+@deferred_tool(group="skills", source="mind.skills", concurrency_safe=True,
+               description="仅技能评审期间按证据序号查看冻结的脱敏文字、参数和回执。")
+def read_review_evidence(number: int, offset: int = 0) -> str:
+    """查阅本次技能评审的原始文字证据。
+
+    Args:
+        number: 评审摘录中的证据序号，从 1 开始
+        offset: 字符偏移量，续读传上次的 next_offset
+    """
+    try:
+        page = review_page(number, offset)
+        if page is None:
+            return tool_error("当前没有可查阅的评审摘录", cause=ErrorCause.STATE, retryable=False)
+        return json.dumps(page, ensure_ascii=False)
+    except ValueError as exc:
+        return tool_error(str(exc), cause=ErrorCause.PARAM, retryable=False)
+    except Exception as exc:
+        return error_from_exception(exc, action="读取评审证据")
 
 
 @deferred_tool(

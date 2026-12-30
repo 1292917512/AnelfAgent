@@ -81,7 +81,7 @@ class DelegationProgress:
             self.phase = "tool" if self._tools else "processing"
             self.operation = ", ".join(self._tools.values())[:200]
             if self.registry is not None:
-                keys = ("tool_id", "iteration", "tool_name", "arguments", "result", "error", "success",
+                keys = ("tool_id", "iteration", "tool_name", "arguments", "result", "error", "success", "outcome",
                         "cancelled", "duration_ms", "arguments_truncated", "result_truncated")
                 self.registry.record_evidence(self.task_id, kind, **{key: payload[key] for key in keys if key in payload})
         elif kind == "llm_end":

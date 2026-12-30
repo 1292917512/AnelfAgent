@@ -853,6 +853,7 @@ async def test_structured_tool_failure_is_rendered_as_failure(activity, monkeypa
 @pytest.mark.parametrize(("name", "payload", "status", "outcome"), [
     ("send_message", {"ok": True}, "error", "unknown"),
     ("send_message", {"outcome": "unknown", "error": "connection lost"}, "error", "unknown"),
+    ("memorize", {"outcome": "deferred", "code": "INPUT_REVISED"}, "deferred", "deferred"),
     ("wait_background_tasks", {"ok": True, "reason": "timeout", "done": False}, "done", "incomplete"),
     ("wait_background_tasks", {"ok": True, "reason": "completed", "task_success": False}, "error", None),
     ("wait_background_tasks", {"ok": True, "reason": "completed", "task_success": True, "completion_ready": True}, "done", None),

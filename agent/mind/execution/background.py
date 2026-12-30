@@ -43,7 +43,7 @@ def deferred_wait(
     else:
         reason = "本轮决策期间有新消息到达"
     return json.dumps({
-        "ok": True, "done": False, "reason": "interrupted", "code": "WAIT_DEFERRED",
+        "outcome": "deferred", "done": False, "reason": "interrupted", "code": "WAIT_DEFERRED",
         "task_id": task_id if isinstance(task_id, str) else None,
         "task_success": None, "completion_ready": False,
         "hint": f"{reason}，本次未进入等待，后台任务未取消。核对回执和来信后可再次等待。",

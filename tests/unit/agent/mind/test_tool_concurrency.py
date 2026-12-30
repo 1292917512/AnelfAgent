@@ -98,8 +98,8 @@ async def test_tool_observation_preserves_result_and_hook_order(monkeypatch, out
     mind = SimpleNamespace(set_phase=lambda phase: None, memory_store=memory)
     actual = await tl.execute_one_tool(mind, _tc("inspect"), 2)
 
-    assert records[:5] == [tl.EVENT_TOOL_EXECUTED, tl.EVENT_THINKING_TOOL_START,
-                           "permission", "execute", tl.EVENT_THINKING_TOOL_END]
+    assert records[:5] == [tl.EVENT_THINKING_TOOL_START, "permission", "execute",
+                           tl.EVENT_TOOL_EXECUTED, tl.EVENT_THINKING_TOOL_END]
     ending = events[-1][1]
     assert ending["result"] == actual
     assert ending["success"] is (outcome == "success")

@@ -147,6 +147,13 @@ _CURATOR_CONFIGS = {
             "min": 0,
             "max": 100,
         },
+        "skills_review_context_chars": {
+            "description": "技能评审的对话证据字符预算。长对话先看有编号的摘录，可按需查回原始文字。0 为继承完整快照",
+            "default": 16000,
+            "min": 0,
+            "advanced": True,
+            "unit": "字符",
+        },
         "skills_stale_after_days": {
             "description": "技能无真实活动降级为 stale 的天数（检索注入不算活动）",
             "default": 30,

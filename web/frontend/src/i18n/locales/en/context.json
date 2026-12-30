@@ -227,6 +227,7 @@
       "error": "Error",
       "cancelled": "Cancelled",
       "interrupted": "Interrupted",
+      "deferred": "Deferred before execution",
       "sent": "Sent",
       "pending": "Pending",
       "skipped": "Skipped",

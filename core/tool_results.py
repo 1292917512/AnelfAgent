@@ -91,12 +91,12 @@ def parse_tool_result_json(text: str) -> Optional[Any]:
         return None
 
 
-ToolResultStatus = Literal["ok", "error", "accepted", "unknown", "incomplete"]
+ToolResultStatus = Literal["ok", "error", "accepted", "unknown", "incomplete", "deferred"]
 
 
 def pending_task_ids(payload: Any) -> tuple[str, ...] | None:
     """识别异步受理回执。空元组表示工具尚未提供可核验的任务句柄。"""
-    if not isinstance(payload, dict) or payload.get("outcome") in ("unknown", "incomplete"):
+    if not isinstance(payload, dict) or payload.get("outcome") in ("unknown", "incomplete", "deferred"):
         return None
     # 外部平台回执由相应通道跟踪，不能把消息编号当成本地任务编号。
     if _tracked_submission(payload):
@@ -124,6 +124,8 @@ def tool_result_status(payload: Any) -> ToolResultStatus:
         return "unknown"
     if payload.get("outcome") == "incomplete":
         return "incomplete"
+    if payload.get("outcome") == "deferred":
+        return "deferred"
     if _tracked_submission(payload):
         return "accepted"
     pending = pending_task_ids(payload)

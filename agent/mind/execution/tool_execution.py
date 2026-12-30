@@ -1,6 +1,6 @@
 """工具批次预检、并发执行、中断与结果落账。
 
-模型看到：按调用顺序产生的工具结果，前序失败或投递未确认时立即返回回执，后续等待可在核对后单独发起。
+模型看到：按调用顺序产生的工具结果，暂缓时明确提示尚未执行，保留已确认的操作供重新决策。
 Token 影响：流式顺序约束不新增消息，被拦截的调用增加一条有界回执。
 缓存影响：按最终回执登记点名的方法，保留已有工具顺序和稳定前缀。
 """
@@ -347,23 +347,21 @@ async def execute_tool_calls(
             blocked_results[tc.id] = blocked
 
     early_prefix = early
-    deferred_inputs: set[str] = set()
     partitions = _partition_tool_calls(tool_calls)
     writes = {tc.id for parallel, batch in partitions if not parallel for tc in batch if tc.name != END_REPLY_TOOL_NAME}
     tracked_writes = writes if journal is not None else set()
     dispatch_rows: dict[str, int] = {}
     unconfirmed: set[str] = set()
 
-    def revision_notice(tc: ToolCall) -> str:
-        deferred_inputs.add(tc.id)
-        return tool_error(
-            "本轮有新来信或原话变更，本次操作未执行。请结合新原话和已有回执再决定。",
-            cause=ErrorCause.STATE, code="INPUT_REVISED", retryable=False,
-        )
+    def revision_notice() -> str:
+        return json.dumps({
+            "outcome": "deferred", "code": "INPUT_REVISED",
+            "hint": "本轮有新来信或原话变更，本次操作未执行。请结合新原话和已有回执再决定。",
+        }, ensure_ascii=False)
 
     async def before_dispatch(tc: ToolCall) -> str | None:
         if input_revised is not None and await input_revised():
-            return revision_notice(tc)
+            return revision_notice()
 
         async def persist() -> None:
             assert journal is not None
@@ -378,7 +376,7 @@ async def execute_tool_calls(
                 return denied
         if tc.id in tracked_writes or dispatch_guard is not None:
             if input_revised is not None and await input_revised():
-                return revision_notice(tc)
+                return revision_notice()
         if notice := wait_notice(tc):
             return notice
         started.add(tc.id)
@@ -410,7 +408,7 @@ async def execute_tool_calls(
             if early_output is not _EARLY_MISS:
                 return early_output
         if reconsider_batch:
-            blocked_results[tc.id] = revision_notice(tc)
+            blocked_results[tc.id] = revision_notice()
             return blocked_results[tc.id]
         if (dispatch_guard is not None or tc.id in tracked_writes or (input_revised is not None and tc.id in writes)
                 or (tc.name == "wait_background_tasks" and message_revision is not None)):
@@ -463,7 +461,7 @@ async def execute_tool_calls(
         payload = parse_tool_result_json(output_str)
         receipt = operation_receipt(tc.name, payload)
         outcome, result_error = receipt
-        reconsider = tc.id in deferred_inputs
+        deferred = outcome == "deferred"
         succeeded = (outcome in {"ok", "accepted"} and tc.id not in blocked_results and tc.id not in cancelled_calls
                      and not was_exception and not result_error)
         sensitive_result = tc.name in sensitive_results and succeeded
@@ -472,7 +470,7 @@ async def execute_tool_calls(
         try:
             final_output = pipeline.process(
                 tc.name, tc.arguments or "", output_str, message=message,
-                skip_guardrail=tc.id in blocked_results or reconsider,
+                skip_guardrail=tc.id in blocked_results or deferred,
                 sensitive_result=sensitive_result,
             )
         except Exception as e:
@@ -484,12 +482,10 @@ async def execute_tool_calls(
         if sensitive_result and not process_failed:
             batch_msgs[-1]["_sensitive_result"] = True
         if tc.id in blocked_results or process_failed:
-            deferred = reconsider or (not process_failed and tc.name == "wait_background_tasks"
-                        and isinstance(payload, dict) and payload.get("code") == "WAIT_DEFERRED")
             await event_bus.emit(EVENT_THINKING_TOOL_END, {
                 "tool_id": tc.id, "tool_name": tc.name, "arguments": tc.arguments or "", "iteration": iteration,
-                "result": final_output, "success": False, "duration_ms": 0,
-                "outcome": "deferred" if deferred else "error",
+                "result": final_output, "success": None if deferred and not process_failed else False, "duration_ms": 0,
+                "outcome": "deferred" if deferred and not process_failed else "error",
             })
         # 多模态工具结果：候选图片注入上下文，让视觉模型直接看到
         try:
@@ -504,7 +500,7 @@ async def execute_tool_calls(
             final_output += "\n" + error_from_exception(exc, action=f"工具 {tc.name} 图片加载")
             batch_msgs[-1]["content"] = final_output
             log(f"多模态工具结果展开失败: {exc}", "ERROR", tag="思维")
-        if tc.name in require_effect and (not succeeded or process_failed or not isinstance(payload, dict)
+        if not deferred and tc.name in require_effect and (not succeeded or process_failed or not isinstance(payload, dict)
                                           or payload.get("effect") != "confirmed"):
             unconfirmed.add(tc.name)
         if operations is not None:
@@ -516,9 +512,9 @@ async def execute_tool_calls(
         else:
             successful_calls.append(tc)
         if journal is not None:
-            if tc.id in blocked_results and not reconsider:
+            if tc.id in blocked_results and not deferred:
                 status = "blocked"
-            elif reconsider or (tc.id in tracked_writes and tc.id not in started):
+            elif deferred or (tc.id in tracked_writes and tc.id not in started):
                 status = "not_started"
             elif tc.id in cancelled_calls or process_failed:
                 status = "unknown"
@@ -657,14 +653,12 @@ async def execute_one_tool(
                 "scope": tool_scope, "tool_name": tc.name, "tool_id": tc.id, "iteration": iteration}
     entity = EntityRegistry.get(tc.name)
     sensitive_result = entity is not None and entity.meta.get("sensitive_result") is True
-    await event_bus.emit(EVENT_TOOL_EXECUTED, {"tool": tc.name, "iteration": iteration})
     await event_bus.emit(EVENT_THINKING_TOOL_START, {
         **identity,
         "arguments_preview": tc.arguments[:300] if tc.arguments else "",
         "arguments": (tc.arguments or "")[:ACTIVITY_TEXT_LIMIT],
         "arguments_truncated": len(tc.arguments or "") > ACTIVITY_TEXT_LIMIT,
     })
-    log(f"执行工具: {tc.name}", tag="思维")
 
     observation = ExecutionObservation()
     result = ""
@@ -683,6 +677,7 @@ async def execute_one_tool(
                     denied = tool_error("派发记录无法保存，工具未执行", cause=ErrorCause.STATE, retryable=True)
             if denied is None:
                 dispatched = True
+                log(f"执行工具: {tc.name}", tag="思维")
                 client = getattr(getattr(mind, "models", None), "llm", None)
                 with tool_image_target(getattr(client, "config", None)):
                     result = await EntityRegistry.execute_tool_call(tc)
@@ -701,13 +696,15 @@ async def execute_one_tool(
             "result_preview": observed_result[:300], "result": observed_result[:ACTIVITY_TEXT_LIMIT],
             "result_truncated": len(result or "") > ACTIVITY_TEXT_LIMIT,
             "error": result_error, "outcome": outcome,
-            "success": not result_error and outcome not in {"error", "unknown"},
+            "success": None if outcome == "deferred" else not result_error and outcome not in {"error", "unknown"},
         })
         if observation.cancelled:
             details.update(cancelled=True, error=("工具调用已取消，执行结果未确认" if dispatched
                                                   else "工具派发前已取消，工具未执行"))
             if isinstance(error, ToolCancelled):
                 details.update(error=extract_error_text(observed_result), result=observed_result[:ACTIVITY_TEXT_LIMIT])
+        if dispatched:
+            await event_bus.emit(EVENT_TOOL_EXECUTED, {"tool": tc.name, "iteration": iteration})
         await event_bus.emit(EVENT_THINKING_TOOL_END, {
             **identity, "duration_ms": round(observation.elapsed_ms), **details,
         })

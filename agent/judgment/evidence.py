@@ -32,7 +32,7 @@ def _origin(message: Mapping[str, Any]) -> str:
     return str(source.get("origin", "")) if isinstance(source, Mapping) else ""
 
 
-def _content_text(content: Any) -> str:
+def content_text(content: Any) -> str:
     """只提取正文文本块，不序列化媒体载荷或思考块。"""
     if isinstance(content, str):
         return content
@@ -51,7 +51,7 @@ def iter_dialogue(messages: Iterable[Mapping[str, Any]]) -> Iterator[dict[str, A
                 or _origin(message) not in {"", "conversation", "steer"}
                 or message.get("tool_calls")):
             continue
-        content = _content_text(message.get("content")).strip()
+        content = content_text(message.get("content")).strip()
         if content:
             yield {"role": message["role"], "content": content,
                    **{key: message[key] for key in ("_layer", "_source") if key in message}}
@@ -68,7 +68,7 @@ def latest_user_text(messages: Sequence[Mapping[str, Any]]) -> str:
 
 def _text(message: Mapping[str, Any], limit: int) -> tuple[str, bool]:
     """提取文本块与工具名称、参数摘录，不序列化媒体或整份调用对象。"""
-    parts = [_content_text(message.get("content"))]
+    parts = [content_text(message.get("content"))]
     calls = message.get("tool_calls")
     shortened = False
     if isinstance(calls, list):

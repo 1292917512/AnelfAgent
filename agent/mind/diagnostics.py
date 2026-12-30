@@ -23,6 +23,7 @@ from core.activity import (
     current_turn_offsets,
     model_step_status,
     tool_step_id,
+    tool_step_status,
 )
 from core.event_bus import (
     EVENT_THINKING_LLM_END,
@@ -246,11 +247,10 @@ class ExecutionDiagnostics:
             return
         result = ("" if step.data["name"] == "get_conversation_diagnostics"
                   else str(payload.get("result") or payload.get("result_preview") or ""))
-        status = "interrupted" if payload.get("cancelled") else "completed" if payload.get("success") else "failed"
         outcome = payload.get("outcome")
-        if outcome in ("accepted", "incomplete", "unknown", "error"):
+        if outcome in ("accepted", "incomplete", "unknown", "error", "deferred"):
             step.data["outcome"] = outcome
-        step.data.update(status=status,
+        step.data.update(status=tool_step_status(payload),
                          duration_ms=payload.get("duration_ms", 0), preview=preview(result), error=preview(payload.get("error")),
                          truncated=step.data.get("truncated", False) or bool(payload.get("result_truncated")) or len(result) > PREVIEW_LIMIT)
         parsed = parse_tool_result_json(result)

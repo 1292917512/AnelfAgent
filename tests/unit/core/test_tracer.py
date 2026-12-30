@@ -62,11 +62,12 @@ async def test_reused_provider_id_cannot_complete_another_tool_node(tracer):
     assert tools[0].id != tools[1].id
 
 
-async def test_cancelled_tool_is_not_shown_as_completed_or_failed(tracer):
+@pytest.mark.parametrize("details", [{"cancelled": True}, {"outcome": "deferred"}])
+async def test_unfinished_tool_is_not_shown_as_completed_or_failed(tracer, details):
     async with thinking_session({"scope": "user_qq:1"}):
         await event_bus.emit("thinking_tool_start", {"tool_id": "cancelled", "tool_name": "inspect"})
         await event_bus.emit("thinking_tool_end", {"tool_id": "cancelled", "tool_name": "inspect",
-                                                   "success": False, "cancelled": True, "duration_ms": 10})
+                                                   "success": False, "duration_ms": 10, **details})
     tool = next(node for node in _only_session(tracer).nodes if node.type == NodeType.TOOL_CALL)
     assert tool.status is NodeStatus.WARNING
     assert tool.duration_ms == 10

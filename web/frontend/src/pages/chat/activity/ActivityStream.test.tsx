@@ -59,6 +59,12 @@ it("distinguishes completed executions from pending background work and interrup
   const view = (value: ActivityRun) => <ActivityStream runs={[value]} segments={activitySegments([value])} onReveal={() => {}} onToggle={() => {}} />;
   const { rerender } = render(view(run));
   expect(screen.getByRole("status").textContent).toContain("This execution is complete");
+  const tool = { id: "op", kind: "tool" as const, name: "memorize", ts: 1, arguments: "{}", targets: [], request_id: "" };
+  rerender(view({ ...run, entries: [{ ...tool, status: "deferred" }, { ...tool, id: "legacy", status: "error", outcome: "deferred" }] }));
+  expect(screen.getByRole("status").textContent).toContain("0 tool calls · 2 deferred");
+  expect(screen.getByRole("status").textContent).not.toContain("Contains errors");
+  rerender(view({ ...run, entries: [{ ...tool, status: "error" }] }));
+  expect(screen.getByRole("status").textContent).toContain("Contains errors");
   rerender(view({ ...run, entries: [{ id: "queued", kind: "delegation", agent: "Worker", goal: "Review", status: "queued", background: true, ts: 1 }] }));
   expect(screen.getByRole("status").textContent).toContain("Background work pending");
   expect(screen.queryByText("This execution is complete.")).toBeNull();

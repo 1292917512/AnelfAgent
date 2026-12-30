@@ -1,20 +1,22 @@
 """对话结束后异步评审技能沉淀，事实归系统、决策归 AI。
 
-transcript 继承脱敏消息链。评审自行选择工具，复用两份目录能共享的连续前缀；评审指令与候选事实追加在尾部，
+短快照完整继承，长快照提供有编号的执行证据与按需查阅工具。评审自行选择工具，评审指令与候选事实追加在尾部，
 保留稳定前缀的缓存机会。模型切换或工具目录变化仍可能降低缓存命中。
 仅依据本轮操作事实筛选评审，纯问答默认不启动模型；阈值可由 AI/Web 调整。
 同会话冷却限制触发频率；单钩子并发为 1，执行队列由钩子宿主管理。
 评审禁止对外发送消息，产出只用于观测，成功完成不唤醒新回复。
-模型在尾部获得写入确认和收尾规则及当前长度建议；少量提示 token 换取减少重复调用。
+模型在尾部获得写入确认和收尾规则及当前长度建议。长对话按证据预算节省重复输入 token。
 """
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any, Optional
 
 from agent.hooks_llm import HookContext, HookRegistry, llm_hook
 from agent.hooks_llm.settings import hook_config_key
 from agent.judgment.evidence import conversation_evidence
 from agent.judgment.gate import assess_optional_work
+from agent.skills.review_evidence import ReviewItem, prepare_review, reviewing
 from agent.skills.skill_index import SkillIndex
 from agent.skills.skill_store import SkillStore
 from core.config import get_config_int
@@ -88,13 +90,13 @@ def needs_review(payload: dict[str, Any]) -> bool:
         return False
     minimum = max(0, get_config_int("skills_review_min_operations", 3))
     operations = [item for item in payload.get("executed_tools", [])
-                  if isinstance(item, dict) and item.get("name") not in _CONTROL_TOOLS]
+                  if isinstance(item, dict) and item.get("status") != "deferred" and item.get("name") not in _CONTROL_TOOLS]
     return (len(operations) >= minimum or any(item.get("success") is False for item in operations)
             or any(item.get("name") == "get_skill" for item in operations))
 
 
 class SkillReviewer:
-    """技能后台评审器：经钩子面注册评审钩子，继承完整上下文异步评审。"""
+    """技能后台评审器：经钩子面注册评审，按预算呈现对话和执行证据。"""
 
     def __init__(self, mind: "Mind", store: SkillStore, index: Optional[SkillIndex] = None) -> None:
         self._mind = mind
@@ -198,8 +200,7 @@ class SkillReviewer:
     async def _run(self, ctx: HookContext) -> Optional[str]:
         """评审执行体：transcript 快照 + 评审指令 → reflect 自主决策。
 
-        快照即 base_messages（人设/stable 前缀 + 本轮完整执行过程），评审指令
-        以 user 角色追加在尾部——模型在「刚做完这轮」的语境里直接评审。
+        评审指令以 user 角色追加在继承的快照或证据摘录之后。
         执行参数（工具面/轮次预算）透传钩子声明，不在执行体另立常量。
         返回产出文本供钩子面登记（None/空 = 无沉淀）。
         """
@@ -215,8 +216,18 @@ class SkillReviewer:
         )
         if not decision.run:
             return decision.describe() + "：本轮无需技能评审"
+        messages = ctx.messages
+        evidence: list[ReviewItem] = []
         if ctx.transcript_available():
+            messages, evidence = await asyncio.to_thread(
+                prepare_review, messages, get_config_int("skills_review_context_chars", 16000),
+            )
             context_description = "以上是本轮对话的完整执行上下文（你的回复、工具调用与结果原文）。"
+            if evidence:
+                context_description = (
+                    "以上是摘录，序号对应本次评审，省略项也可查。原话、步骤或成败依据不足时"
+                    "用 read_review_evidence(number) 核对脱敏文字，勿把暂缓的操作当作执行经验。"
+                )
             execution_summary = str(ctx.payload.get("execution_summary") or "")
             seed = execution_summary[:2000] or self._transcript_seed(ctx)
         else:
@@ -229,17 +240,18 @@ class SkillReviewer:
             iteration_budget=str(ctx.max_iterations) if ctx.max_iterations else "沿用主思维配置，以轮内执行状态为准",
         )
 
-        messages = list(ctx.messages) + [{"role": "user", "content": instruction}]
+        messages = [*messages, {"role": "user", "content": instruction}]
         log(f"技能后台评审开始（{ctx.context_mode.value} 上下文）", "DEBUG", tag="技能")
-        output = await self._mind.reflect(
-            messages,
-            max_iterations=ctx.max_iterations,
-            iteration_config_keys=(hook_config_key(ctx.name, "max_iterations"),),
-            tool_tags=list(ctx.tool_tags),
-            allow_output_tools=ctx.allow_output_tools,
-            options={"_model_id": ctx.model} if ctx.model else None,
-            preferred_tool_order=ctx.transcript_tool_order(),
-        )
+        with reviewing(evidence):
+            output = await self._mind.reflect(
+                messages,
+                max_iterations=ctx.max_iterations,
+                iteration_config_keys=(hook_config_key(ctx.name, "max_iterations"),),
+                tool_tags=list(ctx.tool_tags),
+                allow_output_tools=ctx.allow_output_tools,
+                options={"_model_id": ctx.model} if ctx.model else None,
+                preferred_tool_order=ctx.transcript_tool_order(),
+            )
         log("技能后台评审完成", "DEBUG", tag="技能")
         return (output or "").strip() or None
 

@@ -19,7 +19,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from core.activity import tool_step_id
+from core.activity import tool_step_id, tool_step_status
 from core.event_bus import (
     EVENT_ADAPTER_STARTED,
     EVENT_ADAPTER_STOPPED,
@@ -704,15 +704,16 @@ class Tracer:
         flow = self._flow()
         nid = flow.tool_nodes.pop(tool_step_id(payload), None) if flow else None
         if nid:
-            success = payload.get("success", True)
-            status = NodeStatus.WARNING if payload.get("cancelled") else NodeStatus.COMPLETED if success else NodeStatus.ERROR
+            step = tool_step_status(payload)
+            status = {"completed": NodeStatus.COMPLETED, "failed": NodeStatus.ERROR}.get(step, NodeStatus.WARNING)
             tool_name = payload.get("tool_name", "?")
             dur = payload.get("duration_ms", 0)
+            detail = "暂缓" if step == "deferred" else f"{dur}ms"
             self._update_node(
                 nid,
                 status=status,
                 duration_ms=dur,
-                label=f"工具: {tool_name} ({dur}ms)",
+                label=f"工具: {tool_name} ({detail})",
                 data=payload,
             )
 

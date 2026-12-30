@@ -227,6 +227,7 @@
       "error": "错误",
       "cancelled": "已取消",
       "interrupted": "已中断",
+      "deferred": "暂缓未执行",
       "sent": "已发送",
       "pending": "待投递",
       "skipped": "已跳过",

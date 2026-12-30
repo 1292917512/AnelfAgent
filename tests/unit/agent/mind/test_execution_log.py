@@ -87,6 +87,27 @@ async def test_log_without_scope_is_a_state_error() -> None:
     assert report.facts[0]["success"] is False and "已查阅" not in report.summary
 
 
+def test_deferred_receipts_preserve_pending_work_without_counting_failure_or_experience() -> None:
+    from agent.operation_results import review_operations
+    from agent.skills.background_review import needs_review
+
+    revised = '{"code":"INPUT_REVISED","error":"原话变更"}'
+    waiting = '{"code":"WAIT_DEFERRED","outcome":"deferred","task_id":"job","done":false}'
+    chain = _operations(("write_file", revised), ("get_skill", revised), ("wait_background_tasks", waiting))
+    report = build_execution_report(chain, [])
+    assert all(item["status"] == "deferred" and item["success"] is None for item in report.facts)
+    assert "暂缓未执行" in report.summary and "执行失败" not in report.summary
+    assert "暂缓等待任务 job" in report.summary and "共执行 0 次工具，另暂缓 3 次" in report.summary
+    compact = compact_summary_for_history(build_execution_report(chain * 3, []).summary)
+    assert "此前 4 条已省略" in compact
+    parsed = parse_execution_summary(compact)
+    assert parsed and parsed["count"] == 0 and parsed["deferred_count"] == 9
+    assert not needs_review({"messages": chain, "executed_tools": report.facts})
+    assert review_operations(chain).unresolved and not review_operations(chain).receipt_count
+    completed = '{"reason":"completed","done":true,"task_id":"job","task_success":true,"completion_ready":true}'
+    assert not review_operations([*chain, *_operations(("wait_background_tasks", completed))]).unresolved
+
+
 def test_query_success_does_not_hide_task_failure_or_running_state() -> None:
     chain = _operations(
         ("check_background_tasks", '{"ok":true,"task_id":"a","done":true,"task_success":false}'),

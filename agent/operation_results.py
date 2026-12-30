@@ -1,6 +1,6 @@
 """工具调用状态与业务操作结果的共同判定。
 
-模型可见：任务、工作流和执行摘要按同一回执说明执行失败、等待未完成和投递未确认。
+模型可见：任务、工作流和执行摘要按同一回执区分暂缓未执行、执行失败、等待未完成和投递未确认。
 Token 影响：按需携带子任务编号和完成摘要，普通同步结果无增量，不增加模型调用。
 缓存影响：本次执行只累计回执状态，不把内部计数或未决集合写入模型消息和缓存前缀。
 """
@@ -38,12 +38,21 @@ class OperationReceipt(NamedTuple):
             return "工具结果未确认，请核验实际状态"
         if self.status == "incomplete":
             return "任务未满足完成条件，请核验后续跑"
+        if self.status == "deferred":
+            return "操作已暂缓，尚未执行"
         return ""
 
 
 def operation_receipt(name: str, payload: object) -> OperationReceipt:
     """等待请求成功、任务执行成功、消息投递成功分别以各自的证据为准。"""
     status = tool_result_status(payload)
+    # 旧执行记录只有调度原因码，读取时还原未派发事实，显式回执优先。
+    if status == "deferred" or (
+        isinstance(payload, dict) and not payload.get("outcome") and status in ("ok", "error")
+        and (payload.get("code") == "INPUT_REVISED"
+             or name == "wait_background_tasks" and payload.get("code") == "WAIT_DEFERRED")
+    ):
+        return OperationReceipt("deferred")
     if status != "ok":
         return OperationReceipt(status, extract_error_text(payload))
     if is_delivery_tool(name) and not confirmed_delivery_scope(payload):
@@ -97,19 +106,23 @@ class OperationTracker:
     _pending: set[str] = field(default_factory=set)
 
     def record(self, name: str, payload: object, receipt: OperationReceipt, *, paired: bool = True) -> None:
-        self._count += 1
+        deferred = receipt.status == "deferred"
+        if not deferred:
+            self._count += 1
         if self._failed:
             return
         if name == "wait_background_tasks" and paired and isinstance(payload, dict):
             task_id = payload.get("task_id")
             if isinstance(task_id, str) and task_id.strip():
-                if (receipt.status == "incomplete" and payload.get("done") is False
-                        and payload.get("task_success") is None
-                        and payload.get("reason") in ("timeout", "alert", "interrupted")):
+                if deferred or (receipt.status == "incomplete" and payload.get("done") is False
+                                and payload.get("task_success") is None
+                                and payload.get("reason") in ("timeout", "alert", "interrupted")):
                     self._pending.add(task_id)
                     return
                 if receipt.status == "ok" and payload.get("done") is True:
                     self._pending.discard(task_id)
+        if deferred:
+            return
         if receipt.issue:
             self._failed = True
         elif receipt.status == "accepted":
