@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent.memory.memory_store import MemoryStore
-from agent.memory.memory_types import MemoryEntry, MemoryType
+from agent.memory.memory_types import MemoryEntry, MemorySearchResult, MemoryType
+from services.memory import _diagnostic_hit, _search_hit
 from services.search import SearchService
 from services.workspace import WorkspaceService
 
@@ -49,3 +50,21 @@ async def test_memory_hits_keep_their_original_reference_and_line(
     assert by_source["file"]["path"] == "guides/events.md"
     assert by_source["file"]["start_line"] == 8
     assert not by_source["file"].get("reference")
+
+
+def test_file_coordinates_follow_the_rendered_passage_and_preserve_unmappable_ranges() -> None:
+    text = "A" * 520 + "\n库存盘点"
+    result = MemorySearchResult(
+        source="file", id="doc", path="guides/warehouse.md", score=.8,
+        snippet=text, start_line=10, end_line=11, snippet_span=(521, len(text)),
+    )
+    for hit in (_search_hit(result, "问题改写"), _diagnostic_hit(result),
+                _search_hit(result.model_copy(update={"snippet_span": None}), "库存盘点")):
+        assert (hit["start_line"], hit["end_line"]) == (11, 11)
+        assert "库存盘点" in hit.get("snippet", hit.get("content", ""))
+
+    rewritten = result.model_copy(update={"end_line": 15})
+    for hit in (_search_hit(rewritten, "库存盘点"), _diagnostic_hit(rewritten)):
+        assert (hit["start_line"], hit["end_line"]) == (10, 15)
+    unknown = result.model_copy(update={"start_line": 0, "end_line": 0})
+    assert "start_line" not in _search_hit(unknown, "库存盘点")

@@ -63,26 +63,42 @@ def _parse_memory_type(type_str: Optional[str]):
         return None
 
 
-def _search_hit(result: MemorySearchResult, query: str) -> dict[str, Any]:
-    hit: dict[str, Any] = {
+def _hit_fields(result: MemorySearchResult) -> dict[str, Any]:
+    return {
         "id": result.id, "score": round(result.score, 3),
-        "source": result.source, "memory_type": result.memory_type or "",
+        "source": result.source,
         "tags": result.tags, "path": result.path, "dataset": result.dataset_name,
         "provenance": {**result.provenance, "origins": [], **visible_provenance(result.provenance)},
     }
+
+
+def _search_hit(result: MemorySearchResult, query: str) -> dict[str, Any]:
+    passage = (result.display_passage(300) if result.snippet_span
+               else select_passage(result.snippet, (query,), max_chars=300))
+    hit = _hit_fields(result)
+    hit["memory_type"] = result.memory_type or ""
+    hit["snippet"] = passage.text
     if ref := result.memory_reference():
         hit["reference"] = ref
-    if result.snippet_span:
-        hit["snippet"] = result.display_text(300)
-    else:
-        passage = select_passage(result.snippet, (query,), max_chars=300)
-        hit["snippet"] = passage.text
-        if result.source == "file" and result.start_line > 0:
-            hit["start_line"], hit["end_line"] = passage.line_range(result.snippet, result.start_line)
+    if result.source == "file" and result.start_line > 0:
+        hit["start_line"], hit["end_line"] = result.display_lines(passage)
     if result.version is not None:
         hit["version"] = result.version
     if result.merge_blocked:
         hit["merge_blocked"] = True
+    return hit
+
+
+def _diagnostic_hit(result: MemorySearchResult) -> dict[str, Any]:
+    passage = result.display_passage(500)
+    hit = _hit_fields(result)
+    hit["content"] = passage.text
+    hit["start_line"], hit["end_line"] = result.display_lines(passage)
+    hit["type"] = result.memory_type or ""
+    hit["timestamp"] = result.timestamp
+    hit["sensitivity"] = result.sensitivity
+    if ref := result.memory_reference():
+        hit["memory_ref"] = ref
     return hit
 
 
@@ -387,22 +403,7 @@ class MemoryService:
                 "datasets": outcome["datasets"],
                 "search_types": (cognee_config.deep_search_types if deep else cognee_config.search_types),
             },
-            "items": [{
-                "id": r.id,
-                **({"memory_ref": ref} if (ref := r.memory_reference()) else {}),
-                "source": r.source,
-                "score": round(r.score, 3),
-                "content": r.display_text(500),
-                "type": r.memory_type or "",
-                "tags": r.tags,
-                "dataset": r.dataset_name,
-                "path": r.path or "",
-                "provenance": {**r.provenance, "origins": [], **visible_provenance(r.provenance)},
-                "timestamp": r.timestamp,
-                "sensitivity": r.sensitivity,
-                "start_line": r.start_line,
-                "end_line": r.end_line,
-            } for r in outcome["results"]],
+            "items": [_diagnostic_hit(result) for result in outcome["results"]],
             "relations": outcome["relations"],
             "forgotten": outcome["forgotten"],
             "timings": outcome["timings"],
