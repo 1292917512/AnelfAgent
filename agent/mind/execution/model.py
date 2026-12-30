@@ -15,13 +15,12 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 
 from agent.llm import LLMCallAborted
 from agent.llm.image_recovery import (
-    alternate_image_url_format,
+    corrupt_image_sources,
     image_input_sources,
     images_for_model,
     is_image_input_error,
     strip_image_inputs_for_recovery,
 )
-from agent.llm.image_utils import is_corrupt_inline_image
 from agent.mind.execution.compression import _handle_overflow
 from agent.mind.execution.state import ExecutionContext, RoundState, ThinkMode
 from agent.mind.execution.tool_execution import _EarlyToolRunner
@@ -88,25 +87,18 @@ async def _recover_image_input_error(
 ) -> tuple[ChatResult, str]:
     """在原消息上构建有限的恢复请求，复用第一次成功的模型响应。"""
     sources = image_input_sources(request)
-    candidates: list[tuple[list[dict], str]] = []
     if len(sources) > 1:
-        damaged = await asyncio.to_thread(lambda: {s for s in sources if is_corrupt_inline_image(s)})
-        if damaged:
+        damaged = await corrupt_image_sources(sources)
+        if damaged and sources - damaged:
             rejected.update(damaged)
-            request = strip_image_inputs_for_recovery(original, rejected)
-            if sources - damaged:
-                candidates.append((request, "已隔离损坏图片，保留其余图片继续"))
-    alternate = alternate_image_url_format(request)
-    if alternate is not None:
-        candidates.append((alternate, "图片载荷已切换兼容格式继续"))
-    for candidate, detail in candidates:
-        try:
-            return await invoke(candidate), detail
-        except (LLMCallAborted, asyncio.TimeoutError):
-            raise
-        except Exception as exc:
-            if not is_image_input_error(exc, candidate):
+            candidate = strip_image_inputs_for_recovery(original, rejected)
+            try:
+                return await invoke(candidate), "已隔离损坏图片，保留其余图片继续"
+            except (LLMCallAborted, asyncio.TimeoutError):
                 raise
+            except Exception as exc:
+                if not is_image_input_error(exc, candidate):
+                    raise
     rejected.update(sources)
     result = await invoke(strip_image_inputs_for_recovery(original, rejected))
     return result, "图片解析无法恢复，已保留工具文字证据继续"

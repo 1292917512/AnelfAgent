@@ -134,6 +134,23 @@ async def test_retry_rechecks_model_after_backoff(manager, monkeypatch):
     primary.assert_awaited_once()
 
 
+@pytest.mark.parametrize("source", ["https://example.invalid/a.jpg", "data:image/png;base64,YmFk"])
+async def test_image_rejection_keeps_other_routes_unless_bytes_are_corrupt(manager, monkeypatch, source):
+    request = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": source}}]}]
+    primary = _respond(manager, monkeypatch, "plan/chat")
+    primary.side_effect = RuntimeError("图片输入格式/解析错误")
+    standby = _respond(manager, monkeypatch, "base")
+    if source.startswith("data:"):
+        with pytest.raises(RuntimeError, match="图片"):
+            await manager.chat_with_fallback(request, record_usage=False)
+        standby.assert_not_awaited()
+    else:
+        assert (await manager.chat_with_fallback(request, record_usage=False)).route["model_id"] == "base"
+        standby.assert_awaited_once()
+        assert source in str(standby.await_args)
+    primary.assert_awaited_once()
+
+
 async def test_media_chain_rechecks_state(manager):
     for name in ("first", "second", "last"):
         manager.add_model("normal", name, name, model_types=["tts"])

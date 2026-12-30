@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
+import litellm
+import pytest
+
 from agent.llm.config import LLMClientConfig
 from agent.llm.image_recovery import (
     alternate_image_url_format,
@@ -7,6 +12,7 @@ from agent.llm.image_recovery import (
     image_input_sources,
     images_for_model,
     is_image_input_error,
+    repair_chat_image_urls,
     strip_image_inputs_for_recovery,
 )
 
@@ -26,6 +32,51 @@ def test_image_input_error_is_scoped_to_messages_with_image_blocks() -> None:
     assert has_image_inputs(messages)
     assert is_image_input_error(RuntimeError("图片输入格式/解析错误"), messages)
     assert not is_image_input_error(RuntimeError("图片输入格式/解析错误"), [{"role": "user", "content": "文本"}])
+
+
+async def test_chat_url_repair_stays_at_the_rejecting_endpoint(monkeypatch) -> None:
+    from agent.llm.llm_client import LLMClient
+
+    client = LLMClient(LLMClientConfig(model="test", api_type="openai"))
+    messages = _messages()
+    sent: list[list[dict]] = []
+
+    async def send(**request: object) -> str:
+        payload = request["messages"]
+        assert isinstance(payload, list)
+        sent.append(payload)
+        if len(sent) == 1:
+            raise litellm.BadRequestError("image_url must be a string", model="test", llm_provider="openai")
+        return "ok"
+
+    monkeypatch.setattr(litellm, "acompletion", send)
+    try:
+        assert await client._start_completion({"messages": messages}) == "ok"
+        assert sent == [messages, alternate_image_url_format(messages)]
+        for error, expected in (("invalid image", 1), ("image_url expected object", 1),
+                                ("image_url: expected a string", 2), ("image_url invalid content_type", 1)):
+            reject = AsyncMock(side_effect=litellm.BadRequestError(error, model="test", llm_provider="openai"))
+            monkeypatch.setattr(litellm, "acompletion", reject)
+            with pytest.raises(litellm.BadRequestError):
+                await client._start_completion({"messages": messages})
+            assert reject.await_count == expected
+        assert isinstance(messages[0]["content"][1]["image_url"], dict)
+    finally:
+        await client.close()
+
+
+def test_endpoint_repair_only_changes_rejected_shapes_and_preserves_other_failures() -> None:
+    messages = _messages()
+    messages[0]["content"].append({"type": "image_url", "image_url": "https://example.test/ok.png"})
+    for reason, shape in [("image_url 必须是字符串", str),
+                          ("Invalid type for 'messages[0].content[1].image_url': expected an object, got string", dict)]:
+        adapted = repair_chat_image_urls(RuntimeError(reason), messages)
+        assert adapted and all(isinstance(part["image_url"], shape) for part in adapted[0]["content"][1:])
+        assert image_input_sources(adapted) == image_input_sources(messages)
+        assert repair_chat_image_urls(RuntimeError(reason), adapted) is None
+    assert not is_image_input_error(ConnectionError("connection lost loading image_url"), messages)
+    assert not is_image_input_error(RuntimeError("content policy: invalid image"), messages)
+    assert repair_chat_image_urls(RuntimeError("image_url.url must be a string"), messages) is None
 
 
 def test_alternate_image_url_format_does_not_mutate_original() -> None:

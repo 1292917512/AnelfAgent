@@ -425,7 +425,7 @@ Jev 自动调节默认关闭，需要至少两个有区别的可用档位。工�
 | 机制 | 位置 | 说明 |
 |------|------|------|
 | 错误分类 | `agent/llm/resilience/classifier.py` | rate_limit/context_overflow/auth/not_found 等分类驱动重试/压缩/回退策略；账户级配额耗尽（如 `Token Plan` / `usage limit`）不做无效退避，直接进入候选回退 |
-| 图片载荷解析恢复 | `agent/llm/image_recovery.py` + `agent/mind/execution/model.py` | 多图请求被拒绝时先隔离可确认损坏的内联图，再按需尝试兼容格式和文字证据。发送副本按图片引用标记缺失位置，同次执行中的新图仍可投送，原图和工具回执保留在执行记录中。 |
+| 图片载荷解析恢复 | `agent/llm/image_recovery.py` + `agent/mind/execution/model.py` | 明确的图片解析拒绝跳过同载荷重试。Chat Completions 仅在端点明确要求 URL 字段类型时修正一次。其他可用候选仍可尝试，已证实的损坏内联图先隔离，再携带可用图片或文字证据继续。原件和回执保留，新图仍可投送。 |
 | 自适应退避 | `agent/llm/retry.py`（jittered_backoff） | 指数退避 + 抖动 |
 | Retry-After 采信 | `retry.py::parse_retry_after` | litellm RateLimitError 携带 headers；支持秒数/HTTP 日期/毫秒变体。退避取 max(服务端指令, 本地抖动指数)；服务端要求 >60s（`RETRY_AFTER_WAIT_CAP`）视为本轮放弃当前候选转回退链 |
 | 回退候选消息适配 | `llm_manager._messages_for_candidate` 和 `reasoning_replay` | 非 Anthropic 候选移除缓存断点和签名思考块。发送时核对推理来源与实际出站协议，不改写原始消息链。 |

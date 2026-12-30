@@ -9,7 +9,7 @@ LLMClient — 统一 LLM 客户端（基于 litellm）。
 支持深度思考/推理内容提取（reasoning_content）。
 
 Model Experience：辅助识图仅接收图片与分析要求，模型协约支持关闭时默认关闭额外推理，可独立配置或按次覆盖。
-Token：减少简单识图的推理消耗，不缩减图片分辨率或正文预算。
+Token：减少简单识图的推理消耗，URL 结构纠错只重发给明确拒绝该写法的聊天端点。
 缓存：辅助识图参数不修改主对话消息或稳定前缀。
 """
 
@@ -61,6 +61,7 @@ from agent.llm.config import (
     ModelType,
 )
 from agent.llm.embeddings import InvalidEmbedding, ordered_embeddings
+from agent.llm.image_recovery import repair_chat_image_urls
 from agent.llm.network import ModelHTTPClient, ModelHTTPHandler, model_network, model_request, network_stream
 from agent.llm.protocol import ChatProtocol, is_native_responses_provider
 from agent.llm.providers import DRIVERS, ProviderError, get_driver
@@ -442,6 +443,7 @@ class LLMClient(BaseEntity):
         学习结果本次运行内缓存，同模型后续请求直接规避，实现新模型零配置
         自适应。每类修复各自收敛，循环不会无限重试。
         """
+        repaired_images = False
         while True:
             request = kwargs
             if (kwargs.get("messages") and self.config.cache_system_prompt and not self._learned_no_system_cache
@@ -481,6 +483,10 @@ class LLMClient(BaseEntity):
                 if self._learn_output_cap(exc, kwargs, "max_tokens"):
                     continue
                 if self._learn_param_rejection(exc, kwargs):
+                    continue
+                if not repaired_images and (alternate := repair_chat_image_urls(exc, kwargs.get("messages", []))):
+                    repaired_images = True
+                    kwargs = {**kwargs, "messages": alternate}
                     continue
                 raise
 

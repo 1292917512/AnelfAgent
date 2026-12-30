@@ -11,7 +11,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.llm.config import ModelType
-from agent.llm.image_recovery import has_image_inputs
+from agent.llm.image_recovery import corrupt_image_sources, has_image_inputs, image_input_sources, is_image_input_error
 from agent.llm.llm_client import LLMClient, LLMNotConfiguredError
 from agent.llm.model_router import Requirements
 from agent.llm.providers import DRIVERS, ProviderError
@@ -102,7 +102,8 @@ class ChatDispatcher:
             try:
                 if (previous_failure is not None and candidate is previous_failure[0]
                         and (isinstance(previous_failure[1], ProviderError)
-                             or not classify_llm_error(previous_failure[1]).retryable)):
+                             or not classify_llm_error(previous_failure[1]).retryable
+                             or is_image_input_error(previous_failure[1], candidate_messages))):
                     raise previous_failure[1]
                 observer = request_observer
                 if (observer is None and isinstance(candidate, LLMClient)
@@ -161,6 +162,10 @@ class ChatDispatcher:
                 # 跳过它们直达更大窗口候选（无则快速失败，交由调用方压缩重试）
                 nxt = next_fallback_index(exc, candidate, candidates, index + 1)
                 if nxt is None:
+                    break
+                if (exc is first_exc and needs.vision and is_image_input_error(exc, candidate_messages)
+                        and await corrupt_image_sources(image_input_sources(candidate_messages))):
+                    # 已证实的损坏字节随所有候选发送，交由调用方隔离后再路由。
                     break
                 if nxt > index + 1:
                     for skipped_client in candidates[index + 1:nxt]:
@@ -272,7 +277,9 @@ class ChatDispatcher:
                 if isinstance(exc, ProviderError):
                     raise
                 classified = classify_llm_error(exc)
-                if not classified.retryable or attempt >= max_retries:
+                if (not classified.retryable or attempt >= max_retries
+                        or (needs.vision and classified.category == ErrorCategory.UNKNOWN
+                            and is_image_input_error(exc, messages))):
                     raise exc
                 # 限流：优先采信服务端 Retry-After（不足时取本地估计的较大者），
                 # 服务端要求等待超过采信上限则放弃当前候选转回退链；

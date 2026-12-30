@@ -60,7 +60,7 @@ async def test_rejected_provider_frame_confirms_only_text() -> None:
     invoker = _ImageRejectingInvoker(mind)
     mind.model_invoker = invoker
     await run_think_loop(mind, mode=ThinkMode.REPLY, base_messages=[{"role": "user", "content": "检查"}])
-    assert len(invoker.calls) == 3
+    assert len(invoker.calls) == 2
     assert _sent_image_urls(invoker.calls[0]) and not _sent_image_urls(invoker.calls[-1])
     assert receipts == [frozenset()]
 
@@ -84,10 +84,9 @@ async def test_image_parse_failure_recovers_without_dropping_original_transcript
     )
 
     assert completion["reason"] == "completed"
-    # 首次请求 + 一次兼容图片块尝试 + 文字证据恢复。
-    assert len(invoker.calls) == 3
-    assert all(not _sent_image_urls(call) for call in invoker.calls[2:])
-    assert any("视觉输入恢复" in str(message.get("content")) for message in invoker.calls[2])
+    assert len(invoker.calls) == 2
+    assert not _sent_image_urls(invoker.calls[1])
+    assert any("视觉输入恢复" in str(message.get("content")) for message in invoker.calls[1])
     original_content = original[0]["content"]
     completion_messages = completion["messages"]
     assert isinstance(original_content, list)
@@ -102,7 +101,7 @@ class _RecoveryFailureInvoker(FakeModelInvoker):
     async def invoke(self, messages, tools, anything=None, **kwargs):
         self._mind.llm_calls += 1
         self._mind.sent_messages.append(list(messages))
-        if self._mind.llm_calls <= 2:
+        if _sent_image_urls(messages):
             raise litellm.BadRequestError(
                 "OpenAIException - 图片输入格式/解析错误",
                 model="vision", llm_provider="openai",
@@ -152,6 +151,6 @@ async def test_recovery_delivers_the_valid_image_and_keeps_both_originals(same_b
     completion: dict = {}
     await run_think_loop(mind, base_messages=original, completion=completion, safety_limit=3)
     assert completion["reason"] == "completed"
-    assert attempted == ([{bad, good}, {good}] if same_batch else [{bad}, {bad}, set(), {good}])
+    assert attempted == ([{bad, good}, {good}] if same_batch else [{bad}, set(), {good}])
     assert mind.executed_tools == ([] if same_batch else ["fetch_replacement"])
     assert _sent_image_urls(completion["messages"]) == {bad, good}

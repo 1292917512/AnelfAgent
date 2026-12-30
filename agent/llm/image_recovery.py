@@ -2,16 +2,20 @@
 
 Model Experience:
 - 模型看到什么：发送副本标出未送达的图片，保留其余图片、文字和工具回执。
-- token 影响：不兼容的历史图片转为短提示，不额外请求模型。多图解析失败且能定位损坏内容时，
-  增加一次保留其余图片的尝试。格式重试和文字回退各至多一次。
+- token 影响：仅在聊天协议明确拒绝 URL 结构时就地换一次格式，避免重复发送整条候选链。
+  能定位损坏内容时保留其余图片，最后才回退至文字证据。
 - 缓存影响：只规整本次请求副本，原始执行记录、工具目录与无关前缀保持完整。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence, Set
 from typing import TYPE_CHECKING, Any
+
+from agent.llm.resilience.classifier import ErrorCategory, classify_llm_error
 
 if TYPE_CHECKING:
     from agent.llm.config import LLMClientConfig
@@ -24,14 +28,18 @@ _IMAGE_ERROR_PATTERNS = (
     "parse image",
     "invalid image",
     "unsupported image",
-    "image_url",
-    "input_image",
     "图片输入",
     "图片格式",
     "图片解析",
     "图像输入",
     "图像格式",
     "图像解析",
+)
+
+_URL_SHAPE = re.compile(
+    r"""\bimage_url\b(?![.\[])[\s'":,)\]]{0,16}(?:input\s+)?"""
+    r"""(?:expected|must be|should be|requires?|应为|必须为|必须是|需要)"""
+    r"""(?:\s+(?:a|an|of|type|valid|json)){0,4}[\s:'"]*(string|object|dict(?:ionary)?|字符串|对象)"""
 )
 
 _RECOVERY_NOTE = (
@@ -60,13 +68,21 @@ def is_image_input_error(
         messages: Sequence[Mapping[str, Any]],
 ) -> bool:
     """判断异常是否是带图片请求的供应商图片格式/解析失败。"""
+    if isinstance(exc, (ConnectionError, TimeoutError)) or getattr(exc, "status_code", None) not in (None, 400, 422):
+        return False
     if not has_image_inputs(messages):
+        return False
+    if classify_llm_error(exc).category not in (ErrorCategory.PARAM_ERROR, ErrorCategory.UNKNOWN):
         return False
     message = str(exc).lower()
     if not message:
         return False
     if any(pattern in message for pattern in _IMAGE_ERROR_PATTERNS):
         return True
+    if "image_url" in message or "input_image" in message:
+        return bool(_URL_SHAPE.search(message)) or any(marker in message for marker in (
+            "invalid", "unsupported", "not supported", "parse", "decode", "format", "malformed", "无效", "不支持",
+        ))
     return "image" in message and ("parse" in message or "format" in message)
 
 
@@ -97,10 +113,10 @@ def _map_images(
     return result, changed
 
 
-def _alternate_url(part: Mapping[str, Any]) -> dict[str, Any] | None:
-    if part.get("type") != "image_url":
-        return None
+def _alternate_url(part: Mapping[str, Any], *, flat: bool | None = None) -> dict[str, Any] | None:
     value = part.get("image_url")
+    if part.get("type") != "image_url" or (flat is not None and isinstance(value, str) == flat):
+        return None
     if isinstance(value, Mapping) and isinstance(value.get("url"), str):
         return {**part, "image_url": value["url"]}
     if isinstance(value, str) and value:
@@ -114,6 +130,28 @@ def alternate_image_url_format(
     """在嵌套和扁平图片 URL 之间切换，无法切换时返回 None。"""
     result, changed = _map_images(messages, _alternate_url)
     return result if changed else None
+
+
+def repair_chat_image_urls(exc: Exception, messages: list[dict]) -> list[dict] | None:
+    """仅修正 Chat Completions 的字段类型拒绝，解析图片内容失败时换写法无益。"""
+    if not is_image_input_error(exc, messages):
+        return None
+    shape = _URL_SHAPE.search(str(exc).lower())
+    if shape is None:
+        return None
+    flat = shape[1] in ("string", "字符串")
+    result, changed = _map_images(messages, lambda part: _alternate_url(part, flat=flat))
+    return result if changed else None
+
+
+async def corrupt_image_sources(sources: set[str]) -> set[str]:
+    """只在端点拒绝后离线核验内联图片，外链不给出损坏结论。"""
+    from agent.llm.image_utils import is_corrupt_inline_image
+
+    inline = [source for source in sources if source.startswith("data:image/")]
+    if not inline:
+        return set()
+    return await asyncio.to_thread(lambda: {source for source in inline if is_corrupt_inline_image(source)})
 
 
 def image_block_source(part: Any) -> str | None:
@@ -161,9 +199,7 @@ def images_for_model(
         is_remote = isinstance(url, str) and url[:8].lower().startswith(("http://", "https://"))
         if not (remote if is_remote else inline):
             return {"type": "text", "text": "原图未发送，当前对话模型不支持此图片格式。"}
-        if flat != isinstance(part.get("image_url"), str):
-            return _alternate_url(part)
-        return None
+        return _alternate_url(part, flat=flat)
 
     result, changed = _map_images(messages, adapt)
     return result if changed else messages
