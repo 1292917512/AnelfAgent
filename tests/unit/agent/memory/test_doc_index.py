@@ -390,6 +390,12 @@ async def test_reference_dirs_and_failed_indexes_filter_before_file_top_k(store,
         await store.mark_file_stale(path)
     assert {hit["path"] for hit in await search(query, limit=2)} == set(siblings[:-1])
 
+    # 没有原件需要核验时，线程池中的其他工作不能阻塞记忆检索。
+    queued = AsyncMock(wraps=asyncio.to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", queued)
+    assert not await search(query, limit=2, exclude_note_dirs=("memory", "uploads"))
+    queued.assert_not_awaited()
+
 
 async def test_live_document_checks_source_on_selection_and_delivery(tmp_path, uploads, memory_dir):
     from agent.memory.note_navigation import recheck_note_hits

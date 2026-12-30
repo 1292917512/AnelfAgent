@@ -71,8 +71,6 @@ def _passages(
     results: list[Dict[str, Any]], query: str | LexicalQuery, notes_root: Path | None, docs_root: Path | None,
 ) -> list[Dict[str, Any]]:
     """为最终文件候选选择证据窗口，并保留原始块范围供完整读取。"""
-    if not results:
-        return []
     focus = LexicalQuery.prepare(query).focus
     passages = {}
     signatures = indexed_signatures((item["path"] for item in results), docs_root=docs_root) if docs_root else {}
@@ -255,6 +253,14 @@ class FileIndexStore:
         async with self._conn.tx(db):
             return await self._delete_chunks(db, path)
 
+    async def _read_passages(
+        self, results: list[Dict[str, Any]], query: str | LexicalQuery,
+    ) -> list[Dict[str, Any]]:
+        """只为命中的文件调度原件核验与摘录，空结果不占用工作线程。"""
+        if not results:
+            return []
+        return await asyncio.to_thread(_passages, results, query, self._notes_root, self._docs_root)
+
     async def search_chunks_vector(
         self,
         query_vec: list[float],
@@ -271,7 +277,7 @@ class FileIndexStore:
         if self._conn.vec_available and self._conn.vec_dims == len(query_vec):
             try:
                 results = await self._search_chunks_vector_vec(query_vec, limit, min_score, exclude_note_dirs)
-                hits = await asyncio.to_thread(_passages, results, query, self._notes_root, self._docs_root)
+                hits = await self._read_passages(results, query)
                 return hits if self._conn.vectors.accepts(query_vec) else []
             except Exception as exc:
                 log(f"chunks vec 检索失败，降级全表扫描: {exc}", "WARNING")
@@ -296,7 +302,7 @@ class FileIndexStore:
                 merged = merged[:limit]
 
         merged.sort(key=lambda x: x["score"], reverse=True)
-        hits = await asyncio.to_thread(_passages, merged[:limit], query, self._notes_root, self._docs_root)
+        hits = await self._read_passages(merged[:limit], query)
         return hits if self._conn.vectors.accepts(query_vec) else []
 
     async def _fetch_chunks_vector_batch(
@@ -371,9 +377,9 @@ class FileIndexStore:
                     f" {_FILE_JOIN} WHERE chunks_fts MATCH ? AND IFNULL(i.stale,0)=0{path_filter} ORDER BY rank LIMIT ?",
                     params, limit, column="text",
                 )
-            return await asyncio.to_thread(_passages, [
+            return await self._read_passages([
                 _chunk_hit(r, abs(r["rank"]) / (1.0 + abs(r["rank"]))) for r in rows
-            ], query, self._notes_root, self._docs_root)
+            ], query)
         except Exception as exc:
             log(f"文件全文检索失败，降级文本匹配: {exc}", "DEBUG", tag="记忆")
             return await self._search_chunks_like(query, limit, exclude_note_dirs)
@@ -392,7 +398,7 @@ class FileIndexStore:
                 f"SELECT {_CHUNK_FIELDS} FROM chunks c {_CURRENT_INDEX} AND ({conditions}){path_filter} LIMIT ?",
                 (*patterns, *params, limit),
             )
-        return await asyncio.to_thread(_passages, [_chunk_hit(r, 0.5) for r in rows], query, self._notes_root, self._docs_root)
+        return await self._read_passages([_chunk_hit(r, 0.5) for r in rows], query)
 
     async def get_index_status(self) -> Dict[str, Any]:
         """返回文件索引的统计信息。"""
