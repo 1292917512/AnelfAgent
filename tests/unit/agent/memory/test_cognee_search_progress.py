@@ -214,6 +214,28 @@ async def test_partial_recall_reports_timeout_without_losing_native_evidence(mon
     assert client.pending == 0
 
 
+async def test_tool_deadline_preserves_native_material_and_releases_slow_search():
+    from agent.memory.cognee.fusion import RecallDiagnostics, federated_search
+    from agent.memory.memory_types import MemorySearchResult
+    from core.tool_execution import invoke_with_budget
+
+    client = SearchClient()
+    diagnostic = RecallDiagnostics()
+    hit = MemorySearchResult(id="mem:1", snippet="本地已命中", score=1)
+
+    async def recall() -> str:
+        found = await federated_search(
+            asyncio.sleep(0, result=[hit]), query="query", client=client, deep=True,
+            config=CogneeConfig(deep_search_types=["GRAPH_COMPLETION"]), limit=5, diagnostics=diagnostic,
+        )
+        return found[0].snippet
+
+    receipt = await invoke_with_budget("recall", recall, {}, is_async=True, timeout=.6)
+    assert receipt == hit.snippet
+    assert diagnostic.result()["status"] == "partial" and diagnostic.timed_out
+    assert diagnostic.native == "complete" and client.pending == 0 and client.cancelled
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_secondary_remote_waits_without_delaying_native_results_or_owning_primary(cancel):
     from agent.memory.cognee.fusion import federated_search

@@ -10,10 +10,13 @@ import { Trash2, RefreshCw, AlertTriangle, MessagesSquare, LibraryBig, NotebookP
 import { Button, ConfirmDialog } from "@/components/ui";
 import { QueryError } from "@/components/common/AsyncState";
 
+type VectorIndex = "memory" | "conversations";
+
 export function OverviewPanel() {
   const { t } = useTranslation("memory");
   const queryClient = useQueryClient();
-  const [confirmation, setConfirmation] = useState<"vectors" | "index" | null>(null);
+  const [confirmation, setConfirmation] = useState<"vectors" | "index" | VectorIndex | null>(null);
+  const selectedIndex = confirmation === "memory" || confirmation === "conversations" ? confirmation : null;
   const healthQuery = useQuery({
     queryKey: ["memoryHealth"],
     queryFn: async ({ signal }) => {
@@ -49,8 +52,8 @@ export function OverviewPanel() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["memoryHealth"] }),
   });
   const rebuildVectorsMutation = useMutation({
-    mutationFn: () => memoryApi.index.rebuildVectors(),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["memoryHealth"] }),
+    mutationFn: (index: VectorIndex | null) => index ? memoryApi.index.recoverVectors(index) : memoryApi.index.rebuildVectors(),
+    onSettled: () => Promise.all(["memoryHealth", "indexStatus"].map(key => queryClient.invalidateQueries({ queryKey: [key] }))),
   });
 
   const indexes = health?.embedding_indexes;
@@ -113,6 +116,16 @@ export function OverviewPanel() {
                   <AlertTriangle size={16} className="flex-shrink-0 mt-0.5 text-warn" />
                   <span className="text-foreground">{w}</span>
                 </div>
+              ))}
+            </div>
+          )}
+          {affected.length > 0 && (
+            <div className="flex flex-wrap gap-2 mb-4">
+              {affected.map(key => (
+                <Button key={key} size="sm" onClick={() => setConfirmation(key)}
+                  disabled={!health.embedding_available || rebuildVectorsMutation.isPending}>
+                  <RefreshCw size={14} /> {t("vectorIndex.recover", { index: t(`vectorIndex.${key}`) })}
+                </Button>
               ))}
             </div>
           )}
@@ -181,10 +194,12 @@ export function OverviewPanel() {
           : <p className="text-sm text-muted">{t("common:loading")}</p>}
       </Card>
       <ConfirmDialog open={confirmation !== null} onClose={() => setConfirmation(null)} danger
-        title={t(confirmation === "vectors" ? "rebuildVectors" : "fullRebuild")}
-        message={t(confirmation === "vectors" ? "rebuildVectorsConfirm" : "fullRebuildConfirm")}
+        title={selectedIndex ? t("vectorIndex.recover", { index: t(`vectorIndex.${selectedIndex}`) })
+          : t(confirmation === "vectors" ? "rebuildVectors" : "fullRebuild")}
+        message={selectedIndex ? t("vectorIndex.confirm", { index: t(`vectorIndex.${selectedIndex}`) })
+          : t(confirmation === "vectors" ? "rebuildVectorsConfirm" : "fullRebuildConfirm")}
         onConfirm={() => {
-          if (confirmation === "vectors") rebuildVectorsMutation.mutate();
+          if (confirmation === "vectors" || selectedIndex) rebuildVectorsMutation.mutate(selectedIndex);
           else if (confirmation === "index") resyncMutation.mutate(true);
           setConfirmation(null);
         }} />

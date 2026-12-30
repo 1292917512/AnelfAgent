@@ -109,12 +109,14 @@
     "memory": "记忆与文件",
     "conversations": "对话历史",
     "paused": "需重建",
+    "recover": "仅重建{{index}}向量",
+    "confirm": "仅清除{{index}}中来源不明或不兼容的旧索引，并按当前文本模型和回填范围重新生成向量。原文、其他索引和贴纸会保留。确认继续？",
     "unverified": "{{index}}的向量来源无法确认。已保留旧数据并继续关键词检索。如需启用当前模型的语义检索，请重建向量。",
     "incompatible": "{{index}}的向量与当前模型不兼容。已暂停该索引的向量读写，关键词检索仍可用。可切回原模型或确认后重建。"
   },
   "embeddingText": "文本向量",
   "embeddingVision": "视觉向量",
-  "rebuildVectors": "重建向量",
+  "rebuildVectors": "重建全部向量",
   "cogneeStatus": "Cognee 记忆后端",
   "cogneeStatusSubtitle": "知识图谱投影与联邦召回状态",
   "cogneeInstalled": "安装状态",
@@ -725,7 +727,7 @@
     "deleteConfirm": "确定删除文档「{{name}}」吗？将同时移除其索引与磁盘文件。"
   },
   "dimsValue": "{{dims}} 维",
-  "rebuildVectorsConfirm": "将清空全部记忆向量数据并按当前模型全量重建（后台执行，期间语义检索退化为纯关键词，完成后自动恢复）。通常仅在切换 embedding 模型后需要，确定继续？",
+  "rebuildVectorsConfirm": "将清空记忆、文件、对话历史和贴纸的向量，保留原件。后台按当前模型和回填范围重新生成向量，期间语义检索可能不完整。确认全部重建？",
   "fullRebuildConfirm": "将清空文件索引并全量重建（耗时取决于文件数量，期间文件检索可能不完整）。确定继续？",
   "rulesPanel": {
     "title": "记忆体系铁律",

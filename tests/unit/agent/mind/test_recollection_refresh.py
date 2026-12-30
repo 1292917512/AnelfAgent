@@ -186,7 +186,7 @@ async def test_completed_memory_still_goes_through_judgment_when_skill_stalls(wo
         finally:
             cancelled.set()
 
-    worker.recall.retriever = SimpleNamespace(_store=object())
+    worker.recall.retriever = SimpleNamespace(_store=SimpleNamespace(can_search_vectors=True))
     worker.recall.skills = SimpleNamespace(matcher=SimpleNamespace(match=slow))
     monkeypatch.setattr(refresh, "get_config_float", lambda key, default: 0.3)
     monkeypatch.setattr(refresh, "search_local", AsyncMock(return_value=[]))
@@ -308,7 +308,7 @@ async def test_local_branches_parallelize_and_filter_private_ownership(worker, m
     async def format_results(results, *args):
         return [RecallDelta("记忆", result.snippet, result.id, result.snippet) for result in results]
 
-    worker.recall.retriever = SimpleNamespace(_store=object())
+    worker.recall.retriever = SimpleNamespace(_store=SimpleNamespace(can_search_vectors=True))
     worker.recall.skills = SimpleNamespace(
         matcher=SimpleNamespace(match=match),
         store=SimpleNamespace(get=lambda name: skill if name == skill.name else None),

@@ -187,7 +187,7 @@ class TestLeanRecollection:
             release.set()
             return [{"id": 1, "role": "user", "content": "相关频道历史", "score": .95, "ts_ns": 1}]
 
-        data = SN(get_conversation_summary=AsyncMock(side_effect=read_summary),
+        data = SN(can_search_vectors=True, get_conversation_summary=AsyncMock(side_effect=read_summary),
                   related_conversation_scopes=AsyncMock(return_value=[("user", "qq:linked")]),
                   search_conversation_vector=AsyncMock(side_effect=search_history))
         mind.recollection.conversation_data = data
@@ -416,7 +416,7 @@ async def test_context_reads_overlap_and_skills_only_wait_for_plan(monkeypatch, 
     monkeypatch.setattr(recall_inputs, "extract_scopes_from_anything", lambda *args: [])
     monkeypatch.setattr(recall_inputs, "match_skills", skills)
     monkeypatch.setattr(recall_inputs, "recall_cross_channel", cross)
-    mind.recollection.memory_store = object()
+    mind.recollection.memory_store = SN(can_search_vectors=True)
     mind.recollection.conversation_data = SN(get_conversation_summary=lambda anything: read("summary", {"summary": "摘要"}))
     monkeypatch.setattr("agent.memory.self_profile.load_self_profile", AsyncMock(return_value=None))
     monkeypatch.setattr("agent.memory.self_profile.render_self_profile_block", lambda _, focus: "自身")
@@ -531,7 +531,7 @@ async def test_context_exit_drains_sibling_reads(monkeypatch, fail) -> None:
     monkeypatch.setattr(recall_inputs, "extract_related_scopes", lambda *args: [])
     monkeypatch.setattr(recall_inputs, "recall_cross_channel", AsyncMock(return_value=[]))
     monkeypatch.setattr(recall_inputs, "match_skills", lambda *args, **kwargs: wait("skills"))
-    mind.recollection.memory_store = object()
+    mind.recollection.memory_store = SN(can_search_vectors=True)
     monkeypatch.setattr("agent.memory.self_profile.load_self_profile", AsyncMock(return_value=None))
     monkeypatch.setattr("agent.memory.self_profile.render_self_profile_block", lambda _, focus: "")
     monkeypatch.setattr("agent.memory.reflection_lifecycle.load_confirmed_block", AsyncMock(return_value=""))

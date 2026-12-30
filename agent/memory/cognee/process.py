@@ -18,7 +18,7 @@ from core.path import project_root
 from core.process import ProcessGroup, spawn_owned_process
 
 from .diagnostics import WorkerDiagnostics, credential_values
-from .query_scope import current_query
+from .query_scope import RELEASE_TIMEOUT, current_query
 from .types import CogneePipelineError
 from .wire import encode
 
@@ -141,7 +141,7 @@ class CogneeProcess:
         try:
             scope = current_query.get() if method == "recall" else None
             if scope is not None:
-                scope.releases[id(self)] = lambda: self.call("release_query", scope.identity, timeout=2)
+                scope.releases[id(self)] = lambda: self.call("release_query", scope.identity, timeout=RELEASE_TIMEOUT)
             message = json.dumps({"protocol": PROTOCOL_VERSION, "id": request_id, "method": method,
                                   "query_scope": scope.identity if scope else "",
                                   "args": encode(args), "kwargs": encode(kwargs)})

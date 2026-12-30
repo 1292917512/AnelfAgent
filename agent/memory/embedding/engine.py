@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Dict, Optional, Tuple
 from aiolimiter import AsyncLimiter
 
 from agent.vector_space import QueryVector, VectorSpace
+from core.cancellation import bounded_deadline, current_tool_deadline
 from core.config import get_config_float, get_config_int, register_configs_safe
 from core.log import log
 
@@ -344,10 +345,18 @@ class Embedder:
             request = space.pending[key] = _Query(task)
         request.readers += 1
         try:
-            vector = await read_shared_vector(request.task)
+            # 限制当前读者，保留其他消费者仍在等待的请求和独立的端点超时。
+            if current_tool_deadline.get() is None:
+                vector = await read_shared_vector(request.task)
+            else:
+                remaining = bounded_deadline(float("inf"), reserve=1.0) - time.monotonic()
+                async with asyncio.timeout(max(0.0, remaining)):
+                    vector = await read_shared_vector(request.task)
             if vector is None:
                 return None
             return QueryVector(vector, identity) if identity else vector.copy()
+        except TimeoutError:
+            return None
         finally:
             request.readers -= 1
             if not request.readers:

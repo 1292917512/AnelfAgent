@@ -2499,17 +2499,28 @@ def test_embedding_error_classification_survives_sdk_pipeline_and_worker() -> No
             assert issue_reason(error_text(exc)) == reason
             assert retryable(exc) is retry
             assert retryable(exc, multiple_sources=True) is (retry or reason == "context")
-    assert not retryable(EmbeddingException("provider declined input", status_code=400))
+    declined = EmbeddingException("provider declined input", status_code=400)
+    assert not retryable(declined)
+    assert not retryable(CogneePipelineError("worker", *error_details(declined)))
 
 
 def test_retry_policy_rejects_permanent_nested_failures():
-    from agent.memory.cognee.errors import retryable
+    from agent.memory.cognee.errors import error_details, retryable
+    from agent.memory.cognee.types import CogneePipelineError
 
     wrapped = RuntimeError("pipeline failed")
     wrapped.__cause__ = ValueError("invalid JSON")
     assert not retryable(wrapped)
     assert not retryable(asyncio.CancelledError())
     assert retryable(TimeoutError("temporary"))
+    for problem in (ValueError, TypeError, TimeoutError, ConnectionError):
+        wrapped.__cause__ = problem("private inner payload")
+        outer = RuntimeError("indexing failed")
+        outer.__cause__ = wrapped
+        received = CogneePipelineError("worker", *error_details(outer))
+        assert "private" not in str(received)
+        assert received.error_class == problem.__name__
+        assert retryable(received) == retryable(outer)
 
 
 @pytest.mark.parametrize("error_class,expected", [

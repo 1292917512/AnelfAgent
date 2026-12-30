@@ -628,7 +628,9 @@ class MemoryRetriever:
         reference_dirs = reference_note_dirs()
 
         async def _lane(q: str, targeted: bool) -> List[MemorySearchResult]:
-            vec = query_vec if q == query else await self._embedder.embed_query(q)
+            vec = query_vec
+            if q != query:
+                vec = await self._embedder.embed_query(q) if self._store.can_search_vectors else None
             return await federated_search(
                 self._store.search_unified(
                     query=q, query_vec=vec, query_tags=query_tags,

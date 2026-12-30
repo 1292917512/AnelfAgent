@@ -7,7 +7,7 @@ from dataclasses import asdict
 from difflib import unified_diff
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Literal, Optional
 from uuid import uuid4
 
 from agent.memory.memory_types import GOAL_SOURCE, MemorySearchResult
@@ -814,6 +814,22 @@ class MemoryService:
             health["embedding_pending"] = pending
         health["cognee"] = await self.get_cognee_status()
         return health
+
+    async def recover_embedding_index(self, index: Literal["memory", "conversations"]) -> dict[str, Any]:
+        """显式恢复一个受阻的文本索引，不清理其他卷、贴纸或共享模型缓存。"""
+        from agent.memory.embedding import wake_embedding_worker
+
+        rt = require_runtime()
+        if not rt.embedder or not rt.embedder.available:
+            raise ValueError("文本向量模型未就绪，保留现有索引")
+        if index == "memory" and rt.memory_store:
+            cleared = await rt.memory_store.rebuild_embeddings(only_if_blocked=True)
+        elif index == "conversations":
+            cleared = {"conversations": await rt.data_center.sqlite.clear_conversation_embeddings(only_if_blocked=True)}
+        else:
+            raise ValueError("待恢复的文本索引不可用")
+        wake_embedding_worker()
+        return {"ok": True, "cleared": cleared}
 
     async def rebuild_embeddings(self) -> Dict[str, Any]:
         """切换 embedding 模型后的全量向量重建。

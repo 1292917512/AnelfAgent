@@ -463,7 +463,8 @@ async def test_recall_rechecks_session_after_parallel_reads(monkeypatch):
             excluded.add("user_qq:1")
         return [{"id": int(scope[-1]), "content": "历史记录", "role": "user", "score": .9, "ts_ns": 2}]
 
-    storage = SimpleNamespace(related_conversation_scopes=AsyncMock(return_value=[]), search_conversation_vector=search)
+    storage = SimpleNamespace(can_search_vectors=True, related_conversation_scopes=AsyncMock(return_value=[]),
+                              search_conversation_vector=search)
     result = await recall_cross_channel(
         [{"role": "user", "content": "帮我查一下之前的项目排期和实施方案"}], "user_webui:3",
         config=MindConfig(), pfc=pfc, conversation_data=storage, embedder=SimpleNamespace(available=True), query_vec=[1.],
@@ -493,7 +494,7 @@ async def test_history_gate_uses_conversation_and_concurrent_searches(proceed, m
         return [{"id": 11, "content": "已在当前上下文的项目事实", "role": "assistant", "score": .99, "ts_ns": 1},
                 {"id": 12, "content": "其他会话中的项目实施依据", "role": "user", "score": .9, "ts_ns": 2}]
 
-    storage = SimpleNamespace(related_conversation_scopes=AsyncMock(return_value=[]),
+    storage = SimpleNamespace(can_search_vectors=True, related_conversation_scopes=AsyncMock(return_value=[]),
                               search_conversation_vector=AsyncMock(side_effect=search))
     pfc = _pfc()
     pfc.channel_snapshots = {adapter: ChannelSnapshot(active_scopes={
@@ -620,7 +621,7 @@ async def test_cancelling_cross_recall_preserves_shared_embedding(monkeypatch):
     pfc = _pfc()
     pfc.channel_snapshots = {"qq": ChannelSnapshot(active_scopes={"user_qq:1": ScopeActivity(time.time(), "项目")})}
     mind = SimpleNamespace(config=MindConfig(), embedder=SimpleNamespace(available=True), pfc=pfc,
-        conversation_data=SimpleNamespace(related_conversation_scopes=AsyncMock(return_value=[])))
+        conversation_data=SimpleNamespace(can_search_vectors=True, related_conversation_scopes=AsyncMock(return_value=[])))
     task = asyncio.create_task(recall_cross_channel(
         [{"role": "user", "content": "帮我查询之前项目实施方案的相关资料"}], "group_webui:1", query_vec_task=vector,
         config=mind.config, pfc=mind.pfc, conversation_data=mind.conversation_data, embedder=mind.embedder))

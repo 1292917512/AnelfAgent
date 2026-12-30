@@ -117,8 +117,8 @@ async def recall_cross_channel(
             async with asyncio.timeout_at(deadline):
                 candidates = await _recall_candidates(config, pfc, conversation_data, current_scope, user_scope, clues)
                 matches = {scope: locate_source(scope, activity, clues) for scope, activity, _ in candidates}
-                if not candidates or ((len(query) < 10 or not embedder.available)
-                                      and not any(match.located for match in matches.values())):
+                use_vector = bool(candidates) and conversation_data.can_search_vectors and embedder.available
+                if (len(query) < 10 or not use_vector) and not any(match.located for match in matches.values()):
                     run.detail = "没有其他候选会话"
                     return []
                 decision = await assess_optional_work(
@@ -136,7 +136,7 @@ async def recall_cross_channel(
                 if not decision.run:
                     run.status, run.detail = "skipped", decision.describe()
                     return []
-                if not embedder.available:
+                if not use_vector:
                     query_vec = None
                 elif query_vec_task is not None or query_vec is None:
                     query_vec = await recall_vector(embedder, query, deadline=deadline, shared=query_vec_task)

@@ -64,7 +64,8 @@ async def search_local(retriever: MemoryRetriever, query: str, *,
     selection = AutoRecall(focus=focus)
     embedder = retriever._embedder
     vector: list[float] | None = None
-    async with prefetch_vector(embedder, query, deadline=deadline, shared=query_vec_task) as shared:
+    async with prefetch_vector(embedder, query, deadline=deadline, shared=query_vec_task,
+                               enabled=retriever._store.can_search_vectors) as shared:
         async def finish(contents: Iterable[str]) -> list[float] | None:
             nonlocal vector
             cutoff = deadline

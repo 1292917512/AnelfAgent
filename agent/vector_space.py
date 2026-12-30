@@ -167,7 +167,10 @@ class VectorIndex:
             raise ValueError("向量空间已由其他写入者绑定，暂停本批回填")
         self.stored = space
 
-    async def clear(self, db: aiosqlite.Connection) -> None:
+    async def clear(self, db: aiosqlite.Connection, *, only_if_blocked: bool = False) -> None:
+        """由所在卷的写事务调用。定向恢复在持锁后复核，避免旧页面清掉已经恢复的索引。"""
+        if only_if_blocked and (self.active is None or not self.status()["rebuild_required"]):
+            raise ValueError("当前向量模型未就绪或索引已无需重建，请刷新检查")
         self._generation += 1
         await db.execute("DELETE FROM embedding_space")
         self.stored = None

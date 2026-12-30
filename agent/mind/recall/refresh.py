@@ -219,7 +219,8 @@ class DialogueRecollection:
                 deltas.append(RecallDelta("相关技能候选", text, f"skill:{skill.name}", text))
             return deltas
 
-        async with prefetch_vector(self.recall.embedder, query, deadline=deadline) as vector_task:
+        async with prefetch_vector(self.recall.embedder, query, deadline=deadline,
+                                   enabled=retriever._store.can_search_vectors) as vector_task:
             # 技能只持有自己的等待句柄。停止等待后匹配器仍可按关键词打分。
             skill_vector = asyncio.shield(vector_task) if vector_task is not None else None
             primary = asyncio.create_task(memory(), name="memory.dialogue.lookup")

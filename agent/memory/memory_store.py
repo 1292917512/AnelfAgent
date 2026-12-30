@@ -153,6 +153,11 @@ class MemoryStore(BaseEntity):
         return self._conn.initialized
 
     @property
+    def can_search_vectors(self) -> bool:
+        """卷未打开时允许预取。加载后按当前模型与卷标记判断，检索时仍校验实际查询向量。"""
+        return self._conn.db is None or self._conn.vectors.usable
+
+    @property
     def _fts_available(self) -> bool:
         return self._conn.fts_available
 
@@ -2028,9 +2033,9 @@ class MemoryStore(BaseEntity):
         """统计待后台 worker 回填向量的行数（memories / chunks）。"""
         return await self._embeddings.pending()
 
-    async def rebuild_embeddings(self) -> Dict[str, int]:
+    async def rebuild_embeddings(self, *, only_if_blocked: bool = False) -> Dict[str, int]:
         """显式清空向量及空间绑定，保留原件和全文索引。"""
-        return await self._embeddings.clear()
+        return await self._embeddings.clear(only_if_blocked=only_if_blocked)
 
     # ------------------------------------------------------------------
     # 工具错误追踪（委托 ToolErrorTracker）

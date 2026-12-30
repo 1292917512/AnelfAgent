@@ -212,6 +212,18 @@ async def rebuild_embeddings() -> Dict[str, Any]:
     """清空全部向量数据并按当前配置的域模型后台重建（切换 embedding 模型后调用）。"""
     return await _mem_svc.rebuild_embeddings()
 
+
+@router.post("/embedding/recover/{index}")
+async def recover_embedding_index(index: Literal["memory", "conversations"]) -> Dict[str, Any]:
+    """仅重建所选的受阻文本索引。"""
+    try:
+        return await _mem_svc.recover_embedding_index(index)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
 # ── 长期记忆 (LTM) ──────────────────────────────────────────────────
 
 @router.get("/ltm")

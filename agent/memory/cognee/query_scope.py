@@ -22,6 +22,8 @@ from .ports import RecallBackend
 from .types import CogneeRecallItem
 from .wire import encode
 
+RELEASE_TIMEOUT = 2.0
+
 
 @dataclass
 class QueryScope:

@@ -166,6 +166,7 @@ export const memoryApi = {
     resync: (force = false) => api.post<MemoryIndexSyncResult | { error: string }>("/memory/index/resync", null, { params: { force } }),
     cleanCache: () => api.post("/memory/index/clean-cache"),
     rebuildVectors: () => api.post("/memory/embedding/rebuild"),
+    recoverVectors: (index: "memory" | "conversations") => api.post(`/memory/embedding/recover/${index}`),
   },
   documents: {
     contentUrl: (name: string) => `/api/memory/documents/content?${new URLSearchParams({ name })}`,

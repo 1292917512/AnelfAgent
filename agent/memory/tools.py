@@ -16,7 +16,7 @@ Model Experience：指定标签可显式穿透归档并查看状态；forget 返
 Token effect：每条归档结果增加时间与原因，拒绝归档时增加短提示，无新增模型调用。
 Cache effect：只进入工具结果，不改变召回范围或稳定前缀。
 合并工具只报告实际重定向的编号，另列跳过项。每个跳过项增加几个 token，仅影响工具结果。
-模型可见：记忆标签可直接传回读取结果的字符串数组，兼容逗号分隔文本，召回区分加权与硬过滤。
+模型可见：记忆标签可直接传回字符串数组，兼容序列化数组和逗号文本。超时前保留已核验的召回材料并标记覆盖范围。
 Token 影响：每个标签字段的联合类型增加数十个静态 token，不增加模型调用。
 缓存影响：工具签名更新后首次请求重建对应缓存，签名不含运行数据，后续可复用。
 """
@@ -29,6 +29,7 @@ import re
 import time
 from typing import Any, Dict, NamedTuple, Optional, TypeAlias
 
+from core.cancellation import bounded_deadline
 from core.config import get_config_float, get_config_int
 from core.entity import EntityRegistry
 from core.latebind import LateBinding
@@ -50,6 +51,7 @@ from .note_references import Reference
 from .probe import deep_probe_hub
 from .provenance import merge_metadata, note_origin, recall_provenance, visible_provenance
 from .recall_format import format_recall_result
+from .recall_policy import EVIDENCE_WINDOW, MATERIAL_RESERVE
 from .recall_search import prepare_query
 from .store.tag_intel import ASSOC_PREFIXES, ENTITY_PREFIXES
 from .tag_gate import enforce_tag_gate
@@ -353,8 +355,22 @@ async def memorize(
 
 
 def _normalize_tags(tags: TagInput) -> list[str]:
-    """数组元素是完整标签，仅分隔旧版文本输入。统一标点和空白，按首次出现顺序去重。"""
-    values = re.split(r"[,，]", tags) if isinstance(tags, str) else tags or []
+    """数组元素是完整标签。结构化输入损坏时拒绝整个参数，避免部分标签进入写入或过滤。"""
+    values: list[str]
+    if isinstance(tags, str):
+        text = tags.strip()
+        if text.startswith(("[", "{")):
+            try:
+                decoded = json.loads(text)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError("标签数组格式无效，请传完整的 JSON 字符串数组") from exc
+            if not isinstance(decoded, list) or not all(isinstance(item, str) for item in decoded):
+                raise ValueError("标签必须为字符串数组或逗号分隔文本")
+            values = decoded
+        else:
+            values = re.split(r"[,，]", text)
+    else:
+        values = tags or []
     normalized = (re.sub(r"\s+", " ", raw.strip().replace("：", ":")) for raw in values)
     return list(dict.fromkeys(tag for tag in normalized if tag))
 
@@ -563,8 +579,9 @@ async def recall(
         if lexical_sources:
             from .evidence_followup import follow_evidence
 
+            remaining = bounded_deadline(EVIDENCE_WINDOW + MATERIAL_RESERVE) - time.monotonic()
             results = await follow_evidence(store, query, consumer_scope, results, results, limit=limit,
-                                            deadline=asyncio.get_running_loop().time() + 1.15,
+                                            deadline=asyncio.get_running_loop().time() + remaining,
                                             mode="local", lexical_sources=lexical_sources)
         results = await verify_sources(store, results)
         deep_probe_hub.record(consumer_scope, results=results)

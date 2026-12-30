@@ -296,6 +296,14 @@ class TestFilterTags:
             current = await store.get(mid)
             assert current and current.tags == saved["tags"] and current.version == saved["version"]
             assert (await apply("topic:one，project:river", saved["version"]))["tags"] == original["tags"]
+            encoded = json.dumps(["topic:one,two", "project:river"])
+            restored = await apply(encoded, 0)
+            assert restored["tags"] == ["topic:one,two", "project:river"]
+            for malformed in ('["topic:one",', '["private", 4]', '{"tag":"private"}'):
+                rejected = await apply(malformed, 0)
+                assert rejected["cause"] == "param" and "private" not in rejected["error"]
+            current = await store.get(mid)
+            assert current and current.version == restored["version"] and current.tags == restored["tags"]
         finally:
             EntityRegistry.unregister(name)
 
@@ -313,6 +321,8 @@ class TestFilterTags:
             filter_any=["type:fact", "type:event"], filter_not=["state:old"],
         ))
         assert [row["memory_id"] for row in result["results"]] == [saved["id"]]
+        filtered = json.loads(await bound_store.recall("taganchor", filter_tags=json.dumps(saved["tags"])))
+        assert [row["memory_id"] for row in filtered["results"]] == [saved["id"]]
 
     async def test_label_lookup_failure_does_not_remove_explicit_filter(
         self, bound_store, store: MemoryStore, monkeypatch: pytest.MonkeyPatch,

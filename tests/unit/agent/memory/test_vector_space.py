@@ -128,6 +128,8 @@ async def test_same_width_switch_across_restart_keeps_text_and_original_vectors(
 
 
 async def test_unlabelled_old_space_stays_readable_by_text_until_rebuild(tmp_path: Path, model) -> None:
+    from agent.memory.recall_search import prepare_query
+
     engine, client = model
     path = str(tmp_path / "legacy.db")
     store = MemoryStore(path)
@@ -149,9 +151,13 @@ async def test_unlabelled_old_space_stays_readable_by_text_until_rebuild(tmp_pat
         hits = await store.search_unified("blueharbor", unused)
         assert [hit.snippet for hit in hits] == ["blueharbor"]
         assert (await store.get_health_status())["embedding_indexes"]["memory"]["state"] == "unverified"
+        assert (await prepare_query(store, engine, "fresh question", []))[1] is None
         assert await store.backfill_embeddings(engine) == 0 and client.calls == 1
-        assert (await store.rebuild_embeddings())["memories"] == 1
+        assert (await store.rebuild_embeddings(only_if_blocked=True))["memories"] == 1
         assert await store.backfill_embeddings(engine) == 2
+        with pytest.raises(ValueError):
+            await store.rebuild_embeddings(only_if_blocked=True)
+        assert (await prepare_query(store, engine, "fresh question", []))[1] is not None
     finally:
         await store.close()
 
@@ -198,8 +204,12 @@ async def test_conversations_share_model_identity_but_rebuild_their_own_volume(t
         query = await engine.embed_query("blueharbor")
         assert not await db.search_conversation_vector("user", "qq:42", query, skip_recent=0)
         assert (await db.conversation_embedding_status())["state"] == "incompatible"
-        assert await db.clear_conversation_embeddings() == 2
+        assert not db.can_search_vectors
+        assert await db.clear_conversation_embeddings(only_if_blocked=True) == 2
         assert await db.backfill_conversation_embeddings(engine) == 2
+        with pytest.raises(ValueError):
+            await db.clear_conversation_embeddings(only_if_blocked=True)
+        assert db.can_search_vectors
         hits = await db.search_conversation_vector("user", "qq:42", query, skip_recent=0)
         assert [hit["content"] for hit in hits] == ["blueharbor"]
     finally:

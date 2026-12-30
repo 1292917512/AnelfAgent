@@ -531,7 +531,7 @@ async def recall_conversation(
         results: list[dict] = []
 
         deps = _deps()
-        if deps is not None and deps.embedder:
+        if deps is not None and deps.embedder and sqlite.can_search_vectors:
             query_vec = await deps.embedder.embed_query(query)
             if query_vec:
                 results = await sqlite.search_conversation_vector(

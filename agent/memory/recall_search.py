@@ -90,8 +90,12 @@ async def recall_vector(
 async def prefetch_vector(
     embedder: Embedder, query: str, *, deadline: float | None,
     shared: asyncio.Future[list[float] | None] | None = None,
+    enabled: bool = True,
 ) -> AsyncIterator[asyncio.Future[list[float] | None] | None]:
     """借用已有预取或启动本次查询，退出时只释放自己创建的任务。"""
+    if not enabled:
+        yield None
+        return
     if shared is not None or not query:
         yield shared
         return
@@ -118,7 +122,7 @@ async def prepare_query(
     """主动召回与诊断共用查询准备，显式权重标签优先于自动识别的提及。"""
     if not query:
         return tags or None, None
-    if embedder is None:
+    if embedder is None or not store.can_search_vectors:
         mentions, vector = await _query_mentions(store, query), None
     else:
         mentions, vector = await asyncio.gather(_query_mentions(store, query), embedder.embed_query(query))
@@ -154,7 +158,9 @@ class RecallSearch:
     def prefetch(self, query: str) -> None:
         """每个问题只启动一个向量等待者，生命周期由本轮召回统一管理。"""
         primary = query == self.query
-        if query in self._vectors or (primary and self.base_vec is not None and self.shared_vector is None):
+        if not self.store.can_search_vectors or query in self._vectors:
+            return
+        if primary and self.base_vec is not None and self.shared_vector is None:
             return
         self._vectors[query] = self.start(recall_vector(
             self.embedder, query, deadline=self.deadline, shared=self.shared_vector if primary else None,
@@ -167,7 +173,9 @@ class RecallSearch:
         pending = self._vectors.get(query)
 
         async def resolve(_: Iterable[str]) -> _Vector:
-            vec = await read_shared_vector(pending) if pending is not None else self.base_vec
+            vec = self.base_vec if query == self.query else None
+            if pending is not None:
+                vec = await read_shared_vector(pending)
             if primary:
                 self.base_vec = vec
             return vec

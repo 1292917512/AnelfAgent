@@ -14,10 +14,11 @@ _PERMANENT_ERRORS = _ACCESS_ERRORS | {
     "ValueError", "TypeError", "EmbeddingEncodingError", "NotFoundError",
     "BadRequestError", "UnprocessableEntityError", "LLMPaymentRequiredError",
     "BudgetExceededError", "ValidationError",
-    "IncompleteOutputException", "InstructorRetryException",
+    "IncompleteOutputException", "InstructorRetryException", "NonRetryableHTTPError", "CancelledError",
 }
 _POLICY_ERRORS = frozenset({"ContentPolicyFilterError", "ContentPolicyViolationError"})
 _SOURCE_ERRORS = _POLICY_ERRORS | _CONTEXT_ERRORS
+_TRANSIENT_ERRORS = frozenset({"TimeoutError", "ConnectionError", "RateLimitError"})
 _EMBEDDING_TIMEOUT = "Embedding request timed out."
 _POLICY_MESSAGE = "模型服务拒绝本次内容抽取，保留原始记录"
 _POLICY_CODE = re.compile(r"""["'](?:code|type)["']\s*:\s*["'](?:cyber_policy|content_policy_violation)["']""")
@@ -79,25 +80,35 @@ def visible_error(message: str) -> str:
     return message
 
 
-def retryable(error: BaseException, *, multiple_sources: bool = False) -> bool:
-    """按异常链分类。内容相关拒绝只允许多来源批次按现有预算缩小范围。"""
+def _retry_class(error: BaseException) -> str:
+    """本地决策与进程间传输共用分类，异常对象及其上下文留在原进程。"""
+    fallback = ""
     for current in _causes(error):
-        if isinstance(current, (ValueError, TypeError, asyncio.CancelledError)):
-            return False
         error_type = type(current).__name__
         cause = _error_class(current)
-        if error_type in _SOURCE_ERRORS or cause in _SOURCE_ERRORS:
-            return multiple_sources
-        if error_type in _PERMANENT_ERRORS or cause in _PERMANENT_ERRORS:
-            return False
+        if cause in _SOURCE_ERRORS or cause in _PERMANENT_ERRORS:
+            return cause
+        if error_type in _SOURCE_ERRORS or error_type in _PERMANENT_ERRORS:
+            return error_type
+        for base in (ValueError, TypeError, asyncio.CancelledError):
+            if isinstance(current, base):
+                return base.__name__
         status = getattr(current, "status_code", None)
         # Cognee 的流水线包装统一使用 422；重试依据应是它携带的根因。
         pipeline_wrapper = error_type in {"PipelineRunFailedError", "CognifyFailedError"} or (
             error_type == "EmbeddingException" and status == 422
         )
         if not pipeline_wrapper and isinstance(status, int) and 400 <= status < 500 and status not in {408, 409, 429}:
-            return False
-    return True
+            return "NonRetryableHTTPError"
+        if not fallback or cause in _TRANSIENT_ERRORS:
+            fallback = cause
+    return fallback
+
+
+def retryable(error: BaseException, *, multiple_sources: bool = False) -> bool:
+    """内容相关拒绝只允许多来源批次按现有预算缩小范围。"""
+    cause = _retry_class(error)
+    return multiple_sources if cause in _SOURCE_ERRORS else cause not in _PERMANENT_ERRORS
 
 
 class CogneeConfigError(ValueError):
@@ -124,10 +135,10 @@ def safe_output_error(exc: Exception) -> Exception:
 
 
 def error_details(exc: BaseException) -> tuple[str, str]:
-    """分别保留重试分类和错误正文，跨进程传输时不重复拼接异常类型。"""
+    """跨进程保留可判定的异常类别。只取外层已处理的正文，避免回显内层请求和原文。"""
     exc = next(_causes(exc))
     name = type(exc).__name__
-    cause = _error_class(exc)
+    cause = _retry_class(exc)
     if cause in _POLICY_ERRORS:
         return cause, _POLICY_MESSAGE
     if hasattr(exc, "error_message"):

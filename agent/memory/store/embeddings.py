@@ -70,14 +70,14 @@ class EmbeddingStore:
             chunks = await fetch_count(db, f"SELECT COUNT(*) FROM chunks WHERE {_PENDING_CHUNK}")
         return {"memories": mem, "chunks": chunks}
 
-    async def clear(self) -> dict[str, int]:
+    async def clear(self, *, only_if_blocked: bool = False) -> dict[str, int]:
         """失效活跃与归档记忆、文档分块及缓存中的全部向量，供显式重建。
 
         后台 worker 只回填活跃记忆和分块；归档记忆恢复为活跃后再进入回填。
         """
         db = await self._conn.get_db()
         async with self._conn.tx(db):
-            await self._conn.vectors.clear(db)
+            await self._conn.vectors.clear(db, only_if_blocked=only_if_blocked)
             mem = (await db.execute("UPDATE memories SET embedding_blob=NULL WHERE embedding_blob IS NOT NULL")).rowcount
             archived = (await db.execute(
                 "UPDATE memories_archive SET embedding_blob=NULL WHERE embedding_blob IS NOT NULL"

@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, it, vi } from "vitest";
 import { AxiosHeaders } from "axios";
@@ -7,7 +7,7 @@ import i18n from "@/i18n";
 import { memoryApi } from "@/lib/api";
 import { OverviewPanel } from "./OverviewPanel";
 
-it("distinguishes a blocked vector index from an empty queue without triggering a rebuild", async () => {
+it("recovers only the selected blocked index after confirmation and refreshes health", async () => {
   await i18n.changeLanguage("zh");
   const response = { status: 200, statusText: "OK", headers: {}, config: { headers: new AxiosHeaders() } };
   const health = {
@@ -23,6 +23,7 @@ it("distinguishes a blocked vector index from an empty queue without triggering 
   }).mockResolvedValue({ ...response, data: health });
   const status = vi.spyOn(memoryApi.index, "status").mockResolvedValue({ ...response, data: {} });
   const rebuild = vi.spyOn(memoryApi.index, "rebuildVectors");
+  const recover = vi.spyOn(memoryApi.index, "recoverVectors").mockResolvedValue({ ...response, data: { ok: true } });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = render(<MemoryRouter><QueryClientProvider client={client}><OverviewPanel /></QueryClientProvider></MemoryRouter>);
   try {
@@ -30,8 +31,11 @@ it("distinguishes a blocked vector index from an empty queue without triggering 
     expect(screen.getByText(/记忆与文件的向量与当前模型不兼容/)).toBeTruthy();
     expect(screen.getByText(/对话历史的向量来源无法确认/)).toBeTruthy();
     expect(screen.queryByText("已全部同步")).toBeNull();
-    await client.invalidateQueries({ queryKey: ["memoryHealth"] });
+    fireEvent.click(screen.getByRole("button", { name: "仅重建对话历史向量" }));
+    expect(recover).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "确认" }));
     expect(await screen.findByText("已全部同步")).toBeTruthy();
+    expect(recover).toHaveBeenCalledExactlyOnceWith("conversations");
     expect(screen.queryByText("需重建")).toBeNull();
     expect(rebuild).not.toHaveBeenCalled();
   } finally {
@@ -40,5 +44,6 @@ it("distinguishes a blocked vector index from an empty queue without triggering 
     fetch.mockRestore();
     status.mockRestore();
     rebuild.mockRestore();
+    recover.mockRestore();
   }
 });

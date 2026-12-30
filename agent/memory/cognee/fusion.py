@@ -16,16 +16,17 @@ from typing import Any, Literal, Optional, TypedDict
 
 from pydantic import ValidationError
 
+from core.cancellation import bounded_deadline
 from core.config import get_config_float
 from core.log import log
 
 from ..memory_types import MemorySearchResult, excerpt
 from ..projection import canonical_tags, is_relation_dataset, projection_dataset
-from ..recall_policy import recall_timeout_seconds
+from ..recall_policy import EVIDENCE_WINDOW, MATERIAL_RESERVE, recall_timeout_seconds
 from ..tag_query import TagQuery
 from .config import CogneeConfig
 from .ports import RecallBackend
-from .query_scope import query_scope, recall_shared
+from .query_scope import RELEASE_TIMEOUT, query_scope, recall_shared
 from .types import CogneeIndexBusy, CogneeRecallItem
 
 
@@ -172,8 +173,11 @@ async def federated_search(
     tasks = [asyncio.create_task(read_native()), asyncio.create_task(read_cognee(), name="memory.cognee.recall")]
     try:
         budget = get_config_float("memory_probe_timeout_seconds", 60.0) if deep else recall_timeout_seconds()
-        done, _pending = await asyncio.wait(tasks, timeout=max(0.1, budget))
-        diagnostics.timed_out = bool(_pending)
+        # 外层时限从参数执行开始计费。为取消远端任务、核验来源和装配回执保留时间。
+        reserve = RELEASE_TIMEOUT + MATERIAL_RESERVE + (EVIDENCE_WINDOW if deep else 0)
+        end = bounded_deadline(max(0.1, budget), reserve=reserve)
+        done, pending = await asyncio.wait(tasks, timeout=max(0.0, end - time.monotonic()))
+        diagnostics.timed_out = bool(pending)
         for task in done:
             if not task.cancelled() and (error := task.exception()):
                 log(f"联邦召回通道失败，保留已完成结果: {error}", "DEBUG", tag="思维")
@@ -183,6 +187,8 @@ async def federated_search(
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if diagnostics.timed_out and diagnostics.cognee == "running":
+            diagnostics.cognee = "incomplete"
 
 
 async def search_cognee(

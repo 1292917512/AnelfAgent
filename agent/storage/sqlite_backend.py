@@ -1801,14 +1801,19 @@ class SqliteBackend:
             row, = await db.execute_fetchall(f"SELECT COUNT(*) FROM conversation_messages AS m WHERE {where}", params)
         return int(row[0])
 
+    @property
+    def can_search_vectors(self) -> bool:
+        """未打开时不提前排除语义检索。加载后对话卷独立判断兼容性。"""
+        return self._db is None or self._vectors.usable
+
     async def conversation_embedding_status(self) -> dict[str, object]:
         await self._get_db()
         return self._vectors.status()
 
-    async def clear_conversation_embeddings(self) -> int:
+    async def clear_conversation_embeddings(self, *, only_if_blocked: bool = False) -> int:
         """清空全部对话消息向量（切换 embedding 模型后由后台 worker 重建）。"""
         async with self._write_tx() as db:
-            await self._vectors.clear(db)
+            await self._vectors.clear(db, only_if_blocked=only_if_blocked)
             cursor = await db.execute(
                 "UPDATE conversation_messages SET embedding_blob=NULL "
                 "WHERE embedding_blob IS NOT NULL"

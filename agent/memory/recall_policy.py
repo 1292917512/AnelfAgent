@@ -29,6 +29,7 @@ _T = TypeVar("_T")
 _DEFAULT_PLAN_SECONDS = 30.0
 _DEFAULT_SEARCH_SECONDS = 5.0
 MATERIAL_RESERVE = 0.15
+EVIDENCE_WINDOW = 1.0
 
 
 def search_deadline(now: float, deadline: float) -> float:

@@ -86,7 +86,9 @@ async def test_candidates_retain_relevant_old_facts_and_cross_identity(monkeypat
         await text_started.wait()
         return [1, 0]
 
-    store = SimpleNamespace(search_fts=text_lane, search_vector=AsyncMock(return_value=[(old, 0.9)]))
+    store = SimpleNamespace(
+        can_search_vectors=True, search_fts=text_lane, search_vector=AsyncMock(return_value=[(old, 0.9)]),
+    )
     monkeypatch.setattr(dedup, "get_config_int", lambda key, default: 2)
     async with asyncio.timeout(3):
         candidates = await dedup.gather_dedup_candidates(store, SimpleNamespace(embed_query=embed), "搬家了")

@@ -147,7 +147,7 @@ async def gather_dedup_candidates(
             return []
 
     async def vector_lane() -> list[tuple[MemoryEntry, float]]:
-        if embedder is None:
+        if embedder is None or not store.can_search_vectors:
             return []
         try:
             vec = await embedder.embed_query(content)

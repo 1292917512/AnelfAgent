@@ -189,9 +189,12 @@ class Recollection:
                 else:
                     result.profile_blocks.append(block)
 
-        use_vector = policy.level in {"deep", "fast"} or get_config_bool("skills_enabled", True)
+        # 记忆卷受阻时不做推测性预取，技能和会话仍能在确认有候选后自行取向量。
+        use_vector = (self.memory_store is None or self.memory_store.can_search_vectors) and (
+            policy.level in {"deep", "fast"} or get_config_bool("skills_enabled", True)
+        )
         async with (
-            prefetch_vector(self.embedder, query if use_vector else "", deadline=deadline) as vector_task,
+            prefetch_vector(self.embedder, query, deadline=deadline, enabled=use_vector) as vector_task,
             asyncio.TaskGroup() as tasks,
         ):
             summary_task = tasks.create_task(summary())

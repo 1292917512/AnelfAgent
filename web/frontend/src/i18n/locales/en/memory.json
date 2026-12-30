@@ -109,12 +109,14 @@
     "memory": "Memory and files",
     "conversations": "Conversation history",
     "paused": "Rebuild needed",
+    "recover": "Rebuild only {{index}} vectors",
+    "confirm": "Clear the blocked index for {{index}} and regenerate vectors using the current text model and backfill range? Original records, other indexes and stickers will be preserved.",
     "unverified": "The vector model for {{index}} could not be verified. Existing data is preserved and keyword search is available. Rebuild vectors to enable semantic search with the current model.",
     "incompatible": "Vectors for {{index}} are incompatible with the current model. Vector reads and writes are paused for this index. Keyword search remains available. Switch back to the original model or rebuild vectors."
   },
   "embeddingText": "Text Vectors",
   "embeddingVision": "Vision Vectors",
-  "rebuildVectors": "Rebuild Vectors",
+  "rebuildVectors": "Rebuild all vectors",
   "cogneeStatus": "Cognee Memory Backend",
   "cogneeStatusSubtitle": "Knowledge graph projection and federated recall status",
   "cogneeInstalled": "Installation",
@@ -725,7 +727,7 @@
     "deleteConfirm": "Delete document \"{{name}}\"? Its index and file on disk will also be removed."
   },
   "dimsValue": "{{dims}} dims",
-  "rebuildVectorsConfirm": "This wipes ALL memory vectors and rebuilds with the current model (runs in background; semantic search degrades to keyword-only until done). Usually only needed after switching the embedding model. Continue?",
+  "rebuildVectorsConfirm": "Clear the vectors for memories, files, chat history and stickers? Originals are kept. Background indexing uses the current models and backfill settings. Semantic results may be incomplete until indexing finishes.",
   "fullRebuildConfirm": "This wipes the file index and rebuilds from scratch (duration depends on file count; file search may be incomplete meanwhile). Continue?",
   "rulesPanel": {
     "title": "Memory System Rules",

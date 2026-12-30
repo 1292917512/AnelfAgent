@@ -378,6 +378,10 @@ class ConversationData:
             visible_only=True, exclude_ids=exclude_ids, row_id=row_id,
         )
 
+    @property
+    def can_search_vectors(self) -> bool:
+        return self.router.sqlite.can_search_vectors
+
     async def search_conversation_vector(
         self,
         scope_type: str,
