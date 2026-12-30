@@ -70,7 +70,7 @@ DESKTOP_ACTIONS: List[DesktopAction] = [
     DesktopAction("desktop.drag", "拖拽", "从 x/y 拖到 x2/y2（均必填）、duration"),
     DesktopAction(
         "desktop.scroll", "滚动",
-        "amount（正数向上/负数向下）、x/y（可选，缺省在当前位置）",
+        "amount（非零滚轮格数，正上负下）、x/y（观察范围内的滚动位置）",
     ),
     DesktopAction(
         "desktop.type", "输入文本",

@@ -34,6 +34,7 @@ from agent.mind.execution.text_round import _handle_text_only_round
 from agent.mind.execution.tool_execution import _EarlyToolRunner
 from agent.mind.execution.tool_round import _handle_tool_round
 from agent.mind.execution.usage import _emit_context_usage
+from agent.mind.execution.voice_shortcuts import run_shortcut_step
 from agent.mind.recall.refresh import DialogueRecollection
 from agent.skills.execution import skill_execution
 from core.activity import ActivityHandle, activity_scope
@@ -209,6 +210,11 @@ async def _run_think_rounds(
         if state.completion_reason == "failed":
             await _finish_round(ctx, state)
             return
+        shortcut = await run_shortcut_step(ctx, state, safety_limit)
+        if shortcut is RoundOutcome.BREAK:
+            return
+        if shortcut is RoundOutcome.CONTINUE:
+            continue
         mind.set_phase(MindPhase.LLM_CALLING)
         # 流中早执行：只读调用在流继续生成时提前分发，工具轮按 id 回收
         early_runner = _EarlyToolRunner(

@@ -22,7 +22,7 @@ from core.tool_errors import ErrorCause, error_from_exception, tool_error
 from core.tool_registry import deferred_tool
 
 from .buffer import VisionFrame, get_vision_buffer
-from .capture import CapturedFrame
+from .capture import ScreenReadback
 from .control import change_source_state, source_catalog, watch_source
 from .framework import all_sources, capture_source, disabled_sources, get_source, is_enabled
 
@@ -45,6 +45,9 @@ def _frame_result(frame: VisionFrame, note: str, changed: bool, *, age: int | No
     if frame.frame_ref and screen is not None:
         location.update(frame_ref=frame.frame_ref, monitor=screen.monitor,
                         monitor_count=len(screen.monitors or []) - 1, window_bound=screen.window is not None)
+        if screen.isolated_window:
+            location["isolated_window"] = True
+            note += "，仅分享指定窗口，坐标从窗口图左上角起算"
         if screen.region is not None:
             location.update(region=screen.region, full_size=screen.full_size)
             note += "，desktop_act 按此局部图片左上角为原点定位"
@@ -73,7 +76,7 @@ async def vision_look(source: str = "screen", monitor: int | None = None,
 
 
 async def look(source: str, monitor: int | None, region: list[int] | None, active_window: bool,
-               *, expected: CapturedFrame | None = None) -> str:
+               *, expected: ScreenReadback | None = None) -> str:
     """主动查看与动作后回看共用捕获和判变，原始定位信息仅由执行器提供。"""
     src = get_source(source)
     if src is None:

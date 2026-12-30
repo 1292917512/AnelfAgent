@@ -1,4 +1,9 @@
-"""原生实时 WebSocket 的握手、收发和收尾。消费端直接读有界传输缓冲，不再复制事件队列。"""
+"""原生实时 WebSocket 的握手、收发和收尾。消费端直接读有界传输缓冲。
+
+模型可见：可选的三个无参数函数及有限任务回执，不能传入键鼠或截图参数。
+Token：默认不声明，启用后增加三个短函数描述与调用结果。
+缓存：声明仅随原生连接发送，不修改 Anelf 对话前缀。
+"""
 
 from __future__ import annotations
 
@@ -13,10 +18,43 @@ from websockets.exceptions import ConnectionClosedOK
 
 from core.log import log
 
-from .base import NativeEvent
+from .base import NativeEvent, NativeFunction
 
 SocketFactory = Callable[..., Awaitable[ClientConnection]]
 Message = dict[str, Any]
+
+
+def desktop_functions() -> list[Message]:
+    """仅提供无参数的委派、进度和停止。禁止供应商重写原话或直接派发输入。"""
+    return [
+        {"name": "anelf_" + name, "description": description,
+         "parameters": {"type": "object", "properties": {}}}
+        for name, description in (
+            ("delegate", "用户明确说桌面任务或桌面口令时，委派本轮用户语音定稿，由 Anelf 检查权限并执行。受理不表示完成。"),
+            ("status", "用户询问桌面进度时，查询本通话动作的有限执行事实。"),
+            ("stop", "用户明确要求停止时，核实本轮定稿与当前桌面任务的停止状态。"),
+        )
+    ]
+
+
+def native_functions(entries: object) -> tuple[NativeFunction, ...]:
+    if not isinstance(entries, list):
+        return ()
+    calls = []
+    for entry in entries[:16]:
+        if not isinstance(entry, dict) or entry.get("type", "function_call") != "function_call":
+            continue
+        name, cid = entry.get("name"), entry.get("call_id", entry.get("id"))
+        if not isinstance(name, str) or not 1 <= len(name) <= 64 or not isinstance(cid, str) or not 1 <= len(cid) <= 128:
+            continue
+        args = entry.get("arguments", entry.get("args", {}))
+        if isinstance(args, str) and len(args) <= 128:
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = None
+        calls.append(NativeFunction(name, cid, args == {}))
+    return tuple(calls)
 
 
 class NativeSocket(ABC):
@@ -25,6 +63,11 @@ class NativeSocket(ABC):
     def __init__(self, ws_factory: SocketFactory | None) -> None:
         self._factory = ws_factory or connect
         self._ws: ClientConnection | None = None
+        self.desktop_tools = False
+        self._input_turn = 0
+
+    def bind_input(self, turn_id: int) -> None:
+        self._input_turn = turn_id
 
     async def _open(
         self, url: str, setup: Message, *, ready: Callable[[Message], bool],

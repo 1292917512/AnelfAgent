@@ -29,7 +29,7 @@ from core.config import ConfigManager, get_config
 from core.registration import belongs_to, record_mapping
 
 from .buffer import VisionFrame, get_vision_buffer
-from .capture import CapturedFrame
+from .capture import CapturedFrame, ScreenReadback
 
 _SOURCES: Dict[str, "VisualSource"] = {}
 
@@ -65,7 +65,7 @@ class VisualSource:
         return None
 
     async def capture_view(self, monitor: int | None, region: tuple[int, int, int, int] | None,
-                           active_window: bool, *, expected: CapturedFrame | None = None) -> Optional[CapturedFrame]:
+                           active_window: bool, *, expected: ScreenReadback | None = None) -> Optional[CapturedFrame]:
         """按需选择屏幕或窗口，不支持时不能悄悄退回整幅画面。"""
         raise ValueError("此视觉源不支持指定显示器或局部取景")
 
@@ -181,7 +181,7 @@ def pollable_sources() -> List[VisualSource]:
 async def capture_source(
     source: VisualSource, *, sampled: bool = False, monitor: int | None = None,
     region: tuple[int, int, int, int] | None = None, active_window: bool = False,
-    expected: CapturedFrame | None = None,
+    expected: ScreenReadback | None = None,
 ) -> tuple[VisionFrame, bool] | None:
     """主动观察和监视走同一取帧流程，停用或更换期间返回的画面作废。"""
     key = source.key
@@ -195,6 +195,10 @@ async def capture_source(
         frame = await source.capture()
     if frame is None or pending.revoked or get_source(key) is not source or not is_enabled(key):
         return None
+    if key == "screen" and buffer.screen_binding:
+        if not frame.isolated_window:
+            raise PermissionError("当前屏幕源不支持独立窗口捕获")
+        buffer.screen_binding.require(frame.window)
     return await buffer.ingest_capture(key, frame, sampled=sampled)
 
 
@@ -211,11 +215,15 @@ async def vision_ingest_frame(path: str, source: str, *, width: int = 0, height:
     )
 
 
-def resolve_screen_frame(frame_ref: str) -> CapturedFrame | None:
-    """按本机截屏工具返回的引用取得仍可用于输入定位的原帧。"""
+def resolve_screen_frame(frame_ref: str | None) -> CapturedFrame | None:
+    """按引用取得本机原帧。仅旧版绝对坐标显式传 None 时使用最近一次观察。"""
     if get_source("screen") is None or not is_enabled("screen"):
         return None
-    return get_vision_buffer().screen_capture_for(frame_ref)
+    buffer = get_vision_buffer()
+    if frame_ref is None:
+        state = buffer.sources.get("screen")
+        return state.latest.screen_capture if state else None
+    return buffer.screen_capture_for(frame_ref)
 
 
 def validate_source_name(name: str) -> str:

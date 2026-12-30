@@ -1,6 +1,7 @@
 /** 实时语音通话的连接、重挂与会话状态。 */
 import i18n from "@/i18n";
 import { CAPTURE_RATE, RealtimeAudio } from "./realtime-audio";
+import type { VoiceDesktopReceipt, VoiceDesktopTask } from "./types";
 
 export type RtState = "listening" | "thinking" | "speaking";
 
@@ -21,6 +22,9 @@ export interface RealtimeVoiceCallbacks {
   /** 上行输入电平（0..1，麦克风 RMS；约每帧回调一次） */
   onLevel?: (level: number) => void;
   onAudioDone?: (turnId: number, interrupted: boolean) => void;
+  onDesktop?: (receipt?: VoiceDesktopReceipt) => void;
+  onDesktopTask?: (state?: VoiceDesktopTask) => void;
+  onDesktopMode?: (enabled: boolean) => void;
   onError?: (message: string, level?: string) => void;
   onReconnecting?: (connecting: boolean) => void;
   onClose?: () => void;
@@ -62,6 +66,8 @@ export class RealtimeVoiceClient {
   private inputOpen = false;
   private releasing = false;
   private latestTurn = 0;
+  private desktopRevision = 0;
+  private desktopId = "";
   private captionRole = "";
 
   constructor(
@@ -89,7 +95,10 @@ export class RealtimeVoiceClient {
         // 不让过期语音跟在新一轮输入后到达。队列恢复后只发送新帧。
         const queued = this.socket.bufferedAmount;
         if (queued > CAPTURE_RATE * 2) {
-          if (!this.congested) this.cb.onError?.(i18n.t("call.slowUpload", { ns: "chat" }), "info");
+          if (!this.congested) {
+            this.send({ action: "voice_gap" });
+            this.cb.onError?.(i18n.t("call.slowUpload", { ns: "chat" }), "info");
+          }
           this.congested = true;
           return;
         }
@@ -220,7 +229,7 @@ export class RealtimeVoiceClient {
     this.cb.onClose?.();
   }
 
-  private send(message: { action: string; active?: boolean; call_mode?: CallMode }): void {
+  private send(message: { action: string; active?: boolean; call_mode?: CallMode; enabled?: boolean; operation_id?: string }): void {
     if ((this.active || message.action === "voice_end") && this.socket?.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify(message));
     }
@@ -256,13 +265,46 @@ export class RealtimeVoiceClient {
   setCallMode(mode: CallMode): void {
     if (mode === this.mode) return;
     this.pttPressed = false;
+    this.cb.onDesktopMode?.(false);
     this.mode = mode;
     this.updateMic();
+  }
+
+  setDesktopMode(enabled: boolean): void {
+    if (this.mode === "ptt") this.send({ action: "voice_desktop_mode", enabled });
+  }
+
+  stopDesktop(operationId: string): void {
+    if (operationId && operationId === this.desktopId) {
+      this.send({ action: "voice_desktop_stop", operation_id: operationId });
+    }
+  }
+
+  private desktopEvent(msg: RtEvent): void {
+    const { state, operation_id: operationId, revision } = msg;
+    if (typeof operationId !== "string" || !operationId || typeof revision !== "number" ||
+        !Number.isSafeInteger(revision) || revision <= this.desktopRevision) return;
+    if (state !== "running" && state !== "paused" && state !== "verifying" &&
+        state !== "stopping" && state !== "settled") return;
+    this.desktopRevision = revision;
+    this.desktopId = state === "settled" ? "" : operationId;
+    this.cb.onDesktop?.({
+      operationId, state,
+      completed: typeof msg.completed === "number" ? msg.completed : undefined,
+      total: typeof msg.total === "number" ? msg.total : undefined,
+      inputReleased: typeof msg.input_released === "boolean" ? msg.input_released : undefined,
+      partial: msg.input_outcome === "partial",
+      notStarted: msg.input_outcome === "not_started",
+      cancelled: msg.status === "cancelled",
+      confirmed: msg.effect === "confirmed",
+    });
   }
 
   pttDown(): void {
     if (this.mode !== "ptt" || this.pttPressed) return;
     this.pttPressed = true;
+    this.cb.onDesktopTask?.();
+    if (!this.desktopId && this.desktopRevision) this.cb.onDesktop?.();
     this.updateMic();
   }
 
@@ -297,6 +339,23 @@ export class RealtimeVoiceClient {
       this.latestTurn = msg.turn_id;
     }
     switch (msg.type) {
+      case "rt_desktop":
+        this.desktopEvent(msg);
+        break;
+      case "rt_desktop_task":
+        if (!this.pttPressed && typeof msg.turn_id === "number" && msg.turn_id >= this.latestTurn &&
+            (msg.state === "accepted" || msg.state === "failed" || msg.state === "replied")) {
+          this.cb.onDesktopTask?.(msg.state);
+        }
+        break;
+      case "rt_desktop_mode":
+        this.cb.onDesktopMode?.(this.mode === "ptt" && msg.ok === true && msg.enabled === true);
+        break;
+      case "voice_desktop_stop_ack":
+        if (msg.ok === false && msg.operation_id === this.desktopId) {
+          this.cb.onError?.(i18n.t("call.stopExpired", { ns: "chat" }), "info");
+        }
+        break;
       case "rt_state":
         if (msg.state === "listening" || msg.state === "thinking" || msg.state === "speaking") {
           this.cb.onState?.(msg.state, Number(msg.turn_id ?? 0));
@@ -344,6 +403,11 @@ export class RealtimeVoiceClient {
 
   private closeSocket(): void {
     this.active = false;
+    this.desktopId = "";
+    this.latestTurn = this.desktopRevision = 0;
+    this.cb.onDesktop?.();
+    this.cb.onDesktopTask?.();
+    this.cb.onDesktopMode?.(false);
     const ws = this.socket;
     this.socket = undefined;
     this.inputOpen = false;

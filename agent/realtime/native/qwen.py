@@ -1,7 +1,7 @@
 """千问实时语音及流式转写的同源凭据选择。
 
-模型看到选择的音色、指令和 16 kHz 输入音频。
-Token 仅由原生对话决定，点按松键提交一次。
+模型看到选择的音色、指令、16 kHz 输入音频和可选的桌面委派函数。
+Token 按原生对话计量，启用工具仅增加三个短声明和状态回执。
 缓存独立于 Anelf 聊天前缀，改变断句方式需要重新建连。
 """
 
@@ -13,7 +13,7 @@ from core.provider_keys import get_provider_key
 
 from .buffered import BufferedRealtime
 from .connection import NativeConnection, resolve_connection, websocket_url
-from .transport import SocketFactory
+from .transport import SocketFactory, desktop_functions
 
 _DEFAULT_WS_BASE = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
 
@@ -44,10 +44,15 @@ class QwenRealtimeClient(BufferedRealtime):
         super().__init__(connection, voice or "longanqian", instructions, ws_factory)
 
     async def connect(self, *, manual: bool = False) -> None:
+        if not self._model.startswith("qwen-audio-"):
+            self.desktop_tools = False
         await self._start({
             "modalities": ["text", "audio"],
             "voice": self._voice,
             "instructions": self._instructions,
+            **({"tools": [{"type": "function", "function": fn} for fn in desktop_functions()],
+                "input_audio_transcription": {}}
+               if self.desktop_tools else {}),
             "input_audio_format": "pcm",
             "output_audio_format": "pcm",
             "turn_detection": None if manual else {"type": "server_vad"},

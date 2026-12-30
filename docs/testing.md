@@ -41,6 +41,35 @@ uv run pytest -m integration           # 集成
 `Recall@k`。无结果、冲突、向量状态、材料字符量和本地检索至渲染的 P95 分开报告。
 该脚本不调用外部模型，也不模拟整轮上下文裁剪或生成回答。
 
+### 桌面和语音的隔离验证
+
+在 Mac 项目根目录运行以下命令。常规测试使用合成音频、模拟屏幕和隔离输入记录。
+macOS 还会用真实 AX 数据类型和 Quartz 键盘事件核对接口，在提交事件前拦截，不需要向工作窗口打字。
+
+```sh
+uv run pytest -q entities/operation/tests/test_desktop_execution.py \
+  entities/operation/tests/test_desktop_native.py entities/screen/tests \
+  tests/unit/agent/realtime/test_desktop.py tests/unit/agent/realtime/test_shortcuts.py \
+  tests/unit/agent/realtime/test_native_transport.py
+```
+
+Windows 可用 `$env:ANELF_TEST_WIN_DESKTOP='1'` 单独运行
+`uv run pytest -q entities/operation/tests/test_desktop_windows.py`。该测试在非输入桌面创建自己的
+窗口和控件，检查独立位图、遮挡命中、密码字段排除和开关回读。不会切换用户桌面。
+
+**Mac 真机验收**建议使用空闲的、已登录的测试账号，打开空白文本编辑窗口 A 和一个无敏感内容的窗口 B。
+按需仅向被测应用授予[辅助功能](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac)
+和[屏幕录制](https://support.apple.com/guide/mac-help/control-access-to-screen-and-system-audio-recording-mchld6aa7d23/mac)
+权限。在工作中只运行上面的隔离测试。下列验收会实际使用前台焦点和输入设备。
+
+| 检查 | 预期结果 |
+|---|---|
+| 开启只指路，选择分享窗口 A。在内屏和可用的外屏各定位一次，移动窗口后再次用旧图 | 标记对准目标，未实际点击。旧引用失效，需重新观察 |
+| 用 B 遮住 A 的目标或切换到 B，再尝试旧位置、控件回看 | 禁止误点，回看不附 B 的画面。缺少捕获权限时没有整屏回退 |
+| 只在 A 内退出只指路，试输入「中文🌱」，拖选文本并滚动 | 输入字符完整，拖选起终点正确，松开后鼠标键无残留 |
+| 在按键通话里让助手慢速输入一段测试文字，中途按下说话键；自由通话另试「停一下，改成上海」 | 旧输入停止并释放，保留部分进度。改口完整进入对话，不重复已输入内容 |
+| 结束桌面任务后问「停止按钮在哪」 | 正常回答，无桌面停止或输入事件 |
+
 ## 前端持续负载测量
 
 前端持续负载验收使用生产构建和隔离 API 数据，显式启用后运行；常规 CI 跳过耗时测量：

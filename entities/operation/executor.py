@@ -84,7 +84,7 @@ def _record(op_id: str, kind: str, args: Dict[str, Any], outcome: Dict[str, Any]
     else:
         receipt = {key: outcome[key] for key in (
             "operation_id", "status", "completed", "total", "process_stopped", "input_released",
-            "input_outcome", "verification",
+            "input_outcome", "verification", "effect", "evidence", "view_changed", "target_changed", "settled",
         ) if key in outcome}
     _history.append({
         "op": op_id, "kind": kind,

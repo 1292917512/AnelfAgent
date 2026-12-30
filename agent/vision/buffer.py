@@ -21,6 +21,7 @@ from typing import Optional
 from weakref import WeakValueDictionary
 
 from core.config import get_config_float, get_config_int
+from core.desktop_window import WindowBinding
 from core.log import log
 
 from .capture import CapturedFrame, grid_change_ratio, grid_dhash
@@ -93,6 +94,12 @@ class VisionBuffer:
         self._ring_size = max(1, ring_size)
         self._arrival_sequence = count(1)
         self._pending: WeakValueDictionary[str, SourceLifetime] = WeakValueDictionary()
+        self.screen_binding: WindowBinding | None = None
+
+    def restrict_screen(self, binding: WindowBinding | None) -> None:
+        """收窄或放开范围都撤销旧的在途捕获、上下文引用和帧基准。"""
+        self.discard("screen")
+        self.screen_binding = binding
 
     def track(self, source: str) -> SourceLifetime:
         """仅在接收方持有标记时保留，避免长期记录已结束的直播间。"""

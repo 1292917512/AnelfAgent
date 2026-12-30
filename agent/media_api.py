@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from agent.audio.ffmpeg import ffmpeg_bin
 from agent.capabilities import CapabilityNotSupported, CapabilityProvider, ProviderUnavailable
-from agent.vision.capture import CapturedFrame, frame_cells
+from agent.vision.capture import CapturedFrame, ScreenReadback, frame_cells
 from agent.vision.framework import (
     VisionReceipt,
     VisualSource,
@@ -23,15 +23,16 @@ from agent.vision.framework import (
     vision_ingest_frame,
 )
 from agent.vision.inputs import FrameReader, VisionStream
+from core.desktop_window import WindowBinding
 from core.registration import caller_module
 
 __registration_bridge__ = True
 
 __all__ = [
     "CapabilityNotSupported", "CapabilityProvider", "ProviderUnavailable",
-    "CapturedFrame", "VisualSource", "FrameReader", "VisionStream", "VisionReceipt", "frame_cells",
+    "CapturedFrame", "ScreenReadback", "VisualSource", "FrameReader", "VisionStream", "VisionReceipt", "frame_cells",
     "register_vision_source", "unregister_vision_source", "open_vision_stream", "push_external_frame",
-    "vision_ingest_frame", "vision_look", "resolve_screen_frame",
+    "vision_ingest_frame", "vision_look", "resolve_screen_frame", "screen_binding", "restrict_screen",
     "register_visual_provider", "unregister_visual_provider",
     "register_sound_provider", "unregister_sound_provider",
     "ffmpeg_bin", "transcribe_pcm",
@@ -105,11 +106,25 @@ async def transcribe_pcm(pcm: bytes, sample_rate: int = 16000) -> str:
     return "\n".join(text for seg in segments if (text := str(seg.get("text") or "").strip()))
 
 
+def screen_binding() -> WindowBinding | None:
+    """本地桌面输入和截屏共同遵守的分享范围。"""
+    from agent.vision.buffer import get_vision_buffer
+    return get_vision_buffer().screen_binding
+
+
+def restrict_screen(binding: WindowBinding | None) -> None:
+    """Web 用户改变分享范围时撤销旧图。该入口不注册为模型工具。"""
+    from agent.vision.buffer import get_vision_buffer
+    get_vision_buffer().restrict_screen(binding)
+
+
 async def vision_look(source: str = "screen", *, monitor: int | None = None,
                       region: list[int] | None = None, active_window: bool = False,
-                      expected: CapturedFrame | None = None) -> str:
+                      expected: ScreenReadback | CapturedFrame | None = None) -> str:
     """主动观察指定视觉源，返回多模态工具回执。"""
     from agent.vision.tools import look
+    if isinstance(expected, CapturedFrame):
+        expected = ScreenReadback(expected)
     return await look(source, monitor, region, active_window, expected=expected)
 
 

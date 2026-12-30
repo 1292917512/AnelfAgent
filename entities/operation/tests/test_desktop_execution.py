@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sys
 import threading
@@ -19,53 +20,195 @@ from entities.operation.desktop_actions import ActionStopped, DesktopActions
 from entities.operation.desktop_takeover import InputMonitor, physical_input
 
 
-@pytest.fixture
-def framed_worker(isolated_worker, tmp_path, monkeypatch):
-    import runpy
+async def test_guide_mode_never_sends_input_and_preview_is_revocable(framed_worker, controls):
+    from entities.operation.service import OperationService
 
-    import mss
-
-    from agent.vision import buffer as vision_buffer
-    from agent.vision import framework as vision_framework
-    from core.desktop_window import WindowGeometry
-    from core.path import ConfigPaths
-    from entities.screen import capture, source
-
-    display = {
-        "monitors": [
-            {"left": -200, "top": -20, "width": 520, "height": 220},
-            {"left": 0, "top": 0, "width": 320, "height": 200, "scale_percent": 100},
-            {"left": -200, "top": -20, "width": 200, "height": 120, "scale_percent": 200},
-        ],
-        "monitor": 2, "size": [400, 240],
-    }
-    state = tmp_path / "display.json"
+    service = OperationService()
+    log, display, state = framed_worker
+    display["window"] = [9, 55, -150, 0, 100, 90]
     state.write_text(json.dumps(display))
-    module = tmp_path / "mss.py"
-    module.write_text('''
-import json
-from pathlib import Path
-from types import SimpleNamespace
-class MSS:
-    def __enter__(self):
-        self.display = json.loads(Path(__file__).with_name("display.json").read_text())
-        self.monitors = self.display["monitors"]
-        return self
-    def __exit__(self, *args): pass
-    def grab(self, bounds):
-        w, h = self.display["size"]
-        return SimpleNamespace(size=(w, h), raw=bytearray([self.display.get("color", 0), 0, 0, 0]) * (w*h))
-''', encoding="utf-8")
-    monkeypatch.setattr(mss, "MSS", runpy.run_path(str(module))["MSS"])
-    monkeypatch.setattr(vision_buffer, "_buffer", vision_buffer.VisionBuffer(ring_size=2))
+    controller = desktop.get_controller()
+    assert (await service.change_policy("guide", 0))["ok"]
+    assert not (await service.control("execute", controller.revision))["ok"]
+    assert not (await service.change_policy("execute", 0))["ok"]
+    frame = json.loads(await tools.vision_look())
+    guide = await controller.run("drag", {"frame_ref": frame["frame_ref"], "x": 44, "y": 20, "x2": 88, "y2": 42,
+                                          "_guide": False})
+    assert guide["status"] == "preview" and guide["input_outcome"] == "not_started"
+    assert guide["target"]["boxes"] == [[44, 20, 1, 1], [88, 42, 1, 1]]
+    assert service.preview(guide["operation_id"]) == frame["path"] and service.preview("forged") is None
+    data = json.loads(controls[0].read_text())
+    data["items"][0]["bounds"] = [-140, 20, 50, 15]
+    controls[0].write_text(json.dumps(data))
+    row = json.loads(await tools.desktop_inspect())["controls"][0]
+    assert service.preview(guide["operation_id"]) is None
+    pressed = json.loads(await tools.desktop_act("press", control_ref=row["control_ref"]))
+    assert pressed["status"] == "preview" and pressed["target"]["boxes"] == [[10, 20, 50, 15]]
+    assert "pressed" not in json.loads(controls[0].read_text())
+    typed = json.loads(await tools.desktop_act("type", text="private", verify="on"))
+    assert typed["status"] == "preview" and typed["verification"] == "skipped"
+    assert "private" not in str(executor.history(3)) and not log.exists()
+    assert (await service.change_policy("execute", controller.revision))["ok"]
+    assert not (await controller.run("press", {"control_ref": row["control_ref"]}))["ok"]
+    assert not (await controller.run("click", {"frame_ref": frame["frame_ref"]}))["ok"]
+    assert not log.exists()
 
-    monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path / "screens")
-    monkeypatch.setattr(capture, "_require_screen_access", lambda: None)
-    monkeypatch.setattr(capture, "active_window",
-                        lambda: WindowGeometry(*display["window"]) if display.get("window") else None)
-    monkeypatch.setattr(source, "get_config_int", lambda *_: display["monitor"])
-    monkeypatch.setitem(vision_framework._SOURCES, "screen", source.ScreenSource())
-    return isolated_worker[1], display, state
+
+async def test_window_policy_never_captures_desktop_or_clicks_through_overlay(framed_worker, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent.vision.buffer import get_vision_buffer
+    from entities.screen import capture
+
+    log, display, state = framed_worker
+    display["window"] = [os.getpid(), 55, -150, 0, 100, 90]
+    state.write_text(json.dumps(display))
+    monkeypatch.setattr(desktop, "active_window", capture.active_window)
+    controller = desktop.get_controller()
+    old = json.loads(await tools.vision_look())["frame_ref"]
+    pending = get_vision_buffer().track("screen")
+    assert (await controller.change_policy("pin", controller.revision))["ok"]
+    assert pending.revoked and not get_vision_buffer().screen_capture_for(old)
+    display["private"] = True
+    state.write_text(json.dumps(display))
+    monkeypatch.setattr(capture, "capture_window", lambda win: SimpleNamespace(
+        size=(100, 90), raw=bytearray([44, 66, 88, 0]) * 9000))
+    assert "images" not in json.loads(await tools.vision_look(monitor=2))
+    view = json.loads(await tools.vision_look())
+    assert view["isolated_window"] and view["image_size"] == [100, 90]
+    ref = view["frame_ref"]
+    for args in ({"_binding": None}, {"frame_ref": old}):
+        assert (await controller.run("click", args))["input_outcome"] == "not_started"
+    assert (await controller.run("hotkey", {"frame_ref": ref, "keys": "alt+tab"}))["cause"] == "permission"
+    display["obscured"] = True
+    state.write_text(json.dumps(display))
+    guarded = json.loads(await tools.desktop_act("click", x=20, y=14, frame_ref=ref))
+    assert "遮挡" in guarded["error"] and guarded["input_outcome"] == "not_started"
+    display["window"][1] += 1
+    state.write_text(json.dumps(display))
+    assert "images" not in json.loads(await tools.vision_look())
+    assert not (await controller.run("key", {"frame_ref": ref, "keys": "enter"}))["ok"]
+    assert not log.exists()
+    display["obscured"] = False
+    display["window"][1] -= 1
+    state.write_text(json.dumps(display))
+    receipt = json.loads(await tools.desktop_act("click", x=20, y=14, frame_ref=ref, verify="off"))
+    assert receipt["ok"] and json.loads(log.read_text().splitlines()[0]) == ["move", -130, 14]
+    assert (await controller.change_policy("unpin", controller.revision))["ok"]
+    assert get_vision_buffer().screen_capture_for(ref) is None
+
+
+@pytest.mark.parametrize("action", ["click", "right_click", "double_click", "drag", "scroll"])
+async def test_same_window_changed_target_rejects_old_frame_before_any_input(framed_worker, action):
+    log, display, state = framed_worker
+    display["window"] = [20, 55, -200, -10, 105, 90]
+    state.write_text(json.dumps(display))
+    before = json.loads(await tools.vision_look(monitor=2, region=[37, 23, 148, 116]))
+    display["patches"] = [[37 + 80, 23 + 75, 12, 12]]
+    state.write_text(json.dumps(display))
+    newer = json.loads(await tools.vision_look(monitor=2, region=before["region"]))
+    assert newer["frame_ref"] != before["frame_ref"]
+    receipt = json.loads(await tools.desktop_act(action, x=5 if action == "drag" else 85, y=80,
+                                                x2=85, y2=80, amount=-2, frame_ref=before["frame_ref"]))
+    assert receipt["input_outcome"] == "not_started" and receipt["cause"] == "state"
+    assert "目标区域" in receipt["error"] and not log.exists()
+
+
+async def test_distant_motion_and_small_color_noise_do_not_block_fresh_target(framed_worker):
+    log, display, state = framed_worker
+    before = json.loads(await tools.vision_look())
+    display.update(patches=[[72, 24, 320, 210]], color=2)
+    state.write_text(json.dumps(display))
+    receipt = json.loads(await tools.desktop_act("click", x=0, y=0, frame_ref=before["frame_ref"], verify="off"))
+    assert receipt["input_outcome"] == "completed"
+    assert json.loads(log.read_text().splitlines()[0]) == ["move", -200, -20]
+
+
+@pytest.mark.parametrize(("action", "sequence", "sent"), [
+    ("click", [0, 120], ["move"]),
+    ("drag", [0, 120], ["move"]),
+    ("scroll", [0, 120], ["move"]),
+    ("double_click", [0, 0, 120], ["move", "down", "up"]),
+])
+async def test_target_repaint_after_move_or_first_click_stops_next_press(framed_worker, action, sequence, sent):
+    log, display, state = framed_worker
+    ref = json.loads(await tools.vision_look())["frame_ref"]
+    display["sequence"] = sequence
+    state.write_text(json.dumps(display))
+    result = json.loads(await tools.desktop_act(action, frame_ref=ref, x=40, y=30, x2=80, y2=85, amount=2))
+    assert result["cause"] == "state" and result["input_released"]
+    assert result["completed"] == sent.count("down")
+    assert [json.loads(line)[0] for line in log.read_text().splitlines()] == sent
+
+
+async def test_absolute_points_must_match_latest_observed_region(framed_worker):
+    log, display, state = framed_worker
+    click = {"x": -135, "y": 30}
+    assert not (await executor.execute("desktop.click", click))["ok"]
+    await tools.vision_look(region=[100, 80, 60, 40])
+    assert not (await executor.execute("desktop.click", {"x": -170, "y": 30}))["ok"]
+    display["patches"] = [[124, 94, 12, 12]]
+    state.write_text(json.dumps(display))
+    stale = await executor.execute("desktop.click", click)
+    assert "目标区域" in stale["error"] and not log.exists()
+    await tools.vision_look(region=[100, 80, 60, 40])
+    assert (await executor.execute("desktop.click", click))["ok"]
+    assert json.loads(log.read_text().splitlines()[0]) == ["move", -135, 30]
+
+
+@pytest.mark.parametrize("motion", ["repaint", "distant", "static"])
+async def test_readback_compares_action_baseline_and_only_publishes_final_frame(framed_worker, motion):
+    from agent.vision.buffer import get_vision_buffer
+    log, display, state = framed_worker
+    frame = json.loads(await tools.vision_look())
+    if motion == "repaint":
+        display.update(sequence=[0, 0, 110, 224, 224], color=224)
+    elif motion == "distant":
+        display["patches"] = [[80, 0, 320, 240]]
+    state.write_text(json.dumps(display))
+    result = json.loads(await tools.desktop_act("click", x=32, y=25, frame_ref=frame["frame_ref"], verify="on"))
+    assert result["input_outcome"] == "completed" and result["settled"]
+    assert result["view_changed"] == (motion != "static") and result["target_changed"] == (motion == "repaint")
+    assert result["effect"] == ("changed" if motion == "repaint" else "unchanged")
+    assert get_vision_buffer().screen_capture_for(frame["frame_ref"]) is not None
+    assert len(list(state.parent.rglob("*.jpg"))) == (1 if motion == "static" else 2)
+    assert [json.loads(line)[0] for line in log.read_text().splitlines()] == ["move", "down", "up"]
+
+
+@pytest.mark.parametrize("switch", ["before", "during", "missing", "same"])
+async def test_control_feedback_only_captures_original_window(framed_worker, controls, monkeypatch, switch):
+    from agent.vision.buffer import get_vision_buffer
+    from core.desktop_window import WindowGeometry
+    from entities.screen import capture
+
+    _, display, state = framed_worker
+    window = [9, 55, -150, 0, 100, 90]
+    if switch != "missing":
+        display["window"] = window
+    state.write_text(json.dumps(display))
+    ref = json.loads(await tools.desktop_inspect(query="搜索"))["controls"][0]["control_ref"]
+    original = tools.vision_look
+
+    async def switched(**kwargs):
+        assert json.loads(controls[0].read_text())["focused"] == 2
+        other = WindowGeometry(42, 66, -150, 0, 100, 90)
+        if switch == "before":
+            monkeypatch.setattr(capture, "active_window", lambda: other)
+        if switch == "during":
+            windows = iter([WindowGeometry(*window), other])
+            monkeypatch.setattr(capture, "active_window", lambda: next(windows, other))
+        return await original(**kwargs)
+
+    monkeypatch.setattr(tools, "vision_look", switched)
+    result = json.loads(await tools.desktop_act("focus", control_ref=ref, verify="on"))
+    assert result["input_outcome"] == "completed" and result["completed"] == 1
+    if switch == "same":
+        assert result["verification"] == "captured" and result["window_bound"]
+        assert get_vision_buffer().screen_capture_for(result["frame_ref"]).window.anchor == window
+    else:
+        assert result["verification"] == "unavailable" and "frame_ref" not in result and "images" not in result
+        assert "screen" not in get_vision_buffer().sources
+        assert not list(state.parent.rglob("*.jpg"))
 
 
 async def test_framed_drag_maps_both_endpoints_and_verification_returns_new_frame(framed_worker):
@@ -81,7 +224,8 @@ async def test_framed_drag_maps_both_endpoints_and_verification_returns_new_fram
     assert moves[-1] == ["move", -1, 99]
     scroll = await executor.execute("desktop.scroll", {"frame_ref": receipt["frame_ref"], "x": 200, "y": 120, "amount": 1})
     assert scroll["ok"]
-    assert [json.loads(s) for s in log.read_text().splitlines()[-2:]] == [["move", -100, 40], ["scroll", 1]]
+    notch = 120 if sys.platform == "win32" else 1
+    assert [json.loads(s) for s in log.read_text().splitlines()[-2:]] == [["move", -100, 40], ["scroll", notch]]
 
 
 async def test_region_round_trip_uses_original_monitor_and_both_offsets(framed_worker):

@@ -10,13 +10,34 @@ cascade 之外的第二种实时形态：提供方云端直接吃麦克风流、
 - transcript：转写文本（role=user/assistant，final 区分定稿）；
 - speech_started：提供方检测到用户开口（barge-in 信号，引擎据此打断）；
 - turn_complete：一轮回复结束；
+- tool_calls / tool_cancel：同一轮的完整函数请求和取消，永不把模型生成的参数当作用户原话；
 - error：通道错误（引擎降级/重连判定用）。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import AsyncIterator, Protocol, runtime_checkable
+from typing import Any, AsyncIterator, Protocol, runtime_checkable
+
+
+@dataclass(frozen=True, slots=True)
+class NativeFunction:
+    name: str
+    call_id: str
+    empty_arguments: bool
+
+
+ToolReplies = list[tuple[NativeFunction, dict[str, Any]]]
+
+
+@runtime_checkable
+class DesktopTransport(Protocol):
+    """能区分本地按键轮次并返回原生函数结果的可选协议。"""
+
+    desktop_tools: bool
+
+    def bind_input(self, turn_id: int) -> None: ...
+    async def send_tool_results(self, results: ToolReplies, *, resume: bool) -> None: ...
 
 
 @dataclass(slots=True)
@@ -24,13 +45,16 @@ class NativeEvent:
     """原生实时通道事件。"""
 
     kind: str
-    """audio | transcript | speech_started | turn_complete | error"""
+    """audio | transcript | speech_started | turn_complete | tool_calls | tool_cancel | error"""
     pcm: bytes = b""
     sample_rate: int = 24000
     role: str = ""
     text: str = ""
     final: bool = False
     message: str = ""
+    input_turn: int = 0
+    calls: tuple[NativeFunction, ...] = ()
+    cancelled: tuple[str, ...] = ()
 
 
 @runtime_checkable

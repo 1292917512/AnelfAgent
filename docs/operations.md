@@ -116,8 +116,12 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
   将 `vision_look` 或回看返回的 `frame_ref` 连同图片内像素坐标传给 `desktop_act`，局部图以左上角为原点。
   工作进程复核显示器布局、指针定位所需像素尺寸及可用的前台窗口身份，再转换为桌面坐标。
   引用须仍在帧缓冲且不超过 `operation_frame_max_age_seconds`（默认 120 秒）。失效时须重新观察。
-  键盘传引用时也核对焦点，长输入中途换窗口会保留部分回执。省略引用时指针使用绝对桌面坐标，
-  键盘直接作用于当前前台。跨平台快捷键用 `primary+s` 等，macOS 对应 Command，其他平台对应 Ctrl。
+  点击、拖动两端及首次滚动会以原始像素的 4×4 分块均值核对局部，移动鼠标后、每次按下前再次核对。
+  不传引用时，这些动作使用绝对桌面坐标，必须落在最近一次有效观察范围内。仅移动不要求点击基准。
+  `verify=off` 只关闭事后看屏，保留执行前检查。焦点变化会打断长输入并保留部分回执。
+  跨平台快捷键用 `primary+s` 等，macOS 对应 Command，其他平台对应 Ctrl。
+  滚动按格计，Windows 按 [WHEEL_DELTA](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mouse_event)
+  换算。拖动由执行器持有并释放一次鼠标键，分步移动使用 `dragTo(mouseDownUp=False)`。
 - **按控件操作**。`desktop_inspect(query="", limit=12)` 读取当前前台窗口的可操作控件，
   按角色或名称筛选，最多返回 24 个。结果提供 `control_ref`、动作和焦点状态，
   遇到系统标记的密码字段会跳过。控件名称属于应用内容。遍历受时间、深度和节点数限制，
@@ -126,6 +130,20 @@ DuerOS 控制台（dueros.baidu.com/dbp/mcp/console）重新授权并同步更�
   或用 `focus` 聚焦，再用 `type` 向已聚焦的可编辑控件输入。
   `control_ref` 与 `frame_ref` 互斥，共用时效配置。停止、接管或服务重启后需重新查询控件。
   执行前按原路径复核窗口、控件身份和动作。发生变化时停止，由 Anelf 决定是否重新观察。
+  控件回看只能使用查询时匹配的原窗口。无法确认、前台切换、窗口移动或捕获期间变化时，
+  保留输入事实，返回 `verification=unavailable`，不附其他窗口或整屏画面。
+- **分步确认**。回看在 `operation_settle_ms` 内等待重绘稳定，默认 450 ms，设为 0 可立即取景。
+  只发布最后一帧。`effect=confirmed` 只确认焦点、开关变化或指针到达，证据见 `evidence`。
+  `changed`、`unchanged`、`unstable`、`unknown` 分别表示变化、未变、仍在重绘和缺少证据。
+  `target_changed` 相对本次动作原图比较落点，`changed_since_last` 相对视觉源最近观察。
+  工具同批内若前一步未获确认，后续 `desktop_act` 返回 `EFFECT_UNCONFIRMED`，可重新观察再规划。
+  如先输入后提交，先核实输入到达，再决定是否发送回车。
+- **操作页的分享与指路**。选择「选择分享窗口」后在 4 秒内切换到目标窗口。只允许这个进程实例
+  的这一个前台窗口，输入须带引用，坐标还须实际命中该窗口。切窗、被遮挡、独立捕获失败或
+  应用重启时暂停相关动作，绝不回退整屏。选择「开启只指路」后，只在面板标注原图落点或控件示意框，
+  不派发桌面输入。两种模式可组合，覆盖当前进程所有会话，重启后重置。只有用户可以在面板切换。
+  切换模式会撤销原定位引用和预览，需重新观察。限制仅适用于本机屏幕源与桌面动作，
+  不清除历史消息、既有截图文件，也不限制独立的文件、命令或 MCP 工具。
 - **系统接口**。Windows 使用 UI Automation 和 Unicode 键盘事件。
   macOS 的辅助功能授权用于 AX 控件及 Quartz 输入，屏幕录制、输入监控各自单独授权。
   Linux 控件依赖桌面会话的 AT-SPI 和 D-Bus，坐标与键盘输入需要 X11，非 ASCII 文本还需 AT-SPI。

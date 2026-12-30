@@ -174,7 +174,8 @@ it("bounds microphone backlog, resumes with fresh samples and ends on device los
   ws.bufferedAmount = 13000;
   frame(16);
   expect(onError).toHaveBeenCalledOnce();
-  expect(ws.send).not.toHaveBeenCalled();
+  expect(ws.send.mock.calls).toEqual([[JSON.stringify({ action: "voice_gap" })]]);
+  ws.send.mockClear();
   ws.bufferedAmount = 0;
   frame(18);
   expect(ws.send).toHaveBeenCalledOnce();
@@ -184,6 +185,45 @@ it("bounds microphone backlog, resumes with fresh samples and ends on device los
   expect(client.isActive).toBe(false);
   expect(sockets).toHaveLength(1);
   expect(onClose).toHaveBeenCalledOnce();
+});
+
+it("accepts only the current desktop operation while retaining late release receipts", async () => {
+  const onDesktop = vi.fn();
+  const onDesktopTask = vi.fn();
+  const onDesktopMode = vi.fn();
+  const client = new RealtimeVoiceClient({ onDesktop, onDesktopTask, onDesktopMode }, { callMode: "ptt" });
+  const started = client.start();
+  await vi.advanceTimersByTimeAsync(0);
+  const ws = sockets[0];
+  if (!ws) throw new Error("Missing connection");
+  ws.ack(true);
+  await started;
+  ws.send.mockClear();
+  client.setDesktopMode(true);
+  ws.receive({ type: "rt_desktop_mode", ok: true, enabled: true });
+  expect(onDesktopMode).toHaveBeenLastCalledWith(true);
+  ws.receive({ type: "rt_desktop_task", state: "accepted", turn_id: 1 });
+  expect(onDesktopTask).toHaveBeenLastCalledWith("accepted");
+  const current = { type: "rt_desktop", operation_id: "current", turn_id: 1, state: "running", revision: 2 };
+  ws.receive(current);
+  ws.receive({ ...current, revision: 1, operation_id: "old" });
+  client.stopDesktop("old");
+  client.stopDesktop("current");
+  ws.receive({ type: "rt_final", turn_id: 2, text: "停止" });
+  ws.receive({ type: "rt_desktop_task", state: "replied", turn_id: 1 });
+  expect(onDesktopTask).toHaveBeenLastCalledWith("accepted");
+  ws.receive({ ...current, revision: 3, state: "settled", input_released: true, input_outcome: "partial" });
+  client.stopDesktop("current");
+  expect(onDesktop).toHaveBeenCalledTimes(2);
+  expect(onDesktop).toHaveBeenLastCalledWith(expect.objectContaining({ state: "settled", inputReleased: true, partial: true }));
+  expect(ws.send.mock.calls).toEqual([
+    [JSON.stringify({ action: "voice_desktop_mode", enabled: true })],
+    [JSON.stringify({ action: "voice_desktop_stop", operation_id: "current" })],
+  ]);
+  client.stop();
+  expect(onDesktop).toHaveBeenLastCalledWith();
+  expect(onDesktopTask).toHaveBeenLastCalledWith();
+  expect(onDesktopMode).toHaveBeenLastCalledWith(false);
 });
 
 it("limits retries to three per disconnect and releases a muted microphone on exhaustion", async () => {

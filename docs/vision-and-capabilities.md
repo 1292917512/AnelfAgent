@@ -77,6 +77,11 @@ async def publish(samples: AsyncIterable[bytes]) -> None:
   monitor 从 1 开始，0 表示虚拟桌面，省略时使用配置。也可用 `active_window=true` 截取当前前台窗口
   所在的屏幕矩形，默认在整个虚拟桌面内求交，画面仍可能包含浮层或遮挡。无法定位时停止。
   显示器选择仅对本次有效。返回的 `image_size`、`frame_ref` 可直接用于桌面定位，见 [操作](operations.md)。
+- **仅分享指定窗口**。操作页开启后，屏幕源的主动观察、监视和动作回看共用同一个窗口绑定。
+  省略显示器参数，禁止单独指定桌面裁剪。Windows 用 PrintWindow，macOS 用系统单窗口截图，
+  X11 需要已有 XComposite 重定向。独立捕获返回 `isolated_window=true`。
+  收窄和解除范围都清空屏幕环并撤销在途捕获。局部校验样本仅留在本机内存，
+  回看时中途取得的画面不进入对话、文件和视觉缓冲。
 - **工具**（vision 组，deferred bootstrap 激活）：vision_look/watch/sources + 生成系列
   （recognize_image/recognize_video/generate_image/edit_image/generate_video 常驻 always + 任务管理
   与 vision_config 配置工具 core）

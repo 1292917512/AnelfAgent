@@ -196,6 +196,8 @@ async def _handle_binary(websocket: WebSocket, conn_id: str, data: bytes) -> Non
         from services.voice import get_voice_service
         await get_voice_service().accept_frame(conn_id, frame)
     except AudioFrameError as exc:
+        from services.voice import get_voice_service
+        get_voice_service().input_gap(conn_id)
         log(f"坏音频帧: {exc}", "DEBUG", tag=_LOG_TAG)
 
 
@@ -368,6 +370,30 @@ async def _dispatch(
                 return
             await get_voice_service().ptt_event(conn_id, active)
             await ack("ptt_state_ack", ok=True)
+
+        elif action == "voice_gap":
+            from services.voice import get_voice_service
+            get_voice_service().input_gap(conn_id)
+            if request_id:
+                await ack("voice_gap_ack", ok=True)
+
+        elif action == "voice_desktop_mode":
+            from services.voice import get_voice_service
+            enabled = frame.get("enabled")
+            if not isinstance(enabled, bool):
+                await websocket.send_json(_status(ERR_INVALID_PAYLOAD, "enabled 必须是布尔值", request_id))
+                return
+            accepted = get_voice_service().desktop_mode(conn_id, enabled)
+            await ack("rt_desktop_mode", ok=accepted, enabled=accepted and enabled)
+
+        elif action == "voice_desktop_stop":
+            from services.voice import get_voice_service
+            operation_id = frame.get("operation_id")
+            if not isinstance(operation_id, str) or not 1 <= len(operation_id) <= 64:
+                await websocket.send_json(_status(ERR_INVALID_PAYLOAD, "操作编号无效", request_id))
+                return
+            accepted = get_voice_service().stop_desktop(conn_id, operation_id)
+            await ack("voice_desktop_stop_ack", operation_id=operation_id, ok=accepted)
 
         elif action in ("voice_end", "end_session"):
             from services.voice import get_voice_service

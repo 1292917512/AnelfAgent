@@ -35,7 +35,9 @@ from core.audio_frames import ALLOWED_SAMPLE_RATES, MAX_FRAME_DURATION_MS
 from core.log import log
 
 if TYPE_CHECKING:
+    from agent.realtime.desktop import VoiceDesktopTurn
     from agent.realtime.native.call import NativeCall
+    from agent.realtime.shortcuts import LastScroll
 
 _LOG_TAG = "实时语音"
 _RECEIPT_GRACE = 3.0
@@ -93,6 +95,13 @@ class RealtimeSession:
     voice_inputs: Deque[str] = field(default_factory=lambda: deque(maxlen=32))
     """当前通话近期语音的消息编号，用于识别打断前的迟到事件。"""
     native: NativeCall | None = None
+    desktop: VoiceDesktopTurn | None = field(default=None, repr=False)
+    desktop_enabled: bool = False
+    """用户明确开启的本连接 PTT 快捷指令。普通语音仍按原有工具决策路径工作。"""
+    desktop_revision: int = 0
+    last_scroll: LastScroll | None = field(default=None, repr=False)
+    input_gap: bool = False
+    desktop_tasks: set[asyncio.Task[None]] = field(default_factory=set, repr=False)
     finalizers: Set[asyncio.Task[None]] = field(default_factory=set)
     finalize_task: Optional[asyncio.Task] = None
     """语音收束处理任务（ASR 定稿/声纹/用户轮入库离线化，不阻塞麦克风帧流）。"""
@@ -295,8 +304,11 @@ class RealtimeSession:
         self.closed = True
         if self.native is not None:
             await self.native.close()
+        if self.desktop_tasks:
+            # 先给已发出的定向停止请求一次有界交付机会。
+            await asyncio.wait(self.desktop_tasks.copy(), timeout=0.5)
         await self.lane.settle(timeout=2.0)
-        tasks = [t for t in (self.writer_task, *self.finalizers, *self.asr_tasks)
+        tasks = [t for t in (self.writer_task, *self.finalizers, *self.asr_tasks, *self.desktop_tasks)
                  if t is not None and not t.done()]
         for task in tasks:
             task.cancel()

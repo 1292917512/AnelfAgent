@@ -343,6 +343,11 @@ async def execute_tool_calls(
     writes = {tc.id for parallel, batch in partitions if not parallel for tc in batch if tc.name != END_REPLY_TOOL_NAME}
     tracked_writes = writes if journal is not None else set()
     dispatch_rows: dict[str, int] = {}
+    require_effect = {
+        tc.name for tc in tool_calls
+        if (entity := EntityRegistry.get(tc.name)) is not None and entity.meta.get("require_effect") is True
+    }
+    unconfirmed: set[str] = set()
 
     def revision_notice(tc: ToolCall) -> str:
         deferred_inputs.add(tc.id)
@@ -380,6 +385,11 @@ async def execute_tool_calls(
         return deferred_wait(tc.arguments, needs_attention=needs_attention, new_input=new_input)
 
     async def _run_one(tc: ToolCall) -> str:
+        if tc.name in unconfirmed and tc.id not in blocked_results:
+            blocked_results[tc.id] = tool_error(
+                "前一步效果未确认，本批后续同类动作未执行。先检查原回执和当前目标，再重新规划，禁止盲目重放。",
+                cause=ErrorCause.STATE, code="EFFECT_UNCONFIRMED", retryable=False, input_outcome="not_started",
+            )
         if tc.id not in blocked_results:
             if reason := wait_notice(tc):
                 blocked_results[tc.id] = reason
@@ -459,6 +469,9 @@ async def execute_tool_calls(
             # 配对铁律：结果加工失败也要保证 tool 消息落链
             process_failed = True
             final_output = error_from_exception(e, action=f"工具 {tc.name} 结果加工")
+        if tc.name in require_effect and (not succeeded or process_failed or not isinstance(payload, dict)
+                                          or payload.get("effect") != "confirmed"):
+            unconfirmed.add(tc.name)
         message["content"] = final_output
         batch_msgs.append(message)
         if sensitive_result and not process_failed:
@@ -658,6 +671,9 @@ async def execute_one_tool(
                 except Exception as exc:
                     log(f"工具 {tc.name} 派发登记失败: {exc}", "ERROR", tag="思维")
                     denied = tool_error("派发记录无法保存，工具未执行", cause=ErrorCause.STATE, retryable=True)
+            if denied is None and tc.id.startswith("rtcmd_") and request_trace().get("message_id", "").startswith("rt-"):
+                from agent.mind.execution.voice_shortcuts import check_dispatch
+                denied = await check_dispatch(tool_scope, tc)
             if denied is None:
                 dispatched = True
                 client = getattr(getattr(mind, "models", None), "llm", None)

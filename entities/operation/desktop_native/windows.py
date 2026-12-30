@@ -28,6 +28,9 @@ class Windows:
         window = active_window()
         return window is not None and window.anchor == self.anchor
 
+    def matches_window(self, anchor: list[int]) -> bool:
+        return self.anchor == anchor
+
     def children(self, node: Any, limit: int) -> Iterator[Any]:
         child = node.GetFirstChildControl()
         for _ in range(limit):
@@ -46,14 +49,18 @@ class Windows:
             return None
         press: Callable[[], bool] | None = None
         patterns = self.api.PatternId
-        if node.GetPropertyValue(self.api.PropertyId.IsInvokePatternAvailableProperty):
-            def invoke() -> bool:
-                return bool(node.GetPattern(patterns.InvokePattern).Invoke(waitTime=0))
-            press = invoke
-        elif node.GetPropertyValue(self.api.PropertyId.IsTogglePatternAvailableProperty):
+        checked = None
+        if node.GetPropertyValue(self.api.PropertyId.IsTogglePatternAvailableProperty):
+            state = node.GetPropertyValue(self.api.PropertyId.ToggleToggleStateProperty)
+            if state in (0, 1):
+                checked = bool(state)
             def toggle() -> bool:
                 return bool(node.GetPattern(patterns.TogglePattern).Toggle(waitTime=0))
             press = toggle
+        elif node.GetPropertyValue(self.api.PropertyId.IsInvokePatternAvailableProperty):
+            def invoke() -> bool:
+                return bool(node.GetPattern(patterns.InvokePattern).Invoke(waitTime=0))
+            press = invoke
         focus = node.SetFocus if node.IsKeyboardFocusable else None
         if not focus and not press:
             return Control()
@@ -65,4 +72,4 @@ class Windows:
                     and node.GetPropertyValue(self.api.PropertyId.IsValuePatternAvailableProperty)
                     and not node.GetPropertyValue(self.api.PropertyId.ValueIsReadOnlyProperty))
         return Control(role, node.Name or "", repr(identity), bool(node.HasKeyboardFocus),
-                       bool(editable), press, focus)
+                       bool(editable), press, focus, checked, (rect.left, rect.top, rect.width(), rect.height()))

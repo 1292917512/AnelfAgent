@@ -15,9 +15,21 @@ from core.process import managed_process
 WORKER = Path(__file__).with_name("desktop_worker.py")
 
 
+class InputPause:
+    """合并尚未写入管道的暂停变化。启动慢时首包直接携带最新状态。"""
+
+    def __init__(self) -> None:
+        self.paused = False
+        self.changed = asyncio.Event()
+
+    def set(self, paused: bool) -> None:
+        self.paused = paused
+        self.changed.set()
+
+
 async def run_worker(
     action: str, params: dict[str, Any], *, stop: asyncio.Event,
-    update: Callable[[dict[str, Any]], None], takeover: bool = True,
+    update: Callable[[dict[str, Any]], None], takeover: bool = True, pause: InputPause | None = None,
 ) -> dict[str, Any]:
     """协作取消留一秒释放输入；失去响应时回收整个子进程，结果标为未知。"""
     result: dict[str, Any] = {"status": "unknown", "input_released": False}
@@ -34,8 +46,24 @@ async def run_worker(
         update({"pid": proc.pid})
         if stop.is_set():
             return {"status": "not_started", "input_released": True}
-        proc.stdin.write((json.dumps({"action": action, "params": params, "takeover": takeover}) + "\n").encode())
+        if pause:
+            pause.changed.clear()
+        request = {"action": action, "params": params, "takeover": takeover, "paused": bool(pause and pause.paused)}
+        proc.stdin.write((json.dumps(request) + "\n").encode())
         await proc.stdin.drain()
+
+        async def relay(control: InputPause) -> None:
+            assert proc.stdin is not None
+            while not stop.is_set():
+                await control.changed.wait()
+                control.changed.clear()
+                if stop.is_set():
+                    return
+                try:
+                    proc.stdin.write(b'{"pause":true}\n' if control.paused else b'{"pause":false}\n')
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
         async def read() -> None:
             assert proc.stdout is not None
@@ -48,6 +76,9 @@ async def run_worker(
 
         reader = asyncio.create_task(read())
         stopper = asyncio.create_task(stop.wait())
+        tasks: list[asyncio.Task[Any]] = [reader, stopper]
+        if pause:
+            tasks.append(asyncio.create_task(relay(pause)))
         try:
             finished, _ = await asyncio.wait({reader, stopper}, return_when=asyncio.FIRST_COMPLETED)
             if reader not in finished:
@@ -63,8 +94,8 @@ async def run_worker(
             else:
                 await reader
         finally:
-            for task in (reader, stopper):
+            for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(reader, stopper, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
     return result

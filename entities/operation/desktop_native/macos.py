@@ -47,6 +47,9 @@ class MacOS:
         rect = self._bounds(self.root)
         return rect is not None and list(rect) == self.window.anchor[2:]
 
+    def matches_window(self, anchor: list[int]) -> bool:
+        return self.anchor == anchor
+
     def children(self, node: Any, limit: int) -> Iterator[Any]:
         for attr in ("AXVisibleChildren", "AXChildren"):
             code, count = self.api.AXUIElementGetAttributeValueCount(node, attr, None)
@@ -80,6 +83,11 @@ class MacOS:
         title = self._get(node, "AXTitle") or self._get(node, "AXDescription") or ""
         identity = (self._get(node, "AXIdentifier"), bounds)
         editable = False
+        checked = None
+        if role in {"AXCheckBox", "AXRadioButton", "AXSwitch"}:
+            state = self._get(node, "AXValue")
+            if state in (0, 1):
+                checked = bool(state)
         if can_focus and role in {"AXTextField", "AXTextArea", "AXComboBox"}:
             code, writable = self.api.AXUIElementIsAttributeSettable(node, "AXValue", None)
             editable = code == 0 and bool(writable)
@@ -88,4 +96,5 @@ class MacOS:
             editable,
             (lambda: self.api.AXUIElementPerformAction(node, "AXPress") == 0) if can_press else None,
             (lambda: self.api.AXUIElementSetAttributeValue(node, "AXFocused", True) == 0) if can_focus else None,
+            checked, bounds,
         )

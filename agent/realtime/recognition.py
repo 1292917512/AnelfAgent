@@ -1,6 +1,6 @@
 """单轮实时转写。帧泵只追加一次 PCM，流式提供者按游标读取，整段兜底复用同一份样本。
 
-模型只收到按说话顺序合并的有效定稿，部分转写仅供通话界面展示。
+模型只收到按说话顺序合并的有效定稿。部分转写用于字幕，按键口令开启后还可预取窗口几何。
 Token 影响为每轮原始转写长度，故障时不重复投递半句和整句。
 缓存仅涉及新会话消息，不改稳定前缀。
 """
@@ -10,11 +10,18 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 
 from agent.audio.streaming import KIND_ASR_STREAM, AsrEvent, StreamingAsrProvider, StreamingAsrSession
+from agent.realtime.desktop import STOP_ONSET_MS
 from core.audio_frames import MAX_FRAME_DURATION_MS
 from core.config import get_config_float, get_config_int
 from core.log import log
+
+if TYPE_CHECKING:
+    from agent.realtime.desktop import VoiceDesktopTurn
+    from agent.realtime.shortcuts import Command
+    from core.desktop_window import WindowGeometry
 
 
 class StreamingTurn:
@@ -23,10 +30,17 @@ class StreamingTurn:
     def __init__(
         self, owner: str, turn_id: int, sample_rate: int,
         partial: Callable[[str], Awaitable[None]], *, continuation: bool = False, push_to_talk: bool = False,
+        desktop: VoiceDesktopTurn | None = None,
     ) -> None:
+        self.owner = owner
         self.turn_id = turn_id
         self.rate = sample_rate
         self.push_to_talk = push_to_talk
+        self.desktop = desktop
+        self.incomplete = continuation
+        self.shortcuts = False
+        self.candidate: Command | None = None
+        self.window: WindowGeometry | None = None
         self.sealed_at = 0.0
         self.pcm = bytearray()
         self._partial = partial
@@ -35,6 +49,8 @@ class StreamingTurn:
         limit = min(300.0, max(1.0, get_config_float("voice_max_utterance_s", 30.0)))
         self.max_bytes = int(sample_rate * limit) * 2
         min_ms = 0 if continuation else max(0, get_config_int("voice_min_utterance_ms", 300))
+        if desktop is not None:
+            min_ms = min(min_ms, STOP_ONSET_MS)
         self._min_bytes = min_ms * sample_rate // 1000 * 2
         self.task = asyncio.create_task(self._consume(), name=f"rt.asr.{owner}.{turn_id}")
 

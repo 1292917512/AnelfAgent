@@ -55,9 +55,24 @@ export interface DesktopReceipt {
   input_released?: boolean;
   input_outcome?: string;
   verification?: string;
+  effect?: string;
+  evidence?: string;
+  settled?: boolean;
+}
+
+export interface DesktopPreview {
+  operation_id: string;
+  action: string;
+  width: number;
+  height: number;
+  boxes: [number, number, number, number][];
+  image: boolean;
 }
 
 export interface DesktopControl {
+  preview?: DesktopPreview | null;
+  guide_only?: boolean;
+  window_only?: boolean;
   state: string;
   platform?: string;
   primary_modifier?: string;

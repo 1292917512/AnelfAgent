@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from core.config import get_config_int
-from entities._sdk import CapturedFrame, VisualSource
+from entities._sdk import CapturedFrame, ScreenReadback, VisualSource, screen_binding
 
 from .capture import capture_screen
 
@@ -26,10 +26,10 @@ class ScreenSource(VisualSource):
         return await self.capture_view(None, None, False)
 
     async def capture_view(self, monitor: int | None, region: tuple[int, int, int, int] | None,
-                           active_window: bool, *, expected: CapturedFrame | None = None) -> CapturedFrame:
-        """只保留上次采样的指纹与路径，不在内存中常驻屏幕原图。"""
+                           active_window: bool, *, expected: ScreenReadback | None = None) -> CapturedFrame:
+        """复用上次取景的指纹、路径和分块均值，不常驻屏幕原图。"""
         if monitor is None:
-            monitor = 0 if active_window else get_config_int("screen_monitor", 1)
+            monitor = 0 if active_window or screen_binding() else get_config_int("screen_monitor", 1)
         frame = await capture_screen(monitor, region=region, window_only=active_window, previous=self._last,
                                      expected=expected)
         if self._last is None or frame.captured_at >= self._last.captured_at:

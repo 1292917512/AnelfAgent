@@ -2,6 +2,8 @@ import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Headphones, Loader2, Mic, PhoneOff, Volume2 } from "lucide-react";
 import { RealtimeVoiceClient, type CallMode, type RtState } from "@/lib/realtime-voice";
+import type { VoiceDesktopReceipt, VoiceDesktopTask } from "@/lib/types";
+import { RealtimeDesktopControls } from "./RealtimeDesktopControls";
 import { useChatStore } from "@/stores/chat-store";
 import { toast } from "@/components/ui";
 
@@ -20,7 +22,12 @@ const STATE_COLOR: Record<RtState, string> = {
 const MODE_STORAGE_KEY = "realtime_call_mode";
 const METER = [0.15, 0.35, 0.55, 0.75, 0.92];
 
-interface CallState {
+export interface CallState {
+  desktop?: VoiceDesktopReceipt;
+  desktopTask?: VoiceDesktopTask;
+  shortcuts: boolean;
+  setShortcuts: (enabled: boolean) => void;
+  stopDesktop: (operationId: string) => void;
   active: boolean;
   connecting: boolean;
   state: RtState;
@@ -53,6 +60,9 @@ export function RealtimeCallProvider({ children }: { children: React.ReactNode }
     const saved = localStorage.getItem(MODE_STORAGE_KEY);
     return saved === "ptt" ? "ptt" : "free";
   });
+  const [desktop, setDesktop] = useState<VoiceDesktopReceipt>();
+  const [desktopTask, setDesktopTask] = useState<VoiceDesktopTask>();
+  const [shortcuts, setShortcuts] = useState(false);
   const [pttPressed, setPttPressed] = useState(false);
   const [partial, setPartial] = useState("");
   const [activeBars, setActiveBars] = useState(0);
@@ -111,6 +121,9 @@ export function RealtimeCallProvider({ children }: { children: React.ReactNode }
       },
       onLevel: (level) => setActiveBars(METER.filter((threshold) => level >= threshold).length),
       onReconnecting: setConnecting,
+      onDesktop: setDesktop,
+      onDesktopTask: setDesktopTask,
+      onDesktopMode: setShortcuts,
       onPartial: (text) => setPartial(text),
       onFinalizing: () => setFinalizing(true),
       onFinal: (_, role) => {
@@ -159,7 +172,9 @@ export function RealtimeCallProvider({ children }: { children: React.ReactNode }
   return (
     <CallCtx.Provider value={{
       active, connecting, state, finalizing, callMode, pttPressed, partial,
-      activeBars, volume, start, stop,
+      activeBars, volume, start, stop, desktop, desktopTask, shortcuts,
+      setShortcuts: (enabled) => clientRef.current?.setDesktopMode(enabled),
+      stopDesktop: (id) => clientRef.current?.stopDesktop(id),
       setVolume: (v: number) => {
         setVolume(v);
         clientRef.current?.setOutputVolume(v);
@@ -251,37 +266,7 @@ export function RealtimeCallPanel() {
           </button>
         </div>
       </div>
-      {call.callMode === "ptt" && (
-        <button
-          aria-pressed={call.pttPressed}
-          onKeyDown={(e) => {
-            if (e.key !== " " && e.key !== "Enter") return;
-            e.preventDefault();
-            if (!e.repeat) call.pressPtt();
-          }}
-          onKeyUp={(e) => {
-            if (e.key === " " || e.key === "Enter") call.releasePtt();
-          }}
-          onBlur={call.releasePtt}
-          onPointerDown={(e) => {
-            if (!e.isPrimary || e.button !== 0) return;
-            e.preventDefault();
-            call.pressPtt();
-          }}
-          onPointerUp={call.releasePtt}
-          onPointerLeave={call.releasePtt}
-          onPointerCancel={call.releasePtt}
-          onContextMenu={(e) => e.preventDefault()}
-          className={`w-full flex items-center justify-center gap-2 py-2 rounded-md text-sm
-                     font-medium transition-colors touch-none select-none ${
-                       call.pttPressed
-                         ? "bg-accent text-white"
-                         : "bg-hover text-foreground hover:bg-accent/80 hover:text-white"}`}
-        >
-          <Mic size={15} />
-          {call.pttPressed ? t("call.pttRelease") : t("call.pttHold")}
-        </button>
-      )}
+      <RealtimeDesktopControls call={call} />
       <div className="flex items-center gap-1 text-[10px] text-muted">
         <Mic size={10} />
         {t(call.callMode === "ptt" ? "call.hintPtt" : "call.hint")}

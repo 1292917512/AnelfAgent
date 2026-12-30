@@ -57,12 +57,13 @@ def _collapse(match: re.Match[str]) -> str:
     return match[0] if match[1].isnumeric() else match[1]
 
 
-def is_echo(recent: SpokenHistory, transcript: str, *, captured_at: float, push_to_talk: bool) -> bool:
+def is_echo(recent: SpokenHistory, transcript: str, *, captured_at: float, push_to_talk: bool,
+            short_command: bool = False) -> bool:
     """按录音结束时间核对。有新增或替换内容时保留原话，只容忍重复音节。"""
     if push_to_talk or not recent or not get_config_bool("realtime_echo_filter_enabled", True):
         return False
     probe = _normalize(transcript).replace(" ", "")
-    if len(probe) < 3:
+    if len(probe) < 3 and not short_command:
         return False
     window = get_config_float("realtime_echo_filter_seconds", 45.0)
     threshold = get_config_float("realtime_echo_filter_threshold", 0.8)

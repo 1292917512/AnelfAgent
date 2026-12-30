@@ -75,6 +75,7 @@ from agent.media_api import (
     CapturedFrame,
     FrameReader,
     ProviderUnavailable,
+    ScreenReadback,
     VisionReceipt,
     VisionStream,
     VisualSource,
@@ -86,6 +87,8 @@ from agent.media_api import (
     register_vision_source,
     register_visual_provider,
     resolve_screen_frame,
+    restrict_screen,
+    screen_binding,
     transcribe_pcm,
     unregister_sound_provider,
     unregister_vision_source,
@@ -119,6 +122,7 @@ if TYPE_CHECKING:
     from agent.llm.provider_control import ProviderControl
     from agent.mind.background.tasks import BackgroundTaskRegistry
     from agent.mind.think_session import ContextUsage
+    from agent.realtime.desktop import VoiceDesktopTurn
 
 from core.network import (
     AsyncNetworkTransport,
@@ -141,7 +145,7 @@ __all__ = [
     "AdapterRequest", "ImageGenAdapter", "ImageGenParams", "ImageResults", "OpenAIImagesAdapter",
     "register_image_adapter", "MediaClient", "MediaOutcomeUnknown", "check_base_resp", "host_root",
     "request_execution_stop", "get_execution_signal", "current_tool_deadline", "ExecutionSignal", "ToolCancelled",
-    "get_background_registry", "submit_background_tool",
+    "get_background_registry", "submit_background_tool", "voice_desktop_turn",
     "get_model_api", "ModelAPI", "ModelType", "ModelResult", "ModelCallError", "LLMNotConfiguredError",
     "ChatResult", "ImageContent", "VideoContent", "MusicResult",
     "BoxAnswer", "BoxQuestion", "ChoiceQuestion", "NoulQuestion", "NoulCriteria", "ScoreQuestion", "Question",
@@ -173,7 +177,7 @@ __all__ = [
     "register_vision_source", "unregister_vision_source", "vision_ingest_frame",
     "vision_look", "resolve_screen_frame", "open_vision_stream", "push_external_frame", "FrameReader", "VisionStream", "VisionReceipt",
     "ffmpeg_bin", "transcribe_pcm",
-    "VisualSource", "CapturedFrame", "frame_cells",
+    "VisualSource", "CapturedFrame", "ScreenReadback", "frame_cells", "screen_binding", "restrict_screen",
     "register_visual_provider", "unregister_visual_provider",
     "register_sound_provider", "unregister_sound_provider",
     "register_retrieval_provider", "unregister_retrieval_provider",
@@ -217,6 +221,14 @@ def get_llm_manager() -> LLMManager:
     """获取 LLMManager 实例（延迟导入 agent.llm）。"""
     from agent.llm import get_llm_manager as _get
     return _get()
+
+
+def voice_desktop_turn(scope: str, message_id: str, run_id: str) -> VoiceDesktopTurn | None:
+    """把本次输入与实际发起它的实时语音消息关联。普通工具执行不创建语音会话。"""
+    if not run_id or not message_id.startswith("rt-"):
+        return None
+    from agent.realtime.engine import get_realtime_engine
+    return get_realtime_engine().desktop_for_action(scope, message_id, run_id)
 
 
 def dashscope_realtime_key(ws_base: str, model: str) -> str:

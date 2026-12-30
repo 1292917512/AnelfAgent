@@ -162,6 +162,28 @@ class TestExecuteToolCalls:
         result = SimpleNamespace(content="")
         return mind, result, records
 
+    @pytest.mark.parametrize("effect", ["confirmed", "unknown", "changed", "failed", "denied"])
+    async def test_confirmation_required_before_next_action_but_observation_still_runs(
+            self, mock_mind, monkeypatch, effect):
+        from entities.operation import tools
+
+        mind, result, _ = mock_mind
+        action = tools.desktop_act.__name__
+        calls = [_tc(action, "act"), _tc("read_file", "look"), _tc(action, "submit")]
+        outputs = {"confirmed": '{"effect":"confirmed","ok":true}', "changed": '{"effect":"changed"}',
+                   "unknown": '{"outcome":"unknown"}', "failed": RuntimeError("failed"),
+                   "denied": '{"error":"denied","effect":"confirmed"}'}
+        execute = AsyncMock(side_effect=[outputs[effect], '{}', '{}'])
+        monkeypatch.setattr(tl, "execute_one_tool", execute)
+        chain = []
+        await tl.execute_tool_calls(mind, chain, result, calls, 1, available_tool_names={"read_file", action})
+        invoked = [c.args[1].id for c in execute.await_args_list]
+        assert invoked == (["act", "look", "submit"] if effect == "confirmed" else ["act", "look"])
+        replies = [m for m in chain if m["role"] == "tool"]
+        assert [m["tool_call_id"] for m in replies] == ["act", "look", "submit"]
+        if effect != "confirmed":
+            assert json.loads(replies[-1]["content"])["code"] == "EFFECT_UNCONFIRMED"
+
     async def test_safe_tools_run_in_parallel(self, mock_mind):
         mind, result, records = mock_mind
         tool_chain: List[dict] = []

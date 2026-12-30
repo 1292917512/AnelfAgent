@@ -260,4 +260,17 @@ export interface AudioSimilarityMapResult {
   matrix?: { order: number[]; values: number[][] } | null;
 }
 
-// Database（数据管理页 · 数据库管理）
+export type VoiceDesktopTask = "accepted" | "failed" | "replied";
+
+/** 与本次通话绑定的输入进度，不含键入内容、窗口标识或屏幕图像。 */
+export interface VoiceDesktopReceipt {
+  operationId: string;
+  state: "running" | "paused" | "verifying" | "stopping" | "settled";
+  completed?: number;
+  total?: number;
+  inputReleased?: boolean;
+  partial: boolean;
+  notStarted: boolean;
+  cancelled: boolean;
+  confirmed: boolean;
+}

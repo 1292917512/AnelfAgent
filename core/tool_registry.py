@@ -26,6 +26,7 @@ def tool(
     sensitive_result: bool = False,
     replay_safe: bool = False,
     catalog_brief: str = "",
+    require_effect: bool = False,
 ) -> Callable[[F], F]:
     """装饰器：将函数注册为 LLM 可调用工具（注册到 EntityRegistry）。
 
@@ -46,6 +47,7 @@ def tool(
         path_resolver: 将工具文件参数解析为绝对路径，供界面定位；不改变调用参数或授权
         sensitive_result: 成功结果含临时凭据，权限放行后仅当前任务可见，观测和持久化时隐藏
         replay_safe: 已派发但回执丢失时能否再次调用；须保证只读或幂等，与并发安全独立
+        require_effect: 同批再次调用前必须收到 effect=confirmed，失败或证据不足时先交回模型核对
     """
     def decorator(func: F) -> F:
         tool_name = name or func.__name__
@@ -65,6 +67,10 @@ def tool(
             meta["sensitive_result"] = True
         if replay_safe:
             meta["replay_safe"] = True
+        if require_effect:
+            if concurrency_safe:
+                raise ValueError("等待动作效果的工具不能并发派发")
+            meta["require_effect"] = True
 
         registered = EntityRegistry.register_tool(
             name=tool_name,

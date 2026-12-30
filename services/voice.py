@@ -117,6 +117,15 @@ class VoiceService:
         else:
             await get_realtime_engine().ptt_release(connection_id)
 
+    def desktop_mode(self, connection_id: str, enabled: bool) -> bool:
+        return get_realtime_engine().desktop_mode(connection_id, enabled)
+
+    def stop_desktop(self, connection_id: str, operation_id: str) -> bool:
+        return get_realtime_engine().stop_desktop(connection_id, operation_id)
+
+    def input_gap(self, connection_id: str) -> None:
+        get_realtime_engine().input_gap(connection_id)
+
 
 _voice_service: Optional[VoiceService] = None
 

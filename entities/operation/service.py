@@ -15,6 +15,17 @@ class OperationService:
         from .desktop import get_controller
         return await get_controller().control(action, revision)
 
+    async def change_policy(self, action: str, revision: int) -> Dict[str, Any]:
+        """仅用户端提供的分享范围与指路开关。"""
+        from .desktop import get_controller
+        return await get_controller().change_policy(action, revision)
+
+    def preview(self, operation_id: str) -> str | None:
+        """只返回当前操作短期定位图的已授权路径，不接受文件名。"""
+        from .desktop import get_controller
+        preview = get_controller().preview
+        return preview.image() if preview and preview.operation_id == operation_id else None
+
     def operations(self) -> List[Dict[str, Any]]:
         return [
             {

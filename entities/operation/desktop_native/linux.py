@@ -18,7 +18,7 @@ _PROPERTIES = "org.freedesktop.DBus.Properties"
 _Object = tuple[str, str]
 
 # AT-SPI StateType 在 GetState 返回的低 32 位标志。
-_ACTIVE, _EDITABLE, _ENABLED = 1 << 1, 1 << 7, 1 << 8
+_ACTIVE, _CHECKED, _EDITABLE, _ENABLED = 1 << 1, 1 << 4, 1 << 7, 1 << 8
 _FOCUSABLE, _FOCUSED, _SHOWING = 1 << 11, 1 << 12, 1 << 25
 
 
@@ -74,6 +74,18 @@ class Linux(Atspi):
     def current(self) -> bool:
         return bool(self._state(self.root) & _ACTIVE)
 
+    def matches_window(self, anchor: list[int]) -> bool:
+        """AT-SPI 与 X11 的句柄不同，只允许同一进程的活动窗口参与回看。"""
+        if not anchor[0]:
+            return False
+        try:
+            pid = self.call(("org.freedesktop.DBus", "/org/freedesktop/DBus"), "org.freedesktop.DBus",
+                            "GetConnectionUnixProcessID", "s", self.root[0])
+            return pid == anchor[0] and self.current()
+        except Exception:
+            # 会话总线不提供进程身份时仍可按 AT-SPI 复核控件，禁止附带屏幕画面。
+            return False
+
     def children(self, node: _Object, limit: int) -> Iterator[_Object]:
         count = self._property(node, "ChildCount")
         for index in range(min(count, limit)):
@@ -86,7 +98,8 @@ class Linux(Atspi):
         role = self.call(node, _ACCESSIBLE, "GetRoleName")
         if role in {"password text", "label", "image"}:
             return None
-        state = self._state(node)
+        states = self.call(node, _ACCESSIBLE, "GetState")
+        state = int(states[0])
         if not state & _SHOWING or not state & _ENABLED:
             return None
         interfaces = self.call(node, _ACCESSIBLE, "GetInterfaces")
@@ -100,8 +113,17 @@ class Linux(Atspi):
         if not can_focus and index is None:
             return Control()
         title = self._property(node, "Name")
+        checked = None
+        if role in {"check box", "radio button", "toggle button", "switch"} and not (len(states) > 1 and states[1] & 1):
+            checked = bool(state & _CHECKED)
+        bounds = None
+        if _COMPONENT in interfaces:
+            x, y, w, h = self.call(node, _COMPONENT, "GetExtents", "u", 0)
+            if w > 0 and h > 0:
+                bounds = x, y, w, h
         return Control(
             role, title, repr((node, index)), bool(state & _FOCUSED), bool(can_focus and state & _EDITABLE),
             (lambda: bool(self.call(node, _ACTION, "DoAction", "i", index))) if index is not None else None,
             (lambda: bool(self.call(node, _COMPONENT, "GrabFocus"))) if can_focus else None,
+            checked, bounds,
         )

@@ -6,6 +6,7 @@ import math
 import sys
 import threading
 from collections.abc import Callable, Iterator
+from functools import partial
 from typing import Any
 
 TARGET_REFRESH = .08
@@ -13,6 +14,14 @@ TARGET_REFRESH = .08
 
 class ActionStopped(Exception):
     """停止后不再发出输入。"""
+
+
+def await_input(stop: threading.Event, paused: threading.Event) -> None:
+    """暂停点只允许在没有按住按键时等待，停止和进程退出总是优先。"""
+    while paused.is_set() and not stop.wait(.01):
+        continue
+    if stop.is_set():
+        raise ActionStopped
 
 
 def primary_modifier(platform: str) -> str:
@@ -42,9 +51,11 @@ def text_chunks(text: str, *, single: bool) -> Iterator[str]:
 class DesktopActions:
     """将动作拆成输入步骤；进度只证明已调用输入接口，不证明目标应用接受。"""
 
-    def __init__(self, backend: Any, stop: threading.Event, emit: Callable[[dict[str, Any]], None]) -> None:
+    def __init__(self, backend: Any, stop: threading.Event, emit: Callable[[dict[str, Any]], None],
+                 paused: threading.Event | None = None) -> None:
         self.backend = backend
         self.stop = stop
+        self.paused = paused or threading.Event()
         self.emit = emit
         self.keys: list[str] = []
         self.buttons: list[str] = []
@@ -52,23 +63,32 @@ class DesktopActions:
         self.total = 0
         self.started = False
         self.check_target: Callable[[], None] | None = None
+        self.check_pointer: Callable[[], None] | None = None
         self.write_text: Callable[[str], None] | None = None
 
     def report(self) -> None:
         self.emit({"event": "progress", "completed": self.completed, "total": self.total,
                    "held_keys": list(self.keys), "held_buttons": list(self.buttons)})
 
-    def check(self, delay: float = 0) -> None:
+    def check(self, delay: float = 0, *, pointer: bool = False) -> None:
         if self.stop.wait(delay):
             raise ActionStopped
-        if self.check_target is not None:
-            self.check_target()
+        while True:
+            if self.paused.is_set() and (self.keys or self.buttons):
+                raise ActionStopped
+            await_input(self.stop, self.paused)
+            if pointer and self.check_pointer is not None:
+                self.check_pointer()
+            if self.check_target is not None:
+                self.check_target()
             if self.stop.is_set():
                 raise ActionStopped
+            if not self.paused.is_set():
+                break
         self.started = True
 
-    def step(self, fn: Callable[[], Any]) -> None:
-        self.check()
+    def step(self, fn: Callable[[], Any], *, pointer: bool = False) -> None:
+        self.check(pointer=pointer)
         fn()
         self.completed += 1
         self.report()
@@ -95,7 +115,7 @@ class DesktopActions:
         self.backend.keyDown(key)
 
     def mouse_down(self, button: str) -> None:
-        self.check()
+        self.check(pointer=True)
         self.buttons.append(button)
         self.report()
         self.backend.mouseDown(button=button)
@@ -132,21 +152,25 @@ class DesktopActions:
         if action == "key" and len(keys) != 1:
             raise ValueError("key 仅接受一个键；组合键使用 hotkey")
         amount = int(params.get("amount", 0))
-        if abs(amount) > 1000:
-            raise ValueError("滚动格数不能超过 1000")
+        if action == "scroll" and not 1 <= abs(amount) <= 1000:
+            raise ValueError("滚动格数须为非零整数，绝对值不能超过 1000")
         b.PAUSE = 0
         if action in {"move", "drag"}:
             end_x, end_y = (int(params.get("x2", 0)), int(params.get("y2", 0))) if action == "drag" else (x, y)
             start_x, start_y = (x, y) if action == "drag" else b.position()
             steps = max(1, math.ceil(max(.2 if action == "drag" else 0, duration) / .02))
             self.total = steps
+            move = b.moveTo
             if action == "drag":
                 self.check()
                 b.moveTo(x, y)
                 self.mouse_down(button)
+                # PyAutoGUI 在 macOS 必须经 dragTo 才会生成 Quartz 拖拽事件。
+                # 按下和释放由本动作负责，分步移动不能重复点击。
+                move = partial(b.dragTo, button=button, mouseDownUp=False)
             for i in range(1, steps + 1):
-                self.step(lambda: b.moveTo(round(start_x + (end_x - start_x) * i / steps),
-                                          round(start_y + (end_y - start_y) * i / steps)))
+                self.step(lambda: move(round(start_x + (end_x - start_x) * i / steps),
+                                       round(start_y + (end_y - start_y) * i / steps)))
                 if i < steps and self.stop.wait(duration / steps):
                     raise ActionStopped
         elif action == "type":
@@ -176,11 +200,14 @@ class DesktopActions:
             self.report()
         elif action == "scroll":
             self.total = abs(amount)
-            if amount and params.get("_screen_frame"):
+            # Windows 后端将参数原样传给 mouse_event，一格为 WHEEL_DELTA。
+            notch = 120 if sys.platform == "win32" else 1
+            delta = notch if amount > 0 else -notch
+            if params.get("_screen_frame"):
                 self.check()
                 b.moveTo(x, y)
-            for _ in range(abs(amount)):
-                self.step(lambda: b.scroll(1 if amount > 0 else -1, x, y))
+            for i in range(abs(amount)):
+                self.step(lambda: b.scroll(delta, x, y), pointer=i == 0)
         elif action in {"click", "double_click", "right_click"}:
             self.total = 2 if action == "double_click" else 1
             if action == "right_click":

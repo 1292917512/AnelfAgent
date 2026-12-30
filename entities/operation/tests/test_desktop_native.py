@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -23,51 +24,6 @@ from entities.operation.desktop_native.windows import Windows
 from entities.operation.desktop_takeover import InputMonitor
 
 
-@pytest.fixture
-def controls(isolated_worker, tmp_path):
-    (tmp_path / "fake_controls.py").write_text('''
-import json
-from pathlib import Path
-from desktop_native.controls import Control
-
-class Backend:
-    name = "test"
-    root = None
-    path = Path(__file__).with_name("controls.json")
-
-    def __init__(self):
-        self.data = json.loads(self.path.read_text(encoding="utf8"))
-        self.anchor = [self.data["window"]]
-
-    def current(self): return True
-    def children(self, node, limit):
-        if node is self.root:
-            yield from self.data["items"][:limit]
-    def describe(self, node):
-        if node is None: return Control()
-        if node["role"] == "secret": return None
-        def execute():
-            self.data["pressed"] = node["id"]
-            self.path.write_text(json.dumps(self.data))
-            return True
-        def focus():
-            self.data["focused"] = node["id"]
-            self.path.write_text(json.dumps(self.data))
-            return True
-        edit = node["role"] == "edit"
-        return Control(node["role"],node["name"],str(node["id"]),self.data.get("focused")==node["id"],
-                       edit, None if edit else execute,focus)
-''', encoding="utf8")
-    state = tmp_path / "controls.json"
-    state.write_text(json.dumps({"window": 9, "items": [
-        {"id": 1, "role": "button", "name": "确认"},
-        {"id": 2, "role": "edit", "name": "搜索"},
-        {"id": 4, "role": "secret", "name": "protected"},
-        {"id": 3, "role": "button", "name": "确认"},
-    ]}))
-    return state, isolated_worker[1]
-
-
 async def test_control_actions_use_native_reference_and_do_not_store_text(controls):
     state, log = controls
     body = await tools.desktop_inspect()
@@ -80,10 +36,36 @@ async def test_control_actions_use_native_reference_and_do_not_store_text(contro
     assert result["ok"] and result["completed"] == 1 and json.loads(state.read_text())["pressed"] == 3
     failed = json.loads(await tools.desktop_act("type", text="skip", control_ref=edit))
     assert failed["input_outcome"] == "not_started" and not log.exists()
-    assert json.loads(await tools.desktop_act("focus", control_ref=edit, verify="off"))["ok"]
+    focused = json.loads(await tools.desktop_act("focus", control_ref=edit, verify="off"))
+    assert focused["ok"] and focused["effect"] == "confirmed" and focused["evidence"] == "focus"
     result = json.loads(await tools.desktop_act("type", text="xyz", control_ref=edit, verify="off"))
     assert result["ok"] and result["completed"] == 3 and "xyz" not in str(executor.history(1))
     assert "".join(json.loads(line)[1] for line in log.read_text().splitlines()) == "xyz"
+
+
+@pytest.mark.parametrize("mode", ["toggle", "stale", "ignored"])
+async def test_toggle_must_match_before_and_after_native_action(controls, mode):
+    state, log = controls
+    data = json.loads(state.read_text())
+    data["items"][0]["checked"] = False
+    data["ignore"] = mode == "ignored"
+    state.write_text(json.dumps(data))
+    row = json.loads(await tools.desktop_inspect())["controls"][0]
+    assert row["checked"] is False
+    if mode == "stale":
+        data["items"][0]["checked"] = True
+        state.write_text(json.dumps(data))
+    result = json.loads(await tools.desktop_act("press", control_ref=row["control_ref"], verify="off"))
+    after = json.loads(state.read_text())
+    assert not log.exists()
+    if mode == "stale":
+        assert result["input_outcome"] == "not_started" and "pressed" not in after
+    else:
+        assert result["input_outcome"] == "completed" and result["evidence"] == "toggle"
+        assert result["effect"] == ("confirmed" if mode == "toggle" else "unchanged")
+        assert after["items"][0]["checked"] == (mode == "toggle")
+        if mode == "ignored":
+            assert result["outcome"] == "incomplete" and not result["retryable"]
 
 
 @pytest.mark.parametrize("change", ["same_name", "window", "role", "foreign", "takeover", "expiry"])
@@ -198,6 +180,72 @@ def test_mac_native_string_length_and_key_pair(monkeypatch):
     monkeypatch.setitem(sys.modules, "Quartz", cg)
     text.macos_writer()("中🌱")
     assert posted == [[True, 3, "中🌱"], [False, 3, "中🌱"]]
+
+
+def test_mac_window_capture_retina_and_occlusion(monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import Image
+
+    from core import window_capture
+    from core.desktop_window import WindowGeometry
+
+    window = WindowGeometry(10, 37, -80, 20, 60, 35)
+    size = (120, 70)
+
+    def capture(command: list[str], **kwargs: object) -> None:
+        assert command[1:-1] == ["-x", "-o", "-l", "37"] and kwargs["timeout"] == 3
+        image = Image.new("RGB", size, "white")
+        image.paste("red", (20, 10, 22, 12))
+        image.save(Path(command[-1]))
+
+    monkeypatch.setattr(window_capture, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(window_capture, "subprocess", SimpleNamespace(run=capture, DEVNULL=-3))
+    shot = window_capture.capture_window(window)
+    assert shot.size == (60, 35) and shot.pixel(10, 5) == (255, 0, 0)
+    size = (115, 70)
+    with pytest.raises(RuntimeError, match="像素比例"):
+        window_capture.capture_window(window)
+
+    bounds = {"X": -80, "Y": 20, "Width": 60, "Height": 35}
+    layers = [{"kCGWindowNumber": 37, "kCGWindowBounds": bounds}]
+    cg = SimpleNamespace(kCGWindowListOptionOnScreenOnly=1, kCGNullWindowID=0,
+                         CGWindowListCopyWindowInfo=lambda *_: layers)
+    monkeypatch.setitem(sys.modules, "Quartz", cg)
+    assert window_capture.point_in_window(window, -70, 25)
+    layers.insert(0, {"kCGWindowNumber": 38, "kCGWindowBounds": bounds})
+    assert not window_capture.point_in_window(window, -70, 25)
+
+
+def test_mac_screen_permission_rejection_never_attempts_capture(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import mss
+
+    from entities.screen import capture
+
+    screen = Mock(side_effect=AssertionError("unexpected capture"))
+    monkeypatch.setattr(mss, "MSS", screen)
+    monkeypatch.setattr(capture, "sys", SimpleNamespace(platform="darwin"))
+    api = SimpleNamespace(CGPreflightScreenCaptureAccess=Mock(return_value=False))
+    monkeypatch.setattr(ctypes, "CDLL", Mock(return_value=api))
+    with pytest.raises(PermissionError, match="屏幕录制"):
+        capture._capture_sync(1, tmp_path)
+    screen.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+def test_drag_keeps_one_button_pair_and_releases_on_interruption() -> None:
+    backend = Mock()
+    stop = threading.Event()
+    backend.dragTo.side_effect = lambda *a, **kw: stop.set()
+    engine = DesktopActions(backend, stop, lambda _: None)
+    try:
+        with pytest.raises(ActionStopped):
+            engine.run("drag", {"x": -80, "y": 20, "x2": -20, "y2": 30, "button": "right"})
+    finally:
+        engine.release()
+    backend.moveTo.assert_called_once_with(-80, 20)
+    backend.mouseDown.assert_called_once_with(button="right")
+    backend.dragTo.assert_called_once_with(-74, 21, button="right", mouseDownUp=False)
+    backend.mouseUp.assert_called_once_with(button="right")
+    assert engine.completed == 1 and not engine.buttons
 
 
 def test_control_rechecks_protected_ancestor_before_descending():

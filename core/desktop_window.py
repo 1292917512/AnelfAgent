@@ -24,6 +24,37 @@ class WindowGeometry:
     def anchor(self) -> list[int]:
         return [self.pid, self.handle, self.left, self.top, self.width, self.height]
 
+    @classmethod
+    def from_anchor(cls, anchor: list[int]) -> WindowGeometry:
+        if len(anchor) != 6 or any(type(n) is not int for n in anchor) or min(anchor[4:]) <= 0:
+            raise ValueError("前台窗口信息无效")
+        return cls(*anchor)
+
+
+@dataclass(frozen=True, slots=True)
+class WindowBinding:
+    """单窗口分享只保留进程创建时间和系统句柄。移动后可重新观察，重启应用后须重新选择。"""
+
+    pid: int
+    handle: int
+    created: float
+
+    @classmethod
+    def bind(cls, window: WindowGeometry | None) -> WindowBinding:
+        import psutil
+
+        if not window or window.pid <= 0 or window.handle <= 0:
+            raise PermissionError("无法核实前台应用身份")
+        try:
+            return cls(window.pid, window.handle, psutil.Process(window.pid).create_time())
+        except psutil.Error as exc:
+            raise PermissionError("无法核实应用进程，请重新选择窗口") from exc
+
+    def require(self, current: WindowGeometry | None) -> WindowGeometry:
+        if current is None or (current.pid, current.handle) != (self.pid, self.handle) or self.bind(current) != self:
+            raise PermissionError("当前前台窗口不在分享范围内，请切回已选择的窗口")
+        return current
+
 
 def _windows() -> WindowGeometry | None:
     import ctypes

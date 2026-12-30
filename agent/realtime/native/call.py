@@ -12,13 +12,15 @@ from collections.abc import Awaitable, Callable
 
 from agent.audio.pcm import PcmResampler
 from agent.realtime.arbiter import PRIORITY_REPLY, Utterance
+from agent.realtime.echo import note_spoken
 from agent.realtime.playback import PlaybackFrame
 from agent.realtime.session import CallMode, RealtimeSession, SessionState
 from core.audio_frames import MAX_FRAME_DURATION_MS
-from core.config import get_config_int
+from core.config import get_config_bool, get_config_int
 from core.log import log
 
-from .base import NativeEvent, NativeRealtimeClient
+from .base import DesktopTransport, NativeEvent, NativeRealtimeClient
+from .desktop import Delegate, NativeDesktop
 
 
 class NativeCall:
@@ -26,7 +28,7 @@ class NativeCall:
 
     def __init__(
         self, session: RealtimeSession, client: NativeRealtimeClient,
-        stop: Callable[[str], Awaitable[None]],
+        stop: Callable[[str], Awaitable[None]], *, delegate: Delegate | None = None,
     ) -> None:
         self.session = session
         self._client = client
@@ -38,6 +40,11 @@ class NativeCall:
         self._started = False
         self._has_turn = False
         self._unit: Utterance | None = None
+        self._continuing = False
+        self.desktop: NativeDesktop | None = None
+        if delegate and isinstance(client, DesktopTransport):
+            client.desktop_tools = get_config_bool("realtime_native_tools", False)
+            self.desktop = NativeDesktop(session, client, delegate)
 
     async def start(self) -> None:
         await self._client.connect(manual=self.session.call_mode is CallMode.PTT)
@@ -47,6 +54,8 @@ class NativeCall:
         self._pump = asyncio.create_task(self._run(), name=f"rt.native.{self.session.owner}")
 
     async def close(self) -> None:
+        if self.desktop:
+            self.desktop.revoke()
         task, self._pump = self._pump, None
         if task is not None and task is not asyncio.current_task():
             task.cancel()
@@ -83,6 +92,9 @@ class NativeCall:
         })
 
     async def press(self) -> None:
+        if self.desktop:
+            self.desktop.press()
+        self._continuing = False
         if self.session.state is not SessionState.LISTENING:
             await self.session.interrupt()
             await self._client.interrupt()
@@ -98,12 +110,16 @@ class NativeCall:
             self._pending.clear()
             self._started = self._has_turn = True
             self.session.next_turn()
+            if self.desktop:
+                self.desktop.begin(self.session.turn_id)
             await self._client.begin_input()
         if data := self._resampler.feed(pcm):
             await self._client.send_audio(data)
 
     async def release(self) -> None:
         self._pending.clear()
+        if self.desktop:
+            self.desktop.release()
         if self._started:
             self._started = False
             if tail := self._resampler.flush():
@@ -138,7 +154,10 @@ class NativeCall:
 
     async def _route(self, event: NativeEvent) -> None:
         session = self.session
-        if event.kind == "speech_started":
+        if event.kind in {"tool_calls", "tool_cancel"}:
+            if self.desktop:
+                self._continuing = await self.desktop.tools(event)
+        elif event.kind == "speech_started":
             if session.call_mode is CallMode.FREE:
                 if session.state is not SessionState.LISTENING:
                     await session.interrupt()
@@ -167,9 +186,13 @@ class NativeCall:
                     event.pcm[start:start + step], event.sample_rate, self._unit.turn_id, unit=self._unit,
                 ))
         elif event.kind == "transcript" and not (session.ptt_active and event.role == "assistant"):
+            if event.final and event.role == "assistant" and self._unit is not None:
+                note_spoken(session.spoken_recent, event.text, unit=self._unit.uid)
+            if self.desktop:
+                self.desktop.transcript(event)
             await session.sink.send_event(
                 "rt_final" if event.final else "rt_partial",
-                {"text": event.text, "role": event.role, "turn_id": session.turn_id},
+                {"text": event.text, "role": event.role, "turn_id": event.input_turn or session.turn_id},
             )
         elif event.kind == "turn_complete" and not session.ptt_active:
             if self._unit is not None:
@@ -178,4 +201,5 @@ class NativeCall:
                 session.lane.settled(unit)
             elif session.state is SessionState.THINKING:
                 await session.set_state(SessionState.LISTENING)
-            self._has_turn = False
+            self._has_turn = self._continuing
+            self._continuing = False

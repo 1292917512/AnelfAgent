@@ -1,7 +1,7 @@
 """OpenAI Realtime 正式版。会话音频选项与输出事件使用 GA 协议。
 
-模型看到指定的会话指令和 24 kHz 的 PCM16 用户音频。
-Token 按原生语音和回复计量，切换断句只更新会话选项。
+模型看到会话指令、24 kHz PCM16 用户音频和可选的桌面委派函数。
+Token 按原生语音和回复计量，启用工具仅增加三个短声明和状态回执。
 缓存不涉及 Anelf 聊天前缀，切换断句保留提供方会话。
 """
 
@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from .buffered import BufferedRealtime
 from .connection import resolve_connection, websocket_url
-from .transport import SocketFactory
+from .transport import SocketFactory, desktop_functions
 
 
 def _realtime_url(base: str) -> str:
@@ -44,6 +44,7 @@ class OpenAiRealtimeClient(BufferedRealtime):
             "type": "realtime",
             "output_modalities": ["audio"],
             "instructions": self._instructions,
+            **({"tools": [{"type": "function", **fn} for fn in desktop_functions()]} if self.desktop_tools else {}),
             "audio": {
                 "input": {
                     "format": pcm,

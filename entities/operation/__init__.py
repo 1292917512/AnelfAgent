@@ -47,6 +47,10 @@ register_configs_safe({
                            "画面帧；AI 可用 desktop_act 的 verify 参数逐次覆盖）",
             "default": True,
         },
+        "operation_settle_ms": {
+            "description": "操作后等待目标重绘的最大时间。连续稳定后提前返回，只保留最后一帧。0 表示立即回看",
+            "default": 450, "min": 0, "max": 1500, "unit": "ms", "advanced": True,
+        },
         "operation_action_timeout_seconds": {
             "description": "桌面动作及回看总预算；超时先请求释放输入，再回收工作进程",
             "default": 30, "min": 5, "max": 120, "unit": "秒", "advanced": True,

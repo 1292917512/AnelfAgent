@@ -4,6 +4,7 @@ import { Card } from "@/components/common/Card";
 import { Button, toast } from "@/components/ui";
 import { apiErrorMessage } from "@/lib/api/client";
 import { operationApi } from "./api";
+import { DesktopPolicyPanel } from "./DesktopPolicyPanel";
 import type { DesktopControl, DesktopReceipt, HistoryEntry } from "./types";
 
 export function DesktopReceiptView({ receipt }: { receipt: DesktopReceipt }) {
@@ -16,6 +17,10 @@ export function DesktopReceiptView({ receipt }: { receipt: DesktopReceipt }) {
     <div><dt className="text-muted">{t("control.process")}</dt><dd>{t(receipt.process_stopped ? "control.confirmed" : "control.unknown")}</dd></div>
     <div><dt className="text-muted">{t("control.released")}</dt><dd>{t(receipt.input_released ? "control.confirmed" : "control.unknown")}</dd></div>
     <div><dt className="text-muted">{t("control.verification")}</dt><dd>{t(`control.verify.${receipt.verification ?? "skipped"}`)}</dd></div>
+    {receipt.effect && <div><dt className="text-muted">{t("control.effect")}</dt>
+      <dd>{t(`control.effects.${receipt.effect}`, { defaultValue: t("control.unknown") })}</dd></div>}
+    {receipt.evidence && <div><dt className="text-muted">{t("control.proof")}</dt>
+      <dd>{t(`control.sources.${receipt.evidence}`, { defaultValue: t("control.unknown") })}</dd></div>}
   </dl>;
 }
 
@@ -44,6 +49,7 @@ export function DesktopControlPanel({ control, history }: { control?: DesktopCon
         </div>
       </div>
       {control?.active && <p className="break-all text-xs text-muted">{control.active.scope} · {t("control.progress")} {control.active.completed} / {control.active.total}</p>}
+      {control?.guide_only !== undefined && <DesktopPolicyPanel control={control} />}
       {control?.platform && control.primary_modifier && <p className="text-xs text-muted">
         {t("control.host")} {control.platform} · {t("control.modifier")} <kbd>{control.primary_modifier}</kbd>
       </p>}

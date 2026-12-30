@@ -38,7 +38,8 @@ _BUDGET_RECENT = 420
 _DESKTOP_GUIDE = (
     "桌面操控：按已见本机截图的原图像素和 frame_ref 调用 desktop_act，过期或不确定时用 vision_look。"
     "独立查询可同轮调用；依赖画面、声音或命令结果的下一步，等回执后再决定。"
-    "desktop_inspect 可定位当前窗口控件，control_ref 可用于 press/focus，已聚焦的文本控件可 type；"
+    "优先 desktop_inspect 定位当前窗口控件，control_ref 可用于 press/focus，已聚焦的文本控件可 type。"
+    "同名或结果截断须再核对。effect=changed 只说明像素变化，提交前须核实输入已生效。"
     "停止/接管后先看屏核实，输入进度不代表目标应用完成，不重放已发出的输入。"
 )
 
@@ -108,6 +109,8 @@ def _render_recent() -> str:
             line += " 输入释放未确认"
         if receipt.get("verification") not in (None, "skipped"):
             line += f" 回看={receipt['verification']}"
+        if receipt.get("effect"):
+            line += f" 效果={receipt['effect']}"
         if receipt.get("outcome") == "unknown":
             line += " 结果未知"
         if receipt.get("retryable") is False:
@@ -143,6 +146,8 @@ class OperationProvider:
         )
         state = desktop_exec.get_controller().state()
         sections = [
+            "只指路模式已开启。只展示目标并说明步骤，禁止使用其他途径代替用户操作。" if state["guide_only"] else "",
+            "仅分享选定窗口。先观察窗口，所有动作须使用匹配引用。" if state["window_only"] else "",
             _render_guide(desktop_ready and has_desktop),
             f"桌面控制: {state['state']}（{state['platform']}，primary={state['primary_modifier']}，"
             f"自动接管={'开' if state['automatic_takeover'] else '关'}），详情与版本用 operation_status 查询。",

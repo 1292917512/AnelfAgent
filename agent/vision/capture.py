@@ -19,6 +19,7 @@ from weakref import finalize
 
 from core.desktop_window import WindowGeometry
 from core.log import log
+from core.screen_sample import ScreenSample
 
 if TYPE_CHECKING:
     from PIL.Image import Image as PillowImage
@@ -47,6 +48,12 @@ class CapturedFrame:
 
     stream_session: str = ""
     read_started_at: float | None = None
+    screen_sample: ScreenSample | None = field(default=None, repr=False, compare=False)
+    """仅本机截屏保留目标复核样本，不写入消息和工具参数。"""
+    settled: bool | None = None
+    """自动回看时是否观测到连续稳定画面，未进行等待则为空。"""
+    isolated_window: bool = False
+    """原生单窗口捕获，不含其它窗口的遮挡内容。"""
 
     @property
     def stream_note(self) -> str:
@@ -73,6 +80,15 @@ class CapturedFrame:
         """原始定位图被删除或替换后，不再复用它的像素与坐标。"""
         stamp = self.stamp(Path(self.path))
         return stamp is not None and (self.file_stamp is None or self.file_stamp == stamp)
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenReadback:
+    """动作回看的内部约束。只有原帧或已核验的控件窗口可以提供基准。"""
+
+    original: CapturedFrame | WindowGeometry
+    points: tuple[tuple[int, int], ...] = ()
+    settle_ms: int = 0
 
 
 class StreamFrameFile:

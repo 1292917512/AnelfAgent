@@ -110,6 +110,11 @@ register_configs_safe({
             "description": "原生模式的系统指令（注入提供方实时会话的人格简述；留空用默认）",
             "default": "",
         },
+        "realtime_native_tools": {
+            "description": "在支持的原生模型上声明桌面委派、状态和停止函数。仍需在按键通话中开启桌面口令，"
+                           "只使用本轮用户定稿，画面由 Anelf 视觉工具按权限处理。",
+            "default": False, "advanced": True,
+        },
         "realtime_playback_rate": {
             "description": "下行播放采样率（客户端播放设备率，TTS 产出自动重采样对齐）",
             "default": 48000, "unit": "Hz", "advanced": True,

@@ -6,6 +6,9 @@ export const operationApi = {
   status: () => api.get("/entity/operation/status"),
   control: (action: "stop" | "takeover" | "release", revision: number) =>
     api.post("/entity/operation/control", { action, revision }),
+  policy: (action: "guide" | "execute" | "pin" | "unpin", revision: number) =>
+    api.post("/entity/operation/policy", { action, revision }),
+  preview: (id: string) => `/api/entity/operation/preview/${encodeURIComponent(id)}`,
   mcpTools: (server?: string) =>
     api.get("/entity/operation/mcp-tools", { params: { server: server || "" } }),
   registerMcp: (server: string, tool: string, note: string) =>

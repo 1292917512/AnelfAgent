@@ -17,14 +17,17 @@ import json
 from functools import partial
 from typing import Any
 
+from core.desktop_window import WindowGeometry
 from core.entity import EntityRegistry
 from core.log import log
 from core.tool_preconditions import tool_precondition_port
 from entities._sdk import (
     CapturedFrame,
     ErrorCause,
+    ScreenReadback,
     check_tool_permission,
     error_from_exception,
+    resolve_screen_frame,
     tool,
     tool_error,
     vision_look,
@@ -70,11 +73,11 @@ async def desktop_inspect(query: str = "", limit: int = 12) -> str:
 
 
 @tool(
-    group="operation", tags=["always"],
+    group="operation", tags=["always"], require_effect=True,
     description="执行桌面操控动作（click/double_click/right_click/move/drag/scroll/type/"
                 "hotkey/key/press/focus），成功后默认回看。按截图 frame_ref 和图片像素定位，"
                 "或用 desktop_inspect 的 control_ref 触发、聚焦控件和输入文本。"
-                "跨平台快捷键用 primary+s 等（macOS Command，其他平台 Ctrl），显式 ctrl 保持原义。",
+                "跨平台快捷键用 primary+s 等。effect 未确认时先观察再规划，不要连发提交。",
 )
 async def desktop_act(
     action: str,
@@ -107,7 +110,7 @@ async def desktop_act(
         duration: move/drag 滑动时长秒
         interval: type 逐字间隔秒
         verify: 看屏验证，auto 按配置，on 强制，off 跳过。点击或输入建议验证
-        frame_ref: 截图引用，按返回图片的像素定位，键盘也复核窗口。省略时使用绝对桌面坐标
+        frame_ref: 截图像素坐标引用，键盘也复核窗口。省略时点击、拖动、滚动须在最新观察范围内，使用绝对桌面坐标
         control_ref: 控件引用，用于 press/focus，type 时须已聚焦。与 frame_ref 互斥
     """
     gate = _runtime_gate()
@@ -129,7 +132,8 @@ async def desktop_act(
         "amount": amount, "button": button, "duration": duration, "interval": interval,
         **({"frame_ref": frame_ref} if frame_ref else {}),
         **({"control_ref": control_ref} if control_ref else {}),
-    }, observer=partial(_with_screen_verify, window_only=bool(control_ref)) if _should_verify(verify) else None)
+    }, observer=partial(_with_screen_verify, window_only=bool(control_ref))
+       if _should_verify(verify) else None)
     return json.dumps(outcome, ensure_ascii=False)
 
 
@@ -144,17 +148,21 @@ def _should_verify(verify: str) -> bool:
     return get_config_bool("operation_desktop_verify", True)
 
 
-async def _with_screen_verify(outcome: dict[str, Any], original: CapturedFrame | None, *,
+async def _with_screen_verify(outcome: dict[str, Any], expected: ScreenReadback | None, *,
                               window_only: bool = False) -> dict[str, Any]:
     """动作结果附最新屏幕帧（多模态工具结果契约：顶层 _multimodal+images）。
 
     捕获失败显式标记；取得截图不表示目标动作已验证成功。
     """
     try:
+        original = expected.original if expected else None
+        points = expected.points if expected else ()
         view: dict[str, Any] = {"source": "screen"}
         if window_only:
+            if not isinstance(original, WindowGeometry):
+                return {**outcome, "verification": "unavailable", "verification_error": "无法绑定原控件窗口，未截图"}
             view["active_window"] = True
-        if original is not None:
+        if isinstance(original, CapturedFrame):
             view["monitor"] = original.monitor
             if original.region is not None:
                 view["region"] = list(original.region)
@@ -164,9 +172,23 @@ async def _with_screen_verify(outcome: dict[str, Any], original: CapturedFrame |
         permission = await check_tool_permission("vision_look", view, "桌面操作后回看所选屏幕区域")
         if not permission["allowed"]:
             return {**outcome, "verification": "denied", "verification_error": permission["reason"][:200]}
-        frame_raw = await vision_look(expected=original, **view)
+        frame_raw = await vision_look(expected=expected, **view)
         frame = json.loads(frame_raw)
         if isinstance(frame, dict) and frame.get("_multimodal"):
+            after = resolve_screen_frame(frame.get("frame_ref", ""))
+            if after:
+                if after.settled is not None:
+                    outcome["settled"] = after.settled
+                if isinstance(original, CapturedFrame):
+                    outcome["view_changed"] = original.fingerprint != after.fingerprint
+                    if points and original.screen_sample and after.screen_sample:
+                        outcome["target_changed"] = any(original.screen_sample.changed(after.screen_sample, x, y)
+                                                        for x, y in points)
+                    if outcome.get("effect") == "unknown":
+                        changed = outcome.get("target_changed", outcome["view_changed"])
+                        outcome["effect"] = ("unstable" if after.settled is False else
+                                             "changed" if changed else "unchanged")
+                        outcome["evidence"] = "target" if "target_changed" in outcome else "view"
             return {**outcome, "verification": "captured", "_multimodal": True,
                     "images": frame.get("images", []),
                     **{k: frame[k] for k in ("frame_ref", "monitor", "monitor_count", "image_size", "region",

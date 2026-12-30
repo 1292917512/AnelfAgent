@@ -140,3 +140,39 @@ test("a dropped call resumes once with the same microphone and valid PCM frames"
     expect(frame.length).toBe(8 + 960 * 2);
   }
 });
+
+test("desktop shortcuts require opt-in and stopping waits for the release receipt", async ({ page }) => {
+  const commands: unknown[] = [];
+  await page.routeWebSocket("**/api/chat/ws**", (socket) => {
+    const action = { type: "rt_desktop", operation_id: "voice-id", turn_id: 2 };
+    socket.onMessage((raw) => {
+      if (typeof raw !== "string") return;
+      const command = JSON.parse(raw);
+      if (command.action === "voice_start") socket.send(JSON.stringify({ type: "voice_ack", active: true }));
+      if (command.action === "voice_desktop_mode") {
+        commands.push(command);
+        socket.send(JSON.stringify({ type: "rt_desktop_mode", enabled: command.enabled, ok: true }));
+        socket.send(JSON.stringify({ ...action, revision: 1, state: "running" }));
+      }
+      if (command.action === "voice_desktop_stop") {
+        commands.push(command);
+        socket.send(JSON.stringify({ ...action, revision: 2, state: "stopping" }));
+        socket.send(JSON.stringify({ ...action, revision: 3, state: "settled", completed: 3, total: 5,
+          input_released: true, input_outcome: "partial", status: "cancelled" }));
+      }
+    });
+  });
+  await openCall(page);
+  const optIn = page.getByRole("button", { name: "Desktop shortcuts" });
+  await page.getByRole("button", { name: "PTT", exact: true }).click();
+  await expect(optIn).toHaveAttribute("aria-pressed", "false");
+  await optIn.click();
+  await expect(optIn).toHaveAttribute("aria-pressed", "true");
+  const stop = page.getByRole("button", { name: "Stop desktop action" });
+  await stop.click();
+  await expect(page.getByText("Partial input sent. Controls released. · 3 / 5")).toBeVisible();
+  await expect(stop).toHaveCount(0);
+  expect(commands).toEqual([{ action: "voice_desktop_mode", enabled: true },
+    { action: "voice_desktop_stop", operation_id: "voice-id" }]);
+  await page.getByTitle("Hang up").click();
+});

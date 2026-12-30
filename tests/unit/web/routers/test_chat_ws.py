@@ -57,6 +57,9 @@ class TestStatusFrame:
 class TestDispatch:
     @pytest.mark.parametrize("frame", [
         {"action": "ptt_state", "active": "false"},
+        {"action": "voice_desktop_mode", "enabled": "false"},
+        {"action": "voice_desktop_stop", "operation_id": ""},
+        {"action": "voice_desktop_stop", "operation_id": 12},
         {"action": "voice_start", "sample_rate": 0},
         {"action": "voice_start", "mode": "realtime", "sample_rate": 44100},
     ])
@@ -67,6 +70,24 @@ class TestDispatch:
     async def test_ping_pong(self, ws):
         await _dispatch(ws, "c1", _sub(), {"action": "ping", "request_id": "r1"}, "u", "n", "")
         assert ws.sent == [{"type": "pong", "request_id": "r1"}]
+
+    async def test_desktop_control_is_owned_by_connection(self, ws, monkeypatch):
+        from unittest.mock import Mock
+
+        from services.voice import get_voice_service
+
+        service = get_voice_service()
+        for name in ("input_gap", "desktop_mode", "stop_desktop"):
+            monkeypatch.setattr(service, name, Mock(return_value=True))
+        for frame in ({"action": "voice_gap"}, {"action": "voice_desktop_mode", "enabled": True},
+                      {"action": "voice_desktop_stop", "operation_id": "a1"}):
+            await _dispatch(ws, "c1", _sub(), dict(frame, request_id="r", owner="c2"), "u", "n", "")
+        service.input_gap.assert_called_once_with("c1")
+        service.desktop_mode.assert_called_once_with("c1", True)
+        service.stop_desktop.assert_called_once_with("c1", "a1")
+        assert all(m["request_id"] == "r" and m["ok"] for m in ws.sent)
+        assert ws.sent[1]["type"] == "rt_desktop_mode" and ws.sent[1]["enabled"]
+        assert ws.sent[-1]["operation_id"] == "a1"
 
     async def test_unknown_action_gets_closed_error(self, ws):
         await _dispatch(ws, "c1", _sub(), {"action": "fly", "request_id": "r2"}, "u", "n", "")

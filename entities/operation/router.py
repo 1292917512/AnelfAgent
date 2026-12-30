@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .service import OperationService
@@ -31,6 +32,17 @@ def build_router() -> APIRouter:
     @router.post("/control")
     async def control_desktop(req: DesktopControlRequest) -> Dict[str, Any]:
         return await svc.control(req.action, req.revision)
+
+    @router.post("/policy")
+    async def change_policy(req: DesktopControlRequest) -> Dict[str, Any]:
+        return await svc.change_policy(req.action, req.revision)
+
+    @router.get("/preview/{operation_id}")
+    async def preview(operation_id: str) -> FileResponse:
+        path = svc.preview(operation_id)
+        if not path:
+            raise HTTPException(404, "当前动作没有可预览的定位图")
+        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @router.get("/mcp-tools")
     async def mcp_tools(server: str = Query(default="")) -> Dict[str, Any]:

@@ -17,8 +17,8 @@ agent/realtime/arbiter.py），barge-in 后旧轮增量不再送 TTS（文本照
 speak_to_scope 因此对命中当前回复流已播文本的播报按同文跳过
 （_pending 累积回复流文本，判定见 _dedup_key）。
 
-模型看到按原序提交的语音定稿，原生通道沿用显式人格和自定义指令。
-Token 开销与有效转写长度有关，短按和转写中间结果不进思维。
+模型看到按原序提交的语音定稿，匹配本轮操作的停令就地处理，按键口令沿用标准工具回执。
+Token 开销与有效转写和工具结果长度有关，停令与部分转写不进思维。
 缓存只追加本轮消息与通话动态状态，稳定前缀不携带插话或播放事件。
 """
 
@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
+from collections import deque
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 from uuid import uuid4
@@ -37,13 +39,16 @@ from agent.realtime.arbiter import (
     PRIORITY_SPEAK,
     Utterance,
 )
+from agent.realtime.desktop import STOP_ONSET_MS, VoiceDesktopTurn, stop_before_correction, stop_command
 from agent.realtime.echo import is_echo
 from agent.realtime.recognition import StreamingTurn
 from agent.realtime.session import CallMode, RealtimeSession, RealtimeSink, SessionState
+from agent.realtime.shortcuts import Command, DesktopShortcut, foreground, parse_shortcut
 from agent.voice.session import VoiceDelivery, VoiceLeaseBusy
 from agent.voice.turn_detection import TurnEvent
 from core.audio_frames import ALLOWED_SAMPLE_RATES, AudioFrameError
 from core.config import get_config_bool, get_config_float, get_config_int
+from core.desktop_window import WindowGeometry
 from core.log import log
 
 if TYPE_CHECKING:
@@ -96,6 +101,7 @@ class RealtimeEngine:
         """用户身份 → 断连宽限收线任务（重挂即取消）。"""
         self._bus_hooked = False
         self._starts: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._retired_voice: deque[tuple[str, str]] = deque(maxlen=256)
 
     # ------------------------------------------------------------------
     # 会话生命周期
@@ -195,6 +201,7 @@ class RealtimeEngine:
 
         old_owner = session.owner
         old_scope = self._scope_of(session)
+        self._retire_desktop(session, "通话已切换连接")
         old_sink = session.sink if session.connected else None
         grace = self._grace_tasks.pop(self._identity(delivery), None)
         if grace is not None and not grace.done():
@@ -250,6 +257,7 @@ class RealtimeEngine:
         session = self._sessions.get(owner)
         if session is None:
             return
+        self._retire_desktop(session, "语音连接已断开")
         grace_seconds = _grace_seconds()
         if grace_seconds <= 0:
             await self.stop(owner)
@@ -284,6 +292,7 @@ class RealtimeEngine:
         if grace is not None and not grace.done():
             grace.cancel()
         scope = self._scope_of(session)
+        self._retire_desktop(session, "语音通话已结束")
         self._pending.pop(scope, None)
         self._cancel_settle_fallback(scope)
         await session.close()
@@ -356,7 +365,12 @@ class RealtimeEngine:
             voice=realtime_voice(),
             instructions=self._native_instructions(),
         )
-        session.native = NativeCall(session, client, self.stop)
+
+        async def delegate(text: str, turn_id: int) -> bool:
+            return bool(await self.user_turn(session, text, turn_id=turn_id, shortcuts=True, native=True))
+
+        session.native = NativeCall(session, client, self.stop, delegate=delegate)
+        self._hook_event_bus()
         await session.native.start()
 
     def _native_instructions(self) -> str:
@@ -417,6 +431,8 @@ class RealtimeEngine:
                     session.pre_roll.clear()
         if session.barge_pending:
             onset_ms = get_config_int("realtime_barge_in_onset_ms", 250)
+            if session.desktop and session.desktop.live:
+                onset_ms = min(onset_ms, STOP_ONSET_MS)
             if detector.voiced_ms >= onset_ms:
                 session.barge_pending = False
                 if session.state is not SessionState.LISTENING:
@@ -444,6 +460,9 @@ class RealtimeEngine:
             return
         session.call_mode = mode
         session.ptt_active = session.barge_pending = False
+        self.desktop_mode(owner, False)
+        if session.asr_session:
+            session.asr_session.shortcuts = False
         if session.native is not None:
             await session.native.switch()
             return
@@ -452,19 +471,65 @@ class RealtimeEngine:
         session.detector.reset()
         session.preprocessor.reset()
 
+    def desktop_mode(self, owner: str, enabled: bool) -> bool:
+        """按键口令限当前连接。录音途中开关不得追溯授权。"""
+        session = self._sessions.get(owner)
+        if not session or session.closed or (enabled and session.call_mode is not CallMode.PTT):
+            return False
+        if enabled and session.native and not session.native.desktop:
+            return False
+        session.desktop_enabled = enabled
+        if not enabled:
+            if session.native and session.native.desktop:
+                session.native.desktop.revoke()
+            session.last_scroll = None
+            if session.asr_session:
+                session.asr_session.shortcuts = False
+            pending = self._pending.get(self._scope_of(session))
+            if pending and (candidate := pending.get("shortcut")):
+                candidate.closed = True
+        return True
+
+    def stop_desktop(self, owner: str, operation_id: str) -> bool:
+        session = self._sessions.get(owner)
+        if not session or session.closed or not operation_id:
+            return False
+        target = session.desktop
+        if not target or not target.live or target.operation_id != operation_id or target.scope != self._scope_of(session):
+            return False
+        target.stop("用户从通话栏停止桌面操作")
+        return True
+
+    def input_gap(self, owner: str) -> None:
+        """坏帧或上行丢帧后，残缺的句子不足以授权输入。"""
+        session = self._sessions.get(owner)
+        if not session or session.closed:
+            return
+        if session.asr_session:
+            session.asr_session.incomplete = True
+        else:
+            session.input_gap = True
+        if session.native and session.native.desktop:
+            session.native.desktop.revoke()
+        if session.desktop and session.desktop.live:
+            session.desktop.stop("语音上行缺帧，停止桌面操作")
+
     async def ptt_press(self, owner: str) -> None:
         """点按开始收音，按键本身就是插话确认。"""
         session = self._sessions.get(owner)
         if session is None or session.closed \
                 or session.call_mode is not CallMode.PTT or session.ptt_active:
             return
+        target = session.desktop if session.desktop and session.desktop.live else None
+        if target:
+            target.stop("按键插话，停止原语音轮的桌面操作")
         if session.native is not None:
             await session.native.press()
         elif session.state is not SessionState.LISTENING:
             await self._barge_in(session)
         session.ptt_active = True
         if session.native is None:
-            await self._begin_user_turn(session)
+            await self._begin_user_turn(session, pressed_target=target)
 
     async def ptt_release(self, owner: str) -> None:
         """点按松开，结算本次按下期间收到的音频。"""
@@ -478,12 +543,15 @@ class RealtimeEngine:
             return
         self._spawn_finalize(session)
 
-    async def _begin_user_turn(self, session: RealtimeSession, *, continuation: bool = False) -> None:
+    async def _begin_user_turn(self, session: RealtimeSession, *, continuation: bool = False,
+                               pressed_target: VoiceDesktopTurn | None = None) -> None:
         """为一段音频分配轮次，绑定其转写事件的归属。"""
         if session.asr_session is not None:
             return
         if len(session.finalizers) >= _MAX_FINALIZERS:
             session.pre_roll.clear()
+            if session.desktop and session.desktop.live:
+                session.desktop.stop("转写积压，无法确认插话内容")
             await session.sink.send_event("rt_error", {
                 "level": "warn", "message": "转写积压，这段未接收，请稍后再说一次",
             })
@@ -497,9 +565,20 @@ class RealtimeEngine:
                 await session.sink.send_event("rt_partial", {"text": text, "turn_id": turn_id})
             except Exception as exc:
                 log(f"部分转写下行失败: {type(exc).__name__}", "DEBUG", tag=_LOG_TAG)
+            if asr.shortcuts and not asr.incomplete and session.desktop_enabled:
+                candidate = parse_shortcut(text, session.last_scroll)
+                if asr.candidate != candidate:
+                    asr.candidate = candidate
+                    asr.window = await foreground() if candidate else None
 
-        asr = StreamingTurn(session.owner, turn_id, session.sample_rate, _partial,
+        target = pressed_target or (session.desktop if session.desktop and session.desktop.live else None)
+        if target and session.call_mode is CallMode.FREE:
+            target.hold(turn_id)
+        asr = StreamingTurn(session.owner, turn_id, session.sample_rate, _partial, desktop=target,
                             continuation=continuation, push_to_talk=session.call_mode is CallMode.PTT)
+        asr.incomplete |= session.input_gap
+        asr.shortcuts = session.desktop_enabled and asr.push_to_talk
+        session.input_gap = False
         session.asr_session = asr
         session.asr_tasks.add(asr.task)
         asr.task.add_done_callback(session.asr_tasks.discard)
@@ -529,6 +608,8 @@ class RealtimeEngine:
             return
         if not continuing:
             asr.feed(session.preprocessor.flush())
+        else:
+            asr.incomplete = True
         asr.seal()
         prev = session.finalize_task
 
@@ -539,8 +620,12 @@ class RealtimeEngine:
                 if not session.closed:
                     await self._on_speech_end(session, asr)
             except Exception as exc:
+                if asr.desktop:
+                    asr.desktop.stop("插话处理未完成，停止桌面操作")
                 log(f"语音收束处理异常: {exc}", "WARNING", tag=_LOG_TAG)
             finally:
+                if asr.desktop:
+                    asr.desktop.release(asr.turn_id)
                 if not asr.task.done() and not asr.task.cancelling():
                     asr.task.cancel()
 
@@ -603,12 +688,17 @@ class RealtimeEngine:
                     "text": "", "turn_id": turn_id, "discarded": True,
                 })
                 if not noise_only and session.turn_id == turn_id:
+                    if asr.desktop:
+                        asr.desktop.stop("插话未识别，停止桌面操作")
                     await session.sink.send_event("rt_error", {
                         "level": "info",
                         "message": "这段没听清，请再说一遍",
                     })
                 return
-            if is_echo(session.spoken_recent, transcript, captured_at=asr.sealed_at, push_to_talk=asr.push_to_talk):
+            target = asr.desktop
+            stop = bool(target and target.run_id and stop_command(transcript))
+            if is_echo(session.spoken_recent, transcript, captured_at=asr.sealed_at,
+                       push_to_talk=asr.push_to_talk, short_command=stop):
                 # 扬声器回声：转写被近期已播文本高度覆盖（自己的声音被录回，
                 # 投递会激发出"AI 回应自己"的回声轮）
                 log(f"语音轮疑似回声（丢弃）: turn={turn_id} "
@@ -617,6 +707,18 @@ class RealtimeEngine:
                     "text": "", "turn_id": turn_id, "discarded": True,
                 })
                 return
+            if stop and target is not None:
+                # 停令归属在收音时固定。迟到定稿不能变成发给下一轮的全局取消消息。
+                if session.desktop is target and target.scope == self._scope_of(session):
+                    target.stop("用户语音要求停止桌面操作")
+                await session.sink.send_event("rt_final", {
+                    "text": transcript, "turn_id": turn_id, "handled": "desktop_stop",
+                })
+                return
+            if target:
+                if session.desktop is target and target.scope == self._scope_of(session) and stop_before_correction(transcript):
+                    target.stop("用户已叫停并改口，重新核对目标")
+                target.release(turn_id)
             # 声纹识别可降级，不能无限推迟已完成的转写。
             try:
                 facts = await asyncio.wait_for(speaker_task, timeout=2.0)
@@ -636,6 +738,9 @@ class RealtimeEngine:
                 speaker_vector=(facts or {}).get("vector"),
                 recording_path=recording_path,
                 turn_id=turn_id,
+                incomplete=asr.incomplete or asr.owner != session.owner or not session.connected, shortcuts=asr.shortcuts,
+                prefetched=(asr.window if asr.shortcuts and asr.candidate == parse_shortcut(
+                    transcript, session.last_scroll) else None),
             )
         finally:
             if not speaker_task.done():
@@ -739,7 +844,11 @@ class RealtimeEngine:
         speaker_vector: Optional[List[float]] = None,
         recording_path: str = "",
         turn_id: int = 0,
-    ) -> None:
+        incomplete: bool = False,
+        shortcuts: bool = False,
+        prefetched: WindowGeometry | None = None,
+        native: bool = False,
+    ) -> str:
         """一段定稿语音 → 用户消息经统一入口进思维，等待增量回复喂 TTS。
 
         speaker 非空时消息附说话人标注（谁在说话的事实陈述，识别建档
@@ -750,19 +859,20 @@ class RealtimeEngine:
         """
         turn_id = turn_id or session.turn_id
         scope = self._scope_of(session)
-        message_id = uuid4().hex[:16]
+        message_id = "rt-" + uuid4().hex[:16]
         session.voice_inputs.append(message_id)
         pending: Dict[str, Any] = {
             "session": session, "turn_id": turn_id, "message_id": message_id,
             "mind_turn": None, "settled_turn": None, "superseded": False,
-            "streamed_text": "",
+            "streamed_text": "", "incomplete": incomplete, "native": native,
         }
         # 早一段的定稿仍按原序进思维，不能把正在说下一句的会话改回思考态。
         if turn_id >= session.turn_id:
             session.turn_id = turn_id
             self._cancel_settle_fallback(scope)
             self._pending[scope] = pending
-            await session.set_state(SessionState.THINKING)
+            if not native:
+                await session.set_state(SessionState.THINKING)
         delivery = session.delivery
         await self._broadcast_transcript(session, transcript, message_id)
         content = transcript
@@ -775,8 +885,24 @@ class RealtimeEngine:
                 from core.tags import tag_label
                 tag += tag_label("speaker_scope", speaker_scope)
             content = f"{tag} {transcript}"
+        previous, session.last_scroll = session.last_scroll, None
+        if (shortcuts and session.desktop_enabled and not incomplete and session.call_mode is CallMode.PTT
+                and session.turn_id == turn_id and (command := parse_shortcut(transcript, previous))):
+            window = prefetched or await foreground()
+            if command.kind == "repeat" and previous and previous.window == window and time.monotonic() < previous.expires:
+                command = Command("scroll", amount=previous.amount)
+            if window and command.kind != "repeat" and session.desktop_enabled:
+                pending["shortcut"] = DesktopShortcut(command, window, content[:300])
+            else:
+                pending["incomplete"] = True
+                await session.sink.send_event("rt_error", {
+                    "level": "info", "message": "无法确认当前窗口或上次滚动结果，请重新指明目标",
+                })
         try:
             from agent.runtime.agent_app import get_agent_app
+            if native and (not session.native or not session.native.desktop
+                           or not session.native.desktop.current(turn_id)):
+                return ""
             await get_agent_app().send_message(
                 message_id=message_id,
                 user_id=delivery.user_id,
@@ -790,7 +916,7 @@ class RealtimeEngine:
             log(f"语音用户消息投递失败: {exc}", "WARNING", tag=_LOG_TAG)
             scope = self._scope_of(session)
             if self._pending.get(scope) is not pending:
-                return
+                return ""
             self._pending.pop(scope)
             self._cancel_settle_fallback(scope)
             await session.sink.send_event("rt_error", {
@@ -798,7 +924,7 @@ class RealtimeEngine:
                 "message": "这轮语音没能送进思维（运行时未就绪），请再说一次",
             })
             await session.set_state(SessionState.LISTENING)
-            return
+            return ""
         log(f"语音用户轮: turn={turn_id} text={transcript[:40]!r}", "DEBUG", tag=_LOG_TAG)
         # 音频解析产物入核心库（fail-open，不影响对话）
         if segments:
@@ -827,6 +953,7 @@ class RealtimeEngine:
                         files=[{"path": recording_path, "duration_s": duration_s}])
             except Exception as exc:
                 log(f"通话片段或回听清单入库失败: {type(exc).__name__}", "WARNING", tag=_LOG_TAG)
+        return message_id
 
     # ------------------------------------------------------------------
     # 回复增量 → TTS（event_bus 监听，全局一次挂接）
@@ -841,10 +968,74 @@ class RealtimeEngine:
         event_bus.on(EVENT_AFTER_REPLY, self._on_after_reply, owner="realtime")
         self._bus_hooked = True
 
+    @staticmethod
+    def _scope_for_delivery(delivery: VoiceDelivery) -> str:
+        return build_entity_scope("user", delivery.adapter_key, delivery.user_id, delivery.session_id)
+
     def _scope_of(self, session: RealtimeSession) -> str:
         """通话对应的用户会话，含 WebUI 子会话。"""
-        delivery = session.delivery
-        return build_entity_scope("user", delivery.adapter_key, delivery.user_id, delivery.session_id)
+        return self._scope_for_delivery(session.delivery)
+
+    def _retire_desktop(self, session: RealtimeSession, reason: str) -> None:
+        scope = self._scope_of(session)
+        session.desktop_enabled = False
+        session.last_scroll = None
+        if session.native and session.native.desktop:
+            session.native.desktop.revoke()
+        if session.asr_session:
+            session.asr_session.incomplete = True
+            session.asr_session.shortcuts = False
+        if pending := self._pending.get(scope):
+            pending["incomplete"] = True
+            if candidate := pending.get("shortcut"):
+                candidate.closed = True
+        self._retired_voice.extend((scope, message_id) for message_id in session.voice_inputs)
+        target = session.desktop
+        if target:
+            self._retired_voice.append((target.scope, target.message_id))
+            target.stop(reason)
+            session.desktop = None
+
+    def desktop_for_action(self, scope: str, message_id: str, run_id: str) -> VoiceDesktopTurn | None:
+        """只关联实际发起动作的语音消息。文字、反思及别的子会话不继承语音控制权。"""
+        if not scope or not run_id or not re.fullmatch(r"rt-[0-9a-f]{16}", message_id):
+            return None
+        if (scope, message_id) in self._retired_voice:
+            raise ValueError("原语音连接已结束，不能继续旧桌面操作")
+        session = self.session_for_scope(scope)
+        if session is None or session.closed or not session.connected:
+            raise ValueError("原语音连接已结束，不能继续旧桌面操作")
+        if self._scope_of(session) != scope:
+            return None
+        target = session.desktop
+        pending = self._pending.get(scope)
+        if (not pending or pending["session"] is not session or pending["message_id"] != message_id
+                or pending.get("superseded") or pending["turn_id"] != session.turn_id):
+            raise ValueError("原语音指令已被取代，不能继续旧桌面操作")
+        if pending.get("incomplete"):
+            raise ValueError("这段语音缺帧或被切分，未允许桌面输入。请完整重说")
+        if pending.get("native") and (not session.native or not session.native.desktop
+                                     or not session.native.desktop.current(pending["turn_id"])):
+            raise ValueError("本轮原生语音委派已结束")
+        shortcut = pending.get("shortcut")
+        if shortcut and (not shortcut.dispatching or shortcut.closed or time.monotonic() >= shortcut.expires
+                         or not shortcut.last_call or shortcut.last_call.name != "desktop_act"):
+            raise ValueError("本条快捷口令不允许追加或重放桌面动作，请用户确认新指令")
+        if target is None or target.message_id != message_id:
+            target = session.desktop = VoiceDesktopTurn(session, scope, message_id, session.turn_id, shortcut=shortcut)
+        return target
+
+    def shortcut_for(self, scope: str, message_id: str) -> DesktopShortcut | None:
+        """只返回原连接、原消息、当前完整定稿拥有的候选。"""
+        pending = self._pending.get(scope)
+        if (not pending or message_id != pending["message_id"] or pending.get("superseded")
+                or pending.get("incomplete") or not pending.get("shortcut")):
+            return None
+        session: RealtimeSession = pending["session"]
+        if (session.closed or not session.desktop_enabled or session.turn_id != pending["turn_id"]
+                or self._scope_of(session) != scope or self._sessions.get(session.owner) is not session):
+            return None
+        return pending["shortcut"]
 
     def session_for_scope(self, scope: str) -> Optional[RealtimeSession]:
         """按思维 scope 找通话会话（频道消息自动语音路由的挂接点）。
@@ -954,7 +1145,7 @@ class RealtimeEngine:
     async def _on_delta(self, payload: Dict[str, Any]) -> None:
         scope = str(payload.get("scope", ""))
         pending = self._reply_for(scope, payload)
-        if pending is None:
+        if pending is None or pending.get("native"):
             return
         session: RealtimeSession = pending["session"]
         mind_turn = payload.get("turn_id")
@@ -1019,10 +1210,20 @@ class RealtimeEngine:
         兜底结算。pending 不弹出——连续语音轮的新增量可重开语音流。
         """
         scope = str(payload.get("scope", ""))
+        owner = self.session_for_scope(scope)
+        if owner and (target := owner.desktop) and target.scope == scope and not target.operation_id and (
+                target.run_id == payload.get("turn_id") or target.message_id == payload.get("message_id")):
+            target.settled = True
         pending = self._reply_for(scope, payload)
         if pending is None:
             return
         session: RealtimeSession = pending["session"]
+        if pending.get("native"):
+            if pending["message_id"] == payload.get("message_id"):
+                await session.sink.send_event("rt_desktop_task", {
+                    "turn_id": pending["turn_id"], "state": "failed" if payload.get("error") else "replied",
+                })
+            return
         if payload.get("error"):
             await session.sink.send_event("rt_error", {
                 "level": "warn", "message": "这轮回复出错了，可以再说一次",
