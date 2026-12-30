@@ -267,7 +267,7 @@ class TestSilentFailurePaths:
             monkeypatch.setattr(app, "send_message", fail)
             await engine.user_turn(session, "提问", speaker={"entity_scope": peer_scope})
             assert engine._pending.keys() == {peer_scope}
-            assert engine._pending[peer_scope]["session"] is peer
+            assert engine._pending[peer_scope].session is peer
             assert session.state is SessionState.LISTENING
         finally:
             await engine.stop("speaker")
@@ -291,7 +291,7 @@ class TestSilentFailurePaths:
             await engine.user_turn(session, "第二轮", turn_id=2)
             release.set()
             await early
-            assert engine._pending[engine._scope_of(session)]["turn_id"] == 2
+            assert engine._pending[engine._scope_of(session)].turn_id == 2
             assert session.state is SessionState.THINKING
         finally:
             release.set()
@@ -787,7 +787,7 @@ class TestSessionReattach:
 
         assert reattached is session  # 同一会话对象，未重建
         assert session.turn_id == turn_before
-        assert engine._pending[scope]["session"] is session  # 挂起回复保留
+        assert engine._pending[scope].session is session  # 挂起回复保留
         assert engine.owns("conn-b") and not engine.owns("conn-a")
         # 重挂确认帧（resumed）发到新连接
         states = [p for name, p in sink_b.events if name == "rt_state"]
@@ -847,7 +847,7 @@ class TestSessionReattach:
             await engine.start("next", delivery, FakeSink().as_sink(), RATE)
             await settle
             assert not engine._settle_tasks
-            assert engine._pending[engine._scope_of(session)]["settled_turn"] == "current"
+            assert engine._pending[engine._scope_of(session)].settled_turn == "current"
         finally:
             await engine.stop(session.owner)
 

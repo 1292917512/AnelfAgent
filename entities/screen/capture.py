@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from core.desktop_window import WindowBinding, WindowGeometry, active_window
 from core.display_layout import display_layout, window_region
-from core.screen_sample import Rect, ScreenSample, sample_bgrx
+from core.screen_sample import Rect, ScreenSample, crop_bgrx, grab_patch, sample_bgrx
 from core.window_capture import capture_window
 from entities._sdk import CapturedFrame, ScreenReadback, frame_cells, screen_binding
 
@@ -48,8 +48,8 @@ def _require_screen_access() -> None:
 def _grab_stable(
     sct: MSS, bounds: dict[str, Any], window: WindowGeometry | None, region: Rect | None,
     expected: ScreenReadback | None, cancelled: threading.Event, binding: WindowBinding | None,
-) -> tuple[ScreenShot, bool | None]:
-    """等待一次重绘后连续两次取样一致。等待帧既不落盘也不进入视觉缓冲。"""
+) -> tuple[ScreenShot, bool | None, bytes]:
+    """以最终回看图确认连续取样，返回已计算的整幅取景指纹供复用。中间帧不落盘。"""
     budget = min(1500, max(0, expected.settle_ms)) / 1000 if expected else 0
     original = expected.original if expected else None
     baseline = original if isinstance(original, CapturedFrame) else None
@@ -67,45 +67,38 @@ def _grab_stable(
     start = time.monotonic()
     delay = .05
     size = baseline.full_size if baseline else None
+    # 小范围轮询只取目标像素。稳定后再取得完整回看图，并用其实际像素复核结论。
+    probe = bool(budget and len(areas) == 1 and not binding and size == (bounds["width"], bounds["height"]))
     while True:
         if cancelled.is_set() or (last and active_window() != window):
             raise RuntimeError("等待重绘期间窗口已变化或回看已取消")
-        shot = capture_window(binding.require(window)) if binding else sct.grab(bounds)
+        if probe and time.monotonic() - start < budget:
+            shot = None
+            current = grab_patch(sct, bounds, areas[0])
+        else:
+            shot = capture_window(binding.require(window)) if binding else sct.grab(bounds)
+            if size and shot.size != size:
+                raise RuntimeError("截屏尺寸已变化，未自动回看")
+            size = shot.size[0], shot.size[1]
         if (expected or window) and active_window() != window:
             raise RuntimeError("捕获期间前台窗口已变化，请重新观察")
-        if size and shot.size != size:
-            raise RuntimeError("截屏尺寸已变化，未自动回看")
-        if not budget:
-            return shot, None
-        size = shot.size[0], shot.size[1]
-        if areas:
-            current = b"".join(sample_bgrx(shot.raw, size, area) for area in areas)
-        else:
-            view = window_region(window, bounds, size) if window and not baseline and not binding else region
-            current = hashlib.sha256(_crop(shot.raw, size, view)).digest()
+        if shot is not None:
+            if not budget:
+                return shot, None, b""
+            if areas:
+                current = b"".join(sample_bgrx(shot.raw, shot.size, area) for area in areas)
+            else:
+                current = hashlib.sha256(crop_bgrx(shot.raw, shot.size, region)).digest()
         elapsed = time.monotonic() - start
-        if current == last and (current != reference or elapsed >= budget):
-            return shot, True
-        if elapsed >= budget:
-            return shot, False
+        if elapsed >= budget or (current == last and current != reference):
+            if shot is not None:
+                return shot, current == last, b"" if areas else current
+            probe, last = False, current
+            continue
         last = current
         if cancelled.wait(min(delay, budget - elapsed)):
             raise RuntimeError("回看已取消")
         delay = min(delay * 1.5, .15)
-
-
-def _crop(data: bytes | bytearray, size: tuple[int, int], region: Rect | None) -> bytes | bytearray:
-    if region is None:
-        return data
-    x, y, w, h = region
-    if min(x, y) < 0 or min(w, h) <= 0 or x + w > size[0] or y + h > size[1]:
-        raise ValueError(f"取景范围超出原图 {size[0]}x{size[1]}")
-    if (w, h) == size:
-        return data
-    pixels = memoryview(data)
-    stride = size[0] * 4
-    start = y * stride + x * 4
-    return b"".join(pixels[i:i + w * 4] for i in range(start, start + h * stride, stride))
 
 
 def _capture_sync(monitor: int, out_dir: Path, region: tuple[int, int, int, int] | None = None,
@@ -124,32 +117,33 @@ def _capture_sync(monitor: int, out_dir: Path, region: tuple[int, int, int, int]
             raise ValueError(f"显示器 {monitor} 不可用，当前有 {max(0, len(monitors) - 1)} 台显示器，请核对 screen_monitor")
         bounds = monitors[monitor]
         window = active_window()
-        if binding:
-            binding.require(window)
-            if monitor or region is not None:
-                raise PermissionError("单窗口分享期间不可切换显示器或指定桌面裁剪区域")
         original = expected.original if expected else None
         if isinstance(original, WindowGeometry):
             if not window_only or original != window:
                 raise RuntimeError("控件所在窗口已变化，未自动回看")
+            binding = binding or WindowBinding.bind(original)
         elif original is not None:
+            binding = binding or original.window_binding
             if (original.monitor != monitor or original.monitors != monitors or original.region != region
-                    or original.isolated_window != bool(binding)):
+                    or original.window_binding != binding):
                 raise RuntimeError("显示器布局或取景范围已变化，未自动回看")
             if original.window != window:
                 raise RuntimeError("取景时的前台窗口已变化，未自动回看")
+        if binding and (monitor or region is not None):
+            raise PermissionError("单窗口捕获不可切换显示器或指定桌面裁剪区域")
         if window_only and not window:
             raise PermissionError("无法确定前台窗口，未截取整屏")
-        shot, settled = _grab_stable(sct, bounds, window, region, expected, cancelled, binding)
+        shot, settled, fingerprint = _grab_stable(sct, bounds, window, region, expected, cancelled, binding)
         captured_at = time.time()
         size = (shot.size[0], shot.size[1])
         if window_only and window and not binding:
             region = window_region(window, bounds, size)
-        data = _crop(shot.raw, size, region)
+            fingerprint = b""
+        data = crop_bgrx(shot.raw, size, region)
         image_size = (region[2], region[3]) if region else size
-        fingerprint = hashlib.sha256(data).digest()
+        fingerprint = fingerprint or hashlib.sha256(data).digest()
         if (previous is not None and previous.fingerprint == fingerprint and previous.full_size == size
-                and previous.isolated_window == bool(binding) and previous.window == window
+                and previous.window_binding == binding and previous.window == window
                 and previous.region == region and previous.monitor == monitor and previous.file_stamp
                 and Path(previous.path).parent == out_dir and previous.file_current()):
             return replace(previous, monitors=monitors, window=window, captured_at=captured_at, settled=settled)
@@ -164,7 +158,7 @@ def _capture_sync(monitor: int, out_dir: Path, region: tuple[int, int, int, int]
         captured_at=captured_at, monitor=monitor, monitors=monitors, window=window,
         full_size=size, region=region, cells=tuple(frame_cells(img)), fingerprint=fingerprint,
         file_stamp=CapturedFrame.stamp(dest), screen_sample=ScreenSample.from_rgb(img), settled=settled,
-        isolated_window=bool(binding),
+        window_binding=binding,
     )
 
 

@@ -6,6 +6,7 @@ import math
 import sys
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from functools import partial
 from typing import Any
 
@@ -93,20 +94,27 @@ class DesktopActions:
         self.completed += 1
         self.report()
 
+    def _key_up(self, key: str) -> None:
+        self.backend.keyUp(key)
+        self.keys.remove(key)
+        self.report()
+
+    def _button_up(self, button: str) -> None:
+        self.backend.mouseUp(button=button)
+        self.buttons.remove(button)
+        self.report()
+
     def release(self) -> None:
-        """释放只限本动作持有的输入；FAILSAFE 不得阻止释放修饰键或拖拽键。"""
-        self.backend.FAILSAFE = False
-        try:
-            for key in list(reversed(self.keys)):
-                self.backend.keyUp(key)
-                self.keys.remove(key)
-                self.report()
-            for button in list(self.buttons):
-                self.backend.mouseUp(button=button)
-                self.buttons.remove(button)
-                self.report()
-        finally:
-            self.backend.FAILSAFE = True
+        """逆序释放本动作的输入；单键失败仍须松开其余键，并保留失败项供补偿。"""
+        if not self.keys and not self.buttons:
+            return
+        with ExitStack() as cleanup:
+            cleanup.callback(setattr, self.backend, "FAILSAFE", getattr(self.backend, "FAILSAFE", True))
+            self.backend.FAILSAFE = False
+            for key in self.keys:
+                cleanup.callback(self._key_up, key)
+            for button in self.buttons:
+                cleanup.callback(self._button_up, button)
 
     def key_down(self, key: str) -> None:
         self.check()
@@ -176,15 +184,17 @@ class DesktopActions:
         elif action == "type":
             self.total = len(text)
             for chunk in text_chunks(text, single=bool(interval) or self.write_text is None):
-                self.check()
                 changes_focus = chunk in ("\n", "\t")
                 if changes_focus:
-                    b.press("tab" if chunk == "\t" else "enter")
-                elif self.write_text is None:
-                    b.write(chunk)
+                    self.key_down("tab" if chunk == "\t" else "enter")
+                    self.release()
                 else:
-                    b.failSafeCheck()
-                    self.write_text(chunk)
+                    self.check()
+                    if self.write_text is None:
+                        b.write(chunk)
+                    else:
+                        b.failSafeCheck()
+                        self.write_text(chunk)
                 self.completed += len(chunk)
                 self.report()
                 # Tab 和回车可能切换目标。下一块文字前留出应用响应和重新核对焦点的时间。

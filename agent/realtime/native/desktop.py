@@ -49,7 +49,7 @@ class NativeDesktop:
         self.session.input_gap = False
 
     def begin(self, turn_id: int) -> None:
-        self._turn = turn_id if self._pressed and self.session.desktop_enabled else 0
+        self._turn = turn_id if self._pressed and self.session.allows_shortcut(turn_id) else 0
         self._state = "listening"
         self._released = 0.0
         self._text = ""
@@ -76,9 +76,8 @@ class NativeDesktop:
 
     def current(self, turn_id: int) -> bool:
         session = self.session
-        return bool(turn_id and self._turn == turn_id == session.turn_id and self._released
-                    and session.desktop_enabled and not session.closed and not session.ptt_active
-                    and not session.input_gap)
+        return bool(self._turn == turn_id and self._released and session.allows_shortcut(turn_id)
+                    and not session.ptt_active and not session.input_gap)
 
     def _start(self) -> None:
         """函数请求和输入定稿允许任意先后。唯一投递源为用户的原始转写。"""

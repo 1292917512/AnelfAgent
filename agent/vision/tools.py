@@ -47,7 +47,7 @@ def _frame_result(frame: VisionFrame, note: str, changed: bool, *, age: int | No
                         monitor_count=len(screen.monitors or []) - 1, window_bound=screen.window is not None)
         if screen.isolated_window:
             location["isolated_window"] = True
-            note += "，仅分享指定窗口，坐标从窗口图左上角起算"
+            note += "，独立窗口图，坐标从窗口图左上角起算"
         if screen.region is not None:
             location.update(region=screen.region, full_size=screen.full_size)
             note += "，desktop_act 按此局部图片左上角为原点定位"

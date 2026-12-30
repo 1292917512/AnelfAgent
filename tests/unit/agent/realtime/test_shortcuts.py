@@ -60,7 +60,8 @@ def test_selection_requires_unique_exact_editable_control_in_complete_listing() 
 
 @pytest.mark.usefixtures("clean_registries")
 @pytest.mark.parametrize("case", ["focus", "find", "scroll", "discover", "repeat", "switch", "ambiguous",
-                                  "unavailable", "deny", "opt_out", "changed", "merged", "ordinary"])
+                                  "unavailable", "deny", "opt_out", "changed", "merged", "ordinary",
+                                  "arguments", "gap", "inspect_switch"])
 async def test_voice_uses_standard_reply_tools(
     case: str, app: FakeApp, framed_worker: tuple[Path, dict[str, Any], Path], controls: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -94,7 +95,13 @@ async def test_voice_uses_standard_reply_tools(
 
     async def permission(tc: ToolCall, *_: Any) -> str | None:
         approved.append(tc.name)
+        if tc.name == "desktop_inspect" and case == "inspect_switch":
+            current[0] = WindowGeometry(10, 56, 0, 0, 100, 90)
         if tc.name == "desktop_act":
+            if case == "arguments":
+                tc.arguments = '{"action":"key","keys":"enter"}'
+            if case == "gap":
+                engine.input_gap("c")
             if case == "switch":
                 current[0] = WindowGeometry(10, 56, 0, 0, 100, 90)
             if case == "deny":
@@ -154,6 +161,8 @@ async def test_voice_uses_standard_reply_tools(
             c["id"] for m in chain for c in m.get("tool_calls", [])]
         if case in {"ordinary", "merged", "changed", "opt_out", "unavailable"}:
             assert calls == ["end_reply"]
+        elif case == "inspect_switch":
+            assert calls == ["end_reply"] and approved == ["desktop_inspect", "end_reply"]
         elif case in {"scroll", "repeat", "discover"}:
             lookup = ["list_entity_methods"] if case == "discover" else []
             assert calls == [*lookup, "vision_look", "desktop_act", "end_reply"]
@@ -165,7 +174,7 @@ async def test_voice_uses_standard_reply_tools(
             assert json.loads(controls[0].read_text())["focused"] == 2
         else:
             assert calls == ["desktop_inspect", "end_reply"]
-            assert ("desktop_act" in approved) == (case in {"switch", "deny"})
+            assert ("desktop_act" in approved) == (case in {"switch", "deny", "arguments", "gap"})
             assert "focused" not in json.loads(controls[0].read_text())
         assert set(calls) <= set(approved)
         if case not in {"scroll", "repeat", "discover"}:

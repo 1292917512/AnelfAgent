@@ -119,7 +119,7 @@ async def test_retried_stream_and_late_voice_events_do_not_mix(app) -> None:
         await emit("周三见。", False)
         await engine._on_after_reply({"scope": scope, "turn_id": "new", "message_id": origin})
         await wait_for(lambda: session.state is SessionState.LISTENING)
-        assert engine._pending[scope]["streamed_text"] == "周三见。"
+        assert engine._pending[scope].streamed_text == "周三见。"
         assert [p["interrupted"] for name, p in sink.events if name == "audio_done"] == [True, False]
     finally:
         await engine.stop("c")

@@ -38,7 +38,6 @@ class StreamingTurn:
         self.push_to_talk = push_to_talk
         self.desktop = desktop
         self.incomplete = continuation
-        self.shortcuts = False
         self.candidate: Command | None = None
         self.window: WindowGeometry | None = None
         self.sealed_at = 0.0

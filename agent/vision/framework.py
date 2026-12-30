@@ -189,14 +189,14 @@ async def capture_source(
         return None
     buffer = get_vision_buffer()
     pending = buffer.track(key)
-    if monitor is not None or region is not None or active_window:
+    if monitor is not None or region is not None or active_window or expected is not None:
         frame = await source.capture_view(monitor, region, active_window, expected=expected)
     else:
         frame = await source.capture()
     if frame is None or pending.revoked or get_source(key) is not source or not is_enabled(key):
         return None
     if key == "screen" and buffer.screen_binding:
-        if not frame.isolated_window:
+        if frame.window_binding != buffer.screen_binding:
             raise PermissionError("当前屏幕源不支持独立窗口捕获")
         buffer.screen_binding.require(frame.window)
     return await buffer.ingest_capture(key, frame, sampled=sampled)

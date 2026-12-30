@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from mss import MSS
     from PIL.Image import Image
 
 _BLOCK = 4
@@ -57,18 +58,40 @@ def patch_area(width: int, height: int, x: int, y: int) -> Rect:
     return left, top, right - left, bottom - top
 
 
+def grab_patch(screen: MSS, bounds: dict[str, Any], rect: Rect) -> bytes:
+    """桌面与原图像素一一对应时，仅向系统请求目标矩形。"""
+    x, y, width, height = rect
+    if min(x, y) < 0 or min(width, height) <= 0 or x + width > bounds["width"] or y + height > bounds["height"]:
+        raise ValueError("目标区域超出截屏范围")
+    shot = screen.grab({"left": bounds["left"] + x, "top": bounds["top"] + y, "width": width, "height": height})
+    if shot.size != (width, height):
+        raise RuntimeError("目标区域像素比例已变化，请重新观察")
+    return sample_bgrx(shot.raw, shot.size, (0, 0, width, height))
+
+
+def crop_bgrx(raw: bytes | bytearray, size: tuple[int, int], rect: Rect | None) -> bytes | bytearray:
+    """截屏与输入共用物理像素边界校验。整图复用原缓冲，裁剪只复制选中的行段。"""
+    if len(raw) != size[0] * size[1] * 4:
+        raise ValueError("截屏像素尺寸与数据长度不符")
+    if rect is None:
+        return raw
+    x, y, width, height = rect
+    if min(x, y) < 0 or min(width, height) <= 0 or x + width > size[0] or y + height > size[1]:
+        raise ValueError(f"取景范围超出原图 {size[0]}x{size[1]}")
+    if (width, height) == size:
+        return raw
+    pixels = memoryview(raw)
+    stride = size[0] * 4
+    start = y * stride + x * 4
+    return b"".join(pixels[i:i + width * 4] for i in range(start, start + height * stride, stride))
+
+
 def sample_bgrx(raw: bytes | bytearray, size: tuple[int, int], rect: Rect) -> bytes:
     """仅解码目标区域，不重编码整张桌面，也不经过有损 JPEG。"""
     from PIL import Image
 
-    x, y, width, height = rect
-    if (min(x, y) < 0 or min(width, height) <= 0 or x + width > size[0] or y + height > size[1]
-            or len(raw) != size[0] * size[1] * 4):
-        raise ValueError("目标区域超出截屏范围")
-    stride = size[0] * 4
-    start = y * stride + x * 4
-    data = b"".join(raw[i:i + width * 4] for i in range(start, start + height * stride, stride))
-    return Image.frombytes("RGB", (width, height), data, "raw", "BGRX").reduce(_BLOCK).tobytes()
+    data = crop_bgrx(raw, size, rect)
+    return Image.frombytes("RGB", rect[2:], data, "raw", "BGRX").reduce(_BLOCK).tobytes()
 
 
 def patch_changed(before: bytes, after: bytes, rect: Rect, x: int, y: int) -> bool:

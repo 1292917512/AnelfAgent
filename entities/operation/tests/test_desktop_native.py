@@ -172,6 +172,18 @@ def test_windows_native_packet_pairs(monkeypatch):
     assert bytes().join(p[1].to_bytes(2, "little") for p in packets[::2]).decode("utf-16-le") == "中🌱"
 
 
+@pytest.mark.parametrize("recovered", [False, True])
+def test_partial_windows_input_only_releases_the_unpaired_key(monkeypatch, recovered):
+    send = Mock(side_effect=[1, int(recovered)])
+    monkeypatch.setattr(ctypes, "WinDLL", Mock(return_value=SimpleNamespace(SendInput=send)), raising=False)
+    with pytest.raises(PermissionError) as exc:
+        text.windows_writer()("中文")
+    assert isinstance(exc.value, text.InputReleaseError) is not recovered
+    assert [call.args[0] for call in send.call_args_list] == [4, 1]
+    release = send.call_args.args[1]._obj.data.keyboard
+    assert (release.scan, release.flags) == (ord("中"), 6)
+
+
 def test_mac_native_string_length_and_key_pair(monkeypatch):
     posted = []
     cg = SimpleNamespace(kCGHIDEventTap=0, CGEventCreateKeyboardEvent=lambda src, code, down: [down],
@@ -180,6 +192,10 @@ def test_mac_native_string_length_and_key_pair(monkeypatch):
     monkeypatch.setitem(sys.modules, "Quartz", cg)
     text.macos_writer()("中🌱")
     assert posted == [[True, 3, "中🌱"], [False, 3, "中🌱"]]
+    cg.CGEventPost = Mock(side_effect=[None, OSError()])
+    with pytest.raises(text.InputReleaseError):
+        text.macos_writer()("中")
+    assert cg.CGEventPost.call_count == 2
 
 
 def test_mac_window_capture_retina_and_occlusion(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -264,7 +280,7 @@ def test_control_rechecks_protected_ancestor_before_descending():
 @pytest.mark.parametrize(("separator", "key"), [("\r\n", "enter"), ("\t", "tab")])
 def test_text_checks_focus_after_single_delimiter(separator, key):
     events = []
-    backend = SimpleNamespace(press=events.append, write=events.append)
+    backend = SimpleNamespace(keyDown=events.append, keyUp=lambda k: events.append("-" + k), write=events.append)
     engine = DesktopActions(backend, threading.Event(), lambda _: None)
 
     def check_focus():
@@ -274,7 +290,7 @@ def test_text_checks_focus_after_single_delimiter(separator, key):
     engine.check_target = check_focus
     with pytest.raises(TargetChanged):
         engine.run("type", {"text": "a" + separator + "b"})
-    assert events == ["a", key] and engine.completed == 2 and engine.total == 3
+    assert events == ["a", key, "-" + key] and engine.completed == 2 and engine.total == 3
 
 
 def test_mac_takeover_uses_only_process_identity_and_removes_tap(monkeypatch):

@@ -61,7 +61,7 @@ export class RealtimeVoiceClient {
   private active = false;
   private mode: CallMode;
   private pttPressed = false;
-  private congested = false;
+  private backlog: "clear" | "dropping" | "reported" = "clear";
   private inputMode: CallMode = "free";
   private inputOpen = false;
   private releasing = false;
@@ -93,17 +93,15 @@ export class RealtimeVoiceClient {
       await this.audio.start(call.signal, ({ frame, level }) => {
         if (!this.inputOpen || this.socket?.readyState !== WebSocket.OPEN) return;
         // 不让过期语音跟在新一轮输入后到达。队列恢复后只发送新帧。
-        const queued = this.socket.bufferedAmount;
-        if (queued > CAPTURE_RATE * 2) {
-          if (!this.congested) {
-            this.send({ action: "voice_gap" });
-            this.cb.onError?.(i18n.t("call.slowUpload", { ns: "chat" }), "info");
-          }
-          this.congested = true;
+        const congested = this.backlog !== "clear";
+        if (this.socket.bufferedAmount > (congested ? CAPTURE_RATE / 2 : CAPTURE_RATE * 2)) {
+          // 每轮残缺录音分别通知服务端，持续拥塞只提醒用户一次。
+          if (this.backlog !== "reported") this.send({ action: "voice_gap" });
+          this.backlog = "reported";
+          if (!congested) this.cb.onError?.(i18n.t("call.slowUpload", { ns: "chat" }), "info");
           return;
         }
-        if (this.congested && queued > CAPTURE_RATE / 2) return;
-        this.congested = false;
+        this.backlog = "clear";
         this.socket.send(frame);
         this.cb.onLevel?.(level);
       }, () => {
@@ -178,7 +176,7 @@ export class RealtimeVoiceClient {
     }
     if (signal.aborted) return;
     this.active = true;
-    this.congested = false;
+    this.backlog = "clear";
     ws.onmessage = (event) => {
       if (ws !== this.socket) return;
       if (event.data instanceof ArrayBuffer) {
@@ -258,6 +256,7 @@ export class RealtimeVoiceClient {
     }
     if (enabled === this.inputOpen) return;
     this.inputOpen = enabled;
+    if (enabled && this.backlog === "reported") this.backlog = "dropping";
     if (enabled && this.mode === "ptt") this.send({ action: "ptt_state", active: true });
     this.audio.enableMic(enabled);
   }
@@ -301,7 +300,7 @@ export class RealtimeVoiceClient {
   }
 
   pttDown(): void {
-    if (this.mode !== "ptt" || this.pttPressed) return;
+    if (!this.active || this.mode !== "ptt" || this.pttPressed) return;
     this.pttPressed = true;
     this.cb.onDesktopTask?.();
     if (!this.desktopId && this.desktopRevision) this.cb.onDesktop?.();
@@ -403,6 +402,7 @@ export class RealtimeVoiceClient {
 
   private closeSocket(): void {
     this.active = false;
+    this.pttPressed = false;
     this.desktopId = "";
     this.latestTurn = this.desktopRevision = 0;
     this.cb.onDesktop?.();
@@ -424,7 +424,6 @@ export class RealtimeVoiceClient {
     if (!this.call) return;
     this.call?.abort();
     this.call = undefined;
-    this.pttPressed = false;
     this.send({ action: "voice_end" });
     this.closeSocket();
     this.audio.stop();

@@ -7,6 +7,10 @@ import importlib
 from collections.abc import Callable
 
 
+class InputReleaseError(PermissionError):
+    """文本按下事件已提交，无法确认对应的抬起事件。"""
+
+
 def windows_writer() -> Callable[[str], None]:
     """将 Unicode 文本作为成对的 UTF-16 键盘事件批量提交。"""
     from ctypes import wintypes
@@ -39,7 +43,12 @@ def windows_writer() -> Callable[[str], None]:
         sent = send(len(events), events, ctypes.sizeof(Input))
         if sent != len(events):
             if sent % 2:
-                send(1, ctypes.byref(events[sent]), ctypes.sizeof(Input))
+                try:
+                    released = send(1, ctypes.byref(events[sent]), ctypes.sizeof(Input))
+                except OSError as exc:
+                    raise InputReleaseError("系统未确认文本按键释放") from exc
+                if released != 1:
+                    raise InputReleaseError("系统未确认文本按键释放")
             raise PermissionError("系统未完整接收文本事件，请检查输入权限和目标应用权限级别")
 
     return write
@@ -56,7 +65,10 @@ def macos_writer() -> Callable[[str], None]:
             if event is None:
                 raise PermissionError("macOS 无法创建键盘事件，请检查辅助功能权限")
             cg.CGEventKeyboardSetUnicodeString(event, count, text)
-        for event in events:
-            cg.CGEventPost(cg.kCGHIDEventTap, event)
+        cg.CGEventPost(cg.kCGHIDEventTap, events[0])
+        try:
+            cg.CGEventPost(cg.kCGHIDEventTap, events[1])
+        except Exception as exc:
+            raise InputReleaseError("macOS 未确认文本按键释放") from exc
 
     return write

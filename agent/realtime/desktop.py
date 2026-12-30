@@ -20,11 +20,17 @@ from core.log import log
 if TYPE_CHECKING:
     from agent.realtime.session import RealtimeSession
     from agent.realtime.shortcuts import DesktopShortcut
+    from core.desktop_window import WindowGeometry
 
 STOP_ONSET_MS = 120
 
-_STOP = re.compile(r"(?:请|先|请先)?(?:停|停下|停止|停手|暂停|别动|停一下|停一停|停下来|停止操作|停止输入|停止桌面操作)|stop")
-_CORRECTION = re.compile(r"(?:请|先|请先)?(?:停|停下|停止|停一下|等一下|等等|别动|停止操作)[，,。!！\s]+(?:改成|改为|换成|不要|先别|请改)")
+_STOP_ZH = r"(?:停|停下|停止|停手|暂停|别动|停一下|停一停|停下来|停止操作|停止输入|停止桌面操作)"
+_POLITE = r"(?:请先|请|先)?"
+_STOP = re.compile(rf"{_POLITE}{_STOP_ZH}|stop")
+_CORRECTION = re.compile(
+    rf"{_POLITE}(?:{_STOP_ZH}|等一下|等等)"
+    r"(?:[，,。!！\s]*(?:改成|改为|换成)|[，,。!！\s]+(?:不要|先别|请改))"
+)
 
 
 def stop_command(text: str) -> bool:
@@ -54,6 +60,8 @@ class VoiceDesktopTurn:
     _pause: Callable[[bool], None] | None = None
     _holds: set[int] = field(default_factory=set)
     _last_update: float = 0
+    _sender: asyncio.Task[None] | None = field(default=None, repr=False)
+    _pending_update: dict[str, Any] | None = field(default=None, repr=False)
     last_receipt: dict[str, Any] = field(default_factory=dict)
     shortcut: DesktopShortcut | None = field(default=None, repr=False)
 
@@ -63,8 +71,9 @@ class VoiceDesktopTurn:
                     and (self.operation_id or self.session.turn_id == self.turn_id))
 
     def attach(self, run_id: str, operation_id: str, cancel: Callable[[str], None],
-               pause: Callable[[bool], None]) -> bool:
-        if not run_id or self.stopped or self.settled or (self.run_id and self.run_id != run_id):
+               pause: Callable[[bool], None], *, window: WindowGeometry | None = None) -> bool:
+        if (not run_id or not operation_id or self.operation_id or self.stopped or self.settled
+                or (self.run_id and self.run_id != run_id) or (self.shortcut and self.shortcut.window != window)):
             return False
         self.run_id, self.operation_id = run_id, operation_id
         self._cancel, self._pause = cancel, pause
@@ -92,7 +101,7 @@ class VoiceDesktopTurn:
             "input_outcome", "completed", "total", "input_released", "status", "verification", "effect",
         ) if k in receipt}
         if (self.shortcut and self.shortcut.command.kind == "scroll" and self.session.desktop is self
-                and not self.stopped and self.session.turn_id == self.turn_id
+                and not self.stopped and self.session.allows_shortcut(self.turn_id)
                 and receipt.get("status") == "completed" and receipt.get("input_released")
                 and receipt.get("effect") == "changed" and receipt.get("settled") is True):
             from agent.realtime.shortcuts import LastScroll
@@ -135,25 +144,29 @@ class VoiceDesktopTurn:
         except Exception as exc:
             log(f"语音停止执行未确认: {type(exc).__name__}", "WARNING", tag="实时语音")
 
-    def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
+    def _spawn(self, work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         task = asyncio.create_task(work, name=f"rt.desktop.{self.turn_id}")
         tasks = self.session.desktop_tasks
         tasks.add(task)
         task.add_done_callback(tasks.discard)
+        return task
 
     def _notify(self, state: str, **fields: Any) -> None:
         session = self.session
+        if session.closed or session.desktop is not self:
+            return
         session.desktop_revision += 1
-        payload = dict(state=state, turn_id=self.turn_id, operation_id=self.operation_id,
-                       revision=session.desktop_revision, **fields)
+        self._pending_update = dict(state=state, turn_id=self.turn_id, operation_id=self.operation_id,
+                                    revision=session.desktop_revision, **fields)
+        if self._sender is None or self._sender.done():
+            self._sender = self._spawn(self._send_updates())
 
-        async def send() -> None:
-            if session.closed or session.desktop is not self:
-                return
+    async def _send_updates(self) -> None:
+        """进度是最新状态。网络背压期间只保留下一份快照，停手请求独立交付。"""
+        session = self.session
+        while self._pending_update and not session.closed and session.desktop is self:
+            payload, self._pending_update = self._pending_update, None
             try:
                 await session.sink.send_event("rt_desktop", payload)
             except Exception as exc:
                 log(f"语音桌面回执下行失败: {type(exc).__name__}", "DEBUG", tag="实时语音")
-
-        if not session.closed:
-            self._spawn(send())

@@ -98,6 +98,14 @@ class DesktopShortcut:
     closed: bool = False
     dispatching: bool = False
 
+    @property
+    def active(self) -> bool:
+        return not self.closed and time.monotonic() < self.expires
+
+    @property
+    def dispatching_action(self) -> bool:
+        return bool(self.active and self.dispatching and self.last_call and self.last_call.name == "desktop_act")
+
     def _receipt(self, chain: list[dict[str, Any]]) -> dict[str, Any]:
         if not self.last_call:
             return {}
@@ -116,7 +124,7 @@ class DesktopShortcut:
         return self.last_call
 
     def next_call(self, available: frozenset[str], chain: list[dict[str, Any]]) -> ToolCall | None:
-        if self.closed or self.dispatching or time.monotonic() >= self.expires:
+        if not self.active or self.dispatching:
             return None
         command = self.command
         prior = self.last_call.name if self.last_call else ""

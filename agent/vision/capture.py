@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from weakref import finalize
 
-from core.desktop_window import WindowGeometry
+from core.desktop_window import WindowBinding, WindowGeometry
 from core.log import log
 from core.screen_sample import ScreenSample
 
@@ -52,8 +52,12 @@ class CapturedFrame:
     """仅本机截屏保留目标复核样本，不写入消息和工具参数。"""
     settled: bool | None = None
     """自动回看时是否观测到连续稳定画面，未进行等待则为空。"""
-    isolated_window: bool = False
-    """原生单窗口捕获，不含其它窗口的遮挡内容。"""
+    window_binding: WindowBinding | None = field(default=None, repr=False)
+    """原生单窗口图的来源。后续定位和回看须使用同一进程实例和窗口。"""
+
+    @property
+    def isolated_window(self) -> bool:
+        return self.window_binding is not None
 
     @property
     def stream_note(self) -> str:
@@ -89,6 +93,10 @@ class ScreenReadback:
     original: CapturedFrame | WindowGeometry
     points: tuple[tuple[int, int], ...] = ()
     settle_ms: int = 0
+
+    @property
+    def window(self) -> WindowGeometry | None:
+        return self.original.window if isinstance(self.original, CapturedFrame) else self.original
 
 
 class StreamFrameFile:

@@ -120,7 +120,13 @@ export function RealtimeCallProvider({ children }: { children: React.ReactNode }
         if (s !== "listening") setFinalizing(false);
       },
       onLevel: (level) => setActiveBars(METER.filter((threshold) => level >= threshold).length),
-      onReconnecting: setConnecting,
+      onReconnecting: (reconnecting) => {
+        setConnecting(reconnecting);
+        if (reconnecting) {
+          setPttPressed(false);
+          setFinalizing(false);
+        }
+      },
       onDesktop: setDesktop,
       onDesktopTask: setDesktopTask,
       onDesktopMode: setShortcuts,

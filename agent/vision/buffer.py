@@ -203,7 +203,7 @@ class VisionBuffer:
                 or (previous is not None and capture is not None and (
                     previous.monitor != capture.monitor or previous.monitors != capture.monitors
                     or previous.full_size != capture.full_size or previous.region != capture.region
-                    or previous.window != capture.window
+                    or previous.window != capture.window or previous.window_binding != capture.window_binding
                 ))
                 or self._is_changed(state.last_change.cells, cells)
             )

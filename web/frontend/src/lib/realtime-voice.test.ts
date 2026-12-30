@@ -126,6 +126,53 @@ it("flushes the last pressed frame before release and orders a quick second pres
   client.stop();
 });
 
+it("marks each incomplete press during one long upload backlog", async () => {
+  const onError = vi.fn();
+  const client = new RealtimeVoiceClient({ onError }, { callMode: "ptt" });
+  const started = client.start();
+  await vi.advanceTimersByTimeAsync(0);
+  const ws = sockets[0]!;
+  const frame = audio.start.mock.calls[0]![1];
+  ws.ack(true);
+  await started;
+  audio.flushMic.mockResolvedValueOnce(undefined);
+  ws.send.mockClear();
+  ws.bufferedAmount = 40000;
+  client.pttDown();
+  frame({ frame: new ArrayBuffer(12), level: 0.3 });
+  client.pttUp();
+  await vi.advanceTimersByTimeAsync(0);
+  ws.bufferedAmount = 13000;
+  client.pttDown();
+  frame({ frame: new ArrayBuffer(14), level: 0.3 });
+  frame({ frame: new ArrayBuffer(16), level: 0.3 });
+  expect(ws.send.mock.calls.map(([message]) => JSON.parse(message).action)).toEqual([
+    "ptt_state", "voice_gap", "ptt_state", "ptt_state", "voice_gap",
+  ]);
+  expect(onError).toHaveBeenCalledOnce();
+  client.stop();
+});
+
+it("requires a fresh PTT press after disconnecting mid-utterance", async () => {
+  const client = new RealtimeVoiceClient({}, { callMode: "ptt" });
+  const started = client.start();
+  await vi.advanceTimersByTimeAsync(0);
+  sockets[0]!.ack(true);
+  await started;
+  client.pttDown();
+  sockets[0]!.onclose?.();
+  client.pttDown();
+  await vi.advanceTimersByTimeAsync(400);
+  const resumed = sockets[1]!;
+  resumed.ack(true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(resumed.send).toHaveBeenLastCalledWith(JSON.stringify({ action: "ptt_state", active: false }));
+  expect(audio.enableMic).toHaveBeenLastCalledWith(false);
+  client.pttDown();
+  expect(resumed.send).toHaveBeenLastCalledWith(JSON.stringify({ action: "ptt_state", active: true }));
+  client.stop();
+});
+
 it("keeps newer captions and reports rendered samples only to the original socket", async () => {
   const onPartial = vi.fn();
   const onFinal = vi.fn();

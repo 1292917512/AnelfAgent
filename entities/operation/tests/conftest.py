@@ -17,7 +17,7 @@ def isolated_worker(tmp_path, monkeypatch):
     for name in ("desktop_worker.py", "desktop_actions.py", "desktop_takeover.py"):
         shutil.copy(Path(desktop.__file__).with_name(name), tmp_path / name)
     (tmp_path / "desktop_native").mkdir()
-    for name in ("__init__.py", "controls.py"):
+    for name in ("__init__.py", "controls.py", "text.py"):
         shutil.copy(Path(desktop.__file__).parent / "desktop_native" / name, tmp_path / "desktop_native" / name)
     (tmp_path / "desktop_platform.py").write_text('''
 import json
@@ -38,6 +38,7 @@ from pathlib import Path
 FAILSAFE = True
 KEYBOARD_KEYS = ["ctrl", "shift", "enter", "a", "s"]
 def isValidKey(key): return key in KEYBOARD_KEYS
+def failSafeCheck(): pass
 PAUSE = 0
 def record(action, *args):
     with Path(__file__).with_name("inputs.jsonl").open("a") as f:
@@ -49,6 +50,12 @@ def moveTo(x, y):
     global _position
     _position = x, y
     record("move", x, y)
+    path = Path(__file__).with_name("display.json")
+    if path.exists():
+        state = json.loads(path.read_text())
+        if state.get("disconnect_on_move"):
+            state["monitors"].pop()
+            path.write_text(json.dumps(state))
 def dragTo(x, y, *, button, mouseDownUp):
     assert not mouseDownUp
     moveTo(x, y)
@@ -130,6 +137,7 @@ class Backend:
 @pytest.fixture
 def framed_worker(isolated_worker, tmp_path, monkeypatch):
     import runpy
+    from types import SimpleNamespace
 
     import mss
 
@@ -155,21 +163,35 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 class MSS:
+    colors = None
     def __enter__(self):
         self.display = json.loads(Path(__file__).with_name("display.json").read_text())
         self.monitors = self.display["monitors"]
+        if __name__ == "mss" and MSS.colors is None:
+            MSS.colors = self.display.get("sequence", [])
         return self
     def __exit__(self, *args): pass
     def grab(self, bounds):
         if self.display.get("private"): raise AssertionError("unexpected display capture")
         w, h = self.display["size"]
-        sequence = self.display.get("sequence", [])
+        area = self.display.get("trace_areas")
+        if area:
+            with Path(area).open("a") as out:
+                out.write(json.dumps([bounds[k] for k in ("left", "top", "width", "height")]) + "\\n")
+        monitor = self.monitors[self.display["monitor"]]
+        left = top = 0
+        if bounds not in self.monitors:
+            left, top = bounds["left"] - monitor["left"], bounds["top"] - monitor["top"]
+            w, h = bounds["width"], bounds["height"]
+        sequence = self.display.get("sequence", []) if MSS.colors is None else MSS.colors
         color = sequence.pop(0) if sequence else self.display.get("color", 0)
         pixels = bytearray([color, 0, 0, 0]) * (w*h)
         for x, y, width, height in self.display.get("patches", []):
-            for row in range(y, y + height):
-                start = 4 * (row*w + x)
-                pixels[start:start+width*4] = bytes([0, 192, 255, 0]) * width
+            x0, x1 = max(0, x-left), min(w, x-left+width)
+            if x1 <= x0: continue
+            for row in range(max(0, y-top), min(h, y-top+height)):
+                start = 4 * (row*w + x0)
+                pixels[start:start+(x1-x0)*4] = bytes([0, 192, 255, 0]) * (x1-x0)
         return SimpleNamespace(size=(w, h), raw=pixels)
 if __name__ == "mss":
     import core.window_capture as native
@@ -183,6 +205,8 @@ if __name__ == "mss":
 
     monkeypatch.setattr(ConfigPaths, "UPLOAD_DIR", tmp_path / "screens")
     monkeypatch.setattr(capture, "_require_screen_access", lambda: None)
+    monkeypatch.setattr(capture, "capture_window", lambda win: SimpleNamespace(
+        size=(win.width, win.height), raw=bytearray([44, 66, 88, 0]) * (win.width * win.height)))
     monkeypatch.setattr(capture, "active_window",
                         lambda: WindowGeometry(*display["window"]) if display.get("window") else None)
     monkeypatch.setattr(source, "get_config_int", lambda *_: display["monitor"])

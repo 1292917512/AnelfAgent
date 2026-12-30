@@ -6,23 +6,26 @@ import importlib
 import subprocess
 import sys
 import tempfile
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.desktop_window import WindowGeometry
 
 if TYPE_CHECKING:
+    import ctypes
+
     from mss.screenshot import ScreenShot
 
 
-def _windows(window: WindowGeometry) -> bytearray:
-    """由目标窗口向空白内存 DC 绘制，不从屏幕 DC 复制叠加窗口。"""
+@cache
+def _windows_api() -> tuple[ctypes.CDLL, ctypes.CDLL]:
+    """进程内复用独立的函数签名，不改写其他截屏后端的 ctypes 原型。"""
     import ctypes
-    import struct
     from ctypes import wintypes as w
 
-    lib = importlib.import_module("ctypes").windll
-    gdi, user = lib.gdi32, lib.user32
+    dll = importlib.import_module("ctypes").WinDLL
+    gdi, user = dll("gdi32"), dll("user32")
     gdi.CreateCompatibleDC.argtypes = [w.HDC]
     gdi.CreateCompatibleDC.restype = w.HDC
     gdi.CreateDIBSection.argtypes = [w.HDC, w.LPVOID, w.UINT, ctypes.POINTER(w.LPVOID), w.HANDLE, w.DWORD]
@@ -32,6 +35,21 @@ def _windows(window: WindowGeometry) -> bytearray:
     gdi.DeleteObject.argtypes = [w.HANDLE]
     gdi.DeleteDC.argtypes = [w.HDC]
     user.PrintWindow.argtypes = [w.HWND, w.HDC, w.UINT]
+    user.IsHungAppWindow.argtypes = [w.HWND]
+    user.WindowFromPoint.argtypes = [w.POINT]
+    user.WindowFromPoint.restype = w.HWND
+    user.GetAncestor.argtypes = [w.HWND, w.UINT]
+    user.GetAncestor.restype = w.HWND
+    return gdi, user
+
+
+def _windows(window: WindowGeometry) -> bytearray:
+    """由目标窗口向空白内存 DC 绘制，不从屏幕 DC 复制叠加窗口。"""
+    import ctypes
+    import struct
+    from ctypes import wintypes as w
+
+    gdi, user = _windows_api()
     if user.IsHungAppWindow(w.HWND(window.handle)):
         raise RuntimeError("目标应用未响应")
     dc = gdi.CreateCompatibleDC(None)
@@ -48,7 +66,9 @@ def _windows(window: WindowGeometry) -> bytearray:
         if not previous or not user.PrintWindow(window.handle, dc, 2):  # PW_RENDERFULLCONTENT
             raise PermissionError("应用不允许独立绘制窗口")
         gdi.GdiFlush()
-        return bytearray(ctypes.string_at(bits, window.width * window.height * 4))
+        # 在释放 DIB 前直接拷入最终缓冲，不创建同尺寸的临时 bytes。
+        pixels = (ctypes.c_ubyte * (window.width * window.height * 4)).from_address(bits.value)
+        return bytearray(pixels)
     finally:
         if previous:
             gdi.SelectObject(dc, previous)
@@ -105,7 +125,7 @@ def capture_window(window: WindowGeometry) -> ScreenShot:
         raise ValueError("目标窗口尺寸无效")
     read = _windows if sys.platform == "win32" else _macos if sys.platform == "darwin" else _x11
     raw = read(window)
-    if len(raw) != window.width * window.height * 4 or raw.count(0) == len(raw):
+    if len(raw) != window.width * window.height * 4 or not any(memoryview(raw).cast("I")):
         raise PermissionError("目标窗口未返回可核实的像素，请检查屏幕录制或窗口分享权限")
     return ScreenShot.from_size(raw, window.width, window.height)
 
@@ -138,11 +158,7 @@ def point_in_window(window: WindowGeometry, x: int, y: int) -> bool:
     platform = sys.platform
     if platform == "win32":
         from ctypes import wintypes as w
-        user = importlib.import_module("ctypes").windll.user32
-        user.WindowFromPoint.argtypes = [w.POINT]
-        user.WindowFromPoint.restype = w.HWND
-        user.GetAncestor.argtypes = [w.HWND, w.UINT]
-        user.GetAncestor.restype = w.HWND
+        _, user = _windows_api()
         child = user.WindowFromPoint(w.POINT(x, y))
         return bool(child and user.GetAncestor(child, 2) == window.handle)
     if platform == "darwin":

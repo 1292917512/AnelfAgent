@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 
 
 _MAX_TOOL_CONCURRENCY = 10
+DispatchGuard = Callable[["ToolCall"], Awaitable[str | None]]
 
 
 def _same_call(first: ToolCall, other: ToolCall) -> bool:
@@ -265,6 +266,7 @@ async def execute_tool_calls(
         base_messages: Optional[List[Dict]] = None,
         message_revision: int | None = None,
         input_revised: Callable[[], Awaitable[bool]] | None = None,
+        dispatch_guard: DispatchGuard | None = None,
 ) -> tuple[bool, list[ToolCall]]:
     """执行工具调用并将 assistant + tool 消息追加到 tool_chain。
 
@@ -298,10 +300,16 @@ async def execute_tool_calls(
     pipeline.begin_turn()
     batch_spec = tool_calls if isinstance(tool_calls, ToolCallBatch) else ToolCallBatch.from_calls(tool_calls)
     tool_calls = batch_spec.calls
-    sensitive_results = {
-        tc.id for tc in tool_calls
-        if (entity := EntityRegistry.get(tc.name)) is not None and entity.meta.get("sensitive_result") is True
-    }
+    sensitive_results: set[str] = set()
+    require_effect: set[str] = set()
+    for name in {tc.name for tc in tool_calls}:
+        entity = EntityRegistry.get(name)
+        if entity is None:
+            continue
+        if entity.meta.get("sensitive_result") is True:
+            sensitive_results.add(name)
+        if entity.meta.get("require_effect") is True:
+            require_effect.add(name)
 
     # 配对铁律：assistant 与其全部 tool 响应必须原子落链
     assistant_msg: Dict[str, Any] = {
@@ -343,10 +351,6 @@ async def execute_tool_calls(
     writes = {tc.id for parallel, batch in partitions if not parallel for tc in batch if tc.name != END_REPLY_TOOL_NAME}
     tracked_writes = writes if journal is not None else set()
     dispatch_rows: dict[str, int] = {}
-    require_effect = {
-        tc.name for tc in tool_calls
-        if (entity := EntityRegistry.get(tc.name)) is not None and entity.meta.get("require_effect") is True
-    }
     unconfirmed: set[str] = set()
 
     def revision_notice(tc: ToolCall) -> str:
@@ -359,17 +363,21 @@ async def execute_tool_calls(
     async def before_dispatch(tc: ToolCall) -> str | None:
         if input_revised is not None and await input_revised():
             return revision_notice(tc)
-        if journal is None:
-            return wait_notice(tc)
 
         async def persist() -> None:
             assert journal is not None
             dispatch_rows[tc.id] = await journal.mark_dispatched(tc.name, tc.arguments or "")
 
-        # 取消若恰逢数据库提交，先取回行号供中断结算，再向上传播。
-        await finish_owned(asyncio.create_task(persist()))
-        if input_revised is not None and await input_revised():
-            return revision_notice(tc)
+        if tc.id in tracked_writes:
+            # 取消若恰逢数据库提交，先取回行号供中断结算，再向上传播。
+            await finish_owned(asyncio.create_task(persist()))
+        if dispatch_guard is not None:
+            denied = await dispatch_guard(tc)
+            if denied is not None:
+                return denied
+        if tc.id in tracked_writes or dispatch_guard is not None:
+            if input_revised is not None and await input_revised():
+                return revision_notice(tc)
         if notice := wait_notice(tc):
             return notice
         started.add(tc.id)
@@ -402,7 +410,7 @@ async def execute_tool_calls(
         if reconsider_batch:
             blocked_results[tc.id] = revision_notice(tc)
             return blocked_results[tc.id]
-        if (tc.id in tracked_writes or (input_revised is not None and tc.id in writes)
+        if (dispatch_guard is not None or tc.id in tracked_writes or (input_revised is not None and tc.id in writes)
                 or (tc.name == "wait_background_tasks" and message_revision is not None)):
             return await execute_one_tool(mind, tc, iteration, anything, before_dispatch=before_dispatch)
         return await execute_one_tool(mind, tc, iteration, anything)
@@ -456,7 +464,7 @@ async def execute_tool_calls(
         reconsider = tc.id in deferred_inputs
         succeeded = (outcome in {"ok", "accepted"} and tc.id not in blocked_results and tc.id not in cancelled_calls
                      and not was_exception and not result_error)
-        sensitive_result = tc.id in sensitive_results and succeeded
+        sensitive_result = tc.name in sensitive_results and succeeded
         process_failed = False
         message: dict[str, Any] = {"role": "tool", "tool_call_id": tc.id}
         try:
@@ -469,9 +477,6 @@ async def execute_tool_calls(
             # 配对铁律：结果加工失败也要保证 tool 消息落链
             process_failed = True
             final_output = error_from_exception(e, action=f"工具 {tc.name} 结果加工")
-        if tc.name in require_effect and (not succeeded or process_failed or not isinstance(payload, dict)
-                                          or payload.get("effect") != "confirmed"):
-            unconfirmed.add(tc.name)
         message["content"] = final_output
         batch_msgs.append(message)
         if sensitive_result and not process_failed:
@@ -490,13 +495,16 @@ async def execute_tool_calls(
                 await wait_or_abort(_append_multimodal_result(
                     mind, multimodal_msgs, images,
                     existing_messages=[*(base_messages or []), *tool_chain],
-                    tool_name=tc.name, position=len(batch_msgs), sensitive_result=tc.id in sensitive_results,
+                    tool_name=tc.name, position=len(batch_msgs), sensitive_result=tc.name in sensitive_results,
                 ), abort_event)
         except Exception as exc:
             process_failed = True
             final_output += "\n" + error_from_exception(exc, action=f"工具 {tc.name} 图片加载")
             batch_msgs[-1]["content"] = final_output
             log(f"多模态工具结果展开失败: {exc}", "ERROR", tag="思维")
+        if tc.name in require_effect and (not succeeded or process_failed or not isinstance(payload, dict)
+                                          or payload.get("effect") != "confirmed"):
+            unconfirmed.add(tc.name)
         if operations is not None:
             if process_failed or tc.id in cancelled_calls:
                 receipt = OperationReceipt("unknown")
@@ -633,7 +641,7 @@ async def execute_one_tool(
         tc: ToolCall,
         iteration: int,
         anything: Optional[Everything] = None,
-        *, before_dispatch: Callable[[ToolCall], Awaitable[str | None]] | None = None,
+        *, before_dispatch: DispatchGuard | None = None,
 ) -> str:
     """执行单个工具调用。"""
     from agent.mind.autonomous import MindPhase
@@ -671,9 +679,6 @@ async def execute_one_tool(
                 except Exception as exc:
                     log(f"工具 {tc.name} 派发登记失败: {exc}", "ERROR", tag="思维")
                     denied = tool_error("派发记录无法保存，工具未执行", cause=ErrorCause.STATE, retryable=True)
-            if denied is None and tc.id.startswith("rtcmd_") and request_trace().get("message_id", "").startswith("rt-"):
-                from agent.mind.execution.voice_shortcuts import check_dispatch
-                denied = await check_dispatch(tool_scope, tc)
             if denied is None:
                 dispatched = True
                 client = getattr(getattr(mind, "models", None), "llm", None)

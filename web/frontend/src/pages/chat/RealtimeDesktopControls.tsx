@@ -53,6 +53,8 @@ export function RealtimeDesktopControls({ call }: { call: CallState }) {
       )}
       {call.callMode === "ptt" && (
         <button
+          type="button"
+          disabled={call.connecting}
           aria-pressed={call.pttPressed}
           onKeyDown={(e) => {
             if (e.key !== " " && e.key !== "Enter") return;

@@ -192,7 +192,7 @@ async def _with_screen_verify(outcome: dict[str, Any], expected: ScreenReadback 
             return {**outcome, "verification": "captured", "_multimodal": True,
                     "images": frame.get("images", []),
                     **{k: frame[k] for k in ("frame_ref", "monitor", "monitor_count", "image_size", "region",
-                                             "full_size", "window_bound", "changed_since_last") if k in frame},
+                                             "full_size", "window_bound", "isolated_window", "changed_since_last") if k in frame},
                     "text": f"输入已发出，请核对后续画面。{frame.get('text', '')}"}
         if isinstance(frame, dict) and frame.get("error"):
             return {**outcome, "verification": "unavailable", "verification_error": str(frame["error"])[:200]}

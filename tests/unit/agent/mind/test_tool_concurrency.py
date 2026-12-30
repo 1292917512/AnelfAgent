@@ -162,7 +162,7 @@ class TestExecuteToolCalls:
         result = SimpleNamespace(content="")
         return mind, result, records
 
-    @pytest.mark.parametrize("effect", ["confirmed", "unknown", "changed", "failed", "denied"])
+    @pytest.mark.parametrize("effect", ["confirmed", "unknown", "changed", "failed", "denied", "bad_image"])
     async def test_confirmation_required_before_next_action_but_observation_still_runs(
             self, mock_mind, monkeypatch, effect):
         from entities.operation import tools
@@ -172,7 +172,10 @@ class TestExecuteToolCalls:
         calls = [_tc(action, "act"), _tc("read_file", "look"), _tc(action, "submit")]
         outputs = {"confirmed": '{"effect":"confirmed","ok":true}', "changed": '{"effect":"changed"}',
                    "unknown": '{"outcome":"unknown"}', "failed": RuntimeError("failed"),
-                   "denied": '{"error":"denied","effect":"confirmed"}'}
+                   "denied": '{"error":"denied","effect":"confirmed"}',
+                   "bad_image": '{"ok":true,"effect":"confirmed","_multimodal":true,"images":["frame.jpg"]}'}
+        if effect == "bad_image":
+            monkeypatch.setattr(tl, "_append_multimodal_result", AsyncMock(side_effect=ValueError("unreadable")))
         execute = AsyncMock(side_effect=[outputs[effect], '{}', '{}'])
         monkeypatch.setattr(tl, "execute_one_tool", execute)
         chain = []

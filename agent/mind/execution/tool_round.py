@@ -25,6 +25,7 @@ from core.log import log
 
 if TYPE_CHECKING:
     from agent.llm import ChatResult, ToolCall
+    from agent.mind.execution.tool_execution import DispatchGuard
 
 
 _PROMPT_TOOL_ERROR_ESCALATION = (
@@ -43,6 +44,7 @@ async def _handle_tool_round(
         tool_calls: List[ToolCall],
         *,
         early_runner: Optional["_EarlyToolRunner"] = None,
+        dispatch_guard: DispatchGuard | None = None,
 ) -> RoundOutcome:
     """工具执行轮：执行工具批次、全错升级与 end_reply 结束拦截。"""
     from agent.mind.autonomous import MindPhase
@@ -92,6 +94,7 @@ async def _handle_tool_round(
             abort_event=ctx.abort_event, early=early_runner, journal=ctx.journal, operations=ctx.operations,
             base_messages=ctx.base_messages, message_revision=state.message_revision,
             input_revised=(lambda: input_revised(ctx, state)) if ctx.mode == ThinkMode.REPLY else None,
+            dispatch_guard=dispatch_guard,
         )
         # 最新一批还没提交给模型，压缩历史时保留调用与回执的完整配对。
         state.pending_start = batch_start

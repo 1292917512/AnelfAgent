@@ -96,8 +96,10 @@ class RealtimeSession:
     """当前通话近期语音的消息编号，用于识别打断前的迟到事件。"""
     native: NativeCall | None = None
     desktop: VoiceDesktopTurn | None = field(default=None, repr=False)
-    desktop_enabled: bool = False
-    """用户明确开启的本连接 PTT 快捷指令。普通语音仍按原有工具决策路径工作。"""
+    _shortcuts_from: int | None = field(default=None, init=False, repr=False)
+    """桌面口令仅对开启后开始的按键轮生效，包括延迟定稿的录音。"""
+    desktop_revoked_through: int = -1
+    """此轮及之前的语音不得再派发桌面输入，转写和普通回复仍可交付。"""
     desktop_revision: int = 0
     last_scroll: LastScroll | None = field(default=None, repr=False)
     input_gap: bool = False
@@ -146,6 +148,23 @@ class RealtimeSession:
     def next_turn(self) -> int:
         self.turn_id += 1
         return self.turn_id
+
+    @property
+    def desktop_enabled(self) -> bool:
+        return self._shortcuts_from is not None
+
+    @desktop_enabled.setter
+    def desktop_enabled(self, enabled: bool) -> None:
+        if not enabled:
+            self._shortcuts_from = None
+            self.last_scroll = None
+        elif self._shortcuts_from is None:
+            self._shortcuts_from = self.turn_id + 1
+
+    def allows_shortcut(self, turn_id: int) -> bool:
+        """原生语音和级联转写都只接受本次开启之后、未撤销的当前按键轮。"""
+        return (not self.closed and self.call_mode is CallMode.PTT and self._shortcuts_from is not None
+                and self._shortcuts_from <= turn_id == self.turn_id and turn_id > self.desktop_revoked_through)
 
     @property
     def receiving_voice(self) -> bool:

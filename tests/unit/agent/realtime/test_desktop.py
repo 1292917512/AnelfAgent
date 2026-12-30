@@ -16,7 +16,7 @@ from agent.audio import get_audio_registry
 from agent.execution_control import execution_control_port
 from agent.mind.interrupt import InterruptRegistry
 from agent.realtime import engine as rt
-from agent.realtime.desktop import stop_command
+from agent.realtime.desktop import stop_before_correction, stop_command
 from agent.realtime.echo import note_spoken
 from agent.realtime.session import CallMode, SessionState
 from core.tool_context import tool_request
@@ -175,14 +175,14 @@ async def test_session_handoff_never_grants_control_of_old_request(call: tuple[A
     stop.assert_not_awaited()
 
 
+@pytest.mark.parametrize("text", ["停一下，改成上海", "停一下改成上海"])
 async def test_correction_stops_old_input_and_delivers_entire_sentence(
-    call: tuple[Any, ...], app: FakeApp, isolated_worker: tuple[DesktopController, Path],
+    call: tuple[Any, ...], app: FakeApp, isolated_worker: tuple[DesktopController, Path], text: str,
 ) -> None:
     engine, session, _, stop, message_id = call
     controller, log = isolated_worker
     scope = engine._scope_of(session)
     await engine.set_call_mode("c1", CallMode.FREE)
-    text = "停一下，改成上海"
     transcript(text)
     with InterruptRegistry().execution("typing", scope), tool_request(scope, message_id=message_id):
         action = asyncio.create_task(controller.run("type", {"text": "1234567890", "interval": .12}))
@@ -240,6 +240,8 @@ async def test_settled_or_expired_voice_never_consumes_a_new_chat_message(call: 
 def test_stop_requires_a_complete_command() -> None:
     assert all(map(stop_command, ["停", "停止。", "停 下！", "请先停止操作", "Stop!"]))
     assert not any(map(stop_command, ["不要停止", "输入停止", "停止按钮在哪", "“停止”", "停止？", "stop loss"]))
+    assert all(map(stop_before_correction, ["停止输入换成中文", "请先停一下，先别填", "等等 改为英文"]))
+    assert not any(map(stop_before_correction, ["停止按钮改成蓝色", "不要停下来改成中文", "停一下？改成上海吗", "输入停一下改成"]))
 
 
 async def test_missing_audio_is_chat_only_and_mode_is_connection_local(call: tuple[Any, ...], app: FakeApp) -> None:
@@ -260,6 +262,98 @@ async def test_missing_audio_is_chat_only_and_mode_is_connection_local(call: tup
     assert not session.desktop_enabled and not engine.desktop_mode("c1", True)
     await engine.set_call_mode("next", CallMode.FREE)
     assert not engine.desktop_mode("next", True)
+    stop.assert_not_awaited()
+
+
+async def test_gap_during_approval_revokes_only_the_pending_voice_input(call: tuple[Any, ...]) -> None:
+    engine, session, _, stop, message_id = call
+    scope = engine._scope_of(session)
+    engine.input_gap("c1")
+    with pytest.raises(ValueError, match="缺帧"):
+        engine.desktop_for_action(scope, message_id, "late")
+    assert engine.desktop_for_action(scope, "typed", "text") is None
+    assert session.desktop is None
+    stop.assert_not_awaited()
+
+
+async def test_voice_without_execution_identity_never_falls_back_to_unowned_input(
+    call: tuple[Any, ...], isolated_worker: tuple[DesktopController, Path],
+) -> None:
+    engine, session, _, stop, message_id = call
+    controller, log = isolated_worker
+    with tool_request(engine._scope_of(session), message_id=message_id):
+        receipt = await controller.run("key", {"keys": "enter"})
+    assert receipt["input_outcome"] == "not_started" and not log.exists()
+    stop.assert_not_awaited()
+
+
+async def test_slow_downlink_cannot_delay_pause_or_queue_unbounded_progress(call: tuple[Any, ...]) -> None:
+    from unittest.mock import Mock
+
+    engine, session, sink, _, message_id = call
+    await engine.set_call_mode("c1", CallMode.FREE)
+    blocked = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def slow(name: str, payload: dict[str, Any]) -> None:
+        if name == "rt_state":
+            blocked.set()
+        await resume.wait()
+        sink.events.append((name, payload))
+
+    session.sink.send_event = slow
+    target = engine.desktop_for_action(engine._scope_of(session), message_id, "run")
+    pause = Mock()
+    assert target.attach("run", "id", Mock(), pause)
+    assert not target.attach("run", "another", Mock(), Mock())
+    for i in range(20):
+        target.progress(i, 20, verifying=True)
+
+    async def speech() -> None:
+        for _ in range(20):
+            await engine.accept_pcm("c1", pcm_tone(20))
+
+    task = asyncio.create_task(speech())
+    try:
+        await asyncio.wait_for(blocked.wait(), 2)
+        pause.assert_called_once_with(True)
+        target.finish("id", {"input_released": True})
+        assert len(session.desktop_tasks) <= 1
+    finally:
+        resume.set()
+        await task
+    await wait_for(lambda: not session.desktop_tasks)
+    assert [p["state"] for name, p in sink.events if name == "rt_desktop"][-1] == "settled"
+
+
+async def test_shortcut_opt_in_cannot_be_reapplied_to_pending_transcript(
+    call: tuple[Any, ...], app: FakeApp, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.desktop_window import WindowGeometry
+
+    engine, session, _, stop, _ = call
+    window = WindowGeometry(1, 2, 0, 0, 200, 100)
+    monkeypatch.setattr("agent.realtime.shortcuts.active_window", lambda: window)
+    assert engine.desktop_mode("c1", True)
+    waiting = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def speaker(*args: Any) -> None:
+        waiting.set()
+        await resume.wait()
+
+    monkeypatch.setattr(engine, "_speaker_facts", speaker)
+    await say(engine, "往下滚一点")
+    await asyncio.wait_for(waiting.wait(), 2)
+    assert engine.desktop_mode("c1", False)
+    assert engine.desktop_mode("c1", True)
+    resume.set()
+    await wait_for(lambda: len(app.messages) == 2)
+    scope = engine._scope_of(session)
+    assert engine.shortcut_for(scope, app.messages[-1]["message_id"]) is None
+    await say(engine, "往下滚一点")
+    await wait_for(lambda: len(app.messages) == 3)
+    assert engine.shortcut_for(scope, app.messages[-1]["message_id"]) is not None
     stop.assert_not_awaited()
 
 

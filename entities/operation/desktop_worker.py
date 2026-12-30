@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 # 以脚本启动，避免导入实体包触发宿主注册与模型依赖。
 from desktop_actions import TARGET_REFRESH, ActionStopped, DesktopActions, await_input
 from desktop_native.controls import Control, TargetChanged, inspect_controls, read_effect, resolve
+from desktop_native.text import InputReleaseError
 from desktop_platform import control_backend, require_input_access, window_anchor
 from desktop_takeover import InputMonitor
 
@@ -69,7 +70,7 @@ def map_frame_points(screen: MSS, action: str, params: dict[str, Any],
                      binding: WindowBinding | None = None) -> dict[str, Any]:
     """在首次输入前校验显示布局、截图像素尺寸和两个拖动端点。"""
     from core.display_layout import display_layout
-    from core.screen_sample import patch_area, patch_changed, sample_bgrx
+    from core.screen_sample import grab_patch, patch_area, patch_changed, sample_bgrx
     from core.window_capture import capture_window, point_in_window
     frame = params["_screen_frame"]
     monitors = display_layout(screen.monitors)
@@ -87,8 +88,14 @@ def map_frame_points(screen: MSS, action: str, params: dict[str, Any],
     if action in {"type", "hotkey", "key"}:
         return params
     full_width, full_height = frame["full_size"] or (width, height)
-    shot = capture_window(window) if window else screen.grab(bounds)
-    if width <= 0 or height <= 0 or shot.size != (full_width, full_height):
+    size = full_width, full_height
+    # 缩放截图须以实际整图尺寸验证比例。拖动的两个端点从同一帧读取。
+    shot = None
+    if window:
+        shot = capture_window(window)
+    elif action in {"drag", "move"} or size != (bounds["width"], bounds["height"]):
+        shot = screen.grab(bounds)
+    if width <= 0 or height <= 0 or (shot is not None and shot.size != size):
         raise FrameChanged("截屏像素尺寸已变化，请重新调用 vision_look")
     offset_x, offset_y = frame["region"][:2] if frame["region"] else (0, 0)
     mapped = dict(params)
@@ -100,7 +107,14 @@ def map_frame_points(screen: MSS, action: str, params: dict[str, Any],
         if action != "move":
             rect = patch_area(width, height, x, y)
             left, top, w, h = rect
-            current = sample_bgrx(shot.raw, (full_width, full_height), (offset_x + left, offset_y + top, w, h))
+            area = offset_x + left, offset_y + top, w, h
+            if shot is None:
+                try:
+                    current = grab_patch(screen, bounds, area)
+                except RuntimeError as exc:
+                    raise FrameChanged(str(exc)) from exc
+            else:
+                current = sample_bgrx(shot.raw, size, area)
             reference = bytes.fromhex(frame["patches"][index])
             if len(reference) != len(current) or patch_changed(reference, current, rect, x, y):
                 raise FrameChanged("目标区域已变化，已停止操作。请重新调用 vision_look 定位")
@@ -148,6 +162,7 @@ def main() -> None:
     semantic = False
     guide = False
     native_started = False
+    text_released = True
     outcome: dict[str, Any] = {"event": "result", "status": "failed", "input_released": False}
     try:
         request = json.loads(sys.stdin.readline())
@@ -257,8 +272,9 @@ def main() -> None:
                     engine.check_target = target_check
 
                     def check_pointer() -> None:
-                        # 移动、暂停及第一次点击都可能重绘页面。按下前复用同一份原图基准。
-                        map_frame_points(screen, action, source, binding)
+                        # MSS 按实例缓存布局。移动、暂停或第一次点击后重新枚举显示器，复用原图基准。
+                        with MSS() as current:
+                            map_frame_points(current, action, source, binding)
                         if tuple(pyautogui.position()) != (params["x"], params["y"]):
                             raise FrameChanged("鼠标未到达目标位置，请重新观察")
                         target_check.last_checked = 0
@@ -284,10 +300,11 @@ def main() -> None:
     except (FrameChanged, TargetChanged) as exc:
         outcome.update(status="failed" if engine and engine.started else "not_started", cause="state", error=str(exc))
     except PermissionError as exc:
+        text_released = not isinstance(exc, InputReleaseError)
         if engine is not None and engine.started:
             outcome.update(status="failed", cause="permission", error=str(exc))
         else:
-            outcome.update(status="not_started", cause="permission", error=str(exc), input_released=True)
+            outcome.update(status="not_started", cause="permission", error=str(exc))
     except ActionStopped:
         outcome.update(status="cancelled", cause="user_cancel", error="输入已中断，释放已按下的键")
     except Exception as exc:
@@ -302,7 +319,7 @@ def main() -> None:
         try:
             if engine is not None:
                 engine.release()
-                outcome.update(completed=engine.completed, total=engine.total, input_released=True)
+                outcome.update(completed=engine.completed, total=engine.total, input_released=text_released)
         except Exception as exc:
             outcome.update(status="failed", error=f"输入释放失败: {exc}"[:300])
         monitor.close()

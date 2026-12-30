@@ -55,8 +55,6 @@ async def test_guide_mode_never_sends_input_and_preview_is_revocable(framed_work
 
 
 async def test_window_policy_never_captures_desktop_or_clicks_through_overlay(framed_worker, monkeypatch):
-    from types import SimpleNamespace
-
     from agent.vision.buffer import get_vision_buffer
     from entities.screen import capture
 
@@ -71,8 +69,6 @@ async def test_window_policy_never_captures_desktop_or_clicks_through_overlay(fr
     assert pending.revoked and not get_vision_buffer().screen_capture_for(old)
     display["private"] = True
     state.write_text(json.dumps(display))
-    monkeypatch.setattr(capture, "capture_window", lambda win: SimpleNamespace(
-        size=(100, 90), raw=bytearray([44, 66, 88, 0]) * 9000))
     assert "images" not in json.loads(await tools.vision_look(monitor=2))
     view = json.loads(await tools.vision_look())
     assert view["isolated_window"] and view["image_size"] == [100, 90]
@@ -124,6 +120,26 @@ async def test_distant_motion_and_small_color_noise_do_not_block_fresh_target(fr
     assert json.loads(log.read_text().splitlines()[0]) == ["move", -200, -20]
 
 
+async def test_pixel_aligned_target_uses_small_probes_and_one_final_view(framed_worker):
+    log, display, state = framed_worker
+    trace = state.with_name("areas.jsonl")
+    display.update(size=[200, 120])
+    state.write_text(json.dumps(display))
+    ref = json.loads(await tools.vision_look(region=[11, 9, 150, 93]))["frame_ref"]
+    display.update(trace_areas=str(trace))
+    state.write_text(json.dumps(display))
+    result = json.loads(await tools.desktop_act("click", frame_ref=ref, x=40, y=40, verify="on"))
+    assert result["ok"] and result["effect"] == "unchanged" and result["settled"]
+    areas = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert len(areas) >= 4 and areas[-1] == [-200, -20, 200, 120]
+    assert all(rect == [-173, 5, 52, 52] for rect in areas[:-1])
+    assert json.loads(log.read_text().splitlines()[0]) == ["move", -149, 29]
+    display["patches"] = [[50, 48, 5, 5]]
+    state.write_text(json.dumps(display))
+    stale = json.loads(await tools.desktop_act("click", frame_ref=ref, x=40, y=40, verify="off"))
+    assert stale["input_outcome"] == "not_started" and len(log.read_text().splitlines()) == 3
+
+
 @pytest.mark.parametrize(("action", "sequence", "sent"), [
     ("click", [0, 120], ["move"]),
     ("drag", [0, 120], ["move"]),
@@ -139,6 +155,16 @@ async def test_target_repaint_after_move_or_first_click_stops_next_press(framed_
     assert result["cause"] == "state" and result["input_released"]
     assert result["completed"] == sent.count("down")
     assert [json.loads(line)[0] for line in log.read_text().splitlines()] == sent
+
+
+async def test_monitor_disconnect_after_move_prevents_press(framed_worker):
+    log, display, state = framed_worker
+    ref = json.loads(await tools.vision_look())["frame_ref"]
+    display["disconnect_on_move"] = True
+    state.write_text(json.dumps(display))
+    result = json.loads(await tools.desktop_act("click", frame_ref=ref, x=40, y=30, verify="off"))
+    assert result["cause"] == "state" and result["completed"] == 0
+    assert [json.loads(line)[0] for line in log.read_text().splitlines()] == ["move"]
 
 
 async def test_absolute_points_must_match_latest_observed_region(framed_worker):
@@ -175,14 +201,17 @@ async def test_readback_compares_action_baseline_and_only_publishes_final_frame(
     assert [json.loads(line)[0] for line in log.read_text().splitlines()] == ["move", "down", "up"]
 
 
-@pytest.mark.parametrize("switch", ["before", "during", "missing", "same"])
+@pytest.mark.parametrize("switch", ["before", "during", "missing", "same", "denied"])
 async def test_control_feedback_only_captures_original_window(framed_worker, controls, monkeypatch, switch):
     from agent.vision.buffer import get_vision_buffer
     from core.desktop_window import WindowGeometry
     from entities.screen import capture
 
-    _, display, state = framed_worker
-    window = [9, 55, -150, 0, 100, 90]
+    log, display, state = framed_worker
+    window = [os.getpid(), 55, -150, 0, 100, 90]
+    control_data = json.loads(controls[0].read_text())
+    controls[0].write_text(json.dumps({**control_data, "window": window[0]}))
+    display["private"] = True
     if switch != "missing":
         display["window"] = window
     state.write_text(json.dumps(display))
@@ -197,14 +226,22 @@ async def test_control_feedback_only_captures_original_window(framed_worker, con
         if switch == "during":
             windows = iter([WindowGeometry(*window), other])
             monkeypatch.setattr(capture, "active_window", lambda: next(windows, other))
+        if switch == "denied":
+            def denied(window: WindowGeometry) -> None:
+                raise PermissionError("window denied")
+            monkeypatch.setattr(capture, "capture_window", denied)
         return await original(**kwargs)
 
     monkeypatch.setattr(tools, "vision_look", switched)
     result = json.loads(await tools.desktop_act("focus", control_ref=ref, verify="on"))
     assert result["input_outcome"] == "completed" and result["completed"] == 1
     if switch == "same":
-        assert result["verification"] == "captured" and result["window_bound"]
+        assert result["verification"] == "captured" and result["window_bound"] and result["isolated_window"]
+        assert result["image_size"] == [100, 90]
         assert get_vision_buffer().screen_capture_for(result["frame_ref"]).window.anchor == window
+        clicked = json.loads(await tools.desktop_act("click", frame_ref=result["frame_ref"], x=10, y=20))
+        assert clicked["ok"] and clicked["isolated_window"]
+        assert json.loads(log.read_text().splitlines()[0]) == ["move", -140, 20]
     else:
         assert result["verification"] == "unavailable" and "frame_ref" not in result and "images" not in result
         assert "screen" not in get_vision_buffer().sources
@@ -500,6 +537,7 @@ async def test_hung_worker_tree_is_killed_and_not_reported_as_complete(isolated_
     receipt = json.loads(caught.value.result)
     assert receipt["input_outcome"] == "unknown"
     assert receipt["completed"] == 0 and not receipt["ok"]
+    assert not receipt["input_released"] and controller.human
     import psutil
     assert not psutil.pid_exists(pid)
     assert not psutil.pid_exists(child) or psutil.Process(child).status() == psutil.STATUS_ZOMBIE
@@ -529,10 +567,13 @@ async def test_exclusive_lease_covers_screen_verification(isolated_worker):
     assert controller.state()["state"] == "idle"
 
 
-async def test_sdk_signal_drives_same_worker_and_old_signal_stays_cancelled(isolated_worker):
+async def test_sdk_signal_drives_same_worker_and_old_signal_stays_cancelled(isolated_worker, framed_worker, controls):
     controller, _ = isolated_worker
     registry = InterruptRegistry()
     with registry.execution("run", "scope"):
+        frame = json.loads(await tools.vision_look())["frame_ref"]
+        control = json.loads(await tools.desktop_inspect())["controls"][0]["control_ref"]
+        assert tools.resolve_screen_frame(frame) is not None
         signal = get_execution_signal()
         assert signal is registry.signal("scope")
         task = asyncio.create_task(controller.run("type", {"text": "abcdef", "interval": .1}))
@@ -542,6 +583,8 @@ async def test_sdk_signal_drives_same_worker_and_old_signal_stays_cancelled(isol
         assert receipt["status"] == "cancelled" and "频道" in receipt["error"]
     with registry.execution("new", "scope"):
         assert signal.cancelled and not get_execution_signal().cancelled
+        assert tools.resolve_screen_frame(frame) is None
+        assert (await controller.run("press", {"control_ref": control}))["input_outcome"] == "not_started"
 
 
 async def test_shutdown_closes_entry_and_reaps_active_work(isolated_worker):
@@ -607,15 +650,43 @@ async def test_entity_registry_preserves_cleanup_receipt(isolated_worker, interr
     assert 0 < receipt["completed"] < receipt["total"]
 
 
-async def test_unconfirmed_input_release_holds_user_control(isolated_worker, monkeypatch):
-    controller, _ = isolated_worker
-    worker = AsyncMock(return_value={"status": "unknown", "input_released": False})
+@pytest.mark.parametrize("held", [[], ["ctrl"]])
+async def test_unconfirmed_input_release_holds_user_control(isolated_worker, controls, monkeypatch, held):
+    controller, log = isolated_worker
+    ref = json.loads(await tools.desktop_inspect())["controls"][0]["control_ref"]
+
+    async def failed(action, params, *, update, **kwargs):
+        if action == "release":
+            assert held and params == {"held_keys": held, "held_buttons": []}
+        else:
+            update({"held_keys": held})
+        return {"status": "unknown", "input_released": False}
+
+    worker = AsyncMock(side_effect=failed)
     monkeypatch.setattr(desktop, "run_worker", worker)
     receipt = await controller.run("key", {"keys": "enter"})
     assert not receipt["input_released"] and not receipt["ok"]
     assert controller.state()["state"] == "human"
     assert (await controller.run("key", {"keys": "enter"}))["status"] == "not_started"
-    assert worker.await_count == 2
+    assert worker.await_count == (2 if held else 1)
+    await controller.control("release", controller.revision)
+    assert (await controller.run("press", {"control_ref": ref}))["input_outcome"] == "not_started"
+    assert not log.exists()
+
+
+async def test_native_text_release_failure_reaches_controller(isolated_worker, tmp_path):
+    controller, log = isolated_worker
+    with (tmp_path / "desktop_platform.py").open("a", encoding="utf-8") as platform:
+        platform.write("""
+def text_writer(text, resources):
+    from desktop_native.text import InputReleaseError
+    def write(chunk):
+        raise InputReleaseError("unconfirmed")
+    return write
+""")
+    receipt = await controller.run("type", {"text": "中文"})
+    assert receipt["status"] == "failed" and receipt["input_outcome"] == "unknown"
+    assert not receipt["input_released"] and controller.human and not log.exists()
 
 
 async def test_real_worker_probe_and_capture_failure_are_explicit(isolated_worker, monkeypatch):
@@ -642,6 +713,25 @@ def test_cancelled_hotkey_releases_only_owned_inputs():
             engine.release()
     assert released == ["ctrl"]
     assert not engine.keys and backend.FAILSAFE
+
+
+def test_release_continues_after_one_key_fails() -> None:
+    from types import SimpleNamespace
+
+    released: list[str] = []
+
+    def key_up(key: str) -> None:
+        released.append(key)
+        if key == "s":
+            raise OSError("failed")
+
+    backend = SimpleNamespace(keyUp=key_up, FAILSAFE=True)
+    engine = DesktopActions(backend, threading.Event(), lambda _: None)
+    engine.keys = ["ctrl", "shift", "s"]
+    with pytest.raises(OSError):
+        engine.release()
+    assert released == ["s", "shift", "ctrl"] and engine.keys == ["s"]
+    assert backend.FAILSAFE
 
 
 @pytest.mark.parametrize("kind,flag", [("keyboard", 0x10), ("mouse", 1)])

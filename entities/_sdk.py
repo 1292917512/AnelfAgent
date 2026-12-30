@@ -225,7 +225,7 @@ def get_llm_manager() -> LLMManager:
 
 def voice_desktop_turn(scope: str, message_id: str, run_id: str) -> VoiceDesktopTurn | None:
     """把本次输入与实际发起它的实时语音消息关联。普通工具执行不创建语音会话。"""
-    if not run_id or not message_id.startswith("rt-"):
+    if not message_id.startswith("rt-"):
         return None
     from agent.realtime.engine import get_realtime_engine
     return get_realtime_engine().desktop_for_action(scope, message_id, run_id)

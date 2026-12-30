@@ -22,7 +22,7 @@ from core.config import get_config
 
 
 async def test_native_rejects_cancelled_replayed_or_parameterized_requests(monkeypatch: pytest.MonkeyPatch) -> None:
-    session = RealtimeSession("owner", make_delivery(), 24000, FakeSink().as_sink())
+    session = RealtimeSession("owner", make_delivery(), 24000, FakeSink().as_sink(), call_mode=CallMode.PTT)
     session.desktop_enabled = True
     client = GeminiLiveClient(api_key="local")
     client.desktop_tools = True
@@ -52,6 +52,16 @@ async def test_native_rejects_cancelled_replayed_or_parameterized_requests(monke
     assert not await desktop.tools(request)
     await wait_for(lambda: delegate.await_count == 1)
     delegate.assert_awaited_once_with(text, turn)
+    session.desktop_enabled = False
+    session.desktop_enabled = True
+    assert not desktop.current(turn)
+    desktop.press()
+    turn = session.next_turn()
+    desktop.begin(turn)
+    desktop.release()
+    assert desktop.current(turn)
+    session.desktop_revoked_through = turn
+    assert not desktop.current(turn)
     await session.close()
 
 
