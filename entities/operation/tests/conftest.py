@@ -135,6 +135,28 @@ class Backend:
 
 
 @pytest.fixture
+def readback_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """只让模拟屏幕按回看等待推进时间，保留真实进程、事件循环和桌面操作的超时。"""
+    import threading
+    from types import SimpleNamespace
+
+    from entities.screen import capture
+
+    elapsed = 0.0
+
+    class SampleEvent(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            nonlocal elapsed
+            assert timeout is not None and timeout > 0
+            if not self.is_set():
+                elapsed += timeout
+            return self.is_set()
+
+    monkeypatch.setattr(capture, "time", SimpleNamespace(time=capture.time.time, monotonic=lambda: elapsed))
+    monkeypatch.setattr(capture, "threading", SimpleNamespace(Event=SampleEvent))
+
+
+@pytest.fixture
 def framed_worker(isolated_worker, tmp_path, monkeypatch):
     import runpy
     from types import SimpleNamespace

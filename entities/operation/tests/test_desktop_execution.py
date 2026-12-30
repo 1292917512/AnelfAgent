@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import threading
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -120,6 +121,7 @@ async def test_distant_motion_and_small_color_noise_do_not_block_fresh_target(fr
     assert json.loads(log.read_text().splitlines()[0]) == ["move", -200, -20]
 
 
+@pytest.mark.usefixtures("readback_clock")
 async def test_pixel_aligned_target_uses_small_probes_and_one_final_view(framed_worker):
     log, display, state = framed_worker
     trace = state.with_name("areas.jsonl")
@@ -182,20 +184,25 @@ async def test_absolute_points_must_match_latest_observed_region(framed_worker):
     assert json.loads(log.read_text().splitlines()[0]) == ["move", -135, 30]
 
 
-@pytest.mark.parametrize("motion", ["repaint", "distant", "static"])
-async def test_readback_compares_action_baseline_and_only_publishes_final_frame(framed_worker, motion):
+@pytest.mark.usefixtures("readback_clock")
+@pytest.mark.parametrize(("motion", "effect"), [
+    ("repaint", "changed"), ("distant", "unchanged"), ("static", "unchanged"), ("moving", "unstable"),
+])
+async def test_readback_compares_action_baseline_and_only_publishes_final_frame(framed_worker, motion, effect):
     from agent.vision.buffer import get_vision_buffer
     log, display, state = framed_worker
     frame = json.loads(await tools.vision_look())
     if motion == "repaint":
         display.update(sequence=[0, 0, 110, 224, 224], color=224)
+    elif motion == "moving":
+        display["sequence"] = [0, 0] + [110, 224] * 16
     elif motion == "distant":
         display["patches"] = [[80, 0, 320, 240]]
     state.write_text(json.dumps(display))
     result = json.loads(await tools.desktop_act("click", x=32, y=25, frame_ref=frame["frame_ref"], verify="on"))
-    assert result["input_outcome"] == "completed" and result["settled"]
-    assert result["view_changed"] == (motion != "static") and result["target_changed"] == (motion == "repaint")
-    assert result["effect"] == ("changed" if motion == "repaint" else "unchanged")
+    assert result["input_outcome"] == "completed" and result["settled"] is (effect != "unstable")
+    assert result["view_changed"] == (motion != "static") and result["target_changed"] == (motion in {"repaint", "moving"})
+    assert result["effect"] == effect
     assert get_vision_buffer().screen_capture_for(frame["frame_ref"]) is not None
     assert len(list(state.parent.rglob("*.jpg"))) == (1 if motion == "static" else 2)
     assert [json.loads(line)[0] for line in log.read_text().splitlines()] == ["move", "down", "up"]
@@ -526,11 +533,14 @@ async def test_stop_during_creation_never_dispatches_input(isolated_worker, monk
 
 
 async def test_hung_worker_tree_is_killed_and_not_reported_as_complete(isolated_worker):
+    import psutil
+
     controller, log = isolated_worker
     task = asyncio.create_task(controller.run("type", {"text": "!abcd"}))
     await until(lambda: log.exists() and '"child"' in log.read_text())
     pid = controller.active.progress["pid"]
-    child = next(json.loads(line)[1] for line in log.read_text().splitlines() if '"child"' in line)
+    child_pid = next(json.loads(line)[1] for line in log.read_text().splitlines() if '"child"' in line)
+    child = psutil.Process(child_pid)
     task.cancel()
     with pytest.raises(ToolCancelled) as caught:
         await asyncio.wait_for(task, 5)
@@ -538,9 +548,10 @@ async def test_hung_worker_tree_is_killed_and_not_reported_as_complete(isolated_
     assert receipt["input_outcome"] == "unknown"
     assert receipt["completed"] == 0 and not receipt["ok"]
     assert not receipt["input_released"] and controller.human
-    import psutil
     assert not psutil.pid_exists(pid)
-    assert not psutil.pid_exists(child) or psutil.Process(child).status() == psutil.STATUS_ZOMBIE
+    # 进程组关闭后，系统可能在两次状态读取之间释放子进程。
+    with suppress(psutil.NoSuchProcess):
+        await until(lambda: not child.is_running() or child.status() == psutil.STATUS_ZOMBIE, timeout=2)
 
 
 async def test_exclusive_lease_covers_screen_verification(isolated_worker):
