@@ -30,6 +30,23 @@ def _base() -> list:
     ]
 
 
+def test_round_cost_matches_complete_request_across_append_replacement_and_tool_changes() -> None:
+    from agent.mind.execution.round_context import _RoundCost
+
+    base = _base()
+    base.append({"role": "assistant", "reasoning_content": "选择方法", "tool_calls": [{"id": "lookup"}]})
+    meter = _RoundCost(base, ContextCompressor.estimate_tokens(base))
+    tail = [{"role": "tool", "content": "补充资料"}, {"role": "system", "content": "跨会话通知"}]
+    catalog = [{"type": "function", "function": {"name": "lookup"}}]
+    expanded = [*catalog, {"type": "function", "function": {"name": "check", "description": "核实" * 50}}]
+    for messages, tools in [
+        (base, catalog), (base + tail, catalog), (base + tail, expanded),
+        ([base[0], {"role": "user", "content": "更正" * 100}, *base[2:]], expanded),
+        ([base[0]], []),
+    ]:
+        assert meter.estimate(messages, tools) == ContextCompressor.estimate_request_tokens(messages, tools)
+
+
 def _loop_mind() -> FakeMind:
     """第 1 轮工具调用，第 2 轮纯文本独白，第 3 轮 end_reply 收敛。"""
     return FakeMind(

@@ -115,6 +115,8 @@
 .overview-pending > div { display: flex; align-items: flex-start; gap: 10px; padding-block: 12px; border-top: 1px solid var(--border); }
 .overview-pending > div:first-child { padding-top: 0; border: 0; }
 .overview-pending-type { color: var(--accent); background: var(--accent-subtle); font-size: 10px; border-radius: 5px; padding: 3px 6px; flex-shrink: 0; max-width: 100px; overflow-wrap: anywhere; }
+.overview-pending-type[data-state="active"] { color: var(--ok); background: var(--ok-subtle); }
+.overview-pending-type:is([data-state="paused"], [data-state="deferred"], [data-state="activity"]) { color: var(--muted); background: var(--bg-muted); }
 .overview-attention { display: flex; flex-direction: column; max-height: 320px; overflow-y: auto; }
 .overview-attention > :is(a, div) { background: transparent; border: 0; border-radius: 0; padding: 10px 0; }
 .overview-attention > :is(a, div) + :is(a, div) { border-top: 1px solid var(--border); }

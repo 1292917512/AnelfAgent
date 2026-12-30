@@ -41,9 +41,8 @@ export function OverviewPanel() {
   const thinkingQuery = useQuery({ ...runtimeThinkingQuery(), refetchInterval: runtimeIsIdle(statusQuery.data?.status) ? 10_000 : 3000 });
   const components = useQuery({ ...runtimeComponentsQuery(), refetchInterval: 10_000 });
   const statusInfo = statusQuery.isSuccess ? statusQuery.data.status : undefined;
-  const { count, wait, delayed, snapshot: thinking } = runtimeInbox(statusQuery, thinkingQuery);
+  const { count, wait, delayed, unseen, snapshot: thinking } = runtimeInbox(statusQuery, thinkingQuery);
   const phase = statusInfo?.mind_phase === "idle" && (count || statusInfo.queue_size) ? "queued" : statusInfo?.mind_phase;
-  const pendingTotal = count !== undefined && thinking?.general_tasks ? count + thinking.general_tasks.length : "—";
   const tools = components.isSuccess ? components.data.structured?.tools : undefined;
   const health = statusQuery.isPending ? "loading" : statusQuery.isError ? "serviceUnavailable" : statusQuery.data?.ready ? "running" : "notReady";
 
@@ -73,7 +72,7 @@ export function OverviewPanel() {
             { label: t("messageCount"), icon: MessageSquare, value: statusInfo?.message_count ?? "—", note: t("overview.received") },
             { label: t("tools"), icon: Wrench, value: tools ? `${tools.enabled} / ${tools.total}` : "—", note: t("overview.availableTools") },
             { label: t("status:stm"), icon: Brain, value: thinking?.short_term_memory_count != null ? `${thinking.short_term_memory_count} / ${thinking.short_term_memory_max ?? "—"}` : "—", note: t("overview.memoryWindow") },
-            { label: t("status:pending"), icon: Inbox, value: pendingTotal, note: t("overview.pendingHint") },
+            { label: t("status:pending"), icon: Inbox, value: count ?? "—", note: t("overview.pendingHint") },
           ].map((metric) => <div key={metric.label} className="overview-metric">
             <div><span>{metric.label}</span><metric.icon size={16} /></div>
             <strong>{String(metric.value)}</strong><span className="overview-metric-note">{metric.note}</span>
@@ -81,7 +80,7 @@ export function OverviewPanel() {
         </div>
       </div>
       <div className="overview-inbox">
-        <SectionBoundary><AttentionPanel delayedSeconds={delayed ? wait : 0} /></SectionBoundary>
+        <SectionBoundary><AttentionPanel delayedSeconds={delayed ? unseen : 0} /></SectionBoundary>
         <PendingTasks snapshot={thinking} wait={wait} loading={thinkingQuery.isPending || (!!count && !thinking?.pending_messages?.length)} error={thinkingQuery.error} retry={() => void thinkingQuery.refetch()} />
       </div>
       <SectionBoundary><DelegationsPanel /></SectionBoundary>

@@ -190,6 +190,21 @@ async def test_trigger_and_sender_remain_local_to_concurrent_runs(activity):
     assert runs["child"]["trigger"] == ""
 
 
+async def test_cross_message_timeline_keeps_earlier_rows_discovered_after_a_correction(activity):
+    from agent.context.observation import emit_cross_channel_updates
+    from agent.messages import build_entity_scope
+
+    service, _ = activity
+    scope = build_entity_scope("user", "qq", "1")
+    seen = {}
+    async with activity_scope("run", build_entity_scope("user", "webui", "2")):
+        for iteration, row in enumerate((4, 2, 4, 2), 1):
+            await emit_cross_channel_updates([{"role": "system", "content": str(row),
+                "_source": {"origin": "cross_channel_narrative", "scope": scope, "id": row}}], seen, iteration)
+    notices = service.snapshot()["runs"][0]["entries"]
+    assert [notice["items"][0]["message_id"] for notice in notices] == ["4", "2"]
+
+
 async def test_context_updates_preserve_source_and_only_observe_new_cross_messages(activity):
     from copy import deepcopy
 

@@ -45,6 +45,9 @@
   },
   "providers": {
     "empty": "No context providers",
+    "requested": "Requested {{tokens}} tokens",
+    "omitted": "Omitted for budget",
+    "reduced": "Shortened",
     "budget": "Token Budget",
     "used": "Current Usage",
     "staticEstimate": "Static Estimate",

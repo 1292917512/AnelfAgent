@@ -93,6 +93,7 @@ async def _handle_tool_round(
             available_tool_names=state.available_tool_names, scope=ctx.current_scope,
             abort_event=ctx.abort_event, early=early_runner, journal=ctx.journal, operations=ctx.operations,
             base_messages=ctx.base_messages, message_revision=state.message_revision,
+            switch_pending=(lambda: mind.driver.has_session_attention(ctx.current_scope)) if ctx.attend_conversations else None,
             input_revised=(lambda: input_revised(ctx, state)) if ctx.mode == ThinkMode.REPLY else None,
             dispatch_guard=dispatch_guard,
         )

@@ -1,7 +1,7 @@
 """实时环境快照的文本与媒体消息构建。
 
 模型可见：各提供者的最新快照与媒体，已在本次消息中的画面只提示复用，具名画面标注顺序。
-Token：每次最多三张新增环境图，去重后补位，图名通常增加数个 token。
+Token：文本预算随本轮有效输入容量和余量变化，上限 32K，最多三张新增环境图。
 缓存：仍位于工具链之后、执行状态之前，不修改历史前缀。
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from math import isqrt
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.context.media import build_image_blocks
@@ -17,11 +18,22 @@ from agent.llm.image_recovery import image_block_source, image_input_sources
 from agent.llm.image_utils import image_attachment_source, image_reference_text
 from agent.llm.types import ImageContent
 from agent.messages.media import media_reference
-from core.context_provider import ContextProviderRegistry, ProviderBatch, VolatileClip
+from core.context_provider import DEFAULT_COLLECT_BUDGET, ContextProviderRegistry, ProviderBatch, VolatileClip
 from core.log import log
 
 if TYPE_CHECKING:
     from agent.llm.config import LLMClientConfig
+
+
+def provider_token_budget(input_limit: int, remaining: int) -> int:
+    """基于约 64K 输入可用 8K 的比例，长窗口按平方根增长，避免把空间当作填充目标。
+
+    小窗口最多使用八分之一，临近压缩水位给通知、媒体和执行状态留下至少三分之一余量。
+    """
+    if input_limit <= 0:
+        return DEFAULT_COLLECT_BUDGET
+    target = min(input_limit // 8, isqrt(input_limit * 1000), 32_000)
+    return min(target, max(0, remaining) * 2 // 3)
 
 
 @dataclass
@@ -77,6 +89,7 @@ async def collect_provider_messages(
 
         clips, _metrics = await ContextProviderRegistry.collect(
             scope, fresh=True, focus=focus, batch=batch,
+            budget=batch.token_budget if batch else DEFAULT_COLLECT_BUDGET,
             exclude_groups=MEMORY_GROUPS if effective_mode(scope) == "off" else frozenset(),
         )
         vision = bool(config is not None and getattr(config, "supports_vision", False))

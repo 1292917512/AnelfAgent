@@ -466,8 +466,9 @@ def test_probe_provider_registered_and_reads_cache(monkeypatch) -> None:
     monkeypatch.setattr(probe_mod, "deep_probe_hub", hub)  # provide 读模块级单例
     state = hub.begin_reply("user_qq:1")
     state.rendered = "增量渲染"
-    assert meta.provide_fn("user_qq:1") == "增量渲染"  # type: ignore[operator]
-    assert meta.provide_fn("user_qq:2") == ""  # type: ignore[operator]
+    assert meta.provide_fn is not None
+    assert meta.provide_fn("user_qq:1").content == "增量渲染"
+    assert not meta.provide_fn("user_qq:2").content
 
 
 def test_begin_reply_keeps_old_task_from_serving() -> None:
@@ -477,6 +478,28 @@ def test_begin_reply_keeps_old_task_from_serving() -> None:
     state.rendered = "旧回复的增量"
     hub.begin_reply("user_qq:1")
     assert hub.current_render("user_qq:1") == ""
+
+
+def test_probe_sheds_whole_facts_without_consuming_skipped_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.memory import probe
+    from agent.memory.probe_render import RecallDelta
+
+    hub = DeepProbeHub()
+    monkeypatch.setattr(probe, "deep_probe_hub", hub)
+    state = hub.begin_reply("demo")
+    state.buffer.append(RecallDelta("记忆", "大段证据" * 90, "mem:1"))
+    state.buffer.append(RecallDelta("证据", "来源完整的短事实", "mem:2"))
+    state.rendered = state.buffer.render()
+    snap = probe._provide_probe("demo")
+    assert snap.fit_text is not None
+    short = snap.fit_text(145, len)
+    assert len(short) <= 145 and "来源完整的短事实" in short and "大段证据" not in short
+    assert "大段证据" in state.rendered and not snap.fit_text(5, len)
+    # 生成期间又返回了一条与本轮证据有字面重叠的事实。
+    state.buffer.append(RecallDelta("其他", "短事实", "mem:3"))
+    hub.acknowledge("demo", short)
+    assert not state.ledger.seen_result("mem:1") and state.ledger.seen_result("mem:2")
+    assert not state.ledger.seen_result("mem:3")
 
 
 @pytest.mark.asyncio

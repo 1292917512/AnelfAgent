@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from itertools import count
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from agent.llm.reply_reasoning import ReplyPreference, ReplyPreferencePatch
 from agent.session_memory import session_preview
@@ -11,6 +12,37 @@ from agent.session_memory import session_preview
 if TYPE_CHECKING:
     from agent.memory.recall_policy import RecallPolicy
     from agent.messages import Everything
+
+
+NoticeState = Literal["pending", "preview", "seen", "deferred"]
+_TRANSIENT_KEYS = count(-1, -1)
+
+
+class PendingConversation(TypedDict):
+    """同一时刻的队列事实，供主思维和运行态查看。"""
+
+    scope: str
+    uid: str
+    group_id: str
+    preview: str
+    adapter_key: str
+    state: NoticeState | Literal["activity", "presenting"]
+    kind: Literal["direct", "mention", "activity"]
+    unread: int
+    direct_count: int
+    waiting_seconds: int
+    unseen_seconds: int
+    first_shown_seconds: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class NoticeStatus:
+    """本次仍在排队的定向输入。时间只用于调整提醒频率，不改变回复顺序或结算。"""
+
+    state: NoticeState = "pending"
+    count: int = 0
+    presented_ns: int = 0
+    next_notice_ns: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +61,13 @@ class PendingInput:
     sender: tuple[str, str] | None = None
     received_ns: int = 0
     queued_ns: int = 0
+    notified_ns: int = 0
+    presented_ns: int = 0
+    deferred: bool = False
+
+    @property
+    def waiting_since_ns(self) -> int:
+        return self.queued_ns or self.received_ns or self.ts
 
     @classmethod
     def from_message(cls, message: Everything) -> PendingInput:
@@ -98,12 +137,57 @@ class PendingSignal:
             current = item.reply_reasoning
             if not item.addressed or item.recovered or (current and current.model_id != model_id):
                 continue
-            updated = replace(item, reply_reasoning=change.apply(model_id, current))
-            self.inputs[key] = updated
-            if self.latest_chat is item:
-                self.latest_chat = updated
-            if self.latest_addressed is item:
-                self.latest_addressed = updated
+            self._replace_input(key, replace(item, reply_reasoning=change.apply(model_id, current)))
+
+    def _replace_input(self, key: int, updated: PendingInput) -> None:
+        item = self.inputs[key]
+        self.inputs[key] = updated
+        if self.latest_chat is item:
+            self.latest_chat = updated
+        if self.latest_addressed is item:
+            self.latest_addressed = updated
+
+    def notice_item(self, key: int, ts: int) -> PendingInput | None:
+        """用持久行号或临时键核对当前输入，时间相同的预览互不确认。"""
+        item = self.inputs.get(key)
+        if item is None or item.ts != ts or not item.addressed:
+            return None
+        return item
+
+    def observe_notice(self, key: int, ts: int, now: int, *, full: bool) -> None:
+        """按本次请求中的行号标记，后到、已撤回或同文的其他来信不会被一起确认。"""
+        item = self.notice_item(key, ts)
+        if item is None:
+            return
+        self._replace_input(key, replace(
+            item, notified_ns=now, presented_ns=item.presented_ns or (now if full else 0),
+        ))
+
+    def defer_presented(self) -> int:
+        """明确选为稍后处理的来信仍留在原队列。未经展示的新输入继续单独提醒。"""
+        count = 0
+        for key, item in self.inputs.items():
+            if item.addressed and item.notified_ns:
+                self._replace_input(key, replace(item, deferred=True))
+                count += 1
+        return count
+
+    def notice_status(self) -> NoticeStatus:
+        if self.latest_addressed is None:
+            return NoticeStatus()
+        directed = [item for item in self.inputs.values() if item.addressed]
+        fresh = [item for item in directed if not item.notified_ns]
+        if fresh:
+            since = min(item.waiting_since_ns for item in fresh)
+            return NoticeStatus("pending", len(directed), next_notice_ns=since)
+        presented = min(item.presented_ns for item in directed)
+        if all(item.deferred for item in directed):
+            return NoticeStatus("deferred", len(directed), presented)
+        # 等待越久越少重复全文，保留简短提示。提醒和实际接手彼此独立。
+        last = max(item.notified_ns for item in directed)
+        interval = min(600, max(60, (last - self.waiting_since_ns) // 1_000_000_000))
+        return NoticeStatus("seen" if presented else "preview", len(directed), presented,
+                            next_notice_ns=last + interval * 1_000_000_000)
 
     @property
     def row_ids(self) -> frozenset[int]:
@@ -132,11 +216,18 @@ class PendingSignal:
             item.addressed and item.row_id > row_id for item in self.inputs.values()
         )
 
+    def addressed_inputs(self, *, for_notice: bool = False) -> list[tuple[int, PendingInput]]:
+        """先读最新更正，时间并列时以后入库为准。通知优先返回还未展示的输入。"""
+        directed = [(key, item) for key, item in self.inputs.items() if item.addressed]
+        if for_notice:
+            directed = [(key, item) for key, item in directed if not item.deferred and (item.row_id or item.preview)]
+            directed = [(key, item) for key, item in directed if not item.notified_ns] or directed
+        directed.sort(key=lambda pair: (pair[1].ts, pair[1].row_id, -pair[0]), reverse=True)
+        return directed
+
     def addressed_ids(self) -> tuple[int, ...]:
-        """私聊和群聊 @ 的持久化行号快照，先读最新更正，时间并列时以后入库为准。"""
-        directed = [item for item in self.inputs.values() if item.row_id and item.addressed]
-        directed.sort(key=lambda item: (item.ts, item.row_id), reverse=True)
-        return tuple(item.row_id for item in directed)
+        """私聊和群聊 @ 的持久化行号快照。"""
+        return tuple(key for key, _ in self.addressed_inputs() if key > 0)
 
     @property
     def recovered(self) -> bool:
@@ -146,8 +237,8 @@ class PendingSignal:
     def unread(self) -> int:
         return sum(item.kind != "system" or bool(item.row_id) for item in self.inputs.values())
 
-    def record(self, item: PendingInput) -> None:
-        key = item.row_id or -(len(self.inputs) + 1)
+    def record(self, item: PendingInput, *, key: int = 0) -> None:
+        key = item.row_id or key or next(_TRANSIENT_KEYS)
         self.inputs[key] = item
         if item.kind != "system":
             self.first_unread_ts_ns = min(self.first_unread_ts_ns or item.ts, item.ts)
@@ -155,7 +246,7 @@ class PendingSignal:
             latest = self.latest_addressed
             if latest is None or (item.ts, item.row_id) >= (latest.ts, latest.row_id):
                 self.latest_addressed = item
-            queued = item.queued_ns or item.received_ns or item.ts
+            queued = item.waiting_since_ns
             self.first_direct_queued_ns = min(self.first_direct_queued_ns or queued, queued)
         if not item.kind and (self.latest_chat is None or item.ts >= self.latest_chat.ts):
             self.latest_chat = item
@@ -172,11 +263,11 @@ class PendingSignal:
         if not self.inputs:
             return self if through_ts is not None and self.created_ts_ns > through_ts else None
         rest = PendingSignal(adapter_key=self.adapter_key)
-        for item in self.inputs.values():
+        for key, item in self.inputs.items():
             if item.row_id and row_ids is not None:
                 if item.row_id in row_ids:
                     continue
             elif through_ts is not None and item.ts <= through_ts:
                 continue
-            rest.record(item)
+            rest.record(item, key=key)
         return rest if rest.inputs else None

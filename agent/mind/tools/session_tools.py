@@ -3,7 +3,7 @@
 - list_sessions：列出活跃会话（未读消息 + 近期活动），供 AI 感知其他窗口动态。
 - switch_session：将目标会话排入回复队列，以其独立隔离的上下文开启一轮 REPLY。
 
-模型可见：会话交接明确区分排队与主自主工作让路；让路回复后恢复原任务。
+模型可见：会话列表区分新到、仅预览、已展示和稍后处理。可选择接手后返回或保留待办。
 Token 影响：工具返回有界状态；让路复用目标会话的正常回复调用。
 缓存影响：不改变原任务稳定前缀，目标会话独立构建上下文。
 
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import TYPE_CHECKING, Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List, Literal
 
 from agent.messages import is_conversation_scope, parse_entity_scope
 from agent.session_memory import session_preview
@@ -126,19 +126,19 @@ async def list_sessions() -> str:
     seen: set[str] = set()
 
     # 未读会话（待处理队列）
-    for position, (scope, _uid, _gid, preview) in enumerate(mind.pfc.peek_all_tasks(), start=1):
-        signal = mind.pfc.get_pending_signal(scope)
-        since = signal.waiting_since_ns if signal else 0
+    for position, pending in enumerate(mind.pfc.pending_conversations(), start=1):
+        scope = pending["scope"]
         seen.add(scope)
         act = activities.get(scope, {})
         sessions.append({
             "scope": scope,
             "label": _scope_label(scope),
-            "channel": mind.pfc.get_adapter_key(scope) or act.get("adapter_key", ""),
-            "unread": mind.pfc.get_unread_count(scope),
+            "channel": pending["adapter_key"] or act.get("adapter_key", ""),
+            "unread": pending["unread"],
             "queue_position": position,
-            "waiting_seconds": max(0, int(now - since / 1e9)) if since else 0,
-            "preview": session_preview(scope, preview or act.get("last_preview", "")),
+            "attention": pending["state"],
+            "waiting_seconds": pending["waiting_seconds"],
+            "preview": pending["preview"] or act.get("last_preview", ""),
             "is_current": scope == current,
         })
 
@@ -178,16 +178,18 @@ async def list_sessions() -> str:
 
 @deferred_tool(
     group="session", tags=["always"], source="mind.session",
-    description="请求处理指定会话。主回复或自主工作中，本批工具结束后用目标会话独立上下文回复，再自动返回继续；"
+    description="请求处理指定会话。默认本批工具结束后处理目标会话，再自动返回继续。"
+                "选 when=after_current 可让已展示的来信留在队列，继续当前工作。"
                 "其他执行中仅排队，当前上下文和默认收件人不变。按返回的 status 判断，无需重复调用。"
                 "scope 格式：user_qq:123 / group_qq:456 / user_webui:u#chat_id。",
 )
-async def switch_session(scope: str, reason: str = "") -> str:
+async def switch_session(scope: str, reason: str = "", when: Literal["now", "after_current"] = "now") -> str:
     """请求独立回复；主工作可在批次边界让路并恢复。
 
     Args:
         scope: 目标会话标识（user_qq:123 / group_qq:456 / user_webui:u#chat_id，可由 list_sessions 获取）
-        reason: 切换原因（可选，会作为提示注入目标会话的新一轮上下文）
+        reason: 切换原因（主动打开无待办会话时作为该会话的提示）
+        when: now 立即请求切换，after_current 稍后处理已展示的来信，不影响新来信
     """
     if not mind_port.bound:
         return _system_not_ready()
@@ -209,11 +211,23 @@ async def switch_session(scope: str, reason: str = "") -> str:
         }, ensure_ascii=False)
 
     if scope in getattr(mind, "_active_scopes", set()):
+        paused = mind.driver.attention.is_paused(scope)
         return json.dumps({
-            "ok": True, "scope": scope, "current_scope": current, "status": "active",
-            "hint": "该会话正在处理中，无需重复切换",
+            "ok": True, "scope": scope, "current_scope": current, "status": "paused" if paused else "active",
+            "hint": "该会话已暂停，当前工作结束后会自动恢复，无需重复切换" if paused else "该会话正在处理中，无需重复切换",
         }, ensure_ascii=False)
 
+    from agent.mind.tool_activation import ToolActivationManager
+
+    origin = ToolActivationManager.current_scope()
+    if when == "after_current":
+        count = mind.driver.defer_session_attention(scope, origin=origin)
+        return json.dumps({
+            "ok": bool(count), "scope": scope, "current_scope": current,
+            "status": "deferred" if count else "unchanged", "count": count,
+            "hint": ("已保留待办，继续当前工作，新消息仍会提示。" if count
+                     else "当前执行没有可延后的已展示来信，队列未改变。"),
+        }, ensure_ascii=False)
     if not mind.pfc.has_pending_scope(scope):
         preview = _snapshot_activities(mind.pfc).get(scope, {}).get("last_preview", "")
         prompt = "[会话切换] 你主动切换到该会话处理消息"
@@ -225,9 +239,7 @@ async def switch_session(scope: str, reason: str = "") -> str:
             preview or f"会话切换: {reason or '主动处理'}"[:60],
             prompt,
         )
-    from agent.mind.tool_activation import ToolActivationManager
-
-    attending = mind.driver.request_session_attention(scope, origin=ToolActivationManager.current_scope())
+    attending = mind.driver.request_session_attention(scope, origin=origin)
     mind.driver.request_cycle()
     log(f"AI 切换会话: scope={scope} reason={reason}", tag="会话")
 

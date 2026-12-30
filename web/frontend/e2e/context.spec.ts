@@ -12,6 +12,22 @@ const snapshot: ContextSnapshotData = {
   ],
 };
 
+test("provider budget distinguishes fitted facts, skipped sources and idle sources", async ({ page }) => {
+  const item = { tokens: 0, bytes: 0, cost_ms: 0, ready: true, call_count: 1, active: true };
+  await page.route("**/api/context/providers", (route) => route.fulfill({ json: {
+    total_budget: 700, current_used: 620, requested_tokens: 1100, peak_used: 650, providers: [
+      { ...item, name: "memory_deep_probe", requested_tokens: 900, tokens: 620, injecting: true },
+      { ...item, name: "snapshot", requested_tokens: 200, omitted_by_budget: true },
+      { ...item, name: "idle_provider" },
+    ],
+  } }));
+  await page.goto("/webui/context?tab=providers");
+  await expect(page.getByText("Requested 1100 tokens")).toBeVisible();
+  await expect(page.getByRole("button", { name: /memory_deep_probe/ })).toContainText("Shortened");
+  await expect(page.getByRole("button", { name: /snapshot.*Omitted for budget/ })).toContainText("200 → 0t");
+  await expect(page.getByRole("button", { name: /idle_provider/ })).toContainText("Idle");
+});
+
 test("cache history waits for its own response and keeps unlinked usage unknown", async ({ page }) => {
   let completed = false;
   const recent = { sample_count: 0, avg_cache_hit_rate: 0, total_prompt_tokens: 0, total_cache_read_tokens: 0, total_cache_creation_tokens: 0, no_usage_count: 0 };

@@ -26,6 +26,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, List, Optional
 
 from agent.heartbeat.maintenance import MaintenanceWindow
+from agent.mind.attention import ConversationAttention
 from core.log import log
 
 if TYPE_CHECKING:
@@ -67,8 +68,7 @@ class MindDriver:
         self._background_served = False
         self._interleaved_cycle = False
         self._last_autonomous_decision_at = monotonic()
-        self._attention_scope = ""
-        self._attention_targets: list[str] = []
+        self.attention = ConversationAttention()
 
     # ------------------------------------------------------------------
     # 只读状态
@@ -96,59 +96,62 @@ class MindDriver:
 
     @contextmanager
     def conversation_attention(self, scope: str) -> Iterator[bool]:
-        """仅主 worker 的顶层工作能主动切换。被选中的会话不可递归让路。"""
-        enabled = (bool(scope) and not self._closed and asyncio.current_task() is self._worker
-                   and not self._attention_scope
-                   and (not self._mind._active_scopes or self._mind._active_scopes == {scope}))
-        if not enabled:
+        """主 worker 开始一段工作，已交接的会话也能在批次结束后主动让路。"""
+        if not scope or self._closed:
             yield False
             return
-        self._attention_scope = scope
-        try:
-            yield True
-        finally:
-            self._attention_scope = ""
-            self._attention_targets.clear()
+        root = asyncio.current_task() is self._worker and (
+            not self._mind._active_scopes or self._mind._active_scopes == {scope}
+        )
+        with self.attention.enter(scope, allow_root=root) as enabled:
+            yield enabled
 
     def request_session_attention(self, scope: str, *, origin: str) -> bool:
-        """登记当前自主执行明确选择的会话；工具自身不递归执行回复。"""
-        if self._closed or not origin or origin != self._attention_scope:
-            return False
-        if scope not in self._attention_targets:
-            self._attention_targets.append(scope)
-        return True
+        """登记当前执行选择的会话。挂起中的会话在交接结束后自然恢复。"""
+        return not self._closed and self.attention.request(scope, origin)
+
+    def defer_session_attention(self, scope: str, *, origin: str) -> int:
+        """只延后已展示的通知。保留原队列及等待时间，不延后同时到达的新消息。"""
+        if self._closed or not self.attention.owns(origin):
+            return 0
+        signal = self._mind.pfc.get_pending_signal(scope)
+        if signal is None or not (count := signal.defer_presented()):
+            return 0
+        self.attention.defer(scope)
+        self.request_cycle()
+        return count
 
     def has_session_attention(self, origin: str) -> bool:
-        return bool(self._attention_targets) and self._attention_scope == origin and not self._closed
+        return not self._closed and self.attention.has_targets(origin)
 
     async def service_session_attention(self, origin: str) -> list[tuple[str, bool]]:
-        """安全批次边界串行回复所选待办，随后返回原执行，不重放原工作。"""
-        if not origin or origin != self._attention_scope or self._closed:
+        """在安全边界重新核实输入，已送达、已撤回及正在执行的会话无需重复处理。"""
+        if not self.has_session_attention(origin):
             return []
+        return await self.attention.service(self._can_attend, self._attend)
+
+    def _can_attend(self, scope: str) -> bool:
+        return (not self._closed and scope not in self._mind._active_scopes
+                and self._mind.pfc.has_pending_scope(scope))
+
+    async def _attend(self, scope: str) -> bool:
         from agent.mind.autonomous import Decision, DecisionType
         from agent.mind.decisions import execute_reply
         from core.activity import activity_owner
 
-        outcomes: list[tuple[str, bool]] = []
-        targets, self._attention_targets = self._attention_targets, []
-        for scope in targets:
-            if scope in self._mind._active_scopes or not self._mind.pfc.has_pending_scope(scope):
-                continue
-            previous_work, previous_reflecting = self._current_work, self._mind._reflecting
-            self._current_work = "cycle"
-            self._mind._reflecting = False
-            self._interleaved_cycle = True
-            try:
-                with activity_owner(kind="conversation", label=scope, scope=scope, trigger="session_switch"):
-                    ok = await execute_reply(self._mind, Decision(type=DecisionType.REPLY, target=scope))
-                outcomes.append((scope, ok))
-            except Exception as exc:
-                log(f"自主工作让路回复失败 ({scope}): {exc}", "WARNING", tag="思维")
-                outcomes.append((scope, False))
-            finally:
-                self._current_work = previous_work
-                self._mind._reflecting = previous_reflecting
-        return outcomes
+        previous_work, previous_reflecting = self._current_work, self._mind._reflecting
+        self._current_work = "cycle"
+        self._mind._reflecting = False
+        self._interleaved_cycle = True
+        try:
+            with activity_owner(kind="conversation", label=scope, scope=scope, trigger="session_switch"):
+                return await execute_reply(self._mind, Decision(type=DecisionType.REPLY, target=scope))
+        except Exception as exc:
+            log(f"会话切换回复失败 ({scope}): {exc}", "WARNING", tag="思维")
+            return False
+        finally:
+            self._current_work = previous_work
+            self._mind._reflecting = previous_reflecting
 
     # ------------------------------------------------------------------
     # 受理入口（只登记与唤醒，不执行）

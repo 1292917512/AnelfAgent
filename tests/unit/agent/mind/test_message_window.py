@@ -474,6 +474,7 @@ async def test_reflection_receives_messages_and_drains_without_losing_work(
             assert order[:5] == [reflection_scope, reflection_scope, selected, selected, reflection_scope]
             assert "原自主任务：检查已有记录" in str(resumed)
             assert "[返回原任务]" in str(resumed)
+            assert "[自主工作中的新消息]" not in str(resumed)
             assert any(item["role"] == "tool" and item["tool_call_id"] == "tc_recall" for item in resumed)
             assert all(item.get("tool_call_id") != "tc_send_message" for item in resumed)
             assert current_scope() != selected
@@ -1206,7 +1207,9 @@ class TestInterjectionGuardrailReset:
         assert not _maybe_reset_guardrail_for_interjection(ctl, [])
 
 
-async def test_top_level_reply_can_yield_once_and_resume_without_crossing_recipients(conv_data, monkeypatch):
+@pytest.mark.parametrize("switch_again", [False, True])
+async def test_reply_can_yield_and_resume_without_crossing_recipients(conv_data, monkeypatch, switch_again):
+    from agent.mind.tools import session_tools
     from agent.mind.tools.ports import mind_port
     from core.conversation_scope import current_scope
 
@@ -1214,16 +1217,30 @@ async def test_top_level_reply_can_yield_once_and_resume_without_crossing_recipi
     assistant = AgentAssistant(mind, heartbeat_enabled=False)
     first = MessageUser(uid="1", adapter_key="webui", text_content="写报告")
     second = MessageGroupUser(uid="2", group_id="3", adapter_key="qq", to_me=True, text_content="补充数据")
+    third = MessageUser(uid="3", adapter_key="telegram", text_content="确认方案")
     order = []
+    attention = []
 
     async def invoke(inputs, *args, **kwargs):
         scope = current_scope()
         order.append(scope)
+        attention.append([(f["scope"], f["state"]) for f in mind.driver.attention.snapshot()])
         if len(order) == 1:
             await assistant.feel(second)
             return tool_result("", ["switch_session"], json.dumps({"scope": second.entity_scope}))
         if scope == second.entity_scope:
             assert not mind.driver.request_session_attention(first.entity_scope, origin=scope)
+            assert json.loads(await session_tools.switch_session(first.entity_scope))["status"] == "paused"
+            if switch_again and len(order) == 2:
+                await assistant.feel(third)
+                return tool_result("", ["switch_session"], json.dumps({"scope": third.entity_scope}))
+        if scope == third.entity_scope:
+            await assistant.feel(MessageUser(uid="1", adapter_key="webui", text_content="只写摘要"))
+        if scope == first.entity_scope and switch_again:
+            assert "只写摘要" in str(inputs)
+        if order.count(scope) == 2:
+            returned = [m for m in inputs if m.get("_source", {}).get("origin") == "session_resume"]
+            assert len(returned) == 1 and order[-2] in returned[0]["content"]
         return tool_result("", ["send_message", "end_reply"])
 
     monkeypatch.setattr(mind.model_invoker, "invoke", invoke)
@@ -1231,8 +1248,11 @@ async def test_top_level_reply_can_yield_once_and_resume_without_crossing_recipi
     try:
         await assistant.feel(first)
         await asyncio.wait_for(mind.driver.when_idle(), 5)
-        assert order == [first.entity_scope, second.entity_scope, first.entity_scope]
-        assert mind.delivered_scopes == [second.entity_scope, first.entity_scope]
+        path = [first.entity_scope, second.entity_scope] + ([third.entity_scope] if switch_again else [])
+        assert order == path + path[-2::-1]
+        assert attention[len(path) - 1] == [(scope, "paused") for scope in path[:-1]] + [(path[-1], "active")]
+        assert not mind.driver.attention.snapshot()
+        assert mind.delivered_scopes == list(reversed(path))
         assert not await conv_data.router.sqlite.pending_replies(0)
         assert not mind.pfc.has_pending_tasks() and not mind._active_scopes
     finally:

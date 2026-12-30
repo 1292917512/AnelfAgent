@@ -10,7 +10,10 @@ export interface AgentStatusResponse {
     last_error: string;
     queue_size: number;
     pending_sessions?: number;
+    inbox_at?: number;
+    inbox_revision?: number;
     oldest_direct_wait_seconds?: number;
+    oldest_unseen_seconds?: number;
   } | null;
 }
 
@@ -80,11 +83,27 @@ export interface SystemInfo {
   tools: DevTool[];
 }
 
+export interface PendingConversation {
+  scope: string;
+  preview: string;
+  adapter_key: string;
+  state?: "pending" | "presenting" | "preview" | "seen" | "deferred" | "activity";
+  kind?: "direct" | "mention" | "activity";
+  unread?: number;
+  direct_count?: number;
+  waiting_seconds?: number;
+  unseen_seconds?: number;
+  first_shown_seconds?: number | null;
+}
+
 export interface ThinkingSnapshot {
   tool_recall?: { name: string; count: number }[];
   tool_recall_top_n?: number;
   tag_activated_tools?: string[];
-  pending_messages?: { scope: string; preview: string; adapter_key: string }[];
+  inbox_at?: number;
+  inbox_revision?: number;
+  attention?: { scope: string; state: "active" | "paused"; elapsed_seconds: number; selected: string[] }[];
+  pending_messages?: PendingConversation[];
   general_tasks?: { type: string; scope: string; preview: string }[];
   pending_analysis_count?: number;
   short_term_memory_count?: number;

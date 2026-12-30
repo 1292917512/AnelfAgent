@@ -71,8 +71,12 @@ class FakePFC:
 
     def __init__(self) -> None:
         self.pending_tasks: list = []
+        self.presented: list[dict] = []
         self.message_revision = 0
         self.adapter_keys: dict = {}
+
+    def observe_notifications(self, messages: list[dict]) -> None:
+        self.presented.extend(messages)
 
     def add_temporary(self, clip) -> None:
         pass

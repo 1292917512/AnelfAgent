@@ -1,6 +1,6 @@
 """思维轮次编排：准备、调用、结果处理与终态收束。
 
-模型可见：默认不注入轮次上限；主自主工作可在安全批次后处理外部会话并返回。
+模型可见：默认不注入轮次上限。主思维可在工具批次完成后处理其他会话并逐层返回。
 Token 影响：让路执行独立回复，原任务仅追加恢复状态；实际用量随完成所需轮次增长。
 缓存影响：动态通知与恢复事实不改稳定前缀，原任务工具链保留。
 """
@@ -27,7 +27,11 @@ from agent.mind.execution.responses import (
     _handle_length_recovery,
     resolve_tool_calls,
 )
-from agent.mind.execution.round_context import attend_pending_conversations, prepare_round_context
+from agent.mind.execution.round_context import (
+    attend_pending_conversations,
+    confirm_round_context,
+    prepare_round_context,
+)
 from agent.mind.execution.session import _prepare_think_context
 from agent.mind.execution.state import ExecutionContext, RoundOutcome, RoundState, ThinkMode
 from agent.mind.execution.text_round import _handle_text_only_round
@@ -226,9 +230,12 @@ async def _run_think_rounds(
             early_runner.abandon()
         try:
             # 超时/上下文超限已在 _invoke_llm_round 内注入恢复提示或紧急压缩
-            result = await _invoke_llm_round(
-                ctx, state, llm_messages, require_tools, early_runner=early_runner,
-            )
+            presenting = (mind.pfc.presenting_notifications(state.pending_providers)
+                          if ctx.attend_conversations else nullcontext())
+            with presenting:
+                result = await _invoke_llm_round(
+                    ctx, state, llm_messages, require_tools, early_runner=early_runner,
+                )
             early_runner.abandon()
             if result is None:
                 if state.completion_reason == "failed":
@@ -238,6 +245,7 @@ async def _run_think_rounds(
                 continue
 
             state.timeout_recovery_pending = False
+            await confirm_round_context(ctx, state, recollection, llm_messages)
 
             if mode == ThinkMode.REPLY and ctx.completion is not None:
                 from agent.mind.execution.messages import conversation_input_ids

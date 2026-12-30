@@ -85,7 +85,7 @@
     "received": "Received in this process",
     "availableTools": "Enabled / registered",
     "memoryWindow": "Used / capacity",
-    "pendingHint": "Waiting for a reply or execution",
+    "pendingHint": "Direct messages, mentions and activity",
     "systemDetails": "System details",
     "systemDetailsHint": "Components, tools, services, startup timing and events",
     "toolRankingHint": "Cumulative usage of recalled tools",

@@ -26,15 +26,22 @@ if TYPE_CHECKING:
     from agent.mind.mind import Mind
 
 
-def deferred_wait(arguments: str, *, needs_attention: bool, new_input: bool) -> str | None:
+def deferred_wait(
+    arguments: str, *, needs_attention: bool, new_input: bool, switching: bool = False,
+) -> str | None:
     """等待前先反馈需要决策的新事实，后台执行权仍归任务自身。"""
-    if not needs_attention and not new_input:
+    if not needs_attention and not new_input and not switching:
         return None
     try:
         task_id = parse_tool_arguments(arguments).get("task_id")
     except ValueError:
         task_id = None
-    reason = "同批已有失败或未确认回执" if needs_attention else "本轮决策期间有新消息到达"
+    if switching:
+        reason = "已选定其他会话，本批结束后切换"
+    elif needs_attention:
+        reason = "同批已有失败或未确认回执"
+    else:
+        reason = "本轮决策期间有新消息到达"
     return json.dumps({
         "ok": True, "done": False, "reason": "interrupted", "code": "WAIT_DEFERRED",
         "task_id": task_id if isinstance(task_id, str) else None,

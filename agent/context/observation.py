@@ -95,22 +95,20 @@ async def emit_context_update(
     })
 
 
-async def emit_cross_channel_updates(messages: list[dict[str, Any]], seen: dict[str, int], iteration: int) -> None:
-    """按会话消息水位展示跨频道感知变化，不重复展示相同的逐轮快照。"""
+async def emit_cross_channel_updates(
+    messages: list[dict[str, Any]], seen: dict[tuple[str, int], None], iteration: int,
+) -> None:
+    """按已展示的原件去重。先看到新更正后补读的旧原文也应记录。"""
     updates: list[dict[str, Any]] = []
-    latest: dict[str, int] = {}
     for message in messages:
         source = message.get("_source") or {}
         scope, message_id = str(source.get("scope", "")), int(source.get("id", 0))
-        if not scope or not message_id:
+        key = (scope, message_id)
+        if not scope or not message_id or key in seen:
             continue
-        latest[scope] = max(latest.get(scope, 0), message_id)
-        if message_id > seen.get(scope, 0):
-            updates.append(message)
-    for scope, message_id in latest.items():
-        previous = seen.pop(scope, 0)
-        seen[scope] = max(previous, message_id)
-    while len(seen) > 128:
+        seen[key] = None
+        updates.append(message)
+    while len(seen) > 512:
         seen.pop(next(iter(seen)))
     await emit_context_update(updates, origin="cross_channel", scope="", iteration=iteration)
 

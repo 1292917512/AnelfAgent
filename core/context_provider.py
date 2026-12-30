@@ -26,7 +26,7 @@ Model Experience：
   conversation 前缀层，启停切换不击穿前缀缓存
 
 预算与监督：
-- 总预算（token）由 collect() 的 budget 参数控制，超限日志警告 + 截断
+- 总预算由请求端传入。仅提供者能选择语义完整的精简文本，其余超额快照整体省略。
 - 每次 provide() 的耗时、字节数、token 数记录到 ProviderMetric
 - get_status() 供 Web API 展示预算占用、峰值、每个 provider 指标
 """
@@ -61,6 +61,7 @@ _MAX_TRACKED_SCOPES = 200
 # ======================================================================
 
 PresentationCallback = Callable[[frozenset[int]], None]
+TextFitter = Callable[[int, Callable[[str], int]], str]
 
 
 @dataclass
@@ -114,6 +115,7 @@ class ProviderSnapshot:
         default_when_not_ready: ready=False 时的兜底文案（空则跳过）。
         on_presented: 模型调用成功时同步接收实际呈现的 media 下标集合。仅有文字时集合为空。
             只用于更新内存状态，不执行 I/O。采集、预览和预算淘汰均不触发。
+        fit_text: 纯文本快照可按剩余 token 和当前计量器返回完整子集，不做 I/O 或修改源快照。
     """
 
     content: Optional[str] = None
@@ -124,6 +126,7 @@ class ProviderSnapshot:
     fetched_at: float = 0.0
     default_when_not_ready: str = ""
     on_presented: PresentationCallback | None = field(default=None, repr=False, compare=False)
+    fit_text: TextFitter | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -199,6 +202,7 @@ class ProviderBatch:
     deadline: float | None = None
     snapshots: dict[str, tuple[ProviderMeta, tuple[ProviderSnapshot, float] | None]] = field(default_factory=dict)
     measure: Callable[[str], int] = estimate_text_tokens
+    token_budget: int = DEFAULT_COLLECT_BUDGET
 
     def sampling_deadline(self, metas: list[ProviderMeta]) -> float:
         """给同轮问题变更预留第一次采集的部分时间，复采不延长总时限。"""
@@ -297,7 +301,7 @@ class ContextProviderRegistry:
 
         Args:
             scope: 当前对话 scope（用于过滤）。
-            budget: token 预算上限，收集超限日志警告并截断。
+            budget: 本轮的 token 预算上限，超额时仅采纳提供者给出的完整子集。
             fresh: 本次调用独立采集，避免复用其他轮次的上下文变量与快照。
             focus: 仅传给声明 accepts_focus 的提供者，按本次问题独立采集。
             batch: 仅在同轮用户补充输入时复用，仍按本次完整候选重新计算预算。
@@ -383,6 +387,7 @@ class ContextProviderRegistry:
             candidates = sorted(zip(metas, results, strict=True), key=lambda pair: (
                 pair[0].retention_priority, pair[0].priority, pair[0].name,
             ))
+            requested: dict[str, int] = {}
             omitted: List[str] = []
             for meta, result in candidates:
                 if result is None or cls._providers.get(meta.name) is not meta:
@@ -402,16 +407,13 @@ class ContextProviderRegistry:
                 if not snap.content and not snap.media:
                     continue
 
-                # 预算检查
+                requested[meta.name] = snap.tokens
                 if used_tokens + snap.tokens > budget:
-                    log(
-                        f"上下文注入超预算: {used_tokens + snap.tokens}/{budget} "
-                        f"(provider={meta.name})",
-                        "WARNING",
-                        tag="Provider",
-                    )
-                    omitted.append(meta.name)
-                    continue
+                    fitted = cls._fit_text(meta.name, snap, budget - used_tokens, measure)
+                    if fitted is None:
+                        omitted.append(meta.name)
+                        continue
+                    snap = fitted
 
                 clips.append(VolatileClip(
                     text=snap.content or "", media=list(snap.media), source=meta.name,
@@ -444,12 +446,15 @@ class ContextProviderRegistry:
             cached = [replace(clip, on_presented=None) if clip.on_presented else clip for clip in clips]
             cls._bounded_put(cls._last_clips, scope, cached)
             cls._bounded_put(cls._last_metrics, scope, metrics)
+            if omitted and omitted != cls._last_collect.get(scope, {}).get("omitted_providers"):
+                log(f"上下文预算 {budget} tokens，未装入: {', '.join(omitted)}", "WARNING", tag="Provider")
             cls._bounded_put(cls._last_collect, scope, {
                 "used_tokens": used_tokens,
                 "used_bytes": used_bytes,
                 "total_budget": budget,
                 "focused": bool(focus),
                 "providers_count": len(metrics),
+                "requested": requested,
                 "omitted_providers": omitted,
                 "collected_at": time.time(),
             })
@@ -460,6 +465,20 @@ class ContextProviderRegistry:
         except Exception as exc:
             log(f"上下文后台收集异常: scope={scope!r} - {exc}", "DEBUG", tag="Provider")
             return [], []
+
+    @staticmethod
+    def _fit_text(name: str, snap: ProviderSnapshot, remaining: int,
+                  measure: Callable[[str], int]) -> ProviderSnapshot | None:
+        """精简失败只省略本项。媒体与说明不可拆分，提供者返回的结果也须再次计量。"""
+        if remaining <= 0 or snap.media or not snap.fit_text:
+            return None
+        try:
+            text = snap.fit_text(remaining, measure)
+            if text and (tokens := measure(text)) <= remaining:
+                return replace(snap, content=text, tokens=tokens, bytes=len(text.encode("utf-8")))
+        except Exception as exc:
+            log(f"上下文精简失败 ({name}): {type(exc).__name__}", "DEBUG", tag="Provider")
+        return None
 
     @classmethod
     async def _safe_provide(
@@ -626,6 +645,7 @@ class ContextProviderRegistry:
 
         collect_info = cls._last_collect.get(effective_scope, {})
         current_used = collect_info.get("used_tokens", 0)
+        requested = collect_info.get("requested", {})
         total_budget = collect_info.get("total_budget", DEFAULT_COLLECT_BUDGET)
 
         # 峰值：指定 scope 取其峰值；面板口径取全 scope 历史最大
@@ -643,6 +663,7 @@ class ContextProviderRegistry:
                 "priority": meta.priority,
                 "retention_priority": meta.retention_priority,
                 "omitted_by_budget": meta.name in collect_info.get("omitted_providers", []),
+                "requested_tokens": requested.get(meta.name, 0),
                 "max_tokens": meta.max_tokens,
                 "scope_filter": meta.scope_filter,
                 "group": meta.group,
@@ -684,6 +705,7 @@ class ContextProviderRegistry:
             "total_budget": total_budget,
             "static_estimate": static_estimate,
             "current_used": current_used,
+            "requested_tokens": sum(requested.values()),
             "peak_used": peak,
             "providers": provider_metrics,
             # 面板口径：数据归属的 scope 与该次收集时间（无收集记录时为空/0）

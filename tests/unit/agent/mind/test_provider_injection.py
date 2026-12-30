@@ -23,6 +23,17 @@ from core.context_provider import (
 )
 
 
+def test_provider_budget_follows_window_and_reserves_space_for_other_inputs() -> None:
+    from agent.context.providers import provider_token_budget
+
+    limits = [32_000, 64_000, 128_000, 256_000, 512_000, 1_000_000]
+    budgets = [provider_token_budget(window, window) for window in limits]
+    assert budgets[:2] == [4_000, 8_000]
+    assert budgets == sorted(budgets) and 16_000 <= budgets[-1] <= 32_000
+    assert provider_token_budget(1_000_000, 1200) == 800
+    assert provider_token_budget(65_536, -200) == 0
+
+
 @pytest.mark.parametrize("multimodal", [False, True])
 async def test_explicit_skill_tags_load_bodies_and_follow_live_context_replacement(tmp_path, multimodal):
     from types import SimpleNamespace
@@ -110,12 +121,25 @@ async def test_only_main_reply_observes_new_cross_channel_messages(monkeypatch, 
     await run_think_loop(mind, mode=mode, base_messages=base)
     assert len(mind.sent_messages) == 2
     assert all("OWN_EXPLICIT_TASK_CONTEXT" in str(sent) for sent in mind.sent_messages)
+    assert mind.pfc.presented == ([notice, notice] if mode == ThinkMode.REPLY else [])
     if mode == ThinkMode.REPLY:
         assert narrative.await_count == 2
         assert all("FOREIGN_USER_REQUEST" in str(sent) for sent in mind.sent_messages)
     else:
         narrative.assert_not_awaited()
         assert all("FOREIGN_USER_REQUEST" not in str(sent) for sent in mind.sent_messages)
+
+
+async def test_failed_model_request_does_not_mark_notifications_presented(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    notice = {"role": "system", "content": "通知", "_source": {"origin": "cross_channel_narrative"}}
+    monkeypatch.setattr("agent.mind.cross_channel.build_cross_channel_narrative", AsyncMock(return_value=[notice]))
+    mind = FakeMind()
+    monkeypatch.setattr(mind.model_invoker, "invoke", AsyncMock(side_effect=RuntimeError("offline")))
+    with pytest.raises(RuntimeError, match="offline"):
+        await run_think_loop(mind, mode=ThinkMode.REPLY)
+    assert not mind.pfc.presented
 
 
 def _register_counter_provider(counter: list) -> None:

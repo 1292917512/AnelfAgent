@@ -350,6 +350,45 @@ class TestSwitchSession:
         finally:
             mind_port.unbind()
 
+    async def test_defer_only_presented_messages_and_reopen_on_correction(self, monkeypatch):
+        from agent.mind.driver import MindDriver
+        from agent.mind.notifications import build_cross_channel_narrative
+        from agent.mind.tools import session_tools
+        from core.conversation_scope import bind_scope, reset_scope
+
+        pfc = _pfc()
+        origin = MessageUser(uid="me", adapter_key="webui").entity_scope
+        target = MessageUser(uid="peer", adapter_key="qq", text_content="麻烦你看看")
+        await pfc.add_task(target)
+        scope = target.entity_scope
+        mind = SimpleNamespace(pfc=pfc, _active_scopes=set(), config=SimpleNamespace(
+            cross_channel_enabled=True, cross_channel_narrative_max_items=2, cross_channel_narrative_max_chars=1200,
+        ))
+        mind.driver = MindDriver(mind)
+        monkeypatch.setattr(mind.driver, "request_cycle", MagicMock())
+        mind_port.set(mind)
+        token = bind_scope(origin)
+        try:
+            with mind.driver.attention.enter(origin, allow_root=True):
+                defer = session_tools.switch_session
+                assert json.loads(await defer(scope, when="after_current"))["status"] == "unchanged"
+                notice = await build_cross_channel_narrative(mind, origin)
+                pfc.observe_notifications(notice)
+                assert pfc.pending_conversations()[0]["state"] == "preview"
+                assert mind.driver.request_session_attention(scope, origin=origin)
+                assert json.loads(await defer(scope, when="after_current"))["status"] == "deferred"
+                assert not mind.driver.has_session_attention(origin)
+                assert pfc.pending_conversations()[0]["state"] == "deferred"
+                assert "麻烦你看看" not in str(await build_cross_channel_narrative(mind, origin))
+                await pfc.add_task(MessageUser(uid="peer", adapter_key="qq", text_content="先不用看了"))
+                assert json.loads(await defer(scope, when="after_current"))["count"] == 1
+                assert "先不用看了" in str(await build_cross_channel_narrative(mind, origin))
+                assert pfc.pending_conversations()[0]["state"] == "pending"
+                assert pfc.get_unread_count(scope) == 2
+        finally:
+            reset_scope(token)
+            mind_port.unbind()
+
     async def test_list_sessions_reports_unread(self) -> None:
         from agent.mind.tools import session_tools
 

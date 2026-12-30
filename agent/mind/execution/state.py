@@ -107,6 +107,7 @@ class RoundState:
     reflect_text_rounds: int = 0
     delivery: ReplyProgress = field(default_factory=ReplyProgress)
     provider_delivery: ProviderDelivery = field(default_factory=ProviderDelivery)
+    pending_providers: list[dict] = field(default_factory=list, repr=False)
     max_output_recoveries: int = 0
     # 上轮真实输入占用（口径归一：prompt 含/不含缓存两种记账下均为真实占用；
     # 独占口径——原生 Anthropic——下原始 prompt_tokens 不含缓存读/写，
@@ -122,7 +123,7 @@ class RoundState:
     last_merged_id: int = 0
     # 实体推送并入水位（快照后到达的推送才轮内注入，之前的已随短期记忆进 base）
     push_watermark: int = 0
-    observed_cross_messages: dict[str, int] = field(default_factory=dict)
+    observed_cross_messages: dict[tuple[str, int], None] = field(default_factory=dict)
     observed_recollection: str = ""
     # 本次会话是否被协作式中断终止
     interrupted: bool = False

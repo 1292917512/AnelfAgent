@@ -576,7 +576,7 @@ class ContextCompressor:
             encrypted = msg.get("encrypted_content")
             if isinstance(encrypted, str):
                 media_tokens += len(encrypted) // _CHARS_PER_TOKEN
-            details = msg.get("reasoning_details") or []
+            details = msg.get("reasoning_details")
             if isinstance(details, list):
                 reasoning_variants.append([
                     detail["text"] for detail in details
@@ -587,7 +587,7 @@ class ContextCompressor:
                     if isinstance(detail, dict) and detail.get("type") == "reasoning.encrypted"
                     and isinstance(detail.get("data"), str)
                 )
-            blocks = msg.get("thinking_blocks") or []
+            blocks = msg.get("thinking_blocks")
             if isinstance(blocks, list):
                 reasoning_variants.append([
                     block["thinking"] for block in blocks
@@ -600,7 +600,7 @@ class ContextCompressor:
                 )
             if reasoning_variants:
                 parts.extend(max(reasoning_variants, key=lambda variant: sum(map(len, variant))))
-            output = msg.get("responses_output") or []
+            output = msg.get("responses_output")
             if isinstance(output, list):
                 for item in output:
                     if isinstance(item, dict) and item.get("type") == "reasoning":

@@ -45,6 +45,9 @@
   },
   "providers": {
     "empty": "暂无上下文提供者",
+    "requested": "候选内容 {{tokens}} tokens",
+    "omitted": "预算不足，已省略",
+    "reduced": "已精简",
     "budget": "Token 预算",
     "used": "当前占用",
     "staticEstimate": "静态预估",

@@ -24,7 +24,7 @@ from agent.judgment.evidence import conversation_evidence, dialogue_messages
 from agent.judgment.gate import assess_optional_work
 from agent.judgment.types import JsonValue
 from core.config import get_config_bool, get_config_float, get_config_int, register_configs_safe
-from core.context_provider import ContextProviderRegistry, ProviderMeta
+from core.context_provider import ContextProviderRegistry, ProviderMeta, ProviderSnapshot
 from core.hooks import HookMode, current_hook_run, hook_execution
 from core.log import log
 
@@ -246,9 +246,7 @@ class DeepProbeHub:
         state = self.state_for(scope)
         if state is None:
             return
-        for delta in state.buffer.facts:
-            if delta.text not in content:
-                continue
+        for delta in state.buffer.presented_facts(content):
             state.ledger.record_delta(delta)
 
     def prepare_base(self, scope: str, facts: Iterable[RecallDelta]) -> None:
@@ -529,17 +527,21 @@ class DeepProbeHub:
 deep_probe_hub = DeepProbeHub()
 
 
-def _provide_probe(scope: str) -> str:
+def _provide_probe(scope: str) -> ProviderSnapshot:
     """函数式 provide：读深探持久渲染缓存（零 I/O，满足 provider 契约）。
 
     只有准备好的新事实才更新快照；新回复重置，旧回复结束时回收。
     """
-    return deep_probe_hub.current_render(scope)
+    state = deep_probe_hub.state_for(scope)
+    if not state or not state.rendered:
+        return ProviderSnapshot()
+    return ProviderSnapshot(content=state.rendered, fit_text=state.buffer.text_fitter())
 
 
 ContextProviderRegistry.register(ProviderMeta(
     name="memory_deep_probe",
     priority=34,
+    retention_priority=20,
     max_tokens=600,
     group="memory",
     inject_key="memory_probe_inject",

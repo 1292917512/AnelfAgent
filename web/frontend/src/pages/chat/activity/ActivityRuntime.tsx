@@ -20,13 +20,13 @@ export function ActivityRuntime() {
   const thinking = useQuery({ ...runtimeThinkingQuery(), enabled: !observed || waiting > 0, refetchInterval: 5000, refetchOnWindowFocus: true });
   const phase = !status.isError ? status.data?.status?.mind_phase : undefined;
   const busy = !!phase && !["idle", "unknown"].includes(phase);
-  const { count = 0, wait, delayed, snapshot } = runtimeInbox(status, thinking);
+  const { count = 0, wait, delayed, unseen, snapshot } = runtimeInbox(status, thinking);
   const pending = snapshot?.pending_messages ?? [];
   const tasks = !thinking.isError ? thinking.data?.general_tasks?.length ?? 0 : 0;
   const queued = !status.isError ? status.data?.status?.queue_size ?? 0 : 0;
 
   if (observed && !unobserved) return delayed
-    ? <Link className="mx-4 my-1 shrink-0 text-xs text-warn hover:underline" to="/dashboard">{t("status:directWait", { seconds: wait })}</Link>
+    ? <Link className="mx-4 my-1 shrink-0 text-xs text-warn hover:underline" to="/dashboard">{t("status:directWait", { seconds: unseen })}</Link>
     : null;
   const unavailable = status.isError || thinking.isError || (status.data?.ready && thinking.data === null);
   const checking = !loaded || status.isPending || thinking.isPending;
@@ -40,7 +40,8 @@ export function ActivityRuntime() {
     {(count > 0 || tasks > 0 || queued > 0) && <p className="mt-2 text-muted">{t("activity.runtime.queue", { messages: count, tasks, incoming: queued })}</p>}
     {wait > 0 && <p className="mt-1 tabular-nums text-muted">{t("status:directWait", { seconds: wait })}</p>}
     {!!pending.length && <ul className="mt-2 space-y-1 text-muted">{pending.slice(0, 5).map((item) => <li key={item.scope} className="truncate" title={`${item.scope}\n${item.preview}`}>
-      <span className="mr-2 font-medium">{item.adapter_key || t("activity.system")}</span>{item.preview}
+      <span className="mr-2 font-medium">{item.adapter_key || t("activity.system")}</span>
+      {item.state && <span className="mr-2">{t(`status:attention.${item.state}`)}</span>}{item.preview}
     </li>)}</ul>}
     {!observed && (busy || waiting > 0) && <p className="mt-2 text-muted">{t("activity.runtime.noRecord")}</p>}
   </aside>;

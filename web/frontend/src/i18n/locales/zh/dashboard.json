@@ -85,7 +85,7 @@
     "received": "当前进程已接收",
     "availableTools": "已启用 / 已注册",
     "memoryWindow": "当前占用 / 容量",
-    "pendingHint": "等待回复与执行",
+    "pendingHint": "私聊、群提及与其他动态",
     "systemDetails": "系统详情",
     "systemDetailsHint": "组件与工具、系统服务、启动耗时与事件统计",
     "toolRankingHint": "已召回工具的累计使用分布",

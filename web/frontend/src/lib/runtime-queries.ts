@@ -29,16 +29,38 @@ export function runtimeIsIdle(status: AgentStatusResponse["status"]) {
 
 type Snapshot<T> = Pick<UseQueryResult<T>, "isSuccess" | "data" | "dataUpdatedAt">;
 
-/** 状态摘要和会话预览分别轮询。新摘要已清空的队列不能再沿用旧预览。 */
+/** 优先比较服务端采集时间。摘要已变化时不能用先前的会话拼出新队列。 */
 export function runtimeInbox(statusQuery: Snapshot<AgentStatusResponse>, thinkingQuery: Snapshot<ThinkingSnapshot | null>) {
   const status = statusQuery.isSuccess ? statusQuery.data?.status : undefined;
   const thinking = thinkingQuery.isSuccess ? thinkingQuery.data ?? null : null;
   const messages = thinking?.pending_messages;
-  const latest = messages && thinkingQuery.dataUpdatedAt > statusQuery.dataUpdatedAt;
+  const newer = thinking?.inbox_at != null && status?.inbox_at != null
+    ? thinking.inbox_at >= status.inbox_at
+    : thinkingQuery.dataUpdatedAt > statusQuery.dataUpdatedAt;
+  const latest = messages && (!status || newer);
   const count = latest ? messages.length : status?.pending_sessions ?? messages?.length;
-  const wait = count ? status?.oldest_direct_wait_seconds ?? 0 : 0;
-  const snapshot = messages && count === 0 && messages.length ? { ...thinking, pending_messages: [] } : thinking;
-  return { count, wait, delayed: wait >= 15, snapshot };
+  const changed = !latest && status?.inbox_revision != null && thinking?.inbox_revision != null
+    && status.inbox_revision !== thinking.inbox_revision;
+  const stale = messages && (messages.length !== count || changed);
+  const idle = !latest && runtimeIsIdle(status);
+  const snapshot = thinking && (stale || idle)
+    ? { ...thinking, pending_messages: stale ? [] : messages, attention: idle ? [] : thinking.attention }
+    : thinking;
+  const details = snapshot?.pending_messages ?? [];
+  const timed = details.length > 0 && details.every((m) => m.kind && m.waiting_seconds != null);
+  let wait = count ? status?.oldest_direct_wait_seconds ?? 0 : 0;
+  let unseen = wait;
+  if (timed) {
+    if (latest) wait = 0;
+    unseen = 0;
+    for (const item of details) {
+      if (item.kind === "activity") continue;
+      if (latest) wait = Math.max(wait, item.waiting_seconds ?? 0);
+      if (item.state === "pending") unseen = Math.max(unseen, item.unseen_seconds ?? item.waiting_seconds ?? 0);
+    }
+  }
+  if (count && !latest) unseen = status?.oldest_unseen_seconds ?? unseen;
+  return { count, wait, delayed: unseen >= 15, unseen, snapshot };
 }
 
 /** 终态信号只触发核对，队列里可能已经有新工作，不能直接把运行态写成空闲。 */
@@ -50,7 +72,7 @@ export function refreshBusyRuntime(client: QueryClient) {
   if ((status && !runtimeIsIdle(status)) || client.isFetching({ queryKey: statusKey })) {
     void client.invalidateQueries({ queryKey: statusKey });
   }
-  if (thinking?.pending_messages?.length || thinking?.general_tasks?.length || client.isFetching({ queryKey: thinkingKey })) {
+  if (thinking?.attention?.length || thinking?.pending_messages?.length || thinking?.general_tasks?.length || client.isFetching({ queryKey: thinkingKey })) {
     void client.invalidateQueries({ queryKey: thinkingKey });
   }
 }

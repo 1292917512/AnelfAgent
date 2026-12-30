@@ -21,6 +21,7 @@ import json
 import re
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -31,7 +32,7 @@ from agent.llm.types import ImageContent
 from agent.messages import EntityData, Everything, EverythingGroup, build_entity_scope
 from agent.mind.autonomous import MindTask, TaskType
 from agent.mind.channel_activity import ChannelSnapshot, ScopeActivity
-from agent.mind.pending_inputs import PendingInput, PendingSignal
+from agent.mind.pending_inputs import NoticeStatus, PendingConversation, PendingInput, PendingSignal
 from agent.mind.perception import optional_input_step
 from agent.session_memory import session_preview
 from agent.storage.data_center import EverythingData
@@ -90,6 +91,7 @@ class PrefrontalCortex:
 
         # scope → 最新消息信号（预览 / adapter 路由 / to_me / 消息类别）/ 未读计数
         self._pending_signals: dict[str, PendingSignal] = {}
+        self._presenting: Counter[tuple[str, int, int]] = Counter()
         self.channel_snapshots: dict[str, ChannelSnapshot] = {}
         self.message_revision = 0
         self.last_revision_row_id = 0
@@ -641,6 +643,36 @@ class PrefrontalCortex:
 
         return sorted(chain(self.pending_user.queue, self.pending_group.queue), key=waiting_since)
 
+    @contextmanager
+    def presenting_notifications(self, messages: list[dict]) -> Iterator[None]:
+        """只读跟踪在途请求中的完整来信。取消、失败和重试都不改变待办的展示进度。"""
+        keys = [(source["scope"], source["id"], source["ts_ns"]) for message in messages
+                if (source := message.get("_source")) and source.get("origin") == "cross_channel_narrative"
+                and source.get("id") and source.get("scope") and source.get("ts_ns")]
+        self._presenting.update(keys)
+        try:
+            yield
+        finally:
+            for key in keys:
+                self._presenting[key] -= 1
+                if not self._presenting[key]:
+                    del self._presenting[key]
+
+    def observe_notifications(self, messages: list[dict]) -> None:
+        """模型完成一次调用后确认可见范围。通知预览不授予投递确认权，也不消费来信。"""
+        now = time.time_ns()
+        for message in messages:
+            source = message.get("_source") or {}
+            origin = source.get("origin")
+            if origin not in {"cross_channel_narrative", "session_notification"}:
+                continue
+            for scope, key, ts in source.get("previews", ()):
+                if signal := self._pending_signals.get(scope):
+                    signal.observe_notice(key, ts, now, full=False)
+            if signal := self._pending_signals.get(source.get("scope", "")):
+                signal.observe_notice(source.get("id") or source.get("input_key", 0), source.get("ts_ns", 0), now,
+                                      full=origin == "cross_channel_narrative")
+
     def peek_all_tasks(self) -> List[Tuple[str, str, str, str]]:
         """查看所有待处理消息任务（不消费）。
 
@@ -655,6 +687,35 @@ class PrefrontalCortex:
             uid, gid = (identity, "0") if scope in self.pending_user.seen else ("0", identity)
             signal = self._pending_signals.get(scope)
             result.append((scope, uid, gid, session_preview(scope, signal.preview) if signal else ""))
+        return result
+
+    def pending_conversations(self) -> list[PendingConversation]:
+        """对话工具和面板使用相同的来信、等待时间与展示状态，不读取历史或推进水位。"""
+        now = time.time_ns()
+        result: list[PendingConversation] = []
+        for scope, uid, group_id, preview in self.peek_all_tasks():
+            signal = self._pending_signals.get(scope)
+            status = signal.notice_status() if signal else NoticeStatus()
+            since = signal.waiting_since_ns if signal else 0
+            latest = signal.latest_addressed if signal else None
+            entry: PendingConversation = {
+                "scope": scope, "uid": uid, "group_id": group_id,
+                "preview": session_preview(scope, latest.preview) if latest else preview,
+                "adapter_key": self.get_adapter_key(scope), "unread": self.get_unread_count(scope),
+                "state": status.state if status.count else "activity", "direct_count": status.count,
+                "kind": ("mention" if scope in self.pending_group.seen else "direct") if status.count else "activity",
+                "waiting_seconds": max(0, (now - since) // 1_000_000_000) if since else 0,
+                "unseen_seconds": max(0, (now - status.next_notice_ns) // 1_000_000_000)
+                if status.count and status.state == "pending" else 0,
+                "first_shown_seconds": max(0, (status.presented_ns - since) // 1_000_000_000)
+                if status.presented_ns and since else None,
+            }
+            if signal and status.count and status.state == "pending" and self._presenting:
+                since_unseen = self._unseen_since(scope, signal)
+                entry["unseen_seconds"] = max(0, (now - since_unseen) // 1_000_000_000) if since_unseen else 0
+                if not since_unseen:
+                    entry["state"] = "presenting"
+            result.append(entry)
         return result
 
     def consume_scope_task(
@@ -694,23 +755,33 @@ class PrefrontalCortex:
     def has_pending_scope(self, scope: str) -> bool:
         return scope in self.pending_user.seen or scope in self.pending_group.seen
 
-    def _direct_queue_times(self) -> Iterator[int]:
+    def _direct_signals(self) -> Iterator[tuple[str, PendingSignal]]:
         for scope in chain(self.pending_user.queue, self.pending_group.queue):
             signal = self._pending_signals.get(scope)
             if signal and signal.first_direct_queued_ns > 0:
-                yield signal.first_direct_queued_ns
+                yield scope, signal
+
+    def _unseen_since(self, scope: str, signal: PendingSignal) -> int:
+        """只计没有被展示、也没有随请求在途的定向消息，含同一会话中新来的更正。"""
+        return min((item.waiting_since_ns for item in signal.inputs.values()
+                    if item.addressed and not item.notified_ns
+                    and (scope, item.row_id, item.ts) not in self._presenting), default=0)
 
     def has_pending_direct_input(self) -> bool:
-        return any(self._direct_queue_times())
+        return any(self._direct_signals())
 
-    def pending_inbox_stats(self) -> tuple[int, int]:
-        """会话排队数与最早私聊或群提及的等待秒数，不读取消息正文和历史。"""
+    def pending_inbox_stats(self) -> tuple[int, int, int]:
+        """会话数、最长未结算秒数、最长未展示秒数。只读队列元数据，不取正文和历史。"""
         count = len(self.pending_user) + len(self.pending_group)
         if not count:
-            return 0, 0
+            return 0, 0, 0
         now = time.time_ns()
-        oldest = min(self._direct_queue_times(), default=now)
-        return count, max(0, (now - oldest) // 1_000_000_000)
+        oldest = unseen = now
+        for scope, signal in self._direct_signals():
+            oldest = min(oldest, signal.waiting_since_ns)
+            if since := self._unseen_since(scope, signal):
+                unseen = min(unseen, since)
+        return count, (now - oldest) // 1_000_000_000, (now - unseen) // 1_000_000_000
 
     def has_pending_tasks(self) -> bool:
         return (

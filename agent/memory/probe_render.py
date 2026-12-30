@@ -8,6 +8,7 @@ Token 影响：新旧事实共享原有字符预算。
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from core.context_provider import TextFitter
 from core.sanitizer import sanitize_for_context
 
 _HEADER = (
@@ -15,6 +16,8 @@ _HEADER = (
     "（与此前注入的记忆已去重，仅作参考，不代表当前任务进程）："
 )
 _OVERFLOW = "\n（其余内容超出预算，可经 recall 主动获取）"
+_SECTION = "\n▸ "
+_ITEM = "\n  - "
 
 
 @dataclass(frozen=True)
@@ -45,8 +48,8 @@ class RecallBuffer:
         text = sanitize_for_context(delta.text).strip()
         if not text:
             return False
-        heading = f"\n▸ {delta.section}" if delta.section != self._section else ""
-        prefix = heading + "\n  - "
+        heading = _SECTION + delta.section if delta.section != self._section else ""
+        prefix = heading + _ITEM
         remaining = self.max_chars - len(_HEADER) - len(self._body) - len(prefix) - len(_OVERFLOW)
         if len(text) > remaining:
             self._overflow = True
@@ -78,6 +81,40 @@ class RecallBuffer:
         if not self._body:
             return ""
         return _HEADER + self._body + (_OVERFLOW if self._overflow else "")
+
+    def text_fitter(self) -> TextFitter:
+        """冻结当前候选，按原来顺序保留完整条目，长条目放不下时继续尝试较短的事实。"""
+        facts = tuple(self.facts)
+
+        def fit(budget: int, measure: Callable[[str], int]) -> str:
+            remaining = budget - measure(_HEADER + _OVERFLOW)
+            parts: list[str] = []
+            section = ""
+            for fact in facts:
+                if remaining <= 0:
+                    break
+                heading = _SECTION + fact.section if section != fact.section else ""
+                part = heading + _ITEM + fact.text
+                cost = measure(part)
+                if cost <= remaining:
+                    parts.append(part)
+                    section = fact.section
+                    remaining -= cost
+            return _HEADER + "".join(parts) + _OVERFLOW if parts else ""
+
+        return fit
+
+    def presented_facts(self, content: str) -> list[RecallDelta]:
+        """精简后按区段与完整条目确认，避免仅凭短语出现在另一条事实中就记为已读。"""
+        if content == self.render():
+            return self.facts
+        if not content.startswith(_HEADER):
+            return [fact for fact in self.facts if fact.text == content]
+        visible: set[tuple[str, str]] = set()
+        for group in content.removeprefix(_HEADER).removesuffix(_OVERFLOW).split(_SECTION):
+            section, *items = group.split(_ITEM)
+            visible.update((section, item) for item in items)
+        return [fact for fact in self.facts if (fact.section, fact.text) in visible]
 
     def filtered(self, keep: Callable[[RecallDelta], bool]) -> "RecallBuffer":
         """重建仍需呈现的事实，释放重复项的预算并保留原有省略提示。"""

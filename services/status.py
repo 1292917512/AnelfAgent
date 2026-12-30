@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Dict, List, Optional
 
 from core.log import log
@@ -117,11 +118,10 @@ class AgentStatusService:
                 "tool_recall_top_n": tools.tool_recall_top_n,
                 "tag_activated_tools": sorted(tools.tag_activated_tools),
                 "discovered_tools": sorted(tools.discovered_tools),
-                "pending_messages": [
-                    {"scope": scope, "uid": uid, "group_id": group_id,
-                     "preview": preview, "adapter_key": memory.get_adapter_key(scope)}
-                    for scope, uid, group_id, preview in memory.peek_all_tasks()
-                ],
+                "inbox_at": time.time(),
+                "inbox_revision": memory.message_revision,
+                "attention": rt.mind.driver.attention.snapshot(),
+                "pending_messages": memory.pending_conversations(),
                 "general_tasks": [
                     {"type": task.task_type.value, "scope": task.scope, "preview": task.preview}
                     for task in memory.peek_general_tasks()

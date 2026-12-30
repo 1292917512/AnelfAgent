@@ -38,7 +38,20 @@ def test_pending_status_distinguishes_scopes_from_direct_wait_and_updates_on_par
         status = app.get_status_info()
         assert status["queue_size"] == 0 and status["pending_sessions"] == 1
         assert status["oldest_direct_wait_seconds"] == 48 and "first" not in str(status)
+        assert status["oldest_unseen_seconds"] == 48
+        messages = [{"_source": {"origin": "cross_channel_narrative", "scope": scope, "id": 2, "ts_ns": second}}]
+        with pfc.presenting_notifications(messages):
+            assert app.get_status_info()["oldest_unseen_seconds"] == 29
+            assert pfc.pending_conversations()[0]["unseen_seconds"] == 29
+        pfc.observe_notifications(messages)
+        assert app.get_status_info()["oldest_unseen_seconds"] == 29
+        assert app.get_status_info()["oldest_direct_wait_seconds"] == 48
         pfc.consume_scope_task(scope, row_ids=frozenset({2}))
+        assert app.get_status_info()["oldest_direct_wait_seconds"] == 29
+        signal = pfc.get_pending_signal(scope)
+        assert signal
+        signal.observe_notice(3, 30 * second, 59 * second, full=True)
+        assert app.get_status_info()["oldest_unseen_seconds"] == 0
         assert app.get_status_info()["oldest_direct_wait_seconds"] == 29
         pfc.consume_scope_task(scope, row_ids=frozenset({3}))
         assert app.get_status_info()["oldest_direct_wait_seconds"] == 0

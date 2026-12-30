@@ -112,9 +112,9 @@ async def test_conversation_attention_is_owned_by_the_main_execution() -> None:
             await asyncio.create_task(isolated())
             assert mind.driver.request_session_attention(target, origin="reflect:main")
             assert mind.driver.request_session_attention(target, origin="reflect:main")
-            assert mind.driver._attention_targets == [target]
+            assert mind.driver.attention.snapshot()[0]["selected"] == [target]
         assert not mind.driver.request_session_attention(target, origin="reflect:main")
-        assert not mind.driver._attention_targets
+        assert not mind.driver.attention.snapshot()
         mind._active_scopes.add(target)
         with mind.driver.conversation_attention("reflect:inside-reply") as enabled:
             assert not enabled
@@ -126,12 +126,45 @@ async def test_conversation_attention_is_owned_by_the_main_execution() -> None:
         mind.driver.request_cycle()
         await asyncio.wait_for(mind.driver.when_idle(), 2)
         assert completed == [True]
-        assert not mind.driver._attention_scope
+        assert not mind.driver.attention.snapshot()
     finally:
         await mind.driver.close()
 
 
-@pytest.mark.parametrize("outcome", ["failure", "cancel"])
+async def test_attention_depth_keeps_overflow_queued_and_resumes_siblings_in_order() -> None:
+    from agent.mind.attention import ConversationAttention
+
+    attention = ConversationAttention()
+    scopes = [build_entity_scope("user", "qq", str(i)) for i in range(7)]
+    pending = set(scopes[1:])
+    steps = []
+
+    async def execute(scope: str) -> bool:
+        pending.remove(scope)
+        index = scopes.index(scope)
+        with attention.enter(scope, allow_root=False) as enabled:
+            assert enabled
+            steps.append(index)
+            if index < 4:
+                target = scopes[index + 1]
+                assert attention.request(target, scope)
+                assert await attention.service(pending.__contains__, execute) == [(target, True)]
+                steps.append(-index)
+            elif index == 4:
+                assert not attention.request(scopes[5], scope)
+                assert len(attention.snapshot()) == 5
+        return True
+
+    with attention.enter(scopes[0], allow_root=True):
+        assert attention.request(scopes[1], scopes[0])
+        assert attention.request(scopes[6], scopes[0])
+        result = await asyncio.wait_for(attention.service(pending.__contains__, execute), 2)
+        assert result == [(scopes[1], True), (scopes[6], True)]
+    assert steps == [1, 2, 3, 4, -3, -2, -1, 6]
+    assert pending == {scopes[5]} and not attention.snapshot()
+
+
+@pytest.mark.parametrize("outcome", ["failure", "child_stopped", "cancel", "cancel_nested"])
 async def test_session_attention_restores_work_after_failed_or_cancelled_reply(
     monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
@@ -145,18 +178,26 @@ async def test_session_attention_restores_work_after_failed_or_cancelled_reply(
     mind.pfc.pending_user.append(target)
     mind.pfc.pending_user.append(waiting)
     entered, abort = asyncio.Event(), asyncio.Event()
-    closed: list[bool] = []
+    closed: list[str] = []
     results: list[Any] = []
 
     async def reply(*args: Any) -> bool:
-        entered.set()
+        scope = args[1].target
         assert mind.driver.current_work == "cycle" and not mind._reflecting
         try:
+            if outcome == "cancel_nested" and scope == target:
+                with mind.driver.conversation_attention(scope) as enabled:
+                    assert enabled and mind.driver.request_session_attention(waiting, origin=scope)
+                    await mind.driver.service_session_attention(scope)
+                    pytest.fail("取消后不应重新启动已暂停的回复")
+            entered.set()
             if outcome == "failure":
                 raise RuntimeError("reply failed")
+            if outcome == "child_stopped":
+                raise asyncio.CancelledError
             await asyncio.Event().wait()
         finally:
-            closed.append(True)
+            closed.append(scope)
         return True
 
     async def cycle(*, is_heartbeat: bool) -> None:
@@ -171,14 +212,14 @@ async def test_session_attention_restores_work_after_failed_or_cancelled_reply(
     try:
         mind.driver.request_cycle()
         await asyncio.wait_for(entered.wait(), 2)
-        if outcome == "cancel":
+        if outcome.startswith("cancel"):
             abort.set()
         await asyncio.wait_for(mind.driver.when_idle(), 2)
-        assert closed == [True]
-        expected = (None, True) if outcome == "cancel" else ([(target, False)], False)
+        assert closed == ([waiting, target] if outcome == "cancel_nested" else [target])
+        expected = (None, True) if outcome.startswith("cancel") else ([(target, False)], False)
         assert results == [expected]
         assert waiting in mind.pfc.pending_user.queue
-        assert not mind.driver._attention_scope
+        assert not mind.driver.attention.snapshot()
     finally:
         await mind.driver.close()
 

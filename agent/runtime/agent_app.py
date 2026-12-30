@@ -261,7 +261,7 @@ class AgentApp:
 
         runtime = self._runtime or get_runtime()
         mind_phase = runtime.mind.phase.value if runtime is not None else "unknown"
-        pending, oldest = runtime.pfc.pending_inbox_stats() if runtime is not None else (0, 0)
+        pending, oldest, unseen = runtime.pfc.pending_inbox_stats() if runtime is not None else (0, 0, 0)
         return {
             "status": self._status.value,
             "mind_phase": mind_phase,
@@ -272,7 +272,10 @@ class AgentApp:
             "last_error": self._stats.last_error,
             "queue_size": self._queue.qsize(),
             "pending_sessions": pending,
+            "inbox_at": time.time(),
+            "inbox_revision": runtime.pfc.message_revision if runtime is not None else 0,
             "oldest_direct_wait_seconds": oldest,
+            "oldest_unseen_seconds": unseen,
         }
 
     # ------------------------------------------------------------------

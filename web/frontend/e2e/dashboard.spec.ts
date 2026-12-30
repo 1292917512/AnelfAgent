@@ -55,7 +55,33 @@ test("a delayed direct message overrides idle until the inbox drains", async ({ 
   queued = false;
   await expect(phase).toHaveText("Idle", { timeout: 8000 });
   await expect(warning).toHaveCount(0);
-  await expect(page.locator(".overview-pending")).toContainText("No pending tasks");
+  await expect(page.locator(".overview-pending")).toContainText("No conversations waiting");
+});
+
+test("the conversation inbox separates active work, seen notifications and other tasks", async ({ page }) => {
+  await page.route("**/api/status/", (route) => route.fulfill({ json: { ready: true, status: {
+    mind_phase: "tool_executing", queue_size: 0, pending_sessions: 3, oldest_direct_wait_seconds: 325, inbox_at: 10,
+  } } }));
+  await page.route("**/api/status/thinking", (route) => route.fulfill({ json: {
+    inbox_at: 11,
+    attention: [
+      { scope: "reflect:work", state: "paused", elapsed_seconds: 331, selected: [] },
+      { scope: "user_webui:main", state: "active", elapsed_seconds: 5, selected: ["user_qq:next"] },
+    ],
+    pending_messages: [
+      { scope: "user_qq:later", adapter_key: "qq", preview: "Review the notes later", state: "deferred", kind: "direct", waiting_seconds: 325, direct_count: 1 },
+      { scope: "group_qq:team", adapter_key: "qq", preview: "Follow up on the report", state: "seen", kind: "mention", waiting_seconds: 79, first_shown_seconds: 6, direct_count: 2 },
+      { scope: "user_qq:next", adapter_key: "qq", preview: "Selected question", state: "seen", kind: "direct", waiting_seconds: 13, direct_count: 1 },
+    ],
+    general_tasks: [{ scope: "system", type: "review", preview: "Check an operation" }],
+  } }));
+  await page.goto("/webui/dashboard");
+  const panel = page.locator(".overview-inbox");
+  for (const text of ["In progress", "Paused", "Up next", "Shown", "First shown after 6s", "Later", "Other work"]) {
+    await expect(panel.getByText(text, { exact: true })).toBeVisible();
+  }
+  await expect(page.getByRole("link", { name: /mention has been waiting/ })).toHaveCount(0);
+  expect(await panel.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
 });
 
 test("overview prioritizes delegations and makes nested history traceable", async ({ page }, info) => {

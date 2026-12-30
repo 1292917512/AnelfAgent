@@ -35,6 +35,27 @@ def _register(name: str = "demo") -> None:
 
 
 class TestGetStatusScopeAggregation:
+    async def test_budget_fits_only_supported_text_and_reuses_original_snapshot(self) -> None:
+        def broken(limit, measure):
+            raise ValueError("bad fit")
+
+        original = ProviderSnapshot(content="alpha beta", fit_text=lambda limit, measure: "alpha")
+        for name, snap in (
+            ("a", ProviderSnapshot(content="excessive", fit_text=broken)),
+            ("b", ProviderSnapshot(content="excessive", fit_text=lambda *_: "still too long")),
+            ("c", original), ("d", ProviderSnapshot(content="!")),
+        ):
+            ContextProviderRegistry.register(ProviderMeta(name=name, provide_fn=lambda scope, value=snap: value))
+        batch = ProviderBatch("demo", measure=len)
+        clips, _ = await ContextProviderRegistry.collect("demo", budget=6, batch=batch)
+        assert [item.text for item in clips] == ["alpha", "!"]
+        status = ContextProviderRegistry.get_status("demo")
+        assert status["requested_tokens"] == 29 and status["current_used"] == 6
+        assert [item["name"] for item in status["providers"] if item["omitted_by_budget"]] == ["a", "b"]
+        clips, _ = await ContextProviderRegistry.collect("demo", budget=30, batch=batch)
+        assert clips[2].text == original.content == "alpha beta"
+        assert all(item["call_count"] == 1 for item in ContextProviderRegistry.get_status("demo")["providers"])
+
     async def test_fresh_collection_bypasses_cached_turn_and_inflight_context(self) -> None:
         from contextvars import ContextVar
 

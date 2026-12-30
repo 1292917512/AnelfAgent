@@ -42,7 +42,8 @@ export function ProvidersPanel() {
           />
         </div>
         <div className="flex items-center justify-between text-[10px] text-muted mt-1">
-          <span>{t("providers.staticEstimate")}: {data.static_estimate}</span>
+          <span>{data.requested_tokens != null ? t("providers.requested", { tokens: data.requested_tokens })
+            : t("providers.staticEstimate") + " " + data.static_estimate}</span>
           <span>{t("providers.peak")}: {data.peak_used}</span>
         </div>
         {(data.collected_at ?? 0) > 0 && (
@@ -83,13 +84,15 @@ export function ProvidersPanel() {
                     <span
                       className={cn(
                         "ml-1.5 text-[10px] px-1.5 py-0.5 rounded",
-                        p.injecting ? "bg-ok-subtle text-ok" : "bg-border/40 text-muted",
+                        p.omitted_by_budget ? "bg-warn-subtle text-warn" : p.injecting ? "bg-ok-subtle text-ok" : "bg-border/40 text-muted",
                       )}
                       title={p.injecting && (p.injected_at ?? 0) > 0
                         ? `${t("providers.injectedAt")}: ${new Date((p.injected_at ?? 0) * 1000).toLocaleTimeString()}`
                         : undefined}
                     >
-                      {p.injecting ? t("providers.injecting") : t("providers.notInjecting")}
+                      {p.omitted_by_budget ? t("providers.omitted")
+                        : p.injecting && (p.requested_tokens ?? 0) > p.tokens ? t("providers.reduced")
+                        : p.injecting ? t("providers.injecting") : t("providers.notInjecting")}
                     </span>
                   )}
                   {p.active === false && (
@@ -101,7 +104,7 @@ export function ProvidersPanel() {
                   {p.last_error && <p className="mt-1 text-xs text-danger break-words">{p.last_error}</p>}
                 </div>
                 <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-muted">
-                  <span>{p.tokens}t</span>
+                  <span>{(p.requested_tokens ?? 0) > p.tokens && <>{p.requested_tokens} → </>}{p.tokens}t</span>
                   <span>{p.bytes}B</span>
                   <span>{p.cost_ms.toFixed(1)}ms</span>
                   <span>×{p.call_count}</span>

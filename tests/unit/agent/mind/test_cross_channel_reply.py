@@ -364,6 +364,105 @@ async def test_live_awareness_only_includes_unhandled_directed_messages(sqlite, 
     assert "再次提问" in str(await build_cross_channel_narrative(mind, "user_webui:web_user#a"))
 
 
+async def test_notification_slots_rotate_only_after_presentation_and_preserve_late_input(sqlite, monkeypatch):
+    from agent.channel.delivery import capture_deliveries, delivery_inputs, observe_delivery_context
+    from agent.config import MindConfig
+    from agent.mind.cross_channel import build_cross_channel_narrative
+    from agent.storage.data_center import ConversationData
+    from agent.storage.storage_router import StorageRouter
+
+    data = ConversationData(StorageRouter(sqlite=sqlite))
+    mind = SimpleNamespace(config=MindConfig(cross_channel_narrative_max_items=2), pfc=_pfc(), conversation_data=data)
+    origin = MessageUser(uid="0", adapter_key="webui").entity_scope
+    read = AsyncMock(wraps=sqlite.fetch_live_inputs)
+    monkeypatch.setattr(sqlite, "fetch_live_inputs", read)
+
+    async def receive(uid: int, text: str) -> MessageUser:
+        msg = MessageUser(uid=str(uid), adapter_key="qq", text_content=text)
+        await data.add_conversation_record_by_everything(msg)
+        await mind.pfc.add_task(msg)
+        return msg
+
+    original = [await receive(i, f"原始来信{i}") for i in range(1, 6)]
+    hint = await build_cross_channel_narrative(mind, origin, remaining_tokens=100)
+    assert len(hint) == 1 and "list_sessions" in hint[0]["content"] and len(hint[0]["content"]) <= 50
+    mind.pfc.observe_notifications(hint)
+    assert not await build_cross_channel_narrative(mind, origin, remaining_tokens=0)
+    assert all(row["state"] == "pending" for row in mind.pfc.pending_conversations())
+    read.assert_not_called()
+    attempted = await build_cross_channel_narrative(mind, origin)
+    with pytest.raises(asyncio.CancelledError), mind.pfc.presenting_notifications(attempted):
+        assert [row["state"] for row in mind.pfc.pending_conversations()] == ["presenting"] * 2 + ["pending"] * 3
+        with mind.pfc.presenting_notifications(attempted):
+            assert mind.pfc.pending_conversations()[0]["state"] == "presenting"
+        assert mind.pfc.pending_conversations()[0]["state"] == "presenting"
+        raise asyncio.CancelledError
+    assert all(row["state"] == "pending" for row in mind.pfc.pending_conversations())
+    seen = []
+    for index in range(3):
+        batch = await build_cross_channel_narrative(mind, origin)
+        if index == 0:
+            assert batch[1:] == attempted[1:]
+        seen.extend(m["_source"]["id"] for m in batch[1:])
+        mind.pfc.observe_notifications(batch)
+    assert seen == [msg._conversation_row_id for msg in original]
+    assert all(row["state"] == "seen" for row in mind.pfc.pending_conversations())
+    with capture_deliveries(origin):
+        summary = await build_cross_channel_narrative(mind, origin)
+        observe_delivery_context(summary)
+        assert len(summary) == 1 and "原始来信" not in str(summary)
+        assert not delivery_inputs(original[0].entity_scope)
+    assert read.await_count == len(original) + 2
+    correction = await receive(5, "改到周五")
+    scope = correction.entity_scope
+    batch = await build_cross_channel_narrative(mind, origin)
+    assert "改到周五" in str(batch) and "原始来信" not in str(batch)
+    with mind.pfc.presenting_notifications(batch):
+        assert mind.pfc.pending_conversations()[-1]["state"] == "presenting"
+        later = await receive(5, "改到周六")
+        assert mind.pfc.pending_conversations()[-1]["state"] == "pending"
+    mind.pfc.observe_notifications(batch)
+    assert mind.pfc.get_pending_signal(scope).notice_status().state == "pending"
+    with capture_deliveries(origin):
+        observe_delivery_context(batch)
+        assert delivery_inputs(scope) == {correction._conversation_row_id}
+        batch = await build_cross_channel_narrative(mind, origin)
+        assert [msg["_source"]["id"] for msg in batch[1:]] == [later._conversation_row_id]
+    assert len(await sqlite.pending_replies(0)) == 7
+
+
+async def test_tight_notice_budget_keeps_waiting_order_and_rotates_transient_previews(monkeypatch):
+    from agent.config import MindConfig
+    from agent.mind import notifications
+
+    budget = len(notifications._NOTICE_HEADER) + 90
+    mind = SimpleNamespace(config=MindConfig(cross_channel_narrative_max_chars=budget), pfc=_pfc())
+    origin = MessageUser(uid="0", adapter_key="webui").entity_scope
+    timestamp = time.time_ns()
+    for uid, text in [("1", "最初问题"), ("1", "后续补充"), ("2", "第二会话"), ("3", "第三会话")]:
+        await mind.pfc.add_task(MessageUser(uid=uid, adapter_key="qq", text_content=text, created_ts_ns=timestamp))
+
+    async def collect():
+        batch = await notifications.build_cross_channel_narrative(mind, origin, autonomous=True)
+        assert sum(len(msg["content"]) for msg in batch) <= budget
+        assert all("id" not in msg["_source"] for msg in batch)
+        mind.pfc.observe_notifications(batch)
+        return "".join(msg["content"] for msg in batch)
+
+    for text in ("后续补充", "最初问题", "第二会话", "第三会话"):
+        assert text in await collect()
+    assert all(item["state"] == "preview" for item in mind.pfc.pending_conversations())
+    assert "后续补充" not in await collect()
+    first = mind.pfc.get_pending_signal(mind.pfc.pending_scopes()[0])
+    due = first.notice_status().next_notice_ns
+    monkeypatch.setattr(notifications, "time", SimpleNamespace(time_ns=lambda: due))
+    mind.config.cross_channel_narrative_max_chars = budget = 1200
+    reminder = await collect()
+    assert "后续补充" in reminder and "[自主工作中的新消息]" not in reminder
+    assert first.defer_presented() == 2
+    assert "后续补充" not in await collect()
+
+
 async def test_notice_slot_is_reused_when_first_source_changes_during_read(sqlite, monkeypatch):
     from agent.config import MindConfig
     from agent.mind.cross_channel import build_cross_channel_narrative
@@ -384,7 +483,7 @@ async def test_notice_slot_is_reused_when_first_source_changes_during_read(sqlit
         return await original(**kwargs)
 
     monkeypatch.setattr(sqlite, "fetch_live_inputs", read)
-    monkeypatch.setattr("agent.mind.cross_channel.mode_for", lambda scope: "off" if scope in excluded else "normal")
+    monkeypatch.setattr("agent.mind.notifications.mode_for", lambda scope: "off" if scope in excluded else "normal")
     notices = await build_cross_channel_narrative(mind, "user_webui:1")
     assert "问题2" in str(notices) and "问题1" not in str(notices)
     assert mind.pfc.has_pending_scope("user_qq:1") and mind.pfc.has_pending_scope("user_qq:2")

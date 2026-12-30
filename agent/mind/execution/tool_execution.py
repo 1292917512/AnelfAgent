@@ -265,6 +265,7 @@ async def execute_tool_calls(
         operations: OperationTracker | None = None,
         base_messages: Optional[List[Dict]] = None,
         message_revision: int | None = None,
+        switch_pending: Callable[[], bool] | None = None,
         input_revised: Callable[[], Awaitable[bool]] | None = None,
         dispatch_guard: DispatchGuard | None = None,
 ) -> tuple[bool, list[ToolCall]]:
@@ -390,7 +391,8 @@ async def execute_tool_calls(
         if tc.name != "wait_background_tasks":
             return None
         new_input = message_revision is not None and mind.pfc.message_revision != message_revision
-        return deferred_wait(tc.arguments, needs_attention=needs_attention, new_input=new_input)
+        return deferred_wait(tc.arguments, needs_attention=needs_attention, new_input=new_input,
+                             switching=switch_pending is not None and switch_pending())
 
     async def _run_one(tc: ToolCall) -> str:
         if tc.name in unconfirmed and tc.id not in blocked_results:

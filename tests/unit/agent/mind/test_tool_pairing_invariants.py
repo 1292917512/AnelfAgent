@@ -100,6 +100,25 @@ class TestAtomicChainAppend:
         assert not successful and receipt["reason"] == "interrupted"
         assert receipt["task_id"] == "job" and receipt["task_success"] is None and receipt["done"] is False
 
+    async def test_wait_yields_to_a_selected_conversation_without_cancelling_work(self, mock_mind, monkeypatch):
+        calls = [_tc("switch_session", "select"), _tc("wait_background_tasks", "wait")]
+        invoked = []
+
+        async def execute(mind, tc, iteration, anything=None):
+            invoked.append(tc.id)
+            return json.dumps({"ok": True, "status": "yield_requested"})
+
+        monkeypatch.setattr(tl, "execute_one_tool", execute)
+        chain: list[dict] = []
+        aborted, successful = await tl.execute_tool_calls(
+            mock_mind, chain, SimpleNamespace(content=""), calls, 1,
+            available_tool_names={c.name for c in calls}, switch_pending=lambda: "select" in invoked,
+        )
+        assert not aborted and successful == calls[:1] and invoked == ["select"]
+        assert [m["tool_call_id"] for m in chain[1:]] == ["select", "wait"]
+        receipt = json.loads(chain[-1]["content"])
+        assert receipt["code"] == "WAIT_DEFERRED" and "切换" in receipt["hint"]
+
     @pytest.mark.parametrize(("name", "receipt", "should_wait"), [
         ("send_message", {"success": False, "error": "提及格式错误"}, False),
         ("send_message", {"success": False, "outcome": "unknown"}, False),

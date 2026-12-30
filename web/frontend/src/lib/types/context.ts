@@ -13,6 +13,8 @@ export interface ProviderMetric {
   active?: boolean;
   description: string;
   tokens: number;
+  requested_tokens?: number;
+  omitted_by_budget?: boolean;
   bytes: number;
   cost_ms: number;
   ready: boolean;
@@ -36,6 +38,7 @@ export interface ContextProviderStatus {
   total_budget: number;
   static_estimate: number;
   current_used: number;
+  requested_tokens?: number;
   peak_used: number;
   providers: ProviderMetric[];
   /** 面板口径：数据归属的会话 scope（全 scope 最近一次收集；无记录为空） */
