@@ -234,7 +234,9 @@ async def reply_loop(
             active_tools, base_messages = prepared
             if anything:
                 through_ts, activity.through_message_id = snapshot_watermark(base_messages)
-                _consume_pending_for_scope(mind, scope, through_ts, conversation_input_ids(base_messages))
+                arrivals = _consume_pending_for_scope(mind, scope, through_ts, conversation_input_ids(base_messages))
+                if arrivals:
+                    anything._reply_direct_arrivals.update(arrivals)
             await think_loop(
                 mind,
                 mode=ThinkMode.REPLY,

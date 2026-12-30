@@ -210,6 +210,12 @@ class PendingSignal:
             key=lambda item: item.received_ns, default=None,
         )
 
+    def direct_arrivals(self, row_ids: frozenset[int] | None = None) -> dict[int, int]:
+        """本进程收到的定向原话，按行归属，不把普通群消息或恢复任务算作人在等待。"""
+        return {key: item.received_ns for key, item in self.inputs.items()
+                if item.addressed and not item.recovered and item.received_ns > 0
+                and (row_ids is None or key in row_ids)}
+
     def has_addressed_after(self, row_id: int) -> bool:
         """按入库顺序检查新的定向聊天，不受客户端时钟或后续群聊预览影响。"""
         return self.latest_addressed is not None and any(

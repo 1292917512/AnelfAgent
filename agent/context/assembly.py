@@ -856,4 +856,5 @@ channel_id 和 target_id 取当前请求的频道与会话标签，群聊目标�
                 lines.append("[执行记录（包含成功、失败或中断；以工具回执为准，重试前核对状态）]")
                 lines.extend(execution_steps)
 
-        return {"role": "system", "content": "\n".join(lines), "_layer": "exec_context"}
+        return {"role": "system", "content": "\n".join(lines),
+                "_layer": "exec_context", "_source": {"origin": "exec_context"}}

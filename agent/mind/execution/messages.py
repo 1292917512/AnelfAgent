@@ -80,8 +80,12 @@ async def input_revised(ctx: ExecutionContext, state: RoundState) -> bool:
 
 def _consume_pending_for_scope(
     mind: Mind, scope: str, through_ts: int, row_ids: frozenset[int],
-) -> None:
+) -> dict[int, int]:
+    """领取本次快照覆盖的行，保留其定向来信时间供当前执行判断。"""
+    signal = mind.pfc.get_pending_signal(scope)
+    arrivals = signal.direct_arrivals(row_ids) if signal else {}
     mind.pfc.consume_scope_task(scope, through_ts=through_ts, row_ids=row_ids)
+    return arrivals
 
 
 async def claim_reply_inputs(
@@ -178,7 +182,7 @@ async def _merge_new_messages(ctx: ExecutionContext, state: RoundState) -> bool:
         log("用户插话，重置工具守卫链", "DEBUG", tag="守卫")
     state.last_merged_ts = max(state.last_merged_ts, max(m["ts_ns"] for m in merged))
     state.last_merged_id = max(state.last_merged_id, max(m.get("id", 0) for m in merged))
-    _consume_pending_for_scope(
+    arrivals = _consume_pending_for_scope(
         mind, getattr(ctx.anything, "entity_scope", ctx.current_scope), state.last_merged_ts,
         conversation_input_ids(ctx.base_messages + ctx.tool_chain),
     )
@@ -195,6 +199,7 @@ async def _merge_new_messages(ctx: ExecutionContext, state: RoundState) -> bool:
     new_user = any(m["role"] == "user" for m in merged)
     if new_user:
         state.delivery.new_input()
+        state.delivery.observe_arrivals(arrivals.values())
     return new_user
 
 

@@ -90,6 +90,8 @@ class Everything(Nothing):
     revision: MessageRevision | None = None
     _conversation_row_id: int = PrivateAttr(default=0)
     _reply_input_ids: frozenset[int] = PrivateAttr(default=frozenset())
+    # 认领与快照可能剔除已撤回来信，只为实际交付给本轮的行计算等待。
+    _reply_direct_arrivals: dict[int, int] = PrivateAttr(default_factory=dict)
     # 仅在队列出队到原子认领之间保留，按新到旧排列。None 表示该条主动跟随路由。
     _reply_choices: tuple[tuple[int, ReplyPreference | None], ...] = PrivateAttr(default=())
     _reply_recovered: bool = PrivateAttr(default=False)

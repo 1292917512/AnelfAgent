@@ -256,6 +256,7 @@ async def prepare_round_context(
         format_delivery_status(
             ctx.current_scope, state.delivery.status, output_sent=state.delivery.sent,
             auto_reply_blocked=state.delivery.blocked, auto_reply_eligible=state.delivery.eligible,
+            wait_seconds=state.delivery.wait_seconds,
         ) if reply else ""
     )
     # 纯工具模式（可选）且有可用工具时，API 级强制工具选择

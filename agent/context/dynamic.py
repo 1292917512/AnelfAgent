@@ -1,7 +1,7 @@
 """动态执行提示的文本呈现；不读取或修改思维状态。
 
-模型可见：实时状态、发送事实和输出要求。补交总结时只提示提交正文，不再要求调用结束工具。
-Token：动态提示增量约百 token，无额外调用；一次性答复可同批发送并结束，省去仅用于结束的一次调用。
+模型可见：实时状态、已读定向来信的等待时长、发送事实和输出要求。补交总结时只提示提交正文。
+Token：首次反馈前在投递状态补充约三十 token，无额外模型调用。
 缓存：只补充每轮动态尾部，不修改稳定前缀。
 """
 
@@ -35,7 +35,7 @@ _PROMPT_REFLECT_OUTPUT_DISCIPLINE = (
 
 def format_delivery_status(
     scope: str, delivery_status: DeliveryStatus, *, output_sent: bool,
-    auto_reply_blocked: bool, auto_reply_eligible: bool,
+    auto_reply_blocked: bool, auto_reply_eligible: bool, wait_seconds: int = 0,
 ) -> str:
     """当前会话的发送事实与尚未投递的正文状态。"""
     prefix = "[投递状态] " + delivery_tags("channel", delivery_status, scope)
@@ -51,6 +51,10 @@ def format_delivery_status(
         status += "最近一次发送结果未知，重发前先核对目标会话。"
     elif delivery_status == "failed":
         status += "最近一次发送失败，请根据该次错误判断如何处理。"
+    if wait_seconds and not output_sent and delivery_status != "sent":
+        status += f"距尚无确认反馈的最早定向来信约 {wait_seconds} 秒（含排队）。"
+        if delivery_status in {"pending", "skipped"}:
+            status += "结合进展决定是否先回应，耗时操作可酌情选用后台执行。"
     if auto_reply_blocked:
         return prefix + status
     if auto_reply_eligible:

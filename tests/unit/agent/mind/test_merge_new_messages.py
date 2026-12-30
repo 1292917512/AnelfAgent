@@ -1,5 +1,6 @@
 """同轮新消息完整并入、水位隔离与回执去重。"""
 
+import time
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -9,6 +10,7 @@ import pytest
 from agent.mind.execution import messages as message_updates
 from agent.mind.execution.messages import _merge_new_messages
 from agent.mind.execution.state import RoundState, ThinkMode
+from agent.mind.pending_inputs import PendingInput, PendingSignal
 from agent.mind.reply_reasoning import ReplyReasoning
 
 
@@ -21,8 +23,9 @@ def _msgs(n: int, chars: int = 0) -> list:
     ]
 
 
-def _ctx(consumed: list) -> SimpleNamespace:
+def _ctx(consumed: list, pending: PendingSignal | None = None) -> SimpleNamespace:
     pfc = SimpleNamespace(
+        get_pending_signal=lambda scope: pending,
         collect_attachments=lambda scope, *, row_ids: nullcontext(({}, [])),
         consume_scope_task=lambda scope, **kwargs: consumed.append(scope),
     )
@@ -89,8 +92,13 @@ class TestMergeMessages:
         holder, _ = fetch
         holder["msgs"] = _msgs(3)
         consumed: list = []
-        ctx, state = _ctx(consumed), RoundState()
+        pending = PendingSignal()
+        now = time.time_ns()
+        for row, age in ((2, 12), (4, 300)):
+            pending.record(PendingInput(row, "来信", "web", row_id=row, received_ns=now - age * 10**9, addressed=True))
+        ctx, state = _ctx(consumed, pending), RoundState()
         await _merge_new_messages(ctx, state)
+        assert 12 <= state.delivery.wait_seconds < 300
         assert [m["content"] for m in ctx.tool_chain] == [m["content"] for m in holder["msgs"]]
         assert state.last_merged_ts == 30 and state.last_merged_id == 3
         assert consumed == ["user_web:u1"]  # 全量并入：消费待处理队列

@@ -7,7 +7,7 @@ import uuid
 from typing import TYPE_CHECKING, Awaitable, Callable, Dict, List, Optional, Set
 
 from agent.messages import parse_entity_scope
-from agent.mind.execution.messages import _user_initiated, push_sequence, snapshot_watermark
+from agent.mind.execution.messages import _user_initiated, conversation_input_ids, push_sequence, snapshot_watermark
 from agent.mind.execution.result_pipeline import ToolResultPipeline
 from agent.mind.execution.state import ExecutionContext, ReplyProgress, RoundState, ThinkMode
 from agent.mind.recall import coordinator
@@ -175,4 +175,7 @@ async def _prepare_think_context(
         last_merged_id=last_merged_id,
         push_watermark=push_watermark,
     )
+    if mode == ThinkMode.REPLY and (arrivals := getattr(anything, "_reply_direct_arrivals", None)):
+        visible = conversation_input_ids(base_messages)
+        state.delivery.observe_arrivals(ts for row, ts in arrivals.items() if row in visible)
     return ctx, state

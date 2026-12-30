@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
@@ -56,6 +58,17 @@ class ReplyProgress:
     blocked: bool = False
     sent: bool = False
     status: DeliveryStatus = "pending"
+    _waiting_since: float | None = None
+
+    def observe_arrivals(self, received_ns: Iterable[int]) -> None:
+        """排队和执行使用同一等待起点，插话不覆盖更早尚无反馈的来信。"""
+        if first := min(received_ns, default=0):
+            start = time.monotonic() - max(0, time.time_ns() - first) / 1e9
+            self._waiting_since = min(self._waiting_since, start) if self._waiting_since is not None else start
+
+    @property
+    def wait_seconds(self) -> int:
+        return max(0, int(time.monotonic() - self._waiting_since)) if self._waiting_since is not None else 0
 
     @property
     def unresolved(self) -> bool:
@@ -67,6 +80,8 @@ class ReplyProgress:
                 self.status = status
             return
         self.blocked = True
+        if status == "sent":
+            self._waiting_since = None
         self.sent |= status == "sent" and not interim
         if self.status == "unknown" and status != "sent":
             return

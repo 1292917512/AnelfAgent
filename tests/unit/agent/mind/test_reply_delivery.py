@@ -442,6 +442,28 @@ async def test_end_output_and_internal_boundaries_with_interim_enabled(anything,
     sender.assert_not_awaited()
 
 
+@pytest.mark.parametrize("same_scope", [True, False])
+async def test_direct_wait_tracks_visible_live_inputs_and_confirmed_feedback(monkeypatch, sender, same_scope):
+    from agent.mind.pending_inputs import PendingInput, PendingSignal
+
+    clock = SimpleNamespace(time_ns=lambda: 1000 * 10**9, monotonic=lambda: 1000)
+    monkeypatch.setattr("agent.mind.execution.state.time", clock)
+    signal = PendingSignal()
+    for row in range(1, 5):
+        signal.record(PendingInput(row, "检查", "qq", row_id=row, received_ns=row * 100 * 10**9,
+                                   addressed=row != 1, recovered=row == 2))
+    target = _build_target_message(_SCOPE, signal)
+    base = [{"role": "user", "content": "检查", "_source": {"origin": "conversation", "id": i, "ts_ns": i}}
+            for i in (1, 2, 4)]
+    receipt = {"success": True, "delivery": delivery_tags("channel", "sent", _SCOPE if same_scope else "user_qq:2")}
+    mind, completion = await _run([tool_result("", ["send_message"]), end_reply_result()],
+                                  target, base=base, receipt=receipt)
+    assert "约 600 秒（含排队）" in mind.sent_messages[0][-1]["content"]
+    assert ("含排队" in mind.sent_messages[1][-1]["content"]) != same_scope
+    assert "含排队" not in str(completion["messages"])
+    sender.assert_not_awaited()
+
+
 async def test_closing_text_after_explicit_reply_is_not_sent_twice(anything, sender):
     mind, completion = await _run([tool_result("", ["send_message"]), text_result("好了我已回复。")], anything)
     assert mind.executed_tools == ["send_message"]

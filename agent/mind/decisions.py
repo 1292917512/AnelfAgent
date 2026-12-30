@@ -347,6 +347,7 @@ def _build_target_message(scope: str, signal: PendingSignal | None = None) -> Ev
         message = MessageAssistant(uid=target_id, adapter_key=adapter, session_id=session_id)
     if signal:
         message._reply_input_ids = signal.row_ids
+        message._reply_direct_arrivals = signal.direct_arrivals()
         message._reply_choices = signal.reply_choices()
         if first := signal.timing_input():
             message._received_ns = first.received_ns
