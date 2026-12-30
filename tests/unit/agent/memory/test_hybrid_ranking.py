@@ -81,6 +81,47 @@ def test_related_boost_respects_stronger_evidence_and_the_current_turn() -> None
         assert contribution(rel, previous) == standalone
 
 
+def test_semantic_peak_uses_verified_words_even_outside_the_full_text_pool() -> None:
+    from agent.memory.memory_types import RetrievalSignals
+    from agent.memory.store.ranking import AutoRecall, Relevance
+
+    query = "码头 轮船 维修 截止 日期 哪天 船票 窗口"
+    body = "轮船已送去维修"
+    nearby = [(0.59 - i * .003, .2, f"其他材料 {i}") for i in range(9)]
+    selection = AutoRecall(focus=query)
+    rel = Relevance.for_query(query, [(.6, 0., body), *nearby], auto=selection)
+    assert rel.support[body].distinctive and not rel.support[body].anchored
+    signals = RetrievalSignals(similarity=.6, vector_rank=1, vector_state="matched")
+    assert rel.parts(signals, body, selection)
+    assert signals.text_rank is None and signals.support > 0
+    tied = [(.6 - i * .001, .2, f"邻居 {i}") for i in range(1, 10)]
+    flat = Relevance.for_query(query, [(.6, 0., body), *tied])
+    assert flat.parts(signals, body, selection) is None
+    # 别的文档有强语义支持，不能替当前候选提供分数。
+    weaker = RetrievalSignals(similarity=.585, vector_rank=4, vector_state="matched")
+    assert rel.parts(weaker, body, selection) is None
+
+    repeated = "轮船已靠岸。维修期间轮船停航。"
+    unrelated = "轮船已靠岸。\n维修期间停业。"
+    background = [(score, weight, f"轮船 {i}") for i, (score, weight, _) in enumerate(nearby)]
+    for text, expected in [(repeated, True), (unrelated, False)]:
+        evidence = Relevance.for_query(query, [(.6, 0., text), *background], auto=selection)
+        assert bool(evidence.parts(signals, text, selection)) is expected
+
+
+def test_similar_semantic_evidence_does_not_require_an_exact_score_tie() -> None:
+    from agent.memory.memory_types import RetrievalSignals
+    from agent.memory.store.ranking import AutoRecall, Relevance
+
+    scores = [.68, .679, .64, .63, .625, .62, .61, .60, .595, .59]
+    rows = [(v, 0., f"archive {i}") for i, v in enumerate(scores)]
+    rel = Relevance.for_query("harbor", rows)
+    selection = AutoRecall(focus="harbor")
+    kept = [i for i, (v, _, body) in enumerate(rows)
+            if rel.parts(RetrievalSignals(similarity=v, vector_rank=i + 1), body, selection)]
+    assert kept == [0, 1]
+
+
 async def test_flat_vector_neighbourhood_does_not_fill_context_but_remains_searchable(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

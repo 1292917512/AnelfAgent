@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sqlite3
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import numpy as np
@@ -187,6 +189,74 @@ async def test_stale_index_rebuilt_on_open(tmp_path) -> None:
         await s2.close()
 
 
+@pytest.mark.parametrize("unavailable", [True, False], ids=["extension", "write"])
+async def test_missed_index_update_keeps_authoritative_vector_and_repairs_on_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unavailable: bool,
+) -> None:
+    store = MemoryStore(str(tmp_path / "rebuild.db"))
+    try:
+        mid = await store.add(_entry("原始记录", _unit_vec(0)))
+        entry = await store.get(mid)
+        assert entry is not None
+        db = await store._get_db()
+        if unavailable:
+            store._vec_available = False
+        else:
+            # 删除旧行之前失败。索引行数与源表相等，单靠计数无法发现旧向量。
+            execute = db.execute
+
+            def reject_delete(sql: str, *args, **kwargs):
+                if sql.startswith("DELETE FROM memories_vec"):
+                    raise sqlite3.OperationalError("injected failure")
+                return execute(sql, *args, **kwargs)
+
+            monkeypatch.setattr(db, "execute", reject_delete)
+        assert await store.update(entry, new_embedding=_unit_vec(1))
+        assert [hit.id for hit, _ in await store.search_vector(_unit_vec(1), min_score=.9)] == [mid]
+        assert not await store.search_vector(_unit_vec(0), min_score=.9)
+        await store.close()
+        await store._get_db()
+        assert store._vec_available
+        assert [hit.id for hit, _ in await store.search_vector(_unit_vec(1), min_score=.9)] == [mid]
+        assert not await store.search_vector(_unit_vec(0), min_score=.9)
+    finally:
+        await store.close()
+
+
+async def test_legacy_vector_layout_is_compacted_once_without_reencoding(tmp_path: Path) -> None:
+    path = str(tmp_path / "layout.db")
+    dims = 1024
+    vector = [1.0] + [0.0] * (dims - 1)
+    store = MemoryStore(path)
+    try:
+        mid = await store.add(_entry("原始记录", vector))
+        db = await store._get_db()
+        async with store._tx(db):
+            await db.execute("DROP TABLE memories_vec")
+            await db.execute(f"CREATE VIRTUAL TABLE memories_vec USING vec0(embedding float[{dims}] distance_metric=cosine)")
+            await db.execute("INSERT INTO memories_vec(rowid, embedding) SELECT id, embedding_blob FROM memories")
+    finally:
+        await store.close()
+
+    schema = []
+    for _ in range(2):
+        store = MemoryStore(path)
+        try:
+            db = await store._get_db()
+            assert store._vec_available
+            rows = await db.execute_fetchall(
+                "SELECT sql FROM sqlite_master WHERE name IN ('memories_vec','chunks_vec')",
+            )
+            assert len(rows) == 2 and all("chunk_size=128" in row["sql"] for row in rows)
+            schema.append((await db.execute_fetchall("PRAGMA schema_version"))[0][0])
+            assert (await db.execute_fetchall("SELECT embedding_blob FROM memories"))[0][0] == pack_embedding(vector)
+            hits = await store.search_vector(vector, limit=5)
+            assert [(hit.id, score) for hit, score in hits] == [(mid, 1.0)]
+        finally:
+            await store.close()
+    assert schema[0] == schema[1]
+
+
 async def test_lazy_table_creation_on_first_embedding(store: MemoryStore) -> None:
     # 全新库无 embedding：init 阶段不建表，首次写入时惰性创建
     await store._get_db()
@@ -219,6 +289,8 @@ async def test_chunks_vec_search(store: MemoryStore) -> None:
     store._vec_available = True
 
     await store.delete_chunks_by_path("memory/a.md")
+    db = await store._get_db()
+    assert store._vec_available and not await db.execute_fetchall("SELECT chunk_id FROM chunks_vec")
     results = await store.search_chunks_vector(_unit_vec(0), limit=5, min_score=0.0)
     assert results == []
 

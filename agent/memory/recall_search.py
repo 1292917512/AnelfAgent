@@ -8,10 +8,10 @@ Token 影响：沿用已有候选上限，深查有不同原文可比较时才�
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from core.log import log
 
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from .memory_store import MemoryStore
 
 SearchTask = asyncio.Task[list[MemorySearchResult]]
+_Vector = list[float] | None
 
 
 async def rerank_candidates(
@@ -139,41 +140,41 @@ class RecallSearch:
     shared_vector: asyncio.Future[list[float] | None] | None
     evidence: list[MemorySearchResult] | None
     deadline: float
+    start: Callable[[Coroutine[Any, Any, _Vector]], asyncio.Task[_Vector]]
     mentions: list[str] = field(default_factory=list)
     native_candidates: list[MemorySearchResult] = field(default_factory=list)
     partial: dict[SearchTask, list[MemorySearchResult]] = field(default_factory=dict)
     cognee_busy: bool = False
     selection: AutoRecall = field(default_factory=AutoRecall)
-    _vectors: dict[str, asyncio.Future[list[float] | None]] = field(default_factory=dict)
+    _vectors: dict[str, asyncio.Task[_Vector]] = field(default_factory=dict)
 
     async def extract_mentions(self) -> list[str]:
         return await _query_mentions(self.store, self.query)
 
-    async def _vector(self, query: str) -> list[float] | None:
-        """焦点和规划可能使用同一句话。只复用向量，各自的检索范围、评分和出处保持独立。"""
-        if query == self.query and self.base_vec is not None and self.shared_vector is None:
-            return self.base_vec
-        if query in self._vectors:
-            return await read_shared_vector(self._vectors[query])
-        pending = self._vectors[query] = asyncio.get_running_loop().create_future()
-        try:
-            vector = await recall_vector(
-                self.embedder, query, deadline=self.deadline,
-                shared=self.shared_vector if query == self.query else None,
-            )
-            pending.set_result(vector)
-            return vector
-        finally:
-            if not pending.done():
-                pending.cancel()
-
-    async def native(self, query: str, pool_size: int) -> list[MemorySearchResult]:
-        vec = await self._vector(query)
+    def prefetch(self, query: str) -> None:
+        """每个问题只启动一个向量等待者，生命周期由本轮召回统一管理。"""
         primary = query == self.query
-        if primary:
-            self.base_vec = vec
+        if query in self._vectors or (primary and self.base_vec is not None and self.shared_vector is None):
+            return
+        self._vectors[query] = self.start(recall_vector(
+            self.embedder, query, deadline=self.deadline, shared=self.shared_vector if primary else None,
+        ))
+
+    async def native(self, query: str, pool_size: int, *, focus: bool = False) -> list[MemorySearchResult]:
+        """向量在途时复用全文预读。焦点和规划可以共用向量，各自保留标签范围和候选。"""
+        self.prefetch(query)
+        primary = not focus and query == self.query
+        pending = self._vectors.get(query)
+
+        async def resolve(_: Iterable[str]) -> _Vector:
+            vec = await read_shared_vector(pending) if pending is not None else self.base_vec
+            if primary:
+                self.base_vec = vec
+            return vec
+
         hits = await self.store.search_unified(
-            query=query, query_vec=vec, query_tags=self.mentions or None, limit=pool_size,
+            query=query, query_vec=resolve if pending is not None and not pending.done() else await resolve(()),
+            query_tags=None if focus else self.mentions or None, limit=pool_size,
             min_score=self.min_score, exclude_note_dirs=self.reference_dirs,
             evidence_candidates=self.evidence if primary else None,
             auto_recall=self.selection,
@@ -206,13 +207,6 @@ class RecallSearch:
             )
         finally:
             self.cognee_busy |= diagnostic.cognee == "busy"
-
-    async def focus(self, query: str) -> list[MemorySearchResult]:
-        vec = await self._vector(query)
-        return await self.store.search_unified(
-            query=query, query_vec=vec, limit=self.limit, min_score=self.min_score,
-            exclude_note_dirs=self.reference_dirs, auto_recall=self.selection,
-        )
 
     async def collect(
         self, planned: list[SearchTask], base: SearchTask, focus: SearchTask | None, deadline: float,

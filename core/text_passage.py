@@ -8,7 +8,7 @@ Token：沿用调用方的字符预算，不生成摘要或额外模型请求。
 from __future__ import annotations
 
 import re
-from collections import Counter, deque
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -38,13 +38,16 @@ def passage_around(text: str, start: int, end: int, *, max_chars: int) -> TextPa
     end = max(start, min(end, len(text)))
     before = max(0, (width - (end - start)) // 3)
     lo = max(0, min(start - before, len(text) - width))
+    # 只裁掉不完整的边行。移到下一行起点后，剩余预算仍可用于命中后的原文。
+    if lo and text[lo - 1] != "\n":
+        line_start = text.find("\n", lo, start)
+        if line_start >= 0:
+            lo = line_start + 1
     hi = min(len(text), lo + width)
-    line_start = text.find("\n", lo, start)
-    if line_start >= 0:
-        lo = line_start + 1
-    line_end = text.rfind("\n", max(lo, end), hi)
-    if line_end >= end:
-        hi = line_end
+    if hi < len(text) and text[hi] != "\n":
+        line_end = text.rfind("\n", max(lo, end), hi)
+        if line_end >= end and (end > lo or text[lo:line_end].strip()):
+            hi = line_end
     excerpt = ("…" if lo else "") + text[lo:hi] + ("…" if hi < len(text) else "")
     return TextPassage(excerpt, lo, hi)
 
@@ -76,18 +79,20 @@ def matching_span(
     matches: Iterable[re.Match[str]], *, max_chars: int, preferred: frozenset[str] = frozenset(),
 ) -> tuple[int, int] | None:
     """优先覆盖更多不同的重点词，再比较总覆盖。重点词按 casefold 后的词面传入。"""
-    window: deque[tuple[int, int, str]] = deque()
-    counts: Counter[str] = Counter()
+    window: deque[tuple[int, str]] = deque()
+    counts: dict[str, int] = {}
     priority = start = end = 0
     best = (0, 0)
     for match in matches:
         key = match.group().casefold()
-        window.append((match.start(), match.end(), key))
-        counts[key] += 1
-        if counts[key] == 1 and key in preferred:
+        stop = match.end()
+        window.append((match.start(), key))
+        count = counts.get(key, 0)
+        counts[key] = count + 1
+        if not count and key in preferred:
             priority += 1
-        while len(window) > 1 and match.end() - window[0][0] > max_chars - 2:
-            _, _, removed = window.popleft()
+        while len(window) > 1 and stop - window[0][0] > max_chars - 2:
+            _, removed = window.popleft()
             counts[removed] -= 1
             if not counts[removed]:
                 del counts[removed]
@@ -95,5 +100,5 @@ def matching_span(
                     priority -= 1
         score = priority, len(counts)
         if score > best:
-            best, start, end = score, window[0][0], match.end()
+            best, start, end = score, window[0][0], stop
     return (start, end) if best[1] else None

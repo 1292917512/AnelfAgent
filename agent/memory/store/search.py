@@ -445,7 +445,8 @@ class SearchEngine:
                 indexed = await self._search_vector_vec(
                     query_vec, limit, min_score, tag_query=tag_query, with_embedding=with_embedding,
                 )
-                return indexed if self._conn.vectors.accepts(query_vec) else []
+                if self._conn.vec_available:
+                    return indexed if self._conn.vectors.accepts(query_vec) else []
             except Exception as exc:
                 log(f"vec 检索失败，降级全表扫描: {exc}", "WARNING")
 
@@ -566,22 +567,23 @@ class SearchEngine:
         pool_size = limit * _MEMORY_POOL_FACTOR
         t0 = time.monotonic()
 
-        async def _empty_vec() -> list[tuple[MemoryEntry, float]]:
-            return []
-
         pending: set[int] | None = None if with_embedding else set()
         vec_coro = (
             self.search_vector(query_vec, limit=pool_size, min_score=0.05,
                                tag_query=tag_query, with_embedding=with_embedding)
-            if query_vec else _empty_vec()
+            if query_vec else None
         )
         query = lexical.raw
         if preloaded is None:
             fts_coro = self.search_fts(lexical, limit=pool_size, tag_query=tag_query, pending_vectors=pending)
-            vec_results, fts_results = await asyncio.gather(vec_coro, fts_coro)
+            if vec_coro is None:
+                vec_results: list[tuple[MemoryEntry, float]] = []
+                fts_results = await fts_coro
+            else:
+                vec_results, fts_results = await asyncio.gather(vec_coro, fts_coro)
         else:
             fts_results, pending = preloaded
-            vec_results = await vec_coro
+            vec_results = await vec_coro if vec_coro is not None else []
 
         # 运行指标：召回通道命中观测（进程内累计，memory_stats 工具查询）
         metrics.incr("recall.requests")
@@ -669,11 +671,6 @@ class SearchEngine:
         pool_size = limit * 3
         before = self._conn.change_token
 
-        # memories 搜索 + chunks 搜索并行执行
-        # （chunks 的 LIKE 兜底由 search_chunks_fts 内部覆盖，不再重复一路）
-        async def _empty_chunk_vec() -> list[Dict[str, Any]]:
-            return []
-
         focus = auto_recall.focus if auto_recall and auto_recall.context in ("", query) else ""
         lexical = LexicalQuery(query, focus)
         chunk_fts_coro = (
@@ -683,9 +680,9 @@ class SearchEngine:
         preloaded: _MemoryText | None = None
         if callable(query_vec):
             pending: set[int] = set()
-            memory_text, chunk_fts_results = await asyncio.gather(
-                self.search_fts(lexical, limit=pool_size * _MEMORY_POOL_FACTOR, tag_query=tag_query, pending_vectors=pending),
+            chunk_fts_results, memory_text = await asyncio.gather(
                 chunk_fts_coro,
+                self.search_fts(lexical, limit=pool_size * _MEMORY_POOL_FACTOR, tag_query=tag_query, pending_vectors=pending),
             )
             preloaded = memory_text, pending
             contents = chain((entry.content for entry, _ in memory_text),
@@ -693,17 +690,22 @@ class SearchEngine:
             query_vec = await query_vec(contents) if self._conn.vectors.usable else None
 
         mem_coro = self._memory_candidates(lexical, query_vec, query_tags, pool_size, tag_query, False, auto_recall, preloaded)
-        chunk_vec_coro = (
-            self._file_index.search_chunks_vector(
+        # 文件查询先释放共享连接，再在线程中核验原件。记忆读取可与核验重叠。
+        chunk_vec_results: list[dict[str, Any]] = []
+        if query_vec and not tag_query.active:
+            chunk_vec_coro = self._file_index.search_chunks_vector(
                 query_vec, limit=pool_size, min_score=0.05, query=lexical, exclude_note_dirs=exclude_note_dirs,
             )
-            if query_vec and not tag_query.active
-            else _empty_chunk_vec()
-        )
-        if preloaded is None:
-            mem_results, chunk_fts_results, chunk_vec_results = await asyncio.gather(mem_coro, chunk_fts_coro, chunk_vec_coro)
+            if preloaded is None:
+                chunk_fts_results, chunk_vec_results, mem_results = await asyncio.gather(
+                    chunk_fts_coro, chunk_vec_coro, mem_coro,
+                )
+            else:
+                chunk_vec_results, mem_results = await asyncio.gather(chunk_vec_coro, mem_coro)
+        elif preloaded is None:
+            chunk_fts_results, mem_results = await asyncio.gather(chunk_fts_coro, mem_coro)
         else:
-            mem_results, chunk_vec_results = await asyncio.gather(mem_coro, chunk_vec_coro)
+            mem_results = await mem_coro
 
         mem_results = await self._committed_candidates(mem_results, before)
         available = bool(query_vec and self._conn.vectors.accepts(query_vec))

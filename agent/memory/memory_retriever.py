@@ -238,7 +238,7 @@ class MemoryRetriever:
 
             search = RecallSearch(
                 self._store, self._embedder, self._cognee_config(), query, k, min_score,
-                reference_dirs, query_vec, query_vec_task, evidence_candidates, deadline=cutoff,
+                reference_dirs, query_vec, query_vec_task, evidence_candidates, deadline=cutoff, start=track,
                 selection=AutoRecall(focus=focus_query, context=query),
             )
 
@@ -256,7 +256,8 @@ class MemoryRetriever:
                 if loop.time() >= cutoff:
                     return []
                 plan_task = track(self.plan_retrieval(query, timeout=plan_budget))
-                focus = track(search.focus(focus_query)) if focus_query and focus_query != query else None
+                search.prefetch(query)
+                focus = track(search.native(focus_query, k, focus=True)) if focus_query and focus_query != query else None
                 search.mentions = await read_supplement(
                     search.extract_mentions(), mention_deadline(base_deadline), [], "提及识别",
                 )

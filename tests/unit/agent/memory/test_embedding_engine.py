@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 
 import pytest
 from aiolimiter import AsyncLimiter
@@ -298,6 +299,25 @@ class TestQueryCache:
         await e.embed_query("a")
         assert client.calls == [["a"], ["a"], ["b"], ["a"], ["a"], ["a"]]
 
+    async def test_cache_retains_frequently_read_values_without_renewing_ttl(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        now = 100.
+        monkeypatch.setattr(engine_module, "get_config_int", lambda key, default: 2)
+        monkeypatch.setattr(engine_module, "get_config_float", lambda key, default: 10.)
+        monkeypatch.setattr(engine_module, "time", SimpleNamespace(monotonic=lambda: now))
+        space = engine_module._EmbeddingSpace("test")
+        original = [1 / 3, 1e-100]
+        space.put("a", original)
+        space.put("b", [0.])
+        now += 9
+        hit = space.get("a")
+        assert hit == original
+        hit[0] = 0.
+        space.put("c", [1.])
+        assert space.get("a") == original
+        assert space.get("b") is None
+        now += 1
+        assert space.get("a") is None and space.get("c") == [1.]
+
     async def test_retired_model_cannot_backfill_or_change_probe_state(self) -> None:
         started, release = asyncio.Event(), asyncio.Event()
 
@@ -345,6 +365,26 @@ class TestQueryCache:
 
 
 class TestPriorityGate:
+    async def test_waiters_respect_current_capacity(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        capacity = 2
+        monkeypatch.setattr(engine_module, "get_config_int", lambda key, default: capacity)
+        gate = engine_module._PriorityGate()
+        await gate.acquire(priority=True)
+        await gate.acquire(priority=True)
+        waiter = asyncio.create_task(gate.acquire(priority=True))
+        try:
+            await asyncio.sleep(0)
+            capacity = 1
+            await gate.release(priority=True)
+            await asyncio.sleep(0)
+            assert not waiter.done()
+            await gate.release(priority=True)
+            await asyncio.wait_for(waiter, timeout=1)
+            await gate.release(priority=True)
+        finally:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+
     async def test_query_preempts_queued_batch(self) -> None:
         """批量占用端点时，交互式查询优先于排队中的批量获得调度。"""
         client = FakeClient(delay=0.1)

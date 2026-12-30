@@ -16,7 +16,7 @@ from ..note_markdown import HEADING, markdown_lines
 from .fts import LexicalQuery
 from .tokenizer import word_specificity
 
-_WORD = re.compile(r"[a-z0-9]+")
+_WORD = re.compile(r"[a-z0-9]")
 _JOINED = re.compile(r"(?=([一-鿿]{3}))")
 _BREAKS = re.compile(r"[。！？；\n]")
 
@@ -33,30 +33,36 @@ class Support:
     continuity: float = 0.0
     standalone: bool = False
     well_covered: bool = False
+    corroborates: bool = False
 
 
 def _heading_support(body: str, hits: list[tuple[int, str]], weights: dict[str, float]) -> float:
     """候选中实际出现的 Markdown 标题可以补充上下文，围栏内的代码不作标题。"""
-    if "#" not in body or not (first := HEADING.search(body)):
+    if not (body.startswith("#") or "\n#" in body):
         return 0.
     if "```" in body or "~~~" in body:
         headings = (m[2] for _, line, prose in markdown_lines(body.splitlines()) if prose and (m := HEADING.match(line)))
     else:
-        headings = (m[2] for m in HEADING.finditer(body, first.start()))
-    terms = tuple(word for _, word in hits)
-    return max((sum(weights[t] for _, t in _positions(line, terms)) for line in headings), default=0.)
+        headings = (m[2] for m in HEADING.finditer(body))
+    terms = tuple(t for _, t in hits)
+    best = 0.
+    for line in headings:
+        best = max(best, sum(weights[t] for _, t in _positions(line.casefold(), terms)))
+    return best
 
 
-def _positions(text: str, terms: tuple[str, ...], *, fold: bool = True) -> list[tuple[int, str]]:
-    folded = text.casefold() if fold else text
+def _positions(text: str, terms: Iterable[str], offset: int = 0) -> list[tuple[int, str]]:
+    """按查询词顺序找首次命中。ASCII 词检查边界，嵌在长词中时再搜索完整词。"""
     matches = []
     for word in terms:
-        start = folded.find(word)
-        if start == -1:
+        start = text.find(word, offset)
+        if start < 0:
             continue
-        if word.isascii() and _WORD.fullmatch(word):
-            hit = re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", folded)
-            if hit is None:
+        if word.isascii() and word.isalnum() and (
+            (start and _WORD.match(text, start - 1)) or _WORD.match(text, start + len(word))
+        ):
+            pattern = re.compile(rf"(?<![a-z0-9]){word}(?![a-z0-9])")
+            if not (hit := pattern.search(text, start + 1)):
                 continue
             start = hit.start()
         matches.append((start, word))
@@ -69,7 +75,10 @@ def _independent(matches: list[tuple[int, str]], words: set[str]) -> list[tuple[
         return matches
     taken: list[tuple[int, str]] = []
     for start, word in sorted(matches, key=lambda pair: (pair[1] not in words, -len(pair[1]), pair[0])):
-        if all(start >= pos + len(other) or pos >= start + len(word) for pos, other in taken):
+        for pos, other in taken:
+            if start < pos + len(other) and pos < start + len(word):
+                break
+        else:
             taken.append((start, word))
     return sorted(taken)
 
@@ -89,6 +98,17 @@ def _local_weight(hits: list[tuple[int, str]], weights: dict[str, float], total:
     return best
 
 
+def _repeated_context(
+    text: str, words: list[str], anchor: str, start: int, left: int, right: int,
+) -> bool:
+    """用原文核对同一句内的再次提及，截断边缘和嵌套子串不能算作独立实词。"""
+    for pos, word in _positions(text, words, left):
+        end = pos + len(word)
+        if word != anchor and end <= right and (end <= start or pos >= start + len(anchor)):
+            return True
+    return False
+
+
 def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Support]:
     """在同一候选集统计词频。按局部共同命中比较，不因无关附注或所在索引的大小改变强度。"""
     words = {term.casefold() for term in query.words}
@@ -100,7 +120,10 @@ def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Supp
         terms = tuple(dict.fromkeys((*[w for w in terms if w in foreground], *terms[:16], *terms[-48:])))[:64]
         words.intersection_update(terms)
     fold = any(t.upper() != t for t in terms)
-    found = {body: _positions(body, terms, fold=fold) for body in dict.fromkeys(contents)}
+    found = {}
+    for body in dict.fromkeys(contents):
+        text = body.casefold() if fold else body
+        found[body] = _positions(text, terms)
     counts = Counter(word for matches in found.values() for _, word in matches)
     # 候选整体未充分覆盖问题时，避免几个散落的常用词把话题带偏。
     well_covered = bool(words) and len(counts.keys() & words) >= .75 * len(words)
@@ -114,18 +137,24 @@ def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Supp
         scale = 1. if term in words or not words else .75 if any(term in w for w in words) else .35
         weights[term] = scale * information[term]
     result: dict[str, Support] = {}
+    word_count = len(words) or len(terms)
+    required = 1 / 3 if well_covered else .5
     for body, matches in found.items():
         if not matches:
             continue
         hits = _independent(matches, words)
-        total = sum(weights[t] for _, t in hits)
+        start, word = hits[0]
+        solid = []
+        for pos, term in hits:
+            if weights[term] > weights[word]:
+                start, word = pos, term
+            if term in words or not words:
+                solid.append(term)
+        total = weights[word] if len(hits) == 1 else sum(weights[t] for _, t in hits)
         # 相距较远的词仍有贡献，共同出现在可展示窗口内才计满。
         local = _local_weight(hits, weights, total)
-        solid = [w for _, w in hits if w in words or not words]
-        coverage = min(1., len(hits) / (len(words) or len(terms)))
-        anchored = (coverage >= (1 / 3 if well_covered else .5) or len(solid) >= 4
-                    or any(len(w) >= 5 or w.isdigit() for w in solid))
-        start, word = max(hits, key=lambda p: weights[p[1]])
+        coverage = min(1., len(hits) / word_count)
+        anchored = coverage >= required or len(solid) >= 4 or any(len(w) >= 5 or w.isdigit() for w in solid)
         left = max(0, start - 80)
         for boundary in _BREAKS.finditer(body, left, start):
             left = boundary.end()
@@ -137,10 +166,16 @@ def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Supp
         specific = span <= 40 and information[word] >= half_information
         distinct = len(solid) >= 2 or specific
         # 多问和追问允许一条原文只回答其中一件事。相邻实词须属于同一句，排除跨段拼接。
-        together = len(solid) >= 2 and sum(left <= pos < right and term in words for pos, term in hits) >= 2
+        together = corroborates = False
+        if len(solid) >= 2 and not (anchored or well_covered):
+            together = sum(left <= pos < right and term in words for pos, term in hits) >= 2
+            # 重复提及只作独立语义命中的旁证，不能单独触发全文召回。
+            corroborates = together or (word in solid and _repeated_context(
+                body.casefold() if fold else body, solid, word, start, left, right,
+            ))
         standalone = anchored or specific or together or (well_covered and distinct)
         # 两个重叠双字必须在原文中也相连。短语只给有限加权，不增加独立命中数。
-        phrase = min(len(hits), sum(t in body for t in joined)) if len(matches) > 1 else 0
+        phrase = min(len(hits), sum(t in body for t in joined)) if joined and len(matches) > 1 else 0
         current = sum(weights[t] for _, t in hits if t in foreground) if foreground else 0.0
         # 同一段中同时提到本轮与前文实词才算承接，单独的历史关键词不能主动抢占焦点。
         continuity = 0.
@@ -151,5 +186,6 @@ def verify_terms(query: LexicalQuery, contents: Iterable[str]) -> dict[str, Supp
         result[body] = Support(
             strength=strength, anchored=anchored, coverage=coverage, distinctive=distinct,
             foreground=current, continuity=continuity, standalone=standalone, well_covered=well_covered,
+            corroborates=corroborates,
         )
     return result

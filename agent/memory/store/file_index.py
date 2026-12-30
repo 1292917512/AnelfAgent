@@ -278,7 +278,8 @@ class FileIndexStore:
             try:
                 results = await self._search_chunks_vector_vec(query_vec, limit, min_score, exclude_note_dirs)
                 hits = await self._read_passages(results, query)
-                return hits if self._conn.vectors.accepts(query_vec) else []
+                if self._conn.vec_available:
+                    return hits if self._conn.vectors.accepts(query_vec) else []
             except Exception as exc:
                 log(f"chunks vec 检索失败，降级全表扫描: {exc}", "WARNING")
 

@@ -66,6 +66,51 @@ async def test_optional_mentions_leave_time_for_local_evidence(store, monkeypatc
     assert search.await_args.kwargs["query_tags"] == (None if slow else ["topic:航海项目"])
 
 
+async def test_native_search_reads_text_during_embedding_and_rechecks_revision(store, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from agent.memory.cognee.config import CogneeConfig
+    from agent.memory.memory_types import MemoryEntry, MemoryType
+
+    key = await store.add(MemoryEntry(memory_type=MemoryType.SEMANTIC, content="南港航班停靠北堤", embedding=[1., 0.]))
+    query = "南港航班停靠哪里"
+    retriever = _retriever(store)
+    started, ready, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    read = store._search.search_fts
+
+    async def delayed_vector(text):
+        started.set()
+        await release.wait()
+        return [1., 0.]
+
+    async def text_hits(*args, **kwargs):
+        hits = await read(*args, **kwargs)
+        assert any(entry.id == key for entry, _ in hits)
+        ready.set()
+        return hits
+
+    embed = AsyncMock(side_effect=delayed_vector)
+    lookup = AsyncMock(side_effect=text_hits)
+    monkeypatch.setattr(store._search, "search_fts", lookup)
+    monkeypatch.setattr(retriever._embedder, "embed_query", embed)
+    monkeypatch.setattr(retriever, "_cognee_config", lambda: CogneeConfig(enabled=False))
+    monkeypatch.setattr(retriever, "plan_retrieval", AsyncMock(return_value=RetrievalPlan(queries=[query])))
+    task = asyncio.create_task(retriever.recall_split([{"role": "user", "content": query}]))
+    try:
+        await asyncio.wait_for(asyncio.gather(started.wait(), ready.wait()), 3)
+        assert not task.done()
+        await store.delete(key)
+        release.set()
+        _, messages = await asyncio.wait_for(task, 2)
+        assert "北堤" not in str(messages)
+        embed.assert_awaited_once()
+        lookup.assert_awaited_once()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.parametrize("outcome", ["ready", "unavailable", "producer_cancelled", "cancel"])
 async def test_planning_and_cognee_do_not_wait_for_or_own_shared_embedding(store, monkeypatch, outcome):
     import asyncio

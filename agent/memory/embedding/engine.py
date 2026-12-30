@@ -9,9 +9,8 @@
 - embed_text:  后台批量（回填/索引）。共享限速器保护端点，瞬时错误抖动
   重试，最终失败返回 []。
 
-端点访问经优先级门串行调度：本地/低速端点（ollama 等）服务端本身串行，
-客户端不做优先级时查询会排在批量任务之后超时；优先级门保证交互式查询
-最多只等待一个进行中的调用。
+端点访问经优先级门限流。默认串行，支持并发的端点可为交互查询预留容量，
+后台回填始终最多占用一个位置。
 
 故障恢复由后台 EmbeddingWorker 的 probe 探测负责；引擎处于故障状态时
 所有调用直接短路，避免各路径反复冲击不可用端点。
@@ -25,6 +24,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from array import array
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
@@ -59,7 +60,7 @@ _ENGINE_CONFIGS = {
             "unit": "秒",
         },
         "embed_query_cache_size": {
-            "description": "交互式查询向量缓存容量（超出时淘汰最旧条目）",
+            "description": "交互式查询向量缓存容量（淘汰最久未使用的条目，命中不延长有效期）",
             "default": 256,
             "advanced": True,
             "unit": "条",
@@ -124,15 +125,18 @@ class _PriorityGate:
         self._waiting_queries = 0
 
     async def acquire(self, *, priority: bool) -> None:
+        def ready() -> bool:
+            # 等待期间端点并发配置可能变化，唤醒后按当前容量放行。
+            capacity = max(1, min(8, get_config_int("embed_request_concurrency", 1)))
+            if priority:
+                return self._in_flight < capacity
+            return not self._background and not self._waiting_queries and self._in_flight < max(1, capacity - 1)
+
         async with self._cond:
             if priority:
                 self._waiting_queries += 1
             try:
-                capacity = max(1, min(8, get_config_int("embed_request_concurrency", 1)))
-                await self._cond.wait_for(
-                    lambda: self._in_flight < (capacity if priority else max(1, capacity - 1))
-                    and (priority or self._background == 0 and self._waiting_queries == 0)
-                )
+                await self._cond.wait_for(ready)
                 self._in_flight += 1
                 self._background += int(not priority)
             finally:
@@ -162,7 +166,8 @@ class _EmbeddingSpace:
     revision: str
     identity: VectorSpace | None = None
     dimensions: int | None = None
-    _cache: dict[str, tuple[list[float], float]] = field(default_factory=dict)
+    # 只长期持有连续双精度值。读者拿到独立列表，不共享可变向量或损失精度。
+    _cache: OrderedDict[str, tuple[array[float], float]] = field(default_factory=OrderedDict, repr=False)
     pending: dict[str, _Query] = field(default_factory=dict)
 
     def _trim(self, reserve: int = 0) -> float:
@@ -172,20 +177,22 @@ class _EmbeddingSpace:
             self._cache.clear()
             return 0.0
         while len(self._cache) + reserve > capacity:
-            self._cache.pop(next(iter(self._cache)))
+            self._cache.popitem(last=False)
         return ttl
 
     def get(self, key: str) -> list[float] | None:
         ttl = self._trim()
         hit = self._cache.get(key)
         if hit and time.monotonic() - hit[1] < ttl:
-            return hit[0].copy()
+            self._cache.move_to_end(key)
+            return hit[0].tolist()
         self._cache.pop(key, None)
         return None
 
     def put(self, key: str, vec: list[float]) -> None:
+        self._cache.pop(key, None)
         if self._trim(reserve=1):
-            self._cache[key] = (vec.copy(), time.monotonic())
+            self._cache[key] = (array("d", vec), time.monotonic())
 
     def accept(self, results: list[list[float]]) -> None:
         width = len(results[0])

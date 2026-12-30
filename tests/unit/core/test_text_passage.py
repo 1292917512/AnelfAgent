@@ -38,6 +38,20 @@ def test_window_never_discards_match_to_align_lines() -> None:
     assert len(passage.text) <= 40
 
 
+def test_window_preserves_complete_boundary_lines_and_reuses_space() -> None:
+    text = "标题\n问题及背景\n答案在这里\n" + "附注\n" * 12
+    start = text.index("问题")
+    passage = passage_around(text, start, start + 2, max_chars=16)
+    assert passage.text == "标题\n问题及背景\n答案在这里…"
+    assert passage.line_range(text, 10) == (10, 12)
+
+    text = "多余的前一段说明\n申请条件\n审批通过\n结论"
+    start = text.index("申请")
+    passage = passage_around(text, start, start + 2, max_chars=15)
+    assert passage.text == "…申请条件\n审批通过\n结论"
+    assert passage.line_range(text, 1) == (2, 4)
+
+
 def test_short_text_and_no_literal_match() -> None:
     assert select_passage("完整原文", ["原文"]).text == "完整原文"
     text = "原文" * 500
@@ -45,6 +59,7 @@ def test_short_text_and_no_literal_match() -> None:
     assert passage.start == 0
     assert passage.text.endswith("…")
     assert len(passage.text) <= 50
+    assert "原文" in select_passage("\n \n" + text, [], max_chars=50).text
 
 
 def test_oversized_match_stays_bounded() -> None:

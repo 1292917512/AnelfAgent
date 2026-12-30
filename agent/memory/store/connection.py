@@ -8,7 +8,6 @@ tool_errors / search）与 MemoryStore 门面共享本管理器，不各自创�
 from __future__ import annotations
 
 import asyncio
-import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager
@@ -28,6 +27,15 @@ _HEALTH_CHECK_INTERVAL = 30.0
 
 # FTS5 的正向 merge 按输出页近似计量，只推进达到合并条件的索引段。
 _FTS_MERGE_PAGES = 16
+_PAGE_CACHE_KIB = 16 * 1024
+
+# vec0 按整块分配、读取 float32 矩阵。限制单块工作集，避免小库也读满 1024 个高维向量。
+_VECTOR_BLOCK_BYTES = 512 * 1024
+
+
+def _vector_block_rows(dims: int) -> int:
+    """vec0 要求行数为 8 的倍数，每块最多沿用默认的 1024 行。"""
+    return max(8, min(1024, _VECTOR_BLOCK_BYTES // (4 * dims) // 8 * 8))
 
 
 async def fetch_count(db: aiosqlite.Connection, sql: str, params: Sequence[Any] = ()) -> int:
@@ -60,6 +68,7 @@ class MemoryConnectionManager:
         self.chunks_fts_available = False
         self.vec_available = False
         self.vec_dims: Optional[int] = None
+        self._vec_dirty = False
 
     @staticmethod
     async def _init_tag_revision(db: aiosqlite.Connection) -> None:
@@ -125,12 +134,12 @@ class MemoryConnectionManager:
         注意：不可嵌套使用（写锁不可重入）。
         """
         async with self.write_lock:
-            before = self.vectors.stored, self.vec_dims
+            before = self.vectors.stored, self.vec_dims, self.vec_available, self._vec_dirty
             try:
                 yield
                 await db.commit()
             except BaseException:
-                self.vectors.stored, self.vec_dims = before
+                self.vectors.stored, self.vec_dims, self.vec_available, self._vec_dirty = before
                 try:
                     await db.rollback()
                 except Exception as rb_exc:
@@ -171,11 +180,12 @@ class MemoryConnectionManager:
                 await db.execute("PRAGMA synchronous=NORMAL;")
                 await db.execute("PRAGMA busy_timeout=5000;")
                 # 全文与向量索引共用该连接，按需保留至多约 16 MiB 热页，不缓存查询结果。
-                await db.execute("PRAGMA cache_size=-16384;")
+                await db.execute(f"PRAGMA cache_size=-{_PAGE_CACHE_KIB};")
                 self.vec_available = await self._load_vec_extension(db)
 
                 if not self.initialized:
                     await self._init_schema(db)
+                await self._init_vec_index(db)
                 await self._retry_tag_migration(db)
             except (Exception, asyncio.CancelledError):
                 try:
@@ -619,8 +629,6 @@ class MemoryConnectionManager:
                 OR EXISTS(SELECT 1 FROM chunks WHERE embedding IS NOT NULL)
                 OR EXISTS(SELECT 1 FROM embedding_cache)
         """)
-        await self._init_vec_index(db)
-
         await db.commit()
 
     # ------------------------------------------------------------------
@@ -629,6 +637,8 @@ class MemoryConnectionManager:
 
     async def _init_vec_index(self, db: aiosqlite.Connection) -> None:
         """初始化 vec0 索引表并对齐既有数据，失败时整体降级为全表扫描。"""
+        self.vec_dims = None
+        self._vec_dirty = bool(await db.execute_fetchall("SELECT 1 FROM schema_meta WHERE key='vec_dirty'"))
         if not self.vec_available:
             return
         try:
@@ -636,7 +646,6 @@ class MemoryConnectionManager:
             if dims is None:
                 return  # 尚无 embedding，首次写入时惰性建表
             await self._ensure_vec_tables(db, dims)
-            await self._rebuild_vec_index_if_stale(db)
         except Exception as exc:
             log(f"vec 索引初始化失败，降级为全表扫描: {exc}", "WARNING")
             self.vec_available = False
@@ -656,126 +665,105 @@ class MemoryConnectionManager:
                 return n // 4 if is_bytes else n
         return None
 
-    async def _existing_vec_dims(self, db: aiosqlite.Connection) -> Optional[int]:
-        """读取已存在的 memories_vec 声明维度，不存在返回 None。"""
-        cursor = await db.execute("SELECT sql FROM sqlite_master WHERE name='memories_vec'")
-        row = await cursor.fetchone()
-        if not row or not row["sql"]:
-            return None
-        m = re.search(r"float\[(\d+)\]", str(row["sql"]))
-        return int(m.group(1)) if m else None
-
     async def _ensure_vec_tables(self, db: aiosqlite.Connection, dims: int) -> None:
-        """确保 vec0 索引表存在且维度匹配；维度变更时重建。"""
-        # vec_dims 已缓存时跳过 sqlite_master 探测（写入路径热调用）
-        existing = self.vec_dims if self.vec_dims is not None else await self._existing_vec_dims(db)
-        if existing is not None and existing != dims:
-            log(f"vec 索引维度变更 {existing}→{dims}，重建索引", "WARNING")
-            await db.execute("DROP TABLE IF EXISTS memories_vec")
-            await db.execute("DROP TABLE IF EXISTS chunks_vec")
-            existing = None
-        await db.execute(
-            f"CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec "
-            f"USING vec0(embedding float[{dims}] distance_metric=cosine)"
-        )
-        await db.execute(
-            f"CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec "
-            f"USING vec0(chunk_id TEXT PRIMARY KEY, embedding float[{dims}] distance_metric=cosine)"
-        )
-        self.vec_dims = dims
-        if existing is None:
-            await self._rebuild_vec_index_if_stale(db)
-
-    async def _rebuild_vec_index_if_stale(self, db: aiosqlite.Connection) -> None:
-        """计数不一致时从权威 BLOB 列全量回填（覆盖迁移/修复/重建场景）。"""
-        pairs = (
-            ("memories_vec", "memories", "embedding_blob", "id", "rowid"),
-            ("chunks_vec", "chunks", "embedding", "id", "chunk_id"),
-        )
-        for vec_table, src_table, blob_col, src_key, vec_key in pairs:
-            src_cnt = await (
-                await db.execute(f"SELECT COUNT(*) AS c FROM {src_table} WHERE {blob_col} IS NOT NULL")
-            ).fetchone()
-            idx_cnt = await (await db.execute(f"SELECT COUNT(*) AS c FROM {vec_table}")).fetchone()
-            if (src_cnt["c"] if src_cnt else 0) != (idx_cnt["c"] if idx_cnt else 0):
-                await db.execute(f"DELETE FROM {vec_table}")
+        """按维度装配和校验两张派生表。写事务回滚时 vec_dims 随向量空间一起恢复。"""
+        if self.vec_dims == dims:
+            return
+        await db.execute("SAVEPOINT vector_tables")
+        try:
+            block = _vector_block_rows(dims)
+            definitions = {row["name"]: row["sql"] for row in await db.execute_fetchall(
+                "SELECT name, sql FROM sqlite_master WHERE name IN ('memories_vec','chunks_vec')",
+            )}
+            for table, source, blob, key, declaration in (
+                ("memories_vec", "memories", "embedding_blob", "rowid", ""),
+                ("chunks_vec", "chunks", "embedding", "chunk_id", "chunk_id TEXT PRIMARY KEY, "),
+            ):
+                count = await fetch_count(db, f"SELECT COUNT(*) FROM {source} WHERE {blob} IS NOT NULL")
+                if ddl := definitions.get(table):
+                    # 仅为缩小块而重排时，工作量限制在页缓存预算内。大表保留到真正需要重建时。
+                    compact = (block < 1024 and "chunk_size" not in ddl
+                               and count * dims * 4 <= _PAGE_CACHE_KIB * 1024)
+                    if (not self._vec_dirty and not compact and f"float[{dims}]" in ddl
+                            and count == await fetch_count(db, f"SELECT COUNT(*) FROM {table}")):
+                        continue
+                    await db.execute(f"DROP TABLE {table}")
                 await db.execute(
-                    f"INSERT INTO {vec_table}({vec_key}, embedding) "
-                    f"SELECT {src_key}, {blob_col} FROM {src_table} WHERE {blob_col} IS NOT NULL"
+                    f"CREATE VIRTUAL TABLE {table} USING vec0({declaration}"
+                    f"embedding float[{dims}] distance_metric=cosine, chunk_size={block})"
                 )
-                log(f"vec 索引回填: {vec_table} ← {src_cnt['c'] if src_cnt else 0} 条", "DEBUG", tag="思维")
+                if count:
+                    await db.execute(
+                        f"INSERT INTO {table}({key}, embedding) "
+                        f"SELECT id, {blob} FROM {source} WHERE {blob} IS NOT NULL"
+                    )
+                    log(f"vec 索引回填: {table} ← {count} 条", "DEBUG", tag="思维")
+            if self._vec_dirty:
+                await db.execute("DELETE FROM schema_meta WHERE key='vec_dirty'")
+        except BaseException:
+            await db.execute("ROLLBACK TO vector_tables")
+            raise
+        finally:
+            await db.execute("RELEASE vector_tables")
+        self.vec_dims = dims
+        self._vec_dirty = False
 
-    async def vec_upsert_memory(self, db: aiosqlite.Connection, memory_id: int, blob: Optional[bytes]) -> None:
-        """同步单条记忆到 vec 索引（失败不影响主流程）。"""
-        if not self.vec_available or memory_id <= 0:
+    async def _defer_vec_index(self, db: aiosqlite.Connection) -> None:
+        """在原件事务内标记派生表失效。即使行数未变，重连时也必须从原件重建。"""
+        if not self._vec_dirty:
+            await db.execute("INSERT OR REPLACE INTO schema_meta(key, value) VALUES('vec_dirty','1')")
+            self._vec_dirty = True
+        self.vec_available = False
+        self.vec_dims = None
+
+    async def _upsert_vec(
+        self, db: aiosqlite.Connection, table: str, column: str, key: int | str, blob: bytes | None,
+    ) -> None:
+        """同一写事务中更新派生向量。索引不可用时保留原向量，让查询回退到精确扫描。"""
+        if not self.vec_available:
+            await self._defer_vec_index(db)
             return
         try:
-            if blob is None:
-                if self.vec_dims is not None:
-                    await db.execute("DELETE FROM memories_vec WHERE rowid=?", (memory_id,))
-                return
-            await self._ensure_vec_tables(db, len(blob) // 4)
-            await db.execute("DELETE FROM memories_vec WHERE rowid=?", (memory_id,))
-            await db.execute(
-                "INSERT INTO memories_vec(rowid, embedding) VALUES(?,?)",
-                (memory_id, blob),
-            )
-        except Exception as exc:
-            # 升级 WARNING：运行期失败会使该记忆永久不可向量检索；
-            # 置 NULL embedding 让 backfill_embeddings 后续重试自愈
-            log(f"vec 索引写入失败 id={memory_id}: {exc}", "WARNING", tag="记忆")
             if blob is not None:
-                try:
-                    await db.execute(
-                        "UPDATE memories SET embedding_blob=NULL WHERE id=?",
-                        (memory_id,),
-                    )
-                except Exception:
-                    pass
+                await self._ensure_vec_tables(db, len(blob) // 4)
+            if self.vec_dims is not None:
+                await db.execute(f"DELETE FROM {table} WHERE {column}=?", (key,))
+            if blob is not None:
+                await db.execute(f"INSERT INTO {table}({column}, embedding) VALUES(?,?)", (key, blob))
+        except Exception as exc:
+            log(f"{table} 写入失败，改用向量原件检索: {exc}", "WARNING", tag="记忆")
+            await self._defer_vec_index(db)
+
+    async def vec_upsert_memory(self, db: aiosqlite.Connection, memory_id: int, blob: Optional[bytes]) -> None:
+        if memory_id > 0:
+            await self._upsert_vec(db, "memories_vec", "rowid", memory_id, blob)
+
+    async def vec_upsert_chunk(self, db: aiosqlite.Connection, chunk_id: str, blob: Optional[bytes]) -> None:
+        await self._upsert_vec(db, "chunks_vec", "chunk_id", chunk_id, blob)
+
+    async def _delete_vec(self, db: aiosqlite.Connection, sql: str, params: Sequence[int | str]) -> None:
+        if not self.vec_available:
+            await self._defer_vec_index(db)
+            return
+        if self.vec_dims is None:
+            return
+        try:
+            await db.execute(sql, params)
+        except Exception as exc:
+            log(f"vec 移除失败，改用向量原件检索: {exc}", "WARNING", tag="记忆")
+            await self._defer_vec_index(db)
 
     async def vec_delete_memories(self, db: aiosqlite.Connection, memory_ids: list[int]) -> None:
         """从 vec 索引批量移除记忆。"""
-        if not self.vec_available or self.vec_dims is None or not memory_ids:
-            return
-        placeholders = ",".join("?" for _ in memory_ids)
-        await db.execute(
-            f"DELETE FROM memories_vec WHERE rowid IN ({placeholders})",
-            memory_ids,
-        )
-
-    async def vec_upsert_chunk(self, db: aiosqlite.Connection, chunk_id: str, blob: Optional[bytes]) -> None:
-        """同步单个 chunk 到 vec 索引（失败不影响主流程）。"""
-        if not self.vec_available:
-            return
-        try:
-            if blob is None:
-                if self.vec_dims is not None:
-                    await db.execute("DELETE FROM chunks_vec WHERE chunk_id=?", (chunk_id,))
-                return
-            await self._ensure_vec_tables(db, len(blob) // 4)
-            await db.execute("DELETE FROM chunks_vec WHERE chunk_id=?", (chunk_id,))
-            await db.execute(
-                "INSERT INTO chunks_vec(chunk_id, embedding) VALUES(?,?)",
-                (chunk_id, blob),
-            )
-        except Exception as exc:
-            log(f"vec 索引写入失败 chunk={chunk_id}: {exc}", "DEBUG")
+        if memory_ids:
+            placeholders = ",".join("?" for _ in memory_ids)
+            await self._delete_vec(db, f"DELETE FROM memories_vec WHERE rowid IN ({placeholders})", memory_ids)
 
     async def vec_delete_chunks_by_path(self, db: aiosqlite.Connection, path: str) -> None:
         """按文件路径移除 chunks vec 索引（需在 chunks 行删除前调用）。"""
-        if not self.vec_available or self.vec_dims is None:
-            return
-        try:
-            cursor = await db.execute("SELECT id FROM chunks WHERE path=?", (path,))
-            ids = [row["id"] for row in await cursor.fetchall()]
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
-                await db.execute(
-                    f"DELETE FROM chunks_vec WHERE chunk_id IN ({placeholders})",
-                    ids,
-                )
-        except Exception as exc:
-            log(f"vec 索引按路径删除失败 [{path}]: {exc}", "DEBUG")
+        await self._delete_vec(
+            db, "DELETE FROM chunks_vec WHERE chunk_id IN (SELECT id FROM chunks WHERE path=?)", (path,),
+        )
 
     # ------------------------------------------------------------------
     # FTS 索引（分词后文本，写路径手动同步；分词器版本变更全量重建）

@@ -255,20 +255,25 @@ class Relevance:
         if linked and semantic < _RELATED_LIMIT:
             return linked, lexical
         gap = self.peak - self.background
+        position = max(0., (vector - self.background) / gap) if gap > 0 else 0.
         if auto is not None and not exact and not (hit and hit.anchored) and vector < 0.75:
-            # 两路有实测支持时放宽向量区分要求。单路词面薄弱时需要更突出的近邻。
-            joint = hit and hit.distinctive and rank and self.background < vector
-            margin = 0.2 if vector == self.peak else 0.25
-            if hit:
-                margin = 0.05 if joint or hit.well_covered else 0.1
-            flat = self.contrast < margin
+            # 全文池有截断。未入池的候选也能凭原文与自身的语义区分度通过核验。
+            contrast = self.contrast
+            individual = contrast * position
+            joint = hit and hit.distinctive and rank and position > 0.
+            if not hit:
+                flat = contrast < 0.25 and individual < 0.2
+            elif joint or hit.well_covered:
+                flat = contrast < 0.05
+            else:
+                flat = contrast < 0.1 and not (hit.corroborates and individual >= 0.05)
             weak = not joint and vector < self.background + 0.25 * gap
             if signals.foreground < 0.5 and (flat or weak):
                 auto.discarded += 1
                 return None
         # 原始相似度相近时保留小部分权重区别背景与最强近邻。
         if gap > 0:
-            semantic *= .9 + .1 * max(0., (vector - self.background) / gap)
+            semantic *= .9 + .1 * position
         return max(semantic, linked), lexical
 
 
