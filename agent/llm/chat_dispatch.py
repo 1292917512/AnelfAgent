@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.llm.config import ModelType
+from agent.llm.image_recovery import has_image_inputs
 from agent.llm.llm_client import LLMClient, LLMNotConfiguredError
 from agent.llm.model_router import Requirements
 from agent.llm.providers import DRIVERS, ProviderError
@@ -59,7 +60,7 @@ class ChatDispatcher:
     ) -> ChatResult:
         manager = self.manager
         source = " ".join(purpose.split())[:96] or "internal"
-        needs = Requirements(model_type, bool(tools), manager._messages_contain_images(messages))
+        needs = Requirements(model_type, bool(tools), has_image_inputs(messages))
         primary = client or manager.router.preferred(route_key, manager.get_default(), needs)
         if model_type == ModelType.CHAT:
             options = manager.router.policy.rule(route_key).options(options)

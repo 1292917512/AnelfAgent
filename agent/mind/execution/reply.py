@@ -19,6 +19,7 @@ from agent.mind.execution.loop import think_loop
 from agent.mind.execution.media_pipeline import prepare_inbound_media
 from agent.mind.execution.messages import (
     _consume_pending_for_scope,
+    claim_reply_inputs,
     conversation_input_ids,
     push_sequence,
     snapshot_watermark,
@@ -177,35 +178,39 @@ async def reply_loop(
                 reply_feedback(scope, has_input=bool(getattr(anything, "_reply_input_ids", ()))):
             if completion is not None:
                 completion["turn_id"] = activity.turn_id
-            if adapter_key == "webui" and getattr(anything, "_reply_input_ids", None):
-                sessions = mind.conversation_data.router.sqlite.sessions
-                cancelled = await sessions.claim(scope, anything._reply_input_ids, activity.turn_id)
-                anything._reply_input_ids -= cancelled
+            if getattr(anything, "_reply_input_ids", None):
+                cancelled = await claim_reply_inputs(mind, anything, anything._reply_input_ids, activity.turn_id)
+                choices, anything._reply_choices = anything._reply_choices, ()
                 if not anything._reply_input_ids:
                     activity.status = "cancelled"
                     if completion is not None:
                         completion["reason"] = "interrupted"
                     return
+                if cancelled and choices:
+                    retained = next((choice for row, choice in choices if row in anything._reply_input_ids), None)
+                    if retained != preference:
+                        anything.reply_reasoning = retained
+                        effort = mind.reply_reasoning.select_input(scope, mind.models, retained, preparing=True)
             _interrupts = getattr(mind, "interrupts", None)
             push_watermark = push_sequence(mind, scope)
 
             async def prepare() -> tuple[List[Dict], List[Dict]]:
                 mark_turn("recall")
-                conversation = None
-                if adapter_key == "webui" and getattr(anything, "_reply_input_ids", None):
+                if getattr(anything, "_reply_input_ids", None):
                     conversation = await mind.conversation_data.get_conversation_record_by_everything(anything)
                     pending = frozenset(m["_source"]["id"] for m in conversation if m.get("_source", {}).get("pending"))
                     extra = pending - anything._reply_input_ids
-                    if extra:
-                        cancelled = await mind.conversation_data.router.sqlite.sessions.claim(scope, extra, activity.turn_id)
+                    if cancelled := await claim_reply_inputs(mind, anything, extra, activity.turn_id):
                         conversation = [m for m in conversation if m.get("_source", {}).get("id") not in cancelled]
-                        anything._reply_input_ids |= extra - cancelled
-                if conversation is None:
-                    messages = await coordinator.prepare_recollection(mind, anything=anything, reply_effort=effort)
-                else:
+                        extra -= cancelled
+                    plan = effort
+                    if extra:
+                        plan = mind.reply_reasoning.accept_inputs(scope, mind.models, extra, preparing=True)
                     messages = await coordinator.prepare_recollection(
-                        mind, conversation_list=conversation, anything=anything, reply_effort=effort,
+                        mind, conversation_list=conversation, anything=anything, reply_effort=plan,
                     )
+                else:
+                    messages = await coordinator.prepare_recollection(mind, anything=anything, reply_effort=effort)
                 mark_turn("recalled")
                 return await prepare_inbound_media(
                     mind, messages, scope=scope, adapter_key=adapter_key,

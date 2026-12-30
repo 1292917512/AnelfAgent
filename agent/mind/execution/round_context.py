@@ -1,8 +1,8 @@
 """执行轮次的上下文准备与发送快照组装。
 
 模型可见：同一轮保留最新来信和转向，按会话边界显示记忆限制；切回时显示处理进度与积压时间。
-Token：受限会话或固定入口增加一行提示，最终预算包含工具目录与轮中新增内容。
-缓存：对话只追加执行链；通知与实时状态仍在动态尾部，不改稳定前缀。
+Token：最终预算包含工具目录与轮中新增内容，当前模型不支持的图片按短提示计入。
+缓存：只在请求副本中适配历史图片，通知与实时状态仍在动态尾部，不改稳定前缀。
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from agent.context.dynamic import append_execution_status, format_delivery_statu
 from agent.context.providers import collect_provider_messages
 from agent.context.usage_rules import DEFERRED_TOOL_ORDER_HINT
 from agent.judgment.evidence import latest_user_text
+from agent.llm.image_recovery import images_for_model
 from agent.memory.access import effective_mode
 from agent.mind.background.context import background_context
 from agent.mind.execution.compression import _compress_context, _precompact_flush
@@ -96,9 +97,10 @@ async def _round_providers(
             state.message_revision = revision
             previous = latest_input
             latest_input, messages = snapshot()
-            if batch.has_focus and latest_input != previous:
+            current = getattr(execution_client(mind.models), "config", None)
+            if current is not config or (batch.has_focus and latest_input != previous):
                 provider_msgs = await collect_provider_messages(
-                    config, ctx.current_scope, latest_input, messages, batch, state.provider_delivery,
+                    current, ctx.current_scope, latest_input, messages, batch, state.provider_delivery,
                 )
     memory_mode = effective_mode(ctx.current_scope)
     if memory_mode == "off":
@@ -230,17 +232,23 @@ async def prepare_round_context(
     if compressor is not None:
         # 最终目录、签名、媒体和最新输入均已就绪。压缩可能因历史太短而没有收益。
         tools = state.tool_view.tools or ctx.active_tools
-        estimate = ContextCompressor.estimate_request_tokens
-        estimated = estimate(llm_messages, tools)
+
+        def estimate(messages: list[dict]) -> int:
+            # 预算使用当前能力，原始输入保留到实际选定本次请求的客户端。
+            if reply:
+                messages = images_for_model(messages, getattr(execution_client(mind.models), "config", None))
+            return ContextCompressor.estimate_request_tokens(messages, tools)
+
+        estimated = estimate(llm_messages)
         if not attempted and compressor.should_compress([], last_input_tokens=estimated, scope=ctx.current_scope):
             if await _compact_history(ctx, state, history_end):
                 return [], False
             llm_messages = request_messages()
-            estimated = estimate(llm_messages, tools)
+            estimated = estimate(llm_messages)
         limit = compressor.input_budget()
         if estimated > limit:
             ctx.pipeline.fit_request(llm_messages, estimated - limit, ContextCompressor.estimate_text_tokens)
-            after = estimate(llm_messages, tools)
+            after = estimate(llm_messages)
             if after < estimated:
                 execution_steps.append(f"→ 重新分配工具正文，预计输入 {estimated} → {after} tokens")
             declared = mind.model_invoker.get_context_length()

@@ -312,10 +312,12 @@ def _attach_pending_work(mind):
     from unittest.mock import AsyncMock
 
     from agent.mind.prefrontal_cortex import PrefrontalCortex
+    from agent.mind.reply_reasoning import ReplyReasoning
 
     entity = SimpleNamespace(add_conversations_num=lambda: 0, personality={})
     work = PrefrontalCortex(SimpleNamespace(get_anything=AsyncMock(return_value=entity)))
     mind.pfc = work
+    mind.reply_reasoning = ReplyReasoning(work)
     return work
 
 
@@ -681,6 +683,114 @@ class TestThinkLoopMerge:
         assert actual == {m._conversation_row_id: [f"data:image/jpeg;base64,{data}"]
                           for m, data in zip(messages, images, strict=True)}
         assert any(m["content"] == "工具图片提示" for m in first_request)
+
+    async def test_claim_keeps_the_choice_of_the_last_uncancelled_input(
+        self, conv_data: ConversationData, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent.llm import LLMClient, LLMClientConfig
+        from agent.llm.reply_reasoning import ReplyPreference
+        from agent.mind.decisions import resolve_reply_target
+        from agent.mind.execution.reply import reply_loop
+        from agent.mind.model_route import execution_client
+
+        mind = _QueuedMind(conv_data)
+        selected = LLMClient(LLMClientConfig(name="chosen"))
+        default = LLMClient(LLMClientConfig(name="default"))
+        mind.models = SimpleNamespace(llm=default, llm_manager=SimpleNamespace(get_enabled_client={"chosen": selected}.get))
+        sessions = conv_data.router.sqlite.sessions
+        preference = ReplyPreference(model_id="chosen", use_model=True, effort="model")
+        for cid, choice in (("first", preference), ("withdrawn", None)):
+            message = MessageUser(uid="sample", adapter_key="webui", adapter_message_id=cid,
+                                  text_content=cid, reply_reasoning=choice)
+            scope = message.entity_scope
+            assert await sessions.reserve(scope, cid, cid)
+            assert await conv_data.add_conversation_record_by_everything(message)
+            await mind.pfc.add_task(message)
+        target = resolve_reply_target(mind, scope)
+        assert target and target.reply_reasoning is None
+        assert (await sessions.cancel_queued(scope, "withdrawn"))["status"] == "cancelled"
+
+        async def recall(_mind: Any, *, conversation_list: list[dict], **kwargs: Any) -> list[dict]:
+            assert execution_client(mind.models) is selected
+            assert "first" in str(conversation_list) and "withdrawn" not in str(conversation_list)
+            return conversation_list
+
+        monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", recall)
+        monkeypatch.setattr("agent.mind.execution.reply.think_loop", AsyncMock())
+        await reply_loop(mind, target)
+        assert target.reply_reasoning == preference and execution_client(mind.models) is default
+
+    @pytest.mark.parametrize("switch_at_dispatch", [False, True])
+    async def test_reply_follows_the_snapshot_and_interjections_without_losing_images(
+        self, conv_data: ConversationData, monkeypatch: pytest.MonkeyPatch, switch_at_dispatch: bool,
+    ) -> None:
+        from helpers.think_loop_fakes import current_fake_mind
+
+        from agent.llm import LLMClient, LLMClientConfig
+        from agent.llm.image_recovery import has_image_inputs, image_input_sources
+        from agent.llm.reply_reasoning import ReplyPreference
+        from agent.mind.execution import loop
+        from agent.mind.execution.reply import reply_loop
+        from agent.mind.model_route import execution_client
+
+        text = LLMClient(LLMClientConfig(name="text", supports_vision=False))
+        vision = LLMClient(LLMClientConfig(name="vision", supports_vision=True, vision_format="url"))
+        source = "https://example.test/original.png"
+        select = ReplyPreference(model_id="vision", use_model=True, effort="inherit")
+        clients = {"vision": vision, "text": text}
+        mind = FakeMind(rounds=[tool_result("", ["end_reply"]) for _ in range(3)], default_text=None)
+        mind.models = SimpleNamespace(llm=text, llm_manager=SimpleNamespace(get_enabled_client=clients.get))
+        mind.conversation_data = conv_data
+        work = _attach_pending_work(mind)
+        first = MessageUser(uid="sample", adapter_key="webui", text_content="核对原件")
+        assert await conv_data.add_conversation_record_by_everything(first)
+        first._reply_input_ids = frozenset({first._conversation_row_id})
+
+        async def receive(body: str, choice: ReplyPreference | None, *, image: bool = False) -> None:
+            msg = MessageUser(uid=first.uid, adapter_key="webui", text_content=body, reply_reasoning=choice,
+                              images=[ImageContent(data=source, is_url=True)] if image else [])
+            assert await conv_data.add_conversation_record_by_everything(msg)
+            await work.add_task(msg)
+
+        async def recall(_mind: Any, *, conversation_list: list[dict], **kwargs: Any) -> list[dict]:
+            return conversation_list
+
+        calls: list[tuple[str, bool]] = []
+        invoke = mind.model_invoker.invoke
+        prepare = loop.prepare_round_context
+
+        async def rotate(*args: Any, **kwargs: Any) -> tuple[list[dict], bool]:
+            prepared = await prepare(*args, **kwargs)
+            if len(calls) == 1:
+                mind.models.llm = text
+            return prepared
+
+        async def capture(messages: list[dict], *args: Any, **kwargs: Any) -> Any:
+            model = execution_client(mind.models)
+            assert isinstance(model, LLMClient)
+            calls.append((model.config.name, has_image_inputs(messages)))
+            if len(calls) == 1:
+                if switch_at_dispatch:
+                    mind.models.llm = vision
+                await receive("跟随路由", None)
+            elif len(calls) == 2:
+                await receive("再看原图", select)
+            return await invoke(messages, *args, **kwargs)
+
+        await receive("补充原图", select, image=True)
+        if switch_at_dispatch:
+            monkeypatch.setattr(loop, "prepare_round_context", rotate)
+        monkeypatch.setattr("agent.mind.recall.coordinator.prepare_recollection", recall)
+        monkeypatch.setattr(mind.model_invoker, "invoke", capture)
+        token = current_fake_mind.set(mind)
+        try:
+            await reply_loop(mind, first)
+        finally:
+            current_fake_mind.reset(token)
+        assert calls == [("vision", True), ("text", False), ("vision", True)]
+        assert "补充原图" in str(mind.sent_messages[1]) and source in str(mind.sent_messages[1])
+        assert image_input_sources(mind.sent_messages[2]) == {source}
+        assert execution_client(mind.models) is text
 
     async def test_each_call_includes_messages_and_notifications_arriving_during_preparation(self, conv_data, monkeypatch) -> None:
         from copy import deepcopy

@@ -833,18 +833,6 @@ class LLMManager(BaseEntity):
             ]
         return stripped
 
-    @staticmethod
-    def _messages_contain_images(messages: List[Dict[str, Any]]) -> bool:
-        for message in messages:
-            content = message.get("content")
-            if isinstance(content, list) and any(
-                isinstance(part, dict)
-                and part.get("type") in {"image", "image_url", "input_image"}
-                for part in content
-            ):
-                return True
-        return False
-
     def safe_error(self, exc: Exception, client: LLMClient) -> str:
         """错误消息脱敏：替换所有供应商 key（错误体可能夹带非当前客户端的凭证），
         再走统一脱敏管线兜底（URL 内联凭证等）。"""

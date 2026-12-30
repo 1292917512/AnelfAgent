@@ -3,7 +3,7 @@
 Model Experience:
 - 模型看到什么：可用图片与文字证据继续参与决策，未投送的原图在原位置标明。
 - token 影响：坏图按需降级；所有候选超时后最多追加一次短提示，得到响应才重置。
-- 缓存影响：只规整模型拒绝的请求输入，保留完整执行记录和无关前缀。
+- 缓存影响：仅在发送副本中适配当前模型的图片能力和拒绝记录，保留原始执行链和无关前缀。
 """
 
 
@@ -17,6 +17,7 @@ from agent.llm import LLMCallAborted
 from agent.llm.image_recovery import (
     alternate_image_url_format,
     image_input_sources,
+    images_for_model,
     is_image_input_error,
     strip_image_inputs_for_recovery,
 )
@@ -126,9 +127,12 @@ async def _invoke_llm_round(
     mind = ctx.mind
     on_tool_call_ready = early_runner.submit if early_runner is not None else None
     from agent.skills.execution import observe_messages
-    observe_messages(llm_messages)
     client = execution_client(mind.models)
-    model_name = getattr(getattr(client, "config", None), "name", "")
+    config = getattr(client, "config", None)
+    if ctx.mode is ThinkMode.REPLY:
+        llm_messages = images_for_model(llm_messages, config)
+    observe_messages(llm_messages)
+    model_name = getattr(config, "name", "")
     rejected = ctx.rejected_image_inputs.get(model_name)
     request = strip_image_inputs_for_recovery(llm_messages, rejected) if rejected else llm_messages
 

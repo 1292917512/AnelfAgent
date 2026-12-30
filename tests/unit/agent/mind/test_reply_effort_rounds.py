@@ -9,6 +9,7 @@ from helpers.think_loop_fakes import FakeMind, end_reply_result, run_think_loop,
 from agent.llm import LLMClient, LLMClientConfig
 from agent.llm.reply_reasoning import ReplyPreference
 from agent.messages import MessageUser, build_entity_scope
+from agent.mind.pending_inputs import PendingInput
 from agent.mind.prefrontal_cortex import PendingSignal, PrefrontalCortex
 from agent.mind.reply_reasoning import ReplyReasoning
 from core.conversation_scope import bind_scope, reset_scope
@@ -105,6 +106,7 @@ def test_live_model_and_session_changes_are_isolated_and_do_not_mutate_options()
     backup = _client(name="backup")
     pfc = PrefrontalCortex(SimpleNamespace())
     pending = PendingSignal()
+    pending.record(PendingInput(1, "queued", "webui", row_id=1, addressed=True))
     pfc._pending_signals[SCOPE] = pending
     manager = ReplyReasoning(pfc)
     base = {"temperature": .5}
@@ -137,6 +139,29 @@ def test_live_model_and_session_changes_are_isolated_and_do_not_mutate_options()
     assert base == {"temperature": .5}
 
 
+def test_partial_input_keeps_its_own_patched_preference_and_ignores_replay() -> None:
+    pfc = PrefrontalCortex(SimpleNamespace())
+    manager = ReplyReasoning(pfc)
+    pending = PendingSignal()
+    pfc._pending_signals[SCOPE] = pending
+    pinned = ReplyPreference(model_id="demo", use_model=True, effort="off")
+    other = ReplyPreference(model_id="backup", use_model=True, effort="low")
+    pending.record(PendingInput(1, "first", "webui", row_id=1, addressed=True, reply_reasoning=pinned))
+    pending.record(PendingInput(2, "second", "webui", row_id=2, addressed=True, reply_reasoning=other))
+    pending.record(PendingInput(3, "recovered", "webui", row_id=3, addressed=True, recovered=True))
+    pending.record(PendingInput(4, "notice", "webui", row_id=4, kind="event"))
+    manager.update(SCOPE, "demo", "high")
+    assert pending.reply_reasoning == other
+    first = pending.reply_input(frozenset({1, 3, 4}))
+    assert first and first.reply_reasoning == pinned.model_copy(update={"effort": "high"})
+    assert pending.reply_input(frozenset({3, 4})) is None
+    rest = pending.remaining(frozenset({1, 3}), None)
+    assert rest and rest.reply_reasoning == other
+    manager.update(SCOPE, "backup", "high")
+    rest = pending.remaining(frozenset({1, 3, 4}), None)
+    assert rest and rest.reply_reasoning == other.model_copy(update={"effort": "high"})
+
+
 @pytest.mark.parametrize("choice", [None, "auto", "model", "off"])
 def test_disabled_jev_cannot_override_config_or_explicit_selection(choice):
     client = _client(reply_reasoning_auto=False)
@@ -156,7 +181,7 @@ def test_local_automatic_effort_can_run_without_changing_model_defaults_or_pendi
     manager = ReplyReasoning(pfc)
     pref = ReplyPreference(model_id="demo", effort="session_auto", use_model=True)
     pending = PendingSignal()
-    pending.reply_reasoning = pref
+    pending.record(PendingInput(1, "queued", "webui", row_id=1, addressed=True, reply_reasoning=pref))
     pfc._pending_signals[SCOPE] = pending
     with manager.turn(SCOPE, client, pref) as plan:
         assert plan is not None

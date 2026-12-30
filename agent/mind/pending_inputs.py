@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from agent.llm.reply_reasoning import ReplyPreference
+from agent.llm.reply_reasoning import ReplyPreference, ReplyPreferencePatch
 from agent.session_memory import session_preview
 
 if TYPE_CHECKING:
@@ -60,10 +60,50 @@ class PendingSignal:
     first_unread_ts_ns: int = 0
     first_direct_queued_ns: int = 0
     latest_addressed: PendingInput | None = field(default=None, repr=False)
-    last_chat_ts_ns: int = 0
-    reply_reasoning: ReplyPreference | None = None
-    recall_policy: RecallPolicy | None = None
+    latest_chat: PendingInput | None = field(default=None, repr=False)
     inputs: dict[int, PendingInput] = field(default_factory=dict, repr=False)
+
+    @property
+    def reply_reasoning(self) -> ReplyPreference | None:
+        item = self.reply_input()
+        return item.reply_reasoning if item else None
+
+    @property
+    def recall_policy(self) -> RecallPolicy | None:
+        return self.latest_chat.recall_policy if self.latest_chat else None
+
+    def reply_input(self, row_ids: frozenset[int] | None = None) -> PendingInput | None:
+        """只采用本次读到的定向来信。无偏好表示跟随路由，恢复记录没有会话选择权。"""
+        latest = self.latest_addressed
+        if latest is None or (not latest.recovered and (row_ids is None or latest.row_id in row_ids)):
+            return latest
+        return max(
+            (item for item in self.inputs.values()
+             if item.addressed and not item.recovered and (row_ids is None or item.row_id in row_ids)),
+            key=lambda item: (item.ts, item.row_id), default=None,
+        )
+
+    def reply_choices(self) -> tuple[tuple[int, ReplyPreference | None], ...]:
+        """批量出队时只传递认领所需的偏好，撤回最新消息后可恢复上一条的选择。"""
+        if len(self.inputs) < 2 or not any(item.reply_reasoning for item in self.inputs.values()):
+            return ()
+        return tuple(
+            (row, self.inputs[row].reply_reasoning) for row in self.addressed_ids()
+            if not self.inputs[row].recovered
+        )
+
+    def patch_reply(self, model_id: str, change: ReplyPreferencePatch) -> None:
+        """把会话档位更新到原输入，部分领取后重新聚合也能保留选择。"""
+        for key, item in self.inputs.items():
+            current = item.reply_reasoning
+            if not item.addressed or item.recovered or (current and current.model_id != model_id):
+                continue
+            updated = replace(item, reply_reasoning=change.apply(model_id, current))
+            self.inputs[key] = updated
+            if self.latest_chat is item:
+                self.latest_chat = updated
+            if self.latest_addressed is item:
+                self.latest_addressed = updated
 
     @property
     def row_ids(self) -> frozenset[int]:
@@ -112,14 +152,13 @@ class PendingSignal:
         if item.kind != "system":
             self.first_unread_ts_ns = min(self.first_unread_ts_ns or item.ts, item.ts)
         if item.addressed:
-            if item.ts >= self.last_addressed_ts_ns:
+            latest = self.latest_addressed
+            if latest is None or (item.ts, item.row_id) >= (latest.ts, latest.row_id):
                 self.latest_addressed = item
             queued = item.queued_ns or item.received_ns or item.ts
             self.first_direct_queued_ns = min(self.first_direct_queued_ns or queued, queued)
-        if not item.kind and item.ts >= self.last_chat_ts_ns:
-            self.last_chat_ts_ns = item.ts
-            self.reply_reasoning = item.reply_reasoning
-            self.recall_policy = item.recall_policy
+        if not item.kind and (self.latest_chat is None or item.ts >= self.latest_chat.ts):
+            self.latest_chat = item
         if item.ts >= self.created_ts_ns:
             self.created_ts_ns = item.ts
             self.preview = item.preview

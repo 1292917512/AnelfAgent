@@ -1,6 +1,6 @@
-"""对话思考等级的生命周期与逐轮选择。
+"""主对话的会话模型与回复档位。
 
-模型看到：每轮只覆盖已确认的思考参数，任务与反思不读取会话偏好。
+模型看到：每轮采用已并入来信的选择和本模型适用的档位，任务与反思不读取会话偏好。
 Token 影响：只在回复准备阶段请求一次难度判断，后续轮次只读内存。
 缓存影响：偏好按会话和当前回复隔离，不进入历史、工具或提示词。
 """
@@ -18,7 +18,7 @@ from agent.llm.model_router import Requirements
 from agent.llm.providers.speed import SpeedChoice
 from agent.llm.reasoning import CANONICAL_EFFORTS
 from agent.llm.reply_reasoning import ReplyPreference, ReplyPreferencePatch
-from agent.mind.model_route import execution_client, reply_selection, runtime_router, task_model
+from agent.mind.model_route import execution_client, reply_pin, reply_selection, runtime_router, task_model
 from core.log import log
 
 if TYPE_CHECKING:
@@ -44,9 +44,21 @@ def _suggested_level(suggestion: str, levels: tuple[str, ...], default: str) -> 
 
 @dataclass(slots=True)
 class _Reply:
-    model_id: str
-    preference: ReplyPreference | None
-    plan: ReplyEffortPlan | None
+    model_id: str = ""
+    preference: ReplyPreference | None = None
+    plan: ReplyEffortPlan | None = None
+
+    def bind(self, client: LLMClient, preference: ReplyPreference | None, *, preparing: bool = False) -> None:
+        """选择跟随实际客户端，首轮判断不能沿用到另一模型。"""
+        cfg = client.config
+        if cfg.name != self.model_id:
+            self.plan = None
+        self.model_id = cfg.name
+        self.preference = preference if preference and preference.model_id == cfg.name else None
+        if preparing:
+            effort = self.preference.effort if self.preference else "inherit"
+            automatic = cfg.reply_reasoning_auto if effort in ("auto", "inherit") else effort == "session_auto"
+            self.plan = ReplyEffortPlan() if automatic and len(client.reply_efforts.levels) >= 2 else None
 
     def speed(self, client: LLMClient) -> str | None:
         current = self.preference
@@ -91,19 +103,42 @@ class ReplyReasoning:
         if not isinstance(client, LLMClient):
             yield None
             return
-        cfg = client.config
-        if preference is not None and preference.model_id != cfg.name:
-            preference = None
-        automatic = (cfg.reply_reasoning_auto if preference is None or preference.effort in ("auto", "inherit")
-                     else preference.effort == "session_auto")
-        plan = ReplyEffortPlan() if automatic and len(client.reply_efforts.levels) >= 2 else None
-        reply = _Reply(cfg.name, preference, plan)
+        reply = _Reply()
+        reply.bind(client, preference, preparing=True)
         self._active[scope] = reply
         try:
-            yield plan
+            yield reply.plan
         finally:
             if self._active.get(scope) is reply:
                 del self._active[scope]
+
+    def accept_inputs(
+        self, scope: str, runtime: ModelRuntime, row_ids: frozenset[int], *, preparing: bool = False,
+    ) -> ReplyEffortPlan | None:
+        """在装配本批媒体前同步实际接收的会话选择，不改变在途请求和其他会话。"""
+        reply = self._active.get(scope)
+        if reply is None:
+            return None
+        pending = self._pfc.get_pending_signal(scope) if row_ids else None
+        item = pending.reply_input(row_ids) if pending else None
+        if item:
+            return self.select_input(scope, runtime, item.reply_reasoning, preparing=preparing)
+        return reply.plan
+
+    def select_input(
+        self, scope: str, runtime: ModelRuntime, preference: ReplyPreference | None, *, preparing: bool,
+    ) -> ReplyEffortPlan | None:
+        """一条有效来信同时决定模型和档位。缺省选择恢复跟随路由。"""
+        reply = self._active.get(scope)
+        if reply is None:
+            return None
+        selected = reply_selection(scope)
+        if selected:
+            selected.model_id = reply_pin(preference)
+            client = execution_client(runtime, purpose="reply", warn=True)
+            if isinstance(client, LLMClient):
+                reply.bind(client, preference, preparing=preparing)
+        return reply.plan
 
     def update(self, scope: str, model_id: str, effort: str | None) -> None:
         self.patch(scope, model_id, ReplyPreferencePatch(effort=effort))
@@ -115,8 +150,8 @@ class ReplyReasoning:
         if reply is not None and reply.model_id == model_id:
             reply.preference = change.apply(model_id, reply.preference) if reply.preference else initial
         pending = self._pfc.get_pending_signal(scope)
-        if pending is not None and (pending.reply_reasoning is None or pending.reply_reasoning.model_id == model_id):
-            pending.reply_reasoning = change.apply(model_id, pending.reply_reasoning) if pending.reply_reasoning else initial
+        if pending is not None:
+            pending.patch_reply(model_id, change)
 
     def control(
         self, scope: str, runtime: ModelRuntime, model_id: str = "", effort: str = "", speed: str = "",
@@ -159,10 +194,8 @@ class ReplyReasoning:
                 "speed": (None if speed == "inherit" else speed) if speed else (reply.speed(client) if previous else None),
                 "speed_scope": client.speed_scope,
             })
-            if cfg.name != reply.model_id:
-                reply.plan = None
             selected.model_id = pin
-            reply.model_id, reply.preference = cfg.name, preference
+            reply.bind(client, preference)
             previous = preference
         return {
             "model_id": cfg.name, "pinned": bool(pin), "provider_id": cfg.provider_id, **choices,

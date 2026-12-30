@@ -29,7 +29,7 @@ def _ctx(consumed: list) -> SimpleNamespace:
     return SimpleNamespace(
         mode=ThinkMode.REPLY,
         anything=SimpleNamespace(entity_scope="user_web:u1"),
-        mind=SimpleNamespace(pfc=pfc, reply_reasoning=ReplyReasoning(pfc)),
+        mind=SimpleNamespace(pfc=pfc, models=SimpleNamespace(), reply_reasoning=ReplyReasoning(pfc)),
         base_messages=[],
         active_tools=[],
         tool_chain=[],

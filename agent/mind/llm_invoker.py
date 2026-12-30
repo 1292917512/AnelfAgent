@@ -17,6 +17,7 @@ from agent.context import audit as context_audit
 from agent.context.compressor import ContextCompressor
 from agent.context.message_schema import normalize_for_send
 from agent.llm import ChatResult, LLMCallAborted
+from agent.llm.image_recovery import has_image_inputs
 from agent.llm.llm_client import LLMClient
 from agent.llm.model_router import Requirements
 from agent.llm.providers import ProviderError
@@ -518,7 +519,7 @@ class ModelInvoker:
         if router and runtime.llm_manager is not None:
             if request_observer and request_observer.route_trace:
                 request_observer.route_trace.attempt(client, router.policy)
-            needs = Requirements(tools=bool(tools), vision=runtime.llm_manager._messages_contain_images(messages))
+            needs = Requirements(tools=bool(tools), vision=has_image_inputs(messages))
             router.require(client, needs, request.route_key, fallback=False)
         stream_iter = client.chat_stream(
             messages, options=request.options, tools=tools, tool_choice=tool_choice, **observation,

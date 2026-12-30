@@ -14,6 +14,7 @@ from agent.llm.providers.speed import SpeedChoice, capabilities
 from agent.llm.reply_reasoning import ReplyPreference, ReplyPreferencePatch
 from agent.llm.request_observation import RequestObservation
 from agent.llm.stream_aggregate import aggregate_with_idle_timeout
+from agent.mind.pending_inputs import PendingInput, PendingSignal
 from agent.mind.reply_reasoning import ReplyReasoning
 from core.stream_events import public_model_route
 
@@ -65,7 +66,8 @@ def test_active_speed_cannot_follow_a_changed_connection_or_profile():
     client = LLMClient(LLMClientConfig(name="m", model="gpt-6.2-sol", base_url=OFFICIAL))
     scope = client.reply_capabilities()["speed_scope"]
     pref = ReplyPreference(model_id="m", effort="inherit", speed="ultrafast", speed_scope=scope)
-    pending = SimpleNamespace(reply_reasoning=pref)
+    pending = PendingSignal()
+    pending.record(PendingInput(1, "queued", "webui", row_id=1, addressed=True, reply_reasoning=pref))
     preferences = ReplyReasoning(SimpleNamespace(get_pending_signal=lambda scope: pending))
     with preferences.turn("one", client, pref):
         client.update_config(timeout=300, speed_fallback=True)
@@ -89,7 +91,8 @@ def test_speed_and_effort_patch_independently_even_during_a_turn():
         thinking={"param": "reasoning_effort", "map": {"high": "high"}},
     ))
     pref = ReplyPreference(model_id="m", use_model=True, effort="high", speed="standard")
-    pending = SimpleNamespace(reply_reasoning=pref)
+    pending = PendingSignal()
+    pending.record(PendingInput(1, "queued", "webui", row_id=1, addressed=True, reply_reasoning=pref))
     preferences = ReplyReasoning(SimpleNamespace(get_pending_signal=lambda scope: pending))
     with preferences.turn("one", client, pref):
         assert not preferences.options("one", client, 1, None).get("_reply_speed")

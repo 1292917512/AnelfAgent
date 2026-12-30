@@ -101,10 +101,15 @@ def execution_client(
     return client
 
 
+def reply_pin(preference: ReplyPreference | None) -> str:
+    """只有显式选择才能固定模型。思考档位和速度的归属模型不参与路由。"""
+    return preference.model_id if preference and preference.use_model else ""
+
+
 @contextmanager
 def reply_model(runtime: ModelRuntime, scope: str, preference: ReplyPreference | None) -> Iterator[ChatModel]:
-    """旧版偏好只选思考等级。显式选择只在当前回复的作用域有效。"""
-    model_id = preference.model_id if preference and preference.use_model else ""
+    """显式选择只在当前回复的作用域有效。"""
+    model_id = reply_pin(preference)
     with task_model(scope, {"_model_id": model_id}, purpose="reply"):
         yield execution_client(runtime, model_id, purpose="reply", warn=True)
 

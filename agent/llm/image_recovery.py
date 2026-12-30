@@ -1,17 +1,20 @@
-"""视觉输入载荷失败时的有限、可审计恢复。
+"""视觉输入的能力适配与传输失败恢复。
 
 Model Experience:
 - 模型看到什么：发送副本标出未送达的图片，保留其余图片、文字和工具回执。
-- token 影响：多图解析失败且能定位损坏内容时，增加一次保留其余图片的尝试；
-  格式重试和文字回退各至多一次。正常发送无增量。
-- 缓存影响：仅在出错后规整请求副本，原始执行记录、工具目录与无关前缀保持完整。
+- token 影响：不兼容的历史图片转为短提示，不额外请求模型。多图解析失败且能定位损坏内容时，
+  增加一次保留其余图片的尝试。格式重试和文字回退各至多一次。
+- 缓存影响：只规整本次请求副本，原始执行记录、工具目录与无关前缀保持完整。
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence, Set
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence, Set
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from agent.llm.config import LLMClientConfig
 
 _IMAGE_BLOCK_TYPES = frozenset({"image", "image_url", "input_image"})
 _IMAGE_ERROR_PATTERNS = (
@@ -67,37 +70,49 @@ def is_image_input_error(
     return "image" in message and ("parse" in message or "format" in message)
 
 
+def _map_images(
+    messages: Sequence[Mapping[str, Any]],
+    replace: Callable[[Mapping[str, Any]], dict[str, Any] | None],
+) -> tuple[list[dict[str, Any]], int]:
+    """仅复制改动的图片所在消息。未改动的工具回执依赖原对象进行预算裁剪和送达确认。"""
+    result: list[dict[str, Any]] = []
+    changed = 0
+    for message in messages:
+        content = message.get("content")
+        parts: list[Any] | None = None
+        if isinstance(content, list):
+            for index, part in enumerate(content):
+                if not isinstance(part, Mapping) or part.get("type") not in _IMAGE_BLOCK_TYPES:
+                    continue
+                replacement = replace(part)
+                if replacement is not None:
+                    if parts is None:
+                        parts = content.copy()
+                    parts[index] = replacement
+                    changed += 1
+        if parts is not None:
+            result.append({**message, "content": parts})
+        else:
+            result.append(message if isinstance(message, dict) else dict(message))
+    return result, changed
+
+
+def _alternate_url(part: Mapping[str, Any]) -> dict[str, Any] | None:
+    if part.get("type") != "image_url":
+        return None
+    value = part.get("image_url")
+    if isinstance(value, Mapping) and isinstance(value.get("url"), str):
+        return {**part, "image_url": value["url"]}
+    if isinstance(value, str) and value:
+        return {**part, "image_url": {"url": value}}
+    return None
+
+
 def alternate_image_url_format(
         messages: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]] | None:
-    """复制消息并在嵌套/扁平 ``image_url`` 之间切换，无法切换则返回 None。"""
-    result: list[dict[str, Any]] = []
-    changed = False
-    for message in messages:
-        content = message.get("content")
-        if not isinstance(content, list):
-            result.append(dict(message))
-            continue
-        parts: list[Any] = []
-        message_changed = False
-        for part in content:
-            if not isinstance(part, Mapping) or part.get("type") != "image_url":
-                parts.append(part)
-                continue
-            value = part.get("image_url")
-            if isinstance(value, Mapping) and isinstance(value.get("url"), str):
-                parts.append({**part, "image_url": value["url"]})
-                message_changed = True
-            elif isinstance(value, str) and value:
-                parts.append({**part, "image_url": {"url": value}})
-                message_changed = True
-            else:
-                parts.append(part)
-        if message_changed:
-            result.append({**message, "content": parts})
-            changed = True
-        else:
-            result.append(dict(message))
+    """在嵌套和扁平图片 URL 之间切换，无法切换时返回 None。"""
+    result, changed = _map_images(messages, _alternate_url)
     return result if changed else None
 
 
@@ -129,36 +144,42 @@ def image_input_sources(messages: Sequence[Mapping[str, Any]]) -> set[str]:
     return sources
 
 
+def images_for_model(
+    messages: list[dict[str, Any]], config: LLMClientConfig | None,
+) -> list[dict[str, Any]]:
+    """按当前对话模型的能力装配历史图片，保留执行链以便切回。"""
+    if config is None or not has_image_inputs(messages):
+        return messages
+    inline = config.supports_vision and config.supports_base64_vision
+    remote = config.supports_vision and config.supports_url_vision
+    flat = config.supports_vision and config.use_flat_image_url
+
+    def adapt(part: Mapping[str, Any]) -> dict[str, Any] | None:
+        # 只读 URL，不为类型判断拼接整幅 base64 图片。
+        value = part.get("image_url") or part.get("source")
+        url = value.get("url") if isinstance(value, Mapping) else value
+        is_remote = isinstance(url, str) and url[:8].lower().startswith(("http://", "https://"))
+        if not (remote if is_remote else inline):
+            return {"type": "text", "text": "原图未发送，当前对话模型不支持此图片格式。"}
+        if flat != isinstance(part.get("image_url"), str):
+            return _alternate_url(part)
+        return None
+
+    result, changed = _map_images(messages, adapt)
+    return result if changed else messages
+
+
 def strip_image_inputs_for_recovery(
         messages: Sequence[Mapping[str, Any]],
         rejected: Set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """以原位置的占位符替换指定图片，保留其他输入及一条恢复说明。
+    """端点拒绝图片时，只替换被拒绝的图片并附一条恢复说明。"""
+    def omit(part: Mapping[str, Any]) -> dict[str, Any] | None:
+        if rejected is None or image_block_source(part) in rejected:
+            return {"type": "text", "text": _IMAGE_PLACEHOLDER}
+        return None
 
-    这是发送副本的降级，不修改调用方持有的完整消息链，因此不会抹掉原图、
-    工具回执或续跑所需的审计事实。
-    """
-    result: list[dict[str, Any]] = []
-    removed = 0
-    for message in messages:
-        content = message.get("content")
-        if not isinstance(content, list):
-            result.append(dict(message))
-            continue
-        kept: list[Any] = []
-        removed_here = 0
-        for part in content:
-            source = image_block_source(part)
-            if source is not None and (rejected is None or source in rejected):
-                removed_here += 1
-                kept.append({"type": "text", "text": _IMAGE_PLACEHOLDER})
-            else:
-                kept.append(part)
-        if not removed_here:
-            result.append(dict(message))
-            continue
-        removed += removed_here
-        result.append({**message, "content": kept})
+    result, removed = _map_images(messages, omit)
 
     if removed:
         result.append({

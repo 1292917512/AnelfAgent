@@ -24,6 +24,7 @@ from agent.judgment.types import (
 )
 from agent.llm.config import ModelType
 from agent.llm.image_adapters import ImageResults
+from agent.llm.image_recovery import has_image_inputs
 from agent.llm.llm_client import LLMClient, LLMNotConfiguredError
 from agent.llm.llm_manager import LLMManager, get_llm_manager
 from agent.llm.model_execution import (
@@ -80,7 +81,7 @@ class ModelAPI:
         if kind not in (ModelType.CHAT, ModelType.VISION):
             raise ValueError("chat 仅支持 chat 或 vision 类型")
         manager = self.manager
-        needs_vision = manager._messages_contain_images(messages)
+        needs_vision = has_image_inputs(messages)
         candidates = select_candidates(
             manager, kind, model_id=model_id,
             accepts=lambda client: (not tools or client.config.supports_tools)

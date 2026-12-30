@@ -84,6 +84,18 @@ def _consume_pending_for_scope(
     mind.pfc.consume_scope_task(scope, through_ts=through_ts, row_ids=row_ids)
 
 
+async def claim_reply_inputs(
+    mind: Mind, anything: Everything, row_ids: frozenset[int], turn_id: str,
+) -> frozenset[int]:
+    """首批、快照补入和轮中插话共用原子认领，只把未撤回的行交给当前回复结算。"""
+    if not row_ids or not turn_id or anything.adapter_key != "webui":
+        return frozenset()
+    sessions = mind.conversation_data.router.sqlite.sessions
+    cancelled = await sessions.claim(anything.entity_scope, row_ids, turn_id)
+    anything._reply_input_ids = (anything._reply_input_ids | row_ids) - cancelled
+    return cancelled
+
+
 async def _fetch_new_messages(
         mind: "Mind",
         anything: "Everything",
@@ -101,11 +113,8 @@ async def _fetch_new_messages(
         return []
 
     from core.activity import current_activity_id
-    turn_id = current_activity_id.get()
     incoming = frozenset(m["id"] for m in rows if m["role"] == "user")
-    if incoming and turn_id and anything.adapter_key == "webui":
-        cancelled = await mind.conversation_data.router.sqlite.sessions.claim(anything.entity_scope, incoming, turn_id)
-        anything._reply_input_ids |= incoming - cancelled
+    if cancelled := await claim_reply_inputs(mind, anything, incoming, current_activity_id.get()):
         rows = [m for m in rows if m["id"] not in cancelled]
     return rows
 
@@ -142,6 +151,7 @@ async def _merge_new_messages(ctx: ExecutionContext, state: RoundState) -> bool:
         from agent.memory.access import observe_inputs
 
         await observe_inputs(ctx.current_scope, incoming)
+        mind.reply_reasoning.accept_inputs(ctx.current_scope, mind.models, incoming)
     receipts = {message["content"] for message in ctx.tool_chain
                 if message.get("_source", {}).get("origin") == "reply_delivery"
                 and isinstance(message.get("content"), str)}

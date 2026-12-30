@@ -90,6 +90,8 @@ class Everything(Nothing):
     revision: MessageRevision | None = None
     _conversation_row_id: int = PrivateAttr(default=0)
     _reply_input_ids: frozenset[int] = PrivateAttr(default=frozenset())
+    # 仅在队列出队到原子认领之间保留，按新到旧排列。None 表示该条主动跟随路由。
+    _reply_choices: tuple[tuple[int, ReplyPreference | None], ...] = PrivateAttr(default=())
     _reply_recovered: bool = PrivateAttr(default=False)
     _received_ns: int = PrivateAttr(default=0)
     _queued_ns: int = PrivateAttr(default=0)
