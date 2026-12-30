@@ -1962,6 +1962,10 @@ class MemoryStore(BaseEntity):
     async def list_files(self) -> list[Dict[str, Any]]:
         return await self._files.list_files()
 
+    async def merge_fts_segments(self) -> None:
+        """在批量同步的边界维护记忆和文件全文索引，检索路径不触发写入。"""
+        await self._conn.merge_fts_segments()
+
     async def list_chunk_counts(self) -> Dict[str, int]:
         """返回每个已索引文件的 chunk 数量（path → count）。"""
         return await self._files.list_chunk_counts()

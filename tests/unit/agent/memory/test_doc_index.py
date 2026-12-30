@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import threading
 import time
+from collections.abc import Awaitable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -175,6 +178,41 @@ async def test_file_rechunk_recovers_without_invalidating_note_references(memory
         assert not await store.search_chunks_fts("jadecoil")
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_fts_maintenance_is_bounded_and_separate_from_source_commits(
+    store: MemoryStore, memory_dir: Path, uploads: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool,
+) -> None:
+    db = await store._get_db()
+    execute = db.execute
+    pages: list[int] = []
+
+    async def interrupt(sql: str, params: tuple[int, ...]) -> None:
+        await execute(sql, params)
+        pages.append(params[0])
+        if len(pages) == 1:
+            raise asyncio.CancelledError() if cancel else sqlite3.OperationalError("merge unavailable")
+
+    def checked(sql: str, *args: Any, **kwargs: Any) -> Awaitable[object]:
+        if "VALUES('merge'" in sql:
+            return interrupt(sql, *args, **kwargs)
+        return execute(sql, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "execute", checked)
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await sync_files(store, Embedder(), memory_dir, uploads_dir=uploads)
+        else:
+            stats = await sync_files(store, Embedder(), memory_dir, uploads_dir=uploads)
+            assert stats["synced"] == 2 and stats["failed"] == 0
+    assert not db.in_transaction
+    assert len(pages) == (1 if cancel else 2) and min(pages) > 0
+    before = await store.search_chunks_fts("上传文档")
+    stats = await sync_files(store, Embedder(), memory_dir, uploads_dir=uploads)
+    assert stats["unchanged"] == 2
+    assert before and await store.search_chunks_fts("上传文档") == before
 
 
 class TestSyncFilesWithDocs:

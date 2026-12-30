@@ -321,4 +321,6 @@ async def sync_files(
             from .embedding import wake_embedding_worker
             wake_embedding_worker()
 
+    # 已有库和上次未完成的归并也可随周期同步继续，无需再次修改原件。
+    await store.merge_fts_segments()
     return stats

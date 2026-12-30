@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Optional, Sequence
@@ -24,6 +25,9 @@ from .reference_index import init_reference_index
 
 # 连接健康检查节流间隔（秒）：避免每次 get_db 都执行 SELECT 1
 _HEALTH_CHECK_INTERVAL = 30.0
+
+# FTS5 的正向 merge 按输出页近似计量，只推进达到合并条件的索引段。
+_FTS_MERGE_PAGES = 16
 
 
 async def fetch_count(db: aiosqlite.Connection, sql: str, params: Sequence[Any] = ()) -> int:
@@ -776,6 +780,18 @@ class MemoryConnectionManager:
     # ------------------------------------------------------------------
     # FTS 索引（分词后文本，写路径手动同步；分词器版本变更全量重建）
     # ------------------------------------------------------------------
+
+    async def merge_fts_segments(self) -> None:
+        """每个可用索引最多推进一次增量合并。维护事务与原件发布独立，取消时按常规回滚。"""
+        db = await self.get_db()
+        for table, enabled in (("memories_fts", self.fts_available), ("chunks_fts", self.chunks_fts_available)):
+            if not enabled:
+                continue
+            try:
+                async with self.tx(db):
+                    await db.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', ?)", (_FTS_MERGE_PAGES,))
+            except sqlite3.Error as exc:
+                log(f"{table} 增量合并留待下次同步：{type(exc).__name__}", "WARNING", tag="记忆")
 
     async def _migrate_fts_indexes(self, db: aiosqlite.Connection) -> None:
         """FTS 索引迁移：清理旧触发器/旧表，版本不一致时全量重建分词索引。"""
