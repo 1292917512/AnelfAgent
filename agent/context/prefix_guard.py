@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.context.message_schema import INTERNAL_MESSAGE_KEYS
@@ -63,6 +64,15 @@ def message_fingerprint(msg: dict) -> str:
     return PromptCacheManager.compute_hash(str(msg.get("role", "")), type(content).__name__, data, fields)
 
 
+@dataclass(slots=True)
+class Prewarm:
+    """一次投机调用的进度，仅用于同会话的下一次真实首轮对照。"""
+
+    model: str
+    ready_at: float = 0.0
+    superseded: bool = False
+
+
 class PrefixGuard:
     """前缀稳定性守卫（单例）：维护 per-scope 哈希链并检测断裂。
 
@@ -79,6 +89,7 @@ class PrefixGuard:
         # 避免主对话与辅助调用交替时跨族误报断裂
         self._chains: OrderedDict[Tuple[str, str], List[Tuple[str, str]]] = OrderedDict()
         self._requests: OrderedDict[tuple[str, str], RequestPrefix] = OrderedDict()
+        self._prewarms: dict[str, Prewarm] = {}
         # scope → (合法断裂原因, 窗口截止时刻)：折叠与压缩是已知的前缀重写，
         # 登记后下次校验重建基线（不误报断裂），并把原因带给快照记录——
         # 缓存命中率列表借此与"平台波动"（前缀稳定但命中低）准确区分
@@ -172,6 +183,22 @@ class PrefixGuard:
             self._requests.move_to_end(key)
         return baseline
 
+    def begin_prewarm(self, scope: str, model: str) -> Prewarm:
+        """折叠、压缩或真实首轮已接手时，之前的预热不能覆盖新观察。"""
+        self.take_prewarm(scope)
+        if len(self._prewarms) >= self._MAX_SCOPES:
+            self.take_prewarm(next(iter(self._prewarms)))
+        record = self._prewarms[scope] = Prewarm(model)
+        return record
+
+    def take_prewarm(self, scope: str) -> Prewarm | None:
+        record = self._prewarms.pop(scope, None)
+        if record is not None:
+            record.superseded = True
+            if record.ready_at:
+                return record
+        return None
+
     def reset(self, scope: Optional[str] = None) -> None:
         """清空基线（scope=None 清全部，否则清该 scope 下所有用途的基线）。
         压缩/折叠/人设切换后可主动重置，避免把已知的整体重写误报为断裂。"""
@@ -179,7 +206,11 @@ class PrefixGuard:
             self._chains.clear()
             self._requests.clear()
             self._legal_breaks.clear()
+            for record in self._prewarms.values():
+                record.superseded = True
+            self._prewarms.clear()
         else:
+            self.take_prewarm(scope)
             for key in [k for k in self._requests if k[0] == scope]:
                 self._requests.pop(key)
             for key in [k for k in self._chains if k[0] == scope]:

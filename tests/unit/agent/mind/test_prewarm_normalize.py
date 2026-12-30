@@ -13,12 +13,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from agent.config import MindConfig
+from agent.context.cache_stats import cache_usage_tracker
+from agent.context.prefix_guard import prefix_guard
 from agent.context.prewarm import prewarm_scope_cache
+from agent.llm.prompt_cache import session_cache_key
+from agent.llm.scope_usage import current_usage_scope
+from agent.llm.types import ChatStreamDelta, UsageInfo
+from agent.messages import build_entity_scope
 from agent.mind.mind import Mind
-
-
-class _FakeStreamDelta:
-    pass
 
 
 def _fake_llm_client(sent: List[dict]) -> MagicMock:
@@ -31,9 +33,11 @@ def _fake_llm_client(sent: List[dict]) -> MagicMock:
     client.config.api_type = "anthropic"
     client.config.model = "claude-test"
 
-    async def _stream(messages, *, options=None, tools=None, tool_choice=None):
+    async def _stream(messages, *, options=None, tools=None, tool_choice=None, request_observer=None):
+        assert request_observer.cache_key == session_cache_key(current_usage_scope())
+        assert options == {"max_tokens": 1}
         sent.extend(messages)
-        yield _FakeStreamDelta()
+        yield ChatStreamDelta(usage=UsageInfo(prompt_tokens=1200, completion_tokens=1))
 
     client.chat_stream = _stream
     return client
@@ -61,7 +65,11 @@ async def test_prewarm_strips_layer_tags(monkeypatch, kind, scope_id, topic) -> 
     mind.conversation_data.get_conversation_record_by_everything = AsyncMock(return_value=[])
 
     # build_llm_context 返回带 _layer 标签的消息（真实管线行为）
+    expected = build_entity_scope(kind, "", scope_id)
+    caller_scope = current_usage_scope()
+
     async def _build_context(**kwargs):
+        assert current_usage_scope() == expected
         assert kwargs["anything"].session_id == topic
         assert kwargs["anything"].scope_id == scope_id
         return [
@@ -81,6 +89,11 @@ async def test_prewarm_strips_layer_tags(monkeypatch, kind, scope_id, topic) -> 
         get_tools=mind.tool_assembly.get_active_tool_schemas, timeout=mind.config.llm_timeout * 20,
     )
 
+    assert current_usage_scope() == caller_scope
+    assert mind.conversation_data.get_conversation_record_by_everything.await_args.kwargs == {"schedule_fold": False}
+    assert cache_usage_tracker.last(kind="prewarm")["total_input_tokens"] == 1200
+    assert prefix_guard.take_prewarm(expected).ready_at > 0
+    assert prefix_guard.take_prewarm(expected) is None
     assert sent, "chat_stream 应被调用"
     for msg in sent:
         assert "_layer" not in msg, f"_layer 标签不应泄露给供应商: {msg}"

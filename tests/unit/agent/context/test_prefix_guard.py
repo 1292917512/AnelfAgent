@@ -177,6 +177,20 @@ class TestPrefixGuardDrift:
         assert drift.get("reason") == "guarded_chain_shrunk"
 
 
+def test_prewarm_tracks_only_the_next_turn_in_the_same_generation():
+    guard = PrefixGuard()
+    first = guard.begin_prewarm("a", "model")
+    other = guard.begin_prewarm("b", "model")
+    guard.note_legal_break("a", "fold")
+    first.ready_at = 10
+    assert first.superseded and guard.take_prewarm("a") is None
+    other.ready_at = 11
+    assert guard.take_prewarm("b") is other
+    assert guard.take_prewarm("b") is None
+    building = guard.begin_prewarm("a", "model")
+    assert guard.take_prewarm("a") is None and building.superseded
+
+
 class TestPrefixGuardIsolation:
     def test_scope_isolation(self) -> None:
         g = PrefixGuard()

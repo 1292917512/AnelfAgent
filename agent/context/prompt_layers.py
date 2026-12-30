@@ -294,7 +294,7 @@ _PROMPT_CACHE_CONFIGS = {
             "unit": "次",
         },
         "conversation_fold_prewarm": {
-            "description": "折叠完成后主动预热：用新前缀发一次 1-token 轻调用把缓存写热，消除折叠后的首轮命中低谷（成本 = 下一轮真实调用本应付的全价预读，净零额外开销）",
+            "description": "折叠后尝试用新前缀和 1 个输出 token 预热，同会话在途请求合并。预热会产生输入费用，收益取决于后续对话和模型缓存策略。",
             "default": True,
         },
         "conversation_summary_model": {

@@ -181,7 +181,7 @@ def wire_runtime(
             models_summary=models_summary, direct_vision=direct_vision,
             retriever=mind.retriever, conversation_data=mind.conversation_data, client=client,
             get_tools=mind.tool_assembly.get_active_tool_schemas,
-            timeout=mind.config.llm_timeout * 20,
+            timeout=mind.config.llm_timeout,
         )
 
     conversation_folder.set_prewarm_hook(prewarm)

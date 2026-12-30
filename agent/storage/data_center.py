@@ -180,13 +180,15 @@ class ConversationData:
             log("max_conversation_size 配置读取失败，使用默认值", "DEBUG")
         return MaxConversationSize
 
-    async def get_conversation_record_by_everything(self, anything: Everything) -> list[dict]:
+    async def get_conversation_record_by_everything(
+        self, anything: Everything, *, schedule_fold: bool = True,
+    ) -> list[dict]:
         scope_type, scope_id = self._scope_of(anything)
         sqlite = self.router.sqlite
         for _ in range(2):
             generation = sqlite.conversation_generation
             owner, scopes = await self.summary_scopes(scope_type, scope_id)
-            rows = await self._fetch_window_rows(*owner, scopes)
+            rows = await self._fetch_window_rows(*owner, scopes, schedule_fold=schedule_fold)
             pending = await sqlite.pending_window(scope_type, scope_id)
             if generation == sqlite.conversation_generation:
                 break
@@ -211,6 +213,7 @@ class ConversationData:
         scope_type: str,
         scope_id: str,
         scopes: list[tuple[str, str]],
+        *, schedule_fold: bool = True,
     ) -> list[dict]:
         """摘要窗口取数：水位线后原始消息（纯追加增长），到 M+H 触发后台折叠。
 
@@ -251,7 +254,7 @@ class ConversationData:
         needs_fold = len(rows) >= trigger
         if len(rows) > grace:
             rows = rows[-self.max_size:]
-        if needs_fold:
+        if schedule_fold and needs_fold:
             conversation_folder.maybe_schedule_fold(
                 self, scope_type, scope_id, scopes, watermarks, watermark_ids,
             )

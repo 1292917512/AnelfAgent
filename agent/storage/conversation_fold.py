@@ -23,7 +23,7 @@ Model Experience:
 - 模型看到什么：摘要输入明确区分用户发言、平台事件与系统通知，保留消息身份标签；
   可选专用模型/思考档位（conversation_summary_model / conversation_summary_reasoning_effort）。
 - token 影响：事件行增加少量类别文字；流式本身不改变用量。
-- 缓存影响：摘要为独立小请求，不共享主对话前缀，不触碰任何前缀层。
+- 缓存影响：摘要为独立小请求，成功后的同会话预热仅追赶最新前缀，不预热仍需折叠的中间版本。
 """
 
 from __future__ import annotations
@@ -187,6 +187,7 @@ class ConversationFolder:
         self._last_failure: Dict[str, float] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._scheduled: set[str] = set()
+        self._pending_warmups: dict[tuple[str, str], bool] = {}
         self._closing = False
         # 折叠风暴观测：scope → 成功折叠时刻队列 / scope → 上次告警时刻
         self._fold_success_times: "OrderedDict[str, deque[float]]" = OrderedDict()
@@ -205,6 +206,7 @@ class ConversationFolder:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
         self._scheduled.clear()
+        self._pending_warmups.clear()
 
     def set_prewarm_hook(self, hook: "Callable[[str, str], Awaitable[None]]") -> None:
         """注册折后预热钩子（scope_type, scope_id）。"""
@@ -422,7 +424,8 @@ class ConversationFolder:
             )
             self._note_prefix_legal_break(scope_type, scope_id)
             self._note_fold_success(scope_type, scope_id)
-            self._dispatch_prewarm(scope_type, scope_id)
+            if count_after - len(folded_rows) < FoldTrigger().minimum(max_size):
+                self._dispatch_prewarm(scope_type, scope_id)
 
     @staticmethod
     def _note_prefix_legal_break(scope_type: str, scope_id: str) -> None:
@@ -444,7 +447,7 @@ class ConversationFolder:
             self._fold_storm_warned.pop(oldest_key, None)
         if len(q) < _FOLD_STORM_THRESHOLD:
             return
-        if now - self._fold_storm_warned.get(key, 0.0) < _FOLD_STORM_WINDOW:
+        if key in self._fold_storm_warned and now - self._fold_storm_warned[key] < _FOLD_STORM_WINDOW:
             return
         self._fold_storm_warned[key] = now
         log(
@@ -454,25 +457,30 @@ class ConversationFolder:
         )
 
     def _dispatch_prewarm(self, scope_type: str, scope_id: str) -> None:
-        """折叠成功后异步预热新前缀（把缓存断点代价转移到空闲后台）。"""
+        """同会话至多一个在途预热，期间的多次折叠合并为最新一次。"""
         if self._closing or not fold_prewarm_enabled() or self._prewarm_hook is None:
             return
-        try:
-            task = asyncio.get_running_loop().create_task(
-                self._run_prewarm(scope_type, scope_id)
-            )
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
-        except RuntimeError:
-            pass  # 无运行中的事件循环（测试/关闭路径）
+        key = (scope_type, scope_id)
+        if key in self._pending_warmups:
+            self._pending_warmups[key] = True
+            return
+        loop = asyncio.get_running_loop()
+        self._pending_warmups[key] = True
+        task = loop.create_task(self._run_prewarm(key))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
-    async def _run_prewarm(self, scope_type: str, scope_id: str) -> None:
+    async def _run_prewarm(self, key: tuple[str, str]) -> None:
         try:
-            assert self._prewarm_hook is not None
-            await self._prewarm_hook(scope_type, scope_id)
-            log(f"折叠后缓存预热完成: {scope_type}:{scope_id}", "DEBUG", tag="存储")
-        except Exception as exc:
-            log(f"折叠后缓存预热失败（不影响功能）: {type(exc).__name__}: {exc}", "DEBUG", tag="存储")
+            while self._pending_warmups[key] and not self._closing and fold_prewarm_enabled():
+                self._pending_warmups[key] = False
+                assert self._prewarm_hook is not None
+                try:
+                    await self._prewarm_hook(*key)
+                except Exception as exc:
+                    log(f"折叠后缓存预热失败（不影响功能）: {type(exc).__name__}: {exc}", "DEBUG", tag="存储")
+        finally:
+            self._pending_warmups.pop(key, None)
 
     @staticmethod
     async def _resolve_summarizer() -> Callable[[str], Awaitable[str]]:

@@ -160,6 +160,7 @@ class ModelInvoker:
         entity_scope = getattr(anything, "entity_scope", "")
         usage_owner = entity_scope or current_usage_scope() or active_scope
         _guard_scope = active_scope if is_ephemeral_scope(active_scope) else usage_owner
+        prewarm = prefix_guard.take_prewarm(_guard_scope) if purpose == "reply" and iteration in (0, None) else None
         prefix_drift = (
             prefix_guard.check(_guard_scope, messages, kind=purpose)
             if _guard_scope else None
@@ -338,6 +339,13 @@ class ModelInvoker:
         if route:
             route.complete(result)
         response_model = result.model or requests.model or model_name
+        if prewarm:
+            usage = result.usage
+            read = (f"{usage.cache_read_input_tokens}/{usage.total_input_tokens}"
+                    if usage and usage.cache_observable and usage.total_input_tokens else "不可观测")
+            log(f"折叠预热后首轮 [{_guard_scope}] 间隔 {t0 - prewarm.ready_at:.1f}s，"
+                f"请求模型一致={prewarm.model == (requests.model or model_name)}，缓存读取/输入={read}",
+                "DEBUG", tag="缓存")
         await context_snapshot.complete(capture, model=response_model, usage=result.usage)
         # 请求级审计：规整后最终发送的 messages + 完整响应（未开启时零开销）
         await context_audit.record_exchange(

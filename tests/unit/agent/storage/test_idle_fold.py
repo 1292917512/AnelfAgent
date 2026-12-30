@@ -67,6 +67,31 @@ class TestPrewarmHook:
         await asyncio.sleep(0)
         assert calls == [("user", "1")]
 
+    async def test_burst_merges_inflight_warmups_without_losing_the_latest_watermark(self, conv_data, monkeypatch):
+        monkeypatch.setattr(conversation_fold, "fold_hysteresis", lambda: 0)
+        folder = conversation_fold.conversation_folder
+        monkeypatch.setattr(folder, "_resolve_summarizer", AsyncMock(return_value=AsyncMock(return_value="摘要")))
+        started, release = asyncio.Event(), asyncio.Event()
+        warmed = []
+
+        async def warm(*_):
+            warmed.append((await conv_data.get_conversation_summary(_anything()))["folded_count"])
+            started.set()
+            await release.wait()
+
+        folder.set_prewarm_hook(warm)
+        for i in range(5):
+            await _append(conv_data, [f"{i}-{j}" for j in range(6 if not i else 4)])
+            row = await conv_data.get_conversation_summary(_anything()) or {}
+            await folder._fold(conv_data, "user", "1", [("user", "1")],
+                               row.get("watermarks", {}), row.get("watermark_ids", {}))
+            await asyncio.wait_for(started.wait(), 2)
+        release.set()
+        await asyncio.gather(*folder._tasks)
+        assert warmed == [4, 20]
+        assert not folder._pending_warmups
+        assert len(await conv_data.get_conversation_record_by_everything(_anything())) == 2
+
     async def test_prewarm_disabled_by_config(self, conv_data, monkeypatch) -> None:
         monkeypatch.setattr(conversation_fold, "raw_min_messages", lambda: 2)
         monkeypatch.setattr(conversation_fold, "fold_hysteresis", lambda: 0)
