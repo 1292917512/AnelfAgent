@@ -375,6 +375,9 @@ async def test_graph_contract_retries_only_invalid_output_on_the_selected_model(
         replies.extend([bad, valid])
         assert (await extract_content_graph(source, graph)).edges[0].relationship_name == "works_at"
         assert len(sent) == 2
+        if bad["edges"]:
+            correction = str(sent[1].get("messages", sent[1].get("input")))
+            assert "edges.0.target_node_id" in correction and "unknown_node_id" in correction
     for bad, field in [
         ({"nodes": [{"name": "private-completion"}], "edges": []}, "nodes.0.id"),
         ({"nodes": nodes, "edges": [{"source": "private-completion"}]}, "edges.0.source_node_id"),
@@ -489,6 +492,64 @@ async def test_graph_never_reasks_truncated_filtered_or_unrelated_http_failures(
         with pytest.raises(error) as failure:
             await extract_content_graph("test", adapters.extraction_graph_model())
         assert sent == [reason] and "private-refusal" not in str(failure.value)
+
+
+def test_graph_endpoints_require_an_id_or_exact_unambiguous_name() -> None:
+    from pydantic import ValidationError
+
+    from agent.memory.cognee.errors import correction_feedback
+    from agent.memory.cognee.graph_validation import extraction_graph_model
+
+    graph = extraction_graph_model()
+    nodes = [{"id": key, "name": name, "type": "place", "description": name}
+             for key, name in (("1", "西湖"), ("2", "杭州"), ("杭州", "杭州市"), ("3", "西湖"))]
+    edge = {"source_node_id": "杭州", "target_node_id": "杭州市", "relationship_name": "related"}
+    result = graph.model_validate({"nodes": nodes, "edges": [edge]})
+    assert result.edges[0].source_node_id == result.edges[0].target_node_id == "杭州"
+    for value in ("西湖", " 杭州", "private-missing"):
+        with pytest.raises(ValidationError) as invalid:
+            graph.model_validate({"nodes": nodes, "edges": [{**edge, "source_node_id": value}]})
+        feedback = correction_feedback(invalid.value)
+        assert "edges.0.source_node_id (unknown_node_id)" in feedback and value not in feedback
+
+
+async def test_truncated_graph_splits_once_and_keeps_all_evidence_or_fails() -> None:
+    from agent.memory.cognee.errors import OutputLimitError, StructuredOutputError
+    from agent.memory.cognee.extraction import chunk_budget, extract_graph
+    from agent.memory.cognee.graph_validation import extraction_graph_model
+
+    assert chunk_budget({"llm_max_completion_tokens": 16384}, 32768) == 4096
+    args = {"extra_body": {"thinking": {"budget_tokens": 1024}}}
+    assert chunk_budget({"llm_max_completion_tokens": 8192, "llm_args": args}, 4096) == 768
+    assert chunk_budget({"llm_max_completion_tokens": 320}, 65536) <= 160
+    graph = extraction_graph_model()
+
+    def part(person: str, place_id: str):
+        nodes = [{"id": key, "name": name, "type": kind, "description": name}
+                 for key, name, kind in (("1", person, "person"), (place_id, "Paris", "city"))]
+        return graph.model_validate({"nodes": nodes, "edges": [
+            {"source_node_id": "1", "target_node_id": "Paris", "relationship_name": "visited"},
+        ]})
+
+    left, right = "Ada visited Paris. " * 50 + "\n", "Lin visited Paris. " * 50
+    first = part("Ada", "2")
+    run = AsyncMock(side_effect=[OutputLimitError(), first, part("Lin", "3")])
+    result = await extract_graph(left + right, run)
+    assert [call.args[0] for call in run.await_args_list] == [left + right, left, right]
+    names = {node.id: node.name for node in result.nodes}
+    assert len(names) == 3 and first.nodes[0].id == "1"
+    assert [(names[e.source_node_id], names[e.target_node_id]) for e in result.edges] == [
+        ("Ada", "Paris"), ("Lin", "Paris")]
+    for error in (StructuredOutputError("invalid"), OutputLimitError()):
+        run = AsyncMock(side_effect=[OutputLimitError(), first, error])
+        with pytest.raises(type(error)):
+            await extract_graph(left + right, run)
+        assert run.await_count == 3
+    for source in ("short", "x" * 1024):
+        run = AsyncMock(side_effect=OutputLimitError())
+        with pytest.raises(OutputLimitError):
+            await extract_graph(source, run)
+        assert run.await_count == 1
 
 
 def test_structured_output_errors_exclude_completions_and_validation_input() -> None:

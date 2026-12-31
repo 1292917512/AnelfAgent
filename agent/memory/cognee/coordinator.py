@@ -62,6 +62,7 @@ class CogneeCoordinator:
         self._pending_config: CogneeConfig | None = None
         self._configuration_error = ""
         self._extraction_revision = 0
+        self._model_resume_at = 0.0
         self._last_error = ""
         self._last_improve_ns: dict[str, int] = {}
         self._maintenance_task: asyncio.Task[dict[str, Any]] | None = None
@@ -265,7 +266,7 @@ class CogneeCoordinator:
         active = await self.writer.progress.snapshot(self.client.pipeline_progress)
         activity = await self.store.get_cognee_sync_activity()
         paused = self._pause_until_ns > time.monotonic_ns()
-        cooling = self.writer.recovery.remaining
+        cooling = max(self.writer.recovery.remaining, self._model_resume_at - time.monotonic())
         paused_until = 0.0
         if paused:
             paused_until = time.time() + (self._pause_until_ns - time.monotonic_ns()) / 1e9
@@ -528,15 +529,15 @@ class CogneeCoordinator:
             )
         return not tripped
 
-    async def _claim_batch(self, revision: int) -> list[dict[str, Any]]:
+    async def _claim_batch(self, revision: int, *, defer: bool = False, sample: bool = False) -> list[dict[str, Any]]:
         """冷却中仍可撤回；配置修复后先验证一个来源，旧失败仅在新任务空闲时恢复。"""
         recovery = self.writer.recovery
         if revision != self._extraction_revision:
             self._extraction_revision = revision
             recovery.changed()
-        if recovery.remaining:
+        if recovery.remaining or defer:
             return await self.store.claim_cognee_sync_batch(self.config.sync_batch_size, withdrawals_only=True)
-        limit = 1 if recovery.needs_sample else self.config.sync_batch_size
+        limit = 1 if recovery.needs_sample or sample else self.config.sync_batch_size
         batch = await self.store.claim_cognee_sync_batch(limit)
         if batch or not recovery.recovery_before_ns:
             return batch
@@ -560,6 +561,7 @@ class CogneeCoordinator:
                 recovering = False
                 # 模型待配置时保留 pending，不消耗条目的重试次数；配置齐后自动恢复。
                 availability = await self.client.initialize()
+                self._model_resume_at = time.monotonic() + availability.model_wait
                 consumed = False
                 if availability.ready:
                     async with self._projection_lock:
@@ -574,7 +576,11 @@ class CogneeCoordinator:
                             await self.rebuild.request(self.config)
                         await self.rebuild.advance()
                         if self.rebuild.can_consume and self._projection_allowed():
-                            batch = await self._claim_batch(availability.extraction_revision)
+                            batch = await self._claim_batch(
+                                availability.extraction_revision,
+                                defer=bool(availability.model_wait or availability.model_busy),
+                                sample=availability.model_recovering,
+                            )
                             if batch:
                                 await self._process_entries(batch)
                                 consumed = True

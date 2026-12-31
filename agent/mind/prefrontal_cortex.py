@@ -707,6 +707,7 @@ class PrefrontalCortex:
             signal = self._pending_signals.get(scope)
             status = signal.notice_status() if signal else NoticeStatus()
             since = signal.waiting_since_ns if signal else 0
+            unhandled = signal.oldest_unhandled() if signal and status.count else None
             latest = signal.latest_addressed if signal else None
             entry: PendingConversation = {
                 "scope": scope, "uid": uid, "group_id": group_id,
@@ -715,6 +716,7 @@ class PrefrontalCortex:
                 "state": status.state if status.count else "activity", "direct_count": status.count,
                 "kind": ("mention" if scope in self.pending_group.seen else "direct") if status.count else "activity",
                 "waiting_seconds": max(0, (now - since) // 1_000_000_000) if since else 0,
+                "unhandled_seconds": max(0, (now - unhandled[1].waiting_since_ns) // 1_000_000_000) if unhandled else 0,
                 "unseen_seconds": max(0, (now - status.next_notice_ns) // 1_000_000_000)
                 if status.count and status.state == "pending" else 0,
                 "first_shown_seconds": max(0, (status.presented_ns - since) // 1_000_000_000)
@@ -779,6 +781,16 @@ class PrefrontalCortex:
 
     def has_pending_direct_input(self) -> bool:
         return any(self._direct_signals())
+
+    def next_direct_input(self) -> tuple[str, int, int] | None:
+        """冻结一条未延后的定向来信。只记录作用域、输入键和版本，认领仍在回复入口。"""
+        oldest: tuple[int, str, int, int] | None = None
+        for scope, signal in self._direct_signals():
+            if candidate := signal.oldest_unhandled():
+                key, item = candidate
+                if oldest is None or item.waiting_since_ns < oldest[0]:
+                    oldest = item.waiting_since_ns, scope, key, item.ts
+        return oldest[1:] if oldest is not None else None
 
     def pending_inbox_stats(self) -> tuple[int, int, int]:
         """会话数、最长未结算秒数、最长未展示秒数。只读队列元数据，不取正文和历史。"""

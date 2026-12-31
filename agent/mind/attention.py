@@ -15,6 +15,8 @@ from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from time import monotonic
 
+from core.activity import current_activity_owner
+
 _Outcomes = list[tuple[str, bool]]
 _MAX_PAUSED = 4
 
@@ -22,6 +24,7 @@ _MAX_PAUSED = 4
 @dataclass(slots=True)
 class _Frame:
     scope: str
+    task_name: str = ""
     targets: deque[str] = field(default_factory=deque)
     outcomes: _Outcomes = field(default_factory=list)
     since: float = field(default_factory=monotonic)
@@ -45,7 +48,8 @@ class ConversationAttention:
     def snapshot(self) -> list[dict[str, object]]:
         now = monotonic()
         return [
-            {"scope": frame.scope, "state": "active" if frame is self._stack[-1] else "paused",
+            {"scope": frame.scope, **({"task_name": frame.task_name} if frame.task_name else {}),
+             "state": "active" if frame is self._stack[-1] else "paused",
              "elapsed_seconds": int(now - frame.since), "selected": list(frame.targets)}
             for frame in self._stack
         ]
@@ -54,7 +58,9 @@ class ConversationAttention:
     def enter(self, scope: str, *, allow_root: bool) -> Iterator[bool]:
         root = not self._stack
         if root and allow_root:
-            self._stack.append(_Frame(scope))
+            owner = current_activity_owner.get()
+            task_name = owner["owner_id"] if owner and owner["kind"] == "task" else ""
+            self._stack.append(_Frame(scope, task_name=task_name))
         elif root or self._stack[-1].scope != scope or self._stack[-1].entered \
                 or self._stack[-1].task is not asyncio.current_task():
             yield False

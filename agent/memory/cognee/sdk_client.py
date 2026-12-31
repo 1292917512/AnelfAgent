@@ -423,6 +423,13 @@ class SDKClient:
         # SDK 在缺少密钥时可能改用本地演示抽取器。宿主配置的图结构只适用于 LLM。
         kwargs.setdefault("extractor", "llm")
         kwargs.setdefault("graph_model", adapters.extraction_graph_model())
+        if self._chat_payload.get("llm_max_completion_tokens") and kwargs["graph_model"] is adapters.extraction_graph_model():
+            from cognee.infrastructure.llm.utils import get_llm_token_ceiling
+
+            from .extraction import chunk_budget
+
+            budget = chunk_budget(self._chat_payload, get_llm_token_ceiling())
+            kwargs["chunk_size"] = min(kwargs.get("chunk_size") or budget, budget)
         # 候选区在发布前不提供查询，提前向量化只会让抽取失败的文档重复付费。
         kwargs["early_chunk_indexing"] = False
         checkpoints = ladybug_guard.CheckpointWindow()

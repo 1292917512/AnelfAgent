@@ -92,6 +92,7 @@ export interface PendingConversation {
   unread?: number;
   direct_count?: number;
   waiting_seconds?: number;
+  unhandled_seconds?: number;
   unseen_seconds?: number;
   first_shown_seconds?: number | null;
 }
@@ -102,7 +103,7 @@ export interface ThinkingSnapshot {
   tag_activated_tools?: string[];
   inbox_at?: number;
   inbox_revision?: number;
-  attention?: { scope: string; state: "active" | "paused"; elapsed_seconds: number; selected: string[] }[];
+  attention?: { scope: string; task_name?: string; state: "active" | "paused"; elapsed_seconds: number; selected: string[] }[];
   pending_messages?: PendingConversation[];
   general_tasks?: { type: string; scope: string; preview: string }[];
   pending_analysis_count?: number;

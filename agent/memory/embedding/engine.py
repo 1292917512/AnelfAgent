@@ -9,8 +9,8 @@
 - embed_text:  后台批量（回填/索引）。共享限速器保护端点，瞬时错误抖动
   重试，最终失败返回 []。
 
-端点访问经优先级门限流。默认串行，支持并发的端点可为交互查询预留容量，
-后台回填始终最多占用一个位置。
+每个物理请求由模型层统一调度，回填和恢复探测共享后台配额。
+服务端限流只延后新请求，已命中的查询缓存保持可用。
 
 故障恢复由后台 EmbeddingWorker 的 probe 探测负责；引擎处于故障状态时
 所有调用直接短路，避免各路径反复冲击不可用端点。
@@ -27,9 +27,7 @@ import time
 from array import array
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, Optional, Tuple
-
-from aiolimiter import AsyncLimiter
+from typing import TYPE_CHECKING, Dict, Optional
 
 from agent.vector_space import QueryVector, VectorSpace
 from core.cancellation import bounded_deadline, current_tool_deadline
@@ -67,7 +65,7 @@ _ENGINE_CONFIGS = {
             "unit": "条",
         },
         "embed_rate_limit_requests": {
-            "description": "批量限速：每个时间窗内允许的 API 请求数",
+            "description": "同一向量端点、模型和凭据共用的后台请求数，按时间窗均匀发送，包含图谱索引与故障探测",
             "default": 60,
             "advanced": True,
             "unit": "次",
@@ -79,7 +77,7 @@ _ENGINE_CONFIGS = {
             "unit": "秒",
         },
         "embed_max_retries": {
-            "description": "批量失败重试次数（指数退避 + 抖动）",
+            "description": "瞬时故障重试次数，服务端限流则留待冷却后回填",
             "default": 2,
             "advanced": True,
             "unit": "次",
@@ -111,45 +109,6 @@ async def read_shared_vector(shared: asyncio.Future[list[float] | None]) -> list
         log(f"共享查询向量不可用: {type(exc).__name__}", "DEBUG", tag="记忆")
         return None
 
-
-class _PriorityGate:
-    """有界端点访问门：查询优先，后台单飞，并发容量允许时为查询留位。
-
-    低速端点服务端本身串行处理，若客户端不做调度，查询会排在批量任务
-    之后超时；此门保证查询最多等待一个进行中的调用。
-    """
-
-    def __init__(self) -> None:
-        self._cond = asyncio.Condition()
-        self._in_flight = 0
-        self._background = 0
-        self._waiting_queries = 0
-
-    async def acquire(self, *, priority: bool) -> None:
-        def ready() -> bool:
-            # 等待期间端点并发配置可能变化，唤醒后按当前容量放行。
-            capacity = max(1, min(8, get_config_int("embed_request_concurrency", 1)))
-            if priority:
-                return self._in_flight < capacity
-            return not self._background and not self._waiting_queries and self._in_flight < max(1, capacity - 1)
-
-        async with self._cond:
-            if priority:
-                self._waiting_queries += 1
-            try:
-                await self._cond.wait_for(ready)
-                self._in_flight += 1
-                self._background += int(not priority)
-            finally:
-                if priority:
-                    self._waiting_queries -= 1
-                self._cond.notify_all()
-
-    async def release(self, *, priority: bool) -> None:
-        async with self._cond:
-            self._in_flight -= 1
-            self._background -= int(not priority)
-            self._cond.notify_all()
 
 
 @dataclass(slots=True)
@@ -207,7 +166,7 @@ class Embedder:
     """文本嵌入引擎，通过 LLMManager 按用途域查找 ModelType.EMBEDDING 客户端。
 
     purpose="text"（记忆/对话/技能）与 "vision"（贴纸/图片）各自独立实例，
-    可用性状态、限速器、查询缓存互不影响。
+    可用性状态和查询缓存独立，使用同一实际模型时共享请求预算。
     无可用客户端或调用失败时所有方法降级（返回 None/[]，上层回退 FTS-only）。
     """
 
@@ -215,9 +174,6 @@ class Embedder:
         self._purpose = purpose
         self._available: Optional[bool] = None
         self._space = _EmbeddingSpace("")
-        self._limiter: Optional[AsyncLimiter] = None
-        self._limiter_spec: Optional[Tuple[int, float]] = None
-        self._gate = _PriorityGate()
 
     def _get_client(self) -> LLMClient | None:
         from agent.llm import get_llm_manager
@@ -293,25 +249,18 @@ class Embedder:
         return int(value) if value else 0
 
     def invalidate(self) -> None:
-        """配置变更后重新检测（含限速器与查询缓存重建）。"""
+        """配置变更后重建查询缓存，端点冷却由实际模型身份决定。"""
         self._reset("")
 
     def _reset(self, revision: str) -> None:
         self._space = _EmbeddingSpace(revision)
         self._available = None
-        self._limiter = None
-        self._limiter_spec = None
 
-    def _get_limiter(self) -> AsyncLimiter:
-        """后台批量共享限速器（惰性构建；配置值变化时自动重建，保存即生效）。"""
-        spec = (
-            max(1, get_config_int("embed_rate_limit_requests", 60)),
-            max(1.0, get_config_float("embed_rate_limit_interval_seconds", 60.0)),
-        )
-        if self._limiter is None or self._limiter_spec != spec:
-            self._limiter = AsyncLimiter(spec[0], spec[1])
-            self._limiter_spec = spec
-        return self._limiter
+    @property
+    def cooldown(self) -> float:
+        """读取实际路由的剩余冷却时间，不触发探测或切换模型。"""
+        client = self._resolve_client()
+        return float(getattr(client, "embedding_cooldown", 0.0))
 
     async def embed_query(self, text: str) -> list[float] | None:
         """交互式单条查询。超时和失败只影响当前查询，后台负责故障探测。"""
@@ -341,6 +290,8 @@ class Embedder:
             return QueryVector(cached, identity) if identity else cached
         request = space.pending.get(key)
         if request is None or request.task.done():
+            if self.cooldown:
+                return None
             task = asyncio.create_task(self._request(space, key, texts, image), name="embedding.query")
             request = space.pending[key] = _Query(task)
         request.readers += 1
@@ -370,21 +321,38 @@ class Embedder:
         self, space: _EmbeddingSpace, key: str, texts: list[str], image: str,
     ) -> list[float] | None:
         """端点超时和失败属于这一次请求，既不重复执行也不写入失败缓存。"""
+        from agent.llm.admission import RequestDeferred, maintenance_requests
+
         timeout = max(0.5, get_config_float("embed_query_timeout_seconds", 15.0))
         try:
             async with asyncio.timeout(timeout):
-                results = await self._gated_call(texts, space, query_key=key, image=image)
+                with maintenance_requests(False):
+                    results = await self._call(texts, space, query_key=key, image=image)
             return results[0] if results else None
+        except RequestDeferred:
+            return None
         except TimeoutError:
             log(f"Embedding 查询超时（{timeout:.0f}s，本次降级）", "WARNING", tag="思维")
         except Exception as exc:
-            log(f"Embedding 查询失败（本次降级）: {exc}", "WARNING", tag="思维")
+            if not self._limited(exc):
+                log(f"Embedding 查询失败（本次降级）: {exc}", "WARNING", tag="思维")
         return None
+
+    def _limited(self, exc: Exception) -> bool:
+        from agent.llm.retry import throttle_signal
+
+        signal = throttle_signal(exc)
+        if signal is None:
+            return False
+        log(f"Embedding 限流 [{signal.reason}]，{self.cooldown:.1f}s 后继续，保留查询缓存和待回填数据",
+            "WARNING", tag="思维")
+        return True
 
     async def embed_text(self, texts: list[str]) -> list[list[float]]:
         """后台批量 embedding：共享限速 + 优先级门让行 + 抖动重试，最终失败返回 []。"""
-        if not texts or not self.available:
+        if not texts or not self.available or self.cooldown:
             return []
+        from agent.llm.admission import RequestDeferred, maintenance_requests
         from agent.llm.embeddings import InvalidEmbedding
         from agent.llm.retry import jittered_backoff
 
@@ -393,10 +361,12 @@ class Embedder:
         attempts = 1 + max(0, get_config_int("embed_max_retries", 2))
         for attempt in range(1, attempts + 1):
             try:
-                async with self._get_limiter():
-                    return await self._gated_call(texts, space)
+                with maintenance_requests():
+                    return await self._call(texts, space)
+            except RequestDeferred:
+                return []
             except Exception as exc:
-                if not self._current(space):
+                if not self._current(space) or self._limited(exc):
                     return []
                 reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                 if isinstance(exc, InvalidEmbedding) or attempt >= attempts:
@@ -422,39 +392,43 @@ class Embedder:
             return [[sum(values) / len(results) for values in zip(*results, strict=True)]]
         return results
 
-    async def _gated_call(
+    async def _call(
         self, texts: list[str], space: _EmbeddingSpace, *, query_key: str = "", image: str = "",
     ) -> list[list[float]]:
-        """排队后再核对配置，旧请求只可返回原交互调用方。"""
-        priority = bool(query_key)
-        await self._gate.acquire(priority=priority)
-        try:
-            client = self._resolve_client()
-            if not client or space is not self._space:
-                return []
-            results = await self._invoke(client, texts, image)
-            if not self._current(space):
-                return results if priority else []
-            if results:
-                space.accept(results)
-                if query_key:
-                    space.put(query_key, results[0])
-            return results
-        finally:
-            await self._gate.release(priority=priority)
+        """请求前后核对配置，旧请求只可返回原交互调用方。"""
+        client = self._resolve_client()
+        if not client or space is not self._space:
+            return []
+        results = await self._invoke(client, texts, image)
+        if not self._current(space):
+            return results if query_key else []
+        if results:
+            space.accept(results)
+            if query_key:
+                space.put(query_key, results[0])
+        return results
 
     async def probe(self) -> bool:
         """故障恢复探测仅修改发起时的端点状态。"""
+        from agent.llm.admission import RequestDeferred, maintenance_requests
+
+        if self.cooldown:
+            return False
         client = self._resolve_client()
         space = self._space
         if client:
             try:
-                result = await client.embed(["ping"])
+                with maintenance_requests():
+                    result = await client.embed(["ping"])
                 if result and self._current(space):
                     space.accept(result)
                     self._available = True
                     return True
+            except RequestDeferred:
+                return False
             except Exception as exc:
+                if self._limited(exc):
+                    return False
                 log(f"Embedding 探测失败: {type(exc).__name__}", "DEBUG", tag="思维")
         if self._current(space):
             self._available = False

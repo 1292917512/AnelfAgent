@@ -815,6 +815,22 @@ async def test_quota_skips_whole_account_then_recovers(world, monkeypatch):
     assert backup.await_count == 2
 
 
+async def test_explicit_account_resume_is_not_shadowed_by_a_second_model_cooldown(world):
+    setup_models(world)
+    await session(world)
+    client = world.manager.get_default()
+    messages = [{"role": "user", "content": "hello"}]
+    world.replies.append(httpx.Response(429, json={"error": {"code": "rate_limit_exceeded"}},
+                                       headers={"Retry-After": "120"}))
+    with pytest.raises(ProviderError):
+        await client.chat(messages)
+    assert world.driver.status()["paused"]
+    await world.driver.resume()
+    world.replies.append(sse({"type": "response.completed", "response": {"output_text": "restored"}}))
+    assert (await client.chat(messages)).content == "restored"
+    assert len(world.requests) == 2
+
+
 @pytest.mark.parametrize("status, code", [(429, "subscription_sharing_usage_limit_exceeded"), (503, "server_error")])
 async def test_retry_after_is_shared_and_expires(world, status, code):
     setup_models(world)

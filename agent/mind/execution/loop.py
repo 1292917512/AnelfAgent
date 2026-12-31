@@ -201,6 +201,9 @@ async def _run_think_rounds(
             "mode": mode.value,
         })
 
+        # 自主工作先获得一轮选择机会。模型调用期间才到达的新输入留给下一轮。
+        waiting = (mind.pfc.next_direct_input()
+                   if ctx.attend_conversations and mode == ThinkMode.REFLECT else None)
         llm_messages, require_tools = await prepare_round_context(
             ctx, state, safety_limit, start_time, recollection,
         )
@@ -298,7 +301,10 @@ async def _run_think_rounds(
         finally:
             await early_runner.close()
         if ctx.attend_conversations and not state.interrupted:
-            await attend_pending_conversations(ctx, state)
+            # 已收束的任务自然交回主循环，不在退出前再插入一次交接。
+            await attend_pending_conversations(
+                ctx, state, waiting=waiting if outcome is RoundOutcome.CONTINUE else None,
+            )
             if await _handle_interrupt(ctx, state):
                 return
         if outcome is RoundOutcome.BREAK:

@@ -5,9 +5,13 @@
 """
 from __future__ import annotations
 
+import math
 import random
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from typing import Optional
+
+import httpx
 
 # 服务端 Retry-After 的采信上限（秒）：超过视为本轮放弃当前候选转回退链，
 # 而非干等——服务端要求等 10 分钟时，本地重试注定撞墙，白烧一次请求与配额
@@ -47,7 +51,12 @@ def parse_retry_after(exception: BaseException) -> Optional[float]:
     ``Retry-After-Ms``。无法解析（无头/垃圾值/负值）返回 None，调用方
     回退本地指数退避。
     """
-    return retry_after_headers(getattr(exception, "headers", None))
+    for exc in _chain(exception):
+        for source in (exc, getattr(exc, "response", None)):
+            seconds = retry_after_headers(getattr(source, "headers", None))
+            if seconds is not None:
+                return seconds
+    return None
 
 
 def retry_after_headers(headers: Mapping[str, str] | None) -> Optional[float]:
@@ -62,11 +71,11 @@ def retry_after_headers(headers: Mapping[str, str] | None) -> Optional[float]:
         if value is None:
             continue
         seconds = _parse_retry_after_value(value)
-        if seconds is None:
+        if seconds is None or not math.isfinite(seconds) or seconds < 0:
             continue
         if name.lower().endswith("-ms"):
             seconds /= 1000.0
-        return seconds if seconds >= 0 else None
+        return seconds
     return None
 
 
@@ -83,6 +92,54 @@ def _parse_retry_after_value(value: object) -> Optional[float]:
     from email.utils import parsedate_to_datetime
     try:
         target = parsedate_to_datetime(text).timestamp()
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
     return target - time.time()
+
+
+def _chain(exc: BaseException) -> Iterator[BaseException]:
+    """只跟踪明确的异常链，避免从模型正文或上一次已处理的错误猜测状态码。"""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+
+
+@dataclass(frozen=True, slots=True)
+class Throttle:
+    """进程间仅共享服务端等待建议和限流类别，不传递响应体、请求或鉴权头。"""
+
+    retry_after: float | None
+    reason: str = "rate"
+
+
+def throttle_signal(error: BaseException) -> Throttle | None:
+    """兼容 SDK、原生 HTTP 和带状态码的网关错误。只在确认为限流后读取错误码。"""
+    for exc in _chain(error):
+        response = getattr(exc, "response", None)
+        status = getattr(exc, "status_code", None) or getattr(exc, "status", None) or getattr(response, "status_code", None)
+        if status != 429 and type(exc).__name__ != "RateLimitError":
+            continue
+        code = getattr(exc, "code", None)
+        if not code and isinstance(response, httpx.Response):
+            try:
+                body = response.json()
+                if isinstance(body, dict):
+                    nested = body.get("error")
+                    code = body.get("code") or (nested.get("code") if isinstance(nested, dict) else None)
+            except (AttributeError, ValueError, RuntimeError, TypeError):
+                # 流式响应可能未读取或未提供 JSON。状态码和头仍然有效。
+                code = None
+        label = str(code or "").lower()
+        if label in {"insufficient_quota", "billing_hard_limit_reached", "quota_exhausted"}:
+            reason = "quota"
+        elif "token" in label or "tpm" in label:
+            reason = "tokens"
+        elif "request" in label or "ratequota" in label or "rpm" in label:
+            reason = "requests"
+        else:
+            reason = "rate"
+        return Throttle(parse_retry_after(error), reason)
+    return None

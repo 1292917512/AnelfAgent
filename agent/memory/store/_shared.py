@@ -13,6 +13,8 @@ import sqlite3
 import time
 from typing import Any, Dict, Optional
 
+from agent.config import get_mind_config
+
 from ..memory_types import MemoryEntry, MemoryType
 from ..memory_utils import unpack_embedding
 
@@ -67,7 +69,7 @@ def get_memory_config_value(field: str, default: Any = None) -> Any:
 
 
 def decay_half_life_hours() -> float:
-    return max(1.0, float(get_memory_config_value("memory_time_decay_days", 30)) * 24)
+    return max(1.0, get_mind_config().memory_time_decay_days * 24.0)
 
 
 def time_decay(

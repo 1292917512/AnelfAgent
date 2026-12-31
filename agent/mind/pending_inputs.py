@@ -31,6 +31,7 @@ class PendingConversation(TypedDict):
     unread: int
     direct_count: int
     waiting_seconds: int
+    unhandled_seconds: int
     unseen_seconds: int
     first_shown_seconds: int | None
 
@@ -173,6 +174,13 @@ class PendingSignal:
                 self._replace_input(key, replace(item, deferred=True))
                 count += 1
         return count
+
+    def oldest_unhandled(self) -> tuple[int, PendingInput] | None:
+        """显式延后的输入保留在队列，新来信独立计时和调度。"""
+        return min(
+            ((key, item) for key, item in self.inputs.items() if item.addressed and not item.deferred),
+            key=lambda pair: pair[1].waiting_since_ns, default=None,
+        )
 
     def notice_status(self) -> NoticeStatus:
         if self.latest_addressed is None:

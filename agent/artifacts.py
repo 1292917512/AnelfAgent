@@ -52,6 +52,16 @@ _current: ContextVar[TaskFiles | None] = ContextVar("task_files", default=None)
 
 
 @contextmanager
+def suspend_task_files() -> Iterator[None]:
+    """独立会话不能把自己的文件和回执计入暂停中的任务。"""
+    token = _current.set(None)
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
+@contextmanager
 def capture_task_files(task: str, owner: str) -> Iterator[TaskFiles]:
     run = TaskFiles(task, owner)
     token = _current.set(run)

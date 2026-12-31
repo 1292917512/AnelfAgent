@@ -26,6 +26,7 @@ class FakeEmbedder:
         self.calls: list[list[str]] = []
         self._available = True
         self.max_batch_size = 0
+        self.cooldown = 0.0
 
     @property
     def available(self) -> bool:

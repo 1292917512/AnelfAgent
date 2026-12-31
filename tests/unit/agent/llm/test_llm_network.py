@@ -569,3 +569,58 @@ async def test_cached_sdk_clients_keep_concurrent_model_policies_isolated(settin
         await asyncio.gather(*(client.close() for client in clients))
     assert routes.count(("direct", None)) == 2
     assert routes.count(("proxy", settings["http_proxy"])) == 2
+
+
+@pytest.mark.parametrize(("protocol", "stream", "path"), [
+    ("embedding", False, "/v1/embeddings"),
+    ("chat_completions", False, "/v1/chat/completions"),
+    ("chat_completions", True, "/v1/chat/completions"),
+    ("responses", False, "/v1/responses"),
+    ("responses", True, "/v1/responses"),
+])
+async def test_one_wire_attempt_per_429_even_with_sdk_retries(
+    settings: dict, monkeypatch: pytest.MonkeyPatch, protocol: str, stream: bool, path: str,
+) -> None:
+    import litellm
+
+    from agent.llm.admission import RequestDeferred
+    from agent.llm.retry import parse_retry_after
+
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        assert "x-should-retry" not in request.headers
+        assert "max_retries" not in json.loads(request.content)
+        return httpx.Response(429, headers={"Retry-After": "120"},
+                              json={"error": {"message": "throttled", "code": "rate_limit_exceeded"}})
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(respond))
+    monkeypatch.setattr(litellm, "DEFAULT_MAX_RETRIES", 2)
+    embedding = protocol == "embedding"
+    client = LLMClient(LLMClientConfig(
+        base_url="https://retry.example.test/v1", api_key="local-fixture",
+        model="text-embedding-3-small" if embedding else "gpt-4.1",
+        chat_protocol="chat_completions" if embedding else protocol,
+    ))
+
+    async def send() -> None:
+        messages = [{"role": "user", "content": "hello"}]
+        if embedding:
+            await client.embed(["hello"])
+        elif stream:
+            async for _ in client.chat_stream(messages):
+                pytest.fail("限流响应不能产出正文")
+        else:
+            await client.chat(messages)
+
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(litellm.RateLimitError) as error:
+                await send()
+            assert parse_retry_after(error.value) == 120
+            with pytest.raises(RequestDeferred):
+                await send()
+        assert calls == [path]
+    finally:
+        await client.close()

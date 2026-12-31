@@ -17,12 +17,14 @@ from agent.context import audit as context_audit
 from agent.context.compressor import ContextCompressor
 from agent.context.message_schema import normalize_for_send
 from agent.llm import ChatResult, LLMCallAborted
+from agent.llm.admission import maintenance_requests
 from agent.llm.image_recovery import has_image_inputs
 from agent.llm.llm_client import LLMClient
 from agent.llm.model_router import Requirements
 from agent.llm.providers import ProviderError
 from agent.llm.request_observation import RequestObservation, observation_kwargs
 from agent.llm.route_history import failure_code
+from agent.llm.routing_policy import PURPOSES
 from agent.llm.types import ModelWindow
 from agent.messages import is_conversation_scope
 from agent.mind.model_route import ModelRequest, ModelRuntime, context_length, execution_client, runtime_router
@@ -262,12 +264,13 @@ class ModelInvoker:
         try:
             if stream:
                 try:
-                    result = await self.chat_stream_once(
-                        messages, tools,
-                        tool_choice=tool_choice, request=request, on_delta=on_delta,
-                        on_tool_call_ready=dispatch_ready if on_tool_call_ready else None,
-                        abort_event=abort_event, **observation,
-                    )
+                    with maintenance_requests(PURPOSES[request.route_key].maintenance):
+                        result = await self.chat_stream_once(
+                            messages, tools,
+                            tool_choice=tool_choice, request=request, on_delta=on_delta,
+                            on_tool_call_ready=dispatch_ready if on_tool_call_ready else None,
+                            abort_event=abort_event, **observation,
+                        )
                 except LLMCallAborted:
                     # 中断不是故障：不回退非流式（重试会让用户刹车失效并重复计费）
                     raise

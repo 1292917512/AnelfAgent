@@ -28,6 +28,8 @@ class Purpose:
 
     background: bool = True
     requires_tools: bool = False
+    # 路由许可和时延要求不同。判断、守卫和压缩等同步依赖不能排在维护请求之后。
+    maintenance: bool = False
 
 
 PURPOSES = {
@@ -35,10 +37,10 @@ PURPOSES = {
     "sdk": Purpose(background=False),
     "task": Purpose(),
     "delegation": Purpose(),
-    "heartbeat": Purpose(),
-    "hook": Purpose(),
+    "heartbeat": Purpose(maintenance=True),
+    "hook": Purpose(maintenance=True),
     "reflect": Purpose(),
-    "memory": Purpose(),
+    "memory": Purpose(maintenance=True),
     "judgment": Purpose(),
     "guardian": Purpose(),
     "meta_decision": Purpose(requires_tools=True),

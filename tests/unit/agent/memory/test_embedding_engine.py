@@ -6,22 +6,30 @@ import asyncio
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
-from aiolimiter import AsyncLimiter
 
+from agent.llm import admission
+from agent.llm.config import LLMClientConfig
+from agent.llm.llm_client import LLMClient
 from agent.memory.embedding import Embedder
 from agent.memory.embedding import engine as engine_module
 
 
-class FakeClient:
+class FakeClient(LLMClient):
     """可控 embedding 客户端 stub。"""
 
     def __init__(self, dims: int = 4, delay: float = 0.0) -> None:
+        super().__init__(LLMClientConfig(name="fake", model="unit", api_key="local", base_url="https://unit.invalid/v1"))
+        self.config_revision = "old"
         self.dims = dims
         self.delay = delay
         self.calls: list[list[str]] = []
 
-    async def embed(self, texts: list[str]) -> list[list[float]]:
+    async def _embed_sdk(self, texts: list[str]) -> object:
+        return [{"embedding": vector} for vector in await self._encode(texts)]
+
+    async def _encode(self, texts: list[str]) -> list[list[float]]:
         self.calls.append(list(texts))
         if self.delay:
             await asyncio.sleep(self.delay)
@@ -35,11 +43,11 @@ class FlakyClient(FakeClient):
         super().__init__(**kwargs)
         self.fail_times = fail_times
 
-    async def embed(self, texts: list[str]) -> list[list[float]]:
+    async def _encode(self, texts: list[str]) -> list[list[float]]:
         if self.fail_times > 0:
             self.fail_times -= 1
             raise RuntimeError("transient")
-        return await super().embed(texts)
+        return await super()._encode(texts)
 
 
 def _make_embedder(client: FakeClient) -> Embedder:
@@ -82,6 +90,7 @@ class TestEmbedQuery:
         """故障状态下不再冲击端点（恢复由 probe 负责）。"""
         client = FakeClient()
         e = _make_embedder(client)
+        assert e.available
         e._available = False
         assert await e.embed_query("查询文本") is None
         assert client.calls == []
@@ -122,23 +131,19 @@ class TestEmbedText:
         assert await e.embed_text(["a"]) == []
         assert e.available is False
 
-    async def test_uses_shared_rate_limiter(self, monkeypatch) -> None:
-        """后台批量路径经共享限速器（配置在首次使用时读取）。"""
-        monkeypatch.setattr(
-            engine_module, "get_config_int",
-            lambda key, default=0: 7 if key == "embed_rate_limit_requests" else default,
-        )
-        e = _make_embedder(FakeClient())
-        assert e._limiter is None
-        await e.embed_text(["a"])
-        assert isinstance(e._limiter, AsyncLimiter)
-        assert e._limiter.max_rate == 7
-
-    async def test_query_path_bypasses_limiter(self) -> None:
-        """交互式路径不占限速预算（不创建/不经过限速器）。"""
-        e = _make_embedder(FakeClient())
-        await e.embed_query("查询文本")
-        assert e._limiter is None
+    async def test_spacing_counts_physical_batches_and_keeps_queries_interactive(self, monkeypatch) -> None:
+        monkeypatch.setattr(admission, "get_config_float", lambda *_: 1.0)
+        monkeypatch.setattr(admission, "get_config_int", lambda key, default: 4 if key == "embed_rate_limit_requests" else default)
+        client = FakeClient()
+        client.config.embedding_max_batch = 1
+        e = _make_embedder(client)
+        started = time.monotonic()
+        batch = asyncio.create_task(e.embed_text(["a", "b"]))
+        await asyncio.sleep(0)
+        assert await e.embed_query("查询文本")
+        assert len(await batch) == 2
+        assert client.calls == [["a"], ["查询文本"], ["b"]]
+        assert time.monotonic() - started >= 0.24
 
 
 class TestQueryCache:
@@ -171,7 +176,7 @@ class TestQueryCache:
         entered, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         class WaitingClient(FakeClient):
-            async def embed(self, texts: list[str]) -> list[list[float]]:
+            async def _encode(self, texts: list[str]) -> list[list[float]]:
                 self.calls.append(texts)
                 entered.set()
                 try:
@@ -197,21 +202,19 @@ class TestQueryCache:
                 release.set()
                 assert await second == [1.0]
             assert stopped.is_set() and not embedder._space.pending and client.calls == [["同一句"]]
-            assert not embedder._gate._in_flight
+            assert client.requests.for_config(client.config, "embedding").idle
         finally:
             release.set()
             await asyncio.gather(first, second, return_exceptions=True)
 
     async def test_new_revision_can_request_same_key_before_previous_revision_finishes(self, monkeypatch) -> None:
-        original = engine_module.get_config_int
-        monkeypatch.setattr(engine_module, "get_config_int", lambda key, default=0:
+        original = admission.get_config_int
+        monkeypatch.setattr(admission, "get_config_int", lambda key, default=0:
                             2 if key == "embed_request_concurrency" else original(key, default))
         entered, release = asyncio.Event(), asyncio.Event()
 
         class Client(FakeClient):
-            config_revision = "old"
-
-            async def embed(self, texts: list[str]) -> list[list[float]]:
+            async def _encode(self, texts: list[str]) -> list[list[float]]:
                 self.calls.append(texts)
                 if self.config_revision == "old":
                     entered.set()
@@ -229,7 +232,7 @@ class TestQueryCache:
         finally:
             release.set()
             await old
-        assert old.result() == [1.0]
+        assert old.result() is None
         assert await embedder.embed_query("相同") == [0.0, 1.0]
         assert embedder.dimensions == 2 and len(client.calls) == 2
 
@@ -237,10 +240,10 @@ class TestQueryCache:
         started, release = asyncio.Event(), asyncio.Event()
 
         class WaitingClient(FakeClient):
-            async def embed(self, texts):
+            async def _encode(self, texts):
                 started.set()
                 await release.wait()
-                return await super().embed(texts)
+                return await super()._encode(texts)
 
         client = WaitingClient()
         e = _make_embedder(client)
@@ -259,7 +262,6 @@ class TestQueryCache:
     async def test_fused_query_is_shared_and_returns_independent_vectors(self) -> None:
         class VisionClient(FakeClient):
             supports_multimodal_embedding = True
-            config_revision = "a"
 
             async def embed_multimodal(self, contents: list[dict[str, str]]) -> list[list[float]]:
                 self.calls.append([next(iter(item.values())) for item in contents])
@@ -322,16 +324,14 @@ class TestQueryCache:
         started, release = asyncio.Event(), asyncio.Event()
 
         class Client(FakeClient):
-            config_revision = "old"
-
-            async def embed(self, texts: list[str]) -> list[list[float]]:
+            async def _encode(self, texts: list[str]) -> list[list[float]]:
                 if self.config_revision == "old":
                     started.set()
                     await release.wait()
                     if texts == ["ping"]:
                         raise RuntimeError("offline")
                     return [[1.]]
-                return await super().embed(texts)
+                return await super()._encode(texts)
 
         client = Client()
         e = _make_embedder(client)
@@ -339,7 +339,8 @@ class TestQueryCache:
         await asyncio.wait_for(started.wait(), 2)
         started.clear()
         probe = asyncio.create_task(e.probe())
-        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.sleep(0)
+        assert not started.is_set()  # 探测也必须走后台排队。
         client.config_revision = "new"
         release.set()
         assert await task == []
@@ -367,20 +368,20 @@ class TestQueryCache:
 class TestPriorityGate:
     async def test_waiters_respect_current_capacity(self, monkeypatch: pytest.MonkeyPatch) -> None:
         capacity = 2
-        monkeypatch.setattr(engine_module, "get_config_int", lambda key, default: capacity)
-        gate = engine_module._PriorityGate()
-        await gate.acquire(priority=True)
-        await gate.acquire(priority=True)
-        waiter = asyncio.create_task(gate.acquire(priority=True))
+        monkeypatch.setattr(admission, "get_config_int", lambda key, default: capacity)
+        gate = admission.RequestLane("embedding", time.monotonic)
+        await gate.acquire(background=False)
+        await gate.acquire(background=False)
+        waiter = asyncio.create_task(gate.acquire(background=False))
         try:
             await asyncio.sleep(0)
             capacity = 1
-            await gate.release(priority=True)
+            gate.release(background=False, success=True)
             await asyncio.sleep(0)
             assert not waiter.done()
-            await gate.release(priority=True)
+            gate.release(background=False, success=True)
             await asyncio.wait_for(waiter, timeout=1)
-            await gate.release(priority=True)
+            gate.release(background=False, success=True)
         finally:
             waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
@@ -414,6 +415,34 @@ class TestPriorityGate:
 
 
 class TestProbe:
+    async def test_rate_limit_keeps_cached_queries_and_suppresses_probe_until_retry(self, monkeypatch):
+        now = 20.0
+        called = []
+        client = FakeClient()
+        client.requests = admission.RequestScheduler(lambda: now)
+
+        async def send(texts):
+            called.append(texts)
+            if len(called) == 2:
+                response = httpx.Response(429, request=httpx.Request("POST", "https://endpoint.invalid"),
+                                          headers={"Retry-After-Ms": "41000"}, json={"code": "limited"})
+                response.raise_for_status()
+            return [[1.0] for _ in texts]
+
+        monkeypatch.setattr(client, "_encode", send)
+        e = _make_embedder(client)
+        assert await e.embed_query("known") == [1.]
+        assert await e.embed_text(["file"]) == []
+        assert e.available and e.cooldown == 41
+        assert await e.embed_query("known") == [1.]
+        assert not await e.embed_query("new")
+        assert not await e.probe()
+        assert not any(await asyncio.gather(*(e.embed_text(["file"]) for _ in range(30))))
+        assert called == [["known"], ["file"]]
+        now += 41
+        assert await e.embed_text(["file"]) == [[1.]]
+        assert len(called) == 3 and e.cooldown == 0 and e.available
+
     async def test_probe_recovers(self) -> None:
         e = _make_embedder(FakeClient())
         e._available = False
@@ -431,7 +460,7 @@ class TestProbe:
         await e.embed_text(["a"])
         e.invalidate()
         assert e._available is None
-        assert e._limiter is None
+        assert e.dimensions is None
 
 
 class TestUsageLedger:
@@ -469,14 +498,14 @@ class TestDomainFactory:
 
 
 async def test_reserved_query_capacity_does_not_duplicate_same_query_or_parallelize_backfills(monkeypatch):
-    original = engine_module.get_config_int
-    monkeypatch.setattr(engine_module, "get_config_int", lambda key, default=0:
+    original = admission.get_config_int
+    monkeypatch.setattr(admission, "get_config_int", lambda key, default=0:
                         2 if key == "embed_request_concurrency" else original(key, default))
     entered, release = asyncio.Event(), asyncio.Event()
     query_entered, query_release = asyncio.Event(), asyncio.Event()
 
     class Client(FakeClient):
-        async def embed(self, texts):
+        async def _encode(self, texts):
             self.calls.append(texts)
             if texts[0] == "batch1":
                 entered.set()

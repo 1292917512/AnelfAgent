@@ -20,13 +20,13 @@ export function ActivityRuntime() {
   const thinking = useQuery({ ...runtimeThinkingQuery(), enabled: !observed || waiting > 0, refetchInterval: 5000, refetchOnWindowFocus: true });
   const phase = !status.isError ? status.data?.status?.mind_phase : undefined;
   const busy = !!phase && !["idle", "unknown"].includes(phase);
-  const { count = 0, wait, delayed, unseen, snapshot } = runtimeInbox(status, thinking);
+  const { count = 0, wait, attentionWait, snapshot } = runtimeInbox(status, thinking);
   const pending = snapshot?.pending_messages ?? [];
   const tasks = !thinking.isError ? thinking.data?.general_tasks?.length ?? 0 : 0;
   const queued = !status.isError ? status.data?.status?.queue_size ?? 0 : 0;
 
-  if (observed && !unobserved) return delayed
-    ? <Link className="mx-4 my-1 shrink-0 text-xs text-warn hover:underline" to="/dashboard">{t("status:directWait", { seconds: unseen })}</Link>
+  if (observed && !unobserved) return attentionWait
+    ? <Link className="mx-4 my-1 shrink-0 text-xs text-warn hover:underline" to="/dashboard">{t("status:directWait", { seconds: attentionWait })}</Link>
     : null;
   const unavailable = status.isError || thinking.isError || (status.data?.ready && thinking.data === null);
   const checking = !loaded || status.isPending || thinking.isPending;

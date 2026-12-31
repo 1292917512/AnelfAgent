@@ -45,6 +45,24 @@ it("measures an unseen correction separately from the total wait and ignores cha
   expect(runtimeInbox(current, detail(20, 30, 17))).toMatchObject({ wait: 325, unseen: 17, delayed: true });
 });
 
+it("shows a long unhandled wait independently of a fresh correction and hides intentional deferrals", () => {
+  const message = { scope: "a", preview: "hello", adapter_key: "webui", kind: "direct" as const,
+    waiting_seconds: 831, unhandled_seconds: 831, unseen_seconds: 2 };
+  const inbox = (state: "seen" | "pending" | "deferred" | "presenting", selected: string[] = []) =>
+    runtimeInbox(summary(1, 19, 40), { ...detail(20, 30), data: {
+      inbox_at: 20,
+      attention: [{ scope: "background", task_name: "maintenance", state: "active", elapsed_seconds: 851, selected }],
+      pending_messages: [{ ...message, state }],
+    } });
+  expect(inbox("pending")).toMatchObject({ unseen: 2, attentionWait: 831 });
+  expect(inbox("seen").attentionWait).toBe(831);
+  expect(inbox("deferred").attentionWait).toBe(0);
+  expect(inbox("presenting").attentionWait).toBe(0);
+  expect(inbox("seen", ["a"]).attentionWait).toBe(0);
+  message.unhandled_seconds = 2;
+  expect(inbox("pending").attentionWait).toBe(0);
+});
+
 it("uses updated unseen times even when only the summary is polling", () => {
   const current = summary(3, 21, 25);
   const status = { ...current.data.status, inbox_revision: 4, oldest_unseen_seconds: 0 };

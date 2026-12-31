@@ -1366,6 +1366,37 @@ def test_output_retry_budget_uses_error_type_and_respects_configured_limit():
     assert retry_budget(ValueError("StructuredOutputError"), 0, 5, multiple=True) == (1, 0)
 
 
+async def test_provider_cooldown_preserves_attempts_and_samples_before_resuming(coordinator, store, monkeypatch):
+    from agent.llm.admission import RequestDeferred
+
+    ids = [await store.add(MemoryEntry(content=f"受限来源 {i}", memory_type=MemoryType.SEMANTIC)) for i in range(4)]
+    coordinator.config.sync_max_documents_per_group = 1
+    first = RequestDeferred(41, "rate")
+    extract = AsyncMock(side_effect=[first, RequestDeferred(1, "rate"), None, None, None, None])
+    monkeypatch.setattr(coordinator.client, "cognify", extract)
+    await coordinator._process_batch(await coordinator._claim_batch(0))
+    state = await coordinator.status()
+    assert extract.await_count == 1 and state.pending == 4
+    assert state.processing == state.retrying == state.failed == 0
+    recovery = coordinator.writer.recovery
+    assert recovery.blocked_until == first.resume_at
+    assert not await coordinator._claim_batch(0)
+    recovery.blocked_until = time.monotonic() - 1
+    assert not await coordinator._claim_batch(0, defer=True)
+    [trial] = await coordinator._claim_batch(0)
+    assert trial["attempts"] == 0
+    await coordinator._process_batch([trial])
+    assert 298 < recovery.remaining <= 300
+    assert not await coordinator._claim_batch(0)
+    recovery.blocked_until = time.monotonic() - 1
+    [trial] = await coordinator._claim_batch(0, sample=True)
+    assert trial["attempts"] == 0
+    await coordinator._process_batch([trial])
+    assert not recovery.needs_sample
+    await coordinator._process_batch(await coordinator._claim_batch(0))
+    assert (await coordinator.status()).synced == len(ids)
+
+
 async def test_output_cooldown_releases_untried_items_and_keeps_withdrawals_moving(coordinator, store, monkeypatch):
     async def add(index: int) -> int:
         return await store.add(MemoryEntry(content=f"独立来源 {index}", memory_type=MemoryType.SEMANTIC))

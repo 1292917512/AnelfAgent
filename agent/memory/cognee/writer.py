@@ -15,6 +15,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
+from agent.llm.admission import RequestDeferred
 from core.log import log
 
 from ..memory_store import MemoryStore
@@ -90,12 +91,19 @@ class ProjectionWriter:
                 memories.append(({**item, "payload": payload}, document))
 
         await self._process_deletes(deletes, baseline)
-        if memories:
-            await self._push_projection_groups(self.memory_dataset, memories, baseline, graph=False)
-        if graph_upserts and not self.recovery.remaining:
-            await self._process_graph_upserts(graph_upserts, baseline)
-        if self.recovery.remaining:
-            await self.store.release_cognee_sync_batch([item["queue_id"] for item in batch])
+        try:
+            if memories:
+                await self._push_projection_groups(self.memory_dataset, memories, baseline, graph=False)
+            if graph_upserts and not self.recovery.remaining:
+                await self._process_graph_upserts(graph_upserts, baseline)
+        except RequestDeferred as exc:
+            self.recovery.deferred(exc.resume_at)
+            log(f"Cognee 模型限流（{exc.reason}），暂停回填 {self.recovery.remaining:.1f}s，"
+                "保留队列与重试次数", "INFO", tag="思维")
+        else:
+            if not self.recovery.remaining:
+                return
+        await self.store.release_cognee_sync_batch([item["queue_id"] for item in batch])
 
     async def _complete_without_projection(self, item: dict[str, Any]) -> None:
         """无需投影的条目完成出队，保留已发布映射。"""
@@ -336,6 +344,8 @@ class ProjectionWriter:
             if additions:
                 self.recovery.succeeded()
             return True
+        except RequestDeferred:
+            raise
         except Exception as exc:
             self.last_error = error_text(exc)
             failed = {int(item["queue_id"]): item for item, _ in entries}

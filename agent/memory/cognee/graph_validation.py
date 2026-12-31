@@ -12,15 +12,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from functools import cache
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 from uuid import UUID
 
-from pydantic import Field, model_validator
-from pydantic_core import PydanticCustomError
+from pydantic import Field, ValidationError, model_validator
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
 if TYPE_CHECKING:
-    from cognee.shared.data_models import KnowledgeGraph
+    from cognee.shared.data_models import KnowledgeGraph as KnowledgeGraph
 
 
 @cache
@@ -35,20 +36,71 @@ def extraction_graph_model() -> type[KnowledgeGraph]:
         @model_validator(mode="after")
         def verify_links(self) -> Self:
             ids: set[str] = set()
+            names: dict[str, str | None] = {}
             for node in self.nodes:
                 if not node.id.strip() or not node.type.strip():
                     raise PydanticCustomError("blank_node_field", "Node id and type must be non-blank")
                 if node.id in ids:
                     raise PydanticCustomError("duplicate_node_id", "Use a unique id for every node")
                 ids.add(node.id)
-            for edge in self.edges:
+                if node.name.strip():
+                    names[node.name] = node.id if node.name not in names else None
+            errors: list[InitErrorDetails] = []
+            for index, edge in enumerate(self.edges):
                 if not edge.relationship_name.strip():
                     raise PydanticCustomError("blank_relationship_name", "Use a non-blank relationship_name")
-                if edge.source_node_id not in ids or edge.target_node_id not in ids:
-                    raise PydanticCustomError("unknown_node_id", "Both edge endpoints must exactly match node ids")
+                resolved: dict[str, str] = {}
+                for field in ("source_node_id", "target_node_id"):
+                    value = getattr(edge, field)
+                    if value in ids:
+                        continue
+                    # ID 优先。只有同一份输出内唯一且逐字相等的显式名称可以无损换成 ID。
+                    if node_id := names.get(value):
+                        resolved[field] = node_id
+                    elif len(errors) < 5:
+                        errors.append(InitErrorDetails(
+                            type=PydanticCustomError("unknown_node_id", "Use an id from nodes"),
+                            loc=("edges", index, field), input=None,
+                        ))
+                if resolved:
+                    self.edges[index] = edge.model_copy(update=resolved)
+            if errors:
+                raise ValidationError.from_exception_data(type(self).__name__, errors)
             return self
 
     return ExtractionGraph
+
+
+def join_graphs(first: KnowledgeGraph, second: KnowledgeGraph) -> KnowledgeGraph:
+    """两段的 ID 各自局部有效。保留全部属性、隐式名称和边方向，不推断跨段关系。"""
+    nodes = []
+    edges = []
+    shared: dict[str, str] = {}
+    for index, graph in enumerate((first, second)):
+        # SDK 在同一块内会为同名节点分配不同的实体。只复用两段各自唯一、属性完全一致的节点。
+        names = Counter(node.name or node.id for node in graph.nodes)
+        ids: dict[str, str] = {}
+        for node in graph.nodes:
+            name = node.name or node.id
+            key = node.model_dump_json(exclude={"id"})
+            if names[name] == 1 and key in shared:
+                ids[node.id] = shared[key]
+                continue
+            ids[node.id] = f"{index}/{node.id}"
+            if not index and names[name] == 1 and node.name:
+                shared[key] = ids[node.id]
+            nodes.append(node.model_copy(update={"id": ids[node.id], "name": name}))
+        for edge in graph.edges:
+            edges.append(edge.model_copy(update={
+                "source_node_id": ids[edge.source_node_id],
+                "target_node_id": ids[edge.target_node_id],
+            }))
+    model = extraction_graph_model()
+    data: dict[str, Any] = {"nodes": nodes, "edges": edges}
+    for field in ("summary", "description"):
+        if field in model.model_fields:
+            data[field] = "\n".join(getattr(graph, field) for graph in (first, second))
+    return model.model_validate(data)
 
 
 @cache
@@ -60,8 +112,9 @@ def graph_instructions() -> str:
         f"\n\nReturn one JSON object with keys {', '.join(extraction_graph_model().model_fields)}. "
         f"nodes is an array of objects with keys {', '.join(Node.model_fields)}. "
         f"edges is an array of objects with keys {', '.join(Edge.model_fields)}. "
-        "Use strings, unique nonblank ids and nonblank types. Each source_node_id and target_node_id "
-        "must exactly match a node id. Use a nonblank relationship_name. "
+        "Use short unique string ids, nonblank types, and concise factual descriptions. "
+        "Declare both endpoints in nodes before writing an edge. Copy their ids exactly into "
+        "source_node_id and target_node_id. Use a nonblank relationship_name. "
         "Extract only facts in the text. Use empty arrays when there is nothing to extract."
     )
 

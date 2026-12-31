@@ -19,9 +19,13 @@ from weakref import WeakKeyDictionary
 
 from tenacity import retry_if_exception, stop_after_attempt
 
+from agent.llm.retry import throttle_signal
+
 from .chat_routing import uses_responses
 from .errors import OutputLimitError, StructuredOutputError, retryable, safe_output_error
+from .extraction import extract_graph
 from .graph_validation import extraction_graph_model, graph_instructions
+from .model_requests import model_request
 from .output_format import bind_instructor
 
 _llm_slots: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
@@ -122,7 +126,7 @@ def install_llm() -> None:
         policy = getattr(method, "retry", None)
         if policy is not None:
             policy.stop = stop_after_attempt(3)
-            policy.retry = retry_if_exception(retryable)
+            policy.retry = retry_if_exception(lambda exc: throttle_signal(exc) is None and retryable(exc))
 
     native: Any = importlib.import_module(
         "cognee.infrastructure.llm.structured_output_framework.litellm_native.get_native_client")
@@ -163,22 +167,52 @@ def install_llm() -> None:
                 # Responses bridge 不使用 LiteLLM 的共享 SDK 会话，显式接回宿主网络策略。
                 client = ModelHTTPHandler(lambda: "system", 4, config.llm_args["timeout"])
                 kwargs["client"] = client
+            async def generate(part: str) -> Any:
+                async with model_request("chat"):
+                    if batch:
+                        batch.check()
+                    try:
+                        return await original_completion(part, system_prompt, response_model, **kwargs)
+                    except Exception as exc:
+                        public = safe_output_error(exc)
+                        if public is exc:
+                            raise
+                        raise public from None
+
             try:
-                return await original_completion(text_input, system_prompt, response_model, **kwargs)
+                if graph:
+                    return await extract_graph(text_input, generate)
+                return await generate(text_input)
             except Exception as exc:
-                # 在适配器完成重试后、SDK 记录流水线错误前截断包含生成正文的异常链。
-                public = safe_output_error(exc)
-                if batch and not batch.failure and isinstance(public, (StructuredOutputError, OutputLimitError)):
-                    batch.failure = str(public)
-                    batch.truncated = isinstance(public, OutputLimitError)
-                if public is exc:
-                    raise
-                raise public from None
+                if batch and not batch.failure and isinstance(exc, (StructuredOutputError, OutputLimitError)):
+                    batch.failure = str(exc)
+                    batch.truncated = isinstance(exc, OutputLimitError)
+                raise
             finally:
                 if client is not None:
                     await client.close()
 
     LLMGateway.acreate_structured_output = staticmethod(completion)
+
+
+def _schedule_embedding_engine(engine_type: type[Any]) -> None:
+    """复用 SDK 每次网络尝试的限速入口。过长输入递归拆分时，父请求已归还名额。"""
+    module: Any = importlib.import_module(engine_type.__module__)
+    original = getattr(module, "embedding_rate_limiter_context_manager", None)
+    if original is None or original.__module__ == __name__:
+        return
+
+    @asynccontextmanager
+    async def scheduled() -> AsyncIterator[None]:
+        async with original(), model_request("embedding"):
+            yield
+
+    module.embedding_rate_limiter_context_manager = scheduled
+    for name in ("embed_text", "_get_embedding"):
+        policy = getattr(getattr(engine_type, name, None), "retry", None)
+        if policy is not None:
+            policy.retry = policy.retry & retry_if_exception(lambda exc: throttle_signal(exc) is None)
+            policy.stop = policy.stop | stop_after_attempt(3)
 
 
 @cache
@@ -194,6 +228,10 @@ def install() -> None:
     @wraps(original_factory)
     def create_engine(*args: Any, **kwargs: Any) -> Any:
         engine = original_factory(*args, **kwargs)
+        _schedule_embedding_engine(type(engine))
+        transport = getattr(engine, "_client", None)
+        if transport is not None and hasattr(transport, "max_retries"):
+            transport.max_retries = 0
         _wrap_embed(engine)
         return engine
 
@@ -267,4 +305,5 @@ class _EmbeddingTransport:
 
     async def aembedding(self, **kwargs: Any) -> Any:
         kwargs.setdefault("drop_params", True)
+        kwargs["max_retries"] = 0
         return await self._module.aembedding(**kwargs)

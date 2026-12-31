@@ -50,17 +50,24 @@ export function runtimeInbox(statusQuery: Snapshot<AgentStatusResponse>, thinkin
   const timed = details.length > 0 && details.every((m) => m.kind && m.waiting_seconds != null);
   let wait = count ? status?.oldest_direct_wait_seconds ?? 0 : 0;
   let unseen = wait;
+  let unhandled = 0;
   if (timed) {
+    const selected = new Set(snapshot?.attention?.flatMap((frame) => frame.selected));
     if (latest) wait = 0;
     unseen = 0;
     for (const item of details) {
       if (item.kind === "activity") continue;
       if (latest) wait = Math.max(wait, item.waiting_seconds ?? 0);
       if (item.state === "pending") unseen = Math.max(unseen, item.unseen_seconds ?? item.waiting_seconds ?? 0);
+      if (!selected.has(item.scope) && item.state !== "deferred" && item.state !== "presenting") {
+        unhandled = Math.max(unhandled, item.unhandled_seconds ?? 0);
+      }
     }
   }
   if (count && !latest) unseen = status?.oldest_unseen_seconds ?? unseen;
-  return { count, wait, delayed: unseen >= 15, unseen, snapshot };
+  // 展示与接手分别计时。新补充不会抹掉已展示来信的等待，明确延后或正在处理时不报积压。
+  const attentionWait = Math.max(unseen >= 15 ? unseen : 0, unhandled >= 60 ? unhandled : 0);
+  return { count, wait, delayed: unseen >= 15, unseen, attentionWait, snapshot };
 }
 
 /** 终态信号只触发核对，队列里可能已经有新工作，不能直接把运行态写成空闲。 */

@@ -15,7 +15,8 @@ export function PendingTasks({ snapshot, wait, loading, error, retry }: { snapsh
       <div className="overview-pending">{[...attention].reverse().map((frame) =>
         <div key={frame.scope}>
           <span className="overview-pending-type" data-state={frame.state}>{t(`attention.${frame.state}`)}</span>
-          <span className="min-w-0 truncate text-sm" title={frame.scope}>{frame.scope}</span>
+          <span className="min-w-0 truncate text-sm" title={frame.scope}>{frame.task_name
+            ? t("attention.task", { name: frame.task_name }) : frame.scope}</span>
           {frame.elapsed_seconds > 0 && <span className="ml-auto shrink-0 text-xs text-muted tabular-nums">{t("attention.elapsed", { seconds: frame.elapsed_seconds })}</span>}
         </div>)}
       </div>

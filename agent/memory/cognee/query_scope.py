@@ -29,6 +29,8 @@ RELEASE_TIMEOUT = 2.0
 class QueryScope:
     identity: str = field(default_factory=lambda: uuid4().hex)
     releases: dict[int, Callable[[], Awaitable[object]]] = field(default_factory=dict)
+    # 只表示本轮同一工作进程已计算过该查询。向量本身及是否命中仍由 SDK 进程决定。
+    embedded: set[tuple[int, str]] = field(default_factory=set)
     recalls: dict[tuple[int, str, str], asyncio.Task[list[CogneeRecallItem]]] = field(default_factory=dict)
 
 
@@ -65,6 +67,7 @@ async def query_scope() -> AsyncIterator[None]:
                 task.cancel()
         await asyncio.gather(*scope.recalls.values(), return_exceptions=True)
         scope.recalls.clear()
+        scope.embedded.clear()
         results = await asyncio.gather(*(release() for release in scope.releases.values()), return_exceptions=True)
         for result in results:
             if isinstance(result, Exception):

@@ -20,7 +20,7 @@ from cognee.shared.rate_limiting import llm_rate_limiter_context_manager
 from litellm.exceptions import BadRequestError, UnprocessableEntityError
 from pydantic import BaseModel, ValidationError
 
-from .errors import StructuredOutputError, validation_summary
+from .errors import StructuredOutputError, correction_feedback
 from .graph_validation import extraction_graph_model
 from .output_format import graph_format, rejects_format, stopped_output
 
@@ -72,8 +72,7 @@ class NativeOutputAdapter(NativeLiteLLMAdapter):
             except ValidationError as error:
                 if attempt == 2:
                     raise StructuredOutputError.from_validation(error, attempt) from None
-                feedback = validation_summary(error)
-                messages.append({"role": "user", "content": f"Correct these JSON validation errors: {feedback}."})
+                messages.append({"role": "user", "content": correction_feedback(error)})
         raise StructuredOutputError("模型未返回符合要求的结构化结果")
 
     async def _acreate_structured(

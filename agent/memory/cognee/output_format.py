@@ -14,10 +14,9 @@ from dataclasses import dataclass
 from functools import cache, lru_cache, wraps
 from typing import Any
 
-from pydantic import ValidationError
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, stop_after_delay
 
-from .errors import FilteredOutputError, OutputLimitError, StructuredOutputError, validation_summary
+from .errors import FilteredOutputError, OutputLimitError, StructuredOutputError, correction_feedback
 from .graph_validation import extraction_graph_model
 
 
@@ -169,8 +168,7 @@ class _GraphRequest:
 
     def invalid(self, error: Exception) -> None:
         if not self.invalid_tool:
-            issues = validation_summary(error) if isinstance(error, ValidationError) else "json_invalid"
-            self.feedback = f"Regenerate the graph. Correct these JSON validation errors: {issues}."
+            self.feedback = correction_feedback(error)
 
     def correct(self, error: BaseException) -> bool:
         if self.stopped or not isinstance(error, Exception):

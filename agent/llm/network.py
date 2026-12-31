@@ -70,21 +70,39 @@ class _SessionTransport(httpx.AsyncBaseTransport):
     回退到全局代理策略的共享传输。
     """
 
+    def __init__(self, *, dedicated: bool = False) -> None:
+        self._dedicated = dedicated
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         client = _active_client.get()
         if client is None:
-            return await _shared_transport().handle_async_request(request)
-        # SDK 直接复用传输，须补上模型客户端自身的请求观察钩子。
-        for hook in client.event_hooks["request"]:
-            await hook(request)
-        return await client.network_transport.handle_async_request(request)
+            transport = _shared_transport()
+        else:
+            # SDK 直接复用传输，须补上模型客户端自身的请求观察钩子。
+            for hook in client.event_hooks["request"]:
+                await hook(request)
+            transport = client.network_transport
+        response = await transport.handle_async_request(request)
+        if response.status_code == 429 and (client is not None or self._dedicated):
+            # 部分 SDK 将显式零次重试回退到默认值。用 SDK 的响应控制头将退避交还宿主。
+            # 保留原状态、Retry-After 和正文，不向服务端发送此标记。
+            response.headers["x-should-retry"] = "false"
+        return response
 
 
 class _SessionClient(httpx.AsyncClient):
     """无连接资源的 SDK 会话入口，连接池由具体模型负责关闭。"""
 
-    def __init__(self) -> None:
-        super().__init__(transport=_SessionTransport(), trust_env=False, follow_redirects=True)
+    def __init__(self, *, dedicated: bool = False) -> None:
+        super().__init__(transport=_SessionTransport(dedicated=dedicated), trust_env=False, follow_redirects=True)
+
+
+def ensure_model_session(*, dedicated: bool = False) -> _SessionClient:
+    """宿主和独立索引进程复用同一套 SDK 会话策略，连接池仍按模型隔离。"""
+    with _session_lock:
+        if not isinstance(litellm.aclient_session, _SessionClient) or litellm.aclient_session.is_closed:
+            litellm.aclient_session = _SessionClient(dedicated=dedicated)
+        return litellm.aclient_session
 
 
 @contextmanager
@@ -93,10 +111,7 @@ def model_network(client: ModelHTTPClient | None) -> Iterator[_SessionClient | N
     if client is None:
         yield None
         return
-    with _session_lock:
-        if not isinstance(litellm.aclient_session, _SessionClient) or litellm.aclient_session.is_closed:
-            litellm.aclient_session = _SessionClient()
-        session = litellm.aclient_session
+    session = ensure_model_session()
     token = _active_client.set(client)
     try:
         yield session

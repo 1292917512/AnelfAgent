@@ -43,7 +43,7 @@ def isolate_retry(attempts: int, error: str, configured: int) -> bool:
 
 @dataclass(slots=True)
 class OutputRecovery:
-    """连续不同来源失败才冷却，冷却后先试一个来源。新模型只接管切换之前的输出错误。"""
+    """输出异常与模型限流在发布边界收敛。恢复先试一条，新模型只接管切换前的输出错误。"""
 
     previous: frozenset[tuple[str, int]] = frozenset()
     blocked_until: float = 0
@@ -72,6 +72,12 @@ class OutputRecovery:
         self.previous = frozenset()
         self.blocked_until = 0
         self.confirmed = True
+
+    def deferred(self, resume_at: float) -> None:
+        """只有完整发布才能确认恢复，防止前几次请求成功、末尾受限的批次反复从头抽取。"""
+        # 回滚、回收工作进程和复核旧快照的耗时也算在本次等待内。
+        minimum = time.monotonic() + 300.0 if self.probing else 0.0
+        self.blocked_until = max(minimum, resume_at)
 
     def failed(self, error: Exception, sources: frozenset[tuple[str, int]]) -> None:
         self.recovery_before_ns = 0

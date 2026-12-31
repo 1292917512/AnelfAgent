@@ -24,7 +24,7 @@ _EMBEDDING_TIMEOUT = "Embedding request timed out."
 _POLICY_MESSAGE = "模型服务拒绝本次内容抽取，保留原始记录"
 _GRAPH_ISSUE = re.compile(
     r"\b(?:(?:nodes|edges)(?:\.\d+\.(?:id|name|type|description|label|source_node_id|target_node_id|relationship_name))?"
-    r"(?: \((?:missing|string_type|model_type|list_type)\))?|duplicate_node_id|blank_node_field|"
+    r"(?: \((?:missing|string_type|model_type|list_type|unknown_node_id)\))?|duplicate_node_id|blank_node_field|"
     r"unknown_node_id|blank_relationship_name|json_invalid)(?![\w.])"
 )
 _POLICY_CODE = re.compile(r"""["'](?:code|type)["']\s*:\s*["'](?:cyber_policy|content_policy_violation)["']""")
@@ -164,6 +164,15 @@ def validation_summary(exc: ValidationError) -> str:
         code = issue["type"]
         fields.append(f"{path} ({code})" if path else code)
     return ", ".join(fields)
+
+
+def correction_feedback(exc: Exception) -> str:
+    """只返回字段位置、原因与可执行的格式要求，避免把失败生成或原文重发给模型。"""
+    issues = validation_summary(exc) if isinstance(exc, ValidationError) else "json_invalid"
+    instruction = f"Regenerate the graph. Correct these JSON validation errors: {issues}."
+    if "unknown_node_id" in issues:
+        instruction += " Copy endpoint ids verbatim from nodes[].id. Include each referenced node with its source facts."
+    return instruction
 
 
 def safe_output_error(exc: Exception) -> Exception:

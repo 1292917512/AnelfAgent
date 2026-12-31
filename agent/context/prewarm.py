@@ -16,6 +16,7 @@ from agent.context.cache_stats import cache_usage_tracker
 from agent.context.message_schema import normalize_for_send
 from agent.context.prefix_guard import prefix_guard
 from agent.llm import ChatModel
+from agent.llm.admission import maintenance_requests
 from agent.llm.llm_client import LLMClient
 from agent.llm.prompt_cache import decorate_messages, is_anthropic_wire, session_cache_key
 from agent.llm.request_observation import RequestObservation
@@ -79,11 +80,12 @@ async def prewarm_scope_cache(
                 messages, anthropic=is_anthropic_wire(client.config.litellm_model or "", api_type), api_type=api_type,
             ))
             usage: UsageInfo | None = None
-            async for delta in client.chat_stream(
-                messages, options={"max_tokens": 1}, tools=tools or None, request_observer=observer,
-            ):
-                if delta.usage is not None:
-                    usage = delta.usage
+            with maintenance_requests():
+                async for delta in client.chat_stream(
+                    messages, options={"max_tokens": 1}, tools=tools or None, request_observer=observer,
+                ):
+                    if delta.usage is not None:
+                        usage = delta.usage
             record.model = observer.model or client.config.model
             record.ready_at = time.monotonic()
             protocol = observer.protocol.value if observer.protocol else ""

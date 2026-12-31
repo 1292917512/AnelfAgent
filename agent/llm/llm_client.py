@@ -16,8 +16,8 @@ Token：减少简单识图的推理消耗，URL 结构纠错只重发给明确�
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import aclosing, contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import aclosing, asynccontextmanager, contextmanager
 from functools import partial
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, TypeVar
 from uuid import uuid4
@@ -29,6 +29,7 @@ from agent.llm import chat_tool_calls as _tc
 from agent.llm import model_info as _mi
 from agent.llm import probe as _probe
 from agent.llm import response_parsing as _rp
+from agent.llm.admission import RequestScheduler
 from agent.llm.builtin_recovery import BuiltinRun
 from agent.llm.builtin_tools import BuiltinPlan, plan_tools
 from agent.llm.changes import models_changed
@@ -208,8 +209,10 @@ class LLMClient(BaseEntity):
     _entity_version = "4.0.0"
     _entity_tags: List[str] = []
 
-    def __init__(self, config: Optional[LLMClientConfig] = None, **kwargs: Any) -> None:
+    def __init__(self, config: Optional[LLMClientConfig] = None, *, requests: RequestScheduler | None = None,
+                 **kwargs: Any) -> None:
         self.config = config or LLMClientConfig()
+        self.requests = requests or RequestScheduler()
         self.config_revision = uuid4().hex
         self.speed_scope = uuid4().hex
         self.temperature_scope = uuid4().hex
@@ -462,6 +465,7 @@ class LLMClient(BaseEntity):
         学习结果本次运行内缓存，同模型后续请求直接规避，实现新模型零配置
         自适应。每类修复各自收敛，循环不会无限重试。
         """
+        kwargs.setdefault("max_retries", 0)
         repaired_images = False
         while True:
             request = kwargs
@@ -1195,6 +1199,15 @@ class LLMClient(BaseEntity):
                 speed.actual = ""
                 speed.started = False
 
+    @asynccontextmanager
+    async def _chat_slot(self) -> AsyncIterator[None]:
+        """排队期间切换模型时，旧工作不得占用旧名额向新端点发送原请求。"""
+        revision = self.config_revision
+        async with self.requests.for_config(self.config, "chat").slot():
+            if revision != self.config_revision:
+                raise ProviderError("请求排队期间连接或模型配置已变更", code="changed")
+            yield
+
     async def chat(
             self,
             messages: list[dict],
@@ -1217,7 +1230,8 @@ class LLMClient(BaseEntity):
             while True:
                 self._check_recovery(builtin, speed)
                 try:
-                    result = await self._chat_once(messages, options, tools, tool_choice, observer)
+                    async with self._chat_slot():
+                        result = await self._chat_once(messages, options, tools, tool_choice, observer)
                     if builtin:
                         builtin.preserve_receipt(result, messages)
                     retry = builtin.recover(result, messages) if builtin else None
@@ -1290,7 +1304,10 @@ class LLMClient(BaseEntity):
             while True:
                 self._check_recovery(builtin, speed)
                 try:
-                    async with aclosing(self._chat_stream_once(messages, options, tools, tool_choice, observer)) as stream:
+                    async with (
+                        self._chat_slot(),
+                        aclosing(self._chat_stream_once(messages, options, tools, tool_choice, observer)) as stream,
+                    ):
                         async for delta in stream:
                             if builtin:
                                 builtin.preserve_receipt(delta, messages)
@@ -1516,6 +1533,10 @@ class LLMClient(BaseEntity):
         """当前模型和端点是否同时支持图文嵌入。"""
         return self.config.supports_vision and embedding_route(self.config).native is not None
 
+    @property
+    def embedding_cooldown(self) -> float:
+        return self.requests.for_config(self.config, "embedding").remaining
+
     async def embed(self, texts: list[str]) -> list[list[float]]:
         """按模型协议嵌入文本，按原输入顺序返回。"""
         native = embedding_route(self.config).native
@@ -1547,7 +1568,10 @@ class LLMClient(BaseEntity):
         results: list[list[float]] = []
         for offset in range(0, len(inputs), size):
             batch = inputs[offset:offset + size]
-            rows = await request(batch)
+            async with self.requests.for_config(self.config, "embedding").slot():
+                if revision != self.config_revision:
+                    raise InvalidEmbedding("向量请求排队期间模型配置已变更")
+                rows = await request(batch)
             if revision != self.config_revision:
                 raise InvalidEmbedding("向量请求期间模型配置已变更")
             results.extend(ordered_embeddings(rows, len(batch), dimensions))
@@ -1579,6 +1603,7 @@ class LLMClient(BaseEntity):
         self._apply_extra_headers(kwargs)
         if endpoint.client == "handler":
             kwargs["client"] = self._get_http_handler()
+        kwargs["max_retries"] = 0
         async with model_request(self._get_http_client(), endpoint, kwargs):
             resp = await litellm.aembedding(**kwargs)
         return resp.data

@@ -52,7 +52,6 @@ dependencies = [
     # 个人微信（Weixin / iLink Bot API）频道
     "cryptography>=50.0.2,<51",
     "qrcode>=7.4.0",
-    "aiolimiter>=1.2.1",
     "asyncpg>=0.32.0",
     "aiomysql>=0.3.2",
     "asyncssh>=2.24.0",

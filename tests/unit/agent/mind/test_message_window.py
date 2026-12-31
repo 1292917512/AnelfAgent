@@ -386,7 +386,7 @@ class _QueuedMind(FakeMind):
         return await super().execute_tool(tc)
 
 
-@pytest.mark.parametrize("decision", ["switch", "defer", "fail"])
+@pytest.mark.parametrize("decision", ["switch", "continue", "notifications_off", "defer", "fail"])
 async def test_reflection_receives_messages_and_drains_without_losing_work(
     conv_data: ConversationData, monkeypatch: pytest.MonkeyPatch, decision: str,
 ) -> None:
@@ -395,6 +395,7 @@ async def test_reflection_receives_messages_and_drains_without_losing_work(
     from core.conversation_scope import current_scope
 
     mind = _QueuedMind(conv_data)
+    mind.config.cross_channel_enabled = decision != "notifications_off"
     assistant = AgentAssistant(mind, heartbeat_enabled=False)
     reflection_entered, reflection_release = asyncio.Event(), asyncio.Event()
     reply_entered, reply_release = asyncio.Event(), asyncio.Event()
@@ -425,6 +426,8 @@ async def test_reflection_receives_messages_and_drains_without_losing_work(
                     raise RuntimeError("reflection model unavailable")
                 if decision == "switch":
                     return tool_result("", ["switch_session"], json.dumps({"scope": selected}))
+                if decision in {"continue", "notifications_off"}:
+                    return tool_result("", ["list_sessions"])
             return tool_result("", ["end_reply"])
         if scope == selected and len(sent) == 1:
             reply_entered.set()
@@ -461,8 +464,13 @@ async def test_reflection_receives_messages_and_drains_without_losing_work(
         await asyncio.wait_for(mind.driver.when_idle(), 3)
 
         notices = str(snapshots[reflection_scope][1])
-        assert all(message.text_content in notices for message in messages)
-        assert "[自主工作中的新消息]" in notices
+        if decision == "notifications_off":
+            task = str(snapshots[reflection_scope])
+            assert not any(message.text_content in task for message in [*messages, correction])
+            assert selected not in task and "[自主工作中的新消息]" not in task
+        else:
+            assert all(message.text_content in notices for message in messages)
+            assert "[自主工作中的新消息]" in notices
         assert Counter(mind.delivered_scopes) == Counter({m.entity_scope: 1 for m in messages})
         assert not mind.pfc.has_pending_tasks()
         for message in [*messages, correction]:
@@ -470,7 +478,7 @@ async def test_reflection_receives_messages_and_drains_without_losing_work(
             assert sum(message.text_content in str(item["content"]) for item in final if item["role"] == "user") == 1
         assert correction.text_content not in str(snapshots[selected][0])
         assert mind.tool_scopes.count((reflection_scope, "recall")) == 1
-        if decision == "switch":
+        if decision in {"switch", "continue", "notifications_off"}:
             resumed = snapshots[reflection_scope][2]
             assert order[:5] == [reflection_scope, reflection_scope, selected, selected, reflection_scope]
             assert "原自主任务：检查已有记录" in str(resumed)

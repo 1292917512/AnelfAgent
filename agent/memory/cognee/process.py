@@ -12,12 +12,14 @@ from typing import Any
 
 import psutil
 
+from agent.llm.admission import RequestDeferred, RequestLane
 from core.async_helper import finish_owned
 from core.log import log
 from core.path import project_root
 from core.process import ProcessGroup, spawn_owned_process
 
 from .diagnostics import WorkerDiagnostics, credential_values
+from .model_requests import HostPermits
 from .query_scope import RELEASE_TIMEOUT, current_query
 from .types import CogneePipelineError
 from .wire import encode
@@ -30,9 +32,12 @@ class WorkerCrashed(RuntimeError):
 
 
 class CogneeProcess:
-    def __init__(self, *, diagnostic_path: Path | None = None, commit: str = "") -> None:
+    def __init__(self, *, diagnostic_path: Path | None = None, commit: str = "",
+                 lanes: dict[str, RequestLane] | None = None) -> None:
         self.process: asyncio.subprocess.Process | None = None
         self._pending: dict[int, asyncio.Future[Any]] = {}
+        self._lanes = lanes or {}
+        self._permits: dict[int, HostPermits] = {}
         self._reader: asyncio.Task[None] | None = None
         self._sequence = 0
         self._write_lock = asyncio.Lock()
@@ -60,9 +65,10 @@ class CogneeProcess:
         return await self.call("initialize", config=config, chat=chat, embedding=embedding, timeout=120)
 
     @classmethod
-    async def probe_chat(cls, chat: dict[str, Any]) -> dict[str, int]:
+    async def probe_chat(cls, chat: dict[str, Any], *, lane: RequestLane) -> dict[str, int]:
         """在独立进程中测试草稿，凭据只走管道，不初始化索引或占用投影工作进程。"""
-        worker = cls()
+        lane.check_cooldown()
+        worker = cls(lanes={"chat": lane})
         try:
             await worker._spawn()
             # SDK 冷启动与模型测试分别计时，外层另含初始化预算。
@@ -117,7 +123,14 @@ class CogneeProcess:
                 future = self._pending.get(response["id"])
                 if future is None or future.done():
                     continue
-                if "error" in response:
+                permits = self._permits.get(response["id"])
+                if "permit" in response:
+                    if permits is None:
+                        raise RuntimeError("Cognee 请求未绑定模型调度")
+                    permits.receive(response)
+                elif permits and permits.deferred:
+                    future.set_exception(RequestDeferred(permits.deferred.remaining, "rate"))
+                elif "error" in response:
                     future.set_exception(CogneePipelineError("worker", response.get("error_class", ""), response["error"]))
                 else:
                     future.set_result(response.get("result"))
@@ -128,6 +141,15 @@ class CogneeProcess:
         for future in self._pending.values():
             if not future.done():
                 future.set_exception(error)
+
+    async def _send(self, request_id: int, **fields: Any) -> None:
+        process = self.process
+        if process is None or process.stdin is None or process.returncode is not None:
+            raise BrokenPipeError("Cognee 工作进程已退出")
+        message = json.dumps({"protocol": PROTOCOL_VERSION, "id": request_id, **fields}, ensure_ascii=False)
+        async with self._write_lock:
+            process.stdin.write((message + "\n").encode())
+            await process.stdin.drain()
 
     async def call(self, method: str, *args: Any, timeout: float = 30, **kwargs: Any) -> Any:
         process = self.process
@@ -142,15 +164,22 @@ class CogneeProcess:
             scope = current_query.get() if method == "recall" else None
             if scope is not None:
                 scope.releases[id(self)] = lambda: self.call("release_query", scope.identity, timeout=RELEASE_TIMEOUT)
-            message = json.dumps({"protocol": PROTOCOL_VERSION, "id": request_id, "method": method,
-                                  "query_scope": scope.identity if scope else "",
-                                  "args": encode(args), "kwargs": encode(kwargs)})
+            if self._lanes and method not in {"initialize", "close"}:
+                self._permits[request_id] = HostPermits(
+                    self._lanes, method not in {"recall", "probe_chat"},
+                    lambda ticket, delay: self._send(request_id, permit=ticket, delay=delay),
+                )
             async with asyncio.timeout(timeout):
-                async with self._write_lock:
-                    process.stdin.write((message + "\n").encode())
-                    await process.stdin.drain()
-                return await future
+                await self._send(request_id, method=method, query_scope=scope.identity if scope else "",
+                                 scheduled=request_id in self._permits, args=encode(args), kwargs=encode(kwargs))
+                result = await future
+                permits = self._permits.get(request_id)
+                if scope and permits and permits.embedded and args:
+                    scope.embedded.add((id(self), args[0]))
+                return result
         finally:
+            if permits := self._permits.pop(request_id, None):
+                permits.close()
             if self._diagnostics and method != "pipeline_progress":
                 self._diagnostics.write(f"rpc id={request_id} method={method} elapsed={time.monotonic() - started:.2f}s")
             self._pending.pop(request_id, None)

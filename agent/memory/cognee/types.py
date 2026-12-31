@@ -37,6 +37,9 @@ class CogneeAvailability(BaseModel):
     ready: bool
     configuration_required: bool = False
     extraction_revision: int = Field(default=0, exclude=True)
+    model_wait: float = Field(default=0, exclude=True)
+    model_busy: bool = Field(default=False, exclude=True)
+    model_recovering: bool = Field(default=False, exclude=True)
     version: str = ""
     reason: str = ""
 

@@ -19,6 +19,7 @@ from typing import Any, TypeVar
 from filelock import FileLock
 from pydantic import TypeAdapter
 
+from agent.llm.admission import RequestLane
 from core.log import log
 
 from ..projection import projection_dataset
@@ -29,7 +30,9 @@ from .errors import CogneeConfigError
 from .llm_bridge import resolve_chat_llm_config, summarize_resolved
 from .manifest import IndexManifest, MutationPlan
 from .model_config import extraction_changed, resolve_models, validate_models
+from .model_requests import model_lanes
 from .process import CogneeProcess, WorkerCrashed
+from .query_scope import current_query
 from .records import DatasetCatalog, DatasetRecord, DocumentRecord, IngestionResult, document_processed
 from .types import ChatProbeResult, CogneeAvailability, CogneeIndexBusy, CogneePipelineProgress, CogneeRecallItem
 from .wire import InputDocument, make_document
@@ -79,6 +82,7 @@ class CogneeClient:
         self._compact_rotation = 0
         self._chat_payload: dict[str, Any] = {}
         self._embedding_payload: dict[str, Any] = {}
+        self._lanes: dict[str, RequestLane] = {}
         self._resolved_chat: dict[str, Any] = {}
         self._resolved_embedding: dict[str, Any] = {}
         self._operation_lock = asyncio.Lock()
@@ -133,6 +137,7 @@ class CogneeClient:
     async def _configure(self) -> None:
         chat, embedding = resolve_models(self.config)
         if self._chat_payload != chat or self._embedding_payload != embedding:
+            self._lanes = model_lanes(chat, embedding)
             self._revision += 1
         # 首次启动、存储维护和其他设置保存均不重放已失败的抽取。
         if extraction_changed(self._chat_payload, chat):
@@ -162,7 +167,7 @@ class CogneeClient:
             raise CogneeConfigError("未知的 Cognee 抽取模型来源")
         payload = resolve_chat_llm_config(draft.normalized(), get_llm_manager())
         try:
-            result = await CogneeProcess.probe_chat(payload)
+            result = await CogneeProcess.probe_chat(payload, lane=model_lanes(payload, {})["chat"])
             return ChatProbeResult(model=payload["llm_model"], instructor_mode=draft.instructor_mode, **result)
         except Exception as exc:
             if isinstance(exc, TimeoutError) or getattr(exc, "error_class", "") in {"TimeoutError", "APITimeoutError"}:
@@ -244,6 +249,9 @@ class CogneeClient:
         return CogneeAvailability(installed=bool(version), enabled=self.config.enabled,
             ready=bool(self.config.enabled and self._configured and not self._fault),
             extraction_revision=self._extraction_revision,
+            model_wait=max((lane.remaining for lane in self._lanes.values()), default=0.0),
+            model_busy=any(lane.foreground_busy for lane in self._lanes.values()),
+            model_recovering=any(lane.recovering for lane in self._lanes.values()),
             configuration_required=self._configuration_required, version=version,
             reason=reason or self._fault or self._import_error)
 
@@ -280,7 +288,7 @@ class CogneeClient:
             if self._needs_recovery:
                 await self._recover()
             await _disk_job(self._checkpoints.mark_open)
-            self._process = CogneeProcess(diagnostic_path=self._checkpoints.control / "worker.log",
+            self._process = CogneeProcess(diagnostic_path=self._checkpoints.control / "worker.log", lanes=self._lanes,
                                           commit=self._checkpoints.state["committed"])
             # 启动期间另一个读取可能解析到新配置，当前进程只代表启动时的版本。
             revision = self._revision
@@ -436,6 +444,21 @@ class CogneeClient:
         if not task.cancelled() and (error := task.exception()) is not None:
             log(f"Cognee 读取收束: {type(error).__name__}", "DEBUG", tag="记忆")
 
+    def _check_recall_models(self, query: str, options: dict[str, Any]) -> None:
+        """只预检已知依赖。词法检索和本轮可能命中缓存的查询仍进入工作进程。"""
+        kind = str(options.get("query_type") or options.get("search_type") or "").upper()
+        if kind not in {"CHUNKS", "SUMMARIES", "GRAPH_COMPLETION", "GRAPH_COMPLETION_CONTEXT_EXTENSION"}:
+            return
+        generates = kind == "GRAPH_COMPLETION_CONTEXT_EXTENSION" or (
+            kind == "GRAPH_COMPLETION" and not options.get("only_context")
+        )
+        if generates and (chat := self._lanes.get("chat")):
+            chat.check_cooldown()
+        if embedding := self._lanes.get("embedding"):
+            scope = current_query.get()
+            if not scope or self._worker_revision != self._revision or (id(self._process), query) not in scope.embedded:
+                embedding.check_cooldown()
+
     async def _read_call(self, method: str, args: tuple[Any, ...], kwargs: dict[str, Any], limit: float,
                          wait_for_index: bool) -> Any:
         """客户端持有读取任务；取消后的回收仍持锁，调用方无需等待进程退出。"""
@@ -443,6 +466,9 @@ class CogneeClient:
             self._require_read_window()
         async with asyncio.timeout(limit):
             async with self._operation_lock:
+                # 排队期间也可能遇到限流。已知冷却时尚未接触索引，不启动进程或触发快照恢复。
+                if method == "recall":
+                    self._check_recall_models(args[0], kwargs)
                 try:
                     return await (await self._worker()).call(method, *args, timeout=limit, **kwargs)
                 except BaseException as exc:

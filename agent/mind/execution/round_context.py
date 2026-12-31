@@ -327,12 +327,16 @@ async def confirm_round_context(
         await emit_cross_channel_updates(notices, state.observed_cross_messages, state.iteration + 1)
 
 
-async def attend_pending_conversations(ctx: ExecutionContext, state: RoundState) -> None:
-    """在完整工具批次后处理选中的会话，并记录恢复事实。"""
-    if not ctx.mind.driver.has_session_attention(ctx.current_scope):
+async def attend_pending_conversations(
+    ctx: ExecutionContext, state: RoundState, *, waiting: tuple[str, int, int] | None = None,
+) -> None:
+    """在完整工具批次后处理指定会话或一条待办。独立来信沿用正常回复，不借用任务外发权限。"""
+    driver = ctx.mind.driver
+    automatic = not driver.has_session_attention(ctx.current_scope)
+    if automatic and (waiting is None or not driver.offer_waiting_input(ctx.current_scope, waiting)):
         return
-    work = ctx.mind.driver.service_session_attention(ctx.current_scope)
-    if ctx.mode == ThinkMode.REPLY:
+    work = driver.service_session_attention(ctx.current_scope)
+    if ctx.mode == ThinkMode.REPLY or automatic:
         # 暂停的会话收到停止请求时保留其信号，不取消另一个会话已经开始的操作。
         outcomes = await work
     else:
@@ -344,8 +348,10 @@ async def attend_pending_conversations(ctx: ExecutionContext, state: RoundState)
         outcomes = completed
     for scope, ok in outcomes:
         status = "回复执行已结束，送达情况以该会话回执为准" if ok else "回复执行失败，未确认送达"
+        # 未开启跨会话感知或预算不足时，任务也可以让路，但不能因此获得目标身份或正文。
+        target = "来信" if automatic else f"会话 {scope}"
         ctx.tool_chain.append({
-            "role": "system", "content": f"[返回原任务] {scope}：{status}。当前已恢复原任务上下文，请从已有进展继续。",
+            "role": "system", "content": f"[返回原任务] {target}：{status}。当前已恢复原任务上下文，请从已有进展继续。",
             "_layer": "tool_chain", "_source": {"origin": "session_resume"},
         })
-        ctx.execution_steps.append(f"→ 处理会话 {scope} 后返回原任务：{status}")
+        ctx.execution_steps.append(f"→ {target} 处理结束，返回原任务：{status}")

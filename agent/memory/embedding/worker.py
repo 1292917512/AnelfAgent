@@ -164,18 +164,22 @@ class EmbeddingWorker:
         while not self._closing:
             self._wake.clear()
             try:
+                if delay := self.embedder.cooldown:
+                    await wait_for_event(self._wake, delay)
+                    continue
                 if not self.embedder.available:
                     # 故障后通过 probe 探测恢复（available 失败后不会自行重置）
                     try:
                         recovered = await self.embedder.probe()
                     except Exception:
                         recovered = False
-                    if not recovered:
+                    if not recovered and not self.embedder.cooldown:
                         await self._sleep_backoff()
+                    if not recovered:
                         continue
                 processed = await self._drain_once()
                 self._backoff_seconds = 0.0
-                if processed:
+                if processed or self.embedder.cooldown:
                     continue
             except asyncio.CancelledError:
                 raise
@@ -190,6 +194,8 @@ class EmbeddingWorker:
         """每个已注册 backlog 各处理一批，返回本轮补全的向量总数。"""
         total = 0
         for name, handler in list(self._backlogs.items()):
+            if self.embedder.cooldown:
+                break
             try:
                 total += await handler(self.embedder, self._batch_size)
             except Exception as exc:

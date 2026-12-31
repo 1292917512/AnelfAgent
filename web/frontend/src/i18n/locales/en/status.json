@@ -16,6 +16,7 @@
   "pending": "Queued chats",
   "attention": {
     "focus": "Current work",
+    "task": "Task · {{name}}",
     "active": "In progress",
     "paused": "Paused",
     "selected": "Up next",

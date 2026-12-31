@@ -5,19 +5,38 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import time
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
 from channels._shared.state import channel_data_dir
 
 PASSIVE_WINDOW = 3600
+_WRITE_TIMEOUT = 5.0
+_writer = threading.Lock()
 
 
 def _digest(value: object) -> bytes:
     raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode()).digest()
+
+
+@contextmanager
+def _reservation_transaction(path: Path) -> Iterator[sqlite3.Connection]:
+    """同进程先排队再打开序号库，跨进程仍由 SQLite 仲裁。两次等锁共用一个时间预算。"""
+    deadline = time.monotonic() + _WRITE_TIMEOUT
+    if not _writer.acquire(timeout=_WRITE_TIMEOUT):
+        raise sqlite3.OperationalError("QQ 消息序号库写入繁忙，未能及时预留序号")
+    try:
+        remaining = max(0.0, deadline - time.monotonic())
+        with closing(sqlite3.connect(path, timeout=remaining)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+    finally:
+        _writer.release()
 
 
 def reserve_sequences(app_id: str, address: str, anchor: str, submission_id: str,
@@ -29,8 +48,7 @@ def reserve_sequences(app_id: str, address: str, anchor: str, submission_id: str
     if not count:
         raise ValueError("没有可发送的 QQ 消息段")
     path = Path(channel_data_dir("qqbot")) / "sequences.sqlite3"
-    with closing(sqlite3.connect(path, timeout=5)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    with _reservation_transaction(path) as db:
         db.execute("CREATE TABLE IF NOT EXISTS reservations ("
                    "source BLOB NOT NULL, submission TEXT NOT NULL, fingerprint BLOB NOT NULL, "
                    "last_seq INTEGER NOT NULL, expires INTEGER NOT NULL, "

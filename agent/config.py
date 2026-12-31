@@ -25,6 +25,10 @@ from core.path import ConfigPaths
 
 _ENV_PREFIX = "ANELF_"
 
+DEFAULT_MEMORY_TIME_DECAY_DAYS = 90
+DEFAULT_MEMORY_WARN_THRESHOLD = 4_000
+DEFAULT_MEMORY_MAX_PER_TYPE = 5_000
+
 _MIND_CONFIGS = {
     "mind/core": {
         "llm_stream_enabled": {
@@ -271,20 +275,22 @@ _MIND_CONFIGS = {
     },
     "memory/limits": {
         "memory_time_decay_days": {
-            "description": "记忆时间衰减天数",
-            "default": 30,
+            "title": "记忆时间衰减天数",
+            "description": "检索和遗忘评分中时间权重的半衰期，天数越大，旧记忆的权重下降越慢",
+            "default": DEFAULT_MEMORY_TIME_DECAY_DAYS,
             "advanced": True,
             "unit": "天",
         },
         "memory_warn_threshold": {
             "description": "记忆数量警告阈值",
-            "default": 200,
+            "default": DEFAULT_MEMORY_WARN_THRESHOLD,
             "advanced": True,
             "unit": "条",
         },
         "memory_max_per_type": {
-            "description": "每类记忆最大数量",
-            "default": 500,
+            "title": "每类记忆最大数量",
+            "description": "单类活跃记忆超出上限时，自动整理优先归档低分条目。永久记忆不受限",
+            "default": DEFAULT_MEMORY_MAX_PER_TYPE,
             "advanced": True,
             "unit": "条",
         },
@@ -353,14 +359,14 @@ class MindConfig:
     vector_search_batch_size: int = 500
     memory_recall_top_k: int = 5
     memory_recall_min_score: float = 0.1
-    memory_time_decay_days: int = 30
+    memory_time_decay_days: int = DEFAULT_MEMORY_TIME_DECAY_DAYS
     # temporal_scope 时间语义（state/episode 超期降权与过去时渲染）
     memory_state_past_days: int = 7
     memory_episode_past_days: int = 3
     memory_temporal_expired_weight: float = 0.5
     # 记忆管理配置
-    memory_warn_threshold: int = 200
-    memory_max_per_type: int = 500
+    memory_warn_threshold: int = DEFAULT_MEMORY_WARN_THRESHOLD
+    memory_max_per_type: int = DEFAULT_MEMORY_MAX_PER_TYPE
     # 便签整理配置
     heartbeat_max_entries: int = 50
     auto_consolidate_enabled: bool = True

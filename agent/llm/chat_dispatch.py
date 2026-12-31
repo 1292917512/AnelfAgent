@@ -18,6 +18,7 @@ from agent.llm.providers import DRIVERS, ProviderError
 from agent.llm.request_observation import RequestObservation, observation_kwargs
 from agent.llm.resilience import ErrorCategory, classify_llm_error, next_fallback_index
 from agent.llm.route_history import RouteTrace, failure_code
+from agent.llm.routing_policy import PURPOSES
 from agent.llm.types import ChatResult
 
 if TYPE_CHECKING:
@@ -285,9 +286,12 @@ class ChatDispatcher:
                 # 服务端要求等待超过采信上限则放弃当前候选转回退链；
                 # 其余瞬态错误：标准指数退避（均带抖动）
                 if classified.category == ErrorCategory.RATE_LIMIT:
+                    if PURPOSES[route_key].maintenance:
+                        raise exc
                     delay = jittered_backoff(attempt + 1, base_delay=5.0, max_delay=60.0)
-                    server_wait = parse_retry_after(exc)
-                    if server_wait is not None:
+                    server_wait = max(parse_retry_after(exc) or 0.0,
+                                      self.manager.requests.for_config(client.config, "chat").remaining)
+                    if server_wait:
                         if server_wait > RETRY_AFTER_WAIT_CAP:
                             safe = self.manager.safe_error(exc, client) or type(exc).__name__
                             self.warn(

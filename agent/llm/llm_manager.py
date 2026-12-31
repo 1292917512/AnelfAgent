@@ -31,6 +31,7 @@ from agent.delegation.profile import (
     parse_output_schema,
     valid_sub_agent_name,
 )
+from agent.llm.admission import RequestScheduler, maintenance_requests
 from agent.llm.changes import models_changed
 from agent.llm.chat_dispatch import ChatDispatcher, InputEstimator
 from agent.llm.config import DEFAULT_BASE_URLS, ModelRevisionConflict, ProviderConfig
@@ -107,6 +108,7 @@ class LLMManager(BaseEntity):
         self._providers: Dict[str, ProviderConfig] = {}
         self._provider_order: List[str] = []
         self._clients: Dict[str, LLMClient] = {}
+        self.requests = RequestScheduler()
         self._model_catalog = CustomModelCatalog()
         self._type_priorities: Dict[str, List[str]] = {}
         self._default_chat: str = ""
@@ -298,7 +300,7 @@ class LLMManager(BaseEntity):
         self._providers = parsed.providers
         self._provider_order = parsed.provider_order
         self._clients = {
-            mid: LLMClient(config=cfg) for mid, cfg in parsed.model_configs.items()
+            mid: LLMClient(config=cfg, requests=self.requests) for mid, cfg in parsed.model_configs.items()
         }
         self._type_priorities = parsed.type_priorities
         self._default_chat = parsed.default_chat
@@ -458,7 +460,7 @@ class LLMManager(BaseEntity):
         for mid, desired in parsed.model_configs.items():
             existing = self._clients.get(mid)
             if existing is None:
-                self._clients[mid] = LLMClient(config=desired)
+                self._clients[mid] = LLMClient(config=desired, requests=self.requests)
                 summary["models"]["added"].append(mid)
                 continue
             if existing.config == desired:
@@ -758,12 +760,13 @@ class LLMManager(BaseEntity):
         outer = request_observer.route_trace if request_observer else None
         trace = outer or self.route_history.begin(key, kind=model_type.value)
         try:
-            result = await ChatDispatcher(self, fallback_enabled, warning, info).run(
-                messages, trace=trace, route_key=key, options=options, tools=tools, tool_choice=tool_choice,
-                client=client, max_retries=max_retries, timeout=timeout, purpose=purpose, stream=stream,
-                record_usage=record_usage, model_type=model_type, allow_fallback=allow_fallback,
-                previous_failure=previous_failure, request_observer=request_observer, estimate_input=estimate_input,
-            )
+            with maintenance_requests(PURPOSES[key].maintenance):
+                result = await ChatDispatcher(self, fallback_enabled, warning, info).run(
+                    messages, trace=trace, route_key=key, options=options, tools=tools, tool_choice=tool_choice,
+                    client=client, max_retries=max_retries, timeout=timeout, purpose=purpose, stream=stream,
+                    record_usage=record_usage, model_type=model_type, allow_fallback=allow_fallback,
+                    previous_failure=previous_failure, request_observer=request_observer, estimate_input=estimate_input,
+                )
         except (Exception, asyncio.CancelledError) as exc:
             if outer is None:
                 trace.complete(error=exc, cancelled=isinstance(exc, asyncio.CancelledError))
@@ -1172,7 +1175,7 @@ class LLMManager(BaseEntity):
             self._write_config(document)
             if copy_from is not None:
                 prov.model_order = provider_row["model_order"]
-        client = LLMClient(config=cfg)
+        client = LLMClient(config=cfg, requests=self.requests)
         previous = self._clients.get(model_id)
         if previous is not None:
             self._close_stale_clients([previous])
@@ -1244,7 +1247,7 @@ class LLMManager(BaseEntity):
         detail = f"（配置加载失败: {self._load_error}）" if self._load_error else ""
         warning(f"无可用 LLM 客户端{detail}，调用时将返回明确配置错误", tag="模型")
         if self._empty_client is None:
-            self._empty_client = LLMClient(config=LLMClientConfig(name="_empty", base_url=""))
+            self._empty_client = LLMClient(config=LLMClientConfig(name="_empty", base_url=""), requests=self.requests)
         return self._empty_client
 
     @_config_write

@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 import pytest
 
+from agent.config import BotConfigProvider, get_config_provider
+from agent.memory.health import memory_warnings
 from agent.memory.memory_store import MemoryStore
 from agent.memory.memory_types import MemoryEntry, MemoryType
+from core.config import ConfigManager
+
+
+@pytest.fixture
+def memory_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BotConfigProvider:
+    ConfigManager.set("mind_config_path", str(tmp_path / "mind.json"))
+    monkeypatch.setattr("agent.config._provider", None)
+    return get_config_provider()
 
 
 def _entry(
@@ -37,10 +48,12 @@ class TestEffectiveScore:
         score = MemoryStore.compute_effective_score(e)
         assert score == pytest.approx(0.9, abs=0.01)
 
-    def test_decay_reduces_score(self) -> None:
-        fresh = _entry(importance=0.8, age_hours=0)
-        old = _entry(importance=0.8, age_hours=30 * 24)  # 一个半衰期
-        assert MemoryStore.compute_effective_score(old) < MemoryStore.compute_effective_score(fresh)
+    def test_decay_half_life(self, memory_config: BotConfigProvider) -> None:
+        entry = _entry(importance=0.8)
+        now = entry.timestamp + 90 * 86400
+        assert MemoryStore.compute_effective_score(entry, now) == pytest.approx(0.4)
+        memory_config.save_mind_config(memory_time_decay_days=30)
+        assert MemoryStore.compute_effective_score(entry, now) == pytest.approx(0.1)
 
     def test_access_reinforcement(self) -> None:
         plain = _entry(importance=0.5, access_count=0)
@@ -100,6 +113,24 @@ class TestForgetWeakMemories:
 
 
 class TestEnforceTypeLimits:
+    async def test_health_and_archival_follow_configured_limits(
+        self, store: MemoryStore, memory_config: BotConfigProvider,
+    ) -> None:
+        health = await store.get_health_status()
+        assert (health["warn_threshold"], health["max_per_type"]) == (4000, 5000)
+        assert not memory_warnings({"semantic": 3999, "episodic": 3999})
+        assert "数量较多" in memory_warnings({"semantic": 4000})[0]
+        assert "已达上限" in memory_warnings({"semantic": 5000})[0]
+
+        memory_config.save_mind_config(memory_warn_threshold=1, memory_max_per_type=2)
+        memory_config.reload()
+        for i in range(3):
+            await store.add(_entry(f"记忆{i}"))
+        assert await store.enforce_type_limits() == {"semantic": 1}
+        health = await store.get_health_status()
+        assert (health["warn_threshold"], health["max_per_type"]) == (1, 2)
+        assert "2/2" in health["warnings"][0]
+
     async def test_excess_removed(self, store: MemoryStore) -> None:
         for i in range(5):
             await store.add(_entry(f"记忆{i}", importance=0.1 * (i + 1)))

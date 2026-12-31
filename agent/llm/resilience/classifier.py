@@ -135,7 +135,7 @@ def classify_llm_error(exc: BaseException) -> ClassifiedError:
     """
     message = str(exc)
     msg_lower = message.lower()
-    status_code = getattr(exc, "status_code", None)
+    status_code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
 
     # ---- 超时 ----
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError, litellm.Timeout)):
@@ -155,7 +155,7 @@ def classify_llm_error(exc: BaseException) -> ClassifiedError:
     # ---- 限流及被网关包装为服务端错误的账户配额耗尽 ----
     # 必须先于溢出消息模式：TPM 限流文案（"too many tokens per minute" 类）
     # 会命中溢出模式，而 429 是瞬时限流，不该触发压缩
-    if isinstance(exc, litellm.RateLimitError) or _match_any(msg_lower, _QUOTA_EXHAUSTED_PATTERNS):
+    if status_code == 429 or isinstance(exc, litellm.RateLimitError) or _match_any(msg_lower, _QUOTA_EXHAUSTED_PATTERNS):
         return _classify_quota_error(msg_lower, status_code)
 
     # ---- 上下文超限（消息模式兜底：部分供应商把溢出包装成 400 文本）----

@@ -16,6 +16,7 @@
   "pending": "排队会话",
   "attention": {
     "focus": "当前思路",
+    "task": "任务 · {{name}}",
     "active": "处理中",
     "paused": "已暂停",
     "selected": "即将接手",

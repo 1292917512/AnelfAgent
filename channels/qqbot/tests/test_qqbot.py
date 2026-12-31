@@ -5,8 +5,10 @@ import base64
 import hashlib
 import io
 import json
+import sqlite3
 import time
 from collections.abc import AsyncIterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -1185,3 +1187,28 @@ async def test_sequence_store_failure_stops_before_http(bot: BotFixture, monkeyp
     monkeypatch.setattr("channels.qqbot.send.reserve_sequences", MagicMock(side_effect=OSError("存储不可用")))
     result = json.loads(await channel.send_text("group.group1", "消息", reply_to="incoming"))
     assert not result["success"] and len(traffic) == before
+
+
+async def test_sequence_contention_stops_before_http_and_releases_the_writer(
+    bot: BotFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from channels.qqbot import sequences
+
+    channel, traffic = bot
+    before = len(traffic)
+    with monkeypatch.context() as overrides:
+        overrides.setattr(sequences, "_WRITE_TIMEOUT", 0.05)
+        with closing(sqlite3.connect(tmp_path / "sequences.sqlite3")) as other:
+            other.execute("BEGIN IMMEDIATE")
+            blocked = await channel.send_text("group.group1", "消息", reply_to="incoming")
+            assert not json.loads(blocked)["success"]
+        assert not sequences._writer.locked()
+        with sequences._writer:
+            queued = await channel.send_text("group.group1", "消息", reply_to="incoming")
+            assert not json.loads(queued)["success"]
+        assert len(traffic) == before
+
+    result = await channel.send_text("group.group1", "消息", reply_to="incoming")
+    assert json.loads(result)["success"]
+    sent = [json.loads(r.content) for r in traffic[before:] if r.url.path.endswith("/messages")]
+    assert [part["msg_seq"] for part in sent] == [1]

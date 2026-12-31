@@ -23,6 +23,7 @@ from typing import Any, AsyncIterator, Dict, Optional
 
 import aiosqlite
 
+from agent.config import get_mind_config
 from agent.vector_space import VectorSource
 from core.entity import BaseEntity, EntityType
 from core.log import log
@@ -48,9 +49,6 @@ from .store._shared import (
     parse_metadata_json,
     row_to_entry,
     tombstone_disclosure,
-)
-from .store._shared import (
-    get_memory_config_value as _get_memory_config_value,
 )
 from .store.cognee_queue import ENTRY_KIND_MEMORY, CogneeSyncQueue
 from .store.connection import MemoryConnectionManager
@@ -1120,12 +1118,12 @@ class MemoryStore(BaseEntity):
         self,
         max_per_type: Optional[int] = None,
     ) -> Dict[str, int]:
-        """强制每类记忆数量上限：超出时删除该类有效分最低的条目。
+        """按类型归档超出上限的低分记忆，跳过受保护或已变更的条目。
 
-        permanent 类不受限。Returns: {type: 删除数量}
+        permanent 类不受限。Returns: {type: 归档数量}
         """
         if max_per_type is None:
-            max_per_type = int(_get_memory_config_value("memory_max_per_type", 500))
+            max_per_type = get_mind_config().memory_max_per_type
         db = await self._get_db()
         now = time.time()
         removed: Dict[str, int] = {}
@@ -1916,8 +1914,7 @@ class MemoryStore(BaseEntity):
         index_status = await self.get_index_status()
         total = sum(type_counts.values())
 
-        warn_threshold: int = _get_memory_config_value("memory_warn_threshold", 200)
-        max_per_type: int = _get_memory_config_value("memory_max_per_type", 500)
+        config = get_mind_config()
 
         from .health import memory_warnings
         warnings = memory_warnings(type_counts)
@@ -1927,8 +1924,8 @@ class MemoryStore(BaseEntity):
             "type_counts": type_counts,
             "archived_memories": await self.count_archived(),
             "tombstones": await self.count_tombstones(),
-            "warn_threshold": warn_threshold,
-            "max_per_type": max_per_type,
+            "warn_threshold": config.memory_warn_threshold,
+            "max_per_type": config.memory_max_per_type,
             "warnings": warnings,
             "has_warnings": len(warnings) > 0,
             "embedding_indexes": {"memory": self._conn.vectors.status()},

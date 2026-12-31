@@ -124,6 +124,17 @@ class MindDriver:
     def has_session_attention(self, origin: str) -> bool:
         return not self._closed and self.attention.has_targets(origin)
 
+    def offer_waiting_input(self, origin: str, pending: tuple[str, int, int]) -> bool:
+        """自主工作已有一次决策机会。显式切换、稍后处理、已投递或撤回都优先于普通来信调度。"""
+        if self._closed or self._mind._active_scopes or not self.attention.owns(origin):
+            return False
+        scope, key, ts = pending
+        signal = self._mind.pfc.get_pending_signal(scope)
+        item = signal.notice_item(key, ts) if signal else None
+        if item is None or item.deferred or self.attention.has_targets(origin):
+            return False
+        return self.request_session_attention(scope, origin=origin)
+
     async def service_session_attention(self, origin: str) -> list[tuple[str, bool]]:
         """在安全边界重新核实输入，已送达、已撤回及正在执行的会话无需重复处理。"""
         if not self.has_session_attention(origin):
@@ -135,6 +146,7 @@ class MindDriver:
                 and self._mind.pfc.has_pending_scope(scope))
 
     async def _attend(self, scope: str) -> bool:
+        from agent.artifacts import suspend_task_files
         from agent.mind.autonomous import Decision, DecisionType
         from agent.mind.decisions import execute_reply
         from core.activity import activity_owner
@@ -144,7 +156,10 @@ class MindDriver:
         self._mind._reflecting = False
         self._interleaved_cycle = True
         try:
-            with activity_owner(kind="conversation", label=scope, scope=scope, trigger="session_switch"):
+            with (
+                suspend_task_files(),
+                activity_owner(kind="conversation", label=scope, scope=scope, trigger="session_switch"),
+            ):
                 return await execute_reply(self._mind, Decision(type=DecisionType.REPLY, target=scope))
         except Exception as exc:
             log(f"会话切换回复失败 ({scope}): {exc}", "WARNING", tag="思维")

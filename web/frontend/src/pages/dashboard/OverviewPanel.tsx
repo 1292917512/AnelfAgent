@@ -41,7 +41,7 @@ export function OverviewPanel() {
   const thinkingQuery = useQuery({ ...runtimeThinkingQuery(), refetchInterval: runtimeIsIdle(statusQuery.data?.status) ? 10_000 : 3000 });
   const components = useQuery({ ...runtimeComponentsQuery(), refetchInterval: 10_000 });
   const statusInfo = statusQuery.isSuccess ? statusQuery.data.status : undefined;
-  const { count, wait, delayed, unseen, snapshot: thinking } = runtimeInbox(statusQuery, thinkingQuery);
+  const { count, wait, attentionWait, snapshot: thinking } = runtimeInbox(statusQuery, thinkingQuery);
   const phase = statusInfo?.mind_phase === "idle" && (count || statusInfo.queue_size) ? "queued" : statusInfo?.mind_phase;
   const tools = components.isSuccess ? components.data.structured?.tools : undefined;
   const health = statusQuery.isPending ? "loading" : statusQuery.isError ? "serviceUnavailable" : statusQuery.data?.ready ? "running" : "notReady";
@@ -80,7 +80,7 @@ export function OverviewPanel() {
         </div>
       </div>
       <div className="overview-inbox">
-        <SectionBoundary><AttentionPanel delayedSeconds={delayed ? unseen : 0} /></SectionBoundary>
+        <SectionBoundary><AttentionPanel delayedSeconds={attentionWait} /></SectionBoundary>
         <PendingTasks snapshot={thinking} wait={wait} loading={thinkingQuery.isPending || (!!count && !thinking?.pending_messages?.length)} error={thinkingQuery.error} retry={() => void thinkingQuery.refetch()} />
       </div>
       <SectionBoundary><DelegationsPanel /></SectionBoundary>

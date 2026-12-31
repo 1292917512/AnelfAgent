@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -91,6 +92,53 @@ def _pfc() -> PrefrontalCortex:
 
 
 class TestPfcScopeQueues:
+    async def test_handoff_rechecks_identity_and_keeps_task_files_with_their_owner(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        from agent.artifacts import capture_task_files, confirm_file_delivery, present_file
+        from agent.mind.autonomous import Decision
+        from agent.mind.driver import MindDriver
+        from core.activity import activity_owner
+
+        pfc = _pfc()
+        mind = SimpleNamespace(pfc=pfc, _active_scopes=set(), _reflecting=True)
+        driver = MindDriver(mind)
+        origin = "reflect:check"
+        first = MessageUser(uid="peer", adapter_key="webui", text_content="先看看", created_ts_ns=123)
+        other = MessageGroupUser(uid="peer", adapter_key="qq", group_id="3", text_content="闲聊")
+        await pfc.add_task(other)
+        assert pfc.next_direct_input() is None
+        await pfc.add_task(first)
+        before = pfc.next_direct_input()
+        assert before and pfc.consume_scope_task(first.entity_scope)
+        await pfc.add_task(MessageUser(uid="peer", adapter_key="webui", text_content="等一下", created_ts_ns=123))
+        after = pfc.next_direct_input()
+        assert after and after != before
+        file = tmp_path / "work.txt"
+        file.write_text("data", encoding="utf-8")
+        monkeypatch.setattr("agent.artifacts.workspace_root", lambda: str(tmp_path))
+
+        async def reply(_: object, decision: Decision) -> bool:
+            assert driver.current_work == "cycle" and not mind._reflecting
+            with pytest.raises(ValueError, match="仅可在任务"):
+                present_file(file.name)
+            confirm_file_delivery(str(file), decision.target, "from-chat")
+            return pfc.consume_scope_task(decision.target)
+
+        monkeypatch.setattr("agent.mind.decisions.execute_reply", reply)
+        with (
+            activity_owner(kind="task", label="核对文件", owner_id="check"),
+            capture_task_files("check", "owner") as run,
+            driver.attention.enter(origin, allow_root=True),
+        ):
+            assert driver.attention.snapshot()[0]["task_name"] == "check"
+            assert not driver.offer_waiting_input(origin, before)
+            assert driver.offer_waiting_input(origin, after)
+            assert await driver.service_session_attention(origin) == [(first.entity_scope, True)]
+            assert not driver.offer_waiting_input(origin, after)
+            assert not run.files and mind._reflecting and pfc.has_pending_scope(other.entity_scope)
+            assert present_file(file.name)["size"] == 4
+
     async def test_snapshot_consumption_preserves_newer_pending_message(self) -> None:
         pfc = _pfc()
         first = MessageUser(uid="1", adapter_key="qq", text_content="先检查", created_ts_ns=100)
@@ -375,15 +423,20 @@ class TestSwitchSession:
                 notice = await build_cross_channel_narrative(mind, origin)
                 pfc.observe_notifications(notice)
                 assert pfc.pending_conversations()[0]["state"] == "preview"
+                pending = pfc.next_direct_input()
+                assert pending and pending[0] == scope
                 assert mind.driver.request_session_attention(scope, origin=origin)
                 assert json.loads(await defer(scope, when="after_current"))["status"] == "deferred"
                 assert not mind.driver.has_session_attention(origin)
                 assert pfc.pending_conversations()[0]["state"] == "deferred"
+                assert pfc.next_direct_input() is None
+                assert pfc.pending_conversations()[0]["unhandled_seconds"] == 0
                 assert "麻烦你看看" not in str(await build_cross_channel_narrative(mind, origin))
                 await pfc.add_task(MessageUser(uid="peer", adapter_key="qq", text_content="先不用看了"))
                 assert json.loads(await defer(scope, when="after_current"))["count"] == 1
                 assert "先不用看了" in str(await build_cross_channel_narrative(mind, origin))
                 assert pfc.pending_conversations()[0]["state"] == "pending"
+                assert pfc.next_direct_input() and pending != pfc.next_direct_input()
                 assert pfc.get_unread_count(scope) == 2
         finally:
             reset_scope(token)
