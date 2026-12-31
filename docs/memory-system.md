@@ -611,14 +611,17 @@ Cognee 面板保存先校验模型参数和向量空间，再原子写入配置�
 ### 切换和测试抽取模型
 
 在「记忆 → Cognee → 模型与配置 → 抽取模型」中选择模型与结构化输出模式，点击「测试抽取」。
-可连续切换并测试，确认后再保存。每次测试在独立进程中用固定的 Ada 与 Acme 样例调用所选模型，
-校验 Ada 与 Acme 之间是否存在有效连边。请求及可能的重试会消耗模型额度。测试无需开启同步或配置
+可连续切换并测试，确认后再保存。每次测试在独立进程中用包含两条关联事实的固定样例调用所选模型，
+核对 Ada 与 Acme、Acme 与 Paris 两对实体是否都连通。请求及可能的重试会消耗模型额度。测试无需开启同步或配置
 向量模型，不保存草稿、不读取记忆、不写入索引。短样例通过后，长文本仍可能受输出上限或超时影响。
 
 测试与正式同步共用 Cognee 的图谱抽取提示词和 `KnowledgeGraph` 子类。正式同步明确选择
 `cognify(extractor="llm", graph_model=...)`，避免缺少密钥时自动启动本地演示抽取器。
+候选区在发布前不开放检索，设置 `early_chunk_indexing=False`。分块向量随抽取结果一起写入，
+避免在尚未抽取时就为整组文档请求向量。已提交索引的可见性与读取规则保持不变。
 模型必须显式返回 `nodes`、`edges`，同时保留提供商专用字段。正式同步允许没有可提取事实的文本返回
-两个空数组。字段缺失或名称错误会触发结构校验，避免被默认值当作成功的空图。
+两个空数组。节点标识必须唯一、非空，类型和关系名不能为空，关系两端必须匹配同一结果中的节点。
+缺字段、重复标识或悬空边会触发校验。图谱 JSON 纠错只反馈字段和错误类别，不回填猜测的事实。
 
 `POST /api/memory/cognee/test-chat` 的请求体直接使用完整的 `chat` 草稿，例如
 `{"source":"model","model_id":"模型管理中的 ID","instructor_mode":"json_mode"}`。
@@ -641,7 +644,7 @@ uv run --no-sync python -c "import asyncio; from services.memory import MemorySe
 
 | 选项 | 适用条件 |
 |---|---|
-| 自动（空值） | [Cognee 原生后端](https://docs.cognee.ai/setup-configuration/structured-output-backends) 根据 [LiteLLM 的能力判断](https://docs.litellm.ai/docs/completion/json_mode) 选择原生 Schema 或提示词加 JSON 对象。接口明确拒绝格式参数时，改用完整 Schema 提示词，沿用 Cognee 的校验与纠错。 |
+| 自动（空值） | [Cognee 原生后端](https://docs.cognee.ai/setup-configuration/structured-output-backends) 根据 [LiteLLM 的能力判断](https://docs.litellm.ai/docs/completion/json_mode) 选择原生 Schema 或提示词加 JSON 对象。接口明确拒绝格式参数时，图谱仍保留由实际类型生成的字段说明并在本地校验。 |
 | JSON Schema | 端点支持图谱所需的 Schema，但自动模式未识别时可显式指定。Instructor 会传递结构定义，严格约束还取决于协议和端点。参见 [OpenAI](https://developers.openai.com/api/docs/guides/structured-outputs) 与[千问](https://help.aliyun.com/zh/model-studio/qwen-structured-output)。 |
 | JSON 对象 | 适合支持 [JSON 模式](https://api-docs.deepseek.com/guides/json_mode/) 但不接受图谱 Schema 的端点。只约束 JSON 语法，字段由提示词和本地校验保证。 |
 | 提示词 JSON（`markdown_json_mode`） | 适合拒绝 `response_format` 或强制工具调用的端点。[Instructor](https://python.useinstructor.com/modes-comparison/) 把约束写入提示词并验证结果，可能需要额外的输入 token 和重试。 |
@@ -660,8 +663,9 @@ uv run --no-sync python -c "import asyncio; from services.memory import MemorySe
 - [Ollama](https://docs.ollama.com/api/openai-compatibility) 的原生路径使用服务根地址，
   Instructor 使用 `/v1` 兼容地址。Anthropic 保留代理前缀并只追加一次 `/v1/messages`。
   [Cohere Chat](https://docs.cohere.com/v2/reference/chat) 需要完整的 `/v2/chat` 地址。
-- 测试及正式抽取共用宿主选择的连接配置。独立工作进程显式清空 SDK 的 `LLM_EXTRACTION_*`
-  覆盖，避免环境把请求改送其他模型。自定义参数按字段合并，禁止覆盖路由、输出协议或伪造响应。
+- 测试及正式抽取共用宿主选择的连接配置。工作进程清空 SDK 的抽取、摘要、查询阶段覆盖与备用模型。
+  自定义参数按字段合并，禁止覆盖路由、输出协议或伪造响应。显式指定的模型无效时等待修正。
+  图谱 Schema 优先使用严格约束。端点明确拒绝 `strict` 时只移除严格标志，仍使用相同模型与 Schema 模式。
   变更适配器需同时验证选项、真实 SDK 转换后的 HTTP 请求以及连续切换后的有效配置。
 
 ### 召回与模型预算
@@ -839,6 +843,16 @@ NodeSet 结构连接 `belongs_to_set`，保留实际关系；缺少或无效归�
 模型明确拒绝内容或超过窗口时，多来源批次只在原有预算内缩小分组，若还有最后一次重试，
 按来源独立验证，不拆分同一来源的关系分片。单一来源被拒后直接保留在失败队列中，
 原生记忆与已确认映射不变。拒绝原因只保留错误类别和通用说明。
+
+图谱输出结构错误与截断分别标记为 `structure` 和 `output_limit`。原子发布组一旦确认无法发布，
+同组尚未发出的生成请求停止。结构错误在队列中至少间隔 30 秒再试，单来源最多两次发布，
+多来源最多三次并缩小分组，配置的次数上限更低时按配置执行。单来源截断等待调整输出预算。
+连续两组无共同来源的输出异常使抽取暂停五分钟，撤回仍可处理。到期先试一个来源，仍失败时
+冷却三十分钟。状态字段 `extraction_resume_at` 与磁盘写入熔断相互独立。
+
+运行中更换有效的抽取目标、输出模式或生成参数后优先处理当前任务。处于就绪代际且无到期任务时，
+只恢复变更前的输出异常，先确认一个来源完成新投影，再逐批恢复。保留历史尝试次数，失败时停止
+继续恢复旧记录。单纯重启、相同配置保存、轮换密钥和调整超时均不触发旧记录重放。
 
 记忆管理的 Cognee 面板可按队列 ID 处理单条同步异常。AI 通过 `cognee_status` 查看
 `issues`，按 `next_after` 翻页，使用 `resolve_cognee_sync(queue_id, revision, action)`

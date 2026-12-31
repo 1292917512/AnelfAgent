@@ -508,6 +508,8 @@
         "context": "Model context limit exceeded",
         "timeout": "Processing timed out",
         "rate_limit": "Rate limited",
+        "structure": "Graph validation failed. The source was preserved.",
+        "output_limit": "Extraction was truncated. Check the output and reasoning budgets.",
         "access": "Model access failed",
         "other": "Processing failed. See the latest error."
       },
@@ -553,6 +555,7 @@
       "stopped": "The sync task is not running. The queue is preserved; retry sync and check Last error for the specific cause.",
       "retrying": "{{count}} previously failed items remain in the automatic retry queue.",
       "retryAfter": "Earliest eligible retry: {{time}} (processed in queue order)",
+      "extractionCooling": "Extraction failed for multiple sources. One source will be tried after {{time}}. Withdrawals continue.",
       "configPending": "New model/settings saved; waiting for the current batch to finish. This batch may still use the previous model.",
       "batch": "Current batch: {{count}} source records · highest attempt {{attempt}}",
       "elapsed": "Batch elapsed: {{time}}",

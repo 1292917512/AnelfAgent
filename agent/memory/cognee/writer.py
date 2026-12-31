@@ -24,7 +24,8 @@ from ..store.cognee_queue import ENTRY_KIND_GRAPH_NODE
 from ..store.projection_state import ProjectionBaseline
 from .config import CogneeConfig
 from .documents import ProjectionDocument, memory_document
-from .errors import error_text, issue_reason, retryable
+from .errors import error_text
+from .output_recovery import OutputRecovery, isolate_retry, retry_budget
 from .ports import ProjectionBackend
 from .progress import ProjectionProgress
 from .wire import InputDocument
@@ -42,6 +43,7 @@ class ProjectionWriter:
         self._after_write = after_write
         self.last_error = ""
         self.progress = ProjectionProgress()
+        self.recovery = OutputRecovery()
 
     @property
     def memory_dataset(self) -> str:
@@ -90,8 +92,10 @@ class ProjectionWriter:
         await self._process_deletes(deletes, baseline)
         if memories:
             await self._push_projection_groups(self.memory_dataset, memories, baseline, graph=False)
-        if graph_upserts:
+        if graph_upserts and not self.recovery.remaining:
             await self._process_graph_upserts(graph_upserts, baseline)
+        if self.recovery.remaining:
+            await self.store.release_cognee_sync_batch([item["queue_id"] for item in batch])
 
     async def _complete_without_projection(self, item: dict[str, Any]) -> None:
         """无需投影的条目完成出队，保留已发布映射。"""
@@ -214,10 +218,12 @@ class ProjectionWriter:
         published = False
         sources = {int(item["queue_id"]): item for item, _ in entries}
         for group in _publication_groups(entries, baseline, self.config):
+            if self.recovery.remaining:
+                break
             group_sources = {int(item["queue_id"]): item for item, _document in group}
             with self.progress.batch(list(group_sources.values())):
                 published |= await self._push_projection_group(dataset_name, group, baseline, graph=graph)
-        if published:
+        if published and not self.recovery.remaining:
             with self.progress.batch(list(sources.values())):
                 self.progress.stage("enhance", dataset_name=dataset_name, timeout=self.config.pipeline_timeout_seconds)
                 try:
@@ -239,6 +245,7 @@ class ProjectionWriter:
         stage = "prepare"
         started = time.monotonic()
         self.progress.stage(stage, dataset_name=dataset_name)
+        additions: list[InputDocument] = []
         try:
             data_items: list[InputDocument] = []
             sources: dict[int, list[int]] = defaultdict(list)
@@ -273,7 +280,6 @@ class ProjectionWriter:
                     raise RuntimeError("Cognee 投影缺少稳定文档 ID")
                 data_items.append(data_item)
             existing_ids = {identity for _, identity in existing}
-            additions: list[InputDocument] = []
             staging: list[tuple[str, int, str, str]] = []
             for (item, document), data_item in zip(entries, data_items, strict=True):
                 data_id = str(_value(data_item, "data_id", ""))
@@ -327,16 +333,21 @@ class ProjectionWriter:
                     content_hash=item.get("projection_hash", document.fingerprint),
                     documents_json=json.dumps(documents, ensure_ascii=False),
                 )
+            if additions:
+                self.recovery.succeeded()
             return True
         except Exception as exc:
             self.last_error = error_text(exc)
             failed = {int(item["queue_id"]): item for item, _ in entries}
+            self.recovery.failed(exc, frozenset((item["entry_kind"], item["entry_id"]) for item in failed.values()))
             first = next(iter(failed.values()))
             queue = f"queue_id={first['queue_id']}，" if len(failed) == 1 else ""
+            cooling = self.recovery.remaining
+            pause = f"暂停抽取 {cooling:.0f}s，" if cooling else ""
             log(
                 f"Cognee 同步失败 [stage:{stage}][dataset:{dataset_name}] "
                 f"{queue}第 {int(first.get('attempts', 0)) + 1} 次，"
-                f"{len(failed)} 条来源 / {len(entries)} 篇文档，"
+                f"{len(failed)} 条来源 / {len(entries)} 篇文档，变更 {len(additions)} 篇，{pause}"
                 f"耗时 {time.monotonic() - started:.1f}s: {self.last_error}",
                 "WARNING", tag="思维",
             )
@@ -348,13 +359,12 @@ class ProjectionWriter:
         self, item: dict[str, Any], error: str | Exception, *, multiple_sources: bool = False,
     ) -> None:
         self.last_error = error_text(error) if isinstance(error, Exception) else error
-        can_retry = not isinstance(error, Exception) or retryable(error, multiple_sources=multiple_sources)
-        attempts = int(item.get("attempts", 0))
-        delay = min(300.0, 2.0 ** min(attempts, 8))
+        limit, delay = retry_budget(error, int(item.get("attempts", 0)), self.config.max_retries,
+                                    multiple=multiple_sources)
         await self.store.fail_cognee_sync(
             item["queue_id"],
             self.last_error,
-            max_retries=self.config.max_retries if can_retry else 1,
+            max_retries=limit,
             retry_delay_seconds=delay,
         )
 
@@ -386,8 +396,7 @@ def _source_groups(
     for item in items:
         attempts = max(0, int(item.get("attempts", 0)))
         # 最后一次内容类重试按来源确认，避免同批另一条被拒时误判正常来源。
-        isolate = (attempts > 0 and attempts + 1 >= config.max_retries
-                   and issue_reason(item.get("last_error", "")) in {"policy", "context"})
+        isolate = isolate_retry(attempts, item.get("last_error", ""), config.max_retries)
         cohorts[attempts, isolate].append(item)
     for (attempts, isolate), cohort in cohorts.items():
         if isolate:

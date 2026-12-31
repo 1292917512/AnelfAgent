@@ -999,8 +999,10 @@ class MemoryService:
         from agent.memory.cognee.runtime import get_cognee_coordinator
 
         chat = values.get("chat")
-        if isinstance(chat, dict) and "source" in chat and chat["source"] not in MODEL_SOURCES:
-            raise ValueError("未知的 Cognee 抽取模型来源")
+        for key, label in (("chat", "抽取"), ("embedding", "向量")):
+            model = values.get(key, {})
+            if not isinstance(model, dict) or ("source" in model and model["source"] not in MODEL_SOURCES):
+                raise ValueError(f"未知的 Cognee {label}模型来源")
         current = load_cognee_config().to_dict()
         for key, value in values.items():
             if isinstance(value, dict) and isinstance(current.get(key), dict):

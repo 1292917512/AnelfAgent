@@ -27,6 +27,7 @@ _RESERVED = frozenset({
     "custom_llm_provider", "client", "http_client", "aws_bedrock_runtime_endpoint", "azure_endpoint",
     "response_model", "response_format", "tools", "tool_choice", "stream", "max_retries",
     "mock_response", "mock_tool_calls", "fallbacks", "context_window_fallback_dict", "model_list", "max_output_tokens",
+    "fallback_model", "fallback_api_key", "fallback_endpoint", "num_retries", "hooks",
 })
 _BODY_RESERVED = _RESERVED | {
     "max_tokens", "max_completion_tokens", "timeout", "extra_headers",

@@ -10,6 +10,18 @@ from .embedding_identity import validate_embedding
 from .llm_bridge import CogneeConfigError, resolve_chat_llm_config, resolve_embedding_llm_config
 
 
+def extraction_changed(previous: dict[str, Any], current: dict[str, Any]) -> bool:
+    """只有影响生成结果的模型、输出模式或参数变更才允许恢复旧失败。"""
+    if not previous or previous == current:
+        return False
+    keys = ("llm_provider", "llm_model", "llm_endpoint", "llm_api_version",
+            "structured_output_framework", "llm_instructor_mode", "llm_max_completion_tokens")
+    if any(previous.get(key) != current.get(key) for key in keys):
+        return True
+    old, new = previous.get("llm_args", {}), current.get("llm_args", {})
+    return any(old.get(k) != new.get(k) for k in (old.keys() | new.keys()) - {"timeout", "extra_headers"})
+
+
 def resolve_models(config: CogneeConfig) -> tuple[dict[str, Any], dict[str, Any]]:
     from agent.llm import get_llm_manager
 

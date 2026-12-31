@@ -643,6 +643,40 @@ async def test_management_read_waits_for_safe_window_instead_of_reporting_config
     assert await asyncio.wait_for(read, timeout=1) == [{"id": "dataset", "name": "global"}]
 
 
+def test_invalid_existing_config_cannot_start_automatic_model_selection(tmp_path, monkeypatch):
+    from agent.memory.cognee.config import load_cognee_config
+    from core.path import ConfigPaths
+
+    path = tmp_path / "cognee.json"
+    monkeypatch.setattr(ConfigPaths, "COGNEE_CONFIG", str(path))
+    assert load_cognee_config().enabled
+    for malformed in ('{"chat":', '{"chat":null}', '{"embedding":"invalid"}'):
+        path.write_text(malformed, encoding="utf-8")
+        assert not load_cognee_config().enabled
+        assert path.read_text(encoding="utf-8") == malformed
+
+
+async def test_extraction_config_is_stable_during_publication_and_tracks_only_generation_changes(tmp_path, monkeypatch):
+    client = CogneeClient(CogneeConfig(data_root=str(tmp_path)))
+    chat = {"llm_model": "first", "llm_args": {"timeout": 45}}
+    monkeypatch.setattr("agent.memory.cognee.client.resolve_models", lambda _: (copy.deepcopy(chat), {}))
+    assert (await client.initialize()).extraction_revision == 0
+    chat.update(llm_api_key="rotated", llm_args={"timeout": 90, "extra_headers": {"custom": "value"}})
+    client.reconfigure(client.config)
+    assert (await client.initialize()).extraction_revision == 0
+    client._phase = "writing"
+    chat["llm_model"] = "second"
+    assert (await client.initialize()).extraction_revision == 0
+    assert client.resolved_info["chat"]["model"] == "first"
+    client._phase = "idle"
+    assert (await client.initialize()).extraction_revision == 1
+    assert client.resolved_info["chat"]["model"] == "second"
+    client.reconfigure(client.config)
+    assert (await client.initialize()).extraction_revision == 1
+    chat["llm_max_completion_tokens"] = 4096
+    assert (await client.initialize()).extraction_revision == 2
+
+
 async def test_cancelled_transaction_does_not_publish(tmp_path, monkeypatch):
     client = CogneeClient(CogneeConfig(data_root=str(tmp_path)))
     checkpoints = IndexCheckpoints(tmp_path)

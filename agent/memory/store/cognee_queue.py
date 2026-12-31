@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from typing import Any, Dict, Optional
 
 import aiosqlite
@@ -179,15 +180,16 @@ class CogneeSyncQueue:
         )
         return await cursor.fetchone() is None
 
-    async def claim_batch(self, limit: int) -> list[Dict[str, Any]]:
+    async def claim_batch(self, limit: int, *, withdrawals_only: bool = False) -> list[Dict[str, Any]]:
         """领取一批可执行投影任务，避免同进程重复消费。"""
         db = await self._conn.get_db()
         now_ns = time.time_ns()
+        operations = "AND operation='delete' " if withdrawals_only else ""
         async with self._conn.tx(db):
             cursor = await db.execute(
                 "SELECT id, entry_kind, entry_id, operation, payload_json, attempts, last_error "
                 "FROM cognee_sync_queue WHERE status='pending' AND next_retry_ns<=? "
-                "ORDER BY id LIMIT ?", (now_ns, max(1, limit)),
+                f"{operations}ORDER BY id LIMIT ?", (now_ns, max(1, limit)),
             )
             rows = await cursor.fetchall()
             if not rows:
@@ -215,6 +217,12 @@ class CogneeSyncQueue:
                 "last_error": str(row["last_error"] or ""),
             })
         return result
+
+    async def release(self, queue_ids: list[int]) -> None:
+        """归还因冷却未执行的在途项，不增加次数或复活已被更新取代的请求。"""
+        db = await self._conn.get_db()
+        async with self._conn.tx(db):
+            await recover_interrupted(db, queue_ids=queue_ids)
 
     async def requeue_stale(self, stale_after_seconds: float = 900.0) -> int:
         """回收卡死的投影任务：processing 超过阈值时间的重置为 pending。
@@ -387,6 +395,30 @@ class CogneeSyncQueue:
                 (time.time_ns(),),
             )
         return cursor.rowcount or 0
+
+    async def resume_failed(self, before_ns: int, eligible: Callable[[str], bool], limit: int) -> int:
+        """按旧版本恢复符合条件的失败写入，保留预算。筛选时不持有写锁、不读取正文。"""
+        db = await self._conn.get_db()
+        selected: list[tuple[int, int]] = []
+        async with db.execute(
+            "SELECT id, updated_ns, last_error FROM cognee_sync_queue "
+            "WHERE status='failed' AND operation='upsert' AND updated_ns<? ORDER BY id", (before_ns,),
+        ) as rows:
+            async for row in rows:
+                if eligible(row["last_error"]):
+                    selected.append((row["id"], row["updated_ns"]))
+                    if len(selected) >= limit:
+                        break
+        if not selected:
+            return 0
+        async with self._conn.tx(db):
+            now = time.time_ns()
+            cursor = await db.executemany(
+                "UPDATE cognee_sync_queue SET status='pending', next_retry_ns=0, updated_ns=? "
+                "WHERE id=? AND updated_ns=? AND status='failed'",
+                [(now, *item) for item in selected],
+            )
+        return cursor.rowcount
 
     async def enqueue_backfill(self, *, limit: int = 0) -> int:
         """回填活跃记忆与关系节点；原始归档、计划、合并行不进入活跃索引。"""

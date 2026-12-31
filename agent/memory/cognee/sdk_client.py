@@ -1,8 +1,8 @@
 """仅在工作进程装配的 Cognee 适配器：SDK 类型、配置和资源释放。
 
-模型看到什么：手动测试使用固定虚构事实和 Cognee 的 KnowledgeGraph 结构，不读取真实记忆。
+模型看到什么：手动测试使用一个含两条关联事实的固定样例和实际抽取结构，不读取真实记忆。
 token 影响：每次测试增加一次短样例抽取及适配器可能的校验重试，沿用所选模型预算。
-缓存影响：测试进程独立，不修改主对话前缀或正在运行的抽取配置。
+缓存影响：测试进程独立，不修改主对话前缀。图谱与分块向量一起发布，省去候选区预索引。
 """
 
 from __future__ import annotations
@@ -227,15 +227,14 @@ class SDKClient:
         started = time.monotonic()
         with self._chat_env, pipeline_stage("extraction"):
             async with asyncio.timeout(chat["llm_args"]["timeout"]):
-                graph = await extract_content_graph("Ada works at Acme.", graph_model)
+                graph = await extract_content_graph("Ada works at Acme. Acme is based in Paris.", graph_model)
         if not isinstance(graph, graph_model):
             raise ValueError("Cognee 未返回预期的抽取图结构")
-        names = {node.id: node.name.strip().casefold() for node in graph.nodes}
-        if not any(
-            {names.get(edge.source_node_id), names.get(edge.target_node_id)} == {"ada", "acme"}
-            and edge.relationship_name.strip() for edge in graph.edges
-        ):
-            raise ValueError("抽取结果缺少 Ada 与 Acme 之间的有效关系，请调整结构化输出模式或输出上限")
+        names = {node.id: (node.name or node.id).strip().casefold() for node in graph.nodes}
+        links = {frozenset((names.get(edge.source_node_id), names.get(edge.target_node_id)))
+                 for edge in graph.edges if edge.relationship_name.strip()}
+        if not {frozenset(("ada", "acme")), frozenset(("acme", "paris"))}.issubset(links):
+            raise ValueError("抽取结果未完整连接 Ada、Acme 和 Paris 的两条有效关系，请检查结构化输出模式或输出上限")
         return {"node_count": len(graph.nodes), "edge_count": len(graph.edges),
                 "elapsed_ms": round((time.monotonic() - started) * 1000)}
 
@@ -424,8 +423,10 @@ class SDKClient:
         # SDK 在缺少密钥时可能改用本地演示抽取器。宿主配置的图结构只适用于 LLM。
         kwargs.setdefault("extractor", "llm")
         kwargs.setdefault("graph_model", adapters.extraction_graph_model())
+        # 候选区在发布前不提供查询，提前向量化只会让抽取失败的文档重复付费。
+        kwargs["early_chunk_indexing"] = False
         checkpoints = ladybug_guard.CheckpointWindow()
-        with checkpoints.scope():
+        with checkpoints.scope(), adapters.extraction_batch():
             result = await self._call("cognify", timeout=self.config.pipeline_timeout_seconds, **kwargs)
         await checkpoints.flush()
         return result

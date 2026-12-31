@@ -63,6 +63,9 @@ export function ProjectionStatusCard({ state, sync, updatedAt, stale, enabled, o
           {!!sync.paused_until && ` (${new Date(sync.paused_until * 1000).toLocaleString()})`}
         </p>}
         {sync && !sync.enabled && <p role="status">{t("cognee.progress.syncPaused")}</p>}
+        {sync?.enabled && !!sync.extraction_resume_at && <p role="status" className="text-warn">
+          {t("cognee.progress.extractionCooling", { time: new Date(sync.extraction_resume_at * 1000).toLocaleTimeString() })}
+        </p>}
         {sync?.pause_requested && <p role="status" className="text-accent">{t("cognee.progress.pausePending")}</p>}
         {stopped && sync.pending > 0 && <p role="alert" className="text-danger">{t("cognee.progress.stopped")}</p>}
         {(sync?.retrying ?? 0) > 0 && <p role="status">{t("cognee.progress.retrying", { count: sync?.retrying })}

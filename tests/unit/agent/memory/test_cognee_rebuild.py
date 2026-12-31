@@ -21,7 +21,7 @@ from helpers.graph import add_verified_relation
 from agent.memory.cognee.config import CogneeConfig
 from agent.memory.cognee.coordinator import CogneeCoordinator
 from agent.memory.cognee.sdk_client import SDKClient
-from agent.memory.cognee.types import CogneeAvailability
+from agent.memory.cognee.types import CogneeAvailability, CogneePipelineError
 from agent.memory.memory_store import MemoryStore
 from agent.memory.memory_types import MemoryEntry, MemoryType
 from tests.helpers.cognee import FakeIndexTransactions
@@ -1263,7 +1263,7 @@ async def test_embedding_timeout_preserves_sources_then_retries_in_smaller_group
         assert await store.get_cognee_mapping(mid)
 
 
-@pytest.mark.parametrize("failure", ["cognify", "verify", "publish"])
+@pytest.mark.parametrize("failure", ["cognify", "structure", "verify", "publish"])
 @pytest.mark.parametrize("bounded", [False, True])
 async def test_retry_groups_keep_healthy_commits_across_failure_and_restart(coordinator, store, monkeypatch, failure, bounded):
     ids = [await store.add(MemoryEntry(content=f"旧事实 {i}", memory_type=MemoryType.SEMANTIC)) for i in range(8)]
@@ -1282,6 +1282,8 @@ async def test_retry_groups_keep_healthy_commits_across_failure_and_restart(coor
         return await original_add(data, **kwargs)
 
     async def cognify(**kwargs):
+        if failure == "structure" and ids[0] in active:
+            raise CogneePipelineError("worker", "StructuredOutputError", "nodes.0.id (missing)")
         if failure == "cognify" and ids[0] in active:
             raise TimeoutError("one source unavailable")
 
@@ -1305,7 +1307,7 @@ async def test_retry_groups_keep_healthy_commits_across_failure_and_restart(coor
     monkeypatch.setattr(client, "cognify", cognify)
     monkeypatch.setattr(client, "verify_graph_documents", verify)
     monkeypatch.setattr(client, "write_transaction", transactional)
-    coordinator.config.max_retries = 3
+    coordinator.config.max_retries = 5 if failure == "structure" else 3
     coordinator.config.sync_max_documents_per_group = 8 if bounded else 64
     for mid in ids:
         entry = await store.get(mid)
@@ -1317,7 +1319,7 @@ async def test_retry_groups_keep_healthy_commits_across_failure_and_restart(coor
     for mid in ids:
         mapping = await store.get_cognee_mapping(mid)
         assert (mapping["data_id"] != previous[mid]["data_id"]) is (bounded and mid in ids[4:])
-    retry_ns = time.time_ns() + 10_000_000_000
+    retry_ns = time.time_ns() + 90_000_000_000
     monkeypatch.setattr("agent.memory.store.cognee_queue.time.time_ns", lambda: retry_ns)
     await coordinator._process_batch(await store.claim_cognee_sync_batch(20))
     assert groups == initial + ([ids[:2], ids[2:4]] if bounded else [ids[:4], ids[4:]])
@@ -1332,7 +1334,7 @@ async def test_retry_groups_keep_healthy_commits_across_failure_and_restart(coor
     reopened.set_cognee_projection_enabled(True)
     coordinator = CogneeCoordinator(reopened, client, coordinator.config)
     try:
-        retry_ns += 10_000_000_000
+        retry_ns += 90_000_000_000
         batch = await reopened.claim_cognee_sync_batch(20)
         assert [item["entry_id"] for item in batch] == remaining
         assert all(item["attempts"] == 2 for item in batch)
@@ -1348,6 +1350,84 @@ async def test_retry_groups_keep_healthy_commits_across_failure_and_restart(coor
         assert all([await reopened.get(mid) is not None for mid in ids])
     finally:
         await reopened.close()
+
+
+def test_output_retry_budget_uses_error_type_and_respects_configured_limit():
+    from agent.memory.cognee.errors import OutputLimitError, StructuredOutputError
+    from agent.memory.cognee.output_recovery import retry_budget
+
+    invalid = StructuredOutputError("nodes.0.id")
+    assert retry_budget(invalid, 0, 1, multiple=True)[0] == 1
+    assert retry_budget(invalid, 0, 5, multiple=False) == (2, 30)
+    assert retry_budget(CogneePipelineError("worker", "StructuredOutputError", "bad"), 1, 5,
+                        multiple=True) == (3, 60)
+    assert retry_budget(OutputLimitError(), 0, 5, multiple=False) == (1, 0)
+    assert retry_budget(OutputLimitError(), 0, 5, multiple=True) == (3, 30)
+    assert retry_budget(ValueError("StructuredOutputError"), 0, 5, multiple=True) == (1, 0)
+
+
+async def test_output_cooldown_releases_untried_items_and_keeps_withdrawals_moving(coordinator, store, monkeypatch):
+    async def add(index: int) -> int:
+        return await store.add(MemoryEntry(content=f"独立来源 {index}", memory_type=MemoryType.SEMANTIC))
+
+    old = await add(0)
+    await coordinator._process_batch(await coordinator._claim_batch(0))
+    coordinator.config.sync_max_documents_per_group = 1
+    broken = CogneePipelineError("worker", "StructuredOutputError", "edges.0.target_node_id (missing)")
+    extract = AsyncMock(side_effect=[broken, broken, None, None])
+    monkeypatch.setattr(coordinator.client, "cognify", extract)
+    ids = [await add(i) for i in range(1, 5)]
+    await coordinator._process_batch(await coordinator._claim_batch(0))
+    state = await coordinator.status()
+    assert state.extraction_resume_at > time.time() and state.processing == 0 and state.retrying == 2
+    assert state.pending == 4 and state.failed == 0 and extract.await_count == 2
+    assert not await coordinator._claim_batch(0)
+    assert await store.delete(old)
+    [withdrawal] = await coordinator._claim_batch(0)
+    assert withdrawal["operation"] == "delete"
+    await coordinator._process_batch([withdrawal])
+    assert not await store.get_cognee_mapping(old) and extract.await_count == 2
+    coordinator.writer.recovery.blocked_until = time.monotonic() - 1
+    [trial] = await coordinator._claim_batch(0)
+    assert trial["attempts"] == 0 and trial["entry_id"] == ids[2]
+    await coordinator._process_batch([trial])
+    assert not coordinator.writer.recovery.probing
+    await coordinator._process_batch(await coordinator._claim_batch(0))
+    assert extract.await_count == 4 and (await coordinator.status()).pending == 2
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+async def test_only_new_extraction_config_resumes_old_output_issues_after_one_success(
+    coordinator, store, monkeypatch, succeeds,
+):
+    legacy = "Cognee worker 失败: ValueError: 结构校验失败，请检查字段 nodes.0.id, nodes.0.type 或输出模式"
+    for i in range(4):
+        await store.add(MemoryEntry(content=f"私有内容 {i}", memory_type=MemoryType.SEMANTIC))
+    rows = await store.claim_cognee_sync_batch(10)
+    for item, error in zip(rows, [legacy, "StructuredOutputError: edges.1.target_node_id (missing)",
+                                  "OutputLimitError: 模型输出被截断", "AuthenticationError"], strict=True):
+        await store.fail_cognee_sync(item["queue_id"], error, max_retries=1, retry_delay_seconds=1)
+    assert await coordinator._claim_batch(0) == []
+    issues = (await coordinator.sync_issues())["items"]
+    assert [row["reason"] for row in issues] == ["structure", "structure", "output_limit", "access"]
+    assert issues[0]["fields"] == ["nodes.0.id", "nodes.0.type"]
+    assert issues[1]["fields"] == ["edges.1.target_node_id (missing)"]
+    assert "私有内容" not in str(issues)
+    [trial] = await coordinator._claim_batch(1)
+    assert trial["attempts"] == 1 and trial["queue_id"] == rows[0]["queue_id"]
+    if not succeeds:
+        broken = CogneePipelineError("worker", "StructuredOutputError", "nodes.0.id (missing)")
+        monkeypatch.setattr(coordinator.client, "cognify", AsyncMock(side_effect=broken))
+        await coordinator._process_batch([trial])
+        assert await coordinator._claim_batch(1) == []
+        assert await store.get_cognee_sync_status() == {"pending": 0, "failed": 4, "synced": 0}
+        return
+    await coordinator._process_batch([trial])
+    resumed = await coordinator._claim_batch(1)
+    assert [item["queue_id"] for item in resumed] == [item["queue_id"] for item in rows[1:3]]
+    await coordinator._process_batch(resumed)
+    assert await coordinator._claim_batch(1) == []
+    assert await store.get_cognee_sync_status() == {"pending": 0, "failed": 1, "synced": 3}
 
 
 @pytest.mark.parametrize("bounded", [False, True])

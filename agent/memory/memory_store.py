@@ -609,9 +609,12 @@ class MemoryStore(BaseEntity):
     # Cognee 投影队列（委托 CogneeSyncQueue）
     # ------------------------------------------------------------------
 
-    async def claim_cognee_sync_batch(self, limit: int) -> list[Dict[str, Any]]:
+    async def claim_cognee_sync_batch(self, limit: int, *, withdrawals_only: bool = False) -> list[Dict[str, Any]]:
         """领取一批可执行投影任务，避免同进程重复消费。"""
-        return await self._cognee.claim_batch(limit)
+        return await self._cognee.claim_batch(limit, withdrawals_only=withdrawals_only)
+
+    async def release_cognee_sync_batch(self, queue_ids: list[int]) -> None:
+        await self._cognee.release(queue_ids)
 
     async def requeue_stale_cognee_sync(self, stale_after_seconds: float = 900.0) -> int:
         """回收卡死的投影任务：processing 超过阈值时间的重置为 pending。"""
@@ -678,6 +681,9 @@ class MemoryStore(BaseEntity):
 
     async def retry_failed_cognee_sync(self) -> int:
         return await self._cognee.retry_failed()
+
+    async def resume_failed_cognee_sync(self, before_ns: int, eligible: Callable[[str], bool], limit: int) -> int:
+        return await self._cognee.resume_failed(before_ns, eligible, limit)
 
     async def cognee_sync_issues(self, after: int, limit: int) -> list[dict[str, Any]]:
         return await self._cognee.issues(after, limit)

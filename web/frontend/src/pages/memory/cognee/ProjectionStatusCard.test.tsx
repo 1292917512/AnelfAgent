@@ -23,10 +23,12 @@ it("offers retry for a missing consumer and startup errors while preserving stal
   expect(screen.getByText(/moved index validation failed/)).toBeTruthy();
   rerender(view(sync, true));
   expect(screen.getByRole("button", { name: label }).hasAttribute("disabled")).toBe(true);
-  rerender(view({ ...sync, running: true }));
+  rerender(view({ ...sync, running: true, extraction_resume_at: Date.now() / 1000 + 300 }));
+  expect(screen.getByText(/One source will be tried/)).toBeTruthy();
   expect(screen.getByRole("button", { name: label })).toBeTruthy();
   rerender(view({ ...sync, enabled: false, last_error: "" }));
   expect(screen.queryByRole("button", { name: label })).toBeNull();
   expect(screen.queryByText(/The sync task is not running/)).toBeNull();
+  expect(screen.queryByText(/One source will be tried/)).toBeNull();
   client.clear();
 });

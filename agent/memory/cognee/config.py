@@ -55,8 +55,7 @@ class CogneeChatModelConfig:
     extra_args: dict[str, Any] = field(default_factory=dict)
 
     def normalized(self) -> "CogneeChatModelConfig":
-        if self.source not in MODEL_SOURCES:
-            self.source = MODEL_SOURCE_AUTO
+        self.source = str(self.source or "").strip().lower()
         self.model_id = self.model_id.strip()
         self.provider = self.provider.strip().lower() or "openai"
         self.model = self.model.strip()
@@ -84,8 +83,7 @@ class CogneeEmbeddingModelConfig:
     dimensions: int = 0
 
     def normalized(self) -> "CogneeEmbeddingModelConfig":
-        if self.source not in MODEL_SOURCES:
-            self.source = MODEL_SOURCE_AUTO
+        self.source = str(self.source or "").strip().lower()
         self.model_id = self.model_id.strip()
         self.provider = self.provider.strip().lower()
         self.model = self.model.strip()
@@ -229,7 +227,7 @@ _LEGACY_DEEP_TYPES = ["CHUNKS", "CHUNKS_LEXICAL", "GRAPH_COMPLETION"]
 
 
 def load_cognee_config() -> CogneeConfig:
-    """读取 Cognee 配置；缺失或损坏时返回安全默认值。"""
+    """初次使用可自动映射。已有配置无法解析时停用，不能擅自切换到默认模型。"""
     path = Path(ConfigPaths.COGNEE_CONFIG)
     if not path.is_absolute():
         path = Path(project_root()) / path
@@ -237,6 +235,8 @@ def load_cognee_config() -> CogneeConfig:
         return CogneeConfig()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or any(key in raw and not isinstance(raw[key], dict) for key in ("chat", "embedding")):
+            raise ValueError("Cognee 模型配置格式异常")
         allowed = CogneeConfig.__dataclass_fields__.keys()
         values = {key: value for key, value in raw.items() if key in allowed}
         if values.get("search_types") == ["CHUNKS", "CHUNKS_LEXICAL"]:
@@ -246,9 +246,9 @@ def load_cognee_config() -> CogneeConfig:
         if values.get("deep_search_types") == _LEGACY_DEEP_TYPES:
             values.pop("deep_search_types")
         return CogneeConfig(**values).normalized()
-    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        log(f"Cognee 配置加载失败，使用默认值: {exc}", "WARNING")
-        return CogneeConfig()
+    except (OSError, TypeError, ValueError, AttributeError) as exc:
+        log(f"Cognee 配置加载失败，已暂停使用，请检查配置文件（{type(exc).__name__}）", "WARNING")
+        return CogneeConfig(enabled=False)
 
 
 _ModelConfig = TypeVar("_ModelConfig", CogneeChatModelConfig, CogneeEmbeddingModelConfig)

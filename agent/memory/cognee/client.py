@@ -28,7 +28,7 @@ from .diagnostics import credential_values, redact_diagnostic
 from .errors import CogneeConfigError
 from .llm_bridge import resolve_chat_llm_config, summarize_resolved
 from .manifest import IndexManifest, MutationPlan
-from .model_config import resolve_models, validate_models
+from .model_config import extraction_changed, resolve_models, validate_models
 from .process import CogneeProcess, WorkerCrashed
 from .records import DatasetCatalog, DatasetRecord, DocumentRecord, IngestionResult, document_processed
 from .types import ChatProbeResult, CogneeAvailability, CogneeIndexBusy, CogneePipelineProgress, CogneeRecallItem
@@ -38,6 +38,7 @@ T = TypeVar("T")
 _DATASETS = TypeAdapter(list[DatasetRecord])
 _DOCUMENTS = TypeAdapter(list[DocumentRecord])
 _INGESTION = TypeAdapter(IngestionResult)
+_BUSY_PHASES = frozenset({"preparing", "writing", "committing", "recovering"})
 
 
 async def _disk_job(job: Callable[[], T]) -> T:
@@ -90,6 +91,7 @@ class CogneeClient:
         self._fault = ""
         self._phase = "idle"
         self._revision = 0
+        self._extraction_revision = 0
         self._worker_revision = -1
         self._plan: MutationPlan | None = None
         self._transaction_writes = False
@@ -132,6 +134,9 @@ class CogneeClient:
         chat, embedding = resolve_models(self.config)
         if self._chat_payload != chat or self._embedding_payload != embedding:
             self._revision += 1
+        # 首次启动、存储维护和其他设置保存均不重放已失败的抽取。
+        if extraction_changed(self._chat_payload, chat):
+            self._extraction_revision += 1
         self._chat_payload, self._embedding_payload = chat, embedding
         self._resolved_chat = summarize_resolved(chat, kind="chat")
         self._resolved_embedding = summarize_resolved(embedding, kind="embedding")
@@ -174,6 +179,9 @@ class CogneeClient:
                 return self.availability("未启用")
             if not self.installed:
                 return self.availability("缺少 cognee 依赖，请执行 uv sync")
+            if self._phase in _BUSY_PHASES:
+                # 其他协程的只读观测不得在同一发布事务中途更换 worker。
+                return self.availability()
             try:
                 await self._configure()
                 self._import_error, self._configuration_required = "", False
@@ -188,7 +196,7 @@ class CogneeClient:
 
     def _require_read_window(self) -> None:
         """目录缓存命中也不能让并发召回进入尚未提交的候选区。"""
-        if self._phase in {"preparing", "writing", "committing", "recovering"}:
+        if self._phase in _BUSY_PHASES:
             raise CogneeIndexBusy("Cognee 索引正在写入或恢复，请在索引空闲后重试")
 
     async def available_datasets(self, names: list[str]) -> list[str]:
@@ -235,6 +243,7 @@ class CogneeClient:
             version = ""
         return CogneeAvailability(installed=bool(version), enabled=self.config.enabled,
             ready=bool(self.config.enabled and self._configured and not self._fault),
+            extraction_revision=self._extraction_revision,
             configuration_required=self._configuration_required, version=version,
             reason=reason or self._fault or self._import_error)
 
@@ -273,12 +282,14 @@ class CogneeClient:
             await _disk_job(self._checkpoints.mark_open)
             self._process = CogneeProcess(diagnostic_path=self._checkpoints.control / "worker.log",
                                           commit=self._checkpoints.state["committed"])
+            # 启动期间另一个读取可能解析到新配置，当前进程只代表启动时的版本。
+            revision = self._revision
             try:
                 await self._process.start(self.config.to_dict(), self._chat_payload, self._embedding_payload)
             except Exception as exc:
                 self._fault = f"Cognee 工作进程初始化失败: {exc}"
                 raise
-            self._worker_revision = self._revision
+            self._worker_revision = revision
         if not self._inside_transaction():
             self._phase = "idle"
         return self._process

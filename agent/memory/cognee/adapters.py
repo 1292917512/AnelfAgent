@@ -1,7 +1,7 @@
 """Cognee 适配器的宿主边界：有限重试、生成并发与单次召回向量复用。
 
-模型看到什么：沿用 Cognee 抽取提示词，要求显式返回节点与连边数组。
-token 影响：Schema 仅增加必填声明。校验失败沿用适配器有限重试，同一召回内相同查询只向量化一次。
+模型看到什么：沿用 Cognee 抽取提示词，图谱请求附加字段和关系端点约束。
+token 影响：图谱约束约百余 token。失败组不再启动排队的生成，同一召回内相同查询只向量化一次。
 缓存影响：查询缓存仅存活于本次调用，不改变稳定提示词前缀。
 """
 
@@ -9,23 +9,51 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import cache, wraps
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from weakref import WeakKeyDictionary
 
-from pydantic import Field
 from tenacity import retry_if_exception, stop_after_attempt
 
 from .chat_routing import uses_responses
-from .errors import retryable, safe_output_error
-
-if TYPE_CHECKING:
-    from cognee.shared.data_models import KnowledgeGraph
+from .errors import OutputLimitError, StructuredOutputError, retryable, safe_output_error
+from .graph_validation import extraction_graph_model, graph_instructions
+from .output_format import bind_instructor
 
 _llm_slots: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+@dataclass(slots=True)
+class _ExtractionBatch:
+    """同一次原子发布中的抽取共享失败信号，不保留异常栈或任何模型正文。"""
+
+    failure: str = ""
+    truncated: bool = False
+
+    def check(self) -> None:
+        if self.truncated:
+            raise OutputLimitError()
+        if self.failure:
+            raise StructuredOutputError(self.failure)
+
+
+_extraction: ContextVar[_ExtractionBatch | None] = ContextVar("cognee_extraction", default=None)
+
+
+@contextmanager
+def extraction_batch() -> Iterator[None]:
+    """同组已无法发布时阻止尚未开始的请求，不中断其他发布组或读请求。"""
+    token = _extraction.set(_ExtractionBatch())
+    try:
+        yield
+    finally:
+        _extraction.reset(token)
+
+
 QueryCache = dict[tuple[int, tuple[str, ...]], asyncio.Task[list[list[float]]]]
 _query_cache: ContextVar[QueryCache | None] = ContextVar(
     "cognee_query_embeddings", default=None,
@@ -79,25 +107,16 @@ def _wrap_embed(engine: Any) -> None:
 
 
 @cache
-def extraction_graph_model() -> type[KnowledgeGraph]:
-    """保留 SDK 的提供商专用字段。允许空图，拒绝缺失字段被默认空数组吞掉。"""
-    from cognee.shared.data_models import Edge, KnowledgeGraph, Node
-
-    class ExtractionGraph(KnowledgeGraph):
-        nodes: list[Node] = Field(...)
-        edges: list[Edge] = Field(...)
-
-    return ExtractionGraph
-
-
-@cache
 def install_llm() -> None:
     """正式抽取和隔离测试共用重试、并发与传输策略，不初始化存储适配器。"""
     from cognee.infrastructure.llm.LLMGateway import LLMGateway
 
     from .native_output import NativeOutputAdapter
+    from .sdk_contract import require_parameters
 
-    _forward_responses_transport()
+    require_parameters(LLMGateway.acreate_structured_output, {"text_input", "system_prompt", "response_model"},
+                       "acreate_structured_output")
+    _install_responses_bridge()
 
     def limit_retries(method: Any) -> None:
         policy = getattr(method, "retry", None)
@@ -117,19 +136,26 @@ def install_llm() -> None:
     def get_client(*args: Any, **kwargs: Any) -> Any:
         client = original_client(*args, **kwargs)
         limit_retries(client.acreate_structured_output)
+        bind_instructor(client)
         return client
 
     legacy.get_llm_client = get_client
     original_completion = LLMGateway.acreate_structured_output
 
     @wraps(original_completion)
-    async def completion(*args: Any, **kwargs: Any) -> Any:
+    async def completion(text_input: str, system_prompt: str, response_model: type[Any], **kwargs: Any) -> Any:
         from cognee.infrastructure.llm import get_llm_config
 
         loop = asyncio.get_running_loop()
         slots = _llm_slots.setdefault(loop, asyncio.Semaphore(4))
         async with slots:
+            graph = response_model is extraction_graph_model()
+            batch = _extraction.get() if graph else None
+            if batch:
+                batch.check()
             config = get_llm_config()
+            if graph:
+                system_prompt += graph_instructions()
             client = None
             if uses_responses(config.llm_model):
                 from agent.llm.network import ModelHTTPHandler
@@ -138,10 +164,13 @@ def install_llm() -> None:
                 client = ModelHTTPHandler(lambda: "system", 4, config.llm_args["timeout"])
                 kwargs["client"] = client
             try:
-                return await original_completion(*args, **kwargs)
+                return await original_completion(text_input, system_prompt, response_model, **kwargs)
             except Exception as exc:
                 # 在适配器完成重试后、SDK 记录流水线错误前截断包含生成正文的异常链。
                 public = safe_output_error(exc)
+                if batch and not batch.failure and isinstance(public, (StructuredOutputError, OutputLimitError)):
+                    batch.failure = str(public)
+                    batch.truncated = isinstance(public, OutputLimitError)
                 if public is exc:
                     raise
                 raise public from None
@@ -181,14 +210,15 @@ def install() -> None:
     LanceDBAdapter._compaction_skip_reason = _host_compaction_reason
 
 
-def _forward_responses_transport() -> None:
-    """补齐 LiteLLM 异步 Chat→Responses 转换中遗漏的显式 HTTP 客户端。"""
+def _install_responses_bridge() -> None:
+    """仅在索引进程内保留 Chat 与 Responses 转换时遗漏的 HTTP 客户端和拒绝信号。"""
     bridge: Any = importlib.import_module("litellm.completion_extras.litellm_responses_transformation.handler")
     transformation: Any = importlib.import_module("litellm.completion_extras.litellm_responses_transformation.transformation")
 
     active_client: ContextVar[Any] = ContextVar("cognee_responses_client", default=None)
     original_completion = bridge.ResponsesToCompletionBridgeHandler.acompletion
     original_request = transformation.LiteLLMResponsesTransformationHandler.transform_request
+    original_response = transformation.LiteLLMResponsesTransformationHandler.transform_response
 
     @wraps(original_completion)
     async def completion(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -205,8 +235,20 @@ def _forward_responses_transport() -> None:
             result["client"] = active_client.get()
         return result
 
+    @wraps(original_response)
+    def response(self: Any, model: str, raw_response: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original_response(self, model, raw_response, *args, **kwargs)
+        # Responses 可正常结束但返回 refusal。只传递结束原因，不带出拒绝正文。
+        if result.choices and any(
+            getattr(part, "type", None) == "refusal"
+            for item in raw_response.output for part in (getattr(item, "content", None) or ())
+        ):
+            result.choices[0].finish_reason = "content_filter"
+        return result
+
     bridge.ResponsesToCompletionBridgeHandler.acompletion = completion
     transformation.LiteLLMResponsesTransformationHandler.transform_request = request
+    transformation.LiteLLMResponsesTransformationHandler.transform_response = response
 
 
 def _host_compaction_reason(_adapter: Any) -> str:

@@ -20,7 +20,8 @@ from .cleanup_policy import CleanupPressure, VersionFootprint
 from .client import CogneeClient
 from .config import CogneeConfig
 from .errors import error_text as _error_text
-from .errors import issue_reason, visible_error
+from .errors import graph_issues, issue_reason, visible_error
+from .output_recovery import output_issue
 from .rebuild import CogneeRebuild
 from .retirement import DatasetRetirement
 from .storage import cognee_storage_stats
@@ -60,6 +61,7 @@ class CogneeCoordinator:
         self._configuration_task: asyncio.Task[None] | None = None
         self._pending_config: CogneeConfig | None = None
         self._configuration_error = ""
+        self._extraction_revision = 0
         self._last_error = ""
         self._last_improve_ns: dict[str, int] = {}
         self._maintenance_task: asyncio.Task[dict[str, Any]] | None = None
@@ -263,6 +265,7 @@ class CogneeCoordinator:
         active = await self.writer.progress.snapshot(self.client.pipeline_progress)
         activity = await self.store.get_cognee_sync_activity()
         paused = self._pause_until_ns > time.monotonic_ns()
+        cooling = self.writer.recovery.remaining
         paused_until = 0.0
         if paused:
             paused_until = time.time() + (self._pause_until_ns - time.monotonic_ns()) / 1e9
@@ -275,6 +278,7 @@ class CogneeCoordinator:
             processing=activity["processing"],
             retrying=activity["retrying"],
             next_retry_at=activity["next_retry_at"],
+            extraction_resume_at=time.time() + cooling if cooling else 0,
             active=active,
             publication=self.client.publication_status,
             pause_requested=bool(self._pending_config and not (
@@ -384,7 +388,10 @@ class CogneeCoordinator:
         rows = await self.store.cognee_sync_issues(after, size + 1)
         items = []
         for row in rows[:size]:
-            reason = issue_reason(row.pop("last_error"))
+            error = row.pop("last_error")
+            reason = issue_reason(error)
+            if reason == "structure":
+                row["fields"] = graph_issues(error)
             revision = str(row.pop("updated_ns"))
             memory_id = row.pop("memory_id")
             node_key = row.pop("node_key")
@@ -420,6 +427,7 @@ class CogneeCoordinator:
         self._require_open()
         self.client.reset_fault()
         count = await self.store.retry_failed_cognee_sync()
+        log(f"Cognee 手动重试 {count} 条失败记录，重新计算重试预算", tag="记忆")
         self._start_worker()
         self.wake()
         return count
@@ -520,6 +528,28 @@ class CogneeCoordinator:
             )
         return not tripped
 
+    async def _claim_batch(self, revision: int) -> list[dict[str, Any]]:
+        """冷却中仍可撤回；配置修复后先验证一个来源，旧失败仅在新任务空闲时恢复。"""
+        recovery = self.writer.recovery
+        if revision != self._extraction_revision:
+            self._extraction_revision = revision
+            recovery.changed()
+        if recovery.remaining:
+            return await self.store.claim_cognee_sync_batch(self.config.sync_batch_size, withdrawals_only=True)
+        limit = 1 if recovery.needs_sample else self.config.sync_batch_size
+        batch = await self.store.claim_cognee_sync_batch(limit)
+        if batch or not recovery.recovery_before_ns:
+            return batch
+        if not self.rebuild.state or self.rebuild.state.phase != "ready":
+            recovery.recovery_before_ns = 0
+            return []
+        resumed = await self.store.resume_failed_cognee_sync(recovery.recovery_before_ns, output_issue, limit)
+        if not resumed:
+            recovery.recovery_before_ns = 0
+            return []
+        log(f"Cognee 抽取配置变更，按原记录恢复 {resumed} 条输出异常", tag="记忆")
+        return await self.store.claim_cognee_sync_batch(limit)
+
     async def _worker(self) -> None:
         recovering = True
         while not self._closing:
@@ -544,7 +574,7 @@ class CogneeCoordinator:
                             await self.rebuild.request(self.config)
                         await self.rebuild.advance()
                         if self.rebuild.can_consume and self._projection_allowed():
-                            batch = await self.store.claim_cognee_sync_batch(self.config.sync_batch_size)
+                            batch = await self._claim_batch(availability.extraction_revision)
                             if batch:
                                 await self._process_entries(batch)
                                 consumed = True

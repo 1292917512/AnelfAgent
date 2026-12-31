@@ -88,6 +88,9 @@ export function SyncIssues({ count, disabled }: { count: number; disabled: boole
               </Badge>
               <span>{t(`cognee.issues.reason.${item.reason}`)}</span>
             </p>
+            {!!item.fields?.length && <p className="break-words font-mono text-muted">
+              {item.fields.join(", ")}
+            </p>}
             {item.operation === "delete" && <p>{t("cognee.issues.withdraw")}</p>}
           </div>
           {item.actions.length > 0 && <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">

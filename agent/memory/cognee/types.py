@@ -36,6 +36,7 @@ class CogneeAvailability(BaseModel):
     enabled: bool
     ready: bool
     configuration_required: bool = False
+    extraction_revision: int = Field(default=0, exclude=True)
     version: str = ""
     reason: str = ""
 
@@ -120,6 +121,7 @@ class CogneeSyncStatus(BaseModel):
     processing: int = 0
     retrying: int = 0
     next_retry_at: float = 0
+    extraction_resume_at: float = 0
     active: CogneeBatchProgress | None = None
     pause_requested: bool = False
     configuration_pending: bool = False

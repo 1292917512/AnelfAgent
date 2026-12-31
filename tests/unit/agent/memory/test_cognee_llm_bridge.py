@@ -126,6 +126,14 @@ def _manager() -> _FakeManager:
 # ==================================================================
 
 
+def test_unknown_source_never_uses_auto_even_with_compatible_defaults() -> None:
+    manager = _manager()
+    with pytest.raises(CogneeConfigError):
+        resolve_chat_llm_config(CogneeChatModelConfig(source="unknown").normalized(), manager)
+    with pytest.raises(CogneeConfigError):
+        resolve_embedding_llm_config(CogneeEmbeddingModelConfig(source="unknown").normalized(), manager)
+
+
 def test_auto_prefers_openai_client() -> None:
     payload = resolve_chat_llm_config(CogneeChatModelConfig().normalized(), _manager())
     assert payload["llm_provider"] == "openai"

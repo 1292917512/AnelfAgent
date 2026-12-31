@@ -58,15 +58,21 @@ async def init_cognee_queue(db: aiosqlite.Connection) -> None:
     await recover_interrupted(db)
 
 
-async def recover_interrupted(db: aiosqlite.Connection, *, cutoff_ns: int = 2**63 - 1) -> int:
-    """启动时回收全部在途请求，运行中仅回收超时项。由调用方持有事务。"""
+async def recover_interrupted(
+    db: aiosqlite.Connection, *, cutoff_ns: int = 2**63 - 1, queue_ids: list[int] | None = None,
+) -> int:
+    """回收超时项或指定批次尚未执行的认领。由调用方持有事务。"""
+    where = "status='processing' AND updated_ns<=?"
+    params = [cutoff_ns]
+    if queue_ids is not None:
+        if not queue_ids:
+            return 0
+        where += f" AND id IN ({','.join('?' for _ in queue_ids)})"
+        params.extend(queue_ids)
     await db.execute(
-        "DELETE FROM cognee_sync_queue AS old WHERE status='processing' "
-        f"AND updated_ns<=? AND {SUPERSEDED_SQL}", (cutoff_ns,),
+        f"DELETE FROM cognee_sync_queue AS old WHERE {where} AND {SUPERSEDED_SQL}", params,
     )
     cursor = await db.execute(
-        "UPDATE cognee_sync_queue SET status='pending', updated_ns=? "
-        "WHERE status='processing' AND updated_ns<=?",
-        (time.time_ns(), cutoff_ns),
+        f"UPDATE cognee_sync_queue SET status='pending', updated_ns=? WHERE {where}", (time.time_ns(), *params),
     )
     return cursor.rowcount

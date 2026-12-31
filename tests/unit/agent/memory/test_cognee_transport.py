@@ -284,19 +284,20 @@ async def test_chat_probe_requires_a_connected_sample_and_does_not_open_storage(
     assert ExtractionGraph.model_validate({"nodes": [], "edges": []}).nodes == []
     graph = ExtractionGraph.model_validate({
         "nodes": [{"id": i, "name": name, "type": "entity", "description": name}
-                  for i, name in (("1", "Ada"), ("2", "Acme"))],
-        "edges": [{"source_node_id": "1", "target_node_id": "2", "relationship_name": "works_at"}],
+                  for i, name in (("1", "Ada"), ("2", "Acme"), ("3", "Paris"))],
+        "edges": [{"source_node_id": "1", "target_node_id": "2", "relationship_name": "works_at"},
+                  {"source_node_id": "3", "target_node_id": "2", "relationship_name": "hosts"}],
     })
     call = AsyncMock(return_value=graph)
     monkeypatch.setattr(LLMGateway, "acreate_structured_output", call)
     payload = {"llm_model": "openai/test", "llm_args": {"timeout": 10}}
     result = await client.probe_chat(payload)
-    assert (result["node_count"], result["edge_count"]) == (2, 1)
+    assert (result["node_count"], result["edge_count"]) == (3, 2)
     assert call.await_args.args[-1] is ExtractionGraph
-    assert "Ada works at Acme." == call.await_args.args[0]
+    assert "Ada works at Acme. Acme is based in Paris." == call.await_args.args[0]
     module.config.set_llm_config.assert_called_once_with(payload)
     module.config.set_embedding_config.assert_not_called()
-    graph.edges[0].target_node_id = "missing"
+    graph.edges[0].target_node_id = "3"
     with pytest.raises(ValueError, match="有效关系"):
         await client.probe_chat(payload)
     cognify = AsyncMock()
@@ -304,7 +305,190 @@ async def test_chat_probe_requires_a_connected_sample_and_does_not_open_storage(
     await client.cognify(datasets=["test"])
     assert cognify.await_args.kwargs["extractor"] == "llm"
     assert cognify.await_args.kwargs["graph_model"] is ExtractionGraph
+    assert cognify.await_args.kwargs["early_chunk_indexing"] is False
     assert not (tmp_path / "untouched").exists()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("mode,protocol", [
+    ("json_schema_mode", "responses"), ("json_schema_mode", "chat_completions"), ("", "chat_completions"),
+    ("json_mode", "responses"), ("markdown_json_mode", "chat_completions"), ("", "responses"),
+    ("tools", "chat_completions"), ("tools", "responses"),
+])
+async def test_graph_contract_retries_only_invalid_output_on_the_selected_model(monkeypatch, mode, protocol):
+    from cognee.infrastructure.llm.extraction import extract_content_graph
+
+    from agent.memory.cognee import adapters
+    from agent.memory.cognee.errors import StructuredOutputError, error_details, issue_reason
+    from agent.memory.cognee.types import CogneePipelineError
+
+    adapters.install_llm()
+    cfg = LLMClientConfig(name="chosen", model="private-extractor", api_type="openai",
+                          base_url="https://graph.invalid/v1", api_key="placeholder", chat_protocol=protocol)
+    draft = CogneeChatModelConfig(source="model", model_id="chosen", instructor_mode=mode)
+    _use_payload(monkeypatch, resolve_chat_llm_config(draft, _manager(cfg)))
+    graph = adapters.extraction_graph_model()
+    source = "Ada works at Acme."
+    nodes = [{"id": key, "name": key, "type": kind, "description": key}
+             for key, kind in (("Ada", "Person"), ("Acme", "Company"))]
+    edge = {"source_node_id": "Ada", "target_node_id": "Acme", "relationship_name": "works_at"}
+    valid = {"nodes": nodes, "edges": [edge]}
+    replies = [valid]
+    sent: list[dict[str, Any]] = []
+
+    async def respond(_self: httpx.AsyncClient, request: httpx.Request, **_kwargs: object) -> httpx.Response:
+        assert request.url.host == "graph.invalid"
+        body = json.loads(request.content)
+        sent.append(body)
+        assert body["model"] == cfg.model
+        reply = replies.pop(0)
+        content = json.dumps(reply)
+        tool = mode == "tools" and reply is not None
+        if protocol == "responses":
+            output = [{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": graph.__name__,
+                       "arguments": content, "status": "completed"}] if tool else [
+                {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                 "content": [{"type": "output_text", "text": content, "annotations": []}]}]
+            data = {"id": "resp_1", "object": "response", "created_at": 1, "model": cfg.model,
+                    "status": "completed", "output": output}
+        else:
+            message = {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": graph.__name__, "arguments": content}}]
+            } if tool else {"role": "assistant", "content": content}
+            data = {"id": "chatcmpl_1", "object": "chat.completion", "created": 1, "model": cfg.model,
+                    "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if tool else "stop"}]}
+        return httpx.Response(200, request=request, json=data)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", respond)
+    assert len((await extract_content_graph(source, graph)).edges) == 1
+    first, = sent
+    prompt = str(first.get("messages", first.get("input")))
+    assert all(key in prompt for key in edge)
+    if mode == "json_schema_mode":
+        schema = first["text"]["format"] if protocol == "responses" else first["response_format"]["json_schema"]
+        assert schema["strict"] is True
+        for obj in [schema["schema"], *schema["schema"]["$defs"].values()]:
+            assert obj["additionalProperties"] is False and set(obj["properties"]) == set(obj["required"])
+    for bad in ({"nodes": [nodes[0]] * 2, "edges": []},
+                {"nodes": nodes, "edges": [{**edge, "target_node_id": "unknown"}]}):
+        sent.clear()
+        replies.extend([bad, valid])
+        assert (await extract_content_graph(source, graph)).edges[0].relationship_name == "works_at"
+        assert len(sent) == 2
+    for bad, field in [
+        ({"nodes": [{"name": "private-completion"}], "edges": []}, "nodes.0.id"),
+        ({"nodes": nodes, "edges": [{"source": "private-completion"}]}, "edges.0.source_node_id"),
+    ]:
+        sent.clear()
+        replies.extend([bad, bad])
+        with adapters.extraction_batch():
+            with pytest.raises(StructuredOutputError) as failed:
+                await extract_content_graph(source, graph)
+            with pytest.raises(StructuredOutputError):
+                await extract_content_graph("queued", graph)
+        assert len(sent) == 2
+        assert field in str(sent[1]) and source in str(sent[1]) and "private-completion" not in str(sent[1])
+        wrapped = CogneePipelineError("worker", *error_details(failed.value))
+        assert field in str(wrapped) and "missing" in str(wrapped) and "private-completion" not in str(wrapped)
+        assert issue_reason(str(wrapped)) == "structure"
+    if mode == "tools":
+        sent.clear()
+        replies.extend([None, None])
+        with pytest.raises(StructuredOutputError):
+            await extract_content_graph(source, graph)
+        assert len(sent) == 2 and "exactly one" in str(sent[1])
+    replies.append({"nodes": [], "edges": []})
+    with adapters.extraction_batch():
+        assert not (await extract_content_graph("...", graph)).edges
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("mode", ["", "json_schema_mode"])
+async def test_graph_accepts_only_explicit_strict_rejection_for_one_route(monkeypatch, mode):
+    from cognee.infrastructure.llm.extraction import extract_content_graph
+
+    from agent.memory.cognee import adapters
+
+    adapters.install_llm()
+    seen = []
+
+    async def respond(_self: httpx.AsyncClient, request: httpx.Request, **_kwargs: object) -> httpx.Response:
+        body = json.loads(request.content)
+        strict = bool(body["response_format"]["json_schema"].get("strict"))
+        seen.append((request.url.host, body["model"], strict))
+        if request.url.host == "strict.invalid" and strict:
+            return httpx.Response(400, request=request, json={"error": {
+                "message": "Unsupported parameter: response_format.json_schema.strict",
+                "param": "response_format.json_schema.strict", "code": "unsupported_parameter",
+            }})
+        return httpx.Response(200, request=request, json={
+            "id": "chatcmpl_1", "object": "chat.completion", "created": 1, "model": body["model"],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"nodes":[],"edges":[]}'},
+                         "finish_reason": "stop"}],
+        })
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", respond)
+    model = "gpt-4o-mini" if not mode else "other-deployment"
+    for host in ("strict.invalid", "strict.invalid", "compatible.invalid"):
+        draft = CogneeChatModelConfig(source="custom", model=model, api_key="placeholder",
+                                      endpoint=f"https://{host}/v1", instructor_mode=mode)
+        _use_payload(monkeypatch, resolve_chat_llm_config(draft, SimpleNamespace()))
+        assert not (await extract_content_graph("...", adapters.extraction_graph_model())).nodes
+    assert seen == [("strict.invalid", model, True), ("strict.invalid", model, False),
+                    ("strict.invalid", model, False), ("compatible.invalid", model, True)]
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("mode", ["", "json_schema_mode", "json_mode", "markdown_json_mode", "tools"])
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+async def test_graph_never_reasks_truncated_filtered_or_unrelated_http_failures(monkeypatch, mode, protocol):
+    from cognee.infrastructure.llm.extraction import extract_content_graph
+
+    from agent.memory.cognee import adapters
+    from agent.memory.cognee.errors import FilteredOutputError, OutputLimitError
+
+    adapters.install_llm()
+    model = LLMClientConfig(name="extract", model="gpt-4o-mini", api_type="openai", api_key="placeholder",
+                            base_url="https://stop.invalid/v1", chat_protocol=protocol)
+    draft = CogneeChatModelConfig(source="model", model_id=model.name, instructor_mode=mode)
+    _use_payload(monkeypatch, resolve_chat_llm_config(draft, _manager(model)))
+    sent: list[str | int] = []
+
+    async def respond(_self: httpx.AsyncClient, request: httpx.Request, **_kwargs: object) -> httpx.Response:
+        sent.append(reason)
+        if isinstance(reason, int):
+            return httpx.Response(reason, request=request, json={"error": {
+                "message": "unsupported parameter: reasoning.effort (strict mode)",
+                "param": "reasoning.effort", "code": "unsupported_parameter",
+            }})
+        # 即使部分响应恰好能解析成空图，也不能发布成成功。
+        content = '{"nodes":[],"edges":[]}'
+        if protocol == "responses":
+            refused = reason == "refusal"
+            status = "completed" if refused else "incomplete"
+            piece = ({"type": "refusal", "refusal": "private-refusal"} if refused else
+                     {"type": "output_text", "text": content, "annotations": []})
+            return httpx.Response(200, request=request, json={
+                "id": "resp_1", "object": "response", "created_at": 1, "model": model.model, "status": status,
+                "incomplete_details": None if refused else {"reason": "max_output_tokens" if reason == "length" else reason},
+                "output": [{"type": "message", "id": "msg_1", "role": "assistant", "status": status, "content": [piece]}],
+            })
+        message = {"role": "assistant", "content": content}
+        if reason == "refusal":
+            message["refusal"] = "private-refusal"
+        return httpx.Response(200, request=request, json={
+            "id": "chatcmpl_1", "object": "chat.completion", "created": 1, "model": model.model,
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop" if reason == "refusal" else reason}],
+        })
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", respond)
+    for reason, error in [("length", OutputLimitError), ("content_filter", FilteredOutputError),
+                          ("refusal", FilteredOutputError), (400, litellm.BadRequestError),
+                          (403, litellm.PermissionDeniedError)]:
+        sent.clear()
+        with pytest.raises(error) as failure:
+            await extract_content_graph("test", adapters.extraction_graph_model())
+        assert sent == [reason] and "private-refusal" not in str(failure.value)
 
 
 def test_structured_output_errors_exclude_completions_and_validation_input() -> None:
@@ -355,7 +539,9 @@ def test_sdk_switch_clears_stage_overrides_credentials_and_adapter_environment(m
 
     sdk = SDKClient(CogneeConfig())
     active = LLMConfig(llm_extraction_model="old", llm_extraction_endpoint="https://old.invalid",
-                       llm_extraction_api_key="previous")
+                       llm_extraction_api_key="previous", llm_query_model="old-query",
+                       llm_summarization_model="old-summary", llm_query_endpoint="https://ignored.invalid",
+                       fallback_model="fallback", fallback_api_key="unwanted", fallback_endpoint="https://old.invalid")
     config_api = importlib.import_module("cognee.api.v1.config.config")
     monkeypatch.setattr(config_api, "get_llm_config", lambda: active)
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://original.invalid")
@@ -374,6 +560,11 @@ def test_sdk_switch_clears_stage_overrides_credentials_and_adapter_environment(m
     assert (current.llm_provider, current.llm_model, current.llm_endpoint) == (
         "openai", "openai/responses/next", "https://new.invalid/v1")
     assert current.llm_api_key == "new" and current.llm_api_version is None
+    assert not (active.fallback_model or active.fallback_api_key or active.fallback_endpoint)
+    for stage in ("summarization", "query"):
+        staged = active.stage_config(stage)
+        assert (staged.llm_model, staged.llm_endpoint, staged.llm_api_key) == (
+            current.llm_model, current.llm_endpoint, "new")
     assert current.llm_instructor_mode == "" and current.structured_output_framework == "litellm_native"
     assert "extra_headers" not in current.llm_args
     assert os.environ["ANTHROPIC_BASE_URL"] == "https://original.invalid"

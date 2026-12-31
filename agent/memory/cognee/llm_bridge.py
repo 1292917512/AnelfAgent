@@ -3,8 +3,8 @@
 Cognee 的 LLM 适配层与主对话模型相互独立，默认使用 litellm_native；
 显式选择 instructor_mode 时启用 Instructor。全部模型来源共用参数预算。
 
-模型看到什么：Cognee 抽取指令和所选模式的结构约束，提示词 JSON 模式不要求端点支持 response_format。
-token 影响：提示词模式增加一份抽取 schema（通常数百至数千 token），沿用抽取输出上限。
+模型看到什么：Cognee 各阶段使用宿主解析的模型，抽取指令遵循所选模式。
+token 影响：沿用抽取输出上限，不向环境中的备用模型重发请求。
 缓存影响：只影响独立抽取请求，不修改主对话前缀。
 
 自动映射继承模型的思考契约和记忆用途温度。自定义来源保留显式的请求参数。
@@ -27,6 +27,7 @@ from .chat_parameters import build_chat_args
 from .chat_routing import AUTO_CHAT_TYPES, allows_forced_tools, available_modes, resolve_route
 from .config import (
     COGNEE_CHAT_PROVIDERS,
+    MODEL_SOURCE_AUTO,
     MODEL_SOURCE_CUSTOM,
     MODEL_SOURCE_MODEL,
     CogneeChatModelConfig,
@@ -102,6 +103,8 @@ def _select_chat(chat: CogneeChatModelConfig, manager: LLMManager) -> LLMClientC
             raise CogneeConfigError(f"模型 '{chat.model_id}' 的协议 {client.config.api_type} 不受 cognee 支持")
         cfg: LLMClientConfig = client.config
         return cfg
+    if chat.source != MODEL_SOURCE_AUTO:
+        raise CogneeConfigError("未知的 Cognee 抽取模型来源，请重新选择")
     _, auto = _chat_catalog(manager)
     if auto is None:
         raise CogneeConfigError("没有可用的 cognee 兼容 chat 模型，请在模型管理中启用模型或自定义配置")
@@ -145,13 +148,15 @@ def resolve_chat_llm_config(chat_cfg: CogneeChatModelConfig, manager: LLMManager
         "llm_endpoint": route.endpoint,
         "llm_api_key": key or None,
         "llm_api_version": None if cfg else chat_cfg.api_version or None,
-        # SDK 的 extraction 阶段会把环境中的非空字段再次盖到主配置上。
-        # 宿主明确管理抽取目标，避免草稿测试或实际抽取读取另一模型的连接凭据。
-        "llm_extraction_model": "",
-        "llm_extraction_provider": "",
-        "llm_extraction_endpoint": "",
-        "llm_extraction_api_key": None,
-        "llm_extraction_api_version": None,
+        # SDK 会按阶段读取环境覆盖，遇到拒绝时还可自行切换备用模型。
+        # 每次应用都清空这些入口，所有阶段只使用宿主解析的同一条路由。
+        **{f"llm_{stage}_{key}": value
+           for stage in ("extraction", "summarization", "query")
+           for key, value in (("model", ""), ("provider", ""), ("endpoint", ""),
+                              ("api_key", None), ("api_version", None))},
+        "fallback_model": "",
+        "fallback_endpoint": "",
+        "fallback_api_key": "",
         "structured_output_framework": "instructor" if route.mode.wire else "litellm_native",
         "llm_instructor_mode": route.mode.wire,
         "llm_max_completion_tokens": args["max_tokens"],
@@ -191,6 +196,8 @@ def resolve_embedding_llm_config(
             )
         return _embed_payload_from_client(client, emb_cfg.dimensions)
 
+    if emb_cfg.source != MODEL_SOURCE_AUTO:
+        raise CogneeConfigError("未知的 Cognee 向量模型来源，请重新选择")
     client = manager.get_embedding_client()
     if client is None:
         return None

@@ -242,7 +242,8 @@ export interface CogneeSyncIssue {
   status: "pending" | "processing" | "failed";
   attempts: number;
   revision: string;
-  reason: "policy" | "context" | "timeout" | "rate_limit" | "access" | "other";
+  reason: "policy" | "context" | "timeout" | "rate_limit" | "access" | "structure" | "output_limit" | "other";
+  fields?: string[];
   actions: CogneeIssueAction[];
 }
 
@@ -284,6 +285,7 @@ export interface CogneeStatus {
     processing?: number;
     retrying?: number;
     next_retry_at?: number;
+    extraction_resume_at?: number;
     active?: CogneeBatchProgress | null;
     pause_requested?: boolean;
     paused?: boolean;

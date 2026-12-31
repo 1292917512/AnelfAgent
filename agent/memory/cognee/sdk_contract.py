@@ -41,7 +41,7 @@ def validate_llm_sdk() -> None:
             "ResponsesToCompletionBridgeHandler": ("acompletion",),
         },
         "litellm.completion_extras.litellm_responses_transformation.transformation": {
-            "LiteLLMResponsesTransformationHandler": ("transform_request",),
+            "LiteLLMResponsesTransformationHandler": ("transform_request", "transform_response"),
         },
     })
 
@@ -50,8 +50,8 @@ def validate_sdk(module: Any) -> None:
     """在安装补丁或打开数据库前校验实际依赖，不按版本号猜测兼容性。"""
     validate_llm_sdk()
     require_parameters(module.add, {"data", "dataset_name", "incremental_loading"}, "add")
-    require_parameters(module.cognify, {"datasets", "incremental_loading", "raise_on_error", "graph_model", "extractor"},
-                       "cognify")
+    require_parameters(module.cognify, {"datasets", "incremental_loading", "raise_on_error", "graph_model",
+                                       "extractor", "early_chunk_indexing"}, "cognify")
     require_parameters(module.recall, {"query_text", "query_type", "datasets", "retriever_specific_config"}, "recall")
     require_parameters(module.improve, {"dataset", "build_global_context_index", "review_conflicts"}, "improve")
     require_parameters(module.datasets.get_progress, {"dataset_ids", "pipeline_names"}, "datasets.get_progress")
