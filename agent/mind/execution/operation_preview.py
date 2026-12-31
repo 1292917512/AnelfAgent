@@ -132,36 +132,49 @@ def _preview(tool: str, result: str, payload: dict[str, Any], status: ToolResult
     return result
 
 
-def result_preview(tool: str, result: str, *, sensitive_result: bool = False) -> tuple[ToolResultStatus, str]:
-    """只从可入库的回执生成预览，避免重复记录发送正文或敏感内容。"""
+def _result_details(tool: str, result: str, *, sensitive_result: bool) -> tuple[ToolResultStatus, str, dict[str, Any]]:
+    """一次解析脱敏回执，摘要和操作事实使用相同的结果证据。"""
     safe = redact_tool_result(result, sensitive_result=sensitive_result)
     parsed = parse_tool_result_json(safe)
     payload = parsed if isinstance(parsed, dict) else {}
     status = operation_receipt(tool, payload).status
-    return status, _preview(tool, safe, payload, status)[:200]
+    return status, _preview(tool, safe, payload, status)[:200], payload
+
+
+def result_preview(tool: str, result: str, *, sensitive_result: bool = False) -> tuple[ToolResultStatus, str]:
+    """只从可入库的回执生成预览，避免重复记录发送正文或敏感内容。"""
+    status, preview, _ = _result_details(tool, result, sensitive_result=sensitive_result)
+    return status, preview
 
 
 def build_execution_report(
     tool_chain: list[dict[str, Any]] | None, execution_steps: list[str],
 ) -> ExecutionReport:
-    """每个已配对结果仅入账一次，未决调用不向技能评审声明成功。"""
+    """按发起调用的助手消息标识批次。未决调用不计成功，显式写入回执独立保留。"""
     entries = []
     facts: list[dict[str, Any]] = []
     if tool_chain:
         functions = tool_result_functions(tool_chain)
+        batch = 0
         for index, message in enumerate(tool_chain):
+            if message.get("role") == "assistant" and message.get("tool_calls"):
+                batch += 1
             if index not in functions:
                 continue
             function = functions[index]
             name = function.get("name", "?")
-            status, preview = result_preview(
+            status, preview, payload = _result_details(
                 name, message.get("content") or "", sensitive_result=message.get("_sensitive_result") is True,
             )
             entries.append((_call_preview(name, function.get("arguments") or ""), preview))
+            fact: dict[str, Any] = {"name": name, "batch": batch, "success": None}
             if status in {"ok", "error"}:
-                facts.append({"name": name, "success": status == "ok"})
+                fact["success"] = status == "ok"
             else:
-                facts.append({"name": name, "success": None, "status": status})
+                fact["status"] = status
+            if isinstance(payload.get("written"), bool):
+                fact["written"] = payload["written"]
+            facts.append(fact)
     if entries:
         deferred = sum(item.get("status") == "deferred" for item in facts)
         return ExecutionReport(format_execution_summary(entries, deferred=deferred), facts)

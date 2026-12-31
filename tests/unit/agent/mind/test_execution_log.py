@@ -49,6 +49,15 @@ def _operations(*receipts: tuple[str, str]) -> list[dict]:
     ]
 
 
+def test_feedback_batch_and_write_acknowledgement_survive_pairing() -> None:
+    pending = '{"status":"needs_decision","written":false}'
+    chain = _operations(("inspect", "ok"), ("inspect", '{"error":"missing"}'))
+    chain += _operations(("inspect", "ok"), ("create_skill", pending))
+    report = build_execution_report(chain, [])
+    assert [item["batch"] for item in report.facts] == [1, 1, 2, 2]
+    assert report.facts[-1]["written"] is False
+
+
 def test_history_counts_operations_instead_of_output_lines() -> None:
     chain = _operations(*[(f"op{i}", "first\nsecond → result\n" * 6) for i in range(9)])
     chain += [dict(chain[-1], content="duplicate"), {"role": "tool", "tool_call_id": "lost", "content": "orphan"}]
@@ -139,7 +148,7 @@ def test_confirmed_ok_receipt_agrees_with_delivery_preview() -> None:
     scope = build_entity_scope("group", "qqbot", "delivery-test")
     payload = {"ok": True, "delivery": delivery_tags("channel", "sent", scope)}
     report = build_execution_report(_operations(("send_message", json.dumps(payload))), [])
-    assert report.facts == [{"name": "send_message", "success": True}]
+    assert report.facts == [{"name": "send_message", "batch": 1, "success": True}]
     assert "已发送" in report.summary and "未确认送达" not in report.summary
 
 
@@ -148,7 +157,7 @@ def test_unconfirmed_send_never_leaks_body_or_claims_delivery() -> None:
     chain[0]["tool_calls"][0]["function"]["arguments"] = '{"content":"private body"'
     report = build_execution_report(chain, [])
     assert "private body" not in report.summary and "未确认送达" in report.summary
-    assert report.facts == [{"name": "send_message", "success": None, "status": "unknown"}]
+    assert report.facts == [{"name": "send_message", "batch": 1, "success": None, "status": "unknown"}]
 
 
 @pytest.mark.parametrize(("payload", "status", "label"), [
@@ -159,7 +168,7 @@ def test_unconfirmed_send_never_leaks_body_or_claims_delivery() -> None:
 ])
 def test_unsettled_operation_never_certifies_success(payload: dict, status: str, label: str) -> None:
     chain = _operations(("worker", json.dumps({"details": "x" * 420, **payload})))
-    assert build_execution_report(chain, []).facts == [{"name": "worker", "status": status, "success": None}]
+    assert build_execution_report(chain, []).facts == [{"name": "worker", "batch": 1, "status": status, "success": None}]
     summary = build_execution_report(chain, []).summary
     assert label in summary
     if status == "accepted":

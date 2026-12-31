@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 async def reflect_entry(
     mind: Mind, messages: list[dict], *, adapter_key: str = "", max_iterations: int = 0,
     options: dict | None = None, tool_tags: list[str] | None = None,
+    snapshot_tools: tuple[str, ...] | None = None,
     allow_output_tools: bool = True, extra_blocked_tools: set[str] | None = None,
     completion: dict | None = None, require_output: bool = False,
     inherited_tools: list[dict] | None = None,
@@ -36,7 +37,7 @@ async def reflect_entry(
 ) -> str:
     """按内部会话的工具权限执行反思，返回收束后的文本。
 
-    tool_tags 按标签或分组选择工具；inherited_tools 保留触发轮工具顺序。
+    tool_tags 按标签或分组选择工具。snapshot_tools 指定按冻结材料执行的固定工具目录。
     max_iterations 为 0 时沿用主思维配置；最终上限为 0 时不限制轮次。
     completion 接收执行终态；require_output 在剩余预算内要求提交总结。
     每次执行使用独立 scope，退出时统一释放绑定及工具激活状态。
@@ -65,7 +66,8 @@ async def reflect_entry(
             async with activity_step("tool_prepare") as step:
                 prepared, _ = await wait_or_abort(select_reflect_tools(
                     mind.tool_assembly, adapter_key=adapter_key, scope=reflect_scope,
-                    tool_tags=tool_tags, inherited_tools=inherited_tools, preferred_tool_order=preferred_tool_order,
+                    tool_tags=tool_tags, snapshot_tools=snapshot_tools, inherited_tools=inherited_tools,
+                    preferred_tool_order=preferred_tool_order,
                 ), interrupts.event(reflect_scope) if interrupts is not None else None)
                 if prepared is None:
                     step.status = "interrupted"
@@ -92,6 +94,7 @@ async def reflect_entry(
                 blocked_tools=blocked_tools,
                 completion=completion,
                 reflect_tool_selectors=extra_selectors,
+                snapshot_tools=snapshot_tools,
                 require_output=require_output,
                 activity=activity,
                 iteration_config_keys=iteration_config_keys,

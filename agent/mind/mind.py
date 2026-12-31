@@ -279,6 +279,7 @@ class Mind:
             max_iterations: int = 0,
             options: Optional[dict] = None,
             tool_tags: Optional[List[str]] = None,
+            snapshot_tools: tuple[str, ...] | None = None,
             allow_output_tools: bool = True,
             extra_blocked_tools: Optional[Set[str]] = None,
             completion: Optional[Dict] = None,
@@ -299,6 +300,8 @@ class Mind:
         选择器优先按 tag 匹配，同时兼容按 group 名匹配（如 mcp:web-fetch）。
         工具目录为精简常态集（always + 选择器），更多分组由模型经
         list_entity_methods / activate_tool_group 按需唤醒（自服务扩展）。
+        snapshot_tools 指定快照反思的固定工具目录。仅使用给定消息与自身回执，不刷新实时感知，
+        不继承其他工具。工具仍按注册状态和调用条件检查，空元组表示不提供工具。
         默认允许 output 类工具（send_message/send_file 等）；任务可显式禁用。
         extra_blocked_tools 可追加屏蔽特定工具（如子代理 leaf 角色屏蔽 delegate_task）。
         require_output 要求结束前提交总结：空结束只在剩余预算内补一个禁止操作的总结轮。
@@ -317,7 +320,7 @@ class Mind:
         try:
             return await reflect_entry(
                 self, messages, adapter_key=adapter_key, max_iterations=max_iterations,
-                options=options, tool_tags=tool_tags, allow_output_tools=allow_output_tools,
+                options=options, tool_tags=tool_tags, snapshot_tools=snapshot_tools, allow_output_tools=allow_output_tools,
                 extra_blocked_tools=extra_blocked_tools, completion=completion,
                 require_output=require_output, inherited_tools=inherited_tools, preferred_tool_order=preferred_tool_order,
                 iteration_config_keys=iteration_config_keys,

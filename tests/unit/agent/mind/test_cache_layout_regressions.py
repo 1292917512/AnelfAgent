@@ -192,7 +192,7 @@ class TestExecutionSummaryCap:
             chain.append({"role": "assistant", "tool_calls": [call.raw]})
             chain.append({"role": "tool", "tool_call_id": call.id, "content": result})
         assert build_execution_report(chain, []).facts == [
-            {"name": "write_file", "success": True}, {"name": "read_file", "success": False},
+            {"name": "write_file", "batch": 1, "success": True}, {"name": "read_file", "batch": 2, "success": False},
         ]
         summary = build_execution_report(chain, []).summary
         assert "write_file(path=a)" in summary and "read_file(path=b)" in summary

@@ -197,9 +197,15 @@ class ExecutionContext:
     # REFLECT 模式的工具选择器（mind.reflect 传入）：工具集版本变化重建
     # active_tools 时按同批选择器还原精简目录；REPLY 模式不使用
     reflect_tool_selectors: tuple[str, ...] = ()
+    snapshot_tools: tuple[str, ...] | None = None
     require_output: bool = False
     summary_only: bool = False
     skill_context: SkillTagContext | None = None
     attend_conversations: bool = False
     # 每个模型在本次执行中拒绝的图片引用；新图片和切换后的模型仍可使用视觉。
     rejected_image_inputs: dict[str, set[str]] = field(default_factory=dict)
+
+    @property
+    def snapshot_only(self) -> bool:
+        """定界反思只消费传入快照和自身执行结果，空工具目录仍按快照运行。"""
+        return self.mode is ThinkMode.REFLECT and self.snapshot_tools is not None

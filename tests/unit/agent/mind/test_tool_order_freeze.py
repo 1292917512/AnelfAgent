@@ -146,6 +146,30 @@ class TestStableBlocks:
         assert "你是 Anelf。" not in block
         assert "[运行环境]" not in block
 
+    async def test_review_keeps_origin_rules_without_inheriting_the_reply_catalog(self, monkeypatch) -> None:
+        from agent.context.message_schema import normalize_for_send
+        from agent.skills.review_evidence import prepare_review
+        from core.entity import EntityRegistry
+
+        config = SimpleNamespace(tool_system_rules=["必须保留的系统规则"])
+        monkeypatch.setattr("agent.context.assembly.get_mind_config", lambda: config)
+        monkeypatch.setattr("agent.context.assembly._memory_rules_text", lambda: "必须保留的记忆规则")
+        monkeypatch.setattr(EntityRegistry, "get_entity_catalog", lambda: [{"group": "local", "tool_count": 1}])
+        assembly = self._assembly()
+        catalog = assembly.build_tools_block()
+        original = await assembly.build_llm_context(
+            persona_text="人设", tools_text=catalog, memory_msgs=[], prefetched_conversation=[],
+        )
+        before = normalize_for_send(original)
+        config.tool_system_rules.clear()
+        assembly.build_tools_block()
+        projected, _ = prepare_review(original, 16000)
+        prompt = str(normalize_for_send(projected))
+        assert "人设" in prompt and "必须保留的记忆规则" in prompt and "必须保留的系统规则" in prompt
+        assert "check_background_tasks" not in prompt and "_source" not in prompt
+        assert "check_background_tasks" in str(before) and normalize_for_send(original) == before
+        assert prepare_review(original, 0)[0] is original
+
     def test_tool_rules_and_codebox_switch_refresh_fingerprint(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent.context.usage_rules import CODE_ORCHESTRATION_RULES
         from core.config import ConfigManager
@@ -416,6 +440,25 @@ class TestReflectToolSchemas:
         ta.record_method_lookup(_CORE_METHOD_RECEIPT, names, scope=scope)
         assert ta.tools_version == version
         assert await ta.get_reflect_tool_schemas(scope=scope, selectors=selected) == initial
+
+    async def test_fixed_catalog_preserves_scope_on_refresh_and_revocation(self) -> None:
+        from agent.mind.tools.core import select_reflect_tools
+        from core.entity import EntityRegistry
+
+        ta = ToolAssembly()
+        options = dict(adapter_key="", scope="reflect:fixed", snapshot_tools=("ra_core", "ra_heartbeat", "ra_sleep"))
+        first, _ = await select_reflect_tools(
+            ta, **options, preferred_tool_order=("ra_heartbeat", "ra_always", "ra_core"),
+        )
+        assert _names(first) == ["ra_heartbeat", "ra_core"]
+        inherited = first + EntityRegistry.get_tool_schema_by_names(["ra_always"])
+        rebuilt, _ = await select_reflect_tools(ta, **options, inherited_tools=inherited)
+        assert rebuilt == first
+        EntityRegistry.unregister("ra_core")
+        rebuilt, _ = await select_reflect_tools(ta, **options, inherited_tools=inherited)
+        assert _names(rebuilt) == ["ra_heartbeat"]
+        empty, _ = await select_reflect_tools(ta, adapter_key="", scope="reflect:empty", snapshot_tools=())
+        assert empty == []
 
     async def test_inherited_catalog_survives_discovery_but_not_revocation(self) -> None:
         from agent.mind.tool_assembly import inherit_tool_catalog

@@ -10,9 +10,8 @@
 
 Model Experience：
 ① 模型看到什么：create/update 的诊断报告（相近技能/触发词碰撞/容量/无实质变化）、
-  评审时的语义相近候选与库健康摘要、skill_library_health 工具返回
-② token 影响：评审候选从"最近活动 top20"收敛为"语义相近 top10"（更少更准）；
-  诊断报告仅在事实显著时出现（多数写入零摩擦直通）
+  评审候选或治理所需的库内事实、skill_library_health 工具返回
+② token 影响：评审只展示少量相关候选。无变化的更新直接返回短诊断，省去向量检索
 ③ 缓存影响：全部走 volatile / tool_chain 尾部动态区，不触碰前缀层
 """
 from __future__ import annotations
@@ -767,6 +766,11 @@ class SkillIndex:
             existing = self._store.get(normalized)
             if existing is None:
                 return {"not_found": normalized}
+            if ((not content or content == existing.content)
+                    and (not description or description == existing.description)
+                    and not set(patterns).difference(existing.trigger_patterns)):
+                # 完全相同的提案没有新的检索内容，无须计算向量或刷新活跃账本。
+                return {"no_substantive_change": 1.0}
             # 无实质变化：新旧正文文本相似度极高 → 提请确认（防评审轮次空转重写）。
             # SequenceMatcher 全量比对最坏 O(n²)，先截断 + quick_ratio 上界短路
             if content and content != existing.content:

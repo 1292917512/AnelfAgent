@@ -1,7 +1,7 @@
 """执行轮次的上下文准备与发送快照组装。
 
-模型可见：同一轮保留最新来信和转向，按会话边界显示记忆限制；切回时显示处理进度与积压时间。
-Token：最终预算包含工具目录与轮中新增内容，当前模型不支持的图片按短提示计入。
+模型可见：主思维保留实时感知。快照反思只用触发时的材料和自身步骤，不注入其他工作。
+Token：快照反思省去实时提供者与后台任务清单，通常每轮数百至数千 token。
 缓存：只在请求副本中适配历史图片，通知与实时状态仍在动态尾部，不改稳定前缀。
 """
 
@@ -108,10 +108,22 @@ def _request_cost(
     return ContextCompressor.estimate_request_tokens(messages, tools)
 
 
+def _memory_notice(mode: str) -> list[dict]:
+    """来源约束随本次执行保留，快照反思也需看到继承的记忆策略。"""
+    if mode == "normal":
+        return []
+    text = ("本会话长期记忆只读，勿保存本次内容。" if mode == "read-only"
+            else "本会话已关闭长期记忆，依据当前对话与工作回执自主处理。")
+    return [{"role": "system", "_layer": "provider", "_source": {"origin": "memory_access"}, "content": text}]
+
+
 async def _round_providers(
     ctx: ExecutionContext, state: RoundState, recollection: DialogueRecollection, meter: _RoundCost | None,
 ) -> list[dict]:
     """先合并输入，让计划、记忆、技能和媒体去重看到同一份对话。"""
+    if ctx.snapshot_only:
+        state.tool_view.prepare(ctx)
+        return _memory_notice(effective_mode(ctx.current_scope))
     mind, anything, mode = ctx.mind, ctx.anything, ctx.mode
     if mode == ThinkMode.REPLY or ctx.attend_conversations:
         state.message_revision = mind.pfc.message_revision
@@ -160,10 +172,7 @@ async def _round_providers(
         recollection.stop()
         provider_msgs = [m for m in provider_msgs if m.get("_source", {}).get("provider")
                          not in {"memory_hub", "memory_deep_probe", "recall_policy"}]
-    if memory_mode != "normal":
-        provider_msgs.append({"role": "system", "_layer": "provider", "_source": {"origin": "memory_access"},
-                              "content": ("本会话长期记忆只读，勿保存本次内容。" if memory_mode == "read-only"
-                                          else "本会话已关闭长期记忆，依据当前对话与工作回执自主处理。")})
+    provider_msgs.extend(_memory_notice(memory_mode))
 
     if ctx.skill_context is not None:
         provider_texts = [message["content"] for message in provider_msgs
@@ -250,7 +259,7 @@ async def prepare_round_context(
         temporary_scope=mode == ThinkMode.REFLECT, summary_only=ctx.summary_only,
     )
     from agent.mind.tool_activation import current_owner_scope
-    task_context = background_context(ctx.background, current_owner_scope() or ctx.current_scope)
+    task_context = "" if ctx.snapshot_only else background_context(ctx.background, current_owner_scope() or ctx.current_scope)
     reply = mode == ThinkMode.REPLY
     delivery = (
         format_delivery_status(

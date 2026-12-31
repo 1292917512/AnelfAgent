@@ -71,6 +71,7 @@ async def think_loop(
         blocked_tools: Optional[Set[str]] = None,
         completion: Optional[Dict] = None,
         reflect_tool_selectors: Optional[List[str]] = None,
+        snapshot_tools: tuple[str, ...] | None = None,
         require_output: bool = False,
         activity: ActivityHandle | None = None,
         iteration_config_keys: tuple[str, ...] = ("max_tool_iterations",),
@@ -95,6 +96,7 @@ async def think_loop(
         collected_text, active_tools, anything, base_messages,
         options, adapter_key, blocked_tools, completion,
         reflect_tool_selectors=reflect_tool_selectors,
+        snapshot_tools=snapshot_tools,
         require_output=require_output,
         turn_id=activity.turn_id if activity else "",
         push_watermark=push_watermark,
@@ -113,7 +115,8 @@ async def think_loop(
         try:
             driver = getattr(mind, "driver", None)
             attention = (driver.conversation_attention(ctx.current_scope)
-                         if driver is not None and hasattr(driver, "conversation_attention") else nullcontext(False))
+                         if not ctx.snapshot_only and driver is not None and hasattr(driver, "conversation_attention")
+                         else nullcontext(False))
             with skill_execution(), curation_window(), capture_deliveries(
                 ctx.current_scope, acknowledge=lambda scope, ids: mind.pfc.acknowledge_delivery(scope, ids),
             ), attention as ctx.attend_conversations:
@@ -173,28 +176,21 @@ async def _run_think_rounds(
         if await _handle_interrupt(ctx, state):
             return
 
-        # 工具集版本检查：激活/发现/注册表变化时重建 active_tools。
-        # REPLY 与无选择器的 REFLECT（reflect_share_reply_tools，与
-        # mind.reflect 初始装配同族）走回复级全量装配（追加式冻结保证
-        # 前缀字节稳定）；带选择器的 REFLECT 走精简目录装配（与初始
-        # 装配同一入口，重建不会退回全量、也不会丢失选择器工具）
+        # 目录变化时沿用入口的工具选择策略，固定目录不结转已失效的工具。
         cur_tools_version = mind.tool_assembly.catalog_revision(ctx.current_scope)
         if cur_tools_version != last_tools_version:
             last_tools_version = cur_tools_version
-            if mode is ThinkMode.REFLECT and ctx.reflect_tool_selectors:
-                selected_tools = await mind.tool_assembly.get_reflect_tool_schemas(
-                    ctx.adapter_key, scope=ctx.current_scope,
-                    selectors=list(ctx.reflect_tool_selectors),
-                )
-            else:
-                selected_tools = await mind.tool_assembly.get_active_tool_schemas(
-                    ctx.adapter_key, scope=ctx.current_scope,
-                )
             if mode is ThinkMode.REFLECT:
-                from agent.mind.tool_assembly import inherit_tool_catalog
-                ctx.active_tools = await inherit_tool_catalog(ctx.active_tools, selected_tools, scope=ctx.current_scope)
+                from agent.mind.tools.core import select_reflect_tools
+                ctx.active_tools, _ = await select_reflect_tools(
+                    mind.tool_assembly, adapter_key=ctx.adapter_key, scope=ctx.current_scope,
+                    tool_tags=list(ctx.reflect_tool_selectors), snapshot_tools=ctx.snapshot_tools,
+                    inherited_tools=ctx.active_tools,
+                )
             else:
-                ctx.active_tools = selected_tools
+                ctx.active_tools = await mind.tool_assembly.get_active_tool_schemas(
+                    ctx.adapter_key, scope=ctx.current_scope,
+                )
             log(f"工具集版本变化，重建 active_tools: {len(ctx.active_tools)} 个", "DEBUG", tag="思维")
 
         await event_bus.emit(EVENT_THINKING_REPLY_ROUND, {

@@ -296,7 +296,7 @@ def llm_hook(
     用法::
 
         @llm_hook("skill_review", event="after_reply", context="transcript",
-                  tool_tags=["skills"], max_iterations=6)
+                  tool_tags=["skills"], max_iterations=5)
         async def skill_review(ctx: HookContext) -> Optional[str]: ...
 
     装饰即注册进 HookRegistry（事件白名单校验）；handler 原样返回不影响

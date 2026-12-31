@@ -8,9 +8,9 @@
 - 完整 LLM 上下文组装（stable/context/volatile/对话历史分层）
 - 每轮执行上下文（轮次/工具态势/当前空间；跨会话通知独立放在动态区）
 
-模型看到：稳定目录按组汇总工具选填的功能短句，动态工具态势列出本轮可调用的方法。
-Token 影响：保留分组名和激活调用，省去每个可沉睡分组重复的操作说明。
-缓存影响：固定规则先于分组目录，开启冻结后新分组追加在目录末尾，激活不改变简介。
+模型看到：主对话显示完整工具指引，固定目录的快照可单独保留系统和记忆规则。
+Token 影响：主对话无增量，快照可省去数千 token 的无关工具指引。
+缓存影响：规则来源只写入内部元数据，不修改原始目录文本或缓存指纹。
 """
 
 from __future__ import annotations
@@ -72,6 +72,12 @@ class _ToolPromptInputs(NamedTuple):
         rules = tuple(getattr(get_mind_config(), "tool_system_rules", ()))
         freeze = get_config_bool("tool_order_deterministic", True) and get_config_bool("tool_order_frozen", True)
         return cls(version, sleep_groups, rules, _memory_rules_text(), _codebox_enabled(), freeze)
+
+
+class _ToolPromptSnapshot(NamedTuple):
+    key: tuple[object, ...]
+    rendered: tuple[str, str]
+    rules: str
 
 
 def _tool_activation_sticky() -> bool:
@@ -184,7 +190,7 @@ class ContextAssembly:
         self._skill_store = skill_store
         # 插件注册表（名册注入来源）：未注入时不进插件名册，测试构造默认与磁盘隔离
         self._plugin_registry = plugin_registry
-        self._tools_cache: tuple[tuple[object, ...], tuple[str, str]] | None = None
+        self._tools_cache: _ToolPromptSnapshot | None = None
         self._group_order: dict[str, int] = {}
         # 上下文构建管线：默认布局（动态在历史之后）+ legacy 回退布局
         self._pipeline = ContextPipeline(self)
@@ -394,13 +400,14 @@ channel_id 和 target_id 取当前请求的频道与会话标签，群聊目标�
 
         cache_key = (inputs, models_summary, direct_vision, catalog, roster)
         cached = self._tools_cache
-        if cached is not None and cached[0] == cache_key:
-            return cached[1]
+        if cached is not None and cached.key == cache_key:
+            return cached.rendered
 
         prompt = self._render_tool_system_text(inputs, models_summary, direct_vision)
         text = "\n\n".join(part for part in (prompt, catalog, roster) if part)
         snapshot = (prompt_cache_manager.compute_hash(text), text)
-        self._tools_cache = (cache_key, snapshot)
+        rules = "\n\n".join(filter(None, ("\n".join(inputs.system_rules), inputs.memory_rules)))
+        self._tools_cache = _ToolPromptSnapshot(cache_key, snapshot, rules)
         return snapshot
 
     async def build_llm_context(
@@ -485,7 +492,11 @@ channel_id 和 target_id 取当前请求的频道与会话标签，群聊目标�
         """工具块：工具目录 + 使用规则 + 媒体规则（断点2）。"""
         if not inp.tools_text:
             return []
-        return [{"role": "system", "content": inp.tools_text}]
+        message = {"role": "system", "content": inp.tools_text}
+        snapshot = self._tools_cache
+        if snapshot is not None and snapshot.rendered[1] == inp.tools_text:
+            return [{**message, "_source": {"origin": "tool_catalog", "rules": snapshot.rules}}]
+        return [message]
 
     @context_block("channel_policy", VOL_SESSION + 4, "当前频道操作规则")
     def _blk_channel_policy(self, inp: ContextInput) -> List[Dict]:

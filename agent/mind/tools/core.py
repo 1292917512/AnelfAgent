@@ -118,11 +118,19 @@ async def select_reflect_tools(
     adapter_key: str,
     scope: str,
     tool_tags: list[str] | None = None,
+    snapshot_tools: tuple[str, ...] | None = None,
     inherited_tools: list[dict] | None = None,
     preferred_tool_order: tuple[str, ...] = (),
 ) -> tuple[list[dict], list[str]]:
     """按任务选择器装配反思工具，继承已见目录顺序；权限由执行侧单独检查。"""
     from core.config import get_config_bool
+
+    if snapshot_tools is not None:
+        from agent.mind.tool_assembly import align_selected_tool_prefix
+        fixed = await tool_assembly.get_fixed_tool_schemas(snapshot_tools, scope=scope)
+        if inherited_tools is not None:
+            preferred_tool_order = tuple(tool["function"]["name"] for tool in inherited_tools)
+        return align_selected_tool_prefix(fixed, preferred_tool_order), []
 
     share_reply_tools = get_config_bool("reflect_share_reply_tools", True)
     if tool_tags or not share_reply_tools:

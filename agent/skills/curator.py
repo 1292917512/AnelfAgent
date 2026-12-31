@@ -2,7 +2,7 @@
 
 重力（确定性默认衰减，无 LLM，由心跳维护钩子周期执行）：
 - active → stale:    超过 stale_after_days（默认 30 天）无真实活动
-                      （真实活动 = AI 读全文 / 更新；检索注入不算）
+                      （真实活动为任务读取全文或更新，检索和后台评审核对不计入）
 - stale → archived:  超过 archive_after_days（默认 90 天）无真实活动
                       **且**超过同窗口未被检索注入（仍被检索到的技能有保留价值）
 - 试用期快筛：创建超过 probation_days（默认 14 天）零参与（无使用且无匹配）
@@ -15,13 +15,15 @@
 
 议程（build_agenda）：把库的健康事实整理成 AI 可消费的治理议程——
 相似聚类 / 零参与 / 高匹配零消费 / 触发词碰撞 / 容量水位。议程只是事实，
-治理决策（合并谁、归档谁、精简哪些词）归 AI（评审顺手治理或主动策展）。
+治理决策（合并谁、归档谁、精简哪些词）归 AI。
 """
 from __future__ import annotations
 
 import time
 from typing import Any, Dict, Optional
 
+from agent.hooks_llm.settings import hook_config_key
+from agent.llm.reasoning import effort_field
 from agent.memory.embedding import Embedder
 from agent.skills.skill_index import SkillIndex
 from agent.skills.skill_store import SkillState, SkillStore
@@ -142,10 +144,15 @@ _CURATOR_CONFIGS = {
             "default": True,
         },
         "skills_review_min_operations": {
-            "description": "自动技能评审所需的本轮有效操作数；失败或读取技能时直接评审，0 表示每轮评审。纯文本经验也可由 AI 主动写入技能",
+            "description": "自动评审所需的本轮成功任务批次（同一轮并列调用只计一次，内部整理不计）。跨批次纠错可提前评审，成功写入技能后重新计数。0 为每轮评审",
             "default": 3,
             "min": 0,
             "max": 100,
+        },
+        "skills_review_reasoning_effort": {
+            "description": "后台技能评审的独立思考等级，留空跟随评审模型。实际下发遵循所选模型的协议，不影响主聊天",
+            "default": "low",
+            **effort_field(model_key=hook_config_key("skill_review", "model")),
         },
         "skills_review_context_chars": {
             "description": "技能评审的对话证据字符预算。长对话先看有编号的摘录，可按需查回原始文字。0 为继承完整快照",

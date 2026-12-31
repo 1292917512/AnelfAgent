@@ -1214,6 +1214,32 @@ class TestSkillTools:
         assert result["ok"] and result["use_count"] == 1
         assert store.get("s1").last_activity_at > before
 
+    async def test_review_checks_local_skills_without_consumption_and_commits_once(self, store: SkillStore, monkeypatch) -> None:
+        from agent.skills import tools
+        from agent.skills.review_evidence import reviewing
+
+        await self._patch_tools(store, monkeypatch)
+        before = store.create("example", "说明", "现有流程").last_activity_at
+        with reviewing([]):
+            check = json.loads(await asyncio.to_thread(tools.get_skill, "example"))
+            assert check["content"] == "现有流程" and check["use_count"] == 0
+            assert store.get("example").last_activity_at == before
+            assert "error" in json.loads(await tools.search_skills("test", scope="all"))
+            pending = json.loads(await tools.update_skill("example", content="现有流程"))
+            assert pending["written"] is False and pending["facts"]["no_substantive_change"] == 1.0
+            assert store.get("example").patch_count == 0
+            assert "error" in json.loads(await tools.update_skill("unknown", content="内容", decision="核对"))
+            saved = json.loads(await tools.update_skill("example", content="修订正文", decision="补充验证"))
+            assert saved["written"] and store.get("example").patch_count == 1
+            assert "error" in json.loads(await tools.create_skill("again", "说明", "内容", decision="重复写入"))
+            assert "error" in json.loads(tools.merge_skills("again", "example", "重复写入"))
+            assert not store.get("again") and store.get("example").content == "修订正文"
+        assert json.loads(tools.get_skill("example"))["use_count"] == 1
+        assert json.loads(await tools.update_skill("example", description="新说明"))["written"]
+        assert json.loads(await tools.update_skill("example", content="修订正文", add_trigger_patterns="新触发词"))["written"]
+        assert not json.loads(await tools.update_skill("example", add_trigger_patterns="新触发词"))["written"]
+        assert json.loads(await tools.create_skill("again", "说明", "内容", decision="新任务"))["written"]
+
     @pytest.mark.parametrize("updating", [False, True])
     async def test_length_advice_saves_once_without_confirmation(self, store: SkillStore, monkeypatch, updating: bool) -> None:
         from agent.skills import tools as skill_tools
@@ -1411,6 +1437,7 @@ class TestSkillReviewerContract:
             assert spec.event == "after_reply"
             assert spec.context is HookContextMode.TRANSCRIPT
             assert spec.tool_tags == ("skills",)
+            assert spec.max_iterations == 5
             # 冷却限制同一会话的触发频率，不截断单次执行。
             assert spec.cooldown_seconds > 0
 
@@ -1437,10 +1464,41 @@ class TestSkillReviewerContract:
             assert "模型调用预算 4" in base_messages[-1]["content"]
             assert "needs_decision 表示尚未写入" in base_messages[-1]["content"]
             assert mind.reflect.await_args.kwargs["max_iterations"] == 4
+            assert mind.reflect.await_args.kwargs["options"] == {"reasoning_effort": "low"}
             assert out == "沉淀了一个技能"
         finally:
             reviewer.stop()
             assert HookRegistry.get(_HOOK_NAME) is None
+
+    async def test_review_matches_real_candidates_and_keeps_model_configuration(self, store: SkillStore) -> None:
+        from unittest.mock import AsyncMock, Mock, patch
+
+        from agent.hooks_llm import HookContext
+        from agent.judgment.gate import WorkDecision
+        from agent.skills.background_review import SkillReviewer
+        from core.config import ConfigManager
+
+        store.create("data-merge", "合并数据表", "按列名合并", ["合并数据表"])
+        store.create("hot-skill", "高频无关技能", "步骤", ["无关话题"])
+        store.record_use("hot-skill")
+        mind = SimpleNamespace(reflect=AsyncMock(return_value=""))
+        index = SkillIndex(store)
+        index.snapshot = Mock(side_effect=AssertionError("对话评审不应读取全库健康快照"))
+        reviewer = SkillReviewer(mind, store, index=index)
+        ctx = HookContext(name="skill_review", event="after_reply", scope="local", model="review-model",
+                          payload={"execution_summary": "完成检验"},
+                          messages=[{"role": "user", "content": "合并数据表"}, {"role": "assistant", "content": "已核对"}])
+        with patch("agent.skills.background_review.assess_optional_work", return_value=WorkDecision(True, "test")) as gate:
+            for value in ("medium", ""):
+                ConfigManager.set("skills_review_reasoning_effort", value)
+                await reviewer._run(ctx)
+                request = mind.reflect.await_args
+                prompt = request.args[0][-1]["content"]
+                assert "data-merge" in prompt and "hot-skill" not in prompt
+                options = {"_model_id": ctx.model, **({"reasoning_effort": value} if value else {})}
+                assert request.kwargs["options"] == options
+                assert "library_health" not in gate.await_args.args[2]
+        index.snapshot.assert_not_called()
 
     async def test_long_review_keeps_decisive_evidence_and_expires_on_exit(self, store: SkillStore) -> None:
         from contextvars import copy_context
@@ -1475,7 +1533,7 @@ class TestSkillReviewerContract:
 
         async def reflect(sent, **kwargs):
             assert sent[0] is stable and len(sent) == 3
-            assert kwargs["tool_tags"] == ["skills"] and "read_review_evidence" in sent[-1]["content"]
+            assert "read_review_evidence" in kwargs["snapshot_tools"] and "read_review_evidence" in sent[-1]["content"]
             body = sent[1]["content"]
             assert len(body) < 16000
             assert body.index("check [error]") < body.index("必须保留缩进") < body.index("verify [ok]")
@@ -1521,9 +1579,40 @@ class TestSkillReviewerContract:
             payload = {"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]}
             assert not spec.when({**payload, "executed_tools": [{"name": "send_message", "success": True}] * 5})
             assert spec.when({**payload, "executed_tools": [{"name": "read_file", "success": True}] * 3})
-            assert spec.when({**payload, "executed_tools": [{"name": "read_file", "success": False}]})
-            assert spec.when({**payload, "executed_tools": [{"name": "get_skill", "success": True}]})
+            assert not spec.when({**payload, "executed_tools": [{"name": "read_file", "success": False}]})
+            assert not spec.when({**payload, "executed_tools": [{"name": "get_skill", "success": True}]})
+            assert not spec.when({**payload, "reason": "interrupted",
+                                  "executed_tools": [{"name": "read_file", "success": True}] * 3})
             monkeypatch.setattr("agent.skills.background_review.get_config_int", lambda *args: 0)
             assert spec.when(payload)
         finally:
             reviewer.stop()
+
+    def test_review_counts_feedback_batches_and_resets_only_after_a_write(self) -> None:
+        from agent.skills.review_signals import has_review_material
+
+        def op(batch, name="convert", success=True, **kwargs):
+            return dict(batch=batch, name=name, success=success, **kwargs)
+
+        assert not has_review_material([op(1)] * 8, 3)
+        assert not has_review_material([op(1, success=False), op(1), op(2, success=None, status="unknown")], 3)
+        recovered = [op(1, success=False), op(2)]
+        assert has_review_material(recovered, 3)
+        assert has_review_material([*recovered, op(3, "create_skill", written=False)], 3)
+        assert has_review_material([*recovered, op(3, "update_skill", False)], 3)
+        saved = [*recovered, op(3, "merge_skills")]
+        assert not has_review_material(saved, 3)
+        assert not has_review_material([*saved, op(3)], 1)
+        assert not has_review_material([*recovered, op(3), op(3, "merge_skills")], 1)
+        assert has_review_material([*saved, op(4), op(5), op(6)], 3)
+
+    def test_support_tools_are_recognized_by_registration_not_name(self, monkeypatch) -> None:
+        from agent.skills.review_signals import has_review_material
+        from core.entity import EntityRegistry
+
+        groups = ["memory", "notes", "graph", "skills", "output", "planning", "thinking", "extension"]
+        tools = {f"tool{i}": SimpleNamespace(group=group, meta={}) for i, group in enumerate(groups)}
+        monkeypatch.setattr(EntityRegistry, "get", tools.get)
+        ops = [dict(name=name, batch=i, success=True) for i, name in enumerate(tools)]
+        assert not has_review_material(ops, 2)
+        assert has_review_material(ops, 1)

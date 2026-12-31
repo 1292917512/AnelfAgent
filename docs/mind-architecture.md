@@ -511,7 +511,10 @@ exec_context 本轮执行状态（每轮全量重建）
 （`agent/hooks`，同步阻塞守门，见[运维分册](operations.md)）分层——本面是**异步并行扩员**：
 同一事件可挂多个钩子：mode=async 默认后台执行，mode=sync 按优先级等待。
 LLM 钩子不设整体时间截止；单次模型/工具 I/O 仍走各自超时与重试。AI 经动态尾部获知排队、调用、耗时和最近进展，使用 check_background_tasks / terminate_background_task 检查及取消。同步模式不使用防抖延迟。
-通用钩子轮次预算默认 `0`，沿用主思维配置；代码声明或配置可显式指定正数预算，技能评审声明的 6 轮仍独立生效。
+通用钩子轮次预算默认 `0`，沿用主思维配置。代码声明或配置可指定正数预算，[技能评审](skills.md#后台评审与策展) 独立设置。
+基于已有材料的反思可用 `Mind.reflect(snapshot_tools=...)` 限定为触发快照与自身执行结果。
+此时无需采集实时提供者、跨会话通知和后台工作清单。空元组表示不提供工具。
+初始装配和目录刷新都核验注册状态、沉睡和可用条件，仅用父轮顺序对齐已有方法。常规任务仍可按标签和动态发现扩展。
 `stall_seconds` 控制无进展提醒（0 关闭），一次停滞仅提醒一次，有新进展后重新计时，不终止任务。
 后台查询返回 `notification`：always 完成通知、on_result 有产出或失败通知、on_failure 仅失败通知、silent 不通知。
 通知属于 AI 内部事实，按会话归属路由后由主模型决定后续；频道回复必须显式发送。内部钩子不参与主回复的自动等待。
@@ -537,7 +540,7 @@ LLM 钩子不设整体时间截止；单次模型/工具 I/O 仍走各自超时�
 | llm_end 快照源 | `agent/mind/llm_invoker.py`（EVENT_THINKING_LLM_END payload 增 `messages/tools`） | 保留本次调用消息的缓存分层与工具目录；scope 从触发会话解析。tracer 剔除 messages/tools，不复制完整上下文到诊断记录 |
 | 上下文快照与护栏 | `agent/hooks_llm/snapshot.py` | 完整深拷贝消息、嵌套工具调用与结果，不按字符截去执行证据；保留 `_layer/_source` 至最终发送边界。transcript 受总开关门控，context 可选择 transcript / lean / none；模型窗口溢出仍交给统一压缩器 |
 | 并行执行与治理 | `executor.py`（dispatch 后台调度 + `_RecursionGuard` 防递归 + per-hook/per-scope cooldown/debounce + 全局池 semaphore）+ `runtime.py` + `configs.py`（`hooks_llm/*` 组） | 异步扩员：emit 方不被钩子 LLM 阻塞；防递归（钩子执行树 ContextVar 标 origin，跨 create_task 拦截派生事件）；并发（全局池默认 2 + per-hook 默认 1）；频控（cooldown 锚点在调度受理时同步记录；debounce 用 call_later 句柄 + 最新快照槽）；路由（route_output 默认 True 经 unclaimed 回调唤醒主思维；False 内部治理类钩子成功静默、失败通知 AI）。runtime 经 LateBinding 由 bootstrap 实例化、注册为 Lifecycle 组件——关停 drain（先停订阅，再等运行中钩子收尾，超时才取消） |
-| 技能后台评审 | `agent/skills/background_review.py`（`skill_review` 钩子） | event=after_reply + context=transcript + tool_tags=["skills"] + route_output=False + 6 轮上限。长对话按[评审证据预算](skills.md#后台评审与策展)给出编号摘录，可在本次评审内查回文字原件。 |
+| 技能后台评审 | `agent/skills/background_review.py`（`skill_review` 钩子） | 回复完成后按操作批次筛选，基于快照与本地技能工具评审，不主动投递。默认上限 5 轮。长对话按[评审证据预算](skills.md#后台评审与策展)提供编号摘录，可在评审内查回文字原件。 |
 | 任务事件触发 | `agent/task/event_trigger.py` + `agent/heartbeat/engine.py::_sync_event_triggers` + `agent/task/tools.py` | 任务的第五种触发方式（与 heartbeat/scheduled/idle/manual 正交）：带 trigger_event 的任务经钩子面注册 `task_event:<name>` 钩子（context=none），命中后调 `HeartbeatEngine.run_task`（复用 inflight 去重与执行历史落盘）；任务 CRUD 经 reload 即时重建、无孤儿钩子 |
 | 实体桥接 | `entities/_sdk.py::register_entity_llm_hook` | 实体经 _sdk 桥注册钩子（owner 缺省取实体模块名）；entities→agent 唯一豁免通道同 push_notify 模板 |
 | Web 观测与配置 | `services/hooks_llm.py` + `web/routers/hooks_llm.py` + 前端设置页「LLM 钩子」Tab | 面板列出全部已注册钩子；治理参数经统一配置面 `hooks_llm/*` 组热调，Web 不另设写路径 |

@@ -1,8 +1,8 @@
 """ToolAssembly — 工具装配：召回、tag 激活、动态发现、schema 合并与门控。
 
-模型可见：常驻工具带说明，频道、标签、任务和动态发现按原有门控提供签名。
-Token 影响：排序不增减工具或消息，仅追加实际新增的可用方法。
-缓存影响：新目录共享常驻工具前缀，已有目录保持可用项的相对位置。
+模型可见：普通目录按常驻、频道、标签和动态发现装配，专用任务可只展示指定方法。
+Token 影响：固定目录省去无关常驻签名，每个被省略的方法通常节约数十到数百 token。
+缓存影响：固定目录按声明顺序独立复用，不改变普通会话的常驻前缀。
 """
 
 from __future__ import annotations
@@ -434,6 +434,13 @@ class ToolAssembly:
             ))
         log(f"会话工具集: {len(schemas)} 个 (scope={scope})", "DEBUG", tag="PFC")
         return schemas
+
+    @staticmethod
+    async def get_fixed_tool_schemas(names: tuple[str, ...], *, scope: str) -> list[dict]:
+        """专用任务只选已声明的方法，保留沉睡和可用性检查，不继承发现结果。"""
+        selection = _ToolSelection()
+        selection.add(EntityRegistry.get_tool_schema_by_names(list(names)), scoped=True)
+        return await selection.active(scope)
 
     # 反思/任务循环未指定 tool_tags 时的默认选择器（心跳任务常态工具面）
     REFLECT_DEFAULT_SELECTORS: tuple[str, ...] = ("heartbeat",)

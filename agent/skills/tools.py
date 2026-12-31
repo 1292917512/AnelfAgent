@@ -5,8 +5,9 @@
 "需要决策"的诊断报告，AI 阅读事实后带 decision 回执重呼即完成写入，
 或改走合并/放弃路径——把判断留给 AI，把事实算清楚留给系统。
 
-模型在成功回执中看到正文长度建议，冲突仍需 decision 确认。技能评审能按编号读取当前摘录原文。
-减少重复传递技能正文的 token，不引入动态前缀；工具说明变更后既有工具缓存需重新建立。
+模型可见：技能评审能按编号核对证据、查阅本地库，写入回执区分待确认与已保存。
+Token 影响：已保存时阻止重复写入，额外回执仅数十 token。
+缓存影响：评审状态保留在本次执行内，工具说明和主会话前缀不变。
 
 SkillStore / SkillMatcher 引用经 ``skill_tools_port`` 晚绑定端口分发
 （工具 import 时注册、拿不到构造参数；由 agent.runtime.wiring 统一施绑）。
@@ -18,7 +19,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from agent.skills import sources as skill_sources
 from agent.skills.execution import skill_result
-from agent.skills.review_evidence import review_page
+from agent.skills.review_evidence import current_review, review_page
 from agent.skills.skill_matcher import SkillMatcher
 from agent.skills.skill_store import SkillState, SkillStore
 from core.entity import EntityRegistry
@@ -58,6 +59,23 @@ def _index() -> Any:
     """事实索引（matcher 持有；未初始化时返回 None，工具降级为直通写入）。"""
     deps = _deps()
     return deps.matcher.index if deps else None
+
+
+def _review_write_error() -> str:
+    """写工具由执行器串行派发。只有真正落盘才消耗本次评审的写入机会。"""
+    review = current_review()
+    if review and review.saved:
+        return tool_error(
+            f"本次评审已保存技能 {review.saved}，未执行重复写入",
+            cause=ErrorCause.STATE, retryable=False, hint="直接 end_reply 结束评审",
+        )
+    return ""
+
+
+def _written(name: str, receipt: dict[str, Any]) -> str:
+    if review := current_review():
+        review.saved = name
+    return json.dumps({"ok": True, "written": True, **receipt}, ensure_ascii=False)
 
 
 def _decision_request(facts: Dict[str, Any], guidance: str) -> str:
@@ -136,6 +154,8 @@ async def create_skill(
     deps = _deps()
     if deps is None:
         return _not_ready()
+    if error := _review_write_error():
+        return error
     patterns = [p.strip() for p in trigger_patterns.split(",") if p.strip()]
     facts: Dict[str, Any] = {}
     if not decision.strip():
@@ -153,11 +173,11 @@ async def create_skill(
         trigger_patterns=patterns, created_by="agent",
         rationale=decision.strip(),
     )
-    return json.dumps({
-        "ok": True, "name": skill.name,
+    return _written(skill.name, {
+        "name": skill.name,
         **({"advisory": facts} if facts else {}),
         "message": f"技能 '{skill.name}' 已创建",
-    }, ensure_ascii=False)
+    })
 
 
 @deferred_tool(
@@ -182,6 +202,8 @@ async def update_skill(
     deps = _deps()
     if deps is None:
         return _not_ready()
+    if error := _review_write_error():
+        return error
     patterns = [p.strip() for p in add_trigger_patterns.split(",") if p.strip()]
     facts: Dict[str, Any] = {}
     if not decision.strip():
@@ -207,11 +229,11 @@ async def update_skill(
     )
     if skill is None:
         return tool_error(f"技能 '{name}' 不存在", cause=ErrorCause.NOT_FOUND, retryable=False)
-    return json.dumps({
-        "ok": True, "name": skill.name, "patch_count": skill.patch_count,
+    return _written(skill.name, {
+        "name": skill.name, "patch_count": skill.patch_count,
         **({"advisory": facts} if facts else {}),
         "message": f"技能 '{skill.name}' 已更新（第 {skill.patch_count} 次修订）",
-    }, ensure_ascii=False)
+    })
 
 
 @deferred_tool(
@@ -242,6 +264,8 @@ def merge_skills(
             hint="提供至少一个要合并的源技能名",
         )
     patterns = [p.strip() for p in trigger_patterns.split(",") if p.strip()]
+    if error := _review_write_error():
+        return error
     merged = deps.store.merge(
         source_list, target,
         content=content, description=description,
@@ -251,11 +275,11 @@ def merge_skills(
         return tool_error(
             f"合并目标 '{target}' 不存在", cause=ErrorCause.NOT_FOUND, retryable=False,
         )
-    return json.dumps({
-        "ok": True, "target": merged.name,
+    return _written(merged.name, {
+        "target": merged.name,
         "archived_sources": [s.strip() for s in source_list if s.strip() != merged.name],
         "message": f"已合并进 '{merged.name}'，源技能已归档（merged_into 可追溯恢复）",
-    }, ensure_ascii=False)
+    })
 
 
 @deferred_tool(
@@ -304,6 +328,8 @@ async def search_skills(query: str, top_k: int = 5, scope: str = "local", catego
     if deps is None:
         return _not_ready()
     scope = (scope or "local").strip().lower()
+    if current_review() and scope != "local":
+        return tool_error("技能评审只核对本地库", cause=ErrorCause.PARAM, hint="使用 scope='local' 查重")
     if scope not in ("local", "external", "all"):
         return tool_error(
             f"无效的 scope: {scope}", cause=ErrorCause.PARAM, retryable=False,
@@ -324,7 +350,7 @@ async def search_skills(query: str, top_k: int = 5, scope: str = "local", catego
             }
             for skill, score in matched
         ]
-        if not matched:
+        if not matched and not current_review():
             payload["local_hint"] = (
                 "本地无匹配技能：可用 scope='external' 搜索外部技能商店，"
                 "或在任务完成后用 create_skill 沉淀经验"
@@ -525,14 +551,14 @@ def get_skill(name: str) -> str:
     skill = deps.store.get(name)
     if skill is None:
         return tool_error(f"技能 '{name}' 不存在", cause=ErrorCause.NOT_FOUND, retryable=False)
-    # 读全文即一次真实消费：计数并刷新活动时间（重力计时以真实使用为准）；
-    # 先计数再重读，返回真实值而非手工补偿
-    deps.store.record_use(name)
-    skill = deps.store.get(name) or skill
     from agent.memory.note_references import Reference
-    from agent.memory.probe import deep_probe_hub
     from core.conversation_scope import current_scope
-    deep_probe_hub.record(current_scope(), identifiers=[f"skill:{skill.name}"])
+    if current_review() is None:
+        # 评审核对旧文不构成任务消费，也不应改变召回账本。
+        from agent.memory.probe import deep_probe_hub
+        deps.store.record_use(name)
+        skill = deps.store.get(name) or skill
+        deep_probe_hub.record(current_scope(), identifiers=[f"skill:{skill.name}"])
     from agent.skills.dependencies import dependency_notice, mcp_binding_status, missing_mcp_dependencies
     missing = missing_mcp_dependencies(skill)
     output = json.dumps({

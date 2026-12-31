@@ -84,6 +84,7 @@ async def _prepare_think_context(
         blocked_tools: Optional[Set[str]] = None,
         completion: Optional[Dict] = None,
         reflect_tool_selectors: Optional[List[str]] = None,
+        snapshot_tools: tuple[str, ...] | None = None,
         require_output: bool = False,
         turn_id: str = "",
         push_watermark: int | None = None,
@@ -166,6 +167,7 @@ async def _prepare_think_context(
         journal=journal,
         blocked_tools=frozenset(blocked_tools or ()),
         reflect_tool_selectors=tuple(reflect_tool_selectors or ()),
+        snapshot_tools=snapshot_tools,
         skill_context=SkillTagContext(skills.store if skills is not None else None),
     )
     state = RoundState(

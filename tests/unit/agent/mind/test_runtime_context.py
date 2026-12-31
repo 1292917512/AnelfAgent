@@ -175,6 +175,24 @@ async def test_repeated_failures_do_not_report_success():
     assert completion["reason"] == "failed"
 
 
+@pytest.mark.parametrize("snapshot", [True, False])
+async def test_snapshot_isolates_live_context_and_keeps_execution_status(monkeypatch, snapshot):
+    from agent.mind.execution import round_context
+
+    mind = FakeMind(rounds=[tool_result("", ["end_reply"])])
+    live = AsyncMock(return_value=[{"role": "system", "content": "实时感知"}])
+    tasks = Mock(return_value="后台进度")
+    monkeypatch.setattr(round_context, "collect_provider_messages", live)
+    monkeypatch.setattr(round_context, "background_context", tasks)
+    monkeypatch.setattr(round_context, "effective_mode", lambda scope: "read-only")
+    await run_think_loop(mind, mode=ThinkMode.REFLECT, snapshot_tools=("end_reply",) if snapshot else None)
+    assert live.await_count == tasks.call_count == int(not snapshot)
+    assert ("实时感知" in str(mind.sent_messages)) is not snapshot
+    assert ("后台进度" in str(mind.sent_messages)) is not snapshot
+    assert "长期记忆只读" in str(mind.sent_messages)
+    assert "end_reply" in str(mind.sent_messages)
+
+
 async def test_skill_review_evidence_only_counts_current_round(anything):
     from agent.skills.background_review import needs_review
     from core.event_bus import EVENT_AFTER_REPLY, event_bus
@@ -201,9 +219,12 @@ async def test_reply_hands_order_to_skill_review_only_on_completion(anything, fi
     from agent.skills.background_review import SkillReviewer
     from core.event_bus import EVENT_AFTER_REPLY, event_bus
 
-    mind = FakeMind(rounds=[tool_result("", ["get_skill"]), tool_result("", ["end_reply"], '{"silent":true}')])
+    mind = FakeMind(rounds=[
+        tool_result("", ["inspect_input"]), tool_result("", ["convert_input"]),
+        tool_result("", ["verify_output"]), tool_result("", ["end_reply"], '{"silent":true}'),
+    ])
     mind.reflect = AsyncMock(return_value="done")
-    reviewer = SkillReviewer(mind, SimpleNamespace(list_skills=lambda: []), SimpleNamespace(similar=AsyncMock(return_value=[])))
+    reviewer = SkillReviewer(mind, SimpleNamespace(), SimpleNamespace(match_surface=lambda **kwargs: []))
     runtime = HookRuntime(mind)
     events = []
 
@@ -215,7 +236,7 @@ async def test_reply_hands_order_to_skill_review_only_on_completion(anything, fi
     runtime.start()
     completion = {}
     try:
-        await run_think_loop(mind, anything=anything, completion=completion, safety_limit=2 if finish else 1)
+        await run_think_loop(mind, anything=anything, completion=completion, safety_limit=4 if finish else 3)
         await runtime.executor.drain()
     finally:
         runtime.stop()
@@ -230,7 +251,10 @@ async def test_reply_hands_order_to_skill_review_only_on_completion(anything, fi
         args = mind.reflect.await_args
         assert args.args[0][:-1] == event["messages"]
         assert args.kwargs["preferred_tool_order"] == expected
-        assert args.kwargs["tool_tags"] == ["skills"] and not args.kwargs["allow_output_tools"]
+        assert set(args.kwargs["snapshot_tools"]) == {
+            "end_reply", "get_skill", "search_skills", "create_skill", "update_skill", "merge_skills",
+        }
+        assert not args.kwargs["allow_output_tools"]
         assert "inherited_tools" not in args.kwargs
     else:
         assert event["reason"] == "budget_exhausted" and not event["messages"]

@@ -84,12 +84,11 @@ def _log_path_divergence(
 class SkillMatcher:
     """技能匹配：多车道混合评分 + 近重复折叠。"""
 
-    def __init__(self, store: SkillStore, embedder: Optional[object] = None) -> None:
-        self._store = store
-        self._embedder = embedder
-        # 事实索引：向量缓存/相似度/技能列表缓存的唯一权威，
-        # 注入折叠的合并信号也记录于此
-        self.index = SkillIndex(store, embedder)
+    def __init__(
+        self, store: SkillStore, embedder: Optional[object] = None, *, index: SkillIndex | None = None,
+    ) -> None:
+        """评审和主对话共用事实索引、已计算向量和近重复折叠信号。"""
+        self.index = index if index is not None else SkillIndex(store, embedder)
 
     async def match(
             self,

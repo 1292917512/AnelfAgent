@@ -231,6 +231,7 @@ async def run_think_loop(
     adapter_key: Optional[str] = None,
     completion: Optional[dict] = None,
     require_output: bool = False,
+    snapshot_tools: tuple[str, ...] | None = None,
 ):
     """统一的 think_loop 启动器（收敛 10 个 kwargs 的调用样板）。"""
     kwargs: dict = {}
@@ -250,6 +251,7 @@ async def run_think_loop(
             collected_text=collected_text if collected_text is not None else [],
             active_tools=mind.tool_assembly.schemas if tools is None else tools,
             require_output=require_output,
+            snapshot_tools=snapshot_tools,
             anything=anything,
             base_messages=base_messages if base_messages is not None
             else [{"role": "user", "content": "你好"}],
