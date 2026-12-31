@@ -12,8 +12,9 @@ import { useMediaQuery } from "@/lib/use-media-query";
 import { useWorkspaceModel, WorkspaceModel } from "./WorkspaceModel";
 import { WorkspaceReasoning } from "./WorkspaceReasoning";
 import { WorkspaceSpeed } from "./WorkspaceSpeed";
-import { speedKey } from "@/lib/reply-reasoning";
-import { canAccelerate } from "@/lib/model-availability";
+import { WorkspaceTemperature } from "./WorkspaceTemperature";
+import { speedKey, temperatureKey } from "@/lib/reply-reasoning";
+import { canAccelerate, canAdjustTemperature } from "@/lib/model-availability";
 import { ContextChip } from "./ContextChip";
 import { useChatControls } from "./useChatActivity";
 import { PendingAttachments } from "./PendingAttachments";
@@ -173,6 +174,8 @@ export function ChatInput() {
             <RealtimeCallToggle />
             <WorkspaceModel selection={selection} />
             {model?.supports_reasoning && <WorkspaceReasoning key={JSON.stringify([chatId, model.id])} model={model} preference={preference} chatId={chatId} />}
+            {model && canAdjustTemperature(model) && <WorkspaceTemperature key={JSON.stringify([chatId, temperatureKey(model)])}
+              model={model} preference={preference} chatId={chatId} />}
             {model && canAccelerate(model) && <WorkspaceSpeed key={JSON.stringify([chatId, speedKey(model)])}
               model={model} choice={preference?.speed} chatId={chatId} />}
           </div>

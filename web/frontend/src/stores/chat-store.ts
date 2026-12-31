@@ -82,6 +82,7 @@ interface ChatState {
   setInputDraft: (chatId: string, text: string) => void;
   setReplyEffort: (chatId: string, modelId: string, effort?: ReplyPreference["effort"]) => void;
   setReplySpeed: (chatId: string, modelKey: string, speed?: ReplyPreference["speed"]) => void;
+  setReplyTemperature: (chatId: string, modelKey: string, temperature: number | null) => void;
   setReplyModel: (chatId: string, modelId: string) => void;
   send: (text: string, userName: string, reasoning?: ReplyPreference) => Promise<boolean>;
   interrupt: () => Promise<void>;
@@ -515,6 +516,9 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
     setReplySpeed: (chatId, modelKey, speed) => {
       updateBucket(chatId, (b) => ({ replySpeeds: { ...b.replySpeeds, [modelKey]: speed } }));
+    },
+    setReplyTemperature: (chatId, modelKey, temperature) => {
+      updateBucket(chatId, b => ({ replyTemperatures: { ...b.replyTemperatures, [modelKey]: temperature ?? undefined } }));
     },
     setReplyModel: (chatId, modelId) => {
       updateBucket(chatId, () => ({ replyModel: modelId || undefined }));

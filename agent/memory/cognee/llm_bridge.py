@@ -7,7 +7,7 @@ Cognee 的 LLM 适配层与主对话模型相互独立，默认使用 litellm_na
 token 影响：提示词模式增加一份抽取 schema（通常数百至数千 token），沿用抽取输出上限。
 缓存影响：只影响独立抽取请求，不修改主对话前缀。
 
-自动映射继承模型的思考契约；自定义来源保留显式的请求参数。
+自动映射继承模型的思考契约和记忆用途温度。自定义来源保留显式的请求参数。
 显式 Instructor 模式按其适配器要求处理端点，不在默认 Native 路径强制工具调用。
 """
 
@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, Any, Optional
 from agent.llm.config import LLMClientConfig, ModelType
 from agent.llm.providers.catalog import EXPORTABLE_TYPES
 from agent.llm.providers.embedding import embedding_route
-from agent.llm.reply_reasoning import effort_choices
+from agent.llm.providers.temperature import resolve_temperature
+from agent.llm.reply_reasoning import effort_choices, model_effort
 from agent.llm.url_utils import validate_remote_url
 
 from .chat_parameters import build_chat_args
@@ -118,6 +119,17 @@ def resolve_chat_llm_config(chat_cfg: CogneeChatModelConfig, manager: LLMManager
         cfg=cfg,
     )
     args = build_chat_args(chat_cfg, cfg, route)
+    if cfg is not None:
+        client = manager.get_client(cfg.name)
+        if client is None or client.config is not cfg:
+            raise CogneeConfigError("抽取模型已变更，请重新加载模型配置")
+        caps = client.temperature_capability
+        effort = model_effort(cfg, route.protocol, chat_cfg.reasoning_effort)
+        explicit = args.get("extra_body", {}).pop("temperature", args.pop("temperature", None))
+        temperature = (caps.resolve(explicit, thinking=effort != "off") if explicit is not None else
+                       resolve_temperature(cfg, caps, effort=effort, purpose=manager.router.policy.rule("memory").temperature))
+        if temperature is not None:
+            args["temperature"] = temperature
     key = cfg.api_key if cfg else chat_cfg.api_key
     if route.endpoint:
         try:
@@ -140,7 +152,6 @@ def resolve_chat_llm_config(chat_cfg: CogneeChatModelConfig, manager: LLMManager
         "llm_extraction_endpoint": "",
         "llm_extraction_api_key": None,
         "llm_extraction_api_version": None,
-        "llm_temperature": 0.0,
         "structured_output_framework": "instructor" if route.mode.wire else "litellm_native",
         "llm_instructor_mode": route.mode.wire,
         "llm_max_completion_tokens": args["max_tokens"],

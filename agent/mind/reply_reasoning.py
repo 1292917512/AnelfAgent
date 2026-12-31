@@ -1,6 +1,6 @@
 """主对话的会话模型与回复档位。
 
-模型看到：每轮采用已并入来信的选择和本模型适用的档位，任务与反思不读取会话偏好。
+模型看到：每轮采用已并入来信的选择和本模型适用的档位、温度，任务与反思不读取会话偏好。
 Token 影响：只在回复准备阶段请求一次难度判断，后续轮次只读内存。
 缓存影响：偏好按会话和当前回复隔离，不进入历史、工具或提示词。
 """
@@ -155,12 +155,12 @@ class ReplyReasoning:
 
     def control(
         self, scope: str, runtime: ModelRuntime, model_id: str = "", effort: str = "", speed: str = "",
-        follow_routing: bool = False,
+        follow_routing: bool = False, temperature: float | None = None,
     ) -> dict[str, Any]:
         """工具只修改自己发起的当前回复。验证整组选项后再切换，绝不修改排队的用户输入。"""
         selected = reply_selection(scope)
         reply = self._active.get(scope)
-        write = bool(model_id or effort or speed or follow_routing)
+        write = bool(model_id or effort or speed or follow_routing or temperature is not None)
         if not selected or not reply:
             if write:
                 raise ValueError("当前没有可调整的主对话回复")
@@ -179,6 +179,7 @@ class ReplyReasoning:
         cfg = client.config
         choices = client.reply_capabilities()
         previous = reply.preference if cfg.name == reply.model_id else None
+        sampling = previous.temperature if previous and client.accepts_temperature(previous) else None
         if write:
             router = runtime_router(runtime)
             if not router or not cfg.can_be_default_chat:
@@ -188,11 +189,16 @@ class ReplyReasoning:
                 raise ValueError(f"该模型可用思考档位为 {choices['reasoning_levels']}，可用 inherit 恢复继承")
             if speed and speed not in ("inherit", "standard", *choices.get("speed_levels", ())):
                 raise ValueError(f"该模型可用加速档位为 {choices.get('speed_levels', [])}，可用 inherit 恢复继承")
+            if temperature is not None:
+                sampling = None if temperature == -1 else temperature
+                if sampling is not None and not client.temperature_capability.accepts(sampling):
+                    raise ValueError("模型未声明支持该温度，请检查 temperature_capability")
             preference = ReplyPreference.model_validate({
                 "model_id": cfg.name, "use_model": bool(pin),
                 "effort": effort or (previous.effort if previous else "inherit"),
                 "speed": (None if speed == "inherit" else speed) if speed else (reply.speed(client) if previous else None),
                 "speed_scope": client.speed_scope,
+                "temperature": sampling, "temperature_scope": client.temperature_scope if sampling is not None else "",
             })
             selected.model_id = pin
             reply.bind(client, preference)
@@ -201,6 +207,7 @@ class ReplyReasoning:
             "model_id": cfg.name, "pinned": bool(pin), "provider_id": cfg.provider_id, **choices,
             "effort": previous.effort if previous else "inherit",
             "speed": (reply.speed(client) if previous else None) or "inherit",
+            "temperature": sampling, "model_temperature": cfg.temperature,
             "reasoning_effort": cfg.reasoning_effort, "reply_reasoning_auto": cfg.reply_reasoning_auto,
         }
 
@@ -222,6 +229,8 @@ class ReplyReasoning:
         speed = SpeedChoice.for_reply(client.config, reply.speed(client))
         if speed:
             base = {**(base or {}), "_reply_speed": speed}
+        if reply.preference and client.accepts_temperature(reply.preference):
+            base = {**(base or {}), "_reply_temperature": reply.preference}
         selected = reply.select(client, number)
         if selected is None:
             return base

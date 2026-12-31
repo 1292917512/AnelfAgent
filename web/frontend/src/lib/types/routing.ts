@@ -8,6 +8,7 @@ export interface PurposeRule {
   include_remaining: boolean;
   allow_metered_fallback: boolean;
   effort: ReasoningEffort | "";
+  temperature?: number | null;
 }
 
 export interface ProviderRule {

@@ -169,7 +169,6 @@ async def extract_and_store_relations(
     )
     raw = await mind.reflect(
         [{"role": "user", "content": f"[系统任务 - relation_extract]\n{prompt}"}],
-        options={"temperature": 0.2},
     )
     candidates = parse_relation_candidates(raw or "")
     if not candidates:

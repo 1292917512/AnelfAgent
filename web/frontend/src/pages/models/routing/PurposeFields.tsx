@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { ReasoningEffortSelect } from "@/components/common/ReasoningEffortSelect";
 import { Availability } from "@/components/models/Availability";
 import { ModelSelect, usePriorities } from "@/components/models/ModelSelect";
+import { TemperatureControl } from "@/components/models/TemperatureControl";
 import { Button, Switch } from "@/components/ui";
 import type { ModelPriorityItem, PurposeRule, RoutePurpose, RoutingPolicy } from "@/lib/types";
 import { reorder } from "./rules";
@@ -74,6 +75,15 @@ export function PurposeFields({ purpose, policy, value, onChange }: {
         <Button size="sm" onClick={() => update({ effort: "" })}>{t("routing.clearEffort")}</Button>
       </div>}
       <p className="text-xs leading-relaxed text-muted">{t("routing.effortHint")}</p>
+    </div>
+    <div className="space-y-1 border-t border-border pt-3">
+      <TemperatureControl label={t("sampling.purpose")} value={value.temperature} reset={t("sampling.follow")}
+        onChange={temperature => update({ temperature })} />
+      <p className="text-xs leading-relaxed text-muted">{t("sampling.ruleHint")}</p>
+      {value.temperature != null && first && first.temperature_capability?.state !== "adjustable" &&
+        <p className="text-xs text-warn">{t("sampling.skipped", { model: first.id })}</p>}
+      {value.temperature === 2 && first?.temperature_capability?.exclusive_max &&
+        <p className="text-xs text-warn">{t("sampling.exclusive")}</p>}
     </div>
   </>;
 }

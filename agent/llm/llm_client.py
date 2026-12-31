@@ -31,6 +31,7 @@ from agent.llm import probe as _probe
 from agent.llm import response_parsing as _rp
 from agent.llm.builtin_recovery import BuiltinRun
 from agent.llm.builtin_tools import BuiltinPlan, plan_tools
+from agent.llm.changes import models_changed
 from agent.llm.config import (
     _RESERVED_REQUEST_PARAMS,
     API_TYPE_ANTHROPIC,
@@ -67,8 +68,11 @@ from agent.llm.protocol import ChatProtocol, is_native_responses_provider
 from agent.llm.providers import DRIVERS, ProviderError, get_driver
 from agent.llm.providers.catalog import CATALOG
 from agent.llm.providers.embedding import embedding_route
+from agent.llm.providers.rejections import rejected_parameter
 from agent.llm.providers.speed import SPEED_FIELDS, SpeedRun
 from agent.llm.providers.speed import capabilities as speed_capabilities
+from agent.llm.providers.temperature import TEMPERATURE_FIELDS, TemperatureCapability, resolve_temperature
+from agent.llm.providers.temperature import capability as temperature_capability
 from agent.llm.reasoning import (
     REASONING_FIELDS,
     effort_field,
@@ -208,6 +212,7 @@ class LLMClient(BaseEntity):
         self.config = config or LLMClientConfig()
         self.config_revision = uuid4().hex
         self.speed_scope = uuid4().hex
+        self.temperature_scope = uuid4().hex
         self._entity_tags = [
             "AI Services", "LLM", f"model:{self.config.model}",
         ]
@@ -264,15 +269,13 @@ class LLMClient(BaseEntity):
     # litellm 调用参数构建
     # ------------------------------------------------------------------
 
-    def _gen_params(self, options: Optional[dict] = None) -> Dict[str, Any]:
+    def _gen_params(self, options: Optional[dict] = None, *, effort: str | None = None) -> Dict[str, Any]:
         """合并默认生成参数与调用时覆盖。
 
         Anthropic 不允许 temperature 和 top_p 同时存在，只传 temperature。
         其余不支持的参数由 litellm.drop_params=True 自动处理。
         """
         params: Dict[str, Any] = {}
-        if self.config.temperature is not None:
-            params["temperature"] = self.config.temperature
         if self.config.top_p is not None and self.config.api_type != API_TYPE_ANTHROPIC:
             params["top_p"] = self.config.top_p
         if self.config.max_tokens and self.config.max_tokens > 0:
@@ -287,6 +290,16 @@ class LLMClient(BaseEntity):
         if options:
             params.update(options)
             params.pop("_reply_speed", None)
+        pref = params.pop("_reply_temperature", None)
+        caps = self.temperature_capability
+        requested = params.pop("temperature", None)
+        if isinstance(pref, ReplyPreference) and self.accepts_temperature(pref):
+            requested = pref.temperature
+        value = resolve_temperature(
+            self.config, caps, effort=effort, requested=requested, purpose=params.pop("_purpose_temperature", None),
+        )
+        if value is not None:
+            params["temperature"] = value
         if self.config.api_type == API_TYPE_ANTHROPIC:
             params.pop("top_p", None)
         self._drop_learned_params(params)
@@ -382,7 +395,8 @@ class LLMClient(BaseEntity):
          r"(?:unknown|unsupported|unrecognized|unexpected|not supported|not permitted)[^\n]{0,64}\bprompt_cache_key\b"
          r"|\bprompt_cache_key\b[^\n]{0,64}(?:not supported|unsupported|not allowed|not permitted|extra_forbidden)"),
         ("temperature",
-         r"invalid\s+temperature|temperature[^a-z]{0,16}(?:not\s+support|only[^a-z]{0,24}allowed|unsupported)"),
+         r"invalid\s+temperature|\btemperature\b[^a-z]{0,16}(?:(?:is |does )?not\s+support|only[^a-z]{0,24}allowed|unsupported)"
+         r"|(?:unsupported (?:parameter|value)|does not support)[^a-z]{0,12}temperature\b"),
         ("top_p",
          r"invalid\s+top_p|top_p[^a-z]{0,16}(?:not\s+support|unsupported)"),
     )
@@ -392,14 +406,19 @@ class LLMClient(BaseEntity):
         if getattr(exc, "status_code", None) not in (400, 422) and not isinstance(exc, litellm.BadRequestError):
             return False
         msg = str(exc).lower()
+        rejected, code = rejected_parameter(exc)
         for param, pattern in self._DROP_PARAM_RULES:
             target = kwargs
             if param == "prompt_cache_key" and param not in target:
                 target = kwargs.get("extra") or {}
-            if not isinstance(target, dict) or target.get(param) is None or not re.search(pattern, msg):
+            unsupported = rejected == param == "temperature" and code in {"unsupported_parameter", "unsupported_value"}
+            if not isinstance(target, dict) or target.get(param) is None or not (unsupported or re.search(pattern, msg)):
                 continue
             target.pop(param)
             self._learned_dropped_params.add(param)
+            if param == "temperature":
+                self.temperature_scope = uuid4().hex
+                models_changed()
             info(
                 f"LLMClient [{self.config.name}] 端点拒绝参数 {param}"
                 "，已移除并重试，本次运行内缓存",
@@ -559,8 +578,9 @@ class LLMClient(BaseEntity):
     ) -> Dict[str, Any]:
         """构建 litellm 调用参数。"""
         self._ensure_configured()
-        params = self._gen_params(options)
+        params = dict(options or {})
         effort = self._resolve_effort(params)
+        params = self._gen_params(params, effort=effort)
         adapted = self._adapt_messages(messages)
 
         kwargs: Dict[str, Any] = {
@@ -613,6 +633,7 @@ class LLMClient(BaseEntity):
         # 同名字段以用户配置为准——保证高级用户永远有最高优先级逃生舱。
         extra = dict(self.config.extra_params)
         extra.update(self.config.extra_body)
+        extra.pop("temperature", None)
         if self.config.supports_reasoning and self.config.api_type != API_TYPE_ANTHROPIC:
             # reasoning_split 为自动默认值，用户显式配置优先
             extra = {"reasoning_split": True, **extra}
@@ -620,7 +641,7 @@ class LLMClient(BaseEntity):
             existing = dict(kwargs.get("extra_body") or {})
             existing.update(extra)
             kwargs["extra_body"] = existing
-        self._merge_request_params(kwargs, _RESERVED_REQUEST_PARAMS)
+        self._merge_request_params(kwargs, _RESERVED_REQUEST_PARAMS, sampling=True)
         self._apply_extra_headers(kwargs)
         apply_chat_replay(self.config, kwargs, self._learned_dropped_params)
 
@@ -740,11 +761,14 @@ class LLMClient(BaseEntity):
         self,
         kwargs: Dict[str, Any],
         reserved: "set[str] | frozenset[str]",
+        *,
+        sampling: bool = False,
     ) -> None:
         collisions = reserved.intersection(self.config.request_params)
         if collisions:
             raise ValueError(f"request_params 不允许覆盖保留参数: {sorted(collisions)}")
-        kwargs.update(self.config.request_params)
+        kwargs.update({key: value for key, value in self.config.request_params.items()
+                       if not sampling or key != "temperature"})
 
     def _adapt_messages(self, messages: list[dict]) -> list[dict]:
         """合并头部连续 system 消息为一条，非头部 system 转 user。
@@ -878,10 +902,21 @@ class LLMClient(BaseEntity):
             result["speed_scope"] = self.speed_scope
         return result
 
+    @property
+    def temperature_capability(self) -> TemperatureCapability:
+        return temperature_capability(self.config, rejected="temperature" in self._learned_dropped_params)
+
+    def accepts_temperature(self, pref: ReplyPreference) -> bool:
+        """会话温度只属于原连接和原模型，端点拒绝后连同旧页面偏好一起失效。"""
+        return (pref.temperature is not None and pref.model_id == self.config.name
+                and (not pref.temperature_scope or pref.temperature_scope == self.temperature_scope)
+                and self.temperature_capability.accepts(pref.temperature))
+
     def reply_capabilities(self) -> dict[str, Any]:
         """页面和管理工具共用当前连接的实际可选值。"""
         return {"config_revision": self.config_revision, **self.reply_efforts.fields(),
-                **self.speed_capabilities()}
+                **self.speed_capabilities(), **self.temperature_capability.fields(),
+                "temperature_scope": self.temperature_scope}
 
     def responses_client(self) -> Any:
         """构建绑定当前配置的 ResponsesClient。"""
@@ -891,14 +926,19 @@ class LLMClient(BaseEntity):
             raise ProviderError("账号供应商仅提供应用内对话，不能转发通用 API 请求")
         self._ensure_configured()
         http_client = self._get_http_client()
+        request_params = dict(self.config.request_params)
+        body = {**self.config.extra_params, **self.config.extra_body}
+        if self.temperature_capability.state != "manual":
+            request_params.pop("temperature", None)
+            body.pop("temperature", None)
         return ResponsesClient(
             model=self.config.litellm_model,
             api_type=self.config.api_type,
             api_base=self._litellm_api_base,
             api_key=self.config.api_key,
             timeout=self.config.timeout,
-            request_params=self.config.request_params,
-            extra_body={**self.config.extra_params, **self.config.extra_body},
+            request_params=request_params,
+            extra_body=body,
             extra_headers=self.config.extra_headers or None,
             http_client=http_client,
             http_handler=self._get_http_handler() if CATALOG[self.config.api_type].responses.client == "handler" else None,
@@ -946,8 +986,9 @@ class LLMClient(BaseEntity):
 
         adapted = messages_for_replay(self._adapt_messages(messages), self.config, ChatProtocol.RESPONSES)
         instructions, input_payload = messages_to_responses_input(adapted)
-        params = self._gen_params(options)
+        params = dict(options or {})
         effort = self._resolve_effort(params, ChatProtocol.RESPONSES)
+        params = self._gen_params(params, effort=effort)
         # 已学习到的端点输出上限：与 chat_completions 路径一致地钳制
         max_output_tokens = params.get("max_tokens")
         if max_output_tokens and self._learned_output_cap:
@@ -963,7 +1004,7 @@ class LLMClient(BaseEntity):
             # chat 格式 {"type":"function","function":{...}} 需转 Responses 的
             # {"type":"function","name":...}
             "tool_choice": _responses_tool_choice(self._resolve_tool_choice(tool_choice)),
-            "temperature": params.get("temperature"),
+            **({"temperature": params["temperature"]} if "temperature" in params else {}),
             "top_p": params.get("top_p"),
             "max_output_tokens": max_output_tokens,
         }
@@ -1568,10 +1609,11 @@ class LLMClient(BaseEntity):
 
         self._merge_request_params(
             kwargs,
-            {"model", "prompt", "api_key", "api_base", "http_client", "extra_body"},
+            {"model", "prompt", "api_key", "api_base", "http_client", "extra_body"}, sampling=True,
         )
         body = dict(self.config.extra_params)
         body.update(self.config.extra_body)
+        body.pop("temperature", None)
         if body:
             kwargs["extra_body"] = body
         self._apply_extra_headers(kwargs)
@@ -1646,11 +1688,16 @@ class LLMClient(BaseEntity):
         changed = {k for k, v in original.items() if getattr(self.config, k) != v}
         if changed:
             self.config_revision = uuid4().hex
-        if changed & {"api_type", "api_key", "base_url", "connection_id", "provider_id", "chat_protocol",
-                      "model", "model_types", "enabled", "provider_enabled", "account_enabled", "speed_modes",
-                      "extra_headers", "request_params", "extra_params", "extra_body"}:
+        target_changed = changed & {
+            "api_type", "api_key", "base_url", "connection_id", "provider_id", "chat_protocol",
+            "model", "model_types", "enabled", "provider_enabled", "account_enabled",
+            "extra_headers", "request_params", "extra_params", "extra_body",
+        }
+        if target_changed or "speed_modes" in changed:
             self.speed_scope = uuid4().hex
-        if original.keys() <= REASONING_FIELDS | SPEED_FIELDS:
+        if target_changed or "temperature_mode" in changed:
+            self.temperature_scope = uuid4().hex
+        if original.keys() <= REASONING_FIELDS | SPEED_FIELDS | TEMPERATURE_FIELDS:
             return
         # 端点学习状态随配置重置：换模型/换端点后旧限制（max_tokens 上限、
         # 强制 tool_choice 不支持、参数拒收、Responses 回退）不应继续钳制新配置

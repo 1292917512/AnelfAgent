@@ -186,7 +186,6 @@ async def get_heartbeat_config() -> Dict[str, Any]:
 class HeartbeatConfigUpdate(BaseModel):
     enabled: Optional[bool] = None
     interval_seconds: Optional[int] = None
-    analysis_temperature: Optional[float] = None
     min_conversations_for_analysis: Optional[int] = None
     task_schedules: Optional[List[Dict[str, Any]]] = None
     base_task_schedules: Optional[List[Dict[str, Any]]] = None

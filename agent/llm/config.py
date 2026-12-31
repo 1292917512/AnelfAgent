@@ -11,6 +11,7 @@ from agent.llm.protocol import CHAT_PROTOCOLS, ChatProtocol, resolve_chat_protoc
 from agent.llm.providers import DRIVERS
 from agent.llm.providers.catalog import CATALOG
 from agent.llm.providers.speed import BOOSTS, Speed
+from agent.llm.providers.temperature import TemperatureMode
 from agent.llm.reasoning import endpoint_key, normalize_effort, parse_thinking_spec, standard_thinking
 from agent.llm.url_utils import infer_chat_protocol
 from core.log import log
@@ -239,6 +240,7 @@ class LLMClientConfig:
     # 启用开关：禁用后模型配置保留但不参与任何自动选择/回退/默认（模型激活）
     enabled: bool = True
     media_protocol_override: Optional[str] = None
+    temperature_mode: TemperatureMode = "auto"
 
     @property
     def effective_media_protocol(self) -> str:
@@ -261,7 +263,11 @@ class LLMClientConfig:
             for item in self.model_types
         ):
             raise ValueError(f"无效的 model_types: {self.model_types!r}")
-        if self.temperature is not None and not 0 <= self.temperature <= 2:
+        if self.temperature_mode not in ("auto", "adjustable", "disabled"):
+            raise ValueError("无效的温度能力声明")
+        if self.temperature is not None and (
+            type(self.temperature) not in (int, float) or not 0 <= self.temperature <= 2
+        ):
             raise ValueError("temperature 必须在 0~2 之间")
         if self.top_p is not None and not 0 <= self.top_p <= 1:
             raise ValueError("top_p 必须在 0~1 之间")
@@ -446,6 +452,7 @@ class LLMClientConfig:
             "model": self.model,
             "api_type": self.api_type,
             "temperature": self.temperature,
+            "temperature_mode": self.temperature_mode,
             "top_p": self.top_p,
             "max_tokens": self.max_tokens,
             "frequency_penalty": self.frequency_penalty,
@@ -510,6 +517,8 @@ class LLMClientConfig:
         # 采样/超时参数为可选覆盖项：仅在显式配置（非默认）时写入，避免配置文件冗余
         if self.temperature is not None:
             d["temperature"] = self.temperature
+        if self.temperature_mode != "auto":
+            d["temperature_mode"] = self.temperature_mode
         if self.top_p is not None:
             d["top_p"] = self.top_p
         if self.max_tokens is not None:

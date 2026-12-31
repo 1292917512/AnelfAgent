@@ -115,6 +115,8 @@ export interface ChatStreamingDiff {
 
 export interface ReplyPreference {
   model_id: string;
+  temperature?: number;
+  temperature_scope?: string;
   speed?: ReplySpeed;
   speed_scope?: string;
   effort: ReasoningEffort | "model" | "session_auto" | "inherit";
@@ -123,6 +125,7 @@ export interface ReplyPreference {
 
 export interface ChatBucket {
   replyModel?: string;
+  replyTemperatures?: Record<string, number | undefined>;
   replySpeeds?: Record<string, ReplySpeed | undefined>;
   replyEfforts?: Record<string, ReplyPreference["effort"] | undefined>;
   interruptPending?: boolean;

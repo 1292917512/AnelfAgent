@@ -117,10 +117,17 @@ it("holds independent speed and effort preferences for each chat and model", () 
   store.setReplySpeed("B", "one", "standard");
   store.setReplySpeed("A", "two", "ultrafast");
   store.setReplyEffort("A", "one", "low");
+  store.setReplyTemperature("A", "one", 0);
+  store.setReplyTemperature("A", "two", 0.5);
+  store.setReplyTemperature("B", "one", 1.2);
+  store.setReplyTemperature("A", "two", null);
   store.setReplySpeed("A", "one", undefined);
   const buckets = useChatStore.getState().buckets;
   expect(buckets.A?.replySpeeds?.one).toBeUndefined();
   expect(buckets.A?.replySpeeds?.two).toBe("ultrafast");
   expect(buckets.A?.replyEfforts?.one).toBe("low");
+  expect(buckets.A?.replyTemperatures?.one).toBe(0);
+  expect(buckets.A?.replyTemperatures?.two).toBeUndefined();
+  expect(buckets.B?.replyTemperatures?.one).toBe(1.2);
   expect(buckets.B?.replySpeeds?.one).toBe("standard");
 });

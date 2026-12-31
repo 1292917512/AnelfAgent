@@ -8,7 +8,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent.llm.config import LLMClientConfig
+from agent.llm.model_router import ModelRouter
+from agent.llm.providers.temperature import TemperatureCapability, capability
 from agent.llm.reasoning import CANONICAL_EFFORTS, standard_thinking
+from agent.llm.routing_policy import RoutingPolicy
 from agent.memory.cognee.config import (
     CogneeChatModelConfig,
     CogneeEmbeddingModelConfig,
@@ -49,6 +52,7 @@ class _FakeClientConfig(LLMClientConfig):
         self.extra_body = extra_body or {}
         self.extra_headers: dict[str, str] = {}
         self.extra_params: dict[str, Any] = {}
+        self.request_params: dict[str, Any] = {}
         self.reasoning_effort = ""
         self.thinking = standard_thinking(CANONICAL_EFFORTS) if supports_reasoning else {}
         self.timeout = timeout
@@ -64,6 +68,10 @@ class _FakeClientConfig(LLMClientConfig):
 
 
 class _FakeClient:
+    @property
+    def temperature_capability(self) -> TemperatureCapability:
+        return capability(self.config)
+
     def __init__(self, config: _FakeClientConfig, dimensions: int = 0) -> None:
         self.config = config
         self.dimensions = dimensions
@@ -73,6 +81,7 @@ class _FakeManager:
     def __init__(self, clients: dict[str, _FakeClient], chat_order: list[str]) -> None:
         self._clients = clients
         self._type_priorities = {"chat": chat_order, "embedding": []}
+        self.router = ModelRouter({}, {}, "", RoutingPolicy())
 
     def get_default(self) -> Any:
         return self._clients[self._type_priorities["chat"][0]]
@@ -122,7 +131,20 @@ def test_auto_prefers_openai_client() -> None:
     assert payload["llm_provider"] == "openai"
     assert payload["llm_model"] == "openai/Qwen3-32B"
     assert payload["llm_endpoint"] == "https://example.com/v1"
-    assert payload["llm_temperature"] == 0.0
+    assert "llm_temperature" not in payload and "temperature" not in payload["llm_args"]
+
+
+def test_cognee_uses_memory_then_model_temperature_and_preserves_zero() -> None:
+    manager = _manager()
+    cfg = manager.get_client("sf-chat").config
+    cfg.temperature_mode = "adjustable"
+    cfg.temperature = 0.4
+    chat = CogneeChatModelConfig().normalized()
+    assert resolve_chat_llm_config(chat, manager)["llm_args"]["temperature"] == 0.4
+    manager.router = ModelRouter({}, {}, "", RoutingPolicy.model_validate({"purposes": {"memory": {"temperature": 0}}}))
+    assert resolve_chat_llm_config(chat, manager)["llm_args"]["temperature"] == 0
+    cfg.temperature_mode = "disabled"
+    assert "temperature" not in resolve_chat_llm_config(chat, manager)["llm_args"]
 
 
 @pytest.mark.parametrize("source", ["auto", "model", "custom"])

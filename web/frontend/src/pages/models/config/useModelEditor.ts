@@ -20,7 +20,8 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
     model: model.model,
     context_window: model.context_window ?? 0,
     max_tokens: model.max_tokens ?? null,
-    temperature: model.temperature,
+    temperature: model.temperature ?? null,
+    temperature_mode: model.temperature_mode ?? "auto",
     top_p: model.top_p ?? null,
     chat_protocol: model.chat_protocol ?? "chat_completions",
     cache_system_prompt: model.cache_system_prompt ?? false,
@@ -89,6 +90,8 @@ export function useModelEditor(provider: ProviderConfig, model: ModelConfig, onS
   const buildPayload = (): UpdateModelConfig | null => {
     const errors: typeof jsonErrors = {};
     const invalidFields = validateModelFields(draft);
+    if (model.temperature_capability?.exclusive_max && draft.temperature === 2 && model.temperature !== 2)
+      invalidFields.temperature = "sampling.exclusive";
     setFieldErrors(invalidFields);
     const payload: UpdateModelConfig = { ...draft, model: draft.model?.trim() };
     for (const field of ["request_params", "extra_body", "extra_headers", "thinking"] as const) {

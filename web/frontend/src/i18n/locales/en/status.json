@@ -84,7 +84,6 @@
   },
   "mindFields": {
     "heartbeat_interval": "Heartbeat Interval (ms)",
-    "meta_decision_temperature": "Meta-decision Temperature",
     "conversation_analysis_threshold": "Conv. Analysis Threshold",
     "max_tool_iterations": "Max Tool Iterations",
     "log_ai_output": "Log AI Output",

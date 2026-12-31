@@ -257,6 +257,38 @@ def probe_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 class TestHTTPRoundtrip:
+    def test_chat_temperature_is_scoped_and_never_writes_model_defaults(self, probe_client, monkeypatch) -> None:
+        from types import SimpleNamespace
+
+        from agent.llm import get_llm_manager
+        from agent.mind.reply_reasoning import ReplyReasoning
+        from services.chat import ChatService
+
+        http, path = probe_client
+        manager = get_llm_manager(str(path))
+        manager.add_provider("p", base_url="https://sample.example.test/v1")
+        manager.add_model("p", "main", "model", temperature_mode="adjustable")
+        client = manager.get_client("main")
+        assert client
+        original = path.read_bytes()
+        row = http.get("/api/models/priorities").json()["chat"][0]
+        assert row["temperature_capability"]["state"] == "adjustable" and row["temperature"] is None
+        replies = ReplyReasoning(SimpleNamespace(get_pending_signal=lambda scope: None))
+        mind = SimpleNamespace(models=SimpleNamespace(llm_manager=manager), reply_reasoning=replies)
+        monkeypatch.setattr("services.chat.require_runtime", lambda: SimpleNamespace(mind=mind))
+        scope = ChatService.scope_for_chat("here")
+        patch = {"chat_id": "here", "model_id": "main", "temperature_scope": row["temperature_scope"]}
+        url = "/api/chat/reply-preference"
+        with replies.turn(scope, client, None):
+            assert http.patch(url, json={**patch, "temperature": 0}).status_code == 200
+            assert client._gen_params(replies.options(scope, client, 1, None))["temperature"] == 0
+            stale = {**patch, "temperature_scope": "expired", "temperature": 0.3}
+            assert http.patch(url, json=stale).status_code == 400
+            assert http.patch(url, json={**patch, "temperature": 3}).status_code == 422
+            assert http.patch(url, json={**patch, "temperature": None}).status_code == 200
+            assert "temperature" not in client._gen_params(replies.options(scope, client, 2, None))
+        assert path.read_bytes() == original
+
     def test_models_crud_roundtrip(self, probe_client) -> None:
         client, llm_cfg = probe_client
 

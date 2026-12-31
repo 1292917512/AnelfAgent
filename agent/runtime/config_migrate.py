@@ -11,10 +11,14 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
 
 from core.config import ConfigManager
 from core.log import log
+from core.path import ConfigPaths
+
+if TYPE_CHECKING:
+    from agent.llm.llm_manager import LLMManager
 
 _LOG_TAG = "启动"
 
@@ -32,7 +36,6 @@ def migrate_judgment_config() -> None:
     """将单连接判断配置一次性转为模型目录，保留原始环境变量引用。"""
     from agent.judgment.catalog import DecisionModel, DecisionProvider, JudgmentCatalog
     from core.file_utils import atomic_write_text, file_write_lock
-    from core.path import ConfigPaths
 
     target = Path(ConfigPaths.JUDGMENT)
     with file_write_lock(target):
@@ -59,6 +62,29 @@ def _load_json(path: str) -> Dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def migrate_usage_temperatures(manager: LLMManager) -> None:
+    """仅导入与旧版自动写入值不同的温度，用户清空用途后不再重复导入。"""
+    if ConfigManager.get("usage_temperatures_migrated", False):
+        return
+    legacy = (
+        ("meta_decision", ConfigPaths.APP_CONFIG, "meta_decision_temperature", 0.3),
+        ("heartbeat", ConfigPaths.HEARTBEAT_CONFIG, "analysis_temperature", 0.7),
+    )
+    changes = {}
+    for purpose, path, key, old_default in legacy:
+        value = _load_json(path).get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 2 and value != old_default:
+            changes[purpose] = {"temperature": value}
+    if not changes:
+        return
+    snapshot = manager.routing_settings()
+    rules = snapshot["policy"]["purposes"]
+    missing = {key: rule for key, rule in changes.items() if rules.get(key, {}).get("temperature") is None}
+    if missing and not manager.patch_routing({"purposes": missing}, revision=snapshot["revision"]):
+        return
+    ConfigManager.set_persisted({"usage_temperatures_migrated": True})
 
 
 def _set_if_empty(key: str, value: Any) -> bool:

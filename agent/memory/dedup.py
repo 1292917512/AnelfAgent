@@ -70,7 +70,7 @@ class RetainedDuplicate:
 
 
 async def light_llm(
-    prompt: str, *, purpose: str = "轻量记忆", temperature: float = 0.1, timeout: float = 120.0,
+    prompt: str, *, purpose: str = "轻量记忆", temperature: float | None = None, timeout: float = 120.0,
 ) -> str:
     """轻量一次性 LLM 调用（无工具、带模型回退），供提取/合成类内部任务使用。
 
@@ -100,7 +100,9 @@ async def light_llm(
                 "WARNING",
                 tag="思维",
             )
-    options: Dict[str, Any] = {"temperature": temperature}
+    options: Dict[str, Any] = {}
+    if temperature is not None:
+        options["temperature"] = temperature
     effort = normalize_effort(get_config("memory_judge_reasoning_effort", ""))
     if effort:
         options["reasoning_effort"] = effort

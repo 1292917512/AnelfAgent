@@ -89,7 +89,6 @@ async def probe_capabilities(
         "api_base": provider.chat.api_base(base_url),
         "api_key": api_key,
         "timeout": timeout,
-        "temperature": 0.7,
     }
 
     evidence = _ProbeEvidence()

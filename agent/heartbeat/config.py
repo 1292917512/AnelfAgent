@@ -145,7 +145,6 @@ class HeartbeatConfig:
     """心跳系统全局配置。"""
 
     enabled: bool = True
-    analysis_temperature: float = 0.7
     min_conversations_for_analysis: int = 3
     task_schedules: List[TaskSchedule] = field(default_factory=list)
 
@@ -184,7 +183,6 @@ class HeartbeatConfig:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "enabled": self.enabled,
-            "analysis_temperature": self.analysis_temperature,
             "min_conversations_for_analysis": self.min_conversations_for_analysis,
             "task_schedules": [s.to_dict() for s in self.task_schedules],
         }
@@ -217,7 +215,6 @@ class HeartbeatConfig:
     def apply(self, candidate: HeartbeatConfig) -> None:
         """向持有此配置对象的引擎发布已持久化的调度快照。"""
         self.enabled = candidate.enabled
-        self.analysis_temperature = candidate.analysis_temperature
         self.min_conversations_for_analysis = candidate.min_conversations_for_analysis
         self.task_schedules = candidate.task_schedules
 
@@ -314,7 +311,6 @@ def _parse_config(raw: Dict[str, Any]) -> HeartbeatConfig:
     schedules = _dedupe_idle_schedules(schedules)
     return HeartbeatConfig(
         enabled=raw.get("enabled", True),
-        analysis_temperature=float(raw.get("analysis_temperature", 0.7)),
         min_conversations_for_analysis=int(raw.get("min_conversations_for_analysis", 3)),
         task_schedules=schedules,
     )
@@ -335,7 +331,6 @@ def _try_migrate() -> HeartbeatConfig:
         old = json.loads(old_path.read_text("utf-8"))
         cfg = HeartbeatConfig(
             enabled=old.get("enabled", True),
-            analysis_temperature=float(old.get("analysis_temperature", 0.7)),
             min_conversations_for_analysis=int(old.get("min_conversations_for_analysis", 3)),
         )
 

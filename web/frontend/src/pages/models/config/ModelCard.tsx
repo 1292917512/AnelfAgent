@@ -50,7 +50,9 @@ export function ModelCard({
     [t("modelFields.context_window"), model.context_window ? String(model.context_window) : "—"],
     ...(accountEnabled === undefined ? [
       [t("modelFields.max_tokens"), model.max_tokens != null ? String(model.max_tokens) : "—"],
-      ["temperature", model.temperature != null ? String(model.temperature) : "—"],
+      [t("sampling.title"), model.temperature_capability?.state === "fixed"
+        ? t("sampling.fixedShort", { value: model.temperature_capability.fixed })
+        : model.temperature != null ? String(model.temperature) : t("sampling.default")],
     ] as Array<[string, string]> : []),
     [t("endpointLabel"), t(`chatProtocol.${model.chat_protocol ?? "chat_completions"}`)],
     [

@@ -45,7 +45,7 @@ class TaskExecutor:
         task: TaskDefinition,
         entity: Optional["EntityData"] = None,
         *,
-        temperature: float = 0.7,
+        temperature: float | None = None,
         model_id: str = "",
         reasoning_effort: str = "",
         extra_note: str = "",
@@ -232,7 +232,7 @@ class TaskExecutor:
         self,
         task: TaskDefinition,
         entity: Optional["EntityData"],
-        temperature: float,
+        temperature: float | None,
         model_id: str = "",
         reasoning_effort: str = "",
         *,
@@ -273,7 +273,9 @@ class TaskExecutor:
         }
         messages = list(base_messages) + [prompt_msg]
 
-        options: Dict[str, Any] = {"temperature": temperature}
+        options: Dict[str, Any] = {}
+        if temperature is not None:
+            options["temperature"] = temperature
         if model_id:
             options["_model_id"] = model_id
         if reasoning_effort:

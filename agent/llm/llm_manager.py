@@ -47,6 +47,7 @@ from agent.llm.providers import DRIVERS, get_driver
 from agent.llm.providers.catalog import EXPORTABLE_TYPES
 from agent.llm.providers.speed import SPEED_FIELDS
 from agent.llm.providers.speed import capabilities as speed_capabilities
+from agent.llm.providers.temperature import TEMPERATURE_FIELDS
 from agent.llm.reasoning import REASONING_FIELDS, endpoint_key, parse_thinking_spec, standard_thinking
 from agent.llm.reasoning_probe import detect_efforts
 from agent.llm.reply_reasoning import effort_choices, validate_reply_defaults
@@ -1004,7 +1005,7 @@ class LLMManager(BaseEntity):
                 if any(m.get("extra_headers") for m in row.get("models", [])):
                     raise ValueError("更改服务地址前，请先在模型设置中清除自定义请求头")
             for model in row.get("models", []):
-                for field in SPEED_FIELDS:
+                for field in SPEED_FIELDS | {"temperature_mode"}:
                     model.pop(field, None)
         row.update(allowed)
         updated.api_key = expand_env_refs(updated.api_key)
@@ -1029,7 +1030,8 @@ class LLMManager(BaseEntity):
                 media_protocol=updated.media_protocol,
                 account_enabled=updated.account_enabled,
                 provider_enabled=updated.provider_enabled,
-                **({"reply_speed": "standard", "speed_modes": [], "speed_fallback": False} if moved else {}),
+                **({"reply_speed": "standard", "speed_modes": [], "speed_fallback": False,
+                    "temperature_mode": "auto"} if moved else {}),
             )
         if prov.active != updated.active:
             changed = self._default_chat != default
@@ -1103,6 +1105,7 @@ class LLMManager(BaseEntity):
                       reply_speed="standard", speed_fallback=False)
         if cfg.model != source.config.model:
             cfg.speed_modes = []
+            cfg.temperature_mode = "auto"
         if cfg.api_type in DRIVERS:
             cfg.enabled = False
         self._install_model(cfg, set(), persist_new=True, copy_from=source_id)
@@ -1160,6 +1163,7 @@ class LLMManager(BaseEntity):
                     entry["enabled"] = False
                 if cfg.model != self._clients[copy_from].config.model:
                     entry["model"] = cfg.model
+                    entry.pop("temperature_mode", None)
                 provider_row["models"].append(entry)
                 order = self._provider_model_ids(prov)
                 order.insert(order.index(copy_from) + 1, model_id)
@@ -1383,8 +1387,15 @@ class LLMManager(BaseEntity):
             raise ValueError("账号连接使用供应商指定的对话协议")
         if changes.keys() & {"model", "chat_protocol"}:
             changes.update(reply_speed="standard", speed_modes=[], speed_fallback=False)
+            changes.setdefault("temperature_mode", "auto")
+        if changes.get("temperature_mode") == "disabled":
+            changes["temperature"] = None
+        if ("temperature" in changes and changes["temperature"] is not None
+                and client.temperature_capability.state == "rejected"
+                and not changes.keys() & {"model", "chat_protocol"}):
+            raise ValueError("该连接已拒绝温度参数")
         desired = replace(client.config, **changes)
-        defaults_only = changes.keys() <= REASONING_FIELDS | SPEED_FIELDS
+        defaults_only = changes.keys() <= REASONING_FIELDS | SPEED_FIELDS | TEMPERATURE_FIELDS
         if changes.keys() & {"speed_modes", "model_types", "request_params", "extra_body", "extra_params"}:
             levels = speed_capabilities(desired).levels
             if "reply_speed" not in changes and desired.reply_speed not in levels:
@@ -1514,11 +1525,15 @@ class LLMManager(BaseEntity):
                     item["config_revision"] = client.config_revision
                     if item.get("speed_levels"):
                         item["speed_scope"] = client.speed_scope
+                    if mt == "chat":
+                        item["temperature_scope"] = client.temperature_scope
                 item.update(availability(client.config, status_cache).fields())
                 item["is_default"] = mt == "chat" and mid == default_chat
                 if mt == "chat":
                     item["is_reply_default"] = mid == reply_default
                     item["reply_effort"] = reply_rule.effort
+                    value = reply_rule.temperature
+                    item["reply_temperature"] = value if client.temperature_capability.accepts(value) else None
                 items.append(item)
             result[mt] = items
         return result
@@ -1553,6 +1568,8 @@ class LLMManager(BaseEntity):
             "reply_reasoning_auto_rounds": client.config.reply_reasoning_auto_rounds,
             **choices.fields(),
             **speed_capabilities(client.config).fields(client.config),
+            **client.temperature_capability.fields(),
+            "temperature": client.config.temperature,
             "api_type": client.config.api_type,
             **cost_cache[mid],
         }

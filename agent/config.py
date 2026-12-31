@@ -65,15 +65,6 @@ _MIND_CONFIGS = {
             "min": 0.1,
             "unit": "秒",
         },
-        "meta_decision_temperature": {
-            "description": "元决策温度",
-            "default": 0.3,
-            "advanced": True,
-            "value_type": ConfigValueType.RANGE,
-            "min": 0,
-            "max": 2,
-            "step": 0.1,
-        },
         "conversation_analysis_threshold": {
             "description": "对话分析阈值（消息数）",
             "default": 5,
@@ -347,7 +338,6 @@ class MindConfig:
     autonomous_decision_interval: float = 3600.0
     # 心跳忙碌延后轮询间隔：AI 执行中时按此间隔轮询，空闲后立即补跑
     heartbeat_busy_defer_seconds: float = 60.0
-    meta_decision_temperature: float = 0.3
     conversation_analysis_threshold: int = 5
     max_tool_iterations: int = 0
     # 纯工具模式：思维循环中 LLM 调用强制工具选择（tool_choice=required）。

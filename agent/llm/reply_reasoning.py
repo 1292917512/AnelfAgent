@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .protocol import ChatProtocol
 from .providers.speed import Speed, validate_speed
+from .providers.temperature import Temperature, validate_temperature
 from .reasoning import CANONICAL_EFFORTS, parse_thinking_spec, resolve_thinking_value, to_litellm_effort
 
 if TYPE_CHECKING:
@@ -28,6 +29,8 @@ class ReplyPreference(BaseModel):
     effort: str
     speed: Speed | None = Field(default=None, exclude_if=lambda value: value is None)
     speed_scope: str = Field(default="", max_length=64, exclude_if=lambda value: not value)
+    temperature: Temperature | None = Field(default=None, exclude_if=lambda value: value is None)
+    temperature_scope: str = Field(default="", max_length=64, exclude_if=lambda value: not value)
     use_model: bool = Field(default=False, strict=True, exclude_if=lambda enabled: not enabled)
 
     @field_validator("effort")
@@ -45,16 +48,23 @@ class ReplyPreferencePatch(BaseModel):
     effort: str | None = None
     speed: Speed | None = None
     speed_scope: str = Field(default="", max_length=64)
+    temperature: Temperature | None = None
+    temperature_scope: str = Field(default="", max_length=64)
 
     def apply(self, model_id: str, current: ReplyPreference | None) -> ReplyPreference | None:
         before = current or ReplyPreference(model_id=model_id, effort="inherit")
         effort = self.effort if "effort" in self.model_fields_set else before.effort
+        sampling = "temperature" in self.model_fields_set
         selected = ReplyPreference(
             model_id=model_id, use_model=before.use_model, effort=effort if effort is not None else "inherit",
             speed=self.speed if "speed" in self.model_fields_set else before.speed,
             speed_scope=(self.speed_scope if self.speed else "") if "speed" in self.model_fields_set else before.speed_scope,
+            temperature=self.temperature if sampling else before.temperature,
+            temperature_scope=(self.temperature_scope if self.temperature is not None else "")
+            if sampling else before.temperature_scope,
         )
-        if selected.effort == "inherit" and selected.speed is None and not selected.use_model:
+        if (selected.effort == "inherit" and selected.speed is None and selected.temperature is None
+                and not selected.use_model):
             return None
         return selected
 
@@ -117,6 +127,7 @@ def validate_reply_defaults(
 ) -> None:
     """只校验新选择，旧配置可继续只编辑其他字段。"""
     validate_speed(cfg, previous)
+    validate_temperature(cfg, previous)
     choices = effort_choices(cfg, protocol or cfg.resolved_chat_protocol)
     if cfg.reasoning_effort and (not previous or previous.reasoning_effort != cfg.reasoning_effort):
         pending_registration = previous is None and choices.testable and not cfg.thinking

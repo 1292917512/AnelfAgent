@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { ModelSelect, usePriorities } from "@/components/models/ModelSelect";
-import { chatPreference, speedKey } from "@/lib/reply-reasoning";
+import { chatPreference, speedKey, temperatureKey } from "@/lib/reply-reasoning";
 import { useChatStore } from "@/stores/chat-store";
 import type { ModelPriorityItem } from "@/lib/types";
 
@@ -16,11 +16,12 @@ export function useWorkspaceModel(chatId: string) {
   const model = pinned ? items?.find(item => item.id === pinned && supportsChat(item)) : inherited;
   const choice = useChatStore(state => model && state.buckets[chatId]?.replyEfforts?.[model.id]);
   const speed = useChatStore(state => model && state.buckets[chatId]?.replySpeeds?.[speedKey(model)]);
+  const temperature = useChatStore(state => model && state.buckets[chatId]?.replyTemperatures?.[temperatureKey(model)]);
   const missing = !!pinned && !model;
   const restricted = !pinned && !inherited && !!items?.some(item => item.is_reply_default === false);
   return {
     chatId, model, inherited, pinned, missing, restricted,
-    preference: chatPreference(model, choice, !!pinned, speed),
+    preference: chatPreference(model, choice, !!pinned, speed, temperature),
   };
 }
 

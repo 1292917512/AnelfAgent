@@ -69,7 +69,6 @@
   "webuiInfo": "WebUI 基于 React + Vite + Tailwind CSS 构建",
   "mindFields": {
     "heartbeat_interval": "心跳间隔（秒）",
-    "meta_decision_temperature": "元决策温度",
     "conversation_analysis_threshold": "对话分析阈值",
     "max_tool_iterations": "最大工具调用轮次",
     "log_ai_output": "记录 AI 输出日志",

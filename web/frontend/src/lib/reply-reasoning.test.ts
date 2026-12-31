@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ModelPriorityItem } from "@/lib/types";
 import { canAccelerate } from "./model-availability";
-import { chatPreference, speedKey } from "./reply-reasoning";
+import { chatPreference, speedKey, temperatureKey } from "./reply-reasoning";
 
 const model: ModelPriorityItem = {
   id: "main", provider_id: "account", provider_name: "Account", model: "remote", api_type: "declared",
@@ -9,6 +9,22 @@ const model: ModelPriorityItem = {
   reasoning_levels: ["low", "high"], speed_levels: ["fast"], speed_fallback: true, availability: "ready",
   input_cost: null, output_cost: null, context_window: null,
 };
+
+it("keeps zero distinct from inheritance and drops stale temperature overrides", () => {
+  const current: ModelPriorityItem = { ...model, temperature_scope: "a", temperature_capability: {
+    state: "adjustable", configurable: false, thinking_min: 0, exclusive_max: false, fixed: null,
+  } };
+  expect(chatPreference(current)).toBeUndefined();
+  expect(chatPreference(current, "high", false, "fast", 0)).toEqual({
+    model_id: "main", speed: "fast", effort: "high", temperature: 0, temperature_scope: "a",
+  });
+  expect(chatPreference(current, undefined, false, undefined, 0)?.effort).toBe("inherit");
+  for (const temperature of [-1, NaN, 2.1]) expect(chatPreference(current, undefined, false, undefined, temperature)).toBeUndefined();
+  expect(chatPreference(model, undefined, false, undefined, 1)).toBeUndefined();
+  expect(chatPreference({ ...current, enabled: false }, undefined, false, undefined, 1)).toBeUndefined();
+  expect(temperatureKey(current)).not.toBe(temperatureKey({ ...current, temperature_scope: "b" }));
+  expect(temperatureKey(current)).toBe(temperatureKey({ ...current, temperature: 0.5 }));
+});
 
 describe("speed follows active model capabilities", () => {
   it.each<ModelPriorityItem["availability"]>(["disabled", "provider_off", "paused", "signed_out", "authorization", "credentials_error"])(

@@ -5,6 +5,7 @@ import { SpeedDefaults } from "@/components/models/SpeedControls";
 import { ModelCombobox } from "./ModelCombobox";
 import { ModelCapabilitiesSection } from "./ModelCapabilitiesSection";
 import { ModelRequestSettings } from "./ModelRequestSettings";
+import { ModelTemperature } from "./ModelTemperature";
 import { AccountOptions } from "./AccountOptions";
 import type { ModelEditorState } from "./useModelEditor";
 
@@ -67,6 +68,7 @@ export function ModelEditorFields({ provider, model, editor }: { provider: Provi
       </div>
     </section>
     <ModelCapabilitiesSection model={model} editor={editor} managed={!!provider.account} />
+    {draft.model_types?.includes("chat") && <ModelTemperature model={model} editor={editor} />}
     {(!!model.speed_levels?.length || !!model.speed_configurable?.length || model.speed_manual)
       && draft.model_types?.includes("chat") && <section className="space-y-3 border-t border-border pt-4">
       <h3 className="text-sm font-semibold text-heading">{t("speed.title")}</h3>

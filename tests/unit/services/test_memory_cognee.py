@@ -24,15 +24,19 @@ async def test_chat_probe_http_switches_drafts_without_saving_or_leaking_credent
     from httpx import ASGITransport, AsyncClient
 
     from agent.llm.config import LLMClientConfig
+    from agent.llm.llm_client import LLMClient
+    from agent.llm.model_router import ModelRouter
+    from agent.llm.routing_policy import RoutingPolicy
     from agent.memory.cognee.process import CogneeProcess
     from agent.memory.cognee.types import CogneePipelineError
     from web.routers.memory import router
 
-    clients = {key: SimpleNamespace(config=LLMClientConfig(
+    clients = {key: LLMClient(LLMClientConfig(
         name=key, model=key, api_key="private-key", base_url="https://example.invalid/v1",
         extra_headers={"X-Test": "private-header"},
     )) for key in ("first", "second")}
-    monkeypatch.setattr("agent.llm.get_llm_manager", lambda: SimpleNamespace(get_client=clients.get))
+    manager = SimpleNamespace(get_client=clients.get, router=ModelRouter(clients, {}, "", RoutingPolicy()))
+    monkeypatch.setattr("agent.llm.get_llm_manager", lambda: manager)
     save = Mock()
     monkeypatch.setattr("agent.memory.cognee.config.save_cognee_config", save)
     probe = AsyncMock(return_value={"node_count": 2, "edge_count": 1, "elapsed_ms": 23})
@@ -49,6 +53,7 @@ async def test_chat_probe_http_switches_drafts_without_saving_or_leaking_credent
             payload = probe.await_args.args[0]
             assert payload["llm_model"] == f"openai/{model}" and payload["llm_args"]["timeout"] == 135
             assert payload["llm_args"]["max_tokens"] == 8192
+            assert "temperature" not in payload["llm_args"]
         bad = await http.post("/memory/cognee/test-chat", json={**draft, "instructor_mode": "mistral_tools"})
         assert bad.status_code == 400 and probe.await_count == 2
         blocked = await http.post("/memory/cognee/test-chat", json={

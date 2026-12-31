@@ -6,7 +6,7 @@
   },
   "sections": {
     "thinkingParams": "Thinking Parameters",
-    "thinkingParamsSubtitle": "Control heartbeat, decision temperature, tool calls, LLM invocation and other core parameters",
+    "thinkingParamsSubtitle": "Control heartbeat, tool calls, LLM invocation and other core parameters",
     "coreBehavior": "Core Behavior",
     "memoryConfig": "Memory Configuration",
     "memoryConfigSubtitle": "Adjust memory search, management and consolidation parameters",
@@ -16,7 +16,6 @@
   },
   "fields": {
     "heartbeat_interval": "Heartbeat Interval (s)",
-    "meta_decision_temperature": "Meta Decision Temperature",
     "max_tool_iterations": "Max Tool Iterations",
     "log_ai_output": "Log AI Output",
     "send_interim_text": "Send Interim Text",
@@ -37,7 +36,6 @@
     "conversation_analysis_threshold": "Conversation Analysis Threshold"
   },
   "descs": {
-    "meta_decision_temperature": "LLM temperature for meta-level decision tasks",
     "max_tool_iterations": "Maximum tool call rounds per reply",
     "short_term_memory_size": "Max cached entries for tool results and other temporary info; oldest discarded when exceeded",
     "max_conversation_size": "Max raw conversation messages; on reaching it, oldest M-x are folded into the summary",
@@ -66,8 +64,6 @@
     "reflectMinHoursDesc": "Minimum time between reflections to prevent excessive reflection",
     "reflectMaxHours": "Max Reflection Interval (hours)",
     "reflectMaxHoursDesc": "Force reflection via heartbeat after this time, regardless of AI decision",
-    "analysisTemperature": "Reflection Temperature",
-    "analysisTemperatureDesc": "LLM temperature for reflection units (0~1, lower = more deterministic)",
     "minConversations": "Min Conversations for Analysis",
     "minConversationsDesc": "Minimum conversations needed for entity profile analysis; skip if insufficient",
     "triggerNow": "Reflect Now",

@@ -1,8 +1,8 @@
 import { test, expect, task } from "./fixtures";
 import type { HeartbeatConfig, HeartbeatConfigView, HeartbeatUpdate } from "../src/lib/types";
 
-test("heartbeat preserves a zero-temperature draft, retries and saves only the edited field", async ({ page }) => {
-  const config: HeartbeatConfig = { enabled: true, interval_seconds: 600, analysis_temperature: 0.7, min_conversations_for_analysis: 3, task_schedules: [] };
+test("heartbeat preserves a draft for the minimum conversation count, retries and saves only the edited field", async ({ page }) => {
+  const config: HeartbeatConfig = { enabled: true, interval_seconds: 600, min_conversations_for_analysis: 3, task_schedules: [] };
   const writes: Partial<HeartbeatConfig>[] = [];
   await page.route("**/api/config/heartbeat", (route) => {
     if (route.request().method() !== "PUT") return route.fulfill({ json: config });
@@ -13,26 +13,26 @@ test("heartbeat preserves a zero-temperature draft, retries and saves only the e
     return route.fulfill({ json: { status: "ok" } });
   });
   await page.goto("/webui/heartbeat?tab=config");
-  const temperature = page.getByRole("spinbutton", { name: "Analysis Temperature" });
+  const minimum = page.getByRole("spinbutton", { name: "Min Conversations" });
   const save = page.getByRole("button", { name: "Save Config" });
-  await temperature.fill("");
+  await minimum.fill("");
   await save.click();
   expect(writes).toHaveLength(0);
-  await temperature.fill("0");
+  await minimum.fill("4");
   await page.getByRole("tab").first().click();
   await page.getByRole("button", { name: "Keep editing" }).click();
-  await expect(temperature).toHaveValue("0");
+  await expect(minimum).toHaveValue("4");
   await save.click();
   await expect(page.getByRole("alert")).toHaveText("Save offline");
-  await expect(temperature).toHaveValue("0");
+  await expect(minimum).toHaveValue("4");
   await save.click();
   await expect(save).toBeDisabled();
   await expect(page.getByText("Saved", { exact: true })).toBeVisible();
-  expect(writes).toEqual([{ analysis_temperature: 0 }, { analysis_temperature: 0 }]);
+  expect(writes).toEqual([{ min_conversations_for_analysis: 4 }, { min_conversations_for_analysis: 4 }]);
 });
 
 test("heartbeat retries applying a saved configuration after navigating back to the page", async ({ page }) => {
-  const config: HeartbeatConfigView = { enabled: true, interval_seconds: 600, analysis_temperature: 0.7,
+  const config: HeartbeatConfigView = { enabled: true, interval_seconds: 600,
     min_conversations_for_analysis: 3, task_schedules: [], reload_pending: false };
   const changes: Partial<HeartbeatConfig>[] = [];
   let reloads = 0;
@@ -53,18 +53,18 @@ test("heartbeat retries applying a saved configuration after navigating back to 
   await page.goto("/webui/heartbeat?tab=config");
   const save = page.getByRole("button", { name: "Save Config" });
   const retry = page.getByRole("button", { name: "Retry applying configuration" });
-  await page.getByRole("spinbutton", { name: "Analysis Temperature" }).fill("0");
+  await page.getByRole("spinbutton", { name: "Min Conversations" }).fill("4");
   await save.click();
   await expect(retry).toBeVisible();
   await expect(save).toBeDisabled();
   await page.reload();
-  await expect(page.getByRole("spinbutton", { name: "Analysis Temperature" })).toHaveValue("0");
+  await expect(page.getByRole("spinbutton", { name: "Min Conversations" })).toHaveValue("4");
   await retry.click();
   await expect(page.getByRole("alert")).toHaveText("Scheduler busy");
   await retry.click();
   await expect(retry).toHaveCount(0);
   await expect(save).toBeDisabled();
-  expect(changes).toEqual([{ analysis_temperature: 0 }]);
+  expect(changes).toEqual([{ min_conversations_for_analysis: 4 }]);
   expect(reloads).toBe(2);
 });
 
@@ -124,7 +124,7 @@ test("heartbeat does not offer execution before the runtime is ready", async ({ 
 
 test("schedule cards keep frequency edits across the directory and submit the original revision", async ({ page }, info) => {
   const original = { task_name: task.name, mode: "heartbeat" as const, every_n_beats: 10 };
-  const config: HeartbeatConfig = { enabled: true, interval_seconds: 300, analysis_temperature: 0.7,
+  const config: HeartbeatConfig = { enabled: true, interval_seconds: 300,
     min_conversations_for_analysis: 3, task_schedules: [{ ...original, beat_count: 7 }] };
   let patch: HeartbeatUpdate | undefined;
   await page.route("**/api/config/heartbeat", async route => {
@@ -148,7 +148,7 @@ test("schedule cards keep frequency edits across the directory and submit the or
   await page.getByRole("button", { name: "All schedules" }).click();
   await card.click();
   await expect(beats).toHaveValue("3");
-  await expect(page.getByRole("spinbutton", { name: "Analysis Temperature" })).toHaveCount(0);
+  await expect(page.getByRole("spinbutton", { name: "Min Conversations" })).toHaveCount(0);
   await page.locator(".resource-detail").evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
   await expect(page.getByRole("button", { name: "Reset counter" })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

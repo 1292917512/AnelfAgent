@@ -40,6 +40,10 @@ export const authApi = {
 // Chat
 
 export const chatApi = {
+  updateReplyTemperature: (chatId: string, modelId: string, temperature: number | null, scope?: string) =>
+    api.patch<{ ok: boolean }>("/chat/reply-preference",
+      { chat_id: chatId, model_id: modelId, temperature, temperature_scope: scope },
+      { errorFeedback: "local" }),
   updateReplySpeed: (chatId: string, modelId: string, speed?: ReplyPreference["speed"], scope?: string) =>
     api.patch<{ ok: boolean }>("/chat/reply-preference",
       { chat_id: chatId, model_id: modelId, speed: speed ?? null, speed_scope: scope },

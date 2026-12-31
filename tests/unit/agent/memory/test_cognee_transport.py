@@ -14,8 +14,16 @@ from litellm.caching.llm_caching_handler import LLMClientCache
 from pydantic import BaseModel
 
 from agent.llm.config import LLMClientConfig
+from agent.llm.llm_client import LLMClient
+from agent.llm.model_router import ModelRouter
+from agent.llm.routing_policy import RoutingPolicy
 from agent.memory.cognee.config import CogneeChatModelConfig, CogneeConfig
 from agent.memory.cognee.llm_bridge import resolve_chat_llm_config
+
+
+def _manager(cfg: LLMClientConfig) -> SimpleNamespace:
+    client = LLMClient(cfg)
+    return SimpleNamespace(get_client=lambda _: client, router=ModelRouter({}, {}, "", RoutingPolicy()))
 
 
 class Extracted(BaseModel):
@@ -63,7 +71,7 @@ async def test_extraction_honors_selected_protocol_and_structured_output(monkeyp
         cfg.extra_body = {"verbosity": "low"} if mode == "json_mode" else {
             "text": {"format": {"type": "text"}, "verbosity": "low"},
         }
-    manager = SimpleNamespace(get_client=lambda _: SimpleNamespace(config=cfg))
+    manager = _manager(cfg)
     payload = resolve_chat_llm_config(CogneeChatModelConfig(
         source="model", model_id="extractor", instructor_mode=mode, max_completion_tokens=8192,
     ), manager)
@@ -129,6 +137,7 @@ async def test_extraction_honors_selected_protocol_and_structured_output(monkeyp
     request, body = requests[0]
     assert request.url.path == "/api/v1/" + ("responses" if protocol == "responses" else "chat/completions")
     assert body["model"] == cfg.model
+    assert "temperature" not in body
     assert "thinking" not in body
     if protocol == "responses":
         assert body["text"]["verbosity"] == "low"
@@ -163,7 +172,7 @@ async def test_responses_auto_preserves_schema_when_json_object_is_rejected(
                           supports_reasoning=True, reasoning_effort="max",
                           thinking={"param": "reasoning_effort", "map": {"low": "low", "max": "max"}})
     draft = CogneeChatModelConfig(source="model", model_id=cfg.name, reasoning_effort="low", extra_args={"timeout": 320})
-    manager = SimpleNamespace(get_client=lambda _: SimpleNamespace(config=cfg))
+    manager = _manager(cfg)
     _use_payload(monkeypatch, resolve_chat_llm_config(draft, manager))
     sent: list[dict[str, Any]] = []
 
@@ -321,7 +330,7 @@ def test_model_route_keeps_provider_and_does_not_mutate_config(api_type, protoco
     cfg = LLMClientConfig(name="extractor", model="deployment", api_type=api_type,
                           chat_protocol=protocol, base_url="https://model.invalid/v1")
     payload = resolve_chat_llm_config(CogneeChatModelConfig(source="model", model_id="extractor"),
-        SimpleNamespace(get_client=lambda _: SimpleNamespace(config=cfg)))
+        _manager(cfg))
     route = "responses/" if api_type != "anthropic" and protocol == "responses" else ""
     assert payload["llm_model"] == f"{api_type}/{route}deployment"
     assert cfg.model == "deployment"
@@ -333,7 +342,7 @@ def test_explicit_endpoint_overrides_protocol_without_double_suffix(suffix):
         chat_protocol="responses" if suffix == "chat/completions" else "chat_completions",
         base_url=f"https://model.invalid/v1/{suffix}/")
     payload = resolve_chat_llm_config(CogneeChatModelConfig(source="model", model_id="extractor"),
-        SimpleNamespace(get_client=lambda _: SimpleNamespace(config=cfg)))
+        _manager(cfg))
     assert payload["llm_endpoint"] == "https://model.invalid/v1"
     assert payload["llm_model"] == "openai/" + ("responses/" if suffix == "responses" else "") + "deployment"
 
@@ -398,7 +407,7 @@ async def test_provider_wire_route(monkeypatch: pytest.MonkeyPatch, protocol: st
     cfg = LLMClientConfig(name="local", model=model, api_type=protocol, base_url=f"https://model.invalid{base}",
                           api_key="" if protocol == "ollama" else "placeholder")
     payload = resolve_chat_llm_config(CogneeChatModelConfig(source="model", model_id=cfg.name, instructor_mode=mode),
-                                      SimpleNamespace(get_client=lambda _: SimpleNamespace(config=cfg)))
+                                      _manager(cfg))
     _use_payload(monkeypatch, payload)
     seen: list[httpx.Request] = []
 

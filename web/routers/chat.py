@@ -110,7 +110,7 @@ class ReplySettingsRequest(ReplyPreferencePatch):
 @router.patch("/reply-preference")
 async def update_reply_preference(req: ReplySettingsRequest) -> Dict[str, bool]:
     """更新工作区会话的进行中回复，不修改模型配置或历史。"""
-    if not req.model_fields_set.intersection({"effort", "speed"}):
+    if not req.model_fields_set.intersection({"effort", "speed", "temperature"}):
         raise HTTPException(422, "请指定要更新的回复偏好")
     try:
         _chat_svc.update_reply_preference(req.chat_id, req.model_id, req)

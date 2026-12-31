@@ -41,6 +41,33 @@ def _write(path: str, data: dict) -> None:
         json.dump(data, f)
 
 
+def test_usage_temperatures_skip_stock_values_preserve_zero_and_stay_cleared(tmp_path, monkeypatch, mem_config):
+    from agent.llm.llm_manager import LLMManager
+    from core.config import ConfigManager
+    from core.path import ConfigPaths
+
+    monkeypatch.setattr(ConfigPaths, "APP_CONFIG", str(tmp_path / "app.json"))
+    monkeypatch.setattr(ConfigPaths, "HEARTBEAT_CONFIG", str(tmp_path / "heartbeat.json"))
+    monkeypatch.setattr(ConfigManager, "set_persisted", mem_config.update)
+    manager = LLMManager(str(tmp_path / "models.json"))
+    _write(ConfigPaths.APP_CONFIG, {"meta_decision_temperature": 0.3})
+    _write(ConfigPaths.HEARTBEAT_CONFIG, {"analysis_temperature": 0.7})
+    config_migrate.migrate_usage_temperatures(manager)
+    assert manager.router.policy.purposes == {} and not mem_config
+
+    _write(ConfigPaths.APP_CONFIG, {"meta_decision_temperature": 0})
+    _write(ConfigPaths.HEARTBEAT_CONFIG, {"analysis_temperature": 0.4})
+    manager.patch_routing({"purposes": {"heartbeat": {"temperature": 1.2}, "meta_decision": {"effort": "low"}}},
+                          revision=manager.routing_settings()["revision"])
+    config_migrate.migrate_usage_temperatures(manager)
+    policy = LLMManager(manager.config_path).router.policy
+    assert policy.rule("heartbeat").temperature == 1.2
+    assert policy.rule("meta_decision").temperature == 0 and policy.rule("meta_decision").effort == "low"
+    manager.patch_routing({"purposes": {"meta_decision": None}}, revision=manager.routing_settings()["revision"])
+    config_migrate.migrate_usage_temperatures(manager)
+    assert manager.router.policy.rule("meta_decision").temperature is None
+
+
 class TestMediaConfigMigration:
     def test_full_media_config_imported(self, tmp_path, mem_config):
         _write(str(tmp_path / "media" / "config.json"), {

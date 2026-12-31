@@ -41,7 +41,6 @@
     "interval": "Heartbeat Interval",
     "intervalUnit": "sec",
     "minutes": "min",
-    "temperature": "Analysis Temperature",
     "minConversations": "Min Conversations",
     "save": "Save Config",
     "saving": "Saving…",

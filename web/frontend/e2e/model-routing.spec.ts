@@ -75,6 +75,7 @@ test("model routing preserves a draft, sets limits and shows the actual fallback
   await button("Move plan/fast up").click();
   await dialog.getByRole("switch", { name: /Include default/ }).click();
   await dialog.getByLabel("Default reasoning effort").selectOption("high");
+  await dialog.getByRole("slider", { name: "Purpose temperature" }).press("Home");
   await page.screenshot({ path: info.outputPath("edit-routing.png") });
   state.failure = 503;
   await button("Save").click();
@@ -84,7 +85,7 @@ test("model routing preserves a draft, sets limits and shows the actual fallback
   state.failure = 0;
   await button("Save").click();
   await expect(dialog).toHaveCount(0);
-  expect(state.snapshot.policy.purposes.reply).toMatchObject({ effort: "high", models: ["plan/fast", "ordinary"], include_remaining: false });
+  expect(state.snapshot.policy.purposes.reply).toMatchObject({ effort: "high", temperature: 0, models: ["plan/fast", "ordinary"], include_remaining: false });
   await page.screenshot({ path: info.outputPath("routing.png") });
   await page.getByRole("tab", { name: "Billing & fallback" }).click();
   await button("Edit Custom").click();

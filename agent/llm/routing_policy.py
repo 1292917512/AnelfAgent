@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, 
 
 from agent.llm.providers import ProviderError
 from agent.llm.providers.catalog import CATALOG
+from agent.llm.providers.temperature import Temperature
 from agent.llm.reasoning import CANONICAL_EFFORTS
 from core.activity import current_activity_owner
 
@@ -74,6 +75,7 @@ class PurposeRule(_Rule):
     include_remaining: StrictBool = True
     allow_metered_fallback: StrictBool = True
     effort: str = ""
+    temperature: Temperature | None = None
 
     @field_validator("models")
     @classmethod
@@ -90,9 +92,13 @@ class PurposeRule(_Rule):
         return value
 
     def options(self, original: dict[str, Any] | None) -> dict[str, Any] | None:
-        if not self.effort or (original and (original.get("reasoning_effort") or original.get("_reply_effort"))):
-            return original
-        return {**(original or {}), "reasoning_effort": self.effort}
+        params = original or {}
+        if self.effort and not (params.get("reasoning_effort") or params.get("_reply_effort")):
+            params = {**params, "reasoning_effort": self.effort}
+        if self.temperature is not None:
+            # 回退到另一候选时仍需按目标能力判断，不能把会话覆盖值当作用途值。
+            params = {**params, "_purpose_temperature": self.temperature}
+        return params if params else original
 
 
 class ProviderRule(_Rule):

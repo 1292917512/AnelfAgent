@@ -363,7 +363,14 @@ class ChatService:
         return build_entity_scope("user", "webui", user_id, "" if chat_id == "default" else chat_id)
 
     def update_reply_preference(self, chat_id: str, model_id: str, change: ReplyPreferencePatch) -> None:
-        require_runtime().mind.reply_reasoning.patch(self.scope_for_chat(chat_id), model_id, change)
+        mind = require_runtime().mind
+        if change.temperature is not None:
+            manager = mind.models.llm_manager
+            client = manager.get_enabled_client(model_id) if manager else None
+            pref = change.apply(model_id, None)
+            if not client or not pref or not client.accepts_temperature(pref):
+                raise ValueError("温度不可用或模型连接已变更")
+        mind.reply_reasoning.patch(self.scope_for_chat(chat_id), model_id, change)
 
     def update_reply_reasoning(self, chat_id: str, model_id: str, effort: str | None) -> None:
         self.update_reply_preference(chat_id, model_id, ReplyPreferencePatch(effort=effort))

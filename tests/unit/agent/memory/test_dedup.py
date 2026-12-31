@@ -164,7 +164,7 @@ async def test_light_llm_uses_stream_channel(monkeypatch: pytest.MonkeyPatch) ->
     assert result == '{"action": "store"}'
     assert manager.kwargs["stream"] is True
     assert manager.kwargs["timeout"] == 120.0
-    assert manager.kwargs["options"] == {"temperature": 0.1}
+    assert "temperature" not in manager.kwargs["options"]
     assert manager.messages == [{"role": "user", "content": "裁决提示词"}]
 
 

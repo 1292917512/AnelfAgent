@@ -41,7 +41,6 @@
     "interval": "心跳间隔",
     "intervalUnit": "秒",
     "minutes": "分钟",
-    "temperature": "分析温度",
     "minConversations": "最少对话数",
     "save": "保存配置",
     "saving": "保存中…",

@@ -387,7 +387,6 @@ async def think_and_decide(mind: "Mind", situation: SituationContext) -> List[De
     )
     try:
         mc = mind.config
-        opts = {"temperature": mc.meta_decision_temperature}
         tc = {"type": "function", "function": {"name": "decide"}}
         models = mind.models
         if models.llm_manager:
@@ -396,7 +395,6 @@ async def think_and_decide(mind: "Mind", situation: SituationContext) -> List[De
             primary = selected if isinstance(selected, LLMClient) else None
             result = await models.llm_manager.chat_with_fallback(
                 messages,
-                options=opts,
                 tools=DECISION_TOOLS,
                 tool_choice=tc,
                 client=primary,
@@ -406,7 +404,7 @@ async def think_and_decide(mind: "Mind", situation: SituationContext) -> List[De
             )
         else:
             result = await models.llm.chat(
-                messages, options=opts,
+                messages,
                 tools=DECISION_TOOLS, tool_choice=tc,
             )
         if mc.log_ai_output:

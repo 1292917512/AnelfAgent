@@ -219,8 +219,15 @@ def set_session_params(temperature: float = -1.0, max_tokens: int = -1, reasonin
     """
     try:
         from entities._sdk import get_active_llm_client, get_session_llm_params
+        client = get_active_llm_client() if reasoning_effort or temperature != -1 else None
+        if temperature != -1:
+            if type(temperature) not in (int, float) or not 0 <= temperature <= 2:
+                return tool_error("温度须在 0~2 之间", cause=ErrorCause.PARAM, retryable=False)
+            if client:
+                caps = client.temperature_capability
+                if caps.state != "unknown" and not caps.accepts(temperature):
+                    return tool_error("当前模型不接受该温度", cause=ErrorCause.PARAM, retryable=False)
         if reasoning_effort:
-            client = get_active_llm_client()
             levels = client.reply_efforts.levels if client else ()
             if reasoning_effort not in levels:
                 return tool_error(f"当前模型协约可用档位: {list(levels)}", cause=ErrorCause.PARAM, retryable=False)

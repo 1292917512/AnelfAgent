@@ -12,7 +12,7 @@ export function ModelRequestSettings({ editor, apiType }: { editor: ModelEditorS
   const { draft, patch, fieldErrors, jsonDrafts, setJsonDrafts, jsonEnabled, setJsonEnabled, jsonErrors, setJsonErrors,
     builtinToolsText, setBuiltinToolsText, builtinToolsError, setBuiltinToolsError } = editor;
   const fields = ["extra_body", "extra_headers", "request_params"] as const;
-  const hasError = !!(builtinToolsError || fieldErrors.temperature || fieldErrors.top_p || fields.some((field) => jsonErrors[field]));
+  const hasError = !!(builtinToolsError || fieldErrors.top_p || fields.some((field) => jsonErrors[field]));
   const open = expanded || hasError;
   return <section className="border-t border-border pt-4">
     <button type="button" aria-expanded={open} className="flex min-h-11 w-full items-center gap-3 rounded-lg text-left"
@@ -34,14 +34,12 @@ export function ModelRequestSettings({ editor, apiType }: { editor: ModelEditorS
             onChange={(cache_system_prompt) => patch({ cache_system_prompt })} />
         </div>
       )}
-      <div className="grid gap-4 sm:grid-cols-2">
-        {(["temperature", "top_p"] as const).map((field) => <div key={field} className="space-y-1.5">
-          <p className="text-xs font-medium text-muted">{field}</p>
-          <Input type="number" step="any" min={0} max={field === "temperature" ? 2 : 1} aria-label={field}
-            aria-invalid={!!fieldErrors[field]} value={draft[field] ?? ""} placeholder={t("modelFields.temperatureHint")}
-            onChange={(event) => patch({ [field]: event.target.value === "" ? null : Number(event.target.value) })} />
-          {fieldErrors[field] && <p role="alert" className="text-xs text-danger">{t(fieldErrors[field])}</p>}
-        </div>)}
+      <div className="space-y-1.5">
+        <p className="text-xs font-medium text-muted">top_p</p>
+        <Input type="number" step="any" min={0} max={1} aria-label="top_p"
+          aria-invalid={!!fieldErrors.top_p} value={draft.top_p ?? ""} placeholder={t("modelFields.temperatureHint")}
+          onChange={event => patch({ top_p: event.target.value === "" ? null : event.target.valueAsNumber })} />
+        {fieldErrors.top_p && <p role="alert" className="text-xs text-danger">{t(fieldErrors.top_p)}</p>}
       </div>
       <div className="space-y-1.5">
         <p className="text-xs font-medium text-muted">{t("modelFields.builtin_tools")}</p>

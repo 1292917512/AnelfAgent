@@ -500,7 +500,6 @@ class HeartbeatEngine:
                 result = await self.executor.run(
                     pending_task,
                     entity,
-                    temperature=self.config.analysis_temperature,
                     model_id=schedule.model_id,
                     reasoning_effort=schedule.reasoning_effort,
                     extra_note=pending_extra_note,
@@ -673,7 +672,6 @@ class HeartbeatEngine:
                     result = await self.executor.run(
                         task,
                         entity,
-                        temperature=self.config.analysis_temperature,
                         trigger=trigger, extra_note=extra_note,
                         model_id=schedule.model_id if schedule else "",
                         reasoning_effort=schedule.reasoning_effort if schedule else "",
@@ -1068,10 +1066,7 @@ class HeartbeatEngine:
 
         from core.activity import activity_owner
         with activity_owner(kind="heartbeat", label="画像维护"):
-            raw = await self.mind.reflect(
-                analysis_messages,
-                options={"temperature": self.config.analysis_temperature},
-            )
+            raw = await self.mind.reflect(analysis_messages)
         content = clean_internal_output(raw)
         if not content:
             return None

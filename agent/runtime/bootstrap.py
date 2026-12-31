@@ -135,14 +135,19 @@ def create_bootstrap() -> FlowMachine:
         pipeline = InputPipeline()
         return {"channel_manager": cm, "pipeline": pipeline}
 
-    @machine.node(skip_on_error=True, depends_on=["init_storage"])
+    @machine.node(skip_on_error=True, depends_on=["init_storage", "init_llm"])
     async def migrate_legacy_configs():
-        """迁移既有实体和判断配置，并更新仍为出厂文本的记忆规则。"""
+        """迁移既有配置，并更新仍为出厂文本的记忆规则。"""
         from agent.memory.rules_doc import upgrade_stock_rules
-        from agent.runtime.config_migrate import migrate_judgment_config, migrate_legacy_entity_configs
+        from agent.runtime.config_migrate import (
+            migrate_judgment_config,
+            migrate_legacy_entity_configs,
+            migrate_usage_temperatures,
+        )
         migrate_legacy_entity_configs()
         migrate_judgment_config()
         upgrade_stock_rules()
+        migrate_usage_temperatures(machine.get(BK.LLM)["manager"])
 
     @machine.node(skip_on_error=True, depends_on=[])
     async def register_entities():

@@ -202,8 +202,9 @@ class CreateModelReq(BaseModel):
     model: str = ""
     model_types: List[ModelType] = Field(default_factory=lambda: [ModelType.CHAT])
     media_protocol_override: Optional[str] = None
-    temperature: Optional[float] = Field(
-        default=None, ge=0, le=2,
+    temperature_mode: model_settings.TemperatureMode = "auto"
+    temperature: model_settings.Temperature | None = Field(
+        default=None,
         description="可选采样温度；缺省不下发，由 provider/SDK 按模型默认决定",
     )
     top_p: Optional[float] = Field(

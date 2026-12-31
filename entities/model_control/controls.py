@@ -30,9 +30,10 @@ def _result(**data: Any) -> str:
 
 
 @tool(name="set_reply_preference", group="model_control", tags=["core"],
-      description="只调整当前回复后续轮次的模型、思考等级和速度。省略保留，换模型不继承原档位，空参查询")
+      description="只调整当前回复后续轮次的模型、思考等级、温度和速度。省略保留，换模型不继承原设置，空参查询")
 async def set_reply_preference(
     model_id: str = "", effort: str = "", speed: str = "", follow_routing: bool = False,
+    temperature: float | None = None,
 ) -> str:
     """按当前模型实际能力调整本次回复。可通过 list_models 查询目标，切换和加速可能消耗更多额度。
 
@@ -41,9 +42,10 @@ async def set_reply_preference(
         effort: 取 reasoning_levels 的值，inherit 恢复继承，model 使用模型默认并停止自动分级。
         speed: 取 speed_levels 的值，standard 关闭加速，inherit 恢复继承。不能猜测档位。
         follow_routing: 解除本次模型固定，恢复用途路由，不能与 model_id 同时使用。
+        temperature: 仅 temperature_capability.state 为 adjustable 时可调，按该模型范围选择，-1 恢复继承。
     """
     try:
-        state = control_active_reply(model_id, effort, speed, follow_routing)
+        state = control_active_reply(model_id, effort, speed, follow_routing, temperature)
         return _result(active=bool(state), reply=state)
     except Exception as exc:
         return error_from_exception(exc, action="调整本次回复")
@@ -115,7 +117,7 @@ def update_model_routing(revision: str, changes: dict[str, Any]) -> str:
         revision: get_model_routing 返回的 revision。
         changes: policy 的部分字段。allow_metered_fallback 限制按量回退。
             purposes 按用途 ID 设置 enabled、models 有序数组、include_remaining、
-            allow_metered_fallback、effort。providers 按供应商 ID 设置 allow_background、
+            allow_metered_fallback、effort、temperature（null 跟随模型）。providers 按供应商 ID 设置 allow_background、
             accept_fallback、billing（auto/metered/subscription/local）。单条规则设 null 删除。
     """
     try:

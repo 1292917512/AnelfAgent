@@ -6,7 +6,7 @@
   },
   "sections": {
     "thinkingParams": "思考参数",
-    "thinkingParamsSubtitle": "控制心跳、决策温度、工具调用、LLM 调用等核心参数",
+    "thinkingParamsSubtitle": "控制心跳、工具调用、LLM 调用等核心参数",
     "coreBehavior": "核心行为",
     "memoryConfig": "记忆系统配置",
     "memoryConfigSubtitle": "调整记忆搜索、管理和整理参数",
@@ -16,7 +16,6 @@
   },
   "fields": {
     "heartbeat_interval": "心跳间隔（秒）",
-    "meta_decision_temperature": "元决策温度",
     "max_tool_iterations": "工具调用上限（轮）",
     "log_ai_output": "记录 AI 输出日志",
     "send_interim_text": "发送中间文本",
@@ -37,7 +36,6 @@
     "conversation_analysis_threshold": "对话分析阈值"
   },
   "descs": {
-    "meta_decision_temperature": "元层面决策任务的 LLM 温度参数",
     "max_tool_iterations": "单次回复允许的最大工具调用轮数",
     "short_term_memory_size": "工具执行结果等临时信息的最大缓存条数，超出后丢弃最早的",
     "max_conversation_size": "原始对话窗口的最大条数；到达后触发折叠，最旧 M-x 条并入摘要",
@@ -66,8 +64,6 @@
     "reflectMinHoursDesc": "两次反思之间的最小时间间隔，防止频繁反思",
     "reflectMaxHours": "最长反思间隔（小时）",
     "reflectMaxHoursDesc": "超过此时间后心跳会强制触发反思，不再依赖 AI 自行决定",
-    "analysisTemperature": "反思温度",
-    "analysisTemperatureDesc": "反思单元调用 LLM 时的温度参数（0~1，越低越确定性）",
     "minConversations": "画像分析最低对话数",
     "minConversationsDesc": "实体画像分析所需的最少对话条数，不足则跳过",
     "triggerNow": "立即反思",

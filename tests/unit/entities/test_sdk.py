@@ -45,6 +45,8 @@ async def test_session_params_reach_model_and_clear_without_mutating_options(mon
 
     rejected = json.loads(set_session_params(**params))
     assert "error" in rejected and not mind.model_invoker.session_params
+    assert "error" in json.loads(set_session_params(temperature=2.1))
+    assert not mind.model_invoker.session_params
     client.update_config(thinking={"param": "reasoning_effort", "map": {"high": "high"}})
     assert json.loads(set_session_params(**params))["ok"]
     assert _sdk.get_session_llm_params() is mind.model_invoker.session_params

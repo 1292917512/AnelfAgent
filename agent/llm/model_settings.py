@@ -16,6 +16,7 @@ from core.config import MASK_TOKEN
 
 from .config import _RESERVED_REQUEST_PARAMS, LLMClientConfig, ModelType
 from .providers.speed import Speed
+from .providers.temperature import Temperature, TemperatureMode
 from .reasoning import normalize_effort
 
 
@@ -61,7 +62,8 @@ class ModelPatch(BaseModel):
     model: Optional[str] = None
     model_types: Optional[List[ModelType]] = None
     media_protocol_override: Optional[str] = None
-    temperature: Optional[float] = Field(default=None, ge=0, le=2)
+    temperature: Temperature | None = None
+    temperature_mode: TemperatureMode | None = None
     top_p: Optional[float] = Field(default=None, ge=0, le=1)
     max_tokens: Optional[int] = Field(default=None, ge=0)
     frequency_penalty: Optional[float] = Field(default=None, ge=-2, le=2)

@@ -52,7 +52,19 @@ export interface SpeedCapabilities extends ReplySpeedSettings {
   speed_manual?: boolean;
 }
 
+export type TemperatureMode = "auto" | "adjustable" | "disabled";
+
+export interface TemperatureCapability {
+  state: "adjustable" | "unknown" | "fixed" | "manual" | "unavailable" | "disabled" | "rejected";
+  configurable: boolean;
+  thinking_min: number;
+  exclusive_max: boolean;
+  fixed: number | null;
+}
+
 export interface ReplyCapabilities {
+  temperature_capability?: TemperatureCapability;
+  temperature_scope?: string;
   config_revision?: string;
   reasoning_levels?: ReasoningEffort[];
   reasoning_testable?: boolean;
@@ -90,6 +102,7 @@ export interface ModelConfig extends ReplyCapabilities, ModelAvailability, Speed
   thinking?: JsonObject;
   /** null = 不下发，由 provider/SDK 按模型默认决定 */
   temperature: number | null;
+  temperature_mode?: TemperatureMode;
   /** null = 不下发，由 provider/SDK 按模型默认决定 */
   top_p: number | null;
   /** null = 不主动限制，由 provider/SDK 按模型默认决定 */
@@ -117,11 +130,14 @@ export type CreateProviderConfig = Omit<ProviderConfig, "model_count">;
 export type UpdateProviderConfig = Partial<Omit<CreateProviderConfig, "id">> & { clear_api_key?: boolean };
 export type CreateModelConfig = { id: string } & Partial<
   Omit<ModelConfig, "id" | "name" | "is_default" | "input_cost" | "output_cost"
-    | "speed_levels" | "speed_configurable" | "speed_manual" | "speed_scope" | "config_revision">
+    | "speed_levels" | "speed_configurable" | "speed_manual" | "speed_scope" | "config_revision"
+    | "temperature_capability" | "temperature_scope">
 >;
 export type UpdateModelConfig = Partial<Omit<CreateModelConfig, "id">>;
 
 export interface ModelPriorityItem extends ReplyCapabilities, ModelAvailability, SpeedCapabilities {
+  temperature?: number | null;
+  reply_temperature?: number | null;
   is_reply_default?: boolean;
   reply_effort?: ReasoningEffort | "";
   model_enabled?: boolean;

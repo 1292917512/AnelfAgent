@@ -11,7 +11,6 @@ export type DispatchedEffort = ReasoningEffort | "" | "on" | "custom";
 export interface HeartbeatConfig {
   enabled: boolean;
   interval_seconds: number;
-  analysis_temperature: number;
   min_conversations_for_analysis: number;
   task_schedules: TaskSchedule[];
 }

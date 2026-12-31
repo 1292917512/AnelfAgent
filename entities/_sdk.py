@@ -968,11 +968,12 @@ def set_model_fallback_enabled(model_type: str, enabled: bool) -> None:
 
 def control_active_reply(
     model_id: str = "", effort: str = "", speed: str = "", follow_routing: bool = False,
+    temperature: float | None = None,
 ) -> dict[str, Any]:
     """只允许影响发起工具的回复，不能通过传入其他会话 ID 越界。"""
     from agent.runtime.singleton import require_runtime
     mind = require_runtime().mind
-    return mind.reply_reasoning.control(get_current_scope(), mind.models, model_id, effort, speed, follow_routing)
+    return mind.reply_reasoning.control(get_current_scope(), mind.models, model_id, effort, speed, follow_routing, temperature)
 
 
 def canonical_efforts() -> List[str]:

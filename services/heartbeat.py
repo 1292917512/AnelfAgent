@@ -164,7 +164,6 @@ class HeartbeatService:
         updated = replace(
             cfg,
             enabled=params.get("enabled", cfg.enabled),
-            analysis_temperature=params.get("analysis_temperature", cfg.analysis_temperature),
             min_conversations_for_analysis=params.get("min_conversations_for_analysis", cfg.min_conversations_for_analysis),
             task_schedules=cfg.task_schedules if schedules is None else schedules,
         )

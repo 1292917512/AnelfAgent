@@ -69,7 +69,6 @@
   "webuiInfo": "WebUI built with React + Vite + Tailwind CSS",
   "mindFields": {
     "heartbeat_interval": "Heartbeat interval (s)",
-    "meta_decision_temperature": "Meta decision temperature",
     "conversation_analysis_threshold": "Conversation analysis threshold",
     "max_tool_iterations": "Max tool iterations",
     "log_ai_output": "Log AI output",

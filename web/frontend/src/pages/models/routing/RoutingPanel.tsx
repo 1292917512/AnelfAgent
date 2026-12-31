@@ -21,6 +21,9 @@ function PurposeSummary({ item, settings }: { item: RoutePurpose; settings: Rout
       title={rule.models.join(" → ")}>{first ?? t(rule.include_remaining ? "routing.inherit" : "routing.noCandidate")}</span>
     {rest.length > 0 && <span className="text-muted">+{rest.length}</span>}
     {rule.effort && <span className="rounded bg-secondary px-1.5 py-0.5">{rule.effort}</span>}
+    {rule.temperature != null && <span className="rounded bg-secondary px-1.5 py-0.5">
+      {t("sampling.current", { value: rule.temperature })}
+    </span>}
     {!rule.include_remaining && <span className="text-muted">{t("routing.exclusive")}</span>}
     {!rule.allow_metered_fallback && <span className="text-muted">{t("routing.noMetered")}</span>}
   </span>;

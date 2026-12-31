@@ -33,6 +33,29 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
+test("temperature declarations are opt-in and a fixed provider cannot be overridden", async ({ page }) => {
+  const entries = [
+    { ...model, temperature_capability: { state: "unknown", configurable: true } },
+    { ...model, id: "fixed", temperature_capability: { state: "fixed", configurable: false, fixed: 1 } },
+  ];
+  await page.route("**/api/models/providers/demo/models", route => route.fulfill({ json: entries }));
+  await page.goto("/webui/models");
+  await page.getByRole("button", { name: /Demo provider/ }).click();
+  const dialog = page.getByRole("dialog", { name: /Edit Model Config/ });
+  await page.getByRole("button", { name: /^fixed/ }).click();
+  await page.getByRole("button", { name: "Edit", exact: true }).last().click();
+  await expect(dialog.getByText("The provider fixes temperature at 1.")).toBeVisible();
+  await expect(dialog.getByLabel("temperature", { exact: true })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: /^demo-model/ }).click();
+  await page.getByRole("button", { name: "Edit", exact: true }).last().click();
+  await dialog.getByLabel("Temperature support").selectOption("adjustable");
+  await dialog.getByRole("slider", { name: "Model temperature" }).press("Home");
+  const request = page.waitForRequest(req => req.url().endsWith("/models/config/model?model_id=demo-model") && req.method() === "PUT");
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  expect((await request).postDataJSON()).toMatchObject({ temperature_mode: "adjustable", temperature: 0 });
+});
+
 test("a model can be copied under a new name without re-entering its settings", async ({ page }) => {
   const records = ["team/source", "team/source-copy"].map(id => ({ ...model, id, name: id }));
   await page.route("**/api/models/providers/demo/models", route => route.fulfill({ json: records }));

@@ -31,7 +31,7 @@ test("connection badge distinguishes network, runtime and live stream recovery",
 });
 
 test("heartbeat conflict keeps the draft until latest schedules are explicitly loaded", async ({ page }) => {
-  const config: HeartbeatConfig = { enabled: true, interval_seconds: 600, analysis_temperature: 0.7,
+  const config: HeartbeatConfig = { enabled: true, interval_seconds: 600,
     min_conversations_for_analysis: 3, task_schedules: [{ task_name: "daily-review", mode: "heartbeat", every_n_beats: 10, beat_count: 2 }] };
   const requests: HeartbeatUpdate[] = [];
   await page.route("**/api/config/heartbeat", (route) => {
@@ -46,9 +46,9 @@ test("heartbeat conflict keeps the draft until latest schedules are explicitly l
   });
   await page.goto("/webui/heartbeat?tab=config");
   const beats = page.getByRole("spinbutton", { name: "beats", exact: true });
-  const temperature = page.getByRole("spinbutton", { name: "Analysis Temperature" });
+  const minimum = page.getByRole("spinbutton", { name: "Min Conversations" });
   const save = page.getByRole("button", { name: "Save Config" });
-  await temperature.fill("0");
+  await minimum.fill("4");
   await page.getByRole("button", { name: /Daily review Summarize/ }).click();
   await beats.fill("13");
   await save.click();
@@ -59,10 +59,10 @@ test("heartbeat conflict keeps the draft until latest schedules are explicitly l
   await page.getByRole("button", { name: "Reload schedules" }).click();
   await expect(beats).toHaveValue("15");
   await page.getByRole("button", { name: "All schedules" }).click();
-  await expect(temperature).toHaveValue("0");
+  await expect(minimum).toHaveValue("4");
   await save.click();
   await expect.poll(() => requests.length).toBe(2);
-  expect(requests[1]).toEqual({ analysis_temperature: 0 });
+  expect(requests[1]).toEqual({ min_conversations_for_analysis: 4 });
 });
 
 test("custom agent forms validate fields, retain failures and submit a retry once", async ({ page }) => {

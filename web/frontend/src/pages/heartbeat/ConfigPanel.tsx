@@ -146,7 +146,7 @@ export function ConfigPanel() {
             <Switch label={t("config.enabled")} checked={!!form.enabled} onChange={(v) => setField("enabled", v)} />
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="flex flex-col gap-1">
               <label htmlFor={formId + "-interval"} className="text-xs text-muted font-medium">{t("config.interval")}</label>
               <div className="flex items-center gap-2">
@@ -159,15 +159,6 @@ export function ConfigPanel() {
                   {t("config.intervalUnit")} {Number.isFinite(interval) && `(${Math.round(interval / 60)} ${t("config.minutes")})`}
                 </span>
               </div>
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label htmlFor={formId + "-temperature"} className="text-xs text-muted font-medium">{t("config.temperature")}</label>
-              <Input
-                id={formId + "-temperature"} type="number" min={0} max={1} step="any" required
-                value={Number.isFinite(form.analysis_temperature) ? form.analysis_temperature : ""}
-                onChange={(e) => setField("analysis_temperature", e.currentTarget.valueAsNumber)}
-              />
             </div>
 
             <div className="flex flex-col gap-1">
