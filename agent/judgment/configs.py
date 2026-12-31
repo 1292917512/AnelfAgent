@@ -23,7 +23,7 @@ _JUDGMENT_CONFIGS = {
             "default": True,
         },
         "judgment_gate_enabled": {
-            "description": "用原生 Jev 预判自动深探与技能评审是否必要；未配置、失败或不确定时照常执行，不调用普通模型回退",
+            "description": "用选定的判断模型预判自动深探与技能评审是否必要；未配置、失败或不确定时照常执行，不调用普通模型回退",
             "default": True,
         },
         "judgment_gate_timeout": {
@@ -47,7 +47,7 @@ _JUDGMENT_CONFIGS = {
             "default": 5.0, "min": 0.1, "max": 30.0, "unit": "秒", "advanced": True,
         },
         "judgment_recheck_seconds": {
-            "description": "不可达判断模型的后台连通复查间隔；仅 HEAD，不调用模型。恢复后重按优先级选用，凭据错误须修正配置",
+            "description": "候选模型不可达时的后台连通复查间隔，仅用 HEAD。限流优先遵守服务端等待时间，期满由下一次实际判断确认恢复",
             "default": 300.0, "min": 30.0, "max": 3600.0, "unit": "秒",
         },
         "judgment_delivery_confidence": {
@@ -63,7 +63,7 @@ _JUDGMENT_CONFIGS = {
             "default": 0.8, "min": 0.5, "max": 1.0, "advanced": True,
         },
         "judgment_slow_seconds": {
-            "description": "Jev 响应偏慢警告阈值；达到此值才提示，计入网络耗时，独立于请求超时预算",
+            "description": "判断模型响应偏慢警告阈值；达到此值才提示，计入网络耗时，独立于请求超时预算",
             "default": 3.0, "min": 0.1, "max": 30.0, "unit": "秒", "advanced": True,
         },
         "judgment_fallback_model": {

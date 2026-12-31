@@ -303,7 +303,7 @@ register_configs_safe({"memory/recall": {
         "step": 0.05,
     },
     "memory_recall_adaptive_enabled": {
-        "description": "自动按本轮需求选择召回强度：Jev 高置信时选择不检索或本地检索，不确定仍深入召回；显式消息、SDK 和频道策略优先",
+        "description": "自动按本轮需求选择召回强度：判断模型高置信时选择不检索或本地检索，不确定仍深入召回；显式消息、SDK 和频道策略优先",
         "default": True,
     },
     "memory_recall_route_timeout": {

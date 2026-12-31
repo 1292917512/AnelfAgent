@@ -43,7 +43,8 @@ function JudgmentConnection({ revision }: { revision: string }) {
             <span className="text-sm text-heading font-medium">{t("judgment.channelStatus")}</span>
             {status && (
               <Badge variant={CHANNEL_VARIANT[status.channel]}>
-                {t(`judgment.channel.${status.channel}`)}
+                {status.channel === "typesafe" && status.protocol
+                  ? t(`judgment.protocols.${status.protocol}`) : t(`judgment.channel.${status.channel}`)}
               </Badge>
             )}
             {status?.api_key_configured && (
@@ -67,7 +68,7 @@ function JudgmentConnection({ revision }: { revision: string }) {
         {status && !status.error && (
           <div className="text-xs text-muted font-mono break-all">
             {status.channel === "typesafe"
-              ? `${status.base_url} · ${status.model}`
+              ? `${status.provider_id} / ${status.model_id} · ${status.model}`
               : status.channel === "llm_fallback"
                 ? status.fallback_model || t("judgment.defaultChain")
                 : t(`judgment.channel.${status.channel}`)}
@@ -82,7 +83,7 @@ function JudgmentConnection({ revision }: { revision: string }) {
   );
 }
 
-/** Jev 服务连接与策略配置，字段由统一配置元数据驱动。 */
+/** 判断服务连接与策略配置，字段由统一配置元数据驱动。 */
 export function JudgmentPanel() {
   const config = useQuery(configMetaQuery);
   const section = config.data?.groups.find((group) => group.group === CONFIG_GROUP);

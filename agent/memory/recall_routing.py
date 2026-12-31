@@ -114,10 +114,10 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
     started = time.perf_counter()
     async with hook_execution("memory.route", "context_prepare", HookMode.SYNC, scope=scope) as run:
         task = "召回与回复思考分级" if reply_effort is not None else "自动召回分级"
-        record = HookJudgment(uuid4().hex, "Jev", task, time.time(), threshold, model=config.model)
+        record = HookJudgment(uuid4().hex, "原生判断", task, time.time(), threshold)
         record.policy, record.selection = "routing", policy.level
         run.judgments = [record]
-        run.phase, run.operation = "judgment", f"Jev · {task}"
+        run.phase, run.operation = "judgment", f"{record.provider} · {task}"
         await run.publish()
         try:
             dialogue = dialogue_messages(conversation)
@@ -143,7 +143,7 @@ async def route_recall(conversation: list[dict], scope: str, *, summary: str | a
                     questions["reply_effort"] = reply_effort.question()
                 report = await get_judgment_engine().judge(
                     state, questions, native_only=True, timeout=max(.001, deadline - loop.time()))
-            record.model = report.model or config.model
+            record.provider, record.model = report.provider_label, report.model or report.model_id
             record.input_tokens, record.output_tokens = report.usage.input_tokens, report.usage.output_tokens
             grounded, history, relations = (_probability(report.answers.get(key)) for key in ("grounded", "history", "relations"))
             if reply_effort is not None:

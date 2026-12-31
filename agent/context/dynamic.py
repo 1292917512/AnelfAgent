@@ -60,7 +60,7 @@ def format_delivery_status(
     if auto_reply_eligible:
         interim = "开启" if get_config_bool("send_interim_text", False) else "关闭"
         final = "开启" if get_config_bool("send_final_text", True) else "关闭"
-        status += (f"系统正文兜底：中间{interim}、最终{final}；仅 Jev 明确确认应发给当前用户才补投，审核不确定或不可用不投递。"
+        status += (f"系统正文兜底：中间{interim}、最终{final}；仅判断模型明确确认应发给当前用户才补投，审核不确定或不可用不投递。"
                    "需要回复时用 send_message，不能依赖正文兜底。")
     else:
         status += "本轮由内部事件触发，不自动投递；需要通知用户时显式使用 send_message。"

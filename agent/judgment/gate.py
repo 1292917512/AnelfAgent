@@ -1,6 +1,6 @@
-"""后台工作的 Jev 预判与补充资料筛选。
+"""后台工作的原生预判与补充资料筛选。
 
-模型看到：Jev 按工作必要性或候选增益判断，主模型可查看钩子执行记录。
+模型看到：判断模型按工作必要性或候选增益判断，主模型可查看钩子执行记录。
 Token：一次有界事实输入，候选共享对话证据；不额外调用普通模型。
 缓存：不改写主模型消息链、工具目录或稳定前缀。
 """
@@ -23,7 +23,6 @@ from agent.judgment.types import (
     JsonValue,
     JudgmentError,
     JudgmentReport,
-    JudgmentSource,
     NoulAnswer,
     NoulCriteria,
     NoulQuestion,
@@ -48,7 +47,7 @@ class WorkDecision:
     run: bool
     reason: str
     probability: float | None = None
-    provider: str = "Jev"
+    provider: str = "原生判断"
     selected: tuple[int, ...] | None = None
 
     def describe(self) -> str:
@@ -73,7 +72,7 @@ async def assess_optional_work(
     if candidates is not None:
         threshold = max(0.5, min(1.0, get_config_float("judgment_recall_confidence", 0.8)))
     run = current_hook_run.get()
-    record = HookJudgment(uuid.uuid4().hex, "Jev", task, time.time(), threshold, model=cfg.model)
+    record = HookJudgment(uuid.uuid4().hex, "原生判断", task, time.time(), threshold)
     record.policy = "selective" if candidates is not None else "preserve"
     record.slow_after_ms = slow_threshold_ms()
     started = time.monotonic()
@@ -117,6 +116,8 @@ async def assess_optional_work(
             facts, questions,
             native_only=True, timeout=timeout,
         )
+        record.provider, record.model = report.provider_label, report.model or report.model_id
+        record.input_tokens, record.output_tokens = report.usage.input_tokens, report.usage.output_tokens
         if candidates is None:
             _apply_report(record, report)
         else:
@@ -145,8 +146,6 @@ async def assess_optional_work(
 
 def _select_candidates(record: HookJudgment, report: JudgmentReport, count: int) -> tuple[int, ...]:
     """同一请求逐条筛选，缺失、模糊或矛盾的答案不连带放行其他候选。"""
-    record.model = report.model or record.model
-    record.input_tokens, record.output_tokens = report.usage.input_tokens, report.usage.output_tokens
     selected = []
     confidence = []
     for index in range(count):
@@ -167,9 +166,6 @@ def _select_candidates(record: HookJudgment, report: JudgmentReport, count: int)
 def _apply_report(record: HookJudgment, report: JudgmentReport) -> None:
     """将判断答案投影为事实记录，冲突、截断或缺失证据时保留工作。"""
     record.status, record.reason = "fallback", "判断不确定，继续原流程"
-    record.provider = "LLM" if report.source == JudgmentSource.LLM_FALLBACK else "Jev"
-    record.model = report.model or record.model
-    record.input_tokens, record.output_tokens = report.usage.input_tokens, report.usage.output_tokens
     needed, basis = report.answers.get("needed"), report.answers.get("basis")
     if not isinstance(needed, NoulAnswer):
         return

@@ -33,6 +33,7 @@ from agent.judgment.types import (
     ScoreAnswer,
     ScoreQuestion,
 )
+from agent.llm.retry import retry_after_headers
 from core.config import get_config_float
 from core.log import log
 from core.network import ProxyMode, async_network_client
@@ -142,9 +143,9 @@ class SystemOneClient:
         # 认证/方法限制仍证明 HTTP 服务已响应，网关和过载错误不能作为恢复依据。
         if response.status_code == 407:
             raise JudgmentError("判断服务代理认证失败 (HTTP 407)", cause=ErrorCause.CONFIG, retryable=False)
-        if response.status_code == 451:
+        if response.status_code in (429, 451):
             raise self._http_error(response)
-        if response.status_code == 429 or response.status_code >= 500:
+        if response.status_code >= 500:
             raise JudgmentError(f"判断服务暂不可达 (HTTP {response.status_code})", cause=ErrorCause.NETWORK, retryable=True)
 
     @staticmethod
@@ -154,6 +155,11 @@ class SystemOneClient:
             return JudgmentError(
                 "判断服务访问受限 (HTTP 451)，请检查服务商所选的直连或代理路径",
                 cause=ErrorCause.NETWORK, retryable=False,
+            )
+        if resp.status_code == 429:
+            return JudgmentError(
+                "判断服务限流 (HTTP 429)", cause=ErrorCause.NETWORK, retryable=True,
+                http_status=429, retry_after=retry_after_headers(resp.headers),
             )
         detail = ""
         try:
@@ -169,11 +175,10 @@ class SystemOneClient:
             return JudgmentError(
                 f"System One 请求校验失败 ({detail})", cause=ErrorCause.PARAM, retryable=False
             )
-        if resp.status_code in (429, 529) or resp.status_code >= 500:
+        if resp.status_code >= 500:
             return JudgmentError(
-                f"System One 服务暂不可用 (HTTP {resp.status_code})",
-                cause=ErrorCause.NETWORK,
-                retryable=True,
+                f"判断服务暂不可用 (HTTP {resp.status_code})", cause=ErrorCause.NETWORK,
+                retryable=True, http_status=resp.status_code, retry_after=retry_after_headers(resp.headers),
             )
         return JudgmentError(
             f"System One 请求失败 (HTTP {resp.status_code}: {detail})",

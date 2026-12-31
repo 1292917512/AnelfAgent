@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from typing import Dict, Optional
 
@@ -28,6 +28,7 @@ from agent.judgment.types import (
 )
 from core.config import get_config, get_config_bool, get_config_float
 from core.log import log
+from core.sanitizer import sanitize_text
 from core.tool_errors import ErrorCause
 
 
@@ -50,6 +51,13 @@ class JudgmentConfig:
     protocol: JudgmentProtocol = "typesafe"
     supports_vision: bool = False
     supports_box: bool = False
+    in_priority: bool = False
+
+    @property
+    def target(self) -> str:
+        """稳定的服务商与模型目录标识，日志不记录密钥、地址或问题正文。"""
+        identity = f"{self.provider_id or self.protocol}/{self.model_id or self.model}"
+        return f"{identity} ({self.model})" if self.model_id and self.model_id != self.model else identity
 
     @property
     def native_configured(self) -> bool:
@@ -68,12 +76,12 @@ class JudgmentConfig:
         return "unavailable"
 
 
-def load_config(model_id: str = "") -> JudgmentConfig:
-    """从模型目录与统一策略配置构建调用快照。"""
+def load_config(model_id: str = "", *, exclude: Collection[str] = ()) -> JudgmentConfig:
+    """点名调用只绑定指定模型，自动请求从当前顺序选尚未尝试的首项。"""
     try:
         catalog = load_catalog()
-        selected = select_model(model_id, catalog=catalog)
-        fallback_models = tuple(catalog.fallback_models) if not model_id else ()
+        order = (model_id,) if model_id else tuple(mid for mid in catalog.priority if mid not in exclude)
+        selected = select_model(order[0], catalog=catalog) if order else None
     except (ValueError, OSError) as exc:
         raise JudgmentError(str(exc), cause=ErrorCause.CONFIG, retryable=False) from exc
     mid, pid, provider, model = selected if selected else ("", "", None, None)
@@ -91,7 +99,7 @@ def load_config(model_id: str = "") -> JudgmentConfig:
         fallback_model=str(get_config("judgment_fallback_model", "") or "").strip(),
         fallback_effort=str(get_config("judgment_fallback_effort", "low") or "").strip(),
         model_id=mid, provider_id=pid,
-        fallback_models=fallback_models,
+        fallback_models=order[1:], in_priority=mid in catalog.priority,
     )
 
 
@@ -132,12 +140,13 @@ class JudgmentEngine:
         deadline = time.monotonic() + cfg.timeout
         last_error: JudgmentError | None = None
         mismatch: JudgmentError | None = None
-        candidates = [cfg, *(load_config(mid) for mid in cfg.fallback_models)] if cfg.native_configured else []
-        for candidate in candidates:
+        tried: set[str] = set()
+        failures: list[str] = []
+        while cfg.native_configured:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            attempt = replace(candidate, timeout=min(candidate.timeout, remaining))
+            attempt = replace(cfg, timeout=min(cfg.timeout, remaining))
             exhausted = False
             try:
                 request.require_support(attempt.protocol, vision=attempt.supports_vision, box=attempt.supports_box)
@@ -164,27 +173,41 @@ class JudgmentEngine:
             except JudgmentError as exc:
                 if isinstance(exc, IncompatibleRequest):
                     mismatch = exc
-                    continue
-                if exc.cause in {ErrorCause.PARAM, ErrorCause.PERMISSION, ErrorCause.NOT_FOUND}:
+                elif exhausted or exc.cause in {ErrorCause.PARAM, ErrorCause.PERMISSION, ErrorCause.NOT_FOUND}:
                     raise
-                last_error = exc
-                if exhausted:
-                    raise
+                elif exc.cause != ErrorCause.STATE or last_error is None:
+                    # 冷却跳过不能覆盖前面实际发生的服务错误。
+                    last_error = exc
+                failures.append(f"{attempt.target} {sanitize_text(str(exc))[:120]}")
+                if model_id or not cfg.fallback_models:
+                    break
+                # 切换可能发生在网络等待期间，下一次出站前重新选择，已移除的候选不再请求。
+                tried.add(cfg.model_id)
+                cfg = load_config(exclude=tried)
+                if not cfg.enabled:
+                    raise JudgmentError("判断能力已停用", cause=ErrorCause.STATE, retryable=False) from exc
+                can_fallback = cfg.fallback_enabled and not (native_only or request.images)
                 continue
 
+            if failures:
+                log("判断候选切换 " + " → ".join([*failures, attempt.target]), "DEBUG", tag="判断")
+                failures.clear()
             if not can_fallback or accept_native is None or accept_native(report):
                 return report
             log(f"原生判断不足以决策，转普通模型复核 用途={fallback_purpose}", "DEBUG", tag="判断")
             last_error = None
             break
 
+        if failures:
+            # 仅新的服务故障告警。能力不匹配、已知冷却和检查中都没有产生新的失败请求。
+            level = "WARNING" if last_error and last_error.cause != ErrorCause.STATE else "DEBUG"
+            action = "转普通模型" if can_fallback else "未使用普通模型"
+            log(f"判断候选 {action} [{fallback_purpose}] " + " → ".join(failures), level, tag="判断")
         if not can_fallback:
             raise last_error or mismatch or JudgmentError(
                 "没有可处理此请求的原生判断模型",
                 cause=ErrorCause.CONFIG, retryable=False,
             )
-        if last_error is not None:
-            log(f"判断候选均不可用，降级普通模型通道: {last_error}", "WARNING", tag="判断")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise last_error or JudgmentError("判断等待预算已耗尽", cause=ErrorCause.TIMEOUT, retryable=True)
@@ -200,12 +223,12 @@ class JudgmentEngine:
         started = time.monotonic()
         answers, missing, model, usage = await client.evaluate(request, model=cfg.model)
         log(
-            f"判断完成 [{cfg.protocol}/{model}] {len(answers)}/{len(request.questions)} 题 "
+            f"判断完成 [{cfg.target}] 返回模型={model or cfg.model} {len(answers)}/{len(request.questions)} 题 "
             f"{time.monotonic() - started:.2f}s",
             "DEBUG", tag="判断",
         )
         return JudgmentReport(
-            answers=answers, missing=missing, source=JudgmentSource.TYPESAFE, model=model, usage=usage,
+            answers=answers, missing=missing, source=JudgmentSource.TYPESAFE, model=model or cfg.model, usage=usage,
             model_id=cfg.model_id, provider_id=cfg.provider_id, protocol=cfg.protocol,
         )
 

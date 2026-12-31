@@ -23,7 +23,8 @@ def report(probability=0.05, basis="covered", basis_probability=1):
     return JudgmentReport(
         answers={"needed": NoulAnswer.model_construct(noul=probability),
                  "basis": ChoiceAnswer(choice=basis, probabilities=probabilities, confidence=1)},
-        source=JudgmentSource.TYPESAFE, model="jev-test", usage=JudgmentUsage(input_tokens=120, output_tokens=20),
+        source=JudgmentSource.TYPESAFE, provider_id="selected-provider", model="jev-test",
+        usage=JudgmentUsage(input_tokens=120, output_tokens=20),
     )
 
 
@@ -69,9 +70,9 @@ async def test_only_confident_valid_negative_skips(engine, monkeypatch, probabil
     async with hook_execution("gate-test", "test", HookMode.ASYNC) as record:
         decision = await gate.assess_optional_work("work", "needed?", {"scope": "user_qq:42"})
         assert decision.run is run
-        assert record.model_calls == 1 and "Jev" in record.detail
+        assert record.model_calls == 1 and "selected-provider" in record.detail
         item = record.judgments[0]
-        assert item.status == ("skip" if not run else "fallback")
+        assert item.provider == "selected-provider" and item.status == ("skip" if not run else "fallback")
         assert item.input_tokens == 120 and item.output_tokens == 20
     assert 4.5 < native.await_args.args[0].timeout <= 5
     engine._judge_fallback.assert_not_awaited()

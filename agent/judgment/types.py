@@ -34,10 +34,13 @@ Probability = Annotated[float, Field(ge=0, le=1, strict=True, allow_inf_nan=Fals
 class JudgmentError(Exception):
     """判断调用失败。cause/retryable 供引擎决策降级与工具层归因。"""
 
-    def __init__(self, message: str, *, cause: ErrorCause, retryable: bool) -> None:
+    def __init__(self, message: str, *, cause: ErrorCause, retryable: bool,
+                 http_status: int | None = None, retry_after: float | None = None) -> None:
         super().__init__(message)
         self.cause = cause
         self.retryable = retryable
+        self.http_status = http_status
+        self.retry_after = retry_after
 
 
 class IncompatibleRequest(JudgmentError):
@@ -306,3 +309,10 @@ class JudgmentReport(BaseModel):
     protocol: JudgmentProtocol | None = None
     usage: JudgmentUsage = Field(default_factory=JudgmentUsage)
     missing: List[str] = Field(default_factory=list)
+
+    @property
+    def provider_label(self) -> str:
+        """按本次实际响应标注来源，不从首选模型或兼容协议推测品牌。"""
+        if self.source == JudgmentSource.LLM_FALLBACK:
+            return "LLM"
+        return self.provider_id or self.protocol or "原生判断"

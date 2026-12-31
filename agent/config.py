@@ -104,12 +104,12 @@ _MIND_CONFIGS = {
         },
         "send_interim_text": {
             "title": "自动投递中间正文",
-            "description": "自动投递中间正文：仅 Jev 明确确认是当前用户需要的进度才补投；不确定或审核不可用不投递，优先使用 send_message",
+            "description": "自动投递中间正文：仅判断模型明确确认是当前用户需要的进度才补投；不确定或审核不可用不投递，优先使用 send_message",
             "default": False,
         },
         "send_final_text": {
             "title": "自动投递最终正文",
-            "description": "自动投递最终正文：为漏用发送工具的模型保留兜底，仅 Jev 明确确认应发给当前用户才补投；不确定或审核不可用不投递，关闭不影响 send_message",
+            "description": "自动投递最终正文：为漏用发送工具的模型保留兜底，仅判断模型明确确认应发给当前用户才补投；不确定或审核不可用不投递，关闭不影响 send_message",
             "default": True,
         },
     },

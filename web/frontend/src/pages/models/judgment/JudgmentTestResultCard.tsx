@@ -30,7 +30,8 @@ export function JudgmentTestResultCard({ result }: { result: JudgmentTestResult 
       <div className="flex flex-wrap items-center gap-2 text-xs">
         {result.case && <span className="font-medium">{t(`judgment.samples.${result.case}`)}</span>}
         <Badge variant={connectivity || result.source === "typesafe" ? "ok" : "warn"}>
-          {connectivity ? t("judgment.reachable") : result.source === "typesafe" ? t("judgment.sourceTypesafe") : t("judgment.sourceFallback")}
+          {connectivity ? t("judgment.reachable") : result.source === "typesafe"
+            ? t(`judgment.protocols.${result.protocol ?? "typesafe"}`) : t("judgment.sourceFallback")}
         </Badge>
         {result.model && <span className="text-muted font-mono">{result.model}</span>}
         <span className="text-muted">{result.latency_ms}ms</span>

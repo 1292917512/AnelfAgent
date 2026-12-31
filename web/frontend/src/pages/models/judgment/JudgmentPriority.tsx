@@ -10,7 +10,8 @@ export function JudgmentPriority({ catalog }: { catalog?: JudgmentCatalog }) {
   const { t } = useTranslation("models");
   const cache = useQueryClient();
   const save = useMutation({
-    mutationFn: judgmentApi.setPriority,
+    mutationFn: (selection: string | string[]) =>
+      typeof selection === "string" ? judgmentApi.setDefault(selection) : judgmentApi.setPriority(selection),
     onSuccess: async () => {
       await Promise.all([cache.invalidateQueries({ queryKey: ["judgmentCatalog"] }), cache.invalidateQueries({ queryKey: ["judgmentStatus"] })]);
     },
@@ -30,6 +31,14 @@ export function JudgmentPriority({ catalog }: { catalog?: JudgmentCatalog }) {
   };
   return <div className="rounded-xl border border-border bg-card p-4 space-y-3">
     <div><h4 className="text-sm font-medium text-heading">{t("judgment.priority")}</h4><p className="mt-1 text-xs leading-relaxed text-muted">{t("judgment.priorityHint")}</p></div>
+    <label className="block space-y-1 text-xs text-muted">
+      <span>{t("judgment.defaultModel")}</span>
+      <Select value={catalog?.default_model ?? ""} disabled={!models.length || save.isPending}
+        onChange={(e) => save.mutate(e.target.value)}>
+        <option value="" disabled>{t("judgment.noDefault")}</option>
+        {models.map(({ id, label, provider }) => <option key={id} value={id}>{provider} / {label} ({id})</option>)}
+      </Select>
+    </label>
     <ol aria-label={t("judgment.priority")} className="space-y-2">
       {order.map((id, index) => {
         const model = models.find((entry) => entry.id === id);

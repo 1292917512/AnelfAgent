@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import time
 from collections import OrderedDict
 from contextvars import Context
@@ -34,6 +35,7 @@ class ModelHealth:
     latency_ms: int = 0
     error: str = ""
     cause: str = ""
+    http_status: int | None = None
     check_kind: Literal["inference", "connectivity"] = "inference"
 
 
@@ -54,7 +56,10 @@ class JudgmentHealth:
         signature = self._signature(cfg)
         key = cfg.model_id or signature
         state = self._states.get(key)
-        if state is None or state.signature != signature:
+        # 配额只能由推理验证，限流期满后允许一笔真实调用，不以 HEAD 判为恢复。
+        expired = (state is not None and state.status == "offline" and state.http_status == 429
+                   and 0 < state.retry_at <= time.time())
+        if state is None or state.signature != signature or expired:
             state = ModelHealth(signature)
             self._states[key] = state
         self._states.move_to_end(key)
@@ -65,6 +70,8 @@ class JudgmentHealth:
     def unavailable_reason(self, cfg: JudgmentConfig) -> str:
         state = self._state(cfg)
         if state.status == "offline":
+            if state.http_status == 429:
+                return "判断服务限流冷却中，已跳过本次请求"
             if not state.retry_at:
                 return "判断模型配置或响应校验失败，已跳过；需修正配置或显式推理测试成功后恢复"
             return "判断模型暂不可用，已跳过；等待后台复查或检查配置"
@@ -86,7 +93,7 @@ class JudgmentHealth:
             return
         state.status, state.checked_at, state.retry_at = "ready", time.time(), 0
         state.error, state.latency_ms = "", max(0, round(elapsed * 1000))
-        state.cause = ""
+        state.cause, state.http_status = "", None
         state.check_kind = "connectivity" if connectivity else "inference"
 
     def failure(self, cfg: JudgmentConfig, error: JudgmentError, elapsed: float, *, connectivity: bool = False) -> None:
@@ -98,8 +105,12 @@ class JudgmentHealth:
                 state.status = "unknown"
             return
         state.status, state.checked_at = "offline", time.time()
-        state.retry_at = (0 if error.cause in {ErrorCause.CONFIG, ErrorCause.INTERNAL} else
-                          state.checked_at + max(30, get_config_float("judgment_recheck_seconds", 300)))
+        state.http_status = error.http_status
+        interval = max(30, get_config_float("judgment_recheck_seconds", 300))
+        if error.retry_after and math.isfinite(error.retry_after) and error.retry_after > 0:
+            interval = error.retry_after if error.http_status == 429 else max(interval, error.retry_after)
+        state.retry_at = (0 if error.cause in {ErrorCause.CONFIG, ErrorCause.INTERNAL}
+                          else state.checked_at + interval)
         state.error, state.latency_ms = sanitize_text(str(error))[:300], max(0, round(elapsed * 1000))
         state.cause = error.cause.value
         state.check_kind = "connectivity" if connectivity else "inference"
@@ -125,7 +136,7 @@ class JudgmentHealth:
     def snapshot(self) -> dict[str, dict[str, Any]]:
         return {key: {"status": value.status, "checked_at": value.checked_at, "retry_at": value.retry_at,
                       "latency_ms": value.latency_ms, "error": value.error,
-                      "cause": value.cause, "check_kind": value.check_kind}
+                      "cause": value.cause, "http_status": value.http_status, "check_kind": value.check_kind}
                 for key, value in self._states.items()}
 
     def start(self) -> None:
@@ -155,15 +166,19 @@ class JudgmentHealth:
 
     async def _recheck(self, model_id: str, state: ModelHealth) -> None:
         from agent.judgment.engine import load_config
+        if self._states.get(model_id) is not state or state.status != "offline":
+            return
+        if state.http_status == 429:
+            if state.retry_at <= time.time():
+                self._states.pop(model_id, None)
+            return
         try:
             cfg = load_config(model_id)
-            if not cfg.enabled:
-                state.retry_at = time.time() + max(30, get_config_float("judgment_recheck_seconds", 300))
-                return
-            if self._signature(cfg) != state.signature:
+            if not cfg.in_priority or self._signature(cfg) != state.signature:
                 self._states.pop(model_id, None)
                 return
-            if self._result_state(cfg) is not state or state.status != "offline":
+            if not cfg.enabled:
+                state.retry_at = time.time() + max(30, get_config_float("judgment_recheck_seconds", 300))
                 return
         except JudgmentError:
             self._states.pop(model_id, None)
@@ -175,8 +190,10 @@ class JudgmentHealth:
 
     async def check_connectivity(self, cfg: JudgmentConfig) -> None:
         """强制检查连接，保留凭据与响应校验故障；可达不代表推理已验证。"""
-        self.begin(cfg, probe=True)
         previous = self._state(cfg)
+        if previous.status == "offline" and previous.http_status == 429:
+            raise JudgmentError(self.unavailable_reason(cfg), cause=ErrorCause.STATE, retryable=False)
+        self.begin(cfg, probe=True)
         inference_error = (previous.cause in {ErrorCause.CONFIG.value, ErrorCause.INTERNAL.value}
                            and previous.check_kind == "inference")
         started = time.monotonic()

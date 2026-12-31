@@ -267,7 +267,7 @@ async def test_failure_threshold_can_resume_without_reexecuting_tools(anything, 
     assert mind.executed_tools == ["read_file"] * failures + (["list_directory", "end_reply"] if proceed else [])
     assert completion["reason"] == ("completed" if proceed else "failed")
     if proceed:
-        assert "Jev 允许恢复" in str(mind.sent_messages[failures])
+        assert "判断模型允许恢复" in str(mind.sent_messages[failures])
 
 
 async def test_recovery_cannot_extend_total_iteration_budget(anything, recovery_judge):

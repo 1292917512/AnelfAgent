@@ -1,6 +1,6 @@
 """达到工具失败阈值时评估是否仍有可验证的恢复路径。
 
-模型看到：Jev 读取当前请求与近期工具事实，主模型仅收到一次恢复或停止结论。
+模型看到：判断模型读取当前请求与近期工具事实，主模型仅收到一次恢复或停止结论。
 Token：只在终止阈值触发一次有界判断，不回退普通模型；正常工具轮零额外调用。
 缓存：恢复结论追加在工具批次后的动态尾部，不改稳定前缀或持久会话。
 """
@@ -39,12 +39,10 @@ class RecoveryDecision:
 async def assess_tool_recovery(scope: str, messages: list[dict[str, Any]], trigger: str) -> RecoveryDecision:
     """仅原生判断明确支持有效恢复时续跑，不可用或不确定时保留终止规则。"""
     started = time.monotonic()
-    model = ""
     try:
         cfg = load_config()
         if not cfg.enabled or not cfg.native_configured:
             return RecoveryDecision(False, "未启用原生判断模型，按工具守卫规则结束")
-        model = cfg.model
         evidence = evidence_json({
             "scope": scope, "trigger": trigger[:500], "conversation": conversation_evidence(messages),
         })
@@ -65,18 +63,18 @@ async def assess_tool_recovery(scope: str, messages: list[dict[str, Any]], trigg
                 )},
                 native_only=True, timeout=max(0.1, min(cfg.timeout, get_config_float("judgment_gate_timeout", 5))),
             )
-        model = report.model or model
+        model = report.model or report.model_id or report.provider_label
         answer = report.answers.get("recovery")
-        reason, proceed = "Jev 未确认有效恢复路径，按工具守卫规则结束", False
+        reason, proceed = "判断模型未确认有效恢复路径，按工具守卫规则结束", False
         if report.source == JudgmentSource.TYPESAFE and isinstance(answer, ChoiceAnswer):
             probability = answer.selected_probability(_PATHS)
             threshold = 1 - max(0, min(0.49, get_config_float("judgment_gate_skip_threshold", 0.1)))
             if probability is not None and probability >= threshold:
                 proceed = answer.choice in {"repair", "investigate"}
-                reason = f"Jev {'允许恢复' if proceed else '结束执行'}：{_PATHS[answer.choice]}"
+                reason = f"判断模型{'允许恢复' if proceed else '结束执行'}：{_PATHS[answer.choice]}"
         return RecoveryDecision(proceed, f"{reason}（{model}，{round((time.monotonic() - started) * 1000)}ms）")
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         detail = sanitize_text(str(exc))[:160] or type(exc).__name__
-        return RecoveryDecision(False, f"Jev 恢复判断不可用，按工具守卫规则结束：{detail}")
+        return RecoveryDecision(False, f"恢复判断不可用，按工具守卫规则结束：{detail}")

@@ -93,10 +93,15 @@ class JudgmentCatalog(BaseModel):
             raise ValueError("设置回退模型前须选择默认模型")
         return self
 
+    @property
+    def priority(self) -> tuple[str, ...]:
+        """只包含用户选入自动调用顺序的模型，独立于服务商登记顺序。"""
+        return (self.default_model, *self.fallback_models) if self.default_model else ()
+
     def prune_selection(self) -> None:
         """删除模型后保留仍存在的候选顺序，首选缺失时提升下一候选。"""
         models = {mid for provider in self.providers.values() for mid in provider.models}
-        order = [mid for mid in [self.default_model, *self.fallback_models] if mid in models]
+        order = [mid for mid in self.priority if mid in models]
         self.default_model = order[0] if order else ""
         self.fallback_models = order[1:]
 

@@ -1,7 +1,7 @@
 """普通会话正文的投递审核、发送和事实反馈。
 
-模型看到：Jev 结合连续用户输入审核完整正文；所有兜底路径反馈同一真实投递状态。
-Token：沿用一次有界 Jev 批量审核，规则为数百 token；静默跳过不添加消息，无普通模型回退。
+模型看到：判断模型结合连续用户输入审核完整正文；所有兜底路径反馈同一真实投递状态。
+Token：沿用一次有界的批量审核，规则为数百 token；静默跳过不添加消息，无普通模型回退。
 缓存：回执在批次结束后追加动态尾部，不改稳定前缀；未发送正文不写入实时会话。
 """
 from __future__ import annotations
@@ -74,22 +74,22 @@ async def assess_reply(content: str, scope: str, messages: list[dict[str, Any]])
     try:
         cfg = load_config()
     except JudgmentError:
-        return ReplyAssessment(False, "Jev 配置不可用，不自动投递")
+        return ReplyAssessment(False, "判断模型配置不可用，不自动投递")
     if not cfg.enabled or not cfg.native_configured:
         return ReplyAssessment(False, "未启用原生判断模型，不自动投递")
     budget_chars = auto_input_budget()
     if len(content) > budget_chars:
-        return ReplyAssessment(False, "正文超过审核预算，不自动投递", cfg.model)
+        return ReplyAssessment(False, "正文超过审核预算，不自动投递")
     facts: dict[str, JsonValue] = {"target_scope": scope, "candidate": content, "conversation": []}
     remaining = budget_chars - len(evidence_json(facts))
     if remaining < 600:
-        return ReplyAssessment(False, "正文超过审核预算，不自动投递", cfg.model)
+        return ReplyAssessment(False, "正文超过审核预算，不自动投递")
     facts["conversation"] = conversation_evidence(
         messages, max_chars=remaining, include_delivered=True, exclude_content=content,
     )
     evidence = evidence_json(facts)
     if len(evidence) > budget_chars:
-        return ReplyAssessment(False, "事实超过审核预算，不自动投递", cfg.model)
+        return ReplyAssessment(False, "事实超过审核预算，不自动投递")
     threshold = max(0.5, min(1, get_config_float("judgment_delivery_confidence", 0.8)))
     budget = max(0.1, min(cfg.timeout, get_config_float("judgment_gate_timeout", 5)))
     started = time.monotonic()
@@ -140,21 +140,21 @@ async def assess_reply(content: str, scope: str, messages: list[dict[str, Any]])
         reasons = {"internal": "内部过程、执行总结或结束备注", "duplicate": "与已回复内容重复",
                    "wrong_target": "回复目标不匹配", "uncertain": "发送意图或归属不确定",
                    "reply": "有效回复的投递依据未达到阈值"}
-        approved, reason = False, "Jev 未得到有效结论，不自动投递"
+        approved, reason = False, "判断模型未得到有效结论，不自动投递"
         if valid and isinstance(answer, NoulAnswer) and isinstance(intent, ChoiceAnswer) and probability is not None:
             approved = (answer.noul >= threshold and intent.choice == "reply"
                         and probability >= threshold)
-            reason = ("Jev 明确允许投递：面向当前用户的有效回复" if approved
-                      else "Jev 未明确允许投递：" + reasons[intent.choice])
+            reason = ("判断模型明确允许投递：面向当前用户的有效回复" if approved
+                      else "判断模型未明确允许投递：" + reasons[intent.choice])
             reason += (f"（可投递 {answer.noul:.0%}，类别 {intent.choice} "
                        f"{probability:.0%}，放行阈值 {threshold:.0%}）")
-        return ReplyAssessment(approved, reason, report.model or cfg.model,
+        return ReplyAssessment(approved, reason, report.model or report.model_id,
                                round((time.monotonic() - started) * 1000), len(evidence))
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        return ReplyAssessment(False, f"Jev 审核不可用，不自动投递：{sanitize_text(str(exc))[:160] or type(exc).__name__}",
-                               cfg.model, round((time.monotonic() - started) * 1000), len(evidence))
+        return ReplyAssessment(False, f"投递审核不可用，不自动投递：{sanitize_text(str(exc))[:160] or type(exc).__name__}",
+                               duration_ms=round((time.monotonic() - started) * 1000), input_chars=len(evidence))
 
 
 async def deliver_reply(

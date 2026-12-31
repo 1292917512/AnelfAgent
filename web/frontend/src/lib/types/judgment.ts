@@ -1,4 +1,4 @@
-/** 判断能力（Jev 通道）域类型。 */
+/** 判断通道的配置、诊断和评判报告。 */
 
 export type JudgmentChannel = "disabled" | "typesafe" | "llm_fallback" | "unavailable";
 export type JudgmentProtocol = "typesafe" | "aliyun";
@@ -26,7 +26,7 @@ export interface JudgmentStatus {
 
 export interface DecisionModel { name: string; model: string; supports_vision?: boolean; supports_box?: boolean }
 export interface DecisionProvider { name: string; base_url: string; api_key: string; use_proxy: boolean; protocol?: JudgmentProtocol; models: Record<string, DecisionModel> }
-export interface JudgmentHealth { status: "unknown" | "ready" | "offline" | "checking"; checked_at: number; retry_at: number; latency_ms: number; error: string; cause?: string; check_kind?: "inference" | "connectivity" }
+export interface JudgmentHealth { status: "unknown" | "ready" | "offline" | "checking"; checked_at: number; retry_at: number; latency_ms: number; error: string; cause?: string; http_status?: number | null; check_kind?: "inference" | "connectivity" }
 export interface JudgmentCatalog { providers: Record<string, DecisionProvider>; default_model: string; fallback_models: string[]; revision: string; health?: Record<string, JudgmentHealth> }
 
 export interface JudgmentChoiceAnswer {

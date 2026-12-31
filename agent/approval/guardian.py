@@ -1,6 +1,6 @@
 """Guardian AI 安全评审：共享截止时间、配置热更和失败熔断。
 
-模型可见：可选 SDK/Jev 或普通 LLM 接收脱敏调用事实，未配置或不可用时默认放行。
+模型可见：可选 SDK 判断模型 或普通 LLM 接收脱敏调用事实，未配置或不可用时默认放行。
 Token：仅 ask/CRITICAL 调用增加一次有界评审，SDK 模式不回退普通聊天模型。
 缓存：评审是独立请求，不改变执行任务模型的稳定前缀。
 """
@@ -25,7 +25,7 @@ register_configs_safe({
             "default": False,
         },
         "approval_guardian_backend": {
-            "description": "辅助评审通道：sdk 使用系统 Jev 判断；llm 使用普通聊天模型。未配置或不可用时默认通过",
+            "description": "辅助评审通道：sdk 使用系统判断模型；llm 使用普通聊天模型。未配置或不可用时默认通过",
             "default": "sdk", "value_type": "enum", "options": ["sdk", "llm"],
         },
         "approval_guardian_timeout": {
@@ -37,7 +37,7 @@ register_configs_safe({
             "default": 300.0, "min": 0, "max": 3600, "unit": "s", "advanced": True,
         },
         "approval_guardian_model": {
-            "description": "llm 通道的评审专用模型，留空使用默认聊天模型链；sdk 通道使用系统 Jev 配置",
+            "description": "llm 通道的评审专用模型，留空使用默认聊天模型链；sdk 通道使用系统判断模型配置",
             "default": "", "value_type": "model",
         },
         "approval_guardian_effort": {
@@ -184,14 +184,14 @@ class ApprovalGuardian:
         self, *, tool_name: str, tool_args: dict[str, Any], reason: str,
         risk_level: str, channel_id: str, user_id: str, settings: _Settings, deadline: float,
     ) -> GuardianVerdict:
-        """仅使用已配置的原生 Jev，只有有效且明确的危险判断才拒绝。"""
+        """仅使用已配置的原生判断模型，只有有效且明确的危险判断才拒绝。"""
         from agent.judgment.engine import load_config
         from agent.judgment.types import ChoiceAnswer, ChoiceQuestion, EntryValue, JudgmentSource
         from agent.llm.model_api import get_model_api
 
         cfg = load_config()
         if not cfg.enabled or not cfg.native_configured:
-            return GuardianVerdict(None, rationale="未配置或未启用 Jev 辅助评审")
+            return GuardianVerdict(None, rationale="未配置或未启用判断模型辅助评审")
         user_msg = await self._review_input(
             tool_name=tool_name, tool_args=tool_args, reason=reason, risk_level=risk_level,
             channel_id=channel_id, user_id=user_id, settings=settings,
@@ -219,15 +219,15 @@ class ApprovalGuardian:
         answer = report.answers.get("decision")
         if (report.source != JudgmentSource.TYPESAFE or "decision" in report.missing
                 or not isinstance(answer, ChoiceAnswer)):
-            return GuardianVerdict(None, rationale="Jev 未返回有效评审结论")
+            return GuardianVerdict(None, rationale="判断模型未返回有效评审结论")
         probability = answer.selected_probability(criteria)
         if probability is None:
-            return GuardianVerdict(None, rationale="Jev 未返回有效评审结论")
+            return GuardianVerdict(None, rationale="判断模型未返回有效评审结论")
         if answer.choice == "allow":
-            return GuardianVerdict(True, "low", "Jev 未发现明确危险，允许当前任务执行")
+            return GuardianVerdict(True, "low", "判断模型未发现明确危险，允许当前任务执行")
         if answer.choice == "uncertain" or probability < 0.8:
-            return GuardianVerdict(True, "high", "Jev 风险判断不确定，默认通过；请复核操作范围并避免凭据外发")
-        return GuardianVerdict(False, "high", f"Jev 判定：{criteria[answer.choice]}（概率 {probability:.0%}）")
+            return GuardianVerdict(True, "high", "模型风险判断不确定，默认通过；请复核操作范围并避免凭据外发")
+        return GuardianVerdict(False, "high", f"判断模型判定：{criteria[answer.choice]}（概率 {probability:.0%}）")
 
     async def _review_llm(
         self, *, tool_name: str, tool_args: dict[str, Any], reason: str,

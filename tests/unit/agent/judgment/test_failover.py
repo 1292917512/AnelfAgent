@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 import httpx
 import pytest
 
 from agent.judgment import client as client_module
+from agent.judgment import engine as engine_module
 from agent.judgment.catalog import load_catalog, update_catalog
 from agent.judgment.client import SystemOneClient
 from agent.judgment.diagnostics import check_connection
@@ -176,6 +178,61 @@ async def test_head_deadline_and_cancellation_do_not_leave_checking_state(chain,
     with pytest.raises(asyncio.CancelledError):
         await task
     assert judgment_health.snapshot()["cloud"]["status"] == "unknown"
+
+
+async def test_priority_change_applies_before_next_request_and_old_recheck(chain, monkeypatch):
+    requests, _ = chain
+    engine = get_judgment_engine()
+    original = engine._judge_native
+    seen = []
+
+    async def switch_during_wait(cfg, request):
+        seen.append(cfg.model_id)
+        if cfg.model_id == "local":
+            update_catalog("set_priority", "", {"model_ids": ["unused"]})
+        return await original(cfg, request)
+
+    monkeypatch.setattr(engine, "_judge_native", switch_during_wait)
+    questions = {"q": NoulQuestion(instructions="needed?")}
+    report = await engine.judge("facts", questions, native_only=True)
+    assert report.provider_label == report.model_id == "unused"
+    assert seen == ["local", "unused"]
+    await judgment_health._recheck("local", judgment_health._states["local"])
+    assert [r.url.host for r in requests] == ["local.test", "unused.test"]
+    assert (await engine.judge("facts", questions)).model == "unused"
+    assert (await engine.judge("facts", questions, model_id="cloud")).model == "cloud"
+    assert (await engine.judge("facts", questions)).model == "unused"
+
+
+async def test_rate_limit_accounts_for_each_model_once_and_reopens_on_demand(chain, monkeypatch):
+    sent, logs = [], []
+    engine = get_judgment_engine()
+    questions = {"q": NoulQuestion(instructions="needed?")}
+
+    def limited(request):
+        sent.append((request.method, request.url.host))
+        return httpx.Response(429, headers={"Retry-After": "45"})
+
+    monkeypatch.setattr(client_module, "async_network_client",
+        lambda proxy_mode, **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(limited), **kwargs))
+    monkeypatch.setattr(engine_module, "log", lambda msg, level, **kw: logs.append((msg, level)))
+    for _ in range(3):
+        with pytest.raises(JudgmentError):
+            await engine.judge("facts", questions, native_only=True)
+    assert sent == [("POST", "local.test"), ("POST", "cloud.test")]
+    warnings = [msg for msg, level in logs if level == "WARNING"]
+    assert len(warnings) == 1 and "local/local" in warnings[0] and "cloud/cloud" in warnings[0]
+    assert "HTTP 429" in warnings[0] and "facts" not in warnings[0]
+    state = judgment_health._states["local"]
+    assert state.http_status == 429 and state.retry_at - state.checked_at == 45
+    assert not (await check_connection("local"))["ok"]
+    state.retry_at = time.time() - 1
+    await judgment_health._recheck("local", state)
+    assert len(sent) == 2
+    with pytest.raises(JudgmentError) as error:
+        await engine.judge("facts", questions, native_only=True)
+    assert error.value.http_status == 429
+    assert len(sent) == 3 and sent[-1] == ("POST", "local.test")
 
 
 async def test_real_http_disconnect_and_recovery():

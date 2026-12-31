@@ -234,6 +234,6 @@ class ReplyReasoning:
         selected = reply.select(client, number)
         if selected is None:
             return base
-        source = "会话" if selected is reply.preference else "Jev"
+        source = "会话" if selected is reply.preference else "判断模型"
         log(f"回复思考选择 [{selected.model_id}] 来源={source} 档位={selected.effort} 轮次={number}", "DEBUG", tag="模型")
         return {**(base or {}), "_reply_effort": selected}
