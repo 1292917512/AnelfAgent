@@ -2033,6 +2033,10 @@ class MemoryStore(BaseEntity):
         """统计待后台 worker 回填向量的行数（memories / chunks）。"""
         return await self._embeddings.pending()
 
+    async def reuse_embeddings(self, revision: str) -> int:
+        """为来源已确认的旧向量补齐空间标记，返回核对后的维度。"""
+        return await self._embeddings.reuse(revision)
+
     async def rebuild_embeddings(self, *, only_if_blocked: bool = False) -> Dict[str, int]:
         """显式清空向量及空间绑定，保留原件和全文索引。"""
         return await self._embeddings.clear(only_if_blocked=only_if_blocked)

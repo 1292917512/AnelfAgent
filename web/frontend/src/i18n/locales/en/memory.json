@@ -108,10 +108,14 @@
   "vectorIndex": {
     "memory": "Memory and files",
     "conversations": "Conversation history",
-    "paused": "Rebuild needed",
+    "paused": "Semantic search paused",
+    "reuse": "Reuse existing {{index}} vectors",
+    "reuseConfirm": "Confirm that {{model}} generated all existing {{index}} vectors. Different models can use the same dimensions. This checks all vector lengths and uses their shared width if the model doesn't specify one. It only records the source. No model calls, deletion or regeneration are involved.",
+    "reuseFailed": "Could not reuse vectors. Check the model and dimensions. Existing data has been preserved.",
+    "reused": "Reused {{dims}}-dimensional vectors for {{index}}.",
     "recover": "Rebuild only {{index}} vectors",
     "confirm": "Clear the blocked index for {{index}} and regenerate vectors using the current text model and backfill range? Original records, other indexes and stickers will be preserved.",
-    "unverified": "The vector model for {{index}} could not be verified. Existing data is preserved and keyword search is available. Rebuild vectors to enable semantic search with the current model.",
+    "unverified": "The existing {{index}} vectors lack a source record. Data and keyword search are preserved. If the embedding model has stayed the same, check dimensions and reuse the vectors.",
     "incompatible": "Vectors for {{index}} are incompatible with the current model. Vector reads and writes are paused for this index. Keyword search remains available. Switch back to the original model or rebuild vectors."
   },
   "embeddingText": "Text Vectors",

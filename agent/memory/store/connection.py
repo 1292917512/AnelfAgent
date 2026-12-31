@@ -15,7 +15,7 @@ from typing import Any, AsyncIterator, Optional, Sequence
 
 import aiosqlite
 
-from agent.vector_space import VectorIndex, VectorSource
+from agent.vector_space import VectorIndex, VectorSource, vector_sizes
 from core.log import log
 
 from ._shared import ACTIVITY_DAY_SQL, CONTENT_KEY_SQL
@@ -623,12 +623,10 @@ class MemoryConnectionManager:
 
         await self._ensure_column(db, "memory_audit", "data_json", "TEXT NOT NULL DEFAULT '{}'")
         await self._init_tag_revision(db)
-        await self.vectors.load(db, """
-            SELECT 1 WHERE EXISTS(SELECT 1 FROM memories WHERE embedding_blob IS NOT NULL)
-                OR EXISTS(SELECT 1 FROM memories_archive WHERE embedding_blob IS NOT NULL)
-                OR EXISTS(SELECT 1 FROM chunks WHERE embedding IS NOT NULL)
-                OR EXISTS(SELECT 1 FROM embedding_cache)
-        """)
+        await self.vectors.load(
+            db, vector_sizes("memories", "embedding_blob"), vector_sizes("memories_archive", "embedding_blob"),
+            vector_sizes("chunks", "embedding"), vector_sizes("embedding_cache", "embedding", dims="dims"),
+        )
         await db.commit()
 
     # ------------------------------------------------------------------

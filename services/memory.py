@@ -815,6 +815,18 @@ class MemoryService:
         health["cognee"] = await self.get_cognee_status()
         return health
 
+    async def reuse_embedding_index(self, index: Literal["memory", "conversations"], revision: str) -> dict[str, Any]:
+        """用户确认来源后只补写旧卷标记，不清空向量、调用模型或触发回填。"""
+        rt = require_runtime()
+        if index == "memory" and rt.memory_store:
+            dims = await rt.memory_store.reuse_embeddings(revision)
+        elif index == "conversations":
+            dims = await rt.data_center.sqlite.reuse_conversation_embeddings(revision)
+        else:
+            raise ValueError("待复用的文本索引不可用")
+        log(f"已确认并复用旧向量 index={index} dims={dims}", tag="记忆")
+        return {"ok": True, "dims": dims}
+
     async def recover_embedding_index(self, index: Literal["memory", "conversations"]) -> dict[str, Any]:
         """显式恢复一个受阻的文本索引，不清理其他卷、贴纸或共享模型缓存。"""
         from agent.memory.embedding import wake_embedding_worker

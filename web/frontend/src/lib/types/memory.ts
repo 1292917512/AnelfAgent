@@ -12,6 +12,7 @@ export interface MemoryIndexSyncResult {
 export interface EmbeddingIndexStatus {
   state: "empty" | "ready" | "unverified" | "incompatible" | "unavailable";
   rebuild_required: boolean;
+  reuse_revision?: string;
   indexed_dims: number | null;
   current_dims: number | null;
 }

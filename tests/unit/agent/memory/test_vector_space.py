@@ -127,7 +127,7 @@ async def test_same_width_switch_across_restart_keeps_text_and_original_vectors(
         await store.close()
 
 
-async def test_unlabelled_old_space_stays_readable_by_text_until_rebuild(tmp_path: Path, model) -> None:
+async def test_unlabelled_old_space_stays_readable_by_text_until_confirmed_or_rebuilt(tmp_path: Path, model) -> None:
     from agent.memory.recall_search import prepare_query
 
     engine, client = model
@@ -158,6 +158,136 @@ async def test_unlabelled_old_space_stays_readable_by_text_until_rebuild(tmp_pat
         with pytest.raises(ValueError):
             await store.rebuild_embeddings(only_if_blocked=True)
         assert (await prepare_query(store, engine, "fresh question", []))[1] is not None
+    finally:
+        await store.close()
+
+
+async def test_reuse_legacy_volumes_without_embedding_or_replacing_vectors(tmp_path: Path, model, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from web.routers.memory import router
+
+    engine, client = model
+    client.change(embedding_dims=0)
+    paths = [str(tmp_path / name) for name in ("memory.db", "history.db")]
+    memory = MemoryStore(paths[0], embedder=engine)
+    history = SqliteBackend(paths[1], embedder=engine)
+    try:
+        await _seed(memory)
+        await history.append_conversation(scope_type="user", scope_id="qq:42", role="user", content="blueharbor")
+        assert await memory.backfill_embeddings(engine) == await memory.backfill_chunk_embeddings(engine) == 2
+        assert await history.backfill_conversation_embeddings(engine) == 1
+    finally:
+        await memory.close()
+        await history.close()
+    calls = client.calls
+    engine.invalidate()  # 模拟升级后首次启动，模型未声明维度，尚无实测值。
+    for path in paths:
+        with sqlite3.connect(path) as db:
+            db.execute("DROP TABLE embedding_space")
+    app = FastAPI()
+    app.include_router(router)
+    for first in (True, False):
+        memory = MemoryStore(paths[0], embedder=engine)
+        history = SqliteBackend(paths[1], embedder=engine)
+        rt = SimpleNamespace(memory_store=memory, data_center=SimpleNamespace(sqlite=history))
+        monkeypatch.setattr("services.memory.require_runtime", lambda: rt)
+        try:
+            status = (await memory.get_health_status())["embedding_indexes"]["memory"]
+            conversations = await history.conversation_embedding_status()
+            if first:
+                assert not status["rebuild_required"] and not history.can_search_vectors
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+                    for index, entry in (("memory", status), ("conversations", conversations)):
+                        url = f"/memory/embedding/reuse/{index}"
+                        body = {"revision": entry["reuse_revision"]}
+                        client.change(model="other")
+                        assert (await http.post(url, json=body)).status_code == 409
+                        client.change(model="north")
+                        assert (await http.post(url, json=body)).json() == {"ok": True, "dims": 2}
+                        assert (await http.post(url, json=body)).status_code == 409
+                        if index == "memory":
+                            assert not history.can_search_vectors
+            else:
+                assert status["state"] == conversations["state"] == "ready"
+                assert "reuse_revision" not in status and "reuse_revision" not in conversations
+            query = [1., 0.]
+            assert (await memory.search_vector(query))[0][0].content == "blueharbor"
+            assert (await memory.search_chunks_vector(query))[0]["path"] == "docs/blueharbor.md"
+            assert await memory.get_cached_embedding(hash_text("blueharbor")) == query
+            hits = await history.search_conversation_vector("user", "qq:42", query, skip_recent=0)
+            assert hits[0]["content"] == "blueharbor"
+            assert client.calls == calls
+        finally:
+            await memory.close()
+            await history.close()
+
+
+async def test_reuse_rechecks_width_and_rolls_back_model_change_during_binding(tmp_path: Path, model) -> None:
+    engine, client = model
+    path = str(tmp_path / "old.db")
+    store = MemoryStore(path)
+    try:
+        fact = _fact("unmodified")
+        fact.embedding = [1., 0.]
+        await store.add(fact)
+    finally:
+        await store.close()
+    store = MemoryStore(path, embedder=engine)
+    try:
+        db = await store._get_db()
+        client.change(embedding_dims=3)
+        revision = (await store.get_health_status())["embedding_indexes"]["memory"]["reuse_revision"]
+        with pytest.raises(ValueError, match="维度"):
+            await store.reuse_embeddings(revision)
+        client.change(embedding_dims=2)
+        revision = (await store.get_health_status())["embedding_indexes"]["memory"]["reuse_revision"]
+        await db.create_function("switch_model", 0, lambda: client.change(model="east"))
+        await db.execute("""CREATE TRIGGER change_during_reuse AFTER INSERT ON embedding_space
+                            BEGIN SELECT switch_model(); END""")
+        with pytest.raises(ValueError, match="核对期间"):
+            await store.reuse_embeddings(revision)
+        assert not await db.execute_fetchall("SELECT * FROM embedding_space")
+        assert (await store.get_health_status())["embedding_indexes"]["memory"]["state"] == "unverified"
+        assert not client.calls
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("damage", [
+    "UPDATE memories_archive SET embedding_blob=zeroblob(12)",
+    "UPDATE chunks SET embedding=zeroblob(7) WHERE id='chunk1'",
+    "UPDATE embedding_cache SET dims=9",
+    "UPDATE memories SET embedding_blob='abcdefgh'",
+    "UPDATE memories SET embedding_blob=zeroblob(0)",
+])
+async def test_reuse_refuses_inconsistent_vectors_in_any_table(tmp_path: Path, model, damage: str) -> None:
+    engine, client = model
+    path = str(tmp_path / "mixed.db")
+    store = MemoryStore(path, embedder=engine)
+    try:
+        await _seed(store)
+        assert await store.backfill_embeddings(engine) == await store.backfill_chunk_embeddings(engine) == 2
+        assert await store.archive_memory(2)
+    finally:
+        await store.close()
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE embedding_space")
+        assert db.execute(damage).rowcount
+    store = MemoryStore(path, embedder=engine)
+    calls = client.calls
+    try:
+        status = (await store.get_health_status())["embedding_indexes"]["memory"]
+        with pytest.raises(ValueError, match="原数据"):
+            await store.reuse_embeddings(status["reuse_revision"])
+        assert not await (await store._get_db()).execute_fetchall("SELECT * FROM embedding_space")
+        assert (await store.search_fts("blueharbor"))[0][0].embedding is None
+        assert (await store.search_hybrid("blueharbor"))[0][0].embedding is None
+        assert not await store.search_vector([1., 0.])
+        assert calls == client.calls
     finally:
         await store.close()
 

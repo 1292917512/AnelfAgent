@@ -219,12 +219,14 @@ class SearchEngine:
         conditions = " AND ".join("EXISTS (SELECT 1 FROM json_each(memories.tags_json) WHERE value = ?)" for _ in tags)
         params: list[Any] = list(tags)
         params.append(limit)
+        include_vectors = self._conn.vectors.usable
+        columns = MEM_COLUMNS if include_vectors else MEM_COLUMNS_NO_EMB
         cursor = await db.execute(
-            f"SELECT {MEM_COLUMNS} FROM memories WHERE importance > 0 AND {conditions} ORDER BY ts_ns DESC LIMIT ?",
+            f"SELECT {columns} FROM memories WHERE importance > 0 AND {conditions} ORDER BY ts_ns DESC LIMIT ?",
             params,
         )
         rows = await cursor.fetchall()
-        return [row_to_entry(r) for r in rows]
+        return [row_to_entry(r, with_embedding=include_vectors) for r in rows]
 
     async def event_candidates(self, start: date, end: date, query_vec: list[float] | None,
                                limit: int) -> list[MemorySearchResult]:
@@ -363,6 +365,9 @@ class SearchEngine:
         """提供 pending_vectors 时只记录尚待向量回填的 ID，省去候选的向量读取与解包。"""
         lexical = LexicalQuery.prepare(query)
         await self._conn.get_db()
+        # 旧向量待确认或不兼容时，全文与 LIKE 路径均不读取或解包其二进制内容。
+        if pending_vectors is None and not self._conn.vectors.usable:
+            pending_vectors = set()
         if not self._conn.fts_available:
             return await self._search_like(lexical.raw, limit, tag_query=tag_query, pending_vectors=pending_vectors)
 
@@ -544,6 +549,9 @@ class SearchEngine:
         """
         tag_query = tag_query or TagQuery(all_of=tuple(require_tags or ()))
         lexical = LexicalQuery.prepare(query)
+        if with_embedding:
+            await self._conn.get_db()
+            with_embedding = self._conn.vectors.usable
         before = self._conn.change_token
         candidates = await self._memory_candidates(
             lexical, query_vec, query_tags, limit, tag_query, with_embedding, auto_recall, preloaded,

@@ -70,6 +70,12 @@ class EmbeddingStore:
             chunks = await fetch_count(db, f"SELECT COUNT(*) FROM chunks WHERE {_PENDING_CHUNK}")
         return {"memories": mem, "chunks": chunks}
 
+    async def reuse(self, revision: str) -> int:
+        """复用已确认来源的旧向量，保留记忆、归档、分块、缓存及派生索引。"""
+        db = await self._conn.get_db()
+        async with self._conn.tx(db):
+            return await self._conn.vectors.reuse(db, revision)
+
     async def clear(self, *, only_if_blocked: bool = False) -> dict[str, int]:
         """失效活跃与归档记忆、文档分块及缓存中的全部向量，供显式重建。
 

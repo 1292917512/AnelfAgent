@@ -16,7 +16,7 @@ from agent.messages import build_entity_scope
 from agent.messages.media import MediaMessage
 from agent.messages.revision import MessageRevision
 from agent.storage.session_state import SessionState, accept_message, init_session_state
-from agent.vector_space import VectorIndex, VectorSource
+from agent.vector_space import VectorIndex, VectorSource, vector_sizes
 from core.log import log
 from core.sqlite_utils import escape_like
 from core.tags import etag_all, get_time_tag, tag_label
@@ -444,7 +444,7 @@ class SqliteBackend:
                 "CREATE INDEX IF NOT EXISTS idx_conversation_folds_scope "
                 "ON conversation_folds(scope_type, scope_id, active);"
             )
-            await self._vectors.load(db, "SELECT 1 FROM conversation_messages WHERE embedding_blob IS NOT NULL LIMIT 1")
+            await self._vectors.load(db, vector_sizes("conversation_messages", "embedding_blob"))
             await db.commit()
             self._initialized = True
 
@@ -1819,6 +1819,13 @@ class SqliteBackend:
     async def conversation_embedding_status(self) -> dict[str, object]:
         await self._get_db()
         return self._vectors.status()
+
+    async def reuse_conversation_embeddings(self, revision: str) -> int:
+        """用户确认模型未变时核对全量对话向量，保留超出回填时间窗的历史。"""
+        async with self._write_tx() as db:
+            dims = await self._vectors.reuse(db, revision)
+            await db.commit()
+            return dims
 
     async def clear_conversation_embeddings(self, *, only_if_blocked: bool = False) -> int:
         """清空全部对话消息向量（切换 embedding 模型后由后台 worker 重建）。"""

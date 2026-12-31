@@ -1,7 +1,7 @@
 """原生向量索引的持久化身份与写入校验，各数据卷独立绑定。
 
 模型可见：来源不明或不兼容的向量不参与混排，仍可获得全文和标签证据。
-Token 影响：不发起模型探测或自动重建，不增加输入。
+Token 影响：用户确认来源后只在 SQLite 内核对维度，不发起模型探测或自动重建。
 缓存影响：向量复用须同时匹配空间和维度，不改变对话前缀。
 """
 
@@ -58,25 +58,40 @@ _MANUAL = VectorSpace("manual")
 _UNKNOWN = VectorSpace("unknown")
 
 
+def vector_sizes(table: str, column: str, *, dims: str = "") -> str:
+    """由卷声明固定表列。只读二进制长度，缓存另核对已声明的维度。"""
+    size = f"length({column})"
+    valid = f"typeof({column})='blob'"
+    if dims:
+        valid += f" AND ({dims} IS NULL OR {dims}*4={size})"
+    return f"SELECT CASE WHEN {valid} THEN {size} ELSE -1 END AS bytes FROM {table} WHERE {column} IS NOT NULL"
+
+
 class VectorIndex:
-    """一个 SQLite 卷共享一个空间。绑定随首批写入提交，清空只允许显式重建路径。"""
+    """一个 SQLite 卷共享一个空间。旧库需明确确认来源，清空只允许显式重建路径。"""
 
     def __init__(self, source: VectorSource | None = None) -> None:
         self._source = source
         self.stored: VectorSpace | None = None
         self._generation = 0
+        self._legacy_sizes = ""
 
-    async def load(self, db: aiosqlite.Connection, existing: str) -> None:
+    async def load(self, db: aiosqlite.Connection, *sizes: str) -> None:
         await db.execute("""CREATE TABLE IF NOT EXISTS embedding_space(
             id INTEGER PRIMARY KEY CHECK(id=1), fingerprint TEXT NOT NULL, dims INTEGER NOT NULL
         )""")
         row = await (await db.execute("SELECT fingerprint, dims FROM embedding_space WHERE id=1")).fetchone()
+        self._legacy_sizes = ""
         if row:
-            self.stored = VectorSpace(row[0], row[1]) if row[0] and row[1] > 0 else _UNKNOWN
-        elif await (await db.execute(existing)).fetchone():
-            self.stored = _UNKNOWN
+            valid = isinstance(row[0], str) and bool(row[0]) and isinstance(row[1], int) and row[1] > 0
+            self.stored = VectorSpace(row[0], row[1]) if valid else _UNKNOWN
         else:
-            self.stored = None
+            # 启动只检查是否存在，完整核验留给用户明确发起的复用操作。
+            query = " UNION ALL ".join(sizes)
+            existing = await (await db.execute(f"SELECT 1 FROM ({query}) LIMIT 1")).fetchone()
+            self.stored = _UNKNOWN if existing else None
+            if existing:
+                self._legacy_sizes = query
 
     @property
     def active(self) -> VectorSpace | None:
@@ -120,11 +135,38 @@ class VectorIndex:
             state = "unavailable"
         else:
             state = "ready" if stored.compatible(current) else "incompatible"
-        return {
-            "state": state, "rebuild_required": state in {"unverified", "incompatible"},
+        status: dict[str, object] = {
+            "state": state, "rebuild_required": state == "incompatible",
             "indexed_dims": stored.dims if stored and stored.dims else None,
             "current_dims": current.dims if current and current.dims else None,
         }
+        if stored is _UNKNOWN and self._legacy_sizes and current:
+            # 确认框绑定用户看到的模型和维度，不能在切换模型后沿用。
+            target = f"{current.key}:{current.dims}:{self._legacy_sizes}"
+            status["reuse_revision"] = hashlib.sha256(target.encode()).hexdigest()
+        return status
+
+    async def reuse(self, db: aiosqlite.Connection, revision: str) -> int:
+        """调用方持有卷写事务。原子核对全部已有 float32 向量，只补写缺失的来源。"""
+        current = self.active
+        if current is None or not revision or self.status().get("reuse_revision") != revision:
+            raise ValueError("向量模型或索引状态已变更，请刷新后重新确认")
+        async with db.execute(
+            "INSERT INTO embedding_space(id, fingerprint, dims) "
+            f"SELECT 1, ?, MIN(bytes)/4 FROM ({self._legacy_sizes}) "
+            "HAVING MIN(bytes)>0 AND MIN(bytes)=MAX(bytes) AND MIN(bytes)%4=0 "
+            "AND (?=0 OR MIN(bytes)=?*4) ON CONFLICT(id) DO NOTHING RETURNING dims",
+            (current.key, current.dims, current.dims),
+        ) as cursor:
+            result = await cursor.fetchone()
+        if not result:
+            raise ValueError("旧向量为空、格式异常、维度不一致或来源已绑定，已保留原数据")
+        space = VectorSpace(current.key, int(result[0]))
+        active = self.active
+        if not active or not active.compatible(space):
+            raise ValueError("核对期间向量模型或维度已变更，请重新确认")
+        self.stored = space
+        return space.dims
 
     def prepare(self, source: object) -> VectorBatch | None:
         """在取待办和调用模型前校验，旧索引不会反复消耗回填额度。"""
@@ -169,7 +211,7 @@ class VectorIndex:
 
     async def clear(self, db: aiosqlite.Connection, *, only_if_blocked: bool = False) -> None:
         """由所在卷的写事务调用。定向恢复在持锁后复核，避免旧页面清掉已经恢复的索引。"""
-        if only_if_blocked and (self.active is None or not self.status()["rebuild_required"]):
+        if only_if_blocked and (self.active is None or self.status()["state"] not in {"unverified", "incompatible"}):
             raise ValueError("当前向量模型未就绪或索引已无需重建，请刷新检查")
         self._generation += 1
         await db.execute("DELETE FROM embedding_space")

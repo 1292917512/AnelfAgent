@@ -213,6 +213,21 @@ async def rebuild_embeddings() -> Dict[str, Any]:
     return await _mem_svc.rebuild_embeddings()
 
 
+class EmbeddingReuseRequest(BaseModel):
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post("/embedding/reuse/{index}")
+async def reuse_embedding_index(index: Literal["memory", "conversations"], body: EmbeddingReuseRequest) -> Dict[str, Any]:
+    """确认当前模型与旧向量来源一致，校验整卷后仅补齐来源标记。"""
+    try:
+        return await _mem_svc.reuse_embedding_index(index, body.revision)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
 @router.post("/embedding/recover/{index}")
 async def recover_embedding_index(index: Literal["memory", "conversations"]) -> Dict[str, Any]:
     """仅重建所选的受阻文本索引。"""
